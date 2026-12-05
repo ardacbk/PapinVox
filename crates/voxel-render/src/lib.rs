@@ -13,6 +13,17 @@ pub mod probe;
 pub const TRACE_WGSL: &str = include_str!("trace.wgsl");
 pub const BLIT_WGSL: &str = include_str!("blit.wgsl");
 pub const PARTICLES_WGSL: &str = include_str!("particles.wgsl");
+pub const RIPPLE_WGSL: &str = include_str!("ripple.wgsl");
+pub const TAA_WGSL: &str = include_str!("taa.wgsl");
+/// Share of the new frame in the temporal blend.
+const TAA_BLEND: f32 = 0.1;
+const RIPPLE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+/// Ripple window, texels across (5 cm each: 25.6 m).
+pub const RIPPLE_N: i32 = 512;
+/// Most ripple impacts applied per step.
+pub const MAX_IMPACTS: usize = 64;
+/// Ripple steps per second.
+const RIPPLE_HZ: f32 = 60.0;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const ZBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -34,6 +45,59 @@ pub struct Params {
     pub resolution: [u32; 4],
     /// Hotbar: 9 material ids packed as bytes in x..z, w = selected slot (0xFF = hidden).
     pub hotbar: [u32; 4],
+    pub ripple: [f32; 4],
+    pub jitter: [f32; 4],
+}
+
+/// Camera rows for the TAA pass: pos (w = tan(fov/2)), fwd (w = aspect), right, up.
+type CamRows = [[f32; 4]; 4];
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Default)]
+struct TaaParams {
+    cur: CamRows,
+    prev: CamRows,
+    jitter: [f32; 4],
+}
+
+/// Halton(2, 3) jitter in pixels, -0.5..0.5, 8-frame cycle.
+fn taa_jitter(frame: u32) -> (f32, f32) {
+    let halton = |mut i: u32, b: u32| {
+        let (mut f, mut r) = (1.0f32, 0.0f32);
+        while i > 0 {
+            f /= b as f32;
+            r += f * (i % b) as f32;
+            i /= b;
+        }
+        r
+    };
+    let i = frame % 8 + 1;
+    (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Default)]
+struct RippleParams {
+    origin: [i32; 2],
+    prev_origin: [i32; 2],
+    count: u32,
+    c2: f32,
+    damp: f32,
+    n: i32,
+}
+
+/// Visual surface ripples: a wave-equation height field in a window that
+/// follows the camera (see ripple.wgsl).
+struct Ripples {
+    pipeline: wgpu::ComputePipeline,
+    bg: wgpu::BindGroup,
+    params: wgpu::Buffer,
+    impacts: wgpu::Buffer,
+    a: wgpu::Texture,
+    b: wgpu::Texture,
+    a_view: wgpu::TextureView,
+    origin: [i32; 2],
+    acc: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +138,8 @@ pub struct FrameSettings {
     pub brush_radius: i32,
     /// Material ids shown in the hotbar and the selected slot.
     pub hotbar: Option<(Vec<u16>, usize)>,
+    /// Temporal anti-aliasing (jittered rays blended over frames).
+    pub taa: bool,
 }
 
 impl Default for FrameSettings {
@@ -88,6 +154,7 @@ impl Default for FrameSettings {
             selected: None,
             brush_radius: 0,
             hotbar: None,
+            taa: true,
         }
     }
 }
@@ -157,6 +224,8 @@ pub struct Renderer {
     particle_bg: wgpu::BindGroup,
     particle_buf: wgpu::Buffer,
     particle_count: u32,
+    ripples: Ripples,
+    taa: Taa,
     trace_bg: wgpu::BindGroup,
     blit_bg: wgpu::BindGroup,
     pub internal_size: (u32, u32),
@@ -268,6 +337,16 @@ impl Renderer {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format: HDR_FORMAT,
                         view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -448,6 +527,8 @@ impl Renderer {
         let hdr_view = make_hdr(device, internal_size.0, internal_size.1);
         let scene_depth_view = make_scene_depth(device, internal_size);
         let zbuf_view = make_zbuf(device, internal_size);
+        let ripples = Ripples::new(device);
+        let taa = Taa::new(device, internal_size, &hdr_view, &scene_depth_view, &sampler, &blit_bgl);
         let (trace_bg, blit_bg) = Self::bind_groups(
             device,
             &trace_bgl,
@@ -459,6 +540,7 @@ impl Renderer {
             &body_buf,
             &hdr_view,
             &scene_depth_view,
+            &ripples.a_view,
             &sampler,
         );
         let particle_bg = Self::particle_group(device, &particle_bgl, &params_buf, &scene_depth_view);
@@ -486,6 +568,8 @@ impl Renderer {
             particle_bg,
             particle_buf,
             particle_count: 0,
+            ripples,
+            taa,
             trace_bg,
             blit_bg,
             internal_size,
@@ -508,6 +592,7 @@ impl Renderer {
         bodies: &wgpu::Buffer,
         hdr: &wgpu::TextureView,
         scene_depth: &wgpu::TextureView,
+        ripples: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -521,6 +606,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
                 wgpu::BindGroupEntry { binding: 7, resource: bodies.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ripples) },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -557,11 +643,13 @@ impl Renderer {
             &self.body_buf,
             &self.hdr_view,
             &self.scene_depth_view,
+            &self.ripples.a_view,
             &self.sampler,
         );
         self.trace_bg = t;
         self.blit_bg = b;
         self.particle_bg = Self::particle_group(device, &self.particle_bgl, &self.params_buf, &self.scene_depth_view);
+        self.taa = Taa::new(device, self.internal_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
@@ -655,10 +743,54 @@ impl Renderer {
         self.particle_count = n as u32;
     }
 
+    /// Forget the temporal history (camera cut, new still).
+    pub fn reset_history(&mut self) {
+        self.taa.prev = None;
+    }
+
+    /// Advance the surface ripples by `dt` seconds around `center` (global
+    /// cells, usually the camera) and add `impacts` (global cells: x, z,
+    /// radius, strength; a positive strength pushes the surface down).
+    pub fn update_ripples(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, center: Vec3, dt: f32, impacts: &[[f32; 4]]) {
+        let rp = &mut self.ripples;
+        rp.acc = (rp.acc + dt * RIPPLE_HZ).min(3.0);
+        let steps = rp.acc.floor() as u32;
+        if steps == 0 {
+            return;
+        }
+        rp.acc -= steps as f32;
+        let texel = ripple_texel();
+        let o = self.grid_origin_cells.as_vec3();
+        let c = (center - o) / texel;
+        let origin = [c.x.floor() as i32 - RIPPLE_N / 2, c.z.floor() as i32 - RIPPLE_N / 2];
+        let imp: Vec<[f32; 4]> =
+            impacts.iter().take(MAX_IMPACTS).map(|i| [(i[0] - o.x) / texel, (i[1] - o.z) / texel, (i[2] / texel).max(1.0), -i[3]]).collect();
+        if !imp.is_empty() {
+            queue.write_buffer(&rp.impacts, 0, bytemuck::cast_slice(&imp));
+        }
+        for k in 0..steps {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripples") });
+            let p = RippleParams { origin, prev_origin: rp.origin, count: if k == 0 { imp.len() as u32 } else { 0 }, c2: 0.2, damp: 0.993, n: RIPPLE_N };
+            queue.write_buffer(&rp.params, 0, bytemuck::bytes_of(&p));
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ripple step"), timestamp_writes: None });
+                cp.set_pipeline(&rp.pipeline);
+                cp.set_bind_group(0, &rp.bg, &[]);
+                cp.dispatch_workgroups((RIPPLE_N as u32).div_ceil(8), (RIPPLE_N as u32).div_ceil(8), 1);
+            }
+            enc.copy_texture_to_texture(rp.b.as_image_copy(), rp.a.as_image_copy(), ripple_extent());
+            queue.submit(Some(enc.finish()));
+            rp.origin = origin;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn render(&self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
+    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
         let (f, r, u) = cam.basis();
         let o = cam.pos - self.grid_origin_cells.as_vec3();
+        let taa_on = s.taa && s.debug_mode == 0;
+        let (jx, jy) = if taa_on { taa_jitter(frame) } else { (0.0, 0.0) };
+        let rows: CamRows = [[o.x, o.y, o.z, (cam.fov_y * 0.5).tan()], [f.x, f.y, f.z, aspect], [r.x, r.y, r.z, 0.0], [u.x, u.y, u.z, 0.0]];
         let (sel, sel_n) = match s.selected {
             Some((c, n)) => {
                 let l = c - self.grid_origin_cells;
@@ -677,6 +809,8 @@ impl Renderer {
             selected: sel,
             sel_normal: sel_n,
             resolution: [self.internal_size.0, self.internal_size.1, frame, voxel_core::res() as u32],
+            ripple: [self.ripples.origin[0] as f32, self.ripples.origin[1] as f32, ripple_texel(), RIPPLE_N as f32],
+            jitter: [jx, jy, 0.0, 0.0],
             hotbar: match &s.hotbar {
                 Some((ids, sel)) => {
                     let mut h = [0u32; 4];
@@ -719,6 +853,21 @@ impl Renderer {
             rp.set_vertex_buffer(0, self.particle_buf.slice(..));
             rp.draw(0..36, 0..self.particle_count);
         }
+        if taa_on {
+            let valid = self.taa.prev.is_some();
+            let tp = TaaParams { cur: rows, prev: self.taa.prev.unwrap_or(rows), jitter: [jx, jy, TAA_BLEND, if valid { 1.0 } else { 0.0 }] };
+            queue.write_buffer(&self.taa.params, 0, bytemuck::bytes_of(&tp));
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("taa"), timestamp_writes: None });
+                cp.set_pipeline(&self.taa.pipeline);
+                cp.set_bind_group(0, &self.taa.bg, &[]);
+                cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
+            }
+            enc.copy_texture_to_texture(self.taa.resolved.as_image_copy(), self.taa.history.as_image_copy(), self.taa.extent);
+            self.taa.prev = Some(rows);
+        } else {
+            self.taa.prev = None;
+        }
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blit"),
@@ -732,10 +881,230 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             rp.set_pipeline(&self.blit_pipeline);
-            rp.set_bind_group(0, &self.blit_bg, &[]);
+            rp.set_bind_group(0, if taa_on { &self.taa.blit_bg } else { &self.blit_bg }, &[]);
             rp.draw(0..3, 0..1);
         }
         queue.submit(Some(enc.finish()));
+    }
+}
+
+/// Temporal anti-aliasing state: the resolved frame, last frame's result and
+/// last frame's camera (see taa.wgsl). Rebuilt on resize (history dropped).
+struct Taa {
+    pipeline: wgpu::ComputePipeline,
+    bg: wgpu::BindGroup,
+    blit_bg: wgpu::BindGroup,
+    params: wgpu::Buffer,
+    resolved: wgpu::Texture,
+    history: wgpu::Texture,
+    extent: wgpu::Extent3d,
+    prev: Option<CamRows>,
+}
+
+impl Taa {
+    fn new(
+        device: &wgpu::Device,
+        size: (u32, u32),
+        hdr: &wgpu::TextureView,
+        scene_depth: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        blit_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let extent = wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 };
+        let tex = |label, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage,
+                view_formats: &[],
+            })
+        };
+        use wgpu::TextureUsages as U;
+        let resolved = tex("taa resolved", U::STORAGE_BINDING | U::TEXTURE_BINDING | U::COPY_SRC);
+        let history = tex("taa history", U::TEXTURE_BINDING | U::COPY_DST);
+        let resolved_view = resolved.create_view(&Default::default());
+        let history_view = history.create_view(&Default::default());
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("taa"), source: wgpu::ShaderSource::Wgsl(TAA_WGSL.into()) });
+        let tex_entry = |binding, filterable| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("taa bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                tex_entry(1, false),
+                tex_entry(2, false),
+                tex_entry(3, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HDR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("taa params"),
+            size: std::mem::size_of::<TaaParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("taa bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(hdr) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&history_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&resolved_view) },
+            ],
+        });
+        let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit taa bg"),
+            layout: blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolved_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        });
+        let pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("taa pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("taa"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("resolve"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { pipeline, bg, blit_bg, params, resolved, history, extent, prev: None }
+    }
+}
+
+/// Ripple texel edge in cells (5 cm).
+fn ripple_texel() -> f32 {
+    voxel_core::res() as f32 * 0.5
+}
+
+fn ripple_extent() -> wgpu::Extent3d {
+    wgpu::Extent3d { width: RIPPLE_N as u32, height: RIPPLE_N as u32, depth_or_array_layers: 1 }
+}
+
+impl Ripples {
+    fn new(device: &wgpu::Device) -> Self {
+        let tex = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: ripple_extent(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: RIPPLE_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let (a, b) = (tex("ripples a"), tex("ripples b"));
+        let a_view = a.create_view(&Default::default());
+        let b_view = b.create_view(&Default::default());
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ripple"), source: wgpu::ShaderSource::Wgsl(RIPPLE_WGSL.into()) });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ripple bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: RIPPLE_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                storage_entry(3),
+            ],
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ripple params"),
+            size: std::mem::size_of::<RippleParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let impacts = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ripple impacts"),
+            size: (MAX_IMPACTS * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ripple bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&b_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: impacts.as_entire_binding() },
+            ],
+        });
+        let pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ripple pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ripple"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("ripple_step"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        // a far-away start origin: the first step clears the whole window
+        Self { pipeline, bg, params, impacts, a, b, a_view, origin: [i32::MIN / 4, i32::MIN / 4], acc: 0.0 }
     }
 }
 
@@ -744,7 +1113,13 @@ mod tests {
     /// The WGSL must parse and validate (no GPU needed).
     #[test]
     fn shaders_validate() {
-        for (name, src) in [("trace", super::TRACE_WGSL), ("blit", super::BLIT_WGSL), ("particles", super::PARTICLES_WGSL)] {
+        for (name, src) in [
+            ("trace", super::TRACE_WGSL),
+            ("blit", super::BLIT_WGSL),
+            ("particles", super::PARTICLES_WGSL),
+            ("ripple", super::RIPPLE_WGSL),
+            ("taa", super::TAA_WGSL),
+        ] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module)

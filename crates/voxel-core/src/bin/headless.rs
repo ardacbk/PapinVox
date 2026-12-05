@@ -105,10 +105,11 @@ fn main() {
         );
         let w = &sim.water;
         println!(
-            "        water: init {:.1} ms, {} steps, step max {} us, active max {} cells, units {} = {} + {} sources - {} sinks (displace lost {}), rejected no-room {}",
+            "        water: init {:.1} ms, {} steps, step max {} us (display max {} us), active max {} cells, units {} = {} + {} sources - {} sinks (displace lost {}), rejected no-room {}",
             w.stats.init_us as f64 / 1e3,
             w.stats.steps,
             w.stats.step_us_max,
+            w.stats.display_us_max,
             w.stats.active_max,
             w.total,
             w.initial,

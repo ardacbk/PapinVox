@@ -435,6 +435,7 @@ impl App {
         if let Some(g) = &mut self.gpu {
             g.renderer.set_body_poses(&g.device, &g.queue, &self.grid, &poses);
             g.renderer.set_particles(&g.queue, &self.spray.instances());
+            g.renderer.update_ripples(&g.device, &g.queue, ripple_center(&self.cam), (dt as f32).min(0.1), &self.spray.impacts);
         }
         self.settings.selected = self.pick().map(|h| (h.cell, h.normal));
         self.settings.brush_radius = self.brush.max(0);
@@ -487,7 +488,7 @@ impl App {
         match code {
             KeyCode::Escape => self.set_capture(false),
             KeyCode::BracketLeft => self.brush = (self.brush - 1).max(0),
-            KeyCode::BracketRight => self.brush = (self.brush + 1).min(12),
+            KeyCode::BracketRight => self.brush = (self.brush + 1).min(8 * voxel_core::res()),
             KeyCode::F1 => self.settings.debug_mode = 0,
             KeyCode::F2 => self.settings.debug_mode = 1,
             KeyCode::F3 => self.settings.debug_mode = 2,
@@ -533,6 +534,7 @@ impl App {
             }
             KeyCode::KeyG => self.settings.shadows = !self.settings.shadows,
             KeyCode::KeyO => self.settings.ao = !self.settings.ao,
+            KeyCode::KeyH => self.settings.taa = !self.settings.taa,
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.load(),
             KeyCode::KeyR => {
@@ -740,6 +742,12 @@ fn bridge_camera(p: &GenParams) -> Camera {
     Camera::look_at(pos, Vec3::new(mid.x, p.wl() as f32 + 8.0 * r, bz), 70.0)
 }
 
+/// Where the ripple window is centred: 8 m in front of the camera, so the
+/// window (25.6 m) covers what the camera looks at.
+fn ripple_center(cam: &Camera) -> Vec3 {
+    cam.pos + cam.forward() * (80.0 * voxel_core::res() as f32)
+}
+
 /// View of the acceptance scene: reservoir on the left, channel with the
 /// walkway in the middle, basin on the right.
 fn acceptance_camera(res: i32) -> Camera {
@@ -806,7 +814,11 @@ fn shots(dir: &str) {
         app.settings.brush_radius = app.brush;
         app.settings.hotbar = Some((PLACEABLE.to_vec(), app.mat_idx));
         let t = Instant::now();
-        renderer.render(&device, &queue, &view, &app.cam, w as f32 / h as f32, &app.settings, 0);
+        // a still: let the temporal anti-aliasing converge on this view
+        renderer.reset_history();
+        for f in 0..16 {
+            renderer.render(&device, &queue, &view, &app.cam, w as f32 / h as f32, &app.settings, f);
+        }
         let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -915,9 +927,28 @@ fn shots(dir: &str) {
     let bcam = bridge_camera(&app.params);
     take(&mut app, &mut renderer, "05_kopru_kesildi_dusuyor", bcam.clone(), 0);
     let mut n = 0;
+    let mut splash_at = None;
     while app.sim.bodies.iter().any(|b| !b.sleeping) && n < 1200 {
         app.sim.step();
         app.spray.update(&mut app.sim, DT as f32);
+        renderer.update_ripples(&device, &queue, ripple_center(&bcam), DT as f32, &app.spray.impacts);
+        if splash_at.is_none() && app.spray.impacts.iter().any(|i| i[3] > 0.1) {
+            splash_at = Some(n);
+        }
+        if splash_at.is_some_and(|s| n == s + 45) {
+            // 0.75 s after the deck hits the water: spray in the air, rings on the surface
+            let dirty = app.sim.world.drain_dirty_bricks();
+            let up = app.grid.update(&app.sim.world, &dirty);
+            renderer.apply_upload(&device, &queue, &app.grid, &up);
+            let rf = app.params.res as f32;
+            let bz = voxel_core::gen::stream_center_z(&app.params, mid.x);
+            let at = Vec3::new(mid.x, app.params.wl() as f32, bz);
+            // over the stream, 6 m upstream of the bridge
+            let ex = mid.x - 60.0 * rf;
+            let eye = Vec3::new(ex, app.params.wl() as f32 + 26.0 * rf, voxel_core::gen::stream_center_z(&app.params, ex));
+            let near = Camera::look_at(eye, at, 70.0);
+            take(&mut app, &mut renderer, "05b_kopru_suya_carpti", near, 0);
+        }
         n += 1;
     }
     let dirty = app.sim.world.drain_dirty_bricks();
@@ -1116,11 +1147,13 @@ fn shots(dir: &str) {
     while acc.sim.tick <= CUT_TICK {
         acc.sim.step();
         acc.spray.update(&mut acc.sim, DT as f32);
+        renderer.update_ripples(&device, &queue, ripple_center(&cam), DT as f32, &acc.spray.impacts);
     }
     let x0 = acc.sim.bodies.first().map(|b| b.com_world().x).unwrap_or(0.0);
     while acc.sim.tick < CUT_TICK + 480 {
         acc.sim.step();
         acc.spray.update(&mut acc.sim, DT as f32);
+        renderer.update_ripples(&device, &queue, ripple_center(&cam), DT as f32, &acc.spray.impacts);
     }
     let sim_s = t.elapsed().as_secs_f32();
     let dirty = acc.sim.world.drain_dirty_bricks();
@@ -1203,14 +1236,16 @@ profile,frame,ms
     let wx = mid.x - 90.0 * app.params.res as f32;
     let wz = voxel_core::gen::stream_center_z(&app.params, wx);
     let wl = app.params.wl() as f32;
-    for (label, scale, shadows, ao, bodies, water, parts) in [
-        ("tam kalite", 1.0f32, true, true, false, false, false),
-        ("gölgesiz", 1.0, false, true, false, false, false),
-        ("0.5 ölçek", 0.5, true, true, false, false, false),
-        ("su yakın", 1.0, true, true, false, true, false),
-        ("24k parçacık", 1.0, true, true, false, false, true),
-        ("16 gövde", 1.0, true, true, true, false, false),
+    for (label, scale, shadows, ao, bodies, water, parts, taa) in [
+        ("tam kalite", 1.0f32, true, true, false, false, false, true),
+        ("TAA kapalı", 1.0, true, true, false, false, false, false),
+        ("gölgesiz", 1.0, false, true, false, false, false, true),
+        ("0.5 ölçek", 0.5, true, true, false, false, false, true),
+        ("su yakın", 1.0, true, true, false, true, false, true),
+        ("24k parçacık", 1.0, true, true, false, false, true, true),
+        ("16 gövde", 1.0, true, true, true, false, false, true),
     ] {
+        settings.taa = taa;
         // the particle cap, scattered in a 20 m box over the centre of the view
         let cloud: Vec<[f32; 4]> = if parts {
             let mut rng = voxel_core::rng::Rng::new(7);
@@ -1274,6 +1309,8 @@ profile,frame,ms
                 Camera::look_at(pos, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0)
             };
             let t = Instant::now();
+            // the live demo steps the ripples every frame: include them
+            renderer.update_ripples(&device, &queue, ripple_center(&cam), 1.0 / 60.0, &[]);
             renderer.render(&device, &queue, &view, &cam, w as f32 / h as f32, &settings, f);
             device.poll(wgpu::Maintain::Wait);
             if f >= 15 {
@@ -1322,7 +1359,7 @@ fn main() {
     }
     println!("Kontroller: tıkla=fareyi yakala, Esc=bırak | WASD/Space/C/Shift hareket | F yürüme modu | sol/sağ tık kaz/ekle | 1-9 veya tekerlek malzeme");
     println!("            [ ] fırça yarıçapı, B küre/küp | Ctrl+Z geri al | K yerleştirmede destek | F5/F9 kaydet/yükle");
-    println!("            F1-F4 görünümler | G gölge, O AO, R ölçek, V vsync | T/Y güneş | P sayaçlar");
+    println!("            F1-F4 görünümler | G gölge, O AO, H kenar yumuşatma, R ölçek, V vsync | T/Y güneş | P sayaçlar");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
     // --scene acceptance: the P12 scene; the dam opens and the post is cut on

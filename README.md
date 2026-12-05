@@ -6,12 +6,12 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 
 ## Features
 
-- **Direct voxel ray tracing.** A wgpu compute shader walks the grid with DDA, through a two-level brick index (groups of 4³ bricks, then 8³ bricks) that lets rays skip empty space in large steps. It draws per-face lighting, ambient occlusion and sun shadows. Water is clear and gets bluer with depth, with a rippled reflective surface, moving caustics on everything under it and a light line where it meets the shore. After an edit, only the changed bricks are uploaded.
+- **Direct voxel ray tracing.** A wgpu compute shader walks the grid with DDA, through a two-level brick index (groups of 4³ bricks, then 8³ bricks) that lets rays skip empty space in large steps. It draws per-face lighting, ambient occlusion and sun shadows. Water is clear and gets bluer with depth, with a rippled reflective surface, moving caustics on everything under it and a light line where it meets the shore. Rays are jittered every frame and blended over time (temporal anti-aliasing), so thin voxel edges and distant voxels do not crawl or form moiré bands. After an edit, only the changed bricks are uploaded.
 - **Compact storage.** Mixed bricks use a packed format: occupancy mask, palette and variable-width indices. The CPU and the GPU share the same encoding, and empty or single-material bricks take no voxel storage at all. The 64 × 32 × 64 m default world takes about 60 MiB at 2.5 cm voxels and 7 MiB at 10 cm.
 - **Editing.** Dig and place with sphere or cube brushes of any radius, using nine materials. Undo is supported.
 - **Structural support.** After each edit, any part that is no longer connected to the ground breaks off.
 - **Rigid bodies.** Parts that break off become voxel bodies simulated with [Rapier](https://rapier.rs). Each material has its own density, which sets the body's mass and inertia. Bodies tumble, collide with the terrain and come to rest, and you can dig into a body or split it again.
-- **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. Flow keeps its momentum from step to step, and deep water pushes through its whole depth, so pools drain and level out quickly. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water. Falling and fast water throws off spray and foam: small voxel cubes that fly, land and drift on the surface. They are only drawn, never fed back into the simulation, so still water costs nothing.
+- **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. Flow keeps its momentum from step to step, and deep water pushes through its whole depth, so pools drain and level out quickly. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water. Falling and fast water throws off spray and foam: small voxel cubes that fly, land and drift on the surface. Splashes and falling drops send rings across the surface. All of this is only drawn, never fed back into the simulation, so still water costs nothing.
 - **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A headless runner replays a session and checks that the state digests match bit for bit.
 - **Save and load.** A save is a checkpoint of one finished tick: the terrain chunks that changed since generation, the water volumes and the moving bodies, in one file that is replaced atomically. The base terrain is regenerated from the seed, so a save stays small (under 1 MiB for the demo scene at 2.5 cm). The command log is saved next to it as a replay.
 - **Walk mode.** A first-person player with gravity, jumping and automatic step-up.
@@ -26,8 +26,8 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 | Falling voxel bodies | Debug view: ray steps per pixel |
 | ![Under water](docs/screenshots/underwater.png) | ![Still water](docs/screenshots/still-water.png) |
 | A cut bridge deck floating, seen from under the water | Shallow still water with caustics |
-| ![Spray](docs/screenshots/spray.png) | |
-| Water pouring from a channel into a basin, with spray and foam | |
+| ![Spray](docs/screenshots/spray.png) | ![Splash](docs/screenshots/splash.png) |
+| Water pouring from a channel into a basin, with spray and foam | The cut bridge deck hitting the creek |
 
 ## Requirements
 
@@ -60,7 +60,7 @@ The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coar
 | K | Support check on placement (blocks placed in mid-air fall) |
 | T / Y | Rotate the sun |
 | F1–F4 | Shaded · ray-step heatmap · normals · depth |
-| G / O / R / V | Shadows / ambient occlusion / render scale / vsync |
+| G / O / H / R / V | Shadows / ambient occlusion / temporal anti-aliasing / render scale / vsync |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`) |
 | P | Print counters to the console |
 
@@ -82,11 +82,11 @@ These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. Frame times on the
 
 | Voxel size | Full quality | No shadows | Half render scale |
 | --- | --- | --- | --- |
-| 10 cm | 7.1 ms | 5.0 ms | 2.9 ms |
-| 5 cm | 9.7 ms | 8.1 ms | 3.6 ms |
-| 2.5 cm (default) | 14.5 ms | 11.0 ms | 5.3 ms |
+| 10 cm | 8.0 ms | 6.3 ms | 3.3 ms |
+| 5 cm | 11.1 ms | 8.9 ms | 4.6 ms |
+| 2.5 cm (default) | 15.9 ms | 11.2 ms | 5.3 ms |
 
-Full quality includes shadows and ambient occlusion. Looking down into the creek from close by costs more, about 22 ms at 2.5 cm, because shadow rays start under the water; 24,000 spray particles add about 0.1 ms. A simulation tick usually takes 1–3 ms. Large edits at 2.5 cm, such as cutting a bridge or digging a pit several metres wide, can still take about 0.2 s in one tick.
+Full quality includes shadows, ambient occlusion and temporal anti-aliasing (which costs under 0.5 ms). Looking down into the creek from close by costs more, about 22 ms at 2.5 cm, because shadow rays start under the water; 24,000 spray particles add about 0.1 ms. A simulation tick usually takes 1–3 ms. Large edits at 2.5 cm, such as cutting a bridge or digging a pit several metres wide, can still take about 0.2 s in one tick.
 
 ## Project layout
 

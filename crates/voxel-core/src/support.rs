@@ -125,6 +125,11 @@ pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usiz
     if !is_bonding(world.material(start)) {
         return Support::Detached(vec![]);
     }
+    // the walk's first step, without allocating: most seeds stand on a column
+    if start.y <= anchor_y || column_anchored(world, start, anchor_y, memo) {
+        anchored.insert(start);
+        return Support::Anchored;
+    }
     let mut seen: HashSet<IVec3> = HashSet::default();
     let mut stack = vec![start];
     seen.insert(start);

@@ -14,6 +14,8 @@ struct Params {
     sel_normal: vec4<i32>,
     resolution: vec4<u32>,  // xy internal resolution, z = frame, w = res
     hotbar: vec4<u32>,
+    ripple: vec4<f32>,
+    jitter: vec4<f32>,      // xy = sub-pixel offset this frame (pixels, TAA)
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -58,7 +60,9 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) inst: vec4<f32>) -> VOut {
     let aspect = P.cam_fwd.w;
     var o: VOut;
     // reversed z: depth = NEAR / z
-    o.pos = vec4<f32>(dot(v, P.cam_right.xyz) / (tanf * aspect), dot(v, P.cam_up.xyz) / tanf, NEAR, z);
+    // the trace's jitter, so the cubes get anti-aliased with the rest
+    let j = P.jitter.xy / vec2<f32>(P.resolution.xy) * 2.0 * z;
+    o.pos = vec4<f32>(dot(v, P.cam_right.xyz) / (tanf * aspect) - j.x, dot(v, P.cam_up.xyz) / tanf + j.y, NEAR, z);
     o.world = wp;
     o.normal = n;
     let spray = vec3<f32>(0.70, 0.84, 0.90);

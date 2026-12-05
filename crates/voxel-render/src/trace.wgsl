@@ -15,6 +15,8 @@ struct Params {
     sel_normal: vec4<i32>,  // xyz normal, w = brush radius (cells)
     resolution: vec4<u32>,  // xy internal resolution, z = frame, w = res (cells per 10 cm)
     hotbar: vec4<u32>,      // material ids as bytes in xyz; w: bits 0-7 selected, 8-15 count
+    ripple: vec4<f32>,      // ripple window: xy = low corner (texels), z = texel size (cells), w = texels across
+    jitter: vec4<f32>,      // xy = sub-pixel ray offset this frame (pixels, TAA)
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -25,6 +27,8 @@ struct Params {
 // distance to the first opaque thing along each ray (cells; water surface
 // counts when seen from above, -1 = covered by the HUD); particles test it
 @group(0) @binding(8) var depth_out: texture_storage_2d<r32float, write>;
+// surface ripples (ripple.wgsl): r = height, toroidal window
+@group(0) @binding(9) var ripples: texture_2d<f32>;
 
 // Moving voxel bodies (P06): world→local rotation rows (= columns of R), origin
 // (grid-local cells), brick dims + index base into `bindex`.
@@ -334,6 +338,29 @@ fn water_normal(p: vec2<f32>, t: f32, dist: f32) -> vec3<f32> {
     return normalize(vec3<f32>(-g.x, 1.0, -g.y));
 }
 
+// Ripple height at texel t (world texels), zero outside the window.
+fn ripple_at(t: vec2<i32>) -> f32 {
+    let o = vec2<i32>(P.ripple.xy);
+    let n = i32(P.ripple.w);
+    if (any(t < o) || any(t >= o + vec2<i32>(n))) { return 0.0; }
+    return textureLoad(ripples, ((t % n) + n) % n, 0).x;
+}
+
+// Ripple slope (height per texel) at a point given in cells, bilinear.
+fn ripple_slope(p: vec2<f32>) -> vec2<f32> {
+    if (P.ripple.z <= 0.0) { return vec2<f32>(0.0); }
+    let u = p / P.ripple.z - vec2<f32>(0.5);
+    let i = vec2<i32>(floor(u));
+    let f = u - floor(u);
+    let h00 = ripple_at(i);
+    let h10 = ripple_at(i + vec2<i32>(1, 0));
+    let h01 = ripple_at(i + vec2<i32>(0, 1));
+    let h11 = ripple_at(i + vec2<i32>(1, 1));
+    let dx = mix(h10 - h00, h11 - h01, f.y);
+    let dz = mix(h01 - h00, h11 - h10, f.x);
+    return vec2<f32>(dx, dz);
+}
+
 fn sky(d: vec3<f32>) -> vec3<f32> {
     let sun = normalize(P.sun_dir.xyz);
     let up = clamp(d.y, -1.0, 1.0);
@@ -430,7 +457,7 @@ fn heat(x: f32) -> vec3<f32> {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = P.resolution.xy;
     if (gid.x >= res.x || gid.y >= res.y) { return; }
-    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(res) * 2.0 - vec2<f32>(1.0);
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5) + P.jitter.xy) / vec2<f32>(res) * 2.0 - vec2<f32>(1.0);
     let tanf = P.cam_pos.w;
     let aspect = P.cam_fwd.w;
     let dir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * tanf * aspect) - P.cam_up.xyz * (uv.y * tanf));
@@ -578,10 +605,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let from_above = h.water_t > 1e-3 && dir.y < 0.0;
         if (from_above) {
             let wp = (o + dir * h.water_t) / dm;
-            let wn = water_normal(wp.xz, time, h.water_t / dm);
+            let rs = ripple_slope((o + dir * h.water_t).xz) * 6.0;
+            let wn = normalize(water_normal(wp.xz, time, h.water_t / dm) + vec3<f32>(-rs.x, 0.0, -rs.y));
             let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
             let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
-            let rd = reflect(dir, wn);
+            var rd = reflect(dir, wn);
+            // steep ripples would mirror the ground colour below the horizon
+            rd = normalize(vec3<f32>(rd.x, max(rd.y, 0.03), rd.z));
             var refl = sky(rd);
             // soft sun highlight; the sky's own sun disc gives the sharp glint
             let hv = normalize(sun - dir);

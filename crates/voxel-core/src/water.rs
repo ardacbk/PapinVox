@@ -70,9 +70,30 @@ fn key(w: IVec3) -> (i32, i32, i32) {
     (w.x, w.y, w.z)
 }
 
+/// Offset that makes 21-bit packed coordinates non-negative.
+const PK_OFF: i64 = 1 << 20;
+
+/// Cell + one bit packed into a u64 whose order is the tuple order
+/// (x, y, z, bit): sorting packed keys walks cells in the same order as
+/// sorting tuples, only faster. Water cells span ±1M per axis.
+#[inline]
+fn pk(w: IVec3, bit: u8) -> u64 {
+    let c = |v: i32| (v as i64 + PK_OFF) as u64 & 0x1F_FFFF;
+    c(w.x) << 43 | c(w.y) << 22 | c(w.z) << 1 | bit as u64
+}
+
+#[inline]
+fn unpk(k: u64) -> (IVec3, u8) {
+    let c = |s: u32| (((k >> s) & 0x1F_FFFF) as i64 - PK_OFF) as i32;
+    (IVec3::new(c(43), c(22), c(1)), (k & 1) as u8)
+}
+
 pub(crate) struct WChunk {
     pub(crate) vol: Vec<u16>,
     pub(crate) geo: Vec<u16>,
+    /// Display last written per cell (rows in the lower | upper layer << 8),
+    /// [`UNKNOWN`] when the world may differ (derived, not state).
+    pub(crate) shown: Vec<u16>,
     /// Cells holding water.
     pub(crate) wet: u32,
     /// [`Water::rev`] at the last volume change in this chunk.
@@ -81,7 +102,8 @@ pub(crate) struct WChunk {
 
 impl WChunk {
     pub(crate) fn new() -> Self {
-        Self { vol: vec![0; (WC * WC * WC) as usize], geo: vec![UNKNOWN; (WC * WC * WC) as usize], wet: 0, rev: 0 }
+        let n = (WC * WC * WC) as usize;
+        Self { vol: vec![0; n], geo: vec![UNKNOWN; n], shown: vec![UNKNOWN; n], wet: 0, rev: 0 }
     }
 }
 
@@ -94,6 +116,8 @@ pub struct WaterStats {
     pub step_us_max: u64,
     /// Units moved in the last step.
     pub moved_last: u64,
+    /// Of a step, the slowest display update (fine-cell writes), µs.
+    pub display_us_max: u64,
     pub cells_written: u64,
     pub rejected_no_room: u64,
     /// Units that could not be displaced anywhere (counted as sink; should stay 0).
@@ -433,6 +457,7 @@ impl Water {
         let (c, i) = Self::chunk_of(w);
         if let Some(ch) = self.chunks.get_mut(&c) {
             ch.geo[i] = UNKNOWN;
+            ch.shown[i] = UNKNOWN;
         }
     }
 
@@ -763,7 +788,7 @@ impl Water {
         let act: Vec<IVec3> = std::mem::take(&mut self.active).into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).filter(|&w| self.vol(w) > 0).collect();
         self.stats.active_last = act.len();
         self.stats.active_max = self.stats.active_max.max(act.len());
-        let mut changed: Vec<(i32, i32, i32)> = Vec::new();
+        let mut changed: Vec<u64> = Vec::new();
         let mut moved = 0u64;
         self.flow.clear();
         // pass 1: fall
@@ -784,12 +809,11 @@ impl Water {
         moved += self.apply(&flux, &mut changed);
         // pass 2: sideways, per face, from the snapshot after the fall
         flux.clear();
-        let mut faces: Vec<(i32, i32, i32, u8)> = Vec::with_capacity(act.len() * 4);
+        let mut faces: Vec<u64> = Vec::with_capacity(act.len() * 4);
         for &w in &act {
             for (axis, d) in [(0u8, IVec3::X), (1u8, IVec3::Z)] {
-                faces.push((w.x, w.y, w.z, axis));
-                let m = w - d;
-                faces.push((m.x, m.y, m.z, axis));
+                faces.push(pk(w, axis));
+                faces.push(pk(w - d, axis));
             }
         }
         faces.sort_unstable();
@@ -799,15 +823,17 @@ impl Water {
         let old_pipes = std::mem::take(&mut self.pipes);
         let mut oi = 0;
         let mut keep: Vec<((i32, i32, i32, u8), i32)> = vec![];
-        for &(x, y, z, axis) in &faces {
-            let a = IVec3::new(x, y, z);
+        let pipe_key = |p: &((i32, i32, i32, u8), i32)| pk(IVec3::new(p.0 .0, p.0 .1, p.0 .2), p.0 .3);
+        for &fk in &faces {
+            let (a, axis) = unpk(fk);
+            let (x, y, z) = (a.x, a.y, a.z);
             let d = if axis == 0 { IVec3::X } else { IVec3::Z };
             let b = a + d;
             // both lists are sorted: walk the old pipes alongside
-            while oi < old_pipes.len() && old_pipes[oi].0 < (x, y, z, axis) {
+            while oi < old_pipes.len() && pipe_key(&old_pipes[oi]) < fk {
                 oi += 1;
             }
-            let old = if oi < old_pipes.len() && old_pipes[oi].0 == (x, y, z, axis) { old_pipes[oi].1 } else { 0 };
+            let old = if oi < old_pipes.len() && pipe_key(&old_pipes[oi]) == fk { old_pipes[oi].1 } else { 0 };
             let k = self.face(world, a, d) as i32;
             let (va, vb) = (self.vol(a), self.vol(b));
             if k == 0 || (va < MIN_SPREAD && vb < MIN_SPREAD) {
@@ -849,26 +875,28 @@ impl Water {
         changed.sort_unstable();
         changed.dedup();
         // wake changed cells and their neighbours, and cells on open pipes (wet only), in bulk
-        let mut wake: Vec<(i32, i32, i32)> = Vec::with_capacity(changed.len() * 7 + flowing.len());
-        for &(x, y, z) in &changed {
-            let w = IVec3::new(x, y, z);
-            wake.push(key(w));
-            wake.extend(NEIGH.iter().map(|&n| key(w + n)));
+        let mut wake: Vec<u64> = Vec::with_capacity(changed.len() * 7 + flowing.len());
+        for &k in &changed {
+            let w = unpk(k).0;
+            wake.push(k);
+            wake.extend(NEIGH.iter().map(|&n| pk(w + n, 0)));
         }
         // a cell on an open pipe stays awake; its neighbours only if its volume changes
-        wake.extend(flowing.iter().map(|&w| key(w)));
+        wake.extend(flowing.iter().map(|&w| pk(w, 0)));
         wake.sort_unstable();
         wake.dedup();
-        wake.retain(|&(x, y, z)| self.vol(IVec3::new(x, y, z)) > 0);
+        let wake: Vec<(i32, i32, i32)> = wake.into_iter().map(|k| key(unpk(k).0)).filter(|&(x, y, z)| self.vol(IVec3::new(x, y, z)) > 0).collect();
         if self.active.is_empty() {
             self.active = wake.into_iter().collect();
         } else {
             self.active.extend(wake);
         }
-        self.render_dirty.extend(changed.iter().copied());
+        self.render_dirty.extend(changed.iter().map(|&k| key(unpk(k).0)));
         self.stats.moved_last = moved;
         self.stats.steps += 1;
+        let td = std::time::Instant::now();
         let writes = self.render_writes(world);
+        self.stats.display_us_max = self.stats.display_us_max.max(td.elapsed().as_micros() as u64);
         self.stats.step_us_last = t.elapsed().as_micros() as u64;
         self.stats.step_us_max = self.stats.step_us_max.max(self.stats.step_us_last);
         writes
@@ -876,12 +904,12 @@ impl Water {
 
     /// Apply a batch of transfers; cells whose volume changed are appended to
     /// `changed` (in key order, unique per call).
-    fn apply(&mut self, flux: &[(IVec3, IVec3, u16)], changed: &mut Vec<(i32, i32, i32)>) -> u64 {
-        let mut delta: Vec<((i32, i32, i32), i32)> = Vec::with_capacity(flux.len() * 2);
+    fn apply(&mut self, flux: &[(IVec3, IVec3, u16)], changed: &mut Vec<u64>) -> u64 {
+        let mut delta: Vec<(u64, i32)> = Vec::with_capacity(flux.len() * 2);
         let mut moved = 0;
         for &(a, b, f) in flux {
-            delta.push((key(a), -(f as i32)));
-            delta.push((key(b), f as i32));
+            delta.push((pk(a, 0), -(f as i32)));
+            delta.push((pk(b, 0), f as i32));
             moved += f as u64;
             let d = (b - a) * f as i32;
             *self.flow.entry(a).or_default() += d;
@@ -897,7 +925,7 @@ impl Water {
                 i += 1;
             }
             if d != 0 {
-                let w = IVec3::new(k.0, k.1, k.2);
+                let w = unpk(k).0;
                 let v = self.vol(w) as i32 + d;
                 debug_assert!(v >= 0);
                 self.set_vol(w, v as u16);
@@ -921,6 +949,14 @@ impl Water {
             let (lo_cap, hi_cap) = (g.lo as i32 * UNIT as i32, g.hi as i32 * UNIT as i32);
             let rows = |amount: i32, cap: i32| if cap == 0 { 0 } else { (amount.clamp(0, cap) * 2 * r + cap) / (2 * cap) };
             let (rows_lo, rows_hi) = (rows(v, lo_cap), rows(v - lo_cap, hi_cap));
+            // unchanged rows and no world change here since: nothing to write
+            let code = rows_lo as u16 | (rows_hi as u16) << 8;
+            let (c, i) = Self::chunk_of(w);
+            let ch = self.chunks.entry(c).or_insert_with(WChunk::new);
+            if ch.shown[i] == code {
+                continue;
+            }
+            ch.shown[i] = code;
             for k in 0..8 {
                 let p = w * 2 + sub(k);
                 if !open(world, p) {

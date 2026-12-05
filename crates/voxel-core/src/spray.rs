@@ -14,6 +14,8 @@ use std::f32::consts::TAU;
 pub const MAX_PARTICLES: usize = 24_000;
 /// New particles per water step at most.
 const MAX_NEW_PER_STEP: usize = 1_500;
+/// Ripple impacts handed to the renderer per update.
+pub const MAX_IMPACTS: usize = 64;
 /// A splashing body throws at most this many.
 const MAX_SPLASH: usize = 400;
 
@@ -42,6 +44,11 @@ pub struct SprayStats {
 
 pub struct Spray {
     pub parts: Vec<Particle>,
+    /// Surface ripple impacts of the last update, for the renderer: x, z
+    /// (global cells), radius (cells), strength (pushes the surface down).
+    /// Large ones first, at most [`MAX_IMPACTS`].
+    pub impacts: Vec<[f32; 4]>,
+    small: Vec<[f32; 4]>,
     pub stats: SprayStats,
     rng: Rng,
     last_step: u64,
@@ -58,7 +65,16 @@ impl Default for Spray {
 
 impl Spray {
     pub fn new() -> Self {
-        Self { parts: Vec::new(), stats: SprayStats::default(), rng: Rng::new(0x5EA_5BA7), last_step: 0, wet: Vec::new(), frame: 0 }
+        Self {
+            parts: Vec::new(),
+            impacts: Vec::new(),
+            small: Vec::new(),
+            stats: SprayStats::default(),
+            rng: Rng::new(0x5EA_5BA7),
+            last_step: 0,
+            wet: Vec::new(),
+            frame: 0,
+        }
     }
 
     fn push(&mut self, pos: Vec3, vel: Vec3, life: f32, foam: bool) {
@@ -72,6 +88,17 @@ impl Spray {
         }
     }
 
+    /// A small ripple impact; beyond the cap a random earlier one is replaced.
+    fn ripple(&mut self, x: f32, z: f32, radius: f32, strength: f32) {
+        let i = [x, z, radius, strength];
+        if self.small.len() < MAX_IMPACTS {
+            self.small.push(i);
+        } else {
+            let k = (self.rng.next_u32() as usize) % self.small.len();
+            self.small[k] = i;
+        }
+    }
+
     /// Whole particles for an expected count `x` (random rounding).
     fn count(&mut self, x: f32) -> usize {
         (x + self.rng.f32()).floor().max(0.0) as usize
@@ -81,12 +108,16 @@ impl Spray {
     /// every particle by `dt` seconds.
     pub fn update(&mut self, sim: &mut Sim, dt: f32) {
         let t = std::time::Instant::now();
+        self.impacts.clear();
+        self.small.clear();
         if sim.water.stats.steps != self.last_step {
             self.last_step = sim.water.stats.steps;
             self.emit_water(sim);
         }
         self.emit_bodies(sim);
         self.advance(sim, dt);
+        let room = MAX_IMPACTS.saturating_sub(self.impacts.len());
+        self.impacts.extend(self.small.drain(..).take(room));
         self.frame = self.frame.wrapping_add(1);
         self.stats.live = self.parts.len();
         self.stats.update_us_last = t.elapsed().as_micros() as u64;
@@ -119,6 +150,7 @@ impl Spray {
                 if room < 32 {
                     // falling water lands here: droplets up and out, foam on top
                     let strength = (fall as f32 / 512.0).sqrt().min(1.5);
+                    self.ripple(base.x + sf * 0.5, base.z + sf * 0.5, sf, 0.12 * strength);
                     let n = self.count(fall as f32 / 96.0).min(10);
                     for _ in 0..n {
                         let a = self.rng.f32() * TAU;
@@ -185,6 +217,18 @@ impl Spray {
                 k += 1;
             }
             let n = self.count((rise * 20.0).min(1.0) * speed.min(6.0) * 60.0).min(MAX_SPLASH);
+            // rings start from a few points across the footprint, so a long
+            // plank makes interfering rings rather than one big bowl
+            let r10 = crate::res() as f32; // 10 cm in cells
+            let radius = (ext.x.min(ext.z) * 0.5).clamp(2.0 * r10, 6.0 * r10);
+            let strength = 0.08 * speed.min(6.0) * (rise * 10.0).min(1.0);
+            for _ in 0..8 {
+                if self.impacts.len() >= MAX_IMPACTS {
+                    break;
+                }
+                let (u, v) = (self.rng.f32() * 2.0 - 1.0, self.rng.f32() * 2.0 - 1.0);
+                self.impacts.push([c.x + u * ext.x, c.z + v * ext.z, radius, strength]);
+            }
             for _ in 0..n {
                 let a = self.rng.f32() * TAU;
                 let r = 0.6 + 0.5 * self.rng.f32();
@@ -202,6 +246,7 @@ impl Spray {
         let g = 9.81 / cm;
         let drag = (0.4 * dt).min(0.5);
         let (world, water) = (&sim.world, &mut sim.water);
+        let mut drops = vec![];
         let mut i = 0;
         while i < self.parts.len() {
             let tick = (i as u32).wrapping_add(self.frame);
@@ -217,6 +262,7 @@ impl Spray {
                     p.cell = c;
                     let m = world.material(c);
                     if m == ids::WATER {
+                        drops.push(p.pos);
                         // back into the water: some of it stays as foam
                         if p.vel.y < 0.0 && (tick % 10) < 3 {
                             p.foam = true;
@@ -259,6 +305,11 @@ impl Spray {
             } else {
                 i += 1;
             }
+        }
+        // drops falling back in ring the surface
+        let r = crate::res() as f32; // 10 cm
+        for d in drops {
+            self.ripple(d.x, d.z, r, 0.02);
         }
     }
 
@@ -314,6 +365,7 @@ mod tests {
         assert!(spray.stats.emitted > 100, "flowing water should throw spray");
         assert!(foam_peak > 0, "fast flow should leave foam");
         assert!(peak <= MAX_PARTICLES);
+        assert!(spray.impacts.len() <= MAX_IMPACTS);
         assert_eq!(a.digest(), b.digest(), "particles must not touch the simulation");
         assert!(spray.instances().iter().all(|i| i[3] >= 8.0 && i[3] < 8.0 * (crate::res() as f32 + 1.0)));
     }
