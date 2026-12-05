@@ -5,7 +5,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
 use voxel_core::material::catalog;
-use voxel_core::raycast::{GpuGrid, Upload, WORDS_PER_BRICK};
+use voxel_core::raycast::{GpuGrid, Upload};
 use wgpu::util::DeviceExt;
 
 pub mod probe;
@@ -104,7 +104,8 @@ pub struct Renderer {
     params_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     pool_buf: wgpu::Buffer,
-    pool_capacity_slots: usize,
+    /// Pool buffer capacity in u32 words.
+    pool_capacity_words: usize,
     palette_buf: wgpu::Buffer,
     hdr_view: wgpu::TextureView,
     trace_bg: wgpu::BindGroup,
@@ -140,10 +141,10 @@ fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn pool_buffer(device: &wgpu::Device, slots: usize) -> wgpu::Buffer {
+fn pool_buffer(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("brick pool"),
-        size: (slots.max(1) * WORDS_PER_BRICK * 4) as u64,
+        size: (words.max(64) * 4) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -252,8 +253,8 @@ impl Renderer {
             contents: bytemuck::cast_slice(&grid.index),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        let pool_capacity_slots = (grid.slot_count() * 3 / 2).max(1024);
-        let pool_buf = pool_buffer(device, pool_capacity_slots);
+        let pool_capacity_words = (grid.pool_words() * 3 / 2).max(1 << 18);
+        let pool_buf = pool_buffer(device, pool_capacity_words);
         if !grid.pool.is_empty() {
             queue.write_buffer(&pool_buf, 0, bytemuck::cast_slice(&grid.pool));
         }
@@ -283,7 +284,7 @@ impl Renderer {
             params_buf,
             index_buf,
             pool_buf,
-            pool_capacity_slots,
+            pool_capacity_words,
             palette_buf,
             hdr_view,
             trace_bg,
@@ -355,18 +356,18 @@ impl Renderer {
     /// Upload only what changed (P03-T03). Grows the pool if needed.
     pub fn apply_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload) {
         let mut bytes = 0u64;
-        if grid.slot_count() > self.pool_capacity_slots {
-            self.pool_capacity_slots = grid.slot_count() * 3 / 2;
-            self.pool_buf = pool_buffer(device, self.pool_capacity_slots);
+        if grid.pool_words() > self.pool_capacity_words {
+            self.pool_capacity_words = grid.pool_words() * 3 / 2;
+            self.pool_buf = pool_buffer(device, self.pool_capacity_words);
             queue.write_buffer(&self.pool_buf, 0, bytemuck::cast_slice(&grid.pool));
             bytes += grid.pool.len() as u64 * 4;
             self.uploads.pool_reallocs += 1;
             self.rebind(device);
         } else {
-            for &s in &up.pool_slots {
-                let off = s as usize * WORDS_PER_BRICK;
-                queue.write_buffer(&self.pool_buf, (off * 4) as u64, bytemuck::cast_slice(&grid.pool[off..off + WORDS_PER_BRICK]));
-                bytes += (WORDS_PER_BRICK * 4) as u64;
+            for &(off, len) in &up.pool_ranges {
+                let (off, len) = (off as usize, len as usize);
+                queue.write_buffer(&self.pool_buf, (off * 4) as u64, bytemuck::cast_slice(&grid.pool[off..off + len]));
+                bytes += (len * 4) as u64;
             }
         }
         // Index entries are written after the pool data they point at, in the

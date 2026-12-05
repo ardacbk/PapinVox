@@ -476,7 +476,7 @@ impl App {
             KeyCode::KeyP => {
                 let s = self.sim.world.stats();
                 println!(
-                    "tick {} rev {} | applied {} rejected {} dup {} | cells changed {} | bricks e/u/m {}/{}/{} | pool slots {} | dropped catch-up {:.3}s",
+                    "tick {} rev {} | applied {} rejected {} dup {} | cells changed {} | bricks e/u/m {}/{}/{} | pool {:.1} MiB | dropped catch-up {:.3}s",
                     self.sim.tick,
                     self.sim.world.revision,
                     self.sim.counters.commands_applied,
@@ -486,7 +486,7 @@ impl App {
                     s.empty_bricks,
                     s.uniform_bricks,
                     s.mixed_bricks,
-                    self.grid.slot_count(),
+                    self.grid.pool_words() as f32 * 4.0 / 1048576.0,
                     self.clock.dropped_time
                 );
             }
@@ -761,12 +761,12 @@ fn shots(dir: &str) {
     let up = app.grid.update(&app.sim.world, &dirty);
     renderer.apply_upload(&device, &queue, &app.grid, &up);
     println!(
-        "edits: {} cells changed, {} bricks dirty, upload {} B (index {} + pool slots {}), pool reallocs {}",
+        "edits: {} cells changed, {} bricks dirty, upload {} B (index {} + pool records {}), pool reallocs {}",
         app.sim.counters.cells_changed,
         dirty.len(),
         renderer.uploads.last_bytes,
         up.index_entries.len(),
-        up.pool_slots.len(),
+        up.pool_ranges.len(),
         renderer.uploads.pool_reallocs
     );
     app.brush = 0;

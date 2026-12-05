@@ -14,7 +14,8 @@
 //! * a ray starting inside a solid cell hits it at t = 0 with normal 0.
 
 use crate::material::blocks_ray;
-use crate::world::{Brick, MaterialId, World, AIR, BRICK, CELLS_PER_BRICK};
+use crate::packed::{Packed, PackedBrick};
+use crate::world::{Brick, MaterialId, World, AIR, BRICK};
 use glam::{IVec3, Vec3};
 use std::collections::HashMap;
 
@@ -183,20 +184,22 @@ pub fn raycast_reference(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3, d: Ve
 // ---------------------------------------------------------------------------
 
 /// Brick index entry encoding (u32):
-/// * `0`                → empty brick
-/// * `UNIFORM | mat`    → whole brick is `mat`
-/// * otherwise `slot+1` → mixed brick stored at pool slot `slot`
+/// * `0`                  → empty brick
+/// * `UNIFORM | mat`      → whole brick is `mat`
+/// * otherwise `offset+1` → packed brick record at word `offset` of the pool
+///   (layout in [`crate::packed`]).
 pub const UNIFORM_BIT: u32 = 0x8000_0000;
-/// u32 words per pooled brick: 512 cells × u16 packed in pairs.
-pub const WORDS_PER_BRICK: usize = CELLS_PER_BRICK / 2;
 
-/// A contiguous range of words to upload (index or pool).
-#[derive(Debug, Clone)]
+/// What must be uploaded after an update.
+#[derive(Debug, Clone, Default)]
 pub struct Upload {
     pub index_entries: Vec<(u32, u32)>, // (brick linear index, entry)
-    pub pool_slots: Vec<u32>,           // slots whose contents changed
+    pub pool_ranges: Vec<(u32, u32)>,   // (word offset, word count)
     pub pool_grew: bool,
 }
+
+/// (brick linear index, written pool range, pool grew)
+pub type BrickWrite = (u32, Option<(u32, u32)>, bool);
 
 pub struct GpuGrid {
     /// Brick-grid origin in global brick coordinates.
@@ -204,16 +207,19 @@ pub struct GpuGrid {
     /// Grid size in bricks.
     pub dims: IVec3,
     pub index: Vec<u32>,
+    /// Word heap of packed brick records.
     pub pool: Vec<u32>,
-    slot_of: HashMap<u32, u32>,
-    free: Vec<u32>,
+    /// brick linear index → (offset, len) of its record
+    alloc: HashMap<u32, (u32, u32)>,
+    /// free records by exact length (segregated free lists)
+    free: HashMap<u32, Vec<u32>>,
     pub uploaded_bytes_last: usize,
 }
 
 impl GpuGrid {
     pub fn new(origin_brick: IVec3, dims: IVec3) -> Self {
         let n = (dims.x * dims.y * dims.z) as usize;
-        Self { origin_brick, dims, index: vec![0; n], pool: Vec::new(), slot_of: HashMap::new(), free: Vec::new(), uploaded_bytes_last: 0 }
+        Self { origin_brick, dims, index: vec![0; n], pool: Vec::new(), alloc: HashMap::new(), free: HashMap::new(), uploaded_bytes_last: 0 }
     }
 
     pub fn from_world(world: &World, origin_brick: IVec3, dims: IVec3) -> Self {
@@ -240,65 +246,86 @@ impl GpuGrid {
         Some((local_brick.x + local_brick.y * self.dims.x + local_brick.z * self.dims.x * self.dims.y) as u32)
     }
 
-    pub fn slot_count(&self) -> usize {
-        self.pool.len() / WORDS_PER_BRICK
+    /// Pool size in u32 words.
+    pub fn pool_words(&self) -> usize {
+        self.pool.len()
     }
 
-    /// Re-encode one global brick from the world. Returns whether pool grew.
-    pub fn set_brick(&mut self, world: &World, gb: IVec3) -> Option<(u32, Option<u32>, bool)> {
+    /// Words currently free inside the pool (fragmentation).
+    pub fn free_words(&self) -> usize {
+        self.free.iter().map(|(len, v)| *len as usize * v.len()).sum()
+    }
+
+    fn release(&mut self, li: u32) {
+        if let Some((off, len)) = self.alloc.remove(&li) {
+            // Safe to reuse: queue writes are ordered after in-flight GPU work.
+            self.free.entry(len).or_default().push(off);
+        }
+    }
+
+    /// Re-encode one global brick. Returns (linear index, written range, grew).
+    pub fn set_brick(&mut self, world: &World, gb: IVec3) -> Option<BrickWrite> {
         let li = self.linear(gb - self.origin_brick)?;
         let brick = world.brick(gb).cloned().unwrap_or(Brick::Empty);
+        let packed = match brick {
+            Brick::Mixed(d) => match PackedBrick::pack(&d) {
+                Packed::Empty => Brick::Empty,
+                Packed::Uniform(m) => Brick::Uniform(m),
+                Packed::Mixed(p) => Brick::Packed(p),
+            },
+            other => other,
+        };
         let mut grew = false;
-        let (entry, slot) = match brick {
-            Brick::Empty => (0, None),
-            Brick::Uniform(m) => (UNIFORM_BIT | m as u32, None),
-            Brick::Mixed(d) => {
-                let slot = match self.slot_of.get(&li) {
-                    Some(&s) => s,
-                    None => {
-                        let s = if let Some(s) = self.free.pop() {
-                            s
-                        } else {
-                            let s = self.slot_count() as u32;
-                            self.pool.resize(self.pool.len() + WORDS_PER_BRICK, 0);
-                            grew = true;
-                            s
+        let (entry, range) = match packed {
+            Brick::Empty => {
+                self.release(li);
+                (0, None)
+            }
+            Brick::Uniform(m) => {
+                self.release(li);
+                (UNIFORM_BIT | m as u32, None)
+            }
+            Brick::Packed(p) => {
+                let len = p.words.len() as u32;
+                let off = match self.alloc.get(&li) {
+                    Some(&(o, l)) if l == len => o,
+                    _ => {
+                        self.release(li);
+                        let o = match self.free.get_mut(&len).and_then(|v| v.pop()) {
+                            Some(o) => o,
+                            None => {
+                                let o = self.pool.len() as u32;
+                                self.pool.resize(self.pool.len() + len as usize, 0);
+                                grew = true;
+                                o
+                            }
                         };
-                        self.slot_of.insert(li, s);
-                        s
+                        self.alloc.insert(li, (o, len));
+                        o
                     }
                 };
-                let base = slot as usize * WORDS_PER_BRICK;
-                for i in 0..WORDS_PER_BRICK {
-                    self.pool[base + i] = d[2 * i] as u32 | ((d[2 * i + 1] as u32) << 16);
-                }
-                (slot + 1, Some(slot))
+                self.pool[off as usize..(off + len) as usize].copy_from_slice(&p.words);
+                (off + 1, Some((off, len)))
             }
+            Brick::Mixed(_) => unreachable!(),
         };
-        if slot.is_none() {
-            // Brick no longer mixed: release its slot. Safe to reuse because
-            // queue writes are ordered after in-flight GPU work that read it.
-            if let Some(s) = self.slot_of.remove(&li) {
-                self.free.push(s);
-            }
-        }
         self.index[li as usize] = entry;
-        Some((li, slot, grew))
+        Some((li, range, grew))
     }
 
     /// Apply a list of changed global bricks; returns what must be uploaded.
     pub fn update(&mut self, world: &World, bricks: &[IVec3]) -> Upload {
-        let mut up = Upload { index_entries: vec![], pool_slots: vec![], pool_grew: false };
+        let mut up = Upload::default();
         for &b in bricks {
-            if let Some((li, slot, grew)) = self.set_brick(world, b) {
+            if let Some((li, range, grew)) = self.set_brick(world, b) {
                 up.index_entries.push((li, self.index[li as usize]));
-                if let Some(s) = slot {
-                    up.pool_slots.push(s);
+                if let Some(r) = range {
+                    up.pool_ranges.push(r);
                 }
                 up.pool_grew |= grew;
             }
         }
-        self.uploaded_bytes_last = up.index_entries.len() * 4 + up.pool_slots.len() * WORDS_PER_BRICK * 4;
+        self.uploaded_bytes_last = up.index_entries.len() * 4 + up.pool_ranges.iter().map(|r| r.1 as usize * 4).sum::<usize>();
         up
     }
 
@@ -307,10 +334,9 @@ impl GpuGrid {
         if entry & UNIFORM_BIT != 0 {
             return (entry & 0xFFFF) as MaterialId;
         }
-        let slot = entry - 1;
+        let off = (entry - 1) as usize;
         let i = (local.x + local.y * 8 + local.z * 64) as usize;
-        let w = self.pool[slot as usize * WORDS_PER_BRICK + i / 2];
-        ((w >> ((i & 1) * 16)) & 0xFFFF) as MaterialId
+        crate::packed::decode(&self.pool[off..], i)
     }
 
     /// Material at a grid-local cell (for tests).
@@ -522,8 +548,9 @@ mod tests {
         let dirty = w.drain_dirty_bricks();
         let up = g.update(&w, &dirty);
         assert_eq!(up.index_entries.len(), 1);
-        assert!(up.pool_slots.len() <= 1);
-        assert!(g.uploaded_bytes_last <= 4 + WORDS_PER_BRICK * 4);
+        assert!(up.pool_ranges.len() <= 1);
+        // one index entry + at most one packed record (≤ mask+header+palette+16-bit indices)
+        assert!(g.uploaded_bytes_last <= 4 + (17 + 256 + 256) * 4, "{}", g.uploaded_bytes_last);
         // the mirror reflects the edit
         assert_eq!(g.material_local(target.with_y(top)), AIR);
     }

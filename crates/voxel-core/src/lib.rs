@@ -4,6 +4,7 @@
 
 pub mod gen;
 pub mod material;
+pub mod packed;
 pub mod player;
 pub mod raycast;
 pub mod rng;

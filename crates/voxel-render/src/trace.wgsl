@@ -23,7 +23,7 @@ struct Params {
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
 
 const UNIFORM_BIT: u32 = 0x80000000u;
-const WORDS_PER_BRICK: u32 = 256u;
+const PACKED_FULL: u32 = 0x100000u; // voxel_core::packed::FULL_BIT
 const MAT_WATER: u32 = 9u;
 const MAT_GLOW: u32 = 11u;
 const INF: f32 = 1e30;
@@ -43,14 +43,33 @@ fn blocks_ray(m: u32) -> bool {
     return m != 0u && m != MAT_WATER;
 }
 
+// Packed brick record (voxel_core::packed): header (bits | palette_len << 8 |
+// FULL), 16-word occupancy mask unless FULL, palette (u16 pairs), dense indices.
 fn cell_mat(entry: u32, c: vec3<i32>) -> u32 {
     if ((entry & UNIFORM_BIT) != 0u) {
         return entry & 0xFFFFu;
     }
-    let slot = entry - 1u;
+    let off = entry - 1u;
     let i = u32(c.x + c.y * 8 + c.z * 64);
-    let w = pool[slot * WORDS_PER_BRICK + i / 2u];
-    return (w >> ((i & 1u) * 16u)) & 0xFFFFu;
+    let hdr = pool[off];
+    var base = off + 1u;
+    if ((hdr & PACKED_FULL) == 0u) {
+        if (((pool[base + (i >> 5u)] >> (i & 31u)) & 1u) == 0u) {
+            return 0u;
+        }
+        base += 16u;
+    }
+    let b = hdr & 0xFFu;
+    if (b == 0u) {
+        return pool[base] & 0xFFFFu;
+    }
+    let idx_start = base + (((hdr >> 8u) & 0x1FFu) + 1u) / 2u;
+    let bit = i * b;
+    let idx = (pool[idx_start + (bit >> 5u)] >> (bit & 31u)) & ((1u << b) - 1u);
+    if (b == 16u) {
+        return idx;
+    }
+    return (pool[base + (idx >> 1u)] >> ((idx & 1u) * 16u)) & 0xFFFFu;
 }
 
 fn brick_entry(b: vec3<i32>) -> u32 {

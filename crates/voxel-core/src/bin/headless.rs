@@ -30,11 +30,10 @@ fn main() {
         let w = generate_world(&params);
         let st = w.stats();
         println!(
-            "memory: {} mixed bricks, dense u16 {:.1} MiB vs mask+palette 4-bit {:.1} MiB vs variable-bit {:.1} MiB; distinct materials per mixed brick: 2:{} 3:{} 4:{} 5+:{}",
+            "memory: {} mixed bricks, packed heap {:.1} MiB (dense u16 would be {:.1} MiB); distinct materials per mixed brick (incl. air): 2:{} 3:{} 4:{} 5+:{}",
             st.mixed_bricks,
             st.heap_bytes as f64 / 1048576.0,
-            st.palette_bytes_estimate as f64 / 1048576.0,
-            st.varbits_bytes_estimate as f64 / 1048576.0,
+            (st.mixed_bricks * 1024) as f64 / 1048576.0,
             st.distinct_hist[2],
             st.distinct_hist[3],
             st.distinct_hist[4],

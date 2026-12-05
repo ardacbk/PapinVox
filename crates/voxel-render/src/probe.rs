@@ -58,7 +58,7 @@ pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, ra
     let st = wgpu::BufferUsages::STORAGE;
     let pbuf = init("params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM);
     let ibuf = init("index", bytemuck::cast_slice(&grid.index), st);
-    let pool: &[u32] = if grid.pool.is_empty() { &[0; 256] } else { &grid.pool };
+    let pool: &[u32] = if grid.pool.is_empty() { &[0; 64] } else { &grid.pool };
     let poolbuf = init("pool", bytemuck::cast_slice(pool), st);
     let rbuf = init("rays", bytemuck::cast_slice(&ray_data), st);
     let out_size = (rays.len() * 2 * 16) as u64;
@@ -237,5 +237,73 @@ mod tests {
         }
         eprintln!("P03-T02 GPU: {}/{} sınır vakası eşleşti", rays.len() - bad, rays.len());
         assert_eq!(bad, 0);
+    }
+
+    /// Packed brick decode on the GPU: bricks with 1..300 distinct materials
+    /// (bit widths 0, 1, 2, 4, 8 and raw 16) and sparse occupancy so rays travel
+    /// deep inside them; every hit must match the CPU reference exactly.
+    #[test]
+    fn gpu_packed_widths_match_reference() {
+        let Ok((device, queue, _)) = headless_device() else {
+            eprintln!("paketli brick GPU testi atlandı: GPU yok");
+            return;
+        };
+        let mut w = voxel_core::world::World::new();
+        let ks = [1u32, 2, 3, 4, 5, 16, 17, 200, 300];
+        let mut rng = Rng::new(17);
+        let dims_c = IVec3::new(2, 2, 2);
+        let size = dims_c * 32;
+        for z in 0..size.z {
+            for y in 0..size.y {
+                for x in 0..size.x {
+                    let b = IVec3::new(x, y, z) / 8;
+                    let k = ks[((b.x + b.y * 7 + b.z * 13) as usize) % ks.len()];
+                    // every 5th brick is solid (FULL record, no mask), the rest sparse
+                    let full = (b.x + 2 * b.y + 3 * b.z) % 5 == 0;
+                    if full || rng.next_u32() % 100 < 4 {
+                        // offset ids so raw-mode bricks use ids above 255
+                        let m = 1 + (rng.next_u32() % k) + if k > 256 { 400 } else { 0 };
+                        w.set_raw(IVec3::new(x, y, z), m as u16);
+                    }
+                }
+            }
+        }
+        w.compact_all();
+        let dims = dims_c * 4;
+        let grid = GpuGrid::from_world(&w, IVec3::ZERO, dims);
+        let mut rays = vec![];
+        for _ in 0..4000 {
+            let o = Vec3::new(rng.f32(), rng.f32(), rng.f32()) * size.as_vec3();
+            let d = Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, rng.f32() - 0.5).normalize();
+            rays.push((o, d));
+        }
+        let gpu = probe_rays(&device, &queue, &grid, &rays, 10_000);
+        let mut bad = 0;
+        let mut mats = std::collections::HashSet::new();
+        for (i, &(o, d)) in rays.iter().enumerate() {
+            let r = raycast_reference(&w, IVec3::ZERO, dims * 8, o, d, 10_000);
+            match (r, gpu[i]) {
+                (RayResult::Hit(a), RayResult::Hit(b)) if a.cell == b.cell && a.normal == b.normal && a.material == b.material => {
+                    mats.insert(a.material);
+                }
+                (RayResult::Miss, RayResult::Miss) => {}
+                (a, b) => {
+                    bad += 1;
+                    if bad < 5 {
+                        eprintln!("  paketli brick farkı: cpu {a:?} gpu {b:?}");
+                    }
+                }
+            }
+        }
+        eprintln!("paketli brick GPU: {} ışın, {} farklı malzeme isabet, uyuşmayan {bad}", rays.len(), mats.len());
+        assert_eq!(bad, 0);
+        assert!(mats.iter().any(|&m| m > 255), "raw 16-bit bricks were not exercised");
+        let full_records = grid
+            .index
+            .iter()
+            .filter(|&&e| e != 0 && e & voxel_core::raycast::UNIFORM_BIT == 0)
+            .filter(|&&e| grid.pool[e as usize - 1] & voxel_core::packed::FULL_BIT != 0)
+            .count();
+        assert!(full_records > 0, "FULL records were not exercised");
     }
 }

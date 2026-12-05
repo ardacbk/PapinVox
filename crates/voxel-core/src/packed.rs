@@ -1,0 +1,198 @@
+//! Packed mixed-brick encoding, shared bit-for-bit by the CPU world and the GPU pool.
+//!
+//! Word layout (u32):
+//! ```text
+//! [0]              header: bits per index (0,1,2,4,8,16) | palette length << 8 | FULL
+//! [1..17)          occupancy mask, bit i = cell i is not air (omitted when FULL)
+//! [base..base+P)   palette, two u16 material ids per word (P = ceil(len/2))
+//! [base+P..)       dense indices, 512 × bits (never straddle a word)
+//! ```
+//! `base` is 1 for FULL records (no air cell, mask implied) and 17 otherwise.
+//! `bits == 0`  → every non-air cell is palette[0] (the common "air + one material" brick).
+//! `bits == 16` → raw mode, the index *is* the material id (palette length 0).
+//! Cell order is x + 8y + 64z. Palette order is first appearance in cell order, so
+//! the encoding of a given content is unique (deterministic hashing/compare).
+
+use crate::world::{MaterialId, AIR, CELLS_PER_BRICK};
+
+pub const HEADER_WORD: usize = 0;
+pub const MASK_START: usize = 1;
+pub const MASK_WORDS: usize = 16;
+/// Header flag: brick has no air, the mask is omitted.
+pub const FULL_BIT: u32 = 1 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedBrick {
+    pub words: Box<[u32]>,
+}
+
+/// Result of packing a dense brick.
+pub enum Packed {
+    Empty,
+    Uniform(MaterialId),
+    Mixed(PackedBrick),
+}
+
+#[inline]
+fn bits_for(k: usize) -> u32 {
+    match k {
+        0 | 1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=16 => 4,
+        17..=256 => 8,
+        _ => 16,
+    }
+}
+
+impl PackedBrick {
+    pub fn pack(d: &[MaterialId; CELLS_PER_BRICK]) -> Packed {
+        let mut palette: Vec<MaterialId> = Vec::new();
+        let mut any_air = false;
+        for &m in d.iter() {
+            if m == AIR {
+                any_air = true;
+            } else if !palette.contains(&m) {
+                palette.push(m);
+                if palette.len() > 256 {
+                    break;
+                }
+            }
+        }
+        if palette.is_empty() {
+            return Packed::Empty;
+        }
+        if !any_air && palette.len() == 1 {
+            return Packed::Uniform(palette[0]);
+        }
+        let b = bits_for(palette.len());
+        let raw = b == 16;
+        let pal_len = if raw { 0 } else { palette.len() };
+        let base = if any_air { MASK_START + MASK_WORDS } else { MASK_START };
+        let idx_start = base + pal_len.div_ceil(2);
+        let mut w = vec![0u32; idx_start + 16 * b as usize];
+        w[HEADER_WORD] = b | ((pal_len as u32) << 8) | if any_air { 0 } else { FULL_BIT };
+        for (j, &m) in palette.iter().take(pal_len).enumerate() {
+            w[base + j / 2] |= (m as u32) << ((j & 1) * 16);
+        }
+        for (i, &m) in d.iter().enumerate() {
+            if m == AIR {
+                continue;
+            }
+            if any_air {
+                w[MASK_START + (i >> 5)] |= 1 << (i & 31);
+            }
+            if b > 0 {
+                let idx = if raw { m as u32 } else { palette.iter().position(|&p| p == m).unwrap() as u32 };
+                let bit = i * b as usize;
+                w[idx_start + (bit >> 5)] |= idx << (bit & 31);
+            }
+        }
+        Packed::Mixed(PackedBrick { words: w.into_boxed_slice() })
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> MaterialId {
+        decode(&self.words, i)
+    }
+
+    pub fn unpack(&self) -> Box<[MaterialId; CELLS_PER_BRICK]> {
+        let mut d = Box::new([AIR; CELLS_PER_BRICK]);
+        for (i, v) in d.iter_mut().enumerate() {
+            *v = self.get(i);
+        }
+        d
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.words.len() * 4
+    }
+}
+
+/// Decode cell `i` from a packed record (identical to the WGSL `cell_mat`).
+#[inline]
+pub fn decode(w: &[u32], i: usize) -> MaterialId {
+    let hdr = w[HEADER_WORD];
+    let mut base = MASK_START;
+    if hdr & FULL_BIT == 0 {
+        if (w[MASK_START + (i >> 5)] >> (i & 31)) & 1 == 0 {
+            return AIR;
+        }
+        base += MASK_WORDS;
+    }
+    let b = hdr & 0xFF;
+    if b == 0 {
+        return (w[base] & 0xFFFF) as MaterialId;
+    }
+    let pal_len = ((hdr >> 8) & 0x1FF) as usize;
+    let idx_start = base + pal_len.div_ceil(2);
+    let bit = i * b as usize;
+    let idx = (w[idx_start + (bit >> 5)] >> (bit & 31)) & ((1u32 << b) - 1);
+    if b == 16 {
+        return idx as MaterialId;
+    }
+    ((w[base + (idx as usize >> 1)] >> ((idx & 1) * 16)) & 0xFFFF) as MaterialId
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+
+    fn roundtrip(d: &[MaterialId; CELLS_PER_BRICK]) {
+        match PackedBrick::pack(d) {
+            Packed::Empty => assert!(d.iter().all(|&m| m == AIR)),
+            Packed::Uniform(m) => assert!(d.iter().all(|&v| v == m)),
+            Packed::Mixed(p) => {
+                for (i, &m) in d.iter().enumerate() {
+                    assert_eq!(p.get(i), m, "cell {i}");
+                }
+                assert_eq!(&*p.unpack(), d);
+            }
+        }
+    }
+
+    /// Every bit width (0,1,2,4,8,16/raw) round-trips exactly.
+    #[test]
+    fn all_widths_roundtrip() {
+        let mut rng = Rng::new(5);
+        for k in [1usize, 2, 3, 4, 5, 16, 17, 200, 256, 300, 511] {
+            let mut d = [AIR; CELLS_PER_BRICK];
+            for (i, v) in d.iter_mut().enumerate() {
+                if !rng.next_u32().is_multiple_of(4) || i < k {
+                    *v = 1 + ((if i < k { i } else { rng.next_u32() as usize }) % k) as MaterialId;
+                }
+            }
+            roundtrip(&d);
+        }
+        roundtrip(&[AIR; CELLS_PER_BRICK]);
+        roundtrip(&[7; CELLS_PER_BRICK]);
+        let mut full2 = [3; CELLS_PER_BRICK];
+        full2[100] = 9; // no air, two materials
+        roundtrip(&full2);
+    }
+
+    #[test]
+    fn two_material_brick_is_small() {
+        let mut d = [AIR; CELLS_PER_BRICK];
+        for v in d.iter_mut().take(200) {
+            *v = 4;
+        }
+        match PackedBrick::pack(&d) {
+            Packed::Mixed(p) => assert_eq!(p.bytes(), 18 * 4),
+            _ => panic!("expected mixed"),
+        }
+        // solid stone/dirt brick: no mask, 1-bit indices → header + palette + 16 words
+        let mut d = [1; CELLS_PER_BRICK];
+        for v in d.iter_mut().skip(300) {
+            *v = 2;
+        }
+        match PackedBrick::pack(&d) {
+            Packed::Mixed(p) => {
+                assert_eq!(p.bytes(), 18 * 4);
+                assert_ne!(p.words[HEADER_WORD] & FULL_BIT, 0);
+            }
+            _ => panic!("expected mixed"),
+        }
+    }
+}

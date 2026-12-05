@@ -5,6 +5,7 @@
 //! dense `u16` array. Air is material 0; an absent chunk is *unloaded*,
 //! which is a distinct state from air.
 
+use crate::packed::{Packed, PackedBrick};
 use glam::IVec3;
 use std::collections::{BTreeSet, HashMap};
 
@@ -53,7 +54,10 @@ pub fn cell_index_in_brick(local_cell: IVec3) -> usize {
 pub enum Brick {
     Empty,
     Uniform(MaterialId),
+    /// Dense, transient editing form. `compact()` turns it into `Packed`.
     Mixed(Box<[MaterialId; CELLS_PER_BRICK]>),
+    /// Storage form: occupancy mask + palette + variable-width indices.
+    Packed(PackedBrick),
 }
 
 impl Brick {
@@ -63,6 +67,7 @@ impl Brick {
             Brick::Empty => AIR,
             Brick::Uniform(m) => *m,
             Brick::Mixed(d) => d[i],
+            Brick::Packed(p) => p.get(i),
         }
     }
 
@@ -74,6 +79,11 @@ impl Brick {
         }
         match self {
             Brick::Mixed(d) => d[i] = m,
+            Brick::Packed(p) => {
+                let mut d = p.unpack();
+                d[i] = m;
+                *self = Brick::Mixed(d);
+            }
             _ => {
                 let mut d = Box::new([old; CELLS_PER_BRICK]);
                 d[i] = m;
@@ -83,25 +93,27 @@ impl Brick {
         old
     }
 
-    /// Collapse a dense brick back to a tag if all cells agree.
+    /// Re-encode a dense brick into its storage form (tag or packed).
     pub fn compact(&mut self) {
         if let Brick::Mixed(d) = self {
-            let first = d[0];
-            if d.iter().all(|&v| v == first) {
-                *self = if first == AIR { Brick::Empty } else { Brick::Uniform(first) };
-            }
+            *self = match PackedBrick::pack(d) {
+                Packed::Empty => Brick::Empty,
+                Packed::Uniform(m) => Brick::Uniform(m),
+                Packed::Mixed(p) => Brick::Packed(p),
+            };
         }
     }
 
+    /// Holds more than one value (dense or packed).
     pub fn is_mixed(&self) -> bool {
-        matches!(self, Brick::Mixed(_))
+        matches!(self, Brick::Mixed(_) | Brick::Packed(_))
     }
 
     pub fn heap_bytes(&self) -> usize {
-        if self.is_mixed() {
-            CELLS_PER_BRICK * 2
-        } else {
-            0
+        match self {
+            Brick::Mixed(_) => CELLS_PER_BRICK * 2,
+            Brick::Packed(p) => p.bytes(),
+            _ => 0,
         }
     }
 }
@@ -392,22 +404,16 @@ impl World {
                 match b {
                     Brick::Empty => s.empty_bricks += 1,
                     Brick::Uniform(_) => s.uniform_bricks += 1,
-                    Brick::Mixed(d) => {
+                    Brick::Mixed(_) | Brick::Packed(_) => {
                         s.mixed_bricks += 1;
-                        let mut seen = [false; 65536];
-                        let mut n = 0usize;
-                        for &v in d.iter() {
-                            if !seen[v as usize] {
-                                seen[v as usize] = true;
-                                n += 1;
+                        let mut seen: Vec<MaterialId> = Vec::new();
+                        for i in 0..CELLS_PER_BRICK {
+                            let v = b.get(i);
+                            if !seen.contains(&v) {
+                                seen.push(v);
                             }
                         }
-                        s.distinct_hist[n.min(17)] += 1;
-                        let bits = if n <= 16 { 4 } else { 8 };
-                        s.palette_bytes_estimate += 64 + n * 2 + CELLS_PER_BRICK * bits / 8;
-                        let k = n - seen[0] as usize; // non-air materials
-                        let vb = if k <= 1 { 0 } else { (usize::BITS - (k - 1).leading_zeros()) as usize };
-                        s.varbits_bytes_estimate += 64 + n * 2 + CELLS_PER_BRICK * vb / 8;
+                        s.distinct_hist[seen.len().min(17)] += 1;
                     }
                 }
                 s.heap_bytes += b.heap_bytes();
@@ -447,8 +453,9 @@ impl World {
                 match b {
                     Brick::Empty => {}
                     Brick::Uniform(id) => *m.entry(*id).or_insert(0) += CELLS_PER_BRICK as u64,
-                    Brick::Mixed(d) => {
-                        for &v in d.iter() {
+                    Brick::Mixed(_) | Brick::Packed(_) => {
+                        for i in 0..CELLS_PER_BRICK {
+                            let v = b.get(i);
                             if v != AIR {
                                 *m.entry(v).or_insert(0) += 1;
                             }
@@ -470,11 +477,6 @@ pub struct WorldStats {
     pub heap_bytes: usize,
     /// Histogram of distinct materials per mixed brick (index = count, capped at 16+).
     pub distinct_hist: [usize; 18],
-    /// Bytes if mixed bricks used a 64 B occupancy mask + local palette + 4-bit
-    /// indices (≤16 materials) or 8-bit indices (more).
-    pub palette_bytes_estimate: usize,
-    /// Variable width: mask + palette + ceil(log2(non-air materials)) bits per cell.
-    pub varbits_bytes_estimate: usize,
 }
 
 #[cfg(test)]
