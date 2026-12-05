@@ -229,6 +229,29 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
     s
 }
 
+/// Save header written by the demo: `# seed <seed> gen-v<version>`.
+pub fn save_header(seed: u32) -> String {
+    format!(
+        "# seed {seed} gen-v{}
+",
+        crate::gen::GENERATOR_VERSION
+    )
+}
+
+/// Check a save against the running generator. A save from another
+/// generator version would replay onto a different world, so it is refused
+/// with an explanation and the file is left untouched (P05-T04).
+pub fn check_save_header(text: &str) -> Result<u32, String> {
+    let line = text.lines().find(|l| l.starts_with("# seed ")).ok_or("kayıt başlığı yok (seed / üretici sürümü)")?;
+    let t: Vec<&str> = line.split_whitespace().collect();
+    let seed: u32 = t.get(2).and_then(|v| v.parse().ok()).ok_or("başlıkta seed okunamadı")?;
+    let ver: u32 = t.get(3).and_then(|v| v.strip_prefix("gen-v")).and_then(|v| v.parse().ok()).ok_or("başlıkta üretici sürümü okunamadı")?;
+    if ver != crate::gen::GENERATOR_VERSION {
+        return Err(format!("desteklenmeyen kayıt: üretici v{ver}, bu sürüm v{}; dosya değiştirilmedi", crate::gen::GENERATOR_VERSION));
+    }
+    Ok(seed)
+}
+
 pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
     let mut out = vec![];
     for (ln, line) in text.lines().enumerate() {
@@ -416,5 +439,22 @@ mod tests {
         assert_eq!(cmds, sim.log);
         let again = run_headless(generate_world(&p), &cmds, sim.tick);
         assert_eq!(again.digest(), sim.digest());
+    }
+
+    /// P05-T04: an older generator's save is refused with a reason.
+    #[test]
+    fn old_save_is_refused() {
+        let ok = format!(
+            "{}0 0 edit 1 0 cell 1 2 3
+",
+            save_header(7)
+        );
+        assert_eq!(check_save_header(&ok), Ok(7));
+        let old = "# seed 7 gen-v1
+0 0 edit 1 0 cell 1 2 3
+";
+        let e = check_save_header(old).unwrap_err();
+        assert!(e.contains("v1"), "{e}");
+        assert!(check_save_header("0 0 edit 1 0 cell 1 2 3").is_err());
     }
 }

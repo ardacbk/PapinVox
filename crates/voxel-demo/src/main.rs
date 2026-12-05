@@ -238,7 +238,7 @@ impl App {
 
     fn save(&mut self) {
         let _ = std::fs::create_dir_all("saves");
-        let text = format!("# seed {} gen-v{}\n{}", self.params.seed, voxel_core::gen::GENERATOR_VERSION, write_replay(&self.sim.log));
+        let text = format!("{}{}", voxel_core::sim::save_header(self.params.seed), write_replay(&self.sim.log));
         // atomic: write temp then rename
         let tmp = format!("{SAVE_PATH}.tmp");
         match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, SAVE_PATH)) {
@@ -252,6 +252,10 @@ impl App {
             self.status = "kayıt yok".into();
             return;
         };
+        if let Err(e) = voxel_core::sim::check_save_header(&text) {
+            self.status = e;
+            return;
+        }
         let cmds = match parse_replay(&text) {
             Ok(c) => c,
             Err(e) => {
