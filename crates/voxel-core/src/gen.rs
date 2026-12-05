@@ -84,7 +84,8 @@ pub fn column(p: &GenParams, x: i32, z: i32) -> (i32, MaterialId) {
 fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32) -> MaterialId {
     if y < h {
         let dirt_depth = (4 + (hash2(p.seed, x / p.res, z / p.res) % 3) as i32) * p.res;
-        if y == h - 1 {
+        if y >= h - p.res {
+            // the top layer is 10 cm thick at every resolution
             top
         } else if y >= h - dirt_depth {
             if top == SAND {

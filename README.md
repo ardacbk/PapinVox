@@ -39,6 +39,8 @@ cargo run --release -p voxel-demo
 
 Click inside the window to capture the mouse. Press Esc to release it.
 
+The default voxel is 10 cm. Pass `--res 2` (5 cm) or `--res 4` (2.5 cm) for finer voxels; every tool below accepts it too. Physics colliders and water always work on a 10 cm grid.
+
 ## Controls
 
 | Input | Action |
@@ -69,7 +71,15 @@ cargo test --release --workspace                                   # GPU tests a
 
 ## Performance
 
-These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. A frame takes about 6.8 ms at full quality, with shadows and ambient occlusion. It takes about 4.8 ms without shadows and about 2.3 ms at half render scale. A simulation tick usually takes 1–3 ms.
+These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. Frame times on the benchmark path:
+
+| Voxel size | Full quality | No shadows | Half render scale |
+| --- | --- | --- | --- |
+| 10 cm | 6.2 ms | 4.4 ms | 2.2 ms |
+| 5 cm | 8.8 ms | 6.0 ms | 3.0 ms |
+| 2.5 cm | 13.4 ms | 9.0 ms | 4.8 ms |
+
+Full quality includes shadows and ambient occlusion. A simulation tick usually takes 1–3 ms. Large edits at fine voxel sizes, such as a crater several metres wide at 2.5 cm, can still take a few hundred milliseconds.
 
 ## Project layout
 

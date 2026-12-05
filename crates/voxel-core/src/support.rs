@@ -92,7 +92,8 @@ pub fn component(world: &World, start: IVec3, anchor_y: i32, budget: usize) -> S
 }
 
 /// Like [`component`], but reuses and extends a set of cells already proven
-/// to be anchored, so many seeds from one edit share the work.
+/// to be anchored (or given up on: over budget), so many seeds from one edit
+/// share the work.
 pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usize, anchored: &mut HashSet<IVec3>, memo: &mut ColumnMemo) -> Support {
     if anchored.contains(&start) {
         return Support::Anchored;
@@ -109,6 +110,9 @@ pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usiz
             return Support::Anchored;
         }
         if seen.len() > budget {
+            // Over budget counts as supported; remember the cells so other
+            // seeds on the same part stop at once instead of walking it again.
+            anchored.extend(seen);
             return Support::BudgetExceeded;
         }
         // push in reverse so that NEIGH[0] (down) is popped first
@@ -135,7 +139,7 @@ pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usiz
 
 /// After cells were removed, find components that lost their support.
 /// `removed` are the cells that became non-solid.
-pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, budget: usize) -> Vec<Vec<IVec3>> {
+pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, budget: usize, budget_hits: &mut u64) -> Vec<Vec<IVec3>> {
     let mut out: Vec<Vec<IVec3>> = vec![];
     let mut claimed: HashSet<IVec3> = HashSet::default();
     let mut anchored: HashSet<IVec3> = HashSet::default();
@@ -148,11 +152,15 @@ pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, b
             if gone.contains(&s) || claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
                 continue;
             }
-            if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored, &mut memo) {
-                claimed.extend(cells.iter().copied());
-                if !cells.is_empty() {
-                    out.push(cells);
+            match component_cached(world, s, anchor_y, budget, &mut anchored, &mut memo) {
+                Support::Detached(cells) => {
+                    claimed.extend(cells.iter().copied());
+                    if !cells.is_empty() {
+                        out.push(cells);
+                    }
                 }
+                Support::BudgetExceeded => *budget_hits += 1,
+                Support::Anchored => {}
             }
         }
     }
@@ -160,7 +168,7 @@ pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, b
 }
 
 /// Components containing any of `seeds` (e.g. freshly placed cells) that have no support.
-pub fn detached_from_seeds(world: &World, seeds: &[IVec3], anchor_y: i32, budget: usize) -> Vec<Vec<IVec3>> {
+pub fn detached_from_seeds(world: &World, seeds: &[IVec3], anchor_y: i32, budget: usize, budget_hits: &mut u64) -> Vec<Vec<IVec3>> {
     let mut out = vec![];
     let mut claimed: HashSet<IVec3> = HashSet::default();
     let mut anchored: HashSet<IVec3> = HashSet::default();
@@ -169,11 +177,15 @@ pub fn detached_from_seeds(world: &World, seeds: &[IVec3], anchor_y: i32, budget
         if claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
             continue;
         }
-        if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored, &mut memo) {
-            claimed.extend(cells.iter().copied());
-            if !cells.is_empty() {
-                out.push(cells);
+        match component_cached(world, s, anchor_y, budget, &mut anchored, &mut memo) {
+            Support::Detached(cells) => {
+                claimed.extend(cells.iter().copied());
+                if !cells.is_empty() {
+                    out.push(cells);
+                }
             }
+            Support::BudgetExceeded => *budget_hits += 1,
+            Support::Anchored => {}
         }
     }
     out
@@ -209,10 +221,10 @@ mod tests {
         w.apply_edit(4, EditShape::Box { min: IVec3::new(8, 20, 10), max: IVec3::new(44, 22, 12) }, PLANKS);
         let (_, cs) = w.apply_edit(5, EditShape::Box { min: IVec3::new(10, 8, 10), max: IVec3::new(12, 9, 12) }, AIR);
         let removed: Vec<IVec3> = cs.cells.iter().map(|c| c.0).collect();
-        assert!(detached_after_removal(&w, &removed, 0, 100_000).is_empty());
+        assert!(detached_after_removal(&w, &removed, 0, 100_000, &mut 0).is_empty());
         let (_, cs) = w.apply_edit(6, EditShape::Box { min: IVec3::new(40, 8, 10), max: IVec3::new(42, 9, 12) }, AIR);
         let removed: Vec<IVec3> = cs.cells.iter().map(|c| c.0).collect();
-        let parts = detached_after_removal(&w, &removed, 0, 100_000);
+        let parts = detached_after_removal(&w, &removed, 0, 100_000, &mut 0);
         assert_eq!(parts.len(), 1, "beam + upper post stubs form one component");
         // beam 36*2*2 + two post stubs 2*2*11
         assert_eq!(parts[0].len(), 36 * 2 * 2 + 2 * (2 * 2 * 11));

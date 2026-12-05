@@ -262,12 +262,16 @@ impl Sim {
         }
         let removed: Vec<IVec3> =
             cs.cells.iter().filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new)).map(|c| c.0).collect();
-        let mut parts = if removed.is_empty() { vec![] } else { crate::support::detached_after_removal(&self.world, &removed, 0, SUPPORT_BUDGET) };
+        let mut parts = if removed.is_empty() {
+            vec![]
+        } else {
+            crate::support::detached_after_removal(&self.world, &removed, 0, SUPPORT_BUDGET, &mut self.counters.support_budget_hits)
+        };
         if self.support_on_place {
             let placed: Vec<IVec3> = cs.cells.iter().filter(|(_, _, new)| crate::material::blocks_ray(*new)).map(|c| c.0).collect();
             if !placed.is_empty() {
                 let taken: std::collections::HashSet<IVec3> = parts.iter().flatten().copied().collect();
-                for part in crate::support::detached_from_seeds(&self.world, &placed, 0, SUPPORT_BUDGET) {
+                for part in crate::support::detached_from_seeds(&self.world, &placed, 0, SUPPORT_BUDGET, &mut self.counters.support_budget_hits) {
                     if !part.iter().any(|c| taken.contains(c)) {
                         parts.push(part);
                     }
