@@ -268,6 +268,69 @@ fn hash3(p: vec3<i32>) -> f32 {
     return f32(h & 0xFFFFu) / 65535.0;
 }
 
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    let q = vec2<u32>(vec2<i32>(p));
+    var h = q.x * 1597334677u ^ q.y * 3812015801u;
+    h ^= h >> 15u;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12u;
+    let a = f32(h & 0xFFFFu) / 65535.0;
+    let b = f32(h >> 16u) / 65535.0;
+    return vec2<f32>(a, b);
+}
+
+// One layer of moving light lines: the F2 - F1 edge distance of a Voronoi
+// pattern whose feature points circle slowly. Bright where cells meet.
+fn caustic_layer(p: vec2<f32>, t: f32) -> f32 {
+    let ip = floor(p);
+    let fp = p - ip;
+    var d1 = 8.0;
+    var d2 = 8.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let g = vec2<f32>(f32(i), f32(j));
+            let r = hash22(ip + g);
+            let o = vec2<f32>(0.5) + 0.38 * vec2<f32>(sin(t * (0.7 + 0.5 * r.y) + 6.2831 * r.x), cos(t * (0.6 + 0.5 * r.x) + 6.2831 * r.y));
+            let v = g + o - fp;
+            let d = dot(v, v);
+            if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) { d2 = d; }
+        }
+    }
+    let e = sqrt(d2) - sqrt(d1);
+    return pow(1.0 - smoothstep(0.0, 0.32, e), 3.0);
+}
+
+// Caustic brightness at a surface point p (10 cm units, xz), 0..~2.
+fn caustics(p: vec2<f32>, t: f32) -> f32 {
+    let a = caustic_layer(p * 0.42 + vec2<f32>(t * 0.05, t * 0.03), t * 0.9);
+    let b = caustic_layer(p * 0.61 + vec2<f32>(-t * 0.04, t * 0.06) + vec2<f32>(17.3, 5.1), t * 1.1 + 2.0);
+    return a + b;
+}
+
+// Calm water surface normal: a few directional waves, analytic gradient.
+fn water_normal(p: vec2<f32>, t: f32, dist: f32) -> vec3<f32> {
+    var g = vec2<f32>(0.0);
+    // (direction xy, wavenumber per 10 cm, amplitude); speeds in sp
+    let w0 = vec4<f32>(0.8, 0.6, 0.55, 0.010);
+    let w1 = vec4<f32>(-0.4, 0.92, 0.95, 0.007);
+    let w2 = vec4<f32>(0.2, -0.98, 1.6, 0.005);
+    let w3 = vec4<f32>(-0.9, -0.43, 2.4, 0.003);
+    let ws = array<vec4<f32>, 4>(w0, w1, w2, w3);
+    let sp = vec4<f32>(1.1, 1.5, 2.1, 2.7);
+    // flatten with distance: at grazing angles the fresnel term turns any
+    // slope into bright bands, and small waves would shimmer
+    let fade_big = 1.0 / (1.0 + dist * 0.012);
+    let fade_small = 1.0 / (1.0 + dist * 0.035);
+    for (var k = 0; k < 4; k++) {
+        let w = ws[k];
+        let d = normalize(w.xy);
+        let ph = dot(p, d) * w.z + t * sp[k];
+        let a = w.w * w.z * select(fade_big, fade_small, k >= 2);
+        g += d * (a * cos(ph) * 10.0);
+    }
+    return normalize(vec3<f32>(-g.x, 1.0, -g.y));
+}
+
 fn sky(d: vec3<f32>) -> vec3<f32> {
     let sun = normalize(P.sun_dir.xyz);
     let up = clamp(d.y, -1.0, 1.0);
@@ -426,12 +489,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // strata tint for stone / dirt by height
             albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) / dm * 0.21);
 
+            // under water: the hit lies past the view ray's water entry and
+            // before its exit (the exit is the hit itself on the bottom)
+            let submerged = h.water_t >= 0.0 && h.water_t < h.t && (h.water_x < 0.0 || h.water_x >= h.t - 0.01);
             var shadow = 1.0;
+            var sun_path = -1.0; // sunlight's path through water, cells
             let ndl = max(dot(n, sun), 0.0);
             if (P.misc.y != 0 && ndl > 0.0) {
                 let sp = hp + n * 0.002;
                 let sh = trace(sp, sun, max_steps);
                 if (sh.hit || trace_bodies(sp, sun, max_steps, INF).hit) { shadow = 0.0; }
+                if (submerged && sh.water_t >= 0.0 && sh.water_x >= 0.0) { sun_path = sh.water_x - sh.water_t; }
+            }
+            var sun_tint = vec3<f32>(1.0);
+            if (submerged) {
+                // depth below the surface the view ray entered through
+                let surf_y = o.y + dir.y * h.water_t;
+                let vd = max(surf_y - hp.y, 0.0);
+                if (sun_path < 0.0) { sun_path = vd / max(sun.y, 0.2); }
+                let sd = sun_path / dm; // 10 cm units
+                sun_tint = exp(-sd * vec3<f32>(0.045, 0.018, 0.014));
+                // caustics: sample the pattern where this sunbeam crossed the surface
+                let q = hp + sun * sun_path;
+                let c = caustics(q.xz / dm, time);
+                let near = clamp(sd * 1.5, 0.0, 1.0) * exp(-sd * 0.025);
+                sun_tint *= 0.6 + 1.5 * c * near;
             }
             var ao = 1.0;
             if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0))) {
@@ -439,7 +521,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), n.y * 0.5 + 0.5);
             let bounce = vec3<f32>(0.16, 0.13, 0.08) * max(-n.y, 0.0);
-            var light = vec3<f32>(3.0, 2.75, 2.35) * ndl * shadow + (sky_amb + bounce) * ao * 1.1;
+            var light = vec3<f32>(3.0, 2.75, 2.35) * sun_tint * ndl * shadow + (sky_amb + bounce) * ao * 1.1;
             col = albedo * light;
             if (h.mat == MAT_GLOW) {
                 col = albedo * 2.5;
@@ -473,24 +555,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         col = sky(dir);
     }
 
-    // water: absorption along the submerged segment + fresnel sky reflection
+    // water: clear turquoise body (absorption + in-scatter along the
+    // submerged segment), a rippled surface with fresnel sky reflection
+    // and sun glints, and a foam line where the water is very shallow
     if (h.water_t >= 0.0 && mode == 0 && (!h.hit || h.water_t < h.t)) {
         var t_end = select(h.water_t + 400.0 * dm, h.t, h.hit);
         if (h.water_x >= 0.0) { t_end = min(t_end, h.water_x); } // camera under water: up to the exit surface
         let depth = max(t_end - h.water_t, 0.0) / dm;
-        let absorb = exp(-depth * vec3<f32>(0.060, 0.030, 0.022));
-        let scatter = vec3<f32>(0.02, 0.08, 0.10);
-        col = col * absorb + scatter * (vec3<f32>(1.0) - absorb);
-        // surface only when entering from above
-        let wp = (o + dir * h.water_t) / dm;
-        let w1 = sin(wp.x * 0.35 + time * 1.7) + sin(wp.z * 0.27 - time * 1.3);
-        let w2 = sin((wp.x + wp.z) * 0.6 + time * 2.3);
-        let wn = normalize(vec3<f32>(w1 * 0.05 + w2 * 0.03, 1.0, w2 * 0.05 - w1 * 0.02));
-        let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
-        let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
-        let refl = sky(reflect(dir, wn));
+        let absorb = exp(-depth * vec3<f32>(0.050, 0.016, 0.013));
+        let ext = 1.0 - exp(-depth * 0.035);
+        let deep = vec3<f32>(0.010, 0.075, 0.115);
+        let shallow = vec3<f32>(0.020, 0.230, 0.210);
+        let scatter = mix(shallow, deep, clamp(depth / 40.0, 0.0, 1.0));
+        col = col * absorb * (1.0 - ext * 0.6) + scatter * ext * 1.3;
         let from_above = h.water_t > 1e-3 && dir.y < 0.0;
-        col = mix(col, refl, fres * select(0.0, 1.0, from_above));
+        if (from_above) {
+            let wp = (o + dir * h.water_t) / dm;
+            let wn = water_normal(wp.xz, time, h.water_t / dm);
+            let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
+            let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
+            let rd = reflect(dir, wn);
+            var refl = sky(rd);
+            // soft sun highlight; the sky's own sun disc gives the sharp glint
+            let hv = normalize(sun - dir);
+            let spec = pow(max(dot(wn, hv), 0.0), 220.0) * 0.5;
+            col = mix(col, refl, fres) + vec3<f32>(1.0, 0.9, 0.7) * spec;
+            // waterline foam: the bottom or a wall is within a few cm below
+            if (h.hit) {
+                let vdepth = (t_end - h.water_t) * -dir.y / dm; // 10 cm units
+                let foam_n = caustic_layer(wp.xz * 1.7, time * 0.6);
+                let f = (1.0 - smoothstep(0.03, 0.3, vdepth)) * (0.2 + 0.8 * foam_n);
+                let lit = vec3<f32>(0.95, 0.97, 1.0) * (0.55 + 0.6 * max(sun.y, 0.0));
+                col = mix(col, lit, clamp(f, 0.0, 0.85));
+            }
+        }
     }
 
     // aerial perspective

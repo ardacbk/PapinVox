@@ -827,6 +827,12 @@ fn shots(dir: &str) {
     let _ = bridge_z;
     take(&mut app, &mut renderer, "01_genel", overview.clone(), 0);
     take(&mut app, &mut renderer, "02_kopru_dere", bridge.clone(), 0);
+    // close look down into still, shallow water: colour, ripples, caustics
+    let wx = mid.x - 90.0 * s;
+    let wz = voxel_core::gen::stream_center_z(&app.params, wx);
+    let wl = app.params.wl() as f32;
+    let still = Camera::look_at(Vec3::new(wx - 14.0 * s, wl + 14.0 * s, wz - 10.0 * s), Vec3::new(wx + 6.0 * s, wl - 4.0 * s, wz + 2.0 * s), 70.0);
+    take(&mut app, &mut renderer, "02b_durgun_su_yakin", still, 0);
     take(&mut app, &mut renderer, "03_adim_isi_haritasi", overview.clone(), 1);
     // dig a crater + build a small tower in front of the bridge camera, then re-render
     let gx = mid.x as i32 - 150 * r;
@@ -1171,11 +1177,16 @@ profile,frame,ms
         app.params.seed,
         voxel_core::gen::GENERATOR_VERSION
     );
-    for (label, scale, shadows, ao, bodies) in [
-        ("tam kalite", 1.0f32, true, true, false),
-        ("gölgesiz", 1.0, false, true, false),
-        ("0.5 ölçek", 0.5, true, true, false),
-        ("16 gövde", 1.0, true, true, true),
+    // looking down into the stream: the water-shading worst case
+    let wx = mid.x - 90.0 * app.params.res as f32;
+    let wz = voxel_core::gen::stream_center_z(&app.params, wx);
+    let wl = app.params.wl() as f32;
+    for (label, scale, shadows, ao, bodies, water) in [
+        ("tam kalite", 1.0f32, true, true, false, false),
+        ("gölgesiz", 1.0, false, true, false, false),
+        ("0.5 ölçek", 0.5, true, true, false, false),
+        ("su yakın", 1.0, true, true, false, true),
+        ("16 gövde", 1.0, true, true, true, false),
     ] {
         if bodies {
             // 16 rotated 1.6 m blocks (mixed materials, hollow centre) in the camera's view
@@ -1219,7 +1230,12 @@ profile,frame,ms
             let a = f as f32 / 240.0 * std::f32::consts::TAU;
             let s = app.params.res as f32;
             let pos = mid + Vec3::new(a.cos() * 260.0, 120.0 + (a * 2.0).sin() * 40.0, a.sin() * 260.0) * s;
-            let cam = Camera::look_at(pos, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0);
+            let cam = if water {
+                let c = Vec3::new(wx + a.cos() * 6.0 * s, wl, wz + a.sin() * 3.0 * s);
+                Camera::look_at(c + Vec3::new(-14.0, 14.0, -10.0) * s, c + Vec3::new(6.0, -4.0, 2.0) * s, 70.0)
+            } else {
+                Camera::look_at(pos, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0)
+            };
             let t = Instant::now();
             renderer.render(&device, &queue, &view, &cam, w as f32 / h as f32, &settings, f);
             device.poll(wgpu::Maintain::Wait);
