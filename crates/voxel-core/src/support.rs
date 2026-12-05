@@ -7,42 +7,37 @@
 //!   cell usually proves support in ~height steps instead of flooding terrain.
 //! * Detached parts become rigid bodies: see [`crate::body`] and [`crate::physics`].
 
+pub use crate::fasthash::CellHasher;
 use crate::material::blocks_ray;
 use crate::world::{Brick, MaterialId, World, BRICK};
 use glam::IVec3;
-use std::hash::{BuildHasherDefault, Hasher};
-
-/// Small, fast, deterministic hasher for cell sets (FxHash-style).
-#[derive(Default)]
-pub struct CellHasher(u64);
-
-impl Hasher for CellHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(b as u64);
-        }
-    }
-    fn write_u32(&mut self, v: u32) {
-        self.write_u64(v as u64);
-    }
-    fn write_i32(&mut self, v: i32) {
-        self.write_u64(v as u32 as u64);
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-}
+use std::hash::BuildHasherDefault;
 
 pub type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<CellHasher>>;
+
+/// Columns already shown to end in a gap: (x, z) → (gap y, top y); every cell
+/// in `gap+1 ..= top` sits on the same solid run, so its column fails too.
+pub type ColumnMemo = std::collections::HashMap<(i32, i32), (i32, i32), BuildHasherDefault<CellHasher>>;
 
 /// Exact shortcut: is the straight column below `p` solid down to the floor
 /// (or into unloaded space)? A vertical run of solid cells is face-connected,
 /// so this proves `p` anchored. Uniform solid bricks are skipped whole.
-fn column_anchored(world: &World, p: IVec3, anchor_y: i32) -> bool {
+fn column_anchored(world: &World, p: IVec3, anchor_y: i32, memo: &mut ColumnMemo) -> bool {
+    if let Some(&(gap, top)) = memo.get(&(p.x, p.z)) {
+        if p.y > gap && p.y <= top {
+            return false;
+        }
+    }
     let mut y = p.y;
+    let fail = |memo: &mut ColumnMemo, gap: i32| {
+        let e = memo.entry((p.x, p.z)).or_insert((gap, p.y));
+        if e.0 == gap {
+            e.1 = e.1.max(p.y);
+        } else {
+            *e = (gap, p.y);
+        }
+        false
+    };
     loop {
         if y <= anchor_y {
             return true;
@@ -51,17 +46,17 @@ fn column_anchored(world: &World, p: IVec3, anchor_y: i32) -> bool {
         let gb = q.div_euclid(IVec3::splat(BRICK));
         match world.brick(gb) {
             None => return true,
-            Some(Brick::Empty) => return false,
+            Some(Brick::Empty) => return fail(memo, y),
             Some(Brick::Uniform(m)) => {
                 if !blocks_ray(*m) {
-                    return false;
+                    return fail(memo, y);
                 }
                 y = gb.y * BRICK - 1;
             }
             Some(b) => {
                 let l = q - gb * BRICK;
                 if !blocks_ray(b.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize)) {
-                    return false;
+                    return fail(memo, y);
                 }
                 y -= 1;
             }
@@ -93,12 +88,12 @@ pub fn is_bonding(m: MaterialId) -> bool {
 
 /// Explore the component containing `start`.
 pub fn component(world: &World, start: IVec3, anchor_y: i32, budget: usize) -> Support {
-    component_cached(world, start, anchor_y, budget, &mut HashSet::default())
+    component_cached(world, start, anchor_y, budget, &mut HashSet::default(), &mut ColumnMemo::default())
 }
 
 /// Like [`component`], but reuses and extends a set of cells already proven
 /// to be anchored, so many seeds from one edit share the work.
-pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usize, anchored: &mut HashSet<IVec3>) -> Support {
+pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usize, anchored: &mut HashSet<IVec3>, memo: &mut ColumnMemo) -> Support {
     if anchored.contains(&start) {
         return Support::Anchored;
     }
@@ -109,7 +104,7 @@ pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usiz
     let mut stack = vec![start];
     seen.insert(start);
     while let Some(p) = stack.pop() {
-        if p.y <= anchor_y || column_anchored(world, p, anchor_y) {
+        if p.y <= anchor_y || column_anchored(world, p, anchor_y, memo) {
             anchored.extend(seen);
             return Support::Anchored;
         }
@@ -122,11 +117,12 @@ pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usiz
             if seen.contains(&q) {
                 continue;
             }
-            if !world.is_loaded(q) || anchored.contains(&q) {
+            let v = world.get(q);
+            if v == crate::world::Voxel::Unloaded || anchored.contains(&q) {
                 anchored.extend(seen);
                 return Support::Anchored;
             }
-            if is_bonding(world.material(q)) {
+            if matches!(v, crate::world::Voxel::Solid(m) if is_bonding(m)) {
                 seen.insert(q);
                 stack.push(q);
             }
@@ -143,6 +139,7 @@ pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, b
     let mut out: Vec<Vec<IVec3>> = vec![];
     let mut claimed: HashSet<IVec3> = HashSet::default();
     let mut anchored: HashSet<IVec3> = HashSet::default();
+    let mut memo = ColumnMemo::default();
     // interior cells of a big removal only border other removed cells
     let gone: HashSet<IVec3> = removed.iter().copied().collect();
     for &r in removed {
@@ -151,7 +148,7 @@ pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, b
             if gone.contains(&s) || claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
                 continue;
             }
-            if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored) {
+            if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored, &mut memo) {
                 claimed.extend(cells.iter().copied());
                 if !cells.is_empty() {
                     out.push(cells);
@@ -167,11 +164,12 @@ pub fn detached_from_seeds(world: &World, seeds: &[IVec3], anchor_y: i32, budget
     let mut out = vec![];
     let mut claimed: HashSet<IVec3> = HashSet::default();
     let mut anchored: HashSet<IVec3> = HashSet::default();
+    let mut memo = ColumnMemo::default();
     for &s in seeds {
         if claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
             continue;
         }
-        if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored) {
+        if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored, &mut memo) {
             claimed.extend(cells.iter().copied());
             if !cells.is_empty() {
                 out.push(cells);

@@ -334,7 +334,7 @@ pub struct ChangeSet {
 
 #[derive(Default)]
 pub struct World {
-    chunks: HashMap<IVec3, Chunk>,
+    chunks: crate::fasthash::FastMap<IVec3, Chunk>,
     pub revision: u64,
     applied_ops: std::collections::HashSet<u64>,
     /// Bricks changed since last drain (for GPU upload).

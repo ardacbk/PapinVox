@@ -23,7 +23,7 @@
 use crate::material::{blocks_ray, ids::WATER};
 use crate::world::{Brick, ChangeSet, MaterialId, World, AIR, BRICK, CHUNK};
 use glam::IVec3;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Volume of one open 10 cm sub-cell.
 pub const UNIT: u16 = 64;
@@ -105,7 +105,7 @@ impl Geo {
 }
 
 pub struct Water {
-    chunks: HashMap<IVec3, WChunk>,
+    chunks: crate::fasthash::FastMap<IVec3, WChunk>,
     active: BTreeSet<(i32, i32, i32)>,
     render_dirty: BTreeSet<(i32, i32, i32)>,
     /// Current total (units). Invariant: total = initial + sources − sinks.
@@ -179,7 +179,7 @@ fn sub(i: usize) -> IVec3 {
 impl Water {
     pub fn new() -> Self {
         Self {
-            chunks: HashMap::new(),
+            chunks: Default::default(),
             active: BTreeSet::new(),
             render_dirty: BTreeSet::new(),
             total: 0,
