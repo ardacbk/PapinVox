@@ -35,6 +35,8 @@ struct Body {
 @group(0) @binding(7) var<storage, read> bodies: array<Body>;
 
 const UNIFORM_BIT: u32 = 0x80000000u;
+// empty brick in an empty 4x4x4-brick group (world grid only)
+const EMPTY_GROUP: u32 = 0x40000000u;
 const PACKED_FULL: u32 = 0x100000u; // voxel_core::packed::FULL_BIT
 const MAT_WATER: u32 = 9u;
 const MAT_GLOW: u32 = 11u;
@@ -95,7 +97,7 @@ fn brick_entry(b: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
 fn mat_at(c: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
     let b = vec3<i32>(floor(vec3<f32>(c) / 8.0));
     let e = brick_entry(b, d, ibase);
-    if (e == 0u) {
+    if (e == 0u || e == EMPTY_GROUP) {
         return 0u;
     }
     return cell_mat(e, c - b * 8);
@@ -164,6 +166,24 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
     var steps = 0u;
     loop {
         let entry = bindex[ibase + u32(bcell.x + bcell.y * dims.x + bcell.z * dims.x * dims.y)];
+        if (entry == EMPTY_GROUP) {
+            // step over the whole empty group of 4x4x4 bricks
+            steps += 1u;
+            if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
+            let group = vec3<i32>(floor(vec3<f32>(bcell) / 4.0));
+            let tg = next_t(group, 32, step, o, inv);
+            let mg = min(tg.x, min(tg.y, tg.z));
+            let gmask = tg == vec3<f32>(mg);
+            t = mg;
+            let glo = (group + step * select(vec3<i32>(0), vec3<i32>(1), gmask)) * 4;
+            normal = first_axis_normal(gmask, step);
+            bcell = clamp(cell_at((o + d * t) / 8.0, step), glo, glo + vec3<i32>(3));
+            if (any(bcell < vec3<i32>(0)) || any(bcell >= dims)) {
+                h.steps = steps;
+                return h;
+            }
+            continue;
+        }
         if (entry != 0u) {
             let base = bcell * 8;
             var c = clamp(cell_at(o + d * t, step) - base, vec3<i32>(0), vec3<i32>(7));

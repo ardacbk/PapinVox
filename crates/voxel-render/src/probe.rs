@@ -340,7 +340,7 @@ mod tests {
         let full_records = grid
             .index
             .iter()
-            .filter(|&&e| e != 0 && e & voxel_core::raycast::UNIFORM_BIT == 0)
+            .filter(|&&e| e != 0 && e != voxel_core::raycast::EMPTY_GROUP && e & voxel_core::raycast::UNIFORM_BIT == 0)
             .filter(|&&e| grid.pool[e as usize - 1] & voxel_core::packed::FULL_BIT != 0)
             .count();
         assert!(full_records > 0, "FULL records were not exercised");

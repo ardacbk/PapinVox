@@ -190,6 +190,19 @@ pub fn raycast_reference(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3, d: Ve
 ///   (layout in [`crate::packed`]).
 pub const UNIFORM_BIT: u32 = 0x8000_0000;
 
+/// World-grid entry of an empty brick whose whole group of 4³ bricks (one
+/// chunk-sized block of the grid, counted from the grid origin) is empty. The
+/// traversal then steps over the whole group at once. Body grids never use it.
+pub const EMPTY_GROUP: u32 = 0x4000_0000;
+
+/// Bricks per side of a skip group.
+pub const GROUP: i32 = 4;
+
+#[inline]
+fn is_empty_entry(e: u32) -> bool {
+    e == 0 || e == EMPTY_GROUP
+}
+
 /// What must be uploaded after an update.
 #[derive(Debug, Clone, Default)]
 pub struct Upload {
@@ -230,15 +243,25 @@ pub struct GpuGrid {
     pub body_index: Vec<u32>,
     pub body_slots: Vec<BodySlot>,
     body_records: Vec<(u32, u32)>,
+    /// Grid size in skip groups.
+    gdims: IVec3,
+    /// Non-empty bricks per skip group.
+    group_fill: Vec<u16>,
+    /// Entries rewritten as a side effect of a group changing state.
+    touched: Vec<u32>,
 }
 
 impl GpuGrid {
     pub fn new(origin_brick: IVec3, dims: IVec3) -> Self {
         let n = (dims.x * dims.y * dims.z) as usize;
+        let gdims = (dims + IVec3::splat(GROUP - 1)) / GROUP;
         Self {
             origin_brick,
             dims,
-            index: vec![0; n],
+            index: vec![EMPTY_GROUP; n],
+            gdims,
+            group_fill: vec![0; (gdims.x * gdims.y * gdims.z) as usize],
+            touched: Vec::new(),
             pool: Vec::new(),
             alloc: HashMap::new(),
             free: HashMap::new(),
@@ -258,6 +281,7 @@ impl GpuGrid {
                 }
             }
         }
+        g.touched.clear();
         g
     }
 
@@ -393,22 +417,72 @@ impl GpuGrid {
             }
             Brick::Mixed(_) => unreachable!(),
         };
-        self.index[li as usize] = entry;
+        let local = gb - self.origin_brick;
+        let g = self.group_linear(local);
+        let was = !is_empty_entry(self.index[li as usize]);
+        let now = entry != 0;
+        if was != now {
+            if now {
+                self.group_fill[g] += 1;
+                if self.group_fill[g] == 1 {
+                    self.fill_group(local, 0);
+                }
+            } else {
+                self.group_fill[g] -= 1;
+                if self.group_fill[g] == 0 {
+                    self.fill_group(local, EMPTY_GROUP);
+                }
+            }
+        }
+        self.index[li as usize] = if entry == 0 && self.group_fill[g] == 0 { EMPTY_GROUP } else { entry };
         Some((li, range, grew))
+    }
+
+    #[inline]
+    fn group_linear(&self, local: IVec3) -> usize {
+        let q = local / GROUP;
+        (q.x + q.y * self.gdims.x + q.z * self.gdims.x * self.gdims.y) as usize
+    }
+
+    /// Set every empty entry of the group holding `local` to `v` (0 or EMPTY_GROUP).
+    fn fill_group(&mut self, local: IVec3, v: u32) {
+        let lo = (local / GROUP) * GROUP;
+        let hi = (lo + IVec3::splat(GROUP)).min(self.dims);
+        for z in lo.z..hi.z {
+            for y in lo.y..hi.y {
+                for x in lo.x..hi.x {
+                    let li = (x + y * self.dims.x + z * self.dims.x * self.dims.y) as u32;
+                    if is_empty_entry(self.index[li as usize]) && self.index[li as usize] != v {
+                        self.index[li as usize] = v;
+                        self.touched.push(li);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Number of skip groups with no bricks (for stats).
+    pub fn empty_groups(&self) -> usize {
+        self.group_fill.iter().filter(|&&n| n == 0).count()
     }
 
     /// Apply a list of changed global bricks; returns what must be uploaded.
     pub fn update(&mut self, world: &World, bricks: &[IVec3]) -> Upload {
         let mut up = Upload::default();
+        let mut lis = Vec::with_capacity(bricks.len());
         for &b in bricks {
             if let Some((li, range, grew)) = self.set_brick(world, b) {
-                up.index_entries.push((li, self.index[li as usize]));
+                lis.push(li);
                 if let Some(r) = range {
                     up.pool_ranges.push(r);
                 }
                 up.pool_grew |= grew;
             }
         }
+        lis.append(&mut self.touched);
+        lis.sort_unstable();
+        lis.dedup();
+        up.index_entries = lis.into_iter().map(|li| (li, self.index[li as usize])).collect();
         self.uploaded_bytes_last = up.index_entries.len() * 4 + up.pool_ranges.iter().map(|r| r.1 as usize * 4).sum::<usize>();
         up
     }
@@ -430,7 +504,7 @@ impl GpuGrid {
             None => AIR,
             Some(li) => {
                 let e = self.index[li as usize];
-                if e == 0 {
+                if is_empty_entry(e) {
                     AIR
                 } else {
                     self.cell_mat(e, c - b * 8)
@@ -462,6 +536,26 @@ impl GpuGrid {
         loop {
             let li = (bcell.x + bcell.y * self.dims.x + bcell.z * self.dims.x * self.dims.y) as usize;
             let entry = self.index[li];
+            if entry == EMPTY_GROUP {
+                // step over the whole empty group
+                steps += 1;
+                if steps > max_steps {
+                    return RayResult::StepLimit;
+                }
+                let group = bcell.div_euclid(IVec3::splat(GROUP));
+                let tm = next_t(group, GROUP * BRICK, step, o, inv);
+                let (tn, mask, first) = advance(tm);
+                t = tn;
+                let ng = group + step * mask;
+                normal = IVec3::ZERO;
+                normal[first] = -step[first];
+                let glo = ng * GROUP;
+                bcell = cell_at((o + d * t) / 8.0, step).clamp(glo, glo + IVec3::splat(GROUP - 1));
+                if bcell.cmplt(IVec3::ZERO).any() || bcell.cmpge(self.dims).any() {
+                    return RayResult::Miss;
+                }
+                continue;
+            }
             if entry != 0 {
                 let p = o + d * t;
                 let base = bcell * 8;
@@ -615,6 +709,49 @@ mod tests {
             }
         }
         assert!(hits > 3000, "scene should be hit often, got {hits}");
+    }
+
+    /// Empty groups stay correct under edits: blocks placed in empty sky and
+    /// later removed leave the same index as a fresh build, and rays through
+    /// skipped groups still match the reference.
+    #[test]
+    fn empty_group_skip_follows_edits() {
+        let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, ..Default::default() };
+        let mut w = generate_world(&p);
+        let dims = p.chunks * 4;
+        let mut g = GpuGrid::from_world(&w, IVec3::ZERO, dims);
+        assert!(g.empty_groups() > 0, "sky should have empty groups");
+        w.drain_dirty_bricks();
+        let mut rng = Rng::new(7);
+        for i in 0..40u64 {
+            let c = IVec3::new((rng.f32() * 96.0) as i32, 140 + (rng.f32() * 100.0) as i32, (rng.f32() * 96.0) as i32);
+            w.apply_edit(i + 1, EditShape::Sphere { center: c, radius: 1.0 + rng.f32() * 5.0 }, STONE);
+            if i % 3 == 2 {
+                // clear some of them again
+                w.apply_edit(i + 1000, EditShape::Sphere { center: c, radius: 7.0 }, AIR);
+            }
+            let dirty = w.drain_dirty_bricks();
+            let up = g.update(&w, &dirty);
+            for &(li, e) in &up.index_entries {
+                assert_eq!(g.index[li as usize], e);
+            }
+        }
+        let fresh = GpuGrid::from_world(&w, IVec3::ZERO, dims);
+        assert_eq!(g.index.iter().map(|&e| e == EMPTY_GROUP).collect::<Vec<_>>(), fresh.index.iter().map(|&e| e == EMPTY_GROUP).collect::<Vec<_>>());
+        let (lo, hi) = (IVec3::ZERO, dims * 8);
+        for i in 0..5_000 {
+            let o = Vec3::new(rng.f32() * 140.0 - 22.0, 120.0 + rng.f32() * 180.0, rng.f32() * 140.0 - 22.0);
+            let d = Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, rng.f32() - 0.5).normalize();
+            let a = raycast_reference(&w, lo, hi, o, d, 10_000);
+            let b = g.raycast(o, d, 10_000);
+            match (a, b) {
+                (RayResult::Hit(x), RayResult::Hit(y)) => {
+                    assert_eq!((x.cell, x.normal), (y.cell, y.normal), "ray {i}");
+                    assert!((x.t - y.t).abs() <= 0.01, "ray {i}");
+                }
+                (x, y) => assert_eq!(x, y, "ray {i}"),
+            }
+        }
     }
 
     /// P03-T03: a single-brick edit uploads only that brick + its index entry.
