@@ -310,7 +310,7 @@ impl App {
         let p = self.cam.pos * VOXEL_SIZE_M;
         let modes = ["", " [adım ısı haritası]", " [normaller]", " [derinlik]"];
         g.window.set_title(&format!(
-            "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | malzeme: {} | fırça r={} | rev {} | upload {} B | düşen {} (toplam kopan {}){} {}",
+            "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | {} | malzeme: {} | fırça r={}{} | rev {} | upload {} B | düşen {} (toplam kopan {}){}{} {}",
             if avg > 0.0 { 1000.0 / avg } else { 0.0 },
             avg,
             p95,
@@ -319,13 +319,16 @@ impl App {
             p.x,
             p.y,
             p.z,
+            if self.player.is_some() { "yürüme" } else { "uçuş" },
             mat,
             self.brush,
+            if self.cube_brush { " küp" } else { "" },
             self.sim.world.revision,
             g.renderer.uploads.last_bytes,
             self.sim.bodies.len(),
             self.sim.counters.detached_clusters,
             modes[self.settings.debug_mode as usize],
+            if self.sim.support_on_place { " [K: yerleştirmede destek]" } else { "" },
             self.status
         ));
     }
@@ -947,6 +950,9 @@ fn main() {
         shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
         return;
     }
+    println!("Kontroller: tıkla=fareyi yakala, Esc=bırak | WASD/Space/C/Shift hareket | F yürüme modu | sol/sağ tık kaz/ekle | 1-9 veya tekerlek malzeme");
+    println!("            [ ] fırça yarıçapı, B küre/küp | Ctrl+Z geri al | K yerleştirmede destek | F5/F9 kaydet/yükle");
+    println!("            F1-F4 görünümler | G gölge, O AO, R ölçek, V vsync | T/Y güneş | P sayaçlar");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
     let mut app = App::new();
