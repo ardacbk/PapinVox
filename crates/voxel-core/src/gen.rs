@@ -8,7 +8,7 @@ use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::IVec3;
 
-pub const GENERATOR_VERSION: u32 = 1;
+pub const GENERATOR_VERSION: u32 = 2; // v2: bridge deck stops at the bank (no tunnel)
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -232,6 +232,10 @@ fn place_bridge(p: &GenParams, w: &mut World) {
     for z in zc - half_span..=zc + half_span {
         for x in x0..x1 {
             let q = IVec3::new(x, deck_y, z);
+            // stop where the bank rises above the deck instead of tunnelling into it
+            if column(p, x, z).0 > deck_y + 1 {
+                continue;
+            }
             if in_bounds(p, q) {
                 w.set_raw(q, PLANKS);
                 // clear headroom above the deck so it is walkable
@@ -242,6 +246,9 @@ fn place_bridge(p: &GenParams, w: &mut World) {
                     }
                 }
             }
+        }
+        if column(p, x0, z).0 > deck_y + 1 || column(p, x1 - 1, z).0 > deck_y + 1 {
+            continue;
         }
         // railings
         if (z - zc).rem_euclid(8) == 0 {
