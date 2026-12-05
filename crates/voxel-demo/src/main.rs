@@ -155,6 +155,9 @@ impl App {
         if !changes.is_empty() {
             self.sync_gpu();
         }
+        if !self.sim.bodies.is_empty() {
+            self.sync_gpu();
+        }
     }
 
     fn sync_gpu(&mut self) {
@@ -247,7 +250,7 @@ impl App {
         let p = self.cam.pos * VOXEL_SIZE_M;
         let modes = ["", " [adım ısı haritası]", " [normaller]", " [derinlik]"];
         g.window.set_title(&format!(
-            "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | malzeme: {} | fırça r={} | rev {} | upload {} B{} {}",
+            "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | malzeme: {} | fırça r={} | rev {} | upload {} B | düşen {} (toplam kopan {}){} {}",
             if avg > 0.0 { 1000.0 / avg } else { 0.0 },
             avg,
             p95,
@@ -260,6 +263,8 @@ impl App {
             self.brush,
             self.sim.world.revision,
             g.renderer.uploads.last_bytes,
+            self.sim.bodies.len(),
+            self.sim.counters.detached_clusters,
             modes[self.settings.debug_mode as usize],
             self.status
         ));
@@ -638,6 +643,52 @@ fn shots(dir: &str) {
     app.brush = 0;
     take(&mut app, &mut renderer, "04_kazi_ve_kule", look, 0);
     println!("sim: rev {} applied {} cells {}", app.sim.world.revision, app.sim.counters.commands_applied, app.sim.counters.cells_changed);
+
+    // Acceptance-scene first half: cut the footbridge's last supports.
+    let x0 = (app.params.chunks.x * 32) / 2 - 6;
+    let x1 = x0 + 12;
+    let zc = voxel_core::gen::stream_center_z(&app.params, (x0 + x1) as f32 * 0.5).round() as i32;
+    let deck = app.params.water_level + 14;
+    let cuts = [
+        EditShape::Box { min: IVec3::new(x0 - 1, deck - 2, zc - 30), max: IVec3::new(x1 + 1, deck + 12, zc - 27) },
+        EditShape::Box { min: IVec3::new(x0 - 1, deck - 2, zc + 27), max: IVec3::new(x1 + 1, deck + 12, zc + 30) },
+        EditShape::Box { min: IVec3::new(x0, app.params.water_level - 30, zc - 21), max: IVec3::new(x1, deck - 3, zc - 18) },
+        EditShape::Box { min: IVec3::new(x0, app.params.water_level - 30, zc + 19), max: IVec3::new(x1, deck - 3, zc + 22) },
+    ];
+    for shape in cuts {
+        let op_id = app.next_op;
+        app.next_op += 1;
+        app.sim.submit(Command::Edit { op_id, shape, material: AIR });
+    }
+    let t = Instant::now();
+    app.sim.step();
+    println!(
+        "bridge cut: detached clusters {} ({} cells), support search {:.1} ms",
+        app.sim.counters.detached_clusters,
+        app.sim.counters.detached_cells,
+        t.elapsed().as_secs_f32() * 1000.0
+    );
+    // balance is measured after the player's cuts (which may dig water too)
+    let water_before = app.sim.world.material_counts().get(&voxel_core::material::ids::WATER).copied().unwrap_or(0);
+    for _ in 0..12 {
+        app.sim.step();
+    }
+    let dirty = app.sim.world.drain_dirty_bricks();
+    let up = app.grid.update(&app.sim.world, &dirty);
+    renderer.apply_upload(&device, &queue, &app.grid, &up);
+    let bcam = bridge_camera(&app.params);
+    take(&mut app, &mut renderer, "05_kopru_kesildi_dusuyor", bcam.clone(), 0);
+    let mut n = 0;
+    while !app.sim.bodies.is_empty() && n < 1200 {
+        app.sim.step();
+        n += 1;
+    }
+    let dirty = app.sim.world.drain_dirty_bricks();
+    let up = app.grid.update(&app.sim.world, &dirty);
+    renderer.apply_upload(&device, &queue, &app.grid, &up);
+    take(&mut app, &mut renderer, "06_kopru_dereye_dustu", bcam, 0);
+    let water_after = app.sim.world.material_counts().get(&voxel_core::material::ids::WATER).copied().unwrap_or(0);
+    println!("landed after {} more ticks; water cells before {} after {} (conserved: {})", n, water_before, water_after, water_before == water_after);
 }
 
 fn main() {

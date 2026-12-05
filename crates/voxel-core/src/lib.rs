@@ -7,6 +7,7 @@ pub mod material;
 pub mod raycast;
 pub mod rng;
 pub mod sim;
+pub mod support;
 pub mod world;
 
 pub use glam;

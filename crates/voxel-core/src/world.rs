@@ -306,20 +306,25 @@ impl World {
         if self.applied_ops.contains(&op_id) {
             return (EditStatus::Duplicate, ChangeSet { revision: self.revision, ..Default::default() });
         }
-        let cells = shape.cells();
+        let cells: Vec<(IVec3, MaterialId)> = shape.cells().into_iter().map(|p| (p, material)).collect();
         // Reject atomically if any cell is in an unloaded chunk.
-        if cells.iter().any(|&p| !self.chunks.contains_key(&split_cell(p).0)) {
+        if cells.iter().any(|&(p, _)| !self.chunks.contains_key(&split_cell(p).0)) {
             return (EditStatus::RejectedUnloaded, ChangeSet { revision: self.revision, ..Default::default() });
         }
         self.applied_ops.insert(op_id);
+        (EditStatus::Accepted, self.write_cells(&cells))
+    }
 
+    /// Transactional multi-material write (cells in unloaded chunks are skipped).
+    /// One revision for the whole batch; touched bricks are compacted and marked dirty.
+    pub fn write_cells(&mut self, cells: &[(IVec3, MaterialId)]) -> ChangeSet {
         let mut cs = ChangeSet::default();
         let mut bricks = BTreeSet::new();
         let mut chunks = BTreeSet::new();
         let mut neighbors = BTreeSet::new();
-        for p in cells {
+        for &(p, material) in cells {
             let (c, l) = split_cell(p);
-            let ch = self.chunks.get_mut(&c).unwrap();
+            let Some(ch) = self.chunks.get_mut(&c) else { continue };
             let old = ch.set(l, material);
             if old != material {
                 cs.cells.push((p, old, material));
@@ -343,7 +348,7 @@ impl World {
         }
         if cs.cells.is_empty() {
             cs.revision = self.revision;
-            return (EditStatus::Accepted, cs);
+            return cs;
         }
         self.revision += 1;
         cs.revision = self.revision;
@@ -353,7 +358,6 @@ impl World {
         }
         for &(x, y, z) in &bricks {
             let b = IVec3::new(x, y, z);
-            // compact touched bricks
             let c = IVec3::new(b.x.div_euclid(4), b.y.div_euclid(4), b.z.div_euclid(4));
             let l = IVec3::new(b.x.rem_euclid(4), b.y.rem_euclid(4), b.z.rem_euclid(4));
             if let Some(ch) = self.chunks.get_mut(&c) {
@@ -369,7 +373,11 @@ impl World {
             .filter(|n| !chunks.contains(n))
             .map(|(x, y, z)| IVec3::new(x, y, z))
             .collect();
-        (EditStatus::Accepted, cs)
+        cs
+    }
+
+    pub fn is_loaded(&self, p: IVec3) -> bool {
+        self.chunks.contains_key(&split_cell(p).0)
     }
 
     pub fn stats(&self) -> WorldStats {

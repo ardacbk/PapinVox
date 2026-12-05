@@ -57,7 +57,13 @@ pub struct Counters {
     pub commands_duplicate: u64,
     pub cells_changed: u64,
     pub max_tick_us: u64,
+    pub detached_clusters: u64,
+    pub detached_cells: u64,
+    pub support_budget_hits: u64,
 }
+
+/// Max cells explored per support search before treating a part as supported.
+pub const SUPPORT_BUDGET: usize = 250_000;
 
 /// The simulation core: world + ordered command queue.
 pub struct Sim {
@@ -67,11 +73,15 @@ pub struct Sim {
     next_seq: u32,
     pub log: Vec<TimedCommand>,
     pub counters: Counters,
+    pub bodies: Vec<crate::support::FallingBody>,
+    next_body: u64,
+    /// Enable support checks + falling (P07 core).
+    pub physics: bool,
 }
 
 impl Sim {
     pub fn new(world: World) -> Self {
-        Self { world, tick: 0, queue: vec![], next_seq: 0, log: vec![], counters: Counters::default() }
+        Self { world, tick: 0, queue: vec![], next_seq: 0, log: vec![], counters: Counters::default(), bodies: vec![], next_body: 1, physics: true }
     }
 
     /// Schedule a live command for the next tick.
@@ -104,6 +114,22 @@ impl Sim {
                         EditStatus::Accepted => {
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
+                            if self.physics {
+                                let removed: Vec<IVec3> = cs
+                                    .cells
+                                    .iter()
+                                    .filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new))
+                                    .map(|c| c.0)
+                                    .collect();
+                                if !removed.is_empty() {
+                                    for part in crate::support::detached_after_removal(&self.world, &removed, 0, SUPPORT_BUDGET) {
+                                        self.counters.detached_clusters += 1;
+                                        self.counters.detached_cells += part.len() as u64;
+                                        self.bodies.push(crate::support::FallingBody::new(self.next_body, &self.world, &part));
+                                        self.next_body += 1;
+                                    }
+                                }
+                            }
                             changes.push(cs);
                         }
                         EditStatus::RejectedUnloaded => self.counters.commands_rejected += 1,
@@ -113,6 +139,11 @@ impl Sim {
             }
             self.log.push(TimedCommand { tick: self.tick, ..tc });
         }
+        // falling parts (temporary kinematic stand-in for Rapier)
+        for b in self.bodies.iter_mut() {
+            changes.extend(b.step(&mut self.world, DT as f32));
+        }
+        self.bodies.retain(|b| !b.landed);
         self.tick += 1;
         self.next_seq = 0;
         self.counters.ticks += 1;
