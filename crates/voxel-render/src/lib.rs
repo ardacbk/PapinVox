@@ -8,6 +8,8 @@ use voxel_core::material::catalog;
 use voxel_core::raycast::{GpuGrid, Upload, WORDS_PER_BRICK};
 use wgpu::util::DeviceExt;
 
+pub mod probe;
+
 pub const TRACE_WGSL: &str = include_str!("trace.wgsl");
 pub const BLIT_WGSL: &str = include_str!("blit.wgsl");
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;

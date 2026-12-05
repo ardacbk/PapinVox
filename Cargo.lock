@@ -1761,6 +1761,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "naga",
+ "pollster",
  "voxel-core",
  "wgpu",
 ]

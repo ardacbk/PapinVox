@@ -347,3 +347,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(col, 1.0));
 }
+
+// ---------------------------------------------------------------------------
+// P03-T01 probe: trace a list of rays and write raw hit records for readback.
+// rays[2i] = origin (grid-local), rays[2i+1] = direction
+// out[2i]  = (cell.xyz, mat | -1 miss | -2 step limit), out[2i+1] = (normal.xyz, bitcast t)
+@group(0) @binding(5) var<storage, read> rays: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> probe_out: array<vec4<i32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = arrayLength(&rays) / 2u;
+    let i = gid.x;
+    if (i >= n) { return; }
+    let h = trace(rays[2u * i].xyz, rays[2u * i + 1u].xyz, u32(P.grid_dims.w));
+    var code = -1;
+    if (h.hit) { code = i32(h.mat); }
+    if (h.limit) { code = -2; }
+    probe_out[2u * i] = vec4<i32>(h.cell, code);
+    probe_out[2u * i + 1u] = vec4<i32>(h.normal, bitcast<i32>(h.t));
+}

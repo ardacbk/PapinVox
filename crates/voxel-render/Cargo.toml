@@ -9,6 +9,7 @@ voxel-core = { path = "../voxel-core" }
 glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true
+pollster.workspace = true
 
 [dev-dependencies]
 naga = { version = "24", features = ["wgsl-in"] }
