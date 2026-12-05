@@ -179,6 +179,41 @@ pub fn raycast_reference(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3, d: Ve
     RayResult::StepLimit
 }
 
+/// Independent reference for the renderer's water segment (P09-T03): distance
+/// to the first WATER cell along the ray and to the first open non-water cell
+/// after it (-1 = none), plus the opaque hit.
+pub fn water_segment_reference(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3, d: Vec3, max_steps: u32) -> (f32, f32, RayResult) {
+    let (mut entry, mut exit) = (-1.0f32, -1.0f32);
+    let inv = inv_dir(d);
+    let (t0, t1, _) = slab(o, inv, bmin.as_vec3(), bmax.as_vec3());
+    let mut t = t0.max(0.0);
+    if t1 < t {
+        return (entry, exit, RayResult::Miss);
+    }
+    let step = sign(d);
+    let mut cell = cell_at(o + d * t, step).clamp(bmin, bmax - IVec3::ONE);
+    for _ in 0..max_steps {
+        let m = world.material(cell);
+        if m == crate::material::ids::WATER {
+            if entry < 0.0 {
+                entry = t;
+            }
+        } else if entry >= 0.0 && exit < 0.0 && !blocks_ray(m) {
+            exit = t;
+        }
+        if blocks_ray(m) {
+            return (entry, exit, RayResult::Hit(Hit { cell, normal: IVec3::ZERO, t, material: m }));
+        }
+        let (tn, mask, _) = advance(next_t(cell, 1, step, o, inv));
+        t = tn;
+        cell += step * mask;
+        if cell.cmplt(bmin).any() || cell.cmpge(bmax).any() {
+            return (entry, exit, RayResult::Miss);
+        }
+    }
+    (entry, exit, RayResult::StepLimit)
+}
+
 // ---------------------------------------------------------------------------
 // GPU layout
 // ---------------------------------------------------------------------------

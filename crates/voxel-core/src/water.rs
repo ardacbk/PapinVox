@@ -57,11 +57,15 @@ fn key(w: IVec3) -> (i32, i32, i32) {
 struct WChunk {
     vol: Vec<u16>,
     geo: Vec<u16>,
+    /// Cells holding water.
+    wet: u32,
+    /// [`Water::rev`] at the last volume change in this chunk.
+    rev: u64,
 }
 
 impl WChunk {
     fn new() -> Self {
-        Self { vol: vec![0; (WC * WC * WC) as usize], geo: vec![UNKNOWN; (WC * WC * WC) as usize] }
+        Self { vol: vec![0; (WC * WC * WC) as usize], geo: vec![UNKNOWN; (WC * WC * WC) as usize], wet: 0, rev: 0 }
     }
 }
 
@@ -117,6 +121,8 @@ pub struct Water {
     /// Net flux of the last step per water cell (units, half of every face
     /// transfer to each side). Derived data for body drag (P09), not state.
     flow: crate::fasthash::FastMap<IVec3, IVec3>,
+    /// Bumped on every volume change (derived, not state).
+    rev: u64,
 }
 
 /// Water speed per unit of [`Water::flow`]: one unit through a 20 cm face in
@@ -194,6 +200,7 @@ impl Water {
             sources: 0,
             sinks: 0,
             flow: Default::default(),
+            rev: 0,
             stats: WaterStats::default(),
         }
     }
@@ -285,7 +292,15 @@ impl Water {
 
     fn set_vol(&mut self, w: IVec3, v: u16) {
         let (c, i) = Self::chunk_of(w);
-        self.chunks.entry(c).or_insert_with(WChunk::new).vol[i] = v;
+        self.rev += 1;
+        let ch = self.chunks.entry(c).or_insert_with(WChunk::new);
+        match (ch.vol[i] == 0, v == 0) {
+            (true, false) => ch.wet += 1,
+            (false, true) => ch.wet -= 1,
+            _ => {}
+        }
+        ch.vol[i] = v;
+        ch.rev = self.rev;
     }
 
     fn geo(&mut self, world: &World, w: IVec3) -> Geo {
@@ -354,6 +369,26 @@ impl Water {
     }
 
     /// Absolute surface level (LEVEL units per water cell) of the water in `w`.
+    /// Water around the box of solid cells `[lo, hi]`, at water-chunk (6.4 m)
+    /// granularity: does any chunk hold water, and the latest change revision.
+    pub fn region(&self, lo: Vec3, hi: Vec3) -> (bool, u64) {
+        let cell = 2.0 * crate::res() as f32;
+        let c0 = (lo / cell).floor().as_ivec3().div_euclid(IVec3::splat(WC)) - IVec3::ONE;
+        let c1 = (hi / cell).floor().as_ivec3().div_euclid(IVec3::splat(WC)) + IVec3::ONE;
+        let (mut wet, mut rev) = (false, 0);
+        for z in c0.z..=c1.z {
+            for y in c0.y..=c1.y {
+                for x in c0.x..=c1.x {
+                    if let Some(ch) = self.chunks.get(&IVec3::new(x, y, z)) {
+                        wet |= ch.wet > 0;
+                        rev = rev.max(ch.rev);
+                    }
+                }
+            }
+        }
+        (wet, rev)
+    }
+
     /// Water surface height inside cell `w`, in cell heights (0 = dry, 1 = full).
     /// The lower layer fills first, as in [`Self::level`].
     fn fill_height(&mut self, world: &World, w: IVec3) -> f32 {
@@ -369,6 +404,11 @@ impl Water {
     /// layers of samples 10 cm apart give a volume exactly linear in depth) and the local water velocity in m/s from the last
     /// step's fluxes.
     pub fn sample(&mut self, world: &World, p: Vec3) -> (f32, Vec3) {
+        self.sample_h(world, p, 0.1)
+    }
+
+    /// [`Self::sample`] for a sample `height_m` tall (the fill ramp spans it).
+    pub fn sample_h(&mut self, world: &World, p: Vec3, height_m: f32) -> (f32, Vec3) {
         let cell = 2.0 * crate::res() as f32;
         let q = p / cell; // water-cell units
         let w = q.floor().as_ivec3();
@@ -379,7 +419,8 @@ impl Water {
         } else if hw <= 0.0 {
             hw = self.fill_height(world, w - IVec3::Y) - 1.0;
         }
-        let fill = ((hw - h) / 0.5 + 0.5).clamp(0.0, 1.0);
+        let ramp = height_m / 0.2; // in water-cell heights
+        let fill = ((hw - h) / ramp + 0.5).clamp(0.0, 1.0);
         if fill == 0.0 {
             return (0.0, Vec3::ZERO);
         }

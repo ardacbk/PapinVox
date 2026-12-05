@@ -893,6 +893,25 @@ fn shots(dir: &str) {
             (b.rot * Vec3::Y).angle_between(Vec3::Y).to_degrees()
         );
     }
+    // P09: the floating deck seen from under the water
+    if let Some(deck) = app.sim.bodies.iter().min_by_key(|b| b.solid) {
+        let (lo, hi) = deck.world_aabb();
+        let c = (lo + hi) * 0.5;
+        let p = &app.params;
+        let s = p.res as f32;
+        let cx = c.x - 26.0 * s;
+        let eye = Vec3::new(cx, p.wl() as f32 - 5.0 * s, voxel_core::gen::stream_center_z(p, cx));
+        let in_water = app.sim.world.material(eye.floor().as_ivec3()) == voxel_core::material::ids::WATER;
+        let f = app.sim.water_forces.get(app.sim.bodies.iter().position(|b| b.id == deck.id).unwrap_or(0)).copied().unwrap_or_default();
+        println!(
+            "deck: {:.0} % submerged, camera in water: {in_water}; buoyancy sampling max {} us, mean {} us",
+            f.fraction * 100.0,
+            app.sim.rigid.stats.max_water_us,
+            app.sim.rigid.stats.sum_water_us / app.sim.rigid.stats.water_calls.max(1)
+        );
+        let cam = Camera::look_at(eye, Vec3::new(c.x, p.wl() as f32, c.z), 75.0);
+        take(&mut app, &mut renderer, "06b_tahta_su_altindan", cam, 0);
+    }
 
     if r > 1 {
         // the remaining scenes use 10 cm coordinates; the scale comparison stops here

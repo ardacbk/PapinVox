@@ -16,7 +16,7 @@ fn ro_storage(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 /// Trace `rays` (global cell units) through `grid` on the GPU.
 pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, rays: &[(Vec3, Vec3)], max_steps: i32) -> Vec<RayResult> {
-    let data = run_probe(device, queue, grid, None, rays, max_steps);
+    let data = run_probe(device, queue, grid, None, "probe", rays, max_steps);
     let origin = grid.origin_brick * 8;
     (0..rays.len())
         .map(|i| {
@@ -42,7 +42,7 @@ pub type BodyProbe = Option<(usize, IVec3, IVec3, f32, u16)>;
 /// Trace `rays` against the grid's body volumes at `poses` (nearest body hit).
 pub fn probe_bodies(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)], rays: &[(Vec3, Vec3)]) -> Vec<BodyProbe> {
     let bodies = crate::gpu_bodies(grid, poses);
-    let data = run_probe(device, queue, grid, Some(&bodies), rays, 10_000);
+    let data = run_probe(device, queue, grid, Some(&bodies), "probe_bodies", rays, 10_000);
     (0..rays.len())
         .map(|i| {
             let (a, b) = (data[2 * i], data[2 * i + 1]);
@@ -53,11 +53,18 @@ pub fn probe_bodies(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, 
         .collect()
 }
 
+/// GPU water segment per ray: (entry t, exit t, hit t, material | -1 miss | -2 limit).
+pub fn probe_water(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, rays: &[(Vec3, Vec3)]) -> Vec<(f32, f32, f32, i32)> {
+    let data = run_probe(device, queue, grid, None, "probe_water", rays, 10_000);
+    (0..rays.len()).map(|i| (f32::from_bits(data[i][0] as u32), f32::from_bits(data[i][1] as u32), f32::from_bits(data[i][2] as u32), data[i][3])).collect()
+}
+
 fn run_probe(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     grid: &GpuGrid,
     bodies: Option<&[crate::GpuBody]>,
+    entry: &str,
     rays: &[(Vec3, Vec3)],
     max_steps: i32,
 ) -> Vec<[i32; 4]> {
@@ -97,7 +104,7 @@ fn run_probe(
         label: Some("probe"),
         layout: Some(&pl),
         module: &module,
-        entry_point: Some(if bodies.is_some() { "probe_bodies" } else { "probe" }),
+        entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
     });
@@ -409,5 +416,82 @@ mod tests {
         // rays grazing a cell edge may round differently (allow 0.2 %)
         assert!(bad * 500 <= rays.len(), "{bad} rays differ");
         assert!(max_dt <= 0.01);
+    }
+
+    /// P09-T03: surface ordering for three cameras (above the water, under it,
+    /// behind an opaque wall). A fan of pixel rays per camera must give the same
+    /// water entry/exit and opaque hit on the GPU as the CPU reference, and a few
+    /// known pixels must have the expected order.
+    #[test]
+    fn gpu_water_surface_order() {
+        use voxel_core::material::ids::{STONE, WATER};
+        use voxel_core::raycast::water_segment_reference;
+        use voxel_core::world::{EditShape, World, AIR};
+        let Ok((device, queue, _)) = headless_device() else {
+            eprintln!("P09-T03 GPU testi atlandı: GPU yok");
+            return;
+        };
+        let mut w = World::new();
+        for z in 0..2 {
+            for y in 0..2 {
+                for x in 0..2 {
+                    w.ensure_chunk(IVec3::new(x, y, z));
+                }
+            }
+        }
+        // stone basin, open at the top, water up to y = 30
+        w.apply_edit(1, EditShape::Box { min: IVec3::new(4, 0, 4), max: IVec3::new(60, 34, 60) }, STONE);
+        w.apply_edit(2, EditShape::Box { min: IVec3::new(8, 8, 8), max: IVec3::new(56, 34, 56) }, AIR);
+        w.apply_edit(3, EditShape::Box { min: IVec3::new(8, 8, 8), max: IVec3::new(56, 30, 56) }, WATER);
+        let dims = IVec3::splat(8);
+        let grid = GpuGrid::from_world(&w, IVec3::ZERO, dims);
+        let cams = [
+            ("su üstü", Vec3::new(24.5, 45.5, 24.5), Vec3::NEG_Y),
+            ("su altı", Vec3::new(24.5, 20.5, 24.5), Vec3::Y),
+            ("duvar arkası", Vec3::new(62.5, 20.5, 32.5), Vec3::NEG_X),
+        ];
+        let mut rays = vec![];
+        for &(_, o, fwd) in &cams {
+            let right = if fwd.x != 0.0 { Vec3::Z } else { Vec3::X };
+            let up = fwd.cross(right);
+            for j in 0..24 {
+                for i in 0..24 {
+                    let (u, v) = ((i as f32 + 0.5) / 24.0 * 2.0 - 1.0, (j as f32 + 0.5) / 24.0 * 2.0 - 1.0);
+                    rays.push((o, (fwd + right * u * 0.9 + up * v * 0.9).normalize()));
+                }
+            }
+            rays.push((o, fwd)); // centre pixel, checked by value below
+        }
+        let gpu = probe_water(&device, &queue, &grid, &rays);
+        let mut bad = 0;
+        for (i, &(o, d)) in rays.iter().enumerate() {
+            let (e, x, r) = water_segment_reference(&w, IVec3::ZERO, dims * 8, o, d, 10_000);
+            let (ge, gx, gt, gm) = gpu[i];
+            let close = |a: f32, b: f32| (a < 0.0 && b < 0.0) || (a - b).abs() <= 0.01;
+            let hit_ok = match r {
+                RayResult::Hit(h) => gm == h.material as i32 && close(h.t, gt),
+                RayResult::Miss => gm == -1,
+                RayResult::StepLimit => gm == -2,
+            };
+            if !(close(e, ge) && close(x, gx) && hit_ok) {
+                bad += 1;
+                if bad < 5 {
+                    eprintln!("  su sırası farklı: o={o} d={d}: cpu ({e}, {x}, {r:?}) gpu ({ge}, {gx}, {gt}, {gm})");
+                }
+            }
+        }
+        let n = 24 * 24 + 1;
+        let centre = |k: usize| gpu[k * n + n - 1];
+        // above: water at 15, no exit before the floor, floor at 37.5
+        let (e, x, t, m) = centre(0);
+        assert!((e - 15.5).abs() < 1e-3 && x < 0.0 && (t - 37.5).abs() < 1e-3 && m == STONE as i32, "{:?}", centre(0));
+        // under water: inside from t = 0, leaves through the surface at 9.5, then sky
+        let (e, x, _, m) = centre(1);
+        assert!(e == 0.0 && (x - 9.5).abs() < 1e-3 && m == -1, "{:?}", centre(1));
+        // behind the wall: the wall hides the water completely
+        let (e, x, t, m) = centre(2);
+        assert!(e < 0.0 && x < 0.0 && (t - 2.5).abs() < 1e-3 && m == STONE as i32, "{:?}", centre(2));
+        eprintln!("P09-T03 GPU: {} ışın, uyuşmayan {bad}", rays.len());
+        assert_eq!(bad, 0);
     }
 }

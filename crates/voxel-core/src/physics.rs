@@ -59,15 +59,27 @@ pub struct PhysicsStats {
     pub last_step_us: u64,
     pub max_step_us: u64,
     pub body_rebuilds: u64,
+    /// Buoyancy/drag sampling (P09).
+    pub last_water_us: u64,
+    pub max_water_us: u64,
+    pub sum_water_us: u64,
+    pub water_calls: u64,
 }
 
 struct Handle {
     rb: RigidBodyHandle,
     revision: u64,
-    /// Water samples: centres of the body's 10 cm cells, local cell units.
-    samples: Vec<Vec3>,
+    /// Water samples: (centroid in local cell units, share of the body volume).
+    samples: Vec<(Vec3, f32)>,
+    /// Sample height, m (10 cm, or coarser blocks for big bodies).
+    sample_m: f32,
     /// Submerged volume at the last water query, m³.
     submerged: f32,
+    /// Last result and the water revision around the body when it was taken.
+    last: WaterForce,
+    water_rev: Option<u64>,
+    /// Floating out of balance and touching nothing at the last query.
+    unbalanced: bool,
 }
 
 /// Water density for buoyancy, kg/m³ (P09).
@@ -75,6 +87,31 @@ pub const WATER_DENSITY: f32 = 1000.0;
 /// Linear water drag: force per (m/s of relative speed) per kg of displaced
 /// water. 1.5 /s damps a floating plank in well under a second.
 pub const WATER_DRAG: f32 = 1.5;
+
+/// Most water samples per body: bigger bodies sample 20/40/.. cm blocks.
+const MAX_WATER_SAMPLES: usize = 1500;
+
+/// Group a body's 10 cm cells into water samples: blocks of k³ cells (k = 1, 2,
+/// 4, ..) so that there are at most [`MAX_WATER_SAMPLES`]; each sample sits at
+/// its cells' centroid and carries their share of the volume, so the total
+/// force and the centre of buoyancy do not depend on k.
+fn water_samples(pcells: &[IVec3], r: i32) -> (Vec<(Vec3, f32)>, f32) {
+    let mut k = 1;
+    loop {
+        let mut blocks: BTreeMap<(i32, i32, i32), (Vec3, u32)> = BTreeMap::new();
+        for &q in pcells {
+            let e = blocks.entry(key(q.div_euclid(IVec3::splat(k)))).or_default();
+            e.0 += q.as_vec3() + Vec3::splat(0.5);
+            e.1 += 1;
+        }
+        if blocks.len() <= MAX_WATER_SAMPLES || k >= 64 {
+            let n = pcells.len().max(1) as f32;
+            let s = blocks.into_values().map(|(sum, c)| (sum / c as f32 * r as f32, c as f32 / n)).collect();
+            return (s, 0.1 * k as f32);
+        }
+        k *= 2;
+    }
+}
 
 /// Buoyancy and drag acting on one body at the last query (debug / tests).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -366,8 +403,12 @@ impl Physics {
                         self.pw.remove_body(h.rb);
                         self.stats.body_rebuilds += 1;
                     }
-                    let rb = self.insert_body(b);
-                    self.handles.insert(b.id, Handle { rb, revision: b.revision, samples: vec![], submerged: 0.0 });
+                    let (rb, keys) = self.insert_body(b);
+                    let (samples, sample_m) = water_samples(&keys, crate::res());
+                    self.handles.insert(
+                        b.id,
+                        Handle { rb, revision: b.revision, samples, sample_m, submerged: 0.0, last: WaterForce::default(), water_rev: None, unbalanced: false },
+                    );
                 }
             }
         }
@@ -387,7 +428,8 @@ impl Physics {
         self.stats.max_sync_us = self.stats.max_sync_us.max(self.stats.last_sync_us);
     }
 
-    fn insert_body(&mut self, b: &VoxelBody) -> RigidBodyHandle {
+    /// Insert a body; also returns its 10 cm collider cells.
+    fn insert_body(&mut self, b: &VoxelBody) -> (RigidBodyHandle, Vec<IVec3>) {
         let mp = MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia);
         let rb = RigidBodyBuilder::dynamic()
             .pose(Pose::from_parts(b.pos * cell_m(), b.rot))
@@ -401,7 +443,7 @@ impl Physics {
         let keys = body_pcells(b.solid_cells().map(|(c, _)| c), crate::res());
         let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));
-        h
+        (h, keys)
     }
 
     /// P09: buoyancy and drag from the water volume, set as the bodies' user
@@ -409,8 +451,8 @@ impl Physics {
     /// bodies. Each 10 cm cell of a body is one sample carrying an equal share
     /// of the body's volume, so the total does not depend on the sample count.
     pub fn apply_water(&mut self, world: &World, water: &mut crate::water::Water, bodies: &[VoxelBody]) -> Vec<WaterForce> {
+        let t = std::time::Instant::now();
         let g = -self.pw.gravity.y;
-        let r = crate::res();
         let cm = cell_m();
         let mut out = Vec::with_capacity(bodies.len());
         for b in bodies {
@@ -418,30 +460,43 @@ impl Physics {
                 out.push(WaterForce::default());
                 continue;
             };
-            if h.samples.is_empty() {
-                h.samples = body_pcells(b.solid_cells().map(|(c, _)| c), r).into_iter().map(|q| (q.as_vec3() + Vec3::splat(0.5)) * r as f32).collect();
-            }
             let Some(col) = self.pw.bodies.get(h.rb).and_then(|rb| rb.colliders().first().copied()) else {
                 out.push(WaterForce::default());
                 continue;
             };
-            let touching = self.pw.narrow_phase.contact_pairs_with(col).any(|c| c.has_any_active_contact());
             let rb = &mut self.pw.bodies[h.rb];
+            // cheap exits: no water anywhere near, or asleep with the water around unchanged
+            let (lo, hi) = b.world_aabb();
+            let (wet, rev) = water.region(lo, hi);
+            if !wet {
+                rb.reset_forces(false);
+                rb.reset_torques(false);
+                h.submerged = 0.0;
+                h.last = WaterForce::default();
+                h.water_rev = None;
+                out.push(h.last);
+                continue;
+            }
+            if rb.is_sleeping() && h.water_rev == Some(rev) && !h.unbalanced {
+                out.push(h.last);
+                continue;
+            }
+            h.water_rev = Some(rev);
+            let touching = self.pw.narrow_phase.contact_pairs_with(col).any(|c| c.has_any_active_contact());
             let pose = *rb.position();
             // from the pose, not rb.center_of_mass(): that is only refreshed by a step
             let com = pose.rotation * (b.mass.com * cm) + pose.translation;
             let (v, w) = (rb.linvel(), rb.angvel());
             let vol = b.solid as f32 * cm * cm * cm;
-            let share = vol / h.samples.len().max(1) as f32;
             let mut wf = WaterForce::default();
             let mut moment = Vec3::ZERO;
-            for &s in &h.samples {
+            for &(s, share) in &h.samples {
                 let p = pose.rotation * (s * cm) + pose.translation;
-                let (fill, vw) = water.sample(world, p / cm);
+                let (fill, vw) = water.sample_h(world, p / cm, h.sample_m);
                 if fill == 0.0 {
                     continue;
                 }
-                let dv = fill * share;
+                let dv = fill * share * vol;
                 let arm = p - com;
                 let vp = v + w.cross(arm);
                 let f = Vec3::Y * (WATER_DENSITY * g * dv) - (vp - vw) * (WATER_DRAG * WATER_DENSITY * dv);
@@ -460,13 +515,19 @@ impl Physics {
             let weight = b.mass.mass_kg * g;
             let unbalanced = wf.submerged > 0.0 && !touching && (wf.force.y - weight).abs() > 0.02 * weight;
             let wake = (wf.submerged - h.submerged).abs() > 0.02 * vol || (unbalanced && rb.is_sleeping());
+            h.unbalanced = unbalanced;
             h.submerged = wf.submerged;
             rb.reset_forces(false);
             rb.reset_torques(false);
             rb.add_force(wf.force, wake);
             rb.add_torque(wf.torque, wake);
+            h.last = wf;
             out.push(wf);
         }
+        self.stats.last_water_us = t.elapsed().as_micros() as u64;
+        self.stats.max_water_us = self.stats.max_water_us.max(self.stats.last_water_us);
+        self.stats.sum_water_us += self.stats.last_water_us;
+        self.stats.water_calls += 1;
         out
     }
 

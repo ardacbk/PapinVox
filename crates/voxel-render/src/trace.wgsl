@@ -50,7 +50,9 @@ struct Hit {
     t: f32,
     mat: u32,
     steps: u32,
+    // first water segment along the ray: entry and exit distance (-1 = none)
     water_t: f32,
+    water_x: f32,
 };
 
 fn blocks_ray(m: u32) -> bool {
@@ -130,6 +132,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
     h.limit = false;
     h.steps = 0u;
     h.water_t = -1.0;
+    h.water_x = -1.0;
     h.t = INF;
 
     let zero = d == vec3<f32>(0.0);
@@ -166,6 +169,9 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
     var steps = 0u;
     loop {
         let entry = bindex[ibase + u32(bcell.x + bcell.y * dims.x + bcell.z * dims.x * dims.y)];
+        if ((entry == 0u || entry == EMPTY_GROUP) && h.water_t >= 0.0 && h.water_x < 0.0) {
+            h.water_x = t; // left the water into an empty brick
+        }
         if (entry == EMPTY_GROUP) {
             // step over the whole empty group of 4x4x4 bricks
             steps += 1u;
@@ -202,8 +208,10 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                     h.steps = steps;
                     return h;
                 }
-                if (m == MAT_WATER && h.water_t < 0.0) {
-                    h.water_t = tc;
+                if (m == MAT_WATER) {
+                    if (h.water_t < 0.0) { h.water_t = tc; }
+                } else if (h.water_t >= 0.0 && h.water_x < 0.0) {
+                    h.water_x = tc;
                 }
                 let tm = next_t(base + c, 1, step, o, inv);
                 let mn = min(tm.x, min(tm.y, tm.z));
@@ -357,8 +365,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         on_body = true;
         let b = bodies[bh.idx];
         let wl = h.water_t;
+        let wx = h.water_x;
         h = bh.h;
         h.water_t = wl;
+        h.water_x = wx;
         n_body = to_world_dir(b, vec3<f32>(h.normal));
         hp_frame = bh.lo + bh.ld * h.t;
         ao_dims = b.dims.xyz;
@@ -443,7 +453,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // water: absorption along the submerged segment + fresnel sky reflection
     if (h.water_t >= 0.0 && mode == 0 && (!h.hit || h.water_t < h.t)) {
-        let t_end = select(h.water_t + 400.0 * dm, h.t, h.hit);
+        var t_end = select(h.water_t + 400.0 * dm, h.t, h.hit);
+        if (h.water_x >= 0.0) { t_end = min(t_end, h.water_x); } // camera under water: up to the exit surface
         let depth = max(t_end - h.water_t, 0.0) / dm;
         let absorb = exp(-depth * vec3<f32>(0.060, 0.030, 0.022));
         let scatter = vec3<f32>(0.02, 0.08, 0.10);
@@ -456,7 +467,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
         let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
         let refl = sky(reflect(dir, wn));
-        col = mix(col, refl, fres * select(0.0, 1.0, dir.y < 0.0));
+        let from_above = h.water_t > 1e-3 && dir.y < 0.0;
+        col = mix(col, refl, fres * select(0.0, 1.0, from_above));
     }
 
     // aerial perspective
@@ -521,6 +533,20 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (h.limit) { code = -2; }
     probe_out[2u * i] = vec4<i32>(h.cell, code);
     probe_out[2u * i + 1u] = vec4<i32>(h.normal, bitcast<i32>(h.t));
+}
+
+// P09-T03 probe: water segment and hit distance per ray.
+// out[i] = (bitcast water entry, bitcast water exit, bitcast t, mat | -1 miss | -2 limit)
+@compute @workgroup_size(64, 1, 1)
+fn probe_water(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = arrayLength(&rays) / 2u;
+    let i = gid.x;
+    if (i >= n) { return; }
+    let h = trace(rays[2u * i].xyz, rays[2u * i + 1u].xyz, u32(P.grid_dims.w));
+    var code = -1;
+    if (h.hit) { code = i32(h.mat); }
+    if (h.limit) { code = -2; }
+    probe_out[i] = vec4<i32>(bitcast<i32>(h.water_t), bitcast<i32>(h.water_x), bitcast<i32>(h.t), code);
 }
 
 // Bodies probe: nearest body hit per ray (local cell, local normal, t).
