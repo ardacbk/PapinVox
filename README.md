@@ -1,52 +1,84 @@
-# Voxel Motoru v0.1
+# PapinVox
 
-Rust + wgpu ile **doğrudan voxel çizimi** yapan (mesh yok; kamera ışınları seyrek brick ızgarasında yürür), düzenlenebilir ve fizik tabanlı bir sandbox motoru. Plan: [docs/gelistirme-plani](docs/gelistirme-plani/README.md) · Günlük durum: [docs/DURUM_RAPORU.md](docs/DURUM_RAPORU.md)
+A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a compute shader casts a ray per pixel through a sparse brick grid, with no mesh generation step. The whole world can be edited, and every edit feeds into structural support, rigid-body physics and volumetric water.
 
-![Dere ve köprü](docs/ekran/02_kopru_dere.png)
+![Overview](docs/screenshots/overview.png)
 
-## Durum (5 Aralık 2026)
+## Features
 
-P01–P04 tamam; P05, P06 ve P07 kısmen yapıldı (kayıt/yükleme, yürüyen oyuncu, destek ve kopma). 1080p tam kalitede ort. 6,5 ms (RTX 3050 Ti dizüstü). 31 test var; GPU ışın taraması 10.000 ışında CPU referansıyla birebir aynı. Ayrıntılar, ölçümler ve plana öneriler: [docs/DURUM_RAPORU.md](docs/DURUM_RAPORU.md).
+- **Direct voxel ray tracing.** A wgpu compute shader walks a two-level grid (32³ chunks, 8³ bricks) with DDA. It draws per-face lighting, ambient occlusion, sun shadows and a water surface. After an edit, only the changed bricks are uploaded.
+- **Compact storage.** Mixed bricks use a packed format: occupancy mask, palette and variable-width indices. The CPU and the GPU share the same encoding, so the 64 × 32 × 64 m default world takes about 7 MiB, roughly 12× less than dense 16-bit storage.
+- **Editing.** Dig and place with sphere or cube brushes of any radius, using nine materials. Undo is supported.
+- **Structural support.** After each edit, any part that is no longer connected to the ground breaks off.
+- **Rigid bodies.** Parts that break off become voxel bodies simulated with [Rapier](https://rapier.rs). Each material has its own density, which sets the body's mass and inertia. Bodies tumble, collide with the terrain and come to rest, and you can dig into a body or split it again.
+- **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. A block is refused if the water has nowhere to go.
+- **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A save file is a replayable command log. A headless runner replays a session and checks that the state digests match bit for bit.
+- **Walk mode.** A first-person player with gravity, jumping and automatic step-up.
 
-## Çalıştırma
+## Screenshots
 
-```powershell
-cargo run --release -p voxel-demo            # oynanabilir pencere
-cargo run --release -p voxel-demo -- --bench # 1920x1080 sabit kamera izi ölçümü
-cargo run --release -p voxel-demo -- --shot docs/ekran   # ekransız GPU görüntüleri
-cargo run --release -p voxel-core --bin headless          # GPU'suz determinism koşusu (3x aynı digest)
-cargo test --release --workspace             # 31 test; GPU testleri GPU yoksa atlanır
+| | |
+| --- | --- |
+| ![Creek and bridge](docs/screenshots/creek-and-bridge.png) | ![Digging and building](docs/screenshots/editing.png) |
+| Creek and bridge | Digging and building |
+| ![Rigid bodies](docs/screenshots/rigid-bodies.png) | ![Ray step heatmap](docs/screenshots/step-heatmap.png) |
+| Falling voxel bodies | Debug view: ray steps per pixel |
+
+## Requirements
+
+- Rust 1.92. `rust-toolchain.toml` pins this version, and rustup installs it on the first build.
+- A GPU that supports Vulkan, DirectX 12 or Metal.
+
+## Getting started
+
+```sh
+git clone https://github.com/ardacbk/PapinVox.git
+cd PapinVox
+cargo run --release -p voxel-demo
 ```
 
-## Kontroller
+Click inside the window to capture the mouse. Press Esc to release it.
 
-| Tuş | İş |
+## Controls
+
+| Input | Action |
 | --- | --- |
-| Tıkla / Esc | Fareyi yakala / bırak |
-| WASD, Space, C, Shift | Serbest kamera (Shift hızlı) |
-| F | Yürüme modu (yerçekimi, zıplama, 0,5 m'ye kadar otomatik basamak) |
-| Sol / Sağ tık (basılı tut = tekrar) | Kaz / malzeme ekle |
-| 1–9, tekerlek | Malzeme (taş, toprak, çimen, kum, tahta, kütük, tuğla, ışık taşı, su) |
-| `[` `]` / B | Fırça yarıçapı (0 = tek hücre) / küre ↔ küp fırça |
-| T / Y | Güneşi döndür |
-| Ctrl+Z | Son düzenlemeyi geri al (kayda komut olarak girer) |
-| K | Yerleştirmede destek kontrolü (açıkken havaya kurulan yapı düşer; kayda yazılır) |
-| F1–F4 | Normal · ışın adım ısı haritası · normaller · derinlik |
-| G / O / R / V | Gölge / AO / iç çözünürlük (1–0.5–0.75) / vsync |
-| F5 / F9 | Kaydet / yükle (`saves/quick.replay`) |
-| P | Sayaçları konsola yaz |
+| WASD, Space, C | Fly camera (hold Shift to move faster) |
+| F | Toggle walk mode (gravity, jump, auto step-up) |
+| Left / right mouse | Dig / place (hold to repeat) |
+| 1–9, mouse wheel | Material: stone, dirt, grass, sand, planks, log, brick, glowstone, water |
+| `[` `]` | Brush radius (0 = single cell) |
+| B | Sphere / cube brush |
+| Ctrl+Z | Undo the last edit |
+| K | Support check on placement (blocks placed in mid-air fall) |
+| T / Y | Rotate the sun |
+| F1–F4 | Shaded · ray-step heatmap · normals · depth |
+| G / O / R / V | Shadows / ambient occlusion / render scale / vsync |
+| F5 / F9 | Quick save / load (`saves/quick.replay`) |
+| P | Print counters to the console |
 
-Desteği kesilen parçalar (ağaç gövdesi, köprü) koparak düşer; suya girerse suyu yerinden eder, silmez.
+## Tools
 
-## Mimari
+```sh
+cargo run --release -p voxel-demo -- --bench                       # fixed camera path at 1920×1080, frame-time stats and CSV
+cargo run --release -p voxel-demo -- --shot shots                  # render the screenshot set offscreen
+cargo run --release -p voxel-core --bin headless                   # GPU-free simulation, three runs, digests compared
+cargo run --release -p voxel-core --bin headless -- --scenario river   # water load scenario
+cargo test --release --workspace                                   # GPU tests are skipped when no adapter is available
+```
+
+## Performance
+
+These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. A frame takes about 6.8 ms at full quality, with shadows and ambient occlusion. It takes about 4.8 ms without shadows and about 2.2 ms at half render scale. A simulation tick usually takes 1–3 ms.
+
+## Project layout
 
 ```
 crates/
-  voxel-core/    GPU'suz: dünya (chunk 32³ / brick 8³), revizyon + değişim kümeleri,
-                 üretici, sabit adım + komut kaydı, CPU referans DDA, GPU yerleşim aynası,
-                 destek/kopma, headless çalıştırıcı
-  voxel-render/  wgpu compute ışın taraması (trace.wgsl) + blit; yalnız değişen brick'leri yükler
-  voxel-demo/    winit penceresi, giriş, seçim/düzenleme, kayıt, --shot / --bench
+  voxel-core/    world storage and generation, fixed-step simulation, support analysis,
+                 rigid bodies, water, CPU reference ray caster, headless runner (no GPU)
+  voxel-render/  wgpu compute ray tracer (trace.wgsl) and GPU buffer management
+  voxel-demo/    windowed app: input, editing, save/load, benchmark and screenshots
 ```
 
-Birim: 1 hücre = 10 cm. Dünya 64×32×64 m (20×10×20 chunk).
+One cell is 10 cm. The default world is 20 × 10 × 20 chunks, which is 64 × 32 × 64 m.
