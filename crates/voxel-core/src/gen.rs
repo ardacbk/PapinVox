@@ -204,6 +204,10 @@ pub fn generate_world(p: &GenParams) -> World {
     // chunk columns are independent pure functions of (seed, version, coords):
     // generate them on all cores, insert in a fixed order
     let cols: Vec<(i32, i32)> = (0..p.chunks.z).flat_map(|cz| (0..p.chunks.x).map(move |cx| (cx, cz))).collect();
+    // trees are fixed by the seed; each column draws the parts that reach it,
+    // in the same global order, so the result does not depend on the threads
+    let trees = if p.trees { tree_list(p) } else { vec![] };
+    let trees = &trees;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(cols.len().max(1));
     let parts: Vec<Vec<ColumnChunks>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
@@ -215,7 +219,12 @@ pub fn generate_world(p: &GenParams) -> World {
                         .step_by(threads)
                         .map(|&(cx, cz)| {
                             let h = column_heights(p, cx, cz);
-                            ((cx, cz), (0..p.chunks.y).map(|cy| chunk_from_heights(p, IVec3::new(cx, cy, cz), &h)).collect())
+                            let mut chunks: Vec<Chunk> = (0..p.chunks.y).map(|cy| chunk_from_heights(p, IVec3::new(cx, cy, cz), &h)).collect();
+                            draw_trees(p, trees, cx, cz, &mut chunks);
+                            for ch in &mut chunks {
+                                ch.compact();
+                            }
+                            ((cx, cz), chunks)
                         })
                         .collect()
                 })
@@ -230,9 +239,6 @@ pub fn generate_world(p: &GenParams) -> World {
             w.insert_chunk(IVec3::new(cx, cy as i32, cz), ch);
         }
     }
-    if p.trees {
-        place_trees(p, &mut w);
-    }
     if p.bridge {
         place_bridge(p, &mut w);
     }
@@ -245,10 +251,20 @@ fn in_bounds(p: &GenParams, q: IVec3) -> bool {
     q.x >= 0 && q.y >= 0 && q.z >= 0 && q.x < max.x && q.y < max.y && q.z < max.z
 }
 
-fn place_trees(p: &GenParams, w: &mut World) {
+/// One tree: trunk base column (cells), ground height, trunk height, crown radius.
+struct Tree {
+    x: i32,
+    z: i32,
+    ground: i32,
+    trunk_h: i32,
+    r_leaf: f32,
+}
+
+fn tree_list(p: &GenParams) -> Vec<Tree> {
     let r = p.res;
     let size = p.chunks * CHUNK / r; // in 10 cm units
     let grid = 44;
+    let mut out = vec![];
     for gz in 0..size.z / grid {
         for gx in 0..size.x / grid {
             let h = hash2(p.seed ^ 0x7EE, gx, gz);
@@ -263,29 +279,46 @@ fn place_trees(p: &GenParams, w: &mut World) {
             }
             let trunk_h = (34 + ((h >> 16) % 22) as i32) * r;
             let r_leaf = (10.0 + ((h >> 4) % 6) as f32) * r as f32;
-            // trunk 0.3 m square, centred on the 10 cm column (x, z)
-            for y in ground..ground + trunk_h {
-                for dz in -r..2 * r {
-                    for dx in -r..2 * r {
-                        let q = IVec3::new(x + dx, y, z + dz);
-                        if in_bounds(p, q) {
-                            w.set_raw(q, LOG);
-                        }
+            out.push(Tree { x, z, ground, trunk_h, r_leaf });
+        }
+    }
+    out
+}
+
+/// Draw the parts of all trees that fall in chunk column (cx, cz), in list
+/// order: a trunk overwrites, leaves only fill air.
+fn draw_trees(p: &GenParams, trees: &[Tree], cx: i32, cz: i32, chunks: &mut [Chunk]) {
+    let r = p.res;
+    let (x0, z0) = (cx * CHUNK, cz * CHUNK);
+    let (x1, z1) = (x0 + CHUNK, z0 + CHUNK);
+    let ymax = p.chunks.y * CHUNK;
+    let cell = |q: IVec3| -> Option<(usize, IVec3)> { (q.y >= 0 && q.y < ymax).then(|| ((q.y / CHUNK) as usize, IVec3::new(q.x - x0, q.y % CHUNK, q.z - z0))) };
+    for t in trees {
+        let rl = t.r_leaf.ceil() as i32;
+        // skip trees that cannot reach this column
+        if t.x + 2 * r.max(rl) < x0 || t.x - r.max(rl) >= x1 || t.z + 2 * r.max(rl) < z0 || t.z - r.max(rl) >= z1 {
+            continue;
+        }
+        // trunk 0.3 m square, centred on the 10 cm column (x, z)
+        for y in t.ground..t.ground + t.trunk_h {
+            for z in (t.z - r).max(z0)..(t.z + 2 * r).min(z1) {
+                for x in (t.x - r).max(x0)..(t.x + 2 * r).min(x1) {
+                    if let Some((i, l)) = cell(IVec3::new(x, y, z)) {
+                        chunks[i].set(l, LOG);
                     }
                 }
             }
-            let centre = IVec3::new(x, ground + trunk_h, z);
-            let rl = r_leaf.ceil() as i32;
-            for dz in -rl..=rl {
-                for dy in -rl..=rl {
-                    for dx in -rl..=rl {
-                        let d = IVec3::new(dx, dy, dz);
-                        let jitter = (hash2(p.seed ^ 0x1EAF, centre.x + dx * 31 + dy, centre.z + dz * 17) % 100) as f32 / 100.0;
-                        let dist2 = (dx * dx) as f32 + (dy * dy) as f32 * 1.6 + (dz * dz) as f32;
-                        if dist2 <= (r_leaf - jitter * 2.5 * r as f32).powi(2) {
-                            let q = centre + d;
-                            if in_bounds(p, q) && w.material(q) == AIR {
-                                w.set_raw(q, LEAVES);
+        }
+        let centre = IVec3::new(t.x, t.ground + t.trunk_h, t.z);
+        for dz in (-rl).max(z0 - centre.z)..=rl.min(z1 - 1 - centre.z) {
+            for dy in -rl..=rl {
+                for dx in (-rl).max(x0 - centre.x)..=rl.min(x1 - 1 - centre.x) {
+                    let jitter = (hash2(p.seed ^ 0x1EAF, centre.x + dx * 31 + dy, centre.z + dz * 17) % 100) as f32 / 100.0;
+                    let dist2 = (dx * dx) as f32 + (dy * dy) as f32 * 1.6 + (dz * dz) as f32;
+                    if dist2 <= (t.r_leaf - jitter * 2.5 * r as f32).powi(2) {
+                        if let Some((i, l)) = cell(centre + IVec3::new(dx, dy, dz)) {
+                            if chunks[i].get(l) == AIR {
+                                chunks[i].set(l, LEAVES);
                             }
                         }
                     }
