@@ -60,14 +60,4 @@ pub fn blocks_ray(m: MaterialId) -> bool {
 }
 
 /// Materials the player can place, in hotbar order.
-pub const PLACEABLE: [MaterialId; 9] = [
-    ids::STONE,
-    ids::DIRT,
-    ids::GRASS,
-    ids::SAND,
-    ids::PLANKS,
-    ids::LOG,
-    ids::BRICK,
-    ids::GLOW,
-    ids::WATER,
-];
+pub const PLACEABLE: [MaterialId; 9] = [ids::STONE, ids::DIRT, ids::GRASS, ids::SAND, ids::PLANKS, ids::LOG, ids::BRICK, ids::GLOW, ids::WATER];

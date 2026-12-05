@@ -94,14 +94,11 @@ pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, b
             if claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
                 continue;
             }
-            match component_cached(world, s, anchor_y, budget, &mut anchored) {
-                Support::Detached(cells) => {
-                    claimed.extend(cells.iter().copied());
-                    if !cells.is_empty() {
-                        out.push(cells);
-                    }
+            if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored) {
+                claimed.extend(cells.iter().copied());
+                if !cells.is_empty() {
+                    out.push(cells);
                 }
-                _ => {}
             }
         }
     }

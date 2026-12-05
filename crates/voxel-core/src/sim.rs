@@ -202,10 +202,7 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
         let iv = |i: usize| -> Result<IVec3, String> { Ok(IVec3::new(num(i)? as i32, num(i + 1)? as i32, num(i + 2)? as i32)) };
         let shape = match t[5] {
             "cell" => EditShape::Cell(iv(6)?),
-            "sphere" => EditShape::Sphere {
-                center: iv(6)?,
-                radius: t.get(9).ok_or(err("missing radius"))?.parse().map_err(|_| err("bad radius"))?,
-            },
+            "sphere" => EditShape::Sphere { center: iv(6)?, radius: t.get(9).ok_or(err("missing radius"))?.parse().map_err(|_| err("bad radius"))? },
             "box" => EditShape::Box { min: iv(6)?, max: iv(9)? },
             _ => return Err(err("unknown shape")),
         };
@@ -232,7 +229,7 @@ pub fn sample_commands(seed: u64, n: usize, area: IVec3, base_y: i32) -> Vec<Tim
     (0..n)
         .map(|i| {
             let c = IVec3::new(rng.range_i32(8, area.x - 8), base_y + rng.range_i32(-10, 10), rng.range_i32(8, area.z - 8));
-            let dig = rng.next_u32() % 3 != 0;
+            let dig = !rng.next_u32().is_multiple_of(3);
             TimedCommand {
                 tick: (i as u64) * 3,
                 seq: 0,

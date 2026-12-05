@@ -201,12 +201,24 @@ impl App {
         let flat = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
         let mut v = Vec3::ZERO;
         let k = |c| self.keys.contains(&c);
-        if k(KeyCode::KeyW) { v += flat; }
-        if k(KeyCode::KeyS) { v -= flat; }
-        if k(KeyCode::KeyD) { v += r; }
-        if k(KeyCode::KeyA) { v -= r; }
-        if k(KeyCode::Space) { v += Vec3::Y; }
-        if k(KeyCode::KeyC) || k(KeyCode::ControlLeft) { v -= Vec3::Y; }
+        if k(KeyCode::KeyW) {
+            v += flat;
+        }
+        if k(KeyCode::KeyS) {
+            v -= flat;
+        }
+        if k(KeyCode::KeyD) {
+            v += r;
+        }
+        if k(KeyCode::KeyA) {
+            v -= r;
+        }
+        if k(KeyCode::Space) {
+            v += Vec3::Y;
+        }
+        if k(KeyCode::KeyC) || k(KeyCode::ControlLeft) {
+            v -= Vec3::Y;
+        }
         if let Some(pl) = &mut self.player {
             let mut h = Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
             h *= if k(KeyCode::ShiftLeft) { 65.0 } else { 40.0 }; // 4 m/s walk, 6.5 m/s run
@@ -253,7 +265,14 @@ impl App {
         while sim.tick <= last {
             sim.step();
         }
-        self.next_op = cmds.iter().map(|c| match c.cmd { Command::Edit { op_id, .. } => op_id }).max().unwrap_or(0) + 1;
+        self.next_op = cmds
+            .iter()
+            .map(|c| match c.cmd {
+                Command::Edit { op_id, .. } => op_id,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
         self.sim = sim;
         self.sim.world.mark_all_dirty();
         let dirty = self.sim.world.drain_dirty_bricks();
@@ -409,13 +428,20 @@ impl App {
             KeyCode::F9 => self.load(),
             KeyCode::KeyR => {
                 if let Some(g) = &mut self.gpu {
-                    g.renderer.render_scale = if g.renderer.render_scale > 0.9 { 0.5 } else if g.renderer.render_scale > 0.6 { 1.0 } else { 0.75 };
+                    g.renderer.render_scale = if g.renderer.render_scale > 0.9 {
+                        0.5
+                    } else if g.renderer.render_scale > 0.6 {
+                        1.0
+                    } else {
+                        0.75
+                    };
                     g.renderer.resize(&g.device, (g.config.width, g.config.height));
                 }
             }
             KeyCode::KeyV => {
                 if let Some(g) = &mut self.gpu {
-                    g.config.present_mode = if g.config.present_mode == wgpu::PresentMode::AutoVsync { wgpu::PresentMode::AutoNoVsync } else { wgpu::PresentMode::AutoVsync };
+                    g.config.present_mode =
+                        if g.config.present_mode == wgpu::PresentMode::AutoVsync { wgpu::PresentMode::AutoNoVsync } else { wgpu::PresentMode::AutoVsync };
                     g.surface.configure(&g.device, &g.config);
                 }
             }
@@ -459,7 +485,12 @@ impl ApplicationHandler for App {
         let info = adapter.get_info();
         println!("adapter: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info);
         let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor { label: Some("device"), required_features: wgpu::Features::empty(), required_limits: adapter.limits(), memory_hints: Default::default() },
+            &wgpu::DeviceDescriptor {
+                label: Some("device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                memory_hints: Default::default(),
+            },
             None,
         ))
         .expect("device");
@@ -604,11 +635,19 @@ fn shots(dir: &str) {
     let _ = std::fs::create_dir_all(dir);
     let mut app = App::new();
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).expect("adapter");
+    let adapter = pollster::block_on(
+        instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
+    )
+    .expect("adapter");
     let info = adapter.get_info();
     println!("adapter: {} | {:?} | {} {}", info.name, info.backend, info.driver, info.driver_info);
     let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adapter.limits(), memory_hints: Default::default() },
+        &wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            memory_hints: Default::default(),
+        },
         None,
     ))
     .expect("device");
@@ -627,7 +666,12 @@ fn shots(dir: &str) {
     });
     let view = tex.create_view(&Default::default());
     let row = (w * 4).div_ceil(256) * 256;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
     let size = app.params.chunks * 32;
     let mid = size.as_vec3() * 0.5;
     let bridge_z = voxel_core::gen::stream_center_z(&app.params, mid.x);
@@ -777,10 +821,18 @@ fn shots(dir: &str) {
 fn bench() {
     let app = App::new();
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).expect("adapter");
+    let adapter = pollster::block_on(
+        instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
+    )
+    .expect("adapter");
     let info = adapter.get_info();
     let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adapter.limits(), memory_hints: Default::default() },
+        &wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            memory_hints: Default::default(),
+        },
         None,
     ))
     .expect("device");
@@ -821,7 +873,14 @@ fn bench() {
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let avg = times.iter().sum::<f64>() / times.len() as f64;
         let pct = |p: f64| times[((times.len() as f64 - 1.0) * p) as usize];
-        println!("  {label:>10}: ort {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | iç çözünürlük {}x{}", 1000.0 / avg, pct(0.95), pct(0.99), renderer.internal_size.0, renderer.internal_size.1);
+        println!(
+            "  {label:>10}: ort {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | iç çözünürlük {}x{}",
+            1000.0 / avg,
+            pct(0.95),
+            pct(0.99),
+            renderer.internal_size.0,
+            renderer.internal_size.1
+        );
     }
 }
 

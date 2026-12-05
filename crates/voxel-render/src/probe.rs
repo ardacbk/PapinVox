@@ -62,8 +62,18 @@ pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, ra
     let poolbuf = init("pool", bytemuck::cast_slice(pool), st);
     let rbuf = init("rays", bytemuck::cast_slice(&ray_data), st);
     let out_size = (rays.len() * 2 * 16) as u64;
-    let obuf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("out"), size: out_size, usage: st | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let rb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: out_size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let obuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("out"),
+        size: out_size,
+        usage: st | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let rb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: out_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &bgl,
@@ -109,11 +119,18 @@ pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, ra
 /// Headless device for tests/tools; `None` (with reason) when no adapter exists.
 pub fn headless_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo), String> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }))
-        .ok_or_else(|| "no GPU adapter available".to_string())?;
+    let adapter = pollster::block_on(
+        instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
+    )
+    .ok_or_else(|| "no GPU adapter available".to_string())?;
     let info = adapter.get_info();
     let (d, q) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adapter.limits(), memory_hints: Default::default() },
+        &wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            memory_hints: Default::default(),
+        },
         None,
     ))
     .map_err(|e| e.to_string())?;
@@ -165,7 +182,12 @@ mod tests {
                 (a, b) => bad.push((i, a, b)),
             }
         }
-        eprintln!("P03-T01 GPU ({}, {:?}): {exact}/10000 birebir, {hits} isabet, max |Δt| = {max_dt:.5} hücre, uyuşmayan {}", info.name, info.backend, bad.len());
+        eprintln!(
+            "P03-T01 GPU ({}, {:?}): {exact}/10000 birebir, {hits} isabet, max |Δt| = {max_dt:.5} hücre, uyuşmayan {}",
+            info.name,
+            info.backend,
+            bad.len()
+        );
         for b in bad.iter().take(5) {
             eprintln!("  uyuşmayan: {b:?}");
         }

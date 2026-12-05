@@ -61,8 +61,12 @@ fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32)
         if y == h - 1 {
             top
         } else if y >= h - dirt_depth {
-            if top == SAND { SAND } else { DIRT }
-        } else if hash2(p.seed ^ 0x51, x / 3 + y * 7, z / 3) % 97 == 0 {
+            if top == SAND {
+                SAND
+            } else {
+                DIRT
+            }
+        } else if hash2(p.seed ^ 0x51, x / 3 + y * 7, z / 3).is_multiple_of(97) {
             GRAVEL
         } else {
             STONE
@@ -133,7 +137,7 @@ fn hash_free_stone(p: &GenParams, base: IVec3, bx: i32, by: i32, bz: i32) -> boo
                 let x = base.x + bx * BRICK + lx;
                 let y = base.y + by * BRICK + ly;
                 let z = base.z + bz * BRICK + lz;
-                if hash2(p.seed ^ 0x51, x / 3 + y * 7, z / 3) % 97 == 0 {
+                if hash2(p.seed ^ 0x51, x / 3 + y * 7, z / 3).is_multiple_of(97) {
                     return false;
                 }
             }
@@ -175,7 +179,7 @@ fn place_trees(p: &GenParams, w: &mut World) {
     for gz in 0..size.z / grid {
         for gx in 0..size.x / grid {
             let h = hash2(p.seed ^ 0x7EE, gx, gz);
-            if h % 3 == 0 {
+            if h.is_multiple_of(3) {
                 continue;
             }
             let x = gx * grid + 6 + (h % (grid as u32 - 12)) as i32;

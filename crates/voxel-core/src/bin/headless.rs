@@ -15,8 +15,17 @@ fn main() {
         Some(path) => parse_replay(&std::fs::read_to_string(&path).expect("read replay")).expect("parse replay"),
         None => sample_commands(seed as u64, 150, params.chunks * 32, 130),
     };
-    println!("machine: {} logical cpus, {} {}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0), std::env::consts::OS, std::env::consts::ARCH);
-    println!("scene: seed {seed}, generator v{GENERATOR_VERSION}, {} chunks, {} commands, {ticks} ticks", params.chunks.x * params.chunks.y * params.chunks.z, cmds.len());
+    println!(
+        "machine: {} logical cpus, {} {}",
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!(
+        "scene: seed {seed}, generator v{GENERATOR_VERSION}, {} chunks, {} commands, {ticks} ticks",
+        params.chunks.x * params.chunks.y * params.chunks.z,
+        cmds.len()
+    );
     {
         let w = generate_world(&params);
         let st = w.stats();

@@ -98,7 +98,11 @@ impl Brick {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        if self.is_mixed() { CELLS_PER_BRICK * 2 } else { 0 }
+        if self.is_mixed() {
+            CELLS_PER_BRICK * 2
+        } else {
+            0
+        }
     }
 }
 
@@ -368,11 +372,7 @@ impl World {
         cs.cells_changed = cs.cells.len();
         cs.bricks = bricks.into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect();
         cs.chunks = chunks.iter().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
-        cs.boundary_neighbors = neighbors
-            .into_iter()
-            .filter(|n| !chunks.contains(n))
-            .map(|(x, y, z)| IVec3::new(x, y, z))
-            .collect();
+        cs.boundary_neighbors = neighbors.into_iter().filter(|n| !chunks.contains(n)).map(|(x, y, z)| IVec3::new(x, y, z)).collect();
         cs
     }
 

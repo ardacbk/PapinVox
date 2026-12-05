@@ -177,7 +177,11 @@ impl Renderer {
                 },
             ],
         });
-        let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("trace pl"), bind_group_layouts: &[&trace_bgl], push_constant_ranges: &[] });
+        let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("trace pl"),
+            bind_group_layouts: &[&trace_bgl],
+            push_constant_ranges: &[],
+        });
         let trace_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("trace"),
             layout: Some(&trace_pl),
@@ -193,13 +197,26 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("blit pl"), bind_group_layouts: &[&blit_bgl], push_constant_ranges: &[] });
+        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit pl"),
+            bind_group_layouts: &[&blit_bgl],
+            push_constant_ranges: &[],
+        });
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit"),
             layout: Some(&blit_pl),
@@ -361,6 +378,7 @@ impl Renderer {
         self.uploads.total_bytes += bytes;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(&self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
         let (f, r, u) = cam.basis();
         let o = cam.pos - self.grid_origin_cells.as_vec3();

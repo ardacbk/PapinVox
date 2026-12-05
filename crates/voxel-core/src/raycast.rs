@@ -94,7 +94,13 @@ fn next_t(cell: IVec3, scale: i32, step: IVec3, o: Vec3, inv: Vec3) -> Vec3 {
 fn advance(tm: Vec3) -> (f32, IVec3, usize) {
     let m = tm.x.min(tm.y).min(tm.z);
     let mask = IVec3::new((tm.x == m) as i32, (tm.y == m) as i32, (tm.z == m) as i32);
-    let first = if mask.x != 0 { 0 } else if mask.y != 0 { 1 } else { 2 };
+    let first = if mask.x != 0 {
+        0
+    } else if mask.y != 0 {
+        1
+    } else {
+        2
+    };
     (m, mask, first)
 }
 
@@ -114,9 +120,27 @@ fn cell_at(p: Vec3, step: IVec3) -> IVec3 {
 #[inline]
 fn sign(d: Vec3) -> IVec3 {
     IVec3::new(
-        if d.x > 0.0 { 1 } else if d.x < 0.0 { -1 } else { 0 },
-        if d.y > 0.0 { 1 } else if d.y < 0.0 { -1 } else { 0 },
-        if d.z > 0.0 { 1 } else if d.z < 0.0 { -1 } else { 0 },
+        if d.x > 0.0 {
+            1
+        } else if d.x < 0.0 {
+            -1
+        } else {
+            0
+        },
+        if d.y > 0.0 {
+            1
+        } else if d.y < 0.0 {
+            -1
+        } else {
+            0
+        },
+        if d.z > 0.0 {
+            1
+        } else if d.z < 0.0 {
+            -1
+        } else {
+            0
+        },
     )
 }
 
@@ -169,8 +193,8 @@ pub const WORDS_PER_BRICK: usize = CELLS_PER_BRICK / 2;
 /// A contiguous range of words to upload (index or pool).
 #[derive(Debug, Clone)]
 pub struct Upload {
-    pub index_entries: Vec<(u32, u32)>,  // (brick linear index, entry)
-    pub pool_slots: Vec<u32>,            // slots whose contents changed
+    pub index_entries: Vec<(u32, u32)>, // (brick linear index, entry)
+    pub pool_slots: Vec<u32>,           // slots whose contents changed
     pub pool_grew: bool,
 }
 
@@ -189,15 +213,7 @@ pub struct GpuGrid {
 impl GpuGrid {
     pub fn new(origin_brick: IVec3, dims: IVec3) -> Self {
         let n = (dims.x * dims.y * dims.z) as usize;
-        Self {
-            origin_brick,
-            dims,
-            index: vec![0; n],
-            pool: Vec::new(),
-            slot_of: HashMap::new(),
-            free: Vec::new(),
-            uploaded_bytes_last: 0,
-        }
+        Self { origin_brick, dims, index: vec![0; n], pool: Vec::new(), slot_of: HashMap::new(), free: Vec::new(), uploaded_bytes_last: 0 }
     }
 
     pub fn from_world(world: &World, origin_brick: IVec3, dims: IVec3) -> Self {
@@ -304,7 +320,11 @@ impl GpuGrid {
             None => AIR,
             Some(li) => {
                 let e = self.index[li as usize];
-                if e == 0 { AIR } else { self.cell_mat(e, c - b * 8) }
+                if e == 0 {
+                    AIR
+                } else {
+                    self.cell_mat(e, c - b * 8)
+                }
             }
         }
     }
@@ -380,7 +400,7 @@ impl GpuGrid {
 mod tests {
     use super::*;
     use crate::gen::{generate_world, GenParams};
-    use crate::material::ids::{GRASS, PLANKS, SAND, STONE, BRICK as BRICK_MAT};
+    use crate::material::ids::{BRICK as BRICK_MAT, GRASS, PLANKS, SAND, STONE};
     use crate::rng::Rng;
     use crate::world::EditShape;
 
