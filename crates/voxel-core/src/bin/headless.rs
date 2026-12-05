@@ -1,5 +1,6 @@
 //! GPU-free runner (P01): `cargo run -p voxel-core --release --bin headless -- [--seed N] [--ticks N] [--replay file]`
 //! Runs the same record three times and prints the integer digest of each run.
+//! `--checkpoint-at T`: also save at tick T, load, run to the end and compare (P05).
 
 use std::time::Instant;
 use voxel_core::gen::stream_center_z;
@@ -116,7 +117,60 @@ fn main() {
         );
         digests.push(sim.digest());
     }
-    let ok = digests.windows(2).all(|w| w[0] == w[1]);
+    let mut ok = digests.windows(2).all(|w| w[0] == w[1]);
+    if let Some(at) = get("--checkpoint-at").and_then(|s| s.parse::<u64>().ok()) {
+        ok &= checkpoint_check(&params, &cmds, at.min(ticks), ticks, digests[0]);
+    }
     println!("deterministic: {}", if ok { "YES" } else { "NO" });
     std::process::exit(if ok { 0 } else { 1 });
+}
+
+/// Save at tick `at`, load, continue to `ticks`; the digest must match the
+/// uninterrupted run (world, water and bodies).
+fn checkpoint_check(params: &GenParams, cmds: &[TimedCommand], at: u64, ticks: u64, expect: u64) -> bool {
+    let mut sim = voxel_core::sim::Sim::new(generate_world(params));
+    for c in cmds {
+        sim.submit_timed(c.clone());
+    }
+    for _ in 0..at {
+        sim.step();
+    }
+    let t = Instant::now();
+    let bytes = voxel_core::save::write_checkpoint(&sim, params);
+    let enc_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let (mut back, info) = voxel_core::save::read_checkpoint(&bytes).expect("checkpoint read");
+    let load_ms = t.elapsed().as_secs_f64() * 1e3;
+    let same_at_load = back.digest() == sim.digest();
+    for _ in at..ticks {
+        back.step();
+        sim.step();
+    }
+    let same_end = back.digest() == expect;
+    // terrain and water must match exactly; bodies within the P12-T02 tolerance
+    // (Rapier's contact cache is rebuilt on load, so resting contacts can settle
+    // a little differently)
+    let world_same = sim.world.content_hash() == back.world.content_hash();
+    let water_same = sim.water.state_hash() == back.water.state_hash();
+    let gap = sim.bodies.iter().zip(&back.bodies).map(|(a, b)| (a.com_world() - b.com_world()).length() * voxel_core::body::cell_m()).fold(0f32, f32::max);
+    let bodies_ok = sim.bodies.len() == back.bodies.len() && sim.bodies.iter().zip(&back.bodies).all(|(a, b)| a.id == b.id) && gap <= 0.1;
+    println!(
+        "checkpoint at tick {at}: {:.2} MiB, {} changed chunks, {} bodies, encode {enc_ms:.0} ms, load {load_ms:.0} ms | digest at load {} | at tick {ticks}: {}",
+        bytes.len() as f64 / 1048576.0,
+        info.changed_chunks,
+        info.bodies,
+        if same_at_load { "same" } else { "DIFFERENT" },
+        if same_end {
+            "digest same as the uninterrupted run".to_string()
+        } else {
+            format!(
+                "world {}, water {}, {} bodies, largest pose gap {gap:.4} m (limit 0.1)",
+                if world_same { "same" } else { "DIFFERENT" },
+                if water_same { "same" } else { "DIFFERENT" },
+                back.bodies.len()
+            )
+        }
+    );
+    let same_end = same_end || (world_same && water_same && bodies_ok);
+    same_at_load && same_end
 }

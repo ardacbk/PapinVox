@@ -92,13 +92,13 @@ pub const SUPPORT_BUDGET: usize = 250_000;
 pub struct Sim {
     pub world: World,
     pub tick: u64,
-    queue: Vec<TimedCommand>,
+    pub(crate) queue: Vec<TimedCommand>,
     next_seq: u32,
     pub log: Vec<TimedCommand>,
     pub counters: Counters,
     /// Detached rigid bodies, sorted by id.
     pub bodies: Vec<crate::body::VoxelBody>,
-    next_body: u64,
+    pub(crate) next_body: u64,
     /// Rapier side of the bodies (transient runtime data).
     pub rigid: crate::physics::Physics,
     /// Volumetric water (P08), stepped at 30 Hz.
@@ -116,6 +116,11 @@ pub struct Sim {
 impl Sim {
     pub fn new(world: World) -> Self {
         let water = crate::water::Water::from_world(&world);
+        Self::with_water(world, water)
+    }
+
+    /// A simulation over a world whose water is already known (checkpoint load).
+    pub(crate) fn with_water(world: World, water: crate::water::Water) -> Self {
         Self {
             water,
             world,

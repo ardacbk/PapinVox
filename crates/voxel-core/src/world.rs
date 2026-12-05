@@ -334,9 +334,9 @@ pub struct ChangeSet {
 
 #[derive(Default)]
 pub struct World {
-    chunks: crate::fasthash::FastMap<IVec3, Chunk>,
+    pub(crate) chunks: crate::fasthash::FastMap<IVec3, Chunk>,
     pub revision: u64,
-    applied_ops: std::collections::HashSet<u64>,
+    pub(crate) applied_ops: std::collections::HashSet<u64>,
     /// Bricks changed since last drain (for GPU upload).
     dirty_bricks: BTreeSet<(i32, i32, i32)>,
     /// Every brick is dirty (fresh world / load); avoids a set of millions of entries.

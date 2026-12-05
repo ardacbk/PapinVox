@@ -1,0 +1,813 @@
+//! P05 — checkpoints: the whole simulation state at one finished tick, in one
+//! file that is replaced atomically.
+//!
+//! The base terrain is not stored: it is regenerated from the generator
+//! parameters in the header. Only chunks changed since generation (chunk
+//! revision > 0) are written, in their packed brick form. Water volumes,
+//! bodies (shape, pose, velocity, sleep), pending commands and the command
+//! log go into the same file, so terrain, water and bodies always come from
+//! the same tick.
+//!
+//! Layout (little endian):
+//! ```text
+//! magic "PAPINVOX-CKPT" + format version u32
+//! header: generator and material-catalog versions, voxel size, GenParams,
+//!         tick, world revision, next body id, run options
+//! applied op ids, pending commands, command log (replay text)
+//! changed chunks: coord, revision, 64 bricks (empty / uniform / packed words)
+//! water: totals, run-length coded volumes per water chunk, active and
+//!        display sets, last-step flow
+//! bodies: id, dims, run-length coded cells, revision, poses, velocities, sleep
+//! FNV-1a 64 of everything above
+//! ```
+//! A file that is cut short or damaged fails the checksum and is refused.
+//! [`write_atomic`] writes a temporary file, flushes it to disk and renames
+//! it over the old checkpoint, so a crash leaves either the old or the new
+//! checkpoint, never a mix.
+
+use crate::body::VoxelBody;
+use crate::gen::GenParams;
+use crate::sim::Sim;
+use crate::world::{Brick, Chunk, MaterialId, World, AIR, BRICKS_PER_CHUNK};
+use glam::{IVec3, Quat, Vec3};
+use std::io::Write;
+use std::path::Path;
+
+const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
+/// Checkpoint format version. Bump on any layout change.
+pub const FORMAT_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// byte writer / reader
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Out(Vec<u8>);
+
+impl Out {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn len(&mut self, n: usize) {
+        self.u32(u32::try_from(n).expect("checkpoint section too large"));
+    }
+    fn ivec(&mut self, v: IVec3) {
+        self.i32(v.x);
+        self.i32(v.y);
+        self.i32(v.z);
+    }
+    fn vec3(&mut self, v: Vec3) {
+        self.f32(v.x);
+        self.f32(v.y);
+        self.f32(v.z);
+    }
+    fn quat(&mut self, q: Quat) {
+        for v in [q.x, q.y, q.z, q.w] {
+            self.f32(v);
+        }
+    }
+    fn str(&mut self, s: &str) {
+        self.len(s.len());
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    /// Run-length coded u16 values: (count u32, value u16) pairs.
+    fn rle(&mut self, vals: &[u16]) {
+        let mut runs: Vec<(u32, u16)> = vec![];
+        for &v in vals {
+            match runs.last_mut() {
+                Some((n, last)) if *last == v => *n += 1,
+                _ => runs.push((1, v)),
+            }
+        }
+        self.len(runs.len());
+        for (n, v) in runs {
+            self.u32(n);
+            self.u16(v);
+        }
+    }
+}
+
+struct In<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+type R<T> = Result<T, String>;
+
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> R<&'a [u8]> {
+        let end = self.at.checked_add(n).filter(|&e| e <= self.b.len()).ok_or("kayıt beklenenden kısa")?;
+        let s = &self.b[self.at..end];
+        self.at = end;
+        Ok(s)
+    }
+    fn arr<const N: usize>(&mut self) -> R<[u8; N]> {
+        Ok(self.take(N)?.try_into().unwrap())
+    }
+    fn u8(&mut self) -> R<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> R<u16> {
+        Ok(u16::from_le_bytes(self.arr()?))
+    }
+    fn u32(&mut self) -> R<u32> {
+        Ok(u32::from_le_bytes(self.arr()?))
+    }
+    fn i32(&mut self) -> R<i32> {
+        Ok(i32::from_le_bytes(self.arr()?))
+    }
+    fn u64(&mut self) -> R<u64> {
+        Ok(u64::from_le_bytes(self.arr()?))
+    }
+    fn i64(&mut self) -> R<i64> {
+        Ok(i64::from_le_bytes(self.arr()?))
+    }
+    fn f32(&mut self) -> R<f32> {
+        Ok(f32::from_le_bytes(self.arr()?))
+    }
+    /// A count, sanity-checked against the bytes left (each item ≥ `min_item` bytes).
+    fn len(&mut self, min_item: usize) -> R<usize> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(min_item.max(1)) > self.b.len() - self.at {
+            return Err("kayıtta bozuk uzunluk".into());
+        }
+        Ok(n)
+    }
+    fn ivec(&mut self) -> R<IVec3> {
+        Ok(IVec3::new(self.i32()?, self.i32()?, self.i32()?))
+    }
+    fn vec3(&mut self) -> R<Vec3> {
+        Ok(Vec3::new(self.f32()?, self.f32()?, self.f32()?))
+    }
+    fn quat(&mut self) -> R<Quat> {
+        Ok(Quat::from_xyzw(self.f32()?, self.f32()?, self.f32()?, self.f32()?))
+    }
+    fn str(&mut self) -> R<String> {
+        let n = self.len(1)?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "kayıtta bozuk metin".into())
+    }
+    fn rle(&mut self, expect: usize) -> R<Vec<u16>> {
+        let runs = self.len(6)?;
+        let mut out = Vec::with_capacity(expect);
+        for _ in 0..runs {
+            let (n, v) = (self.u32()? as usize, self.u16()?);
+            if out.len() + n > expect {
+                return Err("kayıtta bozuk hücre dizisi".into());
+            }
+            out.extend(std::iter::repeat_n(v, n));
+        }
+        if out.len() != expect {
+            return Err("kayıtta eksik hücre dizisi".into());
+        }
+        Ok(out)
+    }
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+fn sorted<T: Copy + Ord>(it: impl Iterator<Item = T>) -> Vec<T> {
+    let mut v: Vec<T> = it.collect();
+    v.sort_unstable();
+    v
+}
+
+// ---------------------------------------------------------------------------
+// chunks (also used on their own for unloading / reloading a region)
+// ---------------------------------------------------------------------------
+
+fn put_chunk(o: &mut Out, ch: &Chunk) {
+    o.u64(ch.revision);
+    for b in ch.bricks() {
+        match b {
+            Brick::Empty => o.u8(0),
+            Brick::Uniform(m) => {
+                o.u8(1);
+                o.u16(*m);
+            }
+            Brick::Packed(p) => {
+                o.u8(2);
+                o.len(p.words.len());
+                for &w in p.words.iter() {
+                    o.u32(w);
+                }
+            }
+            Brick::Mixed(d) => {
+                // dense bricks only exist mid-edit; store them packed anyway
+                let mut b = Brick::Mixed(d.clone());
+                b.compact();
+                match b {
+                    Brick::Packed(p) => {
+                        o.u8(2);
+                        o.len(p.words.len());
+                        for &w in p.words.iter() {
+                            o.u32(w);
+                        }
+                    }
+                    Brick::Uniform(m) => {
+                        o.u8(1);
+                        o.u16(m);
+                    }
+                    _ => o.u8(0),
+                }
+            }
+        }
+    }
+}
+
+fn get_chunk(i: &mut In) -> R<Chunk> {
+    let mut ch = Chunk::default();
+    ch.revision = i.u64()?;
+    for slot in 0..BRICKS_PER_CHUNK {
+        let b = match i.u8()? {
+            0 => Brick::Empty,
+            1 => Brick::Uniform(i.u16()?),
+            2 => {
+                let n = i.len(4)?;
+                let mut w = Vec::with_capacity(n);
+                for _ in 0..n {
+                    w.push(i.u32()?);
+                }
+                if w.is_empty() || crate::packed::record_len(&w) != n {
+                    return Err("kayıtta bozuk brick".into());
+                }
+                Brick::Packed(crate::packed::PackedBrick { words: w.into_boxed_slice() })
+            }
+            _ => return Err("kayıtta bilinmeyen brick türü".into()),
+        };
+        *ch.brick_mut(slot) = b;
+    }
+    ch.compact();
+    Ok(ch)
+}
+
+/// One chunk as bytes (region unload). Checksummed like a checkpoint.
+pub fn chunk_to_bytes(ch: &Chunk) -> Vec<u8> {
+    let mut o = Out::default();
+    put_chunk(&mut o, ch);
+    let h = fnv(&o.0);
+    o.u64(h);
+    o.0
+}
+
+/// Inverse of [`chunk_to_bytes`].
+pub fn chunk_from_bytes(b: &[u8]) -> R<Chunk> {
+    let (body, tail) = b.split_at(b.len().checked_sub(8).ok_or("kayıt beklenenden kısa")?);
+    if fnv(body) != u64::from_le_bytes(tail.try_into().unwrap()) {
+        return Err("bölge verisi bozuk (sağlama toplamı tutmuyor)".into());
+    }
+    let mut i = In { b: body, at: 0 };
+    let ch = get_chunk(&mut i)?;
+    if i.at != body.len() {
+        return Err("bölge verisinin sonunda fazladan bayt".into());
+    }
+    Ok(ch)
+}
+
+// ---------------------------------------------------------------------------
+// checkpoint
+// ---------------------------------------------------------------------------
+
+/// What a checkpoint holds besides the simulation (for messages and tests).
+#[derive(Clone, Debug)]
+pub struct CheckpointInfo {
+    pub params: GenParams,
+    pub tick: u64,
+    pub changed_chunks: usize,
+    pub bodies: usize,
+    pub bytes: usize,
+}
+
+/// Serialise the simulation at its current (finished) tick.
+pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
+    let mut o = Out::default();
+    o.0.extend_from_slice(MAGIC);
+    o.u32(FORMAT_VERSION);
+    // header
+    o.u32(crate::gen::GENERATOR_VERSION);
+    o.u32(crate::material::CATALOG_VERSION);
+    o.i32(p.res);
+    o.u32(p.seed);
+    o.ivec(p.chunks);
+    o.i32(p.water_level);
+    o.u8(p.trees as u8);
+    o.u8(p.bridge as u8);
+    o.u64(sim.tick);
+    o.u64(sim.world.revision);
+    o.u64(sim.next_body);
+    o.u8(sim.physics as u8);
+    o.u8(sim.support_on_place as u8);
+    // commands
+    let ops = sorted(sim.world.applied_ops.iter().copied());
+    o.len(ops.len());
+    for op in ops {
+        o.u64(op);
+    }
+    let mut queue = sim.queue.clone();
+    queue.sort_by_key(|c| (c.tick, c.seq));
+    o.str(&crate::sim::write_replay(&queue));
+    o.str(&crate::sim::write_replay(&sim.log));
+    // changed chunks
+    let changed = sorted(sim.world.chunks.iter().filter(|(_, ch)| ch.revision > 0).map(|(c, _)| (c.x, c.y, c.z)));
+    o.len(changed.len());
+    for (x, y, z) in changed {
+        let c = IVec3::new(x, y, z);
+        o.ivec(c);
+        put_chunk(&mut o, &sim.world.chunks[&c]);
+    }
+    // water
+    let w = &sim.water;
+    for v in [w.total, w.initial, w.sources, w.sinks] {
+        o.i64(v);
+    }
+    let wchunks = sorted(w.chunks.iter().filter(|(_, ch)| ch.wet > 0).map(|(c, _)| (c.x, c.y, c.z)));
+    o.len(wchunks.len());
+    for (x, y, z) in wchunks {
+        let c = IVec3::new(x, y, z);
+        o.ivec(c);
+        o.rle(&w.chunks[&c].vol);
+    }
+    for set in [&w.active, &w.render_dirty] {
+        o.len(set.len());
+        for &(x, y, z) in set.iter() {
+            o.ivec(IVec3::new(x, y, z));
+        }
+    }
+    let flow = sorted(w.flow.iter().map(|(c, f)| ((c.x, c.y, c.z), (f.x, f.y, f.z))));
+    o.len(flow.len());
+    for ((x, y, z), (fx, fy, fz)) in flow {
+        o.ivec(IVec3::new(x, y, z));
+        o.ivec(IVec3::new(fx, fy, fz));
+    }
+    // bodies
+    o.len(sim.bodies.len());
+    for b in &sim.bodies {
+        o.u64(b.id);
+        o.ivec(b.dims);
+        o.rle(&b.cells);
+        o.u64(b.revision);
+        o.vec3(b.pos);
+        o.quat(b.rot);
+        o.vec3(b.prev_pos);
+        o.quat(b.prev_rot);
+        o.vec3(b.linvel);
+        o.vec3(b.angvel);
+        o.u8(b.sleeping as u8);
+    }
+    let h = fnv(&o.0);
+    o.u64(h);
+    o.0
+}
+
+/// Is this a checkpoint file (as opposed to a text replay)?
+pub fn is_checkpoint(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC)
+}
+
+/// Read only the header (no world generation): parameters and tick.
+pub fn read_header(bytes: &[u8]) -> R<(GenParams, u64)> {
+    let mut i = open(bytes)?;
+    header(&mut i)
+}
+
+fn open(bytes: &[u8]) -> R<In<'_>> {
+    if !is_checkpoint(bytes) {
+        return Err("bu bir kayıt noktası dosyası değil".into());
+    }
+    if bytes.len() < MAGIC.len() + 4 + 8 {
+        return Err("kayıt beklenenden kısa".into());
+    }
+    let (body, tail) = bytes.split_at(bytes.len() - 8);
+    if fnv(body) != u64::from_le_bytes(tail.try_into().unwrap()) {
+        return Err("kayıt bozuk ya da yarım yazılmış (sağlama toplamı tutmuyor); dosya değiştirilmedi".into());
+    }
+    let mut i = In { b: body, at: MAGIC.len() };
+    let ver = i.u32()?;
+    if ver != FORMAT_VERSION {
+        return Err(format!("desteklenmeyen kayıt biçimi v{ver} (bu sürüm v{FORMAT_VERSION} okuyor); dosya değiştirilmedi"));
+    }
+    Ok(i)
+}
+
+fn header(i: &mut In) -> R<(GenParams, u64)> {
+    let gen_v = i.u32()?;
+    if gen_v != crate::gen::GENERATOR_VERSION {
+        return Err(format!("desteklenmeyen kayıt: üretici v{gen_v}, bu sürüm v{}; dosya değiştirilmedi", crate::gen::GENERATOR_VERSION));
+    }
+    let cat_v = i.u32()?;
+    if cat_v != crate::material::CATALOG_VERSION {
+        return Err(format!("desteklenmeyen kayıt: malzeme kataloğu v{cat_v}, bu sürüm v{}; dosya değiştirilmedi", crate::material::CATALOG_VERSION));
+    }
+    let res = i.i32()?;
+    if res != crate::res() {
+        return Err(format!(
+            "kayıt {:.1} cm voxel ile alınmış, şu an {:.1} cm; `--res {res}` ile açın (dosya değiştirilmedi)",
+            10.0 / res as f32,
+            10.0 / crate::res() as f32
+        ));
+    }
+    let p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0 };
+    let tick = i.u64()?;
+    Ok((p, tick))
+}
+
+/// Rebuild a simulation from a checkpoint: regenerate the base terrain, put
+/// back the changed chunks, then water, bodies and commands. The rigid-body
+/// world is rebuilt from the bodies on the first step.
+pub fn read_checkpoint(bytes: &[u8]) -> R<(Sim, CheckpointInfo)> {
+    let mut i = open(bytes)?;
+    let (p, tick) = header(&mut i)?;
+    let revision = i.u64()?;
+    let next_body = i.u64()?;
+    let physics = i.u8()? != 0;
+    let support_on_place = i.u8()? != 0;
+    let n = i.len(8)?;
+    let mut ops = Vec::with_capacity(n);
+    for _ in 0..n {
+        ops.push(i.u64()?);
+    }
+    let queue = crate::sim::parse_replay(&i.str()?)?;
+    let log = crate::sim::parse_replay(&i.str()?)?;
+    // terrain: generated base + changed chunks
+    let mut world: World = crate::gen::generate_world(&p);
+    let changed = i.len(12 + 8 + BRICKS_PER_CHUNK)?;
+    for _ in 0..changed {
+        let c = i.ivec()?;
+        if !world.chunks.contains_key(&c) {
+            return Err(format!("kayıtta dünya dışında chunk {c}"));
+        }
+        let ch = get_chunk(&mut i)?;
+        world.insert_chunk(c, ch);
+    }
+    world.revision = revision;
+    world.applied_ops = ops.into_iter().collect();
+    world.mark_all_dirty();
+    // water
+    let mut water = crate::water::Water::new();
+    water.total = i.i64()?;
+    water.initial = i.i64()?;
+    water.sources = i.i64()?;
+    water.sinks = i.i64()?;
+    let wn = i.len(12 + 4)?;
+    for _ in 0..wn {
+        let c = i.ivec()?;
+        let mut ch = crate::water::WChunk::new();
+        let vol = i.rle(ch.vol.len())?;
+        ch.wet = vol.iter().filter(|&&v| v > 0).count() as u32;
+        ch.vol = vol;
+        ch.rev = 1;
+        water.chunks.insert(c, ch);
+    }
+    for k in 0..2 {
+        let n = i.len(12)?;
+        for _ in 0..n {
+            let v = i.ivec()?;
+            let set = if k == 0 { &mut water.active } else { &mut water.render_dirty };
+            set.insert((v.x, v.y, v.z));
+        }
+    }
+    let fln = i.len(24)?;
+    for _ in 0..fln {
+        let c = i.ivec()?;
+        let f = i.ivec()?;
+        water.flow.insert(c, f);
+    }
+    water.rev = 1;
+    let sum: i64 = water.chunks.values().flat_map(|c| c.vol.iter()).map(|&v| v as i64).sum();
+    if sum != water.total {
+        return Err(format!("kayıtta su hacmi tutmuyor ({sum} ≠ {})", water.total));
+    }
+    // bodies
+    let bn = i.len(8)?;
+    let mut bodies = Vec::with_capacity(bn);
+    for _ in 0..bn {
+        let id = i.u64()?;
+        let dims = i.ivec()?;
+        if dims.min_element() < 1 || dims.x as i64 * dims.y as i64 * dims.z as i64 > 1 << 31 {
+            return Err("kayıtta bozuk gövde boyutu".into());
+        }
+        let cells = i.rle((dims.x * dims.y * dims.z) as usize)?;
+        let list: Vec<(IVec3, MaterialId)> = cells
+            .iter()
+            .enumerate()
+            .filter(|&(_, &m)| m != AIR)
+            .map(|(k, &m)| {
+                let k = k as i32;
+                (IVec3::new(k % dims.x, (k / dims.x) % dims.y, k / (dims.x * dims.y)), m)
+            })
+            .collect();
+        let revision = i.u64()?;
+        let (pos, rot, prev_pos, prev_rot) = (i.vec3()?, i.quat()?, i.vec3()?, i.quat()?);
+        let mut b = VoxelBody::from_local(id, dims, &list, pos, rot);
+        b.revision = revision;
+        b.prev_pos = prev_pos;
+        b.prev_rot = prev_rot;
+        b.linvel = i.vec3()?;
+        b.angvel = i.vec3()?;
+        b.sleeping = i.u8()? != 0;
+        bodies.push(b);
+    }
+    if i.at != i.b.len() {
+        return Err("kaydın sonunda fazladan bayt".into());
+    }
+    bodies.sort_by_key(|b| b.id);
+    let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: bodies.len(), bytes: bytes.len() };
+    let mut sim = Sim::with_water(world, water);
+    sim.tick = tick;
+    sim.next_body = next_body;
+    sim.physics = physics;
+    sim.support_on_place = support_on_place;
+    sim.bodies = bodies;
+    sim.log = log;
+    for c in queue {
+        sim.submit_timed(c);
+    }
+    Ok((sim, info))
+}
+
+/// Which step of [`write_atomic_faulty`] to stop after (crash tests).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    None,
+    /// Stop after writing this many bytes of the temporary file.
+    TempCutAt(usize),
+    /// Temporary file complete and flushed, rename never happened.
+    BeforeRename,
+}
+
+/// Replace `path` with `bytes` so that a crash leaves either the old or the
+/// new content: write `<path>.tmp`, flush it to disk, rename it over `path`.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_faulty(path, bytes, Fault::None)
+}
+
+/// [`write_atomic`] that can stop part-way, as a killed writer would.
+pub fn write_atomic_faulty(path: &Path, bytes: &[u8], fault: Fault) -> std::io::Result<()> {
+    let tmp = tmp_path(path);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        match fault {
+            Fault::TempCutAt(n) => {
+                f.write_all(&bytes[..n.min(bytes.len())])?;
+                f.sync_all()?;
+                return Ok(());
+            }
+            _ => f.write_all(bytes)?,
+        }
+        f.sync_all()?;
+    }
+    if fault == Fault::BeforeRename {
+        return Ok(());
+    }
+    // std::fs::rename replaces an existing file (MoveFileExW REPLACE_EXISTING on Windows)
+    std::fs::rename(&tmp, path)
+}
+
+/// The temporary file used while writing `path`.
+pub fn tmp_path(path: &Path) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".tmp");
+    s.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{Command, TimedCommand};
+    use crate::world::EditShape;
+
+    fn params() -> GenParams {
+        GenParams { chunks: IVec3::new(6, 7, 8), ..Default::default() }
+    }
+
+    /// A stream section: dig a pit next to the water so it flows in, and
+    /// cut part of the terrain so a body falls.
+    fn commands(p: &GenParams) -> Vec<TimedCommand> {
+        let zc = crate::gen::stream_center_z(p, 96.0).round() as i32;
+        let wl = p.wl();
+        let mut out = vec![];
+        let mut op = 1;
+        let mut edit = |tick, shape, material| {
+            out.push(TimedCommand { tick, seq: 0, cmd: Command::Edit { op_id: op, shape, material } });
+            op += 1;
+        };
+        // channel out of the stream into a pit, opened at tick 20
+        edit(20, EditShape::Box { min: IVec3::new(90, wl - 12, zc + 4), max: IVec3::new(100, wl + 4, zc + 40) }, AIR);
+        // a stone slab on a thin stalk away from the water; the stalk is cut at tick 40
+        let (sx, sz) = (150, 30);
+        let g = crate::gen::column(p, sx, sz).0;
+        edit(30, EditShape::Box { min: IVec3::new(sx - 5, g + 20, sz - 5), max: IVec3::new(sx + 5, g + 22, sz + 5) }, crate::material::ids::STONE);
+        edit(30, EditShape::Box { min: IVec3::new(sx, g, sz), max: IVec3::new(sx + 1, g + 20, sz + 1) }, crate::material::ids::STONE);
+        edit(40, EditShape::Box { min: IVec3::new(sx, g + 6, sz), max: IVec3::new(sx + 1, g + 9, sz + 1) }, AIR);
+        // one more edit still queued at save time
+        edit(400, EditShape::Sphere { center: IVec3::new(60, wl + 2, zc), radius: 4.0 }, AIR);
+        out
+    }
+
+    fn sim_at(p: &GenParams, ticks: u64) -> Sim {
+        let mut sim = Sim::new(crate::gen::generate_world(p));
+        for c in commands(p) {
+            sim.submit_timed(c);
+        }
+        for _ in 0..ticks {
+            sim.step();
+        }
+        sim
+    }
+
+    /// Save and load give back the same state: same digest, same counts.
+    #[test]
+    fn checkpoint_round_trip() {
+        let p = params();
+        let sim = sim_at(&p, 120);
+        assert!(sim.water.active_count() > 0, "water should still be flowing at save time");
+        let bytes = write_checkpoint(&sim, &p);
+        let (back, info) = read_checkpoint(&bytes).unwrap();
+        println!(
+            "checkpoint: {} bytes, {} changed chunks of {}, {} bodies, tick {}",
+            info.bytes,
+            info.changed_chunks,
+            sim.world.chunk_coords().count(),
+            info.bodies,
+            info.tick
+        );
+        assert_eq!(back.digest(), sim.digest());
+        assert_eq!(back.world.material_counts(), sim.world.material_counts());
+        assert_eq!(back.water.total, sim.water.total);
+        assert_eq!(back.bodies.len(), sim.bodies.len());
+        assert_eq!(back.queue.len(), 1, "the queued edit is kept");
+        assert_eq!(back.log, sim.log);
+        // writing the loaded state again gives the same bytes
+        assert_eq!(write_checkpoint(&back, &p), bytes);
+    }
+
+    /// Without bodies the continuation after a load is bit-identical to an
+    /// uninterrupted run (terrain + water in mid-flow).
+    #[test]
+    fn continuation_is_exact_for_world_and_water() {
+        let p = params();
+        let mut a = Sim::new(crate::gen::generate_world(&p));
+        a.physics = false;
+        for c in commands(&p) {
+            a.submit_timed(c);
+        }
+        for _ in 0..101 {
+            a.step(); // odd tick: the next one is a water step
+        }
+        let (mut b, _) = read_checkpoint(&write_checkpoint(&a, &p)).unwrap();
+        for t in 0..400 {
+            a.step();
+            b.step();
+            if t % 50 == 0 {
+                assert_eq!(a.digest(), b.digest(), "diverged {t} ticks after the load");
+            }
+        }
+        assert_eq!(a.digest(), b.digest());
+        assert_eq!(a.water.total, b.water.total);
+    }
+
+    /// P12-T02 shape: save while a body moves and water flows; after 300 more
+    /// ticks the body is within 0.1 m of the uninterrupted run.
+    #[test]
+    fn continuation_with_moving_body() {
+        let p = params();
+        // falling (no contacts yet), then sliding/resting on the ground (contacts live)
+        for save_tick in [46, 75] {
+            let mut a = sim_at(&p, save_tick);
+            assert!(!a.bodies.is_empty() && !a.bodies[0].sleeping, "a body should be moving at tick {save_tick}");
+            let (mut b, _) = read_checkpoint(&write_checkpoint(&a, &p)).unwrap();
+            assert_eq!(a.digest(), b.digest(), "identical at the load tick");
+            let cell = crate::body::cell_m();
+            let start = a.bodies[0].com_world();
+            let (mut worst, mut same_digest) = (0f32, 0);
+            for _ in 0..300 {
+                a.step();
+                b.step();
+                for (x, y) in a.bodies.iter().zip(&b.bodies) {
+                    worst = worst.max((x.com_world() - y.com_world()).length() * cell);
+                }
+                same_digest += (a.digest() == b.digest()) as u32;
+            }
+            println!(
+                "saved at tick {save_tick}: body moved {:.2} m after the load, worst gap {worst:.5} m, digest equal on {same_digest}/300 ticks",
+                (a.bodies[0].com_world() - start).length() * cell
+            );
+            assert!(worst <= 0.1, "gap {worst} m");
+            assert_eq!(a.bodies.len(), b.bodies.len());
+            for (x, y) in a.bodies.iter().zip(&b.bodies) {
+                assert_eq!(x.id, y.id);
+            }
+            assert_eq!(a.world.content_hash(), b.world.content_hash());
+            assert_eq!(a.water.total, b.water.total);
+        }
+    }
+
+    /// P05-T03: a writer stopped before or after the commit leaves a whole
+    /// checkpoint: the previous one or the new one.
+    #[test]
+    fn interrupted_write_keeps_a_whole_checkpoint() {
+        let p = params();
+        let dir = std::env::temp_dir().join(format!("papinvox-ckpt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quick.vxs");
+        let old = write_checkpoint(&sim_at(&p, 30), &p);
+        let new = write_checkpoint(&sim_at(&p, 60), &p);
+        write_atomic(&path, &old).unwrap();
+        for (k, fault) in [Fault::TempCutAt(0), Fault::TempCutAt(new.len() / 3), Fault::TempCutAt(new.len() - 1), Fault::BeforeRename].into_iter().enumerate() {
+            write_atomic_faulty(&path, &new, fault).unwrap();
+            let got = std::fs::read(&path).unwrap();
+            assert_eq!(got, old, "case {k} ({fault:?}): the previous checkpoint must be intact");
+            assert_eq!(read_header(&got).unwrap().1, 30);
+        }
+        write_atomic(&path, &new).unwrap();
+        assert_eq!(read_header(&std::fs::read(&path).unwrap()).unwrap().1, 60);
+        assert!(!tmp_path(&path).exists(), "no temporary file left after a commit");
+        // a torn file (copied half-way by some other tool) is refused, not half-loaded
+        for cut in [10, new.len() / 2, new.len() - 1] {
+            let err = read_checkpoint(&new[..cut]).err().expect("torn file must be refused");
+            assert!(err.contains("bozuk") || err.contains("kısa") || err.contains("değil"), "{err}");
+        }
+        let mut flipped = new.clone();
+        flipped[new.len() / 2] ^= 1;
+        assert!(read_checkpoint(&flipped).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// P05-T04: an older format, generator or voxel size is explained and the
+    /// file is left untouched.
+    #[test]
+    fn old_versions_are_refused_with_a_reason() {
+        let p = params();
+        let good = write_checkpoint(&sim_at(&p, 5), &p);
+        let reseal = |mut b: Vec<u8>| {
+            b.truncate(b.len() - 8);
+            let h = fnv(&b);
+            b.extend_from_slice(&h.to_le_bytes());
+            b
+        };
+        let at = MAGIC.len();
+        let mut fmt = good.clone();
+        fmt[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        let e = read_checkpoint(&reseal(fmt)).err().unwrap();
+        assert!(e.contains("biçimi v0"), "{e}");
+        let mut gen = good.clone();
+        gen[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+        let e = read_checkpoint(&reseal(gen)).err().unwrap();
+        assert!(e.contains("üretici v1"), "{e}");
+        let mut res = good.clone();
+        res[at + 12..at + 16].copy_from_slice(&4i32.to_le_bytes());
+        let e = read_checkpoint(&reseal(res)).err().unwrap();
+        assert!(e.contains("--res 4"), "{e}");
+        // a text replay is not mistaken for a checkpoint
+        assert!(!is_checkpoint(b"# seed 1337 gen-v2 place-support=0 res=1\n"));
+    }
+
+    /// P05-T02: unload a changed region and load it back ten times; content
+    /// and revision survive.
+    #[test]
+    fn region_unload_reload_keeps_edits() {
+        let p = params();
+        let sim = sim_at(&p, 60);
+        let mut world = sim.world;
+        let changed: Vec<IVec3> = sorted(world.chunks.iter().filter(|(_, ch)| ch.revision > 0).map(|(c, _)| (c.x, c.y, c.z))).into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect();
+        assert!(!changed.is_empty());
+        let before = (world.content_hash(), world.material_counts(), changed.iter().map(|c| world.chunk(*c).unwrap().revision).collect::<Vec<_>>());
+        let mut store = std::collections::BTreeMap::new();
+        for _ in 0..10 {
+            for &c in &changed {
+                let ch = world.unload_chunk(c).unwrap();
+                store.insert((c.x, c.y, c.z), chunk_to_bytes(&ch));
+                assert!(!world.is_loaded(c * crate::world::CHUNK));
+            }
+            for &c in &changed {
+                world.insert_chunk(c, chunk_from_bytes(&store[&(c.x, c.y, c.z)]).unwrap());
+            }
+        }
+        let after = (world.content_hash(), world.material_counts(), changed.iter().map(|c| world.chunk(*c).unwrap().revision).collect::<Vec<_>>());
+        assert_eq!(before, after);
+    }
+}

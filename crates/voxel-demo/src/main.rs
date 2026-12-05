@@ -6,7 +6,7 @@
 //!   1-9 / wheel      material               [ / ]     brush radius
 //!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth
 //!   G shadows  O ambient occlusion  R render scale  V vsync
-//!   F5 save (replay log)  F9 load  P screenshot-free stats print
+//!   F5 save (checkpoint + replay log)  F9 load  P screenshot-free stats print
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -33,6 +33,7 @@ fn reach_cells() -> f32 {
 }
 const EDIT_REPEAT_TICKS: u64 = 8; // held button → one command every 8 ticks
 const SAVE_PATH: &str = "saves/quick.replay";
+const CHECKPOINT_PATH: &str = "saves/quick.vxs";
 
 struct Gpu {
     window: Arc<Window>,
@@ -277,36 +278,77 @@ impl App {
         self.cam.pos = self.cam.pos.clamp(-pad, max + pad);
     }
 
+    /// F5: checkpoint of the whole state (terrain changes, water, bodies) plus
+    /// the command log as a replay, both replaced atomically.
     fn save(&mut self) {
         let _ = std::fs::create_dir_all("saves");
+        let t = Instant::now();
+        let bytes = voxel_core::save::write_checkpoint(&self.sim, &self.params);
         let text = format!("{}{}", voxel_core::sim::save_header(self.params.seed, self.sim.support_on_place), write_replay(&self.sim.log));
-        // atomic: write temp then rename
-        let tmp = format!("{SAVE_PATH}.tmp");
-        match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, SAVE_PATH)) {
-            Ok(_) => self.status = format!("kaydedildi: {} komut", self.sim.log.len()),
-            Err(e) => self.status = format!("kayıt hatası: {e}"),
-        }
+        let res = voxel_core::save::write_atomic(std::path::Path::new(CHECKPOINT_PATH), &bytes)
+            .and_then(|_| voxel_core::save::write_atomic(std::path::Path::new(SAVE_PATH), text.as_bytes()));
+        self.status = match res {
+            Ok(_) => format!("kaydedildi: tick {}, {:.1} MiB, {} ms", self.sim.tick, bytes.len() as f64 / (1 << 20) as f64, t.elapsed().as_millis()),
+            Err(e) => format!("kayıt hatası: {e}"),
+        };
+        println!("{}", self.status);
     }
 
+    /// F9: load the checkpoint; without one, replay the command log.
     fn load(&mut self) {
-        let Ok(text) = std::fs::read_to_string(SAVE_PATH) else {
-            self.status = "kayıt yok".into();
-            return;
+        let t = Instant::now();
+        let sim = match std::fs::read(CHECKPOINT_PATH) {
+            Ok(bytes) => match voxel_core::save::read_checkpoint(&bytes) {
+                Ok((sim, info)) => {
+                    if info.params.chunks != self.params.chunks || info.params.seed != self.params.seed {
+                        self.status = format!("kayıt başka bir dünyaya ait (seed {}, {} chunk); dosya değiştirilmedi", info.params.seed, info.params.chunks);
+                        println!("{}", self.status);
+                        return;
+                    }
+                    sim
+                }
+                Err(e) => {
+                    self.status = e;
+                    println!("{}", self.status);
+                    return;
+                }
+            },
+            Err(_) => match self.replay_save() {
+                Ok(sim) => sim,
+                Err(e) => {
+                    self.status = e;
+                    println!("{}", self.status);
+                    return;
+                }
+            },
         };
-        if let Err(e) = voxel_core::sim::check_save_header(&text) {
-            self.status = e;
-            return;
+        self.next_op = sim
+            .log
+            .iter()
+            .map(|c| match c.cmd {
+                Command::Edit { op_id, .. } | Command::Undo { op_id, .. } => op_id,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        // undo history is not part of a save
+        self.undo_stack.clear();
+        self.sim = sim;
+        self.sim.world.clear_dirty();
+        self.grid = GpuGrid::from_world(&self.sim.world, IVec3::ZERO, self.params.chunks * 4);
+        if let Some(g) = &mut self.gpu {
+            g.renderer = Renderer::new(&g.device, &g.queue, g.config.format, &self.grid, (g.config.width, g.config.height));
         }
-        let cmds = match parse_replay(&text) {
-            Ok(c) => c,
-            Err(e) => {
-                self.status = format!("kayıt okunamadı: {e}");
-                return;
-            }
-        };
-        let mut world = generate_world(&self.params);
-        world.clear_dirty();
-        let mut sim = Sim::new(world);
+        self.status = format!("yüklendi: tick {}, {} gövde, rev {}, {} ms", self.sim.tick, self.sim.bodies.len(), self.sim.world.revision, t.elapsed().as_millis());
+        println!("{}", self.status);
+    }
+
+    /// Older saves: regenerate and replay the command log.
+    fn replay_save(&self) -> Result<Sim, String> {
+        let text = std::fs::read_to_string(SAVE_PATH).map_err(|_| "kayıt yok".to_string())?;
+        voxel_core::sim::check_save_header(&text)?;
+        let cmds = parse_replay(&text).map_err(|e| format!("kayıt okunamadı: {e}"))?;
+        let mut sim = Sim::new(generate_world(&self.params));
         sim.support_on_place = voxel_core::sim::save_support_on_place(&text);
         for c in &cmds {
             sim.submit_timed(c.clone());
@@ -315,24 +357,7 @@ impl App {
         while sim.tick <= last {
             sim.step();
         }
-        self.next_op = cmds
-            .iter()
-            .map(|c| match c.cmd {
-                Command::Edit { op_id, .. } | Command::Undo { op_id, .. } => op_id,
-            })
-            .max()
-            .unwrap_or(0)
-            + 1;
-        self.sim = sim;
-        self.sim.world.mark_all_dirty();
-        let dirty = self.sim.world.drain_dirty_bricks();
-        self.grid = GpuGrid::new(IVec3::ZERO, self.params.chunks * 4);
-        let up = self.grid.update(&self.sim.world, &dirty);
-        if let Some(g) = &mut self.gpu {
-            g.renderer = Renderer::new(&g.device, &g.queue, g.config.format, &self.grid, (g.config.width, g.config.height));
-            let _ = up;
-        }
-        self.status = format!("yüklendi: {} komut, rev {}", cmds.len(), self.sim.world.revision);
+        Ok(sim)
     }
 
     fn update_title(&mut self) {
@@ -707,6 +732,7 @@ fn bridge_camera(p: &GenParams) -> Camera {
 /// Headless GPU screenshots: `voxel-demo --shot <dir>`.
 fn shots(dir: &str) {
     let _ = std::fs::create_dir_all(dir);
+    let out_dir = std::path::PathBuf::from(dir);
     let mut app = App::new();
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = pollster::block_on(
@@ -1018,6 +1044,33 @@ fn shots(dir: &str) {
         app.sim.counters.max_water_us,
         app.sim.counters.max_rigid_us
     );
+    // P05: checkpoint of the end state (crater, tower, cut bridge, bodies, water)
+    let t = Instant::now();
+    let bytes = voxel_core::save::write_checkpoint(&app.sim, &app.params);
+    let write_ms = t.elapsed().as_secs_f64() * 1e3;
+    let path = out_dir.join("checkpoint.vxs");
+    let t = Instant::now();
+    voxel_core::save::write_atomic(&path, &bytes).expect("checkpoint write");
+    let disk_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let (back, info) = voxel_core::save::read_checkpoint(&std::fs::read(&path).unwrap()).expect("checkpoint read");
+    let read_ms = t.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "checkpoint: {:.2} MiB, {} changed chunks of {}, {} bodies | encode {:.0} ms, disk {:.0} ms, load (regenerate + apply) {:.0} ms | digest equal: {}",
+        bytes.len() as f64 / (1 << 20) as f64,
+        info.changed_chunks,
+        app.sim.world.chunk_coords().count(),
+        info.bodies,
+        write_ms,
+        disk_ms,
+        read_ms,
+        back.digest() == app.sim.digest()
+    );
+    // the demo's own F5 / F9 path (saves/quick.vxs)
+    let before = app.sim.digest();
+    app.save();
+    app.load();
+    println!("F5/F9: {} | digest equal: {}", app.status, app.sim.digest() == before);
 }
 
 /// Fixed camera path benchmark at 1920x1080 (P11 seed): `voxel-demo --bench`.

@@ -435,6 +435,7 @@ impl Physics {
             .pose(Pose::from_parts(b.pos * cell_m(), b.rot))
             .linvel(b.linvel)
             .angvel(b.angvel)
+            .sleeping(b.sleeping)
             .additional_mass_properties(mp)
             .ccd_enabled(b.solid < 64)
             .user_data(b.id as u128)

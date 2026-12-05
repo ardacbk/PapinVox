@@ -12,7 +12,8 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 - **Structural support.** After each edit, any part that is no longer connected to the ground breaks off.
 - **Rigid bodies.** Parts that break off become voxel bodies simulated with [Rapier](https://rapier.rs). Each material has its own density, which sets the body's mass and inertia. Bodies tumble, collide with the terrain and come to rest, and you can dig into a body or split it again.
 - **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water.
-- **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A save file is a replayable command log. A headless runner replays a session and checks that the state digests match bit for bit.
+- **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A headless runner replays a session and checks that the state digests match bit for bit.
+- **Save and load.** A save is a checkpoint of one finished tick: the terrain chunks that changed since generation, the water volumes and the moving bodies, in one file that is replaced atomically. The base terrain is regenerated from the seed, so a save stays small (under 1 MiB for the demo scene at 2.5 cm). The command log is saved next to it as a replay.
 - **Walk mode.** A first-person player with gravity, jumping and automatic step-up.
 
 ## Screenshots
@@ -58,7 +59,7 @@ The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coar
 | T / Y | Rotate the sun |
 | F1–F4 | Shaded · ray-step heatmap · normals · depth |
 | G / O / R / V | Shadows / ambient occlusion / render scale / vsync |
-| F5 / F9 | Quick save / load (`saves/quick.replay`) |
+| F5 / F9 | Quick save / load (`saves/quick.vxs`) |
 | P | Print counters to the console |
 
 ## Tools
@@ -68,6 +69,7 @@ cargo run --release -p voxel-demo -- --bench                       # fixed camer
 cargo run --release -p voxel-demo -- --shot shots                  # render the screenshot set offscreen
 cargo run --release -p voxel-core --bin headless                   # GPU-free simulation, three runs, digests compared
 cargo run --release -p voxel-core --bin headless -- --scenario river   # water load scenario
+cargo run --release -p voxel-core --bin headless -- --checkpoint-at 300 # save mid-run, load, compare with the uninterrupted run
 cargo test --release --workspace                                   # GPU tests are skipped when no adapter is available
 ```
 
@@ -88,7 +90,7 @@ Full quality includes shadows and ambient occlusion. A simulation tick usually t
 ```
 crates/
   voxel-core/    world storage and generation, fixed-step simulation, support analysis,
-                 rigid bodies, water, CPU reference ray caster, headless runner (no GPU)
+                 rigid bodies, water, checkpoints, CPU reference ray caster, headless runner (no GPU)
   voxel-render/  wgpu compute ray tracer (trace.wgsl) and GPU buffer management
   voxel-demo/    windowed app: input, editing, save/load, benchmark and screenshots
 ```

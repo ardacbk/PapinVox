@@ -54,17 +54,17 @@ fn key(w: IVec3) -> (i32, i32, i32) {
     (w.x, w.y, w.z)
 }
 
-struct WChunk {
-    vol: Vec<u16>,
-    geo: Vec<u16>,
+pub(crate) struct WChunk {
+    pub(crate) vol: Vec<u16>,
+    pub(crate) geo: Vec<u16>,
     /// Cells holding water.
-    wet: u32,
+    pub(crate) wet: u32,
     /// [`Water::rev`] at the last volume change in this chunk.
-    rev: u64,
+    pub(crate) rev: u64,
 }
 
 impl WChunk {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { vol: vec![0; (WC * WC * WC) as usize], geo: vec![UNKNOWN; (WC * WC * WC) as usize], wet: 0, rev: 0 }
     }
 }
@@ -109,9 +109,9 @@ impl Geo {
 }
 
 pub struct Water {
-    chunks: crate::fasthash::FastMap<IVec3, WChunk>,
-    active: BTreeSet<(i32, i32, i32)>,
-    render_dirty: BTreeSet<(i32, i32, i32)>,
+    pub(crate) chunks: crate::fasthash::FastMap<IVec3, WChunk>,
+    pub(crate) active: BTreeSet<(i32, i32, i32)>,
+    pub(crate) render_dirty: BTreeSet<(i32, i32, i32)>,
     /// Current total (units). Invariant: total = initial + sources − sinks.
     pub total: i64,
     pub initial: i64,
@@ -120,9 +120,9 @@ pub struct Water {
     pub stats: WaterStats,
     /// Net flux of the last step per water cell (units, half of every face
     /// transfer to each side). Derived data for body drag (P09), not state.
-    flow: crate::fasthash::FastMap<IVec3, IVec3>,
+    pub(crate) flow: crate::fasthash::FastMap<IVec3, IVec3>,
     /// Bumped on every volume change (derived, not state).
-    rev: u64,
+    pub(crate) rev: u64,
 }
 
 /// Water speed per unit of [`Water::flow`]: one unit through a 20 cm face in
