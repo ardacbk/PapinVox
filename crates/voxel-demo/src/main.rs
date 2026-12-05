@@ -342,7 +342,8 @@ impl App {
         if let Some(g) = &mut self.gpu {
             g.renderer = Renderer::new(&g.device, &g.queue, g.config.format, &self.grid, (g.config.width, g.config.height));
         }
-        self.status = format!("yüklendi: tick {}, {} gövde, rev {}, {} ms", self.sim.tick, self.sim.bodies.len(), self.sim.world.revision, t.elapsed().as_millis());
+        self.status =
+            format!("yüklendi: tick {}, {} gövde, rev {}, {} ms", self.sim.tick, self.sim.bodies.len(), self.sim.world.revision, t.elapsed().as_millis());
         println!("{}", self.status);
     }
 
@@ -1280,7 +1281,11 @@ fn main() {
             app.sim.submit_timed(c);
         }
         app.next_op = 3;
-        println!("kabul turu: set {:.1} s'de açılıyor, direk {:.1} s'de kesiliyor", voxel_core::scenario::OPEN_TICK as f32 / 60.0, voxel_core::scenario::CUT_TICK as f32 / 60.0);
+        println!(
+            "kabul turu: set {:.1} s'de açılıyor, direk {:.1} s'de kesiliyor",
+            voxel_core::scenario::OPEN_TICK as f32 / 60.0,
+            voxel_core::scenario::CUT_TICK as f32 / 60.0
+        );
     }
     el.run_app(&mut app).expect("run");
     if let Some(g) = &app.gpu {

@@ -817,7 +817,10 @@ mod tests {
         let p = params();
         let sim = sim_at(&p, 60);
         let mut world = sim.world;
-        let changed: Vec<IVec3> = sorted(world.chunks.iter().filter(|(_, ch)| ch.revision > 0).map(|(c, _)| (c.x, c.y, c.z))).into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect();
+        let changed: Vec<IVec3> = sorted(world.chunks.iter().filter(|(_, ch)| ch.revision > 0).map(|(c, _)| (c.x, c.y, c.z)))
+            .into_iter()
+            .map(|(x, y, z)| IVec3::new(x, y, z))
+            .collect();
         assert!(!changed.is_empty());
         let before = (world.content_hash(), world.material_counts(), changed.iter().map(|c| world.chunk(*c).unwrap().revision).collect::<Vec<_>>());
         let mut store = std::collections::BTreeMap::new();

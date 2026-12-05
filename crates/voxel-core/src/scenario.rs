@@ -14,7 +14,11 @@ pub const CUT_TICK: u64 = 900;
 /// The two edits of the acceptance flow, at `res` cells per 10 cm.
 pub fn acceptance_commands(res: i32) -> Vec<TimedCommand> {
     let l = AcceptanceLayout::at_res(res);
-    let dig = |tick, op_id, (min, max): (IVec3, IVec3)| TimedCommand { tick, seq: 0, cmd: Command::Edit { op_id, shape: EditShape::Box { min, max }, material: AIR } };
+    let dig = |tick, op_id, (min, max): (IVec3, IVec3)| TimedCommand {
+        tick,
+        seq: 0,
+        cmd: Command::Edit { op_id, shape: EditShape::Box { min, max }, material: AIR },
+    };
     vec![dig(OPEN_TICK, 1, l.dam), dig(CUT_TICK, 2, l.post)]
 }
 
@@ -122,10 +126,12 @@ mod tests {
             b.step();
             worst = worst.max((a.bodies[0].com_world() - b.bodies[0].com_world()).length() * crate::body::cell_m());
         }
-        println!("plank gap over 300 ticks after the load: worst {worst:.4} m; world same {}, water same {}", a.world.content_hash() == b.world.content_hash(), a.water.state_hash() == b.water.state_hash());
+        println!(
+            "plank gap over 300 ticks after the load: worst {worst:.4} m; world same {}, water same {}",
+            a.world.content_hash() == b.world.content_hash(),
+            a.water.state_hash() == b.water.state_hash()
+        );
         assert!(worst <= 0.1, "plank {worst:.3} m from the uninterrupted run");
         assert_eq!(a.water.state_hash(), b.water.state_hash());
     }
 }
-
-
