@@ -315,4 +315,34 @@ mod tests {
         assert_eq!(parse_replay(&text).unwrap(), cmds);
         assert!(parse_replay("0 0 edit 1 2 blob 1 2 3").is_err());
     }
+
+    /// Save = replay log. Rebuilding from the log reproduces the exact state at
+    /// the same tick, including parts that detached and fell mid-way.
+    #[test]
+    fn save_load_roundtrip_with_falling_parts() {
+        use crate::material::ids::*;
+        let p = GenParams { chunks: IVec3::new(3, 6, 3), trees: false, bridge: false, ..Default::default() };
+        let mut live = Sim::new(generate_world(&p));
+        // a pillar standing on the ground with a deck on top; then cut the pillar
+        let (g, _) = crate::gen::column(&p, 42, 42);
+        live.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(40, g, 40), max: IVec3::new(44, g + 40, 44) }, material: LOG });
+        live.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: IVec3::new(30, g + 40, 30), max: IVec3::new(54, g + 43, 54) }, material: PLANKS });
+        for _ in 0..5 {
+            live.step();
+        }
+        assert_eq!(live.counters.detached_clusters, 0);
+        live.submit(Command::Edit { op_id: 3, shape: EditShape::Box { min: IVec3::new(39, g + 10, 39), max: IVec3::new(45, g + 13, 45) }, material: AIR });
+        for _ in 0..8 {
+            live.step(); // stop mid-fall: the body is still moving when we "save"
+        }
+        assert!(!live.bodies.is_empty(), "part should still be falling");
+        assert!(live.counters.detached_clusters >= 1, "expected something to fall");
+        let text = write_replay(&live.log);
+        let cmds = parse_replay(&text).unwrap();
+        let loaded = run_headless(generate_world(&p), &cmds, live.tick);
+        assert_eq!(loaded.tick, live.tick);
+        assert_eq!(loaded.world.revision, live.world.revision);
+        assert_eq!(loaded.digest(), live.digest());
+        assert_eq!(loaded.bodies.len(), live.bodies.len());
+    }
 }
