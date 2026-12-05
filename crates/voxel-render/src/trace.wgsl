@@ -35,8 +35,6 @@ struct Body {
 @group(0) @binding(7) var<storage, read> bodies: array<Body>;
 
 const UNIFORM_BIT: u32 = 0x80000000u;
-// empty brick in an empty 4x4x4-brick group (world grid only)
-const EMPTY_GROUP: u32 = 0x40000000u;
 const PACKED_FULL: u32 = 0x100000u; // voxel_core::packed::FULL_BIT
 const MAT_WATER: u32 = 9u;
 const MAT_GLOW: u32 = 11u;
@@ -88,9 +86,26 @@ fn cell_mat(entry: u32, c: vec3<i32>) -> u32 {
     return (pool[base + (idx >> 1u)] >> ((idx & 1u) * 16u)) & 0xFFFFu;
 }
 
+// World grid (ibase 0) is indexed in two levels: a table with one entry per
+// group of 4x4x4 bricks (0 = all empty, UNIFORM|mat = all mat, else page+1),
+// and 64-entry pages of brick entries in the pool. Bodies use a flat index at ibase.
+fn group_entry(q: vec3<i32>, d: vec3<i32>) -> u32 {
+    let gd = (d + vec3<i32>(3)) / 4;
+    return bindex[u32(q.x + q.y * gd.x + q.z * gd.x * gd.y)];
+}
+
+fn page_entry(g: u32, b: vec3<i32>) -> u32 {
+    if (g == 0u || (g & UNIFORM_BIT) != 0u) { return g; }
+    let r = b & vec3<i32>(3);
+    return pool[g - 1u + u32(r.x + r.y * 4 + r.z * 16)];
+}
+
 fn brick_entry(b: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
     if (any(b < vec3<i32>(0)) || any(b >= d)) {
         return 0u;
+    }
+    if (ibase == 0u) {
+        return page_entry(group_entry(b / 4, d), b);
     }
     return bindex[ibase + u32(b.x + b.y * d.x + b.z * d.x * d.y)];
 }
@@ -99,7 +114,7 @@ fn brick_entry(b: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
 fn mat_at(c: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
     let b = vec3<i32>(floor(vec3<f32>(c) / 8.0));
     let e = brick_entry(b, d, ibase);
-    if (e == 0u || e == EMPTY_GROUP) {
+    if (e == 0u) {
         return 0u;
     }
     return cell_mat(e, c - b * 8);
@@ -168,11 +183,18 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
 
     var steps = 0u;
     loop {
-        let entry = bindex[ibase + u32(bcell.x + bcell.y * dims.x + bcell.z * dims.x * dims.y)];
-        if ((entry == 0u || entry == EMPTY_GROUP) && h.water_t >= 0.0 && h.water_x < 0.0) {
+        var g = 1u; // bodies: no group level
+        var entry = 0u;
+        if (ibase == 0u) {
+            g = group_entry(bcell / 4, dims);
+            entry = page_entry(g, bcell);
+        } else {
+            entry = bindex[ibase + u32(bcell.x + bcell.y * dims.x + bcell.z * dims.x * dims.y)];
+        }
+        if (entry == 0u && h.water_t >= 0.0 && h.water_x < 0.0) {
             h.water_x = t; // left the water into an empty brick
         }
-        if (entry == EMPTY_GROUP) {
+        if (g == 0u) {
             // step over the whole empty group of 4x4x4 bricks
             steps += 1u;
             if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }

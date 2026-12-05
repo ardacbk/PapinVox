@@ -83,19 +83,25 @@ impl App {
         let dims = params.chunks * 4;
         let t = Instant::now();
         let grid = GpuGrid::from_world(&world, IVec3::ZERO, dims);
+        let grid_ms = t.elapsed().as_secs_f32() * 1000.0;
         let s = world.stats();
         println!(
-            "world: {} chunks, bricks empty/uniform/mixed = {}/{}/{}, heap {:.1} MiB, gen {:.0} ms, gpu-grid {:.0} ms, pool {:.1} MiB",
+            "world: {} chunks, bricks empty/uniform/mixed = {}/{}/{}, heap {:.1} MiB, gen {:.0} ms, gpu-grid {:.0} ms, pool {:.1} MiB (index {:.1} MiB: {} groups, {} pages)",
             s.chunks,
             s.empty_bricks,
             s.uniform_bricks,
             s.mixed_bricks,
             s.heap_bytes as f32 / 1048576.0,
             gen_ms,
-            t.elapsed().as_secs_f32() * 1000.0,
-            grid.pool.len() as f32 * 4.0 / 1048576.0
+            grid_ms,
+            grid.pool.len() as f32 * 4.0 / 1048576.0,
+            grid.index_bytes() as f32 / 1048576.0,
+            grid.groups.len(),
+            grid.page_count()
         );
+        let t = Instant::now();
         let mut sim = Sim::new(world);
+        println!("sim init (water) {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
         sim.world.clear_dirty();
         let size = params.chunks * 32;
         let cam = bridge_camera(&params);

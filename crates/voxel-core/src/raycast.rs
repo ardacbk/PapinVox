@@ -218,38 +218,41 @@ pub fn water_segment_reference(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3,
 // GPU layout
 // ---------------------------------------------------------------------------
 
-/// Brick index entry encoding (u32):
+/// Brick entry encoding (u32), in pages and in body indices:
 /// * `0`                  → empty brick
 /// * `UNIFORM | mat`      → whole brick is `mat`
 /// * otherwise `offset+1` → packed brick record at word `offset` of the pool
 ///   (layout in [`crate::packed`]).
 pub const UNIFORM_BIT: u32 = 0x8000_0000;
 
-/// World-grid entry of an empty brick whose whole group of 4³ bricks (one
-/// chunk-sized block of the grid, counted from the grid origin) is empty. The
-/// traversal then steps over the whole group at once. Body grids never use it.
-pub const EMPTY_GROUP: u32 = 0x4000_0000;
-
-/// Bricks per side of a skip group.
+/// Bricks per side of a group: the world grid is indexed in two levels,
+/// a table with one entry per group of 4³ bricks (counted from the grid
+/// origin), and 64-entry pages of brick entries for the groups that need them.
 pub const GROUP: i32 = 4;
+const PAGE: usize = (GROUP * GROUP * GROUP) as usize;
 
+/// Group table entry encoding:
+/// * `0`                  → all bricks of the group are empty (rays skip it)
+/// * `UNIFORM | mat`      → all bricks are uniform `mat` (deep stone, open water)
+/// * otherwise `offset+1` → a page of 64 brick entries at word `offset` of the
+///   pool, brick `(x, y, z)` of the group at `x + 4y + 16z`.
 #[inline]
-fn is_empty_entry(e: u32) -> bool {
-    e == 0 || e == EMPTY_GROUP
+fn is_page(g: u32) -> bool {
+    g != 0 && g & UNIFORM_BIT == 0
 }
 
 /// What must be uploaded after an update.
 #[derive(Debug, Clone, Default)]
 pub struct Upload {
-    pub index_entries: Vec<(u32, u32)>, // (brick linear index, entry)
+    pub index_entries: Vec<(u32, u32)>, // (group table index, entry)
     pub pool_ranges: Vec<(u32, u32)>,   // (word offset, word count)
     pub pool_grew: bool,
-    /// The body index region (after the world index) was rebuilt.
+    /// The body index region (after the group table) was rebuilt.
     pub bodies_changed: bool,
 }
 
 /// Where one body's bricks live on the GPU. Its index region starts at
-/// `index_base` in the combined [world | bodies] index buffer.
+/// `index_base` in the combined [group table | bodies] index buffer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodySlot {
     pub id: u64,
@@ -258,48 +261,60 @@ pub struct BodySlot {
     pub dims_bricks: IVec3,
 }
 
-/// (brick linear index, written pool range, pool grew)
-pub type BrickWrite = (u32, Option<(u32, u32)>, bool);
+/// One brick encoded for the GPU: a plain entry, or a packed record to place.
+enum Encoded {
+    Entry(u32),
+    Record(Box<[u32]>),
+}
+
+fn encode_brick(world: &World, gb: IVec3) -> Encoded {
+    match world.brick(gb) {
+        None | Some(Brick::Empty) => Encoded::Entry(0),
+        Some(Brick::Uniform(m)) => Encoded::Entry(UNIFORM_BIT | *m as u32),
+        Some(Brick::Packed(p)) => Encoded::Record(p.words.clone()),
+        Some(Brick::Mixed(d)) => match PackedBrick::pack(d) {
+            Packed::Empty => Encoded::Entry(0),
+            Packed::Uniform(m) => Encoded::Entry(UNIFORM_BIT | m as u32),
+            Packed::Mixed(p) => Encoded::Record(p.words),
+        },
+    }
+}
 
 pub struct GpuGrid {
     /// Brick-grid origin in global brick coordinates.
     pub origin_brick: IVec3,
     /// Grid size in bricks.
     pub dims: IVec3,
-    pub index: Vec<u32>,
-    /// Word heap of packed brick records.
+    /// Grid size in groups.
+    pub gdims: IVec3,
+    /// Group table (see [`GROUP`]).
+    pub groups: Vec<u32>,
+    /// Word heap: packed brick records and group pages.
     pub pool: Vec<u32>,
     /// brick linear index → (offset, len) of its record
     alloc: HashMap<u32, (u32, u32)>,
     /// free records by exact length (segregated free lists)
     free: HashMap<u32, Vec<u32>>,
+    pages: usize,
     pub uploaded_bytes_last: usize,
-    /// Body brick entries, placed after the world index on the GPU.
+    /// Body brick entries (flat per body), placed after the group table on the GPU.
     pub body_index: Vec<u32>,
     pub body_slots: Vec<BodySlot>,
     body_records: Vec<(u32, u32)>,
-    /// Grid size in skip groups.
-    gdims: IVec3,
-    /// Non-empty bricks per skip group.
-    group_fill: Vec<u16>,
-    /// Entries rewritten as a side effect of a group changing state.
-    touched: Vec<u32>,
 }
 
 impl GpuGrid {
     pub fn new(origin_brick: IVec3, dims: IVec3) -> Self {
-        let n = (dims.x * dims.y * dims.z) as usize;
         let gdims = (dims + IVec3::splat(GROUP - 1)) / GROUP;
         Self {
             origin_brick,
             dims,
-            index: vec![EMPTY_GROUP; n],
             gdims,
-            group_fill: vec![0; (gdims.x * gdims.y * gdims.z) as usize],
-            touched: Vec::new(),
+            groups: vec![0; (gdims.x * gdims.y * gdims.z) as usize],
             pool: Vec::new(),
             alloc: HashMap::new(),
             free: HashMap::new(),
+            pages: 0,
             uploaded_bytes_last: 0,
             body_index: vec![],
             body_slots: vec![],
@@ -307,29 +322,137 @@ impl GpuGrid {
         }
     }
 
+    /// Build from the world. Bricks are encoded in parallel (one task per
+    /// group slab); records and pages are then placed in group order, so the
+    /// pool layout is deterministic.
     pub fn from_world(world: &World, origin_brick: IVec3, dims: IVec3) -> Self {
         let mut g = Self::new(origin_brick, dims);
-        for z in 0..dims.z {
-            for y in 0..dims.y {
-                for x in 0..dims.x {
-                    g.set_brick(world, origin_brick + IVec3::new(x, y, z));
+        let gd = g.gdims;
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(gd.z.max(1) as usize);
+        type Built = (u32, Vec<(usize, Encoded)>);
+        let mut parts: Vec<Vec<Built>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads)
+                .map(|t| {
+                    sc.spawn(move || {
+                        let mut out: Vec<Built> = vec![];
+                        for gz in (t as i32..gd.z).step_by(threads) {
+                            for gy in 0..gd.y {
+                                for gx in 0..gd.x {
+                                    let gi = (gx + gy * gd.x + gz * gd.x * gd.y) as u32;
+                                    let mut bricks = Vec::with_capacity(PAGE);
+                                    for k in 0..PAGE {
+                                        let l = IVec3::new(gx, gy, gz) * GROUP + IVec3::new(k as i32 % 4, (k as i32 / 4) % 4, k as i32 / 16);
+                                        if l.cmplt(dims).all() {
+                                            bricks.push((k, encode_brick(world, origin_brick + l)));
+                                        }
+                                    }
+                                    let first = match bricks.first() {
+                                        Some((_, Encoded::Entry(e))) => Some(*e),
+                                        _ => None,
+                                    };
+                                    let same = first.is_some_and(|f| bricks.iter().all(|(_, b)| matches!(b, Encoded::Entry(e) if *e == f)));
+                                    if same {
+                                        if first != Some(0) {
+                                            out.push((gi, vec![(0, Encoded::Entry(first.unwrap()))]));
+                                        }
+                                    } else {
+                                        out.push((gi, bricks));
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("grid build thread")).collect()
+        });
+        let mut all: Vec<Built> = parts.drain(..).flatten().collect();
+        all.sort_unstable_by_key(|b| b.0);
+        for (gi, bricks) in all {
+            if bricks.len() == 1 && bricks[0].0 == 0 && matches!(bricks[0].1, Encoded::Entry(_)) && g.group_bricks_in_grid(gi) > 1 {
+                // collapsed uniform group
+                if let Encoded::Entry(e) = bricks[0].1 {
+                    g.groups[gi as usize] = e;
                 }
+                continue;
             }
+            let mut page = [0u32; PAGE];
+            for (k, b) in bricks {
+                page[k] = match b {
+                    Encoded::Entry(e) => e,
+                    Encoded::Record(words) => {
+                        let li = g.brick_li(gi, k);
+                        let (off, _) = g.alloc_words(&words);
+                        g.alloc.insert(li, (off, words.len() as u32));
+                        off + 1
+                    }
+                };
+            }
+            g.place_page(gi as usize, &page);
         }
-        g.touched.clear();
         g
+    }
+
+    /// Bricks of group `gi` inside the grid (border groups can be partial).
+    fn group_bricks_in_grid(&self, gi: u32) -> usize {
+        let q = self.group_coord(gi as usize);
+        let n = (self.dims - q * GROUP).min(IVec3::splat(GROUP));
+        (n.x * n.y * n.z) as usize
+    }
+
+    fn group_coord(&self, gi: usize) -> IVec3 {
+        let gi = gi as i32;
+        IVec3::new(gi % self.gdims.x, (gi / self.gdims.x) % self.gdims.y, gi / (self.gdims.x * self.gdims.y))
+    }
+
+    /// Linear brick index (record key) of slot `k` of group `gi`.
+    fn brick_li(&self, gi: u32, k: usize) -> u32 {
+        let l = self.group_coord(gi as usize) * GROUP + IVec3::new(k as i32 % 4, (k as i32 / 4) % 4, k as i32 / 16);
+        (l.x + l.y * self.dims.x + l.z * self.dims.x * self.dims.y) as u32
+    }
+
+    fn place_page(&mut self, gi: usize, page: &[u32; PAGE]) -> (u32, bool) {
+        let (off, grew) = self.alloc_words(page);
+        self.groups[gi] = off + 1;
+        self.pages += 1;
+        (off, grew)
     }
 
     pub fn size_cells(&self) -> IVec3 {
         self.dims * BRICK
     }
 
+    /// (group index, slot in its page) of a grid-local brick.
     #[inline]
-    fn linear(&self, local_brick: IVec3) -> Option<u32> {
+    fn slot(&self, local_brick: IVec3) -> Option<(usize, usize)> {
         if local_brick.cmplt(IVec3::ZERO).any() || local_brick.cmpge(self.dims).any() {
             return None;
         }
-        Some((local_brick.x + local_brick.y * self.dims.x + local_brick.z * self.dims.x * self.dims.y) as u32)
+        let q = local_brick / GROUP;
+        let r = local_brick - q * GROUP;
+        Some(((q.x + q.y * self.gdims.x + q.z * self.gdims.x * self.gdims.y) as usize, (r.x + r.y * 4 + r.z * 16) as usize))
+    }
+
+    /// Entry of a grid-local brick (0 outside the grid).
+    pub fn brick_entry(&self, local_brick: IVec3) -> u32 {
+        match self.slot(local_brick) {
+            None => 0,
+            Some((gi, k)) => {
+                let g = self.groups[gi];
+                if is_page(g) {
+                    self.pool[(g - 1) as usize + k]
+                } else {
+                    g
+                }
+            }
+        }
+    }
+
+    /// Every brick entry of the grid (tests and stats).
+    pub fn brick_entries(&self) -> impl Iterator<Item = u32> + '_ {
+        let d = self.dims;
+        (0..d.z).flat_map(move |z| (0..d.y).flat_map(move |y| (0..d.x).map(move |x| self.brick_entry(IVec3::new(x, y, z)))))
     }
 
     /// Pool size in u32 words.
@@ -340,6 +463,20 @@ impl GpuGrid {
     /// Words currently free inside the pool (fragmentation).
     pub fn free_words(&self) -> usize {
         self.free.iter().map(|(len, v)| *len as usize * v.len()).sum()
+    }
+
+    /// Groups with no bricks at all.
+    pub fn empty_groups(&self) -> usize {
+        self.groups.iter().filter(|&&g| g == 0).count()
+    }
+
+    /// Index memory: group table + pages, bytes.
+    pub fn index_bytes(&self) -> usize {
+        self.groups.len() * 4 + self.pages * PAGE * 4
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages
     }
 
     /// Store a record in the pool (exact-size free list first). Returns (offset, grew).
@@ -370,7 +507,7 @@ impl GpuGrid {
         self.body_index.clear();
         self.body_slots.clear();
         let mut up = Upload { bodies_changed: true, ..Default::default() };
-        let base = self.index.len() as u32;
+        let base = self.groups.len() as u32;
         for b in bodies {
             let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
             let slot = BodySlot { id: b.id, revision: b.revision, index_base: base + self.body_index.len() as u32, dims_bricks: db };
@@ -411,113 +548,99 @@ impl GpuGrid {
         }
     }
 
-    /// Re-encode one global brick. Returns (linear index, written range, grew).
-    pub fn set_brick(&mut self, world: &World, gb: IVec3) -> Option<BrickWrite> {
-        let li = self.linear(gb - self.origin_brick)?;
-        let brick = world.brick(gb).cloned().unwrap_or(Brick::Empty);
-        let packed = match brick {
-            Brick::Mixed(d) => match PackedBrick::pack(&d) {
-                Packed::Empty => Brick::Empty,
-                Packed::Uniform(m) => Brick::Uniform(m),
-                Packed::Mixed(p) => Brick::Packed(p),
-            },
-            other => other,
-        };
-        let mut grew = false;
-        let (entry, range) = match packed {
-            Brick::Empty => {
-                self.release(li);
-                (0, None)
+    /// The common entry of all in-grid bricks of a page, if there is one and it
+    /// is empty or uniform (then the group can collapse).
+    fn page_uniform(&self, gi: usize, off: usize) -> Option<u32> {
+        let q = self.group_coord(gi) * GROUP;
+        let mut v = None;
+        for k in 0..PAGE {
+            let l = q + IVec3::new(k as i32 % 4, (k as i32 / 4) % 4, k as i32 / 16);
+            if l.cmpge(self.dims).any() {
+                continue;
             }
-            Brick::Uniform(m) => {
-                self.release(li);
-                (UNIFORM_BIT | m as u32, None)
+            let e = self.pool[off + k];
+            if is_page(e) || v.is_some_and(|x| x != e) {
+                return None;
             }
-            Brick::Packed(p) => {
-                let len = p.words.len() as u32;
+            v = Some(e);
+        }
+        v
+    }
+
+    /// Re-encode one global brick into `up`.
+    fn set_brick(&mut self, world: &World, gb: IVec3, up: &mut Upload) {
+        let local = gb - self.origin_brick;
+        let Some((gi, k)) = self.slot(local) else { return };
+        let li = (local.x + local.y * self.dims.x + local.z * self.dims.x * self.dims.y) as u32;
+        let entry = match encode_brick(world, gb) {
+            Encoded::Entry(e) => {
+                self.release(li);
+                e
+            }
+            Encoded::Record(words) => {
+                let len = words.len() as u32;
                 let off = match self.alloc.get(&li) {
                     Some(&(o, l)) if l == len => {
-                        self.pool[o as usize..(o + len) as usize].copy_from_slice(&p.words);
+                        self.pool[o as usize..(o + len) as usize].copy_from_slice(&words);
                         o
                     }
                     _ => {
                         self.release(li);
-                        let (o, g) = self.alloc_words(&p.words);
-                        grew = g;
+                        let (o, g) = self.alloc_words(&words);
+                        up.pool_grew |= g;
                         self.alloc.insert(li, (o, len));
                         o
                     }
                 };
-                (off + 1, Some((off, len)))
+                up.pool_ranges.push((off, len));
+                off + 1
             }
-            Brick::Mixed(_) => unreachable!(),
         };
-        let local = gb - self.origin_brick;
-        let g = self.group_linear(local);
-        let was = !is_empty_entry(self.index[li as usize]);
-        let now = entry != 0;
-        if was != now {
-            if now {
-                self.group_fill[g] += 1;
-                if self.group_fill[g] == 1 {
-                    self.fill_group(local, 0);
-                }
-            } else {
-                self.group_fill[g] -= 1;
-                if self.group_fill[g] == 0 {
-                    self.fill_group(local, EMPTY_GROUP);
+        let g = self.groups[gi];
+        if is_page(g) {
+            let off = (g - 1) as usize;
+            if self.pool[off + k] != entry {
+                self.pool[off + k] = entry;
+                up.pool_ranges.push((off as u32 + k as u32, 1));
+            }
+            if !is_page(entry) {
+                if let Some(u) = self.page_uniform(gi, off) {
+                    self.free.entry(PAGE as u32).or_default().push(off as u32);
+                    self.pages -= 1;
+                    self.groups[gi] = u;
+                    up.index_entries.push((gi as u32, u));
                 }
             }
-        }
-        self.index[li as usize] = if entry == 0 && self.group_fill[g] == 0 { EMPTY_GROUP } else { entry };
-        Some((li, range, grew))
-    }
-
-    #[inline]
-    fn group_linear(&self, local: IVec3) -> usize {
-        let q = local / GROUP;
-        (q.x + q.y * self.gdims.x + q.z * self.gdims.x * self.gdims.y) as usize
-    }
-
-    /// Set every empty entry of the group holding `local` to `v` (0 or EMPTY_GROUP).
-    fn fill_group(&mut self, local: IVec3, v: u32) {
-        let lo = (local / GROUP) * GROUP;
-        let hi = (lo + IVec3::splat(GROUP)).min(self.dims);
-        for z in lo.z..hi.z {
-            for y in lo.y..hi.y {
-                for x in lo.x..hi.x {
-                    let li = (x + y * self.dims.x + z * self.dims.x * self.dims.y) as u32;
-                    if is_empty_entry(self.index[li as usize]) && self.index[li as usize] != v {
-                        self.index[li as usize] = v;
-                        self.touched.push(li);
-                    }
-                }
-            }
+        } else if entry != g {
+            let mut page = [g; PAGE];
+            page[k] = entry;
+            let (off, grew) = self.place_page(gi, &page);
+            up.pool_grew |= grew;
+            up.pool_ranges.push((off, PAGE as u32));
+            up.index_entries.push((gi as u32, off + 1));
         }
     }
 
-    /// Number of skip groups with no bricks (for stats).
-    pub fn empty_groups(&self) -> usize {
-        self.group_fill.iter().filter(|&&n| n == 0).count()
-    }
-
-    /// Apply a list of changed global bricks; returns what must be uploaded.
+    /// Apply a list of changed global bricks; returns what must be uploaded
+    /// (final group entries, pool ranges merged).
     pub fn update(&mut self, world: &World, bricks: &[IVec3]) -> Upload {
         let mut up = Upload::default();
-        let mut lis = Vec::with_capacity(bricks.len());
         for &b in bricks {
-            if let Some((li, range, grew)) = self.set_brick(world, b) {
-                lis.push(li);
-                if let Some(r) = range {
-                    up.pool_ranges.push(r);
-                }
-                up.pool_grew |= grew;
+            self.set_brick(world, b, &mut up);
+        }
+        let mut gis: Vec<u32> = up.index_entries.iter().map(|e| e.0).collect();
+        gis.sort_unstable();
+        gis.dedup();
+        up.index_entries = gis.into_iter().map(|gi| (gi, self.groups[gi as usize])).collect();
+        up.pool_ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(up.pool_ranges.len());
+        for (o, l) in up.pool_ranges.drain(..) {
+            match merged.last_mut() {
+                Some(m) if o <= m.0 + m.1 => m.1 = m.1.max(o + l - m.0),
+                _ => merged.push((o, l)),
             }
         }
-        lis.append(&mut self.touched);
-        lis.sort_unstable();
-        lis.dedup();
-        up.index_entries = lis.into_iter().map(|li| (li, self.index[li as usize])).collect();
+        up.pool_ranges = merged;
         self.uploaded_bytes_last = up.index_entries.len() * 4 + up.pool_ranges.iter().map(|r| r.1 as usize * 4).sum::<usize>();
         up
     }
@@ -534,17 +657,12 @@ impl GpuGrid {
 
     /// Material at a grid-local cell (for tests).
     pub fn material_local(&self, c: IVec3) -> MaterialId {
-        let b = IVec3::new(c.x.div_euclid(8), c.y.div_euclid(8), c.z.div_euclid(8));
-        match self.linear(b) {
-            None => AIR,
-            Some(li) => {
-                let e = self.index[li as usize];
-                if is_empty_entry(e) {
-                    AIR
-                } else {
-                    self.cell_mat(e, c - b * 8)
-                }
-            }
+        let b = c.div_euclid(IVec3::splat(8));
+        let e = self.brick_entry(b);
+        if e == 0 {
+            AIR
+        } else {
+            self.cell_mat(e, c - b * 8)
         }
     }
 
@@ -569,15 +687,15 @@ impl GpuGrid {
         }
         let mut steps = 0u32;
         loop {
-            let li = (bcell.x + bcell.y * self.dims.x + bcell.z * self.dims.x * self.dims.y) as usize;
-            let entry = self.index[li];
-            if entry == EMPTY_GROUP {
+            let group = bcell / GROUP;
+            let r = bcell - group * GROUP;
+            let g = self.groups[(group.x + group.y * self.gdims.x + group.z * self.gdims.x * self.gdims.y) as usize];
+            if g == 0 {
                 // step over the whole empty group
                 steps += 1;
                 if steps > max_steps {
                     return RayResult::StepLimit;
                 }
-                let group = bcell.div_euclid(IVec3::splat(GROUP));
                 let tm = next_t(group, GROUP * BRICK, step, o, inv);
                 let (tn, mask, first) = advance(tm);
                 t = tn;
@@ -591,6 +709,7 @@ impl GpuGrid {
                 }
                 continue;
             }
+            let entry = if is_page(g) { self.pool[(g - 1) as usize + (r.x + r.y * 4 + r.z * 16) as usize] } else { g };
             if entry != 0 {
                 let p = o + d * t;
                 let base = bcell * 8;
@@ -746,11 +865,22 @@ mod tests {
         assert!(hits > 3000, "scene should be hit often, got {hits}");
     }
 
-    /// Empty groups stay correct under edits: blocks placed in empty sky and
-    /// later removed leave the same index as a fresh build, and rays through
-    /// skipped groups still match the reference.
+    /// What a brick entry means, independent of where records sit in the pool.
+    fn brick_meaning(g: &GpuGrid, e: u32) -> (u32, Vec<u32>) {
+        if e == 0 || e & UNIFORM_BIT != 0 {
+            return (e, vec![]);
+        }
+        let off = (e - 1) as usize;
+        let len = crate::packed::record_len(&g.pool[off..]);
+        (1, g.pool[off..off + len].to_vec())
+    }
+
+    /// The two-level index stays correct under edits: blocks placed in empty
+    /// sky and later removed give the same bricks and the same empty groups as
+    /// a fresh build, pages collapse again, and rays through skipped groups
+    /// still match the reference.
     #[test]
-    fn empty_group_skip_follows_edits() {
+    fn two_level_index_follows_edits() {
         let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, ..Default::default() };
         let mut w = generate_world(&p);
         let dims = p.chunks * 4;
@@ -767,12 +897,19 @@ mod tests {
             }
             let dirty = w.drain_dirty_bricks();
             let up = g.update(&w, &dirty);
-            for &(li, e) in &up.index_entries {
-                assert_eq!(g.index[li as usize], e);
+            for &(gi, e) in &up.index_entries {
+                assert_eq!(g.groups[gi as usize], e);
             }
         }
         let fresh = GpuGrid::from_world(&w, IVec3::ZERO, dims);
-        assert_eq!(g.index.iter().map(|&e| e == EMPTY_GROUP).collect::<Vec<_>>(), fresh.index.iter().map(|&e| e == EMPTY_GROUP).collect::<Vec<_>>());
+        let a: Vec<_> = g.brick_entries().map(|e| brick_meaning(&g, e)).collect();
+        let b: Vec<_> = fresh.brick_entries().map(|e| brick_meaning(&fresh, e)).collect();
+        assert!(a == b, "bricks differ from a fresh build");
+        assert_eq!(g.empty_groups(), fresh.empty_groups());
+        assert!(g.page_count() <= fresh.page_count() + 2, "pages should collapse again: {} vs {}", g.page_count(), fresh.page_count());
+        let flat = dims.x as usize * dims.y as usize * dims.z as usize * 4;
+        eprintln!("two-level index: {} B vs flat {} B ({} pages)", fresh.index_bytes(), flat, fresh.page_count());
+
         let (lo, hi) = (IVec3::ZERO, dims * 8);
         for i in 0..5_000 {
             let o = Vec3::new(rng.f32() * 140.0 - 22.0, 120.0 + rng.f32() * 180.0, rng.f32() * 140.0 - 22.0);
@@ -803,8 +940,9 @@ mod tests {
         assert_eq!(cs.bricks.len(), 1);
         let dirty = w.drain_dirty_bricks();
         let up = g.update(&w, &dirty);
-        assert_eq!(up.index_entries.len(), 1);
-        assert!(up.pool_ranges.len() <= 1);
+        // the brick's page slot and its record: no group entry changes
+        assert_eq!(up.index_entries.len(), 0);
+        assert!(up.pool_ranges.len() <= 2);
         // one index entry + at most one packed record (≤ mask+header+palette+16-bit indices)
         assert!(g.uploaded_bytes_last <= 4 + (17 + 256 + 256) * 4, "{}", g.uploaded_bytes_last);
         // the mirror reflects the edit

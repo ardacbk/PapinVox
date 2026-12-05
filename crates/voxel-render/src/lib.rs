@@ -302,11 +302,11 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let index_capacity = grid.index.len() + grid.body_index.len().max(4096);
+        let index_capacity = grid.groups.len() + grid.body_index.len().max(4096);
         let index_buf = index_buffer(device, index_capacity);
-        queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&grid.index));
+        queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&grid.groups));
         if !grid.body_index.is_empty() {
-            queue.write_buffer(&index_buf, grid.index.len() as u64 * 4, bytemuck::cast_slice(&grid.body_index));
+            queue.write_buffer(&index_buf, grid.groups.len() as u64 * 4, bytemuck::cast_slice(&grid.body_index));
         }
         let body_capacity = 16;
         let body_buf = body_buffer(device, body_capacity);
@@ -332,7 +332,7 @@ impl Renderer {
         let hdr_view = make_hdr(device, internal_size.0, internal_size.1);
         let (trace_bg, blit_bg) =
             Self::bind_groups(device, &trace_bgl, &blit_bgl, &params_buf, &index_buf, &pool_buf, &palette_buf, &body_buf, &hdr_view, &sampler);
-        let initial = (grid.index.len() * 4 + grid.pool.len() * 4) as u64;
+        let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             trace_pipeline,
             trace_bgl,
@@ -437,16 +437,16 @@ impl Renderer {
         }
         // Body volumes: rewrite the body region after the world index (grow if needed).
         if up.bodies_changed {
-            let need = grid.index.len() + grid.body_index.len();
+            let need = grid.groups.len() + grid.body_index.len();
             if need > self.index_capacity {
                 self.index_capacity = need * 3 / 2;
                 self.index_buf = index_buffer(device, self.index_capacity);
-                queue.write_buffer(&self.index_buf, 0, bytemuck::cast_slice(&grid.index));
-                bytes += grid.index.len() as u64 * 4;
+                queue.write_buffer(&self.index_buf, 0, bytemuck::cast_slice(&grid.groups));
+                bytes += grid.groups.len() as u64 * 4;
                 self.rebind(device);
             }
             if !grid.body_index.is_empty() {
-                queue.write_buffer(&self.index_buf, grid.index.len() as u64 * 4, bytemuck::cast_slice(&grid.body_index));
+                queue.write_buffer(&self.index_buf, grid.groups.len() as u64 * 4, bytemuck::cast_slice(&grid.body_index));
                 bytes += grid.body_index.len() as u64 * 4;
             }
         }

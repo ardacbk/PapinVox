@@ -26,6 +26,15 @@ pub struct PackedBrick {
     pub words: Box<[u32]>,
 }
 
+/// Length in words of the record starting at `words[0]`.
+pub fn record_len(words: &[u32]) -> usize {
+    let hdr = words[HEADER_WORD];
+    let b = (hdr & 0xFF) as usize;
+    let pal_len = ((hdr >> 8) & 0x1FF) as usize;
+    let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
+    base + pal_len.div_ceil(2) + 16 * b
+}
+
 /// Result of packing a dense brick.
 pub enum Packed {
     Empty,

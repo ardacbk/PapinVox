@@ -111,7 +111,7 @@ fn run_probe(
     let init = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
     let st = wgpu::BufferUsages::STORAGE;
     let pbuf = init("params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM);
-    let mut index = grid.index.clone();
+    let mut index = grid.groups.clone();
     index.extend_from_slice(&grid.body_index);
     let ibuf = init("index", bytemuck::cast_slice(&index), st);
     let body_data: Vec<crate::GpuBody> = match bodies {
@@ -345,10 +345,9 @@ mod tests {
         assert_eq!(bad, 0);
         assert!(mats.iter().any(|&m| m > 255), "raw 16-bit bricks were not exercised");
         let full_records = grid
-            .index
-            .iter()
-            .filter(|&&e| e != 0 && e != voxel_core::raycast::EMPTY_GROUP && e & voxel_core::raycast::UNIFORM_BIT == 0)
-            .filter(|&&e| grid.pool[e as usize - 1] & voxel_core::packed::FULL_BIT != 0)
+            .brick_entries()
+            .filter(|&e| e != 0 && e & voxel_core::raycast::UNIFORM_BIT == 0)
+            .filter(|&e| grid.pool[e as usize - 1] & voxel_core::packed::FULL_BIT != 0)
             .count();
         assert!(full_records > 0, "FULL records were not exercised");
     }
