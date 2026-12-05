@@ -92,6 +92,7 @@ pub struct UploadStats {
     pub total_bytes: u64,
     pub last_bytes: u64,
     pub pool_reallocs: u32,
+    pub writes: u64,
 }
 
 pub struct Renderer {
@@ -291,7 +292,7 @@ impl Renderer {
             render_scale,
             grid_origin_cells: grid.origin_brick * 8,
             grid_dims: grid.dims,
-            uploads: UploadStats { total_bytes: initial, last_bytes: initial, pool_reallocs: 0 },
+            uploads: UploadStats { total_bytes: initial, last_bytes: initial, pool_reallocs: 0, writes: 0 },
         }
     }
 
@@ -370,9 +371,21 @@ impl Renderer {
         }
         // Index entries are written after the pool data they point at, in the
         // same queue, so the GPU never sees an entry pointing at stale content.
-        for &(li, e) in &up.index_entries {
-            queue.write_buffer(&self.index_buf, li as u64 * 4, bytemuck::bytes_of(&e));
-            bytes += 4;
+        // Coalesce contiguous index entries into single writes.
+        let mut entries = up.index_entries.clone();
+        entries.sort_unstable_by_key(|e| e.0);
+        entries.dedup_by_key(|e| e.0);
+        let mut i = 0;
+        while i < entries.len() {
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].0 == entries[j - 1].0 + 1 {
+                j += 1;
+            }
+            let run: Vec<u32> = entries[i..j].iter().map(|e| e.1).collect();
+            queue.write_buffer(&self.index_buf, entries[i].0 as u64 * 4, bytemuck::cast_slice(&run));
+            bytes += run.len() as u64 * 4;
+            self.uploads.writes += 1;
+            i = j;
         }
         self.uploads.last_bytes = bytes;
         self.uploads.total_bytes += bytes;

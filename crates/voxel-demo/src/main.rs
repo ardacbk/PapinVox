@@ -865,6 +865,24 @@ fn bench() {
     let mid = (app.params.chunks * 32).as_vec3() * 0.5;
     let mut settings = FrameSettings::default();
     println!("bench: {} ({:?}, {} {}), {}x{}", info.name, info.backend, info.driver, info.driver_info, w, h);
+    let _ = std::fs::create_dir_all("bench");
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let csv_path = format!("bench/bench_{stamp}.csv");
+    let mut csv = format!(
+        "# gpu={} backend={:?} driver={} {} res={}x{} cpus={} os={} seed={} gen=v{}
+profile,frame,ms
+",
+        info.name,
+        info.backend,
+        info.driver,
+        info.driver_info,
+        w,
+        h,
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+        std::env::consts::OS,
+        app.params.seed,
+        voxel_core::gen::GENERATOR_VERSION
+    );
     for (label, scale, shadows, ao) in [("tam kalite", 1.0f32, true, true), ("gölgesiz", 1.0, false, true), ("0.5 ölçek", 0.5, true, true)] {
         renderer.render_scale = scale;
         renderer.resize(&device, (w, h));
@@ -879,7 +897,13 @@ fn bench() {
             renderer.render(&device, &queue, &view, &cam, w as f32 / h as f32, &settings, f);
             device.poll(wgpu::Maintain::Wait);
             if f >= 15 {
-                times.push(t.elapsed().as_secs_f64() * 1e3);
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                csv.push_str(&format!(
+                    "{label},{},{ms:.4}
+",
+                    f - 15
+                ));
+                times.push(ms);
             }
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -893,6 +917,10 @@ fn bench() {
             renderer.internal_size.0,
             renderer.internal_size.1
         );
+    }
+    match std::fs::write(&csv_path, csv) {
+        Ok(_) => println!("ham kare süreleri: {csv_path}"),
+        Err(e) => eprintln!("csv yazılamadı: {e}"),
     }
 }
 
