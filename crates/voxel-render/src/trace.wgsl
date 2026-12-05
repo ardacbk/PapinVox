@@ -16,7 +16,7 @@ struct Params {
     resolution: vec4<u32>,  // xy internal resolution, z = frame, w = res (cells per 10 cm)
     hotbar: vec4<u32>,      // material ids as bytes in xyz; w: bits 0-7 selected, 8-15 count
     ripple: vec4<f32>,      // ripple window: xy = low corner (texels), z = texel size (cells), w = texels across
-    jitter: vec4<f32>,      // xy = sub-pixel ray offset this frame (pixels, TAA)
+    jitter: vec4<f32>,      // xy = sub-pixel ray offset this frame (pixels, TAA), z = far filter on
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -375,6 +375,98 @@ fn solid_f(c: vec3<i32>, d: vec3<i32>, ibase: u32) -> f32 {
     return select(0.0, 1.0, blocks_ray(mat_at(c, d, ibase)));
 }
 
+// Ray-blocking fraction (0..1) of a world brick: GPU records carry their
+// solid-cell count in header bits 21..30; uniform bricks are 0 or 1.
+fn brick_density(b: vec3<i32>) -> f32 {
+    let e = brick_entry(b, P.grid_dims.xyz, 0u);
+    if (e == 0u) { return 0.0; }
+    if ((e & UNIFORM_BIT) != 0u) { return select(0.0, 1.0, blocks_ray(e & 0xFFFFu)); }
+    return f32((pool[e - 1u] >> 21u) & 0x3FFu) / 512.0;
+}
+
+// Pre-filtered surface for distant hits, where a voxel is smaller than a
+// pixel: the brick densities around `p` smoothed with a quadratic B-spline
+// (continuous gradient). xyz = outward normal (0 if undefined), w = density.
+fn smooth_surface(p: vec3<f32>) -> vec4<f32> {
+    let q = p / 8.0 - vec3<f32>(0.5);
+    let c = vec3<i32>(floor(q + vec3<f32>(0.5)));
+    let t = q - vec3<f32>(c);
+    var w = array<vec3<f32>, 3>(0.5 * (0.5 - t) * (0.5 - t), vec3<f32>(0.75) - t * t, 0.5 * (0.5 + t) * (0.5 + t));
+    var dw = array<vec3<f32>, 3>(t - vec3<f32>(0.5), -2.0 * t, vec3<f32>(0.5) + t);
+    var g = vec3<f32>(0.0);
+    var v = 0.0;
+    for (var k = 0; k < 3; k++) {
+        for (var j = 0; j < 3; j++) {
+            for (var i = 0; i < 3; i++) {
+                let d = brick_density(c + vec3<i32>(i - 1, j - 1, k - 1));
+                if (d == 0.0) { continue; }
+                let wx = w[i].x;
+                let wy = w[j].y;
+                let wz = w[k].z;
+                v += wx * wy * wz * d;
+                g += vec3<f32>(dw[i].x * wy * wz, wx * dw[j].y * wz, wx * wy * dw[k].z) * d;
+            }
+        }
+    }
+    let l = length(g);
+    if (l < 1e-4) { return vec4<f32>(0.0, 0.0, 0.0, v); }
+    return vec4<f32>(-g / l, v);
+}
+
+// Shadow ray for fully pre-filtered (distant) hits: walks the world grid a
+// brick at a time; a brick at least half solid occludes. Far fewer steps than
+// the cell walk, and at that distance a brick is about a pixel anyway.
+fn occluded_coarse(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> bool {
+    let dims = P.grid_dims.xyz;
+    let zero = d == vec3<f32>(0.0);
+    let safe = select(d, vec3<f32>(1.0), zero);
+    let inv = select(vec3<f32>(1.0) / safe, vec3<f32>(INF), zero);
+    let size = vec3<f32>(dims * 8);
+    var t0 = 0.0;
+    var t1 = INF;
+    for (var a = 0; a < 3; a++) {
+        if (zero[a]) {
+            if (o[a] < 0.0 || o[a] >= size[a]) { return false; }
+            continue;
+        }
+        let ta = (0.0 - o[a]) * inv[a];
+        let tb = (size[a] - o[a]) * inv[a];
+        t0 = max(t0, min(ta, tb));
+        t1 = min(t1, max(ta, tb));
+    }
+    if (t1 < t0) { return false; }
+    let step = vec3<i32>(sign(d));
+    var t = t0;
+    var b = clamp(cell_at((o + d * t) / 8.0, step), vec3<i32>(0), dims - vec3<i32>(1));
+    for (var steps = 0u; steps < max_steps; steps++) {
+        let g = group_entry(b / 4, dims);
+        if (g == 0u) {
+            let group = vec3<i32>(floor(vec3<f32>(b) / 4.0));
+            let tg = next_t(group, 32, step, o, inv);
+            let mg = min(tg.x, min(tg.y, tg.z));
+            let gmask = tg == vec3<f32>(mg);
+            t = mg;
+            let glo = (group + step * select(vec3<i32>(0), vec3<i32>(1), gmask)) * 4;
+            b = clamp(cell_at((o + d * t) / 8.0, step), glo, glo + vec3<i32>(3));
+        } else {
+            let e = page_entry(g, b);
+            if (e != 0u) {
+                if ((e & UNIFORM_BIT) != 0u) {
+                    if (blocks_ray(e & 0xFFFFu)) { return true; }
+                } else if (((pool[e - 1u] >> 21u) & 0x3FFu) >= 256u) {
+                    return true;
+                }
+            }
+            let tm = next_t(b, 8, step, o, inv);
+            let mn = min(tm.x, min(tm.y, tm.z));
+            t = mn;
+            b += step * select(vec3<i32>(0), vec3<i32>(1), tm == vec3<f32>(mn));
+        }
+        if (any(b < vec3<i32>(0)) || any(b >= dims)) { return false; }
+    }
+    return false;
+}
+
 // Smooth per-face voxel AO from the 8 neighbours in the outward layer.
 fn face_ao(cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>, d: vec3<i32>, ib: u32) -> f32 {
     var u = vec3<i32>(1, 0, 0);
@@ -517,8 +609,53 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else if (mode == 3) {
             col = vec3<f32>(fract(h.t / 100.0));
         } else {
+            // distant hits: a voxel covers less than a pixel, so per-voxel
+            // detail (which face of a terrace step, per-cell tint, cell edges,
+            // corner AO) turns into grain and moiré. Fade it towards a
+            // pre-filtered surface with a smooth normal.
+            let footprint = h.t * 2.0 * tanf / f32(res.y); // pixel size in cells
+            var lod = 0.0;
+            var smooth_v = 0.5;
+            var ns = n;
+            if (!on_body && P.jitter.z > 0.5) {
+                lod = smoothstep(0.25, 1.0, footprint);
+            }
+            if (lod > 0.0) {
+                let ss = smooth_surface(hp);
+                if (dot(ss.xyz, ss.xyz) > 0.5) {
+                    ns = ss.xyz;
+                    smooth_v = ss.w;
+                } else {
+                    lod = 0.0;
+                }
+            }
+            // lighting terms of the hit face; pre-filtered, the average over
+            // the terrace a smooth surface is made of: per unit of surface it
+            // has |ns.i| of area facing axis i, seen in proportion to its
+            // facing the eye
+            var ndl = max(dot(n, sun), 0.0);
+            var up = n.y * 0.5 + 0.5;
+            var down = max(-n.y, 0.0);
+            if (lod > 0.0) {
+                var wsum = 1e-4;
+                var f_ndl = 0.0;
+                var f_up = 0.0;
+                var f_down = 0.0;
+                for (var i = 0; i < 3; i++) {
+                    var e = vec3<f32>(0.0);
+                    e[i] = select(-1.0, 1.0, ns[i] >= 0.0);
+                    let wi = abs(ns[i]) * max(dot(e, -dir), 0.0);
+                    wsum += wi;
+                    f_ndl += wi * max(dot(e, sun), 0.0);
+                    f_up += wi * (e.y * 0.5 + 0.5);
+                    f_down += wi * max(-e.y, 0.0);
+                }
+                ndl = mix(ndl, f_ndl / wsum, lod);
+                up = mix(up, f_up / wsum, lod);
+                down = mix(down, f_down / wsum, lod);
+            }
             let base = palette[h.mat].rgb;
-            let var1 = 0.88 + 0.24 * hash3(h.cell);
+            let var1 = mix(0.88 + 0.24 * hash3(h.cell), 1.0, lod);
             var albedo = base * var1;
             // strata tint for stone / dirt by height
             albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) / dm * 0.21);
@@ -528,12 +665,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let submerged = h.water_t >= 0.0 && h.water_t < h.t && (h.water_x < 0.0 || h.water_x >= h.t - 0.01);
             var shadow = 1.0;
             var sun_path = -1.0; // sunlight's path through water, cells
-            let ndl = max(dot(n, sun), 0.0);
             if (P.misc.y != 0 && ndl > 0.0) {
-                let sp = hp + n * 0.002;
-                let sh = trace(sp, sun, max_steps);
-                if (sh.hit || trace_bodies(sp, sun, max_steps, INF).hit) { shadow = 0.0; }
-                if (submerged && sh.water_t >= 0.0 && sh.water_x >= 0.0) { sun_path = sh.water_x - sh.water_t; }
+                // pre-filtered: start clear of the terrace steps, which would
+                // shade each other's risers
+                let sp = hp + vec3<f32>(h.normal) * 0.002 + ns * (lod * min(1.5 * footprint + 1.0, 8.0));
+                if (lod >= 0.999 && !submerged) {
+                    // clear of the hit's own bricks, then a brick-level walk
+                    let cp = hp + ns * 12.0 + sun * 4.0;
+                    if (occluded_coarse(cp, sun, max_steps) || trace_bodies(sp, sun, max_steps, INF).hit) { shadow = 0.0; }
+                } else {
+                    let sh = trace(sp, sun, max_steps);
+                    if (sh.hit || trace_bodies(sp, sun, max_steps, INF).hit) { shadow = 0.0; }
+                    if (submerged && sh.water_t >= 0.0 && sh.water_x >= 0.0) { sun_path = sh.water_x - sh.water_t; }
+                }
             }
             var sun_tint = vec3<f32>(1.0);
             if (submerged) {
@@ -550,11 +694,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 sun_tint *= 0.6 + 1.5 * c * near;
             }
             var ao = 1.0;
-            if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0))) {
+            // (fully pre-filtered pixels skip the per-face AO: it is not seen)
+            if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0)) && lod < 0.999) {
                 ao = face_ao(h.cell, h.normal, hp_frame, ao_dims, ao_base);
             }
-            let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), n.y * 0.5 + 0.5);
-            let bounce = vec3<f32>(0.16, 0.13, 0.08) * max(-n.y, 0.0);
+            // pre-filtered AO: more solid around the hit than a flat surface has = a crease
+            ao = mix(ao, clamp(1.0 - (smooth_v - 0.45) * 1.5, 0.4, 1.0), lod);
+            let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), up);
+            let bounce = vec3<f32>(0.16, 0.13, 0.08) * down;
             var light = vec3<f32>(3.0, 2.75, 2.35) * sun_tint * ndl * shadow + (sky_amb + bounce) * ao * 1.1;
             col = albedo * light;
             if (h.mat == MAT_GLOW) {
@@ -567,7 +714,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (nf.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
             if (nf.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
             if (nf.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
-            col *= 0.9 + 0.1 * smoothstep(0.0, 0.08, e);
+            col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, lod);
         }
         // selection + brush preview (world cells only)
         if (P.selected.w != 0 && !on_body) {

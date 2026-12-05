@@ -321,7 +321,7 @@ impl Water {
     pub fn from_world(world: &World) -> Self {
         let t = std::time::Instant::now();
         let r = crate::res();
-        assert!(matches!(r, 1 | 2 | 4), "water supports 10, 5 and 2.5 cm cells");
+        assert!(matches!(r, 1 | 2 | 4 | 8), "water supports 10, 5, 2.5 and 1.25 cm cells");
         let mut wt = Self::new();
         let mut coords: Vec<IVec3> = world.chunk_coords().copied().collect();
         coords.sort_by_key(|c| (c.x, c.y, c.z));
@@ -712,12 +712,16 @@ impl Water {
                 _ => touched.push((k, wet)),
             }
         }
-        let mut placed_water: BTreeMap<(i32, i32, i32), u16> = BTreeMap::new();
+        // placed WATER cells per water cell, then units (a cell is UNIT / res³:
+        // a fraction of a unit at 1.25 cm, so count first and divide once)
+        let mut placed_cells: BTreeMap<(i32, i32, i32), u32> = BTreeMap::new();
         for &(p, old, new) in &cs.cells {
             if new == WATER && old != WATER {
-                *placed_water.entry(key(wcell(p))).or_insert(0) += UNIT / (crate::res() as u16).pow(3);
+                *placed_cells.entry(key(wcell(p))).or_insert(0) += 1;
             }
         }
+        let per_sub = (crate::res() as u32).pow(3);
+        let placed_water: BTreeMap<(i32, i32, i32), u16> = placed_cells.into_iter().map(|(k, n)| (k, (n * UNIT as u32 / per_sub) as u16)).collect();
         for &((x, y, z), _) in &touched {
             let w = IVec3::new(x, y, z);
             for d in [IVec3::ZERO, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z] {

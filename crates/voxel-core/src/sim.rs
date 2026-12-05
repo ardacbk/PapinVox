@@ -85,8 +85,17 @@ pub struct Counters {
     pub max_rigid_us: u64,
 }
 
-/// Max cells explored per support search before treating a part as supported.
+/// Max cells explored per support search before treating a part as supported,
+/// at 10 cm cells.
 pub const SUPPORT_BUDGET: usize = 250_000;
+
+/// The budget at the current resolution. It grows linearly with cells per
+/// 10 cm: a fixed cell count would cover res³ times less volume (at 1.25 cm a
+/// cut bridge deck alone exceeds 250 000 cells and stayed in the air), while
+/// res³ would make the worst search far too slow.
+pub fn support_budget() -> usize {
+    SUPPORT_BUDGET * crate::res() as usize
+}
 
 /// The simulation core: world + ordered command queue.
 pub struct Sim {
@@ -274,13 +283,13 @@ impl Sim {
         let mut parts = if removed.is_empty() {
             vec![]
         } else {
-            crate::support::detached_after_removal(&self.world, &removed, 0, SUPPORT_BUDGET, &mut self.counters.support_budget_hits)
+            crate::support::detached_after_removal(&self.world, &removed, 0, support_budget(), &mut self.counters.support_budget_hits)
         };
         if self.support_on_place {
             let placed: Vec<IVec3> = cs.cells.iter().filter(|(_, _, new)| crate::material::blocks_ray(*new)).map(|c| c.0).collect();
             if !placed.is_empty() {
                 let taken: std::collections::HashSet<IVec3> = parts.iter().flatten().copied().collect();
-                for part in crate::support::detached_from_seeds(&self.world, &placed, 0, SUPPORT_BUDGET, &mut self.counters.support_budget_hits) {
+                for part in crate::support::detached_from_seeds(&self.world, &placed, 0, support_budget(), &mut self.counters.support_budget_hits) {
                     if !part.iter().any(|c| taken.contains(c)) {
                         parts.push(part);
                     }

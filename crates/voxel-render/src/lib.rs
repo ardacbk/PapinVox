@@ -140,6 +140,8 @@ pub struct FrameSettings {
     pub hotbar: Option<(Vec<u16>, usize)>,
     /// Temporal anti-aliasing (jittered rays blended over frames).
     pub taa: bool,
+    /// Pre-filtered shading where a voxel is smaller than a pixel.
+    pub far_filter: bool,
 }
 
 impl Default for FrameSettings {
@@ -155,6 +157,7 @@ impl Default for FrameSettings {
             brush_radius: 0,
             hotbar: None,
             taa: true,
+            far_filter: true,
         }
     }
 }
@@ -810,7 +813,7 @@ impl Renderer {
             sel_normal: sel_n,
             resolution: [self.internal_size.0, self.internal_size.1, frame, voxel_core::res() as u32],
             ripple: [self.ripples.origin[0] as f32, self.ripples.origin[1] as f32, ripple_texel(), RIPPLE_N as f32],
-            jitter: [jx, jy, 0.0, 0.0],
+            jitter: [jx, jy, s.far_filter as i32 as f32, 0.0],
             hotbar: match &s.hotbar {
                 Some((ids, sel)) => {
                     let mut h = [0u32; 4];

@@ -535,6 +535,7 @@ impl App {
             KeyCode::KeyG => self.settings.shadows = !self.settings.shadows,
             KeyCode::KeyO => self.settings.ao = !self.settings.ao,
             KeyCode::KeyH => self.settings.taa = !self.settings.taa,
+            KeyCode::KeyL => self.settings.far_filter = !self.settings.far_filter,
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.load(),
             KeyCode::KeyR => {
@@ -756,7 +757,7 @@ fn acceptance_camera(res: i32) -> Camera {
 }
 
 /// Headless GPU screenshots: `voxel-demo --shot <dir>`.
-fn shots(dir: &str) {
+fn shots(dir: &str, only_far: bool) {
     let _ = std::fs::create_dir_all(dir);
     let out_dir = std::path::PathBuf::from(dir);
     let mut app = App::new();
@@ -801,7 +802,8 @@ fn shots(dir: &str) {
     let size = app.params.chunks * 32;
     let mid = size.as_vec3() * 0.5;
     let bridge_z = voxel_core::gen::stream_center_z(&app.params, mid.x);
-    let take = |app: &mut App, renderer: &mut Renderer, name: &str, cam: Camera, mode: i32| {
+    // `step`: camera motion per frame (the still ends at `cam`); `taa` off renders one frame
+    let take_ex = |app: &mut App, renderer: &mut Renderer, name: &str, cam: Camera, mode: i32, step: Vec3, taa: bool| {
         if let Some(up) = app.grid.set_bodies(&app.sim.bodies) {
             renderer.apply_upload(&device, &queue, &app.grid, &up);
         }
@@ -816,9 +818,14 @@ fn shots(dir: &str) {
         let t = Instant::now();
         // a still: let the temporal anti-aliasing converge on this view
         renderer.reset_history();
-        for f in 0..16 {
-            renderer.render(&device, &queue, &view, &app.cam, w as f32 / h as f32, &app.settings, f);
+        app.settings.taa = taa;
+        let frames = if taa { 16 } else { 1 };
+        for f in 0..frames {
+            let mut c = app.cam.clone();
+            c.pos += step * (f as f32 - (frames - 1) as f32);
+            renderer.render(&device, &queue, &view, &c, w as f32 / h as f32, &app.settings, f);
         }
+        app.settings.taa = true;
         let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -840,6 +847,7 @@ fn shots(dir: &str) {
         write_bmp(&path, w, h, &rgba).expect("write bmp");
         println!("{path}: {ms:.1} ms (gpu+readback, cold)");
     };
+    let take = |app: &mut App, renderer: &mut Renderer, name: &str, cam: Camera, mode: i32| take_ex(app, renderer, name, cam, mode, Vec3::ZERO, true);
     let r = app.params.res;
     let s = r as f32;
     let overview = Camera::look_at(Vec3::new(-60.0, 330.0, -60.0) * s, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0);
@@ -853,6 +861,24 @@ fn shots(dir: &str) {
     let wl = app.params.wl() as f32;
     let still = Camera::look_at(Vec3::new(wx - 14.0 * s, wl + 14.0 * s, wz - 10.0 * s), Vec3::new(wx + 6.0 * s, wl - 4.0 * s, wz + 2.0 * s), 70.0);
     take(&mut app, &mut renderer, "02b_durgun_su_yakin", still, 0);
+    // eye level on a slope, looking across the land at far trees: how distant
+    // voxels hold up without TAA, with TAA standing still and walking
+    let ex = mid.x - 260.0 * s;
+    let ez = mid.z - 240.0 * s;
+    let (eh, _) = voxel_core::gen::column(&app.params, ex as i32, ez as i32);
+    let far = Camera::look_at(Vec3::new(ex, eh as f32 + 17.0 * s, ez), Vec3::new(mid.x + 100.0 * s, eh as f32 + 5.0 * s, mid.z + 200.0 * s), 70.0);
+    let walk = (far.forward() * Vec3::new(1.0, 0.0, 1.0)).normalize_or_zero() * (1.4 / 60.0 / voxel_core::voxel_size_m());
+    take_ex(&mut app, &mut renderer, "02c_uzak_taa_kapali", far.clone(), 0, Vec3::ZERO, false);
+    take_ex(&mut app, &mut renderer, "02d_uzak_taa_durgun", far.clone(), 0, Vec3::ZERO, true);
+    take_ex(&mut app, &mut renderer, "02e_uzak_taa_yururken", far.clone(), 0, walk, true);
+    // the same without the distant pre-filter
+    app.settings.far_filter = false;
+    take_ex(&mut app, &mut renderer, "02f_uzak_filtresiz_taa_kapali", far.clone(), 0, Vec3::ZERO, false);
+    take_ex(&mut app, &mut renderer, "02g_uzak_filtresiz_yururken", far.clone(), 0, walk, true);
+    app.settings.far_filter = true;
+    if only_far {
+        return;
+    }
     take(&mut app, &mut renderer, "03_adim_isi_haritasi", overview.clone(), 1);
     // dig a crater + build a small tower in front of the bridge camera, then re-render
     let gx = mid.x as i32 - 150 * r;
@@ -1236,16 +1262,18 @@ profile,frame,ms
     let wx = mid.x - 90.0 * app.params.res as f32;
     let wz = voxel_core::gen::stream_center_z(&app.params, wx);
     let wl = app.params.wl() as f32;
-    for (label, scale, shadows, ao, bodies, water, parts, taa) in [
-        ("tam kalite", 1.0f32, true, true, false, false, false, true),
-        ("TAA kapalı", 1.0, true, true, false, false, false, false),
-        ("gölgesiz", 1.0, false, true, false, false, false, true),
-        ("0.5 ölçek", 0.5, true, true, false, false, false, true),
-        ("su yakın", 1.0, true, true, false, true, false, true),
-        ("24k parçacık", 1.0, true, true, false, false, true, true),
-        ("16 gövde", 1.0, true, true, true, false, false, true),
+    for (label, scale, shadows, ao, bodies, water, parts, taa, far) in [
+        ("tam kalite", 1.0f32, true, true, false, false, false, true, true),
+        ("uzak filtresi kapalı", 1.0, true, true, false, false, false, true, false),
+        ("TAA kapalı", 1.0, true, true, false, false, false, false, true),
+        ("gölgesiz", 1.0, false, true, false, false, false, true, true),
+        ("0.5 ölçek", 0.5, true, true, false, false, false, true, true),
+        ("su yakın", 1.0, true, true, false, true, false, true, true),
+        ("24k parçacık", 1.0, true, true, false, false, true, true, true),
+        ("16 gövde", 1.0, true, true, true, false, false, true, true),
     ] {
         settings.taa = taa;
+        settings.far_filter = far;
         // the particle cap, scattered in a 20 m box over the centre of the view
         let cloud: Vec<[f32; 4]> = if parts {
             let mut rng = voxel_core::rng::Rng::new(7);
@@ -1354,12 +1382,13 @@ fn main() {
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--shot") {
-        shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
+        // --far: only the distant-view shots (quick look at far-voxel quality)
+        shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"), args.iter().any(|a| a == "--far"));
         return;
     }
     println!("Kontroller: tıkla=fareyi yakala, Esc=bırak | WASD/Space/C/Shift hareket | F yürüme modu | sol/sağ tık kaz/ekle | 1-9 veya tekerlek malzeme");
     println!("            [ ] fırça yarıçapı, B küre/küp | Ctrl+Z geri al | K yerleştirmede destek | F5/F9 kaydet/yükle");
-    println!("            F1-F4 görünümler | G gölge, O AO, H kenar yumuşatma, R ölçek, V vsync | T/Y güneş | P sayaçlar");
+    println!("            F1-F4 görünümler | G gölge, O AO, H kenar yumuşatma, L uzak filtre, R ölçek, V vsync | T/Y güneş | P sayaçlar");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
     // --scene acceptance: the P12 scene; the dam opens and the post is cut on

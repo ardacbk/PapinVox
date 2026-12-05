@@ -6,7 +6,7 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 
 ## Features
 
-- **Direct voxel ray tracing.** A wgpu compute shader walks the grid with DDA, through a two-level brick index (groups of 4³ bricks, then 8³ bricks) that lets rays skip empty space in large steps. It draws per-face lighting, ambient occlusion and sun shadows. Water is clear and gets bluer with depth, with a rippled reflective surface, moving caustics on everything under it and a light line where it meets the shore. Rays are jittered every frame and blended over time (temporal anti-aliasing), so thin voxel edges and distant voxels do not crawl or form moiré bands. After an edit, only the changed bricks are uploaded.
+- **Direct voxel ray tracing.** A wgpu compute shader walks the grid with DDA, through a two-level brick index (groups of 4³ bricks, then 8³ bricks) that lets rays skip empty space in large steps. It draws per-face lighting, ambient occlusion and sun shadows. Water is clear and gets bluer with depth, with a rippled reflective surface, moving caustics on everything under it and a light line where it meets the shore. Rays are jittered every frame and blended over time (temporal anti-aliasing), so thin voxel edges and distant voxels do not crawl or form moiré bands. Where a voxel is smaller than a pixel, shading switches to a pre-filtered surface: a smooth normal and density from the surrounding bricks replace the per-voxel detail, so far terrain and tree tops stay clean instead of grainy, and shadow rays there step a whole brick at a time. After an edit, only the changed bricks are uploaded.
 - **Compact storage.** Mixed bricks use a packed format: occupancy mask, palette and variable-width indices. The CPU and the GPU share the same encoding, and empty or single-material bricks take no voxel storage at all. The 64 × 32 × 64 m default world takes about 60 MiB at 2.5 cm voxels and 7 MiB at 10 cm.
 - **Editing.** Dig and place with sphere or cube brushes of any radius, using nine materials. Undo is supported.
 - **Structural support.** After each edit, any part that is no longer connected to the ground breaks off.
@@ -44,7 +44,7 @@ cargo run --release -p voxel-demo
 
 Click inside the window to capture the mouse. Press Esc to release it.
 
-The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels; the demo tools below accept it too. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. Startup at 2.5 cm (world generation, GPU upload and water) takes about 2.5 seconds.
+The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. Startup at 2.5 cm (world generation, GPU upload and water) takes about 2.5 seconds.
 
 ## Controls
 
@@ -60,7 +60,7 @@ The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coar
 | K | Support check on placement (blocks placed in mid-air fall) |
 | T / Y | Rotate the sun |
 | F1–F4 | Shaded · ray-step heatmap · normals · depth |
-| G / O / H / R / V | Shadows / ambient occlusion / temporal anti-aliasing / render scale / vsync |
+| G / O / H / L / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / render scale / vsync |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`) |
 | P | Print counters to the console |
 

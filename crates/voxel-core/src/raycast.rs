@@ -271,11 +271,11 @@ fn encode_brick(world: &World, gb: IVec3) -> Encoded {
     match world.brick(gb) {
         None | Some(Brick::Empty) => Encoded::Entry(0),
         Some(Brick::Uniform(m)) => Encoded::Entry(UNIFORM_BIT | *m as u32),
-        Some(Brick::Packed(p)) => Encoded::Record(p.words.clone()),
+        Some(Brick::Packed(p)) => Encoded::Record(PackedBrick::with_density(&p.words)),
         Some(Brick::Mixed(d)) => match PackedBrick::pack(d) {
             Packed::Empty => Encoded::Entry(0),
             Packed::Uniform(m) => Encoded::Entry(UNIFORM_BIT | m as u32),
-            Packed::Mixed(p) => Encoded::Record(p.words),
+            Packed::Mixed(p) => Encoded::Record(PackedBrick::with_density(&p.words)),
         },
     }
 }
@@ -524,6 +524,7 @@ impl GpuGrid {
                             Packed::Empty => 0,
                             Packed::Uniform(m) => UNIFORM_BIT | m as u32,
                             Packed::Mixed(p) => {
+                                let p = PackedBrick { words: PackedBrick::with_density(&p.words) };
                                 let (off, grew) = self.alloc_words(&p.words);
                                 up.pool_grew |= grew;
                                 up.pool_ranges.push((off, p.words.len() as u32));

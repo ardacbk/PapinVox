@@ -20,6 +20,10 @@ pub const MASK_START: usize = 1;
 pub const MASK_WORDS: usize = 16;
 /// Header flag: brick has no air, the mask is omitted.
 pub const FULL_BIT: u32 = 1 << 20;
+/// GPU copies only: header bits 21..30 hold the number of ray-blocking cells
+/// (0..512), the brick's density for distant, pre-filtered shading. The world's
+/// own records leave them zero; decoding ignores them.
+pub const DENSITY_SHIFT: u32 = 21;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedBrick {
@@ -117,17 +121,40 @@ impl PackedBrick {
         self.words.len() * 4
     }
 
+    /// Number of ray-blocking cells (not air, not water).
+    pub fn solid_count(words: &[u32]) -> u32 {
+        let hdr = words[HEADER_WORD];
+        let filled = if hdr & FULL_BIT != 0 { CELLS_PER_BRICK as u32 } else { words[MASK_START..MASK_START + MASK_WORDS].iter().map(|w| w.count_ones()).sum() };
+        let water = crate::material::ids::WATER;
+        if !may_contain(words, water) {
+            return filled;
+        }
+        filled - (0..CELLS_PER_BRICK).filter(|&i| decode(words, i) == water).count() as u32
+    }
+
+    /// A copy of the record with its density in the header (see [`DENSITY_SHIFT`]).
+    pub fn with_density(words: &[u32]) -> Box<[u32]> {
+        let mut w: Box<[u32]> = words.into();
+        w[HEADER_WORD] = (w[HEADER_WORD] & !(0x3FF << DENSITY_SHIFT)) | (Self::solid_count(words) << DENSITY_SHIFT);
+        w
+    }
+
     /// Whether material `m` can occur in this brick: exact from the palette,
     /// conservatively true in raw mode.
     pub fn may_contain(&self, m: MaterialId) -> bool {
-        let hdr = self.words[HEADER_WORD];
-        if hdr & 0xFF == 16 {
-            return true;
-        }
-        let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
-        let n = (((hdr >> 8) & 0x1FF) as usize).max(1);
-        (0..n).any(|k| ((self.words[base + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as MaterialId == m)
+        may_contain(&self.words, m)
     }
+}
+
+/// [`PackedBrick::may_contain`] on a raw record.
+pub fn may_contain(w: &[u32], m: MaterialId) -> bool {
+    let hdr = w[HEADER_WORD];
+    if hdr & 0xFF == 16 {
+        return true;
+    }
+    let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
+    let n = (((hdr >> 8) & 0x1FF) as usize).max(1);
+    (0..n).any(|k| ((w[base + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as MaterialId == m)
 }
 
 /// Decode cell `i` from a packed record (identical to the WGSL `cell_mat`).
