@@ -23,7 +23,8 @@ cargo test --release --workspace             # 22 test, GPU gerekmez
 | F | Yürüme modu (yerçekimi, zıplama, 0,5 m'ye kadar otomatik basamak) |
 | Sol / Sağ tık (basılı tut = tekrar) | Kaz / malzeme ekle |
 | 1–9, tekerlek | Malzeme (taş, toprak, çimen, kum, tahta, kütük, tuğla, ışık taşı, su) |
-| `[` `]` | Fırça yarıçapı (0 = tek hücre) |
+| `[` `]` / B | Fırça yarıçapı (0 = tek hücre) / küre ↔ küp fırça |
+| T / Y | Güneşi döndür |
 | F1–F4 | Normal · ışın adım ısı haritası · normaller · derinlik |
 | G / O / R / V | Gölge / AO / iç çözünürlük (1–0.5–0.75) / vsync |
 | F5 / F9 | Kaydet / yükle (`saves/quick.replay`) |

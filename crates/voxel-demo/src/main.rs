@@ -55,6 +55,8 @@ struct App {
     next_op: u64,
     mat_idx: usize,
     brush: i32,
+    cube_brush: bool,
+    sun_angle: f32,
     settings: FrameSettings,
     clock: FixedClock,
     last_frame: Instant,
@@ -107,6 +109,8 @@ impl App {
             next_op: 1,
             mat_idx: 0,
             brush: 3,
+            cube_brush: false,
+            sun_angle: 0.6,
             settings: FrameSettings::default(),
             clock: FixedClock::default(),
             last_frame: Instant::now(),
@@ -135,7 +139,14 @@ impl App {
             }
             (h.cell + h.normal, PLACEABLE[self.mat_idx])
         };
-        let shape = if self.brush <= 0 { EditShape::Cell(center) } else { EditShape::Sphere { center, radius: self.brush as f32 + 0.5 } };
+        let r = self.brush;
+        let shape = if r <= 0 {
+            EditShape::Cell(center)
+        } else if self.cube_brush {
+            EditShape::Box { min: center - IVec3::splat(r), max: center + IVec3::splat(r + 1) }
+        } else {
+            EditShape::Sphere { center, radius: r as f32 + 0.5 }
+        };
         // never place material inside the camera or the walking player
         if !dig {
             let cc = self.cam.pos.floor().as_ivec3();
@@ -382,6 +393,15 @@ impl App {
                 } else {
                     self.status = "serbest kamera".into();
                 }
+            }
+            KeyCode::KeyB => {
+                self.cube_brush = !self.cube_brush;
+                self.status = if self.cube_brush { "küp fırça".into() } else { "küre fırça".into() };
+            }
+            KeyCode::KeyT | KeyCode::KeyY => {
+                self.sun_angle += if code == KeyCode::KeyT { -0.08 } else { 0.08 };
+                let a = self.sun_angle;
+                self.settings.sun_dir = Vec3::new(a.cos() * 0.8, a.sin().max(0.05), 0.35).normalize();
             }
             KeyCode::KeyG => self.settings.shadows = !self.settings.shadows,
             KeyCode::KeyO => self.settings.ao = !self.settings.ao,

@@ -17,6 +17,21 @@ fn main() {
     };
     println!("machine: {} logical cpus, {} {}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0), std::env::consts::OS, std::env::consts::ARCH);
     println!("scene: seed {seed}, generator v{GENERATOR_VERSION}, {} chunks, {} commands, {ticks} ticks", params.chunks.x * params.chunks.y * params.chunks.z, cmds.len());
+    {
+        let w = generate_world(&params);
+        let st = w.stats();
+        println!(
+            "memory: {} mixed bricks, dense u16 {:.1} MiB vs mask+palette 4-bit {:.1} MiB vs variable-bit {:.1} MiB; distinct materials per mixed brick: 2:{} 3:{} 4:{} 5+:{}",
+            st.mixed_bricks,
+            st.heap_bytes as f64 / 1048576.0,
+            st.palette_bytes_estimate as f64 / 1048576.0,
+            st.varbits_bytes_estimate as f64 / 1048576.0,
+            st.distinct_hist[2],
+            st.distinct_hist[3],
+            st.distinct_hist[4],
+            st.distinct_hist[5..].iter().sum::<usize>()
+        );
+    }
     let mut digests = vec![];
     for run in 0..3 {
         let t = Instant::now();

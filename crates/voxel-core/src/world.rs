@@ -387,7 +387,23 @@ impl World {
                 match b {
                     Brick::Empty => s.empty_bricks += 1,
                     Brick::Uniform(_) => s.uniform_bricks += 1,
-                    Brick::Mixed(_) => s.mixed_bricks += 1,
+                    Brick::Mixed(d) => {
+                        s.mixed_bricks += 1;
+                        let mut seen = [false; 65536];
+                        let mut n = 0usize;
+                        for &v in d.iter() {
+                            if !seen[v as usize] {
+                                seen[v as usize] = true;
+                                n += 1;
+                            }
+                        }
+                        s.distinct_hist[n.min(17)] += 1;
+                        let bits = if n <= 16 { 4 } else { 8 };
+                        s.palette_bytes_estimate += 64 + n * 2 + CELLS_PER_BRICK * bits / 8;
+                        let k = n - seen[0] as usize; // non-air materials
+                        let vb = if k <= 1 { 0 } else { (usize::BITS - (k - 1).leading_zeros()) as usize };
+                        s.varbits_bytes_estimate += 64 + n * 2 + CELLS_PER_BRICK * vb / 8;
+                    }
                 }
                 s.heap_bytes += b.heap_bytes();
             }
@@ -447,6 +463,13 @@ pub struct WorldStats {
     pub uniform_bricks: usize,
     pub mixed_bricks: usize,
     pub heap_bytes: usize,
+    /// Histogram of distinct materials per mixed brick (index = count, capped at 16+).
+    pub distinct_hist: [usize; 18],
+    /// Bytes if mixed bricks used a 64 B occupancy mask + local palette + 4-bit
+    /// indices (≤16 materials) or 8-bit indices (more).
+    pub palette_bytes_estimate: usize,
+    /// Variable width: mask + palette + ceil(log2(non-air materials)) bits per cell.
+    pub varbits_bytes_estimate: usize,
 }
 
 #[cfg(test)]
