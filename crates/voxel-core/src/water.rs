@@ -180,6 +180,44 @@ fn open(world: &World, s: IVec3) -> bool {
     2 * open_count(world, s, r) >= r * r * r
 }
 
+/// Display writes for sub-cell `s` (r³ cells, always inside one brick):
+/// `want = Some(m)` sets every open cell to `m`; `None` clears WATER cells.
+/// Empty and uniform bricks are decided without visiting their cells.
+fn sub_writes(world: &World, s: IVec3, r: i32, want: Option<MaterialId>, out: &mut Vec<(IVec3, MaterialId)>) {
+    let p0 = s * r;
+    let gb = p0.div_euclid(IVec3::splat(BRICK));
+    let all = |m: MaterialId, out: &mut Vec<(IVec3, MaterialId)>| out.extend(sub_cells(s, r).map(|c| (c, m)));
+    match (world.brick(gb), want) {
+        (None, _) => {}
+        (Some(Brick::Empty), Some(WATER)) => all(WATER, out),
+        (Some(Brick::Empty), _) => {}
+        (Some(Brick::Uniform(m)), w) if *m == WATER => {
+            if w != Some(WATER) {
+                all(AIR, out);
+            }
+        }
+        (Some(Brick::Uniform(_)), _) => {}
+        (Some(b), w) => {
+            let l0 = p0 - gb * BRICK;
+            for z in 0..r {
+                for y in 0..r {
+                    for x in 0..r {
+                        let l = l0 + IVec3::new(x, y, z);
+                        let m = b.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize);
+                        let set = match w {
+                            None => (m == WATER).then_some(AIR),
+                            Some(w) => (!blocks_ray(m) && m != w).then_some(w),
+                        };
+                        if let Some(v) = set {
+                            out.push((gb * BRICK + l, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The solid cells of sub-cell `s`.
 fn sub_cells(s: IVec3, r: i32) -> impl Iterator<Item = IVec3> {
     (0..r * r * r).map(move |i| s * r + IVec3::new(i % r, (i / r) % r, i / (r * r)))
@@ -743,7 +781,7 @@ impl Water {
                 if !open(world, p) {
                     if r > 1 {
                         // a mostly solid sub-cell shows no water in its few open cells
-                        writes.extend(sub_cells(p, r).filter(|&c| world.material(c) == WATER).map(|c| (c, AIR)));
+                        sub_writes(world, p, r, None, &mut writes);
                     }
                     continue;
                 }
@@ -758,7 +796,7 @@ impl Water {
                         writes.push((p, want));
                     }
                 } else {
-                    writes.extend(sub_cells(p, r).filter(|&c| open_cell(world, c) && world.material(c) != want).map(|c| (c, want)));
+                    sub_writes(world, p, r, Some(want), &mut writes);
                 }
             }
         }
