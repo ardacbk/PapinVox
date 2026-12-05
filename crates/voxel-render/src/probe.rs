@@ -364,7 +364,7 @@ mod tests {
             for z in 0..d.z {
                 for y in 0..d.y {
                     for x in 0..d.x {
-                        if rng.next_u32() % 3 != 0 {
+                        if !rng.next_u32().is_multiple_of(3) {
                             cells.push((IVec3::new(x, y, z), [ids::BRICK, ids::PLANKS, ids::STONE, ids::LOG, ids::GLOW][(rng.next_u32() % 5) as usize]));
                         }
                     }
