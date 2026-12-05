@@ -11,7 +11,8 @@
 //! Layout (little endian):
 //! ```text
 //! magic "PAPINVOX-CKPT" + format version u32
-//! header: generator and material-catalog versions, voxel size, GenParams,
+//! header: generator and material-catalog versions, voxel size, GenParams
+//!         (incl. scene kind),
 //!         tick, world revision, next body id, run options
 //! applied op ids, pending commands, command log (replay text)
 //! changed chunks: coord, revision, 64 bricks (empty / uniform / packed words)
@@ -35,7 +36,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2; // v2: scene id in the header
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -316,6 +317,7 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
     o.i32(p.water_level);
     o.u8(p.trees as u8);
     o.u8(p.bridge as u8);
+    o.u8(p.scene.id());
     o.u64(sim.tick);
     o.u64(sim.world.revision);
     o.u64(sim.next_body);
@@ -430,7 +432,8 @@ fn header(i: &mut In) -> R<(GenParams, u64)> {
             10.0 / crate::res() as f32
         ));
     }
-    let p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0 };
+    let mut p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0, ..GenParams::default() };
+    p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("kayıtta bilinmeyen sahne türü")?;
     let tick = i.u64()?;
     Ok((p, tick))
 }

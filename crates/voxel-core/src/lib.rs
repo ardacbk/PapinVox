@@ -12,6 +12,7 @@ pub mod player;
 pub mod raycast;
 pub mod rng;
 pub mod save;
+pub mod scenario;
 pub mod sim;
 pub mod support;
 pub mod water;

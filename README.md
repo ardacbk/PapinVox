@@ -70,6 +70,7 @@ cargo run --release -p voxel-demo -- --shot shots                  # render the 
 cargo run --release -p voxel-core --bin headless                   # GPU-free simulation, three runs, digests compared
 cargo run --release -p voxel-core --bin headless -- --scenario river   # water load scenario
 cargo run --release -p voxel-core --bin headless -- --checkpoint-at 300 # save mid-run, load, compare with the uninterrupted run
+cargo run --release -p voxel-demo -- --scene acceptance             # small test scene: a dam opens, a walkway's post is cut, the plank drifts (--free: no script)
 cargo test --release --workspace                                   # GPU tests are skipped when no adapter is available
 ```
 

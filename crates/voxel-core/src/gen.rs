@@ -23,11 +23,76 @@ pub struct GenParams {
     pub res: i32,
     pub trees: bool,
     pub bridge: bool,
+    /// Which world to build: the default landscape or the acceptance scene.
+    pub scene: Scene,
+}
+
+/// Generated world kind. Saves store it, so a checkpoint regenerates the
+/// same base terrain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scene {
+    /// Hills, a stream, trees and a bridge.
+    #[default]
+    Landscape,
+    /// The P12 acceptance scene: a reservoir dammed off from a channel that
+    /// leads to an empty basin, with a plank walkway on a single post.
+    Acceptance,
+}
+
+impl Scene {
+    pub fn id(self) -> u8 {
+        match self {
+            Scene::Landscape => 0,
+            Scene::Acceptance => 1,
+        }
+    }
+    pub fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Scene::Landscape),
+            1 => Some(Scene::Acceptance),
+            _ => None,
+        }
+    }
+}
+
+/// Boxes of the acceptance scene, in cells, half-open `[min, max)`.
+#[derive(Clone, Copy, Debug)]
+pub struct AcceptanceLayout {
+    /// Ground surface height (cells below are solid).
+    pub ground: i32,
+    pub reservoir: (IVec3, IVec3),
+    /// Water level in the reservoir.
+    pub reservoir_level: i32,
+    /// Stone wall between the reservoir and the channel; dig it to open the channel.
+    pub dam: (IVec3, IVec3),
+    pub channel: (IVec3, IVec3),
+    pub basin: (IVec3, IVec3),
+    /// Plank walkway over the channel, touching nothing but the post.
+    pub deck: (IVec3, IVec3),
+    /// The walkway's only support, standing on the channel floor.
+    pub post: (IVec3, IVec3),
+}
+
+impl AcceptanceLayout {
+    /// Layout at `res` cells per 10 cm (sizes are defined in 10 cm units).
+    pub fn at_res(r: i32) -> Self {
+        let b = |x0, y0, z0, x1, y1, z1| (IVec3::new(x0, y0, z0) * r, IVec3::new(x1, y1, z1) * r);
+        Self {
+            ground: 40 * r,
+            reservoir: b(4, 12, 12, 36, 40, 52),
+            reservoir_level: 38 * r,
+            dam: b(36, 26, 28, 40, 40, 36),
+            channel: b(40, 26, 28, 100, 40, 36),
+            basin: b(100, 4, 8, 124, 40, 56),
+            deck: b(60, 40, 29, 72, 41, 35),
+            post: b(65, 26, 31, 67, 40, 33),
+        }
+    }
 }
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { seed: 1337, chunks: IVec3::new(20, 10, 20), water_level: 96, res: 1, trees: true, bridge: true }
+        Self { seed: 1337, chunks: IVec3::new(20, 10, 20), water_level: 96, res: 1, trees: true, bridge: true, scene: Scene::Landscape }
     }
 }
 
@@ -36,6 +101,11 @@ impl GenParams {
     pub fn at_res(res: i32) -> Self {
         let d = Self::default();
         Self { chunks: d.chunks * res, res, ..d }
+    }
+
+    /// The acceptance scene at `res` (12.8 × 6.4 × 6.4 m).
+    pub fn acceptance(res: i32) -> Self {
+        Self { chunks: IVec3::new(4, 2, 2) * res, res, trees: false, bridge: false, scene: Scene::Acceptance, water_level: 38, ..Self::default() }
     }
 
     /// Water surface height in cells.
@@ -199,6 +269,9 @@ fn hash_free_stone(p: &GenParams, base: IVec3, bx: i32, by: i32, bz: i32) -> boo
 
 /// Generate the whole bounded world, then decorate (trees, bridge).
 pub fn generate_world(p: &GenParams) -> World {
+    if p.scene == Scene::Acceptance {
+        return acceptance_world(p);
+    }
     let mut w = World::new();
     w.mark_all_dirty();
     // chunk columns are independent pure functions of (seed, version, coords):
@@ -243,6 +316,57 @@ pub fn generate_world(p: &GenParams) -> World {
         place_bridge(p, &mut w);
     }
     w.compact_all();
+    w
+}
+
+/// The P12 acceptance scene (see [`AcceptanceLayout`]).
+fn acceptance_world(p: &GenParams) -> World {
+    let l = AcceptanceLayout::at_res(p.res);
+    let inside = |q: IVec3, (lo, hi): (IVec3, IVec3)| q.cmpge(lo).all() && q.cmplt(hi).all();
+    let r = p.res;
+    let mat = |q: IVec3| -> MaterialId {
+        if inside(q, l.deck) {
+            return PLANKS;
+        }
+        if inside(q, l.post) {
+            return LOG;
+        }
+        if inside(q, l.reservoir) {
+            return if q.y < l.reservoir_level { WATER } else { AIR };
+        }
+        if inside(q, l.channel) || inside(q, l.basin) || q.y >= l.ground {
+            return AIR;
+        }
+        if q.y >= l.ground - r {
+            GRASS
+        } else if q.y >= l.ground - 4 * r {
+            DIRT
+        } else {
+            STONE
+        }
+    };
+    let mut w = World::new();
+    w.mark_all_dirty();
+    for cz in 0..p.chunks.z {
+        for cy in 0..p.chunks.y {
+            for cx in 0..p.chunks.x {
+                let c = IVec3::new(cx, cy, cz);
+                let mut ch = Chunk::default();
+                for z in 0..CHUNK {
+                    for y in 0..CHUNK {
+                        for x in 0..CHUNK {
+                            let m = mat(c * CHUNK + IVec3::new(x, y, z));
+                            if m != AIR {
+                                ch.set(IVec3::new(x, y, z), m);
+                            }
+                        }
+                    }
+                }
+                ch.compact();
+                w.insert_chunk(c, ch);
+            }
+        }
+    }
     w
 }
 

@@ -34,8 +34,10 @@ fn main() {
     let res: i32 = get("--res").and_then(|s| s.parse().ok()).unwrap_or(1);
     let runs: usize = get("--runs").and_then(|s| s.parse().ok()).unwrap_or(if res > 1 { 1 } else { 3 });
     voxel_core::set_res(res);
-    let params = GenParams { seed, ..GenParams::at_res(res) };
+    let acceptance = get("--scenario").as_deref() == Some("acceptance");
+    let params = if acceptance { GenParams::acceptance(res) } else { GenParams { seed, ..GenParams::at_res(res) } };
     let cmds = match (get("--replay"), get("--scenario").as_deref()) {
+        (None, Some("acceptance")) => voxel_core::scenario::acceptance_commands(res),
         (Some(path), _) => parse_replay(&std::fs::read_to_string(&path).expect("read replay")).expect("parse replay"),
         (None, Some("river")) => river_commands(&params),
         _ => sample_commands_res(seed as u64, 150, params.size(), 130 * res, res),

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{IVec3, Vec3};
-use voxel_core::gen::{generate_world, GenParams};
+use voxel_core::gen::{generate_world, GenParams, Scene};
 use voxel_core::material::{catalog, PLACEABLE};
 use voxel_core::player::{eye_height, Player};
 use voxel_core::raycast::GpuGrid;
@@ -77,7 +77,10 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let params = GenParams::at_res(voxel_core::res());
+        Self::with_params(GenParams::at_res(voxel_core::res()))
+    }
+
+    fn with_params(params: GenParams) -> Self {
         let t = Instant::now();
         let world = generate_world(&params);
         let gen_ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -105,7 +108,7 @@ impl App {
         println!("sim init (water) {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
         sim.world.clear_dirty();
         let size = params.chunks * 32;
-        let cam = bridge_camera(&params);
+        let cam = if params.scene == Scene::Acceptance { acceptance_camera(params.res) } else { bridge_camera(&params) };
         let _ = size;
         Self {
             params,
@@ -729,6 +732,13 @@ fn bridge_camera(p: &GenParams) -> Camera {
     Camera::look_at(pos, Vec3::new(mid.x, p.wl() as f32 + 8.0 * r, bz), 70.0)
 }
 
+/// View of the acceptance scene: reservoir on the left, channel with the
+/// walkway in the middle, basin on the right.
+fn acceptance_camera(res: i32) -> Camera {
+    let r = res as f32;
+    Camera::look_at(Vec3::new(64.0, 105.0, 78.0) * r, Vec3::new(72.0, 26.0, 30.0) * r, 70.0)
+}
+
 /// Headless GPU screenshots: `voxel-demo --shot <dir>`.
 fn shots(dir: &str) {
     let _ = std::fs::create_dir_all(dir);
@@ -1071,6 +1081,39 @@ fn shots(dir: &str) {
     app.save();
     app.load();
     println!("F5/F9: {} | digest equal: {}", app.status, app.sim.digest() == before);
+    // P12 acceptance scene: dam opens, post is cut, the plank drifts to the basin
+    use voxel_core::scenario::{acceptance_commands, water_in, CUT_TICK};
+    let mut acc = App::with_params(GenParams::acceptance(r));
+    for c in acceptance_commands(r) {
+        acc.sim.submit_timed(c);
+    }
+    renderer = Renderer::new(&device, &queue, fmt, &acc.grid, (1280, 720));
+    let cam = acceptance_camera(r);
+    take(&mut acc, &mut renderer, "10_kabul_baslangic", cam.clone(), 0);
+    let layout = voxel_core::gen::AcceptanceLayout::at_res(r);
+    let t = Instant::now();
+    while acc.sim.tick <= CUT_TICK {
+        acc.sim.step();
+    }
+    let x0 = acc.sim.bodies.first().map(|b| b.com_world().x).unwrap_or(0.0);
+    while acc.sim.tick < CUT_TICK + 480 {
+        acc.sim.step();
+    }
+    let sim_s = t.elapsed().as_secs_f32();
+    let dirty = acc.sim.world.drain_dirty_bricks();
+    let up = acc.grid.update(&acc.sim.world, &dirty);
+    renderer.apply_upload(&device, &queue, &acc.grid, &up);
+    take(&mut acc, &mut renderer, "11_kabul_tahta_akintida", cam, 0);
+    println!(
+        "acceptance: {} bodies, plank drifted {:+.2} m in 8 s, basin {} units, water {} = {} | {} ticks in {sim_s:.1} s, worst tick {} us",
+        acc.sim.bodies.len(),
+        acc.sim.bodies.first().map(|b| (b.com_world().x - x0) * voxel_core::body::cell_m()).unwrap_or(0.0),
+        water_in(&acc.sim, layout.basin),
+        acc.sim.water.total,
+        acc.sim.water.initial,
+        acc.sim.tick,
+        acc.sim.counters.max_tick_us
+    );
 }
 
 /// Fixed camera path benchmark at 1920x1080 (P11 seed): `voxel-demo --bench`.
@@ -1228,7 +1271,17 @@ fn main() {
     println!("            F1-F4 görünümler | G gölge, O AO, R ölçek, V vsync | T/Y güneş | P sayaçlar");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new();
+    // --scene acceptance: the P12 scene; the dam opens and the post is cut on
+    // their own (a recorded tour) unless --free is given
+    let acceptance = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "acceptance");
+    let mut app = if acceptance { App::with_params(GenParams::acceptance(r)) } else { App::new() };
+    if acceptance && !args.iter().any(|a| a == "--free") {
+        for c in voxel_core::scenario::acceptance_commands(r) {
+            app.sim.submit_timed(c);
+        }
+        app.next_op = 3;
+        println!("kabul turu: set {:.1} s'de açılıyor, direk {:.1} s'de kesiliyor", voxel_core::scenario::OPEN_TICK as f32 / 60.0, voxel_core::scenario::CUT_TICK as f32 / 60.0);
+    }
     el.run_app(&mut app).expect("run");
     if let Some(g) = &app.gpu {
         println!("closed on {} ({:?})", g.adapter_info.name, g.adapter_info.backend);
