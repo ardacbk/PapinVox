@@ -38,6 +38,15 @@ pub fn is_bonding(m: MaterialId) -> bool {
 
 /// Explore the component containing `start`.
 pub fn component(world: &World, start: IVec3, anchor_y: i32, budget: usize) -> Support {
+    component_cached(world, start, anchor_y, budget, &mut HashSet::new())
+}
+
+/// Like [`component`], but reuses and extends a set of cells already proven
+/// to be anchored, so many seeds from one edit share the work.
+pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usize, anchored: &mut HashSet<IVec3>) -> Support {
+    if anchored.contains(&start) {
+        return Support::Anchored;
+    }
     if !is_bonding(world.material(start)) {
         return Support::Detached(vec![]);
     }
@@ -46,6 +55,7 @@ pub fn component(world: &World, start: IVec3, anchor_y: i32, budget: usize) -> S
     seen.insert(start);
     while let Some(p) = stack.pop() {
         if p.y <= anchor_y {
+            anchored.extend(seen);
             return Support::Anchored;
         }
         if seen.len() > budget {
@@ -57,7 +67,8 @@ pub fn component(world: &World, start: IVec3, anchor_y: i32, budget: usize) -> S
             if seen.contains(&q) {
                 continue;
             }
-            if !world.is_loaded(q) {
+            if !world.is_loaded(q) || anchored.contains(&q) {
+                anchored.extend(seen);
                 return Support::Anchored;
             }
             if is_bonding(world.material(q)) {
@@ -76,23 +87,21 @@ pub fn component(world: &World, start: IVec3, anchor_y: i32, budget: usize) -> S
 pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, budget: usize) -> Vec<Vec<IVec3>> {
     let mut out: Vec<Vec<IVec3>> = vec![];
     let mut claimed: HashSet<IVec3> = HashSet::new();
-    let mut checked_anchor: HashSet<IVec3> = HashSet::new();
+    let mut anchored: HashSet<IVec3> = HashSet::new();
     for &r in removed {
         for d in NEIGH {
             let s = r + d;
-            if claimed.contains(&s) || checked_anchor.contains(&s) || !is_bonding(world.material(s)) {
+            if claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
                 continue;
             }
-            match component(world, s, anchor_y, budget) {
+            match component_cached(world, s, anchor_y, budget, &mut anchored) {
                 Support::Detached(cells) => {
                     claimed.extend(cells.iter().copied());
                     if !cells.is_empty() {
                         out.push(cells);
                     }
                 }
-                _ => {
-                    checked_anchor.insert(s);
-                }
+                _ => {}
             }
         }
     }
