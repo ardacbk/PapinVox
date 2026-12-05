@@ -38,17 +38,23 @@ pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
     false
 }
 
+/// Eye height above the feet, in cells.
+pub fn eye_height() -> f32 {
+    EYE * crate::res() as f32
+}
+
 impl Player {
     pub fn new(pos: Vec3) -> Self {
         Self { pos, vel: Vec3::ZERO, on_ground: false }
     }
 
     pub fn eye(&self) -> Vec3 {
-        self.pos + Vec3::Y * EYE
+        self.pos + Vec3::Y * eye_height()
     }
 
     fn bounds(p: Vec3) -> (Vec3, Vec3) {
-        (p - Vec3::new(HALF_W, 0.0, HALF_W), p + Vec3::new(HALF_W, HEIGHT, HALF_W))
+        let s = crate::res() as f32;
+        (p - Vec3::new(HALF_W * s, 0.0, HALF_W * s), p + Vec3::new(HALF_W * s, HEIGHT * s, HALF_W * s))
     }
 
     pub fn collides_at(&self, world: &World, p: Vec3) -> bool {
@@ -58,17 +64,18 @@ impl Player {
 
     /// `wish`: desired horizontal velocity (cells/s).
     pub fn step(&mut self, world: &World, wish: Vec3, jump: bool, dt: f32) {
+        let s = crate::res() as f32;
         self.vel.x = wish.x;
         self.vel.z = wish.z;
         if jump && self.on_ground {
-            self.vel.y = JUMP_V;
+            self.vel.y = JUMP_V * s;
         }
-        self.vel.y = (self.vel.y - GRAVITY * dt).max(-300.0);
+        self.vel.y = (self.vel.y - GRAVITY * s * dt).max(-300.0 * s);
         let was_ground = self.on_ground;
         self.on_ground = false;
         // vertical
         let dy = self.vel.y * dt;
-        let n = (dy.abs() / SUB).ceil().max(1.0) as i32;
+        let n = (dy.abs() / (SUB * s)).ceil().max(1.0) as i32;
         for _ in 0..n {
             let np = self.pos + Vec3::Y * (dy / n as f32);
             if self.collides_at(world, np) {
@@ -91,7 +98,7 @@ impl Player {
             if d == 0.0 {
                 continue;
             }
-            let n = (d.abs() / SUB).ceil().max(1.0) as i32;
+            let n = (d.abs() / (SUB * s)).ceil().max(1.0) as i32;
             for _ in 0..n {
                 let mut np = self.pos;
                 np[axis] += d / n as f32;
@@ -101,7 +108,7 @@ impl Player {
                 }
                 let mut climbed = false;
                 if self.on_ground || was_ground {
-                    for k in 1..=STEP_UP {
+                    for k in 1..=STEP_UP * crate::res() {
                         let up = np + Vec3::Y * k as f32;
                         if !self.collides_at(world, up) && !self.collides_at(world, self.pos + Vec3::Y * k as f32) {
                             self.pos = Vec3::new(up.x, up.y.floor(), up.z);

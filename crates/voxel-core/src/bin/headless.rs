@@ -6,14 +6,16 @@ use voxel_core::gen::stream_center_z;
 use voxel_core::gen::{generate_world, GenParams, GENERATOR_VERSION};
 use voxel_core::glam::IVec3;
 use voxel_core::material::ids::{STONE, WATER};
-use voxel_core::sim::{parse_replay, run_headless, sample_commands, Command, TimedCommand};
+use voxel_core::sim::{parse_replay, run_headless, sample_commands_res, Command, TimedCommand};
 use voxel_core::world::{EditShape, AIR};
 
 /// P08 load scenario: cut a channel out of the stream into a pit, dam it with
 /// a stone block (displacement), then pour extra water in (a source).
 fn river_commands(p: &GenParams) -> Vec<TimedCommand> {
-    let zc = stream_center_z(p, 303.0).round() as i32;
-    let b = |min: IVec3, max: IVec3| EditShape::Box { min, max };
+    // coordinates in 10 cm units, scaled to cells
+    let r = p.res;
+    let zc = (stream_center_z(p, 303.0 * r as f32) / r as f32).round() as i32;
+    let b = |min: IVec3, max: IVec3| EditShape::Box { min: min * r, max: max * r };
     let edit = |tick, op_id, shape, material| TimedCommand { tick, seq: 0, cmd: Command::Edit { op_id, shape, material } };
     vec![
         edit(0, 1, b(IVec3::new(300, 84, zc + 18), IVec3::new(306, 110, zc + 90)), AIR),
@@ -28,11 +30,14 @@ fn main() {
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let seed: u32 = get("--seed").and_then(|s| s.parse().ok()).unwrap_or(1337);
     let ticks: u64 = get("--ticks").and_then(|s| s.parse().ok()).unwrap_or(600);
-    let params = GenParams { seed, ..Default::default() };
+    let res: i32 = get("--res").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let runs: usize = get("--runs").and_then(|s| s.parse().ok()).unwrap_or(if res > 1 { 1 } else { 3 });
+    voxel_core::set_res(res);
+    let params = GenParams { seed, ..GenParams::at_res(res) };
     let cmds = match (get("--replay"), get("--scenario").as_deref()) {
         (Some(path), _) => parse_replay(&std::fs::read_to_string(&path).expect("read replay")).expect("parse replay"),
         (None, Some("river")) => river_commands(&params),
-        _ => sample_commands(seed as u64, 150, params.chunks * 32, 130),
+        _ => sample_commands_res(seed as u64, 150, params.size(), 130 * res, res),
     };
     println!(
         "machine: {} logical cpus, {} {}",
@@ -41,29 +46,35 @@ fn main() {
         std::env::consts::ARCH
     );
     println!(
-        "scene: seed {seed}, generator v{GENERATOR_VERSION}, {} chunks, {} commands, {ticks} ticks",
+        "scene: seed {seed}, generator v{GENERATOR_VERSION}, cell {:.1} cm, {} chunks, {} commands, {ticks} ticks",
+        voxel_core::voxel_size_m() * 100.0,
         params.chunks.x * params.chunks.y * params.chunks.z,
         cmds.len()
     );
-    {
-        let w = generate_world(&params);
-        let st = w.stats();
-        println!(
-            "memory: {} mixed bricks, packed heap {:.1} MiB (dense u16 would be {:.1} MiB); distinct materials per mixed brick (incl. air): 2:{} 3:{} 4:{} 5+:{}",
-            st.mixed_bricks,
-            st.heap_bytes as f64 / 1048576.0,
-            (st.mixed_bricks * 1024) as f64 / 1048576.0,
-            st.distinct_hist[2],
-            st.distinct_hist[3],
-            st.distinct_hist[4],
-            st.distinct_hist[5..].iter().sum::<usize>()
-        );
-    }
     let mut digests = vec![];
-    for run in 0..3 {
+    for run in 0..runs {
         let t = Instant::now();
         let world = generate_world(&params);
         let gen_ms = t.elapsed().as_secs_f64() * 1e3;
+        if run == 0 {
+            let st = world.stats();
+            let bricks = (params.chunks.x * params.chunks.y * params.chunks.z) as usize * 64;
+            println!(
+                "memory: {} mixed / {} uniform bricks, packed heap {:.1} MiB (dense u16 {:.1} MiB), chunk tables {:.1} MiB ({} of {} chunks expanded), GPU index {:.1} MiB; distinct per mixed brick 2:{} 3:{} 4:{} 5+:{}",
+                st.mixed_bricks,
+                st.uniform_bricks,
+                st.heap_bytes as f64 / 1048576.0,
+                (st.mixed_bricks * 1024) as f64 / 1048576.0,
+                st.table_bytes as f64 / 1048576.0,
+                st.expanded_chunks,
+                st.chunks,
+                (bricks * 4) as f64 / 1048576.0,
+                st.distinct_hist[2],
+                st.distinct_hist[3],
+                st.distinct_hist[4],
+                st.distinct_hist[5..].iter().sum::<usize>()
+            );
+        }
         let t = Instant::now();
         let sim = run_headless(world, &cmds, ticks);
         let sim_ms = t.elapsed().as_secs_f64() * 1e3;

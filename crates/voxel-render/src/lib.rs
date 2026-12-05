@@ -77,7 +77,7 @@ impl Default for FrameSettings {
             debug_mode: 0,
             shadows: true,
             ao: true,
-            max_steps: 1024,
+            max_steps: 1024 * voxel_core::res(),
             sun_dir: Vec3::new(0.45, 0.8, 0.3).normalize(),
             time: 0.0,
             selected: None,
@@ -509,7 +509,7 @@ impl Renderer {
             misc: [s.debug_mode, s.shadows as i32, s.ao as i32, self.body_count as i32],
             selected: sel,
             sel_normal: sel_n,
-            resolution: [self.internal_size.0, self.internal_size.1, frame, 0],
+            resolution: [self.internal_size.0, self.internal_size.1, frame, voxel_core::res() as u32],
             hotbar: match &s.hotbar {
                 Some((ids, sel)) => {
                     let mut h = [0u32; 4];

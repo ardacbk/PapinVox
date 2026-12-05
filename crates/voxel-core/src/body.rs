@@ -11,7 +11,11 @@ use glam::{DMat3, DVec3, IVec3, Mat3, Quat, Vec3};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub const CELL_M: f32 = crate::VOXEL_SIZE_M;
+/// Size of one cell in metres (runtime resolution).
+#[inline]
+pub fn cell_m() -> f32 {
+    crate::voxel_size_m()
+}
 
 /// Density (kg/m³) by material id; unknown ids weigh like water.
 pub fn density(m: MaterialId) -> f32 {
@@ -32,7 +36,7 @@ pub struct MassProps {
 /// 0.1 m cube of density ρ(material). COM = Σ mᵢ pᵢ / M; inertia about the COM
 /// = Σ cube self-inertia (m s²/6 per axis) + point-mass terms (parallel axis).
 pub fn mass_properties(cells: impl Iterator<Item = (IVec3, MaterialId)>, density: impl Fn(MaterialId) -> f32) -> MassProps {
-    let s = CELL_M as f64;
+    let s = cell_m() as f64;
     let vol = s * s * s;
     let (mut m_sum, mut first, mut second) = (0.0f64, DVec3::ZERO, DMat3::ZERO);
     for (c, mat) in cells {
@@ -79,7 +83,7 @@ pub struct Motion {
 impl Motion {
     /// Velocity (m/s) of the material point at world position `p` (cells).
     pub fn at(&self, p: Vec3) -> Vec3 {
-        self.linvel + self.angvel.cross((p - self.com) * CELL_M)
+        self.linvel + self.angvel.cross((p - self.com) * cell_m())
     }
 }
 

@@ -12,7 +12,7 @@
 //! * Deterministic for a given binary: ordered maps on our side, Rapier with
 //!   `enhanced-determinism`.
 
-use crate::body::{VoxelBody, CELL_M};
+use crate::body::{cell_m, VoxelBody};
 use crate::material::blocks_ray;
 use crate::world::{Brick, ChangeSet, World, BRICK};
 use glam::{IVec3, Vec3};
@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const GRAVITY_MS2: f32 = 9.81;
 /// Terrain within this many cells of a body's AABB is mirrored into the collider
 /// (plus the distance the body can travel in two ticks).
-const MARGIN_CELLS: f32 = 3.0;
+const MARGIN_CELLS: f32 = 3.0; // × res: 30 cm
 /// Bodies falling this far below the world are removed (cells counted as lost).
 pub const KILL_Y_CELLS: f32 = -200.0;
 
@@ -93,7 +93,7 @@ impl Physics {
         let mut pw = PhysicsWorld::new();
         pw.gravity = Vector::new(0.0, -GRAVITY_MS2, 0.0);
         pw.integration_parameters.dt = crate::sim::DT as f32;
-        let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(CELL_M), &[]).friction(0.8).build(), None);
+        let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(cell_m()), &[]).friction(0.8).build(), None);
         Self { pw, terrain, chunks: BTreeMap::new(), bricks: BTreeSet::new(), handles: BTreeMap::new(), stats: PhysicsStats::default() }
     }
 
@@ -212,7 +212,7 @@ impl Physics {
         let tm = std::time::Instant::now();
         for b in bodies {
             let (bl, bh) = b.world_aabb();
-            let m = MARGIN_CELLS + b.linvel.length() / CELL_M * crate::sim::DT as f32 * 2.0;
+            let m = MARGIN_CELLS * crate::res() as f32 + b.linvel.length() / cell_m() * crate::sim::DT as f32 * 2.0;
             let b0 = (bl - Vec3::splat(m)).floor().as_ivec3().div_euclid(IVec3::splat(BRICK));
             let b1 = (bh + Vec3::splat(m)).floor().as_ivec3().div_euclid(IVec3::splat(BRICK));
             for z in b0.z..=b1.z {
@@ -265,9 +265,9 @@ impl Physics {
     }
 
     fn insert_body(&mut self, b: &VoxelBody) -> RigidBodyHandle {
-        let mp = MassProperties::with_inertia_matrix(b.mass.com * CELL_M, b.mass.mass_kg, b.mass.inertia);
+        let mp = MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia);
         let rb = RigidBodyBuilder::dynamic()
-            .pose(Pose::from_parts(b.pos * CELL_M, b.rot))
+            .pose(Pose::from_parts(b.pos * cell_m(), b.rot))
             .linvel(b.linvel)
             .angvel(b.angvel)
             .additional_mass_properties(mp)
@@ -276,7 +276,7 @@ impl Physics {
             .build();
         let h = self.pw.insert_body(rb);
         let keys: Vec<IVec3> = b.solid_cells().map(|(c, _)| c).collect();
-        let col = ColliderBuilder::voxels(Vector::splat(CELL_M), &keys).density(0.0).friction(0.7).restitution(0.05).build();
+        let col = ColliderBuilder::voxels(Vector::splat(cell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));
         h
     }
@@ -296,7 +296,7 @@ impl Physics {
             b.prev_pos = b.pos;
             b.prev_rot = b.rot;
             let pose = rb.position();
-            b.pos = pose.translation / CELL_M;
+            b.pos = pose.translation / cell_m();
             b.rot = pose.rotation;
             b.linvel = rb.linvel();
             b.angvel = rb.angvel();
@@ -314,10 +314,10 @@ impl Physics {
         let h = self.handles.get(&id)?;
         let rb = &self.pw.bodies[h.rb];
         let col = &self.pw.colliders[rb.colliders()[0]];
-        let ray = Ray::new(o * CELL_M, d);
+        let ray = Ray::new(o * cell_m(), d);
         // the collider sits at the body origin; use the body pose so the query is
         // valid even before the next step propagates a teleport
-        col.shape().cast_ray(rb.position(), &ray, max_t * CELL_M, true).map(|t| t / CELL_M)
+        col.shape().cast_ray(rb.position(), &ray, max_t * cell_m(), true).map(|t| t / cell_m())
     }
 
     /// Is this cell's brick mirrored into the terrain collider?
@@ -334,7 +334,7 @@ impl Physics {
     /// Set a body's pose directly (tests: rotate a body in place).
     pub fn teleport(&mut self, b: &VoxelBody) {
         if let Some(h) = self.handles.get(&b.id) {
-            self.pw.bodies[h.rb].set_position(Pose::from_parts(b.pos * CELL_M, b.rot), true);
+            self.pw.bodies[h.rb].set_position(Pose::from_parts(b.pos * cell_m(), b.rot), true);
         }
     }
 

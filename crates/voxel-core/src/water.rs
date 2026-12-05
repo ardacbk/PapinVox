@@ -152,7 +152,7 @@ impl Water {
         coords.sort_by_key(|c| (c.x, c.y, c.z));
         for c in coords {
             let ch = world.chunk(c).unwrap();
-            for (bi, b) in ch.bricks.iter().enumerate() {
+            for (bi, b) in ch.bricks().enumerate() {
                 // a brick covers 4×4×4 water cells; accumulate locally, write once
                 let mut acc = [0u16; 64];
                 match b {

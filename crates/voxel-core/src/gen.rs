@@ -15,32 +15,58 @@ pub struct GenParams {
     pub seed: u32,
     /// World size in chunks (X, Y, Z). Default 20×10×20 = 64×32×64 m at 10 cm cells.
     pub chunks: IVec3,
+    /// Water surface height in 10 cm units (cells = `water_level · res`).
     pub water_level: i32,
+    /// Resolution: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm cells).
+    /// Shapes are defined in 10 cm units, so the same landscape is generated
+    /// at every resolution; res 1 reproduces generator v2 exactly.
+    pub res: i32,
     pub trees: bool,
     pub bridge: bool,
 }
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { seed: 1337, chunks: IVec3::new(20, 10, 20), water_level: 96, trees: true, bridge: true }
+        Self { seed: 1337, chunks: IVec3::new(20, 10, 20), water_level: 96, res: 1, trees: true, bridge: true }
+    }
+}
+
+impl GenParams {
+    /// The default landscape at `res` cells per 10 cm, same physical size.
+    pub fn at_res(res: i32) -> Self {
+        let d = Self::default();
+        Self { chunks: d.chunks * res, res, ..d }
+    }
+
+    /// Water surface height in cells.
+    pub fn wl(&self) -> i32 {
+        self.water_level * self.res
+    }
+
+    /// World size in cells.
+    pub fn size(&self) -> IVec3 {
+        self.chunks * CHUNK
     }
 }
 
 /// Centre line of the stream (z in cells) as a function of x.
 pub fn stream_center_z(p: &GenParams, x: f32) -> f32 {
-    let size_z = (p.chunks.z * CHUNK) as f32;
-    size_z * 0.5 + 55.0 * (x / 110.0).sin() + 20.0 * (x / 47.0 + 1.3).sin()
+    let r = p.res as f32;
+    let (size_z, x) = ((p.chunks.z * CHUNK) as f32 / r, x / r);
+    (size_z * 0.5 + 55.0 * (x / 110.0).sin() + 20.0 * (x / 47.0 + 1.3).sin()) * r
 }
 
 /// Terrain height (number of solid cells in the column) and top material.
 pub fn column(p: &GenParams, x: i32, z: i32) -> (i32, MaterialId) {
-    let fx = x as f32;
-    let fz = z as f32;
+    // shapes in 10 cm units, result in cells
+    let r = p.res as f32;
+    let fx = x as f32 / r;
+    let fz = z as f32 / r;
     let hills = fbm(p.seed, fx / 160.0, fz / 160.0, 5);
     let detail = fbm(p.seed ^ 0xABCD, fx / 23.0, fz / 23.0, 2);
     let mut h = 105.0 + hills * 90.0 + detail * 6.0;
     // Stream valley: smooth trench around the centre line.
-    let d = (fz - stream_center_z(p, fx)).abs();
+    let d = (fz - stream_center_z(p, x as f32) / r).abs();
     let bed = (p.water_level - 18) as f32;
     let width = 26.0;
     let bank = 70.0;
@@ -50,14 +76,14 @@ pub fn column(p: &GenParams, x: i32, z: i32) -> (i32, MaterialId) {
         let valley = bed + (d / width).min(1.0) * 6.0;
         h = valley + (h - valley) * s;
     }
-    let hi = h.round() as i32;
-    let top = if hi <= p.water_level + 2 { SAND } else { GRASS };
+    let hi = (h * r).round() as i32;
+    let top = if hi <= (p.water_level + 2) * p.res { SAND } else { GRASS };
     (hi.max(1), top)
 }
 
 fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32) -> MaterialId {
     if y < h {
-        let dirt_depth = 4 + (hash2(p.seed, x, z) % 3) as i32;
+        let dirt_depth = (4 + (hash2(p.seed, x / p.res, z / p.res) % 3) as i32) * p.res;
         if y == h - 1 {
             top
         } else if y >= h - dirt_depth {
@@ -66,12 +92,12 @@ fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32)
             } else {
                 DIRT
             }
-        } else if hash2(p.seed ^ 0x51, x / 3 + y * 7, z / 3).is_multiple_of(97) {
+        } else if gravel(p, x, y, z) {
             GRAVEL
         } else {
             STONE
         }
-    } else if y < p.water_level && h <= p.water_level {
+    } else if y < p.wl() && h <= p.wl() {
         WATER
     } else {
         AIR
@@ -79,14 +105,32 @@ fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32)
 }
 
 /// Generate one chunk purely from global coordinates.
-pub fn generate_chunk(p: &GenParams, c: IVec3) -> Chunk {
-    let mut chunk = Chunk::default();
-    let base = c * CHUNK;
-    let mut heights = [[(0i32, AIR); CHUNK as usize]; CHUNK as usize];
+/// One generated chunk column: (cx, cz) and its chunks bottom-up.
+type ColumnChunks = ((i32, i32), Vec<Chunk>);
+
+type Heights = [[(i32, MaterialId); CHUNK as usize]; CHUNK as usize];
+
+/// Terrain heights of one 32×32 chunk column (shared by every chunk above it).
+fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
+    let mut heights = Box::new([[(0i32, AIR); CHUNK as usize]; CHUNK as usize]);
     for lz in 0..CHUNK {
         for lx in 0..CHUNK {
-            heights[lz as usize][lx as usize] = column(p, base.x + lx, base.z + lz);
+            heights[lz as usize][lx as usize] = column(p, cx * CHUNK + lx, cz * CHUNK + lz);
         }
+    }
+    heights
+}
+
+pub fn generate_chunk(p: &GenParams, c: IVec3) -> Chunk {
+    chunk_from_heights(p, c, &column_heights(p, c.x, c.z))
+}
+
+fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
+    let mut chunk = Chunk::default();
+    let base = c * CHUNK;
+    let top = heights.iter().flatten().map(|h| h.0).max().unwrap_or(0);
+    if base.y >= top.max(p.wl()) {
+        return chunk; // all air
     }
     for bz in 0..4 {
         for by in 0..4 {
@@ -101,11 +145,11 @@ pub fn generate_chunk(p: &GenParams, c: IVec3) -> Chunk {
                     }
                 }
                 let slot = (bx + by * 4 + bz * 16) as usize;
-                if y0 + BRICK <= hmin - 8 && hash_free_stone(p, base, bx, by, bz) {
-                    chunk.bricks[slot] = Brick::Uniform(STONE);
+                if y0 + BRICK <= hmin - 8 * p.res && hash_free_stone(p, base, bx, by, bz) {
+                    *chunk.brick_mut(slot) = Brick::Uniform(STONE);
                     continue;
                 }
-                if y0 >= hmax.max(p.water_level) {
+                if y0 >= hmax.max(p.wl()) {
                     continue; // empty
                 }
                 let mut d = Box::new([AIR; CELLS_PER_BRICK]);
@@ -121,7 +165,7 @@ pub fn generate_chunk(p: &GenParams, c: IVec3) -> Chunk {
                 }
                 let mut b = Brick::Mixed(d);
                 b.compact();
-                chunk.bricks[slot] = b;
+                *chunk.brick_mut(slot) = b;
             }
         }
     }
@@ -129,15 +173,21 @@ pub fn generate_chunk(p: &GenParams, c: IVec3) -> Chunk {
 }
 
 /// Deep bricks are uniform stone unless a gravel vein crosses them.
+/// Sparse gravel pockets (in 10 cm units, so they keep their size at any resolution).
+fn gravel(p: &GenParams, x: i32, y: i32, z: i32) -> bool {
+    let r = p.res;
+    hash2(p.seed ^ 0x51, x.div_euclid(3 * r) + y.div_euclid(r) * 7, z.div_euclid(3 * r)).is_multiple_of(97)
+}
+
 fn hash_free_stone(p: &GenParams, base: IVec3, bx: i32, by: i32, bz: i32) -> bool {
-    // Cheap conservative check: gravel only appears where the hash hits; sample the brick.
-    for lz in 0..BRICK {
-        for ly in 0..BRICK {
-            for lx in 0..BRICK {
-                let x = base.x + bx * BRICK + lx;
-                let y = base.y + by * BRICK + ly;
-                let z = base.z + bz * BRICK + lz;
-                if hash2(p.seed ^ 0x51, x / 3 + y * 7, z / 3).is_multiple_of(97) {
+    // gravel is constant over (3 × 1 × 3) 10 cm blocks: test each block the brick touches once
+    let r = p.res;
+    let o = base + IVec3::new(bx, by, bz) * BRICK;
+    let span = |a: i32, d: i32| a.div_euclid(d)..=(a + BRICK - 1).div_euclid(d);
+    for kz in span(o.z, 3 * r) {
+        for ky in span(o.y, r) {
+            for kx in span(o.x, 3 * r) {
+                if hash2(p.seed ^ 0x51, kx + ky * 7, kz).is_multiple_of(97) {
                     return false;
                 }
             }
@@ -149,12 +199,34 @@ fn hash_free_stone(p: &GenParams, base: IVec3, bx: i32, by: i32, bz: i32) -> boo
 /// Generate the whole bounded world, then decorate (trees, bridge).
 pub fn generate_world(p: &GenParams) -> World {
     let mut w = World::new();
-    for cz in 0..p.chunks.z {
-        for cy in 0..p.chunks.y {
-            for cx in 0..p.chunks.x {
-                let c = IVec3::new(cx, cy, cz);
-                w.insert_chunk(c, generate_chunk(p, c));
-            }
+    w.mark_all_dirty();
+    // chunk columns are independent pure functions of (seed, version, coords):
+    // generate them on all cores, insert in a fixed order
+    let cols: Vec<(i32, i32)> = (0..p.chunks.z).flat_map(|cz| (0..p.chunks.x).map(move |cx| (cx, cz))).collect();
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(cols.len().max(1));
+    let parts: Vec<Vec<ColumnChunks>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let cols = &cols;
+                s.spawn(move || {
+                    cols.iter()
+                        .skip(t)
+                        .step_by(threads)
+                        .map(|&(cx, cz)| {
+                            let h = column_heights(p, cx, cz);
+                            ((cx, cz), (0..p.chunks.y).map(|cy| chunk_from_heights(p, IVec3::new(cx, cy, cz), &h)).collect())
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("generator thread")).collect()
+    });
+    let mut all: Vec<ColumnChunks> = parts.into_iter().flatten().collect();
+    all.sort_by_key(|((cx, cz), _)| (*cz, *cx));
+    for ((cx, cz), chunks) in all {
+        for (cy, ch) in chunks.into_iter().enumerate() {
+            w.insert_chunk(IVec3::new(cx, cy as i32, cz), ch);
         }
     }
     if p.trees {
@@ -164,7 +236,6 @@ pub fn generate_world(p: &GenParams) -> World {
         place_bridge(p, &mut w);
     }
     w.compact_all();
-    w.mark_all_dirty();
     w
 }
 
@@ -174,7 +245,8 @@ fn in_bounds(p: &GenParams, q: IVec3) -> bool {
 }
 
 fn place_trees(p: &GenParams, w: &mut World) {
-    let size = p.chunks * CHUNK;
+    let r = p.res;
+    let size = p.chunks * CHUNK / r; // in 10 cm units
     let grid = 44;
     for gz in 0..size.z / grid {
         for gx in 0..size.x / grid {
@@ -182,17 +254,18 @@ fn place_trees(p: &GenParams, w: &mut World) {
             if h.is_multiple_of(3) {
                 continue;
             }
-            let x = gx * grid + 6 + (h % (grid as u32 - 12)) as i32;
-            let z = gz * grid + 6 + ((h >> 8) % (grid as u32 - 12)) as i32;
+            let x = (gx * grid + 6 + (h % (grid as u32 - 12)) as i32) * r;
+            let z = (gz * grid + 6 + ((h >> 8) % (grid as u32 - 12)) as i32) * r;
             let (ground, top) = column(p, x, z);
-            if top != GRASS || ground <= p.water_level + 6 {
+            if top != GRASS || ground <= (p.water_level + 6) * r {
                 continue;
             }
-            let trunk_h = 34 + ((h >> 16) % 22) as i32;
-            let r_leaf = 10.0 + ((h >> 4) % 6) as f32;
+            let trunk_h = (34 + ((h >> 16) % 22) as i32) * r;
+            let r_leaf = (10.0 + ((h >> 4) % 6) as f32) * r as f32;
+            // trunk 0.3 m square, centred on the 10 cm column (x, z)
             for y in ground..ground + trunk_h {
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
+                for dz in -r..2 * r {
+                    for dx in -r..2 * r {
                         let q = IVec3::new(x + dx, y, z + dz);
                         if in_bounds(p, q) {
                             w.set_raw(q, LOG);
@@ -201,14 +274,14 @@ fn place_trees(p: &GenParams, w: &mut World) {
                 }
             }
             let centre = IVec3::new(x, ground + trunk_h, z);
-            let r = r_leaf.ceil() as i32;
-            for dz in -r..=r {
-                for dy in -r..=r {
-                    for dx in -r..=r {
+            let rl = r_leaf.ceil() as i32;
+            for dz in -rl..=rl {
+                for dy in -rl..=rl {
+                    for dx in -rl..=rl {
                         let d = IVec3::new(dx, dy, dz);
                         let jitter = (hash2(p.seed ^ 0x1EAF, centre.x + dx * 31 + dy, centre.z + dz * 17) % 100) as f32 / 100.0;
                         let dist2 = (dx * dx) as f32 + (dy * dy) as f32 * 1.6 + (dz * dz) as f32;
-                        if dist2 <= (r_leaf - jitter * 2.5).powi(2) {
+                        if dist2 <= (r_leaf - jitter * 2.5 * r as f32).powi(2) {
                             let q = centre + d;
                             if in_bounds(p, q) && w.material(q) == AIR {
                                 w.set_raw(q, LEAVES);
@@ -224,52 +297,53 @@ fn place_trees(p: &GenParams, w: &mut World) {
 /// A wooden footbridge across the stream with posts down to the bed —
 /// the structure the P07 "cut the last support" scenario will act on.
 fn place_bridge(p: &GenParams, w: &mut World) {
-    let x0 = (p.chunks.x * CHUNK) / 2 - 6;
-    let x1 = x0 + 12;
+    // all sizes in 10 cm units × r
+    let r = p.res;
+    let x0 = (p.chunks.x * CHUNK) / 2 - 6 * r;
+    let x1 = x0 + 12 * r;
     let zc = stream_center_z(p, (x0 + x1) as f32 * 0.5).round() as i32;
-    let deck_y = p.water_level + 14;
-    let half_span = 62;
+    let deck_y = (p.water_level + 14) * r;
+    let half_span = 62 * r;
+    let rails = |x: i32| x < x0 + r || x >= x1 - r;
     for z in zc - half_span..=zc + half_span {
         for x in x0..x1 {
-            let q = IVec3::new(x, deck_y, z);
             // stop where the bank rises above the deck instead of tunnelling into it
-            if column(p, x, z).0 > deck_y + 1 {
+            if column(p, x, z).0 > deck_y + r {
                 continue;
             }
-            if in_bounds(p, q) {
-                w.set_raw(q, PLANKS);
-                // clear headroom above the deck so it is walkable
-                for y in 1..20 {
-                    let a = q + IVec3::new(0, y, 0);
-                    if in_bounds(p, a) && w.material(a) != LEAVES {
-                        w.set_raw(a, AIR);
-                    }
+            for t in 0..r {
+                let q = IVec3::new(x, deck_y + t, z);
+                if in_bounds(p, q) {
+                    w.set_raw(q, PLANKS);
+                }
+            }
+            // clear headroom above the deck so it is walkable
+            for y in r..20 * r {
+                let a = IVec3::new(x, deck_y + y, z);
+                if in_bounds(p, a) && w.material(a) != LEAVES {
+                    w.set_raw(a, AIR);
                 }
             }
         }
-        if column(p, x0, z).0 > deck_y + 1 || column(p, x1 - 1, z).0 > deck_y + 1 {
+        if column(p, x0, z).0 > deck_y + r || column(p, x1 - 1, z).0 > deck_y + r {
             continue;
         }
-        // railings
-        if (z - zc).rem_euclid(8) == 0 {
-            for x in [x0, x1 - 1] {
-                for y in 1..8 {
-                    w.set_raw(IVec3::new(x, deck_y + y, z), LOG);
-                }
+        for x in (x0..x1).filter(|&x| rails(x)) {
+            // posts every 0.8 m, hand rail on top
+            let lo = if (z - zc).rem_euclid(8 * r) < r { r } else { 8 * r };
+            for y in lo..9 * r {
+                w.set_raw(IVec3::new(x, deck_y + y, z), LOG);
             }
-        }
-        for x in [x0, x1 - 1] {
-            w.set_raw(IVec3::new(x, deck_y + 8, z), LOG);
         }
     }
     // support posts at both ends and two in the stream
-    for &pz in &[zc - half_span + 4, zc - 20, zc + 20, zc + half_span - 4] {
-        for &px in &[x0 + 1, x1 - 3] {
+    for &pz in &[zc - half_span + 4 * r, zc - 20 * r, zc + 20 * r, zc + half_span - 4 * r] {
+        for &px in &[x0 + r, x1 - 3 * r] {
             let mut y = deck_y - 1;
             while y > 0 {
                 let mut hit = false;
-                for dz in 0..2 {
-                    for dx in 0..2 {
+                for dz in 0..2 * r {
+                    for dx in 0..2 * r {
                         let q = IVec3::new(px + dx, y, pz + dz);
                         let m = w.material(q);
                         if m != AIR && m != WATER {
@@ -304,11 +378,11 @@ mod tests {
                 }
             }
         }
-        let fwd: Vec<_> = coords.iter().map(|&c| (c, generate_chunk(&p, c).bricks)).collect();
+        let fwd: Vec<_> = coords.iter().map(|&c| (c, generate_chunk(&p, c).bricks().cloned().collect::<Vec<_>>())).collect();
         let mut rev = coords.clone();
         rev.reverse();
         for c in rev {
-            let b = generate_chunk(&p, c).bricks;
+            let b: Vec<_> = generate_chunk(&p, c).bricks().cloned().collect();
             let f = &fwd.iter().find(|(k, _)| *k == c).unwrap().1;
             assert_eq!(&b, f, "chunk {c} differs");
         }

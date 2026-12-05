@@ -118,26 +118,116 @@ impl Brick {
     }
 }
 
+/// 64 bricks stored sparsely: a `fill` brick (empty or uniform) for most
+/// slots, and only the bricks that differ from it, found by mask + popcount.
+/// Most chunks of a fine-grained world are all air or nearly all stone.
 #[derive(Clone, Debug)]
 pub struct Chunk {
-    pub bricks: Vec<Brick>, // len 64
+    mask: u64,
+    list: Vec<Brick>, // one per set mask bit, in slot order
+    fill: Brick,
     pub revision: u64,
 }
 
 impl Default for Chunk {
     fn default() -> Self {
-        Self { bricks: vec![Brick::Empty; BRICKS_PER_CHUNK], revision: 0 }
+        Self { mask: 0, list: Vec::new(), fill: Brick::Empty, revision: 0 }
     }
 }
 
 impl Chunk {
     #[inline]
     pub fn get(&self, local: IVec3) -> MaterialId {
-        self.bricks[brick_slot(local)].get(cell_index_in_brick(local))
+        self.brick(brick_slot(local)).get(cell_index_in_brick(local))
     }
     #[inline]
     pub fn set(&mut self, local: IVec3, m: MaterialId) -> MaterialId {
-        self.bricks[brick_slot(local)].set(cell_index_in_brick(local), m)
+        let slot = brick_slot(local);
+        if self.mask & (1 << slot) == 0 && self.fill.get(0) == m {
+            return m;
+        }
+        self.brick_mut(slot).set(cell_index_in_brick(local), m)
+    }
+
+    #[inline]
+    fn rank(&self, slot: usize) -> usize {
+        (self.mask & ((1u64 << slot) - 1)).count_ones() as usize
+    }
+
+    #[inline]
+    pub fn brick(&self, slot: usize) -> &Brick {
+        if self.mask & (1 << slot) != 0 {
+            &self.list[self.rank(slot)]
+        } else {
+            &self.fill
+        }
+    }
+
+    /// Mutable brick; stores a copy of the fill brick first if needed.
+    pub fn brick_mut(&mut self, slot: usize) -> &mut Brick {
+        let k = self.rank(slot);
+        if self.mask & (1 << slot) == 0 {
+            self.list.insert(k, self.fill.clone());
+            self.mask |= 1 << slot;
+        }
+        &mut self.list[k]
+    }
+
+    /// All 64 bricks in slot order.
+    pub fn bricks(&self) -> impl Iterator<Item = &Brick> + '_ {
+        (0..BRICKS_PER_CHUNK).map(move |i| self.brick(i))
+    }
+
+    /// Every slot is the fill brick.
+    pub fn is_collapsed(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Bricks stored besides the fill brick.
+    pub fn stored(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Compact one slot after a write; drop it if it became the fill brick.
+    pub fn compact_slot(&mut self, slot: usize) {
+        if self.mask & (1 << slot) == 0 {
+            return;
+        }
+        let k = self.rank(slot);
+        self.list[k].compact();
+        if self.list[k] == self.fill {
+            self.list.remove(k);
+            self.mask &= !(1 << slot);
+        }
+    }
+
+    /// Compact every brick and re-pick the fill brick (the most common empty
+    /// or uniform brick), storing only the others.
+    pub fn compact(&mut self) {
+        let mut all: Vec<Brick> = self.bricks().cloned().collect();
+        for b in all.iter_mut() {
+            b.compact();
+        }
+        let mut best = (0usize, Brick::Empty);
+        for b in all.iter().filter(|b| matches!(b, Brick::Empty | Brick::Uniform(_))) {
+            let n = all.iter().filter(|o| *o == b).count();
+            if n > best.0 {
+                best = (n, b.clone());
+            }
+            if n > BRICKS_PER_CHUNK / 2 {
+                break;
+            }
+        }
+        self.fill = best.1;
+        self.mask = 0;
+        self.list.clear();
+        for (i, b) in all.into_iter().enumerate() {
+            if b != self.fill {
+                self.mask |= 1 << i;
+                self.list.push(b);
+            }
+        }
+        self.list.shrink_to_fit();
     }
 }
 
@@ -249,6 +339,8 @@ pub struct World {
     applied_ops: std::collections::HashSet<u64>,
     /// Bricks changed since last drain (for GPU upload).
     dirty_bricks: BTreeSet<(i32, i32, i32)>,
+    /// Every brick is dirty (fresh world / load); avoids a set of millions of entries.
+    dirty_all: bool,
 }
 
 impl World {
@@ -274,6 +366,9 @@ impl World {
 
     pub fn insert_chunk(&mut self, c: IVec3, chunk: Chunk) {
         self.chunks.insert(c, chunk);
+        if self.dirty_all {
+            return;
+        }
         for i in 0..BRICKS_PER_CHUNK as i32 {
             let b = IVec3::new(i % 4, (i / 4) % 4, i / 16);
             let g = c * BRICKS_PER_AXIS + b;
@@ -308,7 +403,7 @@ impl World {
     pub fn brick(&self, b: IVec3) -> Option<&Brick> {
         let c = IVec3::new(b.x.div_euclid(4), b.y.div_euclid(4), b.z.div_euclid(4));
         let l = IVec3::new(b.x.rem_euclid(4), b.y.rem_euclid(4), b.z.rem_euclid(4));
-        self.chunks.get(&c).map(|ch| &ch.bricks[(l.x + l.y * 4 + l.z * 16) as usize])
+        self.chunks.get(&c).map(|ch| ch.brick((l.x + l.y * 4 + l.z * 16) as usize))
     }
 
     /// Generator-side write: no revision, creates the chunk if needed.
@@ -319,24 +414,30 @@ impl World {
 
     pub fn compact_all(&mut self) {
         for ch in self.chunks.values_mut() {
-            for b in ch.bricks.iter_mut() {
-                b.compact();
-            }
+            ch.compact();
         }
     }
 
     pub fn mark_all_dirty(&mut self) {
-        let keys: Vec<IVec3> = self.chunks.keys().copied().collect();
-        for c in keys {
-            for i in 0..BRICKS_PER_CHUNK as i32 {
-                let b = IVec3::new(i % 4, (i / 4) % 4, i / 16);
-                let g = c * BRICKS_PER_AXIS + b;
-                self.dirty_bricks.insert((g.x, g.y, g.z));
-            }
-        }
+        self.dirty_all = true;
+        self.dirty_bricks.clear();
+    }
+
+    /// Forget pending changes (the consumer rebuilt from the whole world).
+    pub fn clear_dirty(&mut self) {
+        self.dirty_all = false;
+        self.dirty_bricks.clear();
     }
 
     pub fn drain_dirty_bricks(&mut self) -> Vec<IVec3> {
+        if std::mem::take(&mut self.dirty_all) {
+            for &c in self.chunks.keys() {
+                for i in 0..BRICKS_PER_CHUNK as i32 {
+                    let g = c * BRICKS_PER_AXIS + IVec3::new(i % 4, (i / 4) % 4, i / 16);
+                    self.dirty_bricks.insert((g.x, g.y, g.z));
+                }
+            }
+        }
         let v = self.dirty_bricks.iter().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
         self.dirty_bricks.clear();
         v
@@ -402,7 +503,7 @@ impl World {
             let c = IVec3::new(b.x.div_euclid(4), b.y.div_euclid(4), b.z.div_euclid(4));
             let l = IVec3::new(b.x.rem_euclid(4), b.y.rem_euclid(4), b.z.rem_euclid(4));
             if let Some(ch) = self.chunks.get_mut(&c) {
-                ch.bricks[(l.x + l.y * 4 + l.z * 16) as usize].compact();
+                ch.compact_slot((l.x + l.y * 4 + l.z * 16) as usize);
             }
             self.dirty_bricks.insert((x, y, z));
         }
@@ -430,7 +531,11 @@ impl World {
     pub fn stats(&self) -> WorldStats {
         let mut s = WorldStats { chunks: self.chunks.len(), ..Default::default() };
         for ch in self.chunks.values() {
-            for b in &ch.bricks {
+            s.table_bytes += std::mem::size_of::<Chunk>() + ch.stored() * std::mem::size_of::<Brick>();
+            if !ch.is_collapsed() {
+                s.expanded_chunks += 1;
+            }
+            for b in ch.bricks() {
                 match b {
                     Brick::Empty => s.empty_bricks += 1,
                     Brick::Uniform(_) => s.uniform_bricks += 1,
@@ -466,7 +571,7 @@ impl World {
             mix(c.x as u64);
             mix(c.y as u64);
             mix(c.z as u64);
-            for b in &ch.bricks {
+            for b in ch.bricks() {
                 for i in 0..CELLS_PER_BRICK {
                     mix(b.get(i) as u64);
                 }
@@ -479,7 +584,7 @@ impl World {
     pub fn material_counts(&self) -> HashMap<MaterialId, u64> {
         let mut m = HashMap::new();
         for ch in self.chunks.values() {
-            for b in &ch.bricks {
+            for b in ch.bricks() {
                 match b {
                     Brick::Empty => {}
                     Brick::Uniform(id) => *m.entry(*id).or_insert(0) += CELLS_PER_BRICK as u64,
@@ -505,6 +610,10 @@ pub struct WorldStats {
     pub uniform_bricks: usize,
     pub mixed_bricks: usize,
     pub heap_bytes: usize,
+    /// Chunk records + brick tables (collapsed chunks have none).
+    pub table_bytes: usize,
+    /// Chunks that keep a 64-brick table.
+    pub expanded_chunks: usize,
     /// Histogram of distinct materials per mixed brick (index = count, capped at 16+).
     pub distinct_hist: [usize; 18],
 }

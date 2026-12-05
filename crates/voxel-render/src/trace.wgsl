@@ -1,6 +1,7 @@
 // P03 — direct voxel ray tracing in a compute pass.
 // Line-by-line mirror of voxel_core::raycast::GpuGrid::raycast (two-level DDA).
-// Units: 1.0 = one cell (10 cm). Grid-local coordinates.
+// Units: 1.0 = one cell (10 cm / res, res = resolution.w). Grid-local coordinates.
+// Distances that mean something physical (fog, water) are divided by res.
 
 struct Params {
     cam_pos: vec4<f32>,     // xyz grid-local, w = tan(fov/2)
@@ -12,7 +13,7 @@ struct Params {
     misc: vec4<i32>,        // x = debug mode, y = shadows on, z = ao on, w = body count
     selected: vec4<i32>,    // xyz grid-local cell, w = valid
     sel_normal: vec4<i32>,  // xyz normal, w = brush radius (cells)
-    resolution: vec4<u32>,  // xy internal resolution, z = frame
+    resolution: vec4<u32>,  // xy internal resolution, z = frame, w = res (cells per 10 cm)
     hotbar: vec4<u32>,      // material ids as bytes in xyz; w: bits 0-7 selected, 8-15 count
 };
 
@@ -319,6 +320,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * tanf * aspect) - P.cam_up.xyz * (uv.y * tanf));
     let o = P.cam_pos.xyz;
     let max_steps = u32(P.grid_dims.w);
+    let dm = f32(max(P.resolution.w, 1u)); // cells per 10 cm
     let sun = normalize(P.sun_dir.xyz);
     let time = P.sun_dir.w;
 
@@ -370,7 +372,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let var1 = 0.88 + 0.24 * hash3(h.cell);
             var albedo = base * var1;
             // strata tint for stone / dirt by height
-            albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) * 0.21);
+            albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) / dm * 0.21);
 
             var shadow = 1.0;
             let ndl = max(dot(n, sun), 0.0);
@@ -421,13 +423,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // water: absorption along the submerged segment + fresnel sky reflection
     if (h.water_t >= 0.0 && mode == 0 && (!h.hit || h.water_t < h.t)) {
-        let t_end = select(h.water_t + 400.0, h.t, h.hit);
-        let depth = max(t_end - h.water_t, 0.0);
+        let t_end = select(h.water_t + 400.0 * dm, h.t, h.hit);
+        let depth = max(t_end - h.water_t, 0.0) / dm;
         let absorb = exp(-depth * vec3<f32>(0.060, 0.030, 0.022));
         let scatter = vec3<f32>(0.02, 0.08, 0.10);
         col = col * absorb + scatter * (vec3<f32>(1.0) - absorb);
         // surface only when entering from above
-        let wp = o + dir * h.water_t;
+        let wp = (o + dir * h.water_t) / dm;
         let w1 = sin(wp.x * 0.35 + time * 1.7) + sin(wp.z * 0.27 - time * 1.3);
         let w2 = sin((wp.x + wp.z) * 0.6 + time * 2.3);
         let wn = normalize(vec3<f32>(w1 * 0.05 + w2 * 0.03, 1.0, w2 * 0.05 - w1 * 0.02));
@@ -438,7 +440,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // aerial perspective
-    let dist = select(2000.0, h.t, h.hit);
+    let dist = select(2000.0, h.t / dm, h.hit);
     let fog = 1.0 - exp(-dist * 0.00035);
     col = mix(col, sky(dir) * 0.9, clamp(fog, 0.0, 1.0));
 

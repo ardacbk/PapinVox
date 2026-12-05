@@ -15,11 +15,10 @@ use std::time::Instant;
 use glam::{IVec3, Vec3};
 use voxel_core::gen::{generate_world, GenParams};
 use voxel_core::material::{catalog, PLACEABLE};
-use voxel_core::player::{Player, EYE};
+use voxel_core::player::{eye_height, Player};
 use voxel_core::raycast::GpuGrid;
 use voxel_core::sim::{parse_replay, write_replay, Command, FixedClock, Sim, DT};
 use voxel_core::world::{EditShape, AIR};
-use voxel_core::VOXEL_SIZE_M;
 use voxel_render::{Camera, FrameSettings, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -27,7 +26,11 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-const REACH_CELLS: f32 = 160.0; // 16 m
+const REACH_M: f32 = 16.0;
+
+fn reach_cells() -> f32 {
+    REACH_M / voxel_core::voxel_size_m()
+}
 const EDIT_REPEAT_TICKS: u64 = 8; // held button → one command every 8 ticks
 const SAVE_PATH: &str = "saves/quick.replay";
 
@@ -73,7 +76,7 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let params = GenParams::default();
+        let params = GenParams::at_res(voxel_core::res());
         let t = Instant::now();
         let world = generate_world(&params);
         let gen_ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -93,7 +96,7 @@ impl App {
             grid.pool.len() as f32 * 4.0 / 1048576.0
         );
         let mut sim = Sim::new(world);
-        sim.world.drain_dirty_bricks();
+        sim.world.clear_dirty();
         let size = params.chunks * 32;
         let cam = bridge_camera(&params);
         let _ = size;
@@ -110,7 +113,7 @@ impl App {
             last_edit_tick: 0,
             next_op: 1,
             mat_idx: 0,
-            brush: 3,
+            brush: 3 * voxel_core::res(),
             cube_brush: false,
             sun_angle: 0.6,
             settings: FrameSettings::default(),
@@ -129,7 +132,7 @@ impl App {
     fn pick(&self) -> Option<voxel_core::raycast::Hit> {
         // Same traversal + half-open rule as the GPU (CPU mirror).
         let h = self.grid.raycast(self.cam.pos, self.cam.forward(), 4096).hit()?;
-        (h.t <= REACH_CELLS && self.pick_body().is_none_or(|(bt, _)| bt >= h.t)).then_some(h)
+        (h.t <= reach_cells() && self.pick_body().is_none_or(|(bt, _)| bt >= h.t)).then_some(h)
     }
 
     /// Nearest moving body under the crosshair: (t, world cell holding the hit cell's centre).
@@ -138,7 +141,7 @@ impl App {
         self.sim
             .bodies
             .iter()
-            .filter_map(|b| b.raycast(o, d, REACH_CELLS).map(|h| (h.t, b.to_world(h.local_cell.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3())))
+            .filter_map(|b| b.raycast(o, d, reach_cells()).map(|h| (h.t, b.to_world(h.local_cell.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3())))
             .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
@@ -256,15 +259,16 @@ impl App {
         }
         if let Some(pl) = &mut self.player {
             let mut h = Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
-            h *= if k(KeyCode::ShiftLeft) { 65.0 } else { 40.0 }; // 4 m/s walk, 6.5 m/s run
+            h *= if k(KeyCode::ShiftLeft) { 6.5 } else { 4.0 } / voxel_core::voxel_size_m(); // m/s → cells/s
             pl.step(&self.sim.world, h, k(KeyCode::Space), dt);
             self.cam.pos = pl.eye();
             return;
         }
-        let speed = if k(KeyCode::ShiftLeft) { 160.0 } else { 45.0 }; // cells/s
+        let speed = if k(KeyCode::ShiftLeft) { 16.0 } else { 4.5 } / voxel_core::voxel_size_m(); // m/s → cells/s
         self.cam.pos += v.normalize_or_zero() * speed * dt;
         let max = (self.params.chunks * 32).as_vec3();
-        self.cam.pos = self.cam.pos.clamp(Vec3::splat(-200.0), max + Vec3::splat(200.0));
+        let pad = Vec3::splat(20.0 / voxel_core::voxel_size_m());
+        self.cam.pos = self.cam.pos.clamp(-pad, max + pad);
     }
 
     fn save(&mut self) {
@@ -295,7 +299,7 @@ impl App {
             }
         };
         let mut world = generate_world(&self.params);
-        world.drain_dirty_bricks();
+        world.clear_dirty();
         let mut sim = Sim::new(world);
         sim.support_on_place = voxel_core::sim::save_support_on_place(&text);
         for c in &cmds {
@@ -338,7 +342,7 @@ impl App {
         self.frame_times.clear();
         let mats = catalog();
         let mat = mats.iter().find(|m| m.id == PLACEABLE[self.mat_idx]).map(|m| m.name).unwrap_or("?");
-        let p = self.cam.pos * VOXEL_SIZE_M;
+        let p = self.cam.pos * voxel_core::voxel_size_m();
         let modes = ["", " [adım ısı haritası]", " [normaller]", " [derinlik]"];
         g.window.set_title(&format!(
             "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | {} | malzeme: {} | fırça r={}{} | rev {} | upload {} B | düşen {} (toplam kopan {}){}{} {}",
@@ -448,7 +452,7 @@ impl App {
             KeyCode::F4 => self.settings.debug_mode = 3,
             KeyCode::KeyF => {
                 if self.player.take().is_none() {
-                    let mut pl = Player::new(self.cam.pos - Vec3::Y * EYE);
+                    let mut pl = Player::new(self.cam.pos - Vec3::Y * eye_height());
                     let mut n = 0;
                     while pl.collides_at(&self.sim.world, pl.pos) && n < 400 {
                         pl.pos.y += 1.0;
@@ -684,13 +688,14 @@ fn write_bmp(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
 
 /// Standing on the stream bank, looking along the water at the footbridge.
 fn bridge_camera(p: &GenParams) -> Camera {
+    let r = p.res as f32;
     let mid = (p.chunks * 32).as_vec3() * 0.5;
     let bz = voxel_core::gen::stream_center_z(p, mid.x);
-    let cx = mid.x - 150.0;
-    let cz = voxel_core::gen::stream_center_z(p, cx) - 30.0;
+    let cx = mid.x - 150.0 * r;
+    let cz = voxel_core::gen::stream_center_z(p, cx) - 30.0 * r;
     let (h, _) = voxel_core::gen::column(p, cx as i32, cz as i32);
-    let pos = Vec3::new(cx, (h.max(p.water_level) + 28) as f32, cz);
-    Camera::look_at(pos, Vec3::new(mid.x, p.water_level as f32 + 8.0, bz), 70.0)
+    let pos = Vec3::new(cx, h.max(p.wl()) as f32 + 28.0 * r, cz);
+    Camera::look_at(pos, Vec3::new(mid.x, p.wl() as f32 + 8.0 * r, bz), 70.0)
 }
 
 /// Headless GPU screenshots: `voxel-demo --shot <dir>`.
@@ -772,24 +777,26 @@ fn shots(dir: &str) {
         write_bmp(&path, w, h, &rgba).expect("write bmp");
         println!("{path}: {ms:.1} ms (gpu+readback, cold)");
     };
-    let overview = Camera::look_at(Vec3::new(-60.0, 330.0, -60.0), Vec3::new(mid.x, 110.0, mid.z), 70.0);
+    let r = app.params.res;
+    let s = r as f32;
+    let overview = Camera::look_at(Vec3::new(-60.0, 330.0, -60.0) * s, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0);
     let bridge = bridge_camera(&app.params);
     let _ = bridge_z;
     take(&mut app, &mut renderer, "01_genel", overview.clone(), 0);
     take(&mut app, &mut renderer, "02_kopru_dere", bridge.clone(), 0);
     take(&mut app, &mut renderer, "03_adim_isi_haritasi", overview.clone(), 1);
     // dig a crater + build a small tower in front of the bridge camera, then re-render
-    let gx = mid.x as i32 - 150;
-    let gz = bridge_z as i32 + 110;
+    let gx = mid.x as i32 - 150 * r;
+    let gz = bridge_z as i32 + 110 * r;
     let (gh, _) = voxel_core::gen::column(&app.params, gx, gz);
     let target = Vec3::new(gx as f32, gh as f32, gz as f32);
-    let look = Camera::look_at(target + Vec3::new(-48.0, 42.0, 40.0), target + Vec3::new(8.0, 0.0, 0.0), 70.0);
+    let look = Camera::look_at(target + Vec3::new(-48.0, 42.0, 40.0) * s, target + Vec3::new(8.0, 0.0, 0.0) * s, 70.0);
     // explicit, replayable edits: a crater, a brick tower and a glow stone
     let c = target.as_ivec3();
     let edits = [
-        (EditShape::Sphere { center: c, radius: 16.5 }, AIR),
-        (EditShape::Box { min: c + IVec3::new(24, -6, -4), max: c + IVec3::new(32, 46, 4) }, voxel_core::material::ids::BRICK),
-        (EditShape::Sphere { center: c + IVec3::new(-4, -10, 0), radius: 3.5 }, voxel_core::material::ids::GLOW),
+        (EditShape::Sphere { center: c, radius: 16.5 * s }, AIR),
+        (EditShape::Box { min: c + IVec3::new(24, -6, -4) * r, max: c + IVec3::new(32, 46, 4) * r }, voxel_core::material::ids::BRICK),
+        (EditShape::Sphere { center: c + IVec3::new(-4, -10, 0) * r, radius: 3.5 * s }, voxel_core::material::ids::GLOW),
     ];
     for (shape, material) in edits {
         let op_id = app.next_op;
@@ -814,15 +821,15 @@ fn shots(dir: &str) {
     println!("sim: rev {} applied {} cells {}", app.sim.world.revision, app.sim.counters.commands_applied, app.sim.counters.cells_changed);
 
     // Acceptance-scene first half: cut the footbridge's last supports.
-    let x0 = (app.params.chunks.x * 32) / 2 - 6;
-    let x1 = x0 + 12;
+    let x0 = (app.params.chunks.x * 32) / 2 - 6 * r;
+    let x1 = x0 + 12 * r;
     let zc = voxel_core::gen::stream_center_z(&app.params, (x0 + x1) as f32 * 0.5).round() as i32;
-    let deck = app.params.water_level + 14;
+    let (wl, deck) = (app.params.wl(), app.params.wl() + 14 * r);
     let cuts = [
-        EditShape::Box { min: IVec3::new(x0 - 1, deck - 2, zc - 30), max: IVec3::new(x1 + 1, deck + 12, zc - 27) },
-        EditShape::Box { min: IVec3::new(x0 - 1, deck - 2, zc + 27), max: IVec3::new(x1 + 1, deck + 12, zc + 30) },
-        EditShape::Box { min: IVec3::new(x0, app.params.water_level - 30, zc - 21), max: IVec3::new(x1, deck - 3, zc - 18) },
-        EditShape::Box { min: IVec3::new(x0, app.params.water_level - 30, zc + 19), max: IVec3::new(x1, deck - 3, zc + 22) },
+        EditShape::Box { min: IVec3::new(x0 - r, deck - 2 * r, zc - 30 * r), max: IVec3::new(x1 + r, deck + 12 * r, zc - 27 * r) },
+        EditShape::Box { min: IVec3::new(x0 - r, deck - 2 * r, zc + 27 * r), max: IVec3::new(x1 + r, deck + 12 * r, zc + 30 * r) },
+        EditShape::Box { min: IVec3::new(x0, wl - 30 * r, zc - 21 * r), max: IVec3::new(x1, deck - 3 * r, zc - 18 * r) },
+        EditShape::Box { min: IVec3::new(x0, wl - 30 * r, zc + 19 * r), max: IVec3::new(x1, deck - 3 * r, zc + 22 * r) },
     ];
     for shape in cuts {
         let op_id = app.next_op;
@@ -887,6 +894,18 @@ fn shots(dir: &str) {
         );
     }
 
+    if r > 1 {
+        // the remaining scenes use 10 cm coordinates; the scale comparison stops here
+        println!(
+            "sim: worst tick {} us (edit {} / support {} / water {} / rigid {})",
+            app.sim.counters.max_tick_us,
+            app.sim.counters.max_edit_us,
+            app.sim.counters.max_support_us,
+            app.sim.counters.max_water_us,
+            app.sim.counters.max_rigid_us
+        );
+        return;
+    }
     // Walking: drop a player on the bank and walk 4 s downhill towards the water.
     let sx = mid.x as i32 - 200;
     let sz = bridge_z as i32 - 120;
@@ -1039,21 +1058,27 @@ profile,frame,ms
             use voxel_core::glam::Quat;
             use voxel_core::material::ids;
             let mut cells = vec![];
-            for z in 0..16 {
-                for y in 0..16 {
-                    for x in 0..16 {
-                        let inner = (1..15).contains(&x) && (1..15).contains(&y) && (1..15).contains(&z);
-                        if !inner || (x + y + z) % 5 == 0 {
-                            cells.push((IVec3::new(x, y, z), [ids::BRICK, ids::PLANKS, ids::STONE, ids::GLOW][((x / 4 + y / 4 + z / 4) % 4) as usize]));
+            let r = app.params.res;
+            let n = 16 * r;
+            for z in 0..n {
+                for y in 0..n {
+                    for x in 0..n {
+                        let inner = (r..n - r).contains(&x) && (r..n - r).contains(&y) && (r..n - r).contains(&z);
+                        if !inner || (x / r + y / r + z / r) % 5 == 0 {
+                            cells.push((
+                                IVec3::new(x, y, z),
+                                [ids::BRICK, ids::PLANKS, ids::STONE, ids::GLOW][((x / (4 * r) + y / (4 * r) + z / (4 * r)) % 4) as usize],
+                            ));
                         }
                     }
                 }
             }
             for k in 0..16 {
                 let a = k as f32 / 16.0 * std::f32::consts::TAU;
-                let pos = Vec3::new(mid.x + a.cos() * 90.0, 150.0 + (k % 4) as f32 * 12.0, mid.z + a.sin() * 90.0);
+                let s = r as f32;
+                let pos = Vec3::new(mid.x + a.cos() * 90.0 * s, (150.0 + (k % 4) as f32 * 12.0) * s, mid.z + a.sin() * 90.0 * s);
                 let rot = Quat::from_euler(voxel_core::glam::EulerRot::XYZ, a, a * 0.7, a * 1.3);
-                app.sim.spawn_body(voxel_core::body::VoxelBody::from_local(0, IVec3::splat(16), &cells, pos, rot));
+                app.sim.spawn_body(voxel_core::body::VoxelBody::from_local(0, IVec3::splat(n), &cells, pos, rot));
             }
             if let Some(up) = app.grid.set_bodies(&app.sim.bodies) {
                 renderer.apply_upload(&device, &queue, &app.grid, &up);
@@ -1068,8 +1093,9 @@ profile,frame,ms
         let mut times = vec![];
         for f in 0..(15 + 240) {
             let a = f as f32 / 240.0 * std::f32::consts::TAU;
-            let pos = mid + Vec3::new(a.cos() * 260.0, 120.0 + (a * 2.0).sin() * 40.0, a.sin() * 260.0);
-            let cam = Camera::look_at(pos, Vec3::new(mid.x, 110.0, mid.z), 70.0);
+            let s = app.params.res as f32;
+            let pos = mid + Vec3::new(a.cos() * 260.0, 120.0 + (a * 2.0).sin() * 40.0, a.sin() * 260.0) * s;
+            let cam = Camera::look_at(pos, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0);
             let t = Instant::now();
             renderer.render(&device, &queue, &view, &cam, w as f32 / h as f32, &settings, f);
             device.poll(wgpu::Maintain::Wait);
@@ -1103,6 +1129,10 @@ profile,frame,ms
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm)
+    if let Some(r) = args.iter().position(|a| a == "--res").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()) {
+        voxel_core::set_res(r);
+    }
     if args.iter().any(|a| a == "--bench") {
         bench();
         return;

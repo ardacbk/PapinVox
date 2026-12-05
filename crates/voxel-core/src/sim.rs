@@ -445,17 +445,23 @@ pub fn run_headless(world: World, cmds: &[TimedCommand], ticks: u64) -> Sim {
 
 /// A deterministic sample: a quarry scene with digs and placements.
 pub fn sample_commands(seed: u64, n: usize, area: IVec3, base_y: i32) -> Vec<TimedCommand> {
+    sample_commands_res(seed, n, area, base_y, 1)
+}
+
+/// `sample_commands` with brush sizes and height jitter in 10 cm units × `res`.
+pub fn sample_commands_res(seed: u64, n: usize, area: IVec3, base_y: i32, res: i32) -> Vec<TimedCommand> {
     let mut rng = crate::rng::Rng::new(seed);
+    let r = res as f32;
     (0..n)
         .map(|i| {
-            let c = IVec3::new(rng.range_i32(8, area.x - 8), base_y + rng.range_i32(-10, 10), rng.range_i32(8, area.z - 8));
+            let c = IVec3::new(rng.range_i32(8, area.x - 8), base_y + rng.range_i32(-10, 10) * res, rng.range_i32(8, area.z - 8));
             let dig = !rng.next_u32().is_multiple_of(3);
             TimedCommand {
                 tick: (i as u64) * 3,
                 seq: 0,
                 cmd: Command::Edit {
                     op_id: i as u64 + 1,
-                    shape: EditShape::Sphere { center: c, radius: 2.0 + rng.f32() * 4.0 },
+                    shape: EditShape::Sphere { center: c, radius: (2.0 + rng.f32() * 4.0) * r },
                     material: if dig { 0 } else { 1 + (rng.next_u32() % 7) as MaterialId },
                 },
             }
