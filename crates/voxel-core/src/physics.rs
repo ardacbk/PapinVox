@@ -9,6 +9,9 @@
 //!   change sets every tick, before the physics step (P06-T04: the collider is at
 //!   the accepted revision whenever the solver runs).
 //! * Units: Rapier works in metres/seconds; the engine in cells.
+//! * Resolution: colliders always use 10 cm voxels ("pcells" of `res³` cells,
+//!   solid when at least half of their cells are), so the collision cost does not
+//!   grow with the render resolution. At res 1 a pcell is a cell.
 //! * Deterministic for a given binary: ordered maps on our side, Rapier with
 //!   `enhanced-determinism`.
 
@@ -20,6 +23,11 @@ use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const GRAVITY_MS2: f32 = 9.81;
+
+/// Collider voxel size: 10 cm at every resolution.
+fn pcell_m() -> f32 {
+    cell_m() * crate::res() as f32
+}
 /// Terrain within this many cells of a body's AABB is mirrored into the collider
 /// (plus the distance the body can travel in two ticks).
 const MARGIN_CELLS: f32 = 3.0; // × res: 30 cm
@@ -88,12 +96,60 @@ fn exposed(world: &World, p: IVec3) -> bool {
     blocks_ray(world.material(p)) && NEIGH.iter().any(|&n| !solid_or_unloaded(world, p + n))
 }
 
+/// Is the 10 cm pcell `q` (cells `q·r .. q·r + r`) solid? Majority of its cells;
+/// unloaded counts as solid. A pcell never straddles a brick (r divides 8).
+fn psolid(world: &World, q: IVec3, r: i32) -> bool {
+    let p = q * r;
+    let gb = p.div_euclid(IVec3::splat(BRICK));
+    match world.brick(gb) {
+        None => true,
+        Some(Brick::Empty) => false,
+        Some(Brick::Uniform(m)) => blocks_ray(*m),
+        Some(b) => {
+            let l = p - gb * BRICK;
+            let mut n = 0;
+            for z in 0..r {
+                for y in 0..r {
+                    for x in 0..r {
+                        let c = l + IVec3::new(x, y, z);
+                        n += blocks_ray(b.get((c.x + c.y * BRICK + c.z * BRICK * BRICK) as usize)) as i32;
+                    }
+                }
+            }
+            2 * n >= r * r * r
+        }
+    }
+}
+
+fn pexposed(world: &World, q: IVec3, r: i32) -> bool {
+    psolid(world, q, r) && NEIGH.iter().any(|&n| !psolid(world, q + n, r))
+}
+
+/// Collider keys (pcells) of a body: majority rule, or any solid cell when the
+/// body is too thin to own a majority pcell.
+pub fn body_pcells(cells: impl Iterator<Item = IVec3>, r: i32) -> Vec<IVec3> {
+    if r == 1 {
+        return cells.collect();
+    }
+    let mut count: BTreeMap<(i32, i32, i32), i32> = BTreeMap::new();
+    for c in cells {
+        *count.entry(key(c.div_euclid(IVec3::splat(r)))).or_insert(0) += 1;
+    }
+    let need = (r * r * r + 1) / 2;
+    let major: Vec<IVec3> = count.iter().filter(|(_, &n)| n >= need).map(|(&(x, y, z), _)| IVec3::new(x, y, z)).collect();
+    if major.is_empty() {
+        count.keys().map(|&(x, y, z)| IVec3::new(x, y, z)).collect()
+    } else {
+        major
+    }
+}
+
 impl Physics {
     pub fn new() -> Self {
         let mut pw = PhysicsWorld::new();
         pw.gravity = Vector::new(0.0, -GRAVITY_MS2, 0.0);
         pw.integration_parameters.dt = crate::sim::DT as f32;
-        let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(cell_m()), &[]).friction(0.8).build(), None);
+        let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(pcell_m()), &[]).friction(0.8).build(), None);
         Self { pw, terrain, chunks: BTreeMap::new(), bricks: BTreeSet::new(), handles: BTreeMap::new(), stats: PhysicsStats::default() }
     }
 
@@ -106,14 +162,55 @@ impl Physics {
         self.stats.cell_updates += 1;
     }
 
-    /// Mirror one world brick's exposed cells into the terrain collider. Reads
-    /// the 3×3×3 brick neighbourhood once instead of hashing per cell.
+    /// Mirror one 8³-pcell block ("pbrick"; a brick at res 1) into the terrain
+    /// collider: its exposed pcells.
     fn load_brick(&mut self, world: &World, gb: IVec3) {
         self.bricks.insert(key(gb));
         self.stats.bricks_mirrored = self.bricks.len();
-        let c = gb.div_euclid(IVec3::splat(4));
-        if let Some(ch) = world.chunk(c) {
-            self.chunks.entry(key(c)).or_insert(ch.revision);
+        let r = crate::res();
+        // chunks covered by this pbrick (one at res 1)
+        let c0 = (gb * BRICK * r).div_euclid(IVec3::splat(crate::world::CHUNK));
+        let c1 = ((gb + IVec3::ONE) * BRICK * r - IVec3::ONE).div_euclid(IVec3::splat(crate::world::CHUNK));
+        for z in c0.z..=c1.z {
+            for y in c0.y..=c1.y {
+                for x in c0.x..=c1.x {
+                    let c = IVec3::new(x, y, z);
+                    if let Some(ch) = world.chunk(c) {
+                        self.chunks.entry(key(c)).or_insert(ch.revision);
+                    }
+                }
+            }
+        }
+        if r > 1 {
+            // solid map of the pbrick plus a one-pcell border, then exposed pcells
+            const N: i32 = BRICK + 2;
+            let base = gb * BRICK - IVec3::ONE;
+            let mut g = [false; (N * N * N) as usize];
+            for z in 0..N {
+                for y in 0..N {
+                    for x in 0..N {
+                        g[(x + y * N + z * N * N) as usize] = psolid(world, base + IVec3::new(x, y, z), r);
+                    }
+                }
+            }
+            let at = |l: IVec3| g[(l.x + l.y * N + l.z * N * N) as usize];
+            let mut cells = vec![];
+            for z in 1..=BRICK {
+                for y in 1..=BRICK {
+                    for x in 1..=BRICK {
+                        let l = IVec3::new(x, y, z);
+                        if at(l) && NEIGH.iter().any(|&n| !at(l + n)) {
+                            cells.push(base + l);
+                        }
+                    }
+                }
+            }
+            let vox = self.voxels_mut();
+            for &q in &cells {
+                vox.set_voxel(q, true);
+            }
+            self.stats.terrain_voxels += cells.len();
+            return;
         }
         let solid_m = |b: &Brick| matches!(b, Brick::Uniform(m) if blocks_ray(*m));
         match world.brick(gb) {
@@ -169,11 +266,13 @@ impl Physics {
         let t = std::time::Instant::now();
         // 1. world edits → collider cells (+ neighbours whose exposure changed)
         // only cells in or next to a mirrored brick matter; decide that per brick
+        let r = crate::res();
+        let pb = IVec3::splat(BRICK * r); // cells per pbrick
         let mut near: BTreeMap<(i32, i32, i32), bool> = BTreeMap::new();
         if !self.bricks.is_empty() {
             for cs in changes {
                 for &(p, _, _) in &cs.cells {
-                    near.entry(key(p.div_euclid(IVec3::splat(BRICK)))).or_insert(false);
+                    near.entry(key(p.div_euclid(pb))).or_insert(false);
                 }
             }
             for (&(x, y, z), v) in near.iter_mut() {
@@ -185,12 +284,13 @@ impl Physics {
         let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
         for cs in changes {
             for &(p, _, _) in &cs.cells {
-                if !near.get(&key(p.div_euclid(IVec3::splat(BRICK)))).copied().unwrap_or(false) {
+                if !near.get(&key(p.div_euclid(pb))).copied().unwrap_or(false) {
                     continue;
                 }
-                touched.insert(key(p));
+                let q = p.div_euclid(IVec3::splat(r));
+                touched.insert(key(q));
                 for n in NEIGH {
-                    touched.insert(key(p + n));
+                    touched.insert(key(q + n));
                 }
                 lo = lo.min(p);
                 hi = hi.max(p);
@@ -202,10 +302,10 @@ impl Physics {
             }
         }
         for (x, y, z) in touched {
-            let p = IVec3::new(x, y, z);
-            if self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK)))) {
-                let e = exposed(world, p);
-                self.set_cell(p, e);
+            let q = IVec3::new(x, y, z);
+            if self.bricks.contains(&key(q.div_euclid(IVec3::splat(BRICK)))) {
+                let e = if r == 1 { exposed(world, q) } else { pexposed(world, q, r) };
+                self.set_cell(q, e);
             }
         }
         // 2. mirror terrain around every body (sleeping ones too: they rest on it)
@@ -213,8 +313,8 @@ impl Physics {
         for b in bodies {
             let (bl, bh) = b.world_aabb();
             let m = MARGIN_CELLS * crate::res() as f32 + b.linvel.length() / cell_m() * crate::sim::DT as f32 * 2.0;
-            let b0 = (bl - Vec3::splat(m)).floor().as_ivec3().div_euclid(IVec3::splat(BRICK));
-            let b1 = (bh + Vec3::splat(m)).floor().as_ivec3().div_euclid(IVec3::splat(BRICK));
+            let b0 = (bl - Vec3::splat(m)).floor().as_ivec3().div_euclid(pb);
+            let b1 = (bh + Vec3::splat(m)).floor().as_ivec3().div_euclid(pb);
             for z in b0.z..=b1.z {
                 for y in b0.y..=b1.y {
                     for x in b0.x..=b1.x {
@@ -275,8 +375,8 @@ impl Physics {
             .user_data(b.id as u128)
             .build();
         let h = self.pw.insert_body(rb);
-        let keys: Vec<IVec3> = b.solid_cells().map(|(c, _)| c).collect();
-        let col = ColliderBuilder::voxels(Vector::splat(cell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
+        let keys = body_pcells(b.solid_cells().map(|(c, _)| c), crate::res());
+        let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));
         h
     }
@@ -322,13 +422,13 @@ impl Physics {
 
     /// Is this cell's brick mirrored into the terrain collider?
     pub fn mirrors(&self, p: IVec3) -> bool {
-        self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK))))
+        self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK * crate::res()))))
     }
 
     /// Terrain collider occupancy at a cell (tests / debug view).
     pub fn terrain_has(&self, p: IVec3) -> bool {
         let vox = self.pw.colliders[self.terrain].shape().as_voxels().expect("voxels");
-        vox.voxel_state(p).is_some_and(|s| !s.is_empty())
+        vox.voxel_state(p.div_euclid(IVec3::splat(crate::res()))).is_some_and(|s| !s.is_empty())
     }
 
     /// Set a body's pose directly (tests: rotate a body in place).

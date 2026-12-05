@@ -8,9 +8,66 @@
 //! * Detached parts become rigid bodies: see [`crate::body`] and [`crate::physics`].
 
 use crate::material::blocks_ray;
-use crate::world::{MaterialId, World};
+use crate::world::{Brick, MaterialId, World, BRICK};
 use glam::IVec3;
-use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Small, fast, deterministic hasher for cell sets (FxHash-style).
+#[derive(Default)]
+pub struct CellHasher(u64);
+
+impl Hasher for CellHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.write_u64(v as u32 as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+pub type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<CellHasher>>;
+
+/// Exact shortcut: is the straight column below `p` solid down to the floor
+/// (or into unloaded space)? A vertical run of solid cells is face-connected,
+/// so this proves `p` anchored. Uniform solid bricks are skipped whole.
+fn column_anchored(world: &World, p: IVec3, anchor_y: i32) -> bool {
+    let mut y = p.y;
+    loop {
+        if y <= anchor_y {
+            return true;
+        }
+        let q = IVec3::new(p.x, y, p.z);
+        let gb = q.div_euclid(IVec3::splat(BRICK));
+        match world.brick(gb) {
+            None => return true,
+            Some(Brick::Empty) => return false,
+            Some(Brick::Uniform(m)) => {
+                if !blocks_ray(*m) {
+                    return false;
+                }
+                y = gb.y * BRICK - 1;
+            }
+            Some(b) => {
+                let l = q - gb * BRICK;
+                if !blocks_ray(b.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize)) {
+                    return false;
+                }
+                y -= 1;
+            }
+        }
+    }
+}
 
 const NEIGH: [IVec3; 6] = [
     IVec3::new(0, -1, 0), // down first
@@ -36,7 +93,7 @@ pub fn is_bonding(m: MaterialId) -> bool {
 
 /// Explore the component containing `start`.
 pub fn component(world: &World, start: IVec3, anchor_y: i32, budget: usize) -> Support {
-    component_cached(world, start, anchor_y, budget, &mut HashSet::new())
+    component_cached(world, start, anchor_y, budget, &mut HashSet::default())
 }
 
 /// Like [`component`], but reuses and extends a set of cells already proven
@@ -48,11 +105,11 @@ pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usiz
     if !is_bonding(world.material(start)) {
         return Support::Detached(vec![]);
     }
-    let mut seen: HashSet<IVec3> = HashSet::new();
+    let mut seen: HashSet<IVec3> = HashSet::default();
     let mut stack = vec![start];
     seen.insert(start);
     while let Some(p) = stack.pop() {
-        if p.y <= anchor_y {
+        if p.y <= anchor_y || column_anchored(world, p, anchor_y) {
             anchored.extend(seen);
             return Support::Anchored;
         }
@@ -84,12 +141,14 @@ pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usiz
 /// `removed` are the cells that became non-solid.
 pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, budget: usize) -> Vec<Vec<IVec3>> {
     let mut out: Vec<Vec<IVec3>> = vec![];
-    let mut claimed: HashSet<IVec3> = HashSet::new();
-    let mut anchored: HashSet<IVec3> = HashSet::new();
+    let mut claimed: HashSet<IVec3> = HashSet::default();
+    let mut anchored: HashSet<IVec3> = HashSet::default();
+    // interior cells of a big removal only border other removed cells
+    let gone: HashSet<IVec3> = removed.iter().copied().collect();
     for &r in removed {
         for d in NEIGH {
             let s = r + d;
-            if claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
+            if gone.contains(&s) || claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
                 continue;
             }
             if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored) {
@@ -106,8 +165,8 @@ pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, b
 /// Components containing any of `seeds` (e.g. freshly placed cells) that have no support.
 pub fn detached_from_seeds(world: &World, seeds: &[IVec3], anchor_y: i32, budget: usize) -> Vec<Vec<IVec3>> {
     let mut out = vec![];
-    let mut claimed: HashSet<IVec3> = HashSet::new();
-    let mut anchored: HashSet<IVec3> = HashSet::new();
+    let mut claimed: HashSet<IVec3> = HashSet::default();
+    let mut anchored: HashSet<IVec3> = HashSet::default();
     for &s in seeds {
         if claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
             continue;
@@ -167,7 +226,7 @@ mod tests {
         let mut w = world();
         w.apply_edit(2, EditShape::Box { min: IVec3::new(20, 4, 20), max: IVec3::new(22, 10, 22) }, STONE);
         // a cube touching the pillar's top only along an edge/corner
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(22, 10, 22), max: IVec3::new(25, 13, 25) }, BRICK);
+        w.apply_edit(3, EditShape::Box { min: IVec3::new(22, 10, 22), max: IVec3::new(25, 13, 25) }, crate::material::ids::BRICK);
         match component(&w, IVec3::new(23, 11, 23), 0, 10_000) {
             Support::Detached(c) => assert_eq!(c.len(), 27),
             other => panic!("expected detached, got {other:?}"),

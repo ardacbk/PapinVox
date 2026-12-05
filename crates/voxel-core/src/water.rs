@@ -44,9 +44,10 @@ const DISPLACE_BUDGET: usize = 100_000;
 const SIDES: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
 const NEIGH: [IVec3; 6] = [IVec3::Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::NEG_Y];
 
-/// Water cell containing solid cell `p`.
+/// Water cell containing solid cell `p`. A water cell is 2×2×2 sub-cells of
+/// 10 cm; at resolution `res` a sub-cell is `res³` solid cells.
 pub fn wcell(p: IVec3) -> IVec3 {
-    p.div_euclid(IVec3::splat(2))
+    p.div_euclid(IVec3::splat(2 * crate::res()))
 }
 
 fn key(w: IVec3) -> (i32, i32, i32) {
@@ -122,8 +123,53 @@ impl Default for Water {
 }
 
 /// Is solid cell `p` open to water (loaded and not a ray-blocking material)?
-fn open(world: &World, p: IVec3) -> bool {
+fn open_cell(world: &World, p: IVec3) -> bool {
     world.is_loaded(p) && !blocks_ray(world.material(p))
+}
+
+/// Open cells in the 10 cm sub-cell `s` (of `res³`); it never straddles a brick.
+fn open_count(world: &World, s: IVec3, r: i32) -> i32 {
+    let p = s * r;
+    let gb = p.div_euclid(IVec3::splat(BRICK));
+    let all = r * r * r;
+    match world.brick(gb) {
+        None => 0,
+        Some(Brick::Empty) => all,
+        Some(Brick::Uniform(m)) => {
+            if blocks_ray(*m) {
+                0
+            } else {
+                all
+            }
+        }
+        Some(b) => {
+            let l = p - gb * BRICK;
+            let mut n = 0;
+            for z in 0..r {
+                for y in 0..r {
+                    for x in 0..r {
+                        let c = l + IVec3::new(x, y, z);
+                        n += !blocks_ray(b.get((c.x + c.y * BRICK + c.z * BRICK * BRICK) as usize)) as i32;
+                    }
+                }
+            }
+            n
+        }
+    }
+}
+
+/// Is the 10 cm sub-cell `s` open to water? (At res > 1: most of its cells are.)
+fn open(world: &World, s: IVec3) -> bool {
+    let r = crate::res();
+    if r == 1 {
+        return open_cell(world, s);
+    }
+    2 * open_count(world, s, r) >= r * r * r
+}
+
+/// The solid cells of sub-cell `s`.
+fn sub_cells(s: IVec3, r: i32) -> impl Iterator<Item = IVec3> {
+    (0..r * r * r).map(move |i| s * r + IVec3::new(i % r, (i / r) % r, i / (r * r)))
 }
 
 fn sub(i: usize) -> IVec3 {
@@ -147,12 +193,18 @@ impl Water {
     /// Take over the WATER cells the generator wrote (asleep: already at rest).
     pub fn from_world(world: &World) -> Self {
         let t = std::time::Instant::now();
+        let r = crate::res();
+        assert!(matches!(r, 1 | 2 | 4), "water supports 10, 5 and 2.5 cm cells");
         let mut wt = Self::new();
         let mut coords: Vec<IVec3> = world.chunk_coords().copied().collect();
         coords.sort_by_key(|c| (c.x, c.y, c.z));
         for c in coords {
             let ch = world.chunk(c).unwrap();
             for (bi, b) in ch.bricks().enumerate() {
+                if r > 1 {
+                    wt.take_brick_fine(world, c, bi as i32, b, r);
+                    continue;
+                }
                 // a brick covers 4×4×4 water cells; accumulate locally, write once
                 let mut acc = [0u16; 64];
                 match b {
@@ -180,6 +232,36 @@ impl Water {
         wt.initial = wt.total;
         wt.stats.init_us = t.elapsed().as_micros() as u64;
         wt
+    }
+
+    /// `from_world` at res > 1: a sub-cell holds UNIT if it is open and most of
+    /// its open cells are WATER.
+    fn take_brick_fine(&mut self, world: &World, c: IVec3, bi: i32, b: &Brick, r: i32) {
+        match b {
+            Brick::Empty => return,
+            Brick::Uniform(m) if *m != WATER => return,
+            Brick::Packed(pb) if !pb.may_contain(WATER) => return,
+            _ => {}
+        }
+        let o = c * CHUNK + IVec3::new(bi % 4, (bi / 4) % 4, bi / 16) * BRICK;
+        let n = BRICK / r; // sub-cells per brick axis
+        for k in 0..n * n * n {
+            let s = o / r + IVec3::new(k % n, (k / n) % n, k / (n * n));
+            let (mut open_n, mut water_n) = (0, 0);
+            for p in sub_cells(s, r) {
+                let l = p - o;
+                let m = b.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize);
+                open_n += !blocks_ray(m) as i32;
+                water_n += (m == WATER) as i32;
+            }
+            if water_n > 0 && 2 * open_n >= r * r * r && 2 * water_n >= open_n {
+                let w = s.div_euclid(IVec3::splat(2));
+                let v = self.vol(w);
+                self.set_vol(w, v + UNIT);
+                self.total += UNIT as i64;
+            }
+        }
+        let _ = world;
     }
 
     fn chunk_of(w: IVec3) -> (IVec3, usize) {
@@ -296,9 +378,27 @@ impl Water {
     /// Water that must leave if `cells` become solid: Σ max(0, v − new capacity).
     fn excess_if_solid(&mut self, world: &World, cells: &[IVec3]) -> BTreeMap<(i32, i32, i32), u16> {
         let mut closing: BTreeMap<(i32, i32, i32), u16> = BTreeMap::new();
-        for &p in cells {
-            if open(world, p) {
-                *closing.entry(key(wcell(p))).or_insert(0) += 1;
+        let r = crate::res();
+        if r == 1 {
+            for &p in cells {
+                if open(world, p) {
+                    *closing.entry(key(wcell(p))).or_insert(0) += 1;
+                }
+            }
+        } else {
+            // a sub-cell closes when the filled cells leave most of it solid
+            let mut filled: BTreeMap<(i32, i32, i32), i32> = BTreeMap::new();
+            for &p in cells {
+                if open_cell(world, p) {
+                    *filled.entry(key(p.div_euclid(IVec3::splat(r)))).or_insert(0) += 1;
+                }
+            }
+            for (&(x, y, z), &f) in &filled {
+                let s = IVec3::new(x, y, z);
+                let o = open_count(world, s, r);
+                if 2 * o >= r * r * r && 2 * (o - f) < r * r * r {
+                    *closing.entry(key(s.div_euclid(IVec3::splat(2)))).or_insert(0) += 1;
+                }
             }
         }
         let mut out = BTreeMap::new();
@@ -394,7 +494,7 @@ impl Water {
         let mut placed_water: BTreeMap<(i32, i32, i32), u16> = BTreeMap::new();
         for &(p, old, new) in &cs.cells {
             if new == WATER && old != WATER {
-                *placed_water.entry(key(wcell(p))).or_insert(0) += UNIT;
+                *placed_water.entry(key(wcell(p))).or_insert(0) += UNIT / (crate::res() as u16).pow(3);
             }
         }
         for &((x, y, z), _) in &touched {
@@ -551,9 +651,14 @@ impl Water {
             let w = IVec3::new(x, y, z);
             let mut n = ((self.vol(w) + UNIT / 2) / UNIT) as usize;
             // bottom layer first (sub-cells 0,1,4,5), then the top layer
+            let r = crate::res();
             for k in [0usize, 1, 4, 5, 2, 3, 6, 7] {
                 let p = w * 2 + sub(k);
                 if !open(world, p) {
+                    if r > 1 {
+                        // a mostly solid sub-cell shows no water in its few open cells
+                        writes.extend(sub_cells(p, r).filter(|&c| world.material(c) == WATER).map(|c| (c, AIR)));
+                    }
                     continue;
                 }
                 let want = if n > 0 {
@@ -562,8 +667,12 @@ impl Water {
                 } else {
                     AIR
                 };
-                if world.material(p) != want {
-                    writes.push((p, want));
+                if r == 1 {
+                    if world.material(p) != want {
+                        writes.push((p, want));
+                    }
+                } else {
+                    writes.extend(sub_cells(p, r).filter(|&c| open_cell(world, c) && world.material(c) != want).map(|c| (c, want)));
                 }
             }
         }
