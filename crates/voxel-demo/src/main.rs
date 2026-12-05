@@ -315,6 +315,7 @@ impl App {
         }
         self.settings.selected = self.pick().map(|h| (h.cell, h.normal));
         self.settings.brush_radius = self.brush.max(0);
+        self.settings.hotbar = Some((PLACEABLE.to_vec(), self.mat_idx));
         self.settings.time = self.start.elapsed().as_secs_f32();
         self.update_title();
         let Some(g) = &mut self.gpu else { return };
@@ -615,6 +616,7 @@ fn shots(dir: &str) {
         app.cam = cam;
         app.settings.selected = app.pick().map(|h| (h.cell, h.normal));
         app.settings.brush_radius = app.brush;
+        app.settings.hotbar = Some((PLACEABLE.to_vec(), app.mat_idx));
         let t = Instant::now();
         renderer.render(&device, &queue, &view, &app.cam, w as f32 / h as f32, &app.settings, 0);
         let mut enc = device.create_command_encoder(&Default::default());

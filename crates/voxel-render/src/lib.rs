@@ -27,6 +27,8 @@ pub struct Params {
     pub selected: [i32; 4],
     pub sel_normal: [i32; 4],
     pub resolution: [u32; 4],
+    /// Hotbar: 9 material ids packed as bytes in x..z, w = selected slot (0xFF = hidden).
+    pub hotbar: [u32; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +67,8 @@ pub struct FrameSettings {
     pub time: f32,
     pub selected: Option<(IVec3, IVec3)>, // global cell, normal
     pub brush_radius: i32,
+    /// Material ids shown in the hotbar and the selected slot.
+    pub hotbar: Option<(Vec<u16>, usize)>,
 }
 
 impl Default for FrameSettings {
@@ -78,6 +82,7 @@ impl Default for FrameSettings {
             time: 0.0,
             selected: None,
             brush_radius: 0,
+            hotbar: None,
         }
     }
 }
@@ -377,6 +382,18 @@ impl Renderer {
             selected: sel,
             sel_normal: sel_n,
             resolution: [self.internal_size.0, self.internal_size.1, frame, 0],
+            hotbar: match &s.hotbar {
+                Some((ids, sel)) => {
+                    let mut h = [0u32; 4];
+                    for (i, &id) in ids.iter().take(12).enumerate() {
+                        h[i / 4] |= (id as u32 & 0xFF) << ((i % 4) * 8);
+                    }
+                    // slot count in bits 8..15 of w, selected slot in bits 0..7
+                    h[3] = (*sel as u32 & 0xFF) | ((ids.len().min(12) as u32) << 8);
+                    h
+                }
+                None => [0, 0, 0, 0xFF],
+            },
         };
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&p));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });

@@ -13,6 +13,7 @@ struct Params {
     selected: vec4<i32>,    // xyz grid-local cell, w = valid
     sel_normal: vec4<i32>,  // xyz normal, w = brush radius (cells)
     resolution: vec4<u32>,  // xy internal resolution, z = frame
+    hotbar: vec4<u32>,      // material ids as bytes in xyz; w: bits 0-7 selected, 8-15 count
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -337,6 +338,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dist = select(2000.0, h.t, h.hit);
     let fog = 1.0 - exp(-dist * 0.00035);
     col = mix(col, sky(dir) * 0.9, clamp(fog, 0.0, 1.0));
+
+    // hotbar: material swatches at the bottom centre
+    let slots = (P.hotbar.w >> 8u) & 0xFFu;
+    if (slots > 0u) {
+        let sel = P.hotbar.w & 0xFFu;
+        let sz = max(i32(res.y / 18u), 12);
+        let gap = max(sz / 6, 2);
+        let total = i32(slots) * (sz + gap) - gap;
+        let x0 = i32(res.x) / 2 - total / 2;
+        let y0 = i32(res.y) - sz - sz / 2;
+        let px = vec2<i32>(gid.xy);
+        if (px.y >= y0 - 3 && px.y < y0 + sz + 3 && px.x >= x0 - 3 && px.x < x0 + total + 3) {
+            col = col * 0.35;
+            let k = (px.x - x0) / (sz + gap);
+            let lx = (px.x - x0) - k * (sz + gap);
+            let ly = px.y - y0;
+            if (k >= 0 && k < i32(slots) && lx < sz && ly >= 0 && ly < sz) {
+                let word = P.hotbar[u32(k) / 4u];
+                let id = (word >> ((u32(k) % 4u) * 8u)) & 0xFFu;
+                var c = palette[id].rgb * 1.6;
+                if (id == MAT_GLOW) { c = palette[id].rgb * 3.0; }
+                // simple bevel
+                let e = min(min(lx, ly), min(sz - 1 - lx, sz - 1 - ly));
+                if (e < 2) { c *= select(0.6, 1.4, lx < 2 || ly < 2); }
+                if (u32(k) == sel && e < 3) { c = vec3<f32>(6.0); }
+                col = c;
+            }
+        }
+    }
 
     // crosshair (internal resolution)
     let dpx = abs(vec2<i32>(gid.xy) - vec2<i32>(res / 2u));
