@@ -67,6 +67,8 @@ struct App {
     status: String,
     /// Walking mode (F); None = free-fly camera.
     player: Option<Player>,
+    /// Own edit op ids, newest last (Ctrl+Z).
+    undo_stack: Vec<u64>,
 }
 
 impl App {
@@ -120,6 +122,7 @@ impl App {
             last_title: Instant::now(),
             status: String::new(),
             player: None,
+            undo_stack: vec![],
         }
     }
 
@@ -167,6 +170,7 @@ impl App {
         let op_id = self.next_op;
         self.next_op += 1;
         self.sim.submit(Command::Edit { op_id, shape, material });
+        self.undo_stack.push(op_id);
     }
 
     fn tick(&mut self) {
@@ -268,7 +272,7 @@ impl App {
         self.next_op = cmds
             .iter()
             .map(|c| match c.cmd {
-                Command::Edit { op_id, .. } => op_id,
+                Command::Edit { op_id, .. } | Command::Undo { op_id, .. } => op_id,
             })
             .max()
             .unwrap_or(0)
@@ -411,6 +415,14 @@ impl App {
                     self.status = "yürüme modu".into();
                 } else {
                     self.status = "serbest kamera".into();
+                }
+            }
+            KeyCode::KeyZ if self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight) => {
+                if let Some(target) = self.undo_stack.pop() {
+                    let op_id = self.next_op;
+                    self.next_op += 1;
+                    self.sim.submit(Command::Undo { op_id, target });
+                    self.status = format!("geri alındı: işlem {target}");
                 }
             }
             KeyCode::KeyB => {

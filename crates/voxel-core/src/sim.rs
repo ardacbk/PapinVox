@@ -13,7 +13,16 @@ pub const MAX_CATCHUP_STEPS: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    Edit { op_id: u64, shape: EditShape, material: MaterialId },
+    Edit {
+        op_id: u64,
+        shape: EditShape,
+        material: MaterialId,
+    },
+    /// Revert the cells changed by `target` that still hold its values.
+    Undo {
+        op_id: u64,
+        target: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,11 +86,24 @@ pub struct Sim {
     next_body: u64,
     /// Enable support checks + falling (P07 core).
     pub physics: bool,
+    /// Cells changed by each accepted edit (for undo).
+    history: std::collections::HashMap<u64, Vec<(IVec3, MaterialId, MaterialId)>>,
 }
 
 impl Sim {
     pub fn new(world: World) -> Self {
-        Self { world, tick: 0, queue: vec![], next_seq: 0, log: vec![], counters: Counters::default(), bodies: vec![], next_body: 1, physics: true }
+        Self {
+            world,
+            tick: 0,
+            queue: vec![],
+            next_seq: 0,
+            log: vec![],
+            counters: Counters::default(),
+            bodies: vec![],
+            next_body: 1,
+            physics: true,
+            history: Default::default(),
+        }
     }
 
     /// Schedule a live command for the next tick.
@@ -114,26 +136,27 @@ impl Sim {
                         EditStatus::Accepted => {
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
-                            if self.physics {
-                                let removed: Vec<IVec3> = cs
-                                    .cells
-                                    .iter()
-                                    .filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new))
-                                    .map(|c| c.0)
-                                    .collect();
-                                if !removed.is_empty() {
-                                    for part in crate::support::detached_after_removal(&self.world, &removed, 0, SUPPORT_BUDGET) {
-                                        self.counters.detached_clusters += 1;
-                                        self.counters.detached_cells += part.len() as u64;
-                                        self.bodies.push(crate::support::FallingBody::new(self.next_body, &self.world, &part));
-                                        self.next_body += 1;
-                                    }
-                                }
-                            }
+                            self.history.insert(*op_id, cs.cells.clone());
+                            self.spawn_detached(&cs);
                             changes.push(cs);
                         }
                         EditStatus::RejectedUnloaded => self.counters.commands_rejected += 1,
                         EditStatus::Duplicate => self.counters.commands_duplicate += 1,
+                    }
+                }
+                Command::Undo { op_id, target } => {
+                    if !self.world.claim_op(*op_id) {
+                        self.counters.commands_duplicate += 1;
+                    } else if let Some(cells) = self.history.remove(target) {
+                        let writes: Vec<(IVec3, MaterialId)> =
+                            cells.iter().filter(|(p, _, new)| self.world.material(*p) == *new).map(|(p, old, _)| (*p, *old)).collect();
+                        let cs = self.world.write_cells(&writes);
+                        self.counters.commands_applied += 1;
+                        self.counters.cells_changed += cs.cells_changed as u64;
+                        self.spawn_detached(&cs);
+                        changes.push(cs);
+                    } else {
+                        self.counters.commands_rejected += 1;
                     }
                 }
             }
@@ -149,6 +172,24 @@ impl Sim {
         self.counters.ticks += 1;
         self.counters.max_tick_us = self.counters.max_tick_us.max(start.elapsed().as_micros() as u64);
         changes
+    }
+
+    /// Support check after cells became non-solid; detached parts start falling.
+    fn spawn_detached(&mut self, cs: &crate::world::ChangeSet) {
+        if !self.physics {
+            return;
+        }
+        let removed: Vec<IVec3> =
+            cs.cells.iter().filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new)).map(|c| c.0).collect();
+        if removed.is_empty() {
+            return;
+        }
+        for part in crate::support::detached_after_removal(&self.world, &removed, 0, SUPPORT_BUDGET) {
+            self.counters.detached_clusters += 1;
+            self.counters.detached_cells += part.len() as u64;
+            self.bodies.push(crate::support::FallingBody::new(self.next_body, &self.world, &part));
+            self.next_body += 1;
+        }
     }
 
     /// Integer state digest: tick + revision + world content hash.
@@ -169,7 +210,13 @@ impl Sim {
 pub fn write_replay(cmds: &[TimedCommand]) -> String {
     let mut s = String::from("# voxel-engine replay v1\n");
     for c in cmds {
-        let Command::Edit { op_id, shape, material } = &c.cmd;
+        let (op_id, shape, material) = match &c.cmd {
+            Command::Edit { op_id, shape, material } => (op_id, shape, material),
+            Command::Undo { op_id, target } => {
+                let _ = writeln!(s, "{} {} undo {} {}", c.tick, c.seq, op_id, target);
+                continue;
+            }
+        };
         let _ = write!(s, "{} {} edit {} {} ", c.tick, c.seq, op_id, material);
         let _ = match shape {
             EditShape::Cell(p) => writeln!(s, "cell {} {} {}", p.x, p.y, p.z),
@@ -191,6 +238,11 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
         }
         let t: Vec<&str> = line.split_whitespace().collect();
         let err = |m: &str| format!("line {}: {m}: {line}", ln + 1);
+        if t.len() == 5 && t[2] == "undo" {
+            let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
+            out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd: Command::Undo { op_id: n(3)?, target: n(4)? } });
+            continue;
+        }
         if t.len() < 6 || t[2] != "edit" {
             return Err(err("expected `tick seq edit op material shape ...`"));
         }
@@ -341,5 +393,28 @@ mod tests {
         assert_eq!(loaded.world.revision, live.world.revision);
         assert_eq!(loaded.digest(), live.digest());
         assert_eq!(loaded.bodies.len(), live.bodies.len());
+    }
+
+    /// Undo restores exactly the previous content, is idempotent, and replays.
+    #[test]
+    fn undo_restores_and_replays() {
+        let p = GenParams { chunks: IVec3::new(3, 6, 3), trees: false, bridge: false, ..Default::default() };
+        let mut sim = Sim::new(generate_world(&p));
+        let before = sim.world.content_hash();
+        let (g, _) = crate::gen::column(&p, 48, 48);
+        sim.submit(Command::Edit { op_id: 1, shape: EditShape::Sphere { center: IVec3::new(48, g, 48), radius: 7.0 }, material: 0 });
+        sim.step();
+        assert_ne!(sim.world.content_hash(), before);
+        sim.submit(Command::Undo { op_id: 2, target: 1 });
+        sim.submit(Command::Undo { op_id: 2, target: 1 }); // duplicate id
+        sim.submit(Command::Undo { op_id: 3, target: 1 }); // nothing left to undo
+        sim.step();
+        assert_eq!(sim.world.content_hash(), before);
+        assert_eq!(sim.counters.commands_duplicate, 1);
+        assert_eq!(sim.counters.commands_rejected, 1);
+        let cmds = parse_replay(&write_replay(&sim.log)).unwrap();
+        assert_eq!(cmds, sim.log);
+        let again = run_headless(generate_world(&p), &cmds, sim.tick);
+        assert_eq!(again.digest(), sim.digest());
     }
 }

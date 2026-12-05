@@ -25,6 +25,7 @@ cargo test --release --workspace             # 22 test, GPU gerekmez
 | 1–9, tekerlek | Malzeme (taş, toprak, çimen, kum, tahta, kütük, tuğla, ışık taşı, su) |
 | `[` `]` / B | Fırça yarıçapı (0 = tek hücre) / küre ↔ küp fırça |
 | T / Y | Güneşi döndür |
+| Ctrl+Z | Son düzenlemeyi geri al (kayda komut olarak girer) |
 | F1–F4 | Normal · ışın adım ısı haritası · normaller · derinlik |
 | G / O / R / V | Gölge / AO / iç çözünürlük (1–0.5–0.75) / vsync |
 | F5 / F9 | Kaydet / yükle (`saves/quick.replay`) |

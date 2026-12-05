@@ -376,6 +376,11 @@ impl World {
         cs
     }
 
+    /// Register an operation id; false if it was already applied (idempotency).
+    pub fn claim_op(&mut self, op_id: u64) -> bool {
+        self.applied_ops.insert(op_id)
+    }
+
     pub fn is_loaded(&self, p: IVec3) -> bool {
         self.chunks.contains_key(&split_cell(p).0)
     }
