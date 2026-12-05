@@ -413,6 +413,11 @@ impl World {
         cs
     }
 
+    /// Was this operation id already applied?
+    pub fn is_applied(&self, op_id: u64) -> bool {
+        self.applied_ops.contains(&op_id)
+    }
+
     /// Register an operation id; false if it was already applied (idempotency).
     pub fn claim_op(&mut self, op_id: u64) -> bool {
         self.applied_ops.insert(op_id)

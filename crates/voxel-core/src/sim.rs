@@ -75,6 +75,14 @@ pub struct Counters {
     pub body_splits: u64,
     /// Cells of bodies that fell below the kill plane.
     pub cells_lost: u64,
+    /// Solid placements refused because the water there had nowhere to go (P08-T03).
+    pub rejected_no_room: u64,
+    /// Worst single-tick time per phase (µs): writing edits, support search,
+    /// water (displacement + flow + display writes), rigid-body sync and step.
+    pub max_edit_us: u64,
+    pub max_support_us: u64,
+    pub max_water_us: u64,
+    pub max_rigid_us: u64,
 }
 
 /// Max cells explored per support search before treating a part as supported.
@@ -93,6 +101,8 @@ pub struct Sim {
     next_body: u64,
     /// Rapier side of the bodies (transient runtime data).
     pub rigid: crate::physics::Physics,
+    /// Volumetric water (P08), stepped at 30 Hz.
+    pub water: crate::water::Water,
     /// Enable support checks + falling (P07 core).
     pub physics: bool,
     /// Also check support of newly placed cells (unsupported builds fall). Off = sandbox building.
@@ -103,7 +113,9 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(world: World) -> Self {
+        let water = crate::water::Water::from_world(&world);
         Self {
+            water,
             world,
             tick: 0,
             queue: vec![],
@@ -141,16 +153,39 @@ impl Sim {
             self.queue.drain(..split).collect()
         };
         let mut changes = vec![];
+        let (mut edit_us, mut support_us, mut water_us) = (0u64, 0u64, 0u64);
+        let lap = |t: &mut std::time::Instant| {
+            let us = t.elapsed().as_micros() as u64;
+            *t = std::time::Instant::now();
+            us
+        };
+        let mut t = std::time::Instant::now();
         for tc in due {
             match &tc.cmd {
                 Command::Edit { op_id, shape, material } => {
+                    // P08-T03: a solid placement into water needs room for the displaced water
+                    let room = !crate::material::blocks_ray(*material) || self.world.is_applied(*op_id) || self.water.can_fill(&self.world, &shape.cells());
+                    water_us += lap(&mut t);
+                    if !room {
+                        self.counters.commands_rejected += 1;
+                        self.counters.rejected_no_room += 1;
+                        self.log.push(TimedCommand { tick: self.tick, ..tc });
+                        continue;
+                    }
                     let (status, cs) = self.world.apply_edit(*op_id, *shape, *material);
                     match status {
                         EditStatus::Accepted => {
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
                             self.history.insert(*op_id, cs.cells.clone());
+                            edit_us += lap(&mut t);
                             let detach = self.spawn_detached(&cs);
+                            support_us += lap(&mut t);
+                            self.water.on_world_change(&self.world, &cs);
+                            if let Some(d) = &detach {
+                                self.water.on_world_change(&self.world, d);
+                            }
+                            water_us += lap(&mut t);
                             changes.push(cs);
                             changes.extend(detach);
                             if *material == crate::world::AIR {
@@ -170,7 +205,14 @@ impl Sim {
                         let cs = self.world.write_cells(&writes);
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
+                        edit_us += lap(&mut t);
                         let detach = self.spawn_detached(&cs);
+                        support_us += lap(&mut t);
+                        self.water.on_world_change(&self.world, &cs);
+                        if let Some(d) = &detach {
+                            self.water.on_world_change(&self.world, d);
+                        }
+                        water_us += lap(&mut t);
                         changes.push(cs);
                         changes.extend(detach);
                     } else {
@@ -179,7 +221,15 @@ impl Sim {
                 }
             }
             self.log.push(TimedCommand { tick: self.tick, ..tc });
+            lap(&mut t);
         }
+        // water (P08): flow at 30 Hz; edits are re-displayed in the same tick
+        lap(&mut t);
+        let writes = if self.tick.is_multiple_of(2) { self.water.step(&self.world) } else { self.water.render_writes(&self.world) };
+        if !writes.is_empty() {
+            changes.push(self.world.write_cells(&writes));
+        }
+        water_us += lap(&mut t);
         // rigid bodies (P06): collider sync at the accepted revision, then one step
         if !self.bodies.is_empty() || !changes.is_empty() {
             self.rigid.sync(&self.world, &changes, &self.bodies);
@@ -191,6 +241,11 @@ impl Sim {
                 self.bodies.retain(|b| b.pos.y >= crate::physics::KILL_Y_CELLS);
             }
         }
+        let c = &mut self.counters;
+        c.max_rigid_us = c.max_rigid_us.max(lap(&mut t));
+        c.max_edit_us = c.max_edit_us.max(edit_us);
+        c.max_support_us = c.max_support_us.max(support_us);
+        c.max_water_us = c.max_water_us.max(water_us);
         self.tick += 1;
         self.next_seq = 0;
         self.counters.ticks += 1;
@@ -285,6 +340,7 @@ impl Sim {
         for b in &self.bodies {
             h = h.rotate_left(7) ^ b.digest();
         }
+        h ^= self.water.state_hash().rotate_left(13);
         h
     }
 }
@@ -513,8 +569,14 @@ mod tests {
         let p = GenParams { chunks: IVec3::new(3, 6, 3), trees: false, bridge: false, ..Default::default() };
         let mut sim = Sim::new(generate_world(&p));
         let before = sim.world.content_hash();
-        let (g, _) = crate::gen::column(&p, 48, 48);
-        sim.submit(Command::Edit { op_id: 1, shape: EditShape::Sphere { center: IVec3::new(48, g, 48), radius: 7.0 }, material: 0 });
+        // a dry spot well above the water level (water would flow into the hole and
+        // legitimately keep the undo from restoring the exact old content)
+        let (x, z, g) = (10..86)
+            .flat_map(|x| (10..86).map(move |z| (x, z)))
+            .map(|(x, z)| (x, z, crate::gen::column(&p, x, z).0))
+            .find(|&(_, _, g)| g > p.water_level + 20)
+            .expect("dry column");
+        sim.submit(Command::Edit { op_id: 1, shape: EditShape::Sphere { center: IVec3::new(x, g, z), radius: 7.0 }, material: 0 });
         sim.step();
         assert_ne!(sim.world.content_hash(), before);
         sim.submit(Command::Undo { op_id: 2, target: 1 });

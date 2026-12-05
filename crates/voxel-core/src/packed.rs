@@ -107,6 +107,18 @@ impl PackedBrick {
     pub fn bytes(&self) -> usize {
         self.words.len() * 4
     }
+
+    /// Whether material `m` can occur in this brick: exact from the palette,
+    /// conservatively true in raw mode.
+    pub fn may_contain(&self, m: MaterialId) -> bool {
+        let hdr = self.words[HEADER_WORD];
+        if hdr & 0xFF == 16 {
+            return true;
+        }
+        let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
+        let n = (((hdr >> 8) & 0x1FF) as usize).max(1);
+        (0..n).any(|k| ((self.words[base + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as MaterialId == m)
+    }
 }
 
 /// Decode cell `i` from a packed record (identical to the WGSL `cell_mat`).

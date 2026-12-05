@@ -12,6 +12,7 @@ pub mod raycast;
 pub mod rng;
 pub mod sim;
 pub mod support;
+pub mod water;
 pub mod world;
 
 pub use glam;

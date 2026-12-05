@@ -837,8 +837,8 @@ fn shots(dir: &str) {
         app.sim.counters.detached_cells,
         t.elapsed().as_secs_f32() * 1000.0
     );
-    // balance is measured after the player's cuts (which may dig water too)
-    let water_before = app.sim.world.material_counts().get(&voxel_core::material::ids::WATER).copied().unwrap_or(0);
+    // water balance: integer units, total = initial + sources − sinks at every tick
+    let water_before = app.sim.water.total;
     for _ in 0..12 {
         app.sim.step();
     }
@@ -856,9 +856,11 @@ fn shots(dir: &str) {
     let up = app.grid.update(&app.sim.world, &dirty);
     renderer.apply_upload(&device, &queue, &app.grid, &up);
     take(&mut app, &mut renderer, "06_kopru_dereye_dustu", bcam, 0);
-    let water_after = app.sim.world.material_counts().get(&voxel_core::material::ids::WATER).copied().unwrap_or(0);
+    let w = &mut app.sim.water;
+    let water_after = w.total;
+    let balanced = w.total == w.initial + w.sources - w.sinks && w.audit(&app.sim.world) == (w.total, 0);
     println!(
-        "bodies: {} ({} asleep) after {} more ticks; rapier step max {} us, terrain mirror max {} us, {} bricks / {} voxels mirrored; water cells before {} after {} (conserved: {})",
+        "bodies: {} ({} asleep) after {} more ticks; rapier step max {} us, terrain mirror max {} us, {} bricks / {} voxels mirrored; water units before {} after {} (balanced: {}, peak active {} cells, step max {} us)",
         app.sim.bodies.len(),
         app.sim.bodies.iter().filter(|b| b.sleeping).count(),
         n,
@@ -868,7 +870,9 @@ fn shots(dir: &str) {
         app.sim.rigid.stats.terrain_voxels,
         water_before,
         water_after,
-        water_before == water_after
+        balanced,
+        w.stats.active_max,
+        w.stats.step_us_max
     );
     for b in &app.sim.bodies {
         let (lo, hi) = b.world_aabb();

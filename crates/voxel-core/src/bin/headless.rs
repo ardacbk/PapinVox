@@ -2,8 +2,26 @@
 //! Runs the same record three times and prints the integer digest of each run.
 
 use std::time::Instant;
+use voxel_core::gen::stream_center_z;
 use voxel_core::gen::{generate_world, GenParams, GENERATOR_VERSION};
-use voxel_core::sim::{parse_replay, run_headless, sample_commands};
+use voxel_core::glam::IVec3;
+use voxel_core::material::ids::{STONE, WATER};
+use voxel_core::sim::{parse_replay, run_headless, sample_commands, Command, TimedCommand};
+use voxel_core::world::{EditShape, AIR};
+
+/// P08 load scenario: cut a channel out of the stream into a pit, dam it with
+/// a stone block (displacement), then pour extra water in (a source).
+fn river_commands(p: &GenParams) -> Vec<TimedCommand> {
+    let zc = stream_center_z(p, 303.0).round() as i32;
+    let b = |min: IVec3, max: IVec3| EditShape::Box { min, max };
+    let edit = |tick, op_id, shape, material| TimedCommand { tick, seq: 0, cmd: Command::Edit { op_id, shape, material } };
+    vec![
+        edit(0, 1, b(IVec3::new(300, 84, zc + 18), IVec3::new(306, 110, zc + 90)), AIR),
+        edit(30, 2, b(IVec3::new(290, 70, zc + 90), IVec3::new(316, 110, zc + 116)), AIR),
+        edit(200, 3, b(IVec3::new(299, 84, zc + 40), IVec3::new(307, 100, zc + 48)), STONE),
+        edit(400, 4, b(IVec3::new(296, 112, zc + 96), IVec3::new(310, 118, zc + 110)), WATER),
+    ]
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -11,9 +29,10 @@ fn main() {
     let seed: u32 = get("--seed").and_then(|s| s.parse().ok()).unwrap_or(1337);
     let ticks: u64 = get("--ticks").and_then(|s| s.parse().ok()).unwrap_or(600);
     let params = GenParams { seed, ..Default::default() };
-    let cmds = match get("--replay") {
-        Some(path) => parse_replay(&std::fs::read_to_string(&path).expect("read replay")).expect("parse replay"),
-        None => sample_commands(seed as u64, 150, params.chunks * 32, 130),
+    let cmds = match (get("--replay"), get("--scenario").as_deref()) {
+        (Some(path), _) => parse_replay(&std::fs::read_to_string(&path).expect("read replay")).expect("parse replay"),
+        (None, Some("river")) => river_commands(&params),
+        _ => sample_commands(seed as u64, 150, params.chunks * 32, 130),
     };
     println!(
         "machine: {} logical cpus, {} {}",
@@ -65,6 +84,24 @@ fn main() {
             sim.rigid.stats.max_mirror_us,
             sim.rigid.stats.bricks_mirrored,
             sim.rigid.stats.terrain_voxels
+        );
+        println!(
+            "        worst tick by phase: edit {} us, support {} us, water {} us, rigid {} us",
+            c.max_edit_us, c.max_support_us, c.max_water_us, c.max_rigid_us
+        );
+        let w = &sim.water;
+        println!(
+            "        water: init {:.1} ms, {} steps, step max {} us, active max {} cells, units {} = {} + {} sources - {} sinks (displace lost {}), rejected no-room {}",
+            w.stats.init_us as f64 / 1e3,
+            w.stats.steps,
+            w.stats.step_us_max,
+            w.stats.active_max,
+            w.total,
+            w.initial,
+            w.sources,
+            w.sinks,
+            w.stats.displace_lost,
+            sim.counters.rejected_no_room
         );
         digests.push(sim.digest());
     }

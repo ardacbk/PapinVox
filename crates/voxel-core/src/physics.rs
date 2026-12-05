@@ -27,6 +27,16 @@ const MARGIN_CELLS: f32 = 3.0;
 pub const KILL_Y_CELLS: f32 = -200.0;
 
 const NEIGH: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+/// The 3×3×3 brick neighbourhood (including the centre).
+const NEIGH27: [IVec3; 27] = {
+    let mut a = [IVec3::ZERO; 27];
+    let mut i = 0;
+    while i < 27 {
+        a[i] = IVec3::new(i as i32 % 3 - 1, (i as i32 / 3) % 3 - 1, i as i32 / 9 - 1);
+        i += 1;
+    }
+    a
+};
 
 #[derive(Default, Clone, Debug)]
 pub struct PhysicsStats {
@@ -158,10 +168,26 @@ impl Physics {
     pub fn sync(&mut self, world: &World, changes: &[ChangeSet], bodies: &[VoxelBody]) {
         let t = std::time::Instant::now();
         // 1. world edits → collider cells (+ neighbours whose exposure changed)
+        // only cells in or next to a mirrored brick matter; decide that per brick
+        let mut near: BTreeMap<(i32, i32, i32), bool> = BTreeMap::new();
+        if !self.bricks.is_empty() {
+            for cs in changes {
+                for &(p, _, _) in &cs.cells {
+                    near.entry(key(p.div_euclid(IVec3::splat(BRICK)))).or_insert(false);
+                }
+            }
+            for (&(x, y, z), v) in near.iter_mut() {
+                let gb = IVec3::new(x, y, z);
+                *v = NEIGH27.iter().any(|&d| self.bricks.contains(&key(gb + d)));
+            }
+        }
         let mut touched: BTreeSet<(i32, i32, i32)> = BTreeSet::new();
         let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
         for cs in changes {
             for &(p, _, _) in &cs.cells {
+                if !near.get(&key(p.div_euclid(IVec3::splat(BRICK)))).copied().unwrap_or(false) {
+                    continue;
+                }
                 touched.insert(key(p));
                 for n in NEIGH {
                     touched.insert(key(p + n));
