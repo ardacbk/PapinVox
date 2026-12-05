@@ -22,6 +22,9 @@ struct Params {
 @group(0) @binding(2) var<storage, read> pool: array<u32>;
 @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
+// distance to the first opaque thing along each ray (cells; water surface
+// counts when seen from above, -1 = covered by the HUD); particles test it
+@group(0) @binding(8) var depth_out: texture_storage_2d<r32float, write>;
 
 // Moving voxel bodies (P06): world→local rotation rows (= columns of R), origin
 // (grid-local cells), brick dims + index base into `bindex`.
@@ -461,15 +464,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var col = vec3<f32>(0.0);
+    var scene_t = select(INF, h.t, h.hit);
+    if (h.water_t > 1e-3 && dir.y < 0.0 && h.water_t < scene_t) { scene_t = h.water_t; }
     if (mode == 1) {
         // ray step heatmap; magenta = step limit
         col = heat(f32(h.steps) / 256.0);
         if (h.limit) { col = vec3<f32>(1.0, 0.0, 1.0); }
         textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(col, 1.0));
+        textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(-1.0));
         return;
     }
     if (h.limit) {
         textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(1.0, 0.0, 1.0, 1.0));
+        textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(-1.0));
         return;
     }
 
@@ -608,6 +615,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let px = vec2<i32>(gid.xy);
         if (px.y >= y0 - 3 && px.y < y0 + sz + 3 && px.x >= x0 - 3 && px.x < x0 + total + 3) {
             col = col * 0.35;
+            scene_t = -1.0;
             let k = (px.x - x0) / (sz + gap);
             let lx = (px.x - x0) - k * (sz + gap);
             let ly = px.y - y0;
@@ -630,9 +638,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let arm = max(i32(res.y / 90u), 4);
     if ((dpx.x <= arm && dpx.y == 0) || (dpx.y <= arm && dpx.x == 0)) {
         col = select(vec3<f32>(6.0), vec3<f32>(0.0), dot(col, vec3<f32>(0.33)) > 0.8);
+        scene_t = -1.0;
     }
 
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(col, 1.0));
+    textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(scene_t));
 }
 
 // ---------------------------------------------------------------------------

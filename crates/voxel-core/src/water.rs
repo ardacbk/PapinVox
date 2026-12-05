@@ -147,7 +147,7 @@ pub struct Water {
 
 /// Water speed per unit of [`Water::flow`]: one unit through a 20 cm face in
 /// one 30 Hz step is (1/512 · 0.008 m³) / 0.04 m² · 30 /s.
-const FLOW_MS_PER_UNIT: f32 = 0.2 * 30.0 / FULL as f32;
+pub(crate) const FLOW_MS_PER_UNIT: f32 = 0.2 * 30.0 / FULL as f32;
 
 impl Default for Water {
     fn default() -> Self {
@@ -479,7 +479,7 @@ impl Water {
 
     /// Water surface height inside cell `w`, in cell heights (0 = dry, 1 = full).
     /// The lower layer fills first, as in [`Self::level`].
-    fn fill_height(&mut self, world: &World, w: IVec3) -> f32 {
+    pub(crate) fn fill_height(&mut self, world: &World, w: IVec3) -> f32 {
         let v = self.vol(w);
         if v == 0 {
             return 0.0;

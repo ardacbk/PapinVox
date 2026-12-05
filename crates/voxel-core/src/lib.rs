@@ -14,6 +14,7 @@ pub mod rng;
 pub mod save;
 pub mod scenario;
 pub mod sim;
+pub mod spray;
 pub mod support;
 pub mod water;
 pub mod world;

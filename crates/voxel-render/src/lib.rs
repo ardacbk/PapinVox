@@ -12,7 +12,12 @@ pub mod probe;
 
 pub const TRACE_WGSL: &str = include_str!("trace.wgsl");
 pub const BLIT_WGSL: &str = include_str!("blit.wgsl");
+pub const PARTICLES_WGSL: &str = include_str!("particles.wgsl");
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const ZBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Most particles drawn per frame.
+pub const MAX_PARTICLES: usize = 32_768;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Default)]
@@ -143,6 +148,15 @@ pub struct Renderer {
     pool_capacity_words: usize,
     palette_buf: wgpu::Buffer,
     hdr_view: wgpu::TextureView,
+    /// Traced distance per pixel (R32Float), read by the particle pass.
+    scene_depth_view: wgpu::TextureView,
+    /// Depth buffer for the particle cubes among themselves.
+    zbuf_view: wgpu::TextureView,
+    particle_pipeline: wgpu::RenderPipeline,
+    particle_bgl: wgpu::BindGroupLayout,
+    particle_bg: wgpu::BindGroup,
+    particle_buf: wgpu::Buffer,
+    particle_count: u32,
     trace_bg: wgpu::BindGroup,
     blit_bg: wgpu::BindGroup,
     pub internal_size: (u32, u32),
@@ -161,10 +175,36 @@ fn make_hdr(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn make_target(device: &wgpu::Device, (w, h): (u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("frame target"),
+            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn make_scene_depth(device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
+    make_target(device, size, SCENE_DEPTH_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
+}
+
+fn make_zbuf(device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
+    make_target(device, size, ZBUF_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT)
 }
 
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -227,6 +267,16 @@ impl Renderer {
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format: HDR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: SCENE_DEPTH_FORMAT,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -296,6 +346,72 @@ impl Renderer {
             ..Default::default()
         });
 
+        let particle_mod =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles"), source: wgpu::ShaderSource::Wgsl(PARTICLES_WGSL.into()) });
+        let particle_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("particle bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let particle_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("particle pl"),
+            bind_group_layouts: &[&particle_bgl],
+            push_constant_ranges: &[],
+        });
+        let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("particles"),
+            layout: Some(&particle_pl),
+            vertex: wgpu::VertexState {
+                module: &particle_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &particle_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: ZBUF_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Greater,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let particle_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particles"),
+            size: (MAX_PARTICLES * 16) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
             size: std::mem::size_of::<Params>() as u64,
@@ -330,8 +446,22 @@ impl Renderer {
         let render_scale = 1.0;
         let internal_size = ((size.0 as f32 * render_scale) as u32, (size.1 as f32 * render_scale) as u32);
         let hdr_view = make_hdr(device, internal_size.0, internal_size.1);
-        let (trace_bg, blit_bg) =
-            Self::bind_groups(device, &trace_bgl, &blit_bgl, &params_buf, &index_buf, &pool_buf, &palette_buf, &body_buf, &hdr_view, &sampler);
+        let scene_depth_view = make_scene_depth(device, internal_size);
+        let zbuf_view = make_zbuf(device, internal_size);
+        let (trace_bg, blit_bg) = Self::bind_groups(
+            device,
+            &trace_bgl,
+            &blit_bgl,
+            &params_buf,
+            &index_buf,
+            &pool_buf,
+            &palette_buf,
+            &body_buf,
+            &hdr_view,
+            &scene_depth_view,
+            &sampler,
+        );
+        let particle_bg = Self::particle_group(device, &particle_bgl, &params_buf, &scene_depth_view);
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             trace_pipeline,
@@ -349,6 +479,13 @@ impl Renderer {
             pool_capacity_words,
             palette_buf,
             hdr_view,
+            scene_depth_view,
+            zbuf_view,
+            particle_pipeline,
+            particle_bgl,
+            particle_bg,
+            particle_buf,
+            particle_count: 0,
             trace_bg,
             blit_bg,
             internal_size,
@@ -370,6 +507,7 @@ impl Renderer {
         palette: &wgpu::Buffer,
         bodies: &wgpu::Buffer,
         hdr: &wgpu::TextureView,
+        scene_depth: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -382,6 +520,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 3, resource: palette.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
                 wgpu::BindGroupEntry { binding: 7, resource: bodies.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(scene_depth) },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -395,6 +534,17 @@ impl Renderer {
         (trace, blit)
     }
 
+    fn particle_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, params: &wgpu::Buffer, scene_depth: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+            ],
+        })
+    }
+
     fn rebind(&mut self, device: &wgpu::Device) {
         let (t, b) = Self::bind_groups(
             device,
@@ -406,15 +556,19 @@ impl Renderer {
             &self.palette_buf,
             &self.body_buf,
             &self.hdr_view,
+            &self.scene_depth_view,
             &self.sampler,
         );
         self.trace_bg = t;
         self.blit_bg = b;
+        self.particle_bg = Self::particle_group(device, &self.particle_bgl, &self.params_buf, &self.scene_depth_view);
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         self.internal_size = (((size.0 as f32) * self.render_scale).max(1.0) as u32, ((size.1 as f32) * self.render_scale).max(1.0) as u32);
         self.hdr_view = make_hdr(device, self.internal_size.0, self.internal_size.1);
+        self.scene_depth_view = make_scene_depth(device, self.internal_size);
+        self.zbuf_view = make_zbuf(device, self.internal_size);
         self.rebind(device);
     }
 
@@ -488,6 +642,19 @@ impl Renderer {
         self.body_count = n as u32;
     }
 
+    /// This frame's spray and foam cubes: centre in global cell units and
+    /// `size * 8 + kind * 4 + shade` (see `voxel_core::spray`). Extra
+    /// particles beyond [`MAX_PARTICLES`] are dropped.
+    pub fn set_particles(&mut self, queue: &wgpu::Queue, parts: &[[f32; 4]]) {
+        let n = parts.len().min(MAX_PARTICLES);
+        let o = self.grid_origin_cells.as_vec3();
+        let local: Vec<[f32; 4]> = parts[..n].iter().map(|p| [p[0] - o.x, p[1] - o.y, p[2] - o.z, p[3]]).collect();
+        if n > 0 {
+            queue.write_buffer(&self.particle_buf, 0, bytemuck::cast_slice(&local));
+        }
+        self.particle_count = n as u32;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(&self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
         let (f, r, u) = cam.basis();
@@ -531,6 +698,27 @@ impl Renderer {
             cp.set_bind_group(0, &self.trace_bg, &[]);
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
         }
+        if self.particle_count > 0 && s.debug_mode == 0 {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("particles"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.hdr_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.zbuf_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.particle_pipeline);
+            rp.set_bind_group(0, &self.particle_bg, &[]);
+            rp.set_vertex_buffer(0, self.particle_buf.slice(..));
+            rp.draw(0..36, 0..self.particle_count);
+        }
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blit"),
@@ -556,7 +744,7 @@ mod tests {
     /// The WGSL must parse and validate (no GPU needed).
     #[test]
     fn shaders_validate() {
-        for (name, src) in [("trace", super::TRACE_WGSL), ("blit", super::BLIT_WGSL)] {
+        for (name, src) in [("trace", super::TRACE_WGSL), ("blit", super::BLIT_WGSL), ("particles", super::PARTICLES_WGSL)] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module)
