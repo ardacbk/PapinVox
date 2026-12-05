@@ -103,6 +103,8 @@ pub struct Sim {
     pub rigid: crate::physics::Physics,
     /// Volumetric water (P08), stepped at 30 Hz.
     pub water: crate::water::Water,
+    /// Buoyancy and drag per body at the last tick (same order as `bodies`).
+    pub water_forces: Vec<crate::physics::WaterForce>,
     /// Enable support checks + falling (P07 core).
     pub physics: bool,
     /// Also check support of newly placed cells (unsupported builds fall). Off = sandbox building.
@@ -125,6 +127,7 @@ impl Sim {
             bodies: vec![],
             next_body: 1,
             rigid: crate::physics::Physics::new(),
+            water_forces: vec![],
             physics: true,
             support_on_place: false,
             history: Default::default(),
@@ -234,6 +237,7 @@ impl Sim {
         if !self.bodies.is_empty() || !changes.is_empty() {
             self.rigid.sync(&self.world, &changes, &self.bodies);
             if !self.bodies.is_empty() {
+                self.water_forces = self.rigid.apply_water(&self.world, &mut self.water, &self.bodies);
                 self.rigid.step();
                 self.rigid.read_back(&mut self.bodies);
                 let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();

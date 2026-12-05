@@ -64,6 +64,29 @@ pub struct PhysicsStats {
 struct Handle {
     rb: RigidBodyHandle,
     revision: u64,
+    /// Water samples: centres of the body's 10 cm cells, local cell units.
+    samples: Vec<Vec3>,
+    /// Submerged volume at the last water query, m³.
+    submerged: f32,
+}
+
+/// Water density for buoyancy, kg/m³ (P09).
+pub const WATER_DENSITY: f32 = 1000.0;
+/// Linear water drag: force per (m/s of relative speed) per kg of displaced
+/// water. 1.5 /s damps a floating plank in well under a second.
+pub const WATER_DRAG: f32 = 1.5;
+
+/// Buoyancy and drag acting on one body at the last query (debug / tests).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WaterForce {
+    pub force: Vec3,
+    pub torque: Vec3,
+    /// Submerged volume, m³.
+    pub submerged: f32,
+    /// Submerged volume / body volume.
+    pub fraction: f32,
+    /// Centre of buoyancy, world metres (zero when dry).
+    pub centre: Vec3,
 }
 
 pub struct Physics {
@@ -344,7 +367,7 @@ impl Physics {
                         self.stats.body_rebuilds += 1;
                     }
                     let rb = self.insert_body(b);
-                    self.handles.insert(b.id, Handle { rb, revision: b.revision });
+                    self.handles.insert(b.id, Handle { rb, revision: b.revision, samples: vec![], submerged: 0.0 });
                 }
             }
         }
@@ -379,6 +402,72 @@ impl Physics {
         let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));
         h
+    }
+
+    /// P09: buoyancy and drag from the water volume, set as the bodies' user
+    /// force and torque for the next step. One-way: the water never sees the
+    /// bodies. Each 10 cm cell of a body is one sample carrying an equal share
+    /// of the body's volume, so the total does not depend on the sample count.
+    pub fn apply_water(&mut self, world: &World, water: &mut crate::water::Water, bodies: &[VoxelBody]) -> Vec<WaterForce> {
+        let g = -self.pw.gravity.y;
+        let r = crate::res();
+        let cm = cell_m();
+        let mut out = Vec::with_capacity(bodies.len());
+        for b in bodies {
+            let Some(h) = self.handles.get_mut(&b.id) else {
+                out.push(WaterForce::default());
+                continue;
+            };
+            if h.samples.is_empty() {
+                h.samples = body_pcells(b.solid_cells().map(|(c, _)| c), r).into_iter().map(|q| (q.as_vec3() + Vec3::splat(0.5)) * r as f32).collect();
+            }
+            let Some(col) = self.pw.bodies.get(h.rb).and_then(|rb| rb.colliders().first().copied()) else {
+                out.push(WaterForce::default());
+                continue;
+            };
+            let touching = self.pw.narrow_phase.contact_pairs_with(col).any(|c| c.has_any_active_contact());
+            let rb = &mut self.pw.bodies[h.rb];
+            let pose = *rb.position();
+            // from the pose, not rb.center_of_mass(): that is only refreshed by a step
+            let com = pose.rotation * (b.mass.com * cm) + pose.translation;
+            let (v, w) = (rb.linvel(), rb.angvel());
+            let vol = b.solid as f32 * cm * cm * cm;
+            let share = vol / h.samples.len().max(1) as f32;
+            let mut wf = WaterForce::default();
+            let mut moment = Vec3::ZERO;
+            for &s in &h.samples {
+                let p = pose.rotation * (s * cm) + pose.translation;
+                let (fill, vw) = water.sample(world, p / cm);
+                if fill == 0.0 {
+                    continue;
+                }
+                let dv = fill * share;
+                let arm = p - com;
+                let vp = v + w.cross(arm);
+                let f = Vec3::Y * (WATER_DENSITY * g * dv) - (vp - vw) * (WATER_DRAG * WATER_DENSITY * dv);
+                wf.force += f;
+                wf.torque += arm.cross(f);
+                wf.submerged += dv;
+                moment += p * dv;
+            }
+            if wf.submerged > 0.0 {
+                wf.centre = moment / wf.submerged;
+                wf.fraction = wf.submerged / vol;
+            }
+            // A sleeping body wakes when the water around it changed, or when it
+            // was put to sleep mid-bob: in water, touching nothing, forces out of
+            // balance. (A stone resting on a river bed is touching and may sleep.)
+            let weight = b.mass.mass_kg * g;
+            let unbalanced = wf.submerged > 0.0 && !touching && (wf.force.y - weight).abs() > 0.02 * weight;
+            let wake = (wf.submerged - h.submerged).abs() > 0.02 * vol || (unbalanced && rb.is_sleeping());
+            h.submerged = wf.submerged;
+            rb.reset_forces(false);
+            rb.reset_torques(false);
+            rb.add_force(wf.force, wake);
+            rb.add_torque(wf.torque, wake);
+            out.push(wf);
+        }
+        out
     }
 
     pub fn step(&mut self) {
@@ -634,5 +723,137 @@ mod tests {
         let p: Vec3 = sim.bodies.iter().map(|q| q.linvel * q.mass.mass_kg).sum();
         let err = (p - p_ref).length() / p_ref.length();
         assert!(err <= 0.01, "momentum {p} vs {p_ref} ({:.3} %)", err * 100.0);
+    }
+
+    /// Stone block of `n` chunks with air rooms (cells); water is added by the caller.
+    fn rock(n: IVec3, rooms: &[(IVec3, IVec3)]) -> World {
+        let mut w = World::new();
+        for z in 0..n.z {
+            for y in 0..n.y {
+                for x in 0..n.x {
+                    w.ensure_chunk(IVec3::new(x, y, z));
+                }
+            }
+        }
+        w.apply_edit(1 << 40, EditShape::Box { min: IVec3::ZERO, max: n * 32 }, STONE);
+        for (i, &(min, max)) in rooms.iter().enumerate() {
+            w.apply_edit((1 << 40) + 1 + i as u64, EditShape::Box { min, max }, AIR);
+        }
+        w
+    }
+
+    /// A plank board (dims in cells) at `pos`.
+    fn board(id: u64, d: IVec3, pos: Vec3) -> VoxelBody {
+        let cells: Vec<(IVec3, MaterialId)> = (0..d.x * d.y * d.z).map(|i| (IVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y)), PLANKS)).collect();
+        VoxelBody::from_local(id, d, &cells, pos, Quat::IDENTITY)
+    }
+
+    /// P09-T01: a 600 kg/m³ board in a deep still pool settles with ~60 % of
+    /// its volume under water (±10 points), both by the force balance and by
+    /// where its bottom ends up relative to the surface.
+    #[test]
+    fn archimedes_board_floats_at_sixty_percent() {
+        let room = (IVec3::new(16, 8, 16), IVec3::new(80, 60, 80));
+        let mut w = rock(IVec3::new(3, 2, 3), &[room]);
+        let surface = 40;
+        w.apply_edit(1 << 41, EditShape::Box { min: room.0, max: IVec3::new(80, surface, 80) }, WATER);
+        let mut sim = Sim::new(w);
+        let d = IVec3::new(8, 3, 8);
+        sim.spawn_body(board(0, d, Vec3::new(44.0, 43.0, 44.0)));
+        let (mut ticks, mut asleep_since) = (0, None);
+        for _ in 0..3600 {
+            sim.step();
+            ticks += 1;
+            match (sim.bodies[0].sleeping, asleep_since) {
+                (true, None) => asleep_since = Some(ticks),
+                (false, _) => asleep_since = None,
+                _ => {}
+            }
+            // asleep for a full second: settled for good
+            if asleep_since.is_some_and(|t| ticks - t >= 60) {
+                break;
+            }
+        }
+        let b = &sim.bodies[0];
+        let f = sim.water_forces[0];
+        let (lo, _) = b.world_aabb();
+        let geometric = (surface as f32 - lo.y) / d.y as f32;
+        eprintln!(
+            "P09-T01: after {ticks} ticks sleeping {} | force-balance fraction {:.3} | geometric {:.3} | tilt {:.1} deg",
+            b.sleeping,
+            f.fraction,
+            geometric,
+            (b.rot * Vec3::Y).angle_between(Vec3::Y).to_degrees()
+        );
+        assert!((f.fraction - 0.6).abs() <= 0.10, "submerged fraction {}", f.fraction);
+        assert!((geometric - 0.6).abs() <= 0.10, "geometric fraction {geometric}");
+        assert!(b.linvel.length() < 0.05, "settled, speed {}", b.linvel.length());
+    }
+
+    /// Channel 8 m long with a 0.6 m deep still layer; optionally a column of
+    /// water is poured in at the left end (a surge travelling in +x).
+    fn channel(surge: bool, with_body: bool) -> Sim {
+        let room = (IVec3::new(4, 8, 40), IVec3::new(92, 48, 56));
+        let mut w = rock(IVec3::new(3, 2, 3), &[room]);
+        w.apply_edit(1 << 41, EditShape::Box { min: room.0, max: IVec3::new(92, 14, 56) }, WATER);
+        let mut sim = Sim::new(w);
+        if with_body {
+            sim.spawn_body(board(0, IVec3::new(6, 2, 6), Vec3::new(36.0, 13.0, 45.0)));
+        }
+        if surge {
+            sim.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(4, 14, 40), max: IVec3::new(20, 40, 56) }, material: WATER });
+        }
+        sim
+    }
+
+    /// P09-T02: in still water the horizontal force stays ~0; with a current the
+    /// first noticeable horizontal force points along the flow (+x).
+    #[test]
+    fn current_pushes_along_the_flow() {
+        let weight = 6.0 * 2.0 * 6.0 * 0.001 * 600.0 * 9.81;
+        let mut still = channel(false, true);
+        let mut max_h: f32 = 0.0;
+        for _ in 0..300 {
+            still.step();
+            let f = still.water_forces[0].force;
+            max_h = max_h.max(f.x.hypot(f.z));
+        }
+        eprintln!("P09-T02 still: max horizontal force {max_h:.4} N (weight {weight:.1} N)");
+        assert!(max_h < 1e-3 * weight, "still water pushes sideways: {max_h} N");
+
+        let mut flow = channel(true, true);
+        let mut first = None;
+        for t in 0..600 {
+            flow.step();
+            let f = flow.water_forces[0].force;
+            if f.x.hypot(f.z) > 0.01 * weight {
+                first = Some((t, f));
+                break;
+            }
+        }
+        let (t, f) = first.expect("the surge should reach the board");
+        eprintln!("P09-T02 flow: first horizontal force at tick {t}: {f:?}");
+        assert!(f.x > 0.0 && f.z.abs() < f.x, "force should point along +x: {f:?}");
+    }
+
+    /// P09-T04: one-way coupling. The water evolves exactly the same with and
+    /// without the board, and the board drifts with the current.
+    #[test]
+    fn water_ignores_board_and_board_drifts() {
+        let mut a = channel(true, true);
+        let mut b = channel(true, false);
+        let x0 = a.bodies[0].world_aabb().0.x;
+        for t in 0..900 {
+            a.step();
+            b.step();
+            if t % 30 == 0 {
+                assert_eq!(a.water.state_hash(), b.water.state_hash(), "tick {t}");
+            }
+        }
+        assert_eq!(a.water.state_hash(), b.water.state_hash());
+        assert_eq!(a.water.total, b.water.total);
+        let dx = (a.bodies[0].world_aabb().0.x - x0) * cell_m();
+        eprintln!("P09-T04: board drifted {dx:.2} m in +x");
+        assert!(dx > 0.3, "board should drift with the current, moved {dx} m");
     }
 }

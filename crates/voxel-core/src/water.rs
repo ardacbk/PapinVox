@@ -22,7 +22,7 @@
 
 use crate::material::{blocks_ray, ids::WATER};
 use crate::world::{Brick, ChangeSet, MaterialId, World, AIR, BRICK, CHUNK};
-use glam::IVec3;
+use glam::{IVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Volume of one open 10 cm sub-cell.
@@ -114,7 +114,14 @@ pub struct Water {
     pub sources: i64,
     pub sinks: i64,
     pub stats: WaterStats,
+    /// Net flux of the last step per water cell (units, half of every face
+    /// transfer to each side). Derived data for body drag (P09), not state.
+    flow: crate::fasthash::FastMap<IVec3, IVec3>,
 }
+
+/// Water speed per unit of [`Water::flow`]: one unit through a 20 cm face in
+/// one 30 Hz step is (1/512 · 0.008 m³) / 0.04 m² · 30 /s.
+const FLOW_MS_PER_UNIT: f32 = 0.2 * 30.0 / FULL as f32;
 
 impl Default for Water {
     fn default() -> Self {
@@ -186,6 +193,7 @@ impl Water {
             initial: 0,
             sources: 0,
             sinks: 0,
+            flow: Default::default(),
             stats: WaterStats::default(),
         }
     }
@@ -346,6 +354,39 @@ impl Water {
     }
 
     /// Absolute surface level (LEVEL units per water cell) of the water in `w`.
+    /// Water surface height inside cell `w`, in cell heights (0 = dry, 1 = full).
+    /// The lower layer fills first, as in [`Self::level`].
+    fn fill_height(&mut self, world: &World, w: IVec3) -> f32 {
+        let v = self.vol(w);
+        if v == 0 {
+            return 0.0;
+        }
+        (self.level(world, w, v) - w.y * LEVEL) as f32 / LEVEL as f32
+    }
+
+    /// P09 query at a point (solid-cell coordinates): the submerged fraction of
+    /// a 10 cm sample centred on it (0..1, linear over the sample's height, so
+    /// layers of samples 10 cm apart give a volume exactly linear in depth) and the local water velocity in m/s from the last
+    /// step's fluxes.
+    pub fn sample(&mut self, world: &World, p: Vec3) -> (f32, Vec3) {
+        let cell = 2.0 * crate::res() as f32;
+        let q = p / cell; // water-cell units
+        let w = q.floor().as_ivec3();
+        let h = q.y - w.y as f32;
+        let mut hw = self.fill_height(world, w);
+        if hw >= 1.0 {
+            hw += self.fill_height(world, w + IVec3::Y);
+        } else if hw <= 0.0 {
+            hw = self.fill_height(world, w - IVec3::Y) - 1.0;
+        }
+        let fill = ((hw - h) / 0.5 + 0.5).clamp(0.0, 1.0);
+        if fill == 0.0 {
+            return (0.0, Vec3::ZERO);
+        }
+        let f = self.flow.get(&w).copied().unwrap_or(IVec3::ZERO);
+        (fill, f.as_vec3() * (0.5 * FLOW_MS_PER_UNIT))
+    }
+
     fn level(&mut self, world: &World, w: IVec3, v: u16) -> i32 {
         let g = self.geo(world, w);
         let (lo, hi) = (g.lo as i32 * UNIT as i32, g.hi as i32 * UNIT as i32);
@@ -569,6 +610,7 @@ impl Water {
         self.stats.active_max = self.stats.active_max.max(act.len());
         let mut changed: BTreeSet<(i32, i32, i32)> = BTreeSet::new();
         let mut moved = 0u64;
+        self.flow.clear();
         // pass 1: fall
         let mut flux: Vec<(IVec3, IVec3, u16)> = vec![];
         for &w in &act {
@@ -631,6 +673,9 @@ impl Water {
             *delta.entry(key(a)).or_insert(0) -= f as i32;
             *delta.entry(key(b)).or_insert(0) += f as i32;
             moved += f as u64;
+            let d = (b - a) * f as i32;
+            *self.flow.entry(a).or_default() += d;
+            *self.flow.entry(b).or_default() += d;
         }
         for (k, d) in delta {
             if d != 0 {
