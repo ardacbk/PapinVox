@@ -14,7 +14,7 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 - **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. Flow keeps its momentum from step to step, and deep water pushes through its whole depth, so pools drain and level out quickly. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water. Falling and fast water throws off spray and foam: small voxel cubes that fly, land and drift on the surface. Splashes and falling drops send rings across the surface. All of this is only drawn, never fed back into the simulation, so still water costs nothing.
 - **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A headless runner replays a session and checks that the state digests match bit for bit.
 - **Save and load.** A save is a checkpoint of one finished tick: the terrain chunks that changed since generation, the water volumes and the moving bodies, in one file that is replaced atomically. The base terrain is regenerated from the seed, so a save stays small (under 1 MiB for the demo scene at 2.5 cm). The command log is saved next to it as a replay.
-- **Walk mode.** A first-person player with gravity, jumping and automatic step-up.
+- **Walk mode.** A first-person player with gravity, jumping and automatic step-up. It collides with falling pieces, can stand and ride on them, and swims in deep water (jump to swim up).
 
 ## Screenshots
 
@@ -51,7 +51,7 @@ The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coar
 | Input | Action |
 | --- | --- |
 | WASD, Space, C | Fly camera (hold Shift to move faster) |
-| F | Toggle walk mode (gravity, jump, auto step-up) |
+| F | Toggle walk mode (gravity, jump, auto step-up, swimming) |
 | Left / right mouse | Dig / place (hold to repeat) |
 | 1–9, mouse wheel | Material: stone, dirt, grass, sand, planks, log, brick, glowstone, water |
 | `[` `]` | Brush radius (0 = single cell) |

@@ -571,6 +571,28 @@ impl Physics {
         col.shape().cast_ray(rb.position(), &ray, max_t * cell_m(), true).map(|t| t / cell_m())
     }
 
+    /// First body (by id) whose collider overlaps the box [`min`, `max`]
+    /// (world cells), e.g. the walking player.
+    pub fn body_in_box(&self, min: Vec3, max: Vec3) -> Option<u64> {
+        let cm = cell_m();
+        let (lo, hi) = (min * cm, max * cm);
+        let shape = rapier3d::parry::shape::Cuboid::new((hi - lo) * 0.5);
+        let pose = Pose::from_translation((lo + hi) * 0.5);
+        let aabb = rapier3d::parry::bounding_volume::Aabb::new(lo, hi);
+        for (&id, h) in &self.handles {
+            let Some(rb) = self.pw.bodies.get(h.rb) else { continue };
+            let Some(col) = rb.colliders().first().map(|&c| &self.pw.colliders[c]) else { continue };
+            if !col.compute_aabb().intersects(&aabb) {
+                continue;
+            }
+            let hit = rapier3d::parry::query::intersection_test(&pose, &shape, col.position(), col.shape()).is_ok_and(|r| r.intersecting);
+            if hit {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// Is this cell's brick mirrored into the terrain collider?
     pub fn mirrors(&self, p: IVec3) -> bool {
         self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK * crate::res()))))
@@ -802,6 +824,37 @@ mod tests {
             w.apply_edit((1 << 40) + 1 + i as u64, EditShape::Box { min, max }, AIR);
         }
         w
+    }
+
+    /// The walking player is stopped by a body lying on the floor and can
+    /// stand on top of it.
+    #[test]
+    fn player_blocked_by_and_stands_on_body() {
+        let mut sim = Sim::new(world());
+        sim.spawn_body(board(0, IVec3::new(20, 10, 20), Vec3::new(40.0, 4.5, 20.0)));
+        for _ in 0..90 {
+            sim.step();
+        }
+        let (lo, hi) = sim.bodies[0].world_aabb();
+        assert!((lo.y - 4.0).abs() < 0.3, "board rests on the floor, bottom at {}", lo.y);
+        let dt = 1.0 / 60.0;
+        // walk into its side
+        let mut pl = crate::player::Player::new(Vec3::new(20.0, 4.0, 30.0));
+        for _ in 0..120 {
+            sim.player_step(&mut pl, Vec3::new(40.0, 0.0, 0.0), false, dt);
+            sim.step();
+        }
+        let reach = pl.pos.x + crate::player::HALF_W;
+        println!("player stopped with its front at x {reach:.2}, board side at {:.2}", lo.x);
+        assert!(reach <= lo.x + 0.3 && reach > lo.x - 1.5, "front {reach}, board {}", lo.x);
+        // drop onto its top
+        let mut pl = crate::player::Player::new(Vec3::new(50.0, 30.0, 30.0));
+        for _ in 0..120 {
+            sim.player_step(&mut pl, Vec3::ZERO, false, dt);
+            sim.step();
+        }
+        println!("player feet at y {:.2}, board top at {:.2}", pl.pos.y, hi.y);
+        assert!(pl.on_ground && (pl.pos.y - hi.y).abs() < 0.5, "feet {} top {}", pl.pos.y, hi.y);
     }
 
     /// A plank board (dims in cells) at `pos`.

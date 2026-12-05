@@ -4,7 +4,7 @@
 //! (tick, seq) and can come from a file (replay) or live input.
 
 use crate::world::{EditShape, EditStatus, MaterialId, World};
-use glam::IVec3;
+use glam::{IVec3, Vec3};
 use std::fmt::Write as _;
 
 pub const TICK_HZ: u32 = 60;
@@ -323,6 +323,25 @@ impl Sim {
         }
         out.sort_by_key(|b| b.id);
         self.bodies = out;
+    }
+
+    /// Move the walking player one frame: the grid and the moving bodies
+    /// both block it, and a body it stands on carries it along (its velocity
+    /// at the player's feet, rotation included). The player does not push
+    /// bodies.
+    pub fn player_step(&self, pl: &mut crate::player::Player, wish: Vec3, jump: bool, dt: f32) {
+        let extra = |a: Vec3, b: Vec3| self.rigid.body_in_box(a, b).is_some();
+        let (fa, fb) = pl.feet_box();
+        if let Some(b) = self.rigid.body_in_box(fa, fb).and_then(|id| self.bodies.iter().find(|b| b.id == id)) {
+            let cm = crate::body::cell_m();
+            let r = (pl.pos - b.com_world()) * cm;
+            let v = (b.linvel + b.angvel.cross(r)) / cm; // cells/s
+            let np = pl.pos + v * dt;
+            if !pl.collides_at(&self.world, np) {
+                pl.pos = np;
+            }
+        }
+        pl.step_with(&self.world, &extra, wish, jump, dt);
     }
 
     /// Add a body (tests, scripted scenes); returns its new id.

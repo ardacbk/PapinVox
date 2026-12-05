@@ -274,7 +274,7 @@ impl App {
         if let Some(pl) = &mut self.player {
             let mut h = Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
             h *= if k(KeyCode::ShiftLeft) { 6.5 } else { 4.0 } / voxel_core::voxel_size_m(); // m/s → cells/s
-            pl.step(&self.sim.world, h, k(KeyCode::Space), dt);
+            self.sim.player_step(pl, h, k(KeyCode::Space), dt);
             self.cam.pos = pl.eye();
             return;
         }

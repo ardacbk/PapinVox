@@ -12,6 +12,9 @@ pub const EYE: f32 = 15.5;
 pub const STEP_UP: i32 = 5; // auto-climb 0.5 m (10 cm terrain steps)
 pub const GRAVITY: f32 = 98.1; // cells/s²
 pub const JUMP_V: f32 = 42.0; // ≈ 0.9 m jump
+/// Swimming: rise speed with jump held, sink speed without (cells/s at 10 cm).
+pub const SWIM_UP: f32 = 20.0;
+pub const SINK: f32 = 8.0;
 const SUB: f32 = 0.25;
 
 #[derive(Clone, Debug)]
@@ -20,6 +23,8 @@ pub struct Player {
     pub pos: Vec3,
     pub vel: Vec3,
     pub on_ground: bool,
+    /// Chest in water: slow movement, slow sinking, jump swims up.
+    pub swimming: bool,
 }
 
 pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
@@ -45,7 +50,7 @@ pub fn eye_height() -> f32 {
 
 impl Player {
     pub fn new(pos: Vec3) -> Self {
-        Self { pos, vel: Vec3::ZERO, on_ground: false }
+        Self { pos, vel: Vec3::ZERO, on_ground: false, swimming: false }
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -62,15 +67,53 @@ impl Player {
         box_collides(world, a, b)
     }
 
+    /// Player box at feet position `p` overlaps the grid or an extra obstacle?
+    fn blocked(world: &World, extra: &dyn Fn(Vec3, Vec3) -> bool, p: Vec3) -> bool {
+        let (a, b) = Self::bounds(p);
+        box_collides(world, a, b) || extra(a, b)
+    }
+
+    /// The box under the feet (a tenth of a cell thick), to find what the
+    /// player stands on.
+    pub fn feet_box(&self) -> (Vec3, Vec3) {
+        let (a, b) = Self::bounds(self.pos);
+        (Vec3::new(a.x, a.y - 0.1 * crate::res() as f32, a.z), Vec3::new(b.x, a.y, b.z))
+    }
+
     /// `wish`: desired horizontal velocity (cells/s).
     pub fn step(&mut self, world: &World, wish: Vec3, jump: bool, dt: f32) {
+        self.step_with(world, &|_, _| false, wish, jump, dt);
+    }
+
+    /// [`Self::step`] with extra obstacles: `extra(min, max)` says whether a
+    /// box (world cells) overlaps one (moving bodies).
+    pub fn step_with(&mut self, world: &World, extra: &dyn Fn(Vec3, Vec3) -> bool, wish: Vec3, jump: bool, dt: f32) {
         let s = crate::res() as f32;
-        self.vel.x = wish.x;
-        self.vel.z = wish.z;
-        if jump && self.on_ground {
-            self.vel.y = JUMP_V * s;
+        let blocked = |p: Vec3| Self::blocked(world, extra, p);
+        // a body moved into the player: lift the player out on top of it
+        if blocked(self.pos) && !self.collides_at(world, self.pos) {
+            let free = (1..=(HEIGHT * s) as i32).map(|k| self.pos + Vec3::Y * k as f32).find(|&p| !blocked(p));
+            if let Some(p) = free {
+                self.pos = p;
+                self.vel.y = self.vel.y.max(0.0);
+            }
         }
-        self.vel.y = (self.vel.y - GRAVITY * s * dt).max(-300.0 * s);
+        let chest = (self.pos + Vec3::Y * (HEIGHT * s * 0.6)).floor().as_ivec3();
+        self.swimming = world.material(chest) == crate::material::ids::WATER;
+        if self.swimming {
+            self.vel.x = wish.x * 0.6;
+            self.vel.z = wish.z * 0.6;
+            let target = if jump { SWIM_UP * s } else { -SINK * s };
+            // water drag: ease towards the swim / sink speed within ~0.3 s
+            self.vel.y += (target - self.vel.y) * (dt * 3.5).min(1.0);
+        } else {
+            self.vel.x = wish.x;
+            self.vel.z = wish.z;
+            if jump && self.on_ground {
+                self.vel.y = JUMP_V * s;
+            }
+            self.vel.y = (self.vel.y - GRAVITY * s * dt).max(-300.0 * s);
+        }
         let was_ground = self.on_ground;
         self.on_ground = false;
         // vertical
@@ -78,13 +121,18 @@ impl Player {
         let n = (dy.abs() / (SUB * s)).ceil().max(1.0) as i32;
         for _ in 0..n {
             let np = self.pos + Vec3::Y * (dy / n as f32);
-            if self.collides_at(world, np) {
+            if blocked(np) {
                 if self.vel.y < 0.0 {
                     self.on_ground = true;
-                    // settle onto the cell boundary below
+                    // settle onto the cell boundary below (on a tilted body
+                    // stay where the last free step was)
+                    let free = self.pos;
                     self.pos.y = self.pos.y.floor().max(np.y.ceil());
-                    if self.collides_at(world, self.pos) {
-                        self.pos.y = np.y.ceil() + 0.0;
+                    if blocked(self.pos) {
+                        self.pos.y = np.y.ceil();
+                    }
+                    if blocked(self.pos) {
+                        self.pos = free;
                     }
                 }
                 self.vel.y = 0.0;
@@ -102,7 +150,7 @@ impl Player {
             for _ in 0..n {
                 let mut np = self.pos;
                 np[axis] += d / n as f32;
-                if !self.collides_at(world, np) {
+                if !blocked(np) {
                     self.pos = np;
                     continue;
                 }
@@ -110,8 +158,9 @@ impl Player {
                 if self.on_ground || was_ground {
                     for k in 1..=STEP_UP * crate::res() {
                         let up = np + Vec3::Y * k as f32;
-                        if !self.collides_at(world, up) && !self.collides_at(world, self.pos + Vec3::Y * k as f32) {
-                            self.pos = Vec3::new(up.x, up.y.floor(), up.z);
+                        if !blocked(up) && !blocked(self.pos + Vec3::Y * k as f32) {
+                            let snapped = Vec3::new(up.x, up.y.floor(), up.z);
+                            self.pos = if blocked(snapped) { up } else { snapped };
                             climbed = true;
                             break;
                         }
@@ -171,6 +220,27 @@ mod tests {
         w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 43), max: IVec3::new(54, 30, 53) }, AIR);
         let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
         assert!(p.pos.x > 60.0, "x = {}", p.pos.x);
+    }
+
+    /// In a deep pool the player sinks slowly, swims up with jump held and
+    /// bobs at the surface instead of standing on the bottom.
+    #[test]
+    fn swims_in_deep_water() {
+        let mut w = arena();
+        w.apply_edit(3, EditShape::Box { min: IVec3::new(0, 10, 0), max: IVec3::new(50, 40, 96) }, WATER);
+        let mut p = Player::new(Vec3::new(25.0, 20.0, 48.0));
+        let dt = 1.0 / 60.0;
+        for _ in 0..30 {
+            p.step(&w, Vec3::ZERO, false, dt);
+        }
+        assert!(p.swimming);
+        assert!(p.vel.y < 0.0 && p.vel.y > -SINK - 0.5, "sinks slowly: {}", p.vel.y);
+        for _ in 0..600 {
+            p.step(&w, Vec3::ZERO, true, dt);
+        }
+        // bobbing with the chest at the surface (y 40): feet around 40 - 0.6 · 17
+        let feet = 40.0 - HEIGHT * 0.6;
+        assert!((p.pos.y - feet).abs() < 3.0, "feet at {} (expected near {feet})", p.pos.y);
     }
 
     /// 10 cm steps are climbed automatically; a 1 m ledge is not.
