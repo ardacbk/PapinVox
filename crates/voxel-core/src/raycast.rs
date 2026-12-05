@@ -196,6 +196,18 @@ pub struct Upload {
     pub index_entries: Vec<(u32, u32)>, // (brick linear index, entry)
     pub pool_ranges: Vec<(u32, u32)>,   // (word offset, word count)
     pub pool_grew: bool,
+    /// The body index region (after the world index) was rebuilt.
+    pub bodies_changed: bool,
+}
+
+/// Where one body's bricks live on the GPU. Its index region starts at
+/// `index_base` in the combined [world | bodies] index buffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodySlot {
+    pub id: u64,
+    pub revision: u64,
+    pub index_base: u32,
+    pub dims_bricks: IVec3,
 }
 
 /// (brick linear index, written pool range, pool grew)
@@ -214,12 +226,27 @@ pub struct GpuGrid {
     /// free records by exact length (segregated free lists)
     free: HashMap<u32, Vec<u32>>,
     pub uploaded_bytes_last: usize,
+    /// Body brick entries, placed after the world index on the GPU.
+    pub body_index: Vec<u32>,
+    pub body_slots: Vec<BodySlot>,
+    body_records: Vec<(u32, u32)>,
 }
 
 impl GpuGrid {
     pub fn new(origin_brick: IVec3, dims: IVec3) -> Self {
         let n = (dims.x * dims.y * dims.z) as usize;
-        Self { origin_brick, dims, index: vec![0; n], pool: Vec::new(), alloc: HashMap::new(), free: HashMap::new(), uploaded_bytes_last: 0 }
+        Self {
+            origin_brick,
+            dims,
+            index: vec![0; n],
+            pool: Vec::new(),
+            alloc: HashMap::new(),
+            free: HashMap::new(),
+            uploaded_bytes_last: 0,
+            body_index: vec![],
+            body_slots: vec![],
+            body_records: vec![],
+        }
     }
 
     pub fn from_world(world: &World, origin_brick: IVec3, dims: IVec3) -> Self {
@@ -256,6 +283,68 @@ impl GpuGrid {
         self.free.iter().map(|(len, v)| *len as usize * v.len()).sum()
     }
 
+    /// Store a record in the pool (exact-size free list first). Returns (offset, grew).
+    fn alloc_words(&mut self, words: &[u32]) -> (u32, bool) {
+        let len = words.len() as u32;
+        let (off, grew) = match self.free.get_mut(&len).and_then(|v| v.pop()) {
+            Some(o) => (o, false),
+            None => {
+                let o = self.pool.len() as u32;
+                self.pool.resize(self.pool.len() + len as usize, 0);
+                (o, true)
+            }
+        };
+        self.pool[off as usize..(off + len) as usize].copy_from_slice(words);
+        (off, grew)
+    }
+
+    /// Re-encode the body volumes when the set of (id, shape revision) changed.
+    /// Poses are not stored here: they are uploaded every frame by the renderer.
+    pub fn set_bodies(&mut self, bodies: &[crate::body::VoxelBody]) -> Option<Upload> {
+        let same = self.body_slots.len() == bodies.len() && self.body_slots.iter().zip(bodies).all(|(s, b)| s.id == b.id && s.revision == b.revision);
+        if same {
+            return None;
+        }
+        for (off, len) in std::mem::take(&mut self.body_records) {
+            self.free.entry(len).or_default().push(off);
+        }
+        self.body_index.clear();
+        self.body_slots.clear();
+        let mut up = Upload { bodies_changed: true, ..Default::default() };
+        let base = self.index.len() as u32;
+        for b in bodies {
+            let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
+            let slot = BodySlot { id: b.id, revision: b.revision, index_base: base + self.body_index.len() as u32, dims_bricks: db };
+            for bz in 0..db.z {
+                for by in 0..db.y {
+                    for bx in 0..db.x {
+                        let o = IVec3::new(bx, by, bz) * BRICK;
+                        let mut d = [AIR; crate::world::CELLS_PER_BRICK];
+                        for (i, v) in d.iter_mut().enumerate() {
+                            let i = i as i32;
+                            *v = b.get(o + IVec3::new(i % 8, (i / 8) % 8, i / 64));
+                        }
+                        let entry = match PackedBrick::pack(&d) {
+                            Packed::Empty => 0,
+                            Packed::Uniform(m) => UNIFORM_BIT | m as u32,
+                            Packed::Mixed(p) => {
+                                let (off, grew) = self.alloc_words(&p.words);
+                                up.pool_grew |= grew;
+                                up.pool_ranges.push((off, p.words.len() as u32));
+                                self.body_records.push((off, p.words.len() as u32));
+                                off + 1
+                            }
+                        };
+                        self.body_index.push(entry);
+                    }
+                }
+            }
+            self.body_slots.push(slot);
+        }
+        self.uploaded_bytes_last = self.body_index.len() * 4 + up.pool_ranges.iter().map(|r| r.1 as usize * 4).sum::<usize>();
+        Some(up)
+    }
+
     fn release(&mut self, li: u32) {
         if let Some((off, len)) = self.alloc.remove(&li) {
             // Safe to reuse: queue writes are ordered after in-flight GPU work.
@@ -288,23 +377,18 @@ impl GpuGrid {
             Brick::Packed(p) => {
                 let len = p.words.len() as u32;
                 let off = match self.alloc.get(&li) {
-                    Some(&(o, l)) if l == len => o,
+                    Some(&(o, l)) if l == len => {
+                        self.pool[o as usize..(o + len) as usize].copy_from_slice(&p.words);
+                        o
+                    }
                     _ => {
                         self.release(li);
-                        let o = match self.free.get_mut(&len).and_then(|v| v.pop()) {
-                            Some(o) => o,
-                            None => {
-                                let o = self.pool.len() as u32;
-                                self.pool.resize(self.pool.len() + len as usize, 0);
-                                grew = true;
-                                o
-                            }
-                        };
+                        let (o, g) = self.alloc_words(&p.words);
+                        grew = g;
                         self.alloc.insert(li, (o, len));
                         o
                     }
                 };
-                self.pool[off as usize..(off + len) as usize].copy_from_slice(&p.words);
                 (off + 1, Some((off, len)))
             }
             Brick::Mixed(_) => unreachable!(),

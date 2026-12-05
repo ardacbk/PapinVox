@@ -9,7 +9,7 @@ struct Params {
     cam_up: vec4<f32>,
     sun_dir: vec4<f32>,     // w = time (s)
     grid_dims: vec4<i32>,   // bricks, w = max steps
-    misc: vec4<i32>,        // x = debug mode, y = shadows on, z = ao on
+    misc: vec4<i32>,        // x = debug mode, y = shadows on, z = ao on, w = body count
     selected: vec4<i32>,    // xyz grid-local cell, w = valid
     sel_normal: vec4<i32>,  // xyz normal, w = brush radius (cells)
     resolution: vec4<u32>,  // xy internal resolution, z = frame
@@ -21,6 +21,17 @@ struct Params {
 @group(0) @binding(2) var<storage, read> pool: array<u32>;
 @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
+
+// Moving voxel bodies (P06): world→local rotation rows (= columns of R), origin
+// (grid-local cells), brick dims + index base into `bindex`.
+struct Body {
+    r0: vec4<f32>,
+    r1: vec4<f32>,
+    r2: vec4<f32>,
+    pos: vec4<f32>,
+    dims: vec4<i32>,
+};
+@group(0) @binding(7) var<storage, read> bodies: array<Body>;
 
 const UNIFORM_BIT: u32 = 0x80000000u;
 const PACKED_FULL: u32 = 0x100000u; // voxel_core::packed::FULL_BIT
@@ -72,18 +83,17 @@ fn cell_mat(entry: u32, c: vec3<i32>) -> u32 {
     return (pool[base + (idx >> 1u)] >> ((idx & 1u) * 16u)) & 0xFFFFu;
 }
 
-fn brick_entry(b: vec3<i32>) -> u32 {
-    let d = P.grid_dims.xyz;
+fn brick_entry(b: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
     if (any(b < vec3<i32>(0)) || any(b >= d)) {
         return 0u;
     }
-    return bindex[u32(b.x + b.y * d.x + b.z * d.x * d.y)];
+    return bindex[ibase + u32(b.x + b.y * d.x + b.z * d.x * d.y)];
 }
 
-// Material at a grid-local cell (used for AO).
-fn mat_at(c: vec3<i32>) -> u32 {
+// Material at a cell of a grid (world: dims = P.grid_dims, ibase = 0; or a body).
+fn mat_at(c: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
     let b = vec3<i32>(floor(vec3<f32>(c) / 8.0));
-    let e = brick_entry(b);
+    let e = brick_entry(b, d, ibase);
     if (e == 0u) {
         return 0u;
     }
@@ -108,6 +118,10 @@ fn cell_at(p: vec3<f32>, step: vec3<i32>) -> vec3<i32> {
 }
 
 fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
+    return trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u);
+}
+
+fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase: u32) -> Hit {
     var h: Hit;
     h.hit = false;
     h.limit = false;
@@ -118,7 +132,7 @@ fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
     let zero = d == vec3<f32>(0.0);
     let safe = select(d, vec3<f32>(1.0), zero);
     let inv = select(vec3<f32>(1.0) / safe, vec3<f32>(INF), zero);
-    let size = vec3<f32>(P.grid_dims.xyz * 8);
+    let size = vec3<f32>(dims * 8);
 
     // slab test against [0, size)
     var t0 = -INF;
@@ -140,7 +154,6 @@ fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
     if (t1 < t) { return h; }
 
     let step = vec3<i32>(sign(d));
-    let dims = P.grid_dims.xyz;
     var bcell = clamp(cell_at((o + d * t) / 8.0, step), vec3<i32>(0), dims - vec3<i32>(1));
     var normal = vec3<i32>(0);
     if (t0 > 0.0 && entry_axis >= 0) {
@@ -149,7 +162,7 @@ fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
 
     var steps = 0u;
     loop {
-        let entry = bindex[u32(bcell.x + bcell.y * dims.x + bcell.z * dims.x * dims.y)];
+        let entry = bindex[ibase + u32(bcell.x + bcell.y * dims.x + bcell.z * dims.x * dims.y)];
         if (entry != 0u) {
             let base = bcell * 8;
             var c = clamp(cell_at(o + d * t, step) - base, vec3<i32>(0), vec3<i32>(7));
@@ -214,12 +227,12 @@ fn sky(d: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
-fn solid_f(c: vec3<i32>) -> f32 {
-    return select(0.0, 1.0, blocks_ray(mat_at(c)));
+fn solid_f(c: vec3<i32>, d: vec3<i32>, ibase: u32) -> f32 {
+    return select(0.0, 1.0, blocks_ray(mat_at(c, d, ibase)));
 }
 
 // Smooth per-face voxel AO from the 8 neighbours in the outward layer.
-fn face_ao(cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>) -> f32 {
+fn face_ao(cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>, d: vec3<i32>, ib: u32) -> f32 {
     var u = vec3<i32>(1, 0, 0);
     var v = vec3<i32>(0, 0, 1);
     if (n.x != 0) { u = vec3<i32>(0, 1, 0); v = vec3<i32>(0, 0, 1); }
@@ -228,17 +241,67 @@ fn face_ao(cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>) -> f32 {
     let fu = clamp(dot(f, vec3<f32>(u)), 0.0, 1.0);
     let fv = clamp(dot(f, vec3<f32>(v)), 0.0, 1.0);
     let o = cell + n;
-    let pu = solid_f(o + u);
-    let mu = solid_f(o - u);
-    let pv = solid_f(o + v);
-    let mv = solid_f(o - v);
-    let pp = solid_f(o + u + v);
-    let pm = solid_f(o + u - v);
-    let mp = solid_f(o - u + v);
-    let mm = solid_f(o - u - v);
+    let pu = solid_f(o + u, d, ib);
+    let mu = solid_f(o - u, d, ib);
+    let pv = solid_f(o + v, d, ib);
+    let mv = solid_f(o - v, d, ib);
+    let pp = solid_f(o + u + v, d, ib);
+    let pm = solid_f(o + u - v, d, ib);
+    let mp = solid_f(o - u + v, d, ib);
+    let mm = solid_f(o - u - v, d, ib);
     var occ = pu * fu * fu + mu * (1.0 - fu) * (1.0 - fu) + pv * fv * fv + mv * (1.0 - fv) * (1.0 - fv);
     occ += 0.6 * (pp * fu * fv + pm * fu * (1.0 - fv) + mp * (1.0 - fu) * fv + mm * (1.0 - fu) * (1.0 - fv));
     return clamp(1.0 - occ * 0.32, 0.35, 1.0);
+}
+
+struct BodyHit {
+    hit: bool,
+    idx: u32,
+    h: Hit,
+    lo: vec3<f32>,
+    ld: vec3<f32>,
+};
+
+fn to_local(b: Body, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(b.r0.xyz, v), dot(b.r1.xyz, v), dot(b.r2.xyz, v));
+}
+
+fn to_world_dir(b: Body, v: vec3<f32>) -> vec3<f32> {
+    return v.x * b.r0.xyz + v.y * b.r1.xyz + v.z * b.r2.xyz;
+}
+
+// Entry distance of a ray into the box [0, size], INF if missed.
+fn box_enter(o: vec3<f32>, d: vec3<f32>, size: vec3<f32>) -> f32 {
+    let inv = 1.0 / select(d, vec3<f32>(1e-20), d == vec3<f32>(0.0));
+    let ta = (vec3<f32>(0.0) - o) * inv;
+    let tb = (size - o) * inv;
+    let t0 = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
+    let t1 = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+    if (t1 < max(t0, 0.0)) { return INF; }
+    return max(t0, 0.0);
+}
+
+// Nearest body hit closer than t_max (rotation keeps |d|, so t is comparable).
+fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32) -> BodyHit {
+    var best: BodyHit;
+    best.hit = false;
+    best.h.t = t_max;
+    let n = u32(P.misc.w);
+    for (var i = 0u; i < n; i++) {
+        let b = bodies[i];
+        let lo = to_local(b, o - b.pos.xyz);
+        let ld = to_local(b, d);
+        if (box_enter(lo, ld, vec3<f32>(b.dims.xyz * 8)) >= best.h.t) { continue; }
+        let h = trace_grid(lo, ld, max_steps, b.dims.xyz, u32(b.dims.w));
+        if (h.hit && h.t < best.h.t) {
+            best.hit = true;
+            best.idx = i;
+            best.h = h;
+            best.lo = lo;
+            best.ld = ld;
+        }
+    }
+    return best;
 }
 
 fn heat(x: f32) -> vec3<f32> {
@@ -259,8 +322,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun = normalize(P.sun_dir.xyz);
     let time = P.sun_dir.w;
 
-    let h = trace(o, dir, max_steps);
+    var h = trace(o, dir, max_steps);
     let mode = P.misc.x;
+    // moving bodies: nearest hit wins; shading then runs in the body's frame
+    let bh = trace_bodies(o, dir, max_steps, select(INF, h.t, h.hit));
+    var on_body = false;
+    var n_body = vec3<f32>(0.0);
+    var hp_frame = o + dir * h.t;      // hit point in the frame of the hit grid
+    var ao_dims = P.grid_dims.xyz;
+    var ao_base = 0u;
+    if (bh.hit) {
+        on_body = true;
+        let b = bodies[bh.idx];
+        let wl = h.water_t;
+        h = bh.h;
+        h.water_t = wl;
+        n_body = to_world_dir(b, vec3<f32>(h.normal));
+        hp_frame = bh.lo + bh.ld * h.t;
+        ao_dims = b.dims.xyz;
+        ao_base = u32(b.dims.w);
+    }
 
     var col = vec3<f32>(0.0);
     if (mode == 1) {
@@ -277,6 +358,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (h.hit) {
         var n = vec3<f32>(h.normal);
+        if (on_body) { n = n_body; }
         if (all(h.normal == vec3<i32>(0))) { n = -dir; }
         let hp = o + dir * h.t;
         if (mode == 2) {
@@ -293,12 +375,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var shadow = 1.0;
             let ndl = max(dot(n, sun), 0.0);
             if (P.misc.y != 0 && ndl > 0.0) {
-                let sh = trace(hp + n * 0.002, sun, max_steps);
-                if (sh.hit) { shadow = 0.0; }
+                let sp = hp + n * 0.002;
+                let sh = trace(sp, sun, max_steps);
+                if (sh.hit || trace_bodies(sp, sun, max_steps, INF).hit) { shadow = 0.0; }
             }
             var ao = 1.0;
             if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0))) {
-                ao = face_ao(h.cell, h.normal, hp);
+                ao = face_ao(h.cell, h.normal, hp_frame, ao_dims, ao_base);
             }
             let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), n.y * 0.5 + 0.5);
             let bounce = vec3<f32>(0.16, 0.13, 0.08) * max(-n.y, 0.0);
@@ -307,16 +390,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (h.mat == MAT_GLOW) {
                 col = albedo * 2.5;
             }
-            // subtle cell edges for a crisp voxel look
-            let f = fract(hp);
+            // subtle cell edges for a crisp voxel look (in the hit grid's frame)
+            let f = fract(hp_frame);
+            let nf = select(n, vec3<f32>(h.normal), on_body);
             var e = 1.0;
-            if (n.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
-            if (n.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
-            if (n.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
+            if (nf.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
+            if (nf.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
+            if (nf.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
             col *= 0.9 + 0.1 * smoothstep(0.0, 0.08, e);
         }
-        // selection + brush preview
-        if (P.selected.w != 0) {
+        // selection + brush preview (world cells only)
+        if (P.selected.w != 0 && !on_body) {
             let sc = P.selected.xyz;
             let r = f32(P.sel_normal.w);
             let dc = vec3<f32>(h.cell - sc);
@@ -336,7 +420,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // water: absorption along the submerged segment + fresnel sky reflection
-    if (h.water_t >= 0.0 && mode == 0) {
+    if (h.water_t >= 0.0 && mode == 0 && (!h.hit || h.water_t < h.t)) {
         let t_end = select(h.water_t + 400.0, h.t, h.hit);
         let depth = max(t_end - h.water_t, 0.0);
         let absorb = exp(-depth * vec3<f32>(0.060, 0.030, 0.022));
@@ -415,4 +499,18 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (h.limit) { code = -2; }
     probe_out[2u * i] = vec4<i32>(h.cell, code);
     probe_out[2u * i + 1u] = vec4<i32>(h.normal, bitcast<i32>(h.t));
+}
+
+// Bodies probe: nearest body hit per ray (local cell, local normal, t).
+// out[2i].w = material + 65536 * body index, -1 miss.
+@compute @workgroup_size(64, 1, 1)
+fn probe_bodies(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = arrayLength(&rays) / 2u;
+    let i = gid.x;
+    if (i >= n) { return; }
+    let bh = trace_bodies(rays[2u * i].xyz, rays[2u * i + 1u].xyz, u32(P.grid_dims.w), INF);
+    var code = -1;
+    if (bh.hit) { code = i32(bh.h.mat) + i32(bh.idx) * 65536; }
+    probe_out[2u * i] = vec4<i32>(bh.h.cell, code);
+    probe_out[2u * i + 1u] = vec4<i32>(bh.h.normal, bitcast<i32>(bh.h.t));
 }

@@ -129,10 +129,41 @@ impl App {
     fn pick(&self) -> Option<voxel_core::raycast::Hit> {
         // Same traversal + half-open rule as the GPU (CPU mirror).
         let h = self.grid.raycast(self.cam.pos, self.cam.forward(), 4096).hit()?;
-        (h.t <= REACH_CELLS).then_some(h)
+        (h.t <= REACH_CELLS && self.pick_body().is_none_or(|(bt, _)| bt >= h.t)).then_some(h)
+    }
+
+    /// Nearest moving body under the crosshair: (t, world cell holding the hit cell's centre).
+    fn pick_body(&self) -> Option<(f32, IVec3)> {
+        let (o, d) = (self.cam.pos, self.cam.forward());
+        self.sim
+            .bodies
+            .iter()
+            .filter_map(|b| b.raycast(o, d, REACH_CELLS).map(|h| (h.t, b.to_world(h.local_cell.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3())))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     fn edit(&mut self, dig: bool) {
+        // digging a moving body: the brush is centred on the hit body cell
+        if let Some((bt, cell)) = self.pick_body() {
+            let world_t = self.grid.raycast(self.cam.pos, self.cam.forward(), 4096).hit().map_or(f32::MAX, |h| h.t);
+            if bt < world_t {
+                if dig {
+                    let r = self.brush;
+                    let shape = if r <= 0 {
+                        EditShape::Cell(cell)
+                    } else if self.cube_brush {
+                        EditShape::Box { min: cell - IVec3::splat(r), max: cell + IVec3::splat(r + 1) }
+                    } else {
+                        EditShape::Sphere { center: cell, radius: r as f32 + 0.5 }
+                    };
+                    let op_id = self.next_op;
+                    self.next_op += 1;
+                    self.sim.submit(Command::Edit { op_id, shape, material: AIR });
+                    self.undo_stack.push(op_id);
+                }
+                return;
+            }
+        }
         let Some(h) = self.pick() else { return };
         let (center, material) = if dig {
             (h.cell, AIR)
@@ -180,23 +211,23 @@ impl App {
             self.last_edit_tick = self.sim.tick;
         }
         self.move_camera(DT as f32);
-        let changes = self.sim.step();
-        if !changes.is_empty() {
-            self.sync_gpu();
-        }
-        if !self.sim.bodies.is_empty() {
-            self.sync_gpu();
-        }
+        self.sim.step();
+        self.sync_gpu();
     }
 
+    /// Upload changed world bricks and (when their shapes changed) body volumes.
     fn sync_gpu(&mut self) {
         let dirty = self.sim.world.drain_dirty_bricks();
-        if dirty.is_empty() {
-            return;
+        if !dirty.is_empty() {
+            let up = self.grid.update(&self.sim.world, &dirty);
+            if let Some(g) = &mut self.gpu {
+                g.renderer.apply_upload(&g.device, &g.queue, &self.grid, &up);
+            }
         }
-        let up = self.grid.update(&self.sim.world, &dirty);
-        if let Some(g) = &mut self.gpu {
-            g.renderer.apply_upload(&g.device, &g.queue, &self.grid, &up);
+        if let Some(up) = self.grid.set_bodies(&self.sim.bodies) {
+            if let Some(g) = &mut self.gpu {
+                g.renderer.apply_upload(&g.device, &g.queue, &self.grid, &up);
+            }
         }
     }
 
@@ -351,9 +382,13 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
         self.frame_times.push(dt as f32 * 1000.0);
-        let (n, _alpha) = self.clock.advance(dt);
+        let (n, alpha) = self.clock.advance(dt);
         for _ in 0..n {
             self.tick();
+        }
+        let poses: Vec<(Vec3, voxel_core::glam::Quat)> = self.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
+        if let Some(g) = &mut self.gpu {
+            g.renderer.set_body_poses(&g.device, &g.queue, &self.grid, &poses);
         }
         self.settings.selected = self.pick().map(|h| (h.cell, h.normal));
         self.settings.brush_radius = self.brush.max(0);
@@ -704,6 +739,11 @@ fn shots(dir: &str) {
     let mid = size.as_vec3() * 0.5;
     let bridge_z = voxel_core::gen::stream_center_z(&app.params, mid.x);
     let take = |app: &mut App, renderer: &mut Renderer, name: &str, cam: Camera, mode: i32| {
+        if let Some(up) = app.grid.set_bodies(&app.sim.bodies) {
+            renderer.apply_upload(&device, &queue, &app.grid, &up);
+        }
+        let poses: Vec<(Vec3, voxel_core::glam::Quat)> = app.sim.bodies.iter().map(|b| (b.pos, b.rot)).collect();
+        renderer.set_body_poses(&device, &queue, &app.grid, &poses);
         app.settings.debug_mode = mode;
         app.cam = cam;
         app.settings.selected = app.pick().map(|h| (h.cell, h.normal));
@@ -808,7 +848,7 @@ fn shots(dir: &str) {
     let bcam = bridge_camera(&app.params);
     take(&mut app, &mut renderer, "05_kopru_kesildi_dusuyor", bcam.clone(), 0);
     let mut n = 0;
-    while !app.sim.bodies.is_empty() && n < 1200 {
+    while app.sim.bodies.iter().any(|b| !b.sleeping) && n < 1200 {
         app.sim.step();
         n += 1;
     }
@@ -817,7 +857,31 @@ fn shots(dir: &str) {
     renderer.apply_upload(&device, &queue, &app.grid, &up);
     take(&mut app, &mut renderer, "06_kopru_dereye_dustu", bcam, 0);
     let water_after = app.sim.world.material_counts().get(&voxel_core::material::ids::WATER).copied().unwrap_or(0);
-    println!("landed after {} more ticks; water cells before {} after {} (conserved: {})", n, water_before, water_after, water_before == water_after);
+    println!(
+        "bodies: {} ({} asleep) after {} more ticks; rapier step max {} us, terrain mirror max {} us, {} bricks / {} voxels mirrored; water cells before {} after {} (conserved: {})",
+        app.sim.bodies.len(),
+        app.sim.bodies.iter().filter(|b| b.sleeping).count(),
+        n,
+        app.sim.rigid.stats.max_step_us,
+        app.sim.rigid.stats.max_mirror_us,
+        app.sim.rigid.stats.bricks_mirrored,
+        app.sim.rigid.stats.terrain_voxels,
+        water_before,
+        water_after,
+        water_before == water_after
+    );
+    for b in &app.sim.bodies {
+        let (lo, hi) = b.world_aabb();
+        println!(
+            "  body {}: {} cells, {:.0} kg, aabb y {:.1}..{:.1}, tilt {:.1} deg",
+            b.id,
+            b.solid,
+            b.mass.mass_kg,
+            lo.y,
+            hi.y,
+            (b.rot * Vec3::Y).angle_between(Vec3::Y).to_degrees()
+        );
+    }
 
     // Walking: drop a player on the bank and walk 4 s downhill towards the water.
     let sx = mid.x as i32 - 200;
@@ -843,11 +907,72 @@ fn shots(dir: &str) {
     );
     let eye = pl.eye();
     take(&mut app, &mut renderer, "07_yurume_goz_hizasi", Camera::look_at(eye, eye + dir * 100.0 - Vec3::Y * 12.0, 75.0), 0);
+
+    // Rigid bodies (P06): an L-shaped brick block and a spinning plank slab dropped on a slope.
+    use voxel_core::body::VoxelBody;
+    use voxel_core::glam::Quat;
+    use voxel_core::material::ids;
+    let (px, pz) = (sx + 60, sz + 40);
+    let (gh, _) = voxel_core::gen::column(&app.params, px, pz);
+    let mut l_cells = vec![];
+    for z in 0..5 {
+        for y in 0..18 {
+            for x in 0..20 {
+                if y < 5 || x < 5 {
+                    l_cells.push((IVec3::new(x, y, z), if (x + y) % 9 == 0 { ids::GLOW } else { ids::BRICK }));
+                }
+            }
+        }
+    }
+    let l_block = VoxelBody::from_local(
+        0,
+        IVec3::new(20, 18, 5),
+        &l_cells,
+        Vec3::new(px as f32, gh as f32 + 45.0, pz as f32),
+        Quat::from_euler(voxel_core::glam::EulerRot::XYZ, 0.3, 0.6, 0.2),
+    );
+    let slab_cells: Vec<_> = (0..24 * 2 * 14).map(|i| (IVec3::new(i % 24, (i / 24) % 2, i / 48), ids::PLANKS)).collect();
+    let mut slab = VoxelBody::from_local(
+        0,
+        IVec3::new(24, 2, 14),
+        &slab_cells,
+        Vec3::new(px as f32 + 30.0, gh as f32 + 60.0, pz as f32 + 10.0),
+        Quat::from_rotation_z(0.5),
+    );
+    slab.angvel = Vec3::new(1.5, 0.5, 4.0);
+    app.sim.spawn_body(l_block);
+    app.sim.spawn_body(slab);
+    for _ in 0..42 {
+        app.sim.step();
+    }
+    let dirty = app.sim.world.drain_dirty_bricks();
+    let up = app.grid.update(&app.sim.world, &dirty);
+    renderer.apply_upload(&device, &queue, &app.grid, &up);
+    let drop = Vec3::new(px as f32, gh as f32, pz as f32);
+    let bcam = Camera::look_at(drop + Vec3::new(50.0, 33.0, 21.0), drop + Vec3::new(-10.0, 6.0, 6.0), 60.0);
+    take(&mut app, &mut renderer, "08_govdeler_donerek_dusuyor", bcam.clone(), 0);
+    let mut n = 0;
+    while app.sim.bodies.iter().any(|b| !b.sleeping) && n < 900 {
+        app.sim.step();
+        n += 1;
+    }
+    let dirty = app.sim.world.drain_dirty_bricks();
+    let up = app.grid.update(&app.sim.world, &dirty);
+    renderer.apply_upload(&device, &queue, &app.grid, &up);
+    take(&mut app, &mut renderer, "09_govdeler_yamacta_durdu", bcam, 0);
+    let tilts: Vec<String> = app.sim.bodies.iter().rev().take(2).map(|b| format!("{:.0} deg", (b.rot * Vec3::Y).angle_between(Vec3::Y).to_degrees())).collect();
+    println!(
+        "tumbling bodies at rest after {} ticks (all asleep: {}), tilts {:?}, rapier step max {} us",
+        n,
+        app.sim.bodies.iter().all(|b| b.sleeping),
+        tilts,
+        app.sim.rigid.stats.max_step_us
+    );
 }
 
 /// Fixed camera path benchmark at 1920x1080 (P11 seed): `voxel-demo --bench`.
 fn bench() {
-    let app = App::new();
+    let mut app = App::new();
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
@@ -899,7 +1024,39 @@ profile,frame,ms
         app.params.seed,
         voxel_core::gen::GENERATOR_VERSION
     );
-    for (label, scale, shadows, ao) in [("tam kalite", 1.0f32, true, true), ("gölgesiz", 1.0, false, true), ("0.5 ölçek", 0.5, true, true)] {
+    for (label, scale, shadows, ao, bodies) in [
+        ("tam kalite", 1.0f32, true, true, false),
+        ("gölgesiz", 1.0, false, true, false),
+        ("0.5 ölçek", 0.5, true, true, false),
+        ("16 gövde", 1.0, true, true, true),
+    ] {
+        if bodies {
+            // 16 rotated 1.6 m blocks (mixed materials, hollow centre) in the camera's view
+            use voxel_core::glam::Quat;
+            use voxel_core::material::ids;
+            let mut cells = vec![];
+            for z in 0..16 {
+                for y in 0..16 {
+                    for x in 0..16 {
+                        let inner = (1..15).contains(&x) && (1..15).contains(&y) && (1..15).contains(&z);
+                        if !inner || (x + y + z) % 5 == 0 {
+                            cells.push((IVec3::new(x, y, z), [ids::BRICK, ids::PLANKS, ids::STONE, ids::GLOW][((x / 4 + y / 4 + z / 4) % 4) as usize]));
+                        }
+                    }
+                }
+            }
+            for k in 0..16 {
+                let a = k as f32 / 16.0 * std::f32::consts::TAU;
+                let pos = Vec3::new(mid.x + a.cos() * 90.0, 150.0 + (k % 4) as f32 * 12.0, mid.z + a.sin() * 90.0);
+                let rot = Quat::from_euler(voxel_core::glam::EulerRot::XYZ, a, a * 0.7, a * 1.3);
+                app.sim.spawn_body(voxel_core::body::VoxelBody::from_local(0, IVec3::splat(16), &cells, pos, rot));
+            }
+            if let Some(up) = app.grid.set_bodies(&app.sim.bodies) {
+                renderer.apply_upload(&device, &queue, &app.grid, &up);
+            }
+            let poses: Vec<(Vec3, Quat)> = app.sim.bodies.iter().map(|b| (b.pos, b.rot)).collect();
+            renderer.set_body_poses(&device, &queue, &app.grid, &poses);
+        }
         renderer.render_scale = scale;
         renderer.resize(&device, (w, h));
         settings.shadows = shadows;

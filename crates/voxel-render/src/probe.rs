@@ -16,6 +16,51 @@ fn ro_storage(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 /// Trace `rays` (global cell units) through `grid` on the GPU.
 pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, rays: &[(Vec3, Vec3)], max_steps: i32) -> Vec<RayResult> {
+    let data = run_probe(device, queue, grid, None, rays, max_steps);
+    let origin = grid.origin_brick * 8;
+    (0..rays.len())
+        .map(|i| {
+            let a = data[2 * i];
+            let b = data[2 * i + 1];
+            match a[3] {
+                -1 => RayResult::Miss,
+                -2 => RayResult::StepLimit,
+                m => RayResult::Hit(Hit {
+                    cell: IVec3::new(a[0], a[1], a[2]) + origin,
+                    normal: IVec3::new(b[0], b[1], b[2]),
+                    t: f32::from_bits(b[3] as u32),
+                    material: m as u16,
+                }),
+            }
+        })
+        .collect()
+}
+
+/// GPU body hit: (body index, local cell, local normal, t, material).
+pub type BodyProbe = Option<(usize, IVec3, IVec3, f32, u16)>;
+
+/// Trace `rays` against the grid's body volumes at `poses` (nearest body hit).
+pub fn probe_bodies(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)], rays: &[(Vec3, Vec3)]) -> Vec<BodyProbe> {
+    let bodies = crate::gpu_bodies(grid, poses);
+    let data = run_probe(device, queue, grid, Some(&bodies), rays, 10_000);
+    (0..rays.len())
+        .map(|i| {
+            let (a, b) = (data[2 * i], data[2 * i + 1]);
+            (a[3] >= 0).then(|| {
+                ((a[3] / 65536) as usize, IVec3::new(a[0], a[1], a[2]), IVec3::new(b[0], b[1], b[2]), f32::from_bits(b[3] as u32), (a[3] % 65536) as u16)
+            })
+        })
+        .collect()
+}
+
+fn run_probe(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    grid: &GpuGrid,
+    bodies: Option<&[crate::GpuBody]>,
+    rays: &[(Vec3, Vec3)],
+    max_steps: i32,
+) -> Vec<[i32; 4]> {
     let shift = (grid.origin_brick * 8).as_vec3();
     let mut ray_data: Vec<[f32; 4]> = Vec::with_capacity(rays.len() * 2);
     for &(o, d) in rays {
@@ -23,7 +68,8 @@ pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, ra
         ray_data.push([l.x, l.y, l.z, 0.0]);
         ray_data.push([d.x, d.y, d.z, 0.0]);
     }
-    let params = Params { grid_dims: [grid.dims.x, grid.dims.y, grid.dims.z, max_steps], ..Default::default() };
+    let n_bodies = bodies.map_or(0, |b| b.len() as i32);
+    let params = Params { grid_dims: [grid.dims.x, grid.dims.y, grid.dims.z, max_steps], misc: [0, 0, 0, n_bodies], ..Default::default() };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("probe"), source: wgpu::ShaderSource::Wgsl(TRACE_WGSL.into()) });
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("probe bgl"),
@@ -43,6 +89,7 @@ pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, ra
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
             },
+            ro_storage(7),
         ],
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
@@ -50,14 +97,21 @@ pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, ra
         label: Some("probe"),
         layout: Some(&pl),
         module: &module,
-        entry_point: Some("probe"),
+        entry_point: Some(if bodies.is_some() { "probe_bodies" } else { "probe" }),
         compilation_options: Default::default(),
         cache: None,
     });
     let init = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
     let st = wgpu::BufferUsages::STORAGE;
     let pbuf = init("params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM);
-    let ibuf = init("index", bytemuck::cast_slice(&grid.index), st);
+    let mut index = grid.index.clone();
+    index.extend_from_slice(&grid.body_index);
+    let ibuf = init("index", bytemuck::cast_slice(&index), st);
+    let body_data: Vec<crate::GpuBody> = match bodies {
+        Some(b) if !b.is_empty() => b.to_vec(),
+        _ => vec![crate::GpuBody::default()],
+    };
+    let bbuf = init("bodies", bytemuck::cast_slice(&body_data), st);
     let pool: &[u32] = if grid.pool.is_empty() { &[0; 64] } else { &grid.pool };
     let poolbuf = init("pool", bytemuck::cast_slice(pool), st);
     let rbuf = init("rays", bytemuck::cast_slice(&ray_data), st);
@@ -83,6 +137,7 @@ pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, ra
             wgpu::BindGroupEntry { binding: 2, resource: poolbuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 5, resource: rbuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: obuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 7, resource: bbuf.as_entire_binding() },
         ],
     });
     let mut enc = device.create_command_encoder(&Default::default());
@@ -97,23 +152,7 @@ pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, ra
     rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     device.poll(wgpu::Maintain::Wait);
     let data: Vec<[i32; 4]> = bytemuck::cast_slice(&rb.slice(..).get_mapped_range()).to_vec();
-    let origin = grid.origin_brick * 8;
-    (0..rays.len())
-        .map(|i| {
-            let a = data[2 * i];
-            let b = data[2 * i + 1];
-            match a[3] {
-                -1 => RayResult::Miss,
-                -2 => RayResult::StepLimit,
-                m => RayResult::Hit(Hit {
-                    cell: IVec3::new(a[0], a[1], a[2]) + origin,
-                    normal: IVec3::new(b[0], b[1], b[2]),
-                    t: f32::from_bits(b[3] as u32),
-                    material: m as u16,
-                }),
-            }
-        })
-        .collect()
+    data
 }
 
 /// Headless device for tests/tools; `None` (with reason) when no adapter exists.
@@ -305,5 +344,70 @@ mod tests {
             .filter(|&&e| grid.pool[e as usize - 1] & voxel_core::packed::FULL_BIT != 0)
             .count();
         assert!(full_records > 0, "FULL records were not exercised");
+    }
+
+    /// The drawn body surface on the GPU (rotated local DDA, shared pool and
+    /// index) matches the CPU body raycast used for picking and P06-T03.
+    #[test]
+    fn gpu_bodies_match_cpu() {
+        let Ok((device, queue, _)) = headless_device() else {
+            eprintln!("gövde GPU testi atlandı: GPU yok");
+            return;
+        };
+        use voxel_core::body::VoxelBody;
+        use voxel_core::material::ids;
+        let mut rng = Rng::new(21);
+        let mut bodies = vec![];
+        for k in 0..5u64 {
+            let d = IVec3::new(5 + (k as i32 * 3) % 13, 4 + (k as i32 * 5) % 11, 6 + (k as i32 * 7) % 9);
+            let mut cells = vec![];
+            for z in 0..d.z {
+                for y in 0..d.y {
+                    for x in 0..d.x {
+                        if rng.next_u32() % 3 != 0 {
+                            cells.push((IVec3::new(x, y, z), [ids::BRICK, ids::PLANKS, ids::STONE, ids::LOG, ids::GLOW][(rng.next_u32() % 5) as usize]));
+                        }
+                    }
+                }
+            }
+            let pos = Vec3::new(20.0 + k as f32 * 25.0, 40.0 + (k % 2) as f32 * 8.0, 30.0);
+            let rot = glam::Quat::from_euler(glam::EulerRot::XYZ, rng.f32() * 6.0, rng.f32() * 6.0, rng.f32() * 6.0);
+            bodies.push(VoxelBody::from_local(k + 1, d, &cells, pos, rot));
+        }
+        let mut grid = GpuGrid::new(IVec3::ZERO, IVec3::new(4, 4, 4));
+        grid.set_bodies(&bodies).expect("bodies uploaded");
+        let poses: Vec<(Vec3, glam::Quat)> = bodies.iter().map(|b| (b.pos, b.rot)).collect();
+        let mut rays = vec![];
+        for _ in 0..6000 {
+            let b = &bodies[(rng.next_u32() % 5) as usize];
+            let target = b.to_world(b.dims.as_vec3() * Vec3::new(rng.f32(), rng.f32(), rng.f32()));
+            let d = Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, rng.f32() - 0.5).normalize();
+            rays.push((target - d * 60.0, d));
+        }
+        let gpu = probe_bodies(&device, &queue, &grid, &poses, &rays);
+        let (mut same, mut hits, mut bad, mut max_dt) = (0, 0, 0, 0f32);
+        for (i, &(o, d)) in rays.iter().enumerate() {
+            let cpu = bodies.iter().enumerate().filter_map(|(k, b)| b.raycast(o, d, 1e9).map(|h| (k, h))).min_by(|a, b| a.1.t.total_cmp(&b.1.t));
+            match (cpu, gpu[i]) {
+                (None, None) => same += 1,
+                (Some((k, h)), Some((gk, gc, gn, gt, gm))) if k == gk && h.local_cell == gc && h.local_normal == gn && h.material == gm => {
+                    same += 1;
+                    hits += 1;
+                    max_dt = max_dt.max((h.t - gt).abs());
+                }
+                (a, b) => {
+                    bad += 1;
+                    if bad <= 3 {
+                        eprintln!("  gövde farkı: cpu {a:?} gpu {b:?}");
+                    }
+                }
+            }
+        }
+        eprintln!("gövde GPU: {same}/{} birebir ({hits} isabet), max |Δt| {max_dt:.5} hücre, uyuşmayan {bad}", rays.len());
+        assert!(hits > 2000, "{hits}");
+        // rotation is applied as quaternion on the CPU and as a matrix on the GPU:
+        // rays grazing a cell edge may round differently (allow 0.2 %)
+        assert!(bad * 500 <= rays.len(), "{bad} rays differ");
+        assert!(max_dt <= 0.01);
     }
 }

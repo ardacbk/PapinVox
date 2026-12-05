@@ -95,6 +95,36 @@ pub struct UploadStats {
     pub writes: u64,
 }
 
+/// One moving body as the shader sees it (std430, 80 B).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuBody {
+    /// Columns of the rotation = rows of the world→local rotation.
+    pub r: [[f32; 4]; 3],
+    /// Local origin, grid-local cells.
+    pub pos: [f32; 4],
+    /// Brick dims xyz, w = index base.
+    pub dims: [i32; 4],
+}
+
+/// Shader records for the grid's body slots at the given poses (global cells).
+pub fn gpu_bodies(grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) -> Vec<GpuBody> {
+    let origin = (grid.origin_brick * 8).as_vec3();
+    grid.body_slots
+        .iter()
+        .zip(poses)
+        .map(|(slot, &(pos, rot))| {
+            let m = glam::Mat3::from_quat(rot);
+            let p = pos - origin;
+            GpuBody {
+                r: [m.x_axis.extend(0.0).to_array(), m.y_axis.extend(0.0).to_array(), m.z_axis.extend(0.0).to_array()],
+                pos: [p.x, p.y, p.z, 0.0],
+                dims: [slot.dims_bricks.x, slot.dims_bricks.y, slot.dims_bricks.z, slot.index_base as i32],
+            }
+        })
+        .collect()
+}
+
 pub struct Renderer {
     trace_pipeline: wgpu::ComputePipeline,
     trace_bgl: wgpu::BindGroupLayout,
@@ -103,6 +133,11 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     params_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
+    /// Index buffer capacity in entries ([world | bodies]).
+    index_capacity: usize,
+    body_buf: wgpu::Buffer,
+    body_capacity: usize,
+    body_count: u32,
     pool_buf: wgpu::Buffer,
     /// Pool buffer capacity in u32 words.
     pool_capacity_words: usize,
@@ -141,6 +176,24 @@ fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn index_buffer(device: &wgpu::Device, entries: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("brick index"),
+        size: (entries.max(16) * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn body_buffer(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("bodies"),
+        size: (n.max(1) * std::mem::size_of::<GpuBody>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 fn pool_buffer(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("brick pool"),
@@ -167,6 +220,7 @@ impl Renderer {
                 storage_entry(1),
                 storage_entry(2),
                 storage_entry(3),
+                storage_entry(7),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -248,11 +302,14 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("brick index"),
-            contents: bytemuck::cast_slice(&grid.index),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
+        let index_capacity = grid.index.len() + grid.body_index.len().max(4096);
+        let index_buf = index_buffer(device, index_capacity);
+        queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&grid.index));
+        if !grid.body_index.is_empty() {
+            queue.write_buffer(&index_buf, grid.index.len() as u64 * 4, bytemuck::cast_slice(&grid.body_index));
+        }
+        let body_capacity = 16;
+        let body_buf = body_buffer(device, body_capacity);
         let pool_capacity_words = (grid.pool_words() * 3 / 2).max(1 << 18);
         let pool_buf = pool_buffer(device, pool_capacity_words);
         if !grid.pool.is_empty() {
@@ -273,7 +330,8 @@ impl Renderer {
         let render_scale = 1.0;
         let internal_size = ((size.0 as f32 * render_scale) as u32, (size.1 as f32 * render_scale) as u32);
         let hdr_view = make_hdr(device, internal_size.0, internal_size.1);
-        let (trace_bg, blit_bg) = Self::bind_groups(device, &trace_bgl, &blit_bgl, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &sampler);
+        let (trace_bg, blit_bg) =
+            Self::bind_groups(device, &trace_bgl, &blit_bgl, &params_buf, &index_buf, &pool_buf, &palette_buf, &body_buf, &hdr_view, &sampler);
         let initial = (grid.index.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             trace_pipeline,
@@ -283,6 +341,10 @@ impl Renderer {
             sampler,
             params_buf,
             index_buf,
+            index_capacity,
+            body_buf,
+            body_capacity,
+            body_count: 0,
             pool_buf,
             pool_capacity_words,
             palette_buf,
@@ -306,6 +368,7 @@ impl Renderer {
         index: &wgpu::Buffer,
         pool: &wgpu::Buffer,
         palette: &wgpu::Buffer,
+        bodies: &wgpu::Buffer,
         hdr: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
@@ -318,6 +381,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: pool.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: palette.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
+                wgpu::BindGroupEntry { binding: 7, resource: bodies.as_entire_binding() },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -340,6 +404,7 @@ impl Renderer {
             &self.index_buf,
             &self.pool_buf,
             &self.palette_buf,
+            &self.body_buf,
             &self.hdr_view,
             &self.sampler,
         );
@@ -370,6 +435,21 @@ impl Renderer {
                 bytes += (len * 4) as u64;
             }
         }
+        // Body volumes: rewrite the body region after the world index (grow if needed).
+        if up.bodies_changed {
+            let need = grid.index.len() + grid.body_index.len();
+            if need > self.index_capacity {
+                self.index_capacity = need * 3 / 2;
+                self.index_buf = index_buffer(device, self.index_capacity);
+                queue.write_buffer(&self.index_buf, 0, bytemuck::cast_slice(&grid.index));
+                bytes += grid.index.len() as u64 * 4;
+                self.rebind(device);
+            }
+            if !grid.body_index.is_empty() {
+                queue.write_buffer(&self.index_buf, grid.index.len() as u64 * 4, bytemuck::cast_slice(&grid.body_index));
+                bytes += grid.body_index.len() as u64 * 4;
+            }
+        }
         // Index entries are written after the pool data they point at, in the
         // same queue, so the GPU never sees an entry pointing at stale content.
         // Coalesce contiguous index entries into single writes.
@@ -392,6 +472,22 @@ impl Renderer {
         self.uploads.total_bytes += bytes;
     }
 
+    /// Upload this frame's body poses (same order as `grid.body_slots`).
+    /// `poses` are (origin, rotation) in global cell units.
+    pub fn set_body_poses(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) {
+        let n = grid.body_slots.len().min(poses.len());
+        if n > self.body_capacity {
+            self.body_capacity = n.next_power_of_two();
+            self.body_buf = body_buffer(device, self.body_capacity);
+            self.rebind(device);
+        }
+        let data = gpu_bodies(grid, &poses[..n]);
+        if !data.is_empty() {
+            queue.write_buffer(&self.body_buf, 0, bytemuck::cast_slice(&data));
+        }
+        self.body_count = n as u32;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(&self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
         let (f, r, u) = cam.basis();
@@ -410,7 +506,7 @@ impl Renderer {
             cam_up: [u.x, u.y, u.z, 0.0],
             sun_dir: [s.sun_dir.x, s.sun_dir.y, s.sun_dir.z, s.time],
             grid_dims: [self.grid_dims.x, self.grid_dims.y, self.grid_dims.z, s.max_steps],
-            misc: [s.debug_mode, s.shadows as i32, s.ao as i32, 0],
+            misc: [s.debug_mode, s.shadows as i32, s.ao as i32, self.body_count as i32],
             selected: sel,
             sel_normal: sel_n,
             resolution: [self.internal_size.0, self.internal_size.1, frame, 0],
