@@ -6,8 +6,8 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 
 ## Features
 
-- **Direct voxel ray tracing.** A wgpu compute shader walks a two-level grid (32³ chunks, 8³ bricks) with DDA. It draws per-face lighting, ambient occlusion, sun shadows and a water surface. After an edit, only the changed bricks are uploaded.
-- **Compact storage.** Mixed bricks use a packed format: occupancy mask, palette and variable-width indices. The CPU and the GPU share the same encoding, so the 64 × 32 × 64 m default world takes about 7 MiB, roughly 12× less than dense 16-bit storage.
+- **Direct voxel ray tracing.** A wgpu compute shader walks the grid with DDA, through a two-level brick index (groups of 4³ bricks, then 8³ bricks) that lets rays skip empty space in large steps. It draws per-face lighting, ambient occlusion, sun shadows and a water surface. After an edit, only the changed bricks are uploaded.
+- **Compact storage.** Mixed bricks use a packed format: occupancy mask, palette and variable-width indices. The CPU and the GPU share the same encoding, and empty or single-material bricks take no voxel storage at all. The 64 × 32 × 64 m default world takes about 60 MiB at 2.5 cm voxels and 7 MiB at 10 cm.
 - **Editing.** Dig and place with sphere or cube brushes of any radius, using nine materials. Undo is supported.
 - **Structural support.** After each edit, any part that is no longer connected to the ground breaks off.
 - **Rigid bodies.** Parts that break off become voxel bodies simulated with [Rapier](https://rapier.rs). Each material has its own density, which sets the body's mass and inertia. Bodies tumble, collide with the terrain and come to rest, and you can dig into a body or split it again.
@@ -41,7 +41,7 @@ cargo run --release -p voxel-demo
 
 Click inside the window to capture the mouse. Press Esc to release it.
 
-The default voxel is 10 cm. Pass `--res 2` (5 cm) or `--res 4` (2.5 cm) for finer voxels; every tool below accepts it too. Physics colliders and water always work on a 10 cm grid.
+The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels; the demo tools below accept it too. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. Startup at 2.5 cm (world generation, GPU upload and water) takes about 2.5 seconds.
 
 ## Controls
 
@@ -77,11 +77,11 @@ These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. Frame times on the
 
 | Voxel size | Full quality | No shadows | Half render scale |
 | --- | --- | --- | --- |
-| 10 cm | 6.2 ms | 4.4 ms | 2.2 ms |
-| 5 cm | 8.8 ms | 6.0 ms | 3.0 ms |
-| 2.5 cm | 13.4 ms | 9.0 ms | 4.8 ms |
+| 10 cm | 7.1 ms | 5.0 ms | 2.9 ms |
+| 5 cm | 9.7 ms | 8.1 ms | 3.6 ms |
+| 2.5 cm (default) | 14.5 ms | 11.0 ms | 5.3 ms |
 
-Full quality includes shadows and ambient occlusion. A simulation tick usually takes 1–3 ms. Large edits at fine voxel sizes, such as a crater several metres wide at 2.5 cm, can still take a few hundred milliseconds.
+Full quality includes shadows and ambient occlusion. A simulation tick usually takes 1–3 ms. Large edits at 2.5 cm, such as cutting a bridge or digging a pit several metres wide, can still take about 0.2 s in one tick.
 
 ## Project layout
 
@@ -93,4 +93,4 @@ crates/
   voxel-demo/    windowed app: input, editing, save/load, benchmark and screenshots
 ```
 
-One cell is 10 cm. The default world is 20 × 10 × 20 chunks, which is 64 × 32 × 64 m.
+One cell is 2.5 cm by default. The world is 64 × 32 × 64 m at every voxel size: 20 × 10 × 20 chunks at 10 cm, 80 × 40 × 80 chunks at 2.5 cm.
