@@ -27,7 +27,50 @@ pub struct Player {
     pub swimming: bool,
 }
 
+/// Does the box [min, max) overlap a ray-blocking cell or an unloaded chunk?
+/// Walks the bricks it touches: empty and uniform bricks are decided at once,
+/// only mixed ones are read cell by cell over the overlap (at 2.5 cm the
+/// player box is ~39 000 cells, mostly in empty or solid bricks).
 pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
+    use crate::world::{Brick, BRICK};
+    let lo = min.floor().as_ivec3();
+    let hi = (max - Vec3::splat(1e-4)).floor().as_ivec3();
+    let (blo, bhi) = (lo.div_euclid(IVec3::splat(BRICK)), hi.div_euclid(IVec3::splat(BRICK)));
+    for bz in blo.z..=bhi.z {
+        for by in blo.y..=bhi.y {
+            for bx in blo.x..=bhi.x {
+                let gb = IVec3::new(bx, by, bz);
+                let b = match world.brick(gb) {
+                    None => return true,
+                    Some(Brick::Empty) => continue,
+                    Some(Brick::Uniform(m)) => {
+                        if blocks_ray(*m) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    Some(b) => b,
+                };
+                let o = gb * BRICK;
+                let (a, z) = (lo.max(o) - o, hi.min(o + IVec3::splat(BRICK - 1)) - o);
+                for z_ in a.z..=z.z {
+                    for y in a.y..=z.y {
+                        for x in a.x..=z.x {
+                            if blocks_ray(b.get((x + y * BRICK + z_ * BRICK * BRICK) as usize)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Cell-by-cell reference for [`box_collides`].
+#[cfg(test)]
+fn box_collides_cells(world: &World, min: Vec3, max: Vec3) -> bool {
     let lo = min.floor().as_ivec3();
     let hi = (max - Vec3::splat(1e-4)).floor().as_ivec3();
     for z in lo.z..=hi.z {
@@ -75,6 +118,16 @@ impl Player {
 
     /// The box under the feet (a tenth of a cell thick), to find what the
     /// player stands on.
+    /// Would any of these cells overlap the player's body? (Placement guard;
+    /// touching a face from outside does not count.)
+    pub fn overlaps_cells(&self, cells: &[IVec3]) -> bool {
+        let (lo, hi) = Self::bounds(self.pos);
+        cells.iter().any(|c| {
+            let f = c.as_vec3();
+            f.x + 1.0 > lo.x && f.x < hi.x && f.y + 1.0 > lo.y && f.y < hi.y && f.z + 1.0 > lo.z && f.z < hi.z
+        })
+    }
+
     pub fn feet_box(&self) -> (Vec3, Vec3) {
         let (a, b) = Self::bounds(self.pos);
         (Vec3::new(a.x, a.y - 0.1 * crate::res() as f32, a.z), Vec3::new(b.x, a.y, b.z))
@@ -220,6 +273,46 @@ mod tests {
         w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 43), max: IVec3::new(54, 30, 53) }, AIR);
         let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
         assert!(p.pos.x > 60.0, "x = {}", p.pos.x);
+    }
+
+    /// Brick-level box query = cell-by-cell reference, on generated terrain
+    /// with water and trees, boxes of player size and smaller, partly outside
+    /// the loaded world.
+    #[test]
+    fn box_query_matches_cells() {
+        use crate::gen::{generate_world, GenParams};
+        let p = GenParams { chunks: IVec3::new(4, 6, 4), ..Default::default() };
+        let w = generate_world(&p);
+        let mut rng = crate::rng::Rng::new(5);
+        let size = (p.chunks * 32).as_vec3();
+        let (mut hits, mut t_new, mut t_old) = (0, 0u128, 0u128);
+        for _ in 0..4000 {
+            let c = Vec3::new(rng.f32() * (size.x + 8.0) - 4.0, rng.f32() * size.y, rng.f32() * (size.z + 8.0) - 4.0);
+            let e = Vec3::new(1.0 + rng.f32() * 6.0, 1.0 + rng.f32() * 17.0, 1.0 + rng.f32() * 6.0);
+            let t = std::time::Instant::now();
+            let a = box_collides(&w, c, c + e);
+            t_new += t.elapsed().as_nanos();
+            let t = std::time::Instant::now();
+            let b = box_collides_cells(&w, c, c + e);
+            t_old += t.elapsed().as_nanos();
+            assert_eq!(a, b, "box {c} + {e}");
+            hits += a as i32;
+        }
+        assert!(hits > 400 && hits < 3600, "a mix of free and blocked boxes: {hits}");
+        println!("box query: {hits}/4000 blocked, bricks {} µs, cells {} µs", t_new / 1000, t_old / 1000);
+    }
+
+    /// The placement guard covers the whole body (0.6 × 1.7 m) and lets a
+    /// block touch it from outside.
+    #[test]
+    fn placement_guard_covers_body() {
+        let p = Player::new(Vec3::new(20.5, 10.0, 20.5)); // box x/z 17.5..23.5, y 10..27
+        let c = |x, y, z| [IVec3::new(x, y, z)];
+        assert!(p.overlaps_cells(&c(17, 10, 20)), "left shoulder edge cell");
+        assert!(p.overlaps_cells(&c(23, 26, 23)), "top corner cell");
+        assert!(!p.overlaps_cells(&c(23, 27, 20)), "on the head: only touches");
+        assert!(!p.overlaps_cells(&c(16, 12, 20)), "beside the body");
+        assert!(!p.overlaps_cells(&c(20, 9, 20)), "under the feet");
     }
 
     /// In a deep pool the player sinks slowly, swims up with jump held and

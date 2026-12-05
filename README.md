@@ -86,7 +86,7 @@ These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. Frame times on the
 | 5 cm | 11.1 ms | 8.9 ms | 4.6 ms |
 | 2.5 cm (default) | 15.9 ms | 11.2 ms | 5.3 ms |
 
-Full quality includes shadows, ambient occlusion and temporal anti-aliasing (which costs under 0.5 ms). Looking down into the creek from close by costs more, about 22 ms at 2.5 cm, because shadow rays start under the water; 24,000 spray particles add about 0.1 ms. A simulation tick usually takes 1–3 ms. Large edits at 2.5 cm, such as cutting a bridge or digging a pit several metres wide, can still take about 0.2 s in one tick.
+Full quality includes shadows, ambient occlusion and temporal anti-aliasing (which costs under 0.5 ms). Looking down into the creek from close by costs a little more, about 16 ms at 2.5 cm (rays cross all-water bricks in one step); 24,000 spray particles add about 0.1 ms. A simulation tick usually takes 1–3 ms. Large edits at 2.5 cm, such as cutting a bridge or digging a pit several metres wide, can still take about 0.2 s in one tick.
 
 ## Project layout
 

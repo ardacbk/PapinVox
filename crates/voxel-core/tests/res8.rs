@@ -45,3 +45,29 @@ fn placed_water_counts_at_1_25cm() {
     let floor: i64 = (0..4).flat_map(|x| (0..4).map(move |z| (x, z))).map(|(x, z)| wt.vol(IVec3::new(1 + x, 1, 1 + z)) as i64).sum();
     assert!(floor > 0, "water reached the floor");
 }
+
+/// The placement guard scales with the voxel size: at 1.25 cm the player is
+/// 48 cells wide and 136 tall, and a block at the shoulder is refused.
+#[test]
+fn placement_guard_at_1_25cm() {
+    voxel_core::set_res(R);
+    let p = voxel_core::player::Player::new(voxel_core::glam::Vec3::new(100.0, 50.0, 100.0));
+    assert!(p.overlaps_cells(&[IVec3::new(77, 60, 100)]), "shoulder, 23 cells out");
+    assert!(p.overlaps_cells(&[IVec3::new(100, 185, 100)]), "head, 135 cells up");
+    assert!(!p.overlaps_cells(&[IVec3::new(75, 60, 100)]), "beside the body");
+}
+
+/// Walking cost at 1.25 cm: µs per player step on flat ground (printed).
+#[test]
+fn walk_step_cost_at_1_25cm() {
+    let w = rock(IVec3::new(4, 7, 4), (IVec3::new(0, 16, 0), IVec3::new(128, 220, 128)));
+    let mut p = voxel_core::player::Player::new(voxel_core::glam::Vec3::new(40.0, 16.0, 40.0));
+    let wish = voxel_core::glam::Vec3::new(1.0, 0.0, 0.7).normalize() * 4.0 / voxel_core::voxel_size_m();
+    let t = std::time::Instant::now();
+    for i in 0..240 {
+        p.step(&w, wish, i % 60 == 0, 1.0 / 60.0);
+    }
+    let us = t.elapsed().as_micros() as f64 / 240.0;
+    println!("walk at 1.25 cm: {us:.1} µs per step, feet at {}", p.pos);
+    assert!(p.pos.x > 50.0, "walked");
+}

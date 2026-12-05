@@ -205,14 +205,8 @@ impl App {
             if cells.contains(&cc) {
                 return;
             }
-            if let Some(pl) = &self.player {
-                let (lo, hi) = (pl.pos - Vec3::new(3.0, 0.0, 3.0), pl.pos + Vec3::new(3.0, 17.0, 3.0));
-                if cells.iter().any(|c| {
-                    let f = c.as_vec3();
-                    f.x + 1.0 > lo.x && f.x < hi.x && f.y + 1.0 > lo.y && f.y < hi.y && f.z + 1.0 > lo.z && f.z < hi.z
-                }) {
-                    return;
-                }
+            if self.player.as_ref().is_some_and(|pl| pl.overlaps_cells(&cells)) {
+                return;
             }
         }
         let op_id = self.next_op;
@@ -1244,7 +1238,7 @@ fn bench() {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let csv_path = format!("bench/bench_{stamp}.csv");
     let mut csv = format!(
-        "# gpu={} backend={:?} driver={} {} res={}x{} cpus={} os={} seed={} gen=v{}
+        "# gpu={} backend={:?} driver={} {} res={}x{} cpus={} os={} seed={} gen=v{} voxel_cm={} vres={} source={}
 profile,frame,ms
 ",
         info.name,
@@ -1256,8 +1250,12 @@ profile,frame,ms
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
         std::env::consts::OS,
         app.params.seed,
-        voxel_core::gen::GENERATOR_VERSION
+        voxel_core::gen::GENERATOR_VERSION,
+        voxel_core::voxel_size_m() * 100.0,
+        app.params.res,
+        source_id()
     );
+    println!("kaynak: {} | voxel {} cm", source_id(), voxel_core::voxel_size_m() * 100.0);
     // looking down into the stream: the water-shading worst case
     let wx = mid.x - 90.0 * app.params.res as f32;
     let wz = voxel_core::gen::stream_center_z(&app.params, wx);
@@ -1366,6 +1364,25 @@ profile,frame,ms
     match std::fs::write(&csv_path, csv) {
         Ok(_) => println!("ham kare süreleri: {csv_path}"),
         Err(e) => eprintln!("csv yazılamadı: {e}"),
+    }
+}
+
+/// Source revision for bench records: short commit, plus the number of
+/// changed tracked files when the tree is dirty ("?" outside a git checkout).
+fn source_id() -> String {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    match git(&["rev-parse", "--short=12", "HEAD"]) {
+        Some(rev) => {
+            let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).map_or(0, |s| s.lines().count());
+            if dirty > 0 {
+                format!("{rev}+{dirty}-degisik")
+            } else {
+                rev
+            }
+        }
+        None => "?".into(),
     }
 }
 

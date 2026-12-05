@@ -201,7 +201,12 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
         if (entry == 0u && h.water_t >= 0.0 && h.water_x < 0.0) {
             h.water_x = t; // left the water into an empty brick
         }
-        if (g == 0u) {
+        // all-water group or brick: nothing to hit inside, note the water
+        // entry and cross it in one step (32 or 8 cells)
+        let water_g = ibase == 0u && g == (UNIFORM_BIT | MAT_WATER);
+        let water_b = entry == (UNIFORM_BIT | MAT_WATER);
+        if (water_b && h.water_t < 0.0) { h.water_t = t; }
+        if (g == 0u || water_g) {
             // step over the whole empty group of 4x4x4 bricks
             steps += 1u;
             if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
@@ -219,7 +224,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
             }
             continue;
         }
-        if (entry != 0u) {
+        if (entry != 0u && !water_b) {
             let base = bcell * 8;
             var c = clamp(cell_at(o + d * t, step) - base, vec3<i32>(0), vec3<i32>(7));
             var tc = t;

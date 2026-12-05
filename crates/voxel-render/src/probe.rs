@@ -493,4 +493,75 @@ mod tests {
         eprintln!("P09-T03 GPU: {} ışın, uyuşmayan {bad}", rays.len());
         assert_eq!(bad, 0);
     }
+
+    /// All-water groups (32³) and bricks are crossed in one step on the GPU:
+    /// water entry/exit and the first opaque hit must still match the CPU
+    /// reference, from inside the water, from above the world and grazing,
+    /// across an air bubble, a stone pillar and the world edge.
+    #[test]
+    fn gpu_water_full_groups() {
+        use voxel_core::material::ids::{STONE, WATER};
+        use voxel_core::raycast::water_segment_reference;
+        use voxel_core::world::{EditShape, World, AIR};
+        let Ok((device, queue, _)) = headless_device() else {
+            eprintln!("tam su grubu GPU testi atlandı: GPU yok");
+            return;
+        };
+        let mut w = World::new();
+        for z in 0..2 {
+            for y in 0..2 {
+                for x in 0..2 {
+                    w.ensure_chunk(IVec3::new(x, y, z));
+                }
+            }
+        }
+        w.apply_edit(1, EditShape::Box { min: IVec3::ZERO, max: IVec3::new(64, 4, 64) }, STONE);
+        w.apply_edit(2, EditShape::Box { min: IVec3::new(0, 4, 0), max: IVec3::new(64, 64, 64) }, WATER);
+        w.apply_edit(3, EditShape::Box { min: IVec3::new(10, 4, 10), max: IVec3::new(14, 40, 14) }, STONE);
+        w.apply_edit(4, EditShape::Box { min: IVec3::new(16, 16, 40), max: IVec3::new(24, 24, 48) }, AIR);
+        let dims = IVec3::splat(8);
+        let grid = GpuGrid::from_world(&w, IVec3::ZERO, dims);
+        let uniform_water = grid.groups.iter().filter(|&&g| g == voxel_core::raycast::UNIFORM_BIT | WATER as u32).count();
+        assert!(uniform_water > 0, "the scene must contain all-water groups");
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        let origins = [Vec3::new(40.5, 50.5, 40.5), Vec3::new(20.3, 20.2, 44.1), Vec3::new(30.5, 70.0, 30.5), Vec3::new(-5.0, 33.0, 31.7)];
+        let mut rays = vec![];
+        for &o in &origins {
+            for _ in 0..500 {
+                let d = Vec3::new(rnd(), rnd(), rnd());
+                if d.length() > 0.1 {
+                    rays.push((o, d.normalize()));
+                }
+            }
+            for d in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z] {
+                rays.push((o, d));
+            }
+        }
+        let gpu = probe_water(&device, &queue, &grid, &rays);
+        let mut bad = 0;
+        for (i, &(o, d)) in rays.iter().enumerate() {
+            let (e, x, r) = water_segment_reference(&w, IVec3::ZERO, dims * 8, o, d, 10_000);
+            let (ge, gx, gt, gm) = gpu[i];
+            let close = |a: f32, b: f32| (a < 0.0 && b < 0.0) || (a - b).abs() <= 0.01;
+            let hit_ok = match r {
+                RayResult::Hit(h) => gm == h.material as i32 && close(h.t, gt),
+                RayResult::Miss => gm == -1,
+                RayResult::StepLimit => gm == -2,
+            };
+            if !(close(e, ge) && close(x, gx) && hit_ok) {
+                bad += 1;
+                if bad < 5 {
+                    eprintln!("  tam su grubu farklı: o={o} d={d}: cpu ({e}, {x}, {r:?}) gpu ({ge}, {gx}, {gt}, {gm})");
+                }
+            }
+        }
+        eprintln!("tam su grubu GPU: {} ışın, {uniform_water} tam su grubu, uyuşmayan {bad}", rays.len());
+        assert_eq!(bad, 0);
+    }
 }
