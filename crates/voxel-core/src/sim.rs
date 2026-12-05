@@ -381,9 +381,10 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
     s
 }
 
-/// Save header written by the demo: `# seed <seed> gen-v<version> place-support=<0|1>`.
+/// Save header written by the demo:
+/// `# seed <seed> gen-v<version> place-support=<0|1> res=<cells per 10 cm>`.
 pub fn save_header(seed: u32, support_on_place: bool) -> String {
-    format!("# seed {seed} gen-v{} place-support={}\n", crate::gen::GENERATOR_VERSION, support_on_place as u8)
+    format!("# seed {seed} gen-v{} place-support={} res={}\n", crate::gen::GENERATOR_VERSION, support_on_place as u8, crate::res())
 }
 
 /// The run option stored in the header (absent = off).
@@ -401,6 +402,15 @@ pub fn check_save_header(text: &str) -> Result<u32, String> {
     let ver: u32 = t.get(3).and_then(|v| v.strip_prefix("gen-v")).and_then(|v| v.parse().ok()).ok_or("başlıkta üretici sürümü okunamadı")?;
     if ver != crate::gen::GENERATOR_VERSION {
         return Err(format!("desteklenmeyen kayıt: üretici v{ver}, bu sürüm v{}; dosya değiştirilmedi", crate::gen::GENERATOR_VERSION));
+    }
+    // edits are stored in cells, so a save only replays at its own voxel size (absent = 10 cm)
+    let res: i32 = t.iter().find_map(|v| v.strip_prefix("res=")).and_then(|v| v.parse().ok()).unwrap_or(1);
+    if res != crate::res() {
+        return Err(format!(
+            "kayıt {:.1} cm voxel ile alınmış, şu an {:.1} cm; `--res {res}` ile açın (dosya değiştirilmedi)",
+            10.0 / res as f32,
+            10.0 / crate::res() as f32
+        ));
     }
     Ok(seed)
 }
@@ -621,6 +631,10 @@ mod tests {
         let e = check_save_header(old).unwrap_err();
         assert!(e.contains("v1"), "{e}");
         assert!(check_save_header("0 0 edit 1 0 cell 1 2 3").is_err());
+        // another voxel size: refused with the flag to use
+        let fine = ok.replace("res=1", "res=4");
+        let e = check_save_header(&fine).unwrap_err();
+        assert!(e.contains("--res 4"), "{e}");
     }
 
     /// Optional rule: unsupported placed builds fall; default keeps them (sandbox).

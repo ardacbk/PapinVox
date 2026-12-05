@@ -913,48 +913,42 @@ fn shots(dir: &str) {
         take(&mut app, &mut renderer, "06b_tahta_su_altindan", cam, 0);
     }
 
-    if r > 1 {
-        // the remaining scenes use 10 cm coordinates; the scale comparison stops here
-        println!(
-            "sim: worst tick {} us (edit {} / support {} / water {} / rigid {})",
-            app.sim.counters.max_tick_us,
-            app.sim.counters.max_edit_us,
-            app.sim.counters.max_support_us,
-            app.sim.counters.max_water_us,
-            app.sim.counters.max_rigid_us
-        );
-        return;
-    }
     // Walking: drop a player on the bank and walk 4 s downhill towards the water.
-    let sx = mid.x as i32 - 200;
-    let sz = bridge_z as i32 - 120;
+    let rf = r as f32;
+    let vm = voxel_core::voxel_size_m();
+    let sx = mid.x as i32 - 200 * r;
+    let sz = bridge_z as i32 - 120 * r;
     let (sh, _) = voxel_core::gen::column(&app.params, sx, sz);
-    let mut pl = Player::new(Vec3::new(sx as f32 + 0.5, sh as f32 + 30.0, sz as f32 + 0.5));
+    let mut pl = Player::new(Vec3::new(sx as f32 + 0.5, sh as f32 + 30.0 * rf, sz as f32 + 0.5));
     let dir = Vec3::new(0.5, 0.0, 1.0).normalize();
     let start = pl.pos;
     let mut max_y_drop = 0.0f32;
     for _ in 0..240 {
         let y0 = pl.pos.y;
-        pl.step(&app.sim.world, dir * 40.0, false, 1.0 / 60.0);
+        pl.step(&app.sim.world, dir * 40.0 * rf, false, 1.0 / 60.0);
         max_y_drop = max_y_drop.max(y0 - pl.pos.y);
     }
     let inside = pl.collides_at(&app.sim.world, pl.pos);
     println!(
         "walk: {:.1} m horizontal, on_ground {}, inside solid {}, from y {:.1} to {:.1} m",
-        (Vec3::new(pl.pos.x, 0.0, pl.pos.z) - Vec3::new(start.x, 0.0, start.z)).length() * 0.1,
+        (Vec3::new(pl.pos.x, 0.0, pl.pos.z) - Vec3::new(start.x, 0.0, start.z)).length() * vm,
         pl.on_ground,
         inside,
-        start.y * 0.1,
-        pl.pos.y * 0.1
+        start.y * vm,
+        pl.pos.y * vm
     );
     let eye = pl.eye();
-    take(&mut app, &mut renderer, "07_yurume_goz_hizasi", Camera::look_at(eye, eye + dir * 100.0 - Vec3::Y * 12.0, 75.0), 0);
+    take(&mut app, &mut renderer, "07_yurume_goz_hizasi", Camera::look_at(eye, eye + (dir * 100.0 - Vec3::Y * 12.0) * rf, 75.0), 0);
 
     // Rigid bodies (P06): an L-shaped brick block and a spinning plank slab dropped on a slope.
     use voxel_core::body::VoxelBody;
     use voxel_core::glam::Quat;
     use voxel_core::material::ids;
-    let (px, pz) = (sx + 60, sz + 40);
+    let (px, pz) = (sx + 60 * r, sz + 40 * r);
+    // body shapes are laid out in 10 cm blocks of r³ cells
+    let expand = |cells: Vec<(IVec3, u16)>| -> Vec<(IVec3, u16)> {
+        cells.into_iter().flat_map(|(c, m)| (0..r * r * r).map(move |i| (c * r + IVec3::new(i % r, (i / r) % r, i / (r * r)), m))).collect()
+    };
     let (gh, _) = voxel_core::gen::column(&app.params, px, pz);
     let mut l_cells = vec![];
     for z in 0..5 {
@@ -968,17 +962,17 @@ fn shots(dir: &str) {
     }
     let l_block = VoxelBody::from_local(
         0,
-        IVec3::new(20, 18, 5),
-        &l_cells,
-        Vec3::new(px as f32, gh as f32 + 45.0, pz as f32),
+        IVec3::new(20, 18, 5) * r,
+        &expand(l_cells),
+        Vec3::new(px as f32, gh as f32 + 45.0 * rf, pz as f32),
         Quat::from_euler(voxel_core::glam::EulerRot::XYZ, 0.3, 0.6, 0.2),
     );
     let slab_cells: Vec<_> = (0..24 * 2 * 14).map(|i| (IVec3::new(i % 24, (i / 24) % 2, i / 48), ids::PLANKS)).collect();
     let mut slab = VoxelBody::from_local(
         0,
-        IVec3::new(24, 2, 14),
-        &slab_cells,
-        Vec3::new(px as f32 + 30.0, gh as f32 + 60.0, pz as f32 + 10.0),
+        IVec3::new(24, 2, 14) * r,
+        &expand(slab_cells),
+        Vec3::new(px as f32 + 30.0 * rf, gh as f32 + 60.0 * rf, pz as f32 + 10.0 * rf),
         Quat::from_rotation_z(0.5),
     );
     slab.angvel = Vec3::new(1.5, 0.5, 4.0);
@@ -991,7 +985,7 @@ fn shots(dir: &str) {
     let up = app.grid.update(&app.sim.world, &dirty);
     renderer.apply_upload(&device, &queue, &app.grid, &up);
     let drop = Vec3::new(px as f32, gh as f32, pz as f32);
-    let bcam = Camera::look_at(drop + Vec3::new(50.0, 33.0, 21.0), drop + Vec3::new(-10.0, 6.0, 6.0), 60.0);
+    let bcam = Camera::look_at(drop + Vec3::new(50.0, 33.0, 21.0) * rf, drop + Vec3::new(-10.0, 6.0, 6.0) * rf, 60.0);
     take(&mut app, &mut renderer, "08_govdeler_donerek_dusuyor", bcam.clone(), 0);
     let mut n = 0;
     while app.sim.bodies.iter().any(|b| !b.sleeping) && n < 900 {
@@ -1009,6 +1003,14 @@ fn shots(dir: &str) {
         app.sim.bodies.iter().all(|b| b.sleeping),
         tilts,
         app.sim.rigid.stats.max_step_us
+    );
+    println!(
+        "sim: worst tick {} us (edit {} / support {} / water {} / rigid {})",
+        app.sim.counters.max_tick_us,
+        app.sim.counters.max_edit_us,
+        app.sim.counters.max_support_us,
+        app.sim.counters.max_water_us,
+        app.sim.counters.max_rigid_us
     );
 }
 
@@ -1146,12 +1148,14 @@ profile,frame,ms
     }
 }
 
+/// Demo voxel size: 4 cells per 10 cm = 2.5 cm.
+const DEFAULT_RES: i32 = 4;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm)
-    if let Some(r) = args.iter().position(|a| a == "--res").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()) {
-        voxel_core::set_res(r);
-    }
+    // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm); default 2.5 cm
+    let r = args.iter().position(|a| a == "--res").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_RES);
+    voxel_core::set_res(r);
     if args.iter().any(|a| a == "--bench") {
         bench();
         return;
