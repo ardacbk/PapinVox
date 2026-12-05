@@ -1,0 +1,15 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  core:
+    # GPU-free: core tests + WGSL validation (naga) + headless determinism run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked -p voxel-core -p voxel-render
+      - run: cargo run --release --locked -p voxel-core --bin headless
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked --workspace

@@ -507,4 +507,32 @@ mod tests {
         // the mirror reflects the edit
         assert_eq!(g.material_local(target.with_y(top)), AIR);
     }
+
+    /// P04-T01: place on each of the six faces of one block via ray picking.
+    #[test]
+    fn six_faces_place_only_neighbours() {
+        let mut w = World::new();
+        w.ensure_chunk(IVec3::ZERO);
+        let c = IVec3::new(16, 16, 16);
+        w.apply_edit(1, EditShape::Cell(c), STONE);
+        let before = w.material_counts();
+        let mut placed = std::collections::HashSet::new();
+        let dirs = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+        for (i, d) in dirs.iter().enumerate() {
+            let g = GpuGrid::from_world(&w, IVec3::ZERO, IVec3::splat(4));
+            let o = (c + *d * 10).as_vec3() + Vec3::splat(0.5);
+            let h = g.raycast(o, -d.as_vec3(), 1000).hit().unwrap();
+            assert_eq!(h.cell, c);
+            assert_eq!(h.normal, *d);
+            let target = h.cell + h.normal;
+            w.apply_edit(10 + i as u64, EditShape::Cell(target), PLANKS);
+            placed.insert(target);
+        }
+        let after = w.material_counts();
+        assert_eq!(after.get(&PLANKS).copied().unwrap_or(0), 6);
+        assert_eq!(before.get(&STONE), after.get(&STONE));
+        for d in dirs {
+            assert!(placed.contains(&(c + d)));
+        }
+    }
 }

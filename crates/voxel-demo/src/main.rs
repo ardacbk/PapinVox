@@ -691,8 +691,64 @@ fn shots(dir: &str) {
     println!("landed after {} more ticks; water cells before {} after {} (conserved: {})", n, water_before, water_after, water_before == water_after);
 }
 
+/// Fixed camera path benchmark at 1920x1080 (P11 seed): `voxel-demo --bench`.
+fn bench() {
+    let app = App::new();
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).expect("adapter");
+    let info = adapter.get_info();
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adapter.limits(), memory_hints: Default::default() },
+        None,
+    ))
+    .expect("device");
+    let (w, h) = (1920u32, 1080u32);
+    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = Renderer::new(&device, &queue, fmt, &app.grid, (w, h));
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let mid = (app.params.chunks * 32).as_vec3() * 0.5;
+    let mut settings = FrameSettings::default();
+    println!("bench: {} ({:?}, {} {}), {}x{}", info.name, info.backend, info.driver, info.driver_info, w, h);
+    for (label, scale, shadows, ao) in [("tam kalite", 1.0f32, true, true), ("gölgesiz", 1.0, false, true), ("0.5 ölçek", 0.5, true, true)] {
+        renderer.render_scale = scale;
+        renderer.resize(&device, (w, h));
+        settings.shadows = shadows;
+        settings.ao = ao;
+        let mut times = vec![];
+        for f in 0..(15 + 240) {
+            let a = f as f32 / 240.0 * std::f32::consts::TAU;
+            let pos = mid + Vec3::new(a.cos() * 260.0, 120.0 + (a * 2.0).sin() * 40.0, a.sin() * 260.0);
+            let cam = Camera::look_at(pos, Vec3::new(mid.x, 110.0, mid.z), 70.0);
+            let t = Instant::now();
+            renderer.render(&device, &queue, &view, &cam, w as f32 / h as f32, &settings, f);
+            device.poll(wgpu::Maintain::Wait);
+            if f >= 15 {
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let avg = times.iter().sum::<f64>() / times.len() as f64;
+        let pct = |p: f64| times[((times.len() as f64 - 1.0) * p) as usize];
+        println!("  {label:>10}: ort {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | iç çözünürlük {}x{}", 1000.0 / avg, pct(0.95), pct(0.99), renderer.internal_size.0, renderer.internal_size.1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--bench") {
+        bench();
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--shot") {
         shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
         return;
