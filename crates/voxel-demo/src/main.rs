@@ -15,6 +15,7 @@ use std::time::Instant;
 use glam::{IVec3, Vec3};
 use voxel_core::gen::{generate_world, GenParams};
 use voxel_core::material::{catalog, PLACEABLE};
+use voxel_core::player::{Player, EYE};
 use voxel_core::raycast::GpuGrid;
 use voxel_core::sim::{parse_replay, write_replay, Command, FixedClock, Sim, DT};
 use voxel_core::world::{EditShape, AIR};
@@ -62,6 +63,8 @@ struct App {
     frame_times: Vec<f32>,
     last_title: Instant,
     status: String,
+    /// Walking mode (F); None = free-fly camera.
+    player: Option<Player>,
 }
 
 impl App {
@@ -112,6 +115,7 @@ impl App {
             frame_times: Vec::with_capacity(512),
             last_title: Instant::now(),
             status: String::new(),
+            player: None,
         }
     }
 
@@ -132,11 +136,21 @@ impl App {
             (h.cell + h.normal, PLACEABLE[self.mat_idx])
         };
         let shape = if self.brush <= 0 { EditShape::Cell(center) } else { EditShape::Sphere { center, radius: self.brush as f32 + 0.5 } };
-        // never place material inside the camera
+        // never place material inside the camera or the walking player
         if !dig {
             let cc = self.cam.pos.floor().as_ivec3();
-            if shape.cells().contains(&cc) {
+            let cells = shape.cells();
+            if cells.contains(&cc) {
                 return;
+            }
+            if let Some(pl) = &self.player {
+                let (lo, hi) = (pl.pos - Vec3::new(3.0, 0.0, 3.0), pl.pos + Vec3::new(3.0, 17.0, 3.0));
+                if cells.iter().any(|c| {
+                    let f = c.as_vec3();
+                    f.x + 1.0 > lo.x && f.x < hi.x && f.y + 1.0 > lo.y && f.y < hi.y && f.z + 1.0 > lo.z && f.z < hi.z
+                }) {
+                    return;
+                }
             }
         }
         let op_id = self.next_op;
@@ -182,6 +196,13 @@ impl App {
         if k(KeyCode::KeyA) { v -= r; }
         if k(KeyCode::Space) { v += Vec3::Y; }
         if k(KeyCode::KeyC) || k(KeyCode::ControlLeft) { v -= Vec3::Y; }
+        if let Some(pl) = &mut self.player {
+            let mut h = Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
+            h *= if k(KeyCode::ShiftLeft) { 65.0 } else { 40.0 }; // 4 m/s walk, 6.5 m/s run
+            pl.step(&self.sim.world, h, k(KeyCode::Space), dt);
+            self.cam.pos = pl.eye();
+            return;
+        }
         let speed = if k(KeyCode::ShiftLeft) { 160.0 } else { 45.0 }; // cells/s
         self.cam.pos += v.normalize_or_zero() * speed * dt;
         let max = (self.params.chunks * 32).as_vec3();
@@ -347,6 +368,20 @@ impl App {
             KeyCode::F2 => self.settings.debug_mode = 1,
             KeyCode::F3 => self.settings.debug_mode = 2,
             KeyCode::F4 => self.settings.debug_mode = 3,
+            KeyCode::KeyF => {
+                if self.player.take().is_none() {
+                    let mut pl = Player::new(self.cam.pos - Vec3::Y * EYE);
+                    let mut n = 0;
+                    while pl.collides_at(&self.sim.world, pl.pos) && n < 400 {
+                        pl.pos.y += 1.0;
+                        n += 1;
+                    }
+                    self.player = Some(pl);
+                    self.status = "yürüme modu".into();
+                } else {
+                    self.status = "serbest kamera".into();
+                }
+            }
             KeyCode::KeyG => self.settings.shadows = !self.settings.shadows,
             KeyCode::KeyO => self.settings.ao = !self.settings.ao,
             KeyCode::F5 => self.save(),
@@ -689,6 +724,31 @@ fn shots(dir: &str) {
     take(&mut app, &mut renderer, "06_kopru_dereye_dustu", bcam, 0);
     let water_after = app.sim.world.material_counts().get(&voxel_core::material::ids::WATER).copied().unwrap_or(0);
     println!("landed after {} more ticks; water cells before {} after {} (conserved: {})", n, water_before, water_after, water_before == water_after);
+
+    // Walking: drop a player on the bank and walk 4 s downhill towards the water.
+    let sx = mid.x as i32 - 200;
+    let sz = bridge_z as i32 - 120;
+    let (sh, _) = voxel_core::gen::column(&app.params, sx, sz);
+    let mut pl = Player::new(Vec3::new(sx as f32 + 0.5, sh as f32 + 30.0, sz as f32 + 0.5));
+    let dir = Vec3::new(0.5, 0.0, 1.0).normalize();
+    let start = pl.pos;
+    let mut max_y_drop = 0.0f32;
+    for _ in 0..240 {
+        let y0 = pl.pos.y;
+        pl.step(&app.sim.world, dir * 40.0, false, 1.0 / 60.0);
+        max_y_drop = max_y_drop.max(y0 - pl.pos.y);
+    }
+    let inside = pl.collides_at(&app.sim.world, pl.pos);
+    println!(
+        "walk: {:.1} m horizontal, on_ground {}, inside solid {}, from y {:.1} to {:.1} m",
+        (Vec3::new(pl.pos.x, 0.0, pl.pos.z) - Vec3::new(start.x, 0.0, start.z)).length() * 0.1,
+        pl.on_ground,
+        inside,
+        start.y * 0.1,
+        pl.pos.y * 0.1
+    );
+    let eye = pl.eye();
+    take(&mut app, &mut renderer, "07_yurume_goz_hizasi", Camera::look_at(eye, eye + dir * 100.0 - Vec3::Y * 12.0, 75.0), 0);
 }
 
 /// Fixed camera path benchmark at 1920x1080 (P11 seed): `voxel-demo --bench`.

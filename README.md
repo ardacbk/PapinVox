@@ -20,6 +20,7 @@ cargo test --release --workspace             # 22 test, GPU gerekmez
 | --- | --- |
 | Tıkla / Esc | Fareyi yakala / bırak |
 | WASD, Space, C, Shift | Serbest kamera (Shift hızlı) |
+| F | Yürüme modu (yerçekimi, zıplama, 0,5 m'ye kadar otomatik basamak) |
 | Sol / Sağ tık (basılı tut = tekrar) | Kaz / malzeme ekle |
 | 1–9, tekerlek | Malzeme (taş, toprak, çimen, kum, tahta, kütük, tuğla, ışık taşı, su) |
 | `[` `]` | Fırça yarıçapı (0 = tek hücre) |

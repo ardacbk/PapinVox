@@ -1,0 +1,183 @@
+//! Walking player: kinematic AABB vs the voxel grid (P06 precursor).
+//! Rapier will own dynamic bodies; a kinematic controller is a common, cheap
+//! choice for the player itself and keeps the grid as the single truth.
+
+use crate::material::blocks_ray;
+use crate::world::World;
+use glam::{IVec3, Vec3};
+
+pub const HALF_W: f32 = 3.0; // 0.6 m wide
+pub const HEIGHT: f32 = 17.0; // 1.7 m
+pub const EYE: f32 = 15.5;
+pub const STEP_UP: i32 = 5; // auto-climb 0.5 m (10 cm terrain steps)
+pub const GRAVITY: f32 = 98.1; // cells/s²
+pub const JUMP_V: f32 = 42.0; // ≈ 0.9 m jump
+const SUB: f32 = 0.25;
+
+#[derive(Clone, Debug)]
+pub struct Player {
+    /// Feet centre, global cell units.
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub on_ground: bool,
+}
+
+pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
+    let lo = min.floor().as_ivec3();
+    let hi = (max - Vec3::splat(1e-4)).floor().as_ivec3();
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let p = IVec3::new(x, y, z);
+                if !world.is_loaded(p) || blocks_ray(world.material(p)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+impl Player {
+    pub fn new(pos: Vec3) -> Self {
+        Self { pos, vel: Vec3::ZERO, on_ground: false }
+    }
+
+    pub fn eye(&self) -> Vec3 {
+        self.pos + Vec3::Y * EYE
+    }
+
+    fn bounds(p: Vec3) -> (Vec3, Vec3) {
+        (p - Vec3::new(HALF_W, 0.0, HALF_W), p + Vec3::new(HALF_W, HEIGHT, HALF_W))
+    }
+
+    pub fn collides_at(&self, world: &World, p: Vec3) -> bool {
+        let (a, b) = Self::bounds(p);
+        box_collides(world, a, b)
+    }
+
+    /// `wish`: desired horizontal velocity (cells/s).
+    pub fn step(&mut self, world: &World, wish: Vec3, jump: bool, dt: f32) {
+        self.vel.x = wish.x;
+        self.vel.z = wish.z;
+        if jump && self.on_ground {
+            self.vel.y = JUMP_V;
+        }
+        self.vel.y = (self.vel.y - GRAVITY * dt).max(-300.0);
+        let was_ground = self.on_ground;
+        self.on_ground = false;
+        // vertical
+        let dy = self.vel.y * dt;
+        let n = (dy.abs() / SUB).ceil().max(1.0) as i32;
+        for _ in 0..n {
+            let np = self.pos + Vec3::Y * (dy / n as f32);
+            if self.collides_at(world, np) {
+                if self.vel.y < 0.0 {
+                    self.on_ground = true;
+                    // settle onto the cell boundary below
+                    self.pos.y = self.pos.y.floor().max(np.y.ceil());
+                    if self.collides_at(world, self.pos) {
+                        self.pos.y = np.y.ceil() + 0.0;
+                    }
+                }
+                self.vel.y = 0.0;
+                break;
+            }
+            self.pos = np;
+        }
+        // horizontal, per axis, with step-up when grounded
+        for axis in [0usize, 2] {
+            let d = self.vel[axis] * dt;
+            if d == 0.0 {
+                continue;
+            }
+            let n = (d.abs() / SUB).ceil().max(1.0) as i32;
+            for _ in 0..n {
+                let mut np = self.pos;
+                np[axis] += d / n as f32;
+                if !self.collides_at(world, np) {
+                    self.pos = np;
+                    continue;
+                }
+                let mut climbed = false;
+                if self.on_ground || was_ground {
+                    for k in 1..=STEP_UP {
+                        let up = np + Vec3::Y * k as f32;
+                        if !self.collides_at(world, up) && !self.collides_at(world, self.pos + Vec3::Y * k as f32) {
+                            self.pos = Vec3::new(up.x, up.y.floor(), up.z);
+                            climbed = true;
+                            break;
+                        }
+                    }
+                }
+                if !climbed {
+                    self.vel[axis] = 0.0;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material::ids::*;
+    use crate::world::EditShape;
+
+    fn arena() -> World {
+        let mut w = World::new();
+        for z in 0..3 {
+            for y in 0..2 {
+                for x in 0..3 {
+                    w.ensure_chunk(IVec3::new(x, y, z));
+                }
+            }
+        }
+        w.apply_edit(1, EditShape::Box { min: IVec3::new(0, 0, 0), max: IVec3::new(96, 10, 96) }, STONE);
+        // a wall at x = 50..54 across the whole arena, 3 m tall
+        w.apply_edit(2, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, STONE);
+        w
+    }
+
+    fn walk(w: &World, start: Vec3, secs: f32) -> Player {
+        let mut p = Player::new(start);
+        for _ in 0..(secs * 60.0) as i32 {
+            p.step(w, Vec3::new(40.0, 0.0, 0.0), false, 1.0 / 60.0);
+        }
+        p
+    }
+
+    /// P06-T01 analogue: a full wall stops the player…
+    #[test]
+    fn wall_blocks() {
+        let w = arena();
+        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x + HALF_W <= 50.0 + 1e-3, "x = {}", p.pos.x);
+        assert!(p.on_ground);
+    }
+
+    /// …and a 1 m wide, 2 m tall dug opening lets it through.
+    #[test]
+    fn opening_lets_through() {
+        let mut w = arena();
+        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 43), max: IVec3::new(54, 30, 53) }, AIR);
+        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x > 60.0, "x = {}", p.pos.x);
+    }
+
+    /// 10 cm steps are climbed automatically; a 1 m ledge is not.
+    #[test]
+    fn steps_and_ledges() {
+        let mut w = arena();
+        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, AIR);
+        for i in 0..4 {
+            w.apply_edit(10 + i, EditShape::Box { min: IVec3::new(30 + i as i32 * 4, 10, 0), max: IVec3::new(96, 11 + i as i32, 96) }, DIRT);
+        }
+        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 2.0);
+        assert!(p.pos.x > 50.0 && p.pos.y >= 14.0 - 1e-3, "pos {}", p.pos);
+        w.apply_edit(20, EditShape::Box { min: IVec3::new(70, 14, 0), max: IVec3::new(96, 24, 96) }, STONE);
+        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x + HALF_W <= 70.0 + 1e-3, "pos {}", p.pos);
+    }
+}
