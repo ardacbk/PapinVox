@@ -2,9 +2,11 @@
 //!
 //! Everything here builds and tests without a GPU (P01-T04).
 
+pub mod body;
 pub mod gen;
 pub mod material;
 pub mod packed;
+pub mod physics;
 pub mod player;
 pub mod raycast;
 pub mod rng;

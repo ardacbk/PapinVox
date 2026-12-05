@@ -157,6 +157,31 @@ pub enum EditShape {
 }
 
 impl EditShape {
+    /// Half-open cell bounds `[min, max)` containing every covered cell.
+    pub fn bounds(&self) -> (IVec3, IVec3) {
+        match *self {
+            EditShape::Cell(c) => (c, c + IVec3::ONE),
+            EditShape::Sphere { center, radius } => {
+                let r = radius.ceil() as i32;
+                (center - IVec3::splat(r), center + IVec3::splat(r + 1))
+            }
+            EditShape::Box { min, max } => (min, max),
+        }
+    }
+
+    /// Same membership rule as [`EditShape::cells`].
+    pub fn contains(&self, p: IVec3) -> bool {
+        match *self {
+            EditShape::Cell(c) => p == c,
+            EditShape::Sphere { center, radius } => {
+                let d = p - center;
+                let r = radius.ceil() as i32;
+                d.abs().max_element() <= r && ((d.x * d.x + d.y * d.y + d.z * d.z) as f32) <= radius * radius
+            }
+            EditShape::Box { min, max } => p.cmpge(min).all() && p.cmplt(max).all(),
+        }
+    }
+
     /// Cells covered by the shape, in a deterministic order.
     pub fn cells(&self) -> Vec<IVec3> {
         match *self {

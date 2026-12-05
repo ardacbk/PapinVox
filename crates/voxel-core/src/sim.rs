@@ -69,6 +69,12 @@ pub struct Counters {
     pub detached_clusters: u64,
     pub detached_cells: u64,
     pub support_budget_hits: u64,
+    /// Cells dug out of moving bodies (they leave the world like dug terrain).
+    pub body_cells_dug: u64,
+    /// Bodies split into several parts by digging.
+    pub body_splits: u64,
+    /// Cells of bodies that fell below the kill plane.
+    pub cells_lost: u64,
 }
 
 /// Max cells explored per support search before treating a part as supported.
@@ -82,8 +88,11 @@ pub struct Sim {
     next_seq: u32,
     pub log: Vec<TimedCommand>,
     pub counters: Counters,
-    pub bodies: Vec<crate::support::FallingBody>,
+    /// Detached rigid bodies, sorted by id.
+    pub bodies: Vec<crate::body::VoxelBody>,
     next_body: u64,
+    /// Rapier side of the bodies (transient runtime data).
+    pub rigid: crate::physics::Physics,
     /// Enable support checks + falling (P07 core).
     pub physics: bool,
     /// Also check support of newly placed cells (unsupported builds fall). Off = sandbox building.
@@ -103,6 +112,7 @@ impl Sim {
             counters: Counters::default(),
             bodies: vec![],
             next_body: 1,
+            rigid: crate::physics::Physics::new(),
             physics: true,
             support_on_place: false,
             history: Default::default(),
@@ -140,8 +150,12 @@ impl Sim {
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
                             self.history.insert(*op_id, cs.cells.clone());
-                            self.spawn_detached(&cs);
+                            let detach = self.spawn_detached(&cs);
                             changes.push(cs);
+                            changes.extend(detach);
+                            if *material == crate::world::AIR {
+                                self.carve_bodies(shape);
+                            }
                         }
                         EditStatus::RejectedUnloaded => self.counters.commands_rejected += 1,
                         EditStatus::Duplicate => self.counters.commands_duplicate += 1,
@@ -156,8 +170,9 @@ impl Sim {
                         let cs = self.world.write_cells(&writes);
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
-                        self.spawn_detached(&cs);
+                        let detach = self.spawn_detached(&cs);
                         changes.push(cs);
+                        changes.extend(detach);
                     } else {
                         self.counters.commands_rejected += 1;
                     }
@@ -165,11 +180,17 @@ impl Sim {
             }
             self.log.push(TimedCommand { tick: self.tick, ..tc });
         }
-        // falling parts (temporary kinematic stand-in for Rapier)
-        for b in self.bodies.iter_mut() {
-            changes.extend(b.step(&mut self.world, DT as f32));
+        // rigid bodies (P06): collider sync at the accepted revision, then one step
+        if !self.bodies.is_empty() || !changes.is_empty() {
+            self.rigid.sync(&self.world, &changes, &self.bodies);
+            if !self.bodies.is_empty() {
+                self.rigid.step();
+                self.rigid.read_back(&mut self.bodies);
+                let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();
+                self.counters.cells_lost += lost;
+                self.bodies.retain(|b| b.pos.y >= crate::physics::KILL_Y_CELLS);
+            }
         }
-        self.bodies.retain(|b| !b.landed);
         self.tick += 1;
         self.next_seq = 0;
         self.counters.ticks += 1;
@@ -177,10 +198,12 @@ impl Sim {
         changes
     }
 
-    /// Support check after cells became non-solid; detached parts start falling.
-    fn spawn_detached(&mut self, cs: &crate::world::ChangeSet) {
+    /// Support check after cells became non-solid. Detached parts leave the world
+    /// in one transaction (one revision) and become rigid bodies in the same tick,
+    /// so no cell is ever owned twice (P07).
+    fn spawn_detached(&mut self, cs: &crate::world::ChangeSet) -> Option<crate::world::ChangeSet> {
         if !self.physics {
-            return;
+            return None;
         }
         let removed: Vec<IVec3> =
             cs.cells.iter().filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new)).map(|c| c.0).collect();
@@ -196,12 +219,62 @@ impl Sim {
                 }
             }
         }
+        if parts.is_empty() {
+            return None;
+        }
+        let mut clear = vec![];
         for part in parts {
             self.counters.detached_clusters += 1;
             self.counters.detached_cells += part.len() as u64;
-            self.bodies.push(crate::support::FallingBody::new(self.next_body, &self.world, &part));
+            let cells: Vec<(IVec3, MaterialId)> = part.iter().map(|&p| (p, self.world.material(p))).collect();
+            self.bodies.push(crate::body::VoxelBody::from_world_cells(self.next_body, &cells));
             self.next_body += 1;
+            clear.extend(part.iter().map(|&p| (p, crate::world::AIR)));
         }
+        Some(self.world.write_cells(&clear))
+    }
+
+    /// A dig also removes body cells inside the brush; bodies that fall apart
+    /// are split, each part inheriting the parent's motion at its own COM.
+    fn carve_bodies(&mut self, shape: &EditShape) {
+        let mut out = Vec::with_capacity(self.bodies.len());
+        for mut b in std::mem::take(&mut self.bodies) {
+            let motion = b.motion();
+            let removed = b.carve(shape);
+            if removed.is_empty() {
+                out.push(b);
+                continue;
+            }
+            self.counters.body_cells_dug += removed.len() as u64;
+            self.counters.cells_changed += removed.len() as u64;
+            let parts = b.rebuild_parts(motion, &mut self.next_body);
+            if parts.len() > 1 {
+                self.counters.body_splits += 1;
+            }
+            out.extend(parts);
+        }
+        out.sort_by_key(|b| b.id);
+        self.bodies = out;
+    }
+
+    /// Add a body (tests, scripted scenes); returns its new id.
+    pub fn spawn_body(&mut self, mut b: crate::body::VoxelBody) -> u64 {
+        b.id = self.next_body;
+        self.next_body += 1;
+        let id = b.id;
+        self.bodies.push(b);
+        id
+    }
+
+    /// Material counts of all moving bodies (P07-T03 balance).
+    pub fn body_material_counts(&self) -> std::collections::HashMap<MaterialId, u64> {
+        let mut out = std::collections::HashMap::new();
+        for b in &self.bodies {
+            for (m, n) in b.material_counts() {
+                *out.entry(m).or_insert(0) += n;
+            }
+        }
+        out
     }
 
     /// Integer state digest: tick + revision + world content hash.
@@ -209,6 +282,9 @@ impl Sim {
         let mut h = self.world.content_hash();
         h ^= self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= self.world.revision.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        for b in &self.bodies {
+            h = h.rotate_left(7) ^ b.digest();
+        }
         h
     }
 }

@@ -50,7 +50,7 @@ fn main() {
         let sim_ms = t.elapsed().as_secs_f64() * 1e3;
         let c = &sim.counters;
         println!(
-            "run {run}: digest {:016x} | gen {gen_ms:.0} ms, sim {sim_ms:.0} ms (max tick {} us) | applied {} rejected {} dup {} | cells {} | detached {} clusters / {} cells",
+            "run {run}: digest {:016x} | gen {gen_ms:.0} ms, sim {sim_ms:.0} ms (max tick {} us) | applied {} rejected {} dup {} | cells {} | detached {} clusters / {} cells | bodies {} (asleep {}), rapier step max {} us, terrain mirror max {} us, {} bricks / {} voxels",
             sim.digest(),
             c.max_tick_us,
             c.commands_applied,
@@ -58,7 +58,13 @@ fn main() {
             c.commands_duplicate,
             c.cells_changed,
             c.detached_clusters,
-            c.detached_cells
+            c.detached_cells,
+            sim.bodies.len(),
+            sim.bodies.iter().filter(|b| b.sleeping).count(),
+            sim.rigid.stats.max_step_us,
+            sim.rigid.stats.max_mirror_us,
+            sim.rigid.stats.bricks_mirrored,
+            sim.rigid.stats.terrain_voxels
         );
         digests.push(sim.digest());
     }

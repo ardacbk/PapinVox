@@ -1,0 +1,463 @@
+//! P06/P07 — detached voxel bodies.
+//!
+//! A body owns a dense local voxel grid. Its frame origin is the corner of local
+//! cell (0,0,0): `world = pos + rot * local` (units: cells, 10 cm). Rapier sees the
+//! same frame in metres, so the drawn volume, the collider and the mass
+//! properties share one transform contract (P06 "dönüşüm sözleşmesi").
+
+use crate::material::{blocks_ray, catalog};
+use crate::world::{EditShape, MaterialId, AIR};
+use glam::{DMat3, DVec3, IVec3, Mat3, Quat, Vec3};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+pub const CELL_M: f32 = crate::VOXEL_SIZE_M;
+
+/// Density (kg/m³) by material id; unknown ids weigh like water.
+pub fn density(m: MaterialId) -> f32 {
+    static TABLE: OnceLock<HashMap<MaterialId, f32>> = OnceLock::new();
+    *TABLE.get_or_init(|| catalog().into_iter().map(|m| (m.id, m.density)).collect()).get(&m).unwrap_or(&1000.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MassProps {
+    pub mass_kg: f32,
+    /// Centre of mass, local cell units.
+    pub com: Vec3,
+    /// Inertia tensor about the COM in local axes, kg·m².
+    pub inertia: Mat3,
+}
+
+/// Explicit mass model for mixed materials (P06 step 2): every cell is a solid
+/// 0.1 m cube of density ρ(material). COM = Σ mᵢ pᵢ / M; inertia about the COM
+/// = Σ cube self-inertia (m s²/6 per axis) + point-mass terms (parallel axis).
+pub fn mass_properties(cells: impl Iterator<Item = (IVec3, MaterialId)>, density: impl Fn(MaterialId) -> f32) -> MassProps {
+    let s = CELL_M as f64;
+    let vol = s * s * s;
+    let (mut m_sum, mut first, mut second) = (0.0f64, DVec3::ZERO, DMat3::ZERO);
+    for (c, mat) in cells {
+        let m = density(mat) as f64 * vol;
+        let p = (c.as_dvec3() + DVec3::splat(0.5)) * s; // metres, local
+        m_sum += m;
+        first += p * m;
+        second += DMat3::from_cols(p * p.x, p * p.y, p * p.z) * m;
+    }
+    if m_sum <= 0.0 {
+        return MassProps { mass_kg: 0.0, com: Vec3::ZERO, inertia: Mat3::ZERO };
+    }
+    let c = first / m_sum;
+    let tr = second.x_axis.x + second.y_axis.y + second.z_axis.z;
+    let about_origin = DMat3::from_diagonal(DVec3::splat(tr)) - second;
+    let cc = DMat3::from_cols(c * c.x, c * c.y, c * c.z);
+    let shift = (DMat3::from_diagonal(DVec3::splat(c.length_squared())) - cc) * m_sum;
+    let cube = DMat3::from_diagonal(DVec3::splat(m_sum * s * s / 6.0));
+    let inertia = about_origin - shift + cube;
+    MassProps { mass_kg: m_sum as f32, com: (c / s).as_vec3(), inertia: inertia.as_mat3() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyHit {
+    pub t: f32,
+    pub local_cell: IVec3,
+    pub local_normal: IVec3,
+    /// Normal rotated into world space.
+    pub normal: Vec3,
+    pub material: MaterialId,
+}
+
+/// Rigid motion: velocity of any point = linvel + angvel × (p − com).
+#[derive(Clone, Copy, Debug)]
+pub struct Motion {
+    /// World COM, cells.
+    pub com: Vec3,
+    /// m/s
+    pub linvel: Vec3,
+    /// rad/s
+    pub angvel: Vec3,
+}
+
+impl Motion {
+    /// Velocity (m/s) of the material point at world position `p` (cells).
+    pub fn at(&self, p: Vec3) -> Vec3 {
+        self.linvel + self.angvel.cross((p - self.com) * CELL_M)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VoxelBody {
+    /// Persistent engine id (the Rapier handle is transient runtime data).
+    pub id: u64,
+    pub dims: IVec3,
+    /// Dense local grid, x + y·dx + z·dx·dy.
+    pub cells: Vec<MaterialId>,
+    pub solid: usize,
+    /// Shape revision: bumps on every local change (collider / GPU rebuild key).
+    pub revision: u64,
+    /// Pose of the local origin (world cells).
+    pub pos: Vec3,
+    pub rot: Quat,
+    /// Pose at the previous tick (render interpolation).
+    pub prev_pos: Vec3,
+    pub prev_rot: Quat,
+    /// Centre-of-mass velocity, m/s.
+    pub linvel: Vec3,
+    /// rad/s, world axes.
+    pub angvel: Vec3,
+    pub sleeping: bool,
+    pub mass: MassProps,
+}
+
+impl VoxelBody {
+    /// Build from world cells (identity rotation, origin at the cluster's min corner).
+    pub fn from_world_cells(id: u64, cells: &[(IVec3, MaterialId)]) -> Self {
+        let min = cells.iter().fold(IVec3::MAX, |a, c| a.min(c.0));
+        let max = cells.iter().fold(IVec3::MIN, |a, c| a.max(c.0));
+        let local: Vec<(IVec3, MaterialId)> = cells.iter().map(|&(p, m)| (p - min, m)).collect();
+        Self::from_local(id, max - min + IVec3::ONE, &local, min.as_vec3(), Quat::IDENTITY)
+    }
+
+    pub fn from_local(id: u64, dims: IVec3, cells: &[(IVec3, MaterialId)], pos: Vec3, rot: Quat) -> Self {
+        let mut grid = vec![AIR; (dims.x * dims.y * dims.z) as usize];
+        let mut solid = 0;
+        for &(c, m) in cells {
+            if blocks_ray(m) {
+                grid[(c.x + c.y * dims.x + c.z * dims.x * dims.y) as usize] = m;
+                solid += 1;
+            }
+        }
+        let mut b = Self {
+            id,
+            dims,
+            cells: grid,
+            solid,
+            revision: 1,
+            pos,
+            rot,
+            prev_pos: pos,
+            prev_rot: rot,
+            linvel: Vec3::ZERO,
+            angvel: Vec3::ZERO,
+            sleeping: false,
+            mass: MassProps { mass_kg: 0.0, com: Vec3::ZERO, inertia: Mat3::ZERO },
+        };
+        b.mass = mass_properties(b.solid_cells(), density);
+        b
+    }
+
+    #[inline]
+    pub fn get(&self, c: IVec3) -> MaterialId {
+        if c.cmplt(IVec3::ZERO).any() || c.cmpge(self.dims).any() {
+            return AIR;
+        }
+        self.cells[(c.x + c.y * self.dims.x + c.z * self.dims.x * self.dims.y) as usize]
+    }
+
+    pub fn solid_cells(&self) -> impl Iterator<Item = (IVec3, MaterialId)> + '_ {
+        let d = self.dims;
+        self.cells.iter().enumerate().filter(|(_, &m)| m != AIR).map(move |(i, &m)| {
+            let i = i as i32;
+            (IVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y)), m)
+        })
+    }
+
+    pub fn to_world(&self, local: Vec3) -> Vec3 {
+        self.pos + self.rot * local
+    }
+
+    pub fn to_local(&self, world: Vec3) -> Vec3 {
+        self.rot.inverse() * (world - self.pos)
+    }
+
+    pub fn com_world(&self) -> Vec3 {
+        self.to_world(self.mass.com)
+    }
+
+    pub fn motion(&self) -> Motion {
+        Motion { com: self.com_world(), linvel: self.linvel, angvel: self.angvel }
+    }
+
+    /// Interpolated render pose between the previous and current tick.
+    pub fn render_pose(&self, alpha: f32) -> (Vec3, Quat) {
+        (self.prev_pos.lerp(self.pos, alpha), self.prev_rot.slerp(self.rot, alpha))
+    }
+
+    /// World-space AABB (cells) of the local grid box.
+    pub fn world_aabb(&self) -> (Vec3, Vec3) {
+        let d = self.dims.as_vec3();
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = Vec3::splat(f32::MIN);
+        for i in 0..8 {
+            let c = Vec3::new(if i & 1 != 0 { d.x } else { 0.0 }, if i & 2 != 0 { d.y } else { 0.0 }, if i & 4 != 0 { d.z } else { 0.0 });
+            let w = self.to_world(c);
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+        (lo, hi)
+    }
+
+    pub fn material_counts(&self) -> HashMap<MaterialId, u64> {
+        let mut out = HashMap::new();
+        for (_, m) in self.solid_cells() {
+            *out.entry(m).or_insert(0) += 1;
+        }
+        out
+    }
+
+    /// Ray in world cells → first solid local cell (same half-open, direction-aware
+    /// rules as the world DDA). `t` is in world cells (rotation keeps lengths).
+    pub fn raycast(&self, o: Vec3, d: Vec3, max_t: f32) -> Option<BodyHit> {
+        let inv_rot = self.rot.inverse();
+        let ol = inv_rot * (o - self.pos);
+        let dl = inv_rot * d;
+        let size = self.dims.as_vec3();
+        let inv = Vec3::new(1.0 / dl.x, 1.0 / dl.y, 1.0 / dl.z);
+        let (mut t0, mut t1, mut axis) = (f32::NEG_INFINITY, f32::INFINITY, usize::MAX);
+        for a in 0..3 {
+            if dl[a] == 0.0 {
+                if ol[a] < 0.0 || ol[a] >= size[a] {
+                    return None;
+                }
+                continue;
+            }
+            let ta = -ol[a] * inv[a];
+            let tb = (size[a] - ol[a]) * inv[a];
+            let (n, f) = (ta.min(tb), ta.max(tb));
+            if n > t0 {
+                t0 = n;
+                axis = a;
+            }
+            t1 = t1.min(f);
+        }
+        let mut t = t0.max(0.0);
+        if t1 < t || t > max_t {
+            return None;
+        }
+        let step =
+            IVec3::new(dl.x.signum() as i32 * (dl.x != 0.0) as i32, dl.y.signum() as i32 * (dl.y != 0.0) as i32, dl.z.signum() as i32 * (dl.z != 0.0) as i32);
+        let p = ol + dl * t;
+        let cell_at = |v: f32, s: i32| if s < 0 { v.ceil() as i32 - 1 } else { v.floor() as i32 };
+        let mut c = IVec3::new(cell_at(p.x, step.x), cell_at(p.y, step.y), cell_at(p.z, step.z)).clamp(IVec3::ZERO, self.dims - IVec3::ONE);
+        let mut n = IVec3::ZERO;
+        if t0 > 0.0 && axis < 3 {
+            n[axis] = -step[axis];
+        }
+        loop {
+            let m = self.get(c);
+            if blocks_ray(m) {
+                return Some(BodyHit { t, local_cell: c, local_normal: n, normal: self.rot * n.as_vec3(), material: m });
+            }
+            let mut tm = Vec3::splat(f32::INFINITY);
+            for a in 0..3 {
+                if step[a] != 0 {
+                    let b = (c[a] + (step[a] > 0) as i32) as f32;
+                    tm[a] = (b - ol[a]) * inv[a];
+                }
+            }
+            let mn = tm.min_element();
+            if mn > max_t {
+                return None;
+            }
+            t = mn;
+            let mut first = true;
+            for a in 0..3 {
+                if tm[a] == mn {
+                    c[a] += step[a];
+                    if first {
+                        n = IVec3::ZERO;
+                        n[a] = -step[a];
+                        first = false;
+                    }
+                }
+            }
+            if c.cmplt(IVec3::ZERO).any() || c.cmpge(self.dims).any() {
+                return None;
+            }
+        }
+    }
+
+    /// Remove every cell whose centre lies in a world cell covered by `shape`
+    /// (dig only). Returns the removed (local cell, material) pairs.
+    pub fn carve(&mut self, shape: &EditShape) -> Vec<(IVec3, MaterialId)> {
+        let (smin, smax) = shape.bounds();
+        let (lo, hi) = self.world_aabb();
+        if hi.cmplt(smin.as_vec3()).any() || lo.cmpge(smax.as_vec3()).any() {
+            return vec![];
+        }
+        let hits: Vec<(IVec3, MaterialId)> =
+            self.solid_cells().filter(|&(c, _)| shape.contains(self.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3())).collect();
+        for &(c, _) in &hits {
+            let d = self.dims;
+            self.cells[(c.x + c.y * d.x + c.z * d.x * d.y) as usize] = AIR;
+        }
+        self.solid -= hits.len();
+        hits
+    }
+
+    /// Face-connected parts of the current cells (deterministic scan order).
+    pub fn components(&self) -> Vec<Vec<(IVec3, MaterialId)>> {
+        let d = self.dims;
+        let idx = |c: IVec3| (c.x + c.y * d.x + c.z * d.x * d.y) as usize;
+        let mut seen = vec![false; self.cells.len()];
+        let mut out = vec![];
+        for (start, _) in self.solid_cells() {
+            if seen[idx(start)] {
+                continue;
+            }
+            seen[idx(start)] = true;
+            let mut part = vec![];
+            let mut stack = vec![start];
+            while let Some(c) = stack.pop() {
+                part.push((c, self.get(c)));
+                for n in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                    let q = c + n;
+                    if blocks_ray(self.get(q)) && !seen[idx(q)] {
+                        seen[idx(q)] = true;
+                        stack.push(q);
+                    }
+                }
+            }
+            part.sort_by_key(|(c, _)| (c.z, c.y, c.x));
+            out.push(part);
+        }
+        out
+    }
+
+    /// Rebuild after `carve`: split into face-connected bodies. The largest part
+    /// keeps this id; each part inherits the parent's rigid motion at its own COM:
+    /// v_part = v + ω × (c_part − c)  (P07 "hareketin devri").
+    pub fn rebuild_parts(&self, motion: Motion, next_id: &mut u64) -> Vec<VoxelBody> {
+        let mut parts = self.components();
+        // largest first; stable so equal sizes keep scan order
+        parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        let mut out = vec![];
+        for (k, part) in parts.into_iter().enumerate() {
+            let min = part.iter().fold(IVec3::MAX, |a, c| a.min(c.0));
+            let max = part.iter().fold(IVec3::MIN, |a, c| a.max(c.0));
+            let local: Vec<(IVec3, MaterialId)> = part.iter().map(|&(c, m)| (c - min, m)).collect();
+            let id = if k == 0 {
+                self.id
+            } else {
+                *next_id += 1;
+                *next_id - 1
+            };
+            let mut b = VoxelBody::from_local(id, max - min + IVec3::ONE, &local, self.to_world(min.as_vec3()), self.rot);
+            b.revision = if k == 0 { self.revision + 1 } else { 1 };
+            b.prev_pos = self.prev_pos + self.prev_rot * min.as_vec3();
+            b.prev_rot = self.prev_rot;
+            b.linvel = motion.at(b.com_world());
+            b.angvel = motion.angvel;
+            out.push(b);
+        }
+        out
+    }
+
+    /// Engine-side hash input (shape + quantised pose).
+    pub fn digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ self.id;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        };
+        mix(self.solid as u64);
+        mix(self.revision);
+        for v in [self.pos.x, self.pos.y, self.pos.z, self.rot.x, self.rot.y, self.rot.z, self.rot.w] {
+            mix(v.to_bits() as u64);
+        }
+        h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material::ids::*;
+
+    fn cube(n: i32, m: MaterialId) -> Vec<(IVec3, MaterialId)> {
+        let mut v = vec![];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    v.push((IVec3::new(x, y, z), m));
+                }
+            }
+        }
+        v
+    }
+
+    /// P06-T02: 1 m³ homogeneous bodies of 600 and 1000 kg/m³ weigh 600 and 1000 kg (±0.1 %).
+    #[test]
+    fn density_gives_mass() {
+        for rho in [600.0f32, 1000.0] {
+            let mp = mass_properties(cube(10, STONE).into_iter(), |_| rho);
+            assert!((mp.mass_kg - rho).abs() <= rho * 0.001, "{} vs {rho}", mp.mass_kg);
+            assert!((mp.com - Vec3::splat(5.0)).length() < 1e-4);
+            // solid cube inertia M a²/6 about its centre, a = 1 m
+            let i = rho / 6.0;
+            for a in 0..3 {
+                assert!((mp.inertia.col(a)[a] - i).abs() <= i * 0.001, "{:?}", mp.inertia);
+            }
+        }
+        // catalog materials: planks 600 kg/m³
+        let b = VoxelBody::from_local(1, IVec3::splat(10), &cube(10, PLANKS), Vec3::ZERO, Quat::IDENTITY);
+        assert!((b.mass.mass_kg - 600.0).abs() < 0.6);
+    }
+
+    /// Mixed materials: COM shifts towards the dense half.
+    #[test]
+    fn mixed_material_com() {
+        let mut cells = cube(10, PLANKS);
+        for c in cells.iter_mut() {
+            if c.0.x >= 5 {
+                c.1 = STONE;
+            }
+        }
+        let mp = mass_properties(cells.into_iter(), density);
+        // halves at x = 2.5 and 7.5 with masses 300 and 1300 kg
+        let expect = (2.5 * 300.0 + 7.5 * 1300.0) / 1600.0;
+        assert!((mp.mass_kg - 1600.0).abs() < 1.0);
+        assert!((mp.com.x - expect).abs() < 1e-3, "{} vs {expect}", mp.com.x);
+    }
+
+    /// Body raycast agrees with a brute-force point march, also when rotated.
+    #[test]
+    fn rotated_raycast_hits_expected_cell() {
+        // L shape
+        let mut cells = vec![];
+        for x in 0..6 {
+            cells.push((IVec3::new(x, 0, 0), BRICK));
+        }
+        for y in 1..4 {
+            cells.push((IVec3::new(0, y, 0), BRICK));
+        }
+        let rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let b = VoxelBody::from_local(1, IVec3::new(6, 4, 1), &cells, Vec3::new(10.0, 0.0, 10.0), rot);
+        // local (3.5, 0.5, 0.5) → world
+        let target = b.to_world(Vec3::new(3.5, 0.5, 0.5));
+        let o = target + Vec3::new(0.0, 20.0, 0.0);
+        let h = b.raycast(o, Vec3::NEG_Y, 100.0).expect("hit");
+        assert_eq!(h.local_cell, IVec3::new(3, 0, 0));
+        assert!((h.t - 19.5).abs() < 1e-3, "{}", h.t);
+        assert!((h.normal - Vec3::Y).length() < 1e-5);
+    }
+
+    /// Carving splits a bar in two; momentum of the remaining mass is preserved.
+    #[test]
+    fn carve_split_keeps_momentum() {
+        let cells: Vec<(IVec3, MaterialId)> = (0..20).map(|x| (IVec3::new(x, 0, 0), PLANKS)).collect();
+        let mut b = VoxelBody::from_local(7, IVec3::new(20, 1, 1), &cells, Vec3::new(5.0, 5.0, 5.0), Quat::IDENTITY);
+        b.linvel = Vec3::new(1.0, 0.0, 0.0);
+        b.angvel = Vec3::new(0.0, 3.0, 0.0);
+        let motion = b.motion();
+        let removed = b.carve(&EditShape::Cell(IVec3::new(5 + 8, 5, 5)));
+        assert_eq!(removed.len(), 1);
+        // reference: momentum of the remaining material under the parent's motion
+        let p_ref: Vec3 = b.solid_cells().map(|(c, m)| motion.at(b.to_world(c.as_vec3() + Vec3::splat(0.5))) * density(m) * 0.001).sum();
+        let mut next = 100;
+        let parts = b.rebuild_parts(motion, &mut next);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].id, 7);
+        assert_eq!(parts[1].id, 100);
+        let p: Vec3 = parts.iter().map(|q| q.linvel * q.mass.mass_kg).sum();
+        assert!((p - p_ref).length() <= p_ref.length() * 0.01, "{p} vs {p_ref}");
+    }
+}

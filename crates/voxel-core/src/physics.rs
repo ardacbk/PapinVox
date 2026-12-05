@@ -1,0 +1,512 @@
+//! P06 — Rapier integration for detached voxel bodies.
+//!
+//! * Each [`VoxelBody`] becomes a dynamic Rapier body with one `Voxels` collider
+//!   (0.1 m cells, same frame as the drawn volume) and explicit mass properties
+//!   from [`crate::body::mass_properties`] (collider density 0).
+//! * Terrain is ONE static `Voxels` collider in global cell keys, so there are no
+//!   chunk seams to snag on. It mirrors only *exposed* solid cells (a face touches
+//!   air/water) of bricks near bodies, and is edited in place from the world's
+//!   change sets every tick, before the physics step (P06-T04: the collider is at
+//!   the accepted revision whenever the solver runs).
+//! * Units: Rapier works in metres/seconds; the engine in cells.
+//! * Deterministic for a given binary: ordered maps on our side, Rapier with
+//!   `enhanced-determinism`.
+
+use crate::body::{VoxelBody, CELL_M};
+use crate::material::blocks_ray;
+use crate::world::{Brick, ChangeSet, World, BRICK};
+use glam::{IVec3, Vec3};
+use rapier3d::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const GRAVITY_MS2: f32 = 9.81;
+/// Terrain within this many cells of a body's AABB is mirrored into the collider
+/// (plus the distance the body can travel in two ticks).
+const MARGIN_CELLS: f32 = 3.0;
+/// Bodies falling this far below the world are removed (cells counted as lost).
+pub const KILL_Y_CELLS: f32 = -200.0;
+
+const NEIGH: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+
+#[derive(Default, Clone, Debug)]
+pub struct PhysicsStats {
+    pub bricks_mirrored: usize,
+    /// Time spent mirroring new bricks this tick / worst tick (µs).
+    pub last_mirror_us: u64,
+    pub max_mirror_us: u64,
+    pub terrain_voxels: usize,
+    pub cell_updates: u64,
+    pub last_sync_us: u64,
+    pub max_sync_us: u64,
+    pub last_step_us: u64,
+    pub max_step_us: u64,
+    pub body_rebuilds: u64,
+}
+
+struct Handle {
+    rb: RigidBodyHandle,
+    revision: u64,
+}
+
+pub struct Physics {
+    pw: PhysicsWorld,
+    terrain: ColliderHandle,
+    /// Chunk (with ≥ 1 mirrored brick) → world revision the collider reflects.
+    chunks: BTreeMap<(i32, i32, i32), u64>,
+    /// Mirrored bricks (global brick coords).
+    bricks: BTreeSet<(i32, i32, i32)>,
+    handles: BTreeMap<u64, Handle>,
+    pub stats: PhysicsStats,
+}
+
+impl Default for Physics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn key(c: IVec3) -> (i32, i32, i32) {
+    (c.x, c.y, c.z)
+}
+
+fn solid_or_unloaded(world: &World, p: IVec3) -> bool {
+    !world.is_loaded(p) || blocks_ray(world.material(p))
+}
+
+/// Solid cell with at least one face on air/water (unloaded neighbours count as solid).
+fn exposed(world: &World, p: IVec3) -> bool {
+    blocks_ray(world.material(p)) && NEIGH.iter().any(|&n| !solid_or_unloaded(world, p + n))
+}
+
+impl Physics {
+    pub fn new() -> Self {
+        let mut pw = PhysicsWorld::new();
+        pw.gravity = Vector::new(0.0, -GRAVITY_MS2, 0.0);
+        pw.integration_parameters.dt = crate::sim::DT as f32;
+        let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(CELL_M), &[]).friction(0.8).build(), None);
+        Self { pw, terrain, chunks: BTreeMap::new(), bricks: BTreeSet::new(), handles: BTreeMap::new(), stats: PhysicsStats::default() }
+    }
+
+    fn voxels_mut(&mut self) -> &mut rapier3d::parry::shape::Voxels {
+        self.pw.colliders[self.terrain].shape_mut().as_voxels_mut().expect("terrain collider is voxels")
+    }
+
+    fn set_cell(&mut self, p: IVec3, filled: bool) {
+        self.voxels_mut().set_voxel(p, filled);
+        self.stats.cell_updates += 1;
+    }
+
+    /// Mirror one world brick's exposed cells into the terrain collider. Reads
+    /// the 3×3×3 brick neighbourhood once instead of hashing per cell.
+    fn load_brick(&mut self, world: &World, gb: IVec3) {
+        self.bricks.insert(key(gb));
+        self.stats.bricks_mirrored = self.bricks.len();
+        let c = gb.div_euclid(IVec3::splat(4));
+        if let Some(ch) = world.chunk(c) {
+            self.chunks.entry(key(c)).or_insert(ch.revision);
+        }
+        let solid_m = |b: &Brick| matches!(b, Brick::Uniform(m) if blocks_ray(*m));
+        match world.brick(gb) {
+            None | Some(Brick::Empty) => return,
+            Some(Brick::Uniform(m)) if !blocks_ray(*m) => return,
+            _ => {}
+        }
+        let mut nb: [Option<&Brick>; 27] = [None; 27];
+        for (i, slot) in nb.iter_mut().enumerate() {
+            let i = i as i32;
+            *slot = world.brick(gb + IVec3::new(i % 3 - 1, (i / 3) % 3 - 1, i / 9 - 1));
+        }
+        let uniform_solid = nb[13].is_some_and(solid_m);
+        // fast path: solid brick boxed in by solid (or unloaded) bricks has no exposed cell
+        if uniform_solid && [14, 12, 16, 10, 22, 4].iter().all(|&i| nb[i].is_none_or(solid_m)) {
+            return;
+        }
+        let solid = |l: IVec3| -> bool {
+            let b = l.div_euclid(IVec3::splat(BRICK)) + IVec3::ONE;
+            match nb[(b.x + b.y * 3 + b.z * 9) as usize] {
+                None => true, // unloaded: unknown support counts as solid
+                Some(br) => {
+                    let cl = l.rem_euclid(IVec3::splat(BRICK));
+                    blocks_ray(br.get((cl.x + cl.y * BRICK + cl.z * BRICK * BRICK) as usize))
+                }
+            }
+        };
+        let mut cells = vec![];
+        for z in 0..BRICK {
+            for y in 0..BRICK {
+                for x in 0..BRICK {
+                    let shell = x == 0 || y == 0 || z == 0 || x == BRICK - 1 || y == BRICK - 1 || z == BRICK - 1;
+                    if uniform_solid && !shell {
+                        continue;
+                    }
+                    let l = IVec3::new(x, y, z);
+                    if solid(l) && NEIGH.iter().any(|&n| !solid(l + n)) {
+                        cells.push(gb * BRICK + l);
+                    }
+                }
+            }
+        }
+        let vox = self.voxels_mut();
+        for &p in &cells {
+            vox.set_voxel(p, true);
+        }
+        self.stats.terrain_voxels += cells.len();
+    }
+
+    /// Bring the terrain collider and the Rapier bodies up to date with the
+    /// engine state. Call once per tick, after all edits, before [`Physics::step`].
+    pub fn sync(&mut self, world: &World, changes: &[ChangeSet], bodies: &[VoxelBody]) {
+        let t = std::time::Instant::now();
+        // 1. world edits → collider cells (+ neighbours whose exposure changed)
+        let mut touched: BTreeSet<(i32, i32, i32)> = BTreeSet::new();
+        let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
+        for cs in changes {
+            for &(p, _, _) in &cs.cells {
+                touched.insert(key(p));
+                for n in NEIGH {
+                    touched.insert(key(p + n));
+                }
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            for c in &cs.chunks {
+                if let Some(r) = self.chunks.get_mut(&key(*c)) {
+                    *r = cs.revision;
+                }
+            }
+        }
+        for (x, y, z) in touched {
+            let p = IVec3::new(x, y, z);
+            if self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK)))) {
+                let e = exposed(world, p);
+                self.set_cell(p, e);
+            }
+        }
+        // 2. mirror terrain around every body (sleeping ones too: they rest on it)
+        let tm = std::time::Instant::now();
+        for b in bodies {
+            let (bl, bh) = b.world_aabb();
+            let m = MARGIN_CELLS + b.linvel.length() / CELL_M * crate::sim::DT as f32 * 2.0;
+            let b0 = (bl - Vec3::splat(m)).floor().as_ivec3().div_euclid(IVec3::splat(BRICK));
+            let b1 = (bh + Vec3::splat(m)).floor().as_ivec3().div_euclid(IVec3::splat(BRICK));
+            for z in b0.z..=b1.z {
+                for y in b0.y..=b1.y {
+                    for x in b0.x..=b1.x {
+                        let gb = IVec3::new(x, y, z);
+                        if !self.bricks.contains(&key(gb)) {
+                            self.load_brick(world, gb);
+                        }
+                    }
+                }
+            }
+        }
+        self.stats.last_mirror_us = tm.elapsed().as_micros() as u64;
+        self.stats.max_mirror_us = self.stats.max_mirror_us.max(self.stats.last_mirror_us);
+        // 3. bodies: insert new, rebuild changed shapes, drop removed ones
+        let live: BTreeSet<u64> = bodies.iter().map(|b| b.id).collect();
+        let gone: Vec<u64> = self.handles.keys().filter(|id| !live.contains(id)).copied().collect();
+        for id in gone {
+            let h = self.handles.remove(&id).unwrap();
+            self.pw.remove_body(h.rb);
+        }
+        for b in bodies {
+            match self.handles.get(&b.id) {
+                Some(h) if h.revision == b.revision => {}
+                old => {
+                    if let Some(h) = old {
+                        self.pw.remove_body(h.rb);
+                        self.stats.body_rebuilds += 1;
+                    }
+                    let rb = self.insert_body(b);
+                    self.handles.insert(b.id, Handle { rb, revision: b.revision });
+                }
+            }
+        }
+        // 4. wake bodies near edited terrain (a support may have been dug away)
+        if lo.x <= hi.x {
+            let (l, h) = (lo.as_vec3() - Vec3::splat(2.0), hi.as_vec3() + Vec3::splat(3.0));
+            for b in bodies {
+                let (bl, bh) = b.world_aabb();
+                if bl.cmple(h).all() && bh.cmpge(l).all() {
+                    if let Some(hd) = self.handles.get(&b.id) {
+                        self.pw.wake_up(hd.rb, true);
+                    }
+                }
+            }
+        }
+        self.stats.last_sync_us = t.elapsed().as_micros() as u64;
+        self.stats.max_sync_us = self.stats.max_sync_us.max(self.stats.last_sync_us);
+    }
+
+    fn insert_body(&mut self, b: &VoxelBody) -> RigidBodyHandle {
+        let mp = MassProperties::with_inertia_matrix(b.mass.com * CELL_M, b.mass.mass_kg, b.mass.inertia);
+        let rb = RigidBodyBuilder::dynamic()
+            .pose(Pose::from_parts(b.pos * CELL_M, b.rot))
+            .linvel(b.linvel)
+            .angvel(b.angvel)
+            .additional_mass_properties(mp)
+            .ccd_enabled(b.solid < 64)
+            .user_data(b.id as u128)
+            .build();
+        let h = self.pw.insert_body(rb);
+        let keys: Vec<IVec3> = b.solid_cells().map(|(c, _)| c).collect();
+        let col = ColliderBuilder::voxels(Vector::splat(CELL_M), &keys).density(0.0).friction(0.7).restitution(0.05).build();
+        self.pw.insert_collider(col, Some(h));
+        h
+    }
+
+    pub fn step(&mut self) {
+        let t = std::time::Instant::now();
+        self.pw.step();
+        self.stats.last_step_us = t.elapsed().as_micros() as u64;
+        self.stats.max_step_us = self.stats.max_step_us.max(self.stats.last_step_us);
+    }
+
+    /// Copy poses, velocities and sleep state back into the engine bodies.
+    pub fn read_back(&self, bodies: &mut [VoxelBody]) {
+        for b in bodies.iter_mut() {
+            let Some(h) = self.handles.get(&b.id) else { continue };
+            let rb = &self.pw.bodies[h.rb];
+            b.prev_pos = b.pos;
+            b.prev_rot = b.rot;
+            let pose = rb.position();
+            b.pos = pose.translation / CELL_M;
+            b.rot = pose.rotation;
+            b.linvel = rb.linvel();
+            b.angvel = rb.angvel();
+            b.sleeping = rb.is_sleeping();
+        }
+    }
+
+    /// P06-T04 check: every mirrored chunk reflects the world's current revision.
+    pub fn terrain_in_sync(&self, world: &World) -> bool {
+        self.chunks.iter().all(|(&(x, y, z), &r)| world.chunk(IVec3::new(x, y, z)).is_none_or(|ch| ch.revision == r))
+    }
+
+    /// Ray against a body's Rapier collider (world cells in, t in cells).
+    pub fn cast_ray_body(&self, id: u64, o: Vec3, d: Vec3, max_t: f32) -> Option<f32> {
+        let h = self.handles.get(&id)?;
+        let rb = &self.pw.bodies[h.rb];
+        let col = &self.pw.colliders[rb.colliders()[0]];
+        let ray = Ray::new(o * CELL_M, d);
+        // the collider sits at the body origin; use the body pose so the query is
+        // valid even before the next step propagates a teleport
+        col.shape().cast_ray(rb.position(), &ray, max_t * CELL_M, true).map(|t| t / CELL_M)
+    }
+
+    /// Is this cell's brick mirrored into the terrain collider?
+    pub fn mirrors(&self, p: IVec3) -> bool {
+        self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK))))
+    }
+
+    /// Terrain collider occupancy at a cell (tests / debug view).
+    pub fn terrain_has(&self, p: IVec3) -> bool {
+        let vox = self.pw.colliders[self.terrain].shape().as_voxels().expect("voxels");
+        vox.voxel_state(p).is_some_and(|s| !s.is_empty())
+    }
+
+    /// Set a body's pose directly (tests: rotate a body in place).
+    pub fn teleport(&mut self, b: &VoxelBody) {
+        if let Some(h) = self.handles.get(&b.id) {
+            self.pw.bodies[h.rb].set_position(Pose::from_parts(b.pos * CELL_M, b.rot), true);
+        }
+    }
+
+    pub fn set_gravity(&mut self, g: Vec3) {
+        self.pw.gravity = g;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::density;
+    use crate::material::ids::*;
+    use crate::sim::{Command, Sim};
+    use crate::world::{EditShape, MaterialId};
+    use glam::Quat;
+    use std::collections::HashMap;
+
+    /// 3×2×2 chunks with a stone floor at y 0..4.
+    fn world() -> World {
+        let mut w = World::new();
+        for z in 0..2 {
+            for y in 0..2 {
+                for x in 0..3 {
+                    w.ensure_chunk(IVec3::new(x, y, z));
+                }
+            }
+        }
+        w.apply_edit(1, EditShape::Box { min: IVec3::new(0, 0, 0), max: IVec3::new(96, 4, 64) }, STONE);
+        w
+    }
+
+    fn total(sim: &Sim) -> HashMap<MaterialId, u64> {
+        let mut t = sim.world.material_counts();
+        for (m, n) in sim.body_material_counts() {
+            *t.entry(m).or_insert(0) += n;
+        }
+        t
+    }
+
+    /// Cutting both posts drops the deck as one rigid body; it lands on the floor,
+    /// comes to rest and every material balances exactly (P07-T01/T03 with Rapier).
+    #[test]
+    fn cut_deck_falls_rests_and_balances() {
+        let mut sim = Sim::new(world());
+        let edits = [
+            (EditShape::Box { min: IVec3::new(10, 4, 10), max: IVec3::new(12, 20, 12) }, LOG),
+            (EditShape::Box { min: IVec3::new(40, 4, 10), max: IVec3::new(42, 20, 12) }, LOG),
+            (EditShape::Box { min: IVec3::new(8, 20, 8), max: IVec3::new(44, 22, 14) }, PLANKS),
+        ];
+        for (i, (shape, material)) in edits.into_iter().enumerate() {
+            sim.submit(Command::Edit { op_id: 10 + i as u64, shape, material });
+        }
+        sim.step();
+        let before = total(&sim);
+        // cut at floor level: no stubs remain, the deck lands on the floor
+        let cut = |x| EditShape::Box { min: IVec3::new(x, 4, 10), max: IVec3::new(x + 2, 5, 12) };
+        sim.submit(Command::Edit { op_id: 20, shape: cut(10), material: AIR });
+        sim.step();
+        assert!(sim.bodies.is_empty(), "one post still holds the deck");
+        sim.submit(Command::Edit { op_id: 21, shape: cut(40), material: AIR });
+        sim.step();
+        assert_eq!(sim.bodies.len(), 1, "deck + post stubs = one body");
+        let mut dug = HashMap::new();
+        dug.insert(LOG, 8u64);
+        for _ in 0..600 {
+            sim.step();
+            assert!(sim.rigid.terrain_in_sync(&sim.world));
+        }
+        let b = &sim.bodies[0];
+        assert!(b.sleeping, "body should come to rest (v = {})", b.linvel);
+        // lowest point of the body sits on the floor top (y = 4 cells), within a few mm
+        let low = b
+            .solid_cells()
+            .map(|(c, _)| {
+                (0..8).map(|i| b.to_world(c.as_vec3() + Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, (i >> 2) as f32)).y).fold(f32::MAX, f32::min)
+            })
+            .fold(f32::MAX, f32::min);
+        assert!((low - 4.0).abs() < 0.1, "resting height {low}");
+        let after = total(&sim);
+        for (m, n) in &before {
+            assert_eq!(after.get(m).copied().unwrap_or(0) + dug.get(m).copied().unwrap_or(0), *n, "material {m}");
+        }
+        assert!(sim.rigid.stats.terrain_voxels > 0);
+    }
+
+    /// P06-T03: an asymmetric body turned 90° about each axis — the collider
+    /// boundary seen by Rapier rays and the drawn cells (CPU mirror of the GPU
+    /// body DDA) differ by far less than one cell.
+    #[test]
+    fn rotated_collider_matches_drawn_cells() {
+        let w = World::new();
+        let mut cells = vec![];
+        for x in 0..7 {
+            cells.push((IVec3::new(x, 0, 0), crate::material::ids::BRICK));
+        }
+        for y in 1..5 {
+            cells.push((IVec3::new(0, y, 0), crate::material::ids::BRICK));
+        }
+        for z in 1..3 {
+            cells.push((IVec3::new(0, 0, z), crate::material::ids::BRICK));
+        }
+        let mut ph = Physics::new();
+        ph.set_gravity(Vec3::ZERO);
+        let mut b = crate::body::VoxelBody::from_local(1, IVec3::new(7, 5, 3), &cells, Vec3::new(50.0, 50.0, 50.0), Quat::IDENTITY);
+        ph.sync(&w, &[], std::slice::from_ref(&b));
+        let mut rng = crate::rng::Rng::new(3);
+        let mut worst = 0.0f32;
+        let mut compared = 0;
+        for rot in [
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.4, 1.1, -0.7),
+        ] {
+            b.rot = rot;
+            ph.teleport(&b);
+            let centre = b.to_world(Vec3::new(3.5, 2.5, 1.5));
+            for _ in 0..400 {
+                let d = Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, rng.f32() - 0.5).normalize();
+                let o = centre - d * 30.0 + Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, rng.f32() - 0.5) * 6.0;
+                let drawn = b.raycast(o, d, 100.0).map(|h| h.t);
+                let coll = ph.cast_ray_body(1, o, d, 100.0);
+                match (drawn, coll) {
+                    (Some(a), Some(c)) => {
+                        worst = worst.max((a - c).abs());
+                        compared += 1;
+                    }
+                    (None, None) => {}
+                    (a, c) => panic!("drawn {a:?} vs collider {c:?} for o={o} d={d}"),
+                }
+            }
+        }
+        eprintln!("P06-T03: {compared} ray pairs, max drawn-vs-collider deviation {worst:.5} cells");
+        assert!(compared > 200, "{compared}");
+        assert!(worst <= 1.0, "max deviation {worst} cells");
+        assert!(worst <= 0.01, "max deviation {worst} cells (expected exact agreement)");
+    }
+
+    /// P06-T04: 100 small edits right next to a resting body — after every
+    /// physics step the terrain collider reflects the accepted revision.
+    #[test]
+    fn collider_tracks_edits() {
+        let mut sim = Sim::new(world());
+        let cells: Vec<(IVec3, MaterialId)> = (0..6).flat_map(|x| (0..6).map(move |z| (IVec3::new(x, 0, z), PLANKS))).collect();
+        sim.spawn_body(crate::body::VoxelBody::from_local(0, IVec3::new(6, 1, 6), &cells, Vec3::new(40.0, 4.0, 30.0), Quat::IDENTITY));
+        let mut rng = crate::rng::Rng::new(9);
+        let mut checked = 0;
+        for i in 0..100 {
+            let p = IVec3::new(rng.range_i32(30, 56), rng.range_i32(1, 6), rng.range_i32(20, 46));
+            let material = if i % 3 == 0 { STONE } else { AIR };
+            sim.submit(Command::Edit { op_id: 100 + i, shape: EditShape::Cell(p), material });
+            sim.step();
+            assert!(sim.rigid.terrain_in_sync(&sim.world), "edit {i}");
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let q = p + IVec3::new(dx, dy, dz);
+                        if sim.rigid.mirrors(q) {
+                            assert_eq!(sim.rigid.terrain_has(q), exposed(&sim.world, q), "edit {i} cell {q}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 300, "only {checked} cells were inside mirrored bricks");
+    }
+
+    /// P07-T04: a spinning body without contacts is dug in two; total linear
+    /// momentum after the split matches the remaining material's momentum (≤ 1 %).
+    #[test]
+    fn split_transfers_momentum() {
+        let mut sim = Sim::new(world());
+        sim.rigid.set_gravity(Vec3::ZERO);
+        let cells: Vec<(IVec3, MaterialId)> = (0..24).map(|x| (IVec3::new(x, 0, 0), if x < 12 { PLANKS } else { STONE })).collect();
+        let mut b = crate::body::VoxelBody::from_local(0, IVec3::new(24, 1, 1), &cells, Vec3::new(30.0, 40.0, 30.0), Quat::IDENTITY);
+        b.linvel = Vec3::new(0.5, 0.2, 0.0);
+        b.angvel = Vec3::new(0.0, 0.0, 2.0);
+        sim.spawn_body(b);
+        for _ in 0..10 {
+            sim.step();
+        }
+        let body = sim.bodies[0].clone();
+        let motion = body.motion();
+        // the dig takes the cell at local x = 15 wherever the body is now
+        let target = body.to_world(Vec3::new(15.5, 0.5, 0.5)).floor().as_ivec3();
+        let p_ref: Vec3 = body
+            .solid_cells()
+            .filter(|(c, _)| body.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3() != target)
+            .map(|(c, m)| motion.at(body.to_world(c.as_vec3() + Vec3::splat(0.5))) * density(m) * 0.001)
+            .sum();
+        sim.submit(Command::Edit { op_id: 50, shape: EditShape::Cell(target), material: AIR });
+        sim.step();
+        assert_eq!(sim.bodies.len(), 2, "dig splits the bar");
+        assert_eq!(sim.counters.body_splits, 1);
+        let p: Vec3 = sim.bodies.iter().map(|q| q.linvel * q.mass.mass_kg).sum();
+        let err = (p - p_ref).length() / p_ref.length();
+        assert!(err <= 0.01, "momentum {p} vs {p_ref} ({:.3} %)", err * 100.0);
+    }
+}
