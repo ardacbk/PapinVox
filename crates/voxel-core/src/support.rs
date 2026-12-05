@@ -105,6 +105,25 @@ pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, b
     out
 }
 
+/// Components containing any of `seeds` (e.g. freshly placed cells) that have no support.
+pub fn detached_from_seeds(world: &World, seeds: &[IVec3], anchor_y: i32, budget: usize) -> Vec<Vec<IVec3>> {
+    let mut out = vec![];
+    let mut claimed: HashSet<IVec3> = HashSet::new();
+    let mut anchored: HashSet<IVec3> = HashSet::new();
+    for &s in seeds {
+        if claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
+            continue;
+        }
+        if let Support::Detached(cells) = component_cached(world, s, anchor_y, budget, &mut anchored) {
+            claimed.extend(cells.iter().copied());
+            if !cells.is_empty() {
+                out.push(cells);
+            }
+        }
+    }
+    out
+}
+
 /// A detached cluster that falls straight down, one grid cell at a time.
 /// Each one-cell move swaps, per (x, z) column, the material the body newly
 /// covers (air or water) into the cell it vacates — so water is displaced

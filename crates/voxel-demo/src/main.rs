@@ -238,7 +238,7 @@ impl App {
 
     fn save(&mut self) {
         let _ = std::fs::create_dir_all("saves");
-        let text = format!("{}{}", voxel_core::sim::save_header(self.params.seed), write_replay(&self.sim.log));
+        let text = format!("{}{}", voxel_core::sim::save_header(self.params.seed, self.sim.support_on_place), write_replay(&self.sim.log));
         // atomic: write temp then rename
         let tmp = format!("{SAVE_PATH}.tmp");
         match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, SAVE_PATH)) {
@@ -266,6 +266,7 @@ impl App {
         let mut world = generate_world(&self.params);
         world.drain_dirty_bricks();
         let mut sim = Sim::new(world);
+        sim.support_on_place = voxel_core::sim::save_support_on_place(&text);
         for c in &cmds {
             sim.submit_timed(c.clone());
         }
@@ -428,6 +429,14 @@ impl App {
                     self.sim.submit(Command::Undo { op_id, target });
                     self.status = format!("geri alındı: işlem {target}");
                 }
+            }
+            KeyCode::KeyK => {
+                self.sim.support_on_place = !self.sim.support_on_place;
+                self.status = if self.sim.support_on_place {
+                    "yerleştirmede destek: AÇIK (desteksiz yapı düşer)".into()
+                } else {
+                    "yerleştirmede destek: KAPALI".into()
+                };
             }
             KeyCode::KeyB => {
                 self.cube_brush = !self.cube_brush;

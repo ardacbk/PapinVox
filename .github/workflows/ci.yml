@@ -7,7 +7,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo fmt --all --check
-      - run: cargo clippy --release --locked --workspace -- -D warnings
+      - run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
       - run: cargo test --release --locked -p voxel-core -p voxel-render
       - run: cargo run --release --locked -p voxel-core --bin headless
   build-windows:

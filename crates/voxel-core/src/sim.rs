@@ -86,6 +86,8 @@ pub struct Sim {
     next_body: u64,
     /// Enable support checks + falling (P07 core).
     pub physics: bool,
+    /// Also check support of newly placed cells (unsupported builds fall). Off = sandbox building.
+    pub support_on_place: bool,
     /// Cells changed by each accepted edit (for undo).
     history: std::collections::HashMap<u64, Vec<(IVec3, MaterialId, MaterialId)>>,
 }
@@ -102,6 +104,7 @@ impl Sim {
             bodies: vec![],
             next_body: 1,
             physics: true,
+            support_on_place: false,
             history: Default::default(),
         }
     }
@@ -181,10 +184,19 @@ impl Sim {
         }
         let removed: Vec<IVec3> =
             cs.cells.iter().filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new)).map(|c| c.0).collect();
-        if removed.is_empty() {
-            return;
+        let mut parts = if removed.is_empty() { vec![] } else { crate::support::detached_after_removal(&self.world, &removed, 0, SUPPORT_BUDGET) };
+        if self.support_on_place {
+            let placed: Vec<IVec3> = cs.cells.iter().filter(|(_, _, new)| crate::material::blocks_ray(*new)).map(|c| c.0).collect();
+            if !placed.is_empty() {
+                let taken: std::collections::HashSet<IVec3> = parts.iter().flatten().copied().collect();
+                for part in crate::support::detached_from_seeds(&self.world, &placed, 0, SUPPORT_BUDGET) {
+                    if !part.iter().any(|c| taken.contains(c)) {
+                        parts.push(part);
+                    }
+                }
+            }
         }
-        for part in crate::support::detached_after_removal(&self.world, &removed, 0, SUPPORT_BUDGET) {
+        for part in parts {
             self.counters.detached_clusters += 1;
             self.counters.detached_cells += part.len() as u64;
             self.bodies.push(crate::support::FallingBody::new(self.next_body, &self.world, &part));
@@ -229,13 +241,14 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
     s
 }
 
-/// Save header written by the demo: `# seed <seed> gen-v<version>`.
-pub fn save_header(seed: u32) -> String {
-    format!(
-        "# seed {seed} gen-v{}
-",
-        crate::gen::GENERATOR_VERSION
-    )
+/// Save header written by the demo: `# seed <seed> gen-v<version> place-support=<0|1>`.
+pub fn save_header(seed: u32, support_on_place: bool) -> String {
+    format!("# seed {seed} gen-v{} place-support={}\n", crate::gen::GENERATOR_VERSION, support_on_place as u8)
+}
+
+/// The run option stored in the header (absent = off).
+pub fn save_support_on_place(text: &str) -> bool {
+    text.lines().find(|l| l.starts_with("# seed ")).is_some_and(|l| l.contains("place-support=1"))
 }
 
 /// Check a save against the running generator. A save from another
@@ -447,7 +460,7 @@ mod tests {
         let ok = format!(
             "{}0 0 edit 1 0 cell 1 2 3
 ",
-            save_header(7)
+            save_header(7, true)
         );
         assert_eq!(check_save_header(&ok), Ok(7));
         let old = "# seed 7 gen-v1
@@ -456,5 +469,26 @@ mod tests {
         let e = check_save_header(old).unwrap_err();
         assert!(e.contains("v1"), "{e}");
         assert!(check_save_header("0 0 edit 1 0 cell 1 2 3").is_err());
+    }
+
+    /// Optional rule: unsupported placed builds fall; default keeps them (sandbox).
+    #[test]
+    fn support_on_place_option() {
+        use crate::material::ids::*;
+        let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, bridge: false, ..Default::default() };
+        let (g, _) = crate::gen::column(&p, 48, 48);
+        let float = EditShape::Box { min: IVec3::new(46, g + 30, 46), max: IVec3::new(50, g + 33, 50) };
+        for on in [false, true] {
+            let mut sim = Sim::new(generate_world(&p));
+            sim.support_on_place = on;
+            sim.submit(Command::Edit { op_id: 1, shape: float, material: PLANKS });
+            for _ in 0..240 {
+                sim.step();
+            }
+            let still_up = sim.world.material(IVec3::new(47, g + 31, 47)) == PLANKS;
+            assert_eq!(still_up, !on, "support_on_place = {on}");
+        }
+        assert!(save_support_on_place(&save_header(1, true)));
+        assert!(!save_support_on_place(&save_header(1, false)));
     }
 }

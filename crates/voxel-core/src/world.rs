@@ -522,7 +522,7 @@ mod tests {
         let mut rng = crate::rng::Rng::new(1234);
         for op in 0..10_000u64 {
             let p = IVec3::new(rng.range_i32(-64, 64), rng.range_i32(-64, 64), rng.range_i32(-64, 64));
-            let m = if rng.next_u32() % 3 == 0 { AIR } else { 1 + (rng.next_u32() % 5) as u16 };
+            let m = if rng.next_u32().is_multiple_of(3) { AIR } else { 1 + (rng.next_u32() % 5) as u16 };
             w.apply_edit(op, EditShape::Cell(p), m);
             dense[idx(p)] = m;
         }
