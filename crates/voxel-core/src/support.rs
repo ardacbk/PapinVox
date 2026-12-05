@@ -15,22 +15,43 @@ use std::hash::BuildHasherDefault;
 
 pub type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<CellHasher>>;
 
-/// Columns already shown to end in a gap: (x, z) → (gap y, top y); every cell
-/// in `gap+1 ..= top` sits on the same solid run, so its column fails too.
-pub type ColumnMemo = std::collections::HashMap<(i32, i32), (i32, i32), BuildHasherDefault<CellHasher>>;
+/// What straight-down column checks already showed, per (x, z):
+/// * `gap`: (gap y, top y): every cell in `gap+1 ..= top` sits on the same
+///   solid run that ends in a gap, so its column fails too;
+/// * `solid`: (bottom y, top y) of a run proven solid and anchored at its
+///   bottom (the floor or unloaded space): every cell in it is anchored.
+#[derive(Default)]
+pub struct ColumnMemo {
+    gap: std::collections::HashMap<(i32, i32), (i32, i32), BuildHasherDefault<CellHasher>>,
+    solid: std::collections::HashMap<(i32, i32), (i32, i32), BuildHasherDefault<CellHasher>>,
+}
 
 /// Exact shortcut: is the straight column below `p` solid down to the floor
 /// (or into unloaded space)? A vertical run of solid cells is face-connected,
 /// so this proves `p` anchored. Uniform solid bricks are skipped whole.
 fn column_anchored(world: &World, p: IVec3, anchor_y: i32, memo: &mut ColumnMemo) -> bool {
-    if let Some(&(gap, top)) = memo.get(&(p.x, p.z)) {
+    let in_solid = |memo: &ColumnMemo, y: i32| memo.solid.get(&(p.x, p.z)).copied().filter(|&(lo, hi)| y >= lo && y <= hi);
+    if in_solid(memo, p.y).is_some() {
+        return true;
+    }
+    if let Some(&(gap, top)) = memo.gap.get(&(p.x, p.z)) {
         if p.y > gap && p.y <= top {
             return false;
         }
     }
     let mut y = p.y;
+    // cells p.y down to `lo` are solid and anchored at `lo`
+    let ok = |memo: &mut ColumnMemo, lo: i32| {
+        let e = memo.solid.entry((p.x, p.z)).or_insert((lo, p.y));
+        if e.0 == lo {
+            e.1 = e.1.max(p.y);
+        } else {
+            *e = (lo, p.y);
+        }
+        true
+    };
     let fail = |memo: &mut ColumnMemo, gap: i32| {
-        let e = memo.entry((p.x, p.z)).or_insert((gap, p.y));
+        let e = memo.gap.entry((p.x, p.z)).or_insert((gap, p.y));
         if e.0 == gap {
             e.1 = e.1.max(p.y);
         } else {
@@ -40,12 +61,15 @@ fn column_anchored(world: &World, p: IVec3, anchor_y: i32, memo: &mut ColumnMemo
     };
     loop {
         if y <= anchor_y {
-            return true;
+            return ok(memo, y);
+        }
+        if let Some((lo, _)) = in_solid(memo, y) {
+            return ok(memo, lo);
         }
         let q = IVec3::new(p.x, y, p.z);
         let gb = q.div_euclid(IVec3::splat(BRICK));
         match world.brick(gb) {
-            None => return true,
+            None => return ok(memo, y),
             Some(Brick::Empty) => return fail(memo, y),
             Some(Brick::Uniform(m)) => {
                 if !blocks_ray(*m) {
@@ -137,6 +161,47 @@ pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usiz
     Support::Detached(v)
 }
 
+/// Set of cells as a bitset over their bounding box (a hash set when the box
+/// would be huge): membership tests for big removals stay cheap.
+enum CellBits {
+    Bits { lo: IVec3, size: IVec3, bits: Vec<u64> },
+    Hash(HashSet<IVec3>),
+}
+
+impl CellBits {
+    fn new(cells: &[IVec3]) -> Self {
+        let lo = cells.iter().fold(IVec3::MAX, |a, &c| a.min(c));
+        let hi = cells.iter().fold(IVec3::MIN, |a, &c| a.max(c));
+        let size = (hi - lo + IVec3::ONE).max(IVec3::ONE);
+        let n = size.x as u64 * size.y as u64 * size.z as u64;
+        if cells.is_empty() || n > 1 << 28 {
+            return CellBits::Hash(cells.iter().copied().collect());
+        }
+        let mut bits = vec![0u64; n.div_ceil(64) as usize];
+        for &c in cells {
+            let d = c - lo;
+            let i = d.x as usize + size.x as usize * (d.y as usize + size.y as usize * d.z as usize);
+            bits[i >> 6] |= 1 << (i & 63);
+        }
+        CellBits::Bits { lo, size, bits }
+    }
+
+    #[inline]
+    fn contains(&self, c: &IVec3) -> bool {
+        match self {
+            CellBits::Hash(h) => h.contains(c),
+            CellBits::Bits { lo, size, bits } => {
+                let d = *c - *lo;
+                if d.cmplt(IVec3::ZERO).any() || d.cmpge(*size).any() {
+                    return false;
+                }
+                let i = d.x as usize + size.x as usize * (d.y as usize + size.y as usize * d.z as usize);
+                bits[i >> 6] >> (i & 63) & 1 != 0
+            }
+        }
+    }
+}
+
 /// After cells were removed, find components that lost their support.
 /// `removed` are the cells that became non-solid.
 pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, budget: usize, budget_hits: &mut u64) -> Vec<Vec<IVec3>> {
@@ -145,7 +210,7 @@ pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, b
     let mut anchored: HashSet<IVec3> = HashSet::default();
     let mut memo = ColumnMemo::default();
     // interior cells of a big removal only border other removed cells
-    let gone: HashSet<IVec3> = removed.iter().copied().collect();
+    let gone = CellBits::new(removed);
     for &r in removed {
         for d in NEIGH {
             let s = r + d;

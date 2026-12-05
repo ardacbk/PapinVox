@@ -602,7 +602,15 @@ impl Water {
     /// count placed WATER as a source.
     pub fn on_world_change(&mut self, world: &World, cs: &ChangeSet) {
         // (cell, water was involved) sorted and merged: cheaper than a set for big edits
-        let mut cells: Vec<((i32, i32, i32), bool)> = cs.cells.iter().map(|&(p, old, new)| (key(wcell(p)), old == WATER || new == WATER)).collect();
+        // runs of neighbouring cells share a water cell: merge them while collecting
+        let mut cells: Vec<((i32, i32, i32), bool)> = Vec::with_capacity(cs.cells.len() / 8 + 1);
+        for &(p, old, new) in &cs.cells {
+            let (k, wet) = (key(wcell(p)), old == WATER || new == WATER);
+            match cells.last_mut() {
+                Some(last) if last.0 == k => last.1 |= wet,
+                _ => cells.push((k, wet)),
+            }
+        }
         cells.sort_unstable();
         let mut touched: Vec<((i32, i32, i32), bool)> = Vec::with_capacity(cells.len() / 4);
         for (k, wet) in cells {

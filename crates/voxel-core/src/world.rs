@@ -450,7 +450,15 @@ impl World {
         }
         let cells: Vec<(IVec3, MaterialId)> = shape.cells().into_iter().map(|p| (p, material)).collect();
         // Reject atomically if any cell is in an unloaded chunk.
-        if cells.iter().any(|&(p, _)| !self.chunks.contains_key(&split_cell(p).0)) {
+        let mut last = None;
+        if cells.iter().any(|&(p, _)| {
+            let c = split_cell(p).0;
+            if last == Some(c) {
+                return false;
+            }
+            last = Some(c);
+            !self.chunks.contains_key(&c)
+        }) {
             return (EditStatus::RejectedUnloaded, ChangeSet { revision: self.revision, ..Default::default() });
         }
         self.applied_ops.insert(op_id);
@@ -461,36 +469,62 @@ impl World {
     /// One revision for the whole batch; touched bricks are compacted and marked dirty.
     pub fn write_cells(&mut self, cells: &[(IVec3, MaterialId)]) -> ChangeSet {
         let mut cs = ChangeSet::default();
-        let mut bricks = BTreeSet::new();
-        let mut chunks = BTreeSet::new();
-        let mut neighbors = BTreeSet::new();
-        for &(p, material) in cells {
-            let (c, l) = split_cell(p);
-            let Some(ch) = self.chunks.get_mut(&c) else { continue };
-            let old = ch.set(l, material);
-            if old != material {
+        // appended with a last-value check, sorted and deduplicated at the end
+        // (the same order a BTreeSet gives, at a fraction of the cost)
+        let mut bricks: Vec<(i32, i32, i32)> = Vec::new();
+        let mut chunks: Vec<(i32, i32, i32)> = Vec::new();
+        let mut neighbors: Vec<(i32, i32, i32)> = Vec::new();
+        // consecutive cells in the same chunk share one table lookup
+        let mut i = 0;
+        while i < cells.len() {
+            let c = split_cell(cells[i].0).0;
+            let mut j = i + 1;
+            while j < cells.len() && split_cell(cells[j].0).0 == c {
+                j += 1;
+            }
+            let Some(ch) = self.chunks.get_mut(&c) else {
+                i = j;
+                continue;
+            };
+            for &(p, material) in &cells[i..j] {
+                let l = split_cell(p).1;
+                let old = ch.set(l, material);
+                if old == material {
+                    continue;
+                }
                 cs.cells.push((p, old, material));
                 let b = brick_of(p);
-                bricks.insert((b.x, b.y, b.z));
-                chunks.insert((c.x, c.y, c.z));
+                let bk = (b.x, b.y, b.z);
+                if bricks.last() != Some(&bk) {
+                    bricks.push(bk);
+                }
+                let ck = (c.x, c.y, c.z);
+                if chunks.last() != Some(&ck) {
+                    chunks.push(ck);
+                }
                 // A change on a chunk face invalidates the neighbour's derived data too.
                 for axis in 0..3 {
                     if l[axis] == 0 {
                         let mut n = c;
                         n[axis] -= 1;
-                        neighbors.insert((n.x, n.y, n.z));
+                        neighbors.push((n.x, n.y, n.z));
                     }
                     if l[axis] == CHUNK - 1 {
                         let mut n = c;
                         n[axis] += 1;
-                        neighbors.insert((n.x, n.y, n.z));
+                        neighbors.push((n.x, n.y, n.z));
                     }
                 }
             }
+            i = j;
         }
         if cs.cells.is_empty() {
             cs.revision = self.revision;
             return cs;
+        }
+        for v in [&mut bricks, &mut chunks, &mut neighbors] {
+            v.sort_unstable();
+            v.dedup();
         }
         self.revision += 1;
         cs.revision = self.revision;
@@ -510,7 +544,7 @@ impl World {
         cs.cells_changed = cs.cells.len();
         cs.bricks = bricks.into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect();
         cs.chunks = chunks.iter().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
-        cs.boundary_neighbors = neighbors.into_iter().filter(|n| !chunks.contains(n)).map(|(x, y, z)| IVec3::new(x, y, z)).collect();
+        cs.boundary_neighbors = neighbors.into_iter().filter(|n| chunks.binary_search(n).is_err()).map(|(x, y, z)| IVec3::new(x, y, z)).collect();
         cs
     }
 
