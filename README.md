@@ -69,7 +69,7 @@ cargo test --release --workspace                                   # GPU tests a
 
 ## Performance
 
-These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. A frame takes about 6.8 ms at full quality, with shadows and ambient occlusion. It takes about 4.8 ms without shadows and about 2.2 ms at half render scale. A simulation tick usually takes 1–3 ms.
+These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. A frame takes about 6.8 ms at full quality, with shadows and ambient occlusion. It takes about 4.8 ms without shadows and about 2.3 ms at half render scale. A simulation tick usually takes 1–3 ms.
 
 ## Project layout
 
