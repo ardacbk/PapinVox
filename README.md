@@ -4,6 +4,10 @@ Rust + wgpu ile **doğrudan voxel çizimi** yapan (mesh yok; kamera ışınları
 
 ![Dere ve köprü](docs/ekran/02_kopru_dere.png)
 
+## Durum (5 Aralık 2026)
+
+P01–P04 tamam; P05, P06 ve P07 kısmen yapıldı (kayıt/yükleme, yürüyen oyuncu, destek ve kopma). 1080p tam kalitede ort. 6,5 ms (RTX 3050 Ti dizüstü). 31 test var; GPU ışın taraması 10.000 ışında CPU referansıyla birebir aynı. Ayrıntılar, ölçümler ve plana öneriler: [docs/DURUM_RAPORU.md](docs/DURUM_RAPORU.md).
+
 ## Çalıştırma
 
 ```powershell
@@ -11,7 +15,7 @@ cargo run --release -p voxel-demo            # oynanabilir pencere
 cargo run --release -p voxel-demo -- --bench # 1920x1080 sabit kamera izi ölçümü
 cargo run --release -p voxel-demo -- --shot docs/ekran   # ekransız GPU görüntüleri
 cargo run --release -p voxel-core --bin headless          # GPU'suz determinism koşusu (3x aynı digest)
-cargo test --release --workspace             # 22 test, GPU gerekmez
+cargo test --release --workspace             # 31 test; GPU testleri GPU yoksa atlanır
 ```
 
 ## Kontroller
