@@ -1,0 +1,568 @@
+//! P02 — Sparse, editable voxel world.
+//!
+//! Layout: chunk = 32³ cells, brick = 8³ cells, 4³ = 64 bricks per chunk.
+//! Empty and single-material bricks are stored as tags; mixed bricks use a
+//! dense `u16` array. Air is material 0; an absent chunk is *unloaded*,
+//! which is a distinct state from air.
+
+use glam::IVec3;
+use std::collections::{BTreeSet, HashMap};
+
+pub type MaterialId = u16;
+pub const AIR: MaterialId = 0;
+
+pub const CHUNK: i32 = 32;
+pub const BRICK: i32 = 8;
+pub const BRICKS_PER_AXIS: i32 = CHUNK / BRICK; // 4
+pub const BRICKS_PER_CHUNK: usize = 64;
+pub const CELLS_PER_BRICK: usize = 512;
+
+/// Global cell → (chunk coord, local cell in chunk) using Euclidean division,
+/// so x = -1 is local cell 31 of chunk -1.
+#[inline]
+pub fn split_cell(p: IVec3) -> (IVec3, IVec3) {
+    let c = IVec3::new(p.x.div_euclid(CHUNK), p.y.div_euclid(CHUNK), p.z.div_euclid(CHUNK));
+    let l = IVec3::new(p.x.rem_euclid(CHUNK), p.y.rem_euclid(CHUNK), p.z.rem_euclid(CHUNK));
+    (c, l)
+}
+
+#[inline]
+pub fn join_cell(chunk: IVec3, local: IVec3) -> IVec3 {
+    chunk * CHUNK + local
+}
+
+/// Global cell → global brick coordinate.
+#[inline]
+pub fn brick_of(p: IVec3) -> IVec3 {
+    IVec3::new(p.x.div_euclid(BRICK), p.y.div_euclid(BRICK), p.z.div_euclid(BRICK))
+}
+
+#[inline]
+fn brick_slot(local_cell: IVec3) -> usize {
+    let b = local_cell / BRICK;
+    (b.x + b.y * BRICKS_PER_AXIS + b.z * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize
+}
+
+#[inline]
+pub fn cell_index_in_brick(local_cell: IVec3) -> usize {
+    let c = IVec3::new(local_cell.x & 7, local_cell.y & 7, local_cell.z & 7);
+    (c.x + c.y * BRICK + c.z * BRICK * BRICK) as usize
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Brick {
+    Empty,
+    Uniform(MaterialId),
+    Mixed(Box<[MaterialId; CELLS_PER_BRICK]>),
+}
+
+impl Brick {
+    #[inline]
+    pub fn get(&self, i: usize) -> MaterialId {
+        match self {
+            Brick::Empty => AIR,
+            Brick::Uniform(m) => *m,
+            Brick::Mixed(d) => d[i],
+        }
+    }
+
+    /// Returns the old value. Expands to a dense brick only when needed.
+    pub fn set(&mut self, i: usize, m: MaterialId) -> MaterialId {
+        let old = self.get(i);
+        if old == m {
+            return old;
+        }
+        match self {
+            Brick::Mixed(d) => d[i] = m,
+            _ => {
+                let mut d = Box::new([old; CELLS_PER_BRICK]);
+                d[i] = m;
+                *self = Brick::Mixed(d);
+            }
+        }
+        old
+    }
+
+    /// Collapse a dense brick back to a tag if all cells agree.
+    pub fn compact(&mut self) {
+        if let Brick::Mixed(d) = self {
+            let first = d[0];
+            if d.iter().all(|&v| v == first) {
+                *self = if first == AIR { Brick::Empty } else { Brick::Uniform(first) };
+            }
+        }
+    }
+
+    pub fn is_mixed(&self) -> bool {
+        matches!(self, Brick::Mixed(_))
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        if self.is_mixed() { CELLS_PER_BRICK * 2 } else { 0 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Chunk {
+    pub bricks: Vec<Brick>, // len 64
+    pub revision: u64,
+}
+
+impl Default for Chunk {
+    fn default() -> Self {
+        Self { bricks: vec![Brick::Empty; BRICKS_PER_CHUNK], revision: 0 }
+    }
+}
+
+impl Chunk {
+    #[inline]
+    pub fn get(&self, local: IVec3) -> MaterialId {
+        self.bricks[brick_slot(local)].get(cell_index_in_brick(local))
+    }
+    #[inline]
+    pub fn set(&mut self, local: IVec3, m: MaterialId) -> MaterialId {
+        self.bricks[brick_slot(local)].set(cell_index_in_brick(local), m)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Voxel {
+    Unloaded,
+    Air,
+    Solid(MaterialId),
+}
+
+/// An edit operation. Material 0 (air) means "dig".
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum EditShape {
+    Cell(IVec3),
+    Sphere { center: IVec3, radius: f32 },
+    Box { min: IVec3, max: IVec3 }, // half-open [min, max)
+}
+
+impl EditShape {
+    /// Cells covered by the shape, in a deterministic order.
+    pub fn cells(&self) -> Vec<IVec3> {
+        match *self {
+            EditShape::Cell(p) => vec![p],
+            EditShape::Sphere { center, radius } => {
+                let r = radius.ceil() as i32;
+                let r2 = radius * radius;
+                let mut v = Vec::new();
+                for z in -r..=r {
+                    for y in -r..=r {
+                        for x in -r..=r {
+                            let d2 = (x * x + y * y + z * z) as f32;
+                            if d2 <= r2 {
+                                v.push(center + IVec3::new(x, y, z));
+                            }
+                        }
+                    }
+                }
+                v
+            }
+            EditShape::Box { min, max } => {
+                let mut v = Vec::new();
+                for z in min.z..max.z {
+                    for y in min.y..max.y {
+                        for x in min.x..max.x {
+                            v.push(IVec3::new(x, y, z));
+                        }
+                    }
+                }
+                v
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditStatus {
+    Accepted,
+    /// The brush touches an unloaded chunk; nothing was changed.
+    RejectedUnloaded,
+    /// Same operation id was already applied; nothing was changed.
+    Duplicate,
+}
+
+/// Change record produced by one edit: consumers (renderer, collision, water)
+/// invalidate derived data from these coordinates.
+#[derive(Clone, Debug, Default)]
+pub struct ChangeSet {
+    pub revision: u64,
+    pub cells_changed: usize,
+    /// Global brick coords whose contents changed (sorted, unique).
+    pub bricks: Vec<IVec3>,
+    /// Chunks revised exactly once by this edit (sorted, unique).
+    pub chunks: Vec<IVec3>,
+    /// Neighbouring chunks whose shared face was touched.
+    pub boundary_neighbors: Vec<IVec3>,
+    /// (cell, old, new) for undo / mass accounting.
+    pub cells: Vec<(IVec3, MaterialId, MaterialId)>,
+}
+
+#[derive(Default)]
+pub struct World {
+    chunks: HashMap<IVec3, Chunk>,
+    pub revision: u64,
+    applied_ops: std::collections::HashSet<u64>,
+    /// Bricks changed since last drain (for GPU upload).
+    dirty_bricks: BTreeSet<(i32, i32, i32)>,
+}
+
+impl World {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ensure_chunk(&mut self, c: IVec3) -> &mut Chunk {
+        self.chunks.entry(c).or_default()
+    }
+
+    pub fn chunk(&self, c: IVec3) -> Option<&Chunk> {
+        self.chunks.get(&c)
+    }
+
+    pub fn chunk_coords(&self) -> impl Iterator<Item = &IVec3> {
+        self.chunks.keys()
+    }
+
+    pub fn unload_chunk(&mut self, c: IVec3) -> Option<Chunk> {
+        self.chunks.remove(&c)
+    }
+
+    pub fn insert_chunk(&mut self, c: IVec3, chunk: Chunk) {
+        self.chunks.insert(c, chunk);
+        for i in 0..BRICKS_PER_CHUNK as i32 {
+            let b = IVec3::new(i % 4, (i / 4) % 4, i / 16);
+            let g = c * BRICKS_PER_AXIS + b;
+            self.dirty_bricks.insert((g.x, g.y, g.z));
+        }
+    }
+
+    pub fn get(&self, p: IVec3) -> Voxel {
+        let (c, l) = split_cell(p);
+        match self.chunks.get(&c) {
+            None => Voxel::Unloaded,
+            Some(ch) => match ch.get(l) {
+                AIR => Voxel::Air,
+                m => Voxel::Solid(m),
+            },
+        }
+    }
+
+    /// Material at a cell; unloaded reads as air.
+    #[inline]
+    pub fn material(&self, p: IVec3) -> MaterialId {
+        let (c, l) = split_cell(p);
+        self.chunks.get(&c).map_or(AIR, |ch| ch.get(l))
+    }
+
+    #[inline]
+    pub fn is_solid(&self, p: IVec3) -> bool {
+        self.material(p) != AIR
+    }
+
+    /// Brick at a global brick coordinate (None when the chunk is unloaded).
+    pub fn brick(&self, b: IVec3) -> Option<&Brick> {
+        let c = IVec3::new(b.x.div_euclid(4), b.y.div_euclid(4), b.z.div_euclid(4));
+        let l = IVec3::new(b.x.rem_euclid(4), b.y.rem_euclid(4), b.z.rem_euclid(4));
+        self.chunks.get(&c).map(|ch| &ch.bricks[(l.x + l.y * 4 + l.z * 16) as usize])
+    }
+
+    /// Generator-side write: no revision, creates the chunk if needed.
+    pub fn set_raw(&mut self, p: IVec3, m: MaterialId) -> MaterialId {
+        let (c, l) = split_cell(p);
+        self.ensure_chunk(c).set(l, m)
+    }
+
+    pub fn compact_all(&mut self) {
+        for ch in self.chunks.values_mut() {
+            for b in ch.bricks.iter_mut() {
+                b.compact();
+            }
+        }
+    }
+
+    pub fn mark_all_dirty(&mut self) {
+        let keys: Vec<IVec3> = self.chunks.keys().copied().collect();
+        for c in keys {
+            for i in 0..BRICKS_PER_CHUNK as i32 {
+                let b = IVec3::new(i % 4, (i / 4) % 4, i / 16);
+                let g = c * BRICKS_PER_AXIS + b;
+                self.dirty_bricks.insert((g.x, g.y, g.z));
+            }
+        }
+    }
+
+    pub fn drain_dirty_bricks(&mut self) -> Vec<IVec3> {
+        let v = self.dirty_bricks.iter().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
+        self.dirty_bricks.clear();
+        v
+    }
+
+    /// Apply an edit as one transaction. Each touched chunk is revised once.
+    pub fn apply_edit(&mut self, op_id: u64, shape: EditShape, material: MaterialId) -> (EditStatus, ChangeSet) {
+        if self.applied_ops.contains(&op_id) {
+            return (EditStatus::Duplicate, ChangeSet { revision: self.revision, ..Default::default() });
+        }
+        let cells = shape.cells();
+        // Reject atomically if any cell is in an unloaded chunk.
+        if cells.iter().any(|&p| !self.chunks.contains_key(&split_cell(p).0)) {
+            return (EditStatus::RejectedUnloaded, ChangeSet { revision: self.revision, ..Default::default() });
+        }
+        self.applied_ops.insert(op_id);
+
+        let mut cs = ChangeSet::default();
+        let mut bricks = BTreeSet::new();
+        let mut chunks = BTreeSet::new();
+        let mut neighbors = BTreeSet::new();
+        for p in cells {
+            let (c, l) = split_cell(p);
+            let ch = self.chunks.get_mut(&c).unwrap();
+            let old = ch.set(l, material);
+            if old != material {
+                cs.cells.push((p, old, material));
+                let b = brick_of(p);
+                bricks.insert((b.x, b.y, b.z));
+                chunks.insert((c.x, c.y, c.z));
+                // A change on a chunk face invalidates the neighbour's derived data too.
+                for axis in 0..3 {
+                    if l[axis] == 0 {
+                        let mut n = c;
+                        n[axis] -= 1;
+                        neighbors.insert((n.x, n.y, n.z));
+                    }
+                    if l[axis] == CHUNK - 1 {
+                        let mut n = c;
+                        n[axis] += 1;
+                        neighbors.insert((n.x, n.y, n.z));
+                    }
+                }
+            }
+        }
+        if cs.cells.is_empty() {
+            cs.revision = self.revision;
+            return (EditStatus::Accepted, cs);
+        }
+        self.revision += 1;
+        cs.revision = self.revision;
+        for &(x, y, z) in &chunks {
+            let ch = self.chunks.get_mut(&IVec3::new(x, y, z)).unwrap();
+            ch.revision = self.revision;
+        }
+        for &(x, y, z) in &bricks {
+            let b = IVec3::new(x, y, z);
+            // compact touched bricks
+            let c = IVec3::new(b.x.div_euclid(4), b.y.div_euclid(4), b.z.div_euclid(4));
+            let l = IVec3::new(b.x.rem_euclid(4), b.y.rem_euclid(4), b.z.rem_euclid(4));
+            if let Some(ch) = self.chunks.get_mut(&c) {
+                ch.bricks[(l.x + l.y * 4 + l.z * 16) as usize].compact();
+            }
+            self.dirty_bricks.insert((x, y, z));
+        }
+        cs.cells_changed = cs.cells.len();
+        cs.bricks = bricks.into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect();
+        cs.chunks = chunks.iter().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
+        cs.boundary_neighbors = neighbors
+            .into_iter()
+            .filter(|n| !chunks.contains(n))
+            .map(|(x, y, z)| IVec3::new(x, y, z))
+            .collect();
+        (EditStatus::Accepted, cs)
+    }
+
+    pub fn stats(&self) -> WorldStats {
+        let mut s = WorldStats { chunks: self.chunks.len(), ..Default::default() };
+        for ch in self.chunks.values() {
+            for b in &ch.bricks {
+                match b {
+                    Brick::Empty => s.empty_bricks += 1,
+                    Brick::Uniform(_) => s.uniform_bricks += 1,
+                    Brick::Mixed(_) => s.mixed_bricks += 1,
+                }
+                s.heap_bytes += b.heap_bytes();
+            }
+        }
+        s
+    }
+
+    /// Order-independent FNV-style hash of all solid cells (deterministic).
+    pub fn content_hash(&self) -> u64 {
+        let mut keys: Vec<&IVec3> = self.chunks.keys().collect();
+        keys.sort_by_key(|c| (c.x, c.y, c.z));
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for c in keys {
+            let ch = &self.chunks[c];
+            mix(c.x as u64);
+            mix(c.y as u64);
+            mix(c.z as u64);
+            for b in &ch.bricks {
+                for i in 0..CELLS_PER_BRICK {
+                    mix(b.get(i) as u64);
+                }
+            }
+        }
+        h
+    }
+
+    /// Count solid cells per material (mass accounting).
+    pub fn material_counts(&self) -> HashMap<MaterialId, u64> {
+        let mut m = HashMap::new();
+        for ch in self.chunks.values() {
+            for b in &ch.bricks {
+                match b {
+                    Brick::Empty => {}
+                    Brick::Uniform(id) => *m.entry(*id).or_insert(0) += CELLS_PER_BRICK as u64,
+                    Brick::Mixed(d) => {
+                        for &v in d.iter() {
+                            if v != AIR {
+                                *m.entry(v).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        m
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WorldStats {
+    pub chunks: usize,
+    pub empty_bricks: usize,
+    pub uniform_bricks: usize,
+    pub mixed_bricks: usize,
+    pub heap_bytes: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loaded_world(min: IVec3, max: IVec3) -> World {
+        let mut w = World::new();
+        for z in min.z..=max.z {
+            for y in min.y..=max.y {
+                for x in min.x..=max.x {
+                    w.ensure_chunk(IVec3::new(x, y, z));
+                }
+            }
+        }
+        w
+    }
+
+    /// P02-T01: addressing round trip on boundary values on every axis.
+    #[test]
+    fn addressing_round_trip() {
+        let vals = [-33, -32, -1, 0, 31, 32, 33];
+        for &x in &vals {
+            for &y in &vals {
+                for &z in &vals {
+                    let p = IVec3::new(x, y, z);
+                    let (c, l) = split_cell(p);
+                    assert!(l.min_element() >= 0 && l.max_element() < CHUNK);
+                    assert_eq!(join_cell(c, l), p);
+                }
+            }
+        }
+        assert_eq!(split_cell(IVec3::new(-1, 0, 0)), (IVec3::new(-1, 0, 0), IVec3::new(31, 0, 0)));
+        assert_eq!(split_cell(IVec3::new(-32, 0, 0)).0.x, -1);
+        assert_eq!(split_cell(IVec3::new(-33, 0, 0)).0.x, -2);
+    }
+
+    /// P02-T02: 10k random add/remove commands vs dense reference grid.
+    #[test]
+    fn matches_dense_reference() {
+        let mut w = loaded_world(IVec3::splat(-2), IVec3::splat(1));
+        let n = 128usize; // reference covers [-64, 64)
+        let mut dense = vec![0u16; n * n * n];
+        let idx = |p: IVec3| ((p.x + 64) as usize) + ((p.y + 64) as usize) * n + ((p.z + 64) as usize) * n * n;
+        let mut rng = crate::rng::Rng::new(1234);
+        for op in 0..10_000u64 {
+            let p = IVec3::new(rng.range_i32(-64, 64), rng.range_i32(-64, 64), rng.range_i32(-64, 64));
+            let m = if rng.next_u32() % 3 == 0 { AIR } else { 1 + (rng.next_u32() % 5) as u16 };
+            w.apply_edit(op, EditShape::Cell(p), m);
+            dense[idx(p)] = m;
+        }
+        for z in -64..64 {
+            for y in -64..64 {
+                for x in -64..64 {
+                    let p = IVec3::new(x, y, z);
+                    assert_eq!(w.material(p), dense[idx(p)], "mismatch at {p}");
+                }
+            }
+        }
+    }
+
+    /// P02-T03: add then remove a single cell returns storage to baseline.
+    #[test]
+    fn compaction_returns_to_baseline() {
+        let mut w = loaded_world(IVec3::ZERO, IVec3::ZERO);
+        let base = w.stats();
+        let (_, cs) = w.apply_edit(1, EditShape::Cell(IVec3::new(5, 5, 5)), 3);
+        assert_eq!(cs.cells_changed, 1);
+        assert_eq!(w.stats().mixed_bricks, 1);
+        w.apply_edit(2, EditShape::Cell(IVec3::new(5, 5, 5)), AIR);
+        let s = w.stats();
+        assert_eq!(s.mixed_bricks, base.mixed_bricks);
+        assert_eq!(s.heap_bytes, base.heap_bytes);
+    }
+
+    /// P02-T04: one brush across two chunks revises both exactly once.
+    #[test]
+    fn boundary_edit_revises_both_chunks_once() {
+        let mut w = loaded_world(IVec3::new(-1, 0, 0), IVec3::new(0, 0, 0));
+        let (st, cs) = w.apply_edit(7, EditShape::Sphere { center: IVec3::new(0, 10, 10), radius: 3.0 }, 2);
+        assert_eq!(st, EditStatus::Accepted);
+        assert_eq!(cs.chunks, vec![IVec3::new(-1, 0, 0), IVec3::new(0, 0, 0)]);
+        assert_eq!(w.chunk(IVec3::new(-1, 0, 0)).unwrap().revision, cs.revision);
+        assert_eq!(w.chunk(IVec3::new(0, 0, 0)).unwrap().revision, cs.revision);
+        assert_eq!(cs.revision, 1);
+    }
+
+    /// P04-T03: duplicate op id must not change the world.
+    #[test]
+    fn duplicate_op_is_ignored() {
+        let mut w = loaded_world(IVec3::ZERO, IVec3::ZERO);
+        let (s1, _) = w.apply_edit(42, EditShape::Cell(IVec3::new(1, 1, 1)), 4);
+        let rev = w.revision;
+        let (s2, _) = w.apply_edit(42, EditShape::Cell(IVec3::new(2, 2, 2)), 4);
+        assert_eq!(s1, EditStatus::Accepted);
+        assert_eq!(s2, EditStatus::Duplicate);
+        assert_eq!(w.revision, rev);
+        assert_eq!(w.material(IVec3::new(2, 2, 2)), AIR);
+    }
+
+    #[test]
+    fn unloaded_edit_rejected_atomically() {
+        let mut w = loaded_world(IVec3::ZERO, IVec3::ZERO);
+        let (st, _) = w.apply_edit(1, EditShape::Sphere { center: IVec3::new(0, 5, 5), radius: 2.0 }, 1);
+        assert_eq!(st, EditStatus::RejectedUnloaded);
+        assert_eq!(w.material(IVec3::new(1, 5, 5)), AIR);
+        assert_eq!(w.get(IVec3::new(-1, 5, 5)), Voxel::Unloaded);
+    }
+
+    /// P04-T02: brush at the shared corner of 8 chunks matches a dense reference.
+    #[test]
+    fn eight_chunk_corner_brush() {
+        let mut w = loaded_world(IVec3::splat(-1), IVec3::splat(0));
+        let shape = EditShape::Sphere { center: IVec3::ZERO, radius: 4.5 };
+        let (_, cs) = w.apply_edit(1, shape, 5);
+        assert_eq!(cs.chunks.len(), 8);
+        let expected: std::collections::HashSet<IVec3> = shape.cells().into_iter().collect();
+        for z in -8..8 {
+            for y in -8..8 {
+                for x in -8..8 {
+                    let p = IVec3::new(x, y, z);
+                    assert_eq!(w.is_solid(p), expected.contains(&p));
+                }
+            }
+        }
+    }
+}

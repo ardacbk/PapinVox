@@ -1,0 +1,287 @@
+//! P01 — runtime: fixed timestep, ordered commands, replay, counters.
+//!
+//! The core update never touches the window. Commands are ordered by
+//! (tick, seq) and can come from a file (replay) or live input.
+
+use crate::world::{EditShape, EditStatus, MaterialId, World};
+use glam::IVec3;
+use std::fmt::Write as _;
+
+pub const TICK_HZ: u32 = 60;
+pub const DT: f64 = 1.0 / TICK_HZ as f64;
+pub const MAX_CATCHUP_STEPS: u32 = 4;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Edit { op_id: u64, shape: EditShape, material: MaterialId },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimedCommand {
+    pub tick: u64,
+    pub seq: u32,
+    pub cmd: Command,
+}
+
+/// Accumulator-based fixed-step clock (Fiedler, "Fix Your Timestep").
+#[derive(Debug, Default, Clone)]
+pub struct FixedClock {
+    acc: f64,
+    pub dropped_time: f64,
+    pub frames_with_drop: u64,
+}
+
+impl FixedClock {
+    /// Feed real elapsed seconds; returns number of ticks to run (≤ 4) and
+    /// the interpolation alpha for presentation.
+    pub fn advance(&mut self, elapsed: f64) -> (u32, f32) {
+        self.acc += elapsed.max(0.0);
+        let mut n = (self.acc / DT).floor() as u64;
+        if n > MAX_CATCHUP_STEPS as u64 {
+            let drop = (n - MAX_CATCHUP_STEPS as u64) as f64 * DT;
+            self.dropped_time += drop;
+            self.frames_with_drop += 1;
+            self.acc -= drop;
+            n = MAX_CATCHUP_STEPS as u64;
+        }
+        self.acc -= n as f64 * DT;
+        (n as u32, (self.acc / DT) as f32)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Counters {
+    pub ticks: u64,
+    pub commands_applied: u64,
+    pub commands_rejected: u64,
+    pub commands_duplicate: u64,
+    pub cells_changed: u64,
+    pub max_tick_us: u64,
+}
+
+/// The simulation core: world + ordered command queue.
+pub struct Sim {
+    pub world: World,
+    pub tick: u64,
+    queue: Vec<TimedCommand>,
+    next_seq: u32,
+    pub log: Vec<TimedCommand>,
+    pub counters: Counters,
+}
+
+impl Sim {
+    pub fn new(world: World) -> Self {
+        Self { world, tick: 0, queue: vec![], next_seq: 0, log: vec![], counters: Counters::default() }
+    }
+
+    /// Schedule a live command for the next tick.
+    pub fn submit(&mut self, cmd: Command) {
+        let tc = TimedCommand { tick: self.tick, seq: self.next_seq, cmd };
+        self.next_seq += 1;
+        self.queue.push(tc);
+    }
+
+    /// Schedule a recorded command (replay).
+    pub fn submit_timed(&mut self, tc: TimedCommand) {
+        self.queue.push(tc);
+    }
+
+    /// Run one fixed tick: apply every command due at or before this tick in
+    /// (tick, seq) order. Returns changed bricks for consumers.
+    pub fn step(&mut self) -> Vec<crate::world::ChangeSet> {
+        let start = std::time::Instant::now();
+        self.queue.sort_by_key(|c| (c.tick, c.seq));
+        let due: Vec<TimedCommand> = {
+            let split = self.queue.partition_point(|c| c.tick <= self.tick);
+            self.queue.drain(..split).collect()
+        };
+        let mut changes = vec![];
+        for tc in due {
+            match &tc.cmd {
+                Command::Edit { op_id, shape, material } => {
+                    let (status, cs) = self.world.apply_edit(*op_id, *shape, *material);
+                    match status {
+                        EditStatus::Accepted => {
+                            self.counters.commands_applied += 1;
+                            self.counters.cells_changed += cs.cells_changed as u64;
+                            changes.push(cs);
+                        }
+                        EditStatus::RejectedUnloaded => self.counters.commands_rejected += 1,
+                        EditStatus::Duplicate => self.counters.commands_duplicate += 1,
+                    }
+                }
+            }
+            self.log.push(TimedCommand { tick: self.tick, ..tc });
+        }
+        self.tick += 1;
+        self.next_seq = 0;
+        self.counters.ticks += 1;
+        self.counters.max_tick_us = self.counters.max_tick_us.max(start.elapsed().as_micros() as u64);
+        changes
+    }
+
+    /// Integer state digest: tick + revision + world content hash.
+    pub fn digest(&self) -> u64 {
+        let mut h = self.world.content_hash();
+        h ^= self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= self.world.revision.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        h
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replay file format (plain text, one command per line):
+//   tick seq edit op_id material shape args...
+//   shape: cell x y z | sphere x y z r | box x0 y0 z0 x1 y1 z1
+// ---------------------------------------------------------------------------
+
+pub fn write_replay(cmds: &[TimedCommand]) -> String {
+    let mut s = String::from("# voxel-engine replay v1\n");
+    for c in cmds {
+        let Command::Edit { op_id, shape, material } = &c.cmd;
+        let _ = write!(s, "{} {} edit {} {} ", c.tick, c.seq, op_id, material);
+        let _ = match shape {
+            EditShape::Cell(p) => writeln!(s, "cell {} {} {}", p.x, p.y, p.z),
+            EditShape::Sphere { center: p, radius } => writeln!(s, "sphere {} {} {} {}", p.x, p.y, p.z, radius),
+            EditShape::Box { min, max } => {
+                writeln!(s, "box {} {} {} {} {} {}", min.x, min.y, min.z, max.x, max.y, max.z)
+            }
+        };
+    }
+    s
+}
+
+pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
+    let mut out = vec![];
+    for (ln, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let t: Vec<&str> = line.split_whitespace().collect();
+        let err = |m: &str| format!("line {}: {m}: {line}", ln + 1);
+        if t.len() < 6 || t[2] != "edit" {
+            return Err(err("expected `tick seq edit op material shape ...`"));
+        }
+        let num = |i: usize| -> Result<i64, String> { t.get(i).ok_or(err("missing field"))?.parse::<i64>().map_err(|_| err("bad int")) };
+        let tick = num(0)? as u64;
+        let seq = num(1)? as u32;
+        let op_id = num(3)? as u64;
+        let material = num(4)? as MaterialId;
+        let iv = |i: usize| -> Result<IVec3, String> { Ok(IVec3::new(num(i)? as i32, num(i + 1)? as i32, num(i + 2)? as i32)) };
+        let shape = match t[5] {
+            "cell" => EditShape::Cell(iv(6)?),
+            "sphere" => EditShape::Sphere {
+                center: iv(6)?,
+                radius: t.get(9).ok_or(err("missing radius"))?.parse().map_err(|_| err("bad radius"))?,
+            },
+            "box" => EditShape::Box { min: iv(6)?, max: iv(9)? },
+            _ => return Err(err("unknown shape")),
+        };
+        out.push(TimedCommand { tick, seq, cmd: Command::Edit { op_id, shape, material } });
+    }
+    Ok(out)
+}
+
+/// Headless run: generate world from params, replay commands for `ticks`.
+pub fn run_headless(world: World, cmds: &[TimedCommand], ticks: u64) -> Sim {
+    let mut sim = Sim::new(world);
+    for c in cmds {
+        sim.submit_timed(c.clone());
+    }
+    for _ in 0..ticks {
+        sim.step();
+    }
+    sim
+}
+
+/// A deterministic sample: a quarry scene with digs and placements.
+pub fn sample_commands(seed: u64, n: usize, area: IVec3, base_y: i32) -> Vec<TimedCommand> {
+    let mut rng = crate::rng::Rng::new(seed);
+    (0..n)
+        .map(|i| {
+            let c = IVec3::new(rng.range_i32(8, area.x - 8), base_y + rng.range_i32(-10, 10), rng.range_i32(8, area.z - 8));
+            let dig = rng.next_u32() % 3 != 0;
+            TimedCommand {
+                tick: (i as u64) * 3,
+                seq: 0,
+                cmd: Command::Edit {
+                    op_id: i as u64 + 1,
+                    shape: EditShape::Sphere { center: c, radius: 2.0 + rng.f32() * 4.0 },
+                    material: if dig { 0 } else { 1 + (rng.next_u32() % 7) as MaterialId },
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen::{generate_world, GenParams};
+
+    fn small() -> GenParams {
+        GenParams { chunks: IVec3::new(3, 6, 3), ..Default::default() }
+    }
+
+    /// P01-T01: same record, three runs, identical integer digest.
+    #[test]
+    fn same_record_same_digest() {
+        let p = small();
+        let cmds = sample_commands(7, 150, p.chunks * 32, 110);
+        let d: Vec<u64> = (0..3).map(|_| run_headless(generate_world(&p), &cmds, 600).digest()).collect();
+        assert_eq!(d[0], d[1]);
+        assert_eq!(d[1], d[2]);
+    }
+
+    /// P01-T02: 30 Hz vs 144 Hz presentation → same applied order and tick count.
+    #[test]
+    fn variable_presentation_same_ticks() {
+        let p = small();
+        let cmds = sample_commands(3, 40, p.chunks * 32, 110);
+        let run = |hz: f64| {
+            let mut sim = Sim::new(generate_world(&p));
+            for c in &cmds {
+                sim.submit_timed(c.clone());
+            }
+            let mut clock = FixedClock::default();
+            // 10 s of presentation at `hz`
+            let frames = (10.0 * hz) as u32;
+            for _ in 0..frames {
+                let (n, _) = clock.advance(1.0 / hz);
+                for _ in 0..n {
+                    sim.step();
+                }
+            }
+            // flush to exactly 600 ticks
+            while sim.tick < 600 {
+                sim.step();
+            }
+            (sim.tick, sim.log.clone(), sim.digest())
+        };
+        let a = run(30.0);
+        let b = run(144.0);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, b.2);
+    }
+
+    /// P01-T03: a 250 ms stall runs at most 4 catch-up steps and records the rest.
+    #[test]
+    fn stall_is_clamped() {
+        let mut c = FixedClock::default();
+        let (n, _) = c.advance(0.250);
+        assert_eq!(n, MAX_CATCHUP_STEPS);
+        assert!(c.dropped_time > 0.15 && c.dropped_time < 0.2, "dropped {}", c.dropped_time);
+        assert_eq!(c.frames_with_drop, 1);
+    }
+
+    #[test]
+    fn replay_roundtrip() {
+        let p = small();
+        let cmds = sample_commands(11, 20, p.chunks * 32, 100);
+        let text = write_replay(&cmds);
+        assert_eq!(parse_replay(&text).unwrap(), cmds);
+        assert!(parse_replay("0 0 edit 1 2 blob 1 2 3").is_err());
+    }
+}

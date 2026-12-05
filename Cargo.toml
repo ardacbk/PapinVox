@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/voxel-core", "crates/voxel-render", "crates/voxel-demo"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+glam = { version = "0.29", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+wgpu = "24"
+winit = "0.30"
+pollster = "0.4"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+debug = 1

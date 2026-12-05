@@ -1,0 +1,419 @@
+//! voxel-render — wgpu compute renderer that traces rays directly through the
+//! sparse brick grid (no meshes). The CPU owns the world; this crate only
+//! mirrors `voxel_core::raycast::GpuGrid` into GPU buffers.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{IVec3, Vec3};
+use voxel_core::material::catalog;
+use voxel_core::raycast::{GpuGrid, Upload, WORDS_PER_BRICK};
+use wgpu::util::DeviceExt;
+
+pub const TRACE_WGSL: &str = include_str!("trace.wgsl");
+pub const BLIT_WGSL: &str = include_str!("blit.wgsl");
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Default)]
+pub struct Params {
+    pub cam_pos: [f32; 4],
+    pub cam_fwd: [f32; 4],
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub grid_dims: [i32; 4],
+    pub misc: [i32; 4],
+    pub selected: [i32; 4],
+    pub sel_normal: [i32; 4],
+    pub resolution: [u32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct Camera {
+    /// Global cell units.
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov_y: f32,
+}
+
+impl Camera {
+    /// Camera at `pos` looking at `target` (both in global cell units).
+    pub fn look_at(pos: Vec3, target: Vec3, fov_deg: f32) -> Self {
+        let d = (target - pos).normalize();
+        Self { pos, yaw: d.z.atan2(d.x), pitch: d.y.asin(), fov_y: fov_deg.to_radians() }
+    }
+    pub fn forward(&self) -> Vec3 {
+        Vec3::new(self.yaw.cos() * self.pitch.cos(), self.pitch.sin(), self.yaw.sin() * self.pitch.cos()).normalize()
+    }
+    pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
+        let f = self.forward();
+        let r = f.cross(Vec3::Y).normalize();
+        let u = r.cross(f).normalize();
+        (f, r, u)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameSettings {
+    pub debug_mode: i32,
+    pub shadows: bool,
+    pub ao: bool,
+    pub max_steps: i32,
+    pub sun_dir: Vec3,
+    pub time: f32,
+    pub selected: Option<(IVec3, IVec3)>, // global cell, normal
+    pub brush_radius: i32,
+}
+
+impl Default for FrameSettings {
+    fn default() -> Self {
+        Self {
+            debug_mode: 0,
+            shadows: true,
+            ao: true,
+            max_steps: 1024,
+            sun_dir: Vec3::new(0.45, 0.8, 0.3).normalize(),
+            time: 0.0,
+            selected: None,
+            brush_radius: 0,
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct UploadStats {
+    pub total_bytes: u64,
+    pub last_bytes: u64,
+    pub pool_reallocs: u32,
+}
+
+pub struct Renderer {
+    trace_pipeline: wgpu::ComputePipeline,
+    trace_bgl: wgpu::BindGroupLayout,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    params_buf: wgpu::Buffer,
+    index_buf: wgpu::Buffer,
+    pool_buf: wgpu::Buffer,
+    pool_capacity_slots: usize,
+    palette_buf: wgpu::Buffer,
+    hdr_view: wgpu::TextureView,
+    trace_bg: wgpu::BindGroup,
+    blit_bg: wgpu::BindGroup,
+    pub internal_size: (u32, u32),
+    pub render_scale: f32,
+    grid_origin_cells: IVec3,
+    grid_dims: IVec3,
+    pub uploads: UploadStats,
+}
+
+fn make_hdr(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr"),
+            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+
+fn pool_buffer(device: &wgpu::Device, slots: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("brick pool"),
+        size: (slots.max(1) * WORDS_PER_BRICK * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+impl Renderer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, grid: &GpuGrid, size: (u32, u32)) -> Self {
+        let trace_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(TRACE_WGSL.into()) });
+        let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
+
+        let trace_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("trace bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                storage_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HDR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("trace pl"), bind_group_layouts: &[&trace_bgl], push_constant_ranges: &[] });
+        let trace_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("trace"),
+            layout: Some(&trace_pl),
+            module: &trace_mod,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("blit pl"), bind_group_layouts: &[&blit_bgl], push_constant_ranges: &[] });
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit"),
+            layout: Some(&blit_pl),
+            vertex: wgpu::VertexState { module: &blit_mod, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: surface_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("brick index"),
+            contents: bytemuck::cast_slice(&grid.index),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let pool_capacity_slots = (grid.slot_count() * 3 / 2).max(1024);
+        let pool_buf = pool_buffer(device, pool_capacity_slots);
+        if !grid.pool.is_empty() {
+            queue.write_buffer(&pool_buf, 0, bytemuck::cast_slice(&grid.pool));
+        }
+        let mut pal: Vec<[f32; 4]> = vec![[1.0, 0.0, 1.0, 1.0]; 256];
+        for m in catalog() {
+            // catalog colours are authored in sRGB; shading happens in linear space
+            let lin = |c: f32| c.powf(2.2);
+            pal[m.id as usize] = [lin(m.color[0]), lin(m.color[1]), lin(m.color[2]), 1.0];
+        }
+        let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("palette"),
+            contents: bytemuck::cast_slice(&pal),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let render_scale = 1.0;
+        let internal_size = ((size.0 as f32 * render_scale) as u32, (size.1 as f32 * render_scale) as u32);
+        let hdr_view = make_hdr(device, internal_size.0, internal_size.1);
+        let (trace_bg, blit_bg) = Self::bind_groups(device, &trace_bgl, &blit_bgl, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &sampler);
+        let initial = (grid.index.len() * 4 + grid.pool.len() * 4) as u64;
+        Self {
+            trace_pipeline,
+            trace_bgl,
+            blit_pipeline,
+            blit_bgl,
+            sampler,
+            params_buf,
+            index_buf,
+            pool_buf,
+            pool_capacity_slots,
+            palette_buf,
+            hdr_view,
+            trace_bg,
+            blit_bg,
+            internal_size,
+            render_scale,
+            grid_origin_cells: grid.origin_brick * 8,
+            grid_dims: grid.dims,
+            uploads: UploadStats { total_bytes: initial, last_bytes: initial, pool_reallocs: 0 },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_groups(
+        device: &wgpu::Device,
+        trace_bgl: &wgpu::BindGroupLayout,
+        blit_bgl: &wgpu::BindGroupLayout,
+        params: &wgpu::Buffer,
+        index: &wgpu::Buffer,
+        pool: &wgpu::Buffer,
+        palette: &wgpu::Buffer,
+        hdr: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("trace bg"),
+            layout: trace_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: index.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: pool.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: palette.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
+            ],
+        });
+        let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit bg"),
+            layout: blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(hdr) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        });
+        (trace, blit)
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        let (t, b) = Self::bind_groups(
+            device,
+            &self.trace_bgl,
+            &self.blit_bgl,
+            &self.params_buf,
+            &self.index_buf,
+            &self.pool_buf,
+            &self.palette_buf,
+            &self.hdr_view,
+            &self.sampler,
+        );
+        self.trace_bg = t;
+        self.blit_bg = b;
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        self.internal_size = (((size.0 as f32) * self.render_scale).max(1.0) as u32, ((size.1 as f32) * self.render_scale).max(1.0) as u32);
+        self.hdr_view = make_hdr(device, self.internal_size.0, self.internal_size.1);
+        self.rebind(device);
+    }
+
+    /// Upload only what changed (P03-T03). Grows the pool if needed.
+    pub fn apply_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload) {
+        let mut bytes = 0u64;
+        if grid.slot_count() > self.pool_capacity_slots {
+            self.pool_capacity_slots = grid.slot_count() * 3 / 2;
+            self.pool_buf = pool_buffer(device, self.pool_capacity_slots);
+            queue.write_buffer(&self.pool_buf, 0, bytemuck::cast_slice(&grid.pool));
+            bytes += grid.pool.len() as u64 * 4;
+            self.uploads.pool_reallocs += 1;
+            self.rebind(device);
+        } else {
+            for &s in &up.pool_slots {
+                let off = s as usize * WORDS_PER_BRICK;
+                queue.write_buffer(&self.pool_buf, (off * 4) as u64, bytemuck::cast_slice(&grid.pool[off..off + WORDS_PER_BRICK]));
+                bytes += (WORDS_PER_BRICK * 4) as u64;
+            }
+        }
+        // Index entries are written after the pool data they point at, in the
+        // same queue, so the GPU never sees an entry pointing at stale content.
+        for &(li, e) in &up.index_entries {
+            queue.write_buffer(&self.index_buf, li as u64 * 4, bytemuck::bytes_of(&e));
+            bytes += 4;
+        }
+        self.uploads.last_bytes = bytes;
+        self.uploads.total_bytes += bytes;
+    }
+
+    pub fn render(&self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
+        let (f, r, u) = cam.basis();
+        let o = cam.pos - self.grid_origin_cells.as_vec3();
+        let (sel, sel_n) = match s.selected {
+            Some((c, n)) => {
+                let l = c - self.grid_origin_cells;
+                ([l.x, l.y, l.z, 1], [n.x, n.y, n.z, s.brush_radius])
+            }
+            None => ([0; 4], [0, 0, 0, s.brush_radius]),
+        };
+        let p = Params {
+            cam_pos: [o.x, o.y, o.z, (cam.fov_y * 0.5).tan()],
+            cam_fwd: [f.x, f.y, f.z, aspect],
+            cam_right: [r.x, r.y, r.z, 0.0],
+            cam_up: [u.x, u.y, u.z, 0.0],
+            sun_dir: [s.sun_dir.x, s.sun_dir.y, s.sun_dir.z, s.time],
+            grid_dims: [self.grid_dims.x, self.grid_dims.y, self.grid_dims.z, s.max_steps],
+            misc: [s.debug_mode, s.shadows as i32, s.ao as i32, 0],
+            selected: sel,
+            sel_normal: sel_n,
+            resolution: [self.internal_size.0, self.internal_size.1, frame, 0],
+        };
+        queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&p));
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: None });
+            cp.set_pipeline(&self.trace_pipeline);
+            cp.set_bind_group(0, &self.trace_bg, &[]);
+            cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
+        }
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.blit_pipeline);
+            rp.set_bind_group(0, &self.blit_bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        queue.submit(Some(enc.finish()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The WGSL must parse and validate (no GPU needed).
+    #[test]
+    fn shaders_validate() {
+        for (name, src) in [("trace", super::TRACE_WGSL), ("blit", super::BLIT_WGSL)] {
+            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+    }
+}

@@ -1,0 +1,656 @@
+//! voxel-demo — playable window: free camera, dig / place, brush, save/load.
+//!
+//! Controls
+//!   Click            capture mouse          Esc       release mouse
+//!   WASD / Space / C move (Shift = fast)     LMB / RMB dig / place
+//!   1-9 / wheel      material               [ / ]     brush radius
+//!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth
+//!   G shadows  O ambient occlusion  R render scale  V vsync
+//!   F5 save (replay log)  F9 load  P screenshot-free stats print
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::{IVec3, Vec3};
+use voxel_core::gen::{generate_world, GenParams};
+use voxel_core::material::{catalog, PLACEABLE};
+use voxel_core::raycast::GpuGrid;
+use voxel_core::sim::{parse_replay, write_replay, Command, FixedClock, Sim, DT};
+use voxel_core::world::{EditShape, AIR};
+use voxel_core::VOXEL_SIZE_M;
+use voxel_render::{Camera, FrameSettings, Renderer};
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+const REACH_CELLS: f32 = 160.0; // 16 m
+const EDIT_REPEAT_TICKS: u64 = 8; // held button → one command every 8 ticks
+const SAVE_PATH: &str = "saves/quick.replay";
+
+struct Gpu {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    renderer: Renderer,
+    adapter_info: wgpu::AdapterInfo,
+}
+
+struct App {
+    params: GenParams,
+    sim: Sim,
+    grid: GpuGrid,
+    gpu: Option<Gpu>,
+    cam: Camera,
+    keys: HashSet<KeyCode>,
+    captured: bool,
+    lmb: bool,
+    rmb: bool,
+    last_edit_tick: u64,
+    next_op: u64,
+    mat_idx: usize,
+    brush: i32,
+    settings: FrameSettings,
+    clock: FixedClock,
+    last_frame: Instant,
+    start: Instant,
+    frame: u32,
+    frame_times: Vec<f32>,
+    last_title: Instant,
+    status: String,
+}
+
+impl App {
+    fn new() -> Self {
+        let params = GenParams::default();
+        let t = Instant::now();
+        let world = generate_world(&params);
+        let gen_ms = t.elapsed().as_secs_f32() * 1000.0;
+        let dims = params.chunks * 4;
+        let t = Instant::now();
+        let grid = GpuGrid::from_world(&world, IVec3::ZERO, dims);
+        let s = world.stats();
+        println!(
+            "world: {} chunks, bricks empty/uniform/mixed = {}/{}/{}, heap {:.1} MiB, gen {:.0} ms, gpu-grid {:.0} ms, pool {:.1} MiB",
+            s.chunks,
+            s.empty_bricks,
+            s.uniform_bricks,
+            s.mixed_bricks,
+            s.heap_bytes as f32 / 1048576.0,
+            gen_ms,
+            t.elapsed().as_secs_f32() * 1000.0,
+            grid.pool.len() as f32 * 4.0 / 1048576.0
+        );
+        let mut sim = Sim::new(world);
+        sim.world.drain_dirty_bricks();
+        let size = params.chunks * 32;
+        let cam = bridge_camera(&params);
+        let _ = size;
+        Self {
+            params,
+            sim,
+            grid,
+            gpu: None,
+            cam,
+            keys: HashSet::new(),
+            captured: false,
+            lmb: false,
+            rmb: false,
+            last_edit_tick: 0,
+            next_op: 1,
+            mat_idx: 0,
+            brush: 3,
+            settings: FrameSettings::default(),
+            clock: FixedClock::default(),
+            last_frame: Instant::now(),
+            start: Instant::now(),
+            frame: 0,
+            frame_times: Vec::with_capacity(512),
+            last_title: Instant::now(),
+            status: String::new(),
+        }
+    }
+
+    fn pick(&self) -> Option<voxel_core::raycast::Hit> {
+        // Same traversal + half-open rule as the GPU (CPU mirror).
+        let h = self.grid.raycast(self.cam.pos, self.cam.forward(), 4096).hit()?;
+        (h.t <= REACH_CELLS).then_some(h)
+    }
+
+    fn edit(&mut self, dig: bool) {
+        let Some(h) = self.pick() else { return };
+        let (center, material) = if dig {
+            (h.cell, AIR)
+        } else {
+            if h.normal == IVec3::ZERO {
+                return;
+            }
+            (h.cell + h.normal, PLACEABLE[self.mat_idx])
+        };
+        let shape = if self.brush <= 0 { EditShape::Cell(center) } else { EditShape::Sphere { center, radius: self.brush as f32 + 0.5 } };
+        // never place material inside the camera
+        if !dig {
+            let cc = self.cam.pos.floor().as_ivec3();
+            if shape.cells().contains(&cc) {
+                return;
+            }
+        }
+        let op_id = self.next_op;
+        self.next_op += 1;
+        self.sim.submit(Command::Edit { op_id, shape, material });
+    }
+
+    fn tick(&mut self) {
+        // held buttons become commands at a fixed tick rate
+        if self.captured && (self.lmb || self.rmb) && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS {
+            self.edit(self.lmb);
+            self.last_edit_tick = self.sim.tick;
+        }
+        self.move_camera(DT as f32);
+        let changes = self.sim.step();
+        if !changes.is_empty() {
+            self.sync_gpu();
+        }
+    }
+
+    fn sync_gpu(&mut self) {
+        let dirty = self.sim.world.drain_dirty_bricks();
+        if dirty.is_empty() {
+            return;
+        }
+        let up = self.grid.update(&self.sim.world, &dirty);
+        if let Some(g) = &mut self.gpu {
+            g.renderer.apply_upload(&g.device, &g.queue, &self.grid, &up);
+        }
+    }
+
+    fn move_camera(&mut self, dt: f32) {
+        let (f, r, _) = self.cam.basis();
+        let flat = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
+        let mut v = Vec3::ZERO;
+        let k = |c| self.keys.contains(&c);
+        if k(KeyCode::KeyW) { v += flat; }
+        if k(KeyCode::KeyS) { v -= flat; }
+        if k(KeyCode::KeyD) { v += r; }
+        if k(KeyCode::KeyA) { v -= r; }
+        if k(KeyCode::Space) { v += Vec3::Y; }
+        if k(KeyCode::KeyC) || k(KeyCode::ControlLeft) { v -= Vec3::Y; }
+        let speed = if k(KeyCode::ShiftLeft) { 160.0 } else { 45.0 }; // cells/s
+        self.cam.pos += v.normalize_or_zero() * speed * dt;
+        let max = (self.params.chunks * 32).as_vec3();
+        self.cam.pos = self.cam.pos.clamp(Vec3::splat(-200.0), max + Vec3::splat(200.0));
+    }
+
+    fn save(&mut self) {
+        let _ = std::fs::create_dir_all("saves");
+        let text = format!("# seed {} gen-v{}\n{}", self.params.seed, voxel_core::gen::GENERATOR_VERSION, write_replay(&self.sim.log));
+        // atomic: write temp then rename
+        let tmp = format!("{SAVE_PATH}.tmp");
+        match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, SAVE_PATH)) {
+            Ok(_) => self.status = format!("kaydedildi: {} komut", self.sim.log.len()),
+            Err(e) => self.status = format!("kayıt hatası: {e}"),
+        }
+    }
+
+    fn load(&mut self) {
+        let Ok(text) = std::fs::read_to_string(SAVE_PATH) else {
+            self.status = "kayıt yok".into();
+            return;
+        };
+        let cmds = match parse_replay(&text) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = format!("kayıt okunamadı: {e}");
+                return;
+            }
+        };
+        let mut world = generate_world(&self.params);
+        world.drain_dirty_bricks();
+        let mut sim = Sim::new(world);
+        for c in &cmds {
+            sim.submit_timed(c.clone());
+        }
+        let last = cmds.iter().map(|c| c.tick).max().unwrap_or(0);
+        while sim.tick <= last {
+            sim.step();
+        }
+        self.next_op = cmds.iter().map(|c| match c.cmd { Command::Edit { op_id, .. } => op_id }).max().unwrap_or(0) + 1;
+        self.sim = sim;
+        self.sim.world.mark_all_dirty();
+        let dirty = self.sim.world.drain_dirty_bricks();
+        self.grid = GpuGrid::new(IVec3::ZERO, self.params.chunks * 4);
+        let up = self.grid.update(&self.sim.world, &dirty);
+        if let Some(g) = &mut self.gpu {
+            g.renderer = Renderer::new(&g.device, &g.queue, g.config.format, &self.grid, (g.config.width, g.config.height));
+            let _ = up;
+        }
+        self.status = format!("yüklendi: {} komut, rev {}", cmds.len(), self.sim.world.revision);
+    }
+
+    fn update_title(&mut self) {
+        if self.last_title.elapsed().as_secs_f32() < 0.25 {
+            return;
+        }
+        self.last_title = Instant::now();
+        let Some(g) = &self.gpu else { return };
+        let mut ft = self.frame_times.clone();
+        ft.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let avg = if ft.is_empty() { 0.0 } else { ft.iter().sum::<f32>() / ft.len() as f32 };
+        let p95 = ft.get(((ft.len() as f32) * 0.95) as usize).copied().unwrap_or(0.0);
+        self.frame_times.clear();
+        let mats = catalog();
+        let mat = mats.iter().find(|m| m.id == PLACEABLE[self.mat_idx]).map(|m| m.name).unwrap_or("?");
+        let p = self.cam.pos * VOXEL_SIZE_M;
+        let modes = ["", " [adım ısı haritası]", " [normaller]", " [derinlik]"];
+        g.window.set_title(&format!(
+            "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | malzeme: {} | fırça r={} | rev {} | upload {} B{} {}",
+            if avg > 0.0 { 1000.0 / avg } else { 0.0 },
+            avg,
+            p95,
+            g.renderer.internal_size.0,
+            g.renderer.internal_size.1,
+            p.x,
+            p.y,
+            p.z,
+            mat,
+            self.brush,
+            self.sim.world.revision,
+            g.renderer.uploads.last_bytes,
+            modes[self.settings.debug_mode as usize],
+            self.status
+        ));
+    }
+
+    fn set_capture(&mut self, on: bool) {
+        if let Some(g) = &self.gpu {
+            if on {
+                let _ = g.window.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| g.window.set_cursor_grab(CursorGrabMode::Locked));
+                g.window.set_cursor_visible(false);
+            } else {
+                let _ = g.window.set_cursor_grab(CursorGrabMode::None);
+                g.window.set_cursor_visible(true);
+            }
+        }
+        self.captured = on;
+    }
+
+    fn redraw(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f64();
+        self.last_frame = now;
+        self.frame_times.push(dt as f32 * 1000.0);
+        let (n, _alpha) = self.clock.advance(dt);
+        for _ in 0..n {
+            self.tick();
+        }
+        self.settings.selected = self.pick().map(|h| (h.cell, h.normal));
+        self.settings.brush_radius = self.brush.max(0);
+        self.settings.time = self.start.elapsed().as_secs_f32();
+        self.update_title();
+        let Some(g) = &mut self.gpu else { return };
+        let frame = match g.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                g.surface.configure(&g.device, &g.config);
+                return;
+            }
+            Err(e) => {
+                eprintln!("surface error: {e:?}");
+                return;
+            }
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let aspect = g.config.width as f32 / g.config.height.max(1) as f32;
+        g.renderer.render(&g.device, &g.queue, &view, &self.cam, aspect, &self.settings, self.frame);
+        g.window.pre_present_notify();
+        frame.present();
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    fn key(&mut self, code: KeyCode, pressed: bool) {
+        if pressed {
+            self.keys.insert(code);
+        } else {
+            self.keys.remove(&code);
+            return;
+        }
+        let digit = |c| match c {
+            KeyCode::Digit1 => Some(0),
+            KeyCode::Digit2 => Some(1),
+            KeyCode::Digit3 => Some(2),
+            KeyCode::Digit4 => Some(3),
+            KeyCode::Digit5 => Some(4),
+            KeyCode::Digit6 => Some(5),
+            KeyCode::Digit7 => Some(6),
+            KeyCode::Digit8 => Some(7),
+            KeyCode::Digit9 => Some(8),
+            _ => None,
+        };
+        if let Some(i) = digit(code) {
+            self.mat_idx = i;
+            return;
+        }
+        match code {
+            KeyCode::Escape => self.set_capture(false),
+            KeyCode::BracketLeft => self.brush = (self.brush - 1).max(0),
+            KeyCode::BracketRight => self.brush = (self.brush + 1).min(12),
+            KeyCode::F1 => self.settings.debug_mode = 0,
+            KeyCode::F2 => self.settings.debug_mode = 1,
+            KeyCode::F3 => self.settings.debug_mode = 2,
+            KeyCode::F4 => self.settings.debug_mode = 3,
+            KeyCode::KeyG => self.settings.shadows = !self.settings.shadows,
+            KeyCode::KeyO => self.settings.ao = !self.settings.ao,
+            KeyCode::F5 => self.save(),
+            KeyCode::F9 => self.load(),
+            KeyCode::KeyR => {
+                if let Some(g) = &mut self.gpu {
+                    g.renderer.render_scale = if g.renderer.render_scale > 0.9 { 0.5 } else if g.renderer.render_scale > 0.6 { 1.0 } else { 0.75 };
+                    g.renderer.resize(&g.device, (g.config.width, g.config.height));
+                }
+            }
+            KeyCode::KeyV => {
+                if let Some(g) = &mut self.gpu {
+                    g.config.present_mode = if g.config.present_mode == wgpu::PresentMode::AutoVsync { wgpu::PresentMode::AutoNoVsync } else { wgpu::PresentMode::AutoVsync };
+                    g.surface.configure(&g.device, &g.config);
+                }
+            }
+            KeyCode::KeyP => {
+                let s = self.sim.world.stats();
+                println!(
+                    "tick {} rev {} | applied {} rejected {} dup {} | cells changed {} | bricks e/u/m {}/{}/{} | pool slots {} | dropped catch-up {:.3}s",
+                    self.sim.tick,
+                    self.sim.world.revision,
+                    self.sim.counters.commands_applied,
+                    self.sim.counters.commands_rejected,
+                    self.sim.counters.commands_duplicate,
+                    self.sim.counters.cells_changed,
+                    s.empty_bricks,
+                    s.uniform_bricks,
+                    s.mixed_bricks,
+                    self.grid.slot_count(),
+                    self.clock.dropped_time
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes().with_title("Voxel Motoru v0.1").with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+        let window = Arc::new(el.create_window(attrs).expect("window"));
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let surface = instance.create_surface(window.clone()).expect("surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("no GPU adapter");
+        let info = adapter.get_info();
+        println!("adapter: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info);
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor { label: Some("device"), required_features: wgpu::Features::empty(), required_limits: adapter.limits(), memory_hints: Default::default() },
+            None,
+        ))
+        .expect("device");
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+        let renderer = Renderer::new(&device, &queue, format, &self.grid, (config.width, config.height));
+        self.gpu = Some(Gpu { window, surface, device, queue, config, renderer, adapter_info: info });
+        self.last_frame = Instant::now();
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(s) => {
+                if let Some(g) = &mut self.gpu {
+                    g.config.width = s.width.max(1);
+                    g.config.height = s.height.max(1);
+                    g.surface.configure(&g.device, &g.config);
+                    g.renderer.resize(&g.device, (g.config.width, g.config.height));
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if !event.repeat || event.state == ElementState::Released {
+                        self.key(code, event.state == ElementState::Pressed);
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if !self.captured {
+                    if pressed {
+                        self.set_capture(true);
+                    }
+                    return;
+                }
+                match button {
+                    MouseButton::Left => {
+                        self.lmb = pressed;
+                        if pressed {
+                            self.edit(true);
+                            self.last_edit_tick = self.sim.tick;
+                        }
+                    }
+                    MouseButton::Right => {
+                        self.rmb = pressed;
+                        if pressed {
+                            self.edit(false);
+                            self.last_edit_tick = self.sim.tick;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let d = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                let n = PLACEABLE.len() as i32;
+                self.mat_idx = ((self.mat_idx as i32 - d.signum() as i32).rem_euclid(n)) as usize;
+            }
+            WindowEvent::Focused(false) => {
+                self.keys.clear();
+                self.lmb = false;
+                self.rmb = false;
+                self.set_capture(false);
+            }
+            WindowEvent::RedrawRequested => self.redraw(),
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.captured {
+                self.cam.yaw += delta.0 as f32 * 0.0025;
+                self.cam.pitch = (self.cam.pitch - delta.1 as f32 * 0.0025).clamp(-1.55, 1.55);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(g) = &self.gpu {
+            g.window.request_redraw();
+        }
+    }
+}
+
+fn write_bmp(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let row = (w * 3 + 3) & !3;
+    let size = 54 + row * h;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    for y in (0..h).rev() {
+        let start = out.len();
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            out.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i]]);
+        }
+        while (out.len() - start) % 4 != 0 {
+            out.push(0);
+        }
+    }
+    std::fs::write(path, out)
+}
+
+/// Standing on the stream bank, looking along the water at the footbridge.
+fn bridge_camera(p: &GenParams) -> Camera {
+    let mid = (p.chunks * 32).as_vec3() * 0.5;
+    let bz = voxel_core::gen::stream_center_z(p, mid.x);
+    let cx = mid.x - 150.0;
+    let cz = voxel_core::gen::stream_center_z(p, cx) - 30.0;
+    let (h, _) = voxel_core::gen::column(p, cx as i32, cz as i32);
+    let pos = Vec3::new(cx, (h.max(p.water_level) + 28) as f32, cz);
+    Camera::look_at(pos, Vec3::new(mid.x, p.water_level as f32 + 8.0, bz), 70.0)
+}
+
+/// Headless GPU screenshots: `voxel-demo --shot <dir>`.
+fn shots(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut app = App::new();
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).expect("adapter");
+    let info = adapter.get_info();
+    println!("adapter: {} | {:?} | {} {}", info.name, info.backend, info.driver, info.driver_info);
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adapter.limits(), memory_hints: Default::default() },
+        None,
+    ))
+    .expect("device");
+    let (w, h) = (1280u32, 720u32);
+    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = Renderer::new(&device, &queue, fmt, &app.grid, (w, h));
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shot"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let row = (w * 4).div_ceil(256) * 256;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let size = app.params.chunks * 32;
+    let mid = size.as_vec3() * 0.5;
+    let bridge_z = voxel_core::gen::stream_center_z(&app.params, mid.x);
+    let take = |app: &mut App, renderer: &mut Renderer, name: &str, cam: Camera, mode: i32| {
+        app.settings.debug_mode = mode;
+        app.cam = cam;
+        app.settings.selected = app.pick().map(|h| (h.cell, h.normal));
+        app.settings.brush_radius = app.brush;
+        let t = Instant::now();
+        renderer.render(&device, &queue, &view, &app.cam, w as f32 / h as f32, &app.settings, 0);
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit(Some(enc.finish()));
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let ms = t.elapsed().as_secs_f32() * 1000.0;
+        let data = buf.slice(..).get_mapped_range().to_vec();
+        buf.unmap();
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let s = (y * row) as usize;
+            rgba.extend_from_slice(&data[s..s + (w * 4) as usize]);
+        }
+        let path = format!("{dir}/{name}.bmp");
+        write_bmp(&path, w, h, &rgba).expect("write bmp");
+        println!("{path}: {ms:.1} ms (gpu+readback, cold)");
+    };
+    let overview = Camera::look_at(Vec3::new(-60.0, 330.0, -60.0), Vec3::new(mid.x, 110.0, mid.z), 70.0);
+    let bridge = bridge_camera(&app.params);
+    let _ = bridge_z;
+    take(&mut app, &mut renderer, "01_genel", overview.clone(), 0);
+    take(&mut app, &mut renderer, "02_kopru_dere", bridge.clone(), 0);
+    take(&mut app, &mut renderer, "03_adim_isi_haritasi", overview.clone(), 1);
+    // dig a crater + build a small tower in front of the bridge camera, then re-render
+    let gx = mid.x as i32 - 150;
+    let gz = bridge_z as i32 + 110;
+    let (gh, _) = voxel_core::gen::column(&app.params, gx, gz);
+    let target = Vec3::new(gx as f32, gh as f32, gz as f32);
+    let look = Camera::look_at(target + Vec3::new(-48.0, 42.0, 40.0), target + Vec3::new(8.0, 0.0, 0.0), 70.0);
+    // explicit, replayable edits: a crater, a brick tower and a glow stone
+    let c = target.as_ivec3();
+    let edits = [
+        (EditShape::Sphere { center: c, radius: 16.5 }, AIR),
+        (EditShape::Box { min: c + IVec3::new(24, -6, -4), max: c + IVec3::new(32, 46, 4) }, voxel_core::material::ids::BRICK),
+        (EditShape::Sphere { center: c + IVec3::new(-4, -10, 0), radius: 3.5 }, voxel_core::material::ids::GLOW),
+    ];
+    for (shape, material) in edits {
+        let op_id = app.next_op;
+        app.next_op += 1;
+        app.sim.submit(Command::Edit { op_id, shape, material });
+    }
+    app.sim.step();
+    let dirty = app.sim.world.drain_dirty_bricks();
+    let up = app.grid.update(&app.sim.world, &dirty);
+    renderer.apply_upload(&device, &queue, &app.grid, &up);
+    println!(
+        "edits: {} cells changed, {} bricks dirty, upload {} B (index {} + pool slots {}), pool reallocs {}",
+        app.sim.counters.cells_changed,
+        dirty.len(),
+        renderer.uploads.last_bytes,
+        up.index_entries.len(),
+        up.pool_slots.len(),
+        renderer.uploads.pool_reallocs
+    );
+    app.brush = 0;
+    take(&mut app, &mut renderer, "04_kazi_ve_kule", look, 0);
+    println!("sim: rev {} applied {} cells {}", app.sim.world.revision, app.sim.counters.commands_applied, app.sim.counters.cells_changed);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--shot") {
+        shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
+        return;
+    }
+    let el = EventLoop::new().expect("event loop");
+    el.set_control_flow(ControlFlow::Poll);
+    let mut app = App::new();
+    el.run_app(&mut app).expect("run");
+    if let Some(g) = &app.gpu {
+        println!("closed on {} ({:?})", g.adapter_info.name, g.adapter_info.backend);
+    }
+}

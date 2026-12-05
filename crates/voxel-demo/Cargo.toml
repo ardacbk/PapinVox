@@ -1,0 +1,13 @@
+[package]
+name = "voxel-demo"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+voxel-core = { path = "../voxel-core" }
+voxel-render = { path = "../voxel-render" }
+glam.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true

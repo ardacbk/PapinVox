@@ -1,0 +1,349 @@
+// P03 — direct voxel ray tracing in a compute pass.
+// Line-by-line mirror of voxel_core::raycast::GpuGrid::raycast (two-level DDA).
+// Units: 1.0 = one cell (10 cm). Grid-local coordinates.
+
+struct Params {
+    cam_pos: vec4<f32>,     // xyz grid-local, w = tan(fov/2)
+    cam_fwd: vec4<f32>,     // w = aspect
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    sun_dir: vec4<f32>,     // w = time (s)
+    grid_dims: vec4<i32>,   // bricks, w = max steps
+    misc: vec4<i32>,        // x = debug mode, y = shadows on, z = ao on
+    selected: vec4<i32>,    // xyz grid-local cell, w = valid
+    sel_normal: vec4<i32>,  // xyz normal, w = brush radius (cells)
+    resolution: vec4<u32>,  // xy internal resolution, z = frame
+};
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> bindex: array<u32>;
+@group(0) @binding(2) var<storage, read> pool: array<u32>;
+@group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
+@group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
+
+const UNIFORM_BIT: u32 = 0x80000000u;
+const WORDS_PER_BRICK: u32 = 256u;
+const MAT_WATER: u32 = 9u;
+const MAT_GLOW: u32 = 11u;
+const INF: f32 = 1e30;
+
+struct Hit {
+    hit: bool,
+    limit: bool,
+    cell: vec3<i32>,
+    normal: vec3<i32>,
+    t: f32,
+    mat: u32,
+    steps: u32,
+    water_t: f32,
+};
+
+fn blocks_ray(m: u32) -> bool {
+    return m != 0u && m != MAT_WATER;
+}
+
+fn cell_mat(entry: u32, c: vec3<i32>) -> u32 {
+    if ((entry & UNIFORM_BIT) != 0u) {
+        return entry & 0xFFFFu;
+    }
+    let slot = entry - 1u;
+    let i = u32(c.x + c.y * 8 + c.z * 64);
+    let w = pool[slot * WORDS_PER_BRICK + i / 2u];
+    return (w >> ((i & 1u) * 16u)) & 0xFFFFu;
+}
+
+fn brick_entry(b: vec3<i32>) -> u32 {
+    let d = P.grid_dims.xyz;
+    if (any(b < vec3<i32>(0)) || any(b >= d)) {
+        return 0u;
+    }
+    return bindex[u32(b.x + b.y * d.x + b.z * d.x * d.y)];
+}
+
+// Material at a grid-local cell (used for AO).
+fn mat_at(c: vec3<i32>) -> u32 {
+    let b = vec3<i32>(floor(vec3<f32>(c) / 8.0));
+    let e = brick_entry(b);
+    if (e == 0u) {
+        return 0u;
+    }
+    return cell_mat(e, c - b * 8);
+}
+
+fn next_t(cell: vec3<i32>, scale: i32, step: vec3<i32>, o: vec3<f32>, inv: vec3<f32>) -> vec3<f32> {
+    let b = vec3<f32>((cell + select(vec3<i32>(0), vec3<i32>(1), step > vec3<i32>(0))) * scale);
+    let r = (b - o) * inv;
+    return select(r, vec3<f32>(INF), step == vec3<i32>(0));
+}
+
+fn first_axis_normal(mask: vec3<bool>, step: vec3<i32>) -> vec3<i32> {
+    if (mask.x) { return vec3<i32>(-step.x, 0, 0); }
+    if (mask.y) { return vec3<i32>(0, -step.y, 0); }
+    return vec3<i32>(0, 0, -step.z);
+}
+
+// Direction-aware cell lookup (a point on a boundary belongs to the cell the ray moves into).
+fn cell_at(p: vec3<f32>, step: vec3<i32>) -> vec3<i32> {
+    return select(vec3<i32>(floor(p)), vec3<i32>(ceil(p)) - vec3<i32>(1), step < vec3<i32>(0));
+}
+
+fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
+    var h: Hit;
+    h.hit = false;
+    h.limit = false;
+    h.steps = 0u;
+    h.water_t = -1.0;
+    h.t = INF;
+
+    let zero = d == vec3<f32>(0.0);
+    let safe = select(d, vec3<f32>(1.0), zero);
+    let inv = select(vec3<f32>(1.0) / safe, vec3<f32>(INF), zero);
+    let size = vec3<f32>(P.grid_dims.xyz * 8);
+
+    // slab test against [0, size)
+    var t0 = -INF;
+    var t1 = INF;
+    var entry_axis = -1;
+    for (var a = 0; a < 3; a++) {
+        if (zero[a]) {
+            if (o[a] < 0.0 || o[a] >= size[a]) { return h; }
+            continue;
+        }
+        let ta = (0.0 - o[a]) * inv[a];
+        let tb = (size[a] - o[a]) * inv[a];
+        let n = min(ta, tb);
+        let f = max(ta, tb);
+        if (n > t0) { t0 = n; entry_axis = a; }
+        t1 = min(t1, f);
+    }
+    var t = max(t0, 0.0);
+    if (t1 < t) { return h; }
+
+    let step = vec3<i32>(sign(d));
+    let dims = P.grid_dims.xyz;
+    var bcell = clamp(cell_at((o + d * t) / 8.0, step), vec3<i32>(0), dims - vec3<i32>(1));
+    var normal = vec3<i32>(0);
+    if (t0 > 0.0 && entry_axis >= 0) {
+        normal[entry_axis] = -step[entry_axis];
+    }
+
+    var steps = 0u;
+    loop {
+        let entry = bindex[u32(bcell.x + bcell.y * dims.x + bcell.z * dims.x * dims.y)];
+        if (entry != 0u) {
+            let base = bcell * 8;
+            var c = clamp(cell_at(o + d * t, step) - base, vec3<i32>(0), vec3<i32>(7));
+            var tc = t;
+            var n = normal;
+            loop {
+                steps += 1u;
+                if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
+                let m = cell_mat(entry, c);
+                if (blocks_ray(m)) {
+                    h.hit = true;
+                    h.cell = base + c;
+                    h.normal = n;
+                    h.t = tc;
+                    h.mat = m;
+                    h.steps = steps;
+                    return h;
+                }
+                if (m == MAT_WATER && h.water_t < 0.0) {
+                    h.water_t = tc;
+                }
+                let tm = next_t(base + c, 1, step, o, inv);
+                let mn = min(tm.x, min(tm.y, tm.z));
+                let mask = tm == vec3<f32>(mn);
+                tc = mn;
+                c += step * select(vec3<i32>(0), vec3<i32>(1), mask);
+                n = first_axis_normal(mask, step);
+                if (any(c < vec3<i32>(0)) || any(c > vec3<i32>(7))) { break; }
+            }
+        }
+        steps += 1u;
+        if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
+        let tm = next_t(bcell, 8, step, o, inv);
+        let mn = min(tm.x, min(tm.y, tm.z));
+        let mask = tm == vec3<f32>(mn);
+        t = mn;
+        bcell += step * select(vec3<i32>(0), vec3<i32>(1), mask);
+        normal = first_axis_normal(mask, step);
+        if (any(bcell < vec3<i32>(0)) || any(bcell >= dims)) {
+            h.steps = steps;
+            return h;
+        }
+    }
+    return h;
+}
+
+fn hash3(p: vec3<i32>) -> f32 {
+    var h = u32(p.x) * 73856093u ^ u32(p.y) * 19349663u ^ u32(p.z) * 83492791u;
+    h ^= h >> 13u;
+    h *= 0x5bd1e995u;
+    h ^= h >> 15u;
+    return f32(h & 0xFFFFu) / 65535.0;
+}
+
+fn sky(d: vec3<f32>) -> vec3<f32> {
+    let sun = normalize(P.sun_dir.xyz);
+    let up = clamp(d.y, -1.0, 1.0);
+    var c = mix(vec3<f32>(0.55, 0.68, 0.85), vec3<f32>(0.12, 0.30, 0.68), pow(max(up, 0.0), 0.6));
+    c = mix(c, vec3<f32>(0.32, 0.30, 0.28), clamp(-up * 3.0, 0.0, 1.0));
+    let s = max(dot(d, sun), 0.0);
+    c += vec3<f32>(1.0, 0.85, 0.6) * (pow(s, 900.0) * 12.0 + pow(s, 12.0) * 0.25);
+    return c;
+}
+
+fn solid_f(c: vec3<i32>) -> f32 {
+    return select(0.0, 1.0, blocks_ray(mat_at(c)));
+}
+
+// Smooth per-face voxel AO from the 8 neighbours in the outward layer.
+fn face_ao(cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>) -> f32 {
+    var u = vec3<i32>(1, 0, 0);
+    var v = vec3<i32>(0, 0, 1);
+    if (n.x != 0) { u = vec3<i32>(0, 1, 0); v = vec3<i32>(0, 0, 1); }
+    if (n.z != 0) { u = vec3<i32>(1, 0, 0); v = vec3<i32>(0, 1, 0); }
+    let f = hp - vec3<f32>(cell);
+    let fu = clamp(dot(f, vec3<f32>(u)), 0.0, 1.0);
+    let fv = clamp(dot(f, vec3<f32>(v)), 0.0, 1.0);
+    let o = cell + n;
+    let pu = solid_f(o + u);
+    let mu = solid_f(o - u);
+    let pv = solid_f(o + v);
+    let mv = solid_f(o - v);
+    let pp = solid_f(o + u + v);
+    let pm = solid_f(o + u - v);
+    let mp = solid_f(o - u + v);
+    let mm = solid_f(o - u - v);
+    var occ = pu * fu * fu + mu * (1.0 - fu) * (1.0 - fu) + pv * fv * fv + mv * (1.0 - fv) * (1.0 - fv);
+    occ += 0.6 * (pp * fu * fv + pm * fu * (1.0 - fv) + mp * (1.0 - fu) * fv + mm * (1.0 - fu) * (1.0 - fv));
+    return clamp(1.0 - occ * 0.32, 0.35, 1.0);
+}
+
+fn heat(x: f32) -> vec3<f32> {
+    let t = clamp(x, 0.0, 1.0);
+    return clamp(vec3<f32>(t * 3.0, t * 3.0 - 1.0, t * 3.0 - 2.0), vec3<f32>(0.0), vec3<f32>(1.0)) + vec3<f32>(0.0, 0.0, 0.25 * (1.0 - t));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = P.resolution.xy;
+    if (gid.x >= res.x || gid.y >= res.y) { return; }
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(res) * 2.0 - vec2<f32>(1.0);
+    let tanf = P.cam_pos.w;
+    let aspect = P.cam_fwd.w;
+    let dir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * tanf * aspect) - P.cam_up.xyz * (uv.y * tanf));
+    let o = P.cam_pos.xyz;
+    let max_steps = u32(P.grid_dims.w);
+    let sun = normalize(P.sun_dir.xyz);
+    let time = P.sun_dir.w;
+
+    let h = trace(o, dir, max_steps);
+    let mode = P.misc.x;
+
+    var col = vec3<f32>(0.0);
+    if (mode == 1) {
+        // ray step heatmap; magenta = step limit
+        col = heat(f32(h.steps) / 256.0);
+        if (h.limit) { col = vec3<f32>(1.0, 0.0, 1.0); }
+        textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(col, 1.0));
+        return;
+    }
+    if (h.limit) {
+        textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(1.0, 0.0, 1.0, 1.0));
+        return;
+    }
+
+    if (h.hit) {
+        var n = vec3<f32>(h.normal);
+        if (all(h.normal == vec3<i32>(0))) { n = -dir; }
+        let hp = o + dir * h.t;
+        if (mode == 2) {
+            col = n * 0.5 + vec3<f32>(0.5);
+        } else if (mode == 3) {
+            col = vec3<f32>(fract(h.t / 100.0));
+        } else {
+            let base = palette[h.mat].rgb;
+            let var1 = 0.88 + 0.24 * hash3(h.cell);
+            var albedo = base * var1;
+            // strata tint for stone / dirt by height
+            albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) * 0.21);
+
+            var shadow = 1.0;
+            let ndl = max(dot(n, sun), 0.0);
+            if (P.misc.y != 0 && ndl > 0.0) {
+                let sh = trace(hp + n * 0.002, sun, max_steps);
+                if (sh.hit) { shadow = 0.0; }
+            }
+            var ao = 1.0;
+            if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0))) {
+                ao = face_ao(h.cell, h.normal, hp);
+            }
+            let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), n.y * 0.5 + 0.5);
+            let bounce = vec3<f32>(0.16, 0.13, 0.08) * max(-n.y, 0.0);
+            var light = vec3<f32>(3.0, 2.75, 2.35) * ndl * shadow + (sky_amb + bounce) * ao * 1.1;
+            col = albedo * light;
+            if (h.mat == MAT_GLOW) {
+                col = albedo * 2.5;
+            }
+            // subtle cell edges for a crisp voxel look
+            let f = fract(hp);
+            var e = 1.0;
+            if (n.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
+            if (n.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
+            if (n.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
+            col *= 0.9 + 0.1 * smoothstep(0.0, 0.08, e);
+        }
+        // selection + brush preview
+        if (P.selected.w != 0) {
+            let sc = P.selected.xyz;
+            let r = f32(P.sel_normal.w);
+            let dc = vec3<f32>(h.cell - sc);
+            if (all(h.cell == sc)) {
+                let f = fract(hp);
+                var e = 1.0;
+                if (n.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
+                if (n.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
+                if (n.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
+                col = mix(col, vec3<f32>(1.0, 1.0, 1.0), select(0.12, 0.85, e < 0.08));
+            } else if (r > 0.0 && dot(dc, dc) <= r * r) {
+                col = mix(col, vec3<f32>(1.0, 0.9, 0.4), 0.18);
+            }
+        }
+    } else {
+        col = sky(dir);
+    }
+
+    // water: absorption along the submerged segment + fresnel sky reflection
+    if (h.water_t >= 0.0 && mode == 0) {
+        let t_end = select(h.water_t + 400.0, h.t, h.hit);
+        let depth = max(t_end - h.water_t, 0.0);
+        let absorb = exp(-depth * vec3<f32>(0.060, 0.030, 0.022));
+        let scatter = vec3<f32>(0.02, 0.08, 0.10);
+        col = col * absorb + scatter * (vec3<f32>(1.0) - absorb);
+        // surface only when entering from above
+        let wp = o + dir * h.water_t;
+        let w1 = sin(wp.x * 0.35 + time * 1.7) + sin(wp.z * 0.27 - time * 1.3);
+        let w2 = sin((wp.x + wp.z) * 0.6 + time * 2.3);
+        let wn = normalize(vec3<f32>(w1 * 0.05 + w2 * 0.03, 1.0, w2 * 0.05 - w1 * 0.02));
+        let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
+        let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
+        let refl = sky(reflect(dir, wn));
+        col = mix(col, refl, fres * select(0.0, 1.0, dir.y < 0.0));
+    }
+
+    // aerial perspective
+    let dist = select(2000.0, h.t, h.hit);
+    let fog = 1.0 - exp(-dist * 0.00035);
+    col = mix(col, sky(dir) * 0.9, clamp(fog, 0.0, 1.0));
+
+    // crosshair (internal resolution)
+    let dpx = abs(vec2<i32>(gid.xy) - vec2<i32>(res / 2u));
+    let arm = max(i32(res.y / 90u), 4);
+    if ((dpx.x <= arm && dpx.y == 0) || (dpx.y <= arm && dpx.x == 0)) {
+        col = select(vec3<f32>(6.0), vec3<f32>(0.0), dot(col, vec3<f32>(0.33)) > 0.8);
+    }
+
+    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(col, 1.0));
+}
