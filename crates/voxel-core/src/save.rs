@@ -17,7 +17,7 @@
 //! applied op ids, pending commands, command log (replay text)
 //! changed chunks: coord, revision, 64 bricks (empty / uniform / packed words)
 //! water: totals, run-length coded volumes per water chunk, active and
-//!        display sets, last-step flow
+//!        display sets, persistent face flux, last-step flow
 //! bodies: id, dims, run-length coded cells, revision, poses, velocities, sleep
 //! FNV-1a 64 of everything above
 //! ```
@@ -36,7 +36,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 2; // v2: scene id in the header
+pub const FORMAT_VERSION: u32 = 3; // v2: scene id in the header; v3: water pipe flux
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -359,6 +359,12 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
             o.ivec(IVec3::new(x, y, z));
         }
     }
+    o.len(w.pipes.len());
+    for &((x, y, z, a), v) in &w.pipes {
+        o.ivec(IVec3::new(x, y, z));
+        o.u8(a);
+        o.i32(v);
+    }
     let flow = sorted(w.flow.iter().map(|(c, f)| ((c.x, c.y, c.z), (f.x, f.y, f.z))));
     o.len(flow.len());
     for ((x, y, z), (fx, fy, fz)) in flow {
@@ -492,6 +498,19 @@ pub fn read_checkpoint(bytes: &[u8]) -> R<(Sim, CheckpointInfo)> {
             let set = if k == 0 { &mut water.active } else { &mut water.render_dirty };
             set.insert((v.x, v.y, v.z));
         }
+    }
+    let pn = i.len(17)?;
+    for _ in 0..pn {
+        let c = i.ivec()?;
+        let a = i.u8()?;
+        let v = i.i32()?;
+        if a > 1 {
+            return Err("kayıtta bozuk su akısı".into());
+        }
+        water.pipes.push(((c.x, c.y, c.z, a), v));
+    }
+    if !water.pipes.windows(2).all(|p| p[0].0 < p[1].0) {
+        return Err("kayıtta su akısı sırasız".into());
     }
     let fln = i.len(24)?;
     for _ in 0..fln {
@@ -707,16 +726,18 @@ mod tests {
             let cell = crate::body::cell_m();
             let start = a.bodies[0].com_world();
             let (mut worst, mut same_digest) = (0f32, 0);
-            for _ in 0..300 {
+            for t in 0..300 {
                 a.step();
                 b.step();
                 for (x, y) in a.bodies.iter().zip(&b.bodies) {
                     worst = worst.max((x.com_world() - y.com_world()).length() * cell);
                 }
-                same_digest += (a.digest() == b.digest()) as u32;
+                if t % 10 == 9 {
+                    same_digest += (a.digest() == b.digest()) as u32;
+                }
             }
             println!(
-                "saved at tick {save_tick}: body moved {:.2} m after the load, worst gap {worst:.5} m, digest equal on {same_digest}/300 ticks",
+                "saved at tick {save_tick}: body moved {:.2} m after the load, worst gap {worst:.5} m, digest equal on {same_digest}/30 samples",
                 (a.bodies[0].com_world() - start).length() * cell
             );
             assert!(worst <= 0.1, "gap {worst} m");

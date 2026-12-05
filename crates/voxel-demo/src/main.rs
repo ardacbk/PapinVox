@@ -736,7 +736,7 @@ fn bridge_camera(p: &GenParams) -> Camera {
 /// walkway in the middle, basin on the right.
 fn acceptance_camera(res: i32) -> Camera {
     let r = res as f32;
-    Camera::look_at(Vec3::new(64.0, 105.0, 78.0) * r, Vec3::new(72.0, 26.0, 30.0) * r, 70.0)
+    Camera::look_at(Vec3::new(70.0, 118.0, 58.0) * r, Vec3::new(72.0, 28.0, 32.0) * r, 70.0)
 }
 
 /// Headless GPU screenshots: `voxel-demo --shot <dir>`.

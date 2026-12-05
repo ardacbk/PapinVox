@@ -9,16 +9,21 @@
 //! * One step (30 Hz) = two passes, each computed from a snapshot and applied
 //!   as a batch (result independent of iteration order):
 //!   1. down: `min(v, free below) · open/4`;
-//!   2. sideways towards a lower surface level: `Δlevel/10`, capped at a quarter
-//!      of the source and a quarter of the target's free space per face, scaled
-//!      by the face opening.
+//!   2. sideways, per face: `Δlevel/10` plus a persistent flux (the "virtual
+//!      pipe" model: the flux keeps 127/128 of its value and gains with the head
+//!      difference each step), scaled by the face opening and capped at a
+//!      quarter of the source and a quarter of the target's free space.
+//!      A submerged full cell takes the level of its column's surface
+//!      (hydrostatic pressure), so the whole depth carries flow, not just the
+//!      top layer.
 //!
 //!   Every unit leaves one cell and enters another: the total is exact, cells
 //!   never go negative or over capacity.
 //! * Only cells that changed (and their neighbours) stay active. Generated water
 //!   starts asleep; edits wake the cells they touch.
-//! * Rendering keeps using the solid grid: each changed water cell writes WATER
-//!   into its lowest `round(v / 64)` open sub-cells and AIR into the rest.
+//! * Rendering keeps using the solid grid: each changed water cell fills its
+//!   lower, then upper layer of open sub-cells to a flat height (whole cell
+//!   rows) with WATER and writes AIR above.
 
 use crate::material::{blocks_ray, ids::WATER};
 use crate::world::{Brick, ChangeSet, MaterialId, World, AIR, BRICK, CHUNK};
@@ -38,10 +43,21 @@ const LEVEL: i32 = 1024;
 const SPREAD_DIV: i32 = 10;
 /// Cells holding less than this do not spread sideways (no endless thin films).
 const MIN_SPREAD: u16 = 8;
+/// Fixed-point scale of the persistent face flux.
+pub(crate) const FLUX_ONE: i32 = 256;
+/// Flux gained per step per level unit of head, in 1/FLUX_ONE units
+/// (PIPE_GAIN_NUM / PIPE_GAIN_DEN). The physical pipe model gives ≈ 7.0 for
+/// 20 cm cells at 30 Hz; a quarter of that keeps the explicit update stable
+/// for water columns up to ~7 m deep (waves travel at half speed).
+const PIPE_GAIN_NUM: i32 = 7;
+const PIPE_GAIN_DEN: i32 = 4;
+/// Flux kept from the last step: 127/128, a light friction (sloshing dies
+/// down within a few seconds; less damping lets a channel carry more).
+const PIPE_KEEP_NUM: i32 = 127;
+const PIPE_KEEP_DEN: i32 = 128;
 /// Search budget when displacing water out of a filled cell.
 const DISPLACE_BUDGET: usize = 100_000;
 
-const SIDES: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
 const NEIGH: [IVec3; 6] = [IVec3::Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::NEG_Y];
 
 /// Water cell containing solid cell `p`. A water cell is 2×2×2 sub-cells of
@@ -121,6 +137,10 @@ pub struct Water {
     /// Net flux of the last step per water cell (units, half of every face
     /// transfer to each side). Derived data for body drag (P09), not state.
     pub(crate) flow: crate::fasthash::FastMap<IVec3, IVec3>,
+    /// Persistent sideways flux per face (state): key (cell, axis 0 = +x,
+    /// 1 = +z), value in 1/[`FLUX_ONE`] units per step, positive = towards +axis.
+    /// Sorted by key; only non-zero entries.
+    pub(crate) pipes: Vec<((i32, i32, i32, u8), i32)>,
     /// Bumped on every volume change (derived, not state).
     pub(crate) rev: u64,
 }
@@ -218,6 +238,35 @@ fn sub_writes(world: &World, s: IVec3, r: i32, want: Option<MaterialId>, out: &m
     }
 }
 
+/// Display writes for open sub-cell `s` filled to a flat height: the lowest
+/// `rows` (0..=r) cell layers hold WATER, the open cells above are AIR.
+fn sub_rows(world: &World, s: IVec3, r: i32, rows: i32, out: &mut Vec<(IVec3, MaterialId)>) {
+    let p0 = s * r;
+    let gb = p0.div_euclid(IVec3::splat(BRICK));
+    let want = |y: i32| if y < rows { WATER } else { AIR };
+    match world.brick(gb) {
+        None => {}
+        Some(Brick::Empty) if rows == 0 => {}
+        Some(Brick::Uniform(m)) if blocks_ray(*m) => {}
+        Some(Brick::Uniform(m)) if *m == WATER && rows == r => {}
+        Some(b) => {
+            let l0 = p0 - gb * BRICK;
+            for z in 0..r {
+                for y in 0..r {
+                    let w = want(y);
+                    for x in 0..r {
+                        let l = l0 + IVec3::new(x, y, z);
+                        let m = b.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize);
+                        if !blocks_ray(m) && m != w {
+                            out.push((gb * BRICK + l, w));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The solid cells of sub-cell `s`.
 fn sub_cells(s: IVec3, r: i32) -> impl Iterator<Item = IVec3> {
     (0..r * r * r).map(move |i| s * r + IVec3::new(i % r, (i / r) % r, i / (r * r)))
@@ -238,6 +287,7 @@ impl Water {
             sources: 0,
             sinks: 0,
             flow: Default::default(),
+            pipes: Vec::new(),
             rev: 0,
             stats: WaterStats::default(),
         }
@@ -481,6 +531,24 @@ impl Water {
         w.y * LEVEL + local
     }
 
+    /// Level that drives sideways flow out of `w`: its own surface, or for a
+    /// full cell under more water, the surface of the column above it
+    /// (hydrostatic pressure). Memoised per step in `memo`.
+    fn column_level(&mut self, world: &World, w: IVec3, memo: &mut crate::fasthash::FastMap<IVec3, i32>) -> i32 {
+        if let Some(&l) = memo.get(&w) {
+            return l;
+        }
+        let v = self.vol(w);
+        let up = w + IVec3::Y;
+        let l = if v > 0 && v >= self.cap(world, w) && self.vol(up) > 0 && self.face(world, w, IVec3::Y) > 0 {
+            self.column_level(world, up, memo)
+        } else {
+            self.level(world, w, v)
+        };
+        memo.insert(w, l);
+        l
+    }
+
     /// Mark `w` and its neighbours for the next step. Dry cells are skipped:
     /// a step only ever moves water out of wet cells.
     fn wake(&mut self, w: IVec3) {
@@ -695,7 +763,7 @@ impl Water {
         let act: Vec<IVec3> = std::mem::take(&mut self.active).into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).filter(|&w| self.vol(w) > 0).collect();
         self.stats.active_last = act.len();
         self.stats.active_max = self.stats.active_max.max(act.len());
-        let mut changed: BTreeSet<(i32, i32, i32)> = BTreeSet::new();
+        let mut changed: Vec<(i32, i32, i32)> = Vec::new();
         let mut moved = 0u64;
         self.flow.clear();
         // pass 1: fall
@@ -714,35 +782,88 @@ impl Water {
             }
         }
         moved += self.apply(&flux, &mut changed);
-        // pass 2: spread towards lower surface levels (snapshot after the fall)
+        // pass 2: sideways, per face, from the snapshot after the fall
         flux.clear();
+        let mut faces: Vec<(i32, i32, i32, u8)> = Vec::with_capacity(act.len() * 4);
         for &w in &act {
-            let v = self.vol(w);
-            if v < MIN_SPREAD {
-                continue;
-            }
-            let lw = self.level(world, w, v);
-            for d in SIDES {
-                let n = w + d;
-                let k = self.face(world, w, d);
-                if k == 0 {
-                    continue;
-                }
-                let vn = self.vol(n);
-                let ln = self.level(world, n, vn);
-                if lw <= ln {
-                    continue;
-                }
-                let free = self.cap(world, n).saturating_sub(vn);
-                let f = ((lw - ln) / SPREAD_DIV).min(v as i32 / 4).min(free as i32 / 4) * k as i32 / 4;
-                if f > 0 {
-                    flux.push((w, n, f as u16));
-                }
+            for (axis, d) in [(0u8, IVec3::X), (1u8, IVec3::Z)] {
+                faces.push((w.x, w.y, w.z, axis));
+                let m = w - d;
+                faces.push((m.x, m.y, m.z, axis));
             }
         }
+        faces.sort_unstable();
+        faces.dedup();
+        let mut col: crate::fasthash::FastMap<IVec3, i32> = Default::default();
+        col.reserve(act.len() * 2);
+        let old_pipes = std::mem::take(&mut self.pipes);
+        let mut oi = 0;
+        let mut keep: Vec<((i32, i32, i32, u8), i32)> = vec![];
+        for &(x, y, z, axis) in &faces {
+            let a = IVec3::new(x, y, z);
+            let d = if axis == 0 { IVec3::X } else { IVec3::Z };
+            let b = a + d;
+            // both lists are sorted: walk the old pipes alongside
+            while oi < old_pipes.len() && old_pipes[oi].0 < (x, y, z, axis) {
+                oi += 1;
+            }
+            let old = if oi < old_pipes.len() && old_pipes[oi].0 == (x, y, z, axis) { old_pipes[oi].1 } else { 0 };
+            let k = self.face(world, a, d) as i32;
+            let (va, vb) = (self.vol(a), self.vol(b));
+            if k == 0 || (va < MIN_SPREAD && vb < MIN_SPREAD) {
+                continue; // closed or nothing to move: the pipe empties
+            }
+            let dl = self.column_level(world, a, &mut col) - self.column_level(world, b, &mut col);
+            let mut pipe = old * PIPE_KEEP_NUM / PIPE_KEEP_DEN + dl * PIPE_GAIN_NUM / PIPE_GAIN_DEN * k / 4;
+            let mut want = dl / SPREAD_DIV * k / 4 + pipe / FLUX_ONE;
+            if dl.abs() < SPREAD_DIV && pipe.abs() < FLUX_ONE {
+                pipe = 0; // at rest: let the water settle
+            }
+            let (src, dst, vs, amount) = if want >= 0 { (a, b, va, want) } else { (b, a, vb, -want) };
+            if vs < MIN_SPREAD {
+                pipe = 0;
+                want = 0;
+            }
+            let free = self.cap(world, dst).saturating_sub(self.vol(dst)) as i32;
+            let f = amount.min(vs as i32 / 4).min(free / 4).max(0);
+            if want != 0 && f < amount {
+                // capped: keep only what actually flowed (no wind-up)
+                pipe = pipe.signum() * pipe.abs().min(f * FLUX_ONE);
+            }
+            if f > 0 {
+                flux.push((src, dst, f as u16));
+            }
+            if pipe != 0 {
+                keep.push(((x, y, z, axis), pipe));
+            }
+        }
+        let mut flowing = Vec::with_capacity(keep.len() * 2);
+        for &(key, _) in &keep {
+            // an open pipe keeps both of its cells awake
+            let a = IVec3::new(key.0, key.1, key.2);
+            flowing.push(a);
+            flowing.push(a + if key.3 == 0 { IVec3::X } else { IVec3::Z });
+        }
+        self.pipes = keep;
         moved += self.apply(&flux, &mut changed);
+        changed.sort_unstable();
+        changed.dedup();
+        // wake changed cells and their neighbours, and cells on open pipes (wet only), in bulk
+        let mut wake: Vec<(i32, i32, i32)> = Vec::with_capacity(changed.len() * 7 + flowing.len());
         for &(x, y, z) in &changed {
-            self.wake(IVec3::new(x, y, z));
+            let w = IVec3::new(x, y, z);
+            wake.push(key(w));
+            wake.extend(NEIGH.iter().map(|&n| key(w + n)));
+        }
+        // a cell on an open pipe stays awake; its neighbours only if its volume changes
+        wake.extend(flowing.iter().map(|&w| key(w)));
+        wake.sort_unstable();
+        wake.dedup();
+        wake.retain(|&(x, y, z)| self.vol(IVec3::new(x, y, z)) > 0);
+        if self.active.is_empty() {
+            self.active = wake.into_iter().collect();
+        } else {
+            self.active.extend(wake);
         }
         self.render_dirty.extend(changed.iter().copied());
         self.stats.moved_last = moved;
@@ -753,24 +874,34 @@ impl Water {
         writes
     }
 
-    fn apply(&mut self, flux: &[(IVec3, IVec3, u16)], changed: &mut BTreeSet<(i32, i32, i32)>) -> u64 {
-        let mut delta: BTreeMap<(i32, i32, i32), i32> = BTreeMap::new();
+    /// Apply a batch of transfers; cells whose volume changed are appended to
+    /// `changed` (in key order, unique per call).
+    fn apply(&mut self, flux: &[(IVec3, IVec3, u16)], changed: &mut Vec<(i32, i32, i32)>) -> u64 {
+        let mut delta: Vec<((i32, i32, i32), i32)> = Vec::with_capacity(flux.len() * 2);
         let mut moved = 0;
         for &(a, b, f) in flux {
-            *delta.entry(key(a)).or_insert(0) -= f as i32;
-            *delta.entry(key(b)).or_insert(0) += f as i32;
+            delta.push((key(a), -(f as i32)));
+            delta.push((key(b), f as i32));
             moved += f as u64;
             let d = (b - a) * f as i32;
             *self.flow.entry(a).or_default() += d;
             *self.flow.entry(b).or_default() += d;
         }
-        for (k, d) in delta {
+        delta.sort_unstable_by_key(|e| e.0);
+        let mut i = 0;
+        while i < delta.len() {
+            let k = delta[i].0;
+            let mut d = 0;
+            while i < delta.len() && delta[i].0 == k {
+                d += delta[i].1;
+                i += 1;
+            }
             if d != 0 {
                 let w = IVec3::new(k.0, k.1, k.2);
                 let v = self.vol(w) as i32 + d;
                 debug_assert!(v >= 0);
                 self.set_vol(w, v as u16);
-                changed.insert(k);
+                changed.push(k);
             }
         }
         moved
@@ -781,10 +912,16 @@ impl Water {
         let mut writes = vec![];
         for (x, y, z) in std::mem::take(&mut self.render_dirty) {
             let w = IVec3::new(x, y, z);
-            let mut n = ((self.vol(w) + UNIT / 2) / UNIT) as usize;
-            // bottom layer first (sub-cells 0,1,4,5), then the top layer
+            // each layer of open sub-cells shows a flat surface at its fill
+            // height (rounded to whole cell rows), so a slowly sinking surface
+            // does not break up into stripes of full and empty sub-cells
             let r = crate::res();
-            for k in [0usize, 1, 4, 5, 2, 3, 6, 7] {
+            let g = self.geo(world, w);
+            let v = self.vol(w) as i32;
+            let (lo_cap, hi_cap) = (g.lo as i32 * UNIT as i32, g.hi as i32 * UNIT as i32);
+            let rows = |amount: i32, cap: i32| if cap == 0 { 0 } else { (amount.clamp(0, cap) * 2 * r + cap) / (2 * cap) };
+            let (rows_lo, rows_hi) = (rows(v, lo_cap), rows(v - lo_cap, hi_cap));
+            for k in 0..8 {
                 let p = w * 2 + sub(k);
                 if !open(world, p) {
                     if r > 1 {
@@ -793,18 +930,14 @@ impl Water {
                     }
                     continue;
                 }
-                let want = if n > 0 {
-                    n -= 1;
-                    WATER
-                } else {
-                    AIR
-                };
+                let n = if sub(k).y == 0 { rows_lo } else { rows_hi };
                 if r == 1 {
+                    let want = if n > 0 { WATER } else { AIR };
                     if world.material(p) != want {
                         writes.push((p, want));
                     }
                 } else {
-                    sub_writes(world, p, r, Some(want), &mut writes);
+                    sub_rows(world, p, r, n, &mut writes);
                 }
             }
         }
@@ -824,6 +957,10 @@ impl Water {
                     h = h.wrapping_mul(0x100_0000_01b3);
                 }
             }
+        }
+        for &((x, y, z, a), v) in &self.pipes {
+            h ^= (x as u64) << 40 ^ (y as u64) << 20 ^ z as u64 ^ (a as u64) << 62 ^ (v as u32 as u64) << 8;
+            h = h.wrapping_mul(0x100_0000_01b3);
         }
         h ^ self.total as u64
     }
