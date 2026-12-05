@@ -11,7 +11,7 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 - **Editing.** Dig and place with sphere or cube brushes of any radius, using nine materials. Undo is supported.
 - **Structural support.** After each edit, any part that is no longer connected to the ground breaks off.
 - **Rigid bodies.** Parts that break off become voxel bodies simulated with [Rapier](https://rapier.rs). Each material has its own density, which sets the body's mass and inertia. Bodies tumble, collide with the terrain and come to rest, and you can dig into a body or split it again.
-- **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. A block is refused if the water has nowhere to go.
+- **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water.
 - **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A save file is a replayable command log. A headless runner replays a session and checks that the state digests match bit for bit.
 - **Walk mode.** A first-person player with gravity, jumping and automatic step-up.
 
@@ -23,6 +23,8 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 | Creek and bridge | Digging and building |
 | ![Rigid bodies](docs/screenshots/rigid-bodies.png) | ![Ray step heatmap](docs/screenshots/step-heatmap.png) |
 | Falling voxel bodies | Debug view: ray steps per pixel |
+| ![Under water](docs/screenshots/underwater.png) | |
+| A cut bridge deck floating, seen from under the water | |
 
 ## Requirements
 
