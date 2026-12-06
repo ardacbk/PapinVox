@@ -1,0 +1,87 @@
+# PapinVox appearance recipes.
+#
+# A recipe colours one material (or several, comma separated) by its key in
+# the material catalog. It runs at the centre of every visible cell, so a
+# cell always has one colour, while noise, checkers and gradients run on
+# across cells and chunks. Sizes take units (m, cm, mm) and stay the same
+# physical size at every voxel size. The demo reloads this file when it
+# changes; a mistake is reported with its line and the last good version
+# stays on screen. Materials without a recipe keep their catalog colour.
+#
+# Inputs: cell (world cell centre), normal, base (catalog colour), time (s),
+# res (cells per 10 cm). noise(p, size) gives blobs about size across.
+# See voxel_render::looks for all the functions.
+
+gradient stone_g  = 0 #57524e, 0.5 #6b6866, 1 #87837d
+gradient dirt_g   = 0 #4f321d, 0.45 #6b4529, 1 #8f6039
+gradient grass_g  = 0 #335a22, 0.5 #46722b, 1 #61903a
+gradient sand_g   = 0 #b9a273, 0.5 #ccb787, 1 #e2cf9f
+gradient bark_g   = 0 #3a2216, 0.6 #573522, 1 #6f4a2e
+gradient leaf_g   = 0 #2a5118, 0.45 #3b6b20, 1 #5f922e
+gradient pink_g   = 0 #c56c8c, 0.5 #e08ea6, 1 #f6bccb
+gradient copper_g = 0 #8f3f25, 0.5 #b85b3b, 1 #da8550
+gradient path_g   = 0 #9d7044, 0.5 #b98853, 1 #d6a76d
+gradient rainbow  = 0 #ff6060, 0.17 #ffb860, 0.33 #ffef60, 0.5 #70ff90, 0.67 #60c8ff, 0.83 #a868ff, 1 #ff6060
+
+look stone {
+    let n = noise(cell, 25cm) * 0.7 + noise(cell, 5cm) * 0.3
+    # faint strata by height
+    albedo = gradient(stone_g, n) * (0.94 + 0.12 * hash(cell)) * (0.95 + 0.05 * sin(cell.y / 50cm * 6.28))
+}
+
+look dirt {
+    # layers about 15 cm apart, wavy, darker towards the bottom of a cut
+    let n = noise(cell, 12cm)
+    let layer = 0.5 + 0.5 * sin(cell.y / 15cm * 6.28 + n * 5)
+    albedo = gradient(dirt_g, n * 0.55 + layer * 0.45) * (0.92 + 0.16 * hash(cell))
+}
+
+look grass {
+    albedo = gradient(grass_g, noise(cell, 18cm) * 0.8 + hash(cell) * 0.2)
+}
+
+look sand {
+    albedo = gradient(sand_g, noise(cell, 10cm)) * (0.95 + 0.1 * hash(cell))
+}
+
+look gravel {
+    albedo = base * (0.75 + 0.5 * hash(floor(cell / 2.5cm)))
+}
+
+look log {
+    # bark grain runs along the trunk
+    let n = noise(cell * vec3(1, 0.12, 1), 3cm)
+    albedo = gradient(bark_g, n * 0.8 + hash(cell) * 0.2)
+}
+
+# tree tops: the same noise and a 5 cm checker, three colour ramps
+look leaves {
+    albedo = gradient(leaf_g, noise(cell, 10cm) * 0.75 + checker(cell, 5cm) * 0.25)
+}
+look leaves_pink {
+    albedo = gradient(pink_g, noise(cell, 10cm) * 0.75 + checker(cell, 5cm) * 0.25)
+}
+look leaves_copper {
+    albedo = gradient(copper_g, noise(cell, 10cm) * 0.75 + checker(cell, 5cm) * 0.25)
+}
+
+look path {
+    albedo = gradient(path_g, noise(cell, 8cm)) * (0.92 + 0.16 * hash(cell))
+}
+
+look flower_yellow, flower_purple, flower_pink {
+    albedo = base * (0.88 + 0.24 * hash(cell))
+}
+
+# colours flowing across the petals
+look flower_cyan {
+    let s = fract(cell.x / 20cm + cell.z / 35cm + time * 0.25)
+    albedo = mix(base, gradient(rainbow, s), 0.7)
+}
+
+# flower hearts glow softly, each at its own pace
+look flower_centre {
+    let phase = hash(floor(cell / 10cm)) * 6.28
+    albedo = base
+    emission = vec3(1.0, 0.62, 0.25) * (0.35 + 0.35 * sin(time * 2.2 + phase))
+}

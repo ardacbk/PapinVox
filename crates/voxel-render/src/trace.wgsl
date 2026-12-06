@@ -34,6 +34,68 @@ struct Params {
 // surface ripples (ripple.wgsl): r = height, toroidal window
 @group(0) @binding(9) var ripples: texture_2d<f32>;
 
+// Appearance recipes (voxel_render::looks): `look_eval` is generated from
+// them and appended to this file. Inputs: the grid's origin in world cells
+// (patterns are anchored to the world), x of flags = recipes on.
+struct LookParams {
+    origin: vec4<i32>,
+    flags: vec4<u32>,
+};
+@group(0) @binding(18) var<uniform> L: LookParams;
+// periodic noise volume (64³, mipmapped) and gradient rows (sRGB, 256 wide)
+@group(0) @binding(19) var look_noise_tex: texture_3d<f32>;
+@group(0) @binding(20) var look_lut: texture_2d<f32>;
+@group(0) @binding(21) var look_samp: sampler;
+
+struct LookOut {
+    albedo: vec3<f32>,
+    emission: vec3<f32>,
+};
+
+const LOOK_LUT_ROWS: f32 = 64.0;
+const LOOK_NOISE_TEXELS: f32 = 64.0;
+const MAT_FLAG_LOOK: u32 = 1u;
+
+// The noise volume holds four blobs across; it is tilted against the grid
+// so its repeat (every 4 × size) does not line up with the cells.
+const LOOK_NOISE_TILT = mat3x3<f32>(
+    vec3<f32>(0.819419, 0.294017, -0.492044),
+    vec3<f32>(-0.097059, 0.917198, 0.386428),
+    vec3<f32>(0.564918, -0.268889, 0.780107)
+);
+
+// Noise with blobs about `size` cells across at p, with the mip level the
+// pixel's footprint `fp` (cells) asks for: one value per cell up close, the
+// average far away instead of flicker.
+fn look_noise(p: vec3<f32>, size: f32, fp: f32) -> f32 {
+    let tile = max(size, 1e-3) * 4.0;
+    let lod = log2(max(fp * LOOK_NOISE_TEXELS / tile, 1.0));
+    return textureSampleLevel(look_noise_tex, look_samp, LOOK_NOISE_TILT * (p / tile), lod).r;
+}
+
+// 0/1 in blocks of `size` cells, fading to 0.5 once a block is under a pixel.
+fn look_checker(p: vec3<f32>, size: f32, fp: f32) -> f32 {
+    let c = vec3<i32>(floor(p / max(size, 1e-3)));
+    let v = f32((c.x + c.y + c.z) & 1);
+    return mix(v, 0.5, smoothstep(0.5, 1.0, fp / max(size, 1e-3)));
+}
+
+fn look_hash(p: vec3<f32>) -> f32 {
+    return hash3(vec3<i32>(floor(p)));
+}
+
+fn look_hsv(h: f32, s: f32, v: f32) -> vec3<f32> {
+    let k = fract(vec3<f32>(h) + vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - vec3<f32>(3.0);
+    let rgb = clamp(abs(k) - vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    // linear output, like every other colour here
+    return pow(v * mix(vec3<f32>(1.0), rgb, s), vec3<f32>(2.2));
+}
+
+fn look_gradient(row: u32, s: f32) -> vec3<f32> {
+    let u = (clamp(s, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
+    return textureSampleLevel(look_lut, look_samp, vec2<f32>(u, (f32(row) + 0.5) / LOOK_LUT_ROWS), 0.0).rgb;
+}
+
 // Moving voxel bodies (P06): world→local rotation rows (= columns of R), origin
 // (grid-local cells), brick dims + index base into `bindex`.
 struct Body {
@@ -763,8 +825,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var hp_frame = o + dir * h.t;      // hit point in the frame of the hit grid
     var ao_dims = P.grid_dims.xyz;
     var ao_base = 0u;
+    var body_i = 0u;
     if (bh.hit) {
         on_body = true;
+        body_i = bh.idx;
         let b = bodies[bh.idx];
         let wl = h.water_t;
         let wx = h.water_x;
@@ -869,12 +933,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 up = mix(up, f_up / wsum, lod);
                 down = mix(down, f_down / wsum, lod);
             }
-            let base = palette[h.mat].rgb;
-            let var1 = mix(0.88 + 0.24 * hash3(h.cell), 1.0, lod);
-            var albedo = base * var1;
-            // strata tint for stone / dirt by height
-            albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) / dm * 0.21);
-
             // under water: the hit lies past the view ray's water entry and
             // before its exit (the exit is the hit itself on the bottom)
             let submerged = h.water_t >= 0.0 && h.water_t < h.t && (h.water_x < 0.0 || h.water_x >= h.t - 0.01);
@@ -919,7 +977,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), up);
             let bounce = vec3<f32>(0.16, 0.13, 0.08) * down;
             var light = vec3<f32>(3.0, 2.75, 2.35) * sun_tint * ndl * shadow + (sky_amb + bounce) * ao * 1.1;
-            col = albedo * light;
+            // surface colour last: it is not needed by the shadow and AO
+            // walks above, so it holds no registers through them
+            let pal = palette[h.mat];
+            var albedo = pal.rgb;
+            var emission = vec3<f32>(0.0);
+            if ((u32(pal.w) & MAT_FLAG_LOOK) != 0u && L.flags.x != 0u) {
+                // the recipe, at the cell centre in world cells (a body's
+                // cells keep the place they had in the world)
+                var pc = vec3<f32>(h.cell) + vec3<f32>(0.5);
+                if (on_body) {
+                    let bb = bodies[body_i];
+                    pc += vec3<f32>(bb.r0.w, bb.r1.w, bb.r2.w);
+                } else {
+                    pc += vec3<f32>(L.origin.xyz);
+                }
+                let lk = look_eval(h.mat, pc, n, pal.rgb, footprint);
+                albedo = lk.albedo;
+                emission = lk.emission;
+            } else {
+                albedo *= mix(0.88 + 0.24 * hash3(h.cell), 1.0, lod);
+                // strata tint for stone / dirt by height
+                albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) / dm * 0.21);
+            }
+            col = albedo * light + emission;
             if (h.mat == MAT_GLOW) {
                 col = albedo * 2.5;
             }
@@ -932,6 +1013,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (nf.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
             // (softer on the bed seen through water)
             col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, max(lod, select(0.0, 0.6, submerged)));
+            // debug view: surface colour only (what the recipes give)
+            if (mode == 4) { col = albedo + emission; }
         }
         // selection + brush preview (world cells only)
         if (P.selected.w != 0 && !on_body) {

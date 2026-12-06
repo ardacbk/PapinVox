@@ -53,7 +53,8 @@ const K_BUBBLE: u32 = 2u;
 const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
 const MAT_GRASS: u32 = 3u;
-const MAT_LEAVES: u32 = 6u;
+// palette w: material flags (voxel_render: MAT_FLAG_*)
+const MAT_FLAG_FOLIAGE: u32 = 2u;
 
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
@@ -254,8 +255,8 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
         let e = page_entry(ge, b);
         if (e == 0u) { y = b.y * 8 - 1; continue; }
         mat = cell_mat(e, c - b * 8);
-        // through tree tops: grass grows in their shade too
-        if (mat != 0u && mat != MAT_LEAVES) { break; }
+        // through tree tops and flowers: grass grows in their shade too
+        if (mat != 0u && (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) == 0u) { break; }
         y -= 1;
     }
     if (mat != MAT_GRASS) { return; }

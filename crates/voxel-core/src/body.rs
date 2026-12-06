@@ -150,6 +150,10 @@ pub struct VoxelBody {
     pub angvel: Vec3,
     pub sleeping: bool,
     pub mass: MassProps,
+    /// World cell the local cell (0, 0, 0) occupied when the body was cut
+    /// out of the world: appearance patterns stay where they were on it.
+    /// Visual only (not part of the digest).
+    pub pattern: IVec3,
 }
 
 impl VoxelBody {
@@ -196,6 +200,7 @@ impl VoxelBody {
             angvel: Vec3::ZERO,
             sleeping: false,
             mass: MassProps { mass_kg: 0.0, com: Vec3::ZERO, inertia: Mat3::ZERO },
+            pattern: pos.round().as_ivec3(),
         };
         b.mass = mass_properties(b.solid_cells(), density);
         b
@@ -432,6 +437,7 @@ impl VoxelBody {
             };
             let mut b = VoxelBody::from_local(id, max - min + IVec3::ONE, &local, self.to_world(min.as_vec3()), self.rot);
             b.revision = if k == 0 { self.revision + 1 } else { 1 };
+            b.pattern = self.pattern + min;
             b.prev_pos = self.prev_pos + self.prev_rot * min.as_vec3();
             b.prev_rot = self.prev_rot;
             b.linvel = motion.at(b.com_world());
@@ -549,5 +555,44 @@ mod tests {
         assert_eq!(parts[1].id, 100);
         let p: Vec3 = parts.iter().map(|q| q.linvel * q.mass.mass_kg).sum();
         assert!((p - p_ref).length() <= p_ref.length() * 0.01, "{p} vs {p_ref}");
+    }
+
+    /// The appearance anchor follows the material: after a turn, a move and a
+    /// split, every cell of every part sits at the same pattern cell as before.
+    #[test]
+    fn split_parts_keep_the_pattern() {
+        let cells: Vec<(IVec3, MaterialId)> = (0..12).flat_map(|x| (0..3).map(move |y| (IVec3::new(x, y, 1), if y == 0 { STONE } else { PLANKS }))).collect();
+        let mut b = VoxelBody::from_local(3, IVec3::new(12, 3, 3), &cells, Vec3::new(40.0, 7.0, -9.0), Quat::IDENTITY);
+        let anchor = b.pattern;
+        assert_eq!(anchor, IVec3::new(40, 7, -9));
+        // falls and turns: the anchor does not move with the pose
+        b.pos += Vec3::new(3.3, -5.1, 0.7);
+        b.rot = Quat::from_rotation_z(0.6) * Quat::from_rotation_x(-0.3);
+        let before: Vec<(IVec3, MaterialId)> = b.solid_cells().map(|(c, m)| (b.pattern + c, m)).collect();
+        // cut a column through the middle (local x = 5) in world space
+        let mid = b.to_world(Vec3::new(5.5, 1.5, 1.5)).floor().as_ivec3();
+        let mut removed = vec![];
+        for d in -3..=3 {
+            for e in -3..=3 {
+                for f in -3..=3 {
+                    let w = mid + IVec3::new(d, e, f);
+                    if b.to_local(w.as_vec3() + Vec3::splat(0.5)).x.floor() as i32 == 5 {
+                        removed.extend(b.carve(&EditShape::Cell(w)));
+                    }
+                }
+            }
+        }
+        assert!(!removed.is_empty());
+        let mut next = 10;
+        let parts = b.rebuild_parts(b.motion(), &mut next);
+        assert_eq!(parts.len(), 2, "the bar splits in two");
+        let mut after = 0;
+        for p in &parts {
+            for (c, m) in p.solid_cells() {
+                assert!(before.contains(&(p.pattern + c, m)), "cell {c} of body {} moved in the pattern", p.id);
+                after += 1;
+            }
+        }
+        assert_eq!(after + removed.len(), before.len());
     }
 }

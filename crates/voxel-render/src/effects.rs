@@ -125,6 +125,8 @@ impl Effects {
                 layout_entry(0, c, uniform()),
                 layout_entry(1, c, storage(true)),
                 layout_entry(2, c, storage(true)),
+                // palette: material flags for the grass scan
+                layout_entry(3, c, storage(true)),
                 layout_entry(10, c, storage(false)),
                 layout_entry(11, c, storage(true)),
                 layout_entry(12, c, storage(false)),
@@ -251,6 +253,7 @@ impl Effects {
                 e(0, params),
                 e(1, index),
                 e(2, pool),
+                e(3, palette),
                 e(10, &self.particles),
                 e(11, &self.emitters),
                 e(12, &self.args),

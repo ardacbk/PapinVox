@@ -36,7 +36,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 5; // v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight
+pub const FORMAT_VERSION: u32 = 6; // v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -423,6 +423,11 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
         o.ivec(f.src);
         o.ivec(f.to);
     }
+    // where each body's appearance pattern is anchored (v6)
+    o.len(sim.bodies.len());
+    for b in &sim.bodies {
+        o.ivec(b.pattern);
+    }
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -472,8 +477,9 @@ fn header(i: &mut In) -> R<(GenParams, u64)> {
         return Err(format!("desteklenmeyen kayıt: üretici v{gen_v}, bu sürüm v{}; dosya değiştirilmedi", crate::gen::GENERATOR_VERSION));
     }
     let cat_v = i.u32()?;
-    if cat_v != crate::material::CATALOG_VERSION {
-        return Err(format!("desteklenmeyen kayıt: malzeme kataloğu v{cat_v}, bu sürüm v{}; dosya değiştirilmedi", crate::material::CATALOG_VERSION));
+    // the catalog only grows: an older one is a prefix of this one
+    if cat_v == 0 || cat_v > crate::material::CATALOG_VERSION {
+        return Err(format!("desteklenmeyen kayıt: malzeme kataloğu v{cat_v}, bu sürüm v1–v{}; dosya değiştirilmedi", crate::material::CATALOG_VERSION));
     }
     let res = i.i32()?;
     if res != crate::res() {
@@ -634,6 +640,15 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         for _ in 0..n {
             let f = crate::water::Flight { units: i.u16()?, from: i.vec3()?, vel: i.vec3()?, launch: i.u64()?, land: i.u64()?, src: i.ivec()?, to: i.ivec()? };
             water.flights.push(f);
+        }
+    }
+    if ver >= 6 {
+        let n = i.len(12)?;
+        if n != bodies.len() {
+            return Err("kayıtta gövde desen kökleri gövdelerle eşleşmiyor".into());
+        }
+        for b in bodies.iter_mut() {
+            b.pattern = i.ivec()?;
         }
     }
     if i.at != i.b.len() {
@@ -855,8 +870,12 @@ mod tests {
         let sim = sim_at(&p, 60);
         let v4 = write_checkpoint(&sim, &p);
         // v3 = the same layout without the trailing search and flight counts
-        let mut body = v4[..v4.len() - 8 - 8].to_vec();
-        assert_eq!(&v4[v4.len() - 16..v4.len() - 8], &[0; 8], "no search pending, no water in flight");
+        // and the body pattern anchors (a count, then 12 bytes a body)
+        let tail = 4 + 4 + 4 + 12 * sim.bodies.len();
+        let end = v4.len() - 8;
+        assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
+        assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());
+        let mut body = v4[..end - tail].to_vec();
         body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&3u32.to_le_bytes());
         let h = fnv(&body);
         body.extend_from_slice(&h.to_le_bytes());

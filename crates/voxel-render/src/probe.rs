@@ -1,6 +1,6 @@
 //! P03-T01 on real hardware: trace rays on the GPU and read the hits back.
 
-use crate::{Params, TRACE_WGSL};
+use crate::Params;
 use glam::{IVec3, Vec3};
 use voxel_core::raycast::{GpuGrid, Hit, RayResult};
 use wgpu::util::DeviceExt;
@@ -77,7 +77,9 @@ fn run_probe(
     }
     let n_bodies = bodies.map_or(0, |b| b.len() as i32);
     let params = Params { grid_dims: [grid.dims.x, grid.dims.y, grid.dims.z, max_steps], misc: [0, 0, 0, n_bodies], ..Default::default() };
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("probe"), source: wgpu::ShaderSource::Wgsl(TRACE_WGSL.into()) });
+    let looks = crate::looks::compile(crate::looks::DEFAULT_LOOKS, &crate::material_keys(), voxel_core::res()).expect("shipped recipes");
+    let src = crate::trace_source(&looks);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("probe"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("probe bgl"),
         entries: &[

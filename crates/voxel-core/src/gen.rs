@@ -37,6 +37,9 @@ pub enum Scene {
     /// The P12 acceptance scene: a reservoir dammed off from a channel that
     /// leads to an empty basin, with a plank walkway on a single post.
     Acceptance,
+    /// The terraced forest of `assets/material_forest` (a MagicaVoxel model
+    /// of 5 cm cells): coloured tree tops, flowers and a path, no water.
+    Forest,
 }
 
 impl Scene {
@@ -44,12 +47,14 @@ impl Scene {
         match self {
             Scene::Landscape => 0,
             Scene::Acceptance => 1,
+            Scene::Forest => 2,
         }
     }
     pub fn from_id(id: u8) -> Option<Self> {
         match id {
             0 => Some(Scene::Landscape),
             1 => Some(Scene::Acceptance),
+            2 => Some(Scene::Forest),
             _ => None,
         }
     }
@@ -106,6 +111,11 @@ impl GenParams {
     /// The acceptance scene at `res` (12.8 × 6.4 × 6.4 m).
     pub fn acceptance(res: i32) -> Self {
         Self { chunks: IVec3::new(4, 2, 2) * res, res, trees: false, bridge: false, scene: Scene::Acceptance, water_level: 38, ..Self::default() }
+    }
+
+    /// The forest scene at `res` (12.8 × 6.4 × 6.4 m, the model is 5.6 m high).
+    pub fn forest(res: i32) -> Self {
+        Self { chunks: IVec3::new(4, 2, 2) * res, res, trees: false, bridge: false, scene: Scene::Forest, water_level: 0, ..Self::default() }
     }
 
     /// Water surface height in cells.
@@ -294,6 +304,9 @@ pub fn generate_world(p: &GenParams) -> World {
     if p.scene == Scene::Acceptance {
         return acceptance_world(p);
     }
+    if p.scene == Scene::Forest {
+        return forest_world(p);
+    }
     let mut w = World::new();
     w.mark_all_dirty();
     // chunk columns are independent pure functions of (seed, version, coords):
@@ -321,7 +334,7 @@ pub fn generate_world(p: &GenParams) -> World {
 /// bridge built there (its posts read the terrain around them). None for the
 /// acceptance scene.
 pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Chunk)>> {
-    if p.scene == Scene::Acceptance {
+    if p.scene != Scene::Landscape {
         return None;
     }
     let trees = if p.trees { tree_list(p) } else { vec![] };
@@ -379,6 +392,75 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
         }
     }
     Some(out)
+}
+
+/// The forest model, embedded so the scene is the same everywhere.
+pub const FOREST_VOX: &[u8] = include_bytes!("../../../assets/material_forest/material_forest.vox");
+
+/// Material of each palette index of the forest model (index 0 = empty).
+pub const FOREST_PALETTE: [MaterialId; 14] = {
+    use crate::material::ids::*;
+    [AIR, STONE, DIRT, GRASS, LOG, LEAVES, LEAVES_PINK, LEAVES_COPPER, FLOWER_YELLOW, FLOWER_PURPLE, FLOWER_CYAN, FLOWER_PINK, FLOWER_CENTRE, PATH]
+};
+
+/// The forest model in engine axes: dims (5 cm cells) and dense materials.
+pub fn forest_model() -> &'static ([usize; 3], Vec<MaterialId>) {
+    static M: std::sync::OnceLock<([usize; 3], Vec<MaterialId>)> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let m = crate::vox::VoxModel::parse(FOREST_VOX).expect("embedded forest model");
+        let mats = m.dense().into_iter().map(|i| FOREST_PALETTE.get(i as usize).copied().unwrap_or(crate::material::ids::STONE)).collect();
+        (m.engine_dims(), mats)
+    })
+}
+
+/// The forest scene: each 5 cm model cell becomes (res/2)³ cells; at 10 cm
+/// a cell takes the most common material of its 2³ model cells, if at least
+/// half of them are filled.
+fn forest_world(p: &GenParams) -> World {
+    let ([dx, dy, dz], src) = forest_model();
+    let (dx, dy, dz) = (*dx as i32, *dy as i32, *dz as i32);
+    let r = p.res;
+    let at = |s: IVec3| -> MaterialId {
+        if s.x < 0 || s.y < 0 || s.z < 0 || s.x >= dx || s.y >= dy || s.z >= dz {
+            return AIR;
+        }
+        src[(s.x + s.y * dx + s.z * dx * dy) as usize]
+    };
+    let mat = |q: IVec3| -> MaterialId {
+        if r >= 2 {
+            return at(q * 2 / r);
+        }
+        let mut n = [0u8; 256];
+        for k in 0..8 {
+            n[at(q * 2 + IVec3::new(k & 1, (k >> 1) & 1, k >> 2)) as usize] += 1;
+        }
+        if n[AIR as usize] > 4 {
+            return AIR;
+        }
+        (1..256).max_by_key(|&m| (n[m], std::cmp::Reverse(m))).unwrap() as MaterialId
+    };
+    let coords: Vec<IVec3> = (0..p.chunks.z).flat_map(|cz| (0..p.chunks.y).flat_map(move |cy| (0..p.chunks.x).map(move |cx| IVec3::new(cx, cy, cz)))).collect();
+    let chunks = par_map(&coords, |&c| {
+        let mut ch = Chunk::default();
+        for z in 0..CHUNK {
+            for y in 0..CHUNK {
+                for x in 0..CHUNK {
+                    let m = mat(c * CHUNK + IVec3::new(x, y, z));
+                    if m != AIR {
+                        ch.set(IVec3::new(x, y, z), m);
+                    }
+                }
+            }
+        }
+        ch.compact();
+        ch
+    });
+    let mut w = World::new();
+    w.mark_all_dirty();
+    for (c, ch) in coords.into_iter().zip(chunks) {
+        w.insert_chunk(c, ch);
+    }
+    w
 }
 
 /// The P12 acceptance scene (see [`AcceptanceLayout`]).
@@ -588,6 +670,30 @@ fn place_bridge(p: &GenParams, w: &mut World) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The forest model arrives whole: at 5 cm every model cell is one
+    /// engine cell, so the material counts are the model's palette counts.
+    #[test]
+    fn forest_scene_matches_the_model() {
+        let w = generate_world(&GenParams::forest(2));
+        let counts = w.material_counts();
+        use crate::material::ids::*;
+        for (m, n) in [
+            (STONE, 478_258),
+            (DIRT, 264_555),
+            (GRASS, 23_674),
+            (LOG, 10_260),
+            (LEAVES, 46_967),
+            (LEAVES_PINK, 87_480),
+            (LEAVES_COPPER, 69_776),
+            (FLOWER_YELLOW, 411),
+            (FLOWER_CENTRE, 403),
+            (PATH, 1_531),
+        ] {
+            assert_eq!(counts.get(&m).copied().unwrap_or(0), n, "material {m}");
+        }
+        assert!(!counts.contains_key(&WATER));
+    }
     use super::*;
 
     /// P05-T01: generation order must not change content or shared faces.

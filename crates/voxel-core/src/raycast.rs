@@ -280,6 +280,8 @@ pub struct BodySlot {
     pub revision: u64,
     pub index_base: u32,
     pub dims: IVec3,
+    /// The body's appearance anchor (`VoxelBody::pattern`, world cells).
+    pub pattern: IVec3,
 }
 
 impl BodySlot {
@@ -645,7 +647,7 @@ impl GpuGrid {
                 None => base + self.body_index.len() as u32,
             };
             self.body_index.extend_from_slice(&d.entries);
-            self.body_slots.push(BodySlot { id: b.id, revision: b.revision, index_base, dims: d.dims });
+            self.body_slots.push(BodySlot { id: b.id, revision: b.revision, index_base, dims: d.dims, pattern: b.pattern });
         }
         self.body_cache = cache;
         self.uploaded_bytes_last = self.body_index.len() * 4 + up.pool_ranges.iter().map(|r| r.1 as usize * 4).sum::<usize>();

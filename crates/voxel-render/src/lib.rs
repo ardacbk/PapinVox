@@ -9,6 +9,7 @@ use voxel_core::raycast::{GpuGrid, Upload};
 use wgpu::util::DeviceExt;
 
 pub mod effects;
+pub mod looks;
 pub mod probe;
 
 pub const TRACE_WGSL: &str = include_str!("trace.wgsl");
@@ -197,8 +198,10 @@ pub fn gpu_bodies(grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) -> Vec<GpuBody> 
         .map(|(slot, &(pos, rot))| {
             let m = glam::Mat3::from_quat(rot);
             let p = pos - origin;
+            // w of the rotation rows: the appearance anchor (world cells)
+            let a = slot.pattern.as_vec3();
             GpuBody {
-                r: [m.x_axis.extend(0.0).to_array(), m.y_axis.extend(0.0).to_array(), m.z_axis.extend(0.0).to_array()],
+                r: [m.x_axis.extend(a.x).to_array(), m.y_axis.extend(a.y).to_array(), m.z_axis.extend(a.z).to_array()],
                 pos: [p.x, p.y, p.z, 0.0],
                 dims: [slot.dims.x, slot.dims.y, slot.dims.z, slot.index_base as i32],
             }
@@ -355,6 +358,9 @@ pub struct Renderer {
     /// Pool buffer capacity in u32 words.
     pool_capacity_words: usize,
     palette_buf: wgpu::Buffer,
+    /// Catalog colours and material flags (rewritten when the recipes change).
+    palette: Vec<[f32; 4]>,
+    look: LookRes,
     hdr_view: wgpu::TextureView,
     /// Traced distances per pixel (Rg32Float: first opaque, first solid), read by the effects.
     scene_depth_view: wgpu::TextureView,
@@ -377,6 +383,132 @@ pub struct Renderer {
     grid_origin_cells: IVec3,
     grid_dims: IVec3,
     pub uploads: UploadStats,
+}
+
+/// Inputs of the appearance recipes on the GPU.
+struct LookRes {
+    params: wgpu::Buffer,
+    noise_view: wgpu::TextureView,
+    lut: wgpu::Texture,
+    lut_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    /// Recipes on (off = catalog colours, for comparisons).
+    enabled: bool,
+    /// The compiled recipes in use.
+    current: looks::Looks,
+}
+
+/// Material flags in the palette's w (see trace.wgsl, effects.wgsl).
+const MAT_FLAG_LOOK: u32 = 1;
+const MAT_FLAG_FOLIAGE: u32 = 2;
+
+fn base_palette() -> Vec<[f32; 4]> {
+    let mut pal: Vec<[f32; 4]> = vec![[1.0, 0.0, 1.0, 0.0]; 256];
+    for m in catalog() {
+        // catalog colours are authored in sRGB; shading happens in linear space
+        let lin = |c: f32| c.powf(2.2);
+        let flags = if m.foliage { MAT_FLAG_FOLIAGE } else { 0 };
+        pal[m.id as usize] = [lin(m.color[0]), lin(m.color[1]), lin(m.color[2]), flags as f32];
+    }
+    pal
+}
+
+/// Material keys and ids for the recipe compiler.
+pub fn material_keys() -> Vec<(&'static str, u16)> {
+    catalog().iter().map(|m| (m.key, m.id)).collect()
+}
+
+/// The trace shader with a set of compiled recipes.
+pub fn trace_source(l: &looks::Looks) -> String {
+    format!("{TRACE_WGSL}\n{}", l.wgsl)
+}
+
+impl LookRes {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, current: looks::Looks) -> Self {
+        let n = looks::NOISE_SIZE as u32;
+        let levels = looks::noise_volume();
+        let noise = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("look noise"),
+            size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (mip, data) in levels.iter().enumerate() {
+            let e = (n >> mip).max(1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &noise, mip_level: mip as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(e), rows_per_image: Some(e) },
+                wgpu::Extent3d { width: e, height: e, depth_or_array_layers: e },
+            );
+        }
+        let lut = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("look gradients"),
+            size: wgpu::Extent3d { width: looks::LUT_WIDTH as u32, height: looks::LUT_ROWS as u32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("look params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("look"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let r = Self {
+            params,
+            noise_view: noise.create_view(&Default::default()),
+            lut_view: lut.create_view(&Default::default()),
+            lut,
+            sampler,
+            enabled: true,
+            current,
+        };
+        r.write_lut(queue);
+        r
+    }
+
+    fn write_lut(&self, queue: &wgpu::Queue) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.lut, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(&self.current.lut),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(looks::LUT_WIDTH as u32 * 4), rows_per_image: None },
+            wgpu::Extent3d { width: looks::LUT_WIDTH as u32, height: looks::LUT_ROWS as u32, depth_or_array_layers: 1 },
+        );
+    }
+
+    fn write_params(&self, queue: &wgpu::Queue, origin: IVec3) {
+        let v: [i32; 8] = [origin.x, origin.y, origin.z, 0, self.enabled as i32, 0, 0, 0];
+        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&v));
+    }
+
+    /// The palette with the recipe flag of the current recipes.
+    fn palette(&self, base: &[[f32; 4]]) -> Vec<[f32; 4]> {
+        base.iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let look = self.current.has_look.get(i).copied().unwrap_or(false);
+                [p[0], p[1], p[2], ((p[3] as u32 & !MAT_FLAG_LOOK) | if look { MAT_FLAG_LOOK } else { 0 }) as f32]
+            })
+            .collect()
+    }
 }
 
 fn make_hdr(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
@@ -557,7 +689,10 @@ fn pool_buffer(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, grid: &GpuGrid, size: (u32, u32)) -> Self {
-        let trace_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(TRACE_WGSL.into()) });
+        let default_looks = looks::compile(looks::DEFAULT_LOOKS, &material_keys(), voxel_core::res()).expect("the shipped appearance recipes compile");
+        let trace_src = trace_source(&default_looks);
+        let trace_mod =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(trace_src.as_str().into()) });
         let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
 
         let trace_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -601,6 +736,38 @@ impl Renderer {
                         format: SCENE_DEPTH_FORMAT,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 18,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 21,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -668,7 +835,7 @@ impl Renderer {
             ..Default::default()
         });
 
-        let mut effects = effects::Effects::new(device, TRACE_WGSL, PARTICLES_WGSL, HDR_FORMAT, ZBUF_FORMAT);
+        let mut effects = effects::Effects::new(device, &trace_src, PARTICLES_WGSL, HDR_FORMAT, ZBUF_FORMAT);
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
@@ -689,16 +856,13 @@ impl Renderer {
         if !grid.pool.is_empty() {
             queue.write_buffer(&pool_buf, 0, bytemuck::cast_slice(&grid.pool));
         }
-        let mut pal: Vec<[f32; 4]> = vec![[1.0, 0.0, 1.0, 1.0]; 256];
-        for m in catalog() {
-            // catalog colours are authored in sRGB; shading happens in linear space
-            let lin = |c: f32| c.powf(2.2);
-            pal[m.id as usize] = [lin(m.color[0]), lin(m.color[1]), lin(m.color[2]), 1.0];
-        }
+        let look = LookRes::new(device, queue, default_looks);
+        look.write_params(queue, grid.origin_brick * 8);
+        let palette = base_palette();
         let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("palette"),
-            contents: bytemuck::cast_slice(&pal),
-            usage: wgpu::BufferUsages::STORAGE,
+            contents: bytemuck::cast_slice(&look.palette(&palette)),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
         let render_scale = 1.0;
@@ -721,6 +885,7 @@ impl Renderer {
             &scene_depth_view,
             &ripples.a_view,
             &sampler,
+            &look,
         );
         effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view);
         let mut reflect = Reflect::new(device, &trace_mod);
@@ -742,6 +907,8 @@ impl Renderer {
             pool_buf,
             pool_capacity_words,
             palette_buf,
+            palette,
+            look,
             hdr_tex,
             hdr_view,
             reflect,
@@ -776,6 +943,7 @@ impl Renderer {
         scene_depth: &wgpu::TextureView,
         ripples: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
+        look: &LookRes,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("trace bg"),
@@ -789,6 +957,10 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 7, resource: bodies.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(scene_depth) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ripples) },
+                wgpu::BindGroupEntry { binding: 18, resource: look.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&look.noise_view) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&look.lut_view) },
+                wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::Sampler(&look.sampler) },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -800,6 +972,53 @@ impl Renderer {
             ],
         });
         (trace, blit)
+    }
+
+    /// Compile recipe text and, if it is correct, draw with it from the next
+    /// frame. On a mistake nothing changes and the error (line:col: what) is
+    /// returned. Returns (recipes, gradients) on success.
+    pub fn set_looks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, src: &str) -> Result<(usize, usize), String> {
+        let l = looks::compile(src, &material_keys(), voxel_core::res()).map_err(|e| e.to_string())?;
+        let src = trace_source(&l);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("trace pl"),
+            bind_group_layouts: &[&self.trace_bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("trace"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        if let Some(e) = pollster::block_on(device.pop_error_scope()) {
+            return Err(format!("shader: {e}"));
+        }
+        self.trace_pipeline = pipeline;
+        let count = l.count;
+        self.look.current = l;
+        self.look.write_lut(queue);
+        queue.write_buffer(&self.palette_buf, 0, bytemuck::cast_slice(&self.look.palette(&self.palette)));
+        Ok(count)
+    }
+
+    /// Recipes on or off (off: the plain catalog colours).
+    pub fn set_looks_enabled(&mut self, queue: &wgpu::Queue, on: bool) {
+        self.look.enabled = on;
+        self.look.write_params(queue, self.grid_origin_cells);
+    }
+
+    pub fn looks_enabled(&self) -> bool {
+        self.look.enabled
+    }
+
+    /// Some recipe changes with time (the image moves while nothing else does).
+    pub fn looks_animated(&self) -> bool {
+        self.look.enabled && self.look.current.animated
     }
 
     fn rebind(&mut self, device: &wgpu::Device) {
@@ -816,6 +1035,7 @@ impl Renderer {
             &self.scene_depth_view,
             &self.ripples.a_view,
             &self.sampler,
+            &self.look,
         );
         self.trace_bg = t;
         self.blit_bg = b;
@@ -1353,8 +1573,10 @@ mod tests {
     /// The WGSL must parse and validate (no GPU needed).
     #[test]
     fn shaders_validate() {
+        let looks = super::looks::compile(super::looks::DEFAULT_LOOKS, &super::material_keys(), 4).unwrap();
+        let trace = super::trace_source(&looks);
         for (name, src) in [
-            ("trace", super::TRACE_WGSL),
+            ("trace", trace.as_str()),
             ("blit", super::BLIT_WGSL),
             ("particles", super::PARTICLES_WGSL),
             ("ripple", super::RIPPLE_WGSL),

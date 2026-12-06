@@ -16,6 +16,7 @@ pub mod save;
 pub mod scenario;
 pub mod sim;
 pub mod support;
+pub mod vox;
 pub mod water;
 pub mod world;
 

@@ -81,6 +81,13 @@ struct App {
     /// Where the walking player stepped lately (feet, seconds): the grass
     /// there is still bent and rises again.
     trail: Vec<(Vec3, f32)>,
+    /// Appearance recipes: the file watched (`assets/looks.txt` or
+    /// `--looks`), the change time last applied (None = apply again), when
+    /// it was last looked at, and whether they are on (M).
+    looks_path: Option<std::path::PathBuf>,
+    looks_applied: Option<std::time::SystemTime>,
+    looks_checked: Instant,
+    looks_on: bool,
 }
 
 impl App {
@@ -116,7 +123,11 @@ impl App {
         println!("sim init (water) {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
         sim.world.clear_dirty();
         let size = params.chunks * 32;
-        let cam = if params.scene == Scene::Acceptance { acceptance_camera(params.res) } else { bridge_camera(&params) };
+        let cam = match params.scene {
+            Scene::Acceptance => acceptance_camera(params.res),
+            Scene::Forest => forest_camera(params.res),
+            Scene::Landscape => bridge_camera(&params),
+        };
         let _ = size;
         Self {
             params,
@@ -147,7 +158,37 @@ impl App {
             undo_stack: vec![],
             fx: Effects::new(),
             trail: Vec::new(),
+            looks_path: Some(std::path::PathBuf::from("assets/looks.txt")).filter(|p| p.exists()),
+            looks_applied: None,
+            looks_checked: Instant::now(),
+            looks_on: true,
         }
+    }
+
+    /// Apply the recipe file when it changed (or the renderer was rebuilt):
+    /// checked twice a second; a mistake keeps the last good recipes.
+    fn sync_looks(&mut self) {
+        let Some(path) = self.looks_path.clone() else { return };
+        if self.looks_applied.is_some() && self.looks_checked.elapsed().as_secs_f32() < 0.5 {
+            return;
+        }
+        self.looks_checked = Instant::now();
+        let Ok(stamp) = std::fs::metadata(&path).and_then(|m| m.modified()) else { return };
+        if self.looks_applied == Some(stamp) {
+            return;
+        }
+        self.looks_applied = Some(stamp);
+        let Some(g) = &mut self.gpu else { return };
+        let Ok(src) = std::fs::read_to_string(&path) else { return };
+        match g.renderer.set_looks(&g.device, &g.queue, &src) {
+            Ok((n, gr)) => {
+                self.status = format!("görünüş tarifleri yüklendi: {n} tarif, {gr} gradyan ({})", path.display());
+                g.renderer.reset_history();
+            }
+            Err(e) => self.status = format!("görünüş tarifinde hata, önceki sürüm kalıyor: {}:{e}", path.display()),
+        }
+        println!("{}", self.status);
+        g.renderer.set_looks_enabled(&g.queue, self.looks_on);
     }
 
     fn pick(&self) -> Option<voxel_core::raycast::Hit> {
@@ -372,6 +413,7 @@ impl App {
                 if let Some(g) = &mut self.gpu {
                     g.renderer = Renderer::new(&g.device, &g.queue, g.config.format, &self.grid, (g.config.width, g.config.height));
                 }
+                self.looks_applied = None;
             }
         }
         self.status = format!(
@@ -416,7 +458,7 @@ impl App {
         let mats = catalog();
         let mat = mats.iter().find(|m| m.id == PLACEABLE[self.mat_idx]).map(|m| m.name).unwrap_or("?");
         let p = self.cam.pos * voxel_core::voxel_size_m();
-        let modes = ["", " [adım ısı haritası]", " [normaller]", " [derinlik]"];
+        let modes = ["", " [adım ısı haritası]", " [normaller]", " [derinlik]", " [yüzey rengi]"];
         g.window.set_title(&format!(
             "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | {} | malzeme: {} | fırça r={}{} | rev {} | upload {} B | düşen {} (toplam kopan {}){}{} {}",
             if avg > 0.0 { 1000.0 / avg } else { 0.0 },
@@ -515,6 +557,7 @@ impl App {
         self.settings.brush_radius = self.brush.max(0);
         self.settings.hotbar = Some((PLACEABLE.to_vec(), self.mat_idx));
         self.settings.time = self.start.elapsed().as_secs_f32();
+        self.sync_looks();
         self.update_title();
         let Some(g) = &mut self.gpu else { return };
         let frame = match g.surface.get_current_texture() {
@@ -567,6 +610,15 @@ impl App {
             KeyCode::F2 => self.settings.debug_mode = 1,
             KeyCode::F3 => self.settings.debug_mode = 2,
             KeyCode::F4 => self.settings.debug_mode = 3,
+            KeyCode::F6 => self.settings.debug_mode = 4,
+            KeyCode::KeyM => {
+                self.looks_on = !self.looks_on;
+                if let Some(g) = &mut self.gpu {
+                    g.renderer.set_looks_enabled(&g.queue, self.looks_on);
+                    g.renderer.reset_history();
+                }
+                self.status = if self.looks_on { "görünüş tarifleri: AÇIK".into() } else { "görünüş tarifleri: KAPALI (katalog renkleri)".into() };
+            }
             KeyCode::KeyF => {
                 if self.player.take().is_none() {
                     let mut pl = Player::new(self.cam.pos - Vec3::Y * eye_height());
@@ -703,6 +755,8 @@ impl ApplicationHandler for App {
         }
         self.gpu = Some(Gpu { window, surface, device, queue, config, renderer, adapter_info: info });
         self.last_frame = Instant::now();
+        self.looks_applied = None;
+        self.sync_looks();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -843,6 +897,13 @@ fn ripple_center(cam: &Camera) -> Vec3 {
 fn acceptance_camera(res: i32) -> Camera {
     let r = res as f32;
     Camera::look_at(Vec3::new(70.0, 118.0, 58.0) * r, Vec3::new(72.0, 28.0, 32.0) * r, 70.0)
+}
+
+/// The forest model's reference view: given in 5 cm model cells (engine
+/// axes), 49° vertical field of view.
+fn forest_camera(res: i32) -> Camera {
+    let k = res as f32 / 2.0;
+    Camera::look_at(Vec3::new(173.0, 86.0, 147.0) * k, Vec3::new(123.0, 24.0, 55.0) * k, 49.0)
 }
 
 /// Headless GPU screenshots: `voxel-demo --shot <dir>`.
@@ -1457,6 +1518,11 @@ fn bench() {
     let (w, h) = (1920u32, 1080u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = Renderer::new(&device, &queue, fmt, &app.grid, (w, h));
+    if let Some(p) = &app.looks_path {
+        if let Err(e) = renderer.set_looks(&device, &queue, &std::fs::read_to_string(p).unwrap_or_default()) {
+            println!("recipes: {}:{e} (the built-in ones stay)", p.display());
+        }
+    }
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1506,6 +1572,7 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         ("0.5 ölçek", 0.5, true, true, 0, false, false, true, true),
         ("su yakın", 1.0, true, true, 0, true, false, true, true),
         ("çimen kapalı", 1.0, true, true, 0, false, false, true, true),
+        ("tarifler kapalı", 1.0, true, true, 0, false, false, true, true),
         ("64k parçacık", 1.0, true, true, 0, false, true, true, true),
         ("16 gövde", 1.0, true, true, 16, false, false, true, true),
         ("64 gövde", 1.0, true, true, 64, false, false, true, true),
@@ -1528,6 +1595,7 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         settings.taa = taa;
         settings.far_filter = far;
         settings.grass = label != "çimen kapalı";
+        renderer.set_looks_enabled(&queue, label != "tarifler kapalı");
         // 64k motes in a 20 m box over the centre of the view, emitted over
         // the first warm-up frames (a frame starts at most MAX_NEW_PER_FRAME)
         renderer.effects.clear(&queue);
@@ -1669,6 +1737,10 @@ fn main() {
         bench();
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "forest")) {
+        forest_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--shot") {
         // --far: only the distant-view shots (quick look at far-voxel quality)
         shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"), args.iter().any(|a| a == "--far"));
@@ -1676,13 +1748,24 @@ fn main() {
     }
     println!("Kontroller: tıkla=fareyi yakala, Esc=bırak | WASD/Space/C/Shift hareket | F yürüme modu | sol/sağ tık kaz/ekle | 1-9 veya tekerlek malzeme");
     println!("            [ ] fırça yarıçapı, B küre/küp | Ctrl+Z geri al | K yerleştirmede destek | F5/F9 kaydet/yükle");
-    println!("            F1-F4 görünümler | G gölge, O AO, H kenar yumuşatma, L uzak filtre, R ölçek, V vsync | T/Y güneş | P sayaçlar");
+    println!("            F1-F4, F6 görünümler (F6 yüzey rengi) | M görünüş tarifleri aç/kapa | G gölge, O AO, H kenar yumuşatma, L uzak filtre, R ölçek, V vsync | T/Y güneş | P sayaçlar");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
     // --scene acceptance: the P12 scene; the dam opens and the post is cut on
     // their own (a recorded tour) unless --free is given
     let acceptance = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "acceptance");
-    let mut app = if acceptance { App::with_params(GenParams::acceptance(r)) } else { App::new() };
+    let forest = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "forest");
+    let mut app = if acceptance {
+        App::with_params(GenParams::acceptance(r))
+    } else if forest {
+        App::with_params(GenParams::forest(r))
+    } else {
+        App::new()
+    };
+    // --looks FILE: appearance recipes to use and watch (default assets/looks.txt)
+    if let Some(p) = args.iter().position(|a| a == "--looks").and_then(|i| args.get(i + 1)) {
+        app.looks_path = Some(p.into());
+    }
     // --scale S: trace at S × the window size, temporal anti-aliasing brings
     // it back to full size; default 0.67 at 1.25 cm (about 2 × faster)
     app.start_scale = args
@@ -1707,4 +1790,297 @@ fn main() {
     if let Some(g) = &app.gpu {
         println!("closed on {} ({:?})", g.adapter_info.name, g.adapter_info.backend);
     }
+}
+
+/// The forest scene offscreen (`--shot <dir> --scene forest`): stills with
+/// the appearance recipes on and off, the debug views, close-ups of a
+/// canopy, the path cut open and the flowers moving, a cut tree top falling
+/// and the same after save and load, and GPU times of the reference view at
+/// 1920 × 1080 with and without the recipes.
+fn forest_shots(dir: &str) {
+    use voxel_core::material::ids;
+    let _ = std::fs::create_dir_all(dir);
+    let r = voxel_core::res();
+    let k = r as f32 / 2.0; // engine cells per 5 cm model cell
+    let mut app = App::with_params(GenParams::forest(r));
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = pollster::block_on(
+        instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
+    )
+    .expect("adapter");
+    let info = adapter.get_info();
+    println!("adapter: {} | {:?} | {} {}", info.name, info.backend, info.driver, info.driver_info);
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: None,
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+            required_limits: adapter.limits(),
+            memory_hints: Default::default(),
+        },
+        None,
+    ))
+    .expect("device");
+    let (w, h) = (1280u32, 720u32);
+    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = Renderer::new(&device, &queue, fmt, &app.grid, (w, h));
+    if let Some(p) = &app.looks_path {
+        let src = std::fs::read_to_string(p).unwrap_or_default();
+        match renderer.set_looks(&device, &queue, &src) {
+            Ok((n, g)) => println!("recipes: {} ({n} looks, {g} gradients)", p.display()),
+            Err(e) => println!("recipes: {}:{e} (the built-in ones stay)", p.display()),
+        }
+    }
+    let target = |size: (u32, u32), copy: bool| {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | if copy { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let tex = target((w, h), true);
+    let view = tex.create_view(&Default::default());
+    let row = (w * 4).div_ceil(256) * 256;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    // a still: 16 frames for the temporal anti-aliasing at a frozen time;
+    // returns the pixels (RGBA) for comparisons
+    let take = |app: &mut App, renderer: &mut Renderer, name: &str, cam: &Camera, mode: i32, time: f32| -> Vec<u8> {
+        if let Some(up) = app.grid.set_bodies(&app.sim.bodies) {
+            renderer.apply_upload(&device, &queue, &app.grid, &up);
+        }
+        let poses: Vec<(Vec3, voxel_core::glam::Quat)> = app.sim.bodies.iter().map(|b| (b.pos, b.rot)).collect();
+        renderer.set_body_poses(&device, &queue, &app.grid, &poses);
+        app.settings.debug_mode = mode;
+        app.settings.dt = 0.0;
+        app.settings.time = time;
+        app.settings.hotbar = None;
+        app.settings.selected = None;
+        renderer.reset_history();
+        for f in 0..16 {
+            renderer.render(&device, &queue, &view, cam, w as f32 / h as f32, &app.settings, f);
+        }
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit(Some(enc.finish()));
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = buf.slice(..).get_mapped_range().to_vec();
+        buf.unmap();
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let s = (y * row) as usize;
+            rgba.extend_from_slice(&data[s..s + (w * 4) as usize]);
+        }
+        let path = format!("{dir}/{name}.bmp");
+        write_bmp(&path, w, h, &rgba).expect("write bmp");
+        println!("{path}");
+        rgba
+    };
+    // mean absolute difference per channel (0..255) and the share of pixels that differ
+    let diff = |a: &[u8], b: &[u8]| {
+        let (mut sum, mut px) = (0u64, 0u64);
+        for (p, q) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let d: u32 = (0..3).map(|i| (p[i] as i32 - q[i] as i32).unsigned_abs()).sum();
+            sum += d as u64;
+            px += (d > 6) as u64;
+        }
+        let n = (a.len() / 4) as f64;
+        (sum as f64 / n / 3.0, px as f64 / n * 100.0)
+    };
+    let overview = forest_camera(r);
+    let on = take(&mut app, &mut renderer, "20_orman_genel", &overview, 0, 0.0);
+    renderer.set_looks_enabled(&queue, false);
+    let off = take(&mut app, &mut renderer, "20b_orman_genel_katalog", &overview, 0, 0.0);
+    renderer.set_looks_enabled(&queue, true);
+    let (d, p) = diff(&on, &off);
+    println!("recipes on vs off: mean difference {d:.1}/255, {p:.0} % of pixels changed");
+    take(&mut app, &mut renderer, "20c_orman_yuzey_rengi", &overview, 4, 0.0);
+    take(&mut app, &mut renderer, "20d_orman_normaller", &overview, 2, 0.0);
+    take(&mut app, &mut renderer, "20e_orman_derinlik", &overview, 3, 0.0);
+
+    // close-ups: the most central top cell of a material
+    let (pink, copper, flower, path) = {
+        let world = &app.sim.world;
+        let dims = app.params.chunks * 32;
+        let centre = dims.as_vec3() * Vec3::new(0.5, 0.0, 0.5);
+        let top_of = |m: u16| -> Option<IVec3> {
+            let mut best: Option<(f32, IVec3)> = None;
+            let step = (r / 2).max(1) as usize;
+            for z in (0..dims.z).step_by(step * 4) {
+                for x in (0..dims.x).step_by(step * 4) {
+                    let mut y = dims.y - 1;
+                    while y > 0 && world.material(IVec3::new(x, y, z)) == AIR {
+                        y -= 1;
+                    }
+                    if world.material(IVec3::new(x, y, z)) == m {
+                        let d = Vec3::new(x as f32, 0.0, z as f32).distance(centre);
+                        if best.is_none_or(|b| d < b.0) {
+                            best = Some((d, IVec3::new(x, y, z)));
+                        }
+                    }
+                }
+            }
+            best.map(|b| b.1)
+        };
+        (top_of(ids::LEAVES_PINK), top_of(ids::LEAVES_COPPER), top_of(ids::FLOWER_CYAN).or_else(|| top_of(ids::FLOWER_CENTRE)), top_of(ids::PATH))
+    };
+    let m_cells = 10.0 * r as f32; // cells per metre
+    let near = |c: IVec3, dist: f32, up: f32| {
+        let t = c.as_vec3() + Vec3::splat(0.5);
+        Camera::look_at(t + Vec3::new(0.7, up, 0.7).normalize() * dist * m_cells, t, 60.0)
+    };
+    if let Some(c) = pink {
+        take(&mut app, &mut renderer, "21_orman_pembe_tac", &near(c, 1.4, 0.6), 0, 0.0);
+    }
+    if let Some(c) = copper {
+        take(&mut app, &mut renderer, "21b_orman_bakir_tac", &near(c, 1.4, 0.6), 0, 0.0);
+    }
+    // flowers: the same view a second apart (the colours move)
+    if let Some(c) = flower {
+        let cam = near(c, 0.6, 0.9);
+        let a = take(&mut app, &mut renderer, "22_orman_cicek_t0", &cam, 0, 0.0);
+        let b = take(&mut app, &mut renderer, "22b_orman_cicek_t1", &cam, 0, 1.0);
+        let (d, p) = diff(&a, &b);
+        println!("flowers one second apart: mean difference {d:.1}/255, {p:.1} % of pixels changed");
+    }
+    // the path, and a terrace cut open next to it
+    if let Some(c) = path {
+        // stays inside the world: an edit that reaches past it is refused
+        let mut cut = c + IVec3::new(0, -(6.0 * k) as i32, (14.0 * k) as i32);
+        cut.y = cut.y.max((10.0 * k) as i32 + 1);
+        let op_id = app.next_op;
+        app.next_op += 1;
+        app.sim.submit(Command::Edit { op_id, shape: EditShape::Sphere { center: cut, radius: 10.0 * k }, material: AIR });
+        for _ in 0..2 {
+            app.sim.step();
+        }
+
+        let dirty = app.sim.world.drain_dirty_bricks();
+        let up = app.grid.update(&app.sim.world, &dirty);
+        renderer.apply_upload(&device, &queue, &app.grid, &up);
+        let t = cut.as_vec3();
+        let cam = Camera::look_at(t + Vec3::new(-0.9, 0.55, -1.1) * m_cells, t, 60.0);
+        take(&mut app, &mut renderer, "23_orman_patika_kesit", &cam, 0, 0.0);
+        take(&mut app, &mut renderer, "23b_orman_patika_kesit_yuzey", &cam, 4, 0.0);
+    }
+    // a block of a pink crown cut free on four sides and below (the crowns
+    // touch each other, a cut trunk alone leaves them hanging): it falls and
+    // turns, its pattern with it
+    if let Some(top) = pink {
+        let (half, depth, t) = ((10.0 * k) as i32, (16.0 * k) as i32, (2.0 * k) as i32);
+        let (lo, hi) = (top - IVec3::new(half, depth, half), top + IVec3::new(half, depth, half));
+        let centre = (lo + hi).as_vec3() * 0.5;
+        let cam = Camera::look_at(centre + Vec3::new(1.8, 0.9, 1.8) * m_cells, centre - Vec3::Y * 0.5 * m_cells, 60.0);
+        take(&mut app, &mut renderer, "24_orman_kesilecek_tac", &cam, 0, 0.0);
+        let walls = [
+            (IVec3::new(lo.x - t, lo.y - t, lo.z - t), IVec3::new(hi.x + t, lo.y, hi.z + t)),
+            (IVec3::new(lo.x - t, lo.y, lo.z - t), IVec3::new(lo.x, hi.y, hi.z + t)),
+            (IVec3::new(hi.x, lo.y, lo.z - t), IVec3::new(hi.x + t, hi.y, hi.z + t)),
+            (IVec3::new(lo.x, lo.y, lo.z - t), IVec3::new(hi.x, hi.y, lo.z)),
+            (IVec3::new(lo.x, lo.y, hi.z), IVec3::new(hi.x, hi.y, hi.z + t)),
+        ];
+        for (min, max) in walls {
+            let op_id = app.next_op;
+            app.next_op += 1;
+            app.sim.submit(Command::Edit { op_id, shape: EditShape::Box { min, max }, material: AIR });
+        }
+        let mut ticks = 0;
+        while ticks < 400 && (app.sim.bodies.is_empty() || ticks < 80) {
+            app.sim.step();
+            ticks += 1;
+        }
+        let dirty = app.sim.world.drain_dirty_bricks();
+        let up = app.grid.update(&app.sim.world, &dirty);
+        renderer.apply_upload(&device, &queue, &app.grid, &up);
+        let solid: usize = app.sim.bodies.iter().map(|b| b.solid).sum();
+        assert_eq!(app.sim.counters.commands_rejected, 0, "an edit of the forest shots was rejected");
+        println!(
+            "tree top cut: {} bodies ({solid} cells) after {ticks} ticks, support searches over budget {}",
+            app.sim.bodies.len(),
+            app.sim.counters.support_budget_hits
+        );
+        let falling = take(&mut app, &mut renderer, "24b_orman_tac_dustu", &cam, 0, 0.0);
+        // save and load: the pattern comes back where it was on the body
+        let bytes = voxel_core::save::write_checkpoint(&app.sim, &app.params);
+        let (back, _) = voxel_core::save::read_checkpoint(&bytes).expect("load");
+        let same = back.bodies.iter().zip(&app.sim.bodies).all(|(a, b)| a.pattern == b.pattern);
+        app.sim = back;
+        app.grid = GpuGrid::from_world(&app.sim.world, IVec3::ZERO, app.params.chunks * 4);
+        renderer = Renderer::new(&device, &queue, fmt, &app.grid, (w, h));
+        if let Some(p) = &app.looks_path {
+            let _ = renderer.set_looks(&device, &queue, &std::fs::read_to_string(p).unwrap_or_default());
+        }
+        let loaded = take(&mut app, &mut renderer, "24c_orman_tac_yuklendi", &cam, 0, 0.0);
+        let (d, p) = diff(&falling, &loaded);
+        println!("tree top after save and load: anchors equal {same}, mean difference {d:.2}/255, {p:.2} % of pixels changed");
+    }
+
+    // GPU time of the reference view at 1920 × 1080, recipes on and off,
+    // alternating (thermal drift hits both)
+    let big = (1920u32, 1080u32);
+    let btex = target(big, false);
+    let bview = btex.create_view(&Default::default());
+    let mut timer = Renderer::new(&device, &queue, fmt, &app.grid, big);
+    if let Some(p) = &app.looks_path {
+        let _ = timer.set_looks(&device, &queue, &std::fs::read_to_string(p).unwrap_or_default());
+    }
+    if let Some(up) = app.grid.set_bodies(&app.sim.bodies) {
+        timer.apply_upload(&device, &queue, &app.grid, &up);
+    }
+    let mut settings = FrameSettings { time: 0.0, dt: 0.0, ..FrameSettings::default() };
+    settings.hotbar = None;
+    let mut res_on = vec![];
+    let mut res_off = vec![];
+    let mut frame = 0;
+    for round in 0..6 {
+        let on = round % 2 == 0;
+        timer.set_looks_enabled(&queue, on);
+        let mut v = vec![];
+        for _ in 0..60 {
+            timer.render(&device, &queue, &bview, &overview, big.0 as f32 / big.1 as f32, &settings, frame);
+            frame += 1;
+            if let Some(t) = timer.pass_times(&device) {
+                v.push(t.trace);
+            }
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        if !v.is_empty() {
+            let med = v[v.len() / 2];
+            if on {
+                res_on.push(med);
+            } else {
+                res_off.push(med);
+            }
+        }
+    }
+    let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    println!(
+        "forest 1920x1080 at {:.2} cm, trace median of 60 frames × 3 rounds: recipes on {:.2} ms {:?}, off {:.2} ms {:?}",
+        10.0 / r as f32,
+        avg(&res_on),
+        res_on.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(),
+        avg(&res_off),
+        res_off.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>()
+    );
+    let st = app.sim.world.stats();
+    println!(
+        "forest world: {} chunks, heap {:.1} MiB, gpu pool {:.1} MiB",
+        st.chunks,
+        st.heap_bytes as f32 / 1048576.0,
+        app.grid.pool.len() as f32 * 4.0 / 1048576.0
+    );
 }
