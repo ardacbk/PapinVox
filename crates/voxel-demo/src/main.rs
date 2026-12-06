@@ -152,6 +152,14 @@ impl App {
             Scene::Acceptance => acceptance_camera(params.res),
             Scene::Forest => forest_camera(params.res),
             Scene::Landscape => bridge_camera(&params),
+            Scene::Specimens { .. } => {
+                let s = size.as_vec3();
+                Camera::look_at(
+                    Vec3::new(s.x * 0.5, 4.0 * 10.0 * params.res as f32, -2.0),
+                    Vec3::new(s.x * 0.5, 2.5 * 10.0 * params.res as f32, s.z * 0.5),
+                    60.0,
+                )
+            }
         };
         let _ = size;
         Self {
@@ -1082,6 +1090,12 @@ fn shots(dir: &str, only_far: bool) {
             let a = k as f32 * 2.399_963;
             let d = 0.6 * m * (k as f32).sqrt();
             let (x, z) = ((mid.x + a.cos() * d) as i32, (mid.z + a.sin() * d) as i32);
+            // the camera stands 2 m back: keep it inside the world
+            let edge = (3.0 * m) as i32;
+            let inside = |v: i32, n: i32| v >= edge && v < n * 32 - edge;
+            if !inside(x, app.params.chunks.x) || !inside(z, app.params.chunks.z) {
+                continue;
+            }
             let (y, _) = top(&app, x, z);
             if k % 5 == 0 {
                 let mut n = 0;
@@ -1099,7 +1113,10 @@ fn shots(dir: &str, only_far: bool) {
         }
         if flowers.0 > 0 {
             let f = flowers.1;
-            take(&mut app, &mut renderer, "16_cicek_tarlasi", Camera::look_at(f + Vec3::new(-1.6, 0.7, -1.2) * m, f + Vec3::new(1.0, 0.0, 0.8) * m, 65.0), 0);
+            // above the ground where the eye stands too (the meadow may lie on a slope)
+            let mut eye = f + Vec3::new(-1.6, 0.7, -1.2) * m;
+            eye.y = eye.y.max(top(&app, eye.x as i32, eye.z as i32).0 as f32 + 0.5 * m);
+            take(&mut app, &mut renderer, "16_cicek_tarlasi", Camera::look_at(eye, f + Vec3::new(1.0, 0.0, 0.8) * m, 65.0), 0);
         }
         // from the side with the least in the way between the camera and the caps
         let view = toadstool.map(|t| {
@@ -1857,6 +1874,14 @@ fn main() {
         look_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "terrain")) {
+        terrain_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "trees")) {
+        tree_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "shafts")) {
         shaft_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
         return;
@@ -1879,8 +1904,11 @@ fn main() {
     // their own (a recorded tour) unless --free is given
     let acceptance = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "acceptance");
     let forest = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "forest");
+    let trees = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "trees");
     let mut app = if acceptance {
         App::with_params(GenParams::acceptance(r))
+    } else if trees {
+        App::with_params(GenParams::specimens(r, false))
     } else if forest {
         App::with_params(GenParams::forest(r))
     } else {
@@ -2131,6 +2159,50 @@ fn look_shots(dir: &str) {
     let maz = Vec3::new(morning.x, 0.0, morning.z).normalize();
     st.take(&mut app, &format!("{dir}/e_sabah_gunese"), &Camera::look_at(eye, eye + maz + Vec3::Y * 0.12, 70.0));
     st.take(&mut app, &format!("{dir}/f_sabah_gunes_arkada"), &Camera::look_at(eye, eye - maz - Vec3::Y * 0.1, 70.0));
+}
+
+/// Four landscape seeds, each from high above and from the bank by the
+/// bridge, without plants and with them: `<seed>_<ustten|kopru>_<ciplak|bitkili>.bmp`,
+/// and how long generating each world takes.
+fn terrain_shots(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let r = voxel_core::res();
+    let m = 10.0 * r as f32;
+    for seed in [1337u32, 7, 2024, 99] {
+        for (trees, suffix) in [(false, "ciplak"), (true, "bitkili")] {
+            let params = GenParams { seed, trees, ..GenParams::at_res(r) };
+            let mut app = App::with_params(params.clone());
+            let mut st = Stills::new(&app);
+            let size = (params.chunks * 32).as_vec3();
+            let c = Vec3::new(size.x * 0.5, 0.0, size.z * 0.5);
+            let top = Camera::look_at(c + Vec3::new(0.0, 62.0 * m, -18.0 * m), c, 60.0);
+            st.take(&mut app, &format!("{dir}/{seed}_ustten_{suffix}"), &top);
+            st.take(&mut app, &format!("{dir}/{seed}_kopru_{suffix}"), &bridge_camera(&params));
+        }
+    }
+}
+
+/// The specimen row ([`voxel_core::flora::SPECIMENS`]): each tree from the
+/// front (the side one-sided maples reach towards), with leaves and bare,
+/// as `NN_yaprakli.bmp` / `NN_ciplak.bmp`; and how long generation takes.
+fn tree_shots(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let r = voxel_core::res();
+    let m = 10.0 * r as f32;
+    for (bare, suffix) in [(false, "yaprakli"), (true, "ciplak")] {
+        let mut app = App::with_params(GenParams::specimens(r, bare));
+        let t = Instant::now();
+        let (_, bases) = voxel_core::flora::specimens(&app.params, bare);
+        println!("specimens ({suffix}): shapes in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let mut st = Stills::new(&app);
+        app.settings.sun_dir = Vec3::new(-0.35, 0.75, -0.55).normalize();
+        app.settings.grass = false;
+        for (i, base) in bases.iter().enumerate() {
+            let eye = *base + Vec3::new(0.0, 2.6 * m, -11.0 * m);
+            let cam = Camera::look_at(eye, *base + Vec3::new(0.0, 2.8 * m, 0.0), 34.0);
+            st.take(&mut app, &format!("{dir}/{i:02}_{suffix}"), &cam);
+        }
+    }
 }
 
 fn forest_shots(dir: &str) {

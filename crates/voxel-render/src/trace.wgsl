@@ -915,19 +915,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // corner AO) turns into grain and moiré. Fade it towards a
             // pre-filtered surface with a smooth normal.
             let footprint = h.t * 2.0 * tanf / f32(res.y); // pixel size in cells
-            // Only below a pixel: up to there the cells stay crisp (fading
-            // them sooner blurs trees a few metres away into blobs).
+            // Colour and silhouette only below a pixel (`lod`): up to there
+            // the cells stay crisp (fading them sooner blurs trees a few
+            // metres away into blobs). The lighting of a face (`light_lod`)
+            // goes sooner where the surface is seen at a slant: a slope's
+            // terrace steps then squeeze into thin rows of lit risers and
+            // shaded treads that crawl as the camera moves, though the
+            // distance alone says a cell still covers a pixel or more.
             var lod = 0.0;
+            var light_lod = 0.0;
             var smooth_v = 0.5;
             var ns = n;
             var far = false; // a smooth surface is known here
-            if (!on_body && P.jitter.z > 0.5 && footprint > 1.0) {
+            // (its 27 brick reads pay off from half a pixel per cell; nearer,
+            // starting there measured the same on the shore slope)
+            if (!on_body && P.jitter.z > 0.5 && footprint > 0.5) {
                 let ss = smooth_surface(hp);
                 if (dot(ss.xyz, ss.xyz) > 0.5) {
                     ns = ss.xyz;
                     smooth_v = ss.w;
                     lod = smoothstep(1.0, 3.0, footprint);
-                    far = true;
+                    // pixel size along the surface, the slant bounded (5x)
+                    let along = footprint / max(abs(dot(ns, dir)), 0.2);
+                    light_lod = max(smoothstep(0.5, 1.5, along), lod);
+                    far = footprint > 1.0;
                 }
             }
             // lighting terms of the hit face; pre-filtered, the average over
@@ -937,7 +948,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var ndl = max(dot(n, sun), 0.0);
             var up = n.y * 0.5 + 0.5;
             var down = max(-n.y, 0.0);
-            if (lod > 0.0) {
+            if (light_lod > 0.0) {
                 var wsum = 1e-4;
                 var f_ndl = 0.0;
                 var f_up = 0.0;
@@ -951,9 +962,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     f_up += wi * (e.y * 0.5 + 0.5);
                     f_down += wi * max(-e.y, 0.0);
                 }
-                ndl = mix(ndl, f_ndl / wsum, lod);
-                up = mix(up, f_up / wsum, lod);
-                down = mix(down, f_down / wsum, lod);
+                ndl = mix(ndl, f_ndl / wsum, light_lod);
+                up = mix(up, f_up / wsum, light_lod);
+                down = mix(down, f_down / wsum, light_lod);
             }
             // under water: the hit lies past the view ray's water entry and
             // before its exit (the exit is the hit itself on the bottom)
@@ -963,7 +974,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (P.misc.y != 0 && ndl > 0.0) {
                 // pre-filtered: start clear of the terrace steps, which would
                 // shade each other's risers
-                let sp = hp + vec3<f32>(h.normal) * 0.002 + ns * (lod * min(1.5 * footprint + 1.0, 8.0));
+                let sp = hp + vec3<f32>(h.normal) * 0.002 + ns * (light_lod * min(1.5 * footprint + 1.0, 8.0));
                 if (far && footprint > 1.25 && !submerged) {
                     // cells under a pixel need no cell-exact shadow: clear of
                     // the hit's own bricks, then a brick-level walk
@@ -992,11 +1003,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             var ao = 1.0;
             // (fully pre-filtered pixels skip the per-face AO: it is not seen)
-            if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0)) && lod < 0.999) {
+            if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0)) && light_lod < 0.999) {
                 ao = face_ao(h.cell, h.normal, hp_frame, ao_dims, ao_base);
             }
             // pre-filtered AO: more solid around the hit than a flat surface has = a crease
-            ao = mix(ao, clamp(1.0 - (smooth_v - 0.45) * 1.5, 0.4, 1.0), lod);
+            ao = mix(ao, clamp(1.0 - (smooth_v - 0.45) * 1.5, 0.4, 1.0), light_lod);
             let bounce = vec3<f32>(0.16, 0.13, 0.08) * down;
             var light = sun_light(sun) * sun_tint * ndl * shadow + (sky_fill(up) + bounce) * ao * 1.1;
             // surface colour last: it is not needed by the shadow and AO
@@ -1035,7 +1046,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (nf.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
             // (softer on the bed seen through water)
             // (gone once the line is thinner than a pixel, where it would only crawl)
-            let edge_fade = smoothstep(0.4, 1.2, footprint);
+            let edge_fade = max(smoothstep(0.4, 1.2, footprint), light_lod);
             col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, max(max(lod, edge_fade), select(0.0, 0.6, submerged)));
             // debug view: surface colour only (what the recipes give)
             if (mode == 4) { col = albedo + emission; }

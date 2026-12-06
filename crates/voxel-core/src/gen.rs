@@ -9,7 +9,7 @@ use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::IVec3;
 
-pub const GENERATOR_VERSION: u32 = 3; // v3: trees of five kinds, flowers, rocks, logs, reeds (flora)
+pub const GENERATOR_VERSION: u32 = 4; // v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -41,6 +41,9 @@ pub enum Scene {
     /// The terraced forest of `assets/material_forest` (a MagicaVoxel model
     /// of 5 cm cells): coloured tree tops, flowers and a path, no water.
     Forest,
+    /// Trees in a row on flat ground for comparing their shapes
+    /// ([`crate::flora::SPECIMENS`]); `bare`: without leaves.
+    Specimens { bare: bool },
 }
 
 impl Scene {
@@ -49,6 +52,8 @@ impl Scene {
             Scene::Landscape => 0,
             Scene::Acceptance => 1,
             Scene::Forest => 2,
+            Scene::Specimens { bare: false } => 3,
+            Scene::Specimens { bare: true } => 4,
         }
     }
     pub fn from_id(id: u8) -> Option<Self> {
@@ -56,6 +61,8 @@ impl Scene {
             0 => Some(Scene::Landscape),
             1 => Some(Scene::Acceptance),
             2 => Some(Scene::Forest),
+            3 => Some(Scene::Specimens { bare: false }),
+            4 => Some(Scene::Specimens { bare: true }),
             _ => None,
         }
     }
@@ -119,6 +126,14 @@ impl GenParams {
         Self { chunks: IVec3::new(4, 2, 2) * res, res, trees: false, bridge: false, scene: Scene::Forest, water_level: 0, ..Self::default() }
     }
 
+    /// The specimen row at `res`: 15 trees 7 m apart on flat ground, 12 m
+    /// deep, 12.8 m high.
+    pub fn specimens(res: i32, bare: bool) -> Self {
+        let n = crate::flora::SPECIMENS.len() as i32;
+        let cx = (n * crate::flora::SPECIMEN_GAP + CHUNK - 1) / CHUNK;
+        Self { chunks: IVec3::new(cx, 4, 4) * res, res, trees: true, bridge: false, scene: Scene::Specimens { bare }, water_level: 0, ..Self::default() }
+    }
+
     /// Water surface height in cells.
     pub fn wl(&self) -> i32 {
         self.water_level * self.res
@@ -130,27 +145,107 @@ impl GenParams {
     }
 }
 
-/// Centre line of the stream (z in cells) as a function of x.
+/// Worlds under 30 m deep (test scenes) keep the terrain of generator v3:
+/// the fixed stream course and section, unwarped hills. Their water, dry
+/// ground and falling pieces were laid out around it.
+fn small_world(p: &GenParams) -> bool {
+    p.chunks.z * CHUNK < 300 * p.res
+}
+
+/// Smooth 1D noise in -1..1 (Catmull-Rom through a value per integer).
+fn noise1(seed: u32, x: f32) -> f32 {
+    let i = x.floor() as i32;
+    let t = x - i as f32;
+    let v = |k: i32| (hash2(seed, i + k, 0x51DE) >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+    let (a, b, c, d) = (v(-1), v(0), v(1), v(2));
+    let t2 = t * t;
+    0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * (b - c) + d - a) * t2 * t).clamp(-2.0, 2.0) * 0.8
+}
+
+/// Centre line of the stream (z in cells) as a function of x: drawn from
+/// the seed, a wide meander and a smaller one on it, kept clear of the
+/// world's edges. See [`small_world`] for the test scenes.
 pub fn stream_center_z(p: &GenParams, x: f32) -> f32 {
     let r = p.res as f32;
     let (size_z, x) = ((p.chunks.z * CHUNK) as f32 / r, x / r);
-    (size_z * 0.5 + 55.0 * (x / 110.0).sin() + 20.0 * (x / 47.0 + 1.3).sin()) * r
+    if small_world(p) {
+        return (size_z * 0.5 + 55.0 * (x / 110.0).sin() + 20.0 * (x / 47.0 + 1.3).sin()) * r;
+    }
+    let z = size_z * 0.5 + 170.0 * noise1(p.seed ^ 0x5C0, x / 320.0) + 45.0 * noise1(p.seed ^ 0x5C1, x / 110.0);
+    let margin = (size_z * 0.5 - 40.0).clamp(0.0, 170.0);
+    z.clamp(size_z * 0.5 - margin, size_z * 0.5 + margin) * r
+}
+
+/// The stream's cross-section at `x` (10 cm units): bed half-width, and how
+/// far the valley reaches on the −z and on the +z side. Both change slowly
+/// along the stream and apart from each other: a shallow meadow bank on one
+/// side, a steep one on the other.
+fn stream_section(p: &GenParams, x: f32) -> (f32, f32, f32) {
+    if small_world(p) {
+        return (26.0, 70.0, 70.0);
+    }
+    let u = |salt: u32, scale: f32| noise1(p.seed ^ salt, x / scale) * 0.5 + 0.5;
+    let width = 26.0 * (0.8 + 0.4 * u(0x5C2, 250.0));
+    let bank = |salt: u32| 42.0 + 70.0 * u(salt, 280.0);
+    (width, bank(0x5C3), bank(0x5C4))
+}
+
+/// The stream across one x (all it takes from x alone, so a chunk works it
+/// out once per row of columns): centre (10 cm units), how much a z
+/// distance shrinks across the stream, bed half-width and both banks.
+#[derive(Clone, Copy)]
+struct StreamAt {
+    zc: f32,
+    across: f32,
+    width: f32,
+    bank_lo: f32,
+    bank_hi: f32,
+}
+
+fn stream_at(p: &GenParams, x: i32) -> StreamAt {
+    let r = p.res as f32;
+    let zc = stream_center_z(p, x as f32) / r;
+    // the distance taken across the stream (where it runs aslant, z alone
+    // overstates it)
+    let across = if small_world(p) {
+        1.0
+    } else {
+        let slope = (stream_center_z(p, x as f32 + r) - stream_center_z(p, x as f32 - r)) / (2.0 * r);
+        1.0 / (1.0 + slope * slope).sqrt()
+    };
+    let (width, bank_lo, bank_hi) = stream_section(p, x as f32 / r);
+    StreamAt { zc, across, width, bank_lo, bank_hi }
 }
 
 /// Terrain height (number of solid cells in the column) and top material.
 pub fn column(p: &GenParams, x: i32, z: i32) -> (i32, MaterialId) {
+    column_at(p, x, z, &stream_at(p, x))
+}
+
+fn column_at(p: &GenParams, x: i32, z: i32, st: &StreamAt) -> (i32, MaterialId) {
+    if let Scene::Specimens { .. } = p.scene {
+        return (10 * p.res, GRASS);
+    }
     // shapes in 10 cm units, result in cells
     let r = p.res as f32;
     let fx = x as f32 / r;
     let fz = z as f32 / r;
-    let hills = fbm(p.seed, fx / 160.0, fz / 160.0, 5);
+    // the hills' noise is read at gently bent coordinates, so ridges do not
+    // all run the same way (domain warping)
+    let (wx, wz) = if small_world(p) {
+        (0.0, 0.0)
+    } else {
+        ((fbm(p.seed ^ 0xD1, fx / 90.0, fz / 90.0, 2) - 0.5) * 70.0, (fbm(p.seed ^ 0xD2, fx / 90.0, fz / 90.0, 2) - 0.5) * 70.0)
+    };
+    let hills = fbm(p.seed, (fx + wx) / 160.0, (fz + wz) / 160.0, 5);
     let detail = fbm(p.seed ^ 0xABCD, fx / 23.0, fz / 23.0, 2);
     let mut h = 105.0 + hills * 90.0 + detail * 6.0;
-    // Stream valley: smooth trench around the centre line.
-    let d = (fz - stream_center_z(p, x as f32) / r).abs();
+    // Stream valley: smooth trench around the centre line
+    let dz = fz - st.zc;
+    let d = dz.abs() * st.across;
     let bed = (p.water_level - 18) as f32;
-    let width = 26.0;
-    let bank = 70.0;
+    let width = st.width;
+    let bank = if dz < 0.0 { st.bank_lo } else { st.bank_hi };
     if d < bank {
         let t = ((d - width) / (bank - width)).clamp(0.0, 1.0);
         let s = t * t * (3.0 - 2.0 * t);
@@ -192,9 +287,10 @@ type Heights = [[(i32, MaterialId); CHUNK as usize]; CHUNK as usize];
 /// Terrain heights of one 32×32 chunk column (shared by every chunk above it).
 fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
     let mut heights = Box::new([[(0i32, AIR); CHUNK as usize]; CHUNK as usize]);
+    let streams: Vec<StreamAt> = (0..CHUNK).map(|lx| stream_at(p, cx * CHUNK + lx)).collect();
     for lz in 0..CHUNK {
         for lx in 0..CHUNK {
-            heights[lz as usize][lx as usize] = column(p, cx * CHUNK + lx, cz * CHUNK + lz);
+            heights[lz as usize][lx as usize] = column_at(p, cx * CHUNK + lx, cz * CHUNK + lz, &streams[lx as usize]);
         }
     }
     heights
@@ -317,7 +413,10 @@ pub fn generate_world(p: &GenParams) -> World {
     let cols: Vec<(i32, i32)> = (0..p.chunks.z).flat_map(|cz| (0..p.chunks.x).map(move |cx| (cx, cz))).collect();
     // plants are fixed by the seed; each column draws the parts that reach
     // it, in the same global order, so the result does not depend on the threads
-    let flora = p.trees.then(|| landscape_flora(p));
+    let flora = p.trees.then(|| match p.scene {
+        Scene::Specimens { bare } => crate::flora::specimens(p, bare).0,
+        _ => landscape_flora(p),
+    });
     let parts = par_map(&cols, |&(cx, cz)| column_chunks(p, flora.as_ref(), cx, cz, |_| true));
     for (&(cx, cz), chunks) in cols.iter().zip(parts) {
         for (cy, ch) in chunks.into_iter().enumerate() {
@@ -653,6 +752,24 @@ mod tests {
             let f = &fwd.iter().find(|(k, _)| *k == c).unwrap().1;
             assert_eq!(&b, f, "chunk {c} differs");
         }
+    }
+
+    /// The stream's course comes from the seed and stays inside the world:
+    /// two seeds run it at least 3 m apart somewhere, every seed keeps its
+    /// centre over 4 m from the edges.
+    #[test]
+    fn stream_course_follows_the_seed() {
+        let base = GenParams::default();
+        let size = (base.chunks.z * CHUNK) as f32;
+        let xs: Vec<f32> = (0..64).map(|i| i as f32 * 10.0).collect();
+        let course = |seed: u32| xs.iter().map(|&x| stream_center_z(&GenParams { seed, ..base.clone() }, x)).collect::<Vec<_>>();
+        let seeds = [1337u32, 7, 2024, 99];
+        for &s in &seeds {
+            assert!(course(s).iter().all(|&z| z > 40.0 && z < size - 40.0), "seed {s} leaves the world");
+        }
+        let (a, b) = (course(seeds[0]), course(seeds[1]));
+        let most = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        assert!(most > 30.0, "two seeds, nearly the same stream: {most} cells apart at most");
     }
 
     #[test]
