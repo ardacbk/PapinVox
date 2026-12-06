@@ -42,6 +42,7 @@ struct Body {
 @group(0) @binding(7) var<storage, read> bodies: array<Body>;
 
 const UNIFORM_BIT: u32 = 0x80000000u;
+const FLAT_BIT: u32 = 0x40000000u; // voxel_core::raycast::FLAT_BIT
 const PACKED_FULL: u32 = 0x100000u; // voxel_core::packed::FULL_BIT
 const MAT_WATER: u32 = 9u;
 const MAT_GLOW: u32 = 11u;
@@ -117,8 +118,21 @@ fn brick_entry(b: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
     return bindex[ibase + u32(b.x + b.y * d.x + b.z * d.x * d.y)];
 }
 
-// Material at a cell of a grid (world: dims = P.grid_dims, ibase = 0; or a body).
+// Material of a flat body cell: two per pool word, x fastest.
+fn flat_mat(c: vec3<i32>, d: vec3<i32>, off: u32) -> u32 {
+    if (any(c < vec3<i32>(0)) || any(c >= d)) {
+        return 0u;
+    }
+    let i = u32(c.x + d.x * (c.y + d.y * c.z));
+    return (pool[off + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu;
+}
+
+// Material at a cell of a grid (world: dims = P.grid_dims, ibase = 0; or a
+// body: brick dims and index base, or with FLAT_BIT cell dims and pool word).
 fn mat_at(c: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
+    if ((ibase & FLAT_BIT) != 0u) {
+        return flat_mat(c, d, ibase & ~FLAT_BIT);
+    }
     let b = vec3<i32>(floor(vec3<f32>(c) / 8.0));
     let e = brick_entry(b, d, ibase);
     if (e == 0u) {
@@ -265,6 +279,70 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
         bcell += step * select(vec3<i32>(0), vec3<i32>(1), mask);
         normal = first_axis_normal(mask, step);
         if (any(bcell < vec3<i32>(0)) || any(bcell >= dims)) {
+            h.steps = steps;
+            return h;
+        }
+    }
+    return h;
+}
+
+// A flat body (see flat_mat): one cell step at a time through its box.
+fn trace_flat(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, off: u32) -> Hit {
+    var h: Hit;
+    h.hit = false;
+    h.limit = false;
+    h.steps = 0u;
+    h.water_t = -1.0;
+    h.water_x = -1.0;
+    h.t = INF;
+    let zero = d == vec3<f32>(0.0);
+    let safe = select(d, vec3<f32>(1.0), zero);
+    let inv = select(vec3<f32>(1.0) / safe, vec3<f32>(INF), zero);
+    let size = vec3<f32>(dims);
+    var t0 = -INF;
+    var t1 = INF;
+    var entry_axis = -1;
+    for (var a = 0; a < 3; a++) {
+        if (zero[a]) {
+            if (o[a] < 0.0 || o[a] >= size[a]) { return h; }
+            continue;
+        }
+        let ta = (0.0 - o[a]) * inv[a];
+        let tb = (size[a] - o[a]) * inv[a];
+        let n = min(ta, tb);
+        let f = max(ta, tb);
+        if (n > t0) { t0 = n; entry_axis = a; }
+        t1 = min(t1, f);
+    }
+    var t = max(t0, 0.0);
+    if (t1 < t) { return h; }
+    let step = vec3<i32>(sign(d));
+    var c = clamp(cell_at(o + d * t, step), vec3<i32>(0), dims - vec3<i32>(1));
+    var normal = vec3<i32>(0);
+    if (t0 > 0.0 && entry_axis >= 0) {
+        normal[entry_axis] = -step[entry_axis];
+    }
+    var steps = 0u;
+    loop {
+        steps += 1u;
+        if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
+        let m = flat_mat(c, dims, off);
+        if (blocks_ray(m)) {
+            h.hit = true;
+            h.cell = c;
+            h.normal = normal;
+            h.t = t;
+            h.mat = m;
+            h.steps = steps;
+            return h;
+        }
+        let tm = next_t(c, 1, step, o, inv);
+        let mn = min(tm.x, min(tm.y, tm.z));
+        let mask = tm == vec3<f32>(mn);
+        t = mn;
+        c += step * select(vec3<i32>(0), vec3<i32>(1), mask);
+        normal = first_axis_normal(mask, step);
+        if (any(c < vec3<i32>(0)) || any(c >= dims)) {
             h.steps = steps;
             return h;
         }
@@ -557,8 +635,15 @@ fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, any: boo
         let b = bodies[i];
         let lo = to_local(b, o - b.pos.xyz);
         let ld = to_local(b, d);
-        if (box_enter(lo, ld, vec3<f32>(b.dims.xyz * 8)) >= best.h.t) { continue; }
-        let h = trace_grid(lo, ld, max_steps, b.dims.xyz, u32(b.dims.w));
+        let ib = u32(b.dims.w);
+        let flat = (ib & FLAT_BIT) != 0u;
+        if (box_enter(lo, ld, vec3<f32>(select(b.dims.xyz * 8, b.dims.xyz, flat))) >= best.h.t) { continue; }
+        var h: Hit;
+        if (flat) {
+            h = trace_flat(lo, ld, max_steps, b.dims.xyz, ib & ~FLAT_BIT);
+        } else {
+            h = trace_grid(lo, ld, max_steps, b.dims.xyz, ib);
+        }
         if (h.hit && h.t < best.h.t) {
             best.hit = true;
             best.idx = i;

@@ -363,11 +363,13 @@ mod tests {
         // a few bodies apart, then a crowd whose boxes overlap (the hierarchy
         // must still give the nearest hit), then one body alone
         for count in [5u64, 48, 1] {
-            bodies_match_cpu(&device, &queue, count);
+            for format in [voxel_core::raycast::BodyFormat::Bricks, voxel_core::raycast::BodyFormat::Flat, voxel_core::raycast::BodyFormat::Auto] {
+                bodies_match_cpu(&device, &queue, count, format);
+            }
         }
     }
 
-    fn bodies_match_cpu(device: &wgpu::Device, queue: &wgpu::Queue, count: u64) {
+    fn bodies_match_cpu(device: &wgpu::Device, queue: &wgpu::Queue, count: u64, format: voxel_core::raycast::BodyFormat) {
         use voxel_core::body::VoxelBody;
         use voxel_core::material::ids;
         let mut rng = Rng::new(21 + count);
@@ -393,7 +395,9 @@ mod tests {
             bodies.push(VoxelBody::from_local(k + 1, d, &cells, pos, rot));
         }
         let mut grid = GpuGrid::new(IVec3::ZERO, IVec3::new(4, 4, 4));
+        grid.body_format = format;
         grid.set_bodies(&bodies).expect("bodies uploaded");
+        let flat = grid.body_slots.iter().filter(|s| s.is_flat()).count();
         let poses: Vec<(Vec3, glam::Quat)> = bodies.iter().map(|b| (b.pos, b.rot)).collect();
         let mut rays = vec![];
         for _ in 0..6000 {
@@ -421,7 +425,10 @@ mod tests {
                 }
             }
         }
-        eprintln!("gövde GPU, {count} gövde: {same}/{} birebir ({hits} isabet), max |Δt| {max_dt:.5} hücre, uyuşmayan {bad}", rays.len());
+        eprintln!(
+            "gövde GPU, {count} gövde ({format:?}, {flat} düz): {same}/{} birebir ({hits} isabet), max |Δt| {max_dt:.5} hücre, uyuşmayan {bad}",
+            rays.len()
+        );
         assert!(hits > 2000, "{hits}");
         // rotation is applied as quaternion on the CPU and as a matrix on the GPU:
         // rays grazing a cell edge may round differently (allow 0.2 %)

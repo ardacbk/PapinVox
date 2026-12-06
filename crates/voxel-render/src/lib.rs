@@ -178,7 +178,8 @@ pub struct GpuBody {
     pub r: [[f32; 4]; 3],
     /// Local origin, grid-local cells.
     pub pos: [f32; 4],
-    /// Brick dims xyz, w = index base.
+    /// Brick dims xyz, w = index base; or with `FLAT_BIT` in w, cell dims
+    /// and the pool word of the flat array.
     pub dims: [i32; 4],
 }
 
@@ -194,7 +195,7 @@ pub fn gpu_bodies(grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) -> Vec<GpuBody> 
             GpuBody {
                 r: [m.x_axis.extend(0.0).to_array(), m.y_axis.extend(0.0).to_array(), m.z_axis.extend(0.0).to_array()],
                 pos: [p.x, p.y, p.z, 0.0],
-                dims: [slot.dims_bricks.x, slot.dims_bricks.y, slot.dims_bricks.z, slot.index_base as i32],
+                dims: [slot.dims.x, slot.dims.y, slot.dims.z, slot.index_base as i32],
             }
         })
         .collect()
@@ -202,7 +203,8 @@ pub fn gpu_bodies(grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) -> Vec<GpuBody> 
 
 /// World-space box of a body record (grid-local cells), padded a little.
 fn body_box(b: &GpuBody) -> (Vec3, Vec3) {
-    let h = glam::IVec3::new(b.dims[0], b.dims[1], b.dims[2]).as_vec3() * 4.0;
+    let flat = b.dims[3] as u32 & voxel_core::raycast::FLAT_BIT != 0;
+    let h = glam::IVec3::new(b.dims[0], b.dims[1], b.dims[2]).as_vec3() * if flat { 0.5 } else { 4.0 };
     let r = [Vec3::from_slice(&b.r[0][..3]), Vec3::from_slice(&b.r[1][..3]), Vec3::from_slice(&b.r[2][..3])];
     let c = Vec3::from_slice(&b.pos[..3]) + r[0] * h.x + r[1] * h.y + r[2] * h.z;
     let e = r[0].abs() * h.x + r[1].abs() * h.y + r[2].abs() * h.z + Vec3::splat(0.01);
