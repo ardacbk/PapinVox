@@ -165,6 +165,8 @@ fn psolid(world: &World, q: IVec3, r: i32) -> bool {
         None => true,
         Some(Brick::Empty) => false,
         Some(Brick::Uniform(m)) => blocks_ray(*m),
+        // the pcell is the whole brick (1.25 cm): count from the mask
+        Some(b) if r == BRICK => 2 * b.solid_count() as i32 >= r * r * r,
         Some(b) => {
             let l = p - gb * BRICK;
             let mut n = 0;

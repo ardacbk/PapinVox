@@ -125,6 +125,22 @@ impl Brick {
         }
     }
 
+    /// Number of ray-blocking cells (not air, not water).
+    pub fn solid_count(&self) -> u32 {
+        match self {
+            Brick::Empty => 0,
+            Brick::Uniform(m) => {
+                if crate::material::blocks_ray(*m) {
+                    CELLS_PER_BRICK as u32
+                } else {
+                    0
+                }
+            }
+            Brick::Mixed(d) => d.iter().filter(|&&m| crate::material::blocks_ray(m)).count() as u32,
+            Brick::Packed(p) => PackedBrick::solid_count(&p.words),
+        }
+    }
+
     /// Holds more than one value (dense or packed).
     pub fn is_mixed(&self) -> bool {
         matches!(self, Brick::Mixed(_) | Brick::Packed(_))
