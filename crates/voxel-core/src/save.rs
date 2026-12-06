@@ -36,7 +36,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 3; // v2: scene id in the header; v3: water pipe flux
+pub const FORMAT_VERSION: u32 = 4; // v2: scene id in the header; v3: water pipe flux; v4: pending support searches
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -301,6 +301,19 @@ pub struct CheckpointInfo {
     pub changed_chunks: usize,
     pub bodies: usize,
     pub bytes: usize,
+    /// Chunks that did not come from the base world given to
+    /// [`read_checkpoint_with`]: read from the file or generated (all of them
+    /// without a base). A renderer that showed the base updates only these.
+    pub fresh: Vec<IVec3>,
+    /// Chunks generated (the rest came from the base world or the file).
+    pub generated: usize,
+    /// Time per stage in ms: check, terrain, changed chunks, water + bodies.
+    pub stages: Vec<(&'static str, f64)>,
+}
+
+/// Same scene (seed, size, voxel size, water, trees, bridge, scene kind)?
+pub fn same_scene(a: &GenParams, b: &GenParams) -> bool {
+    (a.res, a.seed, a.chunks, a.water_level, a.trees, a.bridge, a.scene.id()) == (b.res, b.seed, b.chunks, b.water_level, b.trees, b.bridge, b.scene.id())
 }
 
 /// Serialise the simulation at its current (finished) tick.
@@ -386,6 +399,18 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
         o.vec3(b.angvel);
         o.u8(b.sleeping as u8);
     }
+    // support searches still running: seeds and the work done on them
+    let jobs: Vec<_> = sim.support_jobs().collect();
+    o.len(jobs.len());
+    for j in jobs {
+        o.u64(j.units);
+        for list in [&j.removal, &j.placed] {
+            o.len(list.len());
+            for &c in list {
+                o.ivec(c);
+            }
+        }
+    }
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -402,7 +427,15 @@ pub fn read_header(bytes: &[u8]) -> R<(GenParams, u64)> {
     header(&mut i)
 }
 
+/// Oldest format version this build still reads (v3 has no pending support
+/// searches: it opens with none).
+const OLDEST_READ: u32 = 3;
+
 fn open(bytes: &[u8]) -> R<In<'_>> {
+    open_ver(bytes).map(|(i, _)| i)
+}
+
+fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
     if !is_checkpoint(bytes) {
         return Err("bu bir kayıt noktası dosyası değil".into());
     }
@@ -415,10 +448,10 @@ fn open(bytes: &[u8]) -> R<In<'_>> {
     }
     let mut i = In { b: body, at: MAGIC.len() };
     let ver = i.u32()?;
-    if ver != FORMAT_VERSION {
-        return Err(format!("desteklenmeyen kayıt biçimi v{ver} (bu sürüm v{FORMAT_VERSION} okuyor); dosya değiştirilmedi"));
+    if !(OLDEST_READ..=FORMAT_VERSION).contains(&ver) {
+        return Err(format!("desteklenmeyen kayıt biçimi v{ver} (bu sürüm v{OLDEST_READ}–v{FORMAT_VERSION} okuyor); dosya değiştirilmedi"));
     }
-    Ok(i)
+    Ok((i, ver))
 }
 
 fn header(i: &mut In) -> R<(GenParams, u64)> {
@@ -448,7 +481,23 @@ fn header(i: &mut In) -> R<(GenParams, u64)> {
 /// back the changed chunks, then water, bodies and commands. The rigid-body
 /// world is rebuilt from the bodies on the first step.
 pub fn read_checkpoint(bytes: &[u8]) -> R<(Sim, CheckpointInfo)> {
-    let mut i = open(bytes)?;
+    read_checkpoint_with(bytes, None)
+}
+
+/// [`read_checkpoint`] that takes the unchanged terrain from `base`: a world
+/// of the same scene whose chunks with revision 0 still hold the generated
+/// terrain (nothing has written to them since generation). Only chunks
+/// neither in the file nor in `base` are generated, so loading back into the
+/// running world skips most of the world generation. Gives the same world.
+pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&World, &GenParams)>) -> R<(Sim, CheckpointInfo)> {
+    let t0 = std::time::Instant::now();
+    let mut stages = vec![];
+    let mut lap = |name: &'static str, t: &mut std::time::Instant| {
+        stages.push((name, t.elapsed().as_secs_f64() * 1e3));
+        *t = std::time::Instant::now();
+    };
+    let mut t = t0;
+    let (mut i, ver) = open_ver(bytes)?;
     let (p, tick) = header(&mut i)?;
     let revision = i.u64()?;
     let next_body = i.u64()?;
@@ -461,17 +510,71 @@ pub fn read_checkpoint(bytes: &[u8]) -> R<(Sim, CheckpointInfo)> {
     }
     let queue = crate::sim::parse_replay(&i.str()?)?;
     let log = crate::sim::parse_replay(&i.str()?)?;
-    // terrain: generated base + changed chunks
-    let mut world: World = crate::gen::generate_world(&p);
+    lap("doğrulama", &mut t);
+    // terrain: changed chunks from the file, the rest from the base world or generated
     let changed = i.len(12 + 8 + BRICKS_PER_CHUNK)?;
+    let mut from_file = Vec::with_capacity(changed);
     for _ in 0..changed {
         let c = i.ivec()?;
-        if !world.chunks.contains_key(&c) {
+        if c.cmplt(IVec3::ZERO).any() || c.cmpge(p.chunks).any() {
             return Err(format!("kayıtta dünya dışında chunk {c}"));
         }
-        let ch = get_chunk(&mut i)?;
-        world.insert_chunk(c, ch);
+        from_file.push((c, get_chunk(&mut i)?));
     }
+    lap("değişen chunk'lar", &mut t);
+    let in_file: std::collections::HashSet<IVec3> = from_file.iter().map(|(c, _)| *c).collect();
+    let mut fresh: Vec<IVec3> = vec![];
+    let generated;
+    let mut world = match base.filter(|(_, bp)| same_scene(bp, &p)) {
+        Some((b, _)) => {
+            let mut w = World::new();
+            w.mark_all_dirty();
+            let mut need = vec![];
+            for z in 0..p.chunks.z {
+                for y in 0..p.chunks.y {
+                    for x in 0..p.chunks.x {
+                        let c = IVec3::new(x, y, z);
+                        if in_file.contains(&c) {
+                            continue;
+                        }
+                        match b.chunk(c) {
+                            Some(ch) if ch.revision == 0 => w.insert_chunk(c, ch.clone()),
+                            _ => need.push(c),
+                        }
+                    }
+                }
+            }
+            match crate::gen::generate_chunks(&p, &need) {
+                Some(chunks) => {
+                    generated = chunks.len();
+                    for (c, ch) in chunks {
+                        w.insert_chunk(c, ch);
+                    }
+                    fresh.extend(need);
+                    w
+                }
+                None => {
+                    let w = crate::gen::generate_world(&p);
+                    generated = w.chunks.len();
+                    fresh = w.chunks.keys().copied().collect();
+                    w
+                }
+            }
+        }
+        None => {
+            let w = crate::gen::generate_world(&p);
+            generated = w.chunks.len();
+            fresh = w.chunks.keys().copied().collect();
+            w
+        }
+    };
+    for (c, ch) in from_file {
+        world.insert_chunk(c, ch);
+        fresh.push(c);
+    }
+    fresh.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+    fresh.dedup();
+    lap("arazi", &mut t);
     world.revision = revision;
     world.applied_ops = ops.into_iter().collect();
     world.mark_all_dirty();
@@ -553,11 +656,24 @@ pub fn read_checkpoint(bytes: &[u8]) -> R<(Sim, CheckpointInfo)> {
         b.sleeping = i.u8()? != 0;
         bodies.push(b);
     }
+    let mut jobs = vec![];
+    if ver >= 4 {
+        for _ in 0..i.len(8 + 4 + 4)? {
+            let units = i.u64()?;
+            let mut lists = [vec![], vec![]];
+            for list in &mut lists {
+                for _ in 0..i.len(12)? {
+                    list.push(i.ivec()?);
+                }
+            }
+            let [removal, placed] = lists;
+            jobs.push((removal, placed, units));
+        }
+    }
     if i.at != i.b.len() {
         return Err("kaydın sonunda fazladan bayt".into());
     }
     bodies.sort_by_key(|b| b.id);
-    let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: bodies.len(), bytes: bytes.len() };
     let mut sim = Sim::with_water(world, water);
     sim.tick = tick;
     sim.next_body = next_body;
@@ -568,6 +684,11 @@ pub fn read_checkpoint(bytes: &[u8]) -> R<(Sim, CheckpointInfo)> {
     for c in queue {
         sim.submit_timed(c);
     }
+    for (removal, placed, units) in jobs {
+        sim.restore_support_job(removal, placed, units);
+    }
+    lap("su, gövdeler, kuyruk", &mut t);
+    let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages };
     Ok((sim, info))
 }
 
@@ -659,6 +780,58 @@ mod tests {
             sim.step();
         }
         sim
+    }
+
+    /// Loading with the running world as the base gives the same simulation
+    /// as loading from scratch, generating only chunks the base cannot give.
+    #[test]
+    fn load_with_base_world_is_the_same() {
+        let p = params();
+        let saved = sim_at(&p, 120);
+        let bytes = write_checkpoint(&saved, &p);
+        // the session went on (more edits, water) before F9
+        let live = sim_at(&p, 420);
+        let (a, ia) = read_checkpoint(&bytes).unwrap();
+        let (b, ib) = read_checkpoint_with(&bytes, Some((&live.world, &p))).unwrap();
+        assert_eq!(a.digest(), b.digest());
+        assert_eq!(a.world.content_hash(), b.world.content_hash());
+        for c in a.world.chunk_coords() {
+            let (x, y) = (a.world.chunk(*c).unwrap(), b.world.chunk(*c).unwrap());
+            assert!(x.bricks().eq(y.bricks()), "chunk {c}");
+            assert_eq!(x.revision, y.revision, "chunk {c}");
+        }
+        assert_eq!(ia.generated, a.world.chunks.len());
+        assert!(ib.generated < ia.generated / 4, "generated {} of {}", ib.generated, ia.generated);
+        println!("load: from scratch {:?}, over the running world {:?} ({} chunks generated, {} fresh)", ia.stages, ib.stages, ib.generated, ib.fresh.len());
+        // a base of another scene is ignored
+        let other = GenParams { seed: p.seed + 1, ..p.clone() };
+        let (c, ic) = read_checkpoint_with(&bytes, Some((&live.world, &other))).unwrap();
+        assert_eq!(c.digest(), a.digest());
+        assert_eq!(ic.generated, ia.generated);
+    }
+
+    /// A v3 file (before pending support searches were saved) still opens,
+    /// with no search pending.
+    #[test]
+    fn v3_checkpoint_opens() {
+        let p = params();
+        let sim = sim_at(&p, 60);
+        let v4 = write_checkpoint(&sim, &p);
+        // v3 = the same layout without the trailing search count
+        let mut body = v4[..v4.len() - 8 - 4].to_vec();
+        assert_eq!(&v4[v4.len() - 12..v4.len() - 8], &[0, 0, 0, 0], "no search pending");
+        body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&3u32.to_le_bytes());
+        let h = fnv(&body);
+        body.extend_from_slice(&h.to_le_bytes());
+        let (back, _) = read_checkpoint(&body).expect("v3 opens");
+        assert_eq!(back.digest(), sim.digest());
+        assert_eq!(back.support_jobs().count(), 0);
+        body.truncate(body.len() - 8);
+        body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&2u32.to_le_bytes());
+        let h = fnv(&body);
+        body.extend_from_slice(&h.to_le_bytes());
+        let err = read_checkpoint(&body).err().expect("v2 is refused");
+        assert!(err.contains("v2"), "{err}");
     }
 
     /// Save and load give back the same state: same digest, same counts.

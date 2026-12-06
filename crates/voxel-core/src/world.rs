@@ -274,34 +274,78 @@ impl EditShape {
 
     /// Cells covered by the shape, in a deterministic order.
     pub fn cells(&self) -> Vec<IVec3> {
+        let mut v = Vec::new();
+        self.for_each_cell(|p| v.push(p));
+        v
+    }
+
+    /// Visit the covered cells in the order of [`EditShape::cells`] (z, y, x).
+    pub fn for_each_cell(&self, mut f: impl FnMut(IVec3)) {
+        self.for_each_row(|y, z, x0, x1| {
+            for x in x0..x1 {
+                f(IVec3::new(x, y, z));
+            }
+        });
+    }
+
+    /// Visit the covered cells as rows `(y, z, x0, x1)`, x in `[x0, x1)`, in
+    /// the order of [`EditShape::cells`]. Every row of these shapes is one
+    /// unbroken run.
+    pub fn for_each_row(&self, mut f: impl FnMut(i32, i32, i32, i32)) {
         match *self {
-            EditShape::Cell(p) => vec![p],
+            EditShape::Cell(p) => f(p.y, p.z, p.x, p.x + 1),
             EditShape::Sphere { center, radius } => {
                 let r = radius.ceil() as i32;
                 let r2 = radius * radius;
-                let mut v = Vec::new();
                 for z in -r..=r {
                     for y in -r..=r {
-                        for x in -r..=r {
-                            let d2 = (x * x + y * y + z * z) as f32;
-                            if d2 <= r2 {
-                                v.push(center + IVec3::new(x, y, z));
-                            }
+                        // the run is symmetric around x = 0 and shrinks away from it
+                        let inside = |x: i32| ((x * x + y * y + z * z) as f32) <= r2;
+                        if !inside(0) {
+                            continue;
                         }
+                        let mut w = 0;
+                        while w < r && inside(w + 1) {
+                            w += 1;
+                        }
+                        f(center.y + y, center.z + z, center.x - w, center.x + w + 1);
                     }
                 }
-                v
             }
             EditShape::Box { min, max } => {
-                let mut v = Vec::new();
+                if min.x >= max.x {
+                    return;
+                }
                 for z in min.z..max.z {
                     for y in min.y..max.y {
-                        for x in min.x..max.x {
-                            v.push(IVec3::new(x, y, z));
-                        }
+                        f(y, z, min.x, max.x);
                     }
                 }
-                v
+            }
+        }
+    }
+
+    /// Does the shape cover any cell of the half-open box `[min, max)`?
+    /// (Membership only gets harder away from the centre, so the box cell
+    /// nearest the centre decides.)
+    pub fn touches(&self, min: IVec3, max: IVec3) -> bool {
+        match *self {
+            EditShape::Box { min: a, max: b } => a.cmplt(max).all() && b.cmpgt(min).all(),
+            EditShape::Cell(c) => c.cmpge(min).all() && c.cmplt(max).all(),
+            EditShape::Sphere { center, .. } => self.contains(center.clamp(min, max - IVec3::ONE)),
+        }
+    }
+
+    /// Does the shape cover every cell of the half-open box `[min, max)`?
+    /// (For a sphere the box cell farthest from the centre decides.)
+    pub fn covers(&self, min: IVec3, max: IVec3) -> bool {
+        match *self {
+            EditShape::Box { min: a, max: b } => a.cmple(min).all() && b.cmpge(max).all(),
+            EditShape::Cell(c) => max - min == IVec3::ONE && c == min,
+            EditShape::Sphere { center, .. } => {
+                let hi = max - IVec3::ONE;
+                let far = IVec3::select((center - min).cmpgt(hi - center), min, hi);
+                self.contains(far)
             }
         }
     }
@@ -330,6 +374,83 @@ pub struct ChangeSet {
     pub boundary_neighbors: Vec<IVec3>,
     /// (cell, old, new) for undo / mass accounting.
     pub cells: Vec<(IVec3, MaterialId, MaterialId)>,
+}
+
+/// Bricks, chunks and neighbour chunks a write touched: appended with a
+/// last-value check, sorted and deduplicated at the end (the same order a
+/// BTreeSet gives, at a fraction of the cost).
+#[derive(Default)]
+struct WriteTrack {
+    bricks: Vec<(i32, i32, i32)>,
+    chunks: Vec<(i32, i32, i32)>,
+    neighbors: Vec<(i32, i32, i32)>,
+    /// Bricks already listed by [`WriteTrack::note_run`] (a brush row
+    /// crosses a new brick every 8 cells, so the last-value check misses).
+    listed: crate::fasthash::FastSet<(i32, i32, i32)>,
+}
+
+impl WriteTrack {
+    /// Changed cells of one row inside one brick (same y and z, one chunk).
+    fn note_run(&mut self, run: &[(IVec3, MaterialId, MaterialId)]) {
+        let (first, last) = (run[0].0, run[run.len() - 1].0);
+        let (c, l0) = split_cell(first);
+        let lx1 = split_cell(last).1.x;
+        let b = brick_of(first);
+        let bk = (b.x, b.y, b.z);
+        if self.bricks.last() != Some(&bk) && self.listed.insert(bk) {
+            self.bricks.push(bk);
+            // a new brick may be in a new chunk; a known one is in a listed chunk
+            let ck = (c.x, c.y, c.z);
+            if self.chunks.last() != Some(&ck) {
+                self.chunks.push(ck);
+            }
+        }
+        let mut face = |axis: usize, d: i32| {
+            let mut n = c;
+            n[axis] += d;
+            self.neighbors.push((n.x, n.y, n.z));
+        };
+        if l0.x == 0 {
+            face(0, -1);
+        }
+        if lx1 == CHUNK - 1 {
+            face(0, 1);
+        }
+        for axis in 1..3 {
+            if l0[axis] == 0 {
+                face(axis, -1);
+            }
+            if l0[axis] == CHUNK - 1 {
+                face(axis, 1);
+            }
+        }
+    }
+
+    fn note(&mut self, p: IVec3) {
+        let (c, l) = split_cell(p);
+        let b = brick_of(p);
+        let bk = (b.x, b.y, b.z);
+        if self.bricks.last() != Some(&bk) {
+            self.bricks.push(bk);
+        }
+        let ck = (c.x, c.y, c.z);
+        if self.chunks.last() != Some(&ck) {
+            self.chunks.push(ck);
+        }
+        // A change on a chunk face invalidates the neighbour's derived data too.
+        for axis in 0..3 {
+            if l[axis] == 0 {
+                let mut n = c;
+                n[axis] -= 1;
+                self.neighbors.push((n.x, n.y, n.z));
+            }
+            if l[axis] == CHUNK - 1 {
+                let mut n = c;
+                n[axis] += 1;
+                self.neighbors.push((n.x, n.y, n.z));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -444,36 +565,117 @@ impl World {
     }
 
     /// Apply an edit as one transaction. Each touched chunk is revised once.
+    /// Bricks the brush covers whole are written as one value; the others
+    /// cell by cell. The change record is the same as [`World::write_cells`]
+    /// of the brush's cells would give.
     pub fn apply_edit(&mut self, op_id: u64, shape: EditShape, material: MaterialId) -> (EditStatus, ChangeSet) {
         if self.applied_ops.contains(&op_id) {
             return (EditStatus::Duplicate, ChangeSet { revision: self.revision, ..Default::default() });
         }
-        let cells: Vec<(IVec3, MaterialId)> = shape.cells().into_iter().map(|p| (p, material)).collect();
-        // Reject atomically if any cell is in an unloaded chunk.
-        let mut last = None;
-        if cells.iter().any(|&(p, _)| {
-            let c = split_cell(p).0;
-            if last == Some(c) {
-                return false;
+        // Reject atomically if the brush touches an unloaded chunk.
+        let (lo, hi) = shape.bounds();
+        let (c0, c1) = (split_cell(lo).0, split_cell(hi - IVec3::ONE).0);
+        for cz in c0.z..=c1.z {
+            for cy in c0.y..=c1.y {
+                for cx in c0.x..=c1.x {
+                    let c = IVec3::new(cx, cy, cz);
+                    if !self.chunks.contains_key(&c) && shape.touches(c * CHUNK, (c + IVec3::ONE) * CHUNK) {
+                        return (EditStatus::RejectedUnloaded, ChangeSet { revision: self.revision, ..Default::default() });
+                    }
+                }
             }
-            last = Some(c);
-            !self.chunks.contains_key(&c)
-        }) {
-            return (EditStatus::RejectedUnloaded, ChangeSet { revision: self.revision, ..Default::default() });
         }
         self.applied_ops.insert(op_id);
-        (EditStatus::Accepted, self.write_cells(&cells))
+        // What changes, in brush order, read a row at a time and a brick at
+        // a time along the row. Bricks the brush covers whole are written as
+        // one value afterwards; the cells of the others one by one.
+        let whole = if material == AIR { Brick::Empty } else { Brick::Uniform(material) };
+        let size = (hi - lo).max(IVec3::ZERO).as_i64vec3();
+        let mut changes: Vec<(IVec3, MaterialId, MaterialId)> = Vec::with_capacity((size.x * size.y * size.z).min(1 << 26) as usize);
+        let mut partial: Vec<(IVec3, MaterialId)> = Vec::new();
+        let mut full: crate::fasthash::FastSet<IVec3> = Default::default();
+        let mut track = WriteTrack::default();
+        {
+            let map = &self.chunks;
+            let (mut at, mut ch) = (IVec3::MAX, None);
+            shape.for_each_row(|y, z, x0, x1| {
+                let mut x = x0;
+                while x < x1 {
+                    // one brick's part of the row, inside one chunk
+                    let end = x1.min((x.div_euclid(BRICK) + 1) * BRICK);
+                    let p0 = IVec3::new(x, y, z);
+                    let (c, l0) = split_cell(p0);
+                    if c != at {
+                        at = c;
+                        ch = map.get(&c);
+                    }
+                    let Some(chunk): Option<&Chunk> = ch else {
+                        x = end;
+                        continue;
+                    };
+                    let brick = chunk.brick(brick_slot(l0));
+                    let n0 = changes.len();
+                    match brick {
+                        Brick::Empty | Brick::Uniform(_) => {
+                            let old = brick.get(0);
+                            if old != material {
+                                changes.extend((x..end).map(|x| (IVec3::new(x, y, z), old, material)));
+                            }
+                        }
+                        _ => {
+                            let base = cell_index_in_brick(l0);
+                            for (k, x) in (x..end).enumerate() {
+                                let old = brick.get(base + k);
+                                if old != material {
+                                    changes.push((IVec3::new(x, y, z), old, material));
+                                }
+                            }
+                        }
+                    }
+                    if changes.len() > n0 {
+                        let b = brick_of(p0);
+                        track.note_run(&changes[n0..]);
+                        if shape.covers(b * BRICK, (b + IVec3::ONE) * BRICK) {
+                            full.insert(b);
+                        } else {
+                            partial.extend(changes[n0..].iter().map(|&(p, _, m)| (p, m)));
+                        }
+                    }
+                    x = end;
+                }
+            });
+        }
+        for &b in &full {
+            let c = b.div_euclid(IVec3::splat(BRICKS_PER_AXIS));
+            let l = b.rem_euclid(IVec3::splat(BRICKS_PER_AXIS));
+            if let Some(ch) = self.chunks.get_mut(&c) {
+                *ch.brick_mut((l.x + l.y * BRICKS_PER_AXIS + l.z * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize) = whole.clone();
+            }
+        }
+        let mut i = 0;
+        while i < partial.len() {
+            let c = split_cell(partial[i].0).0;
+            let mut j = i + 1;
+            while j < partial.len() && split_cell(partial[j].0).0 == c {
+                j += 1;
+            }
+            if let Some(ch) = self.chunks.get_mut(&c) {
+                for &(p, m) in &partial[i..j] {
+                    ch.set(split_cell(p).1, m);
+                }
+            }
+            i = j;
+        }
+        let mut cs = ChangeSet { cells: changes, ..Default::default() };
+        self.finish_write(&mut cs, track);
+        (EditStatus::Accepted, cs)
     }
 
     /// Transactional multi-material write (cells in unloaded chunks are skipped).
     /// One revision for the whole batch; touched bricks are compacted and marked dirty.
     pub fn write_cells(&mut self, cells: &[(IVec3, MaterialId)]) -> ChangeSet {
         let mut cs = ChangeSet::default();
-        // appended with a last-value check, sorted and deduplicated at the end
-        // (the same order a BTreeSet gives, at a fraction of the cost)
-        let mut bricks: Vec<(i32, i32, i32)> = Vec::new();
-        let mut chunks: Vec<(i32, i32, i32)> = Vec::new();
-        let mut neighbors: Vec<(i32, i32, i32)> = Vec::new();
+        let mut track = WriteTrack::default();
         // consecutive cells in the same chunk share one table lookup
         let mut i = 0;
         while i < cells.len() {
@@ -493,34 +695,21 @@ impl World {
                     continue;
                 }
                 cs.cells.push((p, old, material));
-                let b = brick_of(p);
-                let bk = (b.x, b.y, b.z);
-                if bricks.last() != Some(&bk) {
-                    bricks.push(bk);
-                }
-                let ck = (c.x, c.y, c.z);
-                if chunks.last() != Some(&ck) {
-                    chunks.push(ck);
-                }
-                // A change on a chunk face invalidates the neighbour's derived data too.
-                for axis in 0..3 {
-                    if l[axis] == 0 {
-                        let mut n = c;
-                        n[axis] -= 1;
-                        neighbors.push((n.x, n.y, n.z));
-                    }
-                    if l[axis] == CHUNK - 1 {
-                        let mut n = c;
-                        n[axis] += 1;
-                        neighbors.push((n.x, n.y, n.z));
-                    }
-                }
+                track.note(p);
             }
             i = j;
         }
+        self.finish_write(&mut cs, track);
+        cs
+    }
+
+    /// One revision for the changed cells: revise the chunks, compact and
+    /// mark the bricks, fill in the record.
+    fn finish_write(&mut self, cs: &mut ChangeSet, track: WriteTrack) {
+        let WriteTrack { mut bricks, mut chunks, mut neighbors, .. } = track;
         if cs.cells.is_empty() {
             cs.revision = self.revision;
-            return cs;
+            return;
         }
         for v in [&mut bricks, &mut chunks, &mut neighbors] {
             v.sort_unstable();
@@ -545,7 +734,6 @@ impl World {
         cs.bricks = bricks.into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect();
         cs.chunks = chunks.iter().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
         cs.boundary_neighbors = neighbors.into_iter().filter(|n| chunks.binary_search(n).is_err()).map(|(x, y, z)| IVec3::new(x, y, z)).collect();
-        cs
     }
 
     /// Was this operation id already applied?
@@ -709,6 +897,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The brick-wise brush gives the same world and the same change record
+    /// as writing its cells one by one, over mixed, packed, uniform and empty
+    /// bricks, for boxes and spheres that cut and cover bricks and chunks.
+    #[test]
+    fn brick_brush_matches_cell_writes() {
+        use crate::material::ids::*;
+        let shapes = [
+            (EditShape::Box { min: IVec3::new(-20, 3, -9), max: IVec3::new(37, 40, 25) }, AIR),
+            (EditShape::Box { min: IVec3::new(-16, 8, -8), max: IVec3::new(32, 24, 16) }, STONE),
+            (EditShape::Sphere { center: IVec3::new(5, 20, 3), radius: 17.5 }, AIR),
+            (EditShape::Sphere { center: IVec3::new(-7, 33, 11), radius: 12.0 }, PLANKS),
+            (EditShape::Sphere { center: IVec3::new(0, 30, 0), radius: 0.5 }, AIR),
+            (EditShape::Cell(IVec3::new(-1, 31, -1)), GLOW),
+            (EditShape::Box { min: IVec3::new(-32, 0, -32), max: IVec3::new(64, 64, 64) }, AIR),
+        ];
+        let base = || {
+            let mut w = loaded_world(IVec3::new(-1, 0, -1), IVec3::new(1, 1, 1));
+            // ground with a few mixed bricks and a packed (compacted) region
+            w.write_cells(
+                &(-32..64)
+                    .flat_map(|x| (-32..64).map(move |z| (x, z)))
+                    .flat_map(|(x, z)| {
+                        let h = 10 + (x * 7 + z * 3i32).rem_euclid(9);
+                        (0..h).map(move |y| (IVec3::new(x, y, z), if (x + y + z) % 5 == 0 { DIRT } else { STONE }))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            w.write_cells(&(0..16).map(|k| (IVec3::new(k, 25 + k % 3, -k), LOG)).collect::<Vec<_>>());
+            w
+        };
+        let (mut a, mut b) = (base(), base());
+        for (k, &(shape, m)) in shapes.iter().enumerate() {
+            let (sa, ca) = a.apply_edit(10 + k as u64, shape, m);
+            assert_eq!(sa, EditStatus::Accepted);
+            let cells: Vec<(IVec3, MaterialId)> = shape.cells().into_iter().map(|p| (p, m)).collect();
+            let cb = b.write_cells(&cells);
+            assert_eq!(ca.cells, cb.cells, "shape {k}");
+            assert_eq!((ca.revision, ca.cells_changed), (cb.revision, cb.cells_changed), "shape {k}");
+            assert_eq!((&ca.bricks, &ca.chunks, &ca.boundary_neighbors), (&cb.bricks, &cb.chunks, &cb.boundary_neighbors), "shape {k}");
+            assert_eq!(a.content_hash(), b.content_hash(), "shape {k}");
+            for c in a.chunk_coords().copied().collect::<Vec<_>>() {
+                let (x, y) = (a.chunk(c).unwrap(), b.chunk(c).unwrap());
+                assert!(x.bricks().eq(y.bricks()), "shape {k}, chunk {c}: same storage form");
+                assert_eq!(x.revision, y.revision);
+            }
+            assert_eq!(a.drain_dirty_bricks(), b.drain_dirty_bricks());
+        }
+    }
+
+    /// A sphere whose bounds reach an unloaded chunk but whose cells do not
+    /// is accepted; one cell further and it is refused.
+    #[test]
+    fn sphere_bounds_into_unloaded_chunk() {
+        let mut w = loaded_world(IVec3::ZERO, IVec3::ZERO);
+        let (st, _) = w.apply_edit(1, EditShape::Sphere { center: IVec3::new(16, 16, 16), radius: 15.5 }, 1);
+        assert_eq!(st, EditStatus::Accepted);
+        let (st, _) = w.apply_edit(2, EditShape::Sphere { center: IVec3::new(16, 16, 16), radius: 16.0 }, 1);
+        assert_eq!(st, EditStatus::RejectedUnloaded);
     }
 
     /// P02-T03: add then remove a single cell returns storage to baseline.

@@ -100,8 +100,8 @@ fn main() {
             sim.rigid.stats.terrain_voxels
         );
         println!(
-            "        worst tick by phase: edit {} us, support {} us, water {} us, rigid {} us",
-            c.max_edit_us, c.max_support_us, c.max_water_us, c.max_rigid_us
+            "        worst tick by phase: edit {} us, support {} us, water {} us, rigid {} us | support searches: most pending {}, longest {} ticks",
+            c.max_edit_us, c.max_support_us, c.max_water_us, c.max_rigid_us, c.max_support_pending, c.max_support_wait_ticks
         );
         let w = &sim.water;
         println!(
@@ -150,6 +150,19 @@ fn checkpoint_check(params: &GenParams, cmds: &[TimedCommand], at: u64, ticks: u
         sim.step();
     }
     let same_end = back.digest() == expect;
+    // F9 in the running session: load the same file over the world as it is now
+    let t = Instant::now();
+    let (over, over_info) = voxel_core::save::read_checkpoint_with(&bytes, Some((&sim.world, params))).expect("checkpoint read");
+    let over_ms = t.elapsed().as_secs_f64() * 1e3;
+    let stages = |s: &[(&str, f64)]| s.iter().map(|(n, ms)| format!("{n} {ms:.0}")).collect::<Vec<_>>().join(", ");
+    println!(
+        "        load from scratch {load_ms:.0} ms ({}) | over the running world {over_ms:.0} ms ({}), {} chunks generated, {} to upload, same state {}",
+        stages(&info.stages),
+        stages(&over_info.stages),
+        over_info.generated,
+        over_info.fresh.len(),
+        over.world.content_hash() == voxel_core::save::read_checkpoint(&bytes).unwrap().0.world.content_hash()
+    );
     // terrain and water must match exactly; bodies within the P12-T02 tolerance
     // (Rapier's contact cache is rebuilt on load, so resting contacts can settle
     // a little differently)

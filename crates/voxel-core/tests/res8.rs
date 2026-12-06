@@ -71,3 +71,38 @@ fn walk_step_cost_at_1_25cm() {
     println!("walk at 1.25 cm: {us:.1} µs per step, feet at {}", p.pos);
     assert!(p.pos.x > 50.0, "walked");
 }
+
+/// A 2 m × 2 m × 10 cm deck on one pillar (204 800 cells): its support
+/// search is spread over ticks, each tick's support work stays bounded, and
+/// the whole deck falls as one body (printed: ticks and worst tick).
+#[test]
+fn big_deck_falls_at_1_25cm() {
+    voxel_core::set_res(R);
+    let mut w = World::new();
+    for z in 0..6 {
+        for y in 0..4 {
+            for x in 0..6 {
+                w.ensure_chunk(IVec3::new(x, y, z));
+            }
+        }
+    }
+    let mut sim = Sim::new(w);
+    let log = voxel_core::material::ids::LOG;
+    let planks = voxel_core::material::ids::PLANKS;
+    sim.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(92, 0, 92), max: IVec3::new(100, 100, 100) }, material: log });
+    sim.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: IVec3::new(16, 100, 16), max: IVec3::new(176, 108, 176) }, material: planks });
+    sim.step();
+    sim.counters = Default::default();
+    sim.submit(Command::Edit { op_id: 3, shape: EditShape::Box { min: IVec3::new(92, 50, 92), max: IVec3::new(100, 51, 100) }, material: AIR });
+    let mut ticks = 0;
+    while sim.counters.detached_clusters == 0 {
+        sim.step();
+        ticks += 1;
+        assert!(ticks < 2000, "never fell");
+    }
+    let c = &sim.counters;
+    println!("deck fell {ticks} ticks after the cut; worst support tick {} µs, worst tick {} µs", c.max_support_us, c.max_tick_us);
+    assert_eq!(c.detached_cells, 160 * 160 * 8 + 8 * 8 * 49);
+    assert_eq!(sim.bodies.len(), 1);
+    assert_eq!(sim.world.material(IVec3::new(50, 104, 50)), AIR);
+}

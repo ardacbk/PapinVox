@@ -83,6 +83,10 @@ pub struct Counters {
     pub max_support_us: u64,
     pub max_water_us: u64,
     pub max_rigid_us: u64,
+    /// Support searches still running at the end of a tick: most at once,
+    /// and the longest one in ticks.
+    pub max_support_pending: u64,
+    pub max_support_wait_ticks: u64,
 }
 
 /// Max cells explored per support search before treating a part as supported,
@@ -95,6 +99,16 @@ pub const SUPPORT_BUDGET: usize = 250_000;
 /// res³ would make the worst search far too slow.
 pub fn support_budget() -> usize {
     SUPPORT_BUDGET * crate::res() as usize
+}
+
+/// Support-search work units per tick, shared by all searches (a unit is
+/// one cell of the walk, about 0.3 µs). Searches that need more carry on in
+/// the next ticks; the part stays in the terrain until its search is done.
+/// Not scaled with the resolution: the point is a bounded tick.
+pub const SUPPORT_SLICE: u64 = 12_000;
+
+pub fn support_slice() -> u64 {
+    SUPPORT_SLICE
 }
 
 /// The simulation core: world + ordered command queue.
@@ -118,8 +132,44 @@ pub struct Sim {
     pub physics: bool,
     /// Also check support of newly placed cells (unsupported builds fall). Off = sandbox building.
     pub support_on_place: bool,
+    /// Support searches carried over to the next tick (P05), oldest first,
+    /// with the tick each one started.
+    pub(crate) support_jobs: Vec<(crate::support::SupportJob, u64)>,
+    /// Work units the support searches may still use this tick.
+    support_left: u64,
     /// Cells changed by each accepted edit (for undo).
-    history: std::collections::HashMap<u64, Vec<(IVec3, MaterialId, MaterialId)>>,
+    history: std::collections::HashMap<u64, UndoRuns>,
+}
+
+/// The cells an edit changed, for undo: runs of consecutive cells along x
+/// with the same old and new material (a brush is mostly such runs), 20
+/// bytes a run instead of 16 bytes a cell.
+#[derive(Clone, Debug, Default)]
+pub struct UndoRuns(Vec<(IVec3, u32, MaterialId, MaterialId)>);
+
+impl UndoRuns {
+    pub fn new(cells: &[(IVec3, MaterialId, MaterialId)]) -> Self {
+        let mut runs: Vec<(IVec3, u32, MaterialId, MaterialId)> = Vec::new();
+        for &(p, old, new) in cells {
+            if let Some(r) = runs.last_mut() {
+                if r.2 == old && r.3 == new && r.0 + IVec3::new(r.1 as i32, 0, 0) == p {
+                    r.1 += 1;
+                    continue;
+                }
+            }
+            runs.push((p, 1, old, new));
+        }
+        Self(runs)
+    }
+
+    /// (cell, old, new) in the order they were recorded.
+    pub fn cells(&self) -> impl Iterator<Item = (IVec3, MaterialId, MaterialId)> + '_ {
+        self.0.iter().flat_map(|&(p, n, old, new)| (0..n as i32).map(move |k| (p + IVec3::new(k, 0, 0), old, new)))
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.0.len() * std::mem::size_of::<(IVec3, u32, MaterialId, MaterialId)>()
+    }
 }
 
 impl Sim {
@@ -144,6 +194,8 @@ impl Sim {
             water_forces: vec![],
             physics: true,
             support_on_place: false,
+            support_jobs: vec![],
+            support_left: 0,
             history: Default::default(),
         }
     }
@@ -177,6 +229,7 @@ impl Sim {
             us
         };
         let mut t = std::time::Instant::now();
+        self.support_left = support_slice();
         for tc in due {
             match &tc.cmd {
                 Command::Edit { op_id, shape, material } => {
@@ -194,12 +247,12 @@ impl Sim {
                         EditStatus::Accepted => {
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
-                            self.history.insert(*op_id, cs.cells.clone());
+                            self.history.insert(*op_id, UndoRuns::new(&cs.cells));
                             edit_us += lap(&mut t);
                             let detach = self.spawn_detached(&cs);
                             support_us += lap(&mut t);
                             self.water.on_world_change(&self.world, &cs);
-                            if let Some(d) = &detach {
+                            for d in &detach {
                                 self.water.on_world_change(&self.world, d);
                             }
                             water_us += lap(&mut t);
@@ -216,9 +269,9 @@ impl Sim {
                 Command::Undo { op_id, target } => {
                     if !self.world.claim_op(*op_id) {
                         self.counters.commands_duplicate += 1;
-                    } else if let Some(cells) = self.history.remove(target) {
+                    } else if let Some(runs) = self.history.remove(target) {
                         let writes: Vec<(IVec3, MaterialId)> =
-                            cells.iter().filter(|(p, _, new)| self.world.material(*p) == *new).map(|(p, old, _)| (*p, *old)).collect();
+                            runs.cells().filter(|(p, _, new)| self.world.material(*p) == *new).map(|(p, old, _)| (p, old)).collect();
                         let cs = self.world.write_cells(&writes);
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
@@ -226,7 +279,7 @@ impl Sim {
                         let detach = self.spawn_detached(&cs);
                         support_us += lap(&mut t);
                         self.water.on_world_change(&self.world, &cs);
-                        if let Some(d) = &detach {
+                        for d in &detach {
                             self.water.on_world_change(&self.world, d);
                         }
                         water_us += lap(&mut t);
@@ -239,6 +292,23 @@ impl Sim {
             }
             self.log.push(TimedCommand { tick: self.tick, ..tc });
             lap(&mut t);
+        }
+        // searches carried over from earlier ticks (or this one) go on; they
+        // always get half a slice so a stream of edits cannot starve them
+        lap(&mut t);
+        if !self.support_jobs.is_empty() {
+            let units = self.support_left.max(support_slice() / 2);
+            let detach = self.run_support(0, units);
+            support_us += lap(&mut t);
+            for d in &detach {
+                self.water.on_world_change(&self.world, d);
+            }
+            changes.extend(detach);
+            let c = &mut self.counters;
+            c.max_support_pending = c.max_support_pending.max(self.support_jobs.len() as u64);
+            if let Some((_, start)) = self.support_jobs.first() {
+                c.max_support_wait_ticks = c.max_support_wait_ticks.max(self.tick + 1 - start);
+            }
         }
         // water (P08): flow at 30 Hz; edits are re-displayed in the same tick
         lap(&mut t);
@@ -271,44 +341,104 @@ impl Sim {
         changes
     }
 
-    /// Support check after cells became non-solid. Detached parts leave the world
-    /// in one transaction (one revision) and become rigid bodies in the same tick,
-    /// so no cell is ever owned twice (P07).
-    fn spawn_detached(&mut self, cs: &crate::world::ChangeSet) -> Option<crate::world::ChangeSet> {
+    /// Support check after an edit (P05): searches that depend on the
+    /// changed solid cells start over, a new search starts from the edit and
+    /// runs with what is left of this tick's slice. Detached parts leave the
+    /// world in one transaction (one revision) per search and become rigid
+    /// bodies in the same tick, so no cell is ever owned twice (P07).
+    fn spawn_detached(&mut self, cs: &crate::world::ChangeSet) -> Vec<crate::world::ChangeSet> {
         if !self.physics {
-            return None;
+            return vec![];
         }
+        self.invalidate_support(cs);
         let removed: Vec<IVec3> =
             cs.cells.iter().filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new)).map(|c| c.0).collect();
-        let mut parts = if removed.is_empty() {
-            vec![]
-        } else {
-            crate::support::detached_after_removal(&self.world, &removed, 0, support_budget(), &mut self.counters.support_budget_hits)
-        };
-        if self.support_on_place {
-            let placed: Vec<IVec3> = cs.cells.iter().filter(|(_, _, new)| crate::material::blocks_ray(*new)).map(|c| c.0).collect();
-            if !placed.is_empty() {
-                let taken: std::collections::HashSet<IVec3> = parts.iter().flatten().copied().collect();
-                for part in crate::support::detached_from_seeds(&self.world, &placed, 0, support_budget(), &mut self.counters.support_budget_hits) {
-                    if !part.iter().any(|c| taken.contains(c)) {
-                        parts.push(part);
-                    }
-                }
+        let placed: Vec<IVec3> =
+            if self.support_on_place { cs.cells.iter().filter(|(_, _, new)| crate::material::blocks_ray(*new)).map(|c| c.0).collect() } else { vec![] };
+        if removed.is_empty() && placed.is_empty() {
+            return vec![];
+        }
+        self.support_jobs.push((crate::support::SupportJob::new(&removed, placed, support_budget()), self.tick));
+        let units = self.support_left;
+        self.run_support(self.support_jobs.len() - 1, units)
+    }
+
+    /// Restart the pending searches that read a solid cell that changed (a
+    /// cell that became or stopped being solid, or a solid that changed
+    /// material: the walk records materials for the bodies).
+    fn invalidate_support(&mut self, cs: &crate::world::ChangeSet) {
+        if self.support_jobs.is_empty() {
+            return;
+        }
+        let solid: Vec<IVec3> = cs
+            .cells
+            .iter()
+            .filter(|(_, old, new)| old != new && (crate::material::blocks_ray(*old) || crate::material::blocks_ray(*new)))
+            .map(|c| c.0)
+            .collect();
+        if solid.is_empty() {
+            return;
+        }
+        let lo = solid.iter().fold(IVec3::MAX, |a, &c| a.min(c));
+        let hi = solid.iter().fold(IVec3::MIN, |a, &c| a.max(c));
+        for (job, _) in &mut self.support_jobs {
+            let (a, b) = job.read_box();
+            if a.cmpgt(hi).any() || b.cmplt(lo).any() {
+                continue;
+            }
+            if solid.iter().any(|&c| job.reads(c)) {
+                job.restart();
             }
         }
-        if parts.is_empty() {
-            return None;
+    }
+
+    /// Run the searches from index `from` on, oldest first, with `units` work
+    /// units in all; publish the finished ones.
+    fn run_support(&mut self, from: usize, units: u64) -> Vec<crate::world::ChangeSet> {
+        let mut out = vec![];
+        let mut left = units;
+        let mut i = from;
+        while i < self.support_jobs.len() && left > 0 {
+            let used = self.support_jobs[i].0.run(&self.world, 0, left);
+            left -= used;
+            self.support_left = self.support_left.saturating_sub(used);
+            if !self.support_jobs[i].0.done() {
+                i += 1;
+                continue;
+            }
+            let (mut job, _) = self.support_jobs.remove(i);
+            self.counters.support_budget_hits += job.budget_hits;
+            let parts = job.take_parts();
+            if parts.is_empty() {
+                continue;
+            }
+            let mut clear = vec![];
+            for part in parts {
+                self.counters.detached_clusters += 1;
+                self.counters.detached_cells += part.len() as u64;
+                // the walk recorded each cell's material (a change to it restarts the search)
+                self.bodies.push(crate::body::VoxelBody::from_world_cells(self.next_body, &part));
+                self.next_body += 1;
+                clear.extend(part.iter().map(|&(p, _)| (p, crate::world::AIR)));
+            }
+            let cs = self.world.write_cells(&clear);
+            self.invalidate_support(&cs);
+            out.push(cs);
         }
-        let mut clear = vec![];
-        for part in parts {
-            self.counters.detached_clusters += 1;
-            self.counters.detached_cells += part.len() as u64;
-            let cells: Vec<(IVec3, MaterialId)> = part.iter().map(|&p| (p, self.world.material(p))).collect();
-            self.bodies.push(crate::body::VoxelBody::from_world_cells(self.next_body, &cells));
-            self.next_body += 1;
-            clear.extend(part.iter().map(|&p| (p, crate::world::AIR)));
-        }
-        Some(self.world.write_cells(&clear))
+        out
+    }
+
+    /// Searches still running, oldest first (for checkpoints).
+    pub fn support_jobs(&self) -> impl Iterator<Item = &crate::support::SupportJob> {
+        self.support_jobs.iter().map(|(j, _)| j)
+    }
+
+    /// Put back a search from a checkpoint: re-run its recorded units on the
+    /// loaded world, which rebuilds exactly the state it was saved in.
+    pub fn restore_support_job(&mut self, removal: Vec<IVec3>, placed: Vec<IVec3>, units: u64) {
+        let mut job = crate::support::SupportJob::from_seeds(removal, placed, support_budget());
+        job.run(&self.world, 0, units);
+        self.support_jobs.push((job, self.tick));
     }
 
     /// A dig also removes body cells inside the brush; bodies that fall apart
@@ -620,6 +750,22 @@ mod tests {
         assert_eq!(loaded.bodies.len(), live.bodies.len());
     }
 
+    /// Undo runs give back the recorded cells in order, much smaller.
+    #[test]
+    fn undo_runs_round_trip() {
+        let mut w = World::new();
+        w.ensure_chunk(IVec3::ZERO);
+        w.ensure_chunk(IVec3::new(1, 0, 0));
+        w.apply_edit(1, EditShape::Box { min: IVec3::new(0, 0, 0), max: IVec3::new(64, 20, 32) }, 1);
+        let (_, cs) = w.apply_edit(2, EditShape::Sphere { center: IVec3::new(30, 15, 16), radius: 9.5 }, 0);
+        assert!(cs.cells.len() > 1000);
+        let runs = UndoRuns::new(&cs.cells);
+        assert!(runs.cells().eq(cs.cells.iter().copied()));
+        let cell_bytes = cs.cells.len() * std::mem::size_of::<(IVec3, MaterialId, MaterialId)>();
+        println!("undo: {} cells, {cell_bytes} bytes as cells, {} as runs", cs.cells.len(), runs.bytes());
+        assert!(runs.bytes() * 4 < cell_bytes);
+    }
+
     /// Undo restores exactly the previous content, is idempotent, and replays.
     #[test]
     fn undo_restores_and_replays() {
@@ -689,5 +835,137 @@ mod tests {
         }
         assert!(save_support_on_place(&save_header(1, true)));
         assert!(!save_support_on_place(&save_header(1, false)));
+    }
+
+    const TOP: i32 = 200;
+    const DECK: u64 = 88 * 88 * 4;
+    /// Cells of one 2 × 2 pillar between the cut and the deck.
+    const STUB: u64 = 2 * 2 * 19;
+
+    /// An 88 × 88 plank deck on 2 × 2 log pillars: its support search needs
+    /// about two ticks' worth of work (P05).
+    fn deck_scene(legs: &[(i32, i32)]) -> (GenParams, Sim) {
+        use crate::material::ids::*;
+        let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, bridge: false, ..Default::default() };
+        let mut sim = Sim::new(generate_world(&p));
+        let hill = (4..92).flat_map(|x| (4..92).map(move |z| (x, z))).map(|(x, z)| crate::gen::column(&p, x, z).0).max().unwrap();
+        assert!(hill < TOP - 25, "the deck clears the ground ({hill})");
+        for (k, &(x, z)) in legs.iter().enumerate() {
+            let (g, _) = crate::gen::column(&p, x, z);
+            sim.submit(Command::Edit {
+                op_id: 1 + k as u64,
+                shape: EditShape::Box { min: IVec3::new(x, g, z), max: IVec3::new(x + 2, TOP, z + 2) },
+                material: LOG,
+            });
+        }
+        sim.submit(Command::Edit { op_id: 100, shape: EditShape::Box { min: IVec3::new(4, TOP, 4), max: IVec3::new(92, TOP + 4, 92) }, material: PLANKS });
+        sim.step();
+        (p, sim)
+    }
+
+    fn cut(sim: &mut Sim, op_id: u64, (x, z): (i32, i32)) {
+        sim.submit(Command::Edit {
+            op_id,
+            shape: EditShape::Box { min: IVec3::new(x, TOP - 20, z), max: IVec3::new(x + 2, TOP - 19, z + 2) },
+            material: crate::world::AIR,
+        });
+    }
+
+    fn deck_cell(sim: &Sim) -> MaterialId {
+        sim.world.material(IVec3::new(60, TOP + 1, 70))
+    }
+
+    /// A part too big for one tick's search stays in the terrain until the
+    /// search is done, then falls whole.
+    #[test]
+    fn big_part_falls_over_several_ticks() {
+        use crate::material::ids::*;
+        let (_, mut sim) = deck_scene(&[(47, 47)]);
+        cut(&mut sim, 200, (47, 47));
+        sim.step();
+        assert_eq!(sim.counters.detached_clusters, 0, "more work than one tick");
+        assert_eq!(deck_cell(&sim), PLANKS, "stays in the terrain while pending");
+        let mut ticks = 1;
+        while sim.counters.detached_clusters == 0 {
+            sim.step();
+            ticks += 1;
+            assert!(ticks < 30, "never finished: {:?} jobs {} log {}", sim.counters, sim.support_jobs.len(), sim.log.len());
+        }
+        assert_eq!(sim.counters.detached_cells, DECK + STUB);
+        assert_eq!(sim.bodies.len(), 1);
+        assert_eq!(deck_cell(&sim), AIR);
+        assert!(sim.support_jobs.is_empty());
+        assert!(sim.counters.max_support_wait_ticks >= 1, "waited {}", sim.counters.max_support_wait_ticks);
+        println!("deck fell {ticks} ticks after the cut");
+    }
+
+    /// The same deck on a second pillar stays.
+    #[test]
+    fn anchored_part_of_same_size_stays() {
+        use crate::material::ids::*;
+        let (_, mut sim) = deck_scene(&[(47, 47), (10, 80)]);
+        cut(&mut sim, 200, (47, 47));
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert_eq!(sim.counters.detached_clusters, 0);
+        assert_eq!(deck_cell(&sim), PLANKS);
+        assert!(sim.support_jobs.is_empty());
+    }
+
+    /// A pillar built while the search runs holds the deck.
+    #[test]
+    fn support_added_mid_search() {
+        use crate::material::ids::*;
+        let (p, mut sim) = deck_scene(&[(47, 47)]);
+        cut(&mut sim, 200, (47, 47));
+        sim.step();
+        assert!(!sim.support_jobs.is_empty());
+        let (g, _) = crate::gen::column(&p, 80, 20);
+        sim.submit(Command::Edit { op_id: 201, shape: EditShape::Box { min: IVec3::new(80, g, 20), max: IVec3::new(82, TOP, 22) }, material: LOG });
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert_eq!(sim.counters.detached_clusters, 0);
+        assert_eq!(deck_cell(&sim), PLANKS);
+    }
+
+    /// Cutting the last pillar while the first search runs: the deck falls
+    /// once, as one body (no cell owned twice).
+    #[test]
+    fn last_leg_cut_mid_search() {
+        use crate::material::ids::*;
+        let (_, mut sim) = deck_scene(&[(47, 47), (10, 80)]);
+        cut(&mut sim, 200, (47, 47));
+        sim.step();
+        cut(&mut sim, 201, (10, 80));
+        for _ in 0..40 {
+            sim.step();
+        }
+        assert_eq!(sim.counters.detached_clusters, 1);
+        assert_eq!(sim.counters.detached_cells, DECK + 2 * STUB);
+        assert_eq!(sim.bodies.len(), 1);
+        assert_eq!(deck_cell(&sim), AIR);
+    }
+
+    /// A checkpoint taken mid-search loads into the same future: the part
+    /// falls on the same tick with the same world.
+    #[test]
+    fn checkpoint_mid_search() {
+        let (p, mut sim) = deck_scene(&[(47, 47)]);
+        cut(&mut sim, 200, (47, 47));
+        sim.step();
+        assert!(!sim.support_jobs.is_empty());
+        let bytes = crate::save::write_checkpoint(&sim, &p);
+        let (mut back, _) = crate::save::read_checkpoint(&bytes).unwrap();
+        assert_eq!(back.support_jobs.len(), sim.support_jobs.len());
+        for _ in 0..10 {
+            sim.step();
+            back.step();
+            assert_eq!(back.counters.detached_clusters, sim.counters.detached_clusters, "tick {}", sim.tick);
+            assert_eq!(back.world.revision, sim.world.revision);
+            assert_eq!(back.world.content_hash(), sim.world.content_hash());
+        }
+        assert_eq!(sim.counters.detached_clusters, 1);
     }
 }

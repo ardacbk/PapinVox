@@ -319,6 +319,71 @@ pub fn generate_world(p: &GenParams) -> World {
     w
 }
 
+/// Base terrain for some chunks, exactly as [`generate_world`] makes them
+/// (checkpoint load: only the chunks it cannot take elsewhere). The chunk
+/// columns under the bridge are generated together in a small world and the
+/// bridge built there (its posts read the terrain around them). None for the
+/// acceptance scene.
+pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Chunk)>> {
+    if p.scene == Scene::Acceptance {
+        return None;
+    }
+    let trees = if p.trees { tree_list(p) } else { vec![] };
+    let column = |cx: i32, cz: i32| -> Vec<Chunk> {
+        let h = column_heights(p, cx, cz);
+        let mut chunks: Vec<Chunk> = (0..p.chunks.y).map(|cy| chunk_from_heights(p, IVec3::new(cx, cy, cz), &h)).collect();
+        draw_trees(p, &trees, cx, cz, &mut chunks);
+        for ch in &mut chunks {
+            ch.compact();
+        }
+        chunks
+    };
+    let mut cols: Vec<(i32, i32)> = coords.iter().map(|c| (c.x, c.z)).collect();
+    cols.sort_unstable_by_key(|&(x, z)| (z, x));
+    cols.dedup();
+    let mut out = vec![];
+    let mut want: std::collections::HashSet<IVec3> = coords.iter().copied().collect();
+    if p.bridge {
+        let r = p.res;
+        let x0 = (p.chunks.x * CHUNK) / 2 - 6 * r;
+        let x1 = x0 + 12 * r;
+        let zc = stream_center_z(p, (x0 + x1) as f32 * 0.5).round() as i32;
+        let half_span = 62 * r;
+        let (lo, hi) = (IVec3::new(x0 - 1, 0, zc - half_span - 1), IVec3::new(x1, 0, zc + half_span + 1));
+        let (c0, c1) = (lo.div_euclid(IVec3::splat(CHUNK)).max(IVec3::ZERO), hi.div_euclid(IVec3::splat(CHUNK)).min(p.chunks - IVec3::ONE));
+        let under = |&(x, z): &(i32, i32)| x >= c0.x && x <= c1.x && z >= c0.z && z <= c1.z;
+        if cols.iter().any(under) {
+            let mut w = World::new();
+            w.mark_all_dirty();
+            for cz in c0.z..=c1.z {
+                for cx in c0.x..=c1.x {
+                    for (cy, ch) in column(cx, cz).into_iter().enumerate() {
+                        w.insert_chunk(IVec3::new(cx, cy as i32, cz), ch);
+                    }
+                }
+            }
+            place_bridge(p, &mut w);
+            w.compact_all();
+            for c in coords.iter().filter(|c| under(&(c.x, c.z))) {
+                out.push((*c, w.chunks.remove(c)?));
+                want.remove(c);
+            }
+            cols.retain(|c| !under(c));
+        }
+    }
+    for (cx, cz) in cols {
+        for (cy, mut ch) in column(cx, cz).into_iter().enumerate() {
+            let c = IVec3::new(cx, cy as i32, cz);
+            if want.contains(&c) {
+                // as generate_world: compacted per column, then once more by compact_all
+                ch.compact();
+                out.push((c, ch));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The P12 acceptance scene (see [`AcceptanceLayout`]).
 fn acceptance_world(p: &GenParams) -> World {
     let l = AcceptanceLayout::at_res(p.res);

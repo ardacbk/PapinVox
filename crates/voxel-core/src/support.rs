@@ -30,6 +30,11 @@ pub struct ColumnMemo {
 /// (or into unloaded space)? A vertical run of solid cells is face-connected,
 /// so this proves `p` anchored. Uniform solid bricks are skipped whole.
 fn column_anchored(world: &World, p: IVec3, anchor_y: i32, memo: &mut ColumnMemo) -> bool {
+    column_anchored_low(world, p, anchor_y, memo, &mut 0)
+}
+
+/// [`column_anchored`] that also lowers `low` to the lowest y it read.
+fn column_anchored_low(world: &World, p: IVec3, anchor_y: i32, memo: &mut ColumnMemo, low: &mut i32) -> bool {
     let in_solid = |memo: &ColumnMemo, y: i32| memo.solid.get(&(p.x, p.z)).copied().filter(|&(lo, hi)| y >= lo && y <= hi);
     if in_solid(memo, p.y).is_some() {
         return true;
@@ -60,10 +65,12 @@ fn column_anchored(world: &World, p: IVec3, anchor_y: i32, memo: &mut ColumnMemo
         false
     };
     loop {
+        *low = (*low).min(y);
         if y <= anchor_y {
             return ok(memo, y);
         }
         if let Some((lo, _)) = in_solid(memo, y) {
+            *low = (*low).min(lo);
             return ok(memo, lo);
         }
         let q = IVec3::new(p.x, y, p.z);
@@ -259,6 +266,214 @@ pub fn detached_from_seeds(world: &World, seeds: &[IVec3], anchor_y: i32, budget
         }
     }
     out
+}
+
+/// One component walk in progress: the stack, the cells seen and, in the
+/// order seen, each cell with its material.
+struct Walk {
+    stack: Vec<IVec3>,
+    seen: HashSet<IVec3>,
+    cells: Vec<(IVec3, MaterialId)>,
+}
+
+/// (y, z, x) order as one integer key.
+fn yzx_key(p: IVec3) -> u64 {
+    const O: i64 = 1 << 20;
+    (((p.y as i64 + O) as u64) << 42) | (((p.z as i64 + O) as u64) << 21) | ((p.x as i64 + O) as u64)
+}
+
+/// A support search that stops after any number of work units and resumes
+/// on a later tick (P05): one pop of the walk, or one seed, is one unit. It
+/// walks the cells next to removed cells first, then (with support on
+/// placement) the placed cells, exactly like [`detached_after_removal`] and
+/// [`detached_from_seeds`]; the parts it proves detached are published
+/// together when it is done. It keeps a box of every cell it read, so a solid
+/// change elsewhere does not make it start over.
+pub struct SupportJob {
+    /// Seeds next to removed cells, and placed cells (support on placement).
+    pub removal: Vec<IVec3>,
+    pub placed: Vec<IVec3>,
+    /// Work units since the job (re)started: re-running this many units on
+    /// the same world rebuilds the job's state (checkpoints).
+    pub units: u64,
+    budget: usize,
+    phase: usize,
+    next: usize,
+    walk: Option<Walk>,
+    claimed: HashSet<IVec3>,
+    anchored: HashSet<IVec3>,
+    memo: ColumnMemo,
+    found: [Vec<Vec<(IVec3, MaterialId)>>; 2],
+    lo: IVec3,
+    hi: IVec3,
+    pub budget_hits: u64,
+}
+
+impl SupportJob {
+    /// A job for the cells that became non-solid (`removed`) and, if given,
+    /// the cells that became solid.
+    pub fn new(removed: &[IVec3], placed: Vec<IVec3>, budget: usize) -> Self {
+        let gone = CellBits::new(removed);
+        let mut seeds = vec![];
+        for &r in removed {
+            for d in NEIGH {
+                let s = r + d;
+                if !gone.contains(&s) {
+                    seeds.push(s);
+                }
+            }
+        }
+        Self::from_seeds(seeds, placed, budget)
+    }
+
+    /// A job from seed lists as saved in a checkpoint.
+    pub fn from_seeds(removal: Vec<IVec3>, placed: Vec<IVec3>, budget: usize) -> Self {
+        Self {
+            removal,
+            placed,
+            units: 0,
+            budget,
+            phase: 0,
+            next: 0,
+            walk: None,
+            claimed: HashSet::default(),
+            anchored: HashSet::default(),
+            memo: ColumnMemo::default(),
+            found: [vec![], vec![]],
+            lo: IVec3::MAX,
+            hi: IVec3::MIN,
+            budget_hits: 0,
+        }
+    }
+
+    /// Forget all progress (a solid cell it depends on changed).
+    pub fn restart(&mut self) {
+        let (removal, placed) = (std::mem::take(&mut self.removal), std::mem::take(&mut self.placed));
+        *self = Self::from_seeds(removal, placed, self.budget);
+    }
+
+    pub fn done(&self) -> bool {
+        self.phase >= 2
+    }
+
+    /// Could a change at `c` alter this job's outcome?
+    pub fn reads(&self, c: IVec3) -> bool {
+        c.cmpge(self.lo - IVec3::ONE).all() && c.cmple(self.hi + IVec3::ONE).all()
+    }
+
+    /// Box of the cells read so far (min, max); empty before any read.
+    pub fn read_box(&self) -> (IVec3, IVec3) {
+        (self.lo - IVec3::ONE, self.hi + IVec3::ONE)
+    }
+
+    fn touch(&mut self, p: IVec3) {
+        self.lo = self.lo.min(p);
+        self.hi = self.hi.max(p);
+    }
+
+    /// The parts found, each cell with its material (sorted by y, z, x):
+    /// removal parts, then placement parts that do not overlap them.
+    pub fn take_parts(&mut self) -> Vec<Vec<(IVec3, MaterialId)>> {
+        let mut parts = std::mem::take(&mut self.found[0]);
+        let placed = std::mem::take(&mut self.found[1]);
+        if !placed.is_empty() {
+            let taken: HashSet<IVec3> = parts.iter().flatten().map(|c| c.0).collect();
+            parts.extend(placed.into_iter().filter(|part| !part.iter().any(|c| taken.contains(&c.0))));
+        }
+        parts
+    }
+
+    /// Do up to `units` units of work; returns the units used. A seed that
+    /// is skipped (not solid, or already decided) costs nothing: the edge of
+    /// a big brush has many of them and they are cheap.
+    pub fn run(&mut self, world: &World, anchor_y: i32, units: u64) -> u64 {
+        let mut used = 0;
+        while used < units && !self.done() {
+            used += if self.walk.is_none() { self.next_seed(world, anchor_y) } else { self.walk_step(world, anchor_y) };
+        }
+        self.units += used;
+        used
+    }
+
+    /// Start the walk from the next seed (or finish the phase); returns the
+    /// units it cost.
+    fn next_seed(&mut self, world: &World, anchor_y: i32) -> u64 {
+        let seeds = if self.phase == 0 { &self.removal } else { &self.placed };
+        let Some(&s) = seeds.get(self.next) else {
+            // the placement pass starts from fresh caches, like detached_from_seeds
+            self.phase += 1;
+            self.next = 0;
+            self.claimed = HashSet::default();
+            self.anchored = HashSet::default();
+            self.memo = ColumnMemo::default();
+            return 0;
+        };
+        self.next += 1;
+        self.touch(s);
+        let m = world.material(s);
+        if self.claimed.contains(&s) || self.anchored.contains(&s) || !is_bonding(m) {
+            return 0;
+        }
+        let mut low = s.y;
+        let up = s.y <= anchor_y || column_anchored_low(world, s, anchor_y, &mut self.memo, &mut low);
+        self.touch(IVec3::new(s.x, low, s.z));
+        if up {
+            self.anchored.insert(s);
+            return 1;
+        }
+        let mut seen = HashSet::default();
+        seen.insert(s);
+        self.walk = Some(Walk { stack: vec![s], seen, cells: vec![(s, m)] });
+        1
+    }
+
+    /// One pop of the walk, as in [`component_cached`] (one unit).
+    fn walk_step(&mut self, world: &World, anchor_y: i32) -> u64 {
+        self.walk_pop(world, anchor_y);
+        1
+    }
+
+    fn walk_pop(&mut self, world: &World, anchor_y: i32) {
+        let Walk { mut stack, mut seen, mut cells } = self.walk.take().unwrap();
+        let Some(p) = stack.pop() else {
+            cells.sort_unstable_by_key(|c| yzx_key(c.0));
+            self.claimed.extend(seen);
+            self.found[self.phase].push(cells);
+            return;
+        };
+        self.touch(p);
+        let mut low = p.y;
+        let up = p.y <= anchor_y || column_anchored_low(world, p, anchor_y, &mut self.memo, &mut low);
+        self.touch(IVec3::new(p.x, low, p.z));
+        if up {
+            self.anchored.extend(seen);
+            return;
+        }
+        if seen.len() > self.budget {
+            self.anchored.extend(seen);
+            self.budget_hits += 1;
+            return;
+        }
+        for d in NEIGH.iter().rev() {
+            let q = p + *d;
+            if seen.contains(&q) {
+                continue;
+            }
+            let v = world.get(q);
+            if v == crate::world::Voxel::Unloaded || self.anchored.contains(&q) {
+                self.anchored.extend(seen);
+                return;
+            }
+            if let crate::world::Voxel::Solid(m) = v {
+                if is_bonding(m) {
+                    seen.insert(q);
+                    stack.push(q);
+                    cells.push((q, m));
+                }
+            }
+        }
+        self.walk = Some(Walk { stack, seen, cells });
+    }
 }
 
 #[cfg(test)]
