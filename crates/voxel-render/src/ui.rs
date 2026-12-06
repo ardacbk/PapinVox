@@ -2,7 +2,7 @@
 //! the game each frame and drawn over the finished image by
 //! [`crate::Renderer::draw_ui`].
 //!
-//! Text uses an 8 × 8 pixel font (ASCII and Latin-1), scaled by whole pixels so
+//! Text uses an 8 × 8 pixel font (ASCII, Latin-1 and the Turkish letters), scaled by whole pixels so
 //! it stays crisp. Positions and sizes are in output pixels, the origin at the
 //! top left. Colours are sRGB with straight alpha.
 //!
@@ -20,9 +20,20 @@ use bytemuck::{Pod, Zeroable};
 
 /// Glyph side in font pixels.
 const GLYPH: u32 = 8;
-/// Atlas layout: 16 glyphs per row; 128 ASCII + 96 Latin-1 glyphs.
+/// Atlas layout: 16 glyphs per row; 128 ASCII + 96 Latin-1 glyphs, then
+/// [`EXTRA`].
 const ATLAS_COLS: u32 = 16;
-const ATLAS_GLYPHS: u32 = 224;
+const ATLAS_GLYPHS: u32 = 224 + EXTRA.len() as u32;
+/// Letters beyond Latin-1, drawn in the same style (rows top to bottom, bit 0
+/// is the leftmost pixel): the Turkish ones.
+const EXTRA: [(char, [u8; 8]); 6] = [
+    ('ğ', [0x12, 0x0C, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x1F]),
+    ('Ğ', [0x24, 0x18, 0x3C, 0x06, 0x73, 0x66, 0x7C, 0x00]),
+    ('ş', [0x00, 0x00, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x0C]),
+    ('Ş', [0x1E, 0x33, 0x0E, 0x38, 0x33, 0x1E, 0x0C, 0x06]),
+    ('ı', [0x00, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00]),
+    ('İ', [0x0C, 0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00]),
+];
 /// Instance marker for a solid rectangle.
 const SOLID: u32 = u32::MAX;
 
@@ -72,7 +83,7 @@ fn glyph_index(c: char) -> u32 {
     match c as u32 {
         n @ 0x20..=0x7E => n,
         n @ 0xA0..=0xFF => 128 + n - 0xA0,
-        _ => '?' as u32,
+        _ => EXTRA.iter().position(|e| e.0 == c).map_or('?' as u32, |i| 224 + i as u32),
     }
 }
 
@@ -239,8 +250,10 @@ impl UiPass {
         let rows = |g: u32| -> [u8; 8] {
             if g < 128 {
                 font8x8::legacy::BASIC_LEGACY[g as usize]
-            } else {
+            } else if g < 224 {
                 font8x8::legacy::LATIN_LEGACY[(g - 128) as usize]
+            } else {
+                EXTRA[(g - 224) as usize].1
             }
         };
         for g in 0..ATLAS_GLYPHS {
@@ -396,7 +409,9 @@ mod tests {
         // two glyphs, each with a shadow; the space draws nothing
         assert_eq!(ui.quads.len(), 4);
         assert_eq!(glyph_index('ö'), 128 + 0xF6 - 0xA0);
-        assert_eq!(glyph_index('ş'), '?' as u32);
+        assert_eq!(glyph_index('ş'), 224 + 2);
+        assert_eq!(glyph_index('İ'), 224 + 5);
+        assert_eq!(glyph_index('ж'), '?' as u32);
         // the font tables have the glyphs the atlas expects
         assert!(font8x8::legacy::BASIC_LEGACY['A' as usize].iter().any(|&r| r != 0));
         assert!(font8x8::legacy::LATIN_LEGACY[0xF6 - 0xA0].iter().any(|&r| r != 0));

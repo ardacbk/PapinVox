@@ -14,8 +14,9 @@
 //! ```text
 //! magic "PAPINVOX-CKPT" + format version u32
 //! header: generator and material-catalog versions, voxel size, GenParams
-//!         (incl. scene kind),
-//!         tick, world revision, next body id, run options
+//!         (incl. scene kind), tick, registered material keys, the game's
+//!         own data (bytes the engine does not read),
+//!         world revision, next body id, run options
 //! applied op ids, pending commands, command log (replay text)
 //! changed chunks: coord, revision, 64 bricks (empty / uniform / packed words)
 //! water: totals, run-length coded volumes per water chunk, active and
@@ -38,7 +39,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 8; // v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 9; // v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -309,6 +310,9 @@ pub struct CheckpointInfo {
     pub fresh: Vec<IVec3>,
     /// Chunks generated (the rest came from the base world or the file).
     pub generated: usize,
+    /// The game's own data given to [`write_checkpoint_with`] (empty in
+    /// files before v9).
+    pub game_data: Vec<u8>,
     /// Time per stage in ms: check, terrain, changed chunks, water + bodies.
     pub stages: Vec<(&'static str, f64)>,
 }
@@ -320,6 +324,12 @@ pub fn same_scene(a: &GenParams, b: &GenParams) -> bool {
 
 /// Serialise the simulation at its current (finished) tick.
 pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
+    write_checkpoint_with(sim, p, &[])
+}
+
+/// [`write_checkpoint`] with the game's own data (score, inventory, ...),
+/// stored as given and handed back in [`CheckpointInfo::game_data`].
+pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<u8> {
     let mut o = Out::default();
     o.0.extend_from_slice(MAGIC);
     o.u32(FORMAT_VERSION);
@@ -340,6 +350,8 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
         o.u16(*id);
         o.str(key);
     }
+    o.len(game_data.len());
+    o.0.extend_from_slice(game_data);
     o.u64(sim.world.revision);
     o.u64(sim.next_body);
     o.u8(sim.physics as u8);
@@ -456,7 +468,7 @@ pub fn is_checkpoint(bytes: &[u8]) -> bool {
 /// Read only the header (no world generation): parameters and tick.
 pub fn read_header(bytes: &[u8]) -> R<(GenParams, u64)> {
     let (mut i, ver) = open_ver(bytes)?;
-    header(&mut i, ver)
+    header(&mut i, ver).map(|(p, tick, _)| (p, tick))
 }
 
 /// Oldest format version this build still reads (v3 has no pending support
@@ -482,7 +494,7 @@ fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
     Ok((i, ver))
 }
 
-fn header(i: &mut In, ver: u32) -> R<(GenParams, u64)> {
+fn header(i: &mut In, ver: u32) -> R<(GenParams, u64, Vec<u8>)> {
     let gen_v = i.u32()?;
     if gen_v != crate::gen::GENERATOR_VERSION {
         return Err(format!("unsupported save: generator v{gen_v}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
@@ -516,7 +528,13 @@ fn header(i: &mut In, ver: u32) -> R<(GenParams, u64)> {
             }
         }
     }
-    Ok((p, tick))
+    let game_data = if ver >= 9 {
+        let n = i.len(1)?;
+        i.take(n)?.to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok((p, tick, game_data))
 }
 
 /// Rebuild a simulation from a checkpoint: regenerate the base terrain, put
@@ -543,7 +561,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     };
     let mut t = t0;
     let (mut i, ver) = open_ver(bytes)?;
-    let (p, tick) = header(&mut i, ver)?;
+    let (p, tick, game_data) = header(&mut i, ver)?;
     let revision = i.u64()?;
     let next_body = i.u64()?;
     let physics = i.u8()? != 0;
@@ -767,7 +785,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         sim.restore_support_job(removal, placed, units, ready);
     }
     lap("kuyruk", &mut t);
-    let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages };
+    let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages, game_data };
     Ok((sim, info))
 }
 
@@ -918,10 +936,10 @@ mod tests {
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());
         let mut body = v4[..end - tail].to_vec();
         // and without the registered material keys after the tick (v8: a
-        // count, here none)
+        // count, here none) and the game's data (v9: a length, here none)
         let keys = MAGIC.len() + 4 + 4 + 4 + 4 + 4 + 12 + 4 + 3 + 8;
-        assert_eq!(body[keys..keys + 4], [0; 4], "no registered materials");
-        body.drain(keys..keys + 4);
+        assert_eq!(body[keys..keys + 8], [0; 8], "no registered materials, no game data");
+        body.drain(keys..keys + 8);
         body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&3u32.to_le_bytes());
         let h = fnv(&body);
         body.extend_from_slice(&h.to_le_bytes());

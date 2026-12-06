@@ -23,8 +23,9 @@ agree on the design.
 - **Entities.** Besides the player and voxel bodies there is no notion of
   game objects (NPCs, items, triggers). A small entity layer with
   deterministic update order would make game logic much easier.
-- **Save slots and game data.** `Engine::save` stores the simulation; a
-  game's own state (score, inventory) has no place in the file yet.
+- **Save slots.** `Engine::save` stores the simulation and the game's own
+  bytes (`Game::save_data`); there is one quick-save file and no list of
+  saves, no thumbnails and no autosave.
 - **Publishing.** `voxel-render` reads `assets/looks.txt` from outside its
   crate directory, which `cargo package` does not allow. Move the default
   recipes into the crate before publishing to crates.io, and decide on a
@@ -33,12 +34,11 @@ agree on the design.
 ## Features games will need
 
 - **Richer UI.** `Engine::ui` draws text, rectangles and panels with a
-  built-in 8×8 pixel font (Latin-1 only). Buttons, mouse input on panels,
-  other fonts and scripts are missing (or an egui integration).
+  built-in 8×8 pixel font (Latin-1 and Turkish). Buttons, mouse input on
+  panels, other fonts and scripts are missing (or an egui integration).
 - **More sound.** Sounds are synthesised from a fixed set of recipes. Sound
-  files, music, water that keeps flowing and bodies hitting the ground are
-  missing.
-- **Gamepad input**, and rebinding keys.
+  files, music and water that keeps flowing are missing.
+- **Rebinding keys and gamepad buttons**, and pad vibration.
 - **Networking.** The simulation is deterministic and every change is a
   command, which is the basis for lockstep multiplayer; nothing is built yet.
 - **Scripting or hot-reloadable game logic.**
@@ -54,6 +54,4 @@ agree on the design.
 
 ## Documentation
 
-- More examples: a small complete game, a custom generator, a headless server.
-- A guide to the appearance recipe language (`assets/looks.txt` is the only
-  reference today).
+- More examples: a custom generator, a headless server.

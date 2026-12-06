@@ -10,6 +10,14 @@ keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
+[features]
+# sound output through the default device (on Linux this needs the ALSA
+# headers); without it the game runs silent and nothing changes in the API
+default = ["audio", "gamepad"]
+audio = ["dep:cpal"]
+# gamepads through gilrs (on Linux this needs the udev headers)
+gamepad = ["dep:gilrs"]
+
 [dependencies]
 voxel-core = { path = "../voxel-core", version = "0.1.0" }
 voxel-render = { path = "../voxel-render", version = "0.1.0" }
@@ -17,4 +25,5 @@ glam.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
-cpal = "0.18.2"
+cpal = { version = "0.18.2", optional = true }
+gilrs = { version = "0.11.2", optional = true }

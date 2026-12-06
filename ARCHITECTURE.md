@@ -136,7 +136,10 @@ free the loop runs no ticks and the engine draws the pause screen. Sounds are
 events (`Engine::play`, and the built-in ones from edits, the player's
 movement and the water splashes `Effects` reports); after each frame the
 window layer places them around the camera and sends them to the audio thread
-(`audio.rs`, on `cpal`), which synthesises and mixes them.
+(`audio.rs`, on `cpal`), which synthesises and mixes them. Gamepads (`gamepad.rs`, on
+`gilrs`) are read once a frame and turned by `pad.rs` into the key and mouse
+events they stand for, plus the analog sticks in `Input`. Sound and gamepads
+are the `audio` and `gamepad` features, both on by default.
 
 ## Where to start reading
 

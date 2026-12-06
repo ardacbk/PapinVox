@@ -43,6 +43,15 @@ until then, anything may change between commits.
   direction (`voxel_app::audio`, on `cpal`). `Engine::play` for game sounds.
 - The demo shows its counters in an on-screen panel (F10) instead of the
   window title.
+- The game's own state in saves: `Game::save_data` / `load_data`
+  (checkpoint format v9).
+- Gamepads (`gilrs`, the `gamepad` feature): analog walking and looking,
+  triggers dig and build, buttons map to the built-in keys.
+- Sounds for loose pieces hitting the ground, by how hard and how heavy.
+- Sound and gamepads are Cargo features (`audio`, `gamepad`), on by default.
+- Turkish letters (ğ Ğ ş Ş ı İ) in the on-screen font.
+- `glow_hunt`: a small complete game as an example.
+- A guide to the appearance recipe language (`docs/APPEARANCE_RECIPES.md`).
 
 ### Changed
 

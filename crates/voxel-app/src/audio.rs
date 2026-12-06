@@ -4,8 +4,10 @@
 //! audio thread. The recipes are filtered noise and short sine sweeps, each
 //! voice with its own random pitch so repeated steps do not sound the same.
 
+#[cfg(feature = "audio")]
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+#[cfg(feature = "audio")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use glam::Vec3;
 use voxel_render::Camera;
@@ -23,6 +25,9 @@ pub enum Sound {
     Land { strength: f32 },
     /// Pushing off the ground.
     Jump,
+    /// A loose piece hitting the ground or another piece; `strength` 0..1,
+    /// `weight` 0 (a pebble) to 1 (a trunk) lowers the pitch.
+    Impact { strength: f32, weight: f32 },
     /// Something hitting water; `strength` 0..1.
     Splash { strength: f32 },
     /// A piece leaving the hand.
@@ -43,6 +48,7 @@ pub struct SoundEvent {
 }
 
 /// Voices mixed at once; the oldest ones give way to new ones.
+#[cfg(feature = "audio")]
 const MAX_VOICES: usize = 48;
 /// Distance at which a sound is half as loud, metres.
 const HALF_M: f32 = 6.0;
@@ -72,6 +78,7 @@ impl Voice {
             Sound::Step { .. } => 0.09,
             Sound::Land { .. } => 0.22,
             Sound::Jump => 0.07,
+            Sound::Impact { weight, .. } => 0.12 + 0.2 * weight.clamp(0.0, 1.0),
             Sound::Splash { strength } => 0.25 + 0.45 * strength.clamp(0.0, 1.0),
             Sound::Throw => 0.28,
             Sound::Pick => 0.08,
@@ -123,6 +130,16 @@ impl Voice {
                 self.lp += lp(700.0) * (noise - self.lp);
                 let s = 0.4 + 0.6 * strength.clamp(0.0, 1.0);
                 (self.phase.sin() * 1.1 + self.lp * 1.5) * (-t / 0.07).exp() * s
+            }
+            Sound::Impact { strength, weight } => {
+                let w = weight.clamp(0.0, 1.0);
+                let hz = (200.0 - 140.0 * w) * p * (1.0 - 0.4 * u);
+                self.phase += tau * hz / rate;
+                self.lp += lp((2500.0 - 1800.0 * w) * p) * (noise - self.lp);
+                let len_s = self.len as f32 / rate;
+                let body = self.phase.sin() * (-t / (0.35 * len_s)).exp();
+                let crack = self.lp * (-t / 0.015).exp() * 1.4;
+                (body + crack) * (0.4 + 0.6 * strength.clamp(0.0, 1.0))
             }
             Sound::Jump => {
                 self.lp += lp(900.0 * p) * (noise - self.lp);
@@ -213,12 +230,14 @@ pub fn place(ev: &SoundEvent, camera: &Camera, cells_per_metre: f32, master: f32
 }
 
 /// The output stream. Dropping it stops the sound.
+#[cfg(feature = "audio")]
 pub struct Audio {
     _stream: cpal::Stream,
     send: Sender<(Sound, [f32; 2])>,
     rate: f32,
 }
 
+#[cfg(feature = "audio")]
 impl Audio {
     /// Open the default output device; `None` (with a note on stderr) when
     /// there is none or it refuses, and the game runs silent.
@@ -299,6 +318,24 @@ impl Audio {
     }
 }
 
+/// Without the `audio` feature there is no output: [`Audio::open`] gives
+/// `None` and the game runs silent.
+#[cfg(not(feature = "audio"))]
+pub struct Audio;
+
+#[cfg(not(feature = "audio"))]
+impl Audio {
+    pub fn open() -> Option<Self> {
+        None
+    }
+    pub fn play(&self, events: impl IntoIterator<Item = SoundEvent>, camera: &Camera, cells_per_metre: f32, master: f32) {
+        let _ = (events.into_iter(), camera, cells_per_metre, master);
+    }
+    pub fn rate(&self) -> f32 {
+        48000.0
+    }
+}
+
 /// Render `sound` alone into mono samples at `rate` (for tests and tools).
 pub fn render(sound: Sound, rate: f32) -> Vec<f32> {
     let mut v = vec![Voice::new(sound, [1.0, 1.0], 7, rate)];
@@ -321,6 +358,8 @@ mod tests {
             Sound::Step { hardness: 1.0 },
             Sound::Land { strength: 1.0 },
             Sound::Jump,
+            Sound::Impact { strength: 1.0, weight: 0.0 },
+            Sound::Impact { strength: 0.3, weight: 1.0 },
             Sound::Splash { strength: 1.0 },
             Sound::Throw,
             Sound::Pick,

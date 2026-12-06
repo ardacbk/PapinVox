@@ -42,7 +42,10 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 pub mod audio;
 mod engine;
+#[cfg(feature = "gamepad")]
+mod gamepad;
 mod gfx;
+pub mod pad;
 
 pub use engine::{Controls, Engine, GpuInfo, Input, ViewRequests};
 pub use gfx::{Gfx, Offscreen};
@@ -53,8 +56,9 @@ pub use {glam, voxel_core, voxel_render};
 /// The names most games need.
 pub mod prelude {
     pub use crate::audio::Sound;
+    pub use crate::pad::PadButton;
     pub use crate::{run, run_engine, Config, Controls, Engine, Game, Input, KeyCode, MouseButton, Start};
-    pub use glam::{IVec3, Quat, Vec3};
+    pub use glam::{IVec3, Quat, Vec2, Vec3};
     pub use voxel_core;
     pub use voxel_core::gen::{generate_world, GenParams};
     pub use voxel_core::material::{ids, register, MaterialDef};
@@ -91,6 +95,17 @@ pub trait Game: 'static {
     /// A mouse button went down or up while the cursor is captured.
     fn mouse(&mut self, engine: &mut Engine, button: MouseButton, pressed: bool) {
         let _ = (engine, button, pressed);
+    }
+    /// The game's own state for saves (score, inventory, ...), in any form:
+    /// the engine stores the bytes with the world and hands them back to
+    /// [`Game::load_data`]. Nothing by default.
+    fn save_data(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    /// Restore what [`Game::save_data`] returned, after the world has been
+    /// loaded. A save without game data gives an empty slice.
+    fn load_data(&mut self, engine: &mut Engine, data: &[u8]) {
+        let _ = (engine, data);
     }
 }
 
@@ -204,6 +219,8 @@ pub fn run_engine<G: Game>(config: Config, mut engine: Engine, mut game: G) -> R
         title: String::new(),
         fps: Fps::default(),
         audio,
+        #[cfg(feature = "gamepad")]
+        pads: gamepad::Pads::open(),
     };
     event_loop.run_app(&mut runner).map_err(|e| format!("event loop: {e}"))?;
     if let Some(w) = &runner.win {
@@ -240,6 +257,8 @@ struct Runner<G: Game> {
     title: String,
     fps: Fps,
     audio: Option<audio::Audio>,
+    #[cfg(feature = "gamepad")]
+    pads: Option<gamepad::Pads>,
 }
 
 impl<G: Game> Runner<G> {
@@ -274,6 +293,10 @@ impl<G: Game> Runner<G> {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
+        #[cfg(feature = "gamepad")]
+        if let Some(p) = &mut self.pads {
+            p.poll(&mut self.engine, &mut self.game);
+        }
         let (n, alpha) = self.clock.advance(dt);
         // paused: the ticks that came due are dropped, not caught up later
         let n = if self.engine.paused() { 0 } else { n };

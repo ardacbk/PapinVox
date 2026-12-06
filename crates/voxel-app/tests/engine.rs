@@ -136,14 +136,14 @@ fn a_built_world_saves_and_loads_whole() {
     }
     let saved = e.sim.digest();
     let path = std::env::temp_dir().join(format!("papinvox-app-test-{}.vxs", std::process::id()));
-    let bytes = e.save_to(&path).expect("save");
+    let bytes = e.save_to(&(), &path).expect("save");
     // change the world, then go back to the save
     e.edit(EditShape::Sphere { center: IVec3::new(60, 5, 60), radius: 4.0 }, ids::AIR);
     for _ in 0..20 {
         e.step(&mut ());
     }
     assert_ne!(e.sim.digest(), saved);
-    e.load_from(&path).expect("load");
+    e.load_from(&mut (), &path).expect("load");
     let _ = std::fs::remove_file(&path);
     assert_eq!(e.sim.digest(), saved);
     assert_eq!(e.sim.world.material(IVec3::new(30, 4, 30)), ids::AIR);
@@ -153,7 +153,7 @@ fn a_built_world_saves_and_loads_whole() {
     // a save of another world is refused and the running one is kept
     let mut other = floor();
     other.origin.chunks = IVec3::new(4, 2, 3);
-    assert!(other.load(&e.save()).is_err());
+    assert!(other.load(&mut (), &e.save(&())).is_err());
 }
 
 #[test]
@@ -161,19 +161,19 @@ fn a_generated_world_saves_only_the_changes() {
     voxel_core::set_res(1);
     let p = GenParams { chunks: IVec3::new(3, 3, 3), trees: false, bridge: false, ..GenParams::at_res(1) };
     let mut e = Engine::generate(p.clone());
-    let untouched = e.save().len();
+    let untouched = e.save(&()).len();
     let y = e.surface_y(40, 40).expect("ground");
     e.edit(EditShape::Sphere { center: IVec3::new(40, y, 40), radius: 4.0 }, ids::AIR);
     e.step(&mut ());
-    let bytes = e.save();
+    let bytes = e.save(&());
     assert!(bytes.len() > untouched);
     let saved = e.sim.digest();
     // a fresh copy of the same world loads it
     let mut f = Engine::generate(p);
-    f.load(&bytes).expect("load");
+    f.load(&mut (), &bytes).expect("load");
     assert_eq!(f.sim.digest(), saved);
     // a built world of another kind does not
-    assert!(floor().load(&bytes).is_err());
+    assert!(floor().load(&mut (), &bytes).is_err());
 }
 
 #[test]
@@ -218,4 +218,109 @@ fn walking_and_digging_make_sounds() {
     e.edit(EditShape::Cell(IVec3::new(11, 4, 10)), AIR);
     e.play(Sound::Tone { hz: 660.0, seconds: 0.1 }, None, 1.0);
     assert_eq!(e.sounds.len(), 1);
+}
+
+/// A game with a score that goes into the save.
+#[derive(Default)]
+struct Scored {
+    score: u32,
+    loaded: Option<u32>,
+}
+
+impl Game for Scored {
+    fn save_data(&self) -> Vec<u8> {
+        self.score.to_le_bytes().to_vec()
+    }
+    fn load_data(&mut self, _: &mut Engine, data: &[u8]) {
+        self.score = data.try_into().map(u32::from_le_bytes).unwrap_or(0);
+        self.loaded = Some(self.score);
+    }
+}
+
+#[test]
+fn the_game_state_goes_into_the_save() {
+    let mut e = floor();
+    let mut g = Scored { score: 42, loaded: None };
+    let bytes = e.save(&g);
+    g.score = 7;
+    e.load(&mut g, &bytes).expect("load");
+    assert_eq!(g.loaded, Some(42));
+    // F5 / F9 too
+    let path = std::env::temp_dir().join(format!("papinvox-app-score-{}.vxs", std::process::id()));
+    e.controls.quick_save = Some(path.clone());
+    g.score = 9;
+    e.key(&mut g, KeyCode::F5, true);
+    g.score = 1;
+    e.key(&mut g, KeyCode::F9, true);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(g.score, 9, "{}", e.status);
+    // a save without game data gives an empty slice
+    e.load(&mut g, &e.save(&())).expect("load");
+    assert_eq!(g.loaded, Some(0));
+}
+
+#[test]
+fn a_falling_piece_thuds_once_it_lands() {
+    let mut e = floor();
+    // a 30 cm stone block 3 m above the floor
+    let cells: Vec<_> = (0..27).map(|i| (IVec3::new(40 + i % 3, 35 + i / 3 % 3, 40 + i / 9), ids::STONE)).collect();
+    e.spawn_body(&cells);
+    let mut first = None;
+    for t in 0..180 {
+        e.step(&mut ());
+        if first.is_none() && e.sounds.iter().any(|s| matches!(s.sound, Sound::Impact { .. })) {
+            first = Some(t);
+        }
+    }
+    // about 0.75 s of fall from 3 m
+    let t = first.expect("no impact sound");
+    assert!((35..=60).contains(&t), "first thud at tick {t}");
+    let thuds = e.sounds.iter().filter(|s| matches!(s.sound, Sound::Impact { .. })).count();
+    assert!(thuds <= 6, "{thuds} thuds");
+}
+
+#[test]
+fn a_gamepad_walks_looks_digs_and_pauses() {
+    use voxel_app::pad::PadButton;
+    let mut e = floor();
+    e.walk_at(40.0, 40.0);
+    // Start plays (captures), as a click would
+    assert!(e.paused());
+    e.pad_button(&mut (), PadButton::Start, true);
+    e.pad_button(&mut (), PadButton::Start, false);
+    assert!(!e.paused());
+    for _ in 0..30 {
+        e.step(&mut ());
+    }
+    e.camera.yaw = 0.0;
+    e.camera.pitch = 0.0;
+    // half a stick forward walks at about half speed
+    let x0 = e.player.as_ref().unwrap().pos.x;
+    for _ in 0..30 {
+        e.pad_axes(&mut (), Vec2::new(0.0, 0.575), Vec2::ZERO, 0.0, 0.0);
+        e.step(&mut ());
+    }
+    let walked = (e.player.as_ref().unwrap().pos.x - x0) / 10.0;
+    assert!(walked > 0.6 && walked < 1.3, "walked {walked} m in 0.5 s");
+    // the right stick turns the view
+    e.pad_axes(&mut (), Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, 0.0);
+    e.frame(&mut (), 0.1);
+    assert!(e.camera.yaw > 0.2, "yaw {}", e.camera.yaw);
+    // the right trigger digs once it is past half way, not before
+    e.pad_axes(&mut (), Vec2::ZERO, Vec2::ZERO, 0.0, 0.4);
+    assert!(!e.input.button(MouseButton::Left));
+    e.pad_axes(&mut (), Vec2::ZERO, Vec2::ZERO, 0.0, 0.6);
+    assert!(e.input.button(MouseButton::Left));
+    // and holds until it is let go well below
+    e.pad_axes(&mut (), Vec2::ZERO, Vec2::ZERO, 0.0, 0.4);
+    assert!(e.input.button(MouseButton::Left));
+    // A held, then the pad is unplugged: nothing stays pressed
+    e.pad_button(&mut (), PadButton::A, true);
+    assert!(e.input.down(KeyCode::Space));
+    e.pad_lost(&mut ());
+    assert!(!e.input.down(KeyCode::Space) && !e.input.button(MouseButton::Left));
+    assert_eq!(e.input.stick_move, Vec2::ZERO);
+    // Start pauses again
+    e.pad_button(&mut (), PadButton::Start, true);
+    assert!(e.paused());
 }

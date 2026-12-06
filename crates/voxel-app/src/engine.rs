@@ -33,6 +33,10 @@ const MAX_PUSHERS: usize = voxel_render::effects::MAX_PUSHERS;
 const MESSAGE_S: f32 = 4.0;
 /// Sounds kept for the window layer; older ones are dropped.
 const MAX_QUEUED_SOUNDS: usize = 64;
+/// A change of velocity, m/s within one tick, that counts as a hit.
+const IMPACT_DV: f32 = 1.2;
+/// Ticks between two hit sounds of one body.
+const IMPACT_GAP_TICKS: u64 = 8;
 /// Metres walked between two footsteps (running and crouching scale it).
 const STRIDE_M: f32 = 0.7;
 
@@ -48,6 +52,14 @@ pub struct Input {
     /// The cursor is hidden and held by the window (click into the window to
     /// capture it, Escape to let go). Set it to false to release it.
     pub captured: bool,
+    /// A gamepad is in use ([`Engine::pad_button`]).
+    pub pad: bool,
+    /// Gamepad sticks past the dead zone, -1..1 (y is forward / up): the
+    /// left one walks, the right one looks. Zero without a pad.
+    pub stick_move: Vec2,
+    pub stick_look: Vec2,
+    /// Whether each trigger (right, left) counts as pressed.
+    pub(crate) triggers: [bool; 2],
 }
 
 impl Input {
@@ -108,6 +120,8 @@ pub struct Controls {
     pub reach_m: f32,
     /// Radians per pixel of mouse movement.
     pub look_speed: f32,
+    /// Radians per second with the gamepad's look stick all the way over.
+    pub pad_look_speed: f32,
     /// Walking speed, metres per second (Shift runs 1.6 times faster,
     /// crouching is 0.45 times as fast).
     pub walk_speed: f32,
@@ -139,6 +153,7 @@ impl Default for Controls {
             cube_brush: false,
             reach_m: 16.0,
             look_speed: 0.0025,
+            pad_look_speed: 2.8,
             walk_speed: 4.0,
             fly_speed: 4.5,
             pause_menu: true,
@@ -237,6 +252,9 @@ pub struct Engine {
     message: (String, f32),
     /// Distance walked since the last footstep, cells.
     stride: f32,
+    /// Each body's velocity at the last tick and the tick of its last hit
+    /// sound.
+    body_motion: std::collections::HashMap<u64, (Vec3, u64)>,
 }
 
 impl Engine {
@@ -291,6 +309,7 @@ impl Engine {
             trail: Vec::new(),
             message: (String::new(), 0.0),
             stride: 0.0,
+            body_motion: Default::default(),
         };
         // above the middle of the world, looking along +X
         let (cx, cz) = (size.x / 2, size.z / 2);
@@ -466,17 +485,18 @@ impl Engine {
     }
 
     /// The whole state at the current tick as a checkpoint: terrain (for a
-    /// generated world only the changed chunks), water, bodies and pending
-    /// commands. [`Engine::load`] reads it back.
-    pub fn save(&self) -> Vec<u8> {
-        voxel_core::save::write_checkpoint(&self.sim, &self.origin)
+    /// generated world only the changed chunks), water, bodies, pending
+    /// commands and the game's own data ([`Game::save_data`]).
+    /// [`Engine::load`] reads it back.
+    pub fn save<G: Game>(&self, game: &G) -> Vec<u8> {
+        voxel_core::save::write_checkpoint_with(&self.sim, &self.origin, &game.save_data())
     }
 
     /// Load a checkpoint written by [`Engine::save`] for this world. A save
     /// of another world (other generator parameters or size) is refused and
     /// the running state is kept. Undo history and the carried piece are
-    /// dropped.
-    pub fn load(&mut self, bytes: &[u8]) -> Result<voxel_core::save::CheckpointInfo, String> {
+    /// dropped. The game gets its data back in [`Game::load_data`].
+    pub fn load<G: Game>(&mut self, game: &mut G, bytes: &[u8]) -> Result<voxel_core::save::CheckpointInfo, String> {
         let (p, _) = voxel_core::save::read_header(bytes)?;
         if !voxel_core::save::same_scene(&p, &self.origin) {
             return Err(format!("the save belongs to another world (seed {}, {} chunks, {:?})", p.seed, p.chunks, p.scene));
@@ -486,26 +506,27 @@ impl Engine {
         // differ go to the GPU; a stored one is rebuilt
         let fresh = (self.origin.scene != Scene::Stored).then(|| info.fresh.clone());
         self.replace_sim(sim, fresh);
+        game.load_data(self, &info.game_data);
         Ok(info)
     }
 
     /// [`Engine::save`] to a file, replaced atomically (a crash leaves the old
     /// file or the new one). Creates the folder. Returns the size in bytes.
-    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<usize, String> {
+    pub fn save_to<G: Game>(&self, game: &G, path: impl AsRef<Path>) -> Result<usize, String> {
         let path = path.as_ref();
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
-        let bytes = self.save();
+        let bytes = self.save(game);
         voxel_core::save::write_atomic(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         Ok(bytes.len())
     }
 
     /// [`Engine::load`] from a file.
-    pub fn load_from(&mut self, path: impl AsRef<Path>) -> Result<voxel_core::save::CheckpointInfo, String> {
+    pub fn load_from<G: Game>(&mut self, game: &mut G, path: impl AsRef<Path>) -> Result<voxel_core::save::CheckpointInfo, String> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        self.load(&bytes)
+        self.load(game, &bytes)
     }
 
     /// Replace the simulation (a loaded save). `fresh`: the chunks that differ
@@ -571,7 +592,39 @@ impl Engine {
         }
         self.carry();
         self.sim.step();
+        self.impact_sounds();
         self.sync_grid();
+    }
+
+    /// A body whose velocity changed sharply this tick hit something: a
+    /// thud, louder for a harder hit, deeper for a heavier piece. Not in
+    /// water (that splashes) and not the piece in hand.
+    fn impact_sounds(&mut self) {
+        let tick = self.sim.tick;
+        let held = self.held.map(|h| h.0);
+        let mut hits: Vec<(Vec3, f32, f32)> = vec![];
+        let mut seen = std::collections::HashMap::with_capacity(self.sim.bodies.len());
+        for b in &self.sim.bodies {
+            let (prev, last) = self.body_motion.get(&b.id).copied().unwrap_or((b.linvel, 0));
+            let dv = (b.linvel - prev).length();
+            let mut last_hit = last;
+            if dv > IMPACT_DV && tick >= last + IMPACT_GAP_TICKS && Some(b.id) != held {
+                let at = b.com_world();
+                if self.sim.world.material(at.floor().as_ivec3()) != voxel_core::material::ids::WATER {
+                    let strength = ((dv - IMPACT_DV) / 8.0).clamp(0.05, 1.0);
+                    let weight = (b.mass.mass_kg / 300.0).clamp(0.0, 1.0);
+                    hits.push((at, strength, weight));
+                    last_hit = tick;
+                }
+            }
+            seen.insert(b.id, (b.linvel, last_hit));
+        }
+        self.body_motion = seen;
+        // the loudest few, so a collapsing wall does not drown everything
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (at, strength, weight) in hits.into_iter().take(4) {
+            self.builtin_sound(Sound::Impact { strength, weight }, Some(at), 0.3 + 0.7 * strength);
+        }
     }
 
     /// Bring the GPU mirror up to date with the world and the bodies (done
@@ -596,6 +649,9 @@ impl Engine {
             let k = self.controls.look_speed;
             self.camera.yaw += self.input.look.x * k;
             self.camera.pitch = (self.camera.pitch - self.input.look.y * k).clamp(-1.55, 1.55);
+            let s = self.input.stick_look * self.controls.pad_look_speed * dt;
+            self.camera.yaw += s.x;
+            self.camera.pitch = (self.camera.pitch + s.y).clamp(-1.55, 1.55);
         }
         if self.input.wheel != 0.0 {
             let cpm = Self::cells_per_metre();
@@ -681,6 +737,13 @@ impl Engine {
         if c.quick_save.is_some() {
             add("F5 / F9", "quick save / load");
         }
+        if self.input.pad {
+            add("Pad: sticks", "walk / look (stick click: run)");
+            add("Pad: A B Y X", "jump, crouch, fly, pick up");
+            add("Pad: RT / LT", "dig / build");
+            add("Pad: LB RB, D-pad", "material, brush size");
+            add("Pad: Start", "pause / play");
+        }
         add("Esc", "pause");
         out
     }
@@ -712,7 +775,7 @@ impl Engine {
         let (tw, th) = ui.text_size_scaled(title, big);
         ui.text_scaled((w - tw) * 0.5, y, big, [1.0, 1.0, 1.0, 1.0], title);
         y += th + ui.line_height();
-        ui.text_centered(w * 0.5, y, [1.0, 0.9, 0.6, 1.0], "Click to play");
+        ui.text_centered(w * 0.5, y, [1.0, 0.9, 0.6, 1.0], if self.input.pad { "Click or press Start to play" } else { "Click to play" });
         y += 2.0 * ui.line_height();
         // two columns: the inputs right-aligned to the centre, the actions after it
         let gap = ui.line_height();
@@ -733,8 +796,26 @@ impl Engine {
         self.input.set_key(key, pressed);
         if pressed {
             self.builtin_key(key);
+            self.quick_save_key(game, key);
         }
         game.key(self, key, pressed);
+    }
+
+    /// F5 / F9: save to or load from [`Controls::quick_save`].
+    fn quick_save_key<G: Game>(&mut self, game: &mut G, key: KeyCode) {
+        let Some(path) = self.controls.quick_save.clone() else { return };
+        if key == KeyCode::F5 {
+            self.status = match self.save_to(game, &path) {
+                Ok(n) => format!("saved (tick {}, {:.1} MiB)", self.sim.tick, n as f64 / (1 << 20) as f64),
+                Err(e) => format!("save failed: {e}"),
+            };
+        }
+        if key == KeyCode::F9 {
+            self.status = match self.load_from(game, &path) {
+                Ok(_) => format!("loaded (tick {})", self.sim.tick),
+                Err(e) => format!("load failed: {e}"),
+            };
+        }
     }
 
     fn builtin_key(&mut self, key: KeyCode) {
@@ -758,20 +839,6 @@ impl Engine {
         }
         if self.controls.carrying && key == KeyCode::KeyE {
             self.grab();
-        }
-        if let Some(path) = self.controls.quick_save.clone() {
-            if key == KeyCode::F5 {
-                self.status = match self.save_to(&path) {
-                    Ok(n) => format!("saved (tick {}, {:.1} MiB)", self.sim.tick, n as f64 / (1 << 20) as f64),
-                    Err(e) => format!("save failed: {e}"),
-                };
-            }
-            if key == KeyCode::F9 {
-                self.status = match self.load_from(&path) {
-                    Ok(_) => format!("loaded (tick {})", self.sim.tick),
-                    Err(e) => format!("load failed: {e}"),
-                };
-            }
         }
         if !self.controls.editing {
             return;
@@ -990,6 +1057,10 @@ impl Engine {
         if k(KeyCode::KeyA) {
             v -= r;
         }
+        // the stick adds to the keys; alone it walks as far as it is pushed
+        let stick = self.input.stick_move;
+        let amount = if v != Vec3::ZERO { 1.0 } else { stick.length().min(1.0) };
+        v += flat * stick.y + r * stick.x;
         let jump = k(KeyCode::Space);
         let crouch = k(KeyCode::KeyC) || k(KeyCode::ControlLeft);
         let run = k(KeyCode::ShiftLeft);
@@ -1005,7 +1076,7 @@ impl Engine {
                 } else {
                     1.0
                 };
-            let wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * speed * cpm;
+            let wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * amount * speed * cpm;
             let (was_ground, was_swimming, fall, before) = (pl.on_ground, pl.swimming, -pl.vel.y, pl.pos);
             self.sim.player_step(pl, wish, jump, dt);
             // steps, jumps, landings and getting into water, heard at the feet
@@ -1057,15 +1128,18 @@ impl Engine {
             self.camera.pos = Vec3::new(eye.x, y.clamp(eye.y - lag, eye.y + lag), eye.z);
             return;
         }
+        let mut amount = amount;
         if jump {
             v += Vec3::Y;
+            amount = 1.0;
         }
         if crouch {
             v -= Vec3::Y;
+            amount = 1.0;
         }
         let speed = self.controls.fly_speed * if run { 3.5 } else { 1.0 } * cpm;
         let pad = Vec3::splat(20.0 * cpm);
-        self.camera.pos = (self.camera.pos + v.normalize_or_zero() * speed * dt).clamp(-pad, self.size.as_vec3() + pad);
+        self.camera.pos = (self.camera.pos + v.normalize_or_zero() * amount * speed * dt).clamp(-pad, self.size.as_vec3() + pad);
     }
 }
 

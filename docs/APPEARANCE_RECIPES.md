@@ -1,0 +1,170 @@
+# Appearance recipes
+
+A material's id says what it *is*: its density, whether it blocks light, whether grass grows through it. How it *looks* is a separate **recipe**, written in a small language and compiled into the ray-tracing shader. The recipes the engine ships with are in [`assets/looks.txt`](../assets/looks.txt). A game adds its own in `Config::extra_looks`, and the demo reads another file with `--looks my_looks.txt`.
+
+A recipe runs once at the centre of every visible cell. A cell therefore always has a single colour, but the patterns (noise, stripes, checkers) run on across cells, bricks and chunks as if the world were one block of material. Materials without a recipe keep the colour from the material catalog.
+
+## Contents
+
+- [A first recipe](#a-first-recipe)
+- [The file](#the-file)
+- [Inputs](#inputs)
+- [Numbers, sizes and colours](#numbers-sizes-and-colours)
+- [Operators and fields](#operators-and-fields)
+- [Functions](#functions)
+- [Outputs](#outputs)
+- [Gradients](#gradients)
+- [Worked examples](#worked-examples)
+- [Errors and reloading](#errors-and-reloading)
+- [Cost](#cost)
+
+## A first recipe
+
+```text
+look grass {
+    albedo = base * (0.8 + 0.4 * noise(cell, 20cm))
+}
+```
+
+This recipe takes the catalog colour of `grass` (`base`) and makes it lighter and darker in soft blobs about 20 cm across.
+
+## The file
+
+A file holds two kinds of block, in any order: `gradient` lines and `look` blocks. `#` or `//` starts a comment that runs to the end of the line, except where `#` begins a colour such as `#a0c060`.
+
+```text
+gradient moss = 0 #2b5a2e, 0.6 #3f8a45, 1 #79b95a
+
+look leaves_pink, leaves_copper {        # one recipe for two materials
+    let n = noise(cell, 10cm)
+    albedo = base * (0.8 + 0.4 * n)
+}
+```
+
+- `look key, key, ... { ... }` names one or more materials by their **key** in the catalog (`stone`, `grass`, `planks`, and so on), including materials a game registered with `material::register`. A material can have only one recipe.
+- Inside a block, every line is a statement:
+  - `let name = expression` defines a local value. Assigning a `let` name again (with or without `let`) gives it a new value of the same type.
+  - `albedo = expression` sets the colour.
+  - `emission = expression` sets the light the cell gives off.
+
+  Statements end at the end of the line or at `;`.
+
+## Inputs
+
+| Name | Type | What it is |
+| --- | --- | --- |
+| `cell` | vec3 | Centre of the cell, in world cells. On a piece that broke off and moves, the position is fixed to the material, so the pattern travels and turns with it. |
+| `normal` | vec3 | The face's normal: one of ±x, ±y, ±z. |
+| `base` | vec3 | The material's catalog colour (linear). |
+| `time` | number | Seconds since start. A recipe that reads it is animated: its cells are treated as changing every frame. |
+| `res` | number | Cells per 10 cm (1 at 10 cm voxels, 4 at 2.5 cm). |
+| `pi` | number | 3.14159… |
+
+## Numbers, sizes and colours
+
+- **Numbers** are plain: `0.5`, `3`, `.25`.
+- **Sizes** take a unit: `m`, `cm` or `mm`. The value becomes a number of cells at the current voxel size, so `noise(cell, 20cm)` makes blobs 20 cm across at any resolution. A number without a unit stays as it is.
+- **Colours** are written `#rrggbb` (sRGB, like on the web) and become linear values. Every colour inside a recipe is linear, including `vec3(1, 0.85, 0.55)`. A colour picked in an image editor therefore belongs in `#rrggbb` form.
+
+## Operators and fields
+
+- `+ - * /` work on numbers and vec3s, and a number mixes with a vec3 component-wise (`base * 0.8`). `-x` negates.
+- `v.x`, `v.y`, `v.z` read one component of a vec3. `.r`, `.g`, `.b` are the same thing.
+- Parentheses group as usual.
+
+## Functions
+
+| Function | Gives | Notes |
+| --- | --- | --- |
+| `noise(p, size)` | number 0..1 | Smooth 3D noise: blobs about `size` across, with finer detail inside. It repeats every 4 × `size`, at an angle to the grid so the repeat does not line up with it. Far away it fades to its average instead of flickering. |
+| `checker(p, size)` | 0 or 1 | 3D checkerboard of blocks `size` wide. It fades to 0.5 once a block is smaller than a pixel. |
+| `hash(p)` | number 0..1 | A random value per whole cell of `p`. `hash(cell)` varies cell by cell; `hash(floor(cell / 2.5cm))` varies in 2.5 cm blocks. |
+| `gradient(name, s)` | vec3 | The colour at `s` (0..1) on a [gradient](#gradients) defined above the recipe. |
+| `hsv(h, s, v)` | vec3 | Hue (0..1, wraps), saturation and value, giving a linear colour. |
+| `vec3(x, y, z)`, `vec3(a)` | vec3 | Builds a vector; one number fills all three. `rgb(...)` is the same. |
+| `mix(a, b, t)` | as a, b | Linear blend: `a` at t = 0, `b` at t = 1. |
+| `clamp(x, lo, hi)` | as x | Keeps x between lo and hi. |
+| `smoothstep(lo, hi, x)` | as x | 0 below lo, 1 above hi, a smooth S between. |
+| `step(edge, x)` | as x | 0 below edge, 1 from it on. |
+| `min(a, b)`, `max(a, b)`, `pow(a, b)` | as a, b | |
+| `dot(a, b)` | number | Dot product of two vec3s. |
+| `length(v)` | number | Length of a vec3. |
+| `sin`, `cos`, `abs`, `fract`, `floor`, `sqrt`, `exp` | as the argument | One argument, number or vec3. |
+
+When a function takes two or three values and one of them is a vec3, the numbers are widened to vec3.
+
+## Outputs
+
+- `albedo`: the surface colour, linear RGB. Before the recipe runs it is `base`, so a recipe that only sets `emission` keeps the catalog colour.
+- `emission`: light the cell gives off, linear RGB, added on top of the lit colour. It starts at zero. Values above 1 glow brighter and feed the bloom.
+
+A statement can read `albedo` or `emission` once they are set, for example `emission = albedo * 0.3`.
+
+## Gradients
+
+```text
+gradient name = position #colour, position #colour, ...
+```
+
+Positions run from 0 to 1 and must not go down. Between two stops the colour is blended linearly; before the first and after the last stop the end colours hold. A gradient may continue over several lines after a comma. A file can have up to 64 gradients, and a recipe can use only the gradients defined above it.
+
+Gradients are the easiest way to get natural colour: feed noise into one, `gradient(stone_g, noise(cell, 25cm))`, and the result stays within a chosen palette.
+
+## Worked examples
+
+### Copper with a patina
+
+From [`sandbox.rs`](../crates/voxel-app/examples/sandbox.rs), for a material the game registered as `copper`:
+
+```text
+gradient patina_g = 0 #8a4f2a, 0.55 #b8743e, 0.8 #5f9a7c, 1 #7fc0a0
+
+look copper {
+    albedo = gradient(patina_g, noise(cell, 8cm) * 0.85 + hash(cell) * 0.15)
+}
+```
+
+- `patina_g` runs from dark copper through bright copper to two greens. The greens sit at the top, so only the highest noise values turn green.
+- `noise(cell, 8cm)` gives patches about 8 cm across. Most of the surface is copper, with green where the noise is high.
+- `hash(cell) * 0.15` adds a little cell-to-cell grain, so flat faces do not look airbrushed. The weights add up to 1 and keep the value in 0..1.
+
+### A lantern that flickers
+
+```text
+look lantern {
+    albedo = vec3(1.0, 0.85, 0.55)
+    emission = vec3(1.0, 0.7, 0.35) * (0.9 + 0.1 * sin(time * 3))
+}
+```
+
+`emission` makes it a light source on screen. Because it reads `time`, it counts as animated.
+
+### Layered earth
+
+From `assets/looks.txt`:
+
+```text
+look dirt {
+    let n = noise(cell, 12cm)
+    let layer = 0.5 + 0.5 * sin(cell.y / 15cm * 6.28 + n * 5)
+    albedo = gradient(dirt_g, n * 0.55 + layer * 0.45) * (0.92 + 0.16 * hash(cell))
+}
+```
+
+- `sin(cell.y / 15cm * 6.28)` repeats every 15 cm of height, which gives horizontal layers.
+- Adding `n * 5` inside the sine bends the layers, so they wave instead of running ruler-straight.
+- The last factor varies the brightness of each cell by ±8 %.
+
+## Errors and reloading
+
+A mistake is reported with its line and column, for example `2:12: unknown function 'nosie'`. Some other messages:
+- `no material 'x'`: the key is not in the catalog, or the material was not registered before the renderer started.
+- `no gradient 'x' above this line`
+- `'x' changes type`: a `let` value was a number and is now a vec3.
+- `unknown unit 'in' (m, cm or mm)`
+
+The demo watches its recipe file and swaps the new recipes in as soon as the file is saved; a game gets the same with `Config::looks` and `Config::watch_looks`. When a new version does not compile, the message is printed and the last good recipes stay on screen. In the demo, M switches all recipes off to show the catalog colours.
+
+## Cost
+
+All recipes compile into one `switch` in the trace shader, and only the visible cell's case runs. With the shipped recipes a frame takes about 1 % longer than with plain catalog colours. `noise` is one texture read; `checker`, `hash` and the arithmetic are a few instructions each.

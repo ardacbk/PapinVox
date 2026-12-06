@@ -962,8 +962,8 @@ fn shots(dir: &str, only_far: bool) {
     }
     // the F5 / F9 path (saves/quick.vxs)
     let before = app.e.sim.digest();
-    let saved = app.e.save_to(CHECKPOINT_PATH);
-    app.e.status = match app.e.load_from(CHECKPOINT_PATH) {
+    let saved = app.e.save_to(&app.demo, CHECKPOINT_PATH);
+    app.e.status = match app.e.load_from(&mut app.demo, CHECKPOINT_PATH) {
         Ok(info) => format!("saved {saved:?} B, loaded: {} chunks generated, {} fresh", info.generated, info.fresh.len()),
         Err(err) => err,
     };
