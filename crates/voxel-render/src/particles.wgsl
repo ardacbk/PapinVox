@@ -32,6 +32,9 @@ struct FxParams {
     c: vec4<u32>,
     g: vec4<i32>,
     h: vec4<f32>,    // xyz = grass scan centre, w = grass radius (cells)
+    k: vec4<u32>,    // x = pusher count
+    // things bending the grass aside: xyz grid-local, w = radius (cells)
+    pushers: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -156,8 +159,24 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let flutter = sin(time * 3.1 + f32(seed) * 0.37 + wpos.x * 0.21);
     let wind = vec2<f32>(0.8, 0.45) * (0.15 + 0.55 * gust) + vec2<f32>(0.3, -0.2) * 0.25 * flutter;
     let lean = vec2<f32>(cos(f32(seed) * 0.61), sin(f32(seed) * 0.61)) * 0.25;
-    let bend = (wind + lean) * h * 0.6 * t * t;
-    let wp = root + side * (us[k] * width * 0.5) + vec3<f32>(bend.x, h * t * (1.0 - 0.15 * dot(bend, bend) / max(h * h, 1e-4)), bend.y);
+    // trampled: pushed away from whatever walks or lies on it, and flattened
+    var push = vec2<f32>(0.0);
+    var flat = 0.0;
+    for (var i = 0u; i < min(F.k.x, 16u); i++) {
+        let q = F.pushers[i];
+        let d = root.xz - q.xz;
+        let dist = length(d);
+        if (dist < q.w && abs(root.y - q.y) < q.w) {
+            let a = smoothstep(0.0, 1.0, 1.0 - dist / q.w);
+            push += d / max(dist, 1e-3) * a;
+            flat = max(flat, a);
+        }
+    }
+    let pl = length(push);
+    if (pl > 1.0) { push /= pl; }
+    let bend = (wind + lean) * h * 0.6 * t * t * (1.0 - flat) + push * h * 0.85 * t;
+    let rise = 1.0 - 0.15 * dot(bend, bend) / max(h * h, 1e-4);
+    let wp = root + side * (us[k] * width * 0.5) + vec3<f32>(bend.x, h * t * max(rise, 0.3) * (1.0 - 0.55 * flat), bend.y);
     o.pos = project(wp);
     o.world = wp;
     // the blade's face normal, tipped up so lighting stays soft

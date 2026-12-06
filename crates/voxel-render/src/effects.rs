@@ -47,7 +47,14 @@ struct FxParams {
     c: [u32; 4],
     g: [i32; 4],
     h: [f32; 4],
+    /// x = pusher count
+    k: [u32; 4],
+    /// what bends the grass aside: xyz (grid-local cells), w = radius (cells)
+    pushers: [[f32; 4]; MAX_PUSHERS],
 }
+
+/// Most things bending the grass at once (the player and its trail, bodies).
+pub const MAX_PUSHERS: usize = 16;
 
 #[derive(Clone, Debug, Default)]
 pub struct FxStats {
@@ -80,6 +87,8 @@ pub struct Effects {
     grass_at: Option<Vec3>,
     grass_dirty: bool,
     frames_since_scan: u32,
+    /// set by [`Effects::set_pushers`], grid-local
+    pushers: Vec<[f32; 4]>,
     pub stats: FxStats,
 }
 
@@ -220,6 +229,7 @@ impl Effects {
             grass_at: None,
             grass_dirty: true,
             frames_since_scan: 0,
+            pushers: Vec::new(),
             stats: FxStats::default(),
         }
     }
@@ -297,6 +307,13 @@ impl Effects {
         self.grass_dirty = true;
     }
 
+    /// What bends the grass aside this frame: centre (grid-local cells) and
+    /// radius (cells), nearest first; past [`MAX_PUSHERS`] they are dropped.
+    pub fn set_pushers(&mut self, pushers: &[[f32; 4]]) {
+        self.pushers.clear();
+        self.pushers.extend(pushers.iter().take(MAX_PUSHERS));
+    }
+
     /// Forget all particles and grass (new world).
     pub fn clear(&mut self, queue: &wgpu::Queue) {
         queue.write_buffer(&self.particles, 0, &vec![0u8; PARTICLE_CAP as usize * 32]);
@@ -342,6 +359,14 @@ impl Effects {
             c: [frame.wrapping_mul(2654435761), GRASS_CAP, n, spacing as u32],
             g: [low(cam.x), (cam.y + 8.0 * cpm) as i32, low(cam.z), (cam.y - 30.0 * cpm) as i32],
             h: [cam.x, cam.y, cam.z, if grass { radius } else { 0.0 }],
+            k: [self.pushers.len().min(MAX_PUSHERS) as u32, 0, 0, 0],
+            pushers: {
+                let mut a = [[0.0; 4]; MAX_PUSHERS];
+                for (d, s) in a.iter_mut().zip(&self.pushers) {
+                    *d = *s;
+                }
+                a
+            },
         };
         // a scan keeps its own centre until the next scan
         let p = if !scan {

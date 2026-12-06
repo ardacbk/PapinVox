@@ -34,6 +34,9 @@ struct FxParams {
     c: vec4<u32>,    // x = frame seed, y = grass capacity, z = grass columns across, w = column spacing (cells)
     g: vec4<i32>,    // grass: x, z = low corner column (grid-local), y = scan top, w = scan bottom
     h: vec4<f32>,    // grass: xyz = scan centre (grid-local), w = radius (cells)
+    k: vec4<u32>,    // x = pusher count
+    // things bending the grass aside: xyz grid-local, w = radius (cells)
+    pushers: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(10) var<storage, read_write> particles: array<Particle>;

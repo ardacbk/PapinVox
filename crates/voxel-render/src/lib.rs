@@ -26,7 +26,7 @@ pub const MAX_IMPACTS: usize = 64;
 /// Ripple steps per second.
 const RIPPLE_HZ: f32 = 60.0;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const ZBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 #[repr(C)]
@@ -358,6 +358,8 @@ pub struct Renderer {
     hdr_view: wgpu::TextureView,
     /// Traced distances per pixel (Rg32Float: first opaque, first solid), read by the effects.
     scene_depth_view: wgpu::TextureView,
+    hdr_tex: wgpu::Texture,
+    reflect: Reflect,
     /// Depth buffer for the effects among themselves.
     zbuf_view: wgpu::TextureView,
     /// Particles and grass (GPU-simulated).
@@ -377,22 +379,121 @@ pub struct Renderer {
     pub uploads: UploadStats,
 }
 
-fn make_hdr(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("hdr"),
-            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+fn make_hdr(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hdr"),
+        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+/// Screen-space water reflections (trace.wgsl `reflect_ssr`): the trace
+/// leaves each grazing water pixel's reflection ray in the depth texture,
+/// this pass walks it over a copy of the traced image and adds the colour.
+struct Reflect {
+    pipeline: wgpu::ComputePipeline,
+    bgl: wgpu::BindGroupLayout,
+    bg: Option<wgpu::BindGroup>,
+    copy: Option<wgpu::Texture>,
+    extent: wgpu::Extent3d,
+}
+
+impl Reflect {
+    fn new(device: &wgpu::Device, module: &wgpu::ShaderModule) -> Self {
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("reflect bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HDR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                tex(16),
+                tex(17),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("reflect pl"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("reflect"),
+            layout: Some(&pl),
+            module,
+            entry_point: Some("reflect_ssr"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { pipeline, bgl, bg: None, copy: None, extent: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 } }
+    }
+
+    fn bind(&mut self, device: &wgpu::Device, params: &wgpu::Buffer, hdr: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32)) {
+        self.extent = wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 };
+        let copy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflect source"),
+            size: self.extent,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        })
-        .create_view(&wgpu::TextureViewDescriptor::default())
+        });
+        let copy_view = copy.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("reflect bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&copy_view) },
+            ],
+        }));
+        self.copy = Some(copy);
+    }
+
+    /// Copy the traced image, then add the reflections into it.
+    fn run(&self, enc: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, ts: Option<wgpu::ComputePassTimestampWrites<'_>>) {
+        let (Some(copy), Some(bg)) = (&self.copy, &self.bg) else { return };
+        enc.copy_texture_to_texture(hdr.as_image_copy(), copy.as_image_copy(), self.extent);
+        let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("water reflections"), timestamp_writes: ts });
+        cp.set_pipeline(&self.pipeline);
+        cp.set_bind_group(0, bg, &[]);
+        cp.dispatch_workgroups(self.extent.width.div_ceil(8), self.extent.height.div_ceil(8), 1);
+    }
 }
 
 fn make_target(device: &wgpu::Device, (w, h): (u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureView {
@@ -602,7 +703,7 @@ impl Renderer {
 
         let render_scale = 1.0;
         let internal_size = ((size.0 as f32 * render_scale) as u32, (size.1 as f32 * render_scale) as u32);
-        let hdr_view = make_hdr(device, internal_size.0, internal_size.1);
+        let (hdr_tex, hdr_view) = make_hdr(device, internal_size.0, internal_size.1);
         let scene_depth_view = make_scene_depth(device, internal_size);
         let zbuf_view = make_zbuf(device, internal_size);
         let ripples = Ripples::new(device);
@@ -622,6 +723,8 @@ impl Renderer {
             &sampler,
         );
         effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view);
+        let mut reflect = Reflect::new(device, &trace_mod);
+        reflect.bind(device, &params_buf, &hdr_view, &scene_depth_view, internal_size);
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             timer: GpuTimer::new(device, queue),
@@ -639,7 +742,9 @@ impl Renderer {
             pool_buf,
             pool_capacity_words,
             palette_buf,
+            hdr_tex,
             hdr_view,
+            reflect,
             scene_depth_view,
             zbuf_view,
             effects,
@@ -715,13 +820,14 @@ impl Renderer {
         self.trace_bg = t;
         self.blit_bg = b;
         self.effects.rebind(device, &self.params_buf, &self.index_buf, &self.pool_buf, &self.palette_buf, &self.scene_depth_view);
+        self.reflect.bind(device, &self.params_buf, &self.hdr_view, &self.scene_depth_view, self.internal_size);
         self.taa = Taa::new(device, self.output_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         self.output_size = (size.0.max(1), size.1.max(1));
         self.internal_size = (((size.0 as f32) * self.render_scale).max(1.0) as u32, ((size.1 as f32) * self.render_scale).max(1.0) as u32);
-        self.hdr_view = make_hdr(device, self.internal_size.0, self.internal_size.1);
+        (self.hdr_tex, self.hdr_view) = make_hdr(device, self.internal_size.0, self.internal_size.1);
         self.scene_depth_view = make_scene_depth(device, self.internal_size);
         self.zbuf_view = make_zbuf(device, self.internal_size);
         self.rebind(device);
@@ -804,6 +910,13 @@ impl Renderer {
     /// `voxel_core::effects`).
     pub fn emit(&mut self, emitters: &[voxel_core::effects::Emitter]) {
         self.effects.emit(emitters, self.grid_origin_cells.as_vec3());
+    }
+
+    /// What bends the grass aside: centres in global cells and radii (cells).
+    pub fn set_grass_pushers(&mut self, pushers: &[glam::Vec4]) {
+        let o = self.grid_origin_cells.as_vec3();
+        let local: Vec<[f32; 4]> = pushers.iter().map(|p| [p.x - o.x, p.y - o.y, p.z - o.z, p.w]).collect();
+        self.effects.set_pushers(&local);
     }
 
     /// Advance the effects by `dt` seconds without drawing a frame (offline
@@ -900,14 +1013,27 @@ impl Renderer {
         };
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&p));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let fx_on = s.debug_mode == 0;
         {
-            let mut cp =
-                enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: self.timer.as_ref().map(|t| t.compute(0)) });
+            // timed with the water reflections that follow it (in the shaded view)
+            let ts = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                query_set: &t.set,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: if fx_on { None } else { Some(1) },
+            });
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: ts });
             cp.set_pipeline(&self.trace_pipeline);
             cp.set_bind_group(0, &self.trace_bg, &[]);
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
         }
-        let fx_on = s.debug_mode == 0;
+        if fx_on {
+            let ts = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                query_set: &t.set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(1),
+            });
+            self.reflect.run(&mut enc, &self.hdr_tex, ts);
+        }
         if fx_on {
             // the effects pass is timed from the start of their simulation to the end of their drawing
             let ts = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {

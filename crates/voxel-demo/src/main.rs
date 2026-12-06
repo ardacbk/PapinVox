@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{IVec3, Vec3};
+use glam::{IVec3, Vec3, Vec4};
 use voxel_core::effects::{Effects, Emitter, Kind};
 use voxel_core::gen::{generate_world, GenParams, Scene};
 use voxel_core::material::{catalog, PLACEABLE};
@@ -78,6 +78,9 @@ struct App {
     undo_stack: Vec<u64>,
     /// Spray, foam, bubbles and chips (visual only; the GPU moves them).
     fx: Effects,
+    /// Where the walking player stepped lately (feet, seconds): the grass
+    /// there is still bent and rises again.
+    trail: Vec<(Vec3, f32)>,
 }
 
 impl App {
@@ -143,6 +146,7 @@ impl App {
             player: None,
             undo_stack: vec![],
             fx: Effects::new(),
+            trail: Vec::new(),
         }
     }
 
@@ -450,6 +454,41 @@ impl App {
         self.captured = on;
     }
 
+    /// What bends the grass this frame (global cells, radius): the walking
+    /// player, its trail fading over two seconds, and bodies lying or moving
+    /// near the camera, nearest first.
+    fn grass_pushers(&mut self, now: f32) -> Vec<Vec4> {
+        const TRAIL_S: f32 = 2.0;
+        let cpm = 10.0 * self.params.res as f32;
+        let mut out = Vec::new();
+        if let Some(p) = &self.player {
+            if self.trail.last().is_none_or(|(q, _)| q.distance(p.pos) > 0.2 * cpm) {
+                self.trail.push((p.pos, now));
+            }
+            out.push(p.pos.extend(0.4 * cpm));
+        }
+        self.trail.retain(|(_, t)| now - *t < TRAIL_S && now >= *t);
+        for (q, t) in self.trail.iter().rev() {
+            out.push(q.extend(0.35 * cpm * (1.0 - (now - t) / TRAIL_S)));
+        }
+        let cam = self.cam.pos;
+        let mut bodies: Vec<Vec4> = self
+            .sim
+            .bodies
+            .iter()
+            .filter_map(|b| {
+                let (lo, hi) = b.world_aabb();
+                let c = (lo + hi) * 0.5;
+                let r = ((hi.x - lo.x).max(hi.z - lo.z) * 0.6).max(0.15 * cpm);
+                (c.distance(cam) < 15.0 * cpm).then(|| Vec3::new(c.x, lo.y, c.z).extend(r))
+            })
+            .collect();
+        bodies.sort_by(|a, b| a.truncate().distance(cam).total_cmp(&b.truncate().distance(cam)));
+        out.extend(bodies);
+        out.truncate(voxel_render::effects::MAX_PUSHERS);
+        out
+    }
+
     fn redraw(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64();
@@ -467,6 +506,10 @@ impl App {
             g.renderer.update_ripples(&g.device, &g.queue, ripple_center(&self.cam), (dt as f32).min(0.1), &self.fx.impacts);
         }
         self.fx.begin_frame();
+        let pushers = self.grass_pushers(self.settings.time);
+        if let Some(g) = &mut self.gpu {
+            g.renderer.set_grass_pushers(&pushers);
+        }
         self.settings.dt = (dt as f32).min(0.1);
         self.settings.selected = self.pick().map(|h| (h.cell, h.normal));
         self.settings.brush_radius = self.brush.max(0);
@@ -909,6 +952,9 @@ fn shots(dir: &str, only_far: bool) {
     let wl = app.params.wl() as f32;
     let still = Camera::look_at(Vec3::new(wx - 14.0 * s, wl + 14.0 * s, wz - 10.0 * s), Vec3::new(wx + 6.0 * s, wl - 4.0 * s, wz + 2.0 * s), 70.0);
     take(&mut app, &mut renderer, "02b_durgun_su_yakin", still, 0);
+    // low across the creek: the banks and trees mirrored in the surface
+    let across = Camera::look_at(Vec3::new(wx - 45.0 * s, wl + 6.0 * s, wz - 6.0 * s), Vec3::new(wx + 40.0 * s, wl + 3.0 * s, wz + 4.0 * s), 70.0);
+    take(&mut app, &mut renderer, "02k_durgun_su_yansima", across, 0);
     // eye level on a slope, looking across the land at far trees: how distant
     // voxels hold up without TAA, with TAA standing still and walking
     let ex = mid.x - 260.0 * s;
@@ -979,9 +1025,19 @@ fn shots(dir: &str, only_far: bool) {
     let x1 = x0 + 12 * r;
     let zc = voxel_core::gen::stream_center_z(&app.params, (x0 + x1) as f32 * 0.5).round() as i32;
     let (wl, deck) = (app.params.wl(), app.params.wl() + 14 * r);
+    // the deck ends where the banks rise (generator v2): follow its planks
+    // out from the middle and cut 30 cm in from each end
+    let deck_end = |dir: i32| {
+        let mut z = zc;
+        while app.sim.world.material(IVec3::new((x0 + x1) / 2, deck, z + dir)) == voxel_core::material::ids::PLANKS {
+            z += dir;
+        }
+        z
+    };
+    let (za, zb) = (deck_end(-1) + 3 * r, deck_end(1) - 3 * r);
     let cuts = [
-        EditShape::Box { min: IVec3::new(x0 - r, deck - 2 * r, zc - 30 * r), max: IVec3::new(x1 + r, deck + 12 * r, zc - 27 * r) },
-        EditShape::Box { min: IVec3::new(x0 - r, deck - 2 * r, zc + 27 * r), max: IVec3::new(x1 + r, deck + 12 * r, zc + 30 * r) },
+        EditShape::Box { min: IVec3::new(x0 - r, deck - 2 * r, za), max: IVec3::new(x1 + r, deck + 12 * r, za + 3 * r) },
+        EditShape::Box { min: IVec3::new(x0 - r, deck - 2 * r, zb - 3 * r), max: IVec3::new(x1 + r, deck + 12 * r, zb) },
         EditShape::Box { min: IVec3::new(x0, wl - 30 * r, zc - 21 * r), max: IVec3::new(x1, deck - 3 * r, zc - 18 * r) },
         EditShape::Box { min: IVec3::new(x0, wl - 30 * r, zc + 19 * r), max: IVec3::new(x1, deck - 3 * r, zc + 22 * r) },
     ];
@@ -998,6 +1054,20 @@ fn shots(dir: &str, only_far: bool) {
         app.sim.counters.detached_clusters,
         app.sim.counters.detached_cells,
         t.elapsed().as_secs_f32() * 1000.0
+    );
+    // the deck is a large part: its support search runs over several ticks
+    // (fixed work per tick) before it breaks off whole
+    let mut waited = 0;
+    while app.sim.counters.detached_clusters == 0 && waited < 600 {
+        app.sim.step();
+        fx_step(&mut app, &mut renderer, &device, &queue);
+        waited += 1;
+    }
+    println!(
+        "bridge deck broke off after {waited} more ticks: {} clusters ({} cells), {} bodies",
+        app.sim.counters.detached_clusters,
+        app.sim.counters.detached_cells,
+        app.sim.bodies.len()
     );
     // water balance: integer units, total = initial + sources − sinks at every tick
     let water_before = app.sim.water.total;
@@ -1250,6 +1320,19 @@ fn shots(dir: &str, only_far: bool) {
             take(&mut app, &mut renderer, "13_cimen_yakin", cam.clone(), 0);
             app.settings.time = 2.7;
             take(&mut app, &mut renderer, "13b_cimen_ruzgarda", cam, 0);
+            // a path walked across the meadow (the newest step bends the
+            // most) and a 40 cm crate-sized body lying in the grass
+            let mut push: Vec<Vec4> = (0..10)
+                .map(|i| {
+                    let f = i as f32 / 9.0;
+                    (gv + Vec3::new((10.0 + 26.0 * f) * rf, 0.0, (-12.0 + 22.0 * f) * rf)).extend(4.0 * rf * (0.4 + 0.6 * f))
+                })
+                .collect();
+            push.push((gv + Vec3::new(22.0 * rf, 0.0, 14.0 * rf)).extend(2.4 * rf));
+            renderer.set_grass_pushers(&push);
+            let above = Camera::look_at(gv + Vec3::new(2.0 * rf, 9.0 * rf, -2.0 * rf), gv + Vec3::new(26.0 * rf, 0.0, 4.0 * rf), 70.0);
+            take(&mut app, &mut renderer, "13c_cimen_ezilmis", above, 0);
+            renderer.set_grass_pushers(&[]);
             app.settings.time = 0.0;
         } else {
             println!("no open meadow found for the grass still");
@@ -1425,6 +1508,12 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         ("256 gövde brick", 1.0, true, true, 256, false, false, true, true),
         ("256 gövde düz", 1.0, true, true, 256, false, false, true, true),
     ] {
+        // VOX_BENCH_ROWS="su yakın,tam" runs only the rows whose label contains one of them
+        if let Ok(rows) = std::env::var("VOX_BENCH_ROWS") {
+            if !rows.split(',').any(|r| label.contains(r.trim())) {
+                continue;
+            }
+        }
         // the body rows again with each storage form forced (the plain row picks per body)
         app.grid.body_format = match label {
             "256 gövde brick" => voxel_core::raycast::BodyFormat::Bricks,

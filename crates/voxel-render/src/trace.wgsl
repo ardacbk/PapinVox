@@ -27,7 +27,10 @@ struct Params {
 // distance to the first opaque thing along each ray (cells; water surface
 // counts when seen from above, -1 = covered by the HUD), and in y to the
 // first solid one (water never counts); effects test them
-@group(0) @binding(8) var depth_out: texture_storage_2d<rg32float, write>;
+@group(0) @binding(8) var depth_out: texture_storage_2d<rgba32float, write>;
+// the reflection pass (reflect_ssr) reads the depth and a copy of the image
+@group(0) @binding(16) var depth_in: texture_2d<f32>;
+@group(0) @binding(17) var scene_in: texture_2d<f32>;
 // surface ripples (ripple.wgsl): r = height, toroidal window
 @group(0) @binding(9) var ripples: texture_2d<f32>;
 
@@ -445,6 +448,81 @@ fn ripple_slope(p: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(dx, dz);
 }
 
+// ---- voxel water surface ------------------------------------------------
+// The surface is drawn as cells: every top cell has its own tilt (a calm
+// wave field sampled at its centre plus a small wobble of its own), and in
+// the wave troughs whole cells drop by one voxel, so the waves show as
+// moving steps with lit sides. The simulation's water is not touched.
+
+// Calm wave height at a column centre, about -1..1 (troughs negative).
+fn wave_field(c: vec2<i32>, t: f32, dm: f32) -> f32 {
+    let p = (vec2<f32>(c) + vec2<f32>(0.5)) / dm;
+    // a long swell (about 60 cm) crossed by a shorter one, so the steps
+    // run in bands that travel, broken up a little per cell
+    let a = sin(dot(p, vec2<f32>(0.8, 0.6)) * 1.05 - t * 1.6) * 0.65
+        + sin(dot(p, vec2<f32>(-0.5, 0.86)) * 1.7 - t * 2.2) * 0.35;
+    let r = hash3(vec3<i32>(c.x, 7, c.y));
+    return a + 0.22 * sin(t * (1.2 + r) + r * 6.2831);
+}
+
+// Is the top cell of column c dropped by one voxel? Decided by the waves
+// alone: where the column is not water (the bank), the trace's own hit comes
+// first and the walk below stops there.
+fn water_dip(c: vec2<i32>, t: f32, dm: f32, thr: f32) -> bool {
+    return wave_field(c, t, dm) <= -thr;
+}
+
+struct WaterHit {
+    t: f32,             // -1: the ray went through a dip into the bank (no water)
+    n: vec3<f32>,       // face normal (up, or sideways on a step)
+    cell: vec2<i32>,    // column whose face was hit
+};
+
+// Where a ray that enters the water's top plane at t0 meets the stepped
+// surface: walks the columns while the ray is inside a dropped cell.
+fn water_surface(o: vec3<f32>, d: vec3<f32>, t0: f32, t_hit: f32, thr: f32, t: f32, dm: f32) -> WaterHit {
+    var w: WaterHit;
+    w.t = t0;
+    w.n = vec3<f32>(0.0, 1.0, 0.0);
+    let p0 = o + d * t0;
+    var c = vec2<i32>(floor(p0.xz + d.xz * 1e-4));
+    w.cell = c;
+    let ys = round(p0.y);
+    // only on a top face, and only where the steps are bigger than a pixel
+    if (abs(p0.y - ys) > 1e-3 || thr > 1.4) { return w; }
+    if (!water_dip(c, t, dm, thr)) { return w; }
+    let t_floor = (ys - 1.0 - o.y) / d.y;
+    let sx = select(-1, 1, d.x > 0.0);
+    let sz = select(-1, 1, d.z > 0.0);
+    for (var i = 0; i < 24; i++) {
+        let bx = f32(c.x + select(0, 1, d.x > 0.0));
+        let bz = f32(c.y + select(0, 1, d.z > 0.0));
+        let tx = select(INF, (bx - o.x) / d.x, d.x != 0.0);
+        let tz = select(INF, (bz - o.z) / d.z, d.z != 0.0);
+        let ts = min(tx, tz);
+        if (t_floor <= ts) {
+            w.t = t_floor;
+            w.cell = c;
+            return w;
+        }
+        if (ts >= t_hit) {
+            w.t = -1.0;
+            return w;
+        }
+        var n = vec3<f32>(0.0);
+        if (tx <= tz) { c.x += sx; n.x = f32(-sx); } else { c.y += sz; n.z = f32(-sz); }
+        if (!water_dip(c, t, dm, thr)) {
+            w.t = ts;
+            w.n = n;
+            w.cell = c;
+            return w;
+        }
+    }
+    w.t = t_floor;
+    w.cell = c;
+    return w;
+}
+
 fn sky(d: vec3<f32>) -> vec3<f32> {
     let sun = normalize(P.sun_dir.xyz);
     let up = clamp(d.y, -1.0, 1.0);
@@ -699,6 +777,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         ao_base = u32(b.dims.w);
     }
 
+    // the water's stepped voxel surface (seen from above)
+    // (only the top-plane distance stays live through the hit shading; the
+    // face is worked out again from the hit point afterwards)
+    var wtop = -1.0; // where the ray met the water's top plane
+    var defer_rd = vec3<f32>(0.0);
+    var defer_w = 0.0; // weight of the reflection left to the reflection pass
+    if (mode == 0 && h.water_t > 1e-3 && dir.y < 0.0 && (!h.hit || h.water_t < h.t)) {
+        let fp = h.water_t * 2.0 * tanf / f32(res.y); // pixel size in cells
+        // steps only from 2.5 cm down, and fading out with distance
+        let thr = select(2.0, mix(0.55, 2.0, smoothstep(0.2, 0.6, fp)), dm >= 4.0);
+        wtop = h.water_t;
+        let wsurf = water_surface(o, dir, h.water_t, select(INF, h.t, h.hit), thr, time, dm);
+        if (wsurf.t < 0.0) {
+            h.water_t = -1.0; // through a dropped cell straight into the bank
+            h.water_x = -1.0;
+        } else {
+            h.water_t = wsurf.t;
+        }
+    }
+
     var col = vec3<f32>(0.0);
     var scene_t = select(INF, h.t, h.hit);
     if (h.water_t > 1e-3 && dir.y < 0.0 && h.water_t < scene_t) { scene_t = h.water_t; }
@@ -806,7 +904,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 sun_tint = exp(-sd * vec3<f32>(0.045, 0.018, 0.014));
                 // caustics: sample the pattern where this sunbeam crossed the surface
                 let q = hp + sun * sun_path;
-                let c = caustics(q.xz / dm, time);
+                // one value per cell: light patterns made of voxels
+                let c = caustics((floor(q.xz) + vec2<f32>(0.5)) / dm, time);
                 let near = clamp(sd * 1.5, 0.0, 1.0) * exp(-sd * 0.025);
                 sun_tint *= 0.6 + 1.5 * c * near;
             }
@@ -831,7 +930,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (nf.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
             if (nf.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
             if (nf.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
-            col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, lod);
+            // (softer on the bed seen through water)
+            col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, max(lod, select(0.0, 0.6, submerged)));
         }
         // selection + brush preview (world cells only)
         if (P.selected.w != 0 && !on_body) {
@@ -868,26 +968,79 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         col = col * absorb * (1.0 - ext * 0.6) + scatter * ext * 1.3;
         let from_above = h.water_t > 1e-3 && dir.y < 0.0;
         if (from_above) {
-            let wp = (o + dir * h.water_t) / dm;
-            let rs = ripple_slope((o + dir * h.water_t).xz) * 6.0;
-            let wn = normalize(water_normal(wp.xz, time, h.water_t / dm) + vec3<f32>(-rs.x, 0.0, -rs.y));
+            let sp = o + dir * h.water_t;
+            let wp = sp / dm;
+            // per-cell facet: the calm waves at the cell centre, the ripple
+            // rings and a small wobble of the cell's own; smooth far away
+            // the face the ray met: a top (on a whole-cell height) or the
+            // side of a step (on a whole-cell x or z)
+            let fy = abs(sp.y - round(sp.y));
+            let side = fy > 1e-3;
+            var sn = vec3<f32>(0.0, 1.0, 0.0);
+            if (side) {
+                let fx = abs(sp.x - round(sp.x));
+                let fz = abs(sp.z - round(sp.z));
+                sn = select(vec3<f32>(0.0, 0.0, -sign(dir.z)), vec3<f32>(-sign(dir.x), 0.0, 0.0), fx < fz);
+            }
+            let wcell = vec2<i32>(floor(sp.xz - sn.xz * 0.5 + dir.xz * 1e-4));
+            let wlod = smoothstep(0.35, 1.0, wtop * 2.0 * tanf / f32(res.y));
+            let cc = (vec2<f32>(wcell) + vec2<f32>(0.5));
+            let fq = mix(cc, sp.xz, wlod);
+            let rs = ripple_slope(fq) * 6.0;
+            var wn = normalize(water_normal(fq / dm, time, h.water_t / dm) + vec3<f32>(-rs.x, 0.0, -rs.y));
+            let r = hash3(vec3<i32>(wcell.x, 3, wcell.y));
+            let a = r * 6.2831 + time * (0.9 + 0.8 * r);
+            wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * (0.06 * (1.0 - wlod)));
+            let dropped = !side && h.water_t != wtop;
+            if (side) { wn = sn; }
             let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
             let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
             var rd = reflect(dir, wn);
-            // steep ripples would mirror the ground colour below the horizon
+            // steep facets would mirror the ground colour below the horizon
             rd = normalize(vec3<f32>(rd.x, max(rd.y, 0.03), rd.z));
+            // the voxel world in the reflection, where it is strong enough to see
+            // where the reflection is strong enough to see, the reflection
+            // pass (reflect_ssr) finds what it shows on screen
             var refl = sky(rd);
-            // soft sun highlight; the sky's own sun disc gives the sharp glint
+            if (fres > 0.05) {
+                refl = vec3<f32>(0.0);
+                defer_rd = rd;
+                defer_w = fres;
+            }
+            // sun glint: whole cells flash
             let hv = normalize(sun - dir);
-            let spec = pow(max(dot(wn, hv), 0.0), 220.0) * 0.5;
-            col = mix(col, refl, fres) + vec3<f32>(1.0, 0.9, 0.7) * spec;
+            let spec = pow(max(dot(wn, hv), 0.0), 400.0) * 1.5 * (1.0 - wlod) + pow(max(dot(wn, hv), 0.0), 220.0) * 0.5 * wlod;
+            // a faint sheen of the sky on every cell, so the surface reads
+            // as voxels even straight from above
+            let sheen = (0.07 + 0.07 * r) * (1.0 - wlod);
+            col = mix(col, refl, max(fres, sheen)) + vec3<f32>(1.0, 0.9, 0.7) * spec;
+            defer_w *= max(fres, sheen) / fres;
+            // the faces of a step: water body seen side-on, a little lighter
+            if (side) {
+                // the face of a step: the water body seen side-on, lit by the sun
+                let ls = 0.55 + 0.45 * max(dot(wn, sun), 0.0);
+                col = mix(col, vec3<f32>(0.10, 0.48, 0.44) * ls * (0.6 + 0.8 * max(sun.y, 0.0)), 0.7);
+                defer_w *= 0.3;
+            } else if (dropped) {
+                col *= 0.78; // a dropped cell sits in the shade of its step
+                defer_w *= 0.78;
+            }
+            // cell edges, as on the land
+            let f = fract(sp);
+            var e = 1.0;
+            if (wn.x == 0.0 || !side) { e = min(e, min(f.x, 1.0 - f.x)); }
+            if (wn.z == 0.0 || !side) { e = min(e, min(f.z, 1.0 - f.z)); }
+            let edge = mix(0.93 + 0.07 * smoothstep(0.0, 0.08, e), 1.0, wlod);
+            col *= edge;
+            defer_w *= edge;
             // waterline foam: the bottom or a wall is within a few cm below
             if (h.hit) {
                 let vdepth = (t_end - h.water_t) * -dir.y / dm; // 10 cm units
-                let foam_n = caustic_layer(wp.xz * 1.7, time * 0.6);
+                let foam_n = caustic_layer(mix(cc, sp.xz, wlod) / dm * 1.7, time * 0.6);
                 let f = (1.0 - smoothstep(0.03, 0.3, vdepth)) * (0.2 + 0.8 * foam_n);
                 let lit = vec3<f32>(0.95, 0.97, 1.0) * (0.55 + 0.6 * max(sun.y, 0.0));
                 col = mix(col, lit, clamp(f, 0.0, 0.85));
+                defer_w *= 1.0 - clamp(f, 0.0, 0.85);
             }
         }
     }
@@ -896,6 +1049,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dist = select(2000.0, h.t / dm, h.hit);
     let fog = 1.0 - exp(-dist * 0.00035);
     col = mix(col, sky(dir) * 0.9, clamp(fog, 0.0, 1.0));
+    defer_w *= 1.0 - clamp(fog, 0.0, 1.0);
 
     // hotbar: material swatches at the bottom centre
     let slots = (P.hotbar.w >> 8u) & 0xFFu;
@@ -937,7 +1091,107 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(col, 1.0));
     let solid_t = select(select(INF, h.t, h.hit), -1.0, scene_t < 0.0);
-    textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(scene_t, solid_t, 0.0, 0.0));
+    // z: reflection weight (8 bits) * 4 + rd.x + 1, w: rd.z (rd.y > 0 follows)
+    var rz = 0.0;
+    let q = round(clamp(defer_w, 0.0, 1.0) * 255.0);
+    if (q > 0.0 && scene_t > 0.0) { rz = q * 4.0 + clamp(defer_rd.x, -1.0, 1.0) + 1.0; }
+    textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(scene_t, solid_t, rz, defer_rd.z));
+}
+
+// ---------------------------------------------------------------------------
+// Water reflections in screen space, after the trace. A grazing water pixel
+// left its reflection ray and weight in the depth texture; the ray is walked
+// in growing steps, each point projected to the screen and compared with the
+// depth there. The first point that lies just behind the visible surface
+// takes that pixel's colour; a ray that leaves the screen sees the sky.
+fn ssr_pixel(q: vec3<f32>) -> vec3<f32> {
+    // pixel (xy) of a grid-local point and its distance (z); z < 0 = behind
+    let v = q - P.cam_pos.xyz;
+    let z = dot(v, P.cam_fwd.xyz);
+    if (z <= 0.01) { return vec3<f32>(-1.0); }
+    let tanf = P.cam_pos.w;
+    let aspect = P.cam_fwd.w;
+    let ux = dot(v, P.cam_right.xyz) / (z * tanf * aspect);
+    let uy = -dot(v, P.cam_up.xyz) / (z * tanf);
+    let res = vec2<f32>(P.resolution.xy);
+    let px = (vec2<f32>(ux, uy) + vec2<f32>(1.0)) * 0.5 * res - vec2<f32>(0.5) - P.jitter.xy;
+    return vec3<f32>(px, length(v));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = P.resolution.xy;
+    if (gid.x >= res.x || gid.y >= res.y) { return; }
+    let px = vec2<i32>(gid.xy);
+    let dd = textureLoad(depth_in, px, 0);
+    let qw = floor(dd.z / 4.0);
+    if (qw < 1.0) { return; }
+    let w = qw / 255.0;
+    let rx = dd.z - qw * 4.0 - 1.0;
+    let rz = dd.w;
+    let rd = vec3<f32>(rx, sqrt(max(1.0 - rx * rx - rz * rz, 0.0)), rz);
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5) + P.jitter.xy) / vec2<f32>(res) * 2.0 - vec2<f32>(1.0);
+    let tanf = P.cam_pos.w;
+    let aspect = P.cam_fwd.w;
+    let dir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * tanf * aspect) - P.cam_up.xyz * (uv.y * tanf));
+    let p0 = P.cam_pos.xyz + dir * dd.x;
+    let dm = f32(max(P.resolution.w, 1u));
+    let rf = vec2<f32>(res);
+    // first step about two pixels at the surface's distance
+    let pix = dd.x * 2.0 * tanf / rf.y;
+    var t = max(2.0 * pix, 0.5);
+    var t_prev = 0.0;
+    var found = false;
+    var hit_px = vec2<f32>(0.0);
+    var edge = 1.0;
+    var last = vec2<f32>(-1.0); // last point on screen, for rays that leave it
+    for (var k = 0; k < 24; k++) {
+        let s = ssr_pixel(p0 + rd * t);
+        if (s.z < 0.0 || any(s.xy < vec2<f32>(0.0)) || any(s.xy > rf - vec2<f32>(1.0))) { break; }
+        last = s.xy;
+        let sd = textureLoad(depth_in, vec2<i32>(s.xy + vec2<f32>(0.5)), 0).x;
+        let thick = max(t - t_prev, 2.0 * dm) * 1.5;
+        if (sd > 0.0 && s.z > sd + 0.05 * dm && s.z < sd + thick) {
+            // refine between the last point in front and this one
+            var a = t_prev;
+            var b = t;
+            for (var j = 0; j < 4; j++) {
+                let m = 0.5 * (a + b);
+                let sm = ssr_pixel(p0 + rd * m);
+                let dm2 = textureLoad(depth_in, vec2<i32>(sm.xy + vec2<f32>(0.5)), 0).x;
+                if (dm2 > 0.0 && sm.z > dm2) { b = m; } else { a = m; }
+            }
+            let sb = ssr_pixel(p0 + rd * b);
+            hit_px = clamp(sb.xy, vec2<f32>(0.0), rf - vec2<f32>(1.0));
+            found = true;
+            // fade out towards the screen border
+            let bd = min(min(hit_px.x, rf.x - 1.0 - hit_px.x), min(hit_px.y, rf.y - 1.0 - hit_px.y));
+            edge = smoothstep(0.0, rf.y * 0.06, bd);
+            break;
+        }
+        t_prev = t;
+        t = t * 1.35 + 2.0 * pix;
+    }
+    // a ray that leaves the screen through the sides or the bottom most
+    // likely meets the bank there: take the colour at the border; through
+    // the top it sees what is above the horizon (the sky)
+    var refl = sky(rd);
+    var fall = refl;
+    if (last.x >= 0.0) {
+        let lp = vec2<i32>(last + vec2<f32>(0.5));
+        let ld = textureLoad(depth_in, lp, 0).x;
+        if (ld > 0.0 && ld < 1e29) {
+            let side = 1.0 - smoothstep(rf.y * 0.05, rf.y * 0.2, last.y);
+            fall = mix(textureLoad(scene_in, lp, 0).rgb, refl, side);
+        }
+    }
+    refl = fall;
+    if (found) {
+        let c = textureLoad(scene_in, vec2<i32>(hit_px + vec2<f32>(0.5)), 0).rgb;
+        refl = mix(refl, c, edge);
+    }
+    let base = textureLoad(scene_in, px, 0).rgb;
+    textureStore(out_tex, px, vec4<f32>(base + refl * w, 1.0));
 }
 
 // ---------------------------------------------------------------------------
