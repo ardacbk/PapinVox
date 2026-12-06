@@ -2,7 +2,7 @@
 //! Rapier will own dynamic bodies; a kinematic controller is a common, cheap
 //! choice for the player itself and keeps the grid as the single truth.
 
-use crate::material::blocks_ray;
+use crate::material::blocks_player;
 use crate::world::World;
 use glam::{IVec3, Vec3};
 
@@ -27,7 +27,8 @@ pub struct Player {
     pub swimming: bool,
 }
 
-/// Does the box [min, max) overlap a ray-blocking cell or an unloaded chunk?
+/// Does the box [min, max) overlap a cell that stops the player (see
+/// [`blocks_player`]) or an unloaded chunk?
 /// Walks the bricks it touches: empty and uniform bricks are decided at once,
 /// only mixed ones are read cell by cell over the overlap (at 2.5 cm the
 /// player box is ~39 000 cells, mostly in empty or solid bricks).
@@ -44,7 +45,7 @@ pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
                     None => return true,
                     Some(Brick::Empty) => continue,
                     Some(Brick::Uniform(m)) => {
-                        if blocks_ray(*m) {
+                        if blocks_player(*m) {
                             return true;
                         }
                         continue;
@@ -56,7 +57,7 @@ pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
                 for z_ in a.z..=z.z {
                     for y in a.y..=z.y {
                         for x in a.x..=z.x {
-                            if blocks_ray(b.get((x + y * BRICK + z_ * BRICK * BRICK) as usize)) {
+                            if blocks_player(b.get((x + y * BRICK + z_ * BRICK * BRICK) as usize)) {
                                 return true;
                             }
                         }
@@ -77,7 +78,7 @@ fn box_collides_cells(world: &World, min: Vec3, max: Vec3) -> bool {
         for y in lo.y..=hi.y {
             for x in lo.x..=hi.x {
                 let p = IVec3::new(x, y, z);
-                if !world.is_loaded(p) || blocks_ray(world.material(p)) {
+                if !world.is_loaded(p) || blocks_player(world.material(p)) {
                     return true;
                 }
             }
@@ -273,6 +274,20 @@ mod tests {
         w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 43), max: IVec3::new(54, 30, 53) }, AIR);
         let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
         assert!(p.pos.x > 60.0, "x = {}", p.pos.x);
+    }
+
+    /// Foliage does not stop the player: the wall turned to leaves is walked
+    /// through, the same wall as logs is not.
+    #[test]
+    fn walks_through_leaves() {
+        use crate::material::ids::{LEAVES, LOG};
+        let mut w = arena();
+        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, LEAVES);
+        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x > 60.0, "x = {}", p.pos.x);
+        w.apply_edit(4, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, LOG);
+        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x + HALF_W <= 50.0 + 1e-3, "x = {}", p.pos.x);
     }
 
     /// Brick-level box query = cell-by-cell reference, on generated terrain

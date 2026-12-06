@@ -91,6 +91,7 @@ fn run_probe(
             },
             ro_storage(1),
             ro_storage(2),
+            ro_storage(3),
             ro_storage(5),
             wgpu::BindGroupLayoutEntry {
                 binding: 6,
@@ -124,6 +125,8 @@ fn run_probe(
     let pool: &[u32] = if grid.pool.is_empty() { &[0; 64] } else { &grid.pool };
     let poolbuf = init("pool", bytemuck::cast_slice(pool), st);
     let rbuf = init("rays", bytemuck::cast_slice(&ray_data), st);
+    // the catalog palette: the trace reads material flags (foliage) from it
+    let palbuf = init("palette", bytemuck::cast_slice(&crate::base_palette()), st);
     let out_size = (rays.len() * 2 * 16) as u64;
     let obuf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("out"),
@@ -144,6 +147,7 @@ fn run_probe(
             wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: ibuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: poolbuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: palbuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 5, resource: rbuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: obuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 7, resource: bbuf.as_entire_binding() },

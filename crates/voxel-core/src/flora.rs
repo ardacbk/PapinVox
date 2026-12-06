@@ -149,10 +149,10 @@ fn range(rng: &mut Rng, lo: f32, hi: f32) -> f32 {
 
 /// Broad-leaved tree: a flared trunk with roots, limbs that fork, clumps of
 /// leaves at the twig ends. `maple` is smaller and rounder.
-fn oak(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, maple: bool) {
+fn oak(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, maple: bool, woods: f32) {
     let m = b.m;
     let up = Vec3::Y;
-    let h = if maple { range(rng, 1.3, 1.8) } else { range(rng, 1.6, 2.4) } * m;
+    let h = (if maple { range(rng, 1.3, 1.8) } else { range(rng, 1.6, 2.4) } + woods * 1.1) * m;
     let r0 = if maple { range(rng, 0.13, 0.17) } else { range(rng, 0.17, 0.24) } * m;
     let lean_az = rng.f32() * TAU;
     let lean = dir(lean_az, 0.0) * range(rng, 0.05, 0.3) * m;
@@ -198,7 +198,7 @@ fn oak(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, maple: bool
 
 /// Conifer: a straight trunk, tiers of drooping branches with flat sprays of
 /// needles, narrowing to a spike.
-fn pine(b: &mut Builder, rng: &mut Rng, base: Vec3) {
+fn pine(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32) {
     let m = b.m;
     let up = Vec3::Y;
     let h = range(rng, 5.5, 8.5) * m;
@@ -206,7 +206,7 @@ fn pine(b: &mut Builder, rng: &mut Rng, base: Vec3) {
     let tip = base + up * h + dir(rng.f32() * TAU, 0.0) * 0.12 * m;
     b.limb(base - up * 0.3 * m, base + up * h * 0.5, r0, r0 * 0.6, BARK_PINE);
     b.limb(base + up * h * 0.5, tip, r0 * 0.6, 0.03 * m, BARK_PINE);
-    let y0 = h * range(rng, 0.22, 0.32);
+    let y0 = h * range(rng, 0.22, 0.32) + woods * 1.4 * m;
     let rmax = range(rng, 1.3, 1.8) * m;
     let mut y = y0;
     let mut tier_az = rng.f32() * TAU;
@@ -241,7 +241,7 @@ fn pine(b: &mut Builder, rng: &mut Rng, base: Vec3) {
 
 /// Birch: one to three slender white stems leaning apart, thin upward twigs
 /// and small loose clumps of light leaves.
-fn birch(b: &mut Builder, rng: &mut Rng, base: Vec3) {
+fn birch(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32) {
     let m = b.m;
     let up = Vec3::Y;
     let stems = if rng.f32() < 0.5 { 1 } else { 2 + (rng.next_u32() % 2) as usize };
@@ -259,7 +259,7 @@ fn birch(b: &mut Builder, rng: &mut Rng, base: Vec3) {
         b.limb(kink, top, r0 * 0.72, 0.022 * m, BARK_BIRCH);
         let twigs = 8 + (rng.next_u32() % 5) as usize;
         for i in 0..twigs {
-            let t = range(rng, 0.35, 0.97);
+            let t = range(rng, 0.35 + 0.25 * woods, 0.97);
             let at = if t < 0.5 { foot + (kink - foot) * (t / 0.5) } else { kink + (top - kink) * ((t - 0.5) / 0.5) };
             let taz = rng.f32() * TAU + i as f32;
             let len = range(rng, 0.4, 0.9) * m * (1.2 - t * 0.5);
@@ -279,10 +279,10 @@ fn birch(b: &mut Builder, rng: &mut Rng, base: Vec3) {
 
 /// Blossoming cherry: a short leaning trunk, long nearly level limbs, wide
 /// flat clouds of blossom; petals on the ground around it.
-fn cherry(b: &mut Builder, rng: &mut Rng, base: Vec3) {
+fn cherry(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32) {
     let m = b.m;
     let up = Vec3::Y;
-    let h = range(rng, 1.0, 1.4) * m;
+    let h = (range(rng, 1.0, 1.4) + woods * 1.1) * m;
     let r0 = range(rng, 0.13, 0.17) * m;
     let lean = dir(rng.f32() * TAU, 0.0) * range(rng, 0.25, 0.45) * m;
     let top = base + up * h + lean;
@@ -457,6 +457,9 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
                 continue;
             }
             let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
+            // inside the woods trees shed their low branches: taller trunks,
+            // crowns above head height; out in the open they stay low and wide
+            let woods = smoothstep(0.5, 0.68, f);
             let kind = fbm(p.seed ^ 0x5EC, x / 160.0, z / 160.0, 2);
             let high = ground as f32 / rf > 165.0;
             let k = if (high && rng.f32() < 0.55) || rng.f32() < 0.06 {
@@ -474,13 +477,13 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             };
             trees[k] += 1;
             match k {
-                0 => oak(&mut b, &mut rng, base, LEAVES, false),
-                1 => pine(&mut b, &mut rng, base),
-                2 => birch(&mut b, &mut rng, base),
-                3 => cherry(&mut b, &mut rng, base),
+                0 => oak(&mut b, &mut rng, base, LEAVES, false, woods),
+                1 => pine(&mut b, &mut rng, base, woods),
+                2 => birch(&mut b, &mut rng, base, woods),
+                3 => cherry(&mut b, &mut rng, base, woods),
                 _ => {
                     let leaf = if rng.f32() < 0.6 { LEAVES_AUTUMN } else { LEAVES_COPPER };
-                    oak(&mut b, &mut rng, base, leaf, true)
+                    oak(&mut b, &mut rng, base, leaf, true, woods)
                 }
             }
             // fallen petals and leaves around blossom and autumn trees

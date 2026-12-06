@@ -53,8 +53,7 @@ const K_BUBBLE: u32 = 2u;
 const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
 const MAT_GRASS: u32 = 3u;
-// palette w: material flags (voxel_render: MAT_FLAG_*)
-const MAT_FLAG_FOLIAGE: u32 = 2u;
+// palette w: material flags (voxel_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
 
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;

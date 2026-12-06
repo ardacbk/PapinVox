@@ -8,6 +8,8 @@
 //!   G shadows  O ambient occlusion  R render scale  V vsync
 //!   F5 save (checkpoint + replay log)  F9 load  P screenshot-free stats print
 
+mod play;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,9 +40,15 @@ const EDIT_REPEAT_TICKS: u64 = 8; // held button → one command every 8 ticks
 const SAVE_PATH: &str = "saves/quick.replay";
 const CHECKPOINT_PATH: &str = "saves/quick.vxs";
 
+/// Where frames go: the window, or an offscreen texture (the scripted play
+/// run, `--play`, drives the same frame loop without a window).
+enum Target {
+    Window { window: Arc<Window>, surface: wgpu::Surface<'static> },
+    Offscreen { tex: wgpu::Texture },
+}
+
 struct Gpu {
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
+    target: Target,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -90,6 +98,21 @@ struct App {
     looks_applied: Option<std::time::SystemTime>,
     looks_checked: Instant,
     looks_on: bool,
+}
+
+impl Gpu {
+    fn window(&self) -> Option<&Arc<Window>> {
+        match &self.target {
+            Target::Window { window, .. } => Some(window),
+            Target::Offscreen { .. } => None,
+        }
+    }
+
+    fn reconfigure(&self) {
+        if let Target::Window { surface, .. } = &self.target {
+            surface.configure(&self.device, &self.config);
+        }
+    }
 }
 
 impl App {
@@ -452,6 +475,7 @@ impl App {
         }
         self.last_title = Instant::now();
         let Some(g) = &self.gpu else { return };
+        let Some(window) = g.window() else { return };
         let mut ft = self.frame_times.clone();
         ft.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let avg = if ft.is_empty() { 0.0 } else { ft.iter().sum::<f32>() / ft.len() as f32 };
@@ -461,7 +485,7 @@ impl App {
         let mat = mats.iter().find(|m| m.id == PLACEABLE[self.mat_idx]).map(|m| m.name).unwrap_or("?");
         let p = self.cam.pos * voxel_core::voxel_size_m();
         let modes = ["", " [adım ısı haritası]", " [normaller]", " [derinlik]", " [yüzey rengi]"];
-        g.window.set_title(&format!(
+        window.set_title(&format!(
             "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | {} | malzeme: {} | fırça r={}{} | rev {} | upload {} B | düşen {} (toplam kopan {}){}{} {}",
             if avg > 0.0 { 1000.0 / avg } else { 0.0 },
             avg,
@@ -486,13 +510,13 @@ impl App {
     }
 
     fn set_capture(&mut self, on: bool) {
-        if let Some(g) = &self.gpu {
+        if let Some(window) = self.gpu.as_ref().and_then(Gpu::window) {
             if on {
-                let _ = g.window.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| g.window.set_cursor_grab(CursorGrabMode::Locked));
-                g.window.set_cursor_visible(false);
+                let _ = window.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked));
+                window.set_cursor_visible(false);
             } else {
-                let _ = g.window.set_cursor_grab(CursorGrabMode::None);
-                g.window.set_cursor_visible(true);
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
             }
         }
         self.captured = on;
@@ -562,22 +586,31 @@ impl App {
         self.sync_looks();
         self.update_title();
         let Some(g) = &mut self.gpu else { return };
-        let frame = match g.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                g.surface.configure(&g.device, &g.config);
-                return;
-            }
-            Err(e) => {
-                eprintln!("surface error: {e:?}");
-                return;
-            }
+        let (frame, view) = match &g.target {
+            Target::Window { surface, .. } => match surface.get_current_texture() {
+                Ok(f) => {
+                    let view = f.texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    (Some(f), view)
+                }
+                Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                    g.reconfigure();
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("surface error: {e:?}");
+                    return;
+                }
+            },
+            Target::Offscreen { tex } => (None, tex.create_view(&wgpu::TextureViewDescriptor::default())),
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let aspect = g.config.width as f32 / g.config.height.max(1) as f32;
         g.renderer.render(&g.device, &g.queue, &view, &self.cam, aspect, &self.settings, self.frame);
-        g.window.pre_present_notify();
-        frame.present();
+        if let Some(frame) = frame {
+            if let Some(w) = g.window() {
+                w.pre_present_notify();
+            }
+            frame.present();
+        }
         self.frame = self.frame.wrapping_add(1);
     }
 
@@ -683,7 +716,7 @@ impl App {
                 if let Some(g) = &mut self.gpu {
                     g.config.present_mode =
                         if g.config.present_mode == wgpu::PresentMode::AutoVsync { wgpu::PresentMode::AutoNoVsync } else { wgpu::PresentMode::AutoVsync };
-                    g.surface.configure(&g.device, &g.config);
+                    g.reconfigure();
                 }
             }
             KeyCode::KeyP => {
@@ -755,7 +788,7 @@ impl ApplicationHandler for App {
             renderer.render_scale = self.start_scale;
             renderer.resize(&device, (config.width, config.height));
         }
-        self.gpu = Some(Gpu { window, surface, device, queue, config, renderer, adapter_info: info });
+        self.gpu = Some(Gpu { target: Target::Window { window, surface }, device, queue, config, renderer, adapter_info: info });
         self.last_frame = Instant::now();
         self.looks_applied = None;
         self.sync_looks();
@@ -768,7 +801,7 @@ impl ApplicationHandler for App {
                 if let Some(g) = &mut self.gpu {
                     g.config.width = s.width.max(1);
                     g.config.height = s.height.max(1);
-                    g.surface.configure(&g.device, &g.config);
+                    g.reconfigure();
                     g.renderer.resize(&g.device, (g.config.width, g.config.height));
                 }
             }
@@ -834,8 +867,8 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(g) = &self.gpu {
-            g.window.request_redraw();
+        if let Some(w) = self.gpu.as_ref().and_then(Gpu::window) {
+            w.request_redraw();
         }
     }
 }
@@ -1015,30 +1048,10 @@ fn shots(dir: &str, only_far: bool) {
 
         // close-ups: no brush preview tinting the cells around the crosshair
         let brush = std::mem::replace(&mut app.brush, 0);
-        let ground = |x: f32, z: f32| voxel_core::gen::column(&app.params, x as i32, z as i32).0 as f32;
-        let wood = |mt: u16| matches!(mt, ids::LOG | ids::BARK_BIRCH | ids::BARK_PINE);
         // inside the woods: the spot with the most trunks around at chest height
-        let mut best = (0, Vec3::ZERO);
-        for k in 0..400 {
-            let (x, z) = (size.x as f32 * (0.15 + 0.7 * (k % 20) as f32 / 19.0), size.z as f32 * (0.15 + 0.7 * (k / 20) as f32 / 19.0));
-            let eye = Vec3::new(x, ground(x, z) + 1.6 * m, z);
-            if app.sim.world.material(eye.as_ivec3()) != AIR {
-                continue;
-            }
-            let mut n = 0;
-            for dz in -6..=6 {
-                for dx in -6..=6 {
-                    let q = Vec3::new(x + dx as f32 * 0.8 * m, 0.0, z + dz as f32 * 0.8 * m);
-                    let y = ground(q.x, q.z) + 1.2 * m;
-                    n += wood(app.sim.world.material(IVec3::new(q.x as i32, y as i32, q.z as i32))) as i32;
-                }
-            }
-            if n > best.0 {
-                best = (n, eye);
-            }
-        }
+        let best = play::densest_woods(&app);
         if best.0 > 0 {
-            let eye = best.1;
+            let eye = best.1 + Vec3::Y * 1.6 * m;
             take(&mut app, &mut renderer, "15_orman_ici", Camera::look_at(eye, eye + Vec3::new(4.0, -0.5, 2.0) * m, 75.0), 0);
         }
         // the flower meadow and a toadstool: top materials along a spiral from the centre
@@ -1826,6 +1839,11 @@ fn main() {
     voxel_core::set_res(r);
     if args.iter().any(|a| a == "--bench") {
         bench();
+        return;
+    }
+    if args.iter().any(|a| a == "--play") {
+        // --record DIR: also write every third frame (slower: measure without it)
+        play::play(args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str));
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "forest")) {

@@ -120,6 +120,14 @@ pub fn blocks_ray(m: MaterialId) -> bool {
     m != ids::AIR && m != ids::WATER
 }
 
+/// Does this material stop the walking player? Everything that stops a ray
+/// except foliage: the player walks through leaves, flowers and reeds (they
+/// still stop rays, cast shadows, can be dug and fall with what holds them).
+#[inline]
+pub fn blocks_player(m: MaterialId) -> bool {
+    blocks_ray(m) && !is_foliage(m)
+}
+
 /// Foliage (see [`Material::foliage`]) without building the catalog.
 #[inline]
 pub fn is_foliage(m: MaterialId) -> bool {

@@ -55,6 +55,7 @@ struct LookOut {
 const LOOK_LUT_ROWS: f32 = 64.0;
 const LOOK_NOISE_TEXELS: f32 = 64.0;
 const MAT_FLAG_LOOK: u32 = 1u;
+const MAT_FLAG_FOLIAGE: u32 = 2u;
 
 // The noise volume holds four blobs across; it is tilted against the grid
 // so its repeat (every 4 × size) does not line up with the cells.
@@ -225,10 +226,12 @@ fn cell_at(p: vec3<f32>, step: vec3<i32>) -> vec3<i32> {
 }
 
 fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
-    return trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u);
+    return trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u, 0.0);
 }
 
-fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase: u32) -> Hit {
+// `near`: foliage cells entered closer than this are passed through (the
+// camera ray of a player walking through leaves); 0 for every other ray.
+fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase: u32, near: f32) -> Hit {
     var h: Hit;
     h.hit = false;
     h.limit = false;
@@ -313,7 +316,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                 steps += 1u;
                 if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
                 let m = cell_mat(entry, c);
-                if (blocks_ray(m)) {
+                if (blocks_ray(m) && (tc >= near || (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u)) {
                     h.hit = true;
                     h.cell = base + c;
                     h.normal = n;
@@ -783,7 +786,7 @@ fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, any: boo
         if (flat) {
             h = trace_flat(lo, ld, max_steps, b.dims.xyz, ib & ~FLAT_BIT);
         } else {
-            h = trace_grid(lo, ld, max_steps, b.dims.xyz, ib);
+            h = trace_grid(lo, ld, max_steps, b.dims.xyz, ib, 0.0);
         }
         if (h.hit && h.t < best.h.t) {
             best.hit = true;
@@ -816,7 +819,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun = normalize(P.sun_dir.xyz);
     let time = P.sun_dir.w;
 
-    var h = trace(o, dir, max_steps);
+    // the leaves right around the eye are not drawn (walking through a bush)
+    var h = trace_grid(o, dir, max_steps, P.grid_dims.xyz, 0u, 3.0 * dm);
     let mode = P.misc.x;
     // moving bodies: nearest hit wins; shading then runs in the body's frame
     let bh = trace_bodies(o, dir, max_steps, select(INF, h.t, h.hit), false);
