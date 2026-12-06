@@ -47,13 +47,14 @@ fn placed_water_counts_at_1_25cm() {
 }
 
 /// The placement guard scales with the voxel size: at 1.25 cm the player is
-/// 48 cells wide and 136 tall, and a block at the shoulder is refused.
+/// 48 cells wide and 132 tall, and a block at the shoulder is refused.
 #[test]
 fn placement_guard_at_1_25cm() {
     voxel_core::set_res(R);
     let p = voxel_core::player::Player::new(voxel_core::glam::Vec3::new(100.0, 50.0, 100.0));
     assert!(p.overlaps_cells(&[IVec3::new(77, 60, 100)]), "shoulder, 23 cells out");
-    assert!(p.overlaps_cells(&[IVec3::new(100, 185, 100)]), "head, 135 cells up");
+    assert!(p.overlaps_cells(&[IVec3::new(100, 181, 100)]), "head, 131 cells up");
+    assert!(!p.overlaps_cells(&[IVec3::new(100, 182, 100)]), "on the head");
     assert!(!p.overlaps_cells(&[IVec3::new(75, 60, 100)]), "beside the body");
 }
 

@@ -1,7 +1,8 @@
 //! Plants and stones of the landscape.
 //!
-//! Five kinds of tree built from tapered limbs and ragged leaf clumps (oak,
-//! pine, birch, blossoming cherry, autumn maple), bushes with berries,
+//! Seven kinds of tree built from tapered limbs and ragged leaf clumps (oak,
+//! pine, birch, blossoming cherry, autumn maple, old plane trees with thick,
+//! sometimes hollow trunks, weeping willows by the water), bushes with berries,
 //! mossy boulders, fallen logs with mushrooms, drifts of flowers, reeds and
 //! cattails along the water. Everything is a list of shapes fixed
 //! by the seed, placed in 10 cm units so the layout is the same at every
@@ -34,6 +35,11 @@ enum Shape {
         dome: bool,
     },
     Cell(IVec3),
+    /// Axis-aligned box [lo, hi) in cells (cell centres inside).
+    Box {
+        lo: Vec3,
+        hi: Vec3,
+    },
 }
 
 /// How a shape writes: `Solid` replaces anything (wood, stone: roots and
@@ -42,6 +48,9 @@ enum Shape {
 enum Rule {
     Solid,
     Fill,
+    /// Replaces anything but wood (reeds rooted in the bank and the water,
+    /// next to a willow's roots).
+    Reed,
 }
 
 /// A second material on part of a shape.
@@ -71,8 +80,13 @@ pub struct Flora {
     prims: Vec<Prim>,
     cols: Vec<Vec<u32>>,
     nx: i32,
-    /// Number of trees of each kind: oak, pine, birch, cherry, maple.
-    pub trees: [usize; 5],
+    /// Number of trees of each kind: oak, pine, birch, cherry, maple, plane, willow.
+    pub trees: [usize; 7],
+    /// Old plane trees with a hollow foot (their bases, cells) and the
+    /// azimuth their doorway faces.
+    pub hollows: Vec<(Vec3, f32)>,
+    /// Willows (their bases, cells) and the azimuth of the water.
+    pub willows: Vec<(Vec3, f32)>,
     /// Toadstool clusters under trees (global cells), for the stills.
     pub toadstools: Vec<Vec3>,
     /// Maples of each growth form: upright, forked, one-sided.
@@ -132,6 +146,7 @@ impl Builder {
             }
             Shape::Blob { c, r, .. } => ((c - r - Vec3::ONE).floor().as_ivec3(), (c + r + Vec3::ONE).ceil().as_ivec3()),
             Shape::Cell(p) => (p, p + IVec3::ONE),
+            Shape::Box { lo, hi } => (lo.floor().as_ivec3(), hi.ceil().as_ivec3()),
         };
         self.seed = self.seed.wrapping_add(0x9E37_79B9);
         self.prims.push(Prim { shape, mat, rule, extra, seed: self.seed, lo, hi });
@@ -149,6 +164,16 @@ impl Builder {
 
     fn cell(&mut self, p: IVec3, mat: MaterialId) {
         self.push(Shape::Cell(p), mat, Rule::Fill, Extra::None);
+    }
+
+    /// Replace whatever is in the box (air carves, earth fills).
+    fn solid_box(&mut self, lo: Vec3, hi: Vec3, mat: MaterialId) {
+        self.push(Shape::Box { lo, hi }, mat, Rule::Solid, Extra::None);
+    }
+
+    /// Carve along a capsule (hollows, doorways).
+    fn carve(&mut self, a: Vec3, b: Vec3, r: f32) {
+        self.push(Shape::Limb { a, b, ra: r, rb: r }, AIR_ID, Rule::Solid, Extra::None);
     }
 }
 
@@ -228,11 +253,16 @@ pub enum MapleForm {
 
 /// A branch from `a` along `d`, bending by `bend` halfway: (middle, end).
 fn bough(b: &mut Builder, a: Vec3, d: Vec3, len: f32, ra: f32, rb: f32, bend: Vec3) -> (Vec3, Vec3) {
+    bough_of(b, a, d, len, ra, rb, bend, LOG)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bough_of(b: &mut Builder, a: Vec3, d: Vec3, len: f32, ra: f32, rb: f32, bend: Vec3, mat: MaterialId) -> (Vec3, Vec3) {
     let mid = a + d * len * 0.5;
     let end = mid + (d + bend).normalize() * len * 0.5;
     let rm = (ra + rb) * 0.5;
-    b.limb(a, mid, ra, rm, LOG);
-    b.limb(mid, end, rm, rb, LOG);
+    b.limb(a, mid, ra, rm, mat);
+    b.limb(mid, end, rm, rb, mat);
     (mid, end)
 }
 
@@ -471,6 +501,146 @@ fn cherry(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32) {
 }
 
 /// Low shrub of a few clumps; some carry berries.
+/// Old plane tree: a short bole well over a metre thick on buttress roots,
+/// three or four massive limbs from above head height and a broad crown of
+/// big leaf masses, twice as tall as the other trees. A `hollow` one has a
+/// cavity in its foot, open on one side, that a crouching player fits into.
+fn plane(b: &mut Builder, rng: &mut Rng, base: Vec3, hollow: bool, side: Option<u32>) -> f32 {
+    let m = b.m;
+    let up = Vec3::Y;
+    let r0 = if hollow { range(rng, 0.74, 0.86) } else { range(rng, 0.5, 0.74) } * m;
+    let bole = range(rng, 2.3, 3.0) * m;
+    let lean = dir(rng.f32() * TAU, 0.0) * range(rng, 0.1, 0.3) * m;
+    let mid = base + up * bole * 0.5 + lean * 0.4 + dir(rng.f32() * TAU, 0.0) * 0.08 * m;
+    let top = base + up * bole + lean;
+    // the foot flares out, the bole narrows a little up to the limbs
+    b.limb(base - up * 0.4 * m, base + up * 0.6 * m, r0 * 1.3, r0, BARK_PLANE);
+    b.limb(base + up * 0.5 * m, mid, r0, r0 * 0.9, BARK_PLANE);
+    b.limb(mid, top, r0 * 0.9, r0 * 0.78, BARK_PLANE);
+    // a doorway on one of the four sides (axis-aligned, so its floor can be
+    // levelled with a box), between two buttresses
+    let k = rng.next_u32() % 4;
+    let door = side.unwrap_or(k) as f32 * TAU / 4.0;
+    let roots = 5 + (rng.next_u32() % 3) as usize;
+    let az0 = door + TAU / (2.0 * roots as f32);
+    for i in 0..roots {
+        let az = az0 + i as f32 * TAU / roots as f32 + range(rng, -0.15, 0.15);
+        let start = base + up * 0.75 * m + dir(az, 0.0) * r0 * 0.5;
+        let end = base + dir(az, 0.0) * (r0 + range(rng, 0.8, 1.4) * m) - up * 0.15 * m;
+        b.limb(start, end, r0 * 0.55, 0.04 * m, BARK_PLANE);
+    }
+    // scaffold limbs leaving the bole at different heights and spreading
+    // wide, each with side boughs alternating along it; leaf masses on the
+    // ends of all of them
+    let limbs = 3 + (rng.next_u32() % 2) as usize;
+    let laz0 = rng.f32() * TAU;
+    for i in 0..limbs {
+        let az = laz0 + i as f32 * TAU / limbs as f32 + range(rng, -0.3, 0.3);
+        let d = dir(az, range(rng, 0.3, 0.65));
+        let len = range(rng, 3.0, 4.2) * m;
+        let start = top - up * range(rng, 0.0, 0.6) * m;
+        let (lmid, end) = bough_of(b, start, d, len, r0 * 0.42, r0 * 0.1, up * 0.4, BARK_PLANE);
+        let flip = if rng.f32() < 0.5 { 1.0 } else { -1.0 };
+        for (k, t) in [0.4f32, 0.65, 0.9].into_iter().enumerate() {
+            let at = if t < 0.5 { start + (lmid - start) * (t / 0.5) } else { lmid + (end - lmid) * ((t - 0.5) / 0.5) };
+            let s = if k % 2 == 0 { flip } else { -flip };
+            let sd = (dir(az + s * range(rng, 0.8, 1.3), 0.0) + up * range(rng, 0.25, 0.7)).normalize();
+            let sl = range(rng, 1.4, 2.2) * m * (1.2 - t * 0.4);
+            let (smid, se) = bough_of(b, at, sd, sl, r0 * 0.16 * (1.3 - t * 0.6), 0.025 * m, up * 0.3, BARK_PLANE);
+            // a twig off the side bough, for a less even outline
+            let td = (sd + dir(az - s * 0.9, 0.0) * 0.8 + up * 0.3).normalize();
+            let te = smid + td * sl * range(rng, 0.35, 0.5);
+            b.limb(smid, te, 0.03 * m, 0.02 * m, BARK_PLANE);
+            let cr = range(rng, 0.75, 1.0) * m;
+            b.leaves(te + up * 0.1 * m, Vec3::new(cr, cr * 0.65, cr), LEAVES);
+            let cr = range(rng, 0.95, 1.25) * m;
+            b.leaves(se + up * 0.15 * m, Vec3::new(cr, cr * 0.65, cr), LEAVES);
+        }
+        let cr = range(rng, 1.1, 1.4) * m;
+        b.leaves(end + up * 0.2 * m, Vec3::new(cr, cr * 0.65, cr), LEAVES);
+    }
+    // a short leader up the middle carries the top mass
+    let crown = top + up * 2.4 * m + dir(rng.f32() * TAU, 0.0) * 0.3 * m;
+    b.limb(top - up * 0.3 * m, crown, r0 * 0.32, 0.05 * m, BARK_PLANE);
+    let cr = range(rng, 1.3, 1.7) * m;
+    b.leaves(crown, Vec3::new(cr, cr * 0.6, cr), LEAVES);
+    if hollow {
+        // the cavity: a shaft up the middle, rounded at the top
+        let rc = r0 - 0.22 * m;
+        // follow the bole's axis as it leans, narrowing towards the top, so
+        // the walls stay about a quarter metre thick all the way up
+        let axis = |y: f32| {
+            if y < mid.y - base.y {
+                base + (mid - base) * (y / (mid.y - base.y))
+            } else {
+                mid + (top - mid) * ((y - (mid.y - base.y)) / (top.y - mid.y))
+            }
+        };
+        // straight walls down to the floor: the shaft's rounded end goes
+        // into the ground, which is then levelled again inside the trunk
+        let (lo, hi) = (axis(0.0) - up * rc, axis(1.7 * m));
+        b.push(Shape::Limb { a: lo, b: hi, ra: rc, rb: rc * 0.85 }, AIR_ID, Rule::Solid, Extra::None);
+        // (only under the shaft: on a slope a wider box would stand out of
+        // the ground below the tree)
+        let q = Vec3::new(rc, 0.0, rc);
+        b.solid_box(base - q - up * (rc + 0.1 * m), base + q, DIRT);
+        // the doorway: square below, arched above, through the wall
+        let out = dir(door, 0.0);
+        let side = Vec3::new(out.z.abs(), 0.0, out.x.abs()) * 0.36 * m;
+        let a = base - side;
+        let c = base + side + out * (r0 + 0.35 * m) + up * 1.0 * m;
+        b.solid_box(a.min(c), a.max(c), AIR_ID);
+        b.carve(base + up * 1.0 * m, base + up * 1.0 * m + out * (r0 + 0.2 * m), 0.36 * m);
+    }
+    door
+}
+
+/// Weeping willow by the water: a short trunk leaning towards the water
+/// (`water`: its azimuth), arching limbs, and curtains of leafy strands
+/// hanging from their ends nearly to the ground.
+fn willow(b: &mut Builder, rng: &mut Rng, base: Vec3, water: f32) {
+    let m = b.m;
+    let up = Vec3::Y;
+    let r0 = range(rng, 0.2, 0.28) * m;
+    let h = range(rng, 1.6, 2.2) * m;
+    let lean = dir(water + range(rng, -0.4, 0.4), 0.0) * range(rng, 0.35, 0.8) * m;
+    let top = base + up * h + lean;
+    b.limb(base - up * 0.3 * m, base + up * h * 0.5 + lean * 0.3, r0 * 1.15, r0 * 0.9, LOG);
+    b.limb(base + up * h * 0.5 + lean * 0.3, top, r0 * 0.9, r0 * 0.7, LOG);
+    for i in 0..4 {
+        let az = i as f32 * TAU / 4.0 + range(rng, -0.4, 0.4);
+        let end = base + dir(az, 0.0) * range(rng, 0.4, 0.7) * m - up * 0.12 * m;
+        b.limb(base + up * 0.15 * m, end, r0 * 0.5, 0.03 * m, LOG);
+    }
+    let limbs = 5 + (rng.next_u32() % 3) as usize;
+    let az0 = rng.f32() * TAU;
+    for i in 0..limbs {
+        let az = az0 + i as f32 * TAU / limbs as f32 + range(rng, -0.3, 0.3);
+        let d = dir(az, range(rng, 0.6, 1.0));
+        let len = range(rng, 1.7, 2.5) * m;
+        // arching: up and out, then over
+        let (_, end) = bough(b, top - up * range(rng, 0.0, 0.3) * m, d, len, r0 * 0.45, 0.03 * m, -up * 0.9 + dir(az, 0.0) * 0.4);
+        let c = end + up * 0.1 * m;
+        let cr = range(rng, 0.65, 0.85) * m;
+        b.leaves(c, Vec3::new(cr, cr * 0.55, cr), LEAVES_WILLOW);
+        // the curtain: strands from under the clump, swaying a little apart
+        let strands = 9 + (rng.next_u32() % 5) as usize;
+        for k in 0..strands {
+            let a = k as f32 * TAU / strands as f32 + range(rng, -0.3, 0.3);
+            // rooted well inside the clump (its ragged edge may eat the rim)
+            let s = c + dir(a, 0.0) * cr * range(rng, 0.2, 0.55) - up * cr * 0.1;
+            let bottom = (base.y + range(rng, 0.2, 1.2) * m).min(s.y - 0.4 * m);
+            let mid = Vec3::new(s.x, (s.y + bottom) * 0.5, s.z) + dir(a, 0.0) * range(rng, 0.05, 0.2) * m;
+            let e = Vec3::new(mid.x, bottom, mid.z) + dir(rng.f32() * TAU, 0.0) * range(rng, 0.0, 0.12) * m;
+            let rs = 0.03 * m;
+            b.push(Shape::Limb { a: s, b: mid, ra: rs, rb: rs * 0.85 }, LEAVES_WILLOW, Rule::Fill, Extra::None);
+            b.push(Shape::Limb { a: mid, b: e, ra: rs * 0.85, rb: rs * 0.6 }, LEAVES_WILLOW, Rule::Fill, Extra::None);
+        }
+    }
+    let cr = range(rng, 0.7, 0.9) * m;
+    b.leaves(top + up * 0.45 * m, Vec3::new(cr, cr * 0.6, cr), LEAVES_WILLOW);
+}
+
 fn bush(b: &mut Builder, rng: &mut Rng, base: Vec3) {
     let m = b.m;
     let leaf = if rng.f32() < 0.6 { LEAVES } else { LEAVES_BIRCH };
@@ -569,15 +739,16 @@ fn reed(b: &mut Builder, rng: &mut Rng, foot: Vec3) {
     let h = range(rng, 0.6, 1.15) * m;
     let lean = dir(rng.f32() * TAU, 0.0) * range(rng, 0.02, 0.12) * m;
     let top = foot + Vec3::Y * h + lean;
-    b.limb(foot - Vec3::Y * 0.1 * m, top, 0.012 * m, 0.006 * m, REED);
+    let mut stalk = |a: Vec3, b_: Vec3, ra: f32, rb: f32, mat: MaterialId| b.push(Shape::Limb { a, b: b_, ra, rb }, mat, Rule::Reed, Extra::None);
+    stalk(foot - Vec3::Y * 0.1 * m, top, 0.012 * m, 0.006 * m, REED);
     if rng.f32() < 0.35 {
         let d = (top - foot).normalize();
         let a = top - d * 0.2 * m;
-        b.limb(a, a + d * 0.13 * m, 0.024 * m, 0.022 * m, CATTAIL);
+        stalk(a, a + d * 0.13 * m, 0.024 * m, 0.022 * m, CATTAIL);
     }
     // a blade leaning out
     let blade = foot + (top - foot) * 0.2; // on the stalk's axis
-    b.limb(blade, blade + dir(rng.f32() * TAU, range(rng, 0.9, 1.2)) * h * 0.6, 0.008 * m, 0.004 * m, REED);
+    stalk(blade, blade + dir(rng.f32() * TAU, range(rng, 0.9, 1.2)) * h * 0.6, 0.008 * m, 0.004 * m, REED);
 }
 
 /// Everything, in a fixed order. `avoid` keeps trees, rocks and logs out of
@@ -602,7 +773,9 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
         (x, z, rng, own)
     };
     let cell_xz = |x: f32, z: f32| ((x * rf) as i32, (z * rf) as i32);
-    let mut trees = [0usize; 5];
+    let mut trees = [0usize; 7];
+    let mut hollows = vec![];
+    let mut willows = vec![];
     let mut maple_forms = [0usize; 3];
     let mut toadstools = vec![];
     // the direction of the most open ground 6 m round (x, z), and how much
@@ -620,6 +793,58 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
         (az, hi - lo)
     };
 
+    // the big trees first; the others keep clear of them (bases and how
+    // far, in cells)
+    let mut big: Vec<(Vec3, f32)> = vec![];
+    // old plane trees, alone in the open or at the edge of the woods
+    let g = 110;
+    for gz in 0..size.z / g {
+        for gx in 0..size.x / g {
+            let (x, z, mut rng, own) = slot(0x91A, gx, gz, g);
+            b.begin(own);
+            let (cx, cz) = cell_xz(x, z);
+            let (ground, top) = column(p, cx, cz);
+            if top != GRASS || ground <= wl + 10 * r || blocked(cx, cz, 45 * r) || forest(x, z) > 0.55 || rng.f32() > 0.6 {
+                continue;
+            }
+            let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
+            let hollow = rng.f32() < 0.5;
+            let door = plane(&mut b, &mut rng, base, hollow, None);
+            if hollow {
+                hollows.push((base, door));
+            }
+            trees[5] += 1;
+            big.push((base, 45.0 * rf));
+        }
+    }
+    // willows on the low banks, leaning over the water
+    let g = 40;
+    for gz in 0..size.z / g {
+        for gx in 0..size.x / g {
+            let (x, z, mut rng, own) = slot(0x5A1, gx, gz, g);
+            b.begin(own);
+            let (cx, cz) = cell_xz(x, z);
+            let (ground, top) = column(p, cx, cz);
+            let bank = (top == GRASS || top == SAND) && ground > wl + 2 * r && ground <= wl + 20 * r;
+            if !bank || blocked(cx, cz, 35 * r) || rng.f32() > 0.7 {
+                continue;
+            }
+            let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
+            if big.iter().any(|(q, d)| q.distance(base) < *d) {
+                continue;
+            }
+            // the water lies where the ground is lowest 3 m round
+            let water = (0..8)
+                .map(|i| i as f32 * TAU / 8.0)
+                .min_by_key(|a| column(p, (base.x + a.cos() * 30.0 * rf) as i32, (base.z + a.sin() * 30.0 * rf) as i32).0)
+                .unwrap_or(0.0);
+            willow(&mut b, &mut rng, base, water);
+            willows.push((base, water));
+            trees[6] += 1;
+            big.push((base, 28.0 * rf));
+        }
+    }
+
     // trees
     let g = 26;
     for gz in 0..size.z / g {
@@ -636,6 +861,9 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
                 continue;
             }
             let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
+            if big.iter().any(|(q, d)| q.distance(base) < *d) {
+                continue;
+            }
             // inside the woods trees shed their low branches: taller trunks,
             // crowns above head height; out in the open they stay low and wide
             let woods = smoothstep(0.5, 0.68, f);
@@ -803,11 +1031,20 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
         }
     }
 
-    index(p, b.prims, trees, maple_forms, toadstools)
+    index(p, b.prims, trees, maple_forms, toadstools, hollows, willows)
 }
 
 /// Shapes per chunk column, in list order.
-fn index(p: &GenParams, prims: Vec<Prim>, trees: [usize; 5], maple_forms: [usize; 3], toadstools: Vec<Vec3>) -> Flora {
+#[allow(clippy::too_many_arguments)]
+fn index(
+    p: &GenParams,
+    prims: Vec<Prim>,
+    trees: [usize; 7],
+    maple_forms: [usize; 3],
+    toadstools: Vec<Vec3>,
+    hollows: Vec<(Vec3, f32)>,
+    willows: Vec<(Vec3, f32)>,
+) -> Flora {
     let (nx, nz) = (p.chunks.x, p.chunks.z);
     let mut cols = vec![vec![]; (nx * nz) as usize];
     for (i, pr) in prims.iter().enumerate() {
@@ -818,7 +1055,7 @@ fn index(p: &GenParams, prims: Vec<Prim>, trees: [usize; 5], maple_forms: [usize
             }
         }
     }
-    Flora { prims, cols, nx, trees, toadstools, maple_forms }
+    Flora { prims, cols, nx, trees, toadstools, maple_forms, hollows, willows }
 }
 
 /// What the specimen scene shows, left to right (see [`specimens`]).
@@ -838,14 +1075,33 @@ pub const SPECIMENS: &[&str] = &[
     "meşe",
     "çam",
     "kiraz",
+    "çınar",
+    "çınar kovuklu",
+    "söğüt",
 ];
 
-/// Distance between specimens, in 10 cm units.
-pub const SPECIMEN_GAP: i32 = 70;
+/// Room each specimen gets along the row, in 10 cm units.
+pub fn specimen_width(i: usize) -> i32 {
+    match i {
+        15 | 16 => 130,
+        17 => 90,
+        _ => 70,
+    }
+}
+
+/// Centre of specimen `i` along the row and the row's length, 10 cm units.
+pub fn specimen_x(i: usize) -> i32 {
+    (0..i).map(specimen_width).sum::<i32>() + specimen_width(i) / 2
+}
+
+pub fn specimen_row() -> i32 {
+    (0..SPECIMENS.len()).map(specimen_width).sum()
+}
 
 /// Trees in a row on flat ground for comparing shapes ([`SPECIMENS`]): 12
-/// maples (four of each form, their own seeds), then an oak, a pine and a
-/// cherry. One-sided maples reach towards +x, across the camera's view. `bare`
+/// maples (four of each form, their own seeds), then an oak, a pine, a
+/// cherry, two plane trees (the second hollow, its doorway towards -z: the
+/// camera) and a willow. One-sided maples reach towards +x, across the camera's view. `bare`
 /// leaves the leaves out. Returns the plants and each tree's base (cells).
 pub fn specimens(p: &GenParams, bare: bool) -> (Flora, Vec<Vec3>) {
     let rf = p.res as f32;
@@ -854,13 +1110,14 @@ pub fn specimens(p: &GenParams, bare: bool) -> (Flora, Vec<Vec3>) {
     for i in 0..SPECIMENS.len() {
         bases.push(specimen(&mut b, p, i));
     }
-    (index(p, b.prims, [1, 1, 0, 1, 12], [4, 4, 4], vec![]), bases)
+    let (hollow, willow) = ((bases[16], 3.0 * TAU / 4.0), (bases[17], 0.0));
+    (index(p, b.prims, [1, 1, 0, 1, 12, 2, 1], [4, 4, 4], vec![], vec![hollow], vec![willow]), bases)
 }
 
 /// Specimen `i` into `b`; its base.
 fn specimen(b: &mut Builder, p: &GenParams, i: usize) -> Vec3 {
     let z = (p.size().z / 2) as f32;
-    let x = ((i as i32 * SPECIMEN_GAP + SPECIMEN_GAP / 2) * p.res) as f32 + 0.5;
+    let x = (specimen_x(i) * p.res) as f32 + 0.5;
     let (ground, _) = column(p, x as i32, z as i32);
     let base = Vec3::new(x, ground as f32, z + 0.5);
     let own = hash2(p.seed ^ 0x5BEC, i as i32, 0);
@@ -874,7 +1131,12 @@ fn specimen(b: &mut Builder, p: &GenParams, i: usize) -> Vec3 {
         }
         12 => oak(b, &mut rng, base, 0.0, None),
         13 => pine(b, &mut rng, base, 0.0),
-        _ => cherry(b, &mut rng, base, 0.0),
+        14 => cherry(b, &mut rng, base, 0.0),
+        // the hollow one's doorway faces the camera (-z: the fourth side)
+        15 | 16 => {
+            plane(b, &mut rng, base, i == 16, Some(3));
+        }
+        _ => willow(b, &mut rng, base, 0.0),
     }
     base
 }
@@ -906,7 +1168,12 @@ impl Flora {
                         let q = IVec3::new(x, y, z);
                         let Some(m) = pr.material_at(q) else { continue };
                         let l = IVec3::new(x - x0, y % CHUNK, z - z0);
-                        if pr.rule == Rule::Solid || ch.get(l) == AIR_ID {
+                        let ok = match pr.rule {
+                            Rule::Solid => true,
+                            Rule::Fill => ch.get(l) == AIR_ID,
+                            Rule::Reed => !matches!(ch.get(l), LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE),
+                        };
+                        if ok {
                             ch.set(l, m);
                         }
                     }
@@ -931,6 +1198,7 @@ impl Prim {
         let pc = q.as_vec3() + Vec3::splat(0.5);
         match self.shape {
             Shape::Cell(c) => (c == q).then_some(self.mat),
+            Shape::Box { lo, hi } => (pc.cmpge(lo).all() && pc.cmplt(hi).all()).then_some(self.mat),
             Shape::Limb { a, b, ra, rb } => {
                 let ab = b - a;
                 let t = ((pc - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
@@ -1020,6 +1288,35 @@ mod tests {
         }
     }
 
+    /// A crouching player walks into the hollow plane tree through its
+    /// doorway and stands up inside; standing it does not get in.
+    #[test]
+    fn hollow_plane_fits_a_crouching_player() {
+        use crate::player::Player;
+        // at 10 cm (the player's size follows the process-wide resolution;
+        // tests/res4.rs walks in at 2.5 cm)
+        let p = GenParams::specimens(1, false);
+        let world = generate_world(&p);
+        let (f, bases) = specimens(&p, false);
+        let base = f.hollows[0].0;
+        assert_eq!(base, bases[16]);
+        let walk = |crouch: bool| {
+            let mut pl = Player::new(base - Vec3::Z * 25.0);
+            let none = |_: Vec3, _: Vec3| false;
+            pl.crouch(&world, &none, crouch);
+            for _ in 0..240 {
+                pl.step(&world, Vec3::Z * 12.0, false, 1.0 / 60.0);
+            }
+            pl
+        };
+        let mut pl = walk(true);
+        assert!((pl.pos.z - base.z).abs() < 4.0 && (pl.pos.y - base.y).abs() < 1.0, "inside the hollow: {} (base {base})", pl.pos);
+        pl.crouch(&world, &|_, _| false, false);
+        assert!(!pl.crouching, "room to stand up inside");
+        let pl = walk(false);
+        assert!(base.z - pl.pos.z > 5.0, "standing it stops at the doorway: {}", pl.pos);
+    }
+
     /// Plants come in one piece: every leaf, flower and reed joins (through
     /// foliage) something that carries, and every piece of wood joins
     /// something else that carries through wood. Nothing is left floating
@@ -1029,7 +1326,7 @@ mod tests {
         use crate::material::{blocks_ray, is_foliage};
         let p = GenParams::default();
         let world = generate_world(&p);
-        let wood = |m: MaterialId| matches!(m, LOG | BARK_BIRCH | BARK_PINE);
+        let wood = |m: MaterialId| matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE);
         let size = p.size();
         let mut seen = std::collections::HashSet::new();
         let (mut loose, mut floating) = (vec![], vec![]);

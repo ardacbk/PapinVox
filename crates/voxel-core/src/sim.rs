@@ -31,6 +31,26 @@ pub enum Command {
         dir: Vec3,
         speed: f32,
     },
+    /// The player holds `body` with its centre of mass at `target` (global
+    /// cells) this tick; see [`crate::physics::Physics::hold`].
+    Hold {
+        body: u64,
+        target: Vec3,
+    },
+    /// The player throws `body` along `dir` (a unit vector) at up to `speed` m/s.
+    Throw {
+        body: u64,
+        dir: Vec3,
+        speed: f32,
+    },
+}
+
+/// What the player does to a body this tick (applied with the bodies in sync).
+#[derive(Clone, Copy, Debug)]
+enum Nudge {
+    Push(u64, Vec3, Vec3, f32),
+    Hold(u64, Vec3),
+    Throw(u64, Vec3, f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,7 +172,7 @@ pub struct Sim {
     /// Cells changed by each accepted edit (for undo).
     history: std::collections::HashMap<u64, UndoRuns>,
     /// Pushes from this tick's commands, applied once the bodies are in sync.
-    pushes: Vec<(u64, Vec3, Vec3, f32)>,
+    pushes: Vec<Nudge>,
     /// The latest tiny parts that crumbled away (for the effects).
     pub crumbs: Vec<Crumb>,
     crumb_serial: u64,
@@ -344,7 +364,15 @@ impl Sim {
                 }
                 Command::Push { body, at, dir, speed } => {
                     self.counters.commands_applied += 1;
-                    self.pushes.push((*body, *at, *dir, *speed));
+                    self.pushes.push(Nudge::Push(*body, *at, *dir, *speed));
+                }
+                Command::Hold { body, target } => {
+                    self.counters.commands_applied += 1;
+                    self.pushes.push(Nudge::Hold(*body, *target));
+                }
+                Command::Throw { body, dir, speed } => {
+                    self.counters.commands_applied += 1;
+                    self.pushes.push(Nudge::Throw(*body, *dir, *speed));
                 }
             }
             self.log.push(TimedCommand { tick: self.tick, ..tc });
@@ -378,8 +406,12 @@ impl Sim {
         // rigid bodies (P06): collider sync at the accepted revision, then one step
         if !self.bodies.is_empty() || !changes.is_empty() {
             self.rigid.sync(&self.world, &changes, &self.bodies);
-            for (id, at, dir, speed) in self.pushes.drain(..) {
-                self.rigid.push(id, at, dir, speed);
+            for n in self.pushes.drain(..) {
+                match n {
+                    Nudge::Push(id, at, dir, speed) => self.rigid.push(id, at, dir, speed),
+                    Nudge::Hold(id, target) => self.rigid.hold(id, target),
+                    Nudge::Throw(id, dir, speed) => self.rigid.throw(id, dir, speed),
+                }
             }
             if !self.bodies.is_empty() {
                 self.water_forces = self.rigid.apply_water(&self.world, &mut self.water, &self.bodies);
@@ -641,6 +673,12 @@ impl Sim {
     /// both block it, and a body it stands on carries it along (its velocity
     /// at the player's feet, rotation included). The player does not push
     /// bodies.
+    /// Crouch, or stand up when neither the grid nor a body is in the way.
+    pub fn player_crouch(&self, pl: &mut crate::player::Player, want: bool) {
+        let extra = |a: Vec3, b: Vec3| self.rigid.body_in_box(a, b).is_some();
+        pl.crouch(&self.world, &extra, want);
+    }
+
     pub fn player_step(&self, pl: &mut crate::player::Player, wish: Vec3, jump: bool, dt: f32) {
         let extra = |a: Vec3, b: Vec3| self.rigid.body_in_box(a, b).is_some();
         let (fa, fb) = pl.feet_box();
@@ -737,6 +775,14 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} push {} {} {} {} {} {} {} {}", c.tick, c.seq, body, at.x, at.y, at.z, dir.x, dir.y, dir.z, speed);
                 continue;
             }
+            Command::Hold { body, target } => {
+                let _ = writeln!(s, "{} {} hold {} {} {} {}", c.tick, c.seq, body, target.x, target.y, target.z);
+                continue;
+            }
+            Command::Throw { body, dir, speed } => {
+                let _ = writeln!(s, "{} {} throw {} {} {} {} {}", c.tick, c.seq, body, dir.x, dir.y, dir.z, speed);
+                continue;
+            }
         };
         let _ = write!(s, "{} {} edit {} {} ", c.tick, c.seq, op_id, material);
         let _ = match shape {
@@ -803,6 +849,14 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
             let v = |i: usize| -> Result<Vec3, String> { Ok(Vec3::new(f(i)?, f(i + 1)?, f(i + 2)?)) };
             out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd: Command::Push { body: n(3)?, at: v(4)?, dir: v(7)?, speed: f(10)? } });
+            continue;
+        }
+        if (t.len() == 7 && t[2] == "hold") || (t.len() == 8 && t[2] == "throw") {
+            let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
+            let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
+            let v = |i: usize| -> Result<Vec3, String> { Ok(Vec3::new(f(i)?, f(i + 1)?, f(i + 2)?)) };
+            let cmd = if t[2] == "hold" { Command::Hold { body: n(3)?, target: v(4)? } } else { Command::Throw { body: n(3)?, dir: v(4)?, speed: f(7)? } };
+            out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd });
             continue;
         }
         if t.len() < 6 || t[2] != "edit" {
@@ -934,6 +988,11 @@ mod tests {
         let push =
             vec![TimedCommand { tick: 7, seq: 3, cmd: Command::Push { body: 4, at: Vec3::new(10.25, 3.1, -2.0), dir: Vec3::new(0.6, 0.0, 0.8), speed: 1.3 } }];
         assert_eq!(parse_replay(&write_replay(&push)).unwrap(), push);
+        let hold = vec![
+            TimedCommand { tick: 8, seq: 0, cmd: Command::Hold { body: 4, target: Vec3::new(1.5, -2.25, 30.0) } },
+            TimedCommand { tick: 9, seq: 1, cmd: Command::Throw { body: 4, dir: Vec3::new(0.0, 0.6, 0.8), speed: 9.5 } },
+        ];
+        assert_eq!(parse_replay(&write_replay(&hold)).unwrap(), hold);
     }
 
     /// Save = replay log. Rebuilding from the log reproduces the exact state at

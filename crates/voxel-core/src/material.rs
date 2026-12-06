@@ -61,12 +61,14 @@ pub mod ids {
     pub const REED: MaterialId = 33;
     pub const CATTAIL: MaterialId = 34;
     pub const FLOWER_DARK: MaterialId = 35;
+    pub const BARK_PLANE: MaterialId = 36;
+    pub const LEAVES_WILLOW: MaterialId = 37;
 }
 
 /// The catalog only grows: ids are never reused or changed, new ones are
 /// added at the end and the version goes up. A save made with an older
 /// catalog therefore still opens (see `save::header`).
-pub const CATALOG_VERSION: u32 = 3;
+pub const CATALOG_VERSION: u32 = 4;
 
 pub fn catalog() -> Vec<Material> {
     use ids::*;
@@ -111,6 +113,8 @@ pub fn catalog() -> Vec<Material> {
         flower(REED, "reed", "kamış", srgb(118, 140, 66)),
         flower(CATTAIL, "cattail", "saz başağı", srgb(96, 62, 38)),
         flower(FLOWER_DARK, "flower_dark", "koyu çiçek göbeği", srgb(32, 26, 30)),
+        m(BARK_PLANE, "bark_plane", "çınar kabuğu", srgb(140, 131, 104), 650.0, 0.6, false),
+        leaf(LEAVES_WILLOW, "leaves_willow", "söğüt yaprağı", srgb(150, 172, 84)),
     ]
 }
 
@@ -132,7 +136,7 @@ pub fn blocks_player(m: MaterialId) -> bool {
 #[inline]
 pub fn is_foliage(m: MaterialId) -> bool {
     use ids::*;
-    matches!(m, LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN)
+    matches!(m, LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN | LEAVES_WILLOW)
         || (FLOWER_YELLOW..=FLOWER_CENTRE).contains(&m)
         || (STEM..=FLOWER_DARK).contains(&m)
 }

@@ -29,7 +29,7 @@ pub(crate) fn woods_score(app: &App, x: f32, z: f32) -> i32 {
 }
 
 pub(crate) fn is_wood(m: u16) -> bool {
-    matches!(m, ids::LOG | ids::BARK_BIRCH | ids::BARK_PINE)
+    matches!(m, ids::LOG | ids::BARK_BIRCH | ids::BARK_PINE | ids::BARK_PLANE)
 }
 
 /// The densest woods: (score, point on the ground).

@@ -126,3 +126,17 @@ look flower_centre {
     albedo = base
     emission = vec3(1.0, 0.62, 0.25) * (0.35 + 0.35 * sin(time * 2.2 + phase))
 }
+
+# plane tree: bark flaking off in patches of olive, grey, cream and brown
+gradient plane_g  = 0 #463f30, 0.35 #625d48, 0.7 #858066, 1 #b3ab88
+look bark_plane {
+    let patch = noise(cell * vec3(1, 0.6, 1), 9cm)
+    let flake = floor(patch * 4) / 3
+    albedo = gradient(plane_g, flake * 0.85 + hash(cell) * 0.15)
+}
+
+# willow: silvery yellow green
+gradient willow_g = 0 #5d7a2c, 0.5 #8aa646, 1 #c0cf7a
+look leaves_willow {
+    albedo = gradient(willow_g, noise(cell, 6cm) * 0.55 + hash(cell) * 0.45)
+}

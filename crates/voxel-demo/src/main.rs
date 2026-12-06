@@ -2,7 +2,9 @@
 //!
 //! Controls
 //!   Click            capture mouse          Esc       release mouse
-//!   WASD / Space / C move (Shift = fast)     LMB / RMB dig / place
+//!   WASD move, Space jump, C / Ctrl crouch, Shift run (F: free camera,
+//!   then Space / C up / down)                LMB / RMB dig / place
+//!   E pick up / drop a loose body (LMB throws it, wheel: nearer / further)
 //!   1-9 / wheel      material               [ / ]     brush radius
 //!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth
 //!   G shadows  O ambient occlusion  R render scale  V vsync
@@ -84,6 +86,9 @@ struct App {
     status: String,
     /// Walking mode (F); None = free-fly camera.
     player: Option<Player>,
+    /// The body carried in front of the camera (E): its id and how far ahead
+    /// (cells).
+    held: Option<(u64, f32)>,
     /// Own edit op ids, newest last (Ctrl+Z).
     undo_stack: Vec<u64>,
     /// Spray, foam, bubbles and chips (visual only; the GPU moves them).
@@ -188,6 +193,7 @@ impl App {
             last_title: Instant::now(),
             status: String::new(),
             player: None,
+            held: None,
             undo_stack: vec![],
             fx: Effects::new(),
             trail: Vec::new(),
@@ -352,15 +358,30 @@ impl App {
         if k(KeyCode::KeyC) || k(KeyCode::ControlLeft) {
             v -= Vec3::Y;
         }
+        let held = self.held.map(|h| h.0);
         if let Some(pl) = &mut self.player {
+            self.sim.player_crouch(pl, k(KeyCode::KeyC) || k(KeyCode::ControlLeft));
             let mut h = Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
-            h *= if k(KeyCode::ShiftLeft) { 6.5 } else { 4.0 } / voxel_core::voxel_size_m(); // m/s → cells/s
+            let speed = if pl.crouching {
+                1.8
+            } else if k(KeyCode::ShiftLeft) {
+                6.5
+            } else {
+                4.0
+            };
+            h *= speed / voxel_core::voxel_size_m(); // m/s → cells/s
             self.sim.player_step(pl, h, k(KeyCode::Space), dt);
-            // leaning on a falling or fallen piece pushes it
-            if let Some(push) = self.sim.push_contact(pl, h) {
+            // leaning on a falling or fallen piece pushes it (not the one in hand)
+            if let Some(push) = self.sim.push_contact(pl, h).filter(|c| !matches!(c, Command::Push { body, .. } if Some(*body) == held)) {
                 self.sim.submit(push);
             }
-            self.cam.pos = pl.eye();
+            // the eye follows steps up and down and crouching smoothly, but
+            // never trails by more than a step; in the air it follows exactly
+            let eye = pl.eye();
+            let lag = 0.3 / voxel_core::voxel_size_m();
+            let y = if pl.on_ground { self.cam.pos.y + (eye.y - self.cam.pos.y) * (dt * 14.0).min(1.0) } else { eye.y };
+            self.cam.pos = Vec3::new(eye.x, y.clamp(eye.y - lag, eye.y + lag), eye.z);
+            self.carry();
             return;
         }
         let speed = if k(KeyCode::ShiftLeft) { 16.0 } else { 4.5 } / voxel_core::voxel_size_m(); // m/s → cells/s
@@ -368,6 +389,110 @@ impl App {
         let max = (self.params.chunks * 32).as_vec3();
         let pad = Vec3::splat(20.0 / voxel_core::voxel_size_m());
         self.cam.pos = self.cam.pos.clamp(-pad, max + pad);
+        self.carry();
+    }
+
+    /// Put the walking player on the ground under the camera, looking the same way.
+    fn walk_from_camera(&mut self) {
+        let w = &self.sim.world;
+        // the nearest dry column (the camera may hang over the creek)
+        let top = |x: i32, z: i32| {
+            let mut y = self.params.chunks.y * 32 - 1;
+            while y > 0 && w.material(IVec3::new(x, y, z)) == AIR {
+                y -= 1;
+            }
+            w.material(IVec3::new(x, y, z))
+        };
+        let c = self.cam.pos;
+        let step = 0.5 / voxel_core::voxel_size_m();
+        let at = (0..400)
+            .map(|k| {
+                let (a, d) = (k as f32 * 2.399_963, step * (k as f32).sqrt());
+                Vec3::new(c.x + a.cos() * d, c.y, c.z + a.sin() * d)
+            })
+            .find(|p| top(p.x as i32, p.z as i32) != voxel_core::material::ids::WATER)
+            .unwrap_or(c);
+        let mut pl = Player::new(at - Vec3::Y * eye_height());
+        while pl.pos.y > 0.0 && !pl.collides_at(w, pl.pos - Vec3::Y) {
+            pl.pos.y -= 1.0;
+        }
+        let mut n = 0;
+        while pl.collides_at(w, pl.pos) && n < 4000 {
+            pl.pos.y += 1.0;
+            n += 1;
+        }
+        self.cam.pos = pl.eye();
+        self.player = Some(pl);
+    }
+
+    /// E: pick up the loose body under the crosshair (within reach), or drop
+    /// the one in hand.
+    fn grab(&mut self) {
+        if self.held.take().is_some() {
+            self.status = "bırakıldı".into();
+            return;
+        }
+        let cpm = 1.0 / voxel_core::voxel_size_m();
+        let Some((t, _)) = self.pick_body().filter(|(t, _)| *t < 3.5 * cpm) else {
+            self.status = "yakında tutulacak bir parça yok".into();
+            return;
+        };
+        let world_t = self.grid.raycast(self.cam.pos, self.cam.forward(), 4096).hit().map_or(f32::MAX, |h| h.t);
+        if world_t < t {
+            return;
+        }
+        let (o, d) = (self.cam.pos, self.cam.forward());
+        let Some(b) = self.sim.bodies.iter().find(|b| b.raycast(o, d, 3.5 * cpm).is_some_and(|h| (h.t - t).abs() < 1e-3)) else { return };
+        let kg = b.mass.mass_kg;
+        if kg > voxel_core::physics::HOLD_MAX_KG * 8.0 {
+            self.status = format!("çok ağır ({kg:.0} kg)");
+            return;
+        }
+        // far enough ahead that it does not touch the player
+        let (lo, hi) = b.world_aabb();
+        let half = ((hi - lo) * 0.5).max_element();
+        let dist = (half + 0.7 * cpm).clamp(1.1 * cpm, 4.0 * cpm);
+        self.held = Some((b.id, dist));
+        self.status = if kg > voxel_core::physics::HOLD_MAX_KG {
+            format!("sürükleniyor: {kg:.0} kg (kaldırmak için fazla ağır)")
+        } else {
+            format!("tutuluyor: {kg:.1} kg (sol tık fırlat, E bırak, tekerlek yakın/uzak)")
+        };
+    }
+
+    /// Each tick: hold the carried body in front of the eye (short of any
+    /// terrain in between); drop it when it is gone, stuck far from the hand
+    /// or under the player's feet.
+    fn carry(&mut self) {
+        let Some((id, dist)) = self.held else { return };
+        let Some(b) = self.sim.bodies.iter().find(|b| b.id == id) else {
+            self.held = None;
+            return;
+        };
+        let cpm = 1.0 / voxel_core::voxel_size_m();
+        let (o, d) = (self.cam.pos, self.cam.forward());
+        let wall = self.grid.raycast(o, d, 4096).hit().map_or(f32::MAX, |h| h.t);
+        let (lo, hi) = b.world_aabb();
+        let half = ((hi - lo) * 0.5).max_element();
+        let reach = dist.min(wall - half.min(dist * 0.5)).max(0.6 * cpm);
+        let target = o + d * reach;
+        let under_feet = self.player.as_ref().is_some_and(|pl| {
+            let (fa, fb) = pl.feet_box();
+            fa.x < hi.x && fb.x > lo.x && fa.z < hi.z && fb.z > lo.z && fa.y < hi.y + 1.0 && fb.y > lo.y
+        });
+        if b.com_world().distance(target) > 2.5 * cpm || under_feet {
+            self.held = None;
+            self.status = "elden kaydı".into();
+            return;
+        }
+        self.sim.submit(Command::Hold { body: id, target });
+    }
+
+    /// Throw the carried body where the camera looks.
+    fn throw(&mut self) {
+        let Some((id, _)) = self.held.take() else { return };
+        self.sim.submit(Command::Throw { body: id, dir: self.cam.forward(), speed: 12.0 });
+        self.status = "fırlatıldı".into();
     }
 
     /// F5: checkpoint of the whole state (terrain changes, water, bodies) plus
@@ -423,7 +548,7 @@ impl App {
             .iter()
             .filter_map(|c| match c.cmd {
                 Command::Edit { op_id, .. } | Command::Undo { op_id, .. } => Some(op_id),
-                Command::Push { .. } => None,
+                Command::Push { .. } | Command::Hold { .. } | Command::Throw { .. } => None,
             })
             .max()
             .unwrap_or(0)
@@ -667,6 +792,7 @@ impl App {
                 }
                 self.status = if self.looks_on { "görünüş tarifleri: AÇIK".into() } else { "görünüş tarifleri: KAPALI (katalog renkleri)".into() };
             }
+            KeyCode::KeyE => self.grab(),
             KeyCode::KeyF => {
                 if self.player.take().is_none() {
                     let mut pl = Player::new(self.cam.pos - Vec3::Y * eye_height());
@@ -836,6 +962,11 @@ impl ApplicationHandler for App {
                     return;
                 }
                 match button {
+                    MouseButton::Left if self.held.is_some() => {
+                        if pressed {
+                            self.throw();
+                        }
+                    }
                     MouseButton::Left => {
                         self.lmb = pressed;
                         if pressed {
@@ -858,6 +989,11 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
+                if let Some((_, dist)) = &mut self.held {
+                    let cpm = 1.0 / voxel_core::voxel_size_m();
+                    *dist = (*dist + d * 0.25 * cpm).clamp(0.9 * cpm, 4.0 * cpm);
+                    return;
+                }
                 let n = PLACEABLE.len() as i32;
                 self.mat_idx = ((self.mat_idx as i32 - d.signum() as i32).rem_euclid(n)) as usize;
             }
@@ -1085,7 +1221,7 @@ fn shots(dir: &str, only_far: bool) {
             top == ids::GRASS && g as f32 > app.params.wl() as f32 + 0.8 * m && open
         };
         let toadstool = flora.toadstools.iter().filter(dry).min_by(|a, b| a.distance(mid).total_cmp(&b.distance(mid))).copied();
-        println!("flora: {} shapes, trees oak/pine/birch/cherry/maple = {:?}", flora.len(), flora.trees);
+        println!("flora: {} shapes, trees oak/pine/birch/cherry/maple/plane/willow = {:?}", flora.len(), flora.trees);
         for k in 0..2500 {
             let a = k as f32 * 2.399_963;
             let d = 0.6 * m * (k as f32).sqrt();
@@ -1103,8 +1239,16 @@ fn shots(dir: &str, only_far: bool) {
                     let q = (x + (j % 5 - 2) * (0.4 * m) as i32, z + (j / 5 - 2) * (0.4 * m) as i32);
                     let (_, tm) = top(&app, q.0, q.1);
                     n += (is_foliage(tm)
-                        && !matches!(tm, ids::LEAVES | ids::LEAVES_PINE | ids::LEAVES_BIRCH | ids::LEAVES_PINK | ids::LEAVES_COPPER | ids::LEAVES_AUTUMN))
-                        as i32;
+                        && !matches!(
+                            tm,
+                            ids::LEAVES
+                                | ids::LEAVES_PINE
+                                | ids::LEAVES_BIRCH
+                                | ids::LEAVES_PINK
+                                | ids::LEAVES_COPPER
+                                | ids::LEAVES_AUTUMN
+                                | ids::LEAVES_WILLOW
+                        )) as i32;
                 }
                 if n > flowers.0 {
                     flowers = (n, Vec3::new(x as f32, y as f32, z as f32));
@@ -1128,6 +1272,30 @@ fn shots(dir: &str, only_far: bool) {
         });
         if let Some(cam) = view {
             take(&mut app, &mut renderer, "17_mantar", cam, 0);
+        }
+        // an old hollow plane tree at eye height, then from inside its hollow
+        // (crouched) out through the doorway; a willow from the creek
+        let stand = |app: &App, x: f32, z: f32, eye: f32| {
+            let (y, _) = top(app, x as i32, z as i32);
+            Vec3::new(x, y as f32 + 1.0 + eye * m, z)
+        };
+        let nearest = |list: &[(Vec3, f32)]| list.iter().min_by(|a, b| a.0.distance(mid).total_cmp(&b.0.distance(mid))).copied();
+        if let Some((base, door)) = nearest(&flora.hollows) {
+            let out = Vec3::new(door.cos(), 0.0, door.sin());
+            let side = Vec3::new(-out.z, 0.0, out.x);
+            let p = base + out * 4.5 * m + side * 1.2 * m;
+            let cam = Camera::look_at(stand(&app, p.x, p.z, 1.5), base + Vec3::Y * 1.4 * m, 75.0);
+            take(&mut app, &mut renderer, "18_cinar_kovuk", cam, 0);
+            let inside = base - out * 0.15 * m + Vec3::Y * 0.95 * m;
+            take(&mut app, &mut renderer, "18b_kovugun_ici", Camera::look_at(inside, inside + out * 4.0 * m + Vec3::Y * 0.2 * m, 80.0), 0);
+        }
+        if let Some((base, water)) = nearest(&flora.willows) {
+            let to = Vec3::new(water.cos(), 0.0, water.sin());
+            // from out over the creek, looking back at the bank
+            let p = base + to * 7.0 * m + Vec3::new(-to.z, 0.0, to.x) * 2.5 * m;
+            let eye = Vec3::new(p.x, app.params.wl() as f32 + 1.4 * m, p.z);
+            let cam = Camera::look_at(eye, base + Vec3::Y * 1.5 * m, 70.0);
+            take(&mut app, &mut renderer, "19_sogut", cam, 0);
         }
         app.brush = brush;
         if std::env::var("VOX_SHOTS").is_ok_and(|v| v == "flora") {
@@ -1895,7 +2063,8 @@ fn main() {
         shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"), args.iter().any(|a| a == "--far"));
         return;
     }
-    println!("Kontroller: tıkla=fareyi yakala, Esc=bırak | WASD/Space/C/Shift hareket | F yürüme modu | sol/sağ tık kaz/ekle | 1-9 veya tekerlek malzeme");
+    println!("Kontroller: tıkla=fareyi yakala, Esc=bırak | WASD yürü, Space zıpla, C/Ctrl çömel, Shift koş | F serbest kamera | sol/sağ tık kaz/ekle | 1-9 veya tekerlek malzeme");
+    println!("            E parçayı al/bırak (sol tık fırlatır, tekerlek yakın/uzak)");
     println!("            [ ] fırça yarıçapı, B küre/küp | Ctrl+Z geri al | K yerleştirmede destek | F5/F9 kaydet/yükle");
     println!("            F1-F4, F6 görünümler (F6 yüzey rengi) | M görünüş tarifleri aç/kapa | G gölge, O AO, H kenar yumuşatma, L uzak filtre, J ışık huzmeleri, R ölçek, V vsync | T/Y güneş | P sayaçlar");
     let el = EventLoop::new().expect("event loop");
@@ -1938,6 +2107,8 @@ fn main() {
             voxel_core::scenario::CUT_TICK as f32 / 60.0
         );
     }
+    // on foot from the start (F: free camera)
+    app.walk_from_camera();
     el.run_app(&mut app).expect("run");
     if let Some(g) = &app.gpu {
         println!("closed on {} ({:?})", g.adapter_info.name, g.adapter_info.backend);
@@ -2198,8 +2369,10 @@ fn tree_shots(dir: &str) {
         app.settings.sun_dir = Vec3::new(-0.35, 0.75, -0.55).normalize();
         app.settings.grass = false;
         for (i, base) in bases.iter().enumerate() {
-            let eye = *base + Vec3::new(0.0, 2.6 * m, -11.0 * m);
-            let cam = Camera::look_at(eye, *base + Vec3::new(0.0, 2.8 * m, 0.0), 34.0);
+            // further back for the bigger trees
+            let k = voxel_core::flora::specimen_width(i) as f32 / 70.0;
+            let eye = *base + Vec3::new(0.0, 2.6 * m * k, -11.0 * m * k);
+            let cam = Camera::look_at(eye, *base + Vec3::new(0.0, 2.8 * m * k, 0.0), 34.0);
             st.take(&mut app, &format!("{dir}/{i:02}_{suffix}"), &cam);
         }
     }
@@ -2491,4 +2664,57 @@ fn forest_shots(dir: &str) {
         st.heap_bytes as f32 / 1048576.0,
         app.grid.pool.len() as f32 * 4.0 / 1048576.0
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voxel_core::body::VoxelBody;
+    use voxel_core::glam::Quat;
+    use voxel_core::material::ids::PLANKS;
+
+    /// The demo's own pick-up path: E takes the board under the crosshair,
+    /// it rises in front of the eye and follows a turn of the head, and a
+    /// click throws it along the view.
+    #[test]
+    fn pick_up_carry_and_throw() {
+        let mut app = App::with_params(GenParams { trees: false, ..GenParams::specimens(1, false) });
+        let ground = 10.0; // the specimen ground's top, 10 cm cells
+        let d = IVec3::new(4, 2, 4);
+        let cells: Vec<(IVec3, u16)> = (0..d.x * d.y * d.z).map(|i| (IVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y)), PLANKS)).collect();
+        let id = app.sim.spawn_body(VoxelBody::from_local(0, d, &cells, Vec3::new(58.0, ground + 0.5, 62.0), Quat::IDENTITY));
+        for _ in 0..40 {
+            app.sim.step();
+        }
+        let mut pl = Player::new(Vec3::new(60.0, ground, 44.0));
+        app.cam = Camera::look_at(pl.eye(), Vec3::new(60.0, ground + 1.0, 64.0), 70.0);
+        pl.on_ground = true;
+        app.player = Some(pl);
+        app.grab();
+        assert_eq!(app.held.map(|h| h.0), Some(id), "{}", app.status);
+        let near = |app: &App| {
+            let b = app.sim.bodies.iter().find(|b| b.id == id).unwrap();
+            let (_, dist) = app.held.unwrap();
+            b.com_world().distance(app.cam.pos + app.cam.forward() * dist)
+        };
+        for _ in 0..90 {
+            app.tick();
+        }
+        assert!(near(&app) < 2.0, "in front of the eye: {:.2} cells off", near(&app));
+        // a quarter turn of the head over a second
+        for _ in 0..60 {
+            app.cam.yaw += std::f32::consts::FRAC_PI_2 / 60.0;
+            app.tick();
+        }
+        for _ in 0..30 {
+            app.tick();
+        }
+        assert!(near(&app) < 2.0, "followed the turn: {:.2} cells off", near(&app));
+        let fwd = app.cam.forward();
+        app.throw();
+        assert!(app.held.is_none());
+        app.tick();
+        let v = app.sim.bodies.iter().find(|b| b.id == id).unwrap().linvel.dot(fwd);
+        assert!(v > 5.0, "thrown along the view: {v:.1} m/s");
+    }
 }

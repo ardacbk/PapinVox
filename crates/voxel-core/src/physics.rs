@@ -26,6 +26,12 @@ pub const GRAVITY_MS2: f32 = 9.81;
 
 /// How hard the walking player pushes a body, N (a braced shove).
 pub const PUSH_FORCE_N: f32 = 1000.0;
+/// How hard the player pulls a held body towards where it holds it, N.
+pub const HOLD_FORCE_N: f32 = 900.0;
+/// The heaviest body the player can lift off the ground, kg.
+pub const HOLD_MAX_KG: f32 = 60.0;
+/// The largest impulse of a throw, N·s (up to 10 kg leave at 12 m/s, 20 kg at 6).
+pub const THROW_IMPULSE_NS: f32 = 120.0;
 
 /// Collider voxel size: 10 cm at every resolution.
 fn pcell_m() -> f32 {
@@ -740,6 +746,43 @@ impl Physics {
         }
     }
 
+    /// The player holds body `id` with its centre of mass at `target` (global
+    /// cells): a velocity towards the target, reached with at most
+    /// [`HOLD_FORCE_N`] (plus its weight, up to [`HOLD_MAX_KG`]), and its spin
+    /// damped. Heavier bodies are only dragged.
+    pub fn hold(&mut self, id: u64, target: Vec3) {
+        let Some(h) = self.handles.get(&id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        let dt = crate::sim::DT as f32;
+        let m = rb.mass();
+        let com = rb.center_of_mass();
+        let to = target * cell_m() - com;
+        // close the gap in about 0.1 s, never faster than 7 m/s
+        let want = (to / 0.1).clamp_length_max(7.0);
+        let v = rb.linvel();
+        let lift = m.min(HOLD_MAX_KG) * GRAVITY_MS2 * dt;
+        let mut j = (want - v) * m + Vec3::Y * lift;
+        j = j.clamp_length_max(HOLD_FORCE_N * dt + lift);
+        rb.apply_impulse(j, true);
+        if m <= HOLD_MAX_KG {
+            let w = rb.angvel();
+            rb.set_angvel(w * 0.8, true);
+        }
+    }
+
+    /// Throw body `id` along `dir` (unit) at up to `speed` m/s, with at most
+    /// [`THROW_IMPULSE_NS`].
+    pub fn throw(&mut self, id: u64, dir: Vec3, speed: f32) {
+        let Some(h) = self.handles.get(&id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        let along = rb.linvel().dot(dir);
+        let need = (speed - along).max(0.0) * rb.mass();
+        let j = need.min(THROW_IMPULSE_NS);
+        if j > 0.0 {
+            rb.apply_impulse(dir * j, true);
+        }
+    }
+
     /// Is this cell's brick mirrored into the terrain collider?
     pub fn mirrors(&self, p: IVec3) -> bool {
         self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK * crate::res()))))
@@ -1035,6 +1078,41 @@ mod tests {
         assert!(n > 0 && m > 0, "the player touched both");
         assert!(light > 4.0, "the board slid along: {light}");
         assert!(heavy < light * 0.25, "heavy {heavy} vs light {light}");
+    }
+
+    /// A held light board rises to the hand and stays there, calm; a heavy
+    /// block is only dragged along the ground; a throw sends the board off
+    /// fast along the view.
+    #[test]
+    fn hold_and_throw() {
+        let carry = |d: IVec3| {
+            let mut sim = Sim::new(world());
+            let id = sim.spawn_body(board(0, d, Vec3::new(40.0, 4.5, 20.0)));
+            for _ in 0..60 {
+                sim.step();
+            }
+            let start = sim.bodies[0].com_world();
+            let target = start + Vec3::new(6.0, 15.0, 0.0);
+            for _ in 0..120 {
+                sim.submit(Command::Hold { body: id, target });
+                sim.step();
+            }
+            (sim, id, start, target)
+        };
+        let (mut sim, id, _, target) = carry(IVec3::new(4, 2, 4));
+        let b = &sim.bodies[0];
+        println!("light: {:.1} kg, {:.2} cells from the hand, {:.2} m/s", b.mass.mass_kg, b.com_world().distance(target), b.linvel.length());
+        assert!(b.com_world().distance(target) < 1.5, "held at the hand: {} vs {target}", b.com_world());
+        assert!(b.linvel.length() < 0.5 && b.angvel.length() < 1.0, "held calmly: {} {}", b.linvel, b.angvel);
+        let dir = Vec3::new(0.6, 0.0, 0.8);
+        sim.submit(Command::Throw { body: id, dir, speed: 12.0 });
+        sim.step();
+        let v = sim.bodies[0].linvel.dot(dir);
+        assert!(v > 5.5, "thrown: {v} m/s");
+        let (sim, _, start, _) = carry(IVec3::new(16, 16, 16));
+        let b = &sim.bodies[0];
+        println!("heavy: {:.0} kg, rose {:.2} cells", b.mass.mass_kg, b.com_world().y - start.y);
+        assert!(b.mass.mass_kg > HOLD_MAX_KG && b.com_world().y - start.y < 1.0, "too heavy to lift: {}", b.com_world() - start);
     }
 
     /// A plank board (dims in cells) at `pos`.
