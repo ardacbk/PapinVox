@@ -123,7 +123,7 @@ fn main() {
             w.stats.step_us_max,
             w.stats.display_us_max,
             w.stats.active_max,
-            w.total,
+            w.held(),
             w.initial,
             w.sources,
             w.sinks,

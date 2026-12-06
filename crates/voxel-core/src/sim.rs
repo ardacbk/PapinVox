@@ -303,6 +303,7 @@ impl Sim {
         }
         // water (P08): flow at 30 Hz; edits are re-displayed in the same tick
         lap(&mut t);
+        self.water.land(&self.world, self.tick);
         let writes = if self.tick.is_multiple_of(2) { self.water.step(&self.world) } else { self.water.render_writes(&self.world) };
         if !writes.is_empty() {
             changes.push(self.world.write_cells(&writes));
@@ -313,6 +314,7 @@ impl Sim {
             self.rigid.sync(&self.world, &changes, &self.bodies);
             if !self.bodies.is_empty() {
                 self.water_forces = self.rigid.apply_water(&self.world, &mut self.water, &self.bodies);
+                self.splash();
                 self.rigid.step();
                 self.rigid.read_back(&mut self.bodies);
                 let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();
@@ -330,6 +332,29 @@ impl Sim {
         self.counters.ticks += 1;
         self.counters.max_tick_us = self.counters.max_tick_us.max(start.elapsed().as_micros() as u64);
         changes
+    }
+
+    /// Bodies coming down through the water surface throw water up: the part
+    /// of the volume they sweep through the surface this tick, more the
+    /// faster they are (none under 0.8 m/s, up to 30 % from 3.8 m/s).
+    fn splash(&mut self) {
+        let cm = crate::body::cell_m();
+        for (i, b) in self.bodies.iter().enumerate() {
+            let Some(f) = self.water_forces.get(i) else { continue };
+            let speed = -b.linvel.y;
+            if f.fraction <= 0.0 || f.fraction >= 0.98 || speed <= 0.8 {
+                continue;
+            }
+            let (lo, hi) = b.world_aabb();
+            let ext = (hi - lo) * cm;
+            let volume = b.solid as f32 * cm * cm * cm;
+            let swept = (ext.x * ext.z * speed * DT as f32).min(volume * (1.0 - f.fraction));
+            let k = ((speed - 0.8) / 10.0).clamp(0.0, 0.3);
+            let units = (swept * k * crate::water::UNITS_PER_M3) as i64;
+            if units >= 8 {
+                self.water.splash(self.tick, lo, hi, units, speed, b.id);
+            }
+        }
     }
 
     /// Support check after an edit (P05): searches that depend on the

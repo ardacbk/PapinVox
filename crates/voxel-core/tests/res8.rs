@@ -38,7 +38,7 @@ fn placed_water_counts_at_1_25cm() {
         sim.step();
     }
     let wt = &mut sim.water;
-    assert_eq!(wt.total, wt.initial + wt.sources - wt.sinks);
+    assert!(wt.balanced(), "water balance");
     let (sum, over) = wt.audit(&sim.world);
     assert_eq!((sum, over), (wt.total, 0));
     // it fell to the floor of the room: the lowest water layer holds water

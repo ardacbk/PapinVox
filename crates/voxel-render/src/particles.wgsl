@@ -1,6 +1,6 @@
 // Drawing the effects (effects.wgsl simulates them) into the HDR image after
-// the trace: particles as small voxel cubes, grass as thin crossed blades
-// that sway in the wind. Hidden where the traced scene is nearer; both sort
+// the trace: particles as small voxel cubes, grass as columns of voxel
+// cubes that bend in the wind cell by cell. Hidden where the traced scene is nearer; both sort
 // among themselves with a depth buffer.
 
 struct Params {
@@ -115,8 +115,23 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     return o;
 }
 
-// One grass blade: two crossed, tapering quads of three segments each,
-// bent by a slow lean and the wind (more towards the tip).
+// One grass blade, built of voxels: a column of whole cells on its grass
+// cell, cut into three runs. Each run is a box one cell across, shifted by
+// whole cells as the blade bends (a slow lean, the wind, more towards the
+// tip; pushed aside and flattened where something walks or lies on it), so
+// gusts move the cubes from cell to cell. Only the three faces of a box that
+// can face the camera are drawn: 54 vertices; far blades are one box.
+fn hidden_vertex(root: vec3<f32>) -> VOut {
+    var o: VOut;
+    o.pos = vec4<f32>(2.0, 2.0, 0.5, 1.0);
+    o.world = root;
+    o.normal = vec3<f32>(0.0, 1.0, 0.0);
+    o.albedo = vec3<f32>(0.0);
+    o.flags = vec3<f32>(0.0);
+    o.height = 0.0;
+    return o;
+}
+
 @vertex
 fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
     let g = grass[ii];
@@ -125,67 +140,86 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let lit = f32((bits >> 11u) & 1u);
     let dm = f32(P.resolution.w); // cells per 10 cm
     var h = f32(bits >> 12u) / 16.0;
-    let root = g.xyz;
+    let root = vec3<f32>(floor(g.x), g.y, floor(g.z));
     // shrink away towards the edge of the grass window
     let dist = length(root - P.cam_pos.xyz);
     h *= 1.0 - smoothstep(F.h.w * 0.75, F.h.w, dist);
-    let quad = vi / 18u;
-    let r = vi % 18u;
-    let seg = r / 6u;
-    let k = r % 6u;
-    var us = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
-    var vs = array<f32, 6>(0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
-    // far blades: one quad of one segment; the other triangles collapse
-    // outside the view and cost no rasterising
+    let seg = vi / 18u;
+    let face = (vi % 18u) / 6u;
+    let k = vi % 6u;
     let far = dist > F.h.w * 0.35;
-    var o: VOut;
-    if (far && (quad == 1u || seg > 0u)) {
-        o.pos = vec4<f32>(2.0, 2.0, 0.5, 1.0);
-        o.world = root;
-        o.normal = vec3<f32>(0.0, 1.0, 0.0);
-        o.albedo = vec3<f32>(0.0);
-        o.flags = vec3<f32>(0.0);
-        o.height = 0.0;
-        return o;
-    }
-    let t = select((f32(seg) + vs[k]) / 3.0, vs[k], far);
-    let ang = f32(seed) * 0.0030679 + f32(quad) * 1.5707963;
-    let side = vec3<f32>(cos(ang), 0.0, sin(ang));
-    let width = 0.16 * dm * (1.0 - 0.85 * t); // 1.6 cm at the root
-    // lean (per blade) and wind (gusts travelling across the field)
-    let time = P.sun_dir.w;
-    let wpos = root.xz / dm; // 10 cm units
-    let gust = sin(time * 0.8 - wpos.x * 0.045 - wpos.y * 0.03) * 0.5 + 0.5;
-    let flutter = sin(time * 3.1 + f32(seed) * 0.37 + wpos.x * 0.21);
-    let wind = vec2<f32>(0.8, 0.45) * (0.15 + 0.55 * gust) + vec2<f32>(0.3, -0.2) * 0.25 * flutter;
-    let lean = vec2<f32>(cos(f32(seed) * 0.61), sin(f32(seed) * 0.61)) * 0.25;
     // trampled: pushed away from whatever walks or lies on it, and flattened
     var push = vec2<f32>(0.0);
     var flat = 0.0;
     for (var i = 0u; i < min(F.k.x, 16u); i++) {
         let q = F.pushers[i];
         let d = root.xz - q.xz;
-        let dist = length(d);
-        if (dist < q.w && abs(root.y - q.y) < q.w) {
-            let a = smoothstep(0.0, 1.0, 1.0 - dist / q.w);
-            push += d / max(dist, 1e-3) * a;
+        let dq = length(d);
+        if (dq < q.w && abs(root.y - q.y) < q.w) {
+            let a = smoothstep(0.0, 1.0, 1.0 - dq / q.w);
+            push += d / max(dq, 1e-3) * a;
             flat = max(flat, a);
         }
     }
     let pl = length(push);
     if (pl > 1.0) { push /= pl; }
-    let bend = (wind + lean) * h * 0.6 * t * t * (1.0 - flat) + push * h * 0.85 * t;
-    let rise = 1.0 - 0.15 * dot(bend, bend) / max(h * h, 1e-4);
-    let wp = root + side * (us[k] * width * 0.5) + vec3<f32>(bend.x, h * t * max(rise, 0.3) * (1.0 - 0.55 * flat), bend.y);
+    // a flattened blade lies down to a single cell
+    let cells = i32(round(mix(h, min(h, 1.0), smoothstep(0.0, 0.7, flat))));
+    if (cells < 1 || (far && seg > 0u)) { return hidden_vertex(root); }
+    // this run's cells: [y0, y1) of the column
+    var y0 = 0;
+    var y1 = cells;
+    if (!far) {
+        y0 = (cells * i32(seg)) / 3;
+        y1 = (cells * i32(seg + 1u)) / 3;
+    }
+    if (y1 <= y0) { return hidden_vertex(root); }
+    // the bend at the middle of the run, rounded to whole cells
+    let t = (f32(y0 + y1) * 0.5) / f32(cells);
+    let time = P.sun_dir.w;
+    let wpos = root.xz / dm; // 10 cm units
+    let gust = sin(time * 0.8 - wpos.x * 0.045 - wpos.y * 0.03) * 0.5 + 0.5;
+    let flutter = sin(time * 3.1 + f32(seed) * 0.37 + wpos.x * 0.21);
+    let wind = vec2<f32>(0.8, 0.45) * (0.15 + 0.55 * gust) + vec2<f32>(0.3, -0.2) * 0.25 * flutter;
+    let lean = vec2<f32>(cos(f32(seed) * 0.61), sin(f32(seed) * 0.61)) * 0.25;
+    var bend = (wind + lean) * h * 0.7 * t * t * (1.0 - flat) + push * h * 0.9 * t;
+    if (far) { bend = vec2<f32>(0.0); }
+    let off = round(bend);
+    let lo = root + vec3<f32>(off.x, f32(y0), off.y);
+    let size = vec3<f32>(1.0, f32(y1 - y0), 1.0);
+    // the face of the box on the camera's side along this axis
+    let toward = P.cam_pos.xyz - (lo + size * 0.5);
+    var uvs = array<vec2<f32>, 6>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+                                  vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0));
+    let uv = uvs[k];
+    var corner = vec3<f32>(0.0);
+    var n = vec3<f32>(0.0);
+    if (face == 0u) {
+        let s = select(0.0, 1.0, toward.x > 0.0);
+        corner = vec3<f32>(s, uv.x, uv.y);
+        n = vec3<f32>(s * 2.0 - 1.0, 0.0, 0.0);
+    } else if (face == 1u) {
+        let s = select(0.0, 1.0, toward.y > 0.0);
+        corner = vec3<f32>(uv.x, s, uv.y);
+        n = vec3<f32>(0.0, s * 2.0 - 1.0, 0.0);
+    } else {
+        let s = select(0.0, 1.0, toward.z > 0.0);
+        corner = vec3<f32>(uv.x, uv.y, s);
+        n = vec3<f32>(0.0, 0.0, s * 2.0 - 1.0);
+    }
+    let wp = lo + corner * size;
+    var o: VOut;
     o.pos = project(wp);
     o.world = wp;
-    // the blade's face normal, tipped up so lighting stays soft
-    o.normal = normalize(vec3<f32>(-side.z, 0.6, side.x));
+    o.normal = n;
     let tint = f32(seed & 0xFu) / 15.0;
     let base = palette[MAT_GRASS].rgb;
     o.albedo = base * mix(vec3<f32>(1.0, 1.05, 0.8), vec3<f32>(0.85, 1.0, 1.1), tint);
+    // crushed blades turn a duller, yellower green
+    o.albedo *= mix(vec3<f32>(1.0), vec3<f32>(0.78, 0.72, 0.36), flat);
     o.flags = vec3<f32>(0.0, lit, 1.0);
-    o.height = t;
+    // one shade per box: darker near the ground, lighter towards the tip
+    o.height = (f32(y1) - 0.5) / f32(cells);
     return o;
 }
 
@@ -198,9 +232,8 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let limit = select(sd.x, sd.y, bubble);
     if (sd.x < 0.0 || d > limit + 0.02) { discard; }
     let sun = normalize(P.sun_dir.xyz);
-    var n = in.normal;
+    let n = in.normal;
     let blade = in.flags.z > 0.5;
-    if (blade && !front) { n = vec3<f32>(-n.x, n.y, -n.z); }
     let ndl = max(dot(n, sun), 0.0);
     let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), n.y * 0.5 + 0.5);
     var light = vec3<f32>(3.0, 2.75, 2.35) * ndl * 0.8 * in.flags.y + sky_amb * 1.3;

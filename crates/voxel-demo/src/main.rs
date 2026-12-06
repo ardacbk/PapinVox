@@ -1070,7 +1070,7 @@ fn shots(dir: &str, only_far: bool) {
         app.sim.bodies.len()
     );
     // water balance: integer units, total = initial + sources − sinks at every tick
-    let water_before = app.sim.water.total;
+    let water_before = app.sim.water.held();
     for _ in 0..12 {
         app.sim.step();
         fx_step(&mut app, &mut renderer, &device, &queue);
@@ -1110,8 +1110,8 @@ fn shots(dir: &str, only_far: bool) {
     renderer.apply_upload(&device, &queue, &app.grid, &up);
     take(&mut app, &mut renderer, "06_kopru_dereye_dustu", bcam, 0);
     let w = &mut app.sim.water;
-    let water_after = w.total;
-    let balanced = w.total == w.initial + w.sources - w.sinks && w.audit(&app.sim.world) == (w.total, 0);
+    let water_after = w.held();
+    let balanced = w.balanced() && w.audit(&app.sim.world) == (w.total, 0);
     println!(
         "bodies: {} ({} asleep) after {} more ticks; rapier step max {} us, terrain mirror max {} us, {} bricks / {} voxels mirrored; water units before {} after {} (balanced: {}, peak active {} cells, step max {} us)",
         app.sim.bodies.len(),
@@ -1322,15 +1322,20 @@ fn shots(dir: &str, only_far: bool) {
             take(&mut app, &mut renderer, "13b_cimen_ruzgarda", cam, 0);
             // a path walked across the meadow (the newest step bends the
             // most) and a 40 cm crate-sized body lying in the grass
+            // each on the ground where it stands
+            let ground = |app: &App, p: Vec3| {
+                let (yy, _) = top(app, p.x as i32, p.z as i32);
+                Vec3::new(p.x, (yy + 1) as f32, p.z)
+            };
             let mut push: Vec<Vec4> = (0..10)
                 .map(|i| {
                     let f = i as f32 / 9.0;
-                    (gv + Vec3::new((10.0 + 26.0 * f) * rf, 0.0, (-12.0 + 22.0 * f) * rf)).extend(4.0 * rf * (0.4 + 0.6 * f))
+                    ground(&app, gv + Vec3::new((10.0 + 26.0 * f) * rf, 0.0, (-12.0 + 22.0 * f) * rf)).extend(4.0 * rf * (0.4 + 0.6 * f))
                 })
                 .collect();
-            push.push((gv + Vec3::new(22.0 * rf, 0.0, 14.0 * rf)).extend(2.4 * rf));
+            push.push(ground(&app, gv + Vec3::new(22.0 * rf, 0.0, 14.0 * rf)).extend(2.4 * rf));
             renderer.set_grass_pushers(&push);
-            let above = Camera::look_at(gv + Vec3::new(2.0 * rf, 9.0 * rf, -2.0 * rf), gv + Vec3::new(26.0 * rf, 0.0, 4.0 * rf), 70.0);
+            let above = Camera::look_at(gv + Vec3::new(4.0 * rf, 22.0 * rf, -8.0 * rf), gv + Vec3::new(24.0 * rf, 0.0, 2.0 * rf), 70.0);
             take(&mut app, &mut renderer, "13c_cimen_ezilmis", above, 0);
             renderer.set_grass_pushers(&[]);
             app.settings.time = 0.0;

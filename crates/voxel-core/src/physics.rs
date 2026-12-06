@@ -1019,6 +1019,32 @@ mod tests {
         assert!(f.x > 0.0 && f.z.abs() < f.x, "force should point along +x: {f:?}");
     }
 
+    /// A board dropped into still water throws water out of the surface:
+    /// the cells lose what is in the air, all of it comes back down, and the
+    /// volume adds up at every tick.
+    #[test]
+    fn splash_takes_water_out_and_puts_it_back() {
+        let room = (IVec3::new(4, 8, 40), IVec3::new(92, 48, 56));
+        let mut w = rock(IVec3::new(3, 2, 3), &[room]);
+        w.apply_edit(1 << 41, EditShape::Box { min: room.0, max: IVec3::new(92, 14, 56) }, WATER);
+        let mut sim = Sim::new(w);
+        sim.spawn_body(board(0, IVec3::new(6, 2, 6), Vec3::new(36.0, 40.0, 45.0)));
+        let held = sim.water.held();
+        let (mut most, mut launched) = (0, 0);
+        for _ in 0..240 {
+            let before = sim.water.flights.len();
+            sim.step();
+            assert!(sim.water.balanced(), "balance at tick {}", sim.tick);
+            assert_eq!(sim.water.held(), held, "tick {}", sim.tick);
+            most = most.max(sim.water.airborne());
+            launched += sim.water.flights.len().saturating_sub(before);
+        }
+        eprintln!("splash: {launched} jets, at most {most} units ({:.1} L) in the air", most as f32 * 0.008 / 512.0 * 1000.0);
+        assert!(most > 200, "a 2.6 m drop should throw water: {most} units");
+        assert!(sim.water.flights.is_empty(), "all of it has landed");
+        assert_eq!(sim.water.total, held);
+    }
+
     /// P09-T04: one-way coupling. The water evolves exactly the same with and
     /// without the board, and the board drifts with the current.
     #[test]

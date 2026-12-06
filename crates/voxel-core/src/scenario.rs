@@ -97,7 +97,7 @@ mod tests {
         }
         let dx = (sim.bodies[0].com_world().x - x0) * crate::body::cell_m();
         assert!(dx > 0.5, "plank should drift downstream, moved {dx:.2} m");
-        assert_eq!(sim.water.total, total, "water volume is conserved");
+        assert_eq!(sim.water.held(), total, "water volume is conserved");
         println!("basin after: {} units", water_in(&sim, l.basin));
     }
 

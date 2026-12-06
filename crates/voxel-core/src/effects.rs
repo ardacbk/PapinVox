@@ -85,6 +85,10 @@ pub struct Effects {
     last_step: u64,
     /// Body id → submerged fraction at the last update.
     wet: Vec<(u64, f32)>,
+    /// Ticks before this one have had their splash flights drawn.
+    seen_tick: u64,
+    /// Splashed water still in the air: landing tick, x, z, units.
+    landing: Vec<(u64, f32, f32, u16)>,
     /// Particles requested this frame.
     budget_used: u32,
 }
@@ -119,6 +123,8 @@ impl Effects {
             rng: Rng::new(0x5EA_5BA7),
             last_step: 0,
             wet: Vec::new(),
+            seen_tick: 0,
+            landing: Vec::new(),
             budget_used: 0,
         }
     }
@@ -174,6 +180,7 @@ impl Effects {
             self.emit_water(sim);
         }
         self.emit_bodies(sim);
+        self.emit_flights(sim);
         let room = MAX_IMPACTS.saturating_sub(self.impacts.len());
         self.impacts.extend(self.small.drain(..).take(room));
         self.stats.emitters_last = self.emitters.len();
@@ -311,18 +318,9 @@ impl Effects {
                 let (u, v) = (self.rng.f32() * 2.0 - 1.0, self.rng.f32() * 2.0 - 1.0);
                 self.impacts.push([c.x + u * ext.x, c.z + v * ext.z, radius, strength]);
             }
-            // spray thrown up and out from the rim of the footprint
+            // the spray itself is the water the simulation threw out
+            // (emit_flights); here only foam and the air dragged under
             let rim = Vec3::new(ext.x * 0.85, 0.0, ext.z * 0.85);
-            self.emit(Emitter {
-                spread: rim,
-                ring: speed * 0.35,
-                up: speed * 0.5,
-                vel: Vec3::new(0.0, speed * 0.4, 0.0),
-                jitter: speed * 0.1,
-                size: small_size(),
-                life: (2.0, 2.5),
-                ..Emitter::new(Kind::Spray, surface, n)
-            });
             // foam left on the surface around it
             self.emit(Emitter { spread: rim, ring: 0.3 / cm, size: small_size(), life: (1.0, 3.0), ..Emitter::new(Kind::Foam, surface, n / 8) });
             // air dragged under comes back up around and below the body
@@ -336,6 +334,47 @@ impl Effects {
             });
         }
         self.wet = wet;
+    }
+
+    /// Splashed water in flight: each flight the simulation launched since
+    /// the last update becomes a jet of drops carrying its volume (one drop
+    /// per drop-sized share of it) along the same arc, and a ring where it
+    /// lands when it is put back into the water.
+    fn emit_flights(&mut self, sim: &Sim) {
+        if sim.tick < self.seen_tick {
+            self.seen_tick = sim.tick;
+            self.landing.clear();
+        }
+        let cm = cell_m();
+        let drop_m3 = (small_size() as f32 * cm).powi(3);
+        for f in &sim.water.flights {
+            if f.launch < self.seen_tick {
+                continue;
+            }
+            let n = self.count(f.units as f32 / crate::water::UNITS_PER_M3 / drop_m3).min(MAX_SPLASH);
+            self.emit(Emitter {
+                spread: Vec3::splat(dm() * 0.5),
+                vel: f.vel,
+                jitter: f.vel.length() * 0.08,
+                size: small_size(),
+                life: (2.0, 2.5),
+                ..Emitter::new(Kind::Spray, f.from, n)
+            });
+            let at = f.from + f.vel * ((f.land - f.launch) as f32 * crate::sim::DT as f32);
+            self.landing.push((f.land, at.x, at.z, f.units));
+        }
+        self.seen_tick = sim.tick;
+        let now = sim.tick;
+        let mut i = 0;
+        while i < self.landing.len() {
+            let (t, x, z, u) = self.landing[i];
+            if t < now {
+                self.landing.swap_remove(i);
+                self.ripple(x, z, 2.0 * dm(), 0.02 + u as f32 * 2e-4);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Effects for removing the cells of `shape` from `world` (call before

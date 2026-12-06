@@ -36,7 +36,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 4; // v2: scene id in the header; v3: water pipe flux; v4: pending support searches
+pub const FORMAT_VERSION: u32 = 5; // v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -411,6 +411,18 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
             }
         }
     }
+    // splashed water in flight (v5)
+    let w = &sim.water;
+    o.len(w.flights.len());
+    for f in &w.flights {
+        o.u16(f.units);
+        o.vec3(f.from);
+        o.vec3(f.vel);
+        o.u64(f.launch);
+        o.u64(f.land);
+        o.ivec(f.src);
+        o.ivec(f.to);
+    }
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -615,6 +627,13 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             }
             let [removal, placed] = lists;
             jobs.push((removal, placed, units));
+        }
+    }
+    if ver >= 5 {
+        let n = i.len(66)?;
+        for _ in 0..n {
+            let f = crate::water::Flight { units: i.u16()?, from: i.vec3()?, vel: i.vec3()?, launch: i.u64()?, land: i.u64()?, src: i.ivec()?, to: i.ivec()? };
+            water.flights.push(f);
         }
     }
     if i.at != i.b.len() {
@@ -835,9 +854,9 @@ mod tests {
         let p = params();
         let sim = sim_at(&p, 60);
         let v4 = write_checkpoint(&sim, &p);
-        // v3 = the same layout without the trailing search count
-        let mut body = v4[..v4.len() - 8 - 4].to_vec();
-        assert_eq!(&v4[v4.len() - 12..v4.len() - 8], &[0, 0, 0, 0], "no search pending");
+        // v3 = the same layout without the trailing search and flight counts
+        let mut body = v4[..v4.len() - 8 - 8].to_vec();
+        assert_eq!(&v4[v4.len() - 16..v4.len() - 8], &[0; 8], "no search pending, no water in flight");
         body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&3u32.to_le_bytes());
         let h = fnv(&body);
         body.extend_from_slice(&h.to_le_bytes());

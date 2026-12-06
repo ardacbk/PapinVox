@@ -20,7 +20,7 @@ pub const MAX_EMITTERS: usize = 4096;
 /// Grass blades at most (16 bytes each).
 pub const GRASS_CAP: u32 = 3 << 16;
 const CUBE_VERTS: u32 = 36;
-const BLADE_VERTS: u32 = 36;
+const BLADE_VERTS: u32 = 54;
 /// Grass radius around the camera, metres.
 const GRASS_RADIUS_M: f32 = 12.0;
 

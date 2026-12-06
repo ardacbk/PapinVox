@@ -83,7 +83,7 @@ fn water_balance_at_5cm() {
         sim.step();
     }
     let wt = &mut sim.water;
-    assert_eq!(wt.total, wt.initial + wt.sources - wt.sinks);
+    assert!(wt.balanced(), "water balance");
     let (sum, over) = wt.audit(&sim.world);
     assert_eq!((sum, over), (wt.total, 0));
     let in_basin: i64 = (basin.0.x..basin.1.x)

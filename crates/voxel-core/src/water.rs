@@ -148,6 +148,28 @@ impl Geo {
     }
 }
 
+/// Water thrown up by a splash, in flight (state). It is taken out of the
+/// surface cells where a body enters and put back into the column it lands
+/// in, so the surface dips where the spray came from and fills where it falls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flight {
+    pub units: u16,
+    /// Launch point (global solid cells) and velocity (cells per second).
+    pub from: Vec3,
+    pub vel: Vec3,
+    pub launch: u64,
+    /// Tick it lands at.
+    pub land: u64,
+    /// Water cell it was taken from and the one it lands in (search start).
+    pub src: IVec3,
+    pub to: IVec3,
+}
+
+/// Water units per cubic metre (a full 20 cm cell holds 0.008 m³).
+pub const UNITS_PER_M3: f32 = FULL as f32 / 0.008;
+/// Directions one splash tick throws water in.
+const SPLASH_JETS: usize = 8;
+
 pub struct Water {
     pub(crate) chunks: crate::fasthash::FastMap<IVec3, WChunk>,
     pub(crate) active: BTreeSet<(i32, i32, i32)>,
@@ -167,6 +189,9 @@ pub struct Water {
     pub(crate) pipes: Vec<((i32, i32, i32, u8), i32)>,
     /// Bumped on every volume change (derived, not state).
     pub(crate) rev: u64,
+    /// Splashed water in the air, in launch order. Invariant with it:
+    /// total + airborne() = initial + sources − sinks.
+    pub flights: Vec<Flight>,
 }
 
 /// Water speed per unit of [`Water::flow`]: one unit through a 20 cm face in
@@ -314,6 +339,7 @@ impl Water {
             pipes: Vec::new(),
             rev: 0,
             stats: WaterStats::default(),
+            flights: Vec::new(),
         }
     }
 
@@ -1028,6 +1054,127 @@ impl Water {
         writes
     }
 
+    /// Units in flight (splashes).
+    pub fn airborne(&self) -> i64 {
+        self.flights.iter().map(|f| f.units as i64).sum()
+    }
+
+    /// All water: in cells and in flight.
+    pub fn held(&self) -> i64 {
+        self.total + self.airborne()
+    }
+
+    /// Does the volume add up: total + airborne = initial + sources − sinks?
+    pub fn balanced(&self) -> bool {
+        self.held() == self.initial + self.sources - self.sinks
+    }
+
+    /// A body entering the water at `speed` m/s throws `units` of water out
+    /// of the surface around its footprint (`centre ± half`, solid cells):
+    /// [`SPLASH_JETS`] jets from the rim outwards, each taken from the top
+    /// wet cell of the column it starts in. Water that is not there is not
+    /// thrown. Deterministic from `seed`.
+    pub fn splash(&mut self, tick: u64, lo: Vec3, hi: Vec3, units: i64, speed: f32, seed: u64) {
+        let cs = 2 * crate::res();
+        let cm = crate::body::cell_m();
+        let (centre, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
+        // the surface lies between the body's bottom and top
+        let y0 = wcell(lo.floor().as_ivec3()).y - 1;
+        let y1 = wcell(hi.floor().as_ivec3()).y.min(y0 + 16);
+        let mut rng = crate::rng::Rng::new(seed ^ tick.wrapping_mul(0x2545_F491_4F6C_DD1D));
+        let per = (units / SPLASH_JETS as i64).clamp(0, FULL as i64) as u16;
+        if per == 0 {
+            return;
+        }
+        let up = (speed * 0.55).clamp(1.0, 4.5);
+        let out = (speed * 0.3).clamp(0.5, 2.5);
+        for j in 0..SPLASH_JETS {
+            let a = (j as f32 + rng.f32()) * std::f32::consts::TAU / SPLASH_JETS as f32;
+            let dir = Vec3::new(a.cos(), 0.0, a.sin());
+            let rim = centre + Vec3::new(dir.x * half.x, 0.0, dir.z * half.z) + dir * cs as f32 * 0.5;
+            let col = wcell(rim.floor().as_ivec3());
+            // top wet cell of the column across the body's height
+            let mut src = None;
+            for y in (y0..=y1).rev() {
+                let w = IVec3::new(col.x, y, col.z);
+                if self.vol(w) > 0 {
+                    src = Some(w);
+                    break;
+                }
+            }
+            let Some(w) = src else { continue };
+            let v = self.vol(w);
+            let take = per.min(v);
+            self.set_vol(w, v - take);
+            self.total -= take as i64;
+            self.wake(w);
+            self.render_dirty.insert(key(w));
+            // a ballistic arc back down to the height it left from
+            let level = (w.y * cs) as f32 + cs as f32 * (v as f32 / FULL as f32).min(1.0);
+            let from = Vec3::new(rim.x, level, rim.z);
+            let vh = out * (0.6 + 0.8 * rng.f32());
+            let vu = up * (0.7 + 0.6 * rng.f32());
+            let time = 2.0 * vu / crate::physics::GRAVITY_MS2;
+            let steps = ((time * crate::sim::TICK_HZ as f32).round() as u64).max(1);
+            let to_pos = from + dir * (vh * time / cm);
+            let to = IVec3::new(wcell(to_pos.floor().as_ivec3()).x, w.y, wcell(to_pos.floor().as_ivec3()).z);
+            self.flights.push(Flight { units: take, from, vel: (dir * vh + Vec3::Y * vu) / cm, launch: tick, land: tick + steps, src: w, to });
+        }
+    }
+
+    /// Put the splashed water that lands at `tick` back into the water:
+    /// into the landing column, above a full or solid cell and on top of
+    /// whatever is under it. What finds no room lands one tick later (back
+    /// where it came from), so nothing is lost.
+    pub fn land(&mut self, world: &World, tick: u64) {
+        if !self.flights.iter().any(|f| f.land <= tick) {
+            return;
+        }
+        let mut keep = Vec::with_capacity(self.flights.len());
+        for mut f in std::mem::take(&mut self.flights) {
+            if f.land > tick {
+                keep.push(f);
+                continue;
+            }
+            let mut w = f.to;
+            for _ in 0..8 {
+                if self.cap(world, w) > self.vol(w) {
+                    break;
+                }
+                w.y += 1;
+            }
+            for _ in 0..8 {
+                let b = w - IVec3::Y;
+                if self.vol(w) == 0 && self.cap(world, b) > self.vol(b) {
+                    w = b;
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..4 {
+                let (cap, v) = (self.cap(world, w), self.vol(w));
+                let put = cap.saturating_sub(v).min(f.units);
+                if put > 0 {
+                    self.set_vol(w, v + put);
+                    self.total += put as i64;
+                    self.wake(w);
+                    self.render_dirty.insert(key(w));
+                    f.units -= put;
+                }
+                if f.units == 0 {
+                    break;
+                }
+                w.y += 1;
+            }
+            if f.units > 0 {
+                f.to = f.src;
+                f.land = tick + 1;
+                keep.push(f);
+            }
+        }
+        self.flights = keep;
+    }
+
     /// Order-independent hash of all volumes (save/replay checks).
     pub fn state_hash(&self) -> u64 {
         let mut keys: Vec<&IVec3> = self.chunks.keys().collect();
@@ -1044,6 +1191,20 @@ impl Water {
         for &((x, y, z, a), v) in &self.pipes {
             h ^= (x as u64) << 40 ^ (y as u64) << 20 ^ z as u64 ^ (a as u64) << 62 ^ (v as u32 as u64) << 8;
             h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        for f in &self.flights {
+            for v in [
+                f.units as u64,
+                f.launch,
+                f.land,
+                f.from.x.to_bits() as u64,
+                f.vel.y.to_bits() as u64,
+                (f.to.x as u64) << 32 ^ f.to.z as u32 as u64,
+                f.src.y as u32 as u64,
+            ] {
+                h ^= v;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
         }
         h ^ self.total as u64
     }
@@ -1257,7 +1418,7 @@ mod tests {
         assert_eq!((loaded.water.sources, loaded.water.sinks), (live.water.sources, live.water.sinks));
         assert_eq!(loaded.water.state_hash(), live.water.state_hash());
         assert_eq!(loaded.digest(), live.digest());
-        assert_eq!(live.water.total, live.water.initial + live.water.sources - live.water.sinks);
+        assert!(live.water.balanced());
         assert!(live.water.sources > 0);
     }
 }
