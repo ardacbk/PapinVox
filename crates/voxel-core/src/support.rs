@@ -24,6 +24,10 @@ pub type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<CellHasher
 pub struct ColumnMemo {
     gap: std::collections::HashMap<(i32, i32), (i32, i32), BuildHasherDefault<CellHasher>>,
     solid: std::collections::HashMap<(i32, i32), (i32, i32), BuildHasherDefault<CellHasher>>,
+    /// Brick columns: from a uniform solid brick (key: its brick coordinates)
+    /// the walk steps down through uniform solid bricks to this brick y.
+    /// Valid only while the world does not change (cleared every run).
+    bricks: crate::fasthash::FastMap<(i32, i32, i32), i32>,
 }
 
 /// Exact shortcut: is the straight column below `p` solid down to the floor
@@ -82,7 +86,28 @@ fn column_anchored_low(world: &World, p: IVec3, anchor_y: i32, memo: &mut Column
                 if !blocks_ray(*m) {
                     return fail(memo, y);
                 }
-                y = gb.y * BRICK - 1;
+                // step down the uniform solid bricks below as the loop would,
+                // stopping where it would do anything else; remember how far
+                let entry = (gb.x, gb.y, gb.z);
+                let bottom = match memo.bricks.get(&entry) {
+                    Some(&b) => b,
+                    None => {
+                        let mut g = gb.y;
+                        loop {
+                            let next = g * BRICK - 1;
+                            if next <= anchor_y || in_solid(memo, next).is_some() {
+                                break;
+                            }
+                            match world.brick(IVec3::new(gb.x, g - 1, gb.z)) {
+                                Some(Brick::Uniform(m)) if blocks_ray(*m) => g -= 1,
+                                _ => break,
+                            }
+                        }
+                        memo.bricks.insert(entry, g);
+                        g
+                    }
+                };
+                y = bottom * BRICK - 1;
             }
             Some(b) => {
                 let l = q - gb * BRICK;
@@ -499,6 +524,8 @@ impl SupportJob {
     /// is skipped (not solid, or already decided) costs nothing: the edge of
     /// a big brush has many of them and they are cheap.
     pub fn run(&mut self, world: &World, anchor_y: i32, units: u64) -> u64 {
+        // the world may have changed since the last run
+        self.memo.bricks.clear();
         let mut used = 0;
         while used < units && !self.done() {
             used += if self.walk.is_none() { self.next_seed(world, anchor_y) } else { self.walk_step(world, anchor_y) };

@@ -26,7 +26,7 @@
 //!   rows) with WATER and writes AIR above.
 
 use crate::material::{blocks_ray, ids::WATER};
-use crate::world::{Brick, ChangeSet, MaterialId, World, AIR, BRICK, CHUNK};
+use crate::world::{Brick, ChangeSet, EditShape, MaterialId, World, AIR, BRICK, CHUNK};
 use glam::{IVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -589,23 +589,48 @@ impl Water {
     }
 
     /// Water that must leave if `cells` become solid: Σ max(0, v − new capacity).
-    fn excess_if_solid(&mut self, world: &World, cells: &[IVec3]) -> BTreeMap<(i32, i32, i32), u16> {
+    fn excess_if_solid(&mut self, world: &World, shape: &EditShape) -> BTreeMap<(i32, i32, i32), u16> {
         let mut closing: BTreeMap<(i32, i32, i32), u16> = BTreeMap::new();
         let r = crate::res();
         if r == 1 {
-            for &p in cells {
+            shape.for_each_cell(|p| {
                 if open(world, p) {
                     *closing.entry(key(wcell(p))).or_insert(0) += 1;
                 }
-            }
+            });
         } else {
-            // a sub-cell closes when the filled cells leave most of it solid
-            let mut filled: BTreeMap<(i32, i32, i32), i32> = BTreeMap::new();
-            for &p in cells {
-                if open_cell(world, p) {
-                    *filled.entry(key(p.div_euclid(IVec3::splat(r)))).or_insert(0) += 1;
+            // a sub-cell closes when the filled cells leave most of it solid;
+            // count the open cells the brush fills per sub-cell, a sub-cell's
+            // part of a row at a time (it never straddles a brick)
+            let mut filled: crate::fasthash::FastMap<(i32, i32, i32), i32> = Default::default();
+            shape.for_each_row(|y, z, x0, x1| {
+                let mut x = x0;
+                while x < x1 {
+                    let end = x1.min((x.div_euclid(r) + 1) * r);
+                    let p = IVec3::new(x, y, z);
+                    let gb = p.div_euclid(IVec3::splat(BRICK));
+                    let n = match world.brick(gb) {
+                        None => 0,
+                        Some(Brick::Empty) => end - x,
+                        Some(Brick::Uniform(m)) => {
+                            if blocks_ray(*m) {
+                                0
+                            } else {
+                                end - x
+                            }
+                        }
+                        Some(b) => {
+                            let l = p - gb * BRICK;
+                            let i = (l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize;
+                            (0..(end - x) as usize).filter(|&k| !blocks_ray(b.get(i + k))).count() as i32
+                        }
+                    };
+                    if n > 0 {
+                        *filled.entry(key(p.div_euclid(IVec3::splat(r)))).or_insert(0) += n;
+                    }
+                    x = end;
                 }
-            }
+            });
             for (&(x, y, z), &f) in &filled {
                 let s = IVec3::new(x, y, z);
                 let o = open_count(world, s, r);
@@ -674,14 +699,21 @@ impl Water {
     }
 
     /// P08-T03 pre-check: can these cells become solid without destroying water?
-    pub fn can_fill(&mut self, world: &World, cells: &[IVec3]) -> bool {
-        let excess = self.excess_if_solid(world, cells);
+    pub fn can_fill(&mut self, world: &World, shape: &EditShape) -> bool {
+        let excess = self.excess_if_solid(world, shape);
         if excess.is_empty() {
             return true;
         }
         let need: u64 = excess.values().map(|&v| v as u64).sum();
         let from: Vec<IVec3> = excess.keys().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
-        let blocked: BTreeSet<(i32, i32, i32)> = cells.iter().map(|&p| key(wcell(p))).collect();
+        // water cells the brush reaches, a row's water-cell range at a time
+        let mut blocked: BTreeSet<(i32, i32, i32)> = BTreeSet::new();
+        shape.for_each_row(|y, z, x0, x1| {
+            let (a, b) = (wcell(IVec3::new(x0, y, z)), wcell(IVec3::new(x1 - 1, y, z)));
+            for wx in a.x..=b.x {
+                blocked.insert((wx, a.y, a.z));
+            }
+        });
         let free: u64 = self.reachable_free(world, &from, &blocked, &BTreeSet::new(), need).iter().map(|f| f.1 as u64).sum();
         let ok = free >= need;
         if !ok {
@@ -694,29 +726,37 @@ impl Water {
     /// geometry, wake the region, displace water out of cells that filled up and
     /// count placed WATER as a source.
     pub fn on_world_change(&mut self, world: &World, cs: &ChangeSet) {
-        // (cell, water was involved) sorted and merged: cheaper than a set for big edits
-        // runs of neighbouring cells share a water cell: merge them while collecting
+        // each run touches a range of water cells along x: collect those ranges
+        // (y, z, first x, last x, water involved), merge equal ones (the cell
+        // rows of one water row mostly give the same range), then expand and
+        // merge into sorted (cell, water involved)
         let step = 2 * crate::res();
-        let mut cells: Vec<((i32, i32, i32), bool)> = Vec::with_capacity(cs.runs.len() + 1);
+        let mut ranges: Vec<(i32, i32, i32, i32, bool)> = Vec::with_capacity(cs.runs.len());
         // placed WATER cells per water cell, then units (a cell is UNIT / res³:
         // a fraction of a unit at 1.25 cm, so count first and divide once)
         let mut placed_cells: BTreeMap<(i32, i32, i32), u32> = BTreeMap::new();
         for run in &cs.runs {
             let wet = run.old == WATER || run.new == WATER;
-            let placed = run.new == WATER && run.old != WATER;
-            for (p, l) in run.segments(step) {
-                let k = key(wcell(p));
-                match cells.last_mut() {
-                    Some(last) if last.0 == k => last.1 |= wet,
-                    _ => cells.push((k, wet)),
-                }
-                if placed {
-                    *placed_cells.entry(k).or_insert(0) += (l.x - p.x + 1) as u32;
+            let (a, b) = (wcell(run.start), wcell(run.end() - IVec3::X));
+            ranges.push((a.y, a.z, a.x, b.x, wet));
+            if run.new == WATER && run.old != WATER {
+                for (p, l) in run.segments(step) {
+                    *placed_cells.entry(key(wcell(p))).or_insert(0) += (l.x - p.x + 1) as u32;
                 }
             }
         }
+        ranges.sort_unstable();
+        ranges.dedup_by(|b, a| {
+            let same = a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3;
+            a.4 |= same && b.4;
+            same
+        });
+        let mut cells: Vec<((i32, i32, i32), bool)> = Vec::with_capacity(ranges.len() * 2);
+        for &(y, z, x0, x1, wet) in &ranges {
+            cells.extend((x0..=x1).map(|x| ((x, y, z), wet)));
+        }
         cells.sort_unstable();
-        let mut touched: Vec<((i32, i32, i32), bool)> = Vec::with_capacity(cells.len() / 4);
+        let mut touched: Vec<((i32, i32, i32), bool)> = Vec::with_capacity(cells.len());
         for (k, wet) in cells {
             match touched.last_mut() {
                 Some(last) if last.0 == k => last.1 |= wet,

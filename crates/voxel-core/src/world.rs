@@ -464,21 +464,68 @@ impl ChangeSet {
 struct WriteTrack {
     bricks: Vec<(i32, i32, i32)>,
     chunks: Vec<(i32, i32, i32)>,
-    neighbors: Vec<(i32, i32, i32)>,
+    /// Faces (bit per side: -x, +x, -y, +y, -z, +z) of written chunks that
+    /// changed cells touch, with the last chunk's entry cached: rows cross
+    /// the same chunk faces again and again.
+    faces: crate::fasthash::FastMap<(i32, i32, i32), u8>,
+    last_face: Option<((i32, i32, i32), u8)>,
     /// Bricks already listed by [`WriteTrack::note_run`] (a brush row
     /// crosses a new brick every 8 cells, so the last-value check misses).
     listed: crate::fasthash::FastSet<(i32, i32, i32)>,
+}
+
+/// Per-brick flags over a brush's brick box: dense when the box is small
+/// enough, else hashed.
+struct BrickFlags {
+    lo: IVec3,
+    d: IVec3,
+    dense: Vec<u8>,
+    sparse: crate::fasthash::FastMap<(i32, i32, i32), u8>,
+}
+
+impl BrickFlags {
+    /// first run in the brick listed
+    const LISTED: u8 = 1;
+    /// the brush covers the whole brick
+    const COVERED: u8 = 2;
+
+    fn new(lo: IVec3, hi: IVec3) -> Self {
+        let (lo, top) = (lo.div_euclid(IVec3::splat(BRICK)), (hi - IVec3::ONE).div_euclid(IVec3::splat(BRICK)));
+        let d = (top - lo + IVec3::ONE).max(IVec3::ZERO);
+        let n = d.x as i64 * d.y as i64 * d.z as i64;
+        let dense = if n <= 1 << 22 { vec![0u8; n as usize] } else { vec![] };
+        BrickFlags { lo, d, dense, sparse: Default::default() }
+    }
+
+    fn get(&mut self, b: IVec3) -> &mut u8 {
+        if !self.dense.is_empty() {
+            let l = b - self.lo;
+            if l.cmpge(IVec3::ZERO).all() && l.cmplt(self.d).all() {
+                return &mut self.dense[(l.x + self.d.x * (l.y + self.d.y * l.z)) as usize];
+            }
+        }
+        self.sparse.entry((b.x, b.y, b.z)).or_insert(0)
+    }
 }
 
 impl WriteTrack {
     /// Changed cells of one row inside one brick (same y and z, one chunk),
     /// from `first` to `last`.
     fn note_run(&mut self, first: IVec3, last: IVec3) {
+        let b = brick_of(first);
+        let bk = (b.x, b.y, b.z);
+        let new = self.bricks.last() != Some(&bk) && self.listed.insert(bk);
+        self.note_run_in(first, last, new);
+    }
+
+    /// [`WriteTrack::note_run`] when the caller knows whether the brick is
+    /// listed yet (`new`: first run in it).
+    fn note_run_in(&mut self, first: IVec3, last: IVec3, new: bool) {
         let (c, l0) = split_cell(first);
         let lx1 = split_cell(last).1.x;
         let b = brick_of(first);
         let bk = (b.x, b.y, b.z);
-        if self.bricks.last() != Some(&bk) && self.listed.insert(bk) {
+        if new {
             self.bricks.push(bk);
             // a new brick may be in a new chunk; a known one is in a listed chunk
             let ck = (c.x, c.y, c.z);
@@ -486,25 +533,50 @@ impl WriteTrack {
                 self.chunks.push(ck);
             }
         }
-        let mut face = |axis: usize, d: i32| {
-            let mut n = c;
-            n[axis] += d;
-            self.neighbors.push((n.x, n.y, n.z));
-        };
+        let mut mask = 0u8;
         if l0.x == 0 {
-            face(0, -1);
+            mask |= 1;
         }
         if lx1 == CHUNK - 1 {
-            face(0, 1);
+            mask |= 2;
         }
         for axis in 1..3 {
             if l0[axis] == 0 {
-                face(axis, -1);
+                mask |= 1 << (2 * axis);
             }
             if l0[axis] == CHUNK - 1 {
-                face(axis, 1);
+                mask |= 2 << (2 * axis);
             }
         }
+        if mask == 0 {
+            return;
+        }
+        let ck = (c.x, c.y, c.z);
+        if let Some((k, m)) = self.last_face {
+            if k == ck && m & mask == mask {
+                return;
+            }
+        }
+        let e = self.faces.entry(ck).or_insert(0);
+        *e |= mask;
+        self.last_face = Some((ck, *e));
+    }
+
+    /// Neighbour chunks across the touched faces, sorted, without duplicates.
+    fn neighbors(&self) -> Vec<(i32, i32, i32)> {
+        let mut out = vec![];
+        for (&(x, y, z), &m) in &self.faces {
+            for bit in 0..6 {
+                if m & (1 << bit) != 0 {
+                    let mut n = IVec3::new(x, y, z);
+                    n[bit / 2] += if bit % 2 == 0 { -1 } else { 1 };
+                    out.push((n.x, n.y, n.z));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -648,7 +720,8 @@ impl World {
         let mut cs = ChangeSet::default();
         // brick segments of rows to write cell by cell (bricks the brush only cuts)
         let mut partial: Vec<(IVec3, u32)> = Vec::new();
-        let mut full: crate::fasthash::FastSet<IVec3> = Default::default();
+        let mut full: Vec<IVec3> = Vec::new();
+        let mut flags = BrickFlags::new(lo, hi);
         let mut track = WriteTrack::default();
         {
             let map = &self.chunks;
@@ -693,10 +766,18 @@ impl World {
                     }
                     if let Some((a, b)) = changed {
                         let b0 = brick_of(p0);
-                        track.note_run(IVec3::new(a, y, z), IVec3::new(b, y, z));
-                        if shape.covers(b0 * BRICK, (b0 + IVec3::ONE) * BRICK) {
-                            full.insert(b0);
-                        } else {
+                        let f = flags.get(b0);
+                        let new = *f & BrickFlags::LISTED == 0;
+                        if new {
+                            *f |= BrickFlags::LISTED;
+                            if shape.covers(b0 * BRICK, (b0 + IVec3::ONE) * BRICK) {
+                                *f |= BrickFlags::COVERED;
+                                full.push(b0);
+                            }
+                        }
+                        let covered = *f & BrickFlags::COVERED != 0;
+                        track.note_run_in(IVec3::new(a, y, z), IVec3::new(b, y, z), new);
+                        if !covered {
                             // unchanged cells in between are written with the value they have
                             partial.push((IVec3::new(a, y, z), (b - a + 1) as u32));
                         }
@@ -797,12 +878,13 @@ impl World {
     /// One revision for the changed cells: revise the chunks, compact and
     /// mark the bricks, fill in the record.
     fn finish_write(&mut self, cs: &mut ChangeSet, track: WriteTrack) {
-        let WriteTrack { mut bricks, mut chunks, mut neighbors, .. } = track;
+        let neighbors = track.neighbors();
+        let WriteTrack { mut bricks, mut chunks, .. } = track;
         if cs.runs.is_empty() {
             cs.revision = self.revision;
             return;
         }
-        for v in [&mut bricks, &mut chunks, &mut neighbors] {
+        for v in [&mut bricks, &mut chunks] {
             v.sort_unstable();
             v.dedup();
         }

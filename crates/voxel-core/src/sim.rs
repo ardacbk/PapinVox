@@ -225,7 +225,7 @@ impl Sim {
             match &tc.cmd {
                 Command::Edit { op_id, shape, material } => {
                     // P08-T03: a solid placement into water needs room for the displaced water
-                    let room = !crate::material::blocks_ray(*material) || self.world.is_applied(*op_id) || self.water.can_fill(&self.world, &shape.cells());
+                    let room = !crate::material::blocks_ray(*material) || self.world.is_applied(*op_id) || self.water.can_fill(&self.world, shape);
                     water_us += lap(&mut t);
                     if !room {
                         self.counters.commands_rejected += 1;
