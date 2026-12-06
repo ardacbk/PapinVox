@@ -44,12 +44,29 @@ pub mod ids {
     pub const FLOWER_PINK: MaterialId = 17;
     pub const FLOWER_CENTRE: MaterialId = 18;
     pub const PATH: MaterialId = 19;
+    // catalog v3: the landscape's plants and stones
+    pub const BARK_BIRCH: MaterialId = 20;
+    pub const BARK_PINE: MaterialId = 21;
+    pub const LEAVES_PINE: MaterialId = 22;
+    pub const LEAVES_BIRCH: MaterialId = 23;
+    pub const LEAVES_AUTUMN: MaterialId = 24;
+    pub const MOSS: MaterialId = 25;
+    pub const MUSHROOM_CAP: MaterialId = 26;
+    pub const MUSHROOM_STEM: MaterialId = 27;
+    pub const STEM: MaterialId = 28;
+    pub const FLOWER_WHITE: MaterialId = 29;
+    pub const FLOWER_RED: MaterialId = 30;
+    pub const FLOWER_BLUE: MaterialId = 31;
+    pub const BERRY: MaterialId = 32;
+    pub const REED: MaterialId = 33;
+    pub const CATTAIL: MaterialId = 34;
+    pub const FLOWER_DARK: MaterialId = 35;
 }
 
 /// The catalog only grows: ids are never reused or changed, new ones are
 /// added at the end and the version goes up. A save made with an older
 /// catalog therefore still opens (see `save::header`).
-pub const CATALOG_VERSION: u32 = 2;
+pub const CATALOG_VERSION: u32 = 3;
 
 pub fn catalog() -> Vec<Material> {
     use ids::*;
@@ -78,6 +95,22 @@ pub fn catalog() -> Vec<Material> {
         flower(FLOWER_PINK, "flower_pink", "pembe çiçek", srgb(246, 151, 200)),
         flower(FLOWER_CENTRE, "flower_centre", "çiçek göbeği", srgb(108, 73, 57)),
         m(PATH, "path", "patika", srgb(195, 145, 90), 1600.0, 0.7, false),
+        m(BARK_BIRCH, "bark_birch", "huş kabuğu", srgb(222, 216, 203), 650.0, 0.6, false),
+        m(BARK_PINE, "bark_pine", "çam kabuğu", srgb(112, 66, 44), 550.0, 0.6, false),
+        leaf(LEAVES_PINE, "leaves_pine", "çam iğnesi", srgb(38, 78, 52)),
+        leaf(LEAVES_BIRCH, "leaves_birch", "huş yaprağı", srgb(141, 178, 66)),
+        leaf(LEAVES_AUTUMN, "leaves_autumn", "sarı yaprak", srgb(224, 168, 52)),
+        m(MOSS, "moss", "yosun", srgb(92, 128, 50), 400.0, 0.7, false),
+        m(MUSHROOM_CAP, "mushroom_cap", "mantar şapkası", srgb(192, 38, 32), 300.0, 0.5, false),
+        m(MUSHROOM_STEM, "mushroom_stem", "mantar sapı", srgb(232, 222, 196), 300.0, 0.5, false),
+        flower(STEM, "stem", "sap", srgb(78, 128, 52)),
+        flower(FLOWER_WHITE, "flower_white", "beyaz çiçek", srgb(244, 242, 232)),
+        flower(FLOWER_RED, "flower_red", "kırmızı çiçek", srgb(214, 44, 40)),
+        flower(FLOWER_BLUE, "flower_blue", "mavi çiçek", srgb(86, 118, 222)),
+        flower(BERRY, "berry", "yemiş", srgb(170, 24, 40)),
+        flower(REED, "reed", "kamış", srgb(118, 140, 66)),
+        flower(CATTAIL, "cattail", "saz başağı", srgb(96, 62, 38)),
+        flower(FLOWER_DARK, "flower_dark", "koyu çiçek göbeği", srgb(32, 26, 30)),
     ]
 }
 
@@ -85,6 +118,15 @@ pub fn catalog() -> Vec<Material> {
 #[inline]
 pub fn blocks_ray(m: MaterialId) -> bool {
     m != ids::AIR && m != ids::WATER
+}
+
+/// Foliage (see [`Material::foliage`]) without building the catalog.
+#[inline]
+pub fn is_foliage(m: MaterialId) -> bool {
+    use ids::*;
+    matches!(m, LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN)
+        || (FLOWER_YELLOW..=FLOWER_CENTRE).contains(&m)
+        || (STEM..=FLOWER_DARK).contains(&m)
 }
 
 /// Materials the player can place, in hotbar order.
@@ -105,5 +147,9 @@ mod tests {
         }
         assert_eq!(c[ids::GLOW as usize].key, "glow");
         assert_eq!(c[ids::PATH as usize].key, "path");
+        assert_eq!(c[ids::FLOWER_DARK as usize].key, "flower_dark");
+        for m in &c {
+            assert_eq!(is_foliage(m.id), m.foliage, "{}", m.key);
+        }
     }
 }

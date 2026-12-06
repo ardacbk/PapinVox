@@ -5,6 +5,7 @@
 pub mod body;
 pub mod effects;
 pub mod fasthash;
+pub mod flora;
 pub mod gen;
 pub mod material;
 pub mod packed;

@@ -29,6 +29,8 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 const REACH_M: f32 = 16.0;
 
+const TAU_8: f32 = std::f32::consts::TAU / 8.0;
+
 fn reach_cells() -> f32 {
     REACH_M / voxel_core::voxel_size_m()
 }
@@ -1006,6 +1008,95 @@ fn shots(dir: &str, only_far: bool) {
     let bridge = bridge_camera(&app.params);
     let _ = bridge_z;
     take(&mut app, &mut renderer, "01_genel", overview.clone(), 0);
+    // the landscape's plants up close (VOX_SHOTS=flora: only these)
+    {
+        use voxel_core::material::{ids, is_foliage};
+        let m = 10.0 * s; // cells per metre
+
+        // close-ups: no brush preview tinting the cells around the crosshair
+        let brush = std::mem::replace(&mut app.brush, 0);
+        let ground = |x: f32, z: f32| voxel_core::gen::column(&app.params, x as i32, z as i32).0 as f32;
+        let wood = |mt: u16| matches!(mt, ids::LOG | ids::BARK_BIRCH | ids::BARK_PINE);
+        // inside the woods: the spot with the most trunks around at chest height
+        let mut best = (0, Vec3::ZERO);
+        for k in 0..400 {
+            let (x, z) = (size.x as f32 * (0.15 + 0.7 * (k % 20) as f32 / 19.0), size.z as f32 * (0.15 + 0.7 * (k / 20) as f32 / 19.0));
+            let eye = Vec3::new(x, ground(x, z) + 1.6 * m, z);
+            if app.sim.world.material(eye.as_ivec3()) != AIR {
+                continue;
+            }
+            let mut n = 0;
+            for dz in -6..=6 {
+                for dx in -6..=6 {
+                    let q = Vec3::new(x + dx as f32 * 0.8 * m, 0.0, z + dz as f32 * 0.8 * m);
+                    let y = ground(q.x, q.z) + 1.2 * m;
+                    n += wood(app.sim.world.material(IVec3::new(q.x as i32, y as i32, q.z as i32))) as i32;
+                }
+            }
+            if n > best.0 {
+                best = (n, eye);
+            }
+        }
+        if best.0 > 0 {
+            let eye = best.1;
+            take(&mut app, &mut renderer, "15_orman_ici", Camera::look_at(eye, eye + Vec3::new(4.0, -0.5, 2.0) * m, 75.0), 0);
+        }
+        // the flower meadow and a toadstool: top materials along a spiral from the centre
+        let top = |app: &App, x: i32, z: i32| {
+            let mut y = app.params.chunks.y * 32 - 1;
+            while y > 0 && app.sim.world.material(IVec3::new(x, y, z)) == AIR {
+                y -= 1;
+            }
+            (y, app.sim.world.material(IVec3::new(x, y, z)))
+        };
+        let mut flowers = (0, Vec3::ZERO);
+        let flora = voxel_core::gen::landscape_flora(&app.params);
+        let dry = |t: &&Vec3| {
+            let (g, top) = voxel_core::gen::column(&app.params, t.x as i32, t.z as i32);
+            let open = [0.3, 0.45, 0.6].iter().all(|&h| app.sim.world.material(IVec3::new(t.x as i32, g + (h * m) as i32, t.z as i32)) == AIR);
+            top == ids::GRASS && g as f32 > app.params.wl() as f32 + 0.8 * m && open
+        };
+        let toadstool = flora.toadstools.iter().filter(dry).min_by(|a, b| a.distance(mid).total_cmp(&b.distance(mid))).copied();
+        println!("flora: {} shapes, trees oak/pine/birch/cherry/maple = {:?}", flora.len(), flora.trees);
+        for k in 0..2500 {
+            let a = k as f32 * 2.399_963;
+            let d = 0.6 * m * (k as f32).sqrt();
+            let (x, z) = ((mid.x + a.cos() * d) as i32, (mid.z + a.sin() * d) as i32);
+            let (y, _) = top(&app, x, z);
+            if k % 5 == 0 {
+                let mut n = 0;
+                for j in 0..25 {
+                    let q = (x + (j % 5 - 2) * (0.4 * m) as i32, z + (j / 5 - 2) * (0.4 * m) as i32);
+                    let (_, tm) = top(&app, q.0, q.1);
+                    n += (is_foliage(tm)
+                        && !matches!(tm, ids::LEAVES | ids::LEAVES_PINE | ids::LEAVES_BIRCH | ids::LEAVES_PINK | ids::LEAVES_COPPER | ids::LEAVES_AUTUMN))
+                        as i32;
+                }
+                if n > flowers.0 {
+                    flowers = (n, Vec3::new(x as f32, y as f32, z as f32));
+                }
+            }
+        }
+        if flowers.0 > 0 {
+            let f = flowers.1;
+            take(&mut app, &mut renderer, "16_cicek_tarlasi", Camera::look_at(f + Vec3::new(-1.6, 0.7, -1.2) * m, f + Vec3::new(1.0, 0.0, 0.8) * m, 65.0), 0);
+        }
+        // from the side with the least in the way between the camera and the caps
+        let view = toadstool.map(|t| {
+            let aim = t + Vec3::Y * 0.08 * m;
+            let eye_at = |a: f32| aim + Vec3::new(a.cos() * 0.7, 0.3, a.sin() * 0.7) * m;
+            let blocked = |a: f32| (3..=10).filter(|&k| app.sim.world.material((aim + (eye_at(a) - aim) * (k as f32 / 10.0)).as_ivec3()) != AIR).count();
+            let a = (0..8).map(|i| i as f32 * TAU_8).min_by_key(|&a| blocked(a)).unwrap_or(0.0);
+            Camera::look_at(eye_at(a), aim, 50.0)
+        });
+        if let Some(cam) = view {
+            take(&mut app, &mut renderer, "17_mantar", cam, 0);
+        }
+        app.brush = brush;
+        if std::env::var("VOX_SHOTS").is_ok_and(|v| v == "flora") {
+            return;
+        }
+    }
     take(&mut app, &mut renderer, "02_kopru_dere", bridge.clone(), 0);
     // close look down into still, shallow water: colour, ripples, caustics
     let wx = mid.x - 90.0 * s;

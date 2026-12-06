@@ -3,12 +3,13 @@
 //! Generation depends only on (seed, generator version, global coordinates),
 //! so chunk load order never changes the result.
 
+use crate::flora::Flora;
 use crate::material::ids::*;
 use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::IVec3;
 
-pub const GENERATOR_VERSION: u32 = 2; // v2: bridge deck stops at the bank (no tunnel)
+pub const GENERATOR_VERSION: u32 = 3; // v3: trees of five kinds, flowers, rocks, logs, reeds (flora)
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -276,10 +277,12 @@ fn hash_free_stone(p: &GenParams, base: IVec3, bx: i32, by: i32, bz: i32) -> boo
 
 /// The chunks `keep` picks of one column, with trees, compacted (`None` for
 /// the others).
-fn column_chunks(p: &GenParams, trees: &[Tree], cx: i32, cz: i32, keep: impl Fn(i32) -> bool) -> Vec<Option<Chunk>> {
+fn column_chunks(p: &GenParams, flora: Option<&Flora>, cx: i32, cz: i32, keep: impl Fn(i32) -> bool) -> Vec<Option<Chunk>> {
     let h = column_heights(p, cx, cz);
     let mut chunks: Vec<Option<Chunk>> = (0..p.chunks.y).map(|cy| keep(cy).then(|| chunk_from_heights(p, IVec3::new(cx, cy, cz), &h))).collect();
-    draw_trees(p, trees, cx, cz, &mut chunks);
+    if let Some(f) = flora {
+        f.draw(p, cx, cz, &mut chunks);
+    }
     for ch in chunks.iter_mut().flatten() {
         ch.compact();
     }
@@ -312,10 +315,10 @@ pub fn generate_world(p: &GenParams) -> World {
     // chunk columns are independent pure functions of (seed, version, coords):
     // generate them on all cores, insert in a fixed order
     let cols: Vec<(i32, i32)> = (0..p.chunks.z).flat_map(|cz| (0..p.chunks.x).map(move |cx| (cx, cz))).collect();
-    // trees are fixed by the seed; each column draws the parts that reach it,
-    // in the same global order, so the result does not depend on the threads
-    let trees = if p.trees { tree_list(p) } else { vec![] };
-    let parts = par_map(&cols, |&(cx, cz)| column_chunks(p, &trees, cx, cz, |_| true));
+    // plants are fixed by the seed; each column draws the parts that reach
+    // it, in the same global order, so the result does not depend on the threads
+    let flora = p.trees.then(|| landscape_flora(p));
+    let parts = par_map(&cols, |&(cx, cz)| column_chunks(p, flora.as_ref(), cx, cz, |_| true));
     for (&(cx, cz), chunks) in cols.iter().zip(parts) {
         for (cy, ch) in chunks.into_iter().enumerate() {
             w.insert_chunk(IVec3::new(cx, cy as i32, cz), ch.expect("whole column"));
@@ -337,7 +340,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
     if p.scene != Scene::Landscape {
         return None;
     }
-    let trees = if p.trees { tree_list(p) } else { vec![] };
+    let flora = p.trees.then(|| landscape_flora(p));
     let want: crate::fasthash::FastSet<IVec3> = coords.iter().copied().collect();
     let mut out = vec![];
     // the bridge's columns, up to the highest chunk it writes (its headroom);
@@ -356,7 +359,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
     let in_bridge = |c: IVec3| bridge.is_some_and(|(c0, c1, top)| c.x >= c0.x && c.x <= c1.x && c.z >= c0.z && c.z <= c1.z && c.y <= top);
     if let Some((c0, c1, top)) = bridge.filter(|_| coords.iter().any(|&c| in_bridge(c))) {
         let cols: Vec<(i32, i32)> = (c0.z..=c1.z).flat_map(|cz| (c0.x..=c1.x).map(move |cx| (cx, cz))).collect();
-        let parts = par_map(&cols, |&(cx, cz)| column_chunks(p, &trees, cx, cz, |cy| cy <= top));
+        let parts = par_map(&cols, |&(cx, cz)| column_chunks(p, flora.as_ref(), cx, cz, |cy| cy <= top));
         let mut w = World::new();
         w.mark_all_dirty();
         for (&(cx, cz), chunks) in cols.iter().zip(parts) {
@@ -378,7 +381,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
     cols.sort_unstable_by_key(|&(x, z)| (z, x));
     cols.dedup();
     let parts = par_map(&cols, |&(cx, cz)| {
-        column_chunks(p, &trees, cx, cz, |cy| {
+        column_chunks(p, flora.as_ref(), cx, cz, |cy| {
             let c = IVec3::new(cx, cy, cz);
             want.contains(&c) && !in_bridge(c)
         })
@@ -519,85 +522,19 @@ fn in_bounds(p: &GenParams, q: IVec3) -> bool {
     q.x >= 0 && q.y >= 0 && q.z >= 0 && q.x < max.x && q.y < max.y && q.z < max.z
 }
 
-/// One tree: trunk base column (cells), ground height, trunk height, crown radius.
-struct Tree {
-    x: i32,
-    z: i32,
-    ground: i32,
-    trunk_h: i32,
-    r_leaf: f32,
+/// The bridge's footprint (cells): x0..x1 × z0..z1.
+fn bridge_box(p: &GenParams) -> (i32, i32, i32, i32) {
+    let r = p.res;
+    let x0 = (p.chunks.x * CHUNK) / 2 - 6 * r;
+    let x1 = x0 + 12 * r;
+    let zc = stream_center_z(p, (x0 + x1) as f32 * 0.5).round() as i32;
+    let half_span = 62 * r;
+    (x0, x1, zc - half_span, zc + half_span + 1)
 }
 
-fn tree_list(p: &GenParams) -> Vec<Tree> {
-    let r = p.res;
-    let size = p.chunks * CHUNK / r; // in 10 cm units
-    let grid = 44;
-    let mut out = vec![];
-    for gz in 0..size.z / grid {
-        for gx in 0..size.x / grid {
-            let h = hash2(p.seed ^ 0x7EE, gx, gz);
-            if h.is_multiple_of(3) {
-                continue;
-            }
-            let x = (gx * grid + 6 + (h % (grid as u32 - 12)) as i32) * r;
-            let z = (gz * grid + 6 + ((h >> 8) % (grid as u32 - 12)) as i32) * r;
-            let (ground, top) = column(p, x, z);
-            if top != GRASS || ground <= (p.water_level + 6) * r {
-                continue;
-            }
-            let trunk_h = (34 + ((h >> 16) % 22) as i32) * r;
-            let r_leaf = (10.0 + ((h >> 4) % 6) as f32) * r as f32;
-            out.push(Tree { x, z, ground, trunk_h, r_leaf });
-        }
-    }
-    out
-}
-
-/// Draw the parts of all trees that fall in chunk column (cx, cz), in list
-/// order: a trunk overwrites, leaves only fill air.
-/// Each cell written depends only on itself, so a column may hold just some
-/// of its chunks (`None` for the rest).
-fn draw_trees(p: &GenParams, trees: &[Tree], cx: i32, cz: i32, chunks: &mut [Option<Chunk>]) {
-    let r = p.res;
-    let (x0, z0) = (cx * CHUNK, cz * CHUNK);
-    let (x1, z1) = (x0 + CHUNK, z0 + CHUNK);
-    let ymax = p.chunks.y * CHUNK;
-    let cell = |q: IVec3| -> Option<(usize, IVec3)> { (q.y >= 0 && q.y < ymax).then(|| ((q.y / CHUNK) as usize, IVec3::new(q.x - x0, q.y % CHUNK, q.z - z0))) };
-    for t in trees {
-        let rl = t.r_leaf.ceil() as i32;
-        // skip trees that cannot reach this column
-        if t.x + 2 * r.max(rl) < x0 || t.x - r.max(rl) >= x1 || t.z + 2 * r.max(rl) < z0 || t.z - r.max(rl) >= z1 {
-            continue;
-        }
-        // trunk 0.3 m square, centred on the 10 cm column (x, z)
-        for y in t.ground..t.ground + t.trunk_h {
-            for z in (t.z - r).max(z0)..(t.z + 2 * r).min(z1) {
-                for x in (t.x - r).max(x0)..(t.x + 2 * r).min(x1) {
-                    if let Some((i, l)) = cell(IVec3::new(x, y, z)) {
-                        if let Some(ch) = &mut chunks[i] {
-                            ch.set(l, LOG);
-                        }
-                    }
-                }
-            }
-        }
-        let centre = IVec3::new(t.x, t.ground + t.trunk_h, t.z);
-        for dz in (-rl).max(z0 - centre.z)..=rl.min(z1 - 1 - centre.z) {
-            for dy in -rl..=rl {
-                for dx in (-rl).max(x0 - centre.x)..=rl.min(x1 - 1 - centre.x) {
-                    let jitter = (hash2(p.seed ^ 0x1EAF, centre.x + dx * 31 + dy, centre.z + dz * 17) % 100) as f32 / 100.0;
-                    let dist2 = (dx * dx) as f32 + (dy * dy) as f32 * 1.6 + (dz * dz) as f32;
-                    if dist2 <= (t.r_leaf - jitter * 2.5 * r as f32).powi(2) {
-                        if let Some((i, l)) = cell(centre + IVec3::new(dx, dy, dz)) {
-                            if let Some(ch) = chunks[i].as_mut().filter(|ch| ch.get(l) == AIR) {
-                                ch.set(l, LEAVES);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+/// The landscape's plants, stones and creatures (kept clear of the bridge).
+pub fn landscape_flora(p: &GenParams) -> Flora {
+    crate::flora::build(p, p.bridge.then(|| bridge_box(p)))
 }
 
 /// A wooden footbridge across the stream with posts down to the bed —
@@ -626,7 +563,7 @@ fn place_bridge(p: &GenParams, w: &mut World) {
             // clear headroom above the deck so it is walkable
             for y in r..20 * r {
                 let a = IVec3::new(x, deck_y + y, z);
-                if in_bounds(p, a) && w.material(a) != LEAVES {
+                if in_bounds(p, a) && !crate::material::is_foliage(w.material(a)) {
                     w.set_raw(a, AIR);
                 }
             }

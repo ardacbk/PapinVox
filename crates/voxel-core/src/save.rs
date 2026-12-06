@@ -867,7 +867,14 @@ mod tests {
     #[test]
     fn v3_checkpoint_opens() {
         let p = params();
-        let sim = sim_at(&p, 60);
+        // v3 holds neither pending searches nor water in flight: a moment with none
+        let mut sim = sim_at(&p, 60);
+        for _ in 0..600 {
+            if sim.support_jobs().count() == 0 && sim.water.flights.is_empty() {
+                break;
+            }
+            sim.step();
+        }
         let v4 = write_checkpoint(&sim, &p);
         // v3 = the same layout without the trailing search and flight counts
         // and the body pattern anchors (a count, then 12 bytes a body)
