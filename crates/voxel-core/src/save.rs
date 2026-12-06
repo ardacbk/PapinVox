@@ -115,7 +115,7 @@ type R<T> = Result<T, String>;
 
 impl<'a> In<'a> {
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
-        let end = self.at.checked_add(n).filter(|&e| e <= self.b.len()).ok_or("kayıt beklenenden kısa")?;
+        let end = self.at.checked_add(n).filter(|&e| e <= self.b.len()).ok_or("save is shorter than expected")?;
         let s = &self.b[self.at..end];
         self.at = end;
         Ok(s)
@@ -148,7 +148,7 @@ impl<'a> In<'a> {
     fn len(&mut self, min_item: usize) -> R<usize> {
         let n = self.u32()? as usize;
         if n.saturating_mul(min_item.max(1)) > self.b.len() - self.at {
-            return Err("kayıtta bozuk uzunluk".into());
+            return Err("corrupt length in save".into());
         }
         Ok(n)
     }
@@ -163,7 +163,7 @@ impl<'a> In<'a> {
     }
     fn str(&mut self) -> R<String> {
         let n = self.len(1)?;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "kayıtta bozuk metin".into())
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "corrupt text in save".into())
     }
     fn rle(&mut self, expect: usize) -> R<Vec<u16>> {
         let runs = self.len(6)?;
@@ -171,12 +171,12 @@ impl<'a> In<'a> {
         for _ in 0..runs {
             let (n, v) = (self.u32()? as usize, self.u16()?);
             if out.len() + n > expect {
-                return Err("kayıtta bozuk hücre dizisi".into());
+                return Err("corrupt cell run in save".into());
             }
             out.extend(std::iter::repeat_n(v, n));
         }
         if out.len() != expect {
-            return Err("kayıtta eksik hücre dizisi".into());
+            return Err("missing cell run in save".into());
         }
         Ok(out)
     }
@@ -254,11 +254,11 @@ fn get_chunk(i: &mut In) -> R<Chunk> {
                     w.push(i.u32()?);
                 }
                 if w.is_empty() || crate::packed::record_len(&w) != n {
-                    return Err("kayıtta bozuk brick".into());
+                    return Err("corrupt brick in save".into());
                 }
                 Brick::Packed(crate::packed::PackedBrick { words: w.into_boxed_slice() })
             }
-            _ => return Err("kayıtta bilinmeyen brick türü".into()),
+            _ => return Err("unknown brick kind in save".into()),
         };
         *ch.brick_mut(slot) = b;
     }
@@ -277,14 +277,14 @@ pub fn chunk_to_bytes(ch: &Chunk) -> Vec<u8> {
 
 /// Inverse of [`chunk_to_bytes`].
 pub fn chunk_from_bytes(b: &[u8]) -> R<Chunk> {
-    let (body, tail) = b.split_at(b.len().checked_sub(8).ok_or("kayıt beklenenden kısa")?);
+    let (body, tail) = b.split_at(b.len().checked_sub(8).ok_or("save is shorter than expected")?);
     if fnv(body) != u64::from_le_bytes(tail.try_into().unwrap()) {
-        return Err("bölge verisi bozuk (sağlama toplamı tutmuyor)".into());
+        return Err("region data is corrupt (checksum mismatch)".into());
     }
     let mut i = In { b: body, at: 0 };
     let ch = get_chunk(&mut i)?;
     if i.at != body.len() {
-        return Err("bölge verisinin sonunda fazladan bayt".into());
+        return Err("extra bytes after region data".into());
     }
     Ok(ch)
 }
@@ -459,19 +459,19 @@ fn open(bytes: &[u8]) -> R<In<'_>> {
 
 fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
     if !is_checkpoint(bytes) {
-        return Err("bu bir kayıt noktası dosyası değil".into());
+        return Err("not a checkpoint file".into());
     }
     if bytes.len() < MAGIC.len() + 4 + 8 {
-        return Err("kayıt beklenenden kısa".into());
+        return Err("save is shorter than expected".into());
     }
     let (body, tail) = bytes.split_at(bytes.len() - 8);
     if fnv(body) != u64::from_le_bytes(tail.try_into().unwrap()) {
-        return Err("kayıt bozuk ya da yarım yazılmış (sağlama toplamı tutmuyor); dosya değiştirilmedi".into());
+        return Err("save is corrupt or partly written (checksum mismatch); the file was not changed".into());
     }
     let mut i = In { b: body, at: MAGIC.len() };
     let ver = i.u32()?;
     if !(OLDEST_READ..=FORMAT_VERSION).contains(&ver) {
-        return Err(format!("desteklenmeyen kayıt biçimi v{ver} (bu sürüm v{OLDEST_READ}–v{FORMAT_VERSION} okuyor); dosya değiştirilmedi"));
+        return Err(format!("unsupported save format v{ver} (this build reads v{OLDEST_READ}–v{FORMAT_VERSION}); the file was not changed"));
     }
     Ok((i, ver))
 }
@@ -479,23 +479,26 @@ fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
 fn header(i: &mut In) -> R<(GenParams, u64)> {
     let gen_v = i.u32()?;
     if gen_v != crate::gen::GENERATOR_VERSION {
-        return Err(format!("desteklenmeyen kayıt: üretici v{gen_v}, bu sürüm v{}; dosya değiştirilmedi", crate::gen::GENERATOR_VERSION));
+        return Err(format!("unsupported save: generator v{gen_v}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
     }
     let cat_v = i.u32()?;
     // the catalog only grows: an older one is a prefix of this one
     if cat_v == 0 || cat_v > crate::material::CATALOG_VERSION {
-        return Err(format!("desteklenmeyen kayıt: malzeme kataloğu v{cat_v}, bu sürüm v1–v{}; dosya değiştirilmedi", crate::material::CATALOG_VERSION));
+        return Err(format!(
+            "unsupported save: material catalog v{cat_v}, this build reads v1–v{}; the file was not changed",
+            crate::material::CATALOG_VERSION
+        ));
     }
     let res = i.i32()?;
     if res != crate::res() {
         return Err(format!(
-            "kayıt {:.1} cm voxel ile alınmış, şu an {:.1} cm; `--res {res}` ile açın (dosya değiştirilmedi)",
+            "the save was made with {:.1} cm voxels, now {:.1} cm; open it with `--res {res}` (the file was not changed)",
             10.0 / res as f32,
             10.0 / crate::res() as f32
         ));
     }
     let mut p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0, ..GenParams::default() };
-    p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("kayıtta bilinmeyen sahne türü")?;
+    p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
     let tick = i.u64()?;
     Ok((p, tick))
 }
@@ -536,18 +539,18 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     }
     let queue = crate::sim::parse_replay(&i.str()?)?;
     let log = crate::sim::parse_replay(&i.str()?)?;
-    lap("doğrulama", &mut t);
+    lap("checks", &mut t);
     // terrain: changed chunks from the file, the rest from the base world or generated
     let changed = i.len(12 + 8 + BRICKS_PER_CHUNK)?;
     let mut from_file = Vec::with_capacity(changed);
     for _ in 0..changed {
         let c = i.ivec()?;
         if c.cmplt(IVec3::ZERO).any() || c.cmpge(p.chunks).any() {
-            return Err(format!("kayıtta dünya dışında chunk {c}"));
+            return Err(format!("chunk {c} in the save lies outside the world"));
         }
         from_file.push((c, get_chunk(&mut i)?));
     }
-    lap("değişen chunk'lar", &mut t);
+    lap("changed chunks", &mut t);
     // water
     let mut water = crate::water::Water::new();
     water.total = i.i64()?;
@@ -578,12 +581,12 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         let a = i.u8()?;
         let v = i.i32()?;
         if a > 1 {
-            return Err("kayıtta bozuk su akısı".into());
+            return Err("corrupt water flow in save".into());
         }
         water.pipes.push(((c.x, c.y, c.z, a), v));
     }
     if !water.pipes.windows(2).all(|p| p[0].0 < p[1].0) {
-        return Err("kayıtta su akısı sırasız".into());
+        return Err("water flows out of order in save".into());
     }
     let fln = i.len(24)?;
     for _ in 0..fln {
@@ -594,7 +597,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     water.rev = 1;
     let sum: i64 = water.chunks.values().flat_map(|c| c.vol.iter()).map(|&v| v as i64).sum();
     if sum != water.total {
-        return Err(format!("kayıtta su hacmi tutmuyor ({sum} ≠ {})", water.total));
+        return Err(format!("water volume in save does not add up ({sum} ≠ {})", water.total));
     }
     // bodies
     let bn = i.len(8)?;
@@ -603,7 +606,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         let id = i.u64()?;
         let dims = i.ivec()?;
         if dims.min_element() < 1 || dims.x as i64 * dims.y as i64 * dims.z as i64 > 1 << 31 {
-            return Err("kayıtta bozuk gövde boyutu".into());
+            return Err("corrupt body size in save".into());
         }
         let cells = i.rle((dims.x * dims.y * dims.z) as usize)?;
         let list: Vec<(IVec3, MaterialId)> = cells
@@ -650,7 +653,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     if ver >= 6 {
         let n = i.len(12)?;
         if n != bodies.len() {
-            return Err("kayıtta gövde desen kökleri gövdelerle eşleşmiyor".into());
+            return Err("body pattern roots in save do not match the bodies".into());
         }
         for b in bodies.iter_mut() {
             b.pattern = i.ivec()?;
@@ -658,16 +661,16 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     }
     if ver >= 7 {
         if i.len(1)? != jobs.len() {
-            return Err("kayıtta hazır parça bayrakları aramalarla eşleşmiyor".into());
+            return Err("ready-part flags in save do not match the searches".into());
         }
         for j in jobs.iter_mut() {
             j.3 = i.u8()? != 0;
         }
     }
     if i.at != i.b.len() {
-        return Err("kaydın sonunda fazladan bayt".into());
+        return Err("extra bytes at the end of the save".into());
     }
-    lap("su, gövdeler", &mut t);
+    lap("water, bodies", &mut t);
     // the terrain last: nothing can fail after the base world gives up its chunks
     let in_file: crate::fasthash::FastSet<IVec3> = from_file.iter().map(|(c, _)| *c).collect();
     let mut fresh: Vec<IVec3> = vec![];
@@ -1023,7 +1026,7 @@ mod tests {
         // a torn file (copied half-way by some other tool) is refused, not half-loaded
         for cut in [10, new.len() / 2, new.len() - 1] {
             let err = read_checkpoint(&new[..cut]).err().expect("torn file must be refused");
-            assert!(err.contains("bozuk") || err.contains("kısa") || err.contains("değil"), "{err}");
+            assert!(err.contains("corrupt") || err.contains("shorter") || err.contains("not a"), "{err}");
         }
         let mut flipped = new.clone();
         flipped[new.len() / 2] ^= 1;
@@ -1047,11 +1050,11 @@ mod tests {
         let mut fmt = good.clone();
         fmt[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
         let e = read_checkpoint(&reseal(fmt)).err().unwrap();
-        assert!(e.contains("biçimi v0"), "{e}");
+        assert!(e.contains("format v0"), "{e}");
         let mut gen = good.clone();
         gen[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
         let e = read_checkpoint(&reseal(gen)).err().unwrap();
-        assert!(e.contains("üretici v1"), "{e}");
+        assert!(e.contains("generator v1"), "{e}");
         let mut res = good.clone();
         res[at + 12..at + 16].copy_from_slice(&4i32.to_le_bytes());
         let e = read_checkpoint(&reseal(res)).err().unwrap();

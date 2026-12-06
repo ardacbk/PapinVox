@@ -1,6 +1,19 @@
-//! voxel-core — GPU-free world, simulation and reference algorithms.
+//! voxel-core: the world, the simulation and the reference algorithms of the
+//! PapinVox voxel engine. Everything here builds, runs and tests without a GPU.
 //!
-//! Everything here builds and tests without a GPU (P01-T04).
+//! * [`world`]: the sparse world (chunks of 32³ cells in bricks of 8³) and edits.
+//! * [`sim`]: the deterministic 60 Hz simulation: commands, edits, undo,
+//!   structural support, water, rigid bodies; replays and digests.
+//! * [`gen`] and [`flora`]: the seeded landscape and its plants.
+//! * [`physics`] and [`body`]: voxel rigid bodies on Rapier.
+//! * [`water`]: volume-conserving cellular water.
+//! * [`player`]: the walking player (collision, steps, slopes, crouching).
+//! * [`raycast`]: the CPU mirror of the GPU traversal and the GPU grid layout.
+//! * [`save`]: checkpoints (base seed plus changed chunks).
+//! * [`material`]: the material catalog.
+//!
+//! The voxel size is one setting for the whole process ([`set_res`]); set it
+//! before building a world.
 
 pub mod body;
 pub mod effects;

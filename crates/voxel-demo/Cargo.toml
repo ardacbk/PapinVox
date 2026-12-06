@@ -1,12 +1,19 @@
 [package]
 name = "voxel-demo"
+description = "The PapinVox demo: a generated valley to walk, dig, build and cut trees in"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+publish = false
 
 [dependencies]
-voxel-core = { path = "../voxel-core" }
-voxel-render = { path = "../voxel-render" }
+voxel-core = { path = "../voxel-core", version = "0.1.0" }
+voxel-render = { path = "../voxel-render", version = "0.1.0" }
 glam.workspace = true
 wgpu.workspace = true
 winit.workspace = true

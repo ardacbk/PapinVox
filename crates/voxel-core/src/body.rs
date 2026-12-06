@@ -3,7 +3,7 @@
 //! A body owns a dense local voxel grid. Its frame origin is the corner of local
 //! cell (0,0,0): `world = pos + rot * local` (units: cells, 10 cm). Rapier sees the
 //! same frame in metres, so the drawn volume, the collider and the mass
-//! properties share one transform contract (P06 "dönüşüm sözleşmesi").
+//! properties share one transform.
 
 use crate::material::{blocks_ray, catalog};
 use crate::world::{EditShape, MaterialId, AIR};
@@ -419,7 +419,7 @@ impl VoxelBody {
 
     /// Rebuild after `carve`: split into face-connected bodies. The largest part
     /// keeps this id; each part inherits the parent's rigid motion at its own COM:
-    /// v_part = v + ω × (c_part − c)  (P07 "hareketin devri").
+    /// v_part = v + ω × (c_part − c)  (the parts inherit the motion).
     pub fn rebuild_parts(&self, motion: Motion, next_id: &mut u64) -> Vec<VoxelBody> {
         let mut parts = self.components();
         // largest first; stable so equal sizes keep scan order

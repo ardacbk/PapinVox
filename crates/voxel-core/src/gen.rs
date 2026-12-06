@@ -163,7 +163,7 @@ fn noise1(seed: u32, x: f32) -> f32 {
 
 /// Centre line of the stream (z in cells) as a function of x: drawn from
 /// the seed, a wide meander and a smaller one on it, kept clear of the
-/// world's edges. See [`small_world`] for the test scenes.
+/// world's edges. See `small_world` for the test scenes.
 pub fn stream_center_z(p: &GenParams, x: f32) -> f32 {
     let r = p.res as f32;
     let (size_z, x) = ((p.chunks.z * CHUNK) as f32 / r, x / r);

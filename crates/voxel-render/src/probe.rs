@@ -203,7 +203,7 @@ mod tests {
         let (device, queue, info) = match headless_device() {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("P03-T01 GPU testi atlandı: {e}");
+                eprintln!("GPU ray test skipped: {e}");
                 return;
             }
         };
@@ -234,14 +234,9 @@ mod tests {
                 (a, b) => bad.push((i, a, b)),
             }
         }
-        eprintln!(
-            "P03-T01 GPU ({}, {:?}): {exact}/10000 birebir, {hits} isabet, max |Δt| = {max_dt:.5} hücre, uyuşmayan {}",
-            info.name,
-            info.backend,
-            bad.len()
-        );
+        eprintln!("GPU ray test ({}, {:?}): {exact}/10000 exact, {hits} hits, max |Δt| = {max_dt:.5} cells, mismatches {}", info.name, info.backend, bad.len());
         for b in bad.iter().take(5) {
-            eprintln!("  uyuşmayan: {b:?}");
+            eprintln!("  mismatch: {b:?}");
         }
         assert!(bad.is_empty(), "{} rays differ", bad.len());
         assert!(max_dt <= 0.01, "distance error {max_dt} cells > 0.001 m");
@@ -252,7 +247,7 @@ mod tests {
     #[test]
     fn gpu_edge_cases_match_reference() {
         let Ok((device, queue, _)) = headless_device() else {
-            eprintln!("P03-T02 GPU testi atlandı: GPU yok");
+            eprintln!("GPU edge-case test skipped: no GPU");
             return;
         };
         let p = GenParams { chunks: IVec3::new(3, 8, 3), ..Default::default() };
@@ -284,10 +279,10 @@ mod tests {
             };
             if !same {
                 bad += 1;
-                eprintln!("  sınır vakası farklı: o={o} d={d}: cpu {r:?} gpu {:?}", gpu[i]);
+                eprintln!("  edge case differs: o={o} d={d}: cpu {r:?} gpu {:?}", gpu[i]);
             }
         }
-        eprintln!("P03-T02 GPU: {}/{} sınır vakası eşleşti", rays.len() - bad, rays.len());
+        eprintln!("GPU edge cases: {}/{} match", rays.len() - bad, rays.len());
         assert_eq!(bad, 0);
     }
 
@@ -297,7 +292,7 @@ mod tests {
     #[test]
     fn gpu_packed_widths_match_reference() {
         let Ok((device, queue, _)) = headless_device() else {
-            eprintln!("paketli brick GPU testi atlandı: GPU yok");
+            eprintln!("packed brick GPU test skipped: no GPU");
             return;
         };
         let mut w = voxel_core::world::World::new();
@@ -342,12 +337,12 @@ mod tests {
                 (a, b) => {
                     bad += 1;
                     if bad < 5 {
-                        eprintln!("  paketli brick farkı: cpu {a:?} gpu {b:?}");
+                        eprintln!("  packed brick differs: cpu {a:?} gpu {b:?}");
                     }
                 }
             }
         }
-        eprintln!("paketli brick GPU: {} ışın, {} farklı malzeme isabet, uyuşmayan {bad}", rays.len(), mats.len());
+        eprintln!("packed brick GPU: {} rays, {} distinct materials hit, mismatches {bad}", rays.len(), mats.len());
         assert_eq!(bad, 0);
         assert!(mats.iter().any(|&m| m > 255), "raw 16-bit bricks were not exercised");
         let full_records = grid
@@ -363,7 +358,7 @@ mod tests {
     #[test]
     fn gpu_bodies_match_cpu() {
         let Ok((device, queue, _)) = headless_device() else {
-            eprintln!("gövde GPU testi atlandı: GPU yok");
+            eprintln!("body GPU test skipped: no GPU");
             return;
         };
         // a few bodies apart, then a crowd whose boxes overlap (the hierarchy
@@ -426,13 +421,13 @@ mod tests {
                 (a, b) => {
                     bad += 1;
                     if bad <= 3 {
-                        eprintln!("  gövde farkı: cpu {a:?} gpu {b:?}");
+                        eprintln!("  body differs: cpu {a:?} gpu {b:?}");
                     }
                 }
             }
         }
         eprintln!(
-            "gövde GPU, {count} gövde ({format:?}, {flat} düz): {same}/{} birebir ({hits} isabet), max |Δt| {max_dt:.5} hücre, uyuşmayan {bad}",
+            "body GPU, {count} bodies ({format:?}, {flat} flat): {same}/{} exact ({hits} hits), max |Δt| {max_dt:.5} cells, mismatches {bad}",
             rays.len()
         );
         assert!(hits > 2000, "{hits}");
@@ -452,7 +447,7 @@ mod tests {
         use voxel_core::raycast::water_segment_reference;
         use voxel_core::world::{EditShape, World, AIR};
         let Ok((device, queue, _)) = headless_device() else {
-            eprintln!("P09-T03 GPU testi atlandı: GPU yok");
+            eprintln!("water ray GPU test skipped: no GPU");
             return;
         };
         let mut w = World::new();
@@ -470,9 +465,9 @@ mod tests {
         let dims = IVec3::splat(8);
         let grid = GpuGrid::from_world(&w, IVec3::ZERO, dims);
         let cams = [
-            ("su üstü", Vec3::new(24.5, 45.5, 24.5), Vec3::NEG_Y),
-            ("su altı", Vec3::new(24.5, 20.5, 24.5), Vec3::Y),
-            ("duvar arkası", Vec3::new(62.5, 20.5, 32.5), Vec3::NEG_X),
+            ("above water", Vec3::new(24.5, 45.5, 24.5), Vec3::NEG_Y),
+            ("under water", Vec3::new(24.5, 20.5, 24.5), Vec3::Y),
+            ("behind the wall", Vec3::new(62.5, 20.5, 32.5), Vec3::NEG_X),
         ];
         let mut rays = vec![];
         for &(_, o, fwd) in &cams {
@@ -500,7 +495,7 @@ mod tests {
             if !(close(e, ge) && close(x, gx) && hit_ok) {
                 bad += 1;
                 if bad < 5 {
-                    eprintln!("  su sırası farklı: o={o} d={d}: cpu ({e}, {x}, {r:?}) gpu ({ge}, {gx}, {gt}, {gm})");
+                    eprintln!("  water order differs: o={o} d={d}: cpu ({e}, {x}, {r:?}) gpu ({ge}, {gx}, {gt}, {gm})");
                 }
             }
         }
@@ -515,7 +510,7 @@ mod tests {
         // behind the wall: the wall hides the water completely
         let (e, x, t, m) = centre(2);
         assert!(e < 0.0 && x < 0.0 && (t - 2.5).abs() < 1e-3 && m == STONE as i32, "{:?}", centre(2));
-        eprintln!("P09-T03 GPU: {} ışın, uyuşmayan {bad}", rays.len());
+        eprintln!("water ray GPU: {} rays, mismatches {bad}", rays.len());
         assert_eq!(bad, 0);
     }
 
@@ -529,7 +524,7 @@ mod tests {
         use voxel_core::raycast::water_segment_reference;
         use voxel_core::world::{EditShape, World, AIR};
         let Ok((device, queue, _)) = headless_device() else {
-            eprintln!("tam su grubu GPU testi atlandı: GPU yok");
+            eprintln!("uniform water group GPU test skipped: no GPU");
             return;
         };
         let mut w = World::new();
@@ -582,11 +577,11 @@ mod tests {
             if !(close(e, ge) && close(x, gx) && hit_ok) {
                 bad += 1;
                 if bad < 5 {
-                    eprintln!("  tam su grubu farklı: o={o} d={d}: cpu ({e}, {x}, {r:?}) gpu ({ge}, {gx}, {gt}, {gm})");
+                    eprintln!("  uniform water group differs: o={o} d={d}: cpu ({e}, {x}, {r:?}) gpu ({ge}, {gx}, {gt}, {gm})");
                 }
             }
         }
-        eprintln!("tam su grubu GPU: {} ışın, {uniform_water} tam su grubu, uyuşmayan {bad}", rays.len());
+        eprintln!("uniform water group GPU: {} rays, {uniform_water} uniform water groups, mismatches {bad}", rays.len());
         assert_eq!(bad, 0);
     }
 }

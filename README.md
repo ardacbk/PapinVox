@@ -1,6 +1,6 @@
 # PapinVox
 
-A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a compute shader casts a ray per pixel through a sparse brick grid, with no mesh generation step. The whole world can be edited, and every edit feeds into structural support, rigid-body physics and volumetric water.
+An open-source voxel game engine written in Rust. Voxels are drawn directly on the GPU: a compute shader casts a ray per pixel through a sparse brick grid, with no mesh generation step. The whole world can be edited, and every edit feeds into structural support, rigid-body physics and volumetric water. The simulation is deterministic, and games are built on it through a small `Game` trait.
 
 ![Overview](docs/screenshots/overview.png)
 
@@ -66,6 +66,44 @@ Click inside the window to capture the mouse. Press Esc to release it.
 
 The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time; at 1.25 cm this is the default. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
 
+## Making a game
+
+The `voxel-app` crate gives a game a window, the fixed-step loop and built-in walking, flying, digging and building controls (each group can be switched off). A game implements the `Game` trait and gets the world, the camera and the player through `Engine`:
+
+```rust
+use voxel_app::prelude::*;
+
+struct Rain;
+
+impl Game for Rain {
+    // 60 times a second, before the simulation steps
+    fn tick(&mut self, engine: &mut Engine) {
+        if engine.sim.tick.is_multiple_of(60) {
+            // a 30 cm block of sand, 4 m above the player: it falls and tumbles
+            let m = Engine::cells_per_metre();
+            let at = (engine.camera.pos + Vec3::Y * 4.0 * m).as_ivec3();
+            let n = (0.3 * m) as i32;
+            let cells: Vec<_> = (0..n * n * n).map(|i| (at + IVec3::new(i % n, i / n % n, i / (n * n)), ids::SAND)).collect();
+            engine.spawn_body(&cells);
+        }
+    }
+}
+
+fn main() -> Result<(), String> {
+    run(Config::default(), || generate_world(&GenParams::at_res(voxel_core::res())), Rain)
+}
+```
+
+Any `World` can take the place of the generated valley: `World::with_chunks` and `World::fill_box` build one in code, and MagicaVoxel models can be imported. `Engine` holds no window or GPU objects, so game logic can be stepped and tested headless. The examples show the rest:
+
+```sh
+cargo run --release -p voxel-app --example hello_valley   # the valley with the built-in controls
+cargo run --release -p voxel-app --example sandbox        # a world built in code; B drops a crate, T grows a column
+cargo run --release -p voxel-app --example headless       # game logic without a window
+```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how the engine works inside; [ROADMAP.md](ROADMAP.md) lists what it does not do yet.
+
 ## Controls
 
 | Input | Action |
@@ -96,7 +134,7 @@ cargo run --release -p voxel-demo -- --play                        # scripted pl
                                                                    # into the woods, turn, dig, cut a tree, walk away and back; frame times,
                                                                    # GPU passes, slowest tick and input-to-screen latency per phase
                                                                    # (--record DIR also writes every third frame; VOX_SHAFTS=0 / VOX_BLOOM=0 run it without light shafts / bloom)
-                                                                   # (VOX_BENCH_ROWS="su yakın,tam" runs only matching rows)
+                                                                   # (VOX_BENCH_ROWS="near water,full" runs only matching rows)
 cargo run --release -p voxel-demo -- --shot shots                  # render the screenshot set offscreen
                                                                    # (VOX_SHOTS=flora renders only the overview and the plant close-ups)
 cargo run --release -p voxel-demo -- --scene forest                # the forest scene (--shot DIR --scene forest: its stills and timings)
@@ -134,10 +172,20 @@ crates/
                  headless runner (no GPU)
   voxel-render/  wgpu compute ray tracer (trace.wgsl), appearance recipe compiler (looks.rs),
                  GPU particles and grass (effects.wgsl, particles.wgsl) and GPU buffer management
-  voxel-demo/    windowed app: input, editing, save/load, benchmark and screenshots
+  voxel-app/     window, input and frame loop for games: the Game trait, Engine, built-in controls;
+                 examples/ (hello_valley, sandbox, headless)
+  voxel-demo/    the showcase app: input, editing, save/load, benchmark and screenshots
 assets/
   looks.txt      appearance recipes (gradients and looks, keyed by material name)
   material_forest/material_forest.vox   the forest scene (embedded at build time)
 ```
 
 One cell is 2.5 cm by default. The world is 64 × 32 × 64 m at every voxel size: 20 × 10 × 20 chunks at 10 cm, 80 × 40 × 80 chunks at 2.5 cm.
+
+## Contributing
+
+Contributions are welcome: bug reports, fixes, new materials, plants and scenes, examples and documentation. [CONTRIBUTING.md](CONTRIBUTING.md) covers the setup, the checks a pull request has to pass and the rules that keep the simulation deterministic and saves compatible. Please follow the [code of conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+PapinVox is released under the [MIT License](LICENSE).

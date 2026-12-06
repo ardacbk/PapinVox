@@ -1071,7 +1071,7 @@ impl Water {
 
     /// A body entering the water at `speed` m/s throws `units` of water out
     /// of the surface around its footprint (`centre ± half`, solid cells):
-    /// [`SPLASH_JETS`] jets from the rim outwards, each taken from the top
+    /// `SPLASH_JETS` jets from the rim outwards, each taken from the top
     /// wet cell of the column it starts in. Water that is not there is not
     /// thrown. Deterministic from `seed`.
     pub fn splash(&mut self, tick: u64, lo: Vec3, hi: Vec3, units: i64, speed: f32, seed: u64) {

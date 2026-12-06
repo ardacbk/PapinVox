@@ -41,7 +41,7 @@ fn unit(h: u32) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// 2D value noise in [0,1], smooth-interpolated.
+/// 2D value noise in 0..=1, smooth-interpolated.
 pub fn value_noise(seed: u32, x: f32, y: f32) -> f32 {
     let xi = x.floor() as i32;
     let yi = y.floor() as i32;

@@ -221,10 +221,10 @@ impl App {
         let Ok(src) = std::fs::read_to_string(&path) else { return };
         match g.renderer.set_looks(&g.device, &g.queue, &src) {
             Ok((n, gr)) => {
-                self.status = format!("görünüş tarifleri yüklendi: {n} tarif, {gr} gradyan ({})", path.display());
+                self.status = format!("appearance recipes loaded: {n} recipes, {gr} gradients ({})", path.display());
                 g.renderer.reset_history();
             }
-            Err(e) => self.status = format!("görünüş tarifinde hata, önceki sürüm kalıyor: {}:{e}", path.display()),
+            Err(e) => self.status = format!("error in the appearance recipes, keeping the previous ones: {}:{e}", path.display()),
         }
         println!("{}", self.status);
         g.renderer.set_looks_enabled(&g.queue, self.looks_on);
@@ -429,12 +429,12 @@ impl App {
     /// the one in hand.
     fn grab(&mut self) {
         if self.held.take().is_some() {
-            self.status = "bırakıldı".into();
+            self.status = "dropped".into();
             return;
         }
         let cpm = 1.0 / voxel_core::voxel_size_m();
         let Some((t, _)) = self.pick_body().filter(|(t, _)| *t < 3.5 * cpm) else {
-            self.status = "yakında tutulacak bir parça yok".into();
+            self.status = "no loose piece within reach".into();
             return;
         };
         let world_t = self.grid.raycast(self.cam.pos, self.cam.forward(), 4096).hit().map_or(f32::MAX, |h| h.t);
@@ -445,7 +445,7 @@ impl App {
         let Some(b) = self.sim.bodies.iter().find(|b| b.raycast(o, d, 3.5 * cpm).is_some_and(|h| (h.t - t).abs() < 1e-3)) else { return };
         let kg = b.mass.mass_kg;
         if kg > voxel_core::physics::HOLD_MAX_KG * 8.0 {
-            self.status = format!("çok ağır ({kg:.0} kg)");
+            self.status = format!("too heavy ({kg:.0} kg)");
             return;
         }
         // far enough ahead that it does not touch the player
@@ -454,9 +454,9 @@ impl App {
         let dist = (half + 0.7 * cpm).clamp(1.1 * cpm, 4.0 * cpm);
         self.held = Some((b.id, dist));
         self.status = if kg > voxel_core::physics::HOLD_MAX_KG {
-            format!("sürükleniyor: {kg:.0} kg (kaldırmak için fazla ağır)")
+            format!("dragging: {kg:.0} kg (too heavy to lift)")
         } else {
-            format!("tutuluyor: {kg:.1} kg (sol tık fırlat, E bırak, tekerlek yakın/uzak)")
+            format!("holding: {kg:.1} kg (left click throws, E drops, wheel nearer/further)")
         };
     }
 
@@ -482,7 +482,7 @@ impl App {
         });
         if b.com_world().distance(target) > 2.5 * cpm || under_feet {
             self.held = None;
-            self.status = "elden kaydı".into();
+            self.status = "slipped out of hand".into();
             return;
         }
         self.sim.submit(Command::Hold { body: id, target });
@@ -492,7 +492,7 @@ impl App {
     fn throw(&mut self) {
         let Some((id, _)) = self.held.take() else { return };
         self.sim.submit(Command::Throw { body: id, dir: self.cam.forward(), speed: 12.0 });
-        self.status = "fırlatıldı".into();
+        self.status = "thrown".into();
     }
 
     /// F5: checkpoint of the whole state (terrain changes, water, bodies) plus
@@ -505,8 +505,8 @@ impl App {
         let res = voxel_core::save::write_atomic(std::path::Path::new(CHECKPOINT_PATH), &bytes)
             .and_then(|_| voxel_core::save::write_atomic(std::path::Path::new(SAVE_PATH), text.as_bytes()));
         self.status = match res {
-            Ok(_) => format!("kaydedildi: tick {}, {:.1} MiB, {} ms", self.sim.tick, bytes.len() as f64 / (1 << 20) as f64, t.elapsed().as_millis()),
-            Err(e) => format!("kayıt hatası: {e}"),
+            Ok(_) => format!("saved: tick {}, {:.1} MiB, {} ms", self.sim.tick, bytes.len() as f64 / (1 << 20) as f64, t.elapsed().as_millis()),
+            Err(e) => format!("save failed: {e}"),
         };
         println!("{}", self.status);
     }
@@ -520,7 +520,8 @@ impl App {
             Ok(bytes) => match voxel_core::save::read_checkpoint_with(&bytes, Some((&mut self.sim.world, &self.params))) {
                 Ok((sim, info)) => {
                     if info.params.chunks != self.params.chunks || info.params.seed != self.params.seed {
-                        self.status = format!("kayıt başka bir dünyaya ait (seed {}, {} chunk); dosya değiştirilmedi", info.params.seed, info.params.chunks);
+                        self.status =
+                            format!("the save belongs to another world (seed {}, {} chunks); the file was not changed", info.params.seed, info.params.chunks);
                         println!("{}", self.status);
                         return;
                     }
@@ -580,7 +581,7 @@ impl App {
             }
         }
         self.status = format!(
-            "yüklendi: tick {}, {} gövde, rev {}, {} ms (CPU {cpu_ms} ms: {stages}; GPU {} ms)",
+            "loaded: tick {}, {} bodies, rev {}, {} ms (CPU {cpu_ms} ms: {stages}; GPU {} ms)",
             self.sim.tick,
             self.sim.bodies.len(),
             self.sim.world.revision,
@@ -592,9 +593,9 @@ impl App {
 
     /// Older saves: regenerate and replay the command log.
     fn replay_save(&self) -> Result<Sim, String> {
-        let text = std::fs::read_to_string(SAVE_PATH).map_err(|_| "kayıt yok".to_string())?;
+        let text = std::fs::read_to_string(SAVE_PATH).map_err(|_| "no save".to_string())?;
         voxel_core::sim::check_save_header(&text)?;
-        let cmds = parse_replay(&text).map_err(|e| format!("kayıt okunamadı: {e}"))?;
+        let cmds = parse_replay(&text).map_err(|e| format!("cannot read the save: {e}"))?;
         let mut sim = Sim::new(generate_world(&self.params));
         sim.support_on_place = voxel_core::sim::save_support_on_place(&text);
         for c in &cmds {
@@ -622,9 +623,9 @@ impl App {
         let mats = catalog();
         let mat = mats.iter().find(|m| m.id == PLACEABLE[self.mat_idx]).map(|m| m.name).unwrap_or("?");
         let p = self.cam.pos * voxel_core::voxel_size_m();
-        let modes = ["", " [adım ısı haritası]", " [normaller]", " [derinlik]", " [yüzey rengi]"];
+        let modes = ["", " [step heatmap]", " [normals]", " [depth]", " [surface colour]"];
         window.set_title(&format!(
-            "Voxel Motoru v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | konum {:.1},{:.1},{:.1} m | {} | malzeme: {} | fırça r={}{} | rev {} | upload {} B | düşen {} (toplam kopan {}){}{} {}",
+            "PapinVox v0.1 | {:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | at {:.1},{:.1},{:.1} m | {} | material: {} | brush r={}{} | rev {} | upload {} B | falling {} (broken off {}){}{} {}",
             if avg > 0.0 { 1000.0 / avg } else { 0.0 },
             avg,
             p95,
@@ -633,16 +634,16 @@ impl App {
             p.x,
             p.y,
             p.z,
-            if self.player.is_some() { "yürüme" } else { "uçuş" },
+            if self.player.is_some() { "walking" } else { "flying" },
             mat,
             self.brush,
-            if self.cube_brush { " küp" } else { "" },
+            if self.cube_brush { " cube" } else { "" },
             self.sim.world.revision,
             g.renderer.uploads.last_bytes,
             self.sim.bodies.len(),
             self.sim.counters.detached_clusters,
             modes[self.settings.debug_mode as usize],
-            if self.sim.support_on_place { " [K: yerleştirmede destek]" } else { "" },
+            if self.sim.support_on_place { " [K: support on place]" } else { "" },
             self.status
         ));
     }
@@ -790,7 +791,7 @@ impl App {
                     g.renderer.set_looks_enabled(&g.queue, self.looks_on);
                     g.renderer.reset_history();
                 }
-                self.status = if self.looks_on { "görünüş tarifleri: AÇIK".into() } else { "görünüş tarifleri: KAPALI (katalog renkleri)".into() };
+                self.status = if self.looks_on { "appearance recipes: ON".into() } else { "appearance recipes: OFF (catalog colours)".into() };
             }
             KeyCode::KeyE => self.grab(),
             KeyCode::KeyF => {
@@ -802,7 +803,7 @@ impl App {
                         n += 1;
                     }
                     self.player = Some(pl);
-                    self.status = "yürüme modu".into();
+                    self.status = "walking".into();
                 } else {
                     self.status = "serbest kamera".into();
                 }
@@ -812,20 +813,16 @@ impl App {
                     let op_id = self.next_op;
                     self.next_op += 1;
                     self.sim.submit(Command::Undo { op_id, target });
-                    self.status = format!("geri alındı: işlem {target}");
+                    self.status = format!("undone: op {target}");
                 }
             }
             KeyCode::KeyK => {
                 self.sim.support_on_place = !self.sim.support_on_place;
-                self.status = if self.sim.support_on_place {
-                    "yerleştirmede destek: AÇIK (desteksiz yapı düşer)".into()
-                } else {
-                    "yerleştirmede destek: KAPALI".into()
-                };
+                self.status = if self.sim.support_on_place { "support on place: ON (unsupported builds fall)".into() } else { "support on place: OFF".into() };
             }
             KeyCode::KeyB => {
                 self.cube_brush = !self.cube_brush;
-                self.status = if self.cube_brush { "küp fırça".into() } else { "küre fırça".into() };
+                self.status = if self.cube_brush { "cube brush".into() } else { "sphere brush".into() };
             }
             KeyCode::KeyT | KeyCode::KeyY => {
                 self.sun_angle += if code == KeyCode::KeyT { -0.08 } else { 0.08 };
@@ -849,7 +846,7 @@ impl App {
                     } else {
                         1.0
                     };
-                    println!("çizim ölçeği {}", g.renderer.render_scale);
+                    println!("render scale {}", g.renderer.render_scale);
                     g.renderer.resize(&g.device, (g.config.width, g.config.height));
                 }
             }
@@ -887,7 +884,7 @@ impl ApplicationHandler for App {
         if self.gpu.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("Voxel Motoru v0.1").with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+        let attrs = Window::default_attributes().with_title("PapinVox v0.1").with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone()).expect("surface");
@@ -1854,29 +1851,29 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         app.params.res,
         source_id()
     );
-    println!("kaynak: {} | voxel {} cm", source_id(), voxel_core::voxel_size_m() * 100.0);
+    println!("source: {} | voxel {} cm", source_id(), voxel_core::voxel_size_m() * 100.0);
     // looking down into the stream: the water-shading worst case
     let wx = mid.x - 90.0 * app.params.res as f32;
     let wz = voxel_core::gen::stream_center_z(&app.params, wx);
     let wl = app.params.wl() as f32;
     for (label, scale, shadows, ao, bodies, water, parts, taa, far) in [
-        ("tam kalite", 1.0f32, true, true, 0usize, false, false, true, true),
-        ("uzak filtresi kapalı", 1.0, true, true, 0, false, false, true, false),
-        ("TAA kapalı", 1.0, true, true, 0, false, false, false, true),
-        ("gölgesiz", 1.0, false, true, 0, false, false, true, true),
-        ("0.67 ölçek", 0.67, true, true, 0, false, false, true, true),
-        ("0.5 ölçek", 0.5, true, true, 0, false, false, true, true),
-        ("su yakın", 1.0, true, true, 0, true, false, true, true),
-        ("çimen kapalı", 1.0, true, true, 0, false, false, true, true),
-        ("tarifler kapalı", 1.0, true, true, 0, false, false, true, true),
-        ("64k parçacık", 1.0, true, true, 0, false, true, true, true),
-        ("16 gövde", 1.0, true, true, 16, false, false, true, true),
-        ("64 gövde", 1.0, true, true, 64, false, false, true, true),
-        ("256 gövde", 1.0, true, true, 256, false, false, true, true),
-        ("256 gövde brick", 1.0, true, true, 256, false, false, true, true),
-        ("256 gövde düz", 1.0, true, true, 256, false, false, true, true),
+        ("full quality", 1.0f32, true, true, 0usize, false, false, true, true),
+        ("far filter off", 1.0, true, true, 0, false, false, true, false),
+        ("TAA off", 1.0, true, true, 0, false, false, false, true),
+        ("no shadows", 1.0, false, true, 0, false, false, true, true),
+        ("0.67 scale", 0.67, true, true, 0, false, false, true, true),
+        ("0.5 scale", 0.5, true, true, 0, false, false, true, true),
+        ("near water", 1.0, true, true, 0, true, false, true, true),
+        ("grass off", 1.0, true, true, 0, false, false, true, true),
+        ("recipes off", 1.0, true, true, 0, false, false, true, true),
+        ("64k particles", 1.0, true, true, 0, false, true, true, true),
+        ("16 bodies", 1.0, true, true, 16, false, false, true, true),
+        ("64 bodies", 1.0, true, true, 64, false, false, true, true),
+        ("256 bodies", 1.0, true, true, 256, false, false, true, true),
+        ("256 bodies brick", 1.0, true, true, 256, false, false, true, true),
+        ("256 bodies flat", 1.0, true, true, 256, false, false, true, true),
     ] {
-        // VOX_BENCH_ROWS="su yakın,tam" runs only the rows whose label contains one of them
+        // VOX_BENCH_ROWS="near water,full" runs only the rows whose label contains one of them
         if let Ok(rows) = std::env::var("VOX_BENCH_ROWS") {
             if !rows.split(',').any(|r| label.contains(r.trim())) {
                 continue;
@@ -1884,14 +1881,14 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         }
         // the body rows again with each storage form forced (the plain row picks per body)
         app.grid.body_format = match label {
-            "256 gövde brick" => voxel_core::raycast::BodyFormat::Bricks,
-            "256 gövde düz" => voxel_core::raycast::BodyFormat::Flat,
+            "256 bodies brick" => voxel_core::raycast::BodyFormat::Bricks,
+            "256 bodies flat" => voxel_core::raycast::BodyFormat::Flat,
             _ => voxel_core::raycast::BodyFormat::Auto,
         };
         settings.taa = taa;
         settings.far_filter = far;
-        settings.grass = label != "çimen kapalı";
-        renderer.set_looks_enabled(&queue, label != "tarifler kapalı");
+        settings.grass = label != "grass off";
+        renderer.set_looks_enabled(&queue, label != "recipes off");
         // 64k motes in a 20 m box over the centre of the view, emitted over
         // the first warm-up frames (a frame starts at most MAX_NEW_PER_FRAME)
         renderer.effects.clear(&queue);
@@ -1982,13 +1979,13 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         let avg = times.iter().sum::<f64>() / times.len() as f64;
         let gavg = |f: fn(&voxel_render::PassTimes) -> f64| gpu.iter().map(f).sum::<f64>() / gpu.len().max(1) as f64;
         let gpu_line = if gpu.iter().any(|g| g.total() > 0.0) {
-            format!(" | GPU iz {:.2} parçacık {:.2} TAA {:.2} blit {:.2} ms", gavg(|g| g.trace), gavg(|g| g.particles), gavg(|g| g.taa), gavg(|g| g.blit))
+            format!(" | GPU trace {:.2} particles {:.2} TAA {:.2} blit {:.2} ms", gavg(|g| g.trace), gavg(|g| g.particles), gavg(|g| g.taa), gavg(|g| g.blit))
         } else {
             String::new()
         };
         let pct = |p: f64| times[((times.len() as f64 - 1.0) * p) as usize];
         println!(
-            "  {label:>10}: ort {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | iç çözünürlük {}x{}{gpu_line}",
+            "  {label:>10}: avg {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | internal {}x{}{gpu_line}",
             1000.0 / avg,
             pct(0.95),
             pct(0.99),
@@ -1997,8 +1994,8 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         );
     }
     match std::fs::write(&csv_path, csv) {
-        Ok(_) => println!("ham kare süreleri: {csv_path}"),
-        Err(e) => eprintln!("csv yazılamadı: {e}"),
+        Ok(_) => println!("raw frame times: {csv_path}"),
+        Err(e) => eprintln!("cannot write the csv: {e}"),
     }
 }
 
@@ -2012,7 +2009,7 @@ fn source_id() -> String {
         Some(rev) => {
             let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).map_or(0, |s| s.lines().count());
             if dirty > 0 {
-                format!("{rev}+{dirty}-degisik")
+                format!("{rev}+{dirty}-modified")
             } else {
                 rev
             }
@@ -2063,10 +2060,10 @@ fn main() {
         shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"), args.iter().any(|a| a == "--far"));
         return;
     }
-    println!("Kontroller: tıkla=fareyi yakala, Esc=bırak | WASD yürü, Space zıpla, C/Ctrl çömel, Shift koş | F serbest kamera | sol/sağ tık kaz/ekle | 1-9 veya tekerlek malzeme");
-    println!("            E parçayı al/bırak (sol tık fırlatır, tekerlek yakın/uzak)");
-    println!("            [ ] fırça yarıçapı, B küre/küp | Ctrl+Z geri al | K yerleştirmede destek | F5/F9 kaydet/yükle");
-    println!("            F1-F4, F6 görünümler (F6 yüzey rengi) | M görünüş tarifleri aç/kapa | G gölge, O AO, H kenar yumuşatma, L uzak filtre, J ışık huzmeleri, R ölçek, V vsync | T/Y güneş | P sayaçlar");
+    println!("Controls: click = capture the mouse, Esc = release | WASD walk, Space jump, C/Ctrl crouch, Shift run | F free camera | left/right click dig/build | 1-9 or wheel material");
+    println!("          E pick up/drop a piece (left click throws, wheel nearer/further)");
+    println!("          [ ] brush radius, B sphere/cube | Ctrl+Z undo | K support on place | F5/F9 save/load");
+    println!("          F1-F4, F6 views (F6 surface colour) | M appearance recipes on/off | G shadows, O AO, H anti-aliasing, L far filter, J light shafts, R scale, V vsync | T/Y sun | P counters");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
     // --scene acceptance: the P12 scene; the dam opens and the post is cut on
@@ -2102,7 +2099,7 @@ fn main() {
         }
         app.next_op = 3;
         println!(
-            "kabul turu: set {:.1} s'de açılıyor, direk {:.1} s'de kesiliyor",
+            "acceptance run: the dam opens at {:.1} s, the post is cut at {:.1} s",
             voxel_core::scenario::OPEN_TICK as f32 / 60.0,
             voxel_core::scenario::CUT_TICK as f32 / 60.0
         );

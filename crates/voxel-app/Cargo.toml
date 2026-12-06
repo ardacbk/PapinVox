@@ -1,0 +1,19 @@
+[package]
+name = "voxel-app"
+description = "Window, input and frame loop for games built on the PapinVox voxel engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[dependencies]
+voxel-core = { path = "../voxel-core", version = "0.1.0" }
+voxel-render = { path = "../voxel-render", version = "0.1.0" }
+glam.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true

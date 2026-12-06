@@ -65,13 +65,13 @@ enum Phase {
 impl Phase {
     fn name(self) -> &'static str {
         match self {
-            Phase::Open => "açık alan",
-            Phase::IntoWoods => "ormana yürüyüş",
-            Phase::Turn => "hızlı dönüş",
-            Phase::Dig => "kazı",
-            Phase::Cut => "ağaç kesme",
-            Phase::Away => "uzaklaşma",
-            Phase::Back => "geri dönüş",
+            Phase::Open => "open ground",
+            Phase::IntoWoods => "into the woods",
+            Phase::Turn => "quick turn",
+            Phase::Dig => "dig",
+            Phase::Cut => "tree cut",
+            Phase::Away => "walk away",
+            Phase::Back => "walk back",
         }
     }
 }
@@ -194,7 +194,7 @@ pub(crate) fn play(record: Option<&str>) {
     }
     let start = start.expect("an open start");
     println!(
-        "rota: başlangıç ({:.1}, {:.1}) m → orman ({:.1}, {:.1}) m (gövde puanı {score}), kesilecek ağaç ({:.1}, {:.1}) m",
+        "route: start ({:.1}, {:.1}) m → woods ({:.1}, {:.1}) m (trunk score {score}), tree to cut ({:.1}, {:.1}) m",
         start.x / m,
         start.z / m,
         woods.x / m,
@@ -279,7 +279,7 @@ pub(crate) fn play(record: Option<&str>) {
                 if tick >= next_dig && secs < 3.0 {
                     if let Some(hit) = app.pick() {
                         app.edit(true);
-                        pending.push(Pending { label: "kazı", cell: hit.cell, at: Instant::now() });
+                        pending.push(Pending { label: "dig", cell: hit.cell, at: Instant::now() });
                     }
                     next_dig = tick + 20;
                 }
@@ -300,10 +300,10 @@ pub(crate) fn play(record: Option<&str>) {
                     app.edit(true);
                     app.brush = brush;
                     if let Some(h) = hit {
-                        pending.push(Pending { label: "ağaç kesme", cell: h.cell, at: Instant::now() });
+                        pending.push(Pending { label: "tree cut", cell: h.cell, at: Instant::now() });
                     }
                     cut_report = format!(
-                        "kesim: nişan {:?}, malzeme {:?}, mesafe {:.1} m",
+                        "cut: aim {:?}, material {:?}, distance {:.1} m",
                         hit.map(|h| h.cell),
                         what.map(|m| catalog()[m as usize].key),
                         hit.map_or(0.0, |h| h.t / m)
@@ -397,9 +397,9 @@ pub(crate) fn play(record: Option<&str>) {
             !seen
         });
         if let Some((at, n0)) = cut_at {
-            if app.sim.bodies.len() > n0 && !cut_report.contains("düşmeye") {
+            if app.sim.bodies.len() > n0 && !cut_report.contains("started to fall") {
                 cut_report +=
-                    &format!(" | kesimden {:.0} ms sonra taç düşmeye başladı ({} gövde)", at.elapsed().as_secs_f64() * 1e3, app.sim.bodies.len() - n0);
+                    &format!(" | the crown started to fall {:.0} ms after the cut ({} bodies)", at.elapsed().as_secs_f64() * 1e3, app.sim.bodies.len() - n0);
             }
         }
         if let (Some(dir), true) = (&shots_dir, frame_no.is_multiple_of(3)) {
@@ -407,7 +407,7 @@ pub(crate) fn play(record: Option<&str>) {
         }
         frame_no += 1;
         if recs.len() > 60 * 120 {
-            println!("rota 2 dakikada bitmedi, durduruldu");
+            println!("the route did not finish in 2 minutes, stopped");
             break;
         }
     }
@@ -429,7 +429,7 @@ pub(crate) fn play(record: Option<&str>) {
         let up = f.iter().map(|r| r.upload).max().unwrap_or(0);
         let over = f.iter().filter(|r| r.ms > 1000.0 / 60.0).count();
         println!(
-            "  {name:>15}: {:>4} kare | ort {avg:5.2} ms | p95 {:5.2} | p99 {:5.2} | en uzun {:6.2} | GPU iz {gt:5.2} (tüm geçişler {gall:5.2}) | CPU {cpu:4.2} | en uzun tick {tick:5.2} ms | en büyük yükleme {:.1} KiB | 16,7 ms üstü {over}",
+            "  {name:>15}: {:>4} frames | avg {avg:5.2} ms | p95 {:5.2} | p99 {:5.2} | longest {:6.2} | GPU trace {gt:5.2} (all passes {gall:5.2}) | CPU {cpu:4.2} | longest tick {tick:5.2} ms | largest upload {:.1} KiB | over 16.7 ms {over}",
             f.len(),
             pct(0.95),
             pct(0.99),
@@ -437,18 +437,18 @@ pub(crate) fn play(record: Option<&str>) {
             up as f64 / 1024.0
         );
     };
-    println!("kare süreleri (CPU + GPU, her kare beklenerek; v-sync yok):");
+    println!("frame times (CPU + GPU, waiting for every frame; no v-sync):");
     for p in [Phase::Open, Phase::IntoWoods, Phase::Turn, Phase::Dig, Phase::Cut, Phase::Away, Phase::Back] {
         let f: Vec<&FrameRec> = recs.iter().filter(|r| r.phase == p).collect();
         summary(p.name(), &f);
     }
-    summary("tüm rota", &recs.iter().collect::<Vec<_>>());
-    println!("takılma (yürürken ilerleyemedi): {stuck_s:.1} s");
-    for label in ["kazı", "ağaç kesme"] {
+    summary("whole route", &recs.iter().collect::<Vec<_>>());
+    println!("stuck (walking without moving): {stuck_s:.1} s");
+    for label in ["dig", "tree cut"] {
         let l: Vec<f64> = latencies.iter().filter(|(k, _)| *k == label).map(|(_, v)| *v).collect();
         if !l.is_empty() {
             println!(
-                "gecikme, {label} → ekranda: {} ölçüm, ort {:.1} ms, en uzun {:.1} ms",
+                "latency, {label} → on screen: {} samples, avg {:.1} ms, longest {:.1} ms",
                 l.len(),
                 l.iter().sum::<f64>() / l.len() as f64,
                 l.iter().copied().fold(0.0, f64::max)
@@ -456,12 +456,12 @@ pub(crate) fn play(record: Option<&str>) {
         }
     }
     if !pending.is_empty() {
-        println!("görünmeyen düzenleme: {}", pending.len());
+        println!("edits never seen: {}", pending.len());
     }
     println!("{cut_report}");
     let c = &app.sim.counters;
     println!(
-        "simülasyon: en uzun aşamalar düzenleme {:.2} ms, destek {:.2} ms, su {:.2} ms, katı cisim {:.2} ms; bekleyen destek araması en çok {} tick; bütçesi biten arama {}",
+        "simulation: longest stages edit {:.2} ms, support {:.2} ms, water {:.2} ms, rigid bodies {:.2} ms; a support search waited at most {} ticks; searches out of budget {}",
         c.max_edit_us as f64 / 1e3,
         c.max_support_us as f64 / 1e3,
         c.max_water_us as f64 / 1e3,
@@ -493,8 +493,8 @@ pub(crate) fn play(record: Option<&str>) {
         );
     }
     match std::fs::write(&path, csv) {
-        Ok(_) => println!("kare kayıtları: {path}"),
-        Err(e) => eprintln!("csv yazılamadı: {e}"),
+        Ok(_) => println!("frame records: {path}"),
+        Err(e) => eprintln!("cannot write the csv: {e}"),
     }
 }
 

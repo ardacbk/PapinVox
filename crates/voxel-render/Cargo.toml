@@ -1,11 +1,17 @@
 [package]
 name = "voxel-render"
+description = "wgpu compute renderer for the PapinVox voxel engine: rays traced straight through the sparse brick grid"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [dependencies]
-voxel-core = { path = "../voxel-core" }
+voxel-core = { path = "../voxel-core", version = "0.1.0" }
 glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true

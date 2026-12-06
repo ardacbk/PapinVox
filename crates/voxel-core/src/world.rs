@@ -637,6 +637,35 @@ impl World {
         Self::default()
     }
 
+    /// An all-air world of `chunks` chunks from the origin, to be filled
+    /// with [`World::fill_box`] and [`World::set_raw`] before a simulation
+    /// takes it.
+    pub fn with_chunks(chunks: IVec3) -> Self {
+        let mut w = Self::new();
+        w.mark_all_dirty();
+        for z in 0..chunks.z {
+            for y in 0..chunks.y {
+                for x in 0..chunks.x {
+                    w.ensure_chunk(IVec3::new(x, y, z));
+                }
+            }
+        }
+        w
+    }
+
+    /// Generator-side fill of the cells from `min` up to `max` (exclusive):
+    /// no revision, no undo, chunks made as needed. Call [`World::compact_all`]
+    /// when done.
+    pub fn fill_box(&mut self, min: IVec3, max: IVec3, m: MaterialId) {
+        for z in min.z..max.z {
+            for y in min.y..max.y {
+                for x in min.x..max.x {
+                    self.set_raw(IVec3::new(x, y, z), m);
+                }
+            }
+        }
+    }
+
     pub fn ensure_chunk(&mut self, c: IVec3) -> &mut Chunk {
         self.chunks.entry(c).or_default()
     }
@@ -1308,5 +1337,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn build_a_world_by_hand() {
+        let mut w = World::with_chunks(IVec3::new(2, 1, 2));
+        assert_eq!(w.chunk_coords().count(), 4);
+        w.fill_box(IVec3::ZERO, IVec3::new(64, 4, 64), 3);
+        w.fill_box(IVec3::new(10, 4, 10), IVec3::new(12, 40, 12), 1);
+        w.compact_all();
+        assert_eq!(w.material(IVec3::new(63, 3, 63)), 3);
+        assert_eq!(w.material(IVec3::new(63, 4, 63)), AIR);
+        assert_eq!(w.material(IVec3::new(11, 39, 11)), 1);
+        assert_eq!(w.material_counts()[&1], 2 * 36 * 2);
     }
 }

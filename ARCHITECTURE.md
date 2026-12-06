@@ -1,0 +1,129 @@
+# Architecture
+
+PapinVox is a voxel engine where the world is the only geometry: there are no
+meshes. The CPU owns the world and simulates it at a fixed 60 Hz. The GPU
+keeps a mirror of it and draws it by tracing rays straight through the voxel
+grid.
+
+## Crates
+
+```
+voxel-core     world, generator, simulation, physics, water, support, saves    (no GPU)
+   ↑
+voxel-render   wgpu compute renderer: trace, TAA, particles, grass, bloom      (GPU)
+   ↑
+voxel-app      window, input, frame loop, built-in controls, the Game trait
+   ↑
+your game      a crate that implements voxel_app::Game
+
+voxel-demo     the full showcase app (also the benchmark and screenshot tool);
+               it predates voxel-app and drives core and render directly
+```
+
+`voxel-core` never depends on the GPU, so the simulation can run headless (on a
+server, in tests, in the `headless` replay checker).
+
+## The world
+
+- A **cell** is the smallest unit. Its size is set once per process with
+  `voxel_core::set_res(r)`: `r` cells per 10 cm (1 = 10 cm, 2 = 5 cm,
+  4 = 2.5 cm, 8 = 1.25 cm).
+- Cells are stored in **bricks** of 8³ and bricks in **chunks** of 32³
+  (`world.rs`). A brick is empty, uniform (one material) or mixed. Mixed bricks
+  use a packed format: an occupancy mask, a palette and variable-width indices
+  (`packed.rs`).
+- A cell holds a `MaterialId`. The material catalog (`material.rs`) says what
+  each id is: density, friction, whether it stops rays, whether it is foliage.
+  Ids are stable keys and the catalog only grows.
+- The world has a fixed size: the box of chunks it was built with.
+
+## The simulation
+
+`Sim` (`sim.rs`) advances in ticks of 1/60 s. Everything that changes the
+world arrives as a `Command` (edit, undo, push, hold, throw) tagged with the
+tick it applies in. One tick runs, in order:
+
+1. **Edits.** Commands are applied. Each edit records what it changed, so undo
+   can revert it.
+2. **Structural support** (`support.rs`). After an edit, a search from the
+   changed cells finds parts that no longer reach the ground. The search gets
+   a fixed amount of work per tick, so a large cut never stalls a frame. Parts
+   that come loose become bodies; very small ones crumble into particles.
+3. **Water** (`water.rs`). Water lives on its own 20 cm grid and keeps its
+   volume exactly: it flows, fills basins and pushes bodies.
+4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
+   simulated with Rapier (enhanced determinism). Colliders are built on a
+   10 cm grid whatever the cell size.
+
+The walking player (`player.rs`) is moved by the app between ticks. It
+collides with cells and bodies, climbs steps up to 30 cm and slopes up to 50°,
+and passes through foliage.
+
+**Determinism.** Given the same seed and the same commands, a run ends in the
+same state, bit for bit, on every machine. `Sim::digest` hashes the state;
+the `headless` binary replays a session three times and compares digests, and
+CI runs it on every push. This is what makes replays, saves made from a
+command log, and future lockstep multiplayer possible. The rules that keep it
+true are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Generation
+
+`gen.rs` builds the world from `GenParams` (seed, size, voxel size, scene).
+The landscape is a pure function of the seed and the chunk coordinates:
+chunk columns are generated in parallel and inserted in a fixed order.
+Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
+placed in 10 cm units, so the same landscape comes out at every voxel size.
+Each chunk draws only the shapes that reach it.
+
+Any `World` can be used instead: `World::with_chunks` and `World::fill_box`
+build one in code, and `vox.rs` loads MagicaVoxel models.
+
+## Saves
+
+A save (`save.rs`) is a checkpoint of one finished tick: the generator
+parameters, the chunks that differ from what the generator makes, the water,
+the bodies and any support searches still in progress. Loading regenerates the
+untouched chunks from the seed. Saves carry the format, generator and catalog
+versions and refuse, with a message, what they cannot read.
+
+## Rendering
+
+`voxel-render` keeps a GPU copy of the grid (`raycast::GpuGrid`): a two-level
+index (groups of 4³ bricks, then bricks) and a pool of packed bricks. After
+each tick only the bricks that changed are uploaded.
+
+A frame:
+
+1. **Trace** (`trace.wgsl`). One compute thread per pixel walks the grid with
+   a DDA, skipping empty groups and bricks in large steps. It shades with
+   per-face lighting, ambient occlusion and a sun shadow ray, looks up the
+   material's appearance recipe, and handles water (refraction tint,
+   screen-space reflections, caustics), bodies (through a BVH rebuilt every
+   frame) and the sunlit haze with light shafts. Where a cell is smaller than
+   a pixel, shading switches to a pre-filtered surface so the distance does
+   not shimmer.
+2. **TAA** (`taa.wgsl`). Rays are jittered every frame and blended over time;
+   the trace can run below window resolution and be upscaled here.
+3. **Effects** (`effects.wgsl`, `particles.wgsl`). Particles (spray, foam,
+   bubbles, chips) and grass blades live entirely on the GPU.
+4. **Bloom and tone mapping** (`bloom.wgsl`, `blit.wgsl`).
+
+**Appearance recipes** (`assets/looks.txt`, compiled by `looks.rs`) describe
+how a material looks: gradients and noise in world space, written in a small
+language that is compiled into the trace shader. Editing the file while the
+demo runs reloads it.
+
+## The app layer
+
+`voxel-app` owns the window and the loop. Each frame it advances a fixed clock,
+runs as many ticks as are due (`Engine::step`: built-in edits, `Game::tick`,
+player movement, `Sim::step`, GPU mirror update), then `Engine::frame` (mouse
+look, `Game::frame`), and draws. `Engine` holds no window or GPU objects, so a
+game's logic can be stepped and tested headless.
+
+## Where to start reading
+
+- `crates/voxel-app/examples/sandbox.rs`: a small game on the engine.
+- `crates/voxel-core/src/sim.rs`: the tick.
+- `crates/voxel-core/src/world.rs`: storage and edits.
+- `crates/voxel-render/src/trace.wgsl`: the renderer.

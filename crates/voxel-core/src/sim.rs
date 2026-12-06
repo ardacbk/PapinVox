@@ -811,18 +811,18 @@ pub fn save_support_on_place(text: &str) -> bool {
 /// generator version would replay onto a different world, so it is refused
 /// with an explanation and the file is left untouched (P05-T04).
 pub fn check_save_header(text: &str) -> Result<u32, String> {
-    let line = text.lines().find(|l| l.starts_with("# seed ")).ok_or("kayıt başlığı yok (seed / üretici sürümü)")?;
+    let line = text.lines().find(|l| l.starts_with("# seed ")).ok_or("no save header (seed / generator version)")?;
     let t: Vec<&str> = line.split_whitespace().collect();
-    let seed: u32 = t.get(2).and_then(|v| v.parse().ok()).ok_or("başlıkta seed okunamadı")?;
-    let ver: u32 = t.get(3).and_then(|v| v.strip_prefix("gen-v")).and_then(|v| v.parse().ok()).ok_or("başlıkta üretici sürümü okunamadı")?;
+    let seed: u32 = t.get(2).and_then(|v| v.parse().ok()).ok_or("cannot read the seed in the header")?;
+    let ver: u32 = t.get(3).and_then(|v| v.strip_prefix("gen-v")).and_then(|v| v.parse().ok()).ok_or("cannot read the generator version in the header")?;
     if ver != crate::gen::GENERATOR_VERSION {
-        return Err(format!("desteklenmeyen kayıt: üretici v{ver}, bu sürüm v{}; dosya değiştirilmedi", crate::gen::GENERATOR_VERSION));
+        return Err(format!("unsupported save: generator v{ver}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
     }
     // edits are stored in cells, so a save only replays at its own voxel size (absent = 10 cm)
     let res: i32 = t.iter().find_map(|v| v.strip_prefix("res=")).and_then(|v| v.parse().ok()).unwrap_or(1);
     if res != crate::res() {
         return Err(format!(
-            "kayıt {:.1} cm voxel ile alınmış, şu an {:.1} cm; `--res {res}` ile açın (dosya değiştirilmedi)",
+            "the save was made with {:.1} cm voxels, now {:.1} cm; open it with `--res {res}` (the file was not changed)",
             10.0 / res as f32,
             10.0 / crate::res() as f32
         ));

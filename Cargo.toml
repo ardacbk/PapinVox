@@ -1,11 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/voxel-core", "crates/voxel-render", "crates/voxel-demo"]
+members = ["crates/voxel-core", "crates/voxel-render", "crates/voxel-app", "crates/voxel-demo"]
 
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
 license = "MIT"
+repository = "https://github.com/ardacbk/PapinVox"
+rust-version = "1.92"
+keywords = ["voxel", "game-engine", "ray-tracing", "wgpu", "physics"]
+categories = ["game-engines", "rendering::engine", "simulation"]
 
 [workspace.dependencies]
 glam = { version = "0.33", features = ["bytemuck"] }

@@ -8,7 +8,7 @@
 //! [base+P..)       dense indices, 512 × bits (never straddle a word)
 //! ```
 //! `base` is 1 for FULL records (no air cell, mask implied) and 17 otherwise.
-//! `bits == 0`  → every non-air cell is palette[0] (the common "air + one material" brick).
+//! `bits == 0`  → every non-air cell is `palette[0]` (the common "air + one material" brick).
 //! `bits == 16` → raw mode, the index *is* the material id (palette length 0).
 //! Cell order is x + 8y + 64z. Palette order is first appearance in cell order, so
 //! the encoding of a given content is unique (deterministic hashing/compare).

@@ -269,7 +269,7 @@ pub fn merge_runs(runs: impl IntoIterator<Item = (IVec3, u32)>) -> Vec<(IVec3, u
 
 /// The cells next to a removal (given as [`removal_runs`]) that were not
 /// removed themselves, in the order the removal lists them (each removed
-/// cell's neighbors in [`NEIGH`] order), each once: the later copies of a
+/// cell's neighbors in `NEIGH` order), each once: the later copies of a
 /// seed are always skipped by the search, so dropping them changes nothing.
 ///
 /// For a dense removal the work is done on bit rows over the padded bounding
