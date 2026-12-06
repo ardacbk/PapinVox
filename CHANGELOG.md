@@ -52,6 +52,19 @@ until then, anything may change between commits.
 - Turkish letters (ğ Ğ ş Ş ı İ) in the on-screen font.
 - `glow_hunt`: a small complete game as an example.
 - A guide to the appearance recipe language (`docs/APPEARANCE_RECIPES.md`).
+- Light from glowing materials, with ray-traced soft shadows: one light per
+  brick of glowing cells, laid out on a coarse grid; each pixel samples one.
+  `Material::light`, `MaterialDef::glowing`, `FrameSettings::glow_lights`.
+- Day and night: `voxel_app::DayNight` (`Engine::day`) moves the sun;
+  dusk, a night sky with stars and the moon, moonlight.
+  `voxel_render::sun_at` and `key_light`.
+- Voxel clouds drifting with the wind, lit per face, with square shadows on
+  the ground (`FrameSettings::clouds`, `wind`).
+- Rain: GPU raindrops around the camera that stop on the ground, rings on
+  the water, a grey sky and wet ground (`Effects::rain`,
+  `FrameSettings::rain`).
+- Demo keys: T / Y time of day, U the day running, I clouds, X rain, Z glow
+  lights. `glow_hunt` starts at dusk and night falls while it is played.
 
 ### Changed
 
@@ -62,6 +75,11 @@ until then, anything may change between commits.
 - Leaf masses have lobes and bays instead of being round (generator v6).
 - The demo's F5 / F9 use the engine's saves; the replay text file is no
   longer written next to the checkpoint.
+- Files: the shaders are in `voxel-render/src/shaders/`, the default
+  recipes in `voxel-render/assets/looks.txt` and the forest model in
+  `voxel-core/assets/` (each crate holds what it embeds); the renderer and
+  the demo are split into modules; `ARCHITECTURE.md` and `ROADMAP.md` moved
+  to `docs/`.
 
 ## 0.1.0
 

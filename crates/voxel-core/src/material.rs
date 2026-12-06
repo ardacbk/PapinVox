@@ -28,6 +28,17 @@ pub struct Material {
     /// Foliage: tree tops and flowers. Grass grows in its shade (the grass
     /// scan looks through it).
     pub foliage: bool,
+    /// Light the material gives off: linear RGB radiance of its surface
+    /// (1 = as bright as a white surface in full sun, roughly; zero = none).
+    /// Glowing cells light up what is around them, with shadows.
+    pub light: [f32; 3],
+}
+
+impl Material {
+    /// It gives off light.
+    pub fn emits(&self) -> bool {
+        self.light.iter().any(|&c| c > 0.0)
+    }
 }
 
 pub mod ids {
@@ -120,12 +131,20 @@ pub struct MaterialDef {
     /// Leaves, flowers: holds nothing up, the player walks through it, grass
     /// grows in its shade, it falls with what holds it.
     pub foliage: bool,
+    /// Light it gives off, linear RGB radiance (see [`Material::light`]);
+    /// zero for none.
+    pub light: [f32; 3],
 }
 
 impl MaterialDef {
     /// A solid material with the density of wood and no foliage.
     pub fn new(key: &str, color: [f32; 3]) -> Self {
-        Self { key: key.into(), name: key.into(), color, density: 700.0, friction: 0.6, foliage: false }
+        Self { key: key.into(), name: key.into(), color, density: 700.0, friction: 0.6, foliage: false, light: [0.0; 3] }
+    }
+
+    /// The same, giving off light of this linear RGB radiance.
+    pub fn glowing(self, light: [f32; 3]) -> Self {
+        Self { light, ..self }
     }
 }
 
@@ -150,6 +169,9 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
     if def.density.is_nan() || def.density <= 0.0 {
         return Err(format!("material '{}' needs a positive density", def.key));
     }
+    if def.light.iter().any(|c| !c.is_finite() || *c < 0.0) {
+        return Err(format!("material '{}': light must be finite and not negative", def.key));
+    }
     let mut custom = CUSTOM.write().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = custom.iter().find(|m| m.key == def.key) {
         return Ok(m.id);
@@ -173,7 +195,11 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
         friction: def.friction,
         transparent: false,
         foliage: def.foliage,
+        light: def.light,
     });
+    if def.light.iter().any(|&c| c > 0.0) {
+        EMITTERS.write().unwrap_or_else(|e| e.into_inner()).push((id as MaterialId, def.light));
+    }
     Ok(id as MaterialId)
 }
 
@@ -200,9 +226,31 @@ pub fn density(m: MaterialId) -> f32 {
 }
 
 /// The engine's own materials (ids below [`FIRST_CUSTOM`]).
+/// The registered materials that give off light, with their radiance.
+static EMITTERS: RwLock<Vec<(MaterialId, [f32; 3])>> = RwLock::new(Vec::new());
+
+/// Every material that gives off light, with its radiance (built-in ones
+/// first). Small; fetch it once for a scan over many cells.
+pub fn emitters() -> Vec<(MaterialId, [f32; 3])> {
+    static BUILTIN: std::sync::OnceLock<Vec<(MaterialId, [f32; 3])>> = std::sync::OnceLock::new();
+    let mut out = BUILTIN.get_or_init(|| builtin().into_iter().filter(|m| m.emits()).map(|m| (m.id, m.light)).collect()).clone();
+    out.extend(EMITTERS.read().unwrap_or_else(|e| e.into_inner()).iter().copied());
+    out
+}
+
 fn builtin() -> Vec<Material> {
     use ids::*;
-    let m = |id, key, name, color: [f32; 3], density, friction, transparent| Material { id, key, name, color, density, friction, transparent, foliage: false };
+    let m = |id, key, name, color: [f32; 3], density, friction, transparent| Material {
+        id,
+        key,
+        name,
+        color,
+        density,
+        friction,
+        transparent,
+        foliage: false,
+        light: [0.0; 3],
+    };
     let leaf = |id, key, name, color: [f32; 3]| Material { foliage: true, ..m(id, key, name, color, 300.0, 0.5, false) };
     let flower = |id, key, name, color: [f32; 3]| Material { foliage: true, ..m(id, key, name, color, 200.0, 0.4, false) };
     let srgb = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
@@ -218,7 +266,8 @@ fn builtin() -> Vec<Material> {
         m(GRAVEL, "gravel", "gravel", [0.50, 0.48, 0.45], 1800.0, 0.8, false),
         m(WATER, "water", "water", [0.10, 0.30, 0.40], 1000.0, 0.0, true),
         m(BRICK, "brick", "brick", [0.60, 0.25, 0.20], 1900.0, 0.8, false),
-        m(GLOW, "glow", "glowstone", [1.00, 0.85, 0.50], 2000.0, 0.8, false),
+        // radiance: the colour (linear) times 5, bright enough to bloom
+        Material { light: [5.0, 3.5, 1.1], ..m(GLOW, "glow", "glowstone", [1.00, 0.85, 0.50], 2000.0, 0.8, false) },
         leaf(LEAVES_PINK, "leaves_pink", "pink leaves", srgb(226, 142, 162)),
         leaf(LEAVES_COPPER, "leaves_copper", "copper leaves", srgb(187, 93, 61)),
         flower(FLOWER_YELLOW, "flower_yellow", "yellow flower", srgb(254, 211, 102)),

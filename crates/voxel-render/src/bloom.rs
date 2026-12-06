@@ -3,7 +3,7 @@
 
 use crate::HDR_FORMAT;
 
-pub const BLOOM_WGSL: &str = include_str!("bloom.wgsl");
+pub const BLOOM_WGSL: &str = include_str!("shaders/bloom.wgsl");
 
 /// Copies in the chain, the first at half the output size.
 const LEVELS: usize = 6;

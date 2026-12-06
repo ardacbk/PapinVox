@@ -17,6 +17,10 @@ struct Params {
     hotbar: vec4<u32>,      // material ids as bytes in xyz; w: bits 0-7 selected, 8-15 count
     ripple: vec4<f32>,      // ripple window: xy = low corner (texels), z = texel size (cells), w = texels across
     jitter: vec4<f32>,      // xy = sub-pixel ray offset this frame (pixels, TAA), z = far filter on, w = light shafts on
+    key_light: vec4<f32>,   // rgb = key light (sun or moon, along sun_dir), w = night (0 day .. 1 night)
+    sky_sun: vec4<f32>,     // xyz = the sun's own direction, w = cloud cover 0..1
+    lights: vec4<i32>,      // light grid cells along xyz, w = light count
+    lights_f: vec4<f32>,    // x = light grid cell (cells), yz = cloud drift (m), w = rain 0..1
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -56,6 +60,17 @@ const LOOK_LUT_ROWS: f32 = 64.0;
 const LOOK_NOISE_TEXELS: f32 = 64.0;
 const MAT_FLAG_LOOK: u32 = 1u;
 const MAT_FLAG_FOLIAGE: u32 = 2u;
+const MAT_FLAG_EMIT: u32 = 4u;  // palette[256 + id].rgb = the light it gives off
+
+// Lights from glowing cells (voxel_render::lights): centre (grid-local
+// cells) and reach in pos, intensity (cells²) and lump radius in col; the
+// grid holds per cell (first << 8 | count), then the index lists.
+struct Light {
+    pos: vec4<f32>,
+    col: vec4<f32>,
+};
+@group(0) @binding(25) var<storage, read> lights: array<Light>;
+@group(0) @binding(26) var<storage, read> light_grid: array<u32>;
 
 // The noise volume holds four blobs across; it is tilted against the grid
 // so its repeat (every 4 × size) does not line up with the cells.
@@ -588,32 +603,276 @@ fn water_surface(o: vec3<f32>, d: vec3<f32>, t0: f32, t_hit: f32, thr: f32, t: f
     return w;
 }
 
-fn sky(d: vec3<f32>) -> vec3<f32> {
-    let sun = normalize(P.sun_dir.xyz);
+// How much of the day is left: 1 in daylight, 0 at night.
+fn day_amount() -> f32 {
+    return 1.0 - P.key_light.w;
+}
+
+// The sky without clouds (also the colour of the far haze).
+fn sky_base(d: vec3<f32>) -> vec3<f32> {
+    let sun = normalize(P.sky_sun.xyz);
     let up = clamp(d.y, -1.0, 1.0);
     var c = mix(vec3<f32>(0.55, 0.68, 0.85), vec3<f32>(0.12, 0.30, 0.68), pow(max(up, 0.0), 0.6));
     // below the horizon: far haze, not a floor (the world ends there)
     c = mix(c, vec3<f32>(0.40, 0.50, 0.64), clamp(-up * 3.0, 0.0, 1.0));
     let s = max(dot(d, sun), 0.0);
-    c += vec3<f32>(1.0, 0.85, 0.6) * (pow(s, 900.0) * 12.0 + pow(s, 12.0) * 0.25);
+    // the sun's disc and glow, gone once it has set
+    let up_sun = smoothstep(-0.06, 0.02, sun.y);
+    c += vec3<f32>(1.0, 0.85, 0.6) * (pow(s, 900.0) * 12.0 + pow(s, 12.0) * 0.25) * up_sun;
     // a low sun warms the horizon on its side
     let low = 1.0 - smoothstep(0.1, 0.6, sun.y);
-    let h = pow(1.0 - abs(up), 6.0) * pow(max(dot(normalize(vec2<f32>(d.x, d.z) + vec2<f32>(1e-5)), normalize(sun.xz + vec2<f32>(1e-5))), 0.0), 3.0);
+    let toward = pow(max(dot(normalize(vec2<f32>(d.x, d.z) + vec2<f32>(1e-5)), normalize(sun.xz + vec2<f32>(1e-5))), 0.0), 3.0);
+    let h = pow(1.0 - abs(up), 6.0) * toward;
     c = mix(c, vec3<f32>(1.0, 0.72, 0.42), h * low * 0.6);
-    return c;
+    // dusk: the sky darkens from the top, the horizon on the sun's side glows longest
+    let dusk = smoothstep(-0.22, 0.08, sun.y);
+    let glow = pow(1.0 - abs(up), 4.0) * (0.35 + 0.65 * toward) * smoothstep(-0.25, -0.02, sun.y) * (1.0 - smoothstep(-0.02, 0.15, sun.y));
+    var night = mix(vec3<f32>(0.006, 0.010, 0.022), vec3<f32>(0.0015, 0.003, 0.010), pow(max(up, 0.0), 0.5));
+    night += vec3<f32>(0.55, 0.28, 0.12) * glow;
+    if (up > 0.0) {
+        // stars: one in a few hundred cells of a direction grid, twinkling a little
+        let k = vec2<f32>(atan2(d.z, d.x), asin(up)) * 160.0;
+        let cell = floor(k);
+        let hsh = hash3(vec3<i32>(i32(cell.x), i32(cell.y), 7));
+        if (hsh > 0.994) {
+            let at = cell + vec2<f32>(0.25) + 0.5 * vec2<f32>(fract(hsh * 37.0), fract(hsh * 91.0));
+            let r = length(k - at);
+            let tw = 0.75 + 0.25 * sin(P.sun_dir.w * (1.5 + 3.0 * fract(hsh * 13.0)) + hsh * 40.0);
+            night += vec3<f32>(0.9, 0.95, 1.0) * (1.0 - smoothstep(0.08, 0.3, r)) * (hsh - 0.994) * 180.0 * tw * smoothstep(0.0, 0.15, up);
+        }
+    }
+    // the moon, opposite the sun
+    let m = max(dot(d, -sun), 0.0);
+    night += vec3<f32>(0.75, 0.8, 0.9) * (smoothstep(0.99985, 0.99992, m) * 3.0 + pow(m, 60.0) * 0.04);
+    let out = mix(night, c * mix(vec3<f32>(1.0, 0.75, 0.6), vec3<f32>(1.0), smoothstep(0.0, 0.25, sun.y)), dusk);
+    // rain: a flat grey
+    let grey = vec3<f32>(dot(out, vec3<f32>(0.2126, 0.7152, 0.0722))) * vec3<f32>(0.62, 0.65, 0.70);
+    return mix(out, grey, P.lights_f.w * 0.75);
+}
+
+// Clouds: a layer of voxels CLOUD_CELL metres across from CLOUD_LO to
+// CLOUD_HI metres above the bottom of the world, drifting with the wind. A
+// cloud voxel is filled where the recipes' noise volume, at two scales,
+// rises over a cut set by the cloud cover.
+const CLOUD_CELL: f32 = 20.0;
+const CLOUD_LO: f32 = 240.0;  // (whole cloud voxels: 12 and 20 of them up)
+const CLOUD_HI: f32 = 400.0;
+
+// Density 0..1 at pm (metres, in the drifting frame of the clouds).
+fn cloud_density(pm: vec3<f32>) -> f32 {
+    let cover = P.sky_sun.w;
+    let h = clamp((pm.y - CLOUD_LO) / (CLOUD_HI - CLOUD_LO), 0.0, 1.0);
+    let big = textureSampleLevel(look_noise_tex, look_samp, LOOK_NOISE_TILT * (pm * vec3<f32>(1.0, 1.6, 1.0) / 4200.0), 0.0).r;
+    let mid = textureSampleLevel(look_noise_tex, look_samp, (pm * vec3<f32>(1.0, 1.3, 1.0) + vec3<f32>(311.0, 0.0, 97.0)) / 1100.0, 0.0).r;
+    let v = big * 0.62 + mid * 0.38;
+    // flat bottoms, rounded tops: the cut rises with height
+    let rise = smoothstep(0.0, 0.1, h) * (1.0 - smoothstep(0.4, 1.0, h));
+    // (the two scales together stay near 0.5: the cover moves the cut)
+    let thr = 0.64 - cover * 0.32;
+    return clamp((v - thr) * 8.0, 0.0, 1.0) * rise;
+}
+
+// The density of cloud voxel `c` (0 = empty), thin ones dropping out at
+// random so the edges are ragged.
+fn cloud_cell(c: vec3<i32>) -> f32 {
+    let den = cloud_density((vec3<f32>(c) + vec3<f32>(0.5)) * CLOUD_CELL);
+    if (den <= 0.0 || (den < 0.3 && hash3(c + vec3<i32>(0, 977, 0)) > den * 3.3)) { return 0.0; }
+    return den;
+}
+
+// The camera (grid-local cells) in the clouds' drifting frame, metres.
+fn cloud_frame(o: vec3<f32>) -> vec3<f32> {
+    return o / (10.0 * f32(max(P.resolution.w, 1u))) + vec3<f32>(P.lights_f.y, 0.0, P.lights_f.z);
+}
+
+// The clouds along a view ray from o (grid-local cells): their colour (rgb)
+// and how much of what is behind shows (w). The ray steps through the cloud
+// voxels; each filled one is a cube lit face by face by the key light (in
+// the shadow of the voxels above it towards the light) and the sky.
+fn clouds(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
+    if (P.sky_sun.w <= 0.001 || d.y < 0.01) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    let om = cloud_frame(o);
+    let t0 = max((CLOUD_LO - om.y) / d.y, 0.0);
+    let t_end = min((CLOUD_HI - om.y) / d.y, t0 + 6000.0);
+    if (t_end <= t0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    let key = normalize(P.sun_dir.xyz);
+    let kc = P.key_light.rgb;
+    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let zen = sky_base(vec3<f32>(0.0, 1.0, 0.0));
+    let hor = sky_base(normalize(vec3<f32>(1.0, 0.1, 0.3)));
+    // light from the sky around, mostly grey: on top, on the sides, beneath
+    let amb_top = mix(vec3<f32>(dot(zen, lum)), zen, 0.3) * 1.8 + kc * 0.05;
+    let amb_bot = mix(vec3<f32>(dot(hor, lum)), hor, 0.2) * 0.3;
+    // a little light through the cloud towards the eye near the light (silver lining)
+    let fwd = pow(max(dot(d, key), 0.0), 8.0);
+    // grid walk (in cloud voxels)
+    let p0 = om + d * (t0 + 0.01);
+    var cell = vec3<i32>(floor(p0 / CLOUD_CELL));
+    let stp = vec3<i32>(sign(d));
+    let inv = 1.0 / select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
+    var tmax = ((vec3<f32>(cell) + max(vec3<f32>(stp), vec3<f32>(0.0))) * CLOUD_CELL - om) * inv;
+    let tdelta = abs(CLOUD_CELL * inv);
+    var t = t0;
+    var n = vec3<f32>(0.0, -1.0, 0.0); // the face the ray came in through
+    var tr = 1.0;
+    var lit = vec3<f32>(0.0);
+    var first = -1.0;
+    for (var i = 0; i < 96; i++) {
+        if (t > t_end || tr < 0.03) { break; }
+        let den = cloud_cell(cell);
+        if (den > 0.0) {
+            if (first < 0.0) { first = t; }
+            let hp = om + d * t;
+            // shadow: the voxels towards the light
+            var occ = 0.0;
+            for (var j = 1; j <= 3; j++) {
+                let q = hp + key * (CLOUD_CELL * (f32(j) - 0.3)) - n * 0.5;
+                if (cloud_cell(vec3<i32>(floor(q / CLOUD_CELL))) > 0.0) { occ += 1.0; }
+            }
+            let sh = exp(-occ * 0.9);
+            let ndl = max(dot(n, key), 0.0);
+            // tops take the sky, sides half of it, undersides what the ground sends up
+            let amb = mix(amb_bot, amb_top, n.y * 0.5 + 0.5) * (0.8 + 0.2 * sh);
+            var col = 0.95 * (kc * (ndl * 0.4 + fwd * 0.12) * sh + amb);
+            // the voxel's edges, a little darker
+            let f = fract(hp / CLOUD_CELL);
+            var e = 1.0;
+            if (n.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
+            if (n.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
+            if (n.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
+            col *= (0.88 + 0.12 * smoothstep(0.0, 0.05, e)) * (1.0 - 0.55 * P.lights_f.w);
+            let alpha = clamp(0.8 + den, 0.0, 0.98);
+            lit += tr * alpha * col;
+            tr *= 1.0 - alpha;
+        }
+        // next voxel
+        if (tmax.x < tmax.y && tmax.x < tmax.z) {
+            t = tmax.x;
+            tmax.x += tdelta.x;
+            cell.x += stp.x;
+            n = vec3<f32>(-f32(stp.x), 0.0, 0.0);
+        } else if (tmax.y < tmax.z) {
+            t = tmax.y;
+            tmax.y += tdelta.y;
+            cell.y += stp.y;
+            n = vec3<f32>(0.0, -f32(stp.y), 0.0);
+        } else {
+            t = tmax.z;
+            tmax.z += tdelta.z;
+            cell.z += stp.z;
+            n = vec3<f32>(0.0, 0.0, -f32(stp.z));
+        }
+    }
+    if (first < 0.0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    // far clouds fade into the haze at the horizon
+    let fade = exp(-first / 9000.0) * smoothstep(0.01, 0.07, d.y);
+    return vec4<f32>(lit * fade, mix(1.0, tr, fade));
+}
+
+// The sky seen along a ray from o (grid-local cells): with its clouds.
+fn sky(o: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    let c = clouds(o, d);
+    return sky_base(d) * c.w + c.rgb;
+}
+
+// How much of the key light the clouds let through to a point (grid-local
+// cells): the cloud voxels the light ray crosses, so their shadows on the
+// ground are square too.
+fn cloud_shadow(p: vec3<f32>) -> f32 {
+    let key = normalize(P.sun_dir.xyz);
+    if (P.sky_sun.w <= 0.001 || key.y < 0.03) { return 1.0; }
+    let pm = cloud_frame(p);
+    var cnt = 0.0;
+    for (var k = 0; k < 6; k++) {
+        let y = CLOUD_LO + (f32(k) * 2.0 + 1.0) * CLOUD_CELL;
+        let q = pm + key * ((y - pm.y) / key.y);
+        if (cloud_cell(vec3<i32>(floor(q / CLOUD_CELL))) > 0.0) { cnt += 1.0; }
+    }
+    return mix(1.0, exp(-cnt * 0.7), 0.9);
 }
 
 // Sunlight (particles.wgsl keeps a copy): golden when the sun is low,
-// gone below the horizon.
+// gone below the horizon; moonlight at night (the CPU works it out).
 fn sun_light(sun: vec3<f32>) -> vec3<f32> {
-    let day = smoothstep(-0.05, 0.12, sun.y);
-    return mix(vec3<f32>(3.6, 2.45, 1.35), vec3<f32>(3.5, 3.05, 2.5), smoothstep(0.12, 0.65, sun.y)) * day;
+    return P.key_light.rgb;
 }
 
 // Light from the sky on a face whose normal points `up` (0 = down, 1 = up):
-// blue, weaker than the sun so that sunlit faces stand out.
+// blue, weaker than the sun so that sunlit faces stand out; a dim blue at night.
 fn sky_fill(up: f32) -> vec3<f32> {
-    return mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+    let day = mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+    let night = mix(vec3<f32>(0.012, 0.015, 0.026), vec3<f32>(0.030, 0.042, 0.080), up);
+    return mix(night, day, day_amount()) * (1.0 - 0.3 * P.lights_f.w);
+}
+
+// A random number 0..1 for pixel `px`, this frame, draw `k`.
+fn rnd_px(px: vec2<u32>, k: u32) -> f32 {
+    var h = px.x * 1973u + px.y * 9277u + P.resolution.z * 26699u + k * 112909u;
+    h = (h ^ (h >> 16u)) * 0x45d9f3bu;
+    h = (h ^ (h >> 16u)) * 0x45d9f3bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 0xFFFFFFu) / 16777216.0;
+}
+
+// Light from the glowing cells nearby on a surface at hp (grid-local cells)
+// with normal n. One light of the grid cell's list is picked at random in
+// proportion to what it would give here, and a shadow ray goes to a random
+// point on it; the result is weighted so that it averages out right.
+fn glow_light(hp: vec3<f32>, n: vec3<f32>, sp: vec3<f32>, px: vec2<u32>, max_steps: u32) -> vec3<f32> {
+    let count = P.lights.w;
+    if (count <= 0) { return vec3<f32>(0.0); }
+    let g = vec3<i32>(floor(hp / P.lights_f.x));
+    if (any(g < vec3<i32>(0)) || any(g >= P.lights.xyz)) { return vec3<f32>(0.0); }
+    let head = light_grid[u32(g.x + g.y * P.lights.x + g.z * P.lights.x * P.lights.y)];
+    let first = head >> 8u;
+    let num = head & 0xFFu;
+    if (num == 0u) { return vec3<f32>(0.0); }
+    var total = 0.0;
+    var pick = 0u;
+    var pick_w = 0.0;
+    var pick_e = vec3<f32>(0.0);
+    for (var i = 0u; i < num; i++) {
+        let li = light_grid[first + i];
+        let l = lights[li];
+        let v = l.pos.xyz - hp;
+        let d2 = dot(v, v);
+        let reach = l.pos.w;
+        if (d2 >= reach * reach) { continue; }
+        let dist = sqrt(d2);
+        let ndl = max(dot(n, v / max(dist, 1e-4)), 0.0);
+        // a lump up close lights a wide angle, not a point: soften inside it
+        let r = l.col.w;
+        let win = clamp(1.0 - pow(dist / reach, 4.0), 0.0, 1.0);
+        let e = l.col.rgb * (ndl * win * win / max(d2, r * r + 1.0));
+        let w = dot(e, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (w <= 0.0) { continue; }
+        total += w;
+        if (rnd_px(px, 7u + i) * total < w) {
+            pick = li;
+            pick_w = w;
+            pick_e = e;
+        }
+    }
+    if (total <= 0.0) { return vec3<f32>(0.0); }
+    // too faint for a shadow to show: no shadow ray
+    if (total < 0.02) { return pick_e * (total / pick_w); }
+    // shadow ray to a random point on the picked lump
+    let l = lights[pick];
+    let jit = vec3<f32>(rnd_px(px, 1u), rnd_px(px, 2u), rnd_px(px, 3u)) * 2.0 - vec3<f32>(1.0);
+    let target_p = l.pos.xyz + jit * l.col.w * 0.7;
+    let v = target_p - sp;
+    let dist = length(v);
+    let dir = v / max(dist, 1e-4);
+    // (short: a ray that has not arrived after this many steps counts as lit)
+    let sh = trace(sp, dir, min(max_steps, 96u + u32(dist) * 2u));
+    // reached it: nothing on the way, or what it met glows itself (the lump)
+    var seen = !sh.hit || sh.limit || sh.t >= dist - l.col.w - 1.0 || (u32(palette[sh.mat].w) & MAT_FLAG_EMIT) != 0u;
+    if (seen && P.misc.w > 0) {
+        let bh = trace_bodies(sp, dir, max_steps, dist - 0.5, true);
+        if (bh.hit && (u32(palette[bh.h.mat].w) & MAT_FLAG_EMIT) == 0u) { seen = false; }
+    }
+    if (!seen) { return vec3<f32>(0.0); }
+    return pick_e * (total / pick_w);
 }
 
 fn solid_f(c: vec3<i32>, d: vec3<i32>, ibase: u32) -> f32 {
@@ -1008,8 +1267,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             // pre-filtered AO: more solid around the hit than a flat surface has = a crease
             ao = mix(ao, clamp(1.0 - (smooth_v - 0.45) * 1.5, 0.4, 1.0), light_lod);
-            let bounce = vec3<f32>(0.16, 0.13, 0.08) * down;
+            if (shadow > 0.0) { shadow *= cloud_shadow(hp); }
+            let bounce = vec3<f32>(0.16, 0.13, 0.08) * down * day_amount();
             var light = sun_light(sun) * sun_tint * ndl * shadow + (sky_fill(up) + bounce) * ao * 1.1;
+            // light from glowing cells nearby (not on the glowing cells themselves)
+            let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
+            if (!emits && P.lights.w > 0) {
+                let gn = select(n, ns, light_lod > 0.5);
+                light += glow_light(hp, gn, hp + n * 0.01 + gn * (light_lod * min(footprint, 4.0)), gid.xy, max_steps);
+            }
             // surface colour last: it is not needed by the shadow and AO
             // walks above, so it holds no registers through them
             let pal = palette[h.mat];
@@ -1033,9 +1299,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // strata tint for stone / dirt by height
                 albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) / dm * 0.21);
             }
+            // rain wets what is open to the sky and faces up: darker, with
+            // a sheen of the sky
+            if (P.lights_f.w > 0.0 && n.y > 0.5 && !emits && !submerged && footprint < 4.0) {
+                let up_ray = trace(hp + n * 0.01, vec3<f32>(0.0, 1.0, 0.0), min(max_steps, 160u));
+                if (!up_ray.hit) {
+                    let wet = smoothstep(0.0, 0.4, P.lights_f.w) * (1.0 - smoothstep(2.0, 4.0, footprint));
+                    albedo *= 1.0 - 0.35 * wet;
+                    let fres = 0.03 + 0.5 * pow(1.0 - max(dot(-dir, n), 0.0), 5.0);
+                    emission += sky_base(reflect(dir, n)) * fres * wet * 0.6;
+                }
+            }
             col = albedo * light + emission;
-            if (h.mat == MAT_GLOW) {
-                col = albedo * 2.5;
+            if (emits) {
+                // a glowing cell shows its own light, a little of the light on it
+                // (a recipe's own emission, if it gives one, in place of the catalog's)
+                let own = select(palette[256u + h.mat].rgb, emission, dot(emission, emission) > 0.0);
+                col = albedo * light * 0.3 + own;
             }
             // subtle cell edges for a crisp voxel look (in the hit grid's frame)
             let f = fract(hp_frame);
@@ -1068,7 +1348,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     } else {
-        col = sky(dir);
+        col = sky(o, dir);
     }
 
     // water: clear turquoise body (absorption + in-scatter along the
@@ -1119,7 +1399,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // the voxel world in the reflection, where it is strong enough to see
             // where the reflection is strong enough to see, the reflection
             // pass (reflect_ssr) finds what it shows on screen
-            var refl = sky(rd);
+            var refl = sky_base(rd);
             if (fres > 0.05) {
                 refl = vec3<f32>(0.0);
                 defer_rd = rd;
@@ -1167,7 +1447,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // (clear for the first 40 m)
     let dist = select(2000.0, h.t / dm, h.hit);
     let fog = 1.0 - exp(-max(dist - 400.0, 0.0) * 0.0004);
-    col = mix(col, sky(dir) * 0.9, clamp(fog, 0.0, 1.0));
+    col = mix(col, sky_base(dir) * 0.9, clamp(fog, 0.0, 1.0));
     defer_w *= 1.0 - clamp(fog, 0.0, 1.0);
 
     // hotbar: material swatches at the bottom centre
@@ -1429,7 +1709,7 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     // a ray that leaves the screen through the sides or the bottom most
     // likely meets the bank there: take the colour at the border; through
     // the top it sees what is above the horizon (the sky)
-    var refl = sky(rd);
+    var refl = sky(P.cam_pos.xyz, rd);
     var fall = refl;
     if (last.x >= 0.0) {
         let lp = vec2<i32>(last + vec2<f32>(0.5));

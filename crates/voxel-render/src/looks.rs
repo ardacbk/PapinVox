@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// The recipes shipped with the engine (also the file the demo watches).
-pub const DEFAULT_LOOKS: &str = include_str!("../../../assets/looks.txt");
+pub const DEFAULT_LOOKS: &str = include_str!("../assets/looks.txt");
 /// Rows of the gradient lookup texture (one per gradient).
 pub const LUT_ROWS: usize = 64;
 /// Texels per gradient row.
@@ -726,7 +726,7 @@ mod tests {
     /// and units turn into cells.
     #[test]
     fn default_looks_compile_and_validate() {
-        let l = compile(DEFAULT_LOOKS, &keys(), 4).unwrap_or_else(|e| panic!("assets/looks.txt:{e}"));
+        let l = compile(DEFAULT_LOOKS, &keys(), 4).unwrap_or_else(|e| panic!("looks.txt:{e}"));
         assert!(l.count.0 >= 8 && l.count.1 >= 4, "{:?}", l.count);
         assert!(l.has_look[voxel_core::material::ids::LEAVES_PINK as usize]);
         validate(&l.wgsl);

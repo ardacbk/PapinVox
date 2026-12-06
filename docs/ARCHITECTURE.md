@@ -23,6 +23,10 @@ voxel-demo     the full showcase, a game on voxel-app (also the benchmark,
 `voxel-core` never depends on the GPU, so the simulation can run headless (on a
 server, in tests, in the `headless` replay checker).
 
+Each crate keeps what it embeds: `voxel-core/assets/` holds the forest model,
+`voxel-render/assets/` the default appearance recipes, and the shaders are in
+`voxel-render/src/shaders/`.
+
 ## The world
 
 - A **cell** is the smallest unit. Its size is set once per process with
@@ -67,7 +71,7 @@ same state, bit for bit, on every machine. `Sim::digest` hashes the state;
 the `headless` binary replays a session three times and compares digests, and
 CI runs it on every push. This is what makes replays, saves made from a
 command log, and future lockstep multiplayer possible. The rules that keep it
-true are in [CONTRIBUTING.md](CONTRIBUTING.md).
+true are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Generation
 
@@ -99,7 +103,12 @@ each tick only the bricks that changed are uploaded.
 
 A frame:
 
-1. **Trace** (`trace.wgsl`). One compute thread per pixel walks the grid with
+`Renderer` (`renderer.rs`) owns the buffers and runs the passes; each pass
+or resource with some logic of its own has a module beside it (`taa.rs`,
+`reflect.rs` for reflections and the sun map, `ripples.rs`, `lights.rs`,
+`bodies.rs`, `palette.rs`, `sky.rs`).
+
+1. **Trace** (`shaders/trace.wgsl`). One compute thread per pixel walks the grid with
    a DDA, skipping empty groups and bricks in large steps. It shades with
    per-face lighting, ambient occlusion and a sun shadow ray, looks up the
    material's appearance recipe, and handles water (refraction tint,
@@ -107,13 +116,33 @@ A frame:
    frame) and the sunlit haze with light shafts. Where a cell is smaller than
    a pixel, shading switches to a pre-filtered surface so the distance does
    not shimmer.
-2. **TAA** (`taa.wgsl`). Rays are jittered every frame and blended over time;
+2. **TAA** (`shaders/taa.wgsl`). Rays are jittered every frame and blended over time;
    the trace can run below window resolution and be upscaled here.
-3. **Effects** (`effects.wgsl`, `particles.wgsl`). Particles (spray, foam,
-   bubbles, chips) and grass blades live entirely on the GPU.
-4. **Bloom and tone mapping** (`bloom.wgsl`, `blit.wgsl`).
+3. **Effects** (`shaders/effects.wgsl`, `shaders/particles.wgsl`). Particles
+   (spray, foam, bubbles, chips, raindrops) and grass blades live entirely on
+   the GPU.
+4. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`).
 
-**Appearance recipes** (`assets/looks.txt`, compiled by `looks.rs`) describe
+**Light from glowing cells.** A material with `light` set is a light source.
+`GpuGrid` keeps one `BrickLight` per brick that holds glowing cells (centre,
+extent, mean radiance, cell count; `voxel-core/src/lights.rs`), updated with
+the brick uploads; bodies get theirs per 8³ block. `lights.rs` in the renderer
+gives each light a reach and lists the lights that reach each cell of a 2 m
+grid, keeping the strongest 24 there. A shaded point reads its grid cell,
+picks one light in proportion to what it would receive from each, and traces
+one shadow ray to a random point on it, weighted so the temporal blend
+averages to the right amount. Faint picks skip the shadow ray.
+
+**Sky.** `sky.rs` turns a sun direction into the key light (the sun, or the
+moon once the sun is down). The trace draws the sky, the stars and the moon,
+and the clouds: a layer of 20 m voxels from 240 to 400 m, found by a grid walk
+along the view ray and lit per face, with a short walk towards the light for
+their own shadows. Ground points look up the same voxels along the light to
+get the clouds' shadows. Rain greys the sky and dims the key light; up-facing
+surfaces with open sky above (one ray straight up) are darkened and pick up
+a sheen of the sky.
+
+**Appearance recipes** (`crates/voxel-render/assets/looks.txt`, compiled by `looks.rs`) describe
 how a material looks: gradients and noise in world space, written in a small
 language that is compiled into the trace shader. Editing the file while the
 demo runs reloads it.
@@ -146,4 +175,5 @@ are the `audio` and `gamepad` features, both on by default.
 - `crates/voxel-app/examples/sandbox.rs`: a small game on the engine.
 - `crates/voxel-core/src/sim.rs`: the tick.
 - `crates/voxel-core/src/world.rs`: storage and edits.
-- `crates/voxel-render/src/trace.wgsl`: the renderer.
+- `crates/voxel-render/src/shaders/trace.wgsl`: the renderer.
+- `crates/voxel-render/src/renderer.rs`: the passes of a frame.

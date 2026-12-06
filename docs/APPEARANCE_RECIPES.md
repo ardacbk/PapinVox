@@ -1,6 +1,6 @@
 # Appearance recipes
 
-A material's id says what it *is*: its density, whether it blocks light, whether grass grows through it. How it *looks* is a separate **recipe**, written in a small language and compiled into the ray-tracing shader. The recipes the engine ships with are in [`assets/looks.txt`](../assets/looks.txt). A game adds its own in `Config::extra_looks`, and the demo reads another file with `--looks my_looks.txt`.
+A material's id says what it *is*: its density, whether it blocks light, whether grass grows through it. How it *looks* is a separate **recipe**, written in a small language and compiled into the ray-tracing shader. The recipes the engine ships with are in [`looks.txt`](../crates/voxel-render/assets/looks.txt). A game adds its own in `Config::extra_looks`, and the demo reads another file with `--looks my_looks.txt`.
 
 A recipe runs once at the centre of every visible cell. A cell therefore always has a single colour, but the patterns (noise, stripes, checkers) run on across cells, bricks and chunks as if the world were one block of material. Materials without a recipe keep the colour from the material catalog.
 
@@ -137,11 +137,11 @@ look lantern {
 }
 ```
 
-`emission` makes it a light source on screen. Because it reads `time`, it counts as animated.
+`emission` makes the lantern bright on screen. Because it reads `time`, it counts as animated. Emission in a recipe does not light anything around it: a material casts light when it is registered with `MaterialDef::glowing` (or has `light` set in the catalog), as the sandbox's lantern is.
 
 ### Layered earth
 
-From `assets/looks.txt`:
+From the shipped `looks.txt`:
 
 ```text
 look dirt {

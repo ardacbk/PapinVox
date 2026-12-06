@@ -198,6 +198,39 @@ pub struct GpuInfo {
     pub output_size: (u32, u32),
 }
 
+/// The time of day, which moves the sun (and the moon) across the sky.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DayNight {
+    /// Hour of the day, 0..24 (6 sunrise, 12 noon, 18 sunset).
+    pub hour: f32,
+    /// Real seconds a whole day takes; 0 stops the clock.
+    pub day_length_s: f32,
+}
+
+impl DayNight {
+    /// The clock standing still at `hour`.
+    pub fn at(hour: f32) -> Self {
+        Self { hour: hour.rem_euclid(24.0), day_length_s: 0.0 }
+    }
+
+    /// The same, a whole day taking `seconds`.
+    pub fn lasting(self, seconds: f32) -> Self {
+        Self { day_length_s: seconds.max(0.0), ..self }
+    }
+
+    /// The clock moves on by `dt` real seconds.
+    pub fn advance(&mut self, dt: f32) {
+        if self.day_length_s > 0.0 {
+            self.hour = (self.hour + dt * 24.0 / self.day_length_s).rem_euclid(24.0);
+        }
+    }
+
+    /// It is night (the sun is down).
+    pub fn is_night(&self) -> bool {
+        voxel_render::sun_at(self.hour).y < -0.05
+    }
+}
+
 /// Everything a game reaches through its hooks: the simulation (world,
 /// bodies, water), the camera, the player and the frame settings.
 ///
@@ -214,8 +247,11 @@ pub struct Engine {
     pub camera: Camera,
     /// The walking player; `None` while flying.
     pub player: Option<Player>,
-    /// Renderer switches (shadows, grass, sun direction, ...).
+    /// Renderer switches (shadows, grass, sun direction, clouds, ...).
     pub settings: FrameSettings,
+    /// The time of day. While set, it moves the sun ([`FrameSettings::sun_dir`])
+    /// every frame; `None` leaves the sun where the game puts it.
+    pub day: Option<DayNight>,
     /// Particles to emit this frame (spray, chips, bubbles). Drawn only.
     pub effects: Effects,
     pub input: Input,
@@ -289,6 +325,7 @@ impl Engine {
             camera: Camera::look_at(Vec3::ZERO, Vec3::X, 70.0),
             player: None,
             settings: FrameSettings::default(),
+            day: None,
             effects: Effects::new(),
             input: Input::default(),
             controls: Controls::default(),
@@ -668,7 +705,17 @@ impl Engine {
         }
         // particles stand still while paused
         self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) };
+        if self.settings.rain > 0.0 {
+            // (the wind down here is half that of the clouds)
+            self.effects.rain(self.camera.pos, self.settings.rain, self.settings.wind * 0.5, self.settings.dt);
+        }
         self.settings.time = self.time;
+        if let Some(day) = &mut self.day {
+            if !self.controls.pause_menu || self.input.captured {
+                day.advance(dt.min(0.1));
+            }
+            self.settings.sun_dir = voxel_render::sun_at(day.hour);
+        }
         if self.controls.editing && !self.paused() {
             self.settings.selected = self.pick_unblocked().map(|h| (h.cell, h.normal));
             self.settings.brush_radius = self.controls.brush.max(0);

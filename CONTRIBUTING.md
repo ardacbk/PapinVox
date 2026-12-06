@@ -26,7 +26,7 @@ cargo test --release --workspace                    # all tests (GPU tests skip 
 Always build with `--release`: the debug build is far too slow to play, and
 the tests are tuned for release timings.
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md) before a larger change. It explains
+Read [ARCHITECTURE.md](docs/ARCHITECTURE.md) before a larger change. It explains
 how the crates fit together and which rules keep the simulation deterministic.
 
 ## Before you open a pull request
@@ -94,7 +94,7 @@ order (saves check this). Give it a look with a `look <key> { .. }` recipe in
 
 **A new built-in material.** Add an id at the end of `material::ids`, add its entry to
 `catalog()` (density, friction, whether it is foliage), raise
-`CATALOG_VERSION`, and give it a look in `assets/looks.txt`. If it is foliage,
+`CATALOG_VERSION`, and give it a look in `crates/voxel-render/assets/looks.txt`. If it is foliage,
 also add it to `is_foliage`. The catalog test checks that the two agree.
 
 **A new plant or scene feature.** Plants are built in `flora.rs` from limbs,

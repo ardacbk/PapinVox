@@ -1,4 +1,5 @@
-//! Visual effects, for the eye only: spray, foam, bubbles, debris and motes.
+//! Visual effects, for the eye only: spray, foam, bubbles, debris, motes
+//! and rain.
 //! The particles themselves live and move on the GPU (voxel-render); this
 //! side only decides, from the simulation, where new ones appear: a short
 //! list of emitters per frame. Nothing here is fed back into the simulation,
@@ -15,6 +16,10 @@ use glam::{IVec3, Vec2, Vec3};
 pub const MAX_IMPACTS: usize = 64;
 /// New particles per frame at most (the GPU emit pass is sized for it).
 pub const MAX_NEW_PER_FRAME: u32 = 16_384;
+/// Raindrops per second in a downpour.
+const RAIN_PER_S: f32 = 24_000.0;
+/// Rain rings on the water per second in a downpour.
+const RAIN_RINGS_PER_S: f32 = 900.0;
 /// A splashing body throws at most this many spray particles.
 const MAX_SPLASH: u32 = 400;
 
@@ -32,6 +37,9 @@ pub enum Kind {
     Debris = 3,
     /// Hangs in the air and drifts slowly (dust, benchmarks).
     Mote = 4,
+    /// A raindrop: falls straight, drawn as a streak; gone on the ground or
+    /// in the water.
+    Rain = 5,
 }
 
 /// A burst of `count` new particles. Each starts at a random point of the
@@ -156,6 +164,44 @@ impl Effects {
         } else {
             let k = (self.rng.next_u32() as usize) % self.small.len();
             self.small[k] = i;
+        }
+    }
+
+    /// Rain around `eye` (global cells) for a frame of `dt` seconds:
+    /// `amount` 0..1 (a drizzle to a downpour), blown by `wind` (metres per
+    /// second, x and z). Drops fill a box around the eye, denser near it, and
+    /// ring the water there. The renderer's `FrameSettings::rain` darkens the
+    /// sky and wets the ground to match.
+    pub fn rain(&mut self, eye: Vec3, amount: f32, wind: Vec2, dt: f32) {
+        let amount = amount.clamp(0.0, 1.0);
+        if amount <= 0.0 || dt <= 0.0 {
+            return;
+        }
+        let m = 1.0 / cell_m(); // cells per metre
+        let fall = 9.0 * m;
+        let blow = Vec3::new(wind.x, 0.0, wind.y) * m;
+        // (radius, height above the eye, height below, share of the drops)
+        for (r, above, below, share) in [(7.0, 9.0, 3.0, 0.45), (22.0, 16.0, 6.0, 0.55)] {
+            let (r, above, below) = (r * m, above * m, below * m);
+            let n = self.count(RAIN_PER_S * amount * share * dt);
+            // a drop is in the air (above + below) / fall seconds at most
+            let life = (above + below) / fall;
+            // upwind, so the drops blow in over the eye
+            let pos = eye + Vec3::new(0.0, (above - below) * 0.5, 0.0) - blow * life * 0.5;
+            self.emit(Emitter {
+                spread: Vec3::new(r, (above + below) * 0.5, r),
+                vel: Vec3::new(blow.x, -fall, blow.z),
+                jitter: 0.3 * m,
+                life: (life * 0.3, life),
+                ..Emitter::new(Kind::Rain, pos, n)
+            });
+        }
+        // rings on the water nearby
+        let rings = self.count(RAIN_RINGS_PER_S * amount * dt);
+        for _ in 0..rings {
+            let a = self.rng.f32() * std::f32::consts::TAU;
+            let d = self.rng.f32().sqrt() * 12.0 * m;
+            self.ripple(eye.x + a.cos() * d, eye.z + a.sin() * d, 0.6 * dm(), 0.006);
         }
     }
 

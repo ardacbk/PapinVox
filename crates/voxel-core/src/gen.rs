@@ -38,7 +38,7 @@ pub enum Scene {
     /// The P12 acceptance scene: a reservoir dammed off from a channel that
     /// leads to an empty basin, with a plank walkway on a single post.
     Acceptance,
-    /// The terraced forest of `assets/material_forest` (a MagicaVoxel model
+    /// The terraced forest of `assets/material_forest.vox` (a MagicaVoxel model
     /// of 5 cm cells): coloured tree tops, flowers and a path, no water.
     Forest,
     /// Trees in a row on flat ground for comparing their shapes
@@ -504,7 +504,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
 }
 
 /// The forest model, embedded so the scene is the same everywhere.
-pub const FOREST_VOX: &[u8] = include_bytes!("../../../assets/material_forest/material_forest.vox");
+pub const FOREST_VOX: &[u8] = include_bytes!("../assets/material_forest.vox");
 
 /// Material of each palette index of the forest model (index 0 = empty).
 pub const FOREST_PALETTE: [MaterialId; 14] = {

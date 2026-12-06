@@ -41,7 +41,7 @@ fn island() -> World {
     w
 }
 
-/// Appearance recipes for the two new materials (`assets/looks.txt` has the
+/// Appearance recipes for the two new materials (`crates/voxel-render/assets/looks.txt` has the
 /// language).
 const LOOKS: &str = "
 gradient patina_g = 0 #8a4f2a, 0.55 #b8743e, 0.8 #5f9a7c, 1 #7fc0a0
@@ -113,7 +113,8 @@ impl Game for Sandbox {
 fn main() -> Result<(), String> {
     // own materials first: before the world and the renderer are built
     register(MaterialDef { density: 8900.0, ..MaterialDef::new("copper", [0.72, 0.45, 0.25]) })?;
-    register(MaterialDef { density: 900.0, ..MaterialDef::new("lantern", [1.0, 0.85, 0.55]) })?;
+    // a lantern gives off light: it lights what is around it, with shadows
+    register(MaterialDef { density: 900.0, ..MaterialDef::new("lantern", [1.0, 0.85, 0.55]).glowing([4.0, 2.8, 1.2]) })?;
     let config = Config { title: "Sandbox".into(), res: 2, extra_looks: LOOKS.into(), ..Config::default() };
     run(config, island, Sandbox::default())
 }

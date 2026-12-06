@@ -47,7 +47,7 @@ mod gamepad;
 mod gfx;
 pub mod pad;
 
-pub use engine::{Controls, Engine, GpuInfo, Input, ViewRequests};
+pub use engine::{Controls, DayNight, Engine, GpuInfo, Input, ViewRequests};
 pub use gfx::{Gfx, Offscreen};
 pub use winit::event::MouseButton;
 pub use winit::keyboard::KeyCode;
@@ -57,7 +57,7 @@ pub use {glam, voxel_core, voxel_render};
 pub mod prelude {
     pub use crate::audio::Sound;
     pub use crate::pad::PadButton;
-    pub use crate::{run, run_engine, Config, Controls, Engine, Game, Input, KeyCode, MouseButton, Start};
+    pub use crate::{run, run_engine, Config, Controls, DayNight, Engine, Game, Input, KeyCode, MouseButton, Start};
     pub use glam::{IVec3, Quat, Vec2, Vec3};
     pub use voxel_core;
     pub use voxel_core::gen::{generate_world, GenParams};
@@ -133,7 +133,7 @@ pub struct Config {
     /// Show the frame rate in the title.
     pub show_fps: bool,
     /// An appearance recipe file to use instead of the built-in one
-    /// (`assets/looks.txt` is the format).
+    /// (`crates/voxel-render/assets/looks.txt` is the format).
     pub looks: Option<std::path::PathBuf>,
     /// Read `looks` again whenever it changes (a mistake is reported and the
     /// last good recipes stay).

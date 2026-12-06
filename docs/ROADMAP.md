@@ -2,8 +2,7 @@
 
 PapinVox started as a single demo and is becoming an engine that others can
 build games on. This page lists what is missing for that, roughly in order of
-importance. Pick anything here; for the larger items, open an issue first to
-agree on the design.
+importance.
 
 ## Engine API
 
@@ -26,10 +25,8 @@ agree on the design.
 - **Save slots.** `Engine::save` stores the simulation and the game's own
   bytes (`Game::save_data`); there is one quick-save file and no list of
   saves, no thumbnails and no autosave.
-- **Publishing.** `voxel-render` reads `assets/looks.txt` from outside its
-  crate directory, which `cargo package` does not allow. Move the default
-  recipes into the crate before publishing to crates.io, and decide on a
-  semver policy for the public API.
+- **Publishing.** Decide on a semver policy for the public API before
+  publishing the crates to crates.io.
 
 ## Features games will need
 
@@ -37,12 +34,13 @@ agree on the design.
   built-in 8×8 pixel font (Latin-1 and Turkish). Buttons, mouse input on
   panels, other fonts and scripts are missing (or an egui integration).
 - **More sound.** Sounds are synthesised from a fixed set of recipes. Sound
-  files, music and water that keeps flowing are missing.
+  files, music, water that keeps flowing and rain are missing.
 - **Rebinding keys and gamepad buttons**, and pad vibration.
 - **Networking.** The simulation is deterministic and every change is a
   command, which is the basis for lockstep multiplayer; nothing is built yet.
 - **Scripting or hot-reloadable game logic.**
-- **Day and night**, weather.
+- **More weather.** Rain, clouds and wind are in; snow, fog banks, storms
+  and puddles that collect are not.
 
 ## Tooling and platforms
 

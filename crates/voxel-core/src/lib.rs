@@ -20,6 +20,7 @@ pub mod effects;
 pub mod fasthash;
 pub mod flora;
 pub mod gen;
+pub mod lights;
 pub mod material;
 pub mod packed;
 pub mod physics;

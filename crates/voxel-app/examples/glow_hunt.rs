@@ -6,14 +6,16 @@
 //! ```
 //!
 //! Walk up to a crystal to pick it up. The bottom of the screen says how far
-//! the nearest one is and which way to turn. Enter starts a new round with
-//! other hiding places; F5 / F9 save and load the round, score and clock
-//! included.
+//! the nearest one is and which way to turn. A round starts late in the
+//! afternoon and night falls while it runs: the crystals then light up the
+//! ground around them. Enter starts a new round with other hiding places;
+//! F5 / F9 save and load the round, score and clock included.
 //!
 //! What it shows: placing things with edits at the start, per-tick game
 //! logic (`Game::tick`), on-screen text (`Game::frame` and `engine.ui`),
-//! sound (`Engine::play`), the game's own state in saves (`Game::save_data`
-//! / `load_data`) and its own lines on the pause screen (`Game::help`).
+//! sound (`Engine::play`), the time of day (`Engine::day`), light from a
+//! glowing material, the game's own state in saves (`Game::save_data` /
+//! `load_data`) and its own lines on the pause screen (`Game::help`).
 
 use voxel_app::prelude::*;
 use voxel_core::rng::Rng;
@@ -25,6 +27,10 @@ const CRYSTALS: usize = 10;
 const ROUND_S: f32 = 180.0;
 /// How close the player has to come to pick one up, metres.
 const PICK_M: f32 = 1.3;
+/// The hour a round starts at, and real seconds per day: the three minutes
+/// of a round take the sky from late afternoon into the night.
+const START_HOUR: f32 = 17.5;
+const DAY_S: f32 = 1440.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -47,6 +53,8 @@ struct Hunt {
     state: State,
     /// Tick at which the last crystal was found (for the result).
     finished_tick: u64,
+    /// The hour of the day when the round was saved.
+    hour: f32,
 }
 
 /// A crystal's size in cells: 20 cm wide, 35 cm tall.
@@ -57,7 +65,7 @@ fn crystal_size() -> IVec3 {
 
 impl Hunt {
     fn new() -> Self {
-        Self { seed: 1, crystals: Vec::new(), end_tick: 0, state: State::Playing, finished_tick: 0 }
+        Self { seed: 1, crystals: Vec::new(), end_tick: 0, state: State::Playing, finished_tick: 0, hour: START_HOUR }
     }
 
     fn found(&self) -> usize {
@@ -106,6 +114,7 @@ impl Hunt {
             e.edit(EditShape::Box { min: c.at, max: c.at + crystal_size() }, ids::GLOW);
         }
         e.controls.sounds = sounds;
+        e.day = Some(DayNight::at(START_HOUR).lasting(DAY_S));
         self.end_tick = e.sim.tick + (ROUND_S / DT as f32) as u64;
         self.state = State::Playing;
         e.status = format!("Find the {} glowing crystals!", self.crystals.len());
@@ -180,6 +189,7 @@ impl Game for Hunt {
     }
 
     fn frame(&mut self, e: &mut Engine, _dt: f32) {
+        self.hour = e.day.map_or(START_HOUR, |d| d.hour);
         if e.paused() {
             return;
         }
@@ -227,8 +237,10 @@ impl Game for Hunt {
         vec![("Walk up to one".into(), "pick up a crystal".into()), ("Enter".into(), "new round".into())]
     }
 
-    /// The round as bytes: seed, state, clock and every crystal.
+    /// The round as bytes: seed, state, clock and every crystal, then the
+    /// hour of the day.
     fn save_data(&self) -> Vec<u8> {
+        // (the hour is kept up to date in `frame`)
         let mut out = vec![];
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.push(self.state as u8);
@@ -241,6 +253,7 @@ impl Game for Hunt {
             }
             out.push(c.found as u8);
         }
+        out.extend_from_slice(&self.hour.to_le_bytes());
         out
     }
 
@@ -260,10 +273,14 @@ impl Game for Hunt {
                 let at = IVec3::new(r.u32()? as i32, r.u32()? as i32, r.u32()? as i32);
                 crystals.push(Crystal { at, found: r.u8()? != 0 });
             }
-            Some(Hunt { seed, crystals, end_tick, state, finished_tick })
+            let hour = r.f32().unwrap_or(START_HOUR);
+            Some(Hunt { seed, crystals, end_tick, state, finished_tick, hour })
         })();
         match parsed {
-            Some(h) => *self = h,
+            Some(h) => {
+                e.day = Some(DayNight::at(h.hour).lasting(DAY_S));
+                *self = h;
+            }
             // a save from another game, or from before it had any state
             None => e.status = "the save holds no round; this one goes on".into(),
         }
@@ -287,6 +304,9 @@ impl Reader<'_> {
     }
     fn u64(&mut self) -> Option<u64> {
         self.take().map(u64::from_le_bytes)
+    }
+    fn f32(&mut self) -> Option<f32> {
+        self.take().map(f32::from_le_bytes)
     }
 }
 

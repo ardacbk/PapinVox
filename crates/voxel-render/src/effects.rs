@@ -12,7 +12,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use voxel_core::effects::{Emitter, MAX_NEW_PER_FRAME};
 
-pub const EFFECTS_WGSL: &str = include_str!("effects.wgsl");
+pub const EFFECTS_WGSL: &str = include_str!("shaders/effects.wgsl");
 /// Particle slots (32 bytes each).
 pub const PARTICLE_CAP: u32 = 1 << 17;
 /// Emitters per frame at most.
@@ -170,6 +170,8 @@ impl Effects {
                 layout_entry(4, v, storage(true)),
                 layout_entry(5, v, storage(true)),
                 layout_entry(6, v, uniform()),
+                layout_entry(7, f, storage(true)),
+                layout_entry(8, f, storage(true)),
             ],
         });
         let rpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -237,6 +239,7 @@ impl Effects {
     }
 
     /// Bind to the renderer's current buffers and depth image (after any of them was recreated).
+    #[allow(clippy::too_many_arguments)]
     pub fn rebind(
         &mut self,
         device: &wgpu::Device,
@@ -245,6 +248,7 @@ impl Effects {
         pool: &wgpu::Buffer,
         palette: &wgpu::Buffer,
         depth: &wgpu::TextureView,
+        lights: (&wgpu::Buffer, &wgpu::Buffer),
     ) {
         self.cbg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects bg"),
@@ -273,6 +277,8 @@ impl Effects {
                 e(4, palette),
                 e(5, &self.grass),
                 e(6, &self.params),
+                e(7, lights.0),
+                e(8, lights.1),
             ],
         }));
     }

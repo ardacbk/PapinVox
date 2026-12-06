@@ -1,5 +1,5 @@
 // Effects simulation on the GPU: particles (spray, foam, bubbles, debris,
-// motes) and grass blades around the camera. Compiled after trace.wgsl, so
+// motes, rain) and grass blades around the camera. Compiled after trace.wgsl, so
 // it reads the world through the same grid (mat_at, trace).
 //
 // Particles live in a ring of `cap` slots: the CPU hands over a list of
@@ -52,6 +52,7 @@ const K_FOAM: u32 = 1u;
 const K_BUBBLE: u32 = 2u;
 const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
+const K_RAIN: u32 = 5u;
 const MAT_GRASS: u32 = 3u;
 // palette w: material flags (voxel_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
 
@@ -207,6 +208,11 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         debris_move(&p, p.vel * dt);
         if (blocks_ray(world_mat(p.pos))) { dead = true; } // buried by an edit
+    } else if (!dead && k == K_RAIN) {
+        // falls at a steady speed; gone where it lands
+        p.pos += p.vel * dt;
+        let m = world_mat(p.pos);
+        if (m == MAT_WATER || blocks_ray(m) || p.pos.y < 0.0) { dead = true; }
     } else if (!dead && k == K_MOTE) {
         let ph = t * 0.5 + f32(seed) * 0.37;
         p.pos += vec3<f32>(sin(ph), sin(ph * 0.7 + 1.0) * 0.5, cos(ph * 0.9)) * (0.03 * cpm * dt);

@@ -1,0 +1,231 @@
+//! The benchmark (`--bench`): scripted runs with CPU and GPU times, written
+//! as records tagged with the source revision.
+
+use super::*;
+
+/// Fixed camera path benchmark at 1920x1080 (P11 seed): `voxel-demo --bench`.
+pub(crate) fn bench() {
+    let mut app = App::new();
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = pollster::block_on(
+        instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
+    )
+    .expect("adapter");
+    let info = adapter.get_info();
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: None,
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+            required_limits: adapter.limits(),
+            memory_hints: Default::default(),
+        },
+        None,
+    ))
+    .expect("device");
+    let (w, h) = (1920u32, 1080u32);
+    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = Renderer::new(&device, &queue, fmt, app.e.grid(), (w, h));
+    if let Some(p) = &app.demo.looks_path {
+        if let Err(e) = renderer.set_looks(&device, &queue, &std::fs::read_to_string(p).unwrap_or_default()) {
+            println!("recipes: {}:{e} (the built-in ones stay)", p.display());
+        }
+    }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let mid = (app.demo.params.chunks * 32).as_vec3() * 0.5;
+    let mut settings = FrameSettings::default();
+    println!("bench: {} ({:?}, {} {}), {}x{}", info.name, info.backend, info.driver, info.driver_info, w, h);
+    let _ = std::fs::create_dir_all("bench");
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let csv_path = format!("bench/bench_{stamp}.csv");
+    let mut csv = format!(
+        "# gpu={} backend={:?} driver={} {} res={}x{} cpus={} os={} seed={} gen=v{} voxel_cm={} vres={} source={}
+profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
+",
+        info.name,
+        info.backend,
+        info.driver,
+        info.driver_info,
+        w,
+        h,
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+        std::env::consts::OS,
+        app.demo.params.seed,
+        voxel_core::gen::GENERATOR_VERSION,
+        voxel_core::voxel_size_m() * 100.0,
+        app.demo.params.res,
+        source_id()
+    );
+    println!("source: {} | voxel {} cm", source_id(), voxel_core::voxel_size_m() * 100.0);
+    // looking down into the stream: the water-shading worst case
+    let wx = mid.x - 90.0 * app.demo.params.res as f32;
+    let wz = voxel_core::gen::stream_center_z(&app.demo.params, wx);
+    let wl = app.demo.params.wl() as f32;
+    for (label, scale, shadows, ao, bodies, water, parts, taa, far) in [
+        ("full quality", 1.0f32, true, true, 0usize, false, false, true, true),
+        ("far filter off", 1.0, true, true, 0, false, false, true, false),
+        ("TAA off", 1.0, true, true, 0, false, false, false, true),
+        ("no shadows", 1.0, false, true, 0, false, false, true, true),
+        ("0.67 scale", 0.67, true, true, 0, false, false, true, true),
+        ("0.5 scale", 0.5, true, true, 0, false, false, true, true),
+        ("near water", 1.0, true, true, 0, true, false, true, true),
+        ("grass off", 1.0, true, true, 0, false, false, true, true),
+        ("recipes off", 1.0, true, true, 0, false, false, true, true),
+        ("64k particles", 1.0, true, true, 0, false, true, true, true),
+        ("16 bodies", 1.0, true, true, 16, false, false, true, true),
+        ("64 bodies", 1.0, true, true, 64, false, false, true, true),
+        ("256 bodies", 1.0, true, true, 256, false, false, true, true),
+        ("256 bodies brick", 1.0, true, true, 256, false, false, true, true),
+        ("256 bodies flat", 1.0, true, true, 256, false, false, true, true),
+    ] {
+        // VOX_BENCH_ROWS="near water,full" runs only the rows whose label contains one of them
+        if let Ok(rows) = std::env::var("VOX_BENCH_ROWS") {
+            if !rows.split(',').any(|r| label.contains(r.trim())) {
+                continue;
+            }
+        }
+        // the body rows again with each storage form forced (the plain row picks per body)
+        app.e.grid_mut().body_format = match label {
+            "256 bodies brick" => voxel_core::raycast::BodyFormat::Bricks,
+            "256 bodies flat" => voxel_core::raycast::BodyFormat::Flat,
+            _ => voxel_core::raycast::BodyFormat::Auto,
+        };
+        settings.taa = taa;
+        settings.far_filter = far;
+        settings.grass = label != "grass off";
+        renderer.set_looks_enabled(&queue, label != "recipes off");
+        // 64k motes in a 20 m box over the centre of the view, emitted over
+        // the first warm-up frames (a frame starts at most MAX_NEW_PER_FRAME)
+        renderer.effects.clear(&queue);
+        let cloud = Emitter {
+            pos: Vec3::new(mid.x, 110.0 * app.demo.params.res as f32, mid.z),
+            spread: Vec3::splat(100.0 * app.demo.params.res as f32),
+            vel: Vec3::ZERO,
+            jitter: 0.0,
+            ring: 0.0,
+            up: 0.0,
+            count: voxel_core::effects::MAX_NEW_PER_FRAME,
+            kind: Kind::Mote,
+            size: 1,
+            material: 0,
+            life: (1000.0, 1000.0),
+        };
+        if bodies > 0 {
+            // rotated 80 cm blocks (mixed materials, hollow centre) spread
+            // over a disc under the orbiting camera: some in view, some behind
+            // it, some only casting shadows into it
+            use voxel_core::glam::Quat;
+            use voxel_core::material::ids;
+            let mut cells = vec![];
+            let r = app.demo.params.res;
+            let n = 8 * r;
+            for z in 0..n {
+                for y in 0..n {
+                    for x in 0..n {
+                        let inner = (r..n - r).contains(&x) && (r..n - r).contains(&y) && (r..n - r).contains(&z);
+                        if !inner || (x / r + y / r + z / r) % 5 == 0 {
+                            cells.push((
+                                IVec3::new(x, y, z),
+                                [ids::BRICK, ids::PLANKS, ids::STONE, ids::GLOW][((x / (4 * r) + y / (4 * r) + z / (4 * r)) % 4) as usize],
+                            ));
+                        }
+                    }
+                }
+            }
+            app.e.sim.bodies.clear();
+            for k in 0..bodies {
+                // golden-angle spiral: even spread for any count
+                let a = k as f32 * 2.399_963;
+                let d = 160.0 * ((k as f32 + 0.5) / bodies as f32).sqrt();
+                let s = r as f32;
+                let pos = Vec3::new(mid.x + a.cos() * d * s, (145.0 + (k % 4) as f32 * 10.0) * s, mid.z + a.sin() * d * s);
+                let rot = Quat::from_euler(voxel_core::glam::EulerRot::XYZ, a, a * 0.7, a * 1.3);
+                app.e.sim.spawn_body(voxel_core::body::VoxelBody::from_local(0, IVec3::splat(n), &cells, pos, rot));
+            }
+            upload(&mut app, &mut renderer, &device, &queue);
+            let poses: Vec<(Vec3, Quat)> = app.e.sim.bodies.iter().map(|b| (b.pos, b.rot)).collect();
+            renderer.set_body_poses(&device, &queue, app.e.grid(), &poses);
+        }
+        renderer.render_scale = scale;
+        renderer.resize(&device, (w, h));
+        settings.shadows = shadows;
+        settings.ao = ao;
+        let mut times = vec![];
+        let mut gpu: Vec<voxel_render::PassTimes> = vec![];
+        for f in 0..(15 + 240) {
+            let a = f as f32 / 240.0 * std::f32::consts::TAU;
+            let s = app.demo.params.res as f32;
+            let pos = mid + Vec3::new(a.cos() * 260.0, 120.0 + (a * 2.0).sin() * 40.0, a.sin() * 260.0) * s;
+            let cam = if water {
+                let c = Vec3::new(wx + a.cos() * 6.0 * s, wl, wz + a.sin() * 3.0 * s);
+                Camera::look_at(c + Vec3::new(-14.0, 14.0, -10.0) * s, c + Vec3::new(6.0, -4.0, 2.0) * s, 70.0)
+            } else {
+                Camera::look_at(pos, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0)
+            };
+            if parts && f < 4 {
+                renderer.emit(&[cloud]);
+            }
+            let t = Instant::now();
+            // the live demo steps the ripples every frame: include them
+            renderer.update_ripples(&device, &queue, ripple_center(&cam), 1.0 / 60.0, &[]);
+            renderer.render(&device, &queue, &view, &cam, w as f32 / h as f32, &settings, f);
+            device.poll(wgpu::Maintain::Wait);
+            if f >= 15 {
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                let g = renderer.pass_times(&device).unwrap_or_default();
+                csv.push_str(&format!("{label},{},{ms:.4},{:.4},{:.4},{:.4},{:.4}\n", f - 15, g.trace, g.particles, g.taa, g.blit));
+                times.push(ms);
+                gpu.push(g);
+            }
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let avg = times.iter().sum::<f64>() / times.len() as f64;
+        let gavg = |f: fn(&voxel_render::PassTimes) -> f64| gpu.iter().map(f).sum::<f64>() / gpu.len().max(1) as f64;
+        let gpu_line = if gpu.iter().any(|g| g.total() > 0.0) {
+            format!(" | GPU trace {:.2} particles {:.2} TAA {:.2} blit {:.2} ms", gavg(|g| g.trace), gavg(|g| g.particles), gavg(|g| g.taa), gavg(|g| g.blit))
+        } else {
+            String::new()
+        };
+        let pct = |p: f64| times[((times.len() as f64 - 1.0) * p) as usize];
+        println!(
+            "  {label:>10}: avg {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | internal {}x{}{gpu_line}",
+            1000.0 / avg,
+            pct(0.95),
+            pct(0.99),
+            renderer.internal_size.0,
+            renderer.internal_size.1
+        );
+    }
+    match std::fs::write(&csv_path, csv) {
+        Ok(_) => println!("raw frame times: {csv_path}"),
+        Err(e) => eprintln!("cannot write the csv: {e}"),
+    }
+}
+
+/// Source revision for bench records: short commit, plus the number of
+/// changed tracked files when the tree is dirty ("?" outside a git checkout).
+pub(crate) fn source_id() -> String {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    match git(&["rev-parse", "--short=12", "HEAD"]) {
+        Some(rev) => {
+            let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).map_or(0, |s| s.lines().count());
+            if dirty > 0 {
+                format!("{rev}+{dirty}-modified")
+            } else {
+                rev
+            }
+        }
+        None => "?".into(),
+    }
+}

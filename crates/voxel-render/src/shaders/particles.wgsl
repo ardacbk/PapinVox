@@ -17,6 +17,10 @@ struct Params {
     hotbar: vec4<u32>,
     ripple: vec4<f32>,
     jitter: vec4<f32>,      // xy = sub-pixel offset this frame (pixels, TAA)
+    key_light: vec4<f32>,   // rgb = sun or moon light, w = night 0..1
+    sky_sun: vec4<f32>,
+    lights: vec4<i32>,
+    lights_f: vec4<f32>,
 };
 
 struct Particle {
@@ -46,6 +50,35 @@ struct FxParams {
 @group(0) @binding(4) var<storage, read> palette: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> grass: array<vec4<f32>>;
 @group(0) @binding(6) var<uniform> F: FxParams;
+// trace.wgsl's lights from glowing cells
+struct Light {
+    pos: vec4<f32>,
+    col: vec4<f32>,
+};
+@group(0) @binding(7) var<storage, read> lights: array<Light>;
+@group(0) @binding(8) var<storage, read> light_grid: array<u32>;
+
+// Light from the glowing cells nearby, without shadows (blades and specks
+// are too small to need them): every light of the grid cell.
+fn glow_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    if (P.lights.w <= 0) { return vec3<f32>(0.0); }
+    let g = vec3<i32>(floor(p / P.lights_f.x));
+    if (any(g < vec3<i32>(0)) || any(g >= P.lights.xyz)) { return vec3<f32>(0.0); }
+    let head = light_grid[u32(g.x + g.y * P.lights.x + g.z * P.lights.x * P.lights.y)];
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < (head & 0xFFu); i++) {
+        let l = lights[light_grid[(head >> 8u) + i]];
+        let v = l.pos.xyz - p;
+        let d2 = dot(v, v);
+        if (d2 >= l.pos.w * l.pos.w) { continue; }
+        let dist = sqrt(d2);
+        let win = clamp(1.0 - pow(dist / l.pos.w, 4.0), 0.0, 1.0);
+        // blades take light on both sides
+        let ndl = 0.35 + 0.65 * abs(dot(n, v / max(dist, 1e-4)));
+        sum += l.col.rgb * (ndl * win * win / max(d2, l.col.w * l.col.w + 1.0));
+    }
+    return sum;
+}
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -63,6 +96,7 @@ const K_FOAM: u32 = 1u;
 const K_BUBBLE: u32 = 2u;
 const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
+const K_RAIN: u32 = 5u;
 const MAT_GRASS: u32 = 3u;
 
 // Reversed-z clip position of a grid-local point, with the trace's jitter so
@@ -99,7 +133,12 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let shade = f32((p.info >> 16u) & 0xFFu) / 255.0;
     // snapped to a grid of its own size: the voxel look
     let c = floor(p.pos / size) * size + vec3<f32>(size * 0.5);
-    let wp = c + corner * (0.5 * size);
+    var half = vec3<f32>(0.5 * size);
+    if (kind == K_RAIN) {
+        // a thin streak, as long as the drop falls in 1/25 s
+        half = vec3<f32>(0.3 * size, max(length(p.vel) * 0.04, 3.0 * size) * 0.5, 0.3 * size);
+    }
+    let wp = c + corner * half;
     var o: VOut;
     o.pos = project(wp);
     o.world = wp;
@@ -109,6 +148,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     if (kind == K_BUBBLE) { albedo = vec3<f32>(0.85, 0.95, 1.0) * 1.3; }
     if (kind == K_DEBRIS) { albedo = palette[mat].rgb; }
     if (kind == K_MOTE) { albedo = vec3<f32>(0.9, 0.85, 0.7); }
+    if (kind == K_RAIN) { albedo = vec3<f32>(0.42, 0.46, 0.52); }
     o.albedo = albedo * (0.85 + 0.15 * shade);
     o.flags = vec3<f32>(select(0.0, 1.0, kind == K_BUBBLE), 1.0, 0.0);
     o.height = 1.0;
@@ -223,14 +263,15 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     return o;
 }
 
-// trace.wgsl's sunlight and sky fill
+// trace.wgsl's sunlight (or moonlight) and sky fill
 fn sun_light(sun: vec3<f32>) -> vec3<f32> {
-    let day = smoothstep(-0.05, 0.12, sun.y);
-    return mix(vec3<f32>(3.6, 2.45, 1.35), vec3<f32>(3.5, 3.05, 2.5), smoothstep(0.12, 0.65, sun.y)) * day;
+    return P.key_light.rgb;
 }
 
 fn sky_fill(up: f32) -> vec3<f32> {
-    return mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+    let day = mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+    let night = mix(vec3<f32>(0.012, 0.015, 0.026), vec3<f32>(0.030, 0.042, 0.080), up);
+    return mix(night, day, 1.0 - P.key_light.w) * (1.0 - 0.3 * P.lights_f.w);
 }
 
 fn shade_px(in: VOut, front: bool) -> vec4<f32> {
@@ -245,7 +286,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let n = in.normal;
     let blade = in.flags.z > 0.5;
     let ndl = max(dot(n, sun), 0.0);
-    var light = sun_light(sun) * ndl * 0.8 * in.flags.y + sky_fill(n.y * 0.5 + 0.5) * 1.3;
+    var light = sun_light(sun) * ndl * 0.8 * in.flags.y + sky_fill(n.y * 0.5 + 0.5) * 1.3 + glow_light(in.world, n);
     var albedo = in.albedo;
     if (blade) {
         // darker near the ground, light through the blade from behind
@@ -262,7 +303,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     }
     // the same aerial perspective as the trace, towards a plain haze colour
     let fog = 1.0 - exp(-(d / dm) * 0.00035);
-    col = mix(col, vec3<f32>(0.5, 0.62, 0.78), clamp(fog, 0.0, 1.0));
+    col = mix(col, mix(vec3<f32>(0.5, 0.62, 0.78), vec3<f32>(0.005, 0.009, 0.02), P.key_light.w), clamp(fog, 0.0, 1.0));
     return vec4<f32>(col, 1.0);
 }
 
