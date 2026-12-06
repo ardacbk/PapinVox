@@ -176,9 +176,6 @@ fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32)
 }
 
 /// Generate one chunk purely from global coordinates.
-/// One generated chunk column: (cx, cz) and its chunks bottom-up.
-type ColumnChunks = ((i32, i32), Vec<Chunk>);
-
 type Heights = [[(i32, MaterialId); CHUNK as usize]; CHUNK as usize];
 
 /// Terrain heights of one 32×32 chunk column (shared by every chunk above it).
@@ -267,6 +264,31 @@ fn hash_free_stone(p: &GenParams, base: IVec3, bx: i32, by: i32, bz: i32) -> boo
     true
 }
 
+/// The chunks `keep` picks of one column, with trees, compacted (`None` for
+/// the others).
+fn column_chunks(p: &GenParams, trees: &[Tree], cx: i32, cz: i32, keep: impl Fn(i32) -> bool) -> Vec<Option<Chunk>> {
+    let h = column_heights(p, cx, cz);
+    let mut chunks: Vec<Option<Chunk>> = (0..p.chunks.y).map(|cy| keep(cy).then(|| chunk_from_heights(p, IVec3::new(cx, cy, cz), &h))).collect();
+    draw_trees(p, trees, cx, cz, &mut chunks);
+    for ch in chunks.iter_mut().flatten() {
+        ch.compact();
+    }
+    chunks
+}
+
+/// Run `f` over `items` on all cores; results in item order.
+fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(items.len().max(1));
+    let f = &f;
+    let mut parts: Vec<(usize, U)> = std::thread::scope(|s| {
+        let handles: Vec<_> =
+            (0..threads).map(|t| s.spawn(move || items.iter().enumerate().skip(t).step_by(threads).map(|(i, x)| (i, f(x))).collect::<Vec<_>>())).collect();
+        handles.into_iter().flat_map(|h| h.join().expect("generator thread")).collect()
+    });
+    parts.sort_by_key(|(i, _)| *i);
+    parts.into_iter().map(|(_, u)| u).collect()
+}
+
 /// Generate the whole bounded world, then decorate (trees, bridge).
 pub fn generate_world(p: &GenParams) -> World {
     if p.scene == Scene::Acceptance {
@@ -280,36 +302,10 @@ pub fn generate_world(p: &GenParams) -> World {
     // trees are fixed by the seed; each column draws the parts that reach it,
     // in the same global order, so the result does not depend on the threads
     let trees = if p.trees { tree_list(p) } else { vec![] };
-    let trees = &trees;
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(cols.len().max(1));
-    let parts: Vec<Vec<ColumnChunks>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                let cols = &cols;
-                s.spawn(move || {
-                    cols.iter()
-                        .skip(t)
-                        .step_by(threads)
-                        .map(|&(cx, cz)| {
-                            let h = column_heights(p, cx, cz);
-                            let mut chunks: Vec<Chunk> = (0..p.chunks.y).map(|cy| chunk_from_heights(p, IVec3::new(cx, cy, cz), &h)).collect();
-                            draw_trees(p, trees, cx, cz, &mut chunks);
-                            for ch in &mut chunks {
-                                ch.compact();
-                            }
-                            ((cx, cz), chunks)
-                        })
-                        .collect()
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().expect("generator thread")).collect()
-    });
-    let mut all: Vec<ColumnChunks> = parts.into_iter().flatten().collect();
-    all.sort_by_key(|((cx, cz), _)| (*cz, *cx));
-    for ((cx, cz), chunks) in all {
+    let parts = par_map(&cols, |&(cx, cz)| column_chunks(p, &trees, cx, cz, |_| true));
+    for (&(cx, cz), chunks) in cols.iter().zip(parts) {
         for (cy, ch) in chunks.into_iter().enumerate() {
-            w.insert_chunk(IVec3::new(cx, cy as i32, cz), ch);
+            w.insert_chunk(IVec3::new(cx, cy as i32, cz), ch.expect("whole column"));
         }
     }
     if p.bridge {
@@ -329,55 +325,56 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
         return None;
     }
     let trees = if p.trees { tree_list(p) } else { vec![] };
-    let column = |cx: i32, cz: i32| -> Vec<Chunk> {
-        let h = column_heights(p, cx, cz);
-        let mut chunks: Vec<Chunk> = (0..p.chunks.y).map(|cy| chunk_from_heights(p, IVec3::new(cx, cy, cz), &h)).collect();
-        draw_trees(p, &trees, cx, cz, &mut chunks);
-        for ch in &mut chunks {
-            ch.compact();
-        }
-        chunks
-    };
-    let mut cols: Vec<(i32, i32)> = coords.iter().map(|c| (c.x, c.z)).collect();
-    cols.sort_unstable_by_key(|&(x, z)| (z, x));
-    cols.dedup();
+    let want: crate::fasthash::FastSet<IVec3> = coords.iter().copied().collect();
     let mut out = vec![];
-    let mut want: std::collections::HashSet<IVec3> = coords.iter().copied().collect();
-    if p.bridge {
+    // the bridge's columns, up to the highest chunk it writes (its headroom);
+    // the chunks above it are plain terrain
+    let bridge = p.bridge.then(|| {
         let r = p.res;
         let x0 = (p.chunks.x * CHUNK) / 2 - 6 * r;
         let x1 = x0 + 12 * r;
         let zc = stream_center_z(p, (x0 + x1) as f32 * 0.5).round() as i32;
         let half_span = 62 * r;
+        let top = ((p.water_level + 14) * r + 20 * r) / CHUNK;
         let (lo, hi) = (IVec3::new(x0 - 1, 0, zc - half_span - 1), IVec3::new(x1, 0, zc + half_span + 1));
         let (c0, c1) = (lo.div_euclid(IVec3::splat(CHUNK)).max(IVec3::ZERO), hi.div_euclid(IVec3::splat(CHUNK)).min(p.chunks - IVec3::ONE));
-        let under = |&(x, z): &(i32, i32)| x >= c0.x && x <= c1.x && z >= c0.z && z <= c1.z;
-        if cols.iter().any(under) {
-            let mut w = World::new();
-            w.mark_all_dirty();
-            for cz in c0.z..=c1.z {
-                for cx in c0.x..=c1.x {
-                    for (cy, ch) in column(cx, cz).into_iter().enumerate() {
-                        w.insert_chunk(IVec3::new(cx, cy as i32, cz), ch);
-                    }
+        (c0, c1, top)
+    });
+    let in_bridge = |c: IVec3| bridge.is_some_and(|(c0, c1, top)| c.x >= c0.x && c.x <= c1.x && c.z >= c0.z && c.z <= c1.z && c.y <= top);
+    if let Some((c0, c1, top)) = bridge.filter(|_| coords.iter().any(|&c| in_bridge(c))) {
+        let cols: Vec<(i32, i32)> = (c0.z..=c1.z).flat_map(|cz| (c0.x..=c1.x).map(move |cx| (cx, cz))).collect();
+        let parts = par_map(&cols, |&(cx, cz)| column_chunks(p, &trees, cx, cz, |cy| cy <= top));
+        let mut w = World::new();
+        w.mark_all_dirty();
+        for (&(cx, cz), chunks) in cols.iter().zip(parts) {
+            for (cy, ch) in chunks.into_iter().enumerate() {
+                if let Some(ch) = ch {
+                    w.insert_chunk(IVec3::new(cx, cy as i32, cz), ch);
                 }
             }
-            place_bridge(p, &mut w);
-            w.compact_all();
-            for c in coords.iter().filter(|c| under(&(c.x, c.z))) {
-                out.push((*c, w.chunks.remove(c)?));
-                want.remove(c);
-            }
-            cols.retain(|c| !under(c));
+        }
+        place_bridge(p, &mut w);
+        w.compact_all();
+        for &c in coords.iter().filter(|&&c| in_bridge(c)) {
+            out.push((c, w.chunks.remove(&c)?));
         }
     }
-    for (cx, cz) in cols {
-        for (cy, mut ch) in column(cx, cz).into_iter().enumerate() {
-            let c = IVec3::new(cx, cy as i32, cz);
-            if want.contains(&c) {
-                // as generate_world: compacted per column, then once more by compact_all
+    // the rest: only the wanted chunks of each column (as generate_world:
+    // compacted per column, then once more by compact_all)
+    let mut cols: Vec<(i32, i32)> = coords.iter().filter(|&&c| !in_bridge(c)).map(|c| (c.x, c.z)).collect();
+    cols.sort_unstable_by_key(|&(x, z)| (z, x));
+    cols.dedup();
+    let parts = par_map(&cols, |&(cx, cz)| {
+        column_chunks(p, &trees, cx, cz, |cy| {
+            let c = IVec3::new(cx, cy, cz);
+            want.contains(&c) && !in_bridge(c)
+        })
+    });
+    for (&(cx, cz), chunks) in cols.iter().zip(parts) {
+        for (cy, ch) in chunks.into_iter().enumerate() {
+            if let Some(mut ch) = ch {
                 ch.compact();
-                out.push((c, ch));
+                out.push((IVec3::new(cx, cy as i32, cz), ch));
             }
         }
     }
@@ -476,7 +473,9 @@ fn tree_list(p: &GenParams) -> Vec<Tree> {
 
 /// Draw the parts of all trees that fall in chunk column (cx, cz), in list
 /// order: a trunk overwrites, leaves only fill air.
-fn draw_trees(p: &GenParams, trees: &[Tree], cx: i32, cz: i32, chunks: &mut [Chunk]) {
+/// Each cell written depends only on itself, so a column may hold just some
+/// of its chunks (`None` for the rest).
+fn draw_trees(p: &GenParams, trees: &[Tree], cx: i32, cz: i32, chunks: &mut [Option<Chunk>]) {
     let r = p.res;
     let (x0, z0) = (cx * CHUNK, cz * CHUNK);
     let (x1, z1) = (x0 + CHUNK, z0 + CHUNK);
@@ -493,7 +492,9 @@ fn draw_trees(p: &GenParams, trees: &[Tree], cx: i32, cz: i32, chunks: &mut [Chu
             for z in (t.z - r).max(z0)..(t.z + 2 * r).min(z1) {
                 for x in (t.x - r).max(x0)..(t.x + 2 * r).min(x1) {
                     if let Some((i, l)) = cell(IVec3::new(x, y, z)) {
-                        chunks[i].set(l, LOG);
+                        if let Some(ch) = &mut chunks[i] {
+                            ch.set(l, LOG);
+                        }
                     }
                 }
             }
@@ -506,8 +507,8 @@ fn draw_trees(p: &GenParams, trees: &[Tree], cx: i32, cz: i32, chunks: &mut [Chu
                     let dist2 = (dx * dx) as f32 + (dy * dy) as f32 * 1.6 + (dz * dz) as f32;
                     if dist2 <= (t.r_leaf - jitter * 2.5 * r as f32).powi(2) {
                         if let Some((i, l)) = cell(centre + IVec3::new(dx, dy, dz)) {
-                            if chunks[i].get(l) == AIR {
-                                chunks[i].set(l, LEAVES);
+                            if let Some(ch) = chunks[i].as_mut().filter(|ch| ch.get(l) == AIR) {
+                                ch.set(l, LEAVES);
                             }
                         }
                     }

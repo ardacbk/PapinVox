@@ -351,8 +351,9 @@ impl Sim {
             return vec![];
         }
         self.invalidate_support(cs);
-        let removed: Vec<IVec3> =
-            cs.cells.iter().filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new)).map(|c| c.0).collect();
+        let removed = crate::support::removal_runs(
+            cs.cells.iter().filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new)).map(|c| c.0),
+        );
         let placed: Vec<IVec3> =
             if self.support_on_place { cs.cells.iter().filter(|(_, _, new)| crate::material::blocks_ray(*new)).map(|c| c.0).collect() } else { vec![] };
         if removed.is_empty() && placed.is_empty() {
@@ -417,9 +418,13 @@ impl Sim {
                 self.counters.detached_clusters += 1;
                 self.counters.detached_cells += part.len() as u64;
                 // the walk recorded each cell's material (a change to it restarts the search)
-                self.bodies.push(crate::body::VoxelBody::from_world_cells(self.next_body, &part));
+                let body = crate::body::VoxelBody::from_world_cells(self.next_body, &part);
                 self.next_body += 1;
-                clear.extend(part.iter().map(|&(p, _)| (p, crate::world::AIR)));
+                // cleared in y, z, x order, read off the body's grid
+                let at = body.pos.as_ivec3();
+                clear.reserve(body.solid);
+                clear.extend(body.solid_cells_yzx().map(|c| (at + c, crate::world::AIR)));
+                self.bodies.push(body);
             }
             let cs = self.world.write_cells(&clear);
             self.invalidate_support(&cs);

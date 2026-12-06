@@ -191,14 +191,73 @@ pub fn body_pcells(cells: impl Iterator<Item = IVec3>, r: i32) -> Vec<IVec3> {
     if r == 1 {
         return cells.collect();
     }
-    let mut count: BTreeMap<(i32, i32, i32), i32> = BTreeMap::new();
-    for c in cells {
-        *count.entry(key(c.div_euclid(IVec3::splat(r)))).or_insert(0) += 1;
+    // floor division; a shift for the usual power-of-two resolutions
+    let coarse: Vec<IVec3> = if r.count_ones() == 1 {
+        let sh = IVec3::splat(r.trailing_zeros() as i32);
+        cells.map(|c| c >> sh).collect()
+    } else {
+        cells.map(|c| c.div_euclid(IVec3::splat(r))).collect()
+    };
+    let Some(&first) = coarse.first() else {
+        return vec![];
+    };
+    let (lo, hi) = coarse.iter().fold((first, first), |(a, b), &c| (a.min(c), b.max(c)));
+    let size = hi - lo + IVec3::ONE;
+    let need = (r * r * r + 1) / 2;
+    // counts per coarse cell in a dense box, read out in (x, y, z) key order
+    if size.x as i64 * size.y as i64 * size.z as i64 > 1 << 26 {
+        let mut count: BTreeMap<(i32, i32, i32), i32> = BTreeMap::new();
+        for c in coarse {
+            *count.entry(key(c)).or_insert(0) += 1;
+        }
+        let major: Vec<IVec3> = count.iter().filter(|(_, &n)| n >= need).map(|(&(x, y, z), _)| IVec3::new(x, y, z)).collect();
+        return if major.is_empty() { count.keys().map(|&(x, y, z)| IVec3::new(x, y, z)).collect() } else { major };
+    }
+    let at = |c: IVec3| {
+        let d = c - lo;
+        ((d.x * size.y + d.y) * size.z + d.z) as usize
+    };
+    let mut count = vec![0i32; (size.x * size.y * size.z) as usize];
+    for &c in &coarse {
+        count[at(c)] += 1;
+    }
+    let cells = |min: i32| {
+        count.iter().enumerate().filter(move |(_, &n)| n >= min).map(|(i, _)| {
+            let i = i as i32;
+            lo + IVec3::new(i / (size.y * size.z), (i / size.z) % size.y, i % size.z)
+        })
+    };
+    let major: Vec<IVec3> = cells(need).collect();
+    if major.is_empty() {
+        cells(1).collect()
+    } else {
+        major
+    }
+}
+
+/// [`body_pcells`] of a body's cells, counted straight off its grid (the
+/// cells lie in `0..dims`, so the coarse box is known up front).
+fn body_grid_pcells(b: &VoxelBody, r: i32) -> Vec<IVec3> {
+    if r == 1 || r.count_ones() != 1 {
+        return body_pcells(b.solid_cells().map(|(c, _)| c), r);
+    }
+    let sh = r.trailing_zeros();
+    let size = (b.dims + IVec3::splat(r - 1)) >> IVec3::splat(sh as i32);
+    let mut count = vec![0i32; (size.x * size.y * size.z) as usize];
+    for (c, _) in b.solid_cells() {
+        let q = c >> IVec3::splat(sh as i32);
+        count[((q.x * size.y + q.y) * size.z + q.z) as usize] += 1;
     }
     let need = (r * r * r + 1) / 2;
-    let major: Vec<IVec3> = count.iter().filter(|(_, &n)| n >= need).map(|(&(x, y, z), _)| IVec3::new(x, y, z)).collect();
+    let cells = |min: i32| {
+        count.iter().enumerate().filter(move |(_, &n)| n >= min).map(|(i, _)| {
+            let i = i as i32;
+            IVec3::new(i / (size.y * size.z), (i / size.z) % size.y, i % size.z)
+        })
+    };
+    let major: Vec<IVec3> = cells(need).collect();
     if major.is_empty() {
-        count.keys().map(|&(x, y, z)| IVec3::new(x, y, z)).collect()
+        cells(1).collect()
     } else {
         major
     }
@@ -441,7 +500,7 @@ impl Physics {
             .user_data(b.id as u128)
             .build();
         let h = self.pw.insert_body(rb);
-        let keys = body_pcells(b.solid_cells().map(|(c, _)| c), crate::res());
+        let keys = body_grid_pcells(b, crate::res());
         let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));
         (h, keys)
@@ -970,5 +1029,23 @@ mod tests {
         let dx = (a.bodies[0].world_aabb().0.x - x0) * cell_m();
         eprintln!("P09-T04: board drifted {dx:.2} m in +x");
         assert!(dx > 0.3, "board should drift with the current, moved {dx} m");
+    }
+
+    /// Collider cells counted off the body grid equal the generic count, and
+    /// the y, z, x cell order equals sorting the cells.
+    #[test]
+    fn grid_pcells_match() {
+        let mut rng = crate::rng::Rng::new(11);
+        for (n, d) in [(400, IVec3::new(9, 13, 7)), (3000, IVec3::new(40, 6, 33)), (5, IVec3::new(3, 3, 3))] {
+            let cells: Vec<(IVec3, MaterialId)> =
+                (0..n).map(|_| (IVec3::new(rng.range_i32(0, d.x), rng.range_i32(0, d.y), rng.range_i32(0, d.z)), crate::material::ids::STONE)).collect();
+            let b = VoxelBody::from_local(1, d, &cells, Vec3::ZERO, glam::Quat::IDENTITY);
+            for r in [1, 2, 4, 8] {
+                assert_eq!(body_grid_pcells(&b, r), body_pcells(b.solid_cells().map(|(c, _)| c), r), "res {r}");
+            }
+            let mut sorted: Vec<IVec3> = b.solid_cells().map(|(c, _)| c).collect();
+            sorted.sort_by_key(|c| (c.y, c.z, c.x));
+            assert_eq!(b.solid_cells_yzx().collect::<Vec<_>>(), sorted);
+        }
     }
 }

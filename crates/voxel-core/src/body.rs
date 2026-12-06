@@ -19,8 +19,16 @@ pub fn cell_m() -> f32 {
 
 /// Density (kg/m³) by material id; unknown ids weigh like water.
 pub fn density(m: MaterialId) -> f32 {
-    static TABLE: OnceLock<HashMap<MaterialId, f32>> = OnceLock::new();
-    *TABLE.get_or_init(|| catalog().into_iter().map(|m| (m.id, m.density)).collect()).get(&m).unwrap_or(&1000.0)
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let cat = catalog();
+        let mut t = vec![1000.0; cat.iter().map(|m| m.id as usize + 1).max().unwrap_or(0)];
+        for m in cat {
+            t[m.id as usize] = m.density;
+        }
+        t
+    });
+    t.get(m as usize).copied().unwrap_or(1000.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +65,39 @@ pub fn mass_properties(cells: impl Iterator<Item = (IVec3, MaterialId)>, density
     let cube = DMat3::from_diagonal(DVec3::splat(m_sum * s * s / 6.0));
     let inertia = about_origin - shift + cube;
     MassProps { mass_kg: m_sum as f32, com: (c / s).as_vec3(), inertia: inertia.as_mat3() }
+}
+
+/// Iterator over a body's solid cells (see [`VoxelBody::solid_cells`]).
+pub struct SolidCells<'a> {
+    cells: &'a [MaterialId],
+    i: usize,
+    at: IVec3,
+    dims: IVec3,
+}
+
+impl Iterator for SolidCells<'_> {
+    type Item = (IVec3, MaterialId);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(&m) = self.cells.get(self.i) {
+            let p = self.at;
+            self.i += 1;
+            self.at.x += 1;
+            if self.at.x == self.dims.x {
+                self.at.x = 0;
+                self.at.y += 1;
+                if self.at.y == self.dims.y {
+                    self.at.y = 0;
+                    self.at.z += 1;
+                }
+            }
+            if m != AIR {
+                return Some((p, m));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,10 +155,18 @@ pub struct VoxelBody {
 impl VoxelBody {
     /// Build from world cells (identity rotation, origin at the cluster's min corner).
     pub fn from_world_cells(id: u64, cells: &[(IVec3, MaterialId)]) -> Self {
-        let min = cells.iter().fold(IVec3::MAX, |a, c| a.min(c.0));
-        let max = cells.iter().fold(IVec3::MIN, |a, c| a.max(c.0));
-        let local: Vec<(IVec3, MaterialId)> = cells.iter().map(|&(p, m)| (p - min, m)).collect();
-        Self::from_local(id, max - min + IVec3::ONE, &local, min.as_vec3(), Quat::IDENTITY)
+        let (min, max) = cells.iter().fold((IVec3::MAX, IVec3::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
+        let dims = max - min + IVec3::ONE;
+        let mut grid = vec![AIR; (dims.x * dims.y * dims.z) as usize];
+        let mut solid = 0;
+        for &(p, m) in cells {
+            if blocks_ray(m) {
+                let c = p - min;
+                grid[(c.x + c.y * dims.x + c.z * dims.x * dims.y) as usize] = m;
+                solid += 1;
+            }
+        }
+        Self::from_grid(id, dims, grid, solid, min.as_vec3(), Quat::IDENTITY)
     }
 
     pub fn from_local(id: u64, dims: IVec3, cells: &[(IVec3, MaterialId)], pos: Vec3, rot: Quat) -> Self {
@@ -129,6 +178,10 @@ impl VoxelBody {
                 solid += 1;
             }
         }
+        Self::from_grid(id, dims, grid, solid, pos, rot)
+    }
+
+    fn from_grid(id: u64, dims: IVec3, grid: Vec<MaterialId>, solid: usize, pos: Vec3, rot: Quat) -> Self {
         let mut b = Self {
             id,
             dims,
@@ -148,6 +201,17 @@ impl VoxelBody {
         b
     }
 
+    /// Local coordinates of the solid cells, ordered by y, then z, then x.
+    pub fn solid_cells_yzx(&self) -> impl Iterator<Item = IVec3> + '_ {
+        let d = self.dims;
+        (0..d.y).flat_map(move |y| {
+            (0..d.z).flat_map(move |z| {
+                let row = ((y * d.x + z * d.x * d.y) as usize)..((y * d.x + z * d.x * d.y + d.x) as usize);
+                self.cells[row].iter().enumerate().filter(|(_, &m)| m != AIR).map(move |(x, _)| IVec3::new(x as i32, y, z))
+            })
+        })
+    }
+
     #[inline]
     pub fn get(&self, c: IVec3) -> MaterialId {
         if c.cmplt(IVec3::ZERO).any() || c.cmpge(self.dims).any() {
@@ -156,12 +220,9 @@ impl VoxelBody {
         self.cells[(c.x + c.y * self.dims.x + c.z * self.dims.x * self.dims.y) as usize]
     }
 
-    pub fn solid_cells(&self) -> impl Iterator<Item = (IVec3, MaterialId)> + '_ {
-        let d = self.dims;
-        self.cells.iter().enumerate().filter(|(_, &m)| m != AIR).map(move |(i, &m)| {
-            let i = i as i32;
-            (IVec3::new(i % d.x, (i / d.x) % d.y, i / (d.x * d.y)), m)
-        })
+    /// Solid cells in storage order (x fastest, then y, then z).
+    pub fn solid_cells(&self) -> SolidCells<'_> {
+        SolidCells { cells: &self.cells, i: 0, at: IVec3::ZERO, dims: self.dims }
     }
 
     pub fn to_world(&self, local: Vec3) -> Vec3 {

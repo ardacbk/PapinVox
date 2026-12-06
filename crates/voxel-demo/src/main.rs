@@ -304,7 +304,7 @@ impl App {
         // a checkpoint of this scene loads over the running world: unchanged
         // chunks are taken from it and only the rest goes to the GPU
         let (sim, fresh, stages) = match std::fs::read(CHECKPOINT_PATH) {
-            Ok(bytes) => match voxel_core::save::read_checkpoint_with(&bytes, Some((&self.sim.world, &self.params))) {
+            Ok(bytes) => match voxel_core::save::read_checkpoint_with(&bytes, Some((&mut self.sim.world, &self.params))) {
                 Ok((sim, info)) => {
                     if info.params.chunks != self.params.chunks || info.params.seed != self.params.seed {
                         self.status = format!("kayıt başka bir dünyaya ait (seed {}, {} chunk); dosya değiştirilmedi", info.params.seed, info.params.chunks);

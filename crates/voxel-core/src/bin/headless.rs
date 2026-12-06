@@ -77,6 +77,18 @@ fn main() {
                 st.distinct_hist[4],
                 st.distinct_hist[5..].iter().sum::<usize>()
             );
+            let t = Instant::now();
+            let grid = voxel_core::raycast::GpuGrid::from_world(&world, IVec3::ZERO, params.chunks * 4);
+            let (records, users, unshared) = grid.shared_records();
+            println!(
+                "GPU grid: built in {:.0} ms, pool {:.1} MiB ({} records for {} mixed bricks; one record each would be {:.1} MiB more), index {:.1} MiB",
+                t.elapsed().as_secs_f64() * 1e3,
+                grid.pool_words() as f64 * 4.0 / 1048576.0,
+                records,
+                users,
+                (unshared as f64 - grid.shared_words() as f64) * 4.0 / 1048576.0,
+                grid.index_bytes() as f64 / 1048576.0
+            );
         }
         let t = Instant::now();
         let sim = run_headless(world, &cmds, ticks);
@@ -150,9 +162,17 @@ fn checkpoint_check(params: &GenParams, cmds: &[TimedCommand], at: u64, ticks: u
         sim.step();
     }
     let same_end = back.digest() == expect;
-    // F9 in the running session: load the same file over the world as it is now
+    // terrain and water must match exactly; bodies within the P12-T02 tolerance
+    // (Rapier's contact cache is rebuilt on load, so resting contacts can settle
+    // a little differently)
+    let world_same = sim.world.content_hash() == back.world.content_hash();
+    let water_same = sim.water.state_hash() == back.water.state_hash();
+    let gap = sim.bodies.iter().zip(&back.bodies).map(|(a, b)| (a.com_world() - b.com_world()).length() * voxel_core::body::cell_m()).fold(0f32, f32::max);
+    let bodies_ok = sim.bodies.len() == back.bodies.len() && sim.bodies.iter().zip(&back.bodies).all(|(a, b)| a.id == b.id) && gap <= 0.1;
+    // F9 in the running session: load the same file over the world as it is
+    // now (its unchanged chunks move into the loaded world)
     let t = Instant::now();
-    let (over, over_info) = voxel_core::save::read_checkpoint_with(&bytes, Some((&sim.world, params))).expect("checkpoint read");
+    let (over, over_info) = voxel_core::save::read_checkpoint_with(&bytes, Some((&mut sim.world, params))).expect("checkpoint read");
     let over_ms = t.elapsed().as_secs_f64() * 1e3;
     let stages = |s: &[(&str, f64)]| s.iter().map(|(n, ms)| format!("{n} {ms:.0}")).collect::<Vec<_>>().join(", ");
     println!(
@@ -163,13 +183,6 @@ fn checkpoint_check(params: &GenParams, cmds: &[TimedCommand], at: u64, ticks: u
         over_info.fresh.len(),
         over.world.content_hash() == voxel_core::save::read_checkpoint(&bytes).unwrap().0.world.content_hash()
     );
-    // terrain and water must match exactly; bodies within the P12-T02 tolerance
-    // (Rapier's contact cache is rebuilt on load, so resting contacts can settle
-    // a little differently)
-    let world_same = sim.world.content_hash() == back.world.content_hash();
-    let water_same = sim.water.state_hash() == back.water.state_hash();
-    let gap = sim.bodies.iter().zip(&back.bodies).map(|(a, b)| (a.com_world() - b.com_world()).length() * voxel_core::body::cell_m()).fold(0f32, f32::max);
-    let bodies_ok = sim.bodies.len() == back.bodies.len() && sim.bodies.iter().zip(&back.bodies).all(|(a, b)| a.id == b.id) && gap <= 0.1;
     println!(
         "checkpoint at tick {at}: {:.2} MiB, {} changed chunks, {} bodies, encode {enc_ms:.0} ms, load {load_ms:.0} ms | digest at load {} | at tick {ticks}: {}",
         bytes.len() as f64 / 1048576.0,

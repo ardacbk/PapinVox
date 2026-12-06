@@ -489,7 +489,10 @@ pub fn read_checkpoint(bytes: &[u8]) -> R<(Sim, CheckpointInfo)> {
 /// terrain (nothing has written to them since generation). Only chunks
 /// neither in the file nor in `base` are generated, so loading back into the
 /// running world skips most of the world generation. Gives the same world.
-pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&World, &GenParams)>) -> R<(Sim, CheckpointInfo)> {
+///
+/// The chunks are moved, not copied: on success a base of the same scene is
+/// left without chunks. A file that does not read leaves `base` as it was.
+pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>) -> R<(Sim, CheckpointInfo)> {
     let t0 = std::time::Instant::now();
     let mut stages = vec![];
     let mut lap = |name: &'static str, t: &mut std::time::Instant| {
@@ -522,62 +525,6 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&World, &GenParams)>) ->
         from_file.push((c, get_chunk(&mut i)?));
     }
     lap("değişen chunk'lar", &mut t);
-    let in_file: std::collections::HashSet<IVec3> = from_file.iter().map(|(c, _)| *c).collect();
-    let mut fresh: Vec<IVec3> = vec![];
-    let generated;
-    let mut world = match base.filter(|(_, bp)| same_scene(bp, &p)) {
-        Some((b, _)) => {
-            let mut w = World::new();
-            w.mark_all_dirty();
-            let mut need = vec![];
-            for z in 0..p.chunks.z {
-                for y in 0..p.chunks.y {
-                    for x in 0..p.chunks.x {
-                        let c = IVec3::new(x, y, z);
-                        if in_file.contains(&c) {
-                            continue;
-                        }
-                        match b.chunk(c) {
-                            Some(ch) if ch.revision == 0 => w.insert_chunk(c, ch.clone()),
-                            _ => need.push(c),
-                        }
-                    }
-                }
-            }
-            match crate::gen::generate_chunks(&p, &need) {
-                Some(chunks) => {
-                    generated = chunks.len();
-                    for (c, ch) in chunks {
-                        w.insert_chunk(c, ch);
-                    }
-                    fresh.extend(need);
-                    w
-                }
-                None => {
-                    let w = crate::gen::generate_world(&p);
-                    generated = w.chunks.len();
-                    fresh = w.chunks.keys().copied().collect();
-                    w
-                }
-            }
-        }
-        None => {
-            let w = crate::gen::generate_world(&p);
-            generated = w.chunks.len();
-            fresh = w.chunks.keys().copied().collect();
-            w
-        }
-    };
-    for (c, ch) in from_file {
-        world.insert_chunk(c, ch);
-        fresh.push(c);
-    }
-    fresh.sort_unstable_by_key(|c| (c.z, c.y, c.x));
-    fresh.dedup();
-    lap("arazi", &mut t);
-    world.revision = revision;
-    world.applied_ops = ops.into_iter().collect();
-    world.mark_all_dirty();
     // water
     let mut water = crate::water::Water::new();
     water.total = i.i64()?;
@@ -673,6 +620,71 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&World, &GenParams)>) ->
     if i.at != i.b.len() {
         return Err("kaydın sonunda fazladan bayt".into());
     }
+    lap("su, gövdeler", &mut t);
+    // the terrain last: nothing can fail after the base world gives up its chunks
+    let in_file: crate::fasthash::FastSet<IVec3> = from_file.iter().map(|(c, _)| *c).collect();
+    let mut fresh: Vec<IVec3> = vec![];
+    let generated;
+    let mut world = match base.filter(|(_, bp)| same_scene(bp, &p)) {
+        Some((b, _)) => {
+            // the base's chunks move over; the ones written since generation
+            // are regenerated or come from the file
+            let mut w = World::new();
+            w.chunks = std::mem::take(&mut b.chunks);
+            w.mark_all_dirty();
+            // written since generation (revision > 0) and not in the file;
+            // one pass over the map, and a full scan only if chunks are missing
+            let inside = |c: &IVec3| c.cmpge(IVec3::ZERO).all() && c.cmplt(p.chunks).all();
+            let mut need: Vec<IVec3> = w.chunks.iter().filter(|(c, ch)| ch.revision != 0 && inside(c) && !in_file.contains(*c)).map(|(c, _)| *c).collect();
+            w.chunks.retain(|c, _| inside(c));
+            let total = p.chunks.x as usize * p.chunks.y as usize * p.chunks.z as usize;
+            if w.chunks.len() < total {
+                for z in 0..p.chunks.z {
+                    for y in 0..p.chunks.y {
+                        for x in 0..p.chunks.x {
+                            let c = IVec3::new(x, y, z);
+                            if !w.chunks.contains_key(&c) && !in_file.contains(&c) {
+                                need.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+            need.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+            match crate::gen::generate_chunks(&p, &need) {
+                Some(chunks) => {
+                    generated = chunks.len();
+                    for (c, ch) in chunks {
+                        w.insert_chunk(c, ch);
+                    }
+                    fresh.extend(need);
+                    w
+                }
+                None => {
+                    let w = crate::gen::generate_world(&p);
+                    generated = w.chunks.len();
+                    fresh = w.chunks.keys().copied().collect();
+                    w
+                }
+            }
+        }
+        None => {
+            let w = crate::gen::generate_world(&p);
+            generated = w.chunks.len();
+            fresh = w.chunks.keys().copied().collect();
+            w
+        }
+    };
+    for (c, ch) in from_file {
+        world.insert_chunk(c, ch);
+        fresh.push(c);
+    }
+    fresh.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+    fresh.dedup();
+    lap("arazi", &mut t);
+    world.revision = revision;
+    world.applied_ops = ops.into_iter().collect();
+    world.mark_all_dirty();
     bodies.sort_by_key(|b| b.id);
     let mut sim = Sim::with_water(world, water);
     sim.tick = tick;
@@ -687,7 +699,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&World, &GenParams)>) ->
     for (removal, placed, units) in jobs {
         sim.restore_support_job(removal, placed, units);
     }
-    lap("su, gövdeler, kuyruk", &mut t);
+    lap("kuyruk", &mut t);
     let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages };
     Ok((sim, info))
 }
@@ -790,9 +802,15 @@ mod tests {
         let saved = sim_at(&p, 120);
         let bytes = write_checkpoint(&saved, &p);
         // the session went on (more edits, water) before F9
-        let live = sim_at(&p, 420);
+        let mut live = sim_at(&p, 420);
         let (a, ia) = read_checkpoint(&bytes).unwrap();
-        let (b, ib) = read_checkpoint_with(&bytes, Some((&live.world, &p))).unwrap();
+        // a damaged file leaves the running world alone
+        let chunks = live.world.chunks.len();
+        let mut bad = bytes.clone();
+        bad.truncate(bytes.len() - 9);
+        assert!(read_checkpoint_with(&bad, Some((&mut live.world, &p))).is_err());
+        assert_eq!(live.world.chunks.len(), chunks);
+        let (b, ib) = read_checkpoint_with(&bytes, Some((&mut live.world, &p))).unwrap();
         assert_eq!(a.digest(), b.digest());
         assert_eq!(a.world.content_hash(), b.world.content_hash());
         for c in a.world.chunk_coords() {
@@ -805,7 +823,7 @@ mod tests {
         println!("load: from scratch {:?}, over the running world {:?} ({} chunks generated, {} fresh)", ia.stages, ib.stages, ib.generated, ib.fresh.len());
         // a base of another scene is ignored
         let other = GenParams { seed: p.seed + 1, ..p.clone() };
-        let (c, ic) = read_checkpoint_with(&bytes, Some((&live.world, &other))).unwrap();
+        let (c, ic) = read_checkpoint_with(&bytes, Some((&mut live.world, &other))).unwrap();
         assert_eq!(c.digest(), a.digest());
         assert_eq!(ic.generated, ia.generated);
     }

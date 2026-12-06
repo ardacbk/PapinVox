@@ -214,6 +214,129 @@ impl CellBits {
     }
 }
 
+/// Removed cells as runs along +x (start, length), in the order they are
+/// listed: an edit lists whole rows, so a big dig is a few runs per row.
+pub fn removal_runs(cells: impl IntoIterator<Item = IVec3>) -> Vec<(IVec3, u32)> {
+    let mut runs: Vec<(IVec3, u32)> = vec![];
+    for c in cells {
+        match runs.last_mut() {
+            Some((s, n)) if c == *s + IVec3::new(*n as i32, 0, 0) => *n += 1,
+            _ => runs.push((c, 1)),
+        }
+    }
+    runs
+}
+
+/// The cells next to a removal (given as [`removal_runs`]) that were not
+/// removed themselves, in the order the removal lists them (each removed
+/// cell's neighbors in [`NEIGH`] order), each once: the later copies of a
+/// seed are always skipped by the search, so dropping them changes nothing.
+///
+/// For a dense removal the work is done on bit rows over the padded bounding
+/// box, 64 cells at a time: the seed set is the removal grown by one cell
+/// minus the removal, and only removed cells next to a seed (the shell) are
+/// visited one by one.
+pub fn removal_seeds(runs: &[(IVec3, u32)]) -> Vec<IVec3> {
+    if runs.is_empty() {
+        return vec![];
+    }
+    let (lo, hi) = runs.iter().fold((IVec3::MAX, IVec3::MIN), |(a, b), &(c, n)| (a.min(c), b.max(c + IVec3::new(n as i32 - 1, 0, 0))));
+    let (lo, hi) = (lo - IVec3::ONE, hi + IVec3::ONE);
+    let size = hi - lo + IVec3::ONE;
+    let w = (size.x as usize).div_ceil(64);
+    let rows = size.y as usize * size.z as usize;
+    if (w * rows) as u64 > 1 << 21 {
+        // sparse over a huge box: one hash lookup per neighbor
+        let cells = || runs.iter().flat_map(|&(c, n)| (0..n as i32).map(move |k| c + IVec3::new(k, 0, 0)));
+        let gone: HashSet<IVec3> = cells().collect();
+        let mut out = vec![];
+        let mut emitted: HashSet<IVec3> = HashSet::default();
+        for r in cells() {
+            for d in NEIGH {
+                let s = r + d;
+                if !gone.contains(&s) && emitted.insert(s) {
+                    out.push(s);
+                }
+            }
+        }
+        return out;
+    }
+    let (sy, sz) = (size.y as usize, size.z as usize);
+    let at = |c: IVec3| {
+        let d = c - lo;
+        ((d.z as usize * sy + d.y as usize) * w + (d.x as usize >> 6), d.x as u32 & 63)
+    };
+    let mut gone = vec![0u64; w * rows];
+    for &(c, n) in runs {
+        let (i, b) = at(c);
+        for (i, m) in row_words(i, b, n as usize) {
+            gone[i] |= m;
+        }
+    }
+    // rows shifted by one cell along x, carrying across words
+    let shl = |v: &[u64], i: usize| v[i] << 1 | if !i.is_multiple_of(w) { v[i - 1] >> 63 } else { 0 };
+    let shr = |v: &[u64], i: usize| v[i] >> 1 | if i % w + 1 < w { v[i + 1] << 63 } else { 0 };
+    let grow = |v: &[u64], i: usize| {
+        let row = i / w;
+        let (y, z) = (row % sy, row / sy);
+        let mut g = shl(v, i) | shr(v, i);
+        if y > 0 {
+            g |= v[i - w];
+        }
+        if y + 1 < sy {
+            g |= v[i + w];
+        }
+        if z > 0 {
+            g |= v[i - w * sy];
+        }
+        if z + 1 < sz {
+            g |= v[i + w * sy];
+        }
+        g
+    };
+    let mut seed: Vec<u64> = (0..gone.len()).map(|i| grow(&gone, i) & !gone[i]).collect();
+    let shell: Vec<u64> = (0..gone.len()).map(|i| grow(&seed, i) & gone[i]).collect();
+    let mut out = vec![];
+    for &(c, n) in runs {
+        let (i0, b0) = at(c);
+        for (i, m) in row_words(i0, b0, n as usize) {
+            // the shell cells of this run, in +x order
+            let mut bits = shell[i] & m;
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                let r = IVec3::new(lo.x + (i % w) as i32 * 64 + bit as i32, c.y, c.z);
+                for d in NEIGH {
+                    let s = r + d;
+                    let (j, sb) = at(s);
+                    if seed[j] >> sb & 1 != 0 {
+                        seed[j] &= !(1 << sb);
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The words and masks covering `len` bits of a row from word `i`, bit `b`.
+fn row_words(mut i: usize, b: u32, len: usize) -> impl Iterator<Item = (usize, u64)> {
+    let (mut b, mut left) = (b as usize, len);
+    std::iter::from_fn(move || {
+        if left == 0 {
+            return None;
+        }
+        let n = left.min(64 - b);
+        let mask = if n == 64 { !0 } else { ((1u64 << n) - 1) << b };
+        let out = (i, mask);
+        left -= n;
+        i += 1;
+        b = 0;
+        Some(out)
+    })
+}
+
 /// After cells were removed, find components that lost their support.
 /// `removed` are the cells that became non-solid.
 pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, budget: usize, budget_hits: &mut u64) -> Vec<Vec<IVec3>> {
@@ -276,12 +399,6 @@ struct Walk {
     cells: Vec<(IVec3, MaterialId)>,
 }
 
-/// (y, z, x) order as one integer key.
-fn yzx_key(p: IVec3) -> u64 {
-    const O: i64 = 1 << 20;
-    (((p.y as i64 + O) as u64) << 42) | (((p.z as i64 + O) as u64) << 21) | ((p.x as i64 + O) as u64)
-}
-
 /// A support search that stops after any number of work units and resumes
 /// on a later tick (P05): one pop of the walk, or one seed, is one unit. It
 /// walks the cells next to removed cells first, then (with support on
@@ -310,20 +427,10 @@ pub struct SupportJob {
 }
 
 impl SupportJob {
-    /// A job for the cells that became non-solid (`removed`) and, if given,
+    /// A job for the cells that became non-solid (`removed`, as runs) and, if given,
     /// the cells that became solid.
-    pub fn new(removed: &[IVec3], placed: Vec<IVec3>, budget: usize) -> Self {
-        let gone = CellBits::new(removed);
-        let mut seeds = vec![];
-        for &r in removed {
-            for d in NEIGH {
-                let s = r + d;
-                if !gone.contains(&s) {
-                    seeds.push(s);
-                }
-            }
-        }
-        Self::from_seeds(seeds, placed, budget)
+    pub fn new(removed: &[(IVec3, u32)], placed: Vec<IVec3>, budget: usize) -> Self {
+        Self::from_seeds(removal_seeds(removed), placed, budget)
     }
 
     /// A job from seed lists as saved in a checkpoint.
@@ -371,7 +478,7 @@ impl SupportJob {
         self.hi = self.hi.max(p);
     }
 
-    /// The parts found, each cell with its material (sorted by y, z, x):
+    /// The parts found, each cell with its material (in walk order):
     /// removal parts, then placement parts that do not overlap them.
     pub fn take_parts(&mut self) -> Vec<Vec<(IVec3, MaterialId)>> {
         let mut parts = std::mem::take(&mut self.found[0]);
@@ -436,8 +543,12 @@ impl SupportJob {
     fn walk_pop(&mut self, world: &World, anchor_y: i32) {
         let Walk { mut stack, mut seen, mut cells } = self.walk.take().unwrap();
         let Some(p) = stack.pop() else {
-            cells.sort_unstable_by_key(|c| yzx_key(c.0));
-            self.claimed.extend(seen);
+            // the cells stay in walk order: the publisher orders them through the body grid
+            if self.claimed.is_empty() {
+                self.claimed = seen;
+            } else {
+                self.claimed.extend(seen);
+            }
             self.found[self.phase].push(cells);
             return;
         };
@@ -525,6 +636,39 @@ mod tests {
         match component(&w, IVec3::new(23, 11, 23), 0, 10_000) {
             Support::Detached(c) => assert_eq!(c.len(), 27),
             other => panic!("expected detached, got {other:?}"),
+        }
+    }
+
+    /// The bit-row seed extraction gives the plain neighbor walk's seeds,
+    /// first copies only, in the same order (dense, sparse, x rows wider
+    /// than a word, and a huge sparse box).
+    #[test]
+    fn removal_seeds_match_neighbor_walk() {
+        let mut rng = crate::rng::Rng::new(7);
+        let mut cases: Vec<Vec<IVec3>> = vec![];
+        for (n, span) in [(400, IVec3::new(9, 7, 8)), (3000, IVec3::new(150, 6, 5)), (60, IVec3::new(40, 40, 40))] {
+            let mut cells: Vec<IVec3> =
+                (0..n).map(|_| IVec3::new(rng.range_i32(-3, span.x - 3), rng.range_i32(5, span.y + 5), rng.range_i32(-70, span.z - 70))).collect();
+            let mut seen = HashSet::default();
+            cells.retain(|c| seen.insert(*c));
+            cases.push(cells);
+        }
+        cases.push((0..20).map(|i| IVec3::new(i * 3, i * 2, 0)).collect());
+        cases.push(vec![IVec3::new(0, 0, 0), IVec3::new(5000, 3000, 4000)]);
+        cases.push(vec![IVec3::new(63, 1, 1), IVec3::new(64, 1, 1), IVec3::new(127, 1, 1), IVec3::new(128, 2, 1)]);
+        for cells in &cases {
+            let gone: HashSet<IVec3> = cells.iter().copied().collect();
+            let mut want = vec![];
+            let mut emitted = HashSet::default();
+            for &r in cells {
+                for d in NEIGH {
+                    let s = r + d;
+                    if !gone.contains(&s) && emitted.insert(s) {
+                        want.push(s);
+                    }
+                }
+            }
+            assert_eq!(removal_seeds(&removal_runs(cells.iter().copied())), want);
         }
     }
 }

@@ -425,32 +425,6 @@ impl WriteTrack {
             }
         }
     }
-
-    fn note(&mut self, p: IVec3) {
-        let (c, l) = split_cell(p);
-        let b = brick_of(p);
-        let bk = (b.x, b.y, b.z);
-        if self.bricks.last() != Some(&bk) {
-            self.bricks.push(bk);
-        }
-        let ck = (c.x, c.y, c.z);
-        if self.chunks.last() != Some(&ck) {
-            self.chunks.push(ck);
-        }
-        // A change on a chunk face invalidates the neighbour's derived data too.
-        for axis in 0..3 {
-            if l[axis] == 0 {
-                let mut n = c;
-                n[axis] -= 1;
-                self.neighbors.push((n.x, n.y, n.z));
-            }
-            if l[axis] == CHUNK - 1 {
-                let mut n = c;
-                n[axis] += 1;
-                self.neighbors.push((n.x, n.y, n.z));
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -688,14 +662,32 @@ impl World {
                 i = j;
                 continue;
             };
-            for &(p, material) in &cells[i..j] {
-                let l = split_cell(p).1;
-                let old = ch.set(l, material);
-                if old == material {
+            // runs along +x inside one brick share the brick lookup
+            let mut k = i;
+            while k < j {
+                let l0 = split_cell(cells[k].0).1;
+                let slot = brick_slot(l0);
+                let mut e = k + 1;
+                while e < j && cells[e].0 == cells[e - 1].0 + IVec3::X && (cells[e].0.x & (BRICK - 1)) != 0 {
+                    e += 1;
+                }
+                let base = cell_index_in_brick(l0);
+                let run = &cells[k..e];
+                k = e;
+                if run.iter().enumerate().all(|(n, &(_, m))| ch.brick(slot).get(base + n) == m) {
                     continue;
                 }
-                cs.cells.push((p, old, material));
-                track.note(p);
+                let brick = ch.brick_mut(slot);
+                let n0 = cs.cells.len();
+                for (n, &(p, material)) in run.iter().enumerate() {
+                    let old = brick.set(base + n, material);
+                    if old != material {
+                        cs.cells.push((p, old, material));
+                    }
+                }
+                if cs.cells.len() > n0 {
+                    track.note_run(&cs.cells[n0..]);
+                }
             }
             i = j;
         }
@@ -945,6 +937,77 @@ mod tests {
                 assert_eq!(x.revision, y.revision);
             }
             assert_eq!(a.drain_dirty_bricks(), b.drain_dirty_bricks());
+        }
+    }
+
+    /// `write_cells` (runs inside a brick share one lookup) gives the same
+    /// record and world as setting the cells one at a time: rows, scattered
+    /// cells, repeats, no-op writes, chunk faces and an unloaded chunk.
+    #[test]
+    fn batched_writes_match_single_cells() {
+        use crate::material::ids::*;
+        let mut rng = crate::rng::Rng::new(3);
+        let mut list: Vec<(IVec3, MaterialId)> = vec![];
+        for y in 0..12 {
+            for z in -6..6 {
+                for x in -20..44 {
+                    list.push((IVec3::new(x, y, z), if (x + z) % 7 == 0 { DIRT } else { STONE }));
+                }
+            }
+        }
+        for _ in 0..3000 {
+            let p = IVec3::new(rng.range_i32(-40, 70), rng.range_i32(-2, 40), rng.range_i32(-40, 40));
+            list.push((p, [AIR, STONE, LOG, AIR][rng.range_i32(0, 4) as usize]));
+        }
+        // a run that crosses bricks and chunks, then the same cells again
+        let row: Vec<(IVec3, MaterialId)> = (-17..50).map(|x| (IVec3::new(x, 31, 31), PLANKS)).collect();
+        list.extend(&row);
+        list.extend(&row);
+        let mut w = loaded_world(IVec3::new(-2, 0, -2), IVec3::new(1, 1, 1));
+        let mut r = loaded_world(IVec3::new(-2, 0, -2), IVec3::new(1, 1, 1));
+        let cs = w.write_cells(&list);
+        let mut want = vec![];
+        for &(p, m) in &list {
+            let (c, l) = split_cell(p);
+            let Some(ch): Option<&mut Chunk> = r.chunks.get_mut(&c) else { continue };
+            let old = ch.set(l, m);
+            if old != m {
+                want.push((p, old, m));
+            }
+        }
+        assert_eq!(cs.cells, want);
+        let key = |v: IVec3| (v.x, v.y, v.z);
+        let mut bricks: Vec<_> = want.iter().map(|c| key(brick_of(c.0))).collect();
+        let mut chunks: Vec<_> = want.iter().map(|c| key(split_cell(c.0).0)).collect();
+        bricks.sort_unstable();
+        bricks.dedup();
+        chunks.sort_unstable();
+        chunks.dedup();
+        let mut faces = vec![];
+        for &(p, _, _) in &want {
+            let (c, l) = split_cell(p);
+            for axis in 0..3 {
+                for (edge, d) in [(0, -1), (CHUNK - 1, 1)] {
+                    if l[axis] == edge {
+                        let mut n = c;
+                        n[axis] += d;
+                        faces.push(key(n));
+                    }
+                }
+            }
+        }
+        faces.sort_unstable();
+        faces.dedup();
+        faces.retain(|f| chunks.binary_search(f).is_err());
+        let as_vec = |v: Vec<(i32, i32, i32)>| v.into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect::<Vec<_>>();
+        assert_eq!(cs.bricks, as_vec(bricks));
+        assert_eq!(cs.chunks, as_vec(chunks));
+        assert_eq!(cs.boundary_neighbors, as_vec(faces));
+        for c in w.chunk_coords().copied().collect::<Vec<_>>() {
+            for i in 0..CHUNK * CHUNK * CHUNK {
+                let l = IVec3::new(i % CHUNK, (i / CHUNK) % CHUNK, i / (CHUNK * CHUNK));
+                assert_eq!(w.chunk(c).unwrap().get(l), r.chunk(c).unwrap().get(l));
+            }
         }
     }
 
