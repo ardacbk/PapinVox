@@ -113,7 +113,7 @@ impl Builder {
     fn push(&mut self, shape: Shape, mat: MaterialId, rule: Rule, extra: Extra) {
         let (lo, hi) = match shape {
             Shape::Limb { a, b, ra, rb } => {
-                let r = ra.max(rb).max(0.62) + 1.0;
+                let r = ra.max(rb).max(MIN_LIMB_R) + 1.0;
                 ((a.min(b) - Vec3::splat(r)).floor().as_ivec3(), (a.max(b) + Vec3::splat(r)).ceil().as_ivec3())
             }
             Shape::Blob { c, r, .. } => ((c - r - Vec3::ONE).floor().as_ivec3(), (c + r + Vec3::ONE).ceil().as_ivec3()),
@@ -379,7 +379,8 @@ fn flower(b: &mut Builder, rng: &mut Rng, foot: Vec3, kind: u32) {
     b.push(Shape::Limb { a: foot, b: top, ra: 0.006 * m, rb: 0.006 * m }, STEM, Rule::Fill, Extra::None);
     let pr = range(rng, 0.035, 0.055) * m;
     let head = |b: &mut Builder, mat: MaterialId, centre: Option<MaterialId>| {
-        b.push(Shape::Blob { c: top, r: Vec3::new(pr, 0.012 * m, pr), rough: 0.25, dome: false }, mat, Rule::Fill, Extra::None);
+        // at least a cell thick, so the head always meets the stem
+        b.push(Shape::Blob { c: top, r: Vec3::new(pr, (0.012 * m).max(0.75), pr), rough: 0.25, dome: false }, mat, Rule::Fill, Extra::None);
         if let Some(cm) = centre {
             b.push(Shape::Cell((top + Vec3::Y * 0.5).floor().as_ivec3()), cm, Rule::Solid, Extra::None);
         }
@@ -415,7 +416,7 @@ fn reed(b: &mut Builder, rng: &mut Rng, foot: Vec3) {
         b.limb(a, a + d * 0.13 * m, 0.024 * m, 0.022 * m, CATTAIL);
     }
     // a blade leaning out
-    let blade = foot + Vec3::Y * h * 0.2;
+    let blade = foot + (top - foot) * 0.2; // on the stalk's axis
     b.limb(blade, blade + dir(rng.f32() * TAU, range(rng, 0.9, 1.2)) * h * 0.6, 0.008 * m, 0.004 * m, REED);
 }
 
@@ -656,6 +657,12 @@ impl Flora {
 
 const AIR_ID: MaterialId = crate::world::AIR;
 
+/// Thinnest limb, in cells: every cell the axis passes through has its
+/// centre within √3/2 of it, so a thin twig or stem at any slant stays in
+/// one face-joined piece (at 0.62 a slanted one fell apart into cells
+/// touching only at their edges, which hold nothing together).
+const MIN_LIMB_R: f32 = 0.87;
+
 impl Prim {
     /// The material this shape puts in cell `q`, if it covers it.
     #[inline]
@@ -667,7 +674,7 @@ impl Prim {
                 let ab = b - a;
                 let t = ((pc - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
                 let near = a + ab * t;
-                let rad = (ra + (rb - ra) * t).max(0.62);
+                let rad = (ra + (rb - ra) * t).max(MIN_LIMB_R);
                 if (pc - near).length_squared() > rad * rad {
                     return None;
                 }
@@ -688,10 +695,14 @@ impl Prim {
                     return None;
                 }
                 if n2 > 1.0 - rough {
-                    // ragged edge: lumps about a fifth of the radius, and single leaves
-                    let lump = noise3(self.seed, (pc - c) / (r.max_element() * 0.22 + 1.0));
-                    let fleck = unit(hash2(self.seed, q.x ^ (q.y << 11), q.z));
-                    if n2 > 1.0 - rough * (0.75 * lump + 0.25 * fleck) {
+                    // ragged edge: lumps about a fifth of the radius and finer
+                    // tufts. Both depend only on the direction from the centre,
+                    // so every cell is joined to the centre along its ray: no
+                    // stray leaves floating off the clump.
+                    let dir = d / n2.sqrt().max(1e-6);
+                    let lump = noise3(self.seed, dir * 4.5 + Vec3::splat(8.0));
+                    let tuft = noise3(self.seed ^ 0x7F, dir * (0.45 * r.max_element()).max(4.5) + Vec3::splat(8.0));
+                    if n2 > 1.0 - rough * (0.75 * lump + 0.25 * tuft) {
                         return None;
                     }
                 }
@@ -726,5 +737,57 @@ mod tests {
                 assert_eq!(chunk.get(l), world.material(c * CHUNK + l), "{c} {l}");
             }
         }
+    }
+
+    /// Plants come in one piece: every leaf, flower and reed joins (through
+    /// foliage) something that carries, and every piece of wood joins
+    /// something else that carries through wood. Nothing is left floating
+    /// when a tree is cut.
+    #[test]
+    fn plants_hang_together() {
+        use crate::material::{blocks_ray, is_foliage};
+        let p = GenParams::default();
+        let world = generate_world(&p);
+        let wood = |m: MaterialId| matches!(m, LOG | BARK_BIRCH | BARK_PINE);
+        let size = p.size();
+        let mut seen = std::collections::HashSet::new();
+        let (mut loose, mut floating) = (vec![], vec![]);
+        for y in 0..size.y {
+            for z in 0..size.z {
+                for x in 0..size.x {
+                    let c = IVec3::new(x, y, z);
+                    let m = world.material(c);
+                    let leafy = is_foliage(m);
+                    if !(leafy || wood(m)) || seen.contains(&c) {
+                        continue;
+                    }
+                    seen.insert(c);
+                    let (mut stack, mut held) = (vec![c], false);
+                    while let Some(q) = stack.pop() {
+                        for d in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                            let r = q + d;
+                            let n = world.material(r);
+                            let same = if leafy { is_foliage(n) } else { wood(n) };
+                            if same {
+                                if seen.insert(r) {
+                                    stack.push(r);
+                                }
+                            } else if (blocks_ray(n) && !is_foliage(n)) || world.get(r) == crate::world::Voxel::Unloaded {
+                                held = true; // the edge of the world holds, as in the game
+                            }
+                        }
+                    }
+                    if !held {
+                        if leafy {
+                            loose.push(c)
+                        } else {
+                            floating.push(c)
+                        }
+                    }
+                }
+            }
+        }
+        assert!(loose.is_empty(), "foliage hanging on nothing: {} pieces, first at {:?}", loose.len(), loose.first());
+        assert!(floating.is_empty(), "wood held by nothing: {} pieces, first at {:?}", floating.len(), floating.first());
     }
 }

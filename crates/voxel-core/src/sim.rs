@@ -73,6 +73,10 @@ pub struct Counters {
     pub body_cells_dug: u64,
     /// Bodies split into several parts by digging.
     pub body_splits: u64,
+    /// Tiny parts that crumbled away (from the terrain or split off bodies)
+    /// and their cells.
+    pub crumbled_parts: u64,
+    pub crumbled_cells: u64,
     /// Cells of bodies that fell below the kill plane.
     pub cells_lost: u64,
     /// Solid placements refused because the water there had nowhere to go (P08-T03).
@@ -139,7 +143,35 @@ pub struct Sim {
     support_left: u64,
     /// Cells changed by each accepted edit (for undo).
     history: std::collections::HashMap<u64, UndoRuns>,
+    /// The latest tiny parts that crumbled away (for the effects).
+    pub crumbs: Vec<Crumb>,
+    crumb_serial: u64,
 }
+
+/// A tiny part that crumbled away instead of becoming a body.
+#[derive(Clone, Copy, Debug)]
+pub struct Crumb {
+    /// Counts up from 1 over the run: effects remember the last one they saw.
+    pub serial: u64,
+    /// Centre in global cells.
+    pub at: Vec3,
+    /// Velocity in cells per second (a split from a moving body keeps it).
+    pub vel: Vec3,
+    /// Its most common material.
+    pub material: MaterialId,
+    pub cells: u32,
+}
+
+/// Parts smaller than about 6 cm across (13 cells at 2.5 cm) crumble when
+/// they break off instead of becoming rigid bodies: chips that small only
+/// cost physics and stir the water.
+pub fn tiny_part_cells() -> usize {
+    let e = 0.6 * crate::res() as f32;
+    (e * e * e) as usize
+}
+
+/// Crumbs kept for the effects (a few ticks' worth).
+const MAX_CRUMBS: usize = 64;
 
 /// The cells an edit changed, for undo: runs of consecutive cells along x
 /// with the same old and new material (a brush is mostly such runs), 20
@@ -188,6 +220,8 @@ impl Sim {
             support_jobs: vec![],
             support_left: 0,
             history: Default::default(),
+            crumbs: vec![],
+            crumb_serial: 0,
         }
     }
 
@@ -433,6 +467,12 @@ impl Sim {
             }
             let mut clear = vec![];
             for part in parts {
+                if part.len() <= tiny_part_cells() {
+                    let at = part.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / part.len() as f32 + Vec3::splat(0.5);
+                    self.crumble(at, Vec3::ZERO, part.iter().map(|c| c.1));
+                    clear.extend(part.iter().map(|&(c, _)| (c, 1, crate::world::AIR)));
+                    continue;
+                }
                 self.counters.detached_clusters += 1;
                 self.counters.detached_cells += part.len() as u64;
                 // the walk recorded each cell's material (a change to it restarts the search)
@@ -480,10 +520,39 @@ impl Sim {
             if parts.len() > 1 {
                 self.counters.body_splits += 1;
             }
-            out.extend(parts);
+            for p in parts {
+                if p.solid > tiny_part_cells() {
+                    out.push(p);
+                    continue;
+                }
+                let cells: Vec<(IVec3, MaterialId)> = p.solid_cells().collect();
+                let at = cells.iter().fold(Vec3::ZERO, |a, c| a + p.to_world(c.0.as_vec3() + Vec3::splat(0.5))) / cells.len().max(1) as f32;
+                let vel = p.linvel / crate::body::cell_m();
+                self.crumble(at, vel, cells.iter().map(|c| c.1));
+            }
         }
         out.sort_by_key(|b| b.id);
         self.bodies = out;
+    }
+
+    /// Note a tiny part that crumbled away at `at` (global cells).
+    fn crumble(&mut self, at: Vec3, vel: Vec3, materials: impl Iterator<Item = MaterialId>) {
+        let mut counts: Vec<(MaterialId, u32)> = vec![];
+        for m in materials {
+            match counts.iter_mut().find(|c| c.0 == m) {
+                Some(c) => c.1 += 1,
+                None => counts.push((m, 1)),
+            }
+        }
+        let cells: u32 = counts.iter().map(|c| c.1).sum();
+        let material = counts.iter().max_by_key(|c| c.1).map_or(crate::world::AIR, |c| c.0);
+        self.counters.crumbled_parts += 1;
+        self.counters.crumbled_cells += cells as u64;
+        self.crumb_serial += 1;
+        if self.crumbs.len() == MAX_CRUMBS {
+            self.crumbs.remove(0);
+        }
+        self.crumbs.push(Crumb { serial: self.crumb_serial, at, vel, material, cells });
     }
 
     /// Move the walking player one frame: the grid and the moving bodies

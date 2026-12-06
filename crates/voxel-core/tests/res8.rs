@@ -106,3 +106,28 @@ fn big_deck_falls_at_1_25cm() {
     assert_eq!(sim.bodies.len(), 1);
     assert_eq!(sim.world.material(IVec3::new(50, 104, 50)), AIR);
 }
+
+/// Parts under about 6 cm across (110 cells at 1.25 cm) crumble away when
+/// they break off; a bigger one still becomes a body.
+#[test]
+fn tiny_parts_crumble_at_1_25cm() {
+    let room = (IVec3::new(16, 16, 16), IVec3::new(80, 80, 80));
+    let mut sim = Sim::new(rock(IVec3::new(3, 3, 3), room));
+    // a 4 × 4 × 4 chip and an 8 × 8 × 8 block hanging from the ceiling by a layer each
+    sim.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(24, 75, 24), max: IVec3::new(28, 80, 28) }, material: STONE });
+    sim.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: IVec3::new(50, 71, 50), max: IVec3::new(58, 80, 58) }, material: STONE });
+    sim.step();
+    sim.submit(Command::Edit { op_id: 3, shape: EditShape::Box { min: IVec3::new(24, 79, 24), max: IVec3::new(28, 80, 28) }, material: AIR });
+    sim.submit(Command::Edit { op_id: 4, shape: EditShape::Box { min: IVec3::new(50, 79, 50), max: IVec3::new(58, 80, 58) }, material: AIR });
+    for _ in 0..10 {
+        sim.step();
+    }
+    let c = &sim.counters;
+    assert_eq!((c.crumbled_parts, c.crumbled_cells), (1, 64));
+    assert_eq!((c.detached_clusters, c.detached_cells), (1, 512));
+    assert_eq!(sim.bodies.len(), 1);
+    assert_eq!(sim.world.material(IVec3::new(25, 76, 25)), AIR, "the chip is gone");
+    let crumb = sim.crumbs.last().expect("a crumb for the effects");
+    assert_eq!((crumb.material, crumb.cells), (STONE, 64));
+    assert!((crumb.at - voxel_core::glam::Vec3::new(26.0, 77.0, 26.0)).length() < 0.01, "{}", crumb.at);
+}

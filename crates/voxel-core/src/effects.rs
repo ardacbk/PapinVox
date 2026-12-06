@@ -91,6 +91,8 @@ pub struct Effects {
     landing: Vec<(u64, f32, f32, u16)>,
     /// Particles requested this frame.
     budget_used: u32,
+    /// Crumbs up to this serial have had their chips thrown.
+    crumb_seen: u64,
 }
 
 impl Default for Effects {
@@ -126,6 +128,7 @@ impl Effects {
             seen_tick: 0,
             landing: Vec::new(),
             budget_used: 0,
+            crumb_seen: 0,
         }
     }
 
@@ -181,6 +184,7 @@ impl Effects {
         }
         self.emit_bodies(sim);
         self.emit_flights(sim);
+        self.emit_crumbs(sim);
         let room = MAX_IMPACTS.saturating_sub(self.impacts.len());
         self.impacts.extend(self.small.drain(..).take(room));
         self.stats.emitters_last = self.emitters.len();
@@ -374,6 +378,34 @@ impl Effects {
             } else {
                 i += 1;
             }
+        }
+    }
+
+    /// Tiny parts that crumbled away: a chip per cell or two, falling from
+    /// where the part was, at its speed.
+    fn emit_crumbs(&mut self, sim: &Sim) {
+        if sim.crumbs.last().is_some_and(|c| c.serial < self.crumb_seen) {
+            self.crumb_seen = 0; // a new simulation
+        }
+        let cm = cell_m();
+        for i in 0..sim.crumbs.len() {
+            let c = sim.crumbs[i];
+            if c.serial <= self.crumb_seen {
+                continue;
+            }
+            let n = c.cells.div_ceil(2).clamp(1, 8);
+            self.emit(Emitter {
+                spread: Vec3::splat((c.cells as f32).cbrt() * 0.5),
+                vel: c.vel,
+                jitter: 0.5 / cm,
+                size: small_size(),
+                material: c.material,
+                life: (2.0, 3.5),
+                ..Emitter::new(Kind::Debris, c.at, n)
+            });
+        }
+        if let Some(c) = sim.crumbs.last() {
+            self.crumb_seen = c.serial;
         }
     }
 
