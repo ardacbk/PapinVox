@@ -124,3 +124,98 @@ fn a_world_below_the_origin_is_refused() {
     assert!(Engine::new(w).is_err());
     assert!(Engine::new(World::new()).is_err());
 }
+
+#[test]
+fn a_built_world_saves_and_loads_whole() {
+    let mut e = floor();
+    let op = e.edit(EditShape::Sphere { center: IVec3::new(30, 5, 30), radius: 3.0 }, ids::AIR);
+    assert!(op > 0);
+    e.spawn_body(&[(IVec3::new(50, 20, 50), ids::STONE), (IVec3::new(51, 20, 50), ids::STONE)]);
+    for _ in 0..20 {
+        e.step(&mut ());
+    }
+    let saved = e.sim.digest();
+    let path = std::env::temp_dir().join(format!("papinvox-app-test-{}.vxs", std::process::id()));
+    let bytes = e.save_to(&path).expect("save");
+    // change the world, then go back to the save
+    e.edit(EditShape::Sphere { center: IVec3::new(60, 5, 60), radius: 4.0 }, ids::AIR);
+    for _ in 0..20 {
+        e.step(&mut ());
+    }
+    assert_ne!(e.sim.digest(), saved);
+    e.load_from(&path).expect("load");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(e.sim.digest(), saved);
+    assert_eq!(e.sim.world.material(IVec3::new(30, 4, 30)), ids::AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(60, 4, 60)), ids::STONE);
+    // a built world has no generator: the file holds every chunk
+    assert!(bytes > 1000, "{bytes} B");
+    // a save of another world is refused and the running one is kept
+    let mut other = floor();
+    other.origin.chunks = IVec3::new(4, 2, 3);
+    assert!(other.load(&e.save()).is_err());
+}
+
+#[test]
+fn a_generated_world_saves_only_the_changes() {
+    voxel_core::set_res(1);
+    let p = GenParams { chunks: IVec3::new(3, 3, 3), trees: false, bridge: false, ..GenParams::at_res(1) };
+    let mut e = Engine::generate(p.clone());
+    let untouched = e.save().len();
+    let y = e.surface_y(40, 40).expect("ground");
+    e.edit(EditShape::Sphere { center: IVec3::new(40, y, 40), radius: 4.0 }, ids::AIR);
+    e.step(&mut ());
+    let bytes = e.save();
+    assert!(bytes.len() > untouched);
+    let saved = e.sim.digest();
+    // a fresh copy of the same world loads it
+    let mut f = Engine::generate(p);
+    f.load(&bytes).expect("load");
+    assert_eq!(f.sim.digest(), saved);
+    // a built world of another kind does not
+    assert!(floor().load(&bytes).is_err());
+}
+
+#[test]
+fn quick_save_keys_and_pause() {
+    let mut e = floor();
+    // before the first click the cursor is free: paused
+    assert!(e.paused());
+    e.controls.pause_menu = false;
+    assert!(!e.paused());
+    let help = e.builtin_help();
+    assert!(help.iter().any(|(k, _)| k == "F5 / F9"));
+    e.controls.quick_save = None;
+    assert!(!e.builtin_help().iter().any(|(k, _)| k == "F5 / F9"));
+    // F5 without a quick-save file does nothing
+    e.key(&mut (), KeyCode::F5, true);
+    assert!(e.status.is_empty());
+}
+
+#[test]
+fn walking_and_digging_make_sounds() {
+    let mut e = floor();
+    e.walk_at(40.0, 40.0);
+    for _ in 0..30 {
+        e.step(&mut ());
+    }
+    e.sounds.clear();
+    e.camera.yaw = 0.0;
+    e.key(&mut (), KeyCode::KeyW, true);
+    for _ in 0..60 {
+        e.step(&mut ());
+    }
+    let steps = e.sounds.iter().filter(|s| matches!(s.sound, Sound::Step { hardness } if hardness == 1.0)).count();
+    // from x = 4 m up to the wall (about 2.6 m) on stone, a step every 0.7 m
+    assert!((3..=4).contains(&steps), "{steps} steps: {:?}", e.sounds);
+    e.key(&mut (), KeyCode::KeyW, false);
+    e.sounds.clear();
+    e.edit(EditShape::Cell(IVec3::new(10, 4, 10)), AIR);
+    assert!(matches!(e.sounds.last().map(|s| s.sound), Some(Sound::Dig)));
+    // switched off, only what the game plays itself
+    e.controls.sounds = false;
+    e.sounds.clear();
+    e.edit(EditShape::Cell(IVec3::new(11, 4, 10)), AIR);
+    e.play(Sound::Tone { hz: 660.0, seconds: 0.1 }, None, 1.0);
+    assert_eq!(e.sounds.len(), 1);
+}

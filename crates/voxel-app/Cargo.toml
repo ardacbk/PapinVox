@@ -17,3 +17,4 @@ glam.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
+cpal = "0.18.2"

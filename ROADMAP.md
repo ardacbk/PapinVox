@@ -23,9 +23,8 @@ agree on the design.
 - **Entities.** Besides the player and voxel bodies there is no notion of
   game objects (NPCs, items, triggers). A small entity layer with
   deterministic update order would make game logic much easier.
-- **Saves in `voxel-app`.** The demo's F5 / F9 (checkpoint plus replay log)
-  is demo code; a save and load API in the app layer would give it to every
-  game.
+- **Save slots and game data.** `Engine::save` stores the simulation; a
+  game's own state (score, inventory) has no place in the file yet.
 - **Publishing.** `voxel-render` reads `assets/looks.txt` from outside its
   crate directory, which `cargo package` does not allow. Move the default
   recipes into the crate before publishing to crates.io, and decide on a
@@ -33,10 +32,12 @@ agree on the design.
 
 ## Features games will need
 
-- **Text and UI.** The only on-screen UI is the crosshair and the hotbar.
-  A way to draw text, panels and buttons (or an egui integration).
-- **Audio.** No sound yet. Impacts, digging, water and footsteps are natural
-  first sounds; the effect emitters already know where they happen.
+- **Richer UI.** `Engine::ui` draws text, rectangles and panels with a
+  built-in 8×8 pixel font (Latin-1 only). Buttons, mouse input on panels,
+  other fonts and scripts are missing (or an egui integration).
+- **More sound.** Sounds are synthesised from a fixed set of recipes. Sound
+  files, music, water that keeps flowing and bodies hitting the ground are
+  missing.
 - **Gamepad input**, and rebinding keys.
 - **Networking.** The simulation is deterministic and every change is a
   command, which is the basis for lockstep multiplayer; nothing is built yet.

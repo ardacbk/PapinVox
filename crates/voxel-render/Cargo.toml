@@ -16,6 +16,7 @@ glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
+font8x8 = "0.3"
 
 [dev-dependencies]
 naga = { version = "24", features = ["wgsl-in"] }

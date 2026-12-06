@@ -18,7 +18,7 @@
 //! fn main() -> Result<(), String> {
 //!     let config = Config { title: "Hello voxels".into(), ..Config::default() };
 //!     // a generated valley; any `World` works (see the examples)
-//!     run(config, || generate_world(&GenParams::at_res(voxel_core::res())), Hello)
+//!     run(config, || GenParams::at_res(voxel_core::res()), Hello)
 //! }
 //! ```
 //!
@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::Vec2;
+use voxel_core::gen::GenParams;
 use voxel_core::sim::FixedClock;
 use voxel_core::world::World;
 use winit::application::ApplicationHandler;
@@ -39,6 +40,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+pub mod audio;
 mod engine;
 mod gfx;
 
@@ -50,7 +52,8 @@ pub use {glam, voxel_core, voxel_render};
 
 /// The names most games need.
 pub mod prelude {
-    pub use crate::{run, run_engine, Config, Controls, Engine, Game, Input, KeyCode, MouseButton};
+    pub use crate::audio::Sound;
+    pub use crate::{run, run_engine, Config, Controls, Engine, Game, Input, KeyCode, MouseButton, Start};
     pub use glam::{IVec3, Quat, Vec3};
     pub use voxel_core;
     pub use voxel_core::gen::{generate_world, GenParams};
@@ -79,6 +82,12 @@ pub trait Game: 'static {
     fn key(&mut self, engine: &mut Engine, key: KeyCode, pressed: bool) {
         let _ = (engine, key, pressed);
     }
+    /// Extra lines for the controls list on the pause screen: (input,
+    /// action), after the built-in ones.
+    fn help(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// A mouse button went down or up while the cursor is captured.
     fn mouse(&mut self, engine: &mut Engine, button: MouseButton, pressed: bool) {
         let _ = (engine, button, pressed);
@@ -117,6 +126,9 @@ pub struct Config {
     /// Recipes added to the built-in ones (or to `looks`): give your own
     /// materials ([`voxel_core::material::register`]) their look here.
     pub extra_looks: String,
+    /// Open the default sound output for [`Engine::play`] and the built-in
+    /// sounds. Without a device the game runs silent.
+    pub audio: bool,
 }
 
 impl Default for Config {
@@ -132,15 +144,39 @@ impl Default for Config {
             looks: None,
             watch_looks: false,
             extra_looks: String::new(),
+            audio: true,
         }
     }
 }
 
-/// Build the world with `world` (after the resolution is set), then run
-/// `game` in a window until it is closed.
-pub fn run<G: Game>(config: Config, world: impl FnOnce() -> World, game: G) -> Result<(), String> {
+/// Where a game's world comes from: built by code, or generated from
+/// parameters (then saves store only what changed since generation).
+pub enum Start {
+    World(World),
+    Generate(GenParams),
+}
+
+impl From<World> for Start {
+    fn from(w: World) -> Self {
+        Start::World(w)
+    }
+}
+
+impl From<GenParams> for Start {
+    fn from(p: GenParams) -> Self {
+        Start::Generate(p)
+    }
+}
+
+/// Build the world with `world` (after the resolution is set): a [`World`]
+/// or the [`GenParams`] to generate one from. Then run `game` in a window
+/// until it is closed.
+pub fn run<G: Game, S: Into<Start>>(config: Config, world: impl FnOnce() -> S, game: G) -> Result<(), String> {
     voxel_core::set_res(config.res);
-    let mut engine = Engine::new(world())?;
+    let mut engine = match world().into() {
+        Start::World(w) => Engine::new(w)?,
+        Start::Generate(p) => Engine::generate(p),
+    };
     if config.on_foot {
         let s = engine.size();
         engine.walk_at(s.x as f32 * 0.5, s.z as f32 * 0.5);
@@ -154,6 +190,7 @@ pub fn run_engine<G: Game>(config: Config, mut engine: Engine, mut game: G) -> R
     game.start(&mut engine);
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let audio = if config.audio { audio::Audio::open() } else { None };
     let mut runner = Runner {
         config,
         engine,
@@ -166,6 +203,7 @@ pub fn run_engine<G: Game>(config: Config, mut engine: Engine, mut game: G) -> R
         error: None,
         title: String::new(),
         fps: Fps::default(),
+        audio,
     };
     event_loop.run_app(&mut runner).map_err(|e| format!("event loop: {e}"))?;
     if let Some(w) = &runner.win {
@@ -201,6 +239,7 @@ struct Runner<G: Game> {
     error: Option<String>,
     title: String,
     fps: Fps,
+    audio: Option<audio::Audio>,
 }
 
 impl<G: Game> Runner<G> {
@@ -236,10 +275,16 @@ impl<G: Game> Runner<G> {
         let dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
         let (n, alpha) = self.clock.advance(dt);
+        // paused: the ticks that came due are dropped, not caught up later
+        let n = if self.engine.paused() { 0 } else { n };
         for _ in 0..n {
             self.engine.step(&mut self.game);
         }
         self.engine.frame(&mut self.game, dt as f32);
+        let sounds = std::mem::take(&mut self.engine.sounds);
+        if let Some(a) = &self.audio {
+            a.play(sounds, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume);
+        }
         self.sync_cursor();
         self.update_title();
         let Some(w) = &mut self.win else { return };
@@ -297,10 +342,6 @@ impl<G: Game> Runner<G> {
         if self.config.show_fps {
             title += &format!(" | {:.0} FPS", self.fps.shown);
         }
-        if !self.engine.status.is_empty() {
-            title += " | ";
-            title += &self.engine.status;
-        }
         if title != self.title {
             if let Some(w) = &self.win {
                 w.window.set_title(&title);
@@ -335,7 +376,7 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                     w.config.width = s.width.max(1);
                     w.config.height = s.height.max(1);
                     w.surface.configure(&w.gfx.device, &w.config);
-                    w.gfx.resize((w.config.width, w.config.height));
+                    w.gfx.resize_for(&mut self.engine, (w.config.width, w.config.height));
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {

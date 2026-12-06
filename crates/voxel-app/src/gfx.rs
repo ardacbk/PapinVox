@@ -76,6 +76,7 @@ impl Gfx {
         renderer.resize(&device, size);
         // the renderer was built from the current grid
         engine.take_uploads();
+        engine.gpu_info.output_size = size;
         let looks = Looks {
             path: config.looks.clone(),
             extra: config.extra_looks.clone(),
@@ -180,6 +181,12 @@ impl Gfx {
         self.renderer.resize(&self.device, self.size);
     }
 
+    /// Resize the output and tell the engine (its [`crate::GpuInfo`]).
+    pub(crate) fn resize_for(&mut self, engine: &mut Engine, size: (u32, u32)) {
+        self.resize(size);
+        engine.gpu_info.output_size = self.size;
+    }
+
     /// Send the engine's changes to the GPU and draw one frame into `view`.
     /// `alpha`: how far the clock is between the last tick and the next.
     pub fn draw(&mut self, engine: &mut Engine, alpha: f32, dt: f32, frame: u32, view: &wgpu::TextureView) {
@@ -197,6 +204,7 @@ impl Gfx {
         r.set_grass_pushers(&pushers);
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
         r.render(&self.device, &self.queue, view, &engine.camera, aspect, &engine.settings, frame);
+        r.draw_ui(&self.device, &self.queue, view, &engine.ui);
         engine.gpu_info = crate::engine::GpuInfo {
             adapter: format!("{} ({:?})", self.adapter_info.name, self.adapter_info.backend),
             internal_size: r.internal_size,
@@ -204,6 +212,7 @@ impl Gfx {
             render_scale: r.render_scale,
             vsync: self.vsync,
             looks_enabled: self.looks.enabled,
+            output_size: self.size,
         };
     }
 }
@@ -257,10 +266,13 @@ impl Offscreen {
         let dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
         let (n, alpha) = self.clock.advance(dt);
+        let n = if engine.paused() { 0 } else { n };
         for _ in 0..n {
             engine.step(game);
         }
         engine.frame(game, dt as f32);
+        // no sound off screen
+        engine.sounds.clear();
         self.gfx.service(engine);
         let view = self.tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.gfx.draw(engine, alpha, dt as f32, self.frame, &view);

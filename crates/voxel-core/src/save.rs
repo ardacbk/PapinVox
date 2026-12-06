@@ -3,7 +3,9 @@
 //!
 //! The base terrain is not stored: it is regenerated from the generator
 //! parameters in the header. Only chunks changed since generation (chunk
-//! revision > 0) are written, in their packed brick form. Water volumes,
+//! revision > 0) are written, in their packed brick form. A world built by
+//! code ([`crate::gen::Scene::Stored`]) has no generator: all its chunks are
+//! written. Water volumes,
 //! bodies (shape, pose, velocity, sleep), pending commands and the command
 //! log go into the same file, so terrain, water and bodies always come from
 //! the same tick.
@@ -353,7 +355,9 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
     o.str(&crate::sim::write_replay(&queue));
     o.str(&crate::sim::write_replay(&sim.log));
     // changed chunks
-    let changed = sorted(sim.world.chunks.iter().filter(|(_, ch)| ch.revision > 0).map(|(c, _)| (c.x, c.y, c.z)));
+    // a stored scene has no generator: every chunk goes into the file
+    let all = p.scene == crate::gen::Scene::Stored;
+    let changed = sorted(sim.world.chunks.iter().filter(|(_, ch)| all || ch.revision > 0).map(|(c, _)| (c.x, c.y, c.z)));
     o.len(changed.len());
     for (x, y, z) in changed {
         let c = IVec3::new(x, y, z);
@@ -687,7 +691,8 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     let in_file: crate::fasthash::FastSet<IVec3> = from_file.iter().map(|(c, _)| *c).collect();
     let mut fresh: Vec<IVec3> = vec![];
     let generated;
-    let mut world = match base.filter(|(_, bp)| same_scene(bp, &p)) {
+    // a stored scene's file holds every chunk: nothing comes from the base
+    let mut world = match base.filter(|(_, bp)| same_scene(bp, &p) && p.scene != crate::gen::Scene::Stored) {
         Some((b, _)) => {
             // the base's chunks move over; the ones written since generation
             // are regenerated or come from the file

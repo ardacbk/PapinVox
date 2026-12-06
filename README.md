@@ -16,7 +16,7 @@ An open-source voxel game engine written in Rust. Voxels are drawn directly on t
 - **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. Flow keeps its momentum from step to step, and deep water pushes through its whole depth, so pools drain and level out quickly. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water. A body that comes down through the surface fast throws water out of it: the cells around where it enters lose what flies up, so the surface dips, and the water is put back where its arc comes down. The amount depends on the speed and on the area that crosses the surface, and the water in the air is counted with the rest, so the total still adds up to the last unit. Splashes and falling drops send rings across the surface.
 - **GPU particles and grass.** Effects live entirely on the GPU. Each frame the CPU only describes where something happens (a waterfall landing, a block hitting the water, a dig): a few emitters, not particles. Compute shaders spawn the particles into a ring of 131,072, move them, collide them with the voxel grid and keep a compacted list of the living ones, which is drawn with an indirect call. Falling and fast water throws off spray and foam that drifts on the surface; the spray of a body hitting the water is the water the simulation threw out, drawn as drops along the same arcs; bodies and blocks that sink into water leave trails of bubbles that rise and burst at the surface; digging throws chips in the colours of the removed materials. Grass blades grow on grass-topped ground around the camera: a compute pass finds them on the GPU grid, works out once per blade whether the sun reaches it, and refreshes only when the camera moves far or the terrain changes. Grass is made of voxels too: each blade is a column of whole cells on its grass cell, cut into three runs that shift by whole cells as it bends, so gusts of wind travelling across the field move the cubes from cell to cell; further away a blade is a single box. Grass also grows in the shade under tree tops. The walking player pushes the grass aside and leaves a trail that rises again over two seconds; bodies lying in the grass flatten it to a single cell. Particles and grass are only drawn, never fed back into the simulation, so they never change a digest.
 - **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A headless runner replays a session and checks that the state digests match bit for bit.
-- **Save and load.** A save is a checkpoint of one finished tick: the terrain chunks that changed since generation, the water volumes and the moving bodies, in one file that is replaced atomically. The base terrain is regenerated from the seed, so a save stays small (under 1 MiB for the demo scene at 2.5 cm). Loading into the running scene takes over its untouched chunks, generates only the missing ones and uploads only those to the GPU, which takes well under 0.1 s at 2.5 cm. Support searches still running (also one whose part is built and about to fall) and splashed water still in the air are saved too, so a load continues exactly; so are the pattern anchors of moving bodies. Saves from earlier file versions still open; a save made with an earlier terrain generator is refused, because its base terrain would no longer match. The command log is saved next to it as a replay.
+- **Save and load.** A save is a checkpoint of one finished tick: the terrain chunks that changed since generation, the water volumes and the moving bodies, in one file that is replaced atomically. The base terrain is regenerated from the seed, so a save stays small (under 1 MiB for the demo scene at 2.5 cm). Loading into the running scene takes over its untouched chunks, generates only the missing ones and uploads only those to the GPU, which takes well under 0.1 s at 2.5 cm. Support searches still running (also one whose part is built and about to fall) and splashed water still in the air are saved too, so a load continues exactly; so are the pattern anchors of moving bodies. Saves from earlier file versions still open; a save made with an earlier terrain generator is refused, because its base terrain would no longer match. The command log goes into the checkpoint too, so the session up to the save can be replayed. A world built in code has no generator to fall back on, so its saves hold every chunk.
 - **Imported scenes.** MagicaVoxel `.vox` models load as scenes, each model cell mapped to a material through a palette table. The forest scene is a 12.8 × 6.4 m model of 5 cm cells (terraces, pink, copper and green tree tops, flowers and a path); it opens at every voxel size, a model cell becoming 2³ cells at 2.5 cm and 4³ at 1.25 cm.
 - **Walk mode.** The demo starts on foot (F switches to a free camera). A first-person player, 1.65 m tall, with gravity, jumping and crouching (to 1.1 m, to get under low branches or into a hollow tree; it stands up again only where there is room). It walks up steps of up to 30 cm on its own and up slopes of up to 50°; anything steeper or higher needs a jump, so it cannot walk up a cliff of small steps. The eye follows steps and crouching smoothly. It can pick up loose pieces (E): a held piece is pulled to a point in front of the eye with a limited force, so pieces up to 60 kg are lifted and carried, heavier ones are only dragged, and a click throws it. The player collides with falling pieces and pushes the ones it walks into, as hard as a person leaning in (about 1000 N): a crate slides away, a felled trunk hardly moves. Pieces lower than 20 cm are stepped onto instead, and the player can stand and ride on any of them. Pushes, holds and throws are commands like edits, so they are recorded in the replay and saves. It swims in deep water (jump to swim up). Leaves, flowers and reeds do not stop it (they still stop rays, cast shadows and can be dug), and the leaves right around the eye are not drawn while it pushes through a bush.
 
@@ -53,6 +53,7 @@ An open-source voxel game engine written in Rust. Voxels are drawn directly on t
 
 - Rust 1.92. `rust-toolchain.toml` pins this version, and rustup installs it on the first build.
 - A GPU that supports Vulkan, DirectX 12 or Metal.
+- On Linux, the ALSA headers for sound (`libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora).
 
 ## Getting started
 
@@ -62,7 +63,7 @@ cd PapinVox
 cargo run --release -p voxel-demo
 ```
 
-Click inside the window to capture the mouse. Press Esc to release it.
+Click inside the window to capture the mouse and play. Esc releases it and pauses the game, with the controls on screen.
 
 The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time; at 1.25 cm this is the default. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
 
@@ -90,9 +91,17 @@ impl Game for Rain {
 }
 
 fn main() -> Result<(), String> {
-    run(Config::default(), || generate_world(&GenParams::at_res(voxel_core::res())), Rain)
+    // generator parameters (or any `World` built in code)
+    run(Config::default(), || GenParams::at_res(voxel_core::res()), Rain)
 }
 ```
+
+The window layer also gives every game:
+
+- **On-screen text and panels.** `engine.ui` is cleared each frame; `Game::frame` draws text, rectangles and panels into it, in pixels from the top left. `engine.status = "..."` shows a message for a few seconds.
+- **A pause screen.** Escape frees the mouse and pauses the simulation; the screen lists the built-in controls and whatever the game returns from `Game::help`.
+- **Saves.** `Engine::save` / `load` (or `save_to` / `load_from` a file) write and read the whole state at one tick. F5 and F9 do this for the player (`Controls::quick_save`). A world generated from `GenParams` stores only what changed; a world built in code is stored whole.
+- **Sound.** Digging, building, footsteps (soft on grass, hard on stone), jumps, landings, splashes and throws make sounds, synthesised while the game runs and placed by distance and direction. `Engine::play(Sound::.., at, volume)` plays them, or a tone, from game code; `Controls::sounds` turns the built-in ones off.
 
 Any `World` can take the place of the generated valley: `World::with_chunks` and `World::fill_box` build one in code, and MagicaVoxel models can be imported. A game can add its own materials at start-up with `register(MaterialDef { .. })` (density, friction, foliage) and give them a look in `Config::extra_looks`; saves record the registered keys. `Offscreen` runs the same frame loop into a texture, for screenshots and benchmarks. The demo itself is a game on `voxel-app`. `Engine` holds no window or GPU objects, so game logic can be stepped and tested headless. The examples show the rest:
 
@@ -124,6 +133,8 @@ cargo run --release -p voxel-app --example headless       # game logic without a
 | M | Appearance recipes on / off (catalog colours) |
 | G / O / H / L / J / N / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / light shafts / bloom / render scale (1, 0.67, 0.5) / vsync |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`) |
+| F10 | Info panel on / off (frame times, position, material, counters) |
+| Esc | Pause and show the controls (click to play) |
 | P | Print counters to the console |
 
 ## Tools

@@ -29,6 +29,20 @@ until then, anything may change between commits.
   architecture overview, roadmap, issue and pull request templates.
 - CI builds the documentation with warnings as errors and runs the headless
   example.
+- On-screen text and panels: `voxel_render::ui::Ui` (an 8×8 pixel font,
+  rectangles, panels) drawn over the frame; `Engine::ui` in `voxel-app`.
+  `Engine::status` messages show on screen and fade out.
+- A pause screen: Escape stops the simulation and lists the controls,
+  the built-in ones and the game's own (`Game::help`).
+- Saves for every game: `Engine::save`, `load`, `save_to`, `load_from`, and
+  F5 / F9 (`Controls::quick_save`). `Engine::generate` and `run` with
+  `GenParams` record how the world was made, so its saves store only the
+  changes; worlds built in code are saved whole (scene kind `Stored`).
+- Sound: synthesised effects for digging, building, footsteps by ground
+  material, jumps, landings, splashes and throws, placed by distance and
+  direction (`voxel_app::audio`, on `cpal`). `Engine::play` for game sounds.
+- The demo shows its counters in an on-screen panel (F10) instead of the
+  window title.
 
 ### Changed
 
@@ -37,6 +51,8 @@ until then, anything may change between commits.
   renderer set-up are gone); the scripted play run uses `Offscreen`.
 - Messages, errors and material names are in English.
 - Leaf masses have lobes and bays instead of being round (generator v6).
+- The demo's F5 / F9 use the engine's saves; the replay text file is no
+  longer written next to the checkpoint.
 
 ## 0.1.0
 

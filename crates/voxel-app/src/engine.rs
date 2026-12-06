@@ -4,19 +4,23 @@
 //! headless with [`Engine::step`] and [`Engine::frame`].
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use glam::{IVec3, Vec2, Vec3, Vec4};
 use voxel_core::body::VoxelBody;
 use voxel_core::effects::Effects;
+use voxel_core::gen::{GenParams, Scene};
 use voxel_core::material::{ids, PLACEABLE};
 use voxel_core::player::{eye_height, Player};
 use voxel_core::raycast::{GpuGrid, Hit, Upload};
 use voxel_core::sim::{Command, Sim, DT};
 use voxel_core::world::{EditShape, MaterialId, World, AIR, BRICK, CHUNK};
+use voxel_render::ui::Ui;
 use voxel_render::{Camera, FrameSettings};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
+use crate::audio::{Sound, SoundEvent};
 use crate::Game;
 
 /// While a mouse button is held, one edit every this many ticks.
@@ -25,6 +29,12 @@ const EDIT_REPEAT_TICKS: u64 = 8;
 const TRAIL_S: f32 = 2.0;
 /// How many grass pushers the renderer takes.
 const MAX_PUSHERS: usize = voxel_render::effects::MAX_PUSHERS;
+/// A message stays on screen this long, seconds (the last second fades).
+const MESSAGE_S: f32 = 4.0;
+/// Sounds kept for the window layer; older ones are dropped.
+const MAX_QUEUED_SOUNDS: usize = 64;
+/// Metres walked between two footsteps (running and crouching scale it).
+const STRIDE_M: f32 = 0.7;
 
 /// Keys and buttons held now, and what the mouse did this frame.
 #[derive(Clone, Debug, Default)]
@@ -103,6 +113,17 @@ pub struct Controls {
     pub walk_speed: f32,
     /// Flying speed, metres per second (Shift: 3.5 times faster).
     pub fly_speed: f32,
+    /// While the cursor is free (Esc, or before the first click), stop the
+    /// simulation and show the pause screen with the controls.
+    pub pause_menu: bool,
+    /// Show [`Engine::status`] messages on screen.
+    pub messages: bool,
+    /// Built-in sounds: digging, building, steps, jumps and landings,
+    /// splashes, throwing. [`Engine::play`] works either way.
+    pub sounds: bool,
+    /// F5 saves the whole state to this file and F9 loads it back
+    /// ([`Engine::save_to`], [`Engine::load_from`]); `None` turns the keys off.
+    pub quick_save: Option<PathBuf>,
 }
 
 impl Default for Controls {
@@ -120,6 +141,10 @@ impl Default for Controls {
             look_speed: 0.0025,
             walk_speed: 4.0,
             fly_speed: 4.5,
+            pause_menu: true,
+            messages: true,
+            sounds: true,
+            quick_save: Some(PathBuf::from("saves/quick.vxs")),
         }
     }
 }
@@ -154,6 +179,8 @@ pub struct GpuInfo {
     pub render_scale: f32,
     pub vsync: bool,
     pub looks_enabled: bool,
+    /// Size of the drawn frame in pixels.
+    pub output_size: (u32, u32),
 }
 
 /// Everything a game reaches through its hooks: the simulation (world,
@@ -164,6 +191,10 @@ pub struct GpuInfo {
 pub struct Engine {
     /// World, bodies, water and structural support; steps at 60 Hz.
     pub sim: Sim,
+    /// How the world was made: generator parameters ([`Engine::generate`]),
+    /// or [`Scene::Stored`] for a world built by code. A save of a generated
+    /// world stores only what changed since generation.
+    pub origin: GenParams,
     /// The view. With a walking player it follows the player's eye.
     pub camera: Camera,
     /// The walking player; `None` while flying.
@@ -174,8 +205,17 @@ pub struct Engine {
     pub effects: Effects,
     pub input: Input,
     pub controls: Controls,
-    /// Shown in the window title.
+    /// A message for the player: shown on screen for a few seconds each
+    /// time it changes (see [`Controls::messages`]).
     pub status: String,
+    /// On-screen text and panels for this frame. Cleared before
+    /// [`Game::frame`]; draw into it there.
+    pub ui: Ui,
+    /// Sounds waiting to be played; the window layer takes them after each
+    /// frame (see [`Engine::play`]).
+    pub sounds: Vec<SoundEvent>,
+    /// Master volume, 0 (silent) to 1.
+    pub volume: f32,
     /// The piece being carried: its body id and how far ahead, in cells.
     pub held: Option<(u64, f32)>,
     /// Op ids of the edits made through [`Engine::edit`], newest last
@@ -193,6 +233,10 @@ pub struct Engine {
     time: f32,
     /// Where the walking player stepped lately (feet, seconds).
     trail: Vec<(Vec3, f32)>,
+    /// The message on screen and how long it has been shown.
+    message: (String, f32),
+    /// Distance walked since the last footstep, cells.
+    stride: f32,
 }
 
 impl Engine {
@@ -203,6 +247,15 @@ impl Engine {
         Ok(Self::with_chunks(world, chunks))
     }
 
+    /// Generate the world described by `params` (the resolution must already
+    /// be set) and take it over. Saves then store only the changes.
+    pub fn generate(params: GenParams) -> Self {
+        let world = voxel_core::gen::generate_world(&params);
+        let mut e = Self::with_chunks(world, params.chunks);
+        e.origin = params;
+        e
+    }
+
     /// Take over a world of `chunks` chunks from the origin, some of which
     /// may be missing (empty air), as [`voxel_core::gen::generate_world`]
     /// leaves them.
@@ -211,8 +264,10 @@ impl Engine {
         let mut sim = Sim::new(world);
         sim.world.clear_dirty();
         let size = chunks * CHUNK;
+        let origin = GenParams { res: voxel_core::res(), chunks, scene: Scene::Stored, ..GenParams::default() };
         let mut e = Self {
             sim,
+            origin,
             camera: Camera::look_at(Vec3::ZERO, Vec3::X, 70.0),
             player: None,
             settings: FrameSettings::default(),
@@ -220,6 +275,9 @@ impl Engine {
             input: Input::default(),
             controls: Controls::default(),
             status: String::new(),
+            ui: Ui::default(),
+            sounds: Vec::new(),
+            volume: 0.8,
             held: None,
             history: Vec::new(),
             view: ViewRequests::default(),
@@ -231,6 +289,8 @@ impl Engine {
             last_edit_tick: 0,
             time: 0.0,
             trail: Vec::new(),
+            message: (String::new(), 0.0),
+            stride: 0.0,
         };
         // above the middle of the world, looking along +X
         let (cx, cz) = (size.x / 2, size.z / 2);
@@ -321,14 +381,34 @@ impl Engine {
         self.pick_body(reach).is_none_or(|(_, bt, _)| bt >= h.t).then_some(h)
     }
 
+    /// Play `sound` at `at` (global cells; `None` for an interface sound heard
+    /// at the listener), `volume` 1 being full loudness at the listener.
+    pub fn play(&mut self, sound: Sound, at: Option<Vec3>, volume: f32) {
+        if self.sounds.len() >= MAX_QUEUED_SOUNDS {
+            self.sounds.remove(0);
+        }
+        self.sounds.push(SoundEvent { sound, at, volume });
+    }
+
+    /// A built-in sound, if [`Controls::sounds`] is on.
+    fn builtin_sound(&mut self, sound: Sound, at: Option<Vec3>, volume: f32) {
+        if self.controls.sounds {
+            self.play(sound, at, volume);
+        }
+    }
+
     /// Fill `shape` with `material` (AIR digs) on the next tick. Effects are
     /// emitted and the edit is recorded like any other command, and in
     /// [`Engine::history`]. Returns the op id, which [`Engine::undo`] takes.
     pub fn edit(&mut self, shape: EditShape, material: MaterialId) -> u64 {
+        let (lo, hi) = shape.bounds();
+        let at = (lo + hi).as_vec3() * 0.5;
         if material == AIR {
             self.effects.dig(&self.sim.world, &shape);
+            self.builtin_sound(Sound::Dig, Some(at), 0.8);
         } else {
             self.effects.place(&self.sim.world, &shape, material);
+            self.builtin_sound(Sound::Place, Some(at), 0.8);
         }
         let op_id = self.next_op();
         self.sim.submit(Command::Edit { op_id, shape, material });
@@ -383,6 +463,49 @@ impl Engine {
     /// Stop walking: the camera flies freely from where the eye was.
     pub fn fly(&mut self) {
         self.player = None;
+    }
+
+    /// The whole state at the current tick as a checkpoint: terrain (for a
+    /// generated world only the changed chunks), water, bodies and pending
+    /// commands. [`Engine::load`] reads it back.
+    pub fn save(&self) -> Vec<u8> {
+        voxel_core::save::write_checkpoint(&self.sim, &self.origin)
+    }
+
+    /// Load a checkpoint written by [`Engine::save`] for this world. A save
+    /// of another world (other generator parameters or size) is refused and
+    /// the running state is kept. Undo history and the carried piece are
+    /// dropped.
+    pub fn load(&mut self, bytes: &[u8]) -> Result<voxel_core::save::CheckpointInfo, String> {
+        let (p, _) = voxel_core::save::read_header(bytes)?;
+        if !voxel_core::save::same_scene(&p, &self.origin) {
+            return Err(format!("the save belongs to another world (seed {}, {} chunks, {:?})", p.seed, p.chunks, p.scene));
+        }
+        let (sim, info) = voxel_core::save::read_checkpoint_with(bytes, Some((&mut self.sim.world, &self.origin)))?;
+        // a generated world loads over the running one: only the chunks that
+        // differ go to the GPU; a stored one is rebuilt
+        let fresh = (self.origin.scene != Scene::Stored).then(|| info.fresh.clone());
+        self.replace_sim(sim, fresh);
+        Ok(info)
+    }
+
+    /// [`Engine::save`] to a file, replaced atomically (a crash leaves the old
+    /// file or the new one). Creates the folder. Returns the size in bytes.
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<usize, String> {
+        let path = path.as_ref();
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let bytes = self.save();
+        voxel_core::save::write_atomic(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(bytes.len())
+    }
+
+    /// [`Engine::load`] from a file.
+    pub fn load_from(&mut self, path: impl AsRef<Path>) -> Result<voxel_core::save::CheckpointInfo, String> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        self.load(&bytes)
     }
 
     /// Replace the simulation (a loaded save). `fresh`: the chunks that differ
@@ -484,9 +607,13 @@ impl Engine {
             }
         }
         self.effects.update(&mut self.sim);
-        self.settings.dt = dt.min(0.1);
+        for (at, strength) in self.effects.splashes.clone() {
+            self.builtin_sound(Sound::Splash { strength }, Some(at), 0.4 + 0.6 * strength);
+        }
+        // particles stand still while paused
+        self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) };
         self.settings.time = self.time;
-        if self.controls.editing {
+        if self.controls.editing && !self.paused() {
             self.settings.selected = self.pick_unblocked().map(|h| (h.cell, h.normal));
             self.settings.brush_radius = self.controls.brush.max(0);
             let shown: Vec<MaterialId> = self.controls.materials.iter().copied().take(9).collect();
@@ -495,9 +622,110 @@ impl Engine {
             self.settings.selected = None;
             self.settings.hotbar = None;
         }
+        self.ui.begin(self.gpu_info.output_size);
         game.frame(self, dt);
+        self.draw_message(dt);
+        if self.paused() {
+            let help = game.help();
+            self.draw_pause(&help);
+        }
         self.input.look = Vec2::ZERO;
         self.input.wheel = 0.0;
+    }
+
+    /// The simulation stands still: the cursor is free and the pause screen
+    /// is on ([`Controls::pause_menu`]). The window loop does not step while
+    /// paused; [`Engine::step`] itself always steps.
+    pub fn paused(&self) -> bool {
+        self.controls.pause_menu && !self.input.captured
+    }
+
+    /// The latest [`Engine::status`] at the bottom left, fading out.
+    fn draw_message(&mut self, dt: f32) {
+        if self.status != self.message.0 {
+            self.message = (self.status.clone(), 0.0);
+        }
+        self.message.1 += dt;
+        if !self.controls.messages || self.message.0.is_empty() || self.message.1 > MESSAGE_S {
+            return;
+        }
+        let a = (MESSAGE_S - self.message.1).clamp(0.0, 1.0);
+        let ui = &mut self.ui;
+        let lh = ui.line_height();
+        // above the hotbar's row
+        let y = ui.size.1 as f32 - 5.5 * lh;
+        let x = 2.0 * lh;
+        ui.text(x, y, [1.0, 0.95, 0.8, a], &self.message.0);
+    }
+
+    /// The controls the built-in groups give, as (input, action) lines.
+    pub fn builtin_help(&self) -> Vec<(String, String)> {
+        let c = &self.controls;
+        let mut out = vec![];
+        let mut add = |k: &str, v: &str| out.push((k.to_string(), v.to_string()));
+        if c.movement {
+            add("WASD", "walk (Shift: run)");
+            add("Space / C", "jump / crouch (flying: up / down)");
+            add("F", "fly / walk");
+            add("Mouse", "look");
+        }
+        if c.editing {
+            add("Left / right click", "dig / build");
+            add("1-9, wheel", "material");
+            add("[ ]", "brush size");
+            add("Ctrl+Z", "undo");
+        }
+        if c.carrying {
+            add("E", "pick up / drop (click throws)");
+        }
+        if c.quick_save.is_some() {
+            add("F5 / F9", "quick save / load");
+        }
+        add("Esc", "pause");
+        out
+    }
+
+    /// Dim the frame, say it is paused and list the controls.
+    fn draw_pause(&mut self, extra: &[(String, String)]) {
+        let mut lines = self.builtin_help();
+        lines.extend(extra.iter().cloned());
+        let ui = &mut self.ui;
+        let (w, h) = (ui.size.0 as f32, ui.size.1 as f32);
+        ui.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.85]);
+        // the largest text scale at which everything fits
+        let full = ui.scale;
+        let height = |s: u32| (8 * 3 * s + 11 * s * 4) as f32 + lines.len() as f32 * (11 * s) as f32;
+        let width = |ui: &mut Ui, s: u32| {
+            ui.scale = s;
+            let k = lines.iter().map(|(k, _)| ui.text_size(k).0).fold(0.0, f32::max);
+            let a = lines.iter().map(|(_, a)| ui.text_size(a).0).fold(0.0, f32::max);
+            k + a + ui.line_height()
+        };
+        let mut scale = full;
+        while scale > 1 && (height(scale) > h * 0.92 || width(ui, scale) > w * 0.95) {
+            scale -= 1;
+        }
+        ui.scale = scale;
+        let mut y = ((h - height(scale)) * 0.5).max(0.0);
+        let title = "PAUSED";
+        let big = scale * 3;
+        let (tw, th) = ui.text_size_scaled(title, big);
+        ui.text_scaled((w - tw) * 0.5, y, big, [1.0, 1.0, 1.0, 1.0], title);
+        y += th + ui.line_height();
+        ui.text_centered(w * 0.5, y, [1.0, 0.9, 0.6, 1.0], "Click to play");
+        y += 2.0 * ui.line_height();
+        // two columns: the inputs right-aligned to the centre, the actions after it
+        let gap = ui.line_height();
+        let key_w = lines.iter().map(|(k, _)| ui.text_size(k).0).fold(0.0, f32::max);
+        let act_w = lines.iter().map(|(_, a)| ui.text_size(a).0).fold(0.0, f32::max);
+        let x0 = (w - (key_w + gap + act_w)) * 0.5;
+        for (k, a) in &lines {
+            let kw = ui.text_size(k).0;
+            ui.text(x0 + key_w - kw, y, [1.0, 0.85, 0.45, 1.0], k);
+            ui.text(x0 + key_w + gap, y, [1.0, 1.0, 1.0, 1.0], a);
+            y += ui.line_height();
+        }
+        ui.scale = full;
     }
 
     /// A key went down or up: the built-in keys, then [`Game::key`].
@@ -530,6 +758,20 @@ impl Engine {
         }
         if self.controls.carrying && key == KeyCode::KeyE {
             self.grab();
+        }
+        if let Some(path) = self.controls.quick_save.clone() {
+            if key == KeyCode::F5 {
+                self.status = match self.save_to(&path) {
+                    Ok(n) => format!("saved (tick {}, {:.1} MiB)", self.sim.tick, n as f64 / (1 << 20) as f64),
+                    Err(e) => format!("save failed: {e}"),
+                };
+            }
+            if key == KeyCode::F9 {
+                self.status = match self.load_from(&path) {
+                    Ok(_) => format!("loaded (tick {})", self.sim.tick),
+                    Err(e) => format!("load failed: {e}"),
+                };
+            }
         }
         if !self.controls.editing {
             return;
@@ -653,6 +895,7 @@ impl Engine {
         let half = ((hi - lo) * 0.5).max_element();
         let dist = (half + 0.7 * cpm).clamp(1.1 * cpm, 4.0 * cpm);
         self.held = Some((id, dist));
+        self.builtin_sound(Sound::Pick, Some(b.com_world()), 0.6);
         self.status = if kg > voxel_core::physics::HOLD_MAX_KG {
             format!("dragging: {kg:.0} kg (too heavy to lift)")
         } else {
@@ -664,6 +907,7 @@ impl Engine {
     pub fn throw(&mut self) {
         let Some((id, _)) = self.held.take() else { return };
         self.sim.submit(Command::Throw { body: id, dir: self.camera.forward(), speed: 12.0 });
+        self.builtin_sound(Sound::Throw, None, 0.7);
         self.status = "thrown".into();
     }
 
@@ -762,7 +1006,46 @@ impl Engine {
                     1.0
                 };
             let wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * speed * cpm;
+            let (was_ground, was_swimming, fall, before) = (pl.on_ground, pl.swimming, -pl.vel.y, pl.pos);
             self.sim.player_step(pl, wish, jump, dt);
+            // steps, jumps, landings and getting into water, heard at the feet
+            let feet = pl.pos;
+            let mut heard: Vec<(Sound, f32)> = vec![];
+            if pl.on_ground && !was_ground && fall > 3.0 * cpm {
+                let strength = ((fall / cpm - 3.0) / 7.0).clamp(0.0, 1.0);
+                heard.push((Sound::Land { strength }, 0.5 + 0.5 * strength));
+                self.stride = 0.0;
+            } else if was_ground && !pl.on_ground && pl.vel.y > 0.0 {
+                heard.push((Sound::Jump, 0.5));
+            }
+            if pl.swimming && !was_swimming {
+                let strength = (fall / cpm / 8.0).clamp(0.2, 1.0);
+                heard.push((Sound::Splash { strength }, 0.7));
+            }
+            if pl.on_ground && !pl.swimming {
+                self.stride += Vec3::new(feet.x - before.x, 0.0, feet.z - before.z).length();
+                let every = STRIDE_M
+                    * cpm
+                    * if pl.crouching {
+                        0.7
+                    } else if run {
+                        1.3
+                    } else {
+                        1.0
+                    };
+                if self.stride > every {
+                    self.stride = 0.0;
+                    let under = self.sim.world.material((feet - Vec3::Y * 0.5).floor().as_ivec3());
+                    let quiet = if pl.crouching { 0.25 } else { 0.5 };
+                    heard.push((Sound::Step { hardness: hardness(under) }, quiet));
+                }
+            } else if pl.swimming {
+                self.stride = 0.0;
+            }
+            for (sound, volume) in heard {
+                self.builtin_sound(sound, Some(feet), volume);
+            }
+            let Some(pl) = &mut self.player else { return };
             // leaning on a loose piece pushes it (not the one in hand)
             if let Some(push) = self.sim.push_contact(pl, wish).filter(|c| !matches!(c, Command::Push { body, .. } if Some(*body) == held)) {
                 self.sim.submit(push);
@@ -783,5 +1066,16 @@ impl Engine {
         let speed = self.controls.fly_speed * if run { 3.5 } else { 1.0 } * cpm;
         let pad = Vec3::splat(20.0 * cpm);
         self.camera.pos = (self.camera.pos + v.normalize_or_zero() * speed * dt).clamp(-pad, self.size.as_vec3() + pad);
+    }
+}
+
+/// How hard a material sounds underfoot: 0 soft (grass, earth, sand,
+/// leaves), 0.5 wood, 1 stone and brick.
+fn hardness(m: MaterialId) -> f32 {
+    use voxel_core::material::ids as m_;
+    match m {
+        m_::STONE | m_::BRICK | m_::GRAVEL | m_::GLOW => 1.0,
+        m_::PLANKS | m_::LOG | m_::BARK_BIRCH | m_::BARK_PINE => 0.5,
+        _ => 0.0,
     }
 }

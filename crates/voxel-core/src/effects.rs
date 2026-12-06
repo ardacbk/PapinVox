@@ -79,6 +79,9 @@ pub struct Effects {
     /// (global cells), radius (cells), strength (pushes the surface down).
     /// Large ones first, at most [`MAX_IMPACTS`].
     pub impacts: Vec<[f32; 4]>,
+    /// Bodies that hit the water in the last update, for sounds: where on
+    /// the surface (global cells) and how hard, 0..1.
+    pub splashes: Vec<(Vec3, f32)>,
     small: Vec<[f32; 4]>,
     pub stats: EffectStats,
     rng: Rng,
@@ -120,6 +123,7 @@ impl Effects {
         Self {
             emitters: Vec::new(),
             impacts: Vec::new(),
+            splashes: Vec::new(),
             small: Vec::new(),
             stats: EffectStats::default(),
             rng: Rng::new(0x5EA_5BA7),
@@ -164,11 +168,12 @@ impl Effects {
     /// [`Effects::update`]; call it yourself before [`Effects::dig`] or
     /// [`Effects::place`] when they come first in a frame.
     pub fn begin_frame(&mut self) {
-        if self.budget_used == 0 && self.emitters.is_empty() && self.impacts.is_empty() {
+        if self.budget_used == 0 && self.emitters.is_empty() && self.impacts.is_empty() && self.splashes.is_empty() {
             return;
         }
         self.emitters.clear();
         self.impacts.clear();
+        self.splashes.clear();
         self.small.clear();
         self.budget_used = 0;
     }
@@ -310,6 +315,7 @@ impl Effects {
             }
             let surface = Vec3::new(c.x, p.y as f32 + 0.5, c.z);
             let hit = (rise * 20.0).min(1.0) * speed.min(6.0);
+            self.splashes.push((surface, hit / 6.0));
             let n = self.count(hit * 60.0).min(MAX_SPLASH);
             // rings start from a few points across the footprint, so a long
             // plank makes interfering rings rather than one big bowl

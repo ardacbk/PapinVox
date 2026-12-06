@@ -44,6 +44,9 @@ pub enum Scene {
     /// Trees in a row on flat ground for comparing their shapes
     /// ([`crate::flora::SPECIMENS`]); `bare`: without leaves.
     Specimens { bare: bool },
+    /// Built by code, not by a generator: nothing is regenerated, so a
+    /// checkpoint holds every chunk ([`crate::save::write_checkpoint`]).
+    Stored,
 }
 
 impl Scene {
@@ -54,6 +57,7 @@ impl Scene {
             Scene::Forest => 2,
             Scene::Specimens { bare: false } => 3,
             Scene::Specimens { bare: true } => 4,
+            Scene::Stored => 5,
         }
     }
     pub fn from_id(id: u8) -> Option<Self> {
@@ -63,6 +67,7 @@ impl Scene {
             2 => Some(Scene::Forest),
             3 => Some(Scene::Specimens { bare: false }),
             4 => Some(Scene::Specimens { bare: true }),
+            5 => Some(Scene::Stored),
             _ => None,
         }
     }
@@ -399,6 +404,9 @@ fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> 
 
 /// Generate the whole bounded world, then decorate (trees, bridge).
 pub fn generate_world(p: &GenParams) -> World {
+    if p.scene == Scene::Stored {
+        return World::new();
+    }
     if p.scene == Scene::Acceptance {
         return acceptance_world(p);
     }

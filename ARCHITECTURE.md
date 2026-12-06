@@ -86,8 +86,10 @@ build one in code, and `vox.rs` loads MagicaVoxel models.
 A save (`save.rs`) is a checkpoint of one finished tick: the generator
 parameters, the chunks that differ from what the generator makes, the water,
 the bodies and any support searches still in progress. Loading regenerates the
-untouched chunks from the seed. Saves carry the format, generator and catalog
-versions and refuse, with a message, what they cannot read.
+untouched chunks from the seed. A world built in code (scene kind `Stored`)
+has no generator, so all its chunks are written. Saves carry the format,
+generator and catalog versions and refuse, with a message, what they cannot
+read.
 
 ## Rendering
 
@@ -126,6 +128,15 @@ game's logic can be stepped and tested headless. A game asks for renderer
 changes (render scale, vsync, recipes on or off) through `Engine::view`;
 `Gfx` holds the device and renderer and is shared by the window and by
 `Offscreen`, which draws the same loop into a texture.
+
+On-screen text is immediate mode: `Engine::ui` (`voxel_render::ui::Ui`) is a
+list of quads, rectangles and glyphs from an 8×8 font atlas, filled each frame
+and drawn by one instanced pass over the finished image. While the cursor is
+free the loop runs no ticks and the engine draws the pause screen. Sounds are
+events (`Engine::play`, and the built-in ones from edits, the player's
+movement and the water splashes `Effects` reports); after each frame the
+window layer places them around the camera and sends them to the audio thread
+(`audio.rs`, on `cpal`), which synthesises and mixes them.
 
 ## Where to start reading
 

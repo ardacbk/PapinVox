@@ -12,6 +12,7 @@ mod bloom;
 pub mod effects;
 pub mod looks;
 pub mod probe;
+pub mod ui;
 
 pub const TRACE_WGSL: &str = include_str!("trace.wgsl");
 pub const BLIT_WGSL: &str = include_str!("blit.wgsl");
@@ -341,6 +342,7 @@ impl GpuTimer {
 
 pub struct Renderer {
     timer: Option<GpuTimer>,
+    ui_pass: ui::UiPass,
     trace_pipeline: wgpu::ComputePipeline,
     trace_bgl: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
@@ -1099,6 +1101,7 @@ impl Renderer {
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             timer: GpuTimer::new(device, queue),
+            ui_pass: ui::UiPass::new(device, queue, surface_format),
             trace_pipeline,
             trace_bgl,
             blit_pipeline,
@@ -1580,6 +1583,12 @@ impl Renderer {
             enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, (TIMER_PASSES * 16) as u64);
         }
         queue.submit(Some(enc.finish()));
+    }
+
+    /// Draw on-screen text and panels over the frame just rendered into
+    /// `target` (call after [`Renderer::render`]).
+    pub fn draw_ui(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, ui: &ui::Ui) {
+        self.ui_pass.draw(device, queue, target, self.output_size, ui);
     }
 
     /// GPU time per pass of the last rendered frame. Blocks until the GPU has

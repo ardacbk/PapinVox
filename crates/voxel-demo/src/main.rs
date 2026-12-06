@@ -12,7 +12,7 @@
 //!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth  F6 surface colour
 //!   G shadows  O ambient occlusion  H anti-aliasing  L far filter
 //!   J light shafts  N bloom  M appearance recipes  T / Y sun
-//!   R render scale  V vsync  F5 save (checkpoint + replay log)  F9 load
+//!   R render scale  V vsync  F5 save  F9 load
 //!   P counters
 
 mod play;
@@ -26,7 +26,7 @@ use voxel_core::effects::{Emitter, Kind};
 use voxel_core::gen::{generate_world, GenParams, Scene};
 use voxel_core::material::{catalog, PLACEABLE};
 use voxel_core::player::Player;
-use voxel_core::sim::{parse_replay, write_replay, Command, Sim, DT};
+use voxel_core::sim::{Command, DT};
 use voxel_core::world::{EditShape, AIR};
 use voxel_render::{Camera, FrameSettings, Renderer};
 
@@ -34,7 +34,6 @@ const REACH_M: f32 = 16.0;
 
 const TAU_8: f32 = std::f32::consts::TAU / 8.0;
 
-const SAVE_PATH: &str = "saves/quick.replay";
 const CHECKPOINT_PATH: &str = "saves/quick.vxs";
 /// The appearance recipes the demo uses and watches by default.
 const LOOKS_PATH: &str = "assets/looks.txt";
@@ -54,10 +53,9 @@ struct Demo {
     /// Frame times (ms) since the title was last written.
     frame_times: Vec<f32>,
     last_title: Instant,
-    /// The title line last written and the message in it (the engine's and
-    /// the game's own messages arrive in [`Engine::status`]).
-    shown: String,
-    message: String,
+    /// The info panel's lines (F10 shows or hides it).
+    panel: Vec<String>,
+    show_panel: bool,
     looks_path: Option<PathBuf>,
 }
 
@@ -73,6 +71,8 @@ impl App {
         let s = world.stats();
         let t = Instant::now();
         let mut e = Engine::with_chunks(world, params.chunks);
+        // saves store only what changed since generation
+        e.origin = params.clone();
         let grid = e.grid();
         println!(
             "world: {} chunks, bricks empty/uniform/mixed = {}/{}/{}, heap {:.1} MiB, gen {:.0} ms, engine (gpu grid, water) {:.0} ms, pool {:.1} MiB (index {:.1} MiB: {} groups, {} pages)",
@@ -92,7 +92,7 @@ impl App {
         e.camera = match params.scene {
             Scene::Acceptance => acceptance_camera(params.res),
             Scene::Forest => forest_camera(params.res),
-            Scene::Landscape => bridge_camera(&params),
+            Scene::Landscape | Scene::Stored => bridge_camera(&params),
             Scene::Specimens { .. } => Camera::look_at(
                 Vec3::new(size.x * 0.5, 4.0 * 10.0 * params.res as f32, -2.0),
                 Vec3::new(size.x * 0.5, 2.5 * 10.0 * params.res as f32, size.z * 0.5),
@@ -105,8 +105,8 @@ impl App {
             sun_angle: 0.6,
             frame_times: Vec::with_capacity(512),
             last_title: Instant::now(),
-            shown: String::new(),
-            message: String::new(),
+            panel: Vec::new(),
+            show_panel: true,
             looks_path: Some(PathBuf::from(LOOKS_PATH)).filter(|p| p.exists()),
         };
         Self { e, demo }
@@ -125,91 +125,10 @@ impl App {
 }
 
 impl Demo {
-    /// F5: checkpoint of the whole state (terrain changes, water, bodies) plus
-    /// the command log as a replay, both replaced atomically.
-    fn save(&self, e: &mut Engine) {
-        let _ = std::fs::create_dir_all("saves");
-        let t = Instant::now();
-        let bytes = voxel_core::save::write_checkpoint(&e.sim, &self.params);
-        let text = format!("{}{}", voxel_core::sim::save_header(self.params.seed, e.sim.support_on_place), write_replay(&e.sim.log));
-        let res = voxel_core::save::write_atomic(std::path::Path::new(CHECKPOINT_PATH), &bytes)
-            .and_then(|_| voxel_core::save::write_atomic(std::path::Path::new(SAVE_PATH), text.as_bytes()));
-        e.status = match res {
-            Ok(_) => format!("saved: tick {}, {:.1} MiB, {} ms", e.sim.tick, bytes.len() as f64 / (1 << 20) as f64, t.elapsed().as_millis()),
-            Err(err) => format!("save failed: {err}"),
-        };
-        println!("{}", e.status);
-    }
-
-    /// F9: load the checkpoint; without one, replay the command log.
-    fn load(&self, e: &mut Engine) {
-        let t = Instant::now();
-        // a checkpoint of this scene loads over the running world: unchanged
-        // chunks are taken from it and only the rest goes to the GPU
-        let (sim, fresh, stages) = match std::fs::read(CHECKPOINT_PATH) {
-            Ok(bytes) => match voxel_core::save::read_checkpoint_with(&bytes, Some((&mut e.sim.world, &self.params))) {
-                Ok((sim, info)) => {
-                    if info.params.chunks != self.params.chunks || info.params.seed != self.params.seed {
-                        e.status =
-                            format!("the save belongs to another world (seed {}, {} chunks); the file was not changed", info.params.seed, info.params.chunks);
-                        println!("{}", e.status);
-                        return;
-                    }
-                    let stages = info.stages.iter().map(|(n, ms)| format!("{n} {ms:.0}")).collect::<Vec<_>>().join(", ");
-                    (sim, Some(info.fresh), stages)
-                }
-                Err(err) => {
-                    e.status = err;
-                    println!("{}", e.status);
-                    return;
-                }
-            },
-            Err(_) => match self.replay_save() {
-                Ok(sim) => (sim, None, String::new()),
-                Err(err) => {
-                    e.status = err;
-                    println!("{}", e.status);
-                    return;
-                }
-            },
-        };
-        let cpu_ms = t.elapsed().as_millis();
-        e.replace_sim(sim, fresh);
-        e.status = format!(
-            "loaded: tick {}, {} bodies, rev {}, {} ms (CPU {cpu_ms} ms: {stages})",
-            e.sim.tick,
-            e.sim.bodies.len(),
-            e.sim.world.revision,
-            t.elapsed().as_millis()
-        );
-        println!("{}", e.status);
-    }
-
-    /// Older saves: regenerate and replay the command log.
-    fn replay_save(&self) -> Result<Sim, String> {
-        let text = std::fs::read_to_string(SAVE_PATH).map_err(|_| "no save".to_string())?;
-        voxel_core::sim::check_save_header(&text)?;
-        let cmds = parse_replay(&text).map_err(|e| format!("cannot read the save: {e}"))?;
-        let mut sim = Sim::new(generate_world(&self.params));
-        sim.support_on_place = voxel_core::sim::save_support_on_place(&text);
-        for c in &cmds {
-            sim.submit_timed(c.clone());
-        }
-        let last = cmds.iter().map(|c| c.tick).max().unwrap_or(0);
-        while sim.tick <= last {
-            sim.step();
-        }
-        Ok(sim)
-    }
-
-    /// The title line, four times a second: frame rate, position, mode,
-    /// material, brush, simulation counters and the last message.
-    fn update_title(&mut self, e: &mut Engine) {
-        if e.status != self.shown {
-            // a new message from the engine or the demo
-            self.message = std::mem::take(&mut e.status);
-        }
-        if self.last_title.elapsed().as_secs_f32() >= 0.25 || self.shown.is_empty() {
+    /// The info panel at the top left, recomputed four times a second:
+    /// frame times, position, mode, material, brush, simulation counters.
+    fn info_panel(&mut self, e: &mut Engine) {
+        if self.last_title.elapsed().as_secs_f32() >= 0.25 || self.panel.is_empty() {
             self.last_title = Instant::now();
             let mut ft = std::mem::take(&mut self.frame_times);
             ft.sort_by(f32::total_cmp);
@@ -219,39 +138,51 @@ impl Demo {
             let selected = c.materials.get(c.selected).copied().unwrap_or(0);
             let mat = voxel_core::material::get(selected).map_or("?", |m| m.name);
             let p = e.camera.pos * voxel_core::voxel_size_m();
-            let modes = ["", " | step heatmap", " | normals", " | depth", " | surface colour"];
+            let modes = ["", "ray-step heatmap", "normals", "depth", "surface colour"];
             let g = &e.gpu_info;
-            self.shown = format!(
-                "{:.0} FPS ({:.2} ms, p95 {:.2}) | {}x{} | at {:.1},{:.1},{:.1} m | {} | material: {} | brush r={}{} | rev {} | upload {} B | falling {} (broken off {}){}{} | {}",
-                if avg > 0.0 { 1000.0 / avg } else { 0.0 },
-                avg,
-                p95,
-                g.internal_size.0,
-                g.internal_size.1,
-                p.x,
-                p.y,
-                p.z,
-                if e.player.is_some() { "walking" } else { "flying" },
-                mat,
-                c.brush,
-                if c.cube_brush { " cube" } else { "" },
-                e.sim.world.revision,
-                g.upload_bytes,
-                e.sim.bodies.len(),
-                e.sim.counters.detached_clusters,
-                modes[e.settings.debug_mode as usize % modes.len()],
-                if e.sim.support_on_place { " | K: support on place" } else { "" },
-                self.message
-            );
+            let mut lines = vec![
+                format!("{:.0} FPS  {avg:.2} ms (p95 {p95:.2})", if avg > 0.0 { 1000.0 / avg } else { 0.0 }),
+                format!("trace {}x{}  upload {} B", g.internal_size.0, g.internal_size.1, g.upload_bytes),
+                format!("at {:.1}, {:.1}, {:.1} m  {}", p.x, p.y, p.z, if e.player.is_some() { "walking" } else { "flying" }),
+                format!("{mat}  brush r={}{}", c.brush, if c.cube_brush { " cube" } else { "" }),
+                format!("rev {}  falling {} (broken off {})", e.sim.world.revision, e.sim.bodies.len(), e.sim.counters.detached_clusters),
+            ];
+            let mode = modes[e.settings.debug_mode as usize % modes.len()];
+            if !mode.is_empty() {
+                lines.push(format!("view: {mode}"));
+            }
+            if e.sim.support_on_place {
+                lines.push("K: support on place".into());
+            }
+            self.panel = lines;
         }
-        e.status = self.shown.clone();
+        let m = e.ui.line_height();
+        e.ui.panel(m, m, &self.panel, [1.0, 1.0, 1.0, 1.0]);
     }
 }
 
 impl Game for Demo {
     fn frame(&mut self, e: &mut Engine, dt: f32) {
         self.frame_times.push(dt * 1000.0);
-        self.update_title(e);
+        if self.show_panel && !e.paused() {
+            self.info_panel(e);
+        }
+    }
+
+    fn help(&self) -> Vec<(String, String)> {
+        [
+            ("B", "sphere / cube brush"),
+            ("K", "unsupported builds fall"),
+            ("F1-F4, F6", "views: normal, steps, normals, depth, colour"),
+            ("G O H L J N", "shadows, AO, anti-aliasing, far filter, shafts, bloom"),
+            ("M", "appearance recipes"),
+            ("T / Y", "move the sun"),
+            ("R / V", "render scale / vsync"),
+            ("F10", "info panel"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
     }
 
     fn key(&mut self, e: &mut Engine, code: KeyCode, pressed: bool) {
@@ -289,8 +220,7 @@ impl Game for Demo {
                 e.controls.cube_brush = !e.controls.cube_brush;
                 e.status = if e.controls.cube_brush { "cube brush".into() } else { "sphere brush".into() };
             }
-            KeyCode::F5 => self.save(e),
-            KeyCode::F9 => self.load(e),
+            KeyCode::F10 => self.show_panel = !self.show_panel,
             KeyCode::KeyR => {
                 let now = e.gpu_info.render_scale;
                 let next = if now > 0.9 {
@@ -1030,11 +960,14 @@ fn shots(dir: &str, only_far: bool) {
         take(&mut app, &mut renderer, "14b_baloncuklar", down, 0);
         println!("splash: hit after {} ticks, {} particles requested so far", hit.map_or(-1, |h| h), app.e.effects.stats.emitted);
     }
-    // the demo's own F5 / F9 path (saves/quick.vxs)
+    // the F5 / F9 path (saves/quick.vxs)
     let before = app.e.sim.digest();
-    app.demo.save(&mut app.e);
-    app.demo.load(&mut app.e);
-    // F9 updated only the chunks that did not come from the running world:
+    let saved = app.e.save_to(CHECKPOINT_PATH);
+    app.e.status = match app.e.load_from(CHECKPOINT_PATH) {
+        Ok(info) => format!("saved {saved:?} B, loaded: {} chunks generated, {} fresh", info.generated, info.fresh.len()),
+        Err(err) => err,
+    };
+    // loading updated only the chunks that did not come from the running world:
     // the GPU grid must still show the loaded world everywhere
     let size = app.e.grid().size_cells();
     let mut rng = voxel_core::rng::Rng::new(9);
@@ -1407,7 +1340,7 @@ fn main() {
         title: "PapinVox v0.1".into(),
         res: r,
         render_scale,
-        show_fps: false,
+        show_fps: true,
         looks: app.demo.looks_path.clone(),
         watch_looks: true,
         ..Config::default()
