@@ -5,11 +5,10 @@
 //! same frame in metres, so the drawn volume, the collider and the mass
 //! properties share one transform.
 
-use crate::material::{blocks_ray, catalog};
+use crate::material::blocks_ray;
 use crate::world::{EditShape, MaterialId, AIR};
 use glam::{DMat3, DVec3, IVec3, Mat3, Quat, Vec3};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 /// Size of one cell in metres (runtime resolution).
 #[inline]
@@ -19,16 +18,7 @@ pub fn cell_m() -> f32 {
 
 /// Density (kg/m³) by material id; unknown ids weigh like water.
 pub fn density(m: MaterialId) -> f32 {
-    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
-    let t = TABLE.get_or_init(|| {
-        let cat = catalog();
-        let mut t = vec![1000.0; cat.iter().map(|m| m.id as usize + 1).max().unwrap_or(0)];
-        for m in cat {
-            t[m.id as usize] = m.density;
-        }
-        t
-    });
-    t.get(m as usize).copied().unwrap_or(1000.0)
+    crate::material::density(m)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -36,7 +36,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 7; // v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 8; // v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -332,6 +332,12 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
     o.u8(p.bridge as u8);
     o.u8(p.scene.id());
     o.u64(sim.tick);
+    let custom = crate::material::registered_keys();
+    o.len(custom.len());
+    for (id, key) in &custom {
+        o.u16(*id);
+        o.str(key);
+    }
     o.u64(sim.world.revision);
     o.u64(sim.next_body);
     o.u8(sim.physics as u8);
@@ -445,17 +451,13 @@ pub fn is_checkpoint(bytes: &[u8]) -> bool {
 
 /// Read only the header (no world generation): parameters and tick.
 pub fn read_header(bytes: &[u8]) -> R<(GenParams, u64)> {
-    let mut i = open(bytes)?;
-    header(&mut i)
+    let (mut i, ver) = open_ver(bytes)?;
+    header(&mut i, ver)
 }
 
 /// Oldest format version this build still reads (v3 has no pending support
 /// searches: it opens with none).
 const OLDEST_READ: u32 = 3;
-
-fn open(bytes: &[u8]) -> R<In<'_>> {
-    open_ver(bytes).map(|(i, _)| i)
-}
 
 fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
     if !is_checkpoint(bytes) {
@@ -476,7 +478,7 @@ fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
     Ok((i, ver))
 }
 
-fn header(i: &mut In) -> R<(GenParams, u64)> {
+fn header(i: &mut In, ver: u32) -> R<(GenParams, u64)> {
     let gen_v = i.u32()?;
     if gen_v != crate::gen::GENERATOR_VERSION {
         return Err(format!("unsupported save: generator v{gen_v}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
@@ -500,6 +502,16 @@ fn header(i: &mut In) -> R<(GenParams, u64)> {
     let mut p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0, ..GenParams::default() };
     p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
     let tick = i.u64()?;
+    if ver >= 8 {
+        // every material the save uses must have the same id now
+        let n = i.len(3)?;
+        for _ in 0..n {
+            let (id, key) = (i.u16()?, i.str()?);
+            if crate::material::lookup(&key) != Some(id) {
+                return Err(format!("the save uses material '{key}' (id {id}), which is not registered with that id; register the same materials in the same order (the file was not changed)"));
+            }
+        }
+    }
     Ok((p, tick))
 }
 
@@ -527,7 +539,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     };
     let mut t = t0;
     let (mut i, ver) = open_ver(bytes)?;
-    let (p, tick) = header(&mut i)?;
+    let (p, tick) = header(&mut i, ver)?;
     let revision = i.u64()?;
     let next_body = i.u64()?;
     let physics = i.u8()? != 0;
@@ -900,6 +912,11 @@ mod tests {
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());
         let mut body = v4[..end - tail].to_vec();
+        // and without the registered material keys after the tick (v8: a
+        // count, here none)
+        let keys = MAGIC.len() + 4 + 4 + 4 + 4 + 4 + 12 + 4 + 3 + 8;
+        assert_eq!(body[keys..keys + 4], [0; 4], "no registered materials");
+        body.drain(keys..keys + 4);
         body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&3u32.to_le_bytes());
         let h = fnv(&body);
         body.extend_from_slice(&h.to_le_bytes());

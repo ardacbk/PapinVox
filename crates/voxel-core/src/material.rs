@@ -1,5 +1,14 @@
 //! Material catalog. The id is the stable key; the array order is not used
 //! as an id anywhere, so the two can never be mixed up.
+//!
+//! The engine's own materials have ids below [`FIRST_CUSTOM`]. A game adds
+//! its own with [`register`] at start-up, before the renderer is built: they
+//! get ids from [`FIRST_CUSTOM`] up, in the order they are registered, and
+//! work everywhere the built-in ones do (editing, support, bodies, the
+//! renderer, appearance recipes, saves).
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use crate::world::MaterialId;
 
@@ -70,7 +79,128 @@ pub mod ids {
 /// catalog therefore still opens (see `save::header`).
 pub const CATALOG_VERSION: u32 = 4;
 
+/// Every material: the built-in ones, then the registered ones, by id.
 pub fn catalog() -> Vec<Material> {
+    let mut all = builtin();
+    all.extend(CUSTOM.read().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    all
+}
+
+/// One material by id.
+pub fn get(id: MaterialId) -> Option<Material> {
+    if id < FIRST_CUSTOM {
+        return builtin().into_iter().find(|m| m.id == id);
+    }
+    CUSTOM.read().unwrap_or_else(|e| e.into_inner()).get((id - FIRST_CUSTOM) as usize).cloned()
+}
+
+/// The id of the material with this key.
+pub fn lookup(key: &str) -> Option<MaterialId> {
+    catalog().into_iter().find(|m| m.key == key).map(|m| m.id)
+}
+
+/// First id given to a registered material; the ids below are the engine's.
+pub const FIRST_CUSTOM: MaterialId = 64;
+/// One past the last usable id (the renderer's palette has 256 entries).
+pub const MATERIAL_LIMIT: usize = 256;
+
+/// A game's own material, for [`register`].
+#[derive(Clone, Debug)]
+pub struct MaterialDef {
+    /// Stable ASCII key without spaces: saves and appearance recipes refer
+    /// to the material by it.
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// sRGB albedo, 0..1 (the colour when no appearance recipe gives one).
+    pub color: [f32; 3],
+    /// kg/m³: how heavy a body made of it is, and whether it floats.
+    pub density: f32,
+    pub friction: f32,
+    /// Leaves, flowers: holds nothing up, the player walks through it, grass
+    /// grows in its shade, it falls with what holds it.
+    pub foliage: bool,
+}
+
+impl MaterialDef {
+    /// A solid material with the density of wood and no foliage.
+    pub fn new(key: &str, color: [f32; 3]) -> Self {
+        Self { key: key.into(), name: key.into(), color, density: 700.0, friction: 0.6, foliage: false }
+    }
+}
+
+static CUSTOM: RwLock<Vec<Material>> = RwLock::new(Vec::new());
+/// Foliage flags of the registered materials, one bit per id from FIRST_CUSTOM.
+static CUSTOM_FOLIAGE: [AtomicU64; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64] =
+    [const { AtomicU64::new(0) }; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64];
+/// Densities of the registered materials (f32 bits).
+static CUSTOM_DENSITY: [AtomicU32; MATERIAL_LIMIT - FIRST_CUSTOM as usize] = [const { AtomicU32::new(0) }; MATERIAL_LIMIT - FIRST_CUSTOM as usize];
+
+/// Add a material and return its id. Register every material before the
+/// renderer is created and before a save is loaded, always in the same
+/// order: saves remember the key of each id and refuse a mismatch.
+/// Registering a key again returns the id it already has.
+pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
+    if def.key.is_empty() || !def.key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!("material key '{}' must be ASCII letters, digits and '_'", def.key));
+    }
+    if builtin().iter().any(|m| m.key == def.key) {
+        return Err(format!("'{}' is a built-in material", def.key));
+    }
+    if def.density.is_nan() || def.density <= 0.0 {
+        return Err(format!("material '{}' needs a positive density", def.key));
+    }
+    let mut custom = CUSTOM.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = custom.iter().find(|m| m.key == def.key) {
+        return Ok(m.id);
+    }
+    let id = FIRST_CUSTOM as usize + custom.len();
+    if id >= MATERIAL_LIMIT {
+        return Err(format!("at most {} materials can be registered", MATERIAL_LIMIT - FIRST_CUSTOM as usize));
+    }
+    let slot = id - FIRST_CUSTOM as usize;
+    if def.foliage {
+        CUSTOM_FOLIAGE[slot / 64].fetch_or(1 << (slot % 64), Ordering::Relaxed);
+    }
+    CUSTOM_DENSITY[slot].store(def.density.to_bits(), Ordering::Relaxed);
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    custom.push(Material {
+        id: id as MaterialId,
+        key: leak(def.key),
+        name: leak(def.name),
+        color: def.color,
+        density: def.density,
+        friction: def.friction,
+        transparent: false,
+        foliage: def.foliage,
+    });
+    Ok(id as MaterialId)
+}
+
+/// The registered materials' (id, key) pairs, in id order (saves store them).
+pub fn registered_keys() -> Vec<(MaterialId, String)> {
+    CUSTOM.read().unwrap_or_else(|e| e.into_inner()).iter().map(|m| (m.id, m.key.to_string())).collect()
+}
+
+/// Density of a material, kg/m³ (unknown ids weigh like water).
+pub fn density(m: MaterialId) -> f32 {
+    if m >= FIRST_CUSTOM {
+        let bits = CUSTOM_DENSITY.get((m - FIRST_CUSTOM) as usize).map_or(0, |d| d.load(Ordering::Relaxed));
+        return if bits == 0 { 1000.0 } else { f32::from_bits(bits) };
+    }
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut t = vec![1000.0; FIRST_CUSTOM as usize];
+        for m in builtin() {
+            t[m.id as usize] = m.density;
+        }
+        t
+    });
+    t.get(m as usize).copied().unwrap_or(1000.0)
+}
+
+/// The engine's own materials (ids below [`FIRST_CUSTOM`]).
+fn builtin() -> Vec<Material> {
     use ids::*;
     let m = |id, key, name, color: [f32; 3], density, friction, transparent| Material { id, key, name, color, density, friction, transparent, foliage: false };
     let leaf = |id, key, name, color: [f32; 3]| Material { foliage: true, ..m(id, key, name, color, 300.0, 0.5, false) };
@@ -136,6 +266,10 @@ pub fn blocks_player(m: MaterialId) -> bool {
 #[inline]
 pub fn is_foliage(m: MaterialId) -> bool {
     use ids::*;
+    if m >= FIRST_CUSTOM {
+        let slot = (m - FIRST_CUSTOM) as usize;
+        return CUSTOM_FOLIAGE.get(slot / 64).is_some_and(|w| w.load(Ordering::Relaxed) & (1 << (slot % 64)) != 0);
+    }
     matches!(m, LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN | LEAVES_WILLOW)
         || (FLOWER_YELLOW..=FLOWER_CENTRE).contains(&m)
         || (STEM..=FLOWER_DARK).contains(&m)
@@ -151,7 +285,8 @@ mod tests {
     /// Ids and keys are unique and ids never move (the catalog only grows).
     #[test]
     fn catalog_ids_and_keys_are_stable() {
-        let c = catalog();
+        let c = builtin();
+        assert!(c.len() <= FIRST_CUSTOM as usize);
         for (i, m) in c.iter().enumerate() {
             assert_eq!(m.id as usize, i, "{} out of place", m.key);
             assert!(m.key.is_ascii() && !m.key.contains(' '), "{}", m.key);

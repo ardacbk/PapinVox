@@ -16,8 +16,8 @@ voxel-app      window, input, frame loop, built-in controls, the Game trait
    ↑
 your game      a crate that implements voxel_app::Game
 
-voxel-demo     the full showcase app (also the benchmark and screenshot tool);
-               it predates voxel-app and drives core and render directly
+voxel-demo     the full showcase, a game on voxel-app (also the benchmark,
+               screenshot and scripted play tool)
 ```
 
 `voxel-core` never depends on the GPU, so the simulation can run headless (on a
@@ -34,7 +34,10 @@ server, in tests, in the `headless` replay checker).
   (`packed.rs`).
 - A cell holds a `MaterialId`. The material catalog (`material.rs`) says what
   each id is: density, friction, whether it stops rays, whether it is foliage.
-  Ids are stable keys and the catalog only grows.
+  Ids are stable keys and the built-in catalog (ids below 64) only grows.
+  Games register their own materials at start-up (`material::register`,
+  ids from 64 up); checkpoints store the registered keys and refuse to load
+  when a key is missing or has another id.
 - The world has a fixed size: the box of chunks it was built with.
 
 ## The simulation
@@ -119,7 +122,10 @@ demo runs reloads it.
 runs as many ticks as are due (`Engine::step`: built-in edits, `Game::tick`,
 player movement, `Sim::step`, GPU mirror update), then `Engine::frame` (mouse
 look, `Game::frame`), and draws. `Engine` holds no window or GPU objects, so a
-game's logic can be stepped and tested headless.
+game's logic can be stepped and tested headless. A game asks for renderer
+changes (render scale, vsync, recipes on or off) through `Engine::view`;
+`Gfx` holds the device and renderer and is shared by the window and by
+`Offscreen`, which draws the same loop into a texture.
 
 ## Where to start reading
 

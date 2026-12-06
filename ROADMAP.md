@@ -7,11 +7,10 @@ agree on the design.
 
 ## Engine API
 
-- **Runtime material registry.** The material catalog is compiled into
-  `voxel-core`; a game cannot add its own materials without editing the engine.
-  Materials should be registered at start-up (with stable string keys mapped to
-  ids in saves), and foliage and other properties should come from the
-  registry instead of fixed id ranges.
+- **Registered materials everywhere.** Games can register materials at
+  start-up, but the built-in generators and the MagicaVoxel palette table
+  only know the built-in ones. Generators should be able to use registered
+  materials by key.
 - **Pluggable generators.** `GenParams::scene` picks one of the built-in
   scenes. A `Generator` trait (chunk coordinates in, chunk out, deterministic)
   would let games bring their own terrain and still get parallel generation
@@ -24,9 +23,9 @@ agree on the design.
 - **Entities.** Besides the player and voxel bodies there is no notion of
   game objects (NPCs, items, triggers). A small entity layer with
   deterministic update order would make game logic much easier.
-- **The demo on top of `voxel-app`.** The demo predates the app layer and
-  repeats its loop; moving its features (carrying pieces, saves, undo, the
-  debug views) onto `voxel-app` would make them available to every game.
+- **Saves in `voxel-app`.** The demo's F5 / F9 (checkpoint plus replay log)
+  is demo code; a save and load API in the app layer would give it to every
+  game.
 - **Publishing.** `voxel-render` reads `assets/looks.txt` from outside its
   crate directory, which `cargo package` does not allow. Move the default
   recipes into the crate before publishing to crates.io, and decide on a

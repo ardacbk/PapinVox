@@ -17,13 +17,24 @@ until then, anything may change between commits.
   code, crates to drop, a column that grows tick by tick) and `headless` (game
   logic without a window).
 - `World::with_chunks` and `World::fill_box` for building worlds in code.
-- License file (MIT), contributing guide, code of conduct, security policy,
+- Runtime material registry: `material::register(MaterialDef)` adds a
+  game's own materials (ids from 64) with density, friction and foliage;
+  `lookup` finds them by key. Checkpoints (format v8) store the registered
+  keys and refuse a save whose materials are not registered the same way.
+- `voxel-app`: `Offscreen` (the frame loop drawn into a texture, with
+  read-back), `run_engine` (run an engine built beforehand), `Engine::view`
+  requests to the renderer, `Config::extra_looks`, `watch_looks`, `vsync` and
+  `show_fps`.
+- License files (MIT and Apache-2.0), contributing guide, code of conduct, security policy,
   architecture overview, roadmap, issue and pull request templates.
 - CI builds the documentation with warnings as errors and runs the headless
   example.
 
 ### Changed
 
+- The project is dual licensed under MIT OR Apache-2.0.
+- The demo is now a game on `voxel-app` (its own window loop, input and
+  renderer set-up are gone); the scripted play run uses `Offscreen`.
 - Messages, errors and material names are in English.
 - Leaf masses have lobes and bays instead of being round (generator v6).
 

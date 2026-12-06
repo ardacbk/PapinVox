@@ -81,7 +81,13 @@ doc comment.
 
 ## Common tasks
 
-**A new material.** Add an id at the end of `material::ids`, add its entry to
+**A new material in a game.** Call `voxel_core::material::register` before
+the world is built, with a key, a colour, density and friction; the id it
+returns is stable as long as the game registers the same materials in the same
+order (saves check this). Give it a look with a `look <key> { .. }` recipe in
+`Config::extra_looks`. The `sandbox` example adds copper and a glowing lantern.
+
+**A new built-in material.** Add an id at the end of `material::ids`, add its entry to
 `catalog()` (density, friction, whether it is foliage), raise
 `CATALOG_VERSION`, and give it a look in `assets/looks.txt`. If it is foliage,
 also add it to `is_foliage`. The catalog test checks that the two agree.
@@ -105,5 +111,8 @@ lets anyone reproduce it exactly.
 
 ## License
 
-By contributing you agree that your contribution is licensed under the
-[MIT License](LICENSE), like the rest of the project.
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed under the [MIT License](LICENSE-MIT) and the
+[Apache License, Version 2.0](LICENSE-APACHE), without any additional terms
+or conditions.

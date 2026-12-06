@@ -8,8 +8,12 @@
 //! (it falls, tumbles and floats in the pond), T grows a brick column where
 //! you look, one layer every other tick. Cut the column at its foot and it
 //! falls over as a body.
+//!
+//! It also adds two materials of its own: heavy copper with a green patina,
+//! and a lantern that glows.
 
 use voxel_app::prelude::*;
+use voxel_core::material::lookup;
 
 /// A flat island: a metre of stone, dirt, a grass top and a pond.
 fn island() -> World {
@@ -27,9 +31,30 @@ fn island() -> World {
     w.fill_box(lo, hi, AIR);
     w.fill_box(lo, IVec3::new(hi.x, lo.y + m / 5, hi.z), ids::SAND);
     w.fill_box(IVec3::new(lo.x, lo.y + m / 5, lo.z), IVec3::new(hi.x, hi.y - m / 10, hi.z), ids::WATER);
+    // a copper post with a lantern on it, 4 m ahead of where the player starts
+    let (copper, lantern) = (lookup("copper").expect("registered"), lookup("lantern").expect("registered"));
+    let at = IVec3::new(s / 2 + 4 * m, 2 * m, s / 2);
+    let h = m / 5;
+    w.fill_box(at - IVec3::new(h, 0, h), at + IVec3::new(h, 2 * m, h), copper);
+    w.fill_box(at + IVec3::new(-2 * h, 2 * m, -2 * h), at + IVec3::new(2 * h, 2 * m + 3 * h, 2 * h), lantern);
     w.compact_all();
     w
 }
+
+/// Appearance recipes for the two new materials (`assets/looks.txt` has the
+/// language).
+const LOOKS: &str = "
+gradient patina_g = 0 #8a4f2a, 0.55 #b8743e, 0.8 #5f9a7c, 1 #7fc0a0
+
+look copper {
+    albedo = gradient(patina_g, noise(cell, 8cm) * 0.85 + hash(cell) * 0.15)
+}
+
+look lantern {
+    albedo = vec3(1.0, 0.85, 0.55)
+    emission = vec3(1.0, 0.7, 0.35) * (0.9 + 0.1 * sin(time * 3))
+}
+";
 
 #[derive(Default)]
 struct Sandbox {
@@ -40,7 +65,8 @@ struct Sandbox {
 impl Game for Sandbox {
     fn start(&mut self, engine: &mut Engine) {
         engine.status = "B drops a crate · T grows a column · left dig · right build".into();
-        engine.controls.materials = vec![ids::PLANKS, ids::BRICK, ids::STONE, ids::GLOW, ids::WATER];
+        let mine = ["copper", "lantern"].map(|k| lookup(k).expect("registered in main"));
+        engine.controls.materials = vec![ids::PLANKS, ids::BRICK, ids::STONE, mine[0], mine[1], ids::WATER];
     }
 
     fn key(&mut self, engine: &mut Engine, key: KeyCode, pressed: bool) {
@@ -85,6 +111,9 @@ impl Game for Sandbox {
 }
 
 fn main() -> Result<(), String> {
-    let config = Config { title: "Sandbox".into(), res: 2, ..Config::default() };
+    // own materials first: before the world and the renderer are built
+    register(MaterialDef { density: 8900.0, ..MaterialDef::new("copper", [0.72, 0.45, 0.25]) })?;
+    register(MaterialDef { density: 900.0, ..MaterialDef::new("lantern", [1.0, 0.85, 0.55]) })?;
+    let config = Config { title: "Sandbox".into(), res: 2, extra_looks: LOOKS.into(), ..Config::default() };
     run(config, island, Sandbox::default())
 }

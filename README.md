@@ -94,7 +94,7 @@ fn main() -> Result<(), String> {
 }
 ```
 
-Any `World` can take the place of the generated valley: `World::with_chunks` and `World::fill_box` build one in code, and MagicaVoxel models can be imported. `Engine` holds no window or GPU objects, so game logic can be stepped and tested headless. The examples show the rest:
+Any `World` can take the place of the generated valley: `World::with_chunks` and `World::fill_box` build one in code, and MagicaVoxel models can be imported. A game can add its own materials at start-up with `register(MaterialDef { .. })` (density, friction, foliage) and give them a look in `Config::extra_looks`; saves record the registered keys. `Offscreen` runs the same frame loop into a texture, for screenshots and benchmarks. The demo itself is a game on `voxel-app`. `Engine` holds no window or GPU objects, so game logic can be stepped and tested headless. The examples show the rest:
 
 ```sh
 cargo run --release -p voxel-app --example hello_valley   # the valley with the built-in controls
@@ -174,7 +174,8 @@ crates/
                  GPU particles and grass (effects.wgsl, particles.wgsl) and GPU buffer management
   voxel-app/     window, input and frame loop for games: the Game trait, Engine, built-in controls;
                  examples/ (hello_valley, sandbox, headless)
-  voxel-demo/    the showcase app: input, editing, save/load, benchmark and screenshots
+  voxel-demo/    the showcase, a game on voxel-app: save/load, debug views, benchmark,
+                 screenshots and a scripted play run
 assets/
   looks.txt      appearance recipes (gradients and looks, keyed by material name)
   material_forest/material_forest.vox   the forest scene (embedded at build time)
@@ -188,4 +189,9 @@ Contributions are welcome: bug reports, fixes, new materials, plants and scenes,
 
 ## License
 
-PapinVox is released under the [MIT License](LICENSE).
+PapinVox is licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

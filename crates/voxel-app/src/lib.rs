@@ -30,10 +30,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{Vec2, Vec4};
+use glam::Vec2;
 use voxel_core::sim::FixedClock;
 use voxel_core::world::World;
-use voxel_render::Renderer;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -41,19 +40,21 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 mod engine;
+mod gfx;
 
-pub use engine::{Controls, Engine, Input};
+pub use engine::{Controls, Engine, GpuInfo, Input, ViewRequests};
+pub use gfx::{Gfx, Offscreen};
 pub use winit::event::MouseButton;
 pub use winit::keyboard::KeyCode;
 pub use {glam, voxel_core, voxel_render};
 
 /// The names most games need.
 pub mod prelude {
-    pub use crate::{run, Config, Controls, Engine, Game, Input, KeyCode, MouseButton};
+    pub use crate::{run, run_engine, Config, Controls, Engine, Game, Input, KeyCode, MouseButton};
     pub use glam::{IVec3, Quat, Vec3};
     pub use voxel_core;
     pub use voxel_core::gen::{generate_world, GenParams};
-    pub use voxel_core::material::ids;
+    pub use voxel_core::material::{ids, register, MaterialDef};
     pub use voxel_core::world::{EditShape, MaterialId, World, AIR};
     pub use voxel_render::Camera;
 }
@@ -94,35 +95,62 @@ pub struct Config {
     pub title: String,
     /// Window size in logical pixels.
     pub size: (u32, u32),
-    /// Voxel size: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm). It is
-    /// set for the whole process before the world is built.
+    /// Voxel size: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm). [`run`]
+    /// sets it for the whole process before the world is built.
     pub res: i32,
     /// Start as a walking player in the middle of the world (otherwise the
     /// camera flies).
     pub on_foot: bool,
-    /// Trace at this share of the window size (0.5..=1); temporal
+    /// Trace at this share of the window size (0.25..=1); temporal
     /// anti-aliasing resolves to the full size.
     pub render_scale: f32,
+    /// Wait for the display before showing a frame.
+    pub vsync: bool,
+    /// Show the frame rate in the title.
+    pub show_fps: bool,
     /// An appearance recipe file to use instead of the built-in one
     /// (`assets/looks.txt` is the format).
     pub looks: Option<std::path::PathBuf>,
+    /// Read `looks` again whenever it changes (a mistake is reported and the
+    /// last good recipes stay).
+    pub watch_looks: bool,
+    /// Recipes added to the built-in ones (or to `looks`): give your own
+    /// materials ([`voxel_core::material::register`]) their look here.
+    pub extra_looks: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { title: "PapinVox".into(), size: (1280, 720), res: 4, on_foot: true, render_scale: 1.0, looks: None }
+        Self {
+            title: "PapinVox".into(),
+            size: (1280, 720),
+            res: 4,
+            on_foot: true,
+            render_scale: 1.0,
+            vsync: true,
+            show_fps: true,
+            looks: None,
+            watch_looks: false,
+            extra_looks: String::new(),
+        }
     }
 }
 
 /// Build the world with `world` (after the resolution is set), then run
 /// `game` in a window until it is closed.
-pub fn run<G: Game>(config: Config, world: impl FnOnce() -> World, mut game: G) -> Result<(), String> {
+pub fn run<G: Game>(config: Config, world: impl FnOnce() -> World, game: G) -> Result<(), String> {
     voxel_core::set_res(config.res);
     let mut engine = Engine::new(world())?;
     if config.on_foot {
         let s = engine.size();
         engine.walk_at(s.x as f32 * 0.5, s.z as f32 * 0.5);
     }
+    run_engine(config, engine, game)
+}
+
+/// Run `game` on an engine built beforehand (the resolution must already be
+/// set and `config.res` is not used; neither is `config.on_foot`).
+pub fn run_engine<G: Game>(config: Config, mut engine: Engine, mut game: G) -> Result<(), String> {
     game.start(&mut engine);
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -130,7 +158,7 @@ pub fn run<G: Game>(config: Config, world: impl FnOnce() -> World, mut game: G) 
         config,
         engine,
         game,
-        gpu: None,
+        win: None,
         clock: FixedClock::default(),
         last_frame: Instant::now(),
         frame: 0,
@@ -140,16 +168,17 @@ pub fn run<G: Game>(config: Config, world: impl FnOnce() -> World, mut game: G) 
         fps: Fps::default(),
     };
     event_loop.run_app(&mut runner).map_err(|e| format!("event loop: {e}"))?;
+    if let Some(w) = &runner.win {
+        println!("closed on {} ({:?})", w.gfx.adapter_info.name, w.gfx.adapter_info.backend);
+    }
     runner.error.map_or(Ok(()), Err)
 }
 
-struct Gpu {
+struct Win {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    renderer: Renderer,
+    gfx: Gfx,
 }
 
 #[derive(Default)]
@@ -163,7 +192,7 @@ struct Runner<G: Game> {
     config: Config,
     engine: Engine,
     game: G,
-    gpu: Option<Gpu>,
+    win: Option<Win>,
     clock: FixedClock,
     last_frame: Instant,
     frame: u32,
@@ -175,28 +204,15 @@ struct Runner<G: Game> {
 }
 
 impl<G: Game> Runner<G> {
-    fn open(&mut self, el: &ActiveEventLoop) -> Result<Gpu, String> {
+    fn open(&mut self, el: &ActiveEventLoop) -> Result<Win, String> {
         let (w, h) = self.config.size;
         let attrs = Window::default_attributes().with_title(&self.config.title).with_inner_size(winit::dpi::LogicalSize::new(w as f64, h as f64));
         let window = Arc::new(el.create_window(attrs).map_err(|e| format!("window: {e}"))?);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .ok_or("no GPU adapter")?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: adapter.limits(),
-                memory_hints: Default::default(),
-            },
-            None,
-        ))
-        .map_err(|e| format!("device: {e}"))?;
+        let (adapter, device, queue) = Gfx::device(&instance, Some(&surface), false)?;
+        let info = adapter.get_info();
+        println!("adapter: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info);
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
@@ -205,22 +221,14 @@ impl<G: Game> Runner<G> {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: if self.config.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };
         surface.configure(&device, &config);
-        let mut renderer = Renderer::new(&device, &queue, format, self.engine.grid(), (config.width, config.height));
-        renderer.render_scale = self.config.render_scale.clamp(0.5, 1.0);
-        renderer.resize(&device, (config.width, config.height));
-        if let Some(path) = &self.config.looks {
-            let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            renderer.set_looks(&device, &queue, &src).map_err(|e| format!("{}:{e}", path.display()))?;
-        }
-        // the renderer was built from the current grid
-        self.engine.take_uploads();
-        Ok(Gpu { window, surface, device, queue, config, renderer })
+        let gfx = Gfx::new(device, queue, info, format, (config.width, config.height), &mut self.engine, &self.config)?;
+        Ok(Win { window, surface, config, gfx })
     }
 
     fn redraw(&mut self) {
@@ -234,23 +242,15 @@ impl<G: Game> Runner<G> {
         self.engine.frame(&mut self.game, dt as f32);
         self.sync_cursor();
         self.update_title();
-        let Some(g) = &mut self.gpu else { return };
-        let e = &mut self.engine;
-        for up in e.take_uploads() {
-            g.renderer.apply_upload(&g.device, &g.queue, e.grid(), &up);
+        let Some(w) = &mut self.win else { return };
+        if w.gfx.service(&mut self.engine) {
+            w.config.present_mode = if w.gfx.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+            w.surface.configure(&w.gfx.device, &w.config);
         }
-        let poses: Vec<_> = e.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
-        g.renderer.set_body_poses(&g.device, &g.queue, e.grid(), &poses);
-        g.renderer.emit(&e.effects.emitters);
-        let ripple_center = e.camera.pos + e.camera.forward() * (8.0 * Engine::cells_per_metre());
-        g.renderer.update_ripples(&g.device, &g.queue, ripple_center, (dt as f32).min(0.1), &e.effects.impacts);
-        e.effects.begin_frame();
-        let pushers: Vec<Vec4> = e.player.iter().map(|p| p.pos.extend(0.4 * Engine::cells_per_metre())).collect();
-        g.renderer.set_grass_pushers(&pushers);
-        let frame = match g.surface.get_current_texture() {
+        let frame = match w.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                g.surface.configure(&g.device, &g.config);
+                w.surface.configure(&w.gfx.device, &w.config);
                 return;
             }
             Err(err) => {
@@ -259,9 +259,8 @@ impl<G: Game> Runner<G> {
             }
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let aspect = g.config.width as f32 / g.config.height.max(1) as f32;
-        g.renderer.render(&g.device, &g.queue, &view, &e.camera, aspect, &e.settings, self.frame);
-        g.window.pre_present_notify();
+        w.gfx.draw(&mut self.engine, alpha, dt as f32, self.frame, &view);
+        w.window.pre_present_notify();
         frame.present();
         self.frame = self.frame.wrapping_add(1);
     }
@@ -273,13 +272,13 @@ impl<G: Game> Runner<G> {
         if want == self.grabbed {
             return;
         }
-        if let Some(g) = &self.gpu {
+        if let Some(w) = &self.win {
             if want {
-                let _ = g.window.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| g.window.set_cursor_grab(CursorGrabMode::Locked));
+                let _ = w.window.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| w.window.set_cursor_grab(CursorGrabMode::Locked));
             } else {
-                let _ = g.window.set_cursor_grab(CursorGrabMode::None);
+                let _ = w.window.set_cursor_grab(CursorGrabMode::None);
             }
-            g.window.set_cursor_visible(!want);
+            w.window.set_cursor_visible(!want);
         }
         self.grabbed = want;
     }
@@ -294,15 +293,17 @@ impl<G: Game> Runner<G> {
             self.fps.frames = 0;
             self.fps.since = Some(now);
         }
-        let status = &self.engine.status;
-        let title = if status.is_empty() {
-            format!("{} | {:.0} FPS", self.config.title, self.fps.shown)
-        } else {
-            format!("{} | {:.0} FPS | {status}", self.config.title, self.fps.shown)
-        };
+        let mut title = self.config.title.clone();
+        if self.config.show_fps {
+            title += &format!(" | {:.0} FPS", self.fps.shown);
+        }
+        if !self.engine.status.is_empty() {
+            title += " | ";
+            title += &self.engine.status;
+        }
         if title != self.title {
-            if let Some(g) = &self.gpu {
-                g.window.set_title(&title);
+            if let Some(w) = &self.win {
+                w.window.set_title(&title);
             }
             self.title = title;
         }
@@ -311,12 +312,12 @@ impl<G: Game> Runner<G> {
 
 impl<G: Game> ApplicationHandler for Runner<G> {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.gpu.is_some() {
+        if self.win.is_some() {
             return;
         }
         match self.open(el) {
-            Ok(g) => {
-                self.gpu = Some(g);
+            Ok(w) => {
+                self.win = Some(w);
                 self.last_frame = Instant::now();
             }
             Err(e) => {
@@ -330,11 +331,11 @@ impl<G: Game> ApplicationHandler for Runner<G> {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => {
-                if let Some(g) = &mut self.gpu {
-                    g.config.width = s.width.max(1);
-                    g.config.height = s.height.max(1);
-                    g.surface.configure(&g.device, &g.config);
-                    g.renderer.resize(&g.device, (g.config.width, g.config.height));
+                if let Some(w) = &mut self.win {
+                    w.config.width = s.width.max(1);
+                    w.config.height = s.height.max(1);
+                    w.surface.configure(&w.gfx.device, &w.config);
+                    w.gfx.resize((w.config.width, w.config.height));
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -376,8 +377,8 @@ impl<G: Game> ApplicationHandler for Runner<G> {
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(g) = &self.gpu {
-            g.window.request_redraw();
+        if let Some(w) = &self.win {
+            w.window.request_redraw();
         }
     }
 }

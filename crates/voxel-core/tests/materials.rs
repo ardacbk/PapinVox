@@ -1,0 +1,46 @@
+//! Registered materials (the registry is process-wide, so these tests have
+//! their own binary).
+
+use voxel_core::body::density;
+use voxel_core::gen::{generate_world, GenParams};
+use voxel_core::glam::IVec3;
+use voxel_core::material::{blocks_player, catalog, get, is_foliage, lookup, register, MaterialDef, FIRST_CUSTOM};
+use voxel_core::save::{read_checkpoint, write_checkpoint};
+use voxel_core::sim::{Command, Sim};
+use voxel_core::world::EditShape;
+
+#[test]
+fn registered_materials_work_like_built_in_ones() {
+    voxel_core::set_res(1);
+    let iron = register(MaterialDef { density: 7800.0, ..MaterialDef::new("iron", [0.5, 0.5, 0.55]) }).unwrap();
+    let vine = register(MaterialDef { foliage: true, density: 300.0, ..MaterialDef::new("vine", [0.2, 0.5, 0.1]) }).unwrap();
+    assert_eq!((iron, vine), (FIRST_CUSTOM, FIRST_CUSTOM + 1));
+    // the same key again keeps its id; bad keys and built-in keys are refused
+    assert_eq!(register(MaterialDef::new("iron", [0.0; 3])).unwrap(), iron);
+    assert!(register(MaterialDef::new("stone", [0.0; 3])).is_err());
+    assert!(register(MaterialDef::new("two words", [0.0; 3])).is_err());
+    assert_eq!(lookup("vine"), Some(vine));
+    assert_eq!(get(iron).unwrap().key, "iron");
+    assert!(catalog().iter().any(|m| m.id == vine && m.foliage));
+    assert!(is_foliage(vine) && !is_foliage(iron));
+    assert!(blocks_player(iron) && !blocks_player(vine));
+    assert_eq!(density(iron), 7800.0);
+
+    // placed in a world, broken off and saved: it keeps its weight and id
+    let p = GenParams { chunks: IVec3::new(4, 4, 4), trees: false, bridge: false, ..GenParams::at_res(1) };
+    let mut sim = Sim::new(generate_world(&p));
+    // a placed block with nothing under it falls
+    sim.support_on_place = true;
+    let lo = IVec3::new(60, 118, 60);
+    assert_eq!(sim.world.material(lo - IVec3::Y), voxel_core::world::AIR);
+    sim.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: lo, max: lo + IVec3::splat(4) }, material: iron });
+    for _ in 0..10 {
+        sim.step();
+    }
+    let body = sim.bodies.iter().find(|b| b.cells.contains(&iron)).expect("the floating block fell as a body");
+    // 64 cells of 10 cm: 64 L of iron
+    assert!((body.mass.mass_kg - 0.064 * 7800.0).abs() < 1.0, "{}", body.mass.mass_kg);
+    let bytes = write_checkpoint(&sim, &p);
+    let (back, _) = read_checkpoint(&bytes).expect("loads with the same materials");
+    assert_eq!(back.digest(), sim.digest());
+}

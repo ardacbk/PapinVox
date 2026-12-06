@@ -5,11 +5,11 @@
 
 use std::collections::HashSet;
 
-use glam::{IVec3, Vec2, Vec3};
+use glam::{IVec3, Vec2, Vec3, Vec4};
 use voxel_core::body::VoxelBody;
 use voxel_core::effects::Effects;
 use voxel_core::material::{ids, PLACEABLE};
-use voxel_core::player::Player;
+use voxel_core::player::{eye_height, Player};
 use voxel_core::raycast::{GpuGrid, Hit, Upload};
 use voxel_core::sim::{Command, Sim, DT};
 use voxel_core::world::{EditShape, MaterialId, World, AIR, BRICK, CHUNK};
@@ -21,6 +21,10 @@ use crate::Game;
 
 /// While a mouse button is held, one edit every this many ticks.
 const EDIT_REPEAT_TICKS: u64 = 8;
+/// Grass stays bent behind the player this long, seconds.
+const TRAIL_S: f32 = 2.0;
+/// How many grass pushers the renderer takes.
+const MAX_PUSHERS: usize = voxel_render::effects::MAX_PUSHERS;
 
 /// Keys and buttons held now, and what the mouse did this frame.
 #[derive(Clone, Debug, Default)]
@@ -45,6 +49,19 @@ impl Input {
     pub fn button(&self, b: MouseButton) -> bool {
         self.buttons.contains(&b)
     }
+    /// Hold or let go of a key without running any key handler (scripted
+    /// input: the built-in movement reads held keys every tick).
+    pub fn set_key(&mut self, key: KeyCode, down: bool) {
+        if down {
+            self.keys.insert(key);
+        } else {
+            self.keys.remove(&key);
+        }
+    }
+    /// Let go of every key.
+    pub fn clear_keys(&mut self) {
+        self.keys.clear();
+    }
     /// Forget every held key and button (the window lost focus).
     pub fn release_all(&mut self) {
         self.keys.clear();
@@ -60,20 +77,29 @@ pub struct Controls {
     /// Mouse look; WASD to move, Space to jump (or rise), C or Ctrl to crouch
     /// (or sink), Shift to run, F to switch between walking and flying.
     pub movement: bool,
-    /// Left button digs, right button places the selected material, the
-    /// wheel picks the material.
+    /// Left button digs (also into moving bodies), right button places the
+    /// selected material; the wheel or 1–9 pick the material, `[` and `]`
+    /// change the brush, Ctrl+Z undoes the last edit.
     pub editing: bool,
+    /// E picks up the loose piece under the crosshair (or drops it), the left
+    /// button throws it, the wheel moves it nearer or further.
+    pub carrying: bool,
     /// Materials the right button places, in hotbar order (at most 9 are shown).
     pub materials: Vec<MaterialId>,
     /// Index into `materials`.
     pub selected: usize,
     /// Brush radius in cells (0: a single cell).
     pub brush: i32,
+    /// Largest brush radius `]` reaches, cells.
+    pub max_brush: i32,
+    /// Cube brush instead of a sphere.
+    pub cube_brush: bool,
     /// How far the crosshair reaches, metres.
     pub reach_m: f32,
     /// Radians per pixel of mouse movement.
     pub look_speed: f32,
-    /// Walking speed, metres per second (running is 1.6 times faster).
+    /// Walking speed, metres per second (Shift runs 1.6 times faster,
+    /// crouching is 0.45 times as fast).
     pub walk_speed: f32,
     /// Flying speed, metres per second (Shift: 3.5 times faster).
     pub fly_speed: f32,
@@ -84,15 +110,50 @@ impl Default for Controls {
         Self {
             movement: true,
             editing: true,
+            carrying: true,
             materials: PLACEABLE.to_vec(),
             selected: 0,
             brush: 2 * voxel_core::res(),
+            max_brush: 8 * voxel_core::res(),
+            cube_brush: false,
             reach_m: 16.0,
             look_speed: 0.0025,
             walk_speed: 4.0,
             fly_speed: 4.5,
         }
     }
+}
+
+/// What a game asks of the renderer; the window layer carries it out before
+/// the next frame and clears it.
+#[derive(Clone, Debug, Default)]
+pub struct ViewRequests {
+    /// Trace at this share of the output size (0.25..=1).
+    pub render_scale: Option<f32>,
+    /// Wait for the display (window only).
+    pub vsync: Option<bool>,
+    /// Appearance recipes on, or the plain catalog colours.
+    pub looks_enabled: Option<bool>,
+    /// Forget the blended history (after a jump or a change of look).
+    pub reset_history: bool,
+    /// Build the renderer again from the grid (after the grid was replaced).
+    pub rebuild: bool,
+    /// Drop every live particle.
+    pub clear_effects: bool,
+}
+
+/// What the renderer reports back each frame.
+#[derive(Clone, Debug, Default)]
+pub struct GpuInfo {
+    /// Adapter name and backend.
+    pub adapter: String,
+    /// Size the trace runs at.
+    pub internal_size: (u32, u32),
+    /// Bytes uploaded for the last frame.
+    pub upload_bytes: u64,
+    pub render_scale: f32,
+    pub vsync: bool,
+    pub looks_enabled: bool,
 }
 
 /// Everything a game reaches through its hooks: the simulation (world,
@@ -115,29 +176,37 @@ pub struct Engine {
     pub controls: Controls,
     /// Shown in the window title.
     pub status: String,
+    /// The piece being carried: its body id and how far ahead, in cells.
+    pub held: Option<(u64, f32)>,
+    /// Op ids of the edits made through [`Engine::edit`], newest last
+    /// (Ctrl+Z undoes from the end).
+    pub history: Vec<u64>,
+    /// Requests to the renderer, carried out before the next frame.
+    pub view: ViewRequests,
+    /// What the renderer reported for the last frame.
+    pub gpu_info: GpuInfo,
     grid: GpuGrid,
     uploads: Vec<Upload>,
     size: IVec3,
     next_op: u64,
     last_edit_tick: u64,
     time: f32,
+    /// Where the walking player stepped lately (feet, seconds).
+    trail: Vec<(Vec3, f32)>,
 }
 
 impl Engine {
     /// Take over a built world. Its chunks must have non-negative
     /// coordinates; the world is the box from the origin to the furthest one.
     pub fn new(world: World) -> Result<Self, String> {
-        let mut hi = IVec3::splat(-1);
-        for &c in world.chunk_coords() {
-            if c.min_element() < 0 {
-                return Err(format!("chunk {c} has a negative coordinate; build the world from the origin up"));
-            }
-            hi = hi.max(c);
-        }
-        if hi.min_element() < 0 {
-            return Err("the world has no chunks".into());
-        }
-        let chunks = hi + IVec3::ONE;
+        let chunks = Self::extent(&world)?;
+        Ok(Self::with_chunks(world, chunks))
+    }
+
+    /// Take over a world of `chunks` chunks from the origin, some of which
+    /// may be missing (empty air), as [`voxel_core::gen::generate_world`]
+    /// leaves them.
+    pub fn with_chunks(world: World, chunks: IVec3) -> Self {
         let grid = GpuGrid::from_world(&world, IVec3::ZERO, chunks * (CHUNK / BRICK));
         let mut sim = Sim::new(world);
         sim.world.clear_dirty();
@@ -151,19 +220,39 @@ impl Engine {
             input: Input::default(),
             controls: Controls::default(),
             status: String::new(),
+            held: None,
+            history: Vec::new(),
+            view: ViewRequests::default(),
+            gpu_info: GpuInfo::default(),
             grid,
             uploads: Vec::new(),
             size,
             next_op: 1,
             last_edit_tick: 0,
             time: 0.0,
+            trail: Vec::new(),
         };
         // above the middle of the world, looking along +X
         let (cx, cz) = (size.x / 2, size.z / 2);
         let ground = e.surface_y(cx, cz).unwrap_or(0) as f32;
         let at = Vec3::new(cx as f32 + 0.5, ground + 3.0 * Self::cells_per_metre(), cz as f32 + 0.5);
         e.camera = Camera::look_at(at, at + Vec3::new(1.0, -0.2, 0.0), 70.0);
-        Ok(e)
+        e
+    }
+
+    /// Size in chunks of a world that starts at the origin.
+    fn extent(world: &World) -> Result<IVec3, String> {
+        let mut hi = IVec3::splat(-1);
+        for &c in world.chunk_coords() {
+            if c.min_element() < 0 {
+                return Err(format!("chunk {c} has a negative coordinate; build the world from the origin up"));
+            }
+            hi = hi.max(c);
+        }
+        if hi.min_element() < 0 {
+            return Err("the world has no chunks".into());
+        }
+        Ok(hi + IVec3::ONE)
     }
 
     /// Cells in one metre at the current resolution ([`voxel_core::set_res`]).
@@ -187,6 +276,19 @@ impl Engine {
         &self.grid
     }
 
+    /// The GPU mirror, to update by hand (tools that drive the renderer
+    /// themselves). Changes made here are not sent to the window's renderer.
+    pub fn grid_mut(&mut self) -> &mut GpuGrid {
+        &mut self.grid
+    }
+
+    /// A fresh op id for a command submitted by hand.
+    pub fn next_op(&mut self) -> u64 {
+        let id = self.next_op;
+        self.next_op += 1;
+        id
+    }
+
     /// Height of the top non-air cell of the column, if there is one.
     pub fn surface_y(&self, x: i32, z: i32) -> Option<i32> {
         (0..self.size.y).rev().find(|&y| self.sim.world.material(IVec3::new(x, y, z)) != AIR)
@@ -200,30 +302,43 @@ impl Engine {
     }
 
     /// The nearest moving body under the crosshair within `reach_m` metres:
-    /// its id and distance in cells.
-    pub fn pick_body(&self, reach_m: f32) -> Option<(u64, f32)> {
+    /// its id, the distance in cells and the world cell holding the hit
+    /// cell's centre.
+    pub fn pick_body(&self, reach_m: f32) -> Option<(u64, f32, IVec3)> {
         let (o, d) = (self.camera.pos, self.camera.forward());
         let reach = reach_m * Self::cells_per_metre();
-        self.sim.bodies.iter().filter_map(|b| b.raycast(o, d, reach).map(|h| (b.id, h.t))).min_by(|a, b| a.1.total_cmp(&b.1))
+        self.sim
+            .bodies
+            .iter()
+            .filter_map(|b| b.raycast(o, d, reach).map(|h| (b.id, h.t, b.to_world(h.local_cell.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3())))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// The world cell under the crosshair if no body is in front of it.
+    fn pick_unblocked(&self) -> Option<Hit> {
+        let reach = self.controls.reach_m;
+        let h = self.pick(reach)?;
+        self.pick_body(reach).is_none_or(|(_, bt, _)| bt >= h.t).then_some(h)
     }
 
     /// Fill `shape` with `material` (AIR digs) on the next tick. Effects are
-    /// emitted and the edit is recorded like any other command. Returns the
-    /// op id, which [`Engine::undo`] takes.
+    /// emitted and the edit is recorded like any other command, and in
+    /// [`Engine::history`]. Returns the op id, which [`Engine::undo`] takes.
     pub fn edit(&mut self, shape: EditShape, material: MaterialId) -> u64 {
         if material == AIR {
             self.effects.dig(&self.sim.world, &shape);
         } else {
             self.effects.place(&self.sim.world, &shape, material);
         }
-        let op_id = self.op();
+        let op_id = self.next_op();
         self.sim.submit(Command::Edit { op_id, shape, material });
+        self.history.push(op_id);
         op_id
     }
 
     /// Revert the cells an earlier edit changed that still hold its values.
     pub fn undo(&mut self, target: u64) -> u64 {
-        let op_id = self.op();
+        let op_id = self.next_op();
         self.sim.submit(Command::Undo { op_id, target });
         op_id
     }
@@ -250,9 +365,64 @@ impl Engine {
         self.player = Some(pl);
     }
 
+    /// Put a walking player on the nearest dry ground under the camera,
+    /// looking the same way.
+    pub fn walk_from_camera(&mut self) {
+        let c = self.camera.pos;
+        let step = 0.5 * Self::cells_per_metre();
+        let at = (0..400)
+            .map(|k| {
+                let (a, d) = (k as f32 * 2.399_963, step * (k as f32).sqrt());
+                Vec3::new(c.x + a.cos() * d, c.y, c.z + a.sin() * d)
+            })
+            .find(|p| self.surface_y(p.x as i32, p.z as i32).is_some_and(|y| self.sim.world.material(IVec3::new(p.x as i32, y, p.z as i32)) != ids::WATER))
+            .unwrap_or(c);
+        self.walk_at(at.x, at.z);
+    }
+
     /// Stop walking: the camera flies freely from where the eye was.
     pub fn fly(&mut self) {
         self.player = None;
+    }
+
+    /// Replace the simulation (a loaded save). `fresh`: the chunks that differ
+    /// from the running world, when the save was loaded over it; `None`
+    /// rebuilds the whole GPU mirror. Undo history and the carried piece are
+    /// dropped, particles cleared.
+    pub fn replace_sim(&mut self, mut sim: Sim, fresh: Option<Vec<IVec3>>) {
+        self.next_op = sim
+            .log
+            .iter()
+            .filter_map(|c| match c.cmd {
+                Command::Edit { op_id, .. } | Command::Undo { op_id, .. } => Some(op_id),
+                Command::Push { .. } | Command::Hold { .. } | Command::Throw { .. } => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.history.clear();
+        self.held = None;
+        self.effects = Effects::new();
+        self.view.clear_effects = true;
+        sim.world.clear_dirty();
+        self.sim = sim;
+        match fresh {
+            Some(chunks) => {
+                let bricks: Vec<IVec3> = chunks.iter().flat_map(|&c| (0..64).map(move |i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16))).collect();
+                let up = self.grid.update(&self.sim.world, &bricks);
+                self.uploads.push(up);
+                self.view.reset_history = true;
+            }
+            None => {
+                let chunks = self.size / CHUNK;
+                self.grid = GpuGrid::from_world(&self.sim.world, IVec3::ZERO, chunks * (CHUNK / BRICK));
+                self.uploads.clear();
+                self.view.rebuild = true;
+            }
+        }
+        if let Some(up) = self.grid.set_bodies(&self.sim.bodies) {
+            self.uploads.push(up);
+        }
     }
 
     /// Uploads for the GPU mirror since the last call (the window layer
@@ -261,27 +431,30 @@ impl Engine {
         std::mem::take(&mut self.uploads)
     }
 
-    fn op(&mut self) -> u64 {
-        let id = self.next_op;
-        self.next_op += 1;
-        id
-    }
-
     /// One fixed tick (1/60 s): repeated edits from held buttons,
-    /// [`Game::tick`], movement, the simulation step, then the GPU mirror.
+    /// [`Game::tick`], movement and carrying, the simulation step, then the
+    /// GPU mirror.
     pub fn step<G: Game>(&mut self, game: &mut G) {
-        if self.controls.editing && self.input.captured && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS {
+        if self.controls.editing && self.input.captured && self.held.is_none() && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS {
             if self.input.button(MouseButton::Left) {
-                self.builtin_edit(true);
+                self.use_tool(true);
             } else if self.input.button(MouseButton::Right) {
-                self.builtin_edit(false);
+                self.use_tool(false);
             }
         }
         game.tick(self);
         if self.controls.movement {
             self.movement(DT as f32);
         }
+        self.carry();
         self.sim.step();
+        self.sync_grid();
+    }
+
+    /// Bring the GPU mirror up to date with the world and the bodies (done
+    /// after every [`Engine::step`]; call it after stepping `sim` by hand).
+    /// The changes wait in [`Engine::take_uploads`].
+    pub fn sync_grid(&mut self) {
         self.time = self.sim.tick as f32 * DT as f32;
         let dirty = self.sim.world.drain_dirty_bricks();
         if !dirty.is_empty() {
@@ -293,24 +466,28 @@ impl Engine {
         }
     }
 
-    /// Per-frame work after the ticks: mouse look, the material wheel,
-    /// particle bookkeeping, the crosshair and [`Game::frame`].
+    /// Per-frame work after the ticks: mouse look, the wheel, particle
+    /// bookkeeping, the crosshair and [`Game::frame`].
     pub fn frame<G: Game>(&mut self, game: &mut G, dt: f32) {
         if self.controls.movement && self.input.captured {
             let k = self.controls.look_speed;
             self.camera.yaw += self.input.look.x * k;
             self.camera.pitch = (self.camera.pitch - self.input.look.y * k).clamp(-1.55, 1.55);
         }
-        let n = self.controls.materials.len();
-        if self.controls.editing && self.input.wheel != 0.0 && n > 0 {
-            let d = -self.input.wheel.signum() as i32;
-            self.controls.selected = (self.controls.selected as i32 + d).rem_euclid(n as i32) as usize;
+        if self.input.wheel != 0.0 {
+            let cpm = Self::cells_per_metre();
+            if let (Some((_, dist)), true) = (&mut self.held, self.controls.carrying) {
+                *dist = (*dist + self.input.wheel * 0.25 * cpm).clamp(0.9 * cpm, 4.0 * cpm);
+            } else if self.controls.editing && !self.controls.materials.is_empty() {
+                let n = self.controls.materials.len() as i32;
+                self.controls.selected = (self.controls.selected as i32 - self.input.wheel.signum() as i32).rem_euclid(n) as usize;
+            }
         }
         self.effects.update(&mut self.sim);
         self.settings.dt = dt.min(0.1);
         self.settings.time = self.time;
         if self.controls.editing {
-            self.settings.selected = self.pick(self.controls.reach_m).map(|h| (h.cell, h.normal));
+            self.settings.selected = self.pick_unblocked().map(|h| (h.cell, h.normal));
             self.settings.brush_radius = self.controls.brush.max(0);
             let shown: Vec<MaterialId> = self.controls.materials.iter().copied().take(9).collect();
             self.settings.hotbar = (!shown.is_empty()).then(|| (shown, self.controls.selected.min(8)));
@@ -325,52 +502,120 @@ impl Engine {
 
     /// A key went down or up: the built-in keys, then [`Game::key`].
     pub fn key<G: Game>(&mut self, game: &mut G, key: KeyCode, pressed: bool) {
+        self.input.set_key(key, pressed);
         if pressed {
-            self.input.keys.insert(key);
-        } else {
-            self.input.keys.remove(&key);
-        }
-        if pressed && key == KeyCode::Escape {
-            self.input.captured = false;
-        }
-        if pressed && self.controls.movement && key == KeyCode::KeyF {
-            if self.player.is_some() {
-                self.fly();
-            } else {
-                let p = self.camera.pos;
-                self.walk_at(p.x, p.z);
-            }
+            self.builtin_key(key);
         }
         game.key(self, key, pressed);
     }
 
-    /// A mouse button went down or up: the built-in edit, then [`Game::mouse`].
+    fn builtin_key(&mut self, key: KeyCode) {
+        if key == KeyCode::Escape {
+            self.input.captured = false;
+        }
+        if self.controls.movement && key == KeyCode::KeyF {
+            if self.player.take().is_some() {
+                self.status = "flying".into();
+            } else {
+                // from where the eye is: it falls to the ground below
+                let mut pl = Player::new(self.camera.pos - Vec3::Y * eye_height());
+                let mut n = 0;
+                while pl.collides_at(&self.sim.world, pl.pos) && n < 400 {
+                    pl.pos.y += 1.0;
+                    n += 1;
+                }
+                self.player = Some(pl);
+                self.status = "walking".into();
+            }
+        }
+        if self.controls.carrying && key == KeyCode::KeyE {
+            self.grab();
+        }
+        if !self.controls.editing {
+            return;
+        }
+        let digits = [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        if let Some(i) = digits.iter().position(|&d| d == key).filter(|&i| i < self.controls.materials.len()) {
+            self.controls.selected = i;
+        }
+        match key {
+            KeyCode::BracketLeft => self.controls.brush = (self.controls.brush - 1).max(0),
+            KeyCode::BracketRight => self.controls.brush = (self.controls.brush + 1).min(self.controls.max_brush),
+            KeyCode::KeyZ if self.input.down(KeyCode::ControlLeft) || self.input.down(KeyCode::ControlRight) => {
+                if let Some(target) = self.history.pop() {
+                    self.undo(target);
+                    self.status = format!("undone: op {target}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A mouse button went down or up: the built-in edit or throw, then
+    /// [`Game::mouse`].
     pub fn mouse<G: Game>(&mut self, game: &mut G, button: MouseButton, pressed: bool) {
         if pressed {
             self.input.buttons.insert(button);
         } else {
             self.input.buttons.remove(&button);
         }
-        if pressed && self.controls.editing && self.input.captured {
-            match button {
-                MouseButton::Left => self.builtin_edit(true),
-                MouseButton::Right => self.builtin_edit(false),
-                _ => {}
+        if pressed && self.input.captured {
+            if self.held.is_some() && self.controls.carrying {
+                if button == MouseButton::Left {
+                    self.throw();
+                }
+            } else if self.controls.editing {
+                match button {
+                    MouseButton::Left => self.use_tool(true),
+                    MouseButton::Right => self.use_tool(false),
+                    _ => {}
+                }
             }
         }
         game.mouse(self, button, pressed);
     }
 
-    fn builtin_edit(&mut self, dig: bool) {
+    /// Dig (or build with the selected material) at the crosshair with the
+    /// current brush, as the mouse buttons do. Digging reaches into a moving
+    /// body when one is in front.
+    pub fn use_tool(&mut self, dig: bool) {
         self.last_edit_tick = self.sim.tick;
+        let r = self.controls.brush;
+        let cube = self.controls.cube_brush;
+        let brush = |center: IVec3| {
+            if r <= 0 {
+                EditShape::Cell(center)
+            } else if cube {
+                EditShape::Box { min: center - IVec3::splat(r), max: center + IVec3::splat(r + 1) }
+            } else {
+                EditShape::Sphere { center, radius: r as f32 + 0.5 }
+            }
+        };
+        if let Some((_, bt, cell)) = self.pick_body(self.controls.reach_m) {
+            let world_t = self.grid.raycast(self.camera.pos, self.camera.forward(), 4096).hit().map_or(f32::MAX, |h| h.t);
+            if bt < world_t {
+                if dig {
+                    self.edit(brush(cell), AIR);
+                }
+                return;
+            }
+        }
         let Some(h) = self.pick(self.controls.reach_m) else { return };
-        let material = if dig { AIR } else { self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE) };
-        let center = if dig { h.cell } else { h.cell + h.normal };
         if !dig && h.normal == IVec3::ZERO {
             return;
         }
-        let r = self.controls.brush;
-        let shape = if r <= 0 { EditShape::Cell(center) } else { EditShape::Sphere { center, radius: r as f32 + 0.5 } };
+        let material = if dig { AIR } else { self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE) };
+        let shape = brush(if dig { h.cell } else { h.cell + h.normal });
         if !dig {
             // never inside the camera or the player
             let cells = shape.cells();
@@ -379,6 +624,109 @@ impl Engine {
             }
         }
         self.edit(shape, material);
+    }
+
+    /// Pick up the loose piece under the crosshair (within 3.5 m), or drop
+    /// the one in hand. Pieces too heavy to lift are dragged.
+    pub fn grab(&mut self) {
+        if self.held.take().is_some() {
+            self.status = "dropped".into();
+            return;
+        }
+        let cpm = Self::cells_per_metre();
+        let Some((id, t, _)) = self.pick_body(3.5) else {
+            self.status = "no loose piece within reach".into();
+            return;
+        };
+        let world_t = self.grid.raycast(self.camera.pos, self.camera.forward(), 4096).hit().map_or(f32::MAX, |h| h.t);
+        if world_t < t {
+            return;
+        }
+        let Some(b) = self.sim.bodies.iter().find(|b| b.id == id) else { return };
+        let kg = b.mass.mass_kg;
+        if kg > voxel_core::physics::HOLD_MAX_KG * 8.0 {
+            self.status = format!("too heavy ({kg:.0} kg)");
+            return;
+        }
+        // far enough ahead that it does not touch the player
+        let (lo, hi) = b.world_aabb();
+        let half = ((hi - lo) * 0.5).max_element();
+        let dist = (half + 0.7 * cpm).clamp(1.1 * cpm, 4.0 * cpm);
+        self.held = Some((id, dist));
+        self.status = if kg > voxel_core::physics::HOLD_MAX_KG {
+            format!("dragging: {kg:.0} kg (too heavy to lift)")
+        } else {
+            format!("holding: {kg:.1} kg (left click throws, E drops, wheel nearer/further)")
+        };
+    }
+
+    /// Throw the carried piece where the camera looks.
+    pub fn throw(&mut self) {
+        let Some((id, _)) = self.held.take() else { return };
+        self.sim.submit(Command::Throw { body: id, dir: self.camera.forward(), speed: 12.0 });
+        self.status = "thrown".into();
+    }
+
+    /// Each tick: hold the carried piece in front of the eye (short of any
+    /// terrain in between); drop it when it is gone, stuck far from the hand
+    /// or under the player's feet.
+    fn carry(&mut self) {
+        let Some((id, dist)) = self.held else { return };
+        let Some(b) = self.sim.bodies.iter().find(|b| b.id == id) else {
+            self.held = None;
+            return;
+        };
+        let cpm = Self::cells_per_metre();
+        let (o, d) = (self.camera.pos, self.camera.forward());
+        let wall = self.grid.raycast(o, d, 4096).hit().map_or(f32::MAX, |h| h.t);
+        let (lo, hi) = b.world_aabb();
+        let half = ((hi - lo) * 0.5).max_element();
+        let reach = dist.min(wall - half.min(dist * 0.5)).max(0.6 * cpm);
+        let target = o + d * reach;
+        let under_feet = self.player.as_ref().is_some_and(|pl| {
+            let (fa, fb) = pl.feet_box();
+            fa.x < hi.x && fb.x > lo.x && fa.z < hi.z && fb.z > lo.z && fa.y < hi.y + 1.0 && fb.y > lo.y
+        });
+        if b.com_world().distance(target) > 2.5 * cpm || under_feet {
+            self.held = None;
+            self.status = "slipped out of hand".into();
+            return;
+        }
+        self.sim.submit(Command::Hold { body: id, target });
+    }
+
+    /// What bends the grass this frame (global cells, radius): the walking
+    /// player, its trail fading over two seconds, and bodies lying or moving
+    /// near the camera, nearest first. `now` in seconds.
+    pub fn grass_pushers(&mut self, now: f32) -> Vec<Vec4> {
+        let cpm = Self::cells_per_metre();
+        let mut out = Vec::new();
+        if let Some(p) = &self.player {
+            if self.trail.last().is_none_or(|(q, _)| q.distance(p.pos) > 0.2 * cpm) {
+                self.trail.push((p.pos, now));
+            }
+            out.push(p.pos.extend(0.4 * cpm));
+        }
+        self.trail.retain(|(_, t)| now - *t < TRAIL_S && now >= *t);
+        for (q, t) in self.trail.iter().rev() {
+            out.push(q.extend(0.35 * cpm * (1.0 - (now - t) / TRAIL_S)));
+        }
+        let cam = self.camera.pos;
+        let mut bodies: Vec<Vec4> = self
+            .sim
+            .bodies
+            .iter()
+            .filter_map(|b| {
+                let (lo, hi) = b.world_aabb();
+                let c = (lo + hi) * 0.5;
+                let r = ((hi.x - lo.x).max(hi.z - lo.z) * 0.6).max(0.15 * cpm);
+                (c.distance(cam) < 15.0 * cpm).then(|| Vec3::new(c.x, lo.y, c.z).extend(r))
+            })
+            .collect();
+        bodies.sort_by(|a, b| a.truncate().distance(cam).total_cmp(&b.truncate().distance(cam)));
+        out.extend(bodies);
+        out.truncate(MAX_PUSHERS);
+        out
     }
 
     fn movement(&mut self, dt: f32) {
@@ -402,6 +750,7 @@ impl Engine {
         let crouch = k(KeyCode::KeyC) || k(KeyCode::ControlLeft);
         let run = k(KeyCode::ShiftLeft);
         let cpm = Self::cells_per_metre();
+        let held = self.held.map(|h| h.0);
         if let Some(pl) = &mut self.player {
             self.sim.player_crouch(pl, crouch);
             let speed = self.controls.walk_speed
@@ -414,7 +763,8 @@ impl Engine {
                 };
             let wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * speed * cpm;
             self.sim.player_step(pl, wish, jump, dt);
-            if let Some(push) = self.sim.push_contact(pl, wish) {
+            // leaning on a loose piece pushes it (not the one in hand)
+            if let Some(push) = self.sim.push_contact(pl, wish).filter(|c| !matches!(c, Command::Push { body, .. } if Some(*body) == held)) {
                 self.sim.submit(push);
             }
             // the eye follows steps and crouching smoothly, never more than 30 cm behind

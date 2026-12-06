@@ -15,14 +15,14 @@ use voxel_core::material::ids;
 
 /// Trunks around a point at chest height (a 10 × 10 m square, 0.8 m steps).
 pub(crate) fn woods_score(app: &App, x: f32, z: f32) -> i32 {
-    let m = 10.0 * app.params.res as f32;
-    let ground = |x: f32, z: f32| voxel_core::gen::column(&app.params, x as i32, z as i32).0 as f32;
+    let m = 10.0 * app.demo.params.res as f32;
+    let ground = |x: f32, z: f32| voxel_core::gen::column(&app.demo.params, x as i32, z as i32).0 as f32;
     let mut n = 0;
     for dz in -6..=6 {
         for dx in -6..=6 {
             let q = Vec3::new(x + dx as f32 * 0.8 * m, 0.0, z + dz as f32 * 0.8 * m);
             let y = ground(q.x, q.z) + 1.2 * m;
-            n += is_wood(app.sim.world.material(IVec3::new(q.x as i32, y as i32, q.z as i32))) as i32;
+            n += is_wood(app.e.sim.world.material(IVec3::new(q.x as i32, y as i32, q.z as i32))) as i32;
         }
     }
     n
@@ -34,13 +34,13 @@ pub(crate) fn is_wood(m: u16) -> bool {
 
 /// The densest woods: (score, point on the ground).
 pub(crate) fn densest_woods(app: &App) -> (i32, Vec3) {
-    let size = (app.params.chunks * 32).as_vec3();
-    let m = 10.0 * app.params.res as f32;
+    let size = (app.demo.params.chunks * 32).as_vec3();
+    let m = 10.0 * app.demo.params.res as f32;
     let mut best = (0, Vec3::ZERO);
     for k in 0..400 {
         let (x, z) = (size.x * (0.15 + 0.7 * (k % 20) as f32 / 19.0), size.z * (0.15 + 0.7 * (k / 20) as f32 / 19.0));
-        let g = voxel_core::gen::column(&app.params, x as i32, z as i32).0 as f32;
-        if app.sim.world.material(Vec3::new(x, g + 1.6 * m, z).as_ivec3()) != AIR {
+        let g = voxel_core::gen::column(&app.demo.params, x as i32, z as i32).0 as f32;
+        if app.e.sim.world.material(Vec3::new(x, g + 1.6 * m, z).as_ivec3()) != AIR {
             continue;
         }
         let n = woods_score(app, x, z);
@@ -97,49 +97,14 @@ struct Pending {
 
 pub(crate) fn play(record: Option<&str>) {
     let mut app = App::new();
-    let r = app.params.res;
+    let r = app.demo.params.res;
     let m = 10.0 * r as f32; // cells per metre
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = pollster::block_on(
-        instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
-    )
-    .expect("adapter");
-    let info = adapter.get_info();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
-            required_limits: adapter.limits(),
-            memory_hints: Default::default(),
-        },
-        None,
-    ))
-    .expect("device");
     let (w, h) = (1920u32, 1080u32);
-    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("play"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: fmt,
-        width: w,
-        height: h,
-        present_mode: wgpu::PresentMode::AutoNoVsync,
-        desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        view_formats: vec![],
-    };
-    let renderer = Renderer::new(&device, &queue, fmt, &app.grid, (w, h));
+    let config = voxel_app::Config { looks: app.demo.looks_path.clone(), ..voxel_app::Config::default() };
+    let mut off = voxel_app::Offscreen::new(&mut app.e, (w, h), &config).expect("offscreen renderer");
+    let info = off.gfx.adapter_info.clone();
     println!(
-        "play: {} ({:?}, {} {}), {w}x{h}, voxel {} cm, kaynak {}",
+        "play: {} ({:?}, {} {}), {w}x{h}, voxel {} cm, source {}",
         info.name,
         info.backend,
         info.driver,
@@ -147,19 +112,15 @@ pub(crate) fn play(record: Option<&str>) {
         voxel_core::voxel_size_m() * 100.0,
         source_id()
     );
-    app.gpu = Some(Gpu { target: Target::Offscreen { tex }, device, queue, config, renderer, adapter_info: info });
-    app.looks_applied = None;
-    app.sync_looks();
-    app.captured = true;
-    // VOX_SHAFTS=0: without the haze and light shafts (to measure them)
-    app.settings.shafts = std::env::var("VOX_SHAFTS").map_or(true, |v| v != "0");
+    app.e.input.captured = true;
+    app.e.settings.shafts = std::env::var("VOX_SHAFTS").map_or(true, |v| v != "0");
     // VOX_BLOOM=0: without the bloom
-    app.settings.bloom = std::env::var("VOX_BLOOM").map_or(true, |v| v != "0");
+    app.e.settings.bloom = std::env::var("VOX_BLOOM").map_or(true, |v| v != "0");
 
     // the route: the densest woods, a tree there, an open start 20–30 m away
     // whose straight way in stays out of the water
-    let wl = app.params.wl() as f32;
-    let ground = |app: &App, x: f32, z: f32| voxel_core::gen::column(&app.params, x as i32, z as i32).0 as f32;
+    let wl = app.demo.params.wl() as f32;
+    let ground = |app: &App, x: f32, z: f32| voxel_core::gen::column(&app.demo.params, x as i32, z as i32).0 as f32;
     let (score, woods) = densest_woods(&app);
     let mut tree = None;
     for dz in -(6.0 * m) as i32..=(6.0 * m) as i32 {
@@ -167,7 +128,7 @@ pub(crate) fn play(record: Option<&str>) {
             let (x, z) = (woods.x + dx as f32, woods.z + dz as f32);
             let q = IVec3::new(x as i32, (ground(&app, x, z) + 1.0 * m) as i32, z as i32);
             let d = ((dx * dx + dz * dz) as f32).sqrt();
-            if d > 1.5 * m && is_wood(app.sim.world.material(q)) && tree.is_none_or(|(bd, _)| d < bd) {
+            if d > 1.5 * m && is_wood(app.e.sim.world.material(q)) && tree.is_none_or(|(bd, _)| d < bd) {
                 tree = Some((d, q.as_vec3()));
             }
         }
@@ -178,7 +139,7 @@ pub(crate) fn play(record: Option<&str>) {
         for k in 0..48 {
             let a = k as f32 * std::f32::consts::TAU / 48.0;
             let (x, z) = (woods.x + a.cos() * ring * m, woods.z + a.sin() * ring * m);
-            let size = (app.params.chunks * 32).as_vec3();
+            let size = (app.demo.params.chunks * 32).as_vec3();
             if x < 2.0 * m || z < 2.0 * m || x > size.x - 2.0 * m || z > size.z - 2.0 * m {
                 continue;
             }
@@ -203,26 +164,25 @@ pub(crate) fn play(record: Option<&str>) {
         tree.z / m
     );
     let mut pl = Player::new(start + Vec3::Y);
-    while pl.collides_at(&app.sim.world, pl.pos) {
+    while pl.collides_at(&app.e.sim.world, pl.pos) {
         pl.pos.y += 1.0;
     }
-    app.player = Some(pl);
-    app.cam = Camera::look_at(app.player.as_ref().unwrap().eye(), woods + Vec3::Y * 1.6 * m, 70.0);
+    app.e.player = Some(pl);
+    app.e.camera = Camera::look_at(app.e.player.as_ref().unwrap().eye(), woods + Vec3::Y * 1.6 * m, 70.0);
     // warm up: the first frames build the grass and fill the history
     for _ in 0..30 {
-        app.redraw();
-        app.gpu.as_ref().unwrap().device.poll(wgpu::Maintain::Wait);
+        off.frame(&mut app.e, &mut app.demo);
+        off.gfx.device.poll(wgpu::Maintain::Wait);
     }
-    app.clock = FixedClock::default();
-    app.last_frame = Instant::now();
+    off.reset_clock();
 
     let mut recs: Vec<FrameRec> = vec![];
     let mut pending: Vec<Pending> = vec![];
     let mut latencies: Vec<(&'static str, f64)> = vec![];
     let mut phase = Phase::Open;
-    let mut phase_t0 = app.sim.tick;
+    let mut phase_t0 = app.e.sim.tick;
     let mut stuck_s = 0.0f32;
-    let mut last_pos = (app.sim.tick, app.player.as_ref().unwrap().pos);
+    let mut last_pos = (app.e.sim.tick, app.e.player.as_ref().unwrap().pos);
     let mut jump_until = 0u64;
     // sidestepping around what is in the way: until when, and which side
     let mut side_until = 0u64;
@@ -239,17 +199,17 @@ pub(crate) fn play(record: Option<&str>) {
     });
     let mut frame_no = 0u32;
     loop {
-        let tick = app.sim.tick;
+        let tick = app.e.sim.tick;
         let secs = (tick - phase_t0) as f32 / 60.0;
-        let feet = app.player.as_ref().map_or(app.cam.pos, |p| p.pos);
-        let eye = app.cam.pos;
-        app.keys.clear();
+        let feet = app.e.player.as_ref().map_or(app.e.camera.pos, |p| p.pos);
+        let eye = app.e.camera.pos;
+        app.e.input.clear_keys();
         let mut next = None;
         let walk_to = |app: &mut App, to: Vec3| {
             let look = Camera::look_at(eye, to.with_y(eye.y), 70.0);
-            app.cam.yaw = look.yaw;
-            app.cam.pitch *= 0.9;
-            app.keys.insert(KeyCode::KeyW);
+            app.e.camera.yaw = look.yaw;
+            app.e.camera.pitch *= 0.9;
+            app.e.input.set_key(KeyCode::KeyW, true);
         };
         match phase {
             Phase::Open => {
@@ -266,19 +226,19 @@ pub(crate) fn play(record: Option<&str>) {
             }
             Phase::Turn => {
                 if secs == 0.0 {
-                    turn_yaw = app.cam.yaw;
+                    turn_yaw = app.e.camera.yaw;
                 }
-                app.cam.yaw = turn_yaw + std::f32::consts::TAU * (secs / 0.8).min(1.0);
+                app.e.camera.yaw = turn_yaw + std::f32::consts::TAU * (secs / 0.8).min(1.0);
                 if secs >= 1.2 {
                     next = Some(Phase::Dig);
                 }
             }
             Phase::Dig => {
                 // look at the ground two metres ahead, a click every 20 ticks
-                app.cam.pitch = -0.6;
+                app.e.camera.pitch = -0.6;
                 if tick >= next_dig && secs < 3.0 {
                     if let Some(hit) = app.pick() {
-                        app.edit(true);
+                        app.e.use_tool(true);
                         pending.push(Pending { label: "dig", cell: hit.cell, at: Instant::now() });
                     }
                     next_dig = tick + 20;
@@ -290,15 +250,15 @@ pub(crate) fn play(record: Option<&str>) {
             Phase::Cut => {
                 let aim = tree + Vec3::splat(0.5);
                 let look = Camera::look_at(eye, aim, 70.0);
-                app.cam.yaw = look.yaw;
-                app.cam.pitch = look.pitch;
+                app.e.camera.yaw = look.yaw;
+                app.e.camera.pitch = look.pitch;
                 if cut_at.is_none() {
                     // a bigger brush for the trunk (]), then one click
-                    let brush = std::mem::replace(&mut app.brush, 6 * r);
+                    let brush = std::mem::replace(&mut app.e.controls.brush, 6 * r);
                     let hit = app.pick();
-                    let what = hit.map(|h| app.sim.world.material(h.cell));
-                    app.edit(true);
-                    app.brush = brush;
+                    let what = hit.map(|h| app.e.sim.world.material(h.cell));
+                    app.e.use_tool(true);
+                    app.e.controls.brush = brush;
                     if let Some(h) = hit {
                         pending.push(Pending { label: "tree cut", cell: h.cell, at: Instant::now() });
                     }
@@ -308,13 +268,13 @@ pub(crate) fn play(record: Option<&str>) {
                         what.map(|m| catalog()[m as usize].key),
                         hit.map_or(0.0, |h| h.t / m)
                     );
-                    cut_at = Some((Instant::now(), app.sim.bodies.len()));
+                    cut_at = Some((Instant::now(), app.e.sim.bodies.len()));
                 }
                 if secs >= 4.0 {
                     // look up the cut trunk: is the crown gone?
                     let look = Camera::look_at(eye, aim + Vec3::Y * 2.5 * m, 70.0);
-                    app.cam.yaw = look.yaw;
-                    app.cam.pitch = look.pitch;
+                    app.e.camera.yaw = look.yaw;
+                    app.e.camera.pitch = look.pitch;
                 }
                 if secs >= 6.0 {
                     away_from = feet;
@@ -332,8 +292,8 @@ pub(crate) fn play(record: Option<&str>) {
                     walk_to(&mut app, tree);
                 } else {
                     let look = Camera::look_at(eye, tree, 70.0);
-                    app.cam.yaw = look.yaw;
-                    app.cam.pitch = look.pitch;
+                    app.e.camera.yaw = look.yaw;
+                    app.e.camera.pitch = look.pitch;
                 }
                 if secs >= 7.5 {
                     break;
@@ -342,7 +302,7 @@ pub(crate) fn play(record: Option<&str>) {
         }
         // a stuck walker does what a player does: jumps and steps aside,
         // the other side next time (the time counts against the route)
-        if app.keys.contains(&KeyCode::KeyW) {
+        if app.e.input.down(KeyCode::KeyW) {
             if tick >= last_pos.0 + 30 {
                 if feet.distance(last_pos.1) < 0.25 * m {
                     stuck_s += (tick - last_pos.0) as f32 / 60.0;
@@ -353,57 +313,57 @@ pub(crate) fn play(record: Option<&str>) {
                 last_pos = (tick, feet);
             }
             if tick < jump_until {
-                app.keys.insert(KeyCode::Space);
+                app.e.input.set_key(KeyCode::Space, true);
             }
             if tick < side_until {
-                app.keys.insert(if side_left { KeyCode::KeyA } else { KeyCode::KeyD });
+                app.e.input.set_key(if side_left { KeyCode::KeyA } else { KeyCode::KeyD }, true);
             }
         } else {
             last_pos = (tick, feet);
         }
         if let Some(n) = next {
             phase = n;
-            phase_t0 = app.sim.tick;
+            phase_t0 = app.e.sim.tick;
         }
 
         // one frame of the live loop, waited for
-        app.sim.counters.max_tick_us = 0;
-        let ticks0 = app.sim.tick;
-        let up0 = app.gpu.as_ref().unwrap().renderer.uploads.total_bytes;
+        app.e.sim.counters.max_tick_us = 0;
+        let ticks0 = app.e.sim.tick;
+        let up0 = off.gfx.renderer.uploads.total_bytes;
         let t = Instant::now();
-        app.redraw();
+        off.frame(&mut app.e, &mut app.demo);
         let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
-        let g = app.gpu.as_ref().unwrap();
+        let g = &off.gfx;
         g.device.poll(wgpu::Maintain::Wait);
         let ms = t.elapsed().as_secs_f64() * 1e3;
         let done = Instant::now();
         let gpu = g.renderer.pass_times(&g.device).unwrap_or_default();
         recs.push(FrameRec {
             phase,
-            t: (app.sim.tick - phase_t0) as f32 / 60.0,
+            t: (app.e.sim.tick - phase_t0) as f32 / 60.0,
             ms,
             cpu_ms,
             gpu,
-            ticks: app.sim.tick - ticks0,
-            tick_ms: app.sim.counters.max_tick_us as f64 / 1e3,
+            ticks: app.e.sim.tick - ticks0,
+            tick_ms: app.e.sim.counters.max_tick_us as f64 / 1e3,
             upload: g.renderer.uploads.total_bytes - up0,
-            bodies: app.sim.bodies.len(),
+            bodies: app.e.sim.bodies.len(),
         });
         pending.retain(|p| {
-            let seen = app.sim.world.material(p.cell) == AIR;
+            let seen = app.e.sim.world.material(p.cell) == AIR;
             if seen {
                 latencies.push((p.label, (done - p.at).as_secs_f64() * 1e3));
             }
             !seen
         });
         if let Some((at, n0)) = cut_at {
-            if app.sim.bodies.len() > n0 && !cut_report.contains("started to fall") {
+            if app.e.sim.bodies.len() > n0 && !cut_report.contains("started to fall") {
                 cut_report +=
-                    &format!(" | the crown started to fall {:.0} ms after the cut ({} bodies)", at.elapsed().as_secs_f64() * 1e3, app.sim.bodies.len() - n0);
+                    &format!(" | the crown started to fall {:.0} ms after the cut ({} bodies)", at.elapsed().as_secs_f64() * 1e3, app.e.sim.bodies.len() - n0);
             }
         }
         if let (Some(dir), true) = (&shots_dir, frame_no.is_multiple_of(3)) {
-            save_frame(g, &format!("{dir}/{:05}.bmp", frame_no / 3), w, h);
+            let _ = write_bmp(&format!("{dir}/{:05}.bmp", frame_no / 3), w, h, &off.read_rgba());
         }
         frame_no += 1;
         if recs.len() > 60 * 120 {
@@ -459,7 +419,7 @@ pub(crate) fn play(record: Option<&str>) {
         println!("edits never seen: {}", pending.len());
     }
     println!("{cut_report}");
-    let c = &app.sim.counters;
+    let c = &app.e.sim.counters;
     println!(
         "simulation: longest stages edit {:.2} ms, support {:.2} ms, water {:.2} ms, rigid bodies {:.2} ms; a support search waited at most {} ticks; searches out of budget {}",
         c.max_edit_us as f64 / 1e3,
@@ -496,34 +456,4 @@ pub(crate) fn play(record: Option<&str>) {
         Ok(_) => println!("frame records: {path}"),
         Err(e) => eprintln!("cannot write the csv: {e}"),
     }
-}
-
-/// Read the offscreen frame back and write it as a BMP.
-fn save_frame(g: &Gpu, path: &str, w: u32, h: u32) {
-    let Target::Offscreen { tex } = &g.target else { return };
-    let row = (w * 4).div_ceil(256) * 256;
-    let buf = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: (row * h) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-    );
-    g.queue.submit([enc.finish()]);
-    let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    g.device.poll(wgpu::Maintain::Wait);
-    let data = slice.get_mapped_range();
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        let s = (y * row) as usize;
-        rgba.extend_from_slice(&data[s..s + (w * 4) as usize]);
-    }
-    drop(data);
-    let _ = write_bmp(path, w, h, &rgba);
 }

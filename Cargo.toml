@@ -5,7 +5,7 @@ members = ["crates/voxel-core", "crates/voxel-render", "crates/voxel-app", "crat
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/ardacbk/PapinVox"
 rust-version = "1.92"
 keywords = ["voxel", "game-engine", "ray-tracing", "wgpu", "physics"]
