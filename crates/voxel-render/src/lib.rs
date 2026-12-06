@@ -60,8 +60,8 @@ struct TaaParams {
     jitter: [f32; 4],
 }
 
-/// Halton(2, 3) jitter in pixels, -0.5..0.5, 8-frame cycle.
-fn taa_jitter(frame: u32) -> (f32, f32) {
+/// Halton(2, 3) jitter in pixels, -0.5..0.5, over a `cycle`-frame cycle.
+fn taa_jitter(frame: u32, cycle: u32) -> (f32, f32) {
     let halton = |mut i: u32, b: u32| {
         let (mut f, mut r) = (1.0f32, 0.0f32);
         while i > 0 {
@@ -71,7 +71,7 @@ fn taa_jitter(frame: u32) -> (f32, f32) {
         }
         r
     };
-    let i = frame % 8 + 1;
+    let i = frame % cycle + 1;
     (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
 }
 
@@ -200,7 +200,138 @@ pub fn gpu_bodies(grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) -> Vec<GpuBody> 
         .collect()
 }
 
+/// World-space box of a body record (grid-local cells), padded a little.
+fn body_box(b: &GpuBody) -> (Vec3, Vec3) {
+    let h = glam::IVec3::new(b.dims[0], b.dims[1], b.dims[2]).as_vec3() * 4.0;
+    let r = [Vec3::from_slice(&b.r[0][..3]), Vec3::from_slice(&b.r[1][..3]), Vec3::from_slice(&b.r[2][..3])];
+    let c = Vec3::from_slice(&b.pos[..3]) + r[0] * h.x + r[1] * h.y + r[2] * h.z;
+    let e = r[0].abs() * h.x + r[1].abs() * h.y + r[2].abs() * h.z + Vec3::splat(0.01);
+    (c - e, c + e)
+}
+
+/// The body records followed by a bounding volume hierarchy over them (07),
+/// walked without a stack: nodes in depth-first order, node `k` is record
+/// `n + k`, `2n - 1` nodes, root first. `r[0]` = box min, w = body index for
+/// a leaf or -1; `r[1]` = box max, w = the node after this one's subtree
+/// (where the walk goes when the box is missed). Indices are small integers
+/// stored as floats (exact below 2^24).
+pub fn with_bvh(bodies: &[GpuBody]) -> Vec<GpuBody> {
+    let mut out = bodies.to_vec();
+    if bodies.is_empty() {
+        return out;
+    }
+    let boxes: Vec<(Vec3, Vec3)> = bodies.iter().map(body_box).collect();
+    let mut nodes: Vec<GpuBody> = Vec::with_capacity(2 * bodies.len() - 1);
+    let mut items: Vec<usize> = (0..bodies.len()).collect();
+    bvh_node(&boxes, &mut items, &mut nodes);
+    out.extend(nodes);
+    out
+}
+
+/// Append the subtree over `items` (one or more) in depth-first order.
+fn bvh_node(boxes: &[(Vec3, Vec3)], items: &mut [usize], nodes: &mut Vec<GpuBody>) {
+    let me = nodes.len();
+    let (lo, hi) = items.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |a, &i| (a.0.min(boxes[i].0), a.1.max(boxes[i].1)));
+    nodes.push(GpuBody { r: [lo.extend(-1.0).to_array(), hi.extend(0.0).to_array(), [0.0; 4]], pos: [0.0; 4], dims: [0; 4] });
+    if items.len() == 1 {
+        nodes[me].r[0][3] = items[0] as f32;
+    } else {
+        // split at the median along the widest spread of box centres
+        let (mut clo, mut chi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for &i in items.iter() {
+            let c = boxes[i].0 + boxes[i].1;
+            clo = clo.min(c);
+            chi = chi.max(c);
+        }
+        let ext = chi - clo;
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+        items.sort_by(|&a, &b| (boxes[a].0 + boxes[a].1)[axis].total_cmp(&(boxes[b].0 + boxes[b].1)[axis]).then(a.cmp(&b)));
+        let mid = items.len() / 2;
+        let (l, r) = items.split_at_mut(mid);
+        bvh_node(boxes, l, nodes);
+        bvh_node(boxes, r, nodes);
+    }
+    nodes[me].r[1][3] = nodes.len() as f32;
+}
+
+/// GPU time per pass of the last frame, in ms (0 for a pass that did not run).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassTimes {
+    pub trace: f64,
+    pub particles: f64,
+    pub taa: f64,
+    pub blit: f64,
+}
+
+impl PassTimes {
+    pub fn total(&self) -> f64 {
+        self.trace + self.particles + self.taa + self.blit
+    }
+}
+
+/// Timestamp queries around the frame's passes (when the device has
+/// `TIMESTAMP_QUERY`): two per pass, resolved into a buffer read back on demand.
+struct GpuTimer {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    period_ns: f32,
+    ran: [bool; TIMER_PASSES],
+}
+
+const TIMER_PASSES: usize = 4; // trace, particles, taa, blit
+
+impl GpuTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let n = (TIMER_PASSES * 2) as u32;
+        let size = n as u64 * 8;
+        Some(Self {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("pass times"), ty: wgpu::QueryType::Timestamp, count: n }),
+            resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pass times resolve"),
+                size,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            read: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pass times read"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            period_ns: queue.get_timestamp_period(),
+            ran: [false; TIMER_PASSES],
+        })
+    }
+
+    fn compute(&self, pass: usize) -> wgpu::ComputePassTimestampWrites<'_> {
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: Some(pass as u32 * 2),
+            end_of_pass_write_index: Some(pass as u32 * 2 + 1),
+        }
+    }
+
+    fn render(&self, pass: usize) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: Some(pass as u32 * 2),
+            end_of_pass_write_index: Some(pass as u32 * 2 + 1),
+        }
+    }
+}
+
 pub struct Renderer {
+    timer: Option<GpuTimer>,
     trace_pipeline: wgpu::ComputePipeline,
     trace_bgl: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
@@ -232,6 +363,8 @@ pub struct Renderer {
     trace_bg: wgpu::BindGroup,
     blit_bg: wgpu::BindGroup,
     pub internal_size: (u32, u32),
+    /// The window's size; TAA resolves to it when the trace runs smaller.
+    output_size: (u32, u32),
     pub render_scale: f32,
     grid_origin_cells: IVec3,
     grid_dims: IVec3,
@@ -531,7 +664,7 @@ impl Renderer {
         let scene_depth_view = make_scene_depth(device, internal_size);
         let zbuf_view = make_zbuf(device, internal_size);
         let ripples = Ripples::new(device);
-        let taa = Taa::new(device, internal_size, &hdr_view, &scene_depth_view, &sampler, &blit_bgl);
+        let taa = Taa::new(device, size, &hdr_view, &scene_depth_view, &sampler, &blit_bgl);
         let (trace_bg, blit_bg) = Self::bind_groups(
             device,
             &trace_bgl,
@@ -549,6 +682,7 @@ impl Renderer {
         let particle_bg = Self::particle_group(device, &particle_bgl, &params_buf, &scene_depth_view);
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
+            timer: GpuTimer::new(device, queue),
             trace_pipeline,
             trace_bgl,
             blit_pipeline,
@@ -576,6 +710,7 @@ impl Renderer {
             trace_bg,
             blit_bg,
             internal_size,
+            output_size: size,
             render_scale,
             grid_origin_cells: grid.origin_brick * 8,
             grid_dims: grid.dims,
@@ -652,10 +787,11 @@ impl Renderer {
         self.trace_bg = t;
         self.blit_bg = b;
         self.particle_bg = Self::particle_group(device, &self.particle_bgl, &self.params_buf, &self.scene_depth_view);
-        self.taa = Taa::new(device, self.internal_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
+        self.taa = Taa::new(device, self.output_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        self.output_size = (size.0.max(1), size.1.max(1));
         self.internal_size = (((size.0 as f32) * self.render_scale).max(1.0) as u32, ((size.1 as f32) * self.render_scale).max(1.0) as u32);
         self.hdr_view = make_hdr(device, self.internal_size.0, self.internal_size.1);
         self.scene_depth_view = make_scene_depth(device, self.internal_size);
@@ -721,12 +857,12 @@ impl Renderer {
     /// `poses` are (origin, rotation) in global cell units.
     pub fn set_body_poses(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) {
         let n = grid.body_slots.len().min(poses.len());
-        if n > self.body_capacity {
-            self.body_capacity = n.next_power_of_two();
+        let data = with_bvh(&gpu_bodies(grid, &poses[..n]));
+        if data.len() > self.body_capacity {
+            self.body_capacity = data.len().next_power_of_two();
             self.body_buf = body_buffer(device, self.body_capacity);
             self.rebind(device);
         }
-        let data = gpu_bodies(grid, &poses[..n]);
         if !data.is_empty() {
             queue.write_buffer(&self.body_buf, 0, bytemuck::cast_slice(&data));
         }
@@ -792,7 +928,9 @@ impl Renderer {
         let (f, r, u) = cam.basis();
         let o = cam.pos - self.grid_origin_cells.as_vec3();
         let taa_on = s.taa && s.debug_mode == 0;
-        let (jx, jy) = if taa_on { taa_jitter(frame) } else { (0.0, 0.0) };
+        // upscaling needs more sample positions per traced pixel
+        let cycle = if self.internal_size == self.output_size { 8 } else { 16 };
+        let (jx, jy) = if taa_on { taa_jitter(frame, cycle) } else { (0.0, 0.0) };
         let rows: CamRows = [[o.x, o.y, o.z, (cam.fov_y * 0.5).tan()], [f.x, f.y, f.z, aspect], [r.x, r.y, r.z, 0.0], [u.x, u.y, u.z, 0.0]];
         let (sel, sel_n) = match s.selected {
             Some((c, n)) => {
@@ -830,7 +968,8 @@ impl Renderer {
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&p));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         {
-            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: None });
+            let mut cp =
+                enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: self.timer.as_ref().map(|t| t.compute(0)) });
             cp.set_pipeline(&self.trace_pipeline);
             cp.set_bind_group(0, &self.trace_bg, &[]);
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
@@ -848,7 +987,7 @@ impl Renderer {
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.timer.as_ref().map(|t| t.render(1)),
                 occlusion_query_set: None,
             });
             rp.set_pipeline(&self.particle_pipeline);
@@ -861,10 +1000,11 @@ impl Renderer {
             let tp = TaaParams { cur: rows, prev: self.taa.prev.unwrap_or(rows), jitter: [jx, jy, TAA_BLEND, if valid { 1.0 } else { 0.0 }] };
             queue.write_buffer(&self.taa.params, 0, bytemuck::bytes_of(&tp));
             {
-                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("taa"), timestamp_writes: None });
+                let mut cp =
+                    enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("taa"), timestamp_writes: self.timer.as_ref().map(|t| t.compute(2)) });
                 cp.set_pipeline(&self.taa.pipeline);
                 cp.set_bind_group(0, &self.taa.bg, &[]);
-                cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
+                cp.dispatch_workgroups(self.taa.extent.width.div_ceil(8), self.taa.extent.height.div_ceil(8), 1);
             }
             enc.copy_texture_to_texture(self.taa.resolved.as_image_copy(), self.taa.history.as_image_copy(), self.taa.extent);
             self.taa.prev = Some(rows);
@@ -880,14 +1020,42 @@ impl Renderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self.timer.as_ref().map(|t| t.render(3)),
                 occlusion_query_set: None,
             });
             rp.set_pipeline(&self.blit_pipeline);
             rp.set_bind_group(0, if taa_on { &self.taa.blit_bg } else { &self.blit_bg }, &[]);
             rp.draw(0..3, 0..1);
         }
+        let particles_ran = self.particle_count > 0 && s.debug_mode == 0;
+        if let Some(t) = &self.timer {
+            // every query must be written before it is resolved (Vulkan waits
+            // for it otherwise): empty passes stand in for the skipped ones
+            for (pass, ran) in [(1, particles_ran), (2, taa_on)] {
+                if !ran {
+                    enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("timer filler"), timestamp_writes: Some(t.compute(pass)) });
+                }
+            }
+        }
+        if let Some(t) = &mut self.timer {
+            t.ran = [true, particles_ran, taa_on, true];
+            enc.resolve_query_set(&t.set, 0..(TIMER_PASSES * 2) as u32, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, (TIMER_PASSES * 16) as u64);
+        }
         queue.submit(Some(enc.finish()));
+    }
+
+    /// GPU time per pass of the last rendered frame. Blocks until the GPU has
+    /// finished it (meant for benchmarks); None without timestamp support.
+    pub fn pass_times(&self, device: &wgpu::Device) -> Option<PassTimes> {
+        let t = self.timer.as_ref()?;
+        let slice = t.read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        t.read.unmap();
+        let ms = |i: usize| if t.ran[i] { ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f64 * t.period_ns as f64 / 1e6 } else { 0.0 };
+        Some(PassTimes { trace: ms(0), particles: ms(1), taa: ms(2), blit: ms(3) })
     }
 }
 
@@ -951,7 +1119,7 @@ impl Taa {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
-                tex_entry(1, false),
+                tex_entry(1, true),
                 tex_entry(2, false),
                 tex_entry(3, true),
                 wgpu::BindGroupLayoutEntry {

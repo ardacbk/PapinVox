@@ -63,6 +63,8 @@ struct App {
     cube_brush: bool,
     sun_angle: f32,
     settings: FrameSettings,
+    /// Render scale at startup (`--scale`; R cycles 1 → 0.67 → 0.5).
+    start_scale: f32,
     clock: FixedClock,
     last_frame: Instant,
     start: Instant,
@@ -130,6 +132,7 @@ impl App {
             cube_brush: false,
             sun_angle: 0.6,
             settings: FrameSettings::default(),
+            start_scale: 1.0,
             clock: FixedClock::default(),
             last_frame: Instant::now(),
             start: Instant::now(),
@@ -298,15 +301,18 @@ impl App {
     /// F9: load the checkpoint; without one, replay the command log.
     fn load(&mut self) {
         let t = Instant::now();
-        let sim = match std::fs::read(CHECKPOINT_PATH) {
-            Ok(bytes) => match voxel_core::save::read_checkpoint(&bytes) {
+        // a checkpoint of this scene loads over the running world: unchanged
+        // chunks are taken from it and only the rest goes to the GPU
+        let (sim, fresh, stages) = match std::fs::read(CHECKPOINT_PATH) {
+            Ok(bytes) => match voxel_core::save::read_checkpoint_with(&bytes, Some((&self.sim.world, &self.params))) {
                 Ok((sim, info)) => {
                     if info.params.chunks != self.params.chunks || info.params.seed != self.params.seed {
                         self.status = format!("kayıt başka bir dünyaya ait (seed {}, {} chunk); dosya değiştirilmedi", info.params.seed, info.params.chunks);
                         println!("{}", self.status);
                         return;
                     }
-                    sim
+                    let stages = info.stages.iter().map(|(n, ms)| format!("{n} {ms:.0}")).collect::<Vec<_>>().join(", ");
+                    (sim, Some(info.fresh), stages)
                 }
                 Err(e) => {
                     self.status = e;
@@ -315,7 +321,7 @@ impl App {
                 }
             },
             Err(_) => match self.replay_save() {
-                Ok(sim) => sim,
+                Ok(sim) => (sim, None, String::new()),
                 Err(e) => {
                     self.status = e;
                     println!("{}", self.status);
@@ -323,6 +329,7 @@ impl App {
                 }
             },
         };
+        let cpu_ms = t.elapsed().as_millis();
         self.next_op = sim
             .log
             .iter()
@@ -337,12 +344,31 @@ impl App {
         self.sim = sim;
         self.spray = Spray::new();
         self.sim.world.clear_dirty();
-        self.grid = GpuGrid::from_world(&self.sim.world, IVec3::ZERO, self.params.chunks * 4);
-        if let Some(g) = &mut self.gpu {
-            g.renderer = Renderer::new(&g.device, &g.queue, g.config.format, &self.grid, (g.config.width, g.config.height));
+        let t_gpu = Instant::now();
+        match fresh {
+            Some(chunks) => {
+                let bricks: Vec<IVec3> = chunks.iter().flat_map(|&c| (0..64).map(move |i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16))).collect();
+                let up = self.grid.update(&self.sim.world, &bricks);
+                if let Some(g) = &mut self.gpu {
+                    g.renderer.apply_upload(&g.device, &g.queue, &self.grid, &up);
+                    g.renderer.reset_history();
+                }
+            }
+            None => {
+                self.grid = GpuGrid::from_world(&self.sim.world, IVec3::ZERO, self.params.chunks * 4);
+                if let Some(g) = &mut self.gpu {
+                    g.renderer = Renderer::new(&g.device, &g.queue, g.config.format, &self.grid, (g.config.width, g.config.height));
+                }
+            }
         }
-        self.status =
-            format!("yüklendi: tick {}, {} gövde, rev {}, {} ms", self.sim.tick, self.sim.bodies.len(), self.sim.world.revision, t.elapsed().as_millis());
+        self.status = format!(
+            "yüklendi: tick {}, {} gövde, rev {}, {} ms (CPU {cpu_ms} ms: {stages}; GPU {} ms)",
+            self.sim.tick,
+            self.sim.bodies.len(),
+            self.sim.world.revision,
+            t.elapsed().as_millis(),
+            t_gpu.elapsed().as_millis()
+        );
         println!("{}", self.status);
     }
 
@@ -535,12 +561,13 @@ impl App {
             KeyCode::KeyR => {
                 if let Some(g) = &mut self.gpu {
                     g.renderer.render_scale = if g.renderer.render_scale > 0.9 {
-                        0.5
+                        0.67
                     } else if g.renderer.render_scale > 0.6 {
-                        1.0
+                        0.5
                     } else {
-                        0.75
+                        1.0
                     };
+                    println!("çizim ölçeği {}", g.renderer.render_scale);
                     g.renderer.resize(&g.device, (g.config.width, g.config.height));
                 }
             }
@@ -614,7 +641,12 @@ impl ApplicationHandler for App {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
-        let renderer = Renderer::new(&device, &queue, format, &self.grid, (config.width, config.height));
+        let mut renderer = Renderer::new(&device, &queue, format, &self.grid, (config.width, config.height));
+        if self.start_scale < 1.0 {
+            // the trace runs smaller; TAA resolves to the window size
+            renderer.render_scale = self.start_scale;
+            renderer.resize(&device, (config.width, config.height));
+        }
         self.gpu = Some(Gpu { window, surface, device, queue, config, renderer, adapter_info: info });
         self.last_frame = Instant::now();
     }
@@ -870,6 +902,16 @@ fn shots(dir: &str, only_far: bool) {
     take_ex(&mut app, &mut renderer, "02f_uzak_filtresiz_taa_kapali", far.clone(), 0, Vec3::ZERO, false);
     take_ex(&mut app, &mut renderer, "02g_uzak_filtresiz_yururken", far.clone(), 0, walk, true);
     app.settings.far_filter = true;
+    // temporal upscaling: trace fewer pixels, resolve at the output size
+    for (scale, tag) in [(0.67f32, "067"), (0.5, "050")] {
+        renderer.render_scale = scale;
+        renderer.resize(&device, (w, h));
+        take_ex(&mut app, &mut renderer, &format!("02h_uzak_olcek{tag}_durgun"), far.clone(), 0, Vec3::ZERO, true);
+        take_ex(&mut app, &mut renderer, &format!("02i_uzak_olcek{tag}_yururken"), far.clone(), 0, walk, true);
+        take_ex(&mut app, &mut renderer, &format!("02j_kopru_olcek{tag}"), bridge.clone(), 0, Vec3::ZERO, true);
+    }
+    renderer.render_scale = 1.0;
+    renderer.resize(&device, (w, h));
     if only_far {
         return;
     }
@@ -1152,7 +1194,17 @@ fn shots(dir: &str, only_far: bool) {
     let before = app.sim.digest();
     app.save();
     app.load();
-    println!("F5/F9: {} | digest equal: {}", app.status, app.sim.digest() == before);
+    // F9 updated only the chunks that did not come from the running world:
+    // the GPU grid must still show the loaded world everywhere
+    let size = app.grid.size_cells();
+    let mut rng = voxel_core::rng::Rng::new(9);
+    let bad = (0..300_000)
+        .filter(|_| {
+            let c = IVec3::new((rng.next_u32() % size.x as u32) as i32, (rng.next_u32() % size.y as u32) as i32, (rng.next_u32() % size.z as u32) as i32);
+            app.grid.material_local(c) != app.sim.world.material(c)
+        })
+        .count();
+    println!("F5/F9: {} | digest equal: {} | GPU grid cells differing from the world: {bad} of 300000", app.status, app.sim.digest() == before);
     // P12 acceptance scene: dam opens, post is cut, the plank drifts to the basin
     use voxel_core::scenario::{acceptance_commands, water_in, CUT_TICK};
     let mut acc = App::with_params(GenParams::acceptance(r));
@@ -1210,7 +1262,7 @@ fn bench() {
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::empty(),
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             required_limits: adapter.limits(),
             memory_hints: Default::default(),
         },
@@ -1239,7 +1291,7 @@ fn bench() {
     let csv_path = format!("bench/bench_{stamp}.csv");
     let mut csv = format!(
         "# gpu={} backend={:?} driver={} {} res={}x{} cpus={} os={} seed={} gen=v{} voxel_cm={} vres={} source={}
-profile,frame,ms
+profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
 ",
         info.name,
         info.backend,
@@ -1261,14 +1313,17 @@ profile,frame,ms
     let wz = voxel_core::gen::stream_center_z(&app.params, wx);
     let wl = app.params.wl() as f32;
     for (label, scale, shadows, ao, bodies, water, parts, taa, far) in [
-        ("tam kalite", 1.0f32, true, true, false, false, false, true, true),
-        ("uzak filtresi kapalı", 1.0, true, true, false, false, false, true, false),
-        ("TAA kapalı", 1.0, true, true, false, false, false, false, true),
-        ("gölgesiz", 1.0, false, true, false, false, false, true, true),
-        ("0.5 ölçek", 0.5, true, true, false, false, false, true, true),
-        ("su yakın", 1.0, true, true, false, true, false, true, true),
-        ("24k parçacık", 1.0, true, true, false, false, true, true, true),
-        ("16 gövde", 1.0, true, true, true, false, false, true, true),
+        ("tam kalite", 1.0f32, true, true, 0usize, false, false, true, true),
+        ("uzak filtresi kapalı", 1.0, true, true, 0, false, false, true, false),
+        ("TAA kapalı", 1.0, true, true, 0, false, false, false, true),
+        ("gölgesiz", 1.0, false, true, 0, false, false, true, true),
+        ("0.67 ölçek", 0.67, true, true, 0, false, false, true, true),
+        ("0.5 ölçek", 0.5, true, true, 0, false, false, true, true),
+        ("su yakın", 1.0, true, true, 0, true, false, true, true),
+        ("24k parçacık", 1.0, true, true, 0, false, true, true, true),
+        ("16 gövde", 1.0, true, true, 16, false, false, true, true),
+        ("64 gövde", 1.0, true, true, 64, false, false, true, true),
+        ("256 gövde", 1.0, true, true, 256, false, false, true, true),
     ] {
         settings.taa = taa;
         settings.far_filter = far;
@@ -1286,13 +1341,15 @@ profile,frame,ms
             vec![]
         };
         renderer.set_particles(&queue, &cloud);
-        if bodies {
-            // 16 rotated 1.6 m blocks (mixed materials, hollow centre) in the camera's view
+        if bodies > 0 {
+            // rotated 80 cm blocks (mixed materials, hollow centre) spread
+            // over a disc under the orbiting camera: some in view, some behind
+            // it, some only casting shadows into it
             use voxel_core::glam::Quat;
             use voxel_core::material::ids;
             let mut cells = vec![];
             let r = app.params.res;
-            let n = 16 * r;
+            let n = 8 * r;
             for z in 0..n {
                 for y in 0..n {
                     for x in 0..n {
@@ -1306,10 +1363,13 @@ profile,frame,ms
                     }
                 }
             }
-            for k in 0..16 {
-                let a = k as f32 / 16.0 * std::f32::consts::TAU;
+            app.sim.bodies.clear();
+            for k in 0..bodies {
+                // golden-angle spiral: even spread for any count
+                let a = k as f32 * 2.399_963;
+                let d = 160.0 * ((k as f32 + 0.5) / bodies as f32).sqrt();
                 let s = r as f32;
-                let pos = Vec3::new(mid.x + a.cos() * 90.0 * s, (150.0 + (k % 4) as f32 * 12.0) * s, mid.z + a.sin() * 90.0 * s);
+                let pos = Vec3::new(mid.x + a.cos() * d * s, (145.0 + (k % 4) as f32 * 10.0) * s, mid.z + a.sin() * d * s);
                 let rot = Quat::from_euler(voxel_core::glam::EulerRot::XYZ, a, a * 0.7, a * 1.3);
                 app.sim.spawn_body(voxel_core::body::VoxelBody::from_local(0, IVec3::splat(n), &cells, pos, rot));
             }
@@ -1324,6 +1384,7 @@ profile,frame,ms
         settings.shadows = shadows;
         settings.ao = ao;
         let mut times = vec![];
+        let mut gpu: Vec<voxel_render::PassTimes> = vec![];
         for f in 0..(15 + 240) {
             let a = f as f32 / 240.0 * std::f32::consts::TAU;
             let s = app.params.res as f32;
@@ -1341,19 +1402,23 @@ profile,frame,ms
             device.poll(wgpu::Maintain::Wait);
             if f >= 15 {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
-                csv.push_str(&format!(
-                    "{label},{},{ms:.4}
-",
-                    f - 15
-                ));
+                let g = renderer.pass_times(&device).unwrap_or_default();
+                csv.push_str(&format!("{label},{},{ms:.4},{:.4},{:.4},{:.4},{:.4}\n", f - 15, g.trace, g.particles, g.taa, g.blit));
                 times.push(ms);
+                gpu.push(g);
             }
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let avg = times.iter().sum::<f64>() / times.len() as f64;
+        let gavg = |f: fn(&voxel_render::PassTimes) -> f64| gpu.iter().map(f).sum::<f64>() / gpu.len().max(1) as f64;
+        let gpu_line = if gpu.iter().any(|g| g.total() > 0.0) {
+            format!(" | GPU iz {:.2} parçacık {:.2} TAA {:.2} blit {:.2} ms", gavg(|g| g.trace), gavg(|g| g.particles), gavg(|g| g.taa), gavg(|g| g.blit))
+        } else {
+            String::new()
+        };
         let pct = |p: f64| times[((times.len() as f64 - 1.0) * p) as usize];
         println!(
-            "  {label:>10}: ort {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | iç çözünürlük {}x{}",
+            "  {label:>10}: ort {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | iç çözünürlük {}x{}{gpu_line}",
             1000.0 / avg,
             pct(0.95),
             pct(0.99),
@@ -1412,6 +1477,15 @@ fn main() {
     // their own (a recorded tour) unless --free is given
     let acceptance = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "acceptance");
     let mut app = if acceptance { App::with_params(GenParams::acceptance(r)) } else { App::new() };
+    // --scale S: trace at S × the window size, temporal anti-aliasing brings
+    // it back to full size; default 0.67 at 1.25 cm (about 2 × faster)
+    app.start_scale = args
+        .iter()
+        .position(|a| a == "--scale")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if r >= 8 { 0.67f32 } else { 1.0 })
+        .clamp(0.25, 1.0);
     if acceptance && !args.iter().any(|a| a == "--free") {
         for c in voxel_core::scenario::acceptance_commands(r) {
             app.sim.submit_timed(c);

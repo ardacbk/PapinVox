@@ -6,14 +6,14 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 
 ## Features
 
-- **Direct voxel ray tracing.** A wgpu compute shader walks the grid with DDA, through a two-level brick index (groups of 4³ bricks, then 8³ bricks) that lets rays skip empty space in large steps. It draws per-face lighting, ambient occlusion and sun shadows. Water is clear and gets bluer with depth, with a rippled reflective surface, moving caustics on everything under it and a light line where it meets the shore. Rays are jittered every frame and blended over time (temporal anti-aliasing), so thin voxel edges and distant voxels do not crawl or form moiré bands. Where a voxel is smaller than a pixel, shading switches to a pre-filtered surface: a smooth normal and density from the surrounding bricks replace the per-voxel detail, so far terrain and tree tops stay clean instead of grainy, and shadow rays there step a whole brick at a time. After an edit, only the changed bricks are uploaded.
+- **Direct voxel ray tracing.** A wgpu compute shader walks the grid with DDA, through a two-level brick index (groups of 4³ bricks, then 8³ bricks) that lets rays skip empty space in large steps. It draws per-face lighting, ambient occlusion and sun shadows. Water is clear and gets bluer with depth, with a rippled reflective surface, moving caustics on everything under it and a light line where it meets the shore. Rays are jittered every frame and blended over time (temporal anti-aliasing), so thin voxel edges and distant voxels do not crawl or form moiré bands. Where a voxel is smaller than a pixel, shading switches to a pre-filtered surface: a smooth normal and density from the surrounding bricks replace the per-voxel detail, so far terrain and tree tops stay clean instead of grainy, and shadow rays there step a whole brick at a time. The trace can run below the window resolution: the temporal pass then resolves to full size from the jittered samples of several frames (temporal upscaling), which halves the frame time at 0.67 scale. Moving bodies are found through a bounding volume hierarchy rebuilt every frame, so hundreds of them cost about as much as a few. After an edit, only the changed bricks are uploaded.
 - **Compact storage.** Mixed bricks use a packed format: occupancy mask, palette and variable-width indices. The CPU and the GPU share the same encoding, and empty or single-material bricks take no voxel storage at all. The 64 × 32 × 64 m default world takes about 60 MiB at 2.5 cm voxels and 7 MiB at 10 cm.
-- **Editing.** Dig and place with sphere or cube brushes of any radius, using nine materials. Undo is supported.
-- **Structural support.** After each edit, any part that is no longer connected to the ground breaks off.
+- **Editing.** Dig and place with sphere or cube brushes of any radius, using nine materials. Bricks a brush covers completely are written in one step, and undo data is stored as runs. Undo is supported.
+- **Structural support.** After each edit, any part that is no longer connected to the ground breaks off. The search for unsupported parts gets a fixed amount of work per tick: small ones are found in the same tick, a large one stays in place for a few ticks until its search is done and then falls whole, so cutting a big structure does not stall the game.
 - **Rigid bodies.** Parts that break off become voxel bodies simulated with [Rapier](https://rapier.rs). Each material has its own density, which sets the body's mass and inertia. Bodies tumble, collide with the terrain and come to rest, and you can dig into a body or split it again.
 - **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. Flow keeps its momentum from step to step, and deep water pushes through its whole depth, so pools drain and level out quickly. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water. Falling and fast water throws off spray and foam: small voxel cubes that fly, land and drift on the surface. Splashes and falling drops send rings across the surface. All of this is only drawn, never fed back into the simulation, so still water costs nothing.
 - **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A headless runner replays a session and checks that the state digests match bit for bit.
-- **Save and load.** A save is a checkpoint of one finished tick: the terrain chunks that changed since generation, the water volumes and the moving bodies, in one file that is replaced atomically. The base terrain is regenerated from the seed, so a save stays small (under 1 MiB for the demo scene at 2.5 cm). The command log is saved next to it as a replay.
+- **Save and load.** A save is a checkpoint of one finished tick: the terrain chunks that changed since generation, the water volumes and the moving bodies, in one file that is replaced atomically. The base terrain is regenerated from the seed, so a save stays small (under 1 MiB for the demo scene at 2.5 cm). Loading into the running scene reuses its untouched chunks and uploads only the rest to the GPU, which takes about 0.3 s at 2.5 cm. Support searches still running are saved too, so a load continues exactly. The command log is saved next to it as a replay.
 - **Walk mode.** A first-person player with gravity, jumping and automatic step-up. It collides with falling pieces, can stand and ride on them, and swims in deep water (jump to swim up).
 
 ## Screenshots
@@ -44,7 +44,7 @@ cargo run --release -p voxel-demo
 
 Click inside the window to capture the mouse. Press Esc to release it.
 
-The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. Startup at 2.5 cm (world generation, GPU upload and water) takes about 2.5 seconds.
+The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time; at 1.25 cm this is the default. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. Startup at 2.5 cm (world generation, GPU upload and water) takes about 2.5 seconds.
 
 ## Controls
 
@@ -60,7 +60,7 @@ The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coar
 | K | Support check on placement (blocks placed in mid-air fall) |
 | T / Y | Rotate the sun |
 | F1–F4 | Shaded · ray-step heatmap · normals · depth |
-| G / O / H / L / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / render scale / vsync |
+| G / O / H / L / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / render scale (1, 0.67, 0.5) / vsync |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`) |
 | P | Print counters to the console |
 
@@ -80,13 +80,14 @@ cargo test --release --workspace                                   # GPU tests a
 
 These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. Frame times on the benchmark path:
 
-| Voxel size | Full quality | No shadows | Half render scale |
-| --- | --- | --- | --- |
-| 10 cm | 8.0 ms | 6.3 ms | 3.3 ms |
-| 5 cm | 11.1 ms | 8.9 ms | 4.6 ms |
-| 2.5 cm (default) | 15.9 ms | 11.2 ms | 5.3 ms |
+| Voxel size | Full quality | No shadows | 0.67 render scale | 0.5 render scale |
+| --- | --- | --- | --- | --- |
+| 10 cm | 8.8 ms | 6.4 ms | 5.0 ms | 3.3 ms |
+| 5 cm | 11.8 ms | 8.9 ms | 6.3 ms | 3.9 ms |
+| 2.5 cm (default) | 15.4 ms | 12.7 ms | 8.5 ms | 5.4 ms |
+| 1.25 cm | 22.5 ms | 17.9 ms | 11.8 ms | 7.6 ms |
 
-Full quality includes shadows, ambient occlusion and temporal anti-aliasing (which costs under 0.5 ms). Looking down into the creek from close by costs a little more, about 16 ms at 2.5 cm (rays cross all-water bricks in one step); 24,000 spray particles add about 0.1 ms. A simulation tick usually takes 1–3 ms. Large edits at 2.5 cm, such as cutting a bridge or digging a pit several metres wide, can still take about 0.2 s in one tick.
+Full quality includes shadows, ambient occlusion and temporal anti-aliasing (under 0.3 ms). The scaled columns trace fewer pixels and upscale to 1920 × 1080 over time. Looking down into the creek from close by costs about 14 ms at 2.5 cm (rays cross all-water bricks in one step); 24,000 spray particles add about 0.2 ms, and 256 falling bodies in view about 3 ms. The benchmark prints the GPU time of each pass. A simulation tick usually takes 1–3 ms. The largest scripted edits at 2.5 cm (digging a channel of more than a million cells in one command) take about 0.1 s in one tick.
 
 ## Project layout
 

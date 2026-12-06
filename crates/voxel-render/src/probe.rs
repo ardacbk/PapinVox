@@ -115,7 +115,7 @@ fn run_probe(
     index.extend_from_slice(&grid.body_index);
     let ibuf = init("index", bytemuck::cast_slice(&index), st);
     let body_data: Vec<crate::GpuBody> = match bodies {
-        Some(b) if !b.is_empty() => b.to_vec(),
+        Some(b) if !b.is_empty() => crate::with_bvh(b),
         _ => vec![crate::GpuBody::default()],
     };
     let bbuf = init("bodies", bytemuck::cast_slice(&body_data), st);
@@ -360,11 +360,19 @@ mod tests {
             eprintln!("gövde GPU testi atlandı: GPU yok");
             return;
         };
+        // a few bodies apart, then a crowd whose boxes overlap (the hierarchy
+        // must still give the nearest hit), then one body alone
+        for count in [5u64, 48, 1] {
+            bodies_match_cpu(&device, &queue, count);
+        }
+    }
+
+    fn bodies_match_cpu(device: &wgpu::Device, queue: &wgpu::Queue, count: u64) {
         use voxel_core::body::VoxelBody;
         use voxel_core::material::ids;
-        let mut rng = Rng::new(21);
+        let mut rng = Rng::new(21 + count);
         let mut bodies = vec![];
-        for k in 0..5u64 {
+        for k in 0..count {
             let d = IVec3::new(5 + (k as i32 * 3) % 13, 4 + (k as i32 * 5) % 11, 6 + (k as i32 * 7) % 9);
             let mut cells = vec![];
             for z in 0..d.z {
@@ -376,7 +384,11 @@ mod tests {
                     }
                 }
             }
-            let pos = Vec3::new(20.0 + k as f32 * 25.0, 40.0 + (k % 2) as f32 * 8.0, 30.0);
+            let pos = if count <= 5 {
+                Vec3::new(20.0 + k as f32 * 25.0, 40.0 + (k % 2) as f32 * 8.0, 30.0)
+            } else {
+                Vec3::new(10.0 + (k % 8) as f32 * 11.0, 20.0 + (k / 8) as f32 * 9.0, 25.0 + (k % 3) as f32 * 6.0)
+            };
             let rot = glam::Quat::from_euler(glam::EulerRot::XYZ, rng.f32() * 6.0, rng.f32() * 6.0, rng.f32() * 6.0);
             bodies.push(VoxelBody::from_local(k + 1, d, &cells, pos, rot));
         }
@@ -385,12 +397,12 @@ mod tests {
         let poses: Vec<(Vec3, glam::Quat)> = bodies.iter().map(|b| (b.pos, b.rot)).collect();
         let mut rays = vec![];
         for _ in 0..6000 {
-            let b = &bodies[(rng.next_u32() % 5) as usize];
+            let b = &bodies[(rng.next_u32() as u64 % count) as usize];
             let target = b.to_world(b.dims.as_vec3() * Vec3::new(rng.f32(), rng.f32(), rng.f32()));
             let d = Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, rng.f32() - 0.5).normalize();
             rays.push((target - d * 60.0, d));
         }
-        let gpu = probe_bodies(&device, &queue, &grid, &poses, &rays);
+        let gpu = probe_bodies(device, queue, &grid, &poses, &rays);
         let (mut same, mut hits, mut bad, mut max_dt) = (0, 0, 0, 0f32);
         for (i, &(o, d)) in rays.iter().enumerate() {
             let cpu = bodies.iter().enumerate().filter_map(|(k, b)| b.raycast(o, d, 1e9).map(|h| (k, h))).min_by(|a, b| a.1.t.total_cmp(&b.1.t));
@@ -409,7 +421,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("gövde GPU: {same}/{} birebir ({hits} isabet), max |Δt| {max_dt:.5} hücre, uyuşmayan {bad}", rays.len());
+        eprintln!("gövde GPU, {count} gövde: {same}/{} birebir ({hits} isabet), max |Δt| {max_dt:.5} hücre, uyuşmayan {bad}", rays.len());
         assert!(hits > 2000, "{hits}");
         // rotation is applied as quaternion on the CPU and as a matrix on the GPU:
         // rays grazing a cell edge may round differently (allow 0.2 %)

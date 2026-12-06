@@ -1,9 +1,14 @@
-// Temporal anti-aliasing. The trace jitters its rays by a sub-pixel offset
-// that changes every frame; this pass reprojects last frame's result with the
-// traced distance, clamps it to the current 3×3 neighbourhood (so moving
-// things and changed pixels do not smear) and blends a little of the new
-// frame in. Thin voxel edges and far, sub-pixel voxels average out instead
-// of crawling and forming moiré bands.
+// Temporal anti-aliasing and upscaling. The trace jitters its rays by a
+// sub-pixel offset that changes every frame; this pass reprojects last
+// frame's result with the traced distance, clamps it to the current 3×3
+// neighbourhood (so moving things and changed pixels do not smear) and blends
+// a little of the new frame in. Thin voxel edges and far, sub-pixel voxels
+// average out instead of crawling and forming moiré bands.
+//
+// When the trace runs below the output resolution, this pass runs at the
+// output resolution: each output pixel takes the nearest traced sample,
+// weighted by how close the jittered sample landed to the pixel's centre, so
+// over the jitter cycle every output pixel gathers its own samples.
 
 struct Cam {
     pos: vec4<f32>,   // grid-local cells, w = tan(fov/2)
@@ -15,7 +20,7 @@ struct Cam {
 struct TaaParams {
     cur: Cam,
     prev: Cam,
-    jitter: vec4<f32>, // xy = this frame's jitter (pixels), z = blend of the new frame, w = history valid
+    jitter: vec4<f32>, // xy = this frame's jitter (traced pixels), z = blend of the new frame, w = history valid
 };
 
 @group(0) @binding(0) var<uniform> T: TaaParams;
@@ -32,13 +37,34 @@ fn luma_w(c: vec3<f32>) -> f32 {
 
 @compute @workgroup_size(8, 8, 1)
 fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let size = textureDimensions(cur_tex);
-    if (gid.x >= size.x || gid.y >= size.y) { return; }
-    let p = vec2<i32>(gid.xy);
-    let cur = textureLoad(cur_tex, p, 0).rgb;
+    let osize = textureDimensions(out_tex);
+    if (gid.x >= osize.x || gid.y >= osize.y) { return; }
+    let isize = textureDimensions(cur_tex);
+    let ores = vec2<f32>(osize);
+    let ires = vec2<f32>(isize);
+    let up = any(isize != osize);
+    let o = vec2<i32>(gid.xy);
+    // the output pixel's centre in traced pixels, and the traced sample nearest it
+    let pin = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) * ires / ores;
+    var p = o;
+    var cur: vec3<f32>;
+    var near = 1.0;
+    if (up) {
+        p = clamp(vec2<i32>(floor(pin - T.jitter.xy)), vec2<i32>(0), vec2<i32>(isize) - vec2<i32>(1));
+        cur = textureLoad(cur_tex, p, 0).rgb;
+        // distance from that sample to the pixel centre, in output pixels
+        let dd = (pin - (vec2<f32>(p) + vec2<f32>(0.5) + T.jitter.xy)) * ores / ires;
+        near = exp(-2.3 * dot(dd, dd));
+    } else {
+        cur = textureLoad(cur_tex, p, 0).rgb;
+    }
     let d = textureLoad(depth_tex, p, 0).x;
+    // what to show without history: the sample itself, or the traced image
+    // interpolated at this pixel when upscaling
+    var fresh = cur;
+    if (up) { fresh = textureSampleLevel(cur_tex, samp, (pin - T.jitter.xy) / ires, 0.0).rgb; }
     if (T.jitter.w < 0.5 || d < 0.0) {
-        textureStore(out_tex, p, vec4<f32>(cur, 1.0));
+        textureStore(out_tex, o, vec4<f32>(fresh, 1.0));
         return;
     }
     // neighbourhood box of the current frame
@@ -47,15 +73,16 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var j = -1; j <= 1; j++) {
         for (var i = -1; i <= 1; i++) {
             if (i == 0 && j == 0) { continue; }
-            let q = clamp(p + vec2<i32>(i, j), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
+            let q = clamp(p + vec2<i32>(i, j), vec2<i32>(0), vec2<i32>(isize) - vec2<i32>(1));
             let c = textureLoad(cur_tex, q, 0).rgb;
             lo = min(lo, c);
             hi = max(hi, c);
         }
     }
-    // the ray this pixel traced (with this frame's jitter)
-    let res = vec2<f32>(size);
-    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5) + T.jitter.xy) / res * 2.0 - vec2<f32>(1.0);
+    // the ray through this pixel: the traced one (with its jitter) at full
+    // resolution, the pixel centre when upscaling
+    var uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5) + T.jitter.xy) / ores * 2.0 - vec2<f32>(1.0);
+    if (up) { uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / ores * 2.0 - vec2<f32>(1.0); }
     let c = T.cur;
     let dir = normalize(c.fwd.xyz + c.right.xyz * (uv.x * c.pos.w * c.fwd.w) - c.up.xyz * (uv.y * c.pos.w));
     // where that point was on last frame's screen
@@ -63,20 +90,20 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (d < 1e20) { v = c.pos.xyz + dir * d - T.prev.pos.xyz; }
     let z = dot(v, T.prev.fwd.xyz);
     if (z <= 1e-4) {
-        textureStore(out_tex, p, vec4<f32>(cur, 1.0));
+        textureStore(out_tex, o, vec4<f32>(fresh, 1.0));
         return;
     }
     let sx = dot(v, T.prev.right.xyz) / (z * T.prev.pos.w * T.prev.fwd.w);
     let sy = -dot(v, T.prev.up.xyz) / (z * T.prev.pos.w);
     let huv = vec2<f32>(sx, sy) * 0.5 + vec2<f32>(0.5);
     if (any(huv < vec2<f32>(0.0)) || any(huv > vec2<f32>(1.0))) {
-        textureStore(out_tex, p, vec4<f32>(cur, 1.0));
+        textureStore(out_tex, o, vec4<f32>(fresh, 1.0));
         return;
     }
     let hist = clamp(textureSampleLevel(hist_tex, samp, huv, 0.0).rgb, lo, hi);
-    let a = T.jitter.z;
+    let a = T.jitter.z * near;
     let wc = a * luma_w(cur);
     let wh = (1.0 - a) * luma_w(hist);
     let outc = (cur * wc + hist * wh) / (wc + wh);
-    textureStore(out_tex, p, vec4<f32>(outc, 1.0));
+    textureStore(out_tex, o, vec4<f32>(outc, 1.0));
 }

@@ -522,13 +522,38 @@ fn box_enter(o: vec3<f32>, d: vec3<f32>, size: vec3<f32>) -> f32 {
     return max(t0, 0.0);
 }
 
-// Nearest body hit closer than t_max (rotation keeps |d|, so t is comparable).
-fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32) -> BodyHit {
+// Entry distance into the world box [lo, hi] (inv = 1 / d), INF if missed.
+fn aabb_enter(o: vec3<f32>, inv: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
+    let ta = (lo - o) * inv;
+    let tb = (hi - o) * inv;
+    let t0 = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
+    let t1 = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+    if (t1 < max(t0, 0.0)) { return INF; }
+    return max(t0, 0.0);
+}
+
+// Nearest body hit closer than t_max (rotation keeps |d|, so t is comparable),
+// or with `any` the first one found (shadows). Walks the bounding volume
+// hierarchy stored after the n body records (see `with_bvh`) without a stack:
+// into a box that starts before the best hit, past it otherwise.
+fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, any: bool) -> BodyHit {
     var best: BodyHit;
     best.hit = false;
     best.h.t = t_max;
     let n = u32(P.misc.w);
-    for (var i = 0u; i < n; i++) {
+    if (n == 0u) { return best; }
+    let inv = 1.0 / select(d, vec3<f32>(1e-20), d == vec3<f32>(0.0));
+    let count = 2u * n - 1u;
+    var k = 0u;
+    while (k < count) {
+        let nd = bodies[n + k];
+        if (aabb_enter(o, inv, nd.r0.xyz, nd.r1.xyz) >= best.h.t) {
+            k = u32(nd.r1.w);
+            continue;
+        }
+        k += 1u;
+        if (nd.r0.w < 0.0) { continue; }
+        let i = u32(nd.r0.w);
         let b = bodies[i];
         let lo = to_local(b, o - b.pos.xyz);
         let ld = to_local(b, d);
@@ -540,6 +565,7 @@ fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32) -> BodyH
             best.h = h;
             best.lo = lo;
             best.ld = ld;
+            if (any) { return best; }
         }
     }
     return best;
@@ -567,7 +593,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var h = trace(o, dir, max_steps);
     let mode = P.misc.x;
     // moving bodies: nearest hit wins; shading then runs in the body's frame
-    let bh = trace_bodies(o, dir, max_steps, select(INF, h.t, h.hit));
+    let bh = trace_bodies(o, dir, max_steps, select(INF, h.t, h.hit), false);
     var on_body = false;
     var n_body = vec3<f32>(0.0);
     var hp_frame = o + dir * h.t;      // hit point in the frame of the hit grid
@@ -677,10 +703,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (lod >= 0.999 && !submerged) {
                     // clear of the hit's own bricks, then a brick-level walk
                     let cp = hp + ns * 12.0 + sun * 4.0;
-                    if (occluded_coarse(cp, sun, max_steps) || trace_bodies(sp, sun, max_steps, INF).hit) { shadow = 0.0; }
+                    if (occluded_coarse(cp, sun, max_steps) || trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
                 } else {
                     let sh = trace(sp, sun, max_steps);
-                    if (sh.hit || trace_bodies(sp, sun, max_steps, INF).hit) { shadow = 0.0; }
+                    if (sh.hit || trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
                     if (submerged && sh.water_t >= 0.0 && sh.water_x >= 0.0) { sun_path = sh.water_x - sh.water_t; }
                 }
             }
@@ -868,7 +894,7 @@ fn probe_bodies(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = arrayLength(&rays) / 2u;
     let i = gid.x;
     if (i >= n) { return; }
-    let bh = trace_bodies(rays[2u * i].xyz, rays[2u * i + 1u].xyz, u32(P.grid_dims.w), INF);
+    let bh = trace_bodies(rays[2u * i].xyz, rays[2u * i + 1u].xyz, u32(P.grid_dims.w), INF, false);
     var code = -1;
     if (bh.hit) { code = i32(bh.h.mat) + i32(bh.idx) * 65536; }
     probe_out[2u * i] = vec4<i32>(bh.h.cell, code);
