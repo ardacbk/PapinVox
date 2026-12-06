@@ -1,3 +1,5 @@
+<!-- Pull requests from outside the project are not accepted yet (see CONTRIBUTING.md). Please open an issue instead. -->
+
 **What this changes**
 
 **Why**

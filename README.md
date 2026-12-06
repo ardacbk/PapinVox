@@ -196,7 +196,7 @@ One cell is 2.5 cm by default. The world is 64 × 32 × 64 m at every voxel size
 
 ## Contributing
 
-Contributions are welcome: bug reports, fixes, new materials, plants and scenes, examples and documentation. [CONTRIBUTING.md](CONTRIBUTING.md) covers the setup, the checks a pull request has to pass and the rules that keep the simulation deterministic and saves compatible. Please follow the [code of conduct](CODE_OF_CONDUCT.md).
+**Pull requests are not accepted yet.** The project is very new and its API still changes often. Bug reports, questions and feedback in [issues](https://github.com/ardacbk/PapinVox/issues) are welcome. Once the API settles, code contributions will open up; [CONTRIBUTING.md](CONTRIBUTING.md) already covers the setup, the checks a pull request has to pass and the rules that keep the simulation deterministic and saves compatible. Please follow the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

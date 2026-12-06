@@ -1,8 +1,13 @@
 # Contributing to PapinVox
 
-Thanks for wanting to help. Bug reports, fixes, new content (materials,
-plants, scenes), examples, documentation and performance work are all
-welcome.
+> **Pull requests are not accepted yet.** The project is very new and its
+> API still changes often, so outside code would soon need to be redone.
+> Bug reports, questions and feedback in issues are welcome. This page
+> describes how contributions will work once they open up.
+
+Thanks for wanting to help. Once contributions open, bug reports, fixes,
+new content (materials, plants, scenes), examples, documentation and
+performance work will all be welcome.
 
 ## Getting set up
 
