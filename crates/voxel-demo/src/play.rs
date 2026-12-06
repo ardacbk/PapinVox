@@ -153,6 +153,8 @@ pub(crate) fn play(record: Option<&str>) {
     app.captured = true;
     // VOX_SHAFTS=0: without the haze and light shafts (to measure them)
     app.settings.shafts = std::env::var("VOX_SHAFTS").map_or(true, |v| v != "0");
+    // VOX_BLOOM=0: without the bloom
+    app.settings.bloom = std::env::var("VOX_BLOOM").map_or(true, |v| v != "0");
 
     // the route: the densest woods, a tree there, an open start 20–30 m away
     // whose straight way in stays out of the water

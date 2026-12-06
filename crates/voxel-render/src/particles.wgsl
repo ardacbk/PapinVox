@@ -223,6 +223,16 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     return o;
 }
 
+// trace.wgsl's sunlight and sky fill
+fn sun_light(sun: vec3<f32>) -> vec3<f32> {
+    let day = smoothstep(-0.05, 0.12, sun.y);
+    return mix(vec3<f32>(3.6, 2.45, 1.35), vec3<f32>(3.5, 3.05, 2.5), smoothstep(0.12, 0.65, sun.y)) * day;
+}
+
+fn sky_fill(up: f32) -> vec3<f32> {
+    return mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+}
+
 fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let px = vec2<i32>(in.pos.xy);
     let sd = textureLoad(scene_depth, px, 0).xy;
@@ -235,8 +245,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let n = in.normal;
     let blade = in.flags.z > 0.5;
     let ndl = max(dot(n, sun), 0.0);
-    let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), n.y * 0.5 + 0.5);
-    var light = vec3<f32>(3.0, 2.75, 2.35) * ndl * 0.8 * in.flags.y + sky_amb * 1.3;
+    var light = sun_light(sun) * ndl * 0.8 * in.flags.y + sky_fill(n.y * 0.5 + 0.5) * 1.3;
     var albedo = in.albedo;
     if (blade) {
         // darker near the ground, light through the blade from behind

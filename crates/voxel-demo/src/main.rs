@@ -703,6 +703,7 @@ impl App {
             KeyCode::KeyH => self.settings.taa = !self.settings.taa,
             KeyCode::KeyL => self.settings.far_filter = !self.settings.far_filter,
             KeyCode::KeyJ => self.settings.shafts = !self.settings.shafts,
+            KeyCode::KeyN => self.settings.bloom = !self.settings.bloom,
             KeyCode::F5 => self.save(),
             KeyCode::F9 => self.load(),
             KeyCode::KeyR => {
@@ -1852,6 +1853,10 @@ fn main() {
         play::play(args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str));
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "look")) {
+        look_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "shafts")) {
         shaft_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
         return;
@@ -1916,123 +1921,153 @@ fn main() {
 /// canopy, the path cut open and the flowers moving, a cut tree top falling
 /// and the same after save and load, and GPU times of the reference view at
 /// 1920 × 1080 with and without the recipes.
-/// `--shot DIR --scene shafts`: the densest woods against a morning sun, the
-/// light shafts on and off, with the GPU time of the trace pass for each
-/// (1920 × 1080, as the play route).
-fn shaft_shots(dir: &str) {
-    let _ = std::fs::create_dir_all(dir);
-    let mut app = App::new();
-    let m = 10.0 * app.params.res as f32;
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = pollster::block_on(
-        instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
-    )
-    .expect("adapter");
-    let info = adapter.get_info();
-    println!("adapter: {} | {:?} | {} {}", info.name, info.backend, info.driver, info.driver_info);
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
-            required_limits: adapter.limits(),
-            memory_hints: Default::default(),
-        },
-        None,
-    ))
-    .expect("device");
-    let (w, h) = (1920u32, 1080u32);
-    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = Renderer::new(&device, &queue, fmt, &app.grid, (w, h));
-    if let Some(p) = &app.looks_path {
-        if let Ok(src) = std::fs::read_to_string(p) {
-            let _ = renderer.set_looks(&device, &queue, &src);
+/// Offscreen 1920 × 1080 stills with the GPU time of the trace pass (as the
+/// play route renders), for the `--scene shafts` and `--scene look` sets.
+struct Stills {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: Renderer,
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    buf: wgpu::Buffer,
+    w: u32,
+    h: u32,
+    row: u32,
+}
+
+impl Stills {
+    fn new(app: &App) -> Self {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
+        )
+        .expect("adapter");
+        let info = adapter.get_info();
+        println!("adapter: {} | {:?} | {} {}", info.name, info.backend, info.driver, info.driver_info);
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: None,
+                required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+                required_limits: adapter.limits(),
+                memory_hints: Default::default(),
+            },
+            None,
+        ))
+        .expect("device");
+        let (w, h) = (1920u32, 1080u32);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Renderer::new(&device, &queue, fmt, &app.grid, (w, h));
+        if let Some(p) = &app.looks_path {
+            if let Ok(src) = std::fs::read_to_string(p) {
+                let _ = renderer.set_looks(&device, &queue, &src);
+            }
         }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shot"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self { device, queue, renderer, tex, view, buf, w, h, row }
     }
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("shot"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&Default::default());
-    let row = (w * 4).div_ceil(256) * 256;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: (row * h) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut take = |app: &mut App, name: &str, cam: &Camera, shafts: bool| {
+
+    /// Render `cam` 24 times (TAA converges), write `path`.bmp and print the
+    /// median trace and whole-frame GPU times of the last 16 frames and the
+    /// first frame's trace time.
+    fn take(&mut self, app: &mut App, path: &str, cam: &Camera) {
+        let (w, h) = (self.w, self.h);
         app.settings.dt = 0.0;
         app.settings.time = 0.0;
         app.settings.hotbar = None;
         app.settings.selected = None;
-        app.settings.shafts = shafts;
-        renderer.reset_history();
+        self.renderer.reset_history();
         let mut trace_ms = Vec::new();
+        let mut all_ms = Vec::new();
         for f in 0..24 {
-            renderer.render(&device, &queue, &view, cam, w as f32 / h as f32, &app.settings, f);
-            if let Some(t) = renderer.pass_times(&device) {
+            self.renderer.render(&self.device, &self.queue, &self.view, cam, w as f32 / h as f32, &app.settings, f);
+            if let Some(t) = self.renderer.pass_times(&self.device) {
                 trace_ms.push(t.trace);
+                all_ms.push(t.total());
             }
         }
-        let mut enc = device.create_command_encoder(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::TexelCopyTextureInfo { texture: &self.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.row), rows_per_image: Some(h) },
+            },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        queue.submit(Some(enc.finish()));
-        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
-        let data = buf.slice(..).get_mapped_range().to_vec();
-        buf.unmap();
+        self.queue.submit(Some(enc.finish()));
+        self.buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+        let data = self.buf.slice(..).get_mapped_range().to_vec();
+        self.buf.unmap();
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
-            let s = (y * row) as usize;
+            let s = (y * self.row) as usize;
             rgba.extend_from_slice(&data[s..s + (w * 4) as usize]);
         }
-        let path = format!("{dir}/{name}.bmp");
-        write_bmp(&path, w, h, &rgba).expect("write bmp");
+        let file = format!("{path}.bmp");
+        write_bmp(&file, w, h, &rgba).expect("write bmp");
         // the first frame traces the whole sun map, the others a band of it
         let first = trace_ms.first().copied().unwrap_or(0.0);
         let mut rest = trace_ms.split_off(trace_ms.len().min(8));
         rest.sort_by(f64::total_cmp);
         let med = rest.get(rest.len() / 2).copied().unwrap_or(0.0);
-        println!("{path}: trace + reflections + haze {med:.2} ms (median of {}), first frame {first:.2} ms", rest.len());
-    };
-    let (_, woods) = play::densest_woods(&app);
-    // among the trunks: from eye height the way to a low sun meets a trunk
-    // 3–20 m off; the nearest such spot to the densest woods
-    let morning = Vec3::new(0.8, 0.3, 0.35).normalize();
-    let shade = |app: &App, eye: Vec3, sun: Vec3| -> bool {
-        (1..150).map(|i| eye + sun * i as f32 * 0.1 * m).find(|p| app.sim.world.material(p.as_ivec3()) != AIR).is_some_and(|p| {
+        let mut all = all_ms.split_off(all_ms.len().min(8));
+        all.sort_by(f64::total_cmp);
+        let all_med = all.get(all.len() / 2).copied().unwrap_or(0.0);
+        println!("{file}: trace pass {med:.2} ms, all passes {all_med:.2} ms (medians of {}), first frame {first:.2} ms", rest.len());
+    }
+}
+
+/// A spot in the woods (eye height) from which the way to the sun meets a
+/// trunk 3–20 m off: the nearest one to the densest woods.
+fn trunk_before_sun(app: &App, sun: Vec3) -> Vec3 {
+    let m = 10.0 * app.params.res as f32;
+    let (_, woods) = play::densest_woods(app);
+    let shade = |eye: Vec3| -> bool {
+        (1..200).map(|i| eye + sun * i as f32 * 0.1 * m).find(|p| app.sim.world.material(p.as_ivec3()) != AIR).is_some_and(|p| {
             let d = (p - eye).length() / m;
             (3.0..20.0).contains(&d) && play::is_wood(app.sim.world.material(p.as_ivec3()))
         })
     };
-    let mut spot = None;
     for ring in 0..20 {
         for k in 0..(8 * ring.max(1)) {
             let a = k as f32 * std::f32::consts::TAU / (8 * ring.max(1)) as f32;
             let (x, z) = (woods.x + a.cos() * ring as f32 * m, woods.z + a.sin() * ring as f32 * m);
             let g = voxel_core::gen::column(&app.params, x as i32, z as i32).0 as f32;
             let eye = Vec3::new(x, g + 1.6 * m, z);
-            if app.sim.world.material(eye.as_ivec3()) == AIR && shade(&app, eye, morning) {
-                spot = Some(eye);
-                break;
+            if app.sim.world.material(eye.as_ivec3()) == AIR && shade(eye) {
+                return eye;
             }
         }
-        if spot.is_some() {
-            break;
-        }
     }
-    let eye = spot.unwrap_or(woods + Vec3::Y * 1.6 * m);
-    println!("eye at ({:.1}, {:.1}, {:.1}) m, a trunk before the sun: {}", eye.x / m, eye.y / m, eye.z / m, spot.is_some());
+    woods + Vec3::Y * 1.6 * m
+}
+
+/// `--shot DIR --scene shafts`: the densest woods against a morning and a
+/// noon sun, the light shafts on and off.
+fn shaft_shots(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut app = App::new();
+    let mut st = Stills::new(&app);
+    let morning = Vec3::new(0.8, 0.3, 0.35).normalize();
+    let eye = trunk_before_sun(&app, morning);
     for (tag, sun) in [("sabah", morning), ("ogle", Vec3::new(0.45, 0.8, 0.3))] {
         app.settings.sun_dir = sun.normalize();
         let az = Vec3::new(sun.x, 0.0, sun.z).normalize();
@@ -2045,10 +2080,57 @@ fn shaft_shots(dir: &str) {
         ];
         for (v, d) in views {
             let cam = Camera::look_at(eye, eye + d, 70.0);
-            take(&mut app, &format!("26_huzme_{tag}_{v}"), &cam, true);
-            take(&mut app, &format!("26_huzme_{tag}_{v}_kapali"), &cam, false);
+            for (on, suffix) in [(true, ""), (false, "_kapali")] {
+                app.settings.shafts = on;
+                st.take(&mut app, &format!("{dir}/26_huzme_{tag}_{v}{suffix}"), &cam);
+            }
         }
     }
+}
+
+/// `--shot DIR --scene look`: how the landscape looks under the default sun
+/// (in the woods across and with the sun behind, from the meadow towards the
+/// woods, from above) and under a low morning sun.
+fn look_shots(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut app = App::new();
+    let m = 10.0 * app.params.res as f32;
+    let mut st = Stills::new(&app);
+    let a = 0.6f32; // the demo's starting sun
+    let day = Vec3::new(a.cos() * 0.8, a.sin(), 0.35).normalize();
+    let morning = Vec3::new(0.8, 0.3, 0.35).normalize();
+    let eye = trunk_before_sun(&app, morning);
+    let az = Vec3::new(day.x, 0.0, day.z).normalize();
+    let side = Vec3::new(-az.z, 0.0, az.x);
+    // the meadow: 25 m out of the woods, on the side away from the sun
+    let ground = |app: &App, p: Vec3| Vec3::new(p.x, voxel_core::gen::column(&app.params, p.x as i32, p.z as i32).0 as f32, p.z);
+    let edge = (app.params.chunks.x.min(app.params.chunks.z) * 32) as f32;
+    let inside = |p: Vec3| p.x > 2.0 * m && p.z > 2.0 * m && p.x < edge - 2.0 * m && p.z < edge - 2.0 * m;
+    let mut meadow = ground(&app, eye - az * 25.0 * m);
+    for k in 0..32 {
+        let ang = k as f32 * std::f32::consts::TAU / 16.0;
+        let r = if k < 16 { 25.0 } else { 15.0 };
+        let p = ground(&app, eye + Vec3::new(ang.cos(), 0.0, ang.sin()) * r * m);
+        if inside(p) && play::woods_score(&app, p.x, p.z) == 0 && p.y > app.params.wl() as f32 + 0.3 * m {
+            meadow = p;
+            break;
+        }
+    }
+    let meadow_eye = meadow + Vec3::Y * 1.7 * m;
+    app.settings.sun_dir = day;
+    let views = [
+        ("a_orman_karsiya", Camera::look_at(eye, eye + side - Vec3::Y * 0.08, 70.0)),
+        ("b_orman_gunes_arkada", Camera::look_at(eye, eye - az - Vec3::Y * 0.12, 70.0)),
+        ("c_cayirdan_ormana", Camera::look_at(meadow_eye, eye, 70.0)),
+        ("d_yukaridan", Camera::look_at(eye + (Vec3::Y * 18.0 - az * 20.0) * m, eye + side * 10.0 * m, 70.0)),
+    ];
+    for (name, cam) in &views {
+        st.take(&mut app, &format!("{dir}/{name}"), cam);
+    }
+    app.settings.sun_dir = morning;
+    let maz = Vec3::new(morning.x, 0.0, morning.z).normalize();
+    st.take(&mut app, &format!("{dir}/e_sabah_gunese"), &Camera::look_at(eye, eye + maz + Vec3::Y * 0.12, 70.0));
+    st.take(&mut app, &format!("{dir}/f_sabah_gunes_arkada"), &Camera::look_at(eye, eye - maz - Vec3::Y * 0.1, 70.0));
 }
 
 fn forest_shots(dir: &str) {

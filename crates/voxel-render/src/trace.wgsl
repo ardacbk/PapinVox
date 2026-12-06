@@ -592,10 +592,28 @@ fn sky(d: vec3<f32>) -> vec3<f32> {
     let sun = normalize(P.sun_dir.xyz);
     let up = clamp(d.y, -1.0, 1.0);
     var c = mix(vec3<f32>(0.55, 0.68, 0.85), vec3<f32>(0.12, 0.30, 0.68), pow(max(up, 0.0), 0.6));
-    c = mix(c, vec3<f32>(0.32, 0.30, 0.28), clamp(-up * 3.0, 0.0, 1.0));
+    // below the horizon: far haze, not a floor (the world ends there)
+    c = mix(c, vec3<f32>(0.40, 0.50, 0.64), clamp(-up * 3.0, 0.0, 1.0));
     let s = max(dot(d, sun), 0.0);
     c += vec3<f32>(1.0, 0.85, 0.6) * (pow(s, 900.0) * 12.0 + pow(s, 12.0) * 0.25);
+    // a low sun warms the horizon on its side
+    let low = 1.0 - smoothstep(0.1, 0.6, sun.y);
+    let h = pow(1.0 - abs(up), 6.0) * pow(max(dot(normalize(vec2<f32>(d.x, d.z) + vec2<f32>(1e-5)), normalize(sun.xz + vec2<f32>(1e-5))), 0.0), 3.0);
+    c = mix(c, vec3<f32>(1.0, 0.72, 0.42), h * low * 0.6);
     return c;
+}
+
+// Sunlight (particles.wgsl keeps a copy): golden when the sun is low,
+// gone below the horizon.
+fn sun_light(sun: vec3<f32>) -> vec3<f32> {
+    let day = smoothstep(-0.05, 0.12, sun.y);
+    return mix(vec3<f32>(3.6, 2.45, 1.35), vec3<f32>(3.5, 3.05, 2.5), smoothstep(0.12, 0.65, sun.y)) * day;
+}
+
+// Light from the sky on a face whose normal points `up` (0 = down, 1 = up):
+// blue, weaker than the sun so that sunlit faces stand out.
+fn sky_fill(up: f32) -> vec3<f32> {
+    return mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
 }
 
 fn solid_f(c: vec3<i32>, d: vec3<i32>, ibase: u32) -> f32 {
@@ -897,19 +915,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // corner AO) turns into grain and moiré. Fade it towards a
             // pre-filtered surface with a smooth normal.
             let footprint = h.t * 2.0 * tanf / f32(res.y); // pixel size in cells
+            // Only below a pixel: up to there the cells stay crisp (fading
+            // them sooner blurs trees a few metres away into blobs).
             var lod = 0.0;
             var smooth_v = 0.5;
             var ns = n;
-            if (!on_body && P.jitter.z > 0.5) {
-                lod = smoothstep(0.25, 1.0, footprint);
-            }
-            if (lod > 0.0) {
+            var far = false; // a smooth surface is known here
+            if (!on_body && P.jitter.z > 0.5 && footprint > 1.0) {
                 let ss = smooth_surface(hp);
                 if (dot(ss.xyz, ss.xyz) > 0.5) {
                     ns = ss.xyz;
                     smooth_v = ss.w;
-                } else {
-                    lod = 0.0;
+                    lod = smoothstep(1.0, 3.0, footprint);
+                    far = true;
                 }
             }
             // lighting terms of the hit face; pre-filtered, the average over
@@ -946,8 +964,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // pre-filtered: start clear of the terrace steps, which would
                 // shade each other's risers
                 let sp = hp + vec3<f32>(h.normal) * 0.002 + ns * (lod * min(1.5 * footprint + 1.0, 8.0));
-                if (lod >= 0.999 && !submerged) {
-                    // clear of the hit's own bricks, then a brick-level walk
+                if (far && footprint > 1.25 && !submerged) {
+                    // cells under a pixel need no cell-exact shadow: clear of
+                    // the hit's own bricks, then a brick-level walk
                     let cp = hp + ns * 12.0 + sun * 4.0;
                     if (occluded_coarse(cp, sun, max_steps) || trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
                 } else {
@@ -978,9 +997,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             // pre-filtered AO: more solid around the hit than a flat surface has = a crease
             ao = mix(ao, clamp(1.0 - (smooth_v - 0.45) * 1.5, 0.4, 1.0), lod);
-            let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), up);
             let bounce = vec3<f32>(0.16, 0.13, 0.08) * down;
-            var light = vec3<f32>(3.0, 2.75, 2.35) * sun_tint * ndl * shadow + (sky_amb + bounce) * ao * 1.1;
+            var light = sun_light(sun) * sun_tint * ndl * shadow + (sky_fill(up) + bounce) * ao * 1.1;
             // surface colour last: it is not needed by the shadow and AO
             // walks above, so it holds no registers through them
             let pal = palette[h.mat];
@@ -1016,7 +1034,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (nf.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
             if (nf.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
             // (softer on the bed seen through water)
-            col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, max(lod, select(0.0, 0.6, submerged)));
+            // (gone once the line is thinner than a pixel, where it would only crawl)
+            let edge_fade = smoothstep(0.4, 1.2, footprint);
+            col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, max(max(lod, edge_fade), select(0.0, 0.6, submerged)));
             // debug view: surface colour only (what the recipes give)
             if (mode == 4) { col = albedo + emission; }
         }
@@ -1133,8 +1153,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // aerial perspective
+    // (clear for the first 40 m)
     let dist = select(2000.0, h.t / dm, h.hit);
-    let fog = 1.0 - exp(-dist * 0.00035);
+    let fog = 1.0 - exp(-max(dist - 400.0, 0.0) * 0.0004);
     col = mix(col, sky(dir) * 0.9, clamp(fog, 0.0, 1.0));
     defer_w *= 1.0 - clamp(fog, 0.0, 1.0);
 
@@ -1227,8 +1248,7 @@ const SUN_MAP_N: i32 = 1024;      // voxel_render::SUN_MAP_N
 const SUN_MAP_M: f32 = 72.0;      // metres across (7 cm a texel), voxel_render::SUN_MAP_M
 const SHAFT_STEPS: i32 = 12;
 const SHAFT_RANGE_M: f32 = 56.0;  // shafts end here; the aerial fog takes over
-const HAZE_PER_M: f32 = 0.014;    // sunlit haze: scattering and extinction along a shaft, 1/m
-const HAZE_FADE_PER_M: f32 = 0.005; // how fast what lies behind fades into the sky colour, 1/m
+const HAZE_PER_M: f32 = 0.018;    // sunlit haze: scattering and extinction along a shaft, 1/m
 
 struct SunFrame {
     u: vec3<f32>,
@@ -1295,9 +1315,10 @@ fn phase_hg(c: f32, g: f32) -> f32 {
     return (1.0 - g * g) / (12.566371 * k * sqrt(k));
 }
 
-// Haze along the view ray up to `scene_t` (cells): rgb = light scattered
-// towards the eye, a = how much of what lies behind still gets through.
-fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> vec4<f32> {
+// Haze along the view ray up to `scene_t` (cells): the light it scatters
+// towards the eye. It dims nothing behind it: the haze is thin, only its
+// sunlit stretches show (no grey veil over the distance).
+fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> vec3<f32> {
     let dm = f32(max(P.resolution.w, 1u));
     let cell_m = 0.1 / dm;
     let t_end = min(scene_t, SHAFT_RANGE_M / cell_m);
@@ -1305,18 +1326,13 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
     let f = sun_frame();
     let sun = f.s;
     let cs = dot(dir, sun);
-    // what lies behind fades a little into the sky colour (the sky itself
-    // stays as it is)
-    let trans = exp(-HAZE_FADE_PER_M * d_m);
-    let sky_light = sky(dir) * 0.9 * (1.0 - trans);
-    // a sharp glow round the sun on a wide forward lobe, golden when it is low
-    let phase = 0.05 * 0.0795775 + 0.7 * phase_hg(cs, 0.85) + 0.25 * phase_hg(cs, 0.45);
-    let sun_col = mix(vec3<f32>(3.4, 2.3, 1.25), vec3<f32>(3.1, 2.8, 2.3), smoothstep(0.15, 0.75, sun.y));
-    let scatter = sun_col * phase * HAZE_PER_M * d_m * smoothstep(-0.05, 0.15, sun.y);
+    // a sharp glow round the sun on a narrower forward lobe
+    let phase = 0.03 * 0.0795775 + 0.8 * phase_hg(cs, 0.85) + 0.17 * phase_hg(cs, 0.4);
+    let scatter = sun_light(sun) * phase * HAZE_PER_M * d_m;
     // the most the shafts could add (lit all the way): looking away from the
     // sun that is too little to see, and the walk is skipped
     let most = scatter.r;
-    if (most < 0.012) { return vec4<f32>(sky_light, trans); }
+    if (most < 0.012) { return vec3<f32>(0.0); }
     // interleaved gradient noise, moved on every frame (TAA averages it)
     let pf = vec2<f32>(px) + vec2<f32>(f32(P.resolution.z % 64u) * 5.588238);
     let jit = fract(52.982918 * fract(dot(pf, vec2<f32>(0.06711056, 0.00583715))));
@@ -1329,7 +1345,7 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
         let w = exp(-HAZE_PER_M * t * cell_m) * 2.0 * x / n;
         lit += sun_lit(f, o + dir * t) * w;
     }
-    return vec4<f32>(scatter * lit * smoothstep(0.012, 0.04, most) + sky_light, trans);
+    return scatter * lit * smoothstep(0.012, 0.04, most);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1342,7 +1358,7 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tanf = P.cam_pos.w;
     let aspect = P.cam_fwd.w;
     let dir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * tanf * aspect) - P.cam_up.xyz * (uv.y * tanf));
-    var haze = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    var haze = vec3<f32>(0.0);
     // (not with the eye under water)
     let eye_cell = vec3<i32>(floor(P.cam_pos.xyz));
     let dry = any(eye_cell < vec3<i32>(0)) || any(eye_cell >= P.grid_dims.xyz * 8) || mat_at(eye_cell, P.grid_dims.xyz, 0u) != MAT_WATER;
@@ -1351,9 +1367,9 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let qw = floor(dd.z / 4.0);
     if (qw < 1.0) {
-        if (haze.a < 1.0) {
+        if (any(haze > vec3<f32>(0.0))) {
             let c = textureLoad(scene_in, px, 0).rgb;
-            textureStore(out_tex, px, vec4<f32>(c * haze.a + haze.rgb, 1.0));
+            textureStore(out_tex, px, vec4<f32>(c + haze, 1.0));
         }
         return;
     }
@@ -1418,7 +1434,7 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
         refl = mix(refl, c, edge);
     }
     let base = textureLoad(scene_in, px, 0).rgb;
-    textureStore(out_tex, px, vec4<f32>((base + refl * w) * haze.a + haze.rgb, 1.0));
+    textureStore(out_tex, px, vec4<f32>(base + refl * w + haze, 1.0));
 }
 
 // ---------------------------------------------------------------------------

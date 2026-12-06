@@ -8,6 +8,7 @@ use voxel_core::material::catalog;
 use voxel_core::raycast::{GpuGrid, Upload};
 use wgpu::util::DeviceExt;
 
+mod bloom;
 pub mod effects;
 pub mod looks;
 pub mod probe;
@@ -148,6 +149,8 @@ pub struct FrameSettings {
     pub grass: bool,
     /// Sunlit haze with light shafts through the trees.
     pub shafts: bool,
+    /// Bright parts glow into what is around them.
+    pub bloom: bool,
 }
 
 impl Default for FrameSettings {
@@ -167,6 +170,7 @@ impl Default for FrameSettings {
             dt: 1.0 / 60.0,
             grass: true,
             shafts: true,
+            bloom: true,
         }
     }
 }
@@ -333,14 +337,6 @@ impl GpuTimer {
             end_of_pass_write_index: Some(pass as u32 * 2 + 1),
         }
     }
-
-    fn render(&self, pass: usize) -> wgpu::RenderPassTimestampWrites<'_> {
-        wgpu::RenderPassTimestampWrites {
-            query_set: &self.set,
-            beginning_of_pass_write_index: Some(pass as u32 * 2),
-            end_of_pass_write_index: Some(pass as u32 * 2 + 1),
-        }
-    }
 }
 
 pub struct Renderer {
@@ -377,6 +373,7 @@ pub struct Renderer {
     fx_clock: f32,
     ripples: Ripples,
     taa: Taa,
+    bloom: bloom::Bloom,
     trace_bg: wgpu::BindGroup,
     blit_bg: wgpu::BindGroup,
     pub internal_size: (u32, u32),
@@ -1014,9 +1011,10 @@ impl Renderer {
                 },
             ],
         });
+        let mut bloom = bloom::Bloom::new(device);
         let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blit pl"),
-            bind_group_layouts: &[&blit_bgl],
+            bind_group_layouts: &[&blit_bgl, &bloom.out_bgl],
             push_constant_ranges: &[],
         });
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1079,6 +1077,7 @@ impl Renderer {
         let zbuf_view = make_zbuf(device, internal_size);
         let ripples = Ripples::new(device);
         let taa = Taa::new(device, size, &hdr_view, &scene_depth_view, &sampler, &blit_bgl);
+        bloom.bind(device, size, &hdr_view, &taa.resolved_view, &sampler);
         let (trace_bg, blit_bg) = Self::bind_groups(
             device,
             &trace_bgl,
@@ -1125,6 +1124,7 @@ impl Renderer {
             fx_clock: 0.0,
             ripples,
             taa,
+            bloom,
             trace_bg,
             blit_bg,
             internal_size,
@@ -1258,6 +1258,7 @@ impl Renderer {
             self.internal_size,
         );
         self.taa = Taa::new(device, self.output_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
+        self.bloom.bind(device, self.output_size, &self.hdr_view, &self.taa.resolved_view, &self.sampler);
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
@@ -1528,6 +1529,20 @@ impl Renderer {
         } else {
             self.taa.prev = None;
         }
+        let bloom_on = s.bloom && s.debug_mode == 0;
+        self.bloom.set_strength(queue, if bloom_on { bloom::BLOOM_STRENGTH } else { 0.0 });
+        if bloom_on {
+            // timed together with the blit (it opens that slot)
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bloom"),
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: Some(6),
+                    end_of_pass_write_index: None,
+                }),
+            });
+            self.bloom.run(&mut cp, taa_on);
+        }
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blit"),
@@ -1537,11 +1552,16 @@ impl Renderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: self.timer.as_ref().map(|t| t.render(3)),
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: if bloom_on { None } else { Some(6) },
+                    end_of_pass_write_index: Some(7),
+                }),
                 occlusion_query_set: None,
             });
             rp.set_pipeline(&self.blit_pipeline);
             rp.set_bind_group(0, if taa_on { &self.taa.blit_bg } else { &self.blit_bg }, &[]);
+            rp.set_bind_group(1, self.bloom.out_bg.as_ref(), &[]);
             rp.draw(0..3, 0..1);
         }
         let particles_ran = fx_on;
@@ -1584,6 +1604,7 @@ struct Taa {
     blit_bg: wgpu::BindGroup,
     params: wgpu::Buffer,
     resolved: wgpu::Texture,
+    resolved_view: wgpu::TextureView,
     history: wgpu::Texture,
     extent: wgpu::Extent3d,
     prev: Option<CamRows>,
@@ -1693,7 +1714,7 @@ impl Taa {
             compilation_options: Default::default(),
             cache: None,
         });
-        Self { pipeline, bg, blit_bg, params, resolved, history, extent, prev: None }
+        Self { pipeline, bg, blit_bg, params, resolved, resolved_view, history, extent, prev: None }
     }
 }
 
@@ -1809,6 +1830,7 @@ mod tests {
             ("particles", super::PARTICLES_WGSL),
             ("ripple", super::RIPPLE_WGSL),
             ("taa", super::TAA_WGSL),
+            ("bloom", super::bloom::BLOOM_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())

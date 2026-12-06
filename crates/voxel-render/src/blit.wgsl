@@ -1,7 +1,11 @@
-// Upscale the traced HDR image to the swapchain, tone-map, draw a crosshair.
+// Upscale the traced HDR image to the swapchain: add the bloom, tone-map,
+// grade.
 
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
+@group(1) @binding(0) var bloom: texture_2d<f32>;
+// x: share of the bloom chain added (0: none)
+@group(1) @binding(1) var<uniform> bloom_k: vec4<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -17,6 +21,10 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
     return o;
 }
 
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
 fn aces(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
     let b = 0.03;
@@ -26,9 +34,34 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// The ACES curve per channel bleaches saturated colours on the way up (a
+// sunlit leaf turns yellow-white); on the brightness alone it keeps the hue.
+// Mostly the latter, with enough of the former that the sun's disc and
+// glints still burn out to white.
+fn tonemap(c: vec3<f32>) -> vec3<f32> {
+    let l = luma(c);
+    let lm = aces(vec3<f32>(l)).x;
+    var hue = c * (lm / max(l, 1e-5));
+    // over the top: towards white, not clipped per channel
+    let over = max(max(hue.r, max(hue.g, hue.b)) - 1.0, 0.0);
+    hue = mix(hue, vec3<f32>(lm), clamp(over, 0.0, 1.0));
+    return mix(aces(c), min(hue, vec3<f32>(1.0)), 0.65);
+}
+
+// Lift the colour of what is greyish, leave what is already vivid.
+fn vibrance(c: vec3<f32>, k: f32) -> vec3<f32> {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    let sat = (mx - mn) / max(mx, 1e-4);
+    let l = luma(c);
+    return max(mix(vec3<f32>(l), c, 1.0 + k * (1.0 - sat)), vec3<f32>(0.0));
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(src, samp, in.uv).rgb;
-    c = aces(c * 0.9);
-    return vec4<f32>(c, 1.0);
+    c += textureSample(bloom, samp, in.uv).rgb * bloom_k.x;
+    c = tonemap(c);
+    c = vibrance(c, 0.15);
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
