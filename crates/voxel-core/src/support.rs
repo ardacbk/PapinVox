@@ -484,7 +484,7 @@ fn taken(v: u32) -> bool {
 }
 
 /// Crown cells handled per unit when the part is put together.
-const COLLECT: usize = 64;
+const COLLECT: usize = 16;
 
 /// Cells of the parts proven detached so far (about to leave the world):
 /// frames and loose foliage as cells, crowns as the grids that shared them out.
@@ -645,6 +645,26 @@ impl SupportJob {
         }
         self.units += used;
         used
+    }
+
+    /// Take the steps that cost nothing (seeds already decided, the ends of
+    /// the passes) up to the next one that costs a unit. `run(units)` stops as
+    /// soon as `units` are used, so a search re-run from a checkpoint can
+    /// stop just short of `done` where the live one went on to it for free.
+    pub fn run_free(&mut self, world: &World, anchor_y: i32) {
+        while !self.done() && self.walk.is_none() && self.free_seed_ahead(world) {
+            self.next_seed(world, anchor_y);
+        }
+    }
+
+    /// Would the next seed cost nothing?
+    fn free_seed_ahead(&self, world: &World) -> bool {
+        let seeds = if self.phase == 0 { &self.removal } else { &self.placed };
+        let Some(&s) = seeds.get(self.next).or_else(|| self.extra.get(self.next - seeds.len())) else {
+            return true; // the end of a phase
+        };
+        let m = world.material(s);
+        self.claimed.contains(&s) || if is_foliage(m) { self.leaf_held.contains(&s) } else { self.anchored.contains(&s) || !carries(m) }
     }
 
     /// A part is proven detached: claim its cells. Foliage proven held so

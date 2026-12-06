@@ -659,14 +659,26 @@ impl GpuGrid {
         let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
         // the brick form first: it decides the format
         let mut bricks: Vec<Result<u32, Box<[u32]>>> = Vec::with_capacity((db.x * db.y * db.z) as usize);
+        let (dx, dy) = (b.dims.x as usize, b.dims.y as usize);
         for bz in 0..db.z {
             for by in 0..db.y {
                 for bx in 0..db.x {
                     let o = IVec3::new(bx, by, bz) * BRICK;
+                    // whole rows of the body's dense cells (x fastest, as in a brick)
                     let mut d = [AIR; crate::world::CELLS_PER_BRICK];
-                    for (i, v) in d.iter_mut().enumerate() {
-                        let i = i as i32;
-                        *v = b.get(o + IVec3::new(i % 8, (i / 8) % 8, i / 64));
+                    let w = (b.dims.x - o.x).min(BRICK) as usize;
+                    let mut any = false;
+                    for z in 0..(b.dims.z - o.z).min(BRICK) as usize {
+                        for y in 0..(b.dims.y - o.y).min(BRICK) as usize {
+                            let src = o.x as usize + (o.y as usize + y) * dx + (o.z as usize + z) * dx * dy;
+                            let row = &b.cells[src..src + w];
+                            d[z * 64 + y * 8..][..w].copy_from_slice(row);
+                            any |= row.iter().any(|&m| m != AIR);
+                        }
+                    }
+                    if !any {
+                        bricks.push(Ok(0));
+                        continue;
                     }
                     bricks.push(match PackedBrick::pack(&d) {
                         Packed::Empty => Ok(0),

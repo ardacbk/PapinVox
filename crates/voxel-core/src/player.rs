@@ -10,6 +10,8 @@ pub const HALF_W: f32 = 3.0; // 0.6 m wide
 pub const HEIGHT: f32 = 17.0; // 1.7 m
 pub const EYE: f32 = 15.5;
 pub const STEP_UP: i32 = 5; // auto-climb 0.5 m (10 cm terrain steps)
+/// Loose bodies are climbed only this high (0.2 m); taller ones get pushed.
+pub const STEP_UP_BODY: i32 = 2;
 pub const GRAVITY: f32 = 98.1; // cells/s²
 pub const JUMP_V: f32 = 42.0; // ≈ 0.9 m jump
 /// Swimming: rise speed with jump held, sink speed without (cells/s at 10 cm).
@@ -129,6 +131,11 @@ impl Player {
         })
     }
 
+    /// The player's box (min, max corners, global cells).
+    pub fn body_box(&self) -> (Vec3, Vec3) {
+        Self::bounds(self.pos)
+    }
+
     pub fn feet_box(&self) -> (Vec3, Vec3) {
         let (a, b) = Self::bounds(self.pos);
         (Vec3::new(a.x, a.y - 0.1 * crate::res() as f32, a.z), Vec3::new(b.x, a.y, b.z))
@@ -144,9 +151,16 @@ impl Player {
     pub fn step_with(&mut self, world: &World, extra: &dyn Fn(Vec3, Vec3) -> bool, wish: Vec3, jump: bool, dt: f32) {
         let s = crate::res() as f32;
         let blocked = |p: Vec3| Self::blocked(world, extra, p);
-        // a body moved into the player: lift the player out on top of it
+        // a body moved into the player: a small lift, else a step back from
+        // where it was walking, else out on top of it
         if blocked(self.pos) && !self.collides_at(world, self.pos) {
-            let free = (1..=(HEIGHT * s) as i32).map(|k| self.pos + Vec3::Y * k as f32).find(|&p| !blocked(p));
+            let up = |k: i32| self.pos + Vec3::Y * k as f32;
+            let back = Vec3::new(-wish.x, 0.0, -wish.z).normalize_or_zero();
+            let free = (1..=STEP_UP_BODY * crate::res())
+                .map(up)
+                .chain((1..=(2.0 * HALF_W * s) as i32).filter(|_| back != Vec3::ZERO).map(|k| self.pos + back * k as f32))
+                .chain((1..=(HEIGHT * s) as i32).map(up))
+                .find(|&p| !blocked(p));
             if let Some(p) = free {
                 self.pos = p;
                 self.vel.y = self.vel.y.max(0.0);
@@ -195,6 +209,7 @@ impl Player {
             self.pos = np;
         }
         // horizontal, per axis, with step-up when grounded
+        let mut body_climb = STEP_UP_BODY * crate::res(); // per tick, over all substeps
         for axis in [0usize, 2] {
             let d = self.vel[axis] * dt;
             if d == 0.0 {
@@ -210,12 +225,18 @@ impl Player {
                 }
                 let mut climbed = false;
                 if self.on_ground || was_ground {
-                    for k in 1..=STEP_UP * crate::res() {
+                    // blocked by a loose body only: climb low pieces, push the rest
+                    let on_body = !self.collides_at(world, np);
+                    let limit = if on_body { body_climb } else { STEP_UP * crate::res() };
+                    for k in 1..=limit {
                         let up = np + Vec3::Y * k as f32;
                         if !blocked(up) && !blocked(self.pos + Vec3::Y * k as f32) {
                             let snapped = Vec3::new(up.x, up.y.floor(), up.z);
                             self.pos = if blocked(snapped) { up } else { snapped };
                             climbed = true;
+                            if on_body {
+                                body_climb -= k;
+                            }
                             break;
                         }
                     }

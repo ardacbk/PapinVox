@@ -16,7 +16,7 @@ struct Params {
     resolution: vec4<u32>,  // xy internal resolution, z = frame, w = res (cells per 10 cm)
     hotbar: vec4<u32>,      // material ids as bytes in xyz; w: bits 0-7 selected, 8-15 count
     ripple: vec4<f32>,      // ripple window: xy = low corner (texels), z = texel size (cells), w = texels across
-    jitter: vec4<f32>,      // xy = sub-pixel ray offset this frame (pixels, TAA), z = far filter on
+    jitter: vec4<f32>,      // xy = sub-pixel ray offset this frame (pixels, TAA), z = far filter on, w = light shafts on
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -1205,22 +1205,162 @@ fn ssr_pixel(q: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(px, length(v));
 }
 
+// ---------------------------------------------------------------------------
+// Light shafts. `sun_depth` traces rays straight down the sun direction on a
+// square around the camera and keeps how far each got: a sun-space depth map.
+// The map is anchored to the world and wraps around (texel k is stored at
+// k mod N), so as the camera moves only the strips that come into view are
+// traced, plus one band of rows a frame to pick up edits. The composite pass
+// then walks every view ray through the air in a few jittered steps and asks
+// the map whether each point sees the sun: the lit stretches scatter warm
+// light towards the eye, the shadowed ones (under trunks and leaves) do not.
+// TAA averages the jitter over frames.
+@group(0) @binding(22) var sun_map_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(23) var sun_map: texture_2d<f32>;
+struct SunJobs {
+    window: vec4<i32>,          // xy = the map's low corner (texels), z = rects, w = texels in them
+    rects: array<vec4<i32>, 4>, // texels to trace: x0, y0, width, height
+};
+@group(0) @binding(24) var<uniform> SJ: SunJobs;
+
+const SUN_MAP_N: i32 = 1024;      // voxel_render::SUN_MAP_N
+const SUN_MAP_M: f32 = 72.0;      // metres across (7 cm a texel), voxel_render::SUN_MAP_M
+const SHAFT_STEPS: i32 = 12;
+const SHAFT_RANGE_M: f32 = 56.0;  // shafts end here; the aerial fog takes over
+const HAZE_PER_M: f32 = 0.014;    // sunlit haze: scattering and extinction along a shaft, 1/m
+const HAZE_FADE_PER_M: f32 = 0.005; // how fast what lies behind fades into the sky colour, 1/m
+
+struct SunFrame {
+    u: vec3<f32>,
+    v: vec3<f32>,
+    s: vec3<f32>,     // towards the sun
+    texel: f32,       // cells
+    top: f32,         // sun-space height the rays start from (above the whole grid)
+};
+
+fn sun_frame() -> SunFrame {
+    var f: SunFrame;
+    let s = normalize(P.sun_dir.xyz);
+    let helper = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(s.z) > 0.9);
+    f.u = normalize(cross(s, helper));
+    f.v = cross(s, f.u);
+    f.s = s;
+    let dm = f32(max(P.resolution.w, 1u));
+    f.texel = SUN_MAP_M * 10.0 * dm / f32(SUN_MAP_N);
+    let size = vec3<f32>(P.grid_dims.xyz * 8);
+    f.top = dot(size * 0.5, s) + length(size) * 0.5 + 8.0;
+    return f;
+}
+
+fn wrap_texel(k: vec2<i32>) -> vec2<i32> {
+    return ((k % SUN_MAP_N) + vec2<i32>(SUN_MAP_N)) % SUN_MAP_N;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn sun_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
+    var i = i32(gid.x);
+    if (i >= SJ.window.w) { return; }
+    var k = vec2<i32>(0);
+    var found = false;
+    for (var j = 0; j < min(SJ.window.z, 4); j++) {
+        let r = SJ.rects[j];
+        let n = r.z * r.w;
+        if (i < n) {
+            k = r.xy + vec2<i32>(i % r.z, i / r.z);
+            found = true;
+            break;
+        }
+        i -= n;
+    }
+    if (!found) { return; }
+    let f = sun_frame();
+    let q = (vec2<f32>(k) + vec2<f32>(0.5)) * f.texel;
+    let o = f.u * q.x + f.v * q.y + f.s * f.top;
+    let h = trace_grid(o, -f.s, u32(P.grid_dims.w), P.grid_dims.xyz, 0u, 0.0);
+    textureStore(sun_map_out, wrap_texel(k), vec4<f32>(select(INF, h.t, h.hit), 0.0, 0.0, 0.0));
+}
+
+// 1 where grid-local point `p` sees the sun, 0 in shadow; outside the map lit.
+fn sun_lit(f: SunFrame, p: vec3<f32>) -> f32 {
+    let k = vec2<i32>(floor(vec2<f32>(dot(p, f.u), dot(p, f.v)) / f.texel));
+    let d = k - SJ.window.xy;
+    if (any(d < vec2<i32>(0)) || any(d >= vec2<i32>(SUN_MAP_N))) { return 1.0; }
+    let t = textureLoad(sun_map, wrap_texel(k), 0).x;
+    return select(0.0, 1.0, f.top - dot(p, f.s) < t + f.texel);
+}
+
+// Henyey-Greenstein phase function.
+fn phase_hg(c: f32, g: f32) -> f32 {
+    let k = 1.0 + g * g - 2.0 * g * c;
+    return (1.0 - g * g) / (12.566371 * k * sqrt(k));
+}
+
+// Haze along the view ray up to `scene_t` (cells): rgb = light scattered
+// towards the eye, a = how much of what lies behind still gets through.
+fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> vec4<f32> {
+    let dm = f32(max(P.resolution.w, 1u));
+    let cell_m = 0.1 / dm;
+    let t_end = min(scene_t, SHAFT_RANGE_M / cell_m);
+    let d_m = t_end * cell_m;
+    let f = sun_frame();
+    let sun = f.s;
+    let cs = dot(dir, sun);
+    // what lies behind fades a little into the sky colour (the sky itself
+    // stays as it is)
+    let trans = exp(-HAZE_FADE_PER_M * d_m);
+    let sky_light = sky(dir) * 0.9 * (1.0 - trans);
+    // a sharp glow round the sun on a wide forward lobe, golden when it is low
+    let phase = 0.05 * 0.0795775 + 0.7 * phase_hg(cs, 0.85) + 0.25 * phase_hg(cs, 0.45);
+    let sun_col = mix(vec3<f32>(3.4, 2.3, 1.25), vec3<f32>(3.1, 2.8, 2.3), smoothstep(0.15, 0.75, sun.y));
+    let scatter = sun_col * phase * HAZE_PER_M * d_m * smoothstep(-0.05, 0.15, sun.y);
+    // the most the shafts could add (lit all the way): looking away from the
+    // sun that is too little to see, and the walk is skipped
+    let most = scatter.r;
+    if (most < 0.012) { return vec4<f32>(sky_light, trans); }
+    // interleaved gradient noise, moved on every frame (TAA averages it)
+    let pf = vec2<f32>(px) + vec2<f32>(f32(P.resolution.z % 64u) * 5.588238);
+    let jit = fract(52.982918 * fract(dot(pf, vec2<f32>(0.06711056, 0.00583715))));
+    var lit = 0.0;
+    let n = f32(SHAFT_STEPS);
+    for (var i = 0; i < SHAFT_STEPS; i++) {
+        // denser near the eye, where the shafts are largest on screen
+        let x = (f32(i) + jit) / n;
+        let t = t_end * x * x;
+        let w = exp(-HAZE_PER_M * t * cell_m) * 2.0 * x / n;
+        lit += sun_lit(f, o + dir * t) * w;
+    }
+    return vec4<f32>(scatter * lit * smoothstep(0.012, 0.04, most) + sky_light, trans);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = P.resolution.xy;
     if (gid.x >= res.x || gid.y >= res.y) { return; }
     let px = vec2<i32>(gid.xy);
     let dd = textureLoad(depth_in, px, 0);
-    let qw = floor(dd.z / 4.0);
-    if (qw < 1.0) { return; }
-    let w = qw / 255.0;
-    let rx = dd.z - qw * 4.0 - 1.0;
-    let rz = dd.w;
-    let rd = vec3<f32>(rx, sqrt(max(1.0 - rx * rx - rz * rz, 0.0)), rz);
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5) + P.jitter.xy) / vec2<f32>(res) * 2.0 - vec2<f32>(1.0);
     let tanf = P.cam_pos.w;
     let aspect = P.cam_fwd.w;
     let dir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * tanf * aspect) - P.cam_up.xyz * (uv.y * tanf));
+    var haze = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    // (not with the eye under water)
+    let eye_cell = vec3<i32>(floor(P.cam_pos.xyz));
+    let dry = any(eye_cell < vec3<i32>(0)) || any(eye_cell >= P.grid_dims.xyz * 8) || mat_at(eye_cell, P.grid_dims.xyz, 0u) != MAT_WATER;
+    if (P.jitter.w > 0.5 && dd.x > 0.0 && dry) {
+        haze = light_shafts(px, P.cam_pos.xyz, dir, dd.x);
+    }
+    let qw = floor(dd.z / 4.0);
+    if (qw < 1.0) {
+        if (haze.a < 1.0) {
+            let c = textureLoad(scene_in, px, 0).rgb;
+            textureStore(out_tex, px, vec4<f32>(c * haze.a + haze.rgb, 1.0));
+        }
+        return;
+    }
+    let w = qw / 255.0;
+    let rx = dd.z - qw * 4.0 - 1.0;
+    let rz = dd.w;
+    let rd = vec3<f32>(rx, sqrt(max(1.0 - rx * rx - rz * rz, 0.0)), rz);
     let p0 = P.cam_pos.xyz + dir * dd.x;
     let dm = f32(max(P.resolution.w, 1u));
     let rf = vec2<f32>(res);
@@ -1278,7 +1418,7 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
         refl = mix(refl, c, edge);
     }
     let base = textureLoad(scene_in, px, 0).rgb;
-    textureStore(out_tex, px, vec4<f32>(base + refl * w, 1.0));
+    textureStore(out_tex, px, vec4<f32>((base + refl * w) * haze.a + haze.rgb, 1.0));
 }
 
 // ---------------------------------------------------------------------------

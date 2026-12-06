@@ -125,6 +125,31 @@ impl Brick {
         }
     }
 
+    /// Ray-blocking cells as bits: one u64 per z slice, bit x + 8y. Packed
+    /// bricks without water read it straight off their occupancy mask.
+    pub fn solid_bits(&self) -> [u64; BRICK as usize] {
+        let all = |on: bool| [if on { u64::MAX } else { 0 }; BRICK as usize];
+        match self {
+            Brick::Empty => all(false),
+            Brick::Uniform(m) => all(crate::material::blocks_ray(*m)),
+            Brick::Packed(p) if !crate::packed::may_contain(&p.words, crate::material::ids::WATER) => {
+                use crate::packed::{FULL_BIT, HEADER_WORD, MASK_START};
+                if p.words[HEADER_WORD] & FULL_BIT != 0 {
+                    return all(true);
+                }
+                let w = &p.words[MASK_START..];
+                std::array::from_fn(|z| w[2 * z] as u64 | (w[2 * z + 1] as u64) << 32)
+            }
+            _ => {
+                let mut out = [0u64; BRICK as usize];
+                for (i, bit) in (0..CELLS_PER_BRICK).map(|i| (i, crate::material::blocks_ray(self.get(i)))) {
+                    out[i >> 6] |= (bit as u64) << (i & 63);
+                }
+                out
+            }
+        }
+    }
+
     /// Number of ray-blocking cells (not air, not water).
     pub fn solid_count(&self) -> u32 {
         match self {

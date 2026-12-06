@@ -24,6 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const GRAVITY_MS2: f32 = 9.81;
 
+/// How hard the walking player pushes a body, N (a braced shove).
+pub const PUSH_FORCE_N: f32 = 1000.0;
+
 /// Collider voxel size: 10 cm at every resolution.
 fn pcell_m() -> f32 {
     cell_m() * crate::res() as f32
@@ -134,6 +137,8 @@ pub struct Physics {
     /// Mirrored bricks (global brick coords).
     bricks: BTreeSet<(i32, i32, i32)>,
     handles: BTreeMap<u64, Handle>,
+    /// Collider cells worked out ahead for bodies about to be inserted.
+    ready_keys: BTreeMap<u64, Vec<IVec3>>,
     pub stats: PhysicsStats,
 }
 
@@ -239,7 +244,7 @@ pub fn body_pcells(cells: impl Iterator<Item = IVec3>, r: i32) -> Vec<IVec3> {
 
 /// [`body_pcells`] of a body's cells, counted straight off its grid (the
 /// cells lie in `0..dims`, so the coarse box is known up front).
-fn body_grid_pcells(b: &VoxelBody, r: i32) -> Vec<IVec3> {
+pub(crate) fn body_grid_pcells(b: &VoxelBody, r: i32) -> Vec<IVec3> {
     if r == 1 || r.count_ones() != 1 {
         return body_pcells(b.solid_cells().map(|(c, _)| c), r);
     }
@@ -271,7 +276,15 @@ impl Physics {
         pw.gravity = Vector::new(0.0, -GRAVITY_MS2, 0.0);
         pw.integration_parameters.dt = crate::sim::DT as f32;
         let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(pcell_m()), &[]).friction(0.8).build(), None);
-        Self { pw, terrain, chunks: BTreeMap::new(), bricks: BTreeSet::new(), handles: BTreeMap::new(), stats: PhysicsStats::default() }
+        Self {
+            pw,
+            terrain,
+            chunks: BTreeMap::new(),
+            bricks: BTreeSet::new(),
+            handles: BTreeMap::new(),
+            ready_keys: BTreeMap::new(),
+            stats: PhysicsStats::default(),
+        }
     }
 
     fn voxels_mut(&mut self) -> &mut rapier3d::parry::shape::Voxels {
@@ -306,11 +319,54 @@ impl Physics {
             // solid map of the pbrick plus a one-pcell border, then exposed pcells
             const N: i32 = BRICK + 2;
             let base = gb * BRICK - IVec3::ONE;
+            // fast path: all air, or all solid, around here (most of the box
+            // around a falling tree crown is open sky)
+            let (b0, b1) = ((base * r).div_euclid(IVec3::splat(BRICK)), ((base + IVec3::splat(N)) * r - IVec3::ONE).div_euclid(IVec3::splat(BRICK)));
+            let (mut any_air, mut any_solid) = (false, false);
+            'scan: for z in b0.z..=b1.z {
+                for y in b0.y..=b1.y {
+                    for x in b0.x..=b1.x {
+                        match world.brick(IVec3::new(x, y, z)) {
+                            None => any_solid = true,
+                            Some(Brick::Empty) => any_air = true,
+                            Some(Brick::Uniform(m)) if blocks_ray(*m) => any_solid = true,
+                            Some(Brick::Uniform(_)) => any_air = true,
+                            Some(_) => {
+                                any_air = true;
+                                any_solid = true;
+                            }
+                        }
+                        if any_air && any_solid {
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if !(any_air && any_solid) {
+                return;
+            }
+            // each world brick's solid cells as bits, once (unloaded: all solid)
+            let span = b1 - b0 + IVec3::ONE;
+            let bits: Vec<[u64; BRICK as usize]> = (0..span.x * span.y * span.z)
+                .map(|i| {
+                    let b = b0 + IVec3::new(i % span.x, (i / span.x) % span.y, i / (span.x * span.y));
+                    world.brick(b).map_or([u64::MAX; BRICK as usize], |br| br.solid_bits())
+                })
+                .collect();
+            // majority of the r³ cells of a pcell, counted off the bits
+            let row = (1u64 << r) - 1;
             let mut g = [false; (N * N * N) as usize];
             for z in 0..N {
                 for y in 0..N {
                     for x in 0..N {
-                        g[(x + y * N + z * N * N) as usize] = psolid(world, base + IVec3::new(x, y, z), r);
+                        let p = (base + IVec3::new(x, y, z)) * r;
+                        let b = p.div_euclid(IVec3::splat(BRICK));
+                        let l = p - b * BRICK;
+                        let d = b - b0;
+                        let slices = &bits[(d.x + d.y * span.x + d.z * span.x * span.y) as usize];
+                        let mask = (0..r).fold(0u64, |m, j| m | (row << l.x) << (8 * (l.y + j)));
+                        let n: u32 = (0..r).map(|k| (slices[(l.z + k) as usize] & mask).count_ones()).sum();
+                        g[(x + y * N + z * N * N) as usize] = 2 * n as i32 >= r * r * r;
                     }
                 }
             }
@@ -496,6 +552,12 @@ impl Physics {
         self.stats.max_sync_us = self.stats.max_sync_us.max(self.stats.last_sync_us);
     }
 
+    /// Collider cells for body `id`, worked out ahead (the body's shape must
+    /// not change before it is inserted).
+    pub(crate) fn set_ready_keys(&mut self, id: u64, keys: Vec<IVec3>) {
+        self.ready_keys.insert(id, keys);
+    }
+
     /// Insert a body; also returns its 10 cm collider cells.
     fn insert_body(&mut self, b: &VoxelBody) -> (RigidBodyHandle, Vec<IVec3>) {
         let mp = MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia);
@@ -509,7 +571,7 @@ impl Physics {
             .user_data(b.id as u128)
             .build();
         let h = self.pw.insert_body(rb);
-        let keys = body_grid_pcells(b, crate::res());
+        let keys = self.ready_keys.remove(&b.id).unwrap_or_else(|| body_grid_pcells(b, crate::res()));
         let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));
         (h, keys)
@@ -659,6 +721,23 @@ impl Physics {
             }
         }
         None
+    }
+
+    /// The walking player leans on body `id` at `at` (global cells) towards
+    /// `dir` (unit), walking at `speed` m/s: an impulse of at most
+    /// [`PUSH_FORCE_N`] for one tick, and never more than brings the body's
+    /// point of contact up to the walking speed. Light pieces go along at
+    /// walking pace, a trunk barely moves.
+    pub fn push(&mut self, id: u64, at: Vec3, dir: Vec3, speed: f32) {
+        let Some(h) = self.handles.get(&id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        let point = at * cell_m();
+        let along = rb.velocity_at_point(point).dot(dir);
+        let need = (speed - along).max(0.0) * rb.mass();
+        let j = need.min(PUSH_FORCE_N * crate::sim::DT as f32);
+        if j > 0.0 {
+            rb.apply_impulse_at_point(dir * j, point, true);
+        }
     }
 
     /// Is this cell's brick mirrored into the terrain collider?
@@ -923,6 +1002,39 @@ mod tests {
         }
         println!("player feet at y {:.2}, board top at {:.2}", pl.pos.y, hi.y);
         assert!(pl.on_ground && (pl.pos.y - hi.y).abs() < 0.5, "feet {} top {}", pl.pos.y, hi.y);
+    }
+
+    /// Walking into a loose board shoves it along; a much heavier block only
+    /// creeps, since a push is capped at PUSH_FORCE_N.
+    #[test]
+    fn player_pushes_a_body() {
+        let dt = 1.0 / 60.0;
+        let shove = |d: IVec3| {
+            let mut sim = Sim::new(world());
+            sim.spawn_body(board(0, d, Vec3::new(40.0, 4.5, 20.0)));
+            for _ in 0..90 {
+                sim.step();
+            }
+            let x0 = sim.bodies[0].world_aabb().0.x;
+            let mut pl = crate::player::Player::new(Vec3::new(30.0, 4.0, 20.0 + d.z as f32 * 0.5));
+            let wish = Vec3::new(40.0, 0.0, 0.0);
+            let mut pushes = 0;
+            for _ in 0..120 {
+                sim.player_step(&mut pl, wish, false, dt);
+                if let Some(p) = sim.push_contact(&pl, wish) {
+                    sim.submit(p);
+                    pushes += 1;
+                }
+                sim.step();
+            }
+            (sim.bodies[0].world_aabb().0.x - x0, pushes)
+        };
+        let (light, n) = shove(IVec3::new(6, 4, 6));
+        let (heavy, m) = shove(IVec3::new(16, 16, 16));
+        println!("light board moved {light:.1} cells after {n} pushes, heavy block {heavy:.1} after {m}");
+        assert!(n > 0 && m > 0, "the player touched both");
+        assert!(light > 4.0, "the board slid along: {light}");
+        assert!(heavy < light * 0.25, "heavy {heavy} vs light {light}");
     }
 
     /// A plank board (dims in cells) at `pos`.

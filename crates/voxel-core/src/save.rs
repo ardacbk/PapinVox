@@ -36,7 +36,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 6; // v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors
+pub const FORMAT_VERSION: u32 = 7; // v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -402,7 +402,7 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
     // support searches still running: seeds and the work done on them
     let jobs: Vec<_> = sim.support_jobs().collect();
     o.len(jobs.len());
-    for j in jobs {
+    for &(j, _) in &jobs {
         o.u64(j.units);
         for list in [&j.removal, &j.placed] {
             o.len(list.len());
@@ -427,6 +427,11 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
     o.len(sim.bodies.len());
     for b in &sim.bodies {
         o.ivec(b.pattern);
+    }
+    // searches done, their parts built but not yet out of the world (v7)
+    o.len(jobs.len());
+    for &(_, ready) in &jobs {
+        o.u8(ready as u8);
     }
     let h = fnv(&o.0);
     o.u64(h);
@@ -632,7 +637,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
                 }
             }
             let [removal, placed] = lists;
-            jobs.push((removal, placed, units));
+            jobs.push((removal, placed, units, false));
         }
     }
     if ver >= 5 {
@@ -649,6 +654,14 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         }
         for b in bodies.iter_mut() {
             b.pattern = i.ivec()?;
+        }
+    }
+    if ver >= 7 {
+        if i.len(1)? != jobs.len() {
+            return Err("kayıtta hazır parça bayrakları aramalarla eşleşmiyor".into());
+        }
+        for j in jobs.iter_mut() {
+            j.3 = i.u8()? != 0;
         }
     }
     if i.at != i.b.len() {
@@ -730,8 +743,8 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     for c in queue {
         sim.submit_timed(c);
     }
-    for (removal, placed, units) in jobs {
-        sim.restore_support_job(removal, placed, units);
+    for (removal, placed, units, ready) in jobs {
+        sim.restore_support_job(removal, placed, units, ready);
     }
     lap("kuyruk", &mut t);
     let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages };
@@ -876,9 +889,10 @@ mod tests {
             sim.step();
         }
         let v4 = write_checkpoint(&sim, &p);
-        // v3 = the same layout without the trailing search and flight counts
-        // and the body pattern anchors (a count, then 12 bytes a body)
-        let tail = 4 + 4 + 4 + 12 * sim.bodies.len();
+        // v3 = the same layout without the trailing search and flight counts,
+        // the body pattern anchors (a count, then 12 bytes a body) and the
+        // ready flags of the searches (a count, no search)
+        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4;
         let end = v4.len() - 8;
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());
