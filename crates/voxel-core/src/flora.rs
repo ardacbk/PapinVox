@@ -158,8 +158,39 @@ impl Builder {
     }
 
     fn leaves(&mut self, c: Vec3, r: Vec3, mat: MaterialId) {
+        self.lumpy(c, r, mat, 0.5, Extra::None);
+    }
+
+    /// A mass of leaves that is not a ball: a smaller core with four to six
+    /// lobes bulging out of it, bays between them. Each lobe's solid inside
+    /// overlaps the core's, so the mass stays in one piece. Small sprays (under 30 cm) stay single.
+    fn lumpy(&mut self, c: Vec3, r: Vec3, mat: MaterialId, rough: f32, extra: Extra) {
         let r = r.max(Vec3::splat(0.8));
-        self.push(Shape::Blob { c, r, rough: 0.5, dome: false }, mat, Rule::Fill, Extra::None);
+        if r.max_element() < 0.3 * self.m {
+            self.push(Shape::Blob { c, r, rough, dome: false }, mat, Rule::Fill, extra);
+            return;
+        }
+        // its own stream from the shape seed: the plant's limbs stay as they were
+        let mut rng = Rng::new(self.seed as u64 ^ 0x1EAF_0000_0000);
+        let core = r * 0.72;
+        self.push(Shape::Blob { c, r: core, rough, dome: false }, mat, Rule::Fill, extra);
+        // the part of a blob its ragged edge never eats
+        let inner = (1.0 - rough).sqrt() * 0.95;
+        let lobes = 4 + (rng.next_u32() % 3) as usize;
+        let az0 = rng.f32() * TAU;
+        for i in 0..lobes {
+            // round the sides and over the top, a little below the middle too
+            let az = az0 + i as f32 * TAU / lobes as f32 + range(&mut rng, -0.45, 0.45);
+            let d = dir(az, range(&mut rng, -0.4, 0.95));
+            let k = range(&mut rng, 0.36, 0.56);
+            let lr = Vec3::new(r.x * k, r.y * k * range(&mut rng, 0.8, 1.2), r.z * k);
+            let lr = lr.max(Vec3::splat(0.8));
+            // out to where the two solid insides still overlap by a good
+            // third of the lobe's: it bulges past the old outline, a bay
+            // opens between neighbours, and the mass stays in one piece
+            let reach = core * inner + lr * inner * range(&mut rng, 0.45, 0.62);
+            self.push(Shape::Blob { c: c + d * reach, r: lr, rough, dome: false }, mat, Rule::Fill, extra);
+        }
     }
 
     fn cell(&mut self, p: IVec3, mat: MaterialId) {
@@ -463,7 +494,7 @@ fn birch(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32) {
             }
         }
         let cr = range(rng, 0.25, 0.35) * m;
-        b.push(Shape::Blob { c: top, r: Vec3::new(cr, cr * 1.4, cr), rough: 0.6, dome: false }, LEAVES_BIRCH, Rule::Fill, Extra::None);
+        b.lumpy(top, Vec3::new(cr, cr * 1.4, cr), LEAVES_BIRCH, 0.6, Extra::None);
     }
 }
 
@@ -651,7 +682,7 @@ fn bush(b: &mut Builder, rng: &mut Rng, base: Vec3) {
         let r = range(rng, 0.3, 0.55) * m;
         let c = base + off + Vec3::Y * r * 0.45;
         let extra = if berries { Extra::Speckle(BERRY, 0.035) } else { Extra::None };
-        b.push(Shape::Blob { c, r: Vec3::new(r, r * 0.75, r), rough: 0.45, dome: false }, leaf, Rule::Fill, extra);
+        b.lumpy(c, Vec3::new(r, r * 0.75, r), leaf, 0.45, extra);
     }
 }
 
