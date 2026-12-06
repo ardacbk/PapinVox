@@ -8,6 +8,7 @@ use voxel_core::material::catalog;
 use voxel_core::raycast::{GpuGrid, Upload};
 use wgpu::util::DeviceExt;
 
+pub mod effects;
 pub mod probe;
 
 pub const TRACE_WGSL: &str = include_str!("trace.wgsl");
@@ -25,10 +26,8 @@ pub const MAX_IMPACTS: usize = 64;
 /// Ripple steps per second.
 const RIPPLE_HZ: f32 = 60.0;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 const ZBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// Most particles drawn per frame.
-pub const MAX_PARTICLES: usize = 32_768;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Default)]
@@ -142,6 +141,10 @@ pub struct FrameSettings {
     pub taa: bool,
     /// Pre-filtered shading where a voxel is smaller than a pixel.
     pub far_filter: bool,
+    /// Seconds since the last frame, for the effects.
+    pub dt: f32,
+    /// Grass blades around the camera.
+    pub grass: bool,
 }
 
 impl Default for FrameSettings {
@@ -158,6 +161,8 @@ impl Default for FrameSettings {
             hotbar: None,
             taa: true,
             far_filter: true,
+            dt: 1.0 / 60.0,
+            grass: true,
         }
     }
 }
@@ -351,15 +356,14 @@ pub struct Renderer {
     pool_capacity_words: usize,
     palette_buf: wgpu::Buffer,
     hdr_view: wgpu::TextureView,
-    /// Traced distance per pixel (R32Float), read by the particle pass.
+    /// Traced distances per pixel (Rg32Float: first opaque, first solid), read by the effects.
     scene_depth_view: wgpu::TextureView,
-    /// Depth buffer for the particle cubes among themselves.
+    /// Depth buffer for the effects among themselves.
     zbuf_view: wgpu::TextureView,
-    particle_pipeline: wgpu::RenderPipeline,
-    particle_bgl: wgpu::BindGroupLayout,
-    particle_bg: wgpu::BindGroup,
-    particle_buf: wgpu::Buffer,
-    particle_count: u32,
+    /// Particles and grass (GPU-simulated).
+    pub effects: effects::Effects,
+    /// Effects time for [`Renderer::simulate_effects`].
+    fx_clock: f32,
     ripples: Ripples,
     taa: Taa,
     trace_bg: wgpu::BindGroup,
@@ -563,71 +567,7 @@ impl Renderer {
             ..Default::default()
         });
 
-        let particle_mod =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles"), source: wgpu::ShaderSource::Wgsl(PARTICLES_WGSL.into()) });
-        let particle_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("particle bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let particle_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("particle pl"),
-            bind_group_layouts: &[&particle_bgl],
-            push_constant_ranges: &[],
-        });
-        let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("particles"),
-            layout: Some(&particle_pl),
-            vertex: wgpu::VertexState {
-                module: &particle_mod,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 16,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &particle_mod,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: ZBUF_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Greater,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let particle_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("particles"),
-            size: (MAX_PARTICLES * 16) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let mut effects = effects::Effects::new(device, TRACE_WGSL, PARTICLES_WGSL, HDR_FORMAT, ZBUF_FORMAT);
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
@@ -681,7 +621,7 @@ impl Renderer {
             &ripples.a_view,
             &sampler,
         );
-        let particle_bg = Self::particle_group(device, &particle_bgl, &params_buf, &scene_depth_view);
+        effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view);
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             timer: GpuTimer::new(device, queue),
@@ -702,11 +642,8 @@ impl Renderer {
             hdr_view,
             scene_depth_view,
             zbuf_view,
-            particle_pipeline,
-            particle_bgl,
-            particle_bg,
-            particle_buf,
-            particle_count: 0,
+            effects,
+            fx_clock: 0.0,
             ripples,
             taa,
             trace_bg,
@@ -760,17 +697,6 @@ impl Renderer {
         (trace, blit)
     }
 
-    fn particle_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, params: &wgpu::Buffer, scene_depth: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("particle bg"),
-            layout: bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
-            ],
-        })
-    }
-
     fn rebind(&mut self, device: &wgpu::Device) {
         let (t, b) = Self::bind_groups(
             device,
@@ -788,7 +714,7 @@ impl Renderer {
         );
         self.trace_bg = t;
         self.blit_bg = b;
-        self.particle_bg = Self::particle_group(device, &self.particle_bgl, &self.params_buf, &self.scene_depth_view);
+        self.effects.rebind(device, &self.params_buf, &self.index_buf, &self.pool_buf, &self.palette_buf, &self.scene_depth_view);
         self.taa = Taa::new(device, self.output_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
     }
 
@@ -804,6 +730,9 @@ impl Renderer {
     /// Upload only what changed (P03-T03). Grows the pool if needed.
     pub fn apply_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload) {
         let mut bytes = 0u64;
+        if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
+            self.effects.terrain_changed();
+        }
         if grid.pool_words() > self.pool_capacity_words {
             self.pool_capacity_words = grid.pool_words() * 3 / 2;
             self.pool_buf = pool_buffer(device, self.pool_capacity_words);
@@ -871,17 +800,19 @@ impl Renderer {
         self.body_count = n as u32;
     }
 
-    /// This frame's spray and foam cubes: centre in global cell units and
-    /// `size * 8 + kind * 4 + shade` (see `voxel_core::spray`). Extra
-    /// particles beyond [`MAX_PARTICLES`] are dropped.
-    pub fn set_particles(&mut self, queue: &wgpu::Queue, parts: &[[f32; 4]]) {
-        let n = parts.len().min(MAX_PARTICLES);
-        let o = self.grid_origin_cells.as_vec3();
-        let local: Vec<[f32; 4]> = parts[..n].iter().map(|p| [p[0] - o.x, p[1] - o.y, p[2] - o.z, p[3]]).collect();
-        if n > 0 {
-            queue.write_buffer(&self.particle_buf, 0, bytemuck::cast_slice(&local));
-        }
-        self.particle_count = n as u32;
+    /// New particles for the next frame (global cell units, see
+    /// `voxel_core::effects`).
+    pub fn emit(&mut self, emitters: &[voxel_core::effects::Emitter]) {
+        self.effects.emit(emitters, self.grid_origin_cells.as_vec3());
+    }
+
+    /// Advance the effects by `dt` seconds without drawing a frame (offline
+    /// tools stepping the simulation between stills). Grass is left alone.
+    pub fn simulate_effects(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32) {
+        self.fx_clock += dt;
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effects only") });
+        self.effects.simulate(queue, &mut enc, Vec3::ZERO, dt, self.fx_clock, 0, false, None);
+        queue.submit(Some(enc.finish()));
     }
 
     /// Forget the temporal history (camera cut, new still).
@@ -976,7 +907,16 @@ impl Renderer {
             cp.set_bind_group(0, &self.trace_bg, &[]);
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
         }
-        if self.particle_count > 0 && s.debug_mode == 0 {
+        let fx_on = s.debug_mode == 0;
+        if fx_on {
+            // the effects pass is timed from the start of their simulation to the end of their drawing
+            let ts = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                query_set: &t.set,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: None,
+            });
+            self.fx_clock = s.time;
+            self.effects.simulate(queue, &mut enc, o, s.dt, s.time, frame, s.grass, ts);
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("particles"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -989,13 +929,14 @@ impl Renderer {
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: self.timer.as_ref().map(|t| t.render(1)),
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(3),
+                }),
                 occlusion_query_set: None,
             });
-            rp.set_pipeline(&self.particle_pipeline);
-            rp.set_bind_group(0, &self.particle_bg, &[]);
-            rp.set_vertex_buffer(0, self.particle_buf.slice(..));
-            rp.draw(0..36, 0..self.particle_count);
+            self.effects.draw(&mut rp, s.grass);
         }
         if taa_on {
             let valid = self.taa.prev.is_some();
@@ -1029,7 +970,7 @@ impl Renderer {
             rp.set_bind_group(0, if taa_on { &self.taa.blit_bg } else { &self.blit_bg }, &[]);
             rp.draw(0..3, 0..1);
         }
-        let particles_ran = self.particle_count > 0 && s.debug_mode == 0;
+        let particles_ran = fx_on;
         if let Some(t) = &self.timer {
             // every query must be written before it is resolved (Vulkan waits
             // for it otherwise): empty passes stand in for the skipped ones

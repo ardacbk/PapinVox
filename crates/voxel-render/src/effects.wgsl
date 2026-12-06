@@ -1,0 +1,272 @@
+// Effects simulation on the GPU: particles (spray, foam, bubbles, debris,
+// motes) and grass blades around the camera. Compiled after trace.wgsl, so
+// it reads the world through the same grid (mat_at, trace).
+//
+// Particles live in a ring of `cap` slots: the CPU hands over a list of
+// emitters each frame, `fx_emit` writes their particles at the ring head
+// (overwriting the oldest), `fx_update` moves every live particle, kills it
+// or keeps it, and appends the survivors to the draw list. Grass is rebuilt
+// by `fx_grass` only when the camera has moved or the terrain changed.
+
+struct Particle {
+    pos: vec3<f32>,
+    life: f32,       // seconds left; <= 0 = free slot
+    vel: vec3<f32>,
+    info: u32,       // kind (4 bits) | size (4) << 4 | material (8) << 8 | seed (16) << 16
+};
+
+struct Emitter {
+    pos: vec3<f32>,
+    first: u32,      // index of its first new particle this frame
+    spread: vec3<f32>,
+    life0: f32,
+    vel: vec3<f32>,
+    life1: f32,
+    jitter: f32,
+    ring: f32,
+    up: f32,
+    info: u32,       // kind | size << 4 | material << 8
+};
+
+struct FxParams {
+    a: vec4<f32>,    // x = dt, y = time, z = gravity (cells/s²), w = cells per metre
+    b: vec4<u32>,    // x = ring head, y = new particles, z = emitters, w = ring size
+    c: vec4<u32>,    // x = frame seed, y = grass capacity, z = grass columns across, w = column spacing (cells)
+    g: vec4<i32>,    // grass: x, z = low corner column (grid-local), y = scan top, w = scan bottom
+    h: vec4<f32>,    // grass: xyz = scan centre (grid-local), w = radius (cells)
+};
+
+@group(0) @binding(10) var<storage, read_write> particles: array<Particle>;
+@group(0) @binding(11) var<storage, read> emitters: array<Emitter>;
+// [0..4) particle draw args (vertex count, instance count, 0, 0), [4..8) grass draw args
+@group(0) @binding(12) var<storage, read_write> draw_args: array<atomic<u32>>;
+@group(0) @binding(13) var<storage, read_write> alive: array<u32>;
+@group(0) @binding(14) var<uniform> F: FxParams;
+@group(0) @binding(15) var<storage, read_write> grass: array<vec4<f32>>;
+
+const K_SPRAY: u32 = 0u;
+const K_FOAM: u32 = 1u;
+const K_BUBBLE: u32 = 2u;
+const K_DEBRIS: u32 = 3u;
+const K_MOTE: u32 = 4u;
+const MAT_GRASS: u32 = 3u;
+
+fn pcg(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+// Uniform 0..1 from a running state.
+fn rnd(s: ptr<function, u32>) -> f32 {
+    *s = pcg(*s);
+    return f32(*s >> 8u) / 16777216.0;
+}
+
+fn world_mat(p: vec3<f32>) -> u32 {
+    return mat_at(vec3<i32>(floor(p)), P.grid_dims.xyz, 0u);
+}
+
+fn kind_of(info: u32) -> u32 { return info & 0xFu; }
+
+fn with_kind(info: u32, k: u32) -> u32 { return (info & ~0xFu) | k; }
+
+@compute @workgroup_size(64, 1, 1)
+fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= F.b.y) { return; }
+    // the emitter this particle belongs to: last one with first <= i
+    var lo = 0u;
+    var hi = F.b.z;
+    while (hi - lo > 1u) {
+        let mid = (lo + hi) / 2u;
+        if (emitters[mid].first <= i) { lo = mid; } else { hi = mid; }
+    }
+    let e = emitters[lo];
+    var s = pcg(i * 9781u + F.c.x * 6271u + 17u);
+    let box = vec3<f32>(rnd(&s), rnd(&s), rnd(&s)) * 2.0 - vec3<f32>(1.0);
+    let pos = e.pos + box * e.spread;
+    // a random direction for the jitter
+    let a = rnd(&s) * 6.2831853;
+    let z = rnd(&s) * 2.0 - 1.0;
+    let rr = sqrt(max(1.0 - z * z, 0.0));
+    let dir = vec3<f32>(rr * cos(a), z, rr * sin(a));
+    var out = pos.xz - e.pos.xz;
+    if (dot(out, out) < 1e-6) { out = vec2<f32>(cos(a), sin(a)); }
+    out = normalize(out);
+    var v = e.vel + dir * e.jitter * rnd(&s) + vec3<f32>(out.x, 0.0, out.y) * e.ring * (0.6 + 0.4 * rnd(&s));
+    v.y += e.up * rnd(&s);
+    var p: Particle;
+    p.pos = pos;
+    p.vel = v;
+    p.life = mix(e.life0, e.life1, rnd(&s));
+    p.info = (e.info & 0xFFFFu) | ((s >> 16u) << 16u);
+    particles[(F.b.x + i) % F.b.w] = p;
+}
+
+// Move a debris chip by `d`, one axis at a time, bouncing off solid cells.
+fn debris_move(p: ptr<function, Particle>, d: vec3<f32>) {
+    for (var ax = 0; ax < 3; ax++) {
+        var q = (*p).pos;
+        q[ax] += d[ax];
+        if (blocks_ray(world_mat(q))) {
+            (*p).vel[ax] *= -0.3;
+            if (ax == 1) {
+                // on the ground: friction, and rest when slow
+                (*p).vel.x *= 0.6;
+                (*p).vel.z *= 0.6;
+                if (abs((*p).vel.y) < 0.6 * F.a.w * 0.1) { (*p).vel.y = 0.0; }
+            }
+        } else {
+            (*p).pos = q;
+        }
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= F.b.w) { return; }
+    var p = particles[i];
+    if (p.life <= 0.0) { return; }
+    let dt = F.a.x;
+    let t = F.a.y;
+    let g = F.a.z;
+    let cpm = F.a.w; // cells per metre
+    let seed = p.info >> 16u;
+    let shade = f32(seed & 0xFFu) / 255.0;
+    p.life -= dt;
+    var dead = p.life <= 0.0;
+    let k = kind_of(p.info);
+    if (!dead && k == K_SPRAY) {
+        p.vel.y -= g * dt;
+        p.vel *= 1.0 - min(0.4 * dt, 0.5);
+        p.pos += p.vel * dt;
+        let m = world_mat(p.pos);
+        if (m == MAT_WATER) {
+            // back into the water: some of it stays as foam
+            if (p.vel.y < 0.0 && (seed % 10u) < 2u) {
+                p.info = with_kind(p.info, K_FOAM);
+                p.vel = vec3<f32>(p.vel.x, 0.0, p.vel.z) * 0.2;
+                p.pos.y = floor(p.pos.y) + 1.5;
+                p.life = 1.5 + 2.0 * shade;
+            } else {
+                dead = true;
+            }
+        } else if (blocks_ray(m)) {
+            dead = true;
+        }
+    } else if (!dead && k == K_FOAM) {
+        // floats on the surface and drifts, slowing down
+        p.pos.x += p.vel.x * dt;
+        p.pos.z += p.vel.z * dt;
+        p.vel *= 1.0 - min(0.3 * dt, 0.5);
+        let m = world_mat(p.pos);
+        if (m == MAT_WATER) {
+            p.pos.y = floor(p.pos.y) + 1.5; // rise to the top
+        } else if (blocks_ray(m)) {
+            dead = true;
+        } else if (world_mat(p.pos - vec3<f32>(0.0, 1.0, 0.0)) != MAT_WATER) {
+            // the water ran out from under it: it drops
+            p.info = with_kind(p.info, K_SPRAY);
+            p.vel.y = 0.0;
+        }
+    } else if (!dead && k == K_BUBBLE) {
+        // rises towards ~25 cm/s and wobbles; pops at the surface
+        let rise = 0.25 * cpm * (0.7 + 0.6 * shade);
+        p.vel.y += (rise - p.vel.y) * min(3.0 * dt, 1.0);
+        p.vel.x *= 1.0 - min(2.0 * dt, 1.0);
+        p.vel.z *= 1.0 - min(2.0 * dt, 1.0);
+        let ph = t * (7.0 + 4.0 * shade) + f32(seed) * 0.01;
+        let wob = 0.04 * cpm * vec2<f32>(sin(ph), cos(ph * 1.3));
+        p.pos += (p.vel + vec3<f32>(wob.x, 0.0, wob.y)) * dt;
+        let m = world_mat(p.pos);
+        if (m != MAT_WATER) {
+            if (m == 0u && world_mat(p.pos - vec3<f32>(0.0, 1.0, 0.0)) == MAT_WATER && (seed % 5u) == 0u) {
+                // a small fleck of foam where it broke the surface
+                p.info = with_kind(p.info, K_FOAM);
+                p.pos.y = floor(p.pos.y) + 0.5;
+                p.vel = vec3<f32>(0.0);
+                p.life = 0.4 + 0.8 * shade;
+            } else {
+                dead = true;
+            }
+        }
+    } else if (!dead && k == K_DEBRIS) {
+        let in_water = world_mat(p.pos) == MAT_WATER;
+        if (in_water) {
+            p.vel.y -= g * 0.15 * dt;
+            p.vel *= 1.0 - min(4.0 * dt, 0.9);
+        } else {
+            p.vel.y -= g * dt;
+            p.vel *= 1.0 - min(0.2 * dt, 0.5);
+        }
+        debris_move(&p, p.vel * dt);
+        if (blocks_ray(world_mat(p.pos))) { dead = true; } // buried by an edit
+    } else if (!dead && k == K_MOTE) {
+        let ph = t * 0.5 + f32(seed) * 0.37;
+        p.pos += vec3<f32>(sin(ph), sin(ph * 0.7 + 1.0) * 0.5, cos(ph * 0.9)) * (0.03 * cpm * dt);
+    }
+    if (dead) {
+        p.life = 0.0;
+        particles[i] = p;
+        return;
+    }
+    particles[i] = p;
+    let slot = atomicAdd(&draw_args[1], 1u);
+    alive[slot] = i;
+}
+
+// One column of the grass window: find the ground from above; on grass, a
+// blade with a random height, its sun visibility traced once here.
+@compute @workgroup_size(8, 8, 1)
+fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = F.c.z;
+    if (gid.x >= n || gid.y >= n) { return; }
+    let sp = i32(F.c.w);
+    let col = vec2<i32>(F.g.x, F.g.z) + vec2<i32>(gid.xy) * sp;
+    // stable per world column, so blades stay put as the window moves
+    var s = pcg(u32(col.x + 0x4000) * 73856093u ^ u32(col.y + 0x4000) * 19349663u);
+    let jx = rnd(&s);
+    let jz = rnd(&s);
+    let x = col.x + i32(jx * f32(sp));
+    let z = col.y + i32(jz * f32(sp));
+    let base = vec2<f32>(f32(x) + fract(jx * f32(sp)), f32(z) + fract(jz * f32(sp)));
+    let d = length(base - F.h.xz);
+    let radius = F.h.w;
+    if (d > radius) { return; }
+    // denser near the camera, thinning out towards the edge
+    let keep = 0.75 * (1.0 - smoothstep(radius * 0.5, radius, d)) + 0.1;
+    if (rnd(&s) > keep) { return; }
+    let dims = P.grid_dims.xyz;
+    if (x < 0 || z < 0 || x >= dims.x * 8 || z >= dims.z * 8) { return; }
+    var y = min(F.g.y, dims.y * 8 - 1);
+    var mat = 0u;
+    for (var k = 0; k < 512 && y >= max(F.g.w, 0); k++) {
+        let c = vec3<i32>(x, y, z);
+        let b = c / 8;
+        let ge = group_entry(b / 4, dims);
+        if (ge == 0u) { y = (b.y / 4) * 32 - 1; continue; }
+        let e = page_entry(ge, b);
+        if (e == 0u) { y = b.y * 8 - 1; continue; }
+        mat = cell_mat(e, c - b * 8);
+        if (mat != 0u) { break; }
+        y -= 1;
+    }
+    if (mat != MAT_GRASS) { return; }
+    let root = vec3<f32>(base.x, f32(y + 1), base.y);
+    // sun visibility from just above the ground
+    let sun = normalize(P.sun_dir.xyz);
+    let sh = trace(root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5, sun, u32(P.grid_dims.w) / 2u);
+    let lit = select(1u, 0u, sh.hit);
+    let slot = atomicAdd(&draw_args[5], 1u);
+    if (slot >= F.c.y) {
+        atomicSub(&draw_args[5], 1u);
+        return;
+    }
+    // w: height (1/16 cells, 12 bits) << 12 | lit << 11 | seed (11 bits)
+    let dm = f32(P.resolution.w);
+    let h = dm * (0.6 + 0.9 * rnd(&s) * rnd(&s));
+    let hq = u32(clamp(h * 16.0, 1.0, 4095.0));
+    grass[slot] = vec4<f32>(root, f32((hq << 12u) | (lit << 11u) | (s & 0x7FFu)));
+}

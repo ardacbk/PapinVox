@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{IVec3, Vec3};
+use voxel_core::effects::{Effects, Emitter, Kind};
 use voxel_core::gen::{generate_world, GenParams, Scene};
 use voxel_core::material::{catalog, PLACEABLE};
 use voxel_core::player::{eye_height, Player};
 use voxel_core::raycast::GpuGrid;
 use voxel_core::sim::{parse_replay, write_replay, Command, FixedClock, Sim, DT};
-use voxel_core::spray::Spray;
 use voxel_core::world::{EditShape, AIR};
 use voxel_render::{Camera, FrameSettings, Renderer};
 use winit::application::ApplicationHandler;
@@ -76,8 +76,8 @@ struct App {
     player: Option<Player>,
     /// Own edit op ids, newest last (Ctrl+Z).
     undo_stack: Vec<u64>,
-    /// Spray and foam particles (visual only).
-    spray: Spray,
+    /// Spray, foam, bubbles and chips (visual only; the GPU moves them).
+    fx: Effects,
 }
 
 impl App {
@@ -142,7 +142,7 @@ impl App {
             status: String::new(),
             player: None,
             undo_stack: vec![],
-            spray: Spray::new(),
+            fx: Effects::new(),
         }
     }
 
@@ -178,6 +178,7 @@ impl App {
                     };
                     let op_id = self.next_op;
                     self.next_op += 1;
+                    self.fx.dig(&self.sim.world, &shape);
                     self.sim.submit(Command::Edit { op_id, shape, material: AIR });
                     self.undo_stack.push(op_id);
                 }
@@ -211,6 +212,11 @@ impl App {
             if self.player.as_ref().is_some_and(|pl| pl.overlaps_cells(&cells)) {
                 return;
             }
+        }
+        if dig {
+            self.fx.dig(&self.sim.world, &shape);
+        } else {
+            self.fx.place(&self.sim.world, &shape, material);
         }
         let op_id = self.next_op;
         self.next_op += 1;
@@ -342,7 +348,10 @@ impl App {
         // undo history is not part of a save
         self.undo_stack.clear();
         self.sim = sim;
-        self.spray = Spray::new();
+        self.fx = Effects::new();
+        if let Some(g) = &mut self.gpu {
+            g.renderer.effects.clear(&g.queue);
+        }
         self.sim.world.clear_dirty();
         let t_gpu = Instant::now();
         match fresh {
@@ -450,13 +459,15 @@ impl App {
         for _ in 0..n {
             self.tick();
         }
-        self.spray.update(&mut self.sim, (dt as f32).min(0.1));
+        self.fx.update(&mut self.sim);
         let poses: Vec<(Vec3, voxel_core::glam::Quat)> = self.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
         if let Some(g) = &mut self.gpu {
             g.renderer.set_body_poses(&g.device, &g.queue, &self.grid, &poses);
-            g.renderer.set_particles(&g.queue, &self.spray.instances());
-            g.renderer.update_ripples(&g.device, &g.queue, ripple_center(&self.cam), (dt as f32).min(0.1), &self.spray.impacts);
+            g.renderer.emit(&self.fx.emitters);
+            g.renderer.update_ripples(&g.device, &g.queue, ripple_center(&self.cam), (dt as f32).min(0.1), &self.fx.impacts);
         }
+        self.fx.begin_frame();
+        self.settings.dt = (dt as f32).min(0.1);
         self.settings.selected = self.pick().map(|h| (h.cell, h.normal));
         self.settings.brush_radius = self.brush.max(0);
         self.settings.hotbar = Some((PLACEABLE.to_vec(), self.mat_idx));
@@ -771,6 +782,15 @@ fn bridge_camera(p: &GenParams) -> Camera {
 
 /// Where the ripple window is centred: 8 m in front of the camera, so the
 /// window (25.6 m) covers what the camera looks at.
+/// Offline tools: one frame of effects (emit from the last tick, move them
+/// on the GPU) without drawing.
+fn fx_step(app: &mut App, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue) {
+    app.fx.begin_frame();
+    app.fx.update(&mut app.sim);
+    renderer.emit(&app.fx.emitters);
+    renderer.simulate_effects(device, queue, DT as f32);
+}
+
 fn ripple_center(cam: &Camera) -> Vec3 {
     cam.pos + cam.forward() * (80.0 * voxel_core::res() as f32)
 }
@@ -835,8 +855,9 @@ fn shots(dir: &str, only_far: bool) {
         }
         let poses: Vec<(Vec3, voxel_core::glam::Quat)> = app.sim.bodies.iter().map(|b| (b.pos, b.rot)).collect();
         renderer.set_body_poses(&device, &queue, &app.grid, &poses);
-        renderer.set_particles(&queue, &app.spray.instances());
         app.settings.debug_mode = mode;
+        // the effects hold still while the still converges
+        app.settings.dt = 0.0;
         app.cam = cam;
         app.settings.selected = app.pick().map(|h| (h.cell, h.normal));
         app.settings.brush_radius = app.brush;
@@ -852,6 +873,7 @@ fn shots(dir: &str, only_far: bool) {
             renderer.render(&device, &queue, &view, &c, w as f32 / h as f32, &app.settings, f);
         }
         app.settings.taa = true;
+        app.settings.dt = 1.0 / 60.0;
         let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -935,7 +957,7 @@ fn shots(dir: &str, only_far: bool) {
         app.sim.submit(Command::Edit { op_id, shape, material });
     }
     app.sim.step();
-    app.spray.update(&mut app.sim, DT as f32);
+    fx_step(&mut app, &mut renderer, &device, &queue);
     let dirty = app.sim.world.drain_dirty_bricks();
     let up = app.grid.update(&app.sim.world, &dirty);
     renderer.apply_upload(&device, &queue, &app.grid, &up);
@@ -970,7 +992,7 @@ fn shots(dir: &str, only_far: bool) {
     }
     let t = Instant::now();
     app.sim.step();
-    app.spray.update(&mut app.sim, DT as f32);
+    fx_step(&mut app, &mut renderer, &device, &queue);
     println!(
         "bridge cut: detached clusters {} ({} cells), support search {:.1} ms",
         app.sim.counters.detached_clusters,
@@ -981,7 +1003,7 @@ fn shots(dir: &str, only_far: bool) {
     let water_before = app.sim.water.total;
     for _ in 0..12 {
         app.sim.step();
-        app.spray.update(&mut app.sim, DT as f32);
+        fx_step(&mut app, &mut renderer, &device, &queue);
     }
     let dirty = app.sim.world.drain_dirty_bricks();
     let up = app.grid.update(&app.sim.world, &dirty);
@@ -992,9 +1014,9 @@ fn shots(dir: &str, only_far: bool) {
     let mut splash_at = None;
     while app.sim.bodies.iter().any(|b| !b.sleeping) && n < 1200 {
         app.sim.step();
-        app.spray.update(&mut app.sim, DT as f32);
-        renderer.update_ripples(&device, &queue, ripple_center(&bcam), DT as f32, &app.spray.impacts);
-        if splash_at.is_none() && app.spray.impacts.iter().any(|i| i[3] > 0.1) {
+        fx_step(&mut app, &mut renderer, &device, &queue);
+        renderer.update_ripples(&device, &queue, ripple_center(&bcam), DT as f32, &app.fx.impacts);
+        if splash_at.is_none() && app.fx.impacts.iter().any(|i| i[3] > 0.1) {
             splash_at = Some(n);
         }
         if splash_at.is_some_and(|s| n == s + 45) {
@@ -1134,7 +1156,7 @@ fn shots(dir: &str, only_far: bool) {
     app.sim.spawn_body(slab);
     for _ in 0..42 {
         app.sim.step();
-        app.spray.update(&mut app.sim, DT as f32);
+        fx_step(&mut app, &mut renderer, &device, &queue);
     }
     let dirty = app.sim.world.drain_dirty_bricks();
     let up = app.grid.update(&app.sim.world, &dirty);
@@ -1145,7 +1167,7 @@ fn shots(dir: &str, only_far: bool) {
     let mut n = 0;
     while app.sim.bodies.iter().any(|b| !b.sleeping) && n < 900 {
         app.sim.step();
-        app.spray.update(&mut app.sim, DT as f32);
+        fx_step(&mut app, &mut renderer, &device, &queue);
         n += 1;
     }
     let dirty = app.sim.world.drain_dirty_bricks();
@@ -1190,6 +1212,81 @@ fn shots(dir: &str, only_far: bool) {
         read_ms,
         back.digest() == app.sim.digest()
     );
+    // Effects up close: a meadow at shin height (grass blades in the wind),
+    // and a block dropped into the stream (spray, foam, bubbles under water)
+    {
+        let rf = r as f32;
+        let height = app.params.chunks.y * 32;
+        let top = |app: &App, x: i32, z: i32| -> (i32, u16) {
+            let mut y = height - 1;
+            while y > 0 && app.sim.world.material(IVec3::new(x, y, z)) == AIR {
+                y -= 1;
+            }
+            (y, app.sim.world.material(IVec3::new(x, y, z)))
+        };
+        // an open patch of grass: grass on top at the centre and around it
+        let mut meadow = None;
+        'find: for k in 0..200 {
+            let a = k as f32 * 2.399_963;
+            let d = 30.0 * rf * (k as f32).sqrt();
+            let (x, z) = ((mid.x + a.cos() * d) as i32, (mid.z + a.sin() * d) as i32);
+            let (y, m) = top(&app, x, z);
+            if m != ids::GRASS {
+                continue;
+            }
+            for (dx, dz) in [(-40, 0), (40, 0), (0, -40), (0, 40), (60, 20), (30, -30)] {
+                let (yy, mm) = top(&app, x + dx * r, z + dz * r);
+                if mm != ids::GRASS || (yy - y).abs() > 15 * r {
+                    continue 'find;
+                }
+            }
+            meadow = Some(IVec3::new(x, y + 1, z));
+            break;
+        }
+        if let Some(g) = meadow {
+            let gv = g.as_vec3();
+            let cam = Camera::look_at(gv + Vec3::new(0.0, 3.5 * rf, 0.0), gv + Vec3::new(40.0 * rf, 0.0, 15.0 * rf), 70.0);
+            app.settings.time = 2.0;
+            take(&mut app, &mut renderer, "13_cimen_yakin", cam.clone(), 0);
+            app.settings.time = 2.7;
+            take(&mut app, &mut renderer, "13b_cimen_ruzgarda", cam, 0);
+            app.settings.time = 0.0;
+        } else {
+            println!("no open meadow found for the grass still");
+        }
+        // a 30 cm plank block dropped into the stream, 6 m upstream of the bridge
+        let sx = mid.x - 60.0 * rf;
+        let sz = voxel_core::gen::stream_center_z(&app.params, sx);
+        let at = Vec3::new(sx, app.params.wl() as f32, sz);
+        let n3 = 3 * r;
+        let cells: Vec<(IVec3, u16)> = (0..n3 * n3 * n3).map(|i| (IVec3::new(i % n3, (i / n3) % n3, i / (n3 * n3)), ids::PLANKS)).collect();
+        app.sim.spawn_body(VoxelBody::from_local(0, IVec3::splat(n3), &cells, at + Vec3::new(0.0, 30.0 * rf, 0.0), Quat::from_rotation_y(0.4)));
+        let mut hit = None;
+        for n in 0..400 {
+            app.sim.step();
+            fx_step(&mut app, &mut renderer, &device, &queue);
+            renderer.update_ripples(&device, &queue, at, DT as f32, &app.fx.impacts);
+            if hit.is_none() && app.fx.impacts.iter().any(|i| i[3] > 0.05) {
+                hit = Some(n);
+            }
+            if hit.is_some_and(|h| n >= h + 12) {
+                break;
+            }
+        }
+        let dirty = app.sim.world.drain_dirty_bricks();
+        let up = app.grid.update(&app.sim.world, &dirty);
+        renderer.apply_upload(&device, &queue, &app.grid, &up);
+        let side = Camera::look_at(at + Vec3::new(-28.0 * rf, 14.0 * rf, -22.0 * rf), at + Vec3::new(0.0, 2.0 * rf, 0.0), 60.0);
+        take(&mut app, &mut renderer, "14_suya_dusen_blok", side, 0);
+        for _ in 0..30 {
+            app.sim.step();
+            fx_step(&mut app, &mut renderer, &device, &queue);
+            renderer.update_ripples(&device, &queue, at, DT as f32, &app.fx.impacts);
+        }
+        let down = Camera::look_at(at + Vec3::new(-7.0 * rf, 16.0 * rf, -5.0 * rf), at + Vec3::new(0.0, -4.0 * rf, 0.0), 60.0);
+        take(&mut app, &mut renderer, "14b_baloncuklar", down, 0);
+        println!("splash: hit after {} ticks, {} particles requested so far", hit.map_or(-1, |h| h), app.fx.stats.emitted);
+    }
     // the demo's own F5 / F9 path (saves/quick.vxs)
     let before = app.sim.digest();
     app.save();
@@ -1218,14 +1315,14 @@ fn shots(dir: &str, only_far: bool) {
     let t = Instant::now();
     while acc.sim.tick <= CUT_TICK {
         acc.sim.step();
-        acc.spray.update(&mut acc.sim, DT as f32);
-        renderer.update_ripples(&device, &queue, ripple_center(&cam), DT as f32, &acc.spray.impacts);
+        fx_step(&mut acc, &mut renderer, &device, &queue);
+        renderer.update_ripples(&device, &queue, ripple_center(&cam), DT as f32, &acc.fx.impacts);
     }
     let x0 = acc.sim.bodies.first().map(|b| b.com_world().x).unwrap_or(0.0);
     while acc.sim.tick < CUT_TICK + 480 {
         acc.sim.step();
-        acc.spray.update(&mut acc.sim, DT as f32);
-        renderer.update_ripples(&device, &queue, ripple_center(&cam), DT as f32, &acc.spray.impacts);
+        fx_step(&mut acc, &mut renderer, &device, &queue);
+        renderer.update_ripples(&device, &queue, ripple_center(&cam), DT as f32, &acc.fx.impacts);
     }
     let sim_s = t.elapsed().as_secs_f32();
     let dirty = acc.sim.world.drain_dirty_bricks();
@@ -1236,8 +1333,8 @@ fn shots(dir: &str, only_far: bool) {
     let ar = acc.params.res as f32;
     let fall = Camera::look_at(Vec3::new(118.0, 44.0, 16.0) * ar, Vec3::new(100.0, 14.0, 32.0) * ar, 70.0);
     take(&mut acc, &mut renderer, "12_kabul_selale", fall, 0);
-    let sp = &acc.spray.stats;
-    println!("spray: {} live, {} emitted, update max {} us", sp.live, sp.emitted, sp.update_us_max);
+    let sp = &acc.fx.stats;
+    println!("effects: {} particles requested, CPU update max {} us", sp.emitted, sp.update_us_max);
     println!(
         "acceptance: {} bodies, plank drifted {:+.2} m in 8 s, basin {} units, water {} = {} | {} ticks in {sim_s:.1} s, worst tick {} us",
         acc.sim.bodies.len(),
@@ -1320,7 +1417,8 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         ("0.67 ölçek", 0.67, true, true, 0, false, false, true, true),
         ("0.5 ölçek", 0.5, true, true, 0, false, false, true, true),
         ("su yakın", 1.0, true, true, 0, true, false, true, true),
-        ("24k parçacık", 1.0, true, true, 0, false, true, true, true),
+        ("çimen kapalı", 1.0, true, true, 0, false, false, true, true),
+        ("64k parçacık", 1.0, true, true, 0, false, true, true, true),
         ("16 gövde", 1.0, true, true, 16, false, false, true, true),
         ("64 gövde", 1.0, true, true, 64, false, false, true, true),
         ("256 gövde", 1.0, true, true, 256, false, false, true, true),
@@ -1335,20 +1433,23 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         };
         settings.taa = taa;
         settings.far_filter = far;
-        // the particle cap, scattered in a 20 m box over the centre of the view
-        let cloud: Vec<[f32; 4]> = if parts {
-            let mut rng = voxel_core::rng::Rng::new(7);
-            let s = app.params.res as f32;
-            (0..voxel_core::spray::MAX_PARTICLES)
-                .map(|_| {
-                    let p = Vec3::new(mid.x, 110.0 * s, mid.z) + (Vec3::new(rng.f32(), rng.f32(), rng.f32()) - 0.5) * 200.0 * s;
-                    [p.x.floor() + 0.5, p.y.floor() + 0.5, p.z.floor() + 0.5, 8.0 + rng.f32() * 0.99]
-                })
-                .collect()
-        } else {
-            vec![]
+        settings.grass = label != "çimen kapalı";
+        // 64k motes in a 20 m box over the centre of the view, emitted over
+        // the first warm-up frames (a frame starts at most MAX_NEW_PER_FRAME)
+        renderer.effects.clear(&queue);
+        let cloud = Emitter {
+            pos: Vec3::new(mid.x, 110.0 * app.params.res as f32, mid.z),
+            spread: Vec3::splat(100.0 * app.params.res as f32),
+            vel: Vec3::ZERO,
+            jitter: 0.0,
+            ring: 0.0,
+            up: 0.0,
+            count: voxel_core::effects::MAX_NEW_PER_FRAME,
+            kind: Kind::Mote,
+            size: 1,
+            material: 0,
+            life: (1000.0, 1000.0),
         };
-        renderer.set_particles(&queue, &cloud);
         if bodies > 0 {
             // rotated 80 cm blocks (mixed materials, hollow centre) spread
             // over a disc under the orbiting camera: some in view, some behind
@@ -1403,6 +1504,9 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
             } else {
                 Camera::look_at(pos, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0)
             };
+            if parts && f < 4 {
+                renderer.emit(&[cloud]);
+            }
             let t = Instant::now();
             // the live demo steps the ripples every frame: include them
             renderer.update_ripples(&device, &queue, ripple_center(&cam), 1.0 / 60.0, &[]);

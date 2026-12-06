@@ -3,6 +3,7 @@
 //! Everything here builds and tests without a GPU (P01-T04).
 
 pub mod body;
+pub mod effects;
 pub mod fasthash;
 pub mod gen;
 pub mod material;
@@ -14,7 +15,6 @@ pub mod rng;
 pub mod save;
 pub mod scenario;
 pub mod sim;
-pub mod spray;
 pub mod support;
 pub mod water;
 pub mod world;

@@ -11,7 +11,8 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 - **Editing.** Dig and place with sphere or cube brushes of any radius, using nine materials. Bricks a brush covers completely are written in one step. Every change is recorded as runs of cells along a row rather than cell by cell, so large edits stay cheap for the systems that react to them (support, physics, water) and for undo, which is supported.
 - **Structural support.** After each edit, any part that is no longer connected to the ground breaks off. The search for unsupported parts gets a fixed amount of work per tick: small ones are found in the same tick, a large one stays in place for a few ticks until its search is done and then falls whole, so cutting a big structure does not stall the game.
 - **Rigid bodies.** Parts that break off become voxel bodies simulated with [Rapier](https://rapier.rs). Each material has its own density, which sets the body's mass and inertia. Bodies tumble, collide with the terrain and come to rest, and you can dig into a body or split it again.
-- **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. Flow keeps its momentum from step to step, and deep water pushes through its whole depth, so pools drain and level out quickly. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water. Falling and fast water throws off spray and foam: small voxel cubes that fly, land and drift on the surface. Splashes and falling drops send rings across the surface. All of this is only drawn, never fed back into the simulation, so still water costs nothing.
+- **Volumetric water.** Water flows on a 20 cm grid and keeps its volume exactly: it fills pits, runs through channels and makes way for placed blocks. Flow keeps its momentum from step to step, and deep water pushes through its whole depth, so pools drain and level out quickly. A block is refused if the water has nowhere to go. Bodies that land in water get buoyancy and drag from it: a plank floats with about 60 % of its volume under water and drifts with the current. You can also look at the scene from under the water. Splashes and falling drops send rings across the surface.
+- **GPU particles and grass.** Effects live entirely on the GPU. Each frame the CPU only describes where something happens (a waterfall landing, a block hitting the water, a dig): a few emitters, not particles. Compute shaders spawn the particles into a ring of 131,072, move them, collide them with the voxel grid and keep a compacted list of the living ones, which is drawn with an indirect call. Falling and fast water throws off spray and foam that drifts on the surface; bodies and blocks that sink into water leave trails of bubbles that rise and burst at the surface; digging throws chips in the colours of the removed materials. Grass blades grow on grass-topped ground around the camera: a compute pass finds them on the GPU grid, works out once per blade whether the sun reaches it, and refreshes only when the camera moves far or the terrain changes. Each blade is two crossed, tapering quads that bend in gusts of wind travelling across the field, with a single quad further away. Effects are only drawn, never fed back into the simulation, so they never change a digest.
 - **Deterministic simulation.** The simulation runs at a fixed 60 Hz, and every edit is a timed command. A headless runner replays a session and checks that the state digests match bit for bit.
 - **Save and load.** A save is a checkpoint of one finished tick: the terrain chunks that changed since generation, the water volumes and the moving bodies, in one file that is replaced atomically. The base terrain is regenerated from the seed, so a save stays small (under 1 MiB for the demo scene at 2.5 cm). Loading into the running scene takes over its untouched chunks, generates only the missing ones and uploads only those to the GPU, which takes well under 0.1 s at 2.5 cm. Support searches still running are saved too, so a load continues exactly. The command log is saved next to it as a replay.
 - **Walk mode.** A first-person player with gravity, jumping and automatic step-up. It collides with falling pieces, can stand and ride on them, and swims in deep water (jump to swim up).
@@ -28,6 +29,8 @@ A voxel sandbox engine written in Rust. Voxels are drawn directly on the GPU: a 
 | A cut bridge deck floating, seen from under the water | Shallow still water with caustics |
 | ![Spray](docs/screenshots/spray.png) | ![Splash](docs/screenshots/splash.png) |
 | Water pouring from a channel into a basin, with spray and foam | The cut bridge deck hitting the creek |
+| ![Grass](docs/screenshots/grass.png) | ![Block splash](docs/screenshots/block-splash.png) |
+| Grass blades in the wind | A block dropped into the creek: splash above, bubbles below |
 
 ## Requirements
 
@@ -87,15 +90,17 @@ These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. Frame times on the
 | 2.5 cm (default) | 15.4 ms | 12.7 ms | 8.5 ms | 5.4 ms |
 | 1.25 cm | 22.5 ms | 17.9 ms | 11.8 ms | 7.6 ms |
 
-Full quality includes shadows, ambient occlusion and temporal anti-aliasing (under 0.3 ms). The scaled columns trace fewer pixels and upscale to 1920 × 1080 over time. Looking down into the creek from close by costs about 14 ms at 2.5 cm (rays cross all-water bricks in one step); 24,000 spray particles add about 0.2 ms, and 256 falling bodies in view about 3 ms. The benchmark prints the GPU time of each pass. A simulation tick usually takes 1–3 ms. The largest scripted edits at 2.5 cm (digging a channel of more than a million cells in one command) take about 60 ms in one tick.
+Full quality includes shadows, ambient occlusion and temporal anti-aliasing (under 0.3 ms). The scaled columns trace fewer pixels and upscale to 1920 × 1080 over time. Looking down into the creek from close by costs about 14 ms at 2.5 cm (rays cross all-water bricks in one step); grass within 12 m of the camera takes about 0.9 ms, 64,000 particles about 0.6 ms, and 256 falling bodies in view about 3 ms. The benchmark prints the GPU time of each pass. A simulation tick usually takes 1–3 ms. The largest scripted edits at 2.5 cm (digging a channel of more than a million cells in one command) take about 60 ms in one tick.
 
 ## Project layout
 
 ```
 crates/
   voxel-core/    world storage and generation, fixed-step simulation, support analysis,
-                 rigid bodies, water, checkpoints, CPU reference ray caster, headless runner (no GPU)
-  voxel-render/  wgpu compute ray tracer (trace.wgsl) and GPU buffer management
+                 rigid bodies, water, effect emitters, checkpoints, CPU reference ray caster,
+                 headless runner (no GPU)
+  voxel-render/  wgpu compute ray tracer (trace.wgsl), GPU particles and grass (effects.wgsl,
+                 particles.wgsl) and GPU buffer management
   voxel-demo/    windowed app: input, editing, save/load, benchmark and screenshots
 ```
 

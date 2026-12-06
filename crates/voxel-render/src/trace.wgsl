@@ -25,8 +25,9 @@ struct Params {
 @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
 // distance to the first opaque thing along each ray (cells; water surface
-// counts when seen from above, -1 = covered by the HUD); particles test it
-@group(0) @binding(8) var depth_out: texture_storage_2d<r32float, write>;
+// counts when seen from above, -1 = covered by the HUD), and in y to the
+// first solid one (water never counts); effects test them
+@group(0) @binding(8) var depth_out: texture_storage_2d<rg32float, write>;
 // surface ripples (ripple.wgsl): r = height, toroidal window
 @group(0) @binding(9) var ripples: texture_2d<f32>;
 
@@ -935,7 +936,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(col, 1.0));
-    textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(scene_t));
+    let solid_t = select(select(INF, h.t, h.hit), -1.0, scene_t < 0.0);
+    textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(scene_t, solid_t, 0.0, 0.0));
 }
 
 // ---------------------------------------------------------------------------

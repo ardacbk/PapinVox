@@ -1,6 +1,7 @@
-// Spray and foam: one small voxel cube per particle, drawn into the HDR image
-// after the trace. Hidden where the traced scene (or the water surface seen
-// from above) is nearer; cubes sort among themselves with a depth buffer.
+// Drawing the effects (effects.wgsl simulates them) into the HDR image after
+// the trace: particles as small voxel cubes, grass as thin crossed blades
+// that sway in the wind. Hidden where the traced scene is nearer; both sort
+// among themselves with a depth buffer.
 
 struct Params {
     cam_pos: vec4<f32>,     // xyz grid-local, w = tan(fov/2)
@@ -18,22 +19,63 @@ struct Params {
     jitter: vec4<f32>,      // xy = sub-pixel offset this frame (pixels, TAA)
 };
 
+struct Particle {
+    pos: vec3<f32>,
+    life: f32,
+    vel: vec3<f32>,
+    info: u32,
+};
+
+struct FxParams {
+    a: vec4<f32>,
+    b: vec4<u32>,
+    c: vec4<u32>,
+    g: vec4<i32>,
+    h: vec4<f32>,    // xyz = grass scan centre, w = grass radius (cells)
+};
+
 @group(0) @binding(0) var<uniform> P: Params;
+// x = distance to the first opaque surface (the water counts when seen from
+// above), y = distance to the first solid one; -1 = HUD
 @group(0) @binding(1) var scene_depth: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> particles: array<Particle>;
+@group(0) @binding(3) var<storage, read> alive: array<u32>;
+@group(0) @binding(4) var<storage, read> palette: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> grass: array<vec4<f32>>;
+@group(0) @binding(6) var<uniform> F: FxParams;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world: vec3<f32>,
-    @location(1) @interpolate(flat) normal: vec3<f32>,
-    @location(2) @interpolate(flat) albedo: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) albedo: vec3<f32>,
+    // x = 1 for bubbles (seen through the water), y = sun visibility, z = height along a blade
+    @location(3) @interpolate(flat) flags: vec3<f32>,
+    @location(4) height: f32,
 };
 
 const NEAR: f32 = 0.05;
+const K_SPRAY: u32 = 0u;
+const K_FOAM: u32 = 1u;
+const K_BUBBLE: u32 = 2u;
+const K_DEBRIS: u32 = 3u;
+const K_MOTE: u32 = 4u;
+const MAT_GRASS: u32 = 3u;
 
-// Instance: xyz = cube centre (grid-local cells), w = size * 8 + kind * 4 +
-// shade (size in cells; kind 0 = spray, 1 = foam; shade 0..1).
+// Reversed-z clip position of a grid-local point, with the trace's jitter so
+// effects get anti-aliased with the rest.
+fn project(wp: vec3<f32>) -> vec4<f32> {
+    let v = wp - P.cam_pos.xyz;
+    let z = dot(v, P.cam_fwd.xyz);
+    let tanf = P.cam_pos.w;
+    let aspect = P.cam_fwd.w;
+    let j = P.jitter.xy / vec2<f32>(P.resolution.xy) * 2.0 * z;
+    return vec4<f32>(dot(v, P.cam_right.xyz) / (tanf * aspect) - j.x, dot(v, P.cam_up.xyz) / tanf + j.y, NEAR, z);
+}
+
 @vertex
-fn vs(@builtin(vertex_index) vi: u32, @location(0) inst: vec4<f32>) -> VOut {
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
+    let p = particles[alive[ii]];
     let face = vi / 6u;
     let k = vi % 6u;
     // two triangles per face: corners (0,0) (1,0) (1,1) / (0,0) (1,1) (0,1)
@@ -48,44 +90,122 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) inst: vec4<f32>) -> VOut {
     if (axis == 0u) { n = vec3<f32>(sgn, 0.0, 0.0); corner = vec3<f32>(sgn, uv.x, uv.y); }
     if (axis == 1u) { n = vec3<f32>(0.0, sgn, 0.0); corner = vec3<f32>(uv.x, sgn, uv.y); }
     if (axis == 2u) { n = vec3<f32>(0.0, 0.0, sgn); corner = vec3<f32>(uv.x, uv.y, sgn); }
-    let size = floor(inst.w / 8.0);
-    let rest = inst.w - size * 8.0;
-    let kind = floor(rest / 4.0);
-    let shade = rest - kind * 4.0;
-    let wp = inst.xyz + corner * (0.5 * size);
-
-    let v = wp - P.cam_pos.xyz;
-    let z = dot(v, P.cam_fwd.xyz);
-    let tanf = P.cam_pos.w;
-    let aspect = P.cam_fwd.w;
+    let kind = p.info & 0xFu;
+    let size = f32(max((p.info >> 4u) & 0xFu, 1u));
+    let mat = (p.info >> 8u) & 0xFFu;
+    let shade = f32((p.info >> 16u) & 0xFFu) / 255.0;
+    // snapped to a grid of its own size: the voxel look
+    let c = floor(p.pos / size) * size + vec3<f32>(size * 0.5);
+    let wp = c + corner * (0.5 * size);
     var o: VOut;
-    // reversed z: depth = NEAR / z
-    // the trace's jitter, so the cubes get anti-aliased with the rest
-    let j = P.jitter.xy / vec2<f32>(P.resolution.xy) * 2.0 * z;
-    o.pos = vec4<f32>(dot(v, P.cam_right.xyz) / (tanf * aspect) - j.x, dot(v, P.cam_up.xyz) / tanf + j.y, NEAR, z);
+    o.pos = project(wp);
     o.world = wp;
     o.normal = n;
-    let spray = vec3<f32>(0.70, 0.84, 0.90);
-    let foam = vec3<f32>(0.88, 0.92, 0.94);
-    o.albedo = select(spray, foam, kind > 0.5) * (0.85 + 0.15 * shade);
+    var albedo = vec3<f32>(0.70, 0.84, 0.90);
+    if (kind == K_FOAM) { albedo = vec3<f32>(0.88, 0.92, 0.94); }
+    if (kind == K_BUBBLE) { albedo = vec3<f32>(0.85, 0.95, 1.0) * 1.3; }
+    if (kind == K_DEBRIS) { albedo = palette[mat].rgb; }
+    if (kind == K_MOTE) { albedo = vec3<f32>(0.9, 0.85, 0.7); }
+    o.albedo = albedo * (0.85 + 0.15 * shade);
+    o.flags = vec3<f32>(select(0.0, 1.0, kind == K_BUBBLE), 1.0, 0.0);
+    o.height = 1.0;
     return o;
 }
 
-@fragment
-fn fs(in: VOut) -> @location(0) vec4<f32> {
+// One grass blade: two crossed, tapering quads of three segments each,
+// bent by a slow lean and the wind (more towards the tip).
+@vertex
+fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
+    let g = grass[ii];
+    let bits = u32(g.w);
+    let seed = bits & 0x7FFu;
+    let lit = f32((bits >> 11u) & 1u);
+    let dm = f32(P.resolution.w); // cells per 10 cm
+    var h = f32(bits >> 12u) / 16.0;
+    let root = g.xyz;
+    // shrink away towards the edge of the grass window
+    let dist = length(root - P.cam_pos.xyz);
+    h *= 1.0 - smoothstep(F.h.w * 0.75, F.h.w, dist);
+    let quad = vi / 18u;
+    let r = vi % 18u;
+    let seg = r / 6u;
+    let k = r % 6u;
+    var us = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
+    var vs = array<f32, 6>(0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
+    // far blades: one quad of one segment; the other triangles collapse
+    // outside the view and cost no rasterising
+    let far = dist > F.h.w * 0.35;
+    var o: VOut;
+    if (far && (quad == 1u || seg > 0u)) {
+        o.pos = vec4<f32>(2.0, 2.0, 0.5, 1.0);
+        o.world = root;
+        o.normal = vec3<f32>(0.0, 1.0, 0.0);
+        o.albedo = vec3<f32>(0.0);
+        o.flags = vec3<f32>(0.0);
+        o.height = 0.0;
+        return o;
+    }
+    let t = select((f32(seg) + vs[k]) / 3.0, vs[k], far);
+    let ang = f32(seed) * 0.0030679 + f32(quad) * 1.5707963;
+    let side = vec3<f32>(cos(ang), 0.0, sin(ang));
+    let width = 0.16 * dm * (1.0 - 0.85 * t); // 1.6 cm at the root
+    // lean (per blade) and wind (gusts travelling across the field)
+    let time = P.sun_dir.w;
+    let wpos = root.xz / dm; // 10 cm units
+    let gust = sin(time * 0.8 - wpos.x * 0.045 - wpos.y * 0.03) * 0.5 + 0.5;
+    let flutter = sin(time * 3.1 + f32(seed) * 0.37 + wpos.x * 0.21);
+    let wind = vec2<f32>(0.8, 0.45) * (0.15 + 0.55 * gust) + vec2<f32>(0.3, -0.2) * 0.25 * flutter;
+    let lean = vec2<f32>(cos(f32(seed) * 0.61), sin(f32(seed) * 0.61)) * 0.25;
+    let bend = (wind + lean) * h * 0.6 * t * t;
+    let wp = root + side * (us[k] * width * 0.5) + vec3<f32>(bend.x, h * t * (1.0 - 0.15 * dot(bend, bend) / max(h * h, 1e-4)), bend.y);
+    o.pos = project(wp);
+    o.world = wp;
+    // the blade's face normal, tipped up so lighting stays soft
+    o.normal = normalize(vec3<f32>(-side.z, 0.6, side.x));
+    let tint = f32(seed & 0xFu) / 15.0;
+    let base = palette[MAT_GRASS].rgb;
+    o.albedo = base * mix(vec3<f32>(1.0, 1.05, 0.8), vec3<f32>(0.85, 1.0, 1.1), tint);
+    o.flags = vec3<f32>(0.0, lit, 1.0);
+    o.height = t;
+    return o;
+}
+
+fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let px = vec2<i32>(in.pos.xy);
-    let scene = textureLoad(scene_depth, px, 0).x;
+    let sd = textureLoad(scene_depth, px, 0).xy;
     let d = length(in.world - P.cam_pos.xyz);
-    if (scene < 0.0 || d > scene + 0.02) { discard; }
+    let bubble = in.flags.x > 0.5;
+    // bubbles show through the water surface; the rest stops at it
+    let limit = select(sd.x, sd.y, bubble);
+    if (sd.x < 0.0 || d > limit + 0.02) { discard; }
     let sun = normalize(P.sun_dir.xyz);
-    let n = in.normal;
+    var n = in.normal;
+    let blade = in.flags.z > 0.5;
+    if (blade && !front) { n = vec3<f32>(-n.x, n.y, -n.z); }
     let ndl = max(dot(n, sun), 0.0);
     let sky_amb = mix(vec3<f32>(0.16, 0.16, 0.18), vec3<f32>(0.40, 0.50, 0.68), n.y * 0.5 + 0.5);
-    let light = vec3<f32>(3.0, 2.75, 2.35) * ndl * 0.8 + sky_amb * 1.3;
-    var col = in.albedo * light;
-    // the same aerial perspective as the trace, towards a plain haze colour
+    var light = vec3<f32>(3.0, 2.75, 2.35) * ndl * 0.8 * in.flags.y + sky_amb * 1.3;
+    var albedo = in.albedo;
+    if (blade) {
+        // darker near the ground, light through the blade from behind
+        albedo *= 0.45 + 0.75 * in.height;
+        let back = max(dot(-n, sun), 0.0);
+        light += vec3<f32>(1.6, 1.8, 0.9) * back * 0.35 * in.flags.y * in.height;
+    }
+    var col = albedo * light;
     let dm = f32(max(P.resolution.w, 1u));
+    if (bubble && d > sd.x) {
+        // seen through the water: fade towards its colour with depth
+        let w = 1.0 - exp(-((d - sd.x) / dm) * 0.12);
+        col = mix(col, vec3<f32>(0.05, 0.16, 0.2), clamp(w, 0.0, 0.85));
+    }
+    // the same aerial perspective as the trace, towards a plain haze colour
     let fog = 1.0 - exp(-(d / dm) * 0.00035);
     col = mix(col, vec3<f32>(0.5, 0.62, 0.78), clamp(fog, 0.0, 1.0));
     return vec4<f32>(col, 1.0);
+}
+
+@fragment
+fn fs(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shade_px(in, front);
 }
