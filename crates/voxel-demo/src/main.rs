@@ -1324,7 +1324,15 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         ("16 gövde", 1.0, true, true, 16, false, false, true, true),
         ("64 gövde", 1.0, true, true, 64, false, false, true, true),
         ("256 gövde", 1.0, true, true, 256, false, false, true, true),
+        ("256 gövde brick", 1.0, true, true, 256, false, false, true, true),
+        ("256 gövde düz", 1.0, true, true, 256, false, false, true, true),
     ] {
+        // the body rows again with each storage form forced (the plain row picks per body)
+        app.grid.body_format = match label {
+            "256 gövde brick" => voxel_core::raycast::BodyFormat::Bricks,
+            "256 gövde düz" => voxel_core::raycast::BodyFormat::Flat,
+            _ => voxel_core::raycast::BodyFormat::Auto,
+        };
         settings.taa = taa;
         settings.far_filter = far;
         // the particle cap, scattered in a 20 m box over the centre of the view

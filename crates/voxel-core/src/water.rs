@@ -696,12 +696,23 @@ impl Water {
     pub fn on_world_change(&mut self, world: &World, cs: &ChangeSet) {
         // (cell, water was involved) sorted and merged: cheaper than a set for big edits
         // runs of neighbouring cells share a water cell: merge them while collecting
-        let mut cells: Vec<((i32, i32, i32), bool)> = Vec::with_capacity(cs.cells.len() / 8 + 1);
-        for &(p, old, new) in &cs.cells {
-            let (k, wet) = (key(wcell(p)), old == WATER || new == WATER);
-            match cells.last_mut() {
-                Some(last) if last.0 == k => last.1 |= wet,
-                _ => cells.push((k, wet)),
+        let step = 2 * crate::res();
+        let mut cells: Vec<((i32, i32, i32), bool)> = Vec::with_capacity(cs.runs.len() + 1);
+        // placed WATER cells per water cell, then units (a cell is UNIT / res³:
+        // a fraction of a unit at 1.25 cm, so count first and divide once)
+        let mut placed_cells: BTreeMap<(i32, i32, i32), u32> = BTreeMap::new();
+        for run in &cs.runs {
+            let wet = run.old == WATER || run.new == WATER;
+            let placed = run.new == WATER && run.old != WATER;
+            for (p, l) in run.segments(step) {
+                let k = key(wcell(p));
+                match cells.last_mut() {
+                    Some(last) if last.0 == k => last.1 |= wet,
+                    _ => cells.push((k, wet)),
+                }
+                if placed {
+                    *placed_cells.entry(k).or_insert(0) += (l.x - p.x + 1) as u32;
+                }
             }
         }
         cells.sort_unstable();
@@ -710,14 +721,6 @@ impl Water {
             match touched.last_mut() {
                 Some(last) if last.0 == k => last.1 |= wet,
                 _ => touched.push((k, wet)),
-            }
-        }
-        // placed WATER cells per water cell, then units (a cell is UNIT / res³:
-        // a fraction of a unit at 1.25 cm, so count first and divide once)
-        let mut placed_cells: BTreeMap<(i32, i32, i32), u32> = BTreeMap::new();
-        for &(p, old, new) in &cs.cells {
-            if new == WATER && old != WATER {
-                *placed_cells.entry(key(wcell(p))).or_insert(0) += 1;
             }
         }
         let per_sub = (crate::res() as u32).pow(3);

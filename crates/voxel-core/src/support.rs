@@ -217,14 +217,19 @@ impl CellBits {
 /// Removed cells as runs along +x (start, length), in the order they are
 /// listed: an edit lists whole rows, so a big dig is a few runs per row.
 pub fn removal_runs(cells: impl IntoIterator<Item = IVec3>) -> Vec<(IVec3, u32)> {
-    let mut runs: Vec<(IVec3, u32)> = vec![];
-    for c in cells {
-        match runs.last_mut() {
-            Some((s, n)) if c == *s + IVec3::new(*n as i32, 0, 0) => *n += 1,
-            _ => runs.push((c, 1)),
+    merge_runs(cells.into_iter().map(|c| (c, 1)))
+}
+
+/// Runs (start, length) along +x joined where one continues the last.
+pub fn merge_runs(runs: impl IntoIterator<Item = (IVec3, u32)>) -> Vec<(IVec3, u32)> {
+    let mut out: Vec<(IVec3, u32)> = vec![];
+    for (c, len) in runs {
+        match out.last_mut() {
+            Some((s, n)) if c == *s + IVec3::new(*n as i32, 0, 0) => *n += len,
+            _ => out.push((c, len)),
         }
     }
-    runs
+    out
 }
 
 /// The cells next to a removal (given as [`removal_runs`]) that were not
@@ -616,10 +621,10 @@ mod tests {
         w.apply_edit(3, EditShape::Box { min: IVec3::new(40, 4, 10), max: IVec3::new(42, 20, 12) }, LOG);
         w.apply_edit(4, EditShape::Box { min: IVec3::new(8, 20, 10), max: IVec3::new(44, 22, 12) }, PLANKS);
         let (_, cs) = w.apply_edit(5, EditShape::Box { min: IVec3::new(10, 8, 10), max: IVec3::new(12, 9, 12) }, AIR);
-        let removed: Vec<IVec3> = cs.cells.iter().map(|c| c.0).collect();
+        let removed: Vec<IVec3> = cs.cells().map(|c| c.0).collect();
         assert!(detached_after_removal(&w, &removed, 0, 100_000, &mut 0).is_empty());
         let (_, cs) = w.apply_edit(6, EditShape::Box { min: IVec3::new(40, 8, 10), max: IVec3::new(42, 9, 12) }, AIR);
-        let removed: Vec<IVec3> = cs.cells.iter().map(|c| c.0).collect();
+        let removed: Vec<IVec3> = cs.cells().map(|c| c.0).collect();
         let parts = detached_after_removal(&w, &removed, 0, 100_000, &mut 0);
         assert_eq!(parts.len(), 1, "beam + upper post stubs form one component");
         // beam 36*2*2 + two post stubs 2*2*11

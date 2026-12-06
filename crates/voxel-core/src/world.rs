@@ -93,6 +93,27 @@ impl Brick {
         old
     }
 
+    /// Set `n` cells from index `i` (one row) to `m`, calling `changed(k,
+    /// old)` for each cell `i + k` that had another value. Expands to a
+    /// dense brick only when a cell changes.
+    pub fn fill(&mut self, i: usize, n: usize, m: MaterialId, mut changed: impl FnMut(usize, MaterialId)) {
+        if (0..n).all(|k| self.get(i + k) == m) {
+            return;
+        }
+        match self {
+            Brick::Mixed(_) => {}
+            Brick::Packed(p) => *self = Brick::Mixed(p.unpack()),
+            _ => *self = Brick::Mixed(Box::new([self.get(0); CELLS_PER_BRICK])),
+        }
+        let Brick::Mixed(d) = self else { unreachable!() };
+        for (k, v) in d[i..i + n].iter_mut().enumerate() {
+            if *v != m {
+                changed(k, *v);
+                *v = m;
+            }
+        }
+    }
+
     /// Re-encode a dense brick into its storage form (tag or packed).
     pub fn compact(&mut self) {
         if let Brick::Mixed(d) = self {
@@ -372,8 +393,68 @@ pub struct ChangeSet {
     pub chunks: Vec<IVec3>,
     /// Neighbouring chunks whose shared face was touched.
     pub boundary_neighbors: Vec<IVec3>,
-    /// (cell, old, new) for undo / mass accounting.
-    pub cells: Vec<(IVec3, MaterialId, MaterialId)>,
+    /// The changed cells, as runs along +x with one old and one new value
+    /// each, in the order they were written (see [`ChangeSet::cells`]). A
+    /// brush row over empty or uniform bricks is one run, so a dig of a
+    /// million cells is a few thousand records.
+    pub runs: Vec<CellRun>,
+}
+
+/// `len` cells from `start` along +x, each changed from `old` to `new`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellRun {
+    pub start: IVec3,
+    pub len: u32,
+    pub old: MaterialId,
+    pub new: MaterialId,
+}
+
+impl CellRun {
+    /// The cells of the run, in +x order.
+    pub fn cells(&self) -> impl Iterator<Item = IVec3> + use<> {
+        let s = self.start;
+        (0..self.len as i32).map(move |k| s + IVec3::new(k, 0, 0))
+    }
+
+    /// The cell after the last one.
+    pub fn end(&self) -> IVec3 {
+        self.start + IVec3::new(self.len as i32, 0, 0)
+    }
+
+    /// The run cut where x crosses a multiple of `step`: (first, last) cells
+    /// of each piece, in +x order.
+    pub fn segments(&self, step: i32) -> impl Iterator<Item = (IVec3, IVec3)> + use<> {
+        let (s, e) = (self.start, self.start.x + self.len as i32);
+        let mut x = s.x;
+        std::iter::from_fn(move || {
+            if x >= e {
+                return None;
+            }
+            let stop = ((x.div_euclid(step) + 1) * step).min(e);
+            let piece = (IVec3::new(x, s.y, s.z), IVec3::new(stop - 1, s.y, s.z));
+            x = stop;
+            Some(piece)
+        })
+    }
+}
+
+impl ChangeSet {
+    /// (cell, old, new) for every changed cell, in write order.
+    pub fn cells(&self) -> impl Iterator<Item = (IVec3, MaterialId, MaterialId)> + '_ {
+        self.runs.iter().flat_map(|r| r.cells().map(move |p| (p, r.old, r.new)))
+    }
+
+    /// Record `len` changed cells from `start` (joined to the last run when
+    /// they continue it with the same values).
+    pub fn push_run(&mut self, start: IVec3, len: u32, old: MaterialId, new: MaterialId) {
+        if let Some(r) = self.runs.last_mut() {
+            if r.old == old && r.new == new && r.end() == start {
+                r.len += len;
+                return;
+            }
+        }
+        self.runs.push(CellRun { start, len, old, new });
+    }
 }
 
 /// Bricks, chunks and neighbour chunks a write touched: appended with a
@@ -390,9 +471,9 @@ struct WriteTrack {
 }
 
 impl WriteTrack {
-    /// Changed cells of one row inside one brick (same y and z, one chunk).
-    fn note_run(&mut self, run: &[(IVec3, MaterialId, MaterialId)]) {
-        let (first, last) = (run[0].0, run[run.len() - 1].0);
+    /// Changed cells of one row inside one brick (same y and z, one chunk),
+    /// from `first` to `last`.
+    fn note_run(&mut self, first: IVec3, last: IVec3) {
         let (c, l0) = split_cell(first);
         let lx1 = split_cell(last).1.x;
         let b = brick_of(first);
@@ -564,9 +645,9 @@ impl World {
         // a time along the row. Bricks the brush covers whole are written as
         // one value afterwards; the cells of the others one by one.
         let whole = if material == AIR { Brick::Empty } else { Brick::Uniform(material) };
-        let size = (hi - lo).max(IVec3::ZERO).as_i64vec3();
-        let mut changes: Vec<(IVec3, MaterialId, MaterialId)> = Vec::with_capacity((size.x * size.y * size.z).min(1 << 26) as usize);
-        let mut partial: Vec<(IVec3, MaterialId)> = Vec::new();
+        let mut cs = ChangeSet::default();
+        // brick segments of rows to write cell by cell (bricks the brush only cuts)
+        let mut partial: Vec<(IVec3, u32)> = Vec::new();
         let mut full: crate::fasthash::FastSet<IVec3> = Default::default();
         let mut track = WriteTrack::default();
         {
@@ -588,12 +669,15 @@ impl World {
                         continue;
                     };
                     let brick = chunk.brick(brick_slot(l0));
-                    let n0 = changes.len();
+                    let mut changed: Option<(i32, i32)> = None;
+                    let mut note = |x: i32| changed = Some(changed.map_or((x, x), |(a, _)| (a, x)));
                     match brick {
                         Brick::Empty | Brick::Uniform(_) => {
                             let old = brick.get(0);
                             if old != material {
-                                changes.extend((x..end).map(|x| (IVec3::new(x, y, z), old, material)));
+                                cs.push_run(p0, (end - x) as u32, old, material);
+                                note(x);
+                                note(end - 1);
                             }
                         }
                         _ => {
@@ -601,18 +685,20 @@ impl World {
                             for (k, x) in (x..end).enumerate() {
                                 let old = brick.get(base + k);
                                 if old != material {
-                                    changes.push((IVec3::new(x, y, z), old, material));
+                                    cs.push_run(IVec3::new(x, y, z), 1, old, material);
+                                    note(x);
                                 }
                             }
                         }
                     }
-                    if changes.len() > n0 {
-                        let b = brick_of(p0);
-                        track.note_run(&changes[n0..]);
-                        if shape.covers(b * BRICK, (b + IVec3::ONE) * BRICK) {
-                            full.insert(b);
+                    if let Some((a, b)) = changed {
+                        let b0 = brick_of(p0);
+                        track.note_run(IVec3::new(a, y, z), IVec3::new(b, y, z));
+                        if shape.covers(b0 * BRICK, (b0 + IVec3::ONE) * BRICK) {
+                            full.insert(b0);
                         } else {
-                            partial.extend(changes[n0..].iter().map(|&(p, _, m)| (p, m)));
+                            // unchanged cells in between are written with the value they have
+                            partial.push((IVec3::new(a, y, z), (b - a + 1) as u32));
                         }
                     }
                     x = end;
@@ -634,59 +720,72 @@ impl World {
                 j += 1;
             }
             if let Some(ch) = self.chunks.get_mut(&c) {
-                for &(p, m) in &partial[i..j] {
-                    ch.set(split_cell(p).1, m);
+                for &(p, n) in &partial[i..j] {
+                    let l = split_cell(p).1;
+                    ch.brick_mut(brick_slot(l)).fill(cell_index_in_brick(l), n as usize, material, |_, _| {});
                 }
             }
             i = j;
         }
-        let mut cs = ChangeSet { cells: changes, ..Default::default() };
         self.finish_write(&mut cs, track);
         (EditStatus::Accepted, cs)
     }
 
     /// Transactional multi-material write (cells in unloaded chunks are skipped).
     /// One revision for the whole batch; touched bricks are compacted and marked dirty.
+    /// The cells are written in order (a cell listed twice ends with its last value).
     pub fn write_cells(&mut self, cells: &[(IVec3, MaterialId)]) -> ChangeSet {
+        let mut runs: Vec<(IVec3, u32, MaterialId)> = Vec::new();
+        for &(p, m) in cells {
+            match runs.last_mut() {
+                Some((s, n, v)) if *v == m && *s + IVec3::new(*n as i32, 0, 0) == p => *n += 1,
+                _ => runs.push((p, 1, m)),
+            }
+        }
+        self.write_runs(&runs)
+    }
+
+    /// [`World::write_cells`] for runs of `len` cells from `start` along +x,
+    /// all set to one material.
+    pub fn write_runs(&mut self, runs: &[(IVec3, u32, MaterialId)]) -> ChangeSet {
+        // split at brick faces (chunk faces are brick faces)
+        let mut segs: Vec<(IVec3, u32, MaterialId)> = Vec::with_capacity(runs.len());
+        for &(s, n, m) in runs {
+            let (mut x, end) = (s.x, s.x + n as i32);
+            while x < end {
+                let e = end.min((x.div_euclid(BRICK) + 1) * BRICK);
+                segs.push((IVec3::new(x, s.y, s.z), (e - x) as u32, m));
+                x = e;
+            }
+        }
         let mut cs = ChangeSet::default();
         let mut track = WriteTrack::default();
-        // consecutive cells in the same chunk share one table lookup
+        // consecutive segments in the same chunk share one table lookup
         let mut i = 0;
-        while i < cells.len() {
-            let c = split_cell(cells[i].0).0;
+        while i < segs.len() {
+            let c = split_cell(segs[i].0).0;
             let mut j = i + 1;
-            while j < cells.len() && split_cell(cells[j].0).0 == c {
+            while j < segs.len() && split_cell(segs[j].0).0 == c {
                 j += 1;
             }
             let Some(ch) = self.chunks.get_mut(&c) else {
                 i = j;
                 continue;
             };
-            // runs along +x inside one brick share the brick lookup
-            let mut k = i;
-            while k < j {
-                let l0 = split_cell(cells[k].0).1;
-                let slot = brick_slot(l0);
-                let mut e = k + 1;
-                while e < j && cells[e].0 == cells[e - 1].0 + IVec3::X && (cells[e].0.x & (BRICK - 1)) != 0 {
-                    e += 1;
-                }
-                let base = cell_index_in_brick(l0);
-                let run = &cells[k..e];
-                k = e;
-                if run.iter().enumerate().all(|(n, &(_, m))| ch.brick(slot).get(base + n) == m) {
+            for &(p, n, m) in &segs[i..j] {
+                let l0 = split_cell(p).1;
+                let (slot, base) = (brick_slot(l0), cell_index_in_brick(l0));
+                if (0..n as usize).all(|k| ch.brick(slot).get(base + k) == m) {
                     continue;
                 }
-                let brick = ch.brick_mut(slot);
-                let n0 = cs.cells.len();
-                for (n, &(p, material)) in run.iter().enumerate() {
-                    let old = brick.set(base + n, material);
-                    if old != material {
-                        cs.cells.push((p, old, material));
-                    }
-                }
-                if cs.cells.len() > n0 {
-                    track.note_run(&cs.cells[n0..]);
+                let mut changed: Option<(i32, i32)> = None;
+                ch.brick_mut(slot).fill(base, n as usize, m, |k, old| {
+                    let x = p.x + k as i32;
+                    cs.push_run(IVec3::new(x, p.y, p.z), 1, old, m);
+                    changed = Some(changed.map_or((x, x), |(a, _)| (a, x)));
+                });
+                if let Some((a, b)) = changed {
+                    track.note_run(IVec3::new(a, p.y, p.z), IVec3::new(b, p.y, p.z));
                 }
             }
             i = j;
@@ -699,7 +798,7 @@ impl World {
     /// mark the bricks, fill in the record.
     fn finish_write(&mut self, cs: &mut ChangeSet, track: WriteTrack) {
         let WriteTrack { mut bricks, mut chunks, mut neighbors, .. } = track;
-        if cs.cells.is_empty() {
+        if cs.runs.is_empty() {
             cs.revision = self.revision;
             return;
         }
@@ -722,7 +821,7 @@ impl World {
             }
             self.dirty_bricks.insert((x, y, z));
         }
-        cs.cells_changed = cs.cells.len();
+        cs.cells_changed = cs.runs.iter().map(|r| r.len as usize).sum();
         cs.bricks = bricks.into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect();
         cs.chunks = chunks.iter().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
         cs.boundary_neighbors = neighbors.into_iter().filter(|n| chunks.binary_search(n).is_err()).map(|(x, y, z)| IVec3::new(x, y, z)).collect();
@@ -927,7 +1026,7 @@ mod tests {
             assert_eq!(sa, EditStatus::Accepted);
             let cells: Vec<(IVec3, MaterialId)> = shape.cells().into_iter().map(|p| (p, m)).collect();
             let cb = b.write_cells(&cells);
-            assert_eq!(ca.cells, cb.cells, "shape {k}");
+            assert!(ca.cells().eq(cb.cells()), "shape {k}");
             assert_eq!((ca.revision, ca.cells_changed), (cb.revision, cb.cells_changed), "shape {k}");
             assert_eq!((&ca.bricks, &ca.chunks, &ca.boundary_neighbors), (&cb.bricks, &cb.chunks, &cb.boundary_neighbors), "shape {k}");
             assert_eq!(a.content_hash(), b.content_hash(), "shape {k}");
@@ -975,7 +1074,7 @@ mod tests {
                 want.push((p, old, m));
             }
         }
-        assert_eq!(cs.cells, want);
+        assert_eq!(cs.cells().collect::<Vec<_>>(), want);
         let key = |v: IVec3| (v.x, v.y, v.z);
         let mut bricks: Vec<_> = want.iter().map(|c| key(brick_of(c.0))).collect();
         let mut chunks: Vec<_> = want.iter().map(|c| key(split_cell(c.0).0)).collect();

@@ -212,6 +212,31 @@ impl VoxelBody {
         })
     }
 
+    /// Runs (start, length) of solid cells along +x, ordered by y, then z, then x.
+    pub fn solid_runs_yzx(&self) -> impl Iterator<Item = (IVec3, u32)> + '_ {
+        let d = self.dims;
+        (0..d.y).flat_map(move |y| {
+            (0..d.z).flat_map(move |z| {
+                let at = (y * d.x + z * d.x * d.y) as usize;
+                let row = &self.cells[at..at + d.x as usize];
+                let mut x = 0usize;
+                std::iter::from_fn(move || {
+                    while x < row.len() && row[x] == AIR {
+                        x += 1;
+                    }
+                    if x == row.len() {
+                        return None;
+                    }
+                    let s = x;
+                    while x < row.len() && row[x] != AIR {
+                        x += 1;
+                    }
+                    Some((IVec3::new(s as i32, y, z), (x - s) as u32))
+                })
+            })
+        })
+    }
+
     #[inline]
     pub fn get(&self, c: IVec3) -> MaterialId {
         if c.cmplt(IVec3::ZERO).any() || c.cmpge(self.dims).any() {

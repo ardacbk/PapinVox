@@ -390,8 +390,10 @@ impl Physics {
         let mut near: BTreeMap<(i32, i32, i32), bool> = BTreeMap::new();
         if !self.bricks.is_empty() {
             for cs in changes {
-                for &(p, _, _) in &cs.cells {
-                    near.entry(key(p.div_euclid(pb))).or_insert(false);
+                for run in &cs.runs {
+                    for (p, _) in run.segments(pb.x) {
+                        near.entry(key(p.div_euclid(pb))).or_insert(false);
+                    }
                 }
             }
             for (&(x, y, z), v) in near.iter_mut() {
@@ -402,17 +404,22 @@ impl Physics {
         let mut touched: BTreeSet<(i32, i32, i32)> = BTreeSet::new();
         let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
         for cs in changes {
-            for &(p, _, _) in &cs.cells {
-                if !near.get(&key(p.div_euclid(pb))).copied().unwrap_or(false) {
-                    continue;
+            for run in &cs.runs {
+                for (p, l) in run.segments(pb.x) {
+                    if !near.get(&key(p.div_euclid(pb))).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let (q0, q1) = (p.div_euclid(IVec3::splat(r)), l.div_euclid(IVec3::splat(r)));
+                    for qx in q0.x..=q1.x {
+                        let q = IVec3::new(qx, q0.y, q0.z);
+                        touched.insert(key(q));
+                        for n in NEIGH {
+                            touched.insert(key(q + n));
+                        }
+                    }
+                    lo = lo.min(p);
+                    hi = hi.max(l);
                 }
-                let q = p.div_euclid(IVec3::splat(r));
-                touched.insert(key(q));
-                for n in NEIGH {
-                    touched.insert(key(q + n));
-                }
-                lo = lo.min(p);
-                hi = hi.max(p);
             }
             for c in &cs.chunks {
                 if let Some(r) = self.chunks.get_mut(&key(*c)) {

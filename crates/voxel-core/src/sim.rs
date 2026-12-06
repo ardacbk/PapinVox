@@ -145,30 +145,21 @@ pub struct Sim {
 /// with the same old and new material (a brush is mostly such runs), 20
 /// bytes a run instead of 16 bytes a cell.
 #[derive(Clone, Debug, Default)]
-pub struct UndoRuns(Vec<(IVec3, u32, MaterialId, MaterialId)>);
+pub struct UndoRuns(Vec<crate::world::CellRun>);
 
 impl UndoRuns {
-    pub fn new(cells: &[(IVec3, MaterialId, MaterialId)]) -> Self {
-        let mut runs: Vec<(IVec3, u32, MaterialId, MaterialId)> = Vec::new();
-        for &(p, old, new) in cells {
-            if let Some(r) = runs.last_mut() {
-                if r.2 == old && r.3 == new && r.0 + IVec3::new(r.1 as i32, 0, 0) == p {
-                    r.1 += 1;
-                    continue;
-                }
-            }
-            runs.push((p, 1, old, new));
-        }
-        Self(runs)
+    /// The edit's change record is already in runs: it is kept as it is.
+    pub fn new(runs: &[crate::world::CellRun]) -> Self {
+        Self(runs.to_vec())
     }
 
     /// (cell, old, new) in the order they were recorded.
     pub fn cells(&self) -> impl Iterator<Item = (IVec3, MaterialId, MaterialId)> + '_ {
-        self.0.iter().flat_map(|&(p, n, old, new)| (0..n as i32).map(move |k| (p + IVec3::new(k, 0, 0), old, new)))
+        self.0.iter().flat_map(|r| r.cells().map(move |p| (p, r.old, r.new)))
     }
 
     pub fn bytes(&self) -> usize {
-        self.0.len() * std::mem::size_of::<(IVec3, u32, MaterialId, MaterialId)>()
+        self.0.len() * std::mem::size_of::<crate::world::CellRun>()
     }
 }
 
@@ -247,7 +238,7 @@ impl Sim {
                         EditStatus::Accepted => {
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
-                            self.history.insert(*op_id, UndoRuns::new(&cs.cells));
+                            self.history.insert(*op_id, UndoRuns::new(&cs.runs));
                             edit_us += lap(&mut t);
                             let detach = self.spawn_detached(&cs);
                             support_us += lap(&mut t);
@@ -351,11 +342,11 @@ impl Sim {
             return vec![];
         }
         self.invalidate_support(cs);
-        let removed = crate::support::removal_runs(
-            cs.cells.iter().filter(|(_, old, new)| crate::material::blocks_ray(*old) && !crate::material::blocks_ray(*new)).map(|c| c.0),
+        let removed = crate::support::merge_runs(
+            cs.runs.iter().filter(|r| crate::material::blocks_ray(r.old) && !crate::material::blocks_ray(r.new)).map(|r| (r.start, r.len)),
         );
         let placed: Vec<IVec3> =
-            if self.support_on_place { cs.cells.iter().filter(|(_, _, new)| crate::material::blocks_ray(*new)).map(|c| c.0).collect() } else { vec![] };
+            if self.support_on_place { cs.runs.iter().filter(|r| crate::material::blocks_ray(r.new)).flat_map(|r| r.cells()).collect() } else { vec![] };
         if removed.is_empty() && placed.is_empty() {
             return vec![];
         }
@@ -371,23 +362,25 @@ impl Sim {
         if self.support_jobs.is_empty() {
             return;
         }
-        let solid: Vec<IVec3> = cs
-            .cells
+        // runs of solid cells that changed, as (first, last)
+        let solid: Vec<(IVec3, IVec3)> = cs
+            .runs
             .iter()
-            .filter(|(_, old, new)| old != new && (crate::material::blocks_ray(*old) || crate::material::blocks_ray(*new)))
-            .map(|c| c.0)
+            .filter(|r| r.old != r.new && (crate::material::blocks_ray(r.old) || crate::material::blocks_ray(r.new)))
+            .map(|r| (r.start, r.end() - IVec3::X))
             .collect();
         if solid.is_empty() {
             return;
         }
-        let lo = solid.iter().fold(IVec3::MAX, |a, &c| a.min(c));
-        let hi = solid.iter().fold(IVec3::MIN, |a, &c| a.max(c));
+        let lo = solid.iter().fold(IVec3::MAX, |a, r| a.min(r.0));
+        let hi = solid.iter().fold(IVec3::MIN, |a, r| a.max(r.1));
         for (job, _) in &mut self.support_jobs {
             let (a, b) = job.read_box();
             if a.cmpgt(hi).any() || b.cmplt(lo).any() {
                 continue;
             }
-            if solid.iter().any(|&c| job.reads(c)) {
+            // a run is read if any of its cells is in the read box
+            if solid.iter().any(|&(f, l)| f.y >= a.y && f.y <= b.y && f.z >= a.z && f.z <= b.z && f.x <= b.x && l.x >= a.x) {
                 job.restart();
             }
         }
@@ -422,11 +415,10 @@ impl Sim {
                 self.next_body += 1;
                 // cleared in y, z, x order, read off the body's grid
                 let at = body.pos.as_ivec3();
-                clear.reserve(body.solid);
-                clear.extend(body.solid_cells_yzx().map(|c| (at + c, crate::world::AIR)));
+                clear.extend(body.solid_runs_yzx().map(|(c, n)| (at + c, n, crate::world::AIR)));
                 self.bodies.push(body);
             }
-            let cs = self.world.write_cells(&clear);
+            let cs = self.world.write_runs(&clear);
             self.invalidate_support(&cs);
             out.push(cs);
         }
@@ -763,11 +755,11 @@ mod tests {
         w.ensure_chunk(IVec3::new(1, 0, 0));
         w.apply_edit(1, EditShape::Box { min: IVec3::new(0, 0, 0), max: IVec3::new(64, 20, 32) }, 1);
         let (_, cs) = w.apply_edit(2, EditShape::Sphere { center: IVec3::new(30, 15, 16), radius: 9.5 }, 0);
-        assert!(cs.cells.len() > 1000);
-        let runs = UndoRuns::new(&cs.cells);
-        assert!(runs.cells().eq(cs.cells.iter().copied()));
-        let cell_bytes = cs.cells.len() * std::mem::size_of::<(IVec3, MaterialId, MaterialId)>();
-        println!("undo: {} cells, {cell_bytes} bytes as cells, {} as runs", cs.cells.len(), runs.bytes());
+        assert!(cs.cells().count() > 1000);
+        let runs = UndoRuns::new(&cs.runs);
+        assert!(runs.cells().eq(cs.cells()));
+        let cell_bytes = cs.cells().count() * std::mem::size_of::<(IVec3, MaterialId, MaterialId)>();
+        println!("undo: {} cells, {cell_bytes} bytes as cells, {} as runs", cs.cells().count(), runs.bytes());
         assert!(runs.bytes() * 4 < cell_bytes);
     }
 
