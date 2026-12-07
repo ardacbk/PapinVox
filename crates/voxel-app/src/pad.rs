@@ -43,6 +43,7 @@ pub enum PadButton {
     Start,
     DPadUp,
     DPadDown,
+    DPadLeft,
 }
 
 /// What a pad button stands for.
@@ -61,6 +62,7 @@ fn meaning(b: PadButton) -> Meaning {
         PadButton::LeftStick => Meaning::Key(KeyCode::ShiftLeft),
         PadButton::DPadUp => Meaning::Key(KeyCode::BracketRight),
         PadButton::DPadDown => Meaning::Key(KeyCode::BracketLeft),
+        PadButton::DPadLeft => Meaning::Key(KeyCode::KeyQ),
         PadButton::LeftBumper => Meaning::Wheel(1.0),
         PadButton::RightBumper => Meaning::Wheel(-1.0),
         PadButton::Start => Meaning::Pause,

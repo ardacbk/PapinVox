@@ -37,6 +37,10 @@ pub const THROW_IMPULSE_NS: f32 = 120.0;
 fn pcell_m() -> f32 {
     cell_m() * crate::res() as f32
 }
+/// A body may fall asleep below this speed (m/s) ...
+pub const SLEEP_LINEAR_MS: f32 = 0.1;
+/// ... and this turning rate (rad/s), held for half a second.
+pub const SLEEP_ANGULAR: f32 = 0.8;
 /// Terrain within this many cells of a body's AABB is mirrored into the collider
 /// (plus the distance the body can travel in two ticks).
 const MARGIN_CELLS: f32 = 3.0; // × res: 30 cm
@@ -577,6 +581,11 @@ impl Physics {
             .user_data(b.id as u128)
             .build();
         let h = self.pw.insert_body(rb);
+        // rest sooner: pieces in a pile jostle each other for seconds below
+        // Rapier's default thresholds (5 cm/s, 0.5 rad/s)
+        let act = self.pw.bodies[h].activation_mut();
+        act.normalized_linear_threshold = SLEEP_LINEAR_MS;
+        act.angular_threshold = SLEEP_ANGULAR;
         let keys = self.ready_keys.remove(&b.id).unwrap_or_else(|| body_grid_pcells(b, crate::res()));
         let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));

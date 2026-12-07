@@ -428,6 +428,12 @@ impl Water {
         self.chunks.get(&c).map_or(0, |ch| ch.vol[i])
     }
 
+    /// Water cells that moved in the last step and how fast (m/s, net
+    /// flow), in no particular order. For sounds and effects; not state.
+    pub fn flowing(&self) -> impl Iterator<Item = (IVec3, Vec3)> + '_ {
+        self.flow.iter().filter(|(_, f)| **f != IVec3::ZERO).map(|(w, f)| (*w, f.as_vec3() * FLOW_MS_PER_UNIT))
+    }
+
     fn set_vol(&mut self, w: IVec3, v: u16) {
         let (c, i) = Self::chunk_of(w);
         self.rev += 1;

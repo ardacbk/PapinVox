@@ -25,6 +25,7 @@ fn pad_button(b: Button) -> Option<PadButton> {
         Button::Start => PadButton::Start,
         Button::DPadUp => PadButton::DPadUp,
         Button::DPadDown => PadButton::DPadDown,
+        Button::DPadLeft => PadButton::DPadLeft,
         _ => return None,
     })
 }

@@ -5,6 +5,7 @@
 //! same frame in metres, so the drawn volume, the collider and the mass
 //! properties share one transform.
 
+use crate::fasthash::FastMap;
 use crate::material::blocks_ray;
 use crate::world::{EditShape, MaterialId, AIR};
 use glam::{DMat3, DVec3, IVec3, Mat3, Quat, Vec3};
@@ -368,8 +369,30 @@ impl VoxelBody {
         if hi.cmplt(smin.as_vec3()).any() || lo.cmpge(smax.as_vec3()).any() {
             return vec![];
         }
-        let hits: Vec<(IVec3, MaterialId)> =
-            self.solid_cells().filter(|&(c, _)| shape.contains(self.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3())).collect();
+        // only the local cells under the brush's box (its corners taken into
+        // the body's frame), in storage order like a full scan
+        let (wa, wb) = (smin.as_vec3(), (smax + IVec3::ONE).as_vec3());
+        let (mut la, mut lb) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for k in 0..8 {
+            let w = Vec3::new(if k & 1 == 0 { wa.x } else { wb.x }, if k & 2 == 0 { wa.y } else { wb.y }, if k & 4 == 0 { wa.z } else { wb.z });
+            let l = self.to_local(w);
+            la = la.min(l);
+            lb = lb.max(l);
+        }
+        let lo = (la.floor().as_ivec3() - IVec3::ONE).max(IVec3::ZERO);
+        let hi = (lb.ceil().as_ivec3() + IVec3::ONE).min(self.dims - IVec3::ONE);
+        let mut hits: Vec<(IVec3, MaterialId)> = vec![];
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let c = IVec3::new(x, y, z);
+                    let m = self.cells[(c.x + c.y * self.dims.x + c.z * self.dims.x * self.dims.y) as usize];
+                    if m != AIR && shape.contains(self.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3()) {
+                        hits.push((c, m));
+                    }
+                }
+            }
+        }
         for &(c, _) in &hits {
             let d = self.dims;
             self.cells[(c.x + c.y * d.x + c.z * d.x * d.y) as usize] = AIR;
@@ -426,6 +449,158 @@ impl VoxelBody {
                 *next_id - 1
             };
             let mut b = VoxelBody::from_local(id, max - min + IVec3::ONE, &local, self.to_world(min.as_vec3()), self.rot);
+            b.revision = if k == 0 { self.revision + 1 } else { 1 };
+            b.pattern = self.pattern + min;
+            b.prev_pos = self.prev_pos + self.prev_rot * min.as_vec3();
+            b.prev_rot = self.prev_rot;
+            b.linvel = motion.at(b.com_world());
+            b.angvel = motion.angvel;
+            out.push(b);
+        }
+        out
+    }
+
+    /// Rebuild after `carve` removed `removed`: the same parts as
+    /// [`VoxelBody::rebuild_parts`], found without walking the whole body.
+    /// Every part touches the hole, so parts are grown from the solid cells
+    /// next to it, all in turn; once at most one is still growing, the others
+    /// are complete and that one is the rest of the body.
+    pub fn rebuild_after_carve(&self, removed: &[(IVec3, MaterialId)], motion: Motion, next_id: &mut u64) -> Vec<VoxelBody> {
+        const DIRS: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+        if self.solid == 0 {
+            return vec![];
+        }
+        let d = self.dims;
+        let idx = |c: IVec3| (c.x + c.y * d.x + c.z * d.x * d.y) as usize;
+        let solid = |c: IVec3| blocks_ray(self.get(c));
+        // seeds: the solid cells next to the hole, one group each
+        let mut owner: FastMap<usize, u32> = FastMap::default();
+        let mut stacks: Vec<Vec<IVec3>> = vec![];
+        let mut cells: Vec<Vec<IVec3>> = vec![];
+        for (c, _) in removed {
+            for dir in DIRS {
+                let q = *c + dir;
+                if solid(q) && !owner.contains_key(&idx(q)) {
+                    owner.insert(idx(q), stacks.len() as u32);
+                    stacks.push(vec![q]);
+                    cells.push(vec![q]);
+                }
+            }
+        }
+        // groups that met are one (union-find over group numbers)
+        let mut root: Vec<u32> = (0..stacks.len() as u32).collect();
+        fn find(root: &mut [u32], mut g: u32) -> u32 {
+            while root[g as usize] != g {
+                root[g as usize] = root[root[g as usize] as usize];
+                g = root[g as usize];
+            }
+            g
+        }
+        loop {
+            let growing: Vec<u32> = (0..stacks.len() as u32).filter(|&g| root[g as usize] == g && !stacks[g as usize].is_empty()).collect();
+            if growing.len() <= 1 {
+                break;
+            }
+            for &g0 in &growing {
+                for _ in 0..64 {
+                    let mut g = find(&mut root, g0);
+                    let Some(c) = stacks[g as usize].pop() else { break };
+                    for dir in DIRS {
+                        let q = c + dir;
+                        if !solid(q) {
+                            continue;
+                        }
+                        match owner.get(&idx(q)).copied() {
+                            None => {
+                                owner.insert(idx(q), g);
+                                stacks[g as usize].push(q);
+                                cells[g as usize].push(q);
+                            }
+                            Some(o) => {
+                                let h = find(&mut root, o);
+                                if h != g {
+                                    // merge the later-numbered group into the earlier
+                                    let (keep, gone) = (g.min(h), g.max(h));
+                                    root[gone as usize] = keep;
+                                    let st = std::mem::take(&mut stacks[gone as usize]);
+                                    stacks[keep as usize].extend(st);
+                                    let cs = std::mem::take(&mut cells[gone as usize]);
+                                    cells[keep as usize].extend(cs);
+                                    g = keep;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let roots: Vec<u32> = (0..stacks.len() as u32).filter(|&g| root[g as usize] == g).collect();
+        // complete parts: their cells; the one still growing (if any) is the rest
+        let rest = roots.iter().copied().find(|&g| !stacks[g as usize].is_empty());
+        let mut done: Vec<Vec<IVec3>> = roots.iter().filter(|&&g| Some(g) != rest).map(|&g| std::mem::take(&mut cells[g as usize])).collect();
+        for p in &mut done {
+            p.sort_by_key(|c| (c.z, c.y, c.x));
+        }
+        // the parts in the order rebuild_parts gives: largest first, then by
+        // the first cell in storage order; None = the rest
+        let small: usize = done.iter().map(|p| p.len()).sum();
+        let mut grid = self.cells.clone();
+        for p in &done {
+            for &c in p {
+                grid[idx(c)] = AIR;
+            }
+        }
+        let rest_first = rest.map(|_| grid.iter().position(|&m| m != AIR).unwrap_or(0));
+        let mut order: Vec<(usize, usize, Option<usize>)> = done.iter().enumerate().map(|(i, p)| (p.len(), idx(p[0]), Some(i))).collect();
+        if let Some(f) = rest_first {
+            order.push((self.solid - small, f, None));
+        }
+        order.sort_by_key(|&(n, first, _)| (std::cmp::Reverse(n), first));
+        let mut out = vec![];
+        for (k, &(n, _, which)) in order.iter().enumerate() {
+            let id = if k == 0 {
+                self.id
+            } else {
+                *next_id += 1;
+                *next_id - 1
+            };
+            let (min, mut b) = match which {
+                Some(i) => {
+                    let part = &done[i];
+                    let min = part.iter().fold(IVec3::MAX, |a, &c| a.min(c));
+                    let max = part.iter().fold(IVec3::MIN, |a, &c| a.max(c));
+                    let local: Vec<(IVec3, MaterialId)> = part.iter().map(|&c| (c - min, self.get(c))).collect();
+                    (min, VoxelBody::from_local(id, max - min + IVec3::ONE, &local, self.to_world(min.as_vec3()), self.rot))
+                }
+                None => {
+                    // the rest: the old cells without the complete parts, cropped
+                    let (mut min, mut max) = (IVec3::MAX, IVec3::MIN);
+                    for z in 0..d.z {
+                        for y in 0..d.y {
+                            let row = (y * d.x + z * d.x * d.y) as usize;
+                            let r = &grid[row..row + d.x as usize];
+                            if let (Some(a), Some(b)) = (r.iter().position(|&m| m != AIR), r.iter().rposition(|&m| m != AIR)) {
+                                min = min.min(IVec3::new(a as i32, y, z));
+                                max = max.max(IVec3::new(b as i32, y, z));
+                            }
+                        }
+                    }
+                    let nd = max - min + IVec3::ONE;
+                    let g = if min == IVec3::ZERO && nd == d {
+                        std::mem::take(&mut grid)
+                    } else {
+                        let mut g = Vec::with_capacity((nd.x * nd.y * nd.z) as usize);
+                        for z in min.z..=max.z {
+                            for y in min.y..=max.y {
+                                let i = (min.x + y * d.x + z * d.x * d.y) as usize;
+                                g.extend_from_slice(&grid[i..i + nd.x as usize]);
+                            }
+                        }
+                        g
+                    };
+                    (min, Self::from_grid(id, nd, g, n, self.to_world(min.as_vec3()), self.rot))
+                }
+            };
             b.revision = if k == 0 { self.revision + 1 } else { 1 };
             b.pattern = self.pattern + min;
             b.prev_pos = self.prev_pos + self.prev_rot * min.as_vec3();
@@ -549,6 +724,111 @@ mod tests {
 
     /// The appearance anchor follows the material: after a turn, a move and a
     /// split, every cell of every part sits at the same pattern cell as before.
+    /// Digging into a body: the quick rebuild gives exactly the bodies the
+    /// full search gives, through holes, cuts in two and crumbs.
+    #[test]
+    fn quick_rebuild_matches_the_full_search() {
+        // a trunk with side branches and a lump on top
+        let mut cells = vec![];
+        for y in 0..30 {
+            for z in 0..4 {
+                for x in 0..4 {
+                    cells.push((IVec3::new(x + 8, y, z + 8), LOG));
+                }
+            }
+        }
+        for k in 0..6 {
+            let y = 6 + k * 4;
+            for t in 0..8 {
+                let x = if k % 2 == 0 { 12 + t } else { 7 - t };
+                cells.push((IVec3::new(x, y, 9), LOG));
+                cells.push((IVec3::new(x, y + 1, 9), LEAVES));
+            }
+        }
+        for z in 0..20 {
+            for y in 30..36 {
+                for x in 0..20 {
+                    if (x * 7 + y * 13 + z * 5) % 11 != 0 {
+                        cells.push((IVec3::new(x, y, z), LEAVES));
+                    }
+                }
+            }
+        }
+        let mut b =
+            VoxelBody::from_local(5, IVec3::new(20, 36, 20), &cells, Vec3::new(3.0, 50.0, -4.0), Quat::from_rotation_y(0.4) * Quat::from_rotation_x(0.2));
+        b.linvel = Vec3::new(0.5, -1.0, 0.2);
+        b.angvel = Vec3::new(0.0, 0.3, 0.1);
+        // a body is always in one piece
+        let mut b = b.rebuild_parts(b.motion(), &mut 50).remove(0);
+        assert!(b.solid > 2000);
+        let mut rng = crate::rng::Rng::new(7);
+        let (mut quick, mut full) = (0, 0);
+        for step in 0..300 {
+            let c = b.to_world(Vec3::new(rng.f32() * b.dims.x as f32, rng.f32() * b.dims.y as f32, rng.f32() * b.dims.z as f32));
+            let shape = EditShape::Sphere { center: c.floor().as_ivec3(), radius: 1.0 + rng.f32() * 3.0 };
+            let mut a = b.clone();
+            let motion = b.motion();
+            let removed = a.carve(&shape);
+            // the old way: every cell tested
+            let mut old = b.clone();
+            let hits: Vec<(IVec3, MaterialId)> =
+                old.solid_cells().filter(|&(c, _)| shape.contains(old.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3())).collect();
+            assert_eq!(removed, hits, "step {step}: the same cells carved");
+            for &(c, _) in &hits {
+                let d = old.dims;
+                old.cells[(c.x + c.y * d.x + c.z * d.x * d.y) as usize] = crate::world::AIR;
+            }
+            old.solid -= hits.len();
+            if removed.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                a.solid,
+                a.cells.iter().filter(|&&m| m != crate::world::AIR).count(),
+                "step {step}: solid count after carve, b {} real {}",
+                b.solid,
+                b.cells.iter().filter(|&&m| m != crate::world::AIR).count()
+            );
+            assert_eq!(old.cells, a.cells, "step {step}: carved cells differ");
+            let (mut n1, mut n2) = (100, 100);
+            let p1 = a.rebuild_after_carve(&removed, motion, &mut n1);
+            let p2 = old.rebuild_parts(motion, &mut n2);
+            assert_eq!(
+                p1.len(),
+                p2.len(),
+                "step {step}: sizes {:?} vs {:?}, removed {}",
+                p1.iter().map(|p| p.solid).collect::<Vec<_>>(),
+                p2.iter().map(|p| p.solid).collect::<Vec<_>>(),
+                removed.len()
+            );
+            assert_eq!(n1, n2);
+            for (x, y) in p1.iter().zip(&p2) {
+                assert_eq!(
+                    (x.id, x.dims, x.solid, x.revision, x.pattern),
+                    (y.id, y.dims, y.solid, y.revision, y.pattern),
+                    "step {step}: {:?} vs {:?}",
+                    p1.iter().map(|p| p.solid).collect::<Vec<_>>(),
+                    p2.iter().map(|p| p.solid).collect::<Vec<_>>()
+                );
+                assert_eq!(x.cells, y.cells);
+                assert_eq!((x.pos, x.prev_pos, x.linvel, x.angvel), (y.pos, y.prev_pos, y.linvel, y.angvel));
+                assert_eq!((x.mass.mass_kg, x.mass.com, x.mass.inertia), (y.mass.mass_kg, y.mass.com, y.mass.inertia));
+            }
+            if p1.len() > 1 {
+                full += 1;
+            } else {
+                quick += 1;
+            }
+            // carry on with the largest part
+            let Some(next) = p1.into_iter().next() else { break };
+            if next.solid < 50 {
+                break;
+            }
+            b = next;
+        }
+        assert!(quick > 10 && full > 0, "both kinds were seen ({quick} whole, {full} split)");
+    }
+
     #[test]
     fn split_parts_keep_the_pattern() {
         let cells: Vec<(IVec3, MaterialId)> = (0..12).flat_map(|x| (0..3).map(move |y| (IVec3::new(x, y, 1), if y == 0 { STONE } else { PLANKS }))).collect();

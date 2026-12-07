@@ -43,6 +43,14 @@ pub enum Command {
         dir: Vec3,
         speed: f32,
     },
+    /// Take the whole object holding cell `at` (a flower, a log; see
+    /// [`crate::object`]) out of the world: as a new body when `lift` (listed
+    /// in [`Sim::lifted`]), else removed (and undoable like an edit).
+    Object {
+        op_id: u64,
+        at: IVec3,
+        lift: bool,
+    },
 }
 
 /// What the player does to a body this tick (applied with the bodies in sync).
@@ -176,6 +184,8 @@ pub struct Sim {
     /// The latest tiny parts that crumbled away (for the effects).
     pub crumbs: Vec<Crumb>,
     crumb_serial: u64,
+    /// Objects lifted out of the world in the last tick: (op id, new body id).
+    pub lifted: Vec<(u64, u64)>,
 }
 
 /// A tiny part that crumbled away instead of becoming a body.
@@ -192,11 +202,13 @@ pub struct Crumb {
     pub cells: u32,
 }
 
-/// Parts smaller than about 6 cm across (13 cells at 2.5 cm) crumble when
-/// they break off instead of becoming rigid bodies: chips that small only
-/// cost physics and stir the water.
+/// Parts of at most one physics cell's worth of cells (a 10 cm cube, 64
+/// cells at 2.5 cm) crumble when they break off instead of becoming rigid
+/// bodies: their collider could not be any smaller than that cube, and a
+/// crown dug into would otherwise shed dozens of leaf clumps that keep the
+/// physics busy.
 pub fn tiny_part_cells() -> usize {
-    let e = 0.6 * crate::res() as f32;
+    let e = crate::res() as f32;
     (e * e * e) as usize
 }
 
@@ -270,6 +282,7 @@ impl Sim {
             pushes: vec![],
             crumbs: vec![],
             crumb_serial: 0,
+            lifted: vec![],
         }
     }
 
@@ -303,6 +316,7 @@ impl Sim {
         };
         let mut t = std::time::Instant::now();
         self.support_left = support_slice();
+        self.lifted.clear();
         for tc in due {
             match &tc.cmd {
                 Command::Edit { op_id, shape, material } => {
@@ -373,6 +387,40 @@ impl Sim {
                 Command::Throw { body, dir, speed } => {
                     self.counters.commands_applied += 1;
                     self.pushes.push(Nudge::Throw(*body, *dir, *speed));
+                }
+                Command::Object { op_id, at, lift } => {
+                    let cells = if self.world.is_applied(*op_id) { None } else { crate::object::object_at(&self.world, *at, crate::object::MAX_CELLS) };
+                    match cells {
+                        Some(cells) if self.world.claim_op(*op_id) => {
+                            let clear: Vec<(IVec3, MaterialId)> = cells.iter().map(|c| (c.0, crate::world::AIR)).collect();
+                            let cs = self.world.write_cells(&clear);
+                            self.counters.commands_applied += 1;
+                            self.counters.cells_changed += cs.cells_changed as u64;
+                            if *lift {
+                                let id = self.spawn_body(crate::body::VoxelBody::from_world_cells(0, &cells));
+                                self.lifted.push((*op_id, id));
+                            } else {
+                                self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                                // it breaks into chips (effects only: the cells are an edit, not a crumbled part)
+                                let at = cells.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / cells.len() as f32 + Vec3::splat(0.5);
+                                let (parts, crumbled) = (self.counters.crumbled_parts, self.counters.crumbled_cells);
+                                self.crumble(at, Vec3::ZERO, cells.iter().map(|c| c.1));
+                                (self.counters.crumbled_parts, self.counters.crumbled_cells) = (parts, crumbled);
+                            }
+                            edit_us += lap(&mut t);
+                            let detach = self.spawn_detached(&cs);
+                            support_us += lap(&mut t);
+                            self.water.on_world_change(&self.world, &cs);
+                            for d in &detach {
+                                self.water.on_world_change(&self.world, d);
+                            }
+                            water_us += lap(&mut t);
+                            changes.push(cs);
+                            changes.extend(detach);
+                        }
+                        _ if self.world.is_applied(*op_id) => self.counters.commands_duplicate += 1,
+                        _ => self.counters.commands_rejected += 1,
+                    }
                 }
             }
             self.log.push(TimedCommand { tick: self.tick, ..tc });
@@ -630,7 +678,7 @@ impl Sim {
             }
             self.counters.body_cells_dug += removed.len() as u64;
             self.counters.cells_changed += removed.len() as u64;
-            let parts = b.rebuild_parts(motion, &mut self.next_body);
+            let parts = b.rebuild_after_carve(&removed, motion, &mut self.next_body);
             if parts.len() > 1 {
                 self.counters.body_splits += 1;
             }
@@ -783,6 +831,10 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} throw {} {} {} {} {}", c.tick, c.seq, body, dir.x, dir.y, dir.z, speed);
                 continue;
             }
+            Command::Object { op_id, at, lift } => {
+                let _ = writeln!(s, "{} {} object {} {} {} {} {}", c.tick, c.seq, op_id, at.x, at.y, at.z, *lift as u8);
+                continue;
+            }
         };
         let _ = write!(s, "{} {} edit {} {} ", c.tick, c.seq, op_id, material);
         let _ = match shape {
@@ -842,6 +894,12 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
         if t.len() == 5 && t[2] == "undo" {
             let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
             out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd: Command::Undo { op_id: n(3)?, target: n(4)? } });
+            continue;
+        }
+        if t.len() == 8 && t[2] == "object" {
+            let n = |i: usize| t[i].parse::<i64>().map_err(|_| err("bad int"));
+            let at = IVec3::new(n(4)? as i32, n(5)? as i32, n(6)? as i32);
+            out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Object { op_id: n(3)? as u64, at, lift: n(7)? != 0 } });
             continue;
         }
         if t.len() == 11 && t[2] == "push" {
@@ -991,6 +1049,8 @@ mod tests {
         let hold = vec![
             TimedCommand { tick: 8, seq: 0, cmd: Command::Hold { body: 4, target: Vec3::new(1.5, -2.25, 30.0) } },
             TimedCommand { tick: 9, seq: 1, cmd: Command::Throw { body: 4, dir: Vec3::new(0.0, 0.6, 0.8), speed: 9.5 } },
+            TimedCommand { tick: 9, seq: 2, cmd: Command::Object { op_id: 12, at: IVec3::new(-3, 40, 7), lift: true } },
+            TimedCommand { tick: 10, seq: 0, cmd: Command::Object { op_id: 13, at: IVec3::new(5, 41, 9), lift: false } },
         ];
         assert_eq!(parse_replay(&write_replay(&hold)).unwrap(), hold);
     }

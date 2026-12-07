@@ -6,7 +6,6 @@
 
 use glam::{IVec3, Vec3};
 
-use crate::body::VoxelBody;
 use crate::world::{cell_index_in_brick, Brick, MaterialId, BRICK, CELLS_PER_BRICK};
 
 /// The glowing cells of one brick.
@@ -101,31 +100,17 @@ pub fn brick_light(brick: &Brick, corner: IVec3, emitters: &[(MaterialId, [f32; 
     }
 }
 
-/// The lights of a body, one per 8³ block of its cells, in its local cells.
-pub fn body_lights(b: &VoxelBody, emitters: &[(MaterialId, [f32; 3])]) -> Vec<BrickLight> {
-    if emitters.is_empty() || !b.cells.iter().any(|m| emitters.iter().any(|e| e.0 == *m)) {
-        return vec![];
-    }
-    let blocks = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
-    let mut out = vec![];
-    for bz in 0..blocks.z {
-        for by in 0..blocks.y {
-            for bx in 0..blocks.x {
-                let o = IVec3::new(bx, by, bz) * BRICK;
-                let mut acc = Acc::new(emitters);
-                for z in o.z..(o.z + BRICK).min(b.dims.z) {
-                    for y in o.y..(o.y + BRICK).min(b.dims.y) {
-                        for x in o.x..(o.x + BRICK).min(b.dims.x) {
-                            let m = b.cells[(x + y * b.dims.x + z * b.dims.x * b.dims.y) as usize];
-                            acc.add(IVec3::new(x, y, z), m);
-                        }
-                    }
-                }
-                out.extend(acc.finish());
-            }
+/// The light of one 8³ block of cells in brick order (x fastest, padded with
+/// air), whose low corner is the cell `corner`: a body's cells, for one.
+pub fn dense_brick_light(cells: &[MaterialId; CELLS_PER_BRICK], corner: IVec3, emitters: &[(MaterialId, [f32; 3])]) -> Option<BrickLight> {
+    let mut acc = Acc::new(emitters);
+    for (i, &m) in cells.iter().enumerate() {
+        if m != crate::world::AIR {
+            let i = i as i32;
+            acc.add(corner + IVec3::new(i % BRICK, (i / BRICK) % BRICK, i / (BRICK * BRICK)), m);
         }
     }
-    out
+    acc.finish()
 }
 
 #[cfg(test)]
@@ -143,6 +128,12 @@ mod tests {
         b.set(cell_index_in_brick(IVec3::new(3, 2, 3)), ids::GLOW);
         b.set(cell_index_in_brick(IVec3::new(5, 5, 5)), ids::STONE);
         let l = brick_light(&b, IVec3::new(8, 0, 0), &e).unwrap();
+        // the same cells as a body's dense block
+        let mut d = [crate::world::AIR; CELLS_PER_BRICK];
+        for (i, c) in d.iter_mut().enumerate() {
+            *c = b.get(i);
+        }
+        assert_eq!(dense_brick_light(&d, IVec3::new(8, 0, 0), &e), Some(l));
         assert_eq!(l.cells, 2);
         assert_eq!(l.centre, Vec3::new(10.5, 2.5, 3.5));
         assert_eq!(l.half, Vec3::new(1.5, 0.5, 0.5));

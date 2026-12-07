@@ -3,6 +3,8 @@
 //! around the listener (distance and left/right) and mixes them on the
 //! audio thread. The recipes are filtered noise and short sine sweeps, each
 //! voice with its own random pitch so repeated steps do not sound the same.
+//! Besides these, three beds play all the time at levels the engine sets
+//! ([`Ambience`]): still water lapping, flowing water babbling, and rain.
 
 #[cfg(feature = "audio")]
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -28,8 +30,11 @@ pub enum Sound {
     /// A loose piece hitting the ground or another piece; `strength` 0..1,
     /// `weight` 0 (a pebble) to 1 (a trunk) lowers the pitch.
     Impact { strength: f32, weight: f32 },
-    /// Something hitting water; `strength` 0..1.
+    /// Something hitting water; `strength` 0..1: the plop of the cavity it
+    /// makes, spray, bubbles and, for a hard hit, drops falling back.
     Splash { strength: f32 },
+    /// A swimming stroke: water pushed aside, a few bubbles.
+    Swim,
     /// A piece leaving the hand.
     Throw,
     /// A piece picked up or put down.
@@ -66,6 +71,41 @@ struct Voice {
     lp: f32,
     lp2: f32,
     phase: f32,
+    bubbles: Bubbles,
+    /// A drop falling back: its loudness, decaying.
+    drop: f32,
+}
+
+/// Small air bubbles in water, one at a time: each a short sine that rises
+/// in pitch as it closes ("plink"). [`Bubbles::sample`] starts new ones at
+/// random at a given rate.
+#[derive(Clone, Copy, Default)]
+struct Bubbles {
+    t: f32,
+    len: f32,
+    hz: f32,
+    amp: f32,
+    phase: f32,
+}
+
+impl Bubbles {
+    /// One sample; `per_s`: new bubbles a second, `hz`: their pitch range.
+    fn sample(&mut self, rng: &mut u32, rate: f32, per_s: f32, hz: (f32, f32), amp: f32) -> f32 {
+        if self.t >= self.len {
+            if next(rng) < per_s / rate {
+                self.t = 0.0;
+                self.len = 0.012 + 0.03 * next(rng);
+                self.hz = hz.0 + (hz.1 - hz.0) * next(rng);
+                self.amp = amp * (0.4 + 0.6 * next(rng));
+            } else {
+                return 0.0;
+            }
+        }
+        let u = self.t / self.len;
+        self.t += 1.0 / rate;
+        self.phase += std::f32::consts::TAU * self.hz * (1.0 + 0.6 * u) / rate;
+        self.phase.sin() * self.amp * (1.0 - u) * (self.t / 0.002).min(1.0)
+    }
 }
 
 impl Voice {
@@ -79,12 +119,13 @@ impl Voice {
             Sound::Land { .. } => 0.22,
             Sound::Jump => 0.07,
             Sound::Impact { weight, .. } => 0.12 + 0.2 * weight.clamp(0.0, 1.0),
-            Sound::Splash { strength } => 0.25 + 0.45 * strength.clamp(0.0, 1.0),
+            Sound::Splash { strength } => 0.3 + 0.6 * strength.clamp(0.0, 1.0),
+            Sound::Swim => 0.45,
             Sound::Throw => 0.28,
             Sound::Pick => 0.08,
             Sound::Tone { seconds, .. } => seconds.max(0.01),
         };
-        Self { sound, n: 0, len: (seconds * rate) as u32, gain, pitch, rng, lp: 0.0, lp2: 0.0, phase: 0.0 }
+        Self { sound, n: 0, len: (seconds * rate) as u32, gain, pitch, rng, lp: 0.0, lp2: 0.0, phase: 0.0, bubbles: Bubbles::default(), drop: 0.0 }
     }
 
     /// The next sample, mono.
@@ -146,16 +187,34 @@ impl Voice {
                 self.lp * (t / 0.01).min(1.0) * (-t / 0.03).exp() * 1.2
             }
             Sound::Splash { strength } => {
-                // band of noise (low-pass minus a lower low-pass), with a
-                // falling bubble tone
-                self.lp += lp(2600.0 * p) * (noise - self.lp);
-                self.lp2 += lp(250.0) * (self.lp - self.lp2);
-                let len_s = self.len as f32 / rate;
-                let env = (t / 0.006).min(1.0) * (-t / (0.3 * len_s)).exp();
-                let hz = (500.0 + 300.0 * next(&mut self.rng)) * p * (1.0 - 0.4 * u);
-                self.phase += tau * hz / rate;
-                let bubble = self.phase.sin() * 0.15 * (1.0 - u);
-                ((self.lp - self.lp2) * 1.8 + bubble) * env * (0.5 + 0.5 * strength.clamp(0.0, 1.0))
+                let s = strength.clamp(0.0, 1.0);
+                // the plop: the cavity's ring, rising as it closes (lower
+                // for a bigger hit)
+                let f0 = (260.0 - 130.0 * s) * p;
+                self.phase += tau * f0 * (1.0 + 2.5 * (t / 0.06).min(1.0)) / rate;
+                let plop = self.phase.sin() * (-t / (0.03 + 0.03 * s)).exp() * (t / 0.002).min(1.0) * 0.7;
+                // spray: a band of noise, longer for a harder hit
+                self.lp += lp(3200.0 * p) * (noise - self.lp);
+                self.lp2 += lp(350.0) * (self.lp - self.lp2);
+                let spray = (self.lp - self.lp2) * 1.6 * (t / 0.004).min(1.0) * (-t / (0.06 + 0.22 * s)).exp() * (0.5 + 0.7 * s);
+                // bubbles rising after it, thinning out
+                let rate_b = (8.0 + 60.0 * s) * (1.0 - u) * (1.0 - u);
+                let bub = self.bubbles.sample(&mut self.rng, rate, rate_b, (700.0 - 250.0 * s, 2200.0 - 600.0 * s), 0.3);
+                // drops falling back onto the water
+                if t > 0.12 && next(&mut self.rng) < 40.0 * s * (1.0 - u) / rate {
+                    self.drop = 0.3 + 0.5 * next(&mut self.rng);
+                }
+                self.drop *= (-1.0 / (0.004 * rate)).exp();
+                let drops = noise * self.drop * 0.5;
+                plop + spray + bub + drops
+            }
+            Sound::Swim => {
+                // water pushed aside: a low swirl that swells and fades
+                let open = (std::f32::consts::PI * u).sin();
+                self.lp += lp((250.0 + 900.0 * open) * p) * (noise - self.lp);
+                self.lp2 += lp(120.0) * (self.lp - self.lp2);
+                let bub = self.bubbles.sample(&mut self.rng, rate, 14.0 * open, (500.0, 1400.0), 0.18);
+                (self.lp - self.lp2) * open * 1.5 + bub
             }
             Sound::Throw => {
                 // a whoosh: noise through a filter that opens and closes
@@ -177,6 +236,112 @@ impl Voice {
     }
 }
 
+/// How loud the beds play: still water, flowing water and rain, each as the
+/// gains for the left and right ear (see [`Ambience::gains`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ambience {
+    /// Still water nearby, 0..1, and where most of it is (global cells).
+    pub calm: f32,
+    pub calm_at: Option<Vec3>,
+    /// Flowing water nearby, 0..1, and where most of it is.
+    pub flow: f32,
+    pub flow_at: Option<Vec3>,
+    /// Rain, 0..1, all around.
+    pub rain: f32,
+}
+
+/// Bed gains, left and right: still water, flowing water, rain.
+pub type BedGains = [[f32; 2]; 3];
+
+impl Ambience {
+    /// The beds' gains as heard from `camera`.
+    pub fn gains(&self, camera: &Camera, cells_per_metre: f32, master: f32) -> BedGains {
+        // the water beds are placed like sounds, but never quite to one side:
+        // water is spread out
+        let at = |level: f32, at: Option<Vec3>| {
+            let ev = SoundEvent { sound: Sound::Swim, at, volume: level };
+            let g = place(&ev, camera, cells_per_metre, master).unwrap_or([0.0; 2]);
+            let mid = 0.5 * (g[0] + g[1]);
+            [0.6 * g[0] + 0.4 * mid, 0.6 * g[1] + 0.4 * mid]
+        };
+        let r = self.rain.clamp(0.0, 1.0) * master * std::f32::consts::FRAC_1_SQRT_2;
+        [at(self.calm.clamp(0.0, 1.0) * 0.5, self.calm_at), at(self.flow.clamp(0.0, 1.0), self.flow_at), [r, r]]
+    }
+}
+
+/// The beds: generators that run all the time, faded to the gains given.
+struct Beds {
+    gain: BedGains,
+    target: BedGains,
+    rng: u32,
+    t: f32,
+    lp: [f32; 6],
+    bubbles: [Bubbles; 2],
+    drop: f32,
+}
+
+impl Beds {
+    fn new() -> Self {
+        Self { gain: [[0.0; 2]; 3], target: [[0.0; 2]; 3], rng: 0x5EED_1234, t: 0.0, lp: [0.0; 6], bubbles: [Bubbles::default(); 2], drop: 0.0 }
+    }
+
+    /// One frame: left and right.
+    fn sample(&mut self, rate: f32) -> [f32; 2] {
+        // fade towards the targets over about a quarter second
+        let k = 1.0 - (-1.0 / (0.25 * rate)).exp();
+        let mut quiet = true;
+        for (g, t) in self.gain.iter_mut().zip(&self.target) {
+            for c in 0..2 {
+                g[c] += k * (t[c] - g[c]);
+                quiet &= g[c].abs() < 1e-4;
+            }
+        }
+        if quiet {
+            return [0.0; 2];
+        }
+        self.t += 1.0 / rate;
+        let t = self.t;
+        let tau = std::f32::consts::TAU;
+        let lp = |hz: f32| 1.0 - (-tau * hz / rate).exp();
+        let noise = next(&mut self.rng) * 2.0 - 1.0;
+        let mut out = [0.0; 2];
+        // still water: low wash rising and falling with the waves, a plip now and then
+        if self.gain[0][0] + self.gain[0][1] > 1e-4 {
+            self.lp[0] += lp(450.0) * (noise - self.lp[0]);
+            self.lp[1] += lp(70.0) * (self.lp[0] - self.lp[1]);
+            let waves = 0.55 + 0.45 * (t * 1.3).sin() * (t * 0.41 + 1.0).sin();
+            let plip = self.bubbles[0].sample(&mut self.rng, rate, 3.0, (900.0, 1800.0), 0.25);
+            let v = (self.lp[0] - self.lp[1]) * 1.6 * waves + plip;
+            out[0] += v * self.gain[0][0];
+            out[1] += v * self.gain[0][1];
+        }
+        // flowing water: a brighter rush with many bubbles (a brook)
+        if self.gain[1][0] + self.gain[1][1] > 1e-4 {
+            self.lp[2] += lp(1900.0) * (noise - self.lp[2]);
+            self.lp[3] += lp(240.0) * (self.lp[2] - self.lp[3]);
+            let surge = 0.8 + 0.2 * (t * 0.7).sin() * (t * 1.9 + 2.0).sin();
+            let bub = self.bubbles[1].sample(&mut self.rng, rate, 40.0, (400.0, 1700.0), 0.35);
+            let v = (self.lp[2] - self.lp[3]) * 1.2 * surge + bub;
+            out[0] += v * self.gain[1][0];
+            out[1] += v * self.gain[1][1];
+        }
+        // rain: a hiss with drops ticking on leaves and ground
+        if self.gain[2][0] + self.gain[2][1] > 1e-4 {
+            self.lp[4] += lp(6500.0) * (noise - self.lp[4]);
+            self.lp[5] += lp(900.0) * (self.lp[4] - self.lp[5]);
+            let level = 0.5 * (self.gain[2][0] + self.gain[2][1]);
+            if next(&mut self.rng) < (60.0 + 400.0 * level) / rate {
+                self.drop = 0.2 + 0.6 * next(&mut self.rng);
+            }
+            self.drop *= (-1.0 / (0.003 * rate)).exp();
+            let v = (self.lp[4] - self.lp[5]) * (0.35 + self.drop);
+            out[0] += v * self.gain[2][0];
+            out[1] += v * self.gain[2][1];
+        }
+        out
+    }
+}
+
 /// Uniform 0..1 from a xorshift state.
 fn next(s: &mut u32) -> f32 {
     *s ^= *s << 13;
@@ -185,9 +350,19 @@ fn next(s: &mut u32) -> f32 {
     (*s >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// Mix the voices into an interleaved buffer of `channels` channels.
-fn mix(voices: &mut Vec<Voice>, out: &mut [f32], channels: usize, rate: f32) {
+/// Mix the beds and the voices into an interleaved buffer of `channels`
+/// channels.
+fn mix(voices: &mut Vec<Voice>, beds: &mut Beds, out: &mut [f32], channels: usize, rate: f32) {
     out.fill(0.0);
+    for frame in out.chunks_mut(channels) {
+        let b = beds.sample(rate);
+        if channels == 1 {
+            frame[0] += 0.5 * (b[0] + b[1]);
+        } else {
+            frame[0] += b[0];
+            frame[1] += b[1];
+        }
+    }
     for v in voices.iter_mut() {
         for frame in out.chunks_mut(channels) {
             if v.n >= v.len {
@@ -233,8 +408,15 @@ pub fn place(ev: &SoundEvent, camera: &Camera, cells_per_metre: f32, master: f32
 #[cfg(feature = "audio")]
 pub struct Audio {
     _stream: cpal::Stream,
-    send: Sender<(Sound, [f32; 2])>,
+    send: Sender<Msg>,
     rate: f32,
+}
+
+/// From the game to the audio thread.
+#[cfg(feature = "audio")]
+enum Msg {
+    Play(Sound, [f32; 2]),
+    Beds(BedGains),
 }
 
 #[cfg(feature = "audio")]
@@ -273,26 +455,32 @@ impl Audio {
     fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
         device: &cpal::Device,
         config: &cpal::StreamConfig,
-        recv: Receiver<(Sound, [f32; 2])>,
+        recv: Receiver<Msg>,
         channels: usize,
         rate: f32,
     ) -> Result<cpal::Stream, String> {
         let mut voices: Vec<Voice> = Vec::with_capacity(MAX_VOICES);
+        let mut beds = Beds::new();
         let mut buf: Vec<f32> = Vec::new();
         let mut seed = 1u32;
         device
             .build_output_stream(
                 *config,
                 move |data: &mut [T], _| {
-                    while let Ok((sound, gain)) = recv.try_recv() {
-                        if voices.len() >= MAX_VOICES {
-                            voices.remove(0);
+                    while let Ok(msg) = recv.try_recv() {
+                        match msg {
+                            Msg::Play(sound, gain) => {
+                                if voices.len() >= MAX_VOICES {
+                                    voices.remove(0);
+                                }
+                                seed = seed.wrapping_add(1);
+                                voices.push(Voice::new(sound, gain, seed, rate));
+                            }
+                            Msg::Beds(g) => beds.target = g,
                         }
-                        seed = seed.wrapping_add(1);
-                        voices.push(Voice::new(sound, gain, seed, rate));
                     }
                     buf.resize(data.len(), 0.0);
-                    mix(&mut voices, &mut buf, channels, rate);
+                    mix(&mut voices, &mut beds, &mut buf, channels, rate);
                     for (d, s) in data.iter_mut().zip(&buf) {
                         *d = T::from_sample(*s);
                     }
@@ -307,9 +495,15 @@ impl Audio {
     pub fn play(&self, events: impl IntoIterator<Item = SoundEvent>, camera: &Camera, cells_per_metre: f32, master: f32) {
         for ev in events {
             if let Some(gain) = place(&ev, camera, cells_per_metre, master) {
-                let _ = self.send.send((ev.sound, gain));
+                let _ = self.send.send(Msg::Play(ev.sound, gain));
             }
         }
+    }
+
+    /// Set the levels of the beds (still water, flowing water, rain) as
+    /// heard from `camera`; they fade to them.
+    pub fn ambience(&self, ambience: &Ambience, camera: &Camera, cells_per_metre: f32, master: f32) {
+        let _ = self.send.send(Msg::Beds(ambience.gains(camera, cells_per_metre, master)));
     }
 
     /// Output sample rate, Hz.
@@ -331,6 +525,9 @@ impl Audio {
     pub fn play(&self, events: impl IntoIterator<Item = SoundEvent>, camera: &Camera, cells_per_metre: f32, master: f32) {
         let _ = (events.into_iter(), camera, cells_per_metre, master);
     }
+    pub fn ambience(&self, ambience: &Ambience, camera: &Camera, cells_per_metre: f32, master: f32) {
+        let _ = (ambience, camera, cells_per_metre, master);
+    }
     pub fn rate(&self) -> f32 {
         48000.0
     }
@@ -341,7 +538,17 @@ pub fn render(sound: Sound, rate: f32) -> Vec<f32> {
     let mut v = vec![Voice::new(sound, [1.0, 1.0], 7, rate)];
     let len = v[0].len as usize;
     let mut out = vec![0.0; len * 2];
-    mix(&mut v, &mut out, 2, rate);
+    mix(&mut v, &mut Beds::new(), &mut out, 2, rate);
+    out.chunks(2).map(|f| f[0]).collect()
+}
+
+/// Render `seconds` of the beds alone at these gains, left channel (for
+/// tests and tools).
+pub fn render_beds(gains: BedGains, seconds: f32, rate: f32) -> Vec<f32> {
+    let mut beds = Beds::new();
+    beds.target = gains;
+    let mut out = vec![0.0; (seconds * rate) as usize * 2];
+    mix(&mut vec![], &mut beds, &mut out, 2, rate);
     out.chunks(2).map(|f| f[0]).collect()
 }
 
@@ -361,6 +568,8 @@ mod tests {
             Sound::Impact { strength: 1.0, weight: 0.0 },
             Sound::Impact { strength: 0.3, weight: 1.0 },
             Sound::Splash { strength: 1.0 },
+            Sound::Splash { strength: 0.1 },
+            Sound::Swim,
             Sound::Throw,
             Sound::Pick,
             Sound::Tone { hz: 440.0, seconds: 0.2 },
@@ -375,6 +584,28 @@ mod tests {
             let tail = &x[x.len() * 95 / 100..];
             assert!(tail.iter().all(|v| v.abs() < 0.6 * peak + 0.02), "{s:?}");
         }
+    }
+
+    #[test]
+    fn beds_play_at_their_levels() {
+        let rate = 48000.0;
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let silent = render_beds([[0.0; 2]; 3], 0.5, rate);
+        assert!(silent.iter().all(|v| *v == 0.0));
+        for k in 0..3 {
+            let mut g = [[0.0; 2]; 3];
+            g[k] = [0.5, 0.5];
+            let x = render_beds(g, 1.0, rate);
+            assert!(x.iter().all(|v| v.is_finite() && v.abs() <= 1.0), "bed {k}");
+            // faded in by the second half
+            let r = rms(&x[x.len() / 2..]);
+            assert!(r > 0.01, "bed {k}: rms {r}");
+        }
+        // far water is quieter, rain is the same everywhere
+        let cam = Camera::look_at(Vec3::ZERO, Vec3::X, 70.0);
+        let a = |at: Vec3| Ambience { calm: 1.0, calm_at: Some(at), flow: 1.0, flow_at: Some(at), rain: 0.5 }.gains(&cam, 10.0, 1.0);
+        let (near, far) = (a(Vec3::new(20.0, 0.0, 0.0)), a(Vec3::new(300.0, 0.0, 0.0)));
+        assert!(far[1][0] < 0.5 * near[1][0] && far[2] == near[2]);
     }
 
     #[test]

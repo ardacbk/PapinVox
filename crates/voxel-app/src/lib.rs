@@ -30,6 +30,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Wall time the ticks of one frame may take (s); the rest of the ticks due
+/// are dropped, so slow ticks slow the game instead of stalling the frames.
+const TICK_BUDGET_S: f64 = 0.025;
+
 use glam::Vec2;
 use voxel_core::gen::GenParams;
 use voxel_core::sim::FixedClock;
@@ -300,13 +304,21 @@ impl<G: Game> Runner<G> {
         let (n, alpha) = self.clock.advance(dt);
         // paused: the ticks that came due are dropped, not caught up later
         let n = if self.engine.paused() { 0 } else { n };
-        for _ in 0..n {
+        // slow ticks (a heap of pieces tumbling) slow the game down rather
+        // than piling up: past the budget the remaining ticks are dropped
+        let start = Instant::now();
+        for k in 0..n {
+            if k > 0 && start.elapsed().as_secs_f64() > TICK_BUDGET_S {
+                self.clock.dropped_time += (n - k) as f64 * voxel_core::sim::DT;
+                break;
+            }
             self.engine.step(&mut self.game);
         }
         self.engine.frame(&mut self.game, dt as f32);
         let sounds = std::mem::take(&mut self.engine.sounds);
         if let Some(a) = &self.audio {
             a.play(sounds, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume);
+            a.ambience(&self.engine.ambience, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume);
         }
         self.sync_cursor();
         self.update_title();

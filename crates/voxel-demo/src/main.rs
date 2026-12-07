@@ -468,10 +468,56 @@ mod tests {
         }
         assert!(near(&app) < 2.0, "followed the turn: {:.2} cells off", near(&app));
         let fwd = app.e.camera.forward();
-        app.e.throw();
+        let solid = app.e.sim.bodies.iter().find(|b| b.id == id).unwrap().solid;
+        // a click throws it; held down, the same click does not dig into it
+        app.e.input.captured = true;
+        app.e.mouse(&mut app.demo, voxel_app::MouseButton::Left, true);
         assert!(app.e.held.is_none());
         app.tick();
         let v = app.e.sim.bodies.iter().find(|b| b.id == id).unwrap().linvel.dot(fwd);
         assert!(v > 5.0, "thrown along the view: {v:.1} m/s");
+        for _ in 0..30 {
+            app.tick();
+        }
+        assert_eq!(app.e.sim.bodies.iter().find(|b| b.id == id).map(|b| b.solid), Some(solid), "the throw did not dig");
+        app.e.mouse(&mut app.demo, voxel_app::MouseButton::Left, false);
+    }
+
+    /// E lifts a whole flower out of the ground into the hand; Q breaks a
+    /// whole log and nothing under it, and undo puts it back.
+    #[test]
+    fn lift_a_flower_and_break_a_log() {
+        use voxel_core::material::ids::{FLOWER_RED, LOG, STEM};
+        let mut app = App::with_params(GenParams { trees: false, ..GenParams::specimens(1, false) });
+        let g = 10; // the specimen ground's top, 10 cm cells
+        app.e.edit(EditShape::Box { min: IVec3::new(60, g, 60), max: IVec3::new(61, g + 3, 61) }, STEM);
+        app.e.edit(EditShape::Box { min: IVec3::new(59, g + 3, 59), max: IVec3::new(62, g + 4, 62) }, FLOWER_RED);
+        app.e.edit(EditShape::Box { min: IVec3::new(66, g, 60), max: IVec3::new(74, g + 2, 62) }, LOG);
+        for _ in 0..3 {
+            app.tick();
+        }
+        let below = app.e.sim.world.material(IVec3::new(60, g - 1, 60));
+        let pl = Player::new(Vec3::new(60.5, g as f32, 50.0));
+        app.e.camera = Camera::look_at(pl.eye(), Vec3::new(60.5, g as f32 + 1.5, 60.5), 70.0);
+        app.e.grab();
+        app.tick();
+        let (id, _) = app.e.held.unwrap_or_else(|| panic!("in hand: {}", app.e.status));
+        let b = app.e.sim.bodies.iter().find(|b| b.id == id).unwrap();
+        assert_eq!(b.solid, 3 + 9, "the whole flower");
+        assert_eq!(app.e.sim.world.material(IVec3::new(60, g + 1, 60)), AIR);
+        assert_eq!(app.e.sim.world.material(IVec3::new(60, g - 1, 60)), below, "the ground stays");
+        app.e.grab();
+        assert!(app.e.held.is_none());
+        // the log
+        app.e.camera = Camera::look_at(Vec3::new(70.5, g as f32 + 8.0, 50.0), Vec3::new(70.5, g as f32 + 1.0, 61.0), 70.0);
+        app.e.input.captured = true;
+        app.e.break_object();
+        app.tick();
+        assert!((66..74).all(|x| app.e.sim.world.material(IVec3::new(x, g, 60)) == AIR), "{}", app.e.status);
+        assert_ne!(app.e.sim.world.material(IVec3::new(70, g - 1, 60)), AIR);
+        let op = *app.e.history.last().unwrap();
+        app.e.undo(op);
+        app.tick();
+        assert!((66..74).all(|x| app.e.sim.world.material(IVec3::new(x, g, 60)) == LOG));
     }
 }

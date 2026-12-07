@@ -14,7 +14,7 @@
 //! * a ray starting inside a solid cell hits it at t = 0 with normal 0.
 
 use crate::fasthash::FastMap;
-use crate::lights::{body_lights, brick_light, BrickLight};
+use crate::lights::{brick_light, dense_brick_light, BrickLight};
 use crate::material::blocks_ray;
 use crate::packed::{Packed, PackedBrick};
 use crate::world::{Brick, MaterialId, World, AIR, BRICK};
@@ -687,6 +687,9 @@ impl GpuGrid {
     /// Encode one body in the format [`Self::body_format`] picks for it.
     fn encode_body(&mut self, b: &crate::body::VoxelBody, up: &mut Upload) -> BodyData {
         let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
+        // the glowing cells, one light per brick, found while packing
+        let emitters = crate::material::emitters();
+        let mut lights = vec![];
         // the brick form first: it decides the format
         let mut bricks: Vec<Result<u32, Box<[u32]>>> = Vec::with_capacity((db.x * db.y * db.z) as usize);
         let (dx, dy) = (b.dims.x as usize, b.dims.y as usize);
@@ -710,7 +713,17 @@ impl GpuGrid {
                         bricks.push(Ok(0));
                         continue;
                     }
-                    bricks.push(match PackedBrick::pack(&d) {
+                    let packed = PackedBrick::pack(&d);
+                    let glows = !emitters.is_empty()
+                        && match &packed {
+                            Packed::Empty => false,
+                            Packed::Uniform(m) => emitters.iter().any(|e| e.0 == *m),
+                            Packed::Mixed(p) => emitters.iter().any(|e| p.may_contain(e.0)),
+                        };
+                    if glows {
+                        lights.extend(dense_brick_light(&d, o, &emitters));
+                    }
+                    bricks.push(match packed {
                         Packed::Empty => Ok(0),
                         Packed::Uniform(m) => Ok(UNIFORM_BIT | m as u32),
                         Packed::Mixed(p) => Err(PackedBrick::with_density(&p.words)),
@@ -735,7 +748,6 @@ impl GpuGrid {
             off
         };
         let mut records = vec![];
-        let lights = body_lights(b, &crate::material::emitters());
         if flat {
             let words: Vec<u32> = b.cells.chunks(2).map(|p| p[0] as u32 | (p.get(1).copied().unwrap_or(AIR) as u32) << 16).collect();
             let off = place(self, &words, &mut records);

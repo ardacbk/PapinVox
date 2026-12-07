@@ -22,6 +22,7 @@ pub mod flora;
 pub mod gen;
 pub mod lights;
 pub mod material;
+pub mod object;
 pub mod packed;
 pub mod physics;
 pub mod player;

@@ -65,6 +65,15 @@ until then, anything may change between commits.
   `FrameSettings::rain`).
 - Demo keys: T / Y time of day, U the day running, I clouds, X rain, Z glow
   lights. `glow_hunt` starts at dusk and night falls while it is played.
+- Whole objects: E lifts a flower, a mushroom, a stump or a bush out of the
+  world into the hand, Q breaks one whole and nothing around it (undoable).
+  `voxel_core::object` finds an object (the touching cells of one family:
+  wood, foliage, flower, mushroom, reeds, or one registered material);
+  `Command::Object`, `Engine::grab`, `break_object`, `object_at`.
+- Water sounds: a splash with the plop of the cavity, spray, bubbles and
+  drops falling back; swimming strokes; and beds that play while still
+  water, flowing water or rain are nearby (`audio::Ambience`,
+  `Engine::ambience`, `Water::flowing`).
 
 ### Changed
 
@@ -73,6 +82,14 @@ until then, anything may change between commits.
   renderer set-up are gone); the scripted play run uses `Offscreen`.
 - Messages, errors and material names are in English.
 - Leaf masses have lobes and bays instead of being round (generator v6).
+- Digging into a large loose piece no longer stalls the game: only the
+  cells around the cut are searched to find what broke off (80 → 13–28 ms
+  for a fallen tree), and its lights are found while it is encoded.
+- Many loose pieces: they fall asleep sooner once nearly still, parts of
+  at most a 10 cm cube crumble instead of becoming bodies, and the frame
+  loop drops ticks past 25 ms in a frame rather than freezing.
+- A click that throws the piece in hand no longer digs into it while the
+  button is held.
 - The demo's F5 / F9 use the engine's saves; the replay text file is no
   longer written next to the checkpoint.
 - Files: the shaders are in `voxel-render/src/shaders/`, the default

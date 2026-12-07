@@ -20,7 +20,7 @@ use voxel_render::{Camera, FrameSettings};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use crate::audio::{Sound, SoundEvent};
+use crate::audio::{Ambience, Sound, SoundEvent};
 use crate::Game;
 
 /// While a mouse button is held, one edit every this many ticks.
@@ -39,6 +39,8 @@ const IMPACT_DV: f32 = 1.2;
 const IMPACT_GAP_TICKS: u64 = 8;
 /// Metres walked between two footsteps (running and crouching scale it).
 const STRIDE_M: f32 = 0.7;
+/// Distance swum between two strokes heard, metres.
+const SWIM_STROKE_M: f32 = 1.1;
 
 /// Keys and buttons held now, and what the mouse did this frame.
 #[derive(Clone, Debug, Default)]
@@ -269,6 +271,9 @@ pub struct Engine {
     pub volume: f32,
     /// The piece being carried: its body id and how far ahead, in cells.
     pub held: Option<(u64, f32)>,
+    /// An object being lifted out of the world: (op id, distance to hold it
+    /// at), until its tick runs and it is in hand.
+    lifting: Option<(u64, f32)>,
     /// Op ids of the edits made through [`Engine::edit`], newest last
     /// (Ctrl+Z undoes from the end).
     pub history: Vec<u64>,
@@ -281,6 +286,8 @@ pub struct Engine {
     size: IVec3,
     next_op: u64,
     last_edit_tick: u64,
+    /// The left button threw a piece: it does not dig until it is let go.
+    throw_click: bool,
     time: f32,
     /// Where the walking player stepped lately (feet, seconds).
     trail: Vec<(Vec3, f32)>,
@@ -288,6 +295,10 @@ pub struct Engine {
     message: (String, f32),
     /// Distance walked since the last footstep, cells.
     stride: f32,
+    /// The ambient beds (water, rain) as last measured, and the seconds
+    /// until the next measurement.
+    pub ambience: Ambience,
+    ambience_due: f32,
     /// Each body's velocity at the last tick and the tick of its last hit
     /// sound.
     body_motion: std::collections::HashMap<u64, (Vec3, u64)>,
@@ -334,6 +345,7 @@ impl Engine {
             sounds: Vec::new(),
             volume: 0.8,
             held: None,
+            lifting: None,
             history: Vec::new(),
             view: ViewRequests::default(),
             gpu_info: GpuInfo::default(),
@@ -342,10 +354,13 @@ impl Engine {
             size,
             next_op: 1,
             last_edit_tick: 0,
+            throw_click: false,
             time: 0.0,
             trail: Vec::new(),
             message: (String::new(), 0.0),
             stride: 0.0,
+            ambience: Ambience::default(),
+            ambience_due: 0.0,
             body_motion: Default::default(),
         };
         // above the middle of the world, looking along +X
@@ -575,7 +590,7 @@ impl Engine {
             .log
             .iter()
             .filter_map(|c| match c.cmd {
-                Command::Edit { op_id, .. } | Command::Undo { op_id, .. } => Some(op_id),
+                Command::Edit { op_id, .. } | Command::Undo { op_id, .. } | Command::Object { op_id, .. } => Some(op_id),
                 Command::Push { .. } | Command::Hold { .. } | Command::Throw { .. } => None,
             })
             .max()
@@ -583,6 +598,7 @@ impl Engine {
             + 1;
         self.history.clear();
         self.held = None;
+        self.lifting = None;
         self.effects = Effects::new();
         self.view.clear_effects = true;
         sim.world.clear_dirty();
@@ -616,7 +632,8 @@ impl Engine {
     /// [`Game::tick`], movement and carrying, the simulation step, then the
     /// GPU mirror.
     pub fn step<G: Game>(&mut self, game: &mut G) {
-        if self.controls.editing && self.input.captured && self.held.is_none() && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS {
+        if self.controls.editing && self.input.captured && self.held.is_none() && !self.throw_click && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS
+        {
             if self.input.button(MouseButton::Left) {
                 self.use_tool(true);
             } else if self.input.button(MouseButton::Right) {
@@ -629,6 +646,11 @@ impl Engine {
         }
         self.carry();
         self.sim.step();
+        if let Some((op, dist)) = self.lifting.take() {
+            if let Some(&(_, id)) = self.sim.lifted.iter().find(|l| l.0 == op) {
+                self.held = Some((id, dist));
+            }
+        }
         self.impact_sounds();
         self.sync_grid();
     }
@@ -703,6 +725,11 @@ impl Engine {
         for (at, strength) in self.effects.splashes.clone() {
             self.builtin_sound(Sound::Splash { strength }, Some(at), 0.4 + 0.6 * strength);
         }
+        self.ambience_due -= dt;
+        if self.ambience_due <= 0.0 {
+            self.ambience_due = 0.25;
+            self.ambience = if self.paused() || !self.controls.sounds { Ambience::default() } else { self.listen() };
+        }
         // particles stand still while paused
         self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) };
         if self.settings.rain > 0.0 {
@@ -739,6 +766,58 @@ impl Engine {
     /// The simulation stands still: the cursor is free and the pause screen
     /// is on ([`Controls::pause_menu`]). The window loop does not step while
     /// paused; [`Engine::step`] itself always steps.
+    /// Measure the ambient beds around the camera: still water surfaces
+    /// and flowing water within earshot, and the rain.
+    fn listen(&self) -> Ambience {
+        let cpm = Self::cells_per_metre();
+        let w = 2 * voxel_core::res();
+        let eye = self.camera.pos;
+        let wc = voxel_core::water::wcell(eye.floor().as_ivec3());
+        let water = &self.sim.water;
+        // still water: surfaces in columns 2 m apart around the camera, the
+        // near ones counting most
+        let (step, reach) = ((2.0 * cpm) as i32 / w, (14.0 * cpm) as i32 / w);
+        let span = (6.0 * cpm) as i32 / w;
+        let (mut calm, mut calm_at, mut calm_w) = (0.0f32, Vec3::ZERO, 0.0f32);
+        for dz in (-reach..=reach).step_by(step.max(1) as usize) {
+            for dx in (-reach..=reach).step_by(step.max(1) as usize) {
+                for dy in (-span..=span).rev() {
+                    let c = wc + IVec3::new(dx, dy, dz);
+                    if water.vol(c) > 0 {
+                        if water.vol(c + IVec3::Y) == 0 {
+                            let at = (c.as_vec3() + 0.5) * w as f32;
+                            let d = at.distance(eye) / cpm;
+                            let k = 1.0 / (1.0 + d * d / 9.0);
+                            calm += k;
+                            calm_at += at * k;
+                            calm_w += k;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // flowing water: every moving cell within 25 m, by its speed
+        let (mut flow, mut flow_at) = (0.0f32, Vec3::ZERO);
+        let far = 25.0 * cpm;
+        for (c, v) in water.flowing() {
+            let at = (c.as_vec3() + 0.5) * w as f32;
+            let d2 = at.distance_squared(eye);
+            if d2 < far * far {
+                let k = (v.length() / 0.5).min(1.0) / (1.0 + d2 / (cpm * cpm * 4.0));
+                flow += k;
+                flow_at += at * k;
+            }
+        }
+        Ambience {
+            calm: (calm / 12.0).min(1.0),
+            calm_at: (calm_w > 0.0).then(|| calm_at / calm_w),
+            flow: (flow / 4.0).min(1.0),
+            flow_at: (flow > 0.0).then(|| flow_at / flow),
+            rain: self.settings.rain.clamp(0.0, 1.0),
+        }
+    }
+
     pub fn paused(&self) -> bool {
         self.controls.pause_menu && !self.input.captured
     }
@@ -776,10 +855,11 @@ impl Engine {
             add("Left / right click", "dig / build");
             add("1-9, wheel", "material");
             add("[ ]", "brush size");
+            add("Q", "break a whole object (a flower, a log)");
             add("Ctrl+Z", "undo");
         }
         if c.carrying {
-            add("E", "pick up / drop (click throws)");
+            add("E", "pick up a loose piece or a whole object / drop (click throws)");
         }
         if c.quick_save.is_some() {
             add("F5 / F9", "quick save / load");
@@ -788,7 +868,7 @@ impl Engine {
             add("Pad: sticks", "walk / look (stick click: run)");
             add("Pad: A B Y X", "jump, crouch, fly, pick up");
             add("Pad: RT / LT", "dig / build");
-            add("Pad: LB RB, D-pad", "material, brush size");
+            add("Pad: LB RB, D-pad", "material, brush size (left: break whole)");
             add("Pad: Start", "pause / play");
         }
         add("Esc", "pause");
@@ -887,6 +967,9 @@ impl Engine {
         if self.controls.carrying && key == KeyCode::KeyE {
             self.grab();
         }
+        if self.controls.editing && key == KeyCode::KeyQ {
+            self.break_object();
+        }
         if !self.controls.editing {
             return;
         }
@@ -924,11 +1007,16 @@ impl Engine {
             self.input.buttons.insert(button);
         } else {
             self.input.buttons.remove(&button);
+            if button == MouseButton::Left {
+                self.throw_click = false;
+            }
         }
         if pressed && self.input.captured {
             if self.held.is_some() && self.controls.carrying {
                 if button == MouseButton::Left {
                     self.throw();
+                    // the same press must not go on to dig the piece in flight
+                    self.throw_click = true;
                 }
             } else if self.controls.editing {
                 match button {
@@ -982,22 +1070,27 @@ impl Engine {
         self.edit(shape, material);
     }
 
-    /// Pick up the loose piece under the crosshair (within 3.5 m), or drop
-    /// the one in hand. Pieces too heavy to lift are dragged.
+    /// Pick up the loose piece under the crosshair (within 3.5 m), or lift
+    /// the whole object there out of the world (a flower, a log, a mushroom;
+    /// see [`voxel_core::object`]), or drop the one in hand. Pieces too
+    /// heavy to lift are dragged; objects too heavy to lift stay put.
     pub fn grab(&mut self) {
         if self.held.take().is_some() {
             self.status = "dropped".into();
             return;
         }
-        let cpm = Self::cells_per_metre();
-        let Some((id, t, _)) = self.pick_body(3.5) else {
-            self.status = "no loose piece within reach".into();
-            return;
-        };
-        let world_t = self.grid.raycast(self.camera.pos, self.camera.forward(), 4096).hit().map_or(f32::MAX, |h| h.t);
-        if world_t < t {
-            return;
+        let reach = 3.5;
+        let body = self.pick_body(reach);
+        let cell = self.pick(reach);
+        match (body, cell) {
+            (Some((id, t, _)), cell) if cell.is_none_or(|h| t <= h.t) => self.grab_body(id),
+            (_, Some(h)) => self.lift_object(h),
+            _ => self.status = "nothing to pick up within reach".into(),
         }
+    }
+
+    fn grab_body(&mut self, id: u64) {
+        let cpm = Self::cells_per_metre();
         let Some(b) = self.sim.bodies.iter().find(|b| b.id == id) else { return };
         let kg = b.mass.mass_kg;
         if kg > voxel_core::physics::HOLD_MAX_KG * 8.0 {
@@ -1015,6 +1108,64 @@ impl Engine {
         } else {
             format!("holding: {kg:.1} kg (left click throws, E drops, wheel nearer/further)")
         };
+    }
+
+    /// The whole object holding the world cell `at` (see
+    /// [`voxel_core::object`]), or why there is none.
+    pub fn object_at(&self, at: IVec3) -> Result<Vec<(IVec3, MaterialId)>, String> {
+        let m = self.sim.world.material(at);
+        let name = voxel_core::object::family_name(m);
+        if voxel_core::object::family(m).is_none() {
+            return Err(format!("the {name} is not an object"));
+        }
+        voxel_core::object::object_at(&self.sim.world, at, voxel_core::object::MAX_CELLS).ok_or(format!("this {name} is too big to take whole"))
+    }
+
+    /// Lift the whole object at `h` out of the world and take it in hand.
+    fn lift_object(&mut self, h: Hit) {
+        let cells = match self.object_at(h.cell) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let name = voxel_core::object::family_name(h.material);
+        let kg = voxel_core::object::mass_kg(&cells);
+        if kg > voxel_core::physics::HOLD_MAX_KG * 8.0 {
+            self.status = format!("this {name} is too heavy to lift ({kg:.0} kg)");
+            return;
+        }
+        let cpm = Self::cells_per_metre();
+        let (lo, hi) = cells.iter().fold((IVec3::MAX, IVec3::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
+        let half = ((hi - lo + IVec3::ONE).as_vec3() * 0.5).max_element();
+        let dist = (half + 0.7 * cpm).clamp(1.1 * cpm, 4.0 * cpm);
+        let op_id = self.next_op();
+        self.sim.submit(Command::Object { op_id, at: h.cell, lift: true });
+        self.lifting = Some((op_id, dist));
+        self.builtin_sound(Sound::Pick, Some((lo + hi).as_vec3() * 0.5), 0.6);
+        self.status = if kg > voxel_core::physics::HOLD_MAX_KG {
+            format!("dragging the {name}: {kg:.0} kg (too heavy to lift)")
+        } else {
+            format!("holding the {name}: {kg:.1} kg (left click throws, E drops)")
+        };
+    }
+
+    /// Break the whole object under the crosshair (a flower, a log, a
+    /// bush) and nothing around it. Undoable like an edit.
+    pub fn break_object(&mut self) {
+        let Some(h) = self.pick_unblocked() else { return };
+        match self.object_at(h.cell) {
+            Ok(cells) => {
+                let op_id = self.next_op();
+                self.sim.submit(Command::Object { op_id, at: h.cell, lift: false });
+                self.history.push(op_id);
+                let (lo, hi) = cells.iter().fold((IVec3::MAX, IVec3::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
+                self.builtin_sound(Sound::Dig, Some((lo + hi).as_vec3() * 0.5), 0.8);
+                self.status = format!("broke the {} ({} cells)", voxel_core::object::family_name(h.material), cells.len());
+            }
+            Err(e) => self.status = e,
+        }
     }
 
     /// Throw the carried piece where the camera looks.
@@ -1158,7 +1309,12 @@ impl Engine {
                     heard.push((Sound::Step { hardness: hardness(under) }, quiet));
                 }
             } else if pl.swimming {
-                self.stride = 0.0;
+                // a stroke every so often while swimming along
+                self.stride += Vec3::new(feet.x - before.x, 0.0, feet.z - before.z).length();
+                if self.stride > SWIM_STROKE_M * cpm {
+                    self.stride = 0.0;
+                    heard.push((Sound::Swim, 0.5));
+                }
             }
             for (sound, volume) in heard {
                 self.builtin_sound(sound, Some(feet), volume);

@@ -56,6 +56,9 @@ tick it applies in. One tick runs, in order:
    changed cells finds parts that no longer reach the ground. The search gets
    a fixed amount of work per tick, so a large cut never stalls a frame. Parts
    that come loose become bodies; very small ones crumble into particles.
+   `Command::Object` takes a whole object out at once (`object.rs`: the
+   touching cells of one family, such as a flower or a log), as a body or
+   removed.
 3. **Water** (`water.rs`). Water lives on its own 20 cm grid and keeps its
    volume exactly: it flows, fills basins and pushes bodies.
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
@@ -165,7 +168,10 @@ free the loop runs no ticks and the engine draws the pause screen. Sounds are
 events (`Engine::play`, and the built-in ones from edits, the player's
 movement and the water splashes `Effects` reports); after each frame the
 window layer places them around the camera and sends them to the audio thread
-(`audio.rs`, on `cpal`), which synthesises and mixes them. Gamepads (`gamepad.rs`, on
+(`audio.rs`, on `cpal`), which synthesises and mixes them. Besides these
+one-off sounds the audio thread plays beds for still water, flowing water
+and rain; four times a second the engine measures how much of each is
+around the camera (`Engine::ambience`) and the beds fade to those levels. Gamepads (`gamepad.rs`, on
 `gilrs`) are read once a frame and turned by `pad.rs` into the key and mouse
 events they stand for, plus the analog sticks in `Input`. Sound and gamepads
 are the `audio` and `gamepad` features, both on by default.

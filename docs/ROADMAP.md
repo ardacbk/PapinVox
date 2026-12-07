@@ -33,8 +33,9 @@ importance.
 - **Richer UI.** `Engine::ui` draws text, rectangles and panels with a
   built-in 8×8 pixel font (Latin-1 and Turkish). Buttons, mouse input on
   panels, other fonts and scripts are missing (or an egui integration).
-- **More sound.** Sounds are synthesised from a fixed set of recipes. Sound
-  files, music, water that keeps flowing and rain are missing.
+- **More sound.** Sounds are synthesised from a fixed set of recipes, with
+  beds for water and rain. Sound files, music, wind, sound muffled under
+  water and echoes are missing.
 - **Rebinding keys and gamepad buttons**, and pad vibration.
 - **Networking.** The simulation is deterministic and every change is a
   command, which is the basis for lockstep multiplayer; nothing is built yet.

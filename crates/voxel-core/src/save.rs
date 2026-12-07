@@ -841,7 +841,8 @@ mod tests {
     use crate::world::EditShape;
 
     fn params() -> GenParams {
-        GenParams { chunks: IVec3::new(6, 7, 8), ..Default::default() }
+        // no trees: one stood against the slab that falls in `commands`
+        GenParams { chunks: IVec3::new(6, 7, 8), trees: false, ..Default::default() }
     }
 
     /// A stream section: dig a pit next to the water so it flows in, and
@@ -1014,6 +1015,7 @@ mod tests {
         for save_tick in [46, 75] {
             let mut a = sim_at(&p, save_tick);
             assert!(!a.bodies.is_empty() && !a.bodies[0].sleeping, "a body should be moving at tick {save_tick}");
+            assert!(a.bodies[0].solid > 200, "the slab, {} cells", a.bodies[0].solid);
             let (mut b, _) = read_checkpoint(&write_checkpoint(&a, &p)).unwrap();
             assert_eq!(a.digest(), b.digest(), "identical at the load tick");
             let cell = crate::body::cell_m();
