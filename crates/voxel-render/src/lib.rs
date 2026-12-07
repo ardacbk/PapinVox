@@ -100,8 +100,10 @@ mod tests {
     fn shaders_validate() {
         let looks = super::looks::compile(super::looks::DEFAULT_LOOKS, &super::material_keys(), 4).unwrap();
         let trace = super::trace_source(&looks);
+        let effects = format!("{trace}\n{}", super::effects::EFFECTS_WGSL);
         for (name, src) in [
             ("trace", trace.as_str()),
+            ("effects", effects.as_str()),
             ("blit", super::BLIT_WGSL),
             ("particles", super::PARTICLES_WGSL),
             ("ripple", super::RIPPLE_WGSL),

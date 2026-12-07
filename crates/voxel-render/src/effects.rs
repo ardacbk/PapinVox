@@ -21,8 +21,12 @@ pub const MAX_EMITTERS: usize = 4096;
 pub const GRASS_CAP: u32 = 3 << 16;
 const CUBE_VERTS: u32 = 36;
 const BLADE_VERTS: u32 = 54;
+// Two DrawIndirect commands followed by the shared blade allocation count.
+// Starting the far draw at vertex 54 selects the single-box blade geometry.
+const GRASS_DRAW_ARGS: [u32; 9] = [BLADE_VERTS, 0, 0, 0, 18, 0, BLADE_VERTS, 0, 0];
 /// Grass radius around the camera, metres.
-const GRASS_RADIUS_M: f32 = 12.0;
+const GRASS_RADIUS_M: f32 = 18.0;
+const GRASS_RESCAN_M: f32 = 1.5;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Default)]
@@ -47,7 +51,7 @@ struct FxParams {
     c: [u32; 4],
     g: [i32; 4],
     h: [f32; 4],
-    /// x = pusher count
+    /// x = pusher count, y = grass scan margin in cells
     k: [u32; 4],
     /// what bends the grass aside: xyz (grid-local cells), w = radius (cells)
     pushers: [[f32; 4]; MAX_PUSHERS],
@@ -85,6 +89,7 @@ pub struct Effects {
     pending_n: u32,
     /// Grid-local centre of the last grass scan.
     grass_at: Option<Vec3>,
+    grass_sun: Option<Vec3>,
     grass_dirty: bool,
     frames_since_scan: u32,
     /// set by [`Effects::set_pushers`], grid-local
@@ -207,7 +212,7 @@ impl Effects {
         use wgpu::BufferUsages as U;
         let particles = buffer(device, "particles", PARTICLE_CAP as u64 * 32, U::STORAGE | U::COPY_DST);
         let emitters = buffer(device, "emitters", (MAX_EMITTERS * std::mem::size_of::<GpuEmitter>()) as u64, U::STORAGE | U::COPY_DST);
-        let args = buffer(device, "effects draw args", 32, U::STORAGE | U::INDIRECT | U::COPY_DST);
+        let args = buffer(device, "effects draw args", 16 + std::mem::size_of_val(&GRASS_DRAW_ARGS) as u64, U::STORAGE | U::INDIRECT | U::COPY_DST);
         let alive = buffer(device, "live particles", PARTICLE_CAP as u64 * 4, U::STORAGE);
         let params = buffer(device, "effects params", std::mem::size_of::<FxParams>() as u64, U::UNIFORM | U::COPY_DST);
         let grass = buffer(device, "grass", GRASS_CAP as u64 * 16, U::STORAGE);
@@ -231,6 +236,7 @@ impl Effects {
             pending: Vec::new(),
             pending_n: 0,
             grass_at: None,
+            grass_sun: None,
             grass_dirty: true,
             frames_since_scan: 0,
             pushers: Vec::new(),
@@ -316,6 +322,14 @@ impl Effects {
         self.grass_dirty = true;
     }
 
+    pub(crate) fn set_grass_sun(&mut self, direction: Vec3) {
+        // Recheck cached blade shadows after about two degrees of sun travel.
+        if self.grass_sun.is_none_or(|old| old.dot(direction) < 0.9994) {
+            self.grass_sun = Some(direction);
+            self.grass_dirty = true;
+        }
+    }
+
     /// What bends the grass aside this frame: centre (grid-local cells) and
     /// radius (cells), nearest first; past [`MAX_PUSHERS`] they are dropped.
     pub fn set_pushers(&mut self, pushers: &[[f32; 4]]) {
@@ -326,7 +340,7 @@ impl Effects {
     /// Forget all particles and grass (new world).
     pub fn clear(&mut self, queue: &wgpu::Queue) {
         queue.write_buffer(&self.particles, 0, &vec![0u8; PARTICLE_CAP as usize * 32]);
-        queue.write_buffer(&self.args, 16, bytemuck::cast_slice(&[BLADE_VERTS, 0, 0, 0]));
+        queue.write_buffer(&self.args, 16, bytemuck::cast_slice(&GRASS_DRAW_ARGS));
         self.pending.clear();
         self.pending_n = 0;
         self.grass_at = None;
@@ -357,18 +371,20 @@ impl Effects {
         self.frames_since_scan += 1;
         let moved = self.grass_at.is_none_or(|at| {
             let d = cam - at;
-            Vec3::new(d.x, 0.0, d.z).length() > 1.5 * cpm || d.y.abs() > 3.0 * cpm
+            Vec3::new(d.x, 0.0, d.z).length() > GRASS_RESCAN_M * cpm || d.y.abs() > 3.0 * cpm
         });
         let scan = grass && (moved || (self.grass_dirty && self.frames_since_scan >= 6) || self.frames_since_scan >= 240);
-        let n = ((2.0 * radius) as i32 / spacing + 2) as u32;
-        let low = |v: f32| ((v - radius) as i32).div_euclid(spacing) * spacing;
+        let margin = GRASS_RESCAN_M * cpm;
+        let scan_radius = radius + margin;
+        let n = ((2.0 * scan_radius) as i32 / spacing + 2) as u32;
+        let low = |v: f32| ((v - scan_radius).floor() as i32).div_euclid(spacing) * spacing;
         let p = FxParams {
             a: [dt, time, 9.81 * cpm, cpm],
             b: [self.head, self.pending_n, self.pending.len() as u32, PARTICLE_CAP],
             c: [frame.wrapping_mul(2654435761), GRASS_CAP, n, spacing as u32],
             g: [low(cam.x), (cam.y + 8.0 * cpm) as i32, low(cam.z), (cam.y - 30.0 * cpm) as i32],
             h: [cam.x, cam.y, cam.z, if grass { radius } else { 0.0 }],
-            k: [self.pushers.len().min(MAX_PUSHERS) as u32, 0, 0, 0],
+            k: [self.pushers.len().min(MAX_PUSHERS) as u32, margin.ceil() as u32, 0, 0],
             pushers: {
                 let mut a = [[0.0; 4]; MAX_PUSHERS];
                 for (d, s) in a.iter_mut().zip(&self.pushers) {
@@ -392,7 +408,7 @@ impl Effects {
         }
         queue.write_buffer(&self.args, 0, bytemuck::cast_slice(&[CUBE_VERTS, 0, 0, 0]));
         if scan {
-            queue.write_buffer(&self.args, 16, bytemuck::cast_slice(&[BLADE_VERTS, 0, 0, 0]));
+            queue.write_buffer(&self.args, 16, bytemuck::cast_slice(&GRASS_DRAW_ARGS));
         }
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("effects"), timestamp_writes: timestamp });
@@ -433,6 +449,7 @@ impl Effects {
         if grass {
             rp.set_pipeline(&self.blade_pipe);
             rp.draw_indirect(&self.args, 16);
+            rp.draw_indirect(&self.args, 32);
         }
     }
 }

@@ -779,6 +779,7 @@ impl Renderer {
                 end_of_pass_write_index: None,
             });
             self.fx_clock = s.time;
+            self.effects.set_grass_sun(key_dir);
             self.effects.simulate(queue, &mut enc, o, s.dt, s.time, frame, s.grass, ts);
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("particles"),

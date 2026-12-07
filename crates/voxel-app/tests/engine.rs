@@ -82,6 +82,106 @@ fn the_builtin_controls_dig_where_the_crosshair_is() {
 }
 
 #[test]
+fn held_edit_repeats_on_the_loaded_clock() {
+    let mut e = floor();
+    e.camera = Camera::look_at(Vec3::new(40.5, 20.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
+    e.controls.brush = 0;
+    e.input.captured = true;
+    let hit = e.pick(16.0).unwrap().cell;
+    let saved = e.save(&());
+    for _ in 0..60 {
+        e.step(&mut ());
+    }
+    e.mouse(&mut (), MouseButton::Left, true);
+    e.load(&mut (), &saved).unwrap();
+    for _ in 0..8 {
+        e.step(&mut ());
+    }
+    assert_eq!(e.sim.world.material(hit), ids::STONE);
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(hit), AIR);
+}
+
+fn render_test_world(world: World, size: (u32, u32)) -> Option<voxel_app::Offscreen> {
+    let mut engine = Engine::new(world).unwrap();
+    match voxel_app::Offscreen::new(&mut engine, size, &voxel_app::Config { render_scale: 1.0, ..Default::default() }) {
+        Ok(off) => Some(off),
+        Err(e) if e == "no GPU adapter" => {
+            eprintln!("render test skipped: {e}");
+            None
+        }
+        Err(e) => panic!("offscreen renderer: {e}"),
+    }
+}
+
+fn capture_view(off: &mut voxel_app::Offscreen, camera: &Camera, sun_dir: Vec3, grass: bool, shadows: bool) -> Vec<u8> {
+    let view = off.texture().create_view(&Default::default());
+    let s = voxel_render::FrameSettings {
+        grass,
+        shadows,
+        sun_dir: sun_dir.normalize(),
+        clouds: 0.0,
+        taa: false,
+        bloom: false,
+        shafts: false,
+        sway: 0.0,
+        ..Default::default()
+    };
+    let (w, h) = off.gfx.size;
+    off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, camera, w as f32 / h as f32, &s, 0);
+    off.read_rgba()
+}
+
+#[test]
+fn distant_grass_obeys_the_shadow_switch() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::new(3, 2, 6));
+    // An isolated strip 13.5 m from the eye, with a wall blocking sunlight
+    // from the right. Blade tips stand against the sky beyond the strip.
+    world.fill_box(IVec3::new(25, 0, 145), IVec3::new(70, 6, 164), ids::GRASS);
+    world.fill_box(IVec3::new(74, 0, 100), IVec3::new(76, 50, 170), ids::STONE);
+    let Some(mut off) = render_test_world(world, (512, 256)) else { return };
+    let camera = Camera::look_at(Vec3::new(48.0, 6.5, 10.0), Vec3::new(48.0, 6.5, 150.0), 25.0);
+    let mut capture = |grass, shadows| capture_view(&mut off, &camera, Vec3::new(1.0, 0.45, -0.2), grass, shadows);
+    let ground = capture(false, true);
+    let ground_lit = capture(false, false);
+    let blades = capture(true, true);
+    let blades_lit = capture(true, false);
+    let visible = (0..blades.len())
+        .step_by(4)
+        .filter(|&i| {
+            let px = i..i + 3;
+            ground[px.clone()] == ground_lit[px.clone()]
+                && blades[px.clone()] != ground[px.clone()]
+                && blades_lit[px.clone()] != ground_lit[px.clone()]
+                && blades[px.clone()] != blades_lit[px]
+        })
+        .count();
+    assert!(visible >= 8, "{visible} distant blade pixels responded to shadows");
+}
+
+#[test]
+fn a_thin_canopy_still_casts_a_shadow_when_a_cell_is_subpixel() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::new(4, 2, 6));
+    world.fill_box(IVec3::ZERO, IVec3::new(128, 8, 192), ids::STONE);
+    world.fill_box(IVec3::new(64, 32, 128), IVec3::new(78, 33, 182), ids::PLANKS);
+    let Some(mut off) = render_test_world(world, (128, 64)) else { return };
+    let camera = Camera::look_at(Vec3::new(48.0, 28.0, 10.0), Vec3::new(48.0, 8.0, 155.0), 40.0);
+    let sun = Vec3::new(1.0, 1.0, 0.0);
+    let lit = capture_view(&mut off, &camera, sun, false, false);
+    let shaded = capture_view(&mut off, &camera, sun, false, true);
+    let mut hits = 0;
+    for y in 30..35 {
+        for x in 59..69 {
+            let i = (x + 128 * y) * 4;
+            hits += usize::from(lit[i].saturating_sub(shaded[i]) > 15);
+        }
+    }
+    assert!(hits >= 6, "only {hits} receiver pixels under the canopy showed its shadow");
+}
+
+#[test]
 fn game_hooks_run_in_order() {
     #[derive(Default)]
     struct Count {

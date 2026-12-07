@@ -141,9 +141,9 @@ pub fn support_budget() -> usize {
     SUPPORT_BUDGET * crate::res() as usize
 }
 
-/// Support-search work units per tick, shared by all searches (a unit is
-/// one cell of the walk, about 0.3 µs). Searches that need more carry on in
-/// the next ticks; the part stays in the terrain until its search is done.
+/// Support-search work units per tick, shared by all searches. A unit
+/// visits a frame run, a loose cell or a batch of crown blocks. Longer
+/// searches continue on later ticks, with the part still in the terrain.
 /// Not scaled with the resolution: the point is a bounded tick.
 pub const SUPPORT_SLICE: u64 = 12_000;
 
@@ -347,6 +347,7 @@ impl Sim {
                             changes.extend(detach);
                             if *material == crate::world::AIR {
                                 self.carve_bodies(shape);
+                                edit_us += lap(&mut t);
                             }
                         }
                         EditStatus::RejectedUnloaded => self.counters.commands_rejected += 1,
@@ -617,8 +618,7 @@ impl Sim {
             let body = crate::body::VoxelBody::from_world_cells(0, &part);
             // cleared in y, z, x order, read off the body's grid
             let at = body.pos.as_ivec3();
-            ready.clear.extend(body.solid_runs_yzx().map(|(c, n)| (at + c, n, crate::world::AIR)));
-            let keys = crate::physics::body_grid_pcells(&body, crate::res());
+            let keys = crate::physics::body_run_pcells(&body, crate::res(), |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
             ready.bodies.push((body, keys));
         }
         ready
@@ -658,10 +658,9 @@ impl Sim {
     /// make its parts ready again if they were.
     pub fn restore_support_job(&mut self, removal: Vec<IVec3>, placed: Vec<IVec3>, units: u64, ready: bool) {
         let mut job = crate::support::SupportJob::from_seeds(removal, placed, support_budget());
-        job.run(&self.world, 0, units);
-        if ready {
-            job.run_free(&self.world, 0);
-        }
+        // Older checkpoints counted individual leaves. A ready job must
+        // rebuild its entire result regardless of how its work was counted.
+        job.run(&self.world, 0, if ready { u64::MAX } else { units });
         let ready = (ready && job.done()).then(|| Self::prepare(&mut job));
         self.support_jobs.push((job, self.tick, ready));
     }
@@ -679,7 +678,7 @@ impl Sim {
             }
             self.counters.body_cells_dug += removed.len() as u64;
             self.counters.cells_changed += removed.len() as u64;
-            let parts = b.rebuild_after_carve(&removed, motion, &mut self.next_body);
+            let parts = b.into_parts_after_carve(&removed, motion, &mut self.next_body);
             if parts.len() > 1 {
                 self.counters.body_splits += 1;
             }

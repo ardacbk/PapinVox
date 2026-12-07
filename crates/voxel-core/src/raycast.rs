@@ -372,9 +372,14 @@ struct BodyData {
     flat: Option<u32>,
     dims: IVec3,
     entries: Vec<u32>,
-    records: Vec<(u32, u32)>,
     /// Its glowing cells, in its local cells.
     lights: Vec<BrickLight>,
+}
+
+impl BodyData {
+    fn packed_offsets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries.iter().copied().filter(|&e| e != 0 && e & UNIFORM_BIT == 0).map(|e| e - 1)
+    }
 }
 
 impl GpuGrid {
@@ -647,6 +652,15 @@ impl GpuGrid {
         for b in bodies {
             let data = match old.remove(&b.id) {
                 Some(d) if d.revision == b.revision => d,
+                Some(mut d)
+                    if d.flat.is_none()
+                        && self.body_format != BodyFormat::Flat
+                        && b.edit_bounds.is_some_and(|(rev, _, _)| rev == d.revision && b.revision == rev + 1) =>
+                {
+                    let (_, lo, hi) = b.edit_bounds.unwrap();
+                    self.patch_body(b, &mut d, lo / BRICK, hi / BRICK, &mut up);
+                    d
+                }
                 stale => {
                     if let Some(d) = stale {
                         old.insert(b.id, d); // released below, after the new records are in
@@ -657,8 +671,11 @@ impl GpuGrid {
             cache.insert(b.id, data);
         }
         for (_, d) in old {
-            for (off, len) in d.records {
-                self.drop_use(off, len);
+            if let Some(off) = d.flat {
+                self.drop_use(off, (d.dims.element_product() as u32).div_ceil(2));
+            }
+            for off in d.packed_offsets() {
+                self.drop_body_brick(off);
             }
         }
         self.body_index.clear();
@@ -684,6 +701,66 @@ impl GpuGrid {
         self.body_slots.get(i).and_then(|s| self.body_cache.get(&s.id)).map_or(&[], |d| &d.lights)
     }
 
+    fn patch_body(&mut self, b: &crate::body::VoxelBody, data: &mut BodyData, lo: IVec3, hi: IVec3, up: &mut Upload) {
+        let emitters = crate::material::emitters();
+        let brick = |l: &BrickLight| l.centre.as_ivec3() / BRICK;
+        data.lights.retain(|l| brick(l).cmplt(lo).any() || brick(l).cmpgt(hi).any());
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let i = (x + data.dims.x * (y + data.dims.y * z)) as usize;
+                    let entry = match Self::encode_body_brick(b, IVec3::new(x, y, z) * BRICK, &emitters, &mut data.lights) {
+                        Ok(entry) => entry,
+                        Err(words) => self.place_body_record(&words, up) + 1,
+                    };
+                    let old = std::mem::replace(&mut data.entries[i], entry);
+                    if old != 0 && old & UNIFORM_BIT == 0 {
+                        self.drop_body_brick(old - 1);
+                    }
+                }
+            }
+        }
+        data.lights.sort_by_key(|l| {
+            let p = brick(l);
+            (p.z, p.y, p.x)
+        });
+        data.revision = b.revision;
+    }
+
+    fn encode_body_brick(b: &crate::body::VoxelBody, o: IVec3, emitters: &[(MaterialId, [f32; 3])], lights: &mut Vec<BrickLight>) -> Result<u32, Box<[u32]>> {
+        let (dx, dy) = (b.dims.x as usize, b.dims.y as usize);
+        // whole rows of the body's dense cells (x fastest, as in a brick)
+        let mut d = [AIR; crate::world::CELLS_PER_BRICK];
+        let w = (b.dims.x - o.x).min(BRICK) as usize;
+        let mut any = false;
+        for z in 0..(b.dims.z - o.z).min(BRICK) as usize {
+            for y in 0..(b.dims.y - o.y).min(BRICK) as usize {
+                let src = o.x as usize + (o.y as usize + y) * dx + (o.z as usize + z) * dx * dy;
+                let row = &b.cells[src..src + w];
+                d[z * 64 + y * 8..][..w].copy_from_slice(row);
+                any |= row.iter().any(|&m| m != AIR);
+            }
+        }
+        if !any {
+            return Ok(0);
+        }
+        let packed = PackedBrick::pack(&d);
+        let glows = !emitters.is_empty()
+            && match &packed {
+                Packed::Empty => false,
+                Packed::Uniform(m) => emitters.iter().any(|e| e.0 == *m),
+                Packed::Mixed(p) => emitters.iter().any(|e| p.may_contain(e.0)),
+            };
+        if glows {
+            lights.extend(dense_brick_light(&d, o, emitters));
+        }
+        match packed {
+            Packed::Empty => Ok(0),
+            Packed::Uniform(m) => Ok(UNIFORM_BIT | m as u32),
+            Packed::Mixed(p) => Err(PackedBrick::with_density(&p.words)),
+        }
+    }
+
     /// Encode one body in the format [`Self::body_format`] picks for it.
     fn encode_body(&mut self, b: &crate::body::VoxelBody, up: &mut Upload) -> BodyData {
         let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
@@ -692,42 +769,12 @@ impl GpuGrid {
         let mut lights = vec![];
         // the brick form first: it decides the format
         let mut bricks: Vec<Result<u32, Box<[u32]>>> = Vec::with_capacity((db.x * db.y * db.z) as usize);
-        let (dx, dy) = (b.dims.x as usize, b.dims.y as usize);
+
         for bz in 0..db.z {
             for by in 0..db.y {
                 for bx in 0..db.x {
                     let o = IVec3::new(bx, by, bz) * BRICK;
-                    // whole rows of the body's dense cells (x fastest, as in a brick)
-                    let mut d = [AIR; crate::world::CELLS_PER_BRICK];
-                    let w = (b.dims.x - o.x).min(BRICK) as usize;
-                    let mut any = false;
-                    for z in 0..(b.dims.z - o.z).min(BRICK) as usize {
-                        for y in 0..(b.dims.y - o.y).min(BRICK) as usize {
-                            let src = o.x as usize + (o.y as usize + y) * dx + (o.z as usize + z) * dx * dy;
-                            let row = &b.cells[src..src + w];
-                            d[z * 64 + y * 8..][..w].copy_from_slice(row);
-                            any |= row.iter().any(|&m| m != AIR);
-                        }
-                    }
-                    if !any {
-                        bricks.push(Ok(0));
-                        continue;
-                    }
-                    let packed = PackedBrick::pack(&d);
-                    let glows = !emitters.is_empty()
-                        && match &packed {
-                            Packed::Empty => false,
-                            Packed::Uniform(m) => emitters.iter().any(|e| e.0 == *m),
-                            Packed::Mixed(p) => emitters.iter().any(|e| p.may_contain(e.0)),
-                        };
-                    if glows {
-                        lights.extend(dense_brick_light(&d, o, &emitters));
-                    }
-                    bricks.push(match packed {
-                        Packed::Empty => Ok(0),
-                        Packed::Uniform(m) => Ok(UNIFORM_BIT | m as u32),
-                        Packed::Mixed(p) => Err(PackedBrick::with_density(&p.words)),
-                    });
+                    bricks.push(Self::encode_body_brick(b, o, &emitters, &mut lights));
                 }
             }
         }
@@ -738,29 +785,32 @@ impl GpuGrid {
             BodyFormat::Bricks => false,
             BodyFormat::Flat => true,
         };
-        let mut place = |g: &mut Self, words: &[u32], records: &mut Vec<(u32, u32)>| {
-            let (off, grew, new) = g.acquire(words);
-            up.pool_grew |= grew;
-            if new {
-                up.pool_ranges.push((off, words.len() as u32));
-            }
-            records.push((off, words.len() as u32));
-            off
-        };
-        let mut records = vec![];
         if flat {
             let words: Vec<u32> = b.cells.chunks(2).map(|p| p[0] as u32 | (p.get(1).copied().unwrap_or(AIR) as u32) << 16).collect();
-            let off = place(self, &words, &mut records);
-            return BodyData { revision: b.revision, flat: Some(off), dims: b.dims, entries: vec![], records, lights };
+            let off = self.place_body_record(&words, up);
+            return BodyData { revision: b.revision, flat: Some(off), dims: b.dims, entries: vec![], lights };
         }
         let entries = bricks
             .into_iter()
             .map(|e| match e {
                 Ok(e) => e,
-                Err(words) => place(self, &words, &mut records) + 1,
+                Err(words) => self.place_body_record(&words, up) + 1,
             })
             .collect();
-        BodyData { revision: b.revision, flat: None, dims: db, entries, records, lights }
+        BodyData { revision: b.revision, flat: None, dims: db, entries, lights }
+    }
+
+    fn place_body_record(&mut self, words: &[u32], up: &mut Upload) -> u32 {
+        let (off, grew, new) = self.acquire(words);
+        up.pool_grew |= grew;
+        if new {
+            up.pool_ranges.push((off, words.len() as u32));
+        }
+        off
+    }
+
+    fn drop_body_brick(&mut self, off: u32) {
+        self.drop_use(off, crate::packed::record_len(&self.pool[off as usize..]) as u32);
     }
 
     /// One user less for the record at `off`; free it when it has none.
@@ -1028,6 +1078,41 @@ mod tests {
         w.apply_edit(4, EditShape::Cell(IVec3::new(-1, -1, -1)), BRICK_MAT);
         w.apply_edit(5, EditShape::Box { min: IVec3::new(-20, -10, 8), max: IVec3::new(-12, -2, 16) }, SAND); // uniform brick-aligned
         (w, IVec3::splat(-32), IVec3::splat(32))
+    }
+
+    #[test]
+    fn large_carves_patch_packed_bricks_and_lights() {
+        use crate::body::VoxelBody;
+        use crate::material::ids::GLOW;
+        let side = 36;
+        let cells: Vec<_> = (0..side)
+            .flat_map(|z| (0..side).flat_map(move |y| (0..side).map(move |x| (IVec3::new(x, y, z), if (x + 2 * y + z) % 9 == 2 { GLOW } else { PLANKS }))))
+            .collect();
+        let mut b = VoxelBody::from_local(3, IVec3::splat(side), &cells, Vec3::ZERO, glam::Quat::IDENTITY);
+        let mut grid = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
+        grid.set_bodies(std::slice::from_ref(&b)).unwrap();
+        for (i, center) in [IVec3::new(16, 7, 8), IVec3::splat(20), IVec3::new(24, 29, 0)].into_iter().enumerate() {
+            let motion = b.motion();
+            let removed = b.carve(&EditShape::Sphere { center, radius: 4.0 });
+            b = b.into_parts_after_carve(&removed, motion, &mut 4).remove(0);
+            if i == 1 {
+                continue;
+            } // renderer missed one revision
+            grid.set_bodies(std::slice::from_ref(&b)).unwrap();
+            let mut fresh = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
+            fresh.set_bodies(std::slice::from_ref(&b));
+            assert_eq!(grid.body_lights(0), fresh.body_lights(0));
+            for z in 0..side {
+                for y in 0..side {
+                    for x in 0..side {
+                        let p = IVec3::new(x, y, z);
+                        assert_eq!(body_cell(&grid, &grid.body_slots[0], p), b.get(p));
+                    }
+                }
+            }
+        }
+        grid.set_bodies(&[]);
+        assert!(grid.refs.is_empty());
     }
 
     /// P03-T02: hand-picked boundary cases.
@@ -1319,7 +1404,7 @@ mod tests {
             *users.entry(o).or_default() += 1;
         }
         for d in g.body_cache.values() {
-            for &(o, _) in &d.records {
+            for o in d.flat.into_iter().chain(d.packed_offsets()) {
                 *users.entry(o).or_default() += 1;
             }
         }

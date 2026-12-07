@@ -39,7 +39,7 @@ struct FxParams {
     c: vec4<u32>,
     g: vec4<i32>,
     h: vec4<f32>,    // xyz = grass scan centre, w = grass radius (cells)
-    k: vec4<u32>,    // x = pusher count
+    k: vec4<u32>,    // x = pusher count, y = grass scan margin in cells
     // things bending the grass aside: xyz grid-local, w = radius (cells)
     pushers: array<vec4<f32>, 16>,
 };
@@ -177,20 +177,31 @@ fn hidden_vertex(root: vec3<f32>) -> VOut {
 
 @vertex
 fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-    let g = grass[ii];
+    let single_box = vi >= 54u;
+    let g = grass[select(ii, F.c.y - 1u - ii, single_box)];
     let bits = u32(g.w);
-    let seed = bits & 0x7FFu;
-    let lit = f32((bits >> 11u) & 1u);
+    let seed = (u32(g.x) * 73856093u ^ u32(g.z) * 19349663u) & 0x7FFu;
+    let lit = select(1.0, f32((bits >> 11u) & 1u), P.misc.y != 0);
     let dm = f32(P.resolution.w); // cells per 10 cm
-    var h = f32(bits >> 12u) / 16.0;
+    let h = f32(bits >> 12u) / 16.0;
     let root = vec3<f32>(floor(g.x), g.y, floor(g.z));
     // shrink away towards the edge of the grass window
-    let dist = length(root - P.cam_pos.xyz);
-    h *= 1.0 - smoothstep(F.h.w * 0.75, F.h.w, dist);
-    let seg = vi / 18u;
+    let offset = root - P.cam_pos.xyz;
+    let depth = dot(offset, P.cam_fwd.xyz);
+    let pad = h * 2.0 + 2.0; // includes the bent tip and its box
+    let half_view = vec2<f32>(P.cam_fwd.w, 1.0) * P.cam_pos.w * max(depth + pad, 0.0) + vec2<f32>(pad);
+    if (depth < -pad || abs(dot(offset, P.cam_right.xyz)) > half_view.x || abs(dot(offset, P.cam_up.xyz)) > half_view.y) {
+        return hidden_vertex(root);
+    }
+    let dist = length(offset);
+    let reach = F.h.w * f32(bits & 0x7FFu) / 2047.0;
+    let fade = 1.0 - smoothstep(reach - 2.0 * F.a.w, reach, dist);
+    if (fade <= 0.0) { return hidden_vertex(root); }
+    let seg = (vi % 54u) / 18u;
     let face = (vi % 18u) / 6u;
     let k = vi % 6u;
-    let far = dist > F.h.w * 0.35;
+    let far = single_box || dist > 4.2 * F.a.w;
+    if (far && seg > 0u) { return hidden_vertex(root); }
     // trampled: pushed away from whatever walks or lies on it, and flattened
     var push = vec2<f32>(0.0);
     var flat = 0.0;
@@ -208,7 +219,7 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     if (pl > 1.0) { push /= pl; }
     // a flattened blade lies down to a single cell
     let cells = i32(round(mix(h, min(h, 1.0), smoothstep(0.0, 0.7, flat))));
-    if (cells < 1 || (far && seg > 0u)) { return hidden_vertex(root); }
+    if (cells < 1) { return hidden_vertex(root); }
     // this run's cells: [y0, y1) of the column
     var y0 = 0;
     var y1 = cells;
@@ -229,8 +240,8 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     var bend = (wind + lean) * h * 0.7 * t * t * (1.0 - flat) + push * h * 0.9 * t;
     if (far) { bend = vec2<f32>(0.0); }
     let off = bend;
-    let lo = root + vec3<f32>(off.x, f32(y0), off.y);
-    let size = vec3<f32>(1.0, f32(y1 - y0), 1.0);
+    let lo = root + vec3<f32>(off.x, f32(y0) * fade, off.y);
+    let size = vec3<f32>(1.0, f32(y1 - y0) * fade, 1.0);
     // the face of the box on the camera's side along this axis
     let toward = P.cam_pos.xyz - (lo + size * 0.5);
     var uvs = array<vec2<f32>, 6>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),

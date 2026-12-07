@@ -56,6 +56,10 @@ tick it applies in. One tick runs, in order:
    changed cells finds parts that no longer reach the ground. The search gets
    a fixed amount of work per tick, so a large cut never stalls a frame. Parts
    that come loose become bodies; very small ones crumble into particles.
+   On fine grids the structural walk follows connected runs within brick
+   rows. A detached frame takes the foliage closest to it within a 2 m
+   reach. The two leaf-distance searches advance six-neighbour fronts in
+   4³-cell bit masks. Ties go to the falling frame.
    `Command::Object` takes a whole object out at once (`object.rs`: the
    touching cells of one family, such as a flower or a log), as a body or
    removed.
@@ -64,6 +68,12 @@ tick it applies in. One tick runs, in order:
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
    simulated with Rapier (enhanced determinism). Colliders are built on a
    10 cm grid whatever the cell size.
+
+A small cut into a large body keeps the surviving piece in its local frame.
+The body subtracts the removed material from its mass moments and reports
+the changed local box with its previous shape revision. Physics updates the
+10 cm collider cells in that box and the renderer repacks the affected
+bricks. A consumer that missed a revision rebuilds from the full shape.
 
 The walking player (`player.rs`) is moved by the app between ticks. It
 collides with cells and bodies, climbs steps up to 30 cm and slopes up to 50°,

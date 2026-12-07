@@ -82,10 +82,11 @@ pub struct PhysicsStats {
 struct Handle {
     rb: RigidBodyHandle,
     revision: u64,
-    /// Water samples: (centroid in local cell units, share of the body volume).
-    samples: Vec<(Vec3, f32)>,
-    /// Sample height, m (10 cm, or coarser blocks for big bodies).
-    sample_m: f32,
+    /// Remaining 10 cm voxels at the current occupancy threshold.
+    collider_cells: usize,
+    threshold: i32,
+    /// Built from the current shape on its first contact with water.
+    samples: Option<Vec<WaterSample>>,
     /// Submerged volume at the last water query, m³.
     submerged: f32,
     /// Last result and the water revision around the body when it was taken.
@@ -104,26 +105,40 @@ pub const WATER_DRAG: f32 = 1.5;
 /// Most water samples per body: bigger bodies sample 20/40/.. cm blocks.
 const MAX_WATER_SAMPLES: usize = 1500;
 
-/// Group a body's 10 cm cells into water samples: blocks of k³ cells (k = 1, 2,
-/// 4, ..) so that there are at most [`MAX_WATER_SAMPLES`]; each sample sits at
-/// its cells' centroid and carries their share of the volume, so the total
-/// force and the centre of buoyancy do not depend on k.
-fn water_samples(pcells: &[IVec3], r: i32) -> (Vec<(Vec3, f32)>, f32) {
-    let mut k = 1;
-    loop {
-        let mut blocks: BTreeMap<(i32, i32, i32), (Vec3, u32)> = BTreeMap::new();
-        for &q in pcells {
-            let e = blocks.entry(key(q.div_euclid(IVec3::splat(k)))).or_default();
-            e.0 += q.as_vec3() + Vec3::splat(0.5);
-            e.1 += 1;
+struct WaterSample {
+    centre: Vec3,
+    extent: Vec3,
+    share: f32,
+}
+
+/// Integrate the actual displaced volume in 10 cm blocks. Collider cells are
+/// rounded by majority and can miss the edges of a thin floating board.
+fn water_samples(body: &VoxelBody) -> Vec<WaterSample> {
+    let mut width = crate::res();
+    let dims = loop {
+        let d = (body.dims - IVec3::ONE) / width + IVec3::ONE;
+        if i64::from(d.x) * i64::from(d.y) * i64::from(d.z) <= MAX_WATER_SAMPLES as i64 {
+            break d;
         }
-        if blocks.len() <= MAX_WATER_SAMPLES || k >= 64 {
-            let n = pcells.len().max(1) as f32;
-            let s = blocks.into_values().map(|(sum, c)| (sum / c as f32 * r as f32, c as f32 / n)).collect();
-            return (s, 0.1 * k as f32);
-        }
-        k *= 2;
+        width *= 2;
+    };
+    let mut bins = vec![(Vec3::ZERO, IVec3::MAX, IVec3::MIN, 0u32); dims.element_product() as usize];
+    for (cell, _) in body.solid_cells() {
+        let q = cell / width;
+        let (sum, lo, hi, count) = &mut bins[(q.x + dims.x * (q.y + dims.y * q.z)) as usize];
+        *sum += cell.as_vec3();
+        *lo = (*lo).min(cell);
+        *hi = (*hi).max(cell);
+        *count += 1;
     }
+    bins.into_iter()
+        .filter(|b| b.3 != 0)
+        .map(|(sum, lo, hi, n)| WaterSample {
+            centre: sum / n as f32 + Vec3::splat(0.5),
+            extent: (hi - lo + IVec3::ONE).as_vec3(),
+            share: n as f32 / body.solid as f32,
+        })
+        .collect()
 }
 
 /// Buoyancy and drag acting on one body at the last query (debug / tests).
@@ -255,29 +270,57 @@ pub fn body_pcells(cells: impl Iterator<Item = IVec3>, r: i32) -> Vec<IVec3> {
 /// [`body_pcells`] of a body's cells, counted straight off its grid (the
 /// cells lie in `0..dims`, so the coarse box is known up front).
 pub(crate) fn body_grid_pcells(b: &VoxelBody, r: i32) -> Vec<IVec3> {
-    if r == 1 || r.count_ones() != 1 {
+    if r == 1 {
+        return b.solid_cells().map(|(c, _)| c).collect();
+    }
+    body_run_pcells(b, r, |_, _| {})
+}
+
+/// Build the coarse collider while emitting the material runs to remove from
+/// terrain. A big sparse crown only needs one traversal of its bounding box.
+pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, mut run: impl FnMut(IVec3, u32)) -> Vec<IVec3> {
+    if r == 1 {
+        for (c, n) in b.solid_runs_yzx() {
+            run(c, n);
+        }
         return body_pcells(b.solid_cells().map(|(c, _)| c), r);
     }
-    let sh = r.trailing_zeros();
-    let size = (b.dims + IVec3::splat(r - 1)) >> IVec3::splat(sh as i32);
-    let mut count = vec![0i32; (size.x * size.y * size.z) as usize];
-    for (c, _) in b.solid_cells() {
-        let q = c >> IVec3::splat(sh as i32);
-        count[((q.x * size.y + q.y) * size.z + q.z) as usize] += 1;
+    let size = (b.dims + IVec3::splat(r - 1)) / r;
+    let mut count = vec![0i32; size.element_product() as usize];
+    for (c, n) in b.solid_runs_yzx() {
+        run(c, n);
+        let row = size.x * (c.y / r + size.y * (c.z / r));
+        let end = c.x + n as i32;
+        for x in c.x / r..=(end - 1) / r {
+            count[(row + x) as usize] += end.min((x + 1) * r) - c.x.max(x * r);
+        }
     }
     let need = (r * r * r + 1) / 2;
     let cells = |min: i32| {
-        count.iter().enumerate().filter(move |(_, &n)| n >= min).map(|(i, _)| {
-            let i = i as i32;
-            IVec3::new(i / (size.y * size.z), (i / size.z) % size.y, i % size.z)
-        })
+        (0..size.x)
+            .flat_map(move |x| (0..size.y).flat_map(move |y| (0..size.z).map(move |z| IVec3::new(x, y, z))))
+            .filter(|q| count[(q.x + size.x * (q.y + size.y * q.z)) as usize] >= min)
+            .collect::<Vec<_>>()
     };
-    let major: Vec<IVec3> = cells(need).collect();
+    let major = cells(need);
     if major.is_empty() {
-        cells(1).collect()
+        cells(1)
     } else {
         major
     }
+}
+
+fn coarse_count(b: &VoxelBody, q: IVec3, r: i32) -> i32 {
+    let lo = q * r;
+    let hi = (lo + IVec3::splat(r)).min(b.dims);
+    let mut count = 0;
+    for z in lo.z..hi.z {
+        for y in lo.y..hi.y {
+            let i = (lo.x + b.dims.x * (y + b.dims.y * z)) as usize;
+            count += b.cells[i..i + (hi.x - lo.x) as usize].iter().filter(|&&m| m != crate::world::AIR).count() as i32;
+        }
+    }
+    count
 }
 
 impl Physics {
@@ -530,21 +573,35 @@ impl Physics {
             self.pw.remove_body(h.rb);
         }
         for b in bodies {
-            match self.handles.get(&b.id) {
-                Some(h) if h.revision == b.revision => {}
-                old => {
-                    if let Some(h) = old {
-                        self.pw.remove_body(h.rb);
-                        self.stats.body_rebuilds += 1;
-                    }
-                    let (rb, keys) = self.insert_body(b);
-                    let (samples, sample_m) = water_samples(&keys, crate::res());
-                    self.handles.insert(
-                        b.id,
-                        Handle { rb, revision: b.revision, samples, sample_m, submerged: 0.0, last: WaterForce::default(), water_rev: None, unbalanced: false },
-                    );
-                }
+            if self.handles.get(&b.id).is_some_and(|h| h.revision == b.revision) {
+                continue;
             }
+            if self.patch_body(b) {
+                continue;
+            }
+            if let Some(h) = self.handles.remove(&b.id) {
+                self.pw.remove_body(h.rb);
+                self.stats.body_rebuilds += 1;
+            }
+            let keys = self.ready_keys.remove(&b.id).unwrap_or_else(|| body_grid_pcells(b, crate::res()));
+            let rb = self.insert_body(b, &keys);
+            let r = crate::res();
+            let majority = (r * r * r + 1) / 2;
+            let threshold = if keys.first().is_some_and(|&q| coarse_count(b, q, r) >= majority) { majority } else { 1 };
+            self.handles.insert(
+                b.id,
+                Handle {
+                    rb,
+                    revision: b.revision,
+                    collider_cells: keys.len(),
+                    threshold,
+                    samples: None,
+                    submerged: 0.0,
+                    last: WaterForce::default(),
+                    water_rev: None,
+                    unbalanced: false,
+                },
+            );
         }
         // 4. wake bodies near edited terrain (a support may have been dug away)
         if lo.x <= hi.x {
@@ -568,8 +625,45 @@ impl Physics {
         self.ready_keys.insert(id, keys);
     }
 
-    /// Insert a body; also returns its 10 cm collider cells.
-    fn insert_body(&mut self, b: &VoxelBody) -> (RigidBodyHandle, Vec<IVec3>) {
+    /// A carve only removes material. An occupied collider cell can disappear
+    /// inside the edited box; nothing outside it changes unless the last
+    /// majority cell disappears and the thin-shape fallback takes over.
+    fn patch_body(&mut self, b: &VoxelBody) -> bool {
+        let Some(h) = self.handles.get_mut(&b.id) else { return false };
+        let Some((_, lo, hi)) = b.edit_bounds.filter(|&(rev, _, _)| h.revision == rev && b.revision == rev + 1) else { return false };
+        let r = crate::res();
+        let (lo, hi) = (lo / r, hi / r);
+        let size = hi - lo + IVec3::ONE;
+        if i64::from(size.x) * i64::from(size.y) * i64::from(size.z) > h.collider_cells.max(4096) as i64 {
+            return false;
+        }
+        let rb = &mut self.pw.bodies[h.rb];
+        let vox = self.pw.colliders[rb.colliders()[0]].shape_mut().as_voxels_mut().expect("voxel body");
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let q = IVec3::new(x, y, z);
+                    if vox.voxel_state(q).is_some_and(|s| !s.is_empty()) && coarse_count(b, q, r) < h.threshold {
+                        vox.set_voxel(q, false);
+                        h.collider_cells -= 1;
+                    }
+                }
+            }
+        }
+        if h.collider_cells == 0 {
+            return false;
+        }
+        rb.set_additional_mass_properties(MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia), true);
+        rb.recompute_mass_properties_from_colliders(&self.pw.colliders);
+        rb.set_linvel(b.linvel, true);
+        rb.set_angvel(b.angvel, true);
+        h.revision = b.revision;
+        h.samples = None;
+        h.water_rev = None;
+        true
+    }
+
+    fn insert_body(&mut self, b: &VoxelBody, keys: &[IVec3]) -> RigidBodyHandle {
         let mp = MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia);
         let rb = RigidBodyBuilder::dynamic()
             .pose(Pose::from_parts(b.pos * cell_m(), b.rot))
@@ -586,16 +680,14 @@ impl Physics {
         let act = self.pw.bodies[h].activation_mut();
         act.normalized_linear_threshold = SLEEP_LINEAR_MS;
         act.angular_threshold = SLEEP_ANGULAR;
-        let keys = self.ready_keys.remove(&b.id).unwrap_or_else(|| body_grid_pcells(b, crate::res()));
-        let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), &keys).density(0.0).friction(0.7).restitution(0.05).build();
+        let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), keys).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));
-        (h, keys)
+        h
     }
 
     /// P09: buoyancy and drag from the water volume, set as the bodies' user
     /// force and torque for the next step. One-way: the water never sees the
-    /// bodies. Each 10 cm cell of a body is one sample carrying an equal share
-    /// of the body's volume, so the total does not depend on the sample count.
+    /// bodies. Each sample carries the occupied volume of its block.
     pub fn apply_water(&mut self, world: &World, water: &mut crate::water::Water, bodies: &[VoxelBody]) -> Vec<WaterForce> {
         let t = std::time::Instant::now();
         let g = -self.pw.gravity.y;
@@ -615,11 +707,15 @@ impl Physics {
             let (lo, hi) = b.world_aabb();
             let (wet, rev) = water.region(lo, hi);
             if !wet {
+                if h.submerged > 0.0 && rb.is_sleeping() {
+                    rb.wake_up(true);
+                }
                 rb.reset_forces(false);
                 rb.reset_torques(false);
                 h.submerged = 0.0;
                 h.last = WaterForce::default();
                 h.water_rev = None;
+                h.unbalanced = false;
                 out.push(h.last);
                 continue;
             }
@@ -636,16 +732,26 @@ impl Physics {
             let vol = b.solid as f32 * cm * cm * cm;
             let mut wf = WaterForce::default();
             let mut moment = Vec3::ZERO;
-            for &(s, share) in &h.samples {
-                let p = pose.rotation * (s * cm) + pose.translation;
-                let (fill, vw) = water.sample_h(world, p / cm, h.sample_m);
+            let local_up = (pose.rotation.inverse() * Vec3::Y).abs();
+            for sample in h.samples.get_or_insert_with(|| water_samples(b)).iter() {
+                let p = pose.rotation * (sample.centre * cm) + pose.translation;
+                let height = local_up.dot(sample.extent) * cm;
+                let (fill, vw) = water.sample_h(world, p / cm, height);
                 if fill == 0.0 {
                     continue;
                 }
-                let dv = fill * share * vol;
+                let dv = fill * sample.share * vol;
                 let arm = p - com;
                 let vp = v + w.cross(arm);
-                let f = Vec3::Y * (WATER_DENSITY * g * dv) - (vp - vw) * (WATER_DRAG * WATER_DENSITY * dv);
+                let relative = vp - vw;
+                let mut f = Vec3::Y * (WATER_DENSITY * g * dv) - relative * (WATER_DRAG * WATER_DENSITY * dv);
+                if fill < 1.0 {
+                    // A shallow waterline is a stiff spring: the same vertical
+                    // displacement changes more of a thin plank's buoyancy.
+                    // Damp heave and roll locally, without opposing downstream drift.
+                    let rate = (g / height).sqrt();
+                    f.y -= relative.y * WATER_DENSITY * dv * rate;
+                }
                 wf.force += f;
                 wf.torque += arm.cross(f);
                 wf.submerged += dv;
@@ -660,7 +766,8 @@ impl Physics {
             // balance. (A stone resting on a river bed is touching and may sleep.)
             let weight = b.mass.mass_kg * g;
             let unbalanced = wf.submerged > 0.0 && !touching && (wf.force.y - weight).abs() > 0.02 * weight;
-            let wake = (wf.submerged - h.submerged).abs() > 0.02 * vol || (unbalanced && rb.is_sleeping());
+            let current_changed = (wf.force - h.last.force).with_y(0.0).length() > 0.02 * weight;
+            let wake = (wf.submerged - h.submerged).abs() > 0.02 * vol || (rb.is_sleeping() && (unbalanced || current_changed));
             h.unbalanced = unbalanced;
             h.submerged = wf.submerged;
             rb.reset_forces(false);

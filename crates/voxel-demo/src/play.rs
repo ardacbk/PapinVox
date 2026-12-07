@@ -178,6 +178,7 @@ pub(crate) fn play(record: Option<&str>) {
 
     let mut recs: Vec<FrameRec> = vec![];
     let mut pending: Vec<Pending> = vec![];
+    let mut fallen_tree = None;
     let mut latencies: Vec<(&'static str, f64)> = vec![];
     let mut phase = Phase::Open;
     let mut phase_t0 = app.e.sim.tick;
@@ -358,6 +359,7 @@ pub(crate) fn play(record: Option<&str>) {
         });
         if let Some((at, n0)) = cut_at {
             if app.e.sim.bodies.len() > n0 && !cut_report.contains("started to fall") {
+                fallen_tree = app.e.sim.bodies[n0..].iter().max_by_key(|b| b.solid).map(|b| b.id);
                 cut_report +=
                     &format!(" | the crown started to fall {:.0} ms after the cut ({} bodies)", at.elapsed().as_secs_f64() * 1e3, app.e.sim.bodies.len() - n0);
             }
@@ -456,4 +458,189 @@ pub(crate) fn play(record: Option<&str>) {
         Ok(_) => println!("frame records: {path}"),
         Err(e) => eprintln!("cannot write the csv: {e}"),
     }
+    if let Some(id) = fallen_tree {
+        bench_fallen_tree(&mut app.e, id);
+    }
+}
+
+/// After the rendered route, dig the trunk repeatedly through the simulation
+/// edit path. Count only edits that actually removed body cells.
+fn bench_fallen_tree(engine: &mut Engine, id: u64) {
+    let mut edit_times = vec![];
+    let mut tick_times = vec![];
+    let mut cells = 0;
+    let radius = (3 * voxel_core::res()) as f32;
+    for _ in 0..20 {
+        let Some(body) = engine.sim.bodies.iter().find(|b| b.id == id) else { break };
+        let Some(local) = body.solid_cells_yzx().find(|&c| is_wood(body.get(c))) else { break };
+        let center = body.to_world(local.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3();
+        let op_id = engine.next_op();
+        let sim = &mut engine.sim;
+        sim.submit(Command::Edit { op_id, shape: EditShape::Sphere { center, radius }, material: AIR });
+        sim.counters.max_edit_us = 0;
+        sim.counters.max_tick_us = 0;
+        let before = sim.counters.body_cells_dug;
+        sim.step();
+        if sim.counters.body_cells_dug > before {
+            cells += sim.counters.body_cells_dug - before;
+            edit_times.push(sim.counters.max_edit_us);
+            tick_times.push(sim.counters.max_tick_us);
+        }
+    }
+    if edit_times.is_empty() {
+        println!("fallen-tree digs: no body cells hit");
+        return;
+    }
+    edit_times.sort_unstable();
+    tick_times.sort_unstable();
+    let count = edit_times.len();
+    let p95 = (95 * count).div_ceil(100) - 1;
+    println!(
+        "fallen-tree digs: {count} hits, {cells} body cells | CPU edit p95 {:.2} ms | whole simulation tick p95 {:.2} ms",
+        edit_times[p95] as f64 / 1000.0,
+        tick_times[p95] as f64 / 1000.0
+    );
+}
+
+/// A repeatable large-tree cut and twenty grounded digs. Each measured
+/// frame includes one fixed tick, the CPU mirror, uploads and the GPU wait.
+pub(crate) fn play_tree() {
+    let r = voxel_core::res();
+    let m = (10 * r) as f32;
+    let mut app = App::with_params(GenParams::specimens(r, false));
+    let base = voxel_core::flora::specimens(&app.demo.params, false).1[15];
+    let cut = base + Vec3::Y * (1.25 * m);
+    app.e.camera = Camera::look_at(cut - Vec3::Z * (4.0 * m), cut, 70.0);
+    app.e.input.captured = true;
+    let config = Config { looks: app.demo.looks_path.clone(), ..Default::default() };
+    let mut off = voxel_app::Offscreen::new(&mut app.e, (1920, 1080), &config).expect("tree benchmark adapter");
+    println!("tree benchmark: {}, 1920x1080, {} cm", off.gfx.adapter_info.name, 100.0 * voxel_core::voxel_size_m());
+    let mut draw_tick = |app: &mut App| {
+        let begin = Instant::now();
+        app.e.step(&mut app.demo);
+        let step = begin.elapsed();
+        off.draw_frame(&mut app.e, &mut app.demo, 1.0, DT as f32);
+        off.gfx.device.poll(wgpu::Maintain::Wait);
+        (begin.elapsed().as_secs_f64() * 1e3, step.as_secs_f64() * 1e3)
+    };
+    for _ in 0..20 {
+        draw_tick(&mut app);
+    }
+    let op_id = app.e.next_op();
+    let c = cut.as_ivec3();
+    let reach = IVec3::new(15 * r, r, 15 * r);
+    app.e.sim.submit(Command::Edit { op_id, shape: EditShape::Box { min: c - reach, max: c + reach }, material: AIR });
+    let begin = Instant::now();
+    let mut ticks = 0;
+    let id = loop {
+        draw_tick(&mut app);
+        ticks += 1;
+        if let Some(body) = app.e.sim.bodies.iter().max_by_key(|b| b.solid) {
+            println!(
+                "detached {} cells in {ticks} ticks, {:.0} ms wall; longest support {:.1} ms",
+                body.solid,
+                begin.elapsed().as_secs_f64() * 1e3,
+                app.e.sim.counters.max_support_us as f64 / 1e3
+            );
+            break body.id;
+        }
+        assert!(ticks < 1200, "plane tree never detached");
+    };
+    // Track displacement on a rendered frame separately from body creation.
+    let b = app.e.sim.bodies.iter().find(|b| b.id == id).unwrap();
+    let marker = b.mass.com.with_y(b.dims.y as f32);
+    let original = b.pattern.as_vec3() + marker;
+    let mut first_motion = None;
+    let mut poses = vec![];
+    for after in 0..600 {
+        let b = app.e.sim.bodies.iter().find(|b| b.id == id).unwrap();
+        poses.push((b.pos, b.rot));
+        if first_motion.is_none() && b.to_world(marker).distance(original) >= 1.0 {
+            first_motion = Some(after);
+            println!("first cell of crown motion: {:.0} ms after the cut", begin.elapsed().as_secs_f64() * 1000.0);
+        }
+        if b.sleeping {
+            break;
+        }
+        if first_motion.is_none() {
+            draw_tick(&mut app);
+        } else {
+            app.e.step(&mut app.demo);
+        }
+    }
+    let b = app.e.sim.bodies.iter().find(|b| b.id == id).unwrap();
+    let ground_tick = crown_at_ground(b, &poses, base.y + m * 0.1);
+    println!("crown within 10 cm of the ground: {:?} ticks after detachment", ground_tick);
+    println!(
+        "first cell of crown motion {:?} ticks after detachment; crown marker dropped {:.2} m, sleeping {}",
+        first_motion,
+        (original.y - b.to_world(marker).y) / m,
+        b.sleeping
+    );
+    // Reference pose recorded after this plane tree fell onto the flat
+    // specimen ground and went to sleep. Reuse the same grounded geometry
+    // even on versions where the natural cut stops upright on the stump.
+    let b = app.e.sim.bodies.iter_mut().find(|b| b.id == id).unwrap();
+    b.pos = base + Vec3::new(-4.7963743, 0.66945153, 1.5920242) * m;
+    b.rot = glam::Quat::from_xyzw(-0.895796, -0.26054153, 0.0011704031, 0.36009195).normalize();
+    b.prev_pos = b.pos;
+    b.prev_rot = b.rot;
+    b.linvel = Vec3::ZERO;
+    b.angvel = Vec3::ZERO;
+    b.sleeping = true;
+    app.e.sim.rigid = voxel_core::physics::Physics::new();
+    app.e.sim.rigid.sync(&app.e.sim.world, &[], &app.e.sim.bodies);
+    let b = app.e.sim.bodies.iter().find(|b| b.id == id).unwrap();
+    let bottom = b.solid_cells().map(|(p, _)| b.to_world(p.as_vec3() + Vec3::splat(0.5)).y).fold(f32::INFINITY, f32::min);
+    let clearance = (bottom - base.y) / m;
+    let tilt = (b.rot * Vec3::Y).y.clamp(-1.0, 1.0).acos().to_degrees();
+    println!("grounded setup: tilt {tilt:.1} degrees, lowest cell {clearance:.2} m above the ground, speed {:.3} m/s", b.linvel.length());
+    assert!(clearance.abs() < 0.25 && tilt > 60.0 && b.sleeping, "fallen tree must be at rest on the ground before digging");
+    let mut frames = vec![];
+    let mut steps = vec![];
+    let mut sims = vec![];
+    let mut playback = vec![];
+    for _ in 0..20 {
+        let Some(b) = app.e.sim.bodies.iter().find(|b| b.id == id) else { break };
+        let Some(local) = b.solid_cells_yzx().find(|&c| is_wood(b.get(c))) else { break };
+        let aim = b.to_world(local.as_vec3() + Vec3::splat(0.5));
+        app.e.camera = Camera::look_at(aim + Vec3::new(0.0, 1.6, -2.0) * m, aim, 70.0);
+        let op_id = app.e.next_op();
+        app.e.sim.submit(Command::Edit { op_id, shape: EditShape::Sphere { center: aim.floor().as_ivec3(), radius: (3 * r) as f32 + 0.5 }, material: AIR });
+        let before = app.e.sim.counters.body_cells_dug;
+        app.e.sim.counters.max_tick_us = 0;
+        let (frame, step) = draw_tick(&mut app);
+        assert!(app.e.sim.counters.body_cells_dug > before, "dig missed the tree");
+        frames.push(frame);
+        playback.push(frame);
+        steps.push(step);
+        sims.push(app.e.sim.counters.max_tick_us as f64 / 1e3);
+        for _ in 1..8 {
+            playback.push(draw_tick(&mut app).0);
+        }
+    }
+    let p95 = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[(v.len() * 95).div_ceil(100) - 1]
+    };
+    assert_eq!(frames.len(), 20, "grounded hit count");
+    println!("digging sequence: {} frames, p95 {:.2} ms", playback.len(), p95(playback));
+    println!("{} grounded hits, p95: frame {:.2} ms, engine step {:.2} ms, simulation {:.2} ms", frames.len(), p95(frames), p95(steps), p95(sims));
+}
+
+/// Check the saved trajectory after timing the cut. Along any x-row, the
+/// lowest foliage cell under a rotation is always one of its two endpoints.
+fn crown_at_ground(body: &voxel_core::body::VoxelBody, poses: &[(Vec3, glam::Quat)], height: f32) -> Option<usize> {
+    let mut rows = vec![];
+    for (i, row) in body.cells.chunks_exact(body.dims.x as usize).enumerate() {
+        let leaf = |&m: &u16| voxel_core::material::is_foliage(m);
+        if let (Some(x0), Some(x1)) = (row.iter().position(leaf), row.iter().rposition(leaf)) {
+            let start = Vec3::new(x0 as f32, (i as i32 % body.dims.y) as f32, (i as i32 / body.dims.y) as f32) + Vec3::splat(0.5);
+            rows.push((start, (x1 - x0) as f32));
+        }
+    }
+    poses.iter().position(|(pos, rot)| {
+        let up = rot.inverse() * Vec3::Y;
+        rows.iter().any(|(start, span)| pos.y + up.dot(*start) + up.x.min(0.0) * span <= height)
+    })
 }

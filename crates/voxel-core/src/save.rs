@@ -655,7 +655,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         let revision = i.u64()?;
         let (pos, rot, prev_pos, prev_rot) = (i.vec3()?, i.quat()?, i.vec3()?, i.quat()?);
         let mut b = VoxelBody::from_local(id, dims, &list, pos, rot);
-        b.revision = revision;
+        b.set_shape_revision(revision);
         b.prev_pos = prev_pos;
         b.prev_rot = prev_rot;
         b.linvel = i.vec3()?;

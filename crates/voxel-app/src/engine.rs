@@ -611,6 +611,7 @@ impl Engine {
         self.effects = Effects::new();
         self.view.clear_effects = true;
         sim.world.clear_dirty();
+        self.last_edit_tick = sim.tick;
         self.sim = sim;
         match fresh {
             Some(chunks) => {

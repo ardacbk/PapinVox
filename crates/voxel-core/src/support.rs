@@ -437,67 +437,21 @@ pub fn crown_reach() -> u32 {
     (20 * crate::res()) as u32
 }
 
-/// Per-cell values in sparse 8³ blocks: one hash lookup a block, and the
-/// table to grow is 512 times smaller than a set of cells (growing a set of
-/// half a million cells at once took tens of milliseconds in one tick).
-#[derive(Default)]
-struct CellGrid {
-    blocks: crate::fasthash::FastMap<IVec3, Box<[u32; 512]>>,
-}
-
-/// A cell the grid does not hold.
-const EMPTY: u32 = u32::MAX;
-
-impl CellGrid {
-    #[inline]
-    fn split(c: IVec3) -> (IVec3, usize) {
-        let b = IVec3::new(c.x >> 3, c.y >> 3, c.z >> 3);
-        (b, ((c.x & 7) | (c.y & 7) << 3 | (c.z & 7) << 6) as usize)
-    }
-
-    #[inline]
-    fn get(&self, c: IVec3) -> u32 {
-        let (b, i) = Self::split(c);
-        self.blocks.get(&b).map_or(EMPTY, |a| a[i])
-    }
-
-    #[inline]
-    fn set(&mut self, c: IVec3, v: u32) {
-        let (b, i) = Self::split(c);
-        self.blocks.entry(b).or_insert_with(|| Box::new([EMPTY; 512]))[i] = v;
-    }
-}
-
-/// Crown distances are packed in one u32: from the frame (high half) and
-/// from the rest (low half); `FAR` is not measured yet.
-const FAR: u32 = 0xFFFF;
-
-#[inline]
-fn pack(dw: u32, df: u32) -> u32 {
-    dw << 16 | df
-}
-
-/// Does a crown entry go with its frame?
-#[inline]
-fn taken(v: u32) -> bool {
-    v != EMPTY && v >> 16 <= (v & 0xFFFF)
-}
-
-/// Crown cells handled per unit when the part is put together.
-const COLLECT: usize = 16;
+mod crown;
+use crown::{Crown, CrownMask};
 
 /// Cells of the parts proven detached so far (about to leave the world):
 /// frames and loose foliage as cells, crowns as the grids that shared them out.
 #[derive(Default)]
 struct Claimed {
     cells: HashSet<IVec3>,
-    crowns: Vec<CellGrid>,
+    crowns: Vec<CrownMask>,
 }
 
 impl Claimed {
     #[inline]
     fn contains(&self, c: &IVec3) -> bool {
-        self.cells.contains(c) || self.crowns.iter().any(|g| taken(g.get(*c)))
+        self.cells.contains(c) || self.crowns.iter().any(|g| g.contains(*c))
     }
 }
 
@@ -505,31 +459,54 @@ impl Claimed {
 enum Walk {
     /// Cells that carry support, from a seed that carries, with the
     /// foliage they touch (in the order seen).
-    Frame { stack: Vec<IVec3>, seen: HashSet<IVec3>, cells: Vec<(IVec3, MaterialId)>, leaves: Vec<IVec3>, leaf_seen: HashSet<IVec3> },
-    /// The leaves of a detached frame. Pass 0 measures each leaf's distance
-    /// through leaves from the frame, up to [`crown_reach`]; pass 1 the
-    /// distance from anything else that carries (another tree, the ground).
-    /// A leaf goes with the frame when it is no farther from it than from
-    /// the rest, so overlapping crowns are shared out between their trees.
-    Crown {
-        frame: HashSet<IVec3>,
-        cells: Vec<(IVec3, MaterialId)>,
-        /// 0, 1: the two distances; 2: putting the part together.
-        pass: u8,
-        queue: std::collections::VecDeque<IVec3>,
-        /// Packed distances (see [`pack`]) of the leaves within reach.
-        dist: CellGrid,
-        /// Leaves in the order found, with their materials.
-        order: Vec<(IVec3, MaterialId)>,
-        /// Pass 2: entries of `order` handled so far.
-        done: usize,
-        /// Leaves touching something else that carries.
-        contacts: Vec<IVec3>,
-        /// Leaves just beyond the reach: checked afterwards as loose foliage.
-        frontier: Vec<IVec3>,
-    },
+    Frame(FrameWalk),
+    Crown(Box<Crown>),
     /// Foliage from a foliage seed: held if it reaches a cell that carries.
-    Loose { stack: Vec<IVec3>, seen: HashSet<IVec3>, cells: Vec<(IVec3, MaterialId)> },
+    Loose {
+        stack: Vec<IVec3>,
+        seen: HashSet<IVec3>,
+        cells: Vec<(IVec3, MaterialId)>,
+    },
+}
+
+#[derive(Default)]
+struct FrameWalk {
+    stack: Vec<(IVec3, i32)>,
+    seen: HashSet<IVec3>,
+    cells: Vec<(IVec3, MaterialId)>,
+    leaves: Vec<IVec3>,
+    leaf_seen: HashSet<IVec3>,
+}
+
+impl FrameWalk {
+    /// Claim a whole connected run in one brick row. Runs are disjoint:
+    /// every cell of a previously discovered run is already marked.
+    fn push(&mut self, world: &World, p: IVec3) -> (IVec3, IVec3) {
+        let brick = world.brick(p >> 3).expect("loaded structural cell");
+        let x = p.x & 7;
+        let row = ((p.y & 7) * 8 + (p.z & 7) * 64) as usize;
+        let material = |i: i32| brick.get(row + i as usize);
+        let mut a = x;
+        let mut b = x;
+        // The 10 cm simulation keeps its single-cell work units and replay
+        // timing. Fine grids discover adjacent cells within the same brick.
+        if crate::res() > 1 {
+            while a > 0 && carries(material(a - 1)) {
+                a -= 1;
+            }
+            while b < 7 && carries(material(b + 1)) {
+                b += 1;
+            }
+        }
+        let start = p - IVec3::X * (x - a);
+        for i in a..=b {
+            let c = start + IVec3::X * (i - a);
+            self.seen.insert(c);
+            self.cells.push((c, material(i)));
+        }
+        self.stack.push((start, b - a + 1));
+        (start, start + IVec3::X * (b - a))
+    }
 }
 
 /// A support search that stops after any number of work units and resumes
@@ -669,7 +646,7 @@ impl SupportJob {
 
     /// A part is proven detached: claim its cells. Foliage proven held so
     /// far may have hung on it.
-    fn publish(&mut self, cells: Vec<(IVec3, MaterialId)>, seen: HashSet<IVec3>, crown: Option<CellGrid>) {
+    fn publish(&mut self, cells: Vec<(IVec3, MaterialId)>, seen: HashSet<IVec3>, crown: Option<CrownMask>) {
         if self.claimed.cells.is_empty() {
             self.claimed.cells = seen;
         } else {
@@ -726,19 +703,29 @@ impl SupportJob {
             self.anchored.insert(s);
             return 1;
         }
-        let mut seen = HashSet::default();
-        seen.insert(s);
-        self.walk = Some(Walk::Frame { stack: vec![s], seen, cells: vec![(s, m)], leaves: vec![], leaf_seen: HashSet::default() });
+        let mut walk = FrameWalk::default();
+        let (lo, hi) = walk.push(world, s);
+        self.touch(lo);
+        self.touch(hi);
+        self.walk = Some(Walk::Frame(walk));
         1
     }
 
     /// One pop of the walk (one unit).
     fn walk_step(&mut self, world: &World, anchor_y: i32) -> u64 {
         match self.walk.take().unwrap() {
-            Walk::Frame { stack, seen, cells, leaves, leaf_seen } => self.frame_pop(world, anchor_y, stack, seen, cells, leaves, leaf_seen),
+            Walk::Frame(walk) => self.frame_pop(world, anchor_y, walk),
             Walk::Loose { stack, seen, cells } => self.loose_pop(world, stack, seen, cells),
-            Walk::Crown { frame, cells, pass, queue, dist, order, done, contacts, frontier } => {
-                self.crown_pop(world, frame, cells, pass, queue, dist, order, done, contacts, frontier)
+            Walk::Crown(mut crown) => {
+                if crown.step(world, &self.claimed) {
+                    let (cells, frame, mask, frontier) = crown.finish();
+                    self.publish(cells, frame, Some(mask));
+                    self.extra.extend(frontier);
+                } else {
+                    self.touch(crown.lo);
+                    self.touch(crown.hi);
+                    self.walk = Some(Walk::Crown(crown));
+                }
             }
         }
         1
@@ -746,147 +733,49 @@ impl SupportJob {
 
     /// The walk of [`component_cached`] over cells that carry, noting the
     /// foliage it touches.
-    #[allow(clippy::too_many_arguments)]
-    fn frame_pop(
-        &mut self,
-        world: &World,
-        anchor_y: i32,
-        mut stack: Vec<IVec3>,
-        mut seen: HashSet<IVec3>,
-        mut cells: Vec<(IVec3, MaterialId)>,
-        mut leaves: Vec<IVec3>,
-        mut leaf_seen: HashSet<IVec3>,
-    ) {
-        let Some(p) = stack.pop() else {
-            // detached: now share out the leaves it touches
-            let mut dist = CellGrid::default();
-            let mut queue = std::collections::VecDeque::new();
-            let mut order = vec![];
-            for l in leaves {
-                if !self.claimed.contains(&l) {
-                    dist.set(l, pack(0, FAR));
-                    queue.push_back(l);
-                    order.push((l, world.material(l)));
-                }
-            }
-            self.walk = Some(Walk::Crown { frame: seen, cells, pass: 0, queue, dist, order, done: 0, contacts: vec![], frontier: vec![] });
+    fn frame_pop(&mut self, world: &World, anchor_y: i32, mut walk: FrameWalk) {
+        let Some((p, len)) = walk.stack.pop() else {
+            self.walk = Some(Walk::Crown(Box::new(Crown::new(walk.cells, walk.seen, walk.leaves, self.lo, self.hi))));
             return;
         };
-        self.touch(p);
         let mut low = p.y;
         let up = p.y <= anchor_y || column_anchored_low(world, p, anchor_y, &mut self.memo, &mut low);
         self.touch(IVec3::new(p.x, low, p.z));
-        if up {
-            self.anchored.extend(seen);
-            return;
-        }
-        if seen.len() > self.budget {
-            self.anchored.extend(seen);
-            self.budget_hits += 1;
+        if up || walk.seen.len() > self.budget {
+            self.budget_hits += u64::from(!up);
+            self.anchored.extend(walk.seen);
             return;
         }
         for d in NEIGH.iter().rev() {
-            let q = p + *d;
-            if seen.contains(&q) {
-                continue;
-            }
-            let v = world.get(q);
-            if v == Voxel::Unloaded || self.anchored.contains(&q) {
-                self.anchored.extend(seen);
-                return;
-            }
-            if let Voxel::Solid(m) = v {
-                if carries(m) {
-                    seen.insert(q);
-                    stack.push(q);
-                    cells.push((q, m));
-                } else if is_foliage(m) && leaf_seen.insert(q) {
-                    leaves.push(q);
+            let (from, end) = if d.x > 0 {
+                (len - 1, len)
+            } else if d.x < 0 {
+                (0, 1)
+            } else {
+                (0, len)
+            };
+            for x in from..end {
+                let q = p + IVec3::X * x + *d;
+                if walk.seen.contains(&q) {
+                    continue;
                 }
-            }
-        }
-        self.walk = Some(Walk::Frame { stack, seen, cells, leaves, leaf_seen });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn crown_pop(
-        &mut self,
-        world: &World,
-        frame: HashSet<IVec3>,
-        mut cells: Vec<(IVec3, MaterialId)>,
-        mut pass: u8,
-        mut queue: std::collections::VecDeque<IVec3>,
-        mut dist: CellGrid,
-        mut order: Vec<(IVec3, MaterialId)>,
-        mut done: usize,
-        mut contacts: Vec<IVec3>,
-        mut frontier: Vec<IVec3>,
-    ) {
-        match pass {
-            0 => match queue.pop_front() {
-                Some(c) => {
-                    self.touch(c);
-                    let dw = dist.get(c) >> 16;
-                    let mut contact = false;
-                    for d in NEIGH {
-                        let n = c + d;
-                        match world.get(n) {
-                            Voxel::Unloaded => contact = true,
-                            Voxel::Solid(m) if carries(m) => contact |= !frame.contains(&n) && !self.claimed.contains(&n),
-                            Voxel::Solid(m) if is_foliage(m) && dist.get(n) == EMPTY && !self.claimed.contains(&n) => {
-                                if dw < crown_reach() {
-                                    dist.set(n, pack(dw + 1, FAR));
-                                    queue.push_back(n);
-                                    order.push((n, m));
-                                } else {
-                                    frontier.push(n);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if contact {
-                        contacts.push(c);
-                    }
-                }
-                None => {
-                    // touching nothing else, every leaf goes with the frame
-                    pass = if contacts.is_empty() { 2 } else { 1 };
-                    for &c in &contacts {
-                        dist.set(c, dist.get(c) & !0xFFFF);
-                        queue.push_back(c);
-                    }
-                }
-            },
-            1 => match queue.pop_front() {
-                Some(c) => {
-                    let df = (dist.get(c) & 0xFFFF) + 1;
-                    for d in NEIGH {
-                        let v = dist.get(c + d);
-                        if v != EMPTY && v & 0xFFFF == FAR {
-                            dist.set(c + d, v & !0xFFFF | df.min(FAR - 1));
-                            queue.push_back(c + d);
-                        }
-                    }
-                }
-                None => {
-                    pass = 2;
-                    cells.reserve(order.len());
-                }
-            },
-            _ => {
-                let end = (done + COLLECT).min(order.len());
-                cells.extend(order[done..end].iter().filter(|c| taken(dist.get(c.0))));
-                done = end;
-                if done == order.len() {
-                    self.publish(cells, frame, Some(dist));
-                    // leaves beyond the reach may hang on nothing now
-                    self.extra.extend(frontier);
+                let v = world.get(q);
+                if v == Voxel::Unloaded || self.anchored.contains(&q) {
+                    self.anchored.extend(walk.seen);
                     return;
                 }
+                if let Voxel::Solid(m) = v {
+                    if carries(m) {
+                        let (lo, hi) = walk.push(world, q);
+                        self.touch(lo);
+                        self.touch(hi);
+                    } else if is_foliage(m) && walk.leaf_seen.insert(q) {
+                        walk.leaves.push(q);
+                    }
+                }
             }
         }
-        self.walk = Some(Walk::Crown { frame, cells, pass, queue, dist, order, done, contacts, frontier });
+        self.walk = Some(Walk::Frame(walk));
     }
 
     /// Foliage walk: held as soon as it reaches a cell that carries (or

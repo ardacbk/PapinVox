@@ -97,6 +97,14 @@ impl Brick {
     /// old)` for each cell `i + k` that had another value. Expands to a
     /// dense brick only when a cell changes.
     pub fn fill(&mut self, i: usize, n: usize, m: MaterialId, mut changed: impl FnMut(usize, MaterialId)) {
+        self.fill_runs(i, n, m, |start, len, old| {
+            for k in start..start + len {
+                changed(k, old);
+            }
+        });
+    }
+
+    fn fill_runs(&mut self, i: usize, n: usize, m: MaterialId, mut changed: impl FnMut(usize, usize, MaterialId)) {
         if (0..n).all(|k| self.get(i + k) == m) {
             return;
         }
@@ -106,11 +114,13 @@ impl Brick {
             _ => *self = Brick::Mixed(Box::new([self.get(0); CELLS_PER_BRICK])),
         }
         let Brick::Mixed(d) = self else { unreachable!() };
-        for (k, v) in d[i..i + n].iter_mut().enumerate() {
-            if *v != m {
-                changed(k, *v);
-                *v = m;
+        let mut k = 0;
+        for run in d[i..i + n].chunk_by_mut(|a, b| a == b) {
+            if run[0] != m {
+                changed(k, run.len(), run[0]);
+                run.fill(m);
             }
+            k += run.len();
         }
     }
 
@@ -930,10 +940,10 @@ impl World {
                     continue;
                 }
                 let mut changed: Option<(i32, i32)> = None;
-                ch.brick_mut(slot).fill(base, n as usize, m, |k, old| {
+                ch.brick_mut(slot).fill_runs(base, n as usize, m, |k, len, old| {
                     let x = p.x + k as i32;
-                    cs.push_run(IVec3::new(x, p.y, p.z), 1, old, m);
-                    changed = Some(changed.map_or((x, x), |(a, _)| (a, x)));
+                    cs.push_run(IVec3::new(x, p.y, p.z), len as u32, old, m);
+                    changed = Some((changed.map_or(x, |(a, _)| a), x + len as i32 - 1));
                 });
                 if let Some((a, b)) = changed {
                     track.note_run(IVec3::new(a, p.y, p.z), IVec3::new(b, p.y, p.z));

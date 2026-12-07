@@ -270,12 +270,18 @@ impl Offscreen {
         for _ in 0..n {
             engine.step(game);
         }
-        engine.frame(game, dt as f32);
+        self.draw_frame(engine, game, alpha, dt as f32);
+    }
+
+    /// Render the current state after caller-paced ticks (e.g. a fixed
+    /// benchmark sequence). Includes the same view updates as a live frame.
+    pub fn draw_frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G, alpha: f32, dt: f32) {
+        engine.frame(game, dt);
         // no sound off screen
         engine.sounds.clear();
         self.gfx.service(engine);
         let view = self.tex.create_view(&wgpu::TextureViewDescriptor::default());
-        self.gfx.draw(engine, alpha, dt as f32, self.frame, &view);
+        self.gfx.draw(engine, alpha, dt, self.frame, &view);
         self.frame = self.frame.wrapping_add(1);
     }
 

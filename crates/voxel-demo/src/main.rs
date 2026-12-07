@@ -333,6 +333,10 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--play") {
+        if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "trees") {
+            play::play_tree();
+            return;
+        }
         // --record DIR: also write every third frame (slower: measure without it)
         play::play(args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str));
         return;

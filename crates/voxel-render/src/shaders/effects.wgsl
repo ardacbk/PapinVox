@@ -34,7 +34,7 @@ struct FxParams {
     c: vec4<u32>,    // x = frame seed, y = grass capacity, z = grass columns across, w = column spacing (cells)
     g: vec4<i32>,    // grass: x, z = low corner column (grid-local), y = scan top, w = scan bottom
     h: vec4<f32>,    // grass: xyz = scan centre (grid-local), w = radius (cells)
-    k: vec4<u32>,    // x = pusher count
+    k: vec4<u32>,    // x = pusher count, y = grass scan margin in cells
     // things bending the grass aside: xyz grid-local, w = radius (cells)
     pushers: array<vec4<f32>, 16>,
 };
@@ -244,10 +244,14 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base = vec2<f32>(f32(x) + fract(jx * f32(sp)), f32(z) + fract(jz * f32(sp)));
     let d = length(base - F.h.xz);
     let radius = F.h.w;
-    if (d > radius) { return; }
-    // denser near the camera, thinning out towards the edge
-    let keep = 0.75 * (1.0 - smoothstep(radius * 0.5, radius, d)) + 0.1;
-    if (rnd(&s) > keep) { return; }
+    // Each column keeps its own draw distance. The extra scan margin covers
+    // camera movement until the next scan, so a refresh cannot pop blades in.
+    let pick = rnd(&s);
+    if (pick >= 0.85) { return; }
+    let rank = pick / 0.85;
+    let rank2 = rank * rank;
+    let reach = u32(mix(1.0 / 3.0, 1.0, rank2 * rank2) * 2047.0);
+    if (d > radius * f32(reach) / 2047.0 + f32(F.k.y)) { return; }
     let dims = P.grid_dims.xyz;
     if (x < 0 || z < 0 || x >= dims.x * 8 || z >= dims.z * 8) { return; }
     // down the column to a grass cell with open air above it: through tree
@@ -279,14 +283,18 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun = normalize(P.sun_dir.xyz);
     let sh = trace(root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5, sun, u32(P.grid_dims.w) / 2u);
     let lit = select(1u, 0u, sh.hit);
-    let slot = atomicAdd(&draw_args[5], 1u);
-    if (slot >= F.c.y) {
-        atomicSub(&draw_args[5], 1u);
-        return;
+    if (atomicAdd(&draw_args[12], 1u) >= F.c.y) { return; }
+    // Near and far draw lists grow from opposite ends of the same allocation.
+    // Allow for camera movement before the next scan when picking the list.
+    var slot: u32;
+    if (d > 4.2 * F.a.w + f32(F.k.y) + 2.0) {
+        slot = F.c.y - 1u - atomicAdd(&draw_args[9], 1u);
+    } else {
+        slot = atomicAdd(&draw_args[5], 1u);
     }
-    // w: height (1/16 cells, 12 bits) << 12 | lit << 11 | seed (11 bits)
+    // w: height (1/16 cells, 12 bits) << 12 | lit << 11 | draw distance (11 bits)
     let dm = f32(P.resolution.w);
     let h = dm * (0.6 + 0.9 * rnd(&s) * rnd(&s));
     let hq = u32(clamp(h * 16.0, 1.0, 4095.0));
-    grass[slot] = vec4<f32>(root, f32((hq << 12u) | (lit << 11u) | (s & 0x7FFu)));
+    grass[slot] = vec4<f32>(root, f32((hq << 12u) | (lit << 11u) | reach));
 }

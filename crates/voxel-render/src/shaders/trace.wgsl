@@ -1294,9 +1294,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // pre-filtered: start clear of the terrace steps, which would
                 // shade each other's risers
                 let sp = hp + vec3<f32>(h.normal) * 0.002 + ns * (light_lod * min(1.5 * footprint + 1.0, 8.0));
-                if (far && footprint > 1.25 && !submerged) {
-                    // cells under a pixel need no cell-exact shadow: clear of
-                    // the hit's own bricks, then a brick-level walk
+                if (far && footprint > 8.0 && !submerged) {
+                    // A brick spans eight cells. Preserve the shadows of thin
+                    // branches until a whole brick fits inside a traced pixel.
                     let cp = hp + ns * 12.0 + sun * 4.0;
                     if (occluded_coarse(cp, sun, max_steps) || trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
                 } else {
