@@ -31,7 +31,7 @@ pub use camera::Camera;
 pub use palette::{material_keys, trace_source};
 pub use renderer::{Renderer, UploadStats};
 pub use ripples::{MAX_IMPACTS, RIPPLE_N};
-pub use settings::FrameSettings;
+pub use settings::{FrameSettings, Highlight};
 pub use sky::{key_light, sun_at};
 pub use timer::PassTimes;
 
@@ -81,6 +81,13 @@ pub struct Params {
     /// x = light grid cell (cells), yz = how far the clouds drifted (m, x z),
     /// w = rain (0..1).
     pub lights_f: [f32; 4],
+    /// x = leaf sway (cells), y = grass sway (0..1), zw = wind direction.
+    pub sway: [f32; 4],
+    /// The highlighted object: lowest cell (grid-local, xyz) and w = 1 when
+    /// shown; or w = 2 and x = the highlighted body's index.
+    pub object: [i32; 4],
+    /// Size of the highlighted object's box, cells.
+    pub object_size: [i32; 4],
 }
 
 /// Camera rows for the TAA pass: pos (w = tan(fov/2)), fwd (w = aspect), right, up.

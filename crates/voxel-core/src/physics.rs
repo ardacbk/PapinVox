@@ -39,7 +39,7 @@ fn pcell_m() -> f32 {
 }
 /// A body may fall asleep below this speed (m/s) ...
 pub const SLEEP_LINEAR_MS: f32 = 0.1;
-/// ... and this turning rate (rad/s), held for half a second.
+/// ... and this turning rate (rad/s), held for two seconds.
 pub const SLEEP_ANGULAR: f32 = 0.8;
 /// Terrain within this many cells of a body's AABB is mirrored into the collider
 /// (plus the distance the body can travel in two ticks).

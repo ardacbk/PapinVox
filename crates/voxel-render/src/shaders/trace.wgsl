@@ -21,6 +21,9 @@ struct Params {
     sky_sun: vec4<f32>,     // xyz = the sun's own direction, w = cloud cover 0..1
     lights: vec4<i32>,      // light grid cells along xyz, w = light count
     lights_f: vec4<f32>,    // x = light grid cell (cells), yz = cloud drift (m), w = rain 0..1
+    sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
+    object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
+    object_size: vec4<i32>, // its box, cells
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -71,6 +74,8 @@ struct Light {
 };
 @group(0) @binding(25) var<storage, read> lights: array<Light>;
 @group(0) @binding(26) var<storage, read> light_grid: array<u32>;
+// the highlighted object's cells: one bit per cell of its box (P.object)
+@group(0) @binding(27) var<storage, read> highlight: array<u32>;
 
 // The noise volume holds four blobs across; it is tilted against the grid
 // so its repeat (every 4 × size) does not line up with the cells.
@@ -240,6 +245,25 @@ fn cell_at(p: vec3<f32>, step: vec3<i32>) -> vec3<i32> {
     return select(vec3<i32>(floor(p)), vec3<i32>(ceil(p)) - vec3<i32>(1), step < vec3<i32>(0));
 }
 
+// How far a leaf cell has swayed in the wind (cells): smooth over space and
+// time, so a clump moves together, a little more in the gusts.
+fn leaf_sway(c: vec3<i32>) -> vec3<f32> {
+    let t = P.sun_dir.w;
+    let p = vec3<f32>(c) / (10.0 * f32(max(P.resolution.w, 1u))); // metres
+    let w = P.sway.zw;
+    let along = dot(p.xz, w);
+    let gust = 0.6 + 0.4 * sin(t * 0.7 - along * 0.35);
+    let s1 = sin(t * 1.9 - along * 0.9 + p.y * 0.6);
+    let s2 = sin(t * 2.7 + p.x * 1.3 - p.z * 1.1 + p.y * 0.8);
+    return P.sway.x * gust * vec3<f32>(w.x * s1 - 0.35 * w.y * s2, 0.25 * s2, w.y * s1 + 0.35 * w.x * s2);
+}
+
+// Whether a leaf cell sways (the camera's rays only, so shadows and the
+// rest keep the cells where they are).
+fn sways(m: u32, near: f32) -> bool {
+    return near > 0.0 && P.sway.x > 0.0 && (u32(palette[m].w) & MAT_FLAG_FOLIAGE) != 0u;
+}
+
 fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
     return trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u, 0.0);
 }
@@ -332,13 +356,35 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                 if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
                 let m = cell_mat(entry, c);
                 if (blocks_ray(m) && (tc >= near || (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u)) {
-                    h.hit = true;
-                    h.cell = base + c;
-                    h.normal = n;
-                    h.t = tc;
-                    h.mat = m;
-                    h.steps = steps;
-                    return h;
+                    var ht = tc;
+                    var hn = n;
+                    var hit = true;
+                    if (sways(m, near)) {
+                        // the cell's box moved by its sway: hit that instead
+                        let lo = vec3<f32>(base + c) + leaf_sway(base + c);
+                        let ta = (lo - o) * inv;
+                        let tb = (lo + vec3<f32>(1.0) - o) * inv;
+                        let tn = min(ta, tb);
+                        let tf = max(ta, tb);
+                        let te = max(max(tn.x, tn.y), tn.z);
+                        let tx = min(min(tf.x, tf.y), tf.z);
+                        hit = te <= tx && tx > near;
+                        if (hit) {
+                            ht = max(te, near);
+                            let ax = select(select(2, 1, tn.y == te), 0, tn.x == te);
+                            hn = vec3<i32>(0);
+                            hn[ax] = -step[ax];
+                        }
+                    }
+                    if (hit) {
+                        h.hit = true;
+                        h.cell = base + c;
+                        h.normal = hn;
+                        h.t = ht;
+                        h.mat = m;
+                        h.steps = steps;
+                        return h;
+                    }
                 }
                 if (m == MAT_WATER) {
                     if (h.water_t < 0.0) { h.water_t = tc; }
@@ -1077,6 +1123,15 @@ fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, any: boo
     return best;
 }
 
+// Whether a cell belongs to the highlighted object.
+fn in_highlight(c: vec3<i32>) -> bool {
+    let l = c - P.object.xyz;
+    let d = P.object_size.xyz;
+    if (any(l < vec3<i32>(0)) || any(l >= d)) { return false; }
+    let i = u32(l.x + d.x * (l.y + d.y * l.z));
+    return (highlight[i / 32u] & (1u << (i % 32u))) != 0u;
+}
+
 fn heat(x: f32) -> vec3<f32> {
     let t = clamp(x, 0.0, 1.0);
     return clamp(vec3<f32>(t * 3.0, t * 3.0 - 1.0, t * 3.0 - 2.0), vec3<f32>(0.0), vec3<f32>(1.0)) + vec3<f32>(0.0, 0.0, 0.25 * (1.0 - t));
@@ -1163,7 +1218,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var n = vec3<f32>(h.normal);
         if (on_body) { n = n_body; }
         if (all(h.normal == vec3<i32>(0))) { n = -dir; }
-        let hp = o + dir * h.t;
+        // a swaying leaf is shaded where its cell is (only its outline moves)
+        var hp = o + dir * h.t;
+        if (!on_body && sways(h.mat, 1.0)) {
+            hp = clamp(hp - leaf_sway(h.cell), vec3<f32>(h.cell), vec3<f32>(h.cell + vec3<i32>(1)));
+            hp_frame = hp;
+        }
         if (mode == 2) {
             col = n * 0.5 + vec3<f32>(0.5);
         } else if (mode == 3) {
@@ -1346,6 +1406,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else if (r > 0.0 && dot(dc, dc) <= r * r) {
                 col = mix(col, vec3<f32>(1.0, 0.9, 0.4), 0.18);
             }
+        }
+        // the object under the crosshair: lightened, outlined where it ends
+        if (P.object.w == 1 && !on_body && in_highlight(h.cell)) {
+            let f = fract(hp);
+            var e = 1.0;
+            for (var a = 0; a < 3; a++) {
+                if (n[a] != 0.0) { continue; }
+                var dn = vec3<i32>(0);
+                dn[a] = 1;
+                if (f[a] < 0.1 && !in_highlight(h.cell - dn)) { e = 0.0; }
+                if (f[a] > 0.9 && !in_highlight(h.cell + dn)) { e = 0.0; }
+            }
+            col = mix(col, vec3<f32>(1.0, 0.92, 0.6), select(0.1, 0.5, e < 0.5));
+        }
+        if (P.object.w == 2 && on_body && i32(body_i) == P.object.x) {
+            let f = fract(hp_frame);
+            var e = 1.0;
+            let nl = vec3<f32>(h.normal);
+            if (nl.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
+            if (nl.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
+            if (nl.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
+            col = mix(col, vec3<f32>(1.0, 0.95, 0.75), select(0.22, 0.4, e < 0.08));
         }
     } else {
         col = sky(o, dir);

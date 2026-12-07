@@ -56,6 +56,11 @@ pub struct Renderer {
     grid_dims: IVec3,
     pub uploads: UploadStats,
     lights: LightRes,
+    /// The highlighted object's cell mask (trace.wgsl `highlight`), its
+    /// capacity in words and the id of the mask in it.
+    highlight_buf: wgpu::Buffer,
+    highlight_cap: usize,
+    highlight_id: Option<u64>,
 }
 
 /// Pool records at most this many words apart are uploaded in one write.
@@ -146,6 +151,7 @@ impl Renderer {
                 },
                 storage_entry(25),
                 storage_entry(26),
+                storage_entry(27),
             ],
         });
         let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -251,6 +257,7 @@ impl Renderer {
         let ripples = Ripples::new(device);
         let taa = Taa::new(device, size, &hdr_view, &scene_depth_view, &sampler, &blit_bgl);
         bloom.bind(device, size, &hdr_view, &taa.resolved_view, &sampler);
+        let highlight_buf = lights::light_buffer(device, "highlight", 16 * 4);
         let (trace_bg, blit_bg) = Self::bind_groups(
             device,
             &trace_bgl,
@@ -266,6 +273,7 @@ impl Renderer {
             &sampler,
             &look,
             &light_res,
+            &highlight_buf,
         );
         effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid));
         let mut reflect = Reflect::new(device, &trace_mod);
@@ -309,6 +317,9 @@ impl Renderer {
             grid_dims: grid.dims,
             uploads: UploadStats { total_bytes: initial, last_bytes: initial, pool_reallocs: 0, writes: 0 },
             lights: light_res,
+            highlight_buf,
+            highlight_cap: 16,
+            highlight_id: None,
         }
     }
 
@@ -328,6 +339,7 @@ impl Renderer {
         sampler: &wgpu::Sampler,
         look: &LookRes,
         lights: &LightRes,
+        highlight: &wgpu::Buffer,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("trace bg"),
@@ -347,6 +359,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::Sampler(&look.sampler) },
                 wgpu::BindGroupEntry { binding: 25, resource: lights.list.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 26, resource: lights.grid.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 27, resource: highlight.as_entire_binding() },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -423,6 +436,7 @@ impl Renderer {
             &self.sampler,
             &self.look,
             &self.lights,
+            &self.highlight_buf,
         );
         self.trace_bg = t;
         self.blit_bg = b;
@@ -681,12 +695,34 @@ impl Renderer {
         let cover = s.clouds.clamp(0.0, 1.0).max(rain * 0.9);
         let sun = s.sun_dir.normalize_or(Vec3::Y);
         let drift = s.wind * s.time;
+        // the highlighted object: its mask uploaded when it changes
+        let (object, object_size) = match &s.highlight {
+            Some(Highlight::Cells { min, dims, bits, id }) => {
+                if self.highlight_id != Some(*id) {
+                    if bits.len() > self.highlight_cap {
+                        self.highlight_cap = bits.len().next_power_of_two();
+                        self.highlight_buf = lights::light_buffer(device, "highlight", self.highlight_cap * 4);
+                        self.rebind(device);
+                    }
+                    queue.write_buffer(&self.highlight_buf, 0, bytemuck::cast_slice(bits));
+                    self.highlight_id = Some(*id);
+                }
+                let l = *min - self.grid_origin_cells;
+                ([l.x, l.y, l.z, 1], [dims.x, dims.y, dims.z, 0])
+            }
+            Some(Highlight::Body(i)) => ([*i as i32, 0, 0, 2], [0; 4]),
+            None => ([0; 4], [0; 4]),
+        };
+        let wind_dir = s.wind.normalize_or(glam::Vec2::new(0.87, 0.49));
         let lr = &self.lights;
         let p = Params {
             key_light: [key_col.x, key_col.y, key_col.z, night],
             sky: [sun.x, sun.y, sun.z, cover],
             lights: [lr.dims.x, lr.dims.y, lr.dims.z, if s.glow_lights { lr.count as i32 } else { 0 }],
             lights_f: [lr.cell, drift.x, drift.y, rain],
+            sway: [0.5 * s.sway.clamp(0.0, 1.0) * (1.0 + 0.5 * rain), s.sway.clamp(0.0, 1.0), wind_dir.x, wind_dir.y],
+            object,
+            object_size,
             cam_pos: [o.x, o.y, o.z, (cam.fov_y * 0.5).tan()],
             cam_fwd: [f.x, f.y, f.z, aspect],
             cam_right: [r.x, r.y, r.z, 0.0],

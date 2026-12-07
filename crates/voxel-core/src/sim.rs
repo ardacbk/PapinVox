@@ -638,6 +638,7 @@ impl Sim {
             self.counters.detached_cells += body.solid as u64;
             body.id = self.next_body;
             self.next_body += 1;
+            (body.angvel, body.linvel) = body.felling_tip();
             self.rigid.set_ready_keys(body.id, keys);
             self.bodies.push(body);
         }
@@ -1034,6 +1035,27 @@ mod tests {
         assert_eq!(n, MAX_CATCHUP_STEPS);
         assert!(c.dropped_time > 0.15 && c.dropped_time < 0.2, "dropped {}", c.dropped_time);
         assert_eq!(c.frames_with_drop, 1);
+    }
+
+    /// A tall trunk cut straight through tips over as if notched: it lies
+    /// on the ground within three seconds.
+    #[test]
+    fn a_cut_trunk_falls_over_soon() {
+        let mut w = World::with_chunks(IVec3::new(6, 6, 6));
+        w.fill_box(IVec3::ZERO, IVec3::new(192, 8, 192), crate::material::ids::STONE);
+        w.fill_box(IVec3::new(92, 8, 92), IVec3::new(100, 150, 100), crate::material::ids::LOG);
+        let mut sim = Sim::new(w);
+        sim.submit(Command::Edit {
+            op_id: 1,
+            shape: EditShape::Box { min: IVec3::new(90, 12, 90), max: IVec3::new(102, 14, 102) },
+            material: crate::world::AIR,
+        });
+        for _ in 0..180 {
+            sim.step();
+        }
+        let b = sim.bodies.iter().max_by_key(|b| b.solid).expect("the trunk came loose");
+        let tilt = (b.rot * Vec3::Y).y.clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(tilt > 60.0, "tilted only {tilt:.0} degrees after 3 s");
     }
 
     #[test]

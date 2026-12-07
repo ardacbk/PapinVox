@@ -1,6 +1,6 @@
 // Drawing the effects (effects.wgsl simulates them) into the HDR image after
 // the trace: particles as small voxel cubes, grass as columns of voxel
-// cubes that bend in the wind cell by cell. Hidden where the traced scene is nearer; both sort
+// cubes that sway smoothly in the wind. Hidden where the traced scene is nearer; both sort
 // among themselves with a depth buffer.
 
 struct Params {
@@ -21,6 +21,9 @@ struct Params {
     sky_sun: vec4<f32>,
     lights: vec4<i32>,
     lights_f: vec4<f32>,
+    sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
+    object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
+    object_size: vec4<i32>, // its box, cells
 };
 
 struct Particle {
@@ -156,10 +159,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
 }
 
 // One grass blade, built of voxels: a column of whole cells on its grass
-// cell, cut into three runs. Each run is a box one cell across, shifted by
-// whole cells as the blade bends (a slow lean, the wind, more towards the
-// tip; pushed aside and flattened where something walks or lies on it), so
-// gusts move the cubes from cell to cell. Only the three faces of a box that
+// cell, cut into three runs. Each run is a box one cell across, shifted as
+// the blade bends (a slow lean, a gentle sway in the wind, more towards the
+// tip; pushed aside and flattened where something walks or lies on it). The
+// sway is smooth, not from cell to cell. Only the three faces of a box that
 // can face the camera are drawn: 54 vertices; far blades are one box.
 fn hidden_vertex(root: vec3<f32>) -> VOut {
     var o: VOut;
@@ -218,13 +221,14 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let t = (f32(y0 + y1) * 0.5) / f32(cells);
     let time = P.sun_dir.w;
     let wpos = root.xz / dm; // 10 cm units
-    let gust = sin(time * 0.8 - wpos.x * 0.045 - wpos.y * 0.03) * 0.5 + 0.5;
-    let flutter = sin(time * 3.1 + f32(seed) * 0.37 + wpos.x * 0.21);
-    let wind = vec2<f32>(0.8, 0.45) * (0.15 + 0.55 * gust) + vec2<f32>(0.3, -0.2) * 0.25 * flutter;
+    let wd = P.sway.zw;
+    let gust = sin(time * 0.8 - dot(wpos, wd) * 0.05) * 0.5 + 0.5;
+    let flutter = sin(time * 2.3 + f32(seed) * 0.37 + wpos.x * 0.21);
+    let wind = (wd * (0.1 + 0.3 * gust) + vec2<f32>(-wd.y, wd.x) * 0.12 * flutter) * P.sway.y;
     let lean = vec2<f32>(cos(f32(seed) * 0.61), sin(f32(seed) * 0.61)) * 0.25;
     var bend = (wind + lean) * h * 0.7 * t * t * (1.0 - flat) + push * h * 0.9 * t;
     if (far) { bend = vec2<f32>(0.0); }
-    let off = round(bend);
+    let off = bend;
     let lo = root + vec3<f32>(off.x, f32(y0), off.y);
     let size = vec3<f32>(1.0, f32(y1 - y0), 1.0);
     // the face of the box on the camera's side along this axis

@@ -42,6 +42,10 @@ importance.
 - **Scripting or hot-reloadable game logic.**
 - **More weather.** Rain, clouds and wind are in; snow, fog banks, storms
   and puddles that collect are not.
+- **A cheaper frame at full resolution.** In the valley a 1080p frame takes
+  about 18.5 ms on a laptop RTX 3050 Ti; dynamic resolution hides this by
+  tracing fewer pixels. Swaying leaves move only in what the eye sees, not
+  in their shadows.
 
 ## Tooling and platforms
 

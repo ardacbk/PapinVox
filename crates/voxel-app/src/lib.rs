@@ -45,6 +45,7 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 pub mod audio;
+mod autoscale;
 mod engine;
 #[cfg(feature = "gamepad")]
 mod gamepad;
@@ -132,6 +133,11 @@ pub struct Config {
     /// Trace at this share of the window size (0.25..=1); temporal
     /// anti-aliasing resolves to the full size.
     pub render_scale: f32,
+    /// Dynamic resolution: trace at a smaller share of the window (down to
+    /// half) while frames take longer than 60 FPS allows, and go back up to
+    /// `render_scale` once they have room. A game's own
+    /// [`ViewRequests::render_scale`] becomes the new upper limit.
+    pub auto_scale: bool,
     /// Wait for the display before showing a frame.
     pub vsync: bool,
     /// Show the frame rate in the title.
@@ -158,6 +164,7 @@ impl Default for Config {
             res: 4,
             on_foot: true,
             render_scale: 1.0,
+            auto_scale: true,
             vsync: true,
             show_fps: true,
             looks: None,
@@ -210,6 +217,7 @@ pub fn run_engine<G: Game>(config: Config, mut engine: Engine, mut game: G) -> R
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let audio = if config.audio { audio::Audio::open() } else { None };
+    let auto_scale = autoscale::AutoScale::new(config.render_scale);
     let mut runner = Runner {
         config,
         engine,
@@ -222,6 +230,7 @@ pub fn run_engine<G: Game>(config: Config, mut engine: Engine, mut game: G) -> R
         error: None,
         title: String::new(),
         fps: Fps::default(),
+        auto_scale,
         audio,
         #[cfg(feature = "gamepad")]
         pads: gamepad::Pads::open(),
@@ -260,6 +269,7 @@ struct Runner<G: Game> {
     error: Option<String>,
     title: String,
     fps: Fps,
+    auto_scale: autoscale::AutoScale,
     audio: Option<audio::Audio>,
     #[cfg(feature = "gamepad")]
     pads: Option<gamepad::Pads>,
@@ -322,6 +332,12 @@ impl<G: Game> Runner<G> {
         }
         self.sync_cursor();
         self.update_title();
+        if let Some(s) = self.engine.view.render_scale {
+            self.auto_scale.max = s;
+        } else if self.config.auto_scale && !self.engine.paused() {
+            let cpu = now.elapsed().as_secs_f64();
+            self.engine.view.render_scale = self.auto_scale.update(self.engine.gpu_info.render_scale, dt, cpu);
+        }
         let Some(w) = &mut self.win else { return };
         if w.gfx.service(&mut self.engine) {
             w.config.present_mode = if w.gfx.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };

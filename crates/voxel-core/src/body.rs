@@ -147,6 +147,10 @@ pub struct VoxelBody {
     pub pattern: IVec3,
 }
 
+/// Spin a tall part cut loose starts with (rad/s): it falls over in about
+/// two and a half seconds instead of five or more.
+pub const FELLING_TIP: f32 = 0.25;
+
 impl VoxelBody {
     /// Build from world cells (identity rotation, origin at the cluster's min corner).
     pub fn from_world_cells(id: u64, cells: &[(IVec3, MaterialId)]) -> Self {
@@ -244,6 +248,39 @@ impl VoxelBody {
     /// Solid cells in storage order (x fastest, then y, then z).
     pub fn solid_cells(&self) -> SolidCells<'_> {
         SolidCells { cells: &self.cells, i: 0, at: IVec3::ZERO, dims: self.dims }
+    }
+
+    /// A tall part cut loose stands balanced on its cut and takes long to
+    /// start falling (a tree cut straight through has no notch to tip it).
+    /// The motion it starts with to tip over towards where it leans: a spin
+    /// about the middle of its foot (angular velocity in rad/s, world axes,
+    /// and the matching velocity of its centre of mass in m/s); none for a
+    /// part less tall than wide or under 2 m.
+    pub fn felling_tip(&self) -> (Vec3, Vec3) {
+        let d = self.dims;
+        if d.y < (2.0 / cell_m()) as i32 || d.y <= d.x.max(d.z) {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        // where it stands: the cells of its lowest 10 cm
+        let foot = (0.1 / cell_m()).ceil() as i32;
+        let low = self.solid_cells().map(|(c, _)| c.y).min().unwrap_or(0);
+        let (mut sum, mut n) = (Vec3::ZERO, 0.0f32);
+        for (c, _) in self.solid_cells().filter(|(c, _)| c.y < low + foot) {
+            sum += c.as_vec3();
+            n += 1.0;
+        }
+        let base = sum / n.max(1.0);
+        let lean = Vec3::new(self.mass.com.x - base.x, 0.0, self.mass.com.z - base.z);
+        let dir = if lean.length() > 0.5 {
+            self.rot * lean.normalize()
+        } else {
+            // standing straight: a direction of its own
+            let a = (self.id as f32 * 2.399_963) % std::f32::consts::TAU;
+            Vec3::new(a.cos(), 0.0, a.sin())
+        };
+        let w = Vec3::Y.cross(dir) * FELLING_TIP;
+        // the foot stays put: the centre of mass turns about it
+        (w, w.cross(self.rot * (self.mass.com - base) * cell_m()))
     }
 
     pub fn to_world(&self, local: Vec3) -> Vec3 {

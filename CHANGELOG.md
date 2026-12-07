@@ -74,6 +74,16 @@ until then, anything may change between commits.
   drops falling back; swimming strokes; and beds that play while still
   water, flowing water or rain are nearby (`audio::Ambience`,
   `Engine::ambience`, `Water::flowing`).
+- Grass and leaves sway smoothly in the wind: blades lean instead of
+  stepping cell by cell, and leaf cells are drawn moved by a fraction of a
+  cell (`FrameSettings::sway`).
+- The object E or Q would take is outlined under the crosshair: the whole
+  object in the world or the loose piece (`FrameSettings::highlight`,
+  `voxel_render::Highlight`). `voxel_core::object::ObjectSearch` finds an
+  object in steps of bounded work, a few frames for a big one.
+- Dynamic resolution: the trace scale steps down when frames are slower
+  than 60 FPS and back up when there is room, ignoring frames that are slow
+  on the CPU (`Config::auto_scale`, on by default).
 
 ### Changed
 
@@ -90,6 +100,13 @@ until then, anything may change between commits.
   loop drops ticks past 25 ms in a frame rather than freezing.
 - A click that throws the piece in hand no longer digs into it while the
   button is held.
+- Grass no longer disappears under a block placed above it: the scan for
+  grass looks past solid cells up to 2 m thick.
+- Water sounds are brighter (splash, swimming strokes, the still and
+  flowing water beds), without the low rumble.
+- A cut tree tips over from its foot as it comes loose
+  (`VoxelBody::felling_tip`), so it is down in about 2.5 s instead of
+  balancing on its stump for five.
 - The demo's F5 / F9 use the engine's saves; the replay text file is no
   longer written next to the checkpoint.
 - Files: the shaders are in `voxel-render/src/shaders/`, the default

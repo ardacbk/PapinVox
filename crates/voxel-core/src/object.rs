@@ -44,33 +44,89 @@ pub fn family_name(m: MaterialId) -> &'static str {
 
 const NEIGH: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
 
+/// A search for the object holding one cell that can run a little at a
+/// time ([`ObjectSearch::run`]), so a large object never stalls a frame.
+pub struct ObjectSearch {
+    fam: Option<u16>,
+    seen: FastMap<IVec3, MaterialId>,
+    stack: Vec<IVec3>,
+    max: usize,
+    too_big: bool,
+}
+
+impl ObjectSearch {
+    /// Start at cell `at`; give up past `max` cells.
+    pub fn new(world: &World, at: IVec3, max: usize) -> Self {
+        let m = world.material(at);
+        let fam = family(m);
+        let mut seen = FastMap::default();
+        let mut stack = vec![];
+        if fam.is_some() {
+            seen.insert(at, m);
+            stack.push(at);
+        }
+        Self { fam, seen, stack, max, too_big: false }
+    }
+
+    /// Search on for at most about `budget` cells; true once finished.
+    pub fn run(&mut self, world: &World, budget: usize) -> bool {
+        let Some(fam) = self.fam else { return true };
+        let mut n = 0;
+        while let Some(p) = self.stack.pop() {
+            for d in NEIGH {
+                let q = p + d;
+                if self.seen.contains_key(&q) {
+                    continue;
+                }
+                let m = world.material(q);
+                if family(m) == Some(fam) {
+                    if self.seen.len() >= self.max {
+                        self.too_big = true;
+                        self.stack.clear();
+                        return true;
+                    }
+                    self.seen.insert(q, m);
+                    self.stack.push(q);
+                }
+            }
+            n += 1;
+            if n >= budget {
+                return self.stack.is_empty();
+            }
+        }
+        true
+    }
+
+    /// Finished (whatever the outcome).
+    pub fn done(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    /// Whether cell `c` was found to be part of the object so far.
+    pub fn contains(&self, c: IVec3) -> bool {
+        self.seen.contains_key(&c)
+    }
+
+    /// The object, once finished: (cell, material) in storage order (z,
+    /// then y, then x); `None` when the cell was not part of an object, the
+    /// object was larger than allowed or the search is not finished.
+    pub fn cells(&self) -> Option<Vec<(IVec3, MaterialId)>> {
+        if self.fam.is_none() || self.too_big || !self.done() {
+            return None;
+        }
+        let mut cells: Vec<(IVec3, MaterialId)> = self.seen.iter().map(|(p, m)| (*p, *m)).collect();
+        cells.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
+        Some(cells)
+    }
+}
+
 /// The object that holds cell `at`, as (cell, material) in storage order (z,
 /// then y, then x); `None` when `at` is not part of an object or the object
 /// has more than `max` cells.
 pub fn object_at(world: &World, at: IVec3, max: usize) -> Option<Vec<(IVec3, MaterialId)>> {
-    let fam = family(world.material(at))?;
-    let mut seen: FastMap<IVec3, MaterialId> = FastMap::default();
-    seen.insert(at, world.material(at));
-    let mut stack = vec![at];
-    while let Some(p) = stack.pop() {
-        for d in NEIGH {
-            let q = p + d;
-            if seen.contains_key(&q) {
-                continue;
-            }
-            let m = world.material(q);
-            if family(m) == Some(fam) {
-                if seen.len() >= max {
-                    return None;
-                }
-                seen.insert(q, m);
-                stack.push(q);
-            }
-        }
-    }
-    let mut cells: Vec<(IVec3, MaterialId)> = seen.into_iter().collect();
-    cells.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
-    Some(cells)
+    let mut s = ObjectSearch::new(world, at, max);
+    s.run(world, usize::MAX);
+    s.cells()
 }
 
 /// Mass of a set of cells, kg.
@@ -104,5 +160,22 @@ mod tests {
         assert!(object_at(&w, IVec3::new(5, 5, 5), MAX_CELLS).is_none(), "ground is not an object");
         assert!(object_at(&w, IVec3::new(20, 11, 21), 100).is_none(), "too big");
         assert!(mass_kg(&flower) > 0.0);
+    }
+
+    #[test]
+    fn a_search_in_steps_finds_the_same() {
+        let mut w = World::with_chunks(IVec3::splat(2));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(64, 10, 64), DIRT);
+        let (_, _) = w.apply_edit(1, EditShape::Box { min: IVec3::new(5, 10, 5), max: IVec3::new(40, 14, 9) }, LOG);
+        let whole = object_at(&w, IVec3::new(6, 11, 6), MAX_CELLS).unwrap();
+        let mut s = ObjectSearch::new(&w, IVec3::new(6, 11, 6), MAX_CELLS);
+        let mut rounds = 0;
+        while !s.run(&w, 50) {
+            assert!(s.cells().is_none());
+            rounds += 1;
+        }
+        assert!(rounds > 5);
+        assert_eq!(s.cells().unwrap(), whole);
+        assert!(s.contains(IVec3::new(39, 13, 8)) && !s.contains(IVec3::new(39, 9, 8)));
     }
 }

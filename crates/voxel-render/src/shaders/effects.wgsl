@@ -250,21 +250,30 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (rnd(&s) > keep) { return; }
     let dims = P.grid_dims.xyz;
     if (x < 0 || z < 0 || x >= dims.x * 8 || z >= dims.z * 8) { return; }
+    // down the column to a grass cell with open air above it: through tree
+    // tops and flowers (grass grows in their shade too) and past anything
+    // overhead (a branch, a block put up above the ground), but not more
+    // than 2 m into solid ground
     var y = min(F.g.y, dims.y * 8 - 1);
-    var mat = 0u;
-    for (var k = 0; k < 512 && y >= max(F.g.w, 0); k++) {
+    var found = false;
+    var open = true;
+    var solid = 0;
+    let deep = i32(20u * P.resolution.w);
+    for (var k = 0; k < 768 && y >= max(F.g.w, 0) && solid < deep; k++) {
         let c = vec3<i32>(x, y, z);
         let b = c / 8;
         let ge = group_entry(b / 4, dims);
-        if (ge == 0u) { y = (b.y / 4) * 32 - 1; continue; }
+        if (ge == 0u) { y = (b.y / 4) * 32 - 1; open = true; solid = 0; continue; }
         let e = page_entry(ge, b);
-        if (e == 0u) { y = b.y * 8 - 1; continue; }
-        mat = cell_mat(e, c - b * 8);
-        // through tree tops and flowers: grass grows in their shade too
-        if (mat != 0u && (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) == 0u) { break; }
+        if (e == 0u) { y = b.y * 8 - 1; open = true; solid = 0; continue; }
+        let mat = cell_mat(e, c - b * 8);
+        let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
+        if (!through && mat == MAT_GRASS && open) { found = true; break; }
+        open = through;
+        solid = select(solid + 1, 0, through);
         y -= 1;
     }
-    if (mat != MAT_GRASS) { return; }
+    if (!found) { return; }
     let root = vec3<f32>(base.x, f32(y + 1), base.y);
     // sun visibility from just above the ground
     let sun = normalize(P.sun_dir.xyz);

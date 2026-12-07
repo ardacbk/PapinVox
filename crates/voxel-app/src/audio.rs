@@ -190,16 +190,16 @@ impl Voice {
                 let s = strength.clamp(0.0, 1.0);
                 // the plop: the cavity's ring, rising as it closes (lower
                 // for a bigger hit)
-                let f0 = (260.0 - 130.0 * s) * p;
-                self.phase += tau * f0 * (1.0 + 2.5 * (t / 0.06).min(1.0)) / rate;
-                let plop = self.phase.sin() * (-t / (0.03 + 0.03 * s)).exp() * (t / 0.002).min(1.0) * 0.7;
+                let f0 = (900.0 - 350.0 * s) * p;
+                self.phase += tau * f0 * (1.0 + 1.2 * (t / 0.05).min(1.0)) / rate;
+                let plop = self.phase.sin() * (-t / (0.025 + 0.02 * s)).exp() * (t / 0.002).min(1.0) * 0.55;
                 // spray: a band of noise, longer for a harder hit
-                self.lp += lp(3200.0 * p) * (noise - self.lp);
-                self.lp2 += lp(350.0) * (self.lp - self.lp2);
+                self.lp += lp(7000.0 * p) * (noise - self.lp);
+                self.lp2 += lp(1200.0) * (self.lp - self.lp2);
                 let spray = (self.lp - self.lp2) * 1.6 * (t / 0.004).min(1.0) * (-t / (0.06 + 0.22 * s)).exp() * (0.5 + 0.7 * s);
                 // bubbles rising after it, thinning out
                 let rate_b = (8.0 + 60.0 * s) * (1.0 - u) * (1.0 - u);
-                let bub = self.bubbles.sample(&mut self.rng, rate, rate_b, (700.0 - 250.0 * s, 2200.0 - 600.0 * s), 0.3);
+                let bub = self.bubbles.sample(&mut self.rng, rate, rate_b, (1400.0 - 300.0 * s, 4200.0 - 800.0 * s), 0.3);
                 // drops falling back onto the water
                 if t > 0.12 && next(&mut self.rng) < 40.0 * s * (1.0 - u) / rate {
                     self.drop = 0.3 + 0.5 * next(&mut self.rng);
@@ -211,10 +211,10 @@ impl Voice {
             Sound::Swim => {
                 // water pushed aside: a low swirl that swells and fades
                 let open = (std::f32::consts::PI * u).sin();
-                self.lp += lp((250.0 + 900.0 * open) * p) * (noise - self.lp);
-                self.lp2 += lp(120.0) * (self.lp - self.lp2);
-                let bub = self.bubbles.sample(&mut self.rng, rate, 14.0 * open, (500.0, 1400.0), 0.18);
-                (self.lp - self.lp2) * open * 1.5 + bub
+                self.lp += lp((900.0 + 2600.0 * open) * p) * (noise - self.lp);
+                self.lp2 += lp(450.0) * (self.lp - self.lp2);
+                let bub = self.bubbles.sample(&mut self.rng, rate, 14.0 * open, (1200.0, 3000.0), 0.18);
+                (self.lp - self.lp2) * open * 0.9 + bub
             }
             Sound::Throw => {
                 // a whoosh: noise through a filter that opens and closes
@@ -307,21 +307,21 @@ impl Beds {
         let mut out = [0.0; 2];
         // still water: low wash rising and falling with the waves, a plip now and then
         if self.gain[0][0] + self.gain[0][1] > 1e-4 {
-            self.lp[0] += lp(450.0) * (noise - self.lp[0]);
-            self.lp[1] += lp(70.0) * (self.lp[0] - self.lp[1]);
+            self.lp[0] += lp(1800.0) * (noise - self.lp[0]);
+            self.lp[1] += lp(350.0) * (self.lp[0] - self.lp[1]);
             let waves = 0.55 + 0.45 * (t * 1.3).sin() * (t * 0.41 + 1.0).sin();
-            let plip = self.bubbles[0].sample(&mut self.rng, rate, 3.0, (900.0, 1800.0), 0.25);
-            let v = (self.lp[0] - self.lp[1]) * 1.6 * waves + plip;
+            let plip = self.bubbles[0].sample(&mut self.rng, rate, 4.0, (1600.0, 3600.0), 0.22);
+            let v = (self.lp[0] - self.lp[1]) * 1.1 * waves + plip;
             out[0] += v * self.gain[0][0];
             out[1] += v * self.gain[0][1];
         }
         // flowing water: a brighter rush with many bubbles (a brook)
         if self.gain[1][0] + self.gain[1][1] > 1e-4 {
-            self.lp[2] += lp(1900.0) * (noise - self.lp[2]);
-            self.lp[3] += lp(240.0) * (self.lp[2] - self.lp[3]);
+            self.lp[2] += lp(4500.0) * (noise - self.lp[2]);
+            self.lp[3] += lp(700.0) * (self.lp[2] - self.lp[3]);
             let surge = 0.8 + 0.2 * (t * 0.7).sin() * (t * 1.9 + 2.0).sin();
-            let bub = self.bubbles[1].sample(&mut self.rng, rate, 40.0, (400.0, 1700.0), 0.35);
-            let v = (self.lp[2] - self.lp[3]) * 1.2 * surge + bub;
+            let bub = self.bubbles[1].sample(&mut self.rng, rate, 55.0, (1100.0, 3800.0), 0.3);
+            let v = (self.lp[2] - self.lp[3]) * 0.9 * surge + bub;
             out[0] += v * self.gain[1][0];
             out[1] += v * self.gain[1][1];
         }

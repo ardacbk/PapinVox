@@ -16,7 +16,7 @@ use voxel_core::raycast::{GpuGrid, Hit, Upload};
 use voxel_core::sim::{Command, Sim, DT};
 use voxel_core::world::{EditShape, MaterialId, World, AIR, BRICK, CHUNK};
 use voxel_render::ui::Ui;
-use voxel_render::{Camera, FrameSettings};
+use voxel_render::{Camera, FrameSettings, Highlight};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
@@ -274,6 +274,12 @@ pub struct Engine {
     /// An object being lifted out of the world: (op id, distance to hold it
     /// at), until its tick runs and it is in hand.
     lifting: Option<(u64, f32)>,
+    /// The object under the crosshair being looked up, a little each frame,
+    /// with the [`Engine::object_rev`] it was started at.
+    hover: Option<(voxel_core::object::ObjectSearch, u64)>,
+    /// Bumped whenever cells that may belong to objects change (not water).
+    object_rev: u64,
+    highlight_id: u64,
     /// Op ids of the edits made through [`Engine::edit`], newest last
     /// (Ctrl+Z undoes from the end).
     pub history: Vec<u64>,
@@ -346,6 +352,9 @@ impl Engine {
             volume: 0.8,
             held: None,
             lifting: None,
+            hover: None,
+            object_rev: 0,
+            highlight_id: 0,
             history: Vec::new(),
             view: ViewRequests::default(),
             gpu_info: GpuInfo::default(),
@@ -645,7 +654,11 @@ impl Engine {
             self.movement(DT as f32);
         }
         self.carry();
-        self.sim.step();
+        let changes = self.sim.step();
+        let object = |m: MaterialId| voxel_core::object::family(m).is_some();
+        if changes.iter().any(|cs| cs.runs.iter().any(|r| object(r.old) || object(r.new))) {
+            self.object_rev += 1;
+        }
         if let Some((op, dist)) = self.lifting.take() {
             if let Some(&(_, id)) = self.sim.lifted.iter().find(|l| l.0 == op) {
                 self.held = Some((id, dist));
@@ -743,6 +756,7 @@ impl Engine {
             }
             self.settings.sun_dir = voxel_render::sun_at(day.hour);
         }
+        self.update_highlight();
         if self.controls.editing && !self.paused() {
             self.settings.selected = self.pick_unblocked().map(|h| (h.cell, h.normal));
             self.settings.brush_radius = self.controls.brush.max(0);
@@ -763,9 +777,6 @@ impl Engine {
         self.input.wheel = 0.0;
     }
 
-    /// The simulation stands still: the cursor is free and the pause screen
-    /// is on ([`Controls::pause_menu`]). The window loop does not step while
-    /// paused; [`Engine::step`] itself always steps.
     /// Measure the ambient beds around the camera: still water surfaces
     /// and flowing water within earshot, and the rain.
     fn listen(&self) -> Ambience {
@@ -818,6 +829,9 @@ impl Engine {
         }
     }
 
+    /// The simulation stands still: the cursor is free and the pause screen
+    /// is on ([`Controls::pause_menu`]). The window loop does not step while
+    /// paused; [`Engine::step`] itself always steps.
     pub fn paused(&self) -> bool {
         self.controls.pause_menu && !self.input.captured
     }
@@ -1119,6 +1133,40 @@ impl Engine {
             return Err(format!("the {name} is not an object"));
         }
         voxel_core::object::object_at(&self.sim.world, at, voxel_core::object::MAX_CELLS).ok_or(format!("this {name} is too big to take whole"))
+    }
+
+    /// Outline what E or Q would take: the loose piece or the whole object
+    /// under the crosshair. A large object is looked up over a few frames.
+    fn update_highlight(&mut self) {
+        const BUDGET: usize = 20_000;
+        let active = (self.controls.carrying || self.controls.editing) && !self.paused() && self.held.is_none();
+        let reach = 3.5;
+        let (body, cell) = if active { (self.pick_body(reach), self.pick(reach)) } else { (None, None) };
+        match (body, cell) {
+            (Some((id, t, _)), cell) if cell.is_none_or(|h| t <= h.t) => {
+                self.hover = None;
+                self.settings.highlight = self.sim.bodies.iter().position(|b| b.id == id).map(Highlight::Body);
+            }
+            (_, Some(h)) if voxel_core::object::family(h.material).is_some() => {
+                let rev = self.object_rev;
+                if !self.hover.as_ref().is_some_and(|(s, r)| *r == rev && s.contains(h.cell)) {
+                    self.hover = Some((voxel_core::object::ObjectSearch::new(&self.sim.world, h.cell, voxel_core::object::MAX_CELLS), rev));
+                    self.settings.highlight = None;
+                }
+                let (search, _) = self.hover.as_mut().expect("just set");
+                if !search.done() {
+                    search.run(&self.sim.world, BUDGET);
+                    if search.done() {
+                        self.highlight_id += 1;
+                        self.settings.highlight = search.cells().and_then(|c| Highlight::cells(c.into_iter().map(|c| c.0), self.highlight_id));
+                    }
+                }
+            }
+            _ => {
+                self.hover = None;
+                self.settings.highlight = None;
+            }
+        }
     }
 
     /// Lift the whole object at `h` out of the world and take it in hand.

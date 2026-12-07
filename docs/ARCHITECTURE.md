@@ -123,8 +123,19 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
    the trace can run below window resolution and be upscaled here.
 3. **Effects** (`shaders/effects.wgsl`, `shaders/particles.wgsl`). Particles
    (spray, foam, bubbles, chips, raindrops) and grass blades live entirely on
-   the GPU.
+   the GPU. The grass scan walks down each column to the first grass cell
+   with air above it, passing leaves and solid cells up to 2 m thick, so
+   grass under an overhang or a placed block is still found.
 4. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`).
+
+**Wind sway and highlight.** Grass blades bend in `vs_grass` by a smooth
+offset. Leaf cells sway in the trace itself: on primary rays a foliage cell
+is intersected as its box moved by a small wind offset (`leaf_sway`), and it
+is shaded at the undisplaced point, so shadows and secondary rays see the
+cells where they are. The object under the crosshair is outlined from a
+bitmask over its bounding box (binding 27, `FrameSettings::highlight`),
+uploaded only when the object changes; a loose piece is tinted by its body
+index instead.
 
 **Light from glowing cells.** A material with `light` set is a light source.
 `GpuGrid` keeps one `BrickLight` per brick that holds glowing cells (centre,
@@ -159,7 +170,11 @@ look, `Game::frame`), and draws. `Engine` holds no window or GPU objects, so a
 game's logic can be stepped and tested headless. A game asks for renderer
 changes (render scale, vsync, recipes on or off) through `Engine::view`;
 `Gfx` holds the device and renderer and is shared by the window and by
-`Offscreen`, which draws the same loop into a texture.
+`Offscreen`, which draws the same loop into a texture. In the window,
+`autoscale.rs` picks the render scale: it keeps an average of the frame
+time, leaves out frames where the CPU took most of it, steps down when the
+average is over 60 FPS for half a second and up again after a wait that
+doubles whenever a step up does not hold.
 
 On-screen text is immediate mode: `Engine::ui` (`voxel_render::ui::Ui`) is a
 list of quads, rectangles and glyphs from an 8×8 font atlas, filled each frame

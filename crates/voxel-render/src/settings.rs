@@ -35,6 +35,50 @@ pub struct FrameSettings {
     /// How hard it rains, 0..1: a grey sky, dimmer sun, wet ground. The drops
     /// themselves are particles (`voxel_core::effects::Effects::rain`).
     pub rain: f32,
+    /// How much leaves and grass sway in the wind, 0..1.
+    pub sway: f32,
+    /// An object to outline (the one under the crosshair).
+    pub highlight: Option<Highlight>,
+}
+
+/// An object outlined on screen: a world object (its cells, as a bit mask
+/// over its box) or a moving body.
+#[derive(Clone, Debug)]
+pub enum Highlight {
+    Cells {
+        /// Lowest cell of the box (global cells) and its size.
+        min: IVec3,
+        dims: IVec3,
+        /// One bit per cell of the box, x fastest, then y, then z.
+        bits: std::sync::Arc<Vec<u32>>,
+        /// Changes whenever the cells do (the renderer uploads them then).
+        id: u64,
+    },
+    /// A body, by its index in the grid's body list.
+    Body(usize),
+}
+
+impl Highlight {
+    /// The highlight for these cells (global), or `None` if their box is
+    /// too large to send (over 16 million cells).
+    pub fn cells(cells: impl Iterator<Item = IVec3> + Clone, id: u64) -> Option<Self> {
+        let (min, max) = cells.clone().fold((IVec3::MAX, IVec3::MIN), |(a, b), c| (a.min(c), b.max(c)));
+        if min.x > max.x {
+            return None;
+        }
+        let dims = max - min + IVec3::ONE;
+        let n = dims.x as usize * dims.y as usize * dims.z as usize;
+        if n > 1 << 24 {
+            return None;
+        }
+        let mut bits = vec![0u32; n.div_ceil(32)];
+        for c in cells {
+            let l = c - min;
+            let i = l.x as usize + dims.x as usize * (l.y as usize + dims.y as usize * l.z as usize);
+            bits[i / 32] |= 1 << (i % 32);
+        }
+        Some(Highlight::Cells { min, dims, bits: std::sync::Arc::new(bits), id })
+    }
 }
 
 impl Default for FrameSettings {
@@ -59,6 +103,8 @@ impl Default for FrameSettings {
             wind: glam::Vec2::new(6.0, 2.0),
             glow_lights: true,
             rain: 0.0,
+            sway: 1.0,
+            highlight: None,
         }
     }
 }
