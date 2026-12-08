@@ -1763,6 +1763,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let along = fl / max(abs(dot(ns, dir)), 0.2);
                     light_lod = max(smoothstep(0.5, 1.5, along), lod);
                     if (lvl >= 0) { light_lod = max(light_lod, smoothstep(0.12, 0.65, along)); }
+                    // leaves and needles keep their cells' own light until
+                    // the cells are under a pixel: a crown's smoothed density
+                    // field shades it as one soft blob (a watercolour look)
+                    if ((u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u) { light_lod = lod; }
                     far = lvl < 0 && fl > 1.0;
                 }
             }
