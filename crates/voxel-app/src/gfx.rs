@@ -9,6 +9,10 @@ use voxel_render::Renderer;
 
 use crate::{Config, Engine, Game};
 
+/// Bytes of new coarse levels sent to the GPU a frame (about 2 ms of copying;
+/// all 200 MB at once held a frame up 87-148 ms).
+const LOD_UPLOAD_BYTES: usize = 8 << 20;
+
 /// Device, queue and renderer, and what keeps them in step with the engine.
 pub struct Gfx {
     pub device: wgpu::Device,
@@ -211,12 +215,17 @@ impl Gfx {
         // distant pixels: the coarse levels, built in the background
         engine.want_lod();
         let (fresh, lod_ups) = engine.take_lod_changes();
-        if fresh {
-            r.set_lod(&self.device, &self.queue, engine.lod());
-        } else if let Some(lod) = engine.lod() {
+        // new windows go up a slice a frame, the old ones drawn meanwhile
+        match (fresh, engine.lod()) {
+            (true, Some(lod)) => r.stage_lod(&self.device, lod),
+            (true, None) => r.set_lod(&self.device, &self.queue, None),
+            _ => {}
+        }
+        if let Some(lod) = engine.lod() {
             for (k, up) in &lod_ups {
                 r.apply_lod_upload(&self.device, &self.queue, lod, *k, up);
             }
+            r.upload_lod(&self.device, &self.queue, lod, LOD_UPLOAD_BYTES);
         }
         let poses: Vec<_> = engine.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);

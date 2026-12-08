@@ -9,6 +9,15 @@ use voxel_core::lod::{Lod, MAX_LEVELS};
 /// Words added to each level's pool for edits before it must be laid out again.
 const POOL_SPARE: usize = 1 << 16;
 
+/// How far an upload of the levels has got: level, part (0 the group
+/// table, 1 the pool) and word in it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cursor {
+    level: usize,
+    part: usize,
+    word: usize,
+}
+
 pub(crate) struct LodRes {
     pub buf: wgpu::Buffer,
     /// Per level: group table base, pool base and pool capacity, in words.
@@ -37,6 +46,16 @@ impl LodRes {
     /// Lay out and upload `lod`: as many levels, finest first, as the
     /// device lets one buffer hold.
     pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, lod: &Lod) -> Self {
+        let mut res = Self::layout(device, lod, None);
+        let mut cursor = Cursor::default();
+        res.upload(queue, lod, &mut cursor, usize::MAX);
+        res
+    }
+
+    /// The buffer and the rows for `lod`, nothing in it yet: fill it with
+    /// [`Self::upload`]. `spare` is used instead of a new buffer when it is
+    /// large enough (making and freeing 200 MB held frames up by tens of ms).
+    pub fn layout(device: &wgpu::Device, lod: &Lod, spare: Option<wgpu::Buffer>) -> Self {
         let limit = (device.limits().max_storage_buffer_binding_size as u64).min(device.limits().max_buffer_size) as usize / 4;
         let mut slots = vec![];
         let mut end = 0usize;
@@ -52,24 +71,51 @@ impl LodRes {
         if slots.is_empty() {
             return Self::empty(device);
         }
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lod"),
-            size: (end * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let buf = match spare {
+            Some(b) if b.size() >= (end * 4) as u64 => b,
+            _ => device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lod"),
+                // a little room, so that the next windows can reuse it
+                size: (end * 4 + end / 2) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
         let mut rows = [[0; 4]; 3 * MAX_LEVELS];
         for (k, (&(table, pool, _), l)) in slots.iter().zip(&lod.levels).enumerate() {
-            queue.write_buffer(&buf, (table * 4) as u64, bytemuck::cast_slice(&l.grid.groups));
-            if !l.grid.pool.is_empty() {
-                queue.write_buffer(&buf, (pool * 4) as u64, bytemuck::cast_slice(&l.grid.pool));
-            }
             let (o, d) = (l.spec.origin, l.grid.dims);
             rows[3 * k] = [o.x, o.y, o.z, l.spec.shift as i32];
             rows[3 * k + 1] = [d.x, d.y, d.z, table as i32];
             rows[3 * k + 2] = [pool as i32, 0, 0, 0];
         }
         Self { buf, slots, rows }
+    }
+
+    /// Send up to `budget` more bytes of `lod` from where `cursor` is (level
+    /// by level: its group table, then its pool). True once all of it is
+    /// sent.
+    pub fn upload(&mut self, queue: &wgpu::Queue, lod: &Lod, cursor: &mut Cursor, mut budget: usize) -> bool {
+        while let (Some(&(table, pool, _)), Some(l)) = (self.slots.get(cursor.level), lod.levels.get(cursor.level)) {
+            let (words, base) = if cursor.part == 0 { (&l.grid.groups[..], table) } else { (&l.grid.pool[..], pool) };
+            let left = words.len().saturating_sub(cursor.word);
+            let n = left.min(budget / 4);
+            if n > 0 {
+                let w = &words[cursor.word..cursor.word + n];
+                queue.write_buffer(&self.buf, ((base + cursor.word) * 4) as u64, bytemuck::cast_slice(w));
+                cursor.word += n;
+                budget -= n * 4;
+            }
+            if cursor.word < words.len() {
+                return false;
+            }
+            cursor.word = 0;
+            cursor.part += 1;
+            if cursor.part == 2 {
+                cursor.part = 0;
+                cursor.level += 1;
+            }
+        }
+        true
     }
 
     /// Send the changes `up` of level `k`. False when its pool outgrew the

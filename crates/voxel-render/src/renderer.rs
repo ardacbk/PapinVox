@@ -66,6 +66,10 @@ pub struct Renderer {
     highlight_id: Option<u64>,
     /// The coarse levels, if any (see [`Renderer::set_lod`]).
     lod: lod::LodRes,
+    /// Levels being sent over several frames, and how far it has got.
+    lod_pending: Option<(lod::LodRes, lod::Cursor)>,
+    /// The buffer of the levels last replaced, for the next ones.
+    lod_spare: Option<wgpu::Buffer>,
     /// A pixel's size in fine cells where the coarse levels take over
     /// (1: a cell is a pixel there; less hands over nearer, faster and
     /// blockier: 0.8 measured 2 ms quicker than 1 in the bench's view).
@@ -403,6 +407,8 @@ impl Renderer {
             highlight_id: None,
             lod,
             lod_px: 0.8,
+            lod_pending: None,
+            lod_spare: None,
         }
     }
 
@@ -648,6 +654,7 @@ impl Renderer {
     /// Draw distant pixels from the coarse levels `lod` (None: none). Call
     /// again when the levels were built anew.
     pub fn set_lod(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: Option<&voxel_core::lod::Lod>) {
+        self.lod_pending = None;
         self.lod = match lod {
             Some(l) => lod::LodRes::build(device, queue, l),
             None => lod::LodRes::empty(device),
@@ -656,9 +663,36 @@ impl Renderer {
         self.reset_history();
     }
 
-    /// Send the changes of coarse level `k` (from `Lod::update`).
+    /// Replace the coarse levels with `lod` over the next frames: the ones
+    /// on screen stay until [`Self::upload_lod`] has sent all of it. (Sending
+    /// 200 MB at once held a frame up 87-148 ms.)
+    pub fn stage_lod(&mut self, device: &wgpu::Device, lod: &voxel_core::lod::Lod) {
+        let spare = self.lod_pending.take().map(|(r, _)| r.buf).or_else(|| self.lod_spare.take());
+        self.lod_pending = Some((lod::LodRes::layout(device, lod, spare), lod::Cursor::default()));
+    }
+
+    /// Send up to `budget` bytes of the staged levels (see
+    /// [`Self::stage_lod`]); once all is sent they are drawn. True while
+    /// some is left.
+    pub fn upload_lod(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: &voxel_core::lod::Lod, budget: usize) -> bool {
+        let Some((res, cursor)) = &mut self.lod_pending else { return false };
+        if !res.upload(queue, lod, cursor, budget) {
+            return true;
+        }
+        let old = std::mem::replace(&mut self.lod, self.lod_pending.take().unwrap().0);
+        self.lod_spare = Some(old.buf);
+        self.rebind(device);
+        false
+    }
+
+    /// Send the changes of coarse level `k` (from `Lod::update`), to the
+    /// staged levels while there are some.
     pub fn apply_lod_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: &voxel_core::lod::Lod, k: usize, up: &Upload) {
-        if !self.lod.apply(queue, lod, k, up) {
+        let fits = match &mut self.lod_pending {
+            Some((res, _)) => res.apply(queue, lod, k, up),
+            None => self.lod.apply(queue, lod, k, up),
+        };
+        if !fits {
             self.set_lod(device, queue, Some(lod));
         }
     }

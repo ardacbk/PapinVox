@@ -408,6 +408,62 @@ fn an_exterior_crown_occludes_the_fine_world_behind_it() {
 }
 
 #[test]
+fn staged_levels_appear_only_once_fully_sent() {
+    use voxel_core::lod::{Level, LevelSpec, Lod};
+    use voxel_core::raycast::GpuGrid;
+
+    voxel_core::set_res(1);
+    let size = (96, 96);
+    let mut fine = World::with_chunks(IVec3::splat(2));
+    fine.fill_box(IVec3::ZERO, IVec3::new(2, 64, 64), ids::LEAVES_PINK);
+    let Some(mut off) = render_test_world(fine, size) else { return };
+    let spec = LevelSpec { origin: IVec3::new(-32, 0, 0), dims: IVec3::splat(64), shift: 1 };
+    let mut world = World::new();
+    world.fill_box(IVec3::new(-8, 0, 0), IVec3::new(-6, 32, 32), ids::LEAVES);
+    let grid = GpuGrid::from_world(&world, spec.origin / 8, spec.dims / 8);
+    let lod = Lod { levels: vec![Level { spec, world, grid }] };
+    let view = off.texture().create_view(&Default::default());
+    let eye = Vec3::new(-24.0, 32.0, 32.0);
+    let cam = Camera::look_at(eye, eye + Vec3::X, 60.0);
+    let settings = voxel_render::FrameSettings {
+        lod: true,
+        debug_mode: 4,
+        crosshair: false,
+        grass: false,
+        bloom: false,
+        shadows: false,
+        ao: false,
+        clouds: 0.0,
+        shafts: false,
+        taa: false,
+        ..Default::default()
+    };
+    let (device, queue) = (&off.gfx.device, &off.gfx.queue);
+    off.gfx.renderer.set_lod(device, queue, None);
+    off.gfx.renderer.stage_lod(device, &lod);
+    let mut slices = 0;
+    // a few words a frame: the crown must not show half sent
+    while off.gfx.renderer.upload_lod(device, queue, &lod, 16) {
+        slices += 1;
+        if slices % 8 == 1 {
+            off.gfx.renderer.render(device, queue, &view, &cam, 1.0, &settings, 0);
+            let pixels = off.read_rgba();
+            let i = 4 * (48 + 96 * 48);
+            assert!(pixels[i] > pixels[i + 1], "levels drawn after {slices} slices");
+        }
+    }
+    assert!(slices > 2, "{slices} slices");
+    off.gfx.renderer.render(device, queue, &view, &cam, 1.0, &settings, 0);
+    let pixels = off.read_rgba();
+    for y in 30..66 {
+        for x in 30..66 {
+            let i = 4 * (x + 96 * y);
+            assert!(pixels[i + 1] > pixels[i], "pixel ({x},{y}) not from the sent levels");
+        }
+    }
+}
+
+#[test]
 fn moving_past_a_crown_does_not_change_level_from_frame_noise() {
     use voxel_core::lod::{Level, LevelSpec, Lod};
     use voxel_core::raycast::GpuGrid;
