@@ -64,6 +64,12 @@ pub struct Renderer {
     highlight_buf: wgpu::Buffer,
     highlight_cap: usize,
     highlight_id: Option<u64>,
+    /// The coarse levels, if any (see [`Renderer::set_lod`]).
+    lod: lod::LodRes,
+    /// A pixel's size in fine cells where the coarse levels take over
+    /// (1: a cell is a pixel there; less hands over nearer, faster and
+    /// blockier: 0.8 measured 2 ms quicker than 1 in the bench's view).
+    pub lod_px: f32,
 }
 
 /// Pool records at most this many words apart are uploaded in one write.
@@ -225,6 +231,7 @@ impl Renderer {
                     },
                     ..storage_entry(28)
                 },
+                storage_entry(29),
             ],
         });
         let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -326,6 +333,7 @@ impl Renderer {
         let highlight_buf = lights::light_buffer(device, "highlight", 16 * 4);
         let sky_samples = sky_buffer(device, internal_size);
         let mut reflect = Reflect::new(device, &trace_mod);
+        let lod = lod::LodRes::empty(device);
         let (trace_bg, blit_bg) = Self::bind_groups(
             device,
             &trace_bgl,
@@ -344,6 +352,7 @@ impl Renderer {
             &highlight_buf,
             &sky_samples,
             &reflect,
+            &lod.buf,
         );
         effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid));
         reflect.bind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &scene_depth_view, internal_size, &look);
@@ -392,6 +401,8 @@ impl Renderer {
             highlight_buf,
             highlight_cap: 16,
             highlight_id: None,
+            lod,
+            lod_px: 0.8,
         }
     }
 
@@ -414,6 +425,7 @@ impl Renderer {
         highlight: &wgpu::Buffer,
         sky_samples: &wgpu::Buffer,
         reflect: &Reflect,
+        lod: &wgpu::Buffer,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("trace bg"),
@@ -437,6 +449,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 28, resource: sky_samples.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&reflect.map_view) },
                 wgpu::BindGroupEntry { binding: 24, resource: reflect.jobs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -509,6 +522,7 @@ impl Renderer {
             &self.highlight_buf,
             &self.sky_samples,
             &self.reflect,
+            &self.lod.buf,
         );
         self.trace_bg = t;
         self.blit_bg = b;
@@ -629,6 +643,29 @@ impl Renderer {
         }
         self.uploads.last_bytes = bytes;
         self.uploads.total_bytes += bytes;
+    }
+
+    /// Draw distant pixels from the coarse levels `lod` (None: none). Call
+    /// again when the levels were built anew.
+    pub fn set_lod(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: Option<&voxel_core::lod::Lod>) {
+        self.lod = match lod {
+            Some(l) => lod::LodRes::build(device, queue, l),
+            None => lod::LodRes::empty(device),
+        };
+        self.rebind(device);
+        self.reset_history();
+    }
+
+    /// Send the changes of coarse level `k` (from `Lod::update`).
+    pub fn apply_lod_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: &voxel_core::lod::Lod, k: usize, up: &Upload) {
+        if !self.lod.apply(queue, lod, k, up) {
+            self.set_lod(device, queue, Some(lod));
+        }
+    }
+
+    /// Coarse levels drawn.
+    pub fn lod_levels(&self) -> usize {
+        self.lod.levels()
     }
 
     /// Upload this frame's body poses (same order as `grid.body_slots`).
@@ -849,6 +886,9 @@ impl Renderer {
                 }
                 None => [0, 0, 0, 0xFF],
             },
+            lod_head: [if s.lod { self.lod.levels() as i32 } else { 0 }, 0, 0, 0],
+            lod_f: [self.lod_px, 0.35, 0.0, 0.0],
+            lod: self.lod.rows,
         };
         if !s.crosshair {
             p.hotbar[3] |= 1 << 31;

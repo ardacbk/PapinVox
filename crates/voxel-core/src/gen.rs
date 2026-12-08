@@ -261,7 +261,7 @@ impl GenParams {
 /// Worlds under 30 m deep (test scenes) keep the terrain of generator v3:
 /// the fixed stream course and section, unwarped hills. Their water, dry
 /// ground and falling pieces were laid out around it.
-fn small_world(p: &GenParams) -> bool {
+pub(crate) fn small_world(p: &GenParams) -> bool {
     p.chunks.z * CHUNK < 300 * p.res
 }
 
@@ -286,7 +286,20 @@ pub fn stream_center_z(p: &GenParams, x: f32) -> f32 {
     }
     let z = size_z * 0.5 + 170.0 * noise1(p.seed ^ 0x5C0, x / 320.0) + 45.0 * noise1(p.seed ^ 0x5C1, x / 110.0);
     let margin = (size_z * 0.5 - 40.0).clamp(0.0, 170.0);
-    z.clamp(size_z * 0.5 - margin, size_z * 0.5 + margin) * r
+    (z.clamp(size_z * 0.5 - margin, size_z * 0.5 + margin) + far_meander(p, x)) * r
+}
+
+/// Beyond the world's ends (the distant land, see [`crate::far`]) the
+/// stream swings wider. Exactly zero inside the world and for 5 m past its
+/// ends, so the world's own terrain does not change.
+fn far_meander(p: &GenParams, x: f32) -> f32 {
+    let size_x = (p.chunks.x * CHUNK) as f32 / p.res as f32;
+    let out = (-x).max(x - size_x);
+    if out <= 50.0 {
+        return 0.0;
+    }
+    let t = ((out - 50.0) / 1500.0).min(1.0);
+    t * t * (3.0 - 2.0 * t) * 900.0 * noise1(p.seed ^ 0x5C5, x / 2200.0)
 }
 
 /// The stream's cross-section at `x` (10 cm units): bed half-width, and how
@@ -307,26 +320,31 @@ fn stream_section(p: &GenParams, x: f32) -> (f32, f32, f32) {
 /// out once per row of columns): centre (10 cm units), how much a z
 /// distance shrinks across the stream, bed half-width and both banks.
 #[derive(Clone, Copy)]
-struct StreamAt {
-    zc: f32,
-    across: f32,
+pub(crate) struct StreamAt {
+    pub(crate) zc: f32,
+    pub(crate) across: f32,
     width: f32,
-    bank_lo: f32,
-    bank_hi: f32,
+    pub(crate) bank_lo: f32,
+    pub(crate) bank_hi: f32,
 }
 
 fn stream_at(p: &GenParams, x: i32) -> StreamAt {
+    stream_at_f(p, x as f32)
+}
+
+/// [`stream_at`] at any x in cells (the distant land samples between them).
+pub(crate) fn stream_at_f(p: &GenParams, x: f32) -> StreamAt {
     let r = p.res as f32;
-    let zc = stream_center_z(p, x as f32) / r;
+    let zc = stream_center_z(p, x) / r;
     // the distance taken across the stream (where it runs aslant, z alone
     // overstates it)
     let across = if small_world(p) {
         1.0
     } else {
-        let slope = (stream_center_z(p, x as f32 + r) - stream_center_z(p, x as f32 - r)) / (2.0 * r);
+        let slope = (stream_center_z(p, x + r) - stream_center_z(p, x - r)) / (2.0 * r);
         1.0 / (1.0 + slope * slope).sqrt()
     };
-    let (width, bank_lo, bank_hi) = stream_section(p, x as f32 / r);
+    let (width, bank_lo, bank_hi) = stream_section(p, x / r);
     StreamAt { zc, across, width, bank_lo, bank_hi }
 }
 
@@ -341,8 +359,15 @@ fn column_at(p: &GenParams, x: i32, z: i32, st: &StreamAt) -> (i32, MaterialId) 
     }
     // shapes in 10 cm units, result in cells
     let r = p.res as f32;
-    let fx = x as f32 / r;
-    let fz = z as f32 / r;
+    let h = relief(p, x as f32 / r, z as f32 / r, st);
+    let hi = (h * r).round() as i32;
+    let top = if hi <= (p.water_level + 2) * p.res { SAND } else { GRASS };
+    (hi.max(1), top)
+}
+
+/// The ground's height (10 cm units) at (`fx`, `fz`) (10 cm units), stream
+/// valley included, before rounding to cells.
+pub(crate) fn relief(p: &GenParams, fx: f32, fz: f32, st: &StreamAt) -> f32 {
     // the hills' noise is read at gently bent coordinates, so ridges do not
     // all run the same way (domain warping)
     let (wx, wz) = if small_world(p) {
@@ -365,9 +390,7 @@ fn column_at(p: &GenParams, x: i32, z: i32, st: &StreamAt) -> (i32, MaterialId) 
         let valley = bed + (d / width).min(1.0) * 6.0;
         h = valley + (h - valley) * s;
     }
-    let hi = (h * r).round() as i32;
-    let top = if hi <= (p.water_level + 2) * p.res { SAND } else { GRASS };
-    (hi.max(1), top)
+    h
 }
 
 fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32) -> MaterialId {
@@ -521,7 +544,7 @@ fn column_chunks(p: &GenParams, flora: Option<&Flora>, cx: i32, cz: i32, keep: i
 }
 
 /// Run `f` over `items` on all cores; results in item order.
-fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+pub(crate) fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(items.len().max(1));
     let f = &f;
     let mut parts: Vec<(usize, U)> = std::thread::scope(|s| {

@@ -24,6 +24,9 @@ struct Params {
     sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
     object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
     object_size: vec4<i32>, // its box, cells
+    lod_head: vec4<i32>,    // x = coarse levels drawn
+    lod_f: vec4<f32>,       // x = pixels a level's cell spans at its hand-over, y = hand-over dither
+    lod: array<vec4<i32>, 21>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -282,6 +285,10 @@ fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
     return trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u, 0.0);
 }
 
+// trace_grid gives up (no hit) past this distance: the camera's rays hand
+// over to the coarse levels there. Everything else traces to the end.
+var<private> trace_t_max: f32 = INF;
+
 // `near`: foliage cells entered closer than this are passed through (the
 // camera ray of a player walking through leaves). INF transmits diffuse
 // skylight through foliage; zero keeps it opaque for direct shadows.
@@ -316,7 +323,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
         t1 = min(t1, f);
     }
     var t = max(t0, 0.0);
-    if (t1 < t) { return h; }
+    if (t1 < t || t > trace_t_max) { return h; }
 
     let step = vec3<i32>(sign(d));
     var bcell = clamp(cell_at((o + d * t) / 8.0, step), vec3<i32>(0), dims - vec3<i32>(1));
@@ -356,7 +363,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
             let glo = (group + step * select(vec3<i32>(0), vec3<i32>(1), gmask)) * 4;
             normal = first_axis_normal(gmask, step);
             bcell = clamp(cell_at((o + d * t) / 8.0, step), glo, glo + vec3<i32>(3));
-            if (any(bcell < vec3<i32>(0)) || any(bcell >= dims)) {
+            if (any(bcell < vec3<i32>(0)) || any(bcell >= dims) || t > trace_t_max) {
                 h.steps = steps;
                 return h;
             }
@@ -443,12 +450,358 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
         t = mn;
         bcell += step * select(vec3<i32>(0), vec3<i32>(1), mask);
         normal = first_axis_normal(mask, step);
-        if (any(bcell < vec3<i32>(0)) || any(bcell >= dims)) {
+        if (any(bcell < vec3<i32>(0)) || any(bcell >= dims) || t > trace_t_max) {
             h.steps = steps;
             return h;
         }
     }
     return h;
+}
+
+// ---------------------------------------------------------------------------
+// Coarse levels (voxel_core::lod): level k has cells 2^shift fine cells wide
+// in a box of its own (its window); all of them sit in one buffer, each a
+// group table and a brick pool laid out like the world's. Positions passed
+// to these functions are in the level's own cells, from its window's corner.
+@group(0) @binding(29) var<storage, read> lod_data: array<u32>;
+
+fn lod_scale(k: i32) -> f32 {
+    return f32(1u << u32(P.lod[3 * k].w));
+}
+
+fn lod_corner(k: i32) -> vec3<f32> {
+    return vec3<f32>(P.lod[3 * k].xyz);
+}
+
+// The entry of brick b (0: empty or outside the window).
+fn lod_brick(k: i32, b: vec3<i32>) -> u32 {
+    let d = P.lod[3 * k + 1].xyz;
+    if (any(b < vec3<i32>(0)) || any(b >= d)) { return 0u; }
+    let gd = (d + vec3<i32>(3)) / 4;
+    let q = b / 4;
+    let g = lod_data[u32(P.lod[3 * k + 1].w) + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y)];
+    if (g == 0u || (g & UNIFORM_BIT) != 0u) { return g; }
+    let r = b & vec3<i32>(3);
+    return lod_data[u32(P.lod[3 * k + 2].x) + g - 1u + u32(r.x + r.y * 4 + r.z * 16)];
+}
+
+// cell_mat for a record in level k's pool
+fn lod_cell(k: i32, entry: u32, c: vec3<i32>) -> u32 {
+    if ((entry & UNIFORM_BIT) != 0u) {
+        return entry & 0xFFFFu;
+    }
+    let off = u32(P.lod[3 * k + 2].x) + entry - 1u;
+    let i = u32(c.x + c.y * 8 + c.z * 64);
+    let hdr = lod_data[off];
+    var base = off + 1u;
+    if ((hdr & PACKED_FULL) == 0u) {
+        if (((lod_data[base + (i >> 5u)] >> (i & 31u)) & 1u) == 0u) {
+            return 0u;
+        }
+        base += 16u;
+    }
+    let b = hdr & 0xFFu;
+    if (b == 0u) {
+        return lod_data[base] & 0xFFFFu;
+    }
+    let idx_start = base + (((hdr >> 8u) & 0x1FFu) + 1u) / 2u;
+    let bit = i * b;
+    let idx = (lod_data[idx_start + (bit >> 5u)] >> (bit & 31u)) & ((1u << b) - 1u);
+    if (b == 16u) {
+        return idx;
+    }
+    return (lod_data[base + (idx >> 1u)] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+}
+
+fn lod_mat(k: i32, c: vec3<i32>) -> u32 {
+    let b = vec3<i32>(floor(vec3<f32>(c) / 8.0));
+    let e = lod_brick(k, b);
+    if (e == 0u) { return 0u; }
+    return lod_cell(k, e, c - b * 8);
+}
+
+// One level, from t_start to t_end along the ray (its cells). A miss leaves
+// in h.t where the level stopped covering the ray: t_end, or where the ray
+// leaves the window. The cell the ray starts in, when it starts inside the
+// window, does not count: a coarse cell there may hold the ground the finer
+// level saw the ray pass just over.
+fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max_steps: u32) -> Hit {
+    var h: Hit;
+    h.hit = false;
+    h.limit = false;
+    h.steps = 0u;
+    h.water_t = -1.0;
+    h.water_x = -1.0;
+    h.t = t_start;
+    let dims = P.lod[3 * k + 1].xyz;
+    let zero = d == vec3<f32>(0.0);
+    let safe = select(d, vec3<f32>(1.0), zero);
+    let inv = select(vec3<f32>(1.0) / safe, vec3<f32>(INF), zero);
+    let size = vec3<f32>(dims * 8);
+    var t0 = -INF;
+    var t1 = INF;
+    var entry_axis = -1;
+    for (var a = 0; a < 3; a++) {
+        if (zero[a]) {
+            if (o[a] < 0.0 || o[a] >= size[a]) { return h; }
+            continue;
+        }
+        let ta = (0.0 - o[a]) * inv[a];
+        let tb = (size[a] - o[a]) * inv[a];
+        let n = min(ta, tb);
+        let f = max(ta, tb);
+        if (n > t0) { t0 = n; entry_axis = a; }
+        t1 = min(t1, f);
+    }
+    var t = max(t0, t_start);
+    let stop = min(t1, t_end);
+    if (stop <= t) { return h; }
+    let step = vec3<i32>(sign(d));
+    var bcell = clamp(cell_at((o + d * t) / 8.0, step), vec3<i32>(0), dims - vec3<i32>(1));
+    var normal = vec3<i32>(0);
+    let from_inside = t0 < t_start;
+    if (!from_inside && entry_axis >= 0) {
+        normal[entry_axis] = -step[entry_axis];
+    }
+    let first = cell_at(o + d * t, step);
+    let table = u32(P.lod[3 * k + 1].w);
+    let pool0 = u32(P.lod[3 * k + 2].x);
+    let gd = (dims + vec3<i32>(3)) / 4;
+    var steps = 0u;
+    loop {
+        let q = bcell / 4;
+        let g = lod_data[table + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y)];
+        var entry = g;
+        if (g != 0u && (g & UNIFORM_BIT) == 0u) {
+            let r = bcell & vec3<i32>(3);
+            entry = lod_data[pool0 + g - 1u + u32(r.x + r.y * 4 + r.z * 16)];
+        }
+        if (entry == 0u && h.water_t >= 0.0 && h.water_x < 0.0) {
+            h.water_x = t;
+        }
+        let water_g = g == (UNIFORM_BIT | MAT_WATER);
+        let water_b = entry == (UNIFORM_BIT | MAT_WATER);
+        if (water_b && h.water_t < 0.0) { h.water_t = t; }
+        if (g == 0u || water_g) {
+            steps += 1u;
+            if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
+            let tg = next_t(q, 32, step, o, inv);
+            let mg = min(tg.x, min(tg.y, tg.z));
+            let gmask = tg == vec3<f32>(mg);
+            t = mg;
+            let glo = (q + step * select(vec3<i32>(0), vec3<i32>(1), gmask)) * 4;
+            normal = first_axis_normal(gmask, step);
+            bcell = clamp(cell_at((o + d * t) / 8.0, step), glo, glo + vec3<i32>(3));
+            if (any(bcell < vec3<i32>(0)) || any(bcell >= dims) || t >= stop) {
+                h.steps = steps;
+                h.t = min(t, stop);
+                return h;
+            }
+            continue;
+        }
+        if (entry != 0u && !water_b) {
+            let base = bcell * 8;
+            var c = clamp(cell_at(o + d * t, step) - base, vec3<i32>(0), vec3<i32>(7));
+            var tc = t;
+            var n = normal;
+            loop {
+                steps += 1u;
+                if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
+                let m = lod_cell(k, entry, c);
+                if (blocks_ray(m) && !(from_inside && all(base + c == first))) {
+                    h.hit = true;
+                    h.cell = base + c;
+                    h.normal = n;
+                    h.t = tc;
+                    h.mat = m;
+                    h.steps = steps;
+                    return h;
+                }
+                if (m == MAT_WATER) {
+                    if (h.water_t < 0.0) { h.water_t = tc; }
+                } else if (h.water_t >= 0.0 && h.water_x < 0.0) {
+                    h.water_x = tc;
+                }
+                let tm = next_t(base + c, 1, step, o, inv);
+                let mn = min(tm.x, min(tm.y, tm.z));
+                let mask = tm == vec3<f32>(mn);
+                tc = mn;
+                c += step * select(vec3<i32>(0), vec3<i32>(1), mask);
+                n = first_axis_normal(mask, step);
+                if (any(c < vec3<i32>(0)) || any(c > vec3<i32>(7))) { break; }
+            }
+        }
+        steps += 1u;
+        if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
+        let tm = next_t(bcell, 8, step, o, inv);
+        let mn = min(tm.x, min(tm.y, tm.z));
+        let mask = tm == vec3<f32>(mn);
+        t = mn;
+        bcell += step * select(vec3<i32>(0), vec3<i32>(1), mask);
+        normal = first_axis_normal(mask, step);
+        if (any(bcell < vec3<i32>(0)) || any(bcell >= dims) || t >= stop) {
+            h.steps = steps;
+            h.t = min(t, stop);
+            return h;
+        }
+    }
+    return h;
+}
+
+// Where a ray from o leaves the fine grid (0 if it never enters it).
+fn grid_exit(o: vec3<f32>, d: vec3<f32>) -> f32 {
+    let size = vec3<f32>(P.grid_dims.xyz * 8);
+    var t0 = 0.0;
+    var t1 = INF;
+    for (var a = 0; a < 3; a++) {
+        if (d[a] == 0.0) {
+            if (o[a] < 0.0 || o[a] >= size[a]) { return 0.0; }
+            continue;
+        }
+        let ta = (0.0 - o[a]) / d[a];
+        let tb = (size[a] - o[a]) / d[a];
+        t0 = max(t0, min(ta, tb));
+        t1 = min(t1, max(ta, tb));
+    }
+    return select(0.0, t1, t1 >= t0);
+}
+
+struct LodHit {
+    h: Hit,
+    k: i32, // level of the hit, -1 = none
+};
+
+// The camera's ray past the fine grid (from t, fine cells): level after
+// level, each until its cells span `px` pixels (reach = where a fine cell
+// does) or its window ends. Distances come back in fine cells; the hit cell
+// is the level's.
+fn trace_lod(o: vec3<f32>, d: vec3<f32>, t_from: f32, reach: f32, max_steps: u32) -> LodHit {
+    var r: LodHit;
+    r.k = -1;
+    r.h.hit = false;
+    r.h.limit = false;
+    r.h.steps = 0u;
+    r.h.t = INF;
+    r.h.water_t = -1.0;
+    r.h.water_x = -1.0;
+    var t = t_from;
+    let n = P.lod_head.x;
+    for (var k = 0; k < n; k++) {
+        let s = lod_scale(k);
+        let t_end = select(reach * s, INF, k == n - 1);
+        if (t >= t_end) { continue; }
+        // start a cell and a half back: the coarser cells overlap the finer
+        // level's last ones a little rather than leave a seam
+        let h = trace_level(k, o / s - lod_corner(k), d, max(t / s - 1.5, 0.0), t_end / s, max_steps);
+        if (h.water_t >= 0.0 && r.h.water_t < 0.0) {
+            r.h.water_t = h.water_t * s;
+            r.h.water_x = select(-1.0, h.water_x * s, h.water_x >= 0.0);
+        }
+        if (h.hit) {
+            let wt = r.h.water_t;
+            let wx = r.h.water_x;
+            r.h = h;
+            r.h.t = h.t * s;
+            r.h.water_t = wt;
+            r.h.water_x = wx;
+            r.k = k;
+            return r;
+        }
+        if (h.limit) { return r; }
+        t = max(t, h.t * s);
+    }
+    return r;
+}
+
+// Is p (fine cells) in the shade along d, through level k and the coarser
+// ones? Each coarser level starts a few of its cells out, clear of the
+// ground under the receiver that its fatter cells may hold.
+fn lod_occluded(p: vec3<f32>, d: vec3<f32>, k0: i32, max_steps: u32) -> bool {
+    var t = 0.0;
+    for (var k = k0; k < P.lod_head.x; k++) {
+        let s = lod_scale(k);
+        let start = select(t / s, max(t / s, 2.5), k > k0);
+        let h = trace_level(k, p / s - lod_corner(k), d, start, INF, max_steps);
+        if (h.hit) { return true; }
+        if (h.limit) { return false; }
+        t = max(t, h.t * s);
+    }
+    return false;
+}
+
+fn lod_solid(k: i32, c: vec3<i32>) -> f32 {
+    return select(0.0, 1.0, blocks_ray(lod_mat(k, c)));
+}
+
+// smooth_surface in level k, a cell for a brick (p in its cells): the
+// terrace steps a cell about a pixel wide would otherwise light up and
+// darken row by row
+fn lod_smooth(k: i32, p: vec3<f32>) -> vec4<f32> {
+    let c = vec3<i32>(floor(p));
+    let t = p - vec3<f32>(c) - 0.5;
+    var w = array<vec3<f32>, 3>(0.25 - 0.5 * t, vec3<f32>(0.5), 0.25 + 0.5 * t);
+    var dw = array<vec3<f32>, 3>(vec3<f32>(-0.5), vec3<f32>(0.0), vec3<f32>(0.5));
+    let wx = vec3<f32>(w[0].x, w[1].x, w[2].x);
+    let dx = vec3<f32>(dw[0].x, dw[1].x, dw[2].x);
+    // the (at most eight) bricks the 3x3x3 cells lie in, read once
+    let lo = vec3<i32>(floor(vec3<f32>(c - vec3<i32>(1)) / 8.0));
+    let hi = vec3<i32>(floor(vec3<f32>(c + vec3<i32>(1)) / 8.0));
+    var ents: array<u32, 8>;
+    for (var i = 0; i < 8; i++) {
+        let b = lo + vec3<i32>(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        ents[i] = select(0u, lod_brick(k, b), all(b <= hi));
+    }
+    var g = vec3<f32>(0.0);
+    var v = 0.0;
+    for (var kz = 0; kz < 3; kz++) {
+        for (var j = 0; j < 3; j++) {
+            let row = c + vec3<i32>(0, j - 1, kz - 1);
+            var d = vec3<f32>(0.0);
+            for (var i = 0; i < 3; i++) {
+                let q = row + vec3<i32>(i - 1, 0, 0);
+                let b = vec3<i32>(floor(vec3<f32>(q) / 8.0));
+                let r = b - lo;
+                let e = ents[r.x + r.y * 2 + r.z * 4];
+                if (e != 0u && blocks_ray(lod_cell(k, e, q - b * 8))) { d[i] = 1.0; }
+            }
+            let sum = dot(d, wx);
+            let yz = w[j].y * w[kz].z;
+            v += sum * yz;
+            g += vec3<f32>(dot(d, dx) * yz, sum * dw[j].y * w[kz].z, sum * w[j].y * dw[kz].z);
+        }
+    }
+    let l = length(g);
+    if (l < 1e-4) { return vec4<f32>(0.0, 0.0, 0.0, v); }
+    return vec4<f32>(-g / l, v);
+}
+
+// face_ao in level k (cell and hit point in its cells)
+fn lod_face_ao(k: i32, cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>) -> f32 {
+    var u = vec3<i32>(1, 0, 0);
+    var v = vec3<i32>(0, 0, 1);
+    if (n.x != 0) { u = vec3<i32>(0, 1, 0); v = vec3<i32>(0, 0, 1); }
+    if (n.z != 0) { u = vec3<i32>(1, 0, 0); v = vec3<i32>(0, 1, 0); }
+    let f = hp - vec3<f32>(cell);
+    let fu = clamp(dot(f, vec3<f32>(u)), 0.0, 1.0);
+    let fv = clamp(dot(f, vec3<f32>(v)), 0.0, 1.0);
+    let o = cell + n;
+    let local = o & vec3<i32>(7);
+    let span = u + v;
+    if (all(local >= span) && all(local + span < vec3<i32>(8))) {
+        let entry = lod_brick(k, vec3<i32>(floor(vec3<f32>(o) / 8.0)));
+        if (entry == 0u || entry == (UNIFORM_BIT | MAT_WATER)) { return 1.0; }
+    }
+    let pu = lod_solid(k, o + u);
+    let mu = lod_solid(k, o - u);
+    let pv = lod_solid(k, o + v);
+    let mv = lod_solid(k, o - v);
+    let pp = lod_solid(k, o + u + v);
+    let pm = lod_solid(k, o + u - v);
+    let mp = lod_solid(k, o - u + v);
+    let mm = lod_solid(k, o - u - v);
+    var occ = pu * fu * fu + mu * (1.0 - fu) * (1.0 - fu) + pv * fv * fv + mv * (1.0 - fv) * (1.0 - fv);
+    occ += 0.6 * (pp * fu * fv + pm * fu * (1.0 - fv) + mp * (1.0 - fu) * fv + mm * (1.0 - fu) * (1.0 - fv));
+    return clamp(1.0 - occ * 0.32, 0.35, 1.0);
 }
 
 // A flat body (see flat_mat): one cell step at a time through its box.
@@ -1305,8 +1658,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun = normalize(P.sun_dir.xyz);
     let time = P.sun_dir.w;
 
+    // the fine grid's cells span about a pixel at `reach` (cells): past it
+    // the coarse levels take over. The distance shifts a little from frame to
+    // frame, which the TAA blends into no seam; the same for each 8x8 tile:
+    // from pixel to pixel it would split the threads of a warp between the
+    // two kinds of hit (measured 33.8 ms against 24.1 ms a frame)
+    let n_lod = P.lod_head.x;
+    let reach = f32(res.y) / (2.0 * tanf) * P.lod_f.x * (1.0 + P.lod_f.y * (rnd_px(gid.xy / 8u, 7u) - 0.5));
+    if (n_lod > 0) { trace_t_max = reach; }
     // the leaves right around the eye are not drawn (walking through a bush)
     var h = trace_grid(o, dir, max_steps, P.grid_dims.xyz, 0u, 3.0 * dm);
+    trace_t_max = INF;
+    var lvl = -1; // the coarse level of the hit, -1 = the fine grid
+    if (n_lod > 0 && !h.hit && !h.limit) {
+        let lh = trace_lod(o, dir, min(reach, grid_exit(o, dir)), reach, max_steps);
+        if (lh.h.hit) {
+            let wt = h.water_t;
+            let wx = h.water_x;
+            h = lh.h;
+            lvl = lh.k;
+            if (wt >= 0.0) {
+                h.water_t = wt;
+                h.water_x = select(h.water_x, wx, wx >= 0.0);
+            }
+        } else if (h.water_t < 0.0) {
+            h.water_t = lh.h.water_t;
+            h.water_x = lh.h.water_x;
+        }
+    }
     let mode = P.misc.x;
     // moving bodies: nearest hit wins; shading then runs in the body's frame
     let bh = trace_bodies(o, dir, max_steps, select(INF, h.t, h.hit), false);
@@ -1316,7 +1695,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ao_dims = P.grid_dims.xyz;
     var ao_base = 0u;
     var body_i = 0u;
+    // a coarse level's hit: its cells, its frame
+    var lod_s = 1.0;
+    if (lvl >= 0 && !bh.hit) {
+        lod_s = lod_scale(lvl);
+        hp_frame = hp_frame / lod_s - lod_corner(lvl);
+    }
     if (bh.hit) {
+        lvl = -1;
         on_body = true;
         body_i = bh.idx;
         let b = bodies[bh.idx];
@@ -1376,7 +1762,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (all(h.normal == vec3<i32>(0))) { n = -dir; }
         // a swaying leaf is shaded where its cell is (only its outline moves)
         var hp = o + dir * h.t;
-        if (!on_body && sways(h.mat, 1.0)) {
+        if (!on_body && lvl < 0 && sways(h.mat, 1.0)) {
             let cell = vec3<f32>(h.cell);
             hp = clamp(hp, cell, cell + 1.0);
             hp = select(hp, cell + max(n, vec3<f32>(0)), n != vec3<f32>(0));
@@ -1406,7 +1792,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var far = false; // a smooth surface is known here
             // (its 27 brick reads pay off from half a pixel per cell; nearer,
             // starting there measured the same on the shore slope)
-            if (!on_body && P.jitter.z > 0.5 && footprint > 0.5) {
+            if (!on_body && lvl < 0 && P.jitter.z > 0.5 && footprint > 0.5) {
                 let ss = smooth_surface(hp);
                 if (dot(ss.xyz, ss.xyz) > 0.5) {
                     ns = ss.xyz;
@@ -1416,6 +1802,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let along = footprint / max(abs(dot(ns, dir)), 0.2);
                     light_lod = max(smoothstep(0.5, 1.5, along), lod);
                     far = footprint > 1.0;
+                }
+            } else if (lvl >= 0 && P.jitter.z > 0.5) {
+                let ss = lod_smooth(lvl, hp_frame);
+                if (dot(ss.xyz, ss.xyz) > 0.5) {
+                    ns = ss.xyz;
+                    smooth_v = ss.w;
+                    let fl = footprint / lod_s; // pixel size in the level's cells
+                    lod = smoothstep(1.0, 3.0, fl);
+                    light_lod = max(smoothstep(0.2, 0.8, fl / max(abs(dot(ns, dir)), 0.2)), lod);
                 }
             }
             // An unresolved terrace receives sunlight in proportion to its
@@ -1435,11 +1830,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // shade each other's risers
                 let sp = hp + n * 0.002 + ns * (light_lod * min(1.5 * footprint + 1.0, 8.0));
                 var cached = -1.0;
-                if (!on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
+                if (lvl < 0 && !on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
                     cached = ground_sun(hp);
+                } else if (lvl >= 0 && !submerged && max(f32(h.normal.y), ns.y) > 0.5 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
+                    // the sun map of the fine grid, near the eye: a level's
+                    // ground may sit up to a cell of it below the fine one,
+                    // so the receiver is raised that much towards the sun
+                    cached = ground_sun(hp + sun * (1.5 * lod_s));
                 }
                 if (cached >= 0.0) {
                     shadow = cached;
+                } else if (lvl >= 0) {
+                    // from over a cell out, clear of the steps of a slope
+                    // (a cell is about a pixel here: a step's own shadow
+                    // would only crawl)
+                    if (lod_occluded(hp + n * (1.1 * lod_s) + sun * (1.5 * lod_s), sun, lvl, max_steps)) { shadow = 0.0; }
                 } else if (far && footprint > 8.0 && !submerged) {
                     // A brick spans eight cells. Preserve the shadows of thin
                     // branches until a whole brick fits inside a traced pixel.
@@ -1483,11 +1888,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var ao = 1.0;
             // (fully pre-filtered pixels skip the per-face AO: it is not seen)
             if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0)) && light_lod < 0.999) {
-                ao = face_ao(h.cell, h.normal, hp_frame, ao_dims, ao_base);
+                if (lvl >= 0) {
+                    ao = lod_face_ao(lvl, h.cell, h.normal, hp_frame);
+                } else {
+                    ao = face_ao(h.cell, h.normal, hp_frame, ao_dims, ao_base);
+                }
             }
             // pre-filtered AO: more solid around the hit than a flat surface has = a crease
             ao = mix(ao, clamp(1.0 - (smooth_v - 0.45) * 1.5, 0.4, 1.0), light_lod);
-            if (mode == 0 && P.misc.y != 0 && (ndl <= 0.0 || shadow < 1.0)) {
+            // (the sky probes see the fine grid only: open sky out there)
+            if (mode == 0 && P.misc.y != 0 && (ndl <= 0.0 || shadow < 1.0) && lvl < 0) {
                 sky_amount = surface_sky(gid.xy, h.t, hp + n * 0.02);
             }
             if (shadow > 0.0) { shadow *= cloud_shadow(hp); }
@@ -1499,7 +1909,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * 1.1;
             // light from glowing cells nearby (not on the glowing cells themselves)
             let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
-            if (!emits && P.lights.w > 0) {
+            if (!emits && P.lights.w > 0 && lvl < 0) {
                 let gn = select(n, ns, light_lod > 0.5);
                 light += glow_light(hp, gn, hp + n * 0.01 + gn * (light_lod * min(footprint, 4.0)), gid.xy, max_steps);
             }
@@ -1515,6 +1925,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (on_body) {
                     let bb = bodies[body_i];
                     pc += vec3<f32>(bb.r0.w, bb.r1.w, bb.r2.w);
+                } else if (lvl >= 0) {
+                    pc = (pc + lod_corner(lvl)) * lod_s + vec3<f32>(L.origin.xyz);
                 } else {
                     pc += vec3<f32>(L.origin.xyz);
                 }
@@ -1524,11 +1936,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else {
                 albedo *= mix(0.88 + 0.24 * hash3(h.cell), 1.0, lod);
                 // strata tint for stone / dirt by height
-                albedo *= 0.94 + 0.06 * sin(f32(h.cell.y) / dm * 0.21);
+                let cy = select(f32(h.cell.y), (f32(h.cell.y) + lod_corner(max(lvl, 0)).y) * lod_s, lvl >= 0);
+                albedo *= 0.94 + 0.06 * sin(cy / dm * 0.21);
             }
             // rain wets what is open to the sky and faces up: darker, with
             // a sheen of the sky
-            if (P.lights_f.w > 0.0 && n.y > 0.5 && !emits && !submerged && footprint < 4.0) {
+            if (P.lights_f.w > 0.0 && n.y > 0.5 && !emits && !submerged && footprint < 4.0 && lvl < 0) {
                 let up_ray = trace(hp + n * 0.01, vec3<f32>(0.0, 1.0, 0.0), min(max_steps, 160u));
                 if (!up_ray.hit) {
                     let wet = smoothstep(0.0, 0.4, P.lights_f.w) * (1.0 - smoothstep(2.0, 4.0, footprint));
@@ -1553,13 +1966,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (nf.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
             // (softer on the bed seen through water)
             // (gone once the line is thinner than a pixel, where it would only crawl)
-            let edge_fade = max(smoothstep(0.4, 1.2, footprint), light_lod);
+            let edge_fade = max(smoothstep(0.4, 1.2, footprint / lod_s), light_lod);
             col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, max(max(lod, edge_fade), select(0.0, 0.6, submerged)));
             // debug view: surface colour only (what the recipes give)
             if (mode == 4) { col = albedo + emission; }
         }
         // Editing tests voxel centres, including transformed loose pieces.
-        if (P.selected.w != 0) {
+        if (P.selected.w != 0 && lvl < 0) {
             let sc = P.selected.xyz;
             let r = f32(P.sel_normal.w);
             var edit_cell = h.cell;
@@ -1581,7 +1994,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         // the object under the crosshair: lightened, outlined where it ends
-        if (P.object.w == 1 && !on_body && in_highlight(h.cell)) {
+        if (P.object.w == 1 && !on_body && lvl < 0 && in_highlight(h.cell)) {
             let f = fract(hp);
             var e = 1.0;
             for (var a = 0; a < 3; a++) {
@@ -1701,10 +2114,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // aerial perspective
-    // (clear for the first 40 m)
-    let dist = select(2000.0, h.t / dm, h.hit);
-    let fog = sky_amount * (1.0 - exp(-max(dist - 400.0, 0.0) * 0.0004));
+    // aerial perspective (clear for the first 40 m; a third of the way to
+    // the sky's haze at a kilometre, most of it at five, where the far
+    // land ends); the sky itself keeps the haze it always had
+    let haze = select(1.0 - exp(-0.64), 1.0 - exp(-max(h.t / dm - 400.0, 0.0) * 0.00004), h.hit);
+    let fog = sky_amount * haze;
     col = mix(col, sky_base(dir) * 0.9, clamp(fog, 0.0, 1.0));
     defer_w *= 1.0 - clamp(fog, 0.0, 1.0);
 

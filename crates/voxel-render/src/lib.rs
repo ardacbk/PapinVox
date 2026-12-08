@@ -14,6 +14,7 @@ mod camera;
 pub mod effects;
 mod gpu;
 pub mod lights;
+mod lod;
 pub mod looks;
 mod palette;
 pub mod probe;
@@ -88,6 +89,15 @@ pub struct Params {
     pub object: [i32; 4],
     /// Size of the highlighted object's box, cells.
     pub object_size: [i32; 4],
+    /// Coarse levels (`voxel_core::lod`): x = how many are drawn.
+    pub lod_head: [i32; 4],
+    /// x = how many pixels a level's cell spans where the next coarser
+    /// level takes over (1: a cell is a pixel), y = how much the hand-over
+    /// distance varies from pixel to pixel (blended by the TAA).
+    pub lod_f: [f32; 4],
+    /// Three rows per level: origin (cells of the level) and shift; dims
+    /// (bricks) and group table base; pool base (words in the LOD buffer).
+    pub lod: [[i32; 4]; 3 * voxel_core::lod::MAX_LEVELS],
 }
 
 /// Camera rows for the TAA pass: pos (w = tan(fov/2)), fwd (w = aspect), right, up.

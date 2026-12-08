@@ -74,8 +74,10 @@ impl Gfx {
         let mut renderer = Renderer::new(&device, &queue, format, engine.grid(), size);
         renderer.render_scale = config.render_scale.clamp(0.25, 1.0);
         renderer.resize(&device, size);
-        // the renderer was built from the current grid
+        // the renderer was built from the current grid (and levels, if any)
         engine.take_uploads();
+        engine.take_lod_changes();
+        renderer.set_lod(&device, &queue, engine.lod());
         engine.gpu_info = crate::engine::GpuInfo {
             adapter: format!("{} ({:?})", adapter_info.name, adapter_info.backend),
             output_size: size,
@@ -149,6 +151,8 @@ impl Gfx {
                 self.renderer.resize(&self.device, self.size);
             }
             engine.take_uploads();
+            engine.take_lod_changes();
+            self.renderer.set_lod(&self.device, &self.queue, engine.lod());
             let _ = self.load_looks(engine, false);
             self.renderer.set_looks_enabled(&self.queue, self.looks.enabled);
         }
@@ -203,6 +207,16 @@ impl Gfx {
         let r = &mut self.renderer;
         for up in engine.take_uploads() {
             r.apply_upload(&self.device, &self.queue, engine.grid(), &up);
+        }
+        // distant pixels: the coarse levels, built in the background
+        engine.want_lod();
+        let (fresh, lod_ups) = engine.take_lod_changes();
+        if fresh {
+            r.set_lod(&self.device, &self.queue, engine.lod());
+        } else if let Some(lod) = engine.lod() {
+            for (k, up) in &lod_ups {
+                r.apply_lod_upload(&self.device, &self.queue, lod, *k, up);
+            }
         }
         let poses: Vec<_> = engine.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);

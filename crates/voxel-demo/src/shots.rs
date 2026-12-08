@@ -28,6 +28,14 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
     let (w, h) = (1280u32, 720u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = Renderer::new(&device, &queue, fmt, app.e.grid(), (w, h));
+    let t = Instant::now();
+    app.e.wait_lod();
+    app.e.take_lod_changes();
+    renderer.set_lod(&device, &queue, app.e.lod());
+    if let Some(px) = std::env::var("VOX_LOD_PX").ok().and_then(|v| v.parse().ok()) {
+        renderer.lod_px = px;
+    }
+    println!("coarse levels: {} in {:.1} s", renderer.lod_levels(), t.elapsed().as_secs_f32());
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shot"),
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -228,6 +236,20 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
     let (eh, _) = voxel_core::gen::column(&app.demo.params, ex as i32, ez as i32);
     let far = Camera::look_at(Vec3::new(ex, eh as f32 + 17.0 * s, ez), Vec3::new(mid.x + 100.0 * s, eh as f32 + 5.0 * s, mid.z + 200.0 * s), 70.0);
     let walk = (far.forward() * Vec3::new(1.0, 0.0, 1.0)).normalize_or_zero() * (1.4 / 60.0 / voxel_core::voxel_size_m());
+    // the far land: from the world's edge out over it, from a hill top,
+    // from high above; with the coarse levels and without
+    let edge = Vec3::new(mid.x + 280.0 * s, 0.0, mid.z - 150.0 * s);
+    let (gh, _) = voxel_core::gen::column(&app.demo.params, edge.x as i32, edge.z as i32);
+    let out = Camera::look_at(Vec3::new(edge.x, gh as f32 + 17.0 * s, edge.z), Vec3::new(edge.x + 1000.0 * s, gh as f32 - 20.0 * s, edge.z - 300.0 * s), 70.0);
+    let high = Camera::look_at(mid + Vec3::new(0.0, 1500.0 * s, 0.0), mid + Vec3::new(3000.0 * s, 300.0 * s, 1500.0 * s), 70.0);
+    let back = Camera::look_at(Vec3::new(edge.x + 900.0 * s, gh as f32 + 400.0 * s, edge.z - 200.0 * s), mid, 70.0);
+    for (name, cam) in [("02l_lod_disari", &out), ("02m_lod_yuksek", &high), ("02n_lod_geri_bakis", &back), ("02o_lod_tepe", &far)] {
+        take_ex(&mut app, &mut renderer, name, cam.clone(), 0, Vec3::ZERO, true);
+        app.e.settings.lod = false;
+        take_ex(&mut app, &mut renderer, &format!("{name}_kapali"), cam.clone(), 0, Vec3::ZERO, true);
+        app.e.settings.lod = true;
+    }
+    take_ex(&mut app, &mut renderer, "02p_lod_adimlar", out.clone(), 1, Vec3::ZERO, false);
     take_ex(&mut app, &mut renderer, "02c_uzak_taa_kapali", far.clone(), 0, Vec3::ZERO, false);
     take_ex(&mut app, &mut renderer, "02d_uzak_taa_durgun", far.clone(), 0, Vec3::ZERO, true);
     take_ex(&mut app, &mut renderer, "02e_uzak_taa_yururken", far.clone(), 0, walk, true);

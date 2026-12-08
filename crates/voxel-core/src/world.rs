@@ -651,6 +651,12 @@ impl World {
         Self::default()
     }
 
+    /// A copy of the cells alone (no edit history, nothing dirty), for work
+    /// on another thread while this one changes.
+    pub fn snapshot(&self) -> World {
+        World { chunks: self.chunks.clone(), revision: self.revision, ..World::default() }
+    }
+
     /// An all-air world of `chunks` chunks from the origin, to be filled
     /// with [`World::fill_box`] and [`World::set_raw`] before a simulation
     /// takes it.
@@ -736,6 +742,23 @@ impl World {
         let c = IVec3::new(b.x.div_euclid(4), b.y.div_euclid(4), b.z.div_euclid(4));
         let l = IVec3::new(b.x.rem_euclid(4), b.y.rem_euclid(4), b.z.rem_euclid(4));
         self.chunks.get(&c).map(|ch| ch.brick((l.x + l.y * 4 + l.z * 16) as usize))
+    }
+
+    /// Replace the brick at a global brick coordinate (stored compacted);
+    /// true when it held something else. No revision and no dirty mark:
+    /// for derived copies of a world (the distant levels of detail).
+    pub fn put_brick(&mut self, b: IVec3, mut brick: Brick) -> bool {
+        let c = b.div_euclid(IVec3::splat(BRICKS_PER_AXIS));
+        let l = b.rem_euclid(IVec3::splat(BRICKS_PER_AXIS));
+        let slot = (l.x + l.y * BRICKS_PER_AXIS + l.z * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize;
+        brick.compact();
+        if self.chunks.get(&c).map_or(brick == Brick::Empty, |ch| *ch.brick(slot) == brick) {
+            return false;
+        }
+        let ch = self.ensure_chunk(c);
+        *ch.brick_mut(slot) = brick;
+        ch.compact_slot(slot);
+        true
     }
 
     /// Generator-side write: no revision, creates the chunk if needed.

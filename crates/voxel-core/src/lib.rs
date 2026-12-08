@@ -10,6 +10,8 @@
 //! * [`fire`]: fire that spreads through what burns and leaves embers.
 //! * [`player`]: the walking player (collision, steps, slopes, crouching).
 //! * [`raycast`]: the CPU mirror of the GPU traversal and the GPU grid layout.
+//! * [`lod`]: coarser copies of the world for distant pixels, and the far
+//!   land beyond it.
 //! * [`save`]: checkpoints (base seed plus changed chunks).
 //! * [`material`]: the material catalog.
 //! * [`prefab`]: boxes of cells to copy, turn and stamp back in.
@@ -19,11 +21,13 @@
 
 pub mod body;
 pub mod effects;
+pub mod far;
 pub mod fasthash;
 pub mod fire;
 pub mod flora;
 pub mod gen;
 pub mod lights;
+pub mod lod;
 pub mod material;
 pub mod mesh;
 pub mod object;

@@ -1,0 +1,472 @@
+//! Coarser copies of the world for what is far from the camera.
+//!
+//! Level `L` (1, 2, …) has cells `2^L` fine cells wide. Each level is a fixed
+//! box of cells, its *window*, that holds the window below it and reaches
+//! further out. Inside the finer window a coarse cell is made from the eight
+//! cells under it ([`coarse_cell`]); outside it the cells come from a
+//! [`FarTerrain`] (a distant landscape), or stay air. The renderer draws a
+//! pixel from the finest level whose cells are still about a pixel wide
+//! there, so a distant hillside costs as many steps as a near one and shows
+//! whole cells instead of a blur of sub-pixel ones.
+//!
+//! Coarse levels are only drawn: nothing simulates on them, saves leave them
+//! out, and changes of the fine world reach them through [`Lod::update`].
+
+use crate::gen::par_map;
+use crate::material::{blocks_ray, ids, is_foliage, FIRST_CUSTOM};
+use crate::raycast::{GpuGrid, Upload};
+use crate::world::{Brick, Chunk, MaterialId, World, AIR, BRICK, BRICKS_PER_AXIS, CELLS_PER_BRICK, CHUNK};
+use glam::{IVec2, IVec3};
+
+/// Most coarse levels (the renderer has room for this many).
+pub const MAX_LEVELS: usize = 7;
+
+/// How far, in a level's own cells, the camera sees that level before the
+/// next coarser one takes over, at 1080p and a 70° view (a cell is then
+/// about a pixel). Windows reach this far past the fine world on every side.
+pub const HANDOVER_CELLS: i32 = 768;
+
+/// Windows start and end on multiples of this many cells, so that half a
+/// window is whole chunks of the next level.
+const ALIGN: i32 = 2 * CHUNK;
+
+/// A distant landscape: the cells outside the fine world.
+pub trait FarTerrain: Send + Sync {
+    /// The chunks `cy` of chunk column (`cx`, `cz`) of level `shift` (cells
+    /// `2^shift` fine cells wide), None where a chunk is all air.
+    fn column(&self, shift: u32, cx: i32, cz: i32, cy: std::ops::Range<i32>) -> Vec<Option<Chunk>>;
+    /// The highest fine cell anything reaches (ground, water, plants) over
+    /// the fine-cell columns from `lo` up to `hi` (exclusive).
+    fn top(&self, lo: IVec2, hi: IVec2) -> i32;
+}
+
+/// Where a level lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelSpec {
+    /// Cells are `2^shift` fine cells wide.
+    pub shift: u32,
+    /// Lowest cell of the window in this level's cells (the fine cell at
+    /// `origin << shift`); a multiple of 64.
+    pub origin: IVec3,
+    /// Size of the window in this level's cells; multiples of 64.
+    pub dims: IVec3,
+}
+
+impl LevelSpec {
+    fn end(&self) -> IVec3 {
+        self.origin + self.dims
+    }
+}
+
+/// One coarse level: its cells and their GPU form.
+pub struct Level {
+    pub spec: LevelSpec,
+    pub world: World,
+    pub grid: GpuGrid,
+}
+
+/// The coarse levels of a world, finest first.
+#[derive(Default)]
+pub struct Lod {
+    pub levels: Vec<Level>,
+}
+
+fn align_down(v: IVec3) -> IVec3 {
+    v.div_euclid(IVec3::splat(ALIGN)) * ALIGN
+}
+
+fn align_up(v: IVec3) -> IVec3 {
+    (v + IVec3::splat(ALIGN - 1)).div_euclid(IVec3::splat(ALIGN)) * ALIGN
+}
+
+/// The windows for a fine world of `fine` cells from the origin. Without a
+/// distant landscape the levels are shrunk copies of the fine world, as many
+/// as its far corners need. With one, each window reaches
+/// [`HANDOVER_CELLS`] past the fine world (wherever the camera is in it, its
+/// level is drawn until its cells are a pixel), up to `reach` fine cells
+/// across.
+pub fn plan(fine: IVec3, far: Option<(&dyn FarTerrain, i32)>) -> Vec<LevelSpec> {
+    let mut out = vec![];
+    let (mut lo, mut hi) = (IVec3::ZERO, fine);
+    let diagonal = fine.as_vec3().length();
+    if far.is_none() && diagonal <= HANDOVER_CELLS as f32 {
+        return out; // small enough that its cells stay under a pixel to its far end
+    }
+    for shift in 1..=MAX_LEVELS as u32 {
+        // the finer window in this level's cells, rounded outwards
+        let plo = lo.div_euclid(IVec3::splat(2));
+        let phi = (hi + IVec3::ONE).div_euclid(IVec3::splat(2));
+        let (wlo, whi) = match far {
+            None => (plo, phi),
+            Some((terrain, _)) => {
+                let half = ((fine.x.max(fine.z) / 2) >> shift) + HANDOVER_CELLS;
+                let c = IVec2::new(fine.x / 2, fine.z / 2) >> shift as i32;
+                let lo_xz = IVec2::new(plo.x, plo.z).min(c - IVec2::splat(half));
+                let hi_xz = IVec2::new(phi.x, phi.z).max(c + IVec2::splat(half));
+                let top = (terrain.top(lo_xz << shift as i32, hi_xz << shift as i32) >> shift) + 2;
+                (IVec3::new(lo_xz.x, plo.y.min(0), lo_xz.y), IVec3::new(hi_xz.x, phi.y.max(top), hi_xz.y))
+            }
+        };
+        let (wlo, whi) = (align_down(wlo), align_up(whi));
+        out.push(LevelSpec { shift, origin: wlo, dims: whi - wlo });
+        (lo, hi) = (wlo, whi);
+        let done = match far {
+            None => (HANDOVER_CELLS << shift) as f32 > diagonal,
+            Some((_, reach)) => ((whi.x - wlo.x) as i64) << shift >= reach as i64,
+        };
+        if done {
+            break;
+        }
+    }
+    out
+}
+
+/// Wood and leaves: they stay in a coarse cell even when they fill only one
+/// of its eight children, so trunks and crowns keep their outline far away.
+fn thin(m: MaterialId) -> bool {
+    use ids::*;
+    matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE | LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN | LEAVES_WILLOW)
+        || (m >= FIRST_CUSTOM && is_foliage(m))
+}
+
+/// The most frequent of `m` that `keep` accepts (ties: the first), AIR if none.
+fn majority(m: &[MaterialId], keep: impl Fn(MaterialId) -> bool) -> MaterialId {
+    let mut best = (0, AIR);
+    for (i, &x) in m.iter().enumerate() {
+        if !keep(x) || m[..i].contains(&x) {
+            continue;
+        }
+        let n = m[i..].iter().filter(|&&y| y == x).count();
+        if n > best.0 {
+            best = (n, x);
+        }
+    }
+    best.1
+}
+
+/// One coarse cell from its eight children (`x + 2y + 4z`):
+/// * half or more of them stop rays: solid, with the material most of the
+///   children on top show (a meadow stays green over its dirt);
+/// * else any wood or leaves: that (thin trunks and twigs stay);
+/// * else water where water and ground fill half of it (a lake keeps its
+///   level and its shore);
+/// * else air (flowers and pebbles go, the ground does not grow a cell).
+pub fn coarse_cell(m: [MaterialId; 8]) -> MaterialId {
+    if m[1..].iter().all(|&x| x == m[0]) {
+        let x = m[0];
+        return if blocks_ray(x) && !is_foliage(x) || thin(x) || x == ids::WATER { x } else { AIR };
+    }
+    let solid = m.iter().filter(|&&x| blocks_ray(x)).count();
+    if solid >= 4 {
+        // per column of two children, the upper one if it is solid, else the lower
+        let tops: [MaterialId; 4] = std::array::from_fn(|k| {
+            let (x, z) = (k & 1, k >> 1);
+            let (lower, upper) = (m[x + 4 * z], m[x + 2 + 4 * z]);
+            if blocks_ray(upper) {
+                upper
+            } else {
+                lower
+            }
+        });
+        let top = majority(&tops, blocks_ray);
+        return if top != AIR { top } else { majority(&m, blocks_ray) };
+    }
+    if m.iter().any(|&x| thin(x)) {
+        return majority(&m, thin);
+    }
+    let water = m.iter().filter(|&&x| x == ids::WATER).count();
+    if water > 0 && water + solid >= 4 {
+        return ids::WATER;
+    }
+    AIR
+}
+
+fn plain(b: Option<&Brick>) -> Option<MaterialId> {
+    match b {
+        None | Some(Brick::Empty) => Some(AIR),
+        Some(Brick::Uniform(m)) => Some(*m),
+        _ => None,
+    }
+}
+
+/// The coarse brick `b` (global, of the level above `src`) from the eight
+/// bricks of `src` under it.
+pub fn shrink_brick(src: &World, b: IVec3) -> Brick {
+    let kids: [Option<&Brick>; 8] = std::array::from_fn(|k| src.brick(b * 2 + IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2)));
+    if let Some(m0) = plain(kids[0]) {
+        if kids.iter().all(|&k| plain(k) == Some(m0)) {
+            let m = coarse_cell([m0; 8]);
+            return if m == AIR { Brick::Empty } else { Brick::Uniform(m) };
+        }
+    }
+    let mut out = Box::new([AIR; CELLS_PER_BRICK]);
+    for (k, kid) in kids.iter().enumerate() {
+        let off = IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2) * 4;
+        let dense;
+        let cells: &[MaterialId; CELLS_PER_BRICK] = match kid {
+            Some(Brick::Mixed(d)) => d,
+            Some(Brick::Packed(p)) => {
+                dense = p.unpack();
+                &dense
+            }
+            _ => {
+                let m = coarse_cell([plain(*kid).unwrap_or(AIR); 8]);
+                for z in 0..4 {
+                    for y in 0..4 {
+                        let row = (off.x + (off.y + y) * BRICK + (off.z + z) * BRICK * BRICK) as usize;
+                        out[row..row + 4].fill(m);
+                    }
+                }
+                continue;
+            }
+        };
+        for z in 0..4 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    let i = (2 * x + 2 * y * BRICK + 2 * z * BRICK * BRICK) as usize;
+                    let (s, l) = (BRICK as usize, (BRICK * BRICK) as usize);
+                    let m = [cells[i], cells[i + 1], cells[i + s], cells[i + s + 1], cells[i + l], cells[i + l + 1], cells[i + l + s], cells[i + l + s + 1]];
+                    out[((off.x + x) + (off.y + y) * BRICK + (off.z + z) * BRICK * BRICK) as usize] = coarse_cell(m);
+                }
+            }
+        }
+    }
+    let mut b = Brick::Mixed(out);
+    b.compact();
+    b
+}
+
+/// Brick `l` (0..64) of chunk `c` as a global brick coordinate.
+fn brick_in_chunk(c: IVec3, l: usize) -> IVec3 {
+    c * BRICKS_PER_AXIS + IVec3::new(l as i32 % 4, (l as i32 / 4) % 4, l as i32 / 16)
+}
+
+/// Make the cells of level `spec` from the finer `src` (its window from
+/// `src_lo` up to `src_hi`, in its cells) and the distant landscape.
+fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, spec: LevelSpec, far: Option<&dyn FarTerrain>) -> World {
+    let c0 = spec.origin.div_euclid(IVec3::splat(CHUNK));
+    let c1 = spec.end().div_euclid(IVec3::splat(CHUNK));
+    let cols: Vec<(i32, i32)> = (c0.z..c1.z).flat_map(|z| (c0.x..c1.x).map(move |x| (x, z))).collect();
+    // a brick of this level is under the finer window when its 16³ source
+    // cells are (windows are aligned so that bricks never straddle)
+    let inside = |b: IVec3| {
+        let lo = b * 2 * BRICK;
+        lo.cmpge(src_lo).all() && (lo + IVec3::splat(2 * BRICK)).cmple(src_hi).all()
+    };
+    let parts = par_map(&cols, |&(cx, cz)| {
+        let mut far_chunks: Option<Vec<Option<Chunk>>> = None;
+        let mut out = vec![];
+        for cy in c0.y..c1.y {
+            let c = IVec3::new(cx, cy, cz);
+            let under = (0..64).filter(|&l| inside(brick_in_chunk(c, l))).count();
+            let mut chunk = if under == 64 {
+                None
+            } else {
+                let fc = far_chunks.get_or_insert_with(|| far.map_or_else(|| vec![None; (c1.y - c0.y) as usize], |f| f.column(spec.shift, cx, cz, c0.y..c1.y)));
+                fc[(cy - c0.y) as usize].take()
+            };
+            if under > 0 {
+                let ch = chunk.get_or_insert_with(Chunk::default);
+                for l in 0..64 {
+                    let b = brick_in_chunk(c, l);
+                    if inside(b) {
+                        *ch.brick_mut(l) = shrink_brick(src, b);
+                    }
+                }
+            }
+            if let Some(mut ch) = chunk {
+                ch.compact();
+                if !(ch.is_collapsed() && *ch.brick(0) == Brick::Empty) {
+                    out.push((c, ch));
+                }
+            }
+        }
+        out
+    });
+    let mut w = World::new();
+    for (c, ch) in parts.into_iter().flatten() {
+        w.insert_chunk(c, ch);
+    }
+    w.clear_dirty();
+    w
+}
+
+impl Lod {
+    /// Build the levels `specs` (from [`plan`]) over the fine world (`fine`
+    /// cells from the origin).
+    pub fn build(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>) -> Self {
+        let mut levels: Vec<Level> = vec![];
+        for spec in specs {
+            let world = match levels.last() {
+                None => build_level(fine_world, IVec3::ZERO, fine, *spec, far),
+                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), *spec, far),
+            };
+            // the GPU's box ends a little over the highest cells (the
+            // window's own top is a bound, often far above them): rays above
+            // the land leave it at once instead of crossing empty groups
+            let top = world.chunk_coords().map(|c| (c.y + 1) * CHUNK).max().unwrap_or(0);
+            let mut dims = spec.dims;
+            dims.y = (align_up(IVec3::splat(top + 2 * CHUNK)).y - spec.origin.y).clamp(ALIGN, spec.dims.y);
+            let grid = GpuGrid::from_world(&world, spec.origin / BRICK, dims / BRICK);
+            levels.push(Level { spec: *spec, world, grid });
+        }
+        Self { levels }
+    }
+
+    /// Bring the levels up to date after the fine bricks `dirty` (global)
+    /// changed: each coarse brick over a changed one is made again, level by
+    /// level, while something still changes. Returns the GPU uploads, by level.
+    pub fn update(&mut self, fine_world: &World, dirty: &[IVec3]) -> Vec<(usize, Upload)> {
+        let mut out = vec![];
+        let mut changed: Vec<IVec3> = dirty.to_vec();
+        for i in 0..self.levels.len() {
+            let mut parents: Vec<IVec3> = changed.iter().map(|b| b.div_euclid(IVec3::splat(2))).collect();
+            parents.sort_unstable_by_key(|p| (p.z, p.y, p.x));
+            parents.dedup();
+            let (finer, rest) = self.levels.split_at_mut(i);
+            let level = &mut rest[0];
+            let src = finer.last().map_or(fine_world, |l| &l.world);
+            let (lo, hi) = (level.spec.origin / BRICK, level.spec.end() / BRICK);
+            let mut next = vec![];
+            for p in parents {
+                if p.cmplt(lo).any() || p.cmpge(hi).any() {
+                    continue;
+                }
+                if level.world.put_brick(p, shrink_brick(src, p)) {
+                    next.push(p);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            out.push((i, level.grid.update(&level.world, &next)));
+            changed = next;
+        }
+        out
+    }
+
+    /// Bytes the levels take on the GPU (group tables and brick pools).
+    pub fn gpu_bytes(&self) -> usize {
+        self.levels.iter().map(|l| (l.grid.groups.len() + l.grid.pool_words()) * 4).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ids::{DIRT, FLOWER_RED, GRASS, LEAVES, LOG, SAND, STONE, WATER};
+
+    #[test]
+    fn coarse_cells_keep_ground_level_thin_wood_and_the_lake() {
+        // a flat meadow cut halfway: grass over dirt, air above
+        let half = [DIRT, DIRT, GRASS, GRASS, DIRT, DIRT, GRASS, GRASS];
+        assert_eq!(coarse_cell(half), GRASS, "the top shows");
+        // a single grass child is a bump, not ground
+        assert_eq!(coarse_cell([GRASS, AIR, AIR, AIR, AIR, AIR, AIR, AIR]), AIR);
+        // a twig stays
+        assert_eq!(coarse_cell([AIR, AIR, AIR, LOG, AIR, AIR, AIR, AIR]), LOG);
+        assert_eq!(coarse_cell([AIR, LEAVES, AIR, AIR, AIR, AIR, AIR, AIR]), LEAVES);
+        // a flower does not
+        assert_eq!(coarse_cell([FLOWER_RED, AIR, AIR, AIR, AIR, AIR, AIR, AIR]), AIR);
+        // the water's surface half way up a cell: water, not a raised lake
+        assert_eq!(coarse_cell([WATER, WATER, AIR, AIR, WATER, WATER, AIR, AIR]), WATER);
+        assert_eq!(coarse_cell([WATER, AIR, AIR, AIR, AIR, AIR, AIR, AIR]), AIR);
+        // a shore: sand under water
+        assert_eq!(coarse_cell([SAND, SAND, WATER, WATER, SAND, WATER, WATER, WATER]), WATER);
+    }
+
+    fn slab_world(top: i32) -> World {
+        let mut w = World::new();
+        w.fill_box(IVec3::ZERO, IVec3::new(64, top, 64), DIRT);
+        w.fill_box(IVec3::new(0, top - 2, 0), IVec3::new(64, top, 64), GRASS);
+        w.compact_all();
+        w
+    }
+
+    #[test]
+    fn a_shrunk_world_keeps_its_surface_and_follows_edits() {
+        let fine = IVec3::new(64, 64, 64);
+        let mut w = slab_world(20);
+        // a world this small is all fine cells to the eye: no levels
+        assert!(plan(fine, None).is_empty());
+        let specs = [LevelSpec { shift: 1, origin: IVec3::ZERO, dims: IVec3::splat(64) }];
+        let mut lod = Lod::build(&w, fine, &specs, None);
+        let l1 = &lod.levels[0].world;
+        assert_eq!(l1.material(IVec3::new(5, 9, 5)), GRASS);
+        assert_eq!(l1.material(IVec3::new(5, 10, 5)), AIR);
+        assert_eq!(l1.material(IVec3::new(5, 3, 5)), DIRT);
+        // dig a pit: the coarse levels follow, only over the dug bricks
+        let (_, changes) = w.apply_edit(1, crate::world::EditShape::Box { min: IVec3::new(16, 8, 16), max: IVec3::new(32, 20, 32) }, AIR);
+        assert!(!changes.bricks.is_empty());
+        let dirty = w.drain_dirty_bricks();
+        let ups = lod.update(&w, &dirty);
+        assert!(!ups.is_empty() && ups[0].0 == 0);
+        assert_eq!(lod.levels[0].world.material(IVec3::new(10, 6, 10)), AIR);
+        assert_eq!(lod.levels[0].world.material(IVec3::new(4, 6, 4)), DIRT);
+        // the same as building it again
+        let again = Lod::build(&w, fine, &specs, None);
+        for (a, b) in lod.levels.iter().zip(&again.levels) {
+            assert_eq!(a.world.content_hash(), b.world.content_hash(), "level {}", a.spec.shift);
+        }
+    }
+
+    /// A flat distant landscape: ground up to `h` fine cells everywhere.
+    struct Flat(i32);
+
+    impl FarTerrain for Flat {
+        fn column(&self, shift: u32, cx: i32, cz: i32, cy: std::ops::Range<i32>) -> Vec<Option<Chunk>> {
+            let top = self.0 >> shift;
+            let _ = (cx, cz);
+            cy.map(|y| {
+                let y0 = y * CHUNK;
+                (y0 < top).then(|| {
+                    let mut ch = Chunk::default();
+                    for l in 0..64 {
+                        let by = y0 + (l as i32 / 4) % 4 * BRICK;
+                        if by + BRICK <= top {
+                            *ch.brick_mut(l) = Brick::Uniform(STONE);
+                        } else if by < top {
+                            let mut d = Box::new([AIR; CELLS_PER_BRICK]);
+                            for (i, m) in d.iter_mut().enumerate() {
+                                if (i as i32 / BRICK) % BRICK < top - by {
+                                    *m = STONE;
+                                }
+                            }
+                            *ch.brick_mut(l) = Brick::Mixed(d);
+                        }
+                    }
+                    ch.compact();
+                    ch
+                })
+            })
+            .collect()
+        }
+        fn top(&self, _: IVec2, _: IVec2) -> i32 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn windows_nest_and_the_far_land_meets_the_fine_world() {
+        let fine = IVec3::new(128, 64, 128);
+        let w = slab_world(20);
+        let far = Flat(20);
+        let specs = plan(fine, Some((&far, 40_000)));
+        for pair in specs.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!(b.origin.cmple(a.origin / 2).all() && (b.origin + b.dims).cmpge((a.origin + a.dims) / 2).all(), "{a:?} in {b:?}");
+        }
+        for s in &specs {
+            assert_eq!(s.origin % ALIGN, IVec3::ZERO);
+            assert_eq!(s.dims % ALIGN, IVec3::ZERO);
+            assert!(s.dims.x >= 2 * HANDOVER_CELLS);
+        }
+        assert!((specs.last().unwrap().dims.x << specs.last().unwrap().shift) >= 40_000);
+        let lod = Lod::build(&w, fine, &specs, Some(&far));
+        let l1 = &lod.levels[0].world;
+        // in the fine world (shrunk) and just outside it (far land): one level ground
+        assert_eq!(l1.material(IVec3::new(30, 9, 30)), GRASS);
+        assert_eq!(l1.material(IVec3::new(-30, 9, 30)), STONE);
+        assert_eq!(l1.material(IVec3::new(-30, 10, 30)), AIR);
+    }
+}

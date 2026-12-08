@@ -11,6 +11,7 @@ use glam::{IVec3, Vec2, Vec3, Vec4};
 use voxel_core::body::VoxelBody;
 use voxel_core::effects::Effects;
 use voxel_core::gen::{GenParams, Scene};
+use voxel_core::lod::{FarTerrain, Lod};
 use voxel_core::material::{ids, PLACEABLE};
 use voxel_core::player::{eye_height, Player};
 use voxel_core::prefab::Prefab;
@@ -316,6 +317,17 @@ pub struct Engine {
     pub gpu_info: GpuInfo,
     grid: GpuGrid,
     uploads: Vec<Upload>,
+    /// Coarse copies of the world and the far land for distant pixels
+    /// ([`Engine::want_lod`]), once built.
+    lod: Option<Lod>,
+    /// The levels being built on another thread, and the bricks changed
+    /// meanwhile (brought in when they are done).
+    lod_job: Option<std::thread::JoinHandle<Lod>>,
+    lod_missed: Vec<IVec3>,
+    /// Changes of the levels for the renderer, by level; `lod_new`: the
+    /// levels were built anew (or dropped) and go up whole.
+    lod_uploads: Vec<(usize, Upload)>,
+    lod_new: bool,
     size: IVec3,
     next_op: u64,
     last_edit_tick: u64,
@@ -335,6 +347,19 @@ pub struct Engine {
     /// Each body's velocity at the last tick and the tick of its last hit
     /// sound.
     body_motion: std::collections::HashMap<u64, (Vec3, u64)>,
+}
+
+/// How far the far land reaches across, metres (its last level ends there).
+const FAR_REACH_M: f32 = 6000.0;
+
+/// The coarse levels over `world` (`size` cells from the origin), with the
+/// far land of the landscape `origin` around it when it has one.
+fn build_lod(world: &World, size: IVec3, origin: &GenParams) -> Lod {
+    let far = voxel_core::far::FarLand::new(origin);
+    let far = far.as_ref().map(|f| f as &dyn FarTerrain);
+    let reach = (FAR_REACH_M * Engine::cells_per_metre()) as i32;
+    let specs = voxel_core::lod::plan(size, far.map(|f| (f, reach)));
+    Lod::build(world, size, &specs, far)
 }
 
 impl Engine {
@@ -391,6 +416,11 @@ impl Engine {
             gpu_info: GpuInfo::default(),
             grid,
             uploads: Vec::new(),
+            lod: None,
+            lod_job: None,
+            lod_missed: Vec::new(),
+            lod_uploads: Vec::new(),
+            lod_new: false,
             size,
             next_op: 1,
             last_edit_tick: 0,
@@ -736,6 +766,7 @@ impl Engine {
                 let bricks: Vec<IVec3> = chunks.iter().flat_map(|&c| (0..64).map(move |i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16))).collect();
                 let up = self.grid.update(&self.sim.world, &bricks);
                 self.uploads.push(up);
+                self.track_lod(&bricks);
                 self.view.reset_history = true;
             }
             None => {
@@ -743,10 +774,86 @@ impl Engine {
                 self.grid = GpuGrid::from_world(&self.sim.world, IVec3::ZERO, chunks * (CHUNK / BRICK));
                 self.uploads.clear();
                 self.view.rebuild = true;
+                // the levels are made again from the new world when asked for
+                // (a build under way is left to finish and dropped)
+                let wanted = self.lod.is_some() || self.lod_job.is_some();
+                self.lod = None;
+                self.lod_job = None;
+                self.lod_uploads.clear();
+                self.lod_new = true;
+                if wanted {
+                    self.want_lod();
+                }
             }
         }
         if let Some(up) = self.grid.set_bodies(&self.sim.bodies) {
             self.uploads.push(up);
+        }
+    }
+
+    /// Start building the coarse levels for distant pixels (and, for a
+    /// generated landscape, the far land around it) on another thread,
+    /// unless they are built or under way. The window layer asks for them;
+    /// headless runs never pay for them. Until they are done the renderer
+    /// draws the world alone.
+    pub fn want_lod(&mut self) {
+        if self.lod.is_some() || self.lod_job.is_some() {
+            return;
+        }
+        let world = self.sim.world.snapshot();
+        let (size, origin) = (self.size, self.origin.clone());
+        self.lod_missed.clear();
+        self.lod_job = Some(std::thread::spawn(move || build_lod(&world, size, &origin)));
+    }
+
+    /// Wait until the coarse levels are built (still pictures, benchmarks).
+    pub fn wait_lod(&mut self) {
+        self.want_lod();
+        if let Some(job) = self.lod_job.take() {
+            if let Ok(lod) = job.join() {
+                self.finish_lod(lod);
+            }
+        }
+    }
+
+    /// The coarse levels, once built.
+    pub fn lod(&self) -> Option<&Lod> {
+        self.lod.as_ref()
+    }
+
+    /// Changes of the coarse levels since the last call: whether they were
+    /// built anew (send them whole with `Renderer::set_lod`), and the
+    /// uploads of each level otherwise.
+    pub fn take_lod_changes(&mut self) -> (bool, Vec<(usize, Upload)>) {
+        (std::mem::take(&mut self.lod_new), std::mem::take(&mut self.lod_uploads))
+    }
+
+    fn finish_lod(&mut self, mut lod: Lod) {
+        let missed = std::mem::take(&mut self.lod_missed);
+        if !missed.is_empty() {
+            lod.update(&self.sim.world, &missed);
+        }
+        self.lod = Some(lod);
+        self.lod_uploads.clear();
+        self.lod_new = true;
+    }
+
+    /// Bring the coarse levels after the changed bricks `dirty` (or keep them
+    /// for a build under way), and take a finished build.
+    fn track_lod(&mut self, dirty: &[IVec3]) {
+        if self.lod_job.as_ref().is_some_and(|j| j.is_finished()) {
+            if let Some(Ok(lod)) = self.lod_job.take().map(|j| j.join()) {
+                self.finish_lod(lod);
+            }
+        }
+        if dirty.is_empty() {
+            return;
+        }
+        if self.lod_job.is_some() {
+            self.lod_missed.extend_from_slice(dirty);
+        } else if let Some(lod) = &mut self.lod {
+            let ups = lod.update(&self.sim.world, dirty);
+            self.lod_uploads.extend(ups);
         }
     }
 
@@ -834,6 +941,7 @@ impl Engine {
             let up = self.grid.update(&self.sim.world, &dirty);
             self.uploads.push(up);
         }
+        self.track_lod(&dirty);
         if let Some(up) = self.grid.set_bodies(&self.sim.bodies) {
             self.uploads.push(up);
         }

@@ -25,6 +25,14 @@ pub(crate) fn bench() {
     let (w, h) = (1920u32, 1080u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = Renderer::new(&device, &queue, fmt, app.e.grid(), (w, h));
+    let t = Instant::now();
+    app.e.wait_lod();
+    app.e.take_lod_changes();
+    renderer.set_lod(&device, &queue, app.e.lod());
+    if let Some(px) = std::env::var("VOX_LOD_PX").ok().and_then(|v| v.parse().ok()) {
+        renderer.lod_px = px;
+    }
+    println!("coarse levels: {} in {:.1} s, {} MB", renderer.lod_levels(), t.elapsed().as_secs_f32(), app.e.lod().map_or(0, |l| l.gpu_bytes() >> 20));
     if let Some(p) = &app.demo.looks_path {
         if let Err(e) = renderer.set_looks(&device, &queue, &std::fs::read_to_string(p).unwrap_or_default()) {
             println!("recipes: {}:{e} (the built-in ones stay)", p.display());
@@ -72,12 +80,20 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
     let wl = app.demo.params.wl() as f32;
     for (label, scale, shadows, ao, bodies, water, parts, taa, far) in [
         ("full quality", 1.0f32, true, true, 0usize, false, false, true, true),
+        ("LOD off", 1.0, true, true, 0, false, false, true, true),
+        ("far view", 1.0, true, true, 0, false, false, true, true),
+        ("far view LOD off", 1.0, true, true, 0, false, false, true, true),
+        ("far view no shadows", 1.0, false, true, 0, false, false, true, true),
+        ("far view no shadows LOD off", 1.0, false, true, 0, false, false, true, true),
+        ("far view bare", 1.0, false, false, 0, false, false, true, true),
+        ("far view bare LOD off", 1.0, false, false, 0, false, false, true, true),
         ("far filter off", 1.0, true, true, 0, false, false, true, false),
         ("TAA off", 1.0, true, true, 0, false, false, false, true),
         ("no shadows", 1.0, false, true, 0, false, false, true, true),
         ("0.67 scale", 0.67, true, true, 0, false, false, true, true),
         ("0.5 scale", 0.5, true, true, 0, false, false, true, true),
         ("near water", 1.0, true, true, 0, true, false, true, true),
+        ("near water LOD off", 1.0, true, true, 0, true, false, true, true),
         ("grass off", 1.0, true, true, 0, false, false, true, true),
         ("recipes off", 1.0, true, true, 0, false, false, true, true),
         ("64k particles", 1.0, true, true, 0, false, true, true, true),
@@ -101,6 +117,8 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         };
         settings.taa = taa;
         settings.far_filter = far;
+        settings.lod = !label.contains("LOD off");
+        let outward = label.starts_with("far view");
         settings.grass = label != "grass off";
         renderer.set_looks_enabled(&queue, label != "recipes off");
         // 64k motes in a 20 m box over the centre of the view, emitted over
@@ -165,7 +183,12 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
             let a = f as f32 / 240.0 * std::f32::consts::TAU;
             let s = app.demo.params.res as f32;
             let pos = mid + Vec3::new(a.cos() * 260.0, 120.0 + (a * 2.0).sin() * 40.0, a.sin() * 260.0) * s;
-            let cam = if water {
+            let cam = if outward {
+                // from inside the world near its edge, out over the far land
+                let c = mid + Vec3::new(a.cos() * 200.0, 0.0, a.sin() * 200.0) * s;
+                let c = Vec3::new(c.x, 190.0 * s, c.z);
+                Camera::look_at(c, c + Vec3::new(a.cos(), -0.08, a.sin()), 70.0)
+            } else if water {
                 let c = Vec3::new(wx + a.cos() * 6.0 * s, wl, wz + a.sin() * 3.0 * s);
                 Camera::look_at(c + Vec3::new(-14.0, 14.0, -10.0) * s, c + Vec3::new(6.0, -4.0, 2.0) * s, 70.0)
             } else {

@@ -22,6 +22,9 @@ pub struct FrameSettings {
     pub taa: bool,
     /// Pre-filtered shading where a voxel is smaller than a pixel.
     pub far_filter: bool,
+    /// Distant pixels from the coarse levels of the world and the far land
+    /// (when the renderer has them, see `Renderer::set_lod`).
+    pub lod: bool,
     /// Seconds since the last frame, for the effects.
     pub dt: f32,
     /// Grass blades around the camera.
@@ -101,6 +104,7 @@ impl Default for FrameSettings {
             hotbar: None,
             taa: true,
             far_filter: true,
+            lod: true,
             dt: 1.0 / 60.0,
             grass: true,
             shafts: true,

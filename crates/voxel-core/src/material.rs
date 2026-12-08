@@ -93,12 +93,14 @@ pub mod ids {
     // catalog v5: fire
     pub const EMBER: MaterialId = 38;
     pub const CHAR: MaterialId = 39;
+    // catalog 6: the distant mountains' peaks
+    pub const SNOW: MaterialId = 40;
 }
 
 /// The catalog only grows: ids are never reused or changed, new ones are
 /// added at the end and the version goes up. A save made with an older
 /// catalog therefore still opens (see `save::header`).
-pub const CATALOG_VERSION: u32 = 5;
+pub const CATALOG_VERSION: u32 = 6;
 
 /// Every material: the built-in ones, then the registered ones, by id.
 pub fn catalog() -> Vec<Material> {
@@ -365,6 +367,7 @@ fn builtin() -> Vec<Material> {
         // then to nothing; embers that water puts out turn to char
         Material { light: [1.6, 0.5, 0.1], hardness: 0.05, ..m(EMBER, "ember", "embers", srgb(150, 50, 20), 300.0, 0.5, false) },
         hard(0.1, m(CHAR, "char", "char", srgb(34, 30, 28), 300.0, 0.6, false)),
+        hard(0.05, m(SNOW, "snow", "snow", srgb(236, 240, 246), 400.0, 0.3, false)),
     ]
 }
 
