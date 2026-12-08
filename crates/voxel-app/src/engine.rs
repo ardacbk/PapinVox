@@ -293,6 +293,10 @@ pub struct Engine {
     pub sounds: Vec<SoundEvent>,
     /// Master volume, 0 (silent) to 1.
     pub volume: f32,
+    /// The water and rain beds' share of the master volume, 0 to 1.
+    pub ambience_volume: f32,
+    /// The key list at the top right of the screen while playing (F1).
+    pub hud_keys: bool,
     /// The piece being carried: its body id and how far ahead, in cells.
     pub held: Option<(u64, f32)>,
     /// An object being lifted out of the world: (op id, distance to hold it
@@ -409,6 +413,8 @@ impl Engine {
             diagnostics: false,
             sounds: Vec::new(),
             volume: 0.8,
+            ambience_volume: 0.5,
+            hud_keys: true,
             held: None,
             lifting: None,
             hover: None,
@@ -1145,6 +1151,9 @@ impl Engine {
         if c.editing {
             add("Left / right click", "dig / build (water sprays in the aim direction)");
             add("1-9, wheel", "material");
+            if c.pause_menu {
+                add("`", "next tool (brush, fire, water jet, blast, box select, stamp)");
+            }
             add("[ ]", "brush size");
             add("Q", "break a whole object (a flower, a log)");
             if c.blast_m > 0.0 {
@@ -1166,6 +1175,9 @@ impl Engine {
             add("Pad: RT / LT", "dig / build");
             add("Pad: LB RB, D-pad", "material, brush size (left: break whole)");
             add("Pad: Start", "pause / play");
+        }
+        if c.pause_menu {
+            add("F1", "show or hide the keys on screen");
         }
         add("F11", "toggle fullscreen");
         out
@@ -1225,6 +1237,12 @@ impl Engine {
         }
         if self.controls.editing && key == KeyCode::KeyQ {
             self.break_object();
+        }
+        if self.controls.pause_menu && key == KeyCode::F1 {
+            self.hud_keys = !self.hud_keys;
+        }
+        if self.controls.editing && self.controls.pause_menu && key == KeyCode::Backquote {
+            self.next_tool();
         }
         if !self.controls.editing {
             return;

@@ -64,7 +64,7 @@ cd PapinVox
 cargo run --release -p voxel-demo
 ```
 
-Choose **Resume** to play. Press **Esc** to pause and open the world menu. **Inventory** (also **Tab**) shows each material by name and block icon and lets you change brush shape and diameter. **Tools** equips fire, the water jet and editing tools. **Settings** controls the display, weather, audio and movement.
+Choose **Resume** to play. While playing, the bar at the bottom shows the materials (1–9) and the equipped tool, the top left where you are and which way you face, and the top right the keys. Press **Esc** to pause and open the world menu. **Inventory** (also **Tab**) shows each material by name and block icon and lets you change brush shape and diameter. **Tools** equips fire, the water jet and editing tools. **Settings** controls the display, weather, audio and movement.
 
 The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. The default at every voxel size is fixed native resolution. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
 
@@ -155,6 +155,7 @@ cargo run --release -p voxel-app --example caves          # a game's own generat
 | --- | --- |
 | Esc | Open the world menu, or resume play |
 | Tab | Open the material inventory. Click a named block to equip it. |
+| ` (left of 1) | Next tool: brush, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials) |
 | Tools → Fire / Water jet | Click to ignite or hold to spray in the direction of aim |
 | Tools → Box select | Left and right click mark opposite corners. Use Copy box, then Stamp to place the copy. |
 | Settings → Display | Toggle fullscreen or choose a fixed trace size or Auto |
@@ -179,7 +180,7 @@ cargo run --release -p voxel-app --example caves          # a game's own generat
 | I | Clouds: none, few, many, overcast |
 | X | Rain: none, drizzle, rain, downpour |
 | Z | Light from glowing blocks on / off |
-| F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo) |
+| F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo); F1 also shows or hides the key list at the top right |
 | M | Appearance recipes on / off (catalog colours) |
 | G / O / H / L / J / N / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / light shafts / bloom / fixed render scale (1, 0.75, 0.5) / vsync |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`) |

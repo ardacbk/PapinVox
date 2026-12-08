@@ -1,7 +1,8 @@
 use super::*;
 use voxel_core::far::FarLand;
 
-/// Collision chunks around a walker who has crossed the landscape boundary.
+/// Collision chunks around a walker who has crossed the landscape boundary
+/// or is above the world's top.
 /// Only this small neighbourhood is regenerated. Edits, water and bodies in
 /// the simulation keep their original coordinates and checkpoint contents.
 #[derive(Default)]
@@ -19,7 +20,12 @@ impl WalkingWorld {
         if lo.cmpge(IVec3::ZERO).all() && hi.cmplt(origin.chunks).all() {
             return world;
         }
-        let Some(far) = FarLand::new(origin) else { return world };
+        // without a far land the world's sides stay walls, but above its top
+        // is open sky: a walker let go up there must fall
+        let far = FarLand::new(origin);
+        if far.is_none() && hi.y < origin.chunks.y {
+            return world;
+        }
         if self.cached.as_ref().is_some_and(|(a, b, r, p)| *a == lo && *b == hi && *r == world.revision && voxel_core::save::same_scene(p, origin)) {
             return &self.world;
         }
@@ -37,12 +43,14 @@ impl WalkingWorld {
                             local.ensure_chunk(c);
                         }
                     }
+                } else if far.is_none() {
+                    // past a side of a world without a far land: a wall
                 } else if reuse && (lo.y..=hi.y).all(|y| self.world.chunk(IVec3::new(x, y, z)).is_some()) {
                     for y in lo.y..=hi.y {
                         let c = IVec3::new(x, y, z);
                         local.insert_chunk(c, self.world.unload_chunk(c).unwrap());
                     }
-                } else {
+                } else if let Some(far) = &far {
                     for (y, ch) in (lo.y..=hi.y).zip(far.column(0, x, z, lo.y..hi.y + 1)) {
                         local.insert_chunk(IVec3::new(x, y, z), ch.unwrap_or_default());
                     }

@@ -337,7 +337,7 @@ impl<G: Game> Runner<G> {
         let sounds = std::mem::take(&mut self.engine.sounds);
         if let Some(a) = &self.audio {
             a.play(sounds, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume);
-            a.ambience(&self.engine.ambience, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume);
+            a.ambience(&self.engine.ambience, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume * self.engine.ambience_volume);
         }
         self.sync_cursor();
         self.update_title();

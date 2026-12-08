@@ -283,7 +283,7 @@ impl Ambience {
             [0.6 * g[0] + 0.4 * mid, 0.6 * g[1] + 0.4 * mid]
         };
         let r = self.rain.clamp(0.0, 1.0) * master * std::f32::consts::FRAC_1_SQRT_2;
-        [at(self.calm.clamp(0.0, 1.0) * 0.5, self.calm_at), at(self.flow.clamp(0.0, 1.0), self.flow_at), [r, r]]
+        [at(self.calm.clamp(0.0, 1.0) * 0.3, self.calm_at), at(self.flow.clamp(0.0, 1.0) * 0.5, self.flow_at), [r, r]]
     }
 }
 
@@ -323,23 +323,25 @@ impl Beds {
         let lp = |hz: f32| 1.0 - (-tau * hz / rate).exp();
         let noise = next(&mut self.rng) * 2.0 - 1.0;
         let mut out = [0.0; 2];
-        // still water: low wash rising and falling with the waves, a plip now and then
+        // still water: a soft low wash in slow swells, now and then a plip
+        // (kept dark and gentle: a steady hiss beside a lake tires the ear)
         if self.gain[0][0] + self.gain[0][1] > 1e-4 {
-            self.lp[0] += lp(1800.0) * (noise - self.lp[0]);
-            self.lp[1] += lp(350.0) * (self.lp[0] - self.lp[1]);
-            let waves = 0.55 + 0.45 * (t * 1.3).sin() * (t * 0.41 + 1.0).sin();
-            let plip = self.bubbles[0].sample(&mut self.rng, rate, 4.0, (1600.0, 3600.0), 0.22);
-            let v = (self.lp[0] - self.lp[1]) * 1.1 * waves + plip;
+            self.lp[0] += lp(600.0) * (noise - self.lp[0]);
+            self.lp[1] += lp(120.0) * (self.lp[0] - self.lp[1]);
+            let swell = (0.5 + 0.5 * (t * 0.9).sin() * (t * 0.37 + 1.0).sin()).powi(2);
+            let plip = self.bubbles[0].sample(&mut self.rng, rate, 1.2, (900.0, 2200.0), 0.08);
+            let v = (self.lp[0] - self.lp[1]) * 1.6 * (0.15 + 0.85 * swell) + plip;
             out[0] += v * self.gain[0][0];
             out[1] += v * self.gain[0][1];
         }
-        // flowing water: a brighter rush with many bubbles (a brook)
+        // flowing water: a murmur with bubbles (a brook), its highs rolled
+        // off well below the hiss of the old version
         if self.gain[1][0] + self.gain[1][1] > 1e-4 {
-            self.lp[2] += lp(4500.0) * (noise - self.lp[2]);
-            self.lp[3] += lp(700.0) * (self.lp[2] - self.lp[3]);
-            let surge = 0.8 + 0.2 * (t * 0.7).sin() * (t * 1.9 + 2.0).sin();
-            let bub = self.bubbles[1].sample(&mut self.rng, rate, 55.0, (1100.0, 3800.0), 0.3);
-            let v = (self.lp[2] - self.lp[3]) * 0.9 * surge + bub;
+            self.lp[2] += lp(1500.0) * (noise - self.lp[2]);
+            self.lp[3] += lp(220.0) * (self.lp[2] - self.lp[3]);
+            let surge = 0.75 + 0.25 * (t * 0.7).sin() * (t * 1.9 + 2.0).sin();
+            let bub = self.bubbles[1].sample(&mut self.rng, rate, 14.0, (700.0, 2000.0), 0.12);
+            let v = (self.lp[2] - self.lp[3]) * 1.2 * surge + bub;
             out[0] += v * self.gain[1][0];
             out[1] += v * self.gain[1][1];
         }
@@ -604,6 +606,28 @@ mod tests {
             let tail = &x[x.len() * 95 / 100..];
             assert!(tail.iter().all(|v| v.abs() < 0.6 * peak + 0.02), "{s:?}");
         }
+    }
+
+    /// The water beds stay soft: little of their energy is in the highs
+    /// (brightness: RMS of the sample-to-sample change over the RMS; the
+    /// rain's hiss is about 1.15) and they are quieter than the rain at
+    /// equal gain.
+    #[test]
+    fn water_beds_are_soft() {
+        let rate = 48000.0;
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let bed = |k: usize| {
+            let mut g = [[0.0; 2]; 3];
+            g[k] = [0.5, 0.5];
+            let x = render_beds(g, 4.0, rate);
+            let x = &x[x.len() / 4..];
+            let d: Vec<f32> = x.windows(2).map(|w| w[1] - w[0]).collect();
+            (rms(x), rms(&d) / rms(x))
+        };
+        let (calm, flow, rain) = (bed(0), bed(1), bed(2));
+        // (the earlier hissing beds measured 0.70 and 0.97)
+        assert!(calm.1 < 0.5 && flow.1 < 0.75, "calm {calm:?} flow {flow:?}");
+        assert!(calm.0 < rain.0 && flow.0 < rain.0, "calm {calm:?} flow {flow:?} rain {rain:?}");
     }
 
     #[test]

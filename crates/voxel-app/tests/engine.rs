@@ -1043,3 +1043,42 @@ fn a_gamepad_walks_looks_digs_and_pauses() {
     e.pad_button(&mut (), PadButton::Start, true);
     assert!(e.paused());
 }
+
+#[test]
+fn landing_from_flight_falls_to_the_ground() {
+    // a world with a far land and one without (whose top used to hold the
+    // walker up like a ceiling); over it, high above its top, and outside it
+    voxel_core::set_res(1);
+    for z_chunks in [10, 4] {
+        let mut e = Engine::generate(GenParams { chunks: IVec3::new(4, 8, z_chunks), trees: false, bridge: false, ..Default::default() });
+        let top = e.size().y as f32;
+        let starts: &[(f32, f32)] = if z_chunks == 10 { &[(60.0, top - 20.0), (60.0, top + 250.0), (-100.0, top + 150.0)] } else { &[(60.0, top + 150.0)] };
+        for &(x, y) in starts {
+            e.player = None;
+            let start = Vec3::new(x, y, 60.0);
+            e.camera = Camera::look_at(start, start + Vec3::X, 70.0);
+            e.key(&mut (), KeyCode::KeyF, true);
+            let y0 = e.player.as_ref().expect("walking").pos.y;
+            for _ in 0..600 {
+                e.step(&mut ());
+            }
+            let p = e.player.as_ref().unwrap();
+            assert!(p.on_ground && p.pos.y < y0 - 50.0 && p.pos.y < top, "from {start:?}: feet {y0} to {:?}", p.pos);
+        }
+    }
+}
+
+#[test]
+fn the_key_left_of_one_equips_the_next_tool() {
+    let mut e = floor();
+    e.controls.pause_menu = true;
+    e.key(&mut (), KeyCode::Backquote, true);
+    assert_eq!(e.status, "Fire equipped");
+    e.key(&mut (), KeyCode::Backquote, true);
+    assert_eq!(e.status, "Water jet equipped");
+    // the stamp waits for a copy: past the box select back to the brush
+    for _ in 0..3 {
+        e.key(&mut (), KeyCode::Backquote, true);
+    }
+    assert_eq!(e.status, "Brush equipped");
+}

@@ -79,6 +79,7 @@ enum Action {
     Diagnostics,
     Options(bool),
     Volume,
+    Ambience,
     Sensitivity,
     Flight,
     Support,
@@ -399,6 +400,7 @@ impl Menu {
                 (Action::Support, format!("Support {}", on(e.sim.support_on_place))),
                 (Action::Grass, format!("Grass {}", on(s.grass))),
                 (Action::Glow, format!("Glow lights {}", on(s.glow_lights))),
+                (Action::Ambience, format!("Water and rain {:.0}%", e.ambience_volume * 100.0)),
             ]
         } else {
             vec![
@@ -442,9 +444,37 @@ impl Engine {
         self.ui = ui;
         self.menu = menu;
     }
+    /// Equip the next tool (` , the key left of 1): brush, fire, water jet, blast, box select,
+    /// and stamp once something is copied.
+    pub(super) fn next_tool(&mut self) {
+        const ORDER: [Tool; 6] = [Tool::Build, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp];
+        let mut i = ORDER.iter().position(|&t| t == self.menu.tool).unwrap_or(0);
+        loop {
+            i = (i + 1) % ORDER.len();
+            let t = ORDER[i];
+            let usable = match t {
+                Tool::Stamp => self.clipboard.is_some(),
+                Tool::Blast => self.controls.blast_m > 0.0,
+                _ => true,
+            };
+            if usable {
+                self.menu.tool = t;
+                self.status = format!("{} equipped", t.label());
+                return;
+            }
+        }
+    }
+
+    /// The heads-up display while playing: the reticle; the material bar
+    /// (1-9) with the equipped tool beside it and what the buttons do above
+    /// it; where the player is and which way it faces; and the keys (F1).
     pub(super) fn draw_equipment(&mut self) {
         let (w, h) = (self.ui.size.0 as f32, self.ui.size.1 as f32);
         let unit = (w / 385.0).min(h / 315.0).floor().clamp(1.0, 4.0);
+        let (sw, sh) = ((w / unit).floor() as i32, (h / unit).floor() as i32);
+        let small = (unit / 2.0).floor().max(1.0) as u32;
+        let shade: Color = [0.05, 0.08, 0.06, 0.55];
+        let glass: Color = [0.10, 0.16, 0.15, 0.82];
         let mut c = Canvas { ui: &mut self.ui, x: 0.0, y: 0.0, unit };
         // Draw the reticle at display resolution, after temporal AA and bloom.
         let (cx, cy) = ((w / (2.0 * unit)).round() as i32, (h / (2.0 * unit)).round() as i32);
@@ -452,10 +482,68 @@ impl Engine {
             c.rect([cx + dx - 1, cy + dy - 1, sx + 2, sy + 2], [0.07, 0.1, 0.09, 0.7]);
             c.rect([cx + dx, cy + dy, sx, sy], LIGHT);
         }
+
+        // where: walking or flying, the hour, the position and the heading
+        let cpm = Self::cells_per_metre();
+        let p = self.camera.pos / cpm;
+        let (f, _, _) = self.camera.basis();
+        let deg = f.x.atan2(-f.z).to_degrees().rem_euclid(360.0);
+        let dir = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][((deg + 22.5) / 45.0) as usize % 8];
+        let mode = if !self.controls.movement {
+            "Camera"
+        } else if self.player.as_ref().is_some_and(|p| p.swimming) {
+            "Swimming"
+        } else if self.player.is_some() {
+            "Walking"
+        } else {
+            "Flying"
+        };
+        let hour = self.day.as_ref().map(|d| d.hour);
+        let lines = [
+            match hour {
+                Some(hr) => format!("{mode}  {:02}:{:02}", hr as u32 % 24, ((hr.fract()) * 60.0) as u32),
+                None => mode.to_owned(),
+            },
+            format!("{dir:<2} {:>3.0}  {:.0} {:.0} {:.0} m", deg, p.x, p.y, p.z),
+        ];
+        let card_w = lines.iter().map(|l| l.len() as i32).max().unwrap_or(0) * 8 + 14;
+        c.rect([6, 6, card_w, 32], glass);
+        c.rect([6, 6, 2, 32], if self.player.is_some() { MINT } else { GOLD });
+        c.text(12, 9, 1, &lines[0], LIGHT);
+        c.text(12, 24, 1, &lines[1], MINT);
+
+        // the keys, top right (F1 hides them)
+        if self.controls.pause_menu {
+            let mut keys: Vec<(&str, &str)> = vec![("Esc", "menu"), ("F1", if self.hud_keys { "hide keys" } else { "keys" })];
+            if self.hud_keys {
+                if self.controls.movement {
+                    keys.push(("F", if self.player.is_some() { "fly" } else { "walk" }));
+                }
+                if self.controls.editing {
+                    keys.extend([("Tab", "inventory"), ("1-9", "material"), ("`", "next tool"), ("[ ]", "brush size"), ("Q", "break object")]);
+                }
+                if self.controls.carrying {
+                    keys.push(("E", "pick up / drop"));
+                }
+            }
+            // keys in one column, what they do in the next
+            let kcol = keys.iter().map(|(k, _)| k.len() as i32).max().unwrap_or(0) * 8 + 10;
+            let kw = kcol + keys.iter().map(|(_, v)| v.len() as i32).max().unwrap_or(0) * 8 + 8;
+            let x0 = sw - kw - 6;
+            c.rect([x0, 6, kw, keys.len() as i32 * 12 + 6], shade);
+            for (i, (k, v)) in keys.iter().enumerate() {
+                let y = 9 + i as i32 * 12;
+                c.rect([x0 + 3, y - 1, k.len() as i32 * 8 + 4, 10], [0.91, 0.94, 0.84, 0.18]);
+                c.text(x0 + 5, y, 1, k, MINT);
+                c.text(x0 + kcol, y, 1, v, LIGHT);
+            }
+        }
+
         if !self.controls.editing {
             return;
         }
         let tool = self.menu.tool;
+        let mats: Vec<MaterialId> = self.controls.materials.iter().copied().take(9).collect();
         let id = self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE);
         let (name, hint) = match tool {
             Tool::Build => (
@@ -463,34 +551,63 @@ impl Engine {
                 if id == ids::WATER {
                     "Left: dig   Right: spray".to_owned()
                 } else {
-                    format!("{} {}  |  Left: dig  Right: place", if self.controls.cube_brush { "Cube" } else { "Sphere" }, 2 * self.controls.brush + 1)
+                    format!("{} {}   Left: dig   Right: place", if self.controls.cube_brush { "Cube" } else { "Sphere" }, 2 * self.controls.brush + 1)
                 },
             ),
             Tool::Ignite => ("Fire".into(), "Click to ignite".into()),
             Tool::Water => ("Water jet".into(), "Hold to spray".into()),
             Tool::Blast => ("Blast".into(), "Click to blast".into()),
-            Tool::Select => ("Box select".into(), "Left: corner 1  Right: corner 2".into()),
-            Tool::Stamp => ("Stamp".into(), "Click to place prefab".into()),
+            Tool::Select => ("Box select".into(), "Left: corner 1   Right: corner 2".into()),
+            Tool::Stamp => ("Stamp".into(), "Click to place the copy".into()),
         };
-        let width = (hint.len() as i32 * 8 + 43).max(204);
-        c.x = ((w - width as f32 * unit) / 2.0).floor();
-        c.y = (h - 52.0 * unit).floor();
-        c.rect([2, 2, width, 36], [0.05, 0.08, 0.06, 0.60]);
-        c.rect([0, 0, width, 36], INK);
-        c.rect([0, 0, 3, 36], MINT);
-        c.rect([7, 5, 26, 26], DARK);
+        // the bar: one slot per material, a gap, the tool slot
+        let n = mats.len() as i32;
+        let bar_w = n * 24 + 2 + 30;
+        let (bx, by) = ((sw - bar_w) / 2, sh - 32);
+        c.rect([bx + 2, by + 2, bar_w, 28], shade);
+        c.rect([bx, by, bar_w, 28], glass);
+        for (i, &m) in mats.iter().enumerate() {
+            let x = bx + 3 + i as i32 * 24;
+            let on = tool == Tool::Build && i == self.controls.selected;
+            if on {
+                c.rect([x - 2, by + 1, 26, 26], MINT);
+            }
+            c.rect([x, by + 3, 22, 22], if on { INK } else { DARK });
+            c.cube(x + 3, by + 6, 8, m);
+        }
+        let tx = bx + 3 + n * 24 + 4;
+        if tool != Tool::Build {
+            c.rect([tx - 2, by + 1, 26, 26], GOLD);
+        }
+        c.rect([tx, by + 3, 22, 22], if tool != Tool::Build { INK } else { DARK });
         if tool == Tool::Build {
-            c.cube(10, 8, 10, id);
+            // the brush itself: its shape and size
+            let r = (self.controls.brush + 1).clamp(1, 8);
+            if self.controls.cube_brush {
+                c.rect([tx + 11 - r, by + 14 - r, 2 * r, 2 * r], LINE);
+            } else {
+                for k in -r..r {
+                    let half = (((r * r) as f32 - (k as f32 + 0.5).powi(2)).max(0.0).sqrt()).round() as i32;
+                    c.rect([tx + 11 - half, by + 14 + k, 2 * half, 1], LINE);
+                }
+            }
         } else {
-            c.icon(12, 10, tool);
+            c.icon(tx + 3, by + 6, tool);
         }
-        c.text(39, 6, 1, &shorten(&name, 22), LIGHT);
-        c.text(39, 21, 1, &hint, MINT);
-        if self.controls.pause_menu {
-            c.rect([0, 37, width, 12], [0.05, 0.09, 0.07, 0.85]);
-            c.text(8, 39, 1, "Tab  Inventory", LIGHT);
-            c.text(width - 76, 39, 1, "Esc  Menu", LIGHT);
+        // slot numbers and the tool key, in small type
+        let [ox, oy, _, _] = c.bounds([0, 0, 0, 0]);
+        for i in 0..n {
+            let x = ox + (bx + 4 + i * 24) as f32 * unit;
+            c.ui.glyphs(x, oy + (by + 4) as f32 * unit, small, [0.91, 0.94, 0.84, 0.75], &(i + 1).to_string());
         }
+        c.ui.glyphs(ox + (tx + 1) as f32 * unit, oy + (by + 4) as f32 * unit, small, [1.0, 0.76, 0.36, 0.9], "`");
+        // what is in hand and what the buttons do, just above the bar
+        let label = format!("{}   {}", shorten(&name, 22), hint);
+        let lw = label.len() as i32 * 8 + 12;
+        let lx = (sw - lw) / 2;
+        c.rect([lx, by - 15, lw, 12], shade);
+        c.text(lx + 6, by - 13, 1, &shorten(&name, 22), LIGHT);
+        c.text(lx + 6 + (shorten(&name, 22).len() as i32 + 3) * 8, by - 13, 1, &hint, MINT);
     }
     pub(crate) fn menu_resized(&mut self) {
         self.menu.hits.clear();
@@ -620,6 +737,7 @@ impl Engine {
             }
             Action::Diagnostics => self.diagnostics = !self.diagnostics,
             Action::Volume => self.volume = if self.volume >= 0.99 { 0.0 } else { (self.volume + 0.1).min(1.0) },
+            Action::Ambience => self.ambience_volume = if self.ambience_volume >= 0.99 { 0.0 } else { (self.ambience_volume + 0.1).min(1.0) },
             Action::Sensitivity => self.controls.look_speed = if self.controls.look_speed >= 0.0049 { 0.00125 } else { self.controls.look_speed + 0.00125 },
             Action::Flight => self.builtin_key(KeyCode::KeyF),
             Action::Support => self.sim.support_on_place = !self.sim.support_on_place,
