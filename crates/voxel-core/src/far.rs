@@ -15,7 +15,8 @@
 use crate::gen::{relief, small_world, stream_at_f, GenParams, Scene, StreamAt};
 use crate::lod::FarTerrain;
 use crate::material::ids::{
-    BARK_BIRCH, BARK_PINE, BARK_PLANE, DIRT, GRASS, GRAVEL, LEAVES, LEAVES_AUTUMN, LEAVES_BIRCH, LEAVES_COPPER, LEAVES_PINE, LOG, SAND, SNOW, STONE, WATER,
+    BARK_BIRCH, BARK_PINE, BARK_PLANE, DIRT, GRASS, GRAVEL, LEAVES, LEAVES_AUTUMN, LEAVES_BIRCH, LEAVES_COPPER, LEAVES_PINE, LOG, SAND, SANDSTONE, SNOW, STONE,
+    WATER,
 };
 use crate::rng::{hash2, value_noise};
 use crate::world::{Brick, Chunk, MaterialId, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
@@ -100,15 +101,17 @@ struct Tree {
 
 /// A tree's kind from its hash and the height it grows at: (pine, wood,
 /// leaves). Pines take over higher up.
-fn kind(h: u32, y: f32) -> (bool, MaterialId, MaterialId) {
-    if unit(hash2(h, 3, 0)) < 0.15 + 0.8 * smoothstep(250.0, 700.0, y) {
+fn kind(h: u32, y: f32, stand: f32) -> (bool, MaterialId, MaterialId) {
+    if unit(hash2(h, 3, 0)) < 0.06 + 0.75 * smoothstep(250.0, 850.0, y) + 0.45 * smoothstep(0.60, 0.85, stand) {
         return (true, BARK_PINE, LEAVES_PINE);
     }
-    let (wood, leaf) = match (unit(hash2(h, 4, 0)) * 20.0) as u32 {
-        0..=9 => (LOG, LEAVES),
-        10..=13 => (BARK_BIRCH, LEAVES_BIRCH),
-        14..=16 => (LOG, LEAVES_AUTUMN),
-        _ => (BARK_PLANE, LEAVES_COPPER),
+    // Neighbouring trees share a growing site, with individual variation
+    // at its margins. Groves keep a readable colour mass on the horizon.
+    let (wood, leaf) = match ((stand + (unit(hash2(h, 4, 0)) - 0.5) * 0.20) * 100.0) as i32 {
+        ..=23 => (BARK_PLANE, LEAVES_COPPER),
+        24..=37 => (LOG, LEAVES_AUTUMN),
+        38..=54 => (BARK_BIRCH, LEAVES_BIRCH),
+        _ => (LOG, LEAVES),
     };
     (false, wood, leaf)
 }
@@ -173,7 +176,13 @@ impl FarLand {
         let hills = fbm_turned(s ^ 0xC1A7, x / 1200.0, z / 1200.0, 4);
         let range = smoothstep(0.42, 0.6, fbm_turned(s ^ 0xC3A7, x / 30000.0, z / 30000.0, 2));
         let peaks = if range > 0.0 { ridged(s ^ 0xC2A7, x / 7000.0, z / 7000.0, 5) } else { 0.0 };
-        (land - 0.45) * 500.0 + (hills - 0.5) * 250.0 + peaks * range * 2600.0
+        // Broad spurs are cut into benches with sloping lips. Keep the
+        // cuts in metres at every resolution so the skyline and collision
+        // follow the same rock. High ranges gradually take over the spurs.
+        let spur = value_noise(s ^ 0x8EB1, x / 1850.0 + 0.8 * hills, z / 1850.0 - 1.4 * land);
+        let benches = 0.33 * smoothstep(0.36, 0.44, spur) + 0.39 * smoothstep(0.52, 0.58, spur) + 0.28 * smoothstep(0.67, 0.71, spur);
+        let upland = smoothstep(0.28, 0.62, land + 0.18 * (hills - 0.5));
+        (land - 0.45) * 440.0 + (hills - 0.5) * 195.0 + benches * upland * (1.0 - range) * 720.0 + peaks * range * 2540.0
     }
 
     /// Ground height at (x, z); `st` is the stream at x.
@@ -187,7 +196,10 @@ impl FarLand {
         let across = (z - st.zc).abs() * st.across;
         let bank = st.bank_lo.max(st.bank_hi);
         let open = smoothstep(bank, bank + 600.0, across);
-        base + self.lift(x, z) * ramp * open
+        // The starting meadow's small hummocks taper into the larger
+        // landforms. Otherwise every ledge gets the same broken rock and
+        // grass speckles as a metre-wide stream bank.
+        base + (self.lift(x, z) + 0.78 * (145.0 - base)) * ramp * open
     }
 
     fn stream(&self, x: f32) -> StreamAt {
@@ -222,7 +234,8 @@ impl FarLand {
         if slope > 0.75 {
             return None;
         }
-        let (pine, wood, leaf) = kind(h, y);
+        let stand = value_noise(s ^ 0x1EAF, x / 720.0, z / 720.0);
+        let (pine, wood, leaf) = kind(h, y, stand);
         let height = (90.0 + 70.0 * unit(hash2(h, 5, 0))) * if pine { 1.05 } else { 1.0 };
         Some(Tree { x, z, y, height: height.min(TREE_MAX), pine, wood, leaf, seed: h })
     }
@@ -264,6 +277,8 @@ impl FarLand {
         let rocks = value_noise(s ^ 0x570, x / 90.0, z / 90.0);
         let (top, sub) = if h <= wl + 3.0 {
             (SAND, SAND)
+        } else if slope > 0.65 && h < TREE_LINE && self.outside(x, z) > RAMP.0 + 140.0 && h > wl + 36.0 {
+            (SANDSTONE, SANDSTONE)
         } else if slope > 1.0 {
             (STONE, STONE)
         } else if h > snow {
@@ -275,7 +290,8 @@ impl FarLand {
         } else {
             (GRASS, DIRT)
         };
-        let sub_lo = cells - 1 - ((6.0 / cell).ceil() as i32).max(1);
+        let depth = if sub == SANDSTONE { 42.0 } else { 6.0 };
+        let sub_lo = cells - 1 - ((depth / cell).ceil() as i32).max(1);
         Col { h: cells, top, sub, sub_lo }
     }
 }
@@ -595,6 +611,27 @@ mod tests {
             }
         }
         assert!(seen.contains(&STONE) && seen.contains(&GRASS), "{seen:?}");
+    }
+
+    #[test]
+    fn groves_share_species_and_exposed_beds_survive_coarsening() {
+        let far = FarLand::new(&GenParams::default()).unwrap();
+        let mut copper = 0;
+        let mut birch = 0;
+        for i in 0..128 {
+            let seed = hash2(42, i, 3);
+            copper += usize::from(kind(seed, 190.0, 0.14).2 == LEAVES_COPPER);
+            birch += usize::from(kind(seed, 190.0, 0.46).2 == LEAVES_BIRCH);
+        }
+        assert!(copper > 100 && birch > 85, "copper {copper}, birch {birch}");
+        for cell in [1.0, 4.0, 16.0] {
+            let h = 600.0;
+            let face = far.col(-3500.0, 2600.0, h, [h + cell, h - cell, h, h], cell);
+            assert_eq!(face.material(face.h - 1, 0), SANDSTONE);
+            assert_eq!(face.material(face.h - 2, 0), SANDSTONE);
+            let meadow = far.col(-3500.0, 2600.0, h, [h; 4], cell);
+            assert_eq!(meadow.material(meadow.h - 1, 0), GRASS);
+        }
     }
 
     #[test]

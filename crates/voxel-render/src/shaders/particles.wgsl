@@ -338,9 +338,9 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
         let w = 1.0 - exp(-((d - sd.x) / dm) * 0.12);
         col = mix(col, vec3<f32>(0.05, 0.16, 0.2) * sky_amount, clamp(w, 0.0, 0.85));
     }
-    // the same aerial perspective as the trace, towards a plain haze colour
-    let fog = sky_amount * (1.0 - exp(-(d / dm) * 0.00035));
-    col = mix(col, mix(vec3<f32>(0.5, 0.62, 0.78), vec3<f32>(0.005, 0.009, 0.02), P.key_light.w), clamp(fog, 0.0, 1.0));
+    let mid_height = (in.world.y + P.cam_pos.y) * 0.05 / dm;
+    let scatter = air_scatter(d * 0.1 / dm, mid_height) * sky_amount;
+    col = mix(col, air_colour((in.world - P.cam_pos.xyz) / max(d, 0.001)), scatter);
     return vec4<f32>(col, 1.0);
 }
 

@@ -46,7 +46,10 @@ Each crate keeps what it embeds: `voxel-core/assets/` holds the forest model,
   walking collision loads a small neighbourhood from the seeded terrain
   outside that box. Distant rendering builds nested voxel windows around
   the camera in the background as it travels. Both use the same exterior
-  tree positions and branch shapes. Checkpoints store the simulated area.
+  tree positions, species stands, and terraced rock outcrops. Checkpoints
+  store the simulated area. Background builds use half the available CPU
+  threads (rounded up) and retire the previous CPU window off the frame
+  thread. Blocking offline builds can use every available thread.
 
 ## The simulation
 

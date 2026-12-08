@@ -6,6 +6,10 @@ use super::*;
 /// Fixed camera path benchmark at 1920x1080 (P11 seed): `voxel-demo --bench`.
 pub(crate) fn bench() {
     let mut app = App::new();
+    if std::env::var("VOX_BENCH_ROWS").as_deref() == Ok("recenter") {
+        bench_recenter(&mut app);
+        return;
+    }
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
@@ -232,6 +236,41 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         Ok(_) => println!("raw frame times: {csv_path}"),
         Err(e) => eprintln!("cannot write the csv: {e}"),
     }
+}
+
+/// Cross the streaming threshold once at cruising speed, drawing through
+/// the live upload path while the new terrain is built and transferred.
+fn bench_recenter(app: &mut App) {
+    let m = Engine::cells_per_metre();
+    let mid = (app.demo.params.chunks * 32).as_vec3() * 0.5;
+    app.e.wait_lod();
+    let mut off = voxel_app::Offscreen::new(&mut app.e, (1920, 1080), &Config::default()).expect("benchmark device");
+    let view = off.texture().create_view(&Default::default());
+    let initial = app.e.lod().unwrap().levels[0].spec.origin;
+    let mut times = Vec::new();
+    let mut replaced = None;
+    for f in 0..3600 {
+        let eye = Vec3::new(mid.x + (58.0 + f as f32 * 14.0 / 60.0).min(106.0) * m, 32.0 * m, mid.z);
+        app.e.camera = Camera::look_at(eye, eye + Vec3::new(0.8, -0.16, 0.6), 70.0);
+        let start = Instant::now();
+        app.e.sync_grid();
+        off.gfx.draw(&mut app.e, 1.0, 1.0 / 60.0, f, &view);
+        off.gfx.device.poll(wgpu::Maintain::Wait);
+        if f >= 26 {
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            if replaced.is_none() && app.e.lod().unwrap().levels[0].spec.origin != initial {
+                println!("replacement ready at {:.2} s, swap frame {:.2} ms", times.iter().sum::<f64>() * 0.001, times.last().unwrap());
+                replaced = Some(f);
+            }
+        }
+        if f >= 479 && replaced.is_some_and(|swap| f >= swap + 60) {
+            break;
+        }
+    }
+    assert!(replaced.is_some(), "distant windows did not move during flight");
+    times.sort_by(f64::total_cmp);
+    let pct = |p: f64| times[((times.len() - 1) as f64 * p) as usize];
+    println!("recenter: {} frames, median {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms", times.len(), pct(0.5), pct(0.95), pct(0.99), pct(1.0));
 }
 
 /// Source revision for bench records: short commit, plus the number of

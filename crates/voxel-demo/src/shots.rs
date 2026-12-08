@@ -105,6 +105,13 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
     let take = |app: &mut App, renderer: &mut Renderer, name: &str, cam: Camera, mode: i32| take_ex(app, renderer, name, cam, mode, Vec3::ZERO, true);
     let r = app.demo.params.res;
     let s = r as f32;
+    if std::env::var("VOX_SHOTS").as_deref() == Ok("horizon") {
+        let eye = Vec3::new(42.0, 67.0, 48.0) * (10.0 * s);
+        for (name, dir) in [("valley", Vec3::new(0.68, -0.15, 0.72)), ("ridge", Vec3::new(-0.8, -0.09, -0.6))] {
+            take(&mut app, &mut renderer, name, Camera::look_at(eye, eye + dir, 70.0), 0);
+        }
+        return;
+    }
     // Look back into the valley from beyond its east edge. Rays here meet
     // exterior trees and ground before entering the editable world.
     let eye = Vec3::new(80.0, 21.0, 63.0) * (10.0 * s);

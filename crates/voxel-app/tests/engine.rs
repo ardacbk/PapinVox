@@ -306,6 +306,42 @@ fn capture_view(off: &mut voxel_app::Offscreen, camera: &Camera, sun_dir: Vec3, 
 }
 
 #[test]
+fn air_separates_distant_silhouettes_from_near_ones() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::splat(2));
+    world.fill_box(IVec3::ZERO, IVec3::new(32, 64, 2), ids::CHAR);
+    world.fill_box(IVec3::new(32, 0, 0), IVec3::new(64, 64, 2), ids::SNOW);
+    let Some(mut off) = render_test_world(world, (64, 64)) else { return };
+    let mut samples = |distance: f32| {
+        let eye = Vec3::new(32.0, 32.0, -distance);
+        // Frame the same two faces at both distances.
+        let fov = 2.0 * (26.0 / distance).atan().to_degrees();
+        let camera = Camera::look_at(eye, eye + Vec3::Z, fov);
+        let image = capture_view(&mut off, &camera, Vec3::new(0.1, 0.8, -0.6), false, false);
+        let region = |x: usize| {
+            let mut sum = Vec3::ZERO;
+            for y in 24..40 {
+                for dx in 0..8 {
+                    let i = 4 * (x + dx + 64 * y);
+                    sum += Vec3::new(image[i] as f32, image[i + 1] as f32, image[i + 2] as f32);
+                }
+            }
+            sum / 128.0
+        };
+        let (a, b) = (region(12), region(44));
+        if a.y < b.y {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    };
+    let (dark, light) = samples(55.0);
+    let (far_dark, far_light) = samples(10_000.0);
+    assert!(far_dark.z > dark.z + 20.0 && far_dark.z > far_dark.x);
+    assert!(far_light.y - far_dark.y < 0.75 * (light.y - dark.y));
+}
+
+#[test]
 fn highlighted_floor_cells_are_the_cells_removed_by_the_equipped_brush() {
     let size = (128, 128);
     let mut initial = floor();

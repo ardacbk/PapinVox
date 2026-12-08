@@ -12,7 +12,7 @@
 //! Coarse levels are only drawn: nothing simulates on them, saves leave them
 //! out, and changes of the fine world reach them through [`Lod::update`].
 
-use crate::gen::par_map;
+use crate::gen::par_map_with_workers;
 use crate::material::{blocks_ray, ids, is_foliage, FIRST_CUSTOM};
 use crate::raycast::{GpuGrid, Upload};
 use crate::world::{Brick, Chunk, MaterialId, World, AIR, BRICK, BRICKS_PER_AXIS, CELLS_PER_BRICK, CHUNK};
@@ -259,7 +259,7 @@ fn brick_in_chunk(c: IVec3, l: usize) -> IVec3 {
 
 /// Make the cells of level `spec` from the finer `src` (its window from
 /// `src_lo` up to `src_hi`, in its cells) and the distant landscape.
-fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, home: IVec3, spec: LevelSpec, far: Option<&dyn FarTerrain>) -> World {
+fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, home: IVec3, spec: LevelSpec, far: Option<&dyn FarTerrain>, workers: usize) -> World {
     let c0 = spec.origin.div_euclid(IVec3::splat(CHUNK));
     let c1 = spec.end().div_euclid(IVec3::splat(CHUNK));
     // Keep a CPU copy over the editable area too. A coarser window that
@@ -281,7 +281,7 @@ fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, home: IVec3, spec: Lev
         let hi = lo + IVec3::splat(2 * BRICK);
         (lo.cmpge(src_lo).all() && hi.cmple(src_hi).all()) || (lo.cmpge(IVec3::ZERO).all() && hi.cmple(home).all())
     };
-    let parts = par_map(&cols, |&(cx, cz)| {
+    let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
         let mut far_chunks: Option<Vec<Option<Chunk>>> = None;
         let mut out = vec![];
         let window = (c0.x..c1.x).contains(&cx) && (c0.z..c1.z).contains(&cz);
@@ -332,12 +332,17 @@ impl Lod {
     /// Build the levels `specs` (from [`plan`]) over the fine world (`fine`
     /// cells from the origin).
     pub fn build(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>) -> Self {
+        Self::build_with_workers(fine_world, fine, specs, far, std::thread::available_parallelism().map_or(1, usize::from))
+    }
+
+    /// Bound generation concurrency when the simulation and renderer are running.
+    pub fn build_with_workers(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>, workers: usize) -> Self {
         let mut levels: Vec<Level> = vec![];
         let mut home = fine;
         for spec in specs {
             let world = match levels.last() {
-                None => build_level(fine_world, IVec3::ZERO, fine, home, *spec, far),
-                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), home, *spec, far),
+                None => build_level(fine_world, IVec3::ZERO, fine, home, *spec, far, workers),
+                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), home, *spec, far, workers),
             };
             home = align_up((home + IVec3::ONE) / 2);
             // the GPU's box ends a little over the highest cells (the
@@ -440,7 +445,7 @@ mod tests {
         assert_eq!(lod.levels[0].world.material(IVec3::new(10, 6, 10)), AIR);
         assert_eq!(lod.levels[0].world.material(IVec3::new(4, 6, 4)), DIRT);
         // the same as building it again
-        let again = Lod::build(&w, fine, &specs, None);
+        let again = Lod::build_with_workers(&w, fine, &specs, None, 1);
         for (a, b) in lod.levels.iter().zip(&again.levels) {
             assert_eq!(a.world.content_hash(), b.world.content_hash(), "level {}", a.spec.shift);
         }

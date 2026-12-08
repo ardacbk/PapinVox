@@ -4,7 +4,7 @@
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(1) @binding(0) var bloom: texture_2d<f32>;
-// x: share of the bloom chain added (0: none)
+// x: bloom strength; y: scene exposure
 @group(1) @binding(1) var<uniform> bloom_k: vec4<f32>;
 
 struct VsOut {
@@ -61,7 +61,10 @@ fn vibrance(c: vec3<f32>, k: f32) -> vec3<f32> {
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(src, samp, in.uv).rgb;
     c += textureSample(bloom, samp, in.uv).rgb * bloom_k.x;
-    c = tonemap(c);
-    c = vibrance(c, 0.15);
+    // Compress daylight midtones and highlights. The dark toe keeps
+    // enclosed rooms readable when the sun is high outside.
+    let exposure = mix(1.0, bloom_k.y, smoothstep(0.018, 0.16, luma(c)));
+    c = tonemap(c * exposure);
+    c = vibrance(c, 0.05);
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

@@ -545,7 +545,11 @@ fn column_chunks(p: &GenParams, flora: Option<&Flora>, cx: i32, cz: i32, keep: i
 
 /// Run `f` over `items` on all cores; results in item order.
 pub(crate) fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(items.len().max(1));
+    par_map_with_workers(items, std::thread::available_parallelism().map_or(1, usize::from), f)
+}
+
+pub(crate) fn par_map_with_workers<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let threads = workers.clamp(1, items.len().max(1));
     let f = &f;
     let mut parts: Vec<(usize, U)> = std::thread::scope(|s| {
         let handles: Vec<_> =

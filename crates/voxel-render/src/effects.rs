@@ -25,7 +25,7 @@ const BLADE_VERTS: u32 = 54;
 // Starting the far draw at vertex 54 selects the single-box blade geometry.
 const GRASS_DRAW_ARGS: [u32; 9] = [BLADE_VERTS, 0, 0, 0, 18, 0, BLADE_VERTS, 0, 0];
 /// Grass radius around the camera, metres.
-const GRASS_RADIUS_M: f32 = 18.0;
+pub(crate) const GRASS_RADIUS_M: f32 = 18.0;
 const GRASS_RESCAN_M: f32 = 1.5;
 
 #[repr(C)]

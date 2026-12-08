@@ -362,12 +362,17 @@ const FAR_REACH_M: f32 = 6000.0;
 
 /// The coarse levels over `world` (`size` cells from the origin), with the
 /// far land of the landscape `origin` around it when it has one.
-fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2) -> Lod {
+fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, background: bool) -> Lod {
     let far = voxel_core::far::FarLand::new(origin);
     let far = far.as_ref().map(|f| f as &dyn FarTerrain);
     let reach = (FAR_REACH_M * Engine::cells_per_metre()) as i32;
     let specs = voxel_core::lod::plan_at(size, far.map(|f| (f, reach)), centre);
-    Lod::build(world, size, &specs, far)
+    if background {
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        Lod::build_with_workers(world, size, &specs, far, available.div_ceil(2))
+    } else {
+        Lod::build(world, size, &specs, far)
+    }
 }
 
 impl Engine {
@@ -815,6 +820,10 @@ impl Engine {
     /// Build distant levels on a worker when first requested and when
     /// travel moves the landscape windows away from their last centre.
     pub fn want_lod(&mut self) {
+        self.start_lod(true);
+    }
+
+    fn start_lod(&mut self, background: bool) {
         if self.lod_job.is_some() {
             return;
         }
@@ -834,16 +843,16 @@ impl Engine {
         let world = self.lod_source.take().unwrap_or_else(|| self.sim.world.snapshot());
         let (size, origin) = (self.size, self.origin.clone());
         self.lod_missed.clear();
-        self.lod_job = Some(std::thread::spawn(move || (build_lod(&world, size, &origin, centre), world)));
+        self.lod_job = Some(std::thread::spawn(move || (build_lod(&world, size, &origin, centre, background), world)));
     }
 
     /// Wait until the coarse levels are built (still pictures, benchmarks).
     pub fn wait_lod(&mut self) {
-        self.want_lod();
+        self.start_lod(false);
         while let Some(job) = self.lod_job.take() {
             let Ok(lod) = job.join() else { break };
             self.finish_lod(lod);
-            self.want_lod();
+            self.start_lod(false);
         }
     }
 
@@ -866,7 +875,12 @@ impl Engine {
             lod.update(&self.sim.world, &missed);
             self.sync_lod_source(&missed);
         }
-        self.lod = Some(lod);
+        if let Some(retired) = self.lod.replace(lod) {
+            // A window contains thousands of separately allocated chunks.
+            // Releasing those on the frame thread stalls the swap even
+            // when the new GPU buffer is uploaded in slices.
+            std::thread::spawn(move || drop(retired));
+        }
         self.lod_uploads.clear();
         self.lod_new = true;
     }

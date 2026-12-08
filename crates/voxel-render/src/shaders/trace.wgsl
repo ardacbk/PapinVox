@@ -25,7 +25,7 @@ struct Params {
     object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
     object_size: vec4<i32>, // its box, cells
     lod_head: vec4<i32>,    // x = coarse levels drawn
-    lod_f: vec4<f32>,       // x = pixels a level's cell spans at its hand-over
+    lod_f: vec4<f32>,       // x = pixels per cell at hand-over, y = grass radius (m)
     lod: array<vec4<i32>, 21>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
 };
 
@@ -1077,7 +1077,10 @@ fn cloud_density(pm: vec3<f32>) -> f32 {
     let mid = textureSampleLevel(look_noise_tex, look_samp, (pm * vec3<f32>(1.0, 1.3, 1.0) + vec3<f32>(311.0, 0.0, 97.0)) / 1100.0, 0.0).r;
     let v = big * 0.62 + mid * 0.38;
     // flat bottoms, rounded tops: the cut rises with height
-    let rise = smoothstep(0.0, 0.1, h) * (1.0 - smoothstep(0.4, 1.0, h));
+    // Thick banks have lower bases than thin wisps. Varying the base
+    // across the layer breaks up a single flat underside overhead.
+    let base = 0.03 + 0.28 * (1.0 - mid);
+    let rise = smoothstep(base - 0.08, base + 0.12, h) * (1.0 - smoothstep(0.4, 1.0, h));
     // (the two scales together stay near 0.5: the cover moves the cut)
     let thr = 0.64 - cover * 0.32;
     return clamp((v - thr) * 8.0, 0.0, 1.0) * rise;
@@ -1152,7 +1155,7 @@ fn clouds(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
             if (n.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
             if (n.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
             col *= (0.88 + 0.12 * smoothstep(0.0, 0.05, e)) * (1.0 - 0.55 * P.lights_f.w);
-            let alpha = clamp(0.8 + den, 0.0, 0.98);
+            let alpha = 0.35 + 0.63 * den;
             lit += tr * alpha * col;
             tr *= 1.0 - alpha;
         }
@@ -1186,20 +1189,22 @@ fn sky(o: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     return sky_base(d) * c.w + c.rgb;
 }
 
-// How much of the key light the clouds let through to a point (grid-local
-// cells): the cloud voxels the light ray crosses, so their shadows on the
-// ground are square too.
+// The solar disc blurs the small edges of a cloud's shadow on the land.
+// Integrate its continuous density rather than projecting 20 m squares.
 fn cloud_shadow(p: vec3<f32>) -> f32 {
     let key = normalize(P.sun_dir.xyz);
     if (P.sky_sun.w <= 0.001 || key.y < 0.03) { return 1.0; }
     let pm = cloud_frame(p);
-    var cnt = 0.0;
-    for (var k = 0; k < 6; k++) {
-        let y = CLOUD_LO + (f32(k) * 2.0 + 1.0) * CLOUD_CELL;
+    let start = max(CLOUD_LO, pm.y);
+    if (start >= CLOUD_HI) { return 1.0; }
+    let step = (CLOUD_HI - start) / 4.0;
+    var depth = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let y = start + (f32(k) + 0.5) * step;
         let q = pm + key * ((y - pm.y) / key.y);
-        if (cloud_cell(vec3<i32>(floor(q / CLOUD_CELL))) > 0.0) { cnt += 1.0; }
+        depth += cloud_density(q);
     }
-    return mix(1.0, exp(-cnt * 0.7), 0.9);
+    return mix(1.0, exp(-depth * step / (45.0 * max(key.y, 0.35))), 0.86);
 }
 
 // Sunlight (particles.wgsl keeps a copy): golden when the sun is low,
@@ -1870,7 +1875,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else {
                     pc += vec3<f32>(L.origin.xyz);
                 }
-                let lk = look_eval(h.mat, pc, n, pal.rgb, footprint);
+                // A coarse cell has one material sample for its whole
+                // face, even when it covers several screen pixels.
+                let lk = look_eval(h.mat, pc, n, pal.rgb, select(footprint, max(footprint, lod_s), lvl >= 0));
                 albedo = lk.albedo;
                 emission = lk.emission;
             } else {
@@ -1879,8 +1886,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let cy = select(f32(h.cell.y), (f32(h.cell.y) + lod_corner(max(lvl, 0)).y) * lod_s, lvl >= 0);
                 albedo *= 0.94 + 0.06 * sin(cy / dm * 0.21);
             }
-            // rain wets what is open to the sky and faces up: darker, with
-            // a sheen of the sky
+            if (h.mat == 3u && P.lod_f.y > 0.0 && !on_body && !submerged && mode == 0) {
+                // Match the mean blade-tip colour as individual blades end.
+                // Preserve the underlying meadow pattern and bare cut faces.
+                let dist_m = length(hp.xz - o.xz) * 0.1 / dm;
+                let cover = smoothstep(P.lod_f.y * 0.55, P.lod_f.y, dist_m) * max(ns.y, 0.0);
+                albedo = mix(albedo, pal.rgb * vec3<f32>(1.11, 1.16, 1.02), 0.30 * cover);
+            }
+            // Rain wets what is open to the sky and faces up.
             if (P.lights_f.w > 0.0 && n.y > 0.5 && !emits && !submerged && footprint < 4.0 && lvl < 0) {
                 let up_ray = trace(hp + n * 0.01, vec3<f32>(0.0, 1.0, 0.0), min(max_steps, 160u));
                 if (!up_ray.hit) {
@@ -2054,13 +2067,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // aerial perspective (clear for the first 40 m; a third of the way to
-    // the sky's haze at a kilometre, most of it at five, where the far
-    // land ends); the sky itself keeps the haze it always had
-    let haze = select(1.0 - exp(-0.64), 1.0 - exp(-max(h.t / dm - 400.0, 0.0) * 0.00004), h.hit);
-    let fog = sky_amount * haze;
-    col = mix(col, sky_base(dir) * 0.9, clamp(fog, 0.0, 1.0));
-    defer_w *= 1.0 - clamp(fog, 0.0, 1.0);
+    // The visible surface ends the air path, including water in front of
+    // a distant bank. The sky and clouds already include their own haze.
+    if (mode == 0 && scene_t < INF) {
+        let metres = scene_t * 0.1 / dm;
+        let mid_height = (o.y + 0.5 * dir.y * scene_t) * 0.1 / dm;
+        let scatter = air_scatter(metres, mid_height) * sky_amount;
+        col = mix(col, air_colour(dir), scatter);
+        defer_w *= 1.0 - dot(scatter, vec3<f32>(0.2126, 0.7152, 0.0722));
+    }
 
     // hotbar: material swatches at the bottom centre
     let slots = (P.hotbar.w >> 8u) & 0xFFu;

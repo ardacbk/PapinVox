@@ -921,7 +921,7 @@ impl Renderer {
                 None => [0, 0, 0, 0xFF],
             },
             lod_head: [if s.lod { self.lod.levels() as i32 } else { 0 }, 0, 0, 0],
-            lod_f: [self.lod_px, 0.0, 0.0, 0.0],
+            lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, 0.0, 0.0],
             lod: self.lod.rows,
         };
         if !s.crosshair {
@@ -1009,7 +1009,11 @@ impl Renderer {
             self.taa.prev = None;
         }
         let bloom_on = s.bloom && s.debug_mode == 0;
-        self.bloom.set_strength(queue, if bloom_on { bloom::BLOOM_STRENGTH } else { 0.0 });
+        // Leave headroom for sunlit leaves and snow before the display
+        // curve compresses them. Moonlight and debug colours retain their
+        // reference exposure.
+        let exposure = if s.debug_mode == 0 { 1.0 / (1.0 + 0.85 * sun.y.max(0.0)) } else { 1.0 };
+        self.bloom.set_composite(queue, if bloom_on { bloom::BLOOM_STRENGTH } else { 0.0 }, exposure);
         if bloom_on {
             // timed together with the blit (it opens that slot)
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {

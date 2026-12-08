@@ -13,6 +13,7 @@
 # See voxel_render::looks for all the functions.
 
 gradient stone_g  = 0 #57524e, 0.5 #6b6866, 1 #87837d
+gradient beds_g   = 0 #4d413c, 0.38 #665047, 0.46 #93684e, 0.70 #ad8563, 1 #b99b77
 gradient dirt_g   = 0 #4f321d, 0.45 #6b4529, 1 #8f6039
 gradient grass_g  = 0 #335a22, 0.5 #46722b, 1 #61903a
 gradient sand_g   = 0 #b9a273, 0.5 #ccb787, 1 #e2cf9f
@@ -34,6 +35,13 @@ look stone {
     albedo = gradient(stone_g, n) * (0.94 + 0.12 * hash(cell)) * (0.95 + 0.05 * sin(cell.y / 50cm * 6.28))
 }
 
+# Inclined beds several metres thick stay legible on a distant escarpment.
+look sandstone {
+    let bed = cell.y + 0.07 * cell.x - 0.04 * cell.z
+    let seams = noise(vec3(bed, 0, 0), 1.7m)
+    albedo = gradient(beds_g, 0.78 * seams + 0.22 * noise(cell, 35cm))
+}
+
 look dirt {
     # layers about 15 cm apart, wavy, darker towards the bottom of a cut
     let n = noise(cell, 12cm)
@@ -42,7 +50,8 @@ look dirt {
 }
 
 look grass {
-    albedo = gradient(grass_g, noise(cell, 1.4m) * 0.50 + noise(cell, 18cm) * 0.40 + hash(cell) * 0.10)
+    let meadow = noise(cell, 9m)
+    albedo = gradient(grass_g, meadow * 0.45 + noise(cell, 1.4m) * 0.30 + noise(cell, 18cm) * 0.25)
 }
 
 look sand {

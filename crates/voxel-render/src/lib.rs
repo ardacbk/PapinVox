@@ -44,9 +44,9 @@ use ripples::*;
 use taa::*;
 use timer::*;
 
-pub const TRACE_WGSL: &str = include_str!("shaders/trace.wgsl");
+pub const TRACE_WGSL: &str = concat!(include_str!("shaders/trace.wgsl"), "\n", include_str!("shaders/air.wgsl"));
 pub const BLIT_WGSL: &str = include_str!("shaders/blit.wgsl");
-pub const PARTICLES_WGSL: &str = include_str!("shaders/particles.wgsl");
+pub const PARTICLES_WGSL: &str = concat!(include_str!("shaders/particles.wgsl"), "\n", include_str!("shaders/air.wgsl"));
 pub const RIPPLE_WGSL: &str = include_str!("shaders/ripple.wgsl");
 pub const TAA_WGSL: &str = include_str!("shaders/taa.wgsl");
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
