@@ -42,7 +42,11 @@ Each crate keeps what it embeds: `voxel-core/assets/` holds the forest model,
   Games register their own materials at start-up (`material::register`,
   ids from 64 up); checkpoints store the registered keys and refuse to load
   when a key is missing or has another id.
-- The world has a fixed size: the box of chunks it was built with.
+- Editing and simulation use the original box of chunks. In the landscape,
+  walking collision loads a small neighbourhood from the seeded terrain
+  outside that box. Distant rendering builds nested voxel windows around
+  the camera in the background as it travels. Both use the same exterior
+  tree positions and branch shapes. Checkpoints store the simulated area.
 
 ## The simulation
 

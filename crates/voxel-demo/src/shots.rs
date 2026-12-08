@@ -105,6 +105,24 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
     let take = |app: &mut App, renderer: &mut Renderer, name: &str, cam: Camera, mode: i32| take_ex(app, renderer, name, cam, mode, Vec3::ZERO, true);
     let r = app.demo.params.res;
     let s = r as f32;
+    // Look back into the valley from beyond its east edge. Rays here meet
+    // exterior trees and ground before entering the editable world.
+    let eye = Vec3::new(80.0, 21.0, 63.0) * (10.0 * s);
+    let inward = Camera::look_at(eye, eye + Vec3::new(-1.0, -0.28, -0.42), 70.0);
+    take(&mut app, &mut renderer, "02q_exterior_foreground", inward, 0);
+    if std::env::var("VOX_SHOTS").as_deref() == Ok("exterior") {
+        // Beyond the original outermost window, stand on generated ground
+        // and wait for the travelling windows before looking down the slope.
+        app.e.walk_at(4200.0 * 10.0 * s, -1200.0 * 10.0 * s);
+        let eye = app.e.camera.pos + Vec3::Y * (8.0 * 10.0 * s);
+        let cam = Camera::look_at(eye, eye + Vec3::new(0.7, -0.35, 0.5), 70.0);
+        app.e.camera = cam.clone();
+        app.e.wait_lod();
+        app.e.take_lod_changes();
+        renderer.set_lod(&device, &queue, app.e.lod());
+        take(&mut app, &mut renderer, "02r_exterior_travel", cam, 0);
+        return;
+    }
     let overview = Camera::look_at(Vec3::new(-60.0, 330.0, -60.0) * s, Vec3::new(mid.x, 110.0 * s, mid.z), 70.0);
     let bridge = bridge_camera(&app.demo.params);
     let _ = bridge_z;

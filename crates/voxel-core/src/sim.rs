@@ -898,11 +898,20 @@ impl Sim {
     /// bodies.
     /// Crouch, or stand up when neither the grid nor a body is in the way.
     pub fn player_crouch(&self, pl: &mut crate::player::Player, want: bool) {
-        let extra = |a: Vec3, b: Vec3| self.rigid.body_in_box(a, b).is_some();
-        pl.crouch(&self.world, &extra, want);
+        self.player_crouch_in(&self.world, pl, want);
+    }
+
+    /// Crouch using the terrain currently loaded around the walker.
+    pub fn player_crouch_in(&self, world: &World, pl: &mut crate::player::Player, want: bool) {
+        pl.crouch(world, &|a, b| self.rigid.body_in_box(a, b).is_some(), want);
     }
 
     pub fn player_step(&self, pl: &mut crate::player::Player, wish: Vec3, jump: bool, dt: f32) {
+        self.player_step_in(&self.world, pl, wish, jump, dt);
+    }
+
+    /// Move against the walker's local terrain and the simulation's bodies.
+    pub fn player_step_in(&self, world: &World, pl: &mut crate::player::Player, wish: Vec3, jump: bool, dt: f32) {
         let extra = |a: Vec3, b: Vec3| self.rigid.body_in_box(a, b).is_some();
         let (fa, fb) = pl.feet_box();
         if let Some(b) = self.rigid.body_in_box(fa, fb).and_then(|id| self.bodies.iter().find(|b| b.id == id)) {
@@ -910,11 +919,11 @@ impl Sim {
             let r = (pl.pos - b.com_world()) * cm;
             let v = (b.linvel + b.angvel.cross(r)) / cm; // cells/s
             let np = pl.pos + v * dt;
-            if !pl.collides_at(&self.world, np) {
+            if !pl.collides_at(world, np) {
                 pl.pos = np;
             }
         }
-        pl.step_with(&self.world, &extra, wish, jump, dt);
+        pl.step_with(world, &extra, wish, jump, dt);
     }
 
     /// The push the walking player gives this tick, if it walks into a body

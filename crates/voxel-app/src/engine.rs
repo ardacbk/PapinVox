@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use glam::{IVec3, Vec2, Vec3, Vec4};
+use glam::{IVec2, IVec3, Vec2, Vec3, Vec4};
 use voxel_core::body::VoxelBody;
 use voxel_core::effects::Effects;
 use voxel_core::gen::{GenParams, Scene};
@@ -25,6 +25,7 @@ use winit::keyboard::KeyCode;
 
 use crate::audio::{Ambience, Sound, SoundEvent};
 use crate::Game;
+mod exterior;
 mod menu;
 use menu::{Menu, Tool};
 
@@ -169,7 +170,7 @@ impl Default for Controls {
             look_speed: 0.0025,
             pad_look_speed: 2.8,
             walk_speed: 4.0,
-            fly_speed: 4.5,
+            fly_speed: 14.0,
             pause_menu: true,
             messages: true,
             sounds: true,
@@ -322,12 +323,15 @@ pub struct Engine {
     lod: Option<Lod>,
     /// The levels being built on another thread, and the bricks changed
     /// meanwhile (brought in when they are done).
-    lod_job: Option<std::thread::JoinHandle<Lod>>,
+    lod_centre: IVec2,
+    lod_job: Option<std::thread::JoinHandle<(Lod, World)>>,
+    lod_source: Option<World>,
     lod_missed: Vec<IVec3>,
     /// Changes of the levels for the renderer, by level; `lod_new`: the
     /// levels were built anew (or dropped) and go up whole.
     lod_uploads: Vec<(usize, Upload)>,
     lod_new: bool,
+    walking_world: exterior::WalkingWorld,
     size: IVec3,
     next_op: u64,
     last_edit_tick: u64,
@@ -354,11 +358,11 @@ const FAR_REACH_M: f32 = 6000.0;
 
 /// The coarse levels over `world` (`size` cells from the origin), with the
 /// far land of the landscape `origin` around it when it has one.
-fn build_lod(world: &World, size: IVec3, origin: &GenParams) -> Lod {
+fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2) -> Lod {
     let far = voxel_core::far::FarLand::new(origin);
     let far = far.as_ref().map(|f| f as &dyn FarTerrain);
     let reach = (FAR_REACH_M * Engine::cells_per_metre()) as i32;
-    let specs = voxel_core::lod::plan(size, far.map(|f| (f, reach)));
+    let specs = voxel_core::lod::plan_at(size, far.map(|f| (f, reach)), centre);
     Lod::build(world, size, &specs, far)
 }
 
@@ -390,6 +394,7 @@ impl Engine {
         let origin = GenParams { res: voxel_core::res(), chunks, scene: Scene::Stored, ..GenParams::default() };
         let mut e = Self {
             sim,
+            walking_world: Default::default(),
             origin,
             camera: Camera::look_at(Vec3::ZERO, Vec3::X, 70.0),
             player: None,
@@ -417,7 +422,9 @@ impl Engine {
             grid,
             uploads: Vec::new(),
             lod: None,
+            lod_centre: IVec2::new(size.x, size.z) / 2,
             lod_job: None,
+            lod_source: None,
             lod_missed: Vec::new(),
             lod_uploads: Vec::new(),
             lod_new: false,
@@ -657,16 +664,22 @@ impl Engine {
     /// Put a walking player on the ground at (x, z) (cells), or as near as
     /// possible above it, with the camera at its eye.
     pub fn walk_at(&mut self, x: f32, z: f32) {
-        let w = &self.sim.world;
-        let top = self.surface_y(x as i32, z as i32).unwrap_or(0) as f32 + 1.0;
+        let top = self.exterior_ground(x, z).unwrap_or_else(|| self.surface_y(x as i32, z as i32).unwrap_or(0) as f32 + 1.0);
         let mut pl = Player::new(Vec3::new(x, top, z));
         let mut n = 0;
-        while pl.collides_at(w, pl.pos) && n < 4000 {
+        while n < 4000 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos), pl.pos) {
             pl.pos.y += 1.0;
             n += 1;
         }
         self.camera.pos = pl.eye();
         self.player = Some(pl);
+    }
+
+    fn exterior_ground(&self, x: f32, z: f32) -> Option<f32> {
+        if (0.0..self.size.x as f32).contains(&x) && (0.0..self.size.z as f32).contains(&z) {
+            return None;
+        }
+        voxel_core::far::FarLand::new(&self.origin).map(|far| far.ground_y(x, z))
     }
 
     /// Put a walking player on the nearest dry ground under the camera,
@@ -761,6 +774,7 @@ impl Engine {
         sim.world.clear_dirty();
         self.last_edit_tick = sim.tick;
         self.sim = sim;
+        self.walking_world = Default::default();
         match fresh {
             Some(chunks) => {
                 let bricks: Vec<IVec3> = chunks.iter().flat_map(|&c| (0..64).map(move |i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16))).collect();
@@ -779,6 +793,7 @@ impl Engine {
                 let wanted = self.lod.is_some() || self.lod_job.is_some();
                 self.lod = None;
                 self.lod_job = None;
+                self.lod_source = None;
                 self.lod_uploads.clear();
                 self.lod_new = true;
                 if wanted {
@@ -791,28 +806,38 @@ impl Engine {
         }
     }
 
-    /// Start building the coarse levels for distant pixels (and, for a
-    /// generated landscape, the far land around it) on another thread,
-    /// unless they are built or under way. The window layer asks for them;
-    /// headless runs never pay for them. Until they are done the renderer
-    /// draws the world alone.
+    /// Build distant levels on a worker when first requested and when
+    /// travel moves the landscape windows away from their last centre.
     pub fn want_lod(&mut self) {
-        if self.lod.is_some() || self.lod_job.is_some() {
+        if self.lod_job.is_some() {
             return;
         }
-        let world = self.sim.world.snapshot();
+        let eye = IVec2::new(self.camera.pos.x.floor() as i32, self.camera.pos.z.floor() as i32);
+        // Leave the current windows on screen while the next set builds.
+        // Use a dead band so crossing a chunk edge cannot launch a rebuild
+        // every time the walker changes direction.
+        let distance = (eye - self.lod_centre).abs().max_element();
+        let recenter = distance >= (64.0 * Self::cells_per_metre()) as i32 && voxel_core::far::FarLand::new(&self.origin).is_some();
+        if self.lod.is_some() && !recenter {
+            return;
+        }
+        if recenter {
+            self.lod_centre = eye;
+        }
+        let centre = self.lod_centre;
+        let world = self.lod_source.take().unwrap_or_else(|| self.sim.world.snapshot());
         let (size, origin) = (self.size, self.origin.clone());
         self.lod_missed.clear();
-        self.lod_job = Some(std::thread::spawn(move || build_lod(&world, size, &origin)));
+        self.lod_job = Some(std::thread::spawn(move || (build_lod(&world, size, &origin, centre), world)));
     }
 
     /// Wait until the coarse levels are built (still pictures, benchmarks).
     pub fn wait_lod(&mut self) {
         self.want_lod();
-        if let Some(job) = self.lod_job.take() {
-            if let Ok(lod) = job.join() {
-                self.finish_lod(lod);
-            }
+        while let Some(job) = self.lod_job.take() {
+            let Ok(lod) = job.join() else { break };
+            self.finish_lod(lod);
+            self.want_lod();
         }
     }
 
@@ -828,14 +853,26 @@ impl Engine {
         (std::mem::take(&mut self.lod_new), std::mem::take(&mut self.lod_uploads))
     }
 
-    fn finish_lod(&mut self, mut lod: Lod) {
+    fn finish_lod(&mut self, (mut lod, source): (Lod, World)) {
+        self.lod_source = voxel_core::far::FarLand::new(&self.origin).map(|_| source);
         let missed = std::mem::take(&mut self.lod_missed);
         if !missed.is_empty() {
             lod.update(&self.sim.world, &missed);
+            self.sync_lod_source(&missed);
         }
         self.lod = Some(lod);
         self.lod_uploads.clear();
         self.lod_new = true;
+    }
+
+    // Reuse the worker's input on the next window shift. Cloning the
+    // entire editable world on the frame thread would interrupt flight.
+    fn sync_lod_source(&mut self, dirty: &[IVec3]) {
+        if let Some(source) = &mut self.lod_source {
+            for &b in dirty {
+                source.put_brick(b, self.sim.world.brick(b).cloned().unwrap_or(voxel_core::world::Brick::Empty));
+            }
+        }
     }
 
     /// Bring the coarse levels after the changed bricks `dirty` (or keep them
@@ -851,7 +888,10 @@ impl Engine {
         }
         if self.lod_job.is_some() {
             self.lod_missed.extend_from_slice(dirty);
-        } else if let Some(lod) = &mut self.lod {
+        } else {
+            self.sync_lod_source(dirty);
+        }
+        if let Some(lod) = &mut self.lod {
             let ups = lod.update(&self.sim.world, dirty);
             self.lod_uploads.extend(ups);
         }
@@ -1168,8 +1208,11 @@ impl Engine {
             } else {
                 // from where the eye is: it falls to the ground below
                 let mut pl = Player::new(self.camera.pos - Vec3::Y * eye_height());
+                if let Some(y) = self.exterior_ground(pl.pos.x, pl.pos.z) {
+                    pl.pos.y = pl.pos.y.max(y);
+                }
                 let mut n = 0;
-                while pl.collides_at(&self.sim.world, pl.pos) && n < 400 {
+                while n < 400 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos), pl.pos) {
                     pl.pos.y += 1.0;
                     n += 1;
                 }
@@ -1561,7 +1604,8 @@ impl Engine {
         let cpm = Self::cells_per_metre();
         let held = self.held.map(|h| h.0);
         if let Some(pl) = &mut self.player {
-            self.sim.player_crouch(pl, crouch);
+            let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
+            self.sim.player_crouch_in(ground, pl, crouch);
             let speed = self.controls.walk_speed
                 * if pl.crouching {
                     0.45
@@ -1572,7 +1616,7 @@ impl Engine {
                 };
             let wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * amount * speed * cpm;
             let (was_ground, was_swimming, fall, before) = (pl.on_ground, pl.swimming, -pl.vel.y, pl.pos);
-            self.sim.player_step(pl, wish, jump, dt);
+            self.sim.player_step_in(ground, pl, wish, jump, dt);
             // steps, jumps, landings and getting into water, heard at the feet
             let feet = pl.pos;
             let mut heard: Vec<(Sound, f32)> = vec![];
@@ -1600,7 +1644,7 @@ impl Engine {
                     };
                 if self.stride > every {
                     self.stride = 0.0;
-                    let under = self.sim.world.material((feet - Vec3::Y * 0.5).floor().as_ivec3());
+                    let under = ground.material((feet - Vec3::Y * 0.5).floor().as_ivec3());
                     let quiet = if pl.crouching { 0.25 } else { 0.5 };
                     heard.push((Sound::Step { hardness: hardness(under) }, quiet));
                 }
@@ -1637,8 +1681,7 @@ impl Engine {
             amount = 1.0;
         }
         let speed = self.controls.fly_speed * if run { 3.5 } else { 1.0 } * cpm;
-        let pad = Vec3::splat(20.0 * cpm);
-        self.camera.pos = (self.camera.pos + v.normalize_or_zero() * amount * speed * dt).clamp(-pad, self.size.as_vec3() + pad);
+        self.camera.pos += v.normalize_or_zero() * amount * speed * dt;
     }
 }
 

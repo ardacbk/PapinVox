@@ -208,6 +208,11 @@ impl Default for Chunk {
 }
 
 impl Chunk {
+    /// A solid chunk stored as one fill brick.
+    pub(crate) fn uniform(material: MaterialId) -> Self {
+        Self { fill: Brick::Uniform(material), ..Default::default() }
+    }
+
     #[inline]
     pub fn get(&self, local: IVec3) -> MaterialId {
         self.brick(brick_slot(local)).get(cell_index_in_brick(local))

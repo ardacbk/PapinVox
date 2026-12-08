@@ -60,6 +60,47 @@ fn edits_and_bodies_go_through_the_simulation() {
 }
 
 #[test]
+fn flight_crosses_the_old_limit_and_shift_accelerates() {
+    let mut e = floor();
+    let start = Vec3::new(e.size().x as f32 + 199.0, 35.0, 0.0);
+    e.camera = Camera::look_at(start, start + Vec3::X, 70.0);
+    e.key(&mut (), KeyCode::KeyW, true);
+    for _ in 0..60 {
+        e.step(&mut ());
+    }
+    let cruise = (e.camera.pos.x - start.x) / Engine::cells_per_metre();
+    assert!((cruise - 14.0).abs() < 0.01);
+    let x = e.camera.pos.x;
+    e.key(&mut (), KeyCode::ShiftLeft, true);
+    for _ in 0..60 {
+        e.step(&mut ());
+    }
+    assert!(((e.camera.pos.x - x) / Engine::cells_per_metre() - 3.5 * cruise).abs() < 0.01);
+}
+
+#[test]
+fn walking_crosses_the_landscape_edge_and_returns() {
+    voxel_core::set_res(1);
+    let params = GenParams { chunks: IVec3::new(2, 8, 10), trees: false, bridge: false, ..Default::default() };
+    let mut e = Engine::generate(params);
+    e.walk_at(5.0, 22.0);
+    e.camera.yaw = 0.0;
+    e.key(&mut (), KeyCode::KeyS, true);
+    for _ in 0..60 {
+        e.step(&mut ());
+    }
+    let pl = e.player.as_ref().unwrap();
+    assert!(pl.pos.x < -15.0 && pl.on_ground, "exterior feet at {:?}", pl.pos);
+    assert!(!e.sim.world.is_loaded(pl.pos.floor().as_ivec3()));
+    e.key(&mut (), KeyCode::KeyS, false);
+    e.key(&mut (), KeyCode::KeyW, true);
+    for _ in 0..90 {
+        e.step(&mut ());
+    }
+    assert!(e.player.as_ref().unwrap().pos.x > 8.0);
+}
+
+#[test]
 fn the_builtin_controls_dig_where_the_crosshair_is() {
     let mut e = floor();
     e.camera = Camera::look_at(Vec3::new(40.5, 20.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
@@ -317,6 +358,95 @@ fn highlighted_floor_cells_are_the_cells_removed_by_the_equipped_brush() {
                 let highlighted = preview[i..i + 3] != ground[i..i + 3];
                 let removed = e.sim.world.material(IVec3::new(x, 4, z)) == AIR;
                 assert_eq!(highlighted, removed, "cube={cube}, floor cell ({x}, {z})");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_exterior_crown_occludes_the_fine_world_behind_it() {
+    use voxel_core::lod::{Level, LevelSpec, Lod};
+    use voxel_core::raycast::GpuGrid;
+
+    voxel_core::set_res(1);
+    let size = (96, 96);
+    let mut fine = World::with_chunks(IVec3::splat(2));
+    fine.fill_box(IVec3::ZERO, IVec3::new(2, 64, 64), ids::LEAVES_PINK);
+    let Some(mut off) = render_test_world(fine, size) else { return };
+    let spec = LevelSpec { origin: IVec3::new(-32, 0, 0), dims: IVec3::splat(64), shift: 1 };
+    let mut world = World::new();
+    world.fill_box(IVec3::new(-8, 0, 0), IVec3::new(-6, 32, 32), ids::LEAVES);
+    let grid = GpuGrid::from_world(&world, spec.origin / 8, spec.dims / 8);
+    off.gfx.renderer.set_lod(&off.gfx.device, &off.gfx.queue, Some(&Lod { levels: vec![Level { spec, world, grid }] }));
+    let view = off.texture().create_view(&Default::default());
+    let eye = Vec3::new(-24.0, 32.0, 32.0);
+    let cam = Camera::look_at(eye, eye + Vec3::X, 60.0);
+    for lod in [false, true] {
+        let settings = voxel_render::FrameSettings {
+            lod,
+            debug_mode: 4,
+            crosshair: false,
+            grass: false,
+            bloom: false,
+            shadows: false,
+            ao: false,
+            clouds: 0.0,
+            shafts: false,
+            taa: false,
+            ..Default::default()
+        };
+        off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &cam, 1.0, &settings, 0);
+        let pixels = off.read_rgba();
+        for y in 30..66 {
+            for x in 30..66 {
+                let i = 4 * (x + 96 * y);
+                let (r, g) = (pixels[i], pixels[i + 1]);
+                assert_eq!(g > r, lod, "pixel ({x},{y}), LOD={lod}: {r} red, {g} green");
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_past_a_crown_does_not_change_level_from_frame_noise() {
+    use voxel_core::lod::{Level, LevelSpec, Lod};
+    use voxel_core::raycast::GpuGrid;
+
+    voxel_core::set_res(1);
+    let size = (96, 96);
+    let mut fine = World::with_chunks(IVec3::new(4, 2, 2));
+    fine.fill_box(IVec3::new(68, 0, 0), IVec3::new(70, 64, 64), ids::LEAVES_PINK);
+    let Some(mut off) = render_test_world(fine, size) else { return };
+    let spec = LevelSpec { origin: IVec3::ZERO, dims: IVec3::splat(64), shift: 1 };
+    // Distinct colours expose any switch in the middle of a flat surface.
+    let mut world = World::new();
+    world.fill_box(IVec3::new(34, 0, 0), IVec3::new(35, 32, 32), ids::LEAVES);
+    let grid = GpuGrid::from_world(&world, IVec3::ZERO, spec.dims / 8);
+    let view = off.texture().create_view(&Default::default());
+    off.gfx.renderer.set_lod(&off.gfx.device, &off.gfx.queue, Some(&Lod { levels: vec![Level { spec, world, grid }] }));
+    let settings = voxel_render::FrameSettings {
+        taa: true,
+        shadows: false,
+        ao: false,
+        clouds: 0.0,
+        shafts: false,
+        grass: false,
+        bloom: false,
+        crosshair: false,
+        sway: 0.0,
+        ..Default::default()
+    };
+    for frame in 0..16 {
+        let eye = Vec3::new(4.0, 32.0, 31.0 + frame as f32 * 0.12);
+        let cam = Camera::look_at(eye, eye + Vec3::X, 60.0);
+        // Inspect each jittered sample without mixing in the previous one.
+        off.gfx.renderer.reset_history();
+        off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &cam, 1.0, &settings, frame);
+        let pixels = off.read_rgba();
+        for y in 42..54 {
+            for x in 42..54 {
+                let i = 4 * (96 * y + x);
+                assert!(pixels[i] > pixels[i + 1], "coarse crown flashed at ({x},{y}) on frame {frame}");
             }
         }
     }

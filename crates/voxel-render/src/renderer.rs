@@ -887,7 +887,7 @@ impl Renderer {
                 None => [0, 0, 0, 0xFF],
             },
             lod_head: [if s.lod { self.lod.levels() as i32 } else { 0 }, 0, 0, 0],
-            lod_f: [self.lod_px, 0.35, 0.0, 0.0],
+            lod_f: [self.lod_px, 0.0, 0.0, 0.0],
             lod: self.lod.rows,
         };
         if !s.crosshair {

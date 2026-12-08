@@ -86,6 +86,12 @@ fn align_up(v: IVec3) -> IVec3 {
 /// level is drawn until its cells are a pixel), up to `reach` fine cells
 /// across.
 pub fn plan(fine: IVec3, far: Option<(&dyn FarTerrain, i32)>) -> Vec<LevelSpec> {
+    plan_at(fine, far, IVec2::new(fine.x, fine.z) / 2)
+}
+
+/// Plan the distant windows around a travelling eye, in fine cells. The
+/// editable grid keeps its world coordinates when it leaves a window.
+pub fn plan_at(fine: IVec3, far: Option<(&dyn FarTerrain, i32)>, centre: IVec2) -> Vec<LevelSpec> {
     let mut out = vec![];
     let (mut lo, mut hi) = (IVec3::ZERO, fine);
     let diagonal = fine.as_vec3().length();
@@ -100,9 +106,13 @@ pub fn plan(fine: IVec3, far: Option<(&dyn FarTerrain, i32)>) -> Vec<LevelSpec> 
             None => (plo, phi),
             Some((terrain, _)) => {
                 let half = ((fine.x.max(fine.z) / 2) >> shift) + HANDOVER_CELLS;
-                let c = IVec2::new(fine.x / 2, fine.z / 2) >> shift as i32;
-                let lo_xz = IVec2::new(plo.x, plo.z).min(c - IVec2::splat(half));
-                let hi_xz = IVec2::new(phi.x, phi.z).max(c + IVec2::splat(half));
+                let c = centre >> shift as i32;
+                let mut lo_xz = c - IVec2::splat(half);
+                let mut hi_xz = c + IVec2::splat(half);
+                if shift > 1 {
+                    lo_xz = lo_xz.min(IVec2::new(plo.x, plo.z));
+                    hi_xz = hi_xz.max(IVec2::new(phi.x, phi.z));
+                }
                 let top = (terrain.top(lo_xz << shift as i32, hi_xz << shift as i32) >> shift) + 2;
                 (IVec3::new(lo_xz.x, plo.y.min(0), lo_xz.y), IVec3::new(hi_xz.x, phi.y.max(top), hi_xz.y))
             }
@@ -168,6 +178,12 @@ pub fn coarse_cell(m: [MaterialId; 8]) -> MaterialId {
                 lower
             }
         });
+        // A partly exposed turf layer is still the surface over its dirt.
+        // Voting the soil through makes orange stripes migrate up slopes
+        // each time the renderer changes level.
+        if tops.contains(&ids::GRASS) && tops.iter().all(|&v| matches!(v, AIR | ids::GRASS | ids::DIRT)) {
+            return ids::GRASS;
+        }
         let top = majority(&tops, blocks_ray);
         return if top != AIR { top } else { majority(&m, blocks_ray) };
     }
@@ -243,27 +259,47 @@ fn brick_in_chunk(c: IVec3, l: usize) -> IVec3 {
 
 /// Make the cells of level `spec` from the finer `src` (its window from
 /// `src_lo` up to `src_hi`, in its cells) and the distant landscape.
-fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, spec: LevelSpec, far: Option<&dyn FarTerrain>) -> World {
+fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, home: IVec3, spec: LevelSpec, far: Option<&dyn FarTerrain>) -> World {
     let c0 = spec.origin.div_euclid(IVec3::splat(CHUNK));
     let c1 = spec.end().div_euclid(IVec3::splat(CHUNK));
-    let cols: Vec<(i32, i32)> = (c0.z..c1.z).flat_map(|z| (c0.x..c1.x).map(move |x| (x, z))).collect();
+    // Keep a CPU copy over the editable area too. A coarser window that
+    // still sees home must inherit its trees and edits when the finer
+    // window follows the camera elsewhere.
+    let home_end = align_up((home + IVec3::ONE) / 2) / CHUNK;
+    let mut cols: Vec<(i32, i32)> = (c0.z..c1.z).flat_map(|z| (c0.x..c1.x).map(move |x| (x, z))).collect();
+    for z in 0..home_end.z {
+        for x in 0..home_end.x {
+            if !(c0.x..c1.x).contains(&x) || !(c0.z..c1.z).contains(&z) {
+                cols.push((x, z));
+            }
+        }
+    }
     // a brick of this level is under the finer window when its 16³ source
     // cells are (windows are aligned so that bricks never straddle)
     let inside = |b: IVec3| {
         let lo = b * 2 * BRICK;
-        lo.cmpge(src_lo).all() && (lo + IVec3::splat(2 * BRICK)).cmple(src_hi).all()
+        let hi = lo + IVec3::splat(2 * BRICK);
+        (lo.cmpge(src_lo).all() && hi.cmple(src_hi).all()) || (lo.cmpge(IVec3::ZERO).all() && hi.cmple(home).all())
     };
     let parts = par_map(&cols, |&(cx, cz)| {
         let mut far_chunks: Option<Vec<Option<Chunk>>> = None;
         let mut out = vec![];
-        for cy in c0.y..c1.y {
+        let window = (c0.x..c1.x).contains(&cx) && (c0.z..c1.z).contains(&cz);
+        let in_home = (0..home_end.x).contains(&cx) && (0..home_end.z).contains(&cz);
+        let y0 = if in_home { c0.y.min(0) } else { c0.y };
+        let y1 = match (window, in_home) {
+            (true, true) => c1.y.max(home_end.y),
+            (true, false) => c1.y,
+            _ => home_end.y,
+        };
+        for cy in y0..y1 {
             let c = IVec3::new(cx, cy, cz);
             let under = (0..64).filter(|&l| inside(brick_in_chunk(c, l))).count();
             let mut chunk = if under == 64 {
                 None
             } else {
-                let fc = far_chunks.get_or_insert_with(|| far.map_or_else(|| vec![None; (c1.y - c0.y) as usize], |f| f.column(spec.shift, cx, cz, c0.y..c1.y)));
-                fc[(cy - c0.y) as usize].take()
+                let fc = far_chunks.get_or_insert_with(|| far.map_or_else(|| vec![None; (y1 - y0) as usize], |f| f.column(spec.shift, cx, cz, y0..y1)));
+                fc[(cy - y0) as usize].take()
             };
             if under > 0 {
                 let ch = chunk.get_or_insert_with(Chunk::default);
@@ -284,6 +320,7 @@ fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, spec: LevelSpec, far: 
         out
     });
     let mut w = World::new();
+    w.mark_all_dirty(); // upload the completed grid once
     for (c, ch) in parts.into_iter().flatten() {
         w.insert_chunk(c, ch);
     }
@@ -296,11 +333,13 @@ impl Lod {
     /// cells from the origin).
     pub fn build(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>) -> Self {
         let mut levels: Vec<Level> = vec![];
+        let mut home = fine;
         for spec in specs {
             let world = match levels.last() {
-                None => build_level(fine_world, IVec3::ZERO, fine, *spec, far),
-                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), *spec, far),
+                None => build_level(fine_world, IVec3::ZERO, fine, home, *spec, far),
+                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), home, *spec, far),
             };
+            home = align_up((home + IVec3::ONE) / 2);
             // the GPU's box ends a little over the highest cells (the
             // window's own top is a bound, often far above them): rays above
             // the land leave it at once instead of crossing empty groups
@@ -326,12 +365,8 @@ impl Lod {
             let (finer, rest) = self.levels.split_at_mut(i);
             let level = &mut rest[0];
             let src = finer.last().map_or(fine_world, |l| &l.world);
-            let (lo, hi) = (level.spec.origin / BRICK, level.spec.end() / BRICK);
             let mut next = vec![];
             for p in parents {
-                if p.cmplt(lo).any() || p.cmpge(hi).any() {
-                    continue;
-                }
                 if level.world.put_brick(p, shrink_brick(src, p)) {
                     next.push(p);
                 }
@@ -361,6 +396,7 @@ mod tests {
         // a flat meadow cut halfway: grass over dirt, air above
         let half = [DIRT, DIRT, GRASS, GRASS, DIRT, DIRT, GRASS, GRASS];
         assert_eq!(coarse_cell(half), GRASS, "the top shows");
+        assert_eq!(coarse_cell([DIRT, DIRT, AIR, AIR, DIRT, DIRT, GRASS, AIR]), GRASS, "turf on a slope survives the dirt vote");
         // a single grass child is a bump, not ground
         assert_eq!(coarse_cell([GRASS, AIR, AIR, AIR, AIR, AIR, AIR, AIR]), AIR);
         // a twig stays
@@ -410,6 +446,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_window_looking_back_keeps_edits_outside_its_finer_window() {
+        let fine = IVec3::splat(64);
+        let mut w = slab_world(20);
+        let specs = [
+            LevelSpec { shift: 1, origin: IVec3::new(-128, 0, 0), dims: IVec3::splat(64) },
+            LevelSpec { shift: 2, origin: IVec3::new(-64, 0, 0), dims: IVec3::new(128, 64, 64) },
+        ];
+        let mut lod = Lod::build(&w, fine, &specs, None);
+        let sample = IVec3::new(5, 4, 5);
+        assert_eq!(lod.levels[1].world.material(sample), GRASS);
+        w.apply_edit(1, crate::world::EditShape::Box { min: IVec3::new(16, 0, 16), max: IVec3::new(32, 24, 32) }, AIR);
+        let dirty = w.drain_dirty_bricks();
+        lod.update(&w, &dirty);
+        assert_eq!(lod.levels[1].world.material(sample), AIR);
+    }
+
     /// A flat distant landscape: ground up to `h` fine cells everywhere.
     struct Flat(i32);
 
@@ -452,6 +505,13 @@ mod tests {
         let w = slab_world(20);
         let far = Flat(20);
         let specs = plan(fine, Some((&far, 40_000)));
+        let away = IVec2::new(-200_000, 150_000);
+        let shifted = plan_at(fine, Some((&far, 40_000)), away);
+        for (home, travel) in specs.iter().zip(&shifted) {
+            let eye = away >> travel.shift as i32;
+            assert!((travel.origin.x..travel.end().x).contains(&eye.x) && (travel.origin.z..travel.end().z).contains(&eye.y));
+            assert!((travel.dims.x - home.dims.x).abs() <= ALIGN && (travel.dims.z - home.dims.z).abs() <= ALIGN);
+        }
         for pair in specs.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             assert!(b.origin.cmple(a.origin / 2).all() && (b.origin + b.dims).cmpge((a.origin + a.dims) / 2).all(), "{a:?} in {b:?}");
