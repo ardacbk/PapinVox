@@ -276,6 +276,10 @@ impl Chunk {
     /// Compact every brick and re-pick the fill brick (the most common empty
     /// or uniform brick), storing only the others.
     pub fn compact(&mut self) {
+        if self.is_collapsed() {
+            self.list.shrink_to_fit();
+            return;
+        }
         let mut all: Vec<Brick> = self.bricks().cloned().collect();
         for b in all.iter_mut() {
             b.compact();

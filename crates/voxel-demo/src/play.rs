@@ -516,12 +516,13 @@ pub(crate) fn play_tree() {
     let mut off = voxel_app::Offscreen::new(&mut app.e, (1920, 1080), &config).expect("tree benchmark adapter");
     println!("tree benchmark: {}, 1920x1080, {} cm", off.gfx.adapter_info.name, 100.0 * voxel_core::voxel_size_m());
     let mut draw_tick = |app: &mut App| {
+        let uploaded = off.gfx.renderer.uploads.total_bytes;
         let begin = Instant::now();
         app.e.step(&mut app.demo);
         let step = begin.elapsed();
         off.draw_frame(&mut app.e, &mut app.demo, 1.0, DT as f32);
         off.gfx.device.poll(wgpu::Maintain::Wait);
-        (begin.elapsed().as_secs_f64() * 1e3, step.as_secs_f64() * 1e3)
+        (begin.elapsed().as_secs_f64() * 1e3, step.as_secs_f64() * 1e3, off.gfx.renderer.uploads.total_bytes - uploaded)
     };
     for _ in 0..20 {
         draw_tick(&mut app);
@@ -599,6 +600,7 @@ pub(crate) fn play_tree() {
     let mut frames = vec![];
     let mut steps = vec![];
     let mut sims = vec![];
+    let mut uploads = vec![];
     let mut playback = vec![];
     for _ in 0..20 {
         let Some(b) = app.e.sim.bodies.iter().find(|b| b.id == id) else { break };
@@ -609,12 +611,13 @@ pub(crate) fn play_tree() {
         app.e.sim.submit(Command::Edit { op_id, shape: EditShape::Sphere { center: aim.floor().as_ivec3(), radius: (3 * r) as f32 + 0.5 }, material: AIR });
         let before = app.e.sim.counters.body_cells_dug;
         app.e.sim.counters.max_tick_us = 0;
-        let (frame, step) = draw_tick(&mut app);
+        let (frame, step, uploaded) = draw_tick(&mut app);
         assert!(app.e.sim.counters.body_cells_dug > before, "dig missed the tree");
         frames.push(frame);
         playback.push(frame);
         steps.push(step);
         sims.push(app.e.sim.counters.max_tick_us as f64 / 1e3);
+        uploads.push(uploaded as f64);
         for _ in 1..8 {
             playback.push(draw_tick(&mut app).0);
         }
@@ -626,6 +629,7 @@ pub(crate) fn play_tree() {
     assert_eq!(frames.len(), 20, "grounded hit count");
     println!("digging sequence: {} frames, p95 {:.2} ms", playback.len(), p95(playback));
     println!("{} grounded hits, p95: frame {:.2} ms, engine step {:.2} ms, simulation {:.2} ms", frames.len(), p95(frames), p95(steps), p95(sims));
+    println!("grounded hit uploads, p95: {:.0} bytes", p95(uploads));
 }
 
 /// Check the saved trajectory after timing the cut. Along any x-row, the

@@ -100,6 +100,7 @@ const K_BUBBLE: u32 = 2u;
 const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
 const K_RAIN: u32 = 5u;
+const K_LEAF: u32 = 6u;
 const MAT_GRASS: u32 = 3u;
 
 // Reversed-z clip position of a grid-local point, with the trace's jitter so
@@ -141,7 +142,18 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         // a thin streak, as long as the drop falls in 1/25 s
         half = vec3<f32>(0.3 * size, max(length(p.vel) * 0.04, 3.0 * size) * 0.5, 0.3 * size);
     }
-    let wp = c + corner * half;
+    var center = c;
+    var offset = corner * half;
+    if (kind == K_LEAF) {
+        center = p.pos;
+        let local = offset * vec3<f32>(1.0, 0.22, 0.65) * smoothstep(0.0, 0.55, p.life);
+        let angle = P.sun_dir.w * 3.0 + shade * 6.28;
+        let cs = cos(angle);
+        let sn = sin(angle);
+        offset = vec3<f32>(cs * local.x - sn * local.y, sn * local.x + cs * local.y, local.z);
+        n = vec3<f32>(cs * n.x - sn * n.y, sn * n.x + cs * n.y, n.z);
+    }
+    let wp = center + offset;
     var o: VOut;
     o.pos = project(wp);
     o.world = wp;
@@ -149,7 +161,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     var albedo = vec3<f32>(0.70, 0.84, 0.90);
     if (kind == K_FOAM) { albedo = vec3<f32>(0.88, 0.92, 0.94); }
     if (kind == K_BUBBLE) { albedo = vec3<f32>(0.85, 0.95, 1.0) * 1.3; }
-    if (kind == K_DEBRIS) { albedo = palette[mat].rgb; }
+    if (kind == K_DEBRIS || kind == K_LEAF) { albedo = palette[mat].rgb; }
     if (kind == K_MOTE) { albedo = vec3<f32>(0.9, 0.85, 0.7); }
     if (kind == K_RAIN) { albedo = vec3<f32>(0.42, 0.46, 0.52); }
     o.albedo = albedo * (0.85 + 0.15 * shade);
@@ -291,7 +303,8 @@ fn sky_fill(up: f32) -> vec3<f32> {
 
 fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let px = vec2<i32>(in.pos.xy);
-    let sd = textureLoad(scene_depth, px, 0).xy;
+    let scene = textureLoad(scene_depth, px, 0);
+    let sd = scene.xy;
     let d = length(in.world - P.cam_pos.xyz);
     let bubble = in.flags.x > 0.5;
     // bubbles show through the water surface; the rest stops at it
@@ -301,23 +314,32 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let n = in.normal;
     let blade = in.flags.z > 0.5;
     let ndl = max(dot(n, sun), 0.0);
-    var light = sun_light(sun) * ndl * 0.8 * in.flags.y + sky_fill(n.y * 0.5 + 0.5) * 1.3 + glow_light(in.world, n);
+    let sky_amount = select(scene.w, 1.0, scene.z > 0.0);
+    var visibility = in.flags.y;
+    if (blade && scene.z <= -1.0) {
+        // Match the ground immediately behind the blade. Where its tip
+        // silhouettes against a distant surface, use the root's own shadow.
+        let near = 1.0 - smoothstep(1.0, 4.0, (sd.x - d) / f32(P.resolution.w));
+        visibility = mix(visibility, -1.0 - scene.z, near);
+    }
+    var light = (sun_light(sun) * ndl * 0.8 * visibility + sky_fill(n.y * 0.5 + 0.5) * 1.3) * sky_amount + glow_light(in.world, n);
+    light += vec3<f32>(0.10) * (1.0 - sky_amount);
     var albedo = in.albedo;
     if (blade) {
         // darker near the ground, light through the blade from behind
         albedo *= 0.45 + 0.75 * in.height;
         let back = max(dot(-n, sun), 0.0);
-        light += vec3<f32>(1.6, 1.8, 0.9) * back * 0.35 * in.flags.y * in.height;
+        light += vec3<f32>(1.6, 1.8, 0.9) * back * 0.35 * visibility * in.height * sky_amount;
     }
     var col = albedo * light;
     let dm = f32(max(P.resolution.w, 1u));
     if (bubble && d > sd.x) {
         // seen through the water: fade towards its colour with depth
         let w = 1.0 - exp(-((d - sd.x) / dm) * 0.12);
-        col = mix(col, vec3<f32>(0.05, 0.16, 0.2), clamp(w, 0.0, 0.85));
+        col = mix(col, vec3<f32>(0.05, 0.16, 0.2) * sky_amount, clamp(w, 0.0, 0.85));
     }
     // the same aerial perspective as the trace, towards a plain haze colour
-    let fog = 1.0 - exp(-(d / dm) * 0.00035);
+    let fog = sky_amount * (1.0 - exp(-(d / dm) * 0.00035));
     col = mix(col, mix(vec3<f32>(0.5, 0.62, 0.78), vec3<f32>(0.005, 0.009, 0.02), P.key_light.w), clamp(fog, 0.0, 1.0));
     return vec4<f32>(col, 1.0);
 }

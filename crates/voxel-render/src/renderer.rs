@@ -13,7 +13,9 @@ pub struct UploadStats {
 pub struct Renderer {
     timer: Option<GpuTimer>,
     ui_pass: ui::UiPass,
-    trace_pipeline: wgpu::ComputePipeline,
+    trace_pipeline: ScenePipelines,
+    sky_pipeline: ScenePipelines,
+    sky_samples: wgpu::Buffer,
     trace_bgl: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
     blit_bgl: wgpu::BindGroupLayout,
@@ -25,6 +27,7 @@ pub struct Renderer {
     body_buf: wgpu::Buffer,
     body_capacity: usize,
     body_count: u32,
+    body_poses: Vec<(voxel_core::raycast::BodySlot, (Vec3, glam::Quat))>,
     pool_buf: wgpu::Buffer,
     /// Pool buffer capacity in u32 words.
     pool_capacity_words: usize,
@@ -33,7 +36,7 @@ pub struct Renderer {
     palette: Vec<[f32; 4]>,
     look: LookRes,
     hdr_view: wgpu::TextureView,
-    /// Traced distances per pixel (Rg32Float: first opaque, first solid), read by the effects.
+    /// Traced distances and ground sunlight per pixel, read by the effects.
     scene_depth_view: wgpu::TextureView,
     hdr_tex: wgpu::Texture,
     reflect: Reflect,
@@ -65,6 +68,52 @@ pub struct Renderer {
 
 /// Pool records at most this many words apart are uploaded in one write.
 const POOL_WRITE_GAP_WORDS: usize = 4096;
+
+// The static path needs no transformed body grids or BVH traversal. Giving
+// the compiler this information also frees registers in the terrain trace.
+struct ScenePipelines {
+    terrain: wgpu::ComputePipeline,
+    with_bodies: wgpu::ComputePipeline,
+}
+
+impl ScenePipelines {
+    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str) -> Self {
+        let compile = |bodies| {
+            let constants = std::collections::HashMap::from([("TRACE_BODIES".to_owned(), bodies)]);
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
+                cache: None,
+            })
+        };
+        Self { terrain: compile(0.0), with_bodies: compile(1.0) }
+    }
+
+    fn for_scene(&self, bodies: u32) -> &wgpu::ComputePipeline {
+        if bodies == 0 {
+            &self.terrain
+        } else {
+            &self.with_bodies
+        }
+    }
+}
+
+// Keep the angular spacing similar when the trace runs at full or reduced resolution.
+fn sky_stride(height: u32) -> u32 {
+    if height >= 720 {
+        8
+    } else {
+        4
+    }
+}
+
+fn sky_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
+    let stride = sky_stride(size.1);
+    lights::light_buffer(device, "sky visibility", size.0.div_ceil(stride) as usize * size.1.div_ceil(stride) as usize * 8)
+}
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, grid: &GpuGrid, size: (u32, u32)) -> Self {
@@ -150,8 +199,32 @@ impl Renderer {
                     count: None,
                 },
                 storage_entry(25),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 23,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 24,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
                 storage_entry(26),
                 storage_entry(27),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..storage_entry(28)
+                },
             ],
         });
         let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -159,15 +232,8 @@ impl Renderer {
             bind_group_layouts: &[&trace_bgl],
             push_constant_ranges: &[],
         });
-        let trace_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("trace"),
-            layout: Some(&trace_pl),
-            module: &trace_mod,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
+        let trace_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main");
+        let sky_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "sample_skylight");
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bgl"),
             entries: &[
@@ -256,8 +322,10 @@ impl Renderer {
         let zbuf_view = make_zbuf(device, internal_size);
         let ripples = Ripples::new(device);
         let taa = Taa::new(device, size, &hdr_view, &scene_depth_view, &sampler, &blit_bgl);
-        bloom.bind(device, size, &hdr_view, &taa.resolved_view, &sampler);
+        bloom.bind(device, size, &hdr_view, &taa.views, &sampler);
         let highlight_buf = lights::light_buffer(device, "highlight", 16 * 4);
+        let sky_samples = sky_buffer(device, internal_size);
+        let mut reflect = Reflect::new(device, &trace_mod);
         let (trace_bg, blit_bg) = Self::bind_groups(
             device,
             &trace_bgl,
@@ -274,15 +342,18 @@ impl Renderer {
             &look,
             &light_res,
             &highlight_buf,
+            &sky_samples,
+            &reflect,
         );
         effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid));
-        let mut reflect = Reflect::new(device, &trace_mod);
         reflect.bind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &scene_depth_view, internal_size, &look);
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             timer: GpuTimer::new(device, queue),
             ui_pass: ui::UiPass::new(device, queue, surface_format),
             trace_pipeline,
+            sky_pipeline,
+            sky_samples,
             trace_bgl,
             blit_pipeline,
             blit_bgl,
@@ -293,6 +364,7 @@ impl Renderer {
             body_buf,
             body_capacity,
             body_count: 0,
+            body_poses: Vec::new(),
             pool_buf,
             pool_capacity_words,
             palette_buf,
@@ -340,6 +412,8 @@ impl Renderer {
         look: &LookRes,
         lights: &LightRes,
         highlight: &wgpu::Buffer,
+        sky_samples: &wgpu::Buffer,
+        reflect: &Reflect,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("trace bg"),
@@ -360,6 +434,9 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 25, resource: lights.list.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 26, resource: lights.grid.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 27, resource: highlight.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 28, resource: sky_samples.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&reflect.map_view) },
+                wgpu::BindGroupEntry { binding: 24, resource: reflect.jobs_buf.as_entire_binding() },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -386,14 +463,7 @@ impl Renderer {
             bind_group_layouts: &[&self.trace_bgl],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("trace"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = ScenePipelines::new(device, &pl, &module, "main");
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("shader: {e}"));
         }
@@ -437,6 +507,8 @@ impl Renderer {
             &self.look,
             &self.lights,
             &self.highlight_buf,
+            &self.sky_samples,
+            &self.reflect,
         );
         self.trace_bg = t;
         self.blit_bg = b;
@@ -460,24 +532,36 @@ impl Renderer {
             self.internal_size,
             &self.look,
         );
-        self.taa = Taa::new(device, self.output_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
-        self.bloom.bind(device, self.output_size, &self.hdr_view, &self.taa.resolved_view, &self.sampler);
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        self.output_size = (size.0.max(1), size.1.max(1));
-        self.internal_size = (((size.0 as f32) * self.render_scale).max(1.0) as u32, ((size.1 as f32) * self.render_scale).max(1.0) as u32);
+        let size = (size.0.max(1), size.1.max(1));
+        let internal = (((size.0 as f32) * self.render_scale).max(1.0) as u32, ((size.1 as f32) * self.render_scale).max(1.0) as u32);
+        let output_changed = size != self.output_size;
+        if !output_changed && internal == self.internal_size {
+            return;
+        }
+        self.output_size = size;
+        self.internal_size = internal;
         (self.hdr_tex, self.hdr_view) = make_hdr(device, self.internal_size.0, self.internal_size.1);
         self.scene_depth_view = make_scene_depth(device, self.internal_size);
+        self.sky_samples = sky_buffer(device, self.internal_size);
         self.zbuf_view = make_zbuf(device, self.internal_size);
         self.rebind(device);
+        if output_changed {
+            self.taa = Taa::new(device, self.output_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
+        } else {
+            self.taa.rebind_inputs(device, &self.hdr_view, &self.scene_depth_view, &self.sampler);
+        }
+        self.bloom.bind(device, self.output_size, &self.hdr_view, &self.taa.views, &self.sampler);
     }
 
     /// Upload only what changed (P03-T03). Grows the pool if needed.
     pub fn apply_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload) {
         let mut bytes = 0u64;
-        if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
+        if !up.index_entries.is_empty() || (!up.bodies_changed && !up.pool_ranges.is_empty()) {
             self.effects.terrain_changed();
+            self.reflect.terrain_changed(up.terrain_bounds);
         }
         if grid.pool_words() > self.pool_capacity_words {
             self.pool_capacity_words = grid.pool_words() * 3 / 2;
@@ -504,19 +588,25 @@ impl Renderer {
                 bytes += ((end - off) * 4) as u64;
             }
         }
-        // Body volumes: rewrite the body region after the world index (grow if needed).
+        // Body entries follow the terrain groups in the index buffer.
         if up.bodies_changed {
             let need = grid.groups.len() + grid.body_index.len();
-            if need > self.index_capacity {
+            let grew = need > self.index_capacity;
+            if grew {
                 self.index_capacity = need * 3 / 2;
                 self.index_buf = index_buffer(device, self.index_capacity);
                 queue.write_buffer(&self.index_buf, 0, bytemuck::cast_slice(&grid.groups));
                 bytes += grid.groups.len() as u64 * 4;
                 self.rebind(device);
             }
-            if !grid.body_index.is_empty() {
-                queue.write_buffer(&self.index_buf, grid.groups.len() as u64 * 4, bytemuck::cast_slice(&grid.body_index));
-                bytes += grid.body_index.len() as u64 * 4;
+            let full = 0..grid.body_index.len();
+            let range = up.body_index_range.as_ref().filter(|_| !grew).unwrap_or(&full);
+            // Several simulation ticks can precede a draw. Use the latest
+            // words and clip an earlier request if later bodies shrank.
+            if let Some(data) = grid.body_index.get(range.start..range.end.min(full.end)).filter(|s| !s.is_empty()) {
+                queue.write_buffer(&self.index_buf, (grid.groups.len() + range.start) as u64 * 4, bytemuck::cast_slice(data));
+                bytes += data.len() as u64 * 4;
+                self.uploads.writes += 1;
             }
         }
         // Index entries are written after the pool data they point at, in the
@@ -545,21 +635,28 @@ impl Renderer {
     /// `poses` are (origin, rotation) in global cell units.
     pub fn set_body_poses(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) {
         let n = grid.body_slots.len().min(poses.len());
-        let data = with_bvh(&gpu_bodies(grid, &poses[..n]));
-        if data.len() > self.body_capacity {
-            self.body_capacity = data.len().next_power_of_two();
-            self.body_buf = body_buffer(device, self.body_capacity);
-            self.rebind(device);
+        let scene = grid.body_slots.iter().copied().zip(poses.iter().copied());
+        let changed = self.body_poses.iter().copied().ne(scene.clone());
+        if changed {
+            let data = with_bvh(&gpu_bodies(grid, &poses[..n]));
+            if data.len() > self.body_capacity {
+                self.body_capacity = data.len().next_power_of_two();
+                self.body_buf = body_buffer(device, self.body_capacity);
+                self.rebind(device);
+            }
+            if !data.is_empty() {
+                queue.write_buffer(&self.body_buf, 0, bytemuck::cast_slice(&data));
+            }
+            self.body_poses.clear();
+            self.body_poses.extend(scene);
+            self.body_count = n as u32;
         }
-        if !data.is_empty() {
-            queue.write_buffer(&self.body_buf, 0, bytemuck::cast_slice(&data));
+        if changed || self.lights.built.is_none_or(|(revision, _)| revision != grid.lights_revision) {
+            self.update_lights(device, queue, grid, &poses[..n]);
         }
-        self.body_count = n as u32;
-        self.update_lights(device, queue, grid, &poses[..n]);
     }
 
-    /// Lay out the lights of the glowing cells again when they changed (or
-    /// every frame while a glowing piece is loose).
+    /// Lay out lights when terrain light sources or luminous bodies change.
     fn update_lights(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) {
         let bodies_glow = (0..poses.len()).any(|i| !grid.body_lights(i).is_empty());
         let key = (grid.lights_revision, bodies_glow);
@@ -647,6 +744,11 @@ impl Renderer {
             return;
         }
         rp.acc -= steps as f32;
+        // The zero-initialized field stays flat until its first impact.
+        rp.active |= !impacts.is_empty();
+        if !rp.active {
+            return;
+        }
         let texel = ripple_texel();
         let o = self.grid_origin_cells.as_vec3();
         let c = (center - o) / texel;
@@ -725,15 +827,15 @@ impl Renderer {
             object_size,
             cam_pos: [o.x, o.y, o.z, (cam.fov_y * 0.5).tan()],
             cam_fwd: [f.x, f.y, f.z, aspect],
-            cam_right: [r.x, r.y, r.z, 0.0],
+            cam_right: [r.x, r.y, r.z, sky_stride(self.internal_size.1) as f32],
             cam_up: [u.x, u.y, u.z, 0.0],
             sun_dir: [key_dir.x, key_dir.y, key_dir.z, s.time],
             grid_dims: [self.grid_dims.x, self.grid_dims.y, self.grid_dims.z, s.max_steps],
             misc: [s.debug_mode, s.shadows as i32, s.ao as i32, self.body_count as i32],
             selected: sel,
             sel_normal: sel_n,
-            resolution: [self.internal_size.0, self.internal_size.1, frame, voxel_core::res() as u32],
-            ripple: [self.ripples.origin[0] as f32, self.ripples.origin[1] as f32, ripple_texel(), RIPPLE_N as f32],
+            resolution: [self.internal_size.0, self.internal_size.1, if taa_on { frame } else { 0 }, voxel_core::res() as u32],
+            ripple: [self.ripples.origin[0] as f32, self.ripples.origin[1] as f32, if self.ripples.active { ripple_texel() } else { 0.0 }, RIPPLE_N as f32],
             jitter: [jx, jy, s.far_filter as i32 as f32, s.shafts as i32 as f32],
             hotbar: match &s.hotbar {
                 Some((ids, sel)) => {
@@ -751,16 +853,27 @@ impl Renderer {
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&p));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let fx_on = s.debug_mode == 0;
+        let start = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+            query_set: &t.set,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: None,
+        });
+        let map_ran = self.reflect.update_map(&mut enc, queue, (fx_on && (s.shadows || s.shafts)).then_some((key_dir, o, s.max_steps)), start);
         {
             // timed with the water reflections that follow it (in the shaded view)
-            let ts = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+            let ts = self.timer.as_ref().filter(|_| !map_ran).map(|t| wgpu::ComputePassTimestampWrites {
                 query_set: &t.set,
                 beginning_of_pass_write_index: Some(0),
                 end_of_pass_write_index: if fx_on { None } else { Some(1) },
             });
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: ts });
-            cp.set_pipeline(&self.trace_pipeline);
             cp.set_bind_group(0, &self.trace_bg, &[]);
+            if s.shadows && fx_on {
+                cp.set_pipeline(self.sky_pipeline.for_scene(self.body_count));
+                let tile = 8 * sky_stride(self.internal_size.1);
+                cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
+            }
+            cp.set_pipeline(self.trace_pipeline.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
         }
         if fx_on {
@@ -769,7 +882,7 @@ impl Renderer {
                 beginning_of_pass_write_index: None,
                 end_of_pass_write_index: Some(1),
             });
-            self.reflect.run(&mut enc, queue, &self.hdr_tex, s.shafts.then_some((key_dir, o)), ts);
+            self.reflect.run(&mut enc, &self.hdr_tex, ts);
         }
         if fx_on {
             // the effects pass is timed from the start of their simulation to the end of their drawing
@@ -803,6 +916,7 @@ impl Renderer {
             self.effects.draw(&mut rp, s.grass);
         }
         if taa_on {
+            self.taa.dst = 1 - self.taa.dst;
             let valid = self.taa.prev.is_some();
             let tp = TaaParams { cur: rows, prev: self.taa.prev.unwrap_or(rows), jitter: [jx, jy, TAA_BLEND, if valid { 1.0 } else { 0.0 }] };
             queue.write_buffer(&self.taa.params, 0, bytemuck::bytes_of(&tp));
@@ -810,10 +924,9 @@ impl Renderer {
                 let mut cp =
                     enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("taa"), timestamp_writes: self.timer.as_ref().map(|t| t.compute(2)) });
                 cp.set_pipeline(&self.taa.pipeline);
-                cp.set_bind_group(0, &self.taa.bg, &[]);
+                cp.set_bind_group(0, &self.taa.bg[self.taa.dst], &[]);
                 cp.dispatch_workgroups(self.taa.extent.width.div_ceil(8), self.taa.extent.height.div_ceil(8), 1);
             }
-            enc.copy_texture_to_texture(self.taa.resolved.as_image_copy(), self.taa.history.as_image_copy(), self.taa.extent);
             self.taa.prev = Some(rows);
         } else {
             self.taa.prev = None;
@@ -830,7 +943,7 @@ impl Renderer {
                     end_of_pass_write_index: None,
                 }),
             });
-            self.bloom.run(&mut cp, taa_on);
+            self.bloom.run(&mut cp, taa_on.then_some(self.taa.dst));
         }
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -849,7 +962,7 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             rp.set_pipeline(&self.blit_pipeline);
-            rp.set_bind_group(0, if taa_on { &self.taa.blit_bg } else { &self.blit_bg }, &[]);
+            rp.set_bind_group(0, if taa_on { &self.taa.blit_bg[self.taa.dst] } else { &self.blit_bg }, &[]);
             rp.set_bind_group(1, self.bloom.out_bg.as_ref(), &[]);
             rp.draw(0..3, 0..1);
         }

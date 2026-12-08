@@ -13,3 +13,5 @@ readme = "../../README.md"
 [dependencies]
 glam.workspace = true
 rapier3d.workspace = true
+smallvec = "1"
+tobj = { version = "4", default-features = false }

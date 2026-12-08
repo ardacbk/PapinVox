@@ -42,7 +42,7 @@ look dirt {
 }
 
 look grass {
-    albedo = gradient(grass_g, noise(cell, 18cm) * 0.8 + hash(cell) * 0.2)
+    albedo = gradient(grass_g, noise(cell, 1.4m) * 0.50 + noise(cell, 18cm) * 0.40 + hash(cell) * 0.10)
 }
 
 look sand {
@@ -61,22 +61,22 @@ look log {
 
 # tree tops: clusters of leaves (noise) and single leaves (hash) on a colour ramp
 look leaves {
-    albedo = gradient(leaf_g, noise(cell, 10cm) * 0.7 + hash(cell) * 0.3)
+    albedo = gradient(leaf_g, noise(cell, 65cm) * 0.45 + noise(cell, 10cm) * 0.40 + hash(cell) * 0.15)
 }
 look leaves_pink {
-    albedo = gradient(pink_g, noise(cell, 8cm) * 0.65 + hash(cell) * 0.35)
+    albedo = gradient(pink_g, noise(cell, 65cm) * 0.45 + noise(cell, 8cm) * 0.40 + hash(cell) * 0.15)
 }
 look leaves_copper {
-    albedo = gradient(copper_g, noise(cell, 10cm) * 0.7 + hash(cell) * 0.3)
+    albedo = gradient(copper_g, noise(cell, 65cm) * 0.45 + noise(cell, 10cm) * 0.40 + hash(cell) * 0.15)
 }
 look leaves_autumn {
-    albedo = gradient(autumn_g, noise(cell, 9cm) * 0.65 + hash(cell) * 0.35)
+    albedo = gradient(autumn_g, noise(cell, 65cm) * 0.45 + noise(cell, 9cm) * 0.40 + hash(cell) * 0.15)
 }
 look leaves_birch {
-    albedo = gradient(birch_g, noise(cell, 7cm) * 0.6 + hash(cell) * 0.4)
+    albedo = gradient(birch_g, noise(cell, 65cm) * 0.45 + noise(cell, 7cm) * 0.40 + hash(cell) * 0.15)
 }
 look leaves_pine {
-    albedo = gradient(pine_g, noise(cell, 6cm) * 0.6 + hash(cell) * 0.4)
+    albedo = gradient(pine_g, noise(cell, 65cm) * 0.45 + noise(cell, 6cm) * 0.40 + hash(cell) * 0.15)
 }
 
 # birch: white bark with dark dashes across it and dark patches
@@ -139,4 +139,14 @@ look bark_plane {
 gradient willow_g = 0 #5d7a2c, 0.5 #8aa646, 1 #c0cf7a
 look leaves_willow {
     albedo = gradient(willow_g, noise(cell, 6cm) * 0.55 + hash(cell) * 0.45)
+}
+
+# embers: charred black with glowing cracks that flicker, each 10 cm block
+# at its own pace
+look ember {
+    let phase = hash(floor(cell / 10cm)) * 6.28
+    let flick = 0.75 + 0.15 * sin(time * 9.0 + phase) + 0.1 * sin(time * 23.0 + phase * 3.0)
+    let crack = max(smoothstep(0.55, 0.75, noise(cell, 4cm)), step(0.92, hash(cell)))
+    albedo = vec3(0.05, 0.03, 0.025)
+    emission = mix(vec3(0.09, 0.015, 0.005), vec3(1.5, 0.55, 0.1), crack) * flick
 }

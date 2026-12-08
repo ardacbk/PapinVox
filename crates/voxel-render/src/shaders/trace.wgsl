@@ -134,6 +134,7 @@ const PACKED_FULL: u32 = 0x100000u; // voxel_core::packed::FULL_BIT
 const MAT_WATER: u32 = 9u;
 const MAT_GLOW: u32 = 11u;
 const INF: f32 = 1e30;
+override TRACE_BODIES: bool = true;
 
 struct Hit {
     hit: bool,
@@ -264,12 +265,26 @@ fn sways(m: u32, near: f32) -> bool {
     return near > 0.0 && P.sway.x > 0.0 && (u32(palette[m].w) & MAT_FLAG_FOLIAGE) != 0u;
 }
 
+// Diffuse sky rays transmit foliage. In the common air/leaf brick every
+// occupied cell shares one palette entry, so the entire brick transmits.
+fn foliage_brick(entry: u32) -> bool {
+    if (entry == 0u) { return false; }
+    var mat = entry & 0xFFFFu;
+    if ((entry & UNIFORM_BIT) == 0u) {
+        let header = pool[entry - 1u];
+        if ((header & 0xFFu) != 0u) { return false; }
+        mat = pool[entry + select(16u, 0u, (header & PACKED_FULL) != 0u)] & 0xFFFFu;
+    }
+    return (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
+}
+
 fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
     return trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u, 0.0);
 }
 
 // `near`: foliage cells entered closer than this are passed through (the
-// camera ray of a player walking through leaves); 0 for every other ray.
+// camera ray of a player walking through leaves). INF transmits diffuse
+// skylight through foliage; zero keeps it opaque for direct shadows.
 fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase: u32, near: f32) -> Hit {
     var h: Hit;
     h.hit = false;
@@ -328,7 +343,8 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
         let water_g = ibase == 0u && g == (UNIFORM_BIT | MAT_WATER);
         let water_b = entry == (UNIFORM_BIT | MAT_WATER);
         if (water_b && h.water_t < 0.0) { h.water_t = t; }
-        if (g == 0u || water_g) {
+        let leaf_group = near == INF && (g & UNIFORM_BIT) != 0u && (u32(palette[g & 0xFFFFu].w) & MAT_FLAG_FOLIAGE) != 0u;
+        if (g == 0u || water_g || leaf_group) {
             // step over the whole empty group of 4x4x4 bricks
             steps += 1u;
             if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
@@ -346,7 +362,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
             }
             continue;
         }
-        if (entry != 0u && !water_b) {
+        if (entry != 0u && !water_b && !(near == INF && foliage_brick(entry))) {
             let base = bcell * 8;
             var c = clamp(cell_at(o + d * t, step) - base, vec3<i32>(0), vec3<i32>(7));
             var tc = t;
@@ -360,15 +376,34 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                     var hn = n;
                     var hit = true;
                     if (sways(m, near)) {
-                        // the cell's box moved by its sway: hit that instead
-                        let lo = vec3<f32>(base + c) + leaf_sway(base + c);
+                        // Bend exposed faces into the cell. Faces shared with
+                        // another solid stay joined, including across bricks.
+                        let cell = base + c;
+                        let sway = leaf_sway(cell);
+                        var lo = vec3<f32>(cell);
+                        var hi = lo + 1.0;
+                        for (var a = 0u; a < 3u; a++) {
+                            var side = vec3<i32>(0);
+                            side[a] = select(1, -1, sway[a] > 0.0);
+                            let local = c + side;
+                            var neighbour: u32;
+                            if (all(local >= vec3<i32>(0)) && all(local < vec3<i32>(8))) {
+                                neighbour = cell_mat(entry, local);
+                            } else {
+                                neighbour = mat_at(cell + side, dims, ibase);
+                            }
+                            if (!blocks_ray(neighbour)) {
+                                lo[a] += max(sway[a], 0.0);
+                                hi[a] += min(sway[a], 0.0);
+                            }
+                        }
                         let ta = (lo - o) * inv;
-                        let tb = (lo + vec3<f32>(1.0) - o) * inv;
-                        let tn = min(ta, tb);
-                        let tf = max(ta, tb);
+                        let tb = (hi - o) * inv;
+                        let tn = select(min(ta, tb), vec3<f32>(-INF), zero);
+                        let tf = select(max(ta, tb), vec3<f32>(INF), zero);
                         let te = max(max(tn.x, tn.y), tn.z);
                         let tx = min(min(tf.x, tf.y), tf.z);
-                        hit = te <= tx && tx > near;
+                        hit = te <= tx && tx > near && !any(zero & ((o < lo) | (o >= hi)));
                         if (hit) {
                             ht = max(te, near);
                             let ax = select(select(2, 1, tn.y == te), 0, tn.x == te);
@@ -417,7 +452,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
 }
 
 // A flat body (see flat_mat): one cell step at a time through its box.
-fn trace_flat(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, off: u32) -> Hit {
+fn trace_flat(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, off: u32, skip_foliage: bool) -> Hit {
     var h: Hit;
     h.hit = false;
     h.limit = false;
@@ -457,7 +492,7 @@ fn trace_flat(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, off: 
         steps += 1u;
         if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
         let m = flat_mat(c, dims, off);
-        if (blocks_ray(m)) {
+        if (blocks_ray(m) && (!skip_foliage || (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u)) {
             h.hit = true;
             h.cell = c;
             h.normal = normal;
@@ -935,27 +970,26 @@ fn brick_density(b: vec3<i32>) -> f32 {
 }
 
 // Pre-filtered surface for distant hits, where a voxel is smaller than a
-// pixel: the brick densities around `p` smoothed with a quadratic B-spline
-// (continuous gradient). xyz = outward normal (0 if undefined), w = density.
+// pixel: integrate brick occupancy over a two-brick box around the hit.
+// The gradient compares its opposite faces; a diagonal bank then keeps
+// its slope as the sample crosses individual terrace steps.
 fn smooth_surface(p: vec3<f32>) -> vec4<f32> {
-    let q = p / 8.0 - vec3<f32>(0.5);
-    let c = vec3<i32>(floor(q + vec3<f32>(0.5)));
-    let t = q - vec3<f32>(c);
-    var w = array<vec3<f32>, 3>(0.5 * (0.5 - t) * (0.5 - t), vec3<f32>(0.75) - t * t, 0.5 * (0.5 + t) * (0.5 + t));
-    var dw = array<vec3<f32>, 3>(t - vec3<f32>(0.5), -2.0 * t, vec3<f32>(0.5) + t);
+    let c = vec3<i32>(floor(p / 8.0));
+    let t = p / 8.0 - vec3<f32>(c) - 0.5;
+    var w = array<vec3<f32>, 3>(0.25 - 0.5 * t, vec3<f32>(0.5), 0.25 + 0.5 * t);
+    var dw = array<vec3<f32>, 3>(vec3<f32>(-0.5), vec3<f32>(0.0), vec3<f32>(0.5));
+    let wx = vec3<f32>(w[0].x, w[1].x, w[2].x);
+    let dx = vec3<f32>(dw[0].x, dw[1].x, dw[2].x);
     var g = vec3<f32>(0.0);
     var v = 0.0;
     for (var k = 0; k < 3; k++) {
         for (var j = 0; j < 3; j++) {
-            for (var i = 0; i < 3; i++) {
-                let d = brick_density(c + vec3<i32>(i - 1, j - 1, k - 1));
-                if (d == 0.0) { continue; }
-                let wx = w[i].x;
-                let wy = w[j].y;
-                let wz = w[k].z;
-                v += wx * wy * wz * d;
-                g += vec3<f32>(dw[i].x * wy * wz, wx * dw[j].y * wz, wx * wy * dw[k].z) * d;
-            }
+            let row = c + vec3<i32>(0, j - 1, k - 1);
+            let d = vec3<f32>(brick_density(row - vec3<i32>(1,0,0)), brick_density(row), brick_density(row + vec3<i32>(1,0,0)));
+            let sum = dot(d, wx);
+            let yz = w[j].y * w[k].z;
+            v += sum * yz;
+            g += vec3<f32>(dot(d, dx) * yz, sum * dw[j].y * w[k].z, sum * w[j].y * dw[k].z);
         }
     }
     let l = length(g);
@@ -1027,6 +1061,17 @@ fn face_ao(cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>, d: vec3<i32>, ib: u32) 
     let fu = clamp(dot(f, vec3<f32>(u)), 0.0, 1.0);
     let fv = clamp(dot(f, vec3<f32>(v)), 0.0, 1.0);
     let o = cell + n;
+    // When the whole stencil lies in an empty brick, all eight neighbours
+    // are known from one lookup. Flat body storage has no brick entries.
+    if ((ib & FLAT_BIT) == 0u) {
+        let local = o & vec3<i32>(7);
+        let span = u + v;
+        if (all(local >= span) && all(local + span < vec3<i32>(8))) {
+            let brick = vec3<i32>(floor(vec3<f32>(o) / 8.0));
+            let entry = brick_entry(brick, d, ib);
+            if (entry == 0u || entry == (UNIFORM_BIT | MAT_WATER)) { return 1.0; }
+        }
+    }
     let pu = solid_f(o + u, d, ib);
     let mu = solid_f(o - u, d, ib);
     let pv = solid_f(o + v, d, ib);
@@ -1082,11 +1127,15 @@ fn aabb_enter(o: vec3<f32>, inv: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32
 // hierarchy stored after the n body records (see `with_bvh`) without a stack:
 // into a box that starts before the best hit, past it otherwise.
 fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, any: bool) -> BodyHit {
+    return trace_body_materials(o, d, max_steps, t_max, any, false);
+}
+
+fn trace_body_materials(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, any: bool, skip_foliage: bool) -> BodyHit {
     var best: BodyHit;
     best.hit = false;
     best.h.t = t_max;
     let n = u32(P.misc.w);
-    if (n == 0u) { return best; }
+    if (!TRACE_BODIES || n == 0u) { return best; }
     let inv = 1.0 / select(d, vec3<f32>(1e-20), d == vec3<f32>(0.0));
     let count = 2u * n - 1u;
     var k = 0u;
@@ -1107,9 +1156,9 @@ fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, any: boo
         if (box_enter(lo, ld, vec3<f32>(select(b.dims.xyz * 8, b.dims.xyz, flat))) >= best.h.t) { continue; }
         var h: Hit;
         if (flat) {
-            h = trace_flat(lo, ld, max_steps, b.dims.xyz, ib & ~FLAT_BIT);
+            h = trace_flat(lo, ld, max_steps, b.dims.xyz, ib & ~FLAT_BIT, skip_foliage);
         } else {
-            h = trace_grid(lo, ld, max_steps, b.dims.xyz, ib, 0.0);
+            h = trace_grid(lo, ld, max_steps, b.dims.xyz, ib, select(0.0, INF, skip_foliage));
         }
         if (h.hit && h.t < best.h.t) {
             best.hit = true;
@@ -1121,6 +1170,113 @@ fn trace_bodies(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, any: boo
         }
     }
     return best;
+}
+
+// A vertical sky query never changes column. Skip empty or transmissive
+// groups and bricks by integer address instead of running a 3D DDA.
+fn sky_above(p: vec3<f32>, steps: u32) -> f32 {
+    let dims = P.grid_dims.xyz;
+    var c = vec3<i32>(floor(p));
+    c.y = max(c.y, 0);
+    if (all(c.xz >= vec2<i32>(0)) && all(c.xz < dims.xz * 8)) {
+        while (c.y < dims.y * 8) {
+            let b = c / 8;
+            let g = group_entry(b / 4, dims);
+            if (g == 0u || (g & UNIFORM_BIT) != 0u) {
+                if (g != 0u && blocks_ray(g & 0xFFFFu) && !foliage_brick(g)) { return 0.0; }
+                c.y = (c.y / 32 + 1) * 32;
+                continue;
+            }
+            let e = page_entry(g, b);
+            let end = (b.y + 1) * 8;
+            if (e != 0u && e != (UNIFORM_BIT | MAT_WATER) && !foliage_brick(e)) {
+                if ((e & UNIFORM_BIT) != 0u) { return 0.0; }
+                while (c.y < end) {
+                    let m = cell_mat(e, c & vec3<i32>(7));
+                    if (blocks_ray(m) && (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u) { return 0.0; }
+                    c.y++;
+                }
+            }
+            c.y = end;
+        }
+    }
+    return select(1.0, 0.0, trace_body_materials(p, vec3<f32>(0,1,0), steps, INF, true, true).hit);
+}
+
+// Under a roof, the probes also measure light entering from the sides.
+fn sky_access(p: vec3<f32>, steps: u32) -> f32 {
+    if (sky_above(p, steps) > 0.0) { return 1.0; }
+    var directions = array<vec3<f32>, 4>(
+        vec3<f32>(0.96, 0.28, 0), vec3<f32>(-0.96, 0.28, 0),
+        vec3<f32>(0, 0.28, 0.96), vec3<f32>(0, 0.28, -0.96));
+    var fill = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let d = directions[i];
+        // Diffuse daylight filters through leaves; the direct sun still
+        // casts their shadows. A solid roof above the foliage stops both.
+        let h = trace_grid(p, d, steps, P.grid_dims.xyz, 0u, INF);
+        if (!h.hit && !h.limit && !trace_body_materials(p, d, steps, INF, true, true).hit) {
+            fill += 0.2;
+        }
+    }
+    return fill;
+}
+
+@group(0) @binding(28) var<storage, read_write> sky_samples: array<vec2<f32>>;
+
+fn view_direction(px: vec2<u32>, offset: vec2<f32>) -> vec3<f32> {
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5) + offset) / vec2<f32>(P.resolution.xy) * 2.0 - vec2<f32>(1.0);
+    return normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * P.cam_pos.w * P.cam_fwd.w) - P.cam_up.xyz * (uv.y * P.cam_pos.w));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn sample_skylight(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let stride = u32(P.cam_right.w);
+    let dims = (P.resolution.xy + stride - 1u) / stride;
+    if (any(gid.xy >= dims)) { return; }
+    // A single probe supplies many pixels. Jittering its receiver would
+    // make their shared lighting flip at silhouettes even with a still eye.
+    let dir = view_direction(min(gid.xy * stride + stride / 2u, P.resolution.xy - 1u), vec2<f32>(0.0));
+    let o = P.cam_pos.xyz;
+    let steps = u32(P.grid_dims.w);
+    let h = trace_grid(o, dir, steps, P.grid_dims.xyz, 0u, 3.0 * f32(P.resolution.w));
+    var t = select(INF, h.t, h.hit);
+    var n = vec3<f32>(h.normal);
+    let bh = trace_bodies(o, dir, steps, t, false);
+    if (bh.hit) { t = bh.h.t; n = to_world_dir(bodies[bh.idx], vec3<f32>(bh.h.normal)); }
+    if (dir.y < 0.0 && h.water_t > 0.001 && h.water_t < t) { t = h.water_t; n = vec3<f32>(0, 1, 0); }
+    var fill = 1.0;
+    if (t < INF) { fill = sky_access(o + dir * t + n * 0.02, steps); }
+    sky_samples[gid.x + gid.y * dims.x] = vec2<f32>(t, fill);
+}
+
+// Interpolate sky visibility on the same surface. Across silhouettes, prefer
+// probes whose depth agrees with the pixel to avoid bleeding sky onto walls.
+fn surface_sky(px: vec2<u32>, t: f32, receiver: vec3<f32>) -> f32 {
+    let stride = u32(P.cam_right.w);
+    let dims = (P.resolution.xy + stride - 1u) / stride;
+    let pos = (vec2<f32>(px) + P.jitter.xy - vec2<f32>(f32(stride / 2u))) / f32(stride);
+    let base = vec2<i32>(floor(pos));
+    let frac = fract(pos);
+    var weight = 0.0;
+    var total = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let corner = vec2<u32>(i & 1u, i >> 1u);
+        let q = vec2<u32>(clamp(base + vec2<i32>(corner), vec2<i32>(0), vec2<i32>(dims) - 1));
+        let probe = sky_samples[q.x + q.y * dims.x];
+        let delta = abs(probe.x - t) / max(1.0, t * 0.02);
+        let blend = select(1.0 - frac, frac, corner != vec2<u32>(0));
+        let w = blend.x * blend.y / (1.0 + delta * delta);
+        total += w * probe.y;
+        weight += w;
+    }
+    // A narrow branch or wall can fall between all four probes. Check
+    // overhead cover at that receiver. Side lighting comes from nearby
+    // probes only, so a silhouette never borrows it from a distant wall.
+    let coarse = total / max(weight, 1e-12);
+    if (weight >= 0.10) { return coarse; }
+    let local = sky_above(receiver, u32(P.grid_dims.w));
+    return mix(local, coarse, smoothstep(0.015, 0.10, weight));
 }
 
 // Whether a cell belongs to the highlighted object.
@@ -1141,10 +1297,8 @@ fn heat(x: f32) -> vec3<f32> {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = P.resolution.xy;
     if (gid.x >= res.x || gid.y >= res.y) { return; }
-    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5) + P.jitter.xy) / vec2<f32>(res) * 2.0 - vec2<f32>(1.0);
     let tanf = P.cam_pos.w;
-    let aspect = P.cam_fwd.w;
-    let dir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * tanf * aspect) - P.cam_up.xyz * (uv.y * tanf));
+    let dir = view_direction(gid.xy, P.jitter.xy);
     let o = P.cam_pos.xyz;
     let max_steps = u32(P.grid_dims.w);
     let dm = f32(max(P.resolution.w, 1u)); // cells per 10 cm
@@ -1198,6 +1352,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var col = vec3<f32>(0.0);
+    var sky_amount = 1.0;
+    var ground_visibility = -1.0;
     var scene_t = select(INF, h.t, h.hit);
     if (h.water_t > 1e-3 && dir.y < 0.0 && h.water_t < scene_t) { scene_t = h.water_t; }
     if (mode == 1) {
@@ -1221,7 +1377,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // a swaying leaf is shaded where its cell is (only its outline moves)
         var hp = o + dir * h.t;
         if (!on_body && sways(h.mat, 1.0)) {
-            hp = clamp(hp - leaf_sway(h.cell), vec3<f32>(h.cell), vec3<f32>(h.cell + vec3<i32>(1)));
+            let cell = vec3<f32>(h.cell);
+            hp = clamp(hp, cell, cell + 1.0);
+            hp = select(hp, cell + max(n, vec3<f32>(0)), n != vec3<f32>(0));
             hp_frame = hp;
         }
         if (mode == 2) {
@@ -1260,31 +1418,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     far = footprint > 1.0;
                 }
             }
-            // lighting terms of the hit face; pre-filtered, the average over
-            // the terrace a smooth surface is made of: per unit of surface it
-            // has |ns.i| of area facing axis i, seen in proportion to its
-            // facing the eye
-            var ndl = max(dot(n, sun), 0.0);
-            var up = n.y * 0.5 + 0.5;
-            var down = max(-n.y, 0.0);
-            if (light_lod > 0.0) {
-                var wsum = 1e-4;
-                var f_ndl = 0.0;
-                var f_up = 0.0;
-                var f_down = 0.0;
-                for (var i = 0; i < 3; i++) {
-                    var e = vec3<f32>(0.0);
-                    e[i] = select(-1.0, 1.0, ns[i] >= 0.0);
-                    let wi = abs(ns[i]) * max(dot(e, -dir), 0.0);
-                    wsum += wi;
-                    f_ndl += wi * max(dot(e, sun), 0.0);
-                    f_up += wi * (e.y * 0.5 + 0.5);
-                    f_down += wi * max(-e.y, 0.0);
-                }
-                ndl = mix(ndl, f_ndl / wsum, light_lod);
-                up = mix(up, f_up / wsum, light_lod);
-                down = mix(down, f_down / wsum, light_lod);
-            }
+            // An unresolved terrace receives sunlight in proportion to its
+            // projected area towards the sun. Averaging only the faces seen
+            // by the camera lights back-facing slopes and stretches the
+            // contrast of tree shadows across a whole hillside.
+            let ndl = mix(max(dot(n, sun), 0.0), max(dot(ns, sun), 0.0), light_lod);
+            let up = mix(n.y, ns.y, light_lod) * 0.5 + 0.5;
+            let down = mix(max(-n.y, 0.0), max(-ns.y, 0.0), light_lod);
             // under water: the hit lies past the view ray's water entry and
             // before its exit (the exit is the hit itself on the bottom)
             let submerged = h.water_t >= 0.0 && h.water_t < h.t && (h.water_x < 0.0 || h.water_x >= h.t - 0.01);
@@ -1293,17 +1433,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (P.misc.y != 0 && ndl > 0.0) {
                 // pre-filtered: start clear of the terrace steps, which would
                 // shade each other's risers
-                let sp = hp + vec3<f32>(h.normal) * 0.002 + ns * (light_lod * min(1.5 * footprint + 1.0, 8.0));
-                if (far && footprint > 8.0 && !submerged) {
+                let sp = hp + n * 0.002 + ns * (light_lod * min(1.5 * footprint + 1.0, 8.0));
+                var cached = -1.0;
+                if (!on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
+                    cached = ground_sun(hp);
+                }
+                if (cached >= 0.0) {
+                    shadow = cached;
+                } else if (far && footprint > 8.0 && !submerged) {
                     // A brick spans eight cells. Preserve the shadows of thin
                     // branches until a whole brick fits inside a traced pixel.
                     let cp = hp + ns * 12.0 + sun * 4.0;
-                    if (occluded_coarse(cp, sun, max_steps) || trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
+                    if (occluded_coarse(cp, sun, max_steps)) { shadow = 0.0; }
                 } else {
                     let sh = trace(sp, sun, max_steps);
-                    if (sh.hit || trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
+                    if (sh.hit) {
+                        shadow = 0.0;
+                        // A distant crown represents many leaves and gaps.
+                        // Let a portion of the sunlight through when the rest
+                        // of the path to the sun is clear of wood and terrain.
+                        if (far && !submerged && (u32(palette[sh.mat].w) & MAT_FLAG_FOLIAGE) != 0u) {
+                            let transmission = 0.5 * smoothstep(0.5, 3.0, sh.t * 0.1 / dm) * smoothstep(1.0, 2.0, footprint);
+                            if (transmission > 0.0) {
+                                let solid = trace_grid(sp, sun, max_steps, P.grid_dims.xyz, 0u, INF);
+                                if (!solid.hit && !solid.limit) { shadow = transmission; }
+                            }
+                        }
+                    }
                     if (submerged && sh.water_t >= 0.0 && sh.water_x >= 0.0) { sun_path = sh.water_x - sh.water_t; }
                 }
+                if (shadow > 0.0 && trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
+                if (cached >= 0.0) { ground_visibility = shadow; }
             }
             var sun_tint = vec3<f32>(1.0);
             if (submerged) {
@@ -1327,9 +1487,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             // pre-filtered AO: more solid around the hit than a flat surface has = a crease
             ao = mix(ao, clamp(1.0 - (smooth_v - 0.45) * 1.5, 0.4, 1.0), light_lod);
+            if (mode == 0 && P.misc.y != 0 && (ndl <= 0.0 || shadow < 1.0)) {
+                sky_amount = surface_sky(gid.xy, h.t, hp + n * 0.02);
+            }
             if (shadow > 0.0) { shadow *= cloud_shadow(hp); }
             let bounce = vec3<f32>(0.16, 0.13, 0.08) * down * day_amount();
-            var light = sun_light(sun) * sun_tint * ndl * shadow + (sky_fill(up) + bounce) * ao * 1.1;
+            // A low neutral floor keeps silhouettes readable in sealed rooms.
+            let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
+            let diffuse_up = select(up, mix(up, 0.65, 0.5), foliage);
+            let ambient = (sky_fill(diffuse_up) + bounce) * sky_amount + vec3<f32>(0.10) * (1.0 - sky_amount);
+            var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * 1.1;
             // light from glowing cells nearby (not on the glowing cells themselves)
             let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
             if (!emits && P.lights.w > 0) {
@@ -1437,6 +1604,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // submerged segment), a rippled surface with fresnel sky reflection
     // and sun glints, and a foam line where the water is very shallow
     if (h.water_t >= 0.0 && mode == 0 && (!h.hit || h.water_t < h.t)) {
+        if (P.misc.y != 0 && scene_t < INF) {
+            sky_amount = surface_sky(gid.xy, scene_t, o + dir * (scene_t - 0.02));
+        }
         var t_end = select(h.water_t + 400.0 * dm, h.t, h.hit);
         if (h.water_x >= 0.0) { t_end = min(t_end, h.water_x); } // camera under water: up to the exit surface
         let depth = max(t_end - h.water_t, 0.0) / dm;
@@ -1445,7 +1615,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let deep = vec3<f32>(0.010, 0.075, 0.115);
         let shallow = vec3<f32>(0.020, 0.230, 0.210);
         let scatter = mix(shallow, deep, clamp(depth / 40.0, 0.0, 1.0));
-        col = col * absorb * (1.0 - ext * 0.6) + scatter * ext * 1.3;
+        col = col * absorb * (1.0 - ext * 0.6) + scatter * ext * 1.3 * sky_amount;
         let from_above = h.water_t > 1e-3 && dir.y < 0.0;
         if (from_above) {
             let sp = o + dir * h.water_t;
@@ -1481,11 +1651,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // the voxel world in the reflection, where it is strong enough to see
             // where the reflection is strong enough to see, the reflection
             // pass (reflect_ssr) finds what it shows on screen
-            var refl = sky_base(rd);
+            var refl = sky_base(rd) * sky_amount;
             if (fres > 0.05) {
                 refl = vec3<f32>(0.0);
                 defer_rd = rd;
-                defer_w = fres;
+                defer_w = fres * sky_amount;
             }
             // sun glint: whole cells flash
             let hv = normalize(sun - dir);
@@ -1493,12 +1663,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // a faint sheen of the sky on every cell, so the surface reads
             // as voxels even straight from above
             let sheen = (0.07 + 0.07 * r) * (1.0 - wlod);
-            col = mix(col, refl, max(fres, sheen)) + vec3<f32>(1.0, 0.9, 0.7) * spec;
+            col = mix(col, refl, max(fres, sheen)) + vec3<f32>(1.0, 0.9, 0.7) * spec * sky_amount;
             defer_w *= max(fres, sheen) / fres;
             // the faces of a step: water body seen side-on, a little lighter
             if (side) {
                 // the face of a step: the water body seen side-on, lit by the sun
-                let ls = 0.55 + 0.45 * max(dot(wn, sun), 0.0);
+                let ls = (0.55 + 0.45 * max(dot(wn, sun), 0.0)) * sky_amount;
                 col = mix(col, vec3<f32>(0.10, 0.48, 0.44) * ls * (0.6 + 0.8 * max(sun.y, 0.0)), 0.7);
                 defer_w *= 0.3;
             } else if (dropped) {
@@ -1518,7 +1688,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let vdepth = (t_end - h.water_t) * -dir.y / dm; // 10 cm units
                 let foam_n = caustic_layer(mix(cc, sp.xz, wlod) / dm * 1.7, time * 0.6);
                 let f = (1.0 - smoothstep(0.03, 0.3, vdepth)) * (0.2 + 0.8 * foam_n);
-                let lit = vec3<f32>(0.95, 0.97, 1.0) * (0.55 + 0.6 * max(sun.y, 0.0));
+                let lit = vec3<f32>(0.95, 0.97, 1.0) * (0.55 + 0.6 * max(sun.y, 0.0)) * sky_amount;
                 col = mix(col, lit, clamp(f, 0.0, 0.85));
                 defer_w *= 1.0 - clamp(f, 0.0, 0.85);
             }
@@ -1528,7 +1698,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // aerial perspective
     // (clear for the first 40 m)
     let dist = select(2000.0, h.t / dm, h.hit);
-    let fog = 1.0 - exp(-max(dist - 400.0, 0.0) * 0.0004);
+    let fog = sky_amount * (1.0 - exp(-max(dist - 400.0, 0.0) * 0.0004));
     col = mix(col, sky_base(dir) * 0.9, clamp(fog, 0.0, 1.0));
     defer_w *= 1.0 - clamp(fog, 0.0, 1.0);
 
@@ -1576,7 +1746,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var rz = 0.0;
     let q = round(clamp(defer_w, 0.0, 1.0) * 255.0);
     if (q > 0.0 && scene_t > 0.0) { rz = q * 4.0 + clamp(defer_rd.x, -1.0, 1.0) + 1.0; }
-    textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(scene_t, solid_t, rz, defer_rd.z));
+    if (ground_visibility >= 0.0 && scene_t == solid_t && scene_t > 0.0) { rz = -1.0 - ground_visibility; }
+    // Pixels without deferred reflections share their sky fill with surface effects.
+    textureStore(depth_out, vec2<i32>(gid.xy), vec4<f32>(scene_t, solid_t, rz, select(sky_amount, defer_rd.z, rz > 0.0)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1604,7 +1776,7 @@ fn ssr_pixel(q: vec3<f32>) -> vec3<f32> {
 // square around the camera and keeps how far each got: a sun-space depth map.
 // The map is anchored to the world and wraps around (texel k is stored at
 // k mod N), so as the camera moves only the strips that come into view are
-// traced, plus one band of rows a frame to pick up edits. The composite pass
+// traced, plus a band per frame after edits or small sun changes. The composite pass
 // then walks every view ray through the air in a few jittered steps and asks
 // the map whether each point sees the sun: the lit stretches scatter warm
 // light towards the eye, the shadowed ones (under trunks and leaves) do not.
@@ -1614,6 +1786,7 @@ fn ssr_pixel(q: vec3<f32>) -> vec3<f32> {
 struct SunJobs {
     window: vec4<i32>,          // xy = the map's low corner (texels), z = rects, w = texels in them
     rects: array<vec4<i32>, 4>, // texels to trace: x0, y0, width, height
+    direction: vec4<f32>,      // basis shared by all resident texels
 };
 @group(0) @binding(24) var<uniform> SJ: SunJobs;
 
@@ -1621,7 +1794,7 @@ const SUN_MAP_N: i32 = 1024;      // voxel_render::SUN_MAP_N
 const SUN_MAP_M: f32 = 72.0;      // metres across (7 cm a texel), voxel_render::SUN_MAP_M
 const SHAFT_STEPS: i32 = 12;
 const SHAFT_RANGE_M: f32 = 56.0;  // shafts end here; the aerial fog takes over
-const HAZE_PER_M: f32 = 0.018;    // sunlit haze: scattering and extinction along a shaft, 1/m
+const HAZE_PER_M: f32 = 0.006;    // sunlit haze: scattering and extinction along a shaft, 1/m
 
 struct SunFrame {
     u: vec3<f32>,
@@ -1633,7 +1806,7 @@ struct SunFrame {
 
 fn sun_frame() -> SunFrame {
     var f: SunFrame;
-    let s = normalize(P.sun_dir.xyz);
+    let s = SJ.direction.xyz;
     let helper = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(s.z) > 0.9);
     f.u = normalize(cross(s, helper));
     f.v = cross(s, f.u);
@@ -1649,6 +1822,34 @@ fn wrap_texel(k: vec2<i32>) -> vec2<i32> {
     return ((k % SUN_MAP_N) + vec2<i32>(SUN_MAP_N)) % SUN_MAP_N;
 }
 
+// Bilinear percentage-closer filtering on a horizontal voxel face. Compare
+// each sample with the receiver plane at that texel's centre. This keeps
+// slanting sun rays from casting the ground's own shadow back onto it.
+fn ground_sun(p: vec3<f32>) -> f32 {
+    if (SJ.direction.w == 0.0) { return -1.0; }
+    let f = sun_frame();
+    let uv = vec2<f32>(dot(p, f.u), dot(p, f.v)) / f.texel - 0.5;
+    let base = vec2<i32>(floor(uv));
+    let local = base - SJ.window.xy;
+    if (any(local < vec2<i32>(0)) || any(local >= vec2<i32>(SUN_MAP_N - 1))) { return -1.0; }
+    let frac = fract(uv);
+    let receiver = f.top - dot(p, f.s);
+    var lit: array<f32, 4>;
+    for (var i = 0u; i < 4u; i++) {
+        let k = vec2<i32>(i32(i & 1u), i32(i >> 1u));
+        let delta = (vec2<f32>(k) - frac) * f.texel;
+        let depth = receiver + dot(delta, vec2<f32>(f.u.y, f.v.y)) / max(f.s.y, 0.1);
+        let blocker = textureLoad(sun_map, wrap_texel(base + k), 0).x;
+        if (blocker < 0.0) { return -1.0; }
+        lit[i] = select(0.0, 1.0, depth <= blocker + 0.035);
+    }
+    // Interpolating differences preserves exactly 1 on uniformly lit ground.
+    // That also skips the sky-visibility lookup for an unshadowed receiver.
+    let lower = lit[0] + frac.x * (lit[1] - lit[0]);
+    let upper = lit[2] + frac.x * (lit[3] - lit[2]);
+    return lower + frac.y * (upper - lower);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn sun_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     var i = i32(gid.x);
@@ -1660,6 +1861,13 @@ fn sun_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
         let n = r.z * r.w;
         if (i < n) {
             k = r.xy + vec2<i32>(i % r.z, i / r.z);
+            // Scroll strips, edits and refresh bands can overlap. Only
+            // the first rectangle writes each physical texel.
+            for (var prior = 0; prior < j; prior++) {
+                let earlier = SJ.rects[prior];
+                let q = k - earlier.xy;
+                if (all(q >= vec2<i32>(0)) && all(q < earlier.zw)) { return; }
+            }
             found = true;
             break;
         }
@@ -1670,7 +1878,7 @@ fn sun_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q = (vec2<f32>(k) + vec2<f32>(0.5)) * f.texel;
     let o = f.u * q.x + f.v * q.y + f.s * f.top;
     let h = trace_grid(o, -f.s, u32(P.grid_dims.w), P.grid_dims.xyz, 0u, 0.0);
-    textureStore(sun_map_out, wrap_texel(k), vec4<f32>(select(INF, h.t, h.hit), 0.0, 0.0, 0.0));
+    textureStore(sun_map_out, wrap_texel(k), vec4<f32>(select(select(INF, h.t, h.hit), -1.0, h.limit), 0.0, 0.0, 0.0));
 }
 
 // 1 where grid-local point `p` sees the sun, 0 in shadow; outside the map lit.
@@ -1679,7 +1887,7 @@ fn sun_lit(f: SunFrame, p: vec3<f32>) -> f32 {
     let d = k - SJ.window.xy;
     if (any(d < vec2<i32>(0)) || any(d >= vec2<i32>(SUN_MAP_N))) { return 1.0; }
     let t = textureLoad(sun_map, wrap_texel(k), 0).x;
-    return select(0.0, 1.0, f.top - dot(p, f.s) < t + f.texel);
+    return select(0.0, 1.0, t < 0.0 || f.top - dot(p, f.s) < t + f.texel);
 }
 
 // Henyey-Greenstein phase function.
@@ -1697,7 +1905,7 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
     let t_end = min(scene_t, SHAFT_RANGE_M / cell_m);
     let d_m = t_end * cell_m;
     let f = sun_frame();
-    let sun = f.s;
+    let sun = P.sun_dir.xyz;
     let cs = dot(dir, sun);
     // a sharp glow round the sun on a narrower forward lobe
     let phase = 0.03 * 0.0795775 + 0.8 * phase_hg(cs, 0.85) + 0.17 * phase_hg(cs, 0.4);
@@ -1791,17 +1999,21 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     // a ray that leaves the screen through the sides or the bottom most
     // likely meets the bank there: take the colour at the border; through
     // the top it sees what is above the horizon (the sky)
-    var refl = sky(P.cam_pos.xyz, rd);
-    var fall = refl;
-    if (last.x >= 0.0) {
-        let lp = vec2<i32>(last + vec2<f32>(0.5));
-        let ld = textureLoad(depth_in, lp, 0).x;
-        if (ld > 0.0 && ld < 1e29) {
-            let side = 1.0 - smoothstep(rf.y * 0.05, rf.y * 0.2, last.y);
-            fall = mix(textureLoad(scene_in, lp, 0).rgb, refl, side);
+    var refl = vec3<f32>(0.0);
+    if (!found || edge < 1.0) {
+        var sky_weight = 1.0;
+        if (last.x >= 0.0) {
+            let lp = vec2<i32>(last + vec2<f32>(0.5));
+            let ld = textureLoad(depth_in, lp, 0).x;
+            if (ld > 0.0 && ld < 1e29) {
+                sky_weight = 1.0 - smoothstep(rf.y * 0.05, rf.y * 0.2, last.y);
+                refl = textureLoad(scene_in, lp, 0).rgb;
+            }
+        }
+        if (sky_weight > 0.0) {
+            refl = mix(refl, sky(P.cam_pos.xyz, rd), sky_weight);
         }
     }
-    refl = fall;
     if (found) {
         let c = textureLoad(scene_in, vec2<i32>(hit_px + vec2<f32>(0.5)), 0).rgb;
         refl = mix(refl, c, edge);

@@ -40,6 +40,8 @@ pub enum Kind {
     /// A raindrop: falls straight, drawn as a streak; gone on the ground or
     /// in the water.
     Rain = 5,
+    /// A leaf from a nearby canopy, drifting down until it fades away.
+    Leaf = 6,
 }
 
 /// A burst of `count` new particles. Each starts at a random point of the
@@ -202,6 +204,33 @@ impl Effects {
             let a = self.rng.f32() * std::f32::consts::TAU;
             let d = self.rng.f32().sqrt() * 12.0 * m;
             self.ripple(eye.x + a.cos() * d, eye.z + a.sin() * d, 0.6 * dm(), 0.006);
+        }
+    }
+
+    /// Shed a few leaves from the exposed underside of nearby foliage.
+    /// Sampling upward from eye level keeps the work independent of tree size.
+    pub fn falling_leaves(&mut self, grid: &crate::raycast::GpuGrid, eye: Vec3, wind: Vec2, sway: f32, dt: f32) {
+        if dt <= 0.0 || sway <= 0.0 || wind.length_squared() < 0.01 {
+            return;
+        }
+        let m = 1.0 / cell_m();
+        let attempts = self.count(12.0 * sway.min(1.0) * dt.min(0.1));
+        let drift = wind.clamp_length_max(8.0) * 0.12;
+        for _ in 0..attempts {
+            let offset = Vec3::new(self.rng.f32() - 0.5, 0.0, self.rng.f32() - 0.5) * (14.0 * m);
+            let from = eye + offset;
+            let Some(hit) = grid.raycast(from, Vec3::Y, 512).hit() else { continue };
+            if hit.normal != IVec3::NEG_Y || hit.t > 12.0 * m || !crate::material::is_foliage(hit.material) {
+                continue;
+            }
+            let pos = from + Vec3::Y * (hit.t - 0.6);
+            self.emit(Emitter {
+                material: hit.material,
+                vel: Vec3::new(drift.x, -0.45, drift.y) * m,
+                size: big_size(),
+                life: (1.2, 2.8),
+                ..Emitter::new(Kind::Leaf, pos, 1)
+            });
         }
     }
 
@@ -416,8 +445,10 @@ impl Effects {
                 life: (2.0, 2.5),
                 ..Emitter::new(Kind::Spray, f.from, n)
             });
-            let at = f.from + f.vel * ((f.land - f.launch) as f32 * crate::sim::DT as f32);
-            self.landing.push((f.land, at.x, at.z, f.units));
+            if f.to != crate::water::Flight::OUTFLOW {
+                let at = f.from + f.vel * ((f.land - f.launch) as f32 * crate::sim::DT as f32);
+                self.landing.push((f.land, at.x, at.z, f.units));
+            }
         }
         self.seen_tick = sim.tick;
         let now = sim.tick;

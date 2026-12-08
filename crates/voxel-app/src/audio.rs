@@ -39,6 +39,9 @@ pub enum Sound {
     Throw,
     /// A piece picked up or put down.
     Pick,
+    /// A blast; `strength` 0..1: a crack, a deep boom and a rumble that
+    /// rolls on for up to a second.
+    Blast { strength: f32 },
     /// A sine tone for user interfaces, with a soft start and end.
     Tone { hz: f32, seconds: f32 },
 }
@@ -123,6 +126,7 @@ impl Voice {
             Sound::Swim => 0.45,
             Sound::Throw => 0.28,
             Sound::Pick => 0.08,
+            Sound::Blast { strength } => 0.5 + 0.45 * strength.clamp(0.0, 1.0),
             Sound::Tone { seconds, .. } => seconds.max(0.01),
         };
         Self { sound, n: 0, len: (seconds * rate) as u32, gain, pitch, rng, lp: 0.0, lp2: 0.0, phase: 0.0, bubbles: Bubbles::default(), drop: 0.0 }
@@ -181,6 +185,20 @@ impl Voice {
                 let body = self.phase.sin() * (-t / (0.35 * len_s)).exp();
                 let crack = self.lp * (-t / 0.015).exp() * 1.4;
                 (body + crack) * (0.4 + 0.6 * strength.clamp(0.0, 1.0))
+            }
+            Sound::Blast { strength } => {
+                let s = strength.clamp(0.0, 1.0);
+                // a falling low thump under low-passed noise: the crack
+                // dies in tens of ms, the rumble rolls on
+                let hz = (70.0 - 25.0 * s) * p * (1.0 - 0.5 * u);
+                self.phase += tau * hz / rate;
+                self.lp += lp(2600.0 * p) * (noise - self.lp);
+                self.lp2 += lp(220.0) * (noise - self.lp2);
+                let len_s = self.len as f32 / rate;
+                let boom = self.phase.sin() * (-t / (0.12 + 0.1 * s)).exp() * 1.1;
+                let crack = self.lp * (-t / 0.02).exp() * 1.3;
+                let rumble = self.lp2 * 3.0 * (-t / (0.3 * len_s)).exp() * (1.0 - u);
+                ((boom + crack + rumble) * (0.5 + 0.5 * s) * (t / 0.001).min(1.0)).clamp(-1.0, 1.0)
             }
             Sound::Jump => {
                 self.lp += lp(900.0 * p) * (noise - self.lp);
@@ -572,6 +590,8 @@ mod tests {
             Sound::Swim,
             Sound::Throw,
             Sound::Pick,
+            Sound::Blast { strength: 1.0 },
+            Sound::Blast { strength: 0.0 },
             Sound::Tone { hz: 440.0, seconds: 0.2 },
         ];
         for s in all {

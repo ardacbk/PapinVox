@@ -165,6 +165,13 @@ pub struct Flight {
     pub to: IVec3,
 }
 
+impl Flight {
+    // A water coordinate is a solid cell divided by at least two, so this
+    // destination is outside its range. Outgoing jets keep the same flight
+    // layout in checkpoints as splashes with an in-world destination.
+    pub(crate) const OUTFLOW: IVec3 = IVec3::MIN;
+}
+
 /// Water units per cubic metre (a full 20 cm cell holds 0.008 m³).
 pub const UNITS_PER_M3: f32 = FULL as f32 / 0.008;
 /// Directions one splash tick throws water in.
@@ -353,9 +360,12 @@ impl Water {
         coords.sort_by_key(|c| (c.x, c.y, c.z));
         for c in coords {
             let ch = world.chunk(c).unwrap();
+            if ch.is_collapsed() && !matches!(ch.brick(0), Brick::Uniform(WATER)) {
+                continue;
+            }
             for (bi, b) in ch.bricks().enumerate() {
                 if r > 1 {
-                    wt.take_brick_fine(world, c, bi as i32, b, r);
+                    wt.take_brick_fine(c, bi as i32, b, r);
                     continue;
                 }
                 // a brick covers 4×4×4 water cells; accumulate locally, write once
@@ -389,7 +399,7 @@ impl Water {
 
     /// `from_world` at res > 1: a sub-cell holds UNIT if it is open and most of
     /// its open cells are WATER.
-    fn take_brick_fine(&mut self, world: &World, c: IVec3, bi: i32, b: &Brick, r: i32) {
+    fn take_brick_fine(&mut self, c: IVec3, bi: i32, b: &Brick, r: i32) {
         match b {
             Brick::Empty => return,
             Brick::Uniform(m) if *m != WATER => return,
@@ -399,22 +409,28 @@ impl Water {
         let o = c * CHUNK + IVec3::new(bi % 4, (bi / 4) % 4, bi / 16) * BRICK;
         let n = BRICK / r; // sub-cells per brick axis
         for k in 0..n * n * n {
-            let s = o / r + IVec3::new(k % n, (k / n) % n, k / (n * n));
-            let (mut open_n, mut water_n) = (0, 0);
-            for p in sub_cells(s, r) {
-                let l = p - o;
-                let m = b.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize);
-                open_n += !blocks_ray(m) as i32;
-                water_n += (m == WATER) as i32;
+            let local = IVec3::new(k % n, (k / n) % n, k / (n * n));
+            if !matches!(b, Brick::Uniform(WATER)) {
+                let base = r * (local.x + BRICK * (local.y + BRICK * local.z));
+                let (mut open_n, mut water_n) = (0, 0);
+                for z in 0..r {
+                    for y in 0..r {
+                        let row = base + BRICK * (y + BRICK * z);
+                        for x in 0..r {
+                            let m = b.get((row + x) as usize);
+                            open_n += !blocks_ray(m) as i32;
+                            water_n += (m == WATER) as i32;
+                        }
+                    }
+                }
+                if water_n == 0 || 2 * open_n < r * r * r || 2 * water_n < open_n {
+                    continue;
+                }
             }
-            if water_n > 0 && 2 * open_n >= r * r * r && 2 * water_n >= open_n {
-                let w = s.div_euclid(IVec3::splat(2));
-                let v = self.vol(w);
-                self.set_vol(w, v + UNIT);
-                self.total += UNIT as i64;
-            }
+            let w = (o / r + local).div_euclid(IVec3::splat(2));
+            self.set_vol(w, self.vol(w) + UNIT);
+            self.total += UNIT as i64;
         }
-        let _ = world;
     }
 
     fn chunk_of(w: IVec3) -> (IVec3, usize) {
@@ -769,6 +785,9 @@ impl Water {
         let mut placed_cells: BTreeMap<(i32, i32, i32), u32> = BTreeMap::new();
         for run in &cs.runs {
             let wet = run.old == WATER || run.new == WATER;
+            if !wet && blocks_ray(run.old) == blocks_ray(run.new) {
+                continue;
+            }
             let (a, b) = (wcell(run.start), wcell(run.end() - IVec3::X));
             ranges.push((a.y, a.z, a.x, b.x, wet));
             if run.new == WATER && run.old != WATER {
@@ -1128,6 +1147,44 @@ impl Water {
         }
     }
 
+    /// Launch water from a tool. Sweep each tick of the ballistic arc across
+    /// voxel faces so thin walls intercept the jet at every resolution.
+    pub fn spray(&mut self, world: &World, tick: u64, from: Vec3, direction: Vec3) -> bool {
+        let Some(dir) = direction.try_normalize() else { return false };
+        if !from.is_finite() || !dir.is_finite() || !open_cell(world, from.floor().as_ivec3()) {
+            return false;
+        }
+        let vel = dir * (8.0 / crate::voxel_size_m());
+        let gravity = Vec3::NEG_Y * (crate::physics::GRAVITY_MS2 / crate::voxel_size_m());
+        let mut prev = from;
+        let max_ticks = 3 * u64::from(crate::sim::TICK_HZ);
+        let mut destination = Flight::OUTFLOW;
+        let mut travel = max_ticks;
+        for step in 1..=max_ticks {
+            let t = step as f32 * crate::sim::DT as f32;
+            let next = from + vel * t + gravity * (0.5 * t * t);
+            let delta = next - prev;
+            let lo = prev.min(next).floor().as_ivec3();
+            let hi = prev.max(next).floor().as_ivec3() + IVec3::ONE;
+            let max_steps = (hi - lo).element_sum() as u32 + 1;
+            let hit = crate::raycast::raycast_cells(world, lo, hi, prev, delta, max_steps, |m| m != crate::world::AIR).hit();
+            if let Some(h) = hit.filter(|h| h.t <= 1.0) {
+                destination = wcell(if h.material == WATER { h.cell } else { h.cell + h.normal });
+                travel = step;
+                break;
+            }
+            if delta.y < 0.0 && !world.is_loaded(next.floor().as_ivec3()) && next.y < from.y {
+                travel = step;
+                break;
+            }
+            prev = next;
+        }
+        let units = FULL / 2;
+        self.sources += i64::from(units);
+        self.flights.push(Flight { units, from, vel, launch: tick, land: tick + travel, src: wcell(from.floor().as_ivec3()), to: destination });
+        true
+    }
+
     /// Put the splashed water that lands at `tick` back into the water:
     /// into the landing column, above a full or solid cell and on top of
     /// whatever is under it. What finds no room lands one tick later (back
@@ -1140,6 +1197,10 @@ impl Water {
         for mut f in std::mem::take(&mut self.flights) {
             if f.land > tick {
                 keep.push(f);
+                continue;
+            }
+            if f.to == Flight::OUTFLOW {
+                self.sinks += i64::from(f.units);
                 continue;
             }
             let mut w = f.to;
@@ -1246,6 +1307,48 @@ mod tests {
     use crate::material::ids::STONE;
     use crate::sim::{parse_replay, run_headless, write_replay, Command, Sim};
     use crate::world::EditShape;
+
+    #[test]
+    fn fine_water_import_matches_cell_counts_across_resolutions() {
+        let mut mixed = Brick::Mixed(Box::new(std::array::from_fn(|i| match (i + i / 8 + i / 64) % 7 {
+            0 | 1 => AIR,
+            2 => STONE,
+            _ => WATER,
+        })));
+        mixed.compact();
+        let chunk = IVec3::new(-1, 2, -3);
+        let corner = chunk * CHUNK + IVec3::new(1, 2, 3) * BRICK;
+        for r in [2, 4, 8] {
+            for b in [&mixed, &Brick::Uniform(WATER)] {
+                let mut water = Water::new();
+                water.take_brick_fine(chunk, 1 + 2 * 4 + 3 * 16, b, r);
+                let n = BRICK / r;
+                let mut expected = std::collections::HashMap::<IVec3, u16>::new();
+                for z in 0..n {
+                    for y in 0..n {
+                        for x in 0..n {
+                            let s = corner / r + IVec3::new(x, y, z);
+                            let mut open = 0;
+                            let mut wet = 0;
+                            for cell in sub_cells(s, r) {
+                                let p = cell - corner;
+                                let mat = b.get((p.x + BRICK * (p.y + BRICK * p.z)) as usize);
+                                open += i32::from(!blocks_ray(mat));
+                                wet += i32::from(mat == WATER);
+                            }
+                            if wet > 0 && 2 * open >= r * r * r && 2 * wet >= open {
+                                *expected.entry(s.div_euclid(IVec3::splat(2))).or_default() += UNIT;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(water.total, expected.values().copied().map(i64::from).sum::<i64>());
+                for (cell, vol) in expected {
+                    assert_eq!(water.vol(cell), vol);
+                }
+            }
+        }
+    }
 
     /// `n` chunks of solid stone with the given air rooms carved out.
     fn rock(n: IVec3, rooms: &[(IVec3, IVec3)]) -> World {

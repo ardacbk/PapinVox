@@ -29,15 +29,14 @@ pub(crate) fn taa_jitter(frame: u32, cycle: u32) -> (f32, f32) {
 }
 
 /// Temporal anti-aliasing state: the resolved frame, last frame's result and
-/// last frame's camera (see taa.wgsl). Rebuilt on resize (history dropped).
+/// last frame's camera (see taa.wgsl). History is always at output resolution.
 pub(crate) struct Taa {
     pub(crate) pipeline: wgpu::ComputePipeline,
-    pub(crate) bg: wgpu::BindGroup,
-    pub(crate) blit_bg: wgpu::BindGroup,
+    pub(crate) bg: [wgpu::BindGroup; 2],
+    pub(crate) blit_bg: [wgpu::BindGroup; 2],
     pub(crate) params: wgpu::Buffer,
-    pub(crate) resolved: wgpu::Texture,
-    pub(crate) resolved_view: wgpu::TextureView,
-    pub(crate) history: wgpu::Texture,
+    pub(crate) views: [wgpu::TextureView; 2],
+    pub(crate) dst: usize,
     pub(crate) extent: wgpu::Extent3d,
     pub(crate) prev: Option<CamRows>,
 }
@@ -52,23 +51,20 @@ impl Taa {
         blit_bgl: &wgpu::BindGroupLayout,
     ) -> Self {
         let extent = wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 };
-        let tex = |label, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: HDR_FORMAT,
-                usage,
-                view_formats: &[],
-            })
-        };
-        use wgpu::TextureUsages as U;
-        let resolved = tex("taa resolved", U::STORAGE_BINDING | U::TEXTURE_BINDING | U::COPY_SRC);
-        let history = tex("taa history", U::TEXTURE_BINDING | U::COPY_DST);
-        let resolved_view = resolved.create_view(&Default::default());
-        let history_view = history.create_view(&Default::default());
+        let views = ["taa even", "taa odd"].map(|label| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("taa"), source: wgpu::ShaderSource::Wgsl(TAA_WGSL.into()) });
         let tex_entry = |binding, filterable| wgpu::BindGroupLayoutEntry {
             binding,
@@ -116,25 +112,16 @@ impl Taa {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("taa bg"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(hdr) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene_depth) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&history_view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&resolved_view) },
-            ],
-        });
-        let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blit taa bg"),
-            layout: blit_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolved_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-            ],
+        let bg = Self::bind(device, &bgl, &params, hdr, scene_depth, &views, sampler);
+        let blit_bg = views.each_ref().map(|view| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blit taa bg"),
+                layout: blit_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            })
         });
         let pl =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("taa pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
@@ -146,6 +133,35 @@ impl Taa {
             compilation_options: Default::default(),
             cache: None,
         });
-        Self { pipeline, bg, blit_bg, params, resolved, resolved_view, history, extent, prev: None }
+        Self { pipeline, bg, blit_bg, params, views, dst: 0, extent, prev: None }
+    }
+
+    pub(crate) fn rebind_inputs(&mut self, device: &wgpu::Device, hdr: &wgpu::TextureView, depth: &wgpu::TextureView, sampler: &wgpu::Sampler) {
+        self.bg = Self::bind(device, &self.pipeline.get_bind_group_layout(0), &self.params, hdr, depth, &self.views, sampler);
+    }
+
+    fn bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        params: &wgpu::Buffer,
+        hdr: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        views: &[wgpu::TextureView; 2],
+        sampler: &wgpu::Sampler,
+    ) -> [wgpu::BindGroup; 2] {
+        [0, 1].map(|dst| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("taa bg"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(hdr) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(depth) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[1 - dst]) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&views[dst]) },
+                ],
+            })
+        })
     }
 }

@@ -7,10 +7,12 @@
 //! * [`gen`] and [`flora`]: the seeded landscape and its plants.
 //! * [`physics`] and [`body`]: voxel rigid bodies on Rapier.
 //! * [`water`]: volume-conserving cellular water.
+//! * [`fire`]: fire that spreads through what burns and leaves embers.
 //! * [`player`]: the walking player (collision, steps, slopes, crouching).
 //! * [`raycast`]: the CPU mirror of the GPU traversal and the GPU grid layout.
 //! * [`save`]: checkpoints (base seed plus changed chunks).
 //! * [`material`]: the material catalog.
+//! * [`prefab`]: boxes of cells to copy, turn and stamp back in.
 //!
 //! The voxel size is one setting for the whole process ([`set_res`]); set it
 //! before building a world.
@@ -18,14 +20,17 @@
 pub mod body;
 pub mod effects;
 pub mod fasthash;
+pub mod fire;
 pub mod flora;
 pub mod gen;
 pub mod lights;
 pub mod material;
+pub mod mesh;
 pub mod object;
 pub mod packed;
 pub mod physics;
 pub mod player;
+pub mod prefab;
 pub mod raycast;
 pub mod rng;
 pub mod save;

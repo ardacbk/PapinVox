@@ -32,6 +32,13 @@ pub struct Material {
     /// (1 = as bright as a white surface in full sun, roughly; zero = none).
     /// Glowing cells light up what is around them, with shadows.
     pub light: [f32; 3],
+    /// How well it stands up to a blast, 0..1: 0 is blown away anywhere in
+    /// the blast (leaves, flowers), 1 is never blown away (see
+    /// [`crate::sim::Command::Explode`]).
+    pub hardness: f32,
+    /// Seconds a 10 cm block of it burns once it catches fire (it turns to
+    /// glowing embers, then to nothing); 0 does not burn.
+    pub burn: f32,
 }
 
 impl Material {
@@ -83,12 +90,15 @@ pub mod ids {
     pub const FLOWER_DARK: MaterialId = 35;
     pub const BARK_PLANE: MaterialId = 36;
     pub const LEAVES_WILLOW: MaterialId = 37;
+    // catalog v5: fire
+    pub const EMBER: MaterialId = 38;
+    pub const CHAR: MaterialId = 39;
 }
 
 /// The catalog only grows: ids are never reused or changed, new ones are
 /// added at the end and the version goes up. A save made with an older
 /// catalog therefore still opens (see `save::header`).
-pub const CATALOG_VERSION: u32 = 4;
+pub const CATALOG_VERSION: u32 = 5;
 
 /// Every material: the built-in ones, then the registered ones, by id.
 pub fn catalog() -> Vec<Material> {
@@ -134,12 +144,16 @@ pub struct MaterialDef {
     /// Light it gives off, linear RGB radiance (see [`Material::light`]);
     /// zero for none.
     pub light: [f32; 3],
+    /// Resistance to blasts, 0..1 (see [`Material::hardness`]).
+    pub hardness: f32,
+    /// Seconds a 10 cm block burns, 0 for never (see [`Material::burn`]).
+    pub burn: f32,
 }
 
 impl MaterialDef {
     /// A solid material with the density of wood and no foliage.
     pub fn new(key: &str, color: [f32; 3]) -> Self {
-        Self { key: key.into(), name: key.into(), color, density: 700.0, friction: 0.6, foliage: false, light: [0.0; 3] }
+        Self { key: key.into(), name: key.into(), color, density: 700.0, friction: 0.6, foliage: false, light: [0.0; 3], hardness: 0.35, burn: 0.0 }
     }
 
     /// The same, giving off light of this linear RGB radiance.
@@ -152,6 +166,10 @@ static CUSTOM: RwLock<Vec<Material>> = RwLock::new(Vec::new());
 /// Foliage flags of the registered materials, one bit per id from FIRST_CUSTOM.
 static CUSTOM_FOLIAGE: [AtomicU64; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64] =
     [const { AtomicU64::new(0) }; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64];
+/// Hardness of the registered materials (f32 bits of hardness + 1, so 0 means unset).
+static CUSTOM_HARDNESS: [AtomicU32; MATERIAL_LIMIT - FIRST_CUSTOM as usize] = [const { AtomicU32::new(0) }; MATERIAL_LIMIT - FIRST_CUSTOM as usize];
+/// Burn times of the registered materials (f32 bits).
+static CUSTOM_BURN: [AtomicU32; MATERIAL_LIMIT - FIRST_CUSTOM as usize] = [const { AtomicU32::new(0) }; MATERIAL_LIMIT - FIRST_CUSTOM as usize];
 /// Densities of the registered materials (f32 bits).
 static CUSTOM_DENSITY: [AtomicU32; MATERIAL_LIMIT - FIRST_CUSTOM as usize] = [const { AtomicU32::new(0) }; MATERIAL_LIMIT - FIRST_CUSTOM as usize];
 
@@ -172,6 +190,12 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
     if def.light.iter().any(|c| !c.is_finite() || *c < 0.0) {
         return Err(format!("material '{}': light must be finite and not negative", def.key));
     }
+    if !(0.0..=1.0).contains(&def.hardness) {
+        return Err(format!("material '{}': hardness must be in 0..1", def.key));
+    }
+    if !def.burn.is_finite() || def.burn < 0.0 {
+        return Err(format!("material '{}': burn must be finite and not negative", def.key));
+    }
     let mut custom = CUSTOM.write().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = custom.iter().find(|m| m.key == def.key) {
         return Ok(m.id);
@@ -185,6 +209,8 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
         CUSTOM_FOLIAGE[slot / 64].fetch_or(1 << (slot % 64), Ordering::Relaxed);
     }
     CUSTOM_DENSITY[slot].store(def.density.to_bits(), Ordering::Relaxed);
+    CUSTOM_HARDNESS[slot].store((def.hardness + 1.0).to_bits(), Ordering::Relaxed);
+    CUSTOM_BURN[slot].store(def.burn.to_bits(), Ordering::Relaxed);
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     custom.push(Material {
         id: id as MaterialId,
@@ -196,6 +222,8 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
         transparent: false,
         foliage: def.foliage,
         light: def.light,
+        hardness: def.hardness,
+        burn: def.burn,
     });
     if def.light.iter().any(|&c| c > 0.0) {
         EMITTERS.write().unwrap_or_else(|e| e.into_inner()).push((id as MaterialId, def.light));
@@ -225,7 +253,41 @@ pub fn density(m: MaterialId) -> f32 {
     t.get(m as usize).copied().unwrap_or(1000.0)
 }
 
-/// The engine's own materials (ids below [`FIRST_CUSTOM`]).
+/// Hardness of a material, 0..1 (see [`Material::hardness`]); air, water and
+/// unknown ids are 0.
+pub fn hardness(m: MaterialId) -> f32 {
+    if m >= FIRST_CUSTOM {
+        let bits = CUSTOM_HARDNESS.get((m - FIRST_CUSTOM) as usize).map_or(0, |d| d.load(Ordering::Relaxed));
+        return if bits == 0 { 0.0 } else { f32::from_bits(bits) - 1.0 };
+    }
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut t = vec![0.0; FIRST_CUSTOM as usize];
+        for m in builtin() {
+            t[m.id as usize] = m.hardness;
+        }
+        t
+    });
+    t.get(m as usize).copied().unwrap_or(0.0)
+}
+
+/// Seconds a 10 cm block of this material burns, 0 when it does not burn
+/// (see [`Material::burn`]).
+pub fn burn(m: MaterialId) -> f32 {
+    if m >= FIRST_CUSTOM {
+        return CUSTOM_BURN.get((m - FIRST_CUSTOM) as usize).map_or(0.0, |d| f32::from_bits(d.load(Ordering::Relaxed)));
+    }
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut t = vec![0.0; FIRST_CUSTOM as usize];
+        for m in builtin() {
+            t[m.id as usize] = m.burn;
+        }
+        t
+    });
+    t.get(m as usize).copied().unwrap_or(0.0)
+}
+
 /// The registered materials that give off light, with their radiance.
 static EMITTERS: RwLock<Vec<(MaterialId, [f32; 3])>> = RwLock::new(Vec::new());
 
@@ -250,24 +312,29 @@ fn builtin() -> Vec<Material> {
         transparent,
         foliage: false,
         light: [0.0; 3],
+        // soil and wood by default; stone-like and soft materials below
+        hardness: 0.3,
+        burn: 0.0,
     };
-    let leaf = |id, key, name, color: [f32; 3]| Material { foliage: true, ..m(id, key, name, color, 300.0, 0.5, false) };
-    let flower = |id, key, name, color: [f32; 3]| Material { foliage: true, ..m(id, key, name, color, 200.0, 0.4, false) };
+    let leaf = |id, key, name, color: [f32; 3]| Material { foliage: true, hardness: 0.0, burn: 3.0, ..m(id, key, name, color, 300.0, 0.5, false) };
+    let flower = |id, key, name, color: [f32; 3]| Material { foliage: true, hardness: 0.0, burn: 2.0, ..m(id, key, name, color, 200.0, 0.4, false) };
+    let hard = |h: f32, mat: Material| Material { hardness: h, ..mat };
+    let wood = |h: f32, burn: f32, mat: Material| Material { hardness: h, burn, ..mat };
     let srgb = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
     vec![
-        m(AIR, "air", "air", [0.0, 0.0, 0.0], 1.2, 0.0, true),
-        m(STONE, "stone", "stone", [0.42, 0.42, 0.44], 2600.0, 0.8, false),
-        m(DIRT, "dirt", "dirt", [0.40, 0.27, 0.16], 1500.0, 0.7, false),
-        m(GRASS, "grass", "grass", [0.30, 0.46, 0.17], 1400.0, 0.7, false),
-        m(SAND, "sand", "sand", [0.80, 0.72, 0.50], 1600.0, 0.6, false),
-        m(LOG, "log", "log", [0.36, 0.24, 0.13], 700.0, 0.6, false),
+        hard(0.0, m(AIR, "air", "air", [0.0, 0.0, 0.0], 1.2, 0.0, true)),
+        hard(0.65, m(STONE, "stone", "stone", [0.42, 0.42, 0.44], 2600.0, 0.8, false)),
+        hard(0.2, m(DIRT, "dirt", "dirt", [0.40, 0.27, 0.16], 1500.0, 0.7, false)),
+        hard(0.2, m(GRASS, "grass", "grass", [0.30, 0.46, 0.17], 1400.0, 0.7, false)),
+        hard(0.1, m(SAND, "sand", "sand", [0.80, 0.72, 0.50], 1600.0, 0.6, false)),
+        wood(0.4, 25.0, m(LOG, "log", "log", [0.36, 0.24, 0.13], 700.0, 0.6, false)),
         leaf(LEAVES, "leaves", "leaves", [0.17, 0.36, 0.12]),
-        m(PLANKS, "planks", "planks", [0.62, 0.46, 0.27], 600.0, 0.6, false),
-        m(GRAVEL, "gravel", "gravel", [0.50, 0.48, 0.45], 1800.0, 0.8, false),
-        m(WATER, "water", "water", [0.10, 0.30, 0.40], 1000.0, 0.0, true),
-        m(BRICK, "brick", "brick", [0.60, 0.25, 0.20], 1900.0, 0.8, false),
+        wood(0.3, 15.0, m(PLANKS, "planks", "planks", [0.62, 0.46, 0.27], 600.0, 0.6, false)),
+        hard(0.15, m(GRAVEL, "gravel", "gravel", [0.50, 0.48, 0.45], 1800.0, 0.8, false)),
+        hard(0.0, m(WATER, "water", "water", [0.10, 0.30, 0.40], 1000.0, 0.0, true)),
+        hard(0.55, m(BRICK, "brick", "brick", [0.60, 0.25, 0.20], 1900.0, 0.8, false)),
         // radiance: the colour (linear) times 5, bright enough to bloom
-        Material { light: [5.0, 3.5, 1.1], ..m(GLOW, "glow", "glowstone", [1.00, 0.85, 0.50], 2000.0, 0.8, false) },
+        Material { light: [5.0, 3.5, 1.1], hardness: 0.55, ..m(GLOW, "glow", "glowstone", [1.00, 0.85, 0.50], 2000.0, 0.8, false) },
         leaf(LEAVES_PINK, "leaves_pink", "pink leaves", srgb(226, 142, 162)),
         leaf(LEAVES_COPPER, "leaves_copper", "copper leaves", srgb(187, 93, 61)),
         flower(FLOWER_YELLOW, "flower_yellow", "yellow flower", srgb(254, 211, 102)),
@@ -276,14 +343,14 @@ fn builtin() -> Vec<Material> {
         flower(FLOWER_PINK, "flower_pink", "pink flower", srgb(246, 151, 200)),
         flower(FLOWER_CENTRE, "flower_centre", "flower centre", srgb(108, 73, 57)),
         m(PATH, "path", "path", srgb(195, 145, 90), 1600.0, 0.7, false),
-        m(BARK_BIRCH, "bark_birch", "birch bark", srgb(222, 216, 203), 650.0, 0.6, false),
-        m(BARK_PINE, "bark_pine", "pine bark", srgb(112, 66, 44), 550.0, 0.6, false),
+        wood(0.4, 25.0, m(BARK_BIRCH, "bark_birch", "birch bark", srgb(222, 216, 203), 650.0, 0.6, false)),
+        wood(0.4, 20.0, m(BARK_PINE, "bark_pine", "pine bark", srgb(112, 66, 44), 550.0, 0.6, false)),
         leaf(LEAVES_PINE, "leaves_pine", "pine needles", srgb(38, 78, 52)),
         leaf(LEAVES_BIRCH, "leaves_birch", "birch leaves", srgb(141, 178, 66)),
         leaf(LEAVES_AUTUMN, "leaves_autumn", "autumn leaves", srgb(224, 168, 52)),
-        m(MOSS, "moss", "moss", srgb(92, 128, 50), 400.0, 0.7, false),
-        m(MUSHROOM_CAP, "mushroom_cap", "mushroom cap", srgb(192, 38, 32), 300.0, 0.5, false),
-        m(MUSHROOM_STEM, "mushroom_stem", "mushroom stem", srgb(232, 222, 196), 300.0, 0.5, false),
+        wood(0.05, 4.0, m(MOSS, "moss", "moss", srgb(92, 128, 50), 400.0, 0.7, false)),
+        wood(0.05, 3.0, m(MUSHROOM_CAP, "mushroom_cap", "mushroom cap", srgb(192, 38, 32), 300.0, 0.5, false)),
+        wood(0.05, 3.0, m(MUSHROOM_STEM, "mushroom_stem", "mushroom stem", srgb(232, 222, 196), 300.0, 0.5, false)),
         flower(STEM, "stem", "stem", srgb(78, 128, 52)),
         flower(FLOWER_WHITE, "flower_white", "white flower", srgb(244, 242, 232)),
         flower(FLOWER_RED, "flower_red", "red flower", srgb(214, 44, 40)),
@@ -292,8 +359,12 @@ fn builtin() -> Vec<Material> {
         flower(REED, "reed", "reed", srgb(118, 140, 66)),
         flower(CATTAIL, "cattail", "cattail", srgb(96, 62, 38)),
         flower(FLOWER_DARK, "flower_dark", "dark flower centre", srgb(32, 26, 30)),
-        m(BARK_PLANE, "bark_plane", "plane bark", srgb(140, 131, 104), 650.0, 0.6, false),
+        wood(0.4, 30.0, m(BARK_PLANE, "bark_plane", "plane bark", srgb(140, 131, 104), 650.0, 0.6, false)),
         leaf(LEAVES_WILLOW, "leaves_willow", "willow leaves", srgb(150, 172, 84)),
+        // what burns turns to embers (glowing, lighting what is near) and
+        // then to nothing; embers that water puts out turn to char
+        Material { light: [1.6, 0.5, 0.1], hardness: 0.05, ..m(EMBER, "ember", "embers", srgb(150, 50, 20), 300.0, 0.5, false) },
+        hard(0.1, m(CHAR, "char", "char", srgb(34, 30, 28), 300.0, 0.6, false)),
     ]
 }
 
@@ -346,6 +417,14 @@ mod tests {
         assert_eq!(c[ids::FLOWER_DARK as usize].key, "flower_dark");
         for m in &c {
             assert_eq!(is_foliage(m.id), m.foliage, "{}", m.key);
+            assert_eq!(hardness(m.id), m.hardness, "{}", m.key);
+            assert!((0.0..=1.0).contains(&m.hardness), "{}", m.key);
         }
+        assert!(hardness(ids::STONE) > hardness(ids::PLANKS) && hardness(ids::PLANKS) > hardness(ids::SAND));
+        for m in &c {
+            assert_eq!(burn(m.id), m.burn, "{}", m.key);
+        }
+        assert!(burn(ids::LOG) > burn(ids::LEAVES) && burn(ids::LEAVES) > 0.0 && burn(ids::STONE) == 0.0);
+        assert!(burn(ids::EMBER) == 0.0 && get(ids::EMBER).unwrap().emits());
     }
 }

@@ -34,6 +34,7 @@ pub(crate) struct Ripples {
     pub(crate) a_view: wgpu::TextureView,
     pub(crate) origin: [i32; 2],
     pub(crate) acc: f32,
+    pub(crate) active: bool,
 }
 
 /// Ripple texel edge in cells (5 cm).
@@ -131,6 +132,6 @@ impl Ripples {
             cache: None,
         });
         // a far-away start origin: the first step clears the whole window
-        Self { pipeline, bg, params, impacts, a, b, a_view, origin: [i32::MIN / 4, i32::MIN / 4], acc: 0.0 }
+        Self { pipeline, bg, params, impacts, a, b, a_view, origin: [i32::MIN / 4, i32::MIN / 4], acc: 0.0, active: false }
     }
 }

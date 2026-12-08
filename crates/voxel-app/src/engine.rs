@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use glam::{IVec3, Vec2, Vec3, Vec4};
 use voxel_core::body::VoxelBody;
@@ -12,6 +13,7 @@ use voxel_core::effects::Effects;
 use voxel_core::gen::{GenParams, Scene};
 use voxel_core::material::{ids, PLACEABLE};
 use voxel_core::player::{eye_height, Player};
+use voxel_core::prefab::Prefab;
 use voxel_core::raycast::{GpuGrid, Hit, Upload};
 use voxel_core::sim::{Command, Sim, DT};
 use voxel_core::world::{EditShape, MaterialId, World, AIR, BRICK, CHUNK};
@@ -120,6 +122,9 @@ pub struct Controls {
     pub cube_brush: bool,
     /// How far the crosshair reaches, metres.
     pub reach_m: f32,
+    /// Radius of the blast the middle button sets off at the crosshair,
+    /// metres ([`Engine::explode`]); 0 turns it off.
+    pub blast_m: f32,
     /// Radians per pixel of mouse movement.
     pub look_speed: f32,
     /// Radians per second with the gamepad's look stick all the way over.
@@ -154,6 +159,7 @@ impl Default for Controls {
             max_brush: 8 * voxel_core::res(),
             cube_brush: false,
             reach_m: 16.0,
+            blast_m: 1.0,
             look_speed: 0.0025,
             pad_look_speed: 2.8,
             walk_speed: 4.0,
@@ -283,6 +289,11 @@ pub struct Engine {
     /// Op ids of the edits made through [`Engine::edit`], newest last
     /// (Ctrl+Z undoes from the end).
     pub history: Vec<u64>,
+    /// The two corners of the box Ctrl+C copies (Ctrl+left / Ctrl+right
+    /// click set them), global cells, both inside the box.
+    pub selection: [Option<IVec3>; 2],
+    /// What Ctrl+V stamps ([`Engine::copy`], or a prefab a game loads).
+    pub clipboard: Option<Arc<Prefab>>,
     /// Requests to the renderer, carried out before the next frame.
     pub view: ViewRequests,
     /// What the renderer reported for the last frame.
@@ -356,6 +367,8 @@ impl Engine {
             object_rev: 0,
             highlight_id: 0,
             history: Vec::new(),
+            selection: [None; 2],
+            clipboard: None,
             view: ViewRequests::default(),
             gpu_info: GpuInfo::default(),
             grid,
@@ -496,6 +509,89 @@ impl Engine {
         op_id
     }
 
+    /// A blast of `radius_m` metres at `at` (global cells) on the next tick:
+    /// it blows out soft material to the full radius and stone to about half,
+    /// what it leaves unsupported falls, and loose pieces nearby are thrown
+    /// (see [`Command::Explode`]). Undoable like an edit; returns the op id.
+    pub fn explode(&mut self, at: IVec3, radius_m: f32) -> u64 {
+        let radius = radius_m / voxel_core::voxel_size_m();
+        self.builtin_sound(Sound::Blast { strength: (radius_m / 2.0).clamp(0.0, 1.0) }, Some(at.as_vec3()), 1.0);
+        let op_id = self.next_op();
+        self.sim.submit(Command::Explode { op_id, center: at, radius });
+        self.history.push(op_id);
+        op_id
+    }
+
+    /// Set fire to the 10 cm block holding cell `at` on the next tick (see
+    /// [`voxel_core::fire`]): what burns there turns to embers, the fire
+    /// spreads to what burns around it, and burnt blocks fall away.
+    pub fn ignite(&mut self, at: IVec3) {
+        self.sim.submit(Command::Ignite { at });
+    }
+
+    /// Copy the box between two cells (both included) into a prefab, cut
+    /// down to what it holds (water is not copied). `None` when it holds
+    /// nothing or is larger than [`voxel_core::prefab::MAX_CELLS`].
+    pub fn copy(&self, a: IVec3, b: IVec3) -> Option<Arc<Prefab>> {
+        let (p, _) = Prefab::extract(&self.sim.world, a.min(b), a.max(b) + IVec3::ONE)?.trimmed();
+        (p.solid() > 0).then(|| Arc::new(p))
+    }
+
+    /// Stamp a prefab with its minimum corner at `at` on the next tick (air
+    /// in it leaves the world as it is; see [`Command::Stamp`]). Recorded in
+    /// [`Engine::history`] like an edit; returns the op id.
+    pub fn stamp(&mut self, prefab: Arc<Prefab>, at: IVec3) -> u64 {
+        let centre = at.as_vec3() + prefab.size.as_vec3() * 0.5;
+        self.builtin_sound(Sound::Place, Some(centre), 1.0);
+        let op_id = self.next_op();
+        self.sim.submit(Command::Stamp { op_id, at, prefab });
+        self.history.push(op_id);
+        op_id
+    }
+
+    /// Is a Ctrl key held? (Games can leave Ctrl+key to the built-in copy,
+    /// paste and undo keys.)
+    pub fn ctrl_held(&self) -> bool {
+        self.input.down(KeyCode::ControlLeft) || self.input.down(KeyCode::ControlRight)
+    }
+
+    /// Ctrl+C / V / R / M / F: copy the marked box, stamp the clipboard on the
+    /// surface under the crosshair (centred on it), turn or mirror it, or set
+    /// fire to what is under the crosshair.
+    fn clipboard_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::KeyC => match self.selection {
+                [Some(a), Some(b)] => match self.copy(a, b) {
+                    Some(p) => {
+                        self.status = format!("copied {} × {} × {} cells", p.size.x, p.size.y, p.size.z);
+                        self.clipboard = Some(p);
+                    }
+                    None => self.status = "nothing to copy there (or the box is too large)".into(),
+                },
+                _ => self.status = "mark two corners first: Ctrl+left click and Ctrl+right click".into(),
+            },
+            KeyCode::KeyV => {
+                let Some(p) = self.clipboard.clone() else {
+                    self.status = "the clipboard is empty (Ctrl+C copies)".into();
+                    return;
+                };
+                let Some(h) = self.pick(self.controls.reach_m) else { return };
+                let base = h.cell + if h.normal == IVec3::ZERO { IVec3::Y } else { h.normal };
+                let at = base - IVec3::new(p.size.x / 2, 0, p.size.z / 2);
+                self.stamp(p, at);
+            }
+            KeyCode::KeyF => self.ignite_target(),
+            KeyCode::KeyR | KeyCode::KeyM => {
+                if let Some(p) = &self.clipboard {
+                    let turned = if key == KeyCode::KeyR { p.rotated_y(1) } else { p.mirrored_x() };
+                    self.clipboard = Some(Arc::new(turned));
+                    self.status = if key == KeyCode::KeyR { "clipboard turned".into() } else { "clipboard mirrored".into() };
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Revert the cells an earlier edit changed that still hold its values.
     pub fn undo(&mut self, target: u64) -> u64 {
         let op_id = self.next_op();
@@ -599,8 +695,12 @@ impl Engine {
             .log
             .iter()
             .filter_map(|c| match c.cmd {
-                Command::Edit { op_id, .. } | Command::Undo { op_id, .. } | Command::Object { op_id, .. } => Some(op_id),
-                Command::Push { .. } | Command::Hold { .. } | Command::Throw { .. } => None,
+                Command::Edit { op_id, .. }
+                | Command::Undo { op_id, .. }
+                | Command::Object { op_id, .. }
+                | Command::Explode { op_id, .. }
+                | Command::Stamp { op_id, .. } => Some(op_id),
+                Command::Push { .. } | Command::Hold { .. } | Command::Throw { .. } | Command::Ignite { .. } | Command::SprayWater { .. } => None,
             })
             .max()
             .unwrap_or(0)
@@ -735,6 +835,12 @@ impl Engine {
                 self.controls.selected = (self.controls.selected as i32 - self.input.wheel.signum() as i32).rem_euclid(n) as usize;
             }
         }
+        self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) };
+        self.effects.falling_leaves(&self.grid, self.camera.pos, self.settings.wind, self.settings.sway, self.settings.dt);
+        if self.settings.rain > 0.0 {
+            // Queue rain rings before update collects this frame's water impacts.
+            self.effects.rain(self.camera.pos, self.settings.rain, self.settings.wind * 0.5, self.settings.dt);
+        }
         self.effects.update(&mut self.sim);
         for (at, strength) in self.effects.splashes.clone() {
             self.builtin_sound(Sound::Splash { strength }, Some(at), 0.4 + 0.6 * strength);
@@ -743,12 +849,6 @@ impl Engine {
         if self.ambience_due <= 0.0 {
             self.ambience_due = 0.25;
             self.ambience = if self.paused() || !self.controls.sounds { Ambience::default() } else { self.listen() };
-        }
-        // particles stand still while paused
-        self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) };
-        if self.settings.rain > 0.0 {
-            // (the wind down here is half that of the clouds)
-            self.effects.rain(self.camera.pos, self.settings.rain, self.settings.wind * 0.5, self.settings.dt);
         }
         self.settings.time = self.time;
         if let Some(day) = &mut self.day {
@@ -867,11 +967,17 @@ impl Engine {
             add("Mouse", "look");
         }
         if c.editing {
-            add("Left / right click", "dig / build");
+            add("Left / right click", "dig / build (water sprays in the aim direction)");
             add("1-9, wheel", "material");
             add("[ ]", "brush size");
             add("Q", "break a whole object (a flower, a log)");
+            if c.blast_m > 0.0 {
+                add("Middle click", "blast");
+            }
             add("Ctrl+Z", "undo");
+            add("Ctrl+left / right click", "mark the corners of a box to copy");
+            add("Ctrl+C / Ctrl+V", "copy the box / paste it (Ctrl+R turns, Ctrl+M mirrors)");
+            add("0", "set fire to what is under the crosshair");
         }
         if c.carrying {
             add("E", "pick up a loose piece or a whole object / drop (click throws)");
@@ -887,6 +993,7 @@ impl Engine {
             add("Pad: Start", "pause / play");
         }
         add("Esc", "pause");
+        add("F11", "toggle fullscreen");
         out
     }
 
@@ -964,7 +1071,7 @@ impl Engine {
         if key == KeyCode::Escape {
             self.input.captured = false;
         }
-        if self.controls.movement && key == KeyCode::KeyF {
+        if self.controls.movement && key == KeyCode::KeyF && !self.ctrl_held() {
             if self.player.take().is_some() {
                 self.status = "flying".into();
             } else {
@@ -1003,14 +1110,16 @@ impl Engine {
             self.controls.selected = i;
         }
         match key {
+            KeyCode::Digit0 => self.ignite_target(),
             KeyCode::BracketLeft => self.controls.brush = (self.controls.brush - 1).max(0),
             KeyCode::BracketRight => self.controls.brush = (self.controls.brush + 1).min(self.controls.max_brush),
-            KeyCode::KeyZ if self.input.down(KeyCode::ControlLeft) || self.input.down(KeyCode::ControlRight) => {
+            KeyCode::KeyZ if self.ctrl_held() => {
                 if let Some(target) = self.history.pop() {
                     self.undo(target);
                     self.status = format!("undone: op {target}");
                 }
             }
+            KeyCode::KeyC | KeyCode::KeyV | KeyCode::KeyR | KeyCode::KeyM | KeyCode::KeyF if self.ctrl_held() => self.clipboard_key(key),
             _ => {}
         }
     }
@@ -1033,15 +1142,46 @@ impl Engine {
                     // the same press must not go on to dig the piece in flight
                     self.throw_click = true;
                 }
+            } else if self.controls.editing && self.ctrl_held() && matches!(button, MouseButton::Left | MouseButton::Right) {
+                // mark a corner of the box to copy
+                if let Some(h) = self.pick(self.controls.reach_m) {
+                    let i = (button == MouseButton::Right) as usize;
+                    self.selection[i] = Some(h.cell);
+                    self.status = match self.selection {
+                        [Some(a), Some(b)] => {
+                            let s = (a - b).abs() + IVec3::ONE;
+                            format!("box {} × {} × {} cells: Ctrl+C copies it", s.x, s.y, s.z)
+                        }
+                        _ => format!("corner {} marked", i + 1),
+                    };
+                }
             } else if self.controls.editing {
                 match button {
                     MouseButton::Left => self.use_tool(true),
                     MouseButton::Right => self.use_tool(false),
+                    MouseButton::Middle if self.controls.blast_m > 0.0 => {
+                        if let Some(h) = self.pick(self.controls.reach_m) {
+                            self.explode(h.cell, self.controls.blast_m);
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         game.mouse(self, button, pressed);
+    }
+
+    fn ignite_target(&mut self) {
+        let Some(h) = self.pick(self.controls.reach_m) else {
+            self.status = "aim at something within reach to set it on fire".into();
+            return;
+        };
+        if voxel_core::fire::can_burn(&self.sim.world, h.cell) {
+            self.ignite(h.cell);
+            self.status = "fire!".into();
+        } else {
+            self.status = "that does not burn: try wood, planks, leaves or moss".into();
+        }
     }
 
     /// Dig (or build with the selected material) at the crosshair with the
@@ -1051,6 +1191,11 @@ impl Engine {
         self.last_edit_tick = self.sim.tick;
         let r = self.controls.brush;
         let cube = self.controls.cube_brush;
+        let material = if dig { AIR } else { self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE) };
+        if material == ids::WATER {
+            self.sim.submit(Command::SprayWater { from: self.camera.pos, dir: self.camera.forward() });
+            return;
+        }
         let brush = |center: IVec3| {
             if r <= 0 {
                 EditShape::Cell(center)
@@ -1073,8 +1218,7 @@ impl Engine {
         if !dig && h.normal == IVec3::ZERO {
             return;
         }
-        let material = if dig { AIR } else { self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE) };
-        let shape = brush(if dig { h.cell } else { h.cell + h.normal });
+        let shape = brush(if dig { h.cell } else { h.cell + h.normal * (r + 1) });
         if !dig {
             // never inside the camera or the player
             let cells = shape.cells();

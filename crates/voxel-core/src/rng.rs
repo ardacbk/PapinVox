@@ -58,6 +58,17 @@ pub fn value_noise(seed: u32, x: f32, y: f32) -> f32 {
     ab + (cd - ab) * sy
 }
 
+/// 3D value noise in 0..=1, smooth-interpolated (caves, veins, clouds).
+pub fn value_noise3(seed: u32, x: f32, y: f32, z: f32) -> f32 {
+    let (xi, yi, zi) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+    let s = |f: f32| f * f * (3.0 - 2.0 * f);
+    let (sx, sy, sz) = (s(x - xi as f32), s(y - yi as f32), s(z - zi as f32));
+    let corner = |dx: i32, dy: i32, dz: i32| unit(hash2(hash2(seed, xi + dx, yi + dy), zi + dz, 0x3d));
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let plane = |dz: i32| lerp(lerp(corner(0, 0, dz), corner(1, 0, dz), sx), lerp(corner(0, 1, dz), corner(1, 1, dz), sx), sy);
+    lerp(plane(0), plane(1), sz)
+}
+
 pub fn fbm(seed: u32, x: f32, y: f32, octaves: u32) -> f32 {
     let mut sum = 0.0;
     let mut amp = 0.5;

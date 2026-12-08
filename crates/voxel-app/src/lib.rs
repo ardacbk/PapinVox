@@ -42,7 +42,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 pub mod audio;
 mod autoscale;
@@ -433,6 +433,12 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if !event.repeat {
+                        if code == KeyCode::F11 && event.state == ElementState::Pressed {
+                            if let Some(w) = &self.win {
+                                let mode = w.window.fullscreen().is_none().then(|| Fullscreen::Borderless(w.window.current_monitor()));
+                                w.window.set_fullscreen(mode);
+                            }
+                        }
                         self.engine.key(&mut self.game, code, event.state == ElementState::Pressed);
                     }
                 }

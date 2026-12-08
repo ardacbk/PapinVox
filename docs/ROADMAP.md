@@ -8,12 +8,11 @@ importance.
 
 - **Registered materials everywhere.** Games can register materials at
   start-up, but the built-in generators and the MagicaVoxel palette table
-  only know the built-in ones. Generators should be able to use registered
-  materials by key.
-- **Pluggable generators.** `GenParams::scene` picks one of the built-in
-  scenes. A `Generator` trait (chunk coordinates in, chunk out, deterministic)
-  would let games bring their own terrain and still get parallel generation
-  and seed-based saves.
+  only know the built-in ones (a game's own `Generator` can use them).
+- **Generators that decorate across chunks.** A registered `Generator`
+  makes one chunk at a time; trees, bridges and other structures that span
+  chunks need a second, deterministic pass (the built-in landscape does this
+  with its flora list).
 - **Per-world resolution.** The voxel size is process-wide (`set_res`). It
   should belong to the world, so that one process can hold worlds of
   different sizes and tests need no separate binaries.

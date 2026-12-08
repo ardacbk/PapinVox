@@ -98,6 +98,27 @@ Each chunk draws only the shapes that reach it.
 Any `World` can be used instead: `World::with_chunks` and `World::fill_box`
 build one in code, and `vox.rs` loads MagicaVoxel models.
 
+A game's own terrain is a `Generator` (key, version, chunk from
+`GenParams` and chunk coordinates). `register_generator` gives it a
+`Scene::Custom` slot; `generate_world` and `generate_chunks` then make its
+chunks in parallel like the built-in scenes. Saves store the generator's key
+and version rather than the slot, and refuse a version that differs.
+`chunk_from_fn` asks once per brick whether it is uniform (air above the
+ground, plain rock) and hands what it worked out to the per-cell function.
+
+`prefab.rs` copies boxes of cells out of the world (`Prefab::extract`), turns
+and mirrors them and writes `.vxp` files with material keys.
+`Command::Stamp` writes one back; `Command::Explode` blows cells out by their
+material's `hardness` and throws nearby bodies (`Physics::blast`). Both are
+undoable commands in the replay log.
+
+`fire.rs` keeps the burning 10 cm blocks with the tick each burns out in.
+`Command::Ignite` lights one; every sixth tick the fire spreads by hashed
+chances, turns burning cells to the glowing `ember` material, burns blocks
+away (the cleared cells go through the support search like a dig) or, with
+water in or above them, puts them out (`char`). Saves store the burning
+blocks; the digest includes them.
+
 ## Saves
 
 A save (`save.rs`) is a checkpoint of one finished tick: the generator
@@ -129,8 +150,11 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
    frame) and the sunlit haze with light shafts. Where a cell is smaller than
    a pixel, shading switches to a pre-filtered surface so the distance does
    not shimmer.
-2. **TAA** (`shaders/taa.wgsl`). Rays are jittered every frame and blended over time;
-   the trace can run below window resolution and be upscaled here.
+2. **TAA** (`shaders/taa.wgsl`). Each jittered trace sample contributes to a
+   fixed output pixel. Reprojection uses the output pixel centre. The alpha
+   channel carries log ray distance so the resolve can drop stale colour
+   where camera motion uncovers a surface. History survives a change in
+   internal render scale. Resizing the output or cutting the camera resets it.
 3. **Effects** (`shaders/effects.wgsl`, `shaders/particles.wgsl`). Particles
    (spray, foam, bubbles, chips, raindrops) and grass blades live entirely on
    the GPU. The grass scan walks down each column to the first grass cell
@@ -139,13 +163,41 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
 4. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`).
 
 **Wind sway and highlight.** Grass blades bend in `vs_grass` by a smooth
-offset. Leaf cells sway in the trace itself: on primary rays a foliage cell
-is intersected as its box moved by a small wind offset (`leaf_sway`), and it
-is shaded at the undisplaced point, so shadows and secondary rays see the
-cells where they are. The object under the crosshair is outlined from a
+offset. The primary trace bends exposed foliage faces inward in the wind.
+Faces adjoining solid cells stay connected across voxel and brick boundaries.
+Shading and shadow rays use the original face position. The object under the crosshair is outlined from a
 bitmask over its bounding box (binding 27, `FrameSettings::highlight`),
 uploaded only when the object changes; a loose piece is tinted by its body
 index instead.
+
+**Diffuse skylight.** With shadows enabled, a compute pass samples the visible
+surface every eight internal pixels (four below 720p). An integer voxel-column
+walk checks the sky overhead, skipping empty and transmissive groups and
+bricks. A separate vertical ray checks loose objects. Beneath a roof, four
+inclined rays look for openings.
+Diffuse sky rays pass through foliage, which still casts direct sun shadows.
+A small neutral ambient term keeps enclosed surfaces readable.
+Probe positions stay fixed through the temporal jitter cycle. The trace
+interpolates the results by screen position and surface depth. Where a thin
+surface falls between probes, it checks overhead cover at the hit itself.
+Edits and moving bodies affect the next frame. Glowing materials supply
+local light even in a sealed room with bloom disabled.
+
+**Ground shadows and sun shafts.** Depths in the scrolling sun map share
+a world-space basis. Horizontal terrain faces filter four depth comparisons
+against the receiver plane. Grass near the receiver shares its sun visibility.
+Moving bodies still occlude the terrain through a separate ray test.
+Camera movement traces newly visible strips. A moving sun uses exact ground
+shadow rays, while shafts retain their projection until the map refreshes.
+Terrain edits refresh the sun rays crossing the edited bricks before the
+same frame is shaded. Large regions use exact ground rays during a banded
+refresh. Loose-body edits leave the static sun map intact.
+Shadow sampling uses a fixed noise pattern when temporal accumulation is disabled.
+
+**Falling leaves.** The runtime samples upward near the eye for exposed
+foliage, then hands the source colour and wind velocity to the particle
+system. Leaves flutter, shrink near the end of their lifetime and disappear
+on contact with terrain or water. They use the visual effects budget.
 
 **Light from glowing cells.** A material with `light` set is a light source.
 `GpuGrid` keeps one `BrickLight` per brick that holds glowing cells (centre,

@@ -53,6 +53,7 @@ const K_BUBBLE: u32 = 2u;
 const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
 const K_RAIN: u32 = 5u;
+const K_LEAF: u32 = 6u;
 const MAT_GRASS: u32 = 3u;
 // palette w: material flags (voxel_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
 
@@ -213,6 +214,11 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         p.pos += p.vel * dt;
         let m = world_mat(p.pos);
         if (m == MAT_WATER || blocks_ray(m) || p.pos.y < 0.0) { dead = true; }
+    } else if (!dead && k == K_LEAF) {
+        let phase = t * 3.0 + f32(seed);
+        let flutter = vec3<f32>(cos(phase), 0.22 * sin(phase), sin(phase * 1.3));
+        p.pos += (p.vel + flutter * (0.25 * cpm)) * dt;
+        dead = world_mat(p.pos) != 0u;
     } else if (!dead && k == K_MOTE) {
         let ph = t * 0.5 + f32(seed) * 0.37;
         p.pos += vec3<f32>(sin(ph), sin(ph * 0.7 + 1.0) * 0.5, cos(ph * 0.9)) * (0.03 * cpm * dt);
@@ -225,6 +231,24 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     particles[i] = p;
     let slot = atomicAdd(&draw_args[1], 1u);
     alive[slot] = i;
+}
+
+fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32) {
+    if (atomicAdd(&draw_args[12], 1u) >= F.c.y) { return; }
+    // sun visibility from just above the ground
+    let sun = normalize(P.sun_dir.xyz);
+    let sh = trace(root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5, sun, u32(P.grid_dims.w) / 2u);
+    let lit = select(1u, 0u, sh.hit);
+    // Near and far draw lists grow from opposite ends of the same allocation.
+    // Allow for camera movement before the next scan when picking the list.
+    var slot: u32;
+    if (d > 4.2 * F.a.w + f32(F.k.y) + 2.0) {
+        slot = F.c.y - 1u - atomicAdd(&draw_args[9], 1u);
+    } else {
+        slot = atomicAdd(&draw_args[5], 1u);
+    }
+    // w: height (1/16 cells, 12 bits) << 12 | lit << 11 | draw distance (11 bits)
+    grass[slot] = vec4<f32>(root, f32((hq << 12u) | (lit << 11u) | reach));
 }
 
 // One column of the grass window: find the ground from above; on grass, a
@@ -254,47 +278,27 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (d > radius * f32(reach) / 2047.0 + f32(F.k.y)) { return; }
     let dims = P.grid_dims.xyz;
     if (x < 0 || z < 0 || x >= dims.x * 8 || z >= dims.z * 8) { return; }
-    // down the column to a grass cell with open air above it: through tree
-    // tops and flowers (grass grows in their shade too) and past anything
-    // overhead (a branch, a block put up above the ground), but not more
-    // than 2 m into solid ground
+    // An overhang and the ground below can both grow grass. Visit each
+    // exposed surface in the window, skipping homogeneous spans at once.
     var y = min(F.g.y, dims.y * 8 - 1);
-    var found = false;
-    var open = true;
-    var solid = 0;
-    let deep = i32(20u * P.resolution.w);
-    for (var k = 0; k < 768 && y >= max(F.g.w, 0) && solid < deep; k++) {
-        let c = vec3<i32>(x, y, z);
-        let b = c / 8;
-        let ge = group_entry(b / 4, dims);
-        if (ge == 0u) { y = (b.y / 4) * 32 - 1; open = true; solid = 0; continue; }
-        let e = page_entry(ge, b);
-        if (e == 0u) { y = b.y * 8 - 1; open = true; solid = 0; continue; }
-        let mat = cell_mat(e, c - b * 8);
-        let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-        if (!through && mat == MAT_GRASS && open) { found = true; break; }
-        open = through;
-        solid = select(solid + 1, 0, through);
-        y -= 1;
-    }
-    if (!found) { return; }
-    let root = vec3<f32>(base.x, f32(y + 1), base.y);
-    // sun visibility from just above the ground
-    let sun = normalize(P.sun_dir.xyz);
-    let sh = trace(root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5, sun, u32(P.grid_dims.w) / 2u);
-    let lit = select(1u, 0u, sh.hit);
-    if (atomicAdd(&draw_args[12], 1u) >= F.c.y) { return; }
-    // Near and far draw lists grow from opposite ends of the same allocation.
-    // Allow for camera movement before the next scan when picking the list.
-    var slot: u32;
-    if (d > 4.2 * F.a.w + f32(F.k.y) + 2.0) {
-        slot = F.c.y - 1u - atomicAdd(&draw_args[9], 1u);
-    } else {
-        slot = atomicAdd(&draw_args[5], 1u);
-    }
-    // w: height (1/16 cells, 12 bits) << 12 | lit << 11 | draw distance (11 bits)
     let dm = f32(P.resolution.w);
     let h = dm * (0.6 + 0.9 * rnd(&s) * rnd(&s));
     let hq = u32(clamp(h * 16.0, 1.0, 4095.0));
-    grass[slot] = vec4<f32>(root, f32((hq << 12u) | (lit << 11u) | reach));
+    let above = mat_at(vec3<i32>(x, y + 1, z), dims, 0u);
+    var open = above == 0u || (u32(palette[above].w) & MAT_FLAG_FOLIAGE) != 0u;
+    while (y >= max(F.g.w, 0)) {
+        let c = vec3<i32>(x, y, z);
+        let b = c / 8;
+        let ge = group_entry(b / 4, dims);
+        if (ge == 0u) { y = (b.y / 4) * 32 - 1; open = true; continue; }
+        let e = page_entry(ge, b);
+        if (e == 0u) { y = b.y * 8 - 1; open = true; continue; }
+        let mat = cell_mat(e, c - b * 8);
+        let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
+        if (mat == MAT_GRASS && open) { emit_grass(vec3<f32>(base.x, f32(y + 1), base.y), d, reach, hq); }
+        open = through;
+        if ((ge & UNIFORM_BIT) != 0u) { y = (b.y / 4) * 32 - 1; }
+        else if ((e & UNIFORM_BIT) != 0u) { y = b.y * 8 - 1; }
+        else { y -= 1; }
+    }
 }

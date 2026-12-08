@@ -47,6 +47,107 @@ pub enum Scene {
     /// Built by code, not by a generator: nothing is regenerated, so a
     /// checkpoint holds every chunk ([`crate::save::write_checkpoint`]).
     Stored,
+    /// A game's own generator, registered with [`register_generator`]
+    /// (`slot` is its place in the registration order).
+    Custom { slot: u8 },
+}
+
+/// A game's own terrain: chunks as a pure function of the generator
+/// parameters (seed, voxel size, world size) and the chunk coordinates, so
+/// chunks can be made in any order and on any thread, and a save only stores
+/// what changed since. Register it with [`register_generator`] and build the
+/// world with [`generate_world`] from the [`GenParams`] it returns.
+pub trait Generator: Send + Sync {
+    /// Stable key, ASCII letters, digits and '_': saves refer to the
+    /// generator by it.
+    fn key(&self) -> &str;
+    /// Raise it whenever what the generator makes changes: a save made with
+    /// another version is refused, as its base terrain would not match.
+    fn version(&self) -> u32;
+    /// The chunk at chunk coordinates `c` (its cells start at `c * CHUNK`).
+    /// [`chunk_from_fn`] builds one from a function of the cell.
+    fn chunk(&self, p: &GenParams, c: IVec3) -> Chunk;
+}
+
+static GENERATORS: std::sync::RwLock<Vec<std::sync::Arc<dyn Generator>>> = std::sync::RwLock::new(Vec::new());
+
+/// Add a generator and return the scene that builds with it. Register
+/// generators at start-up, before a save is loaded; registering the same key
+/// again returns the scene it already has.
+pub fn register_generator(g: impl Generator + 'static) -> Result<Scene, String> {
+    let key = g.key().to_string();
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!("generator key '{key}' must be ASCII letters, digits and '_'"));
+    }
+    let mut all = GENERATORS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = all.iter().position(|o| o.key() == key) {
+        return Ok(Scene::Custom { slot: i as u8 });
+    }
+    if all.len() >= 64 {
+        return Err("at most 64 generators can be registered".into());
+    }
+    all.push(std::sync::Arc::new(g));
+    Ok(Scene::Custom { slot: (all.len() - 1) as u8 })
+}
+
+/// The registered generator of a scene.
+pub fn generator(scene: Scene) -> Option<std::sync::Arc<dyn Generator>> {
+    let Scene::Custom { slot } = scene else { return None };
+    GENERATORS.read().unwrap_or_else(|e| e.into_inner()).get(slot as usize).cloned()
+}
+
+/// The scene of the registered generator with this key.
+pub fn generator_scene(key: &str) -> Option<Scene> {
+    GENERATORS.read().unwrap_or_else(|e| e.into_inner()).iter().position(|g| g.key() == key).map(|i| Scene::Custom { slot: i as u8 })
+}
+
+/// What [`chunk_from_fn`] does with one 8³ brick.
+pub enum BrickFill<C> {
+    /// The whole brick is this material: no cell is asked.
+    Uniform(MaterialId),
+    /// Ask for every cell, with what was worked out for the brick (ground
+    /// heights of its columns, say).
+    Cells(C),
+}
+
+/// A chunk from a function of the global cell. `brick` is asked first for
+/// every 8³ brick (its minimum corner): [`BrickFill::Uniform`] fills it
+/// without asking `cell`, which keeps air above the ground and solid rock
+/// below it cheap at fine voxel sizes; [`BrickFill::Cells`] hands what it
+/// computed once for the brick to `cell` for each of its 512 cells.
+pub fn chunk_from_fn<C>(c: IVec3, brick: impl Fn(IVec3) -> BrickFill<C>, cell: impl Fn(&C, IVec3) -> MaterialId) -> Chunk {
+    let mut chunk = Chunk::default();
+    let base = c * CHUNK;
+    for bz in 0..4 {
+        for by in 0..4 {
+            for bx in 0..4 {
+                let o = base + IVec3::new(bx, by, bz) * BRICK;
+                let slot = (bx + by * 4 + bz * 16) as usize;
+                let ctx = match brick(o) {
+                    BrickFill::Uniform(m) => {
+                        if m != AIR {
+                            *chunk.brick_mut(slot) = Brick::Uniform(m);
+                        }
+                        continue;
+                    }
+                    BrickFill::Cells(ctx) => ctx,
+                };
+                let mut d = Box::new([AIR; CELLS_PER_BRICK]);
+                for lz in 0..BRICK {
+                    for ly in 0..BRICK {
+                        for lx in 0..BRICK {
+                            d[(lx + ly * BRICK + lz * BRICK * BRICK) as usize] = cell(&ctx, o + IVec3::new(lx, ly, lz));
+                        }
+                    }
+                }
+                let mut b = Brick::Mixed(d);
+                b.compact();
+                *chunk.brick_mut(slot) = b;
+            }
+        }
+    }
+    chunk.compact();
+    chunk
 }
 
 impl Scene {
@@ -58,6 +159,7 @@ impl Scene {
             Scene::Specimens { bare: false } => 3,
             Scene::Specimens { bare: true } => 4,
             Scene::Stored => 5,
+            Scene::Custom { slot } => 64 + slot.min(63),
         }
     }
     pub fn from_id(id: u8) -> Option<Self> {
@@ -68,6 +170,7 @@ impl Scene {
             3 => Some(Scene::Specimens { bare: false }),
             4 => Some(Scene::Specimens { bare: true }),
             5 => Some(Scene::Stored),
+            64..=127 => Some(Scene::Custom { slot: id - 64 }),
             _ => None,
         }
     }
@@ -129,6 +232,12 @@ impl GenParams {
     /// The forest scene at `res` (12.8 × 6.4 × 6.4 m, the model is 5.6 m high).
     pub fn forest(res: i32) -> Self {
         Self { chunks: IVec3::new(4, 2, 2) * res, res, trees: false, bridge: false, scene: Scene::Forest, water_level: 0, ..Self::default() }
+    }
+
+    /// A world of `chunks` made by a registered generator's `scene` (see
+    /// [`register_generator`]), at `res` cells per 10 cm.
+    pub fn custom(scene: Scene, seed: u32, chunks: IVec3, res: i32) -> Self {
+        Self { seed, chunks, res, trees: false, bridge: false, scene, water_level: 0 }
     }
 
     /// The specimen row at `res`: 18 trees 7–13 m apart on flat ground, 12.8 m
@@ -285,16 +394,24 @@ fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32)
     }
 }
 
-/// Generate one chunk purely from global coordinates.
-type Heights = [[(i32, MaterialId); CHUNK as usize]; CHUNK as usize];
+struct Heights {
+    surface: [[(i32, MaterialId); CHUNK as usize]; CHUNK as usize],
+    brick_range: [[(i32, i32); 4]; 4],
+    top: i32,
+}
 
 /// Terrain heights of one 32×32 chunk column (shared by every chunk above it).
 fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
-    let mut heights = Box::new([[(0i32, AIR); CHUNK as usize]; CHUNK as usize]);
+    let mut heights = Box::new(Heights { surface: [[(0, AIR); CHUNK as usize]; CHUNK as usize], brick_range: [[(i32::MAX, i32::MIN); 4]; 4], top: i32::MIN });
     let streams: Vec<StreamAt> = (0..CHUNK).map(|lx| stream_at(p, cx * CHUNK + lx)).collect();
     for lz in 0..CHUNK {
         for lx in 0..CHUNK {
-            heights[lz as usize][lx as usize] = column_at(p, cx * CHUNK + lx, cz * CHUNK + lz, &streams[lx as usize]);
+            let cell = column_at(p, cx * CHUNK + lx, cz * CHUNK + lz, &streams[lx as usize]);
+            heights.surface[lz as usize][lx as usize] = cell;
+            let range = &mut heights.brick_range[(lz / BRICK) as usize][(lx / BRICK) as usize];
+            range.0 = range.0.min(cell.0);
+            range.1 = range.1.max(cell.0);
+            heights.top = heights.top.max(cell.0);
         }
     }
     heights
@@ -307,29 +424,25 @@ pub fn generate_chunk(p: &GenParams, c: IVec3) -> Chunk {
 fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
     let mut chunk = Chunk::default();
     let base = c * CHUNK;
-    let top = heights.iter().flatten().map(|h| h.0).max().unwrap_or(0);
-    if base.y >= top.max(p.wl()) {
+    if base.y >= heights.top.max(p.wl()) {
         return chunk; // all air
     }
     for bz in 0..4 {
         for by in 0..4 {
             for bx in 0..4 {
                 let y0 = base.y + by * BRICK;
-                let (mut hmin, mut hmax) = (i32::MAX, i32::MIN);
-                for lz in 0..BRICK {
-                    for lx in 0..BRICK {
-                        let (h, _) = heights[(bz * BRICK + lz) as usize][(bx * BRICK + lx) as usize];
-                        hmin = hmin.min(h);
-                        hmax = hmax.max(h);
-                    }
-                }
+                let (hmin, hmax) = heights.brick_range[bz as usize][bx as usize];
                 let slot = (bx + by * 4 + bz * 16) as usize;
-                if y0 + BRICK <= hmin - 8 * p.res && hash_free_stone(p, base, bx, by, bz) {
-                    *chunk.brick_mut(slot) = Brick::Uniform(STONE);
+                if y0 + BRICK <= hmin - 8 * p.res {
+                    *chunk.brick_mut(slot) = deep_brick(p, base + IVec3::new(bx, by, bz) * BRICK);
                     continue;
                 }
                 if y0 >= hmax.max(p.wl()) {
                     continue; // empty
+                }
+                if y0 >= hmax && y0 + BRICK <= p.wl() {
+                    *chunk.brick_mut(slot) = Brick::Uniform(WATER);
+                    continue;
                 }
                 let mut d = Box::new([AIR; CELLS_PER_BRICK]);
                 for lz in 0..BRICK {
@@ -337,7 +450,7 @@ fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
                         for lx in 0..BRICK {
                             let gx = base.x + bx * BRICK + lx;
                             let gz = base.z + bz * BRICK + lz;
-                            let (h, top) = heights[(bz * BRICK + lz) as usize][(bx * BRICK + lx) as usize];
+                            let (h, top) = heights.surface[(bz * BRICK + lz) as usize][(bx * BRICK + lx) as usize];
                             d[(lx + ly * BRICK + lz * BRICK * BRICK) as usize] = cell_material(p, y0 + ly, h, top, gx, gz);
                         }
                     }
@@ -355,24 +468,42 @@ fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
 /// Sparse gravel pockets (in 10 cm units, so they keep their size at any resolution).
 fn gravel(p: &GenParams, x: i32, y: i32, z: i32) -> bool {
     let r = p.res;
-    hash2(p.seed ^ 0x51, x.div_euclid(3 * r) + y.div_euclid(r) * 7, z.div_euclid(3 * r)).is_multiple_of(97)
+    gravel_block(p.seed, x.div_euclid(3 * r), y.div_euclid(r), z.div_euclid(3 * r))
 }
 
-fn hash_free_stone(p: &GenParams, base: IVec3, bx: i32, by: i32, bz: i32) -> bool {
-    // gravel is constant over (3 × 1 × 3) 10 cm blocks: test each block the brick touches once
+fn gravel_block(seed: u32, x: i32, y: i32, z: i32) -> bool {
+    hash2(seed ^ 0x51, x + y * 7, z).is_multiple_of(97)
+}
+
+fn deep_brick(p: &GenParams, o: IVec3) -> Brick {
+    // Gravel is constant over 3 × 1 × 3 decimetres. Fill the intersecting
+    // runs directly so a single vein doesn't require 512 material queries.
     let r = p.res;
-    let o = base + IVec3::new(bx, by, bz) * BRICK;
+    let mut cells = None;
+    let block = IVec3::new(3 * r, r, 3 * r);
     let span = |a: i32, d: i32| a.div_euclid(d)..=(a + BRICK - 1).div_euclid(d);
     for kz in span(o.z, 3 * r) {
         for ky in span(o.y, r) {
             for kx in span(o.x, 3 * r) {
-                if hash2(p.seed ^ 0x51, kx + ky * 7, kz).is_multiple_of(97) {
-                    return false;
+                if gravel_block(p.seed, kx, ky, kz) {
+                    let start = IVec3::new(kx, ky, kz) * block - o;
+                    let lo = start.max(IVec3::ZERO);
+                    let hi = (start + block).min(IVec3::splat(BRICK));
+                    let d = cells.get_or_insert_with(|| Box::new([STONE; CELLS_PER_BRICK]));
+                    for z in lo.z..hi.z {
+                        for y in lo.y..hi.y {
+                            let row = BRICK * (y + BRICK * z);
+                            d[(row + lo.x) as usize..(row + hi.x) as usize].fill(GRAVEL);
+                        }
+                    }
                 }
             }
         }
     }
-    true
+    let Some(d) = cells else { return Brick::Uniform(STONE) };
+    let mut b = Brick::Mixed(d);
+    b.compact();
+    b
 }
 
 /// The chunks `keep` picks of one column, with trees, compacted (`None` for
@@ -413,6 +544,15 @@ pub fn generate_world(p: &GenParams) -> World {
     if p.scene == Scene::Forest {
         return forest_world(p);
     }
+    if let Scene::Custom { .. } = p.scene {
+        let mut w = World::new();
+        w.mark_all_dirty();
+        let coords: Vec<IVec3> = (0..p.chunks.z).flat_map(|z| (0..p.chunks.y).flat_map(move |y| (0..p.chunks.x).map(move |x| IVec3::new(x, y, z)))).collect();
+        for (c, ch) in generate_chunks(p, &coords).unwrap_or_default() {
+            w.insert_chunk(c, ch);
+        }
+        return w;
+    }
     let mut w = World::new();
     w.mark_all_dirty();
     // chunk columns are independent pure functions of (seed, version, coords):
@@ -433,7 +573,6 @@ pub fn generate_world(p: &GenParams) -> World {
     if p.bridge {
         place_bridge(p, &mut w);
     }
-    w.compact_all();
     w
 }
 
@@ -443,6 +582,12 @@ pub fn generate_world(p: &GenParams) -> World {
 /// bridge built there (its posts read the terrain around them). None for the
 /// acceptance scene.
 pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Chunk)>> {
+    if let Scene::Custom { .. } = p.scene {
+        // chunks are independent: made on all cores, returned in the order asked
+        let g = generator(p.scene)?;
+        let chunks = par_map(coords, |&c| g.chunk(p, c));
+        return Some(coords.iter().copied().zip(chunks).collect());
+    }
     if p.scene != Scene::Landscape {
         return None;
     }
@@ -476,13 +621,11 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
             }
         }
         place_bridge(p, &mut w);
-        w.compact_all();
         for &c in coords.iter().filter(|&&c| in_bridge(c)) {
             out.push((c, w.chunks.remove(&c)?));
         }
     }
-    // the rest: only the wanted chunks of each column (as generate_world:
-    // compacted per column, then once more by compact_all)
+    // Other columns were already compacted by column_chunks.
     let mut cols: Vec<(i32, i32)> = coords.iter().filter(|&&c| !in_bridge(c)).map(|c| (c.x, c.z)).collect();
     cols.sort_unstable_by_key(|&(x, z)| (z, x));
     cols.dedup();
@@ -494,8 +637,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
     });
     for (&(cx, cz), chunks) in cols.iter().zip(parts) {
         for (cy, ch) in chunks.into_iter().enumerate() {
-            if let Some(mut ch) = ch {
-                ch.compact();
+            if let Some(ch) = ch {
                 out.push((IVec3::new(cx, cy as i32, cz), ch));
             }
         }
@@ -709,6 +851,19 @@ fn place_bridge(p: &GenParams, w: &mut World) {
             }
         }
     }
+    // Only the posts, deck and headroom can have changed since column compaction.
+    let chunk_size = IVec3::splat(CHUNK);
+    let lo = IVec3::new(x0, deck_y.min(0), zc - half_span).div_euclid(chunk_size);
+    let hi = IVec3::new(x1 - 1, deck_y + 20 * r - 1, zc + half_span).div_euclid(chunk_size);
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                if let Some(chunk) = w.chunks.get_mut(&IVec3::new(x, y, z)) {
+                    chunk.compact();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -738,6 +893,29 @@ mod tests {
         assert!(!counts.contains_key(&WATER));
     }
     use super::*;
+
+    #[test]
+    fn deep_bricks_match_gravel_at_every_resolution() {
+        for res in [1, 2, 4, 8] {
+            let p = GenParams { res, ..Default::default() };
+            let kx = (-4096..0).find(|&x| gravel_block(p.seed, x, -3, 2)).unwrap();
+            let vein = IVec3::new(kx * 3, -3, 6) * res;
+            let first = vein.div_euclid(IVec3::splat(BRICK)) * BRICK;
+            let mut gravel_cells = 0;
+            for bx in -1..=4 {
+                let o = first + IVec3::X * bx * BRICK;
+                let brick = deep_brick(&p, o);
+                for i in 0..CELLS_PER_BRICK {
+                    let k = i as i32;
+                    let c = o + IVec3::new(k % BRICK, k / BRICK % BRICK, k / (BRICK * BRICK));
+                    let mat = if gravel(&p, c.x, c.y, c.z) { GRAVEL } else { STONE };
+                    assert_eq!(brick.get(i), mat);
+                    gravel_cells += usize::from(mat == GRAVEL);
+                }
+            }
+            assert!(gravel_cells > 0);
+        }
+    }
 
     /// P05-T01: generation order must not change content or shared faces.
     #[test]

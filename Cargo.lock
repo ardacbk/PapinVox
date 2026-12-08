@@ -2287,6 +2287,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tobj"
+version = "4.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6eb8e04167c1c0c76b5de63226fd733485ad63ef71e40de31e16272f47b099e2"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2419,6 +2425,8 @@ version = "0.1.0"
 dependencies = [
  "glam 0.33.12",
  "rapier3d",
+ "smallvec",
+ "tobj",
 ]
 
 [[package]]

@@ -21,7 +21,7 @@ pub(crate) struct Bloom {
     sizes: Vec<(u32, u32)>,
     /// Prefilter reading the traced frame (TAA off) or the resolved one.
     pre_hdr: Option<wgpu::BindGroup>,
-    pre_taa: Option<wgpu::BindGroup>,
+    pre_taa: Option<[wgpu::BindGroup; 2]>,
     downs: Vec<wgpu::BindGroup>,
     /// From the smallest level up.
     ups: Vec<wgpu::BindGroup>,
@@ -108,7 +108,7 @@ impl Bloom {
 
     /// (Re)make the chain for an output of `size`, reading `hdr` (TAA off) or
     /// `resolved` (TAA on).
-    pub fn bind(&mut self, device: &wgpu::Device, size: (u32, u32), hdr: &wgpu::TextureView, resolved: &wgpu::TextureView, sampler: &wgpu::Sampler) {
+    pub fn bind(&mut self, device: &wgpu::Device, size: (u32, u32), hdr: &wgpu::TextureView, resolved: &[wgpu::TextureView; 2], sampler: &wgpu::Sampler) {
         self.sizes = (0..LEVELS).map(|i| ((size.0 >> (i + 1)).max(1), (size.1 >> (i + 1)).max(1))).collect();
         let make = |label, (w, h): (u32, u32)| {
             device
@@ -140,7 +140,7 @@ impl Bloom {
             })
         };
         self.pre_hdr = Some(bg(hdr, &downs[0], hdr));
-        self.pre_taa = Some(bg(resolved, &downs[0], resolved));
+        self.pre_taa = Some(resolved.each_ref().map(|view| bg(view, &downs[0], view)));
         self.downs = (1..LEVELS).map(|i| bg(&downs[i - 1], &downs[i], &downs[i - 1])).collect();
         self.ups = (0..LEVELS - 1)
             .rev()
@@ -165,10 +165,14 @@ impl Bloom {
         queue.write_buffer(&self.strength, 0, bytemuck::cast_slice(&[strength / LEVELS as f32, 0.0, 0.0, 0.0]));
     }
 
-    pub fn run(&self, cp: &mut wgpu::ComputePass<'_>, from_taa: bool) {
+    pub fn run(&self, cp: &mut wgpu::ComputePass<'_>, taa: Option<usize>) {
         let dispatch = |cp: &mut wgpu::ComputePass<'_>, (w, h): (u32, u32)| cp.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         cp.set_pipeline(&self.prefilter);
-        cp.set_bind_group(0, if from_taa { self.pre_taa.as_ref() } else { self.pre_hdr.as_ref() }, &[]);
+        let source = match taa {
+            Some(i) => self.pre_taa.as_ref().map(|groups| &groups[i]),
+            None => self.pre_hdr.as_ref(),
+        };
+        cp.set_bind_group(0, source, &[]);
         dispatch(cp, self.sizes[0]);
         cp.set_pipeline(&self.down);
         for (i, bg) in self.downs.iter().enumerate() {

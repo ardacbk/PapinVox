@@ -129,6 +129,10 @@ impl PackedBrick {
         if !may_contain(words, water) {
             return filled;
         }
+        // With one palette entry every occupied cell is water.
+        if hdr & 0xFF == 0 {
+            return 0;
+        }
         filled - (0..CELLS_PER_BRICK).filter(|&i| decode(words, i) == water).count() as u32
     }
 

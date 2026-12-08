@@ -16,6 +16,7 @@
 //!   P counters
 
 mod bench;
+mod import;
 mod offline;
 mod play;
 mod scene_shots;
@@ -78,6 +79,10 @@ impl App {
         let t = Instant::now();
         let world = generate_world(&params);
         let gen_ms = t.elapsed().as_secs_f32() * 1000.0;
+        Self::from_world(params, world, gen_ms)
+    }
+
+    fn from_world(params: GenParams, world: voxel_core::world::World, gen_ms: f32) -> Self {
         let s = world.stats();
         let t = Instant::now();
         let mut e = Engine::with_chunks(world, params.chunks);
@@ -102,7 +107,7 @@ impl App {
         e.camera = match params.scene {
             Scene::Acceptance => acceptance_camera(params.res),
             Scene::Forest => forest_camera(params.res),
-            Scene::Landscape | Scene::Stored => bridge_camera(&params),
+            Scene::Landscape | Scene::Stored | Scene::Custom { .. } => bridge_camera(&params),
             Scene::Specimens { .. } => Camera::look_at(
                 Vec3::new(size.x * 0.5, 4.0 * 10.0 * params.res as f32, -2.0),
                 Vec3::new(size.x * 0.5, 2.5 * 10.0 * params.res as f32, size.z * 0.5),
@@ -110,6 +115,7 @@ impl App {
             ),
         };
         e.controls.brush = 3 * params.res;
+        e.controls.cube_brush = true;
         let demo = Demo {
             params,
             frame_times: Vec::with_capacity(512),
@@ -153,7 +159,11 @@ impl Demo {
                 format!("{:.0} FPS  {avg:.2} ms (p95 {p95:.2})", if avg > 0.0 { 1000.0 / avg } else { 0.0 }),
                 format!("trace {}x{}  upload {} B", g.internal_size.0, g.internal_size.1, g.upload_bytes),
                 format!("at {:.1}, {:.1}, {:.1} m  {}", p.x, p.y, p.z, if e.player.is_some() { "walking" } else { "flying" }),
-                format!("{mat}  brush r={}{}", c.brush, if c.cube_brush { " cube" } else { "" }),
+                if selected == voxel_core::material::ids::WATER {
+                    "Water  right click to spray".into()
+                } else {
+                    format!("{mat}  {} r={}  (B: shape)", if c.cube_brush { "cube" } else { "sphere" }, c.brush)
+                },
                 format!("rev {}  falling {} (broken off {})", e.sim.world.revision, e.sim.bodies.len(), e.sim.counters.detached_clusters),
             ];
             let mode = modes[e.settings.debug_mode as usize % modes.len()];
@@ -172,9 +182,11 @@ impl Demo {
 
 impl Game for Demo {
     fn frame(&mut self, e: &mut Engine, dt: f32) {
-        self.frame_times.push(dt * 1000.0);
         if self.show_panel && !e.paused() {
+            self.frame_times.push(dt * 1000.0);
             self.info_panel(e);
+        } else {
+            self.frame_times.clear();
         }
     }
 
@@ -199,7 +211,8 @@ impl Game for Demo {
     }
 
     fn key(&mut self, e: &mut Engine, code: KeyCode, pressed: bool) {
-        if !pressed {
+        // Ctrl+key belongs to the built-in undo, copy and paste
+        if !pressed || e.ctrl_held() {
             return;
         }
         let s = &mut e.settings;
@@ -328,6 +341,17 @@ fn main() {
     // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm); default 2.5 cm
     let r = args.iter().position(|a| a == "--res").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_RES);
     voxel_core::set_res(r);
+    let mut imported = import::from_args(&args).unwrap_or_else(|e| {
+        eprintln!("Import failed: {e}");
+        std::process::exit(1)
+    });
+    if let (Some(app), Some(i)) = (imported.as_mut(), args.iter().position(|a| a == "--shot")) {
+        let dir = args.get(i + 1).map(String::as_str).unwrap_or("shots");
+        std::fs::create_dir_all(dir).expect("screenshot directory");
+        let cam = app.e.camera.clone();
+        Stills::new(app).take(app, &format!("{dir}/import"), &cam);
+        return;
+    }
     if args.iter().any(|a| a == "--bench") {
         bench();
         return;
@@ -375,7 +399,10 @@ fn main() {
     let acceptance = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "acceptance");
     let forest = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "forest");
     let trees = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "trees");
-    let mut app = if acceptance {
+    let is_import = imported.is_some();
+    let mut app = if let Some(app) = imported {
+        app
+    } else if acceptance {
         App::with_params(GenParams::acceptance(r))
     } else if trees {
         App::with_params(GenParams::specimens(r, false))
@@ -397,7 +424,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(if r >= 8 { 0.67f32 } else { 1.0 })
         .clamp(0.25, 1.0);
-    if acceptance && !args.iter().any(|a| a == "--free") {
+    if !is_import && acceptance && !args.iter().any(|a| a == "--free") {
         for c in voxel_core::scenario::acceptance_commands(r) {
             app.e.sim.submit_timed(c);
         }
@@ -411,7 +438,9 @@ fn main() {
         );
     }
     // on foot from the start (F: free camera)
-    app.e.walk_from_camera();
+    if !is_import {
+        app.e.walk_from_camera();
+    }
     let config = Config {
         title: "PapinVox v0.1".into(),
         res: r,

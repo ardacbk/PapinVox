@@ -39,7 +39,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 9; // v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 11; // v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -343,6 +343,10 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
     o.u8(p.trees as u8);
     o.u8(p.bridge as u8);
     o.u8(p.scene.id());
+    if let Some(g) = crate::gen::generator(p.scene) {
+        o.str(g.key());
+        o.u32(g.version());
+    }
     o.u64(sim.tick);
     let custom = crate::material::registered_keys();
     o.len(custom.len());
@@ -455,6 +459,13 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
     for &(_, ready) in &jobs {
         o.u8(ready as u8);
     }
+    // burning blocks (v10)
+    let fire = sim.fire.blocks();
+    o.len(fire.len());
+    for (b, out) in fire {
+        o.ivec(b);
+        o.u64(out);
+    }
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -517,6 +528,16 @@ fn header(i: &mut In, ver: u32) -> R<(GenParams, u64, Vec<u8>)> {
     }
     let mut p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0, ..GenParams::default() };
     p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
+    if let crate::gen::Scene::Custom { .. } = p.scene {
+        // the generator by key: it may have another slot in this run
+        let (key, v) = (i.str()?, i.u32()?);
+        p.scene =
+            crate::gen::generator_scene(&key).ok_or(format!("the save was made by generator '{key}', which is not registered (the file was not changed)"))?;
+        let now = crate::gen::generator(p.scene).map_or(0, |g| g.version());
+        if now != v {
+            return Err(format!("unsupported save: generator '{key}' v{v}, this build has v{now}; the file was not changed"));
+        }
+    }
     let tick = i.u64()?;
     if ver >= 8 {
         // every material the save uses must have the same id now
@@ -701,6 +722,13 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             j.3 = i.u8()? != 0;
         }
     }
+    let mut fire = vec![];
+    if ver >= 10 {
+        let n = i.len(20)?;
+        for _ in 0..n {
+            fire.push((i.ivec()?, i.u64()?));
+        }
+    }
     if i.at != i.b.len() {
         return Err("extra bytes at the end of the save".into());
     }
@@ -777,6 +805,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     sim.physics = physics;
     sim.support_on_place = support_on_place;
     sim.bodies = bodies;
+    sim.fire = crate::fire::Fire::from_blocks(fire);
     sim.log = log;
     for c in queue {
         sim.submit_timed(c);
@@ -929,9 +958,10 @@ mod tests {
         }
         let v4 = write_checkpoint(&sim, &p);
         // v3 = the same layout without the trailing search and flight counts,
-        // the body pattern anchors (a count, then 12 bytes a body) and the
-        // ready flags of the searches (a count, no search)
-        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4;
+        // the body pattern anchors (a count, then 12 bytes a body), the
+        // ready flags of the searches (a count, no search) and the burning
+        // blocks (v10: a count, no fire)
+        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4;
         let end = v4.len() - 8;
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());

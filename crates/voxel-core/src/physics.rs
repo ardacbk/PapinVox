@@ -899,6 +899,29 @@ impl Physics {
         }
     }
 
+    /// A blast at `at` (global cells) throws every body whose centre of mass
+    /// is within `reach` cells away from it, at up to `speed` m/s at the
+    /// centre falling off linearly to zero at the reach, with a little spin
+    /// from where the push lands on the body.
+    pub fn blast(&mut self, at: Vec3, reach: f32, speed: f32) {
+        let centre = at * cell_m();
+        let reach_m = reach * cell_m();
+        for h in self.handles.values() {
+            let Some(rb) = self.pw.bodies.get_mut(h.rb) else { continue };
+            let com = rb.center_of_mass();
+            let off = com - centre;
+            let d = off.length();
+            if d >= reach_m {
+                continue;
+            }
+            let dir = if d > 1e-4 { off / d } else { Vec3::Y };
+            let v = speed * (1.0 - d / reach_m);
+            // pushed a little below the centre of mass, so pieces tumble
+            let point = com - dir * 0.05 - Vec3::Y * 0.05;
+            rb.apply_impulse_at_point(dir * v * rb.mass(), point, true);
+        }
+    }
+
     /// Is this cell's brick mirrored into the terrain collider?
     pub fn mirrors(&self, p: IVec3) -> bool {
         self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK * crate::res()))))

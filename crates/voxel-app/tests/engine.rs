@@ -81,6 +81,138 @@ fn the_builtin_controls_dig_where_the_crosshair_is() {
     assert!(!e.input.captured);
 }
 
+/// Ctrl+click marks two corners, Ctrl+C copies, Ctrl+R turns and Ctrl+V
+/// stamps the copy on the surface under the crosshair; Ctrl+Z takes it back.
+#[test]
+fn the_builtin_controls_copy_turn_and_paste() {
+    let mut e = floor();
+    e.edit(EditShape::Box { min: IVec3::new(10, 5, 10), max: IVec3::new(13, 6, 11) }, ids::BRICK);
+    e.edit(EditShape::Cell(IVec3::new(10, 6, 10)), ids::LOG);
+    e.step(&mut ()); // the crosshair picks from the GPU mirror, updated in a step
+    e.history.clear();
+    e.input.captured = true;
+    let aim = |e: &mut Engine, x: f32, z: f32| e.camera = Camera::look_at(Vec3::new(x, 20.0, z), Vec3::new(x, 0.0, z + 0.1), 70.0);
+    e.key(&mut (), KeyCode::ControlLeft, true);
+    aim(&mut e, 10.5, 10.5);
+    e.mouse(&mut (), MouseButton::Left, true);
+    e.mouse(&mut (), MouseButton::Left, false);
+    aim(&mut e, 12.5, 10.5);
+    e.mouse(&mut (), MouseButton::Right, true);
+    e.mouse(&mut (), MouseButton::Right, false);
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(IVec3::new(12, 4, 10)), ids::STONE, "marking does not dig");
+    // the selection runs from the log's top down to the brick row
+    e.selection[1] = Some(IVec3::new(12, 5, 10));
+    e.key(&mut (), KeyCode::KeyC, true);
+    let p = e.clipboard.clone().expect("copied");
+    assert_eq!(p.size, IVec3::new(3, 2, 1));
+    e.key(&mut (), KeyCode::KeyR, true);
+    assert_eq!(e.clipboard.as_ref().unwrap().size, IVec3::new(1, 2, 3));
+    aim(&mut e, 40.5, 40.5);
+    e.key(&mut (), KeyCode::KeyV, true);
+    e.step(&mut ());
+    // turned a quarter: the row runs along z, centred on (40, 40), on the floor
+    assert_eq!(e.sim.world.material(IVec3::new(40, 5, 39)), ids::BRICK);
+    assert_eq!(e.sim.world.material(IVec3::new(40, 5, 41)), ids::BRICK);
+    assert_eq!(e.sim.world.material(IVec3::new(40, 6, 41)), ids::LOG);
+    e.key(&mut (), KeyCode::KeyZ, true);
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(IVec3::new(40, 5, 39)), AIR);
+}
+
+/// Ctrl+F sets fire to the planks under the crosshair: they glow as embers
+/// and, a while later, are gone; F alone still switches to flying.
+#[test]
+fn ctrl_f_sets_fire_to_planks() {
+    let mut e = floor();
+    e.edit(EditShape::Box { min: IVec3::new(38, 5, 38), max: IVec3::new(43, 6, 43) }, ids::PLANKS);
+    e.step(&mut ());
+    e.input.captured = true;
+    e.camera = Camera::look_at(Vec3::new(40.5, 20.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
+    e.key(&mut (), KeyCode::ControlLeft, true);
+    let walking = e.player.is_some();
+    e.key(&mut (), KeyCode::KeyF, true);
+    assert_eq!(e.player.is_some(), walking, "Ctrl+F does not switch to flying");
+    e.key(&mut (), KeyCode::ControlLeft, false);
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(IVec3::new(40, 5, 40)), ids::EMBER);
+    for _ in 0..60 * 30 {
+        e.step(&mut ());
+    }
+    assert_eq!(e.sim.world.material(IVec3::new(40, 5, 40)), AIR, "burnt away");
+    assert!(e.sim.fire.is_empty());
+}
+
+#[test]
+fn tools_place_flush_and_spray_from_the_player() {
+    let mut e = floor();
+    e.camera = Camera::look_at(Vec3::new(40.5, 20.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
+    e.controls.cube_brush = true;
+    e.controls.brush = 2;
+    e.controls.materials = vec![ids::PLANKS, ids::WATER];
+    e.use_tool(false);
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(IVec3::new(40, 4, 40)), ids::STONE);
+    for y in 5..10 {
+        assert_eq!(e.sim.world.material(IVec3::new(40, y, 40)), ids::PLANKS);
+    }
+    e.key(&mut (), KeyCode::Digit0, true);
+    e.step(&mut ());
+    assert!(!e.sim.fire.is_empty());
+
+    // Fire a jet at a wall. It must travel through the air and land in
+    // front of the wall, including when loaded between launch and impact.
+    e.controls.selected = 1;
+    e.camera = Camera::look_at(Vec3::new(61.5, 14.0, 40.5), Vec3::new(71.5, 15.0, 40.5), 70.0);
+    e.use_tool(false);
+    e.step(&mut ());
+    assert_eq!(e.sim.water.flights.len(), 1);
+    let f = e.sim.water.flights[0];
+    assert_eq!(f.from, e.camera.pos);
+    assert!(f.to.x < voxel_core::water::wcell(IVec3::new(70, 0, 0)).x);
+    assert_eq!(e.sim.water.airborne(), i64::from(f.units));
+    let params = GenParams { chunks: IVec3::new(3, 2, 3), scene: voxel_core::gen::Scene::Stored, ..Default::default() };
+    let bytes = voxel_core::save::write_checkpoint(&e.sim, &params);
+    let (mut loaded, _) = voxel_core::save::read_checkpoint(&bytes).unwrap();
+    while e.sim.tick <= f.land {
+        e.step(&mut ());
+        loaded.step();
+    }
+    assert_eq!(e.sim.water.airborne(), 0);
+    assert_eq!(e.sim.water.total, i64::from(f.units));
+    assert!(e.sim.water.balanced());
+    assert_eq!(e.sim.water.state_hash(), loaded.water.state_hash());
+
+    // A shot out of the loaded world still has a visible flight and leaves
+    // the water balance when it expires, without accumulating at the edge.
+    e.camera = Camera::look_at(Vec3::new(1.5, 16.0, 40.5), Vec3::new(-3.0, 17.0, 40.5), 70.0);
+    e.use_tool(false);
+    e.step(&mut ());
+    let outbound = e.sim.water.flights[0];
+    assert_eq!(e.sim.water.airborne(), i64::from(outbound.units));
+    while e.sim.tick <= outbound.land {
+        e.step(&mut ());
+    }
+    assert_eq!(e.sim.water.airborne(), 0);
+    assert_eq!(e.sim.water.sinks, i64::from(outbound.units));
+    assert!(e.sim.water.balanced());
+}
+
+/// The middle button sets off a blast where the crosshair is.
+#[test]
+fn a_middle_click_blasts_a_crater() {
+    let mut e = floor();
+    e.input.captured = true;
+    e.camera = Camera::look_at(Vec3::new(40.5, 20.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
+    e.controls.blast_m = 0.5;
+    e.mouse(&mut (), MouseButton::Middle, true);
+    e.mouse(&mut (), MouseButton::Middle, false);
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(IVec3::new(40, 4, 40)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(40, 0, 40)), ids::STONE, "stone holds beyond half the radius");
+    assert_eq!(e.history.len(), 1);
+}
+
 #[test]
 fn held_edit_repeats_on_the_loaded_clock() {
     let mut e = floor();
@@ -133,6 +265,235 @@ fn capture_view(off: &mut voxel_app::Offscreen, camera: &Camera, sun_dir: Vec3, 
 }
 
 #[test]
+fn stationary_taa_preserves_pixel_wide_detail_across_a_render_scale_change() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::new(4, 2, 2));
+    for x in 0..128 {
+        let material = if x % 2 == 0 { ids::SAND } else { ids::BARK_PINE };
+        world.fill_box(IVec3::new(x, 0, 32), IVec3::new(x + 1, 64, 33), material);
+    }
+    let size = (160, 96);
+    let Some(mut off) = render_test_world(world, size) else { return };
+    let camera = Camera::look_at(Vec3::new(64.0, 32.0, -16.0), Vec3::new(64.0, 32.0, 32.0), 90.0);
+    let view = off.texture().create_view(&Default::default());
+    let mut settings = voxel_render::FrameSettings {
+        shadows: false,
+        ao: false,
+        grass: false,
+        clouds: 0.0,
+        shafts: false,
+        bloom: false,
+        far_filter: false,
+        taa: false,
+        ..Default::default()
+    };
+    // At this distance each column projects to exactly one output pixel.
+    let contrast = |off: &voxel_app::Offscreen| {
+        let image = off.read_rgba();
+        let mut sum = 0u32;
+        for y in 32..64 {
+            for x in 32..63 {
+                let i = (y * size.0 as usize + x) * 4;
+                sum += u32::from(image[i].abs_diff(image[i + 4]));
+            }
+        }
+        sum as f32 / (32.0 * 31.0)
+    };
+    let draw = |off: &mut voxel_app::Offscreen, settings: &voxel_render::FrameSettings, frame| {
+        off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &camera, size.0 as f32 / size.1 as f32, settings, frame);
+    };
+    draw(&mut off, &settings, 0);
+    let reference = contrast(&off);
+    settings.taa = true;
+    for frame in 0..24 {
+        draw(&mut off, &settings, frame);
+    }
+    let native = contrast(&off);
+    off.gfx.renderer.render_scale = 0.75;
+    off.gfx.renderer.resize(&off.gfx.device, size);
+    draw(&mut off, &settings, 24);
+    let scaled = contrast(&off);
+    eprintln!("pixel-wide stripe contrast: reference {reference:.1}, native TAA {native:.1}, first scaled frame {scaled:.1}");
+    assert!(reference > 30.0 && native > 0.85 * reference);
+    assert!(scaled > 0.65 * reference);
+}
+
+#[test]
+fn sun_shafts_hold_still_without_temporal_accumulation() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::new(4, 2, 5));
+    world.fill_box(IVec3::ZERO, IVec3::new(128, 4, 160), ids::SAND);
+    for x in (0..128).step_by(12) {
+        world.fill_box(IVec3::new(x, 25, 24), IVec3::new(x + 5, 27, 112), ids::PLANKS);
+    }
+    let size = (128, 80);
+    let Some(mut off) = render_test_world(world, size) else { return };
+    let camera = Camera::look_at(Vec3::new(64.0, 14.0, 12.0), Vec3::new(64.0, 10.0, 120.0), 60.0);
+    let view = off.texture().create_view(&Default::default());
+    let capture = |off: &mut voxel_app::Offscreen, frame, shafts| {
+        let s = voxel_render::FrameSettings {
+            sun_dir: Vec3::new(0.16, 0.26, 1.0).normalize(),
+            shadows: true,
+            shafts,
+            grass: false,
+            clouds: 0.0,
+            taa: false,
+            bloom: false,
+            ..Default::default()
+        };
+        off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &camera, size.0 as f32 / size.1 as f32, &s, frame);
+        off.read_rgba()
+    };
+    let first = capture(&mut off, 0, true);
+    let next = capture(&mut off, 1, true);
+    let clear = capture(&mut off, 1, false);
+    let changed_pixels = |image: &[u8]| first.chunks_exact(4).zip(image.chunks_exact(4)).filter(|(a, b)| a != b).count();
+    let flicker = changed_pixels(&next);
+    let visible = changed_pixels(&clear);
+    eprintln!("static shaft scene: {flicker} pixels changed between frames, shafts visible on {visible}");
+    assert!(visible > 100);
+    assert_eq!(flicker, 0);
+}
+
+#[test]
+fn sealing_a_room_cuts_skylight_but_glowing_stone_lights_the_floor() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::splat(2));
+    world.fill_box(IVec3::splat(2), IVec3::splat(54), ids::STONE);
+    world.fill_box(IVec3::new(4, 4, 4), IVec3::new(52, 55, 52), AIR);
+    let mut engine = Engine::new(world).unwrap();
+    let mut off = match voxel_app::Offscreen::new(&mut engine, (96, 64), &Default::default()) {
+        Ok(off) => off,
+        Err(e) if e == "no GPU adapter" => return,
+        Err(e) => panic!("{e}"),
+    };
+    engine.camera = Camera::look_at(Vec3::new(28.5, 19.0, 15.0), Vec3::new(28.5, 4.0, 30.0), 50.0);
+    engine.settings =
+        voxel_render::FrameSettings { sun_dir: Vec3::Y, clouds: 0.0, taa: false, shafts: false, bloom: false, grass: false, ..Default::default() };
+    let mut floor_light = |engine: &mut Engine| {
+        let view = off.texture().create_view(&Default::default());
+        off.gfx.draw(engine, 1.0, 1.0 / 60.0, 0, &view);
+        let pixels = off.read_rgba();
+        let mut total = 0;
+        for y in 35..41 {
+            for x in 49..55 {
+                let i = (96 * y + x) * 4;
+                total += pixels[i..i + 3].iter().map(|&v| u32::from(v)).sum::<u32>();
+            }
+        }
+        total / 108
+    };
+    let open = floor_light(&mut engine);
+    engine.edit(EditShape::Box { min: IVec3::new(4, 49, 4), max: IVec3::new(52, 50, 52) }, ids::LEAVES);
+    engine.step(&mut ());
+    let canopy = floor_light(&mut engine);
+    engine.edit(EditShape::Box { min: IVec3::new(2, 52, 2), max: IVec3::splat(54) }, ids::STONE);
+    engine.step(&mut ());
+    let sealed = floor_light(&mut engine);
+    let door = EditShape::Box { min: IVec3::new(2, 4, 17), max: IVec3::new(4, 20, 40) };
+    engine.edit(door, AIR);
+    engine.step(&mut ());
+    let doorway = floor_light(&mut engine);
+    engine.edit(door, ids::STONE);
+    engine.step(&mut ());
+    assert_eq!(floor_light(&mut engine), sealed);
+    engine.edit(EditShape::Box { min: IVec3::new(32, 4, 28), max: IVec3::new(35, 9, 32) }, ids::GLOW);
+    engine.step(&mut ());
+    let lamp = floor_light(&mut engine);
+    eprintln!("floor RGB mean with bloom off: open {open}, canopy {canopy}, doorway {doorway}, sealed {sealed}, glowing stone {lamp}");
+    assert!(sealed >= 12 && sealed < open / 5 && doorway > sealed + 5 && doorway < open && lamp > sealed + 10);
+    assert!(canopy > sealed + 35 && canopy < open, "foliage transmits sky fill and casts a direct sun shadow");
+}
+
+#[test]
+fn wind_keeps_a_single_layer_of_leaves_connected() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::splat(2));
+    world.fill_box(IVec3::new(4, 4, 42), IVec3::new(60, 60, 43), ids::LEAVES);
+    let (w, h) = (483, 363);
+    let Some(mut off) = render_test_world(world, (w, h)) else { return };
+    let camera = Camera::look_at(Vec3::new(32.5, 32.5, -34.0), Vec3::new(32.5, 32.5, 42.0), 45.0);
+    let mut silhouettes = Vec::new();
+    for time in [0.0, 0.8, 2.4] {
+        // The depth view draws hit surfaces grey. Any blue sky here is a
+        // gap through the interior of the sheet, away from its silhouette.
+        let s = voxel_render::FrameSettings { debug_mode: 3, time, sway: 1.0, taa: false, bloom: false, clouds: 0.0, ..Default::default() };
+        let view = off.texture().create_view(&Default::default());
+        off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &camera, w as f32 / h as f32, &s, 0);
+        let rgba = off.read_rgba();
+        let sky: Vec<_> = rgba.chunks_exact(4).map(|p| p[2].saturating_sub(p[0]) > 15).collect();
+        let holes = (51..312).map(|y| sky[y * w as usize + 105..y * w as usize + 378].iter().filter(|&&s| s).count()).sum::<usize>();
+        assert_eq!(holes, 0, "sky pixels through touching leaves at {time} seconds");
+        silhouettes.push(sky);
+    }
+    assert!(silhouettes.windows(2).any(|pair| pair[0] != pair[1]), "the outer edge still moves in the wind");
+}
+
+#[test]
+fn rain_rings_reach_the_renderer_in_the_same_frame() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::new(8, 1, 8));
+    world.fill_box(IVec3::ZERO, IVec3::new(256, 2, 256), ids::STONE);
+    world.fill_box(IVec3::new(0, 2, 0), IVec3::new(256, 4, 256), ids::WATER);
+    let mut e = Engine::new(world).unwrap();
+    e.camera.pos = Vec3::new(128.0, 10.0, 128.0);
+    e.input.captured = true;
+    let digest = e.sim.digest();
+    e.settings.rain = 1.0;
+    e.frame(&mut (), 1.0 / 60.0);
+    assert!(!e.effects.impacts.is_empty());
+    for &[x, z, ..] in &e.effects.impacts {
+        assert_eq!(e.sim.world.material(IVec3::new(x.floor() as i32, 3, z.floor() as i32)), ids::WATER);
+    }
+    assert_eq!(digest, e.sim.digest());
+    e.effects.begin_frame();
+    e.settings.rain = 0.0;
+    e.frame(&mut (), 1.0 / 60.0);
+    assert!(e.effects.impacts.is_empty());
+}
+
+#[test]
+fn wind_sheds_leaves_only_from_a_canopy() {
+    use voxel_core::effects::Kind;
+    let mut e = floor();
+    e.camera.pos = Vec3::new(43.0, 12.0, 43.0);
+    e.input.captured = true;
+    let leaves = |e: &mut Engine| {
+        let mut count = 0;
+        for _ in 0..120 {
+            e.effects.begin_frame();
+            e.frame(&mut (), 1.0 / 60.0);
+            for leaf in e.effects.emitters.iter().filter(|e| e.kind == Kind::Leaf) {
+                assert_eq!(leaf.material, ids::LEAVES_PINK);
+                assert!((leaf.pos.y - 29.4).abs() < 0.01);
+                count += leaf.count;
+            }
+        }
+        count
+    };
+    assert_eq!(leaves(&mut e), 0);
+    e.edit(EditShape::Box { min: IVec3::new(0, 30, 0), max: IVec3::new(95, 32, 95) }, ids::LEAVES_PINK);
+    e.step(&mut ());
+    assert!(leaves(&mut e) > 0);
+    e.settings.sway = 0.0;
+    assert_eq!(leaves(&mut e), 0);
+}
+
+#[test]
+fn suspended_turf_keeps_blades_on_the_ground_below() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::new(3, 2, 3));
+    world.fill_box(IVec3::new(0, 4, 0), IVec3::new(96, 5, 96), ids::GRASS);
+    world.fill_box(IVec3::new(0, 22, 0), IVec3::new(96, 46, 96), ids::GRASS);
+    let Some(mut off) = render_test_world(world, (256, 144)) else { return };
+    let camera = Camera::look_at(Vec3::new(45.0, 11.0, 24.0), Vec3::new(45.0, 5.0, 44.0), 44.0);
+    let bare = capture_view(&mut off, &camera, Vec3::Y, false, false);
+    let grass = capture_view(&mut off, &camera, Vec3::Y, true, false);
+    let changed = bare.chunks_exact(4).zip(grass.chunks_exact(4)).skip(256 * 72).filter(|(a, b)| a != b).count();
+    assert!(changed > 100, "only {changed} blade pixels below suspended turf");
+}
+
+#[test]
 fn distant_grass_obeys_the_shadow_switch() {
     voxel_core::set_res(1);
     let mut world = World::with_chunks(IVec3::new(3, 2, 6));
@@ -158,6 +519,76 @@ fn distant_grass_obeys_the_shadow_switch() {
         })
         .count();
     assert!(visible >= 8, "{visible} distant blade pixels responded to shadows");
+}
+
+#[test]
+fn a_forked_branch_casts_stable_shadows_on_ground_and_grass() {
+    voxel_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::new(4, 3, 5));
+    world.fill_box(IVec3::ZERO, IVec3::new(128, 5, 160), ids::GRASS);
+    // The branch is beside the camera. Only its projected fork is in view.
+    for z in 64..120 {
+        let x = 100 + (z - 90) / 4;
+        world.fill_box(IVec3::new(x, 35, z), IVec3::new(x + 2, 37, z + 1), ids::LOG);
+        if z > 85 {
+            let x = 99 - (z - 85) / 2;
+            world.fill_box(IVec3::new(x, 35, z), IVec3::new(x + 2, 36, z + 1), ids::LOG);
+        }
+    }
+    let size = (160, 128);
+    let Some(mut off) = render_test_world(world, size) else { return };
+    let cam = Camera::look_at(Vec3::new(53.0, 66.0, 91.0), Vec3::new(53.0, 5.0, 94.0), 32.0);
+    let view = off.texture().create_view(&Default::default());
+    let mut s = voxel_render::FrameSettings {
+        sun_dir: Vec3::new(1.0, 0.65, 0.0).normalize(),
+        ao: false,
+        clouds: 0.0,
+        shafts: false,
+        bloom: false,
+        sway: 0.0,
+        dt: 0.0,
+        ..Default::default()
+    };
+    let draw = |off: &mut voxel_app::Offscreen, s: &voxel_render::FrameSettings, f| {
+        off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &cam, size.0 as f32 / size.1 as f32, s, f);
+    };
+    for grass in [false, true] {
+        s.grass = grass;
+        s.shadows = false;
+        s.taa = false;
+        draw(&mut off, &s, 0);
+        let lit = off.read_rgba();
+        s.shadows = true;
+        draw(&mut off, &s, 0);
+        let shaded = off.read_rgba();
+        let dark: Vec<_> = (0..lit.len()).step_by(4).map(|i| lit[i].saturating_sub(shaded[i]) > 20).collect();
+        let mut edges = Vec::new();
+        let width = size.0 as usize;
+        for y in 2..size.1 as usize - 2 {
+            for x in 2..width - 2 {
+                let i = y * width + x;
+                if dark[i - 1] != dark[i + 1] || dark[i - width] != dark[i + width] {
+                    edges.push(i * 4);
+                }
+            }
+        }
+        assert!(edges.len() > 100 && dark.iter().filter(|&&v| v).count() > 500, "the fork must remain visible");
+        s.taa = true;
+        for f in 0..24 {
+            draw(&mut off, &s, f);
+        }
+        let mut last = off.read_rgba();
+        let mut change = 0u64;
+        for f in 24..40 {
+            draw(&mut off, &s, f);
+            let next = off.read_rgba();
+            change += edges.iter().map(|&i| u64::from(last[i].abs_diff(next[i]))).sum::<u64>();
+            last = next;
+        }
+        let mean = change as f32 / (16 * edges.len()) as f32;
+        eprintln!("branch edges, grass {grass}: {} pixels, mean red-channel change {mean:.3}/255", edges.len());
+        assert!(mean < 2.0);
+    }
 }
 
 #[test]
