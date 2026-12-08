@@ -76,7 +76,16 @@ impl Gfx {
         renderer.resize(&device, size);
         // the renderer was built from the current grid
         engine.take_uploads();
-        engine.gpu_info.output_size = size;
+        engine.gpu_info = crate::engine::GpuInfo {
+            adapter: format!("{} ({:?})", adapter_info.name, adapter_info.backend),
+            output_size: size,
+            internal_size: renderer.internal_size,
+            render_scale: renderer.render_scale,
+            vsync: config.vsync,
+            auto_scale: config.auto_scale,
+            looks_enabled: true,
+            ..Default::default()
+        };
         let looks = Looks {
             path: config.looks.clone(),
             extra: config.extra_looks.clone(),
@@ -185,6 +194,7 @@ impl Gfx {
     pub(crate) fn resize_for(&mut self, engine: &mut Engine, size: (u32, u32)) {
         self.resize(size);
         engine.gpu_info.output_size = self.size;
+        engine.gpu_info.internal_size = self.renderer.internal_size;
     }
 
     /// Send the engine's changes to the GPU and draw one frame into `view`.
@@ -205,15 +215,13 @@ impl Gfx {
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
         r.render(&self.device, &self.queue, view, &engine.camera, aspect, &engine.settings, frame);
         r.draw_ui(&self.device, &self.queue, view, &engine.ui);
-        engine.gpu_info = crate::engine::GpuInfo {
-            adapter: format!("{} ({:?})", self.adapter_info.name, self.adapter_info.backend),
-            internal_size: r.internal_size,
-            upload_bytes: r.uploads.last_bytes,
-            render_scale: r.render_scale,
-            vsync: self.vsync,
-            looks_enabled: self.looks.enabled,
-            output_size: self.size,
-        };
+        let info = &mut engine.gpu_info;
+        info.internal_size = r.internal_size;
+        info.output_size = self.size;
+        info.upload_bytes = r.uploads.last_bytes;
+        info.render_scale = r.render_scale;
+        info.vsync = self.vsync;
+        info.looks_enabled = self.looks.enabled;
     }
 }
 

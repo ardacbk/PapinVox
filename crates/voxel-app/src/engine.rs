@@ -24,6 +24,8 @@ use winit::keyboard::KeyCode;
 
 use crate::audio::{Ambience, Sound, SoundEvent};
 use crate::Game;
+mod menu;
+use menu::{Menu, Tool};
 
 /// While a mouse button is held, one edit every this many ticks.
 const EDIT_REPEAT_TICKS: u64 = 8;
@@ -53,8 +55,8 @@ pub struct Input {
     pub look: Vec2,
     /// Wheel movement since the last frame, in lines (up is positive).
     pub wheel: f32,
-    /// The cursor is hidden and held by the window (click into the window to
-    /// capture it, Escape to let go). Set it to false to release it.
+    /// The cursor is hidden and held by the window during play.
+    /// Set it to false to release it.
     pub captured: bool,
     /// A gamepad is in use ([`Engine::pad_button`]).
     pub pad: bool,
@@ -92,6 +94,10 @@ impl Input {
     pub fn release_all(&mut self) {
         self.keys.clear();
         self.buttons.clear();
+        self.look = Vec2::ZERO;
+        self.wheel = 0.0;
+        self.stick_move = Vec2::ZERO;
+        self.stick_look = Vec2::ZERO;
         self.captured = false;
     }
 }
@@ -110,7 +116,7 @@ pub struct Controls {
     /// E picks up the loose piece under the crosshair (or drops it), the left
     /// button throws it, the wheel moves it nearer or further.
     pub carrying: bool,
-    /// Materials the right button places, in hotbar order (at most 9 are shown).
+    /// Materials in inventory order. Number keys select the first nine.
     pub materials: Vec<MaterialId>,
     /// Index into `materials`.
     pub selected: usize,
@@ -134,8 +140,7 @@ pub struct Controls {
     pub walk_speed: f32,
     /// Flying speed, metres per second (Shift: 3.5 times faster).
     pub fly_speed: f32,
-    /// While the cursor is free (Esc, or before the first click), stop the
-    /// simulation and show the pause screen with the controls.
+    /// While the cursor is free, pause the simulation and show the menu.
     pub pause_menu: bool,
     /// Show [`Engine::status`] messages on screen.
     pub messages: bool,
@@ -176,6 +181,12 @@ impl Default for Controls {
 /// the next frame and clears it.
 #[derive(Clone, Debug, Default)]
 pub struct ViewRequests {
+    /// Close the game window.
+    pub quit: bool,
+    /// Change between a window and borderless fullscreen on its monitor.
+    pub fullscreen: Option<bool>,
+    /// Opt into frame-time based render scaling.
+    pub auto_scale: Option<bool>,
     /// Trace at this share of the output size (0.25..=1).
     pub render_scale: Option<f32>,
     /// Wait for the display (window only).
@@ -193,6 +204,8 @@ pub struct ViewRequests {
 /// What the renderer reports back each frame.
 #[derive(Clone, Debug, Default)]
 pub struct GpuInfo {
+    pub fullscreen: bool,
+    pub auto_scale: bool,
     /// Adapter name and backend.
     pub adapter: String,
     /// Size the trace runs at.
@@ -270,6 +283,9 @@ pub struct Engine {
     /// On-screen text and panels for this frame. Cleared before
     /// [`Game::frame`]; draw into it there.
     pub ui: Ui,
+    menu: Menu,
+    /// Show the game's performance overlay when available.
+    pub diagnostics: bool,
     /// Sounds waiting to be played; the window layer takes them after each
     /// frame (see [`Engine::play`]).
     pub sounds: Vec<SoundEvent>,
@@ -359,6 +375,8 @@ impl Engine {
             controls: Controls::default(),
             status: String::new(),
             ui: Ui::default(),
+            menu: Menu::default(),
+            diagnostics: false,
             sounds: Vec::new(),
             volume: 0.8,
             held: None,
@@ -568,14 +586,14 @@ impl Engine {
                     }
                     None => self.status = "nothing to copy there (or the box is too large)".into(),
                 },
-                _ => self.status = "mark two corners first: Ctrl+left click and Ctrl+right click".into(),
+                _ => self.status = "Choose Box select in Tools and mark both corners first".into(),
             },
             KeyCode::KeyV => {
                 let Some(p) = self.clipboard.clone() else {
-                    self.status = "the clipboard is empty (Ctrl+C copies)".into();
+                    self.status = "Choose Box select in Tools, then copy the box".into();
                     return;
                 };
-                let Some(h) = self.pick(self.controls.reach_m) else { return };
+                let Some(h) = self.pick_unblocked() else { return };
                 let base = h.cell + if h.normal == IVec3::ZERO { IVec3::Y } else { h.normal };
                 let at = base - IVec3::new(p.size.x / 2, 0, p.size.z / 2);
                 self.stamp(p, at);
@@ -742,12 +760,18 @@ impl Engine {
     /// [`Game::tick`], movement and carrying, the simulation step, then the
     /// GPU mirror.
     pub fn step<G: Game>(&mut self, game: &mut G) {
-        if self.controls.editing && self.input.captured && self.held.is_none() && !self.throw_click && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS
+        if self.controls.editing
+            && self.input.captured
+            && self.held.is_none()
+            && !self.throw_click
+            && !self.ctrl_held()
+            && self.menu.tool.repeats()
+            && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS
         {
             if self.input.button(MouseButton::Left) {
-                self.use_tool(true);
+                self.apply_equipped(true);
             } else if self.input.button(MouseButton::Right) {
-                self.use_tool(false);
+                self.apply_equipped(false);
             }
         }
         game.tick(self);
@@ -832,7 +856,7 @@ impl Engine {
                 *dist = (*dist + self.input.wheel * 0.25 * cpm).clamp(0.9 * cpm, 4.0 * cpm);
             } else if self.controls.editing && !self.controls.materials.is_empty() {
                 let n = self.controls.materials.len() as i32;
-                self.controls.selected = (self.controls.selected as i32 - self.input.wheel.signum() as i32).rem_euclid(n) as usize;
+                self.select_material((self.controls.selected as i32 - self.input.wheel.signum() as i32).rem_euclid(n) as usize);
             }
         }
         self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) };
@@ -857,22 +881,16 @@ impl Engine {
             }
             self.settings.sun_dir = voxel_render::sun_at(day.hour);
         }
-        self.update_highlight();
-        if self.controls.editing && !self.paused() {
-            self.settings.selected = self.pick_unblocked().map(|h| (h.cell, h.normal));
-            self.settings.brush_radius = self.controls.brush.max(0);
-            let shown: Vec<MaterialId> = self.controls.materials.iter().copied().take(9).collect();
-            self.settings.hotbar = (!shown.is_empty()).then(|| (shown, self.controls.selected.min(8)));
-        } else {
-            self.settings.selected = None;
-            self.settings.hotbar = None;
-        }
+        self.update_targeting();
+        self.settings.crosshair = false;
+        self.settings.hotbar = None;
         self.ui.begin(self.gpu_info.output_size);
         game.frame(self, dt);
-        self.draw_message(dt);
         if self.paused() {
-            let help = game.help();
-            self.draw_pause(&help);
+            self.draw_menu(game);
+        } else {
+            self.draw_equipment();
+            self.draw_message(dt);
         }
         self.input.look = Vec2::ZERO;
         self.input.wheel = 0.0;
@@ -960,6 +978,16 @@ impl Engine {
         let c = &self.controls;
         let mut out = vec![];
         let mut add = |k: &str, v: &str| out.push((k.to_string(), v.to_string()));
+        if c.pause_menu {
+            add("Esc", "Menu, settings and resume");
+            if c.editing {
+                add("Tab / Inventory", "Choose a material, brush shape and size");
+                add("Tools / Fire", "Equip, then click wood or leaves to ignite");
+                add("Tools / Water jet", "Equip, then hold to spray from the player");
+                add("Tools / Box select", "Left and right click set the two corners");
+                add("Tools / Copy box", "Copy, rotate or mirror, then equip Stamp");
+            }
+        }
         if c.movement {
             add("WASD", "walk (Shift: run)");
             add("Space / C", "jump / crouch (flying: up / down)");
@@ -974,10 +1002,9 @@ impl Engine {
             if c.blast_m > 0.0 {
                 add("Middle click", "blast");
             }
-            add("Ctrl+Z", "undo");
-            add("Ctrl+left / right click", "mark the corners of a box to copy");
-            add("Ctrl+C / Ctrl+V", "copy the box / paste it (Ctrl+R turns, Ctrl+M mirrors)");
-            add("0", "set fire to what is under the crosshair");
+            if c.pause_menu {
+                add("Tools / Undo", "Undo the last edit");
+            }
         }
         if c.carrying {
             add("E", "pick up a loose piece or a whole object / drop (click throws)");
@@ -992,52 +1019,8 @@ impl Engine {
             add("Pad: LB RB, D-pad", "material, brush size (left: break whole)");
             add("Pad: Start", "pause / play");
         }
-        add("Esc", "pause");
         add("F11", "toggle fullscreen");
         out
-    }
-
-    /// Dim the frame, say it is paused and list the controls.
-    fn draw_pause(&mut self, extra: &[(String, String)]) {
-        let mut lines = self.builtin_help();
-        lines.extend(extra.iter().cloned());
-        let ui = &mut self.ui;
-        let (w, h) = (ui.size.0 as f32, ui.size.1 as f32);
-        ui.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.85]);
-        // the largest text scale at which everything fits
-        let full = ui.scale;
-        let height = |s: u32| (8 * 3 * s + 11 * s * 4) as f32 + lines.len() as f32 * (11 * s) as f32;
-        let width = |ui: &mut Ui, s: u32| {
-            ui.scale = s;
-            let k = lines.iter().map(|(k, _)| ui.text_size(k).0).fold(0.0, f32::max);
-            let a = lines.iter().map(|(_, a)| ui.text_size(a).0).fold(0.0, f32::max);
-            k + a + ui.line_height()
-        };
-        let mut scale = full;
-        while scale > 1 && (height(scale) > h * 0.92 || width(ui, scale) > w * 0.95) {
-            scale -= 1;
-        }
-        ui.scale = scale;
-        let mut y = ((h - height(scale)) * 0.5).max(0.0);
-        let title = "PAUSED";
-        let big = scale * 3;
-        let (tw, th) = ui.text_size_scaled(title, big);
-        ui.text_scaled((w - tw) * 0.5, y, big, [1.0, 1.0, 1.0, 1.0], title);
-        y += th + ui.line_height();
-        ui.text_centered(w * 0.5, y, [1.0, 0.9, 0.6, 1.0], if self.input.pad { "Click or press Start to play" } else { "Click to play" });
-        y += 2.0 * ui.line_height();
-        // two columns: the inputs right-aligned to the centre, the actions after it
-        let gap = ui.line_height();
-        let key_w = lines.iter().map(|(k, _)| ui.text_size(k).0).fold(0.0, f32::max);
-        let act_w = lines.iter().map(|(_, a)| ui.text_size(a).0).fold(0.0, f32::max);
-        let x0 = (w - (key_w + gap + act_w)) * 0.5;
-        for (k, a) in &lines {
-            let kw = ui.text_size(k).0;
-            ui.text(x0 + key_w - kw, y, [1.0, 0.85, 0.45, 1.0], k);
-            ui.text(x0 + key_w + gap, y, [1.0, 1.0, 1.0, 1.0], a);
-            y += ui.line_height();
-        }
-        ui.scale = full;
     }
 
     /// A key went down or up: the built-in keys, then [`Game::key`].
@@ -1107,7 +1090,7 @@ impl Engine {
             KeyCode::Digit9,
         ];
         if let Some(i) = digits.iter().position(|&d| d == key).filter(|&i| i < self.controls.materials.len()) {
-            self.controls.selected = i;
+            self.select_material(i);
         }
         match key {
             KeyCode::Digit0 => self.ignite_target(),
@@ -1143,22 +1126,11 @@ impl Engine {
                     self.throw_click = true;
                 }
             } else if self.controls.editing && self.ctrl_held() && matches!(button, MouseButton::Left | MouseButton::Right) {
-                // mark a corner of the box to copy
-                if let Some(h) = self.pick(self.controls.reach_m) {
-                    let i = (button == MouseButton::Right) as usize;
-                    self.selection[i] = Some(h.cell);
-                    self.status = match self.selection {
-                        [Some(a), Some(b)] => {
-                            let s = (a - b).abs() + IVec3::ONE;
-                            format!("box {} × {} × {} cells: Ctrl+C copies it", s.x, s.y, s.z)
-                        }
-                        _ => format!("corner {} marked", i + 1),
-                    };
-                }
+                self.mark_corner(usize::from(button == MouseButton::Right));
             } else if self.controls.editing {
                 match button {
-                    MouseButton::Left => self.use_tool(true),
-                    MouseButton::Right => self.use_tool(false),
+                    MouseButton::Left => self.apply_equipped(true),
+                    MouseButton::Right => self.apply_equipped(false),
                     MouseButton::Middle if self.controls.blast_m > 0.0 => {
                         if let Some(h) = self.pick(self.controls.reach_m) {
                             self.explode(h.cell, self.controls.blast_m);
@@ -1172,7 +1144,7 @@ impl Engine {
     }
 
     fn ignite_target(&mut self) {
-        let Some(h) = self.pick(self.controls.reach_m) else {
+        let Some(h) = self.pick_unblocked() else {
             self.status = "aim at something within reach to set it on fire".into();
             return;
         };
@@ -1280,13 +1252,36 @@ impl Engine {
         voxel_core::object::object_at(&self.sim.world, at, voxel_core::object::MAX_CELLS).ok_or(format!("this {name} is too big to take whole"))
     }
 
+    /// Cast once for both the brush footprint and the shorter pickup outline.
+    fn update_targeting(&mut self) {
+        let editing = self.controls.editing && !self.paused();
+        let highlight = (self.controls.carrying || self.controls.editing) && !self.paused() && self.held.is_none();
+        let reach = if editing { self.controls.reach_m } else { 0.0 };
+        let reach = if highlight { reach.max(3.5) } else { reach };
+        let (terrain, body) = if reach > 0.0 { (self.pick(reach), self.pick_body(reach)) } else { (None, None) };
+        let highlight_limit = 3.5 * Self::cells_per_metre();
+        self.update_highlight(terrain.filter(|h| highlight && h.t <= highlight_limit), body.filter(|b| highlight && b.1 <= highlight_limit));
+        if editing {
+            let limit = self.controls.reach_m * Self::cells_per_metre();
+            let terrain = terrain.filter(|h| h.t <= limit);
+            let body = body.filter(|b| b.1 <= limit);
+            self.settings.selected = match (terrain, body) {
+                (Some(h), Some((_, t, c))) if t < h.t => (self.menu.tool == Tool::Build).then_some((c, IVec3::ZERO)),
+                (Some(h), _) => Some((h.cell, h.normal)),
+                (None, Some((_, _, c))) => (self.menu.tool == Tool::Build).then_some((c, IVec3::ZERO)),
+                _ => None,
+            };
+            self.settings.brush_radius = if self.menu.tool == Tool::Build { self.controls.brush.max(0) } else { 0 };
+            self.settings.cube_brush = self.controls.cube_brush;
+        } else {
+            self.settings.selected = None;
+        }
+    }
+
     /// Outline what E or Q would take: the loose piece or the whole object
     /// under the crosshair. A large object is looked up over a few frames.
-    fn update_highlight(&mut self) {
+    fn update_highlight(&mut self, cell: Option<Hit>, body: Option<(u64, f32, IVec3)>) {
         const BUDGET: usize = 20_000;
-        let active = (self.controls.carrying || self.controls.editing) && !self.paused() && self.held.is_none();
-        let reach = 3.5;
-        let (body, cell) = if active { (self.pick_body(reach), self.pick(reach)) } else { (None, None) };
         match (body, cell) {
             (Some((id, t, _)), cell) if cell.is_none_or(|h| t <= h.t) => {
                 self.hover = None;

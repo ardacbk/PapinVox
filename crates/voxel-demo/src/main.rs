@@ -3,7 +3,7 @@
 //! (screenshots, benchmarks, a scripted play run).
 //!
 //! Controls (the built-in ones of `voxel-app`, plus the demo's)
-//!   Click            capture mouse          Esc       release mouse
+//!   Esc opens the world menu. Tab opens the material and brush inventory.
 //!   WASD move, Space jump, C / Ctrl crouch, Shift run (F: free camera,
 //!   then Space / C up / down)                LMB / RMB dig / place
 //!   E pick up / drop a loose body (LMB throws it, wheel: nearer / further)
@@ -29,7 +29,7 @@ use glam::{IVec3, Vec3, Vec4};
 use voxel_app::{Config, DayNight, Engine, Game, KeyCode};
 use voxel_core::effects::{Emitter, Kind};
 use voxel_core::gen::{generate_world, GenParams, Scene};
-use voxel_core::material::{catalog, PLACEABLE};
+use voxel_core::material::catalog;
 use voxel_core::player::Player;
 use voxel_core::sim::{Command, DT};
 use voxel_core::world::{EditShape, AIR};
@@ -66,7 +66,6 @@ struct Demo {
     last_title: Instant,
     /// The info panel's lines (F10 shows or hides it).
     panel: Vec<String>,
-    show_panel: bool,
     looks_path: Option<PathBuf>,
 }
 
@@ -121,7 +120,6 @@ impl App {
             frame_times: Vec::with_capacity(512),
             last_title: Instant::now(),
             panel: Vec::new(),
-            show_panel: true,
             looks_path: Some(PathBuf::from(LOOKS_PATH)).filter(|p| p.exists()),
         };
         Self { e, demo }
@@ -141,30 +139,24 @@ impl App {
 
 impl Demo {
     /// The info panel at the top left, recomputed four times a second:
-    /// frame times, position, mode, material, brush, simulation counters.
+    /// frame times, display and trace sizes, position and simulation counters.
     fn info_panel(&mut self, e: &mut Engine) {
         if self.last_title.elapsed().as_secs_f32() >= 0.25 || self.panel.is_empty() {
             self.last_title = Instant::now();
-            let mut ft = std::mem::take(&mut self.frame_times);
+            let ft = &mut self.frame_times;
             ft.sort_by(f32::total_cmp);
             let avg = if ft.is_empty() { 0.0 } else { ft.iter().sum::<f32>() / ft.len() as f32 };
             let p95 = ft.get(((ft.len() as f32) * 0.95) as usize).copied().unwrap_or(0.0);
-            let c = &e.controls;
-            let selected = c.materials.get(c.selected).copied().unwrap_or(0);
-            let mat = voxel_core::material::get(selected).map_or("?", |m| m.name);
+            ft.clear();
             let p = e.camera.pos * voxel_core::voxel_size_m();
             let modes = ["", "ray-step heatmap", "normals", "depth", "surface colour"];
             let g = &e.gpu_info;
             let mut lines = vec![
                 format!("{:.0} FPS  {avg:.2} ms (p95 {p95:.2})", if avg > 0.0 { 1000.0 / avg } else { 0.0 }),
-                format!("trace {}x{}  upload {} B", g.internal_size.0, g.internal_size.1, g.upload_bytes),
+                format!("Display {}x{}  |  Trace {}x{}", g.output_size.0, g.output_size.1, g.internal_size.0, g.internal_size.1),
                 format!("at {:.1}, {:.1}, {:.1} m  {}", p.x, p.y, p.z, if e.player.is_some() { "walking" } else { "flying" }),
-                if selected == voxel_core::material::ids::WATER {
-                    "Water  right click to spray".into()
-                } else {
-                    format!("{mat}  {} r={}  (B: shape)", if c.cube_brush { "cube" } else { "sphere" }, c.brush)
-                },
-                format!("rev {}  falling {} (broken off {})", e.sim.world.revision, e.sim.bodies.len(), e.sim.counters.detached_clusters),
+                format!("upload {} B  |  revision {}", g.upload_bytes, e.sim.world.revision),
+                format!("falling {} (broken off {})", e.sim.bodies.len(), e.sim.counters.detached_clusters),
             ];
             let mode = modes[e.settings.debug_mode as usize % modes.len()];
             if !mode.is_empty() {
@@ -182,7 +174,7 @@ impl Demo {
 
 impl Game for Demo {
     fn frame(&mut self, e: &mut Engine, dt: f32) {
-        if self.show_panel && !e.paused() {
+        if e.diagnostics && !e.paused() {
             self.frame_times.push(dt * 1000.0);
             self.info_panel(e);
         } else {
@@ -195,14 +187,8 @@ impl Game for Demo {
             ("B", "sphere / cube brush"),
             ("K", "unsupported builds fall"),
             ("F1-F4, F6", "views: normal, steps, normals, depth, colour"),
-            ("G O H L J N", "shadows, AO, anti-aliasing, far filter, shafts, bloom"),
-            ("M", "appearance recipes"),
-            ("T / Y", "time of day back / on"),
-            ("U", "let the day run / stop it"),
-            ("I", "clouds: none, few, many, overcast"),
-            ("X", "rain: none, drizzle, rain, downpour"),
-            ("Z", "light from glowing blocks"),
-            ("R / V", "render scale / vsync"),
+            ("Settings / Display", "Resolution, lighting and frame statistics"),
+            ("Settings / World & sound", "Time, weather, audio and movement"),
             ("F10", "info panel"),
         ]
         .iter()
@@ -267,17 +253,18 @@ impl Game for Demo {
                 e.controls.cube_brush = !e.controls.cube_brush;
                 e.status = if e.controls.cube_brush { "cube brush".into() } else { "sphere brush".into() };
             }
-            KeyCode::F10 => self.show_panel = !self.show_panel,
+            KeyCode::F10 => e.diagnostics = !e.diagnostics,
             KeyCode::KeyR => {
                 let now = e.gpu_info.render_scale;
                 let next = if now > 0.9 {
-                    0.67
+                    0.75
                 } else if now > 0.6 {
                     0.5
                 } else {
                     1.0
                 };
                 e.view.render_scale = Some(next);
+                e.view.auto_scale = Some(false);
                 e.status = format!("render scale {next}");
             }
             KeyCode::KeyV => {
@@ -390,10 +377,7 @@ fn main() {
         shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"), args.iter().any(|a| a == "--far"));
         return;
     }
-    println!("Controls: click = capture the mouse, Esc = release | WASD walk, Space jump, C/Ctrl crouch, Shift run | F free camera | left/right click dig/build | 1-9 or wheel material");
-    println!("          E pick up/drop a piece (left click throws, wheel nearer/further)");
-    println!("          [ ] brush radius, B sphere/cube | Ctrl+Z undo | K support on place | F5/F9 save/load");
-    println!("          F1-F4, F6 views (F6 surface colour) | M appearance recipes on/off | G shadows, O AO, H anti-aliasing, L far filter, J light shafts, R scale, V vsync | T/Y sun | P counters");
+    println!("Choose Resume to play. Esc opens the world menu. Tab opens the material and brush inventory.");
     // --scene acceptance: the P12 scene; the dam opens and the post is cut on
     // their own (a recorded tour) unless --free is given
     let acceptance = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "acceptance");
@@ -416,14 +400,8 @@ fn main() {
         app.demo.looks_path = Some(p.into());
     }
     // --scale S: trace at S × the window size, temporal anti-aliasing brings
-    // it back to full size; default 0.67 at 1.25 cm (about 2 × faster)
-    let render_scale = args
-        .iter()
-        .position(|a| a == "--scale")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(if r >= 8 { 0.67f32 } else { 1.0 })
-        .clamp(0.25, 1.0);
+    // it back to full size. Use the native display resolution by default.
+    let render_scale = args.iter().position(|a| a == "--scale").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(1.0f32).clamp(0.25, 1.0);
     if !is_import && acceptance && !args.iter().any(|a| a == "--free") {
         for c in voxel_core::scenario::acceptance_commands(r) {
             app.e.sim.submit_timed(c);

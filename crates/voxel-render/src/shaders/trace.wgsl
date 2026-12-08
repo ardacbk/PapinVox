@@ -1558,20 +1558,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // debug view: surface colour only (what the recipes give)
             if (mode == 4) { col = albedo + emission; }
         }
-        // selection + brush preview (world cells only)
-        if (P.selected.w != 0 && !on_body) {
+        // Editing tests voxel centres, including transformed loose pieces.
+        if (P.selected.w != 0) {
             let sc = P.selected.xyz;
             let r = f32(P.sel_normal.w);
-            let dc = vec3<f32>(h.cell - sc);
-            if (all(h.cell == sc)) {
-                let f = fract(hp);
+            var edit_cell = h.cell;
+            if (on_body) {
+                let b = bodies[body_i];
+                edit_cell = vec3<i32>(floor(b.pos.xyz + to_world_dir(b, vec3<f32>(h.cell) + 0.5)));
+            }
+            let dc = abs(vec3<f32>(edit_cell - sc));
+            let inside = select(dot(dc, dc) <= (r + 0.5) * (r + 0.5), max(dc.x, max(dc.y, dc.z)) <= r, P.selected.w == 2);
+            if (all(edit_cell == sc)) {
+                let f = fract(hp_frame);
                 var e = 1.0;
                 if (n.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
                 if (n.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
                 if (n.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
                 col = mix(col, vec3<f32>(1.0, 1.0, 1.0), select(0.12, 0.85, e < 0.08));
-            } else if (r > 0.0 && dot(dc, dc) <= r * r) {
-                col = mix(col, vec3<f32>(1.0, 0.9, 0.4), 0.18);
+            } else if (r > 0.0 && inside) {
+                col = mix(col, vec3<f32>(0.72, 1.0, 0.48), 0.28);
             }
         }
         // the object under the crosshair: lightened, outlined where it ends
@@ -1735,7 +1741,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // crosshair (internal resolution)
     let dpx = abs(vec2<i32>(gid.xy) - vec2<i32>(res / 2u));
     let arm = max(i32(res.y / 90u), 4);
-    if ((dpx.x <= arm && dpx.y == 0) || (dpx.y <= arm && dpx.x == 0)) {
+    if ((P.hotbar.w & 0x80000000u) == 0u && ((dpx.x <= arm && dpx.y == 0) || (dpx.y <= arm && dpx.x == 0))) {
         col = select(vec3<f32>(6.0), vec3<f32>(0.0), dot(col, vec3<f32>(0.33)) > 0.8);
         scene_t = -1.0;
     }

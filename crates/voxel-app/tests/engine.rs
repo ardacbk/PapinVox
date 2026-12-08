@@ -265,6 +265,64 @@ fn capture_view(off: &mut voxel_app::Offscreen, camera: &Camera, sun_dir: Vec3, 
 }
 
 #[test]
+fn highlighted_floor_cells_are_the_cells_removed_by_the_equipped_brush() {
+    let size = (128, 128);
+    let mut initial = floor();
+    let mut off = match voxel_app::Offscreen::new(&mut initial, size, &Default::default()) {
+        Ok(off) => off,
+        Err(e) if e == "no GPU adapter" => return,
+        Err(e) => panic!("offscreen renderer: {e}"),
+    };
+    let view = off.texture().create_view(&Default::default());
+    for cube in [false, true] {
+        let mut e = floor();
+        e.controls.movement = false;
+        e.controls.brush = 4;
+        e.controls.cube_brush = cube;
+        e.input.captured = true;
+        e.camera = Camera::look_at(Vec3::new(40.5, 29.0, 40.0), Vec3::new(40.5, 5.0, 40.5), 55.0);
+        e.frame(&mut (), 0.0);
+        let mut settings = voxel_render::FrameSettings {
+            selected: e.settings.selected,
+            brush_radius: e.settings.brush_radius,
+            cube_brush: e.settings.cube_brush,
+            crosshair: false,
+            shadows: false,
+            ao: false,
+            grass: false,
+            clouds: 0.0,
+            shafts: false,
+            bloom: false,
+            far_filter: false,
+            taa: false,
+            ..Default::default()
+        };
+        let mut draw = |settings: &voxel_render::FrameSettings| {
+            off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &e.camera, 1.0, settings, 0);
+            off.read_rgba()
+        };
+        let preview = draw(&settings);
+        settings.selected = None;
+        let ground = draw(&settings);
+        e.mouse(&mut (), MouseButton::Left, true);
+        e.step(&mut ());
+        let (forward, right, up) = e.camera.basis();
+        for z in 34..=46 {
+            for x in 34..=46 {
+                let q = Vec3::new(x as f32 + 0.5, 5.0, z as f32 + 0.5) - e.camera.pos;
+                let half = q.dot(forward) * (e.camera.fov_y * 0.5).tan();
+                let px = ((1.0 + q.dot(right) / half) * 64.0) as usize;
+                let py = ((1.0 - q.dot(up) / half) * 64.0) as usize;
+                let i = 4 * (py * 128 + px);
+                let highlighted = preview[i..i + 3] != ground[i..i + 3];
+                let removed = e.sim.world.material(IVec3::new(x, 4, z)) == AIR;
+                assert_eq!(highlighted, removed, "cube={cube}, floor cell ({x}, {z})");
+            }
+        }
+    }
+}
+
+#[test]
 fn stationary_taa_preserves_pixel_wide_detail_across_a_render_scale_change() {
     voxel_core::set_res(1);
     let mut world = World::with_chunks(IVec3::new(4, 2, 2));

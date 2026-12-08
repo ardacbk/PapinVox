@@ -64,9 +64,9 @@ cd PapinVox
 cargo run --release -p voxel-demo
 ```
 
-Click inside the window to capture the mouse and play. Esc releases it and pauses the game, with the controls on screen.
+Choose **Resume** to play. Press **Esc** to pause and open the world menu. **Inventory** (also **Tab**) shows each material by name and block icon and lets you change brush shape and diameter. **Tools** equips fire, the water jet and editing tools. **Settings** controls the display, weather, audio and movement.
 
-The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time; at 1.25 cm this is the default. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
+The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. The default at every voxel size is fixed native resolution. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
 
 ## Import a Blender object
 
@@ -130,11 +130,11 @@ fn main() -> Result<(), String> {
 The window layer also gives every game:
 
 - **On-screen text and panels.** `engine.ui` is cleared each frame; `Game::frame` draws text, rectangles and panels into it, in pixels from the top left. `engine.status = "..."` shows a message for a few seconds.
-- **A pause screen.** Escape frees the mouse and pauses the simulation; the screen lists the built-in controls and whatever the game returns from `Game::help`.
+- **A pause screen.** Escape frees the mouse and pauses the simulation. The world menu offers save and load, material inventory, tools and settings. The Controls page includes bindings from `Game::help`.
 - **Saves.** `Engine::save` / `load` (or `save_to` / `load_from` a file) write and read the whole state at one tick, together with the game's own data (`Game::save_data` / `load_data`). F5 and F9 do this for the player (`Controls::quick_save`). A world generated from `GenParams` stores only what changed; a world built in code is stored whole.
 - **Time of day and weather.** `engine.day = Some(DayNight::at(17.5).lasting(1440.0))` moves the sun on its own (a day in 24 minutes here); `engine.settings` sets the clouds, the wind, the rain and the light of glowing blocks. A material registered with `MaterialDef::new(..).glowing([r, g, b])` gives off light.
 - **Sound.** Digging, building, footsteps (soft on grass, hard on stone), jumps, landings, pieces hitting the ground, splashes, swimming strokes and throws make sounds, synthesised while the game runs and placed by distance and direction. Still water laps, flowing water babbles and rain patters for as long as they are nearby (`Engine::ambience`); water is bright and bubbly rather than a low rumble. `Engine::play(Sound::.., at, volume)` plays them, or a tone, from game code; `Controls::sounds` turns the built-in ones off.
-- **Dynamic resolution.** When frames take longer than 60 FPS allows, the trace runs at a smaller share of the window (down to half) and temporal upscaling brings the image back to full size; once there is room again it steps back up, waiting longer each time a step up did not fit. Frames that are slow because of work on the CPU do not count. `Config::auto_scale` turns it off; `Config::render_scale`, or a scale chosen with R, is the largest it uses.
+- **Display resolution.** The default traces at the full output size in windowed and fullscreen play. Display settings offer fixed native, 75% and 50% scales. Auto adjusts the trace scale to target 60 FPS and ignores CPU-bound frames. Games can opt in with `Config::auto_scale`. The menu, reticle and equipment HUD always draw at output resolution.
 - **Gamepads.** The left stick walks, the right stick looks, the triggers dig and build, A jumps and Start pauses. Pad buttons arrive as the keys and mouse buttons they stand for, so game code needs nothing extra (the table is in `voxel_app::pad`).
 
 Any `World` can take the place of the generated valley: `World::with_chunks` and `World::fill_box` build one in code, and MagicaVoxel models can be imported. A game can also bring its own terrain: a `Generator` makes each chunk from the seed and the chunk's coordinates (`chunk_from_fn` builds one from a function of the cell, with a shortcut for whole bricks of air or rock), `register_generator` gives it a scene, and the engine generates the chunks on all cores; its saves store only what changed, and a save made with another version of the generator is refused. A game can add its own materials at start-up with `register(MaterialDef { .. })` (density, friction, foliage, hardness against blasts, burn time) and give them a look in `Config::extra_looks`; saves record the registered keys. `Offscreen` runs the same frame loop into a texture, for screenshots and benchmarks. The demo itself is a game on `voxel-app`. `Engine` holds no window or GPU objects, so game logic can be stepped and tested headless. The examples show the rest:
@@ -153,6 +153,11 @@ cargo run --release -p voxel-app --example caves          # a game's own generat
 
 | Input | Action |
 | --- | --- |
+| Esc | Open the world menu, or resume play |
+| Tab | Open the material inventory. Click a named block to equip it. |
+| Tools → Fire / Water jet | Click to ignite or hold to spray in the direction of aim |
+| Tools → Box select | Left and right click mark opposite corners. Use Copy box, then Stamp to place the copy. |
+| Settings → Display | Toggle fullscreen or choose a fixed trace size or Auto |
 | WASD | Walk (hold Shift to run) |
 | Space | Jump (swim up in deep water) |
 | C / Ctrl | Crouch |
@@ -176,10 +181,9 @@ cargo run --release -p voxel-app --example caves          # a game's own generat
 | Z | Light from glowing blocks on / off |
 | F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo) |
 | M | Appearance recipes on / off (catalog colours) |
-| G / O / H / L / J / N / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / light shafts / bloom / render scale (1, 0.67, 0.5) / vsync |
+| G / O / H / L / J / N / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / light shafts / bloom / fixed render scale (1, 0.75, 0.5) / vsync |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`) |
-| F10 | Info panel on / off (frame times, position, material, counters) |
-| Esc | Pause and show the controls (click to play) |
+| F10 | Show frame times, output and trace sizes, position, upload bytes and body counts |
 | F11 | Toggle borderless fullscreen on the current monitor |
 | Gamepad | Sticks walk and look, RT / LT dig and build, A jump, B crouch, Y fly, X pick up, D-pad left break whole, bumpers material, Start pause |
 | P | Print counters to the console |
@@ -219,7 +223,7 @@ These numbers come from a laptop RTX 3050 Ti at 1920 × 1080. Frame times on the
 | 2.5 cm (default) | 15.4 ms | 12.7 ms | 8.5 ms | 5.4 ms |
 | 1.25 cm | 22.5 ms | 17.9 ms | 11.8 ms | 7.6 ms |
 
-Full quality includes shadows, ambient occlusion and temporal anti-aliasing (under 0.3 ms). The scaled columns trace fewer pixels and upscale to 1920 × 1080 over time. Looking down into the creek from close by costs about 14 ms at 2.5 cm, reflections included (rays cross all-water bricks in one step); grass within 12 m of the camera takes about 0.9 ms, 64,000 particles about 0.6 ms, and 256 falling bodies in view about 3 ms. The forest scene takes 5.7 ms to trace at 2.5 cm and 6.9 ms at 1.25 cm; its recipes cost under 0.1 ms. The haze and light shafts add about 1 ms at 1920 × 1080 (0.8–1.4 ms in the woods, depending on the view); a frame that has to trace the whole sun map (after the sun turns or the camera jumps) takes 3–6 ms more, once. Bloom and the tone mapping cost about 0.1 ms together. Over the six views of `--scene look`, the current lighting (crisp cells out to where they shrink below a pixel, bloom) takes the same GPU time on average as the softer look before it (13.4 → 13.3 ms, all passes, alternating runs); only the view from above the woods costs more, 1.5 ms, because distant trees keep their cells. The benchmark prints the GPU time of each pass. The table was measured before the landscape's plants were added; with them the trace at 2.5 cm takes about 9 % longer (alternating runs against the previous version). A simulation tick usually takes 1–3 ms; 300 pieces tumbling at once take about 14 ms a tick, falling to under 1 ms once they come to rest (after about two seconds). Ticks that would take more than 25 ms in one frame are dropped, so a heavy moment slows the game down instead of freezing it. Digging into a fallen tree of 100,000 cells takes 13–28 ms in that tick. Walking in the valley at 2.5 cm, a frame at full resolution takes about 18.5 ms on the GPU, just over what 60 FPS allows, so dynamic resolution steps it down a little. A felled tree of 350,000 cells costs 3–7 ms of CPU a frame while it is falling, and about 17 ms in the tick it comes loose. The largest scripted edits at 2.5 cm (digging a channel of more than a million cells in one command) take about 60 ms in one tick.
+Full quality includes shadows, ambient occlusion and temporal anti-aliasing (under 0.3 ms). The scaled columns trace fewer pixels and upscale to 1920 × 1080 over time. Looking down into the creek from close by costs about 14 ms at 2.5 cm, reflections included (rays cross all-water bricks in one step); grass within 12 m of the camera takes about 0.9 ms, 64,000 particles about 0.6 ms, and 256 falling bodies in view about 3 ms. The forest scene takes 5.7 ms to trace at 2.5 cm and 6.9 ms at 1.25 cm; its recipes cost under 0.1 ms. The haze and light shafts add about 1 ms at 1920 × 1080 (0.8–1.4 ms in the woods, depending on the view); a frame that has to trace the whole sun map (after the sun turns or the camera jumps) takes 3–6 ms more, once. Bloom and the tone mapping cost about 0.1 ms together. Over the six views of `--scene look`, the current lighting (crisp cells out to where they shrink below a pixel, bloom) takes the same GPU time on average as the softer look before it (13.4 → 13.3 ms, all passes, alternating runs); only the view from above the woods costs more, 1.5 ms, because distant trees keep their cells. The benchmark prints the GPU time of each pass. The table was measured before the landscape's plants were added; with them the trace at 2.5 cm takes about 9 % longer (alternating runs against the previous version). A simulation tick usually takes 1–3 ms; 300 pieces tumbling at once take about 14 ms a tick, falling to under 1 ms once they come to rest (after about two seconds). Ticks that would take more than 25 ms in one frame are dropped, so a heavy moment slows the game down instead of freezing it. Digging into a fallen tree of 100,000 cells takes 13–28 ms in that tick. Walking in the valley at 2.5 cm, a frame at full resolution takes about 18.5 ms on the GPU, just over what 60 FPS allows, so choosing Auto can reduce the trace size. A felled tree of 350,000 cells costs 3–7 ms of CPU a frame while it is falling, and about 17 ms in the tick it comes loose. The largest scripted edits at 2.5 cm (digging a channel of more than a million cells in one command) take about 60 ms in one tick.
 
 ## Project layout
 

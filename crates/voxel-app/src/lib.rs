@@ -164,7 +164,7 @@ impl Default for Config {
             res: 4,
             on_foot: true,
             render_scale: 1.0,
-            auto_scale: true,
+            auto_scale: false,
             vsync: true,
             show_fps: true,
             looks: None,
@@ -227,6 +227,7 @@ pub fn run_engine<G: Game>(config: Config, mut engine: Engine, mut game: G) -> R
         last_frame: Instant::now(),
         frame: 0,
         grabbed: false,
+        menu_click_held: false,
         error: None,
         title: String::new(),
         fps: Fps::default(),
@@ -266,6 +267,7 @@ struct Runner<G: Game> {
     frame: u32,
     /// Whether the window holds the cursor now (follows `input.captured`).
     grabbed: bool,
+    menu_click_held: bool,
     error: Option<String>,
     title: String,
     fps: Fps,
@@ -278,7 +280,10 @@ struct Runner<G: Game> {
 impl<G: Game> Runner<G> {
     fn open(&mut self, el: &ActiveEventLoop) -> Result<Win, String> {
         let (w, h) = self.config.size;
-        let attrs = Window::default_attributes().with_title(&self.config.title).with_inner_size(winit::dpi::LogicalSize::new(w as f64, h as f64));
+        let mut attrs = Window::default_attributes().with_title(&self.config.title).with_inner_size(winit::dpi::LogicalSize::new(w as f64, h as f64));
+        if self.engine.controls.pause_menu {
+            attrs = attrs.with_min_inner_size(winit::dpi::PhysicalSize::new(500, 284));
+        }
         let window = Arc::new(el.create_window(attrs).map_err(|e| format!("window: {e}"))?);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
@@ -303,7 +308,7 @@ impl<G: Game> Runner<G> {
         Ok(Win { window, surface, config, gfx })
     }
 
-    fn redraw(&mut self) {
+    fn redraw(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
@@ -325,6 +330,10 @@ impl<G: Game> Runner<G> {
             self.engine.step(&mut self.game);
         }
         self.engine.frame(&mut self.game, dt as f32);
+        if self.engine.view.quit {
+            el.exit();
+            return;
+        }
         let sounds = std::mem::take(&mut self.engine.sounds);
         if let Some(a) = &self.audio {
             a.play(sounds, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume);
@@ -332,6 +341,11 @@ impl<G: Game> Runner<G> {
         }
         self.sync_cursor();
         self.update_title();
+        if let Some(enabled) = self.engine.view.auto_scale.take() {
+            self.config.auto_scale = enabled;
+            self.auto_scale = autoscale::AutoScale::new(self.auto_scale.max);
+        }
+        self.engine.gpu_info.auto_scale = self.config.auto_scale;
         if let Some(s) = self.engine.view.render_scale {
             self.auto_scale.max = s;
         } else if self.config.auto_scale && !self.engine.paused() {
@@ -339,6 +353,10 @@ impl<G: Game> Runner<G> {
             self.engine.view.render_scale = self.auto_scale.update(self.engine.gpu_info.render_scale, dt, cpu);
         }
         let Some(w) = &mut self.win else { return };
+        if let Some(full) = self.engine.view.fullscreen.take() {
+            w.window.set_fullscreen(full.then(|| Fullscreen::Borderless(w.window.current_monitor())));
+        }
+        self.engine.gpu_info.fullscreen = w.window.fullscreen().is_some();
         if w.gfx.service(&mut self.engine) {
             w.config.present_mode = if w.gfx.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
             w.surface.configure(&w.gfx.device, &w.config);
@@ -423,6 +441,10 @@ impl<G: Game> ApplicationHandler for Runner<G> {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => {
+                self.engine.menu_resized();
+                if s.width == 0 || s.height == 0 {
+                    return;
+                }
                 if let Some(w) = &mut self.win {
                     w.config.width = s.width.max(1);
                     w.config.height = s.height.max(1);
@@ -433,18 +455,35 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if !event.repeat {
-                        if code == KeyCode::F11 && event.state == ElementState::Pressed {
-                            if let Some(w) = &self.win {
-                                let mode = w.window.fullscreen().is_none().then(|| Fullscreen::Borderless(w.window.current_monitor()));
-                                w.window.set_fullscreen(mode);
+                        if code == KeyCode::F11 {
+                            if event.state == ElementState::Pressed {
+                                self.engine.toggle_fullscreen();
                             }
+                            return;
+                        }
+                        if self.engine.menu_key(&mut self.game, code, event.state == ElementState::Pressed) {
+                            return;
                         }
                         self.engine.key(&mut self.game, code, event.state == ElementState::Pressed);
                     }
                 }
             }
+            WindowEvent::CursorMoved { position, .. } if !self.engine.input.captured => {
+                self.engine.menu_pointer(Some(Vec2::new(position.x as f32, position.y as f32)));
+            }
+            WindowEvent::CursorLeft { .. } => self.engine.menu_pointer(None),
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                if button == MouseButton::Left && !pressed && std::mem::take(&mut self.menu_click_held) {
+                    return;
+                }
+                if self.engine.paused() {
+                    if pressed && button == MouseButton::Left {
+                        self.menu_click_held = true;
+                        self.engine.menu_click(&mut self.game);
+                    }
+                    return;
+                }
                 if !self.engine.input.captured {
                     // the first click only takes the cursor
                     if pressed {
@@ -455,13 +494,19 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                 self.engine.mouse(&mut self.game, button, pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.engine.paused() {
+                    return;
+                }
                 self.engine.input.wheel += match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
             }
-            WindowEvent::Focused(false) => self.engine.input.release_all(),
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::Focused(false) => {
+                self.menu_click_held = false;
+                self.engine.lose_focus();
+            }
+            WindowEvent::RedrawRequested => self.redraw(el),
             _ => {}
         }
     }

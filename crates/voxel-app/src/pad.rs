@@ -83,6 +83,17 @@ impl Engine {
     /// A gamepad button went down or up.
     pub fn pad_button<G: Game>(&mut self, game: &mut G, b: PadButton, pressed: bool) {
         self.input.pad = true;
+        if self.paused() || (self.controls.pause_menu && b == PadButton::Start) {
+            let key = match b {
+                PadButton::B | PadButton::Start => KeyCode::Escape,
+                PadButton::A => KeyCode::Enter,
+                PadButton::DPadUp | PadButton::LeftBumper => KeyCode::ArrowUp,
+                PadButton::DPadDown | PadButton::RightBumper => KeyCode::ArrowDown,
+                _ => return,
+            };
+            self.menu_key(game, key, pressed);
+            return;
+        }
         match meaning(b) {
             Meaning::Key(k) => self.key(game, k, pressed),
             Meaning::Wheel(w) if pressed => self.input.wheel += w,
@@ -103,16 +114,19 @@ impl Engine {
     /// pad, once a frame. Triggers press and release the mouse buttons.
     pub fn pad_axes<G: Game>(&mut self, game: &mut G, left: Vec2, right: Vec2, left_trigger: f32, right_trigger: f32) {
         self.input.pad = true;
-        self.input.stick_move = dead_zone(left);
+        let paused = self.paused();
+        self.input.stick_move = if paused { Vec2::ZERO } else { dead_zone(left) };
         // look: squared, for fine aim near the centre
         let r = dead_zone(right);
-        self.input.stick_look = r * r.length();
+        self.input.stick_look = if paused { Vec2::ZERO } else { r * r.length() };
         for (i, (value, button)) in [(right_trigger, MouseButton::Left), (left_trigger, MouseButton::Right)].into_iter().enumerate() {
             let was = self.input.triggers[i];
             let now = if was { value > TRIGGER_OFF } else { value > TRIGGER_ON };
             if now != was {
                 self.input.triggers[i] = now;
-                self.mouse(game, button, now);
+                if !paused && (now || self.input.button(button)) {
+                    self.mouse(game, button, now);
+                }
             }
         }
     }

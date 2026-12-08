@@ -786,7 +786,7 @@ impl Renderer {
         let (sel, sel_n) = match s.selected {
             Some((c, n)) => {
                 let l = c - self.grid_origin_cells;
-                ([l.x, l.y, l.z, 1], [n.x, n.y, n.z, s.brush_radius])
+                ([l.x, l.y, l.z, if s.cube_brush { 2 } else { 1 }], [n.x, n.y, n.z, s.brush_radius])
             }
             None => ([0; 4], [0, 0, 0, s.brush_radius]),
         };
@@ -817,7 +817,7 @@ impl Renderer {
         };
         let wind_dir = s.wind.normalize_or(glam::Vec2::new(0.87, 0.49));
         let lr = &self.lights;
-        let p = Params {
+        let mut p = Params {
             key_light: [key_col.x, key_col.y, key_col.z, night],
             sky: [sun.x, sun.y, sun.z, cover],
             lights: [lr.dims.x, lr.dims.y, lr.dims.z, if s.glow_lights { lr.count as i32 } else { 0 }],
@@ -850,6 +850,9 @@ impl Renderer {
                 None => [0, 0, 0, 0xFF],
             },
         };
+        if !s.crosshair {
+            p.hotbar[3] |= 1 << 31;
+        }
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&p));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let fx_on = s.debug_mode == 0;

@@ -12,6 +12,10 @@ pub struct FrameSettings {
     pub time: f32,
     pub selected: Option<(IVec3, IVec3)>, // global cell, normal
     pub brush_radius: i32,
+    /// Match the cubic editing brush on the visible voxel faces.
+    pub cube_brush: bool,
+    /// Draw the built-in reticle when the application does not supply its own.
+    pub crosshair: bool,
     /// Material ids shown in the hotbar and the selected slot.
     pub hotbar: Option<(Vec<u16>, usize)>,
     /// Temporal anti-aliasing (jittered rays blended over frames).
@@ -92,6 +96,8 @@ impl Default for FrameSettings {
             time: 0.0,
             selected: None,
             brush_radius: 0,
+            cube_brush: false,
+            crosshair: true,
             hotbar: None,
             taa: true,
             far_filter: true,

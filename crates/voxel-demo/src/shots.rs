@@ -60,7 +60,7 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
         app.e.camera = cam;
         app.e.settings.selected = app.pick().map(|h| (h.cell, h.normal));
         app.e.settings.brush_radius = app.e.controls.brush;
-        app.e.settings.hotbar = Some((PLACEABLE.to_vec(), app.e.controls.selected));
+        app.e.settings.cube_brush = app.e.controls.cube_brush;
         let t = Instant::now();
         // a still: let the temporal anti-aliasing converge on this view
         renderer.reset_history();
