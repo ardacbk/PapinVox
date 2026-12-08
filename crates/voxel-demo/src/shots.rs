@@ -32,6 +32,7 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
     app.e.wait_lod();
     app.e.take_lod_changes();
     renderer.set_lod(&device, &queue, app.e.lod());
+    renderer.set_near(&device, &queue, app.e.near());
     if let Some(px) = std::env::var("VOX_LOD_PX").ok().and_then(|v| v.parse().ok()) {
         renderer.lod_px = px;
     }
@@ -105,6 +106,32 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
     let take = |app: &mut App, renderer: &mut Renderer, name: &str, cam: Camera, mode: i32| take_ex(app, renderer, name, cam, mode, Vec3::ZERO, true);
     let r = app.demo.params.res;
     let s = r as f32;
+    // VOX_SHOTS=landing: standing on the far land 600 m past the world's
+    // edge, where a fast flight lands; near and over the land, with the
+    // far filter on and off
+    if std::env::var("VOX_SHOTS").as_deref() == Ok("landing") {
+        let m = 10.0 * s;
+        app.e.walk_at(676.0 * m, -174.0 * m);
+        let eye = app.e.camera.pos + Vec3::Y * (1.6 * m);
+        let yaw = 297f32.to_radians();
+        let dir = Vec3::new(yaw.sin(), -0.12, -yaw.cos());
+        let cam = Camera::look_at(eye, eye + dir, 70.0);
+        app.e.camera = cam.clone();
+        app.e.wait_lod();
+        app.e.take_lod_changes();
+        renderer.set_lod(&device, &queue, app.e.lod());
+        renderer.set_near(&device, &queue, app.e.near());
+        take(&mut app, &mut renderer, "landing", cam.clone(), 0);
+        app.e.settings.far_filter = false;
+        take(&mut app, &mut renderer, "landing_filter_off", cam.clone(), 0);
+        // a view over the land from a little higher
+        let eye = eye + Vec3::Y * (6.0 * m);
+        let far = Camera::look_at(eye, eye + Vec3::new(yaw.sin(), -0.05, -yaw.cos()), 70.0);
+        take(&mut app, &mut renderer, "view_filter_off", far.clone(), 0);
+        app.e.settings.far_filter = true;
+        take(&mut app, &mut renderer, "view_filter_on", far, 0);
+        return;
+    }
     if std::env::var("VOX_SHOTS").as_deref() == Ok("horizon") {
         let eye = Vec3::new(42.0, 67.0, 48.0) * (10.0 * s);
         for (name, dir) in [("valley", Vec3::new(0.68, -0.15, 0.72)), ("ridge", Vec3::new(-0.8, -0.09, -0.6))] {
@@ -127,6 +154,7 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
         app.e.wait_lod();
         app.e.take_lod_changes();
         renderer.set_lod(&device, &queue, app.e.lod());
+        renderer.set_near(&device, &queue, app.e.near());
         take(&mut app, &mut renderer, "02r_exterior_travel", cam, 0);
         return;
     }

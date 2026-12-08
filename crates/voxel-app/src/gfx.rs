@@ -82,6 +82,7 @@ impl Gfx {
         engine.take_uploads();
         engine.take_lod_changes();
         renderer.set_lod(&device, &queue, engine.lod());
+        renderer.set_near(&device, &queue, engine.near());
         engine.gpu_info = crate::engine::GpuInfo {
             adapter: format!("{} ({:?})", adapter_info.name, adapter_info.backend),
             output_size: size,
@@ -156,7 +157,9 @@ impl Gfx {
             }
             engine.take_uploads();
             engine.take_lod_changes();
+            engine.take_near_change();
             self.renderer.set_lod(&self.device, &self.queue, engine.lod());
+            self.renderer.set_near(&self.device, &self.queue, engine.near());
             let _ = self.load_looks(engine, false);
             self.renderer.set_looks_enabled(&self.queue, self.looks.enabled);
         }
@@ -226,6 +229,13 @@ impl Gfx {
                 r.apply_lod_upload(&self.device, &self.queue, lod, *k, up);
             }
             r.upload_lod(&self.device, &self.queue, lod, LOD_UPLOAD_BYTES);
+        }
+        // the far land in fine cells round the eye, the same way
+        if engine.take_near_change() {
+            r.stage_near(&self.device, engine.near());
+        }
+        if let Some(near) = engine.near() {
+            r.upload_near(&self.device, &self.queue, near, LOD_UPLOAD_BYTES);
         }
         let poses: Vec<_> = engine.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);

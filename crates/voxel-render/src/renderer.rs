@@ -70,6 +70,12 @@ pub struct Renderer {
     lod_pending: Option<(lod::LodRes, lod::Cursor)>,
     /// The buffer of the levels last replaced, for the next ones.
     lod_spare: Option<wgpu::Buffer>,
+    /// The far land in fine cells around the eye, drawn as level 0; the
+    /// next one being sent (and the words sent), and the buffer last
+    /// replaced (see [`Renderer::stage_near`]).
+    near: lod::NearRes,
+    near_pending: Option<(lod::NearRes, usize)>,
+    near_spare: Option<wgpu::Buffer>,
     /// A pixel's size in fine cells where the coarse levels take over
     /// (1: a cell is a pixel there; less hands over nearer, faster and
     /// blockier: 0.8 measured 2 ms quicker than 1 in the bench's view).
@@ -236,6 +242,7 @@ impl Renderer {
                     ..storage_entry(28)
                 },
                 storage_entry(29),
+                storage_entry(30),
             ],
         });
         let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -338,6 +345,7 @@ impl Renderer {
         let sky_samples = sky_buffer(device, internal_size);
         let mut reflect = Reflect::new(device, &trace_mod);
         let lod = lod::LodRes::empty(device);
+        let near = lod::NearRes::empty(device);
         let (trace_bg, blit_bg) = Self::bind_groups(
             device,
             &trace_bgl,
@@ -357,8 +365,9 @@ impl Renderer {
             &sky_samples,
             &reflect,
             &lod.buf,
+            &near.buf,
         );
-        effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid));
+        effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid), (&lod.buf, &near.buf));
         reflect.bind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &scene_depth_view, internal_size, &look);
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
@@ -409,6 +418,9 @@ impl Renderer {
             lod_px: 0.8,
             lod_pending: None,
             lod_spare: None,
+            near,
+            near_pending: None,
+            near_spare: None,
         }
     }
 
@@ -432,6 +444,7 @@ impl Renderer {
         sky_samples: &wgpu::Buffer,
         reflect: &Reflect,
         lod: &wgpu::Buffer,
+        near: &wgpu::Buffer,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("trace bg"),
@@ -456,6 +469,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&reflect.map_view) },
                 wgpu::BindGroupEntry { binding: 24, resource: reflect.jobs_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -529,6 +543,7 @@ impl Renderer {
             &self.sky_samples,
             &self.reflect,
             &self.lod.buf,
+            &self.near.buf,
         );
         self.trace_bg = t;
         self.blit_bg = b;
@@ -540,6 +555,7 @@ impl Renderer {
             &self.palette_buf,
             &self.scene_depth_view,
             (&self.lights.list, &self.lights.grid),
+            (&self.lod.buf, &self.near.buf),
         );
         self.reflect.bind(
             device,
@@ -682,6 +698,46 @@ impl Renderer {
         let old = std::mem::replace(&mut self.lod, self.lod_pending.take().unwrap().0);
         self.lod_spare = Some(old.buf);
         self.rebind(device);
+        false
+    }
+
+    /// Replace the far land in fine cells around the eye with `near` (from
+    /// `voxel_core::lod::near_level`) over the next frames, the one on
+    /// screen staying until [`Self::upload_near`] has sent all of it.
+    /// None: draw none from the next frame.
+    pub fn stage_near(&mut self, device: &wgpu::Device, near: Option<&voxel_core::lod::Level>) {
+        let spare = self.near_pending.take().map(|(r, _)| r.buf).or_else(|| self.near_spare.take());
+        match near {
+            Some(level) => self.near_pending = Some((lod::NearRes::layout(device, level, spare), 0)),
+            None => {
+                let old = std::mem::replace(&mut self.near, lod::NearRes::empty(device));
+                self.near_spare = Some(old.buf);
+                self.rebind(device);
+            }
+        }
+    }
+
+    /// Draw `near` (see [`Self::stage_near`]) from the next frame on,
+    /// sent all at once.
+    pub fn set_near(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: Option<&voxel_core::lod::Level>) {
+        self.stage_near(device, near);
+        if let Some(level) = near {
+            self.upload_near(device, queue, level, usize::MAX);
+        }
+    }
+
+    /// Send up to `budget` bytes of the staged near land (see
+    /// [`Self::stage_near`]); once all is sent it is drawn. True while some
+    /// is left.
+    pub fn upload_near(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &voxel_core::lod::Level, budget: usize) -> bool {
+        let Some((res, at)) = &mut self.near_pending else { return false };
+        if !res.upload(queue, near, at, budget) {
+            return true;
+        }
+        let old = std::mem::replace(&mut self.near, self.near_pending.take().unwrap().0);
+        self.near_spare = Some(old.buf);
+        self.rebind(device);
+        self.effects.terrain_changed(); // its grass
         false
     }
 
@@ -920,9 +976,20 @@ impl Renderer {
                 }
                 None => [0, 0, 0, 0xFF],
             },
-            lod_head: [if s.lod { self.lod.levels() as i32 } else { 0 }, 0, 0, 0],
+            lod_head: match (s.lod, self.near.rows) {
+                (false, _) => [0; 4],
+                (true, None) => [self.lod.levels() as i32, 0, 0, 0],
+                (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, 0, 0],
+            },
             lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, 0.0, 0.0],
-            lod: self.lod.rows,
+            lod: {
+                // the near land first, as level 0, then the coarse levels
+                let mut rows = [[0; 4]; 3 * (voxel_core::lod::MAX_LEVELS + 1)];
+                let near = self.near.rows.as_ref().map_or(&[][..], |r| &r[..]);
+                rows[..near.len()].copy_from_slice(near);
+                rows[near.len()..near.len() + self.lod.rows.len()].copy_from_slice(&self.lod.rows);
+                rows
+            },
         };
         if !s.crosshair {
             p.hotbar[3] |= 1 << 31;

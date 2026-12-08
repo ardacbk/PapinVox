@@ -24,9 +24,9 @@ struct Params {
     sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
     object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
     object_size: vec4<i32>, // its box, cells
-    lod_head: vec4<i32>,    // x = coarse levels drawn
+    lod_head: vec4<i32>,    // x = coarse levels drawn, y = 1 when level 0 is the near window (near_data)
     lod_f: vec4<f32>,       // x = pixels per cell at hand-over, y = grass radius (m)
-    lod: array<vec4<i32>, 21>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
+    lod: array<vec4<i32>, 24>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -465,6 +465,14 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
 // group table and a brick pool laid out like the world's. Positions passed
 // to these functions are in the level's own cells, from its window's corner.
 @group(0) @binding(29) var<storage, read> lod_data: array<u32>;
+// The far land in fine cells around the eye, level 0 when lod_head.y is 1.
+@group(0) @binding(30) var<storage, read> near_data: array<u32>;
+
+// Word i of level k's group table and pool.
+fn lw(k: i32, i: u32) -> u32 {
+    if (k < P.lod_head.y) { return near_data[i]; }
+    return lod_data[i];
+}
 
 fn lod_scale(k: i32) -> f32 {
     return f32(1u << u32(P.lod[3 * k].w));
@@ -480,10 +488,10 @@ fn lod_brick(k: i32, b: vec3<i32>) -> u32 {
     if (any(b < vec3<i32>(0)) || any(b >= d)) { return 0u; }
     let gd = (d + vec3<i32>(3)) / 4;
     let q = b / 4;
-    let g = lod_data[u32(P.lod[3 * k + 1].w) + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y)];
+    let g = lw(k, u32(P.lod[3 * k + 1].w) + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y));
     if (g == 0u || (g & UNIFORM_BIT) != 0u) { return g; }
     let r = b & vec3<i32>(3);
-    return lod_data[u32(P.lod[3 * k + 2].x) + g - 1u + u32(r.x + r.y * 4 + r.z * 16)];
+    return lw(k, u32(P.lod[3 * k + 2].x) + g - 1u + u32(r.x + r.y * 4 + r.z * 16));
 }
 
 // cell_mat for a record in level k's pool
@@ -493,25 +501,25 @@ fn lod_cell(k: i32, entry: u32, c: vec3<i32>) -> u32 {
     }
     let off = u32(P.lod[3 * k + 2].x) + entry - 1u;
     let i = u32(c.x + c.y * 8 + c.z * 64);
-    let hdr = lod_data[off];
+    let hdr = lw(k, off);
     var base = off + 1u;
     if ((hdr & PACKED_FULL) == 0u) {
-        if (((lod_data[base + (i >> 5u)] >> (i & 31u)) & 1u) == 0u) {
+        if (((lw(k, base + (i >> 5u)) >> (i & 31u)) & 1u) == 0u) {
             return 0u;
         }
         base += 16u;
     }
     let b = hdr & 0xFFu;
     if (b == 0u) {
-        return lod_data[base] & 0xFFFFu;
+        return lw(k, base) & 0xFFFFu;
     }
     let idx_start = base + (((hdr >> 8u) & 0x1FFu) + 1u) / 2u;
     let bit = i * b;
-    let idx = (lod_data[idx_start + (bit >> 5u)] >> (bit & 31u)) & ((1u << b) - 1u);
+    let idx = (lw(k, idx_start + (bit >> 5u)) >> (bit & 31u)) & ((1u << b) - 1u);
     if (b == 16u) {
         return idx;
     }
-    return (lod_data[base + (idx >> 1u)] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+    return (lw(k, base + (idx >> 1u)) >> ((idx & 1u) * 16u)) & 0xFFFFu;
 }
 
 fn lod_mat(k: i32, c: vec3<i32>) -> u32 {
@@ -568,11 +576,11 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
     var steps = 0u;
     loop {
         let q = bcell / 4;
-        let g = lod_data[table + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y)];
+        let g = lw(k, table + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y));
         var entry = g;
         if (g != 0u && (g & UNIFORM_BIT) == 0u) {
             let r = bcell & vec3<i32>(3);
-            entry = lod_data[pool0 + g - 1u + u32(r.x + r.y * 4 + r.z * 16)];
+            entry = lw(k, pool0 + g - 1u + u32(r.x + r.y * 4 + r.z * 16));
         }
         if (entry == 0u && h.water_t >= 0.0 && h.water_x < 0.0) {
             h.water_x = t;
@@ -1305,7 +1313,7 @@ fn brick_density(b: vec3<i32>, k: i32) -> f32 {
     if ((e & UNIFORM_BIT) != 0u) { return select(0.0, 1.0, blocks_ray(e & 0xFFFFu)); }
     var header: u32;
     if (k < 0) { header = pool[e - 1u]; }
-    else { header = lod_data[u32(P.lod[3 * k + 2].x) + e - 1u]; }
+    else { header = lw(k, u32(P.lod[3 * k + 2].x) + e - 1u); }
     return f32((header >> 21u) & 0x3FFu) / 512.0;
 }
 

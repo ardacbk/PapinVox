@@ -444,6 +444,58 @@ fn an_exterior_crown_occludes_the_fine_world_behind_it() {
 }
 
 #[test]
+fn the_near_land_is_drawn_past_the_grid_and_swapped_whole() {
+    use voxel_core::lod::{Level, LevelSpec};
+    use voxel_core::raycast::GpuGrid;
+
+    voxel_core::set_res(1);
+    let size = (96, 96);
+    let mut fine = World::with_chunks(IVec3::splat(2));
+    fine.fill_box(IVec3::ZERO, IVec3::new(2, 64, 64), ids::LEAVES_PINK);
+    let Some(mut off) = render_test_world(fine, size) else { return };
+    // the far land in fine cells, past the grid's low x side
+    let spec = LevelSpec { origin: IVec3::new(-64, 0, 0), dims: IVec3::splat(64), shift: 0 };
+    let mut world = World::new();
+    world.fill_box(IVec3::new(-8, 0, 0), IVec3::new(-6, 64, 64), ids::LEAVES);
+    let grid = GpuGrid::from_world(&world, spec.origin / 8, spec.dims / 8);
+    let near = Level { spec, world, grid };
+    let view = off.texture().create_view(&Default::default());
+    let eye = Vec3::new(-24.0, 32.0, 32.0);
+    let cam = Camera::look_at(eye, eye + Vec3::X, 60.0);
+    let settings = voxel_render::FrameSettings {
+        debug_mode: 4,
+        crosshair: false,
+        grass: false,
+        bloom: false,
+        shadows: false,
+        ao: false,
+        clouds: 0.0,
+        shafts: false,
+        taa: false,
+        ..Default::default()
+    };
+    let green = |off: &mut voxel_app::Offscreen, lod: bool| {
+        let settings = voxel_render::FrameSettings { lod, ..settings.clone() };
+        off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &cam, 1.0, &settings, 0);
+        let pixels = off.read_rgba();
+        let i = 4 * (48 + 96 * 48);
+        pixels[i + 1] > pixels[i]
+    };
+    let (device, queue) = (&off.gfx.device, &off.gfx.queue);
+    off.gfx.renderer.stage_near(device, Some(&near));
+    // half sent: the grid behind it still shows
+    assert!(off.gfx.renderer.upload_near(device, queue, &near, 64));
+    assert!(!green(&mut off, true), "near land drawn before it was all sent");
+    let (device, queue) = (&off.gfx.device, &off.gfx.queue);
+    while off.gfx.renderer.upload_near(device, queue, &near, 64) {}
+    assert!(green(&mut off, true), "the near land hides the grid behind it");
+    assert!(!green(&mut off, false), "with the levels off only the grid is drawn");
+    let (device, queue) = (&off.gfx.device, &off.gfx.queue);
+    off.gfx.renderer.set_near(device, queue, None);
+    assert!(!green(&mut off, true), "dropped");
+}
+
+#[test]
 fn staged_levels_appear_only_once_fully_sent() {
     use voxel_core::lod::{Level, LevelSpec, Lod};
     use voxel_core::raycast::GpuGrid;

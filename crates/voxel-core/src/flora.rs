@@ -1276,6 +1276,179 @@ impl Prim {
     }
 }
 
+/// Kinds of tree in the far land ([`crate::far`]): the landscape's own,
+/// so that its woods go on past the world's edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FarSpecies {
+    Pine,
+    Birch,
+    Oak,
+    /// Autumn maple.
+    Maple,
+    /// Maple in copper leaf.
+    Copper,
+}
+
+/// Shapes of each far kind (each is also drawn mirrored, four ways).
+pub(crate) const FAR_VARIANTS: u32 = 4;
+
+/// A far tree at one level (cells `2^shift` fine cells wide): runs of cells
+/// along x, row by row, around the cell whose low corner is its base.
+pub(crate) struct Runs {
+    /// The box's lowest cell, from the base.
+    pub lo: IVec3,
+    /// Rows along y in the box (they go z by z).
+    pub ys: i32,
+    pub zs: i32,
+    /// Row `y + ys * z` holds `runs[rows[k]..rows[k + 1]]`.
+    pub rows: Vec<u32>,
+    /// x from and to (exclusive), from the base, and the material.
+    pub runs: Vec<(i16, i16, MaterialId)>,
+}
+
+/// A far tree at every level, finest first: its fine cells drawn once,
+/// coarser ones made from them like the world's own levels are.
+pub(crate) struct FarTree {
+    pub levels: Vec<Runs>,
+}
+
+/// The shapes of variant `v` of `species` (base at the origin, in fine
+/// cells of `res`): a little larger than the landscape's trees, as the far
+/// land's trees have room to grow.
+fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
+    let scale = 1.15 + 0.35 * v as f32 / (FAR_VARIANTS - 1) as f32;
+    let mut b = Builder { prims: vec![], m: 10.0 * res as f32 * scale, seed: 0, bare: false };
+    let tag = species as u32;
+    let mut rng = Rng::new(hash2(0xFA77_EE50 ^ tag, v as i32, 0) as u64);
+    b.begin(hash2(0x5EED_FA70 ^ tag, v as i32, 0));
+    let woods = [0.0, 0.6, 0.3, 0.9][(v % 4) as usize];
+    let base = Vec3::ZERO;
+    let form = |rng: &mut Rng| match v % 4 {
+        0 | 3 => MapleForm::Upright,
+        1 => MapleForm::Forked,
+        _ => MapleForm::OneSided(rng.f32() * TAU),
+    };
+    match species {
+        FarSpecies::Pine => pine(&mut b, &mut rng, base, woods),
+        FarSpecies::Birch => birch(&mut b, &mut rng, base, woods),
+        FarSpecies::Oak => oak(&mut b, &mut rng, base, woods, None),
+        FarSpecies::Maple => {
+            let f = form(&mut rng);
+            maple(&mut b, &mut rng, base, LEAVES_AUTUMN, woods, f)
+        }
+        FarSpecies::Copper => {
+            let f = form(&mut rng);
+            maple(&mut b, &mut rng, base, LEAVES_COPPER, woods, f)
+        }
+    }
+    b.prims
+}
+
+/// Cells of a box, dense, while a far tree is drawn.
+struct Dense {
+    lo: IVec3,
+    dims: IVec3,
+    cells: Vec<MaterialId>,
+}
+
+impl Dense {
+    fn index(&self, q: IVec3) -> Option<usize> {
+        let l = q - self.lo;
+        (l.cmpge(IVec3::ZERO).all() && l.cmplt(self.dims).all()).then(|| (l.x + self.dims.x * (l.y + self.dims.y * l.z)) as usize)
+    }
+
+    fn get(&self, q: IVec3) -> MaterialId {
+        self.index(q).map_or(AIR_ID, |i| self.cells[i])
+    }
+
+    /// The next coarser level, cell by cell from its eight children.
+    fn coarser(&self) -> Dense {
+        let lo = self.lo.div_euclid(IVec3::splat(2));
+        let hi = (self.lo + self.dims + IVec3::ONE).div_euclid(IVec3::splat(2));
+        let dims = hi - lo;
+        let mut cells = vec![AIR_ID; (dims.x * dims.y * dims.z) as usize];
+        let mut i = 0;
+        for z in lo.z..hi.z {
+            for y in lo.y..hi.y {
+                for x in lo.x..hi.x {
+                    let c = IVec3::new(x, y, z) * 2;
+                    let m: [MaterialId; 8] = std::array::from_fn(|k| self.get(c + IVec3::new((k & 1) as i32, ((k >> 1) & 1) as i32, (k >> 2) as i32)));
+                    cells[i] = crate::lod::coarse_cell(m);
+                    i += 1;
+                }
+            }
+        }
+        Dense { lo, dims, cells }
+    }
+
+    fn runs(&self) -> Runs {
+        let (ys, zs) = (self.dims.y, self.dims.z);
+        let mut rows = Vec::with_capacity((ys * zs) as usize + 1);
+        let mut runs = vec![];
+        for z in 0..zs {
+            for y in 0..ys {
+                rows.push(runs.len() as u32);
+                let row = &self.cells[(self.dims.x * (y + ys * z)) as usize..][..self.dims.x as usize];
+                let mut x = 0;
+                while x < row.len() {
+                    let m = row[x];
+                    let start = x;
+                    while x < row.len() && row[x] == m {
+                        x += 1;
+                    }
+                    if m != AIR_ID {
+                        let x0 = self.lo.x + start as i32;
+                        runs.push((x0 as i16, (self.lo.x + x as i32) as i16, m));
+                    }
+                }
+            }
+        }
+        rows.push(runs.len() as u32);
+        Runs { lo: self.lo, ys, zs, rows, runs }
+    }
+}
+
+/// Draw variant `v` of `species` at every level up to `levels - 1`.
+fn draw_far_tree(species: FarSpecies, v: u32, res: i32, levels: usize) -> FarTree {
+    let prims = far_prims(species, v, res);
+    let lo = prims.iter().fold(IVec3::splat(i32::MAX), |a, p| a.min(p.lo));
+    let hi = prims.iter().fold(IVec3::splat(i32::MIN), |a, p| a.max(p.hi));
+    let dims = hi - lo;
+    let mut d = Dense { lo, dims, cells: vec![AIR_ID; (dims.x * dims.y * dims.z) as usize] };
+    for pr in &prims {
+        for z in pr.lo.z..pr.hi.z {
+            for y in pr.lo.y..pr.hi.y {
+                for x in pr.lo.x..pr.hi.x {
+                    let q = IVec3::new(x, y, z);
+                    let Some(m) = pr.material_at(q) else { continue };
+                    let i = d.index(q).expect("inside the union of the shapes");
+                    if pr.rule != Rule::Fill || d.cells[i] == AIR_ID {
+                        d.cells[i] = m;
+                    }
+                }
+            }
+        }
+    }
+    let mut out = vec![d.runs()];
+    for _ in 1..levels {
+        d = d.coarser();
+        out.push(d.runs());
+    }
+    FarTree { levels: out }
+}
+
+/// Variant `v` of `species` at voxel size `res`, drawn once and kept.
+pub(crate) fn far_tree(species: FarSpecies, v: u32, res: i32) -> std::sync::Arc<FarTree> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Slot = Arc<OnceLock<Arc<FarTree>>>;
+    type Slots = Mutex<HashMap<(FarSpecies, u32, i32), Slot>>;
+    static TREES: OnceLock<Slots> = OnceLock::new();
+    let slot = TREES.get_or_init(Default::default).lock().unwrap().entry((species, v, res)).or_default().clone();
+    // drawn outside the lock: other kinds are drawn meanwhile on other threads
+    slot.get_or_init(|| Arc::new(draw_far_tree(species, v, res, crate::lod::MAX_LEVELS + 1))).clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

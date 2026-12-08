@@ -4,7 +4,7 @@
 //! [`Params::lod`].
 
 use super::*;
-use voxel_core::lod::{Lod, MAX_LEVELS};
+use voxel_core::lod::{Level, Lod, MAX_LEVELS};
 
 /// Words added to each level's pool for edits before it must be laid out again.
 const POOL_SPARE: usize = 1 << 16;
@@ -144,5 +144,63 @@ impl LodRes {
             queue.write_buffer(&self.buf, ((table + idx) * 4) as u64, bytemuck::bytes_of(&l.grid.groups[idx]));
         }
         true
+    }
+}
+
+/// The far land in fine cells around the eye
+/// (`voxel_core::lod::near_level`), in a buffer of its own (binding 30) so
+/// that it can follow the eye without the coarse levels: drawn as level 0.
+pub(crate) struct NearRes {
+    pub buf: wgpu::Buffer,
+    /// Its three rows (see [`LodRes::rows`]); None: there is none.
+    pub rows: Option<[[i32; 4]; 3]>,
+}
+
+impl NearRes {
+    pub fn empty(device: &wgpu::Device) -> Self {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("near"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { buf, rows: None }
+    }
+
+    /// The buffer and rows for `level` (group table, then pool), nothing in
+    /// it yet: fill it with [`Self::upload`]. `spare` is used when large enough.
+    pub fn layout(device: &wgpu::Device, level: &Level, spare: Option<wgpu::Buffer>) -> Self {
+        let table = level.grid.groups.len();
+        let end = table + level.grid.pool.len();
+        let buf = match spare {
+            Some(b) if b.size() >= (end * 4) as u64 => b,
+            _ => device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("near"),
+                size: (end * 4 + end / 2).max(64) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
+        let (o, d) = (level.spec.origin, level.grid.dims);
+        let rows = [[o.x, o.y, o.z, level.spec.shift as i32], [d.x, d.y, d.z, 0], [table as i32, 0, 0, 0]];
+        Self { buf, rows: Some(rows) }
+    }
+
+    /// Send up to `budget` more bytes of `level` from word `at` on (the
+    /// group table, then the pool). True once all of it is sent.
+    pub fn upload(&self, queue: &wgpu::Queue, level: &Level, at: &mut usize, budget: usize) -> bool {
+        let table = level.grid.groups.len();
+        let total = table + level.grid.pool.len();
+        let n = (total - *at).min(budget / 4);
+        let mut done = 0;
+        while done < n {
+            let w = *at + done;
+            let (words, base) = if w < table { (&level.grid.groups[..], 0) } else { (&level.grid.pool[..], table) };
+            let k = (n - done).min(base + words.len() - w);
+            queue.write_buffer(&self.buf, (w * 4) as u64, bytemuck::cast_slice(&words[w - base..w - base + k]));
+            done += k;
+        }
+        *at += n;
+        *at >= total
     }
 }

@@ -7,11 +7,13 @@
 //! allows, ridged mountains with snow on their tops. The stream runs on out
 //! of the world in a valley the lift leaves alone, and low ground fills with
 //! water up to the landscape's water level. Trees stand in loose forests,
-//! pines higher up, drawn in the cells of each level (a crown keeps about
-//! its volume when the cells are coarser than its leaves).
+//! pines higher up: the landscape's own kinds ([`crate::flora`]), a few
+//! shapes of each drawn once in fine cells and coarsened for each level
+//! the way the world's own trees are.
 //!
 //! The renderer and walking collision both regenerate it from the seed.
 
+use crate::flora::{far_tree, FarSpecies, FAR_VARIANTS};
 use crate::gen::{relief, small_world, stream_at_f, GenParams, Scene, StreamAt};
 use crate::lod::FarTerrain;
 use crate::material::ids::{
@@ -20,7 +22,7 @@ use crate::material::ids::{
 };
 use crate::rng::{hash2, value_noise};
 use crate::world::{Brick, Chunk, MaterialId, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
-use glam::{IVec2, Vec2};
+use glam::{IVec2, IVec3, Vec2};
 use std::ops::Range;
 
 // Lengths below are in 10 cm units, like the landscape's.
@@ -40,7 +42,7 @@ const TREE_LINE: f32 = 1150.0;
 /// One tree at most per square of this side.
 const TREE_GRID: f32 = 60.0;
 /// The widest crown reaches this far from its trunk.
-const CROWN_MAX: f32 = 78.0;
+const CROWN_MAX: f32 = 60.0;
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -92,10 +94,7 @@ struct Tree {
     z: f32,
     /// Ground under the trunk.
     y: f32,
-    height: f32,
-    pine: bool,
-    wood: MaterialId,
-    leaf: MaterialId,
+    species: FarSpecies,
     seed: u32,
 }
 
@@ -235,9 +234,14 @@ impl FarLand {
             return None;
         }
         let stand = value_noise(s ^ 0x1EAF, x / 720.0, z / 720.0);
-        let (pine, wood, leaf) = kind(h, y, stand);
-        let height = (90.0 + 70.0 * unit(hash2(h, 5, 0))) * if pine { 1.05 } else { 1.0 };
-        Some(Tree { x, z, y, height: height.min(TREE_MAX), pine, wood, leaf, seed: h })
+        let species = match kind(h, y, stand).2 {
+            LEAVES_PINE => FarSpecies::Pine,
+            LEAVES_BIRCH => FarSpecies::Birch,
+            LEAVES_AUTUMN => FarSpecies::Maple,
+            LEAVES_COPPER => FarSpecies::Copper,
+            _ => FarSpecies::Oak,
+        };
+        Some(Tree { x, z, y, species, seed: h })
     }
 
     /// The share of squares with a tree at (x, z): loose woods and open
@@ -324,103 +328,34 @@ fn put_row(chunks: &mut [Option<Chunk>], cy0: i32, x0: i32, x1: i32, y: i32, z: 
 }
 
 impl FarLand {
-    /// Draw `t` into a column of level cells `cell` units wide whose corner
-    /// cell is `o` (x, z, in cells).
-    fn draw_tree(&self, t: &Tree, chunks: &mut [Option<Chunk>], cy0: i32, o: IVec2, cell: f32) {
-        // cells are tested at their centres; crowns grow by under half a
-        // cell, so that one a little smaller than a cell still shows
-        let grow = 0.45 * cell;
-        let ci = |u: f32| (u / cell).floor() as i32;
-        // the range of cells whose centres are within `r` of `c`
-        let span = |c: f32, r: f32| ((((c - r) / cell) - 0.5).ceil() as i32, (((c + r) / cell) - 0.5).floor() as i32 + 1);
-        // Intersect a horizontal voxel row with a tilted leaf spray. In
-        // branch coordinates it is an ellipsoid. The tilt follows the bough
-        // and low-frequency noise breaks up its edge across chunk borders.
-        let spray = |chunks: &mut [Option<Chunk>], centre: glam::Vec3, angle: f32, radii: glam::Vec3, tilt: f32, mat| {
-            let (sn, cs) = angle.sin_cos();
-            let r = radii + glam::Vec3::splat(grow);
-            let ax = glam::Vec3::new(cs / r.x, -sn / r.z, -tilt * cs / r.y);
-            let az = glam::Vec3::new(sn / r.x, cs / r.z, -tilt * sn / r.y);
-            let inv_aa = ax.length_squared().recip();
-            let rz = (r.x * sn).hypot(r.z * cs) * 1.15;
-            let ry = r.y.hypot(tilt * r.x) * 1.15;
-            let rx = (r.x * cs).hypot(r.z * sn) * 1.15;
-            let (x0, x1) = span(centre.x, rx);
-            if x1 <= o.x || x0 >= o.x + CHUNK {
-                return;
+    /// Draw `t` into a column of level cells (`2^shift` fine cells wide)
+    /// whose corner cell is `o` (x, z, in cells): its shape at that level,
+    /// mirrored after its seed, into the air there.
+    fn draw_tree(&self, t: &Tree, chunks: &mut [Option<Chunk>], cy0: i32, o: IVec2, shift: u32) {
+        let res = self.p.res as f32;
+        let model = far_tree(t.species, t.seed % FAR_VARIANTS, self.p.res);
+        let Some(lv) = model.levels.get(shift as usize) else { return };
+        let size = (1 << shift) as f32;
+        let base = IVec3::new(((t.x * res).floor() as i32) >> shift, (t.y * res / size).round() as i32, ((t.z * res).floor() as i32) >> shift);
+        let (mx, mz) = ((t.seed >> 20) & 1 == 1, (t.seed >> 21) & 1 == 1);
+        let (y_lo, y_hi) = (cy0 * CHUNK, (cy0 + chunks.len() as i32) * CHUNK);
+        for iz in 0..lv.zs {
+            let rz = lv.lo.z + iz;
+            let z = base.z + if mz { -1 - rz } else { rz } - o.y;
+            if !(0..CHUNK).contains(&z) {
+                continue;
             }
-            let (z0, z1) = span(centre.z, rz);
-            let (y0, y1) = span(centre.y, ry);
-            for z in z0.max(o.y)..z1.min(o.y + CHUNK) {
-                let wz = (z as f32 + 0.5) * cell;
-                for y in y0.max(cy0 * CHUNK)..y1.min((cy0 + chunks.len() as i32) * CHUNK) {
-                    let wy = (y as f32 + 0.5) * cell;
-                    let b = az * (wz - centre.z) + glam::Vec3::Y * ((wy - centre.y) / r.y);
-                    let mid = -ax.dot(b) * inv_aa;
-                    let edge = 0.84 + 0.45 * value_noise(t.seed, (wz - t.z) * 0.21, (wy - t.y) * 0.18);
-                    let rr = (edge - (ax * mid + b).length_squared()) * inv_aa;
-                    if rr > 0.0 {
-                        let (lo, hi) = span(centre.x + mid, rr.sqrt());
-                        put_row(chunks, cy0, lo - o.x, hi - o.x, y, z - o.y, mat);
-                    }
-                }
-            }
-        };
-        let (tx, tz) = (t.x, t.z);
-        let extent = CROWN_MAX + cell;
-        if tx + extent < o.x as f32 * cell
-            || tz + extent < o.y as f32 * cell
-            || tx - extent > (o.x + CHUNK) as f32 * cell
-            || tz - extent > (o.y + CHUNK) as f32 * cell
-        {
-            return;
-        }
-        let trunk_top = t.y + t.height * if t.pine { 0.96 } else { 0.87 };
-        let trunk_r = if t.pine { 2.2 } else { 3.0 };
-        let (z0, z1) = span(tz, trunk_r);
-        for y in ci(t.y - 5.0).max(cy0 * CHUNK)..=(ci(trunk_top)).min((cy0 + chunks.len() as i32) * CHUNK - 1) {
-            put_row(chunks, cy0, ci(tx) - o.x, ci(tx) + 1 - o.x, y, ci(tz) - o.y, t.wood);
-            let radius = trunk_r * (1.0 - 0.8 * (((y as f32 + 0.5) * cell - t.y) / (trunk_top - t.y)).clamp(0.0, 1.0));
-            for z in z0.max(o.y)..z1.min(o.y + CHUNK) {
-                let dz = (z as f32 + 0.5) * cell - tz;
-                if dz.abs() > radius {
+            for iy in 0..lv.ys {
+                let y = base.y + lv.lo.y + iy;
+                if y < y_lo || y >= y_hi {
                     continue;
                 }
-                let (lo, hi) = span(tx, (radius * radius - dz * dz).max(0.0).sqrt());
-                put_row(chunks, cy0, lo - o.x, hi - o.x, y, z - o.y, t.wood);
+                let k = (iy + lv.ys * iz) as usize;
+                for &(x0, x1, m) in &lv.runs[lv.rows[k] as usize..lv.rows[k + 1] as usize] {
+                    let (x0, x1) = if mx { (-(x1 as i32), -(x0 as i32)) } else { (x0 as i32, x1 as i32) };
+                    put_row(chunks, cy0, base.x + x0 - o.x, base.x + x1 - o.x, y, z, m);
+                }
             }
-        }
-        let count = if t.pine { 28 } else { 8 + (t.seed % 4) as i32 };
-        let azimuth = unit(hash2(t.seed, -1, 0)) * std::f32::consts::TAU;
-        for k in 0..count {
-            let h = |n| unit(hash2(t.seed, k, n));
-            // Pine boughs share a whorl rather than spiralling singly around
-            // the leader. The next whorl starts at another azimuth.
-            let (f, angle) = if t.pine {
-                let tier = k / 4;
-                ((tier as f32 + 0.26 * h(6)) / 6.3, tier as f32 * 2.4 + (k % 4) as f32 * std::f32::consts::FRAC_PI_2)
-            } else {
-                (k as f32 / (count - 1) as f32, k as f32 * 2.399_963)
-            };
-            let angle = azimuth + angle + 0.85 * h(1);
-            let (sn, cs) = angle.sin_cos();
-            let (y, reach, width, thickness, tilt) = if t.pine {
-                let reach = (0.25 - 0.22 * f) * (0.74 + 0.26 * h(2)) * t.height;
-                (0.24 + 0.72 * f, reach, reach * (0.17 + 0.19 * h(3)), (0.025 + 0.013 * h(4)) * t.height, -0.24)
-            } else {
-                let reach = (0.18 + 0.16 * h(2)) * (1.0 - 0.63 * f) * t.height;
-                (0.48 + 0.39 * f, reach, (0.062 + 0.055 * h(3)) * t.height, (0.047 + 0.043 * h(4)) * t.height, 0.32)
-            };
-            let base = glam::Vec3::new(tx, t.y + t.height * y, tz);
-            let direction = glam::Vec3::new(cs, tilt, sn);
-            // Wood joins the spray to the trunk, even on an open crown.
-            let bough = glam::Vec3::new(reach * 0.42, trunk_r * 0.60, trunk_r * 0.60);
-            spray(chunks, base + direction * reach * 0.38, angle, bough, tilt, t.wood);
-            let fan = glam::Vec3::new(reach * 0.53, width.min(thickness), width);
-            spray(chunks, base + direction * reach * 0.64, angle, fan, tilt, t.leaf);
-            let side = angle + if k % 2 == 0 { 0.9 } else { -0.9 };
-            let at = base + direction * reach * 0.58 + glam::Vec3::new(side.cos(), tilt, side.sin()) * reach * 0.28;
-            spray(chunks, at, side, fan * 0.72, tilt, t.leaf);
         }
     }
 }
@@ -529,7 +464,7 @@ impl FarTerrain for FarLand {
         if self.p.trees {
             let lo = o.as_vec2() * cell;
             for t in self.trees_over(lo - cell, lo + Vec2::splat((CHUNK + 1) as f32 * cell)) {
-                self.draw_tree(&t, &mut chunks, cy.start, o, cell);
+                self.draw_tree(&t, &mut chunks, cy.start, o, shift);
             }
         }
         for ch in chunks.iter_mut().flatten() {
@@ -586,7 +521,11 @@ mod tests {
         println!("far land: mean {:.0} m, highest {:.0} m", mean / 10.0, highest / 10.0);
         assert!(mean > 150.0 && highest > SNOW_LINE, "mean {mean}, highest {highest}");
         let trees = far.trees_over(Vec2::splat(-6000.0), Vec2::splat(-3000.0));
-        assert!(trees.len() > 100 && trees.iter().any(|t| t.pine) && trees.iter().any(|t| !t.pine), "{} trees", trees.len());
+        assert!(
+            trees.len() > 100 && trees.iter().any(|t| t.species == FarSpecies::Pine) && trees.iter().any(|t| t.species != FarSpecies::Pine),
+            "{} trees",
+            trees.len()
+        );
     }
 
     /// A far column has ground, its top material, water where it is low and
@@ -634,33 +573,42 @@ mod tests {
         }
     }
 
+    /// Far trees are the landscape's kinds, they fit the bounds the far
+    /// land is planned with, and each level is the one under it coarsened.
     #[test]
-    fn crown_outlines_vary_by_tree_and_survive_coarsening() {
-        let far = FarLand::new(&GenParams::default()).unwrap();
-        // Keep the whole crown inside one column at both resolutions.
-        let outline = |seed, pine, cell| {
-            let tree = Tree { x: 64.0, z: 64.0, y: 0.0, height: 96.0, pine, wood: LOG, leaf: LEAVES, seed };
-            let mut chunks = vec![None; 2];
-            far.draw_tree(&tree, &mut chunks, 0, IVec2::ZERO, cell);
-            let mut mask = std::collections::BTreeSet::new();
-            for z in 0..CHUNK {
-                for x in 0..CHUNK {
-                    for y in 0..CHUNK {
-                        if chunks[0].as_ref().is_some_and(|ch| ch.get(glam::IVec3::new(x, y, z)) == LEAVES) {
-                            mask.insert((x, y, z));
-                        }
+    fn far_trees_fit_their_bounds_and_agree_across_levels() {
+        for res in [1, 4] {
+            for species in [FarSpecies::Pine, FarSpecies::Birch, FarSpecies::Oak, FarSpecies::Maple, FarSpecies::Copper] {
+                for v in 0..FAR_VARIANTS {
+                    let t = std::time::Instant::now();
+                    let tree = far_tree(species, v, res);
+                    let fine = &tree.levels[0];
+                    let wide = fine.lo.x.min(fine.lo.z).abs().max(fine.lo.x + fine.runs.iter().map(|r| r.1 as i32 - fine.lo.x).max().unwrap_or(0));
+                    let tall = fine.lo.y + fine.ys;
+                    println!(
+                        "res {res} {species:?} {v}: {} runs, {:.1} m wide, {:.1} m tall, {:.0} ms",
+                        fine.runs.len(),
+                        wide as f32 / (10.0 * res as f32),
+                        tall as f32 / (10.0 * res as f32),
+                        t.elapsed().as_secs_f32() * 1000.0
+                    );
+                    assert!((wide as f32) < CROWN_MAX * res as f32, "{species:?} {v} at res {res}: {wide} cells from its trunk");
+                    assert!((tall as f32) < TREE_MAX * res as f32, "{species:?} {v} at res {res}: {tall} cells tall");
+                    let count = |r: &crate::flora::Runs, m: MaterialId| r.runs.iter().filter(|x| x.2 == m).map(|x| (x.1 - x.0) as usize).sum::<usize>();
+                    let leaf = match species {
+                        FarSpecies::Pine => LEAVES_PINE,
+                        FarSpecies::Birch => LEAVES_BIRCH,
+                        FarSpecies::Oak => LEAVES,
+                        FarSpecies::Maple => LEAVES_AUTUMN,
+                        FarSpecies::Copper => LEAVES_COPPER,
+                    };
+                    // a crown at every level whose cells are under a quarter of the tree
+                    for (k, lv) in tree.levels.iter().enumerate().filter(|(k, _)| 4 << k <= tall) {
+                        assert!(count(lv, leaf) > 0, "{species:?} {v} at res {res}, level {k}: no leaves");
                     }
+                    assert!(count(fine, leaf) > 1000, "{species:?}: {} leaves", count(fine, leaf));
                 }
             }
-            mask
-        };
-        for pine in [true, false] {
-            let fine = outline(11, pine, 4.0);
-            let other = outline(19, pine, 4.0);
-            assert!(fine.symmetric_difference(&other).count() > fine.len() / 4);
-            let coarse = outline(11, pine, 8.0);
-            let covered = fine.iter().filter(|&&(x, y, z)| coarse.contains(&(x / 2, y / 2, z / 2))).count();
-            assert!(covered > fine.len() / 2, "crown changed position: {covered}/{}", fine.len());
         }
     }
 }

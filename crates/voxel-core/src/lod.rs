@@ -328,6 +328,49 @@ fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, home: IVec3, spec: Lev
     w
 }
 
+/// The distant landscape in fine cells (a level with `shift` 0) around
+/// `centre` (fine cells, x and z), about `half` cells each way: what a
+/// walker outside the fine world sees up close. The fine world's own
+/// columns stay empty (its grid draws them). None when nothing of the
+/// landscape is in it.
+pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, workers: usize) -> Option<Level> {
+    let lo = align_down(IVec3::new(centre.x - half, 0, centre.y - half));
+    let hi = align_up(IVec3::new(centre.x + half, 0, centre.y + half));
+    let top = far.top(IVec2::new(lo.x, lo.z), IVec2::new(hi.x, hi.z)).div_euclid(CHUNK) + 1;
+    let home = fine.div_euclid(IVec3::splat(CHUNK));
+    let (c0, c1) = (lo / CHUNK, hi / CHUNK);
+    let cols: Vec<(i32, i32)> =
+        (c0.z..c1.z).flat_map(|z| (c0.x..c1.x).map(move |x| (x, z))).filter(|&(x, z)| !((0..home.x).contains(&x) && (0..home.z).contains(&z))).collect();
+    let deep = |ch: &Chunk| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m));
+    let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
+        let chunks = far.column(0, cx, cz, 0..top);
+        // the stone under the lowest chunk with a surface in it is left out:
+        // the ground above it stops every ray first
+        let floor = chunks.iter().position(|c| c.as_ref().is_none_or(|ch| !deep(ch))).unwrap_or(0) as i32;
+        let floor = (floor - 1).max(0);
+        let out: Vec<(IVec3, Chunk)> =
+            chunks.into_iter().enumerate().skip(floor as usize).filter_map(|(cy, ch)| Some((IVec3::new(cx, cy as i32, cz), ch?))).collect();
+        (floor, out)
+    });
+    let bottom = parts.iter().filter(|p| !p.1.is_empty()).map(|p| p.0).min()?;
+    let mut w = World::new();
+    w.mark_all_dirty();
+    let mut ceiling = 0;
+    for (_, chunks) in parts {
+        for (c, mut ch) in chunks {
+            ch.compact();
+            ceiling = ceiling.max(c.y + 1);
+            w.insert_chunk(c, ch);
+        }
+    }
+    w.clear_dirty();
+    let origin = IVec3::new(lo.x, align_down(IVec3::splat(bottom * CHUNK)).y, lo.z);
+    let end = IVec3::new(hi.x, align_up(IVec3::splat((ceiling + 1) * CHUNK)).y, hi.z);
+    let spec = LevelSpec { shift: 0, origin, dims: end - origin };
+    let grid = GpuGrid::from_world(&w, spec.origin / BRICK, spec.dims / BRICK);
+    Some(Level { spec, world: w, grid })
+}
+
 impl Lod {
     /// Build the levels `specs` (from [`plan`]) over the fine world (`fine`
     /// cells from the origin).
@@ -533,5 +576,34 @@ mod tests {
         assert_eq!(l1.material(IVec3::new(30, 9, 30)), GRASS);
         assert_eq!(l1.material(IVec3::new(-30, 9, 30)), STONE);
         assert_eq!(l1.material(IVec3::new(-30, 10, 30)), AIR);
+    }
+
+    /// The near window holds the far land's ground and trees in fine
+    /// cells, leaves the fine world to its grid, and sits on the ground.
+    #[test]
+    fn the_near_window_is_the_far_land_in_fine_cells() {
+        use crate::gen::GenParams;
+        for res in [1, 4] {
+            let p = GenParams::at_res(res);
+            let far = crate::far::FarLand::new(&p).unwrap();
+            let fine = p.size();
+            let m = 10 * res;
+            let centre = IVec2::new(fine.x + 40 * m, fine.z / 2);
+            near_level(fine, &far, centre, 28 * m, 8); // draws the tree shapes once
+            let t = std::time::Instant::now();
+            let near = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 28 * m, 8).expect("land in the window");
+            let centre = centre + IVec2::new(8 * m, 0);
+            println!(
+                "res {res}: near window {:?} cells, built in {:.0} ms, {:.1} MB on the GPU",
+                near.spec.dims,
+                t.elapsed().as_secs_f32() * 1000.0,
+                (near.grid.groups.len() + near.grid.pool_words()) as f32 * 4.0 / 1e6
+            );
+            assert_eq!(near.spec.shift, 0);
+            let ground = far.ground_y(centre.x as f32, centre.y as f32) as i32;
+            assert!(near.spec.origin.y < ground && near.spec.origin.y + near.spec.dims.y > ground, "{:?} around ground {ground}", near.spec);
+            assert!(blocks_ray(near.world.material(IVec3::new(centre.x, ground - 1, centre.y))), "ground under the centre");
+            assert!(near.world.chunk(IVec3::new(fine.x / CHUNK - 1, ground / CHUNK, fine.z / CHUNK / 2)).is_none(), "the fine world is left to its grid");
+        }
     }
 }

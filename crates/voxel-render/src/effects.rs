@@ -138,6 +138,9 @@ impl Effects {
                 layout_entry(13, c, storage(false)),
                 layout_entry(14, c, uniform()),
                 layout_entry(15, c, storage(false)),
+                // the coarse levels and the far land round the eye: grass past the grid
+                layout_entry(29, c, storage(true)),
+                layout_entry(30, c, storage(true)),
             ],
         });
         let cpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -255,6 +258,7 @@ impl Effects {
         palette: &wgpu::Buffer,
         depth: &wgpu::TextureView,
         lights: (&wgpu::Buffer, &wgpu::Buffer),
+        lod: (&wgpu::Buffer, &wgpu::Buffer),
     ) {
         self.cbg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects bg"),
@@ -270,6 +274,8 @@ impl Effects {
                 e(13, &self.alive),
                 e(14, &self.params),
                 e(15, &self.grass),
+                e(29, lod.0),
+                e(30, lod.1),
             ],
         }));
         self.rbg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {

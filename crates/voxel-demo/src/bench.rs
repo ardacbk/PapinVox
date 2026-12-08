@@ -33,6 +33,7 @@ pub(crate) fn bench() {
     app.e.wait_lod();
     app.e.take_lod_changes();
     renderer.set_lod(&device, &queue, app.e.lod());
+    renderer.set_near(&device, &queue, app.e.near());
     if let Some(px) = std::env::var("VOX_LOD_PX").ok().and_then(|v| v.parse().ok()) {
         renderer.lod_px = px;
     }

@@ -11,7 +11,7 @@ use glam::{IVec2, IVec3, Vec2, Vec3, Vec4};
 use voxel_core::body::VoxelBody;
 use voxel_core::effects::Effects;
 use voxel_core::gen::{GenParams, Scene};
-use voxel_core::lod::{FarTerrain, Lod};
+use voxel_core::lod::{FarTerrain, Level, Lod};
 use voxel_core::material::{ids, PLACEABLE};
 use voxel_core::player::{eye_height, Player};
 use voxel_core::prefab::Prefab;
@@ -335,6 +335,12 @@ pub struct Engine {
     /// levels were built anew (or dropped) and go up whole.
     lod_uploads: Vec<(usize, Upload)>,
     lod_new: bool,
+    /// The far land in fine cells around the eye, the centre it was asked
+    /// for, its build and whether it changed since the renderer took it.
+    near: Option<Level>,
+    near_at: Option<IVec2>,
+    near_job: Option<std::thread::JoinHandle<Option<Level>>>,
+    near_new: bool,
     walking_world: exterior::WalkingWorld,
     size: IVec3,
     next_op: u64,
@@ -359,6 +365,12 @@ pub struct Engine {
 
 /// How far the far land reaches across, metres (its last level ends there).
 const FAR_REACH_M: f32 = 6000.0;
+
+/// The far land is drawn in fine cells this far round the eye, metres (the
+/// fine cells hand over to coarser ones about 15 m out at 1080p) ...
+const NEAR_HALF_M: f32 = 28.0;
+/// ... and built again once the eye is this far from its centre.
+const NEAR_STEP_M: f32 = 8.0;
 
 /// The coarse levels over `world` (`size` cells from the origin), with the
 /// far land of the landscape `origin` around it when it has one.
@@ -439,6 +451,10 @@ impl Engine {
             lod_missed: Vec::new(),
             lod_uploads: Vec::new(),
             lod_new: false,
+            near: None,
+            near_at: None,
+            near_job: None,
+            near_new: false,
             size,
             next_op: 1,
             last_edit_tick: 0,
@@ -807,6 +823,10 @@ impl Engine {
                 self.lod_source = None;
                 self.lod_uploads.clear();
                 self.lod_new = true;
+                self.near = None;
+                self.near_at = None;
+                self.near_job = None;
+                self.near_new = true;
                 if wanted {
                     self.want_lod();
                 }
@@ -821,6 +841,56 @@ impl Engine {
     /// travel moves the landscape windows away from their last centre.
     pub fn want_lod(&mut self) {
         self.start_lod(true);
+        self.start_near(false);
+    }
+
+    /// Keep the far land in fine cells around the eye: built again on a
+    /// worker once the eye is [`NEAR_STEP_M`] from its centre (`wait`: here
+    /// and now).
+    fn start_near(&mut self, wait: bool) {
+        if let Some(job) = self.near_job.take_if(|j| wait || j.is_finished()) {
+            if let Ok(level) = job.join() {
+                self.near = level;
+                self.near_new = true;
+            }
+        }
+        if self.near_job.is_some() {
+            return;
+        }
+        let Some(far) = voxel_core::far::FarLand::new(&self.origin) else { return };
+        let m = Self::cells_per_metre();
+        let eye = IVec2::new(self.camera.pos.x.floor() as i32, self.camera.pos.z.floor() as i32);
+        if self.near_at.is_some_and(|c| (eye - c).abs().max_element() < (NEAR_STEP_M * m) as i32) {
+            return;
+        }
+        // high above the land its coarse levels are as sharp as these
+        if self.camera.pos.y - far.ground_y(self.camera.pos.x, self.camera.pos.z) > NEAR_HALF_M * m {
+            return;
+        }
+        self.near_at = Some(eye);
+        let (size, half) = (self.size, (NEAR_HALF_M * m) as i32);
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let workers = if wait { cores } else { cores.div_ceil(2) };
+        let job = std::thread::spawn(move || {
+            // only its GPU form is kept: thousands of chunks are freed here,
+            // not on the frame thread
+            voxel_core::lod::near_level(size, &far, eye, half, workers).map(|level| Level { world: World::new(), ..level })
+        });
+        self.near_job = Some(job);
+        if wait {
+            self.start_near(true);
+        }
+    }
+
+    /// The far land in fine cells around the eye, once built (see
+    /// `Renderer::stage_near`).
+    pub fn near(&self) -> Option<&Level> {
+        self.near.as_ref()
+    }
+
+    /// Whether [`Engine::near`] changed since the last call.
+    pub fn take_near_change(&mut self) -> bool {
+        std::mem::take(&mut self.near_new)
     }
 
     fn start_lod(&mut self, background: bool) {
@@ -854,6 +924,7 @@ impl Engine {
             self.finish_lod(lod);
             self.start_lod(false);
         }
+        self.start_near(true);
     }
 
     /// The coarse levels, once built.
