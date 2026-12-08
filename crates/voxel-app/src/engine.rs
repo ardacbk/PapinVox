@@ -324,7 +324,9 @@ pub struct Engine {
     uploads: Vec<Upload>,
     /// Coarse copies of the world and the far land for distant pixels
     /// ([`Engine::want_lod`]), once built.
-    lod: Option<Lod>,
+    /// Shared with the build of the next levels, which takes most of its
+    /// columns from them (the edits made meanwhile wait in `lod_missed`).
+    lod: Option<std::sync::Arc<Lod>>,
     /// The levels being built on another thread, and the bricks changed
     /// meanwhile (brought in when they are done).
     lod_centre: IVec2,
@@ -341,6 +343,18 @@ pub struct Engine {
     near_at: Option<IVec2>,
     near_job: Option<std::thread::JoinHandle<Option<Level>>>,
     near_new: bool,
+    /// Changes to it for the renderer (see [`Engine::take_near_uploads`]).
+    near_uploads: Vec<Upload>,
+    /// The far land's chunks the player changed (fine cells; not saved),
+    /// and those changed while a near window was being built.
+    outside: World,
+    near_missed: Vec<IVec3>,
+    /// The window before the one drawn: it lends the next one its columns.
+    near_old: Option<Level>,
+    /// The eye's horizontal speed (cells/s, smoothed) and where it was
+    /// last seen, to build the next window ahead of it.
+    near_vel: Vec2,
+    near_seen: Option<(Vec3, std::time::Instant)>,
     walking_world: exterior::WalkingWorld,
     size: IVec3,
     next_op: u64,
@@ -363,28 +377,34 @@ pub struct Engine {
     body_motion: std::collections::HashMap<u64, (Vec3, u64)>,
 }
 
+/// The coarse levels are built again round the eye once it is this far
+/// from their centre, metres (their finest reaches about 30 m at 1080p and
+/// 70 m from its centre).
+const LOD_STEP_M: f32 = 32.0;
+
 /// How far the far land reaches across, metres (its last level ends there).
 const FAR_REACH_M: f32 = 6000.0;
 
 /// The far land is drawn in fine cells this far round the eye, metres (the
 /// fine cells hand over to coarser ones about 15 m out at 1080p) ...
 const NEAR_HALF_M: f32 = 28.0;
-/// ... and built again once the eye is this far from its centre.
+/// ... and built again once the eye is this far from its centre ...
 const NEAR_STEP_M: f32 = 8.0;
+/// ... centred where the eye will be this many seconds later (building
+/// and sending one takes about half a second).
+const NEAR_LEAD_S: f32 = 1.0;
 
 /// The coarse levels over `world` (`size` cells from the origin), with the
 /// far land of the landscape `origin` around it when it has one.
-fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, background: bool) -> Lod {
+/// `old`: the levels on screen, to take the columns they share from.
+fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, background: bool, old: Option<&Lod>) -> Lod {
     let far = voxel_core::far::FarLand::new(origin);
     let far = far.as_ref().map(|f| f as &dyn FarTerrain);
     let reach = (FAR_REACH_M * Engine::cells_per_metre()) as i32;
     let specs = voxel_core::lod::plan_at(size, far.map(|f| (f, reach)), centre);
-    if background {
-        let available = std::thread::available_parallelism().map_or(1, usize::from);
-        Lod::build_with_workers(world, size, &specs, far, available.div_ceil(2))
-    } else {
-        Lod::build(world, size, &specs, far)
-    }
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = if background { available.div_ceil(2) } else { available };
+    Lod::build_lending(world, size, &specs, far, workers, old)
 }
 
 impl Engine {
@@ -455,6 +475,12 @@ impl Engine {
             near_at: None,
             near_job: None,
             near_new: false,
+            near_uploads: Vec::new(),
+            outside: World::new(),
+            near_missed: Vec::new(),
+            near_old: None,
+            near_vel: Vec2::ZERO,
+            near_seen: None,
             size,
             next_op: 1,
             last_edit_tick: 0,
@@ -532,8 +558,15 @@ impl Engine {
     /// The world cell under the crosshair within `reach_m` metres (bodies
     /// are not counted; see [`Engine::pick_body`]).
     pub fn pick(&self, reach_m: f32) -> Option<Hit> {
-        let h = self.grid.raycast(self.camera.pos, self.camera.forward(), 4096).hit()?;
-        (h.t <= reach_m * Self::cells_per_metre()).then_some(h)
+        let reach = reach_m * Self::cells_per_metre();
+        let (o, d) = (self.camera.pos, self.camera.forward());
+        let fine = self.grid.raycast(o, d, 4096).hit().filter(|h| h.t <= reach);
+        // the far land round the eye, in the same cells
+        let far = self.near.as_ref().and_then(|l| l.grid.raycast(o, d, 4096).hit()).filter(|h| h.t <= reach && !self.in_world(h.cell));
+        match (fine, far) {
+            (Some(a), Some(b)) => Some(if b.t < a.t { b } else { a }),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The nearest moving body under the crosshair within `reach_m` metres:
@@ -694,7 +727,7 @@ impl Engine {
         let top = self.exterior_ground(x, z).unwrap_or_else(|| self.surface_y(x as i32, z as i32).unwrap_or(0) as f32 + 1.0);
         let mut pl = Player::new(Vec3::new(x, top, z));
         let mut n = 0;
-        while n < 4000 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos), pl.pos) {
+        while n < 4000 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos, &self.outside), pl.pos) {
             pl.pos.y += 1.0;
             n += 1;
         }
@@ -827,6 +860,10 @@ impl Engine {
                 self.near_at = None;
                 self.near_job = None;
                 self.near_new = true;
+                self.near_uploads.clear();
+                self.outside = World::new();
+                self.near_missed.clear();
+                self.near_old = None;
                 if wanted {
                     self.want_lod();
                 }
@@ -849,9 +886,28 @@ impl Engine {
     /// and now).
     fn start_near(&mut self, wait: bool) {
         if let Some(job) = self.near_job.take_if(|j| wait || j.is_finished()) {
-            if let Ok(level) = job.join() {
-                self.near = level;
+            if let Ok(mut level) = job.join() {
+                // the player's changes made while it was built
+                if let Some(l) = &mut level {
+                    let mut bricks = vec![];
+                    for c in std::mem::take(&mut self.near_missed) {
+                        if let Some(ch) = self.outside.chunk(c) {
+                            l.world.insert_chunk(c, ch.clone());
+                            bricks.extend((0..64).map(|i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16)));
+                        }
+                    }
+                    let (lo, hi) = (l.spec.origin / BRICK, (l.spec.origin + l.spec.dims) / BRICK);
+                    bricks.retain(|b| b.cmpge(lo).all() && b.cmplt(hi).all());
+                    l.grid.update(&l.world, &bricks);
+                }
+                // the next window borrows from this one
+                if let Some(old) = std::mem::replace(&mut self.near, level) {
+                    if let Some(older) = self.near_old.replace(old) {
+                        std::thread::spawn(move || drop(older)); // thousands of chunks
+                    }
+                }
                 self.near_new = true;
+                self.near_uploads.clear();
             }
         }
         if self.near_job.is_some() {
@@ -859,23 +915,42 @@ impl Engine {
         }
         let Some(far) = voxel_core::far::FarLand::new(&self.origin) else { return };
         let m = Self::cells_per_metre();
-        let eye = IVec2::new(self.camera.pos.x.floor() as i32, self.camera.pos.z.floor() as i32);
+        let pos = self.camera.pos;
+        let now = std::time::Instant::now();
+        if let Some((last, at)) = self.near_seen.replace((pos, now)) {
+            let dt = (now - at).as_secs_f32();
+            if dt > 1e-3 {
+                let v = Vec2::new(pos.x - last.x, pos.z - last.z) / dt;
+                // a jump (a teleport, a reset) is no speed
+                let v = if v.length() > 400.0 * m { Vec2::ZERO } else { v };
+                self.near_vel = self.near_vel.lerp(v, (dt * 4.0).min(1.0));
+            }
+        }
+        let lead = if wait { Vec2::ZERO } else { (self.near_vel * NEAR_LEAD_S).clamp_length_max(NEAR_HALF_M * m * 0.5) };
+        let eye = (Vec2::new(pos.x, pos.z) + lead).floor().as_ivec2();
         if self.near_at.is_some_and(|c| (eye - c).abs().max_element() < (NEAR_STEP_M * m) as i32) {
             return;
         }
-        // high above the land its coarse levels are as sharp as these
-        if self.camera.pos.y - far.ground_y(self.camera.pos.x, self.camera.pos.z) > NEAR_HALF_M * m {
+        // high above the land its coarse levels are as sharp as these (built
+        // a little before, for a landing)
+        if pos.y - far.ground_y(pos.x, pos.z) > 2.0 * NEAR_HALF_M * m {
             return;
         }
         self.near_at = Some(eye);
         let (size, half) = (self.size, (NEAR_HALF_M * m) as i32);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let workers = if wait { cores } else { cores.div_ceil(2) };
-        let job = std::thread::spawn(move || {
-            // only its GPU form is kept: thousands of chunks are freed here,
-            // not on the frame thread
-            voxel_core::lod::near_level(size, &far, eye, half, workers).map(|level| Level { world: World::new(), ..level })
-        });
+        // all but the frame's own core, or half while the coarse levels build
+        let workers = if wait {
+            cores
+        } else if self.lod_job.is_some() {
+            cores.div_ceil(2)
+        } else {
+            (cores - 1).max(1)
+        };
+        let edits = self.outside.snapshot();
+        self.near_missed.clear();
+        let old = self.near_old.take();
+        let job = std::thread::spawn(move || voxel_core::lod::near_level(size, &far, eye, half, workers, Some(&edits), old));
         self.near_job = Some(job);
         if wait {
             self.start_near(true);
@@ -893,6 +968,64 @@ impl Engine {
         std::mem::take(&mut self.near_new)
     }
 
+    /// The player's changes to [`Engine::near`] since the last call (send
+    /// them with `Renderer::apply_near_upload`).
+    pub fn take_near_uploads(&mut self) -> Vec<Upload> {
+        std::mem::take(&mut self.near_uploads)
+    }
+
+    /// Is `cell` in the editable world (not the far land around it)?
+    fn in_world(&self, cell: IVec3) -> bool {
+        cell.cmpge(IVec3::ZERO).all() && cell.cmplt(self.size).all()
+    }
+
+    /// Fill the part of `shape` on the far land with `material` (AIR digs):
+    /// where the land round the eye is drawn in fine cells. It changes what
+    /// is drawn and walked on there; nothing on the far land simulates.
+    fn edit_outside(&mut self, shape: &EditShape, material: MaterialId) {
+        let Some(near) = &mut self.near else { return };
+        let (lo, hi) = (near.spec.origin, near.spec.origin + near.spec.dims);
+        let size = self.size;
+        let cells: Vec<IVec3> =
+            shape.cells().into_iter().filter(|p| p.cmpge(lo).all() && p.cmplt(hi).all() && !(p.cmpge(IVec3::ZERO).all() && p.cmplt(size).all())).collect();
+        if cells.is_empty() {
+            return;
+        }
+        let at = shape.bounds();
+        let at = (at.0 + at.1).as_vec3() * 0.5;
+        if material == AIR {
+            self.effects.dig(&near.world, shape);
+            self.builtin_sound(Sound::Dig, Some(at), 0.8);
+        } else {
+            self.effects.place(&near.world, shape, material);
+            self.builtin_sound(Sound::Place, Some(at), 0.8);
+        }
+        let Some(near) = &mut self.near else { return };
+        let mut bricks = std::collections::BTreeSet::new();
+        let mut chunks = std::collections::BTreeSet::new();
+        for p in cells {
+            let c = p.div_euclid(IVec3::splat(CHUNK));
+            if material == AIR && near.world.chunk(c).is_none() {
+                continue;
+            }
+            near.world.set_raw(p, material);
+            bricks.insert(p.div_euclid(IVec3::splat(BRICK)).to_array());
+            chunks.insert(c.to_array());
+        }
+        for c in chunks {
+            let c = IVec3::from_array(c);
+            if let Some(ch) = near.world.chunk(c) {
+                self.outside.insert_chunk(c, ch.clone());
+            }
+            if self.near_job.is_some() {
+                self.near_missed.push(c);
+            }
+        }
+        self.outside.revision += 1;
+        let bricks: Vec<IVec3> = bricks.into_iter().map(IVec3::from_array).collect();
+        self.near_uploads.push(near.grid.update(&near.world, &bricks));
+    }
+
     fn start_lod(&mut self, background: bool) {
         if self.lod_job.is_some() {
             return;
@@ -902,7 +1035,7 @@ impl Engine {
         // Use a dead band so crossing a chunk edge cannot launch a rebuild
         // every time the walker changes direction.
         let distance = (eye - self.lod_centre).abs().max_element();
-        let recenter = distance >= (64.0 * Self::cells_per_metre()) as i32 && voxel_core::far::FarLand::new(&self.origin).is_some();
+        let recenter = distance >= (LOD_STEP_M * Self::cells_per_metre()) as i32 && voxel_core::far::FarLand::new(&self.origin).is_some();
         if self.lod.is_some() && !recenter {
             return;
         }
@@ -913,7 +1046,8 @@ impl Engine {
         let world = self.lod_source.take().unwrap_or_else(|| self.sim.world.snapshot());
         let (size, origin) = (self.size, self.origin.clone());
         self.lod_missed.clear();
-        self.lod_job = Some(std::thread::spawn(move || (build_lod(&world, size, &origin, centre, background), world)));
+        let old = self.lod.clone();
+        self.lod_job = Some(std::thread::spawn(move || (build_lod(&world, size, &origin, centre, background, old.as_deref()), world)));
     }
 
     /// Wait until the coarse levels are built (still pictures, benchmarks).
@@ -929,7 +1063,7 @@ impl Engine {
 
     /// The coarse levels, once built.
     pub fn lod(&self) -> Option<&Lod> {
-        self.lod.as_ref()
+        self.lod.as_deref()
     }
 
     /// Changes of the coarse levels since the last call: whether they were
@@ -946,7 +1080,7 @@ impl Engine {
             lod.update(&self.sim.world, &missed);
             self.sync_lod_source(&missed);
         }
-        if let Some(retired) = self.lod.replace(lod) {
+        if let Some(retired) = self.lod.replace(std::sync::Arc::new(lod)) {
             // A window contains thousands of separately allocated chunks.
             // Releasing those on the frame thread stalls the swap even
             // when the new GPU buffer is uploaded in slices.
@@ -982,7 +1116,8 @@ impl Engine {
         } else {
             self.sync_lod_source(dirty);
         }
-        if let Some(lod) = &mut self.lod {
+        // (not while the next build reads them: `lod_missed` holds these)
+        if let Some(lod) = self.lod.as_mut().and_then(std::sync::Arc::get_mut) {
             let ups = lod.update(&self.sim.world, dirty);
             self.lod_uploads.extend(ups);
         }
@@ -1309,7 +1444,7 @@ impl Engine {
                     pl.pos.y = pl.pos.y.max(y);
                 }
                 let mut n = 0;
-                while n < 400 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos), pl.pos) {
+                while n < 400 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos, &self.outside), pl.pos) {
                     pl.pos.y += 1.0;
                     n += 1;
                 }
@@ -1452,7 +1587,14 @@ impl Engine {
                 return;
             }
         }
-        self.edit(shape, material);
+        // a brush across the world's edge changes both sides
+        let cells = shape.cells();
+        if cells.iter().any(|&p| !self.in_world(p)) {
+            self.edit_outside(&shape, material);
+        }
+        if cells.iter().any(|&p| self.in_world(p)) {
+            self.edit(shape, material);
+        }
     }
 
     /// Pick up the loose piece under the crosshair (within 3.5 m), or lift
@@ -1707,7 +1849,7 @@ impl Engine {
         let cpm = Self::cells_per_metre();
         let held = self.held.map(|h| h.0);
         if let Some(pl) = &mut self.player {
-            let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
+            let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos, &self.outside);
             self.sim.player_crouch_in(ground, pl, crouch);
             let speed = self.controls.walk_speed
                 * if pl.crouching {

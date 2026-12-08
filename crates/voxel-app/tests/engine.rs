@@ -1213,6 +1213,42 @@ fn landing_from_flight_falls_to_the_ground() {
 }
 
 #[test]
+fn digging_and_building_on_the_far_land() {
+    voxel_core::set_res(1);
+    let params = GenParams { chunks: IVec3::new(4, 8, 10), trees: false, bridge: false, ..Default::default() };
+    let far = voxel_core::far::FarLand::new(&params).expect("a far land");
+    let mut e = Engine::generate(params);
+    // 10 m past the low x side, 1.5 m above the ground, looking down
+    let (x, z) = (-100.0, 60.0);
+    let eye = Vec3::new(x, far.ground_y(x, z) + 15.0, z);
+    e.camera = Camera::look_at(eye, eye - Vec3::Y + Vec3::X * 0.01, 70.0);
+    e.wait_lod();
+    assert!(e.near().is_some(), "the far land round the eye in fine cells");
+    e.take_near_uploads();
+    let h = e.pick(5.0).expect("the far land is picked");
+    assert!(h.cell.x < 0, "{h:?}");
+    e.controls.brush = 0;
+    e.use_tool(true);
+    assert_eq!(e.near().unwrap().world.material(h.cell), AIR, "dug");
+    assert!(!e.take_near_uploads().is_empty(), "sent to the screen");
+    let deeper = e.pick(5.0).expect("the cell below");
+    assert!(deeper.t > h.t, "{deeper:?} after {h:?}");
+    e.use_tool(true);
+    // build on the cell below the two dug
+    e.controls.materials = vec![ids::STONE];
+    e.controls.selected = 0;
+    e.use_tool(false);
+    assert_eq!(e.near().unwrap().world.material(deeper.cell), ids::STONE, "built");
+    assert_eq!(e.near().unwrap().world.material(h.cell), AIR);
+    // a new window round the eye keeps them
+    let moved = Vec3::new(x - 120.0, eye.y, z);
+    e.camera = Camera::look_at(moved, moved - Vec3::Y + Vec3::X * 0.01, 70.0);
+    e.wait_lod();
+    assert_eq!(e.near().unwrap().world.material(deeper.cell), ids::STONE, "kept");
+    assert_eq!(e.near().unwrap().world.material(h.cell), AIR, "kept");
+}
+
+#[test]
 fn the_key_left_of_one_equips_the_next_tool() {
     let mut e = floor();
     e.controls.pause_menu = true;

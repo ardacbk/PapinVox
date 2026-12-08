@@ -741,6 +741,18 @@ impl Renderer {
         false
     }
 
+    /// Send the changes `up` of the near land (from editing it), to the
+    /// staged one while there is one.
+    pub fn apply_near_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &voxel_core::lod::Level, up: &Upload) {
+        let fits = match &self.near_pending {
+            Some((res, _)) => res.apply(queue, near, up),
+            None => self.near.rows.is_none() || self.near.apply(queue, near, up),
+        };
+        if !fits {
+            self.set_near(device, queue, Some(near));
+        }
+    }
+
     /// Send the changes of coarse level `k` (from `Lod::update`), to the
     /// staged levels while there are some.
     pub fn apply_lod_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: &voxel_core::lod::Lod, k: usize, up: &Upload) {

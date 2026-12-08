@@ -259,7 +259,17 @@ fn brick_in_chunk(c: IVec3, l: usize) -> IVec3 {
 
 /// Make the cells of level `spec` from the finer `src` (its window from
 /// `src_lo` up to `src_hi`, in its cells) and the distant landscape.
-fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, home: IVec3, spec: LevelSpec, far: Option<&dyn FarTerrain>, workers: usize) -> World {
+#[allow(clippy::too_many_arguments)] // the finer level, the window, and what to build it from
+fn build_level(
+    src: &World,
+    src_lo: IVec3,
+    src_hi: IVec3,
+    home: IVec3,
+    spec: LevelSpec,
+    far: Option<&dyn FarTerrain>,
+    workers: usize,
+    old: Option<&Level>,
+) -> World {
     let c0 = spec.origin.div_euclid(IVec3::splat(CHUNK));
     let c1 = spec.end().div_euclid(IVec3::splat(CHUNK));
     // Keep a CPU copy over the editable area too. A coarser window that
@@ -281,17 +291,34 @@ fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, home: IVec3, spec: Lev
         let hi = lo + IVec3::splat(2 * BRICK);
         (lo.cmpge(src_lo).all() && hi.cmple(src_hi).all()) || (lo.cmpge(IVec3::ZERO).all() && hi.cmple(home).all())
     };
-    let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
-        let mut far_chunks: Option<Vec<Option<Chunk>>> = None;
-        let mut out = vec![];
+    // the chunks a column of a window from c0 to c1 holds, if any
+    let rows = |c0: IVec3, c1: IVec3, cx: i32, cz: i32| {
         let window = (c0.x..c1.x).contains(&cx) && (c0.z..c1.z).contains(&cz);
         let in_home = (0..home_end.x).contains(&cx) && (0..home_end.z).contains(&cz);
         let y0 = if in_home { c0.y.min(0) } else { c0.y };
         let y1 = match (window, in_home) {
             (true, true) => c1.y.max(home_end.y),
             (true, false) => c1.y,
-            _ => home_end.y,
+            (false, true) => home_end.y,
+            (false, false) => return None,
         };
+        Some(y0..y1)
+    };
+    let old = old
+        .filter(|o| o.spec.shift == spec.shift)
+        .map(|o| (o.spec.origin.div_euclid(IVec3::splat(CHUNK)), o.spec.end().div_euclid(IVec3::splat(CHUNK)), &o.world));
+    let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
+        let mut out = vec![];
+        let Some(ys) = rows(c0, c1, cx, cz) else { return out };
+        let (y0, y1) = (ys.start, ys.end);
+        // the old window held this column: the same land (nothing of it
+        // was over the old window's top, a bound of the land in it)
+        if let Some((o0, o1, w)) = old {
+            if let Some(o) = rows(o0, o1, cx, cz).filter(|o| o.start <= y0) {
+                return (y0..y1.min(o.end)).filter_map(|cy| Some((IVec3::new(cx, cy, cz), w.chunk(IVec3::new(cx, cy, cz))?.clone()))).collect();
+            }
+        }
+        let mut far_chunks: Option<Vec<Option<Chunk>>> = None;
         for cy in y0..y1 {
             let c = IVec3::new(cx, cy, cz);
             let under = (0..64).filter(|&l| inside(brick_in_chunk(c, l))).count();
@@ -331,41 +358,79 @@ fn build_level(src: &World, src_lo: IVec3, src_hi: IVec3, home: IVec3, spec: Lev
 /// The distant landscape in fine cells (a level with `shift` 0) around
 /// `centre` (fine cells, x and z), about `half` cells each way: what a
 /// walker outside the fine world sees up close. The fine world's own
-/// columns stay empty (its grid draws them). None when nothing of the
-/// landscape is in it.
-pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, workers: usize) -> Option<Level> {
+/// columns stay empty (its grid draws them). The chunks of `edits` (the
+/// land as the player changed it) replace the landscape's. `old`, an
+/// earlier window of the same land, lends the columns it holds (most of
+/// them when the eye moved a few metres): only the rest are generated.
+/// None when nothing of the landscape is in it.
+pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, workers: usize, edits: Option<&World>, old: Option<Level>) -> Option<Level> {
     let lo = align_down(IVec3::new(centre.x - half, 0, centre.y - half));
     let hi = align_up(IVec3::new(centre.x + half, 0, centre.y + half));
-    let top = far.top(IVec2::new(lo.x, lo.z), IVec2::new(hi.x, hi.z)).div_euclid(CHUNK) + 1;
+    let built = edits.and_then(|e| e.chunk_coords().map(|c| c.y + 1).max()).unwrap_or(0);
+    let top = (far.top(IVec2::new(lo.x, lo.z), IVec2::new(hi.x, hi.z)).div_euclid(CHUNK) + 1).max(built);
     let home = fine.div_euclid(IVec3::splat(CHUNK));
     let (c0, c1) = (lo / CHUNK, hi / CHUNK);
     let cols: Vec<(i32, i32)> =
         (c0.z..c1.z).flat_map(|z| (c0.x..c1.x).map(move |x| (x, z))).filter(|&(x, z)| !((0..home.x).contains(&x) && (0..home.z).contains(&z))).collect();
     let deep = |ch: &Chunk| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m));
+    let lent = old.as_ref().map(|l| (l.spec.origin.div_euclid(IVec3::splat(CHUNK)), l.spec.end().div_euclid(IVec3::splat(CHUNK)), &l.world));
     let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
-        let chunks = far.column(0, cx, cz, 0..top);
+        let lent = lent.filter(|(a, b, _)| (a.x..b.x).contains(&cx) && (a.z..b.z).contains(&cz));
+        let mut chunks = match lent {
+            Some((a, b, w)) => {
+                let mut v = vec![None; top.max(b.y) as usize];
+                for (cy, slot) in v.iter_mut().enumerate().skip(a.y.max(0) as usize) {
+                    *slot = w.chunk(IVec3::new(cx, cy as i32, cz)).cloned();
+                }
+                v
+            }
+            _ => far.column(0, cx, cz, 0..top),
+        };
+        if let Some(e) = edits {
+            for (cy, slot) in chunks.iter_mut().enumerate() {
+                if let Some(ch) = e.chunk(IVec3::new(cx, cy as i32, cz)) {
+                    *slot = Some(ch.clone());
+                }
+            }
+        }
         // the stone under the lowest chunk with a surface in it is left out:
         // the ground above it stops every ray first
         let floor = chunks.iter().position(|c| c.as_ref().is_none_or(|ch| !deep(ch))).unwrap_or(0) as i32;
-        let floor = (floor - 1).max(0);
-        let out: Vec<(IVec3, Chunk)> =
-            chunks.into_iter().enumerate().skip(floor as usize).filter_map(|(cy, ch)| Some((IVec3::new(cx, cy as i32, cz), ch?))).collect();
+        let mut floor = (floor - 1).max(0);
+        if lent.is_some() {
+            // it starts where the old window cut it
+            floor = chunks.iter().position(Option::is_some).unwrap_or(0) as i32;
+        }
+        let out: Vec<(IVec3, Chunk)> = chunks
+            .into_iter()
+            .enumerate()
+            .skip(floor as usize)
+            .filter_map(|(cy, ch)| {
+                let mut ch = ch?;
+                ch.compact();
+                Some((IVec3::new(cx, cy as i32, cz), ch))
+            })
+            .collect();
         (floor, out)
     });
+    // thousands of chunks are freed on another thread
+    if let Some(old) = old {
+        std::thread::spawn(move || drop(old));
+    }
     let bottom = parts.iter().filter(|p| !p.1.is_empty()).map(|p| p.0).min()?;
     let mut w = World::new();
     w.mark_all_dirty();
     let mut ceiling = 0;
     for (_, chunks) in parts {
-        for (c, mut ch) in chunks {
-            ch.compact();
+        for (c, ch) in chunks {
             ceiling = ceiling.max(c.y + 1);
             w.insert_chunk(c, ch);
         }
     }
     w.clear_dirty();
     let origin = IVec3::new(lo.x, align_down(IVec3::splat(bottom * CHUNK)).y, lo.z);
-    let end = IVec3::new(hi.x, align_up(IVec3::splat((ceiling + 1) * CHUNK)).y, hi.z);
+    // room over the land to build in
+    let end = IVec3::new(hi.x, align_up(IVec3::splat((ceiling + 4) * CHUNK)).y, hi.z);
     let spec = LevelSpec { shift: 0, origin, dims: end - origin };
     let grid = GpuGrid::from_world(&w, spec.origin / BRICK, spec.dims / BRICK);
     Some(Level { spec, world: w, grid })
@@ -380,12 +445,20 @@ impl Lod {
 
     /// Bound generation concurrency when the simulation and renderer are running.
     pub fn build_with_workers(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>, workers: usize) -> Self {
+        Self::build_lending(fine_world, fine, specs, far, workers, None)
+    }
+
+    /// [`Self::build_with_workers`], taking from `old` (earlier levels over
+    /// the same land, kept up to date with the fine world) every chunk
+    /// column it holds whole: when the eye moved, most of each window.
+    pub fn build_lending(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>, workers: usize, old: Option<&Lod>) -> Self {
         let mut levels: Vec<Level> = vec![];
         let mut home = fine;
         for spec in specs {
+            let old = old.and_then(|o| o.levels.iter().find(|l| l.spec.shift == spec.shift));
             let world = match levels.last() {
-                None => build_level(fine_world, IVec3::ZERO, fine, home, *spec, far, workers),
-                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), home, *spec, far, workers),
+                None => build_level(fine_world, IVec3::ZERO, fine, home, *spec, far, workers, old),
+                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), home, *spec, far, workers, old),
             };
             home = align_up((home + IVec3::ONE) / 2);
             // the GPU's box ends a little over the highest cells (the
@@ -578,6 +651,42 @@ mod tests {
         assert_eq!(l1.material(IVec3::new(-30, 10, 30)), AIR);
     }
 
+    /// Levels built again round a moved eye from the old ones' columns
+    /// hold the land a fresh build does.
+    #[test]
+    fn levels_built_from_the_old_ones_match_fresh_ones() {
+        use crate::gen::GenParams;
+        let p = GenParams::at_res(1);
+        let far = crate::far::FarLand::new(&p).unwrap();
+        let far = Some(&far as &dyn FarTerrain);
+        let fine_world = crate::gen::generate_world(&p);
+        let fine = p.size();
+        let reach = 60_000;
+        let a = IVec2::new(fine.x / 2, fine.z / 2);
+        let b = a + IVec2::new(500, 300);
+        let old = Lod::build(&fine_world, fine, &plan_at(fine, far.map(|f| (f, reach)), a), far);
+        let specs = plan_at(fine, far.map(|f| (f, reach)), b);
+        let fresh = Lod::build(&fine_world, fine, &specs, far);
+        let lent = Lod::build_lending(&fine_world, fine, &specs, far, 8, Some(&old));
+        for (k, (f, l)) in fresh.levels.iter().zip(&lent.levels).enumerate() {
+            assert_eq!(f.spec, l.spec);
+            let (mut same, mut all) = (0, 0);
+            for c in f.world.chunk_coords().chain(l.world.chunk_coords()) {
+                for i in (0..CHUNK * CHUNK * CHUNK).step_by(61) {
+                    let q = c * CHUNK + IVec3::new(i % CHUNK, (i / CHUNK) % CHUNK, i / (CHUNK * CHUNK));
+                    all += 1;
+                    same += usize::from(f.world.material(q) == l.world.material(q));
+                }
+            }
+            // a coarser level takes the finer one's cells where it covers
+            // it, and the old one's where it covered them: the same land,
+            // a few trees' leaves drawn a little differently
+            let agree = same as f32 / all as f32;
+            println!("level {k}: {:.4} of the cells agree", agree);
+            assert!(if k == 0 { same == all } else { agree > 0.99 }, "level {k}: {agree}");
+        }
+    }
+
     /// The near window holds the far land's ground and trees in fine
     /// cells, leaves the fine world to its grid, and sits on the ground.
     #[test]
@@ -589,14 +698,26 @@ mod tests {
             let fine = p.size();
             let m = 10 * res;
             let centre = IVec2::new(fine.x + 40 * m, fine.z / 2);
-            near_level(fine, &far, centre, 28 * m, 8); // draws the tree shapes once
+            let first = near_level(fine, &far, centre, 28 * m, 8, None, None); // draws the tree shapes once
             let t = std::time::Instant::now();
-            let near = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 28 * m, 8).expect("land in the window");
+            let near = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 28 * m, 8, None, None).expect("land in the window");
+            let fresh = t.elapsed().as_secs_f32() * 1000.0;
+            let t = std::time::Instant::now();
+            let lent = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 28 * m, 8, None, first).unwrap();
+            println!("res {res}: {:.0} ms with the last window's columns", t.elapsed().as_secs_f32() * 1000.0);
+            assert_eq!(lent.spec, near.spec, "the same window");
+            assert_eq!(lent.grid.groups.len(), near.grid.groups.len());
+            for c in near.world.chunk_coords() {
+                for i in (0..CHUNK * CHUNK * CHUNK).step_by(97) {
+                    let p = c * CHUNK + IVec3::new(i % CHUNK, (i / CHUNK) % CHUNK, i / (CHUNK * CHUNK));
+                    assert_eq!(lent.world.material(p), near.world.material(p), "the same land at {p}");
+                }
+            }
+            assert_eq!(lent.world.chunk_coords().count(), near.world.chunk_coords().count());
             let centre = centre + IVec2::new(8 * m, 0);
             println!(
-                "res {res}: near window {:?} cells, built in {:.0} ms, {:.1} MB on the GPU",
+                "res {res}: near window {:?} cells, built in {fresh:.0} ms, {:.1} MB on the GPU",
                 near.spec.dims,
-                t.elapsed().as_secs_f32() * 1000.0,
                 (near.grid.groups.len() + near.grid.pool_words()) as f32 * 4.0 / 1e6
             );
             assert_eq!(near.spec.shift, 0);

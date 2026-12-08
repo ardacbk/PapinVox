@@ -234,7 +234,11 @@ impl Gfx {
         if engine.take_near_change() {
             r.stage_near(&self.device, engine.near());
         }
+        let near_ups = engine.take_near_uploads();
         if let Some(near) = engine.near() {
+            for up in &near_ups {
+                r.apply_near_upload(&self.device, &self.queue, near, up);
+            }
             r.upload_near(&self.device, &self.queue, near, LOD_UPLOAD_BYTES);
         }
         let poses: Vec<_> = engine.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();

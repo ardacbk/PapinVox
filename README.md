@@ -66,7 +66,7 @@ cargo run --release -p voxel-demo
 
 Choose **Resume** to play. While playing, the bar at the bottom shows the materials (1–9) and the equipped tool, the top left where you are and which way you face, and the top right the keys. Press **Esc** to pause and open the world menu. **Inventory** (also **Tab**) shows each material by name and block icon and lets you change brush shape and diameter. **Tools** equips fire, the water jet and editing tools. **Settings** controls the display, weather, audio and movement.
 
-The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. The default at every voxel size is fixed native resolution. The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
+The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. The default at every voxel size is fixed native resolution. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The headless runner defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
 
 ## Import a Blender object
 

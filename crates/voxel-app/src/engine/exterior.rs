@@ -8,11 +8,13 @@ use voxel_core::far::FarLand;
 #[derive(Default)]
 pub(super) struct WalkingWorld {
     world: World,
-    cached: Option<(IVec3, IVec3, u64, GenParams)>,
+    /// Box, the world's and the far land edits' revisions, and the scene.
+    cached: Option<(IVec3, IVec3, u64, u64, GenParams)>,
 }
 
 impl WalkingWorld {
-    pub(super) fn around<'a>(&'a mut self, world: &'a World, origin: &GenParams, feet: Vec3) -> &'a World {
+    /// `outside`: the far land's chunks the player changed.
+    pub(super) fn around<'a>(&'a mut self, world: &'a World, origin: &GenParams, feet: Vec3, outside: &World) -> &'a World {
         let chunk = Vec3::splat(CHUNK as f32);
         let metre = Engine::cells_per_metre();
         let lo = ((feet - metre) / chunk).floor().as_ivec3();
@@ -26,10 +28,15 @@ impl WalkingWorld {
         if far.is_none() && hi.y < origin.chunks.y {
             return world;
         }
-        if self.cached.as_ref().is_some_and(|(a, b, r, p)| *a == lo && *b == hi && *r == world.revision && voxel_core::save::same_scene(p, origin)) {
+        let rev = outside.revision;
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|(a, b, r, o, p)| *a == lo && *b == hi && *r == world.revision && *o == rev && voxel_core::save::same_scene(p, origin))
+        {
             return &self.world;
         }
-        let reuse = self.cached.as_ref().is_some_and(|(_, _, _, p)| voxel_core::save::same_scene(p, origin));
+        let reuse = self.cached.as_ref().is_some_and(|(_, _, _, o, p)| *o == rev && voxel_core::save::same_scene(p, origin));
         let mut local = World::new();
         local.mark_all_dirty(); // collision chunks never need per-brick uploads
         for z in lo.z..=hi.z {
@@ -52,12 +59,13 @@ impl WalkingWorld {
                     }
                 } else if let Some(far) = &far {
                     for (y, ch) in (lo.y..=hi.y).zip(far.column(0, x, z, lo.y..hi.y + 1)) {
-                        local.insert_chunk(IVec3::new(x, y, z), ch.unwrap_or_default());
+                        let c = IVec3::new(x, y, z);
+                        local.insert_chunk(c, outside.chunk(c).cloned().or(ch).unwrap_or_default());
                     }
                 }
             }
         }
-        self.cached = Some((lo, hi, world.revision, origin.clone()));
+        self.cached = Some((lo, hi, world.revision, rev, origin.clone()));
         self.world = local;
         &self.world
     }

@@ -203,4 +203,24 @@ impl NearRes {
         *at += n;
         *at >= total
     }
+
+    /// Send the changes `up` of `level` (the parts already sent; the rest
+    /// goes with [`Self::upload`]). False when its pool outgrew the buffer
+    /// (lay it out again then).
+    pub fn apply(&self, queue: &wgpu::Queue, level: &Level, up: &Upload) -> bool {
+        let table = level.grid.groups.len();
+        if ((table + level.grid.pool.len()) * 4) as u64 > self.buf.size() {
+            return false;
+        }
+        for &(off, len) in &up.pool_ranges {
+            let (off, end) = (off as usize, (off + len) as usize);
+            queue.write_buffer(&self.buf, ((table + off) * 4) as u64, bytemuck::cast_slice(&level.grid.pool[off..end]));
+        }
+        // entries after the records they point at
+        for &(idx, _) in &up.index_entries {
+            let idx = idx as usize;
+            queue.write_buffer(&self.buf, (idx * 4) as u64, bytemuck::bytes_of(&level.grid.groups[idx]));
+        }
+        true
+    }
 }

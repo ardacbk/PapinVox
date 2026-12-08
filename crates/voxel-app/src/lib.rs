@@ -122,8 +122,10 @@ impl Game for () {}
 pub struct Config {
     /// Window title (the game's [`Engine::status`] is shown after it).
     pub title: String,
-    /// Window size in logical pixels.
+    /// Window size in logical pixels (when not fullscreen).
     pub size: (u32, u32),
+    /// Start in borderless fullscreen on the current monitor (F11 changes).
+    pub fullscreen: bool,
     /// Voxel size: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm). [`run`]
     /// sets it for the whole process before the world is built.
     pub res: i32,
@@ -161,6 +163,7 @@ impl Default for Config {
         Self {
             title: "PapinVox".into(),
             size: (1280, 720),
+            fullscreen: true,
             res: 4,
             on_foot: true,
             render_scale: 1.0,
@@ -283,6 +286,9 @@ impl<G: Game> Runner<G> {
         let mut attrs = Window::default_attributes().with_title(&self.config.title).with_inner_size(winit::dpi::LogicalSize::new(w as f64, h as f64));
         if self.engine.controls.pause_menu {
             attrs = attrs.with_min_inner_size(winit::dpi::PhysicalSize::new(500, 284));
+        }
+        if self.config.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = Arc::new(el.create_window(attrs).map_err(|e| format!("window: {e}"))?);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());

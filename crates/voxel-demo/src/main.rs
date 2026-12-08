@@ -421,6 +421,7 @@ fn main() {
     }
     let config = Config {
         title: "PapinVox v0.1".into(),
+        fullscreen: !args.iter().any(|a| a == "--windowed"),
         res: r,
         render_scale,
         show_fps: true,
