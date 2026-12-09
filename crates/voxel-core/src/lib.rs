@@ -12,6 +12,7 @@
 //! * [`raycast`]: the CPU mirror of the GPU traversal and the GPU grid layout.
 //! * [`lod`]: coarser copies of the world for distant pixels, and the far
 //!   land beyond it.
+//! * [`stream`]: the land past the generated box, loaded round the player.
 //! * [`save`]: checkpoints (base seed plus changed chunks).
 //! * [`material`]: the material catalog.
 //! * [`prefab`]: boxes of cells to copy, turn and stamp back in.
@@ -40,6 +41,7 @@ pub mod rng;
 pub mod save;
 pub mod scenario;
 pub mod sim;
+pub mod stream;
 pub mod support;
 pub mod vox;
 pub mod water;

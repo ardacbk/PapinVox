@@ -89,6 +89,8 @@ pub struct Params {
     pub object: [i32; 4],
     /// Size of the highlighted object's box, cells.
     pub object_size: [i32; 4],
+    /// Low corner of the light grid (grid-local cells, xyz).
+    pub lights_o: [f32; 4],
     /// Coarse levels (`voxel_core::lod`): x = how many are drawn, y = 1
     /// when the first is the far land in fine cells around the eye.
     pub lod_head: [i32; 4],

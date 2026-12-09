@@ -52,16 +52,19 @@ pub struct Layout {
     pub dims: IVec3,
     /// Edge of a grid cell, cells.
     pub cell: f32,
+    /// Low corner of the grid (grid-local cells).
+    pub origin: IVec3,
 }
 
 fn luminance(c: Vec3) -> f32 {
     c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
 }
 
-/// Lay out `sources` over a world of `size` cells, `cells_per_metre` cells
-/// to the metre.
-pub fn layout(sources: &[Source], size: IVec3, cells_per_metre: f32) -> Layout {
+/// Lay out `sources` over the box of `size` cells from `origin`,
+/// `cells_per_metre` cells to the metre.
+pub fn layout(sources: &[Source], origin: IVec3, size: IVec3, cells_per_metre: f32) -> Layout {
     let cell = LIGHT_CELL_M * cells_per_metre;
+    let o = origin.as_vec3();
     let dims = (size.as_vec3() / cell).ceil().as_ivec3().max(IVec3::ONE);
     let mut src: Vec<&Source> = sources.iter().filter(|s| luminance(s.intensity) > 0.0).collect();
     if src.len() > MAX_LIGHTS {
@@ -80,14 +83,14 @@ pub fn layout(sources: &[Source], size: IVec3, cells_per_metre: f32) -> Layout {
     for (i, l) in lights.iter().enumerate() {
         let c = Vec3::new(l.pos[0], l.pos[1], l.pos[2]);
         let reach = l.pos[3];
-        let lo = ((c - Vec3::splat(reach)) / cell).floor().as_ivec3().max(IVec3::ZERO);
-        let hi = ((c + Vec3::splat(reach)) / cell).floor().as_ivec3().min(dims - IVec3::ONE);
+        let lo = ((c - o - Vec3::splat(reach)) / cell).floor().as_ivec3().max(IVec3::ZERO);
+        let hi = ((c - o + Vec3::splat(reach)) / cell).floor().as_ivec3().min(dims - IVec3::ONE);
         let lum = luminance(Vec3::new(l.col[0], l.col[1], l.col[2]));
         for z in lo.z..=hi.z {
             for y in lo.y..=hi.y {
                 for x in lo.x..=hi.x {
                     let g = IVec3::new(x, y, z);
-                    let bmin = g.as_vec3() * cell;
+                    let bmin = o + g.as_vec3() * cell;
                     let near = c.clamp(bmin, bmin + Vec3::splat(cell));
                     if near.distance_squared(c) > reach * reach {
                         continue;
@@ -112,7 +115,7 @@ pub fn layout(sources: &[Source], size: IVec3, cells_per_metre: f32) -> Layout {
         grid[k as usize] = ((grid.len() as u32) << 8) | list.len() as u32;
         grid.extend(list.iter().map(|e| e.1));
     }
-    Layout { lights, grid, dims, cell }
+    Layout { lights, grid, dims, cell, origin }
 }
 
 /// The light list and grid on the GPU (trace.wgsl `lights`, `light_grid`).
@@ -126,9 +129,16 @@ pub(crate) struct LightRes {
     pub(crate) count: u32,
     pub(crate) dims: IVec3,
     pub(crate) cell: f32,
+    pub(crate) origin: IVec3,
     /// What the uploaded layout was built from: the grid's light revision,
     /// and whether bodies had lights (they move, so then every frame).
     pub(crate) built: Option<(u64, bool)>,
+    /// Lights of the near land past the box (grid-local cells), the box
+    /// they are laid out over with the grid's, and what they came from (the
+    /// window's corner and light revision).
+    pub(crate) near: Vec<Source>,
+    pub(crate) near_box: Option<(IVec3, IVec3)>,
+    pub(crate) near_key: Option<(IVec3, u64)>,
 }
 
 impl LightRes {
@@ -141,7 +151,11 @@ impl LightRes {
             count: 0,
             dims: IVec3::ONE,
             cell: 1.0,
+            origin: IVec3::ZERO,
             built: None,
+            near: vec![],
+            near_box: None,
+            near_key: None,
         }
     }
 }
@@ -163,7 +177,7 @@ mod tests {
     fn a_light_is_listed_where_it_reaches() {
         let cpm = 20.0;
         let s = Source { centre: Vec3::new(100.0, 50.0, 100.0), radius: 3.0, intensity: Vec3::splat(40.0) };
-        let l = layout(&[s], IVec3::new(1280, 640, 1280), cpm);
+        let l = layout(&[s], IVec3::ZERO, IVec3::new(1280, 640, 1280), cpm);
         assert_eq!(l.lights.len(), 1);
         assert_eq!(l.dims, IVec3::new(32, 16, 32));
         let reach = l.lights[0].pos[3];
@@ -180,10 +194,23 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_past_the_box_lists_lights_from_its_corner() {
+        let cpm = 20.0;
+        let s = Source { centre: Vec3::new(-500.0, 30.0, 2000.0), radius: 2.0, intensity: Vec3::splat(40.0) };
+        let origin = IVec3::new(-800, -40, 1800);
+        let l = layout(&[s], origin, IVec3::new(640, 320, 640), cpm);
+        let g = ((s.centre - origin.as_vec3()) / l.cell).floor().as_ivec3();
+        let h = l.grid[(g.x + g.y * l.dims.x + g.z * l.dims.x * l.dims.y) as usize];
+        assert_eq!(h & 0xFF, 1);
+        assert_eq!(l.grid[(h >> 8) as usize], 0);
+        assert_eq!(l.lights[0].pos[0], -500.0);
+    }
+
+    #[test]
     fn a_crowded_cell_keeps_the_strongest() {
         let srcs: Vec<Source> =
             (0..40).map(|i| Source { centre: Vec3::new(10.0 + i as f32, 10.0, 10.0), radius: 1.0, intensity: Vec3::splat(1.0 + i as f32) }).collect();
-        let l = layout(&srcs, IVec3::splat(200), 10.0);
+        let l = layout(&srcs, IVec3::ZERO, IVec3::splat(200), 10.0);
         let h = l.grid[0];
         assert_eq!(h & 0xFF, MAX_PER_CELL as u32);
         let first = (h >> 8) as usize;

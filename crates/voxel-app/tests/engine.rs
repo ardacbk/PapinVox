@@ -91,7 +91,8 @@ fn walking_crosses_the_landscape_edge_and_returns() {
     }
     let pl = e.player.as_ref().unwrap();
     assert!(pl.pos.x < -15.0 && pl.on_ground, "exterior feet at {:?}", pl.pos);
-    assert!(!e.sim.world.is_loaded(pl.pos.floor().as_ivec3()));
+    // the land past the edge is in the world round the walker
+    assert!(e.sim.world.is_loaded(pl.pos.floor().as_ivec3()));
     e.key(&mut (), KeyCode::KeyS, false);
     e.key(&mut (), KeyCode::KeyW, true);
     for _ in 0..90 {
@@ -1229,23 +1230,130 @@ fn digging_and_building_on_the_far_land() {
     assert!(h.cell.x < 0, "{h:?}");
     e.controls.brush = 0;
     e.use_tool(true);
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(h.cell), AIR, "dug in the world itself");
     assert_eq!(e.near().unwrap().world.material(h.cell), AIR, "dug");
     assert!(!e.take_near_uploads().is_empty(), "sent to the screen");
     let deeper = e.pick(5.0).expect("the cell below");
     assert!(deeper.t > h.t, "{deeper:?} after {h:?}");
     e.use_tool(true);
+    e.step(&mut ());
     // build on the cell below the two dug
     e.controls.materials = vec![ids::STONE];
     e.controls.selected = 0;
     e.use_tool(false);
+    e.step(&mut ());
     assert_eq!(e.near().unwrap().world.material(deeper.cell), ids::STONE, "built");
     assert_eq!(e.near().unwrap().world.material(h.cell), AIR);
+    // undone like any edit, and done again
+    let last = *e.history.last().unwrap();
+    e.undo(last);
+    e.step(&mut ());
+    assert_ne!(e.sim.world.material(deeper.cell), ids::STONE, "undone");
+    e.use_tool(false);
+    e.step(&mut ());
     // a new window round the eye keeps them
     let moved = Vec3::new(x - 120.0, eye.y, z);
     e.camera = Camera::look_at(moved, moved - Vec3::Y + Vec3::X * 0.01, 70.0);
+    for _ in 0..90 {
+        e.step(&mut ());
+    }
     e.wait_lod();
     assert_eq!(e.near().unwrap().world.material(deeper.cell), ids::STONE, "kept");
     assert_eq!(e.near().unwrap().world.material(h.cell), AIR, "kept");
+    // and a save holds them
+    let bytes = e.save(&());
+    let mut back = Engine::generate(GenParams { chunks: IVec3::new(4, 8, 10), trees: false, bridge: false, ..Default::default() });
+    back.load(&mut (), &bytes).expect("loads");
+    assert_eq!(back.sim.world.material(deeper.cell), ids::STONE, "saved");
+    assert_eq!(back.sim.world.material(h.cell), AIR, "saved");
+}
+
+#[test]
+fn glowing_stone_past_the_box_lights_the_ground_there() {
+    voxel_core::set_res(1);
+    let params = GenParams { chunks: IVec3::new(4, 8, 10), trees: false, bridge: false, ..Default::default() };
+    let far = voxel_core::far::FarLand::new(&params).expect("a far land");
+    let mut e = Engine::generate(params);
+    let (x, z) = (-120.0, 60.0);
+    let ground = far.ground_y(x, z);
+    let eye = Vec3::new(x, ground + 40.0, z);
+    e.camera = Camera::look_at(eye, eye - Vec3::Y + Vec3::X * 0.01, 60.0);
+    e.settings = voxel_render::FrameSettings { sun_dir: -Vec3::Y, clouds: 0.0, taa: false, shafts: false, bloom: false, grass: false, ..Default::default() };
+    let mut off = match voxel_app::Offscreen::new(&mut e, (96, 64), &Default::default()) {
+        Ok(off) => off,
+        Err(err) if err == "no GPU adapter" => return,
+        Err(err) => panic!("{err}"),
+    };
+    e.wait_lod();
+    assert!(e.near().is_some());
+    let mut ground_light = |e: &mut Engine| {
+        let view = off.texture().create_view(&Default::default());
+        for f in 0..8 {
+            off.gfx.draw(e, 1.0, 1.0 / 60.0, f, &view);
+        }
+        let pixels = off.read_rgba();
+        // a patch beside the middle, off the lamp itself
+        let mut total = 0;
+        for y in 28..36 {
+            for x in 28..36 {
+                let i = (96 * y + x) * 4;
+                total += pixels[i..i + 3].iter().map(|&v| u32::from(v)).sum::<u32>();
+            }
+        }
+        total / 192
+    };
+    let dark = ground_light(&mut e);
+    let at = Vec3::new(x, ground, z).as_ivec3();
+    e.edit(EditShape::Box { min: at + IVec3::new(-3, 4, -3), max: at + IVec3::new(3, 10, 3) }, ids::GLOW);
+    e.step(&mut ());
+    assert_eq!(e.near().unwrap().world.material(at + IVec3::new(0, 6, 0)), ids::GLOW);
+    let lit = ground_light(&mut e);
+    assert!(off.gfx.renderer.light_count() > 0);
+    eprintln!("ground RGB mean at night past the box: {dark} dark, {lit} by glowing stone");
+    assert!(lit > dark + 10, "{dark} -> {lit}");
+}
+
+#[test]
+fn water_poured_past_the_box_flows_and_is_drawn() {
+    voxel_core::set_res(1);
+    let params = GenParams { chunks: IVec3::new(4, 8, 10), trees: false, bridge: false, ..Default::default() };
+    let far = voxel_core::far::FarLand::new(&params).expect("a far land");
+    let mut e = Engine::generate(params);
+    let (x, z) = (-120.0, 60.0);
+    let ground = far.ground_y(x, z);
+    let eye = Vec3::new(x, ground + 30.0, z);
+    e.camera = Camera::look_at(eye, eye - Vec3::Y + Vec3::X * 0.01, 60.0);
+    e.walk_at(x, z);
+    for _ in 0..30 {
+        e.step(&mut ());
+    }
+    e.wait_lod();
+    let at = Vec3::new(x + 20.0, ground + 12.0, z).as_ivec3();
+    let before = e.sim.water.total;
+    e.edit(EditShape::Box { min: at, max: at + IVec3::new(20, 20, 20) }, ids::WATER);
+    e.step(&mut ());
+    assert!(e.sim.water.total > before, "water went in");
+    for _ in 0..240 {
+        e.step(&mut ());
+    }
+    // it fell and spread on the ground
+    let wet = |w: &World| {
+        let mut n = 0;
+        for dz in -80..80 {
+            for dx in -80..80 {
+                for y in (ground as i32 - 30)..(ground as i32 + 30) {
+                    if w.material(IVec3::new(at.x + dx, y, at.z + dz)) == ids::WATER {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    };
+    let (sim_wet, drawn_wet) = (wet(&e.sim.world), wet(&e.near().unwrap().world));
+    assert!(sim_wet > 0, "the water came down and stays");
+    assert_eq!(drawn_wet, sim_wet, "what is drawn is what is there");
 }
 
 #[test]

@@ -719,6 +719,17 @@ impl World {
         }
     }
 
+    /// Make room for `n` more chunks.
+    pub fn reserve_chunks(&mut self, n: usize) {
+        self.chunks.reserve(n);
+    }
+
+    /// Put in a chunk that holds what the generator makes there (loading
+    /// land, see [`crate::stream`]): nothing to redraw, no revision.
+    pub(crate) fn insert_generated(&mut self, c: IVec3, chunk: Chunk) {
+        self.chunks.insert(c, chunk);
+    }
+
     pub fn get(&self, p: IVec3) -> Voxel {
         let (c, l) = split_cell(p);
         match self.chunks.get(&c) {

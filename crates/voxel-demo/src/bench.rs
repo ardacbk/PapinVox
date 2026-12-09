@@ -10,6 +10,14 @@ pub(crate) fn bench() {
         bench_recenter(&mut app);
         return;
     }
+    if std::env::var("VOX_BENCH_ROWS").as_deref() == Ok("shimmer") {
+        bench_shimmer(&mut app);
+        return;
+    }
+    if std::env::var("VOX_BENCH_ROWS").as_deref() == Ok("walkout") {
+        bench_walkout(&mut app);
+        return;
+    }
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
@@ -272,6 +280,143 @@ fn bench_recenter(app: &mut App) {
     times.sort_by(f64::total_cmp);
     let pct = |p: f64| times[((times.len() - 1) as f64 * p) as usize];
     println!("recenter: {} frames, median {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms", times.len(), pct(0.5), pct(0.95), pct(0.99), pct(1.0));
+}
+
+/// Run out of the generated box across the land past it for 30 s, a tick
+/// and a frame at a time: the land is loaded into the simulation ahead of
+/// the walker and let go behind.
+fn bench_walkout(app: &mut App) {
+    let m = Engine::cells_per_metre();
+    let size = app.e.size().as_vec3();
+    // VOX_ENDLESS=0: the same run with the box's land alone simulated
+    app.e.endless = std::env::var("VOX_ENDLESS").as_deref() != Ok("0");
+    app.e.walk_at(size.x - 20.0 * m, size.z * 0.3);
+    app.e.camera.yaw = 0.0;
+    app.e.camera.pitch = -0.1;
+    app.e.wait_lod();
+    let mut off = voxel_app::Offscreen::new(&mut app.e, (1920, 1080), &Config::default()).expect("benchmark device");
+    let view = off.texture().create_view(&Default::default());
+    app.e.key(&mut app.demo, KeyCode::KeyW, true);
+    app.e.key(&mut app.demo, KeyCode::ShiftLeft, true);
+    // over what stands in the way
+    app.e.key(&mut app.demo, KeyCode::Space, true);
+    let start_x = app.e.player.as_ref().unwrap().pos.x;
+    let (mut times, mut ticks) = (Vec::new(), Vec::new());
+    for f in 0..1800 {
+        let start = Instant::now();
+        app.e.step(&mut app.demo);
+        ticks.push(start.elapsed().as_secs_f64() * 1000.0);
+        app.e.frame(&mut app.demo, 1.0 / 60.0);
+        off.gfx.draw(&mut app.e, 1.0, 1.0 / 60.0, f, &view);
+        off.gfx.device.poll(wgpu::Maintain::Wait);
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        if f % 300 == 299 {
+            let p = app.e.player.as_ref().unwrap().pos / m;
+            let mut seg: Vec<f64> = times[f as usize - 299..].to_vec();
+            seg.sort_by(f64::total_cmp);
+            let mut tk: Vec<f64> = ticks[f as usize - 299..].to_vec();
+            tk.sort_by(f64::total_cmp);
+            println!(
+                "  to {:.0} s: at x {:.1} m (box ends at {:.0}), frame median {:.2} p95 {:.2} ms, tick median {:.2} p95 {:.2} max {:.2} ms",
+                (f + 1) as f32 / 60.0,
+                p.x,
+                size.x / m,
+                seg[150],
+                seg[284],
+                tk[150],
+                tk[284],
+                tk[299]
+            );
+        }
+    }
+    let pl = app.e.player.as_ref().unwrap();
+    let (loaded, made, held) = app.e.sim.stream.as_ref().map_or((0, 0, 0), |st| (st.loaded_count, st.made_here, st.columns().len()));
+    println!(
+        "walkout (endless {}): {:.0} m out, on the ground {}, {loaded} columns loaded ({made} generated on the spot), {held} held now, chunks in the world {}",
+        app.e.endless,
+        (pl.pos.x - start_x) / m,
+        pl.on_ground,
+        app.e.sim.world.stats().chunks
+    );
+    println!("longest tick part loading land: {:.2} ms", app.e.sim.counters.max_stream_us as f64 / 1000.0);
+    for (name, mut v) in [("frame", times), ("tick", ticks)] {
+        v.sort_by(f64::total_cmp);
+        let pct = |p: f64| v[((v.len() - 1) as f64 * p) as usize];
+        println!("{name}: median {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms", pct(0.5), pct(0.95), pct(0.99), pct(1.0));
+    }
+}
+
+/// How much a still view of the forests past the box flickers: the mean
+/// change of a pixel from one frame to the next (0-255, over the band of
+/// distant trees), the camera still and the wind blowing, TAA on. Writes
+/// where it flickers to output/shimmer_map.bmp.
+fn bench_shimmer(app: &mut App) {
+    let m = Engine::cells_per_metre();
+    let size = app.e.size().as_vec3();
+    let far = voxel_core::far::FarLand::new(&app.demo.params).expect("a landscape");
+    // VOX_SHIMMER_IN=1: from the middle of the box, over its own trees
+    let inside = std::env::var("VOX_SHIMMER_IN").is_ok();
+    let (x, z) = if inside { (size.x * 0.3, size.z * 0.3) } else { (size.x - 6.0 * m, size.z * 0.3) };
+    let eye = Vec3::new(x, far.ground_y(x, z) + 9.0 * m, z);
+    app.e.camera = Camera::look_at(eye, eye + Vec3::new(1.0, -0.12, 0.25), 60.0);
+    app.e.settings.clouds = 0.0;
+    if let Some(v) = std::env::var("VOX_SWAY").ok().and_then(|v| v.parse().ok()) {
+        app.e.settings.sway = v;
+    }
+    app.e.wait_lod();
+    let mut off = voxel_app::Offscreen::new(&mut app.e, (960, 540), &Config::default()).expect("benchmark device");
+    let view = off.texture().create_view(&Default::default());
+    let (mut last, mut sum, mut n) = (None::<Vec<u8>>, 0.0f64, 0u64);
+    let mut hist = [0u64; 4];
+    let mut map = vec![0f32; 960 * 540];
+    for f in 0..240u32 {
+        app.e.settings.time += 1.0 / 60.0;
+        off.gfx.draw(&mut app.e, 1.0, 1.0 / 60.0, f, &view);
+        let px = off.read_rgba();
+        if f >= 120 {
+            if let Some(prev) = &last {
+                for (k, v) in map.iter_mut().enumerate() {
+                    let i = k * 4;
+                    *v += (0..3).map(|c| (px[i + c] as i32 - prev[i + c] as i32).abs()).sum::<i32>() as f32 / 3.0;
+                }
+                for y in 50..250 {
+                    for x in 0..960 {
+                        let i = (y * 960 + x) * 4;
+                        let d: i32 = (0..3).map(|c| (px[i + c] as i32 - prev[i + c] as i32).abs()).sum::<i32>() / 3;
+                        sum += d as f64;
+                        n += 1;
+                        hist[match d {
+                            0..=1 => 0,
+                            2..=5 => 1,
+                            6..=15 => 2,
+                            _ => 3,
+                        }] += 1;
+                    }
+                }
+            }
+            if f == 239 {
+                let _ = crate::offline::write_bmp("output/shimmer.bmp", 960, 540, &px);
+            }
+        }
+        last = Some(px);
+    }
+    let heat: Vec<u8> = map
+        .iter()
+        .flat_map(|v| {
+            let a = (v / 119.0 * 40.0).min(255.0) as u8;
+            [a, a, a, 255]
+        })
+        .collect();
+    let _ = crate::offline::write_bmp("output/shimmer_map.bmp", 960, 540, &heat);
+    let pc = |k: usize| 100.0 * hist[k] as f64 / n as f64;
+    println!(
+        "shimmer: mean change {:.3} per frame; pixels changing 0-1 {:.1}%, 2-5 {:.1}%, 6-15 {:.1}%, >15 {:.2}%",
+        sum / n as f64,
+        pc(0),
+        pc(1),
+        pc(2),
+        pc(3)
+    );
 }
 
 /// Source revision for bench records: short commit, plus the number of

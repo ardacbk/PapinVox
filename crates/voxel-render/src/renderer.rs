@@ -795,6 +795,34 @@ impl Renderer {
         }
     }
 
+    /// Light from the glowing cells of the near land past the box too (call
+    /// each frame with the engine's near window; laid out again only when
+    /// it moved or its lights changed).
+    pub fn set_near_lights(&mut self, near: Option<&voxel_core::lod::Level>) {
+        let key = near.map(|l| (l.grid.origin_brick, l.grid.lights_revision));
+        if key == self.lights.near_key {
+            return;
+        }
+        let lr = &mut self.lights;
+        lr.near_key = key;
+        lr.near.clear();
+        lr.near_box = None;
+        if let Some(l) = near {
+            let shift = l.grid.origin_brick * voxel_core::world::BRICK - self.grid_origin_cells;
+            let size = self.grid_dims * voxel_core::world::BRICK;
+            for (b, light) in &l.grid.lights {
+                // the box's own lights come from its grid
+                let at = *b * voxel_core::world::BRICK + shift;
+                if at.cmpge(IVec3::ZERO).all() && at.cmplt(size).all() {
+                    continue;
+                }
+                lr.near.push(lights::Source { centre: light.centre + shift.as_vec3(), radius: light.half.max_element(), intensity: light.intensity() });
+            }
+            lr.near_box = Some((shift, shift + l.grid.dims * voxel_core::world::BRICK));
+        }
+        lr.built = None;
+    }
+
     /// Lay out lights when terrain light sources or luminous bodies change.
     fn update_lights(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) {
         let bodies_glow = (0..poses.len()).any(|i| !grid.body_lights(i).is_empty());
@@ -810,10 +838,20 @@ impl Renderer {
                 sources.push(lights::Source { centre: *pos + *rot * l.centre - o, radius: l.half.max_element(), intensity: l.intensity() });
             }
         }
+        sources.extend_from_slice(&self.lights.near);
         // the same order every time, whatever the map's order
         sources.sort_by(|a, b| a.centre.x.total_cmp(&b.centre.x).then(a.centre.y.total_cmp(&b.centre.y)).then(a.centre.z.total_cmp(&b.centre.z)));
         let cpm = 10.0 * voxel_core::res() as f32;
-        let lay = lights::layout(&sources, grid.size_cells(), cpm);
+        // over the box and the near land round the eye, the two together
+        // unless they are far apart (then the land round the eye alone: the
+        // box is then too far for its lights to be seen at work)
+        let (mut lo, mut hi) = (IVec3::ZERO, grid.size_cells());
+        if let Some((a, b)) = self.lights.near_box {
+            let (ua, ub) = (lo.min(a), hi.max(b));
+            let cells = ((ub - ua).as_vec3() / (lights::LIGHT_CELL_M * cpm)).ceil();
+            (lo, hi) = if cells.x * cells.y * cells.z <= (1 << 20) as f32 { (ua, ub) } else { (a, b) };
+        }
+        let lay = lights::layout(&sources, lo, hi - lo, cpm);
         let lr = &mut self.lights;
         let mut grown = false;
         if lay.lights.len() > lr.list_cap {
@@ -833,6 +871,7 @@ impl Renderer {
         lr.count = lay.lights.len() as u32;
         lr.dims = lay.dims;
         lr.cell = lay.cell;
+        lr.origin = lay.origin;
         lr.built = Some(key);
         if grown {
             self.rebind(device);
@@ -993,6 +1032,7 @@ impl Renderer {
                 (true, None) => [self.lod.levels() as i32, 0, 0, 0],
                 (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, 0, 0],
             },
+            lights_o: [lr.origin.x as f32, lr.origin.y as f32, lr.origin.z as f32, 0.0],
             lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, 0.0, 0.0],
             lod: {
                 // the near land first, as level 0, then the coarse levels

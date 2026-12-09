@@ -349,6 +349,40 @@ impl Physics {
         self.stats.cell_updates += 1;
     }
 
+    /// Chunks `chunks` came into the world or left it (see [`crate::stream`]):
+    /// the terrain mirrored in and next to them is mirrored again from the
+    /// world at the next [`Physics::sync`].
+    pub(crate) fn forget_chunks(&mut self, chunks: &[IVec3]) {
+        let pb = IVec3::splat(BRICK * crate::res());
+        let mut gone = BTreeSet::new();
+        for &c in chunks {
+            self.chunks.remove(&key(c));
+            if self.bricks.is_empty() {
+                continue;
+            }
+            let lo = (c * crate::world::CHUNK).div_euclid(pb) - IVec3::ONE;
+            let hi = ((c + IVec3::ONE) * crate::world::CHUNK - IVec3::ONE).div_euclid(pb) + IVec3::ONE;
+            for z in lo.z..=hi.z {
+                for y in lo.y..=hi.y {
+                    for x in lo.x..=hi.x {
+                        if self.bricks.contains(&(x, y, z)) {
+                            gone.insert((x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+        for (x, y, z) in gone {
+            self.bricks.remove(&(x, y, z));
+            let o = IVec3::new(x, y, z) * BRICK;
+            for k in 0..BRICK * BRICK * BRICK {
+                let q = o + IVec3::new(k % BRICK, (k / BRICK) % BRICK, k / (BRICK * BRICK));
+                self.voxels_mut().set_voxel(q, false);
+            }
+        }
+        self.stats.bricks_mirrored = self.bricks.len();
+    }
+
     /// Mirror one 8³-pcell block ("pbrick"; a brick at res 1) into the terrain
     /// collider: its exposed pcells.
     fn load_brick(&mut self, world: &World, gb: IVec3) {

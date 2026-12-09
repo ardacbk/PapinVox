@@ -17,7 +17,7 @@ use voxel_core::player::{eye_height, Player};
 use voxel_core::prefab::Prefab;
 use voxel_core::raycast::{GpuGrid, Hit, Upload};
 use voxel_core::sim::{Command, Sim, DT};
-use voxel_core::world::{EditShape, MaterialId, World, AIR, BRICK, CHUNK};
+use voxel_core::world::{EditShape, MaterialId, World, AIR, BRICK, BRICKS_PER_AXIS, CHUNK};
 use voxel_render::ui::Ui;
 use voxel_render::{Camera, FrameSettings, Highlight};
 use winit::event::MouseButton;
@@ -318,6 +318,11 @@ pub struct Engine {
     pub clipboard: Option<Arc<Prefab>>,
     /// Requests to the renderer, carried out before the next frame.
     pub view: ViewRequests,
+    /// A landscape goes on past its generated box: the land there is loaded
+    /// into the simulation round the player and works the same as the box
+    /// (on by default). Off, the box's sides are walls to water and bodies,
+    /// and the land past them is only drawn and walked on.
+    pub endless: bool,
     /// What the renderer reported for the last frame.
     pub gpu_info: GpuInfo,
     grid: GpuGrid,
@@ -333,6 +338,9 @@ pub struct Engine {
     lod_job: Option<std::thread::JoinHandle<(Lod, World)>>,
     lod_source: Option<World>,
     lod_missed: Vec<IVec3>,
+    /// The levels show land that is no longer there: built again from
+    /// scratch.
+    lod_stale: bool,
     /// Changes of the levels for the renderer, by level; `lod_new`: the
     /// levels were built anew (or dropped) and go up whole.
     lod_uploads: Vec<(usize, Upload)>,
@@ -345,8 +353,9 @@ pub struct Engine {
     near_new: bool,
     /// Changes to it for the renderer (see [`Engine::take_near_uploads`]).
     near_uploads: Vec<Upload>,
-    /// The far land's chunks the player changed (fine cells; not saved),
-    /// and those changed while a near window was being built.
+    /// The chunks of the world past the box (and over and under it) that
+    /// differ from the far land as generated: what the windows of far land
+    /// draw instead of it. And those changed while a near window was built.
     outside: World,
     near_missed: Vec<IVec3>,
     /// The window before the one drawn: it lends the next one its columns.
@@ -394,12 +403,18 @@ const NEAR_STEP_M: f32 = 8.0;
 /// and sending one takes about half a second).
 const NEAR_LEAD_S: f32 = 1.0;
 
+/// The land past the box is loaded round where the player was last this
+/// far away, metres (see [`voxel_core::stream`]).
+const FOCUS_STEP_M: f32 = 2.0;
+
 /// The coarse levels over `world` (`size` cells from the origin), with the
-/// far land of the landscape `origin` around it when it has one.
+/// far land of the landscape `origin` around it when it has one, as the
+/// changed chunks `edits` past the box make it.
 /// `old`: the levels on screen, to take the columns they share from.
-fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, background: bool, old: Option<&Lod>) -> Lod {
+fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, background: bool, old: Option<&Lod>, edits: &World) -> Lod {
     let far = voxel_core::far::FarLand::new(origin);
-    let far = far.as_ref().map(|f| f as &dyn FarTerrain);
+    let edited = far.as_ref().map(|f| voxel_core::lod::Edited::new(f, edits));
+    let far = edited.as_ref().map(|f| f as &dyn FarTerrain);
     let reach = (FAR_REACH_M * Engine::cells_per_metre()) as i32;
     let specs = voxel_core::lod::plan_at(size, far.map(|f| (f, reach)), centre);
     let available = std::thread::available_parallelism().map_or(1, usize::from);
@@ -420,6 +435,8 @@ impl Engine {
     pub fn generate(params: GenParams) -> Self {
         let world = voxel_core::gen::generate_world(&params);
         let mut e = Self::with_chunks(world, params.chunks);
+        // a landscape goes on past its box: the land there is loaded round the player
+        e.sim.set_terrain(&params);
         e.origin = params;
         e
     }
@@ -461,6 +478,7 @@ impl Engine {
             selection: [None; 2],
             clipboard: None,
             view: ViewRequests::default(),
+            endless: true,
             gpu_info: GpuInfo::default(),
             grid,
             uploads: Vec::new(),
@@ -469,6 +487,7 @@ impl Engine {
             lod_job: None,
             lod_source: None,
             lod_missed: Vec::new(),
+            lod_stale: false,
             lod_uploads: Vec::new(),
             lod_new: false,
             near: None,
@@ -727,7 +746,7 @@ impl Engine {
         let top = self.exterior_ground(x, z).unwrap_or_else(|| self.surface_y(x as i32, z as i32).unwrap_or(0) as f32 + 1.0);
         let mut pl = Player::new(Vec3::new(x, top, z));
         let mut n = 0;
-        while n < 4000 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos, &self.outside), pl.pos) {
+        while n < 4000 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos), pl.pos) {
             pl.pos.y += 1.0;
             n += 1;
         }
@@ -821,7 +840,12 @@ impl Engine {
                 | Command::Object { op_id, .. }
                 | Command::Explode { op_id, .. }
                 | Command::Stamp { op_id, .. } => Some(op_id),
-                Command::Push { .. } | Command::Hold { .. } | Command::Throw { .. } | Command::Ignite { .. } | Command::SprayWater { .. } => None,
+                Command::Push { .. }
+                | Command::Hold { .. }
+                | Command::Throw { .. }
+                | Command::Ignite { .. }
+                | Command::SprayWater { .. }
+                | Command::Focus { .. } => None,
             })
             .max()
             .unwrap_or(0)
@@ -840,7 +864,18 @@ impl Engine {
                 let bricks: Vec<IVec3> = chunks.iter().flat_map(|&c| (0..64).map(move |i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16))).collect();
                 let up = self.grid.update(&self.sim.world, &bricks);
                 self.uploads.push(up);
+                // the changed land past the box is the save's now; land the
+                // player had changed there is drawn again as generated
+                let had = self.outside.chunk_coords().next().is_some();
+                self.outside = World::new();
+                self.take_outside_changes();
+                self.track_outside(&bricks);
                 self.track_lod(&bricks);
+                if had {
+                    self.near_at = None;
+                    self.near_old = None;
+                    self.lod_stale = true;
+                }
                 self.view.reset_history = true;
             }
             None => {
@@ -862,6 +897,7 @@ impl Engine {
                 self.near_new = true;
                 self.near_uploads.clear();
                 self.outside = World::new();
+                self.take_outside_changes();
                 self.near_missed.clear();
                 self.near_old = None;
                 if wanted {
@@ -974,56 +1010,94 @@ impl Engine {
         std::mem::take(&mut self.near_uploads)
     }
 
-    /// Is `cell` in the editable world (not the far land around it)?
+    /// Is `cell` in the generated box, which the main grid draws (the land
+    /// past it is drawn by the windows of far land)?
     fn in_world(&self, cell: IVec3) -> bool {
         cell.cmpge(IVec3::ZERO).all() && cell.cmplt(self.size).all()
     }
 
-    /// Fill the part of `shape` on the far land with `material` (AIR digs):
-    /// where the land round the eye is drawn in fine cells. It changes what
-    /// is drawn and walked on there; nothing on the far land simulates.
-    fn edit_outside(&mut self, shape: &EditShape, material: MaterialId) {
-        let Some(near) = &mut self.near else { return };
-        let (lo, hi) = (near.spec.origin, near.spec.origin + near.spec.dims);
-        let size = self.size;
-        let cells: Vec<IVec3> =
-            shape.cells().into_iter().filter(|p| p.cmpge(lo).all() && p.cmplt(hi).all() && !(p.cmpge(IVec3::ZERO).all() && p.cmplt(size).all())).collect();
-        if cells.is_empty() {
+    /// Copy the changed land past the box (and over and under it) from the
+    /// world.
+    fn take_outside_changes(&mut self) {
+        let size = self.size / CHUNK;
+        let inside = |c: &IVec3| c.cmpge(IVec3::ZERO).all() && c.cmplt(size).all();
+        let mut keys: Vec<IVec3> = self.sim.world.chunk_coords().filter(|c| !inside(c)).copied().collect();
+        keys.sort_unstable_by_key(|c| (c.x, c.y, c.z));
+        for c in keys {
+            let ch = self.sim.world.chunk(c).unwrap();
+            if ch.revision > 0 {
+                self.outside.insert_chunk(c, ch.clone());
+            }
+        }
+        self.outside.revision += 1;
+    }
+
+    /// The world changed in the bricks `dirty`: those past the box go to the
+    /// copy of the changed land there and to the window drawn in fine cells.
+    fn track_outside(&mut self, dirty: &[IVec3]) {
+        let home = self.size / BRICK;
+        let out: Vec<IVec3> = dirty.iter().copied().filter(|b| !(b.cmpge(IVec3::ZERO).all() && b.cmplt(home).all())).collect();
+        if out.is_empty() {
             return;
         }
-        let at = shape.bounds();
-        let at = (at.0 + at.1).as_vec3() * 0.5;
-        if material == AIR {
-            self.effects.dig(&near.world, shape);
-            self.builtin_sound(Sound::Dig, Some(at), 0.8);
-        } else {
-            self.effects.place(&near.world, shape, material);
-            self.builtin_sound(Sound::Place, Some(at), 0.8);
-        }
-        let Some(near) = &mut self.near else { return };
-        let mut bricks = std::collections::BTreeSet::new();
-        let mut chunks = std::collections::BTreeSet::new();
-        for p in cells {
-            let c = p.div_euclid(IVec3::splat(CHUNK));
-            if material == AIR && near.world.chunk(c).is_none() {
-                continue;
-            }
-            near.world.set_raw(p, material);
-            bricks.insert(p.div_euclid(IVec3::splat(BRICK)).to_array());
-            chunks.insert(c.to_array());
-        }
-        for c in chunks {
-            let c = IVec3::from_array(c);
-            if let Some(ch) = near.world.chunk(c) {
-                self.outside.insert_chunk(c, ch.clone());
+        let mut chunks: Vec<IVec3> = out.iter().map(|b| b.div_euclid(IVec3::splat(BRICKS_PER_AXIS))).collect();
+        chunks.sort_unstable_by_key(|c| (c.x, c.y, c.z));
+        chunks.dedup();
+        for &c in &chunks {
+            match self.sim.world.chunk(c) {
+                Some(ch) => self.outside.insert_chunk(c, ch.clone()),
+                None => drop(self.outside.unload_chunk(c)),
             }
             if self.near_job.is_some() {
                 self.near_missed.push(c);
             }
         }
         self.outside.revision += 1;
-        let bricks: Vec<IVec3> = bricks.into_iter().map(IVec3::from_array).collect();
-        self.near_uploads.push(near.grid.update(&near.world, &bricks));
+        if let Some(near) = &mut self.near {
+            let (lo, hi) = (near.spec.origin / BRICK, (near.spec.origin + near.spec.dims) / BRICK);
+            let mut patch = vec![];
+            for b in out {
+                if b.cmpge(lo).all() && b.cmplt(hi).all() {
+                    let brick = self.sim.world.brick(b).cloned().unwrap_or(voxel_core::world::Brick::Empty);
+                    if near.world.put_brick(b, brick) {
+                        patch.push(b);
+                    }
+                }
+            }
+            if !patch.is_empty() {
+                self.near_uploads.push(near.grid.update(&near.world, &patch));
+            }
+        }
+    }
+
+    /// Keep the land past the box loaded round the player (or the eye):
+    /// a new focus each [`FOCUS_STEP_M`], and the land ahead generated early.
+    fn follow_land(&mut self) {
+        if !self.endless {
+            self.sim.stream = None;
+            return;
+        }
+        if self.sim.stream.is_none() {
+            // a landscape given to the engine after it was made goes on too
+            self.sim.set_terrain(&self.origin);
+        }
+        let Some(st) = &self.sim.stream else { return };
+        let m = Self::cells_per_metre();
+        let pos = self.player.as_ref().map_or(self.camera.pos, |p| p.pos);
+        // high above the land there is nothing to touch
+        if let Some(far) = voxel_core::far::FarLand::new(&self.origin) {
+            if self.player.is_none() && pos.y - far.ground_y(pos.x, pos.z) > 2.0 * NEAR_HALF_M * m {
+                return;
+            }
+        }
+        let at = pos.floor().as_ivec3();
+        let step = (FOCUS_STEP_M * m) as i32;
+        let moved = st.focus().is_none_or(|f| IVec2::new(f.x - at.x, f.z - at.z).abs().max_element() >= step);
+        let lead = (self.near_vel * NEAR_LEAD_S * 1.5).clamp_length_max(2.0 * NEAR_STEP_M * m);
+        st.prefetch(at + IVec3::new(lead.x as i32, 0, lead.y as i32));
+        if moved {
+            self.sim.submit(Command::Focus { at });
+        }
     }
 
     fn start_lod(&mut self, background: bool) {
@@ -1036,7 +1110,7 @@ impl Engine {
         // every time the walker changes direction.
         let distance = (eye - self.lod_centre).abs().max_element();
         let recenter = distance >= (LOD_STEP_M * Self::cells_per_metre()) as i32 && voxel_core::far::FarLand::new(&self.origin).is_some();
-        if self.lod.is_some() && !recenter {
+        if self.lod.is_some() && !recenter && !self.lod_stale {
             return;
         }
         if recenter {
@@ -1046,8 +1120,9 @@ impl Engine {
         let world = self.lod_source.take().unwrap_or_else(|| self.sim.world.snapshot());
         let (size, origin) = (self.size, self.origin.clone());
         self.lod_missed.clear();
-        let old = self.lod.clone();
-        self.lod_job = Some(std::thread::spawn(move || (build_lod(&world, size, &origin, centre, background, old.as_deref()), world)));
+        let old = if std::mem::take(&mut self.lod_stale) { None } else { self.lod.clone() };
+        let edits = self.outside.snapshot();
+        self.lod_job = Some(std::thread::spawn(move || (build_lod(&world, size, &origin, centre, background, old.as_deref(), &edits), world)));
     }
 
     /// Wait until the coarse levels are built (still pictures, benchmarks).
@@ -1152,6 +1227,7 @@ impl Engine {
             self.movement(DT as f32);
         }
         self.carry();
+        self.follow_land();
         let changes = self.sim.step();
         let object = |m: MaterialId| voxel_core::object::family(m).is_some();
         if changes.iter().any(|cs| cs.runs.iter().any(|r| object(r.old) || object(r.new))) {
@@ -1206,6 +1282,7 @@ impl Engine {
         if !dirty.is_empty() {
             let up = self.grid.update(&self.sim.world, &dirty);
             self.uploads.push(up);
+            self.track_outside(&dirty);
         }
         self.track_lod(&dirty);
         if let Some(up) = self.grid.set_bodies(&self.sim.bodies) {
@@ -1444,7 +1521,7 @@ impl Engine {
                     pl.pos.y = pl.pos.y.max(y);
                 }
                 let mut n = 0;
-                while n < 400 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos, &self.outside), pl.pos) {
+                while n < 400 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos), pl.pos) {
                     pl.pos.y += 1.0;
                     n += 1;
                 }
@@ -1587,14 +1664,7 @@ impl Engine {
                 return;
             }
         }
-        // a brush across the world's edge changes both sides
-        let cells = shape.cells();
-        if cells.iter().any(|&p| !self.in_world(p)) {
-            self.edit_outside(&shape, material);
-        }
-        if cells.iter().any(|&p| self.in_world(p)) {
-            self.edit(shape, material);
-        }
+        self.edit(shape, material);
     }
 
     /// Pick up the loose piece under the crosshair (within 3.5 m), or lift
@@ -1849,7 +1919,7 @@ impl Engine {
         let cpm = Self::cells_per_metre();
         let held = self.held.map(|h| h.0);
         if let Some(pl) = &mut self.player {
-            let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos, &self.outside);
+            let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
             self.sim.player_crouch_in(ground, pl, crouch);
             let speed = self.controls.walk_speed
                 * if pl.crouching {

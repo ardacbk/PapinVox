@@ -241,6 +241,7 @@ impl Gfx {
             }
             r.upload_near(&self.device, &self.queue, near, LOD_UPLOAD_BYTES);
         }
+        r.set_near_lights(engine.near());
         let poses: Vec<_> = engine.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);
         r.emit(&engine.effects.emitters);

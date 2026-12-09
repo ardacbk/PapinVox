@@ -87,6 +87,9 @@ impl App {
         let mut e = Engine::with_chunks(world, params.chunks);
         // saves store only what changed since generation
         e.origin = params.clone();
+        // the land past the box is loaded round the player (made ready here,
+        // not in the first frames)
+        e.sim.set_terrain(&params);
         let grid = e.grid();
         println!(
             "world: {} chunks, bricks empty/uniform/mixed = {}/{}/{}, heap {:.1} MiB, gen {:.0} ms, engine (gpu grid, water) {:.0} ms, pool {:.1} MiB (index {:.1} MiB: {} groups, {} pages)",

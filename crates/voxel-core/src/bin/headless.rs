@@ -7,7 +7,7 @@ use voxel_core::gen::stream_center_z;
 use voxel_core::gen::{generate_world, GenParams, GENERATOR_VERSION};
 use voxel_core::glam::IVec3;
 use voxel_core::material::ids::{STONE, WATER};
-use voxel_core::sim::{parse_replay, run_headless, sample_commands_res, Command, TimedCommand};
+use voxel_core::sim::{parse_replay, sample_commands_res, Command, TimedCommand};
 use voxel_core::world::{EditShape, AIR};
 
 /// P08 load scenario: cut a channel out of the stream into a pit, dam it with
@@ -91,7 +91,15 @@ fn main() {
             );
         }
         let t = Instant::now();
-        let sim = run_headless(world, &cmds, ticks);
+        // a landscape goes on past its box, as in the game
+        let mut sim = voxel_core::sim::Sim::new(world);
+        sim.set_terrain(&params);
+        for c in &cmds {
+            sim.submit_timed(c.clone());
+        }
+        for _ in 0..ticks {
+            sim.step();
+        }
         let sim_ms = t.elapsed().as_secs_f64() * 1e3;
         let c = &sim.counters;
         println!(
@@ -144,6 +152,7 @@ fn main() {
 /// uninterrupted run (world, water and bodies).
 fn checkpoint_check(params: &GenParams, cmds: &[TimedCommand], at: u64, ticks: u64, expect: u64) -> bool {
     let mut sim = voxel_core::sim::Sim::new(generate_world(params));
+    sim.set_terrain(params);
     for c in cmds {
         sim.submit_timed(c.clone());
     }

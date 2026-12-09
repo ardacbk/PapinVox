@@ -42,10 +42,16 @@ Each crate keeps what it embeds: `voxel-core/assets/` holds the forest model,
   Games register their own materials at start-up (`material::register`,
   ids from 64 up); checkpoints store the registered keys and refuse to load
   when a key is missing or has another id.
-- Editing and simulation use the original box of chunks. In the landscape,
-  walking collision loads a small neighbourhood from the seeded terrain
-  outside that box. Distant rendering builds nested voxel windows around
-  the camera in the background as it travels. Both use the same exterior
+- The landscape has no edge. Its generated box is loaded whole; past it,
+  `stream.rs` loads columns of chunks (from the seeded far terrain) into the
+  same `World` round the focus (`Command::Focus`, sent by the app as the
+  player moves) and round every body, and lets go of columns that are again
+  exactly as generated (no changed chunk, water as seeded). Columns ahead
+  are generated on background threads; which columns are loaded depends only
+  on the commands, so the run stays deterministic. Edits, water, fire,
+  bodies and saves therefore work the same everywhere. Distant rendering
+  builds nested voxel windows around the camera in the background as it
+  travels. Both use the same exterior
   tree positions, species stands, and terraced rock outcrops. Checkpoints
   store the simulated area. Background builds use half the available CPU
   threads (rounded up) and retire the previous CPU window off the frame
@@ -129,7 +135,8 @@ blocks; the digest includes them.
 ## Saves
 
 A save (`save.rs`) is a checkpoint of one finished tick: the generator
-parameters, the chunks that differ from what the generator makes, the water,
+parameters, the chunks that differ from what the generator makes (also past
+the generated box), the loaded land past the box (format 12), the water,
 the bodies and any support searches still in progress. Loading regenerates the
 untouched chunks from the seed. A world built in code (scene kind `Stored`)
 has no generator, so all its chunks are written. Saves carry the format,
@@ -170,7 +177,9 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
 4. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`).
 
 **Wind sway and highlight.** Grass blades bend in `vs_grass` by a smooth
-offset. The primary trace bends exposed foliage faces inward in the wind.
+offset. The primary trace bends exposed foliage faces inward in the wind,
+in the box and on the near land past it alike, and holds them still where a
+cell is a pixel or less (a sway of part of a pixel only flickers).
 Faces adjoining solid cells stay connected across voxel and brick boundaries.
 Shading and shadow rays use the original face position. The object under the crosshair is outlined from a
 bitmask over its bounding box (binding 27, `FrameSettings::highlight`),
@@ -214,7 +223,10 @@ gives each light a reach and lists the lights that reach each cell of a 2 m
 grid, keeping the strongest 24 there. A shaded point reads its grid cell,
 picks one light in proportion to what it would receive from each, and traces
 one shadow ray to a random point on it, weighted so the temporal blend
-averages to the right amount. Faint picks skip the shadow ray.
+averages to the right amount. Faint picks skip the shadow ray. The grid
+covers the box and the near land past it (`Renderer::set_near_lights` adds
+the near window's lights; its corner is `Params::lights_o`); past the box the
+shadow ray is traced through the drawn land.
 
 **Sky.** `sky.rs` turns a sun direction into the key light (the sun, or the
 moon once the sun is down). The trace draws the sky, the stars and the moon,

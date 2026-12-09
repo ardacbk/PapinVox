@@ -80,6 +80,11 @@ pub enum Command {
         at: IVec3,
         prefab: std::sync::Arc<crate::prefab::Prefab>,
     },
+    /// The player is around `at` (global cells): the land past the
+    /// generated box is loaded around it (see [`crate::stream`]).
+    Focus {
+        at: IVec3,
+    },
 }
 
 /// What the player does to a body this tick (applied with the bodies in sync).
@@ -153,6 +158,8 @@ pub struct Counters {
     pub max_edit_us: u64,
     pub max_support_us: u64,
     pub max_water_us: u64,
+    /// The longest a tick spent loading and letting go of land, µs.
+    pub max_stream_us: u64,
     pub max_rigid_us: u64,
     /// Support searches still running at the end of a tick: most at once,
     /// and the longest one in ticks.
@@ -219,6 +226,9 @@ pub struct Sim {
     pub lifted: Vec<(u64, u64)>,
     /// Burning 10 cm blocks (see [`crate::fire`]).
     pub fire: crate::fire::Fire,
+    /// The land past the generated box, loaded around the player (see
+    /// [`Sim::set_terrain`]); None keeps the world to its own chunks.
+    pub stream: Option<crate::stream::Stream>,
 }
 
 /// A tiny part that crumbled away instead of becoming a body.
@@ -356,6 +366,7 @@ impl Sim {
             crumb_serial: 0,
             lifted: vec![],
             fire: Default::default(),
+            stream: None,
         }
     }
 
@@ -393,6 +404,8 @@ impl Sim {
         for tc in due {
             match &tc.cmd {
                 Command::Edit { op_id, shape, material } => {
+                    let (lo, hi) = shape.bounds();
+                    self.stream_ensure(lo, hi);
                     // P08-T03: a solid placement into water needs room for the displaced water
                     let room = !crate::material::blocks_ray(*material) || self.world.is_applied(*op_id) || self.water.can_fill(&self.world, shape);
                     water_us += lap(&mut t);
@@ -463,6 +476,7 @@ impl Sim {
                     self.pushes.push(Nudge::Throw(*body, *dir, *speed));
                 }
                 Command::Object { op_id, at, lift } => {
+                    self.stream_ensure(*at, *at);
                     let cells = if self.world.is_applied(*op_id) { None } else { crate::object::object_at(&self.world, *at, crate::object::MAX_CELLS) };
                     match cells {
                         Some(cells) if self.world.claim_op(*op_id) => {
@@ -497,6 +511,7 @@ impl Sim {
                     }
                 }
                 Command::Ignite { at } => {
+                    self.stream_ensure(*at, *at);
                     let cs = self.fire.ignite(&mut self.world, *at, self.tick);
                     if cs.cells_changed > 0 {
                         self.counters.commands_applied += 1;
@@ -514,6 +529,7 @@ impl Sim {
                     }
                 }
                 Command::Stamp { op_id, at, prefab } => {
+                    self.stream_ensure(*at, *at + prefab.size);
                     let solid = prefab.cells.iter().any(|&m| crate::material::blocks_ray(m));
                     let bounds = EditShape::Box { min: *at, max: *at + prefab.size };
                     if self.world.is_applied(*op_id) {
@@ -541,6 +557,8 @@ impl Sim {
                     }
                 }
                 Command::Explode { op_id, center, radius } => {
+                    let r = IVec3::splat(radius.ceil() as i32 + 1);
+                    self.stream_ensure(*center - r, *center + r);
                     if !self.world.claim_op(*op_id) {
                         self.counters.commands_duplicate += 1;
                     } else {
@@ -580,10 +598,18 @@ impl Sim {
                         edit_us += lap(&mut t);
                     }
                 }
+                Command::Focus { at } => {
+                    self.counters.commands_applied += 1;
+                    self.set_focus(*at);
+                }
             }
             self.log.push(TimedCommand { tick: self.tick, ..tc });
             lap(&mut t);
         }
+        // the land past the box comes in round the player and the bodies
+        self.stream_tick();
+        let stream_us = lap(&mut t);
+        self.counters.max_stream_us = self.counters.max_stream_us.max(stream_us);
         // searches carried over from earlier ticks (or this one) go on; they
         // always get half a slice so a stream of edits cannot starve them
         lap(&mut t);
@@ -995,6 +1021,7 @@ impl Sim {
 //   tick seq push body x y z dx dy dz speed
 //   tick seq explode op_id x y z radius
 //   tick seq ignite x y z
+//   tick seq focus x y z
 //   tick seq stamp op_id x y z sx sy sz runs (count material)...
 // ---------------------------------------------------------------------------
 
@@ -1029,6 +1056,10 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
             }
             Command::Ignite { at } => {
                 let _ = writeln!(s, "{} {} ignite {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
+                continue;
+            }
+            Command::Focus { at } => {
+                let _ = writeln!(s, "{} {} focus {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
                 continue;
             }
             Command::SprayWater { from, dir } => {
@@ -1120,6 +1151,11 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
                 seq: t[1].parse().map_err(|_| err("bad sequence"))?,
                 cmd: Command::SprayWater { from: v(3)?, dir: v(6)? },
             });
+            continue;
+        }
+        if t.len() == 6 && t[2] == "focus" {
+            let n = |i: usize| t[i].parse::<i64>().map_err(|_| err("bad int"));
+            out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Focus { at: IVec3::new(n(3)? as i32, n(4)? as i32, n(5)? as i32) } });
             continue;
         }
         if t.len() == 6 && t[2] == "ignite" {

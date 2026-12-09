@@ -24,6 +24,7 @@ struct Params {
     sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
     object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
     object_size: vec4<i32>, // its box, cells
+    lights_o: vec4<f32>,    // xyz = low corner of the light grid (cells)
 };
 
 struct Particle {
@@ -65,7 +66,7 @@ struct Light {
 // are too small to need them): every light of the grid cell.
 fn glow_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (P.lights.w <= 0) { return vec3<f32>(0.0); }
-    let g = vec3<i32>(floor(p / P.lights_f.x));
+    let g = vec3<i32>(floor((p - P.lights_o.xyz) / P.lights_f.x));
     if (any(g < vec3<i32>(0)) || any(g >= P.lights.xyz)) { return vec3<f32>(0.0); }
     let head = light_grid[u32(g.x + g.y * P.lights.x + g.z * P.lights.x * P.lights.y)];
     var sum = vec3<f32>(0.0);

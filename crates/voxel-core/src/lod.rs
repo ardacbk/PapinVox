@@ -40,6 +40,105 @@ pub trait FarTerrain: Send + Sync {
     fn top(&self, lo: IVec2, hi: IVec2) -> i32;
 }
 
+/// A distant landscape as the player changed it: the changed fine chunks
+/// (past the fine world, or over and under it) replace the land's own cells
+/// at every level whose cells they fill whole.
+pub struct Edited<'a> {
+    far: &'a dyn FarTerrain,
+    edits: &'a World,
+    /// The changed chunk rows of each fine chunk column.
+    cols: crate::fasthash::FastMap<(i32, i32), Vec<i32>>,
+}
+
+impl<'a> Edited<'a> {
+    pub fn new(far: &'a dyn FarTerrain, edits: &'a World) -> Self {
+        let mut cols: crate::fasthash::FastMap<(i32, i32), Vec<i32>> = Default::default();
+        for c in edits.chunk_coords() {
+            cols.entry((c.x, c.z)).or_default().push(c.y);
+        }
+        for rows in cols.values_mut() {
+            rows.sort_unstable();
+        }
+        Self { far, edits, cols }
+    }
+}
+
+/// The `(CHUNK >> shift)³` cells of chunk `ch` at level `shift`, made the
+/// way [`shrink_brick`] makes them.
+fn shrink_chunk(ch: &Chunk, shift: u32) -> Vec<MaterialId> {
+    let mut n = CHUNK as usize;
+    let mut cells: Vec<MaterialId> = (0..n * n * n).map(|i| ch.get(IVec3::new((i % n) as i32, ((i / n) % n) as i32, (i / (n * n)) as i32))).collect();
+    for _ in 0..shift {
+        let h = n / 2;
+        let mut out = vec![AIR; h * h * h];
+        for z in 0..h {
+            for y in 0..h {
+                for x in 0..h {
+                    let m = std::array::from_fn(|k| cells[(2 * x + (k & 1)) + (2 * y + ((k >> 1) & 1)) * n + (2 * z + (k >> 2)) * n * n]);
+                    out[x + y * h + z * h * h] = coarse_cell(m);
+                }
+            }
+        }
+        (cells, n) = (out, h);
+    }
+    cells
+}
+
+impl FarTerrain for Edited<'_> {
+    fn column(&self, shift: u32, cx: i32, cz: i32, cy: std::ops::Range<i32>) -> Vec<Option<Chunk>> {
+        let mut out = self.far.column(shift, cx, cz, cy.clone());
+        // past a chunk a cell, a changed chunk is less than one of them
+        if self.cols.is_empty() || shift > 5 {
+            return out;
+        }
+        let span = 1 << shift;
+        let n = CHUNK >> shift;
+        let mut touched = vec![false; out.len()];
+        for fz in cz * span..(cz + 1) * span {
+            for fx in cx * span..(cx + 1) * span {
+                let Some(rows) = self.cols.get(&(fx, fz)) else { continue };
+                for &fy in rows {
+                    let o = (IVec3::new(fx, fy, fz) * CHUNK) >> shift as i32;
+                    let row = o.y.div_euclid(CHUNK);
+                    if !cy.contains(&row) {
+                        continue;
+                    }
+                    let l = o.rem_euclid(IVec3::splat(CHUNK));
+                    let cells = shrink_chunk(self.edits.chunk(IVec3::new(fx, fy, fz)).unwrap(), shift);
+                    let i = (row - cy.start) as usize;
+                    let ch = out[i].get_or_insert_with(Chunk::default);
+                    for (k, &m) in cells.iter().enumerate() {
+                        let k = k as i32;
+                        ch.set(l + IVec3::new(k % n, (k / n) % n, k / (n * n)), m);
+                    }
+                    touched[i] = true;
+                }
+            }
+        }
+        for (ch, t) in out.iter_mut().zip(touched) {
+            if t {
+                if let Some(ch) = ch {
+                    ch.compact();
+                }
+            }
+        }
+        out
+    }
+
+    fn top(&self, lo: IVec2, hi: IVec2) -> i32 {
+        let (c0, c1) = (lo.div_euclid(IVec2::splat(CHUNK)), (hi - IVec2::ONE).div_euclid(IVec2::splat(CHUNK)));
+        let built = self
+            .cols
+            .iter()
+            .filter(|(&(x, z), _)| (c0.x..=c1.x).contains(&x) && (c0.y..=c1.y).contains(&z))
+            .filter_map(|(_, rows)| rows.last())
+            .map(|&y| (y + 1) * CHUNK)
+            .max()
+            .unwrap_or(0);
+        self.far.top(lo, hi).max(built)
+    }
+}
+
 /// Where a level lies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelSpec {
@@ -368,27 +467,41 @@ pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, w
     let hi = align_up(IVec3::new(centre.x + half, 0, centre.y + half));
     let built = edits.and_then(|e| e.chunk_coords().map(|c| c.y + 1).max()).unwrap_or(0);
     let top = (far.top(IVec2::new(lo.x, lo.z), IVec2::new(hi.x, hi.z)).div_euclid(CHUNK) + 1).max(built);
+    // land dug out under height 0 is drawn too
+    let base = edits.and_then(|e| e.chunk_coords().map(|c| c.y).min()).unwrap_or(0).min(0);
     let home = fine.div_euclid(IVec3::splat(CHUNK));
+    let in_home = |x: i32, z: i32| (0..home.x).contains(&x) && (0..home.z).contains(&z);
     let (c0, c1) = (lo / CHUNK, hi / CHUNK);
+    // the fine world's own columns are its grid's, but what was built over
+    // its top or dug under its floor is here
+    let over_home: crate::fasthash::FastSet<(i32, i32)> =
+        edits.map(|e| e.chunk_coords().filter(|c| in_home(c.x, c.z) && (c.y < 0 || c.y >= home.y)).map(|c| (c.x, c.z)).collect()).unwrap_or_default();
     let cols: Vec<(i32, i32)> =
-        (c0.z..c1.z).flat_map(|z| (c0.x..c1.x).map(move |x| (x, z))).filter(|&(x, z)| !((0..home.x).contains(&x) && (0..home.z).contains(&z))).collect();
+        (c0.z..c1.z).flat_map(|z| (c0.x..c1.x).map(move |x| (x, z))).filter(|&(x, z)| !in_home(x, z) || over_home.contains(&(x, z))).collect();
     let deep = |ch: &Chunk| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m));
     let lent = old.as_ref().map(|l| (l.spec.origin.div_euclid(IVec3::splat(CHUNK)), l.spec.end().div_euclid(IVec3::splat(CHUNK)), &l.world));
     let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
-        let lent = lent.filter(|(a, b, _)| (a.x..b.x).contains(&cx) && (a.z..b.z).contains(&cz));
+        // chunk row `base + i` in slot i
+        let home_col = in_home(cx, cz);
+        let lent = lent.filter(|(a, b, _)| !home_col && (a.x..b.x).contains(&cx) && (a.z..b.z).contains(&cz));
         let mut chunks = match lent {
             Some((a, b, w)) => {
-                let mut v = vec![None; top.max(b.y) as usize];
-                for (cy, slot) in v.iter_mut().enumerate().skip(a.y.max(0) as usize) {
-                    *slot = w.chunk(IVec3::new(cx, cy as i32, cz)).cloned();
+                let mut v = vec![None; (top.max(b.y) - base) as usize];
+                for (i, slot) in v.iter_mut().enumerate().skip((a.y - base).max(0) as usize) {
+                    *slot = w.chunk(IVec3::new(cx, base + i as i32, cz)).cloned();
                 }
                 v
             }
-            _ => far.column(0, cx, cz, 0..top),
+            _ if home_col => vec![None; (top - base) as usize],
+            _ => far.column(0, cx, cz, base..top),
         };
         if let Some(e) = edits {
-            for (cy, slot) in chunks.iter_mut().enumerate() {
-                if let Some(ch) = e.chunk(IVec3::new(cx, cy as i32, cz)) {
+            for (i, slot) in chunks.iter_mut().enumerate() {
+                let cy = base + i as i32;
+                if home_col && (0..home.y).contains(&cy) {
+                    continue;
+                }
+                if let Some(ch) = e.chunk(IVec3::new(cx, cy, cz)) {
                     *slot = Some(ch.clone());
                 }
             }
@@ -397,7 +510,7 @@ pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, w
         // the ground above it stops every ray first
         let floor = chunks.iter().position(|c| c.as_ref().is_none_or(|ch| !deep(ch))).unwrap_or(0) as i32;
         let mut floor = (floor - 1).max(0);
-        if lent.is_some() {
+        if lent.is_some() || home_col {
             // it starts where the old window cut it
             floor = chunks.iter().position(Option::is_some).unwrap_or(0) as i32;
         }
@@ -405,13 +518,13 @@ pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, w
             .into_iter()
             .enumerate()
             .skip(floor as usize)
-            .filter_map(|(cy, ch)| {
+            .filter_map(|(i, ch)| {
                 let mut ch = ch?;
                 ch.compact();
-                Some((IVec3::new(cx, cy as i32, cz), ch))
+                Some((IVec3::new(cx, base + i as i32, cz), ch))
             })
             .collect();
-        (floor, out)
+        (base + floor, out)
     });
     // thousands of chunks are freed on another thread
     if let Some(old) = old {

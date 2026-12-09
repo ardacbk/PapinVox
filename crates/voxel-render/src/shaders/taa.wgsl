@@ -118,7 +118,9 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let expected = select(history_depth(length(v)), depth, depth < 0.0);
     let tolerance = 0.04 + 1.5 / (1.0 + length(v));
     let mismatch = old_depth != expected && (min(old_depth, expected) < 0.0 || abs(old_depth - expected) > tolerance);
-    var a = mix(T.jitter.z, 0.32, smoothstep(0.25, 3.0, motion)) * near;
+    // a still pixel takes more frames: the jittered samples at a crown's
+    // or a ridge's outline then average out instead of flickering
+    var a = mix(T.jitter.z * 0.5, 0.32, smoothstep(0.1, 3.0, motion)) * near;
     if (mismatch) { a = mix(a, 1.0, smoothstep(0.1, 1.0, motion)); }
     let wc = a * luma_w(cur);
     let wh = (1.0 - a) * luma_w(hist);

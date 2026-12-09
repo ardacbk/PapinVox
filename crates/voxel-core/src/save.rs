@@ -34,12 +34,13 @@ use crate::gen::GenParams;
 use crate::sim::Sim;
 use crate::world::{Brick, Chunk, MaterialId, World, AIR, BRICKS_PER_CHUNK};
 use glam::{IVec3, Quat, Vec3};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 11; // v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 12; // v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -466,6 +467,22 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         o.ivec(b);
         o.u64(out);
     }
+    // the land loaded past the box (v12): where it is loaded round and its
+    // columns; their unchanged chunks are generated again on load
+    match &sim.stream {
+        Some(st) => {
+            o.u8(1);
+            o.u8(st.focus().is_some() as u8);
+            o.ivec(st.focus().unwrap_or(IVec3::ZERO));
+            o.len(st.columns().len());
+            for (&(x, z), &(from, to)) in st.columns() {
+                for v in [x, z, from, to] {
+                    o.i32(v);
+                }
+            }
+        }
+        None => o.u8(0),
+    }
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -598,9 +615,11 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     // terrain: changed chunks from the file, the rest from the base world or generated
     let changed = i.len(12 + 8 + BRICKS_PER_CHUNK)?;
     let mut from_file = Vec::with_capacity(changed);
+    // a landscape goes on past its box: changed land out there is saved too
+    let endless = crate::far::FarLand::new(&p).is_some();
     for _ in 0..changed {
         let c = i.ivec()?;
-        if c.cmplt(IVec3::ZERO).any() || c.cmpge(p.chunks).any() {
+        if !endless && (c.cmplt(IVec3::ZERO).any() || c.cmpge(p.chunks).any()) {
             return Err(format!("chunk {c} in the save lies outside the world"));
         }
         from_file.push((c, get_chunk(&mut i)?));
@@ -729,6 +748,20 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             fire.push((i.ivec()?, i.u64()?));
         }
     }
+    let mut stream: Option<(Option<IVec3>, crate::stream::Columns)> = None;
+    if ver >= 12 && i.u8()? != 0 {
+        let has = i.u8()? != 0;
+        let at = i.ivec()?;
+        let mut cols = BTreeMap::new();
+        for _ in 0..i.len(16)? {
+            let (x, z, from, to) = (i.i32()?, i.i32()?, i.i32()?, i.i32()?);
+            if from > to || to - from > 1 << 16 {
+                return Err("corrupt loaded land in save".into());
+            }
+            cols.insert((x, z), (from, to));
+        }
+        stream = Some((has.then_some(at), cols));
+    }
     if i.at != i.b.len() {
         return Err("extra bytes at the end of the save".into());
     }
@@ -736,7 +769,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     // the terrain last: nothing can fail after the base world gives up its chunks
     let in_file: crate::fasthash::FastSet<IVec3> = from_file.iter().map(|(c, _)| *c).collect();
     let mut fresh: Vec<IVec3> = vec![];
-    let generated;
+    let mut generated;
     // a stored scene's file holds every chunk: nothing comes from the base
     let mut world = match base.filter(|(_, bp)| same_scene(bp, &p) && p.scene != crate::gen::Scene::Stored) {
         Some((b, _)) => {
@@ -749,7 +782,14 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             // one pass over the map, and a full scan only if chunks are missing
             let inside = |c: &IVec3| c.cmpge(IVec3::ZERO).all() && c.cmplt(p.chunks).all();
             let mut need: Vec<IVec3> = w.chunks.iter().filter(|(c, ch)| ch.revision != 0 && inside(c) && !in_file.contains(*c)).map(|(c, _)| *c).collect();
-            w.chunks.retain(|c, _| inside(c));
+            // loaded land past the box that is as generated serves again
+            // where the save has land loaded
+            let kept = |c: &IVec3, ch: &crate::world::Chunk| {
+                ch.revision == 0
+                    && !in_file.contains(c)
+                    && stream.as_ref().is_some_and(|(_, cols)| cols.get(&(c.x, c.z)).is_some_and(|&(from, to)| (from..to).contains(&c.y)))
+            };
+            w.chunks.retain(|c, ch| inside(c) || kept(c, ch));
             let total = p.chunks.x as usize * p.chunks.y as usize * p.chunks.z as usize;
             if w.chunks.len() < total {
                 for z in 0..p.chunks.z {
@@ -792,6 +832,15 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         world.insert_chunk(c, ch);
         fresh.push(c);
     }
+    // the rest of the loaded land, generated
+    if let Some((_, cols)) = &stream {
+        let made = crate::stream::regenerate(&p, cols, |c| world.chunk(c).is_some());
+        generated += made.len();
+        for (c, ch) in made {
+            world.insert_chunk(c, ch);
+            fresh.push(c);
+        }
+    }
     fresh.sort_unstable_by_key(|c| (c.z, c.y, c.x));
     fresh.dedup();
     lap("arazi", &mut t);
@@ -806,6 +855,10 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     sim.support_on_place = support_on_place;
     sim.bodies = bodies;
     sim.fire = crate::fire::Fire::from_blocks(fire);
+    sim.set_terrain(&p);
+    if let Some((focus, cols)) = stream {
+        sim.restore_stream(focus, cols);
+    }
     sim.log = log;
     for c in queue {
         sim.submit_timed(c);
@@ -960,8 +1013,8 @@ mod tests {
         // v3 = the same layout without the trailing search and flight counts,
         // the body pattern anchors (a count, then 12 bytes a body), the
         // ready flags of the searches (a count, no search) and the burning
-        // blocks (v10: a count, no fire)
-        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4;
+        // blocks (v10: a count, no fire) and the loaded land (v12: none)
+        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1;
         let end = v4.len() - 8;
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());

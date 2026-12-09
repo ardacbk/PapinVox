@@ -24,6 +24,7 @@ struct Params {
     sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
     object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
     object_size: vec4<i32>, // its box, cells
+    lights_o: vec4<f32>,    // xyz = low corner of the light grid (cells)
     lod_head: vec4<i32>,    // x = coarse levels drawn, y = 1 when level 0 is the near window (near_data)
     lod_f: vec4<f32>,       // x = pixels per cell at hand-over, y = grass radius (m)
     lod: array<vec4<i32>, 24>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
@@ -387,7 +388,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                         // Bend exposed faces into the cell. Faces shared with
                         // another solid stay joined, including across bricks.
                         let cell = base + c;
-                        let sway = leaf_sway(cell);
+                        let sway = leaf_sway_at(cell, tc);
                         var lo = vec3<f32>(cell);
                         var hi = lo + 1.0;
                         for (var a = 0u; a < 3u; a++) {
@@ -529,6 +530,18 @@ fn lod_mat(k: i32, c: vec3<i32>) -> u32 {
     return lod_cell(k, e, c - b * 8);
 }
 
+// The camera's rays are being traced: leaves of the near land sway (the
+// land past the box in fine cells, level 0) as they do in the box.
+var<private> lod_sway: bool = false;
+
+// How far a leaf cell sways, faded out where a cell is a pixel or less
+// (`t`: distance, cells): a sway of part of a pixel only makes the outline
+// flicker.
+fn leaf_sway_at(cell: vec3<i32>, t: f32) -> vec3<f32> {
+    let px_cells = t * 2.0 * P.cam_pos.w / f32(P.resolution.y);
+    return leaf_sway(cell) * (1.0 - smoothstep(0.3, 0.7, px_cells));
+}
+
 // One level, from t_start to t_end along the ray (its cells). A miss leaves
 // in h.t where the level stopped covering the ray: t_end, or where the ray
 // leaves the window. A solid at the handover still counts.
@@ -616,13 +629,53 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
                 let m = lod_cell(k, entry, c);
                 if (tc >= stop) { h.steps = steps; h.t = stop; return h; }
                 if (blocks_ray(m)) {
-                    h.hit = true;
-                    h.cell = base + c;
-                    h.normal = n;
-                    h.t = tc;
-                    h.mat = m;
-                    h.steps = steps;
-                    return h;
+                    var ht = tc;
+                    var hn = n;
+                    var hit = true;
+                    // a leaf of the near land sways as in the box (see trace_grid)
+                    if (lod_sway && k == 0 && P.lod_head.y == 1 && sways(m, 1.0)) {
+                        let cell = base + c;
+                        let sway = leaf_sway_at(cell + vec3<i32>(lod_corner(0)), tc);
+                        var lo = vec3<f32>(cell);
+                        var hi = lo + 1.0;
+                        for (var a = 0u; a < 3u; a++) {
+                            var side = vec3<i32>(0);
+                            side[a] = select(1, -1, sway[a] > 0.0);
+                            let local = c + side;
+                            var neighbour: u32;
+                            if (all(local >= vec3<i32>(0)) && all(local < vec3<i32>(8))) {
+                                neighbour = lod_cell(k, entry, local);
+                            } else {
+                                neighbour = lod_mat(k, cell + side);
+                            }
+                            if (!blocks_ray(neighbour)) {
+                                lo[a] += max(sway[a], 0.0);
+                                hi[a] += min(sway[a], 0.0);
+                            }
+                        }
+                        let ta = (lo - o) * inv;
+                        let tb = (hi - o) * inv;
+                        let tn = select(min(ta, tb), vec3<f32>(-INF), zero);
+                        let tf = select(max(ta, tb), vec3<f32>(INF), zero);
+                        let te = max(max(tn.x, tn.y), tn.z);
+                        let tx = min(min(tf.x, tf.y), tf.z);
+                        hit = te <= tx && tx > t_start && !any(zero & ((o < lo) | (o >= hi)));
+                        if (hit) {
+                            ht = max(te, t_start);
+                            let ax = select(select(2, 1, tn.y == te), 0, tn.x == te);
+                            hn = vec3<i32>(0);
+                            hn[ax] = -step[ax];
+                        }
+                    }
+                    if (hit) {
+                        h.hit = true;
+                        h.cell = base + c;
+                        h.normal = hn;
+                        h.t = ht;
+                        h.mat = m;
+                        h.steps = steps;
+                        return h;
+                    }
                 }
                 if (m == MAT_WATER) {
                     if (h.water_t < 0.0) { h.water_t = tc; }
@@ -1245,7 +1298,7 @@ fn rnd_px(px: vec2<u32>, k: u32) -> f32 {
 fn glow_light(hp: vec3<f32>, n: vec3<f32>, sp: vec3<f32>, px: vec2<u32>, max_steps: u32) -> vec3<f32> {
     let count = P.lights.w;
     if (count <= 0) { return vec3<f32>(0.0); }
-    let g = vec3<i32>(floor(hp / P.lights_f.x));
+    let g = vec3<i32>(floor((hp - P.lights_o.xyz) / P.lights_f.x));
     if (any(g < vec3<i32>(0)) || any(g >= P.lights.xyz)) { return vec3<f32>(0.0); }
     let head = light_grid[u32(g.x + g.y * P.lights.x + g.z * P.lights.x * P.lights.y)];
     let first = head >> 8u;
@@ -1288,7 +1341,12 @@ fn glow_light(hp: vec3<f32>, n: vec3<f32>, sp: vec3<f32>, px: vec2<u32>, max_ste
     let dist = length(v);
     let dir = v / max(dist, 1e-4);
     // (short: a ray that has not arrived after this many steps counts as lit)
-    let sh = trace(sp, dir, min(max_steps, 96u + u32(dist) * 2u));
+    let steps = min(max_steps, 96u + u32(dist) * 2u);
+    var sh = trace(sp, dir, steps);
+    // past the box: the land drawn there stands in the way
+    if (!sh.hit && P.lod_head.y == 1 && any((sp < vec3<f32>(0.0)) | (sp >= vec3<f32>(P.grid_dims.xyz * 8)))) {
+        sh = trace_landscape(sp, dir, dist, steps, 0.0).h;
+    }
     // reached it: nothing on the way, or what it met glows itself (the lump)
     var seen = !sh.hit || sh.limit || sh.t >= dist - l.col.w - 1.0 || (u32(palette[sh.mat].w) & MAT_FLAG_EMIT) != 0u;
     if (seen && P.misc.w > 0) {
@@ -1646,7 +1704,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // A stationary surface crosses a level at the same distance each frame.
     let reach = f32(res.y) / (2.0 * tanf) * P.lod_f.x;
+    lod_sway = true;
     let land = trace_landscape(o, dir, reach, max_steps, 3.0 * dm);
+    lod_sway = false;
     var h = land.h;
     var lvl = land.k;
     let mode = P.misc.x;
@@ -1730,6 +1790,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             hp = clamp(hp, cell, cell + 1.0);
             hp = select(hp, cell + max(n, vec3<f32>(0)), n != vec3<f32>(0));
             hp_frame = hp;
+        } else if (!on_body && lvl == 0 && P.lod_head.y == 1 && sways(h.mat, 1.0)) {
+            // the same on the near land (its cells are fine cells)
+            let cell = vec3<f32>(h.cell);
+            hp_frame = clamp(hp_frame, cell, cell + 1.0);
+            hp_frame = select(hp_frame, cell + max(n, vec3<f32>(0)), n != vec3<f32>(0));
+            hp = hp_frame + lod_corner(0);
         }
         if (mode == 2) {
             col = n * 0.5 + vec3<f32>(0.5);
@@ -1866,7 +1932,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * 1.1;
             // light from glowing cells nearby (not on the glowing cells themselves)
             let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
-            if (!emits && P.lights.w > 0 && lvl < 0) {
+            // (on the box, or on the near land past it)
+            if (!emits && P.lights.w > 0 && (lvl < 0 || (lvl == 0 && P.lod_head.y == 1))) {
                 let gn = select(n, ns, light_lod > 0.5);
                 light += glow_light(hp, gn, hp + n * 0.01 + gn * (light_lod * min(footprint, 4.0)), gid.xy, max_steps);
             }

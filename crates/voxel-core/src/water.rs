@@ -26,7 +26,7 @@
 //!   rows) with WATER and writes AIR above.
 
 use crate::material::{blocks_ray, ids::WATER};
-use crate::world::{Brick, ChangeSet, EditShape, MaterialId, World, AIR, BRICK, CHUNK};
+use crate::world::{Brick, ChangeSet, Chunk, EditShape, MaterialId, World, AIR, BRICK, CHUNK};
 use glam::{IVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -211,6 +211,72 @@ impl Default for Water {
     }
 }
 
+/// The water cells of world chunk `c`, from `lo` up to `hi` (exclusive): a
+/// chunk holds whole water cells.
+fn chunk_wcells(c: IVec3) -> (IVec3, IVec3) {
+    let lo = wcell(c * CHUNK);
+    (lo, lo + IVec3::splat(CHUNK / (2 * crate::res())))
+}
+
+/// The water the generator left in chunk `c` (its WATER cells), as volumes
+/// added to water cells. At 10 cm a water cell holds one unit per WATER
+/// cell; finer, a 10 cm sub-cell holds one unit if it is open and most of
+/// its open cells are WATER.
+fn seed_cells(c: IVec3, ch: &Chunk, r: i32, mut add: impl FnMut(IVec3, u16)) {
+    if ch.is_collapsed() && !matches!(ch.brick(0), Brick::Uniform(WATER)) {
+        return;
+    }
+    for (bi, b) in ch.bricks().enumerate() {
+        let bi = bi as i32;
+        match b {
+            Brick::Empty => continue,
+            Brick::Uniform(m) if *m != WATER => continue,
+            Brick::Packed(pb) if !pb.may_contain(WATER) => continue,
+            _ => {}
+        }
+        let o = c * CHUNK + IVec3::new(bi % 4, (bi / 4) % 4, bi / 16) * BRICK;
+        if r == 1 {
+            // a brick covers 4×4×4 water cells; accumulate locally, write once
+            let mut acc = [0u16; 64];
+            if matches!(b, Brick::Uniform(WATER)) {
+                acc = [FULL; 64];
+            } else {
+                for (i, _) in (0..512).map(|i| (i, b.get(i))).filter(|&(_, m)| m == WATER) {
+                    acc[(i & 7) / 2 + ((i >> 3) & 7) / 2 * 4 + (i >> 6) / 2 * 16] += UNIT;
+                }
+            }
+            let w0 = o / 2;
+            for (k, &a) in acc.iter().enumerate().filter(|&(_, &a)| a > 0) {
+                let k = k as i32;
+                add(w0 + IVec3::new(k % 4, (k / 4) % 4, k / 16), a);
+            }
+            continue;
+        }
+        let n = BRICK / r; // sub-cells per brick axis
+        for k in 0..n * n * n {
+            let local = IVec3::new(k % n, (k / n) % n, k / (n * n));
+            if !matches!(b, Brick::Uniform(WATER)) {
+                let base = r * (local.x + BRICK * (local.y + BRICK * local.z));
+                let (mut open_n, mut water_n) = (0, 0);
+                for z in 0..r {
+                    for y in 0..r {
+                        let row = base + BRICK * (y + BRICK * z);
+                        for x in 0..r {
+                            let m = b.get((row + x) as usize);
+                            open_n += !blocks_ray(m) as i32;
+                            water_n += (m == WATER) as i32;
+                        }
+                    }
+                }
+                if water_n == 0 || 2 * open_n < r * r * r || 2 * water_n < open_n {
+                    continue;
+                }
+            }
+            add((o / r + local).div_euclid(IVec3::splat(2)), UNIT);
+        }
+    }
+}
+
 /// Is solid cell `p` open to water (loaded and not a ray-blocking material)?
 fn open_cell(world: &World, p: IVec3) -> bool {
     world.is_loaded(p) && !blocks_ray(world.material(p))
@@ -359,77 +425,116 @@ impl Water {
         let mut coords: Vec<IVec3> = world.chunk_coords().copied().collect();
         coords.sort_by_key(|c| (c.x, c.y, c.z));
         for c in coords {
-            let ch = world.chunk(c).unwrap();
-            if ch.is_collapsed() && !matches!(ch.brick(0), Brick::Uniform(WATER)) {
-                continue;
-            }
-            for (bi, b) in ch.bricks().enumerate() {
-                if r > 1 {
-                    wt.take_brick_fine(c, bi as i32, b, r);
-                    continue;
-                }
-                // a brick covers 4×4×4 water cells; accumulate locally, write once
-                let mut acc = [0u16; 64];
-                match b {
-                    Brick::Empty => continue,
-                    Brick::Uniform(m) if *m == WATER => acc = [FULL; 64],
-                    Brick::Uniform(_) => continue,
-                    Brick::Packed(pb) if !pb.may_contain(WATER) => continue,
-                    _ => {
-                        for (i, _) in (0..512).map(|i| (i, b.get(i))).filter(|&(_, m)| m == WATER) {
-                            acc[(i & 7) / 2 + ((i >> 3) & 7) / 2 * 4 + (i >> 6) / 2 * 16] += UNIT;
-                        }
-                    }
-                }
-                let bi = bi as i32;
-                let w0 = (c * CHUNK + IVec3::new(bi % 4, (bi / 4) % 4, bi / 16) * BRICK) / 2;
-                for (k, &a) in acc.iter().enumerate().filter(|&(_, &a)| a > 0) {
-                    let k = k as i32;
-                    let w = w0 + IVec3::new(k % 4, (k / 4) % 4, k / 16);
-                    let v = wt.vol(w);
-                    wt.set_vol(w, v + a);
-                    wt.total += a as i64;
-                }
-            }
+            wt.total += wt.seed_chunk(c, world.chunk(c).unwrap());
         }
         wt.initial = wt.total;
         wt.stats.init_us = t.elapsed().as_micros() as u64;
         wt
     }
 
-    /// `from_world` at res > 1: a sub-cell holds UNIT if it is open and most of
-    /// its open cells are WATER.
-    fn take_brick_fine(&mut self, c: IVec3, bi: i32, b: &Brick, r: i32) {
-        match b {
-            Brick::Empty => return,
-            Brick::Uniform(m) if *m != WATER => return,
-            Brick::Packed(pb) if !pb.may_contain(WATER) => return,
-            _ => {}
+    /// Take over the WATER cells of chunk `c` (at rest, as the generator left
+    /// them). Returns the units added; the caller books them.
+    fn seed_chunk(&mut self, c: IVec3, ch: &Chunk) -> i64 {
+        let mut added = 0;
+        seed_cells(c, ch, crate::res(), |w, a| {
+            self.set_vol(w, self.vol(w) + a);
+            added += a as i64;
+        });
+        added
+    }
+
+    /// Chunk `c` was loaded into the world (see [`crate::stream`]): its
+    /// water comes in at rest when `seed` (otherwise it is already here, from
+    /// a save), and the water next to it sees its cells instead of a wall.
+    pub(crate) fn on_chunk_loaded(&mut self, c: IVec3, ch: &Chunk, seed: bool) {
+        if seed {
+            let added = self.seed_chunk(c, ch);
+            self.total += added;
+            self.initial += added;
         }
-        let o = c * CHUNK + IVec3::new(bi % 4, (bi / 4) % 4, bi / 16) * BRICK;
-        let n = BRICK / r; // sub-cells per brick axis
-        for k in 0..n * n * n {
-            let local = IVec3::new(k % n, (k / n) % n, k / (n * n));
-            if !matches!(b, Brick::Uniform(WATER)) {
-                let base = r * (local.x + BRICK * (local.y + BRICK * local.z));
-                let (mut open_n, mut water_n) = (0, 0);
-                for z in 0..r {
-                    for y in 0..r {
-                        let row = base + BRICK * (y + BRICK * z);
-                        for x in 0..r {
-                            let m = b.get((row + x) as usize);
-                            open_n += !blocks_ray(m) as i32;
-                            water_n += (m == WATER) as i32;
-                        }
+        self.refresh_around(c);
+    }
+
+    /// Chunk `c` (holding `ch`, as generated) is about to leave the world:
+    /// is its water still exactly what [`Water::on_chunk_loaded`] put there?
+    pub(crate) fn chunk_untouched(&self, c: IVec3, ch: &Chunk) -> bool {
+        let mut seeded: BTreeMap<(i32, i32, i32), u16> = BTreeMap::new();
+        seed_cells(c, ch, crate::res(), |w, a| *seeded.entry(key(w)).or_insert(0) += a);
+        let (lo, hi) = chunk_wcells(c);
+        // most land holds no water and none came: its water chunk is dry
+        // (a chunk's water cells lie in one water chunk)
+        let dry = self.chunks.get(&Self::chunk_of(lo).0).is_none_or(|w| w.wet == 0);
+        if seeded.is_empty() && dry {
+            return !self.flights.iter().any(|f| f.to.cmpge(lo).all() && f.to.cmplt(hi).all());
+        }
+        for z in lo.z..hi.z {
+            for y in lo.y..hi.y {
+                for x in lo.x..hi.x {
+                    if self.vol(IVec3::new(x, y, z)) != seeded.get(&(x, y, z)).copied().unwrap_or(0) {
+                        return false;
                     }
                 }
-                if water_n == 0 || 2 * open_n < r * r * r || 2 * water_n < open_n {
-                    continue;
+            }
+        }
+        // nothing in flight lands here
+        !self.flights.iter().any(|f| f.to.cmpge(lo).all() && f.to.cmplt(hi).all())
+    }
+
+    /// Chunk `c` left the world: its water goes with it (booked out of the
+    /// initial volume, as loading booked it in).
+    pub(crate) fn on_chunk_unloaded(&mut self, c: IVec3) {
+        let (lo, hi) = chunk_wcells(c);
+        if !self.near_any(lo, hi) {
+            return; // no water and nothing known about it here
+        }
+        let mut removed = 0i64;
+        for z in lo.z..hi.z {
+            for y in lo.y..hi.y {
+                for x in lo.x..hi.x {
+                    let w = IVec3::new(x, y, z);
+                    let v = self.vol(w);
+                    if v > 0 {
+                        self.set_vol(w, 0);
+                        removed += v as i64;
+                    }
+                    self.active.remove(&key(w));
+                    self.render_dirty.remove(&key(w));
+                    self.flow.remove(&w);
                 }
             }
-            let w = (o / r + local).div_euclid(IVec3::splat(2));
-            self.set_vol(w, self.vol(w) + UNIT);
-            self.total += UNIT as i64;
+        }
+        let inside = |x: i32, y: i32, z: i32| x >= lo.x && x < hi.x && y >= lo.y && y < hi.y && z >= lo.z && z < hi.z;
+        self.pipes.retain(|&((x, y, z, _), _)| !inside(x, y, z));
+        self.total -= removed;
+        self.initial -= removed;
+        self.refresh_around(c);
+    }
+
+    /// Does any water chunk (water, or geometry learned for it) reach the
+    /// water cells from `lo` to `hi` or the ones next to them?
+    fn near_any(&self, lo: IVec3, hi: IVec3) -> bool {
+        let (a, b) = (Self::chunk_of(lo - IVec3::ONE).0, Self::chunk_of(hi).0);
+        (a.z..=b.z).any(|z| (a.y..=b.y).any(|y| (a.x..=b.x).any(|x| self.chunks.contains_key(&IVec3::new(x, y, z)))))
+    }
+
+    /// Forget the cached geometry of the water cells in and around chunk `c`
+    /// and wake the water next to it.
+    fn refresh_around(&mut self, c: IVec3) {
+        let (lo, hi) = chunk_wcells(c);
+        if !self.near_any(lo, hi) {
+            return;
+        }
+        for z in lo.z - 1..=hi.z {
+            for y in lo.y - 1..=hi.y {
+                for x in lo.x - 1..=hi.x {
+                    let w = IVec3::new(x, y, z);
+                    self.invalidate(w);
+                    let edge = x < lo.x || x >= hi.x || y < lo.y || y >= hi.y || z < lo.z || z >= hi.z;
+                    if edge && self.vol(w) > 0 {
+                        self.active.insert(key(w));
+                    }
+                }
+            }
         }
     }
 
@@ -1321,7 +1426,12 @@ mod tests {
         for r in [2, 4, 8] {
             for b in [&mixed, &Brick::Uniform(WATER)] {
                 let mut water = Water::new();
-                water.take_brick_fine(chunk, 1 + 2 * 4 + 3 * 16, b, r);
+                let mut ch = Chunk::default();
+                *ch.brick_mut(1 + 2 * 4 + 3 * 16) = b.clone();
+                seed_cells(chunk, &ch, r, |w, a| {
+                    water.set_vol(w, water.vol(w) + a);
+                    water.total += a as i64;
+                });
                 let n = BRICK / r;
                 let mut expected = std::collections::HashMap::<IVec3, u16>::new();
                 for z in 0..n {
