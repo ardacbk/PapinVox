@@ -116,6 +116,20 @@ until then, anything may change between commits.
 
 ### Changed
 
+- Dynamic resolution is on by default and goes by the GPU's own frame
+  time (timestamps read back without waiting), so waiting for the display
+  no longer counts as a slow frame: on an RTX 3050 Ti Laptop at 1080p the
+  game runs at 64–76 FPS at 67–75 % instead of 29 FPS at full size.
+  `Config::target_fps` sets the rate it aims for. The settings file keeps
+  the chosen scale, not the one it was at.
+- Vsync uses mailbox where the display offers it (no tearing, no queue of
+  old frames); frames are limited to the display's refresh rate when
+  nothing else holds them back (`Config::max_fps`). The title shows the
+  scale and the GPU time.
+- Fast flight (Shift) is 20 m/s (`Controls::fly_fast_speed`) instead of
+  49: the land past the world's start loads ahead of the eye at that
+  speed with full detail all the way, where at 49 m/s 944 columns were
+  made on the spot.
 - Crates renamed to papinvox-core, papinvox-render, papinvox-app and
   papinvox-demo; `voxel-core` is taken on crates.io.
 - The determinism check is an example of `papinvox-core`

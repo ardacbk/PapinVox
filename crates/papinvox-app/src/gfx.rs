@@ -88,6 +88,7 @@ impl Gfx {
             output_size: size,
             internal_size: renderer.internal_size,
             render_scale: renderer.render_scale,
+            scale_limit: renderer.render_scale,
             vsync: config.vsync,
             auto_scale: config.auto_scale,
             looks_enabled: true,

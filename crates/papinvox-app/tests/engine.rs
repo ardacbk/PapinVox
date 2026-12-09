@@ -75,7 +75,8 @@ fn flight_crosses_the_old_limit_and_shift_accelerates() {
     for _ in 0..60 {
         e.step(&mut ());
     }
-    assert!(((e.camera.pos.x - x) / Engine::cells_per_metre() - 3.5 * cruise).abs() < 0.01);
+    let fast = (e.camera.pos.x - x) / Engine::cells_per_metre();
+    assert!((fast - e.controls.fly_fast_speed).abs() < 0.01 && fast > cruise, "{fast} m/s");
 }
 
 #[test]

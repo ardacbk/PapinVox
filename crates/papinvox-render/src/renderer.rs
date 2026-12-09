@@ -1191,12 +1191,54 @@ impl Renderer {
                 }
             }
         }
+        let mut map_after = false;
         if let Some(t) = &mut self.timer {
             t.ran = [true, particles_ran, taa_on, true];
             enc.resolve_query_set(&t.set, 0..(TIMER_PASSES * 2) as u32, &t.resolve, 0);
-            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, (TIMER_PASSES * 16) as u64);
+            // live: only into a read buffer that is not mapped or waiting
+            if !t.live || t.map_state.load(std::sync::atomic::Ordering::Acquire) == MAP_IDLE {
+                enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, (TIMER_PASSES * 16) as u64);
+                map_after = t.live;
+                t.mapped_ran = t.ran;
+            }
         }
         queue.submit(Some(enc.finish()));
+        if let (true, Some(t)) = (map_after, &self.timer) {
+            let state = t.map_state.clone();
+            state.store(MAP_PENDING, std::sync::atomic::Ordering::Release);
+            t.read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                state.store(if r.is_ok() { MAP_READY } else { MAP_IDLE }, std::sync::atomic::Ordering::Release);
+            });
+        }
+    }
+
+    /// Read GPU times without waiting for the GPU (a window's frames): each
+    /// frame's times are mapped in the background and
+    /// [`Self::live_pass_times`] gives the latest ones read, a few frames old.
+    /// [`Self::pass_times`] then gives the same.
+    pub fn set_live_times(&mut self, on: bool) {
+        if let Some(t) = &mut self.timer {
+            t.live = on;
+        }
+    }
+
+    /// The latest GPU times read in live mode (None before the first, or
+    /// without timestamp support). Call once a frame: it collects a mapped
+    /// result.
+    pub fn live_pass_times(&mut self, device: &wgpu::Device) -> Option<PassTimes> {
+        let t = self.timer.as_mut()?;
+        if !t.live {
+            return None;
+        }
+        device.poll(wgpu::Maintain::Poll);
+        if t.map_state.load(std::sync::atomic::Ordering::Acquire) == MAP_READY {
+            let slice = t.read.slice(..);
+            let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+            t.read.unmap();
+            t.last = Some(t.times_of(&ticks, t.mapped_ran));
+            t.map_state.store(MAP_IDLE, std::sync::atomic::Ordering::Release);
+        }
+        t.last
     }
 
     /// Draw on-screen text and panels over the frame just rendered into
@@ -1209,12 +1251,14 @@ impl Renderer {
     /// finished it (meant for benchmarks); None without timestamp support.
     pub fn pass_times(&self, device: &wgpu::Device) -> Option<PassTimes> {
         let t = self.timer.as_ref()?;
+        if t.live {
+            return t.last;
+        }
         let slice = t.read.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::Maintain::Wait);
         let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         t.read.unmap();
-        let ms = |i: usize| if t.ran[i] { ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f64 * t.period_ns as f64 / 1e6 } else { 0.0 };
-        Some(PassTimes { trace: ms(0), particles: ms(1), taa: ms(2), blit: ms(3) })
+        Some(t.times_of(&ticks, t.ran))
     }
 }

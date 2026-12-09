@@ -23,7 +23,22 @@ pub(crate) struct GpuTimer {
     pub(crate) read: wgpu::Buffer,
     pub(crate) period_ns: f32,
     pub(crate) ran: [bool; TIMER_PASSES],
+    /// Live mode ([`crate::Renderer::set_live_times`]): the read buffer is
+    /// mapped without waiting and read a few frames later. `MAP_*` below.
+    pub(crate) live: bool,
+    pub(crate) map_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// The times read last in live mode.
+    pub(crate) last: Option<PassTimes>,
+    /// Which passes ran in the frame whose times are being mapped.
+    pub(crate) mapped_ran: [bool; TIMER_PASSES],
 }
+
+/// The read buffer is free: the next frame's times may be copied into it.
+pub(crate) const MAP_IDLE: u8 = 0;
+/// Waiting for the GPU to map it.
+pub(crate) const MAP_PENDING: u8 = 1;
+/// Mapped: ready to read.
+pub(crate) const MAP_READY: u8 = 2;
 
 pub(crate) const TIMER_PASSES: usize = 4; // trace, particles, taa, blit
 
@@ -50,7 +65,17 @@ impl GpuTimer {
             }),
             period_ns: queue.get_timestamp_period(),
             ran: [false; TIMER_PASSES],
+            live: false,
+            map_state: Default::default(),
+            last: None,
+            mapped_ran: [false; TIMER_PASSES],
         })
+    }
+
+    /// The pass times in the mapped read buffer (ticks to ms).
+    pub(crate) fn times_of(&self, ticks: &[u64], ran: [bool; TIMER_PASSES]) -> PassTimes {
+        let ms = |i: usize| if ran[i] { ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f64 * self.period_ns as f64 / 1e6 } else { 0.0 };
+        PassTimes { trace: ms(0), particles: ms(1), taa: ms(2), blit: ms(3) }
     }
 
     pub(crate) fn compute(&self, pass: usize) -> wgpu::ComputePassTimestampWrites<'_> {

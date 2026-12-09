@@ -101,7 +101,9 @@ impl Engine {
         put("music_volume", format!("{:.2}", self.sound.music_volume));
         put("look_speed", format!("{:.5}", self.controls.look_speed));
         put("pad_look_speed", format!("{:.2}", self.controls.pad_look_speed));
-        put("render_scale", format!("{:.2}", self.view.render_scale.unwrap_or(g.render_scale.max(0.25))));
+        // with dynamic resolution the scale chosen, not the one it is at now
+        let chosen = if g.auto_scale && g.scale_limit > 0.0 { g.scale_limit } else { g.render_scale };
+        put("render_scale", format!("{:.2}", self.view.render_scale.unwrap_or(chosen.max(0.25))));
         put("auto_scale", self.view.auto_scale.unwrap_or(g.auto_scale).to_string());
         put("fullscreen", self.view.fullscreen.unwrap_or(g.fullscreen).to_string());
         put("vsync", self.view.vsync.unwrap_or(g.vsync).to_string());

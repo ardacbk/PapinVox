@@ -14,6 +14,10 @@ pub(crate) fn bench() {
         bench_shimmer(&mut app);
         return;
     }
+    if std::env::var("VOX_BENCH_ROWS").as_deref() == Ok("upscale") {
+        bench_upscale(&mut app);
+        return;
+    }
     if std::env::var("VOX_BENCH_ROWS").as_deref() == Ok("walkout") {
         bench_walkout(&mut app);
         return;
@@ -107,6 +111,7 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         ("far filter off", 1.0, true, true, 0, false, false, true, false),
         ("TAA off", 1.0, true, true, 0, false, false, false, true),
         ("no shadows", 1.0, false, true, 0, false, false, true, true),
+        ("0.75 scale", 0.75, true, true, 0, false, false, true, true),
         ("0.67 scale", 0.67, true, true, 0, false, false, true, true),
         ("0.5 scale", 0.5, true, true, 0, false, false, true, true),
         ("near water", 1.0, true, true, 0, true, false, true, true),
@@ -365,7 +370,9 @@ fn bench_flyfast(app: &mut App) {
             far.ground_y(x, z)
         }
     };
-    let speed = app.e.controls.fly_speed * 3.5 * m / 60.0; // cells a tick
+    // VOX_FLY_MPS=30: another speed than the fast flight's (metres a second)
+    let mps = std::env::var("VOX_FLY_MPS").ok().and_then(|v| v.parse().ok()).unwrap_or(app.e.controls.fly_fast_speed);
+    let speed = mps * m / 60.0; // cells a tick
     let height = 4.0 * m;
     let (x0, z) = (size.x - 20.0 * m, size.z * 0.3);
     app.e.fly();
@@ -444,6 +451,68 @@ fn bench_flyfast(app: &mut App) {
     }
 }
 
+/// Upscaling quality at 1920x1080: a still view of the far forests, one
+/// inside the woods and the same turning, at each internal scale
+/// (`VOX_UPSCALE_SCALES`, default 1,0.75,0.67). Writes the frames to
+/// `output/upscale/<VOX_UPSCALE_TAG>_<view>_<scale>.bmp` and prints the mean
+/// difference from the full-scale frame and the image's mean edge strength.
+fn bench_upscale(app: &mut App) {
+    let m = Engine::cells_per_metre();
+    let size = app.e.size().as_vec3();
+    let far = papinvox_core::far::FarLand::new(&app.demo.params).expect("a landscape");
+    let scales: Vec<f32> =
+        std::env::var("VOX_UPSCALE_SCALES").unwrap_or_else(|_| "1,0.75,0.67".into()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let tag = std::env::var("VOX_UPSCALE_TAG").unwrap_or_else(|_| "shot".into());
+    let _ = std::fs::create_dir_all("output/upscale");
+    let (w, h) = (1920usize, 1080usize);
+    app.e.settings.clouds = 0.0;
+    let mut off = papinvox_app::Offscreen::new(&mut app.e, (w as u32, h as u32), &Config::default()).expect("benchmark device");
+    let view = off.texture().create_view(&Default::default());
+    let luma = |px: &[u8]| -> Vec<f32> { px.chunks(4).map(|c| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32).collect() };
+    let edges = |l: &[f32]| -> f64 {
+        let mut s = 0.0f64;
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                s += (4.0 * l[i] - l[i - 1] - l[i + 1] - l[i - w] - l[i + w]).abs() as f64;
+            }
+        }
+        s / ((w - 2) * (h - 2)) as f64
+    };
+    let mut f = 0u32;
+    for (name, inside, turn) in [("forest", false, false), ("woods", true, false), ("turning", true, true)] {
+        let (x, z) = if inside { (size.x * 0.3, size.z * 0.3) } else { (size.x - 6.0 * m, size.z * 0.3) };
+        let eye = Vec3::new(x, far.ground_y(x, z) + 9.0 * m, z);
+        // the coarse and near land built round this view before it is drawn
+        app.e.camera = papinvox_render::Camera::look_at(eye, eye + Vec3::new(1.0, -0.12, 0.25), 60.0);
+        app.e.wait_lod();
+        let mut reference: Option<Vec<f32>> = None;
+        for &scale in &scales {
+            off.gfx.renderer.render_scale = scale;
+            off.gfx.resize((w as u32, h as u32));
+            let start = app.e.settings.time;
+            for k in 0..96u32 {
+                // turning: 40 degrees a second for the last 30 frames
+                let yaw = if turn { (k.saturating_sub(66) as f32 / 60.0) * 0.7 } else { 0.0 };
+                let dir = Vec3::new(yaw.cos() - 0.25 * yaw.sin(), -0.12, 0.25 * yaw.cos() + yaw.sin());
+                app.e.camera = papinvox_render::Camera::look_at(eye, eye + dir, 60.0);
+                app.e.settings.time = start + k as f32 / 60.0;
+                off.gfx.draw(&mut app.e, 1.0, 1.0 / 60.0, f, &view);
+                f += 1;
+            }
+            app.e.settings.time = start;
+            let px = off.read_rgba();
+            let _ = crate::offline::write_bmp(&format!("output/upscale/{tag}_{name}_{scale}.bmp"), w as u32, h as u32, &px);
+            let l = luma(&px);
+            let diff = reference.as_ref().map(|r| r.iter().zip(&l).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / l.len() as f64);
+            println!("upscale {name} {scale}: edges {:.3}, difference from full scale {}", edges(&l), diff.map_or("-".into(), |d| format!("{d:.3}")));
+            if reference.is_none() {
+                reference = Some(l);
+            }
+        }
+    }
+}
+
 /// How much a still view of the forests past the box flickers: the mean
 /// change of a pixel from one frame to the next (0-255, over the band of
 /// distant trees), the camera still and the wind blowing, TAA on. Writes
@@ -462,7 +531,12 @@ fn bench_shimmer(app: &mut App) {
         app.e.settings.sway = v;
     }
     app.e.wait_lod();
-    let mut off = papinvox_app::Offscreen::new(&mut app.e, (960, 540), &Config::default()).expect("benchmark device");
+    // VOX_SHIMMER_SCALE=0.75: the same view traced at a lower internal scale
+    let mut config = Config::default();
+    if let Some(s) = std::env::var("VOX_SHIMMER_SCALE").ok().and_then(|v| v.parse().ok()) {
+        config.render_scale = s;
+    }
+    let mut off = papinvox_app::Offscreen::new(&mut app.e, (960, 540), &config).expect("benchmark device");
     let view = off.texture().create_view(&Default::default());
     let (mut last, mut sum, mut n) = (None::<Vec<u8>>, 0.0f64, 0u64);
     let mut hist = [0u64; 4];

@@ -146,8 +146,12 @@ pub struct Controls {
     /// Walking speed, metres per second (Shift runs 1.6 times faster,
     /// crouching is 0.45 times as fast).
     pub walk_speed: f32,
-    /// Flying speed, metres per second (Shift: 3.5 times faster).
+    /// Flying speed, metres per second.
     pub fly_speed: f32,
+    /// Flying speed with Shift, metres per second. The land past the world's
+    /// start loads ahead of the eye at up to about 20 m/s: faster, and
+    /// distant ground is made on the spot and the full detail lags behind.
+    pub fly_fast_speed: f32,
     /// While the cursor is free, pause the simulation and show the menu.
     pub pause_menu: bool,
     /// Show [`Engine::status`] messages on screen.
@@ -177,6 +181,7 @@ impl Default for Controls {
             pad_look_speed: 2.8,
             walk_speed: 4.0,
             fly_speed: 14.0,
+            fly_fast_speed: 20.0,
             pause_menu: true,
             messages: true,
             sounds: true,
@@ -221,6 +226,11 @@ pub struct GpuInfo {
     /// Bytes uploaded for the last frame.
     pub upload_bytes: u64,
     pub render_scale: f32,
+    /// The largest scale dynamic resolution may use (the chosen one).
+    pub scale_limit: f32,
+    /// The GPU's time for a recent frame, in ms (a window with GPU
+    /// timestamps).
+    pub gpu_ms: Option<f32>,
     pub vsync: bool,
     pub looks_enabled: bool,
     /// Size of the drawn frame in pixels.
@@ -1893,7 +1903,7 @@ impl Engine {
             v -= Vec3::Y;
             amount = 1.0;
         }
-        let speed = self.controls.fly_speed * if run { 3.5 } else { 1.0 } * cpm;
+        let speed = if run { self.controls.fly_fast_speed } else { self.controls.fly_speed } * cpm;
         self.camera.pos += v.normalize_or_zero() * amount * speed * dt;
     }
 }

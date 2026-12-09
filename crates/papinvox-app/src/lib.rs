@@ -146,12 +146,20 @@ pub struct Config {
     /// anti-aliasing resolves to the full size.
     pub render_scale: f32,
     /// Dynamic resolution: trace at a smaller share of the window (down to
-    /// half) while frames take longer than 60 FPS allows, and go back up to
-    /// `render_scale` once they have room. A game's own
+    /// half) while the GPU takes longer than `target_fps` allows, and go
+    /// back up to `render_scale` once the larger image fits. A game's own
     /// [`ViewRequests::render_scale`] becomes the new upper limit.
     pub auto_scale: bool,
-    /// Wait for the display before showing a frame.
+    /// The frame rate dynamic resolution aims for.
+    pub target_fps: f32,
+    /// Wait for the display before showing a frame. Where the display can
+    /// take the newest frame at each refresh (mailbox), that is used: no
+    /// tearing, and no frame waits for an older one.
     pub vsync: bool,
+    /// The most frames a second drawn when nothing else holds them back
+    /// (vsync off, or mailbox): None is the display's refresh rate, 0 no
+    /// limit.
+    pub max_fps: Option<f32>,
     /// Show the frame rate in the title.
     pub show_fps: bool,
     /// An appearance recipe file to use instead of the built-in one
@@ -182,8 +190,10 @@ impl Default for Config {
             res: 4,
             on_foot: true,
             render_scale: 1.0,
-            auto_scale: false,
+            auto_scale: true,
+            target_fps: 60.0,
             vsync: true,
+            max_fps: None,
             show_fps: true,
             looks: None,
             watch_looks: false,
@@ -248,7 +258,8 @@ pub fn run_engine<G: Game>(mut config: Config, mut engine: Engine, mut game: G) 
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let audio = if config.audio { audio::Audio::open() } else { None };
-    let auto_scale = autoscale::AutoScale::new(config.render_scale);
+    let mut auto_scale = autoscale::AutoScale::new(config.render_scale);
+    auto_scale.target_s = 1.0 / f64::from(config.target_fps.max(1.0));
     let mut runner = Runner {
         config,
         engine,
@@ -262,6 +273,7 @@ pub fn run_engine<G: Game>(mut config: Config, mut engine: Engine, mut game: G) 
         error: None,
         title: String::new(),
         fps: Fps::default(),
+        next_frame: None,
         auto_scale,
         audio,
         #[cfg(feature = "gamepad")]
@@ -279,6 +291,22 @@ struct Win {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gfx: Gfx,
+    /// The present modes the display offers.
+    modes: Vec<wgpu::PresentMode>,
+}
+
+/// The present mode for `vsync`: mailbox (newest frame at each refresh,
+/// no tearing, no queue of old frames) where offered, else first-in
+/// first-out; without vsync, immediate.
+fn present_mode(vsync: bool, modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    use wgpu::PresentMode::*;
+    let want: &[wgpu::PresentMode] = if vsync { &[Mailbox, Fifo] } else { &[Immediate, Mailbox, Fifo] };
+    want.iter().copied().find(|m| modes.contains(m)).unwrap_or(if vsync { AutoVsync } else { AutoNoVsync })
+}
+
+/// Whether frames in `mode` are shown without waiting for the display.
+fn unpaced(mode: wgpu::PresentMode) -> bool {
+    matches!(mode, wgpu::PresentMode::Mailbox | wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync)
 }
 
 #[derive(Default)]
@@ -302,6 +330,8 @@ struct Runner<G: Game> {
     error: Option<String>,
     title: String,
     fps: Fps,
+    /// Not before this, the next frame (the frame-rate limit).
+    next_frame: Option<Instant>,
     auto_scale: autoscale::AutoScale,
     audio: Option<audio::Audio>,
     #[cfg(feature = "gamepad")]
@@ -321,7 +351,7 @@ impl<G: Game> Runner<G> {
         let window = Arc::new(el.create_window(attrs).map_err(|e| format!("window: {e}"))?);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
-        let (adapter, device, queue) = Gfx::device(&instance, Some(&surface), false)?;
+        let (adapter, device, queue) = Gfx::device(&instance, Some(&surface), true)?;
         let info = adapter.get_info();
         println!("adapter: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info);
         let size = window.inner_size();
@@ -332,14 +362,16 @@ impl<G: Game> Runner<G> {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: if self.config.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
+            present_mode: present_mode(self.config.vsync, &caps.present_modes),
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };
         surface.configure(&device, &config);
-        let gfx = Gfx::new(device, queue, info, format, (config.width, config.height), &mut self.engine, &self.config)?;
-        Ok(Win { window, surface, config, gfx })
+        println!("present mode {:?} (offered {:?})", config.present_mode, caps.present_modes);
+        let mut gfx = Gfx::new(device, queue, info, format, (config.width, config.height), &mut self.engine, &self.config)?;
+        gfx.renderer.set_live_times(true);
+        Ok(Win { window, surface, config, gfx, modes: caps.present_modes })
     }
 
     fn redraw(&mut self, el: &ActiveEventLoop) {
@@ -382,19 +414,36 @@ impl<G: Game> Runner<G> {
         self.engine.gpu_info.auto_scale = self.config.auto_scale;
         if let Some(s) = self.engine.view.render_scale {
             self.auto_scale.max = s;
-        } else if self.config.auto_scale && !self.engine.paused() {
-            let cpu = now.elapsed().as_secs_f64();
-            self.engine.view.render_scale = self.auto_scale.update(self.engine.gpu_info.render_scale, dt, cpu);
         }
+        self.engine.gpu_info.scale_limit = self.auto_scale.max;
         let Some(w) = &mut self.win else { return };
+        let gpu = w.gfx.renderer.live_pass_times(&w.gfx.device);
+        self.engine.gpu_info.gpu_ms = gpu.map(|t| t.total() as f32);
+        // the trace grows with the traced pixels, the passes after it do not
+        let gpu = gpu.map(|t| (t.trace / 1000.0, (t.particles + t.taa + t.blit) / 1000.0));
+        // by the GPU's time also behind the pause menu (the world is still drawn)
+        if self.engine.view.render_scale.is_none() && self.config.auto_scale && (gpu.is_some() || !self.engine.paused()) {
+            let cpu = now.elapsed().as_secs_f64();
+            self.engine.view.render_scale = self.auto_scale.update(self.engine.gpu_info.render_scale, dt, cpu, gpu);
+        }
         if let Some(full) = self.engine.view.fullscreen.take() {
             w.window.set_fullscreen(full.then(|| Fullscreen::Borderless(w.window.current_monitor())));
         }
         self.engine.gpu_info.fullscreen = w.window.fullscreen().is_some();
         if w.gfx.service(&mut self.engine) {
-            w.config.present_mode = if w.gfx.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+            w.config.present_mode = present_mode(w.gfx.vsync, &w.modes);
             w.surface.configure(&w.gfx.device, &w.config);
         }
+        // the frame-rate limit where the display does not hold frames back
+        let cap = match self.config.max_fps {
+            Some(f) => f,
+            None => w.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(0.0, |mhz| mhz as f32 / 1000.0),
+        };
+        self.next_frame = (unpaced(w.config.present_mode) && cap > 0.0).then(|| {
+            let period = std::time::Duration::from_secs_f64(1.0 / f64::from(cap));
+            // from the last target, so the rate holds; from now after a stall
+            self.next_frame.map_or(now, |t| t.max(now - period)) + period
+        });
         let frame = match w.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -444,6 +493,13 @@ impl<G: Game> Runner<G> {
         let mut title = self.config.title.clone();
         if self.config.show_fps {
             title += &format!(" | {:.0} FPS", self.fps.shown);
+            let scale = self.engine.gpu_info.render_scale;
+            if scale > 0.0 && scale < 0.999 {
+                title += &format!(" at {:.0}%", scale * 100.0);
+            }
+            if let Some(ms) = self.engine.gpu_info.gpu_ms {
+                title += &format!(", GPU {ms:.1} ms");
+            }
         }
         if title != self.title {
             if let Some(w) = &self.win {
@@ -562,7 +618,12 @@ impl<G: Game> ApplicationHandler for Runner<G> {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(t) = self.next_frame.filter(|t| *t > Instant::now()) {
+            el.set_control_flow(ControlFlow::WaitUntil(t));
+            return;
+        }
+        el.set_control_flow(ControlFlow::Poll);
         if let Some(w) = &self.win {
             w.window.request_redraw();
         }

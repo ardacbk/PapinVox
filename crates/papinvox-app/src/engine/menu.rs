@@ -1235,7 +1235,7 @@ mod tests {
     fn fixed_quality_exits_auto_and_fullscreen_toggles_share_pending_state() {
         let config = crate::Config::default();
         assert_eq!(config.render_scale, 1.0);
-        assert!(!config.auto_scale);
+        assert!(config.auto_scale);
         let mut e = scene();
         click(&mut e, Action::Page(Page::Settings));
         for (percent, scale, auto) in [(0, 1.0, true), (75, 0.75, false), (100, 1.0, false)] {
