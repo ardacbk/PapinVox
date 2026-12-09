@@ -17,8 +17,10 @@ importance.
 - **Per-world resolution.** The voxel size is process-wide (`set_res`). It
   should belong to the world, so that one process can hold worlds of
   different sizes and tests need no separate binaries.
-- **Unbounded worlds.** The world is a fixed box built at start-up. Streaming
-  chunks in and out around the player needs the GPU grid to page as well.
+- **Unbounded worlds for every generator.** The built-in landscape has no
+  edge: past its box the land is loaded into the simulation around the
+  player and let go again behind them. A game's own `Generator` and a world
+  built in code are still a fixed box.
 - **Entities.** Besides the player and voxel bodies there is no notion of
   game objects (NPCs, items, triggers). A small entity layer with
   deterministic update order would make game logic much easier.
@@ -49,11 +51,11 @@ importance.
 ## Tooling and platforms
 
 - **macOS and Linux runs.** CI builds and tests on Linux and builds on
-  Windows; the demo has only been played on Windows.
+  Windows and macOS; the demo has only been played on Windows.
 - **Web.** wgpu can target WebGPU; the renderer uses compute shaders only,
   so a browser build is within reach but untested.
 - **An editor.** Scenes are made in code or imported from MagicaVoxel.
 
 ## Documentation
 
-- More examples: a custom generator, a headless server.
+- More examples: a headless server (the simulation without a window, fed commands over the network).

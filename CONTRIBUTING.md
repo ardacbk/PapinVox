@@ -18,9 +18,9 @@ draws. The simulation, the generator and most tests run without a GPU.
 ```sh
 git clone https://github.com/ardacbk/PapinVox.git
 cd PapinVox
-cargo run --release -p voxel-demo                  # the demo
-cargo run --release -p voxel-app --example sandbox  # the smallest windowed game
-cargo test --release --workspace                    # all tests (GPU tests skip themselves without a GPU)
+cargo run --release -p papinvox-demo                   # the demo
+cargo run --release -p papinvox-app --example sandbox  # the smallest windowed game
+cargo test --release --workspace                       # all tests (GPU tests skip themselves without a GPU)
 ```
 
 Always build with `--release`: the debug build is far too slow to play, and
@@ -28,6 +28,33 @@ the tests are tuned for release timings.
 
 Read [ARCHITECTURE.md](docs/ARCHITECTURE.md) before a larger change. It explains
 how the crates fit together and which rules keep the simulation deterministic.
+
+
+## Project layout
+
+```
+crates/
+  papinvox-core/   the engine without a GPU: world storage and generation, the fixed-step
+                   simulation (support, rigid bodies, water), effect emitters, light sources,
+                   checkpoints, a CPU reference ray caster
+    examples/      determinism, the headless replay check
+    assets/        material_forest.vox, the forest scene (embedded at build time)
+  papinvox-render/ the wgpu renderer
+    src/           renderer.rs runs the passes of a frame; one module per part
+                   (taa, reflect, ripples, lights, bodies, palette, sky, ...)
+    src/shaders/   the WGSL: trace (the ray tracer, sky and clouds), effects and
+                   particles (GPU particles and grass), taa, ripple, bloom, blit
+    assets/        looks.txt, the appearance recipes (gradients and looks by material)
+  papinvox-app/    window, input, sound and the frame loop for games: the Game trait,
+                   Engine, built-in controls, saves, Offscreen
+    examples/      hello_valley, sandbox, headless, glow_hunt, caves
+  papinvox-demo/   the showcase, a game on papinvox-app (main.rs, play.rs), and its offline
+                   tools: screenshots (shots.rs, scene_shots.rs), benchmark (bench.rs)
+docs/              features, the demo, making a game, architecture, roadmap,
+                   the recipe language guide, screenshots
+```
+
+One cell is 2.5 cm by default. The world is 64 × 32 × 64 m at every voxel size: 20 × 10 × 20 chunks at 10 cm, 80 × 40 × 80 chunks at 2.5 cm.
 
 ## Before you open a pull request
 
@@ -38,14 +65,14 @@ cargo fmt --all -- --check
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
 cargo test --release --locked --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
-cargo run --release --locked -p voxel-core --bin headless
+cargo run --release --locked -p papinvox-core --example determinism
 ```
 
 - Keep a pull request to one topic. A refactor and a feature are two pull requests.
 - Add a test for every bug fix and every new behaviour. Tests that need a GPU
-  must skip themselves when no adapter is available (see `voxel-render/src/probe.rs`).
+  must skip themselves when no adapter is available (see `papinvox-render/src/probe.rs`).
 - A change that you can see should come with a before/after screenshot in the
-  pull request. `cargo run --release -p voxel-demo -- --shot DIR` renders the
+  pull request. `cargo run --release -p papinvox-demo -- --shot DIR` renders the
   standard set offscreen.
 - A change that can cost frame time should come with numbers from
   `--bench` or `--play`, measured against `main` on the same machine,
@@ -57,7 +84,7 @@ cargo run --release --locked -p voxel-core --bin headless
 
 **Determinism.** The simulation must give the same result on every machine
 and every run: the headless runner replays a session three times and compares
-digests bit for bit. In `voxel-core`:
+digests bit for bit. In `papinvox-core`:
 
 - never decide anything from the iteration order of a `HashMap` or `HashSet`;
   sort first, or use a `BTreeMap`;
@@ -75,9 +102,9 @@ digests bit for bit. In `voxel-core`:
 - a change to the save layout raises `FORMAT_VERSION` and, if it can, keeps
   reading the older layouts.
 
-**Resolution.** The voxel size is a process-wide setting (`voxel_core::set_res`).
+**Resolution.** The voxel size is a process-wide setting (`papinvox_core::set_res`).
 Unit tests run at 10 cm cells. A test at another size goes into its own
-integration test file (see `crates/voxel-core/tests/res4.rs`), because every
+integration test file (see `crates/papinvox-core/tests/res4.rs`), because every
 test in one binary shares the setting.
 
 **Style.** `rustfmt.toml` sets the format. Code, comments, messages and
@@ -86,7 +113,7 @@ doc comment.
 
 ## Common tasks
 
-**A new material in a game.** Call `voxel_core::material::register` before
+**A new material in a game.** Call `papinvox_core::material::register` before
 the world is built, with a key, a colour, density and friction; the id it
 returns is stable as long as the game registers the same materials in the same
 order (saves check this). Give it a look with a `look <key> { .. }` recipe in
@@ -94,7 +121,7 @@ order (saves check this). Give it a look with a `look <key> { .. }` recipe in
 
 **A new built-in material.** Add an id at the end of `material::ids`, add its entry to
 `catalog()` (density, friction, whether it is foliage), raise
-`CATALOG_VERSION`, and give it a look in `crates/voxel-render/assets/looks.txt`. If it is foliage,
+`CATALOG_VERSION`, and give it a look in `crates/papinvox-render/assets/looks.txt`. If it is foliage,
 also add it to `is_foliage`. The catalog test checks that the two agree.
 
 **A new plant or scene feature.** Plants are built in `flora.rs` from limbs,
@@ -104,7 +131,7 @@ size. Every part has to touch the rest through faces; the
 be compared with `--scene trees`, and raise `GENERATOR_VERSION`.
 
 **A new game feature.** If it is game logic, it probably belongs in your own
-crate on top of `voxel-app` rather than in the engine. If the engine is
+crate on top of `papinvox-app` rather than in the engine. If the engine is
 missing a hook you need, open an issue describing the game you are building.
 
 ## Reporting bugs

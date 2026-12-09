@@ -1,0 +1,1220 @@
+//! The renderer: owns the GPU copy of the world and runs the passes of a frame.
+
+use super::*;
+
+#[derive(Default, Clone, Debug)]
+pub struct UploadStats {
+    pub total_bytes: u64,
+    pub last_bytes: u64,
+    pub pool_reallocs: u32,
+    pub writes: u64,
+}
+
+pub struct Renderer {
+    timer: Option<GpuTimer>,
+    ui_pass: ui::UiPass,
+    trace_pipeline: ScenePipelines,
+    sky_pipeline: ScenePipelines,
+    sky_samples: wgpu::Buffer,
+    trace_bgl: wgpu::BindGroupLayout,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    params_buf: wgpu::Buffer,
+    index_buf: wgpu::Buffer,
+    /// Index buffer capacity in entries ([world | bodies]).
+    index_capacity: usize,
+    body_buf: wgpu::Buffer,
+    body_capacity: usize,
+    body_count: u32,
+    body_poses: Vec<(papinvox_core::raycast::BodySlot, (Vec3, glam::Quat))>,
+    pool_buf: wgpu::Buffer,
+    /// Pool buffer capacity in u32 words.
+    pool_capacity_words: usize,
+    palette_buf: wgpu::Buffer,
+    /// Catalog colours and material flags (rewritten when the recipes change).
+    palette: Vec<[f32; 4]>,
+    look: LookRes,
+    hdr_view: wgpu::TextureView,
+    /// Traced distances and ground sunlight per pixel, read by the effects.
+    scene_depth_view: wgpu::TextureView,
+    hdr_tex: wgpu::Texture,
+    reflect: Reflect,
+    /// Depth buffer for the effects among themselves.
+    zbuf_view: wgpu::TextureView,
+    /// Particles and grass (GPU-simulated).
+    pub effects: effects::Effects,
+    /// Effects time for [`Renderer::simulate_effects`].
+    fx_clock: f32,
+    ripples: Ripples,
+    taa: Taa,
+    bloom: bloom::Bloom,
+    trace_bg: wgpu::BindGroup,
+    blit_bg: wgpu::BindGroup,
+    pub internal_size: (u32, u32),
+    /// The window's size; TAA resolves to it when the trace runs smaller.
+    output_size: (u32, u32),
+    pub render_scale: f32,
+    grid_origin_cells: IVec3,
+    grid_dims: IVec3,
+    pub uploads: UploadStats,
+    lights: LightRes,
+    /// The highlighted object's cell mask (trace.wgsl `highlight`), its
+    /// capacity in words and the id of the mask in it.
+    highlight_buf: wgpu::Buffer,
+    highlight_cap: usize,
+    highlight_id: Option<u64>,
+    /// The coarse levels, if any (see [`Renderer::set_lod`]).
+    lod: lod::LodRes,
+    /// Levels being sent over several frames, and how far it has got.
+    lod_pending: Option<(lod::LodRes, lod::Cursor)>,
+    /// The buffer of the levels last replaced, for the next ones.
+    lod_spare: Option<wgpu::Buffer>,
+    /// The far land in fine cells around the eye, drawn as level 0; the
+    /// next one being sent (and the words sent), and the buffer last
+    /// replaced (see [`Renderer::stage_near`]).
+    near: lod::NearRes,
+    near_pending: Option<(lod::NearRes, usize)>,
+    near_spare: Option<wgpu::Buffer>,
+    /// A pixel's size in fine cells where the coarse levels take over
+    /// (1: a cell is a pixel there; less hands over nearer, faster and
+    /// blockier: 0.8 measured 2 ms quicker than 1 in the bench's view).
+    pub lod_px: f32,
+}
+
+/// Pool records at most this many words apart are uploaded in one write.
+const POOL_WRITE_GAP_WORDS: usize = 4096;
+
+// The static path needs no transformed body grids or BVH traversal. Giving
+// the compiler this information also frees registers in the terrain trace.
+struct ScenePipelines {
+    terrain: wgpu::ComputePipeline,
+    with_bodies: wgpu::ComputePipeline,
+}
+
+impl ScenePipelines {
+    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str) -> Self {
+        let compile = |bodies| {
+            let constants = std::collections::HashMap::from([("TRACE_BODIES".to_owned(), bodies)]);
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
+                cache: None,
+            })
+        };
+        Self { terrain: compile(0.0), with_bodies: compile(1.0) }
+    }
+
+    fn for_scene(&self, bodies: u32) -> &wgpu::ComputePipeline {
+        if bodies == 0 {
+            &self.terrain
+        } else {
+            &self.with_bodies
+        }
+    }
+}
+
+// Keep the angular spacing similar when the trace runs at full or reduced resolution.
+fn sky_stride(height: u32) -> u32 {
+    if height >= 720 {
+        8
+    } else {
+        4
+    }
+}
+
+fn sky_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
+    let stride = sky_stride(size.1);
+    lights::light_buffer(device, "sky visibility", size.0.div_ceil(stride) as usize * size.1.div_ceil(stride) as usize * 8)
+}
+
+impl Renderer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, grid: &GpuGrid, size: (u32, u32)) -> Self {
+        let default_looks = looks::compile(looks::DEFAULT_LOOKS, &material_keys(), papinvox_core::res()).expect("the shipped appearance recipes compile");
+        let trace_src = trace_source(&default_looks);
+        let trace_mod =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(trace_src.as_str().into()) });
+        let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
+
+        let trace_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("trace bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                storage_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+                storage_entry(7),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HDR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: SCENE_DEPTH_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 18,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 21,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                storage_entry(25),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 23,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 24,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                storage_entry(26),
+                storage_entry(27),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..storage_entry(28)
+                },
+                storage_entry(29),
+                storage_entry(30),
+            ],
+        });
+        let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("trace pl"),
+            bind_group_layouts: &[&trace_bgl],
+            push_constant_ranges: &[],
+        });
+        let trace_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main");
+        let sky_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "sample_skylight");
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let mut bloom = bloom::Bloom::new(device);
+        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit pl"),
+            bind_group_layouts: &[&blit_bgl, &bloom.out_bgl],
+            push_constant_ranges: &[],
+        });
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit"),
+            layout: Some(&blit_pl),
+            vertex: wgpu::VertexState { module: &blit_mod, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: surface_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let mut effects = effects::Effects::new(device, &trace_src, PARTICLES_WGSL, HDR_FORMAT, ZBUF_FORMAT);
+
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_capacity = grid.groups.len() + grid.body_index.len().max(4096);
+        let index_buf = index_buffer(device, index_capacity);
+        queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&grid.groups));
+        if !grid.body_index.is_empty() {
+            queue.write_buffer(&index_buf, grid.groups.len() as u64 * 4, bytemuck::cast_slice(&grid.body_index));
+        }
+        let body_capacity = 16;
+        let body_buf = body_buffer(device, body_capacity);
+        let pool_capacity_words = (grid.pool_words() * 3 / 2).max(1 << 18);
+        let pool_buf = pool_buffer(device, pool_capacity_words);
+        if !grid.pool.is_empty() {
+            queue.write_buffer(&pool_buf, 0, bytemuck::cast_slice(&grid.pool));
+        }
+        let light_res = LightRes::new(device);
+        let look = LookRes::new(device, queue, default_looks);
+        look.write_params(queue, grid.origin_brick * 8);
+        let palette = base_palette();
+        let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("palette"),
+            contents: bytemuck::cast_slice(&look.palette(&palette)),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let render_scale = 1.0;
+        let internal_size = ((size.0 as f32 * render_scale) as u32, (size.1 as f32 * render_scale) as u32);
+        let (hdr_tex, hdr_view) = make_hdr(device, internal_size.0, internal_size.1);
+        let scene_depth_view = make_scene_depth(device, internal_size);
+        let zbuf_view = make_zbuf(device, internal_size);
+        let ripples = Ripples::new(device);
+        let taa = Taa::new(device, size, &hdr_view, &scene_depth_view, &sampler, &blit_bgl);
+        bloom.bind(device, size, &hdr_view, &taa.views, &sampler);
+        let highlight_buf = lights::light_buffer(device, "highlight", 16 * 4);
+        let sky_samples = sky_buffer(device, internal_size);
+        let mut reflect = Reflect::new(device, &trace_mod);
+        let lod = lod::LodRes::empty(device);
+        let near = lod::NearRes::empty(device);
+        let (trace_bg, blit_bg) = Self::bind_groups(
+            device,
+            &trace_bgl,
+            &blit_bgl,
+            &params_buf,
+            &index_buf,
+            &pool_buf,
+            &palette_buf,
+            &body_buf,
+            &hdr_view,
+            &scene_depth_view,
+            &ripples.a_view,
+            &sampler,
+            &look,
+            &light_res,
+            &highlight_buf,
+            &sky_samples,
+            &reflect,
+            &lod.buf,
+            &near.buf,
+        );
+        effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid), (&lod.buf, &near.buf));
+        reflect.bind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &scene_depth_view, internal_size, &look);
+        let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
+        Self {
+            timer: GpuTimer::new(device, queue),
+            ui_pass: ui::UiPass::new(device, queue, surface_format),
+            trace_pipeline,
+            sky_pipeline,
+            sky_samples,
+            trace_bgl,
+            blit_pipeline,
+            blit_bgl,
+            sampler,
+            params_buf,
+            index_buf,
+            index_capacity,
+            body_buf,
+            body_capacity,
+            body_count: 0,
+            body_poses: Vec::new(),
+            pool_buf,
+            pool_capacity_words,
+            palette_buf,
+            palette,
+            look,
+            hdr_tex,
+            hdr_view,
+            reflect,
+            scene_depth_view,
+            zbuf_view,
+            effects,
+            fx_clock: 0.0,
+            ripples,
+            taa,
+            bloom,
+            trace_bg,
+            blit_bg,
+            internal_size,
+            output_size: size,
+            render_scale,
+            grid_origin_cells: grid.origin_brick * 8,
+            grid_dims: grid.dims,
+            uploads: UploadStats { total_bytes: initial, last_bytes: initial, pool_reallocs: 0, writes: 0 },
+            lights: light_res,
+            highlight_buf,
+            highlight_cap: 16,
+            highlight_id: None,
+            lod,
+            lod_px: 0.8,
+            lod_pending: None,
+            lod_spare: None,
+            near,
+            near_pending: None,
+            near_spare: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_groups(
+        device: &wgpu::Device,
+        trace_bgl: &wgpu::BindGroupLayout,
+        blit_bgl: &wgpu::BindGroupLayout,
+        params: &wgpu::Buffer,
+        index: &wgpu::Buffer,
+        pool: &wgpu::Buffer,
+        palette: &wgpu::Buffer,
+        bodies: &wgpu::Buffer,
+        hdr: &wgpu::TextureView,
+        scene_depth: &wgpu::TextureView,
+        ripples: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        look: &LookRes,
+        lights: &LightRes,
+        highlight: &wgpu::Buffer,
+        sky_samples: &wgpu::Buffer,
+        reflect: &Reflect,
+        lod: &wgpu::Buffer,
+        near: &wgpu::Buffer,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("trace bg"),
+            layout: trace_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: index.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: pool.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: palette.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
+                wgpu::BindGroupEntry { binding: 7, resource: bodies.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ripples) },
+                wgpu::BindGroupEntry { binding: 18, resource: look.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&look.noise_view) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&look.lut_view) },
+                wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::Sampler(&look.sampler) },
+                wgpu::BindGroupEntry { binding: 25, resource: lights.list.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 26, resource: lights.grid.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 27, resource: highlight.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 28, resource: sky_samples.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&reflect.map_view) },
+                wgpu::BindGroupEntry { binding: 24, resource: reflect.jobs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
+            ],
+        });
+        let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit bg"),
+            layout: blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(hdr) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        });
+        (trace, blit)
+    }
+
+    /// Compile recipe text and, if it is correct, draw with it from the next
+    /// frame. On a mistake nothing changes and the error (line:col: what) is
+    /// returned. Returns (recipes, gradients) on success.
+    pub fn set_looks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, src: &str) -> Result<(usize, usize), String> {
+        let l = looks::compile(src, &material_keys(), papinvox_core::res()).map_err(|e| e.to_string())?;
+        let src = trace_source(&l);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("trace pl"),
+            bind_group_layouts: &[&self.trace_bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline = ScenePipelines::new(device, &pl, &module, "main");
+        if let Some(e) = pollster::block_on(device.pop_error_scope()) {
+            return Err(format!("shader: {e}"));
+        }
+        self.trace_pipeline = pipeline;
+        let count = l.count;
+        self.look.current = l;
+        self.look.write_lut(queue);
+        queue.write_buffer(&self.palette_buf, 0, bytemuck::cast_slice(&self.look.palette(&self.palette)));
+        Ok(count)
+    }
+
+    /// Recipes on or off (off: the plain catalog colours).
+    pub fn set_looks_enabled(&mut self, queue: &wgpu::Queue, on: bool) {
+        self.look.enabled = on;
+        self.look.write_params(queue, self.grid_origin_cells);
+    }
+
+    pub fn looks_enabled(&self) -> bool {
+        self.look.enabled
+    }
+
+    /// Some recipe changes with time (the image moves while nothing else does).
+    pub fn looks_animated(&self) -> bool {
+        self.look.enabled && self.look.current.animated
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        let (t, b) = Self::bind_groups(
+            device,
+            &self.trace_bgl,
+            &self.blit_bgl,
+            &self.params_buf,
+            &self.index_buf,
+            &self.pool_buf,
+            &self.palette_buf,
+            &self.body_buf,
+            &self.hdr_view,
+            &self.scene_depth_view,
+            &self.ripples.a_view,
+            &self.sampler,
+            &self.look,
+            &self.lights,
+            &self.highlight_buf,
+            &self.sky_samples,
+            &self.reflect,
+            &self.lod.buf,
+            &self.near.buf,
+        );
+        self.trace_bg = t;
+        self.blit_bg = b;
+        self.effects.rebind(
+            device,
+            &self.params_buf,
+            &self.index_buf,
+            &self.pool_buf,
+            &self.palette_buf,
+            &self.scene_depth_view,
+            (&self.lights.list, &self.lights.grid),
+            (&self.lod.buf, &self.near.buf),
+        );
+        self.reflect.bind(
+            device,
+            &self.params_buf,
+            &self.index_buf,
+            &self.pool_buf,
+            &self.palette_buf,
+            &self.hdr_view,
+            &self.scene_depth_view,
+            self.internal_size,
+            &self.look,
+        );
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        let size = (size.0.max(1), size.1.max(1));
+        let internal = (((size.0 as f32) * self.render_scale).max(1.0) as u32, ((size.1 as f32) * self.render_scale).max(1.0) as u32);
+        let output_changed = size != self.output_size;
+        if !output_changed && internal == self.internal_size {
+            return;
+        }
+        self.output_size = size;
+        self.internal_size = internal;
+        (self.hdr_tex, self.hdr_view) = make_hdr(device, self.internal_size.0, self.internal_size.1);
+        self.scene_depth_view = make_scene_depth(device, self.internal_size);
+        self.sky_samples = sky_buffer(device, self.internal_size);
+        self.zbuf_view = make_zbuf(device, self.internal_size);
+        self.rebind(device);
+        if output_changed {
+            self.taa = Taa::new(device, self.output_size, &self.hdr_view, &self.scene_depth_view, &self.sampler, &self.blit_bgl);
+        } else {
+            self.taa.rebind_inputs(device, &self.hdr_view, &self.scene_depth_view, &self.sampler);
+        }
+        self.bloom.bind(device, self.output_size, &self.hdr_view, &self.taa.views, &self.sampler);
+    }
+
+    /// Upload only what changed. Grows the pool if needed.
+    pub fn apply_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload) {
+        self.apply_upload_as(device, queue, grid, up, TerrainChange::Unknown);
+    }
+
+    /// [`Self::apply_upload`] of terrain changed the way `change` says (the
+    /// grass is found again sooner after digging than after flowing water).
+    pub fn apply_upload_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload, change: TerrainChange) {
+        let mut bytes = 0u64;
+        if !up.index_entries.is_empty() || (!up.bodies_changed && !up.pool_ranges.is_empty()) {
+            self.effects.terrain_changed_as(change);
+            self.reflect.terrain_changed(up.terrain_bounds);
+        }
+        if grid.pool_words() > self.pool_capacity_words {
+            self.pool_capacity_words = grid.pool_words() * 3 / 2;
+            self.pool_buf = pool_buffer(device, self.pool_capacity_words);
+            queue.write_buffer(&self.pool_buf, 0, bytemuck::cast_slice(&grid.pool));
+            bytes += grid.pool.len() as u64 * 4;
+            self.uploads.pool_reallocs += 1;
+            self.rebind(device);
+        } else {
+            // records close together (a new body's bricks) go up in one write:
+            // the pool here is an exact copy of the GPU's, so the words
+            // between them can be written again as they are
+            let mut ranges = up.pool_ranges.clone();
+            ranges.sort_unstable();
+            let mut i = 0;
+            while i < ranges.len() {
+                let (off, mut end) = (ranges[i].0 as usize, (ranges[i].0 + ranges[i].1) as usize);
+                i += 1;
+                while i < ranges.len() && (ranges[i].0 as usize) <= end + POOL_WRITE_GAP_WORDS {
+                    end = end.max((ranges[i].0 + ranges[i].1) as usize);
+                    i += 1;
+                }
+                queue.write_buffer(&self.pool_buf, (off * 4) as u64, bytemuck::cast_slice(&grid.pool[off..end]));
+                bytes += ((end - off) * 4) as u64;
+            }
+        }
+        // Body entries follow the terrain groups in the index buffer.
+        if up.bodies_changed {
+            let need = grid.groups.len() + grid.body_index.len();
+            let grew = need > self.index_capacity;
+            if grew {
+                self.index_capacity = need * 3 / 2;
+                self.index_buf = index_buffer(device, self.index_capacity);
+                queue.write_buffer(&self.index_buf, 0, bytemuck::cast_slice(&grid.groups));
+                bytes += grid.groups.len() as u64 * 4;
+                self.rebind(device);
+            }
+            let full = 0..grid.body_index.len();
+            let range = up.body_index_range.as_ref().filter(|_| !grew).unwrap_or(&full);
+            // Several simulation ticks can precede a draw. Use the latest
+            // words and clip an earlier request if later bodies shrank.
+            if let Some(data) = grid.body_index.get(range.start..range.end.min(full.end)).filter(|s| !s.is_empty()) {
+                queue.write_buffer(&self.index_buf, (grid.groups.len() + range.start) as u64 * 4, bytemuck::cast_slice(data));
+                bytes += data.len() as u64 * 4;
+                self.uploads.writes += 1;
+            }
+        }
+        // Index entries are written after the pool data they point at, in the
+        // same queue, so the GPU never sees an entry pointing at stale content.
+        // Coalesce contiguous index entries into single writes.
+        let mut entries = up.index_entries.clone();
+        entries.sort_unstable_by_key(|e| e.0);
+        entries.dedup_by_key(|e| e.0);
+        let mut i = 0;
+        while i < entries.len() {
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].0 == entries[j - 1].0 + 1 {
+                j += 1;
+            }
+            let run: Vec<u32> = entries[i..j].iter().map(|e| e.1).collect();
+            queue.write_buffer(&self.index_buf, entries[i].0 as u64 * 4, bytemuck::cast_slice(&run));
+            bytes += run.len() as u64 * 4;
+            self.uploads.writes += 1;
+            i = j;
+        }
+        self.uploads.last_bytes = bytes;
+        self.uploads.total_bytes += bytes;
+    }
+
+    /// Draw distant pixels from the coarse levels `lod` (None: none). Call
+    /// again when the levels were built anew.
+    pub fn set_lod(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: Option<&papinvox_core::lod::Lod>) {
+        self.lod_pending = None;
+        self.lod = match lod {
+            Some(l) => lod::LodRes::build(device, queue, l),
+            None => lod::LodRes::empty(device),
+        };
+        self.rebind(device);
+        self.reset_history();
+    }
+
+    /// Replace the coarse levels with `lod` over the next frames: the ones
+    /// on screen stay until [`Self::upload_lod`] has sent all of it. (Sending
+    /// 200 MB at once held a frame up 87-148 ms.)
+    pub fn stage_lod(&mut self, device: &wgpu::Device, lod: &papinvox_core::lod::Lod) {
+        let spare = self.lod_pending.take().map(|(r, _)| r.buf).or_else(|| self.lod_spare.take());
+        self.lod_pending = Some((lod::LodRes::layout(device, lod, spare), lod::Cursor::default()));
+    }
+
+    /// Send up to `budget` bytes of the staged levels (see
+    /// [`Self::stage_lod`]); once all is sent they are drawn. True while
+    /// some is left.
+    pub fn upload_lod(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: &papinvox_core::lod::Lod, budget: usize) -> bool {
+        let Some((res, cursor)) = &mut self.lod_pending else { return false };
+        if !res.upload(queue, lod, cursor, budget) {
+            return true;
+        }
+        let old = std::mem::replace(&mut self.lod, self.lod_pending.take().unwrap().0);
+        self.lod_spare = Some(old.buf);
+        self.rebind(device);
+        false
+    }
+
+    /// Replace the far land in fine cells around the eye with `near` (from
+    /// `papinvox_core::lod::near_level`) over the next frames, the one on
+    /// screen staying until [`Self::upload_near`] has sent all of it.
+    /// None: draw none from the next frame.
+    pub fn stage_near(&mut self, device: &wgpu::Device, near: Option<&papinvox_core::lod::Level>) {
+        let spare = self.near_pending.take().map(|(r, _)| r.buf).or_else(|| self.near_spare.take());
+        match near {
+            Some(level) => self.near_pending = Some((lod::NearRes::layout(device, level, spare), 0)),
+            None => {
+                let old = std::mem::replace(&mut self.near, lod::NearRes::empty(device));
+                self.near_spare = Some(old.buf);
+                self.rebind(device);
+            }
+        }
+    }
+
+    /// Draw `near` (see [`Self::stage_near`]) from the next frame on,
+    /// sent all at once.
+    pub fn set_near(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: Option<&papinvox_core::lod::Level>) {
+        self.stage_near(device, near);
+        if let Some(level) = near {
+            self.upload_near(device, queue, level, usize::MAX);
+        }
+    }
+
+    /// Send up to `budget` bytes of the staged near land (see
+    /// [`Self::stage_near`]); once all is sent it is drawn. True while some
+    /// is left.
+    pub fn upload_near(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &papinvox_core::lod::Level, budget: usize) -> bool {
+        let Some((res, at)) = &mut self.near_pending else { return false };
+        if !res.upload(queue, near, at, budget) {
+            return true;
+        }
+        let old = std::mem::replace(&mut self.near, self.near_pending.take().unwrap().0);
+        self.near_spare = Some(old.buf);
+        self.rebind(device);
+        self.effects.terrain_changed(); // its grass
+        false
+    }
+
+    /// Send the changes `up` of the near land (from editing it), to the
+    /// staged one while there is one.
+    pub fn apply_near_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &papinvox_core::lod::Level, up: &Upload) {
+        self.apply_near_upload_as(device, queue, near, up, TerrainChange::Unknown);
+    }
+
+    /// [`Self::apply_near_upload`] of terrain changed the way `change` says:
+    /// the grass growing on the near land follows it.
+    pub fn apply_near_upload_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &papinvox_core::lod::Level, up: &Upload, change: TerrainChange) {
+        if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
+            self.effects.terrain_changed_as(change);
+        }
+        let fits = match &self.near_pending {
+            Some((res, _)) => res.apply(queue, near, up),
+            None => self.near.rows.is_none() || self.near.apply(queue, near, up),
+        };
+        if !fits {
+            self.set_near(device, queue, Some(near));
+        }
+    }
+
+    /// Send the changes of coarse level `k` (from `Lod::update`), to the
+    /// staged levels while there are some.
+    pub fn apply_lod_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: &papinvox_core::lod::Lod, k: usize, up: &Upload) {
+        let fits = match &mut self.lod_pending {
+            Some((res, _)) => res.apply(queue, lod, k, up),
+            None => self.lod.apply(queue, lod, k, up),
+        };
+        if !fits {
+            self.set_lod(device, queue, Some(lod));
+        }
+    }
+
+    /// Coarse levels drawn.
+    pub fn lod_levels(&self) -> usize {
+        self.lod.levels()
+    }
+
+    /// Upload this frame's body poses (same order as `grid.body_slots`).
+    /// `poses` are (origin, rotation) in global cell units.
+    pub fn set_body_poses(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) {
+        let n = grid.body_slots.len().min(poses.len());
+        let scene = grid.body_slots.iter().copied().zip(poses.iter().copied());
+        let changed = self.body_poses.iter().copied().ne(scene.clone());
+        if changed {
+            let data = with_bvh(&gpu_bodies(grid, &poses[..n]));
+            if data.len() > self.body_capacity {
+                self.body_capacity = data.len().next_power_of_two();
+                self.body_buf = body_buffer(device, self.body_capacity);
+                self.rebind(device);
+            }
+            if !data.is_empty() {
+                queue.write_buffer(&self.body_buf, 0, bytemuck::cast_slice(&data));
+            }
+            self.body_poses.clear();
+            self.body_poses.extend(scene);
+            self.body_count = n as u32;
+        }
+        if changed || self.lights.built.is_none_or(|(revision, _)| revision != grid.lights_revision) {
+            self.update_lights(device, queue, grid, &poses[..n]);
+        }
+    }
+
+    /// Light from the glowing cells of the near land past the box too (call
+    /// each frame with the engine's near window; laid out again only when
+    /// it moved or its lights changed).
+    pub fn set_near_lights(&mut self, near: Option<&papinvox_core::lod::Level>) {
+        let key = near.map(|l| (l.grid.origin_brick, l.grid.lights_revision));
+        if key == self.lights.near_key {
+            return;
+        }
+        let lr = &mut self.lights;
+        lr.near_key = key;
+        lr.near.clear();
+        lr.near_box = None;
+        if let Some(l) = near {
+            let shift = l.grid.origin_brick * papinvox_core::world::BRICK - self.grid_origin_cells;
+            let size = self.grid_dims * papinvox_core::world::BRICK;
+            for (b, light) in &l.grid.lights {
+                // the box's own lights come from its grid
+                let at = *b * papinvox_core::world::BRICK + shift;
+                if at.cmpge(IVec3::ZERO).all() && at.cmplt(size).all() {
+                    continue;
+                }
+                lr.near.push(lights::Source { centre: light.centre + shift.as_vec3(), radius: light.half.max_element(), intensity: light.intensity() });
+            }
+            lr.near_box = Some((shift, shift + l.grid.dims * papinvox_core::world::BRICK));
+        }
+        lr.built = None;
+    }
+
+    /// Lay out lights when terrain light sources or luminous bodies change.
+    fn update_lights(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) {
+        let bodies_glow = (0..poses.len()).any(|i| !grid.body_lights(i).is_empty());
+        let key = (grid.lights_revision, bodies_glow);
+        if self.lights.built == Some(key) && !bodies_glow {
+            return;
+        }
+        let o = self.grid_origin_cells.as_vec3();
+        let mut sources: Vec<lights::Source> =
+            grid.lights.values().map(|l| lights::Source { centre: l.centre, radius: l.half.max_element(), intensity: l.intensity() }).collect();
+        for (i, (pos, rot)) in poses.iter().enumerate() {
+            for l in grid.body_lights(i) {
+                sources.push(lights::Source { centre: *pos + *rot * l.centre - o, radius: l.half.max_element(), intensity: l.intensity() });
+            }
+        }
+        sources.extend_from_slice(&self.lights.near);
+        // the same order every time, whatever the map's order
+        sources.sort_by(|a, b| a.centre.x.total_cmp(&b.centre.x).then(a.centre.y.total_cmp(&b.centre.y)).then(a.centre.z.total_cmp(&b.centre.z)));
+        let cpm = 10.0 * papinvox_core::res() as f32;
+        // over the box and the near land round the eye, the two together
+        // unless they are far apart (then the land round the eye alone: the
+        // box is then too far for its lights to be seen at work)
+        let (mut lo, mut hi) = (IVec3::ZERO, grid.size_cells());
+        if let Some((a, b)) = self.lights.near_box {
+            let (ua, ub) = (lo.min(a), hi.max(b));
+            let cells = ((ub - ua).as_vec3() / (lights::LIGHT_CELL_M * cpm)).ceil();
+            (lo, hi) = if cells.x * cells.y * cells.z <= (1 << 20) as f32 { (ua, ub) } else { (a, b) };
+        }
+        let lay = lights::layout(&sources, lo, hi - lo, cpm);
+        let lr = &mut self.lights;
+        let mut grown = false;
+        if lay.lights.len() > lr.list_cap {
+            lr.list_cap = lay.lights.len().next_power_of_two();
+            lr.list = light_buffer(device, "lights", lr.list_cap * std::mem::size_of::<lights::GpuLight>());
+            grown = true;
+        }
+        if lay.grid.len() > lr.grid_cap {
+            lr.grid_cap = lay.grid.len().next_power_of_two();
+            lr.grid = light_buffer(device, "light grid", lr.grid_cap * 4);
+            grown = true;
+        }
+        if !lay.lights.is_empty() {
+            queue.write_buffer(&lr.list, 0, bytemuck::cast_slice(&lay.lights));
+            queue.write_buffer(&lr.grid, 0, bytemuck::cast_slice(&lay.grid));
+        }
+        lr.count = lay.lights.len() as u32;
+        lr.dims = lay.dims;
+        lr.cell = lay.cell;
+        lr.origin = lay.origin;
+        lr.built = Some(key);
+        if grown {
+            self.rebind(device);
+        }
+    }
+
+    /// Number of lights from glowing cells in the last layout.
+    pub fn light_count(&self) -> u32 {
+        self.lights.count
+    }
+
+    /// New particles for the next frame (global cell units, see
+    /// `papinvox_core::effects`).
+    pub fn emit(&mut self, emitters: &[papinvox_core::effects::Emitter]) {
+        self.effects.emit(emitters, self.grid_origin_cells.as_vec3());
+    }
+
+    /// What bends the grass aside: centres in global cells and radii (cells).
+    pub fn set_grass_pushers(&mut self, pushers: &[glam::Vec4]) {
+        let o = self.grid_origin_cells.as_vec3();
+        let local: Vec<[f32; 4]> = pushers.iter().map(|p| [p.x - o.x, p.y - o.y, p.z - o.z, p.w]).collect();
+        self.effects.set_pushers(&local);
+    }
+
+    /// Advance the effects by `dt` seconds without drawing a frame (offline
+    /// tools stepping the simulation between stills). Grass is left alone.
+    pub fn simulate_effects(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32) {
+        self.fx_clock += dt;
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effects only") });
+        self.effects.simulate(queue, &mut enc, Vec3::ZERO, dt, self.fx_clock, 0, false, None);
+        queue.submit(Some(enc.finish()));
+    }
+
+    /// Forget the temporal history (camera cut, new still).
+    pub fn reset_history(&mut self) {
+        self.taa.prev = None;
+        self.reflect.map_last = None;
+    }
+
+    /// Advance the surface ripples by `dt` seconds around `center` (global
+    /// cells, usually the camera) and add `impacts` (global cells: x, z,
+    /// radius, strength; a positive strength pushes the surface down).
+    pub fn update_ripples(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, center: Vec3, dt: f32, impacts: &[[f32; 4]]) {
+        let rp = &mut self.ripples;
+        rp.acc = (rp.acc + dt * RIPPLE_HZ).min(3.0);
+        let steps = rp.acc.floor() as u32;
+        if steps == 0 {
+            return;
+        }
+        rp.acc -= steps as f32;
+        // The zero-initialized field stays flat until its first impact.
+        rp.active |= !impacts.is_empty();
+        if !rp.active {
+            return;
+        }
+        let texel = ripple_texel();
+        let o = self.grid_origin_cells.as_vec3();
+        let c = (center - o) / texel;
+        let origin = [c.x.floor() as i32 - RIPPLE_N / 2, c.z.floor() as i32 - RIPPLE_N / 2];
+        let imp: Vec<[f32; 4]> =
+            impacts.iter().take(MAX_IMPACTS).map(|i| [(i[0] - o.x) / texel, (i[1] - o.z) / texel, (i[2] / texel).max(1.0), -i[3]]).collect();
+        if !imp.is_empty() {
+            queue.write_buffer(&rp.impacts, 0, bytemuck::cast_slice(&imp));
+        }
+        for k in 0..steps {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripples") });
+            let p = RippleParams { origin, prev_origin: rp.origin, count: if k == 0 { imp.len() as u32 } else { 0 }, c2: 0.2, damp: 0.993, n: RIPPLE_N };
+            queue.write_buffer(&rp.params, 0, bytemuck::bytes_of(&p));
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ripple step"), timestamp_writes: None });
+                cp.set_pipeline(&rp.pipeline);
+                cp.set_bind_group(0, &rp.bg, &[]);
+                cp.dispatch_workgroups((RIPPLE_N as u32).div_ceil(8), (RIPPLE_N as u32).div_ceil(8), 1);
+            }
+            enc.copy_texture_to_texture(rp.b.as_image_copy(), rp.a.as_image_copy(), ripple_extent());
+            queue.submit(Some(enc.finish()));
+            rp.origin = origin;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
+        let (f, r, u) = cam.basis();
+        let o = cam.pos - self.grid_origin_cells.as_vec3();
+        let taa_on = s.taa && s.debug_mode == 0;
+        // upscaling needs more sample positions per traced pixel
+        let cycle = if self.internal_size == self.output_size { 8 } else { 16 };
+        let (jx, jy) = if taa_on { taa_jitter(frame, cycle) } else { (0.0, 0.0) };
+        let rows: CamRows = [[o.x, o.y, o.z, (cam.fov_y * 0.5).tan()], [f.x, f.y, f.z, aspect], [r.x, r.y, r.z, 0.0], [u.x, u.y, u.z, 0.0]];
+        let (sel, sel_n) = match s.selected {
+            Some((c, n)) => {
+                let l = c - self.grid_origin_cells;
+                ([l.x, l.y, l.z, if s.cube_brush { 2 } else { 1 }], [n.x, n.y, n.z, s.brush_radius])
+            }
+            None => ([0; 4], [0, 0, 0, s.brush_radius]),
+        };
+        let (key_dir, key_col, night) = key_light(s.sun_dir);
+        let rain = s.rain.clamp(0.0, 1.0);
+        // rain comes with an overcast sky
+        let key_col = key_col * (1.0 - 0.75 * rain);
+        let cover = s.clouds.clamp(0.0, 1.0).max(rain * 0.9);
+        let sun = s.sun_dir.normalize_or(Vec3::Y);
+        let drift = s.wind * s.time;
+        // the highlighted object: its mask uploaded when it changes
+        let (object, object_size) = match &s.highlight {
+            Some(Highlight::Cells { min, dims, bits, id }) => {
+                if self.highlight_id != Some(*id) {
+                    if bits.len() > self.highlight_cap {
+                        self.highlight_cap = bits.len().next_power_of_two();
+                        self.highlight_buf = lights::light_buffer(device, "highlight", self.highlight_cap * 4);
+                        self.rebind(device);
+                    }
+                    queue.write_buffer(&self.highlight_buf, 0, bytemuck::cast_slice(bits));
+                    self.highlight_id = Some(*id);
+                }
+                let l = *min - self.grid_origin_cells;
+                ([l.x, l.y, l.z, 1], [dims.x, dims.y, dims.z, 0])
+            }
+            Some(Highlight::Body(i)) => ([*i as i32, 0, 0, 2], [0; 4]),
+            None => ([0; 4], [0; 4]),
+        };
+        let wind_dir = s.wind.normalize_or(glam::Vec2::new(0.87, 0.49));
+        let lr = &self.lights;
+        let mut p = Params {
+            key_light: [key_col.x, key_col.y, key_col.z, night],
+            sky: [sun.x, sun.y, sun.z, cover],
+            lights: [lr.dims.x, lr.dims.y, lr.dims.z, if s.glow_lights { lr.count as i32 } else { 0 }],
+            lights_f: [lr.cell, drift.x, drift.y, rain],
+            sway: [0.5 * s.sway.clamp(0.0, 1.0) * (1.0 + 0.5 * rain), s.sway.clamp(0.0, 1.0), wind_dir.x, wind_dir.y],
+            object,
+            object_size,
+            cam_pos: [o.x, o.y, o.z, (cam.fov_y * 0.5).tan()],
+            cam_fwd: [f.x, f.y, f.z, aspect],
+            cam_right: [r.x, r.y, r.z, sky_stride(self.internal_size.1) as f32],
+            cam_up: [u.x, u.y, u.z, 0.0],
+            sun_dir: [key_dir.x, key_dir.y, key_dir.z, s.time],
+            grid_dims: [self.grid_dims.x, self.grid_dims.y, self.grid_dims.z, s.max_steps],
+            misc: [s.debug_mode, s.shadows as i32, s.ao as i32, self.body_count as i32],
+            selected: sel,
+            sel_normal: sel_n,
+            resolution: [self.internal_size.0, self.internal_size.1, if taa_on { frame } else { 0 }, papinvox_core::res() as u32],
+            ripple: [self.ripples.origin[0] as f32, self.ripples.origin[1] as f32, if self.ripples.active { ripple_texel() } else { 0.0 }, RIPPLE_N as f32],
+            jitter: [jx, jy, s.far_filter as i32 as f32, s.shafts as i32 as f32],
+            hotbar: match &s.hotbar {
+                Some((ids, sel)) => {
+                    let mut h = [0u32; 4];
+                    for (i, &id) in ids.iter().take(12).enumerate() {
+                        h[i / 4] |= (id as u32 & 0xFF) << ((i % 4) * 8);
+                    }
+                    // slot count in bits 8..15 of w, selected slot in bits 0..7
+                    h[3] = (*sel as u32 & 0xFF) | ((ids.len().min(12) as u32) << 8);
+                    h
+                }
+                None => [0, 0, 0, 0xFF],
+            },
+            lod_head: match (s.lod, self.near.rows) {
+                (false, _) => [0; 4],
+                (true, None) => [self.lod.levels() as i32, 0, 0, 0],
+                (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, 0, 0],
+            },
+            lights_o: [lr.origin.x as f32, lr.origin.y as f32, lr.origin.z as f32, 0.0],
+            lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, 0.0, 0.0],
+            lod: {
+                // the near land first, as level 0, then the coarse levels
+                let mut rows = [[0; 4]; 3 * (papinvox_core::lod::MAX_LEVELS + 1)];
+                let near = self.near.rows.as_ref().map_or(&[][..], |r| &r[..]);
+                rows[..near.len()].copy_from_slice(near);
+                rows[near.len()..near.len() + self.lod.rows.len()].copy_from_slice(&self.lod.rows);
+                rows
+            },
+        };
+        if !s.crosshair {
+            p.hotbar[3] |= 1 << 31;
+        }
+        queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&p));
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let fx_on = s.debug_mode == 0;
+        let start = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+            query_set: &t.set,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: None,
+        });
+        let map_ran = self.reflect.update_map(&mut enc, queue, (fx_on && (s.shadows || s.shafts)).then_some((key_dir, o, s.max_steps)), start);
+        {
+            // timed with the water reflections that follow it (in the shaded view)
+            let ts = self.timer.as_ref().filter(|_| !map_ran).map(|t| wgpu::ComputePassTimestampWrites {
+                query_set: &t.set,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: if fx_on { None } else { Some(1) },
+            });
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: ts });
+            cp.set_bind_group(0, &self.trace_bg, &[]);
+            if s.shadows && fx_on {
+                cp.set_pipeline(self.sky_pipeline.for_scene(self.body_count));
+                let tile = 8 * sky_stride(self.internal_size.1);
+                cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
+            }
+            cp.set_pipeline(self.trace_pipeline.for_scene(self.body_count));
+            cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
+        }
+        if fx_on {
+            let ts = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                query_set: &t.set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(1),
+            });
+            self.reflect.run(&mut enc, &self.hdr_tex, ts);
+        }
+        if fx_on {
+            // the effects pass is timed from the start of their simulation to the end of their drawing
+            let ts = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                query_set: &t.set,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: None,
+            });
+            self.fx_clock = s.time;
+            self.effects.set_grass_sun(key_dir);
+            self.effects.simulate(queue, &mut enc, o, s.dt, s.time, frame, s.grass, ts);
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("particles"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.hdr_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.zbuf_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(3),
+                }),
+                occlusion_query_set: None,
+            });
+            self.effects.draw(&mut rp, s.grass);
+        }
+        if taa_on {
+            self.taa.dst = 1 - self.taa.dst;
+            let valid = self.taa.prev.is_some();
+            let tp = TaaParams { cur: rows, prev: self.taa.prev.unwrap_or(rows), jitter: [jx, jy, TAA_BLEND, if valid { 1.0 } else { 0.0 }] };
+            queue.write_buffer(&self.taa.params, 0, bytemuck::bytes_of(&tp));
+            {
+                let mut cp =
+                    enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("taa"), timestamp_writes: self.timer.as_ref().map(|t| t.compute(2)) });
+                cp.set_pipeline(&self.taa.pipeline);
+                cp.set_bind_group(0, &self.taa.bg[self.taa.dst], &[]);
+                cp.dispatch_workgroups(self.taa.extent.width.div_ceil(8), self.taa.extent.height.div_ceil(8), 1);
+            }
+            self.taa.prev = Some(rows);
+        } else {
+            self.taa.prev = None;
+        }
+        let bloom_on = s.bloom && s.debug_mode == 0;
+        // Leave headroom for sunlit leaves and snow before the display
+        // curve compresses them. Moonlight and debug colours retain their
+        // reference exposure.
+        let exposure = if s.debug_mode == 0 { 1.0 / (1.0 + 0.85 * sun.y.max(0.0)) } else { 1.0 };
+        self.bloom.set_composite(queue, if bloom_on { bloom::BLOOM_STRENGTH } else { 0.0 }, exposure);
+        if bloom_on {
+            // timed together with the blit (it opens that slot)
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bloom"),
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: Some(6),
+                    end_of_pass_write_index: None,
+                }),
+            });
+            self.bloom.run(&mut cp, taa_on.then_some(self.taa.dst));
+        }
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: if bloom_on { None } else { Some(6) },
+                    end_of_pass_write_index: Some(7),
+                }),
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.blit_pipeline);
+            rp.set_bind_group(0, if taa_on { &self.taa.blit_bg[self.taa.dst] } else { &self.blit_bg }, &[]);
+            rp.set_bind_group(1, self.bloom.out_bg.as_ref(), &[]);
+            rp.draw(0..3, 0..1);
+        }
+        let particles_ran = fx_on;
+        if let Some(t) = &self.timer {
+            // every query must be written before it is resolved (Vulkan waits
+            // for it otherwise): empty passes stand in for the skipped ones
+            for (pass, ran) in [(1, particles_ran), (2, taa_on)] {
+                if !ran {
+                    enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("timer filler"), timestamp_writes: Some(t.compute(pass)) });
+                }
+            }
+        }
+        if let Some(t) = &mut self.timer {
+            t.ran = [true, particles_ran, taa_on, true];
+            enc.resolve_query_set(&t.set, 0..(TIMER_PASSES * 2) as u32, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, (TIMER_PASSES * 16) as u64);
+        }
+        queue.submit(Some(enc.finish()));
+    }
+
+    /// Draw on-screen text and panels over the frame just rendered into
+    /// `target` (call after [`Renderer::render`]).
+    pub fn draw_ui(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, ui: &ui::Ui) {
+        self.ui_pass.draw(device, queue, target, self.output_size, ui);
+    }
+
+    /// GPU time per pass of the last rendered frame. Blocks until the GPU has
+    /// finished it (meant for benchmarks); None without timestamp support.
+    pub fn pass_times(&self, device: &wgpu::Device) -> Option<PassTimes> {
+        let t = self.timer.as_ref()?;
+        let slice = t.read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        t.read.unmap();
+        let ms = |i: usize| if t.ran[i] { ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f64 * t.period_ns as f64 / 1e6 } else { 0.0 };
+        Some(PassTimes { trace: ms(0), particles: ms(1), taa: ms(2), blit: ms(3) })
+    }
+}

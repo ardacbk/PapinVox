@@ -1,6 +1,6 @@
 # Appearance recipes
 
-A material's id says what it *is*: its density, whether it blocks light, whether grass grows through it. How it *looks* is a separate **recipe**, written in a small language and compiled into the ray-tracing shader. The recipes the engine ships with are in [`looks.txt`](../crates/voxel-render/assets/looks.txt). A game adds its own in `Config::extra_looks`, and the demo reads another file with `--looks my_looks.txt`.
+A material's id says what it *is*: its density, whether it blocks light, whether grass grows through it. How it *looks* is a separate **recipe**, written in a small language and compiled into the ray-tracing shader. The recipes the engine ships with are in [`looks.txt`](../crates/papinvox-render/assets/looks.txt). A game adds its own in `Config::extra_looks`, and the demo reads another file with `--looks my_looks.txt`.
 
 A recipe runs once at the centre of every visible cell. A cell therefore always has a single colour, but the patterns (noise, stripes, checkers) run on across cells, bricks and chunks as if the world were one block of material. Materials without a recipe keep the colour from the material catalog.
 
@@ -114,7 +114,7 @@ Gradients are the easiest way to get natural colour: feed noise into one, `gradi
 
 ### Copper with a patina
 
-From [`sandbox.rs`](../crates/voxel-app/examples/sandbox.rs), for a material the game registered as `copper`:
+From [`sandbox.rs`](../crates/papinvox-app/examples/sandbox.rs), for a material the game registered as `copper`:
 
 ```text
 gradient patina_g = 0 #8a4f2a, 0.55 #b8743e, 0.8 #5f9a7c, 1 #7fc0a0

@@ -1,0 +1,113 @@
+# The demo
+
+The demo is a generated valley to walk, dig, build and cut trees in, written as a game on `papinvox-app`.
+
+## Requirements
+
+- Rust 1.92. `rust-toolchain.toml` pins this version, and rustup installs it on the first build.
+- A GPU that supports Vulkan, DirectX 12 or Metal.
+- On Linux, the ALSA and udev headers for sound and gamepads (`libasound2-dev libudev-dev` on Debian and Ubuntu, `alsa-lib-devel systemd-devel` on Fedora). Without them, build `papinvox-app` with `--no-default-features` (no sound, no gamepads).
+
+## Running it
+
+```sh
+cargo run --release -p papinvox-demo
+```
+
+Choose **Resume** to play. While playing, the bar at the bottom shows the materials (1–9) and the equipped tool, the top left where you are and which way you face, and the top right the keys. Press **Esc** to pause and open the world menu. **Inventory** (also **Tab**) shows each material by name and block icon and lets you change brush shape and diameter. **Tools** equips fire, the water jet and editing tools. **Settings** controls the display, weather, audio and movement.
+
+The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. The default at every voxel size is fixed native resolution. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| Esc | Open the world menu, or resume play. Every key below can be changed on the menu's Controls page (Bindings); they are the defaults. |
+| Tab | Open the material inventory. Click a named block to equip it. |
+| ` (left of 1) | Next tool: brush, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials) |
+| Tools → Fire / Water jet | Click to ignite or hold to spray in the direction of aim |
+| Tools → Box select | Left and right click mark opposite corners. Use Copy box, then Stamp to place the copy. |
+| Settings → Display | Toggle fullscreen or choose a fixed trace size or Auto |
+| WASD | Walk (hold Shift to run) |
+| Space | Jump (swim up in deep water) |
+| C / Ctrl | Crouch |
+| E | Pick up the loose piece under the crosshair, or lift a whole object out of the world (a flower, a mushroom, a stump, a bush) / drop it (while held: left click throws, wheel moves it nearer / further) |
+| Q | Break the whole object under the crosshair (a flower, a log, a bush) and nothing around it |
+| F | Free camera (WASD, Space / C up / down) or back on foot |
+| Left / right mouse | Dig / place against a face (hold to repeat). With water selected, right click sprays a jet from the player. |
+| Middle mouse | Blast at the crosshair (1 m) |
+| Ctrl + left / right mouse | Mark the two corners of a box to copy |
+| Ctrl+C / Ctrl+V | Copy the box / paste it on the surface under the crosshair (Ctrl+R turns it, Ctrl+M mirrors it) |
+| 0 or Ctrl+F | Set fire to what is under the crosshair |
+| 1–9, mouse wheel | Material: stone, dirt, grass, sand, planks, log, brick, glowstone, water |
+| `[` `]` | Brush radius (0 = single cell) |
+| B | Switch between cube (default in the demo) and sphere brushes |
+| Ctrl+Z | Undo the last edit |
+| K | Support check on placement (blocks placed in mid-air fall) |
+| T / Y | Time of day: half an hour back / on |
+| U | Let the day run (ten minutes a day) / stop the clock |
+| I | Clouds: none, few, many, overcast |
+| X | Rain: none, drizzle, rain, downpour |
+| Z | Light from glowing blocks on / off |
+| F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo); F1 also shows or hides the key list at the top right |
+| M | Appearance recipes on / off (catalog colours) |
+| G / O / H / L / J / N / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / light shafts / bloom / fixed render scale (1, 0.75, 0.5) / vsync |
+| F5 / F9 | Quick save / load (`saves/quick.vxs`); named saves and autosaves are on the menu's Saves page |
+| F10 | Show frame times, output and trace sizes, position, upload bytes and body counts |
+| F11 | Toggle borderless fullscreen on the current monitor |
+| Gamepad | Sticks walk and look, RT / LT dig and build, A jump, B crouch, Y fly, X pick up, D-pad left break whole, bumpers material, Start pause |
+| P | Print counters to the console |
+
+## Importing a Blender object
+
+Open a saved Blender scene as editable voxels, or select one mesh by name.
+
+```sh
+cargo run --release -p papinvox-demo -- --import "bench.blend"
+cargo run --release -p papinvox-demo -- --import "bench.blend" --object "Seat"
+cargo run --release -p papinvox-demo -- --import "bench.obj" --at 30 14 32
+```
+
+The native-file importer runs Blender in the background, applies mesh
+modifiers and world transforms, and converts scene units to metres. Set the
+`BLENDER` environment variable to the executable if it is installed outside
+the standard location and unavailable on PATH. A triangulated, Y-up OBJ in
+metres can also be opened directly with `--import "bench.obj"`. Keep its
+MTL file alongside it.
+
+`--at X Y Z` places the model's minimum corner at those world coordinates
+in metres in the playable valley. Without it the demo frames the model on
+a small inspection floor.
+
+Name Blender materials after catalog keys such as `planks`, `stone`,
+`leaves` or `glow` to preserve their behaviour. Other diffuse colours map
+to the nearest ordinary solid material. The importer reads static geometry
+and material colours. Enclosed meshes get solid interiors, and the scene
+opens in free camera with the usual editing controls. F5 and F9 use
+`saves/import.vxs` for the imported scene. Add
+`--shot output/bench` to render a preview, or `--res 2` for 5 cm cells.
+Games can load the same geometry with `papinvox_core::mesh::import_obj`.
+
+## Tools and benchmarks
+
+```sh
+cargo run --release -p papinvox-demo -- --bench                       # fixed camera path at 1920×1080, frame-time stats and CSV
+cargo run --release -p papinvox-demo -- --play                        # scripted play session through the real frame loop: walk from a meadow
+                                                                      # into the woods, turn, dig, cut a tree, walk away and back; frame times,
+                                                                      # GPU passes, slowest tick and input-to-screen latency per phase
+                                                                      # (--record DIR also writes every third frame; VOX_SHAFTS=0 / VOX_BLOOM=0 run it without light shafts / bloom)
+                                                                      # (VOX_BENCH_ROWS="near water,full" runs only matching rows)
+cargo run --release -p papinvox-demo -- --shot shots                  # render the screenshot set offscreen
+                                                                      # (VOX_SHOTS=flora renders only the overview and the plant close-ups)
+cargo run --release -p papinvox-demo -- --scene forest                # the forest scene (--shot DIR --scene forest: its stills and timings)
+cargo run --release -p papinvox-demo -- --shot shots --scene shafts   # the woods against a low and a high sun, light shafts on and off, with timings
+cargo run --release -p papinvox-demo -- --shot shots --scene look     # the same views of woods and meadow for comparing light and colour, with timings
+cargo run --release -p papinvox-demo -- --shot shots --scene trees    # a row of tree specimens, with and without leaves (--scene trees: walk among them)
+cargo run --release -p papinvox-demo -- --shot shots --scene terrain  # four seeds from above and from the bridge, without and with plants
+cargo run --release -p papinvox-demo -- --looks my_looks.txt          # use another recipe file (default crates/papinvox-render/assets/looks.txt), reloaded on save
+cargo run --release -p papinvox-core --example determinism            # GPU-free simulation, three runs, digests compared
+cargo run --release -p papinvox-core --example determinism -- --scenario river     # water load scenario
+cargo run --release -p papinvox-core --example determinism -- --checkpoint-at 300  # save mid-run, load, compare with the uninterrupted run
+cargo run --release -p papinvox-demo -- --scene acceptance            # small test scene: a dam opens, a walkway's post is cut, the plank drifts (--free: no script)
+cargo test --release --workspace                                      # GPU tests are skipped when no adapter is available
+```

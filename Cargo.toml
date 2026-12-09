@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/voxel-core", "crates/voxel-render", "crates/voxel-app", "crates/voxel-demo"]
+members = ["crates/papinvox-core", "crates/papinvox-render", "crates/papinvox-app", "crates/papinvox-demo"]
 
 [workspace.package]
 edition = "2021"

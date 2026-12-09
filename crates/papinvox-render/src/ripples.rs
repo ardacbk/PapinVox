@@ -1,0 +1,137 @@
+//! Water ripples: a height field around the camera, stepped on the GPU at a
+//! fixed rate, with impacts from splashes and rain.
+
+use super::*;
+
+pub(crate) const RIPPLE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+/// Ripple window, texels across (5 cm each: 25.6 m).
+pub const RIPPLE_N: i32 = 512;
+/// Most ripple impacts applied per step.
+pub const MAX_IMPACTS: usize = 64;
+/// Ripple steps per second.
+pub(crate) const RIPPLE_HZ: f32 = 60.0;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Default)]
+pub(crate) struct RippleParams {
+    pub(crate) origin: [i32; 2],
+    pub(crate) prev_origin: [i32; 2],
+    pub(crate) count: u32,
+    pub(crate) c2: f32,
+    pub(crate) damp: f32,
+    pub(crate) n: i32,
+}
+
+/// Visual surface ripples: a wave-equation height field in a window that
+/// follows the camera (see ripple.wgsl).
+pub(crate) struct Ripples {
+    pub(crate) pipeline: wgpu::ComputePipeline,
+    pub(crate) bg: wgpu::BindGroup,
+    pub(crate) params: wgpu::Buffer,
+    pub(crate) impacts: wgpu::Buffer,
+    pub(crate) a: wgpu::Texture,
+    pub(crate) b: wgpu::Texture,
+    pub(crate) a_view: wgpu::TextureView,
+    pub(crate) origin: [i32; 2],
+    pub(crate) acc: f32,
+    pub(crate) active: bool,
+}
+
+/// Ripple texel edge in cells (5 cm).
+pub(crate) fn ripple_texel() -> f32 {
+    papinvox_core::res() as f32 * 0.5
+}
+
+pub(crate) fn ripple_extent() -> wgpu::Extent3d {
+    wgpu::Extent3d { width: RIPPLE_N as u32, height: RIPPLE_N as u32, depth_or_array_layers: 1 }
+}
+
+impl Ripples {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let tex = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: ripple_extent(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: RIPPLE_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let (a, b) = (tex("ripples a"), tex("ripples b"));
+        let a_view = a.create_view(&Default::default());
+        let b_view = b.create_view(&Default::default());
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ripple"), source: wgpu::ShaderSource::Wgsl(RIPPLE_WGSL.into()) });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ripple bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: RIPPLE_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                storage_entry(3),
+            ],
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ripple params"),
+            size: std::mem::size_of::<RippleParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let impacts = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ripple impacts"),
+            size: (MAX_IMPACTS * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ripple bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&b_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: impacts.as_entire_binding() },
+            ],
+        });
+        let pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ripple pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ripple"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("ripple_step"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        // a far-away start origin: the first step clears the whole window
+        Self { pipeline, bg, params, impacts, a, b, a_view, origin: [i32::MIN / 4, i32::MIN / 4], acc: 0.0, active: false }
+    }
+}

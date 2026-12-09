@@ -1,0 +1,22 @@
+[package]
+name = "papinvox-render"
+description = "wgpu compute renderer for the PapinVox voxel engine: rays traced straight through the sparse brick grid"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[dependencies]
+papinvox-core = { path = "../papinvox-core", version = "0.1.0" }
+glam.workspace = true
+bytemuck.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+font8x8 = "0.3"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }

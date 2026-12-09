@@ -1,0 +1,51 @@
+# Making a game
+
+The `papinvox-app` crate gives a game a window, the fixed-step loop and built-in walking, flying, digging and building controls (each group can be switched off). A game implements the `Game` trait and gets the world, the camera and the player through `Engine`:
+
+```rust
+use papinvox_app::prelude::*;
+
+struct Rain;
+
+impl Game for Rain {
+    // 60 times a second, before the simulation steps
+    fn tick(&mut self, engine: &mut Engine) {
+        if engine.sim.tick.is_multiple_of(60) {
+            // a 30 cm block of sand, 4 m above the player: it falls and tumbles
+            let m = Engine::cells_per_metre();
+            let at = (engine.camera.pos + Vec3::Y * 4.0 * m).as_ivec3();
+            let n = (0.3 * m) as i32;
+            let cells: Vec<_> = (0..n * n * n).map(|i| (at + IVec3::new(i % n, i / n % n, i / (n * n)), ids::SAND)).collect();
+            engine.spawn_body(&cells);
+        }
+    }
+}
+
+fn main() -> Result<(), String> {
+    // generator parameters (or any `World` built in code)
+    run(Config::default(), || GenParams::at_res(papinvox_core::res()), Rain)
+}
+```
+
+The window layer also gives every game:
+
+- **On-screen text and panels.** `engine.ui` is cleared each frame; `Game::frame` draws text, rectangles and panels into it, in pixels from the top left. `engine.status = "..."` shows a message for a few seconds.
+- **A pause screen.** Escape frees the mouse and pauses the simulation. The world menu offers save and load, material inventory, tools and settings. The Controls page includes bindings from `Game::help`.
+- **Saves.** `Engine::save` / `load` (or `save_to` / `load_from` a file) write and read the whole state at one tick, together with the game's own data (`Game::save_data` / `load_data`). F5 and F9 do this for the player (`Controls::quick_save`). Named slots live in `Config::saves_dir`: `Engine::save_slot`, `load_slot`, `list_slots` (newest first, with tick, play time and size) and `delete_slot`, and the Saves page of the menu offers the same. A slot keeps its previous save as `<name>.vxs.bak` and loads from it when the file is damaged (`Loaded::from_backup`). `Engine::saves.autosave_minutes` (5 by default, 0 for never) saves every few minutes of unpaused play into `autosave-1` and `autosave-2` in turn. A world generated from `GenParams` stores only what changed; a world built in code is stored whole.
+- **Time of day and weather.** `engine.day = Some(DayNight::at(17.5).lasting(1440.0))` moves the sun on its own (a day in 24 minutes here); `engine.settings` sets the clouds, the wind, the rain and the light of glowing blocks. A material registered with `MaterialDef::new(..).glowing([r, g, b])` gives off light.
+- **Key bindings and settings.** Built-in controls are actions (`papinvox_app::bindings::action`) bound to up to two keys or mouse buttons and one gamepad button; `engine.bindings.add("jetpack", "Jetpack", Some(Binding::Key(KeyCode::KeyG)), Some(PadButton::RightStick))` adds a game's own, and `Game::action(engine, "jetpack", pressed)` hears it from whatever the player bound it to. The player rebinds on the Controls page. `Config::settings` (`saves/settings.txt` by default) keeps the bindings and the menu's settings between runs; `Engine::setting` / `set_setting` store a game's own values there.
+- **Sound.** Digging, building, footsteps (soft on grass, hard on stone), jumps, landings, pieces hitting the ground, splashes, swimming strokes and throws make sounds, synthesised while the game runs and placed by distance and direction. Still water laps, flowing water babbles and rain patters for as long as they are nearby (`Engine::ambience`); water is bright and bubbly rather than a low rumble. `Engine::play(Sound::.., at, volume)` plays them, or a tone, from game code; `Controls::sounds` turns the built-in ones off. `Engine::load_sound(path)` reads an `.ogg` (Vorbis) or `.wav` file once and `Engine::play_clip(id, at, volume, speed)` plays it, placed like the built-in sounds; `Engine::play_music(path, fade_s, looped)` streams a track with a fade-in and `stop_music(fade_s)` fades it out. Under water, in enclosed spaces and behind terrain every placed sound is muffled, echoes or dulls on its own (`Engine::sound.acoustics`).
+- **Display resolution.** The default traces at the full output size in windowed and fullscreen play. Display settings offer fixed native, 75% and 50% scales. Auto adjusts the trace scale to target 60 FPS and ignores CPU-bound frames. Games can opt in with `Config::auto_scale`. The menu, reticle and equipment HUD always draw at output resolution.
+- **Gamepads.** The left stick walks, the right stick looks, the triggers dig and build, A jumps and Start pauses. Pad buttons fire the actions bound to them and arrive as the keys and mouse buttons those actions are bound to, so game code needs nothing extra (the bindings are in `papinvox_app::bindings`; the Controls page rebinds them).
+
+Any `World` can take the place of the generated valley: `World::with_chunks` and `World::fill_box` build one in code, and MagicaVoxel models can be imported. A game can also bring its own terrain: a `Generator` makes each chunk from the seed and the chunk's coordinates (`chunk_from_fn` builds one from a function of the cell, with a shortcut for whole bricks of air or rock), `register_generator` gives it a scene, and the engine generates the chunks on all cores; its saves store only what changed, and a save made with another version of the generator is refused. A game can add its own materials at start-up with `register(MaterialDef { .. })` (density, friction, foliage, hardness against blasts, burn time) and give them a look in `Config::extra_looks`; saves record the registered keys. `Offscreen` runs the same frame loop into a texture, for screenshots and benchmarks. The demo itself is a game on `papinvox-app`. `Engine` holds no window or GPU objects, so game logic can be stepped and tested headless. The examples show the rest:
+
+```sh
+cargo run --release -p papinvox-app --example hello_valley   # the valley with the built-in controls
+cargo run --release -p papinvox-app --example sandbox        # a world built in code; B drops a crate, T grows a column
+cargo run --release -p papinvox-app --example headless       # game logic without a window
+cargo run --release -p papinvox-app --example glow_hunt      # a small complete game: find the crystals before time runs out
+cargo run --release -p papinvox-app --example caves          # a game's own generator: hills over winding caves with glowing ore
+```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how the engine works inside; [ROADMAP.md](ROADMAP.md) lists what it does not do yet.

@@ -8,29 +8,29 @@ grid.
 ## Crates
 
 ```
-voxel-core     world, generator, simulation, physics, water, support, saves    (no GPU)
+papinvox-core     world, generator, simulation, physics, water, support, saves    (no GPU)
    ↑
-voxel-render   wgpu compute renderer: trace, TAA, particles, grass, bloom      (GPU)
+papinvox-render   wgpu compute renderer: trace, TAA, particles, grass, bloom      (GPU)
    ↑
-voxel-app      window, input, frame loop, built-in controls, the Game trait
+papinvox-app      window, input, frame loop, built-in controls, the Game trait
    ↑
-your game      a crate that implements voxel_app::Game
+your game         a crate that implements papinvox_app::Game
 
-voxel-demo     the full showcase, a game on voxel-app (also the benchmark,
-               screenshot and scripted play tool)
+papinvox-demo     the full showcase, a game on papinvox-app (also the benchmark,
+                  screenshot and scripted play tool)
 ```
 
-`voxel-core` never depends on the GPU, so the simulation can run headless (on a
-server, in tests, in the `headless` replay checker).
+`papinvox-core` never depends on the GPU, so the simulation can run headless (on a
+server, in tests, in the `determinism` replay example).
 
-Each crate keeps what it embeds: `voxel-core/assets/` holds the forest model,
-`voxel-render/assets/` the default appearance recipes, and the shaders are in
-`voxel-render/src/shaders/`.
+Each crate keeps what it embeds: `papinvox-core/assets/` holds the forest model,
+`papinvox-render/assets/` the default appearance recipes, and the shaders are in
+`papinvox-render/src/shaders/`.
 
 ## The world
 
 - A **cell** is the smallest unit. Its size is set once per process with
-  `voxel_core::set_res(r)`: `r` cells per 10 cm (1 = 10 cm, 2 = 5 cm,
+  `papinvox_core::set_res(r)`: `r` cells per 10 cm (1 = 10 cm, 2 = 5 cm,
   4 = 2.5 cm, 8 = 1.25 cm).
 - Cells are stored in **bricks** of 8³ and bricks in **chunks** of 32³
   (`world.rs`). A brick is empty, uniform (one material) or mixed. Mixed bricks
@@ -94,7 +94,7 @@ and passes through foliage.
 
 **Determinism.** Given the same seed and the same commands, a run ends in the
 same state, bit for bit, on every machine. `Sim::digest` hashes the state;
-the `headless` binary replays a session three times and compares digests, and
+the `determinism` example replays a session three times and compares digests, and
 CI runs it on every push. This is what makes replays, saves made from a
 command log, and future lockstep multiplayer possible. The rules that keep it
 true are in [CONTRIBUTING.md](../CONTRIBUTING.md).
@@ -145,7 +145,7 @@ read.
 
 ## Rendering
 
-`voxel-render` keeps a GPU copy of the grid (`raycast::GpuGrid`): a two-level
+`papinvox-render` keeps a GPU copy of the grid (`raycast::GpuGrid`): a two-level
 index (groups of 4³ bricks, then bricks) and a pool of packed bricks. After
 each tick only the bricks that changed are uploaded.
 
@@ -217,7 +217,7 @@ on contact with terrain or water. They use the visual effects budget.
 
 **Light from glowing cells.** A material with `light` set is a light source.
 `GpuGrid` keeps one `BrickLight` per brick that holds glowing cells (centre,
-extent, mean radiance, cell count; `voxel-core/src/lights.rs`), updated with
+extent, mean radiance, cell count; `papinvox-core/src/lights.rs`), updated with
 the brick uploads; bodies get theirs per 8³ block. `lights.rs` in the renderer
 gives each light a reach and lists the lights that reach each cell of a 2 m
 grid, keeping the strongest 24 there. A shaded point reads its grid cell,
@@ -237,14 +237,14 @@ get the clouds' shadows. Rain greys the sky and dims the key light; up-facing
 surfaces with open sky above (one ray straight up) are darkened and pick up
 a sheen of the sky.
 
-**Appearance recipes** (`crates/voxel-render/assets/looks.txt`, compiled by `looks.rs`) describe
+**Appearance recipes** (`crates/papinvox-render/assets/looks.txt`, compiled by `looks.rs`) describe
 how a material looks: gradients and noise in world space, written in a small
 language that is compiled into the trace shader. Editing the file while the
 demo runs reloads it.
 
 ## The app layer
 
-`voxel-app` owns the window and the loop. Each frame it advances a fixed clock,
+`papinvox-app` owns the window and the loop. Each frame it advances a fixed clock,
 runs as many ticks as are due (`Engine::step`: built-in edits, `Game::tick`,
 player movement, `Sim::step`, GPU mirror update), then `Engine::frame` (mouse
 look, `Game::frame`), and draws. `Engine` holds no window or GPU objects, so a
@@ -257,7 +257,7 @@ time, leaves out frames where the CPU took most of it, steps down when the
 average is over 60 FPS for half a second and up again after a wait that
 doubles whenever a step up does not hold.
 
-On-screen text is immediate mode: `Engine::ui` (`voxel_render::ui::Ui`) is a
+On-screen text is immediate mode: `Engine::ui` (`papinvox_render::ui::Ui`) is a
 list of quads, rectangles and glyphs from an 8×8 font atlas, filled each frame
 and drawn by one instanced pass over the finished image. While the cursor is
 free the loop runs no ticks and the engine draws the pause screen. Sounds are
@@ -274,8 +274,8 @@ are the `audio` and `gamepad` features, both on by default.
 
 ## Where to start reading
 
-- `crates/voxel-app/examples/sandbox.rs`: a small game on the engine.
-- `crates/voxel-core/src/sim.rs`: the tick.
-- `crates/voxel-core/src/world.rs`: storage and edits.
-- `crates/voxel-render/src/shaders/trace.wgsl`: the renderer.
-- `crates/voxel-render/src/renderer.rs`: the passes of a frame.
+- `crates/papinvox-app/examples/sandbox.rs`: a small game on the engine.
+- `crates/papinvox-core/src/sim.rs`: the tick.
+- `crates/papinvox-core/src/world.rs`: storage and edits.
+- `crates/papinvox-render/src/shaders/trace.wgsl`: the renderer.
+- `crates/papinvox-render/src/renderer.rs`: the passes of a frame.

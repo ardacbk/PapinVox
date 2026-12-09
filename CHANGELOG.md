@@ -116,6 +116,14 @@ until then, anything may change between commits.
 
 ### Changed
 
+- Crates renamed to papinvox-core, papinvox-render, papinvox-app and
+  papinvox-demo; `voxel-core` is taken on crates.io.
+- The determinism check is an example of `papinvox-core`
+  (`cargo run --release -p papinvox-core --example determinism`) instead
+  of a `headless` binary, so the library installs no program.
+- The README is short; the full feature list, the demo's controls and tools
+  and the guide to making a game are in `docs/FEATURES.md`, `docs/DEMO.md`
+  and `docs/GAMES.md`. Each crate has its own README and license files.
 - The project is dual licensed under MIT OR Apache-2.0.
 - The demo is now a game on `voxel-app` (its own window loop, input and
   renderer set-up are gone); the scripted play run uses `Offscreen`.

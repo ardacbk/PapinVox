@@ -1,0 +1,161 @@
+# PapinVox appearance recipes.
+#
+# A recipe colours one material (or several, comma separated) by its key in
+# the material catalog. It runs at the centre of every visible cell, so a
+# cell always has one colour, while noise, checkers and gradients run on
+# across cells and chunks. Sizes take units (m, cm, mm) and stay the same
+# physical size at every voxel size. The demo reloads this file when it
+# changes; a mistake is reported with its line and the last good version
+# stays on screen. Materials without a recipe keep their catalog colour.
+#
+# Inputs: cell (world cell centre), normal, base (catalog colour), time (s),
+# res (cells per 10 cm). noise(p, size) gives blobs about size across.
+# See papinvox_render::looks for all the functions.
+
+gradient stone_g  = 0 #57524e, 0.5 #6b6866, 1 #87837d
+gradient beds_g   = 0 #4d413c, 0.38 #665047, 0.46 #93684e, 0.70 #ad8563, 1 #b99b77
+gradient dirt_g   = 0 #4f321d, 0.45 #6b4529, 1 #8f6039
+gradient grass_g  = 0 #335a22, 0.5 #46722b, 1 #61903a
+gradient sand_g   = 0 #b9a273, 0.5 #ccb787, 1 #e2cf9f
+gradient bark_g   = 0 #3a2216, 0.6 #573522, 1 #6f4a2e
+gradient leaf_g   = 0 #2a5118, 0.45 #3b6b20, 1 #5f922e
+gradient pink_g   = 0 #c56c8c, 0.5 #e08ea6, 1 #f6bccb
+gradient copper_g = 0 #8f3f25, 0.5 #b85b3b, 1 #da8550
+gradient path_g   = 0 #9d7044, 0.5 #b98853, 1 #d6a76d
+gradient pine_g   = 0 #1a3a29, 0.5 #2a5438, 1 #427248
+gradient birch_g  = 0 #426620, 0.5 #678f32, 1 #92b54a
+gradient autumn_g = 0 #b05a1a, 0.45 #de9c30, 1 #f4d257
+gradient moss_g   = 0 #3a5520, 0.6 #5c8630, 1 #88b048
+gradient pbark_g  = 0 #2c1a12, 0.5 #4c2e20, 1 #72462f
+gradient rainbow  = 0 #ff6060, 0.17 #ffb860, 0.33 #ffef60, 0.5 #70ff90, 0.67 #60c8ff, 0.83 #a868ff, 1 #ff6060
+
+look stone {
+    let n = noise(cell, 25cm) * 0.7 + noise(cell, 5cm) * 0.3
+    # faint strata by height
+    albedo = gradient(stone_g, n) * (0.94 + 0.12 * hash(cell)) * (0.95 + 0.05 * sin(cell.y / 50cm * 6.28))
+}
+
+# Inclined beds several metres thick stay legible on a distant escarpment.
+look sandstone {
+    let bed = cell.y + 0.07 * cell.x - 0.04 * cell.z
+    let seams = noise(vec3(bed, 0, 0), 1.7m)
+    albedo = gradient(beds_g, 0.78 * seams + 0.22 * noise(cell, 35cm))
+}
+
+look dirt {
+    # layers about 15 cm apart, wavy, darker towards the bottom of a cut
+    let n = noise(cell, 12cm)
+    let layer = 0.5 + 0.5 * sin(cell.y / 15cm * 6.28 + n * 5)
+    albedo = gradient(dirt_g, n * 0.55 + layer * 0.45) * (0.92 + 0.16 * hash(cell))
+}
+
+look grass {
+    let meadow = noise(cell, 9m)
+    albedo = gradient(grass_g, meadow * 0.45 + noise(cell, 1.4m) * 0.30 + noise(cell, 18cm) * 0.25)
+}
+
+look sand {
+    albedo = gradient(sand_g, noise(cell, 10cm)) * (0.95 + 0.1 * hash(cell))
+}
+
+look gravel {
+    albedo = base * (0.75 + 0.5 * hash(floor(cell / 2.5cm)))
+}
+
+look log {
+    # bark grain runs along the trunk
+    let n = noise(cell * vec3(1, 0.12, 1), 3cm)
+    albedo = gradient(bark_g, n * 0.8 + hash(cell) * 0.2)
+}
+
+# tree tops: clusters of leaves (noise) and single leaves (hash) on a colour ramp
+look leaves {
+    albedo = gradient(leaf_g, noise(cell, 65cm) * 0.45 + noise(cell, 10cm) * 0.40 + hash(cell) * 0.15)
+}
+look leaves_pink {
+    albedo = gradient(pink_g, noise(cell, 65cm) * 0.45 + noise(cell, 8cm) * 0.40 + hash(cell) * 0.15)
+}
+look leaves_copper {
+    albedo = gradient(copper_g, noise(cell, 65cm) * 0.45 + noise(cell, 10cm) * 0.40 + hash(cell) * 0.15)
+}
+look leaves_autumn {
+    albedo = gradient(autumn_g, noise(cell, 65cm) * 0.45 + noise(cell, 9cm) * 0.40 + hash(cell) * 0.15)
+}
+look leaves_birch {
+    albedo = gradient(birch_g, noise(cell, 65cm) * 0.45 + noise(cell, 7cm) * 0.40 + hash(cell) * 0.15)
+}
+look leaves_pine {
+    albedo = gradient(pine_g, noise(cell, 65cm) * 0.45 + noise(cell, 6cm) * 0.40 + hash(cell) * 0.15)
+}
+
+# birch: white bark with dark dashes across it and dark patches
+look bark_birch {
+    let dash = step(0.84, hash(cell * vec3(0.4, 1, 0.4) / 1cm))
+    let patch = step(0.74, noise(cell * vec3(1, 2.5, 1), 5cm))
+    albedo = mix(base * (0.9 + 0.1 * hash(cell)), #2b2522, max(dash * 0.85, patch * 0.75))
+}
+
+# pine: reddish plates
+look bark_pine {
+    let n = noise(cell * vec3(1, 0.35, 1), 3cm)
+    albedo = gradient(pbark_g, n * 0.75 + hash(cell) * 0.25)
+}
+
+look moss {
+    albedo = gradient(moss_g, noise(cell, 3cm) * 0.6 + hash(cell) * 0.4)
+}
+
+# toadstools: white spots on red
+look mushroom_cap {
+    let spot = step(0.8, hash(cell / 1.2cm))
+    albedo = mix(base * (0.88 + 0.2 * hash(cell)), #f2ede2, spot)
+}
+
+look mushroom_stem, stem, reed, berry, cattail {
+    albedo = base * (0.85 + 0.3 * hash(cell))
+}
+
+look path {
+    albedo = gradient(path_g, noise(cell, 8cm)) * (0.92 + 0.16 * hash(cell))
+}
+
+look flower_yellow, flower_purple, flower_pink, flower_white, flower_red, flower_blue {
+    albedo = base * (0.88 + 0.24 * hash(cell))
+}
+
+# colours flowing across the petals
+look flower_cyan {
+    let s = fract(cell.x / 20cm + cell.z / 35cm + time * 0.25)
+    albedo = mix(base, gradient(rainbow, s), 0.7)
+}
+
+# flower hearts glow softly, each at its own pace
+look flower_centre {
+    let phase = hash(floor(cell / 10cm)) * 6.28
+    albedo = base
+    emission = vec3(1.0, 0.62, 0.25) * (0.35 + 0.35 * sin(time * 2.2 + phase))
+}
+
+# plane tree: bark flaking off in patches of olive, grey, cream and brown
+gradient plane_g  = 0 #463f30, 0.35 #625d48, 0.7 #858066, 1 #b3ab88
+look bark_plane {
+    let patch = noise(cell * vec3(1, 0.6, 1), 9cm)
+    let flake = floor(patch * 4) / 3
+    albedo = gradient(plane_g, flake * 0.85 + hash(cell) * 0.15)
+}
+
+# willow: silvery yellow green
+gradient willow_g = 0 #5d7a2c, 0.5 #8aa646, 1 #c0cf7a
+look leaves_willow {
+    albedo = gradient(willow_g, noise(cell, 6cm) * 0.55 + hash(cell) * 0.45)
+}
+
+# embers: charred black with glowing cracks that flicker, each 10 cm block
+# at its own pace
+look ember {
+    let phase = hash(floor(cell / 10cm)) * 6.28
+    let flick = 0.75 + 0.15 * sin(time * 9.0 + phase) + 0.1 * sin(time * 23.0 + phase * 3.0)
+    let crack = max(smoothstep(0.55, 0.75, noise(cell, 4cm)), step(0.92, hash(cell)))
+    albedo = vec3(0.05, 0.03, 0.025)
+    emission = mix(vec3(0.09, 0.015, 0.005), vec3(1.5, 0.55, 0.1), crack) * flick
+}

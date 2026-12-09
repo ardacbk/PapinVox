@@ -1,0 +1,364 @@
+//! The GPU half of the runtime: device, renderer and the work of one frame,
+//! shared by the window and by offscreen rendering ([`Offscreen`]).
+
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
+
+use papinvox_core::sim::FixedClock;
+use papinvox_render::Renderer;
+
+use crate::{Config, Engine, Game};
+
+/// Bytes of new coarse levels sent to the GPU a frame (about 2 ms of copying;
+/// all 200 MB at once held a frame up 87-148 ms).
+const LOD_UPLOAD_BYTES: usize = 8 << 20;
+
+/// Device, queue and renderer, and what keeps them in step with the engine.
+pub struct Gfx {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub renderer: Renderer,
+    pub adapter_info: wgpu::AdapterInfo,
+    /// Format of the frames drawn.
+    pub format: wgpu::TextureFormat,
+    /// Output size in pixels.
+    pub size: (u32, u32),
+    /// Wait for the display (window only).
+    pub vsync: bool,
+    looks: Looks,
+}
+
+/// Where the appearance recipes come from, and when the file was last read.
+struct Looks {
+    path: Option<PathBuf>,
+    extra: String,
+    watch: bool,
+    applied: Option<SystemTime>,
+    checked: Instant,
+    enabled: bool,
+}
+
+impl Gfx {
+    /// An adapter (able to draw to `surface`, if given) and a device on it;
+    /// with `timestamps`, GPU pass times when the adapter has them (they cost
+    /// a little each frame: offscreen measuring runs only).
+    pub(crate) fn device(
+        instance: &wgpu::Instance,
+        surface: Option<&wgpu::Surface>,
+        timestamps: bool,
+    ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface,
+            force_fallback_adapter: false,
+        }))
+        .ok_or("no GPU adapter")?;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("device"),
+                required_features: if timestamps { adapter.features() & wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
+                required_limits: adapter.limits(),
+                memory_hints: Default::default(),
+            },
+            None,
+        ))
+        .map_err(|e| format!("device: {e}"))?;
+        Ok((adapter, device, queue))
+    }
+
+    pub(crate) fn new(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        engine: &mut Engine,
+        config: &Config,
+    ) -> Result<Self, String> {
+        let mut renderer = Renderer::new(&device, &queue, format, engine.grid(), size);
+        renderer.render_scale = config.render_scale.clamp(0.25, 1.0);
+        renderer.resize(&device, size);
+        // the renderer was built from the current grid (and levels, if any)
+        engine.take_uploads();
+        engine.take_lod_changes();
+        renderer.set_lod(&device, &queue, engine.lod());
+        renderer.set_near(&device, &queue, engine.near());
+        engine.gpu_info = crate::engine::GpuInfo {
+            adapter: format!("{} ({:?})", adapter_info.name, adapter_info.backend),
+            output_size: size,
+            internal_size: renderer.internal_size,
+            render_scale: renderer.render_scale,
+            vsync: config.vsync,
+            auto_scale: config.auto_scale,
+            looks_enabled: true,
+            ..Default::default()
+        };
+        let looks = Looks {
+            path: config.looks.clone(),
+            extra: config.extra_looks.clone(),
+            watch: config.watch_looks,
+            applied: None,
+            checked: Instant::now(),
+            enabled: true,
+        };
+        let mut g = Self { device, queue, renderer, adapter_info, format, size, vsync: config.vsync, looks };
+        g.load_looks(engine, true)?;
+        Ok(g)
+    }
+
+    /// Compile the recipes (file or built-in, plus the extra ones). At start
+    /// a mistake is an error; later it is reported and the last good recipes stay.
+    fn load_looks(&mut self, engine: &mut Engine, first: bool) -> Result<(), String> {
+        let l = &mut self.looks;
+        if l.path.is_none() && l.extra.is_empty() {
+            return Ok(());
+        }
+        let mut src = match &l.path {
+            Some(p) => {
+                l.applied = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?
+            }
+            None => papinvox_render::looks::DEFAULT_LOOKS.to_string(),
+        };
+        let from = l.path.as_ref().map_or("the built-in recipes".to_string(), |p| p.display().to_string());
+        // line numbers in errors count on from the file into the extra recipes
+        src.push('\n');
+        src.push_str(&l.extra);
+        match self.renderer.set_looks(&self.device, &self.queue, &src) {
+            Ok((n, gr)) => {
+                if !first {
+                    engine.status = format!("appearance recipes loaded: {n} recipes, {gr} gradients ({from})");
+                    println!("{}", engine.status);
+                }
+                self.renderer.reset_history();
+                self.renderer.set_looks_enabled(&self.queue, self.looks.enabled);
+                Ok(())
+            }
+            Err(e) if first => Err(format!("appearance recipes ({from}):{e}")),
+            Err(e) => {
+                engine.status = format!("error in the appearance recipes, keeping the previous ones: {from}:{e}");
+                println!("{}", engine.status);
+                Ok(())
+            }
+        }
+    }
+
+    /// Carry out the engine's requests and reload a changed recipe file.
+    /// Returns true when the window surface must be configured again (vsync).
+    pub(crate) fn service(&mut self, engine: &mut Engine) -> bool {
+        let req = std::mem::take(&mut engine.view);
+        let mut reconfigure = false;
+        if req.rebuild {
+            self.renderer = Renderer::new(&self.device, &self.queue, self.format, engine.grid(), self.size);
+            let scale = engine.gpu_info.render_scale;
+            if scale > 0.0 {
+                self.renderer.render_scale = scale;
+                self.renderer.resize(&self.device, self.size);
+            }
+            engine.take_uploads();
+            engine.take_lod_changes();
+            engine.take_near_change();
+            self.renderer.set_lod(&self.device, &self.queue, engine.lod());
+            self.renderer.set_near(&self.device, &self.queue, engine.near());
+            let _ = self.load_looks(engine, false);
+            self.renderer.set_looks_enabled(&self.queue, self.looks.enabled);
+        }
+        if let Some(s) = req.render_scale {
+            self.renderer.render_scale = s.clamp(0.25, 1.0);
+            self.renderer.resize(&self.device, self.size);
+        }
+        if let Some(on) = req.looks_enabled {
+            self.looks.enabled = on;
+            self.renderer.set_looks_enabled(&self.queue, on);
+            self.renderer.reset_history();
+        }
+        if let Some(v) = req.vsync {
+            self.vsync = v;
+            reconfigure = true;
+        }
+        if req.clear_effects {
+            self.renderer.effects.clear(&self.queue);
+        }
+        if req.reset_history {
+            self.renderer.reset_history();
+        }
+        // the recipe file: looked at twice a second
+        if self.looks.watch && self.looks.checked.elapsed().as_secs_f32() >= 0.5 {
+            self.looks.checked = Instant::now();
+            if let Some(p) = &self.looks.path {
+                let stamp = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                if stamp.is_some() && stamp != self.looks.applied {
+                    let _ = self.load_looks(engine, false);
+                }
+            }
+        }
+        reconfigure
+    }
+
+    /// Resize the output.
+    pub fn resize(&mut self, size: (u32, u32)) {
+        self.size = (size.0.max(1), size.1.max(1));
+        self.renderer.resize(&self.device, self.size);
+    }
+
+    /// Resize the output and tell the engine (its [`crate::GpuInfo`]).
+    pub(crate) fn resize_for(&mut self, engine: &mut Engine, size: (u32, u32)) {
+        self.resize(size);
+        engine.gpu_info.output_size = self.size;
+        engine.gpu_info.internal_size = self.renderer.internal_size;
+    }
+
+    /// Send the engine's changes to the GPU and draw one frame into `view`.
+    /// `alpha`: how far the clock is between the last tick and the next.
+    pub fn draw(&mut self, engine: &mut Engine, alpha: f32, dt: f32, frame: u32, view: &wgpu::TextureView) {
+        let r = &mut self.renderer;
+        let change = engine.take_terrain_change();
+        for up in engine.take_uploads() {
+            r.apply_upload_as(&self.device, &self.queue, engine.grid(), &up, change);
+        }
+        // distant pixels: the coarse levels, built in the background
+        engine.want_lod();
+        let (fresh, lod_ups) = engine.take_lod_changes();
+        // new windows go up a slice a frame, the old ones drawn meanwhile
+        match (fresh, engine.lod()) {
+            (true, Some(lod)) => r.stage_lod(&self.device, lod),
+            (true, None) => r.set_lod(&self.device, &self.queue, None),
+            _ => {}
+        }
+        if let Some(lod) = engine.lod() {
+            for (k, up) in &lod_ups {
+                r.apply_lod_upload(&self.device, &self.queue, lod, *k, up);
+            }
+            r.upload_lod(&self.device, &self.queue, lod, LOD_UPLOAD_BYTES);
+        }
+        // the far land in fine cells round the eye, the same way
+        if engine.take_near_change() {
+            r.stage_near(&self.device, engine.near());
+        }
+        let near_ups = engine.take_near_uploads();
+        if let Some(near) = engine.near() {
+            for up in &near_ups {
+                r.apply_near_upload_as(&self.device, &self.queue, near, up, change);
+            }
+            r.upload_near(&self.device, &self.queue, near, LOD_UPLOAD_BYTES);
+        }
+        r.set_near_lights(engine.near());
+        let poses: Vec<_> = engine.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
+        r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);
+        r.emit(&engine.effects.emitters);
+        let ripple_center = engine.camera.pos + engine.camera.forward() * (8.0 * Engine::cells_per_metre());
+        r.update_ripples(&self.device, &self.queue, ripple_center, dt.min(0.1), &engine.effects.impacts);
+        engine.effects.begin_frame();
+        let pushers = engine.grass_pushers(engine.settings.time);
+        r.set_grass_pushers(&pushers);
+        let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
+        r.render(&self.device, &self.queue, view, &engine.camera, aspect, &engine.settings, frame);
+        r.draw_ui(&self.device, &self.queue, view, &engine.ui);
+        let info = &mut engine.gpu_info;
+        info.internal_size = r.internal_size;
+        info.output_size = self.size;
+        info.upload_bytes = r.uploads.last_bytes;
+        info.render_scale = r.render_scale;
+        info.vsync = self.vsync;
+        info.looks_enabled = self.looks.enabled;
+    }
+}
+
+/// The runtime without a window: the same frame loop drawn into a texture,
+/// for screenshots, benchmarks, scripted runs and tests on a GPU.
+pub struct Offscreen {
+    pub gfx: Gfx,
+    tex: wgpu::Texture,
+    clock: FixedClock,
+    last_frame: Instant,
+    frame: u32,
+}
+
+impl Offscreen {
+    /// A device and an RGBA8 sRGB target of `size` pixels.
+    pub fn new(engine: &mut Engine, size: (u32, u32), config: &Config) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let (adapter, device, queue) = Gfx::device(&instance, None, true)?;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let gfx = Gfx::new(device, queue, adapter.get_info(), format, size, engine, config)?;
+        Ok(Self { gfx, tex, clock: FixedClock::default(), last_frame: Instant::now(), frame: 0 })
+    }
+
+    /// The frame drawn last.
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.tex
+    }
+
+    /// Restart the frame clock (after a pause: the time in between is not
+    /// simulated).
+    pub fn reset_clock(&mut self) {
+        self.clock = FixedClock::default();
+        self.last_frame = Instant::now();
+    }
+
+    /// One frame of the live loop, as in the window: the ticks that are due
+    /// by the wall clock, [`Engine::frame`], then the draw.
+    pub fn frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f64();
+        self.last_frame = now;
+        let (n, alpha) = self.clock.advance(dt);
+        let n = if engine.paused() { 0 } else { n };
+        for _ in 0..n {
+            engine.step(game);
+        }
+        self.draw_frame(engine, game, alpha, dt as f32);
+    }
+
+    /// Render the current state after caller-paced ticks (e.g. a fixed
+    /// benchmark sequence). Includes the same view updates as a live frame.
+    pub fn draw_frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G, alpha: f32, dt: f32) {
+        engine.frame(game, dt);
+        // no sound off screen
+        engine.sounds.clear();
+        self.gfx.service(engine);
+        let view = self.tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.gfx.draw(engine, alpha, dt, self.frame, &view);
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// Read the last frame back: RGBA8, rows top to bottom.
+    pub fn read_rgba(&self) -> Vec<u8> {
+        let (w, h) = self.gfx.size;
+        let (device, queue) = (&self.gfx.device, &self.gfx.queue);
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &self.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let s = (y * row) as usize;
+            rgba.extend_from_slice(&data[s..s + (w * 4) as usize]);
+        }
+        rgba
+    }
+}

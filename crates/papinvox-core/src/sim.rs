@@ -1,0 +1,1792 @@
+//! Runtime: fixed timestep, ordered commands, replay, counters.
+//!
+//! The core update never touches the window. Commands are ordered by
+//! (tick, seq) and can come from a file (replay) or live input.
+
+use crate::world::{EditShape, EditStatus, MaterialId, World};
+use glam::{IVec3, Vec3};
+use std::fmt::Write as _;
+
+pub const TICK_HZ: u32 = 60;
+pub const DT: f64 = 1.0 / TICK_HZ as f64;
+pub const MAX_CATCHUP_STEPS: u32 = 4;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Edit {
+        op_id: u64,
+        shape: EditShape,
+        material: MaterialId,
+    },
+    /// Revert the cells changed by `target` that still hold its values.
+    Undo {
+        op_id: u64,
+        target: u64,
+    },
+    /// The walking player pushes `body` at `at` (global cells) towards `dir`
+    /// (a unit vector) at `speed` m/s; see [`crate::physics::Physics::push`].
+    Push {
+        body: u64,
+        at: Vec3,
+        dir: Vec3,
+        speed: f32,
+    },
+    /// The player holds `body` with its centre of mass at `target` (global
+    /// cells) this tick; see [`crate::physics::Physics::hold`].
+    Hold {
+        body: u64,
+        target: Vec3,
+    },
+    /// The player throws `body` along `dir` (a unit vector) at up to `speed` m/s.
+    Throw {
+        body: u64,
+        dir: Vec3,
+        speed: f32,
+    },
+    /// Take the whole object holding cell `at` (a flower, a log; see
+    /// [`crate::object`]) out of the world: as a new body when `lift` (listed
+    /// in [`Sim::lifted`]), else removed (and undoable like an edit).
+    Object {
+        op_id: u64,
+        at: IVec3,
+        lift: bool,
+    },
+    /// A blast of `radius` cells at `center`: blows cells out of the world
+    /// by their [`crate::material::Material::hardness`] (soft ones out to the
+    /// full radius, stone to about half of it, hardness 1 never), cuts the
+    /// same core out of moving bodies and throws every body within twice the
+    /// radius away from the centre. What it leaves unsupported falls; it is
+    /// undoable like an edit. Water is not blown away.
+    Explode {
+        op_id: u64,
+        center: IVec3,
+        radius: f32,
+    },
+    /// Set fire to the 10 cm block holding cell `at` (see [`crate::fire`]).
+    /// Nothing happens when nothing in it burns or it is already burning.
+    Ignite {
+        at: IVec3,
+    },
+    /// Launch a water jet from a position in global cells along an aim direction.
+    SprayWater {
+        from: Vec3,
+        dir: Vec3,
+    },
+    /// Write the non-air cells of `prefab` with its minimum corner at `at`
+    /// (air leaves the world as it is). Undoable like an edit; refused, like
+    /// a placement, when it would fill water that has nowhere to go.
+    Stamp {
+        op_id: u64,
+        at: IVec3,
+        prefab: std::sync::Arc<crate::prefab::Prefab>,
+    },
+    /// The player is around `at` (global cells): the land past the
+    /// generated box is loaded around it (see [`crate::stream`]).
+    Focus {
+        at: IVec3,
+    },
+}
+
+/// What the player does to a body this tick (applied with the bodies in sync).
+#[derive(Clone, Copy, Debug)]
+enum Nudge {
+    Push(u64, Vec3, Vec3, f32),
+    Hold(u64, Vec3),
+    Throw(u64, Vec3, f32),
+    /// (centre in global cells, reach in cells, speed at the centre m/s).
+    Blast(Vec3, f32, f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimedCommand {
+    pub tick: u64,
+    pub seq: u32,
+    pub cmd: Command,
+}
+
+/// Accumulator-based fixed-step clock (Fiedler, "Fix Your Timestep").
+#[derive(Debug, Default, Clone)]
+pub struct FixedClock {
+    acc: f64,
+    pub dropped_time: f64,
+    pub frames_with_drop: u64,
+}
+
+impl FixedClock {
+    /// Feed real elapsed seconds; returns number of ticks to run (≤ 4) and
+    /// the interpolation alpha for presentation.
+    pub fn advance(&mut self, elapsed: f64) -> (u32, f32) {
+        self.acc += elapsed.max(0.0);
+        let mut n = (self.acc / DT).floor() as u64;
+        if n > MAX_CATCHUP_STEPS as u64 {
+            let drop = (n - MAX_CATCHUP_STEPS as u64) as f64 * DT;
+            self.dropped_time += drop;
+            self.frames_with_drop += 1;
+            self.acc -= drop;
+            n = MAX_CATCHUP_STEPS as u64;
+        }
+        self.acc -= n as f64 * DT;
+        (n as u32, (self.acc / DT) as f32)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Counters {
+    pub ticks: u64,
+    pub commands_applied: u64,
+    pub commands_rejected: u64,
+    pub commands_duplicate: u64,
+    pub cells_changed: u64,
+    pub max_tick_us: u64,
+    pub detached_clusters: u64,
+    pub detached_cells: u64,
+    pub support_budget_hits: u64,
+    /// Cells dug out of moving bodies (they leave the world like dug terrain).
+    pub body_cells_dug: u64,
+    /// Bodies split into several parts by digging.
+    pub body_splits: u64,
+    /// Tiny parts that crumbled away (from the terrain or split off bodies)
+    /// and their cells.
+    pub crumbled_parts: u64,
+    pub crumbled_cells: u64,
+    /// Cells of bodies that fell below the kill plane.
+    pub cells_lost: u64,
+    /// Solid placements refused because the water there had nowhere to go.
+    pub rejected_no_room: u64,
+    /// Worst single-tick time per phase (µs): writing edits, support search,
+    /// water (displacement + flow + display writes), rigid-body sync and step.
+    pub max_edit_us: u64,
+    pub max_support_us: u64,
+    pub max_water_us: u64,
+    /// The longest a tick spent loading and letting go of land, µs.
+    pub max_stream_us: u64,
+    pub max_rigid_us: u64,
+    /// Support searches still running at the end of a tick: most at once,
+    /// and the longest one in ticks.
+    pub max_support_pending: u64,
+    pub max_support_wait_ticks: u64,
+}
+
+/// Max cells explored per support search before treating a part as supported,
+/// at 10 cm cells.
+pub const SUPPORT_BUDGET: usize = 250_000;
+
+/// The budget at the current resolution. It grows linearly with cells per
+/// 10 cm: a fixed cell count would cover res³ times less volume (at 1.25 cm a
+/// cut bridge deck alone exceeds 250 000 cells and stayed in the air), while
+/// res³ would make the worst search far too slow.
+pub fn support_budget() -> usize {
+    SUPPORT_BUDGET * crate::res() as usize
+}
+
+/// Support-search work units per tick, shared by all searches. A unit
+/// visits a frame run, a loose cell or a batch of crown blocks. Longer
+/// searches continue on later ticks, with the part still in the terrain.
+/// Not scaled with the resolution: the point is a bounded tick.
+pub const SUPPORT_SLICE: u64 = 12_000;
+
+pub fn support_slice() -> u64 {
+    SUPPORT_SLICE
+}
+
+/// The simulation core: world + ordered command queue.
+pub struct Sim {
+    pub world: World,
+    pub tick: u64,
+    pub(crate) queue: Vec<TimedCommand>,
+    next_seq: u32,
+    pub log: Vec<TimedCommand>,
+    pub counters: Counters,
+    /// Detached rigid bodies, sorted by id.
+    pub bodies: Vec<crate::body::VoxelBody>,
+    pub(crate) next_body: u64,
+    /// Rapier side of the bodies (transient runtime data).
+    pub rigid: crate::physics::Physics,
+    /// Volumetric water, stepped at 30 Hz.
+    pub water: crate::water::Water,
+    /// Buoyancy and drag per body at the last tick (same order as `bodies`).
+    pub water_forces: Vec<crate::physics::WaterForce>,
+    /// Enable support checks + falling.
+    pub physics: bool,
+    /// Also check support of newly placed cells (unsupported builds fall). Off = sandbox building.
+    pub support_on_place: bool,
+    /// Support searches carried over to the next tick, oldest first,
+    /// with the tick each one started.
+    pub(crate) support_jobs: Vec<(crate::support::SupportJob, u64, Option<Ready>)>,
+    /// Work units the support searches may still use this tick.
+    support_left: u64,
+    /// Cells changed by each accepted edit (for undo).
+    history: std::collections::HashMap<u64, UndoRuns>,
+    /// Pushes from this tick's commands, applied once the bodies are in sync.
+    pushes: Vec<Nudge>,
+    /// The latest tiny parts that crumbled away (for the effects).
+    pub crumbs: Vec<Crumb>,
+    crumb_serial: u64,
+    /// Objects lifted out of the world in the last tick: (op id, new body id).
+    pub lifted: Vec<(u64, u64)>,
+    /// Burning 10 cm blocks (see [`crate::fire`]).
+    pub fire: crate::fire::Fire,
+    /// The land past the generated box, loaded around the player (see
+    /// [`Sim::set_terrain`]); None keeps the world to its own chunks.
+    pub stream: Option<crate::stream::Stream>,
+}
+
+/// A tiny part that crumbled away instead of becoming a body.
+#[derive(Clone, Copy, Debug)]
+pub struct Crumb {
+    /// Counts up from 1 over the run: effects remember the last one they saw.
+    pub serial: u64,
+    /// Centre in global cells.
+    pub at: Vec3,
+    /// Velocity in cells per second (a split from a moving body keeps it).
+    pub vel: Vec3,
+    /// Its most common material.
+    pub material: MaterialId,
+    pub cells: u32,
+}
+
+/// Parts of at most one physics cell's worth of cells (a 10 cm cube, 64
+/// cells at 2.5 cm) crumble when they break off instead of becoming rigid
+/// bodies: their collider could not be any smaller than that cube, and a
+/// crown dug into would otherwise shed dozens of leaf clumps that keep the
+/// physics busy.
+pub fn tiny_part_cells() -> usize {
+    let e = crate::res() as f32;
+    (e * e * e) as usize
+}
+
+/// Parts of a finished search up to this many cells in all leave the world
+/// in the same tick; bigger ones (a felled tree: half a million cells at
+/// 2.5 cm) are built in one tick and taken out of the world in the next.
+pub const PUBLISH_AT_ONCE_CELLS: u64 = 50_000;
+
+/// The parts of a finished search, built and waiting to leave the world.
+#[derive(Default)]
+pub(crate) struct Prepared {
+    /// Each body with its collider cells.
+    bodies: Vec<(crate::body::VoxelBody, Vec<IVec3>)>,
+    crumbs: Vec<Vec<(IVec3, MaterialId)>>,
+    /// Runs of cells to clear, in y, z, x order per part.
+    clear: Vec<(IVec3, u32, MaterialId)>,
+    /// Cells of all parts.
+    cells: u64,
+}
+
+/// The parts of a finished search: being built on another thread (a big
+/// part, so the tick that finished the search does not build it too), or
+/// built. Either way they leave the world at the same tick.
+pub(crate) enum Ready {
+    Building(std::thread::JoinHandle<Prepared>),
+    Built(Prepared),
+}
+
+impl Ready {
+    fn take(self) -> Prepared {
+        match self {
+            Ready::Building(job) => job.join().expect("building the detached parts"),
+            Ready::Built(p) => p,
+        }
+    }
+}
+
+/// Crumbs kept for the effects (a few ticks' worth).
+const MAX_CRUMBS: usize = 64;
+
+/// Speed a blast gives a body at its centre, m/s (it falls off to zero at
+/// twice the blast radius).
+pub const BLAST_SPEED_MS: f32 = 12.0;
+
+/// Share of the blast radius out to which a material of this hardness is
+/// blown away (1 for the softest, about half for stone, 0 at hardness 1).
+pub fn blast_reach(hardness: f32) -> f32 {
+    if hardness >= 1.0 {
+        0.0
+    } else {
+        1.0 - 0.75 * hardness.max(0.0)
+    }
+}
+
+/// The cells a blast blows out of the world, in (z, y, x) order: solid cells
+/// within the reach of their material's hardness, the edge made ragged by a
+/// per-cell hash of the op id so two blasts do not leave the same crater.
+pub fn blast_cells(world: &World, op_id: u64, center: IVec3, radius: f32) -> Vec<(IVec3, MaterialId)> {
+    let mut out = vec![];
+    if radius.is_nan() || radius <= 0.0 {
+        return out;
+    }
+    let seed = (op_id as u32) ^ ((op_id >> 32) as u32).wrapping_mul(0x9E37_79B9);
+    EditShape::Sphere { center, radius }.for_each_cell(|p| {
+        let m = world.material(p);
+        if !crate::material::blocks_ray(m) {
+            return;
+        }
+        let d = p - center;
+        let dist = ((d.x * d.x + d.y * d.y + d.z * d.z) as f32).sqrt();
+        let h = crate::rng::hash2(crate::rng::hash2(seed, p.x, p.y), p.z, 0x5eed);
+        let jitter = 0.85 + 0.3 * ((h >> 8) as f32 / (1u32 << 24) as f32);
+        if dist <= radius * blast_reach(crate::material::hardness(m)) * jitter {
+            out.push((p, m));
+        }
+    });
+    out
+}
+
+/// The cells an edit changed, for undo: runs of consecutive cells along x
+/// with the same old and new material (a brush is mostly such runs), 20
+/// bytes a run instead of 16 bytes a cell.
+#[derive(Clone, Debug, Default)]
+pub struct UndoRuns(Vec<crate::world::CellRun>);
+
+impl UndoRuns {
+    /// The edit's change record is already in runs: it is kept as it is.
+    pub fn new(runs: &[crate::world::CellRun]) -> Self {
+        Self(runs.to_vec())
+    }
+
+    /// (cell, old, new) in the order they were recorded.
+    pub fn cells(&self) -> impl Iterator<Item = (IVec3, MaterialId, MaterialId)> + '_ {
+        self.0.iter().flat_map(|r| r.cells().map(move |p| (p, r.old, r.new)))
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.0.len() * std::mem::size_of::<crate::world::CellRun>()
+    }
+}
+
+impl Sim {
+    pub fn new(world: World) -> Self {
+        let water = crate::water::Water::from_world(&world);
+        Self::with_water(world, water)
+    }
+
+    /// A simulation over a world whose water is already known (checkpoint load).
+    pub(crate) fn with_water(world: World, water: crate::water::Water) -> Self {
+        Self {
+            water,
+            world,
+            tick: 0,
+            queue: vec![],
+            next_seq: 0,
+            log: vec![],
+            counters: Counters::default(),
+            bodies: vec![],
+            next_body: 1,
+            rigid: crate::physics::Physics::new(),
+            water_forces: vec![],
+            physics: true,
+            support_on_place: false,
+            support_jobs: vec![],
+            support_left: 0,
+            history: Default::default(),
+            pushes: vec![],
+            crumbs: vec![],
+            crumb_serial: 0,
+            lifted: vec![],
+            fire: Default::default(),
+            stream: None,
+        }
+    }
+
+    /// Schedule a live command for the next tick.
+    pub fn submit(&mut self, cmd: Command) {
+        let tc = TimedCommand { tick: self.tick, seq: self.next_seq, cmd };
+        self.next_seq += 1;
+        self.queue.push(tc);
+    }
+
+    /// Schedule a recorded command (replay).
+    pub fn submit_timed(&mut self, tc: TimedCommand) {
+        self.queue.push(tc);
+    }
+
+    /// Run one fixed tick: apply every command due at or before this tick in
+    /// (tick, seq) order. Returns changed bricks for consumers.
+    pub fn step(&mut self) -> Vec<crate::world::ChangeSet> {
+        let start = std::time::Instant::now();
+        self.queue.sort_by_key(|c| (c.tick, c.seq));
+        let due: Vec<TimedCommand> = {
+            let split = self.queue.partition_point(|c| c.tick <= self.tick);
+            self.queue.drain(..split).collect()
+        };
+        let mut changes = vec![];
+        let (mut edit_us, mut support_us, mut water_us) = (0u64, 0u64, 0u64);
+        let lap = |t: &mut std::time::Instant| {
+            let us = t.elapsed().as_micros() as u64;
+            *t = std::time::Instant::now();
+            us
+        };
+        let mut t = std::time::Instant::now();
+        self.support_left = support_slice();
+        self.lifted.clear();
+        for tc in due {
+            match &tc.cmd {
+                Command::Edit { op_id, shape, material } => {
+                    let (lo, hi) = shape.bounds();
+                    self.stream_ensure(lo, hi);
+                    // A solid placement into water needs room for the displaced water
+                    let room = !crate::material::blocks_ray(*material) || self.world.is_applied(*op_id) || self.water.can_fill(&self.world, shape);
+                    water_us += lap(&mut t);
+                    if !room {
+                        self.counters.commands_rejected += 1;
+                        self.counters.rejected_no_room += 1;
+                        self.log.push(TimedCommand { tick: self.tick, ..tc });
+                        continue;
+                    }
+                    let (status, cs) = self.world.apply_edit(*op_id, *shape, *material);
+                    match status {
+                        EditStatus::Accepted => {
+                            self.counters.commands_applied += 1;
+                            self.counters.cells_changed += cs.cells_changed as u64;
+                            self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                            edit_us += lap(&mut t);
+                            let detach = self.spawn_detached(&cs);
+                            support_us += lap(&mut t);
+                            self.water.on_world_change(&self.world, &cs);
+                            for d in &detach {
+                                self.water.on_world_change(&self.world, d);
+                            }
+                            water_us += lap(&mut t);
+                            changes.push(cs);
+                            changes.extend(detach);
+                            if *material == crate::world::AIR {
+                                self.carve_bodies(shape);
+                                edit_us += lap(&mut t);
+                            }
+                        }
+                        EditStatus::RejectedUnloaded => self.counters.commands_rejected += 1,
+                        EditStatus::Duplicate => self.counters.commands_duplicate += 1,
+                    }
+                }
+                Command::Undo { op_id, target } => {
+                    if !self.world.claim_op(*op_id) {
+                        self.counters.commands_duplicate += 1;
+                    } else if let Some(runs) = self.history.remove(target) {
+                        let writes: Vec<(IVec3, MaterialId)> =
+                            runs.cells().filter(|(p, _, new)| self.world.material(*p) == *new).map(|(p, old, _)| (p, old)).collect();
+                        let cs = self.world.write_cells(&writes);
+                        self.counters.commands_applied += 1;
+                        self.counters.cells_changed += cs.cells_changed as u64;
+                        edit_us += lap(&mut t);
+                        let detach = self.spawn_detached(&cs);
+                        support_us += lap(&mut t);
+                        self.water.on_world_change(&self.world, &cs);
+                        for d in &detach {
+                            self.water.on_world_change(&self.world, d);
+                        }
+                        water_us += lap(&mut t);
+                        changes.push(cs);
+                        changes.extend(detach);
+                    } else {
+                        self.counters.commands_rejected += 1;
+                    }
+                }
+                Command::Push { body, at, dir, speed } => {
+                    self.counters.commands_applied += 1;
+                    self.pushes.push(Nudge::Push(*body, *at, *dir, *speed));
+                }
+                Command::Hold { body, target } => {
+                    self.counters.commands_applied += 1;
+                    self.pushes.push(Nudge::Hold(*body, *target));
+                }
+                Command::Throw { body, dir, speed } => {
+                    self.counters.commands_applied += 1;
+                    self.pushes.push(Nudge::Throw(*body, *dir, *speed));
+                }
+                Command::Object { op_id, at, lift } => {
+                    self.stream_ensure(*at, *at);
+                    let cells = if self.world.is_applied(*op_id) { None } else { crate::object::object_at(&self.world, *at, crate::object::MAX_CELLS) };
+                    match cells {
+                        Some(cells) if self.world.claim_op(*op_id) => {
+                            let clear: Vec<(IVec3, MaterialId)> = cells.iter().map(|c| (c.0, crate::world::AIR)).collect();
+                            let cs = self.world.write_cells(&clear);
+                            self.counters.commands_applied += 1;
+                            self.counters.cells_changed += cs.cells_changed as u64;
+                            if *lift {
+                                let id = self.spawn_body(crate::body::VoxelBody::from_world_cells(0, &cells));
+                                self.lifted.push((*op_id, id));
+                            } else {
+                                self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                                // it breaks into chips (effects only: the cells are an edit, not a crumbled part)
+                                let at = cells.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / cells.len() as f32 + Vec3::splat(0.5);
+                                let (parts, crumbled) = (self.counters.crumbled_parts, self.counters.crumbled_cells);
+                                self.crumble(at, Vec3::ZERO, cells.iter().map(|c| c.1));
+                                (self.counters.crumbled_parts, self.counters.crumbled_cells) = (parts, crumbled);
+                            }
+                            edit_us += lap(&mut t);
+                            let detach = self.spawn_detached(&cs);
+                            support_us += lap(&mut t);
+                            self.water.on_world_change(&self.world, &cs);
+                            for d in &detach {
+                                self.water.on_world_change(&self.world, d);
+                            }
+                            water_us += lap(&mut t);
+                            changes.push(cs);
+                            changes.extend(detach);
+                        }
+                        _ if self.world.is_applied(*op_id) => self.counters.commands_duplicate += 1,
+                        _ => self.counters.commands_rejected += 1,
+                    }
+                }
+                Command::Ignite { at } => {
+                    self.stream_ensure(*at, *at);
+                    let cs = self.fire.ignite(&mut self.world, *at, self.tick);
+                    if cs.cells_changed > 0 {
+                        self.counters.commands_applied += 1;
+                        self.water.on_world_change(&self.world, &cs);
+                        changes.push(cs);
+                    } else {
+                        self.counters.commands_rejected += 1;
+                    }
+                }
+                Command::SprayWater { from, dir } => {
+                    if self.water.spray(&self.world, self.tick, *from, *dir) {
+                        self.counters.commands_applied += 1;
+                    } else {
+                        self.counters.commands_rejected += 1;
+                    }
+                }
+                Command::Stamp { op_id, at, prefab } => {
+                    self.stream_ensure(*at, *at + prefab.size);
+                    let solid = prefab.cells.iter().any(|&m| crate::material::blocks_ray(m));
+                    let bounds = EditShape::Box { min: *at, max: *at + prefab.size };
+                    if self.world.is_applied(*op_id) {
+                        self.counters.commands_duplicate += 1;
+                    } else if solid && !self.water.can_fill(&self.world, &bounds) {
+                        water_us += lap(&mut t);
+                        self.counters.commands_rejected += 1;
+                        self.counters.rejected_no_room += 1;
+                    } else if self.world.claim_op(*op_id) {
+                        water_us += lap(&mut t);
+                        let cs = self.world.write_cells(&prefab.cells_at(*at));
+                        self.counters.commands_applied += 1;
+                        self.counters.cells_changed += cs.cells_changed as u64;
+                        self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                        edit_us += lap(&mut t);
+                        let detach = self.spawn_detached(&cs);
+                        support_us += lap(&mut t);
+                        self.water.on_world_change(&self.world, &cs);
+                        for d in &detach {
+                            self.water.on_world_change(&self.world, d);
+                        }
+                        water_us += lap(&mut t);
+                        changes.push(cs);
+                        changes.extend(detach);
+                    }
+                }
+                Command::Explode { op_id, center, radius } => {
+                    let r = IVec3::splat(radius.ceil() as i32 + 1);
+                    self.stream_ensure(*center - r, *center + r);
+                    if !self.world.claim_op(*op_id) {
+                        self.counters.commands_duplicate += 1;
+                    } else {
+                        let blown = blast_cells(&self.world, *op_id, *center, *radius);
+                        let clear: Vec<(IVec3, MaterialId)> = blown.iter().map(|c| (c.0, crate::world::AIR)).collect();
+                        let cs = self.world.write_cells(&clear);
+                        self.counters.commands_applied += 1;
+                        self.counters.cells_changed += cs.cells_changed as u64;
+                        self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                        // chips fly out of each eighth of the blast (effects only)
+                        let (parts, crumbled) = (self.counters.crumbled_parts, self.counters.crumbled_cells);
+                        let c = center.as_vec3() + Vec3::splat(0.5);
+                        for k in 0..8 {
+                            let side = |p: IVec3| ((p.x >= center.x) as usize) | ((p.y >= center.y) as usize) << 1 | ((p.z >= center.z) as usize) << 2;
+                            let cells: Vec<&(IVec3, MaterialId)> = blown.iter().filter(|b| side(b.0) == k).collect();
+                            if cells.is_empty() {
+                                continue;
+                            }
+                            let at = cells.iter().fold(Vec3::ZERO, |a, b| a + b.0.as_vec3()) / cells.len() as f32 + Vec3::splat(0.5);
+                            let vel = (at - c).normalize_or(Vec3::Y) * (BLAST_SPEED_MS * 0.5 / crate::body::cell_m());
+                            self.crumble(at, vel, cells.iter().map(|b| b.1));
+                        }
+                        (self.counters.crumbled_parts, self.counters.crumbled_cells) = (parts, crumbled);
+                        edit_us += lap(&mut t);
+                        let detach = self.spawn_detached(&cs);
+                        support_us += lap(&mut t);
+                        self.water.on_world_change(&self.world, &cs);
+                        for d in &detach {
+                            self.water.on_world_change(&self.world, d);
+                        }
+                        water_us += lap(&mut t);
+                        changes.push(cs);
+                        changes.extend(detach);
+                        // moving bodies lose the core a medium-hard material would, and are thrown
+                        self.carve_bodies(&EditShape::Sphere { center: *center, radius: radius * blast_reach(0.35) });
+                        self.pushes.push(Nudge::Blast(c, radius * 2.0, BLAST_SPEED_MS));
+                        edit_us += lap(&mut t);
+                    }
+                }
+                Command::Focus { at } => {
+                    self.counters.commands_applied += 1;
+                    self.set_focus(*at);
+                }
+            }
+            self.log.push(TimedCommand { tick: self.tick, ..tc });
+            lap(&mut t);
+        }
+        // the land past the box comes in round the player and the bodies
+        self.stream_tick();
+        let stream_us = lap(&mut t);
+        self.counters.max_stream_us = self.counters.max_stream_us.max(stream_us);
+        // searches carried over from earlier ticks (or this one) go on; they
+        // always get half a slice so a stream of edits cannot starve them
+        lap(&mut t);
+        if !self.support_jobs.is_empty() {
+            let units = self.support_left.max(support_slice() / 2);
+            let detach = self.run_support(0, units);
+            support_us += lap(&mut t);
+            for d in &detach {
+                self.water.on_world_change(&self.world, d);
+            }
+            changes.extend(detach);
+            let c = &mut self.counters;
+            c.max_support_pending = c.max_support_pending.max(self.support_jobs.len() as u64);
+            if let Some((_, start, _)) = self.support_jobs.first() {
+                c.max_support_wait_ticks = c.max_support_wait_ticks.max(self.tick + 1 - start);
+            }
+        }
+        // fire spreads and burns out at 10 Hz; what burns away may leave
+        // parts unsupported
+        if !self.fire.is_empty() && self.tick.is_multiple_of(crate::fire::EVERY_TICKS) {
+            lap(&mut t);
+            let cs = self.fire.step(&mut self.world, self.tick);
+            if cs.cells_changed > 0 {
+                self.counters.cells_changed += cs.cells_changed as u64;
+                let detach = self.spawn_detached(&cs);
+                self.water.on_world_change(&self.world, &cs);
+                for d in &detach {
+                    self.water.on_world_change(&self.world, d);
+                }
+                changes.push(cs);
+                changes.extend(detach);
+            }
+            support_us += lap(&mut t);
+        }
+        // water: flow at 30 Hz; edits are re-displayed in the same tick
+        lap(&mut t);
+        self.water.land(&self.world, self.tick);
+        let writes = if self.tick.is_multiple_of(2) { self.water.step(&self.world) } else { self.water.render_writes(&self.world) };
+        if !writes.is_empty() {
+            changes.push(self.world.write_cells(&writes));
+        }
+        water_us += lap(&mut t);
+        // rigid bodies: collider sync at the accepted revision, then one step
+        if !self.bodies.is_empty() || !changes.is_empty() {
+            self.rigid.sync(&self.world, &changes, &self.bodies);
+            for n in self.pushes.drain(..) {
+                match n {
+                    Nudge::Push(id, at, dir, speed) => self.rigid.push(id, at, dir, speed),
+                    Nudge::Hold(id, target) => self.rigid.hold(id, target),
+                    Nudge::Throw(id, dir, speed) => self.rigid.throw(id, dir, speed),
+                    Nudge::Blast(at, reach, speed) => self.rigid.blast(at, reach, speed),
+                }
+            }
+            if !self.bodies.is_empty() {
+                self.water_forces = self.rigid.apply_water(&self.world, &mut self.water, &self.bodies);
+                self.splash();
+                self.rigid.step();
+                self.rigid.read_back(&mut self.bodies);
+                let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();
+                self.counters.cells_lost += lost;
+                self.bodies.retain(|b| b.pos.y >= crate::physics::KILL_Y_CELLS);
+            }
+        }
+        self.pushes.clear();
+        let c = &mut self.counters;
+        c.max_rigid_us = c.max_rigid_us.max(lap(&mut t));
+        c.max_edit_us = c.max_edit_us.max(edit_us);
+        c.max_support_us = c.max_support_us.max(support_us);
+        c.max_water_us = c.max_water_us.max(water_us);
+        self.tick += 1;
+        self.next_seq = 0;
+        self.counters.ticks += 1;
+        self.counters.max_tick_us = self.counters.max_tick_us.max(start.elapsed().as_micros() as u64);
+        changes
+    }
+
+    /// Bodies coming down through the water surface throw water up: the part
+    /// of the volume they sweep through the surface this tick, more the
+    /// faster they are (none under 0.8 m/s, up to 30 % from 3.8 m/s).
+    fn splash(&mut self) {
+        let cm = crate::body::cell_m();
+        for (i, b) in self.bodies.iter().enumerate() {
+            let Some(f) = self.water_forces.get(i) else { continue };
+            let speed = -b.linvel.y;
+            if f.fraction <= 0.0 || f.fraction >= 0.98 || speed <= 0.8 {
+                continue;
+            }
+            let (lo, hi) = b.world_aabb();
+            let ext = (hi - lo) * cm;
+            let volume = b.solid as f32 * cm * cm * cm;
+            let swept = (ext.x * ext.z * speed * DT as f32).min(volume * (1.0 - f.fraction));
+            let k = ((speed - 0.8) / 10.0).clamp(0.0, 0.3);
+            let units = (swept * k * crate::water::UNITS_PER_M3) as i64;
+            if units >= 8 {
+                self.water.splash(self.tick, lo, hi, units, speed, b.id);
+            }
+        }
+    }
+
+    /// Support check after an edit: searches that depend on the
+    /// changed solid cells start over, a new search starts from the edit and
+    /// runs with what is left of this tick's slice. Detached parts leave the
+    /// world in one transaction (one revision) per search and become rigid
+    /// bodies in the same tick, so no cell is ever owned twice.
+    fn spawn_detached(&mut self, cs: &crate::world::ChangeSet) -> Vec<crate::world::ChangeSet> {
+        if !self.physics {
+            return vec![];
+        }
+        self.invalidate_support(cs);
+        let removed = crate::support::merge_runs(
+            cs.runs.iter().filter(|r| crate::material::blocks_ray(r.old) && !crate::material::blocks_ray(r.new)).map(|r| (r.start, r.len)),
+        );
+        let placed: Vec<IVec3> =
+            if self.support_on_place { cs.runs.iter().filter(|r| crate::material::blocks_ray(r.new)).flat_map(|r| r.cells()).collect() } else { vec![] };
+        if removed.is_empty() && placed.is_empty() {
+            return vec![];
+        }
+        self.support_jobs.push((crate::support::SupportJob::new(&removed, placed, support_budget()), self.tick, None));
+        let units = self.support_left;
+        self.run_support(self.support_jobs.len() - 1, units)
+    }
+
+    /// Restart the pending searches that read a solid cell that changed (a
+    /// cell that became or stopped being solid, or a solid that changed
+    /// material: the walk records materials for the bodies).
+    fn invalidate_support(&mut self, cs: &crate::world::ChangeSet) {
+        if self.support_jobs.is_empty() {
+            return;
+        }
+        // runs of solid cells that changed, as (first, last)
+        let solid: Vec<(IVec3, IVec3)> = cs
+            .runs
+            .iter()
+            .filter(|r| r.old != r.new && (crate::material::blocks_ray(r.old) || crate::material::blocks_ray(r.new)))
+            .map(|r| (r.start, r.end() - IVec3::X))
+            .collect();
+        if solid.is_empty() {
+            return;
+        }
+        let lo = solid.iter().fold(IVec3::MAX, |a, r| a.min(r.0));
+        let hi = solid.iter().fold(IVec3::MIN, |a, r| a.max(r.1));
+        for (job, _, ready) in &mut self.support_jobs {
+            let (a, b) = job.read_box();
+            if a.cmpgt(hi).any() || b.cmplt(lo).any() {
+                continue;
+            }
+            // a run is read if any of its cells is in the read box
+            if solid.iter().any(|&(f, l)| f.y >= a.y && f.y <= b.y && f.z >= a.z && f.z <= b.z && f.x <= b.x && l.x >= a.x) {
+                job.restart();
+                *ready = None;
+            }
+        }
+    }
+
+    /// Run the searches from index `from` on, oldest first, with `units` work
+    /// units in all. A finished search's parts are made ready (bodies built
+    /// off the world) and, when small, published at once; a big one is
+    /// published at the next tick's search turn, so building a whole tree
+    /// and taking it out of the world do not land in the same tick.
+    fn run_support(&mut self, from: usize, units: u64) -> Vec<crate::world::ChangeSet> {
+        let mut out = vec![];
+        let mut left = units;
+        let mut i = from;
+        while i < self.support_jobs.len() {
+            if self.support_jobs[i].2.is_none() {
+                if left == 0 {
+                    i += 1;
+                    continue;
+                }
+                let used = self.support_jobs[i].0.run(&self.world, 0, left);
+                left -= used;
+                self.support_left = self.support_left.saturating_sub(used);
+                if !self.support_jobs[i].0.done() {
+                    i += 1;
+                    continue;
+                }
+                let parts = self.support_jobs[i].0.take_parts();
+                let cells: u64 = parts.iter().map(|p| p.len() as u64).sum();
+                if cells > PUBLISH_AT_ONCE_CELLS {
+                    // built on another thread while the rest of this tick
+                    // and the frame go on; published at the next search turn
+                    self.support_jobs[i].2 = Some(Ready::Building(std::thread::spawn(move || Self::prepare_parts(parts))));
+                    i += 1;
+                    continue;
+                }
+                self.support_jobs[i].2 = Some(Ready::Built(Self::prepare_parts(parts)));
+            }
+            let (job, _, ready) = self.support_jobs.remove(i);
+            self.counters.support_budget_hits += job.budget_hits;
+            if let Some(cs) = self.publish(ready.expect("ready").take()) {
+                out.push(cs);
+            }
+        }
+        out
+    }
+
+    /// Build the bodies of a finished search off the world (which still holds
+    /// their cells). Pure: a checkpoint can do it again.
+    fn prepare(job: &mut crate::support::SupportJob) -> Prepared {
+        Self::prepare_parts(job.take_parts())
+    }
+
+    /// [`Self::prepare`] of the parts a search found.
+    fn prepare_parts(parts: Vec<Vec<(IVec3, MaterialId)>>) -> Prepared {
+        let mut ready = Prepared::default();
+        for part in parts {
+            ready.cells += part.len() as u64;
+            if part.len() <= tiny_part_cells() {
+                ready.clear.extend(part.iter().map(|&(c, _)| (c, 1, crate::world::AIR)));
+                ready.crumbs.push(part);
+                continue;
+            }
+            // the walk recorded each cell's material (a change to it restarts
+            // the search); the id is given when it is published
+            let body = crate::body::VoxelBody::from_world_cells(0, &part);
+            // cleared in y, z, x order, read off the body's grid
+            let at = body.pos.as_ivec3();
+            let keys = crate::physics::body_run_pcells(&body, crate::res(), |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
+            ready.bodies.push((body, keys));
+        }
+        ready
+    }
+
+    /// Take the parts out of the world: crumbs crumble, bodies start moving.
+    fn publish(&mut self, ready: Prepared) -> Option<crate::world::ChangeSet> {
+        if ready.cells == 0 {
+            return None;
+        }
+        for part in &ready.crumbs {
+            let at = part.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / part.len() as f32 + Vec3::splat(0.5);
+            self.crumble(at, Vec3::ZERO, part.iter().map(|c| c.1));
+        }
+        for (mut body, keys) in ready.bodies {
+            self.counters.detached_clusters += 1;
+            self.counters.detached_cells += body.solid as u64;
+            body.id = self.next_body;
+            self.next_body += 1;
+            (body.angvel, body.linvel) = body.felling_tip();
+            self.rigid.set_ready_keys(body.id, keys);
+            self.bodies.push(body);
+        }
+        let cs = self.world.write_runs(&ready.clear);
+        self.invalidate_support(&cs);
+        Some(cs)
+    }
+
+    /// Searches still running (or done, their parts waiting to be published),
+    /// oldest first, each with whether its parts are ready (for checkpoints).
+    pub fn support_jobs(&self) -> impl Iterator<Item = (&crate::support::SupportJob, bool)> {
+        self.support_jobs.iter().map(|(j, _, r)| (j, r.is_some()))
+    }
+
+    /// Put back a search from a checkpoint: re-run its recorded units on the
+    /// loaded world, which rebuilds exactly the state it was saved in, and
+    /// make its parts ready again if they were.
+    pub fn restore_support_job(&mut self, removal: Vec<IVec3>, placed: Vec<IVec3>, units: u64, ready: bool) {
+        let mut job = crate::support::SupportJob::from_seeds(removal, placed, support_budget());
+        // Older checkpoints counted individual leaves. A ready job must
+        // rebuild its entire result regardless of how its work was counted.
+        job.run(&self.world, 0, if ready { u64::MAX } else { units });
+        let ready = (ready && job.done()).then(|| Ready::Built(Self::prepare(&mut job)));
+        self.support_jobs.push((job, self.tick, ready));
+    }
+
+    /// A dig also removes body cells inside the brush; bodies that fall apart
+    /// are split, each part inheriting the parent's motion at its own COM.
+    fn carve_bodies(&mut self, shape: &EditShape) {
+        let mut out = Vec::with_capacity(self.bodies.len());
+        for mut b in std::mem::take(&mut self.bodies) {
+            let motion = b.motion();
+            let removed = b.carve(shape);
+            if removed.is_empty() {
+                out.push(b);
+                continue;
+            }
+            self.counters.body_cells_dug += removed.len() as u64;
+            self.counters.cells_changed += removed.len() as u64;
+            let parts = b.into_parts_after_carve(&removed, motion, &mut self.next_body);
+            if parts.len() > 1 {
+                self.counters.body_splits += 1;
+            }
+            for p in parts {
+                if p.solid > tiny_part_cells() {
+                    out.push(p);
+                    continue;
+                }
+                let cells: Vec<(IVec3, MaterialId)> = p.solid_cells().collect();
+                let at = cells.iter().fold(Vec3::ZERO, |a, c| a + p.to_world(c.0.as_vec3() + Vec3::splat(0.5))) / cells.len().max(1) as f32;
+                let vel = p.linvel / crate::body::cell_m();
+                self.crumble(at, vel, cells.iter().map(|c| c.1));
+            }
+        }
+        out.sort_by_key(|b| b.id);
+        self.bodies = out;
+    }
+
+    /// Note a tiny part that crumbled away at `at` (global cells).
+    fn crumble(&mut self, at: Vec3, vel: Vec3, materials: impl Iterator<Item = MaterialId>) {
+        let mut counts: Vec<(MaterialId, u32)> = vec![];
+        for m in materials {
+            match counts.iter_mut().find(|c| c.0 == m) {
+                Some(c) => c.1 += 1,
+                None => counts.push((m, 1)),
+            }
+        }
+        let cells: u32 = counts.iter().map(|c| c.1).sum();
+        let material = counts.iter().max_by_key(|c| c.1).map_or(crate::world::AIR, |c| c.0);
+        self.counters.crumbled_parts += 1;
+        self.counters.crumbled_cells += cells as u64;
+        self.crumb_serial += 1;
+        if self.crumbs.len() == MAX_CRUMBS {
+            self.crumbs.remove(0);
+        }
+        self.crumbs.push(Crumb { serial: self.crumb_serial, at, vel, material, cells });
+    }
+
+    /// Move the walking player one frame: the grid and the moving bodies
+    /// both block it, and a body it stands on carries it along (its velocity
+    /// at the player's feet, rotation included). The player does not push
+    /// bodies.
+    /// Crouch, or stand up when neither the grid nor a body is in the way.
+    pub fn player_crouch(&self, pl: &mut crate::player::Player, want: bool) {
+        self.player_crouch_in(&self.world, pl, want);
+    }
+
+    /// Crouch using the terrain currently loaded around the walker.
+    pub fn player_crouch_in(&self, world: &World, pl: &mut crate::player::Player, want: bool) {
+        pl.crouch(world, &|a, b| self.rigid.body_in_box(a, b).is_some(), want);
+    }
+
+    pub fn player_step(&self, pl: &mut crate::player::Player, wish: Vec3, jump: bool, dt: f32) {
+        self.player_step_in(&self.world, pl, wish, jump, dt);
+    }
+
+    /// Move against the walker's local terrain and the simulation's bodies.
+    pub fn player_step_in(&self, world: &World, pl: &mut crate::player::Player, wish: Vec3, jump: bool, dt: f32) {
+        let extra = |a: Vec3, b: Vec3| self.rigid.body_in_box(a, b).is_some();
+        let (fa, fb) = pl.feet_box();
+        if let Some(b) = self.rigid.body_in_box(fa, fb).and_then(|id| self.bodies.iter().find(|b| b.id == id)) {
+            let cm = crate::body::cell_m();
+            let r = (pl.pos - b.com_world()) * cm;
+            let v = (b.linvel + b.angvel.cross(r)) / cm; // cells/s
+            let np = pl.pos + v * dt;
+            if !pl.collides_at(world, np) {
+                pl.pos = np;
+            }
+        }
+        pl.step_with(world, &extra, wish, jump, dt);
+    }
+
+    /// The push the walking player gives this tick, if it walks into a body
+    /// (`wish`: horizontal walking velocity, cells/s): the body in a thin slab
+    /// in front of it, above the height it steps onto (STEP_UP_BODY), other
+    /// than the one it stands on.
+    pub fn push_contact(&self, pl: &crate::player::Player, wish: Vec3) -> Option<Command> {
+        let dir = Vec3::new(wish.x, 0.0, wish.z).normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return None;
+        }
+        let r = crate::res() as f32;
+        let (lo, hi) = pl.body_box();
+        let reach = dir * 0.4 * r; // 4 cm ahead
+        let probe = (lo + reach + Vec3::Y * (crate::player::STEP_UP_BODY as f32 * r + 0.1), hi + reach);
+        let id = self.rigid.body_in_box(probe.0, probe.1)?;
+        let (fa, fb) = pl.feet_box();
+        if self.rigid.body_in_box(fa, fb) == Some(id) {
+            return None;
+        }
+        // lean on it in the middle of where the two overlap in height
+        let (blo, bhi) = self.bodies.iter().find(|b| b.id == id)?.world_aabb();
+        let y = (lo.y.max(blo.y) + hi.y.min(bhi.y)) * 0.5;
+        let half = (hi.x - lo.x) * 0.5;
+        let at = Vec3::new(pl.pos.x, y, pl.pos.z) + dir * half;
+        let speed = wish.length() * crate::voxel_size_m();
+        Some(Command::Push { body: id, at, dir, speed })
+    }
+
+    /// Add a body (tests, scripted scenes); returns its new id.
+    pub fn spawn_body(&mut self, mut b: crate::body::VoxelBody) -> u64 {
+        b.id = self.next_body;
+        self.next_body += 1;
+        let id = b.id;
+        self.bodies.push(b);
+        id
+    }
+
+    /// Material counts of all moving bodies (for the material balance).
+    pub fn body_material_counts(&self) -> std::collections::HashMap<MaterialId, u64> {
+        let mut out = std::collections::HashMap::new();
+        for b in &self.bodies {
+            for (m, n) in b.material_counts() {
+                *out.entry(m).or_insert(0) += n;
+            }
+        }
+        out
+    }
+
+    /// Integer state digest: tick + revision + world content hash.
+    pub fn digest(&self) -> u64 {
+        let mut h = self.world.content_hash();
+        h ^= self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= self.world.revision.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        for b in &self.bodies {
+            h = h.rotate_left(7) ^ b.digest();
+        }
+        h ^= self.water.state_hash().rotate_left(13);
+        h ^= self.fire.state_hash().rotate_left(29);
+        h
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replay file format (plain text, one command per line):
+//   tick seq edit op_id material shape args...
+//   shape: cell x y z | sphere x y z r | box x0 y0 z0 x1 y1 z1
+//   tick seq undo op_id target
+//   tick seq push body x y z dx dy dz speed
+//   tick seq explode op_id x y z radius
+//   tick seq ignite x y z
+//   tick seq focus x y z
+//   tick seq stamp op_id x y z sx sy sz runs (count material)...
+// ---------------------------------------------------------------------------
+
+pub fn write_replay(cmds: &[TimedCommand]) -> String {
+    let mut s = String::from("# voxel-engine replay v1\n");
+    for c in cmds {
+        let (op_id, shape, material) = match &c.cmd {
+            Command::Edit { op_id, shape, material } => (op_id, shape, material),
+            Command::Undo { op_id, target } => {
+                let _ = writeln!(s, "{} {} undo {} {}", c.tick, c.seq, op_id, target);
+                continue;
+            }
+            Command::Push { body, at, dir, speed } => {
+                let _ = writeln!(s, "{} {} push {} {} {} {} {} {} {} {}", c.tick, c.seq, body, at.x, at.y, at.z, dir.x, dir.y, dir.z, speed);
+                continue;
+            }
+            Command::Hold { body, target } => {
+                let _ = writeln!(s, "{} {} hold {} {} {} {}", c.tick, c.seq, body, target.x, target.y, target.z);
+                continue;
+            }
+            Command::Throw { body, dir, speed } => {
+                let _ = writeln!(s, "{} {} throw {} {} {} {} {}", c.tick, c.seq, body, dir.x, dir.y, dir.z, speed);
+                continue;
+            }
+            Command::Object { op_id, at, lift } => {
+                let _ = writeln!(s, "{} {} object {} {} {} {} {}", c.tick, c.seq, op_id, at.x, at.y, at.z, *lift as u8);
+                continue;
+            }
+            Command::Explode { op_id, center, radius } => {
+                let _ = writeln!(s, "{} {} explode {} {} {} {} {}", c.tick, c.seq, op_id, center.x, center.y, center.z, radius);
+                continue;
+            }
+            Command::Ignite { at } => {
+                let _ = writeln!(s, "{} {} ignite {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
+                continue;
+            }
+            Command::Focus { at } => {
+                let _ = writeln!(s, "{} {} focus {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
+                continue;
+            }
+            Command::SprayWater { from, dir } => {
+                let _ = writeln!(s, "{} {} spray {} {} {} {} {} {}", c.tick, c.seq, from.x, from.y, from.z, dir.x, dir.y, dir.z);
+                continue;
+            }
+            Command::Stamp { op_id, at, prefab } => {
+                let z = prefab.size;
+                let runs = prefab.runs();
+                let _ = write!(s, "{} {} stamp {} {} {} {} {} {} {} {}", c.tick, c.seq, op_id, at.x, at.y, at.z, z.x, z.y, z.z, runs.len());
+                for (n, m) in runs {
+                    let _ = write!(s, " {n} {m}");
+                }
+                s.push('\n');
+                continue;
+            }
+        };
+        let _ = write!(s, "{} {} edit {} {} ", c.tick, c.seq, op_id, material);
+        let _ = match shape {
+            EditShape::Cell(p) => writeln!(s, "cell {} {} {}", p.x, p.y, p.z),
+            EditShape::Sphere { center: p, radius } => writeln!(s, "sphere {} {} {} {}", p.x, p.y, p.z, radius),
+            EditShape::Box { min, max } => {
+                writeln!(s, "box {} {} {} {} {} {}", min.x, min.y, min.z, max.x, max.y, max.z)
+            }
+        };
+    }
+    s
+}
+
+/// Save header written by the demo:
+/// `# seed <seed> gen-v<version> place-support=<0|1> res=<cells per 10 cm>`.
+pub fn save_header(seed: u32, support_on_place: bool) -> String {
+    format!("# seed {seed} gen-v{} place-support={} res={}\n", crate::gen::GENERATOR_VERSION, support_on_place as u8, crate::res())
+}
+
+/// The run option stored in the header (absent = off).
+pub fn save_support_on_place(text: &str) -> bool {
+    text.lines().find(|l| l.starts_with("# seed ")).is_some_and(|l| l.contains("place-support=1"))
+}
+
+/// Check a save against the running generator. A save from another
+/// generator version would replay onto a different world, so it is refused
+/// with an explanation and the file is left untouched.
+pub fn check_save_header(text: &str) -> Result<u32, String> {
+    let line = text.lines().find(|l| l.starts_with("# seed ")).ok_or("no save header (seed / generator version)")?;
+    let t: Vec<&str> = line.split_whitespace().collect();
+    let seed: u32 = t.get(2).and_then(|v| v.parse().ok()).ok_or("cannot read the seed in the header")?;
+    let ver: u32 = t.get(3).and_then(|v| v.strip_prefix("gen-v")).and_then(|v| v.parse().ok()).ok_or("cannot read the generator version in the header")?;
+    if ver != crate::gen::GENERATOR_VERSION {
+        return Err(format!("unsupported save: generator v{ver}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
+    }
+    // edits are stored in cells, so a save only replays at its own voxel size (absent = 10 cm)
+    let res: i32 = t.iter().find_map(|v| v.strip_prefix("res=")).and_then(|v| v.parse().ok()).unwrap_or(1);
+    if res != crate::res() {
+        return Err(format!(
+            "the save was made with {:.1} cm voxels, now {:.1} cm; open it with `--res {res}` (the file was not changed)",
+            10.0 / res as f32,
+            10.0 / crate::res() as f32
+        ));
+    }
+    Ok(seed)
+}
+
+pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
+    let mut out = vec![];
+    for (ln, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let t: Vec<&str> = line.split_whitespace().collect();
+        let err = |m: &str| format!("line {}: {m}: {line}", ln + 1);
+        if t.len() == 5 && t[2] == "undo" {
+            let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
+            out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd: Command::Undo { op_id: n(3)?, target: n(4)? } });
+            continue;
+        }
+        if t.len() == 8 && t[2] == "object" {
+            let n = |i: usize| t[i].parse::<i64>().map_err(|_| err("bad int"));
+            let at = IVec3::new(n(4)? as i32, n(5)? as i32, n(6)? as i32);
+            out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Object { op_id: n(3)? as u64, at, lift: n(7)? != 0 } });
+            continue;
+        }
+        if t.len() == 9 && t[2] == "spray" {
+            let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
+            let v = |i: usize| -> Result<Vec3, String> { Ok(Vec3::new(f(i)?, f(i + 1)?, f(i + 2)?)) };
+            out.push(TimedCommand {
+                tick: t[0].parse().map_err(|_| err("bad tick"))?,
+                seq: t[1].parse().map_err(|_| err("bad sequence"))?,
+                cmd: Command::SprayWater { from: v(3)?, dir: v(6)? },
+            });
+            continue;
+        }
+        if t.len() == 6 && t[2] == "focus" {
+            let n = |i: usize| t[i].parse::<i64>().map_err(|_| err("bad int"));
+            out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Focus { at: IVec3::new(n(3)? as i32, n(4)? as i32, n(5)? as i32) } });
+            continue;
+        }
+        if t.len() == 6 && t[2] == "ignite" {
+            let n = |i: usize| t[i].parse::<i64>().map_err(|_| err("bad int"));
+            out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Ignite { at: IVec3::new(n(3)? as i32, n(4)? as i32, n(5)? as i32) } });
+            continue;
+        }
+        if t.len() >= 11 && t[2] == "stamp" {
+            let n = |i: usize| t.get(i).ok_or(err("missing field"))?.parse::<i64>().map_err(|_| err("bad int"));
+            let at = IVec3::new(n(4)? as i32, n(5)? as i32, n(6)? as i32);
+            let size = IVec3::new(n(7)? as i32, n(8)? as i32, n(9)? as i32);
+            let count = n(10)? as usize;
+            if t.len() != 11 + 2 * count {
+                return Err(err("stamp: wrong number of runs"));
+            }
+            let runs: Vec<(u32, MaterialId)> = (0..count).map(|k| Ok((n(11 + 2 * k)? as u32, n(12 + 2 * k)? as MaterialId))).collect::<Result<_, String>>()?;
+            let prefab = crate::prefab::Prefab::from_runs(size, &runs).map_err(|e| err(&e))?;
+            out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Stamp { op_id: n(3)? as u64, at, prefab: prefab.into() } });
+            continue;
+        }
+        if t.len() == 8 && t[2] == "explode" {
+            let n = |i: usize| t[i].parse::<i64>().map_err(|_| err("bad int"));
+            let center = IVec3::new(n(4)? as i32, n(5)? as i32, n(6)? as i32);
+            let radius = t[7].parse::<f32>().map_err(|_| err("bad radius"))?;
+            out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Explode { op_id: n(3)? as u64, center, radius } });
+            continue;
+        }
+        if t.len() == 11 && t[2] == "push" {
+            let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
+            let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
+            let v = |i: usize| -> Result<Vec3, String> { Ok(Vec3::new(f(i)?, f(i + 1)?, f(i + 2)?)) };
+            out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd: Command::Push { body: n(3)?, at: v(4)?, dir: v(7)?, speed: f(10)? } });
+            continue;
+        }
+        if (t.len() == 7 && t[2] == "hold") || (t.len() == 8 && t[2] == "throw") {
+            let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
+            let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
+            let v = |i: usize| -> Result<Vec3, String> { Ok(Vec3::new(f(i)?, f(i + 1)?, f(i + 2)?)) };
+            let cmd = if t[2] == "hold" { Command::Hold { body: n(3)?, target: v(4)? } } else { Command::Throw { body: n(3)?, dir: v(4)?, speed: f(7)? } };
+            out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd });
+            continue;
+        }
+        if t.len() < 6 || t[2] != "edit" {
+            return Err(err("expected `tick seq edit op material shape ...`"));
+        }
+        let num = |i: usize| -> Result<i64, String> { t.get(i).ok_or(err("missing field"))?.parse::<i64>().map_err(|_| err("bad int")) };
+        let tick = num(0)? as u64;
+        let seq = num(1)? as u32;
+        let op_id = num(3)? as u64;
+        let material = num(4)? as MaterialId;
+        let iv = |i: usize| -> Result<IVec3, String> { Ok(IVec3::new(num(i)? as i32, num(i + 1)? as i32, num(i + 2)? as i32)) };
+        let shape = match t[5] {
+            "cell" => EditShape::Cell(iv(6)?),
+            "sphere" => EditShape::Sphere { center: iv(6)?, radius: t.get(9).ok_or(err("missing radius"))?.parse().map_err(|_| err("bad radius"))? },
+            "box" => EditShape::Box { min: iv(6)?, max: iv(9)? },
+            _ => return Err(err("unknown shape")),
+        };
+        out.push(TimedCommand { tick, seq, cmd: Command::Edit { op_id, shape, material } });
+    }
+    Ok(out)
+}
+
+/// Headless run: generate world from params, replay commands for `ticks`.
+pub fn run_headless(world: World, cmds: &[TimedCommand], ticks: u64) -> Sim {
+    let mut sim = Sim::new(world);
+    for c in cmds {
+        sim.submit_timed(c.clone());
+    }
+    for _ in 0..ticks {
+        sim.step();
+    }
+    sim
+}
+
+/// A deterministic sample: a quarry scene with digs and placements.
+pub fn sample_commands(seed: u64, n: usize, area: IVec3, base_y: i32) -> Vec<TimedCommand> {
+    sample_commands_res(seed, n, area, base_y, 1)
+}
+
+/// `sample_commands` with brush sizes and height jitter in 10 cm units × `res`.
+pub fn sample_commands_res(seed: u64, n: usize, area: IVec3, base_y: i32, res: i32) -> Vec<TimedCommand> {
+    let mut rng = crate::rng::Rng::new(seed);
+    let r = res as f32;
+    (0..n)
+        .map(|i| {
+            let c = IVec3::new(rng.range_i32(8, area.x - 8), base_y + rng.range_i32(-10, 10) * res, rng.range_i32(8, area.z - 8));
+            let dig = !rng.next_u32().is_multiple_of(3);
+            TimedCommand {
+                tick: (i as u64) * 3,
+                seq: 0,
+                cmd: Command::Edit {
+                    op_id: i as u64 + 1,
+                    shape: EditShape::Sphere { center: c, radius: (2.0 + rng.f32() * 4.0) * r },
+                    material: if dig { 0 } else { 1 + (rng.next_u32() % 7) as MaterialId },
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen::{generate_world, GenParams};
+
+    fn small() -> GenParams {
+        GenParams { chunks: IVec3::new(3, 6, 3), ..Default::default() }
+    }
+
+    /// Same record, three runs, identical integer digest.
+    #[test]
+    fn same_record_same_digest() {
+        let p = small();
+        let cmds = sample_commands(7, 150, p.chunks * 32, 110);
+        let d: Vec<u64> = (0..3).map(|_| run_headless(generate_world(&p), &cmds, 600).digest()).collect();
+        assert_eq!(d[0], d[1]);
+        assert_eq!(d[1], d[2]);
+    }
+
+    /// 30 Hz vs 144 Hz presentation → same applied order and tick count.
+    #[test]
+    fn variable_presentation_same_ticks() {
+        let p = small();
+        let cmds = sample_commands(3, 40, p.chunks * 32, 110);
+        let run = |hz: f64| {
+            let mut sim = Sim::new(generate_world(&p));
+            for c in &cmds {
+                sim.submit_timed(c.clone());
+            }
+            let mut clock = FixedClock::default();
+            // 10 s of presentation at `hz`
+            let frames = (10.0 * hz) as u32;
+            for _ in 0..frames {
+                let (n, _) = clock.advance(1.0 / hz);
+                for _ in 0..n {
+                    sim.step();
+                }
+            }
+            // flush to exactly 600 ticks
+            while sim.tick < 600 {
+                sim.step();
+            }
+            (sim.tick, sim.log.clone(), sim.digest())
+        };
+        let a = run(30.0);
+        let b = run(144.0);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, b.2);
+    }
+
+    /// A 250 ms stall runs at most 4 catch-up steps and records the rest.
+    #[test]
+    fn stall_is_clamped() {
+        let mut c = FixedClock::default();
+        let (n, _) = c.advance(0.250);
+        assert_eq!(n, MAX_CATCHUP_STEPS);
+        assert!(c.dropped_time > 0.15 && c.dropped_time < 0.2, "dropped {}", c.dropped_time);
+        assert_eq!(c.frames_with_drop, 1);
+    }
+
+    /// A tall trunk cut straight through tips over as if notched: it lies
+    /// on the ground within three seconds.
+    #[test]
+    fn a_cut_trunk_falls_over_soon() {
+        let mut w = World::with_chunks(IVec3::new(6, 6, 6));
+        w.fill_box(IVec3::ZERO, IVec3::new(192, 8, 192), crate::material::ids::STONE);
+        w.fill_box(IVec3::new(92, 8, 92), IVec3::new(100, 150, 100), crate::material::ids::LOG);
+        let mut sim = Sim::new(w);
+        sim.submit(Command::Edit {
+            op_id: 1,
+            shape: EditShape::Box { min: IVec3::new(90, 12, 90), max: IVec3::new(102, 14, 102) },
+            material: crate::world::AIR,
+        });
+        for _ in 0..180 {
+            sim.step();
+        }
+        let b = sim.bodies.iter().max_by_key(|b| b.solid).expect("the trunk came loose");
+        let tilt = (b.rot * Vec3::Y).y.clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(tilt > 60.0, "tilted only {tilt:.0} degrees after 3 s");
+    }
+
+    #[test]
+    fn replay_roundtrip() {
+        let p = small();
+        let cmds = sample_commands(11, 20, p.chunks * 32, 100);
+        let text = write_replay(&cmds);
+        assert_eq!(parse_replay(&text).unwrap(), cmds);
+        assert!(parse_replay("0 0 edit 1 2 blob 1 2 3").is_err());
+        let push =
+            vec![TimedCommand { tick: 7, seq: 3, cmd: Command::Push { body: 4, at: Vec3::new(10.25, 3.1, -2.0), dir: Vec3::new(0.6, 0.0, 0.8), speed: 1.3 } }];
+        assert_eq!(parse_replay(&write_replay(&push)).unwrap(), push);
+        let hold = vec![
+            TimedCommand { tick: 8, seq: 0, cmd: Command::Hold { body: 4, target: Vec3::new(1.5, -2.25, 30.0) } },
+            TimedCommand { tick: 9, seq: 1, cmd: Command::Throw { body: 4, dir: Vec3::new(0.0, 0.6, 0.8), speed: 9.5 } },
+            TimedCommand { tick: 9, seq: 2, cmd: Command::Object { op_id: 12, at: IVec3::new(-3, 40, 7), lift: true } },
+            TimedCommand { tick: 10, seq: 0, cmd: Command::Object { op_id: 13, at: IVec3::new(5, 41, 9), lift: false } },
+            TimedCommand { tick: 11, seq: 0, cmd: Command::Explode { op_id: 14, center: IVec3::new(-5, 20, 3), radius: 12.5 } },
+            TimedCommand { tick: 11, seq: 1, cmd: Command::Ignite { at: IVec3::new(-5, 20, 3) } },
+            TimedCommand { tick: 11, seq: 2, cmd: Command::SprayWater { from: Vec3::new(2.5, -0.125, 4.0), dir: Vec3::new(0.0, 1.0, -0.5) } },
+            TimedCommand {
+                tick: 12,
+                seq: 0,
+                cmd: Command::Stamp {
+                    op_id: 15,
+                    at: IVec3::new(4, -2, 9),
+                    prefab: crate::prefab::Prefab::from_runs(IVec3::new(2, 3, 1), &[(2, 0), (3, 7), (1, 1)]).unwrap().into(),
+                },
+            },
+        ];
+        assert_eq!(parse_replay(&write_replay(&hold)).unwrap(), hold);
+    }
+
+    /// Soft material is blown out further than stone, water and air are
+    /// left alone, and hardness 1 is never blown out.
+    #[test]
+    fn a_blast_takes_soft_material_further_than_stone() {
+        use crate::material::ids::*;
+        let mut w = World::with_chunks(IVec3::new(2, 2, 2));
+        // stone below y 32, dirt above, a pocket of water in the dirt
+        w.fill_box(IVec3::ZERO, IVec3::new(64, 32, 64), STONE);
+        w.fill_box(IVec3::new(0, 32, 0), IVec3::new(64, 64, 64), DIRT);
+        w.fill_box(IVec3::new(30, 40, 30), IVec3::new(34, 44, 34), WATER);
+        let c = IVec3::new(32, 32, 32);
+        let blown = blast_cells(&w, 1, c, 20.0);
+        let reach = |m: MaterialId| blown.iter().filter(|b| b.1 == m).map(|b| (b.0 - c).as_vec3().length()).fold(0.0f32, f32::max);
+        assert!(reach(DIRT) > 18.0, "dirt to {}", reach(DIRT));
+        assert!(reach(STONE) < 12.0 && reach(STONE) > 6.0, "stone to {}", reach(STONE));
+        assert!(blown.iter().all(|b| b.1 != WATER));
+        // the same op gives the same crater, another op a different edge
+        assert_eq!(blown, blast_cells(&w, 1, c, 20.0));
+        assert_ne!(blown, blast_cells(&w, 2, c, 20.0));
+        assert!(blast_cells(&w, 1, c, 0.0).is_empty() && blast_cells(&w, 1, c, f32::NAN).is_empty());
+        assert_eq!(blast_reach(1.0), 0.0);
+    }
+
+    /// A blast at the foot of a post brings down the deck on it, throws a
+    /// loose crate away from it, is undone like an edit and replays to the
+    /// same digest.
+    #[test]
+    fn a_blast_brings_down_a_deck_throws_pieces_and_replays() {
+        use crate::material::ids::*;
+        let make = || {
+            let mut w = World::with_chunks(IVec3::new(4, 4, 4));
+            w.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), STONE);
+            w.fill_box(IVec3::new(60, 8, 60), IVec3::new(64, 40, 64), LOG);
+            w.fill_box(IVec3::new(50, 40, 50), IVec3::new(74, 42, 74), PLANKS);
+            w
+        };
+        let mut sim = Sim::new(make());
+        let crate_cells: Vec<(IVec3, MaterialId)> = (0..27).map(|i| (IVec3::new(70 + i % 3, 8 + i / 3 % 3, 61 + i / 9), PLANKS)).collect();
+        let before = sim.world.content_hash();
+        sim.submit(Command::Explode { op_id: 1, center: IVec3::new(62, 10, 62), radius: 6.0 });
+        sim.step();
+        // the post is cut, so the deck and the post above the cut come loose
+        assert_eq!(sim.world.material(IVec3::new(61, 10, 61)), AIR);
+        assert_eq!(sim.world.material(IVec3::new(62, 2, 62)), STONE, "stone under a small blast stays");
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert!(sim.bodies.iter().any(|b| b.solid > 600), "the deck fell: {:?}", sim.bodies.iter().map(|b| b.solid).collect::<Vec<_>>());
+        assert!(sim.counters.crumbled_parts == 0, "blast chips are not counted as crumbled parts");
+
+        // replay from the log
+        let again = run_headless(make(), &parse_replay(&write_replay(&sim.log)).unwrap(), sim.tick);
+        assert_eq!(again.digest(), sim.digest());
+
+        // undo puts the blown cells back
+        let mut sim = Sim::new(make());
+        sim.submit(Command::Explode { op_id: 1, center: IVec3::new(30, 7, 30), radius: 5.0 });
+        sim.step();
+        assert_ne!(sim.world.content_hash(), before);
+        sim.submit(Command::Undo { op_id: 2, target: 1 });
+        sim.step();
+        assert_eq!(sim.world.content_hash(), before);
+
+        // a loose crate next to a blast flies away from it
+        let mut sim = Sim::new(make());
+        let id = sim.spawn_body(crate::body::VoxelBody::from_world_cells(0, &crate_cells));
+        for _ in 0..30 {
+            sim.step();
+        }
+        let x0 = sim.bodies.iter().find(|b| b.id == id).unwrap().pos.x;
+        sim.submit(Command::Explode { op_id: 1, center: IVec3::new(66, 9, 62), radius: 3.0 });
+        for _ in 0..20 {
+            sim.step();
+        }
+        let b = sim.bodies.iter().find(|b| b.id == id).expect("the crate is still whole");
+        assert!(b.pos.x > x0 + 2.0, "crate moved from {x0} to {}", b.pos.x);
+    }
+
+    /// A copied post and deck stamped elsewhere, turned: the copy is in the
+    /// world, air in the prefab keeps what was there, undo removes it and the
+    /// log replays to the same digest.
+    #[test]
+    fn a_stamped_prefab_is_placed_undone_and_replayed() {
+        use crate::material::ids::*;
+        use crate::prefab::Prefab;
+        let make = || {
+            let mut w = World::with_chunks(IVec3::new(4, 4, 4));
+            w.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), STONE);
+            w.fill_box(IVec3::new(20, 8, 20), IVec3::new(22, 20, 22), LOG);
+            w.fill_box(IVec3::new(16, 20, 20), IVec3::new(26, 21, 22), PLANKS);
+            w
+        };
+        let mut sim = Sim::new(make());
+        let (p, off) = Prefab::extract(&sim.world, IVec3::new(10, 8, 10), IVec3::new(30, 30, 30)).unwrap().trimmed();
+        assert_eq!(off, IVec3::new(6, 0, 10));
+        let p = std::sync::Arc::new(p.rotated_y(1));
+        let before = sim.world.content_hash();
+        let at = IVec3::new(80, 8, 80);
+        sim.submit(Command::Stamp { op_id: 1, at, prefab: p.clone() });
+        sim.step();
+        let placed = p.cells_at(at);
+        assert!(placed.iter().all(|&(c, m)| sim.world.material(c) == m));
+        assert_eq!(sim.world.material(at + IVec3::new(0, 0, 0)), AIR, "air in the prefab stays air");
+        assert!(sim.bodies.is_empty(), "the copy stands on its post");
+        sim.submit(Command::Stamp { op_id: 1, at, prefab: p.clone() }); // duplicate id
+        sim.step();
+        assert_eq!(sim.counters.commands_duplicate, 1);
+        let again = run_headless(make(), &parse_replay(&write_replay(&sim.log)).unwrap(), sim.tick);
+        assert_eq!(again.digest(), sim.digest());
+        sim.submit(Command::Undo { op_id: 2, target: 1 });
+        sim.step();
+        assert_eq!(sim.world.content_hash(), before);
+    }
+
+    /// Save = replay log. Rebuilding from the log reproduces the exact state at
+    /// the same tick, including parts that detached and fell mid-way.
+    #[test]
+    fn save_load_roundtrip_with_falling_parts() {
+        use crate::material::ids::*;
+        let p = GenParams { chunks: IVec3::new(3, 6, 3), trees: false, bridge: false, ..Default::default() };
+        let mut live = Sim::new(generate_world(&p));
+        // a pillar standing on the ground with a deck on top; then cut the pillar
+        let (g, _) = crate::gen::column(&p, 42, 42);
+        live.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(40, g, 40), max: IVec3::new(44, g + 40, 44) }, material: LOG });
+        live.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: IVec3::new(30, g + 40, 30), max: IVec3::new(54, g + 43, 54) }, material: PLANKS });
+        for _ in 0..5 {
+            live.step();
+        }
+        assert_eq!(live.counters.detached_clusters, 0);
+        live.submit(Command::Edit { op_id: 3, shape: EditShape::Box { min: IVec3::new(39, g + 10, 39), max: IVec3::new(45, g + 13, 45) }, material: AIR });
+        for _ in 0..8 {
+            live.step(); // stop mid-fall: the body is still moving when we "save"
+        }
+        assert!(!live.bodies.is_empty(), "part should still be falling");
+        assert!(live.counters.detached_clusters >= 1, "expected something to fall");
+        let text = write_replay(&live.log);
+        let cmds = parse_replay(&text).unwrap();
+        let loaded = run_headless(generate_world(&p), &cmds, live.tick);
+        assert_eq!(loaded.tick, live.tick);
+        assert_eq!(loaded.world.revision, live.world.revision);
+        assert_eq!(loaded.digest(), live.digest());
+        assert_eq!(loaded.bodies.len(), live.bodies.len());
+    }
+
+    /// Undo runs give back the recorded cells in order, much smaller.
+    #[test]
+    fn undo_runs_round_trip() {
+        let mut w = World::new();
+        w.ensure_chunk(IVec3::ZERO);
+        w.ensure_chunk(IVec3::new(1, 0, 0));
+        w.apply_edit(1, EditShape::Box { min: IVec3::new(0, 0, 0), max: IVec3::new(64, 20, 32) }, 1);
+        let (_, cs) = w.apply_edit(2, EditShape::Sphere { center: IVec3::new(30, 15, 16), radius: 9.5 }, 0);
+        assert!(cs.cells().count() > 1000);
+        let runs = UndoRuns::new(&cs.runs);
+        assert!(runs.cells().eq(cs.cells()));
+        let cell_bytes = cs.cells().count() * std::mem::size_of::<(IVec3, MaterialId, MaterialId)>();
+        println!("undo: {} cells, {cell_bytes} bytes as cells, {} as runs", cs.cells().count(), runs.bytes());
+        assert!(runs.bytes() * 4 < cell_bytes);
+    }
+
+    /// Undo restores exactly the previous content, is idempotent, and replays.
+    #[test]
+    fn undo_restores_and_replays() {
+        let p = GenParams { chunks: IVec3::new(3, 6, 3), trees: false, bridge: false, ..Default::default() };
+        let mut sim = Sim::new(generate_world(&p));
+        let before = sim.world.content_hash();
+        // a dry spot well above the water level (water would flow into the hole and
+        // legitimately keep the undo from restoring the exact old content)
+        let (x, z, g) = (10..86)
+            .flat_map(|x| (10..86).map(move |z| (x, z)))
+            .map(|(x, z)| (x, z, crate::gen::column(&p, x, z).0))
+            .find(|&(_, _, g)| g > p.water_level + 20)
+            .expect("dry column");
+        sim.submit(Command::Edit { op_id: 1, shape: EditShape::Sphere { center: IVec3::new(x, g, z), radius: 7.0 }, material: 0 });
+        sim.step();
+        assert_ne!(sim.world.content_hash(), before);
+        sim.submit(Command::Undo { op_id: 2, target: 1 });
+        sim.submit(Command::Undo { op_id: 2, target: 1 }); // duplicate id
+        sim.submit(Command::Undo { op_id: 3, target: 1 }); // nothing left to undo
+        sim.step();
+        assert_eq!(sim.world.content_hash(), before);
+        assert_eq!(sim.counters.commands_duplicate, 1);
+        assert_eq!(sim.counters.commands_rejected, 1);
+        let cmds = parse_replay(&write_replay(&sim.log)).unwrap();
+        assert_eq!(cmds, sim.log);
+        let again = run_headless(generate_world(&p), &cmds, sim.tick);
+        assert_eq!(again.digest(), sim.digest());
+    }
+
+    /// An older generator's save is refused with a reason.
+    #[test]
+    fn old_save_is_refused() {
+        let ok = format!(
+            "{}0 0 edit 1 0 cell 1 2 3
+",
+            save_header(7, true)
+        );
+        assert_eq!(check_save_header(&ok), Ok(7));
+        let old = "# seed 7 gen-v1
+0 0 edit 1 0 cell 1 2 3
+";
+        let e = check_save_header(old).unwrap_err();
+        assert!(e.contains("v1"), "{e}");
+        assert!(check_save_header("0 0 edit 1 0 cell 1 2 3").is_err());
+        // another voxel size: refused with the flag to use
+        let fine = ok.replace("res=1", "res=4");
+        let e = check_save_header(&fine).unwrap_err();
+        assert!(e.contains("--res 4"), "{e}");
+    }
+
+    /// Optional rule: unsupported placed builds fall; default keeps them (sandbox).
+    #[test]
+    fn support_on_place_option() {
+        use crate::material::ids::*;
+        let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, bridge: false, ..Default::default() };
+        let (g, _) = crate::gen::column(&p, 48, 48);
+        let float = EditShape::Box { min: IVec3::new(46, g + 30, 46), max: IVec3::new(50, g + 33, 50) };
+        for on in [false, true] {
+            let mut sim = Sim::new(generate_world(&p));
+            sim.support_on_place = on;
+            sim.submit(Command::Edit { op_id: 1, shape: float, material: PLANKS });
+            for _ in 0..240 {
+                sim.step();
+            }
+            let still_up = sim.world.material(IVec3::new(47, g + 31, 47)) == PLANKS;
+            assert_eq!(still_up, !on, "support_on_place = {on}");
+        }
+        assert!(save_support_on_place(&save_header(1, true)));
+        assert!(!save_support_on_place(&save_header(1, false)));
+    }
+
+    const TOP: i32 = 200;
+    const DECK: u64 = 88 * 88 * 4;
+    /// Cells of one 2 × 2 pillar between the cut and the deck.
+    const STUB: u64 = 2 * 2 * 19;
+
+    /// An 88 × 88 plank deck on 2 × 2 log pillars: its support search needs
+    /// about two ticks' worth of work.
+    fn deck_scene(legs: &[(i32, i32)]) -> (GenParams, Sim) {
+        use crate::material::ids::*;
+        let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, bridge: false, ..Default::default() };
+        let mut sim = Sim::new(generate_world(&p));
+        let hill = (4..92).flat_map(|x| (4..92).map(move |z| (x, z))).map(|(x, z)| crate::gen::column(&p, x, z).0).max().unwrap();
+        assert!(hill < TOP - 25, "the deck clears the ground ({hill})");
+        for (k, &(x, z)) in legs.iter().enumerate() {
+            let (g, _) = crate::gen::column(&p, x, z);
+            sim.submit(Command::Edit {
+                op_id: 1 + k as u64,
+                shape: EditShape::Box { min: IVec3::new(x, g, z), max: IVec3::new(x + 2, TOP, z + 2) },
+                material: LOG,
+            });
+        }
+        sim.submit(Command::Edit { op_id: 100, shape: EditShape::Box { min: IVec3::new(4, TOP, 4), max: IVec3::new(92, TOP + 4, 92) }, material: PLANKS });
+        sim.step();
+        (p, sim)
+    }
+
+    fn cut(sim: &mut Sim, op_id: u64, (x, z): (i32, i32)) {
+        sim.submit(Command::Edit {
+            op_id,
+            shape: EditShape::Box { min: IVec3::new(x, TOP - 20, z), max: IVec3::new(x + 2, TOP - 19, z + 2) },
+            material: crate::world::AIR,
+        });
+    }
+
+    fn deck_cell(sim: &Sim) -> MaterialId {
+        sim.world.material(IVec3::new(60, TOP + 1, 70))
+    }
+
+    /// A part too big for one tick's search stays in the terrain until the
+    /// search is done, then falls whole.
+    #[test]
+    fn big_part_falls_over_several_ticks() {
+        use crate::material::ids::*;
+        let (_, mut sim) = deck_scene(&[(47, 47)]);
+        cut(&mut sim, 200, (47, 47));
+        sim.step();
+        assert_eq!(sim.counters.detached_clusters, 0, "more work than one tick");
+        assert_eq!(deck_cell(&sim), PLANKS, "stays in the terrain while pending");
+        let mut ticks = 1;
+        while sim.counters.detached_clusters == 0 {
+            sim.step();
+            ticks += 1;
+            assert!(ticks < 30, "never finished: {:?} jobs {} log {}", sim.counters, sim.support_jobs.len(), sim.log.len());
+        }
+        assert_eq!(sim.counters.detached_cells, DECK + STUB);
+        assert_eq!(sim.bodies.len(), 1);
+        assert_eq!(deck_cell(&sim), AIR);
+        assert!(sim.support_jobs.is_empty());
+        assert!(sim.counters.max_support_wait_ticks >= 1, "waited {}", sim.counters.max_support_wait_ticks);
+        println!("deck fell {ticks} ticks after the cut");
+    }
+
+    /// The same deck on a second pillar stays.
+    #[test]
+    fn anchored_part_of_same_size_stays() {
+        use crate::material::ids::*;
+        let (_, mut sim) = deck_scene(&[(47, 47), (10, 80)]);
+        cut(&mut sim, 200, (47, 47));
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert_eq!(sim.counters.detached_clusters, 0);
+        assert_eq!(deck_cell(&sim), PLANKS);
+        assert!(sim.support_jobs.is_empty());
+    }
+
+    /// A pillar built while the search runs holds the deck.
+    #[test]
+    fn support_added_mid_search() {
+        use crate::material::ids::*;
+        let (p, mut sim) = deck_scene(&[(47, 47)]);
+        cut(&mut sim, 200, (47, 47));
+        sim.step();
+        assert!(!sim.support_jobs.is_empty());
+        let (g, _) = crate::gen::column(&p, 80, 20);
+        sim.submit(Command::Edit { op_id: 201, shape: EditShape::Box { min: IVec3::new(80, g, 20), max: IVec3::new(82, TOP, 22) }, material: LOG });
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert_eq!(sim.counters.detached_clusters, 0);
+        assert_eq!(deck_cell(&sim), PLANKS);
+    }
+
+    /// Cutting the last pillar while the first search runs: the deck falls
+    /// once, as one body (no cell owned twice).
+    #[test]
+    fn last_leg_cut_mid_search() {
+        use crate::material::ids::*;
+        let (_, mut sim) = deck_scene(&[(47, 47), (10, 80)]);
+        cut(&mut sim, 200, (47, 47));
+        sim.step();
+        cut(&mut sim, 201, (10, 80));
+        for _ in 0..40 {
+            sim.step();
+        }
+        assert_eq!(sim.counters.detached_clusters, 1);
+        assert_eq!(sim.counters.detached_cells, DECK + 2 * STUB);
+        assert_eq!(sim.bodies.len(), 1);
+        assert_eq!(deck_cell(&sim), AIR);
+    }
+
+    /// A checkpoint taken mid-search loads into the same future: the part
+    /// falls on the same tick with the same world.
+    #[test]
+    fn checkpoint_mid_search() {
+        let (p, mut sim) = deck_scene(&[(47, 47)]);
+        cut(&mut sim, 200, (47, 47));
+        sim.step();
+        assert!(!sim.support_jobs.is_empty());
+        let bytes = crate::save::write_checkpoint(&sim, &p);
+        let (mut back, _) = crate::save::read_checkpoint(&bytes).unwrap();
+        assert_eq!(back.support_jobs.len(), sim.support_jobs.len());
+        for _ in 0..10 {
+            sim.step();
+            back.step();
+            assert_eq!(back.counters.detached_clusters, sim.counters.detached_clusters, "tick {}", sim.tick);
+            assert_eq!(back.world.revision, sim.world.revision);
+            assert_eq!(back.world.content_hash(), sim.world.content_hash());
+        }
+        assert_eq!(sim.counters.detached_clusters, 1);
+    }
+
+    /// A part over [`PUBLISH_AT_ONCE_CELLS`] is built in one tick and leaves
+    /// the world in the next; a checkpoint taken in between (the part
+    /// ready, still in the world) loads into the same future.
+    #[test]
+    fn checkpoint_with_a_part_ready() {
+        use crate::material::ids::*;
+        let (p, mut sim) = deck_scene(&[(47, 47)]);
+        sim.submit(Command::Edit { op_id: 101, shape: EditShape::Box { min: IVec3::new(4, TOP + 4, 4), max: IVec3::new(92, TOP + 8, 92) }, material: PLANKS });
+        sim.step();
+        cut(&mut sim, 200, (47, 47));
+        let mut ticks = 0;
+        while !sim.support_jobs.iter().any(|j| j.2.is_some()) {
+            sim.step();
+            ticks += 1;
+            assert!(ticks < 60, "never ready");
+        }
+        assert_eq!(sim.counters.detached_clusters, 0, "ready, not yet out of the world");
+        assert_eq!(deck_cell(&sim), PLANKS);
+        let bytes = crate::save::write_checkpoint(&sim, &p);
+        let (mut back, _) = crate::save::read_checkpoint(&bytes).unwrap();
+        assert!(back.support_jobs.iter().all(|j| j.2.is_some()));
+        sim.step();
+        back.step();
+        assert_eq!(sim.counters.detached_cells, 2 * DECK + STUB, "out of the world one tick later");
+        for _ in 0..10 {
+            assert_eq!(back.counters.detached_cells, sim.counters.detached_cells, "tick {}", sim.tick);
+            assert_eq!(back.world.content_hash(), sim.world.content_hash());
+            assert_eq!(back.digest(), sim.digest());
+            sim.step();
+            back.step();
+        }
+    }
+}
