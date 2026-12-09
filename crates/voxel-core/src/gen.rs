@@ -543,6 +543,108 @@ fn column_chunks(p: &GenParams, flora: Option<&Flora>, cx: i32, cz: i32, keep: i
     chunks
 }
 
+/// Kinds of work done in the background while the game runs, most urgent
+/// first. They share [`background_cores`]: a piece of work waits while
+/// more urgent work waits. The land the simulation loads next comes first
+/// (a column it needs that is not made yet is made on the simulation's own
+/// thread, in the middle of a tick), then the land drawn in fine cells
+/// round the eye (which shares those columns), then the distant levels,
+/// which always keep one core so they are never starved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Background {
+    /// The land the simulation loads next ([`crate::stream`]).
+    Ahead = 0,
+    /// The far land drawn in fine cells round the eye.
+    Near = 1,
+    /// The coarse levels of the distant land.
+    Coarse = 2,
+}
+
+thread_local! {
+    static BACKGROUND: std::cell::Cell<Option<Background>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` as background work of kind `kind`: the parallel maps it starts
+/// take their share of the cores by priority (see [`Background`]).
+pub fn as_background<R>(kind: Background, f: impl FnOnce() -> R) -> R {
+    let before = BACKGROUND.replace(Some(kind));
+    let r = f();
+    BACKGROUND.set(before);
+    r
+}
+
+#[derive(Default)]
+struct Cores {
+    busy: usize,
+    /// Waiting and running pieces of work of each kind.
+    waiting: [usize; 3],
+    running: [usize; 3],
+}
+
+static CORES: std::sync::Mutex<Cores> = std::sync::Mutex::new(Cores { busy: 0, waiting: [0; 3], running: [0; 3] });
+/// Per kind: woken one at a time, the most urgent waiting kind first (a
+/// crowd of waiters woken at every freed core would take the frame's core).
+static CORES_FREED: [std::sync::Condvar; 3] = [const { std::sync::Condvar::new() }; 3];
+
+/// Cores background work may use at once: half of them. The other half
+/// keeps the frame, the simulation (whose own parallel work takes every
+/// core for a moment) and the graphics driver's threads from waiting for a
+/// time slice: with all but two given away, fast flight over new land had
+/// a tick median of 7 ms and 15 dropped ticks in 20 s, with half 2 ms and 1.
+pub fn background_cores() -> usize {
+    (std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1)
+}
+
+/// One core for one piece of background work, until dropped.
+struct Permit(usize);
+
+impl Permit {
+    fn take(kind: Background) -> Self {
+        let k = kind as usize;
+        let cores = background_cores();
+        let mut c = CORES.lock().unwrap();
+        c.waiting[k] += 1;
+        loop {
+            let urgent_waits = c.waiting[..k].iter().any(|&n| n > 0);
+            // the coarse levels keep one core whatever else waits
+            let kept = kind == Background::Coarse && c.running[k] == 0;
+            if c.busy < cores && (!urgent_waits || kept) {
+                break;
+            }
+            c = CORES_FREED[k].wait(c).unwrap();
+        }
+        c.waiting[k] -= 1;
+        c.running[k] += 1;
+        c.busy += 1;
+        // a core may still be free for the next waiter
+        wake_next(&c);
+        Permit(k)
+    }
+}
+
+/// Wake the waiter that may take a free core: the most urgent kind
+/// waiting, or the coarse levels when they hold none.
+fn wake_next(c: &Cores) {
+    if c.busy >= background_cores() {
+        return;
+    }
+    let coarse = Background::Coarse as usize;
+    if c.waiting[coarse] > 0 && c.running[coarse] == 0 {
+        CORES_FREED[coarse].notify_one();
+    } else if let Some(k) = (0..3).find(|&k| c.waiting[k] > 0) {
+        CORES_FREED[k].notify_one();
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut c = CORES.lock().unwrap();
+        c.busy -= 1;
+        c.running[self.0] -= 1;
+        wake_next(&c);
+    }
+}
+
 /// Run `f` over `items` on all cores; results in item order.
 pub(crate) fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     par_map_with_workers(items, std::thread::available_parallelism().map_or(1, usize::from), f)
@@ -550,7 +652,15 @@ pub(crate) fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync)
 
 pub(crate) fn par_map_with_workers<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     let threads = workers.clamp(1, items.len().max(1));
-    let f = &f;
+    // background work shares the cores by priority (see `Background`)
+    let prio = BACKGROUND.get();
+    let f = &|x: &T| match prio {
+        Some(p) => {
+            let _permit = Permit::take(p);
+            f(x)
+        }
+        None => f(x),
+    };
     let mut parts: Vec<(usize, U)> = std::thread::scope(|s| {
         let handles: Vec<_> =
             (0..threads).map(|t| s.spawn(move || items.iter().enumerate().skip(t).step_by(threads).map(|(i, x)| (i, f(x))).collect::<Vec<_>>())).collect();

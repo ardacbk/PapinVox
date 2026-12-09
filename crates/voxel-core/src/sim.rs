@@ -212,7 +212,7 @@ pub struct Sim {
     pub support_on_place: bool,
     /// Support searches carried over to the next tick (P05), oldest first,
     /// with the tick each one started.
-    pub(crate) support_jobs: Vec<(crate::support::SupportJob, u64, Option<Prepared>)>,
+    pub(crate) support_jobs: Vec<(crate::support::SupportJob, u64, Option<Ready>)>,
     /// Work units the support searches may still use this tick.
     support_left: u64,
     /// Cells changed by each accepted edit (for undo).
@@ -270,6 +270,23 @@ pub(crate) struct Prepared {
     clear: Vec<(IVec3, u32, MaterialId)>,
     /// Cells of all parts.
     cells: u64,
+}
+
+/// The parts of a finished search: being built on another thread (a big
+/// part, so the tick that finished the search does not build it too), or
+/// built. Either way they leave the world at the same tick.
+pub(crate) enum Ready {
+    Building(std::thread::JoinHandle<Prepared>),
+    Built(Prepared),
+}
+
+impl Ready {
+    fn take(self) -> Prepared {
+        match self {
+            Ready::Building(job) => job.join().expect("building the detached parts"),
+            Ready::Built(p) => p,
+        }
+    }
 }
 
 /// Crumbs kept for the effects (a few ticks' worth).
@@ -786,17 +803,20 @@ impl Sim {
                     i += 1;
                     continue;
                 }
-                let ready = Self::prepare(&mut self.support_jobs[i].0);
-                let now = ready.cells <= PUBLISH_AT_ONCE_CELLS;
-                self.support_jobs[i].2 = Some(ready);
-                if !now {
+                let parts = self.support_jobs[i].0.take_parts();
+                let cells: u64 = parts.iter().map(|p| p.len() as u64).sum();
+                if cells > PUBLISH_AT_ONCE_CELLS {
+                    // built on another thread while the rest of this tick
+                    // and the frame go on; published at the next search turn
+                    self.support_jobs[i].2 = Some(Ready::Building(std::thread::spawn(move || Self::prepare_parts(parts))));
                     i += 1;
                     continue;
                 }
+                self.support_jobs[i].2 = Some(Ready::Built(Self::prepare_parts(parts)));
             }
             let (job, _, ready) = self.support_jobs.remove(i);
             self.counters.support_budget_hits += job.budget_hits;
-            if let Some(cs) = self.publish(ready.expect("ready")) {
+            if let Some(cs) = self.publish(ready.expect("ready").take()) {
                 out.push(cs);
             }
         }
@@ -806,8 +826,13 @@ impl Sim {
     /// Build the bodies of a finished search off the world (which still holds
     /// their cells). Pure: a checkpoint can do it again.
     fn prepare(job: &mut crate::support::SupportJob) -> Prepared {
+        Self::prepare_parts(job.take_parts())
+    }
+
+    /// [`Self::prepare`] of the parts a search found.
+    fn prepare_parts(parts: Vec<Vec<(IVec3, MaterialId)>>) -> Prepared {
         let mut ready = Prepared::default();
-        for part in job.take_parts() {
+        for part in parts {
             ready.cells += part.len() as u64;
             if part.len() <= tiny_part_cells() {
                 ready.clear.extend(part.iter().map(|&(c, _)| (c, 1, crate::world::AIR)));
@@ -862,7 +887,7 @@ impl Sim {
         // Older checkpoints counted individual leaves. A ready job must
         // rebuild its entire result regardless of how its work was counted.
         job.run(&self.world, 0, if ready { u64::MAX } else { units });
-        let ready = (ready && job.done()).then(|| Self::prepare(&mut job));
+        let ready = (ready && job.done()).then(|| Ready::Built(Self::prepare(&mut job)));
         self.support_jobs.push((job, self.tick, ready));
     }
 

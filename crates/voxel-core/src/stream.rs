@@ -44,6 +44,10 @@ const BODY_REACH_M: f32 = 2.0;
 const LOADS_PER_TICK: usize = 16;
 /// Land is let go a few columns a tick (faster than it comes in).
 const UNLOADS_PER_TICK: usize = 24;
+/// Columns kept made in a [`ColumnCache`] at most (about 115 m square:
+/// the land loaded round the player, the land drawn round the eye and what
+/// is made ahead of both).
+const CACHE_COLUMNS: usize = 20_000;
 
 /// The rows of one column, as generated: `chunks[i]` is chunk row `floor + i`.
 pub(crate) struct Column {
@@ -70,6 +74,7 @@ pub struct Stream {
     /// never goes back to 0). Found again after a load.
     changed: std::collections::BTreeSet<(i32, i32)>,
     shared: Arc<Shared>,
+    cache: Arc<ColumnCache>,
     /// Columns loaded, and how many of them had to be generated on the
     /// spot (not ready from the threads ahead), for measurements.
     pub loaded_count: u64,
@@ -87,7 +92,6 @@ struct Shared {
 struct Ahead {
     /// Around where (chunk column) land is wanted next.
     want: Option<IVec2>,
-    ready: FastMap<(i32, i32), Column>,
     loaded: FastSet<(i32, i32)>,
     running: bool,
     quit: bool,
@@ -97,13 +101,86 @@ fn half_chunks(metres: f32) -> i32 {
     (metres / crate::voxel_size_m() / CHUNK as f32).ceil() as i32
 }
 
+/// The rows of the far land's fine column (`cx`, `cz`) as generated, from
+/// row 0 up to over everything on it (all air above).
+type Rows = Arc<[Option<Chunk>]>;
+
+/// Fine columns of the far land as generated, shared by the land loaded
+/// into the simulation ([`Stream`]) and the land drawn in fine cells round
+/// the eye ([`CachedFar`]): flying over new land, each column is made once
+/// instead of once for each. The columns used least lately are let go past
+/// `CACHE_COLUMNS`.
+#[derive(Default)]
+pub struct ColumnCache {
+    map: Mutex<FastMap<(i32, i32), (Rows, u64)>>,
+    stamp: std::sync::atomic::AtomicU64,
+}
+
+impl ColumnCache {
+    fn touch(&self) -> u64 {
+        self.stamp.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn contains(&self, k: (i32, i32)) -> bool {
+        self.map.lock().unwrap().contains_key(&k)
+    }
+
+    /// Column (`cx`, `cz`), made here if no one made it yet.
+    fn get_or_make(&self, far: &FarLand, cx: i32, cz: i32) -> Rows {
+        if let Some(e) = self.map.lock().unwrap().get_mut(&(cx, cz)) {
+            e.1 = self.touch();
+            return e.0.clone();
+        }
+        let o = IVec2::new(cx, cz) * CHUNK;
+        let top = (far.top(o, o + IVec2::splat(CHUNK)).div_euclid(CHUNK) + 1).max(1);
+        let rows: Rows = far.column(0, cx, cz, 0..top).into();
+        let mut map = self.map.lock().unwrap();
+        map.insert((cx, cz), (rows.clone(), self.touch()));
+        if map.len() > CACHE_COLUMNS {
+            // let the quarter used least lately go: taken out here, freed
+            // on another thread (thousands of chunks; the simulation's
+            // thread may be waiting for this lock)
+            let mut stamps: Vec<u64> = map.values().map(|e| e.1).collect();
+            let cut = CACHE_COLUMNS / 4;
+            let (_, &mut limit, _) = stamps.select_nth_unstable(cut);
+            let old: Vec<(i32, i32)> = map.iter().filter(|e| e.1 .1 <= limit).map(|e| *e.0).collect();
+            let gone: Vec<Rows> = old.iter().filter_map(|k| map.remove(k)).map(|e| e.0).collect();
+            drop(map);
+            std::thread::spawn(move || drop(gone));
+        }
+        rows
+    }
+}
+
+/// The far land with its fine columns taken from a [`ColumnCache`] (and
+/// left there for the land the simulation loads).
+pub struct CachedFar<'a> {
+    pub far: &'a FarLand,
+    pub cache: &'a ColumnCache,
+}
+
+impl FarTerrain for CachedFar<'_> {
+    fn column(&self, shift: u32, cx: i32, cz: i32, cy: std::ops::Range<i32>) -> Vec<Option<Chunk>> {
+        if shift != 0 {
+            return self.far.column(shift, cx, cz, cy);
+        }
+        let rows = self.cache.get_or_make(self.far, cx, cz);
+        // under row 0 (dug out land only): made here
+        let under = if cy.start < 0 { self.far.column(0, cx, cz, cy.start..cy.end.min(0)) } else { vec![] };
+        let start = cy.start;
+        cy.map(|y| if y < 0 { under[(y - start) as usize].clone() } else { rows.get(y as usize).cloned().flatten() }).collect()
+    }
+
+    fn top(&self, lo: IVec2, hi: IVec2) -> i32 {
+        self.far.top(lo, hi)
+    }
+}
+
 /// Column (`cx`, `cz`) of the far land in fine cells: from the chunk over
 /// its deepest rock (rays and water stop on that) to [`HEADROOM_M`] of air
 /// over everything that grows on it.
-fn make_column(far: &FarLand, cx: i32, cz: i32) -> Column {
-    let o = IVec2::new(cx, cz) * CHUNK;
-    let top = (far.top(o, o + IVec2::splat(CHUNK)).div_euclid(CHUNK) + 1).max(1);
-    let mut chunks = far.column(0, cx, cz, 0..top);
+fn make_column(far: &FarLand, cache: &ColumnCache, cx: i32, cz: i32) -> Column {
+    let mut chunks: Vec<Option<Chunk>> = cache.get_or_make(far, cx, cz).to_vec();
     let deep = |c: &Option<Chunk>| c.as_ref().is_some_and(|ch| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m)));
     let floor = (chunks.iter().position(|c| !deep(c)).unwrap_or(0) as i32 - 1).max(0);
     // room over the land for a walker's head and a thrown piece
@@ -126,9 +203,16 @@ impl Stream {
             pending: vec![],
             changed: Default::default(),
             shared: Arc::default(),
+            cache: Arc::default(),
             loaded_count: 0,
             made_here: 0,
         })
+    }
+
+    /// The columns made for this land, to share with the land drawn round
+    /// the eye (see [`CachedFar`]).
+    pub fn cache(&self) -> Arc<ColumnCache> {
+        self.cache.clone()
     }
 
     /// Where the land is loaded around (global cells), once a focus came.
@@ -163,16 +247,12 @@ impl Stream {
     /// The column (`cx`, `cz`), from the threads that generate ahead or made
     /// here and now.
     fn take(&mut self, cx: i32, cz: i32) -> Column {
-        let ready = {
-            let mut s = self.shared.state.lock().unwrap();
-            s.loaded.insert((cx, cz));
-            s.ready.remove(&(cx, cz))
-        };
+        self.shared.state.lock().unwrap().loaded.insert((cx, cz));
         self.loaded_count += 1;
-        ready.unwrap_or_else(|| {
+        if !self.cache.contains((cx, cz)) {
             self.made_here += 1;
-            make_column(&self.far, cx, cz)
-        })
+        }
+        make_column(&self.far, &self.cache, cx, cz)
     }
 
     fn set_focus(&mut self, at: IVec3) {
@@ -206,8 +286,8 @@ impl Stream {
         s.want = Some(c);
         if !s.running {
             s.running = true;
-            let (shared, far, home) = (self.shared.clone(), self.far.clone(), self.home);
-            std::thread::spawn(move || generate_ahead(&shared, &far, home));
+            let (shared, far, cache, home) = (self.shared.clone(), self.far.clone(), self.cache.clone(), self.home);
+            std::thread::spawn(move || crate::gen::as_background(crate::gen::Background::Ahead, || generate_ahead(&shared, &far, &cache, home)));
         }
         drop(s);
         self.shared.wake.notify_all();
@@ -222,12 +302,11 @@ impl Drop for Stream {
 }
 
 /// The generating thread: the columns around the wanted place that are
-/// neither loaded nor ready, nearest first, a batch at a time on half the
-/// cores (the frame and the land drawn far away need the rest).
-fn generate_ahead(shared: &Shared, far: &FarLand, home: IVec3) {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).div_ceil(2);
+/// neither loaded nor made, nearest first, a batch at a time on the cores
+/// that background work may use (first of all background work).
+fn generate_ahead(shared: &Shared, far: &FarLand, cache: &ColumnCache, home: IVec3) {
+    let workers = (std::thread::available_parallelism().map_or(1, usize::from) - 1).max(1);
     let reach = half_chunks(LOAD_HALF_M) + 2;
-    let keep = half_chunks(KEEP_HALF_M);
     let in_home = |x: i32, z: i32| (0..home.x).contains(&x) && (0..home.z).contains(&z);
     loop {
         let batch: Vec<(i32, i32)> = {
@@ -237,16 +316,16 @@ fn generate_ahead(shared: &Shared, far: &FarLand, home: IVec3) {
                     return;
                 }
                 if let Some(c) = s.want {
-                    // what is far from the wanted place is not wanted
-                    s.ready.retain(|&(x, z), _| (x - c.x).abs().max((z - c.y).abs()) <= keep);
                     let mut cols = vec![];
+                    let made = cache.map.lock().unwrap();
                     for z in c.y - reach..=c.y + reach {
                         for x in c.x - reach..=c.x + reach {
-                            if !in_home(x, z) && !s.loaded.contains(&(x, z)) && !s.ready.contains_key(&(x, z)) {
+                            if !in_home(x, z) && !s.loaded.contains(&(x, z)) && !made.contains_key(&(x, z)) {
                                 cols.push((x, z));
                             }
                         }
                     }
+                    drop(made);
                     if !cols.is_empty() {
                         cols.sort_by_key(|&(x, z)| ((x - c.x).pow(2) + (z - c.y).pow(2), z, x));
                         cols.truncate(4 * workers);
@@ -256,13 +335,9 @@ fn generate_ahead(shared: &Shared, far: &FarLand, home: IVec3) {
                 s = shared.wake.wait(s).unwrap();
             }
         };
-        let made = crate::gen::par_map_with_workers(&batch, workers, |&(x, z)| make_column(far, x, z));
-        let mut s = shared.state.lock().unwrap();
-        for (k, col) in batch.into_iter().zip(made) {
-            if !s.loaded.contains(&k) {
-                s.ready.insert(k, col);
-            }
-        }
+        crate::gen::par_map_with_workers(&batch, workers, |&(x, z)| {
+            cache.get_or_make(far, x, z);
+        });
     }
 }
 

@@ -29,6 +29,7 @@ pub mod ui;
 
 pub use bodies::{gpu_bodies, with_bvh, GpuBody};
 pub use camera::Camera;
+pub use effects::TerrainChange;
 pub use palette::{material_keys, trace_source};
 pub use renderer::{Renderer, UploadStats};
 pub use ripples::{MAX_IMPACTS, RIPPLE_N};

@@ -60,6 +60,19 @@ struct FxParams {
 /// Most things bending the grass at once (the player and its trail, bodies).
 pub const MAX_PUSHERS: usize = 16;
 
+/// What changed in the terrain an upload carries, for how soon the grass
+/// is found again (see [`Effects::terrain_changed_as`]), least urgent first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TerrainChange {
+    /// Only water moved.
+    Water,
+    /// Not known (the default).
+    #[default]
+    Unknown,
+    /// Solid ground was dug, built or changed.
+    Ground,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FxStats {
     /// Particles started in the last frame.
@@ -91,6 +104,12 @@ pub struct Effects {
     grass_at: Option<Vec3>,
     grass_sun: Option<Vec3>,
     grass_dirty: bool,
+    /// The ground was dug or built on: the blades are found again on the
+    /// next frame.
+    grass_now: bool,
+    /// Only water moved: the blades it may cover are found again within
+    /// half a second.
+    grass_wet: bool,
     frames_since_scan: u32,
     /// set by [`Effects::set_pushers`], grid-local
     pushers: Vec<[f32; 4]>,
@@ -241,6 +260,8 @@ impl Effects {
             grass_at: None,
             grass_sun: None,
             grass_dirty: true,
+            grass_now: false,
+            grass_wet: false,
             frames_since_scan: 0,
             pushers: Vec::new(),
             stats: FxStats::default(),
@@ -328,6 +349,17 @@ impl Effects {
         self.grass_dirty = true;
     }
 
+    /// The terrain changed in the way `change` says: dug or built ground
+    /// rebuilds the grass on the next frame, water alone within half a
+    /// second (a flowing stream does not rebuild it every few frames).
+    pub fn terrain_changed_as(&mut self, change: TerrainChange) {
+        match change {
+            TerrainChange::Ground => self.grass_now = true,
+            TerrainChange::Unknown => self.grass_dirty = true,
+            TerrainChange::Water => self.grass_wet = true,
+        }
+    }
+
     pub(crate) fn set_grass_sun(&mut self, direction: Vec3) {
         // Recheck cached blade shadows after about two degrees of sun travel.
         if self.grass_sun.is_none_or(|old| old.dot(direction) < 0.9994) {
@@ -379,7 +411,12 @@ impl Effects {
             let d = cam - at;
             Vec3::new(d.x, 0.0, d.z).length() > GRASS_RESCAN_M * cpm || d.y.abs() > 3.0 * cpm
         });
-        let scan = grass && (moved || (self.grass_dirty && self.frames_since_scan >= 6) || self.frames_since_scan >= 240);
+        let scan = grass
+            && (moved
+                || self.grass_now
+                || (self.grass_dirty && self.frames_since_scan >= 6)
+                || (self.grass_wet && self.frames_since_scan >= 30)
+                || self.frames_since_scan >= 240);
         let margin = GRASS_RESCAN_M * cpm;
         let scan_radius = radius + margin;
         let n = ((2.0 * scan_radius) as i32 / spacing + 2) as u32;
@@ -433,6 +470,8 @@ impl Effects {
         if scan {
             self.grass_at = Some(cam);
             self.grass_dirty = false;
+            self.grass_now = false;
+            self.grass_wet = false;
             self.frames_since_scan = 0;
             self.stats.grass_scans += 1;
         }

@@ -1314,6 +1314,63 @@ fn glowing_stone_past_the_box_lights_the_ground_there() {
     assert!(lit > dark + 10, "{dark} -> {lit}");
 }
 
+/// Digging the far land past the box: the grass there is found again on
+/// the next frame (it waited for the camera to move or for 4 s before).
+#[test]
+fn grass_past_the_box_follows_a_dig_at_once() {
+    voxel_core::set_res(1);
+    let params = GenParams { chunks: IVec3::new(4, 8, 10), trees: false, bridge: false, ..Default::default() };
+    let far = voxel_core::far::FarLand::new(&params).expect("a far land");
+    let mut e = Engine::generate(params);
+    let (x, z) = (-100.0, 60.0);
+    let eye = Vec3::new(x, far.ground_y(x, z) + 15.0, z);
+    e.camera = Camera::look_at(eye, eye - Vec3::Y + Vec3::X * 0.01, 70.0);
+    e.settings = voxel_render::FrameSettings { grass: true, ..Default::default() };
+    let mut off = match voxel_app::Offscreen::new(&mut e, (96, 64), &Default::default()) {
+        Ok(off) => off,
+        Err(err) if err == "no GPU adapter" => return,
+        Err(err) => panic!("{err}"),
+    };
+    e.wait_lod();
+    let view = off.texture().create_view(&Default::default());
+    let mut f = 0;
+    // settle: the window and its grass are up
+    for _ in 0..30 {
+        e.step(&mut ());
+        off.gfx.draw(&mut e, 1.0, 1.0 / 60.0, f, &view);
+        f += 1;
+    }
+    let h = e.pick(5.0).expect("the far land is picked");
+    assert!(h.cell.x < 0, "{h:?}");
+    let scans = |off: &voxel_app::Offscreen| off.gfx.renderer.effects.stats.grass_scans;
+    let before = scans(&off);
+    e.controls.brush = 3;
+    e.use_tool(true);
+    e.step(&mut ());
+    assert_eq!(e.near().unwrap().world.material(h.cell), AIR, "dug");
+    let mut frames = 0;
+    while scans(&off) == before && frames < 300 {
+        off.gfx.draw(&mut e, 1.0, 1.0 / 60.0, f, &view);
+        f += 1;
+        frames += 1;
+    }
+    eprintln!("grass past the box found again {frames} frames after a dig");
+    assert!(frames <= 1, "the grass waited {frames} frames");
+    // water flowing alone finds it again now and then, not every few frames
+    let at = h.cell + IVec3::new(6, 10, 6);
+    e.edit(EditShape::Box { min: at, max: at + IVec3::new(8, 8, 8) }, ids::WATER);
+    e.step(&mut ());
+    off.gfx.draw(&mut e, 1.0, 1.0 / 60.0, f, &view);
+    let before = scans(&off);
+    for k in 0..120 {
+        e.step(&mut ());
+        off.gfx.draw(&mut e, 1.0, 1.0 / 60.0, f + 1 + k, &view);
+    }
+    let n = scans(&off) - before;
+    eprintln!("grass scans in 2 s of flowing water: {n}");
+    assert!(n <= 5, "{n} scans");
+}
+
 #[test]
 fn water_poured_past_the_box_flows_and_is_drawn() {
     voxel_core::set_res(1);

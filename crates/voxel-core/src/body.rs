@@ -77,6 +77,46 @@ fn large_mass(moments: &MaterialMoments) -> MassProps {
 
 const LARGE_PIECE: usize = 32 * 1024;
 
+/// z layers of a grid summed together by [`grid_moments`].
+const MOMENT_SLAB: i32 = 8;
+
+/// The moments of the solid cells of a grid (`dims`, x fastest, then y,
+/// then z), by material. Slabs of [`MOMENT_SLAB`] layers are summed on all
+/// cores for a big grid (a felled tree is tens of millions of cells), then
+/// added up in slab order: the same sum on any number of cores.
+fn grid_moments(cells: &[MaterialId], dims: IVec3) -> MaterialMoments {
+    let slab = |z0: i32| {
+        let mut out = MaterialMoments::new();
+        let rows = (dims.x * dims.y) as usize;
+        let from = z0 as usize * rows;
+        let to = (z0 + MOMENT_SLAB).min(dims.z) as usize * rows;
+        for (k, row) in cells[from..to].chunks_exact(dims.x as usize).enumerate() {
+            let (y, z) = (k as i32 % dims.y, z0 + k as i32 / dims.y);
+            let mut x = 0;
+            for run in row.chunk_by(|a, b| a == b) {
+                if run[0] != AIR {
+                    out.entry(run[0]).or_insert_with(Moments::empty).add_run(IVec3::new(x, y, z), run.len(), 1.0);
+                }
+                x += run.len() as i32;
+            }
+        }
+        out
+    };
+    let starts: Vec<i32> = (0..dims.z).step_by(MOMENT_SLAB as usize).collect();
+    let parts: Vec<MaterialMoments> =
+        if cells.len() >= 1 << 22 { crate::gen::par_map(&starts, |&z| slab(z)) } else { starts.iter().map(|&z| slab(z)).collect() };
+    let mut out = MaterialMoments::new();
+    for part in parts {
+        for (m, v) in part {
+            let e = out.entry(m).or_insert_with(Moments::empty);
+            e.count += v.count;
+            e.first += v.first;
+            e.second += v.second;
+        }
+    }
+    out
+}
+
 /// Explicit mass model for mixed materials (P06 step 2): every cell is a solid
 /// 0.1 m cube of density ρ(material). COM = Σ mᵢ pᵢ / M; inertia about the COM
 /// = Σ cube self-inertia (m s²/6 per axis) + point-mass terms (parallel axis).
@@ -252,17 +292,7 @@ impl VoxelBody {
             edit_bounds: None,
         };
         if solid >= LARGE_PIECE {
-            for (row, cells) in b.cells.chunks_exact(dims.x as usize).enumerate() {
-                let y = row as i32 % dims.y;
-                let z = row as i32 / dims.y;
-                let mut x = 0;
-                for run in cells.chunk_by(|a, b| a == b) {
-                    if run[0] != AIR {
-                        b.moments.entry(run[0]).or_insert_with(Moments::empty).add_run(IVec3::new(x, y, z), run.len(), 1.0);
-                    }
-                    x += run.len() as i32;
-                }
-            }
+            b.moments = grid_moments(&b.cells, dims);
             b.mass = large_mass(&b.moments);
         } else {
             b.mass = mass_properties(b.solid_cells(), density);

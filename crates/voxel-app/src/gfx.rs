@@ -212,8 +212,9 @@ impl Gfx {
     /// `alpha`: how far the clock is between the last tick and the next.
     pub fn draw(&mut self, engine: &mut Engine, alpha: f32, dt: f32, frame: u32, view: &wgpu::TextureView) {
         let r = &mut self.renderer;
+        let change = engine.take_terrain_change();
         for up in engine.take_uploads() {
-            r.apply_upload(&self.device, &self.queue, engine.grid(), &up);
+            r.apply_upload_as(&self.device, &self.queue, engine.grid(), &up, change);
         }
         // distant pixels: the coarse levels, built in the background
         engine.want_lod();
@@ -237,7 +238,7 @@ impl Gfx {
         let near_ups = engine.take_near_uploads();
         if let Some(near) = engine.near() {
             for up in &near_ups {
-                r.apply_near_upload(&self.device, &self.queue, near, up);
+                r.apply_near_upload_as(&self.device, &self.queue, near, up, change);
             }
             r.upload_near(&self.device, &self.queue, near, LOD_UPLOAD_BYTES);
         }

@@ -18,6 +18,10 @@ pub(crate) fn bench() {
         bench_walkout(&mut app);
         return;
     }
+    if std::env::var("VOX_BENCH_ROWS").as_deref() == Ok("flyfast") {
+        bench_flyfast(&mut app);
+        return;
+    }
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
@@ -339,6 +343,100 @@ fn bench_walkout(app: &mut App) {
         app.e.sim.world.stats().chunks
     );
     println!("longest tick part loading land: {:.2} ms", app.e.sim.counters.max_stream_us as f64 / 1000.0);
+    for (name, mut v) in [("frame", times), ("tick", ticks)] {
+        v.sort_by(f64::total_cmp);
+        let pct = |p: f64| v[((v.len() - 1) as f64 * p) as usize];
+        println!("{name}: median {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms", pct(0.5), pct(0.95), pct(0.99), pct(1.0));
+    }
+}
+
+/// Fly low and fast (flying speed with Shift) out of the box and across the
+/// land past it for 20 s, a tick and a frame at a time: how the land drawn
+/// in fine cells and the land loaded into the simulation keep up.
+fn bench_flyfast(app: &mut App) {
+    let m = Engine::cells_per_metre();
+    let size = app.e.size().as_vec3();
+    app.e.endless = std::env::var("VOX_ENDLESS").as_deref() != Ok("0");
+    let far = voxel_core::far::FarLand::new(&app.demo.params).expect("a landscape");
+    let ground = |e: &Engine, x: f32, z: f32| {
+        if (0.0..size.x).contains(&x) && (0.0..size.z).contains(&z) {
+            e.surface_y(x as i32, z as i32).map_or_else(|| far.ground_y(x, z), |y| y as f32 + 1.0)
+        } else {
+            far.ground_y(x, z)
+        }
+    };
+    let speed = app.e.controls.fly_speed * 3.5 * m / 60.0; // cells a tick
+    let height = 4.0 * m;
+    let (x0, z) = (size.x - 20.0 * m, size.z * 0.3);
+    app.e.fly();
+    let mut y = ground(&app.e, x0, z) + height;
+    app.e.camera = Camera::look_at(Vec3::new(x0, y, z), Vec3::new(x0 + 1.0, y - 0.12, z), 70.0);
+    app.e.wait_lod();
+    let mut off = voxel_app::Offscreen::new(&mut app.e, (1920, 1080), &Config::default()).expect("benchmark device");
+    let view = off.texture().create_view(&Default::default());
+    let (mut times, mut ticks) = (Vec::new(), Vec::new());
+    let (mut outside_near, mut unloaded_under) = (0, 0);
+    let frames = 1200;
+    for f in 0..frames {
+        let x = x0 + speed * (f + 1) as f32;
+        // a few metres over the ground, eased over bumps like a pilot would
+        y += (ground(&app.e, x, z) + height - y) * 0.2;
+        let (yaw, pitch) = (app.e.camera.yaw, app.e.camera.pitch);
+        app.e.camera.pos = Vec3::new(x, y, z);
+        (app.e.camera.yaw, app.e.camera.pitch) = (yaw, pitch);
+        let start = Instant::now();
+        app.e.step(&mut app.demo);
+        ticks.push(start.elapsed().as_secs_f64() * 1000.0);
+        app.e.frame(&mut app.demo, 1.0 / 60.0);
+        off.gfx.draw(&mut app.e, 1.0, 1.0 / 60.0, f, &view);
+        off.gfx.device.poll(wgpu::Maintain::Wait);
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        let out_of_box = x >= size.x;
+        if out_of_box {
+            let near_has = app.e.near().is_some_and(|l| {
+                let (lo, hi) = (l.spec.origin, l.spec.origin + l.spec.dims);
+                (lo.x as f32..hi.x as f32).contains(&x) && (lo.z as f32..hi.z as f32).contains(&z)
+            });
+            outside_near += (!near_has) as u32;
+            let col = (x as i32).div_euclid(32);
+            let cz = (z as i32).div_euclid(32);
+            let loaded = app.e.sim.stream.as_ref().is_some_and(|st| st.columns().contains_key(&(col, cz)));
+            unloaded_under += (!loaded) as u32;
+        }
+        if f % 300 == 299 {
+            let mut seg: Vec<f64> = times[f as usize - 299..].to_vec();
+            seg.sort_by(f64::total_cmp);
+            let mut tk: Vec<f64> = ticks[f as usize - 299..].to_vec();
+            tk.sort_by(f64::total_cmp);
+            println!(
+                "  to {:.0} s: at x {:.0} m, frame median {:.2} p95 {:.2} max {:.2} ms, tick median {:.2} p95 {:.2} max {:.2} ms",
+                (f + 1) as f32 / 60.0,
+                x / m,
+                seg[150],
+                seg[284],
+                seg[299],
+                tk[150],
+                tk[284],
+                tk[299]
+            );
+        }
+    }
+    let (loaded, made) = app.e.sim.stream.as_ref().map_or((0, 0), |st| (st.loaded_count, st.made_here));
+    println!(
+        "flyfast (endless {}): {:.0} m at {:.0} m/s, {loaded} columns loaded ({made} generated on the spot); eye past the fine window {outside_near} frames, over unloaded land {unloaded_under} frames",
+        app.e.endless,
+        speed * frames as f32 / m,
+        speed * 60.0 / m
+    );
+    println!("longest tick part loading land: {:.2} ms", app.e.sim.counters.max_stream_us as f64 / 1000.0);
+    let over = |v: &[f64], ms: f64| v.iter().filter(|&&t| t > ms).count();
+    println!(
+        "frames over 16.7 ms {}, over 33 ms {}; ticks over 8 ms {}, over the 25 ms budget (dropped in the app) {}",
+        over(&times, 16.7),
+        over(&times, 33.3),
+        over(&ticks, 8.0),
+        over(&ticks, 25.0)
+    );
     for (name, mut v) in [("frame", times), ("tick", ticks)] {
         v.sort_by(f64::total_cmp);
         let pct = |p: f64| v[((v.len() - 1) as f64 * p) as usize];

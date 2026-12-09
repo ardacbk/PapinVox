@@ -287,12 +287,47 @@ pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, mut run: impl FnMut(IVec3, 
     }
     let size = (b.dims + IVec3::splat(r - 1)) / r;
     let mut count = vec![0i32; size.element_product() as usize];
-    for (c, n) in b.solid_runs_yzx() {
-        run(c, n);
-        let row = size.x * (c.y / r + size.y * (c.z / r));
-        let end = c.x + n as i32;
-        for x in c.x / r..=(end - 1) / r {
-            count[(row + x) as usize] += end.min((x + 1) * r) - c.x.max(x * r);
+    // layers of coarse cells (r fine layers each) on all cores for a big
+    // body, each with its runs in y, z, x order and its coarse counts
+    let layer = |cy: i32| {
+        let (mut runs, mut part) = (vec![], vec![0i32; (size.x * size.z) as usize]);
+        let d = b.dims;
+        for y in cy * r..((cy + 1) * r).min(d.y) {
+            for z in 0..d.z {
+                let at = (y * d.x + z * d.x * d.y) as usize;
+                let cells = &b.cells[at..at + d.x as usize];
+                let mut x = 0usize;
+                while x < cells.len() {
+                    if cells[x] == crate::world::AIR {
+                        x += 1;
+                        continue;
+                    }
+                    let s = x;
+                    while x < cells.len() && cells[x] != crate::world::AIR {
+                        x += 1;
+                    }
+                    let (c, n) = (IVec3::new(s as i32, y, z), (x - s) as u32);
+                    runs.push((c, n));
+                    let row = size.x * (c.z / r);
+                    let end = c.x + n as i32;
+                    for x in c.x / r..=(end - 1) / r {
+                        part[(row + x) as usize] += end.min((x + 1) * r) - c.x.max(x * r);
+                    }
+                }
+            }
+        }
+        (runs, part)
+    };
+    let layers: Vec<i32> = (0..size.y).collect();
+    let parts = if b.cells.len() >= 1 << 22 { crate::gen::par_map(&layers, |&y| layer(y)) } else { layers.iter().map(|&y| layer(y)).collect() };
+    for (cy, (runs, part)) in parts.into_iter().enumerate() {
+        for (c, n) in runs {
+            run(c, n);
+        }
+        for cz in 0..size.z {
+            for cx in 0..size.x {
+                count[(cx + size.x * (cy as i32 + size.y * cz)) as usize] = part[(cx + size.x * cz) as usize];
+            }
         }
     }
     let need = (r * r * r + 1) / 2;

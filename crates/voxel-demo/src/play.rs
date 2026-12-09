@@ -533,8 +533,10 @@ pub(crate) fn play_tree() {
     app.e.sim.submit(Command::Edit { op_id, shape: EditShape::Box { min: c - reach, max: c + reach }, material: AIR });
     let begin = Instant::now();
     let mut ticks = 0;
+    // the longest tick from the cut until the crown lies still
+    let mut longest = 0.0f64;
     let id = loop {
-        draw_tick(&mut app);
+        longest = longest.max(draw_tick(&mut app).1);
         ticks += 1;
         if let Some(body) = app.e.sim.bodies.iter().max_by_key(|b| b.solid) {
             println!(
@@ -564,14 +566,17 @@ pub(crate) fn play_tree() {
             break;
         }
         if first_motion.is_none() {
-            draw_tick(&mut app);
+            longest = longest.max(draw_tick(&mut app).1);
         } else {
+            let t = Instant::now();
             app.e.step(&mut app.demo);
+            longest = longest.max(t.elapsed().as_secs_f64() * 1e3);
         }
     }
     let b = app.e.sim.bodies.iter().find(|b| b.id == id).unwrap();
     let ground_tick = crown_at_ground(b, &poses, base.y + m * 0.1);
     println!("crown within 10 cm of the ground: {:?} ticks after detachment", ground_tick);
+    println!("longest engine tick from the cut until the crown lay still: {longest:.1} ms");
     println!(
         "first cell of crown motion {:?} ticks after detachment; crown marker dropped {:.2} m, sleeping {}",
         first_motion,

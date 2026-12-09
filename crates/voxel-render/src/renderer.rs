@@ -594,9 +594,15 @@ impl Renderer {
 
     /// Upload only what changed (P03-T03). Grows the pool if needed.
     pub fn apply_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload) {
+        self.apply_upload_as(device, queue, grid, up, TerrainChange::Unknown);
+    }
+
+    /// [`Self::apply_upload`] of terrain changed the way `change` says (the
+    /// grass is found again sooner after digging than after flowing water).
+    pub fn apply_upload_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload, change: TerrainChange) {
         let mut bytes = 0u64;
         if !up.index_entries.is_empty() || (!up.bodies_changed && !up.pool_ranges.is_empty()) {
-            self.effects.terrain_changed();
+            self.effects.terrain_changed_as(change);
             self.reflect.terrain_changed(up.terrain_bounds);
         }
         if grid.pool_words() > self.pool_capacity_words {
@@ -744,6 +750,15 @@ impl Renderer {
     /// Send the changes `up` of the near land (from editing it), to the
     /// staged one while there is one.
     pub fn apply_near_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &voxel_core::lod::Level, up: &Upload) {
+        self.apply_near_upload_as(device, queue, near, up, TerrainChange::Unknown);
+    }
+
+    /// [`Self::apply_near_upload`] of terrain changed the way `change` says:
+    /// the grass growing on the near land follows it.
+    pub fn apply_near_upload_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &voxel_core::lod::Level, up: &Upload, change: TerrainChange) {
+        if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
+            self.effects.terrain_changed_as(change);
+        }
         let fits = match &self.near_pending {
             Some((res, _)) => res.apply(queue, near, up),
             None => self.near.rows.is_none() || self.near.apply(queue, near, up),

@@ -364,6 +364,14 @@ pub struct Engine {
     /// last seen, to build the next window ahead of it.
     near_vel: Vec2,
     near_seen: Option<(Vec3, std::time::Instant)>,
+    /// When the window being built was started, and how long one took
+    /// lately (seconds, smoothed).
+    near_started: Option<std::time::Instant>,
+    near_build_s: f32,
+    /// What the last tick changed in the terrain, and what the uploads
+    /// waiting for the renderer changed (see [`Engine::take_terrain_change`]).
+    tick_change: Option<voxel_render::TerrainChange>,
+    upload_change: Option<voxel_render::TerrainChange>,
     walking_world: exterior::WalkingWorld,
     size: IVec3,
     next_op: u64,
@@ -402,6 +410,8 @@ const NEAR_STEP_M: f32 = 8.0;
 /// ... centred where the eye will be this many seconds later (building
 /// and sending one takes about half a second).
 const NEAR_LEAD_S: f32 = 1.0;
+/// Sending a built window to the GPU takes about this long, seconds.
+const NEAR_SEND_S: f32 = 0.2;
 
 /// The land past the box is loaded round where the player was last this
 /// far away, metres (see [`voxel_core::stream`]).
@@ -418,8 +428,12 @@ fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, back
     let reach = (FAR_REACH_M * Engine::cells_per_metre()) as i32;
     let specs = voxel_core::lod::plan_at(size, far.map(|f| (f, reach)), centre);
     let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let workers = if background { available.div_ceil(2) } else { available };
-    Lod::build_lending(world, size, &specs, far, workers, old)
+    if background {
+        // the cores left by the land drawn and loaded round the eye
+        use voxel_core::gen::{as_background, Background};
+        return as_background(Background::Coarse, || Lod::build_lending(world, size, &specs, far, (available - 1).max(1), old));
+    }
+    Lod::build_lending(world, size, &specs, far, available, old)
 }
 
 impl Engine {
@@ -499,6 +513,10 @@ impl Engine {
             near_missed: Vec::new(),
             near_old: None,
             near_vel: Vec2::ZERO,
+            near_started: None,
+            near_build_s: 0.0,
+            tick_change: None,
+            upload_change: None,
             near_seen: None,
             size,
             next_op: 1,
@@ -922,6 +940,11 @@ impl Engine {
     /// and now).
     fn start_near(&mut self, wait: bool) {
         if let Some(job) = self.near_job.take_if(|j| wait || j.is_finished()) {
+            if let Some(at) = self.near_started.take() {
+                // how long a window takes, to build the next one far enough ahead
+                let took = at.elapsed().as_secs_f32();
+                self.near_build_s = if self.near_build_s == 0.0 { took } else { self.near_build_s + (took - self.near_build_s) * 0.5 };
+            }
             if let Ok(mut level) = job.join() {
                 // the player's changes made while it was built
                 if let Some(l) = &mut level {
@@ -962,7 +985,11 @@ impl Engine {
                 self.near_vel = self.near_vel.lerp(v, (dt * 4.0).min(1.0));
             }
         }
-        let lead = if wait { Vec2::ZERO } else { (self.near_vel * NEAR_LEAD_S).clamp_length_max(NEAR_HALF_M * m * 0.5) };
+        // centred where the eye will be once it is built and sent; at speed
+        // that is further than at a walk, but never so far that the eye is
+        // not in it when it starts
+        let ahead_s = NEAR_LEAD_S.max(self.near_build_s + NEAR_SEND_S);
+        let lead = if wait { Vec2::ZERO } else { (self.near_vel * ahead_s).clamp_length_max((NEAR_HALF_M - NEAR_STEP_M) * m) };
         let eye = (Vec2::new(pos.x, pos.z) + lead).floor().as_ivec2();
         if self.near_at.is_some_and(|c| (eye - c).abs().max_element() < (NEAR_STEP_M * m) as i32) {
             return;
@@ -975,18 +1002,26 @@ impl Engine {
         self.near_at = Some(eye);
         let (size, half) = (self.size, (NEAR_HALF_M * m) as i32);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        // all but the frame's own core, or half while the coarse levels build
-        let workers = if wait {
-            cores
-        } else if self.lod_job.is_some() {
-            cores.div_ceil(2)
-        } else {
-            (cores - 1).max(1)
-        };
+        // all but the frame's own core, shared by priority with the land
+        // loaded ahead and the coarse levels (see `Background`)
+        let workers = if wait { cores } else { (cores - 1).max(1) };
         let edits = self.outside.snapshot();
         self.near_missed.clear();
         let old = self.near_old.take();
-        let job = std::thread::spawn(move || voxel_core::lod::near_level(size, &far, eye, half, workers, Some(&edits), old));
+        // the columns the simulation's land made are not made again
+        let cache = self.sim.stream.as_ref().map(|st| st.cache());
+        self.near_started = Some(now);
+        let job = std::thread::spawn(move || {
+            let build = || match &cache {
+                Some(cache) => voxel_core::lod::near_level(size, &voxel_core::stream::CachedFar { far: &far, cache }, eye, half, workers, Some(&edits), old),
+                None => voxel_core::lod::near_level(size, &far, eye, half, workers, Some(&edits), old),
+            };
+            if wait {
+                build()
+            } else {
+                voxel_core::gen::as_background(voxel_core::gen::Background::Near, build)
+            }
+        });
         self.near_job = Some(job);
         if wait {
             self.start_near(true);
@@ -1204,6 +1239,13 @@ impl Engine {
         std::mem::take(&mut self.uploads)
     }
 
+    /// What the terrain uploads waiting since the last call changed (the
+    /// main grid's and the near land's): dug or built ground, or water
+    /// alone. Pass it with them to `Renderer::apply_upload_as`.
+    pub fn take_terrain_change(&mut self) -> voxel_render::TerrainChange {
+        self.upload_change.take().unwrap_or_default()
+    }
+
     /// One fixed tick (1/60 s): repeated edits from held buttons,
     /// [`Game::tick`], movement and carrying, the simulation step, then the
     /// GPU mirror.
@@ -1229,6 +1271,16 @@ impl Engine {
         self.carry();
         self.follow_land();
         let changes = self.sim.step();
+        // dug or built ground (not water moving alone) has its grass found again at once
+        let wet = |m: MaterialId| m == ids::AIR || m == ids::WATER;
+        let runs = || changes.iter().flat_map(|cs| cs.runs.iter());
+        self.tick_change = if runs().any(|r| !wet(r.old) || !wet(r.new)) {
+            Some(voxel_render::TerrainChange::Ground)
+        } else if runs().next().is_some() {
+            Some(voxel_render::TerrainChange::Water)
+        } else {
+            None
+        };
         let object = |m: MaterialId| voxel_core::object::family(m).is_some();
         if changes.iter().any(|cs| cs.runs.iter().any(|r| object(r.old) || object(r.new))) {
             self.object_rev += 1;
@@ -1279,7 +1331,11 @@ impl Engine {
     pub fn sync_grid(&mut self) {
         self.time = self.sim.tick as f32 * DT as f32;
         let dirty = self.sim.world.drain_dirty_bricks();
+        let change = self.tick_change.take();
         if !dirty.is_empty() {
+            // changed outside a tick (a load, a game's own edit): not known
+            let change = change.unwrap_or_default();
+            self.upload_change = Some(self.upload_change.map_or(change, |c| c.max(change)));
             let up = self.grid.update(&self.sim.world, &dirty);
             self.uploads.push(up);
             self.track_outside(&dirty);

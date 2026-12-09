@@ -812,17 +812,25 @@ impl GpuGrid {
         let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
         // the glowing cells, one light per brick, found while packing
         let emitters = crate::material::emitters();
-        let mut lights = vec![];
-        // the brick form first: it decides the format
-        let mut bricks: Vec<Result<u32, Box<[u32]>>> = Vec::with_capacity((db.x * db.y * db.z) as usize);
-
-        for bz in 0..db.z {
+        // the brick form first: it decides the format. A layer of bricks at
+        // a time, on all cores for a big body (a felled tree is tens of
+        // thousands of bricks), in order.
+        let layer = |bz: &i32| {
+            let (mut out, mut lights) = (Vec::with_capacity((db.x * db.y) as usize), vec![]);
             for by in 0..db.y {
                 for bx in 0..db.x {
-                    let o = IVec3::new(bx, by, bz) * BRICK;
-                    bricks.push(Self::encode_body_brick(b, o, &emitters, &mut lights));
+                    out.push(Self::encode_body_brick(b, IVec3::new(bx, by, *bz) * BRICK, &emitters, &mut lights));
                 }
             }
+            (out, lights)
+        };
+        let layers: Vec<i32> = (0..db.z).collect();
+        let parts = if b.cells.len() >= 1 << 22 { crate::gen::par_map(&layers, layer) } else { layers.iter().map(layer).collect() };
+        let mut bricks: Vec<Result<u32, Box<[u32]>>> = Vec::with_capacity((db.x * db.y * db.z) as usize);
+        let mut lights = vec![];
+        for (out, l) in parts {
+            bricks.extend(out);
+            lights.extend(l);
         }
         let cells = b.dims.x * b.dims.y * b.dims.z;
         let brick_words = bricks.len() + bricks.iter().map(|e| e.as_ref().err().map_or(0, |w| w.len())).sum::<usize>();
