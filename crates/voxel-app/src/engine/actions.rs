@@ -1,0 +1,241 @@
+//! Keys, mouse buttons and pad buttons become actions through the binding
+//! table ([`crate::bindings`]); the built-in controls act on actions, never
+//! on particular keys.
+
+use super::*;
+
+impl Engine {
+    /// Is any input bound to the action held down now (a key, a mouse
+    /// button or a pad button)?
+    pub fn action_held(&self, id: &str) -> bool {
+        let Some(a) = self.bindings.get(id) else { return false };
+        a.keys.iter().flatten().any(|b| match *b {
+            Binding::Key(k) => self.input.down(k),
+            Binding::Mouse(m) => self.input.button(m),
+        }) || a.pad.is_some_and(|p| self.input.pad_held.contains(&p))
+    }
+
+    /// The controls the built-in groups give, as (input, action) lines,
+    /// with the keys as they are bound now.
+    pub fn builtin_help(&self) -> Vec<(String, String)> {
+        let c = &self.controls;
+        let n = |a: &str| self.bindings.describe(a);
+        let mut out = vec![];
+        let mut add = |k: String, v: &str| out.push((k, v.to_string()));
+        if c.pause_menu {
+            add("Esc".into(), "Menu, settings and resume");
+            if c.editing {
+                add(format!("{} / Inventory", n(action::INVENTORY)), "Choose a material, brush shape and size");
+                add("Tools / Fire".into(), "Equip, then click wood or leaves to ignite");
+                add("Tools / Water jet".into(), "Equip, then hold to spray from the player");
+                add("Tools / Box select".into(), "Left and right click set the two corners");
+                add("Tools / Copy box".into(), "Copy, rotate or mirror, then equip Stamp");
+            }
+        }
+        if c.movement {
+            add(format!("{} {} {} {}", n(action::FORWARD), n(action::LEFT), n(action::BACK), n(action::RIGHT)), &format!("walk ({}: run)", n(action::RUN)));
+            add(format!("{} / {}", n(action::JUMP), n(action::CROUCH)), "jump / crouch (flying: up / down)");
+            add(n(action::FLY), "fly / walk");
+            add("Mouse".into(), "look");
+        }
+        if c.editing {
+            add(format!("{} / {}", n(action::DIG), n(action::BUILD)), "dig / build (water sprays in the aim direction)");
+            add(format!("{}-{}, wheel", n(action::MATERIALS[0]), n(action::MATERIALS[8])), "material");
+            if c.pause_menu {
+                add(n(action::NEXT_TOOL), "next tool (brush, fire, water jet, blast, box select, stamp)");
+            }
+            add(format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size");
+            add(n(action::BREAK_OBJECT), "break a whole object (a flower, a log)");
+            add(n(action::IGNITE), "set on fire what is under the crosshair");
+            if c.blast_m > 0.0 {
+                add(n(action::BLAST), "blast");
+            }
+            add("Ctrl+Z / C / V / R / M / F".into(), "undo / copy / paste / turn / mirror / fire");
+        }
+        if c.carrying {
+            add(n(action::PICK_UP), "pick up a loose piece or a whole object / drop (dig throws)");
+        }
+        if c.quick_save.is_some() {
+            add(format!("{} / {}", n(action::QUICK_SAVE), n(action::QUICK_LOAD)), "quick save / load");
+        }
+        if self.input.pad {
+            add("Pad: sticks".into(), "walk / look");
+            add("Pad: buttons".into(), "as set in Controls (Start: pause / play)");
+        }
+        if c.pause_menu {
+            add(n(action::HIDE_KEYS), "show or hide the keys on screen");
+        }
+        add(n(action::FULLSCREEN), "toggle fullscreen");
+        out
+    }
+
+    /// A key went down or up: the action it is bound to (built-in, then
+    /// [`Game::action`]), then [`Game::key`].
+    pub fn key<G: Game>(&mut self, game: &mut G, key: KeyCode, pressed: bool) {
+        self.input.set_key(key, pressed);
+        if pressed && key == KeyCode::Escape {
+            self.input.captured = false;
+        }
+        // Ctrl+key belongs to the editing keys, not to the key's action
+        let combo = pressed && self.ctrl_held() && self.controls.editing && self.ctrl_key(key);
+        if !combo {
+            if let Some(id) = self.bindings.action_for(Binding::Key(key)).map(str::to_owned) {
+                self.action(game, &id, pressed);
+            }
+        }
+        game.key(self, key, pressed);
+    }
+
+    /// Ctrl+Z / C / V / R / M / F: undo, copy, paste, turn, mirror, fire.
+    fn ctrl_key(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::KeyZ => {
+                if let Some(target) = self.history.pop() {
+                    self.undo(target);
+                    self.status = format!("undone: op {target}");
+                }
+                true
+            }
+            KeyCode::KeyC | KeyCode::KeyV | KeyCode::KeyR | KeyCode::KeyM | KeyCode::KeyF => {
+                self.clipboard_key(key);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A mouse button went down or up: the action it is bound to, then
+    /// [`Game::mouse`].
+    pub fn mouse<G: Game>(&mut self, game: &mut G, button: MouseButton, pressed: bool) {
+        if pressed {
+            self.input.buttons.insert(button);
+        } else {
+            self.input.buttons.remove(&button);
+        }
+        if let Some(id) = self.bindings.action_for(Binding::Mouse(button)).map(str::to_owned) {
+            self.action(game, &id, pressed);
+        }
+        game.mouse(self, button, pressed);
+    }
+
+    /// An action went down or up (from whatever input is bound to it, or a
+    /// script): the built-in controls, then [`Game::action`].
+    pub fn action<G: Game>(&mut self, game: &mut G, id: &str, pressed: bool) {
+        self.builtin_action(game, id, pressed);
+        game.action(self, id, pressed);
+    }
+
+    fn builtin_action<G: Game>(&mut self, game: &mut G, id: &str, pressed: bool) {
+        let c = self.controls.clone_flags();
+        if !pressed {
+            if id == action::DIG {
+                self.throw_click = false;
+            }
+            return;
+        }
+        match id {
+            action::DIG | action::BUILD | action::BLAST => {
+                if !self.input.captured {
+                    return;
+                }
+                if self.held.is_some() && c.carrying {
+                    if id == action::DIG {
+                        self.throw();
+                        // the same press must not go on to dig the piece in flight
+                        self.throw_click = true;
+                    }
+                } else if c.editing && self.ctrl_held() && id != action::BLAST {
+                    self.mark_corner(usize::from(id == action::BUILD));
+                } else if c.editing {
+                    match id {
+                        action::DIG => self.apply_equipped(true),
+                        action::BUILD => self.apply_equipped(false),
+                        _ if self.controls.blast_m > 0.0 => {
+                            if let Some(h) = self.pick(self.controls.reach_m) {
+                                self.explode(h.cell, self.controls.blast_m);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            action::FLY if c.movement && !self.ctrl_held() => self.toggle_flight(),
+            action::PICK_UP if c.carrying => self.grab(),
+            action::BREAK_OBJECT if c.editing => self.break_object(),
+            action::HIDE_KEYS if c.pause_menu => {
+                self.hud_keys = !self.hud_keys;
+                self.prefs.dirty = true;
+            }
+            action::NEXT_TOOL if c.editing && c.pause_menu => self.next_tool(),
+            action::IGNITE if c.editing => self.ignite_target(),
+            action::BRUSH_SMALLER if c.editing => self.controls.brush = (self.controls.brush - 1).max(0),
+            action::BRUSH_LARGER if c.editing => self.controls.brush = (self.controls.brush + 1).min(self.controls.max_brush),
+            // as the wheel: up is the previous material
+            action::MATERIAL_PREV => self.input.wheel += 1.0,
+            action::MATERIAL_NEXT => self.input.wheel -= 1.0,
+            action::QUICK_SAVE | action::QUICK_LOAD => self.quick_save(game, id == action::QUICK_SAVE),
+            action::FULLSCREEN => self.toggle_fullscreen(),
+            _ if c.editing => {
+                if let Some(i) = action::MATERIALS.iter().position(|&m| m == id).filter(|&i| i < self.controls.materials.len()) {
+                    self.select_material(i);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Walk from where the eye is (it falls to the ground below), or fly.
+    pub(super) fn toggle_flight(&mut self) {
+        if self.player.take().is_some() {
+            self.status = "flying".into();
+            return;
+        }
+        let mut pl = Player::new(self.camera.pos - Vec3::Y * eye_height());
+        if let Some(y) = self.exterior_ground(pl.pos.x, pl.pos.z) {
+            pl.pos.y = pl.pos.y.max(y);
+        }
+        let mut n = 0;
+        while n < 400 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos), pl.pos) {
+            pl.pos.y += 1.0;
+            n += 1;
+        }
+        self.player = Some(pl);
+        self.status = "walking".into();
+    }
+
+    /// Save to or load from [`Controls::quick_save`]; a damaged quick save
+    /// falls back to the one before it.
+    pub(super) fn quick_save<G: Game>(&mut self, game: &mut G, save: bool) {
+        let Some(path) = self.controls.quick_save.clone() else { return };
+        self.status = if save {
+            match crate::saves::write_with_backup(&path, &self.save(game)) {
+                Ok(()) => {
+                    let n = std::fs::metadata(&path).map_or(0, |m| m.len());
+                    format!("saved (tick {}, {:.1} MiB)", self.sim.tick, n as f64 / (1 << 20) as f64)
+                }
+                Err(e) => format!("save failed: {e}"),
+            }
+        } else {
+            match crate::saves::read_with_fallback(&path).and_then(|(bytes, backup, problem)| self.load(game, &bytes).map(|_| (backup, problem))) {
+                Ok((false, _)) => format!("loaded (tick {})", self.sim.tick),
+                Ok((true, problem)) => format!("the quick save was damaged ({}); loaded the one before (tick {})", problem.unwrap_or_default(), self.sim.tick),
+                Err(e) => format!("load failed: {e}"),
+            }
+        };
+    }
+}
+
+/// The switches of [`Controls`] the actions look at.
+#[derive(Clone, Copy)]
+struct Flags {
+    movement: bool,
+    editing: bool,
+    carrying: bool,
+    pause_menu: bool,
+}
+
+impl Controls {
+    fn clone_flags(&self) -> Flags {
+        Flags { movement: self.movement, editing: self.editing, carrying: self.carrying, pause_menu: self.pause_menu }
+    }
+}

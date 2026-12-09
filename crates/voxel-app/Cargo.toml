@@ -27,3 +27,6 @@ winit.workspace = true
 pollster.workspace = true
 cpal = { version = "0.18.2", optional = true }
 gilrs = { version = "0.11.2", optional = true }
+# sound files: WAV (Apache-2.0) and Ogg Vorbis (MIT OR Apache-2.0), pure Rust
+hound = "3.5"
+lewton = "0.10"

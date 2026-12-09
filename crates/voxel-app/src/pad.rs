@@ -1,25 +1,29 @@
-//! Gamepad input, without the device: buttons become the keys and mouse
-//! buttons the built-in controls already use, so [`crate::Game`] hooks see a
-//! gamepad as keyboard and mouse. Sticks are analog and go straight into
-//! [`crate::Input`]. The window layer feeds this from the `gilrs` crate (the
-//! `gamepad` feature); tests can call it directly.
+//! Gamepad input, without the device. Each pad button triggers the action
+//! the binding table gives it ([`crate::bindings`], the pad slot of each
+//! action, rebindable on the Controls page). An action that also has a key
+//! or mouse button is played as that key or button, so [`crate::Game::key`]
+//! and [`crate::Game::mouse`] see a gamepad as keyboard and mouse; one with
+//! only a pad button reaches [`crate::Game::action`]. Sticks are analog and
+//! go straight into [`crate::Input`]. The window layer feeds this from the
+//! `gilrs` crate (the `gamepad` feature); tests can call it directly.
 //!
-//! | Pad | Action (key or button it stands for) |
+//! The default table:
+//!
+//! | Pad | Action |
 //! | --- | --- |
 //! | Left stick | walk / fly (analog) |
 //! | Right stick | look |
-//! | A / B | jump / crouch (Space / C) |
-//! | Y / X | fly or walk / pick up or drop (F / E) |
-//! | Right / left trigger | dig or throw / build (left / right mouse button) |
-//! | Bumpers | previous / next material (the wheel) |
-//! | Left stick click | run (Shift) |
-//! | D-pad up / down | brush larger / smaller (`]` / `[`) |
-//! | Start | pause, or play again |
+//! | A / B | jump / crouch |
+//! | Y / X | fly or walk / pick up or drop |
+//! | Right / left trigger | dig or throw / build |
+//! | Bumpers | previous / next material |
+//! | Left stick click | run |
+//! | D-pad up / down / left | brush larger / smaller, break a whole object |
+//! | Start | pause, or play again (not rebindable) |
 
 use glam::Vec2;
-use winit::event::MouseButton;
-use winit::keyboard::KeyCode;
 
+use crate::bindings::Binding;
 use crate::{Engine, Game};
 
 /// Stick travel ignored around the centre.
@@ -29,8 +33,8 @@ pub const DEAD_ZONE: f32 = 0.15;
 pub const TRIGGER_ON: f32 = 0.5;
 pub const TRIGGER_OFF: f32 = 0.3;
 
-/// The gamepad buttons the built-in controls use (Xbox names; A is the
-/// bottom face button on any pad).
+/// Gamepad buttons (Xbox names; A is the bottom face button on any pad).
+/// The triggers count as buttons once pressed past [`TRIGGER_ON`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PadButton {
     A,
@@ -39,34 +43,16 @@ pub enum PadButton {
     Y,
     LeftBumper,
     RightBumper,
+    LeftTrigger,
+    RightTrigger,
     LeftStick,
+    RightStick,
     Start,
+    Select,
     DPadUp,
     DPadDown,
     DPadLeft,
-}
-
-/// What a pad button stands for.
-enum Meaning {
-    Key(KeyCode),
-    Wheel(f32),
-    Pause,
-}
-
-fn meaning(b: PadButton) -> Meaning {
-    match b {
-        PadButton::A => Meaning::Key(KeyCode::Space),
-        PadButton::B => Meaning::Key(KeyCode::KeyC),
-        PadButton::X => Meaning::Key(KeyCode::KeyE),
-        PadButton::Y => Meaning::Key(KeyCode::KeyF),
-        PadButton::LeftStick => Meaning::Key(KeyCode::ShiftLeft),
-        PadButton::DPadUp => Meaning::Key(KeyCode::BracketRight),
-        PadButton::DPadDown => Meaning::Key(KeyCode::BracketLeft),
-        PadButton::DPadLeft => Meaning::Key(KeyCode::KeyQ),
-        PadButton::LeftBumper => Meaning::Wheel(1.0),
-        PadButton::RightBumper => Meaning::Wheel(-1.0),
-        PadButton::Start => Meaning::Pause,
-    }
+    DPadRight,
 }
 
 /// A stick position with the dead zone cut out and the rest stretched back
@@ -83,35 +69,41 @@ impl Engine {
     /// A gamepad button went down or up.
     pub fn pad_button<G: Game>(&mut self, game: &mut G, b: PadButton, pressed: bool) {
         self.input.pad = true;
-        if self.paused() || (self.controls.pause_menu && b == PadButton::Start) {
-            let key = match b {
-                PadButton::B | PadButton::Start => KeyCode::Escape,
-                PadButton::A => KeyCode::Enter,
-                PadButton::DPadUp | PadButton::LeftBumper => KeyCode::ArrowUp,
-                PadButton::DPadDown | PadButton::RightBumper => KeyCode::ArrowDown,
-                _ => return,
-            };
-            self.menu_key(game, key, pressed);
+        if self.menu_pad(game, b, pressed) {
             return;
         }
-        match meaning(b) {
-            Meaning::Key(k) => self.key(game, k, pressed),
-            Meaning::Wheel(w) if pressed => self.input.wheel += w,
-            Meaning::Wheel(_) => {}
-            Meaning::Pause if pressed => {
+        if b == PadButton::Start {
+            if pressed {
                 if self.input.captured {
-                    self.key(game, KeyCode::Escape, true);
-                    self.key(game, KeyCode::Escape, false);
+                    self.key(game, crate::KeyCode::Escape, true);
+                    self.key(game, crate::KeyCode::Escape, false);
                 } else {
                     self.input.captured = true;
                 }
             }
-            Meaning::Pause => {}
+            return;
+        }
+        if pressed {
+            self.input.pad_held.insert(b);
+        } else if !self.input.pad_held.remove(&b) {
+            return;
+        }
+        let Some(id) = self.bindings.action_for_pad(b).map(str::to_owned) else { return };
+        // played as the action's key or button, so games see keyboard and mouse
+        match self.bindings.get(&id).and_then(|a| a.keys.iter().flatten().next().copied()) {
+            Some(Binding::Key(k)) => self.key(game, k, pressed),
+            Some(Binding::Mouse(m)) => {
+                if pressed || self.input.button(m) {
+                    self.mouse(game, m, pressed);
+                }
+            }
+            None => self.action(game, &id, pressed),
         }
     }
 
     /// The sticks (raw, -1..1, y up) and the triggers (0..1) of the active
-    /// pad, once a frame. Triggers press and release the mouse buttons.
+    /// pad, once a frame. Triggers press and release
+    /// [`PadButton::RightTrigger`] and [`PadButton::LeftTrigger`].
     pub fn pad_axes<G: Game>(&mut self, game: &mut G, left: Vec2, right: Vec2, left_trigger: f32, right_trigger: f32) {
         self.input.pad = true;
         let paused = self.paused();
@@ -119,13 +111,14 @@ impl Engine {
         // look: squared, for fine aim near the centre
         let r = dead_zone(right);
         self.input.stick_look = if paused { Vec2::ZERO } else { r * r.length() };
-        for (i, (value, button)) in [(right_trigger, MouseButton::Left), (left_trigger, MouseButton::Right)].into_iter().enumerate() {
+        for (i, (value, button)) in [(right_trigger, PadButton::RightTrigger), (left_trigger, PadButton::LeftTrigger)].into_iter().enumerate() {
             let was = self.input.triggers[i];
             let now = if was { value > TRIGGER_OFF } else { value > TRIGGER_ON };
             if now != was {
                 self.input.triggers[i] = now;
-                if !paused && (now || self.input.button(button)) {
-                    self.mouse(game, button, now);
+                // a trigger pulled in the menu does not act once it closes
+                if !paused && (now || self.input.pad_held.contains(&button)) {
+                    self.pad_button(game, button, now);
                 }
             }
         }
@@ -135,12 +128,10 @@ impl Engine {
     /// not keep walking.
     pub fn pad_lost<G: Game>(&mut self, game: &mut G) {
         self.pad_axes(game, Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
-        for b in [PadButton::A, PadButton::B, PadButton::X, PadButton::Y, PadButton::LeftStick, PadButton::DPadUp, PadButton::DPadDown] {
-            if let Meaning::Key(k) = meaning(b) {
-                if self.input.down(k) {
-                    self.key(game, k, false);
-                }
-            }
+        let mut held: Vec<PadButton> = self.input.pad_held.iter().copied().collect();
+        held.sort_by_key(|b| *b as u8);
+        for b in held {
+            self.pad_button(game, b, false);
         }
         self.input.pad = false;
     }

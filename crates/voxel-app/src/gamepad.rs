@@ -22,10 +22,13 @@ fn pad_button(b: Button) -> Option<PadButton> {
         Button::LeftTrigger => PadButton::LeftBumper,
         Button::RightTrigger => PadButton::RightBumper,
         Button::LeftThumb => PadButton::LeftStick,
+        Button::RightThumb => PadButton::RightStick,
         Button::Start => PadButton::Start,
+        Button::Select => PadButton::Select,
         Button::DPadUp => PadButton::DPadUp,
         Button::DPadDown => PadButton::DPadDown,
         Button::DPadLeft => PadButton::DPadLeft,
+        Button::DPadRight => PadButton::DPadRight,
         _ => return None,
     })
 }

@@ -1,18 +1,35 @@
-//! Sound effects, synthesised: no sound files. The engine only queues
-//! [`SoundEvent`]s ([`crate::Engine::play`]); the window layer places them
-//! around the listener (distance and left/right) and mixes them on the
-//! audio thread. The recipes are filtered noise and short sine sweeps, each
-//! voice with its own random pitch so repeated steps do not sound the same.
+//! Sound. The built-in effects are synthesised (filtered noise and short
+//! sine sweeps, each voice with its own random pitch so repeated steps do
+//! not sound the same); games add WAV and Ogg Vorbis files
+//! ([`crate::Engine::play_file`]) and a music track that fades in and out
+//! ([`crate::Engine::play_music`]). The engine only queues [`SoundEvent`]s
+//! ([`crate::Engine::play`]); the window layer places them around the
+//! listener (distance and left/right) and mixes them on the audio thread.
 //! Besides these, three beds play all the time at levels the engine sets
 //! ([`Ambience`]): still water lapping, flowing water babbling, and rain.
+//!
+//! The world shapes what is heard ([`Acoustics`]): with the head under
+//! water everything is muffled and lower, crossfading at the surface; in a
+//! cave or a closed room the sound rings on (a reverb sized from rays cast
+//! round the listener); a source behind rock or earth is muffled
+//! ([`SoundEvent::muffle`]). The music stays clear of all three.
 
-#[cfg(feature = "audio")]
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::collections::VecDeque;
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::sync::Arc;
 
 #[cfg(feature = "audio")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use glam::Vec3;
 use voxel_render::Camera;
+
+pub mod decode;
+pub mod dsp;
+mod env;
+
+pub use decode::Clip;
+use dsp::{lowpass_k, Glide, Muffle, Reverb};
+pub use env::{measure, occlusion, Acoustics, ClipId, MusicCmd, SoundState};
 
 /// The built-in sounds. Games can play them too, or a plain tone.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,6 +61,9 @@ pub enum Sound {
     Blast { strength: f32 },
     /// A sine tone for user interfaces, with a soft start and end.
     Tone { hz: f32, seconds: f32 },
+    /// A sound file loaded with [`crate::Engine::load_sound`], played at
+    /// `speed` (1 is as recorded).
+    Clip { clip: ClipId, speed: f32 },
 }
 
 /// A sound to play: where (global cells; `None` is at the listener, for
@@ -53,10 +73,20 @@ pub struct SoundEvent {
     pub sound: Sound,
     pub at: Option<Vec3>,
     pub volume: f32,
+    /// How much solid ground lies between it and the listener, 0..1: the
+    /// highs are cut and it is a little quieter. Measured by
+    /// [`crate::Engine::take_sounds`]; a game may set it for its own reasons.
+    pub muffle: f32,
+}
+
+impl SoundEvent {
+    /// A sound at `at` (`None`: at the listener) at `volume`, not muffled.
+    pub fn new(sound: Sound, at: Option<Vec3>, volume: f32) -> Self {
+        Self { sound, at, volume, muffle: 0.0 }
+    }
 }
 
 /// Voices mixed at once; the oldest ones give way to new ones.
-#[cfg(feature = "audio")]
 const MAX_VOICES: usize = 48;
 /// Distance at which a sound is half as loud, metres.
 const HALF_M: f32 = 6.0;
@@ -68,8 +98,12 @@ struct Voice {
     n: u32,
     len: u32,
     gain: [f32; 2],
-    /// Random pitch factor around 1.
+    /// Random pitch factor around 1, times the slowing under water.
     pitch: f32,
+    base_pitch: f32,
+    /// The occlusion filter: its coefficient (1 is open) and state.
+    muffle_k: f32,
+    filt: Muffle,
     rng: u32,
     lp: f32,
     lp2: f32,
@@ -128,8 +162,25 @@ impl Voice {
             Sound::Pick => 0.08,
             Sound::Blast { strength } => 0.5 + 0.45 * strength.clamp(0.0, 1.0),
             Sound::Tone { seconds, .. } => seconds.max(0.01),
+            // played by a clip voice instead
+            Sound::Clip { .. } => 0.0,
         };
-        Self { sound, n: 0, len: (seconds * rate) as u32, gain, pitch, rng, lp: 0.0, lp2: 0.0, phase: 0.0, bubbles: Bubbles::default(), drop: 0.0 }
+        Self {
+            sound,
+            n: 0,
+            len: (seconds * rate) as u32,
+            gain,
+            pitch,
+            base_pitch: pitch,
+            muffle_k: 1.0,
+            filt: Muffle::default(),
+            rng,
+            lp: 0.0,
+            lp2: 0.0,
+            phase: 0.0,
+            bubbles: Bubbles::default(),
+            drop: 0.0,
+        }
     }
 
     /// The next sample, mono.
@@ -246,12 +297,316 @@ impl Voice {
                 self.phase.sin() * (1.0 - u) * (t / 0.003).min(1.0) * 0.5
             }
             Sound::Tone { hz, seconds } => {
-                self.phase += tau * hz / rate;
+                // exact (no random pitch), only slowed under water
+                self.phase += tau * hz * (self.pitch / self.base_pitch) / rate;
                 let fade = (t / 0.01).min(1.0) * ((seconds - t) / 0.03).clamp(0.0, 1.0);
                 self.phase.sin() * fade * 0.4
             }
+            Sound::Clip { .. } => 0.0,
         }
     }
+}
+
+/// A sound file playing: where in it (frames, fractional) and how fast.
+struct ClipVoice {
+    clip: Arc<Clip>,
+    pos: f64,
+    /// Frames of the clip per output frame, before the slowing under water.
+    step: f64,
+    gain: [f32; 2],
+    muffle_k: f32,
+    filt: Muffle,
+}
+
+impl ClipVoice {
+    fn done(&self) -> bool {
+        self.pos >= self.clip.frames() as f64
+    }
+
+    /// The next frame, left and right; `pitch` slows it down.
+    fn sample(&mut self, pitch: f32) -> [f32; 2] {
+        let i = self.pos as usize;
+        let f = (self.pos - i as f64) as f32;
+        let (a, b) = (self.clip.frame(i), self.clip.frame(i + 1));
+        self.pos += self.step * f64::from(pitch);
+        let s = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+        let s = self.filt.run(s, self.muffle_k);
+        [s[0] * self.gain[0], s[1] * self.gain[1]]
+    }
+}
+
+/// A music track: blocks decoded on their own thread, resampled to the
+/// output rate, faded in and out.
+struct Track {
+    rx: Receiver<Vec<f32>>,
+    channels: usize,
+    /// Source frames per output frame.
+    step: f64,
+    buf: VecDeque<f32>,
+    pos: f64,
+    level: f32,
+    target: f32,
+    /// Level change per output frame while fading.
+    fade: f32,
+    /// The decoder has finished (the end of a track not looped).
+    ended: bool,
+}
+
+impl Track {
+    fn frames(&self) -> usize {
+        self.buf.len() / self.channels
+    }
+
+    fn fade_to(&mut self, target: f32, seconds: f32, rate: f32) {
+        self.target = target;
+        self.fade = if seconds <= 0.0 { 1.0 } else { 1.0 / (seconds * rate) };
+    }
+
+    /// Done: faded out, or played to the end.
+    fn finished(&self) -> bool {
+        (self.target == 0.0 && self.level <= 0.0) || (self.ended && self.frames() < 2)
+    }
+
+    fn sample(&mut self) -> [f32; 2] {
+        // the next block, if decoded; an empty buffer stays silent until it is
+        while !self.ended && self.pos as usize + 1 >= self.frames() {
+            match self.rx.try_recv() {
+                Ok(block) => self.buf.extend(block),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.ended = true,
+            }
+        }
+        if self.pos as usize + 1 >= self.frames() {
+            return [0.0; 2];
+        }
+        let c = self.channels;
+        let i = self.pos as usize;
+        let f = (self.pos - i as f64) as f32;
+        let at = |frame: usize, ch: usize| self.buf[frame * c + ch.min(c - 1)];
+        let s = [at(i, 0) + (at(i + 1, 0) - at(i, 0)) * f, at(i, 1) + (at(i + 1, 1) - at(i, 1)) * f];
+        self.pos += self.step;
+        // drop what was played
+        let used = self.pos as usize;
+        if used >= 4096 {
+            self.buf.drain(..used * c);
+            self.pos -= used as f64;
+        }
+        if self.level != self.target {
+            self.level = if self.level < self.target { (self.level + self.fade).min(self.target) } else { (self.level - self.fade).max(self.target) };
+        }
+        [s[0] * self.level, s[1] * self.level]
+    }
+}
+
+/// From the game to the audio thread.
+// (without the udio feature only the tests send them)
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+enum Msg {
+    Play(Sound, [f32; 2], f32),
+    Beds(BedGains),
+    Clip(ClipId, Arc<Clip>),
+    Env(Acoustics),
+    Music { rx: Receiver<Vec<f32>>, rate: u32, channels: u16, fade_s: f32 },
+    StopMusic { fade_s: f32 },
+    MusicVolume(f32),
+}
+
+/// Everything the audio thread mixes.
+struct Mixer {
+    rate: f32,
+    voices: Vec<Voice>,
+    clips: Vec<ClipVoice>,
+    bank: Vec<Option<Arc<Clip>>>,
+    beds: Beds,
+    tracks: Vec<Track>,
+    music_gain: Glide,
+    under: Glide,
+    under_filter: Muffle,
+    reverb: Reverb,
+    seed: u32,
+}
+
+impl Mixer {
+    fn new(rate: f32) -> Self {
+        Self {
+            rate,
+            voices: Vec::with_capacity(MAX_VOICES),
+            clips: vec![],
+            bank: vec![],
+            beds: Beds::new(),
+            tracks: vec![],
+            music_gain: Glide::default(),
+            under: Glide::default(),
+            under_filter: Muffle::default(),
+            reverb: Reverb::new(rate),
+            seed: 1,
+        }
+    }
+
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    fn handle(&mut self, msg: Msg) {
+        let rate = self.rate;
+        match msg {
+            Msg::Play(Sound::Clip { clip, speed }, gain, muffle) => {
+                let Some(Some(c)) = self.bank.get(clip.0 as usize) else { return };
+                if self.clips.len() >= MAX_VOICES {
+                    self.clips.remove(0);
+                }
+                let step = f64::from(c.rate) / f64::from(rate) * f64::from(speed.clamp(0.05, 20.0));
+                self.clips.push(ClipVoice { clip: c.clone(), pos: 0.0, step, gain, muffle_k: muffle_k(muffle, rate), filt: Muffle::default() });
+            }
+            Msg::Play(sound, gain, muffle) => {
+                if self.voices.len() >= MAX_VOICES {
+                    self.voices.remove(0);
+                }
+                self.seed = self.seed.wrapping_add(1);
+                let mut v = Voice::new(sound, gain, self.seed, rate);
+                v.muffle_k = muffle_k(muffle, rate);
+                self.voices.push(v);
+            }
+            Msg::Beds(g) => self.beds.target = g,
+            Msg::Clip(id, clip) => {
+                let i = id.0 as usize;
+                if self.bank.len() <= i {
+                    self.bank.resize(i + 1, None);
+                }
+                self.bank[i] = Some(clip);
+            }
+            Msg::Env(a) => {
+                self.under.target = a.underwater.clamp(0.0, 1.0);
+                self.reverb.time.target = a.reverb_s.max(0.0);
+                self.reverb.mix.target = a.reverb_mix.clamp(0.0, 1.0);
+                self.reverb.set_size(a.room_m / 4.0);
+            }
+            Msg::Music { rx, rate: src, channels, fade_s } => {
+                for t in &mut self.tracks {
+                    t.fade_to(0.0, fade_s, rate);
+                }
+                let mut t = Track {
+                    rx,
+                    channels: channels.max(1) as usize,
+                    step: f64::from(src) / f64::from(rate),
+                    buf: VecDeque::new(),
+                    pos: 0.0,
+                    level: 0.0,
+                    target: 0.0,
+                    fade: 1.0,
+                    ended: false,
+                };
+                t.fade_to(1.0, fade_s, rate);
+                self.tracks.push(t);
+            }
+            Msg::StopMusic { fade_s } => {
+                for t in &mut self.tracks {
+                    t.fade_to(0.0, fade_s, rate);
+                }
+            }
+            Msg::MusicVolume(v) => self.music_gain.target = v.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Mix into an interleaved buffer of `channels` channels.
+    fn render(&mut self, out: &mut [f32], channels: usize) {
+        let rate = self.rate;
+        for frame in out.chunks_mut(channels) {
+            let u = self.under.step(0.12, rate);
+            let pitch = dsp::underwater_pitch(u);
+            let mut dry = self.beds.sample(rate);
+            for v in &mut self.voices {
+                if v.n >= v.len {
+                    continue;
+                }
+                v.pitch = v.base_pitch * pitch;
+                let s = v.sample(rate);
+                let s = if v.muffle_k < 1.0 { v.filt.run([s, s], v.muffle_k)[0] } else { s };
+                dry[0] += s * v.gain[0];
+                dry[1] += s * v.gain[1];
+            }
+            for c in &mut self.clips {
+                if !c.done() {
+                    let s = c.sample(pitch);
+                    dry[0] += s[0];
+                    dry[1] += s[1];
+                }
+            }
+            if u > 1e-3 {
+                let k = lowpass_k(dsp::underwater_hz(u), rate);
+                let m = self.under_filter.run(dry, k);
+                let g = 1.0 - 0.25 * u;
+                dry = [m[0] * g, m[1] * g];
+            } else {
+                self.under_filter.run(dry, 1.0);
+            }
+            let wet = self.reverb.run(0.5 * (dry[0] + dry[1]));
+            let mut s = [dry[0] + wet[0], dry[1] + wet[1]];
+            let mg = self.music_gain.step(0.1, rate);
+            for t in &mut self.tracks {
+                let m = t.sample();
+                s[0] += m[0] * mg;
+                s[1] += m[1] * mg;
+            }
+            if channels == 1 {
+                frame[0] = 0.5 * (s[0] + s[1]);
+            } else {
+                frame[0] = s[0];
+                frame[1] = s[1];
+                for x in &mut frame[2..] {
+                    *x = 0.0;
+                }
+            }
+        }
+        self.voices.retain(|v| v.n < v.len);
+        self.clips.retain(|c| !c.done());
+        self.tracks.retain(|t| !t.finished());
+        // soft limit, so many loud sounds at once do not clip harshly
+        for s in out.iter_mut() {
+            *s = s.tanh();
+        }
+    }
+}
+
+/// The occlusion filter's coefficient for `muffle` (1: open).
+fn muffle_k(muffle: f32, rate: f32) -> f32 {
+    if muffle <= 1e-3 {
+        1.0
+    } else {
+        lowpass_k(dsp::occluded_hz(muffle), rate)
+    }
+}
+
+/// Decode `path` on a thread of its own into blocks for a [`Track`], over
+/// and over when `looped`. The thread ends when the track is dropped.
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+fn music_thread(path: std::path::PathBuf, looped: bool) -> Result<(Receiver<Vec<f32>>, u32, u16), String> {
+    let first = decode::Stream::open(&path)?;
+    let (rate, channels) = (first.rate, first.channels);
+    // about a second and a half ahead
+    let (tx, rx) = sync_channel::<Vec<f32>>(16);
+    std::thread::Builder::new()
+        .name("music".into())
+        .spawn(move || {
+            let mut s = first;
+            loop {
+                match s.next_block() {
+                    Ok(Some(block)) => {
+                        if tx.send(block).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) if looped => match decode::Stream::open(&path) {
+                        Ok(again) => s = again,
+                        Err(_) => return,
+                    },
+                    Ok(None) => return,
+                    Err(e) => {
+                        eprintln!("music {}: {e}", path.display());
+                        return;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("cannot start the music thread: {e}"))?;
+    Ok((rx, rate, channels))
 }
 
 /// How loud the beds play: still water, flowing water and rain, each as the
@@ -277,7 +632,7 @@ impl Ambience {
         // the water beds are placed like sounds, but never quite to one side:
         // water is spread out
         let at = |level: f32, at: Option<Vec3>| {
-            let ev = SoundEvent { sound: Sound::Swim, at, volume: level };
+            let ev = SoundEvent::new(Sound::Swim, at, level);
             let g = place(&ev, camera, cells_per_metre, master).unwrap_or([0.0; 2]);
             let mid = 0.5 * (g[0] + g[1]);
             [0.6 * g[0] + 0.4 * mid, 0.6 * g[1] + 0.4 * mid]
@@ -370,44 +725,11 @@ fn next(s: &mut u32) -> f32 {
     (*s >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// Mix the beds and the voices into an interleaved buffer of `channels`
-/// channels.
-fn mix(voices: &mut Vec<Voice>, beds: &mut Beds, out: &mut [f32], channels: usize, rate: f32) {
-    out.fill(0.0);
-    for frame in out.chunks_mut(channels) {
-        let b = beds.sample(rate);
-        if channels == 1 {
-            frame[0] += 0.5 * (b[0] + b[1]);
-        } else {
-            frame[0] += b[0];
-            frame[1] += b[1];
-        }
-    }
-    for v in voices.iter_mut() {
-        for frame in out.chunks_mut(channels) {
-            if v.n >= v.len {
-                break;
-            }
-            let s = v.sample(rate);
-            if channels == 1 {
-                frame[0] += s * 0.5 * (v.gain[0] + v.gain[1]);
-            } else {
-                frame[0] += s * v.gain[0];
-                frame[1] += s * v.gain[1];
-            }
-        }
-    }
-    voices.retain(|v| v.n < v.len);
-    // soft limit, so many loud sounds at once do not clip harshly
-    for s in out.iter_mut() {
-        *s = s.tanh();
-    }
-}
-
 /// Gains for the left and right ear of a sound at `at`, heard from `camera`.
-/// `None` when it is too quiet to play.
+/// `None` when it is too quiet to play. A muffled sound is up to half as
+/// loud as well.
 pub fn place(ev: &SoundEvent, camera: &Camera, cells_per_metre: f32, master: f32) -> Option<[f32; 2]> {
-    let (mut gain, mut pan) = (ev.volume * master, 0.0);
+    let (mut gain, mut pan) = (ev.volume * master * (1.0 - 0.5 * ev.muffle.clamp(0.0, 1.0)), 0.0);
     if let Some(at) = ev.at {
         let d = at - camera.pos;
         let m = d.length() / cells_per_metre;
@@ -424,19 +746,46 @@ pub fn place(ev: &SoundEvent, camera: &Camera, cells_per_metre: f32, master: f32
     })
 }
 
+/// What the window layer hands over each frame, as messages for the mix:
+/// new clips, the sounds (placed, muffled), the beds, the surroundings and
+/// the music.
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+fn messages(e: &mut crate::Engine) -> Vec<Msg> {
+    let mut out: Vec<Msg> = e.sound.new_clips().into_iter().map(|(id, c)| Msg::Clip(id, c)).collect();
+    let (cpm, master) = (crate::Engine::cells_per_metre(), e.volume);
+    for ev in e.take_sounds() {
+        if let Some(gain) = place(&ev, &e.camera, cpm, master) {
+            out.push(Msg::Play(ev.sound, gain, ev.muffle));
+        }
+    }
+    out.push(Msg::Beds(e.ambience.gains(&e.camera, cpm, master * e.ambience_volume)));
+    out.push(Msg::Env(e.sound.acoustics));
+    for cmd in std::mem::take(&mut e.sound.music) {
+        match cmd {
+            MusicCmd::Play { path, fade_s, looped } => match music_thread(path, looped) {
+                Ok((rx, rate, channels)) => out.push(Msg::Music { rx, rate, channels, fade_s }),
+                Err(err) => e.status = format!("music: {err}"),
+            },
+            MusicCmd::Stop { fade_s } => out.push(Msg::StopMusic { fade_s }),
+        }
+    }
+    out.push(Msg::MusicVolume(master * e.sound.music_volume));
+    out
+}
+
+/// Without a sound device: empty the engine's queues all the same.
+pub fn drain(e: &mut crate::Engine) {
+    e.sound.new_clips();
+    e.sounds.clear();
+    e.sound.music.clear();
+}
+
 /// The output stream. Dropping it stops the sound.
 #[cfg(feature = "audio")]
 pub struct Audio {
     _stream: cpal::Stream,
-    send: Sender<Msg>,
+    send: std::sync::mpsc::Sender<Msg>,
     rate: f32,
-}
-
-/// From the game to the audio thread.
-#[cfg(feature = "audio")]
-enum Msg {
-    Play(Sound, [f32; 2]),
-    Beds(BedGains),
 }
 
 #[cfg(feature = "audio")]
@@ -460,7 +809,7 @@ impl Audio {
         let config: cpal::StreamConfig = supported.into();
         let rate = config.sample_rate as f32;
         let channels = config.channels as usize;
-        let (send, recv) = channel();
+        let (send, recv) = std::sync::mpsc::channel();
         let stream = match format {
             cpal::SampleFormat::F32 => Self::stream::<f32>(&device, &config, recv, channels, rate),
             cpal::SampleFormat::I16 => Self::stream::<i16>(&device, &config, recv, channels, rate),
@@ -479,28 +828,17 @@ impl Audio {
         channels: usize,
         rate: f32,
     ) -> Result<cpal::Stream, String> {
-        let mut voices: Vec<Voice> = Vec::with_capacity(MAX_VOICES);
-        let mut beds = Beds::new();
+        let mut mixer = Mixer::new(rate);
         let mut buf: Vec<f32> = Vec::new();
-        let mut seed = 1u32;
         device
             .build_output_stream(
                 *config,
                 move |data: &mut [T], _| {
                     while let Ok(msg) = recv.try_recv() {
-                        match msg {
-                            Msg::Play(sound, gain) => {
-                                if voices.len() >= MAX_VOICES {
-                                    voices.remove(0);
-                                }
-                                seed = seed.wrapping_add(1);
-                                voices.push(Voice::new(sound, gain, seed, rate));
-                            }
-                            Msg::Beds(g) => beds.target = g,
-                        }
+                        mixer.handle(msg);
                     }
                     buf.resize(data.len(), 0.0);
-                    mix(&mut voices, &mut beds, &mut buf, channels, rate);
+                    mixer.render(&mut buf, channels);
                     for (d, s) in data.iter_mut().zip(&buf) {
                         *d = T::from_sample(*s);
                     }
@@ -511,19 +849,12 @@ impl Audio {
             .map_err(|e| e.to_string())
     }
 
-    /// Play `events` as heard from `camera`.
-    pub fn play(&self, events: impl IntoIterator<Item = SoundEvent>, camera: &Camera, cells_per_metre: f32, master: f32) {
-        for ev in events {
-            if let Some(gain) = place(&ev, camera, cells_per_metre, master) {
-                let _ = self.send.send(Msg::Play(ev.sound, gain));
-            }
+    /// Hand the engine's sounds, beds, surroundings and music to the mix
+    /// (once a frame).
+    pub fn update(&self, e: &mut crate::Engine) {
+        for m in messages(e) {
+            let _ = self.send.send(m);
         }
-    }
-
-    /// Set the levels of the beds (still water, flowing water, rain) as
-    /// heard from `camera`; they fade to them.
-    pub fn ambience(&self, ambience: &Ambience, camera: &Camera, cells_per_metre: f32, master: f32) {
-        let _ = self.send.send(Msg::Beds(ambience.gains(camera, cells_per_metre, master)));
     }
 
     /// Output sample rate, Hz.
@@ -542,11 +873,8 @@ impl Audio {
     pub fn open() -> Option<Self> {
         None
     }
-    pub fn play(&self, events: impl IntoIterator<Item = SoundEvent>, camera: &Camera, cells_per_metre: f32, master: f32) {
-        let _ = (events.into_iter(), camera, cells_per_metre, master);
-    }
-    pub fn ambience(&self, ambience: &Ambience, camera: &Camera, cells_per_metre: f32, master: f32) {
-        let _ = (ambience, camera, cells_per_metre, master);
+    pub fn update(&self, e: &mut crate::Engine) {
+        drain(e);
     }
     pub fn rate(&self) -> f32 {
         48000.0
@@ -555,20 +883,21 @@ impl Audio {
 
 /// Render `sound` alone into mono samples at `rate` (for tests and tools).
 pub fn render(sound: Sound, rate: f32) -> Vec<f32> {
-    let mut v = vec![Voice::new(sound, [1.0, 1.0], 7, rate)];
-    let len = v[0].len as usize;
+    let mut m = Mixer::new(rate);
+    m.voices.push(Voice::new(sound, [1.0, 1.0], 7, rate));
+    let len = m.voices[0].len as usize;
     let mut out = vec![0.0; len * 2];
-    mix(&mut v, &mut Beds::new(), &mut out, 2, rate);
+    m.render(&mut out, 2);
     out.chunks(2).map(|f| f[0]).collect()
 }
 
 /// Render `seconds` of the beds alone at these gains, left channel (for
 /// tests and tools).
 pub fn render_beds(gains: BedGains, seconds: f32, rate: f32) -> Vec<f32> {
-    let mut beds = Beds::new();
-    beds.target = gains;
+    let mut m = Mixer::new(rate);
+    m.beds.target = gains;
     let mut out = vec![0.0; (seconds * rate) as usize * 2];
-    mix(&mut vec![], &mut beds, &mut out, 2, rate);
+    m.render(&mut out, 2);
     out.chunks(2).map(|f| f[0]).collect()
 }
 
@@ -655,7 +984,7 @@ mod tests {
     #[test]
     fn far_and_side_sounds() {
         let cam = Camera::look_at(Vec3::ZERO, Vec3::X, 70.0);
-        let at = |p: Vec3| SoundEvent { sound: Sound::Dig, at: Some(p), volume: 1.0 };
+        let at = |p: Vec3| SoundEvent::new(Sound::Dig, Some(p), 1.0);
         let near = place(&at(Vec3::new(10.0, 0.0, 0.0)), &cam, 10.0, 1.0).unwrap();
         let far = place(&at(Vec3::new(400.0, 0.0, 0.0)), &cam, 10.0, 1.0).unwrap();
         assert!(far[0] + far[1] < 0.5 * (near[0] + near[1]));
@@ -665,5 +994,99 @@ mod tests {
         assert!(side[1] > 2.0 * side[0], "{side:?}");
         // muted
         assert!(place(&at(Vec3::X), &cam, 10.0, 0.0).is_none());
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    /// Render `seconds` of a mixer, left channel.
+    fn run(m: &mut Mixer, seconds: f32) -> Vec<f32> {
+        let mut out = vec![0.0; (seconds * m.rate) as usize * 2];
+        m.render(&mut out, 2);
+        out.chunks(2).map(|f| f[0]).collect()
+    }
+
+    #[test]
+    fn a_clip_plays_at_the_output_rate_and_ends() {
+        let mut m = Mixer::new(48000.0);
+        let clip = decode::decode(&decode::tests::wav(24000, 1, 2400, 300.0, false)).unwrap();
+        m.handle(Msg::Clip(ClipId(0), Arc::new(clip)));
+        m.handle(Msg::Play(Sound::Clip { clip: ClipId(0), speed: 1.0 }, [1.0, 1.0], 0.0));
+        // a clip not loaded is skipped
+        m.handle(Msg::Play(Sound::Clip { clip: ClipId(5), speed: 1.0 }, [1.0, 1.0], 0.0));
+        let x = run(&mut m, 0.2);
+        // 0.1 s of clip at 24 kHz is 4800 frames at 48 kHz
+        let last = x.iter().rposition(|v| v.abs() > 1e-4).unwrap();
+        assert!((4700..=4800).contains(&last), "ends at {last}");
+        assert!(rms(&x[..4700]) > 0.2);
+        assert!(m.clips.is_empty());
+        // twice the speed: half as long
+        m.handle(Msg::Play(Sound::Clip { clip: ClipId(0), speed: 2.0 }, [1.0, 1.0], 0.0));
+        let x = run(&mut m, 0.2);
+        let last = x.iter().rposition(|v| v.abs() > 1e-4).unwrap();
+        assert!((2300..=2400).contains(&last), "ends at {last}");
+    }
+
+    /// With the head under water a bright sound is muffled; a source behind
+    /// rock likewise.
+    #[test]
+    fn water_and_rock_muffle() {
+        let tone = Sound::Tone { hz: 4000.0, seconds: 0.5 };
+        let level = |under: f32, muffle: f32| {
+            let mut m = Mixer::new(48000.0);
+            m.handle(Msg::Env(Acoustics { underwater: under, ..Default::default() }));
+            m.handle(Msg::Play(tone, [1.0, 1.0], muffle));
+            let x = run(&mut m, 0.5);
+            rms(&x[12000..20000])
+        };
+        let (dry, under, behind) = (level(0.0, 0.0), level(1.0, 0.0), level(0.0, 1.0));
+        assert!(dry > 0.2, "dry {dry}");
+        assert!(under < 0.05 * dry, "under water {under} vs {dry}");
+        assert!(behind < 0.3 * dry, "behind rock {behind} vs {dry}");
+    }
+
+    /// In a cave a short sound rings on; in the open it stops.
+    #[test]
+    fn a_cave_rings() {
+        let tail = |a: Acoustics| {
+            let mut m = Mixer::new(48000.0);
+            m.handle(Msg::Env(a));
+            // let the surroundings settle
+            run(&mut m, 1.0);
+            m.handle(Msg::Play(Sound::Place, [1.0, 1.0], 0.0));
+            let x = run(&mut m, 1.0);
+            rms(&x[(0.3 * 48000.0) as usize..(0.6 * 48000.0) as usize])
+        };
+        let open = tail(Acoustics::default());
+        let cave = tail(Acoustics { reverb_s: 2.0, reverb_mix: 0.45, room_m: 12.0, ..Default::default() });
+        assert!(open < 1e-4, "open {open}");
+        assert!(cave > 5e-3, "cave {cave}");
+    }
+
+    #[test]
+    fn music_fades_in_loops_and_fades_out() {
+        let dir = std::env::temp_dir().join(format!("papinvox-music-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.wav");
+        // half a second, looped
+        std::fs::write(&path, decode::tests::wav(22050, 2, 11025, 220.0, false)).unwrap();
+        let mut m = Mixer::new(48000.0);
+        let (rx, rate, channels) = music_thread(path.clone(), true).unwrap();
+        assert_eq!((rate, channels), (22050, 2));
+        // the decoder runs ahead
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        m.handle(Msg::Music { rx, rate, channels, fade_s: 0.5 });
+        m.handle(Msg::MusicVolume(1.0));
+        let x = run(&mut m, 1.5);
+        let early = rms(&x[2400..7200]);
+        let late = rms(&x[(1.2 * 48000.0) as usize..]);
+        assert!(early < 0.5 * late && late > 0.1, "early {early} late {late} (looped past the end)");
+        m.handle(Msg::StopMusic { fade_s: 0.2 });
+        let x = run(&mut m, 0.5);
+        assert!(rms(&x[(0.3 * 48000.0) as usize..]) < 1e-4);
+        assert!(m.tracks.is_empty());
+        assert!(music_thread(dir.join("missing.ogg"), false).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

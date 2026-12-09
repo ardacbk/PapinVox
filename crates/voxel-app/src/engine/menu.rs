@@ -1,6 +1,7 @@
 //! The pause menu and equipment HUD share a pixel grid and a material atlas.
 //! Hit boxes are recorded from the controls actually drawn in output pixels.
 use super::*;
+use crate::bindings::Slot;
 
 type Color = [f32; 4];
 const INK: Color = [0.10, 0.16, 0.15, 1.0];
@@ -21,6 +22,7 @@ enum Page {
     Tools,
     Settings,
     Controls,
+    Saves,
     Exit,
 }
 
@@ -55,8 +57,6 @@ impl Tool {
 enum Action {
     Page(Page),
     Resume,
-    Save,
-    Load,
     Quit,
     Material(usize),
     Equip(Tool),
@@ -92,6 +92,19 @@ enum Action {
     Looks,
     Prev,
     Next,
+    /// Rebind an action (its index in the table): key slot 0 or 1, or 2 the pad.
+    Rebind(usize, u8),
+    ResetBindings,
+    /// The Controls page shows the bindings, or every key in a list.
+    ControlsList(bool),
+    Slot(usize),
+    NewSlot,
+    SaveSlot,
+    LoadSlot,
+    DeleteSlot,
+    QuickSave,
+    Autosave,
+    Music,
 }
 
 #[derive(Default)]
@@ -103,6 +116,17 @@ pub(super) struct Menu {
     pointer: Option<Vec2>,
     focus: Option<usize>,
     hits: Vec<(Action, [f32; 4])>,
+    /// The Controls page lists every key instead of the binding table.
+    controls_list: bool,
+    /// Waiting for the input to bind: action index and slot.
+    rebind: Option<(usize, Slot)>,
+    /// The slots as found when the Saves page opened, the one picked, a
+    /// name being typed for a new one, and a delete waiting for a second click.
+    slots: Vec<crate::saves::SlotInfo>,
+    slot: Option<usize>,
+    naming: Option<String>,
+    confirm_delete: bool,
+    shift: bool,
 }
 
 fn contains(rect: [f32; 4], p: Vec2) -> bool {
@@ -196,6 +220,9 @@ impl Menu {
         self.spread = 0;
         self.focus = None;
         self.hits.clear();
+        self.rebind = None;
+        self.naming = None;
+        self.confirm_delete = false;
     }
     fn hit(&self) -> Option<Action> {
         self.pointer.and_then(|p| self.hits.iter().find(|(_, b)| contains(*b, p)).map(|(a, _)| *a))
@@ -241,10 +268,16 @@ impl Menu {
         c.rect([422, 15, 2, 7], GOLD);
         c.text(431, 15, 1, "PAUSED", LIGHT);
         c.rect([2, 36, 107, 238], DARK);
-        for (i, (page, label)) in
-            [(Page::World, "World"), (Page::Inventory, "Inventory"), (Page::Tools, "Tools"), (Page::Settings, "Settings"), (Page::Controls, "Controls")]
-                .into_iter()
-                .enumerate()
+        for (i, (page, label)) in [
+            (Page::World, "World"),
+            (Page::Inventory, "Inventory"),
+            (Page::Tools, "Tools"),
+            (Page::Settings, "Settings"),
+            (Page::Controls, "Controls"),
+            (Page::Saves, "Saves"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             if !e.controls.editing && matches!(page, Page::Inventory | Page::Tools) {
                 continue;
@@ -286,9 +319,9 @@ impl Menu {
                 c.text(135, 93, 1, "CURRENT WORLD", MINT);
                 let meters = e.camera.pos * voxel_core::voxel_size_m();
                 c.text(135, 114, 1, &format!("X {:.0}   Y {:.0}   Z {:.0} m", meters.x, meters.y, meters.z), LIGHT);
+                self.button(&mut c, [124, 164, 169, 27], Action::Page(Page::Saves), "Save or load", false);
                 if e.controls.quick_save.is_some() {
-                    self.button(&mut c, [124, 164, 169, 27], Action::Save, "Save world", false);
-                    self.button(&mut c, [302, 164, 172, 27], Action::Load, "Load world", false);
+                    self.button(&mut c, [302, 164, 172, 27], Action::QuickSave, "Quick save", false);
                 }
                 if e.controls.editing {
                     self.button(&mut c, [124, 201, 169, 27], Action::Page(Page::Inventory), "Choose material", false);
@@ -352,8 +385,12 @@ impl Menu {
                 c.text(124, 255, 1, &shorten(&e.status, 43), MUTED);
             }
             Page::Settings => self.settings(&mut c, e),
+            Page::Saves => self.saves_page(&mut c, e),
+            Page::Controls if !self.controls_list => self.bindings_page(&mut c, e),
             Page::Controls => {
                 c.text(125, 48, 2, "Controls", INK);
+                self.button(&mut c, [300, 46, 84, 18], Action::ControlsList(false), "Bindings", false);
+                self.button(&mut c, [390, 46, 84, 18], Action::ControlsList(true), "All keys", true);
                 let pages = help.len().div_ceil(6).max(1);
                 self.spread = self.spread.min(pages - 1);
                 for (i, (key, act)) in help.iter().skip(self.spread * 6).take(6).enumerate() {
@@ -391,6 +428,7 @@ impl Menu {
         let items = if self.world_options {
             vec![
                 (Action::Volume, format!("Volume {:.0}%", e.volume * 100.0)),
+                (Action::Music, format!("Music {:.0}%", e.sound.music_volume * 100.0)),
                 (Action::Sensitivity, format!("Look {:.1}x", e.controls.look_speed / 0.0025)),
                 (Action::Time, format!("Hour {:.0}", e.day.map_or(12.0, |v| v.hour))),
                 (Action::Clock, format!("Day cycle {}", on(e.day.is_some_and(|v| v.day_length_s > 0.0)))),
@@ -401,6 +439,7 @@ impl Menu {
                 (Action::Grass, format!("Grass {}", on(s.grass))),
                 (Action::Glow, format!("Glow lights {}", on(s.glow_lights))),
                 (Action::Ambience, format!("Water and rain {:.0}%", e.ambience_volume * 100.0)),
+                (Action::Autosave, if e.saves.autosave_minutes > 0.0 { format!("Autosave {} min", e.saves.autosave_minutes) } else { "Autosave Off".into() }),
             ]
         } else {
             vec![
@@ -417,9 +456,12 @@ impl Menu {
             ]
         };
         for (i, (a, label)) in items.iter().enumerate() {
-            self.button(c, [124 + (i % 2) as i32 * 177, if self.world_options { 106 } else { 132 } + (i / 2) as i32 * 23, 171, 20], *a, label, false);
+            let y = if self.world_options { 104 + (i / 2) as i32 * 21 } else { 132 + (i / 2) as i32 * 23 };
+            self.button(c, [124 + (i % 2) as i32 * 177, y, 171, 19], *a, label, false);
         }
-        c.text(124, 253, 1, &format!("Display {}x{}  /  Trace {}x{}", g.output_size.0, g.output_size.1, g.internal_size.0, g.internal_size.1), MUTED);
+        if !self.world_options {
+            c.text(124, 253, 1, &format!("Display {}x{}  /  Trace {}x{}", g.output_size.0, g.output_size.1, g.internal_size.0, g.internal_size.1), MUTED);
+        }
     }
 }
 
@@ -514,16 +556,23 @@ impl Engine {
 
         // the keys, top right (F1 hides them)
         if self.controls.pause_menu {
-            let mut keys: Vec<(&str, &str)> = vec![("Esc", "menu"), ("F1", if self.hud_keys { "hide keys" } else { "keys" })];
+            let n = |a: &str| self.bindings.describe(a);
+            let mut keys: Vec<(String, &str)> = vec![("Esc".into(), "menu"), (n(action::HIDE_KEYS), if self.hud_keys { "hide keys" } else { "keys" })];
             if self.hud_keys {
                 if self.controls.movement {
-                    keys.push(("F", if self.player.is_some() { "fly" } else { "walk" }));
+                    keys.push((n(action::FLY), if self.player.is_some() { "fly" } else { "walk" }));
                 }
                 if self.controls.editing {
-                    keys.extend([("Tab", "inventory"), ("1-9", "material"), ("`", "next tool"), ("[ ]", "brush size"), ("Q", "break object")]);
+                    keys.extend([
+                        (n(action::INVENTORY), "inventory"),
+                        (format!("{}-{}", n(action::MATERIALS[0]), n(action::MATERIALS[8])), "material"),
+                        (n(action::NEXT_TOOL), "next tool"),
+                        (format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size"),
+                        (n(action::BREAK_OBJECT), "break object"),
+                    ]);
                 }
                 if self.controls.carrying {
-                    keys.push(("E", "pick up / drop"));
+                    keys.push((n(action::PICK_UP), "pick up / drop"));
                 }
             }
             // keys in one column, what they do in the next
@@ -600,7 +649,8 @@ impl Engine {
             let x = ox + (bx + 4 + i * 24) as f32 * unit;
             c.ui.glyphs(x, oy + (by + 4) as f32 * unit, small, [0.91, 0.94, 0.84, 0.75], &(i + 1).to_string());
         }
-        c.ui.glyphs(ox + (tx + 1) as f32 * unit, oy + (by + 4) as f32 * unit, small, [1.0, 0.76, 0.36, 0.9], "`");
+        let tool_key = self.bindings.describe(action::NEXT_TOOL);
+        c.ui.glyphs(ox + (tx + 1) as f32 * unit, oy + (by + 4) as f32 * unit, small, [1.0, 0.76, 0.36, 0.9], &tool_key);
         // what is in hand and what the buttons do, just above the bar
         let label = format!("{}   {}", shorten(&name, 22), hint);
         let lw = label.len() as i32 * 8 + 12;
@@ -626,6 +676,7 @@ impl Engine {
         self.menu.pointer = None;
     }
     pub(crate) fn toggle_fullscreen(&mut self) {
+        self.prefs.dirty = true;
         self.view.fullscreen = Some(!self.view.fullscreen.unwrap_or(self.gpu_info.fullscreen));
     }
     fn resume_menu(&mut self) {
@@ -644,19 +695,26 @@ impl Engine {
         if !self.controls.pause_menu {
             return false;
         }
+        let inventory = self.controls.editing && self.bindings.action_for(crate::bindings::Binding::Key(key)) == Some(action::INVENTORY);
         if !self.paused() {
-            if pressed && (key == KeyCode::Escape || (key == KeyCode::Tab && self.controls.editing)) {
+            if pressed && (key == KeyCode::Escape || inventory) {
                 self.open_menu(if key == KeyCode::Escape { Page::World } else { Page::Inventory });
                 return true;
             }
             return false;
         }
+        if matches!(key, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+            self.menu.shift = pressed;
+        }
         if !pressed {
+            return true;
+        }
+        if self.rebind_key(key) || self.naming_key(game, key) {
             return true;
         }
         match key {
             KeyCode::Escape => self.resume_menu(),
-            KeyCode::Tab if self.controls.editing => {
+            _ if inventory => {
                 if self.menu.page == Page::Inventory {
                     self.resume_menu();
                 } else {
@@ -676,8 +734,11 @@ impl Engine {
                     self.menu_action(game, a);
                 }
             }
-            KeyCode::F5 | KeyCode::F9 => self.quick_save_key(game, key),
-            _ => {}
+            _ => match self.bindings.action_for(crate::bindings::Binding::Key(key)) {
+                Some(action::QUICK_SAVE) => self.quick_save(game, true),
+                Some(action::QUICK_LOAD) => self.quick_save(game, false),
+                _ => {}
+            },
         }
         true
     }
@@ -687,11 +748,15 @@ impl Engine {
     }
     fn menu_action<G: Game>(&mut self, game: &mut G, a: Action) {
         match a {
-            Action::Page(p) => self.menu.page(p),
+            Action::Page(p) => {
+                self.menu.page(p);
+                if p == Page::Saves {
+                    self.refresh_slots();
+                }
+            }
             Action::Resume => self.resume_menu(),
             Action::Quit => self.view.quit = true,
-            Action::Save => self.quick_save_key(game, KeyCode::F5),
-            Action::Load => self.quick_save_key(game, KeyCode::F9),
+            Action::QuickSave => self.quick_save(game, true),
             Action::Material(i) => {
                 self.select_material(i);
                 self.resume_menu();
@@ -739,7 +804,7 @@ impl Engine {
             Action::Volume => self.volume = if self.volume >= 0.99 { 0.0 } else { (self.volume + 0.1).min(1.0) },
             Action::Ambience => self.ambience_volume = if self.ambience_volume >= 0.99 { 0.0 } else { (self.ambience_volume + 0.1).min(1.0) },
             Action::Sensitivity => self.controls.look_speed = if self.controls.look_speed >= 0.0049 { 0.00125 } else { self.controls.look_speed + 0.00125 },
-            Action::Flight => self.builtin_key(KeyCode::KeyF),
+            Action::Flight => self.toggle_flight(),
             Action::Support => self.sim.support_on_place = !self.sim.support_on_place,
             Action::Time => {
                 let day = self.day.get_or_insert(DayNight::at(12.0));
@@ -762,7 +827,17 @@ impl Engine {
                 self.menu.spread += 1;
                 self.menu.hits.clear();
             }
+            Action::Music => self.sound.music_volume = if self.sound.music_volume >= 0.99 { 0.0 } else { (self.sound.music_volume + 0.1).min(1.0) },
+            Action::Autosave => {
+                const STEPS: [f32; 6] = [0.0, 1.0, 2.0, 5.0, 10.0, 15.0];
+                let i = STEPS.iter().position(|&s| s > self.saves.autosave_minutes).unwrap_or(0);
+                self.saves.autosave_minutes = STEPS[i];
+            }
+            Action::Rebind(..) | Action::ResetBindings | Action::ControlsList(_) => self.bindings_action(a),
+            Action::Slot(..) | Action::NewSlot | Action::SaveSlot | Action::LoadSlot | Action::DeleteSlot => self.slots_action(game, a),
         }
+        // the player's choices are kept (written at the end of the frame if they changed)
+        self.prefs.dirty = true;
     }
     pub(super) fn apply_equipped(&mut self, left: bool) {
         self.last_edit_tick = self.sim.tick;
@@ -787,6 +862,323 @@ impl Engine {
         }
     }
 }
+/// Rows of the binding table and of the slot list per page.
+const BIND_ROWS: usize = 7;
+const SLOT_ROWS: usize = 6;
+
+impl Menu {
+    /// Controls: each action with its two keys and its pad button; a click
+    /// waits for the input to put there.
+    fn bindings_page(&mut self, c: &mut Canvas, e: &Engine) {
+        c.text(125, 48, 2, "Controls", INK);
+        self.button(c, [300, 46, 84, 18], Action::ControlsList(false), "Bindings", true);
+        self.button(c, [390, 46, 84, 18], Action::ControlsList(true), "All keys", false);
+        c.text(125, 72, 1, "Action", MUTED);
+        c.text(260, 72, 1, "Key", MUTED);
+        c.text(342, 72, 1, "Key 2", MUTED);
+        c.text(424, 72, 1, "Pad", MUTED);
+        let actions = e.bindings.actions();
+        let pages = actions.len().div_ceil(BIND_ROWS).max(1);
+        self.spread = self.spread.min(pages - 1);
+        for (row, (i, a)) in actions.iter().enumerate().skip(self.spread * BIND_ROWS).take(BIND_ROWS).enumerate() {
+            let y = 84 + 20 * row as i32;
+            c.text(125, y + 5, 1, &shorten(&a.label, 16), INK);
+            for slot in 0..3u8 {
+                let waiting = self.rebind.is_some_and(|(j, s)| j == i && s == slot_of(slot));
+                let label = if waiting {
+                    "...".to_string()
+                } else if slot < 2 {
+                    a.keys[slot as usize].map_or_else(|| "-".to_string(), |b| b.label())
+                } else {
+                    a.pad.map_or("-", crate::bindings::pad_label).to_string()
+                };
+                let (x, w) = [(258, 78), (340, 78), (422, 52)][slot as usize];
+                self.button(c, [x, y, w, 18], Action::Rebind(i, slot), &shorten(&label, if slot < 2 { 9 } else { 6 }), waiting);
+            }
+        }
+        self.pager(c, pages, 228);
+        self.button(c, [390, 226, 84, 20], Action::ResetBindings, "Reset all", false);
+        let hint = match self.rebind.and_then(|(i, s)| actions.get(i).map(|a| (a, s))) {
+            Some((a, Slot::Pad)) => format!("Press a pad button for {} (Start cancels)", a.label),
+            Some((a, _)) => format!("Press a key or button for {} (Esc cancels, Backspace clears)", a.label),
+            None if e.status.is_empty() => "Click a key to change it; a key in use is swapped".into(),
+            None => e.status.clone(),
+        };
+        c.text(124, 255, 1, &shorten(&hint, 43), MUTED);
+    }
+
+    /// Saves: the slots, newest first, and what to do with the one picked.
+    fn saves_page(&mut self, c: &mut Canvas, e: &Engine) {
+        c.text(125, 48, 2, "Saves", INK);
+        let pages = self.slots.len().div_ceil(SLOT_ROWS).max(1);
+        self.spread = self.spread.min(pages - 1);
+        if self.slots.is_empty() {
+            c.text(125, 84, 1, "No saves yet. New save writes the first one.", MUTED);
+        }
+        let rows: Vec<(usize, crate::saves::SlotInfo)> = self.slots.iter().cloned().enumerate().skip(self.spread * SLOT_ROWS).take(SLOT_ROWS).collect();
+        for (row, (i, s)) in rows.into_iter().enumerate() {
+            let y = 72 + 21 * row as i32;
+            let b = [124, y, 350, 19];
+            let picked = self.slot == Some(i);
+            let hover = self.register(c, b, Action::Slot(i));
+            c.rect(b, if hover || picked { MINT } else { TILE });
+            if picked {
+                c.rect([124, y, 3, 19], MUTED);
+            }
+            let t = s.play_time_s() as u64;
+            let when = if s.damaged.is_some() { "damaged".to_string() } else { crate::saves::age(s.modified) };
+            c.text(131, y + 6, 1, &shorten(&s.name, 17), INK);
+            c.text(275, y + 6, 1, &shorten(&when, 11), if s.damaged.is_some() { [0.6, 0.2, 0.15, 1.0] } else { MUTED });
+            c.text(372, y + 6, 1, &format!("{}:{:02} {:>4.1}M", t / 60, t % 60, s.bytes as f64 / (1 << 20) as f64), MUTED);
+        }
+        if pages > 1 {
+            self.pager(c, pages, 200);
+        }
+        let picked = self.slot.is_some_and(|i| i < self.slots.len());
+        let naming = self.naming.is_some();
+        self.button(c, [124, 222, 84, 22], Action::NewSlot, "New save", naming);
+        if picked {
+            self.button(c, [213, 222, 84, 22], Action::SaveSlot, "Save here", false);
+            self.button(c, [302, 222, 84, 22], Action::LoadSlot, "Load", false);
+            self.button(c, [391, 222, 83, 22], Action::DeleteSlot, if self.confirm_delete { "Sure?" } else { "Delete" }, self.confirm_delete);
+        }
+        let line = if let Some(name) = &self.naming {
+            format!("Name: {name}_   Enter saves, Esc cancels")
+        } else if !e.status.is_empty() {
+            e.status.clone()
+        } else {
+            match e.saves.autosave_in() {
+                Some(s) => format!("Next autosave in {}:{:02}", s as u32 / 60, s as u32 % 60),
+                None => "Autosave is off (Settings, World & sound)".into(),
+            }
+        };
+        c.text(124, 255, 1, &shorten(&line, 43), if self.naming.is_some() { INK } else { MUTED });
+    }
+}
+
+fn slot_of(i: u8) -> Slot {
+    if i < 2 {
+        Slot::Key(i as usize)
+    } else {
+        Slot::Pad
+    }
+}
+
+/// The character a key types in a slot name.
+fn typed(key: KeyCode, shift: bool) -> Option<char> {
+    let label = crate::bindings::key_label(key);
+    let mut chars = label.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return match key {
+            KeyCode::Space => Some(' '),
+            _ => None,
+        };
+    }
+    match ch {
+        'A'..='Z' => Some(if shift { ch } else { ch.to_ascii_lowercase() }),
+        '0'..='9' => Some(if shift && ch == '9' {
+            '('
+        } else if shift && ch == '0' {
+            ')'
+        } else {
+            ch
+        }),
+        '-' => Some(if shift { '_' } else { '-' }),
+        '.' => Some('.'),
+        _ => None,
+    }
+}
+
+impl Engine {
+    /// Waiting on the Controls page for the input to bind.
+    pub(crate) fn menu_rebinding(&self) -> bool {
+        self.paused() && self.menu.rebind.is_some()
+    }
+
+    fn bind(&mut self, input: Option<crate::bindings::SlotInput>) {
+        let Some((i, slot)) = self.menu.rebind.take() else { return };
+        let Some(a) = self.bindings.actions().get(i).map(|a| (a.id.clone(), a.label.clone())) else { return };
+        self.status = match self.bindings.set(&a.0, slot, input) {
+            Ok(Some(other)) => {
+                format!("{}: {} (swapped with {})", a.1, self.bindings.describe(&a.0), self.bindings.get(&other).map_or(other.as_str(), |o| o.label.as_str()))
+            }
+            Ok(None) => format!("{}: {}", a.1, self.bindings.describe(&a.0)),
+            Err(e) => e,
+        };
+        self.menu.hits.clear();
+        self.prefs.dirty = true;
+    }
+
+    /// A key while an action waits for one: bind it (Escape cancels,
+    /// Backspace or Delete clears the slot).
+    fn rebind_key(&mut self, key: KeyCode) -> bool {
+        let Some((_, slot)) = self.menu.rebind else { return false };
+        match key {
+            KeyCode::Escape => {
+                self.menu.rebind = None;
+                self.status = "not changed".into();
+            }
+            KeyCode::Backspace | KeyCode::Delete => self.bind(None),
+            _ if slot == Slot::Pad => {}
+            _ => self.bind(Some(crate::bindings::SlotInput::Bind(crate::bindings::Binding::Key(key)))),
+        }
+        true
+    }
+
+    /// A mouse button while an action waits for one: bind it.
+    pub(crate) fn menu_mouse(&mut self, button: MouseButton) -> bool {
+        match self.menu.rebind {
+            Some((_, Slot::Key(_))) if self.paused() => {
+                self.bind(Some(crate::bindings::SlotInput::Bind(crate::bindings::Binding::Mouse(button))));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A pad button while the menu is open (or Start, which opens it): it
+    /// moves through the menu, or goes to the pad slot waiting for one.
+    pub(crate) fn menu_pad<G: Game>(&mut self, game: &mut G, b: PadButton, pressed: bool) -> bool {
+        if !(self.paused() || (self.controls.pause_menu && b == PadButton::Start)) {
+            return false;
+        }
+        if let Some((_, slot)) = self.menu.rebind.filter(|_| self.paused()) {
+            if pressed {
+                if b == PadButton::Start {
+                    self.menu.rebind = None;
+                    self.status = "not changed".into();
+                } else if slot == Slot::Pad {
+                    self.bind(Some(crate::bindings::SlotInput::Pad(b)));
+                }
+            }
+            return true;
+        }
+        let key = match b {
+            PadButton::B | PadButton::Start => KeyCode::Escape,
+            PadButton::A => KeyCode::Enter,
+            PadButton::DPadUp | PadButton::LeftBumper | PadButton::DPadLeft => KeyCode::ArrowUp,
+            PadButton::DPadDown | PadButton::RightBumper | PadButton::DPadRight => KeyCode::ArrowDown,
+            _ => return true,
+        };
+        self.menu_key(game, key, pressed);
+        true
+    }
+
+    fn bindings_action(&mut self, a: Action) {
+        match a {
+            Action::Rebind(i, slot) => {
+                let s = slot_of(slot);
+                // a second click on the slot waiting clears the wait
+                self.menu.rebind = if self.menu.rebind == Some((i, s)) { None } else { Some((i, s)) };
+                self.menu.hits.clear();
+            }
+            Action::ResetBindings => {
+                self.bindings.reset();
+                self.menu.rebind = None;
+                self.status = "every control back to its default".into();
+            }
+            Action::ControlsList(list) => {
+                self.menu.controls_list = list;
+                self.menu.spread = 0;
+                self.menu.rebind = None;
+                self.menu.hits.clear();
+                self.menu.focus = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Read the saves folder again for the Saves page.
+    fn refresh_slots(&mut self) {
+        let picked = self.menu.slot.and_then(|i| self.menu.slots.get(i)).map(|s| s.name.clone());
+        self.menu.slots = self.list_slots();
+        self.menu.slot = picked.and_then(|n| self.menu.slots.iter().position(|s| s.name == n));
+        self.menu.hits.clear();
+    }
+
+    /// The next free "Save N" name.
+    fn new_slot_name(&self) -> String {
+        (1..).map(|i| format!("Save {i}")).find(|n| !self.menu.slots.iter().any(|s| s.name.eq_ignore_ascii_case(n))).unwrap()
+    }
+
+    fn slots_action<G: Game>(&mut self, game: &mut G, a: Action) {
+        if a != Action::DeleteSlot {
+            self.menu.confirm_delete = false;
+        }
+        let picked = self.menu.slot.and_then(|i| self.menu.slots.get(i)).map(|s| s.name.clone());
+        match a {
+            Action::Slot(i) => {
+                self.menu.slot = Some(i);
+                self.menu.naming = None;
+            }
+            Action::NewSlot => self.menu.naming = if self.menu.naming.is_some() { None } else { Some(self.new_slot_name()) },
+            Action::SaveSlot => {
+                if let Some(name) = picked {
+                    self.save_named(game, &name);
+                }
+            }
+            Action::LoadSlot => {
+                if let Some(name) = picked {
+                    self.status = match self.load_slot(game, &name) {
+                        Ok(l) if l.from_backup => format!("'{name}' was damaged; loaded its backup (tick {})", self.sim.tick),
+                        Ok(_) => format!("loaded '{name}' (tick {})", self.sim.tick),
+                        Err(e) => format!("cannot load '{name}': {e}"),
+                    };
+                    self.refresh_slots();
+                }
+            }
+            Action::DeleteSlot => {
+                if let Some(name) = picked {
+                    if self.menu.confirm_delete {
+                        self.menu.confirm_delete = false;
+                        self.status = match self.delete_slot(&name) {
+                            Ok(()) => format!("deleted '{name}'"),
+                            Err(e) => e,
+                        };
+                        self.menu.slot = None;
+                        self.refresh_slots();
+                    } else {
+                        self.menu.confirm_delete = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn save_named<G: Game>(&mut self, game: &G, name: &str) {
+        self.status = match self.save_slot(game, name) {
+            Ok(s) => format!("saved '{}' (tick {}, {:.1} MiB)", s.name, s.tick, s.bytes as f64 / (1 << 20) as f64),
+            Err(e) => format!("cannot save: {e}"),
+        };
+        self.refresh_slots();
+        self.menu.slot = self.menu.slots.iter().position(|s| s.name == name.trim());
+    }
+
+    /// A key while a slot name is typed: letters, digits, space, `-`, `_`,
+    /// `.`, brackets; Backspace, Enter saves, Escape cancels.
+    fn naming_key<G: Game>(&mut self, game: &mut G, key: KeyCode) -> bool {
+        let Some(name) = &mut self.menu.naming else { return false };
+        match key {
+            KeyCode::Escape => self.menu.naming = None,
+            KeyCode::Backspace => {
+                name.pop();
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                let name = self.menu.naming.take().unwrap_or_default();
+                self.save_named(game, &name);
+            }
+            _ => {
+                if let Some(ch) = typed(key, self.menu.shift).filter(|_| name.chars().count() < 40) {
+                    name.push(ch);
+                }
+            }
+        }
+        true
+    }
+}
+
 fn next_quarter(v: f32) -> f32 {
     ((v * 4.0).round() as u32 + 1).rem_euclid(5) as f32 * 0.25
 }
@@ -873,5 +1265,73 @@ mod tests {
         e.pad_axes(&mut (), Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
         e.pad_axes(&mut (), Vec2::ZERO, Vec2::ZERO, 0.0, 1.0);
         assert_eq!(e.history.len(), 1);
+    }
+
+    #[test]
+    fn controls_page_rebinds_by_pressing_a_key() {
+        let mut e = scene();
+        click(&mut e, Action::Page(Page::Controls));
+        let jump = e.bindings.actions().iter().position(|a| a.id == action::JUMP).unwrap();
+        click(&mut e, Action::Rebind(jump, 0));
+        assert!(e.menu_rebinding());
+        // Escape cancels and the menu stays open
+        e.menu_key(&mut (), KeyCode::Escape, true);
+        assert!(e.paused() && !e.menu_rebinding());
+        assert_eq!(e.bindings.action_for(Binding::Key(KeyCode::Space)), Some(action::JUMP));
+        // W is forward's: the two swap
+        click(&mut e, Action::Rebind(jump, 0));
+        e.menu_key(&mut (), KeyCode::KeyW, true);
+        assert_eq!(e.bindings.action_for(Binding::Key(KeyCode::KeyW)), Some(action::JUMP));
+        assert_eq!(e.bindings.action_for(Binding::Key(KeyCode::Space)), Some(action::FORWARD));
+        assert!(e.status.contains("swapped"), "{}", e.status);
+        // a mouse button into the second slot, Backspace clears it again
+        click(&mut e, Action::Rebind(jump, 1));
+        assert!(e.menu_mouse(MouseButton::Back));
+        assert_eq!(e.bindings.get(action::JUMP).unwrap().keys[1], Some(Binding::Mouse(MouseButton::Back)));
+        click(&mut e, Action::Rebind(jump, 1));
+        e.menu_key(&mut (), KeyCode::Backspace, true);
+        assert_eq!(e.bindings.get(action::JUMP).unwrap().keys[1], None);
+        // the pad slot takes a pad button; Start cancels
+        click(&mut e, Action::Rebind(jump, 2));
+        e.pad_button(&mut (), PadButton::RightStick, true);
+        assert_eq!(e.bindings.get(action::JUMP).unwrap().pad, Some(PadButton::RightStick));
+        click(&mut e, Action::ResetBindings);
+        assert_eq!(e.bindings, crate::bindings::Bindings::defaults());
+        click(&mut e, Action::ControlsList(true));
+        click(&mut e, Action::ControlsList(false));
+        assert!(e.paused());
+    }
+
+    #[test]
+    fn saves_page_names_saves_and_loads_them() {
+        let dir = std::env::temp_dir().join(format!("papinvox-menu-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = scene();
+        e.saves.dir = Some(dir.clone());
+        click(&mut e, Action::Page(Page::Saves));
+        click(&mut e, Action::NewSlot);
+        assert_eq!(e.menu.naming.as_deref(), Some("Save 1"));
+        e.menu_key(&mut (), KeyCode::Backspace, true);
+        e.menu_key(&mut (), KeyCode::ShiftLeft, true);
+        e.menu_key(&mut (), KeyCode::KeyA, true);
+        e.menu_key(&mut (), KeyCode::ShiftLeft, false);
+        e.menu_key(&mut (), KeyCode::KeyB, true);
+        e.menu_key(&mut (), KeyCode::Enter, true);
+        assert!(e.paused(), "Enter saves, the menu stays");
+        assert_eq!(e.list_slots()[0].name, "Save Ab");
+        assert_eq!(e.menu.slot, Some(0));
+        e.step(&mut ());
+        click(&mut e, Action::SaveSlot);
+        click(&mut e, Action::LoadSlot);
+        assert_eq!(e.sim.tick, 1);
+        click(&mut e, Action::DeleteSlot);
+        assert!(dir.join("Save Ab.vxs").exists(), "the first click only asks");
+        click(&mut e, Action::DeleteSlot);
+        assert!(!dir.join("Save Ab.vxs").exists() && !dir.join("Save Ab.vxs.bak").exists());
+        // Escape while naming cancels without leaving the menu
+        click(&mut e, Action::NewSlot);
+        e.menu_key(&mut (), KeyCode::Escape, true);
+        assert!(e.paused() && e.menu.naming.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

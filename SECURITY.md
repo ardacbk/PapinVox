@@ -1,7 +1,8 @@
 # Security
 
 PapinVox reads files that may come from others: saves (`.vxs`), replays and
-MagicaVoxel models (`.vox`), and appearance recipe files. A file that makes
+MagicaVoxel models and scenes (`.vox`), prefabs (`.vxp`), sound files
+(`.ogg`, `.wav`), the settings file and appearance recipe files. A file that makes
 the engine crash, hang, use unbounded memory or write outside its folder is a
 security bug.
 

@@ -46,11 +46,14 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 pub mod audio;
 mod autoscale;
+pub mod bindings;
 mod engine;
 #[cfg(feature = "gamepad")]
 mod gamepad;
 mod gfx;
 pub mod pad;
+pub mod saves;
+pub mod settings;
 
 pub use engine::{Controls, DayNight, Engine, GpuInfo, Input, ViewRequests};
 pub use gfx::{Gfx, Offscreen};
@@ -60,7 +63,8 @@ pub use {glam, voxel_core, voxel_render};
 
 /// The names most games need.
 pub mod prelude {
-    pub use crate::audio::Sound;
+    pub use crate::audio::{ClipId, Sound};
+    pub use crate::bindings::{action, Binding};
     pub use crate::pad::PadButton;
     pub use crate::{run, run_engine, Config, Controls, DayNight, Engine, Game, Input, KeyCode, MouseButton, Start};
     pub use glam::{IVec3, Quat, Vec2, Vec3};
@@ -100,6 +104,12 @@ pub trait Game: 'static {
     /// A mouse button went down or up while the cursor is captured.
     fn mouse(&mut self, engine: &mut Engine, button: MouseButton, pressed: bool) {
         let _ = (engine, button, pressed);
+    }
+    /// An action went down or up: a built-in one ([indings::action])
+    /// or one the game added with [indings::Bindings::add], from its
+    /// key, mouse button or pad button (after the built-in controls saw it).
+    fn action(&mut self, engine: &mut Engine, action: &str, pressed: bool) {
+        let _ = (engine, action, pressed);
     }
     /// The game's own state for saves (score, inventory, ...), in any form:
     /// the engine stores the bytes with the world and hands them back to
@@ -156,6 +166,11 @@ pub struct Config {
     /// Open the default sound output for [`Engine::play`] and the built-in
     /// sounds. Without a device the game runs silent.
     pub audio: bool,
+    /// The saves folder: save slots and autosaves ([saves]).
+    pub saves_dir: std::path::PathBuf,
+    /// The settings file ([settings]): read before the window opens and
+    /// written when a setting changes; None keeps nothing.
+    pub settings: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -174,6 +189,8 @@ impl Default for Config {
             watch_looks: false,
             extra_looks: String::new(),
             audio: true,
+            saves_dir: std::path::PathBuf::from("saves"),
+            settings: Some(std::path::PathBuf::from("saves/settings.txt")),
         }
     }
 }
@@ -215,8 +232,19 @@ pub fn run<G: Game, S: Into<Start>>(config: Config, world: impl FnOnce() -> S, g
 
 /// Run `game` on an engine built beforehand (the resolution must already be
 /// set and `config.res` is not used; neither is `config.on_foot`).
-pub fn run_engine<G: Game>(config: Config, mut engine: Engine, mut game: G) -> Result<(), String> {
+pub fn run_engine<G: Game>(mut config: Config, mut engine: Engine, mut game: G) -> Result<(), String> {
     game.start(&mut engine);
+    if engine.saves.dir.is_none() {
+        engine.saves.dir = Some(config.saves_dir.clone());
+    }
+    // the player's own choices win over the game's defaults
+    if let Some(path) = config.settings.clone() {
+        let w = engine.use_settings_file(path);
+        config.fullscreen = w.fullscreen.unwrap_or(config.fullscreen);
+        config.vsync = w.vsync.unwrap_or(config.vsync);
+        config.render_scale = w.render_scale.unwrap_or(config.render_scale);
+        config.auto_scale = w.auto_scale.unwrap_or(config.auto_scale);
+    }
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let audio = if config.audio { audio::Audio::open() } else { None };
@@ -337,13 +365,13 @@ impl<G: Game> Runner<G> {
         }
         self.engine.frame(&mut self.game, dt as f32);
         if self.engine.view.quit {
+            let _ = self.engine.store_settings();
             el.exit();
             return;
         }
-        let sounds = std::mem::take(&mut self.engine.sounds);
-        if let Some(a) = &self.audio {
-            a.play(sounds, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume);
-            a.ambience(&self.engine.ambience, &self.engine.camera, Engine::cells_per_metre(), self.engine.volume * self.engine.ambience_volume);
+        match &self.audio {
+            Some(a) => a.update(&mut self.engine),
+            None => audio::drain(&mut self.engine),
         }
         self.sync_cursor();
         self.update_title();
@@ -445,7 +473,10 @@ impl<G: Game> ApplicationHandler for Runner<G> {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                let _ = self.engine.store_settings();
+                el.exit();
+            }
             WindowEvent::Resized(s) => {
                 self.engine.menu_resized();
                 if s.width == 0 || s.height == 0 {
@@ -461,7 +492,8 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if !event.repeat {
-                        if code == KeyCode::F11 {
+                        if self.engine.bindings.action_for(bindings::Binding::Key(code)) == Some(bindings::action::FULLSCREEN) && !self.engine.menu_rebinding()
+                        {
                             if event.state == ElementState::Pressed {
                                 self.engine.toggle_fullscreen();
                             }
@@ -484,6 +516,11 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                     return;
                 }
                 if self.engine.paused() {
+                    // a button pressed to rebind an action
+                    if pressed && self.engine.menu_mouse(button) {
+                        self.menu_click_held = button == MouseButton::Left;
+                        return;
+                    }
                     if pressed && button == MouseButton::Left {
                         self.menu_click_held = true;
                         self.engine.menu_click(&mut self.game);

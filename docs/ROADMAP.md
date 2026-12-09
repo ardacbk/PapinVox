@@ -7,8 +7,9 @@ importance.
 ## Engine API
 
 - **Registered materials everywhere.** Games can register materials at
-  start-up, but the built-in generators and the MagicaVoxel palette table
-  only know the built-in ones (a game's own `Generator` can use them).
+  start-up, but the built-in generators and the palette table of the
+  MagicaVoxel scenes only know the built-in ones (a game's own `Generator`
+  can use them, and `VoxScene::import` registers a model's own).
 - **Generators that decorate across chunks.** A registered `Generator`
   makes one chunk at a time; trees, bridges and other structures that span
   chunks need a second, deterministic pass (the built-in landscape does this
@@ -21,9 +22,8 @@ importance.
 - **Entities.** Besides the player and voxel bodies there is no notion of
   game objects (NPCs, items, triggers). A small entity layer with
   deterministic update order would make game logic much easier.
-- **Save slots.** `Engine::save` stores the simulation and the game's own
-  bytes (`Game::save_data`); there is one quick-save file and no list of
-  saves, no thumbnails and no autosave.
+- **Save thumbnails.** Named slots, autosaves and backups are in; the Saves
+  page lists names, ticks and sizes but shows no picture of each save.
 - **Publishing.** Decide on a semver policy for the public API before
   publishing the crates to crates.io.
 
@@ -32,10 +32,10 @@ importance.
 - **Richer UI.** `Engine::ui` draws text, rectangles and panels with a
   built-in 8×8 pixel font (Latin-1 and Turkish). Buttons, mouse input on
   panels, other fonts and scripts are missing (or an egui integration).
-- **More sound.** Sounds are synthesised from a fixed set of recipes, with
-  beds for water and rain. Sound files, music, wind, sound muffled under
-  water and echoes are missing.
-- **Rebinding keys and gamepad buttons**, and pad vibration.
+- **More sound.** Sound files, music, muffling under water and behind
+  terrain and echoes in enclosed spaces are in; wind is missing.
+- **Pad vibration**, and rebinding the sticks (buttons, keys and mouse
+  buttons can be rebound).
 - **Networking.** The simulation is deterministic and every change is a
   command, which is the basis for lockstep multiplayer; nothing is built yet.
 - **Scripting or hot-reloadable game logic.**

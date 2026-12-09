@@ -84,6 +84,35 @@ until then, anything may change between commits.
 - Dynamic resolution: the trace scale steps down when frames are slower
   than 60 FPS and back up when there is room, ignoring frames that are slow
   on the CPU (`Config::auto_scale`, on by default).
+- Save slots: `Engine::save_slot`, `load_slot`, `list_slots` (newest first,
+  with tick, play time and size) and `delete_slot` in `Config::saves_dir`,
+  and a Saves page in the menu to name, save, load and delete them. Saving
+  over a slot keeps the previous save as `<name>.vxs.bak`; a damaged or
+  cut-short file loads from it (`Loaded::from_backup`, `SlotInfo::damaged`).
+  F5 / F9 keep the same backup. Autosave every `Saves::autosave_minutes`
+  (5 by default) of unpaused play, taking turns between two files.
+- Key bindings (`voxel_app::bindings`): every built-in control is an action
+  bound to up to two keys or mouse buttons and one gamepad button.
+  `Bindings::add` gives a game its own actions, heard in the new
+  `Game::action` hook. The Controls page rebinds them: press the new key,
+  Escape cancels, a key another action uses swaps over.
+- A settings file (`Config::settings`, `saves/settings.txt`): bindings,
+  volumes, look speed, display scale, fullscreen, vsync, the render toggles
+  and the autosave interval come back at the next start; `Engine::setting`
+  / `set_setting` keep a game's own values there.
+- `VoxScene`: whole MagicaVoxel files with every model placed by the scene
+  graph (`nTRN` / `nGRP` / `nSHP`, frame-0 translation and rotation, hidden
+  nodes and layers left out) and the materials (`MATL`, `MATT`).
+  `VoxScene::material_def`, `look` and `import` turn them into registered
+  materials (emission glows; metal, glass and roughness set density,
+  hardness and friction), appearance recipes and a prefab; `VoxScene::write`
+  writes one. `VoxModel::parse` reads files as before.
+- Sound: muffled and lower under water, with a crossfade at the surface;
+  reverb in enclosed spaces, its length from the size of the room measured
+  with rays; sources behind terrain low-passed. `.ogg` and `.wav` files
+  (`Engine::load_sound`, `play_clip`, `play_file`) and a streamed music track
+  with fades (`play_music`, `stop_music`, a Music volume on the menu).
+  Decoding uses `lewton` and `hound`.
 
 ### Changed
 

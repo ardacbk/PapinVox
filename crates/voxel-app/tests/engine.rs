@@ -276,6 +276,17 @@ fn held_edit_repeats_on_the_loaded_clock() {
     assert_eq!(e.sim.world.material(hit), AIR);
 }
 
+/// The tests that draw take turns on the GPU: with several of them
+/// rendering at once in this process, the Windows driver crashed the test
+/// binary now and then (access violation, about 1 run in 15; never with
+/// the drawing tests left out).
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
+    GPU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Call it holding [`gpu_turn`], and keep the turn while the renderer lives.
 fn render_test_world(world: World, size: (u32, u32)) -> Option<voxel_app::Offscreen> {
     let mut engine = Engine::new(world).unwrap();
     match voxel_app::Offscreen::new(&mut engine, size, &voxel_app::Config { render_scale: 1.0, ..Default::default() }) {
@@ -312,6 +323,7 @@ fn air_separates_distant_silhouettes_from_near_ones() {
     let mut world = World::with_chunks(IVec3::splat(2));
     world.fill_box(IVec3::ZERO, IVec3::new(32, 64, 2), ids::CHAR);
     world.fill_box(IVec3::new(32, 0, 0), IVec3::new(64, 64, 2), ids::SNOW);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(world, (64, 64)) else { return };
     let mut samples = |distance: f32| {
         let eye = Vec3::new(32.0, 32.0, -distance);
@@ -346,6 +358,7 @@ fn air_separates_distant_silhouettes_from_near_ones() {
 fn highlighted_floor_cells_are_the_cells_removed_by_the_equipped_brush() {
     let size = (128, 128);
     let mut initial = floor();
+    let _turn = gpu_turn();
     let mut off = match voxel_app::Offscreen::new(&mut initial, size, &Default::default()) {
         Ok(off) => off,
         Err(e) if e == "no GPU adapter" => return,
@@ -409,6 +422,7 @@ fn an_exterior_crown_occludes_the_fine_world_behind_it() {
     let size = (96, 96);
     let mut fine = World::with_chunks(IVec3::splat(2));
     fine.fill_box(IVec3::ZERO, IVec3::new(2, 64, 64), ids::LEAVES_PINK);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(fine, size) else { return };
     let spec = LevelSpec { origin: IVec3::new(-32, 0, 0), dims: IVec3::splat(64), shift: 1 };
     let mut world = World::new();
@@ -453,6 +467,7 @@ fn the_near_land_is_drawn_past_the_grid_and_swapped_whole() {
     let size = (96, 96);
     let mut fine = World::with_chunks(IVec3::splat(2));
     fine.fill_box(IVec3::ZERO, IVec3::new(2, 64, 64), ids::LEAVES_PINK);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(fine, size) else { return };
     // the far land in fine cells, past the grid's low x side
     let spec = LevelSpec { origin: IVec3::new(-64, 0, 0), dims: IVec3::splat(64), shift: 0 };
@@ -505,6 +520,7 @@ fn staged_levels_appear_only_once_fully_sent() {
     let size = (96, 96);
     let mut fine = World::with_chunks(IVec3::splat(2));
     fine.fill_box(IVec3::ZERO, IVec3::new(2, 64, 64), ids::LEAVES_PINK);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(fine, size) else { return };
     let spec = LevelSpec { origin: IVec3::new(-32, 0, 0), dims: IVec3::splat(64), shift: 1 };
     let mut world = World::new();
@@ -561,6 +577,7 @@ fn moving_past_a_crown_does_not_change_level_from_frame_noise() {
     let size = (96, 96);
     let mut fine = World::with_chunks(IVec3::new(4, 2, 2));
     fine.fill_box(IVec3::new(68, 0, 0), IVec3::new(70, 64, 64), ids::LEAVES_PINK);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(fine, size) else { return };
     let spec = LevelSpec { origin: IVec3::ZERO, dims: IVec3::splat(64), shift: 1 };
     // Distinct colours expose any switch in the middle of a flat surface.
@@ -606,6 +623,7 @@ fn stationary_taa_preserves_pixel_wide_detail_across_a_render_scale_change() {
         world.fill_box(IVec3::new(x, 0, 32), IVec3::new(x + 1, 64, 33), material);
     }
     let size = (160, 96);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(world, size) else { return };
     let camera = Camera::look_at(Vec3::new(64.0, 32.0, -16.0), Vec3::new(64.0, 32.0, 32.0), 90.0);
     let view = off.texture().create_view(&Default::default());
@@ -660,6 +678,7 @@ fn sun_shafts_hold_still_without_temporal_accumulation() {
         world.fill_box(IVec3::new(x, 25, 24), IVec3::new(x + 5, 27, 112), ids::PLANKS);
     }
     let size = (128, 80);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(world, size) else { return };
     let camera = Camera::look_at(Vec3::new(64.0, 14.0, 12.0), Vec3::new(64.0, 10.0, 120.0), 60.0);
     let view = off.texture().create_view(&Default::default());
@@ -695,6 +714,7 @@ fn sealing_a_room_cuts_skylight_but_glowing_stone_lights_the_floor() {
     world.fill_box(IVec3::splat(2), IVec3::splat(54), ids::STONE);
     world.fill_box(IVec3::new(4, 4, 4), IVec3::new(52, 55, 52), AIR);
     let mut engine = Engine::new(world).unwrap();
+    let _turn = gpu_turn();
     let mut off = match voxel_app::Offscreen::new(&mut engine, (96, 64), &Default::default()) {
         Ok(off) => off,
         Err(e) if e == "no GPU adapter" => return,
@@ -744,6 +764,7 @@ fn wind_keeps_a_single_layer_of_leaves_connected() {
     let mut world = World::with_chunks(IVec3::splat(2));
     world.fill_box(IVec3::new(4, 4, 42), IVec3::new(60, 60, 43), ids::LEAVES);
     let (w, h) = (483, 363);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(world, (w, h)) else { return };
     let camera = Camera::look_at(Vec3::new(32.5, 32.5, -34.0), Vec3::new(32.5, 32.5, 42.0), 45.0);
     let mut silhouettes = Vec::new();
@@ -818,6 +839,7 @@ fn suspended_turf_keeps_blades_on_the_ground_below() {
     let mut world = World::with_chunks(IVec3::new(3, 2, 3));
     world.fill_box(IVec3::new(0, 4, 0), IVec3::new(96, 5, 96), ids::GRASS);
     world.fill_box(IVec3::new(0, 22, 0), IVec3::new(96, 46, 96), ids::GRASS);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(world, (256, 144)) else { return };
     let camera = Camera::look_at(Vec3::new(45.0, 11.0, 24.0), Vec3::new(45.0, 5.0, 44.0), 44.0);
     let bare = capture_view(&mut off, &camera, Vec3::Y, false, false);
@@ -834,6 +856,7 @@ fn distant_grass_obeys_the_shadow_switch() {
     // from the right. Blade tips stand against the sky beyond the strip.
     world.fill_box(IVec3::new(25, 0, 145), IVec3::new(70, 6, 164), ids::GRASS);
     world.fill_box(IVec3::new(74, 0, 100), IVec3::new(76, 50, 170), ids::STONE);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(world, (512, 256)) else { return };
     let camera = Camera::look_at(Vec3::new(48.0, 6.5, 10.0), Vec3::new(48.0, 6.5, 150.0), 25.0);
     let mut capture = |grass, shadows| capture_view(&mut off, &camera, Vec3::new(1.0, 0.45, -0.2), grass, shadows);
@@ -869,6 +892,7 @@ fn a_forked_branch_casts_stable_shadows_on_ground_and_grass() {
         }
     }
     let size = (160, 128);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(world, size) else { return };
     let cam = Camera::look_at(Vec3::new(53.0, 66.0, 91.0), Vec3::new(53.0, 5.0, 94.0), 32.0);
     let view = off.texture().create_view(&Default::default());
@@ -930,6 +954,7 @@ fn a_thin_canopy_still_casts_a_shadow_when_a_cell_is_subpixel() {
     let mut world = World::with_chunks(IVec3::new(4, 2, 6));
     world.fill_box(IVec3::ZERO, IVec3::new(128, 8, 192), ids::STONE);
     world.fill_box(IVec3::new(64, 32, 128), IVec3::new(78, 33, 182), ids::PLANKS);
+    let _turn = gpu_turn();
     let Some(mut off) = render_test_world(world, (128, 64)) else { return };
     let camera = Camera::look_at(Vec3::new(48.0, 28.0, 10.0), Vec3::new(48.0, 8.0, 155.0), 40.0);
     let sun = Vec3::new(1.0, 1.0, 0.0);
@@ -1280,6 +1305,7 @@ fn glowing_stone_past_the_box_lights_the_ground_there() {
     let eye = Vec3::new(x, ground + 40.0, z);
     e.camera = Camera::look_at(eye, eye - Vec3::Y + Vec3::X * 0.01, 60.0);
     e.settings = voxel_render::FrameSettings { sun_dir: -Vec3::Y, clouds: 0.0, taa: false, shafts: false, bloom: false, grass: false, ..Default::default() };
+    let _turn = gpu_turn();
     let mut off = match voxel_app::Offscreen::new(&mut e, (96, 64), &Default::default()) {
         Ok(off) => off,
         Err(err) if err == "no GPU adapter" => return,
@@ -1326,6 +1352,7 @@ fn grass_past_the_box_follows_a_dig_at_once() {
     let eye = Vec3::new(x, far.ground_y(x, z) + 15.0, z);
     e.camera = Camera::look_at(eye, eye - Vec3::Y + Vec3::X * 0.01, 70.0);
     e.settings = voxel_render::FrameSettings { grass: true, ..Default::default() };
+    let _turn = gpu_turn();
     let mut off = match voxel_app::Offscreen::new(&mut e, (96, 64), &Default::default()) {
         Ok(off) => off,
         Err(err) if err == "no GPU adapter" => return,

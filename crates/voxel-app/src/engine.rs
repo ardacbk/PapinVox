@@ -23,8 +23,11 @@ use voxel_render::{Camera, FrameSettings, Highlight};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use crate::audio::{Ambience, Sound, SoundEvent};
+use crate::audio::{Ambience, Sound, SoundEvent, SoundState};
+use crate::bindings::{action, Binding, Bindings};
+use crate::pad::PadButton;
 use crate::Game;
+mod actions;
 mod exterior;
 mod menu;
 use menu::{Menu, Tool};
@@ -68,6 +71,8 @@ pub struct Input {
     pub stick_look: Vec2,
     /// Whether each trigger (right, left) counts as pressed.
     pub(crate) triggers: [bool; 2],
+    /// Pad buttons held now.
+    pub(crate) pad_held: HashSet<PadButton>,
 }
 
 impl Input {
@@ -100,6 +105,7 @@ impl Input {
         self.wheel = 0.0;
         self.stick_move = Vec2::ZERO;
         self.stick_look = Vec2::ZERO;
+        self.pad_held.clear();
         self.captured = false;
     }
 }
@@ -295,6 +301,16 @@ pub struct Engine {
     pub volume: f32,
     /// The water and rain beds' share of the master volume, 0 to 1.
     pub ambience_volume: f32,
+    /// Sound files, music and the listener's surroundings (see
+    /// [Engine::play_file], [Engine::play_music]).
+    pub sound: SoundState,
+    /// Which keys, mouse buttons and pad buttons do what (see
+    /// [crate::bindings]).
+    pub bindings: Bindings,
+    /// Save slots and autosaves (see [crate::saves]).
+    pub saves: crate::saves::Saves,
+    /// The settings file (see [crate::settings]).
+    pub prefs: crate::settings::Prefs,
     /// The key list at the top right of the screen while playing (F1).
     pub hud_keys: bool,
     /// The piece being carried: its body id and how far ahead, in cells.
@@ -482,6 +498,10 @@ impl Engine {
             sounds: Vec::new(),
             volume: 0.8,
             ambience_volume: 0.5,
+            sound: SoundState::default(),
+            bindings: Bindings::defaults(),
+            saves: Default::default(),
+            prefs: Default::default(),
             hud_keys: true,
             held: None,
             lifting: None,
@@ -632,7 +652,7 @@ impl Engine {
         if self.sounds.len() >= MAX_QUEUED_SOUNDS {
             self.sounds.remove(0);
         }
-        self.sounds.push(SoundEvent { sound, at, volume });
+        self.sounds.push(SoundEvent::new(sound, at, volume));
     }
 
     /// A built-in sound, if [`Controls::sounds`] is on.
@@ -1258,9 +1278,9 @@ impl Engine {
             && self.menu.tool.repeats()
             && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS
         {
-            if self.input.button(MouseButton::Left) {
+            if self.action_held(action::DIG) {
                 self.apply_equipped(true);
-            } else if self.input.button(MouseButton::Right) {
+            } else if self.action_held(action::BUILD) {
                 self.apply_equipped(false);
             }
         }
@@ -1380,7 +1400,11 @@ impl Engine {
         if self.ambience_due <= 0.0 {
             self.ambience_due = 0.25;
             self.ambience = if self.paused() || !self.controls.sounds { Ambience::default() } else { self.listen() };
+            if !self.paused() {
+                self.measure_acoustics();
+            }
         }
+        self.autosave_due(game, dt);
         self.settings.time = self.time;
         if let Some(day) = &mut self.day {
             if !self.controls.pause_menu || self.input.captured {
@@ -1401,6 +1425,7 @@ impl Engine {
         }
         self.input.look = Vec2::ZERO;
         self.input.wheel = 0.0;
+        self.settings_due();
     }
 
     /// Measure the ambient beds around the camera: still water surfaces
@@ -1478,191 +1503,6 @@ impl Engine {
         let y = ui.size.1 as f32 - 5.5 * lh;
         let x = 2.0 * lh;
         ui.text(x, y, [1.0, 0.95, 0.8, a], &self.message.0);
-    }
-
-    /// The controls the built-in groups give, as (input, action) lines.
-    pub fn builtin_help(&self) -> Vec<(String, String)> {
-        let c = &self.controls;
-        let mut out = vec![];
-        let mut add = |k: &str, v: &str| out.push((k.to_string(), v.to_string()));
-        if c.pause_menu {
-            add("Esc", "Menu, settings and resume");
-            if c.editing {
-                add("Tab / Inventory", "Choose a material, brush shape and size");
-                add("Tools / Fire", "Equip, then click wood or leaves to ignite");
-                add("Tools / Water jet", "Equip, then hold to spray from the player");
-                add("Tools / Box select", "Left and right click set the two corners");
-                add("Tools / Copy box", "Copy, rotate or mirror, then equip Stamp");
-            }
-        }
-        if c.movement {
-            add("WASD", "walk (Shift: run)");
-            add("Space / C", "jump / crouch (flying: up / down)");
-            add("F", "fly / walk");
-            add("Mouse", "look");
-        }
-        if c.editing {
-            add("Left / right click", "dig / build (water sprays in the aim direction)");
-            add("1-9, wheel", "material");
-            if c.pause_menu {
-                add("`", "next tool (brush, fire, water jet, blast, box select, stamp)");
-            }
-            add("[ ]", "brush size");
-            add("Q", "break a whole object (a flower, a log)");
-            if c.blast_m > 0.0 {
-                add("Middle click", "blast");
-            }
-            if c.pause_menu {
-                add("Tools / Undo", "Undo the last edit");
-            }
-        }
-        if c.carrying {
-            add("E", "pick up a loose piece or a whole object / drop (click throws)");
-        }
-        if c.quick_save.is_some() {
-            add("F5 / F9", "quick save / load");
-        }
-        if self.input.pad {
-            add("Pad: sticks", "walk / look (stick click: run)");
-            add("Pad: A B Y X", "jump, crouch, fly, pick up");
-            add("Pad: RT / LT", "dig / build");
-            add("Pad: LB RB, D-pad", "material, brush size (left: break whole)");
-            add("Pad: Start", "pause / play");
-        }
-        if c.pause_menu {
-            add("F1", "show or hide the keys on screen");
-        }
-        add("F11", "toggle fullscreen");
-        out
-    }
-
-    /// A key went down or up: the built-in keys, then [`Game::key`].
-    pub fn key<G: Game>(&mut self, game: &mut G, key: KeyCode, pressed: bool) {
-        self.input.set_key(key, pressed);
-        if pressed {
-            self.builtin_key(key);
-            self.quick_save_key(game, key);
-        }
-        game.key(self, key, pressed);
-    }
-
-    /// F5 / F9: save to or load from [`Controls::quick_save`].
-    fn quick_save_key<G: Game>(&mut self, game: &mut G, key: KeyCode) {
-        let Some(path) = self.controls.quick_save.clone() else { return };
-        if key == KeyCode::F5 {
-            self.status = match self.save_to(game, &path) {
-                Ok(n) => format!("saved (tick {}, {:.1} MiB)", self.sim.tick, n as f64 / (1 << 20) as f64),
-                Err(e) => format!("save failed: {e}"),
-            };
-        }
-        if key == KeyCode::F9 {
-            self.status = match self.load_from(game, &path) {
-                Ok(_) => format!("loaded (tick {})", self.sim.tick),
-                Err(e) => format!("load failed: {e}"),
-            };
-        }
-    }
-
-    fn builtin_key(&mut self, key: KeyCode) {
-        if key == KeyCode::Escape {
-            self.input.captured = false;
-        }
-        if self.controls.movement && key == KeyCode::KeyF && !self.ctrl_held() {
-            if self.player.take().is_some() {
-                self.status = "flying".into();
-            } else {
-                // from where the eye is: it falls to the ground below
-                let mut pl = Player::new(self.camera.pos - Vec3::Y * eye_height());
-                if let Some(y) = self.exterior_ground(pl.pos.x, pl.pos.z) {
-                    pl.pos.y = pl.pos.y.max(y);
-                }
-                let mut n = 0;
-                while n < 400 && pl.collides_at(self.walking_world.around(&self.sim.world, &self.origin, pl.pos), pl.pos) {
-                    pl.pos.y += 1.0;
-                    n += 1;
-                }
-                self.player = Some(pl);
-                self.status = "walking".into();
-            }
-        }
-        if self.controls.carrying && key == KeyCode::KeyE {
-            self.grab();
-        }
-        if self.controls.editing && key == KeyCode::KeyQ {
-            self.break_object();
-        }
-        if self.controls.pause_menu && key == KeyCode::F1 {
-            self.hud_keys = !self.hud_keys;
-        }
-        if self.controls.editing && self.controls.pause_menu && key == KeyCode::Backquote {
-            self.next_tool();
-        }
-        if !self.controls.editing {
-            return;
-        }
-        let digits = [
-            KeyCode::Digit1,
-            KeyCode::Digit2,
-            KeyCode::Digit3,
-            KeyCode::Digit4,
-            KeyCode::Digit5,
-            KeyCode::Digit6,
-            KeyCode::Digit7,
-            KeyCode::Digit8,
-            KeyCode::Digit9,
-        ];
-        if let Some(i) = digits.iter().position(|&d| d == key).filter(|&i| i < self.controls.materials.len()) {
-            self.select_material(i);
-        }
-        match key {
-            KeyCode::Digit0 => self.ignite_target(),
-            KeyCode::BracketLeft => self.controls.brush = (self.controls.brush - 1).max(0),
-            KeyCode::BracketRight => self.controls.brush = (self.controls.brush + 1).min(self.controls.max_brush),
-            KeyCode::KeyZ if self.ctrl_held() => {
-                if let Some(target) = self.history.pop() {
-                    self.undo(target);
-                    self.status = format!("undone: op {target}");
-                }
-            }
-            KeyCode::KeyC | KeyCode::KeyV | KeyCode::KeyR | KeyCode::KeyM | KeyCode::KeyF if self.ctrl_held() => self.clipboard_key(key),
-            _ => {}
-        }
-    }
-
-    /// A mouse button went down or up: the built-in edit or throw, then
-    /// [`Game::mouse`].
-    pub fn mouse<G: Game>(&mut self, game: &mut G, button: MouseButton, pressed: bool) {
-        if pressed {
-            self.input.buttons.insert(button);
-        } else {
-            self.input.buttons.remove(&button);
-            if button == MouseButton::Left {
-                self.throw_click = false;
-            }
-        }
-        if pressed && self.input.captured {
-            if self.held.is_some() && self.controls.carrying {
-                if button == MouseButton::Left {
-                    self.throw();
-                    // the same press must not go on to dig the piece in flight
-                    self.throw_click = true;
-                }
-            } else if self.controls.editing && self.ctrl_held() && matches!(button, MouseButton::Left | MouseButton::Right) {
-                self.mark_corner(usize::from(button == MouseButton::Right));
-            } else if self.controls.editing {
-                match button {
-                    MouseButton::Left => self.apply_equipped(true),
-                    MouseButton::Right => self.apply_equipped(false),
-                    MouseButton::Middle if self.controls.blast_m > 0.0 => {
-                        if let Some(h) = self.pick(self.controls.reach_m) {
-                            self.explode(h.cell, self.controls.blast_m);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        game.mouse(self, button, pressed);
     }
 
     fn ignite_target(&mut self) {
@@ -1951,27 +1791,27 @@ impl Engine {
     fn movement(&mut self, dt: f32) {
         let (f, r, _) = self.camera.basis();
         let flat = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
-        let k = |c| self.input.down(c);
+        let k = |a: &str| self.action_held(a);
         let mut v = Vec3::ZERO;
-        if k(KeyCode::KeyW) {
+        if k(action::FORWARD) {
             v += flat;
         }
-        if k(KeyCode::KeyS) {
+        if k(action::BACK) {
             v -= flat;
         }
-        if k(KeyCode::KeyD) {
+        if k(action::RIGHT) {
             v += r;
         }
-        if k(KeyCode::KeyA) {
+        if k(action::LEFT) {
             v -= r;
         }
         // the stick adds to the keys; alone it walks as far as it is pushed
         let stick = self.input.stick_move;
         let amount = if v != Vec3::ZERO { 1.0 } else { stick.length().min(1.0) };
         v += flat * stick.y + r * stick.x;
-        let jump = k(KeyCode::Space);
-        let crouch = k(KeyCode::KeyC) || k(KeyCode::ControlLeft);
-        let run = k(KeyCode::ShiftLeft);
+        let jump = k(action::JUMP);
+        let crouch = k(action::CROUCH);
+        let run = k(action::RUN);
         let cpm = Self::cells_per_metre();
         let held = self.held.map(|h| h.0);
         if let Some(pl) = &mut self.player {
