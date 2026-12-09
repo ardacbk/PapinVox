@@ -122,6 +122,13 @@ until then, anything may change between commits.
   game runs at 64–76 FPS at 67–75 % instead of 29 FPS at full size.
   `Config::target_fps` sets the rate it aims for. The settings file keeps
   the chosen scale, not the one it was at.
+- Upscaling (render scale below 1): the history is read with a
+  Catmull-Rom filter and, while the view moves, clipped to the spread of
+  the traced colours; pixels with no history take a weighted blend of the
+  samples round them instead of a bilinear lookup; the image is sharpened
+  in proportion to the upscaling. At 75 % the edges are as strong as at
+  full size (they were 20-35 % weaker, and blurred while turning) and the
+  still view flickers less than at full size. About 0.5 ms more GPU time.
 - Vsync uses mailbox where the display offers it (no tearing, no queue of
   old frames); frames are limited to the display's refresh rate when
   nothing else holds them back (`Config::max_fps`). The title shows the

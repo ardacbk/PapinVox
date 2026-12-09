@@ -1147,7 +1147,10 @@ impl Renderer {
         // curve compresses them. Moonlight and debug colours retain their
         // reference exposure.
         let exposure = if s.debug_mode == 0 { 1.0 / (1.0 + 0.85 * sun.y.max(0.0)) } else { 1.0 };
-        self.bloom.set_composite(queue, if bloom_on { bloom::BLOOM_STRENGTH } else { 0.0 }, exposure);
+        // an upscaled image: sharpened back a little (VOX_SHARPEN overrides)
+        let upscaled = taa_on && self.internal_size != self.output_size;
+        let sharpen = if upscaled { sharpen_for(self.render_scale) } else { 0.0 };
+        self.bloom.set_composite(queue, if bloom_on { bloom::BLOOM_STRENGTH } else { 0.0 }, exposure, sharpen);
         if bloom_on {
             // timed together with the blit (it opens that slot)
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1261,4 +1264,17 @@ impl Renderer {
         t.read.unmap();
         Some(t.times_of(&ticks, t.ran))
     }
+}
+
+/// Sharpening of an image traced at `scale` of the output size and
+/// upscaled (0 at full size, stronger the more it was upscaled).
+/// Measured with the demo's `upscale` benchmark: at this strength the
+/// edges of the upscaled image are as strong as those of the full-size one
+/// (0.45 at 0.75, 0.6 at 0.67).
+fn sharpen_for(scale: f32) -> f32 {
+    static FORCED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    if let Some(k) = *FORCED.get_or_init(|| std::env::var("VOX_SHARPEN").ok().and_then(|v| v.parse().ok())) {
+        return k;
+    }
+    ((1.0 - scale) * 1.8).clamp(0.0, 1.0)
 }

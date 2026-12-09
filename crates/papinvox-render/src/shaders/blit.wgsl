@@ -4,7 +4,7 @@
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(1) @binding(0) var bloom: texture_2d<f32>;
-// x: bloom strength; y: scene exposure
+// x: bloom strength; y: scene exposure; z: sharpening (0 off, upscaling)
 @group(1) @binding(1) var<uniform> bloom_k: vec4<f32>;
 
 struct VsOut {
@@ -57,9 +57,37 @@ fn vibrance(c: vec3<f32>, k: f32) -> vec3<f32> {
     return max(mix(vec3<f32>(l), c, 1.0 + k * (1.0 - sat)), vec3<f32>(0.0));
 }
 
+fn compress(c: vec3<f32>) -> vec3<f32> {
+    return c / (vec3<f32>(1.0) + max(c, vec3<f32>(0.0)));
+}
+
+fn tap(px: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
+    return compress(textureLoad(src, clamp(px, vec2<i32>(0), size - vec2<i32>(1)), 0).rgb);
+}
+
+// Contrast-adaptive sharpening of the upscaled image (before the tone
+// curve): the pixel pushed away from its four neighbours, most where the
+// local contrast is low, so edges that are already crisp do not ring. Works
+// on c / (1 + c), where bright highlights do not dominate.
+fn sharpen(px: vec2<i32>, k: f32) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(src));
+    let m = tap(px, size);
+    let n = tap(px + vec2<i32>(0, -1), size);
+    let s = tap(px + vec2<i32>(0, 1), size);
+    let e = tap(px + vec2<i32>(1, 0), size);
+    let w = tap(px + vec2<i32>(-1, 0), size);
+    let mn = min(m, min(min(n, s), min(e, w)));
+    let mx = max(m, max(max(n, s), max(e, w)));
+    let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    let lobe = -amp * 0.2 * k;
+    let t = clamp((m + lobe * (n + s + e + w)) / (vec3<f32>(1.0) + 4.0 * lobe), vec3<f32>(0.0), vec3<f32>(0.999));
+    return t / (vec3<f32>(1.0) - t);
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(src, samp, in.uv).rgb;
+    if (bloom_k.z > 0.0) { c = sharpen(vec2<i32>(in.pos.xy), bloom_k.z); }
     c += textureSample(bloom, samp, in.uv).rgb * bloom_k.x;
     // Compress daylight midtones and highlights. The dark toe keeps
     // enclosed rooms readable when the sun is high outside.

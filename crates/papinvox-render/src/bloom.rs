@@ -159,10 +159,11 @@ impl Bloom {
         }));
     }
 
-    /// How much bloom the blit adds (0: none, the chain need not run).
-    pub fn set_composite(&self, queue: &wgpu::Queue, strength: f32, exposure: f32) {
+    /// How much bloom the blit adds (0: none, the chain need not run), and
+    /// how much it sharpens (0: not at all; an upscaled image).
+    pub fn set_composite(&self, queue: &wgpu::Queue, strength: f32, exposure: f32, sharpen: f32) {
         // the chain sums one blurred copy per level
-        queue.write_buffer(&self.strength, 0, bytemuck::cast_slice(&[strength / LEVELS as f32, exposure, 0.0, 0.0]));
+        queue.write_buffer(&self.strength, 0, bytemuck::cast_slice(&[strength / LEVELS as f32, exposure, sharpen, 0.0]));
     }
 
     pub fn run(&self, cp: &mut wgpu::ComputePass<'_>, taa: Option<usize>) {

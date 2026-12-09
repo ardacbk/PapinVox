@@ -6,9 +6,12 @@
 // average out instead of crawling and forming moiré bands.
 //
 // When the trace runs below the output resolution, this pass runs at the
-// output resolution: each output pixel takes the nearest traced sample,
-// weighted by how close the jittered sample landed to the pixel's centre, so
-// over the jitter cycle every output pixel gathers its own samples.
+// output resolution: each output pixel gathers the 3×3 traced samples round
+// it, each weighted by how close its jittered position landed to the pixel's
+// centre, and trusts the frame as much as those samples cover it. Over the
+// jitter cycle every output pixel gathers its own samples. The history is
+// read with a Catmull-Rom filter (bilinear blurs it a little more every frame
+// the view moves) and clipped to the spread of the samples' colours.
 
 struct Cam {
     pos: vec4<f32>,   // grid-local cells, w = tan(fov/2)
@@ -43,6 +46,36 @@ fn history_depth(d: f32) -> f32 {
     return log2(1.0 + d);
 }
 
+fn to_ycocg(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(0.25 * (c.r + 2.0 * c.g + c.b), 0.5 * (c.r - c.b), 0.25 * (-c.r + 2.0 * c.g - c.b));
+}
+
+fn from_ycocg(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+// Bicubic Catmull-Rom of the history at `uv` from five bilinear taps.
+fn history_cubic(uv: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    let pos = uv * size;
+    let c = floor(pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = pos - c;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let t0 = (c - vec2<f32>(1.0)) / size;
+    let t3 = (c + vec2<f32>(2.0)) / size;
+    let t12 = (c + w2 / w12) / size;
+    var r = textureSampleLevel(hist_tex, samp, vec2<f32>(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y);
+    r += textureSampleLevel(hist_tex, samp, vec2<f32>(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y);
+    r += textureSampleLevel(hist_tex, samp, t12, 0.0).rgb * (w12.x * w12.y);
+    r += textureSampleLevel(hist_tex, samp, vec2<f32>(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y);
+    r += textureSampleLevel(hist_tex, samp, vec2<f32>(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
+    let w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(r / w, vec3<f32>(0.0));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let osize = textureDimensions(out_tex);
@@ -57,36 +90,77 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var p = o;
     var cur: vec3<f32>;
     var near = 1.0;
+    var gathered: vec3<f32>;
+    // mean and spread of the samples' colours (YCoCg), upscaling
+    var mean = vec3<f32>(0.0);
+    var sigma = vec3<f32>(1e30);
+    // neighbourhood box of the current frame
+    var lo: vec3<f32>;
+    var hi: vec3<f32>;
     if (up) {
-        p = clamp(vec2<i32>(floor(pin - T.jitter.xy)), vec2<i32>(0), vec2<i32>(isize) - vec2<i32>(1));
-        cur = textureLoad(cur_tex, p, 0).rgb;
-        // distance from that sample to the pixel centre, in output pixels
-        let dd = (pin - (vec2<f32>(p) + vec2<f32>(0.5) + T.jitter.xy)) * ores / ires;
-        near = exp(-2.3 * dot(dd, dd));
+        // the traced samples round the pixel centre, each weighted by how
+        // close its jittered position is (in output pixels). The nearest one
+        // goes into the history, weighted the same way: over the jitter
+        // cycle that adds up every sample with its own weight, sharper than
+        // adding up a blend of the neighbours each frame. The blend of them
+        // stands in where there is no history yet.
+        let base = vec2<i32>(floor(pin - T.jitter.xy));
+        p = clamp(base, vec2<i32>(0), vec2<i32>(isize) - vec2<i32>(1));
+        var sum = vec3<f32>(0.0);
+        var wsum = 0.0;
+        var m1 = vec3<f32>(0.0);
+        var m2 = vec3<f32>(0.0);
+        lo = vec3<f32>(1e30);
+        hi = vec3<f32>(-1e30);
+        var best = 0.0;
+        for (var j = -1; j <= 1; j++) {
+            for (var i = -1; i <= 1; i++) {
+                let q = clamp(base + vec2<i32>(i, j), vec2<i32>(0), vec2<i32>(isize) - vec2<i32>(1));
+                let c = textureLoad(cur_tex, q, 0).rgb;
+                let dd = (pin - (vec2<f32>(q) + vec2<f32>(0.5) + T.jitter.xy)) * ores / ires;
+                let w = exp(-2.3 * dot(dd, dd));
+                sum += c * w;
+                wsum += w;
+                // the depth of the sample nearest the centre
+                if (w > best) {
+                    best = w;
+                    p = q;
+                    cur = c;
+                }
+                let y = to_ycocg(c);
+                m1 += y;
+                m2 += y * y;
+                lo = min(lo, y);
+                hi = max(hi, y);
+            }
+        }
+        gathered = sum / max(wsum, 1e-4);
+        near = best;
+        mean = m1 / 9.0;
+        sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
     } else {
         cur = textureLoad(cur_tex, p, 0).rgb;
+        gathered = cur;
+        lo = cur;
+        hi = cur;
+        for (var j = -1; j <= 1; j++) {
+            for (var i = -1; i <= 1; i++) {
+                if (i == 0 && j == 0) { continue; }
+                let q = clamp(p + vec2<i32>(i, j), vec2<i32>(0), vec2<i32>(isize) - vec2<i32>(1));
+                let c = textureLoad(cur_tex, q, 0).rgb;
+                lo = min(lo, c);
+                hi = max(hi, c);
+            }
+        }
     }
     let d = textureLoad(depth_tex, p, 0).x;
     let depth = history_depth(d);
-    // what to show without history: the sample itself, or the traced image
-    // interpolated at this pixel when upscaling
-    var fresh = cur;
-    if (up) { fresh = textureSampleLevel(cur_tex, samp, (pin - T.jitter.xy) / ires, 0.0).rgb; }
+    // what to show without history: the sample itself, or the samples round
+    // this pixel when upscaling
+    let fresh = gathered;
     if (T.jitter.w < 0.5 || d < 0.0) {
         textureStore(out_tex, o, vec4<f32>(fresh, depth));
         return;
-    }
-    // neighbourhood box of the current frame
-    var lo = cur;
-    var hi = cur;
-    for (var j = -1; j <= 1; j++) {
-        for (var i = -1; i <= 1; i++) {
-            if (i == 0 && j == 0) { continue; }
-            let q = clamp(p + vec2<i32>(i, j), vec2<i32>(0), vec2<i32>(isize) - vec2<i32>(1));
-            let c = textureLoad(cur_tex, q, 0).rgb;
-            lo = min(lo, c);
-            hi = max(hi, c);
-        }
     }
     // History lives on the fixed output lattice. Reapplying trace jitter
     // here would convolve a stationary image with a new filter every frame.
@@ -109,10 +183,21 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out_tex, o, vec4<f32>(fresh, depth));
         return;
     }
-    let hist = clamp(textureSampleLevel(hist_tex, samp, huv, 0.0).rgb, lo, hi);
     // Subpixel coverage changes are useful while stationary. In motion,
     // release history that belonged to a newly uncovered surface.
     let motion = length((huv - center) * ores);
+    let cubic = history_cubic(huv, ores);
+    var hist: vec3<f32>;
+    if (up) {
+        // moving: the box narrows to the spread of the colours, tighter
+        // than their extremes, so less of an old surface's colour trails
+        // over a new one (still, the extremes: the jittered samples of a
+        // fine edge differ a lot from frame to frame)
+        let k = mix(4.0, 1.25, smoothstep(0.5, 4.0, motion));
+        hist = from_ycocg(clamp(to_ycocg(cubic), max(lo, mean - k * sigma), min(hi, mean + k * sigma)));
+    } else {
+        hist = clamp(cubic, lo, hi);
+    }
     let previous_px = clamp(vec2<i32>(huv * ores), vec2<i32>(0), vec2<i32>(osize) - 1);
     let old_depth = textureLoad(hist_tex, previous_px, 0).a;
     let expected = select(history_depth(length(v)), depth, depth < 0.0);
