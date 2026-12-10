@@ -15,10 +15,10 @@
 gradient stone_g  = 0 #57524e, 0.5 #6b6866, 1 #87837d
 gradient beds_g   = 0 #4d413c, 0.38 #665047, 0.46 #93684e, 0.70 #ad8563, 1 #b99b77
 gradient dirt_g   = 0 #4f321d, 0.45 #6b4529, 1 #8f6039
-gradient grass_g  = 0 #2c560a, 0.5 #457a0e, 1 #6aa016
+gradient grass_g  = 0 #386a0c, 0.5 #578e12, 1 #82b41e
 gradient sand_g   = 0 #b9a273, 0.5 #ccb787, 1 #e2cf9f
-gradient bark_g   = 0 #3c1e0e, 0.6 #5a3218, 1 #744624
-gradient leaf_g   = 0 #3c5a06, 0.45 #5e880c, 1 #92b816
+gradient bark_g   = 0 #5a3218, 0.6 #7c4a26, 1 #a06a3a
+gradient leaf_g   = 0 #4a5c10, 0.45 #6e8818, 1 #a0b42c
 gradient pink_g   = 0 #d0507c, 0.5 #ec7aa0, 1 #faaac4
 gradient copper_g = 0 #9a0e04, 0.5 #d0200a, 1 #f04818
 gradient path_g   = 0 #9d7044, 0.5 #b98853, 1 #d6a76d
@@ -68,22 +68,23 @@ look log {
     albedo = gradient(bark_g, n * 0.8 + hash(cell) * 0.2)
 }
 
-# tree tops: clusters of leaves (noise) and single leaves (hash) on a colour ramp
+# tree tops: one shade per cluster of leaves (28 cm noise), the leaves in it
+# (finer noise) and single cells (hash) on a colour ramp
 look leaves {
-    albedo = gradient(leaf_g, noise(cell, 65cm) * 0.45 + noise(cell, 10cm) * 0.40 + hash(cell) * 0.15)
+    albedo = gradient(leaf_g, noise(cell, 28cm) * 0.5 + noise(cell, 10cm) * 0.40 + hash(cell) * 0.15)
 }
 look leaves_pink {
     albedo = gradient(pink_g, noise(cell, 65cm) * 0.45 + noise(cell, 8cm) * 0.40 + hash(cell) * 0.15)
 }
 look leaves_copper {
-    albedo = gradient(copper_g, noise(cell, 65cm) * 0.45 + noise(cell, 10cm) * 0.40 + hash(cell) * 0.15)
+    albedo = gradient(copper_g, noise(cell, 28cm) * 0.5 + noise(cell, 10cm) * 0.40 + hash(cell) * 0.15)
 }
 look leaves_autumn {
-    albedo = gradient(autumn_g, noise(cell, 65cm) * 0.45 + noise(cell, 9cm) * 0.40 + hash(cell) * 0.15)
+    albedo = gradient(autumn_g, noise(cell, 28cm) * 0.5 + noise(cell, 9cm) * 0.40 + hash(cell) * 0.15)
 }
-gradient lime_g   = 0 #4a8a06, 0.45 #82be10, 1 #c0e830
+gradient lime_g   = 0 #5e8212, 0.45 #94b41e, 1 #ccd83c
 look leaves_lime {
-    albedo = gradient(lime_g, noise(cell, 45cm) * 0.5 + noise(cell, 9cm) * 0.35 + hash(cell) * 0.15)
+    albedo = gradient(lime_g, noise(cell, 28cm) * 0.5 + noise(cell, 9cm) * 0.35 + hash(cell) * 0.15)
 }
 look leaves_birch {
     albedo = gradient(birch_g, noise(cell, 65cm) * 0.45 + noise(cell, 7cm) * 0.40 + hash(cell) * 0.15)
@@ -123,7 +124,7 @@ look path {
     albedo = gradient(path_g, noise(cell, 8cm)) * (0.92 + 0.16 * hash(cell))
 }
 
-look flower_yellow, flower_purple, flower_pink, flower_white, flower_red, flower_blue {
+look flower_yellow, flower_purple, flower_pink, flower_white, flower_red, flower_blue, flower_orange {
     albedo = base * (0.88 + 0.24 * hash(cell))
 }
 

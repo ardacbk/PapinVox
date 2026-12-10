@@ -425,7 +425,7 @@ pub(crate) fn meadow_shots(dir: &str) {
         let d = (to - eye).normalize_or(Vec3::X);
         (1..160).map(|i| i as f32 * 0.25).find(|&t| app.e.sim.world.material((eye + d * t * m).as_ivec3()) != AIR).unwrap_or(40.0)
     };
-    // a red broad crown with others round it, seen from 8.5 m off over
+    // a red broad crown with others round it, seen from 11-15 m off over
     // open ground: no crown overhead, nothing in between
     let flora = papinvox_core::gen::landscape_flora(&app.demo.params);
     let broad = &flora.broadleaves;
@@ -440,13 +440,21 @@ pub(crate) fn meadow_shots(dir: &str) {
         }
         for k in 0..48 {
             let a = k as f32 * std::f32::consts::TAU / 16.0;
-            let dist = [8.5, 10.0, 7.0][k / 16] * m;
+            let dist = [11.0, 13.0, 15.0][k / 16] * m;
             let p = ground(&app, t.x + a.cos() * dist, t.z + a.sin() * dist);
             let eye = p + Vec3::Y * 1.7 * m;
             if !inside(p) || p.y < wl + 0.5 * m || (p.y - t.y).abs() > 1.5 * m || app.e.sim.world.material(eye.as_ivec3()) != AIR {
                 continue;
             }
-            if clear(&app, eye, t + Vec3::Y * 3.5 * m) > dist / m - 4.5 && clear(&app, eye, eye + Vec3::Y * 3.0 * m) > 8.0 {
+            // open round the eye: towards the tree, up, and the three headings
+            let ahead = |yaw: f32| {
+                let a = (t.z - p.z).atan2(t.x - p.x) + yaw;
+                eye + Vec3::new(a.cos(), 0.25, a.sin())
+            };
+            if clear(&app, eye, t + Vec3::Y * 3.5 * m) > dist / m - 6.0
+                && clear(&app, eye, eye + Vec3::Y * 3.0 * m) > 8.0
+                && [-0.45, 0.0, 0.45].iter().all(|&y| clear(&app, eye, ahead(y)) > 5.0)
+            {
                 best = Some((company, p, t));
                 break;
             }

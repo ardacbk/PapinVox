@@ -260,7 +260,15 @@ fn leaf_sway(c: vec3<i32>) -> vec3<f32> {
     let gust = 0.6 + 0.4 * sin(t * 0.7 - along * 0.35);
     let s1 = sin(t * 1.9 - along * 0.9 + p.y * 0.6);
     let s2 = sin(t * 2.7 + p.x * 1.3 - p.z * 1.1 + p.y * 0.8);
-    return P.sway.x * gust * vec3<f32>(w.x * s1 - 0.35 * w.y * s2, 0.25 * s2, w.y * s1 + 0.35 * w.x * s2);
+    // each cluster of leaves (30 cm) flutters on its own besides: its own
+    // phase and pace, harder in the gusts
+    let k = vec3<i32>(floor(p / 0.3));
+    let ph = hash3(k) * 6.2832;
+    let pace = 2.6 + 1.8 * hash3(k + vec3<i32>(17, 5, 31));
+    let s3 = sin(t * pace + ph);
+    let s4 = sin(t * pace * 1.37 + ph * 2.1);
+    let flutter = 0.55 * gust * vec3<f32>(s3, 0.5 * s4, s4 - 0.3 * s3);
+    return P.sway.x * (gust * vec3<f32>(w.x * s1 - 0.35 * w.y * s2, 0.25 * s2, w.y * s1 + 0.35 * w.x * s2) + flutter);
 }
 
 // Whether a leaf cell sways (the camera's rays only, so shadows and the
@@ -1944,7 +1952,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (depth_m < 0.0) { depth_m = select(0.0, 0.5, shadow < 0.5); }
                 let fwd = pow(max(dot(dir, sun), 0.0), 2.0);
                 let lit_face = ndl * shadow;
-                through = sun_light(sun) * exp(-depth_m * 0.55) * (0.2 + 1.6 * fwd) * (1.0 - 0.6 * lit_face) * cloud_shadow(hp);
+                through = sun_light(sun) * exp(-depth_m * 0.5) * (0.3 + 2.4 * fwd) * (1.0 - 0.6 * lit_face) * cloud_shadow(hp);
             }
             // light from glowing cells nearby (not on the glowing cells themselves)
             let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
@@ -1997,6 +2005,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let fres = 0.03 + 0.5 * pow(1.0 - max(dot(-dir, n), 0.0), 5.0);
                     emission += sky_base(reflect(dir, n)) * fres * wet * 0.6;
                 }
+            }
+            // Light that bounced about inside a crown took on the leaves'
+            // colour on the way: a shaded leaf is deep red or deep green, not grey.
+            if (foliage) {
+                let own = albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 0.02);
+                light += ambient * ao * (own - vec3<f32>(0.35)) * 0.5 * (1.0 - 0.5 * sky_amount);
             }
             col = albedo * light + emission;
             // (twice through leaf: the colour deepens, the brightest channel stays)
@@ -2171,7 +2185,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let mid_height = (o.y + 0.5 * dir.y * scene_t) * 0.1 / dm;
         let scatter = air_scatter(metres, mid_height) * sky_amount;
         col = mix(col, air_colour(dir), scatter);
-        defer_w *= 1.0 - dot(scatter, vec3<f32>(0.2126, 0.7152, 0.0722));
+        // a warm, gold-green haze in the middle distance (pollen and dust in
+        // the summer air, lit by the sun); far off the air turns blue again
+        let warm = smoothstep(8.0, 40.0, metres) * (1.0 - smoothstep(150.0, 700.0, metres)) * 0.2 * sky_amount * day_amount();
+        let haze = vec3<f32>(0.78, 0.70, 0.40) * (0.45 + 0.6 * max(sun.y, 0.0));
+        col = mix(col, haze, warm);
+        defer_w *= (1.0 - dot(scatter, vec3<f32>(0.2126, 0.7152, 0.0722))) * (1.0 - warm);
     }
 
     // hotbar: material swatches at the bottom centre
@@ -2266,7 +2285,7 @@ const SUN_MAP_N: i32 = 1024;      // papinvox_render::SUN_MAP_N
 const SUN_MAP_M: f32 = 72.0;      // metres across (7 cm a texel), papinvox_render::SUN_MAP_M
 const SHAFT_STEPS: i32 = 12;
 const SHAFT_RANGE_M: f32 = 56.0;  // shafts end here; the aerial fog takes over
-const HAZE_PER_M: f32 = 0.011;    // sunlit haze: scattering and extinction along a shaft, 1/m
+const HAZE_PER_M: f32 = 0.015;    // sunlit haze: scattering and extinction along a shaft, 1/m
 
 struct SunFrame {
     u: vec3<f32>,
@@ -2426,7 +2445,7 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
     // a sharp glow round the sun on a narrower forward lobe
     let phase = 0.03 * 0.0795775 + 0.8 * phase_hg(cs, 0.85) + 0.17 * phase_hg(cs, 0.4);
     // (pollen and dust in the woods: a golden haze)
-    let scatter = sun_light(sun) * vec3<f32>(1.0, 0.9, 0.55) * phase * HAZE_PER_M * d_m;
+    let scatter = sun_light(sun) * vec3<f32>(1.0, 0.86, 0.46) * phase * HAZE_PER_M * d_m;
     // the most the shafts could add (lit all the way): looking away from the
     // sun that is too little to see, and the walk is skipped
     let most = scatter.r;

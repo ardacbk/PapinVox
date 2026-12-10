@@ -324,7 +324,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
         visibility = mix(visibility, -1.0 - scene.z, near);
     }
     var light = (sun_light(sun) * ndl * 0.8 * visibility + sky_fill(n.y * 0.5 + 0.5) * 1.3) * sky_amount + glow_light(in.world, n);
-    light += vec3<f32>(0.11, 0.105, 0.05) * (1.0 - sky_amount);
+    light += vec3<f32>(0.125, 0.115, 0.075) * (1.0 - sky_amount);
     var albedo = in.albedo;
     if (blade) {
         // darker near the ground, light through the blade from behind

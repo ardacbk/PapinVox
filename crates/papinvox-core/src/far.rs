@@ -101,16 +101,16 @@ struct Tree {
 /// A tree's kind from its hash and the height it grows at: (pine, wood,
 /// leaves). Pines take over higher up.
 fn kind(h: u32, y: f32, stand: f32) -> (bool, MaterialId, MaterialId) {
-    if unit(hash2(h, 3, 0)) < 0.06 + 0.75 * smoothstep(250.0, 850.0, y) + 0.45 * smoothstep(0.60, 0.85, stand) {
+    if unit(hash2(h, 3, 0)) < 0.02 + 0.75 * smoothstep(250.0, 850.0, y) + 0.2 * smoothstep(0.70, 0.90, stand) {
         return (true, BARK_PINE, LEAVES_PINE);
     }
     // Neighbouring trees share a growing site, with individual variation
     // at its margins. Groves keep a readable colour mass on the horizon.
     let (wood, leaf) = match ((stand + (unit(hash2(h, 4, 0)) - 0.5) * 0.20) * 100.0) as i32 {
-        ..=23 => (BARK_PLANE, LEAVES_COPPER),
-        24..=37 => (LOG, LEAVES_AUTUMN),
-        38..=54 => (BARK_BIRCH, LEAVES_BIRCH),
-        55..=72 => (LOG, LEAVES_LIME),
+        ..=30 => (BARK_PLANE, LEAVES_COPPER),
+        31..=48 => (LOG, LEAVES_AUTUMN),
+        49..=65 => (BARK_BIRCH, LEAVES_BIRCH),
+        66..=84 => (LOG, LEAVES_LIME),
         _ => (LOG, LEAVES),
     };
     (false, wood, leaf)
@@ -562,7 +562,7 @@ mod tests {
         for i in 0..128 {
             let seed = hash2(42, i, 3);
             copper += usize::from(kind(seed, 190.0, 0.14).2 == LEAVES_COPPER);
-            birch += usize::from(kind(seed, 190.0, 0.46).2 == LEAVES_BIRCH);
+            birch += usize::from(kind(seed, 190.0, 0.57).2 == LEAVES_BIRCH);
         }
         assert!(copper > 100 && birch > 85, "copper {copper}, birch {birch}");
         for cell in [1.0, 4.0, 16.0] {

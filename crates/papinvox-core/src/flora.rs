@@ -310,13 +310,13 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
     let mut crowns: Vec<(Vec3, f32, f32)> = vec![];
     // branches the twigs grow from: (from, to)
     let mut wood: Vec<(Vec3, Vec3)> = vec![];
-    let crown_base = (range(rng, 2.3, 3.0) + woods * 0.8) * m * age;
+    let crown_base = (range(rng, 1.2, 1.8) + woods * 0.5) * m * age;
     match form {
         MapleForm::Upright | MapleForm::OneSided(_) => {
             let open = if let MapleForm::OneSided(o) = form { Some(o) } else { None };
             let (rh, rv) = match open {
-                None => (range(rng, 3.2, 3.8), range(rng, 3.0, 3.5)),
-                Some(_) => (range(rng, 3.4, 4.0), range(rng, 2.8, 3.2)),
+                None => (range(rng, 3.7, 4.4), range(rng, 3.4, 3.9)),
+                Some(_) => (range(rng, 3.9, 4.6), range(rng, 3.2, 3.6)),
             };
             let (rh, rv) = (rh * m * age, rv * m * age);
             let shift = open.map_or(Vec3::ZERO, |o| dir(o, 0.0) * rh * 0.3);
@@ -332,7 +332,7 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
             let az0 = rng.f32() * TAU;
             for k in 0..leaders {
                 let az = az0 + k as f32 * TAU / leaders as f32 + range(rng, -0.4, 0.4);
-                let (rh, rv) = (range(rng, 2.4, 2.9) * m * age, range(rng, 2.3, 2.8) * m * age);
+                let (rh, rv) = (range(rng, 2.9, 3.4) * m * age, range(rng, 2.7, 3.2) * m * age);
                 let c = base + up * (crown_base + rv * 0.9) + dir(az, 0.0) * rh * 0.55;
                 crowns.push((c, rh, rv));
                 trunk(b, rng, fork, c + up * rv * 0.2, r0 * 0.68, &mut wood);
@@ -353,7 +353,7 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
             let target = c + Vec3::new(az.cos() * el.cos() * rh, el.sin() * rv, az.sin() * el.cos() * rh) * 0.82;
             let d = (target - at).normalize_or(up);
             let len = (target - at).length();
-            let (mid, end) = bough(b, at, d, len, r0 * (0.5 - 0.22 * f), 0.03 * m, up * range(rng, 0.05, 0.25));
+            let (mid, end) = bough(b, at, d, len, r0 * (0.4 - 0.18 * f), 0.025 * m, up * range(rng, 0.05, 0.25));
             wood.push((at, mid));
             wood.push((mid, end));
             // branches off its outer part, towards the shell on either side
@@ -368,14 +368,14 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
                 if l2 < 0.3 * m {
                     continue;
                 }
-                let (m2, e2p) = bough(b, from, d2, l2, 0.025 * m, 0.012 * m, up * 0.15);
+                let (m2, e2p) = bough(b, from, d2, l2, 0.018 * m, 0.009 * m, up * 0.15);
                 wood.push((from, m2));
                 wood.push((m2, e2p));
             }
             az += 2.4 + range(rng, -0.3, 0.3); // about the golden angle
         }
     }
-    leaf_shells(b, rng, &crowns, &wood[leaders.len()..], leaf, 11.0);
+    leaf_shells(b, rng, &crowns, &wood[leaders.len()..], leaf, 15.0);
 }
 
 /// Clusters of leaves over the shell of each crown (centre, half width,
@@ -397,14 +397,17 @@ fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood
                     break v.normalize();
                 }
             };
-            if d.y < -0.55 {
+            if d.y < -0.85 {
                 continue; // the underside stays open
             }
             let u = 1.0 - 0.65 * rng.f32() * rng.f32();
-            let p = c + Vec3::new(d.x * rh, d.y * rv, d.z * rh) * u;
+            // the lower half of the crown hangs: its outer clusters droop
+            // further down and out, the crown's skirt reaching for the ground
+            let droop = (-d.y).max(0.0) * (1.0 - d.y * d.y).max(0.0) * 0.25 + (-d.y).max(0.0) * 0.15;
+            let p = c + Vec3::new(d.x * rh * (1.0 + 0.12 * droop), d.y * rv * (1.0 + droop), d.z * rh * (1.0 + 0.12 * droop)) * u;
             // open patches about a metre and a half across
             let gap = noise3(gap_seed, p / (1.5 * m));
-            if gap < 0.36 && u > 0.8 {
+            if gap < 0.44 && u > 0.8 {
                 continue;
             }
             // the nearest branch
@@ -449,7 +452,7 @@ fn trunk(b: &mut Builder, rng: &mut Rng, foot: Vec3, top: Vec3, r: f32, wood: &m
 /// flat, lobed star 40–60 cm across, facing up and out.
 fn cluster(b: &mut Builder, rng: &mut Rng, at: Vec3, out: Vec3, leaf: MaterialId) {
     let m = b.m;
-    let r = (range(rng, 0.2, 0.3) * m).max(0.8);
+    let r = (range(rng, 0.24, 0.36) * m).max(0.8);
     let th = (r * range(rng, 0.26, 0.4)).max(0.9);
     let n = (Vec3::Y * range(rng, 0.4, 1.0) + out * range(rng, 0.4, 1.0) + dir(rng.f32() * TAU, range(rng, -0.5, 0.5)) * 0.45).normalize();
     let lobes = 5 + (rng.next_u32() % 3) as u8;
@@ -779,16 +782,17 @@ fn fallen_log(b: &mut Builder, rng: &mut Rng, p: &GenParams, base: Vec3) {
     mushrooms(b, rng, p, at + side, n);
 }
 
-/// One flower: a stem and a head of its kind (0..6).
+/// One flower: a short stem and a round head of its kind (0..8), just
+/// above the grass.
 fn flower(b: &mut Builder, rng: &mut Rng, foot: Vec3, kind: u32) {
     let m = b.m;
-    let h = range(rng, 0.12, 0.3) * m;
+    let h = range(rng, 0.06, 0.16) * m;
     let top = foot + Vec3::new(range(rng, -0.02, 0.02) * m, h, range(rng, -0.02, 0.02) * m);
     b.push(Shape::Limb { a: foot, b: top, ra: 0.006 * m, rb: 0.006 * m }, STEM, Rule::Fill, Extra::None);
-    let pr = range(rng, 0.035, 0.055) * m;
+    let pr = range(rng, 0.04, 0.065) * m;
     let head = |b: &mut Builder, mat: MaterialId, centre: Option<MaterialId>| {
-        // at least a cell thick, so the head always meets the stem
-        b.push(Shape::Blob { c: top, r: Vec3::new(pr, (0.012 * m).max(0.75), pr), rough: 0.25, dome: false }, mat, Rule::Fill, Extra::None);
+        // a round head, at least a cell thick, so it always meets the stem
+        b.push(Shape::Blob { c: top, r: Vec3::new(pr, (pr * 0.6).max(0.75), pr), rough: 0.25, dome: false }, mat, Rule::Fill, Extra::None);
         if let Some(cm) = centre {
             b.push(Shape::Cell((top + Vec3::Y * 0.5).floor().as_ivec3()), cm, Rule::Solid, Extra::None);
         }
@@ -807,6 +811,8 @@ fn flower(b: &mut Builder, rng: &mut Rng, foot: Vec3, kind: u32) {
                 Extra::None,
             );
         }
+        5 => head(b, FLOWER_ORANGE, None), // marigold
+        6 => head(b, FLOWER_CYAN, None),
         _ => head(b, FLOWER_PINK, Some(FLOWER_CENTRE)),
     }
 }
@@ -932,7 +938,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let (x, z, mut rng, own) = slot(0x7EE5, gx, gz, g);
             b.begin(own);
             let f = forest(x, z);
-            if rng.f32() > smoothstep(0.42, 0.66, f) * 0.75 + 0.03 {
+            if rng.f32() > smoothstep(0.42, 0.66, f) * 0.9 + 0.03 {
                 continue;
             }
             let (cx, cz) = cell_xz(x, z);
@@ -951,12 +957,12 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let high = ground as f32 / rf > 165.0;
             // mostly broad crowns in red, orange, lime and green; birch
             // groves, a few pines and blossoming cherries between them
-            let k = if (high && rng.f32() < 0.55) || rng.f32() < 0.05 {
+            let k = if (high && rng.f32() < 0.35) || rng.f32() < 0.015 {
                 1
-            } else if kind < 0.36 {
+            } else if kind < 0.26 {
                 2
-            } else if kind > 0.56 {
-                if rng.f32() < 0.18 {
+            } else if kind > 0.44 {
+                if rng.f32() < 0.08 {
                     3
                 } else {
                     4
@@ -969,7 +975,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let broad = k == 0 || k == 4;
             if crowns.iter().any(|&(q, qb): &(Vec3, bool)| {
                 let need = if broad && qb {
-                    5.0
+                    3.6
                 } else if broad || qb {
                     3.0
                 } else {
@@ -987,7 +993,14 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let mut fallen = LEAVES_PINK;
             match k {
                 0 => {
-                    let leaf = if rng.f32() < 0.6 { LEAVES_LIME } else { LEAVES };
+                    let pick = rng.f32();
+                    let leaf = if pick < 0.4 {
+                        LEAVES_LIME
+                    } else if pick < 0.55 {
+                        LEAVES
+                    } else {
+                        LEAVES_AUTUMN
+                    };
                     fallen = leaf;
                     broadleaves.push((base, leaf));
                     oak(&mut b, &mut rng, base, woods, open, leaf)
@@ -996,7 +1009,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
                 2 => birch(&mut b, &mut rng, base, woods),
                 3 => cherry(&mut b, &mut rng, base, woods),
                 _ => {
-                    let leaf = if rng.f32() < 0.5 { LEAVES_COPPER } else { LEAVES_AUTUMN };
+                    let leaf = if rng.f32() < 0.58 { LEAVES_COPPER } else { LEAVES_AUTUMN };
                     fallen = leaf;
                     broadleaves.push((base, leaf));
                     // deep in the woods upright; where the woods end
@@ -1018,8 +1031,8 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             }
             // fallen petals and leaves around blossom and autumn trees
             if k >= 3 || k == 0 {
-                let n = (if k == 3 { 900.0 } else { 1400.0 } * rf * rf / 16.0) as usize;
-                let spread = if k == 3 { 2.6 } else { 3.6 };
+                let n = (if k == 3 { 900.0 } else { 2600.0 } * rf * rf / 16.0) as usize;
+                let spread = if k == 3 { 2.6 } else { 4.6 };
                 for _ in 0..n {
                     let d = range(&mut rng, 0.0, 1.0).sqrt() * spread * b.m;
                     let q = base + dir(rng.f32() * TAU, 0.0) * d;
@@ -1098,9 +1111,10 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
         for gx in 0..size.x / g {
             let (x, z) = ((gx * g) as f32 + 1.0, (gz * g) as f32 + 1.0);
             let h = hash2(p.seed ^ 0xF10, gx, gz);
-            let meadow = smoothstep(0.52, 0.34, forest(x, z));
-            let drift = smoothstep(0.42, 0.68, fbm(p.seed ^ 0xF11, x / 60.0, z / 60.0, 2));
-            let chance = meadow * drift * 0.45 + 0.012;
+            // in the meadows and on into the edge of the woods
+            let meadow = smoothstep(0.62, 0.34, forest(x, z));
+            let drift = smoothstep(0.38, 0.66, fbm(p.seed ^ 0xF11, x / 60.0, z / 60.0, 2));
+            let chance = meadow * drift * 0.7 + 0.03;
             if unit(h) >= chance {
                 continue;
             }
@@ -1113,9 +1127,19 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             if top != GRASS || blocked(cx, cz, 0) {
                 continue;
             }
-            let kind = (value_noise(p.seed ^ 0xF12, x / 45.0, z / 45.0) * 6.0) as u32;
-            let foot = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
-            flower(&mut b, &mut rng, foot, kind.min(5));
+            // drifts of one kind, mostly red, orange and pink
+            const KINDS: [u32; 12] = [2, 2, 2, 5, 5, 7, 7, 4, 6, 1, 3, 0];
+            let kind = KINDS[((value_noise(p.seed ^ 0xF12, x / 45.0, z / 45.0) * 12.0) as usize).min(11)];
+            // a clump of one to three heads
+            let heads = 1 + (rng.next_u32() % 3) as usize;
+            for i in 0..heads {
+                let off = if i == 0 { Vec3::ZERO } else { dir(rng.f32() * TAU, 0.0) * range(&mut rng, 0.05, 0.1) * b.m };
+                let (fx, fz) = ((cx as f32 + 0.5 + off.x) as i32, (cz as f32 + 0.5 + off.z) as i32);
+                let (g2, t2) = column(p, fx, fz);
+                if t2 == GRASS && (g2 - ground).abs() <= 1 {
+                    flower(&mut b, &mut rng, Vec3::new(fx as f32 + 0.5, g2 as f32, fz as f32 + 0.5), kind);
+                }
+            }
         }
     }
 

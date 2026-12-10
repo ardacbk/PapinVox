@@ -96,8 +96,10 @@ pub mod ids {
     // catalog 6: the distant mountains' peaks
     pub const SNOW: MaterialId = 40;
     pub const SANDSTONE: MaterialId = 41;
-    // catalog 8: the lime green of the forest's broad-leaved trees
+    // catalog 8: the lime green of the forest's broad-leaved trees, orange flowers
     pub const LEAVES_LIME: MaterialId = 42;
+    // the orange of round flower heads in the meadow
+    pub const FLOWER_ORANGE: MaterialId = 43;
 }
 
 /// The catalog only grows: ids are never reused or changed, new ones are
@@ -333,7 +335,7 @@ fn builtin() -> Vec<Material> {
         hard(0.2, m(GRASS, "grass", "grass", [0.25, 0.44, 0.06], 1400.0, 0.7, false)),
         hard(0.1, m(SAND, "sand", "sand", [0.80, 0.72, 0.50], 1600.0, 0.6, false)),
         wood(0.4, 25.0, m(LOG, "log", "log", [0.36, 0.24, 0.13], 700.0, 0.6, false)),
-        leaf(LEAVES, "leaves", "leaves", [0.23, 0.51, 0.09]),
+        leaf(LEAVES, "leaves", "leaves", [0.29, 0.50, 0.10]),
         wood(0.3, 15.0, m(PLANKS, "planks", "planks", [0.62, 0.46, 0.27], 600.0, 0.6, false)),
         hard(0.15, m(GRAVEL, "gravel", "gravel", [0.50, 0.48, 0.45], 1800.0, 0.8, false)),
         hard(0.0, m(WATER, "water", "water", [0.10, 0.30, 0.40], 1000.0, 0.0, true)),
@@ -372,7 +374,8 @@ fn builtin() -> Vec<Material> {
         hard(0.1, m(CHAR, "char", "char", srgb(34, 30, 28), 300.0, 0.6, false)),
         hard(0.05, m(SNOW, "snow", "snow", srgb(236, 240, 246), 400.0, 0.3, false)),
         hard(0.5, m(SANDSTONE, "sandstone", "sandstone", srgb(167, 112, 80), 2300.0, 0.75, false)),
-        leaf(LEAVES_LIME, "leaves_lime", "lime leaves", srgb(150, 205, 26)),
+        leaf(LEAVES_LIME, "leaves_lime", "lime leaves", srgb(162, 196, 40)),
+        flower(FLOWER_ORANGE, "flower_orange", "orange flower", srgb(246, 128, 24)),
     ]
 }
 
@@ -401,6 +404,7 @@ pub fn is_foliage(m: MaterialId) -> bool {
     matches!(m, LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN | LEAVES_WILLOW | LEAVES_LIME)
         || (FLOWER_YELLOW..=FLOWER_CENTRE).contains(&m)
         || (STEM..=FLOWER_DARK).contains(&m)
+        || m == FLOWER_ORANGE
 }
 
 /// Materials the player can place, in hotbar order.

@@ -221,7 +221,9 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         dead = world_mat(p.pos) != 0u;
     } else if (!dead && k == K_MOTE) {
         let ph = t * 0.5 + f32(seed) * 0.37;
-        p.pos += vec3<f32>(sin(ph), sin(ph * 0.7 + 1.0) * 0.5, cos(ph * 0.9)) * (0.03 * cpm * dt);
+        p.pos += p.vel * dt + vec3<f32>(sin(ph), sin(ph * 0.7 + 1.0) * 0.5, cos(ph * 0.9)) * (0.03 * cpm * dt);
+        // (pollen carried by the wind: gone where it meets something)
+        dead = dot(p.vel, p.vel) > 0.0 && blocks_ray(world_mat(p.pos));
     }
     if (dead) {
         p.life = 0.0;
@@ -264,7 +266,7 @@ fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, s: ptr<functi
     let cz = z - o.z;
     if (cx < 0 || cz < 0 || cx >= bd.x * 8 || cz >= bd.z * 8) { return; }
     let dm = f32(P.resolution.w);
-    let h = dm * (0.6 + 0.9 * rnd(s) * rnd(s));
+    let h = dm * (0.5 + 0.65 * rnd(s) * rnd(s));
     let hq = u32(clamp(h * 16.0, 1.0, 4095.0));
     var y = min(F.g.y - o.y, bd.y * 8 - 1);
     let above = lod_mat(0, vec3<i32>(cx, y + 1, cz));
@@ -316,7 +318,7 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     // exposed surface in the window, skipping homogeneous spans at once.
     var y = min(F.g.y, dims.y * 8 - 1);
     let dm = f32(P.resolution.w);
-    let h = dm * (0.6 + 0.9 * rnd(&s) * rnd(&s));
+    let h = dm * (0.5 + 0.65 * rnd(&s) * rnd(&s));
     let hq = u32(clamp(h * 16.0, 1.0, 4095.0));
     let above = mat_at(vec3<i32>(x, y + 1, z), dims, 0u);
     var open = above == 0u || (u32(palette[above].w) & MAT_FLAG_FOLIAGE) != 0u;

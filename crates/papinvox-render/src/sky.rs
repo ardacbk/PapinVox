@@ -13,7 +13,7 @@ pub fn key_light(sun: Vec3) -> (Vec3, Vec3, f32) {
     let night = 1.0 - ss(-0.25, 0.05, s.y);
     if s.y > -0.05 {
         let day = ss(-0.05, 0.12, s.y);
-        let col = Vec3::new(3.6, 2.45, 1.35).lerp(Vec3::new(3.5, 3.05, 2.5), ss(0.12, 0.65, s.y)) * day;
+        let col = Vec3::new(3.6, 2.45, 1.35).lerp(Vec3::new(3.6, 3.08, 2.35), ss(0.12, 0.65, s.y)) * day;
         (s, col, night)
     } else {
         let moon = -s;

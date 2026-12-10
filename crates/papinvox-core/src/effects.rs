@@ -214,10 +214,10 @@ impl Effects {
             return;
         }
         let m = 1.0 / cell_m();
-        let attempts = self.count(12.0 * sway.min(1.0) * dt.min(0.1));
+        let attempts = self.count(36.0 * sway.min(1.0) * dt.min(0.1));
         let drift = wind.clamp_length_max(8.0) * 0.12;
         for _ in 0..attempts {
-            let offset = Vec3::new(self.rng.f32() - 0.5, 0.0, self.rng.f32() - 0.5) * (14.0 * m);
+            let offset = Vec3::new(self.rng.f32() - 0.5, 0.0, self.rng.f32() - 0.5) * (20.0 * m);
             let from = eye + offset;
             let Some(hit) = grid.raycast(from, Vec3::Y, 512).hit() else { continue };
             if hit.normal != IVec3::NEG_Y || hit.t > 12.0 * m || !crate::material::is_foliage(hit.material) {
@@ -228,8 +228,23 @@ impl Effects {
                 material: hit.material,
                 vel: Vec3::new(drift.x, -0.45, drift.y) * m,
                 size: big_size(),
-                life: (1.2, 2.8),
+                // long enough to reach the ground from a low crown
+                life: (3.0, 7.0),
                 ..Emitter::new(Kind::Leaf, pos, 1)
+            });
+        }
+        // pollen and seed fluff hanging in the air round the eye, drifting
+        // with the wind (lit by the sun, it glints in the light shafts)
+        let pollen = self.count(30.0 * sway.min(1.0) * dt.min(0.1));
+        if pollen > 0 {
+            self.emit(Emitter {
+                material: crate::material::ids::FLOWER_YELLOW,
+                spread: Vec3::new(9.0, 1.6, 9.0) * m,
+                vel: Vec3::new(drift.x, 0.0, drift.y) * 0.5 * m,
+                jitter: 0.06 * m,
+                size: small_size(),
+                life: (4.0, 9.0),
+                ..Emitter::new(Kind::Mote, eye - Vec3::Y * 0.2 * m, pollen)
             });
         }
     }
