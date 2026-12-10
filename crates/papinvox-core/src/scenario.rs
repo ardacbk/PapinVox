@@ -72,6 +72,7 @@ mod tests {
         assert!(basin_at_cut > 0, "water must reach the basin");
         assert!(channel_at_cut > 0, "the channel must be flowing when the post is cut");
         sim.step(); // the cut
+        sim.step(); // the walkway leaves the world
         assert_eq!(sim.bodies.len(), 1, "exactly one body: the plank walkway");
         let b = &sim.bodies[0];
         let deck_cells = (l.deck.1 - l.deck.0).element_product() as usize;

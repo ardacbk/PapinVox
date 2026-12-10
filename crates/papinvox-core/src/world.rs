@@ -628,9 +628,78 @@ impl WriteTrack {
     }
 }
 
+/// The chunks of a world, shared copy-on-write: a snapshot for work on
+/// another thread copies only the table, and a chunk is copied when it is
+/// written while a snapshot still holds it.
+#[derive(Default, Clone)]
+pub(crate) struct ChunkMap(crate::fasthash::FastMap<IVec3, std::sync::Arc<Chunk>>);
+
+impl ChunkMap {
+    #[inline]
+    pub(crate) fn get(&self, c: &IVec3) -> Option<&Chunk> {
+        self.0.get(c).map(|a| &**a)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, c: &IVec3) -> Option<&mut Chunk> {
+        self.0.get_mut(c).map(std::sync::Arc::make_mut)
+    }
+
+    pub(crate) fn get_or_default(&mut self, c: IVec3) -> &mut Chunk {
+        std::sync::Arc::make_mut(self.0.entry(c).or_default())
+    }
+
+    pub(crate) fn contains_key(&self, c: &IVec3) -> bool {
+        self.0.contains_key(c)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &IVec3> {
+        self.0.keys()
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Chunk> {
+        self.0.values().map(|a| &**a)
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Chunk> {
+        self.0.values_mut().map(std::sync::Arc::make_mut)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&IVec3, &Chunk)> {
+        self.0.iter().map(|(c, a)| (c, &**a))
+    }
+
+    pub(crate) fn insert(&mut self, c: IVec3, chunk: Chunk) {
+        self.0.insert(c, std::sync::Arc::new(chunk));
+    }
+
+    pub(crate) fn remove(&mut self, c: &IVec3) -> Option<Chunk> {
+        self.0.remove(c).map(std::sync::Arc::unwrap_or_clone)
+    }
+
+    pub(crate) fn reserve(&mut self, n: usize) {
+        self.0.reserve(n);
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&IVec3, &Chunk) -> bool) {
+        self.0.retain(|c, a| keep(c, a));
+    }
+}
+
+impl std::ops::Index<&IVec3> for ChunkMap {
+    type Output = Chunk;
+    fn index(&self, c: &IVec3) -> &Chunk {
+        &self.0[c]
+    }
+}
+
 #[derive(Default)]
 pub struct World {
-    pub(crate) chunks: crate::fasthash::FastMap<IVec3, Chunk>,
+    pub(crate) chunks: ChunkMap,
     pub revision: u64,
     pub(crate) applied_ops: std::collections::HashSet<u64>,
     /// Bricks changed since last drain (for GPU upload).
@@ -645,7 +714,8 @@ impl World {
     }
 
     /// A copy of the cells alone (no edit history, nothing dirty), for work
-    /// on another thread while this one changes.
+    /// on another thread while this one changes. Cheap: the chunks are
+    /// shared until one of the two worlds writes them.
     pub fn snapshot(&self) -> World {
         World { chunks: self.chunks.clone(), revision: self.revision, ..World::default() }
     }
@@ -680,7 +750,7 @@ impl World {
     }
 
     pub fn ensure_chunk(&mut self, c: IVec3) -> &mut Chunk {
-        self.chunks.entry(c).or_default()
+        self.chunks.get_or_default(c)
     }
 
     pub fn chunk(&self, c: IVec3) -> Option<&Chunk> {

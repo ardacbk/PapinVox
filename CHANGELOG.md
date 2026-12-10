@@ -129,6 +129,18 @@ until then, anything may change between commits.
   in proportion to the upscaling. At 75 % the edges are as strong as at
   full size (they were 20-35 % weaker, and blurred while turning) and the
   still view flickers less than at full size. About 0.5 ms more GPU time.
+- The search for what a cut left hanging runs on another thread, on a
+  snapshot of the world (chunks are now shared copy-on-write, so the
+  snapshot costs about 2 ms for 45 000 chunks): cutting the 2.3 million
+  cell plane tree at 2.5 cm costs the simulation thread 1-3 ms a tick
+  while the search runs instead of 7-36 ms. What it finds leaves the world
+  one tick after the search ends. Saves (format 13) and replay headers
+  (`search=<rule>/<units>`) record the schedule; older ones keep the old
+  one and play exactly as before (`Sim::support_rev`,
+  `Sim::support_slice`, `sim::SUPPORT_REV`). `Sim::support_jobs` returns
+  `SupportRecord`s.
+- Cell sets of the search are bit masks of bricks: the search itself is
+  about 10 % faster.
 - Sunlight on the sides of blocks and on leaves near the eye is read from
   the sun's shadow map, as on the ground, instead of tracing a ray for each
   pixel (about 1 ms less GPU time at 1080p on an RTX 3050 Ti Laptop; the

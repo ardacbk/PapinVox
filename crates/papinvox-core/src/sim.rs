@@ -189,6 +189,72 @@ pub fn support_slice() -> u64 {
     SUPPORT_SLICE
 }
 
+/// How the searches for loose parts are scheduled; a save and a replay keep
+/// the rule they were made with, so they play the same in later builds.
+///
+/// * 1: the tick's work units run on the simulation thread, at the edit and
+///   at the search turn; what they find leaves the world at once (a big
+///   part: at the next tick's search turn).
+/// * 2: the tick's units run on another thread at the search turn, on a
+///   snapshot of the world as it is then, while the rest of the tick and
+///   the frame go on; what they find leaves the world at the next tick's
+///   search turn. A cut no longer stalls the frames while the search runs.
+pub const SUPPORT_REV: u8 = 2;
+
+/// A search, the tick it started and its parts once they are ready.
+type JobEntry = (crate::support::SupportJob, u64, Option<Ready>);
+
+/// The searches handed to another thread for this tick's units (rule 2).
+#[derive(Default)]
+struct Flight {
+    running: Option<std::thread::JoinHandle<Vec<JobEntry>>>,
+    landed: Vec<JobEntry>,
+    /// Solid changes since the hand-over: they restart the searches that
+    /// read them once those are back.
+    changes: Vec<Vec<(IVec3, IVec3)>>,
+}
+
+impl Flight {
+    /// Wait for the searches and apply the changes made meanwhile.
+    fn settle(&mut self) {
+        if let Some(h) = self.running.take() {
+            self.landed = h.join().expect("support search thread");
+        }
+        for solid in std::mem::take(&mut self.changes) {
+            restart_reading(&mut self.landed, &solid);
+        }
+    }
+}
+
+/// Restart the searches that read any of these solid runs (first, last).
+fn restart_reading(jobs: &mut [JobEntry], solid: &[(IVec3, IVec3)]) {
+    if solid.is_empty() {
+        return;
+    }
+    let lo = solid.iter().fold(IVec3::MAX, |a, r| a.min(r.0));
+    let hi = solid.iter().fold(IVec3::MIN, |a, r| a.max(r.1));
+    for (job, _, ready) in jobs {
+        let (a, b) = job.read_box();
+        if a.cmpgt(hi).any() || b.cmplt(lo).any() {
+            continue;
+        }
+        // a run is read if any of its cells is in the read box
+        if solid.iter().any(|&(f, l)| f.y >= a.y && f.y <= b.y && f.z >= a.z && f.z <= b.z && f.x <= b.x && l.x >= a.x) {
+            job.restart();
+            *ready = None;
+        }
+    }
+}
+
+/// A search as a checkpoint keeps it.
+pub struct SupportRecord {
+    pub removal: Vec<IVec3>,
+    pub placed: Vec<IVec3>,
+    pub units: u64,
+    /// Its parts are found and wait to leave the world.
+    pub ready: bool,
+}
+
 /// The simulation core: world + ordered command queue.
 pub struct Sim {
     pub world: World,
@@ -212,7 +278,14 @@ pub struct Sim {
     pub support_on_place: bool,
     /// Support searches carried over to the next tick, oldest first,
     /// with the tick each one started.
-    pub(crate) support_jobs: Vec<(crate::support::SupportJob, u64, Option<Ready>)>,
+    pub(crate) support_jobs: Vec<JobEntry>,
+    /// The search rule (see [`SUPPORT_REV`]); old saves keep 1.
+    pub support_rev: u8,
+    /// Search work units per tick (see [`SUPPORT_SLICE`]).
+    pub support_slice: u64,
+    /// Searches on another thread (rule 2), behind a lock so that a
+    /// checkpoint of a `&Sim` can wait for them.
+    flight: std::sync::Mutex<Flight>,
     /// Work units the support searches may still use this tick.
     support_left: u64,
     /// Cells changed by each accepted edit (for undo).
@@ -376,6 +449,9 @@ impl Sim {
             physics: true,
             support_on_place: false,
             support_jobs: vec![],
+            support_rev: SUPPORT_REV,
+            support_slice: SUPPORT_SLICE,
+            flight: Default::default(),
             support_left: 0,
             history: Default::default(),
             pushes: vec![],
@@ -416,7 +492,10 @@ impl Sim {
             us
         };
         let mut t = std::time::Instant::now();
-        self.support_left = support_slice();
+        // the searches handed over at the last tick are back before any
+        // edit can depend on them
+        self.land_support();
+        self.support_left = self.support_slice;
         self.lifted.clear();
         for tc in due {
             match &tc.cmd {
@@ -631,17 +710,26 @@ impl Sim {
         // always get half a slice so a stream of edits cannot starve them
         lap(&mut t);
         if !self.support_jobs.is_empty() {
-            let units = self.support_left.max(support_slice() / 2);
-            let detach = self.run_support(0, units);
+            let detach = if self.support_rev >= 2 {
+                self.support_turn()
+            } else {
+                let units = self.support_left.max(self.support_slice / 2);
+                self.run_support(0, units)
+            };
             support_us += lap(&mut t);
             for d in &detach {
                 self.water.on_world_change(&self.world, d);
             }
             changes.extend(detach);
             let c = &mut self.counters;
-            c.max_support_pending = c.max_support_pending.max(self.support_jobs.len() as u64);
-            if let Some((_, start, _)) = self.support_jobs.first() {
+            let flight = self.flight.get_mut().unwrap();
+            let pending = self.support_jobs.len() + flight.landed.len();
+            c.max_support_pending = c.max_support_pending.max(pending as u64);
+            if let Some((_, start, _)) = self.support_jobs.first().or(flight.landed.first()) {
                 c.max_support_wait_ticks = c.max_support_wait_ticks.max(self.tick + 1 - start);
+            }
+            if self.support_rev >= 2 {
+                self.launch_support();
             }
         }
         // fire spreads and burns out at 10 Hz; what burns away may leave
@@ -745,6 +833,10 @@ impl Sim {
             return vec![];
         }
         self.support_jobs.push((crate::support::SupportJob::new(&removed, placed, support_budget()), self.tick, None));
+        if self.support_rev >= 2 {
+            // searched at the search turn, on the other thread
+            return vec![];
+        }
         let units = self.support_left;
         self.run_support(self.support_jobs.len() - 1, units)
     }
@@ -753,7 +845,9 @@ impl Sim {
     /// cell that became or stopped being solid, or a solid that changed
     /// material: the walk records materials for the bodies).
     fn invalidate_support(&mut self, cs: &crate::world::ChangeSet) {
-        if self.support_jobs.is_empty() {
+        let flight = self.flight.get_mut().unwrap();
+        let away = flight.running.is_some() || !flight.landed.is_empty();
+        if self.support_jobs.is_empty() && !away {
             return;
         }
         // runs of solid cells that changed, as (first, last)
@@ -766,19 +860,68 @@ impl Sim {
         if solid.is_empty() {
             return;
         }
-        let lo = solid.iter().fold(IVec3::MAX, |a, r| a.min(r.0));
-        let hi = solid.iter().fold(IVec3::MIN, |a, r| a.max(r.1));
-        for (job, _, ready) in &mut self.support_jobs {
-            let (a, b) = job.read_box();
-            if a.cmpgt(hi).any() || b.cmplt(lo).any() {
+        restart_reading(&mut self.support_jobs, &solid);
+        if away {
+            flight.changes.push(solid);
+        }
+    }
+
+    /// Take back the searches handed to the other thread (rule 2), older
+    /// than any started since.
+    fn land_support(&mut self) {
+        let flight = self.flight.get_mut().unwrap();
+        if flight.running.is_none() && flight.landed.is_empty() {
+            return;
+        }
+        flight.settle();
+        let mut jobs = std::mem::take(&mut flight.landed);
+        jobs.append(&mut self.support_jobs);
+        self.support_jobs = jobs;
+    }
+
+    /// The search turn under rule 2: the parts found by the units handed
+    /// over at the last tick leave the world, oldest search first.
+    fn support_turn(&mut self) -> Vec<crate::world::ChangeSet> {
+        let mut out = vec![];
+        let mut i = 0;
+        while i < self.support_jobs.len() {
+            if self.support_jobs[i].2.is_none() {
+                i += 1;
                 continue;
             }
-            // a run is read if any of its cells is in the read box
-            if solid.iter().any(|&(f, l)| f.y >= a.y && f.y <= b.y && f.z >= a.z && f.z <= b.z && f.x <= b.x && l.x >= a.x) {
-                job.restart();
-                *ready = None;
+            let (job, _, ready) = self.support_jobs.remove(i);
+            self.counters.support_budget_hits += job.budget_hits;
+            if let Some(cs) = self.publish(ready.expect("ready").take()) {
+                out.push(cs);
             }
         }
+        out
+    }
+
+    /// Hand the searches with this tick's units to another thread, with a
+    /// snapshot of the world as it is now. A search that finishes builds
+    /// its bodies there too.
+    fn launch_support(&mut self) {
+        if self.support_jobs.is_empty() {
+            return;
+        }
+        let mut jobs = std::mem::take(&mut self.support_jobs);
+        let world = self.world.snapshot();
+        let units = self.support_slice;
+        let flight = self.flight.get_mut().unwrap();
+        flight.running = Some(std::thread::spawn(move || {
+            let mut left = units;
+            for (job, _, ready) in &mut jobs {
+                if left == 0 {
+                    break;
+                }
+                left -= job.run(&world, 0, left);
+                if job.done() {
+                    *ready = Some(Ready::Built(Self::prepare_parts(job.take_parts())));
+                }
+            }
+            jobs
+        }));
     }
 
     /// Run the searches from index `from` on, oldest first, with `units` work
@@ -875,8 +1018,12 @@ impl Sim {
 
     /// Searches still running (or done, their parts waiting to be published),
     /// oldest first, each with whether its parts are ready (for checkpoints).
-    pub fn support_jobs(&self) -> impl Iterator<Item = (&crate::support::SupportJob, bool)> {
-        self.support_jobs.iter().map(|(j, _, r)| (j, r.is_some()))
+    /// Waits for the searches on another thread.
+    pub fn support_jobs(&self) -> Vec<SupportRecord> {
+        let mut flight = self.flight.lock().unwrap();
+        flight.settle();
+        let record = |(j, _, r): &JobEntry| SupportRecord { removal: j.removal.clone(), placed: j.placed.clone(), units: j.units, ready: r.is_some() };
+        flight.landed.iter().chain(&self.support_jobs).map(record).collect()
     }
 
     /// Put back a search from a checkpoint: re-run its recorded units on the
@@ -1114,10 +1261,16 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
     s
 }
 
-/// Save header written by the demo:
-/// `# seed <seed> gen-v<version> place-support=<0|1> res=<cells per 10 cm>`.
+/// Save header written by the demo: `# seed <seed> gen-v<version>
+/// place-support=<0|1> res=<cells per 10 cm> search=<rule>/<units>` (the
+/// search rule of a new simulation, see [`SUPPORT_REV`]).
 pub fn save_header(seed: u32, support_on_place: bool) -> String {
-    format!("# seed {seed} gen-v{} place-support={} res={}\n", crate::gen::GENERATOR_VERSION, support_on_place as u8, crate::res())
+    format!(
+        "# seed {seed} gen-v{} place-support={} res={} search={SUPPORT_REV}/{SUPPORT_SLICE}\n",
+        crate::gen::GENERATOR_VERSION,
+        support_on_place as u8,
+        crate::res()
+    )
 }
 
 impl Sim {
@@ -1125,7 +1278,20 @@ impl Sim {
     /// a replay then plays as it did when it was recorded.
     pub fn configure_from_replay(&mut self, text: &str) {
         self.support_on_place = save_support_on_place(text);
+        (self.support_rev, self.support_slice) = save_search_rule(text);
     }
+}
+
+/// The search rule and units per tick stored in the header; a replay
+/// recorded before they were stored searched by rule 1, 12 000 units a tick.
+pub fn save_search_rule(text: &str) -> (u8, u64) {
+    text.lines()
+        .find(|l| l.starts_with("# seed "))
+        .and_then(|l| l.split_whitespace().find_map(|t| t.strip_prefix("search=")))
+        .and_then(|v| v.split_once('/'))
+        .and_then(|(r, n)| Some((r.parse().ok()?, n.parse().ok()?)))
+        .filter(|&(r, n)| (1..=SUPPORT_REV).contains(&r) && n > 0)
+        .unwrap_or((1, 12_000))
 }
 
 /// The run option stored in the header (absent = off).
@@ -1630,6 +1796,21 @@ mod tests {
             assert_eq!(still_up, !on, "support_on_place = {on}");
         }
         assert!(save_support_on_place(&save_header(1, true)));
+        // the search rule: a new header has this build's, an old one rule 1
+        assert_eq!(save_search_rule(&save_header(1, false)), (SUPPORT_REV, SUPPORT_SLICE));
+        assert_eq!(
+            save_search_rule(
+                "# seed 1 gen-v9 place-support=0 res=4
+"
+            ),
+            (1, 12_000)
+        );
+        let mut sim = Sim::new(World::new());
+        sim.configure_from_replay(
+            "# seed 1 gen-v9 place-support=0 res=4 search=1/9000
+",
+        );
+        assert_eq!((sim.support_rev, sim.support_slice), (1, 9000));
         assert!(!save_support_on_place(&save_header(1, false)));
     }
 
@@ -1685,12 +1866,12 @@ mod tests {
         while sim.counters.detached_clusters == 0 {
             sim.step();
             ticks += 1;
-            assert!(ticks < 30, "never finished: {:?} jobs {} log {}", sim.counters, sim.support_jobs.len(), sim.log.len());
+            assert!(ticks < 30, "never finished: {:?} jobs {} log {}", sim.counters, sim.support_jobs().len(), sim.log.len());
         }
         assert_eq!(sim.counters.detached_cells, DECK + STUB);
         assert_eq!(sim.bodies.len(), 1);
         assert_eq!(deck_cell(&sim), AIR);
-        assert!(sim.support_jobs.is_empty());
+        assert!(sim.support_jobs().is_empty());
         assert!(sim.counters.max_support_wait_ticks >= 1, "waited {}", sim.counters.max_support_wait_ticks);
         println!("deck fell {ticks} ticks after the cut");
     }
@@ -1706,7 +1887,7 @@ mod tests {
         }
         assert_eq!(sim.counters.detached_clusters, 0);
         assert_eq!(deck_cell(&sim), PLANKS);
-        assert!(sim.support_jobs.is_empty());
+        assert!(sim.support_jobs().is_empty());
     }
 
     /// A pillar built while the search runs holds the deck.
@@ -1716,7 +1897,7 @@ mod tests {
         let (p, mut sim) = deck_scene(&[(47, 47)]);
         cut(&mut sim, 200, (47, 47));
         sim.step();
-        assert!(!sim.support_jobs.is_empty());
+        assert!(!sim.support_jobs().is_empty());
         let (g, _) = crate::gen::column(&p, 80, 20);
         sim.submit(Command::Edit { op_id: 201, shape: EditShape::Box { min: IVec3::new(80, g, 20), max: IVec3::new(82, TOP, 22) }, material: LOG });
         for _ in 0..30 {
@@ -1751,10 +1932,10 @@ mod tests {
         let (p, mut sim) = deck_scene(&[(47, 47)]);
         cut(&mut sim, 200, (47, 47));
         sim.step();
-        assert!(!sim.support_jobs.is_empty());
+        assert!(!sim.support_jobs().is_empty());
         let bytes = crate::save::write_checkpoint(&sim, &p);
         let (mut back, _) = crate::save::read_checkpoint(&bytes).unwrap();
-        assert_eq!(back.support_jobs.len(), sim.support_jobs.len());
+        assert_eq!(back.support_jobs().len(), sim.support_jobs().len());
         for _ in 0..10 {
             sim.step();
             back.step();
@@ -1776,7 +1957,7 @@ mod tests {
         sim.step();
         cut(&mut sim, 200, (47, 47));
         let mut ticks = 0;
-        while !sim.support_jobs.iter().any(|j| j.2.is_some()) {
+        while !sim.support_jobs().iter().any(|j| j.ready) {
             sim.step();
             ticks += 1;
             assert!(ticks < 60, "never ready");
@@ -1785,7 +1966,7 @@ mod tests {
         assert_eq!(deck_cell(&sim), PLANKS);
         let bytes = crate::save::write_checkpoint(&sim, &p);
         let (mut back, _) = crate::save::read_checkpoint(&bytes).unwrap();
-        assert!(back.support_jobs.iter().all(|j| j.2.is_some()));
+        assert!(back.support_jobs().iter().all(|j| j.ready));
         sim.step();
         back.step();
         assert_eq!(sim.counters.detached_cells, 2 * DECK + STUB, "out of the world one tick later");

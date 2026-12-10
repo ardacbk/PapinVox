@@ -40,7 +40,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 12; // v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 13; // v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -361,6 +361,9 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
     o.u64(sim.next_body);
     o.u8(sim.physics as u8);
     o.u8(sim.support_on_place as u8);
+    // the search rule and its units per tick (v13)
+    o.u8(sim.support_rev);
+    o.u64(sim.support_slice);
     // commands
     let ops = sorted(sim.world.applied_ops.iter().copied());
     o.len(ops.len());
@@ -427,9 +430,9 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         o.u8(b.sleeping as u8);
     }
     // support searches still running: seeds and the work done on them
-    let jobs: Vec<_> = sim.support_jobs().collect();
+    let jobs = sim.support_jobs();
     o.len(jobs.len());
-    for &(j, _) in &jobs {
+    for j in &jobs {
         o.u64(j.units);
         for list in [&j.removal, &j.placed] {
             o.len(list.len());
@@ -457,8 +460,8 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
     }
     // searches done, their parts built but not yet out of the world (v7)
     o.len(jobs.len());
-    for &(_, ready) in &jobs {
-        o.u8(ready as u8);
+    for j in &jobs {
+        o.u8(j.ready as u8);
     }
     // burning blocks (v10)
     let fire = sim.fire.blocks();
@@ -604,6 +607,11 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     let next_body = i.u64()?;
     let physics = i.u8()? != 0;
     let support_on_place = i.u8()? != 0;
+    // older saves searched on the simulation thread, 12 000 units a tick
+    let (support_rev, support_slice) = if ver >= 13 { (i.u8()?, i.u64()?) } else { (1, 12_000) };
+    if support_rev > crate::sim::SUPPORT_REV || support_slice == 0 {
+        return Err(format!("unsupported support search rule {support_rev} ({support_slice} units a tick); the file was not changed"));
+    }
     let n = i.len(8)?;
     let mut ops = Vec::with_capacity(n);
     for _ in 0..n {
@@ -853,6 +861,8 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     sim.next_body = next_body;
     sim.physics = physics;
     sim.support_on_place = support_on_place;
+    sim.support_rev = support_rev;
+    sim.support_slice = support_slice;
     sim.bodies = bodies;
     sim.fire = crate::fire::Fire::from_blocks(fire);
     sim.set_terrain(&p);
@@ -1004,7 +1014,7 @@ mod tests {
         // v3 holds neither pending searches nor water in flight: a moment with none
         let mut sim = sim_at(&p, 60);
         for _ in 0..600 {
-            if sim.support_jobs().count() == 0 && sim.water.flights.is_empty() {
+            if sim.support_jobs().is_empty() && sim.water.flights.is_empty() {
                 break;
             }
             sim.step();
@@ -1024,12 +1034,17 @@ mod tests {
         let keys = MAGIC.len() + 4 + 4 + 4 + 4 + 4 + 12 + 4 + 3 + 8;
         assert_eq!(body[keys..keys + 8], [0; 8], "no registered materials, no game data");
         body.drain(keys..keys + 8);
+        // and without the search rule and its units (v13)
+        let mut rule = vec![sim.support_rev];
+        rule.extend_from_slice(&sim.support_slice.to_le_bytes());
+        let at = keys + body[keys..].windows(rule.len()).position(|w| w == rule.as_slice()).expect("search rule in the save");
+        body.drain(at..at + rule.len());
         body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&3u32.to_le_bytes());
         let h = fnv(&body);
         body.extend_from_slice(&h.to_le_bytes());
         let (back, _) = read_checkpoint(&body).expect("v3 opens");
         assert_eq!(back.digest(), sim.digest());
-        assert_eq!(back.support_jobs().count(), 0);
+        assert_eq!(back.support_jobs().len(), 0);
         body.truncate(body.len() - 8);
         body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&2u32.to_le_bytes());
         let h = fnv(&body);

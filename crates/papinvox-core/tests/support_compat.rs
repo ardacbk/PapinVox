@@ -90,8 +90,12 @@ fn an_old_replay_and_checkpoint_of_a_felled_tree_play_as_before() {
     if std::env::var("PAPINVOX_WRITE_FIXTURES").is_ok() {
         std::fs::create_dir_all(&dir).unwrap();
         let p = params();
-        let replay = format!("{}{}", save_header(p.seed, false), write_replay(&[cut()]));
+        // as written before the search rule was stored: rule 1
+        let header = save_header(p.seed, false);
+        let header = header.split(" search=").next().unwrap();
+        let replay = format!("{header}\n{}", write_replay(&[cut()]));
         let mut sim = Sim::new(generate_world(&p));
+        (sim.support_rev, sim.support_slice) = (1, 12_000);
         sim.submit_timed(cut());
         let mut checkpoint = vec![];
         let d = digests(&mut sim, CUT, |sim| checkpoint = write_checkpoint(sim, &p));
