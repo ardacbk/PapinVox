@@ -163,7 +163,7 @@ pub struct Physics {
     bricks: BTreeSet<(i32, i32, i32)>,
     handles: BTreeMap<u64, Handle>,
     /// Collider cells worked out ahead for bodies about to be inserted.
-    ready_keys: BTreeMap<u64, Vec<IVec3>>,
+    ready_keys: BTreeMap<u64, (Vec<IVec3>, SharedShape)>,
     pub stats: PhysicsStats,
 }
 
@@ -356,6 +356,12 @@ fn coarse_count(b: &VoxelBody, q: IVec3, r: i32) -> i32 {
         }
     }
     count
+}
+
+/// The collider shape of a body with these collider cells (built off the
+/// simulation thread for a big part).
+pub(crate) fn body_shape(keys: &[IVec3]) -> SharedShape {
+    SharedShape::voxels(Vector::splat(pcell_m()), keys)
 }
 
 impl Physics {
@@ -652,8 +658,15 @@ impl Physics {
                 self.pw.remove_body(h.rb);
                 self.stats.body_rebuilds += 1;
             }
-            let keys = self.ready_keys.remove(&b.id).unwrap_or_else(|| body_grid_pcells(b, crate::res()));
-            let rb = self.insert_body(b, &keys);
+            let (keys, shape) = match self.ready_keys.remove(&b.id) {
+                Some((keys, shape)) => (keys, shape),
+                None => {
+                    let keys = body_grid_pcells(b, crate::res());
+                    let shape = body_shape(&keys);
+                    (keys, shape)
+                }
+            };
+            let rb = self.insert_body(b, shape);
             let r = crate::res();
             let majority = (r * r * r + 1) / 2;
             let threshold = if keys.first().is_some_and(|&q| coarse_count(b, q, r) >= majority) { majority } else { 1 };
@@ -688,10 +701,10 @@ impl Physics {
         self.stats.max_sync_us = self.stats.max_sync_us.max(self.stats.last_sync_us);
     }
 
-    /// Collider cells for body `id`, worked out ahead (the body's shape must
+    /// Collider cells and shape for body `id`, worked out ahead (the body's shape must
     /// not change before it is inserted).
-    pub(crate) fn set_ready_keys(&mut self, id: u64, keys: Vec<IVec3>) {
-        self.ready_keys.insert(id, keys);
+    pub(crate) fn set_ready_keys(&mut self, id: u64, keys: Vec<IVec3>, shape: SharedShape) {
+        self.ready_keys.insert(id, (keys, shape));
     }
 
     /// A carve only removes material. An occupied collider cell can disappear
@@ -732,7 +745,7 @@ impl Physics {
         true
     }
 
-    fn insert_body(&mut self, b: &VoxelBody, keys: &[IVec3]) -> RigidBodyHandle {
+    fn insert_body(&mut self, b: &VoxelBody, shape: SharedShape) -> RigidBodyHandle {
         let mp = MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia);
         let rb = RigidBodyBuilder::dynamic()
             .pose(Pose::from_parts(b.pos * cell_m(), b.rot))
@@ -749,7 +762,7 @@ impl Physics {
         let act = self.pw.bodies[h].activation_mut();
         act.normalized_linear_threshold = SLEEP_LINEAR_MS;
         act.angular_threshold = SLEEP_ANGULAR;
-        let col = ColliderBuilder::voxels(Vector::splat(pcell_m()), keys).density(0.0).friction(0.7).restitution(0.05).build();
+        let col = ColliderBuilder::new(shape).density(0.0).friction(0.7).restitution(0.05).build();
         self.pw.insert_collider(col, Some(h));
         h
     }

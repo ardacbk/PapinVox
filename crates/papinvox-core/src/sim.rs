@@ -353,7 +353,7 @@ pub const PUBLISH_AT_ONCE_CELLS: u64 = 50_000;
 #[derive(Default)]
 pub(crate) struct Prepared {
     /// Each body with its collider cells.
-    bodies: Vec<(crate::body::VoxelBody, Vec<IVec3>)>,
+    bodies: Vec<(crate::body::VoxelBody, Vec<IVec3>, rapier3d::prelude::SharedShape)>,
     crumbs: Vec<Vec<(IVec3, MaterialId)>>,
     /// Runs of cells to clear, in y, z, x order per part.
     clear: Vec<(IVec3, u32, MaterialId)>,
@@ -1051,7 +1051,8 @@ impl Sim {
             // cleared in y, z, x order, read off the body's grid
             let at = body.pos.as_ivec3();
             let keys = crate::physics::body_run_pcells(&body, crate::res(), |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
-            ready.bodies.push((body, keys));
+            let shape = crate::physics::body_shape(&keys);
+            ready.bodies.push((body, keys, shape));
         }
         ready
     }
@@ -1065,13 +1066,13 @@ impl Sim {
             let at = part.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / part.len() as f32 + Vec3::splat(0.5);
             self.crumble(at, Vec3::ZERO, part.iter().map(|c| c.1));
         }
-        for (mut body, keys) in ready.bodies {
+        for (mut body, keys, shape) in ready.bodies {
             self.counters.detached_clusters += 1;
             self.counters.detached_cells += body.solid as u64;
             body.id = self.next_body;
             self.next_body += 1;
             (body.angvel, body.linvel) = body.felling_tip();
-            self.rigid.set_ready_keys(body.id, keys);
+            self.rigid.set_ready_keys(body.id, keys, shape);
             self.bodies.push(body);
         }
         let cs = match ready.write {

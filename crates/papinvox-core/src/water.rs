@@ -901,6 +901,22 @@ impl Water {
                 }
             }
         }
+        // dry land with no water chunk round the change (a felled tree in a
+        // forest): nothing below has anything to do
+        if !ranges.is_empty() && !ranges.iter().any(|r| r.4) {
+            let lo = ranges.iter().fold(IVec3::MAX, |a, r| a.min(IVec3::new(r.2, r.0, r.1))) - IVec3::ONE;
+            let hi = ranges.iter().fold(IVec3::MIN, |a, r| a.max(IVec3::new(r.3, r.0, r.1))) + IVec3::ONE;
+            let (c0, c1) = (Self::chunk_of(lo).0, Self::chunk_of(hi).0);
+            let n = (c1 - c0 + IVec3::ONE).as_i64vec3().element_product();
+            let wet = if n <= self.chunks.len() as i64 {
+                (c0.z..=c1.z).any(|z| (c0.y..=c1.y).any(|y| (c0.x..=c1.x).any(|x| self.chunks.contains_key(&IVec3::new(x, y, z)))))
+            } else {
+                self.chunks.keys().any(|c| c.cmpge(c0).all() && c.cmple(c1).all())
+            };
+            if !wet {
+                return;
+            }
+        }
         ranges.sort_unstable();
         ranges.dedup_by(|b, a| {
             let same = a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3;

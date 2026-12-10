@@ -151,6 +151,10 @@ until then, anything may change between commits.
   later. New saves and replays use this schedule (search rule 3,
   `sim::PUBLISH_DELAY`); older ones keep theirs. `World::prepare_runs`,
   `World::apply_prepared`. Packed bricks unpack in one pass.
+- The collider of a big detached part is built with its body, off the
+  simulation thread; a change on dry land with no water near skips the
+  water update (felled plane tree: water 7 ms to 1-2 ms, collider sync
+  9-14 ms to 5-7 ms on the tick it falls).
 - Sunlight on the sides of blocks and on leaves near the eye is read from
   the sun's shadow map, as on the ground, instead of tracing a ray for each
   pixel (about 1 ms less GPU time at 1080p on an RTX 3050 Ti Laptop; the
