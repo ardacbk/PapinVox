@@ -129,6 +129,13 @@ until then, anything may change between commits.
   in proportion to the upscaling. At 75 % the edges are as strong as at
   full size (they were 20-35 % weaker, and blurred while turning) and the
   still view flickers less than at full size. About 0.5 ms more GPU time.
+- Sunlight on the sides of blocks and on leaves near the eye is read from
+  the sun's shadow map, as on the ground, instead of tracing a ray for each
+  pixel (about 1 ms less GPU time at 1080p on an RTX 3050 Ti Laptop; the
+  shadows look the same).
+- A felled big tree leaves the world faster: the cells are cleared without
+  a set lookup per row and without copying bricks that are already empty
+  (35-44 ms to 28 ms for a plane tree of 2.3 million cells at 2.5 cm).
 - Vsync uses mailbox where the display offers it (no tearing, no queue of
   old frames); frames are limited to the display's refresh rate when
   nothing else holds them back (`Config::max_fps`). The title shows the

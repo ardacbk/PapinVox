@@ -105,7 +105,7 @@ impl Brick {
     }
 
     fn fill_runs(&mut self, i: usize, n: usize, m: MaterialId, mut changed: impl FnMut(usize, usize, MaterialId)) {
-        if (0..n).all(|k| self.get(i + k) == m) {
+        if !matches!(self, Brick::Mixed(_)) && (0..n).all(|k| self.get(i + k) == m) {
             return;
         }
         match self {
@@ -529,9 +529,6 @@ struct WriteTrack {
     /// the same chunk faces again and again.
     faces: crate::fasthash::FastMap<(i32, i32, i32), u8>,
     last_face: Option<((i32, i32, i32), u8)>,
-    /// Bricks already listed by [`WriteTrack::note_run`] (a brush row
-    /// crosses a new brick every 8 cells, so the last-value check misses).
-    listed: crate::fasthash::FastSet<(i32, i32, i32)>,
 }
 
 /// Per-brick flags over a brush's brick box: dense when the box is small
@@ -570,16 +567,7 @@ impl BrickFlags {
 
 impl WriteTrack {
     /// Changed cells of one row inside one brick (same y and z, one chunk),
-    /// from `first` to `last`.
-    fn note_run(&mut self, first: IVec3, last: IVec3) {
-        let b = brick_of(first);
-        let bk = (b.x, b.y, b.z);
-        let new = self.bricks.last() != Some(&bk) && self.listed.insert(bk);
-        self.note_run_in(first, last, new);
-    }
-
-    /// [`WriteTrack::note_run`] when the caller knows whether the brick is
-    /// listed yet (`new`: first run in it).
+    /// from `first` to `last`; `new`: the first run in that brick.
     fn note_run_in(&mut self, first: IVec3, last: IVec3, new: bool) {
         let (c, l0) = split_cell(first);
         let lx1 = split_cell(last).1.x;
@@ -954,7 +942,10 @@ impl World {
     pub fn write_runs(&mut self, runs: &[(IVec3, u32, MaterialId)]) -> ChangeSet {
         // split at brick faces (chunk faces are brick faces)
         let mut segs: Vec<(IVec3, u32, MaterialId)> = Vec::with_capacity(runs.len());
+        let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
         for &(s, n, m) in runs {
+            lo = lo.min(s);
+            hi = hi.max(s + IVec3::new(n as i32, 1, 1));
             let (mut x, end) = (s.x, s.x + n as i32);
             while x < end {
                 let e = end.min((x.div_euclid(BRICK) + 1) * BRICK);
@@ -964,6 +955,9 @@ impl World {
         }
         let mut cs = ChangeSet::default();
         let mut track = WriteTrack::default();
+        // which bricks are listed: flags over the runs' box (a hash set
+        // lookup per segment was a third of a felled tree's write)
+        let mut flags = BrickFlags::new(lo, hi);
         // consecutive segments in the same chunk share one table lookup
         let mut i = 0;
         while i < segs.len() {
@@ -979,7 +973,15 @@ impl World {
             for &(p, n, m) in &segs[i..j] {
                 let l0 = split_cell(p).1;
                 let (slot, base) = (brick_slot(l0), cell_index_in_brick(l0));
-                if (0..n as usize).all(|k| ch.brick(slot).get(base + k) == m) {
+                // nothing to write: no copy of a fill brick; a dense brick
+                // finds that out itself, on the way
+                let unchanged = match ch.brick(slot) {
+                    Brick::Empty => m == AIR,
+                    Brick::Uniform(u) => *u == m,
+                    Brick::Mixed(_) => false,
+                    b @ Brick::Packed(_) => (0..n as usize).all(|k| b.get(base + k) == m),
+                };
+                if unchanged {
                     continue;
                 }
                 let mut changed: Option<(i32, i32)> = None;
@@ -989,7 +991,10 @@ impl World {
                     changed = Some((changed.map_or(x, |(a, _)| a), x + len as i32 - 1));
                 });
                 if let Some((a, b)) = changed {
-                    track.note_run(IVec3::new(a, p.y, p.z), IVec3::new(b, p.y, p.z));
+                    let f = flags.get(brick_of(p));
+                    let new = *f & BrickFlags::LISTED == 0;
+                    *f |= BrickFlags::LISTED;
+                    track.note_run_in(IVec3::new(a, p.y, p.z), IVec3::new(b, p.y, p.z), new);
                 }
             }
             i = j;

@@ -1855,6 +1855,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var cached = -1.0;
                 if (lvl < 0 && !on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
                     cached = ground_sun(hp);
+                } else if (lvl < 0 && !on_body && !submerged && sun.y > 0.15 && !all(h.normal == vec3<i32>(0))) {
+                    // any other face of the fine grid (sides, leaves): the
+                    // sun map too, compared with the plane of the face
+                    cached = face_sun(hp, vec3<f32>(h.normal));
                 } else if (lvl >= 0 && all(hp >= vec3<f32>(0)) && all(hp < vec3<f32>(P.grid_dims.xyz * 8)) && !submerged && max(f32(h.normal.y), ns.y) > 0.5 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
                     // the sun map of the fine grid, near the eye: a level's
                     // ground may sit up to a cell of it below the fine one,
@@ -1891,7 +1895,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (submerged && sh.water_t >= 0.0 && sh.water_x >= 0.0) { sun_path = sh.water_x - sh.water_t; }
                 }
                 if (shadow > 0.0 && trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
-                if (cached >= 0.0) { ground_visibility = shadow; }
+                if (cached >= 0.0 && h.normal.y == 1) { ground_visibility = shadow; }
             }
             var sun_tint = vec3<f32>(1.0);
             if (submerged) {
@@ -2299,6 +2303,37 @@ fn ground_sun(p: vec3<f32>) -> f32 {
     }
     // Interpolating differences preserves exactly 1 on uniformly lit ground.
     // That also skips the sky-visibility lookup for an unshadowed receiver.
+    let lower = lit[0] + frac.x * (lit[1] - lit[0]);
+    let upper = lit[2] + frac.x * (lit[3] - lit[2]);
+    return lower + frac.y * (upper - lower);
+}
+
+// The sun map's light on any voxel face of normal `n` facing the sun:
+// like ground_sun, each sample compared with the face's plane at its
+// texel. A texel spans a few cells, so the plane is allowed more slack the
+// more steeply it slants away from the sun's view.
+fn face_sun(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (SJ.direction.w == 0.0) { return -1.0; }
+    let f = sun_frame();
+    let ns = dot(f.s, n);
+    if (ns <= 0.05) { return -1.0; }
+    let uv = vec2<f32>(dot(p, f.u), dot(p, f.v)) / f.texel - 0.5;
+    let base = vec2<i32>(floor(uv));
+    let local = base - SJ.window.xy;
+    if (any(local < vec2<i32>(0)) || any(local >= vec2<i32>(SUN_MAP_N - 1))) { return -1.0; }
+    let frac = fract(uv);
+    let receiver = f.top - dot(p, f.s);
+    let slope = vec2<f32>(dot(f.u, n), dot(f.v, n)) / ns;
+    let slack = 0.035 + 0.5 * f.texel * min(length(slope), 3.0);
+    var lit: array<f32, 4>;
+    for (var i = 0u; i < 4u; i++) {
+        let k = vec2<i32>(i32(i & 1u), i32(i >> 1u));
+        let delta = (vec2<f32>(k) - frac) * f.texel;
+        let depth = receiver + dot(delta, slope);
+        let blocker = textureLoad(sun_map, wrap_texel(base + k), 0).x;
+        if (blocker < 0.0) { return -1.0; }
+        lit[i] = select(0.0, 1.0, depth <= blocker + slack);
+    }
     let lower = lit[0] + frac.x * (lit[1] - lit[0]);
     let upper = lit[2] + frac.x * (lit[3] - lit[2]);
     return lower + frac.y * (upper - lower);
