@@ -81,7 +81,7 @@ mod tests {
         let b = &sim.bodies[0];
         let deck_cells = (l.deck.1 - l.deck.0).element_product() as usize;
         assert_eq!(b.solid, deck_cells, "the body is the walkway, all of it");
-        assert!(b.cells.iter().all(|&m| m == crate::world::AIR || m == crate::material::ids::PLANKS));
+        assert!(b.cells.iter().all(|m| m == crate::world::AIR || m == crate::material::ids::PLANKS));
         let x0 = b.com_world().x;
         let mut log = vec![];
         for k in 0..600 {

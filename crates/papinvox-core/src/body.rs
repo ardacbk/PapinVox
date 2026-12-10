@@ -5,6 +5,7 @@
 //! same frame in metres, so the drawn volume, the collider and the mass
 //! properties share one transform.
 
+pub use crate::body_cells::BodyCells;
 use crate::fasthash::FastMap;
 use crate::material::blocks_ray;
 use crate::world::{EditShape, MaterialId, AIR};
@@ -84,20 +85,22 @@ const MOMENT_SLAB: i32 = 8;
 /// then z), by material. Slabs of [`MOMENT_SLAB`] layers are summed on all
 /// cores for a big grid (a felled tree is tens of millions of cells), then
 /// added up in slab order: the same sum on any number of cores.
-fn grid_moments(cells: &[MaterialId], dims: IVec3) -> MaterialMoments {
+fn grid_moments(cells: &BodyCells, dims: IVec3) -> MaterialMoments {
     let slab = |z0: i32| {
         let mut out = MaterialMoments::new();
-        let rows = (dims.x * dims.y) as usize;
-        let from = z0 as usize * rows;
-        let to = (z0 + MOMENT_SLAB).min(dims.z) as usize * rows;
-        for (k, row) in cells[from..to].chunks_exact(dims.x as usize).enumerate() {
-            let (y, z) = (k as i32 % dims.y, z0 + k as i32 / dims.y);
-            let mut x = 0;
-            for run in row.chunk_by(|a, b| a == b) {
-                if run[0] != AIR {
-                    out.entry(run[0]).or_insert_with(Moments::empty).add_run(IVec3::new(x, y, z), run.len(), 1.0);
+        let mut row = vec![AIR; dims.x as usize];
+        for z in z0..(z0 + MOMENT_SLAB).min(dims.z) {
+            for y in 0..dims.y {
+                if !cells.row(y, z, &mut row) {
+                    continue;
                 }
-                x += run.len() as i32;
+                let mut x = 0;
+                for run in row.chunk_by(|a, b| a == b) {
+                    if run[0] != AIR {
+                        out.entry(run[0]).or_insert_with(Moments::empty).add_run(IVec3::new(x, y, z), run.len(), 1.0);
+                    }
+                    x += run.len() as i32;
+                }
             }
         }
         out
@@ -146,10 +149,13 @@ pub fn mass_properties(cells: impl Iterator<Item = (IVec3, MaterialId)>, density
 
 /// Iterator over a body's solid cells (see [`VoxelBody::solid_cells`]).
 pub struct SolidCells<'a> {
-    cells: &'a [MaterialId],
-    i: usize,
+    cells: &'a BodyCells,
+    row: Vec<MaterialId>,
+    /// The row in `row` and the cursor in it.
     at: IVec3,
-    dims: IVec3,
+    x: usize,
+    /// The next row to read.
+    next: (i32, i32),
 }
 
 impl Iterator for SolidCells<'_> {
@@ -157,23 +163,23 @@ impl Iterator for SolidCells<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(&m) = self.cells.get(self.i) {
-            let p = self.at;
-            self.i += 1;
-            self.at.x += 1;
-            if self.at.x == self.dims.x {
-                self.at.x = 0;
-                self.at.y += 1;
-                if self.at.y == self.dims.y {
-                    self.at.y = 0;
-                    self.at.z += 1;
+        let d = self.cells.dims();
+        loop {
+            while self.x < self.row.len() {
+                let m = self.row[self.x];
+                self.x += 1;
+                if m != AIR {
+                    return Some((IVec3::new(self.x as i32 - 1, self.at.y, self.at.z), m));
                 }
             }
-            if m != AIR {
-                return Some((p, m));
+            let (y, z) = self.next;
+            if z >= d.z || d.x <= 0 || d.y <= 0 {
+                return None;
             }
+            self.at = IVec3::new(0, y, z);
+            self.x = if self.cells.row(y, z, &mut self.row) { 0 } else { self.row.len() };
+            self.next = if y + 1 == d.y { (0, z + 1) } else { (y + 1, z) };
         }
-        None
     }
 }
 
@@ -210,8 +216,8 @@ pub struct VoxelBody {
     /// Persistent engine id (the Rapier handle is transient runtime data).
     pub id: u64,
     pub dims: IVec3,
-    /// Dense local grid, x + y·dx + z·dx·dy.
-    pub cells: Vec<MaterialId>,
+    /// Local cells over `0..dims` (8³ bricks, the empty ones not stored).
+    pub cells: BodyCells,
     pub solid: usize,
     /// Shape revision: bumps on every local change (collider / GPU rebuild key).
     pub revision: u64,
@@ -247,12 +253,11 @@ impl VoxelBody {
     pub fn from_world_cells(id: u64, cells: &[(IVec3, MaterialId)]) -> Self {
         let (min, max) = cells.iter().fold((IVec3::MAX, IVec3::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
         let dims = max - min + IVec3::ONE;
-        let mut grid = vec![AIR; (dims.x * dims.y * dims.z) as usize];
+        let mut grid = BodyCells::new(dims);
         let mut solid = 0;
         for &(p, m) in cells {
             if blocks_ray(m) {
-                let c = p - min;
-                grid[(c.x + c.y * dims.x + c.z * dims.x * dims.y) as usize] = m;
+                grid.set(p - min, m);
                 solid += 1;
             }
         }
@@ -260,18 +265,18 @@ impl VoxelBody {
     }
 
     pub fn from_local(id: u64, dims: IVec3, cells: &[(IVec3, MaterialId)], pos: Vec3, rot: Quat) -> Self {
-        let mut grid = vec![AIR; (dims.x * dims.y * dims.z) as usize];
+        let mut grid = BodyCells::new(dims);
         let mut solid = 0;
         for &(c, m) in cells {
             if blocks_ray(m) {
-                grid[(c.x + c.y * dims.x + c.z * dims.x * dims.y) as usize] = m;
+                grid.set(c, m);
                 solid += 1;
             }
         }
         Self::from_grid(id, dims, grid, solid, pos, rot)
     }
 
-    fn from_grid(id: u64, dims: IVec3, grid: Vec<MaterialId>, solid: usize, pos: Vec3, rot: Quat) -> Self {
+    fn from_grid(id: u64, dims: IVec3, grid: BodyCells, solid: usize, pos: Vec3, rot: Quat) -> Self {
         let mut b = Self {
             id,
             dims,
@@ -310,37 +315,19 @@ impl VoxelBody {
 
     /// Local coordinates of the solid cells, ordered by y, then z, then x.
     pub fn solid_cells_yzx(&self) -> impl Iterator<Item = IVec3> + '_ {
-        let d = self.dims;
-        (0..d.y).flat_map(move |y| {
-            (0..d.z).flat_map(move |z| {
-                let row = ((y * d.x + z * d.x * d.y) as usize)..((y * d.x + z * d.x * d.y + d.x) as usize);
-                self.cells[row].iter().enumerate().filter(|(_, &m)| m != AIR).map(move |(x, _)| IVec3::new(x as i32, y, z))
-            })
-        })
+        self.cells.solid_yzx().map(|(c, _)| c)
     }
 
     /// Runs (start, length) of solid cells along +x, ordered by y, then z, then x.
     pub fn solid_runs_yzx(&self) -> impl Iterator<Item = (IVec3, u32)> + '_ {
-        let d = self.dims;
-        (0..d.y).flat_map(move |y| {
-            (0..d.z).flat_map(move |z| {
-                let at = (y * d.x + z * d.x * d.y) as usize;
-                let row = &self.cells[at..at + d.x as usize];
-                let mut x = 0usize;
-                std::iter::from_fn(move || {
-                    while x < row.len() && row[x] == AIR {
-                        x += 1;
-                    }
-                    if x == row.len() {
-                        return None;
-                    }
-                    let s = x;
-                    while x < row.len() && row[x] != AIR {
-                        x += 1;
-                    }
-                    Some((IVec3::new(s as i32, y, z), (x - s) as u32))
-                })
-            })
+        let mut cells = self.cells.solid_yzx().map(|(c, _)| c).peekable();
+        std::iter::from_fn(move || {
+            let s = cells.next()?;
+            let mut n = 1;
+            while cells.next_if(|c| *c == s + IVec3::X * n as i32).is_some() {
+                n += 1;
+            }
+            Some((s, n))
         })
     }
 
@@ -349,12 +336,12 @@ impl VoxelBody {
         if c.cmplt(IVec3::ZERO).any() || c.cmpge(self.dims).any() {
             return AIR;
         }
-        self.cells[(c.x + c.y * self.dims.x + c.z * self.dims.x * self.dims.y) as usize]
+        self.cells.get(c)
     }
 
     /// Solid cells in storage order (x fastest, then y, then z).
     pub fn solid_cells(&self) -> SolidCells<'_> {
-        SolidCells { cells: &self.cells, i: 0, at: IVec3::ZERO, dims: self.dims }
+        SolidCells { cells: &self.cells, row: vec![AIR; self.dims.x.max(0) as usize], at: IVec3::ZERO, x: usize::MAX, next: (0, 0) }
     }
 
     /// A tall part cut loose stands balanced on its cut and takes long to
@@ -539,7 +526,7 @@ impl VoxelBody {
             for y in lo.y..=hi.y {
                 for x in lo.x..=hi.x {
                     let c = IVec3::new(x, y, z);
-                    let m = self.cells[(c.x + c.y * self.dims.x + c.z * self.dims.x * self.dims.y) as usize];
+                    let m = self.cells.get(c);
                     if m != AIR && shape.contains(self.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3()) {
                         hits.push((c, m));
                     }
@@ -547,8 +534,7 @@ impl VoxelBody {
             }
         }
         for &(c, _) in &hits {
-            let d = self.dims;
-            self.cells[(c.x + c.y * d.x + c.z * d.x * d.y) as usize] = AIR;
+            self.cells.set(c, AIR);
         }
         self.solid -= hits.len();
         hits
@@ -732,7 +718,7 @@ impl VoxelBody {
                 let cells: Vec<_> = part
                     .into_iter()
                     .map(|c| {
-                        let m = std::mem::replace(&mut self.cells[idx(c)], AIR);
+                        let m = self.cells.replace(c, AIR);
                         subtract(c, m);
                         (c, m)
                     })
@@ -767,11 +753,11 @@ impl VoxelBody {
             .map(|part| {
                 let min = part.iter().fold(IVec3::MAX, |a, &c| a.min(c));
                 let max = part.iter().fold(IVec3::MIN, |a, &c| a.max(c));
-                let local: Vec<_> = part.iter().map(|&c| (c - min, std::mem::replace(&mut grid[idx(c)], AIR))).collect();
+                let local: Vec<_> = part.iter().map(|&c| (c - min, grid.replace(c, AIR))).collect();
                 (min, max - min + IVec3::ONE, local)
             })
             .collect();
-        let rest_first = rest.map(|_| grid.iter().position(|&m| m != AIR).unwrap_or(0));
+        let rest_first = rest.map(|_| grid.solid().first().map_or(0, |&(c, _)| idx(c)));
         let mut order: Vec<(usize, usize, Option<usize>)> = done.iter().enumerate().map(|(i, p)| (p.len(), idx(p[0]), Some(i))).collect();
         if let Some(f) = rest_first {
             order.push((self.solid - small, f, None));
@@ -793,10 +779,12 @@ impl VoxelBody {
                 None => {
                     // the rest: the old cells without the complete parts, cropped
                     let (mut min, mut max) = (IVec3::MAX, IVec3::MIN);
+                    let mut r = vec![AIR; d.x as usize];
                     for z in 0..d.z {
                         for y in 0..d.y {
-                            let row = (y * d.x + z * d.x * d.y) as usize;
-                            let r = &grid[row..row + d.x as usize];
+                            if !grid.row(y, z, &mut r) {
+                                continue;
+                            }
                             if let (Some(a), Some(b)) = (r.iter().position(|&m| m != AIR), r.iter().rposition(|&m| m != AIR)) {
                                 min = min.min(IVec3::new(a as i32, y, z));
                                 max = max.max(IVec3::new(b as i32, y, z));
@@ -804,18 +792,7 @@ impl VoxelBody {
                         }
                     }
                     let nd = max - min + IVec3::ONE;
-                    let g = if min == IVec3::ZERO && nd == d {
-                        std::mem::take(&mut grid)
-                    } else {
-                        let mut g = Vec::with_capacity((nd.x * nd.y * nd.z) as usize);
-                        for z in min.z..=max.z {
-                            for y in min.y..=max.y {
-                                let i = (min.x + y * d.x + z * d.x * d.y) as usize;
-                                g.extend_from_slice(&grid[i..i + nd.x as usize]);
-                            }
-                        }
-                        g
-                    };
+                    let g = if min == IVec3::ZERO && nd == d { std::mem::take(&mut grid) } else { grid.crop(min, nd) };
                     (min, Self::from_grid(id, nd, g, n, self.to_world(min.as_vec3()), self.rot))
                 }
             };
@@ -993,8 +970,7 @@ mod tests {
                 old.solid_cells().filter(|&(c, _)| shape.contains(old.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3())).collect();
             assert_eq!(removed, hits, "step {step}: the same cells carved");
             for &(c, _) in &hits {
-                let d = old.dims;
-                old.cells[(c.x + c.y * d.x + c.z * d.x * d.y) as usize] = crate::world::AIR;
+                old.cells.set(c, crate::world::AIR);
             }
             old.solid -= hits.len();
             if removed.is_empty() {
@@ -1002,10 +978,10 @@ mod tests {
             }
             assert_eq!(
                 a.solid,
-                a.cells.iter().filter(|&&m| m != crate::world::AIR).count(),
+                a.cells.iter().filter(|&m| m != crate::world::AIR).count(),
                 "step {step}: solid count after carve, b {} real {}",
                 b.solid,
-                b.cells.iter().filter(|&&m| m != crate::world::AIR).count()
+                b.cells.iter().filter(|&m| m != crate::world::AIR).count()
             );
             assert_eq!(old.cells, a.cells, "step {step}: carved cells differ");
             let (mut n1, mut n2) = (100, 100);

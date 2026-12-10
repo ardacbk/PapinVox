@@ -159,6 +159,10 @@ until then, anything may change between commits.
   on the build thread (`Sim::encode_bodies`, `Sim::take_ready_bricks`,
   `GpuGrid::encode_body_bricks`, `GpuGrid::set_bodies_prepared`): the
   frame the plane tree falls in spends 5-7 ms on it instead of 13-19 ms.
+- A rigid body keeps its cells in 8³ bricks over its box, the all-air
+  bricks not stored (`body_cells::BodyCells`, `VoxelBody::cells`): a
+  felled plane tree at 2.5 cm takes 7.3 MB instead of 42 MB. Saves are
+  unchanged.
 - Sunlight on the sides of blocks and on leaves near the eye is read from
   the sun's shadow map, as on the ground, instead of tracing a ray for each
   pixel (about 1 ms less GPU time at 1080p on an RTX 3050 Ti Laptop; the

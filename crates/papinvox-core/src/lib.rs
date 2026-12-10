@@ -21,6 +21,7 @@
 //! before building a world.
 
 pub mod body;
+pub mod body_cells;
 pub mod effects;
 pub mod far;
 pub mod fasthash;

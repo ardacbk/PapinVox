@@ -419,7 +419,7 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
     for b in &sim.bodies {
         o.u64(b.id);
         o.ivec(b.dims);
-        o.rle(&b.cells);
+        o.rle(&b.cells.iter().collect::<Vec<_>>());
         o.u64(b.revision);
         o.vec3(b.pos);
         o.quat(b.rot);

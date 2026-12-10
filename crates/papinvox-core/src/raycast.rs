@@ -788,23 +788,9 @@ impl GpuGrid {
     }
 
     fn encode_body_brick(b: &crate::body::VoxelBody, o: IVec3, emitters: &[(MaterialId, [f32; 3])], lights: &mut Vec<BrickLight>) -> Result<u32, Box<[u32]>> {
-        let (dx, dy) = (b.dims.x as usize, b.dims.y as usize);
-        // whole rows of the body's dense cells (x fastest, as in a brick)
-        let mut d = [AIR; crate::world::CELLS_PER_BRICK];
-        let w = (b.dims.x - o.x).min(BRICK) as usize;
-        let mut any = false;
-        for z in 0..(b.dims.z - o.z).min(BRICK) as usize {
-            for y in 0..(b.dims.y - o.y).min(BRICK) as usize {
-                let src = o.x as usize + (o.y as usize + y) * dx + (o.z as usize + z) * dx * dy;
-                let row = &b.cells[src..src + w];
-                d[z * 64 + y * 8..][..w].copy_from_slice(row);
-                any |= row.iter().any(|&m| m != AIR);
-            }
-        }
-        if !any {
-            return Ok(0);
-        }
-        let packed = PackedBrick::pack(&d);
+        // the body's bricks are the GPU's (8³ from the same corner)
+        let Some(d) = b.cells.brick(o).filter(|d| d.iter().any(|&m| m != AIR)) else { return Ok(0) };
+        let packed = PackedBrick::pack(d);
         let glows = !emitters.is_empty()
             && match &packed {
                 Packed::Empty => false,
@@ -812,7 +798,7 @@ impl GpuGrid {
                 Packed::Mixed(p) => emitters.iter().any(|e| p.may_contain(e.0)),
             };
         if glows {
-            lights.extend(dense_brick_light(&d, o, emitters));
+            lights.extend(dense_brick_light(d, o, emitters));
         }
         match packed {
             Packed::Empty => Ok(0),
@@ -863,7 +849,8 @@ impl GpuGrid {
             BodyFormat::Flat => true,
         };
         if flat {
-            let words: Vec<u32> = b.cells.chunks(2).map(|p| p[0] as u32 | (p.get(1).copied().unwrap_or(AIR) as u32) << 16).collect();
+            let cells: Vec<MaterialId> = b.cells.iter().collect();
+            let words: Vec<u32> = cells.chunks(2).map(|p| p[0] as u32 | (p.get(1).copied().unwrap_or(AIR) as u32) << 16).collect();
             let off = self.place_body_record(&words, up);
             return BodyData { revision: b.revision, flat: Some(off), dims: b.dims, entries: vec![], lights };
         }
@@ -1541,8 +1528,8 @@ mod tests {
         // change two bodies, drop one, add one
         for k in [2, 7] {
             let b = &mut bodies[k];
-            let i = b.cells.iter().position(|&m| m != AIR).unwrap();
-            b.cells[i] = AIR;
+            let (c, _) = b.cells.solid()[0];
+            b.cells.set(c, AIR);
             b.revision += 1;
         }
         bodies.remove(4);

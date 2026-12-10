@@ -641,7 +641,8 @@ pub(crate) fn play_tree() {
 /// lowest foliage cell under a rotation is always one of its two endpoints.
 fn crown_at_ground(body: &papinvox_core::body::VoxelBody, poses: &[(Vec3, glam::Quat)], height: f32) -> Option<usize> {
     let mut rows = vec![];
-    for (i, row) in body.cells.chunks_exact(body.dims.x as usize).enumerate() {
+    let cells: Vec<u16> = body.cells.iter().collect();
+    for (i, row) in cells.chunks_exact(body.dims.x as usize).enumerate() {
         let leaf = |&m: &u16| papinvox_core::material::is_foliage(m);
         if let (Some(x0), Some(x1)) = (row.iter().position(leaf), row.iter().rposition(leaf)) {
             let start = Vec3::new(x0 as f32, (i as i32 % body.dims.y) as f32, (i as i32 / body.dims.y) as f32) + Vec3::splat(0.5);

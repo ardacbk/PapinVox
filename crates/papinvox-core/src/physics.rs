@@ -292,10 +292,13 @@ pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, mut run: impl FnMut(IVec3, 
     let layer = |cy: i32| {
         let (mut runs, mut part) = (vec![], vec![0i32; (size.x * size.z) as usize]);
         let d = b.dims;
+        let mut row = vec![crate::world::AIR; d.x as usize];
         for y in cy * r..((cy + 1) * r).min(d.y) {
             for z in 0..d.z {
-                let at = (y * d.x + z * d.x * d.y) as usize;
-                let cells = &b.cells[at..at + d.x as usize];
+                if !b.cells.row(y, z, &mut row) {
+                    continue;
+                }
+                let cells = &row[..];
                 let mut x = 0usize;
                 while x < cells.len() {
                     if cells[x] == crate::world::AIR {
@@ -351,8 +354,7 @@ fn coarse_count(b: &VoxelBody, q: IVec3, r: i32) -> i32 {
     let mut count = 0;
     for z in lo.z..hi.z {
         for y in lo.y..hi.y {
-            let i = (lo.x + b.dims.x * (y + b.dims.y * z)) as usize;
-            count += b.cells[i..i + (hi.x - lo.x) as usize].iter().filter(|&&m| m != crate::world::AIR).count() as i32;
+            count += (lo.x..hi.x).filter(|&x| b.cells.get(IVec3::new(x, y, z)) != crate::world::AIR).count() as i32;
         }
     }
     count

@@ -37,7 +37,7 @@ fn registered_materials_work_like_built_in_ones() {
     for _ in 0..10 {
         sim.step();
     }
-    let body = sim.bodies.iter().find(|b| b.cells.contains(&iron)).expect("the floating block fell as a body");
+    let body = sim.bodies.iter().find(|b| b.cells.iter().any(|m| m == iron)).expect("the floating block fell as a body");
     // 64 cells of 10 cm: 64 L of iron
     assert!((body.mass.mass_kg - 0.064 * 7800.0).abs() < 1.0, "{}", body.mass.mass_kg);
     let bytes = write_checkpoint(&sim, &p);
