@@ -1335,3 +1335,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A step of the loading screen (see [`draw_loading`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadStep {
+    Done,
+    Now,
+    Later,
+}
+
+/// The loading screen in the pause menu's style over the whole of `ui`:
+/// the steps in order, each done, under way or still to come, and how
+/// long it has been loading. It covers the frame (nothing is drawn under it).
+pub fn draw_loading(ui: &mut Ui, steps: &[(&str, LoadStep)], seconds: f32) {
+    let (width, height) = (ui.size.0 as f32, ui.size.1 as f32);
+    let fit = (width / 500.0).min(height / 284.0);
+    let unit = if fit >= 1.0 { fit.floor().min(4.0) } else { fit.max(0.1) };
+    ui.rect(0.0, 0.0, width, height, [0.045, 0.085, 0.08, 1.0]);
+    let (w, h) = (300, 64 + 16 * steps.len() as i32);
+    let mut c = Canvas { x: ((width - w as f32 * unit) / 2.0).floor(), y: ((height - h as f32 * unit) / 2.0).floor(), unit, ui };
+    c.rect([4, 5, w, h], [0.035, 0.055, 0.045, 0.65]);
+    c.rect([0, 0, w, h], INK);
+    c.rect([2, 36, w - 4, h - 38], PAPER);
+    c.cube(10, 5, 12, ids::GRASS);
+    c.text(43, 10, 2, "PapinVox", LIGHT);
+    c.text(w - 76, 15, 1, "LOADING", LIGHT);
+    // a bar by the steps done, half of the one under way
+    let done = steps.iter().filter(|s| s.1 == LoadStep::Done).count() as f32;
+    let now = steps.iter().any(|s| s.1 == LoadStep::Now);
+    let n = steps.len().max(1) as f32;
+    let full = (w - 24) as f32;
+    let bar = ((done + if now { 0.5 } else { 0.0 }) / n * full) as i32;
+    c.rect([12, 46, w - 24, 6], LINE);
+    c.rect([12, 46, bar.max(2), 6], MINT);
+    for (i, (label, step)) in steps.iter().enumerate() {
+        let y = 62 + 16 * i as i32;
+        let (mark, color) = match step {
+            LoadStep::Done => ("+", MUTED),
+            LoadStep::Now => (">", INK),
+            LoadStep::Later => (" ", LINE),
+        };
+        c.text(14, y, 1, mark, if *step == LoadStep::Now { GOLD } else { color });
+        c.text(26, y, 1, label, color);
+    }
+    let secs = format!("{seconds:.0} s");
+    c.text(w - 12 - 8 * secs.len() as i32, h - 14, 1, &secs, MUTED);
+}

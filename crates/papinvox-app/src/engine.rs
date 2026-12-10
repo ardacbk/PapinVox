@@ -30,6 +30,7 @@ use crate::Game;
 mod actions;
 mod exterior;
 mod menu;
+pub use menu::{draw_loading, LoadStep};
 use menu::{Menu, Tool};
 
 /// While a mouse button is held, one edit every this many ticks.
@@ -376,6 +377,11 @@ pub struct Engine {
     near: Option<Level>,
     near_at: Option<IVec2>,
     near_job: Option<std::thread::JoinHandle<Option<Level>>>,
+    /// The first view is being made behind the loading screen: the far
+    /// land is built on every core (see [`Engine::load_view`]).
+    loading: bool,
+    /// What the loading screen last saw built, and since when it is shown.
+    load_seen: (LoadState, Option<std::time::Instant>),
     near_new: bool,
     /// Changes to it for the renderer (see [`Engine::take_near_uploads`]).
     near_uploads: Vec<Upload>,
@@ -467,6 +473,22 @@ fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, back
     Lod::build_lending(world, size, &specs, far, available, old)
 }
 
+/// How far the first view is (see [`Engine::load_view`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadState {
+    /// The coarse levels (the distant land) are built.
+    pub far: bool,
+    /// The land round the eye in fine cells is built (or not wanted here).
+    pub near: bool,
+}
+
+impl LoadState {
+    /// Everything is built.
+    pub fn built(self) -> bool {
+        self.far && self.near
+    }
+}
+
 impl Engine {
     /// Take over a built world. Its chunks must have non-negative
     /// coordinates; the world is the box from the origin to the furthest one.
@@ -544,6 +566,8 @@ impl Engine {
             near: None,
             near_at: None,
             near_job: None,
+            loading: false,
+            load_seen: (LoadState::default(), None),
             near_new: false,
             near_uploads: Vec::new(),
             outside: World::new(),
@@ -966,6 +990,34 @@ impl Engine {
         }
     }
 
+    /// Build the first view, the distant land and the land round the eye,
+    /// on every core: call it each frame of a loading screen until it says
+    /// both are built, then [`Engine::end_loading`]. (In play they are
+    /// built in the background on a share of the cores, and at 2.5 cm the
+    /// distant levels took over a minute so.)
+    pub fn load_view(&mut self) -> LoadState {
+        self.loading = true;
+        self.track_lod(&[]);
+        self.start_lod(false);
+        self.start_near(false);
+        let state = LoadState { far: self.lod.is_some() && self.lod_job.is_none(), near: self.near_job.is_none() };
+        let since = *self.load_seen.1.get_or_insert_with(std::time::Instant::now);
+        let seen = std::mem::replace(&mut self.load_seen.0, state);
+        if state.far && !seen.far {
+            println!("distant land built {:.1} s into the first view", since.elapsed().as_secs_f32());
+        }
+        if state.near && !seen.near {
+            println!("land round the eye built {:.1} s into the first view", since.elapsed().as_secs_f32());
+        }
+        state
+    }
+
+    /// The first view is on screen: from now on the far land is built in
+    /// the background.
+    pub fn end_loading(&mut self) {
+        self.loading = false;
+    }
+
     /// Build distant levels on a worker when first requested and when
     /// travel moves the landscape windows away from their last centre.
     pub fn want_lod(&mut self) {
@@ -1042,7 +1094,8 @@ impl Engine {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // all but the frame's own core, shared by priority with the land
         // loaded ahead and the coarse levels (see `Background`)
-        let workers = if wait { cores } else { (cores - 1).max(1) };
+        let now_or_never = wait || self.loading;
+        let workers = if now_or_never { cores } else { (cores - 1).max(1) };
         let edits = self.outside.snapshot();
         self.near_missed.clear();
         let old = self.near_old.take();
@@ -1056,7 +1109,7 @@ impl Engine {
                 }
                 None => papinvox_core::lod::near_level(size, &far, eye, half, workers, Some(&edits), old),
             };
-            if wait {
+            if now_or_never {
                 build()
             } else {
                 papinvox_core::gen::as_background(papinvox_core::gen::Background::Near, build)

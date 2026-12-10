@@ -190,7 +190,9 @@ impl Ui {
 }
 
 /// GPU side: the font atlas, the pipeline and a growing instance buffer.
-pub(crate) struct UiPass {
+/// The renderer has one; one of its own draws a screen before there is a
+/// renderer (a loading screen while the world is made).
+pub struct UiPass {
     pipeline: wgpu::RenderPipeline,
     bg: wgpu::BindGroup,
     screen: wgpu::Buffer,
@@ -243,7 +245,8 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
 "#;
 
 impl UiPass {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    /// A pass drawing into targets of `format`.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         // the atlas: one byte per pixel, glyph rows from the font tables
         let (aw, ah) = (ATLAS_COLS * GLYPH, ATLAS_GLYPHS.div_ceil(ATLAS_COLS) * GLYPH);
         let mut px = vec![0u8; (aw * ah) as usize];
@@ -361,7 +364,7 @@ impl UiPass {
     }
 
     /// Draw the list over `target` (its contents are kept).
-    pub(crate) fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, size: (u32, u32), ui: &Ui) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, size: (u32, u32), ui: &Ui) {
         if ui.quads.is_empty() {
             return;
         }

@@ -707,6 +707,12 @@ impl Renderer {
         false
     }
 
+    /// Whether staged coarse levels or near land are still being sent (see
+    /// [`Self::upload_lod`], [`Self::upload_near`]).
+    pub fn uploads_pending(&self) -> bool {
+        self.lod_pending.is_some() || self.near_pending.is_some()
+    }
+
     /// Replace the far land in fine cells around the eye with `near` (from
     /// `papinvox_core::lod::near_level`) over the next frames, the one on
     /// screen staying until [`Self::upload_near`] has sent all of it.

@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 use papinvox_core::sim::FixedClock;
 use papinvox_render::Renderer;
 
-use crate::{Config, Engine, Game};
+use crate::{draw_loading, Config, Engine, Game, LoadStep};
 
 /// Bytes of new coarse levels sent to the GPU a frame (about 2 ms of copying;
 /// all 200 MB at once held a frame up 87-148 ms).
@@ -207,6 +207,55 @@ impl Gfx {
         self.resize(size);
         engine.gpu_info.output_size = self.size;
         engine.gpu_info.internal_size = self.renderer.internal_size;
+    }
+
+    /// One frame of the loading screen into `view` while the first view is
+    /// built (see [`Engine::load_view`]): what is built goes to the GPU
+    /// whole. `before`: the steps already done ahead of these. True once it
+    /// is all built and sent: the next frame can be drawn.
+    pub fn draw_loading(&mut self, engine: &mut Engine, view: &wgpu::TextureView, before: &[&str], seconds: f32) -> bool {
+        let state = engine.load_view();
+        let r = &mut self.renderer;
+        let change = engine.take_terrain_change();
+        for up in engine.take_uploads() {
+            r.apply_upload_as(&self.device, &self.queue, engine.grid(), &up, change);
+        }
+        let (fresh, lod_ups) = engine.take_lod_changes();
+        match (fresh, engine.lod()) {
+            (true, Some(lod)) => r.stage_lod(&self.device, lod),
+            (true, None) => r.set_lod(&self.device, &self.queue, None),
+            _ => {}
+        }
+        if let Some(lod) = engine.lod() {
+            for (k, up) in &lod_ups {
+                r.apply_lod_upload(&self.device, &self.queue, lod, *k, up);
+            }
+            r.upload_lod(&self.device, &self.queue, lod, usize::MAX);
+        }
+        if engine.take_near_change() {
+            r.stage_near(&self.device, engine.near());
+        }
+        let near_ups = engine.take_near_uploads();
+        if let Some(near) = engine.near() {
+            for up in &near_ups {
+                r.apply_near_upload_as(&self.device, &self.queue, near, up, change);
+            }
+            r.upload_near(&self.device, &self.queue, near, usize::MAX);
+        }
+        let ready = state.built() && !r.uploads_pending();
+        let step = |done: bool, now: bool| match (done, now) {
+            (true, _) => LoadStep::Done,
+            (false, true) => LoadStep::Now,
+            _ => LoadStep::Later,
+        };
+        let mut steps: Vec<(&str, LoadStep)> = before.iter().map(|s| (*s, LoadStep::Done)).collect();
+        steps.push(("Building the distant land", step(state.far, true)));
+        steps.push(("Building the land round you", step(state.near, true)));
+        steps.push(("Sending it to the graphics card", step(ready, state.built())));
+        engine.ui.begin(self.size);
+        draw_loading(&mut engine.ui, &steps, seconds);
+        r.draw_ui(&self.device, &self.queue, view, &engine.ui);
+        ready
     }
 
     /// Send the engine's changes to the GPU and draw one frame into `view`.

@@ -1341,6 +1341,50 @@ fn leaf_plane(n: Vec3) -> (Vec3, Vec3) {
     (u, n.cross(u))
 }
 
+/// Largest error of [`atan2_quick`], radians, with room to spare (measured
+/// 1.0e-5 over the circle; see the test `quick_leaf_maths`).
+const ATAN_ERR: f32 = 1e-4;
+/// Largest error of [`abs_cos`] for arguments up to 40, with room to spare.
+const COS_ERR: f32 = 1e-4;
+
+/// `y.atan2(x)` to within [`ATAN_ERR`], without the library call.
+#[inline]
+fn atan2_quick(y: f32, x: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (ax, ay) = (x.abs(), y.abs());
+    let (lo, hi) = (ax.min(ay), ax.max(ay));
+    if hi == 0.0 {
+        return 0.0;
+    }
+    let a = lo / hi;
+    let s = a * a;
+    let mut t = ((((0.020_835_1 * s - 0.085_133) * s + 0.180_141) * s - 0.330_299_5) * s + 0.999_866) * a;
+    if ay > ax {
+        t = FRAC_PI_2 - t;
+    }
+    if x < 0.0 {
+        t = PI - t;
+    }
+    if y.is_sign_negative() {
+        -t
+    } else {
+        t
+    }
+}
+
+/// `x.cos().abs()` to within [`COS_ERR`] for |x| up to 40.
+#[inline]
+fn abs_cos(x: f32) -> f32 {
+    use std::f32::consts::PI;
+    let t = x.abs();
+    // (not `%` or `floor`: library calls; `t` is not negative)
+    let t = t - ((t * (1.0 / PI)) as i32) as f32 * PI;
+    let t = t.clamp(0.0, PI);
+    let t = t.min(PI - t);
+    let s = t * t;
+    1.0 + s * (-0.5 + s * (1.0 / 24.0 + s * (-1.0 / 720.0 + s * (1.0 / 40320.0 - s / 3628800.0))))
+}
+
 const UNKNOWN: u8 = 0;
 const IN: u8 = 1;
 const OUT: u8 = 2;
@@ -1359,34 +1403,81 @@ fn step_home(d: IVec3) -> IVec3 {
     }
 }
 
-impl Prim {
-    /// Whether point `p` is inside this leaf cluster's star.
-    #[inline]
-    fn leaf_has(&self, p: Vec3) -> bool {
-        let Shape::Leaf { n, .. } = self.shape else { return false };
-        self.leaf_has_in(p, leaf_plane(n))
+/// A leaf cluster's test of points, what it needs worked out once.
+#[derive(Clone, Copy)]
+struct LeafTest {
+    c: Vec3,
+    n: Vec3,
+    u: Vec3,
+    v: Vec3,
+    r: f32,
+    th: f32,
+    rot: f32,
+    lobes: u8,
+    rr2: f32,
+    r_in2: f32,
+    k: f32,
+    e: f32,
+}
+
+impl LeafTest {
+    fn new(p: &Prim) -> Option<Self> {
+        let Shape::Leaf { c, n, r, th, rot, lobes } = p.shape else { return None };
+        let (u, v) = leaf_plane(n);
+        let r_in = r * 0.42;
+        let k = 0.5 * lobes as f32;
+        let e = r * (0.87 * (k * ATAN_ERR + COS_ERR)) + r * 1e-5;
+        Some(Self { c, n, u, v, r, th, rot, lobes, rr2: r * r, r_in2: r_in * r_in, k, e })
     }
 
-    /// [`Prim::leaf_has`] with the leaf's plane axes (see [`leaf_plane`]).
-    #[inline]
-    fn leaf_has_in(&self, p: Vec3, (u, v): (Vec3, Vec3)) -> bool {
-        let Shape::Leaf { c, n, r, th, rot, lobes } = self.shape else { return false };
-        let d = p - c;
-        let y = d.dot(n);
-        let flat = d - n * y;
+    /// Whether point `p` is inside the leaf's star.
+    #[inline(always)]
+    fn has(&self, p: Vec3) -> bool {
+        let (r, th) = (self.r, self.th);
+        let d = p - self.c;
+        let y = d.dot(self.n);
+        let flat = d - self.n * y;
         let rho2 = flat.length_squared();
         let yy = (y / th) * (y / th);
-        if yy + rho2 / (r * r) > 1.0 {
+        if yy + rho2 / self.rr2 > 1.0 {
             return false;
         }
         // inside the notches' depth whatever the angle: the outline below
         // is never nearer than 0.42 r (the same sum, so the same rounding)
-        let r_in = r * 0.42;
-        if yy + rho2 / (r_in * r_in) <= 1.0 {
+        if yy + rho2 / self.r_in2 <= 1.0 {
             return true;
         }
-        let phi = flat.dot(v).atan2(flat.dot(u));
-        // broad lobes with pointed tips and deep notches, like a maple leaf
+        let (fx, fy) = (flat.dot(self.u), flat.dot(self.v));
+        // broad lobes with pointed tips and deep notches, like a maple leaf:
+        // first with a quick angle and cosine, good to `ATAN_ERR` and
+        // `COS_ERR`; most cells are that far from the outline, the rest
+        // are worked out exactly as always (so the leaf is the same to the cell)
+        let lobe = abs_cos(self.k * (atan2_quick(fy, fx) - self.rot));
+        let rr = r * (0.42 + 0.58 * lobe * lobe.sqrt());
+        let (e, tol) = (self.e, 1e-4);
+        if yy + rho2 / ((rr + e) * (rr + e)) > 1.0 + tol {
+            return false;
+        }
+        if yy + rho2 / ((rr - e) * (rr - e)) < 1.0 - tol {
+            return true;
+        }
+        Prim::leaf_outline_has(fx, fy, yy, rho2, r, self.rot, self.lobes)
+    }
+}
+
+impl Prim {
+    /// Whether point `p` is inside this leaf cluster's star.
+    #[inline]
+    fn leaf_has(&self, p: Vec3) -> bool {
+        LeafTest::new(self).is_some_and(|t| t.has(p))
+    }
+
+    /// The exact test of a point against a leaf's lobed outline: `fx`, `fy`
+    /// its place in the leaf's plane, `yy` its height across it (in
+    /// thicknesses, squared), `rho2` its distance² from the centre line.
+    #[inline(never)]
+    fn leaf_outline_has(fx: f32, fy: f32, yy: f32, rho2: f32, r: f32, rot: f32, lobes: u8) -> bool {
+        let phi = fy.atan2(fx);
         let lobe = (0.5 * lobes as f32 * (phi - rot)).cos().abs();
         let rr = r * (0.42 + 0.58 * lobe * lobe.sqrt());
         yy + rho2 / (rr * rr) <= 1.0
@@ -1395,7 +1486,7 @@ impl Prim {
     /// The cells of the box `lo..hi` (inside this shape's box) it covers,
     /// in z, y, x order, with their material: [`Prim::material_at`] of each.
     fn cover(&self, lo: IVec3, hi: IVec3, mut put: impl FnMut(IVec3, MaterialId)) {
-        let Some(inside) = self.leaf_mask(lo, hi) else {
+        let Some((inside, spans)) = self.leaf_mask(lo, hi) else {
             for z in lo.z..hi.z {
                 for y in lo.y..hi.y {
                     let (x0, x1) = self.row_span(y, z).map_or((lo.x, hi.x), |(a, b)| (a.max(lo.x), b.min(hi.x)));
@@ -1412,9 +1503,12 @@ impl Prim {
         let d = self.hi - self.lo;
         for z in lo.z..hi.z {
             for y in lo.y..hi.y {
-                for x in lo.x..hi.x {
-                    let l = IVec3::new(x, y, z) - self.lo;
-                    if inside[(l.x + d.x * (l.y + d.y * l.z)) as usize] == IN {
+                let row = (y - self.lo.y + d.y * (z - self.lo.z)) as usize;
+                // only the cells of the row in the ellipsoid can be in
+                let (a, b) = spans[row];
+                let (x0, x1) = (lo.x.max(self.lo.x + a as i32), hi.x.min(self.lo.x + b as i32));
+                for x in x0..x1 {
+                    if inside[(x - self.lo.x) as usize + d.x as usize * row] == IN {
                         put(IVec3::new(x, y, z), self.mat);
                     }
                 }
@@ -1457,7 +1551,9 @@ impl Prim {
     fn leaf_row(&self, y: i32, z: i32) -> Option<(i32, i32)> {
         let Shape::Leaf { c, n, r, th, .. } = self.shape else { return None };
         let (c, n) = (c.as_dvec3(), n.as_dvec3());
-        let (r, th) = (r as f64 + 1.0, th as f64 + 1.0);
+        // a hair wider than the ellipsoid (the test in f32 rounds), the
+        // cells at the ends of the row a cell or two more
+        let (r, th) = (r as f64 * 1.001 + 1e-3, th as f64 * 1.001 + 1e-3);
         let (wy, wz) = (y as f64 + 0.5 - c.y, z as f64 + 0.5 - c.z);
         let k = wy * n.y + wz * n.z;
         let al = 1.0 / (th * th) - 1.0 / (r * r);
@@ -1476,9 +1572,12 @@ impl Prim {
     /// cell's answer is kept and every cell is tested once. Only the cells
     /// of `want_lo..want_hi` (and those on their walks) are answered. None:
     /// not a leaf (or its centre is off its box).
-    fn leaf_mask(&self, want_lo: IVec3, want_hi: IVec3) -> Option<Vec<u8>> {
-        let Shape::Leaf { c, n, .. } = self.shape else { return None };
-        let plane = leaf_plane(n);
+    /// Also the span of each row (y, z) (index `y + d.y * z` from the box's
+    /// corner) where its cells may be in; all others are out.
+    #[allow(clippy::type_complexity)] // (mask, spans), used once
+    fn leaf_mask(&self, want_lo: IVec3, want_hi: IVec3) -> Option<(Vec<u8>, Vec<(u16, u16)>)> {
+        let Shape::Leaf { c, .. } = self.shape else { return None };
+        let test = LeafTest::new(self)?;
         let (lo, d) = (self.lo, self.hi - self.lo);
         let home = c.floor().as_ivec3();
         let at = |p: IVec3| {
@@ -1489,17 +1588,31 @@ impl Prim {
         // cells well off the leaf's ellipsoid are out (their walks need not
         // be tested: the leaf test there fails on its first line)
         let mut state = vec![OUT; (d.x * d.y * d.z) as usize];
+        let mut spans = vec![(0u16, 0u16); (d.y * d.z) as usize];
         for z in 0..d.z {
             for y in 0..d.y {
                 let Some((x0, x1)) = self.leaf_row(lo.y + y, lo.z + z) else { continue };
                 let row = (d.x * (y + d.y * z)) as usize;
                 let (x0, x1) = ((x0 - lo.x).clamp(0, d.x) as usize, (x1 - lo.x).clamp(0, d.x) as usize);
                 state[row + x0..row + x1].fill(UNKNOWN);
+                spans[(y + d.y * z) as usize] = (x0 as u16, x1 as u16);
             }
         }
         state[h] = IN;
+        let (hy, hz) = ((home.y - lo.y) as usize, (home.z - lo.z) as usize);
+        let hs = &mut spans[hy + d.y as usize * hz];
+        let hx = (home.x - lo.x) as u16;
+        *hs = if hs.0 >= hs.1 { (hx, hx + 1) } else { (hs.0.min(hx), hs.1.max(hx + 1)) };
         let mut path = vec![];
-        let want = (want_lo.z..want_hi.z).flat_map(|z| (want_lo.y..want_hi.y).flat_map(move |y| (want_lo.x..want_hi.x).map(move |x| IVec3::new(x, y, z))));
+        // the cells wanted that may be in: those of the rows' spans
+        let (wlo, whi) = (want_lo.max(lo), want_hi.min(self.hi));
+        let sp = &spans;
+        let want = (wlo.z..whi.z).flat_map(|z| {
+            (wlo.y..whi.y).flat_map(move |y| {
+                let (a, b) = sp[(y - lo.y + d.y * (z - lo.z)) as usize];
+                (wlo.x.max(lo.x + a as i32)..whi.x.min(lo.x + b as i32)).map(move |x| IVec3::new(x, y, z))
+            })
+        });
         for q in want {
             if at(q).is_none_or(|k| state[k] != UNKNOWN) {
                 continue;
@@ -1512,7 +1625,7 @@ impl Prim {
                 if state[k] != UNKNOWN {
                     break state[k];
                 }
-                if !self.leaf_has_in(p.as_vec3() + Vec3::splat(0.5), plane) {
+                if !test.has(p.as_vec3() + Vec3::splat(0.5)) {
                     state[k] = OUT;
                     break OUT;
                 }
@@ -1523,7 +1636,7 @@ impl Prim {
                 state[k] = end;
             }
         }
-        Some(state)
+        Some((state, spans))
     }
 
     /// The material this shape puts in cell `q`, if it covers it.
@@ -1805,6 +1918,48 @@ pub fn prepare_far_trees(res: i32) {
 mod tests {
     use super::*;
     use crate::gen::{generate_chunks, generate_world};
+
+    /// The quick angle and cosine of the leaf test are as close as their
+    /// bounds say, and the leaf test gives the exact one's answer.
+    #[test]
+    fn quick_leaf_maths() {
+        let mut worst = (0f32, 0f32);
+        for i in 0..200_000 {
+            let a = i as f32 * 0.000_031_4;
+            for r in [1e-3f32, 1.0, 37.0] {
+                let (x, y) = (r * a.cos(), r * a.sin());
+                for (x, y) in [(x, y), (-x, y), (x, -y), (-x, -y), (y, x)] {
+                    worst.0 = worst.0.max((atan2_quick(y, x) - y.atan2(x)).abs());
+                }
+            }
+            let x = -40.0 + i as f32 * 0.0004;
+            worst.1 = worst.1.max((abs_cos(x) - x.cos().abs()).abs());
+        }
+        assert!(worst.0 < ATAN_ERR * 0.5 && worst.1 < COS_ERR * 0.5, "{worst:?}");
+        let prims = build(&GenParams::default(), None).prims;
+        let mut n = 0;
+        for pr in prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(2000) {
+            let Shape::Leaf { c, n: nn, r, th, rot, lobes } = pr.shape else { unreachable!() };
+            let plane = leaf_plane(nn);
+            for z in pr.lo.z..pr.hi.z {
+                for y in pr.lo.y..pr.hi.y {
+                    for x in pr.lo.x..pr.hi.x {
+                        let p = IVec3::new(x, y, z).as_vec3() + Vec3::splat(0.5);
+                        let d = p - c;
+                        let h = d.dot(nn);
+                        let flat = d - nn * h;
+                        let yy = (h / th) * (h / th);
+                        let exact = yy + flat.length_squared() / (r * r) <= 1.0
+                            && (yy + flat.length_squared() / (r * r * 0.42 * 0.42) <= 1.0
+                                || Prim::leaf_outline_has(flat.dot(plane.0), flat.dot(plane.1), yy, flat.length_squared(), r, rot, lobes));
+                        assert_eq!(pr.leaf_has(p), exact, "{p}");
+                        n += 1;
+                    }
+                }
+            }
+        }
+        assert!(n > 100_000);
+    }
 
     /// A shape's cells drawn a box at a time (a leaf's walks to its centre
     /// shared) are the cells it covers one by one.

@@ -55,7 +55,7 @@ pub mod pad;
 pub mod saves;
 pub mod settings;
 
-pub use engine::{Controls, DayNight, Engine, GpuInfo, Input, ViewRequests};
+pub use engine::{draw_loading, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, ViewRequests};
 pub use gfx::{Gfx, Offscreen};
 pub use winit::event::MouseButton;
 pub use winit::keyboard::KeyCode;
@@ -242,48 +242,290 @@ pub fn run<G: Game, S: Into<Start>>(config: Config, world: impl FnOnce() -> S, g
 
 /// Run `game` on an engine built beforehand (the resolution must already be
 /// set and `config.res` is not used; neither is `config.on_foot`).
-pub fn run_engine<G: Game>(mut config: Config, mut engine: Engine, mut game: G) -> Result<(), String> {
-    game.start(&mut engine);
-    if engine.saves.dir.is_none() {
-        engine.saves.dir = Some(config.saves_dir.clone());
-    }
-    // the player's own choices win over the game's defaults
-    if let Some(path) = config.settings.clone() {
-        let w = engine.use_settings_file(path);
-        config.fullscreen = w.fullscreen.unwrap_or(config.fullscreen);
-        config.vsync = w.vsync.unwrap_or(config.vsync);
-        config.render_scale = w.render_scale.unwrap_or(config.render_scale);
-        config.auto_scale = w.auto_scale.unwrap_or(config.auto_scale);
-    }
+pub fn run_engine<G: Game>(config: Config, engine: Engine, game: G) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let audio = if config.audio { audio::Audio::open() } else { None };
-    let mut auto_scale = autoscale::AutoScale::new(config.render_scale);
-    auto_scale.target_s = 1.0 / f64::from(config.target_fps.max(1.0));
-    let mut runner = Runner {
-        config,
-        engine,
-        game,
-        win: None,
-        clock: FixedClock::default(),
-        last_frame: Instant::now(),
-        frame: 0,
-        grabbed: false,
-        menu_click_held: false,
-        error: None,
-        title: String::new(),
-        fps: Fps::default(),
-        next_frame: None,
-        auto_scale,
-        audio,
-        #[cfg(feature = "gamepad")]
-        pads: gamepad::Pads::open(),
-    };
+    let mut runner = Runner::new(config, engine, game);
     event_loop.run_app(&mut runner).map_err(|e| format!("event loop: {e}"))?;
-    if let Some(w) = &runner.win {
-        println!("closed on {} ({:?})", w.gfx.adapter_info.name, w.gfx.adapter_info.backend);
+    runner.finish()
+}
+
+/// Like [`run_engine`], but the window opens at once: a loading screen is
+/// shown while `make` builds the engine and the game on another thread (a
+/// world at 2.5 cm takes seconds to generate), then while the first view
+/// is built. The resolution must be set before.
+pub fn run_loading<G: Game + Send>(config: Config, make: impl FnOnce() -> Result<(Engine, G), String> + Send + 'static) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut boot = Boot {
+        config: Some(config),
+        job: Some(std::thread::spawn(make)),
+        win: None,
+        runner: None,
+        started: Instant::now(),
+        ui: Default::default(),
+        error: None,
+    };
+    event_loop.run_app(&mut boot).map_err(|e| format!("event loop: {e}"))?;
+    match boot.runner {
+        Some(r) => r.finish(),
+        None => boot.error.map_or(Ok(()), Err),
     }
-    runner.error.map_or(Ok(()), Err)
+}
+
+/// The steps of the loading screen before the first view is built.
+const MAKING: &str = "Making the world";
+const STARTING: &str = "Starting the graphics";
+
+impl<G: Game> Runner<G> {
+    /// The game started on `engine`, with the player's own settings.
+    fn new(mut config: Config, mut engine: Engine, mut game: G) -> Self {
+        game.start(&mut engine);
+        if engine.saves.dir.is_none() {
+            engine.saves.dir = Some(config.saves_dir.clone());
+        }
+        // the player's own choices win over the game's defaults
+        if let Some(path) = config.settings.clone() {
+            let w = engine.use_settings_file(path);
+            config.fullscreen = w.fullscreen.unwrap_or(config.fullscreen);
+            config.vsync = w.vsync.unwrap_or(config.vsync);
+            config.render_scale = w.render_scale.unwrap_or(config.render_scale);
+            config.auto_scale = w.auto_scale.unwrap_or(config.auto_scale);
+        }
+        let audio = if config.audio { audio::Audio::open() } else { None };
+        let mut auto_scale = autoscale::AutoScale::new(config.render_scale);
+        auto_scale.target_s = 1.0 / f64::from(config.target_fps.max(1.0));
+        Runner {
+            config,
+            engine,
+            game,
+            win: None,
+            clock: FixedClock::default(),
+            last_frame: Instant::now(),
+            frame: 0,
+            grabbed: false,
+            menu_click_held: false,
+            error: None,
+            title: String::new(),
+            fps: Fps::default(),
+            next_frame: None,
+            auto_scale,
+            audio,
+            loading: Some(Instant::now()),
+            steps_before: vec![],
+            #[cfg(feature = "gamepad")]
+            pads: gamepad::Pads::open(),
+        }
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if let Some(w) = &self.win {
+            println!("closed on {} ({:?})", w.gfx.adapter_info.name, w.gfx.adapter_info.backend);
+        }
+        self.error.map_or(Ok(()), Err)
+    }
+}
+
+/// The next frame of `surface` (None: skip this one).
+fn acquire(surface: &wgpu::Surface, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Option<wgpu::SurfaceTexture> {
+    match surface.get_current_texture() {
+        Ok(f) => Some(f),
+        Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+            surface.configure(device, config);
+            None
+        }
+        Err(err) => {
+            eprintln!("surface error: {err:?}");
+            None
+        }
+    }
+}
+
+/// A window with its surface and device, before there is a renderer.
+struct Surfaced {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    info: wgpu::AdapterInfo,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    modes: Vec<wgpu::PresentMode>,
+}
+
+impl Surfaced {
+    fn open(el: &ActiveEventLoop, cfg: &Config, menu: bool) -> Result<Self, String> {
+        let (w, h) = cfg.size;
+        let mut attrs = Window::default_attributes().with_title(&cfg.title).with_inner_size(winit::dpi::LogicalSize::new(w as f64, h as f64));
+        if menu {
+            attrs = attrs.with_min_inner_size(winit::dpi::PhysicalSize::new(500, 284));
+        }
+        if cfg.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        let window = Arc::new(el.create_window(attrs).map_err(|e| format!("window: {e}"))?);
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
+        let (adapter, device, queue) = Gfx::device(&instance, Some(&surface), true)?;
+        let info = adapter.get_info();
+        println!("adapter: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info);
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: present_mode(cfg.vsync, &caps.present_modes),
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+        println!("present mode {:?} (offered {:?})", config.present_mode, caps.present_modes);
+        Ok(Self { window, surface, config, info, device, queue, modes: caps.present_modes })
+    }
+
+    /// Show the loading screen with `steps`.
+    fn draw(&self, pass: &mut papinvox_render::ui::UiPass, ui: &mut papinvox_render::ui::Ui, steps: &[(&str, LoadStep)], seconds: f32) {
+        let Some(frame) = acquire(&self.surface, &self.device, &self.config) else { return };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        ui.begin((self.config.width, self.config.height));
+        draw_loading(ui, steps, seconds);
+        pass.draw(&self.device, &self.queue, &view, ui.size, ui);
+        self.window.pre_present_notify();
+        frame.present();
+    }
+}
+
+/// The window while [`run_loading`] makes the engine: a loading screen,
+/// then the [`Runner`].
+struct Boot<G: Game> {
+    config: Option<Config>,
+    job: Option<std::thread::JoinHandle<Result<(Engine, G), String>>>,
+    win: Option<(Surfaced, papinvox_render::ui::UiPass)>,
+    runner: Option<Runner<G>>,
+    started: Instant,
+    ui: papinvox_render::ui::Ui,
+    error: Option<String>,
+}
+
+impl<G: Game> Boot<G> {
+    fn redraw(&mut self, el: &ActiveEventLoop) {
+        let Some((s, pass)) = &mut self.win else { return };
+        let secs = self.started.elapsed().as_secs_f32();
+        let rest = [
+            ("Building the distant land", LoadStep::Later),
+            ("Building the land round you", LoadStep::Later),
+            ("Sending it to the graphics card", LoadStep::Later),
+        ];
+        if !self.job.as_ref().is_some_and(|j| j.is_finished()) {
+            let mut steps = vec![(MAKING, LoadStep::Now), (STARTING, LoadStep::Later)];
+            steps.extend(rest);
+            s.draw(pass, &mut self.ui, &steps, secs);
+            return;
+        }
+        println!("world made {secs:.1} s after the start");
+        let made = self.job.take().unwrap().join().unwrap_or_else(|_| Err("the world could not be made".into()));
+        let (engine, game) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                self.error = Some(e);
+                el.exit();
+                return;
+            }
+        };
+        // shown while the renderer is made (its shaders are compiled the
+        // first time: seconds)
+        let mut steps = vec![(MAKING, LoadStep::Done), (STARTING, LoadStep::Now)];
+        steps.extend(rest);
+        s.draw(pass, &mut self.ui, &steps, secs);
+        let mut runner = Runner::new(self.config.take().unwrap(), engine, game);
+        let (s, _) = self.win.take().unwrap();
+        // the player's own settings, read with the engine
+        if runner.engine.controls.pause_menu {
+            s.window.set_min_inner_size(Some(winit::dpi::PhysicalSize::new(500, 284)));
+        }
+        if runner.config.fullscreen != s.window.fullscreen().is_some() {
+            s.window.set_fullscreen(runner.config.fullscreen.then(|| Fullscreen::Borderless(s.window.current_monitor())));
+        }
+        let mut s = s;
+        let mode = present_mode(runner.config.vsync, &s.modes);
+        if mode != s.config.present_mode {
+            s.config.present_mode = mode;
+            s.surface.configure(&s.device, &s.config);
+        }
+        match runner.attach(s) {
+            Ok(w) => runner.win = Some(w),
+            Err(e) => {
+                self.error = Some(e);
+                el.exit();
+                return;
+            }
+        }
+        println!("graphics started {:.1} s after the start", self.started.elapsed().as_secs_f32());
+        runner.loading = Some(self.started);
+        runner.steps_before = vec![MAKING, STARTING];
+        runner.last_frame = Instant::now();
+        self.runner = Some(runner);
+    }
+}
+
+impl<G: Game> ApplicationHandler for Boot<G> {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if let Some(r) = &mut self.runner {
+            return r.resumed(el);
+        }
+        if self.win.is_some() {
+            return;
+        }
+        let cfg = self.config.as_ref().expect("config until the runner starts");
+        match Surfaced::open(el, cfg, false) {
+            Ok(s) => {
+                let pass = papinvox_render::ui::UiPass::new(&s.device, &s.queue, s.config.format);
+                self.win = Some((s, pass));
+            }
+            Err(e) => {
+                self.error = Some(e);
+                el.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(r) = &mut self.runner {
+            return r.window_event(el, id, event);
+        }
+        match event {
+            // the world being made is left to the end of the process
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                if let Some((s, _)) = &mut self.win {
+                    s.config.width = size.width;
+                    s.config.height = size.height;
+                    s.surface.configure(&s.device, &s.config);
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(el),
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        if let Some(r) = &mut self.runner {
+            r.device_event(el, id, event);
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(r) = &mut self.runner {
+            return r.about_to_wait(el);
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_millis(50)));
+        if let Some((s, _)) = &self.win {
+            s.window.request_redraw();
+        }
+    }
 }
 
 struct Win {
@@ -334,47 +576,51 @@ struct Runner<G: Game> {
     next_frame: Option<Instant>,
     auto_scale: autoscale::AutoScale,
     audio: Option<audio::Audio>,
+    /// Since when the first view is being built behind the loading screen.
+    loading: Option<Instant>,
+    /// The loading screen's steps done before the runner (see [`run_loading`]).
+    steps_before: Vec<&'static str>,
     #[cfg(feature = "gamepad")]
     pads: Option<gamepad::Pads>,
 }
 
 impl<G: Game> Runner<G> {
     fn open(&mut self, el: &ActiveEventLoop) -> Result<Win, String> {
-        let (w, h) = self.config.size;
-        let mut attrs = Window::default_attributes().with_title(&self.config.title).with_inner_size(winit::dpi::LogicalSize::new(w as f64, h as f64));
-        if self.engine.controls.pause_menu {
-            attrs = attrs.with_min_inner_size(winit::dpi::PhysicalSize::new(500, 284));
-        }
-        if self.config.fullscreen {
-            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
-        }
-        let window = Arc::new(el.create_window(attrs).map_err(|e| format!("window: {e}"))?);
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
-        let (adapter, device, queue) = Gfx::device(&instance, Some(&surface), true)?;
-        let info = adapter.get_info();
-        println!("adapter: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info);
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: present_mode(self.config.vsync, &caps.present_modes),
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-        };
-        surface.configure(&device, &config);
-        println!("present mode {:?} (offered {:?})", config.present_mode, caps.present_modes);
-        let mut gfx = Gfx::new(device, queue, info, format, (config.width, config.height), &mut self.engine, &self.config)?;
+        let s = Surfaced::open(el, &self.config, self.engine.controls.pause_menu)?;
+        self.attach(s)
+    }
+
+    /// The renderer on an open window.
+    fn attach(&mut self, s: Surfaced) -> Result<Win, String> {
+        let mut gfx = Gfx::new(s.device, s.queue, s.info, s.config.format, (s.config.width, s.config.height), &mut self.engine, &self.config)?;
         gfx.renderer.set_live_times(true);
-        Ok(Win { window, surface, config, gfx, modes: caps.present_modes })
+        Ok(Win { window: s.window, surface: s.surface, config: s.config, gfx, modes: s.modes })
+    }
+
+    /// A frame of the loading screen while the first view is built; the
+    /// game starts once it is on the GPU.
+    fn redraw_loading(&mut self, since: Instant) {
+        let Some(w) = &mut self.win else { return };
+        let Some(frame) = acquire(&w.surface, &w.gfx.device, &w.config) else { return };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let ready = w.gfx.draw_loading(&mut self.engine, &view, &self.steps_before, since.elapsed().as_secs_f32());
+        w.window.pre_present_notify();
+        frame.present();
+        if ready {
+            println!("first view on screen {:.1} s after the start", since.elapsed().as_secs_f32());
+            self.loading = None;
+            self.engine.end_loading();
+            // the time spent loading is not simulated
+            self.clock = FixedClock::default();
+            self.last_frame = Instant::now();
+        }
     }
 
     fn redraw(&mut self, el: &ActiveEventLoop) {
+        if let Some(since) = self.loading {
+            self.redraw_loading(since);
+            return;
+        }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
@@ -444,17 +690,7 @@ impl<G: Game> Runner<G> {
             // from the last target, so the rate holds; from now after a stall
             self.next_frame.map_or(now, |t| t.max(now - period)) + period
         });
-        let frame = match w.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                w.surface.configure(&w.gfx.device, &w.config);
-                return;
-            }
-            Err(err) => {
-                eprintln!("surface error: {err:?}");
-                return;
-            }
-        };
+        let Some(frame) = acquire(&w.surface, &w.gfx.device, &w.config) else { return };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         w.gfx.draw(&mut self.engine, alpha, dt as f32, self.frame, &view);
         w.window.pre_present_notify();

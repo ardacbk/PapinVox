@@ -390,53 +390,60 @@ fn main() {
     let acceptance = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "acceptance");
     let forest = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "forest");
     let trees = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "trees");
-    let is_import = imported.is_some();
-    let mut app = if let Some(app) = imported {
-        app
-    } else if acceptance {
-        App::with_params(GenParams::acceptance(r))
-    } else if trees {
-        App::with_params(GenParams::specimens(r, false))
-    } else if forest {
-        App::with_params(GenParams::forest(r))
-    } else {
-        App::new()
-    };
     // --looks FILE: appearance recipes to use and watch (default crates/papinvox-render/assets/looks.txt)
-    if let Some(p) = args.iter().position(|a| a == "--looks").and_then(|i| args.get(i + 1)) {
-        app.demo.looks_path = Some(p.into());
-    }
+    let looks = match args.iter().position(|a| a == "--looks").and_then(|i| args.get(i + 1)) {
+        Some(p) => Some(PathBuf::from(p)),
+        None => Some(PathBuf::from(LOOKS_PATH)).filter(|p| p.exists()),
+    };
     // --scale S: trace at S × the window size, temporal anti-aliasing brings
     // it back to full size. Use the native display resolution by default.
     let render_scale = args.iter().position(|a| a == "--scale").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(1.0f32).clamp(0.25, 1.0);
-    if !is_import && acceptance && !args.iter().any(|a| a == "--free") {
-        for c in papinvox_core::scenario::acceptance_commands(r) {
-            app.e.sim.submit_timed(c);
-        }
-        // the tour's two commands use op ids 1 and 2
-        app.e.next_op();
-        app.e.next_op();
-        println!(
-            "acceptance run: the dam opens at {:.1} s, the post is cut at {:.1} s",
-            papinvox_core::scenario::OPEN_TICK as f32 / 60.0,
-            papinvox_core::scenario::CUT_TICK as f32 / 60.0
-        );
-    }
-    // on foot from the start (F: free camera)
-    if !is_import {
-        app.e.walk_from_camera();
-    }
+    let free = args.iter().any(|a| a == "--free");
     let config = Config {
         title: "PapinVox v0.1".into(),
         fullscreen: !args.iter().any(|a| a == "--windowed"),
         res: r,
         render_scale,
         show_fps: true,
-        looks: app.demo.looks_path.clone(),
+        looks: looks.clone(),
         watch_looks: true,
         ..Config::default()
     };
-    if let Err(e) = papinvox_app::run_engine(config, app.e, app.demo) {
+    // the world is made behind the loading screen
+    let make = move || {
+        let is_import = imported.is_some();
+        let mut app = if let Some(app) = imported {
+            app
+        } else if acceptance {
+            App::with_params(GenParams::acceptance(r))
+        } else if trees {
+            App::with_params(GenParams::specimens(r, false))
+        } else if forest {
+            App::with_params(GenParams::forest(r))
+        } else {
+            App::new()
+        };
+        app.demo.looks_path = looks;
+        if !is_import && acceptance && !free {
+            for c in papinvox_core::scenario::acceptance_commands(r) {
+                app.e.sim.submit_timed(c);
+            }
+            // the tour's two commands use op ids 1 and 2
+            app.e.next_op();
+            app.e.next_op();
+            println!(
+                "acceptance run: the dam opens at {:.1} s, the post is cut at {:.1} s",
+                papinvox_core::scenario::OPEN_TICK as f32 / 60.0,
+                papinvox_core::scenario::CUT_TICK as f32 / 60.0
+            );
+        }
+        // on foot from the start (F: free camera)
+        if !is_import {
+            app.e.walk_from_camera();
+        }
+        Ok((app.e, app.demo))
+    };
+    if let Err(e) = papinvox_app::run_loading(config, make) {
         eprintln!("{e}");
         std::process::exit(1);
     }

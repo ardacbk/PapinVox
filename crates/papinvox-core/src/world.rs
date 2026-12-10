@@ -1308,9 +1308,35 @@ impl World {
         self.chunks.contains_key(&split_cell(p).0)
     }
 
+    /// Counts of the chunks and bricks and their memory, on all cores (a
+    /// world at 2.5 cm holds two million mixed bricks: 5.8 s on one).
     pub fn stats(&self) -> WorldStats {
+        let chunks: Vec<&Chunk> = self.chunks.values().collect();
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, chunks.len().max(1));
+        let part = chunks.len().div_ceil(threads).max(1);
+        let parts: Vec<WorldStats> = std::thread::scope(|sc| {
+            let handles: Vec<_> = chunks.chunks(part).map(|list| sc.spawn(move || Self::stats_of(list))).collect();
+            handles.into_iter().map(|h| h.join().expect("stats thread")).collect()
+        });
         let mut s = WorldStats { chunks: self.chunks.len(), ..Default::default() };
-        for ch in self.chunks.values() {
+        for p in parts {
+            s.empty_bricks += p.empty_bricks;
+            s.uniform_bricks += p.uniform_bricks;
+            s.mixed_bricks += p.mixed_bricks;
+            s.heap_bytes += p.heap_bytes;
+            s.table_bytes += p.table_bytes;
+            s.expanded_chunks += p.expanded_chunks;
+            for (a, b) in s.distinct_hist.iter_mut().zip(p.distinct_hist) {
+                *a += b;
+            }
+        }
+        s
+    }
+
+    fn stats_of(chunks: &[&Chunk]) -> WorldStats {
+        let mut s = WorldStats::default();
+        let mut seen: Vec<MaterialId> = Vec::new();
+        for ch in chunks {
             s.table_bytes += std::mem::size_of::<Chunk>() + ch.stored() * std::mem::size_of::<Brick>();
             if !ch.is_collapsed() {
                 s.expanded_chunks += 1;
@@ -1321,7 +1347,7 @@ impl World {
                     Brick::Uniform(_) => s.uniform_bricks += 1,
                     Brick::Mixed(_) | Brick::Packed(_) => {
                         s.mixed_bricks += 1;
-                        let mut seen: Vec<MaterialId> = Vec::new();
+                        seen.clear();
                         for i in 0..CELLS_PER_BRICK {
                             let v = b.get(i);
                             if !seen.contains(&v) {
