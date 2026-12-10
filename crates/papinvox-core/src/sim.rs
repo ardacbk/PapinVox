@@ -1120,6 +1120,14 @@ pub fn save_header(seed: u32, support_on_place: bool) -> String {
     format!("# seed {seed} gen-v{} place-support={} res={}\n", crate::gen::GENERATOR_VERSION, support_on_place as u8, crate::res())
 }
 
+impl Sim {
+    /// Take the run options a replay's header records (see [`save_header`]):
+    /// a replay then plays as it did when it was recorded.
+    pub fn configure_from_replay(&mut self, text: &str) {
+        self.support_on_place = save_support_on_place(text);
+    }
+}
+
 /// The run option stored in the header (absent = off).
 pub fn save_support_on_place(text: &str) -> bool {
     text.lines().find(|l| l.starts_with("# seed ")).is_some_and(|l| l.contains("place-support=1"))
