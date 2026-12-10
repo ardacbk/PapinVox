@@ -141,6 +141,16 @@ until then, anything may change between commits.
   `SupportRecord`s.
 - Cell sets of the search are bit masks of bricks: the search itself is
   about 10 % faster.
+- A felled big tree no longer stalls the tick it leaves the world in:
+  its bodies are built, and the clearing of its cells worked out on
+  copies of the chunks, on other threads over the next ticks; the tick
+  then swaps the written chunks in and keeps the record made ahead
+  (chunks changed in between are written as usual, with the same result).
+  The longest tick after cutting the 2.3 million cell plane tree at
+  2.5 cm is 20-29 ms instead of 65-110 ms; the tree falls three ticks
+  later. New saves and replays use this schedule (search rule 3,
+  `sim::PUBLISH_DELAY`); older ones keep theirs. `World::prepare_runs`,
+  `World::apply_prepared`. Packed bricks unpack in one pass.
 - Sunlight on the sides of blocks and on leaves near the eye is read from
   the sun's shadow map, as on the ground, instead of tracing a ray for each
   pixel (about 1 ms less GPU time at 1080p on an RTX 3050 Ti Laptop; the

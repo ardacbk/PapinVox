@@ -109,10 +109,39 @@ impl PackedBrick {
         decode(&self.words, i)
     }
 
+    /// All cells, the header read once (the same cells as `get`, at a
+    /// fraction of the cost: a felled tree unpacks thousands of bricks).
     pub fn unpack(&self) -> Box<[MaterialId; CELLS_PER_BRICK]> {
+        let w = &self.words;
+        let hdr = w[HEADER_WORD];
+        let full = hdr & FULL_BIT != 0;
+        let base = if full { MASK_START } else { MASK_START + MASK_WORDS };
+        let b = (hdr & 0xFF) as usize;
+        let pal_len = ((hdr >> 8) & 0x1FF) as usize;
+        let pal = |j: usize| ((w[base + (j >> 1)] >> ((j & 1) * 16)) & 0xFFFF) as MaterialId;
         let mut d = Box::new([AIR; CELLS_PER_BRICK]);
-        for (i, v) in d.iter_mut().enumerate() {
-            *v = self.get(i);
+        if b == 0 {
+            let m = pal(0);
+            if full {
+                d.fill(m);
+            } else {
+                for (k, v) in d.iter_mut().enumerate() {
+                    if (w[MASK_START + (k >> 5)] >> (k & 31)) & 1 != 0 {
+                        *v = m;
+                    }
+                }
+            }
+            return d;
+        }
+        let idx = &w[base + pal_len.div_ceil(2)..];
+        let per = 32 / b;
+        let low = if b == 32 { u32::MAX } else { (1u32 << b) - 1 };
+        for (k, v) in d.iter_mut().enumerate() {
+            if !full && (w[MASK_START + (k >> 5)] >> (k & 31)) & 1 == 0 {
+                continue;
+            }
+            let i = (idx[k / per] >> ((k % per) * b)) & low;
+            *v = if b == 16 { i as MaterialId } else { pal(i as usize) };
         }
         d
     }
@@ -192,6 +221,9 @@ mod tests {
     use crate::rng::Rng;
 
     fn roundtrip(d: &[MaterialId; CELLS_PER_BRICK]) {
+        if let Packed::Mixed(p) = PackedBrick::pack(d) {
+            assert_eq!(&*p.unpack(), d, "unpack");
+        }
         match PackedBrick::pack(d) {
             Packed::Empty => assert!(d.iter().all(|&m| m == AIR)),
             Packed::Uniform(m) => assert!(d.iter().all(|&v| v == m)),

@@ -1067,9 +1067,11 @@ mod tests {
         sim.step();
         assert!(sim.bodies.is_empty(), "one post still holds the deck");
         sim.submit(Command::Edit { op_id: 21, shape: cut(40), material: AIR });
-        // found in the cut's tick, out of the world in the next
-        sim.step();
-        sim.step();
+        // found in the cut's tick, out of the world a few ticks later (a
+        // big part: see sim::PUBLISH_DELAY)
+        for _ in 0..2 + crate::sim::PUBLISH_DELAY {
+            sim.step();
+        }
         assert_eq!(sim.bodies.len(), 1, "deck + post stubs = one body");
         let mut dug = HashMap::new();
         dug.insert(LOG, 8u64);

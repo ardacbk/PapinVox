@@ -460,8 +460,10 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
     }
     // searches done, their parts built but not yet out of the world (v7)
     o.len(jobs.len());
+    // 0: not ready; 1 + n: ready, out of the world at the search turn n
+    // ticks after the one that comes next (rule 3; older saves: 1)
     for j in &jobs {
-        o.u8(j.ready as u8);
+        o.u8(if j.ready { 1 + j.publish_at.saturating_sub(sim.tick).min(254) as u8 } else { 0 });
     }
     // burning blocks (v10)
     let fire = sim.fire.blocks();
@@ -722,7 +724,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
                 }
             }
             let [removal, placed] = lists;
-            jobs.push((removal, placed, units, false));
+            jobs.push((removal, placed, units, 0u8));
         }
     }
     if ver >= 5 {
@@ -746,7 +748,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             return Err("ready-part flags in save do not match the searches".into());
         }
         for j in jobs.iter_mut() {
-            j.3 = i.u8()? != 0;
+            j.3 = i.u8()?;
         }
     }
     let mut fire = vec![];
@@ -874,7 +876,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         sim.submit_timed(c);
     }
     for (removal, placed, units, ready) in jobs {
-        sim.restore_support_job(removal, placed, units, ready);
+        sim.restore_support_job(removal, placed, units, ready != 0, tick + ready.saturating_sub(1) as u64);
     }
     lap("kuyruk", &mut t);
     let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages, game_data };
