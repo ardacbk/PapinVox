@@ -1306,24 +1306,21 @@ impl Flora {
         for &i in list {
             let pr = &self.prims[i as usize];
             let (lo, hi) = (pr.lo.max(IVec3::new(x0, 0, z0)), pr.hi.min(IVec3::new(x0 + CHUNK, ymax, z0 + CHUNK)));
-            for y in lo.y..hi.y {
-                let Some(Some(ch)) = chunks.get_mut((y / CHUNK) as usize) else { continue };
-                for z in lo.z..hi.z {
-                    for x in lo.x..hi.x {
-                        let q = IVec3::new(x, y, z);
-                        let Some(m) = pr.material_at(q) else { continue };
-                        let l = IVec3::new(x - x0, y % CHUNK, z - z0);
-                        let ok = match pr.rule {
-                            Rule::Solid => true,
-                            Rule::Fill => ch.get(l) == AIR_ID,
-                            Rule::Reed => !matches!(ch.get(l), LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE),
-                        };
-                        if ok {
-                            ch.set(l, m);
-                        }
-                    }
-                }
+            if lo.cmpge(hi).any() {
+                continue;
             }
+            pr.cover(lo, hi, |q, m| {
+                let Some(Some(ch)) = chunks.get_mut((q.y / CHUNK) as usize) else { return };
+                let l = IVec3::new(q.x - x0, q.y % CHUNK, q.z - z0);
+                let ok = match pr.rule {
+                    Rule::Solid => true,
+                    Rule::Fill => ch.get(l) == AIR_ID,
+                    Rule::Reed => !matches!(ch.get(l), LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE),
+                };
+                if ok {
+                    ch.set(l, m);
+                }
+            });
         }
     }
 }
@@ -1336,10 +1333,43 @@ const AIR_ID: MaterialId = crate::world::AIR;
 /// touching only at their edges, which hold nothing together).
 const MIN_LIMB_R: f32 = 0.87;
 
+/// Axes in a leaf's plane (normal `n`), the angle round it measured from
+/// the first.
+#[inline]
+fn leaf_plane(n: Vec3) -> (Vec3, Vec3) {
+    let u = if n.y.abs() < 0.9 { n.cross(Vec3::Y).normalize() } else { n.cross(Vec3::X).normalize() };
+    (u, n.cross(u))
+}
+
+const UNKNOWN: u8 = 0;
+const IN: u8 = 1;
+const OUT: u8 = 2;
+
+/// One step along the walk from a leaf cell to its centre cell, `d` away:
+/// along the axis it is furthest on.
+#[inline]
+fn step_home(d: IVec3) -> IVec3 {
+    let a = d.abs();
+    if a.x >= a.y && a.x >= a.z {
+        IVec3::X * d.x.signum()
+    } else if a.y >= a.z {
+        IVec3::Y * d.y.signum()
+    } else {
+        IVec3::Z * d.z.signum()
+    }
+}
+
 impl Prim {
     /// Whether point `p` is inside this leaf cluster's star.
     #[inline]
     fn leaf_has(&self, p: Vec3) -> bool {
+        let Shape::Leaf { n, .. } = self.shape else { return false };
+        self.leaf_has_in(p, leaf_plane(n))
+    }
+
+    /// [`Prim::leaf_has`] with the leaf's plane axes (see [`leaf_plane`]).
+    #[inline]
+    fn leaf_has_in(&self, p: Vec3, (u, v): (Vec3, Vec3)) -> bool {
         let Shape::Leaf { c, n, r, th, rot, lobes } = self.shape else { return false };
         let d = p - c;
         let y = d.dot(n);
@@ -1349,14 +1379,151 @@ impl Prim {
         if yy + rho2 / (r * r) > 1.0 {
             return false;
         }
-        // the angle round the normal, from a fixed axis in the plane
-        let u = if n.y.abs() < 0.9 { n.cross(Vec3::Y).normalize() } else { n.cross(Vec3::X).normalize() };
-        let v = n.cross(u);
+        // inside the notches' depth whatever the angle: the outline below
+        // is never nearer than 0.42 r (the same sum, so the same rounding)
+        let r_in = r * 0.42;
+        if yy + rho2 / (r_in * r_in) <= 1.0 {
+            return true;
+        }
         let phi = flat.dot(v).atan2(flat.dot(u));
         // broad lobes with pointed tips and deep notches, like a maple leaf
         let lobe = (0.5 * lobes as f32 * (phi - rot)).cos().abs();
         let rr = r * (0.42 + 0.58 * lobe * lobe.sqrt());
         yy + rho2 / (rr * rr) <= 1.0
+    }
+
+    /// The cells of the box `lo..hi` (inside this shape's box) it covers,
+    /// in z, y, x order, with their material: [`Prim::material_at`] of each.
+    fn cover(&self, lo: IVec3, hi: IVec3, mut put: impl FnMut(IVec3, MaterialId)) {
+        let Some(inside) = self.leaf_mask(lo, hi) else {
+            for z in lo.z..hi.z {
+                for y in lo.y..hi.y {
+                    let (x0, x1) = self.row_span(y, z).map_or((lo.x, hi.x), |(a, b)| (a.max(lo.x), b.min(hi.x)));
+                    for x in x0..x1 {
+                        let q = IVec3::new(x, y, z);
+                        if let Some(m) = self.material_at(q) {
+                            put(q, m);
+                        }
+                    }
+                }
+            }
+            return;
+        };
+        let d = self.hi - self.lo;
+        for z in lo.z..hi.z {
+            for y in lo.y..hi.y {
+                for x in lo.x..hi.x {
+                    let l = IVec3::new(x, y, z) - self.lo;
+                    if inside[(l.x + d.x * (l.y + d.y * l.z)) as usize] == IN {
+                        put(IVec3::new(x, y, z), self.mat);
+                    }
+                }
+            }
+        }
+    }
+
+    /// For a limb, the cells of row (y, z) that may be in it, a little
+    /// more than the cells within its thickest radius of its axis line (a
+    /// slanted limb's box is mostly empty). None: the whole row.
+    fn row_span(&self, y: i32, z: i32) -> Option<(i32, i32)> {
+        let Shape::Limb { a, b, ra, rb } = self.shape else { return None };
+        let (a, ab) = (a.as_dvec3(), (b - a).as_dvec3());
+        let len = ab.length();
+        if len < 1e-3 {
+            return None;
+        }
+        let u = ab / len;
+        let r = ra.max(rb).max(MIN_LIMB_R) as f64 + 1.0;
+        // distance² from the line of (x + 0.5, y + 0.5, z + 0.5), as
+        // qa t² + qb t + qc with t = x + 0.5 - a.x
+        let (wy, wz) = (y as f64 + 0.5 - a.y, z as f64 + 0.5 - a.z);
+        let k = wy * u.y + wz * u.z;
+        let (qa, qb, qc) = (1.0 - u.x * u.x, -2.0 * u.x * k, wy * wy + wz * wz - k * k - r * r);
+        if qa < 1e-6 {
+            // along x: the whole row or none of it
+            return Some(if qc > 1.0 { (0, 0) } else { (i32::MIN, i32::MAX) });
+        }
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < 0.0 {
+            return Some((0, 0));
+        }
+        let s = disc.sqrt();
+        let (t0, t1) = ((-qb - s) / (2.0 * qa), (-qb + s) / (2.0 * qa));
+        Some(((t0 + a.x - 0.5).floor() as i32 - 1, (t1 + a.x - 0.5).ceil() as i32 + 2))
+    }
+
+    /// For a leaf, the cells of row (y, z) that may be in its ellipsoid (a
+    /// cell or two more each way). None: none of them.
+    fn leaf_row(&self, y: i32, z: i32) -> Option<(i32, i32)> {
+        let Shape::Leaf { c, n, r, th, .. } = self.shape else { return None };
+        let (c, n) = (c.as_dvec3(), n.as_dvec3());
+        let (r, th) = (r as f64 + 1.0, th as f64 + 1.0);
+        let (wy, wz) = (y as f64 + 0.5 - c.y, z as f64 + 0.5 - c.z);
+        let k = wy * n.y + wz * n.z;
+        let al = 1.0 / (th * th) - 1.0 / (r * r);
+        let (qa, qb, qc) = (al * n.x * n.x + 1.0 / (r * r), 2.0 * al * n.x * k, al * k * k + (wy * wy + wz * wz) / (r * r) - 1.0);
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < 0.0 {
+            return None;
+        }
+        let s = disc.sqrt();
+        let (t0, t1) = ((-qb - s) / (2.0 * qa), (-qb + s) / (2.0 * qa));
+        Some(((t0 + c.x - 0.5).floor() as i32 - 1, (t1 + c.x - 0.5).ceil() as i32 + 2))
+    }
+
+    /// A leaf's cells over its box: [`Prim::material_at`] walks from each
+    /// cell to the centre one; the walks of neighbouring cells meet, so each
+    /// cell's answer is kept and every cell is tested once. Only the cells
+    /// of `want_lo..want_hi` (and those on their walks) are answered. None:
+    /// not a leaf (or its centre is off its box).
+    fn leaf_mask(&self, want_lo: IVec3, want_hi: IVec3) -> Option<Vec<u8>> {
+        let Shape::Leaf { c, n, .. } = self.shape else { return None };
+        let plane = leaf_plane(n);
+        let (lo, d) = (self.lo, self.hi - self.lo);
+        let home = c.floor().as_ivec3();
+        let at = |p: IVec3| {
+            let l = p - lo;
+            (l.cmpge(IVec3::ZERO).all() && l.cmplt(d).all()).then(|| (l.x + d.x * (l.y + d.y * l.z)) as usize)
+        };
+        let h = at(home)?;
+        // cells well off the leaf's ellipsoid are out (their walks need not
+        // be tested: the leaf test there fails on its first line)
+        let mut state = vec![OUT; (d.x * d.y * d.z) as usize];
+        for z in 0..d.z {
+            for y in 0..d.y {
+                let Some((x0, x1)) = self.leaf_row(lo.y + y, lo.z + z) else { continue };
+                let row = (d.x * (y + d.y * z)) as usize;
+                let (x0, x1) = ((x0 - lo.x).clamp(0, d.x) as usize, (x1 - lo.x).clamp(0, d.x) as usize);
+                state[row + x0..row + x1].fill(UNKNOWN);
+            }
+        }
+        state[h] = IN;
+        let mut path = vec![];
+        let want = (want_lo.z..want_hi.z).flat_map(|z| (want_lo.y..want_hi.y).flat_map(move |y| (want_lo.x..want_hi.x).map(move |x| IVec3::new(x, y, z))));
+        for q in want {
+            if at(q).is_none_or(|k| state[k] != UNKNOWN) {
+                continue;
+            }
+            let mut p = q;
+            // walk as material_at does until a cell already known
+            path.clear();
+            let end = loop {
+                let k = at(p)?;
+                if state[k] != UNKNOWN {
+                    break state[k];
+                }
+                if !self.leaf_has_in(p.as_vec3() + Vec3::splat(0.5), plane) {
+                    state[k] = OUT;
+                    break OUT;
+                }
+                path.push(k);
+                p += step_home(home - p);
+            };
+            for &k in &path {
+                state[k] = end;
+            }
+        }
+        Some(state)
     }
 
     /// The material this shape puts in cell `q`, if it covers it.
@@ -1391,15 +1558,7 @@ impl Prim {
                     if !self.leaf_has(p.as_vec3() + Vec3::splat(0.5)) {
                         return None;
                     }
-                    let d = home - p;
-                    let a = d.abs();
-                    p += if a.x >= a.y && a.x >= a.z {
-                        IVec3::X * d.x.signum()
-                    } else if a.y >= a.z {
-                        IVec3::Y * d.y.signum()
-                    } else {
-                        IVec3::Z * d.z.signum()
-                    };
+                    p += step_home(home - p);
                 }
                 Some(self.mat)
             }
@@ -1448,6 +1607,9 @@ pub(crate) enum FarSpecies {
     /// Broad-leaved tree in lime leaf.
     Lime,
 }
+
+/// Every far kind.
+pub(crate) const FAR_SPECIES: [FarSpecies; 6] = [FarSpecies::Lime, FarSpecies::Copper, FarSpecies::Maple, FarSpecies::Oak, FarSpecies::Pine, FarSpecies::Birch];
 
 /// Shapes of each far kind (each is also drawn mirrored, four ways).
 pub(crate) const FAR_VARIANTS: u32 = 4;
@@ -1507,51 +1669,63 @@ fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
     b.prims
 }
 
-/// Cells of a box, dense, while a far tree is drawn.
+/// Cells of a box while a far tree is drawn (8³ bricks, the all-air ones
+/// not stored: a broad crown's box at 2.5 cm is 60 million cells, mostly
+/// air).
 struct Dense {
     lo: IVec3,
-    dims: IVec3,
-    cells: Vec<MaterialId>,
+    cells: crate::body_cells::BodyCells,
 }
 
 impl Dense {
-    fn index(&self, q: IVec3) -> Option<usize> {
-        let l = q - self.lo;
-        (l.cmpge(IVec3::ZERO).all() && l.cmplt(self.dims).all()).then(|| (l.x + self.dims.x * (l.y + self.dims.y * l.z)) as usize)
-    }
-
     fn get(&self, q: IVec3) -> MaterialId {
-        self.index(q).map_or(AIR_ID, |i| self.cells[i])
+        let l = q - self.lo;
+        if l.cmpge(IVec3::ZERO).all() && l.cmplt(self.cells.dims()).all() {
+            self.cells.get(l)
+        } else {
+            AIR_ID
+        }
     }
 
     /// The next coarser level, cell by cell from its eight children.
     fn coarser(&self) -> Dense {
         let lo = self.lo.div_euclid(IVec3::splat(2));
-        let hi = (self.lo + self.dims + IVec3::ONE).div_euclid(IVec3::splat(2));
-        let dims = hi - lo;
-        let mut cells = vec![AIR_ID; (dims.x * dims.y * dims.z) as usize];
-        let mut i = 0;
+        let hi = (self.lo + self.cells.dims() + IVec3::ONE).div_euclid(IVec3::splat(2));
+        let mut cells = crate::body_cells::BodyCells::new(hi - lo);
         for z in lo.z..hi.z {
             for y in lo.y..hi.y {
+                // two fine rows a coarse row covers that are all air: air
+                let (fy, fz) = (2 * y - self.lo.y, 2 * z - self.lo.z);
+                let d = self.cells.dims();
+                let stored = |y: i32, z: i32| (0..d.y).contains(&y) && (0..d.z).contains(&z) && self.cells.row_stored(y, z);
+                if !(stored(fy, fz) || stored(fy + 1, fz) || stored(fy, fz + 1) || stored(fy + 1, fz + 1)) {
+                    continue;
+                }
                 for x in lo.x..hi.x {
                     let c = IVec3::new(x, y, z) * 2;
                     let m: [MaterialId; 8] = std::array::from_fn(|k| self.get(c + IVec3::new((k & 1) as i32, ((k >> 1) & 1) as i32, (k >> 2) as i32)));
-                    cells[i] = crate::lod::coarse_cell(m);
-                    i += 1;
+                    let m = crate::lod::coarse_cell(m);
+                    if m != AIR_ID {
+                        cells.set(IVec3::new(x, y, z) - lo, m);
+                    }
                 }
             }
         }
-        Dense { lo, dims, cells }
+        Dense { lo, cells }
     }
 
     fn runs(&self) -> Runs {
-        let (ys, zs) = (self.dims.y, self.dims.z);
+        let d = self.cells.dims();
+        let (ys, zs) = (d.y, d.z);
         let mut rows = Vec::with_capacity((ys * zs) as usize + 1);
         let mut runs = vec![];
+        let mut row = vec![AIR_ID; d.x as usize];
         for z in 0..zs {
             for y in 0..ys {
                 rows.push(runs.len() as u32);
-                let row = &self.cells[(self.dims.x * (y + ys * z)) as usize..][..self.dims.x as usize];
+                if !self.cells.row(y, z, &mut row) {
+                    continue;
+                }
                 let mut x = 0;
                 while x < row.len() {
                     let m = row[x];
@@ -1576,21 +1750,14 @@ fn draw_far_tree(species: FarSpecies, v: u32, res: i32, levels: usize) -> FarTre
     let prims = far_prims(species, v, res);
     let lo = prims.iter().fold(IVec3::splat(i32::MAX), |a, p| a.min(p.lo));
     let hi = prims.iter().fold(IVec3::splat(i32::MIN), |a, p| a.max(p.hi));
-    let dims = hi - lo;
-    let mut d = Dense { lo, dims, cells: vec![AIR_ID; (dims.x * dims.y * dims.z) as usize] };
+    let mut d = Dense { lo, cells: crate::body_cells::BodyCells::new(hi - lo) };
     for pr in &prims {
-        for z in pr.lo.z..pr.hi.z {
-            for y in pr.lo.y..pr.hi.y {
-                for x in pr.lo.x..pr.hi.x {
-                    let q = IVec3::new(x, y, z);
-                    let Some(m) = pr.material_at(q) else { continue };
-                    let i = d.index(q).expect("inside the union of the shapes");
-                    if pr.rule != Rule::Fill || d.cells[i] == AIR_ID {
-                        d.cells[i] = m;
-                    }
-                }
+        pr.cover(pr.lo, pr.hi, |q, m| {
+            let l = q - lo;
+            if pr.rule != Rule::Fill || d.cells.get(l) == AIR_ID {
+                d.cells.set(l, m);
             }
-        }
+        });
     }
     let mut out = vec![d.runs()];
     for _ in 1..levels {
@@ -1608,21 +1775,71 @@ pub(crate) fn far_tree(species: FarSpecies, v: u32, res: i32) -> std::sync::Arc<
     type Slots = Mutex<HashMap<(FarSpecies, u32, i32), Slot>>;
     static TREES: OnceLock<Slots> = OnceLock::new();
     let slot = TREES.get_or_init(Default::default).lock().unwrap().entry((species, v, res)).or_default().clone();
-    // drawn outside the lock: other kinds are drawn meanwhile on other threads
-    // one at a time: a broad crown's fine cells take over 100 MB while it
-    // is drawn at 2.5 cm
-    static DRAWING: Mutex<()> = Mutex::new(());
-    slot.get_or_init(|| {
-        let _one = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::new(draw_far_tree(species, v, res, crate::lod::MAX_LEVELS + 1))
-    })
-    .clone()
+    // drawn outside the lock: other kinds are drawn meanwhile on other
+    // threads (a broad crown's cells take some 20 MB while it is drawn)
+    slot.get_or_init(|| Arc::new(draw_far_tree(species, v, res, crate::lod::MAX_LEVELS + 1))).clone()
+}
+
+/// Draw every far tree model for voxel size `res` now, on all cores (the
+/// coarse levels and the land round the eye then find them drawn: drawn
+/// as they are first met, one by one, they held the first far land up for
+/// 12-14 s at 2.5 cm).
+pub fn prepare_far_trees(res: i32) {
+    let all: Vec<(FarSpecies, u32)> = FAR_SPECIES.iter().flat_map(|&s| (0..FAR_VARIANTS).map(move |v| (s, v))).collect();
+    // taken one by one from the list, broad crowns first, so no core is
+    // left drawing one at the end
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let cores = std::thread::available_parallelism().map_or(1, usize::from).min(all.len());
+    std::thread::scope(|sc| {
+        for _ in 0..cores {
+            sc.spawn(|| {
+                while let Some(&(s, v)) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    far_tree(s, v, res);
+                }
+            });
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gen::{generate_chunks, generate_world};
+
+    /// A shape's cells drawn a box at a time (a leaf's walks to its centre
+    /// shared) are the cells it covers one by one.
+    #[test]
+    fn cover_is_material_at() {
+        let res = crate::res();
+        let mut prims = build(&GenParams::default(), None).prims;
+        for sp in [FarSpecies::Pine, FarSpecies::Birch, FarSpecies::Oak, FarSpecies::Maple, FarSpecies::Copper, FarSpecies::Lime] {
+            prims.extend(far_prims(sp, 0, res));
+        }
+        let (mut leaves, mut limbs) = (0, 0);
+        let leaf = prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(3000);
+        let limb = prims.iter().filter(|p| matches!(p.shape, Shape::Limb { .. })).take(3000);
+        for pr in leaf.chain(limb) {
+            match pr.shape {
+                Shape::Leaf { .. } => leaves += 1,
+                _ => limbs += 1,
+            }
+            let mut got = vec![];
+            pr.cover(pr.lo, pr.hi, |q, m| got.push((q, m)));
+            let mut want = vec![];
+            for z in pr.lo.z..pr.hi.z {
+                for y in pr.lo.y..pr.hi.y {
+                    for x in pr.lo.x..pr.hi.x {
+                        let q = IVec3::new(x, y, z);
+                        if let Some(m) = pr.material_at(q) {
+                            want.push((q, m));
+                        }
+                    }
+                }
+            }
+            assert_eq!(got, want);
+        }
+        assert!(leaves > 100 && limbs > 100, "{leaves} leaves, {limbs} limbs");
+    }
 
     /// The seed fixes the layout, every kind of tree grows, and a chunk made
     /// on its own (a checkpoint load) equals the same chunk of the whole world.

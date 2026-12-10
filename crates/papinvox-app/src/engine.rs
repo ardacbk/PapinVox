@@ -459,6 +459,11 @@ fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, back
         use papinvox_core::gen::{as_background, Background};
         return as_background(Background::Coarse, || Lod::build_lending(world, size, &specs, far, (available - 1).max(1), old));
     }
+    // first met one by one, the far tree models held the first levels up
+    // (12-14 s at 2.5 cm); drawn here on all cores they take 2-3 s
+    if far.is_some() {
+        papinvox_core::flora::prepare_far_trees(papinvox_core::res());
+    }
     Lod::build_lending(world, size, &specs, far, available, old)
 }
 
