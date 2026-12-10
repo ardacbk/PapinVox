@@ -132,6 +132,16 @@ away (the cleared cells go through the support search like a dig) or, with
 water in or above them, puts them out (`char`). Saves store the burning
 blocks; the digest includes them.
 
+The land made from parameters can be kept on disk between starts
+(`cache.rs`: chunks as in saves, LZ4-compressed, checksummed). The app's
+`land_cache` keeps the world and the first view's coarse levels in the
+system cache folder (`PAPINVOX_CACHE` names another, `0` turns it off),
+at most 400 MB, the least recently used files going first. The key holds
+the parameters, the generator, catalog and save format versions and the
+build of the program (its length and time), so another build never reads
+it; a file that does not match is ignored and the land made again. At 2.5
+cm a second start reaches the first view in about 6 s instead of 24-28 s.
+
 ## Saves
 
 A save (`save.rs`) is a checkpoint of one finished tick: the generator

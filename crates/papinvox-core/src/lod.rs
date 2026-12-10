@@ -151,6 +151,16 @@ pub struct LevelSpec {
     pub dims: IVec3,
 }
 
+/// A level's GPU form. Its box ends a little over the highest cells (the
+/// window's own top is a bound, often far above them): rays above the land
+/// leave it at once instead of crossing empty groups.
+fn level_grid(world: &World, spec: &LevelSpec) -> GpuGrid {
+    let top = world.chunk_coords().map(|c| (c.y + 1) * CHUNK).max().unwrap_or(0);
+    let mut dims = spec.dims;
+    dims.y = (align_up(IVec3::splat(top + 2 * CHUNK)).y - spec.origin.y).clamp(ALIGN, spec.dims.y);
+    GpuGrid::from_world(world, spec.origin / BRICK, dims / BRICK)
+}
+
 impl LevelSpec {
     fn end(&self) -> IVec3 {
         self.origin + self.dims
@@ -586,15 +596,27 @@ impl Lod {
                 Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), home, *spec, far, workers, old),
             };
             home = align_up((home + IVec3::ONE) / 2);
-            // the GPU's box ends a little over the highest cells (the
-            // window's own top is a bound, often far above them): rays above
-            // the land leave it at once instead of crossing empty groups
-            let top = world.chunk_coords().map(|c| (c.y + 1) * CHUNK).max().unwrap_or(0);
-            let mut dims = spec.dims;
-            dims.y = (align_up(IVec3::splat(top + 2 * CHUNK)).y - spec.origin.y).clamp(ALIGN, spec.dims.y);
-            let grid = GpuGrid::from_world(&world, spec.origin / BRICK, dims / BRICK);
+            let grid = level_grid(&world, spec);
             levels.push(Level { spec: *spec, world, grid });
         }
+        Self { levels }
+    }
+
+    /// The levels of these windows and their cells (as built before: see
+    /// [`crate::cache`]), their GPU forms made on all cores.
+    pub fn from_levels(levels: Vec<(LevelSpec, World)>) -> Self {
+        let levels = std::thread::scope(|s| {
+            let handles: Vec<_> = levels
+                .into_iter()
+                .map(|(spec, world)| {
+                    s.spawn(move || {
+                        let grid = level_grid(&world, &spec);
+                        Level { spec, world, grid }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("level grid")).collect()
+        });
         Self { levels }
     }
 

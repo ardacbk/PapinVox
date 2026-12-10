@@ -81,8 +81,22 @@ impl App {
         Self::from_world(params, world, gen_ms)
     }
 
+    /// [`App::with_params`], the world read from the land cache when this
+    /// build made it before (see `papinvox_app::land_cache`).
+    fn with_params_cached(params: GenParams) -> Self {
+        let t = Instant::now();
+        let (world, cache, read) = papinvox_app::land_cache::world(&params, || generate_world(&params));
+        let ms = t.elapsed().as_secs_f32() * 1000.0;
+        if read {
+            println!("world read from the land cache in {ms:.0} ms");
+        }
+        let mut app = Self::from_world(params, world, ms);
+        app.e.land_cache = cache;
+        app
+    }
+
     fn from_world(params: GenParams, world: papinvox_core::world::World, gen_ms: f32) -> Self {
-        let s = world.stats();
+        let s = world.quick_stats();
         let t = Instant::now();
         let mut e = Engine::with_chunks(world, params.chunks);
         // saves store only what changed since generation
@@ -415,13 +429,13 @@ fn main() {
         let mut app = if let Some(app) = imported {
             app
         } else if acceptance {
-            App::with_params(GenParams::acceptance(r))
+            App::with_params_cached(GenParams::acceptance(r))
         } else if trees {
-            App::with_params(GenParams::specimens(r, false))
+            App::with_params_cached(GenParams::specimens(r, false))
         } else if forest {
-            App::with_params(GenParams::forest(r))
+            App::with_params_cached(GenParams::forest(r))
         } else {
-            App::new()
+            App::with_params_cached(GenParams::at_res(r))
         };
         app.demo.looks_path = looks;
         if !is_import && acceptance && !free {

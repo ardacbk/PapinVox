@@ -1311,11 +1311,21 @@ impl World {
     /// Counts of the chunks and bricks and their memory, on all cores (a
     /// world at 2.5 cm holds two million mixed bricks: 5.8 s on one).
     pub fn stats(&self) -> WorldStats {
+        self.stats_with(true)
+    }
+
+    /// [`World::stats`] without [`WorldStats::distinct_hist`] (left empty),
+    /// which reads every cell of the mixed bricks: a few milliseconds.
+    pub fn quick_stats(&self) -> WorldStats {
+        self.stats_with(false)
+    }
+
+    fn stats_with(&self, distinct: bool) -> WorldStats {
         let chunks: Vec<&Chunk> = self.chunks.values().collect();
         let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, chunks.len().max(1));
         let part = chunks.len().div_ceil(threads).max(1);
         let parts: Vec<WorldStats> = std::thread::scope(|sc| {
-            let handles: Vec<_> = chunks.chunks(part).map(|list| sc.spawn(move || Self::stats_of(list))).collect();
+            let handles: Vec<_> = chunks.chunks(part).map(|list| sc.spawn(move || Self::stats_of(list, distinct))).collect();
             handles.into_iter().map(|h| h.join().expect("stats thread")).collect()
         });
         let mut s = WorldStats { chunks: self.chunks.len(), ..Default::default() };
@@ -1333,7 +1343,7 @@ impl World {
         s
     }
 
-    fn stats_of(chunks: &[&Chunk]) -> WorldStats {
+    fn stats_of(chunks: &[&Chunk], distinct: bool) -> WorldStats {
         let mut s = WorldStats::default();
         let mut seen: Vec<MaterialId> = Vec::new();
         for ch in chunks {
@@ -1347,6 +1357,10 @@ impl World {
                     Brick::Uniform(_) => s.uniform_bricks += 1,
                     Brick::Mixed(_) | Brick::Packed(_) => {
                         s.mixed_bricks += 1;
+                        if !distinct {
+                            s.heap_bytes += b.heap_bytes();
+                            continue;
+                        }
                         seen.clear();
                         for i in 0..CELLS_PER_BRICK {
                             let v = b.get(i);

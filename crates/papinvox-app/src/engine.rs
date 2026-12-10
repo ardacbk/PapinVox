@@ -364,6 +364,13 @@ pub struct Engine {
     lod_centre: IVec2,
     lod_job: Option<std::thread::JoinHandle<(Lod, World)>>,
     lod_source: Option<World>,
+    /// The first view's coarse levels in the land cache: where, their key,
+    /// and whether they were read from it (see [`Engine::land_cache`]).
+    lod_cache: Option<(papinvox_core::cache::Store, u64, Arc<std::sync::atomic::AtomicBool>)>,
+    /// The world was made from the parameters [`Engine::origin`] and is kept
+    /// on disk ([`crate::land_cache`]): the first view's coarse levels are
+    /// kept with it. None for a world not made so, and after a load.
+    pub land_cache: Option<crate::land_cache::LandCache>,
     lod_missed: Vec<IVec3>,
     /// The levels show land that is no longer there: built again from
     /// scratch.
@@ -559,6 +566,8 @@ impl Engine {
             lod_centre: IVec2::new(size.x, size.z) / 2,
             lod_job: None,
             lod_source: None,
+            lod_cache: None,
+            land_cache: None,
             lod_missed: Vec::new(),
             lod_stale: false,
             lod_uploads: Vec::new(),
@@ -938,6 +947,8 @@ impl Engine {
         sim.encode_bodies = true;
         self.last_edit_tick = sim.tick;
         self.sim = sim;
+        // the levels kept on disk are of the world as made
+        self.land_cache = None;
         self.walking_world = Default::default();
         match fresh {
             Some(chunks) => {
@@ -1016,6 +1027,28 @@ impl Engine {
     /// the background.
     pub fn end_loading(&mut self) {
         self.loading = false;
+        // what was made, not read, is kept for the next start (written
+        // now, not while the first view was built on every core)
+        let world = self.land_cache.as_mut().and_then(|c| c.unwritten.take().map(|w| (c.store.clone(), c.world_key, w)));
+        let lod =
+            self.lod_cache.take().filter(|c| !c.2.load(std::sync::atomic::Ordering::Relaxed)).and_then(|(store, key, _)| Some((store, key, self.lod.clone()?)));
+        if world.is_none() && lod.is_none() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            if let Some((store, key, w)) = world {
+                if let Err(e) = store.write("world", key, &papinvox_core::cache::world_bytes(&w, key)) {
+                    eprintln!("land cache: the world was not kept ({e})");
+                }
+            }
+            if let Some((store, key, lod)) = lod {
+                if let Err(e) = store.write("lod", key, &papinvox_core::cache::lod_bytes(&lod, key)) {
+                    eprintln!("land cache: the distant land was not kept ({e})");
+                }
+            }
+            println!("land kept for the next start in {:.1} s", t.elapsed().as_secs_f32());
+        });
     }
 
     /// Build distant levels on a worker when first requested and when
@@ -1250,7 +1283,28 @@ impl Engine {
         self.lod_missed.clear();
         let old = if std::mem::take(&mut self.lod_stale) { None } else { self.lod.clone() };
         let edits = self.outside.snapshot();
-        self.lod_job = Some(std::thread::spawn(move || (build_lod(&world, size, &origin, centre, background, old.as_deref(), &edits), world)));
+        // the first view of the world as made: kept on disk (see `land_cache`)
+        self.lod_cache = None;
+        if let Some(c) =
+            self.land_cache.as_ref().filter(|c| self.loading && old.is_none() && c.revision == world.revision && edits.chunk_coords().next().is_none())
+        {
+            let reach = (FAR_REACH_M * Self::cells_per_metre()) as i32;
+            let parts = [centre.x, centre.y, size.x, size.y, size.z, reach].map(i32::to_le_bytes);
+            let key = papinvox_core::cache::key(&[b"lod", &c.world_key.to_le_bytes(), &parts.concat()]);
+            self.lod_cache = Some((c.store.clone(), key, Arc::default()));
+        }
+        let cached = self.lod_cache.clone();
+        self.lod_job = Some(std::thread::spawn(move || {
+            if let Some((store, key, read)) = cached {
+                if let Some(lod) = store.read("lod", key).and_then(|b| papinvox_core::cache::lod_from_bytes(&b, key)) {
+                    read.store(true, std::sync::atomic::Ordering::Relaxed);
+                    // the land past the box drawn in fine cells meets them
+                    std::thread::spawn(|| papinvox_core::flora::prepare_far_trees(papinvox_core::res()));
+                    return (lod, world);
+                }
+            }
+            (build_lod(&world, size, &origin, centre, background, old.as_deref(), &edits), world)
+        }));
     }
 
     /// Wait until the coarse levels are built (still pictures, benchmarks).

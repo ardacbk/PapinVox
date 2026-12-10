@@ -51,6 +51,7 @@ mod engine;
 #[cfg(feature = "gamepad")]
 mod gamepad;
 mod gfx;
+pub mod land_cache;
 pub mod pad;
 pub mod saves;
 pub mod settings;
