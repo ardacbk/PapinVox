@@ -406,9 +406,10 @@ pub(crate) fn forest_shots(dir: &str) {
 }
 
 /// `--shot DIR --scene meadow`: the edge of the woods from a meadow at eye
-/// height under a warm afternoon sun ahead and to the side (the crowns lit
-/// from behind), three headings, one view from inside the woods towards the
-/// sun, and five frames of the first view half a second apart (the wind).
+/// height under a low late-afternoon sun behind the eye and to the side
+/// (the crowns lit from the side), three headings, one into the sun from
+/// the meadow, one view from inside the woods towards the sun, and five
+/// frames of the first view half a second apart (the wind).
 /// The same spot is found again from the seed, so the set can be compared
 /// across changes.
 pub(crate) fn meadow_shots(dir: &str) {
@@ -464,8 +465,9 @@ pub(crate) fn meadow_shots(dir: &str) {
     let eye = spot + Vec3::Y * 1.7 * m;
     let to_woods = Vec3::new(woods.x - eye.x, 0.0, woods.z - eye.z).normalize_or(Vec3::X);
     let az = to_woods.z.atan2(to_woods.x);
-    // the sun 38° up, 40° to the right of the woods
-    let (sa, el) = (az + 0.7, 38f32.to_radians());
+    // the sun 15° up (the game's starting hour), behind the eye and to the
+    // right: the crowns lit from the side, their shadows long on the meadow
+    let (sa, el) = (az + std::f32::consts::PI - 0.9, papinvox_render::sun_at(papinvox_render::DEFAULT_HOUR).y.asin());
     let sun = Vec3::new(sa.cos() * el.cos(), el.sin(), sa.sin() * el.cos());
     app.e.settings.sun_dir = sun;
     // a summer sky with a few clouds
@@ -476,7 +478,12 @@ pub(crate) fn meadow_shots(dir: &str) {
         let a = az + yaw;
         Camera::look_at(eye, eye + Vec3::new(a.cos(), pitch, a.sin()), 75.0)
     };
-    let views = [("a_cayir_orman", look(0.0, 0.3)), ("b_sol", look(-0.45, 0.22)), ("c_sag", look(0.45, 0.22))];
+    let views = [
+        ("a_cayir_orman", look(0.0, 0.3)),
+        ("b_sol", look(-0.45, 0.22)),
+        ("c_sag", look(0.45, 0.22)),
+        ("f_gunese_karsi", look(std::f32::consts::PI - 0.9, 0.12)),
+    ];
     for (name, cam) in &views {
         st.take(&mut app, &format!("{dir}/{name}"), cam);
     }

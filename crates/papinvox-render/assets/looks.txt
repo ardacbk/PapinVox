@@ -15,16 +15,16 @@
 gradient stone_g  = 0 #57524e, 0.5 #6b6866, 1 #87837d
 gradient beds_g   = 0 #4d413c, 0.38 #665047, 0.46 #93684e, 0.70 #ad8563, 1 #b99b77
 gradient dirt_g   = 0 #4f321d, 0.45 #6b4529, 1 #8f6039
-gradient grass_g  = 0 #386a0c, 0.5 #578e12, 1 #82b41e
+gradient grass_g  = 0 #2a560a, 0.5 #4a7e10, 1 #74a61a
 gradient sand_g   = 0 #b9a273, 0.5 #ccb787, 1 #e2cf9f
 gradient bark_g   = 0 #5a3218, 0.6 #7c4a26, 1 #a06a3a
-gradient leaf_g   = 0 #4a5c10, 0.45 #6e8818, 1 #a0b42c
-gradient pink_g   = 0 #d0507c, 0.5 #ec7aa0, 1 #faaac4
-gradient copper_g = 0 #9a0e04, 0.5 #d0200a, 1 #f04818
+gradient leaf_g   = 0 #34460a, 0.45 #607a14, 1 #96aa28
+gradient pink_g   = 0 #a8365e, 0.5 #d45e86, 1 #ec8eae
+gradient copper_g = 0 #5e0802, 0.5 #b41a08, 1 #e43a12
 gradient path_g   = 0 #9d7044, 0.5 #b98853, 1 #d6a76d
 gradient pine_g   = 0 #1a3a29, 0.5 #2a5438, 1 #427248
 gradient birch_g  = 0 #4e8a0c, 0.5 #7ab818, 1 #aedc34
-gradient autumn_g = 0 #c86206, 0.45 #ec9a10, 1 #fcc830
+gradient autumn_g = 0 #8a3c04, 0.45 #d6820c, 1 #f6b624
 gradient moss_g   = 0 #346a14, 0.6 #56961e, 1 #86bc34
 gradient pbark_g  = 0 #2c1a12, 0.5 #4c2e20, 1 #72462f
 gradient rainbow  = 0 #ff6060, 0.17 #ffb860, 0.33 #ffef60, 0.5 #70ff90, 0.67 #60c8ff, 0.83 #a868ff, 1 #ff6060
@@ -82,7 +82,7 @@ look leaves_copper {
 look leaves_autumn {
     albedo = gradient(autumn_g, noise(cell, 28cm) * 0.5 + noise(cell, 9cm) * 0.40 + hash(cell) * 0.15)
 }
-gradient lime_g   = 0 #5e8212, 0.45 #94b41e, 1 #ccd83c
+gradient lime_g   = 0 #3e5a0a, 0.45 #7ea018, 1 #bed034
 look leaves_lime {
     albedo = gradient(lime_g, noise(cell, 28cm) * 0.5 + noise(cell, 9cm) * 0.35 + hash(cell) * 0.15)
 }

@@ -9,7 +9,7 @@ use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::IVec3;
 
-pub const GENERATOR_VERSION: u32 = 7; // v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
+pub const GENERATOR_VERSION: u32 = 7; // v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
 
 #[derive(Clone, Debug)]
 pub struct GenParams {

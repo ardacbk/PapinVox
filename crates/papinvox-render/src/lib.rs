@@ -34,7 +34,7 @@ pub use palette::{material_keys, trace_source};
 pub use renderer::{Renderer, UploadStats};
 pub use ripples::{MAX_IMPACTS, RIPPLE_N};
 pub use settings::{FrameSettings, Highlight};
-pub use sky::{key_light, sun_at};
+pub use sky::{key_light, sun_at, DEFAULT_HOUR};
 pub use timer::PassTimes;
 
 use gpu::*;

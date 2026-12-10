@@ -430,7 +430,7 @@ impl Menu {
                 (Action::Volume, format!("Volume {:.0}%", e.volume * 100.0)),
                 (Action::Music, format!("Music {:.0}%", e.sound.music_volume * 100.0)),
                 (Action::Sensitivity, format!("Look {:.1}x", e.controls.look_speed / 0.0025)),
-                (Action::Time, format!("Hour {:.0}", e.day.map_or(12.0, |v| v.hour))),
+                (Action::Time, format!("Hour {:.0}", e.day.map_or(papinvox_render::DEFAULT_HOUR, |v| v.hour))),
                 (Action::Clock, format!("Day cycle {}", on(e.day.is_some_and(|v| v.day_length_s > 0.0)))),
                 (Action::Rain, format!("Rain {:.0}%", s.rain * 100.0)),
                 (Action::Cloud, format!("Clouds {:.0}%", s.clouds * 100.0)),
@@ -807,11 +807,11 @@ impl Engine {
             Action::Flight => self.toggle_flight(),
             Action::Support => self.sim.support_on_place = !self.sim.support_on_place,
             Action::Time => {
-                let day = self.day.get_or_insert(DayNight::at(12.0));
+                let day = self.day.get_or_insert(DayNight::at(papinvox_render::DEFAULT_HOUR));
                 day.hour = (day.hour + 1.0).floor().rem_euclid(24.0);
             }
             Action::Clock => {
-                let day = self.day.get_or_insert(DayNight::at(12.0));
+                let day = self.day.get_or_insert(DayNight::at(papinvox_render::DEFAULT_HOUR));
                 day.day_length_s = if day.day_length_s > 0.0 { 0.0 } else { 600.0 };
             }
             Action::Rain => self.settings.rain = next_quarter(self.settings.rain),

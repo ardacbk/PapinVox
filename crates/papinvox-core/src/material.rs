@@ -343,7 +343,7 @@ fn builtin() -> Vec<Material> {
         // radiance: the colour (linear) times 5, bright enough to bloom
         Material { light: [5.0, 3.5, 1.1], hardness: 0.55, ..m(GLOW, "glow", "glowstone", [1.00, 0.85, 0.50], 2000.0, 0.8, false) },
         leaf(LEAVES_PINK, "leaves_pink", "pink leaves", srgb(226, 142, 162)),
-        leaf(LEAVES_COPPER, "leaves_copper", "copper leaves", srgb(208, 32, 10)),
+        leaf(LEAVES_COPPER, "leaves_copper", "copper leaves", srgb(180, 26, 8)),
         flower(FLOWER_YELLOW, "flower_yellow", "yellow flower", srgb(254, 211, 102)),
         flower(FLOWER_PURPLE, "flower_purple", "purple flower", srgb(175, 129, 224)),
         flower(FLOWER_CYAN, "flower_cyan", "cyan flower", srgb(124, 207, 211)),
@@ -354,7 +354,7 @@ fn builtin() -> Vec<Material> {
         wood(0.4, 20.0, m(BARK_PINE, "bark_pine", "pine bark", srgb(112, 66, 44), 550.0, 0.6, false)),
         leaf(LEAVES_PINE, "leaves_pine", "pine needles", srgb(38, 78, 52)),
         leaf(LEAVES_BIRCH, "leaves_birch", "birch leaves", srgb(122, 184, 24)),
-        leaf(LEAVES_AUTUMN, "leaves_autumn", "autumn leaves", srgb(236, 154, 16)),
+        leaf(LEAVES_AUTUMN, "leaves_autumn", "autumn leaves", srgb(214, 130, 12)),
         wood(0.05, 4.0, m(MOSS, "moss", "moss", srgb(92, 128, 50), 400.0, 0.7, false)),
         wood(0.05, 3.0, m(MUSHROOM_CAP, "mushroom_cap", "mushroom cap", srgb(192, 38, 32), 300.0, 0.5, false)),
         wood(0.05, 3.0, m(MUSHROOM_STEM, "mushroom_stem", "mushroom stem", srgb(232, 222, 196), 300.0, 0.5, false)),
@@ -374,7 +374,7 @@ fn builtin() -> Vec<Material> {
         hard(0.1, m(CHAR, "char", "char", srgb(34, 30, 28), 300.0, 0.6, false)),
         hard(0.05, m(SNOW, "snow", "snow", srgb(236, 240, 246), 400.0, 0.3, false)),
         hard(0.5, m(SANDSTONE, "sandstone", "sandstone", srgb(167, 112, 80), 2300.0, 0.75, false)),
-        leaf(LEAVES_LIME, "leaves_lime", "lime leaves", srgb(162, 196, 40)),
+        leaf(LEAVES_LIME, "leaves_lime", "lime leaves", srgb(126, 160, 24)),
         flower(FLOWER_ORANGE, "flower_orange", "orange flower", srgb(246, 128, 24)),
     ]
 }

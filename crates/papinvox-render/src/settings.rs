@@ -95,7 +95,7 @@ impl Default for FrameSettings {
             shadows: true,
             ao: true,
             max_steps: 1024 * papinvox_core::res(),
-            sun_dir: Vec3::new(0.45, 0.8, 0.3).normalize(),
+            sun_dir: crate::sun_at(crate::DEFAULT_HOUR),
             time: 0.0,
             selected: None,
             brush_radius: 0,

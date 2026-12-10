@@ -756,7 +756,9 @@ fn sealing_a_room_cuts_skylight_but_glowing_stone_lights_the_floor() {
     let lamp = floor_light(&mut engine);
     eprintln!("floor RGB mean with bloom off: open {open}, canopy {canopy}, doorway {doorway}, sealed {sealed}, glowing stone {lamp}");
     assert!(sealed >= 12 && sealed < open / 5 && doorway > sealed + 5 && doorway < open && lamp > sealed + 10);
-    assert!(canopy > sealed + 35 && canopy < open, "foliage transmits sky fill and casts a direct sun shadow");
+    // (the display grade sinks the shade towards deep tones: a canopy's
+    // floor stays over three times as bright as a sealed room's)
+    assert!(canopy > sealed + 25 && canopy > 3 * sealed && canopy < open, "foliage transmits sky fill and casts a direct sun shadow");
 }
 
 #[test]

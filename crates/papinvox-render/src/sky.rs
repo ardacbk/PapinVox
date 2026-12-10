@@ -13,13 +13,18 @@ pub fn key_light(sun: Vec3) -> (Vec3, Vec3, f32) {
     let night = 1.0 - ss(-0.25, 0.05, s.y);
     if s.y > -0.05 {
         let day = ss(-0.05, 0.12, s.y);
-        let col = Vec3::new(3.6, 2.45, 1.35).lerp(Vec3::new(3.6, 3.08, 2.35), ss(0.12, 0.65, s.y)) * day;
+        // (a low sun: weaker, orange-gold, through more air)
+        let col = Vec3::new(2.7, 1.75, 0.9).lerp(Vec3::new(3.6, 3.08, 2.35), ss(0.12, 0.65, s.y)) * day;
         (s, col, night)
     } else {
         let moon = -s;
         (moon, Vec3::new(0.20, 0.26, 0.42) * ss(0.0, 0.25, moon.y), night)
     }
 }
+
+/// The hour a world starts at while no day cycle runs: late afternoon,
+/// the sun about 15° up, its light warm and low through the trees.
+pub const DEFAULT_HOUR: f32 = 16.75;
 
 /// Direction of the sun at `hour` (0..24, local solar time): it rises in
 /// the east (+x) at 6, stands 55° high in the south (+z) at noon and sets

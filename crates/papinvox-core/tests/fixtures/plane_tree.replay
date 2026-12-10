@@ -1,3 +1,3 @@
-# seed 1337 gen-v6 place-support=0 res=4
+# seed 1337 gen-v7 place-support=0 res=4
 # voxel-engine replay v1
-20 0 edit 1 0 box 4400 86 196 4520 94 316
+20 0 edit 1 0 box 5960 86 196 6080 94 316

@@ -1145,8 +1145,12 @@ impl Renderer {
         let bloom_on = s.bloom && s.debug_mode == 0;
         // Leave headroom for sunlit leaves and snow before the display
         // curve compresses them. Moonlight and debug colours retain their
-        // reference exposure.
-        let exposure = if s.debug_mode == 0 { 1.0 / (1.0 + 0.85 * sun.y.max(0.0)) } else { 1.0 };
+        // reference exposure. A low sun is not exposed up to midday
+        // brightness: late afternoon stays dim and golden, its light
+        // shafts standing out against the shade.
+        let up = ((sun.y + 0.05) / 0.17).clamp(0.0, 1.0);
+        let lift = sun.y.max(0.4 * up * up * (3.0 - 2.0 * up));
+        let exposure = if s.debug_mode == 0 { 1.0 / (1.0 + 0.85 * lift) } else { 1.0 };
         // an upscaled image: sharpened back a little (VOX_SHARPEN overrides)
         let upscaled = taa_on && self.internal_size != self.output_size;
         let sharpen = if upscaled { sharpen_for(self.render_scale) } else { 0.0 };

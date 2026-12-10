@@ -1285,7 +1285,11 @@ fn sun_light(sun: vec3<f32>) -> vec3<f32> {
 // Light from the sky on a face whose normal points `up` (0 = down, 1 = up):
 // blue, weaker than the sun so that sunlit faces stand out; a dim blue at night.
 fn sky_fill(up: f32) -> vec3<f32> {
-    let day = mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+    var day = mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+    // late in the day the sky gives less light, and warmer: what the low
+    // sun misses goes deep
+    let low = 1.0 - smoothstep(0.12, 0.6, P.sky_sun.y);
+    day *= mix(vec3<f32>(1.0), vec3<f32>(0.85, 0.75, 0.66), low);
     let night = mix(vec3<f32>(0.012, 0.015, 0.026), vec3<f32>(0.030, 0.042, 0.080), up);
     return mix(night, day, day_amount()) * (1.0 - 0.3 * P.lights_f.w);
 }
@@ -1939,9 +1943,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let bounce = vec3<f32>(0.16, 0.13, 0.08) * down * day_amount();
             // A low neutral floor keeps silhouettes readable in sealed rooms.
             let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-            let diffuse_up = select(up, mix(up, 0.65, 0.5), foliage);
-            // (under cover the light comes through leaves and off the ground: warm, green-gold)
-            let ambient = (sky_fill(diffuse_up) + bounce) * sky_amount + vec3<f32>(0.125, 0.115, 0.075) * (1.0 - sky_amount);
+            // (a cluster's underside stays darker than its top)
+            let diffuse_up = select(up, mix(up, 0.6, 0.25), foliage);
+            // (under cover the light comes through leaves and off the ground: warm, green-gold, dim)
+            let ambient = (sky_fill(diffuse_up) + bounce) * sky_amount + vec3<f32>(0.11, 0.10, 0.065) * (1.0 - sky_amount);
             var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * 1.1;
             // Sunlight through the leaves: a crown lit from behind glows in
             // its own deepened colour, most near its sunlit side and when
@@ -1952,7 +1957,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (depth_m < 0.0) { depth_m = select(0.0, 0.5, shadow < 0.5); }
                 let fwd = pow(max(dot(dir, sun), 0.0), 2.0);
                 let lit_face = ndl * shadow;
-                through = sun_light(sun) * exp(-depth_m * 0.5) * (0.3 + 2.4 * fwd) * (1.0 - 0.6 * lit_face) * cloud_shadow(hp);
+                through = sun_light(sun) * exp(-depth_m * 0.6) * (0.12 + 2.4 * fwd) * (1.0 - 0.6 * lit_face) * cloud_shadow(hp);
             }
             // light from glowing cells nearby (not on the glowing cells themselves)
             let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
@@ -2010,7 +2015,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // colour on the way: a shaded leaf is deep red or deep green, not grey.
             if (foliage) {
                 let own = albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 0.02);
-                light += ambient * ao * (own - vec3<f32>(0.35)) * 0.5 * (1.0 - 0.5 * sky_amount);
+                light += ambient * ao * (own - vec3<f32>(0.5)) * 0.35 * (1.0 - 0.5 * sky_amount);
             }
             col = albedo * light + emission;
             // (twice through leaf: the colour deepens, the brightest channel stays)
@@ -2188,7 +2193,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // a warm, gold-green haze in the middle distance (pollen and dust in
         // the summer air, lit by the sun); far off the air turns blue again
         let warm = smoothstep(8.0, 40.0, metres) * (1.0 - smoothstep(150.0, 700.0, metres)) * 0.2 * sky_amount * day_amount();
-        let haze = vec3<f32>(0.78, 0.70, 0.40) * (0.45 + 0.6 * max(sun.y, 0.0));
+        // (late in the day: deeper gold, towards orange)
+        let late = 1.0 - smoothstep(0.12, 0.6, sun.y);
+        let haze = mix(vec3<f32>(0.78, 0.70, 0.40), vec3<f32>(0.80, 0.55, 0.28), late) * (0.45 + 0.6 * max(sun.y, 0.0));
         col = mix(col, haze, warm);
         defer_w *= (1.0 - dot(scatter, vec3<f32>(0.2126, 0.7152, 0.0722))) * (1.0 - warm);
     }
@@ -2444,8 +2451,10 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
     let cs = dot(dir, sun);
     // a sharp glow round the sun on a narrower forward lobe
     let phase = 0.03 * 0.0795775 + 0.8 * phase_hg(cs, 0.85) + 0.17 * phase_hg(cs, 0.4);
-    // (pollen and dust in the woods: a golden haze)
-    let scatter = sun_light(sun) * vec3<f32>(1.0, 0.86, 0.46) * phase * HAZE_PER_M * d_m;
+    // (pollen and dust in the woods: a golden haze; late in the day the
+    // low light crosses more of it on its way down, the shafts stand out)
+    let late = 1.0 - smoothstep(0.12, 0.6, sun.y);
+    let scatter = sun_light(sun) * mix(vec3<f32>(1.0, 0.86, 0.46), vec3<f32>(1.0, 0.74, 0.36), late) * phase * HAZE_PER_M * d_m * (1.0 + 1.3 * late);
     // the most the shafts could add (lit all the way): looking away from the
     // sun that is too little to see, and the walk is skipped
     let most = scatter.r;
@@ -2459,8 +2468,13 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
         // denser near the eye, where the shafts are largest on screen
         let x = (f32(i) + jit) / n;
         let t = t_end * x * x;
-        let w = exp(-HAZE_PER_M * t * cell_m) * 2.0 * x / n;
-        lit += sun_lit(f, o + dir * t) * w;
+        let p = o + dir * t;
+        // the haze gathers low, near the ground under the trees, and thins
+        // overhead (the eye stands about 1.7 m up)
+        let above = (p.y - o.y) * cell_m;
+        let dense = clamp(exp(-above / 6.0), 0.35, 1.8);
+        let w = exp(-HAZE_PER_M * t * cell_m) * 2.0 * x / n * dense;
+        lit += sun_lit(f, p) * w;
     }
     return scatter * lit * smoothstep(0.012, 0.04, most);
 }

@@ -218,12 +218,12 @@ impl Game for Demo {
             KeyCode::KeyJ => s.shafts = !s.shafts,
             KeyCode::KeyN => s.bloom = !s.bloom,
             KeyCode::KeyT | KeyCode::KeyY => {
-                let day = e.day.get_or_insert(DayNight::at(10.0));
+                let day = e.day.get_or_insert(DayNight::at(papinvox_render::DEFAULT_HOUR));
                 day.hour = (day.hour + if code == KeyCode::KeyT { -0.5 } else { 0.5 }).rem_euclid(24.0);
                 e.status = format!("{:02}:{:02}", day.hour as u32, (day.hour.fract() * 60.0) as u32);
             }
             KeyCode::KeyU => {
-                let day = e.day.get_or_insert(DayNight::at(10.0));
+                let day = e.day.get_or_insert(DayNight::at(papinvox_render::DEFAULT_HOUR));
                 day.day_length_s = if day.day_length_s > 0.0 { 0.0 } else { DAY_LENGTH_S };
                 e.status = if day.day_length_s > 0.0 { format!("the day runs ({} min a day)", DAY_LENGTH_S / 60.0) } else { "the clock stands still".into() };
             }

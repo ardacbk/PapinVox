@@ -42,10 +42,12 @@ fn tonemap(c: vec3<f32>) -> vec3<f32> {
     let l = luma(c);
     let lm = aces(vec3<f32>(l)).x;
     var hue = c * (lm / max(l, 1e-5));
-    // over the top: towards white, not clipped per channel
+    // over the top: towards white, not clipped per channel, but slowly: a
+    // sunlit red leaf stays red (whitening it early reads as pastel)
     let over = max(max(hue.r, max(hue.g, hue.b)) - 1.0, 0.0);
-    hue = mix(hue, vec3<f32>(lm), clamp(over, 0.0, 1.0));
-    return mix(aces(c), min(hue, vec3<f32>(1.0)), 0.65);
+    hue = mix(hue, vec3<f32>(lm), clamp(over * 0.3, 0.0, 1.0));
+    hue = hue / max(max(hue.r, max(hue.g, hue.b)), 1.0);
+    return mix(aces(c), hue, 0.8);
 }
 
 // Lift the colour of what is greyish, leave what is already vivid.
@@ -84,29 +86,36 @@ fn sharpen(px: vec2<i32>, k: f32) -> vec3<f32> {
     return t / (vec3<f32>(1.0) - t);
 }
 
-// The look of the picture, after tone mapping: a warm white balance, rich
-// colour that keeps its saturation down into the shadows (a shaded leaf is
-// deep red or deep green, not grey), and a gentle S-curve. Vibrance does
-// most of the lift, so what is already vivid does not burn out.
+// The look of the picture, after tone mapping: a warm white balance, a
+// wide range of values (shade goes deep, not grey: a shaded leaf is dark
+// red or dark olive, keeping its hue and saturation) and only a little
+// extra colour, for what is greyish. Lifting saturation across the board
+// with a narrow value range reads as poster paint.
 fn grade(c_in: vec3<f32>) -> vec3<f32> {
     var c = max(c_in, vec3<f32>(0.0));
     // warm in the shadows and midtones, near neutral in the highlights (the
     // sky keeps its blue)
-    c *= mix(vec3<f32>(1.06, 1.0, 0.8), vec3<f32>(1.0, 1.0, 0.97), smoothstep(0.25, 0.8, luma(c)));
+    c *= mix(vec3<f32>(1.05, 1.0, 0.84), vec3<f32>(1.0, 1.0, 0.97), smoothstep(0.25, 0.8, luma(c)));
     let l = luma(c);
     let mx = max(c.r, max(c.g, c.b));
     let mn = min(c.r, min(c.g, c.b));
     let sat = (mx - mn) / max(mx, 1e-4);
-    // saturation 1.25x everywhere, up to 1.25 + 0.55 for what is greyish
-    let k = 1.25 + 0.55 * (1.0 - sat) * (1.0 - sat);
+    // saturation 1.05x, up to 1.05 + 0.3 for what is greyish
+    let k = 1.05 + 0.3 * (1.0 - sat) * (1.0 - sat);
     c = max(mix(vec3<f32>(l), c, k), vec3<f32>(0.0));
     // keep the hue when a channel went over the top
     let over = max(c.r, max(c.g, c.b));
     c = select(c, c / over, over > 1.0);
-    // S-curve on the display values (about gamma 2.2)
-    let g = pow(c, vec3<f32>(1.0 / 2.2));
-    let s = g * g * (3.0 - 2.0 * g);
-    return pow(mix(g, s, 0.22), vec3<f32>(2.2));
+    // contrast on the brightness alone (about gamma 2.2), the colour scaled
+    // with it: the dark half sinks, the highlights stay
+    let g = pow(max(luma(c), 1e-5), 1.0 / 2.2);
+    // (the darkest stays: a sealed room keeps a readable floor)
+    let deep = mix(pow(g, 1.15), g, smoothstep(0.5, 1.0, g) + 1.0 - smoothstep(0.03, 0.2, g));
+    let s = deep * deep * (3.0 - 2.0 * deep);
+    let g2 = mix(deep, s, 0.12 * smoothstep(0.03, 0.2, g));
+    c *= pow(g2 / g, 2.2);
+    let top = max(c.r, max(c.g, c.b));
+    return select(c, c / top, top > 1.0);
 }
 
 @fragment

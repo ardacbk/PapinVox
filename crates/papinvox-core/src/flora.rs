@@ -310,7 +310,7 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
     let mut crowns: Vec<(Vec3, f32, f32)> = vec![];
     // branches the twigs grow from: (from, to)
     let mut wood: Vec<(Vec3, Vec3)> = vec![];
-    let crown_base = (range(rng, 1.2, 1.8) + woods * 0.5) * m * age;
+    let crown_base = (range(rng, 1.6, 2.2) + woods * 0.5) * m * age;
     match form {
         MapleForm::Upright | MapleForm::OneSided(_) => {
             let open = if let MapleForm::OneSided(o) = form { Some(o) } else { None };
@@ -400,14 +400,14 @@ fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood
             if d.y < -0.85 {
                 continue; // the underside stays open
             }
-            let u = 1.0 - 0.65 * rng.f32() * rng.f32();
+            let u = 1.0 - 0.8 * rng.f32() * rng.f32();
             // the lower half of the crown hangs: its outer clusters droop
             // further down and out, the crown's skirt reaching for the ground
             let droop = (-d.y).max(0.0) * (1.0 - d.y * d.y).max(0.0) * 0.25 + (-d.y).max(0.0) * 0.15;
             let p = c + Vec3::new(d.x * rh * (1.0 + 0.12 * droop), d.y * rv * (1.0 + droop), d.z * rh * (1.0 + 0.12 * droop)) * u;
             // open patches about a metre and a half across
             let gap = noise3(gap_seed, p / (1.5 * m));
-            if gap < 0.44 && u > 0.8 {
+            if gap < 0.5 && u > 0.78 {
                 continue;
             }
             // the nearest branch
@@ -422,9 +422,17 @@ fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood
                 }
             }
             let q = best.1;
-            // (a stalk coloured like its leaves: dark sticks all over the
-            // crown would read as hair)
-            b.push(Shape::Limb { a: q, b: p, ra: 0.01 * m, rb: 0.008 * m }, leaf, Rule::Fill, Extra::None);
+            // a twig of bark off the branch, at most half a metre, then a
+            // leaf stalk on to the cluster: through the shell's open
+            // patches the wood reads as the tree's branches, not as more
+            // leaf, and the twigs do not fan out as dark bristles to every
+            // cluster. (Solid: unbroken from the branch, held by it.)
+            let len = q.distance(p);
+            let near = q + (p - q) * ((0.5 * m).min((len - 0.12 * m).max(0.0)) / len.max(1e-3));
+            // (a knot a cell and a half round where it leaves the branch:
+            // two thin slanting lines need not share a cell where they meet)
+            b.push(Shape::Limb { a: q, b: near, ra: (0.012 * m).max(1.5), rb: 0.009 * m }, LOG, Rule::Solid, Extra::None);
+            b.push(Shape::Limb { a: near, b: p, ra: 0.008 * m, rb: 0.008 * m }, leaf, Rule::Fill, Extra::None);
             let out = (p - c).normalize_or(up);
             cluster(b, rng, p, out, leaf);
         }
@@ -794,7 +802,9 @@ fn flower(b: &mut Builder, rng: &mut Rng, foot: Vec3, kind: u32) {
         // a round head, at least a cell thick, so it always meets the stem
         b.push(Shape::Blob { c: top, r: Vec3::new(pr, (pr * 0.6).max(0.75), pr), rough: 0.25, dome: false }, mat, Rule::Fill, Extra::None);
         if let Some(cm) = centre {
-            b.push(Shape::Cell((top + Vec3::Y * 0.5).floor().as_ivec3()), cm, Rule::Solid, Extra::None);
+            // (over its own head, never over wood: a twig hanging down to the
+            // flowers would be cut in two)
+            b.push(Shape::Cell((top + Vec3::Y * 0.5).floor().as_ivec3()), cm, Rule::Reed, Extra::None);
         }
     };
     match kind {
@@ -1114,7 +1124,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             // in the meadows and on into the edge of the woods
             let meadow = smoothstep(0.62, 0.34, forest(x, z));
             let drift = smoothstep(0.38, 0.66, fbm(p.seed ^ 0xF11, x / 60.0, z / 60.0, 2));
-            let chance = meadow * drift * 0.7 + 0.03;
+            let chance = meadow * drift * 1.0 + 0.045;
             if unit(h) >= chance {
                 continue;
             }
@@ -1130,8 +1140,8 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             // drifts of one kind, mostly red, orange and pink
             const KINDS: [u32; 12] = [2, 2, 2, 5, 5, 7, 7, 4, 6, 1, 3, 0];
             let kind = KINDS[((value_noise(p.seed ^ 0xF12, x / 45.0, z / 45.0) * 12.0) as usize).min(11)];
-            // a clump of one to three heads
-            let heads = 1 + (rng.next_u32() % 3) as usize;
+            // a clump of two to four heads
+            let heads = 2 + (rng.next_u32() % 3) as usize;
             for i in 0..heads {
                 let off = if i == 0 { Vec3::ZERO } else { dir(rng.f32() * TAU, 0.0) * range(&mut rng, 0.05, 0.1) * b.m };
                 let (fx, fz) = ((cx as f32 + 0.5 + off.x) as i32, (cz as f32 + 0.5 + off.z) as i32);
