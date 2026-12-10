@@ -17,8 +17,8 @@ use crate::flora::{far_tree, FarSpecies, FAR_VARIANTS};
 use crate::gen::{relief, small_world, stream_at_f, GenParams, Scene, StreamAt};
 use crate::lod::FarTerrain;
 use crate::material::ids::{
-    BARK_BIRCH, BARK_PINE, BARK_PLANE, DIRT, GRASS, GRAVEL, LEAVES, LEAVES_AUTUMN, LEAVES_BIRCH, LEAVES_COPPER, LEAVES_PINE, LOG, SAND, SANDSTONE, SNOW, STONE,
-    WATER,
+    BARK_BIRCH, BARK_PINE, BARK_PLANE, DIRT, GRASS, GRAVEL, LEAVES, LEAVES_AUTUMN, LEAVES_BIRCH, LEAVES_COPPER, LEAVES_LIME, LEAVES_PINE, LOG, SAND, SANDSTONE,
+    SNOW, STONE, WATER,
 };
 use crate::rng::{hash2, value_noise};
 use crate::world::{Brick, Chunk, MaterialId, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
@@ -110,6 +110,7 @@ fn kind(h: u32, y: f32, stand: f32) -> (bool, MaterialId, MaterialId) {
         ..=23 => (BARK_PLANE, LEAVES_COPPER),
         24..=37 => (LOG, LEAVES_AUTUMN),
         38..=54 => (BARK_BIRCH, LEAVES_BIRCH),
+        55..=72 => (LOG, LEAVES_LIME),
         _ => (LOG, LEAVES),
     };
     (false, wood, leaf)
@@ -239,6 +240,7 @@ impl FarLand {
             LEAVES_BIRCH => FarSpecies::Birch,
             LEAVES_AUTUMN => FarSpecies::Maple,
             LEAVES_COPPER => FarSpecies::Copper,
+            LEAVES_LIME => FarSpecies::Lime,
             _ => FarSpecies::Oak,
         };
         Some(Tree { x, z, y, species, seed: h })
@@ -578,7 +580,7 @@ mod tests {
     #[test]
     fn far_trees_fit_their_bounds_and_agree_across_levels() {
         for res in [1, 4] {
-            for species in [FarSpecies::Pine, FarSpecies::Birch, FarSpecies::Oak, FarSpecies::Maple, FarSpecies::Copper] {
+            for species in [FarSpecies::Pine, FarSpecies::Birch, FarSpecies::Oak, FarSpecies::Maple, FarSpecies::Copper, FarSpecies::Lime] {
                 for v in 0..FAR_VARIANTS {
                     let t = std::time::Instant::now();
                     let tree = far_tree(species, v, res);
@@ -601,6 +603,7 @@ mod tests {
                         FarSpecies::Oak => LEAVES,
                         FarSpecies::Maple => LEAVES_AUTUMN,
                         FarSpecies::Copper => LEAVES_COPPER,
+                        FarSpecies::Lime => LEAVES_LIME,
                     };
                     // a crown at every level whose cells are under a quarter of the tree
                     for (k, lv) in tree.levels.iter().enumerate().filter(|(k, _)| 4 << k <= tall) {

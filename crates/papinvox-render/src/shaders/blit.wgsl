@@ -84,6 +84,31 @@ fn sharpen(px: vec2<i32>, k: f32) -> vec3<f32> {
     return t / (vec3<f32>(1.0) - t);
 }
 
+// The look of the picture, after tone mapping: a warm white balance, rich
+// colour that keeps its saturation down into the shadows (a shaded leaf is
+// deep red or deep green, not grey), and a gentle S-curve. Vibrance does
+// most of the lift, so what is already vivid does not burn out.
+fn grade(c_in: vec3<f32>) -> vec3<f32> {
+    var c = max(c_in, vec3<f32>(0.0));
+    // warm in the shadows and midtones, near neutral in the highlights (the
+    // sky keeps its blue)
+    c *= mix(vec3<f32>(1.06, 1.0, 0.8), vec3<f32>(1.0, 1.0, 0.97), smoothstep(0.25, 0.8, luma(c)));
+    let l = luma(c);
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    let sat = (mx - mn) / max(mx, 1e-4);
+    // saturation 1.25x everywhere, up to 1.25 + 0.55 for what is greyish
+    let k = 1.25 + 0.55 * (1.0 - sat) * (1.0 - sat);
+    c = max(mix(vec3<f32>(l), c, k), vec3<f32>(0.0));
+    // keep the hue when a channel went over the top
+    let over = max(c.r, max(c.g, c.b));
+    c = select(c, c / over, over > 1.0);
+    // S-curve on the display values (about gamma 2.2)
+    let g = pow(c, vec3<f32>(1.0 / 2.2));
+    let s = g * g * (3.0 - 2.0 * g);
+    return pow(mix(g, s, 0.22), vec3<f32>(2.2));
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(src, samp, in.uv).rgb;
@@ -93,6 +118,6 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // enclosed rooms readable when the sun is high outside.
     let exposure = mix(1.0, bloom_k.y, smoothstep(0.018, 0.16, luma(c)));
     c = tonemap(c * exposure);
-    c = vibrance(c, 0.05);
+    c = grade(c);
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

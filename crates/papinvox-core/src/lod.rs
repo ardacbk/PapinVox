@@ -234,8 +234,20 @@ pub fn plan_at(fine: IVec3, far: Option<(&dyn FarTerrain, i32)>, centre: IVec2) 
 /// of its eight children, so trunks and crowns keep their outline far away.
 fn thin(m: MaterialId) -> bool {
     use ids::*;
-    matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE | LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN | LEAVES_WILLOW)
-        || (m >= FIRST_CUSTOM && is_foliage(m))
+    matches!(
+        m,
+        LOG | BARK_BIRCH
+            | BARK_PINE
+            | BARK_PLANE
+            | LEAVES
+            | LEAVES_PINK
+            | LEAVES_COPPER
+            | LEAVES_PINE
+            | LEAVES_BIRCH
+            | LEAVES_AUTUMN
+            | LEAVES_WILLOW
+            | LEAVES_LIME
+    ) || (m >= FIRST_CUSTOM && is_foliage(m))
 }
 
 /// The most frequent of `m` that `keep` accepts (ties: the first), AIR if none.

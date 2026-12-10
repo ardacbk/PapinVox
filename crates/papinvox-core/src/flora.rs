@@ -35,6 +35,17 @@ enum Shape {
         dome: bool,
     },
     Cell(IVec3),
+    /// A flat cluster of leaves: an ellipsoid `r` wide and `th` thick
+    /// across its plane (normal `n`), its outline cut into `lobes` points
+    /// (a star, turned by `rot`).
+    Leaf {
+        c: Vec3,
+        n: Vec3,
+        r: f32,
+        th: f32,
+        rot: f32,
+        lobes: u8,
+    },
     /// Axis-aligned box [lo, hi) in cells (cell centres inside).
     Box {
         lo: Vec3,
@@ -91,6 +102,8 @@ pub struct Flora {
     pub toadstools: Vec<Vec3>,
     /// Maples of each growth form: upright, forked, one-sided.
     pub maple_forms: [usize; 3],
+    /// The broad-leaved trees (maples, oaks): their bases (cells) and leaves.
+    pub broadleaves: Vec<(Vec3, MaterialId)>,
 }
 
 #[inline]
@@ -147,6 +160,15 @@ impl Builder {
             Shape::Blob { c, r, .. } => ((c - r - Vec3::ONE).floor().as_ivec3(), (c + r + Vec3::ONE).ceil().as_ivec3()),
             Shape::Cell(p) => (p, p + IVec3::ONE),
             Shape::Box { lo, hi } => (lo.floor().as_ivec3(), hi.ceil().as_ivec3()),
+            Shape::Leaf { c, n, r, th, .. } => {
+                // the ellipsoid's half extent along each axis
+                let e = Vec3::new(
+                    (r * r * (1.0 - n.x * n.x) + th * th * n.x * n.x).sqrt(),
+                    (r * r * (1.0 - n.y * n.y) + th * th * n.y * n.y).sqrt(),
+                    (r * r * (1.0 - n.z * n.z) + th * th * n.z * n.z).sqrt(),
+                ) + Vec3::ONE;
+                ((c - e).floor().as_ivec3(), (c + e).ceil().as_ivec3())
+            }
         };
         self.seed = self.seed.wrapping_add(0x9E37_79B9);
         self.prims.push(Prim { shape, mat, rule, extra, seed: self.seed, lo, hi });
@@ -217,56 +239,16 @@ fn range(rng: &mut Rng, lo: f32, hi: f32) -> f32 {
     lo + (hi - lo) * rng.f32()
 }
 
-/// Broad-leaved tree: a flared trunk with roots, limbs that fork, clumps of
-/// leaves at the twig ends. Limbs that face open ground (`open`: its
-/// azimuth) grow longer.
-fn oak(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32, open: Option<f32>) {
-    let leaf = LEAVES;
-    let m = b.m;
-    let up = Vec3::Y;
-    let h = (range(rng, 1.6, 2.4) + woods * 1.1) * m;
-    let r0 = range(rng, 0.17, 0.24) * m;
-    let lean_az = rng.f32() * TAU;
-    let lean = dir(lean_az, 0.0) * range(rng, 0.05, 0.3) * m;
-    let mid = base + up * h * 0.55 + lean * 0.35 + dir(rng.f32() * TAU, 0.0) * 0.06 * m;
-    let top = base + up * h + lean;
-    b.limb(base - up * 0.3 * m, mid, r0, r0 * 0.82, LOG);
-    b.limb(mid, top, r0 * 0.82, r0 * 0.66, LOG);
-    // roots spreading over the ground
-    let roots = 4 + (rng.next_u32() % 3) as usize;
-    let az0 = rng.f32() * TAU;
-    for i in 0..roots {
-        let az = az0 + i as f32 * TAU / roots as f32 + range(rng, -0.3, 0.3);
-        let end = base + dir(az, 0.0) * range(rng, 0.45, 0.8) * m - up * 0.1 * m;
-        b.limb(base + up * 0.18 * m, end, r0 * 0.55, 0.03 * m, LOG);
-    }
-    // limbs, each forking into twigs that end in clumps of leaves
-    let limbs = 3 + (rng.next_u32() % 2) as usize;
-    let az0 = rng.f32() * TAU;
-    let spread = 1.0;
-    for i in 0..limbs {
-        let az = az0 + i as f32 * TAU / limbs as f32 + range(rng, -0.35, 0.35);
-        let el = range(rng, 0.6, 1.05);
-        let reach = open.map_or(1.0, |o| 1.0 + 0.35 * (az - o).cos().max(0.0));
-        let len = range(rng, 1.0, 1.6) * m * spread * reach;
-        let start = top - up * range(rng, 0.0, 0.3) * m;
-        let end = start + dir(az, el) * len;
-        b.limb(start, end, r0 * 0.6, r0 * 0.3, LOG);
-        let fork = start + (end - start) * 0.6;
-        for s in [-1.0f32, 1.0] {
-            let taz = az + s * range(rng, 0.5, 1.0);
-            let tel = el + range(rng, -0.2, 0.25);
-            let tl = range(rng, 0.55, 0.95) * m * spread;
-            let tend = fork + dir(taz, tel) * tl;
-            b.limb(fork, tend, r0 * 0.28, 0.025 * m, LOG);
-            let cr = range(rng, 0.55, 0.85) * m * spread;
-            b.leaves(tend + up * 0.1 * m, Vec3::new(cr, cr * 0.7, cr), leaf);
-        }
-        let cr = range(rng, 0.65, 0.95) * m * spread;
-        b.leaves(end + up * 0.15 * m, Vec3::new(cr, cr * 0.72, cr), leaf);
-    }
-    let cr = range(rng, 0.8, 1.0) * m * spread;
-    b.leaves(top + up * 0.75 * m, Vec3::new(cr, cr * 0.8, cr), leaf);
+/// Oak: a broad-leaved forest tree in green or lime leaf ([`broadleaf`]);
+/// at the edge of the woods it reaches for the open side (`open`: its
+/// azimuth), alone in the open it forks low.
+fn oak(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32, open: Option<f32>, leaf: MaterialId) {
+    let form = match open {
+        Some(o) => MapleForm::OneSided(o),
+        None if woods < 0.3 && rng.f32() < 0.5 => MapleForm::Forked,
+        None => MapleForm::Upright,
+    };
+    broadleaf(b, rng, base, leaf, woods, form, 1.0);
 }
 
 /// How a maple grew.
@@ -297,124 +279,181 @@ fn bough_of(b: &mut Builder, a: Vec3, d: Vec3, len: f32, ra: f32, rb: f32, bend:
     (mid, end)
 }
 
-/// A main limb with side shoots alternating left and right along its outer
-/// part, each ending in a clump of leaves; the tip carries the largest.
-/// Clumps sit on the shoot ends, so a stretch of the limb near the trunk
-/// stays bare and the crown breaks into masses with sky between them.
-#[allow(clippy::too_many_arguments)]
-fn maple_limb(b: &mut Builder, rng: &mut Rng, a: Vec3, d: Vec3, len: f32, r: f32, leaf: MaterialId, clump: f32) {
-    let m = b.m;
-    let up = Vec3::Y;
-    let (mid, end) = bough(b, a, d, len, r, (r * 0.35).max(0.03 * m), up * 0.3);
-    let side = Vec3::new(-d.z, 0.0, d.x).normalize_or(Vec3::X);
-    let shoots = 2 + (rng.next_u32() % 2) as usize;
-    let flip = if rng.f32() < 0.5 { 1.0 } else { -1.0 };
-    for k in 0..shoots {
-        let t = 0.45 + 0.5 * (k as f32 + range(rng, 0.2, 0.8)) / shoots as f32;
-        let at = if t < 0.5 { a + (mid - a) * (t / 0.5) } else { mid + (end - mid) * ((t - 0.5) / 0.5) };
-        let s = if k % 2 == 0 { flip } else { -flip };
-        let sd = (d * 0.5 + side * s * range(rng, 0.6, 1.0) + up * range(rng, 0.2, 0.6)).normalize();
-        let sl = len * range(rng, 0.3, 0.45) * (1.15 - t * 0.5);
-        let (_, se) = bough(b, at, sd, sl, r * 0.4, 0.02 * m, up * 0.35);
-        let cr = clump * range(rng, 0.6, 0.85);
-        b.leaves(se + up * 0.08 * m, Vec3::new(cr, cr * 0.75, cr), leaf);
-    }
-    let cr = clump * range(rng, 0.9, 1.1);
-    b.leaves(end + up * 0.12 * m, Vec3::new(cr, cr * 0.78, cr), leaf);
+/// Autumn maple in red, orange or lime leaf: a broad-leaved forest tree
+/// ([`broadleaf`]) after its growth form.
+fn maple(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f32, form: MapleForm) {
+    broadleaf(b, rng, base, leaf, woods, form, 1.0);
 }
 
-/// Autumn maple, after its growth form: the skeleton tells the form apart
-/// before any leaf does. `age` scales the height, the trunk and the limbs.
-fn maple(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f32, form: MapleForm) {
+/// A broad-leaved forest tree (maple, oak): a thick, slightly crooked trunk
+/// on spreading roots, scaffold limbs reaching for the outline of a broad,
+/// domed crown, branches off them towards it, and many hundreds of small,
+/// flat, lobed clusters of leaves filling the crown's outer shell (fewer
+/// inside), each on a twig from the nearest branch. Patches of the shell
+/// stay open, so branches and the crown's inner layers show through it.
+/// `form` sets the skeleton (see [`MapleForm`]); `size` scales the tree.
+#[allow(clippy::too_many_arguments)]
+fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f32, form: MapleForm, size: f32) {
     let m = b.m;
     let up = Vec3::Y;
-    let age = range(rng, 0.8, 1.15);
-    let r0 = range(rng, 0.12, 0.15) * m * age;
-    // roots
-    let roots = 4 + (rng.next_u32() % 2) as usize;
+    let age = range(rng, 0.88, 1.12) * size;
+    let r0 = range(rng, 0.2, 0.26) * m * age;
+    // roots spreading over the ground
+    let roots = 5 + (rng.next_u32() % 3) as usize;
     let az0 = rng.f32() * TAU;
     for i in 0..roots {
         let az = az0 + i as f32 * TAU / roots as f32 + range(rng, -0.3, 0.3);
-        let end = base + dir(az, 0.0) * range(rng, 0.35, 0.65) * m - up * 0.1 * m;
-        b.limb(base + up * 0.15 * m, end, r0 * 0.55, 0.03 * m, LOG);
+        let end = base + dir(az, 0.0) * range(rng, 0.6, 1.1) * m * age - up * 0.12 * m;
+        b.limb(base + up * 0.25 * m, end, r0 * 0.6, 0.03 * m, LOG);
     }
+    // the crown: an ellipsoid (centre, half width, half height) per leader
+    let mut crowns: Vec<(Vec3, f32, f32)> = vec![];
+    // branches the twigs grow from: (from, to)
+    let mut wood: Vec<(Vec3, Vec3)> = vec![];
+    let crown_base = (range(rng, 2.3, 3.0) + woods * 0.8) * m * age;
     match form {
-        MapleForm::Upright => {
-            // a leader to the top; limbs in a spiral, shorter towards the top
-            let h = (range(rng, 3.2, 4.0) * age + woods * 1.0) * m;
-            let lean = dir(rng.f32() * TAU, 0.0) * range(rng, 0.0, 0.12) * m;
-            let top = base + up * h + lean;
-            let mid = base + up * h * 0.5 + lean * 0.3;
-            b.limb(base - up * 0.3 * m, mid, r0, r0 * 0.75, LOG);
-            b.limb(mid, top, r0 * 0.75, r0 * 0.3, LOG);
-            let limbs = 5 + (rng.next_u32() % 3) as usize;
-            let y0 = range(rng, 0.42, 0.52) + woods * 0.1;
-            let mut az = rng.f32() * TAU;
-            for i in 0..limbs {
-                let f = i as f32 / (limbs - 1) as f32;
-                let t = y0 + (0.9 - y0) * f;
-                let at = if t < 0.5 { base + (mid - base) * (t / 0.5) } else { mid + (top - mid) * ((t - 0.5) / 0.5) };
-                let len = range(rng, 1.0, 1.3) * m * age * (1.0 - 0.55 * f);
-                let el = range(rng, 0.6, 0.9);
-                let clump = range(rng, 0.42, 0.55) * m;
-                maple_limb(b, rng, at, dir(az, el), len, r0 * 0.45, leaf, clump);
-                az += 2.4 + range(rng, -0.3, 0.3); // about the golden angle
-            }
-            let cr = range(rng, 0.45, 0.6) * m;
-            b.leaves(top + up * 0.2 * m, Vec3::new(cr, cr * 1.1, cr), leaf);
+        MapleForm::Upright | MapleForm::OneSided(_) => {
+            let open = if let MapleForm::OneSided(o) = form { Some(o) } else { None };
+            let (rh, rv) = match open {
+                None => (range(rng, 3.2, 3.8), range(rng, 3.0, 3.5)),
+                Some(_) => (range(rng, 3.4, 4.0), range(rng, 2.8, 3.2)),
+            };
+            let (rh, rv) = (rh * m * age, rv * m * age);
+            let shift = open.map_or(Vec3::ZERO, |o| dir(o, 0.0) * rh * 0.3);
+            let c = base + up * (crown_base + rv * 0.85) + shift;
+            crowns.push((c, rh, rv));
+            trunk(b, rng, base, c - shift * 0.6 + up * rv * 0.2, r0, &mut wood);
         }
         MapleForm::Forked => {
-            // low fork into a taller, steeper leader and a shorter, wider one
-            let hf = (range(rng, 0.9, 1.3) * age + woods * 0.8) * m;
-            let fork = base + up * hf + dir(rng.f32() * TAU, 0.0) * 0.05 * m;
-            b.limb(base - up * 0.3 * m, fork, r0 * 1.15, r0 * 0.95, LOG);
-            let az = rng.f32() * TAU;
-            let leaders = [
-                (az, range(rng, 0.35, 0.5), range(rng, 1.9, 2.4), 0.72),
-                (az + std::f32::consts::PI + range(rng, -0.4, 0.4), range(rng, 0.6, 0.8), range(rng, 1.4, 1.8), 0.6),
-            ];
-            for (laz, tilt, len, rk) in leaders {
-                let d = (up + dir(laz, 0.0) * tilt.tan()).normalize();
-                let len = len * m * age;
-                let (lmid, lend) = bough(b, fork, d, len, r0 * rk, r0 * rk * 0.4, up * 0.25);
-                let limbs = 2 + (rng.next_u32() % 2) as usize;
-                for k in 0..limbs {
-                    let t = range(rng, 0.45, 0.85);
-                    let at = if t < 0.5 { fork + (lmid - fork) * (t / 0.5) } else { lmid + (lend - lmid) * ((t - 0.5) / 0.5) };
-                    let side = laz + (k as f32 - 0.5) * 2.0 * range(rng, 0.8, 1.4);
-                    let ll = range(rng, 1.0, 1.4) * m * age;
-                    let el = range(rng, 0.3, 0.65);
-                    let clump = range(rng, 0.55, 0.72) * m;
-                    maple_limb(b, rng, at, dir(side, el), ll, r0 * rk * 0.5, leaf, clump);
-                }
-                let cr = range(rng, 0.65, 0.85) * m;
-                b.leaves(lend + up * 0.2 * m, Vec3::new(cr, cr * 0.8, cr), leaf);
+            // a low fork into two or three leaders, each a crown of its own
+            let fork = base + up * range(rng, 1.6, 2.3) * m * age;
+            b.limb(base - up * 0.3 * m, fork, r0 * 1.1, r0 * 0.9, LOG);
+            let leaders = 2 + (rng.next_u32() % 2) as usize;
+            let az0 = rng.f32() * TAU;
+            for k in 0..leaders {
+                let az = az0 + k as f32 * TAU / leaders as f32 + range(rng, -0.4, 0.4);
+                let (rh, rv) = (range(rng, 2.4, 2.9) * m * age, range(rng, 2.3, 2.8) * m * age);
+                let c = base + up * (crown_base + rv * 0.9) + dir(az, 0.0) * rh * 0.55;
+                crowns.push((c, rh, rv));
+                trunk(b, rng, fork, c + up * rv * 0.2, r0 * 0.68, &mut wood);
             }
-        }
-        MapleForm::OneSided(open) => {
-            // a trunk leaning out, long limbs over the open side, a short
-            // one or none towards the trees
-            let h = (range(rng, 2.0, 2.6) * age + woods * 0.8) * m;
-            let lean = dir(open, 0.0) * range(rng, 0.2, 0.4) * m;
-            let top = base + up * h + lean;
-            let mid = base + up * h * 0.5 + lean * 0.25;
-            b.limb(base - up * 0.3 * m, mid, r0, r0 * 0.8, LOG);
-            b.limb(mid, top, r0 * 0.8, r0 * 0.55, LOG);
-            let limbs = 4 + (rng.next_u32() % 2) as usize;
-            for i in 0..limbs {
-                let back = i == limbs - 1 && rng.f32() < 0.6;
-                let az = if back { open + std::f32::consts::PI + range(rng, -0.6, 0.6) } else { open + range(rng, -1.3, 1.3) };
-                let t = range(rng, 0.55, 1.0);
-                let at = if t < 0.5 { base + (mid - base) * (t / 0.5) } else { mid + (top - mid) * ((t - 0.5) / 0.5) };
-                let len = if back { range(rng, 0.6, 0.9) } else { range(rng, 1.4, 2.0) } * m * age;
-                let el = range(rng, 0.3, 0.7);
-                let clump = range(rng, 0.55, 0.75) * m;
-                maple_limb(b, rng, at, dir(az, el), len, r0 * 0.5, leaf, clump);
-            }
-            let cr = range(rng, 0.55, 0.7) * m;
-            b.leaves(top + dir(open, 0.0) * 0.3 * m + up * 0.3 * m, Vec3::new(cr, cr * 0.8, cr), leaf);
         }
     }
+    // scaffold limbs from each leader towards its crown's outline, and
+    // branches off them towards it
+    let leaders = wood.clone();
+    for (k, &(c, rh, rv)) in crowns.iter().enumerate() {
+        let (foot, top) = leaders[k];
+        let limbs = 6 + (rng.next_u32() % 3) as usize;
+        let mut az = rng.f32() * TAU;
+        for i in 0..limbs {
+            let f = (i as f32 + range(rng, 0.0, 0.6)) / limbs as f32;
+            let at = foot + (top - foot) * (0.35 + 0.55 * f);
+            let el = range(rng, -0.25, 0.35) + 0.6 * f;
+            let target = c + Vec3::new(az.cos() * el.cos() * rh, el.sin() * rv, az.sin() * el.cos() * rh) * 0.82;
+            let d = (target - at).normalize_or(up);
+            let len = (target - at).length();
+            let (mid, end) = bough(b, at, d, len, r0 * (0.5 - 0.22 * f), 0.03 * m, up * range(rng, 0.05, 0.25));
+            wood.push((at, mid));
+            wood.push((mid, end));
+            // branches off its outer part, towards the shell on either side
+            for _ in 0..5 {
+                let t = range(rng, 0.35, 0.95);
+                let from = if t < 0.5 { at + (mid - at) * (t / 0.5) } else { mid + (end - mid) * ((t - 0.5) / 0.5) };
+                let a2 = az + range(rng, -0.7, 0.7);
+                let e2 = (el + range(rng, -0.6, 0.6)).clamp(-0.5, 1.3);
+                let tgt = c + Vec3::new(a2.cos() * e2.cos() * rh, e2.sin() * rv, a2.sin() * e2.cos() * rh) * range(rng, 0.7, 0.9);
+                let d2 = (tgt - from).normalize_or(d);
+                let l2 = (tgt - from).length();
+                if l2 < 0.3 * m {
+                    continue;
+                }
+                let (m2, e2p) = bough(b, from, d2, l2, 0.025 * m, 0.012 * m, up * 0.15);
+                wood.push((from, m2));
+                wood.push((m2, e2p));
+            }
+            az += 2.4 + range(rng, -0.3, 0.3); // about the golden angle
+        }
+    }
+    leaf_shells(b, rng, &crowns, &wood[leaders.len()..], leaf, 11.0);
+}
+
+/// Clusters of leaves over the shell of each crown (centre, half width,
+/// half height), `density` per square metre of it, thinning inwards, with
+/// open patches; each on a stalk from the nearest of the branches `wood`.
+fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood: &[(Vec3, Vec3)], leaf: MaterialId, density: f32) {
+    let m = b.m;
+    let up = Vec3::Y;
+    // the leaves: clusters over each crown's shell, thinning inwards, with
+    // open patches; each on a twig from the nearest branch
+    for &(c, rh, rv) in crowns {
+        let shell = 4.0 * std::f32::consts::PI * (rh / m) * (rv / m).max(rh / m) * 0.8;
+        let n = (shell * density) as usize;
+        let gap_seed = rng.next_u32();
+        for _ in 0..n {
+            let d = loop {
+                let v = Vec3::new(range(rng, -1.0, 1.0), range(rng, -1.0, 1.0), range(rng, -1.0, 1.0));
+                if v.length_squared() <= 1.0 && v.length_squared() > 0.01 {
+                    break v.normalize();
+                }
+            };
+            if d.y < -0.55 {
+                continue; // the underside stays open
+            }
+            let u = 1.0 - 0.65 * rng.f32() * rng.f32();
+            let p = c + Vec3::new(d.x * rh, d.y * rv, d.z * rh) * u;
+            // open patches about a metre and a half across
+            let gap = noise3(gap_seed, p / (1.5 * m));
+            if gap < 0.36 && u > 0.8 {
+                continue;
+            }
+            // the nearest branch
+            let mut best = (f32::MAX, p);
+            for &(a, e) in wood {
+                let ab = e - a;
+                let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                let q = a + ab * t;
+                let dd = q.distance_squared(p);
+                if dd < best.0 {
+                    best = (dd, q);
+                }
+            }
+            let q = best.1;
+            // (a stalk coloured like its leaves: dark sticks all over the
+            // crown would read as hair)
+            b.push(Shape::Limb { a: q, b: p, ra: 0.01 * m, rb: 0.008 * m }, leaf, Rule::Fill, Extra::None);
+            let out = (p - c).normalize_or(up);
+            cluster(b, rng, p, out, leaf);
+        }
+    }
+}
+
+/// A trunk from `foot` to `top`, crooked a little and tapering from `r`; its
+/// pieces go into `wood` as one leader (foot, top).
+fn trunk(b: &mut Builder, rng: &mut Rng, foot: Vec3, top: Vec3, r: f32, wood: &mut Vec<(Vec3, Vec3)>) {
+    let m = b.m;
+    let n = 3;
+    let mut a = foot - Vec3::Y * 0.3 * m;
+    for k in 1..=n {
+        let t = k as f32 / n as f32;
+        let wobble = if k < n { dir(rng.f32() * TAU, 0.0) * range(rng, 0.05, 0.14) * m } else { Vec3::ZERO };
+        let p = foot + (top - foot) * t + wobble;
+        let (ra, rb) = (r * (1.0 - 0.6 * (t - 1.0 / n as f32)), r * (1.0 - 0.6 * t));
+        b.limb(a, p, ra, rb, LOG);
+        a = p;
+    }
+    wood.push((foot, top));
+}
+
+/// A cluster of leaves at `at` (`out`: away from the crown's centre): a
+/// flat, lobed star 40–60 cm across, facing up and out.
+fn cluster(b: &mut Builder, rng: &mut Rng, at: Vec3, out: Vec3, leaf: MaterialId) {
+    let m = b.m;
+    let r = (range(rng, 0.2, 0.3) * m).max(0.8);
+    let th = (r * range(rng, 0.26, 0.4)).max(0.9);
+    let n = (Vec3::Y * range(rng, 0.4, 1.0) + out * range(rng, 0.4, 1.0) + dir(rng.f32() * TAU, range(rng, -0.5, 0.5)) * 0.45).normalize();
+    let lobes = 5 + (rng.next_u32() % 3) as u8;
+    b.push(Shape::Leaf { c: at, n, r, th, rot: rng.f32() * TAU, lobes }, leaf, Rule::Fill, Extra::None);
 }
 
 /// Conifer: a straight trunk, tiers of drooping branches with flat sprays of
@@ -565,12 +604,16 @@ fn plane(b: &mut Builder, rng: &mut Rng, base: Vec3, hollow: bool, side: Option<
     // ends of all of them
     let limbs = 3 + (rng.next_u32() % 2) as usize;
     let laz0 = rng.f32() * TAU;
+    // leaf masses (centre, half width, half height) and the branches they grow on
+    let mut masses: Vec<(Vec3, f32, f32)> = vec![];
+    let mut wood: Vec<(Vec3, Vec3)> = vec![];
     for i in 0..limbs {
         let az = laz0 + i as f32 * TAU / limbs as f32 + range(rng, -0.3, 0.3);
         let d = dir(az, range(rng, 0.3, 0.65));
         let len = range(rng, 3.0, 4.2) * m;
         let start = top - up * range(rng, 0.0, 0.6) * m;
         let (lmid, end) = bough_of(b, start, d, len, r0 * 0.42, r0 * 0.1, up * 0.4, BARK_PLANE);
+        wood.extend([(start, lmid), (lmid, end)]);
         let flip = if rng.f32() < 0.5 { 1.0 } else { -1.0 };
         for (k, t) in [0.4f32, 0.65, 0.9].into_iter().enumerate() {
             let at = if t < 0.5 { start + (lmid - start) * (t / 0.5) } else { lmid + (end - lmid) * ((t - 0.5) / 0.5) };
@@ -578,23 +621,27 @@ fn plane(b: &mut Builder, rng: &mut Rng, base: Vec3, hollow: bool, side: Option<
             let sd = (dir(az + s * range(rng, 0.8, 1.3), 0.0) + up * range(rng, 0.25, 0.7)).normalize();
             let sl = range(rng, 1.4, 2.2) * m * (1.2 - t * 0.4);
             let (smid, se) = bough_of(b, at, sd, sl, r0 * 0.16 * (1.3 - t * 0.6), 0.025 * m, up * 0.3, BARK_PLANE);
+            wood.extend([(at, smid), (smid, se)]);
             // a twig off the side bough, for a less even outline
             let td = (sd + dir(az - s * 0.9, 0.0) * 0.8 + up * 0.3).normalize();
             let te = smid + td * sl * range(rng, 0.35, 0.5);
             b.limb(smid, te, 0.03 * m, 0.02 * m, BARK_PLANE);
+            wood.push((smid, te));
             let cr = range(rng, 0.75, 1.0) * m;
-            b.leaves(te + up * 0.1 * m, Vec3::new(cr, cr * 0.65, cr), LEAVES);
+            masses.push((te + up * 0.1 * m, cr * 1.2, cr * 0.8));
             let cr = range(rng, 0.95, 1.25) * m;
-            b.leaves(se + up * 0.15 * m, Vec3::new(cr, cr * 0.65, cr), LEAVES);
+            masses.push((se + up * 0.15 * m, cr * 1.2, cr * 0.8));
         }
         let cr = range(rng, 1.1, 1.4) * m;
-        b.leaves(end + up * 0.2 * m, Vec3::new(cr, cr * 0.65, cr), LEAVES);
+        masses.push((end + up * 0.2 * m, cr * 1.2, cr * 0.8));
     }
     // a short leader up the middle carries the top mass
     let crown = top + up * 2.4 * m + dir(rng.f32() * TAU, 0.0) * 0.3 * m;
     b.limb(top - up * 0.3 * m, crown, r0 * 0.32, 0.05 * m, BARK_PLANE);
+    wood.push((top - up * 0.3 * m, crown));
     let cr = range(rng, 1.3, 1.7) * m;
-    b.leaves(crown, Vec3::new(cr, cr * 0.6, cr), LEAVES);
+    masses.push((crown, cr * 1.2, cr * 0.75));
+    leaf_shells(b, rng, &masses, &wood, LEAVES, 9.0);
     if hollow {
         // the cavity: a shaft up the middle, rounded at the top
         let rc = r0 - 0.22 * m;
@@ -877,6 +924,8 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
     }
 
     // trees
+    let mut crowns: Vec<(Vec3, bool)> = vec![];
+    let mut broadleaves = vec![];
     let g = 26;
     for gz in 0..size.z / g {
         for gx in 0..size.x / g {
@@ -900,12 +949,14 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let woods = smoothstep(0.5, 0.68, f);
             let kind = fbm(p.seed ^ 0x5EC, x / 160.0, z / 160.0, 2);
             let high = ground as f32 / rf > 165.0;
-            let k = if (high && rng.f32() < 0.55) || rng.f32() < 0.06 {
+            // mostly broad crowns in red, orange, lime and green; birch
+            // groves, a few pines and blossoming cherries between them
+            let k = if (high && rng.f32() < 0.55) || rng.f32() < 0.05 {
                 1
-            } else if kind < 0.42 {
+            } else if kind < 0.36 {
                 2
-            } else if kind > 0.6 {
-                if rng.f32() < 0.5 {
+            } else if kind > 0.56 {
+                if rng.f32() < 0.18 {
                     3
                 } else {
                     4
@@ -913,16 +964,41 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             } else {
                 0
             };
+            // the big crowns keep room between them (from each other 5 m,
+            // from smaller trees 3 m)
+            let broad = k == 0 || k == 4;
+            if crowns.iter().any(|&(q, qb): &(Vec3, bool)| {
+                let need = if broad && qb {
+                    5.0
+                } else if broad || qb {
+                    3.0
+                } else {
+                    0.0
+                };
+                q.distance(base) < need * b.m
+            }) {
+                continue;
+            }
+            crowns.push((base, broad));
             trees[k] += 1;
             let (open_az, contrast) = open_side(x, z);
             let open = (contrast > 0.15).then_some(open_az);
+            // what falls round the tree
+            let mut fallen = LEAVES_PINK;
             match k {
-                0 => oak(&mut b, &mut rng, base, woods, open),
+                0 => {
+                    let leaf = if rng.f32() < 0.6 { LEAVES_LIME } else { LEAVES };
+                    fallen = leaf;
+                    broadleaves.push((base, leaf));
+                    oak(&mut b, &mut rng, base, woods, open, leaf)
+                }
                 1 => pine(&mut b, &mut rng, base, woods),
                 2 => birch(&mut b, &mut rng, base, woods),
                 3 => cherry(&mut b, &mut rng, base, woods),
                 _ => {
-                    let leaf = if rng.f32() < 0.6 { LEAVES_AUTUMN } else { LEAVES_COPPER };
+                    let leaf = if rng.f32() < 0.5 { LEAVES_COPPER } else { LEAVES_AUTUMN };
+                    fallen = leaf;
+                    broadleaves.push((base, leaf));
                     // deep in the woods upright; where the woods end
                     // sharply one-sided; out in the open forked
                     let form = if woods >= 0.6 {
@@ -941,15 +1017,15 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
                 }
             }
             // fallen petals and leaves around blossom and autumn trees
-            if k >= 3 {
-                let mat = if k == 3 { LEAVES_PINK } else { LEAVES_AUTUMN };
-                let n = (if k == 3 { 900.0 } else { 500.0 } * rf * rf / 16.0) as usize;
+            if k >= 3 || k == 0 {
+                let n = (if k == 3 { 900.0 } else { 1400.0 } * rf * rf / 16.0) as usize;
+                let spread = if k == 3 { 2.6 } else { 3.6 };
                 for _ in 0..n {
-                    let d = range(&mut rng, 0.0, 1.0).sqrt() * 2.6 * b.m;
+                    let d = range(&mut rng, 0.0, 1.0).sqrt() * spread * b.m;
                     let q = base + dir(rng.f32() * TAU, 0.0) * d;
                     let (h, t) = column(p, q.x as i32, q.z as i32);
                     if t == GRASS {
-                        b.cell(IVec3::new(q.x as i32, h, q.z as i32), mat);
+                        b.cell(IVec3::new(q.x as i32, h, q.z as i32), fallen);
                     }
                 }
             }
@@ -1062,7 +1138,9 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
         }
     }
 
-    index(p, b.prims, trees, maple_forms, toadstools, hollows, willows)
+    let mut f = index(p, b.prims, trees, maple_forms, toadstools, hollows, willows);
+    f.broadleaves = broadleaves;
+    f
 }
 
 /// Shapes per chunk column, in list order.
@@ -1086,7 +1164,7 @@ fn index(
             }
         }
     }
-    Flora { prims, cols, nx, trees, toadstools, maple_forms, hollows, willows }
+    Flora { prims, cols, nx, trees, toadstools, maple_forms, hollows, willows, broadleaves: vec![] }
 }
 
 /// What the specimen scene shows, left to right (see [`specimens`]).
@@ -1116,6 +1194,8 @@ pub fn specimen_width(i: usize) -> i32 {
     match i {
         15 | 16 => 130,
         17 => 90,
+        // the broad crowns
+        0..=12 => 100,
         _ => 70,
     }
 }
@@ -1160,7 +1240,7 @@ fn specimen(b: &mut Builder, p: &GenParams, i: usize) -> Vec3 {
             let form = [MapleForm::Upright, MapleForm::Forked, MapleForm::OneSided(0.0)][i / 4];
             maple(b, &mut rng, base, leaf, 0.0, form);
         }
-        12 => oak(b, &mut rng, base, 0.0, None),
+        12 => oak(b, &mut rng, base, 0.0, None, LEAVES_LIME),
         13 => pine(b, &mut rng, base, 0.0),
         14 => cherry(b, &mut rng, base, 0.0),
         // the hollow one's doorway faces the camera (-z: the fourth side)
@@ -1223,6 +1303,28 @@ const AIR_ID: MaterialId = crate::world::AIR;
 const MIN_LIMB_R: f32 = 0.87;
 
 impl Prim {
+    /// Whether point `p` is inside this leaf cluster's star.
+    #[inline]
+    fn leaf_has(&self, p: Vec3) -> bool {
+        let Shape::Leaf { c, n, r, th, rot, lobes } = self.shape else { return false };
+        let d = p - c;
+        let y = d.dot(n);
+        let flat = d - n * y;
+        let rho2 = flat.length_squared();
+        let yy = (y / th) * (y / th);
+        if yy + rho2 / (r * r) > 1.0 {
+            return false;
+        }
+        // the angle round the normal, from a fixed axis in the plane
+        let u = if n.y.abs() < 0.9 { n.cross(Vec3::Y).normalize() } else { n.cross(Vec3::X).normalize() };
+        let v = n.cross(u);
+        let phi = flat.dot(v).atan2(flat.dot(u));
+        // broad lobes with pointed tips and deep notches, like a maple leaf
+        let lobe = (0.5 * lobes as f32 * (phi - rot)).cos().abs();
+        let rr = r * (0.42 + 0.58 * lobe * lobe.sqrt());
+        yy + rho2 / (rr * rr) <= 1.0
+    }
+
     /// The material this shape puts in cell `q`, if it covers it.
     #[inline]
     fn material_at(&self, q: IVec3) -> Option<MaterialId> {
@@ -1242,6 +1344,28 @@ impl Prim {
                     if pc.y - near.y > rad * 0.35 && noise3(self.seed, pc / (0.6 * rad + 1.0)) > th {
                         return Some(m);
                     }
+                }
+                Some(self.mat)
+            }
+            Shape::Leaf { c, .. } => {
+                // every cell on a straight walk (one axis at a time) to the
+                // centre cell must be in the leaf too, so it all hangs
+                // together face to face: no lobe tip ever comes loose
+                let home = c.floor().as_ivec3();
+                let mut p = q;
+                while p != home {
+                    if !self.leaf_has(p.as_vec3() + Vec3::splat(0.5)) {
+                        return None;
+                    }
+                    let d = home - p;
+                    let a = d.abs();
+                    p += if a.x >= a.y && a.x >= a.z {
+                        IVec3::X * d.x.signum()
+                    } else if a.y >= a.z {
+                        IVec3::Y * d.y.signum()
+                    } else {
+                        IVec3::Z * d.z.signum()
+                    };
                 }
                 Some(self.mat)
             }
@@ -1287,6 +1411,8 @@ pub(crate) enum FarSpecies {
     Maple,
     /// Maple in copper leaf.
     Copper,
+    /// Broad-leaved tree in lime leaf.
+    Lime,
 }
 
 /// Shapes of each far kind (each is also drawn mirrored, four ways).
@@ -1316,7 +1442,9 @@ pub(crate) struct FarTree {
 /// cells of `res`): a little larger than the landscape's trees, as the far
 /// land's trees have room to grow.
 fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
-    let scale = 1.15 + 0.35 * v as f32 / (FAR_VARIANTS - 1) as f32;
+    let k = v as f32 / (FAR_VARIANTS - 1) as f32;
+    // (the broad crowns are already as wide as the far land allows)
+    let scale = if matches!(species, FarSpecies::Pine | FarSpecies::Birch) { 1.15 + 0.35 * k } else { 1.0 + 0.15 * k };
     let mut b = Builder { prims: vec![], m: 10.0 * res as f32 * scale, seed: 0, bare: false };
     let tag = species as u32;
     let mut rng = Rng::new(hash2(0xFA77_EE50 ^ tag, v as i32, 0) as u64);
@@ -1331,7 +1459,8 @@ fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
     match species {
         FarSpecies::Pine => pine(&mut b, &mut rng, base, woods),
         FarSpecies::Birch => birch(&mut b, &mut rng, base, woods),
-        FarSpecies::Oak => oak(&mut b, &mut rng, base, woods, None),
+        FarSpecies::Oak => oak(&mut b, &mut rng, base, woods, None, LEAVES),
+        FarSpecies::Lime => oak(&mut b, &mut rng, base, woods, None, LEAVES_LIME),
         FarSpecies::Maple => {
             let f = form(&mut rng);
             maple(&mut b, &mut rng, base, LEAVES_AUTUMN, woods, f)
@@ -1446,7 +1575,14 @@ pub(crate) fn far_tree(species: FarSpecies, v: u32, res: i32) -> std::sync::Arc<
     static TREES: OnceLock<Slots> = OnceLock::new();
     let slot = TREES.get_or_init(Default::default).lock().unwrap().entry((species, v, res)).or_default().clone();
     // drawn outside the lock: other kinds are drawn meanwhile on other threads
-    slot.get_or_init(|| Arc::new(draw_far_tree(species, v, res, crate::lod::MAX_LEVELS + 1))).clone()
+    // one at a time: a broad crown's fine cells take over 100 MB while it
+    // is drawn at 2.5 cm
+    static DRAWING: Mutex<()> = Mutex::new(());
+    slot.get_or_init(|| {
+        let _one = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::new(draw_far_tree(species, v, res, crate::lod::MAX_LEVELS + 1))
+    })
+    .clone()
 }
 
 #[cfg(test)]

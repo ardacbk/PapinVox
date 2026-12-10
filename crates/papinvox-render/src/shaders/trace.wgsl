@@ -1932,8 +1932,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // A low neutral floor keeps silhouettes readable in sealed rooms.
             let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
             let diffuse_up = select(up, mix(up, 0.65, 0.5), foliage);
-            let ambient = (sky_fill(diffuse_up) + bounce) * sky_amount + vec3<f32>(0.10) * (1.0 - sky_amount);
+            // (under cover the light comes through leaves and off the ground: warm, green-gold)
+            let ambient = (sky_fill(diffuse_up) + bounce) * sky_amount + vec3<f32>(0.125, 0.115, 0.075) * (1.0 - sky_amount);
             var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * 1.1;
+            // Sunlight through the leaves: a crown lit from behind glows in
+            // its own deepened colour, most near its sunlit side and when
+            // looking towards the sun (added once the colour is known).
+            var through = vec3<f32>(0.0);
+            if (foliage && mode == 0 && sun.y > 0.0 && !submerged) {
+                var depth_m = sun_depth_at(hp) * 0.1 / dm;
+                if (depth_m < 0.0) { depth_m = select(0.0, 0.5, shadow < 0.5); }
+                let fwd = pow(max(dot(dir, sun), 0.0), 2.0);
+                let lit_face = ndl * shadow;
+                through = sun_light(sun) * exp(-depth_m * 0.55) * (0.2 + 1.6 * fwd) * (1.0 - 0.6 * lit_face) * cloud_shadow(hp);
+            }
             // light from glowing cells nearby (not on the glowing cells themselves)
             let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
             // (on the box, or on the near land past it)
@@ -1987,6 +1999,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             col = albedo * light + emission;
+            // (twice through leaf: the colour deepens, the brightest channel stays)
+            col += albedo * (albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 0.02)) * through;
             if (emits) {
                 // a glowing cell shows its own light, a little of the light on it
                 // (a recipe's own emission, if it gives one, in place of the catalog's)
@@ -2252,7 +2266,7 @@ const SUN_MAP_N: i32 = 1024;      // papinvox_render::SUN_MAP_N
 const SUN_MAP_M: f32 = 72.0;      // metres across (7 cm a texel), papinvox_render::SUN_MAP_M
 const SHAFT_STEPS: i32 = 12;
 const SHAFT_RANGE_M: f32 = 56.0;  // shafts end here; the aerial fog takes over
-const HAZE_PER_M: f32 = 0.006;    // sunlit haze: scattering and extinction along a shaft, 1/m
+const HAZE_PER_M: f32 = 0.011;    // sunlit haze: scattering and extinction along a shaft, 1/m
 
 struct SunFrame {
     u: vec3<f32>,
@@ -2379,6 +2393,19 @@ fn sun_lit(f: SunFrame, p: vec3<f32>) -> f32 {
     return select(0.0, 1.0, t < 0.0 || f.top - dot(p, f.s) < t + f.texel);
 }
 
+// How deep grid-local point `p` lies in what is in front of it towards the
+// sun (cells from the sun map's first hit down to it); -1 off the map.
+fn sun_depth_at(p: vec3<f32>) -> f32 {
+    if (SJ.direction.w == 0.0) { return -1.0; }
+    let f = sun_frame();
+    let k = vec2<i32>(floor(vec2<f32>(dot(p, f.u), dot(p, f.v)) / f.texel));
+    let d = k - SJ.window.xy;
+    if (any(d < vec2<i32>(0)) || any(d >= vec2<i32>(SUN_MAP_N))) { return -1.0; }
+    let t = textureLoad(sun_map, wrap_texel(k), 0).x;
+    if (t < 0.0) { return -1.0; }
+    return max(f.top - dot(p, f.s) - t, 0.0);
+}
+
 // Henyey-Greenstein phase function.
 fn phase_hg(c: f32, g: f32) -> f32 {
     let k = 1.0 + g * g - 2.0 * g * c;
@@ -2398,7 +2425,8 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
     let cs = dot(dir, sun);
     // a sharp glow round the sun on a narrower forward lobe
     let phase = 0.03 * 0.0795775 + 0.8 * phase_hg(cs, 0.85) + 0.17 * phase_hg(cs, 0.4);
-    let scatter = sun_light(sun) * phase * HAZE_PER_M * d_m;
+    // (pollen and dust in the woods: a golden haze)
+    let scatter = sun_light(sun) * vec3<f32>(1.0, 0.9, 0.55) * phase * HAZE_PER_M * d_m;
     // the most the shafts could add (lit all the way): looking away from the
     // sun that is too little to see, and the walk is skipped
     let most = scatter.r;

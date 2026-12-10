@@ -9,7 +9,7 @@ use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::IVec3;
 
-pub const GENERATOR_VERSION: u32 = 6; // v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
+pub const GENERATOR_VERSION: u32 = 7; // v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -241,10 +241,10 @@ impl GenParams {
     }
 
     /// The specimen row at `res`: 18 trees 7–13 m apart on flat ground, 12.8 m
-    /// deep, 12.8 m high.
+    /// deep, 19.2 m high.
     pub fn specimens(res: i32, bare: bool) -> Self {
         let cx = (crate::flora::specimen_row() + CHUNK - 1) / CHUNK;
-        Self { chunks: IVec3::new(cx, 4, 4) * res, res, trees: true, bridge: false, scene: Scene::Specimens { bare }, water_level: 0, ..Self::default() }
+        Self { chunks: IVec3::new(cx, 6, 4) * res, res, trees: true, bridge: false, scene: Scene::Specimens { bare }, water_level: 0, ..Self::default() }
     }
 
     /// Water surface height in cells.

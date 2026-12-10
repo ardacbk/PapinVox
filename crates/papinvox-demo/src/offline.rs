@@ -71,6 +71,8 @@ pub(crate) struct Stills {
     pub(crate) w: u32,
     pub(crate) h: u32,
     pub(crate) row: u32,
+    /// Animation time (s) the stills are drawn at.
+    pub(crate) time: f32,
 }
 
 impl Stills {
@@ -118,7 +120,7 @@ impl Stills {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        Self { device, queue, renderer, tex, view, buf, w, h, row }
+        Self { device, queue, renderer, tex, view, buf, w, h, row, time: 0.0 }
     }
 
     /// Render `cam` 24 times (TAA converges), write `path`.bmp and print the
@@ -127,7 +129,7 @@ impl Stills {
     pub(crate) fn take(&mut self, app: &mut App, path: &str, cam: &Camera) {
         let (w, h) = (self.w, self.h);
         app.e.settings.dt = 0.0;
-        app.e.settings.time = 0.0;
+        app.e.settings.time = self.time;
         app.e.settings.hotbar = None;
         app.e.settings.selected = None;
         self.renderer.reset_history();

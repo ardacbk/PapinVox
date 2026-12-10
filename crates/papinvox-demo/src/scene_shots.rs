@@ -1,5 +1,5 @@
 //! Screenshot sets of the other scenes (`--shot <dir> --scene shafts | look |
-//! terrain | trees | forest`).
+//! meadow | terrain | trees | forest`).
 
 use super::*;
 
@@ -115,8 +115,8 @@ pub(crate) fn tree_shots(dir: &str) {
         for (i, base) in bases.iter().enumerate() {
             // further back for the bigger trees
             let k = papinvox_core::flora::specimen_width(i) as f32 / 70.0;
-            let eye = *base + Vec3::new(0.0, 2.6 * m * k, -11.0 * m * k);
-            let cam = Camera::look_at(eye, *base + Vec3::new(0.0, 2.8 * m * k, 0.0), 34.0);
+            let eye = *base + Vec3::new(0.0, 3.0 * m * k, -13.0 * m * k);
+            let cam = Camera::look_at(eye, *base + Vec3::new(0.0, 4.0 * m * k, 0.0), 34.0);
             st.take(&mut app, &format!("{dir}/{i:02}_{suffix}"), &cam);
         }
     }
@@ -403,4 +403,80 @@ pub(crate) fn forest_shots(dir: &str) {
         st.heap_bytes as f32 / 1048576.0,
         app.e.grid().pool.len() as f32 * 4.0 / 1048576.0
     );
+}
+
+/// `--shot DIR --scene meadow`: the edge of the woods from a meadow at eye
+/// height under a warm afternoon sun ahead and to the side (the crowns lit
+/// from behind), three headings, one view from inside the woods towards the
+/// sun, and five frames of the first view half a second apart (the wind).
+/// The same spot is found again from the seed, so the set can be compared
+/// across changes.
+pub(crate) fn meadow_shots(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut app = App::new();
+    let m = 10.0 * app.demo.params.res as f32;
+    let (_, woods) = play::densest_woods(&app);
+    let ground = |app: &App, x: f32, z: f32| Vec3::new(x, papinvox_core::gen::column(&app.demo.params, x as i32, z as i32).0 as f32, z);
+    let edge = (app.demo.params.chunks.x.min(app.demo.params.chunks.z) * 32) as f32;
+    let inside = |p: Vec3| p.x > 3.0 * m && p.z > 3.0 * m && p.x < edge - 3.0 * m && p.z < edge - 3.0 * m;
+    let wl = app.demo.params.wl() as f32;
+    // how far the eye sees towards `to` before something stands in the way
+    let clear = |app: &App, eye: Vec3, to: Vec3| -> f32 {
+        let d = (to - eye).normalize_or(Vec3::X);
+        (1..160).map(|i| i as f32 * 0.25).find(|&t| app.e.sim.world.material((eye + d * t * m).as_ivec3()) != AIR).unwrap_or(40.0)
+    };
+    // a red broad crown with others round it, seen from 8.5 m off over
+    // open ground: no crown overhead, nothing in between
+    let flora = papinvox_core::gen::landscape_flora(&app.demo.params);
+    let broad = &flora.broadleaves;
+    let mut best: Option<(i32, Vec3, Vec3)> = None;
+    for &(t, leaf) in broad {
+        if leaf != papinvox_core::material::ids::LEAVES_COPPER || !inside(t) {
+            continue;
+        }
+        let company = broad.iter().filter(|(q, _)| q.distance(t) < 14.0 * m).count() as i32;
+        if best.is_some_and(|b| company <= b.0) {
+            continue;
+        }
+        for k in 0..48 {
+            let a = k as f32 * std::f32::consts::TAU / 16.0;
+            let dist = [8.5, 10.0, 7.0][k / 16] * m;
+            let p = ground(&app, t.x + a.cos() * dist, t.z + a.sin() * dist);
+            let eye = p + Vec3::Y * 1.7 * m;
+            if !inside(p) || p.y < wl + 0.5 * m || (p.y - t.y).abs() > 1.5 * m || app.e.sim.world.material(eye.as_ivec3()) != AIR {
+                continue;
+            }
+            if clear(&app, eye, t + Vec3::Y * 3.5 * m) > dist / m - 4.5 && clear(&app, eye, eye + Vec3::Y * 3.0 * m) > 8.0 {
+                best = Some((company, p, t));
+                break;
+            }
+        }
+    }
+    let (spot, woods) = best.map_or((woods, woods), |b| (b.1, b.2 + Vec3::Y * 1.8 * m));
+    let eye = spot + Vec3::Y * 1.7 * m;
+    let to_woods = Vec3::new(woods.x - eye.x, 0.0, woods.z - eye.z).normalize_or(Vec3::X);
+    let az = to_woods.z.atan2(to_woods.x);
+    // the sun 38° up, 40° to the right of the woods
+    let (sa, el) = (az + 0.7, 38f32.to_radians());
+    let sun = Vec3::new(sa.cos() * el.cos(), el.sin(), sa.sin() * el.cos());
+    app.e.settings.sun_dir = sun;
+    // a summer sky with a few clouds
+    app.e.settings.clouds = 0.2;
+    println!("meadow shots: eye {eye}, woods {woods}, sun {sun}");
+    let mut st = Stills::new(&app);
+    let look = |yaw: f32, pitch: f32| {
+        let a = az + yaw;
+        Camera::look_at(eye, eye + Vec3::new(a.cos(), pitch, a.sin()), 75.0)
+    };
+    let views = [("a_cayir_orman", look(0.0, 0.3)), ("b_sol", look(-0.45, 0.22)), ("c_sag", look(0.45, 0.22))];
+    for (name, cam) in &views {
+        st.take(&mut app, &format!("{dir}/{name}"), cam);
+    }
+    let inner = trunk_before_sun(&app, sun);
+    let saz = Vec3::new(sun.x, 0.0, sun.z).normalize();
+    st.take(&mut app, &format!("{dir}/d_orman_ici_gunese"), &Camera::look_at(inner, inner + saz + Vec3::Y * 0.25, 75.0));
+    for k in 0..5 {
+        st.time = 3.0 + 0.5 * k as f32;
+        st.take(&mut app, &format!("{dir}/e_ruzgar_{k}"), &views[0].1);
+    }
 }

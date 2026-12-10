@@ -8,6 +8,6 @@ fn air_scatter(metres: f32, mid_height: f32) -> vec3<f32> {
 fn air_colour(dir: vec3<f32>) -> vec3<f32> {
     let to_sun = max(dot(dir, P.sky_sun.xyz), 0.0);
     let glow = to_sun * to_sun * to_sun * (1.0 - smoothstep(0.05, 0.70, P.sky_sun.y));
-    let day = mix(vec3<f32>(0.40, 0.54, 0.72), vec3<f32>(0.89, 0.63, 0.39), glow);
+    let day = mix(vec3<f32>(0.47, 0.57, 0.66), vec3<f32>(0.89, 0.63, 0.39), glow);
     return mix(day, vec3<f32>(0.018, 0.026, 0.05), P.key_light.w);
 }

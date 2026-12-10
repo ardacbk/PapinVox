@@ -96,12 +96,14 @@ pub mod ids {
     // catalog 6: the distant mountains' peaks
     pub const SNOW: MaterialId = 40;
     pub const SANDSTONE: MaterialId = 41;
+    // catalog 8: the lime green of the forest's broad-leaved trees
+    pub const LEAVES_LIME: MaterialId = 42;
 }
 
 /// The catalog only grows: ids are never reused or changed, new ones are
 /// added at the end and the version goes up. A save made with an older
 /// catalog therefore still opens (see `save::header`).
-pub const CATALOG_VERSION: u32 = 7;
+pub const CATALOG_VERSION: u32 = 8;
 
 /// Every material: the built-in ones, then the registered ones, by id.
 pub fn catalog() -> Vec<Material> {
@@ -328,10 +330,10 @@ fn builtin() -> Vec<Material> {
         hard(0.0, m(AIR, "air", "air", [0.0, 0.0, 0.0], 1.2, 0.0, true)),
         hard(0.65, m(STONE, "stone", "stone", [0.42, 0.42, 0.44], 2600.0, 0.8, false)),
         hard(0.2, m(DIRT, "dirt", "dirt", [0.40, 0.27, 0.16], 1500.0, 0.7, false)),
-        hard(0.2, m(GRASS, "grass", "grass", [0.30, 0.46, 0.17], 1400.0, 0.7, false)),
+        hard(0.2, m(GRASS, "grass", "grass", [0.25, 0.44, 0.06], 1400.0, 0.7, false)),
         hard(0.1, m(SAND, "sand", "sand", [0.80, 0.72, 0.50], 1600.0, 0.6, false)),
         wood(0.4, 25.0, m(LOG, "log", "log", [0.36, 0.24, 0.13], 700.0, 0.6, false)),
-        leaf(LEAVES, "leaves", "leaves", [0.17, 0.36, 0.12]),
+        leaf(LEAVES, "leaves", "leaves", [0.23, 0.51, 0.09]),
         wood(0.3, 15.0, m(PLANKS, "planks", "planks", [0.62, 0.46, 0.27], 600.0, 0.6, false)),
         hard(0.15, m(GRAVEL, "gravel", "gravel", [0.50, 0.48, 0.45], 1800.0, 0.8, false)),
         hard(0.0, m(WATER, "water", "water", [0.10, 0.30, 0.40], 1000.0, 0.0, true)),
@@ -339,7 +341,7 @@ fn builtin() -> Vec<Material> {
         // radiance: the colour (linear) times 5, bright enough to bloom
         Material { light: [5.0, 3.5, 1.1], hardness: 0.55, ..m(GLOW, "glow", "glowstone", [1.00, 0.85, 0.50], 2000.0, 0.8, false) },
         leaf(LEAVES_PINK, "leaves_pink", "pink leaves", srgb(226, 142, 162)),
-        leaf(LEAVES_COPPER, "leaves_copper", "copper leaves", srgb(187, 93, 61)),
+        leaf(LEAVES_COPPER, "leaves_copper", "copper leaves", srgb(208, 32, 10)),
         flower(FLOWER_YELLOW, "flower_yellow", "yellow flower", srgb(254, 211, 102)),
         flower(FLOWER_PURPLE, "flower_purple", "purple flower", srgb(175, 129, 224)),
         flower(FLOWER_CYAN, "flower_cyan", "cyan flower", srgb(124, 207, 211)),
@@ -349,8 +351,8 @@ fn builtin() -> Vec<Material> {
         wood(0.4, 25.0, m(BARK_BIRCH, "bark_birch", "birch bark", srgb(222, 216, 203), 650.0, 0.6, false)),
         wood(0.4, 20.0, m(BARK_PINE, "bark_pine", "pine bark", srgb(112, 66, 44), 550.0, 0.6, false)),
         leaf(LEAVES_PINE, "leaves_pine", "pine needles", srgb(38, 78, 52)),
-        leaf(LEAVES_BIRCH, "leaves_birch", "birch leaves", srgb(141, 178, 66)),
-        leaf(LEAVES_AUTUMN, "leaves_autumn", "autumn leaves", srgb(224, 168, 52)),
+        leaf(LEAVES_BIRCH, "leaves_birch", "birch leaves", srgb(122, 184, 24)),
+        leaf(LEAVES_AUTUMN, "leaves_autumn", "autumn leaves", srgb(236, 154, 16)),
         wood(0.05, 4.0, m(MOSS, "moss", "moss", srgb(92, 128, 50), 400.0, 0.7, false)),
         wood(0.05, 3.0, m(MUSHROOM_CAP, "mushroom_cap", "mushroom cap", srgb(192, 38, 32), 300.0, 0.5, false)),
         wood(0.05, 3.0, m(MUSHROOM_STEM, "mushroom_stem", "mushroom stem", srgb(232, 222, 196), 300.0, 0.5, false)),
@@ -370,6 +372,7 @@ fn builtin() -> Vec<Material> {
         hard(0.1, m(CHAR, "char", "char", srgb(34, 30, 28), 300.0, 0.6, false)),
         hard(0.05, m(SNOW, "snow", "snow", srgb(236, 240, 246), 400.0, 0.3, false)),
         hard(0.5, m(SANDSTONE, "sandstone", "sandstone", srgb(167, 112, 80), 2300.0, 0.75, false)),
+        leaf(LEAVES_LIME, "leaves_lime", "lime leaves", srgb(150, 205, 26)),
     ]
 }
 
@@ -395,7 +398,7 @@ pub fn is_foliage(m: MaterialId) -> bool {
         let slot = (m - FIRST_CUSTOM) as usize;
         return CUSTOM_FOLIAGE.get(slot / 64).is_some_and(|w| w.load(Ordering::Relaxed) & (1 << (slot % 64)) != 0);
     }
-    matches!(m, LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN | LEAVES_WILLOW)
+    matches!(m, LEAVES | LEAVES_PINK | LEAVES_COPPER | LEAVES_PINE | LEAVES_BIRCH | LEAVES_AUTUMN | LEAVES_WILLOW | LEAVES_LIME)
         || (FLOWER_YELLOW..=FLOWER_CENTRE).contains(&m)
         || (STEM..=FLOWER_DARK).contains(&m)
 }

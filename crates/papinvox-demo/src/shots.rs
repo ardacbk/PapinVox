@@ -218,6 +218,7 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
                                 | ids::LEAVES_COPPER
                                 | ids::LEAVES_AUTUMN
                                 | ids::LEAVES_WILLOW
+                                | ids::LEAVES_LIME
                         )) as i32;
                 }
                 if n > flowers.0 {

@@ -371,6 +371,10 @@ fn main() {
         shaft_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "meadow")) {
+        meadow_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "forest")) {
         forest_shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
         return;
