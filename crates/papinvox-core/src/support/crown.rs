@@ -1,7 +1,9 @@
 //! Exact six-neighbour leaf distances, advancing 4³-cell frontiers
 //! with bit operations. Blocks are allocated only where the search reaches.
 
-use super::{carries, crown_reach, is_foliage, Claimed, HashSet};
+#[cfg(test)]
+use super::HashSet;
+use super::{carries, crown_reach, is_foliage, CellSet, Claimed};
 use crate::fasthash::FastMap;
 use crate::world::{Brick, MaterialId, World};
 use glam::IVec3;
@@ -74,7 +76,7 @@ struct Block {
 
 pub(super) struct Crown {
     cells: Part,
-    frame: HashSet<IVec3>,
+    frame: CellSet,
     seeds: Vec<IVec3>,
     index: FastMap<IVec3, usize>,
     blocks: Vec<Block>,
@@ -90,7 +92,7 @@ pub(super) struct Crown {
 }
 
 impl Crown {
-    pub(super) fn new(cells: Part, frame: HashSet<IVec3>, seeds: Vec<IVec3>, lo: IVec3, hi: IVec3) -> Self {
+    pub(super) fn new(cells: Part, frame: CellSet, seeds: Vec<IVec3>, lo: IVec3, hi: IVec3) -> Self {
         Self {
             cells,
             frame,
@@ -259,7 +261,7 @@ impl Crown {
         false
     }
 
-    pub(super) fn finish(self) -> (Part, HashSet<IVec3>, CrownMask, Vec<IVec3>) {
+    pub(super) fn finish(self) -> (Part, CellSet, CrownMask, Vec<IVec3>) {
         (self.cells, self.frame, self.mask, self.frontier)
     }
 }
@@ -282,7 +284,9 @@ mod tests {
             world.fill_box(p, p + IVec3::ONE, LOG);
         }
         let mut claimed = Claimed::default();
-        claimed.cells.extend((4..15).map(|y| IVec3::new(15, y, 10)));
+        for y in 4..15 {
+            claimed.cells.insert(IVec3::new(15, y, 10));
+        }
         let leaf = |p: IVec3| world.material(p) == LEAVES && !claimed.contains(&p);
         let flood = |seeds: Vec<IVec3>, allowed: &dyn Fn(IVec3) -> bool, limit: u32| {
             let mut dist = FastMap::default();
@@ -309,7 +313,9 @@ mod tests {
         let competing = flood(contacts, &|p| reached.contains_key(&p), u32::MAX);
         let owned: HashSet<_> = reached.iter().filter(|(p, d)| competing.get(p).is_none_or(|v| *d <= v)).map(|(&p, _)| p).collect();
         let fringe: HashSet<_> = reached.keys().flat_map(|p| NEIGH.map(|d| *p + d)).filter(|&p| leaf(p) && !reached.contains_key(&p)).collect();
-        let mut crown = Crown::new(vec![], [trunk].into_iter().collect(), vec![start], start, start);
+        let mut frame = CellSet::default();
+        frame.insert(trunk);
+        let mut crown = Crown::new(vec![], frame, vec![start], start, start);
         while !crown.step(&world, &claimed) {}
         let (cells, _, mask, frontier) = crown.finish();
         assert_eq!(cells.len(), owned.len());

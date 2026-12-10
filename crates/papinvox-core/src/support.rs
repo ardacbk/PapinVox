@@ -440,11 +440,74 @@ pub fn crown_reach() -> u32 {
 mod crown;
 use crown::{Crown, CrownMask};
 
+/// A set of cells as 512-bit masks of 8³ bricks: the walks test a cell's
+/// neighbours, which share its brick, and a few thousand bricks stay in
+/// cache where a hash set of the same hundreds of thousands of cells
+/// does not.
+#[derive(Default, Clone)]
+pub(crate) struct CellSet {
+    bricks: crate::fasthash::FastMap<IVec3, [u64; 8]>,
+    len: usize,
+}
+
+impl CellSet {
+    #[inline]
+    fn at(c: IVec3) -> (IVec3, usize, u64) {
+        let i = ((c.x & 7) | (c.y & 7) << 3 | (c.z & 7) << 6) as usize;
+        (c >> 3, i >> 6, 1u64 << (i & 63))
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, c: &IVec3) -> bool {
+        let (k, w, b) = Self::at(*c);
+        self.bricks.get(&k).is_some_and(|m| m[w] & b != 0)
+    }
+
+    /// True when `c` was not in the set.
+    #[inline]
+    pub(crate) fn insert(&mut self, c: IVec3) -> bool {
+        let (k, w, b) = Self::at(c);
+        let m = self.bricks.entry(k).or_insert([0; 8]);
+        let new = m[w] & b == 0;
+        m[w] |= b;
+        self.len += new as usize;
+        new
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.bricks.clear();
+        self.len = 0;
+    }
+
+    /// Add every cell of `other`.
+    pub(crate) fn union(&mut self, other: CellSet) {
+        if self.len == 0 {
+            *self = other;
+            return;
+        }
+        for (k, o) in other.bricks {
+            let m = self.bricks.entry(k).or_insert([0; 8]);
+            for w in 0..8 {
+                self.len += (o[w] & !m[w]).count_ones() as usize;
+                m[w] |= o[w];
+            }
+        }
+    }
+}
+
 /// Cells of the parts proven detached so far (about to leave the world):
 /// frames and loose foliage as cells, crowns as the grids that shared them out.
 #[derive(Default)]
 struct Claimed {
-    cells: HashSet<IVec3>,
+    cells: CellSet,
     crowns: Vec<CrownMask>,
 }
 
@@ -464,7 +527,7 @@ enum Walk {
     /// Foliage from a foliage seed: held if it reaches a cell that carries.
     Loose {
         stack: Vec<IVec3>,
-        seen: HashSet<IVec3>,
+        seen: CellSet,
         cells: Vec<(IVec3, MaterialId)>,
     },
 }
@@ -472,10 +535,10 @@ enum Walk {
 #[derive(Default)]
 struct FrameWalk {
     stack: Vec<(IVec3, i32)>,
-    seen: HashSet<IVec3>,
+    seen: CellSet,
     cells: Vec<(IVec3, MaterialId)>,
     leaves: Vec<IVec3>,
-    leaf_seen: HashSet<IVec3>,
+    leaf_seen: CellSet,
 }
 
 impl FrameWalk {
@@ -534,9 +597,9 @@ pub struct SupportJob {
     extra: Vec<IVec3>,
     walk: Option<Walk>,
     claimed: Claimed,
-    anchored: HashSet<IVec3>,
+    anchored: CellSet,
     /// Foliage proven to hang on something that carries (since the last claim).
-    leaf_held: HashSet<IVec3>,
+    leaf_held: CellSet,
     memo: ColumnMemo,
     found: [Vec<Vec<(IVec3, MaterialId)>>; 2],
     lo: IVec3,
@@ -563,8 +626,8 @@ impl SupportJob {
             extra: vec![],
             walk: None,
             claimed: Claimed::default(),
-            anchored: HashSet::default(),
-            leaf_held: HashSet::default(),
+            anchored: CellSet::default(),
+            leaf_held: CellSet::default(),
             memo: ColumnMemo::default(),
             found: [vec![], vec![]],
             lo: IVec3::MAX,
@@ -646,12 +709,8 @@ impl SupportJob {
 
     /// A part is proven detached: claim its cells. Foliage proven held so
     /// far may have hung on it.
-    fn publish(&mut self, cells: Vec<(IVec3, MaterialId)>, seen: HashSet<IVec3>, crown: Option<CrownMask>) {
-        if self.claimed.cells.is_empty() {
-            self.claimed.cells = seen;
-        } else {
-            self.claimed.cells.extend(seen);
-        }
+    fn publish(&mut self, cells: Vec<(IVec3, MaterialId)>, seen: CellSet, crown: Option<CrownMask>) {
+        self.claimed.cells.union(seen);
         self.claimed.crowns.extend(crown);
         self.found[self.phase].push(cells);
         self.leaf_held.clear();
@@ -671,8 +730,8 @@ impl SupportJob {
                     self.next = 0;
                     self.extra = vec![];
                     self.claimed = Claimed::default();
-                    self.anchored = HashSet::default();
-                    self.leaf_held = HashSet::default();
+                    self.anchored = CellSet::default();
+                    self.leaf_held = CellSet::default();
                     self.memo = ColumnMemo::default();
                     return 0;
                 }
@@ -688,7 +747,7 @@ impl SupportJob {
             if self.leaf_held.contains(&s) {
                 return 0;
             }
-            let mut seen = HashSet::default();
+            let mut seen = CellSet::default();
             seen.insert(s);
             self.walk = Some(Walk::Loose { stack: vec![s], seen, cells: vec![(s, m)] });
             return 1;
@@ -743,7 +802,7 @@ impl SupportJob {
         self.touch(IVec3::new(p.x, low, p.z));
         if up || walk.seen.len() > self.budget {
             self.budget_hits += u64::from(!up);
-            self.anchored.extend(walk.seen);
+            self.anchored.union(walk.seen);
             return;
         }
         for d in NEIGH.iter().rev() {
@@ -754,14 +813,23 @@ impl SupportJob {
             } else {
                 (0, len)
             };
+            // a run lies in one brick row, so its neighbours in one
+            // direction do too: one brick lookup for them all
+            let brick = world.brick((p + IVec3::X * from + *d) >> 3);
             for x in from..end {
                 let q = p + IVec3::X * x + *d;
                 if walk.seen.contains(&q) {
                     continue;
                 }
-                let v = world.get(q);
+                let v = match brick {
+                    None => Voxel::Unloaded,
+                    Some(b) => match b.get(crate::world::cell_index_in_brick(q)) {
+                        crate::world::AIR => Voxel::Air,
+                        m => Voxel::Solid(m),
+                    },
+                };
                 if v == Voxel::Unloaded || self.anchored.contains(&q) {
-                    self.anchored.extend(walk.seen);
+                    self.anchored.union(walk.seen);
                     return;
                 }
                 if let Voxel::Solid(m) = v {
@@ -780,14 +848,14 @@ impl SupportJob {
 
     /// Foliage walk: held as soon as it reaches a cell that carries (or
     /// foliage already proven held); cells of parts already claimed are gone.
-    fn loose_pop(&mut self, world: &World, mut stack: Vec<IVec3>, mut seen: HashSet<IVec3>, mut cells: Vec<(IVec3, MaterialId)>) {
+    fn loose_pop(&mut self, world: &World, mut stack: Vec<IVec3>, mut seen: CellSet, mut cells: Vec<(IVec3, MaterialId)>) {
         let Some(p) = stack.pop() else {
             self.publish(cells, seen, None);
             return;
         };
         self.touch(p);
         if seen.len() > self.budget {
-            self.leaf_held.extend(seen);
+            self.leaf_held.union(seen);
             self.budget_hits += 1;
             return;
         }
@@ -798,11 +866,11 @@ impl SupportJob {
             }
             match world.get(q) {
                 Voxel::Unloaded => {
-                    self.leaf_held.extend(seen);
+                    self.leaf_held.union(seen);
                     return;
                 }
                 Voxel::Solid(m) if carries(m) || (is_foliage(m) && self.leaf_held.contains(&q)) => {
-                    self.leaf_held.extend(seen);
+                    self.leaf_held.union(seen);
                     return;
                 }
                 Voxel::Solid(m) if is_foliage(m) => {
