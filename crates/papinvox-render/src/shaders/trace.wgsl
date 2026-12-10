@@ -1939,10 +1939,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (mode == 0 && P.misc.y != 0 && (ndl <= 0.0 || shadow < 1.0) && lvl < 0) {
                 sky_amount = surface_sky(gid.xy, h.t, hp + n * 0.02);
             }
-            if (shadow > 0.0) { shadow *= cloud_shadow(hp); }
+            let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
+            // (sunlight through the leaves below needs it too: worked out once)
+            let leaf_through = foliage && mode == 0 && sun.y > 0.0 && !submerged;
+            let clouds = select(1.0, cloud_shadow(hp), shadow > 0.0 || leaf_through);
+            shadow *= clouds;
             let bounce = vec3<f32>(0.16, 0.13, 0.08) * down * day_amount();
             // A low neutral floor keeps silhouettes readable in sealed rooms.
-            let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
             // (a cluster's underside stays darker than its top)
             let diffuse_up = select(up, mix(up, 0.6, 0.25), foliage);
             // (under cover the light comes through leaves and off the ground: warm, green-gold, dim)
@@ -1952,12 +1955,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // its own deepened colour, most near its sunlit side and when
             // looking towards the sun (added once the colour is known).
             var through = vec3<f32>(0.0);
-            if (foliage && mode == 0 && sun.y > 0.0 && !submerged) {
+            if (leaf_through) {
                 var depth_m = sun_depth_at(hp) * 0.1 / dm;
                 if (depth_m < 0.0) { depth_m = select(0.0, 0.5, shadow < 0.5); }
                 let fwd = pow(max(dot(dir, sun), 0.0), 2.0);
                 let lit_face = ndl * shadow;
-                through = sun_light(sun) * exp(-depth_m * 0.6) * (0.12 + 2.4 * fwd) * (1.0 - 0.6 * lit_face) * cloud_shadow(hp);
+                through = sun_light(sun) * exp(-depth_m * 0.6) * (0.12 + 2.4 * fwd) * (1.0 - 0.6 * lit_face) * clouds;
             }
             // light from glowing cells nearby (not on the glowing cells themselves)
             let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
