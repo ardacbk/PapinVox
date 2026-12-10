@@ -488,6 +488,8 @@ impl Engine {
         let grid = GpuGrid::from_world(&world, IVec3::ZERO, chunks * (CHUNK / BRICK));
         let mut sim = Sim::new(world);
         sim.world.clear_dirty();
+        // the grid takes a felled tree's bricks encoded on the build thread
+        sim.encode_bodies = true;
         let size = chunks * CHUNK;
         let origin = GenParams { res: papinvox_core::res(), chunks, scene: Scene::Stored, ..GenParams::default() };
         let mut e = Self {
@@ -904,6 +906,7 @@ impl Engine {
         self.effects = Effects::new();
         self.view.clear_effects = true;
         sim.world.clear_dirty();
+        sim.encode_bodies = true;
         self.last_edit_tick = sim.tick;
         self.sim = sim;
         self.walking_world = Default::default();
@@ -1373,7 +1376,8 @@ impl Engine {
             self.track_outside(&dirty);
         }
         self.track_lod(&dirty);
-        if let Some(up) = self.grid.set_bodies(&self.sim.bodies) {
+        let mut ready = self.sim.take_ready_bricks();
+        if let Some(up) = self.grid.set_bodies_prepared(&self.sim.bodies, &mut ready) {
             self.uploads.push(up);
         }
     }

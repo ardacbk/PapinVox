@@ -146,15 +146,19 @@ until then, anything may change between commits.
   copies of the chunks, on other threads over the next ticks; the tick
   then swaps the written chunks in and keeps the record made ahead
   (chunks changed in between are written as usual, with the same result).
-  The longest tick after cutting the 2.3 million cell plane tree at
-  2.5 cm is 20-29 ms instead of 65-110 ms; the tree falls three ticks
-  later. New saves and replays use this schedule (search rule 3,
+  With ticks at 60 Hz, the longest tick after cutting the 2.3 million
+  cell plane tree at 2.5 cm is 12-13 ms instead of 65-110 ms (the tick
+  it falls in: 8-10 ms); the tree falls five ticks later. New saves and replays use this schedule (search rule 3,
   `sim::PUBLISH_DELAY`); older ones keep theirs. `World::prepare_runs`,
   `World::apply_prepared`. Packed bricks unpack in one pass.
 - The collider of a big detached part is built with its body, off the
   simulation thread; a change on dry land with no water near skips the
   water update (felled plane tree: water 7 ms to 1-2 ms, collider sync
   9-14 ms to 5-7 ms on the tick it falls).
+- A window's grid takes a big detached part's bricks encoded for the GPU
+  on the build thread (`Sim::encode_bodies`, `Sim::take_ready_bricks`,
+  `GpuGrid::encode_body_bricks`, `GpuGrid::set_bodies_prepared`): the
+  frame the plane tree falls in spends 5-7 ms on it instead of 13-19 ms.
 - Sunlight on the sides of blocks and on leaves near the eye is read from
   the sun's shadow map, as on the ground, instead of tracing a ray for each
   pixel (about 1 ms less GPU time at 1080p on an RTX 3050 Ti Laptop; the

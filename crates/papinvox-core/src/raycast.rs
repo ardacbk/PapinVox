@@ -373,6 +373,14 @@ pub struct GpuGrid {
     pub lights_revision: u64,
 }
 
+/// A body's bricks in their GPU form at one revision, see
+/// [`GpuGrid::encode_body_bricks`].
+pub struct BodyBricks {
+    revision: u64,
+    bricks: Vec<Result<u32, Box<[u32]>>>,
+    lights: Vec<BrickLight>,
+}
+
 /// One body as encoded for the GPU: its brick entries (empty for a flat
 /// body), and the pool records it holds a use of.
 struct BodyData {
@@ -671,6 +679,12 @@ impl GpuGrid {
     /// and counted like the terrain's. Poses are not stored here: they are
     /// uploaded separately by the renderer.
     pub fn set_bodies(&mut self, bodies: &[crate::body::VoxelBody]) -> Option<Upload> {
+        self.set_bodies_prepared(bodies, &mut FastMap::default())
+    }
+
+    /// [`Self::set_bodies`] with some bodies' bricks encoded ahead, by id
+    /// (see [`Self::encode_body_bricks`]); the ones used are taken out.
+    pub fn set_bodies_prepared(&mut self, bodies: &[crate::body::VoxelBody], pre: &mut FastMap<u64, BodyBricks>) -> Option<Upload> {
         let same = self.body_slots.len() == bodies.len() && self.body_slots.iter().zip(bodies).all(|(s, b)| s.id == b.id && s.revision == b.revision);
         if same {
             return None;
@@ -694,7 +708,7 @@ impl GpuGrid {
                     if let Some(d) = stale {
                         old.insert(b.id, d); // released below, after the new records are in
                     }
-                    self.encode_body(b, &mut up)
+                    self.encode_body(b, &mut up, pre.remove(&b.id))
                 }
             };
             cache.insert(b.id, data);
@@ -807,8 +821,10 @@ impl GpuGrid {
         }
     }
 
-    /// Encode one body in the format [`Self::body_format`] picks for it.
-    fn encode_body(&mut self, b: &crate::body::VoxelBody, up: &mut Upload) -> BodyData {
+    /// A body's bricks in their GPU form, worked out apart from a grid (on
+    /// another thread for a big part): [`Self::set_bodies_prepared`] uses it
+    /// while the body keeps this revision.
+    pub fn encode_body_bricks(b: &crate::body::VoxelBody) -> BodyBricks {
         let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
         // the glowing cells, one light per brick, found while packing
         let emitters = crate::material::emitters();
@@ -832,6 +848,13 @@ impl GpuGrid {
             bricks.extend(out);
             lights.extend(l);
         }
+        BodyBricks { revision: b.revision, bricks, lights }
+    }
+
+    /// Encode one body in the format [`Self::body_format`] picks for it.
+    fn encode_body(&mut self, b: &crate::body::VoxelBody, up: &mut Upload, pre: Option<BodyBricks>) -> BodyData {
+        let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
+        let BodyBricks { bricks, lights, .. } = pre.filter(|p| p.revision == b.revision).unwrap_or_else(|| Self::encode_body_bricks(b));
         let cells = b.dims.x * b.dims.y * b.dims.z;
         let brick_words = bricks.len() + bricks.iter().map(|e| e.as_ref().err().map_or(0, |w| w.len())).sum::<usize>();
         let flat = match self.body_format {
@@ -1167,6 +1190,53 @@ mod tests {
         w.apply_edit(4, EditShape::Cell(IVec3::new(-1, -1, -1)), BRICK_MAT);
         w.apply_edit(5, EditShape::Box { min: IVec3::new(-20, -10, 8), max: IVec3::new(-12, -2, 16) }, SAND); // uniform brick-aligned
         (w, IVec3::splat(-32), IVec3::splat(32))
+    }
+
+    /// Bricks encoded ahead give the grid it builds itself; a stale
+    /// encoding (older revision) is not used.
+    #[test]
+    fn bodies_encoded_ahead_match() {
+        use crate::body::VoxelBody;
+        use crate::material::ids::GLOW;
+        let side = 40;
+        let cells: Vec<_> = (0..side)
+            .flat_map(|z| {
+                (0..side).flat_map(move |y| {
+                    (0..side).map(move |x| {
+                        (
+                            IVec3::new(x, y, z),
+                            if (x * y + z) % 7 == 0 {
+                                GLOW
+                            } else if (x + y) % 3 == 0 {
+                                AIR
+                            } else {
+                                PLANKS
+                            },
+                        )
+                    })
+                })
+            })
+            .collect();
+        let b = VoxelBody::from_local(3, IVec3::splat(side), &cells, Vec3::ZERO, glam::Quat::IDENTITY);
+        let mut plain = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
+        plain.set_bodies(std::slice::from_ref(&b)).unwrap();
+        let mut ahead = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
+        let mut pre = FastMap::default();
+        pre.insert(b.id, GpuGrid::encode_body_bricks(&b));
+        ahead.set_bodies_prepared(std::slice::from_ref(&b), &mut pre).unwrap();
+        assert!(pre.is_empty());
+        assert_eq!(plain.body_index, ahead.body_index);
+        assert_eq!(plain.body_lights(0), ahead.body_lights(0));
+        for p in [IVec3::ZERO, IVec3::new(3, 9, 27), IVec3::splat(side - 1)] {
+            assert_eq!(body_cell(&ahead, &ahead.body_slots[0], p), b.get(p));
+        }
+        let mut stale = GpuGrid::encode_body_bricks(&b);
+        stale.revision -= 1;
+        let mut pre = FastMap::default();
+        pre.insert(b.id, stale);
+        let mut other = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
+        other.set_bodies_prepared(std::slice::from_ref(&b), &mut pre).unwrap();
+        assert_eq!(plain.body_index, other.body_index);
     }
 
     #[test]

@@ -209,7 +209,7 @@ pub const SUPPORT_REV: u8 = 3;
 
 /// Rule 3: ticks between the start of a finished search's build and its
 /// parts leaving the world.
-pub const PUBLISH_DELAY: u64 = 3;
+pub const PUBLISH_DELAY: u64 = 5;
 
 /// A search, the tick it started and its parts once they are ready.
 type JobEntry = (crate::support::SupportJob, u64, Option<Ready>);
@@ -299,6 +299,11 @@ pub struct Sim {
     pub support_rev: u8,
     /// Search work units per tick (see [`SUPPORT_SLICE`]).
     pub support_slice: u64,
+    /// Also encode a big detached part's bricks for the GPU while it is
+    /// built (rule 3; off by default, a window turns it on). Not state.
+    pub encode_bodies: bool,
+    /// Bricks encoded so, by body id, until [`Sim::take_ready_bricks`].
+    ready_bricks: crate::fasthash::FastMap<u64, crate::raycast::BodyBricks>,
     /// Searches on another thread (rule 2), behind a lock so that a
     /// checkpoint of a `&Sim` can wait for them.
     flight: std::sync::Mutex<Flight>,
@@ -354,6 +359,8 @@ pub const PUBLISH_AT_ONCE_CELLS: u64 = 50_000;
 pub(crate) struct Prepared {
     /// Each body with its collider cells.
     bodies: Vec<(crate::body::VoxelBody, Vec<IVec3>, rapier3d::prelude::SharedShape)>,
+    /// Their bricks in GPU form (rule 3, when [`Sim::encode_bodies`]).
+    gpu: Vec<crate::raycast::BodyBricks>,
     crumbs: Vec<Vec<(IVec3, MaterialId)>>,
     /// Runs of cells to clear, in y, z, x order per part.
     clear: Vec<(IVec3, u32, MaterialId)>,
@@ -479,6 +486,8 @@ impl Sim {
             support_jobs: vec![],
             support_rev: SUPPORT_REV,
             support_slice: SUPPORT_SLICE,
+            encode_bodies: false,
+            ready_bricks: Default::default(),
             flight: Default::default(),
             support_left: 0,
             history: Default::default(),
@@ -928,9 +937,13 @@ impl Sim {
                 continue;
             }
             let world = base.get_or_insert_with(|| std::sync::Arc::new(self.world.snapshot())).clone();
+            let encode = self.encode_bodies;
             let build = std::thread::spawn(move || {
                 let mut p = Self::prepare_parts(parts);
                 p.write = Some(Box::new(world.prepare_runs(&p.clear)));
+                if encode {
+                    p.gpu = p.bodies.iter().map(|b| crate::raycast::GpuGrid::encode_body_bricks(&b.0)).collect();
+                }
                 p
             });
             *ready = Some(Ready { at, parts: Parts::Building(build) });
@@ -1066,6 +1079,7 @@ impl Sim {
             let at = part.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / part.len() as f32 + Vec3::splat(0.5);
             self.crumble(at, Vec3::ZERO, part.iter().map(|c| c.1));
         }
+        let mut gpu = ready.gpu.into_iter();
         for (mut body, keys, shape) in ready.bodies {
             self.counters.detached_clusters += 1;
             self.counters.detached_cells += body.solid as u64;
@@ -1073,6 +1087,9 @@ impl Sim {
             self.next_body += 1;
             (body.angvel, body.linvel) = body.felling_tip();
             self.rigid.set_ready_keys(body.id, keys, shape);
+            if let Some(g) = gpu.next() {
+                self.ready_bricks.insert(body.id, g);
+            }
             self.bodies.push(body);
         }
         let cs = match ready.write {
@@ -1081,6 +1098,12 @@ impl Sim {
         };
         self.invalidate_support(&cs);
         Some(cs)
+    }
+
+    /// The bricks of new bodies encoded for the GPU on the build thread, for
+    /// [`crate::raycast::GpuGrid::set_bodies_prepared`].
+    pub fn take_ready_bricks(&mut self) -> crate::fasthash::FastMap<u64, crate::raycast::BodyBricks> {
+        std::mem::take(&mut self.ready_bricks)
     }
 
     /// Searches still running (or done, their parts waiting to be published),
