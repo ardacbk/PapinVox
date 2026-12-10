@@ -284,6 +284,23 @@ fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, s: ptr<functi
     }
 }
 
+// Whether a mixed brick (`entry`) holds no grass, from its palette: the
+// scan below then crosses it at once. False where that cannot be told.
+fn brick_without_grass(entry: u32) -> bool {
+    let off = entry - 1u;
+    let hdr = pool[off];
+    var base = off + 1u;
+    if ((hdr & PACKED_FULL) == 0u) { base += 16u; }
+    let b = hdr & 0xFFu;
+    if (b == 0u) { return (pool[base] & 0xFFFFu) != MAT_GRASS; }
+    if (b == 16u) { return false; }
+    let n = (hdr >> 8u) & 0x1FFu;
+    for (var i = 0u; i < n; i++) {
+        if (((pool[base + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == MAT_GRASS) { return false; }
+    }
+    return true;
+}
+
 // One column of the grass window: find the ground from above; on grass, a
 // blade with a random height, its sun visibility traced once here.
 @compute @workgroup_size(8, 8, 1)
@@ -329,6 +346,14 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (ge == 0u) { y = (b.y / 4) * 32 - 1; open = true; continue; }
         let e = page_entry(ge, b);
         if (e == 0u) { y = b.y * 8 - 1; open = true; continue; }
+        // (a crown's leaves and twigs: no grass in the brick, only whether
+        // its lowest cell in the column lets light down matters)
+        if ((e & UNIFORM_BIT) == 0u && brick_without_grass(e)) {
+            let low = cell_mat(e, vec3<i32>(c.x - b.x * 8, 0, c.z - b.z * 8));
+            open = low == 0u || (u32(palette[low].w) & MAT_FLAG_FOLIAGE) != 0u;
+            y = b.y * 8 - 1;
+            continue;
+        }
         let mat = cell_mat(e, c - b * 8);
         let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
         if (mat == MAT_GRASS && open) { emit_grass(vec3<f32>(base.x, f32(y + 1), base.y), d, reach, hq, false); }
