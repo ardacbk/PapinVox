@@ -36,6 +36,10 @@ Each crate keeps what it embeds: `papinvox-core/assets/` holds the forest model,
   (`world.rs`). A brick is empty, uniform (one material) or mixed. Mixed bricks
   use a packed format: an occupancy mask, a palette and variable-width indices
   (`packed.rs`).
+- `World::snapshot` shares the chunk directory with support workers. A write
+  copies the directory if shared, then only the affected tables and chunks.
+  A table holds groups of 4 × 4 × 4 adjacent chunks. The 1,024 tables are
+  selected by a spatial hash, including for negative coordinates.
 - A cell holds a `MaterialId`. The material catalog (`material.rs`) says what
   each id is: density, friction, whether it stops rays, whether it is foliage.
   Ids are stable keys and the built-in catalog (ids below 64) only grows.

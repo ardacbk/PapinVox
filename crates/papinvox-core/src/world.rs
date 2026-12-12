@@ -763,72 +763,115 @@ impl WriteTrack {
     }
 }
 
-/// The chunks of a world, shared copy-on-write: a snapshot for work on
-/// another thread copies only the table, and a chunk is copied when it is
-/// written while a snapshot still holds it.
-#[derive(Default, Clone)]
-pub(crate) struct ChunkMap(crate::fasthash::FastMap<IVec3, std::sync::Arc<Chunk>>);
+// Keep nearby edits in the same shard. A support worker can hold an
+// immutable view while the main thread changes only a few local tables.
+// Cloning the world then shares one directory instead of touching every
+// chunk's reference count. The chunks in a copied shard are still shared.
+const SHARDS: usize = 1024;
+type Shard = crate::fasthash::FastMap<IVec3, std::sync::Arc<Chunk>>;
+
+#[derive(Clone)]
+pub(crate) struct ChunkMap(std::sync::Arc<Vec<std::sync::Arc<Shard>>>);
+
+impl Default for ChunkMap {
+    fn default() -> Self {
+        // Empty shards share one allocation until their first write.
+        let empty = std::sync::Arc::new(Shard::default());
+        Self(std::sync::Arc::new(vec![empty; SHARDS]))
+    }
+}
 
 impl ChunkMap {
     #[inline]
+    fn index_of(c: &IVec3) -> usize {
+        let x = (c.x >> 2) as u32;
+        let y = (c.y >> 2) as u32;
+        let z = (c.z >> 2) as u32;
+        (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ z.wrapping_mul(83_492_791)) as usize & (SHARDS - 1)
+    }
+
+    #[inline]
+    fn shard(&self, c: &IVec3) -> &Shard {
+        &self.0[Self::index_of(c)]
+    }
+
+    #[inline]
+    fn shard_mut(&mut self, c: &IVec3) -> &mut Shard {
+        let tables = std::sync::Arc::make_mut(&mut self.0);
+        std::sync::Arc::make_mut(&mut tables[Self::index_of(c)])
+    }
+
+    #[inline]
     pub(crate) fn get(&self, c: &IVec3) -> Option<&Chunk> {
-        self.0.get(c).map(|a| &**a)
+        self.shard(c).get(c).map(|a| &**a)
     }
 
     #[inline]
     pub(crate) fn get_mut(&mut self, c: &IVec3) -> Option<&mut Chunk> {
-        self.0.get_mut(c).map(std::sync::Arc::make_mut)
+        self.shard_mut(c).get_mut(c).map(std::sync::Arc::make_mut)
     }
 
     pub(crate) fn get_or_default(&mut self, c: IVec3) -> &mut Chunk {
-        std::sync::Arc::make_mut(self.0.entry(c).or_default())
+        std::sync::Arc::make_mut(self.shard_mut(&c).entry(c).or_default())
     }
 
     pub(crate) fn contains_key(&self, c: &IVec3) -> bool {
-        self.0.contains_key(c)
+        self.shard(c).contains_key(c)
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.0.iter().map(|s| s.len()).sum()
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &IVec3> {
-        self.0.keys()
+        self.0.iter().flat_map(|s| s.keys())
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &Chunk> {
-        self.0.values().map(|a| &**a)
+        self.0.iter().flat_map(|s| s.values()).map(|a| &**a)
     }
 
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Chunk> {
-        self.0.values_mut().map(std::sync::Arc::make_mut)
+        std::sync::Arc::make_mut(&mut self.0)
+            .iter_mut()
+            .filter(|s| !s.is_empty())
+            .flat_map(|s| std::sync::Arc::make_mut(s).values_mut())
+            .map(std::sync::Arc::make_mut)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&IVec3, &Chunk)> {
-        self.0.iter().map(|(c, a)| (c, &**a))
+        self.0.iter().flat_map(|s| s.iter()).map(|(c, a)| (c, &**a))
     }
 
     pub(crate) fn insert(&mut self, c: IVec3, chunk: Chunk) {
-        self.0.insert(c, std::sync::Arc::new(chunk));
+        self.shard_mut(&c).insert(c, std::sync::Arc::new(chunk));
     }
 
     pub(crate) fn remove(&mut self, c: &IVec3) -> Option<Chunk> {
-        self.0.remove(c).map(std::sync::Arc::unwrap_or_clone)
+        self.shard_mut(c).remove(c).map(std::sync::Arc::unwrap_or_clone)
     }
 
     pub(crate) fn reserve(&mut self, n: usize) {
-        self.0.reserve(n);
+        if n >= SHARDS {
+            for table in std::sync::Arc::make_mut(&mut self.0) {
+                std::sync::Arc::make_mut(table).reserve(n.div_ceil(SHARDS));
+            }
+        }
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&IVec3, &Chunk) -> bool) {
-        self.0.retain(|c, a| keep(c, a));
+        for table in std::sync::Arc::make_mut(&mut self.0) {
+            if !table.is_empty() {
+                std::sync::Arc::make_mut(table).retain(|c, a| keep(c, a));
+            }
+        }
     }
 }
 
 impl std::ops::Index<&IVec3> for ChunkMap {
     type Output = Chunk;
     fn index(&self, c: &IVec3) -> &Chunk {
-        &self.0[c]
+        &self.shard(c)[c]
     }
 }
 
@@ -1178,7 +1221,7 @@ impl World {
                     if part(*c) != k {
                         continue;
                     }
-                    let Some(base) = self.chunks.0.get(c) else { continue };
+                    let Some(base) = self.chunks.shard(c).get(c) else { continue };
                     let (r0, w0) = (f.runs.len(), f.rows.len());
                     let (_, copy) = copies.entry(*c).or_insert_with(|| (base.clone(), (**base).clone()));
                     fill_group(copy, &segs[r.clone()], &mut f);
@@ -1226,7 +1269,7 @@ impl World {
         let mut stale: crate::fasthash::FastSet<IVec3> = Default::default();
         let mut old = Vec::with_capacity(p.chunks.len());
         for (c, base, copy) in p.chunks {
-            match self.chunks.0.get_mut(&c) {
+            match self.chunks.shard_mut(&c).get_mut(&c) {
                 Some(now) if std::sync::Arc::ptr_eq(now, &base) => old.push(std::mem::replace(now, copy)),
                 _ => {
                     stale.insert(c);
@@ -1441,6 +1484,32 @@ pub struct WorldStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_share_untouched_tables_and_isolate_writes() {
+        use std::sync::Arc;
+        let mut w = World::new();
+        let a = IVec3::new(-1, 2, 3);
+        let b = a - IVec3::X;
+        let c = a + IVec3::X * 8;
+        for key in [a, b, c] {
+            w.ensure_chunk(key);
+        }
+        let old = w.snapshot();
+        assert!(Arc::ptr_eq(&w.chunks.0, &old.chunks.0));
+        w.set_raw(a * CHUNK, 1);
+        assert_eq!(old.material(a * CHUNK), AIR);
+        assert_eq!(w.material(a * CHUNK), 1);
+        assert!(Arc::ptr_eq(&old.chunks.shard(&b)[&b], &w.chunks.shard(&b)[&b]));
+        let i = ChunkMap::index_of(&c);
+        assert!(Arc::ptr_eq(&old.chunks.0[i], &w.chunks.0[i]));
+        w.chunks.remove(&b);
+        assert!(old.chunks.contains_key(&b));
+        assert!(!w.chunks.contains_key(&b));
+        w.chunks.retain(|p, _| *p == a);
+        assert_eq!(w.chunks.len(), 1);
+        assert_eq!(old.chunks.len(), 3);
+    }
 
     fn loaded_world(min: IVec3, max: IVec3) -> World {
         let mut w = World::new();
