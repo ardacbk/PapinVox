@@ -1,5 +1,6 @@
 //! The pause menu and equipment HUD share a pixel grid and a material atlas.
 //! Hit boxes are recorded from the controls actually drawn in output pixels.
+use super::regions::{BoxOp, BAR_SLOTS};
 use super::*;
 use crate::bindings::Slot;
 
@@ -20,6 +21,8 @@ enum Page {
     World,
     Inventory,
     Tools,
+    /// What to do with the marked box (a tab of Tools).
+    Box,
     Settings,
     Controls,
     Saves,
@@ -31,6 +34,7 @@ enum Page {
 pub(super) enum Tool {
     #[default]
     Build,
+    Paint,
     Ignite,
     Water,
     Blast,
@@ -45,6 +49,7 @@ impl Tool {
     fn label(self) -> &'static str {
         match self {
             Self::Build => "Brush",
+            Self::Paint => "Paint",
             Self::Ignite => "Fire",
             Self::Water => "Water jet",
             Self::Blast => "Blast",
@@ -53,7 +58,11 @@ impl Tool {
         }
     }
     pub(super) fn repeats(self) -> bool {
-        matches!(self, Self::Build | Self::Water)
+        matches!(self, Self::Build | Self::Paint | Self::Water)
+    }
+    /// Choosing a material leaves these equipped; others give way to the brush.
+    fn uses_material(self) -> bool {
+        matches!(self, Self::Build | Self::Paint)
     }
 }
 
@@ -65,6 +74,10 @@ enum Action {
     Quit,
     Material(usize),
     Equip(Tool),
+    BoxOp(BoxOp),
+    ClearBox,
+    /// One step down or up on a value of the Settings page.
+    Dial(Dial, bool),
     Shape,
     Smaller,
     Larger,
@@ -83,14 +96,8 @@ enum Action {
     Shafts,
     Diagnostics,
     Options(bool),
-    Volume,
-    Ambience,
-    Sensitivity,
     Flight,
     Support,
-    Time,
-    Cloud,
-    Rain,
     Clock,
     Glow,
     Grass,
@@ -108,9 +115,24 @@ enum Action {
     LoadSlot,
     DeleteSlot,
     QuickSave,
-    Autosave,
-    Music,
 }
+
+/// The values the Settings page moves in steps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dial {
+    Volume,
+    Music,
+    Ambience,
+    Look,
+    Fov,
+    FlySpeed,
+    Hour,
+    Rain,
+    Clouds,
+    Autosave,
+}
+
+const AUTOSAVE_STEPS: [f32; 6] = [0.0, 1.0, 2.0, 5.0, 10.0, 15.0];
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -226,6 +248,7 @@ impl Canvas<'_> {
             Tool::Blast => ([0x0e, 0x18, 0x3c, 0x7e, 0x66, 0x66, 0x7e, 0x3c], [0.82, 0.28, 0.20, 1.0]),
             Tool::Select => ([0xe7, 0x81, 0x81, 0, 0, 0x81, 0x81, 0xe7], [0.35, 0.56, 0.28, 1.0]),
             Tool::Stamp => ([0x3c, 0x3c, 0x18, 0x18, 0x7e, 0xff, 0, 0x7e], [0.58, 0.38, 0.24, 1.0]),
+            Tool::Paint => ([0x03, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0xe0, 0xc0], [0.62, 0.36, 0.72, 1.0]),
             Tool::Build => {
                 self.cube(x, y, 8, ids::GRASS);
                 return;
@@ -307,6 +330,7 @@ impl Menu {
         .into_iter()
         .enumerate()
         {
+            let here = self.page == page || (self.page == Page::Box && page == Page::Tools);
             if !e.controls.editing && matches!(page, Page::Inventory | Page::Tools) {
                 continue;
             }
@@ -316,13 +340,13 @@ impl Menu {
             let y = 40 + 24 * i as i32;
             let b = [7, y, 97, 23];
             let hover = self.register(&c, b, Action::Page(page));
-            if self.page == page || hover {
-                c.rect(b, if self.page == page { PAPER } else { tint(DARK, 1.4) });
+            if here || hover {
+                c.rect(b, if here { PAPER } else { tint(DARK, 1.4) });
             }
-            if self.page == page {
+            if here {
                 c.rect([7, y, 3, 23], MINT);
             }
-            c.text(16, y + 8, 1, label, if self.page == page { INK } else { LIGHT });
+            c.text(16, y + 8, 1, label, if here { INK } else { LIGHT });
         }
         let quit = [9, 211, 92, 21];
         if self.register(&c, quit, Action::Page(Page::Exit)) {
@@ -372,26 +396,39 @@ impl Menu {
             }
             Page::Inventory => {
                 c.text(125, 48, 2, "Inventory", INK);
-                let count = e.controls.materials.len();
-                let pages = count.div_ceil(9).max(1);
+                // the bar's slots on top, the rest below in rows of nine
+                let materials = &e.controls.materials;
+                let rest = materials.len().saturating_sub(BAR_SLOTS);
+                let pages = rest.div_ceil(2 * BAR_SLOTS).max(1);
                 self.spread = self.spread.min(pages - 1);
-                for (slot, id) in e.controls.materials.iter().enumerate().skip(self.spread * 9).take(9) {
-                    let i = slot % 9;
-                    let x = 124 + (i % 3) as i32 * 118;
-                    let y = 78 + (i / 3) as i32 * 40;
-                    let b = [x, y, 113, 35];
-                    let selected = self.tool == Tool::Build && slot == e.controls.selected;
+                let below = BAR_SLOTS + self.spread * 2 * BAR_SLOTS;
+                let mut named = e.controls.selected;
+                for slot in (0..materials.len().min(BAR_SLOTS)).chain(below..materials.len().min(below + 2 * BAR_SLOTS)) {
+                    let i = if slot < BAR_SLOTS { slot } else { slot - below + BAR_SLOTS };
+                    let x = 124 + (i % BAR_SLOTS) as i32 * 39;
+                    let y = 88 + (i / BAR_SLOTS) as i32 * 36 + if slot < BAR_SLOTS { 0 } else { 12 };
+                    let b = [x, y, 36, 33];
+                    let selected = self.tool.uses_material() && slot == e.controls.selected;
                     let hover = self.register(&c, b, Action::Material(slot));
-                    c.rect([x, y + 2, 113, 35], LINE);
+                    if hover {
+                        named = slot;
+                    }
+                    c.rect([x, y + 2, 36, 33], LINE);
                     c.rect(b, if hover || selected { MINT } else { TILE });
-                    c.cube(x + 6, y + 7, 10, *id);
-                    c.text(x + 31, y + 14, 1, &shorten(&material_name(*id), 10), INK);
-                    if selected {
-                        c.rect([x, y, 3, 35], MUTED);
+                    c.cube(x + 8, y + 5, 10, materials[slot]);
+                    if slot < BAR_SLOTS {
+                        c.text(x + 2, y + 2, 1, &(slot + 1).to_string(), MUTED);
                     }
                 }
+                c.text(125, 74, 1, "On the bar", MUTED);
+                if rest > 0 {
+                    c.text(125, 125, 1, "More: a click puts it in the slot in hand", MUTED);
+                }
+                if let Some(&id) = materials.get(named) {
+                    c.text(300, 74, 1, &shorten(&material_name(id), 21), INK);
+                }
                 if pages > 1 {
-                    self.pager(&mut c, pages, 202);
+                    self.pager(&mut c, pages, 209);
                 }
                 c.text(124, 233, 1, "Brush", MUTED);
                 self.button(&mut c, [176, 226, 91, 22], Action::Shape, if e.controls.cube_brush { "Cube" } else { "Sphere" }, false);
@@ -402,20 +439,21 @@ impl Menu {
             }
             Page::Tools => {
                 c.text(125, 48, 2, "Tools", INK);
-                for (i, t) in [Tool::Build, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp].into_iter().enumerate() {
+                self.tool_tabs(&mut c);
+                for (i, t) in [Tool::Build, Tool::Paint, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp].into_iter().enumerate() {
                     if (t == Tool::Blast && e.controls.blast_m <= 0.0) || (t == Tool::Water && !e.controls.materials.contains(&ids::WATER)) {
                         continue;
                     }
                     let x = 124 + (i % 3) as i32 * 118;
-                    let y = 79 + (i / 3) as i32 * 41;
-                    let b = [x, y, 113, 36];
+                    let y = 72 + (i / 3) as i32 * 36;
+                    let b = [x, y, 113, 32];
                     let hover = self.register(&c, b, Action::Equip(t));
-                    c.rect([x, y + 2, 113, 36], LINE);
+                    c.rect([x, y + 2, 113, 32], LINE);
                     c.rect(b, if hover || self.tool == t { MINT } else { TILE });
-                    c.icon(x + 7, y + 10, t);
-                    c.text(x + 29, y + 14, 1, t.label(), INK);
+                    c.icon(x + 7, y + 8, t);
+                    c.text(x + 29, y + 12, 1, t.label(), INK);
                 }
-                c.text(124, 177, 1, "Editing", MUTED);
+                c.text(124, 182, 1, "Editing", MUTED);
                 for (i, (a, label)) in [(Action::Undo, "Undo"), (Action::Copy, "Copy box"), (Action::Rotate, "Rotate stamp"), (Action::Mirror, "Mirror stamp")]
                     .into_iter()
                     .enumerate()
@@ -424,6 +462,7 @@ impl Menu {
                 }
                 c.text(124, 255, 1, &shorten(&e.status, 43), MUTED);
             }
+            Page::Box => self.box_page(&mut c, e),
             Page::Settings => self.settings(&mut c, e),
             Page::Saves => self.saves_page(&mut c, e),
             Page::Controls if !self.controls_list => self.bindings_page(&mut c, e),
@@ -465,21 +504,18 @@ impl Menu {
                 self.button(c, [177 + 75 * i as i32, 106, 70, 21], Action::Quality(percent), label, selected);
             }
         }
+        let dials: &[Dial] = if self.world_options {
+            &[Dial::Volume, Dial::Music, Dial::Ambience, Dial::Hour, Dial::Rain, Dial::Clouds, Dial::FlySpeed, Dial::Autosave]
+        } else {
+            &[Dial::Fov, Dial::Look]
+        };
         let items = if self.world_options {
             vec![
-                (Action::Volume, format!("Volume {:.0}%", e.volume * 100.0)),
-                (Action::Music, format!("Music {:.0}%", e.sound.music_volume * 100.0)),
-                (Action::Sensitivity, format!("Look {:.1}x", e.controls.look_speed / 0.0025)),
-                (Action::Time, format!("Hour {:.0}", e.day.map_or(papinvox_render::DEFAULT_HOUR, |v| v.hour))),
                 (Action::Clock, format!("Day cycle {}", on(e.day.is_some_and(|v| v.day_length_s > 0.0)))),
-                (Action::Rain, format!("Rain {:.0}%", s.rain * 100.0)),
-                (Action::Cloud, format!("Clouds {:.0}%", s.clouds * 100.0)),
                 (Action::Flight, if e.player.is_none() { "Mode  Fly".into() } else { "Mode  Walk".into() }),
                 (Action::Support, format!("Support {}", on(e.sim.support_on_place))),
                 (Action::Grass, format!("Grass {}", on(s.grass))),
                 (Action::Glow, format!("Glow lights {}", on(s.glow_lights))),
-                (Action::Ambience, format!("Water and rain {:.0}%", e.ambience_volume * 100.0)),
-                (Action::Autosave, if e.saves.autosave_minutes > 0.0 { format!("Autosave {} min", e.saves.autosave_minutes) } else { "Autosave Off".into() }),
             ]
         } else {
             vec![
@@ -495,9 +531,13 @@ impl Menu {
                 (Action::Looks, format!("Materials {}", on(g.looks_enabled))),
             ]
         };
+        let top = if self.world_options { 104 } else { 131 };
+        let place = |i: usize| [124 + (i % 2) as i32 * 177, top + (i / 2) as i32 * 20, 171, 18];
+        for (i, &d) in dials.iter().enumerate() {
+            self.dial(c, place(i), d, e);
+        }
         for (i, (a, label)) in items.iter().enumerate() {
-            let y = if self.world_options { 104 + (i / 2) as i32 * 21 } else { 132 + (i / 2) as i32 * 23 };
-            self.button(c, [124 + (i % 2) as i32 * 177, y, 171, 19], *a, label, false);
+            self.button(c, place(dials.len() + i), *a, label, false);
         }
         if !self.world_options {
             c.text(124, 253, 1, &format!("Display {}x{}  /  Trace {}x{}", g.output_size.0, g.output_size.1, g.internal_size.0, g.internal_size.1), MUTED);
@@ -529,7 +569,7 @@ impl Engine {
     /// Equip the next tool (` , the key left of 1): brush, fire, water jet, blast, box select,
     /// and stamp once something is copied.
     pub(super) fn next_tool(&mut self) {
-        const ORDER: [Tool; 6] = [Tool::Build, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp];
+        const ORDER: [Tool; 7] = [Tool::Build, Tool::Paint, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp];
         let mut i = ORDER.iter().position(|&t| t == self.menu.tool).unwrap_or(0);
         loop {
             i = (i + 1) % ORDER.len();
@@ -574,6 +614,13 @@ impl Engine {
         let small = (unit / 2.0).floor().max(1.0) as u32;
         let shade: Color = [0.05, 0.08, 0.06, 0.55];
         let glass: Color = [0.10, 0.16, 0.15, 0.82];
+        // a marked box shows with every tool: Delete and Ctrl+X act on it
+        if self.controls.editing && (self.menu.tool == Tool::Select || self.selected_box().is_some()) {
+            if let Some((lo, hi)) = self.box_preview() {
+                self.draw_box(lo, hi, if self.selected_box().is_some() { MINT } else { GOLD });
+            }
+        }
+        let marked = self.selected_box();
         let mut c = Canvas { ui: &mut self.ui, x: 0.0, y: 0.0, unit };
         // Draw the reticle at display resolution, after temporal AA and bloom.
         let (cx, cy) = ((w / (2.0 * unit)).round() as i32, (h / (2.0 * unit)).round() as i32);
@@ -623,6 +670,7 @@ impl Engine {
                     keys.extend([
                         (n(action::INVENTORY), "inventory"),
                         (format!("{}-{}", n(action::MATERIALS[0]), n(action::MATERIALS[8])), "material"),
+                        (n(action::PICK_MATERIAL), "pick material"),
                         (n(action::NEXT_TOOL), "next tool"),
                         (format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size"),
                         (n(action::BREAK_OBJECT), "break object"),
@@ -649,7 +697,7 @@ impl Engine {
             return;
         }
         let tool = self.menu.tool;
-        let mats: Vec<MaterialId> = self.controls.materials.iter().copied().take(9).collect();
+        let mats: Vec<MaterialId> = self.controls.materials.iter().copied().take(BAR_SLOTS).collect();
         let id = self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE);
         let (name, hint) = match tool {
             Tool::Build => (
@@ -663,8 +711,15 @@ impl Engine {
             Tool::Ignite => ("Fire".into(), "Click to ignite".into()),
             Tool::Water => ("Water jet".into(), "Hold to spray".into()),
             Tool::Blast => ("Blast".into(), "Click to blast".into()),
-            Tool::Select => ("Box select".into(), "Left: corner 1   Right: corner 2".into()),
-            Tool::Stamp => ("Stamp".into(), "Click: place   Ctrl+R: turn".into()),
+            Tool::Paint => (material_name(id), format!("Paint {}   Left: paint   Right: pick", 2 * self.controls.brush + 1)),
+            Tool::Select => match marked {
+                Some((lo, hi)) => {
+                    let m = (hi - lo).as_vec3() * papinvox_core::voxel_size_m();
+                    (format!("{:.1}x{:.1}x{:.1} m", m.x, m.y, m.z), "Ctrl+C copy  X cut  B fill  Wheel: height".into())
+                }
+                None => ("Box select".into(), "Left: corner 1   Right: corner 2".into()),
+            },
+            Tool::Stamp => ("Stamp".into(), "Click: place   Wheel: turn   Ctrl+M: mirror".into()),
         };
         // the bar: one slot per material, a gap, the tool slot
         let n = mats.len() as i32;
@@ -674,7 +729,7 @@ impl Engine {
         c.rect([bx, by, bar_w, 28], glass);
         for (i, &m) in mats.iter().enumerate() {
             let x = bx + 3 + i as i32 * 24;
-            let on = tool == Tool::Build && i == self.controls.selected;
+            let on = tool.uses_material() && i == self.controls.selected;
             if on {
                 c.rect([x - 2, by + 1, 26, 26], MINT);
             }
@@ -868,7 +923,9 @@ impl Engine {
     }
     pub(super) fn select_material(&mut self, i: usize) {
         self.controls.selected = i;
-        self.menu.tool = Tool::Build;
+        if !self.menu.tool.uses_material() {
+            self.menu.tool = Tool::Build;
+        }
     }
     fn menu_action<G: Game>(&mut self, game: &mut G, a: Action) {
         match a {
@@ -883,7 +940,7 @@ impl Engine {
             Action::Quit => self.view.quit = true,
             Action::QuickSave => self.quick_save(game, true),
             Action::Material(i) => {
-                self.select_material(i);
+                self.take_material(i);
                 self.resume_menu();
             }
             Action::Equip(t) => {
@@ -894,6 +951,14 @@ impl Engine {
                 self.menu.tool = t;
                 self.resume_menu();
             }
+            Action::BoxOp(op) => {
+                // back to the world to see it done
+                if self.box_op(op) {
+                    self.resume_menu();
+                }
+            }
+            Action::ClearBox => self.selection = [None; 2],
+            Action::Dial(d, up) => self.turn_dial(d, up),
             Action::Shape => self.controls.cube_brush = !self.controls.cube_brush,
             Action::Smaller => self.controls.brush = (self.controls.brush - 1).max(0),
             Action::Larger => self.controls.brush = (self.controls.brush + 1).min(self.controls.max_brush),
@@ -926,21 +991,12 @@ impl Engine {
                 self.menu.focus = None;
             }
             Action::Diagnostics => self.diagnostics = !self.diagnostics,
-            Action::Volume => self.volume = if self.volume >= 0.99 { 0.0 } else { (self.volume + 0.1).min(1.0) },
-            Action::Ambience => self.ambience_volume = if self.ambience_volume >= 0.99 { 0.0 } else { (self.ambience_volume + 0.1).min(1.0) },
-            Action::Sensitivity => self.controls.look_speed = if self.controls.look_speed >= 0.0049 { 0.00125 } else { self.controls.look_speed + 0.00125 },
             Action::Flight => self.toggle_flight(),
             Action::Support => self.sim.support_on_place = !self.sim.support_on_place,
-            Action::Time => {
-                let day = self.day.get_or_insert(DayNight::at(papinvox_render::DEFAULT_HOUR));
-                day.hour = (day.hour + 1.0).floor().rem_euclid(24.0);
-            }
             Action::Clock => {
                 let day = self.day.get_or_insert(DayNight::at(papinvox_render::DEFAULT_HOUR));
                 day.day_length_s = if day.day_length_s > 0.0 { 0.0 } else { 600.0 };
             }
-            Action::Rain => self.settings.rain = next_quarter(self.settings.rain),
-            Action::Cloud => self.settings.clouds = next_quarter(self.settings.clouds),
             Action::Grass => self.settings.grass = !self.settings.grass,
             Action::Glow => self.settings.glow_lights = !self.settings.glow_lights,
             Action::Looks => self.view.looks_enabled = Some(!self.view.looks_enabled.unwrap_or(self.gpu_info.looks_enabled)),
@@ -952,12 +1008,6 @@ impl Engine {
                 self.menu.spread += 1;
                 self.menu.hits.clear();
             }
-            Action::Music => self.sound.music_volume = if self.sound.music_volume >= 0.99 { 0.0 } else { (self.sound.music_volume + 0.1).min(1.0) },
-            Action::Autosave => {
-                const STEPS: [f32; 6] = [0.0, 1.0, 2.0, 5.0, 10.0, 15.0];
-                let i = STEPS.iter().position(|&s| s > self.saves.autosave_minutes).unwrap_or(0);
-                self.saves.autosave_minutes = STEPS[i];
-            }
             Action::Rebind(..) | Action::ResetBindings | Action::ControlsList(_) => self.bindings_action(a),
             Action::Slot(..) | Action::NewSlot | Action::SaveSlot | Action::LoadSlot | Action::DeleteSlot => self.slots_action(game, a),
         }
@@ -968,6 +1018,10 @@ impl Engine {
         self.last_edit_tick = self.sim.tick;
         match self.menu.tool {
             Tool::Build => self.use_tool(left),
+            Tool::Paint if left => self.paint_target(),
+            Tool::Paint => {
+                self.pick_material();
+            }
             Tool::Ignite => self.ignite_target(),
             Tool::Water => self.sim.submit(Command::SprayWater { from: self.camera.pos, dir: self.camera.forward() }),
             Tool::Blast => {
@@ -982,8 +1036,11 @@ impl Engine {
     pub(super) fn mark_corner(&mut self, index: usize) {
         if let Some(h) = self.pick_unblocked() {
             self.selection[index] = Some(h.cell);
-            self.status =
-                if self.selection.iter().all(Option::is_some) { "Box selected. Open Tools to copy it.".into() } else { format!("Corner {} set", index + 1) };
+            self.status = if self.selection.iter().all(Option::is_some) {
+                "Box marked: wheel sets its height, Ctrl+C copies, Ctrl+X cuts".into()
+            } else {
+                format!("Corner {} set", index + 1)
+            };
         }
     }
 }
@@ -1304,8 +1361,121 @@ impl Engine {
     }
 }
 
-fn next_quarter(v: f32) -> f32 {
-    ((v * 4.0).round() as u32 + 1).rem_euclid(5) as f32 * 0.25
+impl Menu {
+    /// The two tabs of the Tools page.
+    fn tool_tabs(&mut self, c: &mut Canvas) {
+        self.button(c, [300, 46, 84, 18], Action::Page(Page::Tools), "Equip", self.page == Page::Tools);
+        self.button(c, [390, 46, 84, 18], Action::Page(Page::Box), "Box", self.page == Page::Box);
+    }
+
+    /// What can be done with the marked box and the copy in hand.
+    fn box_page(&mut self, c: &mut Canvas, e: &Engine) {
+        c.text(125, 48, 2, "Box", INK);
+        self.tool_tabs(c);
+        let metres = |s: IVec3| {
+            let m = s.as_vec3() * papinvox_core::voxel_size_m();
+            format!("{:.1} x {:.1} x {:.1} m", m.x, m.y, m.z)
+        };
+        let marked = e.selected_box().map_or("none (Box select: two clicks)".into(), |(lo, hi)| metres(hi - lo));
+        c.text(124, 77, 1, &format!("Marked  {marked}"), INK);
+        c.text(124, 90, 1, &format!("Copied  {}", e.clipboard.as_ref().map_or("nothing".into(), |p| metres(p.size))), INK);
+        let m = e.material_in_hand();
+        let name = shorten(&material_name(m), 11);
+        let rows = [
+            (Action::Equip(Tool::Select), "Mark a box".to_string()),
+            (Action::ClearBox, "Unmark".into()),
+            (Action::BoxOp(BoxOp::Copy), "Copy     Ctrl+C".into()),
+            (Action::BoxOp(BoxOp::Cut), "Cut      Ctrl+X".into()),
+            (Action::BoxOp(BoxOp::Fill(m)), format!("Fill {name}")),
+            (Action::BoxOp(BoxOp::Repaint(m)), format!("Repaint {name}")),
+            (Action::BoxOp(BoxOp::Delete), format!("Delete   {}", e.bindings.describe(action::DELETE_BOX))),
+            (Action::Equip(Tool::Stamp), "Place the copy".into()),
+            (Action::Rotate, "Turn     Ctrl+R".into()),
+            (Action::Mirror, "Mirror   Ctrl+M".into()),
+        ];
+        for (i, (a, label)) in rows.into_iter().enumerate() {
+            self.button(c, [124 + (i % 2) as i32 * 177, 107 + (i / 2) as i32 * 27, 170, 23], a, &label, false);
+        }
+        c.text(124, 255, 1, &shorten(&e.status, 43), MUTED);
+    }
+
+    /// A value with a step down on its left, a step up on its right and a
+    /// bar for how far along it is.
+    fn dial(&mut self, c: &mut Canvas, [x, y, w, h]: [i32; 4], d: Dial, e: &Engine) {
+        let (label, share) = e.dial(d);
+        c.rect([x, y + 1, w, h], LINE);
+        c.rect([x, y, w, h - 1], TILE);
+        c.rect([x + 20, y + h - 4, w - 40, 2], LINE);
+        c.rect([x + 20, y + h - 4, ((w - 40) as f32 * share.clamp(0.0, 1.0)).round() as i32, 2], MUTED);
+        for (bx, sign, up) in [(x, "-", false), (x + w - 18, "+", true)] {
+            if self.register(c, [bx, y, 18, h - 1], Action::Dial(d, up)) {
+                c.rect([bx, y, 18, h - 1], MINT);
+            }
+            c.text(bx + 5, y + (h - 8) / 2, 1, sign, INK);
+        }
+        c.text(x + 22, y + (h - 12) / 2, 1, &label, INK);
+    }
+}
+
+impl Engine {
+    /// A settings value as text, and how far along its range it is.
+    fn dial(&self, d: Dial) -> (String, f32) {
+        let percent = |name: &str, v: f32| (format!("{name} {:.0}%", v * 100.0), v);
+        match d {
+            Dial::Volume => percent("Volume", self.volume),
+            Dial::Music => percent("Music", self.sound.music_volume),
+            Dial::Ambience => percent("Ambience", self.ambience_volume),
+            Dial::Rain => percent("Rain", self.settings.rain),
+            Dial::Clouds => percent("Clouds", self.settings.clouds),
+            Dial::Look => {
+                let v = self.controls.look_speed / 0.0025;
+                (format!("Look {v:.1}x"), (v - 0.2) / 2.8)
+            }
+            Dial::Fov => {
+                let v = self.camera.fov_y.to_degrees();
+                (format!("View {v:.0} deg"), (v - 40.0) / 70.0)
+            }
+            Dial::FlySpeed => (format!("Fly {:.0} m/s", self.controls.fly_speed), (self.controls.fly_speed - 2.0) / 18.0),
+            Dial::Hour => {
+                let h = self.day.map_or(papinvox_render::DEFAULT_HOUR, |v| v.hour);
+                (format!("Hour {h:.0}"), h / 24.0)
+            }
+            Dial::Autosave => {
+                let v = self.saves.autosave_minutes;
+                (if v > 0.0 { format!("Autosave {v} min") } else { "Autosave Off".into() }, v / 15.0)
+            }
+        }
+    }
+
+    /// One step down or up; every value stops at its ends except the hour,
+    /// which goes round.
+    fn turn_dial(&mut self, d: Dial, up: bool) {
+        let step = |v: f32, by: f32, lo: f32, hi: f32| ((v / by).round() * by + if up { by } else { -by }).clamp(lo, hi);
+        match d {
+            Dial::Volume => self.volume = step(self.volume, 0.1, 0.0, 1.0),
+            Dial::Music => self.sound.music_volume = step(self.sound.music_volume, 0.1, 0.0, 1.0),
+            Dial::Ambience => self.ambience_volume = step(self.ambience_volume, 0.1, 0.0, 1.0),
+            Dial::Rain => self.settings.rain = step(self.settings.rain, 0.25, 0.0, 1.0),
+            Dial::Clouds => self.settings.clouds = step(self.settings.clouds, 0.25, 0.0, 1.0),
+            Dial::Look => self.controls.look_speed = step(self.controls.look_speed, 0.0005, 0.0005, 0.0075),
+            Dial::Fov => {
+                let fov = step(self.camera.fov_y.to_degrees(), 5.0, 40.0, 110.0);
+                self.controls.fov = Some(fov);
+                self.camera.fov_y = fov.to_radians();
+                self.view.reset_history = true;
+            }
+            Dial::FlySpeed => self.controls.fly_speed = step(self.controls.fly_speed, 2.0, 2.0, 20.0),
+            Dial::Hour => {
+                let day = self.day.get_or_insert(DayNight::at(papinvox_render::DEFAULT_HOUR));
+                day.hour = (if up { day.hour.floor() + 1.0 } else { day.hour.ceil() - 1.0 }).rem_euclid(24.0);
+            }
+            Dial::Autosave => {
+                let now = self.saves.autosave_minutes;
+                let next = if up { AUTOSAVE_STEPS.iter().find(|&&s| s > now) } else { AUTOSAVE_STEPS.iter().rev().find(|&&s| s < now) };
+                self.saves.autosave_minutes = next.copied().unwrap_or(now);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

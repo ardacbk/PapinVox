@@ -8,6 +8,12 @@ until then, anything may change between commits.
 
 ### Added
 
+- Paint tool (`Engine::paint`) that recolours surfaces without changing their
+  shape, a material picker on the middle button (`Engine::pick_material`;
+  the blast moves to Backspace), and cut, fill, repaint and delete for the
+  marked box (`Engine::box_op`), with its outline on screen.
+- Inventory with 27 materials, field of view (`Controls::fov`) and flying
+  speed in the settings, values that step down as well as up.
 - `voxel-app`: a crate for building games on the engine. It provides a window,
   the fixed-step frame loop, built-in walk/fly and dig/build controls that can
   be switched off, and a `Game` trait with `start`, `tick`, `frame`, `key` and

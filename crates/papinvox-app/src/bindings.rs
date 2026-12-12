@@ -31,6 +31,8 @@ pub mod action {
     pub const DIG: &str = "dig";
     pub const BUILD: &str = "build";
     pub const BLAST: &str = "blast";
+    pub const PICK_MATERIAL: &str = "pick_material";
+    pub const DELETE_BOX: &str = "delete_box";
     pub const INVENTORY: &str = "inventory";
     pub const NEXT_TOOL: &str = "next_tool";
     pub const BRUSH_SMALLER: &str = "brush_smaller";
@@ -224,7 +226,9 @@ impl Bindings {
         add(BREAK_OBJECT, "Break whole object", [Some(K(C::KeyQ)), None], Some(PadButton::DPadLeft));
         add(DIG, "Dig / throw", [Some(M(MouseButton::Left)), None], Some(PadButton::RightTrigger));
         add(BUILD, "Build", [Some(M(MouseButton::Right)), None], Some(PadButton::LeftTrigger));
-        add(BLAST, "Blast", [Some(M(MouseButton::Middle)), None], None);
+        add(PICK_MATERIAL, "Pick material", [Some(M(MouseButton::Middle)), None], None);
+        add(BLAST, "Blast", [Some(K(C::Backspace)), None], None);
+        add(DELETE_BOX, "Delete marked box", [Some(K(C::Delete)), None], None);
         add(INVENTORY, "Inventory", [Some(K(C::Tab)), None], None);
         add(NEXT_TOOL, "Next tool", [Some(K(C::Backquote)), None], None);
         add(BRUSH_SMALLER, "Brush smaller", [Some(K(C::BracketLeft)), None], Some(PadButton::DPadDown));

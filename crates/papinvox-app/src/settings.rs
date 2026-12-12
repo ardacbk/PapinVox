@@ -100,6 +100,10 @@ impl Engine {
         put("ambience_volume", format!("{:.2}", self.ambience_volume));
         put("music_volume", format!("{:.2}", self.sound.music_volume));
         put("look_speed", format!("{:.5}", self.controls.look_speed));
+        if let Some(fov) = self.controls.fov {
+            put("fov", format!("{fov:.0}"));
+        }
+        put("fly_speed", format!("{:.1}", self.controls.fly_speed));
         put("pad_look_speed", format!("{:.2}", self.controls.pad_look_speed));
         // with dynamic resolution the scale chosen, not the one it is at now
         let chosen = if g.auto_scale && g.scale_limit > 0.0 { g.scale_limit } else { g.render_scale };
@@ -148,6 +152,8 @@ impl Engine {
                 "ambience_volume" => put_number(v, 0.0, 1.0, &mut self.ambience_volume),
                 "music_volume" => put_number(v, 0.0, 1.0, &mut self.sound.music_volume),
                 "look_speed" => put_number(v, 0.0001, 0.05, &mut self.controls.look_speed),
+                "fov" => number(v, 40.0, 110.0).map(|x| self.controls.fov = Some(x)),
+                "fly_speed" => put_number(v, 1.0, 200.0, &mut self.controls.fly_speed),
                 "pad_look_speed" => put_number(v, 0.1, 20.0, &mut self.controls.pad_look_speed),
                 "autosave_minutes" => put_number(v, 0.0, 1440.0, &mut self.saves.autosave_minutes),
                 "render_scale" => number(v, 0.25, 1.0).map(|x| w.render_scale = Some(x)),
