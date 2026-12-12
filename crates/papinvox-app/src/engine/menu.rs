@@ -5,14 +5,14 @@ use super::*;
 use crate::bindings::Slot;
 
 type Color = [f32; 4];
-const INK: Color = [0.10, 0.16, 0.15, 1.0];
-const DARK: Color = [0.14, 0.21, 0.19, 1.0];
+const INK: Color = [0.065, 0.085, 0.12, 1.0];
+const DARK: Color = [0.115, 0.15, 0.20, 1.0];
 const PAPER: Color = [0.92, 0.91, 0.84, 1.0];
 const TILE: Color = [0.98, 0.97, 0.91, 1.0];
 const LINE: Color = [0.73, 0.75, 0.65, 1.0];
 const MUTED: Color = [0.32, 0.39, 0.33, 1.0];
 const LIGHT: Color = [0.91, 0.94, 0.84, 1.0];
-const MINT: Color = [0.74, 0.90, 0.52, 1.0];
+const MINT: Color = [0.46, 0.9, 0.81, 1.0];
 const GOLD: Color = [1.0, 0.76, 0.36, 1.0];
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -398,6 +398,7 @@ impl Menu {
                 }
                 let title = match e.origin.scene {
                     Scene::Landscape => format!("VALLEY  {}", e.origin.seed),
+                    Scene::Gorge => format!("EMBER GORGE  {}", e.origin.seed),
                     Scene::Highlands => format!("HIGHLANDS  {}", e.origin.seed),
                     _ => "CURRENT WORLD".to_string(),
                 };
@@ -634,12 +635,34 @@ impl Engine {
         } else if self.menu.tool.is_shape() && self.held.is_none() {
             self.shape_preview();
         }
+        if self.controls.editing
+            && self.menu.tool == Tool::Build
+            && self.held.is_none()
+            && self.controls.materials.get(self.controls.selected) != Some(&ids::WATER)
+            && !self.action_held(action::DIG)
+        {
+            if let Some((cell, normal)) = self.settings.selected.filter(|(_, n)| *n != IVec3::ZERO) {
+                let r = self.controls.brush;
+                let centre = cell + normal * (r + 1);
+                let lo = centre - IVec3::splat(r);
+                let hi = centre + IVec3::splat(r + 1);
+                let shape =
+                    if self.controls.cube_brush { EditShape::Box { min: lo, max: hi } } else { EditShape::Sphere { center: centre, radius: r as f32 + 0.5 } };
+                let blocked = shape.contains(self.camera.pos.floor().as_ivec3()) || self.player.as_ref().is_some_and(|p| p.overlaps_shape(&shape));
+                let color = if blocked { [1.0, 0.3, 0.17, 0.9] } else { [0.88, 1.0, 0.97, 0.72] };
+                if self.controls.cube_brush || r == 0 {
+                    self.outline_box(lo, hi, color);
+                } else {
+                    self.outline_ball(centre.as_vec3() + Vec3::splat(0.5), r as f32 + 0.5, color);
+                }
+            }
+        }
         let (w, h) = (self.ui.size.0 as f32, self.ui.size.1 as f32);
         let unit = self.hud_unit();
         let (sw, sh) = ((w / unit).floor() as i32, (h / unit).floor() as i32);
         let small = (unit / 2.0).floor().max(1.0) as u32;
-        let shade: Color = [0.05, 0.08, 0.06, 0.55];
-        let glass: Color = [0.10, 0.16, 0.15, 0.82];
+        let shade: Color = [0.032, 0.046, 0.065, 0.64];
+        let glass: Color = [0.042, 0.058, 0.09, 0.76];
         // a marked box shows with every tool: Delete and Ctrl+X act on it
         if self.controls.editing && (self.menu.tool == Tool::Select || self.selected_box().is_some()) {
             if let Some((lo, hi)) = self.box_preview() {
@@ -651,9 +674,16 @@ impl Engine {
         let mut c = Canvas { ui: &mut self.ui, x: 0.0, y: 0.0, unit };
         // Draw the reticle at display resolution, after temporal AA and bloom.
         let (cx, cy) = ((w / (2.0 * unit)).round() as i32, (h / (2.0 * unit)).round() as i32);
-        for (dx, dy, sx, sy) in [(-5, 0, 3, 1), (3, 0, 3, 1), (0, -5, 1, 3), (0, 3, 1, 3)] {
+        let (gap, colour) = self
+            .brush_pulse
+            .and_then(|(tick, dig)| {
+                let elapsed = self.sim.tick.saturating_sub(tick);
+                (elapsed < 6).then(|| (3 - elapsed as i32 / 2, if dig { GOLD } else { MINT }))
+            })
+            .unwrap_or((0, LIGHT));
+        for (dx, dy, sx, sy) in [(-4 - gap, 0, 2, 1), (3 + gap, 0, 2, 1), (0, -4 - gap, 1, 2), (0, 3 + gap, 1, 2)] {
             c.rect([cx + dx - 1, cy + dy - 1, sx + 2, sy + 2], [0.07, 0.1, 0.09, 0.7]);
-            c.rect([cx + dx, cy + dy, sx, sy], LIGHT);
+            c.rect([cx + dx, cy + dy, sx, sy], colour);
         }
 
         // where: walking or flying, the hour, the position and the heading
@@ -680,32 +710,37 @@ impl Engine {
             format!("{dir:<2} {:>3.0}  {:.0} {:.0} {:.0} m", deg, p.x, p.y, p.z),
         ];
         let card_w = lines.iter().map(|l| l.len() as i32).max().unwrap_or(0) * 8 + 14;
-        c.rect([6, 6, card_w, STATUS_CARD_BOTTOM - 6], glass);
-        c.rect([6, 6, 2, STATUS_CARD_BOTTOM - 6], if self.player.is_some() { MINT } else { GOLD });
-        c.text(12, 9, 1, &lines[0], LIGHT);
-        c.text(12, 24, 1, &lines[1], MINT);
+        if !self.hud_keys {
+            let label = format!("{dir}   {}  |  {} keys", lines[0], self.bindings.describe(action::HIDE_KEYS));
+            let width = label.len() as i32 * 8 + 16;
+            c.rect([(sw - width) / 2, 5, width, 16], glass);
+            c.text((sw - width) / 2 + 8, 9, 1, &label, LIGHT);
+        } else {
+            c.rect([6, 6, card_w, STATUS_CARD_BOTTOM - 6], glass);
+            c.rect([6, 6, 2, STATUS_CARD_BOTTOM - 6], if self.player.is_some() { MINT } else { GOLD });
+            c.text(12, 9, 1, &lines[0], LIGHT);
+            c.text(12, 24, 1, &lines[1], MINT);
+        }
 
         // the keys, top right (F1 hides them)
-        if self.controls.pause_menu {
+        if self.controls.pause_menu && self.hud_keys {
             let n = |a: &str| self.bindings.describe(a);
-            let mut keys: Vec<(String, &str)> = vec![("Esc".into(), "menu"), (n(action::HIDE_KEYS), if self.hud_keys { "hide keys" } else { "keys" })];
-            if self.hud_keys {
-                if self.controls.movement {
-                    keys.push((n(action::FLY), if self.player.is_some() { "fly" } else { "walk" }));
-                }
-                if self.controls.editing {
-                    keys.extend([
-                        (n(action::INVENTORY), "inventory"),
-                        (format!("{}-{}", n(action::MATERIALS[0]), n(action::MATERIALS[8])), "material"),
-                        (n(action::PICK_MATERIAL), "pick material"),
-                        (n(action::NEXT_TOOL), "next tool"),
-                        (format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size"),
-                        (n(action::BREAK_OBJECT), "break object"),
-                    ]);
-                }
-                if self.controls.carrying {
-                    keys.push((n(action::PICK_UP), "pick up / drop"));
-                }
+            let mut keys: Vec<(String, &str)> = vec![("Esc".into(), "menu"), (n(action::HIDE_KEYS), "hide keys")];
+            if self.controls.movement {
+                keys.push((n(action::FLY), if self.player.is_some() { "fly" } else { "walk" }));
+            }
+            if self.controls.editing {
+                keys.extend([
+                    (n(action::INVENTORY), "inventory"),
+                    (format!("{}-{}", n(action::MATERIALS[0]), n(action::MATERIALS[8])), "material"),
+                    (n(action::PICK_MATERIAL), "pick material"),
+                    (n(action::NEXT_TOOL), "next tool"),
+                    (format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size"),
+                    (n(action::BREAK_OBJECT), "break object"),
+                ]);
+            }
+            if self.controls.carrying {
+                keys.push((n(action::PICK_UP), "pick up / drop"));
             }
             // keys in one column, what they do in the next
             let kcol = keys.iter().map(|(k, _)| k.len() as i32).max().unwrap_or(0) * 8 + 10;
@@ -747,21 +782,20 @@ impl Engine {
                 None => ("Box select".into(), "Left: corner 1   Right: corner 2".into()),
             },
             Tool::Line | Tool::Box | Tool::Room | Tool::Ball | Tool::Fill => (format!("{}: {}", tool.label(), material_name(id)), shape_hint),
-            Tool::Stamp => ("Stamp".into(), "Click: place   Wheel: turn   Ctrl+M: mirror".into()),
+            Tool::Stamp => ("Stamp".into(), "Left: fix  Right: drop  Wheel: turn".into()),
         };
         // the bar: one slot per material, a gap, the tool slot
         let n = mats.len() as i32;
         let bar_w = n * 24 + 2 + 30;
         let (bx, by) = ((sw - bar_w) / 2, sh - 32);
-        c.rect([bx + 2, by + 2, bar_w, 28], shade);
-        c.rect([bx, by, bar_w, 28], glass);
+        c.rect([bx, by + 1, bar_w, 26], shade);
         for (i, &m) in mats.iter().enumerate() {
             let x = bx + 3 + i as i32 * 24;
             let on = tool.uses_material() && i == self.controls.selected;
             if on {
-                c.rect([x - 2, by + 1, 26, 26], MINT);
+                c.rect([x - 1, by, 24, 27], GOLD);
             }
-            c.rect([x, by + 3, 22, 22], if on { INK } else { DARK });
+            c.rect([x, by + 2, 22, 23], if on { DARK } else { glass });
             c.cube(x + 3, by + 6, 8, m);
         }
         let tx = bx + 3 + n * 24 + 4;
@@ -792,6 +826,7 @@ impl Engine {
         let tool_key = self.bindings.describe(action::NEXT_TOOL);
         c.ui.glyphs(ox + (tx + 1) as f32 * unit, oy + (by + 4) as f32 * unit, small, [1.0, 0.76, 0.36, 0.9], &tool_key);
         // what is in hand and what the buttons do, just above the bar
+        let hint = shorten(&hint, ((sw / 8 - 6 - name.len().min(22) as i32).max(1)) as usize);
         let label = format!("{}   {}", shorten(&name, 22), hint);
         let lw = label.len() as i32 * 8 + 12;
         let lx = (sw - lw) / 2;
@@ -799,15 +834,32 @@ impl Engine {
         c.text(lx + 6, by - 13, 1, &shorten(&name, 22), LIGHT);
         c.text(lx + 6 + (shorten(&name, 22).len() as i32 + 3) * 8, by - 13, 1, &hint, MINT);
     }
+    fn drop_origin(&self, size: IVec3) -> IVec3 {
+        let centre = self.camera.pos + self.camera.forward() * (3.0 * Self::cells_per_metre());
+        centre.floor().as_ivec3() - size / 2
+    }
+
     /// The box the stamp would fill, red where it may not.
     fn stamp_preview(&mut self) {
-        let (Some(p), Some((cell, normal))) = (&self.clipboard, self.settings.selected) else {
-            return;
-        };
-        let at = Self::stamp_origin(cell, normal, p.size);
-        let color = if self.stamp_blocked(p, at) { [1.0, 0.36, 0.24, 1.0] } else { MINT };
-        let size = p.size;
-        self.outline_box(at, at + size, color);
+        let Some(p) = self.clipboard.clone() else { return };
+        let drop = self.drop_origin(p.size);
+        let blocked = self.stamp_blocked(&p, drop) || self.sim.rigid.body_in_box(drop.as_vec3(), (drop + p.size).as_vec3()).is_some();
+        // The floating preview only marks the corners. The full wireframe
+        // belongs to the fixed stamp on the targeted surface.
+        let color = if blocked { [1.0, 0.3, 0.18, 1.0] } else { GOLD };
+        for i in 0..8 {
+            let side = IVec3::new(i & 1, (i >> 1) & 1, i >> 2);
+            let corner = (drop + side * p.size).as_vec3();
+            let edge = (IVec3::ONE - 2 * side).as_vec3() * p.size.as_vec3() * 0.14;
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                self.dotted(corner, corner + edge * axis, color);
+            }
+        }
+        if let Some((cell, normal)) = self.settings.selected {
+            let at = Self::stamp_origin(cell, normal, p.size);
+            let color = if self.stamp_blocked(&p, at) { [1.0, 0.36, 0.24, 1.0] } else { MINT };
+            self.outline_box(at, at + p.size, color);
+        }
     }
 
     pub(crate) fn menu_resized(&mut self) {
@@ -1030,7 +1082,17 @@ impl Engine {
                 }
             }
             Tool::Select => self.mark_corner(usize::from(!left)),
-            Tool::Stamp => self.clipboard_key(KeyCode::KeyV),
+            Tool::Stamp if left => self.clipboard_key(KeyCode::KeyV),
+            Tool::Stamp => {
+                let Some(prefab) = self.clipboard.clone() else { return };
+                let at = self.drop_origin(prefab.size);
+                if self.stamp_blocked(&prefab, at) || !self.sim.can_launch(&prefab, at) {
+                    self.status = "Aim at open space above water or ground".into();
+                    return;
+                }
+                let op_id = self.next_op();
+                self.sim.submit(Command::Launch { op_id, at, prefab });
+            }
             Tool::Line | Tool::Box | Tool::Room | Tool::Ball => self.shape_click(left),
             Tool::Fill if left => self.use_tool(true),
             Tool::Fill => self.fill_click(),
@@ -1500,6 +1562,33 @@ mod tests {
         let (_, [x, y, w, h]) = *e.menu.hits.iter().find(|(a, _)| *a == action).expect("visible button");
         e.menu_pointer(Some(Vec2::new(x + w / 2.0, y + h / 2.0)));
         e.menu_click(&mut ());
+    }
+
+    #[test]
+    fn right_stamp_drops_a_body_and_rejects_a_second_copy_inside_it() {
+        let mut e = scene();
+        e.camera = Camera::look_at(Vec3::new(1.0, 16.0, 16.0), Vec3::new(30.0, 16.0, 16.0), 60.0);
+        let mut p = Prefab::new(IVec3::splat(2));
+        p.cells.fill(ids::PLANKS);
+        e.equip_stamp(Arc::new(p));
+        e.apply_equipped(false);
+        e.sim.step();
+        assert_eq!(e.sim.bodies.len(), 1);
+        e.apply_equipped(false);
+        e.sim.step();
+        assert_eq!(e.sim.bodies.len(), 1);
+        assert!(e.status.contains("open space"));
+    }
+
+    #[test]
+    fn fire_and_leaf_changes_coalesce_grass_scans() {
+        let mut e = scene();
+        e.take_terrain_change();
+        for m in [ids::LEAVES, ids::EMBER, AIR, ids::STONE] {
+            e.edit(EditShape::Cell(IVec3::new(10, 5, 10)), m);
+            e.step(&mut ());
+            assert_eq!(e.take_terrain_change(), if m == ids::STONE { papinvox_render::TerrainChange::Ground } else { papinvox_render::TerrainChange::Unknown });
+        }
     }
 
     #[test]

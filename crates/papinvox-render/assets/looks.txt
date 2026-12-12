@@ -12,15 +12,16 @@
 # res (cells per 10 cm). noise(p, size) gives blobs about size across.
 # See papinvox_render::looks for all the functions.
 
-gradient stone_g  = 0 #57524e, 0.5 #6b6866, 1 #87837d
+gradient stone_g  = 0 #392932, 0.30 #604137, 0.49 #876450, 0.69 #aa8060, 1 #e1bf95
+gradient oak_g = 0 #512817, 0.38 #98502b, 0.67 #c47e44, 1 #f2be77
 gradient beds_g   = 0 #4d413c, 0.38 #665047, 0.46 #93684e, 0.70 #ad8563, 1 #b99b77
 gradient dirt_g   = 0 #4f321d, 0.45 #6b4529, 1 #8f6039
-gradient grass_g  = 0 #2a560a, 0.5 #4a7e10, 1 #74a61a
+gradient grass_g  = 0 #254d20, 0.35 #47852a, 0.58 #76ae29, 1 #bbc941
 gradient sand_g   = 0 #b9a273, 0.5 #ccb787, 1 #e2cf9f
 gradient bark_g   = 0 #5a3218, 0.6 #7c4a26, 1 #a06a3a
 gradient leaf_g   = 0 #34460a, 0.45 #607a14, 1 #96aa28
 gradient pink_g   = 0 #a8365e, 0.5 #d45e86, 1 #ec8eae
-gradient copper_g = 0 #5e0802, 0.5 #b41a08, 1 #e43a12
+gradient copper_g = 0 #651325, 0.37 #b7240e, 0.65 #ed490d, 1 #ff9922
 gradient path_g   = 0 #9d7044, 0.5 #b98853, 1 #d6a76d
 gradient pine_g   = 0 #1a3a29, 0.5 #2a5438, 1 #427248
 gradient birch_g  = 0 #4e8a0c, 0.5 #7ab818, 1 #aedc34
@@ -30,9 +31,18 @@ gradient pbark_g  = 0 #2c1a12, 0.5 #4c2e20, 1 #72462f
 gradient rainbow  = 0 #ff6060, 0.17 #ffb860, 0.33 #ffef60, 0.5 #70ff90, 0.67 #60c8ff, 0.83 #a868ff, 1 #ff6060
 
 look stone {
-    let n = noise(cell, 25cm) * 0.7 + noise(cell, 5cm) * 0.3
-    # faint strata by height
-    albedo = gradient(stone_g, n) * (0.94 + 0.12 * hash(cell)) * (0.95 + 0.05 * sin(cell.y / 50cm * 6.28))
+    let fold = noise(cell, 72cm)
+    let bed = cell.y + cell.x * 0.22 - cell.z * 0.11 + fold * 42cm
+    let seam = abs(sin(bed / 17cm + noise(cell, 13cm)))
+    let n = fold * 0.48 + noise(cell, 16cm) * 0.32 + noise(cell, 5cm) * 0.20
+    albedo = gradient(stone_g, n) * (0.62 + 0.38 * smoothstep(0.03, 0.33, seam)) * (0.92 + 0.16 * hash(cell))
+}
+
+look planks {
+    let grain = noise(cell * vec3(0.09, 1, 1), 4cm)
+    let board = floor(cell.z / 20cm)
+    let join = step(0.10, fract(cell.z / 20cm))
+    albedo = gradient(oak_g, grain * 0.6 + 0.32 * hash(vec3(board, floor(cell.y / 10cm), 0)) + 0.06) * (0.72 + 0.28 * join)
 }
 
 # Inclined beds several metres thick stay legible on a distant escarpment.
@@ -64,8 +74,9 @@ look gravel {
 
 look log {
     # bark grain runs along the trunk
-    let n = noise(cell * vec3(1, 0.12, 1), 3cm)
-    albedo = gradient(bark_g, n * 0.8 + hash(cell) * 0.2)
+    let n = noise(cell * vec3(1, 0.12, 1), 5cm)
+    let rings = sin(length(vec3(cell.x,0,cell.z)) / 2cm + n * 4.0)
+    albedo = mix(gradient(bark_g, n * 0.8 + hash(cell) * 0.2), gradient(oak_g, 0.6 + 0.22 * rings), abs(normal.y))
 }
 
 # tree tops: one shade per cluster of leaves (28 cm noise), the leaves in it

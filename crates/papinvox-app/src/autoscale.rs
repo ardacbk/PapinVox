@@ -104,13 +104,22 @@ impl AutoScale {
         if self.up_held && self.since_up > 20.0 {
             self.backoff = 3.0;
         }
-        if self.slow_for >= 0.5 && at + 1 < STEPS.len() {
+        // A sudden increase in trace cost (e.g. falling bodies) can last
+        // less than a second. Skip intermediate sizes on sustained overload.
+        let emergency = self.avg_gpu.filter(|&(scaled, fixed)| scaled > self.target_s && scaled + fixed > self.target_s * 1.7);
+        if (self.slow_for >= 0.5 || (self.slow_for >= 0.14 && emergency.is_some())) && at + 1 < STEPS.len() {
             if self.since_up < 3.0 {
                 self.backoff = (self.backoff * 2.0).min(60.0);
             }
             self.up_held = false;
             self.changed();
-            return Some(STEPS[at + 1]);
+            let mut next = at + 1;
+            if let Some((scaled, fixed)) = emergency {
+                while next + 1 < STEPS.len() && scaled * f64::from(STEPS[next] / current).powi(2) + fixed > self.target_s {
+                    next += 1;
+                }
+            }
+            return Some(STEPS[next]);
         }
         if self.fast_for >= self.backoff && at > 0 && STEPS[at - 1] <= self.max + 1e-3 {
             self.since_up = 0.0;
@@ -133,6 +142,19 @@ impl AutoScale {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn severe_trace_load_skips_steps_but_one_spike_does_not() {
+        let mut a = AutoScale::new(1.0);
+        let mut step = None;
+        for i in 0..4 {
+            step = a.update(1.0, 0.04, 0.002, Some((0.035, 0.005)));
+            if i < 3 {
+                assert_eq!(step, None);
+            }
+        }
+        assert_eq!(step, Some(0.5));
+    }
 
     fn run(a: &mut AutoScale, scale: &mut f32, frame: impl Fn(f32) -> f64, cpu: f64, secs: f64) {
         let mut t = 0.0;

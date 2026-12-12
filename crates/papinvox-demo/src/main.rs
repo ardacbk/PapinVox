@@ -125,17 +125,18 @@ impl App {
         e.camera = match params.scene {
             Scene::Acceptance => acceptance_camera(params.res),
             Scene::Forest => forest_camera(params.res),
-            Scene::Landscape | Scene::Highlands | Scene::Stored | Scene::Custom { .. } => bridge_camera(&params),
+            Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Stored | Scene::Custom { .. } => bridge_camera(&params),
             Scene::Specimens { .. } => Camera::look_at(
                 Vec3::new(size.x * 0.5, 4.0 * 10.0 * params.res as f32, -2.0),
                 Vec3::new(size.x * 0.5, 2.5 * 10.0 * params.res as f32, size.z * 0.5),
                 60.0,
             ),
         };
-        e.controls.brush = 3 * params.res;
+        e.controls.brush = if params.scene == Scene::Gorge { params.res } else { 3 * params.res };
+        e.controls.edit_repeat_ticks = 6;
         e.controls.cube_brush = true;
         let atlas = atlas::Atlas::new(&params);
-        if atlas.is_some() && (params.scene == Scene::Highlands || params.seed != GenParams::default().seed) {
+        if atlas.is_some() && (params.scene != Scene::Landscape || params.seed != GenParams::default().seed) {
             let folder = PathBuf::from("saves").join(format!("{}-{}-r{}", params.scene.id(), params.seed, params.res));
             e.controls.quick_save = Some(folder.join("quick.vxs"));
             e.saves.dir = Some(folder);
@@ -410,6 +411,8 @@ fn main() {
     }
     if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "highlands") {
         landscape.scene = Scene::Highlands;
+    } else if !args.windows(2).any(|w| w[0] == "--scene" && w[1] == "valley") {
+        landscape.scene = Scene::Gorge;
     }
     if let Some(i) = args.iter().position(|v| v == "--atlas-shot") {
         atlas::shots(landscape, args.get(i + 1).map_or("shots", String::as_str));

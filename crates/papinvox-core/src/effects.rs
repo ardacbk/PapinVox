@@ -492,6 +492,7 @@ impl Effects {
                 continue;
             }
             let n = c.cells.div_ceil(2).clamp(1, 8);
+            let leaf = crate::material::is_foliage(c.material);
             self.emit(Emitter {
                 spread: Vec3::splat((c.cells as f32).cbrt() * 0.5),
                 vel: c.vel,
@@ -499,7 +500,7 @@ impl Effects {
                 size: small_size(),
                 material: c.material,
                 life: (2.0, 3.5),
-                ..Emitter::new(Kind::Debris, c.at, n)
+                ..Emitter::new(if leaf { Kind::Leaf } else { Kind::Debris }, c.at, n)
             });
         }
         if let Some(c) = sim.crumbs.last() {
@@ -540,7 +541,7 @@ impl Effects {
                 size,
                 material: m,
                 life: (2.5, 4.0),
-                ..Emitter::new(Kind::Debris, p, 1)
+                ..Emitter::new(if crate::material::is_foliage(m) { Kind::Leaf } else { Kind::Debris }, p, 1)
             });
         }
         if wet > 0 {
@@ -564,10 +565,19 @@ impl Effects {
                 wet += 1;
             }
         }
+        let centre = (lo + hi).as_vec3() * 0.5;
         if wet == 0 {
+            self.emit(Emitter {
+                spread: size * 0.65,
+                jitter: 0.35 / cell_m(),
+                vel: Vec3::Y * (0.32 / cell_m()),
+                material,
+                size: small_size(),
+                life: (0.12, 0.28),
+                ..Emitter::new(Kind::Debris, centre, 6)
+            });
             return;
         }
-        let centre = (lo + hi).as_vec3() * 0.5;
         self.emit(Emitter { spread: size * 0.6, jitter: 0.25 / cell_m(), size: small_size(), life: (1.0, 3.0), ..Emitter::new(Kind::Bubble, centre, wet * 4) });
     }
 }
@@ -628,6 +638,9 @@ mod tests {
         assert!(fx.emitters.iter().any(|e| e.kind == Kind::Debris && blocks_ray(e.material)));
         fx.begin_frame();
         assert!(fx.emitters.is_empty());
+        fx.place(&world, &EditShape::Cell(ground + IVec3::Y * 12), ids::PLANKS);
+        assert!(fx.emitters.iter().any(|e| e.kind == Kind::Debris && e.material == ids::PLANKS));
+        fx.begin_frame();
         // stone placed into the middle of the reservoir
         let (r0, r1) = lay.reservoir;
         let mid = (r0 + r1) / 2;

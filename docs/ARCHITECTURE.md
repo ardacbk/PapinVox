@@ -68,7 +68,10 @@ tick it applies in. One tick runs, in order:
 2. **Structural support** (`support.rs`). After an edit, a search from the
    changed cells finds parts that no longer reach the ground. The search gets
    a fixed amount of work per tick, so a large cut never stalls a frame. Parts
-   that come loose become bodies; very small ones crumble into particles.
+   that come loose become bodies. A fragment up to the volume of a 10 cm
+   cube crumbles into particles. Foliage and embers can crumble up to the
+   volume of a 20 cm cube. A single wood or stone cell in a larger clump
+   keeps it in the rigid body solver.
    On fine grids the structural walk follows connected runs within brick
    rows. A detached frame takes the foliage closest to it within a 2 m
    reach. The two leaf-distance searches advance six-neighbour fronts in
@@ -108,10 +111,14 @@ Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
 placed in 10 cm units, so the same landscape comes out at every voxel size.
 Each chunk draws only the shapes that reach it.
 
+Generator v9 adds `Scene::Gorge`, the demo's default landscape. A winding
+beach leads up to a second, steeper rise on each bank. Both use the same
+world coordinates in the atlas, the initial box and streamed land.
+The v7 and v8 scenes keep their generation rules and checkpoints.
+
 Generator v8 adds `Scene::Highlands`. Its shelves and lake basins use
 warped world coordinates in decimetres. The initial terrain, streamed
 columns, distant levels and the demo's atlas share the height function.
-The v7 scenes retain their original generation rules and checkpoints.
 Generation workers claim the next available column, then sort by input
 index before insertion. A clipped leaf only needs spans between the
 requested box and its centre, since every step moves one cell towards it.
@@ -139,6 +146,16 @@ and mirrors them and writes `.vxp` files with material keys.
 `Command::Stamp` writes one back; `Command::Explode` blows cells out by their
 material's `hardness` and throws nearby bodies (`Physics::blast`). Both are
 undoable commands in the replay log.
+
+`Command::Launch` releases the solid cells of a prefab as one moving
+body. It records the prefab runs and drop position in the replay.
+`Sim::can_launch` checks the target cells and excludes intersecting body
+bounds. Water is allowed. Each immersed sample contributes buoyancy and
+drag relative to the local current. The drag rate grows with relative
+speed up to a cap, so a fast entry slows down more than a gentle drift.
+Search revision 4 stores these physics rules in new checkpoints and
+replays. Earlier revisions retain linear drag and the original 10 cm
+fragment threshold for every material.
 
 `fire.rs` keeps the burning 10 cm blocks with the tick each burns out in.
 `Command::Ignite` lights one; every sixth tick the fire spreads by hashed

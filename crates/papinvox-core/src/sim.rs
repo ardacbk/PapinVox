@@ -72,6 +72,12 @@ pub enum Command {
         from: Vec3,
         dir: Vec3,
     },
+    /// Drop a prefab as a single rigid body. Water may occupy its volume.
+    Launch {
+        op_id: u64,
+        at: IVec3,
+        prefab: std::sync::Arc<crate::prefab::Prefab>,
+    },
     /// Write the non-air cells of `prefab` with its minimum corner at `at`
     /// (air leaves the world as it is). Undoable like an edit; refused, like
     /// a placement, when it would fill water that has nowhere to go.
@@ -205,7 +211,10 @@ pub fn support_slice() -> u64 {
 ///   (parts up to [`PUBLISH_AT_ONCE_CELLS`]: at that tick's search turn).
 ///   The tick that takes a felled tree out of the world no longer builds
 ///   it or writes it cell by cell.
-pub const SUPPORT_REV: u8 = 3;
+/// * 4: small detached foliage and embers become particles. Loose bodies
+///   experience speed-dependent water resistance. Earlier records keep
+///   the original fragment threshold and linear drag.
+pub const SUPPORT_REV: u8 = 4;
 
 /// Rule 3: ticks between the start of a finished search's build and its
 /// parts leaving the world.
@@ -349,6 +358,13 @@ pub fn tiny_part_cells() -> usize {
     (e * e * e) as usize
 }
 
+// Detached embers and small leaf clumps can flutter as particles. Keep branches
+// and larger crowns in the solver, even when most of their cells are leaves.
+fn crumbles(rule: u8, count: usize, mut materials: impl Iterator<Item = MaterialId>) -> bool {
+    let unit = tiny_part_cells();
+    count <= unit || (rule >= 4 && count <= 8 * unit && materials.all(|m| crate::material::is_foliage(m) || m == crate::material::ids::EMBER))
+}
+
 /// Parts of a finished search up to this many cells in all leave the world
 /// in the same tick; bigger ones (a felled tree: half a million cells at
 /// 2.5 cm) are built in one tick and taken out of the world in the next.
@@ -462,6 +478,32 @@ impl UndoRuns {
 }
 
 impl Sim {
+    /// A launch needs empty space or water and a solid payload.
+    pub fn can_launch(&self, p: &crate::prefab::Prefab, at: IVec3) -> bool {
+        let hi = at + p.size;
+        if self.bodies.iter().any(|b| {
+            let (l, h) = b.world_aabb();
+            l.cmplt(hi.as_vec3()).all() && h.cmpgt(at.as_vec3()).all()
+        }) {
+            return false;
+        }
+        use crate::world::Voxel;
+        let mut solid = false;
+        for (i, &m) in p.cells.iter().enumerate() {
+            if m == crate::world::AIR {
+                continue;
+            }
+            let i = i as i32;
+            let row = i / p.size.x;
+            let q = at + IVec3::new(i % p.size.x, row % p.size.y, row / p.size.y);
+            if !crate::material::blocks_ray(m) || !matches!(self.world.get(q), Voxel::Air | Voxel::Solid(crate::material::ids::WATER)) {
+                return false;
+            }
+            solid = true;
+        }
+        solid
+    }
+
     pub fn new(world: World) -> Self {
         let water = crate::water::Water::from_world(&world);
         Self::with_water(world, water)
@@ -671,6 +713,19 @@ impl Sim {
                     }
                     water_us += lap(&mut t);
                 }
+                Command::Launch { op_id, at, prefab } => {
+                    let hi = *at + prefab.size;
+                    self.stream_ensure(*at, hi);
+                    stream_us += lap(&mut t);
+                    if self.world.is_applied(*op_id) {
+                        self.counters.commands_duplicate += 1;
+                    } else if !self.can_launch(prefab, *at) {
+                        self.counters.commands_rejected += 1;
+                    } else if self.world.claim_op(*op_id) {
+                        self.spawn_body(crate::body::VoxelBody::from_world_cells(0, &prefab.cells_at(*at)));
+                    }
+                    edit_us += lap(&mut t);
+                }
                 Command::Stamp { op_id, at, prefab } => {
                     self.stream_ensure(*at, *at + prefab.size);
                     stream_us += lap(&mut t);
@@ -820,7 +875,7 @@ impl Sim {
                 }
             }
             if !self.bodies.is_empty() {
-                self.water_forces = self.rigid.apply_water(&self.world, &mut self.water, &self.bodies);
+                self.water_forces = self.rigid.apply_water_with_drag(&self.world, &mut self.water, &self.bodies, self.support_rev >= 4);
                 self.splash();
                 self.rigid.step();
                 self.rigid.read_back(&mut self.bodies);
@@ -938,6 +993,7 @@ impl Sim {
     /// thread, each with the clearing of its cells worked out on `base` (a
     /// snapshot of the world; what changed since is written as usual).
     fn start_builds(&mut self, base: Option<World>) {
+        let rule = self.support_rev;
         let mut base = base.map(std::sync::Arc::new);
         let at = self.tick + PUBLISH_DELAY;
         for (job, _, ready) in &mut self.support_jobs {
@@ -947,13 +1003,13 @@ impl Sim {
             let parts = job.take_parts();
             if parts.iter().map(|p| p.len() as u64).sum::<u64>() <= PUBLISH_AT_ONCE_CELLS {
                 // small: built here, out of the world at this tick's turn
-                *ready = Some(Ready { at: self.tick, parts: Parts::Built(Self::prepare_parts(parts)) });
+                *ready = Some(Ready { at: self.tick, parts: Parts::Built(Self::prepare_parts(parts, rule)) });
                 continue;
             }
             let world = base.get_or_insert_with(|| std::sync::Arc::new(self.world.snapshot())).clone();
             let encode = self.encode_bodies;
             let build = std::thread::spawn(move || {
-                let mut p = Self::prepare_parts(parts);
+                let mut p = Self::prepare_parts(parts, rule);
                 p.write = Some(Box::new(world.prepare_runs(&p.clear)));
                 if encode {
                     p.gpu = p.bodies.iter().map(|b| crate::raycast::GpuGrid::encode_body_bricks(&b.0)).collect();
@@ -994,7 +1050,8 @@ impl Sim {
         let mut jobs = std::mem::take(&mut self.support_jobs);
         let world = self.world.snapshot();
         let units = self.support_slice;
-        let build_here = self.support_rev < 3;
+        let rule = self.support_rev;
+        let build_here = rule < 3;
         let flight = self.flight.get_mut().unwrap();
         flight.running = Some(std::thread::spawn(move || {
             let mut left = units;
@@ -1007,7 +1064,7 @@ impl Sim {
                 }
                 left -= job.run(&world, 0, left);
                 if build_here && job.done() {
-                    *ready = Some(Ready::built(Self::prepare_parts(job.take_parts())));
+                    *ready = Some(Ready::built(Self::prepare_parts(job.take_parts(), rule)));
                 }
             }
             (jobs, world)
@@ -1022,6 +1079,7 @@ impl Sim {
     fn run_support(&mut self, from: usize, units: u64) -> Vec<crate::world::ChangeSet> {
         let mut out = vec![];
         let mut left = units;
+        let rule = self.support_rev;
         let mut i = from;
         while i < self.support_jobs.len() {
             if self.support_jobs[i].2.is_none() {
@@ -1041,11 +1099,11 @@ impl Sim {
                 if cells > PUBLISH_AT_ONCE_CELLS {
                     // built on another thread while the rest of this tick
                     // and the frame go on; published at the next search turn
-                    self.support_jobs[i].2 = Some(Ready { at: 0, parts: Parts::Building(std::thread::spawn(move || Self::prepare_parts(parts))) });
+                    self.support_jobs[i].2 = Some(Ready { at: 0, parts: Parts::Building(std::thread::spawn(move || Self::prepare_parts(parts, rule))) });
                     i += 1;
                     continue;
                 }
-                self.support_jobs[i].2 = Some(Ready::built(Self::prepare_parts(parts)));
+                self.support_jobs[i].2 = Some(Ready::built(Self::prepare_parts(parts, rule)));
             }
             let (job, _, ready) = self.support_jobs.remove(i);
             self.counters.support_budget_hits += job.budget_hits;
@@ -1056,18 +1114,13 @@ impl Sim {
         out
     }
 
-    /// Build the bodies of a finished search off the world (which still holds
-    /// their cells). Pure: a checkpoint can do it again.
-    fn prepare(job: &mut crate::support::SupportJob) -> Prepared {
-        Self::prepare_parts(job.take_parts())
-    }
-
-    /// [`Self::prepare`] of the parts a search found.
-    fn prepare_parts(parts: Vec<Vec<(IVec3, MaterialId)>>) -> Prepared {
+    /// Build the bodies off the world. A checkpoint repeats this step
+    /// with the original search rule before publishing a pending job.
+    fn prepare_parts(parts: Vec<Vec<(IVec3, MaterialId)>>, rule: u8) -> Prepared {
         let mut ready = Prepared::default();
         for part in parts {
             ready.cells += part.len() as u64;
-            if part.len() <= tiny_part_cells() {
+            if crumbles(rule, part.len(), part.iter().map(|c| c.1)) {
                 ready.clear.extend(part.iter().map(|&(c, _)| (c, 1, crate::world::AIR)));
                 ready.crumbs.push(part);
                 continue;
@@ -1145,7 +1198,7 @@ impl Sim {
         // Older checkpoints counted individual leaves. A ready job must
         // rebuild its entire result regardless of how its work was counted.
         job.run(&self.world, 0, if ready { u64::MAX } else { units });
-        let ready = (ready && job.done()).then(|| Ready { at: publish_at, parts: Parts::Built(Self::prepare(&mut job)) });
+        let ready = (ready && job.done()).then(|| Ready { at: publish_at, parts: Parts::Built(Self::prepare_parts(job.take_parts(), self.support_rev)) });
         self.support_jobs.push((job, self.tick, ready));
     }
 
@@ -1167,7 +1220,7 @@ impl Sim {
                 self.counters.body_splits += 1;
             }
             for p in parts {
-                if p.solid > tiny_part_cells() {
+                if !crumbles(self.support_rev, p.solid, p.solid_cells().map(|c| c.1)) {
                     out.push(p);
                     continue;
                 }
@@ -1349,10 +1402,11 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} spray {} {} {} {} {} {}", c.tick, c.seq, from.x, from.y, from.z, dir.x, dir.y, dir.z);
                 continue;
             }
-            Command::Stamp { op_id, at, prefab } => {
+            Command::Stamp { op_id, at, prefab } | Command::Launch { op_id, at, prefab } => {
+                let verb = if matches!(c.cmd, Command::Launch { .. }) { "launch" } else { "stamp" };
                 let z = prefab.size;
                 let runs = prefab.runs();
-                let _ = write!(s, "{} {} stamp {} {} {} {} {} {} {} {}", c.tick, c.seq, op_id, at.x, at.y, at.z, z.x, z.y, z.z, runs.len());
+                let _ = write!(s, "{} {} {verb} {} {} {} {} {} {} {} {}", c.tick, c.seq, op_id, at.x, at.y, at.z, z.x, z.y, z.z, runs.len());
                 for (n, m) in runs {
                     let _ = write!(s, " {n} {m}");
                 }
@@ -1418,7 +1472,7 @@ pub fn check_save_header(text: &str) -> Result<u32, String> {
     let t: Vec<&str> = line.split_whitespace().collect();
     let seed: u32 = t.get(2).and_then(|v| v.parse().ok()).ok_or("cannot read the seed in the header")?;
     let ver: u32 = t.get(3).and_then(|v| v.strip_prefix("gen-v")).and_then(|v| v.parse().ok()).ok_or("cannot read the generator version in the header")?;
-    if !matches!(ver, 7 | crate::gen::GENERATOR_VERSION) {
+    if !matches!(ver, 7 | 8 | crate::gen::GENERATOR_VERSION) {
         return Err(format!("unsupported save: generator v{ver}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
     }
     // edits are stored in cells, so a save only replays at its own voxel size (absent = 10 cm)
@@ -1473,7 +1527,7 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Ignite { at: IVec3::new(n(3)? as i32, n(4)? as i32, n(5)? as i32) } });
             continue;
         }
-        if t.len() >= 11 && t[2] == "stamp" {
+        if t.len() >= 11 && matches!(t[2], "stamp" | "launch") {
             let n = |i: usize| t.get(i).ok_or(err("missing field"))?.parse::<i64>().map_err(|_| err("bad int"));
             let at = IVec3::new(n(4)? as i32, n(5)? as i32, n(6)? as i32);
             let size = IVec3::new(n(7)? as i32, n(8)? as i32, n(9)? as i32);
@@ -1483,7 +1537,15 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             }
             let runs: Vec<(u32, MaterialId)> = (0..count).map(|k| Ok((n(11 + 2 * k)? as u32, n(12 + 2 * k)? as MaterialId))).collect::<Result<_, String>>()?;
             let prefab = crate::prefab::Prefab::from_runs(size, &runs).map_err(|e| err(&e))?;
-            out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Stamp { op_id: n(3)? as u64, at, prefab: prefab.into() } });
+            out.push(TimedCommand {
+                tick: n(0)? as u64,
+                seq: n(1)? as u32,
+                cmd: if t[2] == "launch" {
+                    Command::Launch { op_id: n(3)? as u64, at, prefab: prefab.into() }
+                } else {
+                    Command::Stamp { op_id: n(3)? as u64, at, prefab: prefab.into() }
+                },
+            });
             continue;
         }
         if t.len() == 8 && t[2] == "explode" {
@@ -1617,6 +1679,20 @@ mod tests {
         assert_eq!(a.2, b.2);
     }
 
+    #[test]
+    fn leaf_litter_spares_the_solver_but_twigs_and_crowns_fall() {
+        use crate::material::ids::{LEAVES, LOG};
+        let part = |n: usize| (0..n).map(|x| (IVec3::X * x as i32, LEAVES)).collect::<Vec<_>>();
+        let n = 8 * tiny_part_cells();
+        let mut twig = part(n);
+        twig[0].1 = LOG;
+        assert_eq!(Sim::prepare_parts(vec![part(n)], 3).bodies.len(), 1);
+        let ready = Sim::prepare_parts(vec![part(n), twig, part(n + 1)], SUPPORT_REV);
+        assert_eq!(ready.crumbs, [part(n)]);
+        assert_eq!(ready.bodies.len(), 2);
+        assert_eq!(ready.clear.iter().map(|c| c.1 as usize).sum::<usize>(), 3 * n + 1);
+    }
+
     /// A 250 ms stall runs at most 4 catch-up steps and records the rest.
     #[test]
     fn stall_is_clamped() {
@@ -1677,6 +1753,33 @@ mod tests {
             },
         ];
         assert_eq!(parse_replay(&write_replay(&hold)).unwrap(), hold);
+    }
+
+    #[test]
+    fn launched_boards_float_replay_and_reject_overlap() {
+        use crate::material::ids::*;
+        let make = || {
+            let mut w = World::with_chunks(IVec3::splat(2));
+            w.fill_box(IVec3::ZERO, IVec3::new(64, 16, 64), WATER);
+            w.fill_box(IVec3::ZERO, IVec3::new(64, 2, 64), STONE);
+            w
+        };
+        let mut sim = Sim::new(make());
+        let mut board = crate::prefab::Prefab::new(IVec3::new(12, 2, 6));
+        board.cells.fill(PLANKS);
+        let prefab = std::sync::Arc::new(board);
+        for (op_id, y) in [(1, 0), (2, 19), (3, 19), (2, 19)] {
+            sim.submit(Command::Launch { op_id, at: IVec3::new(22, y, 22), prefab: prefab.clone() });
+        }
+        for _ in 0..120 {
+            sim.step();
+        }
+        assert_eq!(sim.bodies.len(), 1);
+        assert_eq!(sim.counters.commands_rejected, 2);
+        assert_eq!(sim.counters.commands_duplicate, 1);
+        assert!(sim.water_forces[0].submerged > 0.0);
+        let again = run_headless(make(), &parse_replay(&write_replay(&sim.log)).unwrap(), sim.tick);
+        assert_eq!(again.digest(), sim.digest());
     }
 
     /// Soft material is blown out further than stone, water and air are
@@ -1877,6 +1980,7 @@ mod tests {
             save_header(7, true)
         );
         assert_eq!(check_save_header(&ok), Ok(7));
+        assert_eq!(check_save_header("# seed 7 gen-v8 place-support=0 res=1"), Ok(7));
         let old = "# seed 7 gen-v1
 0 0 edit 1 0 cell 1 2 3
 ";

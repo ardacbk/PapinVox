@@ -1004,7 +1004,9 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             match k {
                 0 => {
                     let pick = rng.f32();
-                    let leaf = if pick < 0.4 {
+                    let leaf = if p.scene == crate::gen::Scene::Gorge && pick < 0.38 {
+                        LEAVES_COPPER
+                    } else if pick < 0.4 {
                         LEAVES_LIME
                     } else if pick < 0.55 {
                         LEAVES
@@ -1092,7 +1094,17 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             if blocked(cx, cz, 10 * r) {
                 continue;
             }
-            let chance = if top == SAND { 0.3 } else { 0.16 };
+            let chance = if p.scene == crate::gen::Scene::Gorge {
+                if top == SAND {
+                    0.54
+                } else {
+                    0.32
+                }
+            } else if top == SAND {
+                0.3
+            } else {
+                0.16
+            };
             if rng.f32() < chance {
                 let big = if top == SAND { 0.7 } else { 1.0 };
                 boulder(&mut b, &mut rng, Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5), big);
@@ -1124,7 +1136,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             // in the meadows and on into the edge of the woods
             let meadow = smoothstep(0.62, 0.34, forest(x, z));
             let drift = smoothstep(0.38, 0.66, fbm(p.seed ^ 0xF11, x / 60.0, z / 60.0, 2));
-            let chance = meadow * drift * 1.0 + 0.045;
+            let chance = if p.scene == crate::gen::Scene::Gorge { meadow * drift + 0.16 } else { meadow * drift * 1.0 + 0.045 };
             if unit(h) >= chance {
                 continue;
             }

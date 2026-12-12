@@ -119,6 +119,7 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         ("grass off", 1.0, true, true, 0, false, false, true, true),
         ("recipes off", 1.0, true, true, 0, false, false, true, true),
         ("64k particles", 1.0, true, true, 0, false, true, true, true),
+        ("falling leaves", 1.0, true, true, 32, false, false, true, true),
         ("16 bodies", 1.0, true, true, 16, false, false, true, true),
         ("64 bodies", 1.0, true, true, 64, false, false, true, true),
         ("256 bodies", 1.0, true, true, 256, false, false, true, true),
@@ -167,7 +168,7 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
             use papinvox_core::material::ids;
             let mut cells = vec![];
             let r = app.demo.params.res;
-            let n = 8 * r;
+            let n = if label == "falling leaves" { 2 * r } else { 8 * r };
             for z in 0..n {
                 for y in 0..n {
                     for x in 0..n {
@@ -179,6 +180,12 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
                             ));
                         }
                     }
+                }
+            }
+            if label == "falling leaves" {
+                cells.retain(|(p, _)| (*p - IVec3::splat(r)).length_squared() <= r * r);
+                for (_, m) in &mut cells {
+                    *m = ids::LEAVES;
                 }
             }
             app.e.sim.bodies.clear();
@@ -220,6 +227,12 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
                 renderer.emit(&[cloud]);
             }
             let t = Instant::now();
+            if label == "falling leaves" {
+                // Repeat a one-second fall. Isolate rendering from the physics solver.
+                let dt = (f % 60) as f32 / 60.0;
+                let poses: Vec<_> = app.e.sim.bodies.iter().map(|b| (b.pos - Vec3::Y * (49.05 * s * dt * dt), b.rot)).collect();
+                renderer.set_body_poses(&device, &queue, app.e.grid(), &poses);
+            }
             // the live demo steps the ripples every frame: include them
             renderer.update_ripples(&device, &queue, ripple_center(&cam), 1.0 / 60.0, &[]);
             renderer.render(&device, &queue, &view, &cam, w as f32 / h as f32, &settings, f);

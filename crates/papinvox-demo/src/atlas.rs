@@ -156,6 +156,7 @@ impl Atlas {
     pub(super) fn button(&mut self, e: &mut Engine, id: u32) {
         if let Some(draft) = &mut self.draft {
             match id {
+                18 => draft.scene = Scene::Gorge,
                 11 | 12 => draft.scene = if id == 11 { Scene::Landscape } else { Scene::Highlands },
                 13 => draft.roll(),
                 14 => {
@@ -177,6 +178,10 @@ impl Atlas {
             return;
         }
         match id {
+            9 => {
+                e.equip_stamp(Arc::new(plan(3, e.origin.res)));
+                e.status = "Skiff equipped  |  Right click over water to launch".into();
+            }
             10 => self.draft = Some(Draft::new(&e.origin)),
             0..=2 => self.selected = id as usize,
             3 if self.camp.is_some() => self.selected = CAMP,
@@ -204,7 +209,7 @@ impl Atlas {
             if self.chart.as_ref().is_none_or(|m| m.center != center || m.scale != scale) {
                 self.chart = Some(Chart::new(&self.land, center, scale, e.origin.wl() as f32));
             }
-        } else if !e.paused() && !e.diagnostics {
+        } else if !e.paused() && !e.diagnostics && e.hud_keys {
             let unit = (e.ui.size.0 as f32 / 385.0).min(e.ui.size.1 as f32 / 315.0).floor().clamp(1.0, 4.0);
             let delta = self.target() - pos;
             let bearing = delta.x.atan2(-delta.y).to_degrees().rem_euclid(360.0);
@@ -226,9 +231,15 @@ impl Atlas {
             return draft.draw(c);
         }
         let Some(chart) = &self.chart else { return };
-        let name = if e.origin.scene == Scene::Highlands { "Highlands" } else { "Valley" };
+        let name = if e.origin.scene == Scene::Gorge {
+            "Gorge"
+        } else if e.origin.scene == Scene::Highlands {
+            "Highlands"
+        } else {
+            "Valley"
+        };
         c.text(0, 1, 2, name, INK);
-        c.text(159, 5, 1, &format!("#{}", e.origin.seed), GREEN);
+        c.text(169, 5, 1, &format!("#{}", e.origin.seed), GREEN);
         c.button([260, 0, 90, 18], 10, "New world", false);
         c.rect([0, 23, 188, 188], INK);
         for &(b, color) in &chart.runs {
@@ -286,7 +297,7 @@ impl Atlas {
         if self.camp.is_some() {
             c.button([275, 121, 75, 18], 3, "Track C", self.selected == CAMP);
         }
-        c.text(196, 147, 1, "BUILD PLANS", INK);
+        c.button([196, 141, 154, 16], 9, "Equip skiff", false);
         for (i, name) in PLANS.iter().enumerate() {
             let y = 159 + 19 * i as i32;
             if self.visited & (1 << i) != 0 {
@@ -340,7 +351,7 @@ impl Chart {
 
 /// Dimensions in decimetres. At 1.25 cm the largest plan still fits MAX_CELLS.
 fn plan(index: usize, r: i32) -> Prefab {
-    let size = [IVec3::new(6, 19, 6), IVec3::new(12, 10, 15), IVec3::new(18, 22, 12)][index];
+    let size = [IVec3::new(6, 19, 6), IVec3::new(12, 10, 15), IVec3::new(18, 22, 12), IVec3::new(26, 6, 14)][index];
     let mut p = Prefab::new(size * r);
     let mut fill = |a: [i32; 3], b: [i32; 3], m| {
         let (lo, hi) = (IVec3::from(a) * r, IVec3::from(b) * r);
@@ -366,6 +377,21 @@ fn plan(index: usize, r: i32) -> Prefab {
                 fill([0, 2 * i + 1, i * 3], [12, 2 * i + 2, i * 3 + 3], ids::PLANKS);
             }
         }
+        3 => {
+            // Shallow punt with a tapered bow, two thwarts and a thick keel.
+            for x in 0..26 {
+                let inset = ((x - 18) / 2).max(0);
+                fill([x, 0, inset], [x + 1, 2, 14 - inset], ids::PLANKS);
+                for z in [inset, 13 - inset] {
+                    fill([x, 2, z], [x + 1, 6, z + 1], ids::LOG);
+                }
+            }
+            fill([0, 2, 1], [1, 6, 13], ids::PLANKS);
+            fill([25, 2, 4], [26, 6, 10], ids::PLANKS);
+            for x in [5, 15] {
+                fill([x, 4, 1], [x + 3, 5, 13], ids::PLANKS);
+            }
+        }
         _ => {
             fill([0, 0, 0], [18, 1, 12], ids::PLANKS);
             for x in [1, 15] {
@@ -389,7 +415,7 @@ pub(super) fn shots(p: GenParams, dir: &str) {
     e.gpu_info.output_size = size;
     e.input.captured = true;
     let mut gpu = papinvox_app::Offscreen::new(e, size, &Config::default()).expect("graphics");
-    for name in ["trail", "atlas", "create", "plan"] {
+    for name in ["trail", "atlas", "create", "plan", "skiff"] {
         if name == "atlas" {
             e.open_game_page();
         }
@@ -401,6 +427,22 @@ pub(super) fn shots(p: GenParams, dir: &str) {
             e.equip_stamp(Arc::new(plan(2, e.origin.res)));
             let bridge = d.atlas.as_ref().unwrap().sites[0] * Engine::cells_per_metre();
             e.camera = Camera::look_at(bridge + Vec3::new(3.0, 3.5, 4.0) * Engine::cells_per_metre(), bridge, 70.0);
+        }
+        if name == "skiff" {
+            e.key(d, KeyCode::Digit1, true);
+            e.key(d, KeyCode::Digit1, false);
+            let m = Engine::cells_per_metre();
+            let x = e.origin.size().x as f32 * 0.5 - 8.0 * m;
+            let centre = Vec3::new(x, e.origin.wl() as f32, stream_center_z(&e.origin, x));
+            let prefab = Arc::new(plan(3, e.origin.res));
+            let at = centre.floor().as_ivec3() - IVec3::new(prefab.size.x / 2, -e.origin.res, prefab.size.z / 2);
+            let op_id = e.next_op();
+            e.sim.submit(papinvox_core::sim::Command::Launch { op_id, at, prefab });
+            for _ in 0..120 {
+                e.step(d);
+            }
+            e.camera = Camera::look_at(centre + Vec3::new(-2.4, 1.6, 2.2) * m, centre, 58.0);
+            println!("skiff: {} bodies, immersion {:?}", e.sim.bodies.len(), e.sim.water_forces.first().map(|f| f.fraction));
         }
         for _ in 0..8 {
             gpu.draw_frame(e, d, 0.0, 0.0);
@@ -485,8 +527,9 @@ impl Draft {
             return;
         }
         c.text(196, 5, 1, "LANDSCAPE", GREEN);
-        c.button([196, 23, 154, 21], 11, "River valley", self.scene == Scene::Landscape);
-        c.button([196, 49, 154, 21], 12, "Highlands", self.scene == Scene::Highlands);
+        c.button([196, 18, 154, 18], 11, "River valley", self.scene == Scene::Landscape);
+        c.button([196, 38, 154, 18], 12, "Highlands", self.scene == Scene::Highlands);
+        c.button([196, 58, 154, 18], 18, "Ember Gorge", self.scene == Scene::Gorge);
         c.text(196, 81, 1, "TYPE A SEED", GREEN);
         c.rect([196, 95, 154, 22], INK);
         c.text(202, 102, 1, &format!("{}_", self.seed), if self.replace { GOLD } else { PAPER });
@@ -522,6 +565,7 @@ mod tests {
         assert!(g.take_world().is_none());
         let (next, game) = make();
         assert_eq!(next.origin.scene, Scene::Highlands);
+        assert_eq!(next.controls.edit_repeat_ticks, 6);
         assert_eq!(next.origin.seed, 42);
         assert_ne!(next.controls.quick_save, e.controls.quick_save);
         assert_ne!(next.saves.dir, e.saves.dir);
@@ -572,7 +616,7 @@ mod tests {
 
     #[test]
     fn plans_scale_with_resolution_and_fit_the_clipboard() {
-        for i in 0..3 {
+        for i in 0..4 {
             let base = plan(i, 1);
             for r in [2, 4, 8] {
                 let p = plan(i, r);

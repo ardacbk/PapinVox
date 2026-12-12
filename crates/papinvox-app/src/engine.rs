@@ -35,8 +35,6 @@ mod shapes;
 pub use menu::{draw_loading, LoadStep, MenuPanel};
 use menu::{Menu, Tool};
 
-/// While a mouse button is held, one edit every this many ticks.
-const EDIT_REPEAT_TICKS: u64 = 8;
 /// Grass stays bent behind the player this long, seconds.
 const TRAIL_S: f32 = 2.0;
 /// How many grass pushers the renderer takes.
@@ -126,6 +124,8 @@ pub struct Controls {
     /// crosshair in hand, Ctrl+Z undoes the last edit
     /// and Ctrl+Y brings it back.
     pub editing: bool,
+    /// Ticks between edits while the button stays down.
+    pub edit_repeat_ticks: u32,
     /// E picks up the loose piece under the crosshair (or drops it), the left
     /// button throws it, the wheel moves it nearer or further.
     pub carrying: bool,
@@ -202,6 +202,7 @@ impl Default for Controls {
         Self {
             movement: true,
             editing: true,
+            edit_repeat_ticks: 8,
             carrying: true,
             materials: PLACEABLE.into_iter().chain(MORE_MATERIALS).collect(),
             selected: 0,
@@ -452,6 +453,7 @@ pub struct Engine {
     size: IVec3,
     next_op: u64,
     last_edit_tick: u64,
+    brush_pulse: Option<(u64, bool)>,
     /// The left button threw a piece: it does not dig until it is let go.
     throw_click: bool,
     time: f32,
@@ -585,7 +587,7 @@ impl Engine {
             bindings: Bindings::defaults(),
             saves: Default::default(),
             prefs: Default::default(),
-            hud_keys: true,
+            hud_keys: false,
             held: None,
             lifting: None,
             hover: None,
@@ -630,6 +632,7 @@ impl Engine {
             size,
             next_op: 1,
             last_edit_tick: 0,
+            brush_pulse: None,
             throw_click: false,
             time: 0.0,
             trail: Vec::new(),
@@ -999,6 +1002,7 @@ impl Engine {
                 | Command::Undo { op_id, .. }
                 | Command::Object { op_id, .. }
                 | Command::Explode { op_id, .. }
+                | Command::Launch { op_id, .. }
                 | Command::Stamp { op_id, .. } => Some(op_id),
                 Command::Push { .. }
                 | Command::Hold { .. }
@@ -1020,6 +1024,7 @@ impl Engine {
         sim.world.clear_dirty();
         sim.encode_bodies = true;
         self.last_edit_tick = sim.tick;
+        self.brush_pulse = None;
         self.sim = sim;
         // the levels kept on disk are of the world as made
         self.land_cache = None;
@@ -1477,7 +1482,7 @@ impl Engine {
             && !self.throw_click
             && !self.ctrl_held()
             && self.menu.tool.repeats()
-            && self.sim.tick >= self.last_edit_tick + EDIT_REPEAT_TICKS
+            && self.sim.tick >= self.last_edit_tick + u64::from(self.controls.edit_repeat_ticks.max(1))
         {
             if self.action_held(action::DIG) {
                 self.apply_equipped(true);
@@ -1492,16 +1497,23 @@ impl Engine {
         self.carry();
         self.follow_land();
         let changes = self.sim.step();
-        // dug or built ground (not water moving alone) has its grass found again at once
-        let wet = |m: MaterialId| m == ids::AIR || m == ids::WATER;
+        // Changes in a canopy or a fire can arrive every tick. Coalesce
+        // grass scans for them, but expose newly dug ground immediately.
+        let wet = |m| matches!(m, ids::AIR | ids::WATER);
+        let litter = |m| wet(m) || papinvox_core::material::is_foliage(m) || matches!(m, ids::EMBER | ids::CHAR);
         let runs = || changes.iter().flat_map(|cs| cs.runs.iter());
-        self.tick_change = if runs().any(|r| !wet(r.old) || !wet(r.new)) {
-            Some(papinvox_render::TerrainChange::Ground)
-        } else if runs().next().is_some() {
-            Some(papinvox_render::TerrainChange::Water)
-        } else {
-            None
-        };
+        self.tick_change = runs()
+            .map(|r| {
+                use papinvox_render::TerrainChange;
+                if wet(r.old) && wet(r.new) {
+                    TerrainChange::Water
+                } else if (litter(r.old) && litter(r.new)) || r.new == ids::EMBER {
+                    TerrainChange::Unknown
+                } else {
+                    TerrainChange::Ground
+                }
+            })
+            .max();
         let object = |m: MaterialId| papinvox_core::object::family(m).is_some();
         if changes.iter().any(|cs| cs.runs.iter().any(|r| object(r.old) || object(r.new))) {
             self.object_rev += 1;
@@ -1754,6 +1766,7 @@ impl Engine {
             if bt < world_t {
                 if dig {
                     self.edit(brush(cell), AIR);
+                    self.brush_pulse = Some((self.sim.tick, true));
                 }
                 return;
             }
@@ -1767,6 +1780,7 @@ impl Engine {
             return;
         }
         self.edit(shape, material);
+        self.brush_pulse = Some((self.sim.tick, dig));
     }
 
     /// Pick up the loose piece under the crosshair (within 3.5 m), or lift

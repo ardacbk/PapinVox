@@ -158,7 +158,7 @@ impl FarLand {
     /// for test-sized landscapes.
     pub fn new(p: &GenParams) -> Option<Self> {
         let size = p.size();
-        (matches!(p.scene, Scene::Landscape | Scene::Highlands) && !small_world(p))
+        (matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge) && !small_world(p))
             .then(|| Self { p: p.clone(), size: Vec2::new(size.x as f32, size.z as f32) / p.res as f32 })
     }
 
@@ -290,7 +290,9 @@ impl FarLand {
             (STONE, STONE)
         } else if h > snow {
             (SNOW, STONE)
-        } else if self.p.scene == Scene::Highlands && h >= 175.0 && self.outside(x, z) < RAMP.0 {
+        } else if (self.p.scene == Scene::Gorge && (132.0..TREE_LINE).contains(&h))
+            || (self.p.scene == Scene::Highlands && h >= 175.0 && self.outside(x, z) < RAMP.0)
+        {
             (STONE, DIRT)
         } else if h > TREE_LINE && slope > 0.5 {
             (GRAVEL, STONE)

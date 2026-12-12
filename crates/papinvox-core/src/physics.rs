@@ -111,6 +111,11 @@ struct WaterSample {
     share: f32,
 }
 
+fn drag_rate(relative: Vec3) -> f32 {
+    // Quadratic resistance at speed, capped for light objects hitting water.
+    WATER_DRAG + (0.55 * relative.length()).min(3.0)
+}
+
 /// Integrate the actual displaced volume in 10 cm blocks. Collider cells are
 /// rounded by majority and can miss the edges of a thin floating board.
 fn water_samples(body: &VoxelBody) -> Vec<WaterSample> {
@@ -773,6 +778,16 @@ impl Physics {
     /// force and torque for the next step. One-way: the water never sees the
     /// bodies. Each sample carries the occupied volume of its block.
     pub fn apply_water(&mut self, world: &World, water: &mut crate::water::Water, bodies: &[VoxelBody]) -> Vec<WaterForce> {
+        self.apply_water_with_drag(world, water, bodies, true)
+    }
+
+    pub(crate) fn apply_water_with_drag(
+        &mut self,
+        world: &World,
+        water: &mut crate::water::Water,
+        bodies: &[VoxelBody],
+        speed_dependent: bool,
+    ) -> Vec<WaterForce> {
         let t = std::time::Instant::now();
         let g = -self.pw.gravity.y;
         let cm = cell_m();
@@ -828,7 +843,8 @@ impl Physics {
                 let arm = p - com;
                 let vp = v + w.cross(arm);
                 let relative = vp - vw;
-                let mut f = Vec3::Y * (WATER_DENSITY * g * dv) - relative * (WATER_DRAG * WATER_DENSITY * dv);
+                let drag = if speed_dependent { drag_rate(relative) } else { WATER_DRAG };
+                let mut f = Vec3::Y * (WATER_DENSITY * g * dv) - relative * (drag * WATER_DENSITY * dv);
                 if fill < 1.0 {
                     // A shallow waterline is a stiff spring: the same vertical
                     // displacement changes more of a thin plank's buoyancy.
@@ -1404,6 +1420,14 @@ mod tests {
             sim.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(4, 14, 40), max: IVec3::new(20, 40, 56) }, material: WATER });
         }
         sim
+    }
+
+    #[test]
+    fn drag_is_symmetric_and_bounded_at_entry() {
+        assert_eq!(drag_rate(Vec3::ZERO), WATER_DRAG);
+        assert!(drag_rate(Vec3::X * 4.0) > drag_rate(-Vec3::X));
+        assert_eq!(drag_rate(Vec3::X), drag_rate(-Vec3::X));
+        assert_eq!(drag_rate(Vec3::Y * 100.0), WATER_DRAG + 3.0);
     }
 
     /// In still water the horizontal force stays ~0; with a current the

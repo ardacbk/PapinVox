@@ -427,9 +427,20 @@ impl Engine {
         }
     }
 
+    pub(super) fn outline_ball(&mut self, centre: Vec3, radius: f32, color: [f32; 4]) {
+        let (_, right, up) = self.camera.basis();
+        let point = |i: i32| {
+            let (s, c) = (i as f32 * std::f32::consts::TAU / 24.0).sin_cos();
+            centre + (right * c + up * s) * radius
+        };
+        for i in 0..24 {
+            self.dotted(point(i), point(i + 1), color);
+        }
+    }
+
     /// A bounded number of dots along a line in the world, projected after
     /// temporal AA; the part behind the eye is cut off.
-    fn dotted(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
+    pub(super) fn dotted(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
         let (f, r, u) = self.camera.basis();
         let (w, h) = self.ui.size;
         let mid = Vec2::new(w as f32, h as f32) * 0.5;
