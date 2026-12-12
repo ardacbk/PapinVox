@@ -942,12 +942,11 @@ impl Renderer {
     /// radius, strength; a positive strength pushes the surface down).
     pub fn update_ripples(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, center: Vec3, dt: f32, impacts: &[[f32; 4]]) {
         let rp = &mut self.ripples;
-        rp.acc = (rp.acc + dt * RIPPLE_HZ).min(3.0);
-        let steps = rp.acc.floor() as u32;
+        let (steps, impacts) = rp.clock.advance(dt, impacts);
         if steps == 0 {
             return;
         }
-        rp.acc -= steps as f32;
+        // The first step below consumes all queued impacts.
         // The zero-initialized field stays flat until its first impact.
         rp.active |= !impacts.is_empty();
         if !rp.active {
@@ -964,7 +963,7 @@ impl Renderer {
         }
         for k in 0..steps {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripples") });
-            let p = RippleParams { origin, prev_origin: rp.origin, count: if k == 0 { imp.len() as u32 } else { 0 }, c2: 0.2, damp: 0.993, n: RIPPLE_N };
+            let p = RippleParams { origin, prev_origin: rp.origin, count: if k == 0 { imp.len() as u32 } else { 0 }, c2: 0.23, damp: 0.964, n: RIPPLE_N };
             queue.write_buffer(&rp.params, 0, bytemuck::bytes_of(&p));
             {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ripple step"), timestamp_writes: None });

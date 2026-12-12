@@ -22,6 +22,36 @@ pub(crate) struct RippleParams {
     pub(crate) n: i32,
 }
 
+/// Keep world coordinates until the next fixed step. At high frame
+/// rates a rendered frame can be shorter than a ripple tick.
+#[derive(Default)]
+pub(crate) struct RippleClock {
+    acc: f32,
+    pending: Vec<[f32; 4]>,
+}
+
+impl RippleClock {
+    pub(crate) fn advance(&mut self, dt: f32, hits: &[[f32; 4]]) -> (u32, Vec<[f32; 4]>) {
+        self.pending.extend(hits.iter().take(MAX_IMPACTS - self.pending.len()));
+        self.acc = (self.acc + dt * RIPPLE_HZ).min(3.0);
+        let steps = self.acc.floor() as u32;
+        self.acc -= steps as f32;
+        (steps, if steps == 0 { Vec::new() } else { std::mem::take(&mut self.pending) })
+    }
+}
+
+#[test]
+fn impacts_survive_short_frames_and_fire_once() {
+    let hit = [4.0, 9.0, 2.0, 0.3];
+    let mut clock = RippleClock::default();
+    let half = 0.5 / RIPPLE_HZ;
+    assert_eq!(clock.advance(half, &[hit]), (0, vec![]));
+    assert_eq!(clock.advance(half, &[]), (1, vec![hit]));
+    assert_eq!(clock.advance(2.0 * half, &[]), (1, vec![]));
+    assert_eq!(clock.advance(half, &[hit; MAX_IMPACTS]), (0, vec![]));
+    assert_eq!(clock.advance(half * 5.0, &[hit]), (3, vec![hit; MAX_IMPACTS]));
+}
+
 /// Visual surface ripples: a wave-equation height field in a window that
 /// follows the camera (see ripple.wgsl).
 pub(crate) struct Ripples {
@@ -33,7 +63,7 @@ pub(crate) struct Ripples {
     pub(crate) b: wgpu::Texture,
     pub(crate) a_view: wgpu::TextureView,
     pub(crate) origin: [i32; 2],
-    pub(crate) acc: f32,
+    pub(crate) clock: RippleClock,
     pub(crate) active: bool,
 }
 
@@ -132,6 +162,6 @@ impl Ripples {
             cache: None,
         });
         // a far-away start origin: the first step clears the whole window
-        Self { pipeline, bg, params, impacts, a, b, a_view, origin: [i32::MIN / 4, i32::MIN / 4], acc: 0.0, active: false }
+        Self { pipeline, bg, params, impacts, a, b, a_view, origin: [i32::MIN / 4, i32::MIN / 4], clock: RippleClock::default(), active: false }
     }
 }

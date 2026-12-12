@@ -251,7 +251,13 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
    internal render scale. Resizing the output or cutting the camera resets it.
 3. **Effects** (`shaders/effects.wgsl`, `shaders/particles.wgsl`). Particles
    (spray, foam, bubbles, chips, raindrops) and grass blades live entirely on
-   the GPU. The grass scan walks down each column to the first grass cell
+   the GPU. The ripple field steps at 60 Hz. Impacts wait in world
+   coordinates between steps so a fast display cannot drop them. A
+   moving, partly submerged body emits a crest and trough on each wet
+   side. A fast entry adds spray jets, foam and rising bubbles. The
+   surface shader uses the wave slope for refraction and broken foam.
+   These effects do not change the water volume or the body's motion.
+   The grass scan walks down each column to the first grass cell
    with air above it, passing leaves and solid cells up to 2 m thick, so
    grass under an overhang or a placed block is still found.
 4. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`).

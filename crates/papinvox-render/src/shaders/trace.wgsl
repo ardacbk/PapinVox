@@ -963,9 +963,9 @@ fn caustic_layer(p: vec2<f32>, t: f32) -> f32 {
 
 // Caustic brightness at a surface point p (10 cm units, xz), 0..~2.
 fn caustics(p: vec2<f32>, t: f32) -> f32 {
-    let a = caustic_layer(p * 0.42 + vec2<f32>(t * 0.05, t * 0.03), t * 0.9);
-    let b = caustic_layer(p * 0.61 + vec2<f32>(-t * 0.04, t * 0.06) + vec2<f32>(17.3, 5.1), t * 1.1 + 2.0);
-    return a + b;
+    let a = caustic_layer(p * 0.23 + vec2<f32>(t * 0.05, t * 0.03), t * 0.9);
+    let b = caustic_layer(p * 0.37 + vec2<f32>(-t * 0.04, t * 0.06) + vec2<f32>(17.3, 5.1), t * 1.1 + 2.0);
+    return min(2.0, a * 0.55 + b * 0.45 + a * b * 2.2);
 }
 
 // Calm water surface normal: a few directional waves, analytic gradient.
@@ -1948,7 +1948,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // A continuous light field across adjacent bed voxels.
                 let c = caustics(q.xz / dm, time);
                 let near = clamp(sd * 1.5, 0.0, 1.0) * exp(-sd * 0.025);
-                sun_tint *= 0.7 + 3.4 * c * near;
+                sun_tint *= 0.86 + 4.2 * c * near;
             }
             var ao = 1.0;
             // (fully pre-filtered pixels skip the per-face AO: it is not seen)
@@ -2139,8 +2139,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var t_end = select(h.water_t + 400.0 * dm, h.t, h.hit);
         if (h.water_x >= 0.0) { t_end = min(t_end, h.water_x); } // camera under water: up to the exit surface
         let depth = max(t_end - h.water_t, 0.0) / dm;
-        let absorb = exp(-depth * vec3<f32>(0.050, 0.016, 0.013));
-        let ext = 1.0 - exp(-depth * 0.035);
+        // Preserve the bank colour through a few centimetres of water.
+        // A long path loses red first and then green, leaving blue pools.
+        let absorb = exp(-depth * vec3<f32>(0.095, 0.033, 0.019));
+        let ext = 1.0 - exp(-depth * 0.057);
         // Diffuse light reaches the water column from adjacent surface
         // patches too. Keep a solid roof dark and reject distant banks.
         if (P.misc.y != 0 && sky_amount < 0.98 && h.water_t > 0.001 && dir.y < 0.0) {
@@ -2156,25 +2158,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             sky_amount = max(sky_amount, sqrt(incoming / 9.0) * 0.88);
         }
-        let deep = vec3<f32>(0.002, 0.054, 0.122);
-        let shallow = vec3<f32>(0.028, 0.39, 0.44);
-        let scatter = mix(shallow, deep, clamp(depth / 40.0, 0.0, 1.0));
+        let deep = vec3<f32>(0.002, 0.080, 0.185);
+        let shallow = vec3<f32>(0.026, 0.54, 0.62);
+        let scatter = mix(shallow, deep, smoothstep(3.0, 26.0, depth));
         // Integrate light into the water where the surface sees the sun.
         // Use the same canopy depth as the shafts above the water.
         let entry = o + dir * h.water_t;
         var sun_access = 1.0;
-        if (P.misc.y != 0 && SJ.direction.w != 0.0 && h.water_t > 0.001) {
+        var column_light = 1.0;
+        if (P.misc.y != 0 && SJ.direction.w != 0.0) {
             let frame = sun_frame();
             let across = frame.u * frame.texel;
             sun_access = (2.0 * sun_lit(frame, entry) + sun_lit(frame, entry + across) + sun_lit(frame, entry - across)) * 0.25;
+            // Trace light through the first two metres. Nearby receivers
+            // matter most. Stagger the taps to break up shadow-map bands.
+            let path = dir * min(depth, 20.0) * dm;
+            let seed = hash3(vec3<i32>(floor(entry)));
+            column_light = 0.0;
+            for (var i = 0; i < 6; i++) {
+                let t = (f32(i) + seed) / 6.0;
+                let point = entry + path * (t * t);
+                column_light += sun_lit(frame, point + across * (fract(t * 4.5) - 0.5));
+            }
+            column_light /= 6.0;
         }
         sun_access *= sky_amount * day_amount();
-        let pool_light = sky_amount * 0.49 + sun_access * 1.32;
-        col = col * absorb * (1.0 - ext * 0.45) + scatter * ext * pool_light;
+        // Skylight in shade is much cooler than light scattered in a sunbeam.
+        let skylight = sky_amount * vec3<f32>(0.14, 0.19, 0.33) * (0.14 + 0.86 * day_amount());
+        let pool_light = skylight + column_light * sky_amount * day_amount() * vec3<f32>(1.56, 1.68, 1.86);
+        col = col * absorb * (1.0 - ext * 0.56) + scatter * ext * pool_light;
         let from_above = h.water_t > 1e-3 && dir.y < 0.0;
         if (from_above) {
             let sp = o + dir * h.water_t;
-            let wp = sp / dm;
             // per-cell facet: the calm waves at the cell centre, the ripple
             // rings and a small wobble of the cell's own; smooth far away
             // the face the ray met: a top (on a whole-cell height) or the
@@ -2190,41 +2205,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wcell = vec2<i32>(floor(sp.xz - sn.xz * 0.5 + dir.xz * 1e-4));
             let wlod = smoothstep(0.35, 1.0, wtop * 2.0 * tanf / f32(res.y));
             let cc = (vec2<f32>(wcell) + vec2<f32>(0.5));
-            let current = sp.xz / dm;
+            let surface_cell = mix(cc, sp.xz, wlod);
+            let current = surface_cell / dm;
             let curl = vec2<f32>(sin(dot(current, vec2<f32>(0.63, 0.35)) + time),
                 cos(dot(current, vec2<f32>(-0.31, 0.81)) - time * 0.72));
-            let fq = mix(cc, sp.xz, 0.18 + 0.82 * wlod) + curl * (0.48 * dm);
-            let rs = ripple_slope(sp.xz) * 6.0;
+            let fq = surface_cell + curl * (0.58 * dm);
+            let slope = ripple_slope(surface_cell);
+            let agitation = smoothstep(0.012, 0.095, length(slope));
+            let rs = slope * (4.5 / (1.0 + length(slope) * 10.0));
             var wn = normalize(water_normal(fq / dm, time, h.water_t / dm) + vec3<f32>(-rs.x, 0.0, -rs.y));
             let r = hash3(vec3<i32>(wcell.x, 3, wcell.y));
-            let a = r * 6.2831 + time * (0.9 + 0.8 * r);
-            wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * (0.034 * (1.0 - wlod)));
+            let a = r * 6.2831 + time * (1.2 + 0.8 * r);
+            wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * ((0.046 + 0.042 * agitation) * (1.0 - wlod)));
             let dropped = !side && h.water_t != wtop;
             if (side) { wn = sn; }
             let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
-            let fres = 0.02 + 0.98 * pow(1.0 - cosi, 5.0);
+            let fres = 0.032 + 0.968 * pow(1.0 - cosi, 3.8);
             var rd = reflect(dir, wn);
             // steep facets would mirror the ground colour below the horizon
             rd = normalize(vec3<f32>(rd.x, max(rd.y, 0.03), rd.z));
-            // the voxel world in the reflection, where it is strong enough to see
-            // where the reflection is strong enough to see, the reflection
-            // pass (reflect_ssr) finds what it shows on screen
-            var refl = sky_base(rd) * sky_amount;
-            if (fres > 0.05) {
-                refl = vec3<f32>(0.0);
-                defer_rd = rd;
-                defer_w = fres * sky_amount;
-            }
+            // Preserve the ray even looking straight down: the second
+            // pass uses it to refract the bed under moving wave facets.
+            defer_rd = rd;
+            defer_w = fres * sky_amount;
             // Broad reflected light and small animated glints under the canopy.
             let hv = normalize(sun - dir);
             let alignment = clamp(dot(wn, hv), 0.0, 1.0);
-            let glint = smoothstep(0.992 - 0.006 * wlod, 0.995 + 0.004 * wlod, alignment);
-            let spec = (glint * (4.0 - 2.8 * wlod) + pow(alignment, 32.0) * 0.38) * sun_access;
-            // a faint sheen of the sky on every cell, so the surface reads
-            // as voxels even straight from above
-            let sheen = (0.055 + 0.022 * r) * (1.0 - wlod);
-            col = mix(col, refl, max(fres, sheen)) + vec3<f32>(1.0, 0.82, 0.59) * spec;
-            defer_w *= max(fres, sheen) / fres;
+            // Individual sun-facing squares flash to ivory. Integrate
+            // their highlights into a broad streak below pixel size.
+            let flash = smoothstep(0.988 + r * 0.006, 0.996, alignment);
+            let glint = mix(flash * (5.0 + 9.0 * r), 3.2 * pow(alignment, 105.0), wlod);
+            let spec = (glint + pow(alignment, 30.0) * 0.72) * sun_access;
+            col = col * (1.0 - fres) + vec3<f32>(1.0, 0.90, 0.69) * spec;
             // the faces of a step: water body seen side-on, a little lighter
             if (side) {
                 // the face of a step: the water body seen side-on, lit by the sun
@@ -2239,7 +2251,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (h.hit) {
                 let vdepth = (t_end - h.water_t) * -dir.y / dm; // 10 cm units
                 let foam_n = caustic_layer(fq / dm * 1.7, time * 0.6);
-                let f = (1.0 - smoothstep(0.03, 0.3, vdepth)) * (0.2 + 0.8 * foam_n);
+                let wash = 1.0 - smoothstep(0.025, 0.44 + agitation * 0.6, vdepth);
+                let froth = agitation * smoothstep(0.38, 0.79, r * 0.55 + foam_n);
+                let f = wash * (0.13 + 0.78 * foam_n) + froth * 0.85;
                 let lit = vec3<f32>(0.95, 0.97, 1.0) * (0.55 + 0.6 * max(sun.y, 0.0)) * sky_amount;
                 col = mix(col, lit, clamp(f, 0.0, 0.85));
                 defer_w *= 1.0 - clamp(f, 0.0, 0.85);
@@ -2699,7 +2713,8 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     var hit_px = vec2<f32>(0.0);
     var edge = 1.0;
     var last = vec2<f32>(-1.0); // last point on screen, for rays that leave it
-    for (var k = 0; k < 24; k++) {
+    // Very weak reflections use the sky, but still refract below.
+    for (var k = 0; k < 24 && w >= 0.05; k++) {
         let s = ssr_pixel(p0 + rd * t);
         if (s.z < 0.0 || any(s.xy < vec2<f32>(0.0)) || any(s.xy > rf - vec2<f32>(1.0))) { break; }
         last = s.xy;
@@ -2741,7 +2756,11 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         if (sky_weight > 0.0) {
-            refl = mix(refl, sky(P.cam_pos.xyz, rd), sky_weight);
+            if (w < 0.05) {
+                refl = sky_base(rd);
+            } else {
+                refl = mix(refl, sky(P.cam_pos.xyz, rd), sky_weight);
+            }
         }
     }
     if (found) {
@@ -2764,7 +2783,7 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (other.x > 0.0 && other.y > other.x && other.y < INF) {
                 let confidence = 1.0 - smoothstep(1.0, 9.0, abs(dd.y - other.y) / dm);
                 let bent = textureLoad(scene_in, q, 0).rgb;
-                base = mix(base, bent, confidence * 0.68 * (1.0 - w));
+                base = mix(base, bent, confidence * 0.84 * (1.0 - w));
             }
         }
     }

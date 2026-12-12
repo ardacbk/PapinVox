@@ -44,13 +44,16 @@ fn ripple_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = world_of(t, R.origin);
     let here = load(w);
     let lap = load(w + vec2<i32>(1, 0)).x + load(w - vec2<i32>(1, 0)).x + load(w + vec2<i32>(0, 1)).x + load(w - vec2<i32>(0, 1)).x - 4.0 * here.x;
-    var h = (2.0 * here.x - here.y + R.c2 * lap) * R.damp;
+    // Dampen velocity so a passing crest settles without ringing
+    // in place. A weak restoring force removes the offset of a drop.
+    var h = 0.999 * here.x + R.damp * (here.x - here.y) + R.c2 * lap;
     let p = vec2<f32>(w) + vec2<f32>(0.5);
     for (var i = 0u; i < R.count; i++) {
         let im = impacts[i];
-        let d = length(p - im.xy);
-        if (d < im.z) {
-            h += im.w * (0.5 + 0.5 * cos(d / im.z * 3.14159265));
+        let v = p - im.xy;
+        let d2 = dot(v, v);
+        if (d2 < im.z * im.z) {
+            h += im.w * (0.5 + 0.5 * cos(sqrt(d2) / im.z * 3.14159265));
         }
     }
     textureStore(dst, t, vec4<f32>(h, here.x, 0.0, 0.0));

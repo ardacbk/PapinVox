@@ -401,6 +401,61 @@ impl Effects {
         }
     }
 
+    /// Paired crests and troughs follow a moving hull, leaving a widening
+    /// wake without adding a net impulse to the ripple field.
+    fn wake(&mut self, world: &World, b: &crate::body::VoxelBody, fraction: f32) {
+        let velocity = b.linvel * Vec3::new(1.0, 0.0, 1.0);
+        let speed = velocity.length();
+        if speed < 0.32 || b.sleeping || !(0.015..0.985).contains(&fraction) || self.small.len() + 4 > MAX_IMPACTS {
+            return;
+        }
+        let forward = velocity / speed;
+        let side = forward.cross(Vec3::Y);
+        let half = b.dims.as_vec3() * 0.5;
+        let reach = |axis: Vec3| {
+            let local = (b.rot.conjugate() * axis).abs().max(Vec3::splat(0.001));
+            (half / local).min_element()
+        };
+        let width = reach(side);
+        let length = reach(forward);
+        if width.min(length) < dm() {
+            return;
+        }
+        let centre = b.to_world(half);
+        let (lo, hi) = b.world_aabb();
+        let power = ((speed - 0.32) * 0.38).min(1.0) * (4.0 * fraction * (1.0 - fraction)).sqrt();
+        let radius = (width * 0.48).clamp(1.3 * dm(), 4.0 * dm());
+        for outward in [side, -side] {
+            let bow = centre + forward * length * 0.48 + outward * width;
+            // Find a real wet edge rather than drawing foam on a bank.
+            let mut p = bow.floor().as_ivec3();
+            p.y = (lo.y + (hi.y - lo.y) * fraction).floor() as i32;
+            let top = p.y + 5 * crate::res();
+            let bottom = p.y - 5 * crate::res();
+            while p.y > bottom && world.material(p) != ids::WATER {
+                p.y -= 1;
+            }
+            while p.y < top && world.material(p) == ids::WATER {
+                p.y += 1;
+            }
+            if p.y == bottom || p.y == top || world.material(p) != ids::AIR {
+                continue;
+            }
+            let lip = Vec3::new(bow.x, p.y as f32 + 0.5, bow.z);
+            let stern = lip - forward * radius * 1.6;
+            self.ripple(lip.x, lip.z, radius, -0.056 * power);
+            self.ripple(stern.x, stern.z, radius, 0.056 * power);
+            let n = self.count(power * 3.4);
+            self.emit(Emitter {
+                spread: Vec3::new(radius, 0.0, radius) * 0.45,
+                vel: (outward * 0.38 + forward * 0.12) * speed.min(3.0) / cell_m(),
+                life: (0.42, 1.15),
+                size: small_size(),
+                ..Emitter::new(Kind::Foam, lip, n)
+            });
+        }
+    }
+
     /// A body entering the water fast throws a ring of spray and foam, and
     /// leaves a trail of bubbles under it.
     fn emit_bodies(&mut self, sim: &Sim) {
@@ -414,6 +469,9 @@ impl Effects {
             let speed = -b.linvel.y;
             let rise = frac - prev;
             if rise <= 0.01 || speed <= 0.8 {
+                if frac > 0.0 && sim.tick != self.seen_tick {
+                    self.wake(&sim.world, b, frac);
+                }
                 continue;
             }
             let (lo, hi) = b.world_aabb();
@@ -433,11 +491,14 @@ impl Effects {
             let surface = Vec3::new(c.x, p.y as f32 + 0.5, c.z);
             let hit = (rise * 20.0).min(1.0) * speed.min(6.0);
             self.splashes.push((surface, hit / 6.0));
-            let n = self.count(hit * 60.0).min(MAX_SPLASH);
+            // A large hull can enter over many ticks. Spend the spray
+            // budget on its first contact, tapering as it submerges.
+            let entry = (1.0 - prev).powi(3);
+            let n = self.count(hit * 36.0 * entry).min(MAX_SPLASH);
             // rings start from a few points across the footprint, so a long
             // plank makes interfering rings rather than one big bowl
             let radius = (ext.x.min(ext.z) * 0.5).clamp(2.0 * dm(), 6.0 * dm());
-            let strength = 0.08 * speed.min(6.0) * (rise * 10.0).min(1.0);
+            let strength = 0.031 * speed.min(6.0) * (rise * 10.0).min(1.0) * entry;
             for _ in 0..8 {
                 if self.impacts.len() >= MAX_IMPACTS {
                     break;
@@ -447,18 +508,25 @@ impl Effects {
             }
             // Add fine spray at the impact rim around the simulated flights.
             let rim = Vec3::new(ext.x * 0.85, 0.0, ext.z * 0.85);
-            if hit > 0.6 {
+            if hit > 0.6 && n >= 10 {
                 let speed_cells = hit.sqrt() / cm;
-                for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+                // A broken crown of jets, with the tallest fingers on
+                // first contact. Include horizontal drift from the impact.
+                let drift = b.linvel * Vec3::new(1.0, 0.0, 1.0) * (0.33 / cm);
+                let phase = self.rng.f32() * std::f32::consts::TAU;
+                for i in 0..12 {
+                    let (s, c) = (phase + i as f32 * std::f32::consts::TAU / 12.0).sin_cos();
+                    let side = Vec3::new(c, 0.0, s);
                     let edge = surface + rim * side;
+                    let height = (0.48 + self.rng.f32() * 0.68) * (1.0 - prev * 0.55);
                     self.emit(Emitter {
-                        spread: rim * (Vec3::ONE - side.abs()) + Vec3::splat(0.04 / cm),
-                        vel: side * speed_cells * 0.68 + Vec3::Y * speed_cells * 0.55,
-                        up: speed_cells * 1.55,
+                        spread: rim * 0.14 + Vec3::splat(0.025 / cm),
+                        vel: drift + (side * 0.68 + Vec3::Y * height) * speed_cells,
+                        up: speed_cells * height,
                         jitter: speed_cells * 0.46,
-                        size: small_size(),
+                        size: if i % 4 == 0 && hit > 2.0 { big_size() } else { small_size() },
                         life: (0.4, 1.35),
-                        ..Emitter::new(Kind::Spray, edge + Vec3::Y * 0.08 / cm, n / 3)
+                        ..Emitter::new(Kind::Spray, edge + Vec3::Y * 0.05 / cm, n / 10)
                     });
                 }
             }
@@ -477,10 +545,8 @@ impl Effects {
         self.wet = wet;
     }
 
-    /// Splashed water in flight: each flight the simulation launched since
-    /// the last update becomes a jet of drops carrying its volume (one drop
-    /// per drop-sized share of it) along the same arc, and a ring where it
-    /// lands when it is put back into the water.
+    /// Each flight produces a jet of drops along its arc, then a ring
+    /// where the simulation returns its volume to the water.
     fn emit_flights(&mut self, sim: &Sim) {
         if sim.tick < self.seen_tick {
             self.seen_tick = sim.tick;
@@ -492,7 +558,10 @@ impl Effects {
             if f.launch < self.seen_tick {
                 continue;
             }
-            let n = self.count(f.units as f32 / crate::water::UNITS_PER_M3 / drop_m3).min(MAX_SPLASH);
+            // Large jets overlap in projection. Sample their surface area
+            // instead of filling the entire volume with opaque cubes.
+            let drops = f.units as f32 / crate::water::UNITS_PER_M3 / drop_m3;
+            let n = self.count(drops.min(drops.powf(2.0 / 3.0) * 1.3)).min(MAX_SPLASH);
             self.emit(Emitter {
                 spread: Vec3::splat(dm() * 0.5),
                 vel: f.vel,
@@ -513,7 +582,7 @@ impl Effects {
             let (t, x, z, u) = self.landing[i];
             if t < now {
                 self.landing.swap_remove(i);
-                self.ripple(x, z, 2.0 * dm(), 0.02 + u as f32 * 2e-4);
+                self.ripple(x, z, 2.0 * dm(), 0.012 + (u as f32 * 7e-5).min(0.085));
             } else {
                 i += 1;
             }
@@ -663,6 +732,28 @@ mod tests {
     use super::*;
     use crate::gen::{generate_world, GenParams};
     use crate::scenario::{acceptance_commands, OPEN_TICK};
+
+    #[test]
+    fn wake_tracks_the_wet_sides_and_stops_at_rest() {
+        let mut world = World::new();
+        let r = crate::res();
+        world.fill_box(IVec3::splat(-10 * r), IVec3::new(10 * r, 0, 10 * r), ids::WATER);
+        let mut hull = crate::body::VoxelBody::from_world_cells(1, &[(IVec3::new(-4, -1, -2) * r, ids::LOG), (IVec3::new(4, 1, 2) * r, ids::LOG)]);
+        let mut fx = Effects::new();
+        fx.wake(&world, &hull, 0.5);
+        assert!(fx.small.is_empty());
+        hull.linvel = Vec3::X * 2.0;
+        fx.wake(&world, &hull, 1.0);
+        fx.wake(&World::new(), &hull, 0.5);
+        assert!(fx.small.is_empty());
+        fx.wake(&world, &hull, 0.5);
+        assert_eq!(fx.small.len(), 4);
+        assert!(fx.small[0][1] * fx.small[2][1] < 0.0);
+        for pair in fx.small.chunks_exact(2) {
+            assert!(pair[0][0] > pair[1][0]);
+            assert_eq!(pair[0][3], -pair[1][3]);
+        }
+    }
 
     /// Opening the acceptance dam makes water fall into the channel and run
     /// fast: spray, foam and bubbles are requested, stay within the frame

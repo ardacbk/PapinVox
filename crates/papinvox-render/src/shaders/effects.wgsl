@@ -155,7 +155,7 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
                 p.info = with_kind(p.info, K_FOAM);
                 p.vel = vec3<f32>(p.vel.x, 0.0, p.vel.z) * 0.2;
                 p.pos.y = floor(p.pos.y) + 1.5;
-                p.life = 1.5 + 2.0 * shade;
+                p.life = 0.55 + 1.25 * shade;
             } else {
                 dead = true;
             }
