@@ -30,7 +30,7 @@ impl Engine {
                 add("Tools / Line, Box, Room, Ball".into(), "Right click both ends to build, left to dig");
                 add("Tools / Fill".into(), "Right click fills the pit or gap up to there");
                 add("Tools / Fire".into(), "Equip, then click wood or leaves to ignite");
-                add("Tools / Water jet".into(), "Equip, then hold to spray from the player");
+                add("Tools / Water jet".into(), "Left jet, right fill, Shift+right drain");
                 add("Tools / Paint".into(), "Recolour the surface, the shape stays (right click picks)");
                 add("Tools / Box select".into(), "Left and right click set the corners, wheel the height");
                 add("Tools / Box".into(), "Copy, cut, fill, repaint, turn or mirror, then stamp");
@@ -167,9 +167,7 @@ impl Engine {
                         action::DIG => self.apply_equipped(true),
                         action::BUILD => self.apply_equipped(false),
                         _ if self.controls.blast_m > 0.0 => {
-                            if let Some(h) = self.pick(self.controls.reach_m) {
-                                self.explode(h.cell, self.controls.blast_m);
-                            }
+                            self.blast_target();
                         }
                         _ => {}
                     }

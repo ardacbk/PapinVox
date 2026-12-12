@@ -23,6 +23,7 @@
 //! Values are `f32` or `vec3`; a number may carry a unit (`m`, `cm`, `mm`
 //! become cells at the current voxel size). Inputs: `cell` (cell centre,
 //! world cells, fixed to the material when a part breaks off), `normal`,
+//! `surface` (hit point in the material frame), `face` (local face normal),
 //! `base`, `time` (s), `res` (cells per 10 cm). Functions: `noise(p, size)` (blobs about
 //! `size` across, with finer detail; the volume repeats every 4 × size, at
 //! an angle to the grid so the repeat does not line up with it),
@@ -330,6 +331,8 @@ impl Parser {
                 }
                 let v = match name.as_str() {
                     "cell" => Val { code: "cell".into(), ty: Ty::V },
+                    "surface" => Val { code: "surface".into(), ty: Ty::V },
+                    "face" => Val { code: "face".into(), ty: Ty::V },
                     "normal" => Val { code: "normal".into(), ty: Ty::V },
                     "base" => Val { code: "base".into(), ty: Ty::V },
                     "time" => {
@@ -578,7 +581,7 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                     }
                     let at = |msg: String| LookError { line: sl, col: sc, msg };
                     if local {
-                        if matches!(target.as_str(), "cell" | "normal" | "base" | "time" | "res" | "pi" | "albedo" | "emission") {
+                        if matches!(target.as_str(), "cell" | "surface" | "face" | "normal" | "base" | "time" | "res" | "pi" | "albedo" | "emission") {
                             return Err(at(format!("'{target}' is taken")));
                         }
                         let ty_name = if v.ty == Ty::F { "f32" } else { "vec3<f32>" };
@@ -635,7 +638,7 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
     }
     let wgsl = format!(
         "// generated from the appearance recipes (papinvox_render::looks)\n\
-         fn look_eval(id: u32, cell: vec3<f32>, normal: vec3<f32>, base: vec3<f32>, fp: f32) -> LookOut {{\n\
+         fn look_eval(id: u32, cell: vec3<f32>, surface: vec3<f32>, face: vec3<f32>, normal: vec3<f32>, base: vec3<f32>, fp: f32) -> LookOut {{\n\
          \x20   var o: LookOut;\n\
          \x20   o.albedo = base;\n\
          \x20   o.emission = vec3<f32>(0.0);\n\

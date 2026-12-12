@@ -44,15 +44,36 @@ Stamp. Aim at the ground. The dotted box previews placement. Red means
 you or the camera would be inside a solid cell. **Ctrl+R** turns the plan,
 **Ctrl+M** mirrors it, a left click builds it and **Ctrl+Z** undoes it.
 
+### Fill a well and release the water
+
+Choose **F7 → Water** or **Tools → Water jet**. Aim at the floor inside
+a hole. Hold right mouse to pour, or Shift + right mouse over water to
+drain. The marker follows the surface and turns gold when draining. Each
+pulse transfers up to 1,024 litres. The counter reports the actual amount.
+Left mouse fires the narrow jet. Pumping is recorded and is not undoable.
+
+For a ready-made test, choose **F7 → Sluice** and left click on clear,
+level ground. Fill the stone basin from above. Select a solid material
+with a number key and dig through the lower wooden gate. Water runs out
+through the hole and the level drops. The water grid resolves 10 cm
+openings, so make the hole at least 20 cm wide for a strong flow.
+
 ### Launch a skiff or a custom build
 
-Choose **F7 → Equip skiff**. Aim at open space over the river. Gold corners
+Choose **F7 → Skiff**. Aim at open space over the river. Gold corners
 mark the drop position three metres ahead. Right click to release the boat.
 The current carries it, and you can dig into the hull or break it apart.
 The same action works on a build copied with Box select. The copy starts
 as one rigid body. Its materials determine its mass and how low it floats.
 Launch is recorded in replays and checkpoints. Undo applies to fixed stamps
 only. The boat has no motor or steering controls.
+
+With **Tools → Blast**, aim at a loose build. The gold rectangle follows
+its local cross section. Right click cuts through that section, removing
+one voxel layer. Each surviving piece moves and floats independently.
+Left click blasts the nearest build or terrain. A cut on a moving build
+cannot be undone. For a sequence of test frames, create a `frames`
+subdirectory in the output folder before running `--atlas-shot`.
 
 ## Creating a world
 
@@ -84,7 +105,7 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | ` (left of 1) | Next tool: brush, paint, line, box, room, ball, fill, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials). With Shift, the one before. |
 | Tools → Line / Box / Room / Ball | Right click both ends to build, or left click both to dig; the other button cancels. The outline and its size in metres follow the crosshair, and over the sky the second point stays as far away as the first. The brush size is the thickness. A room is hollow and gets 2.4 m of headroom when marked out on the ground. A ball goes from its centre to its edge. |
 | Tools → Fill | Right click a cell in a pit, a trench or between walls to fill it level with that cell. An open hollow is refused. |
-| Tools → Fire / Water jet | Click to ignite or hold to spray in the direction of aim |
+| Tools → Fire / Water jet | Fire ignites. Water sprays with left, fills with right and drains with Shift + right |
 | Tools → Paint | Left click recolours the surface with the material in hand (hold to repeat); the shape stays. Right click takes the material under the crosshair. Leaves and flowers only take other leaves and flowers. |
 | Tools → Box select | Left and right click mark opposite corners, the wheel raises or lowers the top. Copying or cutting equips Stamp: left click fixes the copy, right click drops it as a body, the wheel turns it. |
 | Tools → Box | Copy, cut, fill, repaint or delete the marked box (at most 4 m cubed at 2.5 cm), turn or mirror the copy |

@@ -1998,9 +1998,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else {
                     pc += vec3<f32>(L.origin.xyz);
                 }
-                // A coarse cell has one material sample for its whole
-                // face, even when it covers several screen pixels.
-                let lk = look_eval(h.mat, pc, n, pal.rgb, select(footprint, max(footprint, lod_s), lvl >= 0));
+                // Keep continuous grain in the same space as the voxel, even
+                // on rotating builds. Let custom recipes keep their cell tint.
+                let face = vec3<f32>(h.normal);
+                let delta = clamp(hp_frame - vec3<f32>(h.cell), vec3<f32>(0.0), vec3<f32>(1.0)) - 0.5;
+                let surface = pc + delta * select(1.0, lod_s, lvl >= 0);
+                let lk = look_eval(h.mat, pc, surface, face, n, pal.rgb, select(footprint, max(footprint, lod_s), lvl >= 0));
                 albedo = lk.albedo;
                 emission = lk.emission;
             } else {
@@ -2088,16 +2091,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (f[a] < 0.1 && !in_highlight(h.cell - dn)) { e = 0.0; }
                 if (f[a] > 0.9 && !in_highlight(h.cell + dn)) { e = 0.0; }
             }
-            col = mix(col, vec3<f32>(1.0, 0.92, 0.6), select(0.1, 0.5, e < 0.5));
+            col = mix(col, vec3<f32>(1.0, 0.92, 0.6), select(0.012, 0.55, e < 0.5));
         }
         if (P.object.w == 2 && on_body && i32(body_i) == P.object.x) {
             let f = fract(hp_frame);
-            var e = 1.0;
-            let nl = vec3<f32>(h.normal);
-            if (nl.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
-            if (nl.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
-            if (nl.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
-            col = mix(col, vec3<f32>(1.0, 0.95, 0.75), select(0.22, 0.4, e < 0.08));
+            // Trace only the exposed rim. Painting every cell edge masks
+            // the grain on a whole hull as soon as the player aims at it.
+            var rim = false;
+            for (var a = 0; a < 3; a++) {
+                if (h.normal[a] != 0 || abs(f[a] - 0.5) < 0.38) { continue; }
+                var dn = vec3<i32>(0);
+                dn[a] = select(-1, 1, f[a] > 0.5);
+                if (mat_at(h.cell + dn, ao_dims, ao_base) == 0u) { rim = true; }
+            }
+            col = mix(col, vec3<f32>(1.0, 0.86, 0.55), select(0.008, 0.6, rim));
         }
     } else {
         col = sky(o, dir);
@@ -2116,7 +2123,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let absorb = exp(-depth * vec3<f32>(0.050, 0.016, 0.013));
         let ext = 1.0 - exp(-depth * 0.035);
         let deep = vec3<f32>(0.010, 0.075, 0.115);
-        let shallow = vec3<f32>(0.020, 0.230, 0.210);
+        let shallow = vec3<f32>(0.015, 0.305, 0.355);
         let scatter = mix(shallow, deep, clamp(depth / 40.0, 0.0, 1.0));
         col = col * absorb * (1.0 - ext * 0.6) + scatter * ext * 1.3 * sky_amount;
         let from_above = h.water_t > 1e-3 && dir.y < 0.0;
@@ -2138,12 +2145,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wcell = vec2<i32>(floor(sp.xz - sn.xz * 0.5 + dir.xz * 1e-4));
             let wlod = smoothstep(0.35, 1.0, wtop * 2.0 * tanf / f32(res.y));
             let cc = (vec2<f32>(wcell) + vec2<f32>(0.5));
-            let fq = mix(cc, sp.xz, wlod);
+            let fq = mix(cc, sp.xz, 0.82 + 0.18 * wlod);
             let rs = ripple_slope(fq) * 6.0;
             var wn = normalize(water_normal(fq / dm, time, h.water_t / dm) + vec3<f32>(-rs.x, 0.0, -rs.y));
             let r = hash3(vec3<i32>(wcell.x, 3, wcell.y));
             let a = r * 6.2831 + time * (0.9 + 0.8 * r);
-            wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * (0.06 * (1.0 - wlod)));
+            wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * (0.018 * (1.0 - wlod)));
             let dropped = !side && h.water_t != wtop;
             if (side) { wn = sn; }
             let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
@@ -2165,7 +2172,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let spec = pow(max(dot(wn, hv), 0.0), 400.0) * 1.5 * (1.0 - wlod) + pow(max(dot(wn, hv), 0.0), 220.0) * 0.5 * wlod;
             // a faint sheen of the sky on every cell, so the surface reads
             // as voxels even straight from above
-            let sheen = (0.07 + 0.07 * r) * (1.0 - wlod);
+            let sheen = (0.055 + 0.022 * r) * (1.0 - wlod);
             col = mix(col, refl, max(fres, sheen)) + vec3<f32>(1.0, 0.9, 0.7) * spec * sky_amount;
             defer_w *= max(fres, sheen) / fres;
             // the faces of a step: water body seen side-on, a little lighter
@@ -2183,13 +2190,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var e = 1.0;
             if (wn.x == 0.0 || !side) { e = min(e, min(f.x, 1.0 - f.x)); }
             if (wn.z == 0.0 || !side) { e = min(e, min(f.z, 1.0 - f.z)); }
-            let edge = mix(0.93 + 0.07 * smoothstep(0.0, 0.08, e), 1.0, wlod);
+            let edge = mix(0.985 + 0.015 * smoothstep(0.0, 0.08, e), 1.0, wlod);
             col *= edge;
             defer_w *= edge;
             // waterline foam: the bottom or a wall is within a few cm below
             if (h.hit) {
                 let vdepth = (t_end - h.water_t) * -dir.y / dm; // 10 cm units
-                let foam_n = caustic_layer(mix(cc, sp.xz, wlod) / dm * 1.7, time * 0.6);
+                let foam_n = caustic_layer(fq / dm * 1.7, time * 0.6);
                 let f = (1.0 - smoothstep(0.03, 0.3, vdepth)) * (0.2 + 0.8 * foam_n);
                 let lit = vec3<f32>(0.95, 0.97, 1.0) * (0.55 + 0.6 * max(sun.y, 0.0)) * sky_amount;
                 col = mix(col, lit, clamp(f, 0.0, 0.85));

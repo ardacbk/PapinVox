@@ -630,7 +630,27 @@ impl Engine {
     /// (1-9) with the equipped tool beside it and what the buttons do above
     /// it; where the player is and which way it faces; and the keys (F1).
     pub(super) fn draw_equipment(&mut self) {
-        if self.menu.tool == Tool::Stamp && self.held.is_none() {
+        if self.menu.tool == Tool::Blast && self.held.is_none() {
+            if let Some((i, local)) = self.cut_target() {
+                let b = &self.sim.bodies[i];
+                let (lo, hi, k) = b.cross_section(local);
+                let span = (hi - lo).as_vec3();
+                let start = lo.as_vec3() + span * 0.5;
+                let u = b.rot * Vec3::AXES[(k + 1) % 3] * span[(k + 1) % 3] * 0.5;
+                let v = b.rot * Vec3::AXES[(k + 2) % 3] * span[(k + 2) % 3] * 0.5;
+                let c = b.to_world(start);
+                for side in [-1.0, 1.0] {
+                    self.dotted(c + u * side - v, c + u * side + v, GOLD);
+                    self.dotted(c + v * side - u, c + v * side + u, GOLD);
+                }
+            }
+        } else if self.menu.tool == Tool::Water && self.held.is_none() {
+            if let Some(at) = self.pump_target() {
+                let side = 2 * papinvox_core::res();
+                let lo = papinvox_core::water::wcell(at) * side;
+                self.outline_box(lo, lo + IVec3::splat(side), if self.draining() { GOLD } else { MINT });
+            }
+        } else if self.menu.tool == Tool::Stamp && self.held.is_none() {
             self.stamp_preview();
         } else if self.menu.tool.is_shape() && self.held.is_none() {
             self.shape_preview();
@@ -771,8 +791,8 @@ impl Engine {
                 },
             ),
             Tool::Ignite => ("Fire".into(), "Click to ignite".into()),
-            Tool::Water => ("Water jet".into(), "Hold to spray".into()),
-            Tool::Blast => ("Blast".into(), "Click to blast".into()),
+            Tool::Water => ("Water jet".into(), "L: Jet  R: Fill  Shift+R: Drain".into()),
+            Tool::Blast => ("Blast".into(), "Left: blast  Right: split body".into()),
             Tool::Paint => (material_name(id), format!("Paint {}   Left: paint   Right: pick", 2 * self.controls.brush + 1)),
             Tool::Select => match marked {
                 Some((lo, hi)) => {
@@ -882,6 +902,45 @@ impl Engine {
     pub fn open_game_page(&mut self) {
         self.open_menu(Page::Game);
     }
+    /// Equip the jet and pump directly from a game page.
+    pub fn equip_water(&mut self) {
+        self.menu.tool = Tool::Water;
+        self.resume_menu();
+        self.status = "Water  |  Right to fill, Shift+right to drain".into();
+    }
+
+    fn cut_target(&self) -> Option<(usize, IVec3)> {
+        let reach = self.controls.reach_m;
+        let max_t = self.pick(reach).map_or(reach * Self::cells_per_metre(), |h| h.t);
+        self.sim
+            .bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.raycast(self.camera.pos, self.camera.forward(), max_t).filter(|hit| hit.t < max_t).map(|hit| (i, hit)))
+            .min_by(|a, b| a.1.t.total_cmp(&b.1.t))
+            .map(|(i, h)| (i, h.local_cell))
+    }
+
+    fn pump_target(&self) -> Option<IVec3> {
+        let reach = self.controls.reach_m;
+        let h = papinvox_core::raycast::pick_liquid(&self.sim.world, self.camera.pos, self.camera.forward(), reach * Self::cells_per_metre())
+            .or_else(|| self.pick(reach))?;
+        if self.pick_body(reach).is_some_and(|(_, t, _)| t < h.t) {
+            return None;
+        }
+        if h.material == ids::WATER {
+            Some(h.cell)
+        } else if self.draining() || h.normal == IVec3::ZERO {
+            None
+        } else {
+            Some(h.cell + h.normal)
+        }
+    }
+
+    fn draining(&self) -> bool {
+        self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight)
+    }
+
     /// Equip a building plan for placement with the stamp tool.
     pub fn equip_stamp(&mut self, plan: Arc<Prefab>) {
         self.clipboard = Some(plan);
@@ -1075,11 +1134,28 @@ impl Engine {
                 self.pick_material();
             }
             Tool::Ignite => self.ignite_target(),
+            Tool::Water if !left => {
+                let drain = self.draining();
+                let Some(at) = self.pump_target() else {
+                    self.status = if drain { "Aim at water to drain" } else { "Aim inside a basin" }.into();
+                    return;
+                };
+                self.sim.submit(Command::Pump { at, drain });
+            }
             Tool::Water => self.sim.submit(Command::SprayWater { from: self.camera.pos, dir: self.camera.forward() }),
+            Tool::Blast if !left => {
+                let Some((i, local)) = self.cut_target() else {
+                    self.status = "Aim at a loose build to split it".into();
+                    return;
+                };
+                let b = &self.sim.bodies[i];
+                let at = b.to_world(local.as_vec3() + Vec3::splat(0.5));
+                self.sim.submit(Command::Crosscut { body: b.id, local });
+                self.builtin_sound(Sound::Dig, Some(at), 1.0);
+                self.brush_pulse = Some((self.sim.tick, true));
+            }
             Tool::Blast => {
-                if let Some(h) = self.pick_unblocked() {
-                    self.explode(h.cell, self.controls.blast_m);
-                }
+                self.blast_target();
             }
             Tool::Select => self.mark_corner(usize::from(!left)),
             Tool::Stamp if left => self.clipboard_key(KeyCode::KeyV),
@@ -1562,6 +1638,22 @@ mod tests {
         let (_, [x, y, w, h]) = *e.menu.hits.iter().find(|(a, _)| *a == action).expect("visible button");
         e.menu_pointer(Some(Vec2::new(x + w / 2.0, y + h / 2.0)));
         e.menu_click(&mut ());
+    }
+
+    #[test]
+    fn right_blast_cuts_a_rotated_deck_in_its_own_frame() {
+        let mut e = scene();
+        let cells: Vec<_> = (0..13).flat_map(|x| (0..5).map(move |z| (IVec3::new(x, 0, z), ids::PLANKS))).collect();
+        let deck = VoxelBody::from_local(0, IVec3::new(13, 1, 5), &cells, Vec3::new(10.0, 11.0, 16.0), glam::Quat::from_rotation_y(0.85));
+        let centre = deck.to_world(Vec3::new(6.5, 0.5, 2.5));
+        e.camera = Camera::look_at(centre + Vec3::new(0.01, 9.0, 0.01), centre, 60.0);
+        e.sim.spawn_body(deck);
+        e.menu.tool = Tool::Blast;
+        e.apply_equipped(false);
+        e.step(&mut ());
+        assert_eq!(e.sim.bodies.len(), 2);
+        assert!(e.sim.bodies.iter().all(|part| part.solid == 30));
+        assert!(e.history.is_empty());
     }
 
     #[test]

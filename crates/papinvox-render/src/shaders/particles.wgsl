@@ -145,6 +145,18 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     }
     var center = c;
     var offset = corner * half;
+    if (kind == K_DEBRIS || kind == K_MOTE || kind == K_SPRAY) {
+        center = p.pos;
+        offset *= smoothstep(0.0, 0.22, p.life);
+    }
+    if (kind == K_DEBRIS) {
+        let angle = shade * 6.28 + p.life * (4.0 + 9.0 * shade);
+        let cs = cos(angle);
+        let sn = sin(angle);
+        offset *= vec3<f32>(1.0 + shade, 0.38 + shade * 0.5, 0.8);
+        offset = vec3<f32>(cs * offset.x - sn * offset.y, sn * offset.x + cs * offset.y, offset.z);
+        n = vec3<f32>(cs * n.x - sn * n.y, sn * n.x + cs * n.y, n.z);
+    }
     if (kind == K_LEAF) {
         center = p.pos;
         let local = offset * vec3<f32>(1.0, 0.22, 0.65) * smoothstep(0.0, 0.55, p.life);
@@ -163,7 +175,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     if (kind == K_FOAM) { albedo = vec3<f32>(0.88, 0.92, 0.94); }
     if (kind == K_BUBBLE) { albedo = vec3<f32>(0.85, 0.95, 1.0) * 1.3; }
     if (kind == K_DEBRIS || kind == K_LEAF) { albedo = palette[mat].rgb; }
-    if (kind == K_MOTE) { albedo = vec3<f32>(0.9, 0.85, 0.7); }
+    if (kind == K_MOTE) {
+        albedo = vec3<f32>(0.9, 0.85, 0.7);
+        if (mat != 0u) { albedo = mix(palette[mat].rgb, albedo, 0.25 + shade * 0.45); }
+    }
     if (kind == K_RAIN) { albedo = vec3<f32>(0.42, 0.46, 0.52); }
     o.albedo = albedo * (0.85 + 0.15 * shade);
     o.flags = vec3<f32>(select(0.0, 1.0, kind == K_BUBBLE), 1.0, 0.0);

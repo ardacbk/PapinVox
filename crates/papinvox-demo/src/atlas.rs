@@ -178,6 +178,11 @@ impl Atlas {
             return;
         }
         match id {
+            20 => e.equip_water(),
+            19 => {
+                e.equip_stamp(Arc::new(plan(4, e.origin.res)));
+                e.status = "Sluice  |  Left to build, Water jet to fill, dig the wooden gate".into();
+            }
             9 => {
                 e.equip_stamp(Arc::new(plan(3, e.origin.res)));
                 e.status = "Skiff equipped  |  Right click over water to launch".into();
@@ -297,7 +302,9 @@ impl Atlas {
         if self.camp.is_some() {
             c.button([275, 121, 75, 18], 3, "Track C", self.selected == CAMP);
         }
-        c.button([196, 141, 154, 16], 9, "Equip skiff", false);
+        c.button([196, 141, 48, 16], 9, "Skiff", false);
+        c.button([246, 141, 54, 16], 19, "Sluice", false);
+        c.button([302, 141, 48, 16], 20, "Water", false);
         for (i, name) in PLANS.iter().enumerate() {
             let y = 159 + 19 * i as i32;
             if self.visited & (1 << i) != 0 {
@@ -351,7 +358,7 @@ impl Chart {
 
 /// Dimensions in decimetres. At 1.25 cm the largest plan still fits MAX_CELLS.
 fn plan(index: usize, r: i32) -> Prefab {
-    let size = [IVec3::new(6, 19, 6), IVec3::new(12, 10, 15), IVec3::new(18, 22, 12), IVec3::new(26, 6, 14)][index];
+    let size = [IVec3::new(6, 19, 6), IVec3::new(12, 10, 15), IVec3::new(18, 22, 12), IVec3::new(26, 6, 14), IVec3::new(24, 14, 22)][index];
     let mut p = Prefab::new(size * r);
     let mut fill = |a: [i32; 3], b: [i32; 3], m| {
         let (lo, hi) = (IVec3::from(a) * r, IVec3::from(b) * r);
@@ -375,6 +382,26 @@ fn plan(index: usize, r: i32) -> Prefab {
             for i in 0..5 {
                 fill([0, 0, i * 3], [12, 2 * i + 1, i * 3 + 3], ids::STONE);
                 fill([0, 2 * i + 1, i * 3], [12, 2 * i + 2, i * 3 + 3], ids::PLANKS);
+            }
+        }
+        4 => {
+            // A stone cistern with a cuttable timber gate and a raised
+            // coping. Two decimetres of masonry seal each water face.
+            fill([0, 0, 0], [24, 2, 22], ids::STONE);
+            for x in [0, 22] {
+                fill([x, 2, 0], [x + 2, 12, 22], ids::STONE);
+                fill([x, 12, 0], [x + 2, 13, 22], ids::SANDSTONE);
+            }
+            for z in [0, 20] {
+                fill([2, 2, z], [22, 12, z + 2], ids::STONE);
+                fill([2, 12, z], [22, 13, z + 2], ids::SANDSTONE);
+            }
+            fill([8, 2, 20], [16, 13, 22], ids::PLANKS);
+            for x in [6, 16] {
+                fill([x, 2, 20], [x + 2, 14, 22], ids::LOG);
+            }
+            for y in [3, 10] {
+                fill([8, y, 21], [16, y + 1, 22], ids::LOG);
             }
         }
         3 => {
@@ -414,8 +441,10 @@ pub(super) fn shots(p: GenParams, dir: &str) {
     let size = (1280, 720);
     e.gpu_info.output_size = size;
     e.input.captured = true;
+    // Upload the complete initial landscape before the first capture.
+    e.wait_lod();
     let mut gpu = papinvox_app::Offscreen::new(e, size, &Config::default()).expect("graphics");
-    for name in ["trail", "atlas", "create", "plan", "skiff"] {
+    for name in ["trail", "atlas", "create", "plan", "skiff", "split", "drift", "sluice", "breach", "outflow"] {
         if name == "atlas" {
             e.open_game_page();
         }
@@ -444,8 +473,55 @@ pub(super) fn shots(p: GenParams, dir: &str) {
             e.camera = Camera::look_at(centre + Vec3::new(-2.4, 1.6, 2.2) * m, centre, 58.0);
             println!("skiff: {} bodies, immersion {:?}", e.sim.bodies.len(), e.sim.water_forces.first().map(|f| f.fraction));
         }
-        for _ in 0..8 {
-            gpu.draw_frame(e, d, 0.0, 0.0);
+        let r = e.origin.res;
+        if name == "split" {
+            if let Some(b) = e.sim.bodies.first() {
+                e.sim.submit(papinvox_core::sim::Command::Crosscut { body: b.id, local: IVec3::new(13 * r, 0, 7 * r) });
+            }
+        }
+        let x = e.origin.size().x / 2 + 51 * r;
+        let at = IVec3::new(x, e.origin.wl() + 4 * r, stream_center_z(&e.origin, x as f32) as i32 - 10 * r).div_euclid(IVec3::splat(2 * r)) * (2 * r);
+        let point = |v: IVec3| at + v * r;
+        if name == "sluice" {
+            use papinvox_core::world::EditShape;
+            // Anchor the test rig to the riverbed.
+            for x in [0, 20] {
+                e.edit(EditShape::Box { min: point(IVec3::new(x, -40, 0)), max: point(IVec3::new(x + 4, 0, 22)) }, ids::STONE);
+            }
+            e.step(d);
+            e.stamp(Arc::new(plan(4, r)), at);
+            e.step(d);
+            e.equip_water();
+            e.camera = Camera::look_at(point(IVec3::new(-8, 30, 44)).as_vec3(), point(IVec3::new(12, 6, 12)).as_vec3(), 55.0);
+        }
+        if name == "breach" {
+            e.key(d, KeyCode::Digit1, true);
+            e.key(d, KeyCode::Digit1, false);
+            e.status.clear();
+            e.edit(papinvox_core::world::EditShape::Box { min: point(IVec3::new(8, 2, 20)), max: point(IVec3::new(16, 11, 22)) }, papinvox_core::world::AIR);
+        }
+        let frames = match name {
+            "breach" | "split" => 10,
+            "drift" => 56,
+            "sluice" => 78,
+            "outflow" => 55,
+            _ => 8,
+        };
+        let sequence = std::path::Path::new(dir).join("frames");
+        let capture = sequence.is_dir();
+        for frame in 0..frames {
+            let moving = matches!(name, "split" | "drift" | "breach" | "outflow" | "sluice");
+            if name == "sluice" && matches!(frame, 9 | 24 | 39) {
+                let y = 2 + (frame - 9) / 15 * 2;
+                e.sim.submit(papinvox_core::sim::Command::Pump { at: point(IVec3::new(12, y, 10)), drain: false });
+            }
+            if moving {
+                e.step(d);
+            }
+            gpu.draw_frame(e, d, 0.0, if moving { 1.0 / 60.0 } else { 0.0 });
+            if moving && capture && frame % 3 == 0 {
+                write_bmp(&format!("{dir}/frames/{name}-{frame:02}.bmp"), size.0, size.1, &gpu.read_rgba()).expect("write sequence");
+            }
         }
         write_bmp(&format!("{dir}/{name}.bmp"), size.0, size.1, &gpu.read_rgba()).expect("write atlas shot");
     }
@@ -615,8 +691,40 @@ mod tests {
     }
 
     #[test]
+    fn a_breached_gate_releases_water_and_preserves_the_volume() {
+        use papinvox_core::{
+            sim::{Command, Sim},
+            water::wcell,
+            world::{EditShape, World, AIR},
+        };
+        let mut world = World::with_chunks(IVec3::new(2, 1, 2));
+        world.fill_box(IVec3::ZERO, IVec3::new(64, 2, 64), ids::STONE);
+        let mut sim = Sim::new(world);
+        let at = IVec3::new(20, 2, 20);
+        sim.submit(Command::Stamp { op_id: 1, at, prefab: Arc::new(plan(4, 1)) });
+        sim.step();
+        sim.submit(Command::Pump { at: at + IVec3::new(10, 2, 10), drain: false });
+        for _ in 0..30 {
+            sim.step();
+        }
+        let outside = wcell(at + IVec3::new(12, 0, 22));
+        assert_eq!(sim.water.vol(outside), 0);
+        let total = sim.water.total;
+        assert!(total > 0);
+        sim.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: at + IVec3::new(8, 2, 20), max: at + IVec3::new(16, 12, 22) }, material: AIR });
+        let mut flowed = false;
+        for _ in 0..60 {
+            sim.step();
+            flowed |= sim.water.vol(outside) > 0;
+        }
+        assert!(flowed);
+        assert_eq!(sim.water.total, total);
+        assert!(sim.water.balanced());
+    }
+
+    #[test]
     fn plans_scale_with_resolution_and_fit_the_clipboard() {
-        for i in 0..4 {
+        for i in 0..5 {
             let base = plan(i, 1);
             for r in [2, 4, 8] {
                 let p = plan(i, r);

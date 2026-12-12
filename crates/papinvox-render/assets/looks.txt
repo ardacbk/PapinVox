@@ -13,15 +13,15 @@
 # See papinvox_render::looks for all the functions.
 
 gradient stone_g  = 0 #392932, 0.30 #604137, 0.49 #876450, 0.69 #aa8060, 1 #e1bf95
-gradient oak_g = 0 #512817, 0.38 #98502b, 0.67 #c47e44, 1 #f2be77
-gradient beds_g   = 0 #4d413c, 0.38 #665047, 0.46 #93684e, 0.70 #ad8563, 1 #b99b77
+gradient oak_g = 0 #361f19, 0.38 #874e30, 0.67 #b87648, 1 #eeb676
+gradient beds_g   = 0 #38202a, 0.32 #5b342e, 0.51 #835042, 0.74 #b67f60, 1 #e4b987
 gradient dirt_g   = 0 #4f321d, 0.45 #6b4529, 1 #8f6039
 gradient grass_g  = 0 #254d20, 0.35 #47852a, 0.58 #76ae29, 1 #bbc941
 gradient sand_g   = 0 #b9a273, 0.5 #ccb787, 1 #e2cf9f
 gradient bark_g   = 0 #5a3218, 0.6 #7c4a26, 1 #a06a3a
 gradient leaf_g   = 0 #34460a, 0.45 #607a14, 1 #96aa28
 gradient pink_g   = 0 #a8365e, 0.5 #d45e86, 1 #ec8eae
-gradient copper_g = 0 #651325, 0.37 #b7240e, 0.65 #ed490d, 1 #ff9922
+gradient copper_g = 0 #620f18, 0.37 #c61e08, 0.65 #ff4106, 1 #ff9816
 gradient path_g   = 0 #9d7044, 0.5 #b98853, 1 #d6a76d
 gradient pine_g   = 0 #1a3a29, 0.5 #2a5438, 1 #427248
 gradient birch_g  = 0 #4e8a0c, 0.5 #7ab818, 1 #aedc34
@@ -31,37 +31,56 @@ gradient pbark_g  = 0 #2c1a12, 0.5 #4c2e20, 1 #72462f
 gradient rainbow  = 0 #ff6060, 0.17 #ffb860, 0.33 #ffef60, 0.5 #70ff90, 0.67 #60c8ff, 0.83 #a868ff, 1 #ff6060
 
 look stone {
-    let fold = noise(cell, 72cm)
-    let bed = cell.y + cell.x * 0.22 - cell.z * 0.11 + fold * 42cm
-    let seam = abs(sin(bed / 17cm + noise(cell, 13cm)))
-    let n = fold * 0.48 + noise(cell, 16cm) * 0.32 + noise(cell, 5cm) * 0.20
-    albedo = gradient(stone_g, n) * (0.62 + 0.38 * smoothstep(0.03, 0.33, seam)) * (0.92 + 0.16 * hash(cell))
+    let mass = noise(surface * vec3(1, 1.45, 1), 1.25m)
+    let warp = noise(surface, 29cm)
+    let grit = noise(surface, 4cm)
+    let fault = abs(mass + 0.28 * warp + 0.08 * grit - 0.58)
+    let split = smoothstep(0.003, 0.042, fault)
+    let ledge = smoothstep(0.04, 0.065, fault) * (1 - smoothstep(0.065, 0.12, fault))
+    let tone = 0.48 + (mass - 0.5) * 0.83 + (warp - 0.5) * 0.68 + (grit - 0.5) * 0.38
+    albedo = gradient(stone_g, tone) * (0.46 + 0.54 * split + 0.18 * ledge)
 }
 
 look planks {
-    let grain = noise(cell * vec3(0.09, 1, 1), 4cm)
-    let board = floor(cell.z / 20cm)
-    let join = step(0.10, fract(cell.z / 20cm))
-    albedo = gradient(oak_g, grain * 0.6 + 0.32 * hash(vec3(board, floor(cell.y / 10cm), 0)) + 0.06) * (0.72 + 0.28 * join)
+    let across = mix(surface.y, surface.z, abs(face.y))
+    let axis = mix(surface.x, surface.z, abs(face.x))
+    let row = floor(across / 20cm)
+    let run = axis / 1.6m + hash(vec3(row,0,0))
+    let plank = hash(vec3(row, floor(run), 7))
+    let joint = min(fract(across / 20cm), 1 - fract(across / 20cm))
+    let seam = min(joint, 8 * min(fract(run),1 - fract(run)))
+    let knot = noise(surface * vec3(0.36,1,1), 14cm)
+    let grain = noise(vec3(axis * 0.065, across + knot * 4cm, plank * 35cm), 2.7cm)
+    let heart = 1 - smoothstep(0.015,0.19,abs(knot - 0.8))
+    let shade = 0.49 + (plank - 0.5) * 0.25 + (grain - 0.5) * 0.69 - heart * 0.18
+    albedo = gradient(oak_g, shade) * (0.38 + 0.62 * smoothstep(0.002,0.047,seam))
 }
 
 # Inclined beds several metres thick stay legible on a distant escarpment.
 look sandstone {
-    let bed = cell.y + 0.07 * cell.x - 0.04 * cell.z
-    let seams = noise(vec3(bed, 0, 0), 1.7m)
-    albedo = gradient(beds_g, 0.78 * seams + 0.22 * noise(cell, 35cm))
+    let fold = noise(surface, 1.8m)
+    let bed = surface.y + surface.x * 0.12 - surface.z * 0.08 + fold * 65cm
+    let shelf = noise(vec3(bed,0,0), 32cm)
+    let rubble = noise(surface * vec3(1.1, 1.5, 1), 37cm)
+    let sand = noise(surface, 5cm)
+    let vein = abs(rubble + 0.12 * sand - 0.50)
+    albedo = gradient(beds_g, 0.95 * fold + 0.52 * shelf + 0.48 * rubble + 0.28 * sand - 0.63) * (0.62 + 0.38 * smoothstep(0.002,0.043,vein))
 }
 
 look dirt {
-    # layers about 15 cm apart, wavy, darker towards the bottom of a cut
-    let n = noise(cell, 12cm)
-    let layer = 0.5 + 0.5 * sin(cell.y / 15cm * 6.28 + n * 5)
-    albedo = gradient(dirt_g, n * 0.55 + layer * 0.45) * (0.92 + 0.16 * hash(cell))
+    let clay = noise(surface * vec3(1,1.8,1), 43cm)
+    let clod = noise(surface, 9cm)
+    let fleck = noise(surface, 2cm)
+    let pebble = smoothstep(0.67,0.76,clod + 0.12 * (fleck - 0.5))
+    albedo = gradient(dirt_g, 0.92 * clay + 0.55 * clod + 0.34 * fleck - 0.42) * (1 + pebble * 0.55)
 }
 
 look grass {
-    let meadow = noise(cell, 9m)
-    albedo = gradient(grass_g, meadow * 0.45 + noise(cell, 1.4m) * 0.30 + noise(cell, 18cm) * 0.25)
+    let meadow = noise(surface, 4m)
+    let patch = noise(surface, 64cm)
+    let tips = noise(surface, 7cm)
+    let cover = smoothstep(0.23,0.7,meadow * 0.6 + patch * 0.4)
+    albedo = gradient(grass_g, 0.11 + 0.62 * cover + 0.39 * (tips - 0.4))
 }
 
 look sand {
@@ -73,10 +92,11 @@ look gravel {
 }
 
 look log {
-    # bark grain runs along the trunk
-    let n = noise(cell * vec3(1, 0.12, 1), 5cm)
-    let rings = sin(length(vec3(cell.x,0,cell.z)) / 2cm + n * 4.0)
-    albedo = mix(gradient(bark_g, n * 0.8 + hash(cell) * 0.2), gradient(oak_g, 0.6 + 0.22 * rings), abs(normal.y))
+    let twist = noise(surface, 32cm)
+    let strand = noise(surface * vec3(1,0.085,1) + vec3(twist,0,twist) * 3cm, 6cm)
+    let bark = gradient(bark_g, strand * 0.93 + noise(surface,2.6cm) * 0.28 - 0.15)
+    let rings = sin(noise(surface,32cm) * 44 + strand * 2)
+    albedo = mix(bark, gradient(oak_g, 0.57 + 0.15 * rings), abs(face.y))
 }
 
 # tree tops: one shade per cluster of leaves (28 cm noise), the leaves in it
@@ -161,9 +181,9 @@ look bark_plane {
 }
 
 # willow: silvery yellow green
-gradient willow_g = 0 #5d7a2c, 0.5 #8aa646, 1 #c0cf7a
+gradient willow_g = 0 #173826, 0.5 #447321, 1 #a7c735
 look leaves_willow {
-    albedo = gradient(willow_g, noise(cell, 6cm) * 0.55 + hash(cell) * 0.45)
+    albedo = gradient(willow_g, noise(cell, 51cm) * 0.65 + noise(cell, 9cm) * 0.35)
 }
 
 # embers: charred black with glowing cracks that flicker, each 10 cm block

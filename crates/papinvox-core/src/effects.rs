@@ -129,6 +129,29 @@ fn big_size() -> u32 {
 }
 
 impl Effects {
+    /// The rim and aerated centre follow the actual transfer volume.
+    pub fn pump(&mut self, at: Vec3, drain: bool, litres: f32) {
+        let scale = (litres / 1024.0).cbrt().clamp(0.1, 1.0);
+        let r = scale / cell_m();
+        let n = (scale * 300.0) as u32;
+        self.splashes.push((at, scale * 0.7));
+        self.ripple(at.x, at.z, 0.5 * r, if drain { -0.22 } else { 0.28 } * scale);
+        let rim = Vec3::new(0.46, 0.0, 0.46) * r;
+        self.emit(Emitter { spread: rim, ring: if drain { -r } else { r }, life: (0.5, 1.3), size: small_size(), ..Emitter::new(Kind::Foam, at, n / 2) });
+        if !drain {
+            self.emit(Emitter {
+                spread: rim,
+                ring: 1.7 * r,
+                jitter: 0.8 * r,
+                up: 3.5 * r,
+                life: (0.45, 1.1),
+                size: small_size(),
+                ..Emitter::new(Kind::Spray, at + Vec3::Y * 0.35 * r, n)
+            });
+            self.emit(Emitter { spread: rim, jitter: 0.3 * r, life: (0.8, 1.6), size: small_size(), ..Emitter::new(Kind::Bubble, at, n / 3) });
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             emitters: Vec::new(),
@@ -396,8 +419,12 @@ impl Effects {
             let (lo, hi) = b.world_aabb();
             let c = (lo + hi) * 0.5;
             let ext = ((hi - lo) * 0.5).max(Vec3::splat(1.0));
-            // the surface: first non-water cell above the body's centre
+            // The centre may still be above water on first contact.
             let mut p = c.floor().as_ivec3();
+            let floor = lo.y.floor() as i32 - crate::res();
+            while p.y > floor && c.y - p.y as f32 <= 32.0 * dm() && sim.world.material(p) != ids::WATER {
+                p.y -= 1;
+            }
             let mut k = 0;
             while sim.world.material(p) == ids::WATER && k < 64 * crate::res() {
                 p.y += 1;
@@ -418,11 +445,25 @@ impl Effects {
                 let (u, v) = (self.rng.f32() * 2.0 - 1.0, self.rng.f32() * 2.0 - 1.0);
                 self.impacts.push([c.x + u * ext.x, c.z + v * ext.z, radius, strength]);
             }
-            // the spray itself is the water the simulation threw out
-            // (emit_flights); here only foam and the air dragged under
+            // Add fine spray at the impact rim around the simulated flights.
             let rim = Vec3::new(ext.x * 0.85, 0.0, ext.z * 0.85);
+            if hit > 0.6 {
+                let speed_cells = hit.sqrt() / cm;
+                for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+                    let edge = surface + rim * side;
+                    self.emit(Emitter {
+                        spread: rim * (Vec3::ONE - side.abs()) + Vec3::splat(0.04 / cm),
+                        vel: side * speed_cells * 0.68 + Vec3::Y * speed_cells * 0.55,
+                        up: speed_cells * 1.55,
+                        jitter: speed_cells * 0.46,
+                        size: small_size(),
+                        life: (0.4, 1.35),
+                        ..Emitter::new(Kind::Spray, edge + Vec3::Y * 0.08 / cm, n / 3)
+                    });
+                }
+            }
             // foam left on the surface around it
-            self.emit(Emitter { spread: rim, ring: 0.3 / cm, size: small_size(), life: (1.0, 3.0), ..Emitter::new(Kind::Foam, surface, n / 8) });
+            self.emit(Emitter { spread: rim, ring: 0.3 / cm, size: small_size(), life: (1.0, 3.0), ..Emitter::new(Kind::Foam, surface, n / 4) });
             // air dragged under comes back up around and below the body
             let depth = (surface.y - lo.y).max(dm());
             self.emit(Emitter {
@@ -481,6 +522,32 @@ impl Effects {
 
     /// Tiny parts that crumbled away: a chip per cell or two, falling from
     /// where the part was, at its speed.
+    // Coarse rotating shards, then a slower cloud of suspended fines.
+    fn fragments(&mut self, at: Vec3, material: crate::world::MaterialId, radius: f32, vel: Vec3, n: u32) {
+        let m = 1.0 / cell_m();
+        let spread = Vec3::splat(radius.min(0.24 * m));
+        self.emit(Emitter {
+            material,
+            spread,
+            vel,
+            jitter: 1.6 * m,
+            up: 1.7 * m,
+            size: big_size().min(radius.ceil().max(1.0) as u32),
+            life: (0.6, 1.65),
+            ..Emitter::new(Kind::Debris, at, n / 2)
+        });
+        self.emit(Emitter {
+            material,
+            spread,
+            vel: vel * 0.21 + Vec3::Y * (0.36 * m),
+            jitter: 1.12 * m,
+            ring: 0.46 * m,
+            size: small_size(),
+            life: (0.28, 0.85),
+            ..Emitter::new(Kind::Mote, at, n * 3)
+        });
+    }
+
     fn emit_crumbs(&mut self, sim: &Sim) {
         if sim.crumbs.last().is_some_and(|c| c.serial < self.crumb_seen) {
             self.crumb_seen = 0; // a new simulation
@@ -491,12 +558,16 @@ impl Effects {
             if c.serial <= self.crumb_seen {
                 continue;
             }
-            let n = c.cells.div_ceil(2).clamp(1, 8);
             let leaf = crate::material::is_foliage(c.material);
+            let n = c.cells.div_ceil(2).clamp(1, if leaf { 8 } else { 24 });
+            let radius = (c.cells as f32).cbrt() * 0.42;
+            if !leaf && n >= 3 {
+                self.fragments(c.at, c.material, radius, c.vel, n);
+            }
             self.emit(Emitter {
-                spread: Vec3::splat((c.cells as f32).cbrt() * 0.5),
+                spread: Vec3::splat(radius),
                 vel: c.vel,
-                jitter: 0.5 / cm,
+                jitter: if leaf { 0.5 } else { 2.4 } / cm,
                 size: small_size(),
                 material: c.material,
                 life: (2.0, 3.5),
@@ -519,6 +590,7 @@ impl Effects {
         // sample the brush: each sample with a removable material throws a chip
         let samples = 48;
         let mut wet = 0;
+        let mut chips = 0;
         for _ in 0..samples {
             let p = lo.as_vec3() + Vec3::new(self.rng.f32(), self.rng.f32(), self.rng.f32()) * size;
             let c = p.floor().as_ivec3();
@@ -531,6 +603,10 @@ impl Effects {
             }
             if !blocks_ray(m) {
                 continue;
+            }
+            if !crate::material::is_foliage(m) && chips < 3 {
+                self.fragments(p, m, size.min_element() * 0.22, Vec3::ZERO, 8);
+                chips += 1;
             }
             let out = (p - centre).normalize_or_zero();
             let speed = (1.0 + 2.0 * self.rng.f32()) / cm;

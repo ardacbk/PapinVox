@@ -773,6 +773,15 @@ impl Engine {
         op_id
     }
 
+    fn blast_target(&mut self) {
+        let reach = self.controls.reach_m;
+        let ground = self.pick(reach);
+        let target = self.pick_body(reach).filter(|(_, t, _)| ground.is_none_or(|h| *t < h.t)).map(|(_, _, cell)| cell).or_else(|| ground.map(|h| h.cell));
+        if let Some(cell) = target {
+            self.explode(cell, self.controls.blast_m);
+        }
+    }
+
     /// A blast of `radius_m` metres at `at` (global cells) on the next tick:
     /// it blows out soft material to the full radius and stone to about half,
     /// what it leaves unsupported falls, and loose pieces nearby are thrown
@@ -1008,6 +1017,8 @@ impl Engine {
                 | Command::Hold { .. }
                 | Command::Throw { .. }
                 | Command::Ignite { .. }
+                | Command::Crosscut { .. }
+                | Command::Pump { .. }
                 | Command::SprayWater { .. }
                 | Command::Focus { .. } => None,
             })
@@ -1497,6 +1508,16 @@ impl Engine {
         self.carry();
         self.follow_land();
         let changes = self.sim.step();
+        for &(at, drain, units) in &self.sim.pumped {
+            let litres = units as f32 / f32::from(papinvox_core::water::UNIT);
+            self.status = format!("{} {litres:.1} L", if drain { "Drained" } else { "Poured" });
+            let mut surface = at;
+            while !drain && surface.y - at.y < 20 * papinvox_core::res() && self.sim.world.material(surface) == ids::WATER {
+                surface.y += 1;
+            }
+            self.effects.pump(surface.as_vec3() + Vec3::splat(0.5), drain, litres);
+            self.brush_pulse = Some((self.sim.tick, drain));
+        }
         // Changes in a canopy or a fire can arrive every tick. Coalesce
         // grass scans for them, but expose newly dug ground immediately.
         let wet = |m| matches!(m, ids::AIR | ids::WATER);

@@ -501,6 +501,25 @@ impl VoxelBody {
         }
     }
 
+    /// Outline of a transverse cut through this local cell. It follows
+    /// the long axis of the build, including when the hull is rolling.
+    pub fn cross_section(&self, local: IVec3) -> (IVec3, IVec3, usize) {
+        let axis = (0..3).max_by_key(|&i| self.dims[i]).unwrap();
+        let mut lo = IVec3::ZERO;
+        let mut hi = self.dims;
+        lo[axis] = local[axis];
+        hi[axis] = local[axis] + 1;
+        (lo, hi, axis)
+    }
+
+    pub(crate) fn crosscut(&mut self, local: IVec3) -> Vec<(IVec3, MaterialId)> {
+        if self.get(local) == AIR {
+            return vec![];
+        }
+        let (lo, hi, _) = self.cross_section(local);
+        self.remove_in(lo, hi - IVec3::ONE, |_, _| true)
+    }
+
     /// Remove every cell whose centre lies in a world cell covered by `shape`
     /// (dig only). Returns the removed (local cell, material) pairs.
     pub fn carve(&mut self, shape: &EditShape) -> Vec<(IVec3, MaterialId)> {
@@ -521,13 +540,17 @@ impl VoxelBody {
         }
         let lo = (la.floor().as_ivec3() - IVec3::ONE).max(IVec3::ZERO);
         let hi = (lb.ceil().as_ivec3() + IVec3::ONE).min(self.dims - IVec3::ONE);
+        self.remove_in(lo, hi, |b, c| shape.contains(b.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3()))
+    }
+
+    fn remove_in(&mut self, lo: IVec3, hi: IVec3, inside: impl Fn(&Self, IVec3) -> bool) -> Vec<(IVec3, MaterialId)> {
         let mut hits: Vec<(IVec3, MaterialId)> = vec![];
         for z in lo.z..=hi.z {
             for y in lo.y..=hi.y {
                 for x in lo.x..=hi.x {
                     let c = IVec3::new(x, y, z);
                     let m = self.cells.get(c);
-                    if m != AIR && shape.contains(self.to_world(c.as_vec3() + Vec3::splat(0.5)).floor().as_ivec3()) {
+                    if m != AIR && inside(self, c) {
                         hits.push((c, m));
                     }
                 }

@@ -85,9 +85,17 @@ tick it applies in. One tick runs, in order:
    removed.
 3. **Water** (`water.rs`). Water lives on its own 20 cm grid and keeps its
    volume exactly: it flows, fills basins and pushes bodies.
+   `Command::Pump` walks open faces around the picked cell in a stable
+   order, with a 384-cell search budget. It books the actual transfer to
+   sources or sinks, wakes affected neighbours and refreshes the surface.
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
    simulated with Rapier (enhanced determinism). Colliders are built on a
    10 cm grid whatever the cell size.
+
+A `Command::Crosscut` removes a local slice through the longest dimension
+of a moving build. It targets a body id and local hit cell, so the cut
+stays aligned with the build. When two pieces separate, they receive
+opposite impulses proportional to the reduced mass.
 
 A small cut into a large body keeps the surviving piece in its local frame.
 The body subtracts the removed material from its mass moments and reports
@@ -228,6 +236,10 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
    with air above it, passing leaves and solid cells up to 2 m thick, so
    grass under an overhang or a placed block is still found.
 4. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`).
+
+**Material coordinates.** Recipes can sample `surface` at the precise hit
+point and use `face` for its local normal. They share the fixed material
+frame of `cell`, so wood grain follows a spinning or split plank.
 
 **Wind sway and highlight.** Grass blades bend in `vs_grass` by a smooth
 offset. The primary trace bends exposed foliage faces inward in the wind,

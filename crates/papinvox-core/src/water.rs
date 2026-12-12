@@ -1363,6 +1363,62 @@ impl Water {
         self.flights = keep;
     }
 
+    /// Transfer up to 1024 litres through connected faces around the nozzle.
+    /// Prefer low layers when filling and the surface when draining. The
+    /// frontier is bounded even in open air or a fully flooded river.
+    pub fn pump(&mut self, world: &World, at: IVec3, drain: bool) -> i64 {
+        let start = wcell(at);
+        if !world.is_loaded(at) || self.cap(world, start) == 0 || (drain && self.vol(start) == 0) {
+            return 0;
+        }
+        let mut frontier = BTreeSet::new();
+        let mut seen = BTreeSet::from([key(start)]);
+        frontier.insert((0, 0, key(start)));
+        let mut left = 128 * i64::from(FULL);
+        for _ in 0..384 {
+            let Some((_, _, (x, y, z))) = frontier.pop_first() else { break };
+            let w = IVec3::new(x, y, z);
+            let v = self.vol(w);
+            let room = if drain { v } else { self.cap(world, w).saturating_sub(v) };
+            let units = i64::from(room).min(left);
+            if units > 0 {
+                let delta = if drain { -units } else { units };
+                self.set_vol(w, (i64::from(v) + delta) as u16);
+                self.total += delta;
+                if drain {
+                    self.sinks += units;
+                } else {
+                    self.sources += units;
+                }
+                self.render_dirty.insert(key(w));
+                self.wake(w);
+                left -= units;
+                if left == 0 {
+                    break;
+                }
+            }
+            for d in NEIGH {
+                let next = w + d;
+                let off = next - start;
+                if off.abs().max_element() > 8 || seen.contains(&key(next)) || (drain && self.vol(next) == 0) || self.face(world, w, d) == 0 {
+                    continue;
+                }
+                seen.insert(key(next));
+                // A full column must not consume the search budget before
+                // we reach the free surface. Cross it only if necessary.
+                let rank = if drain {
+                    -off.y
+                } else if self.vol(next) >= self.cap(world, next) {
+                    16 - off.y
+                } else {
+                    off.y
+                };
+                frontier.insert((rank, off.length_squared(), key(next)));
+            }
+        }
+        128 * i64::from(FULL) - left
+    }
+
     /// Order-independent hash of all volumes (save/replay checks).
     pub fn state_hash(&self) -> u64 {
         let mut keys: Vec<&IVec3> = self.chunks.keys().collect();
@@ -1502,6 +1558,24 @@ mod tests {
             let writes = wt.step(world);
             world.write_cells(&writes);
         }
+    }
+
+    #[test]
+    fn pump_fills_a_well_without_crossing_its_wall_and_drains_it() {
+        let bottom = IVec3::splat(2);
+        let top = bottom + IVec3::new(8, 16, 8);
+        let mut world = rock(IVec3::ONE, &[(bottom, top), (bottom + IVec3::X * 10, top + IVec3::X * 10)]);
+        let mut wt = Water::from_world(&world);
+        let pulse = 128 * i64::from(FULL);
+        assert_eq!(wt.pump(&world, bottom, false), pulse);
+        run(&mut wt, &mut world, 20);
+        assert_eq!(sum_in(&wt, bottom, top), pulse);
+        assert_eq!(wt.pump(&world, bottom, false), 0);
+        assert_eq!(wt.pump(&world, top - IVec3::ONE, true), pulse);
+        run(&mut wt, &mut world, 20);
+        assert_eq!(wt.total, 0);
+        assert!(wt.balanced());
+        assert_eq!(world.material(bottom), AIR);
     }
 
     fn sum_in(wt: &Water, min: IVec3, max: IVec3) -> i64 {

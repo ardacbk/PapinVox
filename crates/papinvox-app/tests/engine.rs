@@ -241,6 +241,60 @@ fn tools_place_flush_and_spray_from_the_player() {
     assert!(e.sim.water.balanced());
 }
 
+#[test]
+fn pump_aims_at_the_floor_then_at_the_rising_surface_and_survives_a_save() {
+    let mut e = floor();
+    // A 1.2 m square well. On open ground the first pulse spreads
+    // across a single layer, leaving the surface in the floor voxel.
+    for a in [32, 46] {
+        for (lo, hi) in [(IVec3::new(a, 5, 32), IVec3::new(a + 2, 26, 48)), (IVec3::new(32, 5, a), IVec3::new(48, 26, a + 2))] {
+            e.edit(EditShape::Box { min: lo, max: hi }, ids::STONE);
+        }
+    }
+    e.step(&mut ());
+    e.camera = Camera::look_at(Vec3::new(40.5, 35.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
+    e.equip_water();
+    e.input.captured = true;
+    let pump = |e: &mut Engine| {
+        e.mouse(&mut (), MouseButton::Right, true);
+        e.mouse(&mut (), MouseButton::Right, false);
+        e.step(&mut ());
+        e.sim.pumped[0]
+    };
+    let (bottom, drain, first) = pump(&mut e);
+    assert!(!drain && first > 0);
+    assert_eq!(bottom.y, 5);
+    let (surface, _, second) = pump(&mut e);
+    assert!(surface.y > bottom.y);
+    assert_eq!(e.sim.water.total, first + second);
+    let params = GenParams { chunks: IVec3::new(3, 2, 3), scene: papinvox_core::gen::Scene::Stored, ..Default::default() };
+    let data = papinvox_core::save::write_checkpoint(&e.sim, &params);
+    let (loaded, _) = papinvox_core::save::read_checkpoint(&data).unwrap();
+    assert_eq!(loaded.water.state_hash(), e.sim.water.state_hash());
+    e.key(&mut (), KeyCode::ShiftLeft, true);
+    let (_, drain, taken) = pump(&mut e);
+    assert!(drain && taken > 0);
+    assert_eq!(e.sim.water.total, first + second - taken);
+    assert!(e.sim.water.balanced());
+}
+
+#[test]
+fn blast_hits_the_floating_build_before_the_ground_and_emits_wood() {
+    let mut e = floor();
+    e.input.captured = true;
+    e.camera = Camera::look_at(Vec3::new(40.5, 35.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
+    let deck: Vec<_> = (34..47).flat_map(|x| (34..47).map(move |z| (IVec3::new(x, 20, z), ids::PLANKS))).collect();
+    e.spawn_body(&deck);
+    e.controls.blast_m = 0.5;
+    e.key(&mut (), KeyCode::Backspace, true);
+    e.step(&mut ());
+    assert!(e.sim.counters.body_cells_dug > 0);
+    assert!(e.sim.crumbs.iter().any(|c| c.material == ids::PLANKS));
+    assert_eq!(e.sim.world.material(IVec3::new(40, 4, 40)), ids::STONE);
+    e.effects.update(&mut e.sim);
+    assert!(e.effects.emitters.iter().any(|v| v.material == ids::PLANKS));
+}
+
 /// Backspace sets off a blast where the crosshair is.
 #[test]
 fn the_blast_key_blasts_a_crater() {

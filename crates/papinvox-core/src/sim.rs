@@ -67,6 +67,16 @@ pub enum Command {
     Ignite {
         at: IVec3,
     },
+    /// Cut across a moving build in its own local frame.
+    Crosscut {
+        body: u64,
+        local: IVec3,
+    },
+    /// Add or remove a bounded volume at a connected water cell.
+    Pump {
+        at: IVec3,
+        drain: bool,
+    },
     /// Launch a water jet from a position in global cells along an aim direction.
     SprayWater {
         from: Vec3,
@@ -324,6 +334,8 @@ pub struct Sim {
     pushes: Vec<Nudge>,
     /// The latest tiny parts that crumbled away (for the effects).
     pub crumbs: Vec<Crumb>,
+    /// Successful transfers in the last tick, for visual feedback.
+    pub pumped: Vec<(IVec3, bool, i64)>,
     crumb_serial: u64,
     /// Objects lifted out of the world in the last tick: (op id, new body id).
     pub lifted: Vec<(u64, u64)>,
@@ -535,6 +547,7 @@ impl Sim {
             history: Default::default(),
             pushes: vec![],
             crumbs: vec![],
+            pumped: vec![],
             crumb_serial: 0,
             lifted: vec![],
             fire: Default::default(),
@@ -578,6 +591,7 @@ impl Sim {
         let mut stream_us = 0;
         self.support_left = self.support_slice;
         self.lifted.clear();
+        self.pumped.clear();
         for tc in due {
             match &tc.cmd {
                 Command::Edit { op_id, shape, material } => {
@@ -670,11 +684,7 @@ impl Sim {
                                 self.lifted.push((*op_id, id));
                             } else {
                                 self.history.insert(*op_id, UndoRuns::new(&cs.runs));
-                                // it breaks into chips (effects only: the cells are an edit, not a crumbled part)
-                                let at = cells.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / cells.len() as f32 + Vec3::splat(0.5);
-                                let (parts, crumbled) = (self.counters.crumbled_parts, self.counters.crumbled_cells);
-                                self.crumble(at, Vec3::ZERO, cells.iter().map(|c| c.1));
-                                (self.counters.crumbled_parts, self.counters.crumbled_cells) = (parts, crumbled);
+                                self.fracture(&cells, |p| (p, Vec3::ZERO));
                             }
                             edit_us += lap(&mut t);
                             let detach = self.spawn_detached(&cs);
@@ -704,6 +714,29 @@ impl Sim {
                     } else {
                         self.counters.commands_rejected += 1;
                     }
+                }
+                Command::Crosscut { body, local } => {
+                    let before = self.counters.body_cells_dug;
+                    self.cut_bodies(|b| if b.id == *body { b.crosscut(*local) } else { vec![] }, true);
+                    if self.counters.body_cells_dug > before {
+                        self.counters.commands_applied += 1;
+                    } else {
+                        self.counters.commands_rejected += 1;
+                    }
+                    edit_us += lap(&mut t);
+                }
+                Command::Pump { at, drain } => {
+                    let pad = IVec3::splat(20 * crate::res());
+                    self.stream_ensure(at.saturating_sub(pad), at.saturating_add(pad));
+                    stream_us += lap(&mut t);
+                    let units = self.water.pump(&self.world, *at, *drain);
+                    if units > 0 {
+                        self.counters.commands_applied += 1;
+                        self.pumped.push((*at, *drain, units));
+                    } else {
+                        self.counters.commands_rejected += 1;
+                    }
+                    water_us += lap(&mut t);
                 }
                 Command::SprayWater { from, dir } => {
                     if self.water.spray(&self.world, self.tick, *from, *dir) {
@@ -1205,17 +1238,33 @@ impl Sim {
     /// A dig also removes body cells inside the brush; bodies that fall apart
     /// are split, each part inheriting the parent's motion at its own COM.
     fn carve_bodies(&mut self, shape: &EditShape) {
+        self.cut_bodies(|b| b.carve(shape), false);
+    }
+
+    fn cut_bodies(&mut self, cut: impl Fn(&mut crate::body::VoxelBody) -> Vec<(IVec3, MaterialId)>, separate: bool) {
         let mut out = Vec::with_capacity(self.bodies.len());
         for mut b in std::mem::take(&mut self.bodies) {
             let motion = b.motion();
-            let removed = b.carve(shape);
+            let removed = cut(&mut b);
             if removed.is_empty() {
                 out.push(b);
                 continue;
             }
             self.counters.body_cells_dug += removed.len() as u64;
             self.counters.cells_changed += removed.len() as u64;
-            let parts = b.into_parts_after_carve(&removed, motion, &mut self.next_body);
+            self.fracture(&removed, |local| {
+                let at = b.to_world(local);
+                (at, motion.at(at) / crate::body::cell_m())
+            });
+            let mut parts = b.into_parts_after_carve(&removed, motion, &mut self.next_body);
+            // Equal and opposite impulses open the cut without propelling
+            // the pair. The heavier half of a loaded deck moves less.
+            if let (true, [a, b]) = (separate, &mut parts[..]) {
+                let dv = (b.com_world() - a.com_world()).normalize_or_zero() * 0.85;
+                let ratio = a.mass.mass_kg / (a.mass.mass_kg + b.mass.mass_kg).max(f32::EPSILON);
+                a.linvel -= dv * (1.0 - ratio);
+                b.linvel += dv * ratio;
+            }
             if parts.len() > 1 {
                 self.counters.body_splits += 1;
             }
@@ -1234,6 +1283,17 @@ impl Sim {
         self.bodies = out;
     }
 
+    // Sample actual cut faces in storage order, including the ends of
+    // long objects. Cosmetic events never count as detached bodies.
+    fn fracture(&mut self, cells: &[(IVec3, MaterialId)], pose: impl Fn(Vec3) -> (Vec3, Vec3)) {
+        let stride = cells.len().div_ceil(12).max(1);
+        for batch in cells.chunks(stride) {
+            let (p, material) = batch[batch.len() / 2];
+            let (at, vel) = pose(p.as_vec3() + Vec3::splat(0.5));
+            self.record_chips(at, vel + Vec3::Y * (1.15 / crate::body::cell_m()), material, batch.len() as u32);
+        }
+    }
+
     /// Note a tiny part that crumbled away at `at` (global cells).
     fn crumble(&mut self, at: Vec3, vel: Vec3, materials: impl Iterator<Item = MaterialId>) {
         let mut counts: Vec<(MaterialId, u32)> = vec![];
@@ -1247,6 +1307,10 @@ impl Sim {
         let material = counts.iter().max_by_key(|c| c.1).map_or(crate::world::AIR, |c| c.0);
         self.counters.crumbled_parts += 1;
         self.counters.crumbled_cells += cells as u64;
+        self.record_chips(at, vel, material, cells);
+    }
+
+    fn record_chips(&mut self, at: Vec3, vel: Vec3, material: MaterialId, cells: u32) {
         self.crumb_serial += 1;
         if self.crumbs.len() == MAX_CRUMBS {
             self.crumbs.remove(0);
@@ -1394,6 +1458,15 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} ignite {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
                 continue;
             }
+            Command::Crosscut { body, local } => {
+                let _ = writeln!(s, "{} {} crosscut {body} {} {} {}", c.tick, c.seq, local.x, local.y, local.z);
+                continue;
+            }
+            Command::Pump { at, drain } => {
+                let verb = if *drain { "drain" } else { "pour" };
+                let _ = writeln!(s, "{} {} {verb} {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
+                continue;
+            }
             Command::Focus { at } => {
                 let _ = writeln!(s, "{} {} focus {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
                 continue;
@@ -1496,6 +1569,15 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
         }
         let t: Vec<&str> = line.split_whitespace().collect();
         let err = |m: &str| format!("line {}: {m}: {line}", ln + 1);
+        if t.len() == 7 && t[2] == "crosscut" {
+            let n = |i: usize| t[i].parse::<i32>().map_err(|_| err("bad local cell"));
+            out.push(TimedCommand {
+                tick: t[0].parse().map_err(|_| err("bad tick"))?,
+                seq: t[1].parse().map_err(|_| err("bad sequence"))?,
+                cmd: Command::Crosscut { body: t[3].parse().map_err(|_| err("bad body"))?, local: IVec3::new(n(4)?, n(5)?, n(6)?) },
+            });
+            continue;
+        }
         if t.len() == 5 && t[2] == "undo" {
             let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
             out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd: Command::Undo { op_id: n(3)?, target: n(4)? } });
@@ -1514,6 +1596,15 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
                 tick: t[0].parse().map_err(|_| err("bad tick"))?,
                 seq: t[1].parse().map_err(|_| err("bad sequence"))?,
                 cmd: Command::SprayWater { from: v(3)?, dir: v(6)? },
+            });
+            continue;
+        }
+        if t.len() == 6 && matches!(t[2], "pour" | "drain") {
+            let n = |i: usize| t[i].parse::<i32>().map_err(|_| err("bad pump coordinate"));
+            out.push(TimedCommand {
+                tick: t[0].parse().map_err(|_| err("bad tick"))?,
+                seq: t[1].parse().map_err(|_| err("bad sequence"))?,
+                cmd: Command::Pump { at: IVec3::new(n(3)?, n(4)?, n(5)?), drain: t[2] == "drain" },
             });
             continue;
         }
@@ -1735,6 +1826,8 @@ mod tests {
             vec![TimedCommand { tick: 7, seq: 3, cmd: Command::Push { body: 4, at: Vec3::new(10.25, 3.1, -2.0), dir: Vec3::new(0.6, 0.0, 0.8), speed: 1.3 } }];
         assert_eq!(parse_replay(&write_replay(&push)).unwrap(), push);
         let hold = vec![
+            TimedCommand { tick: 6, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: false } },
+            TimedCommand { tick: 7, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: true } },
             TimedCommand { tick: 8, seq: 0, cmd: Command::Hold { body: 4, target: Vec3::new(1.5, -2.25, 30.0) } },
             TimedCommand { tick: 9, seq: 1, cmd: Command::Throw { body: 4, dir: Vec3::new(0.0, 0.6, 0.8), speed: 9.5 } },
             TimedCommand { tick: 9, seq: 2, cmd: Command::Object { op_id: 12, at: IVec3::new(-3, 40, 7), lift: true } },
@@ -1778,6 +1871,15 @@ mod tests {
         assert_eq!(sim.counters.commands_rejected, 2);
         assert_eq!(sim.counters.commands_duplicate, 1);
         assert!(sim.water_forces[0].submerged > 0.0);
+        let id = sim.bodies[0].id;
+        sim.submit(Command::Crosscut { body: id, local: IVec3::new(5, 0, 2) });
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert_eq!(sim.bodies.len(), 2);
+        assert_eq!(sim.bodies.iter().map(|b| b.solid).sum::<usize>(), 11 * 2 * 6);
+        assert_eq!(sim.counters.body_splits, 1);
+        assert!(sim.water.balanced());
         let again = run_headless(make(), &parse_replay(&write_replay(&sim.log)).unwrap(), sim.tick);
         assert_eq!(again.digest(), sim.digest());
     }

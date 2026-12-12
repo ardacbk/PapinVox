@@ -152,6 +152,13 @@ pub fn raycast_reference(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3, d: Ve
     raycast_cells(world, bmin, bmax, o, d, max_steps, blocks_ray)
 }
 
+/// Like the solid pick, but stop at the first visible water surface too.
+pub fn pick_liquid(world: &World, o: Vec3, d: Vec3, reach: f32) -> Option<Hit> {
+    let pad = IVec3::splat(reach.ceil() as i32 + 1);
+    let p = o.floor().as_ivec3();
+    raycast_cells(world, p - pad, p + pad, o, d, 4096, |m| blocks_ray(m) || m == crate::material::ids::WATER).hit().filter(|h| h.t <= reach)
+}
+
 pub(crate) fn raycast_cells(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3, d: Vec3, max_steps: u32, stops: impl Fn(MaterialId) -> bool) -> RayResult {
     let inv = inv_dir(d);
     let (t0, t1, entry_axis) = slab(o, inv, bmin.as_vec3(), bmax.as_vec3());

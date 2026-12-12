@@ -35,8 +35,11 @@ cargo run --release -p papinvox-demo
 Choose **Resume** to play: WASD walks, the left and right mouse buttons dig and build, Esc opens the menu. [docs/DEMO.md](docs/DEMO.md) has every control, option and tool.
 
 Open the **Atlas** with **F7** to survey Ember Gorge, mark a camp and
-unlock building plans. Choose **Equip skiff** and right click over the
+unlock building plans. Choose **Skiff** and right click over the
 river to drop a wooden boat. You can also launch a copied build.
+Right click with **Blast** to split a floating hull. Build a **Sluice**
+from the Atlas, right click with **Water** to fill it, then dig through
+the timber gate to release the water.
 **New world** previews seeds for the gorge, river valley and highlands.
 
 ## Making a game
