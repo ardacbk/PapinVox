@@ -85,6 +85,7 @@ struct Handle {
     /// Remaining 10 cm voxels at the current occupancy threshold.
     collider_cells: usize,
     threshold: i32,
+    structural_only: bool,
     /// Built from the current shape on its first contact with water.
     samples: Option<Vec<WaterSample>>,
     /// Submerged volume at the last water query, m³.
@@ -161,6 +162,7 @@ pub struct WaterForce {
 
 pub struct Physics {
     pw: PhysicsWorld,
+    pub(crate) flexible_crowns: bool,
     terrain: ColliderHandle,
     /// Chunk (with ≥ 1 mirrored brick) → world revision the collider reflects.
     chunks: BTreeMap<(i32, i32, i32), u64>,
@@ -274,21 +276,22 @@ pub fn body_pcells(cells: impl Iterator<Item = IVec3>, r: i32) -> Vec<IVec3> {
 
 /// [`body_pcells`] of a body's cells, counted straight off its grid (the
 /// cells lie in `0..dims`, so the coarse box is known up front).
-pub(crate) fn body_grid_pcells(b: &VoxelBody, r: i32) -> Vec<IVec3> {
-    if r == 1 {
+pub(crate) fn body_grid_pcells(b: &VoxelBody, r: i32, flexible: bool) -> Vec<IVec3> {
+    if r == 1 && !flexible {
         return b.solid_cells().map(|(c, _)| c).collect();
     }
-    body_run_pcells(b, r, |_, _| {})
+    body_run_pcells(b, r, flexible, |_, _| {})
 }
 
 /// Build the coarse collider while emitting the material runs to remove from
 /// terrain. A big sparse crown only needs one traversal of its bounding box.
-pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, mut run: impl FnMut(IVec3, u32)) -> Vec<IVec3> {
+pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, flexible: bool, mut run: impl FnMut(IVec3, u32)) -> Vec<IVec3> {
     if r == 1 {
         for (c, n) in b.solid_runs_yzx() {
             run(c, n);
         }
-        return body_pcells(b.solid_cells().map(|(c, _)| c), r);
+        let keys: Vec<_> = b.solid_cells().filter(|&(_, m)| !flexible || !crate::material::is_foliage(m)).map(|(c, _)| c).collect();
+        return if keys.is_empty() { b.solid_cells().map(|(c, _)| c).collect() } else { keys };
     }
     let size = (b.dims + IVec3::splat(r - 1)) / r;
     let mut count = vec![0i32; size.element_product() as usize];
@@ -319,7 +322,15 @@ pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, mut run: impl FnMut(IVec3, 
                     let row = size.x * (c.z / r);
                     let end = c.x + n as i32;
                     for x in c.x / r..=(end - 1) / r {
-                        part[(row + x) as usize] += end.min((x + 1) * r) - c.x.max(x * r);
+                        let lo = c.x.max(x * r);
+                        let hi = end.min((x + 1) * r);
+                        // Clear and render the complete crown, but let soft leaves
+                        // bend through contacts. Only wood supports a fallen tree.
+                        part[(row + x) as usize] += if flexible {
+                            cells[lo as usize..hi as usize].iter().filter(|&&m| !crate::material::is_foliage(m)).count() as i32
+                        } else {
+                            hi - lo
+                        };
                     }
                 }
             }
@@ -346,20 +357,30 @@ pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, mut run: impl FnMut(IVec3, 
             .collect::<Vec<_>>()
     };
     let major = cells(need);
-    if major.is_empty() {
-        cells(1)
+    if !major.is_empty() {
+        return major;
+    }
+    let thin = cells(1);
+    if flexible && thin.is_empty() {
+        // A detached tuft still needs contacts of its own.
+        body_pcells(b.solid_cells().map(|(c, _)| c), r)
     } else {
-        major
+        thin
     }
 }
 
-fn coarse_count(b: &VoxelBody, q: IVec3, r: i32) -> i32 {
+fn coarse_count(b: &VoxelBody, q: IVec3, r: i32, flexible: bool) -> i32 {
     let lo = q * r;
     let hi = (lo + IVec3::splat(r)).min(b.dims);
     let mut count = 0;
     for z in lo.z..hi.z {
         for y in lo.y..hi.y {
-            count += (lo.x..hi.x).filter(|&x| b.cells.get(IVec3::new(x, y, z)) != crate::world::AIR).count() as i32;
+            count += (lo.x..hi.x)
+                .filter(|&x| {
+                    let m = b.cells.get(IVec3::new(x, y, z));
+                    m != crate::world::AIR && (!flexible || !crate::material::is_foliage(m))
+                })
+                .count() as i32;
         }
     }
     count
@@ -379,6 +400,7 @@ impl Physics {
         let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(pcell_m()), &[]).friction(0.8).build(), None);
         Self {
             pw,
+            flexible_crowns: false,
             terrain,
             chunks: BTreeMap::new(),
             bricks: BTreeSet::new(),
@@ -584,6 +606,9 @@ impl Physics {
         if !self.bricks.is_empty() {
             for cs in changes {
                 for run in &cs.runs {
+                    if self.flexible_crowns && blocks_ray(run.old) == blocks_ray(run.new) {
+                        continue;
+                    }
                     for (p, _) in run.segments(pb.x) {
                         near.entry(key(p.div_euclid(pb))).or_insert(false);
                     }
@@ -598,6 +623,9 @@ impl Physics {
         let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
         for cs in changes {
             for run in &cs.runs {
+                if self.flexible_crowns && blocks_ray(run.old) == blocks_ray(run.new) {
+                    continue;
+                }
                 for (p, l) in run.segments(pb.x) {
                     if !near.get(&key(p.div_euclid(pb))).copied().unwrap_or(false) {
                         continue;
@@ -668,7 +696,7 @@ impl Physics {
             let (keys, shape) = match self.ready_keys.remove(&b.id) {
                 Some((keys, shape)) => (keys, shape),
                 None => {
-                    let keys = body_grid_pcells(b, crate::res());
+                    let keys = body_grid_pcells(b, crate::res(), self.flexible_crowns);
                     let shape = body_shape(&keys);
                     (keys, shape)
                 }
@@ -676,13 +704,18 @@ impl Physics {
             let rb = self.insert_body(b, shape);
             let r = crate::res();
             let majority = (r * r * r + 1) / 2;
-            let threshold = if keys.first().is_some_and(|&q| coarse_count(b, q, r) >= majority) { majority } else { 1 };
+            // A leaf-only part falls back to all cells. Keep that same
+            // occupancy rule when carving in place, including thin parts.
+            let first = keys.first().copied().unwrap_or_default();
+            let structural_only = self.flexible_crowns && coarse_count(b, first, r, true) > 0;
+            let threshold = if coarse_count(b, first, r, structural_only) >= majority { majority } else { 1 };
             self.handles.insert(
                 b.id,
                 Handle {
                     rb,
                     revision: b.revision,
                     collider_cells: keys.len(),
+                    structural_only,
                     threshold,
                     samples: None,
                     submerged: 0.0,
@@ -732,7 +765,7 @@ impl Physics {
             for y in lo.y..=hi.y {
                 for x in lo.x..=hi.x {
                     let q = IVec3::new(x, y, z);
-                    if vox.voxel_state(q).is_some_and(|s| !s.is_empty()) && coarse_count(b, q, r) < h.threshold {
+                    if vox.voxel_state(q).is_some_and(|s| !s.is_empty()) && coarse_count(b, q, r, h.structural_only) < h.threshold {
                         vox.set_voxel(q, false);
                         h.collider_cells -= 1;
                     }
@@ -1507,6 +1540,27 @@ mod tests {
         assert!(dx > 0.3, "board should drift with the current, moved {dx} m");
     }
 
+    #[test]
+    fn flexible_crowns_clear_every_cell_and_keep_leaf_only_contacts() {
+        use crate::material::ids::{LEAVES, LOG};
+        for r in [1, 2, 4, 8] {
+            let cells: Vec<_> = (0..2 * r * r * r)
+                .map(|i| {
+                    let q = IVec3::new(i / (r * r), i / r % r, i % r);
+                    (q, if q.x < r { LOG } else { LEAVES })
+                })
+                .collect();
+            let body = VoxelBody::from_world_cells(1, &cells);
+            let mut removed = 0;
+            let keys = body_run_pcells(&body, r, true, |_, n| removed += n);
+            assert_eq!(removed as usize, cells.len());
+            assert_eq!(keys, [IVec3::ZERO]);
+            assert_eq!(body_grid_pcells(&body, r, false).len(), 2);
+            let leaves = VoxelBody::from_world_cells(2, &cells[cells.len() / 2..]);
+            assert_eq!(body_grid_pcells(&leaves, r, true), [IVec3::ZERO]);
+        }
+    }
+
     /// Collider cells counted off the body grid equal the generic count, and
     /// the y, z, x cell order equals sorting the cells.
     #[test]
@@ -1517,7 +1571,7 @@ mod tests {
                 (0..n).map(|_| (IVec3::new(rng.range_i32(0, d.x), rng.range_i32(0, d.y), rng.range_i32(0, d.z)), crate::material::ids::STONE)).collect();
             let b = VoxelBody::from_local(1, d, &cells, Vec3::ZERO, glam::Quat::IDENTITY);
             for r in [1, 2, 4, 8] {
-                assert_eq!(body_grid_pcells(&b, r), body_pcells(b.solid_cells().map(|(c, _)| c), r), "res {r}");
+                assert_eq!(body_grid_pcells(&b, r, false), body_pcells(b.solid_cells().map(|(c, _)| c), r), "res {r}");
             }
             let mut sorted: Vec<IVec3> = b.solid_cells().map(|(c, _)| c).collect();
             sorted.sort_by_key(|c| (c.y, c.z, c.x));

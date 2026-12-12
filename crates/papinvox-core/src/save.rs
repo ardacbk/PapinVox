@@ -530,7 +530,7 @@ fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
 fn header(i: &mut In, ver: u32) -> R<(GenParams, u64, Vec<u8>)> {
     let gen_v = i.u32()?;
     // Version 8 only added a scene. Existing scenes generate identical cells.
-    if !matches!(gen_v, 7 | 8 | crate::gen::GENERATOR_VERSION) {
+    if !matches!(gen_v, 7..=crate::gen::GENERATOR_VERSION) {
         return Err(format!("unsupported save: generator v{gen_v}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
     }
     let cat_v = i.u32()?;
@@ -551,6 +551,9 @@ fn header(i: &mut In, ver: u32) -> R<(GenParams, u64, Vec<u8>)> {
     }
     let mut p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0, ..GenParams::default() };
     p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
+    if gen_v < 10 && p.scene == crate::gen::Scene::Wildwood {
+        return Err("Wildwood requires generator v10".into());
+    }
     if gen_v < 9 && p.scene == crate::gen::Scene::Gorge {
         return Err("Ember Gorge requires generator v9".into());
     }
@@ -1204,7 +1207,7 @@ mod tests {
         gen[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
         let e = read_checkpoint(&reseal(gen)).err().unwrap();
         assert!(e.contains("generator v1"), "{e}");
-        for version in [7u32, 8] {
+        for version in [7u32, 8, 9] {
             let mut previous = good.clone();
             previous[at + 4..at + 8].copy_from_slice(&version.to_le_bytes());
             assert_eq!(read_checkpoint(&reseal(previous)).unwrap().0.digest(), read_checkpoint(&good).unwrap().0.digest());

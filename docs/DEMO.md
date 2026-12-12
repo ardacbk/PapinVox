@@ -1,6 +1,10 @@
 # The demo
 
-The demo opens in Ember Gorge, a river winding between autumn woods and rocky bluffs.
+The demo opens on foot in Wildwood. A narrow stream links pools between
+rock towers. Follow the bank for a level route, or look for gaps between
+the outcrops to reach smaller woodland ponds. Cut through the full width
+of a trunk above its roots to fell a tree. Its branches take the impact
+while the leaves give way.
 
 ## Requirements
 
@@ -35,7 +39,7 @@ until you move it. Saves include the marker, discoveries, tracking and zoom.
 
 | Site | Plan unlocked |
 | --- | --- |
-| Footbridge | A luminous lantern on a wooden post |
+| Narrows (Footbridge on older maps) | A luminous lantern on a wooden post |
 | Ridge | Five steps with a 1 m rise |
 | River bend, beyond the initial valley | An open shelter with a built-in ceiling lamp |
 
@@ -77,7 +81,7 @@ subdirectory in the output folder before running `--atlas-shot`.
 
 ## Creating a world
 
-Open **Atlas → New world**. Choose **Ember Gorge**, **River valley** or **Highlands**.
+Open **Atlas → New world**. Choose **Wildwood**, **Gorge**, **River valley** or **Highlands**.
 Type a seed from 0 to 4294967295 or choose **Shuffle seed**. The 92 m
 preview samples the terrain around the centre without building the world.
 Choose **Create world** and confirm to leave the current game. Save first
@@ -85,13 +89,14 @@ if you want to keep changes. You can also start directly from the terminal.
 
 ```sh
 cargo run --release -p papinvox-demo -- --scene highlands --seed 42
+cargo run --release -p papinvox-demo -- --scene gorge
 cargo run --release -p papinvox-demo -- --scene valley
 cargo run --release -p papinvox-demo -- --seed 42
 ```
 
 The original valley with seed 1337 uses the existing saves folder.
 Other worlds use separate folders under `saves/<scene>-<seed>-r<res>`
-(0 for valley, 6 for highlands, 7 for gorge). To revisit one, start with the same
+(0 for valley, 6 for highlands, 7 for gorge, 8 for Wildwood). To revisit one, start with the same
 landscape, seed and resolution, then open Saves or press F9 to load the quick save.
 Older valley checkpoints from generator v7 start with an empty survey.
 

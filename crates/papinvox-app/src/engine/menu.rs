@@ -398,6 +398,7 @@ impl Menu {
                 }
                 let title = match e.origin.scene {
                     Scene::Landscape => format!("VALLEY  {}", e.origin.seed),
+                    Scene::Wildwood => format!("WILDWOOD  {}", e.origin.seed),
                     Scene::Gorge => format!("EMBER GORGE  {}", e.origin.seed),
                     Scene::Highlands => format!("HIGHLANDS  {}", e.origin.seed),
                     _ => "CURRENT WORLD".to_string(),

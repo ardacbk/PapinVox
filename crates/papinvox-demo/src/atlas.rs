@@ -22,6 +22,7 @@ pub(super) struct Atlas {
     pub(super) pending: Option<GenParams>,
     land: FarLand,
     sites: [Vec3; 3],
+    names: [&'static str; 4],
     camp: Option<Vec2>,
     selected: usize,
     visited: u8,
@@ -42,14 +43,21 @@ fn location(e: &Engine) -> Vec2 {
 
 impl Atlas {
     pub(super) fn new(p: &GenParams) -> Option<Self> {
-        if !p.bridge {
+        if !p.bridge && p.scene != Scene::Wildwood {
             return None;
         }
         let land = FarLand::new(p)?;
         let cpm = 10.0 * p.res as f32;
         let mid = p.size().x as f32 * 0.5 / cpm;
         let river = |x: f32| stream_center_z(p, x * cpm) / cpm;
-        let bridge = Vec3::new(mid, p.water_level as f32 * 0.1 + 1.5, river(mid));
+        let mut names = NAMES;
+        let bridge = if p.scene == Scene::Wildwood {
+            names[0] = "Narrows";
+            let z = river(mid) + 2.4;
+            Vec3::new(mid, land.ground_y(mid * cpm, z * cpm) / cpm, z)
+        } else {
+            Vec3::new(mid, p.water_level as f32 * 0.1 + 1.5, river(mid))
+        };
         // Pick the highest reasonably level patch on the northern bank.
         let mut ridge = bridge;
         let mut best = f32::NEG_INFINITY;
@@ -81,6 +89,7 @@ impl Atlas {
         Some(Self {
             draft: None,
             pending: None,
+            names,
             sites: [bridge, ridge, Vec3::new(x, height(x, z), z)],
             land,
             camp: None,
@@ -103,7 +112,7 @@ impl Atlas {
                 continue;
             }
             self.visited |= 1 << i;
-            e.status = format!("{} reached!  F7 to build: {}", NAMES[i], PLANS[i]);
+            e.status = format!("{} reached!  F7 to build: {}", self.names[i], PLANS[i]);
             if i == self.selected {
                 if let Some(next) = (0..3).find(|j| self.visited & (1 << j) == 0) {
                     self.selected = next;
@@ -156,6 +165,7 @@ impl Atlas {
     pub(super) fn button(&mut self, e: &mut Engine, id: u32) {
         if let Some(draft) = &mut self.draft {
             match id {
+                21 => draft.scene = Scene::Wildwood,
                 18 => draft.scene = Scene::Gorge,
                 11 | 12 => draft.scene = if id == 11 { Scene::Landscape } else { Scene::Highlands },
                 13 => draft.roll(),
@@ -222,7 +232,7 @@ impl Atlas {
             let label = if self.visited == 7 && self.selected != CAMP && delta.length() < 3.0 {
                 "Trail complete".to_owned()
             } else {
-                format!("{}  {:.0}m {dir}", NAMES[self.selected], delta.length())
+                format!("{}  {:.0}m {dir}", self.names[self.selected], delta.length())
             };
             let w = (label.len().max(15) * 8 + 14) as f32;
             e.ui.rect(6.0 * unit, 41.0 * unit, w * unit, 30.0 * unit, [0.07, 0.14, 0.13, 0.87]);
@@ -236,7 +246,9 @@ impl Atlas {
             return draft.draw(c);
         }
         let Some(chart) = &self.chart else { return };
-        let name = if e.origin.scene == Scene::Gorge {
+        let name = if e.origin.scene == Scene::Wildwood {
+            "Wildwood"
+        } else if e.origin.scene == Scene::Gorge {
             "Gorge"
         } else if e.origin.scene == Scene::Highlands {
             "Highlands"
@@ -296,7 +308,7 @@ impl Atlas {
             } else {
                 format!("{d:.0}m")
             };
-            c.button([196, y, 154, 20], i as u32, &format!("{} {:10} {tag}", i + 1, NAMES[i]), self.selected == i);
+            c.button([196, y, 154, 20], i as u32, &format!("{} {:10} {tag}", i + 1, self.names[i]), self.selected == i);
         }
         c.button([196, 121, 74, 18], 4, "Set camp", false);
         if self.camp.is_some() {
@@ -444,8 +456,24 @@ pub(super) fn shots(p: GenParams, dir: &str) {
     // Upload the complete initial landscape before the first capture.
     e.wait_lod();
     let mut gpu = papinvox_app::Offscreen::new(e, size, &Config::default()).expect("graphics");
-    for name in ["trail", "atlas", "create", "plan", "skiff", "split", "drift", "sluice", "breach", "outflow"] {
+    if e.origin.scene == Scene::Wildwood {
+        e.walk_from_camera();
+    }
+    let trail = e.camera.clone();
+    for name in ["trail", "edge", "atlas", "create", "plan", "skiff", "split", "drift", "sluice", "breach", "outflow"] {
+        if name == "edge" {
+            if e.origin.scene != Scene::Wildwood {
+                continue;
+            }
+            e.player = None;
+            let m = Engine::cells_per_metre();
+            e.camera = Camera::look_at(Vec3::new(22.0, 30.0, 14.0) * m, Vec3::new(38.0, 13.0, -15.0) * m, 70.0);
+        }
         if name == "atlas" {
+            if e.origin.scene == Scene::Wildwood {
+                e.camera = trail.clone();
+            }
+            e.player = None;
             e.open_game_page();
         }
         if name == "create" {
@@ -551,7 +579,7 @@ impl Draft {
         self.replace = true;
     }
     fn params(&self) -> Option<GenParams> {
-        Some(GenParams { seed: self.seed.parse().ok()?, scene: self.scene, ..GenParams::at_res(self.res) })
+        Some(GenParams { seed: self.seed.parse().ok()?, scene: self.scene, bridge: self.scene != Scene::Wildwood, ..GenParams::at_res(self.res) })
     }
     fn refresh(&mut self) {
         self.confirm = false;
@@ -605,7 +633,8 @@ impl Draft {
         c.text(196, 5, 1, "LANDSCAPE", GREEN);
         c.button([196, 18, 154, 18], 11, "River valley", self.scene == Scene::Landscape);
         c.button([196, 38, 154, 18], 12, "Highlands", self.scene == Scene::Highlands);
-        c.button([196, 58, 154, 18], 18, "Ember Gorge", self.scene == Scene::Gorge);
+        c.button([196, 58, 74, 18], 18, "Gorge", self.scene == Scene::Gorge);
+        c.button([272, 58, 78, 18], 21, "Wildwood", self.scene == Scene::Wildwood);
         c.text(196, 81, 1, "TYPE A SEED", GREEN);
         c.rect([196, 95, 154, 22], INK);
         c.text(202, 102, 1, &format!("{}_", self.seed), if self.replace { GOLD } else { PAPER });

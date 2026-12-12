@@ -679,7 +679,7 @@ impl<G: Game> Runner<G> {
         // than piling up: past the budget the remaining ticks are dropped
         let start = Instant::now();
         for k in 0..n {
-            if k > 0 && start.elapsed().as_secs_f64() > TICK_BUDGET_S {
+            if (k > 0 && start.elapsed().as_secs_f64() > TICK_BUDGET_S) || !self.engine.sim.step_ready() {
                 self.clock.dropped_time += (n - k) as f64 * papinvox_core::sim::DT;
                 break;
             }

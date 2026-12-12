@@ -248,7 +248,7 @@ fn oak(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32, open: Option<f32>
         None if woods < 0.3 && rng.f32() < 0.5 => MapleForm::Forked,
         None => MapleForm::Upright,
     };
-    broadleaf(b, rng, base, leaf, woods, form, 1.0);
+    broadleaf(b, rng, base, leaf, woods, form, f32::INFINITY);
 }
 
 /// How a maple grew.
@@ -282,7 +282,7 @@ fn bough_of(b: &mut Builder, a: Vec3, d: Vec3, len: f32, ra: f32, rb: f32, bend:
 /// Autumn maple in red, orange or lime leaf: a broad-leaved forest tree
 /// ([`broadleaf`]) after its growth form.
 fn maple(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f32, form: MapleForm) {
-    broadleaf(b, rng, base, leaf, woods, form, 1.0);
+    broadleaf(b, rng, base, leaf, woods, form, f32::INFINITY);
 }
 
 /// A broad-leaved forest tree (maple, oak): a thick, slightly crooked trunk
@@ -291,12 +291,12 @@ fn maple(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f3
 /// flat, lobed clusters of leaves filling the crown's outer shell (fewer
 /// inside), each on a twig from the nearest branch. Patches of the shell
 /// stay open, so branches and the crown's inner layers show through it.
-/// `form` sets the skeleton (see [`MapleForm`]); `size` scales the tree.
+/// `form` sets the skeleton (see [`MapleForm`]); `radius` limits its spread in crowded stands.
 #[allow(clippy::too_many_arguments)]
-fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f32, form: MapleForm, size: f32) {
+fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f32, form: MapleForm, radius: f32) {
     let m = b.m;
     let up = Vec3::Y;
-    let age = range(rng, 0.88, 1.12) * size;
+    let age = range(rng, 0.88, 1.12);
     let r0 = range(rng, 0.2, 0.26) * m * age;
     // roots spreading over the ground
     let roots = 5 + (rng.next_u32() % 3) as usize;
@@ -318,7 +318,7 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
                 None => (range(rng, 3.7, 4.4), range(rng, 3.4, 3.9)),
                 Some(_) => (range(rng, 3.9, 4.6), range(rng, 3.2, 3.6)),
             };
-            let (rh, rv) = (rh * m * age, rv * m * age);
+            let (rh, rv) = ((rh * m * age).min(radius * m), rv * m * age);
             let shift = open.map_or(Vec3::ZERO, |o| dir(o, 0.0) * rh * 0.3);
             let c = base + up * (crown_base + rv * 0.85) + shift;
             crowns.push((c, rh, rv));
@@ -855,8 +855,13 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
     let wl = p.wl();
     // woodland where this is high, meadow where it is low (22 m features)
     let forest = |x: f32, z: f32| fbm(p.seed ^ 0xF0E5, x / 220.0, z / 220.0, 3);
-    let blocked =
-        |x: i32, z: i32, margin: i32| avoid.is_some_and(|(x0, x1, z0, z1)| x >= x0 - margin && x < x1 + margin && z >= z0 - margin && z < z1 + margin);
+    let wild = p.scene == crate::gen::Scene::Wildwood;
+    let start = 174 * r;
+    let bank = crate::gen::stream_center_z(p, start as f32) as i32 - 49 * r;
+    let blocked = |x: i32, z: i32, margin: i32| {
+        (wild && (x - start).abs() < margin + 10 * r && (z - bank).abs() < margin + 6 * r)
+            || avoid.is_some_and(|(x0, x1, z0, z1)| x >= x0 - margin && x < x1 + margin && z >= z0 - margin && z < z1 + margin)
+    };
     // a point of a jittered grid of `g` (10 cm units): cells, and its RNG
     let slot = |salt: u32, gx: i32, gz: i32, g: i32| {
         let mut rng = Rng::new(hash2(p.seed ^ salt, gx, gz) as u64 | ((salt as u64) << 32));
@@ -898,7 +903,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             b.begin(own);
             let (cx, cz) = cell_xz(x, z);
             let (ground, top) = column(p, cx, cz);
-            if top != GRASS || ground <= wl + 10 * r || blocked(cx, cz, 45 * r) || forest(x, z) > 0.55 || rng.f32() > 0.6 {
+            if top != GRASS || ground <= wl + 10 * r || blocked(cx, cz, 45 * r) || forest(x, z) > (if wild { 0.34 } else { 0.55 }) || rng.f32() > 0.6 {
                 continue;
             }
             let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
@@ -920,7 +925,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let (cx, cz) = cell_xz(x, z);
             let (ground, top) = column(p, cx, cz);
             let bank = (top == GRASS || top == SAND) && ground > wl + 2 * r && ground <= wl + 20 * r;
-            if !bank || blocked(cx, cz, 35 * r) || rng.f32() > 0.7 {
+            if !bank || blocked(cx, cz, 35 * r) || rng.f32() > (if wild { 0.055 } else { 0.7 }) {
                 continue;
             }
             let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
@@ -948,7 +953,8 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let (x, z, mut rng, own) = slot(0x7EE5, gx, gz, g);
             b.begin(own);
             let f = forest(x, z);
-            if rng.f32() > smoothstep(0.42, 0.66, f) * 0.9 + 0.03 {
+            let density = if wild { 0.44 + 0.54 * smoothstep(0.26, 0.57, f) } else { smoothstep(0.42, 0.66, f) * 0.9 + 0.03 };
+            if rng.f32() > density {
                 continue;
             }
             let (cx, cz) = cell_xz(x, z);
@@ -962,12 +968,18 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             }
             // inside the woods trees shed their low branches: taller trunks,
             // crowns above head height; out in the open they stay low and wide
-            let woods = smoothstep(0.5, 0.68, f);
+            let woods = if wild { 0.5 + 0.5 * f } else { smoothstep(0.5, 0.68, f) };
             let kind = fbm(p.seed ^ 0x5EC, x / 160.0, z / 160.0, 2);
             let high = ground as f32 / rf > 165.0;
             // mostly broad crowns in red, orange, lime and green; birch
             // groves, a few pines and blossoming cherries between them
-            let k = if (high && rng.f32() < 0.35) || rng.f32() < 0.015 {
+            let k = if wild && rng.f32() < 0.38 {
+                if kind < 0.41 {
+                    2
+                } else {
+                    1
+                }
+            } else if (high && rng.f32() < 0.35) || rng.f32() < 0.015 {
                 1
             } else if kind < 0.26 {
                 2
@@ -983,7 +995,24 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             // the big crowns keep room between them (from each other 5 m,
             // from smaller trees 3 m)
             let broad = k == 0 || k == 4;
+            // Give branches room before the streaming handoff. Wood that
+            // reaches an unloaded neighbour counts as support.
+            let edge = x.min(z).min(size.x as f32 - x).min(size.z as f32 - z) * 0.1;
+            if wild && edge < (if broad { 1.25 } else { 0.8 }) {
+                continue;
+            }
+            let radius = (edge - 0.45).min(2.0);
             if crowns.iter().any(|&(q, qb): &(Vec3, bool)| {
+                // Separate woody skeletons even on slopes. Interleaving
+                // leaves alone do not pin a cut trunk to another tree.
+                if wild {
+                    let gap = match (broad, qb) {
+                        (true, true) => 4.2,
+                        (false, false) => 1.85,
+                        _ => 3.35,
+                    };
+                    return ((q.x - base.x).powi(2) + (q.z - base.z).powi(2)) < (gap * b.m).powi(2);
+                }
                 let need = if broad && qb {
                     3.6
                 } else if broad || qb {
@@ -995,6 +1024,15 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             }) {
                 continue;
             }
+            if wild
+                && broad
+                && (0..12).any(|i| {
+                    let point = base + dir(i as f32 * TAU / 12.0, 0.0) * b.m * 2.05;
+                    column(p, point.x as i32, point.z as i32).0 > ground + 16 * r
+                })
+            {
+                continue;
+            }
             crowns.push((base, broad));
             trees[k] += 1;
             let (open_az, contrast) = open_side(x, z);
@@ -1004,7 +1042,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             match k {
                 0 => {
                     let pick = rng.f32();
-                    let leaf = if p.scene == crate::gen::Scene::Gorge && pick < 0.38 {
+                    let leaf = if (wild || p.scene == crate::gen::Scene::Gorge) && pick < 0.38 {
                         LEAVES_COPPER
                     } else if pick < 0.4 {
                         LEAVES_LIME
@@ -1015,7 +1053,11 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
                     };
                     fallen = leaf;
                     broadleaves.push((base, leaf));
-                    oak(&mut b, &mut rng, base, woods, open, leaf)
+                    if wild {
+                        broadleaf(&mut b, &mut rng, base, leaf, woods, MapleForm::Upright, radius)
+                    } else {
+                        oak(&mut b, &mut rng, base, woods, open, leaf)
+                    }
                 }
                 1 => pine(&mut b, &mut rng, base, woods),
                 2 => birch(&mut b, &mut rng, base, woods),
@@ -1026,7 +1068,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
                     broadleaves.push((base, leaf));
                     // deep in the woods upright; where the woods end
                     // sharply one-sided; out in the open forked
-                    let form = if woods >= 0.6 {
+                    let form = if wild || woods >= 0.6 {
                         MapleForm::Upright
                     } else if contrast > 0.2 {
                         MapleForm::OneSided(open_az)
@@ -1038,7 +1080,11 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
                         MapleForm::Forked => 1,
                         MapleForm::OneSided(_) => 2,
                     }] += 1;
-                    maple(&mut b, &mut rng, base, leaf, woods, form)
+                    if wild {
+                        broadleaf(&mut b, &mut rng, base, leaf, woods, form, radius)
+                    } else {
+                        maple(&mut b, &mut rng, base, leaf, woods, form)
+                    }
                 }
             }
             // fallen petals and leaves around blossom and autumn trees
@@ -1094,7 +1140,13 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             if blocked(cx, cz, 10 * r) {
                 continue;
             }
-            let chance = if p.scene == crate::gen::Scene::Gorge {
+            let chance = if wild {
+                if top == SAND {
+                    0.30
+                } else {
+                    0.22
+                }
+            } else if p.scene == crate::gen::Scene::Gorge {
                 if top == SAND {
                     0.54
                 } else {
@@ -1136,7 +1188,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             // in the meadows and on into the edge of the woods
             let meadow = smoothstep(0.62, 0.34, forest(x, z));
             let drift = smoothstep(0.38, 0.66, fbm(p.seed ^ 0xF11, x / 60.0, z / 60.0, 2));
-            let chance = if p.scene == crate::gen::Scene::Gorge { meadow * drift + 0.16 } else { meadow * drift * 1.0 + 0.045 };
+            let chance = if wild || p.scene == crate::gen::Scene::Gorge { meadow * drift + 0.16 } else { meadow * drift * 1.0 + 0.045 };
             if unit(h) >= chance {
                 continue;
             }
@@ -1744,9 +1796,11 @@ pub(crate) enum FarSpecies {
     Copper,
     /// Broad-leaved tree in lime leaf.
     Lime,
+    /// Narrow crowns that fit the closer spacing in Wildwood.
+    Woodland,
 }
 
-/// Every far kind.
+/// The original distant tree models, prewarmed for older landscapes.
 pub(crate) const FAR_SPECIES: [FarSpecies; 6] = [FarSpecies::Lime, FarSpecies::Copper, FarSpecies::Maple, FarSpecies::Oak, FarSpecies::Pine, FarSpecies::Birch];
 
 /// Shapes of each far kind (each is also drawn mirrored, four ways).
@@ -1791,6 +1845,10 @@ fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
         _ => MapleForm::OneSided(rng.f32() * TAU),
     };
     match species {
+        FarSpecies::Woodland => {
+            let leaf = [LEAVES_LIME, LEAVES_COPPER, LEAVES_AUTUMN, LEAVES][(v % 4) as usize];
+            broadleaf(&mut b, &mut rng, base, leaf, 0.75, MapleForm::Upright, 1.8);
+        }
         FarSpecies::Pine => pine(&mut b, &mut rng, base, woods),
         FarSpecies::Birch => birch(&mut b, &mut rng, base, woods),
         FarSpecies::Oak => oak(&mut b, &mut rng, base, woods, None, LEAVES),

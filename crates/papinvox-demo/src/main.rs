@@ -125,6 +125,13 @@ impl App {
         e.camera = match params.scene {
             Scene::Acceptance => acceptance_camera(params.res),
             Scene::Forest => forest_camera(params.res),
+            Scene::Wildwood => {
+                let r = params.res as f32;
+                let x = 174.0 * r;
+                let z = papinvox_core::gen::stream_center_z(&params, x) - 49.0 * r;
+                let eye = Vec3::new(x, params.wl() as f32 + 25.0 * r, z);
+                Camera::look_at(eye, Vec3::new(247.0 * r, params.wl() as f32 + 10.0 * r, papinvox_core::gen::stream_center_z(&params, 247.0 * r)), 70.0)
+            }
             Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Stored | Scene::Custom { .. } => bridge_camera(&params),
             Scene::Specimens { .. } => Camera::look_at(
                 Vec3::new(size.x * 0.5, 4.0 * 10.0 * params.res as f32, -2.0),
@@ -132,7 +139,7 @@ impl App {
                 60.0,
             ),
         };
-        e.controls.brush = if params.scene == Scene::Gorge { params.res } else { 3 * params.res };
+        e.controls.brush = if matches!(params.scene, Scene::Gorge | Scene::Wildwood) { params.res } else { 3 * params.res };
         e.controls.edit_repeat_ticks = 6;
         e.controls.cube_brush = true;
         let atlas = atlas::Atlas::new(&params);
@@ -411,8 +418,11 @@ fn main() {
     }
     if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "highlands") {
         landscape.scene = Scene::Highlands;
-    } else if !args.windows(2).any(|w| w[0] == "--scene" && w[1] == "valley") {
+    } else if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "gorge") {
         landscape.scene = Scene::Gorge;
+    } else if !args.windows(2).any(|w| w[0] == "--scene" && w[1] == "valley") {
+        landscape.scene = Scene::Wildwood;
+        landscape.bridge = false;
     }
     if let Some(i) = args.iter().position(|v| v == "--atlas-shot") {
         atlas::shots(landscape, args.get(i + 1).map_or("shots", String::as_str));

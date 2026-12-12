@@ -9,7 +9,7 @@ use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, EditShape, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::IVec3;
 
-pub const GENERATOR_VERSION: u32 = 9; // v9: Ember Gorge, earlier scenes unchanged; v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
+pub const GENERATOR_VERSION: u32 = 10; // v10: Wildwood. v9: Ember Gorge, earlier scenes unchanged; v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -39,6 +39,8 @@ pub enum Scene {
     Highlands,
     /// Autumn woods along a river with recessed coves and rocky bluffs.
     Gorge,
+    /// Forest pools between weathered rock towers.
+    Wildwood,
     /// The acceptance scene: a reservoir dammed off from a channel that
     /// leads to an empty basin, with a plank walkway on a single post.
     Acceptance,
@@ -216,6 +218,7 @@ impl Scene {
             Scene::Stored => 5,
             Scene::Highlands => 6,
             Scene::Gorge => 7,
+            Scene::Wildwood => 8,
             Scene::Custom { slot } => 64 + slot.min(63),
         }
     }
@@ -229,6 +232,7 @@ impl Scene {
             5 => Some(Scene::Stored),
             6 => Some(Scene::Highlands),
             7 => Some(Scene::Gorge),
+            8 => Some(Scene::Wildwood),
             64..=127 => Some(Scene::Custom { slot: id - 64 }),
             _ => None,
         }
@@ -343,6 +347,10 @@ pub fn stream_center_z(p: &GenParams, x: f32) -> f32 {
     if small_world(p) {
         return (size_z * 0.5 + 55.0 * (x / 110.0).sin() + 20.0 * (x / 47.0 + 1.3).sin()) * r;
     }
+    if p.scene == Scene::Wildwood {
+        let bend = 53.0 * ((x - 214.0) / 64.0).sin() + 29.0 * noise1(p.seed ^ 0x5c1, x / 72.0);
+        return (size_z * 0.5 + bend + far_meander(p, x)) * r;
+    }
     let z = size_z * 0.5 + 170.0 * noise1(p.seed ^ 0x5C0, x / 320.0) + 45.0 * noise1(p.seed ^ 0x5C1, x / 110.0);
     let margin = (size_z * 0.5 - 40.0).clamp(0.0, 170.0);
     (z.clamp(size_z * 0.5 - margin, size_z * 0.5 + margin) + far_meander(p, x)) * r
@@ -370,6 +378,13 @@ fn stream_section(p: &GenParams, x: f32) -> (f32, f32, f32) {
         return (26.0, 70.0, 70.0);
     }
     let u = |salt: u32, scale: f32| noise1(p.seed ^ salt, x / scale) * 0.5 + 0.5;
+    if p.scene == Scene::Wildwood {
+        // Spring pools taper into shallow runs. Vary spacing without
+        // introducing discontinuities where adjacent reaches meet.
+        let phase = (x - 247.0) / 69.0 + 0.35 * noise1(p.seed ^ 0xbee, x / 130.0);
+        let width = 7.0 + 4.0 * u(0x5c2, 42.0) + (27.0 + 14.0 * u(0x5c3, 173.0)) * phase.cos().powi(6);
+        return (width, width + 45.0, width + 54.0);
+    }
     let width = 26.0 * (0.8 + 0.4 * u(0x5C2, 250.0));
     let bank = |salt: u32| 42.0 + 70.0 * u(salt, 280.0);
     (width, bank(0x5C3), bank(0x5C4))
@@ -407,6 +422,11 @@ pub(crate) fn stream_at_f(p: &GenParams, x: f32) -> StreamAt {
     StreamAt { zc, across, width, bank_lo, bank_hi }
 }
 
+/// Keep exposed scarps rocky and let grass grow on their upper shelves.
+pub(crate) fn wildwood_rock(around: [f32; 4], cell: f32) -> bool {
+    (around[0] - around[1]).abs().max((around[2] - around[3]).abs()) > 1.7 * cell
+}
+
 /// Terrain height (number of solid cells in the column) and top material.
 pub fn column(p: &GenParams, x: i32, z: i32) -> (i32, MaterialId) {
     column_at(p, x, z, &stream_at(p, x))
@@ -420,7 +440,22 @@ fn column_at(p: &GenParams, x: i32, z: i32, st: &StreamAt) -> (i32, MaterialId) 
     let r = p.res as f32;
     let h = relief(p, x as f32 / r, z as f32 / r, st);
     let hi = (h * r).round() as i32;
-    let top = if hi <= (p.water_level + 2) * p.res {
+    if p.scene == Scene::Wildwood {
+        let fx = x as f32 / r;
+        let fz = z as f32 / r;
+        let step = 1.0 / r;
+        let side = |dx: i32| relief(p, fx + dx as f32 * step, fz, &stream_at(p, x + dx));
+        let top = if hi < p.wl() {
+            SAND
+        } else if wildwood_rock([side(1), side(-1), relief(p, fx, fz + step, st), relief(p, fx, fz - step, st)], step) {
+            STONE
+        } else {
+            GRASS
+        };
+        return (hi.max(1), top);
+    }
+    let shore = (p.water_level + 2) * p.res;
+    let top = if hi <= shore {
         SAND
     } else if (p.scene == Scene::Highlands && hi >= 175 * p.res) || (p.scene == Scene::Gorge && hi >= 132 * p.res) {
         STONE
@@ -449,6 +484,34 @@ pub(crate) fn relief(p: &GenParams, fx: f32, fz: f32, st: &StreamAt) -> f32 {
     let bed = (p.water_level - 18) as f32;
     let width = st.width;
     let bank = if dz < 0.0 { st.bank_lo } else { st.bank_hi };
+    if p.scene == Scene::Wildwood {
+        let ease = |v: f32| {
+            let t = v.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let level = p.water_level as f32;
+        // Two intersecting systems of joints cut out buttresses and low
+        // passes. The banks can run right up against a wall on either side.
+        let u = fx + wx + 0.38 * fz;
+        let v = fz + wz - 0.38 * fx;
+        let joints = fbm(p.seed ^ 0x7391, u / 92.0, v / 128.0, 3);
+        let grit = detail - 0.5;
+        let shore = d - width + grit * 9.0 + wx * 0.21;
+        let path = ease((shore - 13.0) / 22.0);
+        let rock = joints + grit * 0.09 + (hills - 0.5) * 0.29;
+        let face = ease((rock - 0.53) / 0.038) * 36.0 + ease((rock - 0.60) / 0.027) * 32.0 + ease((rock - 0.67) / 0.06) * 29.0;
+        let spurs = face * ease((shore - 7.0 + wx * 0.8) / 12.0);
+        // Off-channel hollows cut through the forest floor to the water table.
+        let basin = fbm(p.seed ^ 0xa312, u / 110.0, v / 95.0, 2);
+        let tarn = ease((0.285 - basin) / 0.14) * ease((shore - 37.0) / 27.0);
+        let floor = level + 8.0 + grit * 5.0 + path * (6.0 + (hills - 0.5) * 23.0 + grit * 5.0);
+        let dry = floor + spurs - tarn * 38.0;
+        let bottom = level - 6.0 - 0.36 * width + grit * 4.0;
+        let ground = bottom + (dry - bottom) * ease((shore + 11.0) / 23.0);
+        // A dry landing with room to turn, even on a seed with steep banks.
+        let landing = ((fx - 174.0).powi(2) + (dz + 49.0).powi(2)).sqrt();
+        return level + 9.0 + (ground - level - 9.0) * ease((landing - 14.0) / 27.0);
+    }
     if p.scene == Scene::Gorge {
         // Opposite banks alternate between sheltered beaches and buttresses.
         // Keep the stream bed open even at the narrowest bends.
@@ -485,7 +548,7 @@ pub(crate) fn relief(p: &GenParams, fx: f32, fz: f32, st: &StreamAt) -> f32 {
 fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32) -> MaterialId {
     if y < h {
         let dirt_depth = (4 + (hash2(p.seed, x / p.res, z / p.res) % 3) as i32) * p.res;
-        if y >= h - p.res {
+        if y >= h - p.res || (p.scene == Scene::Wildwood && top == STONE) {
             // the top layer is 10 cm thick at every resolution
             top
         } else if y >= h - dirt_depth {
@@ -515,10 +578,36 @@ struct Heights {
 /// Terrain heights of one 32×32 chunk column (shared by every chunk above it).
 fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
     let mut heights = Box::new(Heights { surface: [[(0, AIR); CHUNK as usize]; CHUNK as usize], brick_range: [[(i32::MAX, i32::MIN); 4]; 4], top: i32::MIN });
-    let streams: Vec<StreamAt> = (0..CHUNK).map(|lx| stream_at(p, cx * CHUNK + lx)).collect();
+    // One shared halo for slope samples across chunk boundaries.
+    let wild = p.scene == Scene::Wildwood;
+    let streams: Vec<StreamAt> = (-1..=CHUNK).map(|lx| stream_at(p, cx * CHUNK + lx)).collect();
+    let side = (CHUNK + 2) as usize;
+    let r = p.res as f32;
+    let mut grid = Vec::new();
+    if wild {
+        grid.reserve(side * side);
+        for z in -1..=CHUNK {
+            for x in -1..=CHUNK {
+                grid.push(relief(p, (cx * CHUNK + x) as f32 / r, (cz * CHUNK + z) as f32 / r, &streams[(x + 1) as usize]));
+            }
+        }
+    }
     for lz in 0..CHUNK {
         for lx in 0..CHUNK {
-            let cell = column_at(p, cx * CHUNK + lx, cz * CHUNK + lz, &streams[lx as usize]);
+            let cell = if wild {
+                let i = (lz + 1) as usize * side + (lx + 1) as usize;
+                let h = (grid[i] * r).round() as i32;
+                let top = if h < p.wl() {
+                    SAND
+                } else if wildwood_rock([grid[i + 1], grid[i - 1], grid[i + side], grid[i - side]], 1.0 / r) {
+                    STONE
+                } else {
+                    GRASS
+                };
+                (h.max(1), top)
+            } else {
+                column_at(p, cx * CHUNK + lx, cz * CHUNK + lz, &streams[(lx + 1) as usize])
+            };
             heights.surface[lz as usize][lx as usize] = cell;
             let range = &mut heights.brick_range[(lz / BRICK) as usize][(lx / BRICK) as usize];
             range.0 = range.0.min(cell.0);
@@ -838,7 +927,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
         });
         return Some(coords.iter().copied().zip(chunks).collect());
     }
-    if !matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge) {
+    if !matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood) {
         return None;
     }
     let flora = p.trees.then(|| landscape_flora(p));
@@ -1205,6 +1294,53 @@ mod tests {
         let (a, b) = (course(seeds[0]), course(seeds[1]));
         let most = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
         assert!(most > 30.0, "two seeds, nearly the same stream: {most} cells apart at most");
+    }
+
+    #[test]
+    fn wildwood_has_dry_landings_passes_and_pools() {
+        for seed in [1337, 42, 0, u32::MAX] {
+            let p = GenParams { scene: Scene::Wildwood, seed, trees: false, bridge: false, ..Default::default() };
+            assert_eq!(Scene::from_id(p.scene.id()), Some(p.scene));
+            let far = crate::far::FarLand::new(&p).unwrap();
+            for (cx, cz) in [(0, 4), (19, 9), (7, 19)] {
+                let heights = column_heights(&p, cx, cz);
+                for lx in [0, 8, 16, 31] {
+                    for lz in [0, 8, 16, 31] {
+                        assert_eq!(heights.surface[lz as usize][lx as usize], column(&p, cx * CHUNK + lx, cz * CHUNK + lz));
+                    }
+                }
+            }
+            let start = stream_center_z(&p, 174.0) as i32 - 49;
+            for x in 171..=177 {
+                for z in start - 3..=start + 3 {
+                    assert_eq!(column(&p, x, z), (p.wl() + 9, GRASS));
+                }
+            }
+            let mut narrow = i32::MAX;
+            let mut wide = 0;
+            let mut tower = false;
+            let mut pass = false;
+            for x in (-4..=644).step_by(4) {
+                let mid = stream_center_z(&p, x as f32).round() as i32;
+                let mut water = 0;
+                for dz in (-180..=180).step_by(4) {
+                    let z = mid + dz;
+                    let h = column(&p, x, z).0;
+                    assert_eq!(h, far.ground_y(x as f32, z as f32) as i32);
+                    if dz == 0 {
+                        assert!(h < p.wl(), "dry stream at {x} on seed {seed}");
+                    }
+                    if h < p.wl() && dz.abs() < 80 {
+                        water += 4;
+                    }
+                    tower |= h > p.wl() + 70;
+                    pass |= dz.abs() > 100 && (p.wl() + 4..p.wl() + 20).contains(&h);
+                }
+                narrow = narrow.min(water);
+                wide = wide.max(water);
+            }
+            assert!(tower && pass && narrow < 32 && wide > 60);
+        }
     }
 
     #[test]

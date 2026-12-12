@@ -123,7 +123,22 @@ Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
 placed in 10 cm units, so the same landscape comes out at every voxel size.
 Each chunk draws only the shapes that reach it.
 
-Generator v9 adds `Scene::Gorge`, the demo's default landscape. A winding
+Generator v10 adds `Scene::Wildwood`, the demo's default landscape. The
+stream alternates between pools and shallow runs. Warped rock outcrops
+divide the woodland into passages. Broadleaf crowns grow narrower in
+dense stands to avoid welding adjacent trees together. The same woodland
+continues across all four edges. Sand stays under water, with grass on
+open uplands and stone on steep faces. Generators v7
+through v9 keep their original terrain and vegetation.
+
+Support rule 5 uses the woody skeleton for contacts on mixed bodies.
+Leaves still contribute to rendering, edits, mass and buoyancy. Isolated
+foliage retains its own collider. Earlier checkpoints keep the previous
+contact rules. The window loop polls `Sim::step_ready` before each
+tick so the camera can keep drawing during a long background build.
+The headless runner still blocks at the same publication tick.
+
+Generator v9 adds `Scene::Gorge`. A winding
 beach leads up to a second, steeper rise on each bank. Both use the same
 world coordinates in the atlas, the initial box and streamed land.
 The v7 and v8 scenes keep their generation rules and checkpoints.

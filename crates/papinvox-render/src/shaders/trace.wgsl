@@ -2122,8 +2122,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let depth = max(t_end - h.water_t, 0.0) / dm;
         let absorb = exp(-depth * vec3<f32>(0.050, 0.016, 0.013));
         let ext = 1.0 - exp(-depth * 0.035);
-        let deep = vec3<f32>(0.010, 0.075, 0.115);
-        let shallow = vec3<f32>(0.015, 0.305, 0.355);
+        // Diffuse light reaches the water column from adjacent surface
+        // patches too. Keep a solid roof dark and reject distant banks.
+        if (P.misc.y != 0 && sky_amount < 0.98 && h.water_t > 0.001 && dir.y < 0.0) {
+            let stride = u32(P.cam_right.w);
+            let dims = (P.resolution.xy + stride - 1u) / stride;
+            let centre = vec2<i32>(gid.xy / stride);
+            var incoming = 0.0;
+            for (var i = 0; i < 9; i++) {
+                let q = clamp(centre + vec2<i32>(i % 3 - 1, i / 3 - 1), vec2<i32>(0), vec2<i32>(dims) - 1);
+                let probe = sky_samples[u32(q.x) + u32(q.y) * dims.x];
+                let delta = abs(probe.x - scene_t) / max(dm * 4.0, scene_t * 0.12);
+                incoming += probe.y / (1.0 + delta * delta);
+            }
+            sky_amount = max(sky_amount, sqrt(incoming / 9.0) * 0.88);
+        }
+        let deep = vec3<f32>(0.008, 0.106, 0.145);
+        let shallow = vec3<f32>(0.018, 0.375, 0.387);
         let scatter = mix(shallow, deep, clamp(depth / 40.0, 0.0, 1.0));
         col = col * absorb * (1.0 - ext * 0.6) + scatter * ext * 1.3 * sky_amount;
         let from_above = h.water_t > 1e-3 && dir.y < 0.0;

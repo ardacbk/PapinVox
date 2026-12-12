@@ -224,7 +224,8 @@ pub fn support_slice() -> u64 {
 /// * 4: small detached foliage and embers become particles. Loose bodies
 ///   experience speed-dependent water resistance. Earlier records keep
 ///   the original fragment threshold and linear drag.
-pub const SUPPORT_REV: u8 = 4;
+/// * 5: flexible foliage on moving bodies and no collider churn for water edits.
+pub const SUPPORT_REV: u8 = 5;
 
 /// Rule 3: ticks between the start of a finished search's build and its
 /// parts leaving the world.
@@ -567,6 +568,22 @@ impl Sim {
         self.queue.push(tc);
     }
 
+    /// Can the interactive loop start a tick without waiting on a worker?
+    /// A busy worker only changes when the host draws another frame. The
+    /// publish tick, command order and blocking headless path stay identical.
+    pub fn step_ready(&mut self) -> bool {
+        let flight = self.flight.get_mut().unwrap();
+        if flight.running.as_ref().is_some_and(|h| !h.is_finished()) {
+            return false;
+        }
+        flight.settle();
+        !flight
+            .landed
+            .iter()
+            .chain(&self.support_jobs)
+            .any(|(_, _, ready)| ready.as_ref().is_some_and(|r| r.at <= self.tick && matches!(&r.parts,Parts::Building(h) if !h.is_finished())))
+    }
+
     /// Run one fixed tick: apply every command due at or before this tick in
     /// (tick, seq) order. Returns changed bricks for consumers.
     pub fn step(&mut self) -> Vec<crate::world::ChangeSet> {
@@ -898,6 +915,7 @@ impl Sim {
         water_us += lap(&mut t);
         // rigid bodies: collider sync at the accepted revision, then one step
         if !self.bodies.is_empty() || !changes.is_empty() {
+            self.rigid.flexible_crowns = self.support_rev >= 5;
             self.rigid.sync(&self.world, &changes, &self.bodies);
             for n in self.pushes.drain(..) {
                 match n {
@@ -1163,7 +1181,7 @@ impl Sim {
             let body = crate::body::VoxelBody::from_world_cells(0, &part);
             // cleared in y, z, x order, read off the body's grid
             let at = body.pos.as_ivec3();
-            let keys = crate::physics::body_run_pcells(&body, crate::res(), |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
+            let keys = crate::physics::body_run_pcells(&body, crate::res(), rule >= 5, |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
             let shape = crate::physics::body_shape(&keys);
             ready.bodies.push((body, keys, shape));
         }
@@ -1545,7 +1563,7 @@ pub fn check_save_header(text: &str) -> Result<u32, String> {
     let t: Vec<&str> = line.split_whitespace().collect();
     let seed: u32 = t.get(2).and_then(|v| v.parse().ok()).ok_or("cannot read the seed in the header")?;
     let ver: u32 = t.get(3).and_then(|v| v.strip_prefix("gen-v")).and_then(|v| v.parse().ok()).ok_or("cannot read the generator version in the header")?;
-    if !matches!(ver, 7 | 8 | crate::gen::GENERATOR_VERSION) {
+    if !matches!(ver, 7..=crate::gen::GENERATOR_VERSION) {
         return Err(format!("unsupported save: generator v{ver}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
     }
     // edits are stored in cells, so a save only replays at its own voxel size (absent = 10 cm)
@@ -2287,6 +2305,11 @@ mod tests {
         // out of the world at the next tick (rule 3: [`PUBLISH_DELAY`] ticks
         // after the build started), the same in both
         for _ in 0..PUBLISH_DELAY {
+            let tick = sim.tick;
+            while !sim.step_ready() {
+                assert_eq!(sim.tick, tick);
+                std::thread::yield_now();
+            }
             sim.step();
             back.step();
             assert_eq!(back.counters.detached_cells, sim.counters.detached_cells, "tick {}", sim.tick);
