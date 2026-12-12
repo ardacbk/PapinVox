@@ -743,6 +743,15 @@ mod tests {
     }
 
     #[test]
+    fn shipped_materials_keep_one_colour_per_voxel_face() {
+        // Custom looks can use the exact hit position. The default palette
+        // should never change within a face as the camera moves.
+        for token in lex(DEFAULT_LOOKS, 4).unwrap() {
+            assert!(!matches!(token.tok, Tok::Ident(ref name) if name == "surface"), "sub-voxel sample on line {}", token.line);
+        }
+    }
+
+    #[test]
     fn every_feature_validates() {
         let src = "gradient g = 0 #000000, 0.5 #ff8000, 1 #ffffff\n\
                    look dirt, sand {\n  let n = noise(cell, 40cm)\n  let c = checker(cell * 2, 1)\n  n = n * 0.5 + hash(floor(cell / 4)) * 0.5\n\
