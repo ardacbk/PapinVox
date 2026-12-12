@@ -28,8 +28,9 @@ importance.
 ## Features games will need
 
 - **Richer UI.** `Engine::ui` draws text, rectangles and panels with a
-  built-in 8×8 pixel font (Latin-1 and Turkish). Buttons, mouse input on
-  panels, other fonts and scripts are missing (or an egui integration).
+  built-in 8×8 pixel font (Latin-1 and Turkish). A custom pause page can
+  have interactive buttons. General in-game widgets, other fonts and
+  scripts are still missing.
 - **More sound.** Sound files, music, muffling under water and behind
   terrain and echoes in enclosed spaces are in; wind is missing.
 - **Pad vibration**, and rebinding the sticks (buttons, keys and mouse

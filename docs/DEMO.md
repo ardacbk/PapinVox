@@ -16,14 +16,60 @@ cargo run --release -p papinvox-demo
 
 Choose **Resume** to play. While playing, the bar at the bottom shows the materials (1–9) and the equipped tool, the top left where you are and which way you face, and the top right the keys. Press **Esc** to pause and open the world menu. **Inventory** (also **Tab**) shows each material by name and block icon and lets you change brush shape and diameter. **Tools** equips fire, the water jet and editing tools. **Settings** controls the display, weather, audio and movement.
 
-The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm (startup about 16 seconds); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. The default at every voxel size is fixed native resolution. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. At 2.5 cm, generating the world takes about 4 seconds.
+The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm; the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. The default at every voxel size is fixed native resolution. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics colliders and water always work on a 10 cm grid. Use the startup example to time generation locally.
+
+## Exploring and building
+
+Press **F7** in a landscape to pause and open the Atlas. North is up.
+The white square marks you and its gold pointer shows your heading.
+Blue marks water, sand marks the shore, and green gives way to rock at
+higher elevations. The map shows the generated terrain. Trees, buildings
+and later edits are omitted. Zoom switches between 138 m and 46 m across.
+Targets beyond the view sit on its edge.
+
+Select a numbered destination to track its compass direction and distance
+while playing. Walk within 3 m horizontally and 2.5 m vertically of each
+site with your feet on the ground. Any order works. **Set camp** marks
+your current position. **Track C** points the way back. The marker stays
+until you move it. Saves include the marker, discoveries, tracking and zoom.
+
+| Site | Plan unlocked |
+| --- | --- |
+| Footbridge | A luminous lantern on a wooden post |
+| Ridge | Five steps with a 1 m rise |
+| River bend, beyond the initial valley | An open shelter with a built-in ceiling lamp |
+
+Choose an unlocked plan in the Atlas to replace the clipboard and equip
+Stamp. Aim at the ground. The dotted box previews placement. Red means
+you or the camera would be inside a solid cell. **Ctrl+R** turns the plan,
+**Ctrl+M** mirrors it, a click builds it and **Ctrl+Z** undoes it.
+
+## Creating a world
+
+Open **Atlas → New world**. Choose **River valley** or **Highlands**.
+Type a seed from 0 to 4294967295 or choose **Shuffle seed**. The 92 m
+preview samples the terrain around the centre without building the world.
+Choose **Create world** and confirm to leave the current game. Save first
+if you want to keep changes. You can also start directly from the terminal.
+
+```sh
+cargo run --release -p papinvox-demo -- --scene highlands --seed 42
+cargo run --release -p papinvox-demo -- --seed 42
+```
+
+The original valley with seed 1337 uses the existing saves folder.
+Other worlds use separate folders under `saves/<scene>-<seed>-r<res>`
+(0 for valley, 6 for highlands). To revisit one, start with the same
+landscape, seed and resolution, then open Saves or press F9 to load the quick save.
+Older valley checkpoints from generator v7 start with an empty survey.
 
 ## Controls
 
 | Input | Action |
 | --- | --- |
-| Esc | Open the world menu, or resume play. Every key below can be changed on the menu's Controls page (Bindings); they are the defaults. |
+| Esc | Open the world menu, or resume play. Built-in actions can be changed on the Controls page (Bindings); they are the defaults. |
 | Tab | Open the material inventory. Click a named block to equip it. |
+| F7 | Open or close the Atlas in either landscape |
 | ` (left of 1) | Next tool: brush, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials) |
 | Tools → Fire / Water jet | Click to ignite or hold to spray in the direction of aim |
 | Tools → Box select | Left and right click mark opposite corners. Use Copy box, then Stamp to place the copy. |

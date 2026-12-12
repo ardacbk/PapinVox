@@ -15,6 +15,7 @@
 //!   R render scale  V vsync  F5 save  F9 load
 //!   P counters
 
+mod atlas;
 mod bench;
 mod import;
 mod offline;
@@ -60,6 +61,7 @@ struct App {
 /// What the demo adds to the engine: the scene's parameters (for saves and
 /// the offline tools), the sun, the title line and the recipe file.
 struct Demo {
+    atlas: Option<atlas::Atlas>,
     params: GenParams,
     /// Frame times (ms) since the title was last written.
     frame_times: Vec<f32>,
@@ -123,7 +125,7 @@ impl App {
         e.camera = match params.scene {
             Scene::Acceptance => acceptance_camera(params.res),
             Scene::Forest => forest_camera(params.res),
-            Scene::Landscape | Scene::Stored | Scene::Custom { .. } => bridge_camera(&params),
+            Scene::Landscape | Scene::Highlands | Scene::Stored | Scene::Custom { .. } => bridge_camera(&params),
             Scene::Specimens { .. } => Camera::look_at(
                 Vec3::new(size.x * 0.5, 4.0 * 10.0 * params.res as f32, -2.0),
                 Vec3::new(size.x * 0.5, 2.5 * 10.0 * params.res as f32, size.z * 0.5),
@@ -132,7 +134,14 @@ impl App {
         };
         e.controls.brush = 3 * params.res;
         e.controls.cube_brush = true;
+        let atlas = atlas::Atlas::new(&params);
+        if atlas.is_some() && (params.scene == Scene::Highlands || params.seed != GenParams::default().seed) {
+            let folder = PathBuf::from("saves").join(format!("{}-{}-r{}", params.scene.id(), params.seed, params.res));
+            e.controls.quick_save = Some(folder.join("quick.vxs"));
+            e.saves.dir = Some(folder);
+        }
         let demo = Demo {
+            atlas,
             params,
             frame_times: Vec::with_capacity(512),
             last_title: Instant::now(),
@@ -190,7 +199,49 @@ impl Demo {
 }
 
 impl Game for Demo {
+    fn take_world(&mut self) -> Option<papinvox_app::WorldBuilder<Self>> {
+        let params = self.atlas.as_mut()?.pending.take()?;
+        let looks = self.looks_path.clone();
+        Some(Box::new(move || {
+            let mut app = App::with_params_cached(params);
+            app.demo.looks_path = looks;
+            app.e.walk_from_camera();
+            (app.e, app.demo)
+        }))
+    }
+    fn menu_input(&mut self, key: KeyCode) -> bool {
+        self.atlas.as_mut().is_some_and(|a| a.input(key))
+    }
+    fn menu_title(&self) -> Option<&str> {
+        self.atlas.as_ref().map(|_| "Atlas")
+    }
+    fn menu_page(&self, e: &Engine, panel: &mut papinvox_app::MenuPanel<'_, '_>) {
+        if let Some(a) = &self.atlas {
+            a.draw(e, panel);
+        }
+    }
+    fn menu_button(&mut self, e: &mut Engine, id: u32) {
+        if let Some(a) = &mut self.atlas {
+            a.button(e, id);
+        }
+    }
+    fn tick(&mut self, e: &mut Engine) {
+        if let Some(a) = &mut self.atlas {
+            a.visit(e);
+        }
+    }
+    fn save_data(&self) -> Vec<u8> {
+        self.atlas.as_ref().map_or_else(Vec::new, atlas::Atlas::save)
+    }
+    fn load_data(&mut self, _e: &mut Engine, data: &[u8]) {
+        if let Some(a) = &mut self.atlas {
+            a.restore(data);
+        }
+    }
     fn frame(&mut self, e: &mut Engine, dt: f32) {
+        if let Some(a) = &mut self.atlas {
+            a.frame(e);
+        }
         if e.diagnostics && !e.paused() {
             self.frame_times.push(dt * 1000.0);
             self.info_panel(e);
@@ -200,7 +251,7 @@ impl Game for Demo {
     }
 
     fn help(&self) -> Vec<(String, String)> {
-        [
+        let mut help: Vec<_> = [
             ("B", "sphere / cube brush"),
             ("K", "unsupported builds fall"),
             ("F1-F4, F6", "views: normal, steps, normals, depth, colour"),
@@ -210,7 +261,11 @@ impl Game for Demo {
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+        .collect();
+        if self.atlas.is_some() {
+            help.insert(0, ("F7".into(), "Atlas, trails and building plans".into()));
+        }
+        help
     }
 
     fn key(&mut self, e: &mut Engine, code: KeyCode, pressed: bool) {
@@ -290,7 +345,7 @@ impl Game for Demo {
                 e.status = format!("vsync {}", if on { "on" } else { "off" });
             }
             KeyCode::KeyP => {
-                let st = e.sim.world.stats();
+                let st = e.sim.world.quick_stats();
                 let c = &e.sim.counters;
                 println!(
                     "tick {} rev {} | applied {} rejected {} dup {} | cells changed {} | bricks e/u/m {}/{}/{} | pool {:.1} MiB",
@@ -345,6 +400,20 @@ fn main() {
     // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm); default 2.5 cm
     let r = args.iter().position(|a| a == "--res").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_RES);
     papinvox_core::set_res(r);
+    let mut landscape = GenParams::at_res(r);
+    if let Some(i) = args.iter().position(|v| v == "--seed") {
+        landscape.seed = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+            eprintln!("--seed needs an integer from 0 to 4294967295");
+            std::process::exit(2);
+        });
+    }
+    if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "highlands") {
+        landscape.scene = Scene::Highlands;
+    }
+    if let Some(i) = args.iter().position(|v| v == "--atlas-shot") {
+        atlas::shots(landscape, args.get(i + 1).map_or("shots", String::as_str));
+        return;
+    }
     let mut imported = import::from_args(&args).unwrap_or_else(|e| {
         eprintln!("Import failed: {e}");
         std::process::exit(1)
@@ -435,7 +504,7 @@ fn main() {
         } else if forest {
             App::with_params_cached(GenParams::forest(r))
         } else {
-            App::with_params_cached(GenParams::at_res(r))
+            App::with_params_cached(landscape)
         };
         app.demo.looks_path = looks;
         if !is_import && acceptance && !free {

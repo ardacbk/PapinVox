@@ -34,6 +34,10 @@ cargo run --release -p papinvox-demo
 
 Choose **Resume** to play: WASD walks, the left and right mouse buttons dig and build, Esc opens the menu. [docs/DEMO.md](docs/DEMO.md) has every control, option and tool.
 
+Open the **Atlas** with **F7** to survey the valley, mark a camp and
+unlock building plans. Choose **New world** to preview a seed and start
+in a river valley or in the highlands among rock shelves and lakes.
+
 ## Making a game
 
 Depend on `papinvox-app`, implement `Game`, and get the world, the camera and the player through `Engine`:

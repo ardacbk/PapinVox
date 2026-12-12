@@ -48,4 +48,21 @@ cargo run --release -p papinvox-app --example glow_hunt      # a small complete 
 cargo run --release -p papinvox-app --example caves          # a game's own generator: hills over winding caves with glowing ore
 ```
 
-[ARCHITECTURE.md](ARCHITECTURE.md) explains how the engine works inside; [ROADMAP.md](ROADMAP.md) lists what it does not do yet.
+## A custom pause page
+
+Return a short name from `Game::menu_title` to add a page to the world
+menu and give it the F7 shortcut. Draw in `Game::menu_page` using
+`MenuPanel` coordinates (350 × 218 logical pixels). Buttons dispatch their
+numeric IDs to `Game::menu_button` for mouse, keyboard and pad activation.
+Use `Game::menu_input` for text entry. Cache expensive work in
+`Game::frame` while `Engine::game_page_open()` is true.
+
+Games launched through `run_loading` can return a one-shot `WorldBuilder`
+from `Game::take_world`. Confirm any loss of unsaved changes first.
+The runtime keeps the existing window and graphics device, drops the
+old world and builds the replacement on the loading thread at the current
+resolution. The [demo atlas](../crates/papinvox-demo/src/atlas.rs)
+also shows how to equip a prefab with `Engine::equip_stamp`.
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains the engine internals.
+[ROADMAP.md](ROADMAP.md) lists planned work.

@@ -9,7 +9,7 @@ use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, EditShape, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::IVec3;
 
-pub const GENERATOR_VERSION: u32 = 7; // v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
+pub const GENERATOR_VERSION: u32 = 8; // v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -35,6 +35,8 @@ pub enum Scene {
     /// Hills, a stream, trees and a bridge.
     #[default]
     Landscape,
+    /// A river between stepped rock shelves and spring-fed tarns.
+    Highlands,
     /// The acceptance scene: a reservoir dammed off from a channel that
     /// leads to an empty basin, with a plank walkway on a single post.
     Acceptance,
@@ -210,6 +212,7 @@ impl Scene {
             Scene::Specimens { bare: false } => 3,
             Scene::Specimens { bare: true } => 4,
             Scene::Stored => 5,
+            Scene::Highlands => 6,
             Scene::Custom { slot } => 64 + slot.min(63),
         }
     }
@@ -221,6 +224,7 @@ impl Scene {
             3 => Some(Scene::Specimens { bare: false }),
             4 => Some(Scene::Specimens { bare: true }),
             5 => Some(Scene::Stored),
+            6 => Some(Scene::Highlands),
             64..=127 => Some(Scene::Custom { slot: id - 64 }),
             _ => None,
         }
@@ -412,7 +416,13 @@ fn column_at(p: &GenParams, x: i32, z: i32, st: &StreamAt) -> (i32, MaterialId) 
     let r = p.res as f32;
     let h = relief(p, x as f32 / r, z as f32 / r, st);
     let hi = (h * r).round() as i32;
-    let top = if hi <= (p.water_level + 2) * p.res { SAND } else { GRASS };
+    let top = if hi <= (p.water_level + 2) * p.res {
+        SAND
+    } else if p.scene == Scene::Highlands && hi >= 175 * p.res {
+        STONE
+    } else {
+        GRASS
+    };
     (hi.max(1), top)
 }
 
@@ -435,6 +445,20 @@ pub(crate) fn relief(p: &GenParams, fx: f32, fz: f32, st: &StreamAt) -> f32 {
     let bed = (p.water_level - 18) as f32;
     let width = st.width;
     let bank = if dz < 0.0 { st.bank_lo } else { st.bank_hi };
+    if p.scene == Scene::Highlands {
+        // Shallow steps break into steep, exposed rock near the summit.
+        // Bend both the ridge and the tarn shore with the same warp as the hills.
+        let ridge = 1.0 - (2.0 * hills - 1.0).abs();
+        let bench = (ridge * 5.0).clamp(0.0, 5.0);
+        let lip = ((bench.fract() - 0.28) * 2.3).clamp(0.0, 1.0);
+        h = 110.0 + (bench.floor() + lip * lip * (3.0 - 2.0 * lip)) * 15.0 + detail * 8.0;
+        // Connected depressions, with a different axis to the river.
+        // Their shores meander independently of the chunk grid.
+        let basins = fbm(p.seed ^ 0xb451, (fx + wx + 0.36 * fz) / 210.0, (fz + wz - 0.36 * fx) / 150.0, 3);
+        let t = ((basins + (detail - 0.5) * 0.07 - 0.26) / 0.25).clamp(0.0, 1.0);
+        let bottom = bed + detail * 9.0;
+        h = bottom + (h - bottom) * t * t * (3.0 - 2.0 * t);
+    }
     if d < bank {
         let t = ((d - width) / (bank - width)).clamp(0.0, 1.0);
         let s = t * t * (3.0 - 2.0 * t);
@@ -712,12 +736,26 @@ pub(crate) fn par_map_with_workers<T: Sync, U: Send>(items: &[T], workers: usize
         }
         None => f(x),
     };
+    // Open water and dense crowns have very different costs. Claim the
+    // next column on completion and restore input order before insertion.
+    let next = &std::sync::atomic::AtomicUsize::new(0);
     let mut parts: Vec<(usize, U)> = std::thread::scope(|s| {
-        let handles: Vec<_> =
-            (0..threads).map(|t| s.spawn(move || items.iter().enumerate().skip(t).step_by(threads).map(|(i, x)| (i, f(x))).collect::<Vec<_>>())).collect();
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut out = Vec::with_capacity(items.len().div_ceil(threads));
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(x) = items.get(i) else { break };
+                        out.push((i, f(x)));
+                    }
+                    out
+                })
+            })
+            .collect();
         handles.into_iter().flat_map(|h| h.join().expect("generator thread")).collect()
     });
-    parts.sort_by_key(|(i, _)| *i);
+    parts.sort_unstable_by_key(|(i, _)| *i);
     parts.into_iter().map(|(_, u)| u).collect()
 }
 
@@ -786,7 +824,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
         });
         return Some(coords.iter().copied().zip(chunks).collect());
     }
-    if p.scene != Scene::Landscape {
+    if !matches!(p.scene, Scene::Landscape | Scene::Highlands) {
         return None;
     }
     let flora = p.trees.then(|| landscape_flora(p));
@@ -1153,6 +1191,34 @@ mod tests {
         let (a, b) = (course(seeds[0]), course(seeds[1]));
         let most = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
         assert!(most > 30.0, "two seeds, nearly the same stream: {most} cells apart at most");
+    }
+
+    #[test]
+    fn highlands_share_shores_across_the_box_and_chunk_loads() {
+        let p = GenParams { scene: Scene::Highlands, trees: false, ..GenParams::default() };
+        assert_eq!(Scene::from_id(p.scene.id()), Some(p.scene));
+        let far = crate::far::FarLand::new(&p).unwrap();
+        let mut ponds = 0;
+        let mut rocks = 0;
+        for x in [-1, 0, 1, 159, 270, 480, 639, 640, 641] {
+            for z in (-2..642).step_by(3) {
+                let (h, m) = column(&p, x, z);
+                assert_eq!(h, far.ground_y(x as f32, z as f32) as i32);
+                if h < p.wl() && (z as f32 - stream_center_z(&p, x as f32)).abs() > 120.0 {
+                    ponds += 1;
+                }
+                if m == STONE {
+                    rocks += 1;
+                }
+            }
+        }
+        assert!(ponds > 0 && rocks > 0);
+        let w = generate_world(&p);
+        let mid = IVec3::new(320, p.wl() + 14, stream_center_z(&p, 320.0).round() as i32) / CHUNK;
+        let coords = [IVec3::new(19, 4, 17), mid, IVec3::new(1, 3, 1)];
+        for (c, ch) in generate_chunks(&p, &coords).unwrap() {
+            assert!(ch.bricks().eq(w.chunk(c).unwrap().bricks()));
+        }
     }
 
     #[test]

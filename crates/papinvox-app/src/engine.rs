@@ -30,7 +30,7 @@ use crate::Game;
 mod actions;
 mod exterior;
 mod menu;
-pub use menu::{draw_loading, LoadStep};
+pub use menu::{draw_loading, LoadStep, MenuPanel};
 use menu::{Menu, Tool};
 
 /// While a mouse button is held, one edit every this many ticks.
@@ -777,6 +777,36 @@ impl Engine {
         self.input.down(KeyCode::ControlLeft) || self.input.down(KeyCode::ControlRight)
     }
 
+    fn stamp_origin(cell: IVec3, normal: IVec3, size: IVec3) -> IVec3 {
+        let base = cell + if normal == IVec3::ZERO { IVec3::Y } else { normal };
+        base - IVec3::new(size.x / 2, 0, size.z / 2)
+    }
+
+    fn stamp_blocked(&self, p: &Prefab, at: IVec3) -> bool {
+        if p.get(self.camera.pos.floor().as_ivec3() - at) != AIR {
+            return true;
+        }
+        let Some(player) = &self.player else {
+            return false;
+        };
+        let (min, max) = player.occupied_bounds();
+        let lo = (min - at).max(IVec3::ZERO);
+        let hi = (max - at).min(p.size);
+        if !lo.cmplt(hi).all() {
+            return false;
+        }
+        // A hollow plan may surround the player. Inspect only the overlap.
+        for z in lo.z..hi.z {
+            for y in lo.y..hi.y {
+                let row = ((z * p.size.y + y) * p.size.x) as usize;
+                if p.cells[row + lo.x as usize..row + hi.x as usize].iter().any(|&m| m != AIR) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Ctrl+C / V / R / M / F: copy the marked box, stamp the clipboard on the
     /// surface under the crosshair (centred on it), turn or mirror it, or set
     /// fire to what is under the crosshair.
@@ -798,8 +828,11 @@ impl Engine {
                     return;
                 };
                 let Some(h) = self.pick_unblocked() else { return };
-                let base = h.cell + if h.normal == IVec3::ZERO { IVec3::Y } else { h.normal };
-                let at = base - IVec3::new(p.size.x / 2, 0, p.size.z / 2);
+                let at = Self::stamp_origin(h.cell, h.normal, p.size);
+                if self.stamp_blocked(&p, at) {
+                    self.status = "Step clear of the building plan".into();
+                    return;
+                }
                 self.stamp(p, at);
             }
             KeyCode::KeyF => self.ignite_target(),
@@ -1681,12 +1714,8 @@ impl Engine {
             return;
         }
         let shape = brush(if dig { h.cell } else { h.cell + h.normal * (r + 1) });
-        if !dig {
-            // never inside the camera or the player
-            let cells = shape.cells();
-            if cells.contains(&self.camera.pos.floor().as_ivec3()) || self.player.as_ref().is_some_and(|p| p.overlaps_cells(&cells)) {
-                return;
-            }
+        if !dig && (shape.contains(self.camera.pos.floor().as_ivec3()) || self.player.as_ref().is_some_and(|p| p.overlaps_shape(&shape))) {
+            return;
         }
         self.edit(shape, material);
     }

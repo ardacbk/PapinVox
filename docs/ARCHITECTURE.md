@@ -108,6 +108,14 @@ Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
 placed in 10 cm units, so the same landscape comes out at every voxel size.
 Each chunk draws only the shapes that reach it.
 
+Generator v8 adds `Scene::Highlands`. Its shelves and lake basins use
+warped world coordinates in decimetres. The initial terrain, streamed
+columns, distant levels and the demo's atlas share the height function.
+The v7 scenes retain their original generation rules and checkpoints.
+Generation workers claim the next available column, then sort by input
+index before insertion. A clipped leaf only needs spans between the
+requested box and its centre, since every step moves one cell towards it.
+
 Any `World` can be used instead: `World::with_chunks` and `World::fill_box`
 build one in code, and `vox.rs` loads MagicaVoxel models.
 

@@ -23,6 +23,7 @@ enum Page {
     Settings,
     Controls,
     Saves,
+    Game,
     Exit,
 }
 
@@ -55,6 +56,7 @@ impl Tool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    Game(u32),
     Page(Page),
     Resume,
     Quit,
@@ -151,6 +153,28 @@ struct Canvas<'a> {
     y: f32,
     unit: f32,
 }
+/// Content area of a game's pause page, 350 by 218 logical pixels.
+/// The same transform maps drawing and hit testing at every display scale.
+pub struct MenuPanel<'a, 'ui> {
+    canvas: &'a mut Canvas<'ui>,
+    menu: &'a mut Menu,
+}
+
+impl MenuPanel<'_, '_> {
+    /// Filled rectangle at [x, y, width, height].
+    pub fn rect(&mut self, [x, y, w, h]: [i32; 4], color: [f32; 4]) {
+        self.canvas.rect([124 + x, 46 + y, w, h], color);
+    }
+    /// Text at the given multiple of the eight-pixel font.
+    pub fn text(&mut self, x: i32, y: i32, scale: u32, label: &str, color: [f32; 4]) {
+        self.canvas.text(124 + x, 46 + y, scale, label, color);
+    }
+    /// Register an interactive button delivering its id to [`Game::menu_button`].
+    pub fn button(&mut self, [x, y, w, h]: [i32; 4], id: u32, label: &str, selected: bool) {
+        self.menu.button(self.canvas, [124 + x, 46 + y, w, h], Action::Game(id), label, selected);
+    }
+}
+
 impl Canvas<'_> {
     fn bounds(&self, b: [i32; 4]) -> [f32; 4] {
         [
@@ -252,7 +276,7 @@ impl Menu {
         }
         c.text(x + 6, y + (h - 8) / 2, 1, label, INK);
     }
-    fn draw(&mut self, ui: &mut Ui, e: &Engine, help: &[(String, String)]) {
+    fn draw(&mut self, ui: &mut Ui, e: &Engine, help: &[(String, String)], game: &impl Game) {
         let (width, height) = (ui.size.0 as f32, ui.size.1 as f32);
         let fit = (width / 500.0).min(height / 284.0);
         let unit = if fit >= 1.0 { fit.floor().min(4.0) } else { fit.max(0.1) };
@@ -275,6 +299,7 @@ impl Menu {
             (Page::Settings, "Settings"),
             (Page::Controls, "Controls"),
             (Page::Saves, "Saves"),
+            (Page::Game, game.menu_title().unwrap_or_default()),
         ]
         .into_iter()
         .enumerate()
@@ -282,7 +307,10 @@ impl Menu {
             if !e.controls.editing && matches!(page, Page::Inventory | Page::Tools) {
                 continue;
             }
-            let y = 47 + 26 * i as i32;
+            if label.is_empty() {
+                continue;
+            }
+            let y = 40 + 24 * i as i32;
             let b = [7, y, 97, 23];
             let hover = self.register(&c, b, Action::Page(page));
             if self.page == page || hover {
@@ -303,6 +331,7 @@ impl Menu {
         c.rect(b, if hover { LIGHT } else { MINT });
         c.text(19, 248, 1, "Resume  >", INK);
         match self.page {
+            Page::Game => game.menu_page(e, &mut MenuPanel { canvas: &mut c, menu: self }),
             Page::Exit => {
                 c.text(125, 48, 2, "Leave world?", INK);
                 c.text(125, 91, 1, "Unsaved changes will be lost.", MUTED);
@@ -311,12 +340,20 @@ impl Menu {
             }
             Page::World => {
                 c.text(125, 48, 2, "World", INK);
+                if let Some(title) = game.menu_title() {
+                    self.button(&mut c, [302, 44, 172, 23], Action::Page(Page::Game), &format!("F7   {title}"), false);
+                }
                 c.rect([124, 76, 350, 73], [0.24, 0.35, 0.29, 1.0]);
                 // A little voxel landscape shares its materials with the palette.
                 for (x, y, id) in [(376, 98, ids::STONE), (398, 105, ids::GRASS), (420, 94, ids::GRASS), (398, 81, ids::LOG), (396, 72, ids::LEAVES)] {
                     c.cube(x, y + 12, 11, id);
                 }
-                c.text(135, 93, 1, "CURRENT WORLD", MINT);
+                let title = match e.origin.scene {
+                    Scene::Landscape => format!("VALLEY  {}", e.origin.seed),
+                    Scene::Highlands => format!("HIGHLANDS  {}", e.origin.seed),
+                    _ => "CURRENT WORLD".to_string(),
+                };
+                c.text(135, 93, 1, &title, MINT);
                 let meters = e.camera.pos * papinvox_core::voxel_size_m();
                 c.text(135, 114, 1, &format!("X {:.0}   Y {:.0}   Z {:.0} m", meters.x, meters.y, meters.z), LIGHT);
                 self.button(&mut c, [124, 164, 169, 27], Action::Page(Page::Saves), "Save or load", false);
@@ -482,7 +519,7 @@ impl Engine {
             help = self.builtin_help();
             help.extend(game.help());
         }
-        menu.draw(&mut ui, self, &help);
+        menu.draw(&mut ui, self, &help, game);
         self.ui = ui;
         self.menu = menu;
     }
@@ -511,6 +548,9 @@ impl Engine {
     /// (1-9) with the equipped tool beside it and what the buttons do above
     /// it; where the player is and which way it faces; and the keys (F1).
     pub(super) fn draw_equipment(&mut self) {
+        if self.menu.tool == Tool::Stamp && self.held.is_none() {
+            self.stamp_preview();
+        }
         let (w, h) = (self.ui.size.0 as f32, self.ui.size.1 as f32);
         let unit = (w / 385.0).min(h / 315.0).floor().clamp(1.0, 4.0);
         let (sw, sh) = ((w / unit).floor() as i32, (h / unit).floor() as i32);
@@ -607,7 +647,7 @@ impl Engine {
             Tool::Water => ("Water jet".into(), "Hold to spray".into()),
             Tool::Blast => ("Blast".into(), "Click to blast".into()),
             Tool::Select => ("Box select".into(), "Left: corner 1   Right: corner 2".into()),
-            Tool::Stamp => ("Stamp".into(), "Click to place the copy".into()),
+            Tool::Stamp => ("Stamp".into(), "Click: place   Ctrl+R: turn".into()),
         };
         // the bar: one slot per material, a gap, the tool slot
         let n = mats.len() as i32;
@@ -659,6 +699,44 @@ impl Engine {
         c.text(lx + 6, by - 13, 1, &shorten(&name, 22), LIGHT);
         c.text(lx + 6 + (shorten(&name, 22).len() as i32 + 3) * 8, by - 13, 1, &hint, MINT);
     }
+    /// A bounded number of dotted lines, projected after temporal AA.
+    fn stamp_preview(&mut self) {
+        let (Some(p), Some((cell, normal))) = (&self.clipboard, self.settings.selected) else {
+            return;
+        };
+        let at = Self::stamp_origin(cell, normal, p.size);
+        let color = if self.stamp_blocked(p, at) { [1.0, 0.36, 0.24, 1.0] } else { MINT };
+        let (f, r, u) = self.camera.basis();
+        let (w, h) = self.ui.size;
+        let mid = Vec2::new(w as f32, h as f32) * 0.5;
+        let focus = mid.y / (self.camera.fov_y * 0.5).tan();
+        let dot = (h as f32 / 360.0).max(1.0);
+        let corners: [Option<Vec2>; 8] = std::array::from_fn(|i| {
+            let end = IVec3::new(i as i32 & 1, (i as i32 >> 1) & 1, i as i32 >> 2);
+            let d = (at + end * p.size).as_vec3() - self.camera.pos;
+            let depth = f.dot(d);
+            (depth > 0.1).then(|| mid + Vec2::new(r.dot(d), -u.dot(d)) * (focus / depth))
+        });
+        for i in 0..8 {
+            for axis in [1, 2, 4] {
+                if i & axis != 0 {
+                    continue;
+                }
+                let (Some(a), Some(b)) = (corners[i], corners[i | axis]) else {
+                    continue;
+                };
+                let steps = (a.distance(b) / (dot * 3.0)).ceil().clamp(1.0, 128.0) as i32;
+                for j in 0..=steps {
+                    let q = a.lerp(b, j as f32 / steps as f32);
+                    if q.cmpge(Vec2::ZERO).all() && q.cmplt(mid * 2.0).all() {
+                        self.ui.rect(q.x - 1.0, q.y - 1.0, dot + 2.0, dot + 2.0, INK);
+                        self.ui.rect(q.x, q.y, dot, dot, color);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn menu_resized(&mut self) {
         self.menu.hits.clear();
     }
@@ -670,6 +748,20 @@ impl Engine {
         self.input.release_all();
         self.throw_click = false;
         self.menu.page(page);
+    }
+    /// Whether the game's custom pause page is visible.
+    pub fn game_page_open(&self) -> bool {
+        self.paused() && self.menu.page == Page::Game
+    }
+    /// Show the custom pause page for a game with a menu title.
+    pub fn open_game_page(&mut self) {
+        self.open_menu(Page::Game);
+    }
+    /// Equip a building plan for placement with the stamp tool.
+    pub fn equip_stamp(&mut self, plan: Arc<Prefab>) {
+        self.clipboard = Some(plan);
+        self.menu.tool = Tool::Stamp;
+        self.resume_menu();
     }
     pub(crate) fn lose_focus(&mut self) {
         self.open_menu(Page::World);
@@ -696,7 +788,12 @@ impl Engine {
             return false;
         }
         let inventory = self.controls.editing && self.bindings.action_for(crate::bindings::Binding::Key(key)) == Some(action::INVENTORY);
+        let game_key = key == KeyCode::F7 && game.menu_title().is_some();
         if !self.paused() {
+            if pressed && game_key {
+                self.open_game_page();
+                return true;
+            }
             if pressed && (key == KeyCode::Escape || inventory) {
                 self.open_menu(if key == KeyCode::Escape { Page::World } else { Page::Inventory });
                 return true;
@@ -712,8 +809,18 @@ impl Engine {
         if self.rebind_key(key) || self.naming_key(game, key) {
             return true;
         }
+        if self.game_page_open() && game.menu_input(key) {
+            return true;
+        }
         match key {
             KeyCode::Escape => self.resume_menu(),
+            _ if game_key => {
+                if self.game_page_open() {
+                    self.resume_menu();
+                } else {
+                    self.menu.page(Page::Game);
+                }
+            }
             _ if inventory => {
                 if self.menu.page == Page::Inventory {
                     self.resume_menu();
@@ -748,6 +855,7 @@ impl Engine {
     }
     fn menu_action<G: Game>(&mut self, game: &mut G, a: Action) {
         match a {
+            Action::Game(id) => game.menu_button(self, id),
             Action::Page(p) => {
                 self.menu.page(p);
                 if p == Page::Saves {
@@ -1202,6 +1310,51 @@ mod tests {
         let (_, [x, y, w, h]) = *e.menu.hits.iter().find(|(a, _)| *a == action).expect("visible button");
         e.menu_pointer(Some(Vec2::new(x + w / 2.0, y + h / 2.0)));
         e.menu_click(&mut ());
+    }
+
+    #[test]
+    fn stamps_allow_empty_space_but_never_fill_the_player() {
+        let mut e = scene();
+        let at = IVec3::new(8, 5, 8);
+        let mut p = Prefab::new(IVec3::new(16, 20, 16));
+        e.player = Some(Player::new(Vec3::new(16.0, 5.0, 16.0)));
+        p.set(IVec3::ZERO, ids::STONE);
+        assert!(!e.stamp_blocked(&p, at));
+        p.set(IVec3::new(8, 1, 8), ids::STONE);
+        assert!(e.stamp_blocked(&p, at));
+        e.fly();
+        assert!(!e.stamp_blocked(&p, at));
+        p.set(e.camera.pos.floor().as_ivec3() - at, ids::STONE);
+        assert!(e.stamp_blocked(&p, at));
+    }
+
+    #[test]
+    fn game_page_pauses_routes_clicks_and_resumes() {
+        struct Journal(u32);
+        impl Game for Journal {
+            fn menu_title(&self) -> Option<&str> {
+                Some("Journal")
+            }
+            fn menu_page(&self, _: &Engine, c: &mut MenuPanel<'_, '_>) {
+                c.button([8, 10, 90, 22], 42, "Track", false);
+            }
+            fn menu_button(&mut self, _: &mut Engine, id: u32) {
+                self.0 = id;
+            }
+        }
+        let mut e = scene();
+        let mut g = Journal(0);
+        e.input.captured = true;
+        assert!(e.menu_key(&mut g, KeyCode::F7, true));
+        assert!(e.game_page_open());
+        e.frame(&mut g, 0.0);
+        let (_, [x, y, w, h]) = *e.menu.hits.iter().find(|(a, _)| *a == Action::Game(42)).unwrap();
+        e.menu_pointer(Some(Vec2::new(x + w / 2.0, y + h / 2.0)));
+        e.menu_click(&mut g);
+        assert_eq!(g.0, 42);
+        assert!(e.menu_key(&mut g, KeyCode::F7, true));
+        assert!(!e.paused());
+        assert!(!e.menu_key(&mut (), KeyCode::F7, true));
     }
 
     #[test]

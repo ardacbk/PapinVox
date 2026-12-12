@@ -56,7 +56,7 @@ pub mod pad;
 pub mod saves;
 pub mod settings;
 
-pub use engine::{draw_loading, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, ViewRequests};
+pub use engine::{draw_loading, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, MenuPanel, ViewRequests};
 pub use gfx::{Gfx, Offscreen};
 pub use winit::event::MouseButton;
 pub use winit::keyboard::KeyCode;
@@ -78,6 +78,27 @@ pub mod prelude {
 
 /// A game: hooks the runtime calls. Every hook has an empty default.
 pub trait Game: 'static {
+    /// In [`run_loading`], request a fresh engine and game at the current
+    /// resolution. The window stays open. Confirm unsaved progress in the
+    /// game before returning a builder as the current world will be dropped.
+    fn take_world(&mut self) -> Option<WorldBuilder<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+    /// Consume a key on the game's page before menu shortcuts (e.g. seed entry).
+    fn menu_input(&mut self, _key: KeyCode) -> bool {
+        false
+    }
+    /// Optional page in the pause menu. Keep the name within ten glyphs.
+    fn menu_title(&self) -> Option<&str> {
+        None
+    }
+    /// Draw the game's page in the pause menu.
+    fn menu_page(&self, _engine: &Engine, _panel: &mut MenuPanel<'_, '_>) {}
+    /// A button on the game's page was activated by mouse, keyboard or pad.
+    fn menu_button(&mut self, _engine: &mut Engine, _id: u32) {}
     /// Once, after the world is built and before the window opens.
     fn start(&mut self, engine: &mut Engine) {
         let _ = engine;
@@ -124,6 +145,9 @@ pub trait Game: 'static {
         let _ = (engine, data);
     }
 }
+
+/// Make a replacement world on the loading thread.
+pub type WorldBuilder<G> = Box<dyn FnOnce() -> (Engine, G) + Send>;
 
 /// No game: the built-in controls only.
 impl Game for () {}
@@ -472,7 +496,7 @@ impl<G: Game> Boot<G> {
     }
 }
 
-impl<G: Game> ApplicationHandler for Boot<G> {
+impl<G: Game + Send> ApplicationHandler for Boot<G> {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if let Some(r) = &mut self.runner {
             return r.resumed(el);
@@ -520,7 +544,26 @@ impl<G: Game> ApplicationHandler for Boot<G> {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if let Some(r) = &mut self.runner {
-            return r.about_to_wait(el);
+            let Some(make) = r.game.take_world() else { return r.about_to_wait(el) };
+            let _ = r.engine.store_settings();
+            let Some(w) = r.win.take() else { return };
+            let pass = papinvox_render::ui::UiPass::new(&w.gfx.device, &w.gfx.queue, w.config.format);
+            self.win = Some((
+                Surfaced {
+                    window: w.window,
+                    surface: w.surface,
+                    config: w.config,
+                    modes: w.modes,
+                    info: w.gfx.adapter_info,
+                    device: w.gfx.device,
+                    queue: w.gfx.queue,
+                },
+                pass,
+            ));
+            self.config = Some(r.config.clone());
+            self.runner = None;
+            self.started = Instant::now();
+            self.job = Some(std::thread::spawn(move || Ok(make())));
         }
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_millis(50)));
         if let Some((s, _)) = &self.win {

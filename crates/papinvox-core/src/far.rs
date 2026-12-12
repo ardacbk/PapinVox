@@ -158,7 +158,8 @@ impl FarLand {
     /// for test-sized landscapes.
     pub fn new(p: &GenParams) -> Option<Self> {
         let size = p.size();
-        (p.scene == Scene::Landscape && !small_world(p)).then(|| Self { p: p.clone(), size: Vec2::new(size.x as f32, size.z as f32) / p.res as f32 })
+        (matches!(p.scene, Scene::Landscape | Scene::Highlands) && !small_world(p))
+            .then(|| Self { p: p.clone(), size: Vec2::new(size.x as f32, size.z as f32) / p.res as f32 })
     }
 
     /// How far (x, z) is outside the world.
@@ -289,6 +290,8 @@ impl FarLand {
             (STONE, STONE)
         } else if h > snow {
             (SNOW, STONE)
+        } else if self.p.scene == Scene::Highlands && h >= 175.0 && self.outside(x, z) < RAMP.0 {
+            (STONE, DIRT)
         } else if h > TREE_LINE && slope > 0.5 {
             (GRAVEL, STONE)
         } else if slope > 0.45 && rocks > 0.72 {

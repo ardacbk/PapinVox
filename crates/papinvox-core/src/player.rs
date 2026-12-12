@@ -155,8 +155,26 @@ impl Player {
         }
     }
 
-    /// The box under the feet (a tenth of a cell thick), to find what the
-    /// player stands on.
+    /// Cells touching the interior of the player, half-open.
+    pub fn occupied_bounds(&self) -> (IVec3, IVec3) {
+        let (lo, hi) = self.body_box();
+        (lo.floor().as_ivec3(), hi.ceil().as_ivec3())
+    }
+
+    /// Test a placement without allocating a list of all brush cells.
+    pub fn overlaps_shape(&self, shape: &crate::world::EditShape) -> bool {
+        let (lo, hi) = self.occupied_bounds();
+        let (a, b) = shape.bounds();
+        if !lo.max(a).cmplt(hi.min(b)).all() {
+            return false;
+        }
+        if let crate::world::EditShape::Sphere { center, .. } = *shape {
+            // The nearest occupied cell decides sphere/box intersection.
+            return shape.contains(center.clamp(lo, hi - IVec3::ONE));
+        }
+        true
+    }
+
     /// Would any of these cells overlap the player's body? (Placement guard;
     /// touching a face from outside does not count.)
     pub fn overlaps_cells(&self, cells: &[IVec3]) -> bool {
@@ -172,6 +190,7 @@ impl Player {
         self.bounds(self.pos)
     }
 
+    /// The thin box under the feet used to find what the player stands on.
     pub fn feet_box(&self) -> (Vec3, Vec3) {
         let (a, b) = self.bounds(self.pos);
         (Vec3::new(a.x, a.y - 0.1 * crate::res() as f32, a.z), Vec3::new(b.x, a.y, b.z))
@@ -398,6 +417,12 @@ mod tests {
         assert!(!p.overlaps_cells(&c(23, 27, 20)), "on the head: only touches");
         assert!(!p.overlaps_cells(&c(16, 12, 20)), "beside the body");
         assert!(!p.overlaps_cells(&c(20, 9, 20)), "under the feet");
+        for x in -2..40 {
+            let center = IVec3::new(x, 7, 17);
+            for shape in [EditShape::Cell(center), EditShape::Box { min: center, max: center + IVec3::splat(6) }, EditShape::Sphere { center, radius: 5.5 }] {
+                assert_eq!(p.overlaps_shape(&shape), p.overlaps_cells(&shape.cells()));
+            }
+        }
     }
 
     /// In a deep pool the player sinks slowly, swims up with jump held and

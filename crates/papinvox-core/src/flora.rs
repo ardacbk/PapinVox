@@ -1589,8 +1589,13 @@ impl Prim {
         // be tested: the leaf test there fails on its first line)
         let mut state = vec![OUT; (d.x * d.y * d.z) as usize];
         let mut spans = vec![(0u16, 0u16); (d.y * d.z) as usize];
-        for z in 0..d.z {
-            for y in 0..d.y {
+        // Walks only approach home. A column clipping a crown needs no
+        // spans beyond the box enclosing the requested cells and home.
+        let (wlo, whi) = (want_lo.max(lo), want_hi.min(self.hi));
+        let first = wlo.min(home) - lo;
+        let end = whi.max(home + IVec3::ONE) - lo;
+        for z in first.z..end.z {
+            for y in first.y..end.y {
                 let Some((x0, x1)) = self.leaf_row(lo.y + y, lo.z + z) else { continue };
                 let row = (d.x * (y + d.y * z)) as usize;
                 let (x0, x1) = ((x0 - lo.x).clamp(0, d.x) as usize, (x1 - lo.x).clamp(0, d.x) as usize);
@@ -1605,7 +1610,6 @@ impl Prim {
         *hs = if hs.0 >= hs.1 { (hx, hx + 1) } else { (hs.0.min(hx), hs.1.max(hx + 1)) };
         let mut path = vec![];
         // the cells wanted that may be in: those of the rows' spans
-        let (wlo, whi) = (want_lo.max(lo), want_hi.min(self.hi));
         let sp = &spans;
         let want = (wlo.z..whi.z).flat_map(|z| {
             (wlo.y..whi.y).flat_map(move |y| {
@@ -1614,23 +1618,32 @@ impl Prim {
             })
         });
         for q in want {
-            if at(q).is_none_or(|k| state[k] != UNKNOWN) {
+            let mut k = at(q)?;
+            if state[k] != UNKNOWN {
                 continue;
             }
             let mut p = q;
             // walk as material_at does until a cell already known
             path.clear();
             let end = loop {
-                let k = at(p)?;
                 if state[k] != UNKNOWN {
                     break state[k];
+                }
+                // A known gap towards the centre excludes this cell too.
+                // Each step stays in the box, so use its linear stride.
+                let step = step_home(home - p);
+                let next = (k as i32 + step.x + d.x * (step.y + d.y * step.z)) as usize;
+                if state[next] == OUT {
+                    state[k] = OUT;
+                    break OUT;
                 }
                 if !test.has(p.as_vec3() + Vec3::splat(0.5)) {
                     state[k] = OUT;
                     break OUT;
                 }
                 path.push(k);
-                p += step_home(home - p);
+                p += step;
+                k = next;
             };
             for &k in &path {
                 state[k] = end;

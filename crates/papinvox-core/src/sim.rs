@@ -1416,7 +1416,7 @@ pub fn check_save_header(text: &str) -> Result<u32, String> {
     let t: Vec<&str> = line.split_whitespace().collect();
     let seed: u32 = t.get(2).and_then(|v| v.parse().ok()).ok_or("cannot read the seed in the header")?;
     let ver: u32 = t.get(3).and_then(|v| v.strip_prefix("gen-v")).and_then(|v| v.parse().ok()).ok_or("cannot read the generator version in the header")?;
-    if ver != crate::gen::GENERATOR_VERSION {
+    if !matches!(ver, 7 | crate::gen::GENERATOR_VERSION) {
         return Err(format!("unsupported save: generator v{ver}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
     }
     // edits are stored in cells, so a save only replays at its own voxel size (absent = 10 cm)
