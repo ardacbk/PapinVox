@@ -10,10 +10,6 @@ importance.
   start-up, but the built-in generators and the palette table of the
   MagicaVoxel scenes only know the built-in ones (a game's own `Generator`
   can use them, and `VoxScene::import` registers a model's own).
-- **Generators that decorate across chunks.** A registered `Generator`
-  makes one chunk at a time; trees, bridges and other structures that span
-  chunks need a second, deterministic pass (the built-in landscape does this
-  with its flora list).
 - **Per-world resolution.** The voxel size is process-wide (`set_res`). It
   should belong to the world, so that one process can hold worlds of
   different sizes and tests need no separate binaries.

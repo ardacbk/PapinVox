@@ -320,20 +320,20 @@ fn record_hash(words: &[u32]) -> u64 {
 }
 
 /// One brick encoded for the GPU: a plain entry, or a packed record to place.
-enum Encoded {
+enum Encoded<T> {
     Entry(u32),
-    Record(Box<[u32]>),
+    Record(T),
 }
 
-fn encode_brick(brick: Option<&Brick>) -> Encoded {
+fn encode_brick<T>(brick: Option<&Brick>, record: impl FnOnce(&[u32]) -> T) -> Encoded<T> {
     match brick {
         None | Some(Brick::Empty) => Encoded::Entry(0),
         Some(Brick::Uniform(m)) => Encoded::Entry(UNIFORM_BIT | *m as u32),
-        Some(Brick::Packed(p)) => Encoded::Record(PackedBrick::with_density(&p.words)),
+        Some(Brick::Packed(p)) => Encoded::Record(record(&p.words)),
         Some(Brick::Mixed(d)) => match PackedBrick::pack(d) {
             Packed::Empty => Encoded::Entry(0),
             Packed::Uniform(m) => Encoded::Entry(UNIFORM_BIT | m as u32),
-            Packed::Mixed(p) => Encoded::Record(PackedBrick::with_density(&p.words)),
+            Packed::Mixed(p) => Encoded::Record(record(&p.words)),
         },
     }
 }
@@ -430,17 +430,25 @@ impl GpuGrid {
         let gd = g.gdims;
         let aligned = origin_brick % GROUP == IVec3::ZERO;
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(gd.z.max(1) as usize);
-        type Built = (u32, Vec<(usize, Encoded)>);
+        struct Record {
+            hash: u64,
+            start: usize,
+            len: usize,
+        }
+        type Built = (u32, Vec<(usize, Encoded<Record>)>);
         let emitters = crate::material::emitters();
         let emitters = &emitters;
         let mut found: Vec<Vec<(IVec3, BrickLight)>> = vec![];
-        let mut parts: Vec<Vec<Built>> = std::thread::scope(|sc| {
+        let mut slabs = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
                 .map(|t| {
                     sc.spawn(move || {
-                        let mut out: Vec<Built> = vec![];
+                        let mut slabs = vec![];
                         let mut lights = vec![];
                         for gz in (t as i32..gd.z).step_by(threads) {
+                            let mut out: Vec<Built> = vec![];
+                            let mut words = Vec::new();
+                            let mut records = 0;
                             for gy in 0..gd.y {
                                 for gx in 0..gd.x {
                                     let gi = (gx + gy * gd.x + gz * gd.x * gd.y) as u32;
@@ -474,7 +482,17 @@ impl GpuGrid {
                                             if let Some(light) = brick.and_then(|b| brick_light(b, l * BRICK, emitters)) {
                                                 lights.push((l, light));
                                             }
-                                            bricks.push((k, encode_brick(brick)));
+                                            // One allocation stream per slab. Hash the final GPU
+                                            // words while they are hot on the encoding thread.
+                                            let b = encode_brick(brick, |src| {
+                                                let start = words.len();
+                                                words.extend_from_slice(src);
+                                                let dst = &mut words[start..];
+                                                PackedBrick::set_density(dst);
+                                                records += 1;
+                                                Record { hash: record_hash(dst), start, len: dst.len() }
+                                            });
+                                            bricks.push((k, b));
                                         }
                                     }
                                     let first = match bricks.first() {
@@ -491,43 +509,47 @@ impl GpuGrid {
                                     }
                                 }
                             }
+                            slabs.push((gz, out, words, records));
                         }
-                        (out, lights)
+                        (slabs, lights)
                     })
                 })
                 .collect();
             hs.into_iter()
-                .map(|h| {
+                .flat_map(|h| {
                     let (out, lights) = h.join().expect("grid build thread");
                     found.push(lights);
                     out
                 })
-                .collect()
+                .collect::<Vec<_>>()
         });
         g.lights = found.into_iter().flatten().collect();
-        let mut all: Vec<Built> = parts.drain(..).flatten().collect();
-        all.sort_unstable_by_key(|b| b.0);
-        for (gi, bricks) in all {
-            if bricks.len() == 1 && bricks[0].0 == 0 && matches!(bricks[0].1, Encoded::Entry(_)) && g.group_bricks_in_grid(gi) > 1 {
-                // collapsed uniform group
-                if let Encoded::Entry(e) = bricks[0].1 {
-                    g.groups[gi as usize] = e;
-                }
-                continue;
-            }
-            let mut page = [0u32; PAGE];
-            for (k, b) in bricks {
-                page[k] = match b {
-                    Encoded::Entry(e) => e,
-                    Encoded::Record(words) => {
-                        let li = g.brick_li(gi, k);
-                        let (off, _, _) = g.acquire(&words);
-                        g.alloc.insert(li, (off, words.len() as u32));
-                        off + 1
+        slabs.sort_unstable_by_key(|s| s.0);
+        g.alloc.reserve(slabs.iter().map(|s| s.3).sum());
+        for (_, groups, data, _) in slabs {
+            for (gi, bricks) in groups {
+                if bricks.len() == 1 && bricks[0].0 == 0 && matches!(bricks[0].1, Encoded::Entry(_)) && g.group_bricks_in_grid(gi) > 1 {
+                    // collapsed uniform group
+                    if let Encoded::Entry(e) = bricks[0].1 {
+                        g.groups[gi as usize] = e;
                     }
-                };
+                    continue;
+                }
+                let mut page = [0u32; PAGE];
+                for (k, b) in bricks {
+                    page[k] = match b {
+                        Encoded::Entry(e) => e,
+                        Encoded::Record(r) => {
+                            let li = g.brick_li(gi, k);
+                            let words = &data[r.start..r.start + r.len];
+                            let (off, _, _) = g.acquire_hashed(words, r.hash);
+                            g.alloc.insert(li, (off, words.len() as u32));
+                            off + 1
+                        }
+                    };
+                }
+                g.place_page(gi as usize, &page);
             }
-            g.place_page(gi as usize, &page);
         }
         g
     }
@@ -631,7 +653,10 @@ impl GpuGrid {
     /// A terrain record with these words: an existing one (one more user) or
     /// a new one. Returns (offset, pool grew, new record to upload).
     fn acquire(&mut self, words: &[u32]) -> (u32, bool, bool) {
-        let h = record_hash(words);
+        self.acquire_hashed(words, record_hash(words))
+    }
+
+    fn acquire_hashed(&mut self, words: &[u32], h: u64) -> (u32, bool, bool) {
         let len = words.len();
         if let Some(offs) = self.shared.get(&h) {
             if let Some(&o) = offs.iter().find(|&&o| self.pool.get(o as usize..o as usize + len) == Some(words)) {
@@ -928,7 +953,7 @@ impl GpuGrid {
             self.lights_revision += 1;
         }
         let li = (local.x + local.y * self.dims.x + local.z * self.dims.x * self.dims.y) as u32;
-        let entry = match encode_brick(brick) {
+        let entry = match encode_brick(brick, PackedBrick::with_density) {
             Encoded::Entry(e) => {
                 self.release(li);
                 e

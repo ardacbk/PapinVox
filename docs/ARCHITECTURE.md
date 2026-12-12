@@ -119,6 +119,13 @@ and version rather than the slot, and refuse a version that differs.
 `chunk_from_fn` asks once per brick whether it is uniform (air above the
 ground, plain rock) and hands what it worked out to the per-cell function.
 
+For structures crossing chunk boundaries, implement `Generator::decorations`.
+Return a list of `(EditShape, MaterialId)` pairs in global cells from the
+seed and parameters. The engine groups these by chunk and draws them in
+list order over the base terrain. A later shape replaces an earlier one,
+including when its material is air. Regenerating a single chunk on load
+applies the same list. Bump the custom generator's version when changing it.
+
 `prefab.rs` copies boxes of cells out of the world (`Prefab::extract`), turns
 and mirrors them and writes `.vxp` files with material keys.
 `Command::Stamp` writes one back; `Command::Explode` blows cells out by their
@@ -136,11 +143,13 @@ The land made from parameters can be kept on disk between starts
 (`cache.rs`: chunks as in saves, LZ4-compressed, checksummed). The app's
 `land_cache` keeps the world and the first view's coarse levels in the
 system cache folder (`PAPINVOX_CACHE` names another, `0` turns it off),
-at most 400 MB, the least recently used files going first. The key holds
+at most 400 MiB, the least recently used cache files going first. Oversized
+entries are skipped. The key includes registered material keys, the custom
+generator's key and version when present,
 the parameters, the generator, catalog and save format versions and the
-build of the program (its length and time), so another build never reads
-it; a file that does not match is ignored and the land made again. At 2.5
-cm a second start reaches the first view in about 6 s instead of 24-28 s.
+build of the program (its length and time). A mismatch or a damaged
+revision, chunk table or level window causes regeneration. Cache formats
+are independent of checkpoint formats.
 
 ## Saves
 
@@ -158,6 +167,11 @@ read.
 `papinvox-render` keeps a GPU copy of the grid (`raycast::GpuGrid`): a two-level
 index (groups of 4³ bricks, then bricks) and a pool of packed bricks. After
 each tick only the bricks that changed are uploaded.
+
+During initial grid construction, workers pack and hash records in buffers
+per Z slab. Merging slabs in order keeps the pool layout reproducible.
+Run `cargo run --release -p papinvox-core --example startup` to time world
+generation and three grid builds at 2.5 cm and compare their hashes.
 
 A frame:
 

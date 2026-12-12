@@ -168,8 +168,12 @@ impl PackedBrick {
     /// A copy of the record with its density in the header (see [`DENSITY_SHIFT`]).
     pub fn with_density(words: &[u32]) -> Box<[u32]> {
         let mut w: Box<[u32]> = words.into();
-        w[HEADER_WORD] = (w[HEADER_WORD] & !(0x3FF << DENSITY_SHIFT)) | (Self::solid_count(words) << DENSITY_SHIFT);
+        Self::set_density(&mut w);
         w
+    }
+
+    pub(crate) fn set_density(words: &mut [u32]) {
+        words[HEADER_WORD] = (words[HEADER_WORD] & !(0x3FF << DENSITY_SHIFT)) | (Self::solid_count(words) << DENSITY_SHIFT);
     }
 
     /// Whether material `m` can occur in this brick: exact from the palette,

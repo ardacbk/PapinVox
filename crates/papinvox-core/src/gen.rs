@@ -6,7 +6,7 @@
 use crate::flora::Flora;
 use crate::material::ids::*;
 use crate::rng::{fbm, hash2};
-use crate::world::{Brick, Chunk, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
+use crate::world::{Brick, Chunk, EditShape, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::IVec3;
 
 pub const GENERATOR_VERSION: u32 = 7; // v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
@@ -67,6 +67,57 @@ pub trait Generator: Send + Sync {
     /// The chunk at chunk coordinates `c` (its cells start at `c * CHUNK`).
     /// [`chunk_from_fn`] builds one from a function of the cell.
     fn chunk(&self, p: &GenParams, c: IVec3) -> Chunk;
+
+    /// Structures spanning chunks, in global cells, drawn over the base
+    /// terrain in list order. Air carves holes. Return the same list for
+    /// the same parameters even when only one chunk is regenerated.
+    /// Raise the generator's version when its decorations change.
+    fn decorations(&self, _p: &GenParams) -> Vec<(EditShape, MaterialId)> {
+        Vec::new()
+    }
+}
+
+/// Bin shapes once per request. Each worker only writes its own chunk,
+/// including when a save asks for a subset of the original terrain.
+fn decoration_bins(p: &GenParams, g: &dyn Generator) -> crate::fasthash::FastMap<IVec3, Vec<(EditShape, MaterialId)>> {
+    let mut bins = crate::fasthash::FastMap::default();
+    for (shape, material) in g.decorations(p) {
+        let (min, max) = shape.bounds();
+        let lo = min.max(IVec3::ZERO);
+        let hi = max.min(p.chunks * CHUNK);
+        if !lo.cmplt(hi).all() {
+            continue;
+        }
+        let first = lo / CHUNK;
+        let last = (hi - IVec3::ONE) / CHUNK;
+        for z in first.z..=last.z {
+            for y in first.y..=last.y {
+                for x in first.x..=last.x {
+                    bins.entry(IVec3::new(x, y, z)).or_insert_with(Vec::new).push((shape, material));
+                }
+            }
+        }
+    }
+    bins
+}
+
+fn decorate(chunk: &mut Chunk, origin: IVec3, shapes: &[(EditShape, MaterialId)]) {
+    for &(shape, material) in shapes {
+        let (min, max) = shape.bounds();
+        let lo = min.max(origin);
+        let hi = max.min(origin + IVec3::splat(CHUNK));
+        for z in lo.z..hi.z {
+            for y in lo.y..hi.y {
+                for x in lo.x..hi.x {
+                    let q = IVec3::new(x, y, z);
+                    if shape.contains(q) {
+                        chunk.set(q - origin, material);
+                    }
+                }
+            }
+        }
+    }
+    chunk.compact();
 }
 
 static GENERATORS: std::sync::RwLock<Vec<std::sync::Arc<dyn Generator>>> = std::sync::RwLock::new(Vec::new());
@@ -722,7 +773,17 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
     if let Scene::Custom { .. } = p.scene {
         // chunks are independent: made on all cores, returned in the order asked
         let g = generator(p.scene)?;
-        let chunks = par_map(coords, |&c| g.chunk(p, c));
+        if coords.is_empty() {
+            return Some(Vec::new());
+        }
+        let bins = decoration_bins(p, g.as_ref());
+        let chunks = par_map(coords, |&c| {
+            let mut chunk = g.chunk(p, c);
+            if let Some(shapes) = bins.get(&c) {
+                decorate(&mut chunk, c * CHUNK, shapes);
+            }
+            chunk
+        });
         return Some(coords.iter().copied().zip(chunks).collect());
     }
     if p.scene != Scene::Landscape {

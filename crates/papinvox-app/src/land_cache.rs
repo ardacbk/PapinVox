@@ -67,12 +67,16 @@ fn build_id() -> Vec<u8> {
 
 /// The key of the world made from `p` by this build.
 pub fn world_key(p: &GenParams) -> u64 {
+    let generator = papinvox_core::gen::generator(p.scene);
+    let identity = generator.as_ref().map(|g| (g.key(), g.version()));
     cache::key(&[
         b"world",
         &papinvox_core::gen::GENERATOR_VERSION.to_le_bytes(),
         &papinvox_core::material::CATALOG_VERSION.to_le_bytes(),
         &papinvox_core::save::FORMAT_VERSION.to_le_bytes(),
         format!("{p:?}").as_bytes(),
+        format!("{identity:?}").as_bytes(),
+        format!("{:?}", papinvox_core::material::registered_keys()).as_bytes(),
         &build_id(),
     ])
 }
@@ -93,4 +97,35 @@ pub fn world(p: &GenParams, generate: impl FnOnce() -> World) -> (World, Option<
     let w = generate();
     let snapshot = std::sync::Arc::new(w.snapshot());
     (w, Some(LandCache { store, world_key: key, revision: snapshot.revision, unwritten: Some(snapshot) }), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use papinvox_core::gen::{register_generator, Generator};
+    use papinvox_core::glam::IVec3;
+    use papinvox_core::world::Chunk;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn same_slot_with_new_generator_version_misses_cache() {
+        struct Terrain;
+        static VERSION: AtomicU32 = AtomicU32::new(1);
+        impl Generator for Terrain {
+            fn key(&self) -> &str {
+                "cache_test_terrain"
+            }
+            fn version(&self) -> u32 {
+                VERSION.load(Ordering::Relaxed)
+            }
+            fn chunk(&self, _: &GenParams, _: IVec3) -> Chunk {
+                Chunk::default()
+            }
+        }
+        let p = GenParams::custom(register_generator(Terrain).unwrap(), 7, IVec3::ONE, 1);
+        let original = world_key(&p);
+        assert_eq!(original, world_key(&p));
+        VERSION.store(2, Ordering::Relaxed);
+        assert_ne!(original, world_key(&p));
+    }
 }

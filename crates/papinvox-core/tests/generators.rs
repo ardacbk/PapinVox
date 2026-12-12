@@ -6,7 +6,7 @@ use papinvox_core::glam::IVec3;
 use papinvox_core::material::ids::*;
 use papinvox_core::save::{read_checkpoint, read_checkpoint_with, write_checkpoint};
 use papinvox_core::sim::{Command, Sim};
-use papinvox_core::world::{Chunk, EditShape, AIR, CHUNK};
+use papinvox_core::world::{Chunk, EditShape, MaterialId, AIR, CHUNK};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Stone up to a height that rises with x, a cave of air through it along x,
@@ -20,6 +20,13 @@ impl Generator for Ridge {
     }
     fn version(&self) -> u32 {
         VERSION.load(Ordering::Relaxed)
+    }
+    fn decorations(&self, _: &GenParams) -> Vec<(EditShape, MaterialId)> {
+        vec![
+            (EditShape::Box { min: IVec3::new(-2, 30, 31), max: IVec3::new(67, 34, 34) }, BRICK),
+            (EditShape::Sphere { center: IVec3::splat(32), radius: 2.0 }, STONE),
+            (EditShape::Cell(IVec3::splat(32)), AIR),
+        ]
     }
     fn chunk(&self, p: &GenParams, c: IVec3) -> Chunk {
         let h = |x: i32| 20 + x / 8;
@@ -67,6 +74,15 @@ fn a_registered_generator_builds_saves_and_refuses_another_version() {
     assert_eq!(world.material(IVec3::new(80, 29, 5)), STONE, "the ground rises with x");
     assert_eq!(world.material(IVec3::new(30, 8, 40)), AIR, "the cave");
     assert_eq!(world.material(IVec3::new(32, 24, 32)), BRICK);
+    assert_eq!(world.material(IVec3::new(0, 31, 31)), BRICK);
+    assert_eq!(world.material(IVec3::new(66, 33, 33)), BRICK);
+    assert_eq!(world.material(IVec3::new(67, 33, 33)), AIR);
+    assert_eq!(world.material(IVec3::splat(31)), STONE);
+    assert_eq!(world.material(IVec3::splat(32)), AIR);
+    for c in [IVec3::ONE, IVec3::ZERO, IVec3::new(2, 1, 1)] {
+        let part = generate_chunks(&p, &[c]).unwrap().pop().unwrap().1;
+        assert_eq!(papinvox_core::save::chunk_to_bytes(&part), papinvox_core::save::chunk_to_bytes(world.chunk(c).unwrap()));
+    }
     // chunk by chunk, in any order, the same as the whole world
     let coords = [IVec3::new(2, 0, 1), IVec3::new(0, 1, 0), IVec3::new(1, 0, 2)];
     for (c, ch) in generate_chunks(&p, &coords).unwrap() {
