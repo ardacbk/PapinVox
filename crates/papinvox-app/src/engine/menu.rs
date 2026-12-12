@@ -791,7 +791,7 @@ impl Engine {
                 },
             ),
             Tool::Ignite => ("Fire".into(), "Click to ignite".into()),
-            Tool::Water => ("Water jet".into(), "L: Jet  R: Fill  Shift+R: Drain".into()),
+            Tool::Water => ("Water jet".into(), "LMB jet  RMB fill  Shift+RMB drain".into()),
             Tool::Blast => ("Blast".into(), "Left: blast  Right: split body".into()),
             Tool::Paint => (material_name(id), format!("Paint {}   Left: paint   Right: pick", 2 * self.controls.brush + 1)),
             Tool::Select => match marked {
@@ -933,7 +933,8 @@ impl Engine {
         } else if self.draining() || h.normal == IVec3::ZERO {
             None
         } else {
-            Some(h.cell + h.normal)
+            let world = if self.sim.world.is_loaded(h.cell) { &self.sim.world } else { &self.near.as_ref()?.world };
+            papinvox_core::water::pump_outlet(world, h.cell, h.normal)
         }
     }
 

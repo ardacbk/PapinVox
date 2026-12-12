@@ -322,6 +322,23 @@ fn open(world: &World, s: IVec3) -> bool {
     2 * open_count(world, s, r) >= r * r * r
 }
 
+/// Find the first open water sub-cell against a picked face. On fine
+/// grids the first empty voxel can still belong to a mostly solid floor.
+/// Never skip across a thin wall or reach beyond one 10 cm sub-cell.
+pub fn pump_outlet(world: &World, cell: IVec3, normal: IVec3) -> Option<IVec3> {
+    let r = crate::res();
+    for i in 1..=r {
+        let p = cell + normal * i;
+        if !open_cell(world, p) {
+            return None;
+        }
+        if open(world, p.div_euclid(IVec3::splat(r))) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Display writes for sub-cell `s` (r³ cells, always inside one brick):
 /// `want = Some(m)` sets every open cell to `m`; `None` clears WATER cells.
 /// Empty and uniform bricks are decided without visiting their cells.

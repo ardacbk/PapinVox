@@ -8,6 +8,32 @@ use papinvox_core::player::Player;
 
 const R: i32 = 4;
 
+#[test]
+fn pump_outlet_handles_every_floor_alignment_and_stops_at_a_thin_lid() {
+    use papinvox_core::{
+        glam::IVec3,
+        material::ids::STONE,
+        water::{pump_outlet, Water},
+        world::World,
+    };
+    papinvox_core::set_res(R);
+    for y in 8..16 {
+        let mut world = World::with_chunks(IVec3::ONE);
+        world.fill_box(IVec3::ZERO, IVec3::new(32, y + 1, 32), STONE);
+        let floor = IVec3::new(16, y, 16);
+        let nozzle = pump_outlet(&world, floor, IVec3::Y).unwrap();
+        assert!(nozzle.y > y && nozzle.y <= y + R);
+        let mut water = Water::from_world(&world);
+        assert!(water.pump(&world, nozzle, false) > 0);
+        assert!(water.balanced());
+        if y == 14 {
+            assert_eq!(nozzle.y, 16);
+            world.fill_box(IVec3::new(0, 16, 0), IVec3::new(32, 17, 32), STONE);
+            assert_eq!(pump_outlet(&world, floor, IVec3::Y), None);
+        }
+    }
+}
+
 /// When the last majority collider voxel disappears, a large thin piece
 /// switches to all its occupied 10 cm cells. Later cuts patch that shape.
 #[test]
