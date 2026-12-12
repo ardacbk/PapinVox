@@ -585,6 +585,8 @@ impl Sim {
                         let cs = self.world.write_cells(&writes);
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
+                        // undoing the undo brings the edit back
+                        self.history.insert(*op_id, UndoRuns::new(&cs.runs));
                         edit_us += lap(&mut t);
                         let detach = self.spawn_detached(&cs);
                         support_us += lap(&mut t);

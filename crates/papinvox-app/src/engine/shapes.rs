@@ -1,0 +1,453 @@
+//! Two-click shape tools (line, box, room, ball), the fill tool, and undo
+//! and redo. Every gesture is made of ordinary edits and stamps, so saves
+//! and replays know nothing about it, and is undone in one step.
+
+use super::menu::Tool;
+use super::*;
+
+/// Largest shape a tool makes, in cells of its box.
+const MAX_SHAPE_CELLS: i64 = 24_000_000;
+/// Largest fill, in cells.
+const MAX_FILL_CELLS: usize = 1_500_000;
+/// Half the width of the area a fill looks at, metres.
+const FILL_REACH_M: f32 = 6.0;
+
+/// What the last undos can bring back, and which edits belong together.
+#[derive(Default)]
+pub(super) struct Edits {
+    /// Op ids of the undos made last, one entry for each gesture.
+    redo: Vec<Vec<u64>>,
+    /// History length after the last undo or redo: an edit made since
+    /// (also one a game pushed itself) ends what can be redone.
+    redo_len: usize,
+    /// Gestures of several ops, by the id of their last one (the one in
+    /// [`Engine::history`]), oldest op first.
+    groups: std::collections::HashMap<u64, Vec<u64>>,
+}
+
+impl Edits {
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The first click of a shape tool.
+#[derive(Clone, Copy)]
+pub(super) struct Anchor {
+    /// Centre of the brush-sized cube at this end.
+    at: IVec3,
+    dig: bool,
+    /// How far it was from the eye, cells: where the second point floats
+    /// when the crosshair is on the sky.
+    distance: f32,
+}
+
+fn cube(center: IVec3, r: i32) -> (IVec3, IVec3) {
+    (center - IVec3::splat(r), center + IVec3::splat(r + 1))
+}
+
+fn volume((lo, hi): (IVec3, IVec3)) -> i64 {
+    let d = (hi - lo).as_i64vec3();
+    d.x * d.y * d.z
+}
+
+/// A line of brush cubes from `a` to `b` as boxes: one for each step across
+/// its longest axis, so a level or upright line is a single box.
+fn line_boxes(a: IVec3, b: IVec3, r: i32) -> Vec<(IVec3, IVec3)> {
+    let d = b - a;
+    let n = d.abs().max_element();
+    let at = |i: i32| if n == 0 { a } else { a + (d.as_vec3() * (i as f32 / n as f32)).round().as_ivec3() };
+    let long = if d.x.abs() == n {
+        IVec3::X
+    } else if d.y.abs() == n {
+        IVec3::Y
+    } else {
+        IVec3::Z
+    };
+    let across = |p: IVec3| p * (IVec3::ONE - long);
+    let mut out = vec![];
+    let mut from = a;
+    let mut last = a;
+    for i in 1..=n {
+        let p = at(i);
+        if across(p) != across(last) {
+            out.push((from, last));
+            from = p;
+        }
+        last = p;
+    }
+    out.push((from, last));
+    out.into_iter().map(|(p, q)| (p.min(q) - IVec3::splat(r), p.max(q) + IVec3::splat(r + 1))).collect()
+}
+
+/// Floor, four walls and roof of the box, `t` cells thick; the whole box
+/// when nothing would be left inside.
+fn room_boxes((lo, hi): (IVec3, IVec3), t: i32) -> Vec<(IVec3, IVec3)> {
+    if (hi - lo).min_element() <= 2 * t {
+        return vec![(lo, hi)];
+    }
+    let b = |x0, y0, z0, x1, y1, z1| (IVec3::new(x0, y0, z0), IVec3::new(x1, y1, z1));
+    vec![
+        b(lo.x, lo.y, lo.z, hi.x, lo.y + t, hi.z),
+        b(lo.x, lo.y + t, lo.z, lo.x + t, hi.y - t, hi.z),
+        b(hi.x - t, lo.y + t, lo.z, hi.x, hi.y - t, hi.z),
+        b(lo.x + t, lo.y + t, lo.z, hi.x - t, hi.y - t, lo.z + t),
+        b(lo.x + t, lo.y + t, hi.z - t, hi.x - t, hi.y - t, hi.z),
+        b(lo.x, hi.y - t, lo.z, hi.x, hi.y, hi.z),
+    ]
+}
+
+impl Tool {
+    /// Does the tool take two clicks?
+    pub(super) fn is_shape(self) -> bool {
+        matches!(self, Self::Line | Self::Box | Self::Room | Self::Ball)
+    }
+}
+
+impl Engine {
+    /// Make the ops pushed to [`Engine::history`] since it was `mark` long
+    /// one step for undo.
+    pub(super) fn group_since(&mut self, mark: usize) {
+        if self.history.len() > mark + 1 {
+            let ops = self.history.split_off(mark);
+            let last = ops[ops.len() - 1];
+            self.history.push(last);
+            self.edits.groups.insert(last, ops);
+        }
+    }
+
+    /// Take back the last edit in [`Engine::history`] (every part of it,
+    /// for a shape made of several); false when there is none.
+    /// [`Engine::redo_last`] brings it back.
+    pub fn undo_last(&mut self) -> bool {
+        if self.history.len() != self.edits.redo_len {
+            self.edits.redo.clear();
+        }
+        let Some(last) = self.history.pop() else {
+            self.status = "Nothing to undo".into();
+            return false;
+        };
+        let ops = self.edits.groups.remove(&last).unwrap_or_else(|| vec![last]);
+        let undone = ops.into_iter().rev().map(|op| self.undo(op)).collect();
+        self.edits.redo.push(undone);
+        self.edits.redo_len = self.history.len();
+        self.status = "Edit undone".into();
+        true
+    }
+
+    /// Bring back what [`Engine::undo_last`] took back last, unless
+    /// something was edited since; false when there is nothing.
+    pub fn redo_last(&mut self) -> bool {
+        if self.history.len() != self.edits.redo_len {
+            self.edits.redo.clear();
+        }
+        let Some(undone) = self.edits.redo.pop() else {
+            self.status = "Nothing to redo".into();
+            return false;
+        };
+        // an undo is recorded like an edit: undoing it is the redo
+        let mark = self.history.len();
+        for op in undone.into_iter().rev() {
+            let id = self.undo(op);
+            self.history.push(id);
+        }
+        self.group_since(mark);
+        self.edits.redo_len = self.history.len();
+        self.status = "Edit redone".into();
+        true
+    }
+
+    /// Where a click of a shape tool lands: the centre of the brush cube on
+    /// the surface (in it when digging), or in the air, once the first point
+    /// is set, as far away as that one.
+    fn shape_point(&self, dig: bool) -> Option<(IVec3, f32)> {
+        let r = self.controls.brush.max(0);
+        if let Some(h) = self.pick_unblocked() {
+            return Some((if dig { h.cell } else { h.cell + h.normal * (r + 1) }, h.t));
+        }
+        let t = self.anchor?.distance;
+        Some(((self.camera.pos + self.camera.forward() * t).floor().as_ivec3(), t))
+    }
+
+    /// The box holding both ends of the shape. A room marked out on the
+    /// ground gets walls to stand in.
+    fn shape_bounds(&self, a: IVec3, b: IVec3) -> (IVec3, IVec3) {
+        let r = self.controls.brush.max(0);
+        if self.menu.tool == Tool::Ball {
+            return EditShape::Sphere { center: a, radius: self.ball_radius(a, b) }.bounds();
+        }
+        let ((a0, a1), (b0, b1)) = (cube(a, r), cube(b, r));
+        let (lo, mut hi) = (a0.min(b0), a1.max(b1));
+        if self.menu.tool == Tool::Room {
+            let thick = 2 * (2 * r + 1);
+            if hi.y - lo.y <= thick {
+                hi.y = lo.y + thick + (2.4 * Self::cells_per_metre()).round() as i32;
+            }
+        }
+        (lo, hi)
+    }
+
+    fn ball_radius(&self, a: IVec3, b: IVec3) -> f32 {
+        (b - a).as_vec3().length().max(self.controls.brush.max(0) as f32) + 0.5
+    }
+
+    /// The boxes or ball between two points with the equipped tool.
+    fn shape_parts(&self, a: IVec3, b: IVec3, dig: bool) -> Vec<EditShape> {
+        let r = self.controls.brush.max(0);
+        let boxes = match self.menu.tool {
+            Tool::Ball => return vec![EditShape::Sphere { center: a, radius: self.ball_radius(a, b) }],
+            Tool::Line => line_boxes(a, b, r),
+            Tool::Room if !dig => room_boxes(self.shape_bounds(a, b), 2 * r + 1),
+            _ => vec![self.shape_bounds(a, b)],
+        };
+        boxes.into_iter().map(|(min, max)| EditShape::Box { min, max }).collect()
+    }
+
+    /// A click of a shape tool: the first sets one end, the second makes the
+    /// shape (left digs, right builds). The other button gives up.
+    pub(super) fn shape_click(&mut self, dig: bool) {
+        let Some(first) = self.anchor else {
+            if let Some((at, distance)) = self.shape_point(dig) {
+                self.anchor = Some(Anchor { at, dig, distance });
+                self.status.clear();
+            }
+            return;
+        };
+        if first.dig != dig {
+            self.anchor = None;
+            self.status = "Shape cancelled".into();
+            return;
+        }
+        let Some((b, _)) = self.shape_point(dig) else { return };
+        let Some(material) = self.shape_material(dig) else { return };
+        if volume(self.shape_bounds(first.at, b)) > MAX_SHAPE_CELLS && self.menu.tool != Tool::Line {
+            self.status = "That shape is too large".into();
+            return;
+        }
+        let parts = self.shape_parts(first.at, b, dig);
+        if !dig && parts.iter().any(|s| s.contains(self.camera.pos.floor().as_ivec3()) || self.player.as_ref().is_some_and(|p| p.overlaps_shape(s))) {
+            self.status = "Step clear of the shape".into();
+            return;
+        }
+        let (mark, heard) = (self.history.len(), self.sounds.len());
+        for s in parts {
+            self.edit(s, material);
+            // one sound for the shape, however many parts it has
+            self.sounds.truncate(heard + 1);
+        }
+        self.group_since(mark);
+        self.anchor = None;
+        self.status = format!("{} {}", self.menu.tool.label(), if dig { "dug" } else { "built" });
+    }
+
+    fn shape_material(&mut self, dig: bool) -> Option<MaterialId> {
+        if dig {
+            return Some(AIR);
+        }
+        let m = self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE);
+        if m == ids::WATER {
+            self.status = "Choose a solid material first".into();
+            return None;
+        }
+        Some(m)
+    }
+
+    /// Fill the hollow under the crosshair with the material, level with the
+    /// cell clicked (a pit, a trench, the gap between walls). Refused when
+    /// it has an open side.
+    pub(super) fn fill_click(&mut self) {
+        let Some(material) = self.shape_material(false) else { return };
+        let Some(h) = self.pick_unblocked().filter(|h| h.normal != IVec3::ZERO) else { return };
+        let cells = match self.hollow(h.cell + h.normal) {
+            Ok(cells) => cells,
+            Err(e) => {
+                self.status = e.into();
+                return;
+            }
+        };
+        let eye = self.camera.pos.floor().as_ivec3();
+        if cells.iter().any(|&c| c == eye || self.player.as_ref().is_some_and(|p| p.overlaps_shape(&EditShape::Cell(c)))) {
+            self.status = "Step out of the hollow first".into();
+            return;
+        }
+        // in slabs that fit a prefab each
+        let (lo, hi) = cells.iter().fold((IVec3::MAX, IVec3::MIN), |(a, b), &c| (a.min(c), b.max(c + IVec3::ONE)));
+        let d = hi - lo;
+        let thick = (papinvox_core::prefab::MAX_CELLS as i32 / (d.x * d.y)).max(1);
+        let count = cells.len();
+        let mut slabs: Vec<Prefab> = (0..(d.z + thick - 1) / thick).map(|i| Prefab::new(IVec3::new(d.x, d.y, thick.min(d.z - i * thick)))).collect();
+        for c in cells {
+            let p = c - lo;
+            slabs[(p.z / thick) as usize].set(IVec3::new(p.x, p.y, p.z % thick), material);
+        }
+        let mark = self.history.len();
+        for (i, p) in slabs.into_iter().enumerate() {
+            self.stamp(Arc::new(p), lo + IVec3::Z * (i as i32 * thick));
+        }
+        self.group_since(mark);
+        self.status = format!("Filled {count} cells");
+    }
+
+    /// The air cells joined to `start` no higher than it.
+    fn hollow(&self, start: IVec3) -> Result<Vec<IVec3>, &'static str> {
+        const OPEN: &str = "Not closed: aim lower, or wall the open side";
+        let reach = (FILL_REACH_M * Self::cells_per_metre()) as i32;
+        let side = 2 * reach + 1;
+        let (lo, dims) = (start - IVec3::splat(reach), IVec3::new(side, reach + 1, side));
+        // past the loaded land, the land drawn round the eye stands in
+        let mut seen_chunk: Option<(IVec3, Option<&papinvox_core::world::Chunk>)> = None;
+        let mut solid = |p: IVec3| -> Option<bool> {
+            let c = p.div_euclid(IVec3::splat(CHUNK));
+            let chunk = match seen_chunk {
+                Some((at, ch)) if at == c => ch,
+                _ => {
+                    let ch = self.sim.world.chunk(c).or_else(|| self.near.as_ref().and_then(|l| l.world.chunk(c)));
+                    seen_chunk = Some((c, ch));
+                    ch
+                }
+            };
+            chunk.map(|ch| ch.get(p.rem_euclid(IVec3::splat(CHUNK))) != AIR)
+        };
+        let index = |p: IVec3| {
+            let q = p - lo;
+            ((q.z * dims.y + q.y) * dims.x + q.x) as usize
+        };
+        let mut seen = vec![0u64; (dims.x as usize * dims.y as usize * dims.z as usize).div_ceil(64)];
+        let mut cells = vec![start];
+        seen[index(start) / 64] |= 1 << (index(start) % 64);
+        let mut next = 0;
+        while let Some(&p) = cells.get(next) {
+            next += 1;
+            for step in [IVec3::NEG_Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::Y] {
+                let q = p + step;
+                if q.y > start.y {
+                    continue;
+                }
+                if q.cmplt(lo).any() || q.cmpge(lo + dims).any() {
+                    return Err(OPEN);
+                }
+                let i = index(q);
+                if seen[i / 64] & (1 << (i % 64)) != 0 {
+                    continue;
+                }
+                seen[i / 64] |= 1 << (i % 64);
+                if !solid(q).ok_or(OPEN)? {
+                    if cells.len() >= MAX_FILL_CELLS {
+                        return Err(OPEN);
+                    }
+                    cells.push(q);
+                }
+            }
+        }
+        Ok(cells)
+    }
+
+    /// Name and hint of a shape or fill tool for the line over the bar: what
+    /// to click, or the size so far in metres.
+    pub(super) fn shape_hint(&self) -> String {
+        if self.menu.tool == Tool::Fill {
+            return "Left: dig   Right: fill the hollow".into();
+        }
+        let Some(a) = self.anchor else {
+            return "Left: dig   Right: build   (2 clicks)".into();
+        };
+        let Some((b, _)) = self.shape_point(a.dig) else { return String::new() };
+        let m = papinvox_core::voxel_size_m();
+        let size = match self.menu.tool {
+            Tool::Ball => format!("{:.1} m across", 2.0 * self.ball_radius(a.at, b) * m),
+            Tool::Line => format!("{:.1} m", ((b - a.at).as_vec3().length() + 1.0) * m),
+            _ => {
+                let (lo, hi) = self.shape_bounds(a.at, b);
+                let d = (hi - lo).as_vec3() * m;
+                format!("{:.1} x {:.1} x {:.1} m", d.x, d.y, d.z)
+            }
+        };
+        let (go, stop) = if a.dig { ("Left: dig", "Right") } else { ("Right: build", "Left") };
+        format!("{size}   {go}   {stop}: cancel")
+    }
+
+    /// Outline of the shape the second click would make, or of the brush
+    /// cube the first click would start from.
+    pub(super) fn shape_preview(&mut self) {
+        let r = self.controls.brush.max(0);
+        let color = if self.anchor.is_some_and(|a| a.dig) { [1.0, 0.62, 0.28, 1.0] } else { [0.74, 0.90, 0.52, 1.0] };
+        let Some((b, _)) = self.shape_point(self.anchor.is_some_and(|a| a.dig)) else { return };
+        let Some(first) = self.anchor else {
+            let (lo, hi) = cube(b, r);
+            self.outline_box(lo, hi, color);
+            return;
+        };
+        let a = first.at;
+        match self.menu.tool {
+            Tool::Line => {
+                for end in [a, b] {
+                    let (lo, hi) = cube(end, r);
+                    self.outline_box(lo, hi, color);
+                }
+                // the long edges
+                for i in 0..8 {
+                    let corner = (IVec3::new(i & 1, (i >> 1) & 1, i >> 2) * (2 * r + 1) - IVec3::splat(r)).as_vec3();
+                    self.dotted(a.as_vec3() + corner, b.as_vec3() + corner, color);
+                }
+            }
+            Tool::Ball => {
+                let (c, radius) = (a.as_vec3() + 0.5, self.ball_radius(a, b));
+                for (u, v) in [(Vec3::X, Vec3::Y), (Vec3::X, Vec3::Z), (Vec3::Y, Vec3::Z)] {
+                    let at = |i: i32| {
+                        let (s, k) = (i as f32 * std::f32::consts::TAU / 32.0).sin_cos();
+                        c + (u * k + v * s) * radius
+                    };
+                    for i in 0..32 {
+                        self.dotted(at(i), at(i + 1), color);
+                    }
+                }
+            }
+            _ => {
+                let (lo, hi) = self.shape_bounds(a, b);
+                self.outline_box(lo, hi, color);
+            }
+        }
+    }
+
+    pub(super) fn outline_box(&mut self, lo: IVec3, hi: IVec3, color: [f32; 4]) {
+        let corner = |i: i32| (lo + IVec3::new(i & 1, (i >> 1) & 1, i >> 2) * (hi - lo)).as_vec3();
+        for i in 0..8 {
+            for axis in [1, 2, 4] {
+                if i & axis == 0 {
+                    self.dotted(corner(i), corner(i | axis), color);
+                }
+            }
+        }
+    }
+
+    /// A bounded number of dots along a line in the world, projected after
+    /// temporal AA; the part behind the eye is cut off.
+    fn dotted(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
+        let (f, r, u) = self.camera.basis();
+        let (w, h) = self.ui.size;
+        let mid = Vec2::new(w as f32, h as f32) * 0.5;
+        let focus = mid.y / (self.camera.fov_y * 0.5).tan();
+        let dot = (h as f32 / 360.0).max(1.0);
+        let (mut a, mut b) = (a - self.camera.pos, b - self.camera.pos);
+        let (da, db) = (f.dot(a), f.dot(b));
+        const NEAR: f32 = 0.5;
+        if da < NEAR && db < NEAR {
+            return;
+        }
+        if da < NEAR {
+            a = a.lerp(b, (NEAR - da) / (db - da));
+        } else if db < NEAR {
+            b = b.lerp(a, (NEAR - db) / (da - db));
+        }
+        let project = |d: Vec3| mid + Vec2::new(r.dot(d), -u.dot(d)) * (focus / f.dot(d).max(NEAR * 0.5));
+        let (a, b) = (project(a), project(b));
+        let steps = (a.distance(b) / (dot * 3.0)).ceil().clamp(1.0, 128.0) as i32;
+        for j in 0..=steps {
+            let q = a.lerp(b, j as f32 / steps as f32);
+            if q.cmpge(Vec2::ZERO).all() && q.cmplt(mid * 2.0).all() {
+                self.ui.rect(q.x - 1.0, q.y - 1.0, dot + 2.0, dot + 2.0, [0.10, 0.16, 0.15, 1.0]);
+                self.ui.rect(q.x, q.y, dot, dot, color);
+            }
+        }
+    }
+}

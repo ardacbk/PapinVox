@@ -70,7 +70,9 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Esc | Open the world menu, or resume play. Built-in actions can be changed on the Controls page (Bindings); they are the defaults. |
 | Tab | Open the material inventory. Click a named block to equip it. |
 | F7 | Open or close the Atlas in either landscape |
-| ` (left of 1) | Next tool: brush, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials) |
+| ` (left of 1) | Next tool: brush, line, box, room, ball, fill, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials). With Shift, the one before. |
+| Tools → Line / Box / Room / Ball | Right click both ends to build, or left click both to dig; the other button cancels. The outline and its size in metres follow the crosshair, and over the sky the second point stays as far away as the first. The brush size is the thickness. A room is hollow and gets 2.4 m of headroom when marked out on the ground. A ball goes from its centre to its edge. |
+| Tools → Fill | Right click a cell in a pit, a trench or between walls to fill it level with that cell. An open hollow is refused. |
 | Tools → Fire / Water jet | Click to ignite or hold to spray in the direction of aim |
 | Tools → Box select | Left and right click mark opposite corners. Use Copy box, then Stamp to place the copy. |
 | Settings → Display | Toggle fullscreen or choose a fixed trace size or Auto |
@@ -88,7 +90,7 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | 1–9, mouse wheel | Material: stone, dirt, grass, sand, planks, log, brick, glowstone, water |
 | `[` `]` | Brush radius (0 = single cell) |
 | B | Switch between cube (default in the demo) and sphere brushes |
-| Ctrl+Z | Undo the last edit |
+| Ctrl+Z / Ctrl+Y | Undo the last edit / bring it back (a shape is one step) |
 | K | Support check on placement (blocks placed in mid-air fall) |
 | T / Y | Time of day: half an hour back / on |
 | U | Let the day run (ten minutes a day) / stop the clock |

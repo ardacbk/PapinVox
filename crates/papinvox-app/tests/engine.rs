@@ -1447,8 +1447,10 @@ fn water_poured_past_the_box_flows_and_is_drawn() {
 fn the_key_left_of_one_equips_the_next_tool() {
     let mut e = floor();
     e.controls.pause_menu = true;
-    e.key(&mut (), KeyCode::Backquote, true);
-    assert_eq!(e.status, "Fire equipped");
+    for tool in ["Line", "Box", "Room", "Ball", "Fill", "Fire"] {
+        e.key(&mut (), KeyCode::Backquote, true);
+        assert_eq!(e.status, format!("{tool} equipped"));
+    }
     e.key(&mut (), KeyCode::Backquote, true);
     assert_eq!(e.status, "Water jet equipped");
     // the stamp waits for a copy: past the box select back to the brush
@@ -1456,4 +1458,128 @@ fn the_key_left_of_one_equips_the_next_tool() {
         e.key(&mut (), KeyCode::Backquote, true);
     }
     assert_eq!(e.status, "Brush equipped");
+    // with Shift, the one before
+    e.key(&mut (), KeyCode::ShiftLeft, true);
+    e.key(&mut (), KeyCode::Backquote, true);
+    assert_eq!(e.status, "Box select equipped");
+}
+
+/// Two clicks of a shape tool, looking straight down at (x, z) each time.
+fn two_clicks(e: &mut Engine, button: MouseButton, from: (f32, f32), to: (f32, f32)) {
+    for (x, z) in [from, to] {
+        e.camera = Camera::look_at(Vec3::new(x, 50.0, z), Vec3::new(x, 0.0, z + 0.01), 70.0);
+        e.mouse(&mut (), button, true);
+        e.mouse(&mut (), button, false);
+    }
+    e.step(&mut ());
+}
+
+fn equip(e: &mut Engine, name: &str) {
+    for _ in 0..12 {
+        if e.status == format!("{name} equipped") {
+            return;
+        }
+        e.key(&mut (), KeyCode::Backquote, true);
+    }
+    panic!("no tool {name}");
+}
+
+fn shape_scene() -> Engine {
+    let mut e = floor();
+    e.controls.pause_menu = true;
+    e.controls.brush = 0;
+    e.controls.materials = vec![ids::BRICK, ids::WATER];
+    e.controls.selected = 0;
+    e.input.captured = true;
+    e
+}
+
+#[test]
+fn a_slanted_line_is_one_undo_step_and_comes_back_with_redo() {
+    let mut e = shape_scene();
+    let before = e.sim.world.content_hash();
+    equip(&mut e, "Line");
+    two_clicks(&mut e, MouseButton::Right, (10.5, 10.5), (30.5, 17.5));
+    assert_eq!(e.sim.world.material(IVec3::new(10, 5, 10)), ids::BRICK);
+    assert_eq!(e.sim.world.material(IVec3::new(20, 5, 14)), ids::BRICK);
+    assert_eq!(e.sim.world.material(IVec3::new(30, 5, 17)), ids::BRICK);
+    assert_eq!(e.history.len(), 1);
+    let built = e.sim.world.content_hash();
+    e.key(&mut (), KeyCode::ControlLeft, true);
+    for _ in 0..2 {
+        e.key(&mut (), KeyCode::KeyZ, true);
+        e.step(&mut ());
+        assert_eq!(e.sim.world.content_hash(), before);
+        e.key(&mut (), KeyCode::KeyY, true);
+        e.step(&mut ());
+        assert_eq!(e.sim.world.content_hash(), built);
+    }
+    // an edit made since ends the redo
+    e.key(&mut (), KeyCode::KeyZ, true);
+    e.edit(EditShape::Cell(IVec3::new(50, 5, 50)), ids::LOG);
+    assert!(!e.redo_last());
+}
+
+#[test]
+fn boxes_rooms_and_balls_are_built_between_two_clicks() {
+    let mut e = shape_scene();
+    equip(&mut e, "Box");
+    two_clicks(&mut e, MouseButton::Right, (10.5, 10.5), (14.5, 13.5));
+    for (x, z) in [(10, 10), (14, 13), (12, 12)] {
+        assert_eq!(e.sim.world.material(IVec3::new(x, 5, z)), ids::BRICK);
+    }
+    assert_eq!(e.sim.world.material(IVec3::new(15, 5, 13)), AIR);
+    // the same with the left button digs, into the ground
+    two_clicks(&mut e, MouseButton::Left, (20.5, 10.5), (24.5, 13.5));
+    assert_eq!(e.sim.world.material(IVec3::new(22, 4, 12)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(22, 3, 12)), ids::STONE);
+    // the other button gives up
+    e.mouse(&mut (), MouseButton::Right, true);
+    e.mouse(&mut (), MouseButton::Left, true);
+    assert_eq!(e.status, "Shape cancelled");
+
+    equip(&mut e, "Room");
+    // the eye (50 up) is over the roof; walls stand on the floor slab
+    two_clicks(&mut e, MouseButton::Right, (30.5, 30.5), (45.5, 45.5));
+    let at = |e: &Engine, x, y, z| e.sim.world.material(IVec3::new(x, y, z));
+    assert_eq!(at(&e, 38, 5, 38), ids::BRICK);
+    assert_eq!(at(&e, 30, 12, 38), ids::BRICK);
+    assert_eq!(at(&e, 38, 12, 38), AIR, "hollow");
+    assert_eq!(e.surface_y(38, 38), Some(30), "2.4 m to stand in");
+    assert_eq!(e.history.len(), 3, "a room is one step");
+
+    equip(&mut e, "Ball");
+    two_clicks(&mut e, MouseButton::Right, (50.5, 20.5), (53.5, 20.5));
+    assert_eq!(at(&e, 50, 8, 20), ids::BRICK);
+    assert_eq!(at(&e, 50, 9, 20), AIR);
+}
+
+#[test]
+fn fill_levels_a_pit_and_refuses_an_open_one() {
+    let mut e = shape_scene();
+    let pit = EditShape::Box { min: IVec3::new(20, 2, 20), max: IVec3::new(28, 5, 26) };
+    e.edit(pit, AIR);
+    e.edit(EditShape::Box { min: IVec3::new(19, 4, 22), max: IVec3::new(20, 5, 23) }, ids::LOG);
+    e.step(&mut ());
+    equip(&mut e, "Fill");
+    e.camera = Camera::look_at(Vec3::new(22.5, 20.0, 23.5), Vec3::new(22.5, 0.0, 23.51), 70.0);
+    // from the bottom: one layer
+    e.mouse(&mut (), MouseButton::Right, true);
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(IVec3::new(27, 2, 25)), ids::BRICK);
+    assert_eq!(e.sim.world.material(IVec3::new(27, 3, 25)), AIR);
+    // up the wall: to the rim, in one step
+    e.undo_last();
+    e.step(&mut ());
+    e.camera = Camera::look_at(Vec3::new(26.5, 12.0, 22.5), Vec3::new(20.0, 4.5, 22.5), 70.0);
+    e.mouse(&mut (), MouseButton::Right, true);
+    e.step(&mut ());
+    assert_eq!(e.status, format!("Filled {} cells", 8 * 3 * 6));
+    assert_eq!(e.sim.world.material(IVec3::new(27, 4, 25)), ids::BRICK);
+    // on the open floor there is nothing to fill
+    let n = e.history.len();
+    e.camera = Camera::look_at(Vec3::new(50.5, 20.0, 50.5), Vec3::new(50.5, 0.0, 50.51), 70.0);
+    e.mouse(&mut (), MouseButton::Right, true);
+    assert_eq!(e.history.len(), n);
+    assert!(e.status.starts_with("Not closed"), "{}", e.status);
 }

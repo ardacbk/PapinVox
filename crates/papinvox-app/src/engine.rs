@@ -30,6 +30,7 @@ use crate::Game;
 mod actions;
 mod exterior;
 mod menu;
+mod shapes;
 pub use menu::{draw_loading, LoadStep, MenuPanel};
 use menu::{Menu, Tool};
 
@@ -120,7 +121,7 @@ pub struct Controls {
     pub movement: bool,
     /// Left button digs (also into moving bodies), right button places the
     /// selected material; the wheel or 1–9 pick the material, `[` and `]`
-    /// change the brush, Ctrl+Z undoes the last edit.
+    /// change the brush, Ctrl+Z undoes the last edit and Ctrl+Y brings it back.
     pub editing: bool,
     /// E picks up the loose piece under the crosshair (or drops it), the left
     /// button throws it, the wheel moves it nearer or further.
@@ -338,6 +339,9 @@ pub struct Engine {
     /// Op ids of the edits made through [`Engine::edit`], newest last
     /// (Ctrl+Z undoes from the end).
     pub history: Vec<u64>,
+    edits: shapes::Edits,
+    /// The first click of a shape tool, until the second.
+    anchor: Option<shapes::Anchor>,
     /// The two corners of the box Ctrl+C copies (Ctrl+left / Ctrl+right
     /// click set them), global cells, both inside the box.
     pub selection: [Option<IVec3>; 2],
@@ -555,6 +559,8 @@ impl Engine {
             object_rev: 0,
             highlight_id: 0,
             history: Vec::new(),
+            edits: Default::default(),
+            anchor: None,
             selection: [None; 2],
             clipboard: None,
             view: ViewRequests::default(),
@@ -972,6 +978,8 @@ impl Engine {
             .unwrap_or(0)
             + 1;
         self.history.clear();
+        self.edits.clear();
+        self.anchor = None;
         self.held = None;
         self.lifting = None;
         self.effects = Effects::new();

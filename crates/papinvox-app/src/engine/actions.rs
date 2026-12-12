@@ -26,6 +26,8 @@ impl Engine {
             add("Esc".into(), "Menu, settings and resume");
             if c.editing {
                 add(format!("{} / Inventory", n(action::INVENTORY)), "Choose a material, brush shape and size");
+                add("Tools / Line, Box, Room, Ball".into(), "Right click both ends to build, left to dig");
+                add("Tools / Fill".into(), "Right click fills the pit or gap up to there");
                 add("Tools / Fire".into(), "Equip, then click wood or leaves to ignite");
                 add("Tools / Water jet".into(), "Equip, then hold to spray from the player");
                 add("Tools / Box select".into(), "Left and right click set the two corners");
@@ -42,7 +44,7 @@ impl Engine {
             add(format!("{} / {}", n(action::DIG), n(action::BUILD)), "dig / build (water sprays in the aim direction)");
             add(format!("{}-{}, wheel", n(action::MATERIALS[0]), n(action::MATERIALS[8])), "material");
             if c.pause_menu {
-                add(n(action::NEXT_TOOL), "next tool (brush, fire, water jet, blast, box select, stamp)");
+                add(n(action::NEXT_TOOL), "next tool (with Shift: the one before)");
             }
             add(format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size");
             add(n(action::BREAK_OBJECT), "break a whole object (a flower, a log)");
@@ -50,7 +52,8 @@ impl Engine {
             if c.blast_m > 0.0 {
                 add(n(action::BLAST), "blast");
             }
-            add("Ctrl+Z / C / V / R / M / F".into(), "undo / copy / paste / turn / mirror / fire");
+            add("Ctrl+Z / Ctrl+Y".into(), "undo / redo");
+            add("Ctrl+C / V / R / M / F".into(), "copy / paste / turn / mirror / fire");
         }
         if c.carrying {
             add(n(action::PICK_UP), "pick up a loose piece or a whole object / drop (dig throws)");
@@ -86,14 +89,15 @@ impl Engine {
         game.key(self, key, pressed);
     }
 
-    /// Ctrl+Z / C / V / R / M / F: undo, copy, paste, turn, mirror, fire.
+    /// Ctrl+Z / Y / C / V / R / M / F: undo, redo, copy, paste, turn, mirror, fire.
     fn ctrl_key(&mut self, key: KeyCode) -> bool {
         match key {
             KeyCode::KeyZ => {
-                if let Some(target) = self.history.pop() {
-                    self.undo(target);
-                    self.status = format!("undone: op {target}");
-                }
+                self.undo_last();
+                true
+            }
+            KeyCode::KeyY => {
+                self.redo_last();
                 true
             }
             KeyCode::KeyC | KeyCode::KeyV | KeyCode::KeyR | KeyCode::KeyM | KeyCode::KeyF => {

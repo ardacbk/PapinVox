@@ -36,13 +36,23 @@ pub(super) enum Tool {
     Blast,
     Select,
     Stamp,
+    Line,
+    Box,
+    /// A hollow box.
+    Room,
+    Ball,
+    Fill,
 }
+
+/// The order of the Tools page and of the next-tool key.
+const TOOLS: [Tool; 11] =
+    [Tool::Build, Tool::Line, Tool::Box, Tool::Room, Tool::Ball, Tool::Fill, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp];
 
 /// Lower edge of the HUD's status card, in design pixels.
 const STATUS_CARD_BOTTOM: i32 = 38;
 
 impl Tool {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Build => "Brush",
             Self::Ignite => "Fire",
@@ -50,6 +60,11 @@ impl Tool {
             Self::Blast => "Blast",
             Self::Select => "Box select",
             Self::Stamp => "Stamp",
+            Self::Line => "Line",
+            Self::Box => "Box",
+            Self::Room => "Room",
+            Self::Ball => "Ball",
+            Self::Fill => "Fill",
         }
     }
     pub(super) fn repeats(self) -> bool {
@@ -69,6 +84,7 @@ enum Action {
     Smaller,
     Larger,
     Undo,
+    Redo,
     Copy,
     Rotate,
     Mirror,
@@ -226,6 +242,11 @@ impl Canvas<'_> {
             Tool::Blast => ([0x0e, 0x18, 0x3c, 0x7e, 0x66, 0x66, 0x7e, 0x3c], [0.82, 0.28, 0.20, 1.0]),
             Tool::Select => ([0xe7, 0x81, 0x81, 0, 0, 0x81, 0x81, 0xe7], [0.35, 0.56, 0.28, 1.0]),
             Tool::Stamp => ([0x3c, 0x3c, 0x18, 0x18, 0x7e, 0xff, 0, 0x7e], [0.58, 0.38, 0.24, 1.0]),
+            Tool::Line => ([0x03, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0xe0, 0xc0], [0.62, 0.48, 0.30, 1.0]),
+            Tool::Box => ([0x00, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x00], [0.45, 0.55, 0.66, 1.0]),
+            Tool::Room => ([0xff, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0xff], [0.45, 0.55, 0.66, 1.0]),
+            Tool::Ball => ([0x3c, 0x7e, 0xff, 0xff, 0xff, 0xff, 0x7e, 0x3c], [0.66, 0.42, 0.52, 1.0]),
+            Tool::Fill => ([0x81, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e], [0.60, 0.52, 0.22, 1.0]),
             Tool::Build => {
                 self.cube(x, y, 8, ids::GRASS);
                 return;
@@ -402,25 +423,26 @@ impl Menu {
             }
             Page::Tools => {
                 c.text(125, 48, 2, "Tools", INK);
-                for (i, t) in [Tool::Build, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp].into_iter().enumerate() {
+                for (i, t) in TOOLS.into_iter().enumerate() {
                     if (t == Tool::Blast && e.controls.blast_m <= 0.0) || (t == Tool::Water && !e.controls.materials.contains(&ids::WATER)) {
                         continue;
                     }
                     let x = 124 + (i % 3) as i32 * 118;
-                    let y = 79 + (i / 3) as i32 * 41;
-                    let b = [x, y, 113, 36];
+                    let y = 72 + (i / 3) as i32 * 27;
+                    let b = [x, y, 113, 24];
                     let hover = self.register(&c, b, Action::Equip(t));
-                    c.rect([x, y + 2, 113, 36], LINE);
+                    c.rect([x, y + 2, 113, 24], LINE);
                     c.rect(b, if hover || self.tool == t { MINT } else { TILE });
-                    c.icon(x + 7, y + 10, t);
-                    c.text(x + 29, y + 14, 1, t.label(), INK);
+                    c.icon(x + 7, y + 4, t);
+                    c.text(x + 29, y + 8, 1, t.label(), INK);
                 }
-                c.text(124, 177, 1, "Editing", MUTED);
-                for (i, (a, label)) in [(Action::Undo, "Undo"), (Action::Copy, "Copy box"), (Action::Rotate, "Rotate stamp"), (Action::Mirror, "Mirror stamp")]
-                    .into_iter()
-                    .enumerate()
+                c.text(124, 184, 1, "Editing", MUTED);
+                for (i, (a, label)) in
+                    [(Action::Undo, "Undo"), (Action::Redo, "Redo"), (Action::Copy, "Copy box"), (Action::Rotate, "Turn stamp"), (Action::Mirror, "Flip stamp")]
+                        .into_iter()
+                        .enumerate()
                 {
-                    self.button(&mut c, [124 + (i % 2) as i32 * 177, 193 + (i / 2) as i32 * 28, 170, 23], a, label, false);
+                    self.button(&mut c, [124 + (i % 3) as i32 * 118, 197 + (i / 3) as i32 * 27, 113, 23], a, label, false);
                 }
                 c.text(124, 255, 1, &shorten(&e.status, 43), MUTED);
             }
@@ -526,14 +548,15 @@ impl Engine {
         self.ui = ui;
         self.menu = menu;
     }
-    /// Equip the next tool (` , the key left of 1): brush, fire, water jet, blast, box select,
-    /// and stamp once something is copied.
+    /// Equip the next tool in [`TOOLS`] (` , the key left of 1), or with Shift
+    /// held the one before; the stamp only once something is copied.
     pub(super) fn next_tool(&mut self) {
-        const ORDER: [Tool; 6] = [Tool::Build, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp];
-        let mut i = ORDER.iter().position(|&t| t == self.menu.tool).unwrap_or(0);
+        let back = self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight);
+        let step = if back { TOOLS.len() - 1 } else { 1 };
+        let mut i = TOOLS.iter().position(|&t| t == self.menu.tool).unwrap_or(0);
         loop {
-            i = (i + 1) % ORDER.len();
-            let t = ORDER[i];
+            i = (i + step) % TOOLS.len();
+            let t = TOOLS[i];
             let usable = match t {
                 Tool::Stamp => self.clipboard.is_some(),
                 Tool::Blast => self.controls.blast_m > 0.0,
@@ -541,6 +564,7 @@ impl Engine {
             };
             if usable {
                 self.menu.tool = t;
+                self.anchor = None;
                 self.status = format!("{} equipped", t.label());
                 return;
             }
@@ -567,6 +591,8 @@ impl Engine {
     pub(super) fn draw_equipment(&mut self) {
         if self.menu.tool == Tool::Stamp && self.held.is_none() {
             self.stamp_preview();
+        } else if self.menu.tool.is_shape() && self.held.is_none() {
+            self.shape_preview();
         }
         let (w, h) = (self.ui.size.0 as f32, self.ui.size.1 as f32);
         let unit = self.hud_unit();
@@ -574,6 +600,7 @@ impl Engine {
         let small = (unit / 2.0).floor().max(1.0) as u32;
         let shade: Color = [0.05, 0.08, 0.06, 0.55];
         let glass: Color = [0.10, 0.16, 0.15, 0.82];
+        let shape_hint = if self.menu.tool.is_shape() || self.menu.tool == Tool::Fill { self.shape_hint() } else { String::new() };
         let mut c = Canvas { ui: &mut self.ui, x: 0.0, y: 0.0, unit };
         // Draw the reticle at display resolution, after temporal AA and bloom.
         let (cx, cy) = ((w / (2.0 * unit)).round() as i32, (h / (2.0 * unit)).round() as i32);
@@ -664,6 +691,7 @@ impl Engine {
             Tool::Water => ("Water jet".into(), "Hold to spray".into()),
             Tool::Blast => ("Blast".into(), "Click to blast".into()),
             Tool::Select => ("Box select".into(), "Left: corner 1   Right: corner 2".into()),
+            Tool::Line | Tool::Box | Tool::Room | Tool::Ball | Tool::Fill => (format!("{}: {}", tool.label(), material_name(id)), shape_hint),
             Tool::Stamp => ("Stamp".into(), "Click: place   Ctrl+R: turn".into()),
         };
         // the bar: one slot per material, a gap, the tool slot
@@ -674,7 +702,7 @@ impl Engine {
         c.rect([bx, by, bar_w, 28], glass);
         for (i, &m) in mats.iter().enumerate() {
             let x = bx + 3 + i as i32 * 24;
-            let on = tool == Tool::Build && i == self.controls.selected;
+            let on = (tool == Tool::Build || tool.is_shape() || tool == Tool::Fill) && i == self.controls.selected;
             if on {
                 c.rect([x - 2, by + 1, 26, 26], MINT);
             }
@@ -716,42 +744,15 @@ impl Engine {
         c.text(lx + 6, by - 13, 1, &shorten(&name, 22), LIGHT);
         c.text(lx + 6 + (shorten(&name, 22).len() as i32 + 3) * 8, by - 13, 1, &hint, MINT);
     }
-    /// A bounded number of dotted lines, projected after temporal AA.
+    /// The box the stamp would fill, red where it may not.
     fn stamp_preview(&mut self) {
         let (Some(p), Some((cell, normal))) = (&self.clipboard, self.settings.selected) else {
             return;
         };
         let at = Self::stamp_origin(cell, normal, p.size);
         let color = if self.stamp_blocked(p, at) { [1.0, 0.36, 0.24, 1.0] } else { MINT };
-        let (f, r, u) = self.camera.basis();
-        let (w, h) = self.ui.size;
-        let mid = Vec2::new(w as f32, h as f32) * 0.5;
-        let focus = mid.y / (self.camera.fov_y * 0.5).tan();
-        let dot = (h as f32 / 360.0).max(1.0);
-        let corners: [Option<Vec2>; 8] = std::array::from_fn(|i| {
-            let end = IVec3::new(i as i32 & 1, (i as i32 >> 1) & 1, i as i32 >> 2);
-            let d = (at + end * p.size).as_vec3() - self.camera.pos;
-            let depth = f.dot(d);
-            (depth > 0.1).then(|| mid + Vec2::new(r.dot(d), -u.dot(d)) * (focus / depth))
-        });
-        for i in 0..8 {
-            for axis in [1, 2, 4] {
-                if i & axis != 0 {
-                    continue;
-                }
-                let (Some(a), Some(b)) = (corners[i], corners[i | axis]) else {
-                    continue;
-                };
-                let steps = (a.distance(b) / (dot * 3.0)).ceil().clamp(1.0, 128.0) as i32;
-                for j in 0..=steps {
-                    let q = a.lerp(b, j as f32 / steps as f32);
-                    if q.cmpge(Vec2::ZERO).all() && q.cmplt(mid * 2.0).all() {
-                        self.ui.rect(q.x - 1.0, q.y - 1.0, dot + 2.0, dot + 2.0, INK);
-                        self.ui.rect(q.x, q.y, dot, dot, color);
-                    }
-                }
-            }
-        }
+        let size = p.size;
+        self.outline_box(at, at + size, color);
     }
 
     pub(crate) fn menu_resized(&mut self) {
@@ -868,7 +869,10 @@ impl Engine {
     }
     pub(super) fn select_material(&mut self, i: usize) {
         self.controls.selected = i;
-        self.menu.tool = Tool::Build;
+        // the shape and fill tools build with it too
+        if !self.menu.tool.is_shape() && self.menu.tool != Tool::Fill {
+            self.menu.tool = Tool::Build;
+        }
     }
     fn menu_action<G: Game>(&mut self, game: &mut G, a: Action) {
         match a {
@@ -892,6 +896,7 @@ impl Engine {
                     return;
                 }
                 self.menu.tool = t;
+                self.anchor = None;
                 self.resume_menu();
             }
             Action::Shape => self.controls.cube_brush = !self.controls.cube_brush,
@@ -901,12 +906,10 @@ impl Engine {
             Action::Rotate => self.clipboard_key(KeyCode::KeyR),
             Action::Mirror => self.clipboard_key(KeyCode::KeyM),
             Action::Undo => {
-                if let Some(id) = self.history.pop() {
-                    self.undo(id);
-                    self.status = "Edit undone".into();
-                } else {
-                    self.status = "No edits to undo".into();
-                }
+                self.undo_last();
+            }
+            Action::Redo => {
+                self.redo_last();
             }
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Quality(percent) => {
@@ -977,6 +980,9 @@ impl Engine {
             }
             Tool::Select => self.mark_corner(usize::from(!left)),
             Tool::Stamp => self.clipboard_key(KeyCode::KeyV),
+            Tool::Line | Tool::Box | Tool::Room | Tool::Ball => self.shape_click(left),
+            Tool::Fill if left => self.use_tool(true),
+            Tool::Fill => self.fill_click(),
         }
     }
     pub(super) fn mark_corner(&mut self, index: usize) {
