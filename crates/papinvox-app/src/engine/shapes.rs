@@ -31,15 +31,23 @@ impl Edits {
     }
 }
 
+/// One end of a shape.
+#[derive(Clone, Copy)]
+pub(super) struct End {
+    /// Centre of the brush-sized cube at this end.
+    at: IVec3,
+    /// How far it is from the eye, cells: where the second point floats
+    /// when the crosshair is on the sky.
+    distance: f32,
+    /// It stands on the ground (not on a wall or in the air).
+    ground: bool,
+}
+
 /// The first click of a shape tool.
 #[derive(Clone, Copy)]
 pub(super) struct Anchor {
-    /// Centre of the brush-sized cube at this end.
-    at: IVec3,
+    end: End,
     dig: bool,
-    /// How far it was from the eye, cells: where the second point floats
-    /// when the crosshair is on the sky.
-    distance: f32,
 }
 
 fn cube(center: IVec3, r: i32) -> (IVec3, IVec3) {
@@ -160,29 +168,28 @@ impl Engine {
     /// Where a click of a shape tool lands: the centre of the brush cube on
     /// the surface (in it when digging), or in the air, once the first point
     /// is set, as far away as that one.
-    fn shape_point(&self, dig: bool) -> Option<(IVec3, f32)> {
+    fn shape_point(&self, dig: bool) -> Option<End> {
         let r = self.controls.brush.max(0);
         if let Some(h) = self.pick_unblocked() {
-            return Some((if dig { h.cell } else { h.cell + h.normal * (r + 1) }, h.t));
+            let at = if dig { h.cell } else { h.cell + h.normal * (r + 1) };
+            return Some(End { at, distance: h.t, ground: !dig && h.normal == IVec3::Y });
         }
-        let t = self.anchor?.distance;
-        Some(((self.camera.pos + self.camera.forward() * t).floor().as_ivec3(), t))
+        let distance = self.anchor?.end.distance;
+        Some(End { at: (self.camera.pos + self.camera.forward() * distance).floor().as_ivec3(), distance, ground: false })
     }
 
     /// The box holding both ends of the shape. A room marked out on the
-    /// ground gets walls to stand in.
-    fn shape_bounds(&self, a: IVec3, b: IVec3) -> (IVec3, IVec3) {
+    /// ground gets headroom over the higher end; a second point on a wall
+    /// or in the air sets the height itself.
+    fn shape_bounds(&self, a: End, b: End) -> (IVec3, IVec3) {
         let r = self.controls.brush.max(0);
         if self.menu.tool == Tool::Ball {
-            return EditShape::Sphere { center: a, radius: self.ball_radius(a, b) }.bounds();
+            return EditShape::Sphere { center: a.at, radius: self.ball_radius(a.at, b.at) }.bounds();
         }
-        let ((a0, a1), (b0, b1)) = (cube(a, r), cube(b, r));
+        let ((a0, a1), (b0, b1)) = (cube(a.at, r), cube(b.at, r));
         let (lo, mut hi) = (a0.min(b0), a1.max(b1));
-        if self.menu.tool == Tool::Room {
-            let thick = 2 * (2 * r + 1);
-            if hi.y - lo.y <= thick {
-                hi.y = lo.y + thick + (2.4 * Self::cells_per_metre()).round() as i32;
-            }
+        if self.menu.tool == Tool::Room && a.ground && b.ground {
+            hi.y += 2 * r + 1 + (2.4 * Self::cells_per_metre()).round() as i32;
         }
         (lo, hi)
     }
@@ -192,11 +199,11 @@ impl Engine {
     }
 
     /// The boxes or ball between two points with the equipped tool.
-    fn shape_parts(&self, a: IVec3, b: IVec3, dig: bool) -> Vec<EditShape> {
+    fn shape_parts(&self, a: End, b: End, dig: bool) -> Vec<EditShape> {
         let r = self.controls.brush.max(0);
         let boxes = match self.menu.tool {
-            Tool::Ball => return vec![EditShape::Sphere { center: a, radius: self.ball_radius(a, b) }],
-            Tool::Line => line_boxes(a, b, r),
+            Tool::Ball => return vec![EditShape::Sphere { center: a.at, radius: self.ball_radius(a.at, b.at) }],
+            Tool::Line => line_boxes(a.at, b.at, r),
             Tool::Room if !dig => room_boxes(self.shape_bounds(a, b), 2 * r + 1),
             _ => vec![self.shape_bounds(a, b)],
         };
@@ -207,8 +214,8 @@ impl Engine {
     /// shape (left digs, right builds). The other button gives up.
     pub(super) fn shape_click(&mut self, dig: bool) {
         let Some(first) = self.anchor else {
-            if let Some((at, distance)) = self.shape_point(dig) {
-                self.anchor = Some(Anchor { at, dig, distance });
+            if let Some(end) = self.shape_point(dig) {
+                self.anchor = Some(Anchor { end, dig });
                 self.status.clear();
             }
             return;
@@ -218,13 +225,13 @@ impl Engine {
             self.status = "Shape cancelled".into();
             return;
         }
-        let Some((b, _)) = self.shape_point(dig) else { return };
+        let Some(b) = self.shape_point(dig) else { return };
         let Some(material) = self.shape_material(dig) else { return };
-        if volume(self.shape_bounds(first.at, b)) > MAX_SHAPE_CELLS && self.menu.tool != Tool::Line {
+        if volume(self.shape_bounds(first.end, b)) > MAX_SHAPE_CELLS && self.menu.tool != Tool::Line {
             self.status = "That shape is too large".into();
             return;
         }
-        let parts = self.shape_parts(first.at, b, dig);
+        let parts = self.shape_parts(first.end, b, dig);
         if !dig && parts.iter().any(|s| s.contains(self.camera.pos.floor().as_ivec3()) || self.player.as_ref().is_some_and(|p| p.overlaps_shape(s))) {
             self.status = "Step clear of the shape".into();
             return;
@@ -351,13 +358,13 @@ impl Engine {
         let Some(a) = self.anchor else {
             return "Left: dig   Right: build   (2 clicks)".into();
         };
-        let Some((b, _)) = self.shape_point(a.dig) else { return String::new() };
+        let Some(b) = self.shape_point(a.dig) else { return String::new() };
         let m = papinvox_core::voxel_size_m();
         let size = match self.menu.tool {
-            Tool::Ball => format!("{:.1} m across", 2.0 * self.ball_radius(a.at, b) * m),
-            Tool::Line => format!("{:.1} m", ((b - a.at).as_vec3().length() + 1.0) * m),
+            Tool::Ball => format!("{:.1} m across", 2.0 * self.ball_radius(a.end.at, b.at) * m),
+            Tool::Line => format!("{:.1} m", ((b.at - a.end.at).as_vec3().length() + 1.0) * m),
             _ => {
-                let (lo, hi) = self.shape_bounds(a.at, b);
+                let (lo, hi) = self.shape_bounds(a.end, b);
                 let d = (hi - lo).as_vec3() * m;
                 format!("{:.1} x {:.1} x {:.1} m", d.x, d.y, d.z)
             }
@@ -371,13 +378,13 @@ impl Engine {
     pub(super) fn shape_preview(&mut self) {
         let r = self.controls.brush.max(0);
         let color = if self.anchor.is_some_and(|a| a.dig) { [1.0, 0.62, 0.28, 1.0] } else { [0.74, 0.90, 0.52, 1.0] };
-        let Some((b, _)) = self.shape_point(self.anchor.is_some_and(|a| a.dig)) else { return };
+        let Some(b) = self.shape_point(self.anchor.is_some_and(|a| a.dig)) else { return };
         let Some(first) = self.anchor else {
-            let (lo, hi) = cube(b, r);
+            let (lo, hi) = cube(b.at, r);
             self.outline_box(lo, hi, color);
             return;
         };
-        let a = first.at;
+        let (ends, a, b) = ((first.end, b), first.end.at, b.at);
         match self.menu.tool {
             Tool::Line => {
                 for end in [a, b] {
@@ -403,7 +410,7 @@ impl Engine {
                 }
             }
             _ => {
-                let (lo, hi) = self.shape_bounds(a, b);
+                let (lo, hi) = self.shape_bounds(ends.0, ends.1);
                 self.outline_box(lo, hi, color);
             }
         }
@@ -430,7 +437,7 @@ impl Engine {
         let dot = (h as f32 / 360.0).max(1.0);
         let (mut a, mut b) = (a - self.camera.pos, b - self.camera.pos);
         let (da, db) = (f.dot(a), f.dot(b));
-        const NEAR: f32 = 0.5;
+        const NEAR: f32 = 0.1;
         if da < NEAR && db < NEAR {
             return;
         }
@@ -441,7 +448,25 @@ impl Engine {
         }
         let project = |d: Vec3| mid + Vec2::new(r.dot(d), -u.dot(d)) * (focus / f.dot(d).max(NEAR * 0.5));
         let (a, b) = (project(a), project(b));
-        let steps = (a.distance(b) / (dot * 3.0)).ceil().clamp(1.0, 128.0) as i32;
+        // the dots go to the part of the line on the screen
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        for (from, to, max) in [(a.x, b.x, w as f32), (a.y, b.y, h as f32)] {
+            let d = to - from;
+            if d.abs() < 1e-6 {
+                if from < 0.0 || from > max {
+                    return;
+                }
+                continue;
+            }
+            let (p, q) = (-from / d, (max - from) / d);
+            t0 = t0.max(p.min(q));
+            t1 = t1.min(p.max(q));
+        }
+        if t1 < t0 {
+            return;
+        }
+        let (a, b) = (a.lerp(b, t0), a.lerp(b, t1));
+        let steps = (a.distance(b) / (dot * 3.0)).ceil().clamp(1.0, 256.0) as i32;
         for j in 0..=steps {
             let q = a.lerp(b, j as f32 / steps as f32);
             if q.cmpge(Vec2::ZERO).all() && q.cmplt(mid * 2.0).all() {

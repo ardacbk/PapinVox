@@ -30,6 +30,7 @@ use crate::Game;
 mod actions;
 mod exterior;
 mod menu;
+mod regions;
 mod shapes;
 pub use menu::{draw_loading, LoadStep, MenuPanel};
 use menu::{Menu, Tool};
@@ -121,7 +122,9 @@ pub struct Controls {
     pub movement: bool,
     /// Left button digs (also into moving bodies), right button places the
     /// selected material; the wheel or 1–9 pick the material, `[` and `]`
-    /// change the brush, Ctrl+Z undoes the last edit and Ctrl+Y brings it back.
+    /// change the brush, the middle button takes the material under the
+    /// crosshair in hand, Ctrl+Z undoes the last edit
+    /// and Ctrl+Y brings it back.
     pub editing: bool,
     /// E picks up the loose piece under the crosshair (or drops it), the left
     /// button throws it, the wheel moves it nearer or further.
@@ -130,6 +133,12 @@ pub struct Controls {
     pub materials: Vec<MaterialId>,
     /// Index into `materials`.
     pub selected: usize,
+    /// The material picker may add to `materials` one that is not there yet.
+    /// Off, it only selects among them.
+    pub pick_any: bool,
+    /// Vertical field of view in degrees, kept on the camera every frame;
+    /// `None` leaves the camera's own.
+    pub fov: Option<f32>,
     /// Brush radius in cells (0: a single cell).
     pub brush: i32,
     /// Largest brush radius `]` reaches, cells.
@@ -138,7 +147,7 @@ pub struct Controls {
     pub cube_brush: bool,
     /// How far the crosshair reaches, metres.
     pub reach_m: f32,
-    /// Radius of the blast the middle button sets off at the crosshair,
+    /// Radius of the blast Backspace sets off at the crosshair,
     /// metres ([`Engine::explode`]); 0 turns it off.
     pub blast_m: f32,
     /// Radians per pixel of mouse movement.
@@ -166,14 +175,38 @@ pub struct Controls {
     pub quick_save: Option<PathBuf>,
 }
 
+/// What the inventory holds by default after the nine on the bar.
+const MORE_MATERIALS: [MaterialId; 18] = [
+    ids::GRAVEL,
+    ids::SANDSTONE,
+    ids::PATH,
+    ids::MOSS,
+    ids::SNOW,
+    ids::CHAR,
+    ids::BARK_BIRCH,
+    ids::BARK_PINE,
+    ids::BARK_PLANE,
+    ids::LEAVES,
+    ids::LEAVES_LIME,
+    ids::LEAVES_PINE,
+    ids::LEAVES_BIRCH,
+    ids::LEAVES_WILLOW,
+    ids::LEAVES_AUTUMN,
+    ids::LEAVES_COPPER,
+    ids::LEAVES_PINK,
+    ids::MUSHROOM_CAP,
+];
+
 impl Default for Controls {
     fn default() -> Self {
         Self {
             movement: true,
             editing: true,
             carrying: true,
-            materials: PLACEABLE.to_vec(),
+            materials: PLACEABLE.into_iter().chain(MORE_MATERIALS).collect(),
             selected: 0,
+            pick_any: true,
+            fov: None,
             brush: 2 * papinvox_core::res(),
             max_brush: 8 * papinvox_core::res(),
             cube_brush: false,
@@ -1538,6 +1571,9 @@ impl Engine {
     /// Per-frame work after the ticks: mouse look, the wheel, particle
     /// bookkeeping, the crosshair and [`Game::frame`].
     pub fn frame<G: Game>(&mut self, game: &mut G, dt: f32) {
+        if let Some(fov) = self.controls.fov {
+            self.camera.fov_y = fov.to_radians();
+        }
         if self.controls.movement && self.input.captured {
             let k = self.controls.look_speed;
             self.camera.yaw += self.input.look.x * k;
@@ -1550,8 +1586,13 @@ impl Engine {
             let cpm = Self::cells_per_metre();
             if let (Some((_, dist)), true) = (&mut self.held, self.controls.carrying) {
                 *dist = (*dist + self.input.wheel * 0.25 * cpm).clamp(0.9 * cpm, 4.0 * cpm);
+            } else if self.controls.editing && self.menu.tool == Tool::Select && self.selected_box().is_some() {
+                // the marked box grows or shrinks at the top, 10 cm a notch
+                self.raise_box(self.input.wheel.signum() as i32 * papinvox_core::res());
+            } else if let (true, Tool::Stamp, Some(p)) = (self.controls.editing, self.menu.tool, &self.clipboard) {
+                self.clipboard = Some(Arc::new(p.rotated_y(if self.input.wheel > 0.0 { 1 } else { -1 })));
             } else if self.controls.editing && !self.controls.materials.is_empty() {
-                let n = self.controls.materials.len() as i32;
+                let n = self.controls.materials.len().min(regions::BAR_SLOTS) as i32;
                 self.select_material((self.controls.selected as i32 - self.input.wheel.signum() as i32).rem_euclid(n) as usize);
             }
         }
@@ -1798,7 +1839,7 @@ impl Engine {
                 (None, Some((_, _, c))) => (self.menu.tool == Tool::Build).then_some((c, IVec3::ZERO)),
                 _ => None,
             };
-            self.settings.brush_radius = if self.menu.tool == Tool::Build { self.controls.brush.max(0) } else { 0 };
+            self.settings.brush_radius = if matches!(self.menu.tool, Tool::Build | Tool::Paint) { self.controls.brush.max(0) } else { 0 };
             self.settings.cube_brush = self.controls.cube_brush;
         } else {
             self.settings.selected = None;

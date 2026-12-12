@@ -241,15 +241,15 @@ fn tools_place_flush_and_spray_from_the_player() {
     assert!(e.sim.water.balanced());
 }
 
-/// The middle button sets off a blast where the crosshair is.
+/// Backspace sets off a blast where the crosshair is.
 #[test]
-fn a_middle_click_blasts_a_crater() {
+fn the_blast_key_blasts_a_crater() {
     let mut e = floor();
     e.input.captured = true;
     e.camera = Camera::look_at(Vec3::new(40.5, 20.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
     e.controls.blast_m = 0.5;
-    e.mouse(&mut (), MouseButton::Middle, true);
-    e.mouse(&mut (), MouseButton::Middle, false);
+    e.key(&mut (), KeyCode::Backspace, true);
+    e.key(&mut (), KeyCode::Backspace, false);
     e.step(&mut ());
     assert_eq!(e.sim.world.material(IVec3::new(40, 4, 40)), AIR);
     assert_eq!(e.sim.world.material(IVec3::new(40, 0, 40)), ids::STONE, "stone holds beyond half the radius");
@@ -1447,7 +1447,7 @@ fn water_poured_past_the_box_flows_and_is_drawn() {
 fn the_key_left_of_one_equips_the_next_tool() {
     let mut e = floor();
     e.controls.pause_menu = true;
-    for tool in ["Line", "Box", "Room", "Ball", "Fill", "Fire"] {
+    for tool in ["Paint", "Line", "Box", "Room", "Ball", "Fill", "Fire"] {
         e.key(&mut (), KeyCode::Backquote, true);
         assert_eq!(e.status, format!("{tool} equipped"));
     }
@@ -1547,6 +1547,13 @@ fn boxes_rooms_and_balls_are_built_between_two_clicks() {
     assert_eq!(at(&e, 38, 12, 38), AIR, "hollow");
     assert_eq!(e.surface_y(38, 38), Some(30), "2.4 m to stand in");
     assert_eq!(e.history.len(), 3, "a room is one step");
+    // on uneven ground the headroom is over the higher end
+    e.undo_last();
+    e.edit(EditShape::Box { min: IVec3::new(44, 5, 44), max: IVec3::new(47, 13, 47) }, ids::STONE);
+    e.step(&mut ());
+    two_clicks(&mut e, MouseButton::Right, (30.5, 30.5), (45.5, 45.5));
+    assert_eq!(e.surface_y(38, 38), Some(38));
+    e.undo_last();
 
     equip(&mut e, "Ball");
     two_clicks(&mut e, MouseButton::Right, (50.5, 20.5), (53.5, 20.5));

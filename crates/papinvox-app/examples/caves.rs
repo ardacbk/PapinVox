@@ -7,7 +7,7 @@
 //! cargo run --release -p papinvox-app --example caves
 //! ```
 //!
-//! Dig down (left button), or blast your way in with the middle button.
+//! Dig down (left button), or blast your way in with Backspace.
 //! Making the 64 × 32 × 64 m world at 5 cm cells takes about five seconds.
 
 use papinvox_app::prelude::*;
@@ -134,7 +134,7 @@ struct Explore;
 
 impl Game for Explore {
     fn start(&mut self, engine: &mut Engine) {
-        engine.status = "Caves wind under the hills: dig or blast (middle button) your way in".into();
+        engine.status = "Caves wind under the hills: dig or blast (Backspace) your way in".into();
     }
 }
 

@@ -161,8 +161,8 @@ fn rebound_keys_walk_and_games_hear_their_actions() {
     assert!(e.player.as_ref().unwrap().pos.x > x1 + 5.0);
     // fly on the middle button, from the mouse
     e.bindings.set(action::FLY, Slot::Key(1), Some(SlotInput::Bind(Binding::Mouse(MouseButton::Middle)))).unwrap();
-    assert_eq!(e.bindings.action_for(Binding::Mouse(MouseButton::Middle)), Some(action::FLY), "taken from blast");
-    assert!(e.bindings.get(action::BLAST).unwrap().keys[0].is_none());
+    assert_eq!(e.bindings.action_for(Binding::Mouse(MouseButton::Middle)), Some(action::FLY), "taken from the material picker");
+    assert!(e.bindings.get(action::PICK_MATERIAL).unwrap().keys[0].is_none());
     e.mouse(&mut (), MouseButton::Middle, true);
     assert!(e.player.is_none());
 

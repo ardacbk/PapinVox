@@ -68,14 +68,16 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Input | Action |
 | --- | --- |
 | Esc | Open the world menu, or resume play. Built-in actions can be changed on the Controls page (Bindings); they are the defaults. |
-| Tab | Open the material inventory. Click a named block to equip it. |
+| Tab | Open the material inventory: the nine on the bar, and 18 more below. A click on one of those puts it in the slot in hand. |
 | F7 | Open or close the Atlas in either landscape |
-| ` (left of 1) | Next tool: brush, line, box, room, ball, fill, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials). With Shift, the one before. |
+| ` (left of 1) | Next tool: brush, paint, line, box, room, ball, fill, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials). With Shift, the one before. |
 | Tools → Line / Box / Room / Ball | Right click both ends to build, or left click both to dig; the other button cancels. The outline and its size in metres follow the crosshair, and over the sky the second point stays as far away as the first. The brush size is the thickness. A room is hollow and gets 2.4 m of headroom when marked out on the ground. A ball goes from its centre to its edge. |
 | Tools → Fill | Right click a cell in a pit, a trench or between walls to fill it level with that cell. An open hollow is refused. |
 | Tools → Fire / Water jet | Click to ignite or hold to spray in the direction of aim |
-| Tools → Box select | Left and right click mark opposite corners. Use Copy box, then Stamp to place the copy. |
-| Settings → Display | Toggle fullscreen or choose a fixed trace size or Auto |
+| Tools → Paint | Left click recolours the surface with the material in hand (hold to repeat); the shape stays. Right click takes the material under the crosshair. Leaves and flowers only take other leaves and flowers. |
+| Tools → Box select | Left and right click mark opposite corners, the wheel raises or lowers the top. Copying or cutting equips Stamp: a click places the copy, the wheel turns it. |
+| Tools → Box | Copy, cut, fill, repaint or delete the marked box (at most 4 m cubed at 2.5 cm), turn or mirror the copy |
+| Settings → Display | Toggle fullscreen, choose a fixed trace size or Auto, set the field of view and look speed |
 | WASD | Walk (hold Shift to run) |
 | Space | Jump (swim up in deep water) |
 | C / Ctrl | Crouch |
@@ -83,11 +85,13 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Q | Break the whole object under the crosshair (a flower, a log, a bush) and nothing around it |
 | F | Free camera (WASD, Space / C up / down) or back on foot |
 | Left / right mouse | Dig / place against a face (hold to repeat). With water selected, right click sprays a jet from the player. |
-| Middle mouse | Blast at the crosshair (1 m) |
+| Middle mouse | Take the material under the crosshair in hand |
+| Backspace | Blast at the crosshair (1 m) |
 | Ctrl + left / right mouse | Mark the two corners of a box to copy |
 | Ctrl+C / Ctrl+V | Copy the box / paste it on the surface under the crosshair (Ctrl+R turns it, Ctrl+M mirrors it) |
+| Ctrl+X / Ctrl+B / Delete | Cut the marked box / fill it with the material in hand / delete what is in it |
 | 0 or Ctrl+F | Set fire to what is under the crosshair |
-| 1–9, mouse wheel | Material: stone, dirt, grass, sand, planks, log, brick, glowstone, water |
+| 1–9, mouse wheel | Material on the bar; at the start: stone, dirt, grass, sand, planks, log, brick, glowstone, water |
 | `[` `]` | Brush radius (0 = single cell) |
 | B | Switch between cube (default in the demo) and sphere brushes |
 | Ctrl+Z / Ctrl+Y | Undo the last edit / bring it back (a shape is one step) |

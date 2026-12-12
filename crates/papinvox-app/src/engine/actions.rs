@@ -2,6 +2,7 @@
 //! table ([`crate::bindings`]); the built-in controls act on actions, never
 //! on particular keys.
 
+use super::regions::BoxOp;
 use super::*;
 
 impl Engine {
@@ -30,8 +31,9 @@ impl Engine {
                 add("Tools / Fill".into(), "Right click fills the pit or gap up to there");
                 add("Tools / Fire".into(), "Equip, then click wood or leaves to ignite");
                 add("Tools / Water jet".into(), "Equip, then hold to spray from the player");
-                add("Tools / Box select".into(), "Left and right click set the two corners");
-                add("Tools / Copy box".into(), "Copy, rotate or mirror, then equip Stamp");
+                add("Tools / Paint".into(), "Recolour the surface, the shape stays (right click picks)");
+                add("Tools / Box select".into(), "Left and right click set the corners, wheel the height");
+                add("Tools / Box".into(), "Copy, cut, fill, repaint, turn or mirror, then stamp");
             }
         }
         if c.movement {
@@ -52,8 +54,10 @@ impl Engine {
             if c.blast_m > 0.0 {
                 add(n(action::BLAST), "blast");
             }
+            add(n(action::PICK_MATERIAL), "take the material under the crosshair in hand");
             add("Ctrl+Z / Ctrl+Y".into(), "undo / redo");
             add("Ctrl+C / V / R / M / F".into(), "copy / paste / turn / mirror / fire");
+            add(format!("Ctrl+X / Ctrl+B / {}", n(action::DELETE_BOX)), "cut / fill / delete the marked box");
         }
         if c.carrying {
             add(n(action::PICK_UP), "pick up a loose piece or a whole object / drop (dig throws)");
@@ -98,6 +102,14 @@ impl Engine {
             }
             KeyCode::KeyY => {
                 self.redo_last();
+                true
+            }
+            KeyCode::KeyX => {
+                self.box_op(BoxOp::Cut);
+                true
+            }
+            KeyCode::KeyB => {
+                self.box_op(BoxOp::Fill(self.material_in_hand()));
                 true
             }
             KeyCode::KeyC | KeyCode::KeyV | KeyCode::KeyR | KeyCode::KeyM | KeyCode::KeyF => {
@@ -172,6 +184,12 @@ impl Engine {
             }
             action::NEXT_TOOL if c.editing && c.pause_menu => self.next_tool(),
             action::IGNITE if c.editing => self.ignite_target(),
+            action::PICK_MATERIAL if c.editing && self.input.captured => {
+                self.pick_material();
+            }
+            action::DELETE_BOX if c.editing => {
+                self.box_op(BoxOp::Delete);
+            }
             action::BRUSH_SMALLER if c.editing => self.controls.brush = (self.controls.brush - 1).max(0),
             action::BRUSH_LARGER if c.editing => self.controls.brush = (self.controls.brush + 1).min(self.controls.max_brush),
             // as the wheel: up is the previous material
