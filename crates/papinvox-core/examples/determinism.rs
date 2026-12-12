@@ -1,6 +1,7 @@
 //! GPU-free runner: `cargo run -p papinvox-core --release --example determinism -- [--seed N] [--ticks N] [--replay file]`
 //! Runs the same record three times and prints the integer digest of each run.
 //! `--checkpoint-at T`: also save at tick T, load, run to the end and compare.
+//! `--prepare-trees`: time distant tree preparation separately, as at game startup.
 
 use papinvox_core::gen::stream_center_z;
 use papinvox_core::gen::{generate_world, GenParams, GENERATOR_VERSION};
@@ -55,6 +56,11 @@ fn main() {
         cmds.len()
     );
     let mut digests = vec![];
+    if !acceptance && args.iter().any(|a| a == "--prepare-trees") {
+        let start = Instant::now();
+        papinvox_core::flora::prepare_far_trees(res);
+        println!("Distant tree preparation: {:?}", start.elapsed());
+    }
     for run in 0..runs {
         let t = Instant::now();
         let world = generate_world(&params);
@@ -120,8 +126,8 @@ fn main() {
             sim.rigid.stats.terrain_voxels
         );
         println!(
-            "        worst tick by phase: edit {} us, support {} us, water {} us, rigid {} us | support searches: most pending {}, longest {} ticks",
-            c.max_edit_us, c.max_support_us, c.max_water_us, c.max_rigid_us, c.max_support_pending, c.max_support_wait_ticks
+            "        worst tick by phase: edit {} us, support {} us, water {} us, rigid {} us, streaming {} us | support searches: most pending {}, longest {} ticks",
+            c.max_edit_us, c.max_support_us, c.max_water_us, c.max_rigid_us, c.max_stream_us, c.max_support_pending, c.max_support_wait_ticks
         );
         let w = &sim.water;
         println!(

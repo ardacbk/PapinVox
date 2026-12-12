@@ -423,11 +423,12 @@ pub(crate) fn play(record: Option<&str>) {
     println!("{cut_report}");
     let c = &app.e.sim.counters;
     println!(
-        "simulation: longest stages edit {:.2} ms, support {:.2} ms, water {:.2} ms, rigid bodies {:.2} ms; a support search waited at most {} ticks; searches out of budget {}",
+        "simulation: longest stages edit {:.2} ms, support {:.2} ms, water {:.2} ms, rigid bodies {:.2} ms, streaming {:.2} ms; a support search waited at most {} ticks; searches out of budget {}",
         c.max_edit_us as f64 / 1e3,
         c.max_support_us as f64 / 1e3,
         c.max_water_us as f64 / 1e3,
         c.max_rigid_us as f64 / 1e3,
+        c.max_stream_us as f64 / 1e3,
         c.max_support_wait_ticks,
         c.support_budget_hits
     );

@@ -577,12 +577,13 @@ pub(crate) fn shots(dir: &str, only_far: bool) {
         app.e.sim.rigid.stats.max_step_us
     );
     println!(
-        "sim: worst tick {} us (edit {} / support {} / water {} / rigid {})",
+        "sim: worst tick {} us, phase maxima in us (edit {} / support {} / water {} / rigid {} / streaming {})",
         app.e.sim.counters.max_tick_us,
         app.e.sim.counters.max_edit_us,
         app.e.sim.counters.max_support_us,
         app.e.sim.counters.max_water_us,
-        app.e.sim.counters.max_rigid_us
+        app.e.sim.counters.max_rigid_us,
+        app.e.sim.counters.max_stream_us
     );
     // Checkpoint of the end state (crater, tower, cut bridge, bodies, water)
     let t = Instant::now();

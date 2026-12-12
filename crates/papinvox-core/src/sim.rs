@@ -532,6 +532,8 @@ impl Sim {
         // the searches handed over at the last tick are back before any
         // edit can depend on them
         self.land_support();
+        support_us += lap(&mut t);
+        let mut stream_us = 0;
         self.support_left = self.support_slice;
         self.lifted.clear();
         for tc in due {
@@ -539,6 +541,7 @@ impl Sim {
                 Command::Edit { op_id, shape, material } => {
                     let (lo, hi) = shape.bounds();
                     self.stream_ensure(lo, hi);
+                    stream_us += lap(&mut t);
                     // A solid placement into water needs room for the displaced water
                     let room = !crate::material::blocks_ray(*material) || self.world.is_applied(*op_id) || self.water.can_fill(&self.world, shape);
                     water_us += lap(&mut t);
@@ -610,6 +613,7 @@ impl Sim {
                 }
                 Command::Object { op_id, at, lift } => {
                     self.stream_ensure(*at, *at);
+                    stream_us += lap(&mut t);
                     let cells = if self.world.is_applied(*op_id) { None } else { crate::object::object_at(&self.world, *at, crate::object::MAX_CELLS) };
                     match cells {
                         Some(cells) if self.world.claim_op(*op_id) => {
@@ -645,10 +649,13 @@ impl Sim {
                 }
                 Command::Ignite { at } => {
                     self.stream_ensure(*at, *at);
+                    stream_us += lap(&mut t);
                     let cs = self.fire.ignite(&mut self.world, *at, self.tick);
+                    edit_us += lap(&mut t);
                     if cs.cells_changed > 0 {
                         self.counters.commands_applied += 1;
                         self.water.on_world_change(&self.world, &cs);
+                        water_us += lap(&mut t);
                         changes.push(cs);
                     } else {
                         self.counters.commands_rejected += 1;
@@ -660,11 +667,14 @@ impl Sim {
                     } else {
                         self.counters.commands_rejected += 1;
                     }
+                    water_us += lap(&mut t);
                 }
                 Command::Stamp { op_id, at, prefab } => {
                     self.stream_ensure(*at, *at + prefab.size);
+                    stream_us += lap(&mut t);
                     let solid = prefab.cells.iter().any(|&m| crate::material::blocks_ray(m));
                     let bounds = EditShape::Box { min: *at, max: *at + prefab.size };
+                    edit_us += lap(&mut t);
                     if self.world.is_applied(*op_id) {
                         self.counters.commands_duplicate += 1;
                     } else if solid && !self.water.can_fill(&self.world, &bounds) {
@@ -692,6 +702,7 @@ impl Sim {
                 Command::Explode { op_id, center, radius } => {
                     let r = IVec3::splat(radius.ceil() as i32 + 1);
                     self.stream_ensure(*center - r, *center + r);
+                    stream_us += lap(&mut t);
                     if !self.world.claim_op(*op_id) {
                         self.counters.commands_duplicate += 1;
                     } else {
@@ -734,6 +745,7 @@ impl Sim {
                 Command::Focus { at } => {
                     self.counters.commands_applied += 1;
                     self.set_focus(*at);
+                    stream_us += lap(&mut t);
                 }
             }
             self.log.push(TimedCommand { tick: self.tick, ..tc });
@@ -741,7 +753,7 @@ impl Sim {
         }
         // the land past the box comes in round the player and the bodies
         self.stream_tick();
-        let stream_us = lap(&mut t);
+        stream_us += lap(&mut t);
         self.counters.max_stream_us = self.counters.max_stream_us.max(stream_us);
         // searches carried over from earlier ticks (or this one) go on; they
         // always get half a slice so a stream of edits cannot starve them
