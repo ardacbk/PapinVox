@@ -1413,6 +1413,28 @@ fn smooth_surface(p: vec3<f32>, k: i32) -> vec4<f32> {
     return vec4<f32>(-g * inverseSqrt(max(dot(g,g), 1e-8)), mix(y.x, y.y, f.y));
 }
 
+// A bevel only belongs to a free edge. Testing the two nearest
+// neighbours avoids drawing a grid across a continuous surface. The
+// normal is in the hit grid's frame so it also works on rotating builds.
+fn edge_normal(c: vec3<i32>, face: vec3<i32>, hit_pos: vec3<f32>, level: i32,
+               dims: vec3<i32>, base: u32, width: f32) -> vec3<f32> {
+    var normal = vec3<f32>(face);
+    let local = clamp(hit_pos - vec3<f32>(c), vec3<f32>(0.0), vec3<f32>(1.0)) - 0.5;
+    for (var axis = 0; axis < 3; axis++) {
+        let distance = 0.5 - abs(local[axis]);
+        if (face[axis] != 0 || distance >= width) { continue; }
+        var q = c;
+        q[axis] += i32(sign(local[axis]));
+        var material = 0u;
+        if (level < 0) { material = mat_at(q, dims, base); }
+        else { material = lod_mat(level, q); }
+        if (!blocks_ray(material)) {
+            normal[axis] = sign(local[axis]) * (1.0 - smoothstep(0.0, width, distance));
+        }
+    }
+    return normalize(normal);
+}
+
 // Shadow ray for fully pre-filtered (distant) hits: walks the world grid a
 // brick at a time; a brick at least half solid occludes. Far fewer steps than
 // the cell walk, and at that distance a brick is about a pixel anyway.
@@ -1822,7 +1844,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             col = vec3<f32>(fract(h.t / 100.0));
         } else {
             // distant hits: a voxel covers less than a pixel, so per-voxel
-            // detail (which face of a terrace step, per-cell tint, cell edges,
+            // detail (which face of a terrace step, per-cell tint, bevels,
             // corner AO) turns into grain and moiré. Fade it towards a
             // pre-filtered surface with a smooth normal.
             let footprint = h.t * 2.0 * tanf / f32(res.y); // pixel size in cells
@@ -1839,7 +1861,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var ns = n;
             var far = false; // a smooth surface is known here
             let fl = footprint / lod_s;
-            if (!on_body && P.jitter.z > 0.5 && (fl > 0.5 || lvl >= 0)) {
+            // under water: the hit lies past the view ray's water entry and
+            // before its exit (the exit is the hit itself on the bottom)
+            let submerged = h.water_t >= 0.0 && h.water_t < h.t && (h.water_x < 0.0 || h.water_x >= h.t - 0.01);
+            let stone = h.mat == 1u || h.mat == 41u;
+            let terrain = stone || h.mat == 2u || h.mat == 3u || h.mat == 4u || h.mat == 8u;
+            if (!on_body && P.jitter.z > 0.5 && (fl > 0.5 || lvl >= 0 || terrain)) {
                 let ss = smooth_surface(hp_frame, lvl);
                 if (dot(ss.xyz, ss.xyz) > 0.5) {
                     ns = ss.xyz;
@@ -1852,6 +1879,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // the cells are under a pixel: a crown's smoothed density
                     // field shades it as one soft blob (a watercolour look)
                     if ((u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u) { light_lod = lod; }
+                    if (terrain) {
+                        // Filter illumination across adjacent stair treads, retaining
+                        // sharp silhouettes and the flat faces of player builds.
+                        let slope = 1.0 - max(abs(ns.x), max(abs(ns.y), abs(ns.z)));
+                        let blend = smoothstep(0.001, 0.045, slope) * smoothstep(0.025, 0.19, fl);
+                        light_lod = max(light_lod, 0.93 * blend);
+                        // Below water, wave refraction spreads a pixel over
+                        // multiple treads. Filter their shadows and AO too.
+                        if (submerged) { light_lod = max(light_lod, smoothstep(0.0, 2.0 * dm, h.t - h.water_t)); }
+                        if (stone && fl < 1.3) {
+                            // A small tangential relief gradient across the rock.
+                            let wp = hp + vec3<f32>(L.origin.xyz);
+                            let axis = select(vec3<f32>(0, 1, 0), vec3<f32>(1, 0, 0), abs(ns.y) > 0.88);
+                            let tangent = normalize(cross(ns, axis));
+                            let bitangent = cross(ns, tangent);
+                            let scale = 1.8 * dm;
+                            let h0 = look_noise(wp, scale, footprint);
+                            let hx = look_noise(wp + tangent * dm * 0.34, scale, footprint);
+                            let hy = look_noise(wp + bitangent * dm * 0.34, scale, footprint);
+                            ns = normalize(ns + (tangent * (h0 - hx) + bitangent * (h0 - hy)) * 3.1);
+                            light_lod = max(light_lod, 0.52);
+                        }
+                    }
                     far = lvl < 0 && fl > 1.0;
                 }
             }
@@ -1859,12 +1909,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // projected area towards the sun. Averaging only the faces seen
             // by the camera lights back-facing slopes and stretches the
             // contrast of tree shadows across a whole hillside.
-            let ndl = mix(max(dot(n, sun), 0.0), max(dot(ns, sun), 0.0), light_lod);
-            let up = mix(n.y, ns.y, light_lod) * 0.5 + 0.5;
+            let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
+            var detail_normal = n;
+            if (light_lod < 1.0 && fl < 0.6 && any(h.normal != vec3<i32>(0))) {
+                let width = select(select(0.135, 0.26, terrain), 0.34, foliage);
+                var bevel = edge_normal(h.cell, h.normal, hp_frame, lvl, ao_dims, ao_base, width);
+                if (on_body) { bevel = to_world_dir(bodies[body_i], bevel); }
+                detail_normal = mix(bevel, n, smoothstep(0.14, 0.6, fl));
+            }
+            let ndl = mix(max(dot(detail_normal, sun), 0.0), max(dot(ns, sun), 0.0), light_lod);
+            let up = mix(detail_normal.y, ns.y, light_lod) * 0.5 + 0.5;
             let down = mix(max(-n.y, 0.0), max(-ns.y, 0.0), light_lod);
-            // under water: the hit lies past the view ray's water entry and
-            // before its exit (the exit is the hit itself on the bottom)
-            let submerged = h.water_t >= 0.0 && h.water_t < h.t && (h.water_x < 0.0 || h.water_x >= h.t - 0.01);
             var shadow = 1.0;
             var sun_path = -1.0; // sunlight's path through water, cells
             if (P.misc.y != 0 && ndl > 0.0) {
@@ -1872,7 +1927,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // shade each other's risers
                 let sp = hp + n * 0.002 + ns * (light_lod * min(1.5 * footprint + 1.0, 8.0));
                 var cached = -1.0;
-                if (lvl < 0 && !on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
+                if (terrain && !on_body && lvl < 0 && !submerged && light_lod > 0.34 && sun.y > 0.15) {
+                    cached = face_sun(hp + ns * 0.7, ns);
+                } else if (lvl < 0 && !on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
                     cached = ground_sun(hp);
                 } else if (lvl < 0 && !on_body && !submerged && sun.y > 0.15 && !all(h.normal == vec3<i32>(0))) {
                     // any other face of the fine grid (sides, leaves): the
@@ -1928,10 +1985,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 sun_tint = exp(-sd * vec3<f32>(0.045, 0.018, 0.014));
                 // caustics: sample the pattern where this sunbeam crossed the surface
                 let q = hp + sun * sun_path;
-                // one value per cell: light patterns made of voxels
-                let c = caustics((floor(q.xz) + vec2<f32>(0.5)) / dm, time);
+                // A continuous light field across adjacent bed voxels.
+                let c = caustics(q.xz / dm, time);
                 let near = clamp(sd * 1.5, 0.0, 1.0) * exp(-sd * 0.025);
-                sun_tint *= 0.6 + 1.5 * c * near;
+                sun_tint *= 0.7 + 3.4 * c * near;
             }
             var ao = 1.0;
             // (fully pre-filtered pixels skip the per-face AO: it is not seen)
@@ -1948,17 +2005,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (mode == 0 && P.misc.y != 0 && (ndl <= 0.0 || shadow < 1.0) && lvl < 0) {
                 sky_amount = surface_sky(gid.xy, h.t, hp + n * 0.02);
             }
-            let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
             // (sunlight through the leaves below needs it too: worked out once)
             let leaf_through = foliage && mode == 0 && sun.y > 0.0 && !submerged;
             let clouds = select(1.0, cloud_shadow(hp), shadow > 0.0 || leaf_through);
             shadow *= clouds;
-            let bounce = vec3<f32>(0.16, 0.13, 0.08) * down * day_amount();
+            let bounce = vec3<f32>(0.27, 0.16, 0.085) * (0.24 + 0.76 * down) * day_amount();
             // A low neutral floor keeps silhouettes readable in sealed rooms.
             // (a cluster's underside stays darker than its top)
             let diffuse_up = select(up, mix(up, 0.6, 0.25), foliage);
             // (under cover the light comes through leaves and off the ground: warm, green-gold, dim)
-            let ambient = (sky_fill(diffuse_up) + bounce) * sky_amount + vec3<f32>(0.11, 0.10, 0.065) * (1.0 - sky_amount);
+            let canopy = vec3<f32>(0.102, 0.077, 0.057) * (0.6 + 0.4 * day_amount());
+            let ambient = mix(canopy, sky_fill(diffuse_up) + bounce, sky_amount);
             var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * 1.1;
             // Sunlight through the leaves: a crown lit from behind glows in
             // its own deepened colour, most near its sunlit side and when
@@ -2019,6 +2076,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let cover = smoothstep(P.lod_f.y * 0.55, P.lod_f.y, dist_m) * max(ns.y, 0.0);
                 albedo = mix(albedo, pal.rgb * vec3<f32>(1.11, 1.16, 1.02), 0.30 * cover);
             }
+            // Moisture darkens a thin irregular rim at the waterline.
+            // Read the actual neighbouring water so pools dug by the
+            // player behave the same as generated shores.
+            if (terrain && !submerged && lvl < 0 && !on_body && fl < 1.1) {
+                let probe = h.cell + h.normal;
+                let wet_cell = mat_at(probe - vec3<i32>(0, i32(dm), 0), ao_dims, 0u);
+                if (wet_cell == MAT_WATER) {
+                    let wet = 1.0 - smoothstep(0.5, 1.1, fl);
+                    albedo *= 1.0 - 0.32 * wet;
+                    let sheen = pow(1.0 - clamp(dot(detail_normal, -dir), 0.0, 1.0), 3.0);
+                    emission += vec3<f32>(0.046, 0.085, 0.102) * wet * sky_amount * sheen;
+                }
+            }
             // Rain wets what is open to the sky and faces up.
             if (P.lights_f.w > 0.0 && n.y > 0.5 && !emits && !submerged && footprint < 4.0 && lvl < 0) {
                 let up_ray = trace(hp + n * 0.01, vec3<f32>(0.0, 1.0, 0.0), min(max_steps, 160u));
@@ -2044,17 +2114,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let own = select(palette[256u + h.mat].rgb, emission, dot(emission, emission) > 0.0);
                 col = albedo * light * 0.3 + own;
             }
-            // subtle cell edges for a crisp voxel look (in the hit grid's frame)
-            let f = fract(hp_frame);
-            let nf = select(n, vec3<f32>(h.normal), on_body);
-            var e = 1.0;
-            if (nf.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
-            if (nf.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
-            if (nf.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
-            // (softer on the bed seen through water)
-            // (gone once the line is thinner than a pixel, where it would only crawl)
-            let edge_fade = max(smoothstep(0.4, 1.2, footprint / lod_s), light_lod);
-            col *= mix(0.9 + 0.1 * smoothstep(0.0, 0.08, e), 1.0, max(max(lod, edge_fade), select(0.0, 0.6, submerged)));
             // debug view: surface colour only (what the recipes give)
             if (mode == 4) { col = albedo + emission; }
         }
@@ -2137,10 +2196,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             sky_amount = max(sky_amount, sqrt(incoming / 9.0) * 0.88);
         }
-        let deep = vec3<f32>(0.008, 0.106, 0.145);
-        let shallow = vec3<f32>(0.018, 0.375, 0.387);
+        let deep = vec3<f32>(0.002, 0.054, 0.122);
+        let shallow = vec3<f32>(0.028, 0.39, 0.44);
         let scatter = mix(shallow, deep, clamp(depth / 40.0, 0.0, 1.0));
-        col = col * absorb * (1.0 - ext * 0.6) + scatter * ext * 1.3 * sky_amount;
+        // Integrate light into the water where the surface sees the sun.
+        // Use the same canopy depth as the shafts above the water.
+        let entry = o + dir * h.water_t;
+        var sun_access = 1.0;
+        if (P.misc.y != 0 && SJ.direction.w != 0.0 && h.water_t > 0.001) {
+            let frame = sun_frame();
+            let across = frame.u * frame.texel;
+            sun_access = (2.0 * sun_lit(frame, entry) + sun_lit(frame, entry + across) + sun_lit(frame, entry - across)) * 0.25;
+        }
+        sun_access *= sky_amount * day_amount();
+        let pool_light = sky_amount * 0.49 + sun_access * 1.32;
+        col = col * absorb * (1.0 - ext * 0.45) + scatter * ext * pool_light;
         let from_above = h.water_t > 1e-3 && dir.y < 0.0;
         if (from_above) {
             let sp = o + dir * h.water_t;
@@ -2160,12 +2230,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wcell = vec2<i32>(floor(sp.xz - sn.xz * 0.5 + dir.xz * 1e-4));
             let wlod = smoothstep(0.35, 1.0, wtop * 2.0 * tanf / f32(res.y));
             let cc = (vec2<f32>(wcell) + vec2<f32>(0.5));
-            let fq = mix(cc, sp.xz, 0.82 + 0.18 * wlod);
-            let rs = ripple_slope(fq) * 6.0;
+            let current = sp.xz / dm;
+            let curl = vec2<f32>(sin(dot(current, vec2<f32>(0.63, 0.35)) + time),
+                cos(dot(current, vec2<f32>(-0.31, 0.81)) - time * 0.72));
+            let fq = mix(cc, sp.xz, 0.88 + 0.12 * wlod) + curl * (0.48 * dm);
+            let rs = ripple_slope(sp.xz) * 6.0;
             var wn = normalize(water_normal(fq / dm, time, h.water_t / dm) + vec3<f32>(-rs.x, 0.0, -rs.y));
             let r = hash3(vec3<i32>(wcell.x, 3, wcell.y));
             let a = r * 6.2831 + time * (0.9 + 0.8 * r);
-            wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * (0.018 * (1.0 - wlod)));
+            wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * (0.034 * (1.0 - wlod)));
             let dropped = !side && h.water_t != wtop;
             if (side) { wn = sn; }
             let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
@@ -2182,13 +2255,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 defer_rd = rd;
                 defer_w = fres * sky_amount;
             }
-            // sun glint: whole cells flash
+            // Broad reflected light and small animated glints under the canopy.
             let hv = normalize(sun - dir);
-            let spec = pow(max(dot(wn, hv), 0.0), 400.0) * 1.5 * (1.0 - wlod) + pow(max(dot(wn, hv), 0.0), 220.0) * 0.5 * wlod;
+            let alignment = clamp(dot(wn, hv), 0.0, 1.0);
+            let spec = (pow(alignment, 240.0) * (7.5 - 5.5 * wlod) + pow(alignment, 32.0) * 0.62) * sun_access;
             // a faint sheen of the sky on every cell, so the surface reads
             // as voxels even straight from above
             let sheen = (0.055 + 0.022 * r) * (1.0 - wlod);
-            col = mix(col, refl, max(fres, sheen)) + vec3<f32>(1.0, 0.9, 0.7) * spec * sky_amount;
+            col = mix(col, refl, max(fres, sheen)) + vec3<f32>(1.0, 0.82, 0.59) * spec;
             defer_w *= max(fres, sheen) / fres;
             // the faces of a step: water body seen side-on, a little lighter
             if (side) {
@@ -2200,14 +2274,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 col *= 0.78; // a dropped cell sits in the shade of its step
                 defer_w *= 0.78;
             }
-            // cell edges, as on the land
-            let f = fract(sp);
-            var e = 1.0;
-            if (wn.x == 0.0 || !side) { e = min(e, min(f.x, 1.0 - f.x)); }
-            if (wn.z == 0.0 || !side) { e = min(e, min(f.z, 1.0 - f.z)); }
-            let edge = mix(0.985 + 0.015 * smoothstep(0.0, 0.08, e), 1.0, wlod);
-            col *= edge;
-            defer_w *= edge;
             // waterline foam: the bottom or a wall is within a few cm below
             if (h.hit) {
                 let vdepth = (t_end - h.water_t) * -dir.y / dm; // 10 cm units
@@ -2229,10 +2295,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         col = mix(col, air_colour(dir), scatter);
         // a warm, gold-green haze in the middle distance (pollen and dust in
         // the summer air, lit by the sun); far off the air turns blue again
-        let warm = smoothstep(8.0, 40.0, metres) * (1.0 - smoothstep(150.0, 700.0, metres)) * 0.2 * sky_amount * day_amount();
+        let forward = pow(max(dot(dir, sun), 0.0), 4.0);
+        let warm = smoothstep(3.0, 29.0, metres) * (1.0 - smoothstep(100.0, 500.0, metres))
+            * (0.07 + 0.115 * forward) * sky_amount * day_amount();
         // (late in the day: deeper gold, towards orange)
         let late = 1.0 - smoothstep(0.12, 0.6, sun.y);
-        let haze = mix(vec3<f32>(0.78, 0.70, 0.40), vec3<f32>(0.80, 0.55, 0.28), late) * (0.45 + 0.6 * max(sun.y, 0.0));
+        let haze = mix(vec3<f32>(0.94, 0.54, 0.32), vec3<f32>(1.0, 0.43, 0.19), late) * (0.45 + 0.6 * max(sun.y, 0.0));
         col = mix(col, haze, warm);
         defer_w *= (1.0 - dot(scatter, vec3<f32>(0.2126, 0.7152, 0.0722))) * (1.0 - warm);
     }
@@ -2334,8 +2402,8 @@ const SUN_MAP_UNKNOWN: f32 = INF;
 const SUN_MAP_UP_M: f32 = 400.0;  // its rays start this far up-sun of the eye
 const SHAFT_STEPS: i32 = 12;
 const SHAFT_RANGE_M: f32 = 56.0;  // shafts end here; the aerial fog takes over
-const SHAFT_MAX: f32 = 0.45;      // the most light the haze adds
-const HAZE_PER_M: f32 = 0.015;    // sunlit haze: scattering and extinction along a shaft, 1/m
+const SHAFT_MAX: f32 = 0.47;      // the most light the haze adds
+const HAZE_PER_M: f32 = 0.019;    // sunlit haze: scattering and extinction along a shaft, 1/m
 
 struct SunFrame {
     u: vec3<f32>,
@@ -2499,8 +2567,8 @@ fn sun_lit(f: SunFrame, p: vec3<f32>) -> f32 {
 // Sunlight passing through leaves: what a metre of crown takes (1/m), and
 // how bright the rest is seen from any side and, on top, towards the sun.
 const LEAF_PER_M: f32 = 0.9;
-const LEAF_GLOW_ALL: f32 = 0.35;
-const LEAF_GLOW_FWD: f32 = 1.0;
+const LEAF_GLOW_ALL: f32 = 0.39;
+const LEAF_GLOW_FWD: f32 = 1.05;
 
 // The share of the sunlight that reaches the leaf at grid-local point `p`
 // through what is in front of it, averaged over the width of the sun's blur
@@ -2593,6 +2661,41 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
     return add / sqrt(1.0 + over * over);
 }
 
+// Pair opposite samples so the two slopes of a plane cancel. A concave
+// pair occludes the receiver. A nearby lit face returns diffuse colour.
+// Distances are in decimetres, with a small bias for the voxel staircase.
+fn forest_light(px: vec2<i32>, depth: f32, colour: vec3<f32>) -> vec3<f32> {
+    let dm = f32(max(P.resolution.w, 1u));
+    let metres = depth * 0.1 / dm;
+    let pixel = 2.0 * P.cam_pos.w * depth / f32(P.resolution.y);
+    let limit = vec2<i32>(P.resolution.xy) - 1;
+    let reach = clamp(5.0 * dm / pixel, 3.0, 32.0);
+    var occlusion = 0.0;
+    var bounced = vec3<f32>(0.0);
+    var axis = vec2<f32>(0.924, 0.383);
+    for (var i = 0; i < 5; i++) {
+        let radius = 1.5 + reach * (0.08 + 0.055 * f32(i * i));
+        let step_px = vec2<i32>(round(axis * radius));
+        let span = length(vec2<f32>(step_px)) * pixel;
+        var horizon = 0.0;
+        for (var j = -1; j <= 1; j += 2) {
+            let q = clamp(px + j * step_px, vec2<i32>(0), limit);
+            let z = textureLoad(depth_in, q, 0).x;
+            let dz = depth - z;
+            let falloff = 1.0 - smoothstep(3.0 * dm, 12.0 * dm, abs(dz));
+            let cosine = (dz - 0.38) * inverseSqrt(span * span + dz * dz);
+            horizon += cosine * falloff;
+            let source = min(textureLoad(scene_in, q, 0).rgb, vec3<f32>(2.5));
+            bounced += source * max(cosine, 0.0) * falloff;
+        }
+        occlusion += max(horizon, 0.0);
+        axis = vec2<f32>(0.309 * axis.x - 0.951 * axis.y, 0.951 * axis.x + 0.309 * axis.y);
+    }
+    let contact = exp(-0.145 * occlusion);
+    let indirect = bounced * 0.085 * sqrt(max(colour, vec3<f32>(0.0)));
+    return mix(colour * contact + indirect, colour, smoothstep(14.0, 32.0, metres));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = P.resolution.xy;
@@ -2612,8 +2715,10 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let qw = floor(dd.z / 4.0);
     if (qw < 1.0) {
-        if (any(haze > vec3<f32>(0.0))) {
-            let c = textureLoad(scene_in, px, 0).rgb;
+        let contact = P.misc.z != 0 && dd.x == dd.y && dd.x > 0.0 && dd.x < 320.0 * f32(P.resolution.w);
+        if (contact || any(haze > vec3<f32>(0.0))) {
+            var c = textureLoad(scene_in, px, 0).rgb;
+            if (contact) { c = forest_light(px, dd.x, c); }
             textureStore(out_tex, px, vec4<f32>(c + haze, 1.0));
         }
         return;
@@ -2682,7 +2787,26 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c = textureLoad(scene_in, vec2<i32>(hit_px + vec2<f32>(0.5)), 0).rgb;
         refl = mix(refl, c, edge);
     }
-    let base = textureLoad(scene_in, px, 0).rgb;
+    var base = textureLoad(scene_in, px, 0).rgb;
+    // Recover the wave normal from the incident and reflected rays. Trace
+    // through the surface to the estimated depth of the bed. Reject taps
+    // across shorelines or on a hull above the water.
+    if (dd.y > dd.x && dd.y < INF && dir.y < -0.01) {
+        let wave = normalize(rd - dir);
+        let below = refract(dir, wave, 0.7519);
+        let depth = min((dd.y - dd.x) * -dir.y, 15.0 * dm);
+        let through = ssr_pixel(p0 + below * (depth / max(-below.y, 0.1)));
+        let delta = through.xy - vec2<f32>(px);
+        let q = px + vec2<i32>(round(delta * min(0.40, 0.04 * rf.y / max(length(delta), 0.01))));
+        if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(res))) {
+            let other = textureLoad(depth_in, q, 0);
+            if (other.x > 0.0 && other.y > other.x && other.y < INF) {
+                let confidence = 1.0 - smoothstep(1.0, 9.0, abs(dd.y - other.y) / dm);
+                let bent = textureLoad(scene_in, q, 0).rgb;
+                base = mix(base, bent, confidence * 0.68 * (1.0 - w));
+            }
+        }
+    }
     textureStore(out_tex, px, vec4<f32>(base + refl * w + haze, 1.0));
 }
 

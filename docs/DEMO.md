@@ -138,7 +138,7 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | I | Clouds: none, few, many, overcast |
 | X | Rain: none, drizzle, rain, downpour |
 | Z | Light from glowing blocks on / off |
-| F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo); F1 also shows or hides the key list at the top right |
+| F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo); F1 toggles the key list and persistent brush details. With these hidden, changing the brush briefly displays its details |
 | M | Appearance recipes on / off (catalog colours) |
 | G / O / H / L / J / N / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / light shafts / bloom / fixed render scale (1, 0.75, 0.5) / vsync |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`); named saves and autosaves are on the menu's Saves page |

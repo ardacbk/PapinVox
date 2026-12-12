@@ -186,12 +186,9 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     return o;
 }
 
-// One grass blade, built of voxels: a column of whole cells on its grass
-// cell, cut into three runs. Each run is a box one cell across, shifted as
-// the blade bends (a slow lean, a gentle sway in the wind, more towards the
-// tip; pushed aside and flattened where something walks or lies on it). The
-// sway is smooth, not from cell to cell. Only the three faces of a box that
-// can face the camera are drawn: 54 vertices; far blades are one box.
+// Three tapered segments share each blade's bend and width at their
+// joints. Wind moves the tips most. Contact pushes the blade aside.
+// Draw three faces per segment (54 vertices), one segment at distance.
 fn hidden_vertex(root: vec3<f32>) -> VOut {
     var o: VOut;
     o.pos = vec4<f32>(2.0, 2.0, 0.5, 1.0);
@@ -256,8 +253,7 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
         y1 = (cells * i32(seg + 1u)) / 3;
     }
     if (y1 <= y0) { return hidden_vertex(root); }
-    // the bend at the middle of the run, rounded to whole cells
-    let t = (f32(y0 + y1) * 0.5) / f32(cells);
+    // All three sections share the same curve at each joint.
     let time = P.sun_dir.w;
     let wpos = root.xz / dm; // 10 cm units
     let wd = P.sway.zw;
@@ -265,10 +261,7 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let flutter = sin(time * 2.3 + f32(seed) * 0.37 + wpos.x * 0.21);
     let wind = (wd * (0.1 + 0.3 * gust) + vec2<f32>(-wd.y, wd.x) * 0.12 * flutter) * P.sway.y;
     let lean = vec2<f32>(cos(f32(seed) * 0.61), sin(f32(seed) * 0.61)) * 0.25;
-    var bend = (wind + lean) * h * 0.7 * t * t * (1.0 - flat) + push * h * 0.9 * t;
-    if (far) { bend = vec2<f32>(0.0); }
-    let off = bend;
-    let lo = root + vec3<f32>(off.x, f32(y0) * fade, off.y);
+    let lo = root + vec3<f32>(0.0, f32(y0) * fade, 0.0);
     let size = vec3<f32>(1.0, f32(y1 - y0) * fade, 1.0);
     // the face of the box on the camera's side along this axis
     let toward = P.cam_pos.xyz - (lo + size * 0.5);
@@ -290,19 +283,23 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
         corner = vec3<f32>(uv.x, uv.y, s);
         n = vec3<f32>(0.0, 0.0, s * 2.0 - 1.0);
     }
-    let wp = lo + corner * size;
+    let t = mix(f32(y0), f32(y1), corner.y) / f32(cells);
+    let flexibility = 1.0 - smoothstep(2.8 * F.a.w, 4.2 * F.a.w, dist);
+    let bend = ((wind + lean) * (0.85 * t * t * (1.0 - flat)) + push * (0.9 * t)) * h * flexibility;
+    let width = mix(0.86, 1.12, f32(seed & 31u) / 31.0) * (1.0 - 0.65 * t * t * flexibility);
+    let lateral = (corner.xz - 0.5) * (width - 1.0) + bend;
+    let wp = lo + corner * size + vec3<f32>(lateral.x, 0.0, lateral.y);
     var o: VOut;
     o.pos = project(wp);
     o.world = wp;
     o.normal = n;
-    let tint = f32(seed & 0xFu) / 15.0;
+    let tint = 0.40 * f32(seed & 0xFu) / 15.0 + 0.60 * (0.5 + 0.5 * sin(wpos.x * 0.64 + sin(wpos.y * 0.86)));
     let base = palette[MAT_GRASS].rgb;
-    o.albedo = base * mix(vec3<f32>(1.0, 1.05, 0.8), vec3<f32>(0.85, 1.0, 1.1), tint);
+    o.albedo = base * mix(vec3<f32>(0.62, 0.84, 0.66), vec3<f32>(1.54, 1.12, 0.57), tint);
     // crushed blades turn a duller, yellower green
     o.albedo *= mix(vec3<f32>(1.0), vec3<f32>(0.78, 0.72, 0.36), flat);
     o.flags = vec3<f32>(0.0, lit, 1.0);
-    // one shade per box: darker near the ground, lighter towards the tip
-    o.height = (f32(y1) - 0.5) / f32(cells);
+    o.height = t;
     return o;
 }
 
@@ -343,7 +340,9 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     var albedo = in.albedo;
     if (blade) {
         // darker near the ground, light through the blade from behind
-        albedo *= 0.45 + 0.75 * in.height;
+        albedo *= mix(vec3<f32>(0.31, 0.39, 0.25), vec3<f32>(1.62, 1.38, 0.66), in.height);
+        let rim = pow(max(dot(normalize(in.world - P.cam_pos.xyz), sun), 0.0), 3.0);
+        light += vec3<f32>(1.1, 0.84, 0.28) * visibility * rim * in.height;
         let back = max(dot(-n, sun), 0.0);
         light += vec3<f32>(1.6, 1.8, 0.9) * back * 0.35 * visibility * in.height * sky_amount;
     }

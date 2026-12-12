@@ -47,7 +47,7 @@ fn tonemap(c: vec3<f32>) -> vec3<f32> {
     let over = max(max(hue.r, max(hue.g, hue.b)) - 1.0, 0.0);
     hue = mix(hue, vec3<f32>(lm), clamp(over * 0.3, 0.0, 1.0));
     hue = hue / max(max(hue.r, max(hue.g, hue.b)), 1.0);
-    return mix(aces(c), hue, 0.8);
+    return mix(aces(c), hue, 0.59);
 }
 
 // Lift the colour of what is greyish, leave what is already vivid.
@@ -100,8 +100,8 @@ fn grade(c_in: vec3<f32>) -> vec3<f32> {
     let mx = max(c.r, max(c.g, c.b));
     let mn = min(c.r, min(c.g, c.b));
     let sat = (mx - mn) / max(mx, 1e-4);
-    // saturation 1.05x, up to 1.05 + 0.3 for what is greyish
-    let k = 1.05 + 0.3 * (1.0 - sat) * (1.0 - sat);
+    // Favour low-chroma materials over already saturated petals.
+    let k = 0.98 + 0.20 * (1.0 - sat) * (1.0 - sat);
     c = max(mix(vec3<f32>(l), c, k), vec3<f32>(0.0));
     // keep the hue when a channel went over the top
     let over = max(c.r, max(c.g, c.b));
@@ -110,7 +110,7 @@ fn grade(c_in: vec3<f32>) -> vec3<f32> {
     // with it: the dark half sinks, the highlights stay
     let g = pow(max(luma(c), 1e-5), 1.0 / 2.2);
     // (the darkest stays: a sealed room keeps a readable floor)
-    let deep = mix(pow(g, 1.15), g, smoothstep(0.5, 1.0, g) + 1.0 - smoothstep(0.03, 0.2, g));
+    let deep = mix(pow(g, 1.035), g, smoothstep(0.5, 1.0, g) + 1.0 - smoothstep(0.03, 0.2, g));
     let s = deep * deep * (3.0 - 2.0 * deep);
     let g2 = mix(deep, s, 0.12 * smoothstep(0.03, 0.2, g));
     c *= pow(g2 / g, 2.2);
@@ -128,5 +128,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let exposure = mix(1.0, bloom_k.y, smoothstep(0.018, 0.16, luma(c)));
     c = tonemap(c * exposure);
     c = grade(c);
+    // Soft optical falloff toward the corners, before the HUD.
+    let radial = in.uv * 2.0 - 1.0;
+    c *= 1.0 - 0.19 * smoothstep(0.38, 1.95, dot(radial, radial));
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

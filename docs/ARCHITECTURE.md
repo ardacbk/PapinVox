@@ -235,11 +235,14 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
 1. **Trace** (`shaders/trace.wgsl`). One compute thread per pixel walks the grid with
    a DDA, skipping empty groups and bricks in large steps. It shades with
    per-face lighting, ambient occlusion and a sun shadow ray, looks up the
-   material's appearance recipe, and handles water (refraction tint,
-   screen-space reflections, caustics), bodies (through a BVH rebuilt every
+   material's appearance recipe, and handles water (absorption,
+   screen-space refraction and reflections, caustics), bodies (through a BVH rebuilt every
    frame) and the sunlit haze with light shafts. Where a cell is smaller than
    a pixel, shading switches to a pre-filtered surface so the distance does
-   not shimmer.
+   not shimmer. At close range, exposed voxel edges get a bevel in
+   the shading normal. Coplanar neighbours share a continuous surface.
+   Rock relief uses a world-space noise gradient, and submerged terrain
+   blends toward the filtered normal with depth along the view ray.
 2. **TAA** (`shaders/taa.wgsl`). Each jittered trace sample contributes to a
    fixed output pixel. Reprojection uses the output pixel centre. The alpha
    channel carries log ray distance so the resolve can drop stale colour
@@ -256,8 +259,8 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
 point and use `face` for its local normal. They share the fixed material
 frame of `cell`, so wood grain follows a spinning or split plank.
 
-**Wind sway and highlight.** Grass blades bend in `vs_grass` by a smooth
-offset. The primary trace bends exposed foliage faces inward in the wind,
+**Wind sway and highlight.** Near grass blades use three tapered segments.
+`vs_grass` bends them with a common offset at each shared joint. The primary trace bends exposed foliage faces inward in the wind,
 in the box and on the near land past it alike, and holds them still where a
 cell is a pixel or less (a sway of part of a pixel only flickers).
 Faces adjoining solid cells stay connected across voxel and brick boundaries.

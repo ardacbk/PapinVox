@@ -127,10 +127,22 @@ impl App {
             Scene::Forest => forest_camera(params.res),
             Scene::Wildwood => {
                 let r = params.res as f32;
-                let x = 174.0 * r;
-                let z = papinvox_core::gen::stream_center_z(&params, x) - 49.0 * r;
-                let eye = Vec3::new(x, params.wl() as f32 + 25.0 * r, z);
-                Camera::look_at(eye, Vec3::new(247.0 * r, params.wl() as f32 + 10.0 * r, papinvox_core::gen::stream_center_z(&params, 247.0 * r)), 70.0)
+                // Look downstream from a dry bank with enough headroom.
+                use papinvox_core::gen::{column, stream_center_z};
+                let x = 130.0 * r;
+                let mid = stream_center_z(&params, x) as i32;
+                let bank = (5..=86).step_by(3).find_map(|d| {
+                    let z = mid + d * params.res;
+                    let (h, mat) = column(&params, x as i32, z);
+                    if mat != papinvox_core::material::ids::GRASS || !(params.wl() + 6 * params.res..=params.wl() + 13 * params.res).contains(&h) {
+                        return None;
+                    }
+                    let clear = (0..=18 * params.res).all(|dy| !papinvox_core::material::blocks_player(e.sim.world.material(IVec3::new(x as i32, h + dy, z))));
+                    clear.then_some(Vec3::new(x, h as f32 + 16.5 * r, z as f32))
+                });
+                let eye = bank.unwrap_or_else(|| Vec3::new(174.0 * r, params.wl() as f32 + 25.0 * r, stream_center_z(&params, 174.0 * r) - 49.0 * r));
+                let aim = eye.x + 54.0 * r;
+                Camera::look_at(eye, Vec3::new(aim, params.wl() as f32 + 3.0 * r, stream_center_z(&params, aim)), 61.0)
             }
             Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Stored | Scene::Custom { .. } => bridge_camera(&params),
             Scene::Specimens { .. } => Camera::look_at(

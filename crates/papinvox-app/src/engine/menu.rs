@@ -170,6 +170,8 @@ pub(super) struct Menu {
     naming: Option<String>,
     confirm_delete: bool,
     shift: bool,
+    last_brush: Option<(MaterialId, i32, bool)>,
+    hint_until: u64,
 }
 
 fn contains(rect: [f32; 4], p: Vec2) -> bool {
@@ -731,12 +733,7 @@ impl Engine {
             format!("{dir:<2} {:>3.0}  {:.0} {:.0} {:.0} m", deg, p.x, p.y, p.z),
         ];
         let card_w = lines.iter().map(|l| l.len() as i32).max().unwrap_or(0) * 8 + 14;
-        if !self.hud_keys {
-            let label = format!("{dir}   {}  |  {} keys", lines[0], self.bindings.describe(action::HIDE_KEYS));
-            let width = label.len() as i32 * 8 + 16;
-            c.rect([(sw - width) / 2, 5, width, 16], glass);
-            c.text((sw - width) / 2 + 8, 9, 1, &label, LIGHT);
-        } else {
+        if self.hud_keys {
             c.rect([6, 6, card_w, STATUS_CARD_BOTTOM - 6], glass);
             c.rect([6, 6, 2, STATUS_CARD_BOTTOM - 6], if self.player.is_some() { MINT } else { GOLD });
             c.text(12, 9, 1, &lines[0], LIGHT);
@@ -809,14 +806,14 @@ impl Engine {
         let n = mats.len() as i32;
         let bar_w = n * 24 + 2 + 30;
         let (bx, by) = ((sw - bar_w) / 2, sh - 32);
-        c.rect([bx, by + 1, bar_w, 26], shade);
+        c.rect([bx, by, bar_w, 28], [0.012, 0.016, 0.018, 0.48]);
         for (i, &m) in mats.iter().enumerate() {
             let x = bx + 3 + i as i32 * 24;
             let on = tool.uses_material() && i == self.controls.selected;
             if on {
-                c.rect([x - 1, by, 24, 27], GOLD);
+                c.rect([x - 1, by + 1, 24, 25], GOLD);
             }
-            c.rect([x, by + 2, 22, 23], if on { DARK } else { glass });
+            c.rect([x, by + 2, 22, 23], if on { [0.14, 0.094, 0.047, 0.96] } else { [0.023, 0.022, 0.026, 0.67] });
             c.cube(x + 3, by + 6, 8, m);
         }
         let tx = bx + 3 + n * 24 + 4;
@@ -846,6 +843,14 @@ impl Engine {
         }
         let tool_key = self.bindings.describe(action::NEXT_TOOL);
         c.ui.glyphs(ox + (tx + 1) as f32 * unit, oy + (by + 4) as f32 * unit, small, [1.0, 0.76, 0.36, 0.9], &tool_key);
+        // Briefly show brush changes in the compact HUD. F1 pins the legend.
+        let brush = (id, self.controls.brush, self.controls.cube_brush);
+        if self.menu.last_brush.replace(brush).is_some_and(|old| old != brush) {
+            self.menu.hint_until = self.sim.tick + 90;
+        }
+        if !self.hud_keys && tool == Tool::Build && id != ids::WATER && self.sim.tick >= self.menu.hint_until {
+            return;
+        }
         // what is in hand and what the buttons do, just above the bar
         let hint = shorten(&hint, ((sw / 8 - 6 - name.len().min(22) as i32).max(1)) as usize);
         let label = format!("{}   {}", shorten(&name, 22), hint);

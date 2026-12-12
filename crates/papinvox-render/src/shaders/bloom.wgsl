@@ -15,7 +15,7 @@
 // `up`: the level of the same size from the way down
 @group(0) @binding(3) var add_tex: texture_2d<f32>;
 
-const THRESHOLD: f32 = 0.8;
+const THRESHOLD: f32 = 0.76;
 const KNEE: f32 = 0.5;
 
 fn luma(c: vec3<f32>) -> f32 {

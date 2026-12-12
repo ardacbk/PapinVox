@@ -729,10 +729,15 @@ mod tests {
     /// and units turn into cells.
     #[test]
     fn default_looks_compile_and_validate() {
-        let l = compile(DEFAULT_LOOKS, &keys(), 4).unwrap_or_else(|e| panic!("looks.txt:{e}"));
-        assert!(l.count.0 >= 8 && l.count.1 >= 4, "{:?}", l.count);
-        assert!(l.has_look[papinvox_core::material::ids::LEAVES_PINK as usize]);
-        validate(&l.wgsl);
+        use papinvox_core::material::ids;
+        for res in [1, 2, 4, 8] {
+            let l = compile(DEFAULT_LOOKS, &keys(), res).unwrap_or_else(|e| panic!("looks.txt at res {res}: {e}"));
+            assert!(l.count.0 >= 8 && l.count.1 >= 4, "{:?}", l.count);
+            for id in [ids::STONE, ids::GRASS, ids::LOG, ids::PLANKS, ids::LEAVES_PINK, ids::SAND] {
+                assert!(l.has_look[id as usize], "missing recipe for material {id} at res {res}");
+            }
+            validate(&l.wgsl);
+        }
         let u = compile("look stone { albedo = vec3(5cm + 1m) }", &keys(), 4).unwrap();
         assert!(u.wgsl.contains("(2.0 + 40.0)"), "{}", u.wgsl);
     }
