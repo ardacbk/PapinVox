@@ -465,7 +465,7 @@ pub(crate) fn meadow_shots(dir: &str) {
     let eye = spot + Vec3::Y * 1.7 * m;
     let to_woods = Vec3::new(woods.x - eye.x, 0.0, woods.z - eye.z).normalize_or(Vec3::X);
     let az = to_woods.z.atan2(to_woods.x);
-    // the sun 15° up (the game's starting hour), behind the eye and to the
+    // the sun as high as at the game's starting hour, behind the eye and to the
     // right: the crowns lit from the side, their shadows long on the meadow
     let (sa, el) = (az + std::f32::consts::PI - 0.9, papinvox_render::sun_at(papinvox_render::DEFAULT_HOUR).y.asin());
     let sun = Vec3::new(sa.cos() * el.cos(), el.sin(), sa.sin() * el.cos());

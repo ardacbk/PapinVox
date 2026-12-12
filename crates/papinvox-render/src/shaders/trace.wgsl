@@ -817,6 +817,13 @@ fn lod_occluded(p: vec3<f32>, d: vec3<f32>, k0: i32, max_steps: u32) -> bool {
     return false;
 }
 
+// Shade from the land past the fine grid: for a ray from p (fine cells) that
+// met nothing inside the grid, from where it leaves the grid on.
+fn land_occluded(p: vec3<f32>, d: vec3<f32>, max_steps: u32) -> bool {
+    let out = grid_span(p, d, vec3<f32>(P.grid_dims.xyz * 8)).y;
+    return lod_occluded(p + d * (out + 0.01), d, 0, max_steps);
+}
+
 fn lod_solid(k: i32, c: vec3<i32>) -> f32 {
     return select(0.0, 1.0, blocks_ray(lod_mat(k, c)));
 }
@@ -1891,7 +1898,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (occluded_coarse(cp, sun, max_steps)) { shadow = 0.0; }
                 } else {
                     let sh = trace(sp, sun, max_steps);
-                    if (sh.hit) {
+                    if (!sh.hit && !on_body && !submerged && land_occluded(sp, sun, max_steps)) {
+                        shadow = 0.0;
+                    } else if (sh.hit) {
                         shadow = 0.0;
                         // A distant crown represents many leaves and gaps.
                         // Let a portion of the sunlight through when the rest
@@ -1956,11 +1965,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // looking towards the sun (added once the colour is known).
             var through = vec3<f32>(0.0);
             if (leaf_through) {
-                var depth_m = sun_depth_at(hp) * 0.1 / dm;
-                if (depth_m < 0.0) { depth_m = select(0.0, 0.5, shadow < 0.5); }
                 let fwd = pow(max(dot(dir, sun), 0.0), 2.0);
+                var pass_through = leaf_sun(hp);
+                // (looking away from the sun the glow is too faint for rays of its own)
+                if (pass_through < 0.0) { pass_through = exp(-LEAF_PER_M * leaf_depth(hp, lvl, ndl * shadow > 0.0, select(0u, max_steps, fwd > 0.05))); }
                 let lit_face = ndl * shadow;
-                through = sun_light(sun) * exp(-depth_m * 0.6) * (0.12 + 2.4 * fwd) * (1.0 - 0.6 * lit_face) * clouds;
+                // (the creases between the leaf clusters stay darker, so a
+                // glowing crown keeps its shape)
+                through = sun_light(sun) * pass_through * (LEAF_GLOW_ALL + LEAF_GLOW_FWD * fwd) * (1.0 - 0.6 * lit_face) * ao * ao * clouds;
             }
             // light from glowing cells nearby (not on the glowing cells themselves)
             let emits = (u32(palette[h.mat].w) & MAT_FLAG_EMIT) != 0u;
@@ -2293,8 +2305,14 @@ struct SunJobs {
 
 const SUN_MAP_N: i32 = 1024;      // papinvox_render::SUN_MAP_N
 const SUN_MAP_M: f32 = 72.0;      // metres across (7 cm a texel), papinvox_render::SUN_MAP_M
+// The map holds, per texel, how far along the sun's direction its first
+// blocker lies (cells, from the grid's origin): below everything where the
+// ray meets nothing, SUN_MAP_UNKNOWN where it ran out of steps.
+const SUN_MAP_UNKNOWN: f32 = INF;
+const SUN_MAP_UP_M: f32 = 400.0;  // its rays start this far up-sun of the eye
 const SHAFT_STEPS: i32 = 12;
 const SHAFT_RANGE_M: f32 = 56.0;  // shafts end here; the aerial fog takes over
+const SHAFT_MAX: f32 = 0.45;      // the most light the haze adds
 const HAZE_PER_M: f32 = 0.015;    // sunlit haze: scattering and extinction along a shaft, 1/m
 
 struct SunFrame {
@@ -2302,7 +2320,6 @@ struct SunFrame {
     v: vec3<f32>,
     s: vec3<f32>,     // towards the sun
     texel: f32,       // cells
-    top: f32,         // sun-space height the rays start from (above the whole grid)
 };
 
 fn sun_frame() -> SunFrame {
@@ -2314,13 +2331,40 @@ fn sun_frame() -> SunFrame {
     f.s = s;
     let dm = f32(max(P.resolution.w, 1u));
     f.texel = SUN_MAP_M * 10.0 * dm / f32(SUN_MAP_N);
-    let size = vec3<f32>(P.grid_dims.xyz * 8);
-    f.top = dot(size * 0.5, s) + length(size) * 0.5 + 8.0;
     return f;
 }
 
 fn wrap_texel(k: vec2<i32>) -> vec2<i32> {
     return ((k % SUN_MAP_N) + vec2<i32>(SUN_MAP_N)) % SUN_MAP_N;
+}
+
+// Twelve points of a unit disc, the rim first.
+const SUN_DISC = array<vec2<f32>, 12>(
+    vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
+    vec2<f32>(0.55, 0.55), vec2<f32>(-0.55, 0.55), vec2<f32>(0.55, -0.55), vec2<f32>(-0.55, -0.55),
+    vec2<f32>(0.35, 0.1), vec2<f32>(-0.35, -0.1), vec2<f32>(-0.1, 0.35), vec2<f32>(0.1, -0.35),
+);
+// A blocker this far off (a hill, the trees on its crest) blurs its shadow's
+// edge over SUN_SOFT_M each way, as the width of the sun's disc does.
+const SUN_FAR_M: f32 = 40.0;
+const SUN_SOFT_M: f32 = 0.8;
+
+// The share of the sun that far blockers leave at p (cells): 1 all of it.
+fn far_sun(f: SunFrame, p: vec3<f32>) -> f32 {
+    let cells = 10.0 * f32(max(P.resolution.w, 1u));
+    let uv = vec2<f32>(dot(p, f.u), dot(p, f.v));
+    let limit = dot(p, f.s) + SUN_FAR_M * cells;
+    var open = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let k = vec2<i32>(floor((uv + SUN_DISC[i] * (SUN_SOFT_M * cells)) / f.texel));
+        let d = k - SJ.window.xy;
+        var blocker = -INF;
+        if (all(d >= vec2<i32>(0)) && all(d < vec2<i32>(SUN_MAP_N))) { blocker = textureLoad(sun_map, wrap_texel(k), 0).x; }
+        open += select(1.0, 0.0, blocker > limit && blocker != SUN_MAP_UNKNOWN);
+        // the rim agrees: no edge near
+        if (i == 3 && (open == 0.0 || open == 4.0)) { return open * 0.25; }
+    }
+    return open / 12.0;
 }
 
 // Bilinear percentage-closer filtering on a horizontal voxel face. Compare
@@ -2334,21 +2378,24 @@ fn ground_sun(p: vec3<f32>) -> f32 {
     let local = base - SJ.window.xy;
     if (any(local < vec2<i32>(0)) || any(local >= vec2<i32>(SUN_MAP_N - 1))) { return -1.0; }
     let frac = fract(uv);
-    let receiver = f.top - dot(p, f.s);
+    let receiver = dot(p, f.s);
+    let far = SUN_FAR_M * 10.0 * f32(max(P.resolution.w, 1u));
     var lit: array<f32, 4>;
     for (var i = 0u; i < 4u; i++) {
         let k = vec2<i32>(i32(i & 1u), i32(i >> 1u));
         let delta = (vec2<f32>(k) - frac) * f.texel;
-        let depth = receiver + dot(delta, vec2<f32>(f.u.y, f.v.y)) / max(f.s.y, 0.1);
+        let height = receiver - dot(delta, vec2<f32>(f.u.y, f.v.y)) / max(f.s.y, 0.1);
         let blocker = textureLoad(sun_map, wrap_texel(base + k), 0).x;
-        if (blocker < 0.0) { return -1.0; }
-        lit[i] = select(0.0, 1.0, depth <= blocker + 0.035);
+        if (blocker == SUN_MAP_UNKNOWN) { return -1.0; }
+        lit[i] = select(0.0, 1.0, height >= blocker - 0.035 || blocker > height + far);
     }
     // Interpolating differences preserves exactly 1 on uniformly lit ground.
     // That also skips the sky-visibility lookup for an unshadowed receiver.
     let lower = lit[0] + frac.x * (lit[1] - lit[0]);
     let upper = lit[2] + frac.x * (lit[3] - lit[2]);
-    return lower + frac.y * (upper - lower);
+    let near = lower + frac.y * (upper - lower);
+    if (near <= 0.0) { return 0.0; }
+    return near * far_sun(f, p);
 }
 
 // The sun map's light on any voxel face of normal `n` facing the sun:
@@ -2365,21 +2412,24 @@ fn face_sun(p: vec3<f32>, n: vec3<f32>) -> f32 {
     let local = base - SJ.window.xy;
     if (any(local < vec2<i32>(0)) || any(local >= vec2<i32>(SUN_MAP_N - 1))) { return -1.0; }
     let frac = fract(uv);
-    let receiver = f.top - dot(p, f.s);
+    let receiver = dot(p, f.s);
     let slope = vec2<f32>(dot(f.u, n), dot(f.v, n)) / ns;
+    let far = SUN_FAR_M * 10.0 * f32(max(P.resolution.w, 1u));
     let slack = 0.035 + 0.5 * f.texel * min(length(slope), 3.0);
     var lit: array<f32, 4>;
     for (var i = 0u; i < 4u; i++) {
         let k = vec2<i32>(i32(i & 1u), i32(i >> 1u));
         let delta = (vec2<f32>(k) - frac) * f.texel;
-        let depth = receiver + dot(delta, slope);
+        let height = receiver - dot(delta, slope);
         let blocker = textureLoad(sun_map, wrap_texel(base + k), 0).x;
-        if (blocker < 0.0) { return -1.0; }
-        lit[i] = select(0.0, 1.0, depth <= blocker + slack);
+        if (blocker == SUN_MAP_UNKNOWN) { return -1.0; }
+        lit[i] = select(0.0, 1.0, height >= blocker - slack || blocker > height + far);
     }
     let lower = lit[0] + frac.x * (lit[1] - lit[0]);
     let upper = lit[2] + frac.x * (lit[3] - lit[2]);
-    return lower + frac.y * (upper - lower);
+    let near = lower + frac.y * (upper - lower);
+    if (near <= 0.0) { return 0.0; }
+    return near * far_sun(f, p);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -2408,9 +2458,11 @@ fn sun_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!found) { return; }
     let f = sun_frame();
     let q = (vec2<f32>(k) + vec2<f32>(0.5)) * f.texel;
-    let o = f.u * q.x + f.v * q.y + f.s * f.top;
-    let h = trace_grid(o, -f.s, u32(P.grid_dims.w), P.grid_dims.xyz, 0u, 0.0);
-    textureStore(sun_map_out, wrap_texel(k), vec4<f32>(select(select(INF, h.t, h.hit), -1.0, h.limit), 0.0, 0.0, 0.0));
+    // the land past the grid too: a hill there shades what is inside
+    let top = dot(P.cam_pos.xyz, f.s) + SUN_MAP_UP_M * 10.0 * f32(max(P.resolution.w, 1u));
+    let o = f.u * q.x + f.v * q.y + f.s * top;
+    let h = trace_landscape(o, -f.s, INF, u32(P.grid_dims.w), 0.0).h;
+    textureStore(sun_map_out, wrap_texel(k), vec4<f32>(select(select(-INF, top - h.t, h.hit), SUN_MAP_UNKNOWN, h.limit), 0.0, 0.0, 0.0));
 }
 
 // 1 where grid-local point `p` sees the sun, 0 in shadow; outside the map lit.
@@ -2418,21 +2470,53 @@ fn sun_lit(f: SunFrame, p: vec3<f32>) -> f32 {
     let k = vec2<i32>(floor(vec2<f32>(dot(p, f.u), dot(p, f.v)) / f.texel));
     let d = k - SJ.window.xy;
     if (any(d < vec2<i32>(0)) || any(d >= vec2<i32>(SUN_MAP_N))) { return 1.0; }
-    let t = textureLoad(sun_map, wrap_texel(k), 0).x;
-    return select(0.0, 1.0, t < 0.0 || f.top - dot(p, f.s) < t + f.texel);
+    let blocker = textureLoad(sun_map, wrap_texel(k), 0).x;
+    return select(0.0, 1.0, blocker == SUN_MAP_UNKNOWN || dot(p, f.s) > blocker - f.texel);
 }
 
-// How deep grid-local point `p` lies in what is in front of it towards the
-// sun (cells from the sun map's first hit down to it); -1 off the map.
-fn sun_depth_at(p: vec3<f32>) -> f32 {
-    if (SJ.direction.w == 0.0) { return -1.0; }
+// Sunlight passing through leaves: what a metre of crown takes (1/m), and
+// how bright the rest is seen from any side and, on top, towards the sun.
+const LEAF_PER_M: f32 = 0.9;
+const LEAF_GLOW_ALL: f32 = 0.35;
+const LEAF_GLOW_FWD: f32 = 1.0;
+
+// The share of the sunlight that reaches the leaf at grid-local point `p`
+// through what is in front of it, averaged over the width of the sun's blur
+// (a hill's shadow then ends softly across a crown); -1 off the map.
+// (A map still catching up with an edit or a moving sun serves: leaves
+// that lost their shade until it has would flash.)
+fn leaf_sun(p: vec3<f32>) -> f32 {
+    if (P.misc.y == 0) { return -1.0; }
     let f = sun_frame();
-    let k = vec2<i32>(floor(vec2<f32>(dot(p, f.u), dot(p, f.v)) / f.texel));
-    let d = k - SJ.window.xy;
-    if (any(d < vec2<i32>(0)) || any(d >= vec2<i32>(SUN_MAP_N))) { return -1.0; }
-    let t = textureLoad(sun_map, wrap_texel(k), 0).x;
-    if (t < 0.0) { return -1.0; }
-    return max(f.top - dot(p, f.s) - t, 0.0);
+    let cells = 10.0 * f32(max(P.resolution.w, 1u));
+    let uv = vec2<f32>(dot(p, f.u), dot(p, f.v));
+    let height = dot(p, f.s);
+    var sum = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let k = vec2<i32>(floor((uv + SUN_DISC[i] * (SUN_SOFT_M * cells)) / f.texel));
+        let d = k - SJ.window.xy;
+        if (any(d < vec2<i32>(0)) || any(d >= vec2<i32>(SUN_MAP_N))) { return -1.0; }
+        let blocker = textureLoad(sun_map, wrap_texel(k), 0).x;
+        if (blocker == SUN_MAP_UNKNOWN) { return -1.0; }
+        sum += exp(-LEAF_PER_M * max(blocker - height, 0.0) / cells);
+    }
+    return sum / 12.0;
+}
+
+// How deep a leaf off the map lies in what is in front of it towards the
+// sun, in metres and roughly: none on a sunlit
+// face, some where the sun is clear a few metres on (the leaf lies in its
+// own crown), a lot where more is in the way (a hill, the woods). Without
+// steps to spend the leaf is taken to lie in its own crown.
+fn leaf_depth(p: vec3<f32>, lvl: i32, sunlit: bool, max_steps: u32) -> f32 {
+    if (P.misc.y == 0 || sunlit) { return 0.0; }
+    if (max_steps == 0u) { return 2.0; }
+    let sun = normalize(P.sun_dir.xyz);
+    let q = p + sun * (4.0 * 10.0 * f32(max(P.resolution.w, 1u)));
+    var blocked: bool;
+    if (lvl >= 0) { blocked = lod_occluded(q, sun, lvl, max_steps); }
+    else { blocked = trace(q, sun, max_steps).hit || land_occluded(q, sun, max_steps); }
+    return select(2.0, 8.0, blocked);
 }
 
 // Henyey-Greenstein phase function.
@@ -2479,7 +2563,12 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
         let w = exp(-HAZE_PER_M * t * cell_m) * 2.0 * x / n * dense;
         lit += sun_lit(f, p) * w;
     }
-    return scatter * lit * smoothstep(0.012, 0.04, most);
+    let add = scatter * lit * smoothstep(0.012, 0.04, most) * cloud_shadow(o + dir * (0.5 * t_end));
+    // Near the sun the lobe is tens of times the land's own light. Faint
+    // shafts keep their strength, the glow stops at SHAFT_MAX: the hills and
+    // trees in front of a low sun stay visible through it.
+    let over = add.r / SHAFT_MAX;
+    return add / sqrt(1.0 + over * over);
 }
 
 @compute @workgroup_size(8, 8, 1)

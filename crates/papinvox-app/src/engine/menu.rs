@@ -38,6 +38,9 @@ pub(super) enum Tool {
     Stamp,
 }
 
+/// Lower edge of the HUD's status card, in design pixels.
+const STATUS_CARD_BOTTOM: i32 = 38;
+
 impl Tool {
     fn label(self) -> &'static str {
         match self {
@@ -544,6 +547,20 @@ impl Engine {
         }
     }
 
+    /// Display pixels per design pixel of the in-game HUD.
+    fn hud_unit(&self) -> f32 {
+        let (w, h) = (self.ui.size.0 as f32, self.ui.size.1 as f32);
+        (w / 385.0).min(h / 315.0).floor().clamp(1.0, 4.0)
+    }
+
+    /// Top-left corner, in display pixels, where a game can draw its own
+    /// panel without covering the HUD's status card (walking or flying,
+    /// the hour and the position).
+    pub fn hud_free_top_left(&self) -> (f32, f32) {
+        let unit = self.hud_unit();
+        (6.0 * unit, (STATUS_CARD_BOTTOM + 6) as f32 * unit)
+    }
+
     /// The heads-up display while playing: the reticle; the material bar
     /// (1-9) with the equipped tool beside it and what the buttons do above
     /// it; where the player is and which way it faces; and the keys (F1).
@@ -552,7 +569,7 @@ impl Engine {
             self.stamp_preview();
         }
         let (w, h) = (self.ui.size.0 as f32, self.ui.size.1 as f32);
-        let unit = (w / 385.0).min(h / 315.0).floor().clamp(1.0, 4.0);
+        let unit = self.hud_unit();
         let (sw, sh) = ((w / unit).floor() as i32, (h / unit).floor() as i32);
         let small = (unit / 2.0).floor().max(1.0) as u32;
         let shade: Color = [0.05, 0.08, 0.06, 0.55];
@@ -589,8 +606,8 @@ impl Engine {
             format!("{dir:<2} {:>3.0}  {:.0} {:.0} {:.0} m", deg, p.x, p.y, p.z),
         ];
         let card_w = lines.iter().map(|l| l.len() as i32).max().unwrap_or(0) * 8 + 14;
-        c.rect([6, 6, card_w, 32], glass);
-        c.rect([6, 6, 2, 32], if self.player.is_some() { MINT } else { GOLD });
+        c.rect([6, 6, card_w, STATUS_CARD_BOTTOM - 6], glass);
+        c.rect([6, 6, 2, STATUS_CARD_BOTTOM - 6], if self.player.is_some() { MINT } else { GOLD });
         c.text(12, 9, 1, &lines[0], LIGHT);
         c.text(12, 24, 1, &lines[1], MINT);
 

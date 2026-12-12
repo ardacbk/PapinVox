@@ -193,8 +193,9 @@ impl Demo {
             }
             self.panel = lines;
         }
-        let m = e.ui.line_height();
-        e.ui.panel(m, m, &self.panel, [1.0, 1.0, 1.0, 1.0]);
+        // below the engine's status card, which holds the top left corner
+        let (x, y) = e.hud_free_top_left();
+        e.ui.panel(x, y, &self.panel, [1.0, 1.0, 1.0, 1.0]);
     }
 }
 

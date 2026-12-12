@@ -368,7 +368,7 @@ impl Renderer {
             &near.buf,
         );
         effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid), (&lod.buf, &near.buf));
-        reflect.bind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &scene_depth_view, internal_size, &look);
+        reflect.bind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &scene_depth_view, internal_size, &look, (&lod.buf, &near.buf));
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             timer: GpuTimer::new(device, queue),
@@ -567,6 +567,7 @@ impl Renderer {
             &self.scene_depth_view,
             self.internal_size,
             &self.look,
+            (&self.lod.buf, &self.near.buf),
         );
     }
 
@@ -704,6 +705,7 @@ impl Renderer {
         let old = std::mem::replace(&mut self.lod, self.lod_pending.take().unwrap().0);
         self.lod_spare = Some(old.buf);
         self.rebind(device);
+        self.reflect.land_changed();
         false
     }
 
@@ -725,6 +727,7 @@ impl Renderer {
                 let old = std::mem::replace(&mut self.near, lod::NearRes::empty(device));
                 self.near_spare = Some(old.buf);
                 self.rebind(device);
+                self.reflect.land_changed();
             }
         }
     }
@@ -750,6 +753,7 @@ impl Renderer {
         self.near_spare = Some(old.buf);
         self.rebind(device);
         self.effects.terrain_changed(); // its grass
+        self.reflect.land_changed();
         false
     }
 
@@ -764,6 +768,7 @@ impl Renderer {
     pub fn apply_near_upload_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &papinvox_core::lod::Level, up: &Upload, change: TerrainChange) {
         if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
             self.effects.terrain_changed_as(change);
+            self.reflect.land_changed();
         }
         let fits = match &self.near_pending {
             Some((res, _)) => res.apply(queue, near, up),

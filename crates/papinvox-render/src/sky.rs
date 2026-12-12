@@ -23,8 +23,9 @@ pub fn key_light(sun: Vec3) -> (Vec3, Vec3, f32) {
 }
 
 /// The hour a world starts at while no day cycle runs: late afternoon,
-/// the sun about 15° up, its light warm and low through the trees.
-pub const DEFAULT_HOUR: f32 = 16.75;
+/// the sun about 24° up, its light warm and low through the trees. (Much
+/// later the hills west of the starting valley leave it in their shade.)
+pub const DEFAULT_HOUR: f32 = 16.0;
 
 /// Direction of the sun at `hour` (0..24, local solar time): it rises in
 /// the east (+x) at 6, stands 55° high in the south (+z) at noon and sets

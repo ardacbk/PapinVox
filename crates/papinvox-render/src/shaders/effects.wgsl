@@ -243,7 +243,7 @@ fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool) {
     let lift = root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5;
     var shaded: bool;
     if (near) { shaded = lod_occluded(lift, sun, 0, u32(P.grid_dims.w) / 2u); }
-    else { shaded = trace(lift, sun, u32(P.grid_dims.w) / 2u).hit; }
+    else { shaded = trace(lift, sun, u32(P.grid_dims.w) / 2u).hit || land_occluded(lift, sun, u32(P.grid_dims.w) / 2u); }
     let lit = select(1u, 0u, shaded);
     // Near and far draw lists grow from opposite ends of the same allocation.
     // Allow for camera movement before the next scan when picking the list.

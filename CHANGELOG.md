@@ -213,6 +213,14 @@ until then, anything may change between commits.
   `voxel-core/assets/` (each crate holds what it embeds); the renderer and
   the demo are split into modules; `ARCHITECTURE.md` and `ROADMAP.md` moved
   to `docs/`.
+- Hills and trees past the editable grid shade the ground, the leaves and the
+  sunlit haze: no more glow through a hill, nor flat, bright crowns outside
+  the starting area. The haze round a low sun no longer hides the land behind
+  it. A world starts at 16:00, with the sun over the western hills.
+- Light through leaves fades with the thickness of the crown and keeps its
+  creases, instead of one flat bright colour towards the sun; the shadow of a
+  far hill ends softly across trees and ground.
+- `Engine::hud_free_top_left`: where a game's own panel clears the status card.
 
 ## 0.1.0
 

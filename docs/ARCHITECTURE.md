@@ -239,7 +239,12 @@ Camera movement traces newly visible strips. A moving sun uses exact ground
 shadow rays, while shafts retain their projection until the map refreshes.
 Terrain edits refresh the sun rays crossing the edited bricks before the
 same frame is shaded. Large regions use exact ground rays during a banded
-refresh. Loose-body edits leave the static sun map intact.
+refresh. The map's rays cross the land past the editable grid too, so a hill
+out there shades the ground, the leaves and the haze; when that land is
+replaced round the eye, the old texels serve until the bands have passed.
+Blockers over 40 m off blur the edge of their shadow over the width of twelve
+samples; light through leaves averages the crown's thickness over the same
+samples. Loose-body edits leave the static sun map intact.
 Shadow sampling uses a fixed noise pattern when temporal accumulation is disabled.
 
 **Falling leaves.** The runtime samples upward near the eye for exposed

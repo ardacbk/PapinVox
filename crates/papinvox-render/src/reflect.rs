@@ -26,6 +26,9 @@ pub(crate) struct Reflect {
     /// Next band of rows to refresh.
     pub(crate) map_band: i32,
     bands_left: i32,
+    /// The sweep under way follows the land past the grid, not an edit: the
+    /// texels it has not reached yet still serve.
+    sweep_soft: bool,
     dirty_cells: Option<(IVec3, IVec3)>,
     last_steps: Option<i32>,
     last_light: Option<Vec3>,
@@ -222,6 +225,8 @@ impl Reflect {
                 storage_entry(1),
                 storage_entry(2),
                 storage_entry(3),
+                storage_entry(29),
+                storage_entry(30),
                 wgpu::BindGroupLayoutEntry {
                     binding: 22,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -285,6 +290,7 @@ impl Reflect {
             map_last: None,
             map_band: 0,
             bands_left: 0,
+            sweep_soft: false,
             dirty_cells: None,
             last_steps: None,
             last_light: None,
@@ -305,6 +311,7 @@ impl Reflect {
         depth: &wgpu::TextureView,
         size: (u32, u32),
         look: &LookRes,
+        (lod, near): (&wgpu::Buffer, &wgpu::Buffer),
     ) {
         self.map_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sun map bg"),
@@ -314,6 +321,8 @@ impl Reflect {
                 wgpu::BindGroupEntry { binding: 1, resource: index.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: pool.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: palette.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&self.map_view) },
                 wgpu::BindGroupEntry { binding: 24, resource: self.jobs_buf.as_entire_binding() },
             ],
@@ -361,8 +370,21 @@ impl Reflect {
         if let Some((lo, hi)) = bounds {
             self.dirty_cells = Some(self.dirty_cells.map_or((lo, hi), |(a, z)| (a.min(lo), z.max(hi))));
         } else {
-            self.bands_left = SUN_MAP_N as i32 / SUN_MAP_BAND;
+            self.sweep();
         }
+    }
+
+    /// Trace every band again after an edit, the ground on exact rays until then.
+    fn sweep(&mut self) {
+        self.bands_left = SUN_MAP_N as i32 / SUN_MAP_BAND;
+        self.sweep_soft = false;
+    }
+
+    /// The land past the grid was replaced or extended round the eye: trace
+    /// every band again, the old texels serving meanwhile.
+    pub(crate) fn land_changed(&mut self) {
+        self.sweep_soft |= self.bands_left == 0;
+        self.bands_left = SUN_MAP_N as i32 / SUN_MAP_BAND;
     }
 
     /// Update the world-space depth map before terrain or shafts sample it.
@@ -373,7 +395,7 @@ impl Reflect {
         light: Option<(Vec3, Vec3, i32)>,
         ts: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> bool {
-        match (light, &self.map_bg) {
+        match (light, self.map_bg.clone()) {
             (Some((sun, cam, steps)), Some(mbg)) => {
                 let steady = self.last_light.is_none_or(|last| last == sun);
                 self.last_light = Some(sun);
@@ -381,13 +403,13 @@ impl Reflect {
                     self.map_last = None;
                 }
                 if self.last_steps != Some(steps) {
-                    self.bands_left = SUN_MAP_N as i32 / SUN_MAP_BAND;
+                    self.sweep();
                 }
                 self.last_steps = Some(steps);
                 let band = (self.bands_left > 0).then_some(self.map_band);
                 let (mut jobs, corner) = sun_map_jobs(sun, cam, self.map_last, band);
                 if self.dirty_cells.take().is_some_and(|bounds| !jobs.refresh_cells(bounds)) {
-                    self.bands_left = SUN_MAP_N as i32 / SUN_MAP_BAND;
+                    self.sweep();
                 }
                 if jobs.rects[0][2..] == [SUN_MAP_N as i32, SUN_MAP_N as i32] {
                     self.bands_left = 0;
@@ -397,7 +419,7 @@ impl Reflect {
                 }
                 self.map_last = Some((corner, Vec3::from_slice(&jobs.direction)));
                 // Ground uses exact rays until edits have reached every row.
-                let valid = self.bands_left == 0 && steady;
+                let valid = (self.bands_left == 0 || self.sweep_soft) && steady;
                 jobs.direction[3] = if valid { 1.0 } else { 0.0 };
                 if jobs.window[3] > 0 || valid != self.ground_valid {
                     queue.write_buffer(&self.jobs_buf, 0, bytemuck::bytes_of(&jobs));
@@ -406,7 +428,7 @@ impl Reflect {
                 if jobs.window[3] > 0 {
                     let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sun map"), timestamp_writes: ts });
                     cp.set_pipeline(&self.map_pipeline);
-                    cp.set_bind_group(0, mbg, &[]);
+                    cp.set_bind_group(0, &mbg, &[]);
                     cp.dispatch_workgroups((jobs.window[3] as u32).div_ceil(64), 1, 1);
                     return true;
                 }
