@@ -96,7 +96,7 @@ impl Engine {
         let (big, small) = ((res() / 2).max(1) as u32, (res() / 4).max(1) as u32);
         let n = if heavy { 2 } else { 1 };
         for side in [-1., 1.] {
-            for (material, size, count, speed) in [(ids::PLANKS, big, 7 * n, 1.25), (ids::PLANKS, small, 12 * n, 1.7), (bark, small, 8 * n, 0.95)] {
+            for (material, size, count, speed) in [(ids::PLANKS, big, n, 1.25), (ids::PLANKS, small, 3 * n, 1.7), (bark, small, 2 * n, 0.95)] {
                 self.effects.emit(Emitter {
                     pos: at - f * (0.04 * cpm),
                     spread: Vec3::splat(0.05 * cpm),
@@ -108,7 +108,7 @@ impl Engine {
                     kind: Kind::Debris,
                     size,
                     material,
-                    life: (0.35, 1.1),
+                    life: (0.18, 0.46),
                 });
             }
         }

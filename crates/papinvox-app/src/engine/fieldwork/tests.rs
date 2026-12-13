@@ -576,3 +576,29 @@ fn growth_never_reaches_the_player() {
     }
     assert_eq!(e.site_material(IVec3::new(40, 36, 48)), ids::STONE);
 }
+
+#[test]
+fn missed_world_ticks_do_not_stretch_a_jump_or_repeat_edits() {
+    let mut e = valley(false);
+    e.enable_sculpting();
+    e.walk_from_camera();
+    e.step(&mut ());
+    let mut reference = e.player.clone().unwrap();
+    let tick = e.sim.tick;
+    for frame in 0..24 {
+        e.input.set_key(KeyCode::Space, frame == 0);
+        e.catch_up_player(3.0 * DT);
+        for _ in 0..3 {
+            e.sim.player_step(&mut reference, Vec3::ZERO, frame == 0, DT as f32);
+        }
+        let pl = e.player.as_ref().unwrap();
+        assert_eq!(pl.pos, reference.pos);
+        assert_eq!(pl.vel, reference.vel);
+        if frame == 1 {
+            assert!(!pl.on_ground);
+        }
+    }
+    assert!(reference.on_ground);
+    assert_eq!(e.sim.tick, tick);
+    assert!(e.history.is_empty());
+}

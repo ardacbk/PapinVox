@@ -1180,6 +1180,10 @@ impl World {
     /// One revision for the whole batch; touched bricks are compacted and marked dirty.
     /// The cells are written in order (a cell listed twice ends with its last value).
     pub fn write_cells(&mut self, cells: &[(IVec3, MaterialId)]) -> ChangeSet {
+        self.write_runs(&Self::cell_runs(cells))
+    }
+
+    pub(crate) fn cell_runs(cells: &[(IVec3, MaterialId)]) -> Vec<(IVec3, u32, MaterialId)> {
         let mut runs: Vec<(IVec3, u32, MaterialId)> = Vec::new();
         for &(p, m) in cells {
             match runs.last_mut() {
@@ -1187,7 +1191,7 @@ impl World {
                 _ => runs.push((p, 1, m)),
             }
         }
-        self.write_runs(&runs)
+        runs
     }
 
     /// [`World::write_cells`] for runs of `len` cells from `start` along +x,
@@ -1283,14 +1287,17 @@ impl World {
         }
         // the chunks replaced (and the plan's hold on them) are freed on
         // another thread: a felled tree's are thousands of bricks
-        if old.len() > 16 {
-            std::thread::spawn(move || drop(old));
-        }
         if stale.is_empty() {
+            if old.len() > 16 {
+                std::thread::spawn(move || drop((old, p.filled, p.segs, p.at, p.groups)));
+            }
             // nothing changed in between: the record worked out ahead holds
             let mut cs = p.record;
             self.revise(&mut cs, false);
             return cs;
+        }
+        if old.len() > 16 {
+            std::thread::spawn(move || drop(old));
         }
         // the plan's groups where their chunk is as it was, the others
         // written now

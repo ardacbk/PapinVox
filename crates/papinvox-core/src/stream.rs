@@ -70,6 +70,9 @@ pub struct Stream {
     columns: Columns,
     /// Columns still to load for the focus, nearest last.
     pending: Vec<(i32, i32)>,
+    // Warm only the cache. The tick still chooses the actual columns
+    // after commands, body movement and changes of focus.
+    warming: Option<std::thread::JoinHandle<()>>,
     /// Loaded columns with a changed chunk: they stay (a chunk's revision
     /// never goes back to 0). Found again after a load.
     changed: std::collections::BTreeSet<(i32, i32)>,
@@ -104,6 +107,7 @@ fn half_chunks(metres: f32) -> i32 {
 /// The rows of the far land's fine column (`cx`, `cz`) as generated, from
 /// row 0 up to over everything on it (all air above).
 type Rows = Arc<[Option<Chunk>]>;
+type CachedRows = Arc<std::sync::OnceLock<Rows>>;
 
 /// Fine columns of the far land as generated, shared by the land loaded
 /// into the simulation ([`Stream`]) and the land drawn in fine cells round
@@ -112,7 +116,7 @@ type Rows = Arc<[Option<Chunk>]>;
 /// `CACHE_COLUMNS`.
 #[derive(Default)]
 pub struct ColumnCache {
-    map: Mutex<FastMap<(i32, i32), (Rows, u64)>>,
+    map: Mutex<FastMap<(i32, i32), (CachedRows, u64)>>,
     stamp: std::sync::atomic::AtomicU64,
 }
 
@@ -122,20 +126,17 @@ impl ColumnCache {
     }
 
     fn contains(&self, k: (i32, i32)) -> bool {
-        self.map.lock().unwrap().contains_key(&k)
+        self.map.lock().unwrap().get(&k).is_some_and(|(rows, _)| rows.get().is_some())
     }
 
     /// Column (`cx`, `cz`), made here if no one made it yet.
     fn get_or_make(&self, far: &FarLand, cx: i32, cz: i32) -> Rows {
-        if let Some(e) = self.map.lock().unwrap().get_mut(&(cx, cz)) {
-            e.1 = self.touch();
-            return e.0.clone();
-        }
-        let o = IVec2::new(cx, cz) * CHUNK;
-        let top = (far.top(o, o + IVec2::splat(CHUNK)).div_euclid(CHUNK) + 1).max(1);
-        let rows: Rows = far.column(0, cx, cz, 0..top).into();
+        // The focus, prefetch and display workers often meet at the same
+        // column. Reserve its slot before generating outside the map lock.
         let mut map = self.map.lock().unwrap();
-        map.insert((cx, cz), (rows.clone(), self.touch()));
+        let e = map.entry((cx, cz)).or_default();
+        e.1 = self.touch();
+        let rows = e.0.clone();
         if map.len() > CACHE_COLUMNS {
             // let the quarter used least lately go: taken out here, freed
             // on another thread (thousands of chunks; the simulation's
@@ -144,11 +145,18 @@ impl ColumnCache {
             let cut = CACHE_COLUMNS / 4;
             let (_, &mut limit, _) = stamps.select_nth_unstable(cut);
             let old: Vec<(i32, i32)> = map.iter().filter(|e| e.1 .1 <= limit).map(|e| *e.0).collect();
-            let gone: Vec<Rows> = old.iter().filter_map(|k| map.remove(k)).map(|e| e.0).collect();
+            let gone: Vec<CachedRows> = old.iter().filter_map(|k| map.remove(k)).map(|e| e.0).collect();
             drop(map);
             std::thread::spawn(move || drop(gone));
+        } else {
+            drop(map);
         }
-        rows
+        rows.get_or_init(|| {
+            let o = IVec2::new(cx, cz) * CHUNK;
+            let top = (far.top(o, o + IVec2::splat(CHUNK)).div_euclid(CHUNK) + 1).max(1);
+            far.column(0, cx, cz, 0..top).into()
+        })
+        .clone()
     }
 }
 
@@ -201,6 +209,7 @@ impl Stream {
             focus: None,
             columns: BTreeMap::new(),
             pending: vec![],
+            warming: None,
             changed: Default::default(),
             shared: Arc::default(),
             cache: Arc::default(),
@@ -253,6 +262,24 @@ impl Stream {
             self.made_here += 1;
         }
         make_column(&self.far, &self.cache, cx, cz)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.warming.as_ref().is_none_or(|h| h.is_finished())
+    }
+
+    fn warm_next(&mut self) {
+        let cold: Vec<_> =
+            self.pending.iter().rev().copied().filter(|k| !self.columns.contains_key(k)).take(LOADS_PER_TICK).filter(|&k| !self.cache.contains(k)).collect();
+        if cold.is_empty() {
+            return;
+        }
+        let (far, cache) = (self.far.clone(), self.cache.clone());
+        self.warming = Some(std::thread::spawn(move || {
+            crate::gen::par_map_with_workers(&cold, 4, |&(x, z)| {
+                cache.get_or_make(&far, x, z);
+            });
+        }));
     }
 
     fn set_focus(&mut self, at: IVec3) {
@@ -374,6 +401,11 @@ impl Sim {
     fn load_column(&mut self, cx: i32, cz: i32) {
         let Some(st) = &mut self.stream else { return };
         let col = st.take(cx, cz);
+        self.install_column(cx, cz, col);
+    }
+
+    fn install_column(&mut self, cx: i32, cz: i32, col: Column) {
+        let st = self.stream.as_mut().unwrap();
         let mut coords = Vec::with_capacity(col.chunks.len());
         let end = col.floor + col.chunks.len() as i32;
         for (cy, ch) in (col.floor..).zip(col.chunks) {
@@ -484,16 +516,35 @@ impl Sim {
                 self.load_column(x, z);
             }
         }
-        let mut n = 0;
-        while n < LOADS_PER_TICK {
-            let st = self.stream.as_mut().unwrap();
-            let Some((x, z)) = st.pending.pop() else { break };
-            if !st.columns.contains_key(&(x, z)) {
+        // A cold cache can otherwise serialize a full tick of terrain
+        // generation on the player thread. Keep installation in focus order.
+        let st = self.stream.as_mut().unwrap();
+        if let Some(job) = st.warming.take() {
+            job.join().expect("warming terrain columns");
+        }
+        let mut batch = Vec::new();
+        while batch.len() < LOADS_PER_TICK {
+            let Some(key) = st.pending.pop() else { break };
+            if !st.columns.contains_key(&key) {
+                batch.push(key);
+            }
+        }
+        let cold = batch.iter().filter(|&&key| !st.cache.contains(key)).count();
+        if cold >= 3 {
+            st.shared.state.lock().unwrap().loaded.extend(batch.iter().copied());
+            st.loaded_count += batch.len() as u64;
+            st.made_here += cold as u64;
+            let columns = crate::gen::par_map_with_workers(&batch, 4, |&(x, z)| make_column(&st.far, &st.cache, x, z));
+            for ((x, z), col) in batch.into_iter().zip(columns) {
+                self.install_column(x, z, col);
+            }
+        } else {
+            for (x, z) in batch {
                 self.load_column(x, z);
-                n += 1;
             }
         }
         self.unload_far(&bodies);
+        self.stream.as_mut().unwrap().warm_next();
     }
 
     /// Let go of the columns far from the focus that are as generated.

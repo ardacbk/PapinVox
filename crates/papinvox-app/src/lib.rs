@@ -678,6 +678,7 @@ impl<G: Game> Runner<G> {
         if let Some(p) = &mut self.pads {
             p.poll(&mut self.engine, &mut self.game);
         }
+        let dropped = self.clock.dropped_time;
         let (n, alpha) = self.clock.advance(dt);
         // paused: the ticks that came due are dropped, not caught up later
         let n = if self.engine.paused() { 0 } else { n };
@@ -691,6 +692,7 @@ impl<G: Game> Runner<G> {
             }
             self.engine.step(&mut self.game);
         }
+        self.engine.catch_up_player(self.clock.dropped_time - dropped);
         self.engine.frame(&mut self.game, dt as f32);
         if self.engine.view.quit {
             let _ = self.engine.store_settings();

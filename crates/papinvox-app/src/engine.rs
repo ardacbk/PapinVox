@@ -1530,7 +1530,7 @@ impl Engine {
         game.tick(self);
         self.field_tick();
         if self.controls.movement && !self.aboard() {
-            self.movement(DT as f32);
+            self.movement(DT as f32, true);
         }
         self.carry();
         self.follow_land();
@@ -1551,8 +1551,9 @@ impl Engine {
         let wet = |m| matches!(m, ids::AIR | ids::WATER);
         let litter = |m| wet(m) || papinvox_core::material::is_foliage(m) || matches!(m, ids::EMBER | ids::CHAR);
         let runs = || changes.iter().flat_map(|cs| cs.runs.iter());
-        self.tick_change = runs()
-            .map(|r| {
+        self.tick_change = None;
+        for r in runs() {
+            let change = {
                 use papinvox_render::TerrainChange;
                 if wet(r.old) && wet(r.new) {
                     TerrainChange::Water
@@ -1561,8 +1562,12 @@ impl Engine {
                 } else {
                     TerrainChange::Ground
                 }
-            })
-            .max();
+            };
+            self.tick_change = self.tick_change.max(Some(change));
+            if change == papinvox_render::TerrainChange::Ground {
+                break;
+            }
+        }
         let object = |m: MaterialId| papinvox_core::object::family(m).is_some();
         if changes.iter().any(|cs| cs.runs.iter().any(|r| object(r.old) || object(r.new))) {
             self.object_rev += 1;
@@ -2087,7 +2092,19 @@ impl Engine {
         out
     }
 
-    fn movement(&mut self, dt: f32) {
+    /// Keep the walker on wall time when a support worker or the frame
+    /// budget prevents world ticks. Reuse the normal collision step, never
+    /// queue extra pushes, tool strokes or world commands. Bound long pauses.
+    pub(crate) fn catch_up_player(&mut self, dropped: f64) {
+        if dropped <= 0. || self.paused() || !self.controls.movement || self.player.is_none() || self.aboard() {
+            return;
+        }
+        for _ in 0..((dropped / DT).round() as usize).min(12) {
+            self.movement(DT as f32, false);
+        }
+    }
+
+    fn movement(&mut self, dt: f32, push_bodies: bool) {
         let (f, r, _) = self.camera.basis();
         let flat = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
         let k = |a: &str| self.action_held(a);
@@ -2176,7 +2193,9 @@ impl Engine {
             }
             let Some(pl) = &mut self.player else { return };
             // leaning on a loose piece pushes it (not the one in hand)
-            if let Some(push) = self.sim.push_contact(pl, wish).filter(|c| !matches!(c, Command::Push { body, .. } if Some(*body) == held)) {
+            if let Some(push) =
+                push_bodies.then(|| self.sim.push_contact(pl, wish)).flatten().filter(|c| !matches!(c, Command::Push { body, .. } if Some(*body) == held))
+            {
                 self.sim.submit(push);
             }
             // the eye follows steps and crouching smoothly, never more than 30 cm behind

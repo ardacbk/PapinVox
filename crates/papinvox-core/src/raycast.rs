@@ -397,13 +397,47 @@ pub struct GpuGrid {
 /// [`GpuGrid::encode_body_bricks`].
 pub struct BodyBricks {
     revision: u64,
+    batch: Option<BodyBatch>,
     bricks: Vec<Result<u32, Box<[u32]>>>,
     lights: Vec<BrickLight>,
+}
+
+// A large crown can have over 100,000 mixed bricks. Pack those on the
+// build worker into reusable 64 KiB spans. No brick crosses a span, so
+// publishing only has to relocate the index and copy consecutive words.
+const BODY_SPAN: usize = 16384;
+struct BodyBatch {
+    entries: Vec<u32>,
+    words: Vec<u32>,
+}
+
+impl BodyBatch {
+    fn pack(bricks: Vec<Result<u32, Box<[u32]>>>) -> Self {
+        let mut words = Vec::new();
+        let entries = bricks
+            .into_iter()
+            .map(|brick| match brick {
+                Ok(entry) => entry,
+                Err(record) => {
+                    let end = words.len().next_multiple_of(BODY_SPAN);
+                    if words.len() != end && words.len() + record.len() > end {
+                        words.resize(end, 0);
+                    }
+                    let entry = words.len() as u32 + 1;
+                    words.extend_from_slice(&record);
+                    entry
+                }
+            })
+            .collect();
+        words.resize(words.len().next_multiple_of(BODY_SPAN), 0);
+        Self { entries, words }
+    }
 }
 
 /// One body as encoded for the GPU: its brick entries (empty for a flat
 /// body), and the pool records it holds a use of.
 struct BodyData {
+    spans: Vec<u32>,
     revision: u64,
     flat: Option<u32>,
     dims: IVec3,
@@ -414,8 +448,13 @@ struct BodyData {
 }
 
 impl BodyData {
+    fn in_span(&self, off: u32) -> bool {
+        let i = self.spans.partition_point(|&start| start <= off);
+        i > 0 && off - self.spans[i - 1] < BODY_SPAN as u32
+    }
+
     fn packed_offsets(&self) -> impl Iterator<Item = u32> + '_ {
-        self.entries.iter().copied().filter(|&e| e != 0 && e & UNIFORM_BIT == 0).map(|e| e - 1)
+        self.entries.iter().copied().filter(|&e| e != 0 && e & UNIFORM_BIT == 0).map(|e| e - 1).filter(|&off| !self.in_span(off))
     }
 }
 
@@ -788,6 +827,9 @@ impl GpuGrid {
             for off in d.packed_offsets() {
                 self.drop_body_brick(off);
             }
+            if !d.spans.is_empty() {
+                self.free.entry(BODY_SPAN as u32).or_default().extend(d.spans);
+            }
         }
         self.body_slots.clear();
         let base = self.groups.len() as u32;
@@ -843,7 +885,7 @@ impl GpuGrid {
                         Err(words) => self.place_body_record(&words, up) + 1,
                     };
                     let old = std::mem::replace(&mut data.entries[i], entry);
-                    if old != 0 && old & UNIFORM_BIT == 0 {
+                    if old != 0 && old & UNIFORM_BIT == 0 && !data.in_span(old - 1) {
                         self.drop_body_brick(old - 1);
                     }
                 }
@@ -904,15 +946,33 @@ impl GpuGrid {
             bricks.extend(out);
             lights.extend(l);
         }
-        BodyBricks { revision: b.revision, bricks, lights }
+        let batch = (bricks.len() >= 16384 && b.cells.len() > FLAT_MAX_CELLS as usize).then(|| BodyBatch::pack(std::mem::take(&mut bricks)));
+        BodyBricks { revision: b.revision, bricks, lights, batch }
     }
 
     /// Encode one body in the format [`Self::body_format`] picks for it.
     fn encode_body(&mut self, b: &crate::body::VoxelBody, up: &mut Upload, pre: Option<BodyBricks>) -> BodyData {
         let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
-        let BodyBricks { bricks, lights, .. } = pre.filter(|p| p.revision == b.revision).unwrap_or_else(|| Self::encode_body_bricks(b));
+        let BodyBricks { bricks, lights, batch, .. } = pre.filter(|p| p.revision == b.revision).unwrap_or_else(|| Self::encode_body_bricks(b));
         let dry = crate::hull::dry_cells(b);
         let cells = b.dims.x * b.dims.y * b.dims.z;
+        if let Some(BodyBatch { mut entries, words }) = batch.filter(|_| self.body_format != BodyFormat::Flat) {
+            let mut spans = Vec::with_capacity(words.len() / BODY_SPAN);
+            for span in words.chunks_exact(BODY_SPAN) {
+                let (off, grew) = self.alloc_words(span);
+                spans.push(off);
+                up.pool_grew |= grew;
+                up.pool_ranges.push((off, BODY_SPAN as u32));
+            }
+            for e in &mut entries {
+                if *e != 0 && *e & UNIFORM_BIT == 0 {
+                    let i = (*e - 1) as usize;
+                    *e = spans[i / BODY_SPAN] + (i % BODY_SPAN) as u32 + 1;
+                }
+            }
+            spans.sort_unstable();
+            return BodyData { spans, revision: b.revision, flat: None, dims: db, entries, dry, lights };
+        }
         let brick_words = bricks.len() + bricks.iter().map(|e| e.as_ref().err().map_or(0, |w| w.len())).sum::<usize>();
         let flat = match self.body_format {
             BodyFormat::Auto => cells <= FLAT_MAX_CELLS && (cells as usize).div_ceil(2) < brick_words,
@@ -923,7 +983,7 @@ impl GpuGrid {
             let cells: Vec<MaterialId> = b.cells.iter().collect();
             let words: Vec<u32> = cells.chunks(2).map(|p| p[0] as u32 | (p.get(1).copied().unwrap_or(AIR) as u32) << 16).collect();
             let off = self.place_body_record(&words, up);
-            return BodyData { revision: b.revision, flat: Some(off), dims: b.dims, entries: vec![], dry, lights };
+            return BodyData { spans: vec![], revision: b.revision, flat: Some(off), dims: b.dims, entries: vec![], dry, lights };
         }
         let entries = bricks
             .into_iter()
@@ -932,7 +992,7 @@ impl GpuGrid {
                 Err(words) => self.place_body_record(&words, up) + 1,
             })
             .collect();
-        BodyData { revision: b.revision, flat: None, dims: db, entries, dry, lights }
+        BodyData { spans: vec![], revision: b.revision, flat: None, dims: db, entries, dry, lights }
     }
 
     fn place_body_record(&mut self, words: &[u32], up: &mut Upload) -> u32 {
@@ -1356,6 +1416,36 @@ mod tests {
         let mut other = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
         other.set_bodies_prepared(std::slice::from_ref(&b), &mut pre).unwrap();
         assert_eq!(plain.body_index, other.body_index);
+    }
+
+    #[test]
+    fn large_body_spans_survive_patches_and_are_reused() {
+        use crate::body::VoxelBody;
+        let cells: Vec<_> = (0..2048)
+            .flat_map(|i| {
+                let p = IVec3::new(i % 26, (i / 26) % 26, i / 676) * BRICK;
+                [(p, PLANKS), (p + IVec3::splat(5), PLANKS)]
+            })
+            .collect();
+        let mut grid = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
+        let mut size = None;
+        for id in 1..=2 {
+            let mut b = VoxelBody::from_local(id, IVec3::splat(26 * BRICK), &cells, Vec3::ZERO, glam::Quat::IDENTITY);
+            grid.set_bodies(std::slice::from_ref(&b));
+            assert!(grid.refs.is_empty());
+            for &(p, m) in &cells {
+                assert_eq!(body_cell(&grid, &grid.body_slots[0], p), m);
+            }
+            assert_eq!(b.carve(&EditShape::Sphere { center: IVec3::ZERO, radius: 2.0 }).len(), 1);
+            b.edit_bounds = Some((b.revision, IVec3::ZERO, IVec3::splat(2)));
+            b.set_shape_revision(b.revision + 1);
+            grid.set_bodies(std::slice::from_ref(&b));
+            assert_eq!(body_cell(&grid, &grid.body_slots[0], IVec3::ZERO), AIR);
+            assert_eq!(body_cell(&grid, &grid.body_slots[0], IVec3::splat(5)), PLANKS);
+            grid.set_bodies(&[]);
+            assert!(grid.refs.is_empty());
+            assert_eq!(*size.get_or_insert(grid.pool.len()), grid.pool.len());
+        }
     }
 
     #[test]

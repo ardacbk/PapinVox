@@ -396,8 +396,8 @@ pub(crate) fn blow(
     };
     let mut depths: Vec<f32> = cut.iter().map(|&(a, b)| pressure(a, b)).collect();
     let share = (sound * (40 * bite / (10 * r)).clamp(4, 40) as usize / 100).max((r * r) as usize);
-    depths.sort_unstable_by(f32::total_cmp);
-    let depth = depths[share.min(depths.len()) - 1].clamp(0.5, bite as f32);
+    let rank = share.min(depths.len()) - 1;
+    let depth = (*depths.select_nth_unstable_by(rank, f32::total_cmp).1).clamp(0.5, bite as f32);
     // The lower cheek of the notch is flat, the upper one slopes.
     let high = bite;
     let inside = |a: i32, b: i32, c: i32| {

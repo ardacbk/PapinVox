@@ -96,6 +96,7 @@ pub fn timber(m: MaterialId) -> bool {
 }
 
 type Writes = Vec<(IVec3, MaterialId)>;
+type StrokeRuns = Vec<(IVec3, u32, MaterialId)>;
 
 // A brush visits the same few chunks many thousands of times. Keep
 // pointers for just this stroke. The rare petal outside the rectangle
@@ -174,6 +175,11 @@ impl<'a> Patch<'a> {
         if self.get(p) != Some(AIR) {
             return false;
         }
+        self.dry(p)
+    }
+
+    #[inline]
+    fn dry(&self, p: IVec3) -> bool {
         let w = wcell(p);
         if let Some(i) = Self::index(w - self.wet_start, self.wet_size) {
             self.wet.is_empty() || !self.wet[i]
@@ -678,16 +684,16 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
 
 #[cfg(test)]
 pub(crate) fn plan(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> Writes {
-    plan_stroke(world, water, at, radius, mode).0
+    plan_stroke(world, water, at, radius, mode).0.into_iter().flat_map(|(p, n, m)| (0..n).map(move |i| (p + IVec3::X * i as i32, m))).collect()
 }
 
-/// The cells a stroke changes, and whether it broke a standing trunk.
-pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> (Writes, bool) {
+/// The ordered x runs a stroke changes, and whether it broke a standing trunk.
+pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> (StrokeRuns, bool) {
     let mut broke = false;
     let mut writes = match mode {
         Stroke::Sweep { to, cut } if to.clamp(IVec3::splat(-MAX_SWEEP * radius), IVec3::splat(MAX_SWEEP * radius)) == to => {
             let reach = radius + to.abs().max_element() / 2 + 1;
-            sweep::sweep(&Patch::new(world, water, at, reach), at, radius, to, cut)
+            return (sweep::sweep(&Patch::new(world, water, at, reach), at, radius, to, cut), false);
         }
         Stroke::Sweep { .. } => vec![],
         Stroke::Chop => notch(world, at, radius),
@@ -701,10 +707,11 @@ pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, 
     };
     // Dense strokes spend most of their time sorting individual cells.
     // Three stable counting passes produce the same x runs in z,y,x order.
-    if writes.len() >= 8192 && matches!(mode, Stroke::Sculpt { .. } | Stroke::Sweep { .. }) && radius <= 80 {
+    if writes.len() >= 8192 && matches!(mode, Stroke::Sculpt { .. } | Stroke::Hew { .. }) && radius <= 80 && crate::res() <= 8 {
         let mut scratch = vec![(IVec3::ZERO, AIR); writes.len()];
         for axis in 0..3 {
-            // A sculpt column reaches at most 2r + the stroke depth.
+            // A sculpt column reaches 2r plus its depth. A wedge spans
+            // at most FELL_DM * res + 4 * radius plus its exposed skin.
             let bin = |p: IVec3| (p[axis] - at[axis] + 512) as usize;
             let mut start = [0_usize; 1024];
             for &(p, _) in &writes {
@@ -726,7 +733,7 @@ pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, 
     } else {
         writes.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
     }
-    (writes, broke)
+    (World::cell_runs(&writes), broke)
 }
 
 #[cfg(test)]

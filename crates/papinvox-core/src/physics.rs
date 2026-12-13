@@ -612,9 +612,18 @@ impl Physics {
         // only cells in or next to a mirrored brick matter; decide that per brick
         let r = crate::res();
         let pb = IVec3::splat(BRICK * r); // cells per pbrick
-        let mut near: BTreeMap<(i32, i32, i32), bool> = BTreeMap::new();
+        let mut near = crate::fasthash::FastMap::default();
         if !self.bricks.is_empty() {
             for cs in changes {
+                // Dense cuts have many rows per brick. Every render brick
+                // belongs to one physics brick, so use the shorter list
+                // for broad phase only. Exact runs still decide exposure.
+                if !cs.bricks.is_empty() && cs.bricks.len() < cs.runs.len() {
+                    for &b in &cs.bricks {
+                        near.insert(key(b.div_euclid(IVec3::splat(r))), false);
+                    }
+                    continue;
+                }
                 for run in &cs.runs {
                     if self.flexible_crowns && blocks_ray(run.old) == blocks_ray(run.new) {
                         continue;
@@ -629,7 +638,7 @@ impl Physics {
                 *v = NEIGH27.iter().any(|&d| self.bricks.contains(&key(gb + d)));
             }
         }
-        let mut touched: BTreeSet<(i32, i32, i32)> = BTreeSet::new();
+        let mut centres = crate::fasthash::FastSet::default();
         let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
         let mirrored = near.values().any(|&v| v);
         for cs in changes {
@@ -644,10 +653,7 @@ impl Physics {
                     let (q0, q1) = (p.div_euclid(IVec3::splat(r)), l.div_euclid(IVec3::splat(r)));
                     for qx in q0.x..=q1.x {
                         let q = IVec3::new(qx, q0.y, q0.z);
-                        touched.insert(key(q));
-                        for n in NEIGH {
-                            touched.insert(key(q + n));
-                        }
+                        centres.insert(q);
                     }
                     lo = lo.min(p);
                     hi = hi.max(l);
@@ -657,6 +663,15 @@ impl Physics {
                 if let Some(r) = self.chunks.get_mut(&key(*c)) {
                     *r = cs.revision;
                 }
+            }
+        }
+        // Expand each 10 cm cell just once even at high render resolution.
+        // Restore the previous ordered-set traversal before touching physics.
+        let mut touched = BTreeSet::new();
+        for q in centres {
+            touched.insert(key(q));
+            for n in NEIGH {
+                touched.insert(key(q + n));
             }
         }
         for (x, y, z) in touched {

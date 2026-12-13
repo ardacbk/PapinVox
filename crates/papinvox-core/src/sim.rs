@@ -626,6 +626,9 @@ impl Sim {
     /// A busy worker only changes when the host draws another frame. The
     /// publish tick, command order and blocking headless path stay identical.
     pub fn step_ready(&mut self) -> bool {
+        if self.stream.as_ref().is_some_and(|s| !s.ready()) {
+            return false;
+        }
         let flight = self.flight.get_mut().unwrap();
         if flight.running.as_ref().is_some_and(|h| !h.is_finished()) {
             return false;
@@ -765,7 +768,7 @@ impl Sim {
                             self.counters.commands_rejected += 1;
                         } else {
                             self.world.claim_op(*op_id);
-                            let cs = self.world.write_cells(&writes);
+                            let cs = self.world.write_runs(&writes);
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
                             self.strokes.push((*op_id, changes.len()));
@@ -1190,6 +1193,7 @@ impl Sim {
             let build = std::thread::spawn(move || {
                 let mut p = Self::prepare_parts(parts, rule);
                 p.write = Some(Box::new(world.prepare_runs(&p.clear)));
+                p.clear = Vec::new();
                 if encode {
                     p.gpu = p.bodies.iter().map(|b| crate::raycast::GpuGrid::encode_body_bricks(&b.0)).collect();
                 }
@@ -1211,6 +1215,10 @@ impl Sim {
             }
             let (job, _, ready) = self.support_jobs.remove(i);
             self.counters.support_budget_hits += job.budget_hits;
+            // Releasing a whole crown's visited set can itself take a frame.
+            if job.units > 1_000_000 {
+                std::thread::spawn(move || drop(job));
+            }
             if let Some(cs) = self.publish(ready.expect("ready").take()) {
                 out.push(cs);
             }
@@ -1286,6 +1294,10 @@ impl Sim {
             }
             let (job, _, ready) = self.support_jobs.remove(i);
             self.counters.support_budget_hits += job.budget_hits;
+            // Releasing a whole crown's visited set can itself take a frame.
+            if job.units > 1_000_000 {
+                std::thread::spawn(move || drop(job));
+            }
             if let Some(cs) = self.publish(ready.expect("ready").take()) {
                 out.push(cs);
             }
@@ -1306,7 +1318,8 @@ impl Sim {
             }
             // the walk recorded each cell's material (a change to it restarts
             // the search); the id is given when it is published
-            let body = crate::body::VoxelBody::from_world_cells(0, &part);
+            let mut body = crate::body::VoxelBody::from_world_cells(0, &part);
+            (body.angvel, body.linvel) = body.felling_tip();
             // cleared in y, z, x order, read off the body's grid
             let at = body.pos.as_ivec3();
             let keys = crate::physics::body_run_pcells(&body, crate::res(), rule >= 5, |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
@@ -1331,7 +1344,6 @@ impl Sim {
             self.counters.detached_cells += body.solid as u64;
             body.id = self.next_body;
             self.next_body += 1;
-            (body.angvel, body.linvel) = body.felling_tip();
             self.rigid.set_ready_keys(body.id, keys, shape);
             if let Some(g) = gpu.next() {
                 self.ready_bricks.insert(body.id, g);
