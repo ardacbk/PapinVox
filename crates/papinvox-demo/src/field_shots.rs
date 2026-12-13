@@ -598,3 +598,44 @@ pub(super) fn surfaces(dir: &str) {
         write_bmp(&format!("{dir}/{name}.bmp"), size.0, size.1, &gpu.read_rgba()).unwrap();
     }
 }
+
+/// Every solid material as a rough 3 m block in daylight, four to a picture.
+/// `--looks FILE` tries another recipe file without building it in.
+pub(super) fn materials(dir: &str) {
+    use papinvox_core::world::World;
+    std::fs::create_dir_all(dir).expect("material shot directory");
+    let r = papinvox_core::res();
+    let m = (10 * r) as f32;
+    let mats: Vec<_> = papinvox_core::material::catalog().iter().filter(|m| !m.transparent).map(|m| (m.id, m.key)).collect();
+    let args: Vec<String> = std::env::args().collect();
+    let looks = args.iter().position(|a| a == "--looks").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let mut shown = None;
+    for (page, group) in mats.chunks(4).enumerate() {
+        let mut world = World::with_chunks(IVec3::new(4, 2, 2) * r);
+        for x in 0..128 * r {
+            let mat = group[((x / (32 * r)) as usize).min(group.len() - 1)].0;
+            let u = x as f32 / m;
+            for y in 0..36 * r {
+                let v = y as f32 / m;
+                // steep below, a broken slope above, like a natural bank
+                let z = 2.6 + 0.09 * (u * 4. + v * 2.).sin() + 0.05 * (v * 9. - u * 3.).sin() + (v - 2.2).max(0.) * 1.3;
+                world.fill_box(IVec3::new(x, y, (z * m) as i32), IVec3::new(x + 1, y + 1, 64 * r), mat);
+            }
+        }
+        let mut e = Engine::new(world).unwrap();
+        e.resume_menu();
+        e.controls.editing = false;
+        e.controls.carrying = false;
+        e.settings.sun_dir = Vec3::new(-0.55, 0.8, -0.6).normalize();
+        e.camera = Camera::look_at(Vec3::new(6.4, 2.4, -2.5) * m, Vec3::new(6.4, 1.75, 3.) * m, 42.);
+        let size = (1920, 720);
+        e.gpu_info.output_size = size;
+        let config = Config { looks: looks.clone(), ..Config::default() };
+        let gpu = shown.insert(Offscreen::new(&mut e, size, &config).expect("graphics"));
+        for _ in 0..16 {
+            gpu.draw_frame(&mut e, &mut (), 0., 1. / 60.);
+        }
+        write_bmp(&format!("{dir}/{page:02}.bmp"), size.0, size.1, &gpu.read_rgba()).unwrap();
+        println!("{page:02}: {}", group.iter().map(|g| g.1).collect::<Vec<_>>().join(", "));
+    }
+}

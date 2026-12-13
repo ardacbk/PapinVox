@@ -12,51 +12,52 @@
 # res (cells per 10 cm). noise(p, size) gives blobs about size across.
 # See papinvox_render::looks for all the functions.
 
-gradient stone_g = 0 #301e1a, 0.23 #58372c, 0.41 #80513e, 0.57 #a37054, 0.73 #bb9177, 0.86 #e2b798, 1 #fae0bc
-gradient shale_g = 0 #292731, 0.2 #494752, 0.4 #686874, 0.56 #8f8d8b, 0.72 #b2a79e, 0.87 #cdc5b8, 1 #e3dccf
-gradient oak_g = 0 #492537, 0.38 #9e4e31, 0.67 #d8823e, 1 #ffcc73
-gradient beds_g = 0 #49271d, 0.28 #81513b, 0.45 #a26b4e, 0.63 #c5875d, 0.82 #e0ae80, 1 #ffdeb0
-gradient dirt_g = 0 #291a15, 0.22 #4d3024, 0.39 #69412d, 0.57 #8c5a3d, 0.74 #aa7855, 0.88 #cc9d73, 1 #eed0aa
+gradient stone_g = 0 #3f3b38, 0.25 #67625d, 0.5 #8e887e, 0.75 #b2a997, 1 #d6cbb5
+gradient shale_g = 0 #34363a, 0.25 #565a5e, 0.5 #7c7e7c, 0.75 #a19d92, 1 #c9c3b4
+gradient oak_g = 0 #432d20, 0.35 #775236, 0.68 #a87c50, 1 #d2aa7b
+gradient beds_g = 0 #6b5443, 0.3 #957458, 0.55 #b69470, 0.8 #d0b48d, 1 #e6d3b0
+gradient dirt_g = 0 #2a211b, 0.28 #47372a, 0.52 #634e3a, 0.76 #80684d, 1 #a38a69
 gradient grass_g = 0 #21452a, 0.29 #3d7625, 0.48 #69a52b, 0.68 #95c835, 1 #dfe763
-gradient sand_g   = 0 #b9a273, 0.5 #ccb787, 1 #e2cf9f
-gradient bark_g   = 0 #382035, 0.6 #854030, 1 #d98147
+gradient sand_g = 0 #b39b72, 0.5 #cfb98f, 1 #e8d8b4
+gradient bark_g = 0 #2a211d, 0.35 #4b3a2e, 0.7 #6e5844, 1 #927a60
 gradient leaf_g   = 0 #11393e, 0.45 #287349, 1 #b2ca39
 gradient pink_g   = 0 #a8365e, 0.5 #d45e86, 1 #ec8eae
 gradient copper_g = 0 #751320, 0.37 #c52409, 0.65 #fc4907, 1 #ffa91b
-gradient path_g   = 0 #9d7044, 0.5 #b98853, 1 #d6a76d
+gradient path_g = 0 #6d543b, 0.5 #94775a, 1 #b89b78
 gradient pine_g   = 0 #163148, 0.5 #226158, 1 #71a258
 gradient birch_g  = 0 #4e8a0c, 0.5 #7ab818, 1 #aedc34
 gradient autumn_g = 0 #8a3c04, 0.45 #d6820c, 1 #f6b624
 gradient moss_g   = 0 #346a14, 0.6 #56961e, 1 #86bc34
-gradient pbark_g  = 0 #2c1a12, 0.5 #4c2e20, 1 #72462f
+gradient pbark_g = 0 #2d1f19, 0.45 #5f4030, 0.75 #84593f, 1 #a87a58
 gradient rainbow  = 0 #ff6060, 0.17 #ffb860, 0.33 #ffef60, 0.5 #70ff90, 0.67 #60c8ff, 0.83 #a868ff, 1 #ff6060
 
-# Use one swatch per voxel face. Clustered marks link the small
-# cells into larger shapes without painting through their edges.
+# Use one swatch per voxel face. Each material is one quiet colour that
+# drifts over metres, angular fragments (chips) for its structure and a
+# little grain. Keep the contrast of each layer low: a strong soft layer
+# reads as a stain. Sizes that share no common multiple never line up.
 look stone {
-    # Folded iron-rich rock. The warp follows a vein through changes
-    # of face direction and through newly cut or detached material.
-    let fold = noise(cell, 94cm) - 0.5
-    let split = noise(cell + vec3(31cm, 0, 9cm), 28cm) - 0.5
-    let chip = noise(cell, 65mm) - 0.5
-    let warp = fold * 38cm + split * 15cm + chip * 3cm
-    let p = vec3(cell.x + warp, cell.y - cell.x * 0.38 + cell.z * 0.26 - warp, cell.z + warp * 0.6)
-    let bed = noise(p * vec3(0.72, 1.95, 0.81), 48cm)
-    let fault = noise(p * vec3(1.6, 0.74, 1.32), 37cm)
-    let grit = noise(p, 31mm) - 0.5
-    let vein = 1 - smoothstep(0.012, 0.068, abs(bed - 0.59 + chip * 0.12))
-    let seam = 1 - smoothstep(0.008, 0.046, abs(fault - 0.39))
-    let shade = 0.48 + fold * 0.48 + split * 0.38 + (bed - 0.5) * 0.64 + chip * 0.41 + grit * 0.26
-    let ochre = gradient(stone_g, shade - seam * (0.17 + chip * 0.2))
-    let quartz = smoothstep(0.42, 0.73, fault + chip * 0.3 + grit * 0.22)
-    albedo = mix(ochre, #f8d9b9, vein * quartz * 0.56)
+    # Weathered grey rock. Tilted, bent slabs break into smaller facets.
+    let drift = noise(cell, 2.9m) - 0.5
+    let bend = noise(cell, 83cm) - 0.5
+    let chip = noise(cell, 11cm) - 0.5
+    let p = vec3(cell.x + bend * 24cm + chip * 5cm, (cell.y + cell.x * 0.31 - cell.z * 0.22 + bend * 31cm) * 2.1 + chip * 7cm, cell.z - bend * 19cm)
+    let slab = chips(p, 47cm) - 0.5
+    let facet = chips(p, 13cm) - 0.5
+    let grit = noise(cell, 19mm) - 0.5
+    let crack = (1 - smoothstep(0.01, 0.07 + chip * 0.08, seams(p, 47cm))) * smoothstep(0.5, 0.7, noise(cell, 43cm))
+    let shade = 0.53 + drift * 0.6 + bend * 0.3 + slab * 0.13 + facet * 0.1 + chip * 0.2 + grit * 0.32
+    let rock = gradient(stone_g, shade - crack * 0.22)
+    # Iron warms some beds. Pale sage lichen grows in ragged colonies.
+    let iron = smoothstep(0.5, 0.78, noise(cell + vec3(3m, 7m, 1m), 1.7m) + slab * 0.16)
+    let lichen = smoothstep(0.6, 0.7, noise(cell + vec3(5m, 0, 2m), 37cm) + chip * 0.42 + grit * 0.34 + drift * 0.3)
+    albedo = mix(rock * mix(vec3(1), vec3(1.13, 0.96, 0.78), iron), #99a07a * (0.8 + shade * 0.35), lichen * 0.5)
 }
 
 # Dry stone masonry. The courses wander and break at different
 # lengths. Recessed joints collect moss, raised lips catch the light.
 look brick {
     let chip = noise(cell, 48mm) - 0.5
-    let grain = noise(cell, 23mm) - 0.5
+    let grain = noise(cell, 19mm) - 0.5
     let warp = noise(cell, 33cm) - 0.5
     let y = (cell.y + warp * 13cm + chip * 32mm) / 18cm
     let row = floor(y)
@@ -64,15 +65,17 @@ look brick {
     let size = 29cm + shift * 24cm
     let run = (cell.x + cell.z + warp * 17cm + chip * 6cm) / size + shift
     let id = hash(vec3(floor(run), row, 9))
+    let warm = hash(vec3(floor(run), row, 31))
     let side = abs(fract(run) - 0.5)
     let top = abs(fract(y) - 0.5)
     let rim = max(top, side * 1.08 - 0.05) + max(0, top + side - 0.69) * 0.35
     let gap = smoothstep(0.418, 0.505, rim + grain * 0.075)
     let lip = smoothstep(0.3, 0.4, rim) * (1 - gap)
-    let shade = 0.35 + id * 0.31 + warp * 0.42 + chip * 0.64 + grain * 0.32 + lip * (fract(y) - 0.5) * 0.43
+    let shade = 0.37 + id * 0.27 + warp * 0.2 + chip * 0.27 + grain * 0.3 + lip * (fract(y) - 0.5) * 0.3
     let moss = smoothstep(0.51, 0.76, noise(cell, 56cm) + chip * 0.31)
-    let block = mix(gradient(shale_g, shade), #667742, moss * rim * 0.78)
-    albedo = mix(block, mix(#242027, #3b4926, moss), gap * 0.94)
+    let tint = mix(vec3(0.95, 0.99, 1.04), vec3(1.1, 0.98, 0.84), warm)
+    let block = mix(gradient(shale_g, shade) * tint, #6f7a4c, moss * rim * 0.7)
+    albedo = mix(block, mix(#37332e, #414a2c, moss), gap * 0.9)
 }
 
 # fresh wood in an axe cut: long pale fibres, rings where it is cut across
@@ -88,69 +91,94 @@ look planks {
     let across = mix(cell.y, cell.z, abs(face.y))
     let axis = mix(cell.x, cell.z, abs(face.x))
     let row = floor(across / 20cm)
-    let run = axis / 1.6m + hash(vec3(row,0,0))
+    let run = axis / 1.6m + hash(vec3(row, 0, 0))
     let plank = hash(vec3(row, floor(run), 7))
-    let fibre = noise(vec3(axis * 0.14, across, plank * 72cm), 7cm)
-    let knot = step(0.74, noise(vec3(axis * 0.65, across, plank * 35cm), 10cm))
-    let edge = step(0.87, fract(across / 20cm))
-    let shade = 0.25 + 0.34 * plank + 0.37 * fibre - 0.22 * edge - 0.25 * knot
-    albedo = gradient(oak_g, floor(shade * 6) / 5)
+    let grey = hash(vec3(row, floor(run), 23))
+    # Grain bends around knots and differs on each board.
+    let sway = noise(vec3(axis * 0.4, across, plank * 3m), 31cm) - 0.5
+    let fibre = noise(vec3(axis * 0.07, across + sway * 9cm, plank * 2m), 37mm) - 0.5
+    let figure = noise(vec3(axis * 0.16, across + sway * 14cm, plank * 5m), 13cm) - 0.5
+    let knot = smoothstep(0.75, 0.86, noise(vec3(axis * 0.6, across, plank * 4m), 12cm))
+    let edge = 1 - smoothstep(0.02, 0.075, 0.5 - abs(fract(across / 20cm) - 0.5))
+    let butt = 1 - smoothstep(0.003, 0.009, 0.5 - abs(fract(run) - 0.5))
+    let shade = 0.56 + (plank - 0.5) * 0.3 + fibre * 0.5 + figure * 0.36 - knot * 0.34 - max(edge, butt) * 0.36
+    let wood = gradient(oak_g, shade)
+    albedo = mix(wood, vec3(dot(wood, vec3(0.3, 0.59, 0.11))), 0.08 + grey * 0.22)
 }
 
 look sandstone {
-    let bend = noise(cell, 1.35m) - 0.5
-    let flake = noise(cell, 13cm) - 0.5
-    let grit = noise(cell, 29mm) - 0.5
-    let rise = cell.y + cell.x * 0.19 - cell.z * 0.13 + bend * 52cm + flake * 7cm
-    let shelf = noise(vec3(cell.x, rise * 3.6, cell.z), 59cm)
-    let lens = noise(vec3(cell.z, rise * 2.2, cell.x), 17cm)
-    let band = 1 - smoothstep(0.012, 0.09, abs(shelf - 0.57))
-    let clay = gradient(beds_g, 0.46 + bend * 0.61 + flake * 0.5 + grit * 0.28 + (shelf - 0.5) * 0.53 + (lens - 0.5) * 0.48)
-    albedo = mix(clay, #ffdfb4, band * smoothstep(0.4, 0.71, lens) * 0.39)
+    # Thin, gently folded beds in buff and cream. Chips break their edges.
+    let fold = noise(cell, 2.3m) - 0.5
+    let flake = noise(cell, 17cm) - 0.5
+    let grit = noise(cell, 19mm) - 0.5
+    let rise = cell.y + cell.x * 0.11 - cell.z * 0.08 + fold * 60cm + flake * 4cm
+    let bed = noise(vec3(cell.x * 0.16, rise, cell.z * 0.16), 23cm) - 0.5
+    let lamina = noise(vec3(cell.x * 0.22, rise, cell.z * 0.22) + vec3(9m, 0, 4m), 61mm) - 0.5
+    let facet = chips(vec3(cell.x, rise * 2.4, cell.z), 21cm) - 0.5
+    let shade = 0.56 + fold * 0.22 + bed * 0.55 + lamina * 0.24 + facet * 0.12 + flake * 0.14 + grit * 0.24
+    let rust = smoothstep(0.5, 0.75, noise(vec3(cell.x * 0.3, rise, cell.z * 0.3) + vec3(2m, 5m, 0), 71cm))
+    albedo = gradient(beds_g, shade) * mix(vec3(1), vec3(1.08, 0.9, 0.76), rust * 0.75)
 }
 
 look dirt {
-    # Deep loam, broken clods, iron stains and pale embedded grit.
-    let bank = noise(cell, 86cm) - 0.5
-    let clod = noise(cell, 14cm) - 0.5
-    let p = vec3(cell.x + clod * 6cm, cell.y * 1.48 + bank * 26cm, cell.z - clod * 8cm)
-    let clay = noise(p, 34cm) - 0.5
-    let lump = noise(p, 54mm) - 0.5
-    let grit = noise(cell, 24mm) - 0.5
-    let flint = noise(cell + vec3(0, 11cm, 23cm), 76mm)
-    let shade = 0.49 + bank * 0.44 + clay * 0.57 + clod * 0.51 + lump * 0.43 + grit * 0.31
-    let fleck = smoothstep(0.685, 0.795, flint + lump * 0.28 + grit * 0.2)
-    albedo = mix(gradient(dirt_g, shade), #dcb691, fleck * (0.33 + clod * 0.48))
+    # Crumbly loam: clods with darker gaps, damp and dry areas, and a few
+    # small stones that sit in it.
+    let damp = noise(cell, 1.9m) - 0.5
+    let bank = noise(cell, 43cm) - 0.5
+    let lump = noise(cell, 97mm) - 0.5
+    let grit = noise(cell, 21mm) - 0.5
+    let p = cell + vec3(lump * 4cm, bank * 6cm, lump * -3cm)
+    let clod = chips(p, 74mm) - 0.5
+    let gap = 1 - smoothstep(0.03, 0.2, seams(p, 74mm))
+    let shade = 0.52 + damp * 0.42 + bank * 0.24 + lump * 0.2 + clod * 0.2 + grit * 0.38 - gap * 0.11
+    let q = cell + vec3(7m, lump * 2cm, 3m)
+    let pebble = step(1.06 - smoothstep(0.4, 0.75, noise(cell, 83cm)) * 0.16, chips(q, 61mm)) * smoothstep(0.1, 0.22, seams(q, 61mm))
+    albedo = mix(gradient(dirt_g, shade), gradient(stone_g, 0.42 + grit * 0.5 + bank * 0.6 + hash(floor(q / 9cm)) * 0.2), pebble * 0.7)
 }
 
 look grass {
-    let meadow = noise(cell, 3.7m)
-    let patch = noise(cell, 52cm)
-    let tips = noise(cell, 8cm)
-    let seed = noise(cell, 28mm)
-    albedo = gradient(grass_g, 0.32 * meadow + 0.36 * patch + 0.22 * tips + 0.1 * seed)
+    let meadow = noise(cell, 4.3m)
+    let patch = noise(cell, 71cm)
+    let tuft = noise(cell, 17cm)
+    let tips = noise(cell, 59mm)
+    let seed = noise(cell, 23mm)
+    albedo = gradient(grass_g, 0.36 * meadow + 0.24 * patch + 0.16 * tuft + 0.14 * tips + 0.1 * seed)
 }
 
 look sand {
-    let dune = noise(cell, 74cm)
-    let ripple = noise(cell * vec3(0.56,1.3,1), 15cm)
-    let grain = noise(cell, 23mm)
-    albedo = gradient(sand_g, 0.25 * dune + 0.36 * ripple + 0.39 * grain)
+    # Fine pale grains, wide soft drifts and a few dark or shell flecks.
+    let dune = noise(cell, 2.1m) - 0.5
+    let drift = noise(cell * vec3(0.55, 1.3, 1), 29cm) - 0.5
+    let grain = noise(cell, 17mm) - 0.5
+    let speck = hash(cell)
+    let shade = 0.55 + dune * 0.38 + drift * 0.24 + grain * 0.34 + (speck - 0.5) * 0.12
+    albedo = gradient(sand_g, shade) * (1 - 0.24 * step(0.985, speck)) * (1 + 0.12 * step(speck, 0.012))
 }
 
 look gravel {
-    let grain = noise(cell, 32mm)
-    let stone = noise(cell, 11cm)
-    let pebble = smoothstep(0.42, 0.56, stone + (grain - 0.5) * 0.23)
-    albedo = gradient(shale_g, pebble * 0.27 + grain * 0.44 + noise(cell, 47cm) * 0.29)
+    # Rounded stones of mixed rock over dark fines.
+    let bend = noise(cell, 9cm) - 0.5
+    let p = cell + vec3(bend * 2cm, bend * -3cm, bend * 2cm)
+    let id = chips(p, 67mm)
+    let hue = fract(id * 7.31)
+    let body = smoothstep(0.04, 0.24, seams(p, 67mm))
+    let grit = noise(cell, 17mm) - 0.5
+    let shade = 0.33 + id * 0.42 + (noise(cell, 1.3m) - 0.5) * 0.25 + grit * 0.26
+    let tint = mix(vec3(0.93, 0.98, 1.06), vec3(1.16, 0.97, 0.78), hue * hue)
+    albedo = mix(#443d35, gradient(shale_g, shade) * tint, 0.18 + 0.82 * body)
 }
 
 look log {
-    let strand = noise(cell * vec3(1,0.105,1), 8cm)
-    let scale = noise(cell * vec3(1,0.4,1), 5cm)
-    let bark = gradient(bark_g, floor(6 * (0.73 * strand + 0.27 * scale)) / 5)
-    let rings = step(0.64, fract(noise(cell,32cm) * 7))
-    albedo = mix(bark, gradient(oak_g, 0.78 - 0.24 * rings), abs(face.y))
+    # Long plates of bark split by dark furrows. Cut tops show pale wood.
+    let twist = noise(cell * vec3(1, 0.4, 1), 23cm) - 0.5
+    let p = vec3(cell.x + twist * 6cm, cell.y * 0.19, cell.z - twist * 5cm)
+    let plate = chips(p, 57mm) - 0.5
+    let furrow = 1 - smoothstep(0.03, 0.24, seams(p, 57mm))
+    let strand = noise(cell * vec3(1, 0.13, 1), 31mm) - 0.5
+    let age = noise(cell, 1.1m) - 0.5
+    let bark = gradient(bark_g, 0.56 + plate * 0.2 + strand * 0.42 + age * 0.3 - furrow * 0.3)
+    let rings = noise(cell * vec3(1, 0.2, 1), 27mm) - 0.5
+    albedo = mix(bark, gradient(oak_g, 0.6 + rings * 0.45 + age * 0.2), abs(face.y) * 0.7)
 }
 
 # tree tops: one shade per cluster of leaves (28 cm noise), the leaves in it
@@ -183,21 +211,30 @@ look leaves_pine {
 
 # birch: white bark with dark dashes across it and dark patches
 look bark_birch {
-    let dash = step(0.84, hash(cell * vec3(0.4, 1, 0.4) / 1cm))
-    let patch = step(0.74, noise(cell * vec3(1, 2.5, 1), 5cm))
-    albedo = mix(base * (0.9 + 0.1 * hash(cell)), #2b2522, max(dash * 0.85, patch * 0.75))
+    let age = noise(cell, 67cm) - 0.5
+    let curl = noise(cell * vec3(0.4, 1.5, 0.4), 9cm) - 0.5
+    let grain = noise(cell, 19mm) - 0.5
+    # short dark pores across the trunk, and rough black scars
+    let dash = smoothstep(0.66, 0.74, noise(cell * vec3(0.3, 1.9, 0.3), 43mm) + curl * 0.2)
+    let scar = smoothstep(0.71, 0.79, noise(cell * vec3(0.8, 1.5, 0.8) + vec3(4m, 1m, 0), 19cm) + grain * 0.3)
+    let white = mix(#e4dfd2, #c4b7a2, clamp(0.35 + age * 1.1 + curl * 0.8, 0, 1)) * (1 + grain * 0.14)
+    albedo = mix(white, #38322d, max(dash * 0.72, scar * 0.86))
 }
 
 # pine: reddish plates
 look bark_pine {
-    let plate = noise(cell * vec3(1, 0.28, 1), 8cm)
-    let flake = noise(cell * vec3(1, 0.54, 1), 2cm)
-    let crack = smoothstep(0.004, 0.065, abs(plate + flake * 0.18 - 0.59))
-    albedo = gradient(pbark_g, plate * 0.65 + flake * 0.42) * (0.52 + crack * 0.48)
+    let twist = noise(cell * vec3(1, 0.5, 1), 19cm) - 0.5
+    let p = vec3(cell.x + twist * 5cm, cell.y * 0.4, cell.z - twist * 4cm)
+    let plate = chips(p, 69mm) - 0.5
+    let crack = (1 - smoothstep(0.02, 0.22, seams(p, 69mm))) * smoothstep(0.2, 0.6, noise(cell, 13cm))
+    let flake = noise(cell * vec3(1, 0.6, 1), 23mm) - 0.5
+    let age = noise(cell, 1.3m) - 0.5
+    albedo = gradient(pbark_g, 0.6 + plate * 0.3 + flake * 0.44 + age * 0.32 - crack * 0.34)
 }
 
 look moss {
-    albedo = gradient(moss_g, noise(cell, 29cm) * 0.48 + noise(cell, 8cm) * 0.34 + noise(cell, 22mm) * 0.18)
+    let cushion = chips(cell + vec3(noise(cell, 13cm) * 5cm), 83mm) - 0.5
+    albedo = gradient(moss_g, 0.06 + noise(cell, 1.1m) * 0.32 + noise(cell, 23cm) * 0.24 + noise(cell, 57mm) * 0.2 + noise(cell, 21mm) * 0.18 + cushion * 0.12)
 }
 
 # toadstools: white spots on red
@@ -211,7 +248,15 @@ look mushroom_stem, stem, reed, berry, cattail {
 }
 
 look path {
-    albedo = gradient(path_g, noise(cell, 8cm)) * (0.92 + 0.16 * hash(cell))
+    # Trodden earth with small stones pressed into it.
+    let wear = noise(cell, 1.4m) - 0.5
+    let scuff = noise(cell, 19cm) - 0.5
+    let grit = noise(cell, 21mm) - 0.5
+    let p = cell + vec3(scuff * 3cm, 0, scuff * -3cm)
+    let id = chips(p, 53mm)
+    let stone = step(1.05 - smoothstep(0.4, 0.75, noise(cell, 71cm)) * 0.2, id) * smoothstep(0.08, 0.2, seams(p, 53mm))
+    let earth = gradient(path_g, 0.52 + wear * 0.36 + scuff * 0.3 + grit * 0.36 + (id - 0.5) * 0.1)
+    albedo = mix(earth, gradient(stone_g, 0.7 + grit * 0.4 + scuff * 0.4), stone * 0.7)
 }
 
 look flower_yellow, flower_purple, flower_pink, flower_white, flower_red, flower_blue, flower_orange {
@@ -227,17 +272,22 @@ look flower_cyan {
 
 # flower hearts glow softly, each at its own pace
 look flower_centre {
-    let phase = hash(floor(cell / 10cm)) * 6.28
+    let phase = chips(cell, 10cm) * 6.28
     albedo = base
     emission = vec3(1.0, 0.62, 0.25) * (0.35 + 0.35 * sin(time * 2.2 + phase))
 }
 
 # plane tree: bark flaking off in patches of olive, grey, cream and brown
-gradient plane_g  = 0 #463f30, 0.35 #625d48, 0.7 #858066, 1 #b3ab88
+gradient plane_g = 0 #565043, 0.35 #7a735c, 0.7 #a09a7c, 1 #cbc5a6
 look bark_plane {
-    let patch = noise(cell * vec3(1, 0.6, 1), 9cm)
-    let flake = floor(patch * 4) / 3
-    albedo = gradient(plane_g, flake * 0.85 + hash(cell) * 0.15)
+    # Flakes fall off in jigsaw pieces and show paler bark underneath.
+    let curl = noise(cell, 9cm) - 0.5
+    let p = vec3(cell.x + curl * 9cm, cell.y * 0.62 + curl * 7cm, cell.z - curl * 9cm)
+    let flake = chips(p, 11cm)
+    let rim = 1 - smoothstep(0.02, 0.1, seams(p, 11cm))
+    let grain = noise(cell, 21mm) - 0.5
+    let age = noise(cell, 91cm) - 0.5
+    albedo = gradient(plane_g, 0.3 + flake * flake * 0.4 + curl * 0.3 + grain * 0.28 + age * 0.3 - rim * 0.1)
 }
 
 # willow: silvery yellow green
@@ -246,12 +296,28 @@ look leaves_willow {
     albedo = gradient(willow_g, floor(6 * (noise(cell, 51cm) * 0.65 + noise(cell, 9cm) * 0.35)) / 5)
 }
 
-# embers: charred black with glowing cracks that flicker, each 10 cm block
-# at its own pace
+# embers: charred black with glowing cracks between the lumps. Each lump
+# flickers at its own pace
 look ember {
-    let phase = hash(floor(cell / 10cm)) * 6.28
+    let phase = chips(cell, 11cm) * 6.28
     let flick = 0.75 + 0.15 * sin(time * 9.0 + phase) + 0.1 * sin(time * 23.0 + phase * 3.0)
-    let crack = max(smoothstep(0.55, 0.75, noise(cell, 4cm)), step(0.92, hash(cell)))
+    let lump = cell + vec3(noise(cell, 13cm) * 7cm)
+    let heat = smoothstep(0.42, 0.7, noise(cell, 23cm) + (noise(cell, 31mm) - 0.5) * 0.4)
+    let crack = max(1 - smoothstep(0.02, 0.13, seams(lump, 71mm)), step(0.97, hash(cell))) * heat
     albedo = vec3(0.05, 0.03, 0.025)
     emission = mix(vec3(0.09, 0.015, 0.005), vec3(1.5, 0.55, 0.1), crack) * flick
+}
+
+# cold white with faint blue hollows and a rare glint
+look snow {
+    let drift = noise(cell, 1.7m) * 0.5 + noise(cell, 31cm) * 0.32 + noise(cell, 27mm) * 0.18
+    albedo = mix(#d3deea, #f6f7f7, smoothstep(0.25, 0.68, drift)) * (1 + 0.05 * step(0.985, hash(cell)))
+}
+
+# burnt wood: black blocks split by ash
+look char {
+    let p = cell * vec3(1, 0.6, 1)
+    let ash = 1 - smoothstep(0.02, 0.15, seams(p, 59mm))
+    let soot = noise(cell, 23mm) * 0.5 + chips(p, 59mm) * 0.3
+    albedo = mix(#191716, #3a3531, soot) + vec3(0.06, 0.055, 0.05) * ash * noise(cell, 37cm)
 }

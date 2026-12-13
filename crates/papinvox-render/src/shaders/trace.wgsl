@@ -105,6 +105,47 @@ fn look_checker(p: vec3<f32>, size: f32, fp: f32) -> f32 {
     return mix(v, 0.5, smoothstep(0.5, 1.0, fp / max(size, 1e-3)));
 }
 
+// The nearest of one jittered point per `size` block. x: a random value of
+// that point, y: how much farther the second nearest is (0 on the border).
+// Hashed from the block, so unlike the noise volume it never repeats. Both
+// settle on their average once a fragment is under a pixel or two.
+fn look_shard(p: vec3<f32>, size: f32, fp: f32) -> vec2<f32> {
+    let s = max(size, 1e-3);
+    let far = smoothstep(0.35, 0.9, fp / s);
+    if (far >= 1.0) { return vec2<f32>(0.5, 0.3); }
+    let q = p / s;
+    let c = vec3<i32>(floor(q - 0.5));
+    var near = vec2<f32>(9.0);
+    var id = 0u;
+    for (var i = 0; i < 8; i++) {
+        let b = c + vec3<i32>(i & 1, (i >> 1u) & 1, i >> 2u);
+        var h = u32(b.x) * 73856093u ^ u32(b.y) * 19349663u ^ u32(b.z) * 83492791u;
+        h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+        h = (h ^ (h >> 12u)) * 0x297a2d39u;
+        h ^= h >> 15u;
+        let j = vec3<f32>(vec3<u32>(h, h >> 10u, h >> 20u) & vec3<u32>(1023u)) / 1023.0;
+        let d = vec3<f32>(b) + 0.14 + 0.72 * j - q;
+        let l = dot(d, d);
+        if (l < near.x) {
+            near = vec2<f32>(l, near.x);
+            id = h;
+        } else if (l < near.y) {
+            near.y = l;
+        }
+    }
+    let v = f32(((id * 0x5bd1e995u) >> 16u) & 0xFFFFu) / 65535.0;
+    let e = sqrt(near);
+    return mix(vec2<f32>(v, e.y - e.x), vec2<f32>(0.5, 0.3), far);
+}
+
+fn look_chips(p: vec3<f32>, size: f32, fp: f32) -> f32 {
+    return look_shard(p, size, fp).x;
+}
+
+fn look_seams(p: vec3<f32>, size: f32, fp: f32) -> f32 {
+    return look_shard(p, size, fp).y;
+}
+
 fn look_hash(p: vec3<f32>) -> f32 {
     return hash3(vec3<i32>(floor(p)));
 }

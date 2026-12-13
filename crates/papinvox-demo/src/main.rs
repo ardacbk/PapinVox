@@ -441,6 +441,10 @@ fn main() {
         tool_shots::capture(args.get(i + 1).map_or("shots", String::as_str));
         return;
     }
+    if let Some(i) = args.iter().position(|v| v == "--material-shot") {
+        field_shots::materials(args.get(i + 1).map_or("shots", String::as_str));
+        return;
+    }
     if let Some(i) = args.iter().position(|v| v == "--field-shot") {
         field_shots::capture(landscape, args.get(i + 1).map_or("shots", String::as_str));
         return;

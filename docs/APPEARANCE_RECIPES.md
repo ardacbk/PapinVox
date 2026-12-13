@@ -77,6 +77,8 @@ look leaves_pink, leaves_copper {        # one recipe for two materials
 | Function | Gives | Notes |
 | --- | --- | --- |
 | `noise(p, size)` | number 0..1 | Smooth 3D noise: blobs about `size` across, with finer detail inside. It repeats every 4 × `size`, at an angle to the grid so the repeat does not line up with it. Far away it fades to its average instead of flickering. |
+| `chips(p, size)` | 0 to 1 | One random value per angular fragment about `size` wide: rock facets, pebbles, bark plates. It never repeats, and fades to 0.5 once a fragment is smaller than a pixel. |
+| `seams(p, size)` | 0 and up | 0 on the border between the same fragments, rising inwards. Use it for cracks and gaps. It fades to 0.3 far away. |
 | `checker(p, size)` | 0 or 1 | 3D checkerboard of blocks `size` wide. It fades to 0.5 once a block is smaller than a pixel. |
 | `hash(p)` | number 0..1 | A random value per whole cell of `p`. `hash(cell)` varies cell by cell; `hash(floor(cell / 2.5cm))` varies in 2.5 cm blocks. |
 | `gradient(name, s)` | vec3 | The colour at `s` (0..1) on a [gradient](#gradients) defined above the recipe. |
@@ -139,21 +141,24 @@ look lantern {
 
 `emission` makes the lantern bright on screen. Because it reads `time`, it counts as animated. Emission in a recipe does not light anything around it: a material casts light when it is registered with `MaterialDef::glowing` (or has `light` set in the catalog), as the sandbox's lantern is.
 
-### Layered earth
+### Trodden earth
 
-From the shipped `looks.txt`:
+A shorter form of `path` in the shipped `looks.txt`:
 
 ```text
-look dirt {
-    let n = noise(cell, 12cm)
-    let layer = 0.5 + 0.5 * sin(cell.y / 15cm * 6.28 + n * 5)
-    albedo = gradient(dirt_g, n * 0.55 + layer * 0.45) * (0.92 + 0.16 * hash(cell))
+look path {
+    let wear = noise(cell, 1.4m) - 0.5
+    let grit = noise(cell, 21mm) - 0.5
+    let id = chips(cell, 53mm)
+    let stone = step(0.93, id) * smoothstep(0.08, 0.2, seams(cell, 53mm))
+    let earth = gradient(path_g, 0.52 + wear * 0.36 + grit * 0.36)
+    albedo = mix(earth, gradient(stone_g, 0.7 + grit * 0.4), stone * 0.7)
 }
 ```
 
-- `sin(cell.y / 15cm * 6.28)` repeats every 15 cm of height, which gives horizontal layers.
-- Adding `n * 5` inside the sine bends the layers, so they wave instead of running ruler-straight.
-- The last factor varies the brightness of each cell by ±8 %.
+- `wear` drifts over metres and `grit` varies every cell or two. Keep the weight of each soft layer low: one strong soft layer looks like a stain.
+- `chips` gives every 5 cm fragment its own random value. `step(0.93, id)` picks about one in fourteen as a small stone.
+- `seams` is 0 at the edge of a fragment, so `smoothstep` trims the stones and leaves earth between them.
 
 ## Errors and reloading
 
@@ -167,4 +172,4 @@ The demo watches its recipe file and swaps the new recipes in as soon as the fil
 
 ## Cost
 
-All recipes compile into one `switch` in the trace shader, and only the visible cell's case runs. With the shipped recipes a frame takes about 1 % longer than with plain catalog colours. `noise` is one texture read; `checker`, `hash` and the arithmetic are a few instructions each.
+All recipes compile into one `switch` in the trace shader, and only the visible cell's case runs. With the shipped recipes a frame takes about 1 % longer than with plain catalog colours. `noise` is one texture read; `checker`, `hash` and the arithmetic are a few instructions each. `chips` and `seams` look at eight neighbouring fragments with arithmetic only; they cost more than `noise`, so use a few per recipe.

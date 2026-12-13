@@ -27,6 +27,8 @@
 //! `base`, `time` (s), `res` (cells per 10 cm). Functions: `noise(p, size)` (blobs about
 //! `size` across, with finer detail; the volume repeats every 4 × size, at
 //! an angle to the grid so the repeat does not line up with it),
+//! `chips(p, size)` (a random value per angular fragment, never repeating),
+//! `seams(p, size)` (0 on the border between fragments, rising inwards),
 //! `checker(p, size)`, `hash(p)`, `gradient(name, s)`, `hsv(h, s, v)`,
 //! `vec3(…)`/`rgb(…)`, `mix`, `clamp`, `smoothstep`, `step`, `min`, `max`,
 //! `pow`, `dot`, `length`, `sin`, `cos`, `abs`, `fract`, `floor`, `sqrt`,
@@ -391,7 +393,7 @@ impl Parser {
         };
         let c = |i: usize| args[i].code.clone();
         Ok(match name {
-            "noise" | "checker" => {
+            "noise" | "checker" | "chips" | "seams" => {
                 want(2)?;
                 is(0, Ty::V, "the position")?;
                 is(1, Ty::F, "the size")?;
@@ -754,7 +756,7 @@ mod tests {
     #[test]
     fn every_feature_validates() {
         let src = "gradient g = 0 #000000, 0.5 #ff8000, 1 #ffffff\n\
-                   look dirt, sand {\n  let n = noise(cell, 40cm)\n  let c = checker(cell * 2, 1)\n  n = n * 0.5 + hash(floor(cell / 4)) * 0.5\n\
+                   look dirt, sand {\n  let n = noise(cell, 40cm)\n  let c = checker(cell * 2, 1) * chips(cell, 9cm) * seams(cell, 9cm)\n  n = n * 0.5 + hash(floor(cell / 4)) * 0.5\n\
                    albedo = mix(gradient(g, n), base, c * 0.3) * (0.9 + 0.1 * normal.y)\n\
                    emission = hsv(fract(cell.x / 16 + time), 0.5, 1) * max(0, sin(time * 3)) + pow(albedo, vec3(2)) * 0\n\
                    }\n\
