@@ -125,6 +125,14 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The axe takes several blows (`Stroke::Hew`, `Command::Hew`). Each one
+  knocks a few chips out of a trunk, log or hull, so the notch grows little
+  by little and shows pale fresh wood (`HEARTWOOD`, material catalog 9). Once too little wood is left, the
+  rest tears along its grain and leaves splinters. Right click swings harder.
+- The grapple and the tow rope draw a twisted line that flies out, sags,
+  drapes over the ground and reels back in, instead of a dotted one.
+- Sculpting follows the look (`Stroke::Sweep`): a pulled ledge bends with the
+  crosshair and joins the ground below, and a tunnel turns with the view.
 - Dynamic resolution is on by default and goes by the GPU's own frame
   time (timestamps read back without waiting), so waiting for the display
   no longer counts as a slow frame: on an RTX 3050 Ti Laptop at 1080p the

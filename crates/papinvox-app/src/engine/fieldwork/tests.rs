@@ -69,16 +69,25 @@ fn axe_fells_a_planted_tree_but_will_not_dig_the_ground() {
     e.equip_tool(Tool::Axe);
     let face = top.as_vec3() + Vec3::new(0.5, 6.5, 0.5);
     e.camera = Camera::look_at(face - Vec3::X * 18.0, face, 68.0);
-    tap(&mut e, MouseButton::Right);
-    for _ in 0..30 {
-        if !e.sim.bodies.is_empty() {
+    for _ in 0..40 {
+        e.step(&mut ());
+    }
+    // Frantic clicking is no faster than the swing.
+    for _ in 0..4 {
+        tap(&mut e, MouseButton::Right);
+    }
+    assert_eq!(e.history.len(), 2, "one planted tree and one blow");
+    assert!(e.sim.bodies.is_empty(), "a single blow must not fell a tree");
+    e.mouse(&mut (), MouseButton::Right, true);
+    for _ in 0..300 {
+        if e.sim.bodies.iter().any(|b| b.solid > 500) {
             break;
         }
         e.step(&mut ());
     }
-    assert_eq!(e.sim.world.material(top + IVec3::Y * 6), AIR);
+    e.mouse(&mut (), MouseButton::Right, false);
     assert_eq!(e.sim.world.material(top), ids::GRASS);
-    assert!(e.sim.bodies.iter().any(|b| b.solid > 500), "a connected crown must fall");
+    assert!(e.sim.bodies.iter().any(|b| b.solid > 500), "a connected crown must fall, not {:?}", e.sim.bodies.iter().map(|b| b.solid).collect::<Vec<_>>());
 }
 
 #[test]
@@ -478,4 +487,92 @@ fn shift_pulls_the_underface_to_the_floor_from_above() {
         assert_eq!(e.site_material(top.with_y(y)), ids::DIRT);
     }
     assert_eq!(e.site_material(top + IVec3::Y), AIR);
+}
+
+fn cliff() -> Engine {
+    let mut w = World::with_chunks(IVec3::new(5, 3, 3));
+    w.fill_box(IVec3::ZERO, IVec3::new(160, 18, 96), ids::DIRT);
+    w.fill_box(IVec3::new(0, 18, 0), IVec3::new(24, 90, 96), ids::STONE);
+    let mut e = Engine::new(w).unwrap();
+    e.input.captured = true;
+    e.gpu_info.output_size = (1280, 720);
+    e.enable_sculpting();
+    e
+}
+
+// Hold a button while the crosshair glides between the given points.
+fn glide(e: &mut Engine, b: MouseButton, eye: Vec3, path: &[(Vec3, usize)]) {
+    let mut from = path[0].0;
+    e.camera = Camera::look_at(eye, from, 67.);
+    e.mouse(&mut (), b, true);
+    for &(to, ticks) in path {
+        for i in 1..=ticks {
+            e.camera = Camera::look_at(eye, from.lerp(to, i as f32 / ticks as f32), 67.);
+            e.step(&mut ());
+        }
+        from = to;
+    }
+    e.mouse(&mut (), b, false);
+    e.step(&mut ());
+}
+
+#[test]
+fn a_held_beam_bends_down_with_the_crosshair_and_joins_the_ground() {
+    let mut e = cliff();
+    let eye = Vec3::new(110., 42., 48.5);
+    let wall = Vec3::new(24., 55., 48.5);
+    let out = Vec3::new(50., 18., 48.5);
+    glide(&mut e, MouseButton::Right, eye, &[(wall, 40), (Vec3::new(50., 42., 48.5), 20), (out, 30), (out, 90)]);
+    let solid = |x, y| e.site_material(IVec3::new(x, y, 48)) == ids::STONE;
+    let joined = (34..90).filter(|&x| (18..46).all(|y| (x - 8..=x + 8).any(|x| solid(x, y)))).count();
+    assert!(joined > 0, "an unbroken bend from the beam to the ground");
+    assert!((24..40).all(|x| (44..66).any(|y| solid(x, y))), "the beam starts at the wall");
+    assert!((19..40).any(|y| !solid(28, y)), "open below the beam");
+    // Once joined, a resting crosshair adds nothing more.
+    let before = e.sim.world.material_counts();
+    assert!(e.history.len() > 10);
+    while e.undo_last() {
+        e.step(&mut ());
+    }
+    assert_ne!(e.sim.world.material_counts(), before);
+    assert_eq!(e.site_material(IVec3::new(30, 50, 48)), AIR);
+}
+
+#[test]
+fn a_joined_beam_rests_until_the_crosshair_moves() {
+    let mut e = cliff();
+    let eye = Vec3::new(110., 42., 48.5);
+    let foot = Vec3::new(50., 18., 48.5);
+    let path = [(Vec3::new(24., 50., 48.5), 60), (foot, 50), (foot, 120)];
+    glide(&mut e, MouseButton::Right, eye, &path);
+    let (a, n) = (e.sim.world.material_counts(), e.history.len());
+    let mut e = cliff();
+    let mut path = path;
+    path[2].1 += 120;
+    glide(&mut e, MouseButton::Right, eye, &path);
+    assert_eq!((e.sim.world.material_counts(), e.history.len()), (a, n));
+}
+
+#[test]
+fn a_tunnel_turns_with_the_view() {
+    let mut e = cliff();
+    let eye = Vec3::new(60., 40., 48.5);
+    glide(&mut e, MouseButton::Left, eye, &[(Vec3::new(24., 40., 48.5), 16), (Vec3::new(2., 29., 48.5), 40), (Vec3::new(2., 29., 48.5), 30)]);
+    let open = |x: i32, y: i32| e.site_material(IVec3::new(x, y, 48)) == AIR;
+    assert!(open(22, 39) && open(12, 34), "bored along the look");
+    assert!(!open(6, 50) && !open(12, 56));
+    assert!(e.sounds.iter().any(|s| matches!(s.sound, Sound::Clay { cut: true })));
+}
+
+#[test]
+fn growth_never_reaches_the_player() {
+    let mut e = cliff();
+    let eye = Vec3::new(64.5, 36., 48.5);
+    let wall = Vec3::new(24., 36., 48.5);
+    glide(&mut e, MouseButton::Right, eye, &[(wall, 300)]);
+    let near = IVec3::new(64, 36, 48);
+    for i in 0..9 * 9 * 9 {
+        assert_eq!(e.site_material(near + IVec3::new(i % 9, i / 9 % 9, i / 81) - IVec3::splat(4)), AIR);
+    }
+    assert_eq!(e.site_material(IVec3::new(40, 36, 48)), ids::STONE);
 }

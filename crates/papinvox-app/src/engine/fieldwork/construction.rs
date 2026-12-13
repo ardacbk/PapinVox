@@ -456,7 +456,7 @@ impl Engine {
                 let bank = t.min(length - t) <= 15 * r;
                 if (terrain(old) && (edge || bank && p.y < c.y + 2 * r)) || papinvox_core::material::is_foliage(old) || papinvox_core::field::wildflower(old) {
                     *mat = AIR;
-                } else if matches!(old, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE) {
+                } else if matches!(old, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE | HEARTWOOD) {
                     return Err("A trunk or post is in the way");
                 } else if terrain(old) {
                     return Err("Raise the crossing above the ground");

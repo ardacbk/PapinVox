@@ -249,6 +249,7 @@ fn thin(m: MaterialId) -> bool {
         LOG | BARK_BIRCH
             | BARK_PINE
             | BARK_PLANE
+            | HEARTWOOD
             | LEAVES
             | LEAVES_PINK
             | LEAVES_COPPER

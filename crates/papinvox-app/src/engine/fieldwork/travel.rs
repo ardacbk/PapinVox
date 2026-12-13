@@ -1,13 +1,17 @@
 use super::*;
 
 impl Engine {
+    pub(in crate::engine) fn hook_target(&self) -> Option<Hit> {
+        let reach = self.controls.reach_m.max(26.0);
+        self.pick(reach).filter(|h| self.pick_body(reach).is_none_or(|(_, t, _)| h.t <= t))
+    }
+
     pub(super) fn grapple(&mut self, left: bool) {
         self.cancel_hook();
         if !left {
             return;
         }
-        let reach = self.controls.reach_m.max(26.0);
-        let Some(h) = self.pick(reach).filter(|h| self.pick_body(reach).is_none_or(|(_, t, _)| h.t <= t)) else {
+        let Some(h) = self.hook_target() else {
             self.status = "Aim at a ledge within 26 m".into();
             return;
         };
@@ -15,19 +19,46 @@ impl Engine {
             self.toggle_flight();
         }
         self.field.hook = Some(h.cell);
+        self.field.reel = None;
         self.field.swing = Some(self.sim.tick);
+        self.field.lands = self.sim.tick + self.throw_ticks(h.cell.as_vec3());
         self.builtin_sound(Sound::Throw, None, 0.7);
-        self.builtin_sound(Sound::Pick, Some(h.cell.as_vec3()), 0.7);
     }
 
     pub(in crate::engine) fn cancel_hook(&mut self) {
-        self.field.hook = None;
+        if let Some(hook) = self.field.hook.take() {
+            self.field.reel = Some((hook.as_vec3() + Vec3::splat(0.5), self.sim.tick));
+        }
+    }
+
+    /// Iron meets rock: the pull starts here, not with the throw.
+    pub(super) fn catch_hook(&mut self) {
+        let Some(hook) = self.field.hook.filter(|_| self.sim.tick == self.field.lands) else { return };
+        let at = hook.as_vec3() + Vec3::splat(0.5);
+        self.builtin_sound(Sound::Pick, Some(at), 0.9);
+        let cpm = Self::cells_per_metre();
+        self.effects.emit(Emitter {
+            pos: at - self.camera.forward() * (0.08 * cpm),
+            spread: Vec3::splat(0.05 * cpm),
+            vel: -self.camera.forward() * (0.7 * cpm),
+            jitter: 0.9 * cpm,
+            ring: 0.0,
+            up: 0.5 * cpm,
+            count: 14,
+            kind: Kind::Debris,
+            size: (res() / 4).max(1) as u32,
+            material: self.site_material(hook),
+            life: (0.25, 0.8),
+        });
     }
 
     /// The controller still sweeps the player against terrain and bodies.
     /// Aim above the latch so the last part of the pull clears the lip.
     pub(in crate::engine) fn climbing_velocity(&mut self) -> Option<Vec3> {
         let hook = self.field.hook?;
+        if self.sim.tick < self.field.lands {
+            return None;
+        }
         let cpm = Self::cells_per_metre();
         let p = self.player.as_ref()?;
         let delta = hook.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 0.28 * cpm - p.pos;
@@ -49,20 +80,26 @@ impl Engine {
             }
             return;
         }
-        let Some((i, _)) = self.cut_target() else {
+        let Some((i, local)) = self.cut_target() else {
             self.status = "Aim at a loose log, boat or block".into();
             return;
         };
         let b = &self.sim.bodies[i];
-        let d = (b.com_world() - self.camera.pos).length() / Self::cells_per_metre();
-        self.field.rope = Some((b.id, (d - 0.5).clamp(0.9, 18.0)));
+        let d = b.com_world().distance(self.tow_hand()) / Self::cells_per_metre();
+        self.field.rope = Some((b.id, (d - 0.2).clamp(0.9, 18.0)));
+        self.field.tie = local;
+        self.field.swing = Some(self.sim.tick);
         self.builtin_sound(Sound::Throw, None, 0.5);
+    }
+
+    pub(super) fn tow_hand(&self) -> Vec3 {
+        self.camera.pos - Vec3::Y * 0.52 * Self::cells_per_metre()
     }
 
     pub(super) fn tension(&mut self) {
         let Some((body, length_m)) = self.field.rope else { return };
         let cpm = Self::cells_per_metre();
-        let hand = self.camera.pos - Vec3::Y * 0.52 * cpm;
+        let hand = self.tow_hand();
         if self.held.is_some() || !self.sim.bodies.iter().any(|b| b.id == body && b.com_world().distance(hand) < 26.0 * cpm) {
             self.field.rope = None;
             self.status = "Line released".into();

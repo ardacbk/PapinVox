@@ -29,7 +29,7 @@ pub(crate) fn woods_score(app: &App, x: f32, z: f32) -> i32 {
 }
 
 pub(crate) fn is_wood(m: u16) -> bool {
-    matches!(m, ids::LOG | ids::BARK_BIRCH | ids::BARK_PINE | ids::BARK_PLANE)
+    matches!(m, ids::LOG | ids::BARK_BIRCH | ids::BARK_PINE | ids::BARK_PLANE | ids::HEARTWOOD)
 }
 
 /// The densest woods: (score, point on the ground).
@@ -684,8 +684,7 @@ fn axe_trip(app: &mut App, off: &mut papinvox_app::Offscreen, cut: Vec3, m: f32)
     let mut steps = 0;
     let start = Instant::now();
     e.mouse(&mut app.demo, MouseButton::Right, true);
-    e.mouse(&mut app.demo, MouseButton::Right, false);
-    for n in 0..320 {
+    for n in 0..700 {
         let begin = Instant::now();
         if e.sim.step_ready() {
             e.step(&mut app.demo);
@@ -719,9 +718,10 @@ fn axe_trip(app: &mut App, off: &mut papinvox_app::Offscreen, cut: Vec3, m: f32)
                 start.elapsed().as_secs_f64() * 1000.
             );
             felled = true;
+            e.mouse(&mut app.demo, MouseButton::Right, false);
             e.camera = Camera::look_at(cut + Vec3::new(4.5, 2., -6.) * m, cut + Vec3::Y * 2. * m, 67.);
         }
-        if steps > 180 && e.sim.bodies.iter().all(|b| b.sleeping) {
+        if felled && steps > 180 && e.sim.bodies.iter().all(|b| b.sleeping) {
             break;
         }
     }

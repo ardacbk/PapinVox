@@ -179,7 +179,7 @@ pub struct Controls {
 }
 
 /// What the inventory holds by default after the nine on the bar.
-const MORE_MATERIALS: [MaterialId; 18] = [
+const MORE_MATERIALS: [MaterialId; 19] = [
     ids::GRAVEL,
     ids::SANDSTONE,
     ids::PATH,
@@ -189,6 +189,7 @@ const MORE_MATERIALS: [MaterialId; 18] = [
     ids::BARK_BIRCH,
     ids::BARK_PINE,
     ids::BARK_PLANE,
+    ids::HEARTWOOD,
     ids::LEAVES,
     ids::LEAVES_LIME,
     ids::LEAVES_PINE,
@@ -1032,6 +1033,7 @@ impl Engine {
                 | Command::Row { .. }
                 | Command::Tow { .. }
                 | Command::Crosscut { .. }
+                | Command::Hew { .. }
                 | Command::Pump { .. }
                 | Command::SprayWater { .. }
                 | Command::Focus { .. } => None,
@@ -2204,7 +2206,7 @@ fn hardness(m: MaterialId) -> f32 {
     use papinvox_core::material::ids as m_;
     match m {
         m_::STONE | m_::BRICK | m_::GRAVEL | m_::GLOW => 1.0,
-        m_::PLANKS | m_::LOG | m_::BARK_BIRCH | m_::BARK_PINE => 0.5,
+        m_::PLANKS | m_::LOG | m_::BARK_BIRCH | m_::BARK_PINE | m_::HEARTWOOD => 0.5,
         _ => 0.0,
     }
 }

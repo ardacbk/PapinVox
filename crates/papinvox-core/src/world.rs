@@ -39,7 +39,7 @@ pub fn brick_of(p: IVec3) -> IVec3 {
 }
 
 #[inline]
-fn brick_slot(local_cell: IVec3) -> usize {
+pub(crate) fn brick_slot(local_cell: IVec3) -> usize {
     let b = local_cell / BRICK;
     (b.x + b.y * BRICKS_PER_AXIS + b.z * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize
 }

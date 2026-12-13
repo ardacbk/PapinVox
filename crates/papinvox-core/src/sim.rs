@@ -94,6 +94,14 @@ pub enum Command {
         body: u64,
         local: IVec3,
     },
+    /// One axe blow of size `bite` at a cell of a moving build, along `dir`,
+    /// both in its own frame. It breaks after enough of them.
+    Hew {
+        body: u64,
+        local: IVec3,
+        dir: IVec3,
+        bite: i32,
+    },
     /// Add or remove a bounded volume at a connected water cell.
     Pump {
         at: IVec3,
@@ -123,6 +131,14 @@ pub enum Command {
     Focus {
         at: IVec3,
     },
+}
+
+/// How two halves of a cut body come apart.
+#[derive(Clone, Copy, PartialEq)]
+enum Parting {
+    Loose,
+    Pushed,
+    Broken,
 }
 
 /// What the player does to a body this tick (applied with the bodies in sync).
@@ -362,6 +378,8 @@ pub struct Sim {
     pub pumped: Vec<(IVec3, bool, i64)>,
     /// Successful field strokes (operation id, change set index in this step).
     pub strokes: Vec<(u64, usize)>,
+    /// Axe strokes of this step that broke the last of a trunk.
+    pub breaks: Vec<u64>,
     /// Prefabs launched this tick, paired with their rigid body ids.
     pub launched: Vec<(u64, u64)>,
     crumb_serial: u64,
@@ -577,6 +595,7 @@ impl Sim {
             crumbs: vec![],
             pumped: vec![],
             strokes: vec![],
+            breaks: vec![],
             launched: vec![],
             crumb_serial: 0,
             lifted: vec![],
@@ -595,6 +614,12 @@ impl Sim {
     /// Schedule a recorded command (replay).
     pub fn submit_timed(&mut self, tc: TimedCommand) {
         self.queue.push(tc);
+    }
+
+    /// Is a search for detached pieces still under way?
+    pub fn support_pending(&self) -> bool {
+        let flight = self.flight.lock().expect("support search");
+        !self.support_jobs.is_empty() || flight.running.is_some() || !flight.landed.is_empty()
     }
 
     /// Can the interactive loop start a tick without waiting on a worker?
@@ -639,6 +664,7 @@ impl Sim {
         self.lifted.clear();
         self.pumped.clear();
         self.strokes.clear();
+        self.breaks.clear();
         self.launched.clear();
         let mut oars = Vec::new();
         for tc in due {
@@ -718,7 +744,12 @@ impl Sim {
                     let chop = *mode == crate::field::Stroke::Chop;
                     let limit = if chop { crate::field::FELL_DM } else { 10 };
                     let r = (*radius).clamp(1, limit * crate::res());
-                    let pad = if chop { IVec3::new(r + 1, crate::res() + 1, r + 1) } else { IVec3::splat(2 * r + 1) };
+                    let pad = match mode {
+                        crate::field::Stroke::Chop => IVec3::new(r + 1, crate::res() + 1, r + 1),
+                        crate::field::Stroke::Hew { .. } => IVec3::splat((crate::field::FELL_DM + 1) * crate::res()),
+                        crate::field::Stroke::Sweep { to, .. } => to.abs().min(IVec3::splat(crate::field::MAX_SWEEP * r)) + IVec3::splat(2 * r + 1),
+                        _ => IVec3::splat(2 * r + 1),
+                    };
                     if self.world.is_applied(*op_id) {
                         self.counters.commands_duplicate += 1;
                     } else if at.as_i64vec3().abs().max_element() > i64::from(i32::MAX - 1024) {
@@ -726,7 +757,10 @@ impl Sim {
                     } else {
                         self.stream_ensure(*at - pad, *at + pad);
                         stream_us += lap(&mut t);
-                        let writes = crate::field::plan(&self.world, &self.water, *at, r, *mode);
+                        let (writes, broke) = crate::field::plan_stroke(&self.world, &self.water, *at, r, *mode);
+                        if broke {
+                            self.breaks.push(*op_id);
+                        }
                         if writes.is_empty() {
                             self.counters.commands_rejected += 1;
                         } else {
@@ -809,7 +843,18 @@ impl Sim {
                 }
                 Command::Crosscut { body, local } => {
                     let before = self.counters.body_cells_dug;
-                    self.cut_bodies(|b| if b.id == *body { b.crosscut(*local) } else { vec![] }, true);
+                    self.cut_bodies(|b| if b.id == *body { b.crosscut(*local) } else { vec![] }, Parting::Pushed);
+                    if self.counters.body_cells_dug > before {
+                        self.counters.commands_applied += 1;
+                    } else {
+                        self.counters.commands_rejected += 1;
+                    }
+                    edit_us += lap(&mut t);
+                }
+                Command::Hew { body, local, dir, bite } => {
+                    let before = self.counters.body_cells_dug;
+                    let bite = (*bite).clamp(1, 10 * crate::res());
+                    self.cut_bodies(|b| if b.id == *body { b.hew(*local, *dir, bite) } else { vec![] }, Parting::Broken);
                     if self.counters.body_cells_dug > before {
                         self.counters.commands_applied += 1;
                     } else {
@@ -1339,10 +1384,10 @@ impl Sim {
     /// A dig also removes body cells inside the brush; bodies that fall apart
     /// are split, each part inheriting the parent's motion at its own COM.
     fn carve_bodies(&mut self, shape: &EditShape) {
-        self.cut_bodies(|b| b.carve(shape), false);
+        self.cut_bodies(|b| b.carve(shape), Parting::Loose);
     }
 
-    fn cut_bodies(&mut self, cut: impl Fn(&mut crate::body::VoxelBody) -> Vec<(IVec3, MaterialId)>, separate: bool) {
+    fn cut_bodies(&mut self, cut: impl Fn(&mut crate::body::VoxelBody) -> Vec<(IVec3, MaterialId)>, parting: Parting) {
         let mut out = Vec::with_capacity(self.bodies.len());
         for mut b in std::mem::take(&mut self.bodies) {
             let motion = b.motion();
@@ -1360,11 +1405,24 @@ impl Sim {
             let mut parts = b.into_parts_after_carve(&removed, motion, &mut self.next_body);
             // Equal and opposite impulses open the cut without propelling
             // the pair. The heavier half of a loaded deck moves less.
-            if let (true, [a, b]) = (separate, &mut parts[..]) {
-                let dv = (b.com_world() - a.com_world()).normalize_or_zero() * 0.85;
+            let halves = match &mut parts[..] {
+                [a, b] if parting == Parting::Pushed => Some((a, b)),
+                // The two halves come first, then any splinters.
+                [a, b, ..] if parting == Parting::Broken => Some((a, b)),
+                _ => None,
+            };
+            if let Some((a, b)) = halves {
+                let away = (b.com_world() - a.com_world()).normalize_or_zero();
+                let dv = away * if parting == Parting::Broken { 1.9 } else { 0.85 };
                 let ratio = a.mass.mass_kg / (a.mass.mass_kg + b.mass.mass_kg).max(f32::EPSILON);
                 a.linvel -= dv * (1.0 - ratio);
                 b.linvel += dv * ratio;
+                if parting == Parting::Broken {
+                    // The back is broken: both ends kick up around the break.
+                    let fold = away.cross(Vec3::Y) * 0.9;
+                    a.angvel -= fold * (1.0 - ratio);
+                    b.angvel += fold * ratio;
+                }
             }
             if parts.len() > 1 {
                 self.counters.body_splits += 1;
@@ -1575,6 +1633,10 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} crosscut {body} {} {} {}", c.tick, c.seq, local.x, local.y, local.z);
                 continue;
             }
+            Command::Hew { body, local, dir, bite } => {
+                let _ = writeln!(s, "{} {} hew {body} {} {} {} {} {} {} {bite}", c.tick, c.seq, local.x, local.y, local.z, dir.x, dir.y, dir.z);
+                continue;
+            }
             Command::Pump { at, drain } => {
                 let verb = if *drain { "drain" } else { "pour" };
                 let _ = writeln!(s, "{} {} {verb} {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
@@ -1718,6 +1780,20 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
                 tick: t[0].parse().map_err(|_| err("bad tick"))?,
                 seq: t[1].parse().map_err(|_| err("bad sequence"))?,
                 cmd: Command::Crosscut { body: t[3].parse().map_err(|_| err("bad body"))?, local: IVec3::new(n(4)?, n(5)?, n(6)?) },
+            });
+            continue;
+        }
+        if t.len() == 11 && t[2] == "hew" {
+            let n = |i: usize| t[i].parse::<i32>().map_err(|_| err("bad axe blow"));
+            out.push(TimedCommand {
+                tick: t[0].parse().map_err(|_| err("bad tick"))?,
+                seq: t[1].parse().map_err(|_| err("bad sequence"))?,
+                cmd: Command::Hew {
+                    body: t[3].parse().map_err(|_| err("bad body"))?,
+                    local: IVec3::new(n(4)?, n(5)?, n(6)?),
+                    dir: IVec3::new(n(7)?, n(8)?, n(9)?),
+                    bite: n(10)?,
+                },
             });
             continue;
         }

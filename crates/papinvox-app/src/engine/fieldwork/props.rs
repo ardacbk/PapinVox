@@ -10,7 +10,13 @@ fn scale(n: i32) -> i32 {
     (n * res() + 2) / 4
 }
 
-fn model(tool: Tool) -> Vec<VoxelBody> {
+fn model(tool: Tool, out: bool) -> Vec<VoxelBody> {
+    if matches!(tool, Tool::Hook | Tool::Rope) {
+        // A range of its own, below the landmarks.
+        let first = BASE_ID - 4096 * (1 + u64::from(tool == Tool::Hook));
+        let solid = |(i, p): (usize, Prefab)| VoxelBody::from_local(first + i as u64, p.size, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY);
+        return line::kit(tool, out).into_iter().enumerate().map(solid).collect();
+    }
     // Author in 2.5 cm units and snap to the active grid. Retain thin
     // details even on a 10 cm grid.
     let mut parts = Vec::new();
@@ -174,13 +180,14 @@ impl Engine {
         } else if self.aboard() {
             Some(Tool::Skiff)
         } else {
-            matches!(tool, Tool::Axe | Tool::Level | Tool::Trail | Tool::Lantern | Tool::Glow | Tool::Earth).then_some(tool)
+            matches!(tool, Tool::Axe | Tool::Level | Tool::Trail | Tool::Lantern | Tool::Glow | Tool::Earth | Tool::Hook | Tool::Rope).then_some(tool)
         };
+        let display = display.map(|tool| (tool, self.line_out()));
         if self.field.displayed != display {
             self.field.displayed = display;
             self.field.props.truncate(self.field.markers);
-            if let Some(tool) = display {
-                self.field.props.extend(model(tool));
+            if let Some((tool, out)) = display {
+                self.field.props.extend(model(tool, out));
             }
             if let Some(up) = self.grid.set_scene(&self.sim.bodies, &self.field.props, &mut Default::default()) {
                 self.uploads.push(up);
@@ -192,7 +199,7 @@ impl Engine {
         let mut poses = Vec::with_capacity(self.sim.bodies.len() + self.field.props.len());
         poses.extend(self.sim.bodies.iter().map(|b| b.render_pose(alpha)));
         poses.extend(self.field.props.iter().take(self.field.markers).map(|b| (b.pos, b.rot)));
-        let Some(tool) = self.field.displayed else { return poses };
+        let Some((tool, _)) = self.field.displayed else { return poses };
         let cpm = Self::cells_per_metre();
         let time = self.time() + alpha * DT as f32;
         if tool == Tool::Skiff {
@@ -220,6 +227,10 @@ impl Engine {
         let distance = (0.39 / (self.camera.fov_y / 2.).tan()).clamp(0.34, 1.38);
         let sx = 0.39 * aspect.clamp(1., 2.);
         let hand = Vec3::new(0.63 * sx + sway, -0.22 + sway, -distance);
+        if matches!(tool, Tool::Hook | Tool::Rope) {
+            self.rope_poses(alpha, hand, swing, sway, &mut poses);
+            return poses;
+        }
         let mut held = |local: Vec3, rot: Quat, pivot: Vec3| {
             let pose = eye + frame * ((local - rot * pivot) * cpm);
             poses.push((pose, (frame * rot).normalize()));

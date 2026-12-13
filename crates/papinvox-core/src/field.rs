@@ -3,8 +3,11 @@
 use crate::fasthash::{FastMap, FastSet};
 use crate::material::ids::*;
 use crate::water::{wcell, Water};
-use crate::world::{split_cell, Chunk, MaterialId, World};
+use crate::world::{brick_slot, split_cell, Brick, Chunk, MaterialId, World};
 use glam::IVec3;
+
+pub(crate) mod hew;
+mod sweep;
 
 const FACES: [IVec3; 6] = [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z];
 const GROW: [&str; 6] = ["grow+x", "grow+y", "grow+z", "grow-x", "grow-y", "grow-z"];
@@ -27,11 +30,19 @@ pub enum Stroke {
     Turf,
     /// Offset the connected surface along a signed unit grid axis.
     Sculpt { normal: IVec3, cut: bool },
+    /// One axe blow along `dir`, as deep as the radius at most. The piece
+    /// breaks once too little of its section is left.
+    Hew { dir: IVec3 },
+    /// Draw the brush from the aimed cell to `to` (relative to it), adding
+    /// ground or boring through it.
+    Sweep { to: IVec3, cut: bool },
 }
 
 impl Stroke {
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> std::borrow::Cow<'static, str> {
         match self {
+            Self::Hew { dir } => return format!("hew:{}:{}:{}", dir.x, dir.y, dir.z).into(),
+            Self::Sweep { to, cut } => return format!("{}:{}:{}:{}", if cut { "bore" } else { "draw" }, to.x, to.y, to.z).into(),
             Self::Hollow => "hollow",
             Self::Raise => "raise",
             Self::Level => "level",
@@ -40,9 +51,20 @@ impl Stroke {
             Self::Turf => "turf",
             Self::Sculpt { normal, cut } => FACES.iter().position(|&v| v == normal).map_or("invalid", |i| if cut { CUT[i] } else { GROW[i] }),
         }
+        .into()
     }
 
     pub(crate) fn parse(s: &str) -> Option<Self> {
+        if let Some((verb, v)) = s.split_once(':') {
+            let mut n = v.split(':').map(|n| n.parse().ok());
+            let v = IVec3::new(n.next()??, n.next()??, n.next()??);
+            return match verb {
+                _ if n.next().is_some() => None,
+                "hew" => Some(Self::Hew { dir: v }),
+                "draw" | "bore" => Some(Self::Sweep { to: v, cut: verb == "bore" }),
+                _ => None,
+            };
+        }
         for (cut, names) in [(false, GROW), (true, CUT)] {
             if let Some(i) = names.iter().position(|&n| n == s) {
                 return Some(Self::Sculpt { normal: FACES[i], cut });
@@ -62,12 +84,15 @@ pub fn terrain(m: MaterialId) -> bool {
     matches!(m, DIRT | GRASS | SAND | STONE | GRAVEL | MOSS | PATH | SANDSTONE | SNOW)
 }
 
+/// Longest sweep of the round brush in one stroke, in radii.
+pub const MAX_SWEEP: i32 = 4;
+
 /// Maximum reach from the near face to the far side of a flared trunk.
 pub const FELL_DM: i32 = 22;
 
 /// Materials the axe can cut, including the different forest barks.
 pub fn timber(m: MaterialId) -> bool {
-    matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE | PLANKS | CHAR)
+    matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE | HEARTWOOD | PLANKS | CHAR)
 }
 
 type Writes = Vec<(IVec3, MaterialId)>;
@@ -131,6 +156,12 @@ impl<'a> Patch<'a> {
         let (c, l) = split_cell(p);
         let ch = if let Some(i) = Self::index(c - self.first, self.dims) { self.chunks[i]? } else { self.world.chunk(c)? };
         Some(ch.get(l))
+    }
+
+    fn brick(&self, p: IVec3) -> Option<&Brick> {
+        let (c, l) = split_cell(p);
+        let ch = if let Some(i) = Self::index(c - self.first, self.dims) { self.chunks[i]? } else { self.world.chunk(c)? };
+        Some(ch.brick(brick_slot(l)))
     }
 
     #[inline]
@@ -645,20 +676,37 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
     writes
 }
 
+#[cfg(test)]
 pub(crate) fn plan(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> Writes {
+    plan_stroke(world, water, at, radius, mode).0
+}
+
+/// The cells a stroke changes, and whether it broke a standing trunk.
+pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> (Writes, bool) {
+    let mut broke = false;
     let mut writes = match mode {
+        Stroke::Sweep { to, cut } if to.clamp(IVec3::splat(-MAX_SWEEP * radius), IVec3::splat(MAX_SWEEP * radius)) == to => {
+            let reach = radius + to.abs().max_element() / 2 + 1;
+            sweep::sweep(&Patch::new(world, water, at, reach), at, radius, to, cut)
+        }
+        Stroke::Sweep { .. } => vec![],
         Stroke::Chop => notch(world, at, radius),
+        Stroke::Hew { dir } => {
+            let (writes, through) = hew::standing(world, at, dir, radius);
+            broke = through;
+            writes
+        }
         Stroke::Sculpt { normal, cut } => sculpt(&Patch::new(world, water, at, radius), at, radius, normal, cut),
         _ => earth(&Patch::new(world, water, at, radius), at, radius, mode, mode.moves_soil()),
     };
     // Dense strokes spend most of their time sorting individual cells.
     // Three stable counting passes produce the same x runs in z,y,x order.
-    if writes.len() >= 8192 && matches!(mode, Stroke::Sculpt { .. }) && radius <= 100 {
+    if writes.len() >= 8192 && matches!(mode, Stroke::Sculpt { .. } | Stroke::Sweep { .. }) && radius <= 80 {
         let mut scratch = vec![(IVec3::ZERO, AIR); writes.len()];
         for axis in 0..3 {
             // A sculpt column reaches at most 2r + the stroke depth.
-            let bin = |p: IVec3| (p[axis] - at[axis] + 256) as usize;
-            let mut start = [0_usize; 512];
+            let bin = |p: IVec3| (p[axis] - at[axis] + 512) as usize;
+            let mut start = [0_usize; 1024];
             for &(p, _) in &writes {
                 start[bin(p)] += 1;
             }
@@ -678,7 +726,7 @@ pub(crate) fn plan(world: &World, water: &Water, at: IVec3, radius: i32, mode: S
     } else {
         writes.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
     }
-    writes
+    (writes, broke)
 }
 
 #[cfg(test)]
@@ -934,6 +982,7 @@ mod tests {
             Stroke::Turf,
             Stroke::Sculpt { normal: IVec3::Y, cut: false },
             Stroke::Sculpt { normal: IVec3::NEG_Z, cut: true },
+            Stroke::Hew { dir: IVec3::new(40, -50, -3) },
         ]
         .into_iter()
         .enumerate()

@@ -36,7 +36,7 @@ pub struct MassProps {
 // moments by material in cell units (cell centres are half-integers), so a
 // cut can subtract the missing cells and a checkpoint can rebuild the same
 // sums from the remaining shape.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Moments {
     count: f64,
     first: DVec3,
@@ -247,6 +247,39 @@ pub struct VoxelBody {
 pub const FELLING_TIP: f32 = 0.25;
 /// A cut trunk needs enough initial rotation to clear a broad, level stump.
 const TRUNK_TIP: f32 = 0.6;
+
+// Group of each visited cell. A hull or a log is small enough for a flat
+// table, which is many times faster than hashing half a million cells.
+enum Owners {
+    Flat(Vec<u32>),
+    Sparse(FastMap<usize, u32>),
+}
+
+impl Owners {
+    fn new(cells: usize) -> Self {
+        if cells <= 1 << 23 {
+            Self::Flat(vec![0; cells])
+        } else {
+            Self::Sparse(FastMap::default())
+        }
+    }
+
+    fn get(&self, i: usize) -> Option<u32> {
+        match self {
+            Self::Flat(v) => v[i].checked_sub(1),
+            Self::Sparse(m) => m.get(&i).copied(),
+        }
+    }
+
+    fn insert(&mut self, i: usize, group: u32) {
+        match self {
+            Self::Flat(v) => v[i] = group + 1,
+            Self::Sparse(m) => {
+                m.insert(i, group);
+            }
+        }
+    }
+}
 
 impl VoxelBody {
     /// Build from world cells (identity rotation, origin at the cluster's min corner).
@@ -530,6 +563,45 @@ impl VoxelBody {
         self.remove_in(lo, hi - IVec3::ONE, |_, _| true)
     }
 
+    /// One axe blow (see [`crate::field::hew`]). Where a trunk gives way, the
+    /// leaves hanging across the break part with it.
+    pub(crate) fn hew(&mut self, local: IVec3, dir: IVec3, bite: i32) -> Vec<(IVec3, MaterialId)> {
+        let leaf = crate::material::is_foliage;
+        if !crate::field::timber(self.get(local)) {
+            return vec![];
+        }
+        // Colliders round to 10 cm. Anything narrower would wedge the halves.
+        let gap = crate::res() * 5 / 4;
+        let (mut cells, broke) = crate::field::hew::blow(&|p| self.get(p), &|m| blocks_ray(m) && !leaf(m), local, dir, bite, gap);
+        if let Some((axis, at)) = broke {
+            let (mut lo, mut hi) = (IVec3::ZERO, self.dims);
+            lo[axis] = at.max(0);
+            hi[axis] = (at + (crate::res() / 2).max(1)).min(self.dims[axis]);
+            for z in lo.z..hi.z {
+                for y in lo.y..hi.y {
+                    for x in lo.x..hi.x {
+                        let c = IVec3::new(x, y, z);
+                        if leaf(self.cells.get(c)) {
+                            cells.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        cells.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+        let counted = self.moments_revision == self.revision && !self.moments.is_empty();
+        for c in crate::field::hew::skin(&cells, &|p| self.get(p)) {
+            let old = self.cells.replace(c, crate::material::ids::HEARTWOOD);
+            if counted {
+                self.moments.entry(old).or_default().add_run(c, 1, -1.0);
+                self.moments.entry(crate::material::ids::HEARTWOOD).or_default().add_run(c, 1, 1.0);
+            }
+        }
+        let hits: Vec<_> = cells.into_iter().map(|c| (c, self.cells.replace(c, AIR))).collect();
+        self.solid -= hits.len();
+        hits
+    }
+
     /// Remove every cell whose centre lies in a world cell covered by `shape`
     /// (dig only). Returns the removed (local cell, material) pairs.
     pub fn carve(&mut self, shape: &EditShape) -> Vec<(IVec3, MaterialId)> {
@@ -650,13 +722,13 @@ impl VoxelBody {
         let idx = |c: IVec3| (c.x + c.y * d.x + c.z * d.x * d.y) as usize;
         let solid = |c: IVec3| blocks_ray(self.get(c));
         // seeds: the solid cells next to the hole, one group each
-        let mut owner: FastMap<usize, u32> = FastMap::default();
+        let mut owner = Owners::new(self.cells.len());
         let mut stacks: Vec<Vec<IVec3>> = vec![];
         let mut cells: Vec<Vec<IVec3>> = vec![];
         for (c, _) in removed {
             for dir in DIRS {
                 let q = *c + dir;
-                if solid(q) && !owner.contains_key(&idx(q)) {
+                if solid(q) && owner.get(idx(q)).is_none() {
                     owner.insert(idx(q), stacks.len() as u32);
                     stacks.push(vec![q]);
                     cells.push(vec![q]);
@@ -692,7 +764,7 @@ impl VoxelBody {
                         if !solid(q) {
                             continue;
                         }
-                        match owner.get(&idx(q)).copied() {
+                        match owner.get(idx(q)) {
                             None => {
                                 owner.insert(idx(q), g);
                                 stacks[g as usize].push(q);
@@ -770,7 +842,8 @@ impl VoxelBody {
             }
             self.solid -= small;
             self.mass = large_mass(&self.moments);
-            self.edit_bounds = Some((self.revision, lo, hi));
+            // Cells beside a cut can change colour with it.
+            self.edit_bounds = Some((self.revision, (lo - 1).max(IVec3::ZERO), (hi + 1).min(self.dims - 1)));
             self.set_shape_revision(self.revision + 1);
             self.linvel = motion.at(self.com_world());
             self.angvel = motion.angvel;
@@ -1065,6 +1138,22 @@ mod tests {
         assert!(tree.felling_tip().0.length() > 0.0);
         cells.extend((0..49).filter(|&x| x != 24).map(|x| (IVec3::new(x, 0, 0), LOG)));
         assert_eq!(VoxelBody::from_world_cells(3, &cells).felling_tip(), (Vec3::ZERO, Vec3::ZERO));
+    }
+
+    #[test]
+    fn fresh_wood_in_a_large_body_keeps_its_mass_right() {
+        let mut log = VoxelBody::from_world_cells(1, &cube(40, LOG));
+        for n in 0..3 {
+            let motion = log.motion();
+            let face = (0..40).map(|x| IVec3::new(x, 20, 20)).find(|&c| blocks_ray(log.get(c))).unwrap();
+            let gone = log.hew(face, IVec3::X * 64, 3);
+            assert!(!gone.is_empty());
+            log = log.into_parts_after_carve(&gone, motion, &mut 9).swap_remove(0);
+            assert!(log.solid_cells().any(|c| c.1 == crate::material::ids::HEARTWOOD), "blow {n} shows no fresh wood");
+            let whole = mass_properties(log.solid_cells(), density);
+            assert!((log.mass.mass_kg / whole.mass_kg - 1.0).abs() < 1e-4, "{} {}", log.mass.mass_kg, whole.mass_kg);
+            assert!((log.mass.com - whole.com).length() < 1e-3);
+        }
     }
 
     #[test]

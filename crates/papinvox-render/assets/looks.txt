@@ -75,6 +75,15 @@ look brick {
     albedo = mix(block, mix(#242027, #3b4926, moss), gap * 0.94)
 }
 
+# fresh wood in an axe cut: long pale fibres, rings where it is cut across
+look heartwood {
+    let fibre = noise(cell * vec3(1,0.12,1), 3cm)
+    let streak = noise(cell * vec3(1,0.2,1), 11cm)
+    let rings = step(0.6, fract(noise(cell,32cm) * 7))
+    let grain = mix(0.45 * fibre + 0.3 * streak, 0.42 - 0.2 * rings, abs(face.y))
+    albedo = mix(#b87a45, #f6d296, grain + 0.28)
+}
+
 look planks {
     let across = mix(cell.y, cell.z, abs(face.y))
     let axis = mix(cell.x, cell.z, abs(face.x))

@@ -1,0 +1,116 @@
+//! The axe bites where the player looks. A trunk or a hull takes several
+//! blows; the core decides when the rest of it tears.
+use super::*;
+
+const REACH_M: f32 = 3.7;
+/// Ticks between blows: a quick chop, then a wide swing.
+const PACE: [u64; 2] = [18, 28];
+
+/// Wood within the swing: a cell of the world, or of a body in its frame.
+pub(in crate::engine) struct Timber {
+    body: Option<usize>,
+    cell: IVec3,
+    material: MaterialId,
+    pub(in crate::engine) at: Vec3,
+}
+
+impl Engine {
+    /// Depth of a blow in cells.
+    pub(super) fn bite(heavy: bool) -> i32 {
+        (if heavy { 42 } else { 26 } * res() / 10).max(2)
+    }
+
+    /// The timber that a swing meets. The blade is wider than the crosshair,
+    /// so wood right beside it still counts. Otherwise the last thread of a
+    /// trunk could stand behind the gap that the earlier blows opened.
+    pub(in crate::engine) fn timber_ahead(&self) -> Option<Timber> {
+        let reach = self.controls.reach_m.min(REACH_M) * Self::cells_per_metre();
+        let (f, r, u) = self.camera.basis();
+        let offset = |x: f32, y: f32| (f * reach + (r * x + u * y) * res() as f32 * 2.2).normalize();
+        let sides = [0.3, 0.6, 1., 1.5, 2.].into_iter().flat_map(|k| [(k, 0.), (-k, 0.), (0., k * 0.5), (0., -k * 0.5)]);
+        std::iter::once((0., 0.)).chain(sides).find_map(|(x, y)| self.timber_along(offset(x, y), reach))
+    }
+
+    fn timber_along(&self, d: Vec3, reach: f32) -> Option<Timber> {
+        let o = self.camera.pos;
+        let world = [Some(&self.grid), self.near.as_ref().map(|n| &n.grid)]
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.raycast(o, d, 4096).hit())
+            .min_by(|a, b| a.t.total_cmp(&b.t))
+            .filter(|h| h.t <= reach);
+        let limit = world.map_or(reach, |h| h.t);
+        let bodies = self.sim.bodies.iter().enumerate();
+        let body = bodies.filter_map(|(i, b)| b.raycast(o, d, limit).map(|h| (i, h))).min_by(|a, b| a.1.t.total_cmp(&b.1.t));
+        let hit = match (body, world) {
+            (Some((i, h)), _) => {
+                let b = &self.sim.bodies[i];
+                Timber { body: Some(i), cell: h.local_cell, material: b.get(h.local_cell), at: o + d * h.t }
+            }
+            (None, Some(h)) => Timber { body: None, cell: h.cell, material: h.material, at: o + d * h.t },
+            _ => return None,
+        };
+        timber(hit.material).then_some(hit)
+    }
+
+    pub(super) fn swing_axe(&mut self, heavy: bool) {
+        // Clicking fast does not swing faster than holding.
+        let now = self.sim.tick;
+        if now < self.field.rested || self.field.felled {
+            return;
+        }
+        let pace = PACE[usize::from(heavy)];
+        self.field.rested = now + pace;
+        self.last_edit_tick = (now + pace).saturating_sub(Tool::Axe.repeat_delay(0));
+        self.field.swing = Some(now);
+        let aim = |v: Vec3| (v * 64.).round().as_ivec3();
+        let forward = self.camera.forward();
+        let bite = Self::bite(heavy);
+        let Some(wood) = self.timber_ahead() else {
+            self.status = "Reach a trunk, log or hull".into();
+            return;
+        };
+        if let Some(i) = wood.body {
+            let b = &self.sim.bodies[i];
+            self.sim.submit(Command::Hew { body: b.id, local: wood.cell, dir: aim(b.rot.inverse() * forward), bite });
+            self.chips(wood.at, wood.material, heavy);
+            return;
+        }
+        // Another cut would start the search for what falls all over again
+        // and leave the crown hanging.
+        if now < self.field.fell + 600 && self.sim.support_pending() {
+            return;
+        }
+        let id = self.next_op();
+        let mode = Stroke::Hew { dir: aim(forward) };
+        self.sim.submit(Command::Stroke { op_id: id, at: wood.cell, radius: bite, mode });
+        self.field.pending.push(Pending { id, at: wood.cell, radius: bite, material: wood.material, mode });
+    }
+
+    /// Bark and pale heartwood spring back out of the cut, to both sides.
+    pub(super) fn chips(&mut self, at: Vec3, bark: MaterialId, heavy: bool) {
+        let cpm = Self::cells_per_metre();
+        self.builtin_sound(Sound::Chop, Some(at), if heavy { 1.0 } else { 0.85 });
+        self.brush_pulse = Some((self.sim.tick, true));
+        let (f, right, _) = self.camera.basis();
+        let (big, small) = ((res() / 2).max(1) as u32, (res() / 4).max(1) as u32);
+        let n = if heavy { 2 } else { 1 };
+        for side in [-1., 1.] {
+            for (material, size, count, speed) in [(ids::PLANKS, big, 7 * n, 1.25), (ids::PLANKS, small, 12 * n, 1.7), (bark, small, 8 * n, 0.95)] {
+                self.effects.emit(Emitter {
+                    pos: at - f * (0.04 * cpm),
+                    spread: Vec3::splat(0.05 * cpm),
+                    vel: (right * side * 0.7 - f + Vec3::Y * 0.75) * speed * cpm,
+                    jitter: 1.1 * cpm,
+                    ring: 0.0,
+                    up: 0.6 * cpm,
+                    count,
+                    kind: Kind::Debris,
+                    size,
+                    material,
+                    life: (0.35, 1.1),
+                });
+            }
+        }
+    }
+}

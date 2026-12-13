@@ -70,9 +70,9 @@ Plant wildflowers alone or in little clusters.	Tek tek ya da demetler halinde ç
 Plant patch	Demet dik
 One bloom	Tek çiçek
 Species	Tür
-Cut a standing tree or split fallen timber.	Ağacı kes ya da devrilmiş kütüğü böl.
-Notch	Çentik aç
-Fell tree	Ağacı devir
+Chop a tree, a log or a hull until it splinters and breaks.	Ağaç, kütük ya da tekneyi kırılana kadar vurarak parçala.
+Chop	Vur
+Heavy blow	Güçlü vuruş
 Plant a small tree. Leave room for its canopy.	Bir ağaç dik. Dalları için yer bırak.
 Plant tree	Ağaç dik
 Plant spruce	Ladin dik
@@ -360,7 +360,7 @@ Edit redone	Yinelendi
 Nothing to undo	Geri alınacak işlem yok
 Nothing to redo	Yinelenecek işlem yok
 Move closer to the timber	Ahşaba yaklaş
-Reach a trunk or fallen log	Bir gövdeye veya kütüğe yaklaş
+Reach a trunk, log or hull	Bir gövdeye, kütüğe ya da tekneye yaklaş
 Aim at exposed ground	Açık zemini hedefle
 Find a trunk, branch or plank	Gövde, dal veya tahta hedefle
 Step away from the moving ground	Hareket edecek zeminden uzaklaş
@@ -425,6 +425,7 @@ Reed	Saz
 Cattail	Hasır otu
 Dark flower centre	Koyu çiçek göbeği
 Plane bark	Çınar kabuğu
+Fresh wood	Taze ahşap
 Willow leaves	Söğüt yaprağı
 Embers	Köz
 Char	Kömür
@@ -587,7 +588,7 @@ F8 aboard   Start or end a race	Kayıkta F8   Yarışı başlat veya bitir
 Objects	Eşyalar
 Sculpt	Yont
 Grow	Uzat
-Hold to tunnel into a slope or grow it towards you.	Basılı tutarak tünel aç veya zemini kendine doğru uzat.
+Hold to dig or grow. The free end follows your look and joins the ground.	Basılı tutarak kaz veya uzat. Uç, bakışını izler ve zemine bağlanır.
 Set a glowing crystal cluster on bare ground.	Işık saçan kristali açık zemine yerleştir.
 Aim at natural ground or rock	Toprağa veya kayaya bak
 Set the crystal on bare ground	Kristali açık zemine koy

@@ -199,6 +199,7 @@ impl Engine {
                 } else if c.editing && self.ctrl_held() && id != action::BLAST {
                     self.mark_corner(usize::from(id == action::BUILD));
                 } else if c.editing {
+                    self.press_tool();
                     match id {
                         action::DIG => self.apply_equipped(true),
                         action::BUILD => self.apply_equipped(false),

@@ -5,7 +5,9 @@ use papinvox_core::effects::{Emitter, Kind};
 use papinvox_core::field::{terrain, timber, Stroke};
 use papinvox_core::res;
 
+mod axe;
 mod construction;
+mod line;
 mod nursery;
 mod props;
 mod sculpt;
@@ -32,15 +34,29 @@ pub(super) struct FieldKit {
     pub(super) bridge: Option<IVec3>,
     pub(super) rails: bool,
     pub(super) rope: Option<(u64, f32)>,
+    /// Local cell of the towed body that the line is tied to.
+    tie: IVec3,
     pub(super) hook: Option<IVec3>,
+    /// Tick at which the thrown grapple takes hold.
+    lands: u64,
+    /// Where a released grapple flies back from, and since when.
+    reel: Option<(Vec3, u64)>,
     pub(super) waypoint: Option<Camera>,
     pub(super) swing: Option<u64>,
+    /// First tick the axe can strike again.
+    rested: u64,
+    /// The sculpting gesture of the held button.
+    pen: Option<sculpt::Pen>,
+    /// The last blow broke a trunk. Wait for a new press.
+    felled: bool,
+    /// Tick of that blow.
+    fell: u64,
     launched: Option<u64>,
     seat: Option<watercraft::Seat>,
     pub(super) props: Vec<VoxelBody>,
     markers: usize,
     marker_revision: u64,
-    displayed: Option<Tool>,
+    displayed: Option<(Tool, bool)>,
 }
 
 impl Default for FieldKit {
@@ -56,9 +72,16 @@ impl Default for FieldKit {
             bridge: None,
             rails: true,
             rope: None,
+            tie: IVec3::ZERO,
             hook: None,
+            lands: 0,
+            reel: None,
             waypoint: None,
             swing: None,
+            rested: 0,
+            pen: None,
+            felled: false,
+            fell: 0,
             launched: None,
             seat: None,
             props: vec![],
@@ -87,7 +110,9 @@ impl Engine {
             self.field.bridge = None;
             self.field.rope = None;
             self.field.hook = None;
+            self.field.reel = None;
             self.field.swing = None;
+            self.field.pen = None;
             self.anchor = None;
             self.menu.tool = t;
             if t != Tool::Skiff {
@@ -139,7 +164,8 @@ impl Engine {
             return;
         }
         match tool {
-            Tool::Axe | Tool::Earth | Tool::Level | Tool::Trail => self.aim_stroke(tool, left),
+            Tool::Axe => self.swing_axe(!left),
+            Tool::Earth | Tool::Level | Tool::Trail => self.aim_stroke(left),
             Tool::Skiff => self.skiff(left),
             Tool::Rope => self.tether(left),
             Tool::Hook => self.grapple(left),
@@ -153,7 +179,6 @@ impl Engine {
     pub(super) fn stroke_spec(&self, left: bool) -> (Stroke, i32) {
         let radius = self.field.radius_dm * res();
         match self.menu.tool {
-            Tool::Axe => (Stroke::Chop, if left { 3 * res() } else { papinvox_core::field::FELL_DM * res() }),
             Tool::Trail => (if left { Stroke::Trail } else { Stroke::Turf }, radius),
             Tool::Level => (Stroke::Level, if left { radius } else { radius / 2 }),
             _ => (if left { Stroke::Hollow } else { Stroke::Raise }, radius),
@@ -183,40 +208,18 @@ impl Engine {
         None
     }
 
-    fn aim_stroke(&mut self, tool: Tool, left: bool) {
+    fn aim_stroke(&mut self, left: bool) {
         let (mode, radius) = self.stroke_spec(left);
-        let reach = if tool == Tool::Axe { self.controls.reach_m.min(3.7) } else { self.controls.reach_m };
-        if tool == Tool::Axe {
-            self.field.swing = Some(self.sim.tick);
-            if let Some((i, local)) = self.cut_target() {
-                let b = &self.sim.bodies[i];
-                let at = b.to_world(local.as_vec3() + Vec3::splat(0.5));
-                let m = b.get(local);
-                if !timber(m) || at.distance(self.camera.pos) > reach * Self::cells_per_metre() {
-                    self.status = "Move closer to the timber".into();
-                    return;
-                }
-                self.sim.submit(Command::Crosscut { body: b.id, local });
-                self.stroke_fx(at, radius, mode, m);
-                return;
-            }
-        }
-        let Some(mut h) = self.pick_unblocked().filter(|h| h.t <= reach * Self::cells_per_metre()) else {
-            self.status = if tool == Tool::Axe { "Reach a trunk or fallen log" } else { "Aim at exposed ground" }.into();
+        let Some(mut h) = self.pick_unblocked() else {
+            self.status = "Aim at exposed ground".into();
             return;
         };
-        if mode == Stroke::Chop && !timber(h.material) {
-            self.status = "Find a trunk, branch or plank".into();
+        let Some(at) = self.patch_below(h.cell) else {
+            self.status = "Aim at exposed ground".into();
             return;
-        }
-        if mode != Stroke::Chop {
-            let Some(at) = self.patch_below(h.cell) else {
-                self.status = "Aim at exposed ground".into();
-                return;
-            };
-            h.cell = at;
-            h.material = self.site_material(at);
-        }
+        };
+        h.cell = at;
+        h.material = self.site_material(at);
         if mode.moves_soil() && self.in_earth_bank(h.cell, radius, mode) {
             self.status = "Step away from the moving ground".into();
             return;
@@ -252,6 +255,7 @@ impl Engine {
     pub(super) fn field_tick(&mut self) {
         self.steer();
         self.tension();
+        self.catch_hook();
     }
 
     pub(super) fn field_feedback(&mut self, changes: &[papinvox_core::world::ChangeSet]) {
@@ -259,6 +263,10 @@ impl Engine {
             if let Some(&(_, index)) = self.sim.strokes.iter().find(|&&(id, _)| id == p.id) {
                 if p.mode.moves_soil() {
                     self.effects.earth(&changes[index], p.at, p.radius);
+                }
+                if self.sim.breaks.contains(&p.id) {
+                    self.field.felled = true;
+                    self.field.fell = self.sim.tick;
                 }
                 self.history.push(p.id);
                 self.stroke_fx(p.at.as_vec3() + Vec3::splat(0.5), p.radius, p.mode, p.material);
@@ -270,45 +278,36 @@ impl Engine {
     }
 
     fn stroke_fx(&mut self, at: Vec3, radius: i32, mode: Stroke, material: MaterialId) {
-        if let Stroke::Sculpt { cut, .. } = mode {
+        if let Stroke::Sculpt { cut, .. } | Stroke::Sweep { cut, .. } = mode {
             self.effects.quiet_sculpt(self.sim.tick, at, radius);
             self.builtin_sound(Sound::Clay { cut }, Some(at), 0.85);
             return;
         }
+        if let Stroke::Hew { .. } = mode {
+            self.chips(at, material, radius > Self::bite(false));
+            return;
+        }
         let cpm = Self::cells_per_metre();
-        let chop = mode == Stroke::Chop;
-        let sound = if chop {
-            Sound::Chop
-        } else if mode.moves_soil() {
-            Sound::Earth
-        } else {
-            Sound::Step { hardness: 0.3 }
-        };
-        self.builtin_sound(sound, Some(at), if chop { 1.0 } else { 0.77 });
-        self.brush_pulse = Some((self.sim.tick, chop || mode == Stroke::Hollow));
+        let sound = if mode.moves_soil() { Sound::Earth } else { Sound::Step { hardness: 0.3 } };
+        self.builtin_sound(sound, Some(at), 0.77);
+        self.brush_pulse = Some((self.sim.tick, mode == Stroke::Hollow));
         if mode.moves_soil() {
             return;
         }
-        let n = if chop { 1 } else { 12 };
-        for i in 0..n {
-            let (s, c) = (i as f32 * std::f32::consts::TAU / n as f32).sin_cos();
-            let dir = Vec3::new(c, 0.0, s);
-            let (spread, speed, lift) = match mode {
-                Stroke::Chop => (0.0, 0.0, 1.05),
-                _ => (0.7, 0.15, 0.6),
-            };
-            let out = if chop { -self.camera.forward() * cpm * 0.88 } else { dir * speed * radius as f32 };
+        for i in 0..12 {
+            let (s, c) = (i as f32 * std::f32::consts::TAU / 12.).sin_cos();
+            let dir = Vec3::new(c, 0.0, s) * radius as f32;
             self.effects.emit(Emitter {
-                pos: at + dir * spread * radius as f32 + Vec3::Y * (0.06 * cpm),
+                pos: at + dir * 0.7 + Vec3::Y * (0.06 * cpm),
                 spread: Vec3::splat(0.06 * cpm),
-                vel: out + Vec3::Y * lift * cpm,
-                jitter: if chop { 1.8 } else { 0.54 } * cpm,
+                vel: dir * 0.15 + Vec3::Y * 0.6 * cpm,
+                jitter: 0.54 * cpm,
                 ring: 0.0,
                 up: 0.52 * cpm,
-                count: if chop { 36 } else { 1 },
+                count: 1,
                 kind: Kind::Debris,
                 size: (res() / 2).max(1) as u32,
-                material: if chop { ids::PLANKS } else { material },
+                material,
                 life: (0.23, 0.57),
             });
         }

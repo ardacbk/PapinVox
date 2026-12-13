@@ -24,6 +24,7 @@ mod offline;
 mod play;
 mod scene_shots;
 mod shots;
+mod tool_shots;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -434,6 +435,10 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|v| v == "--surface-shot") {
         field_shots::surfaces(args.get(i + 1).map_or("shots", String::as_str));
+        return;
+    }
+    if let Some(i) = args.iter().position(|v| v == "--tool-shot") {
+        tool_shots::capture(args.get(i + 1).map_or("shots", String::as_str));
         return;
     }
     if let Some(i) = args.iter().position(|v| v == "--field-shot") {

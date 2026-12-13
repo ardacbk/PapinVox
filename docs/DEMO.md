@@ -2,8 +2,8 @@
 
 The demo opens on foot in Wildwood. A narrow stream links pools between
 rock towers. Follow the bank for a level route, or look for gaps between
-the outcrops to reach smaller woodland ponds. Cut through the full width
-of a trunk above its roots to fell a tree. Its branches take the impact
+the outcrops to reach smaller woodland ponds. Chop through a trunk
+above its roots to fell a tree. Its branches take the impact
 while the leaves give way.
 
 ## Requirements
@@ -29,10 +29,14 @@ placement rules. Click once on clear ground to set down a glowstone.
 ### Sculpting
 
 Start with **Sculpt** or press the middle mouse button. Hold left to
-cut a tunnel. Hold right to pull on the connected surface of the
-ground or a cliff. The new surface follows the crosshair and takes its
-material from the ground. Short dry gaps below a new ledge fill in.
-Aim at the lip and hold Shift + right to grow the underside downwards.
+cut a tunnel, which turns with your view. Hold right to pull on the
+connected surface of the ground or a cliff. Once a ledge stands clear of
+the wall, its free end follows the crosshair in a rounded curve: rest on
+it and it comes towards you, look to the side and it bends, look at the
+ground below and it arches down and joins it. A ring marks the free end.
+Press again on the end to go on from there. The new surface takes its
+material from the ground.
+Shift + right steers straight down, or grows the underside of a lip.
 Scroll for a wider or narrower stroke.
 The soft clay sound follows each stroke. The surface moves without
 a burst of dust or loose chips.
@@ -53,10 +57,10 @@ jet, Sapling, Footbridge, Skiff and Lantern in that order.
 | Grader | Left redistributes high spots into low ones. Right makes a finer pass. |
 | Path | Left lays a trail. Right restores turf. Roll the wheel to set the width. |
 | Wildflowers / Sapling | Roll to choose a species. Left plants a cluster or tree. Right plants a single bloom or spruce. |
-| Wood axe | Left notches timber. Right cuts through a trunk. Aim at a fallen piece to split it. |
+| Wood axe | Click or hold to chop. Each blow widens the notch a little and bares the pale wood inside, and the trunk splinters once too little wood is left. Right swings harder but slower. Logs, boats and other loose timber break the same way. |
 | Lantern | Left builds a post. Right sets a small light. |
 | Footbridge | Left click two banks up to 18 m apart. Roll to switch rails. Right cancels. Undo removes the entire span. |
-| Tow rope | Left attaches to a loose body. Roll to reel in or pay out. Right releases it. |
+| Tow rope | Left attaches to a loose body. Roll to reel in or pay out. The line sags, drapes over the ground and pulls taut. Right releases it. |
 | Grapple | On foot, aim at a ledge and left click. Release with right click or jump. |
 | Waystone | Left remembers your position. Right returns there if clear. |
 
@@ -242,6 +246,7 @@ cargo run --release -p papinvox-demo -- --scene forest                # the fore
 cargo run --release -p papinvox-demo -- --shot shots --scene shafts   # the woods against a low and a high sun, light shafts on and off, with timings
 cargo run --release -p papinvox-demo -- --shot shots --scene look     # the same views of woods and meadow for comparing light and colour, with timings
 cargo run --release -p papinvox-demo -- --shot shots --scene trees    # a row of tree specimens, with and without leaves (--scene trees: walk among them)
+cargo run --release -p papinvox-demo -- --tool-shot shots --only axe # the axe, boat, line or sculpt scene
 cargo run --release -p papinvox-demo -- --shot shots --scene terrain  # four seeds from above and from the bridge, without and with plants
 cargo run --release -p papinvox-demo -- --looks my_looks.txt          # use another recipe file (default crates/papinvox-render/assets/looks.txt), reloaded on save
 cargo run --release -p papinvox-core --example determinism            # GPU-free simulation, three runs, digests compared

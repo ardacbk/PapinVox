@@ -4,13 +4,13 @@ impl Tool {
     /// Description, primary use, secondary use and wheel function.
     pub(super) fn guide(self) -> [&'static str; 4] {
         match self {
-            Self::Sculpt => ["Hold to tunnel into a slope or grow it towards you.", "Dig", "Grow", "Radius"],
+            Self::Sculpt => ["Hold to dig or grow. The free end follows your look and joins the ground.", "Dig", "Grow", "Radius"],
             Self::Glow => ["Set a glowing crystal cluster on bare ground.", "Place", "", ""],
             Self::Earth => ["Move the earth between a hollow and its rim.", "Push out", "Pull in", "Radius"],
             Self::Level => ["Spread high spots into low ground without losing soil.", "Level patch", "Fine pass", "Radius"],
             Self::Trail => ["Lay a trail over the contours of a hillside.", "Lay path", "Grow turf", "Width"],
             Self::Garden => ["Plant wildflowers alone or in little clusters.", "Plant patch", "One bloom", "Species"],
-            Self::Axe => ["Cut a standing tree or split fallen timber.", "Notch", "Fell tree", ""],
+            Self::Axe => ["Chop a tree, a log or a hull until it splinters and breaks.", "Chop", "Heavy blow", ""],
             Self::Grove => ["Plant a small tree. Leave room for its canopy.", "Plant tree", "Plant spruce", "Species"],
             Self::Lantern => ["Mark a trail or light a room after sunset.", "Tall post", "Small lamp", ""],
             Self::Bridge => ["Link two banks up to 18 m apart with a timber span.", "Pick both ends", "Cancel", "Rails"],

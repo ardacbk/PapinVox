@@ -471,7 +471,7 @@ impl Engine {
         }
     }
     fn world_guides(&mut self) {
-        if matches!(self.menu.tool, Tool::Axe | Tool::Blast) && self.held.is_none() {
+        if self.menu.tool == Tool::Blast && self.held.is_none() {
             if let Some((i, local)) = self.cut_target() {
                 let b = &self.sim.bodies[i];
                 let (lo, hi, k) = b.cross_section(local);

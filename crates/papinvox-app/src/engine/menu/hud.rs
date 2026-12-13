@@ -298,7 +298,20 @@ impl Engine {
         let tool = self.menu.tool;
         match tool {
             Tool::Sculpt => {
-                if let Some((p, n)) = self.sculpt_target(!self.action_held(action::BUILD)) {
+                if let Some((tip, heading)) = self.pen_tip() {
+                    // A ring round the free end, and where it is heading.
+                    let s = self.sculpt_radius() as f32;
+                    let u = heading.any_orthonormal_vector();
+                    let v = heading.cross(u);
+                    let ring = |i: i32| {
+                        let (b, a) = (i as f32 * std::f32::consts::TAU / 16.).sin_cos();
+                        tip + (u * a + v * b) * s * 1.05
+                    };
+                    for i in (0..16).step_by(2) {
+                        self.dotted(ring(i), ring(i + 1), fade(PAPER, 0.68));
+                    }
+                    self.dotted(tip + heading * s * 1.1, tip + heading * s * 1.7, fade(GOLD, 0.8));
+                } else if let Some((p, n)) = self.sculpt_target(!self.action_held(action::BUILD)) {
                     let s = self.sculpt_radius() as f32;
                     let u = if n.x == 0 { Vec3::X } else { Vec3::Z };
                     let v = n.as_vec3().cross(u);
@@ -321,22 +334,14 @@ impl Engine {
                 }
             }
             Tool::Axe => {
-                if let Some(h) = self.pick_unblocked().filter(|h| field::timber(h.material) && h.t <= Self::cells_per_metre() * 3.7) {
-                    let axis = if h.normal.x != 0 { IVec3::Z } else { IVec3::X };
-                    let edge = |sign| {
-                        let mut end = h.cell;
-                        for i in 1..=10 * res() {
-                            let p = h.cell + axis * (i * sign);
-                            if !field::timber(self.site_material(p)) {
-                                break;
-                            }
-                            end = p;
-                        }
-                        end.as_vec3() + Vec3::splat(0.5) + h.normal.as_vec3() * 0.55
-                    };
-                    let (a, b) = (edge(-1), edge(1));
-                    self.dotted(a, b, GOLD);
-                    self.dotted(a + Vec3::Y * res() as f32, b + Vec3::Y * res() as f32, fade(LIGHT, 0.8));
+                // Two short marks around the spot the blade will meet.
+                if let Some(at) = self.timber_ahead().map(|t| t.at) {
+                    let (f, r, _) = self.camera.basis();
+                    let at = at - f * (0.06 * res() as f32);
+                    for side in [-1., 1.] {
+                        let q = at + r * (side * 0.7 * res() as f32);
+                        self.dotted(q, q + r * (side * 1.1 * res() as f32), GOLD);
+                    }
                 }
             }
             Tool::Skiff => {
@@ -386,22 +391,14 @@ impl Engine {
                     self.footprint(to, 2 * res(), GOLD);
                 }
             }
-            Tool::Rope | Tool::Hook => {
-                let end = self
-                    .field
-                    .rope
-                    .and_then(|(id, _)| self.sim.bodies.iter().find(|b| b.id == id).map(VoxelBody::com_world))
-                    .or_else(|| self.field.hook.map(|p| p.as_vec3() + Vec3::splat(0.5)));
-                let Some(end) = end else { return };
-                let (f, r, u) = self.camera.basis();
-                let m = Self::cells_per_metre();
-                let start = self.camera.pos + (f * 0.34 + r * 0.26 - u * 0.28) * m;
-                let slack = self.field.rope.map_or(0., |(_, l)| (l - start.distance(end) / m).clamp(0., 1.3));
-                let line = |t: f32| start.lerp(end, t) - Vec3::Y * (t * (1. - t) * slack * 1.9 * m);
-                for i in 0..24 {
-                    let a = line(i as f32 / 24.);
-                    let b = line((i + 1) as f32 / 24.);
-                    self.dotted(a, b, if i % 2 == 0 { GOLD } else { PAPER });
+            Tool::Hook if self.field.hook.is_none() => {
+                // Four ticks close on a ledge that the grapple can reach.
+                let Some(h) = self.hook_target() else { return };
+                let (_, r, u) = self.camera.basis();
+                let at = h.cell.as_vec3() + Vec3::splat(0.5);
+                let s = h.t * 0.018;
+                for dir in [r + u, r - u, -r + u, -r - u] {
+                    self.dotted(at + dir * s, at + dir * s * 0.55, MINT);
                 }
             }
             _ => {}
