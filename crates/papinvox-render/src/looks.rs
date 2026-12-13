@@ -218,9 +218,22 @@ struct Parser {
     /// names readable in the current look: type and WGSL code
     locals: HashMap<String, (Ty, String)>,
     uses_time: bool,
+    /// Arguments of the `look_shard` calls that still hold in the current
+    /// look: `chips` and `seams` of one pattern share its costly search.
+    shards: Vec<(String, usize)>,
+    shard_count: usize,
+    /// statements the expression being read needs before it
+    before: String,
 }
 
 impl Parser {
+    /// A variable of the current look takes a new value: shards worked out
+    /// from the old one no longer hold.
+    fn reassigned(&mut self, code: &str) {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        self.shards.retain(|(args, _)| !args.match_indices(code).any(|(i, _)| !args[..i].ends_with(word) && !args[i + code.len()..].starts_with(word)));
+    }
+
     fn peek(&self) -> &Tok {
         &self.toks[self.at].tok
     }
@@ -398,11 +411,28 @@ impl Parser {
         };
         let c = |i: usize| args[i].code.clone();
         Ok(match name {
-            "noise" | "checker" | "chips" | "seams" => {
+            "noise" | "checker" => {
                 want(2)?;
                 is(0, Ty::V, "the position")?;
                 is(1, Ty::F, "the size")?;
                 Val { code: format!("look_{name}({}, {}, fp)", c(0), c(1)), ty: Ty::F }
+            }
+            "chips" | "seams" => {
+                want(2)?;
+                is(0, Ty::V, "the position")?;
+                is(1, Ty::F, "the size")?;
+                let args = format!("{}, {}", c(0), c(1));
+                let k = match self.shards.iter().find(|s| s.0 == args) {
+                    Some(s) => s.1,
+                    None => {
+                        let k = self.shard_count;
+                        self.shard_count += 1;
+                        self.before += &format!("            let shard_{k} = look_shard({args}, fp);\n");
+                        self.shards.push((args, k));
+                        k
+                    }
+                };
+                Val { code: format!("shard_{k}.{}", if name == "chips" { "x" } else { "y" }), ty: Ty::F }
             }
             "hash" => {
                 want(1)?;
@@ -489,8 +519,10 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
     let mut reliefs = String::new();
     let mut raised: Vec<String> = vec![];
     let mut uses_time = false;
+    let mut relief_live = false;
     let mut looks = 0;
-    let mut p = Parser { toks, at: 0, gradients: HashMap::new(), locals: HashMap::new(), uses_time: false };
+    let mut p =
+        Parser { toks, at: 0, gradients: HashMap::new(), locals: HashMap::new(), uses_time: false, shards: vec![], shard_count: 0, before: String::new() };
     loop {
         p.skip_lines();
         let (line, col) = p.here();
@@ -574,6 +606,7 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                 p.expect('{')?;
                 p.locals.clear();
                 p.uses_time = false;
+                p.shards.clear();
                 let mut body = String::new();
                 let mut relief = None;
                 loop {
@@ -586,6 +619,7 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                     let (target, local) = if w == "let" { (p.ident()?, true) } else { (w, false) };
                     p.expect('=')?;
                     let v = p.expr()?;
+                    body += &std::mem::take(&mut p.before);
                     if !matches!(p.peek(), Tok::Newline | Tok::Sym(';') | Tok::Sym('}')) {
                         return p.err("expected the end of the line");
                     }
@@ -610,7 +644,8 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                                     "            l_{target} = {};
 ",
                                     v.code
-                                )
+                                );
+                                p.reassigned(&format!("l_{target}"));
                             }
                             Some(_) => return Err(at(format!("'{target}' changes type"))),
                         }
@@ -624,12 +659,14 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
 ",
                             v.code
                         );
+                        p.reassigned(&code);
                     } else if target == "albedo" || target == "emission" {
                         body += &format!(
                             "            o.{target} = {};
 ",
                             splat(&v)
                         );
+                        p.reassigned(&format!("o.{target}"));
                         // later lines may read what was set
                         p.locals.insert(target.clone(), (Ty::V, format!("o.{target}")));
                     } else if target == "relief" {
@@ -641,6 +678,7 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                         }
                         // the marching needs the depth alone: only the lines
                         // above go into its function
+                        relief_live |= p.uses_time;
                         relief = Some(format!("{body}            return {};\n", v.code));
                     } else {
                         return Err(at(format!("only 'albedo', 'emission', 'relief' or 'let name' can be set, not '{target}'")));
@@ -669,6 +707,8 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
          \x20   o.emission = vec3<f32>(0.0);\n\
          \x20   switch id {{\n{cases}        default: {{}}\n    }}\n\
          \x20   return o;\n}}\n\
+         // some depth changes with time\n\
+         const LOOK_RELIEF_LIVE: bool = {relief_live};\n\
          // depth of the recess at a surface cell, in cells\n\
          fn look_relief(id: u32, cell: vec3<f32>, face: vec3<f32>, fp: f32) -> f32 {{\n\
          \x20   let surface = cell;\n\
@@ -815,6 +855,25 @@ mod tests {
         validate(&compile("look sand { albedo = base }", &keys(), 8).unwrap().wgsl);
         assert!(compile("look stone { relief = base }", &keys(), 4).unwrap_err().msg.contains("a number"));
         assert!(compile("look stone { relief = 1; relief = 2 }", &keys(), 4).unwrap_err().msg.contains("already"));
+    }
+
+    #[test]
+    fn chips_and_seams_of_one_pattern_share_a_search() {
+        let l = compile(
+            "look stone { let p = cell * 2\n let a = chips(p, 9cm)\n relief = a * seams(p, 9cm)\n p = p + 1\n albedo = vec3(seams(p, 9cm) + seams(p, 4cm)) }",
+            &keys(),
+            8,
+        )
+        .unwrap();
+        validate(&l.wgsl);
+        let (colour, relief) = l.wgsl.split_once("fn look_relief").unwrap();
+        // the same place once, the moved one and the other size on their own
+        assert_eq!(colour.matches("look_shard(").count(), 3, "{colour}");
+        assert_eq!(relief.matches("look_shard(").count(), 1, "{relief}");
+        assert!(l.wgsl.contains("LOOK_RELIEF_LIVE: bool = false"));
+        let moving = compile("look stone { relief = 1 + sin(time) }", &keys(), 8).unwrap();
+        validate(&moving.wgsl);
+        assert!(moving.wgsl.contains("LOOK_RELIEF_LIVE: bool = true"));
     }
 
     #[test]

@@ -317,6 +317,12 @@ impl BodySlot {
     }
 }
 
+/// Records a big detachment may leave for later frames to free, and their
+/// words: a large tree stands in over 80,000 bricks, and freeing a record
+/// looks it up again in both tables.
+const RETIRE_MAX: usize = 1 << 18;
+const RETIRE_WORDS: u32 = 1 << 24;
+
 /// Content hash of a packed record (length included).
 fn record_hash(words: &[u32]) -> u64 {
     use std::hash::Hasher;
@@ -569,6 +575,11 @@ impl GpuGrid {
                 g.place_page(gi as usize, &page);
             }
         }
+        // Room for a felled tree's records: growing any of these in the
+        // frame that needs it would copy them whole, over 100 MB of pool.
+        g.pool.reserve_exact((g.pool.len() / 4).min(1 << 22));
+        g.shared.reserve((g.shared.len() / 4).min(1 << 17));
+        g.refs.reserve((g.refs.len() / 4).min(1 << 17));
         g
     }
 
@@ -951,7 +962,7 @@ impl GpuGrid {
 
     fn release(&mut self, li: u32) {
         if let Some((off, len)) = self.alloc.remove(&li) {
-            if self.retain_for_body && self.retiring.len() < 16384 && self.retiring_words + len <= 1 << 20 {
+            if self.retain_for_body && self.retiring.len() < RETIRE_MAX && self.retiring_words + len <= RETIRE_WORDS {
                 self.retiring.push((off, len));
                 self.retiring_words += len;
             } else {
@@ -969,7 +980,7 @@ impl GpuGrid {
     }
 
     /// Update terrain just before publishing a large body. Defer recycling
-    /// at most 4 MiB of records, keeping them available to the next body.
+    /// at most 64 MiB of records, keeping them available to the next body.
     /// Subsequent calls to [`Self::set_scene`] collect these in small batches.
     pub fn update_for_detach(&mut self, world: &World, bricks: &[IVec3]) -> Upload {
         self.retain_for_body = true;

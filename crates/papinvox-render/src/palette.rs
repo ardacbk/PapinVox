@@ -14,7 +14,16 @@ pub(crate) struct LookRes {
     pub(crate) enabled: bool,
     /// The compiled recipes in use.
     pub(crate) current: looks::Looks,
+    /// Depths of recipe reliefs the trace has worked out (trace.wgsl
+    /// `relief_cache`).
+    pub(crate) relief_cache: wgpu::Buffer,
+    /// Counts the recipe sets, so that cached depths of old ones never show.
+    pub(crate) generation: u32,
 }
+
+/// Entries of the relief cache (4 B each): about two for every pixel of a
+/// 1280x720 picture, so few of the cells in view share one. A power of two.
+const RELIEF_CACHE: u64 = 1 << 21;
 
 /// Material flags in the palette's w (see trace.wgsl, effects.wgsl).
 pub(crate) const MAT_FLAG_LOOK: u32 = 1;
@@ -103,6 +112,13 @@ impl LookRes {
             sampler,
             enabled: true,
             current,
+            relief_cache: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("relief cache"),
+                size: RELIEF_CACHE * 4,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            generation: 0,
         };
         r.write_lut(queue);
         r
@@ -118,7 +134,7 @@ impl LookRes {
     }
 
     pub(crate) fn write_params(&self, queue: &wgpu::Queue, origin: IVec3) {
-        let v: [i32; 8] = [origin.x, origin.y, origin.z, 0, self.enabled as i32, 0, 0, 0];
+        let v: [i32; 8] = [origin.x, origin.y, origin.z, 0, self.enabled as i32, (self.generation & 0x1FFF) as i32, 0, 0];
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&v));
     }
 

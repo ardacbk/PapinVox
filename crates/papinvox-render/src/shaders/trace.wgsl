@@ -138,14 +138,6 @@ fn look_shard(p: vec3<f32>, size: f32, fp: f32) -> vec2<f32> {
     return mix(vec2<f32>(v, e.y - e.x), vec2<f32>(0.5, 0.3), far);
 }
 
-fn look_chips(p: vec3<f32>, size: f32, fp: f32) -> f32 {
-    return look_shard(p, size, fp).x;
-}
-
-fn look_seams(p: vec3<f32>, size: f32, fp: f32) -> f32 {
-    return look_shard(p, size, fp).y;
-}
-
 fn look_hash(p: vec3<f32>) -> f32 {
     return hash3(vec3<i32>(floor(p)));
 }
@@ -1793,8 +1785,44 @@ struct Relief {
     below: f32,        // depth of the shown cell
 };
 
-fn relief_at(m: u32, c: vec3<i32>, org: vec3<f32>, face: vec3<f32>, fp: f32, fade: f32) -> f32 {
-    return clamp(look_relief(m, vec3<f32>(c) + 0.5 + org, face, fp) * fade, 0.0, RELIEF_MAX);
+// Depths worked out before, by a hash of what they depend on: the cell, its
+// face and material, and the footprint in steps of 1/8 octave. A cell up
+// close covers dozens of pixels and a ray asks for five to fifteen cells, so
+// nearly every depth is here already. Per entry the upper 22 bits tell the
+// keys of a slot apart, the lower 10 hold the depth + 1 in 1/255 cell (0:
+// never written). Whole depths are exact, and a depth just worked out is
+// rounded the same, so the picture does not depend on what was in the cache.
+// L.flags.y counts the recipe sets: after a change no old key fits.
+@group(0) @binding(31) var<storage, read_write> relief_cache: array<atomic<u32>>;
+
+fn relief_key(a: vec4<u32>, seed: u32) -> u32 {
+    var h = seed;
+    for (var i = 0; i < 4; i++) {
+        h = (h ^ a[i]) * 0x9e3779b1u;
+        h ^= h >> 15u;
+    }
+    h = (h ^ (h >> 13u)) * 0x85ebca6bu;
+    return h ^ (h >> 16u);
+}
+
+// Footprint of the cached depths near `fp`.
+fn relief_step(fp: f32) -> f32 {
+    return clamp(round(log2(max(fp, 0.03125)) * 8.0), -40.0, 0.0);
+}
+
+fn relief_at(m: u32, c: vec3<i32>, org: vec3<f32>, face: vec3<f32>, step: f32, fade: f32) -> f32 {
+    let f = vec3<i32>(face);
+    let what = m | (u32(f.x + f.y * 3 + f.z * 9 + 13) << 8u) | (u32(-step) << 13u) | (L.flags.y << 19u);
+    let key = vec4<u32>(bitcast<vec3<u32>>(c + vec3<i32>(org)), what);
+    let slot = relief_key(key, 0x2545f491u) & (arrayLength(&relief_cache) - 1u);
+    let tag = relief_key(key, 0x7f4a7c15u) << 10u;
+    var e = atomicLoad(&relief_cache[slot]);
+    if (LOOK_RELIEF_LIVE || (e & 0xFFFFFC00u) != tag || (e & 1023u) == 0u) {
+        let depth = clamp(look_relief(m, vec3<f32>(c) + 0.5 + org, face, exp2(step / 8.0)), 0.0, RELIEF_MAX);
+        e = tag | (u32(round(depth * 255.0)) + 1u);
+        atomicStore(&relief_cache[slot], e);
+    }
+    return f32((e & 1023u) - 1u) / 255.0 * fade;
 }
 
 fn relief_trace(m: u32, cell: vec3<i32>, face: vec3<i32>, p: vec3<f32>, d: vec3<f32>, sun: vec3<f32>, org: vec3<f32>, fp: f32, dims: vec3<i32>, ib: u32) -> Relief {
@@ -1803,6 +1831,7 @@ fn relief_trace(m: u32, cell: vec3<i32>, face: vec3<i32>, p: vec3<f32>, d: vec3<
     let u = select(vec3<i32>(1, 0, 0), vec3<i32>(0, 1, 0), face.x != 0);
     let v = select(vec3<i32>(0, 0, 1), vec3<i32>(0, 1, 0), face.z != 0);
     let fade = 1.0 - smoothstep(0.45, 0.95, fp);
+    let step = relief_step(fp);
     var r: Relief;
     r.column = cell;
     r.n = f;
@@ -1813,45 +1842,53 @@ fn relief_trace(m: u32, cell: vec3<i32>, face: vec3<i32>, p: vec3<f32>, d: vec3<
     let inv = 1.0 / select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
     var c = cell;
     var t = 0.0;
-    var here = relief_at(m, c, org, f, fp, fade);
-    var floor_d = round(here);
-    for (var i = 0; i < 10; i++) {
-        let t_floor = floor_d / into;
-        let edge = (vec3<f32>(c + max(stride, vec3<i32>(0))) - p) * inv;
-        let next = select(edge, vec3<f32>(1e9), stride == vec3<i32>(0));
-        let t_edge = min(next.x, min(next.y, next.z));
-        if (t_floor <= t_edge) {
-            t = t_floor;
-            break;
-        }
-        t = t_edge;
-        let side = next == vec3<f32>(t_edge);
-        var move_by = vec3<i32>(0);
-        if (side.x) { move_by.x = stride.x; } else if (side.y) { move_by.y = stride.y; } else { move_by.z = stride.z; }
-        let q = c + move_by;
-        // The lip and the riser of a slope's step end the relief. They keep
-        // the light of the face: as walls they would show as grain.
-        if (mat_at(q, dims, ib) != m || blocks_ray(mat_at(q + face, dims, ib))) { break; }
-        let q_depth = relief_at(m, q, org, f, fp, fade);
-        if (round(q_depth) < t * into - 1e-3) {
-            r.n = -vec3<f32>(move_by);
+    var floor_d = 0.0;
+    var side_d: vec4<f32>; // depths beside the shown column: -u, +u, -v, +v
+    // First the march: each turn asks for the depth of one more column. Then
+    // four turns for its neighbours. One loop for both, as the recipes are
+    // compiled into the place that asks for a depth.
+    var q = cell;
+    var move_by = vec3<i32>(0);
+    var beside = -1;
+    for (var i = 0; i < 15; i++) {
+        let depth = relief_at(m, q, org, f, step, fade);
+        if (beside >= 0) {
+            side_d[beside] = depth;
+        } else {
+            var shown = i == 10;
+            if (i > 0 && round(depth) < t * into - 1e-3) {
+                r.n = -vec3<f32>(move_by);
+                shown = true;
+            }
             c = q;
-            break;
+            if (!shown) {
+                floor_d = round(depth);
+                let edge = (vec3<f32>(c + max(stride, vec3<i32>(0))) - p) * inv;
+                let next = select(edge, vec3<f32>(1e9), stride == vec3<i32>(0));
+                let t_edge = min(next.x, min(next.y, next.z));
+                shown = floor_d / into <= t_edge;
+                t = min(floor_d / into, t_edge);
+                let side = next == vec3<f32>(t_edge);
+                move_by = vec3<i32>(0);
+                if (side.x) { move_by.x = stride.x; } else if (side.y) { move_by.y = stride.y; } else { move_by.z = stride.z; }
+                q = c + move_by;
+                // The lip and the riser of a slope's step end the relief. They keep
+                // the light of the face: as walls they would show as grain.
+                shown = shown || mat_at(q, dims, ib) != m || blocks_ray(mat_at(q + face, dims, ib));
+            }
+            if (!shown) { continue; }
         }
-        c = q;
-        here = q_depth;
-        floor_d = round(here);
+        beside++;
+        if (beside == 4) { break; }
+        let by = select(u, v, beside >= 2);
+        q = c + select(-by, by, (beside & 1) == 1);
     }
     r.column = c;
     r.below = min(floor(t * into + 1e-3), 4.0);
     // slope and shade from the four neighbours
-    let a0 = relief_at(m, c - u, org, f, fp, fade);
-    let a1 = relief_at(m, c + u, org, f, fp, fade);
-    let b0 = relief_at(m, c - v, org, f, fp, fade);
-    let b1 = relief_at(m, c + v, org, f, fp, fade);
-    r.tilt = vec3<f32>(u) * (a1 - a0) * 0.5 + vec3<f32>(v) * (b1 - b0) * 0.5;
+    r.tilt = vec3<f32>(u) * (side_d.y - side_d.x) * 0.5 + vec3<f32>(v) * (side_d.w - side_d.z) * 0.5;
     let level = t * into;
-    let cover = max(vec4<f32>(level) - vec4<f32>(a0, a1, b0, b1), vec4<f32>(0.0));
+    let cover = max(vec4<f32>(level) - side_d, vec4<f32>(0.0));
     r.open = 1.0 / (1.0 + 0.16 * dot(cover, vec4<f32>(1.0)));
     // shadow of the neighbour towards the sun: the one column is at hand,
     // and looking farther costs more than it shows
@@ -1860,7 +1897,7 @@ fn relief_trace(m: u32, cell: vec3<i32>, face: vec3<i32>, p: vec3<f32>, d: vec3<
         let su = dot(sun, vec3<f32>(u));
         let sv = dot(sun, vec3<f32>(v));
         let run = max(abs(su), abs(sv));
-        let lip = select(select(b0, b1, sv > 0.0), select(a0, a1, su > 0.0), abs(su) >= abs(sv));
+        let lip = select(select(side_d.z, side_d.w, sv > 0.0), select(side_d.x, side_d.y, su > 0.0), abs(su) >= abs(sv));
         // how far up the column beside it the light of the cell centre goes
         let rise = level - round(lip) - 0.5 * up / max(run, 1e-3);
         r.sun = 1.0 - smoothstep(0.0, 0.75, rise);
@@ -2128,8 +2165,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if (far && !submerged && (u32(palette[sh.mat].w) & MAT_FLAG_FOLIAGE) != 0u) {
                             let transmission = 0.5 * smoothstep(0.5, 3.0, sh.t * 0.1 / dm) * smoothstep(1.0, 2.0, footprint);
                             if (transmission > 0.0) {
-                                let solid = trace_grid(sp, sun, max_steps, P.grid_dims.xyz, 0u, INF);
-                                if (!solid.hit && !solid.limit) { shadow = transmission; }
+                                // the sun map knows, off it a ray from that leaf on
+                                var open = wood_sun(sp);
+                                if (open < 0.0) {
+                                    let solid = trace_grid(sp + sun * sh.t, sun, max_steps, P.grid_dims.xyz, 0u, INF);
+                                    open = select(1.0, 0.0, solid.hit || solid.limit);
+                                }
+                                shadow = transmission * open;
                             }
                         }
                     }
@@ -2563,7 +2605,7 @@ fn ssr_pixel(q: vec3<f32>) -> vec3<f32> {
 // the map whether each point sees the sun: the lit stretches scatter warm
 // light towards the eye, the shadowed ones (under trunks and leaves) do not.
 // TAA averages the jitter over frames.
-@group(0) @binding(22) var sun_map_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(22) var sun_map_out: texture_storage_2d<rg32float, write>;
 @group(0) @binding(23) var sun_map: texture_2d<f32>;
 struct SunJobs {
     window: vec4<i32>,          // xy = the map's low corner (texels), z = rects, w = texels in them
@@ -2576,7 +2618,10 @@ const SUN_MAP_N: i32 = 1024;      // papinvox_render::SUN_MAP_N
 const SUN_MAP_M: f32 = 72.0;      // metres across (7 cm a texel), papinvox_render::SUN_MAP_M
 // The map holds, per texel, how far along the sun's direction its first
 // blocker lies (cells, from the grid's origin): below everything where the
-// ray meets nothing, SUN_MAP_UNKNOWN where it ran out of steps.
+// ray meets nothing, SUN_MAP_UNKNOWN where it ran out of steps. Its second
+// channel holds the same for the first blocker of the grid that is no leaf,
+// in every other texel of every other row: that ray goes through the whole
+// crown, and what it finds only dims far leaves.
 const SUN_MAP_UNKNOWN: f32 = INF;
 const SUN_MAP_UP_M: f32 = 400.0;  // its rays start this far up-sun of the eye
 const SHAFT_STEPS: i32 = 12;
@@ -2730,8 +2775,36 @@ fn sun_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     // the land past the grid too: a hill there shades what is inside
     let top = dot(P.cam_pos.xyz, f.s) + SUN_MAP_UP_M * 10.0 * f32(max(P.resolution.w, 1u));
     let o = f.u * q.x + f.v * q.y + f.s * top;
-    let h = trace_landscape(o, -f.s, INF, u32(P.grid_dims.w), 0.0).h;
-    textureStore(sun_map_out, wrap_texel(k), vec4<f32>(select(select(-INF, top - h.t, h.hit), SUN_MAP_UNKNOWN, h.limit), 0.0, 0.0, 0.0));
+    let land = trace_landscape(o, -f.s, INF, u32(P.grid_dims.w), 0.0);
+    let h = land.h;
+    let first = select(select(-INF, top - h.t, h.hit), SUN_MAP_UNKNOWN, h.limit);
+    var wood = first;
+    if (h.hit && all((k & vec2<i32>(1)) == vec2<i32>(0)) && (land.k >= 0 || (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u)) {
+        // nothing but leaves and air before this hit: go on from there
+        let w = trace_grid(o - f.s * h.t, -f.s, u32(P.grid_dims.w), P.grid_dims.xyz, 0u, INF);
+        wood = select(select(-INF, top - h.t - w.t, w.hit), SUN_MAP_UNKNOWN, w.limit);
+    }
+    textureStore(sun_map_out, wrap_texel(k), vec4<f32>(first, wood, 0.0, 0.0));
+}
+
+// The share of the sun that wood and ground leave at grid-local point `p`,
+// whatever leaves are in the way; -1 where the map does not know.
+fn wood_sun(p: vec3<f32>) -> f32 {
+    if (SJ.direction.w == 0.0) { return -1.0; }
+    let f = sun_frame();
+    let uv = (vec2<f32>(dot(p, f.u), dot(p, f.v)) / f.texel - 0.5) * 0.5;
+    let base = vec2<i32>(floor(uv)) * 2;
+    let local = base - SJ.window.xy;
+    if (any(local < vec2<i32>(0)) || any(local >= vec2<i32>(SUN_MAP_N - 2))) { return -1.0; }
+    let height = dot(p, f.s) + 0.5 * f.texel;
+    var lit: array<f32, 4>;
+    for (var i = 0u; i < 4u; i++) {
+        let blocker = textureLoad(sun_map, wrap_texel(base + 2 * vec2<i32>(i32(i & 1u), i32(i >> 1u))), 0).y;
+        if (blocker == SUN_MAP_UNKNOWN) { return -1.0; }
+        lit[i] = select(0.0, 1.0, height >= blocker);
+    }
+    let frac = fract(uv);
+    return mix(mix(lit[0], lit[1], frac.x), mix(lit[2], lit[3], frac.x), frac.y);
 }
 
 // 1 where grid-local point `p` sees the sun, 0 in shadow; outside the map lit.

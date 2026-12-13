@@ -572,7 +572,13 @@ impl VoxelBody {
         }
         // Colliders round to 10 cm. Anything narrower would wedge the halves.
         let gap = crate::res() * 5 / 4;
-        let (mut cells, broke) = crate::field::hew::blow(&|p| self.get(p), &|m| blocks_ray(m) && !leaf(m), local, dir, bite, gap);
+        let wood = |m| blocks_ray(m) && !leaf(m);
+        let bits = |b: IVec3| {
+            let o = b * 8;
+            let inside = o.cmpge(IVec3::ZERO).all() && o.cmplt(self.dims).all();
+            inside.then(|| self.cells.brick(o)).flatten().map_or([0; 8], |c| crate::field::hew::bits_of(c, &wood))
+        };
+        let (mut cells, broke) = crate::field::hew::blow(&|p| wood(self.get(p)), bits, local, dir, bite, gap);
         if let Some((axis, at)) = broke {
             let (mut lo, mut hi) = (IVec3::ZERO, self.dims);
             lo[axis] = at.max(0);

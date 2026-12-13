@@ -241,6 +241,14 @@ impl Renderer {
                     },
                     ..storage_entry(28)
                 },
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..storage_entry(31)
+                },
                 storage_entry(29),
                 storage_entry(30),
             ],
@@ -470,6 +478,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 24, resource: reflect.jobs_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 31, resource: look.relief_cache.as_entire_binding() },
             ],
         });
         let blit = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -503,6 +512,8 @@ impl Renderer {
         self.trace_pipeline = pipeline;
         let count = l.count;
         self.look.current = l;
+        self.look.generation += 1;
+        self.look.write_params(queue, self.grid_origin_cells);
         self.look.write_lut(queue);
         queue.write_buffer(&self.palette_buf, 0, bytemuck::cast_slice(&self.look.palette(&self.palette)));
         Ok(count)

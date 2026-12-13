@@ -150,6 +150,24 @@ impl PackedBrick {
         self.words.len() * 4
     }
 
+    /// Occupied cells (not air): one u64 per z slice, bit x + 8y.
+    pub(crate) fn mask(&self) -> [u64; 8] {
+        if self.words[HEADER_WORD] & FULL_BIT != 0 {
+            return [u64::MAX; 8];
+        }
+        let w = &self.words[MASK_START..];
+        std::array::from_fn(|z| w[2 * z] as u64 | (w[2 * z + 1] as u64) << 32)
+    }
+
+    /// The materials in the brick besides air (None in raw mode).
+    pub(crate) fn palette(&self) -> Option<impl Iterator<Item = MaterialId> + '_> {
+        let w = &self.words;
+        let hdr = w[HEADER_WORD];
+        let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
+        let n = ((hdr >> 8) & 0x1FF) as usize;
+        (hdr & 0xFF != 16).then(|| (0..n).map(move |k| ((w[base + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as MaterialId))
+    }
+
     /// Number of ray-blocking cells (not air, not water).
     pub fn solid_count(words: &[u32]) -> u32 {
         let hdr = words[HEADER_WORD];

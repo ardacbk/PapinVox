@@ -142,14 +142,7 @@ impl Brick {
         match self {
             Brick::Empty => all(false),
             Brick::Uniform(m) => all(crate::material::blocks_ray(*m)),
-            Brick::Packed(p) if !crate::packed::may_contain(&p.words, crate::material::ids::WATER) => {
-                use crate::packed::{FULL_BIT, HEADER_WORD, MASK_START};
-                if p.words[HEADER_WORD] & FULL_BIT != 0 {
-                    return all(true);
-                }
-                let w = &p.words[MASK_START..];
-                std::array::from_fn(|z| w[2 * z] as u64 | (w[2 * z + 1] as u64) << 32)
-            }
+            Brick::Packed(p) if !crate::packed::may_contain(&p.words, crate::material::ids::WATER) => p.mask(),
             _ => {
                 let mut out = [0u64; BRICK as usize];
                 for (i, bit) in (0..CELLS_PER_BRICK).map(|i| (i, crate::material::blocks_ray(self.get(i)))) {
@@ -157,6 +150,19 @@ impl Brick {
                 }
                 out
             }
+        }
+    }
+
+    /// Cells whose material passes `test` (air never does), as in
+    /// [`Self::solid_bits`].
+    pub(crate) fn bits_where(&self, test: &dyn Fn(MaterialId) -> bool) -> [u64; BRICK as usize] {
+        match self {
+            Brick::Empty => [0; BRICK as usize],
+            Brick::Uniform(m) => [if *m != AIR && test(*m) { u64::MAX } else { 0 }; BRICK as usize],
+            Brick::Mixed(d) => crate::field::hew::bits_of(d, &|m| m != AIR && test(m)),
+            Brick::Packed(p) if p.palette().is_some_and(|mut m| m.all(test)) => p.mask(),
+            Brick::Packed(p) if p.palette().is_some_and(|mut m| !m.any(test)) => [0; BRICK as usize],
+            Brick::Packed(p) => crate::field::hew::bits_of(&p.unpack(), &|m| m != AIR && test(m)),
         }
     }
 

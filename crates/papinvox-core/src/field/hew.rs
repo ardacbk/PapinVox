@@ -2,9 +2,13 @@
 //! Once too little wood is left to carry the piece, the rest tears along
 //! its fibres and leaves splinters on both sides instead of a flat cut.
 use super::*;
+use std::cell::{Cell, RefCell};
 
 /// Wood left standing, in percent of the sound section, that still holds.
 const HINGE: usize = 9;
+
+/// A brick's cells: a word per z layer, bit x + 8y.
+pub(crate) type Bits = [u64; 8];
 
 // Planes to compare, up and down the grain.
 fn levels(step: i32) -> impl Iterator<Item = i32> {
@@ -12,32 +16,131 @@ fn levels(step: i32) -> impl Iterator<Item = i32> {
     (-3 * r..=3 * r).step_by(step as usize)
 }
 
-// One transverse plane of the piece, sampled around the line of the blow.
-struct Section {
-    entry: IVec3,
-    /// Side coordinates of the connected wood, and where it was found.
-    cells: Vec<(i32, i32)>,
-}
-
-struct Frame<'a, F: Fn(IVec3) -> MaterialId> {
-    get: &'a F,
-    wood: &'a dyn Fn(MaterialId) -> bool,
+/// The wood round a blow as one bit per cell, and the cells taken out of it.
+/// A blow asks for the same cells dozens of times: a brick is read once,
+/// when its first cell is asked for, and turned so that the grain runs along
+/// its bytes. Places are (a, b) across the grain and c along it, from the
+/// aimed cell.
+struct Timber<F: Fn(IVec3) -> Bits> {
+    read: F,
     /// Grain direction and the two axes across it.
     axes: [usize; 3],
-    reach: i32,
+    at: IVec3,
+    /// Lowest brick of the box covered and its size in bricks, as (c, a, b).
+    lo: [i32; 3],
+    dims: [i32; 3],
+    /// Per brick of the box: its place in `bricks` + 1, 0 = not read yet.
+    slots: Vec<Cell<u32>>,
+    /// Wood and removed cells: a word per b, bit c + 8a.
+    bricks: RefCell<Vec<[Bits; 2]>>,
 }
 
-impl<F: Fn(IVec3) -> MaterialId> Frame<'_, F> {
-    fn solid(&self, p: IVec3) -> bool {
-        (self.wood)((self.get)(p))
+impl<F: Fn(IVec3) -> Bits> Timber<F> {
+    /// `across` and `along`: how far from `at` cells are looked at.
+    fn new(read: F, axes: [usize; 3], at: IVec3, across: i32, along: i32) -> Self {
+        let span = [along, across, across];
+        let lo = [0, 1, 2].map(|i| (at[axes[i]] - span[i]) >> 3);
+        let dims = [0, 1, 2].map(|i| ((at[axes[i]] + span[i]) >> 3) - lo[i] + 1);
+        Self { read, axes, at, lo, dims, slots: vec![Cell::new(0); dims.iter().product::<i32>() as usize], bricks: RefCell::default() }
     }
 
-    fn cell(&self, at: IVec3, a: i32, b: i32, along: i32) -> IVec3 {
-        let mut p = at;
-        p[self.axes[0]] += along;
+    fn cell(&self, a: i32, b: i32, c: i32) -> IVec3 {
+        let mut p = self.at;
+        p[self.axes[0]] += c;
         p[self.axes[1]] += a;
         p[self.axes[2]] += b;
         p
+    }
+
+    /// Place in `bricks` of a brick of the box, given as (c, a, b).
+    fn brick(&self, q: [i32; 3]) -> usize {
+        let [c, a, b] = [0, 1, 2].map(|i| q[i] - self.lo[i]);
+        let slot = &self.slots[((b * self.dims[1] + a) * self.dims[0] + c) as usize];
+        if slot.get() == 0 {
+            let mut o = IVec3::ZERO;
+            for i in 0..3 {
+                o[self.axes[i]] = q[i];
+            }
+            let cells = (self.read)(o);
+            let mut turned = [0; 8];
+            if cells == [u64::MAX; 8] {
+                turned = cells;
+            } else {
+                for (z, word) in cells.into_iter().enumerate() {
+                    let mut left = word;
+                    while left != 0 {
+                        let i = left.trailing_zeros() as usize;
+                        left &= left - 1;
+                        let p = [i & 7, i >> 3, z];
+                        turned[p[self.axes[2]]] |= 1 << (p[self.axes[0]] + 8 * p[self.axes[1]]);
+                    }
+                }
+            }
+            let mut bricks = self.bricks.borrow_mut();
+            bricks.push([turned, [0; 8]]);
+            slot.set(bricks.len() as u32);
+        }
+        slot.get() as usize - 1
+    }
+
+    /// Brick, word and bit of a cell. Every cell a blow looks at lies in the box.
+    fn locate(&self, a: i32, b: i32, c: i32) -> (usize, usize, i32) {
+        let (a, b, c) = (a + self.at[self.axes[1]], b + self.at[self.axes[2]], c + self.at[self.axes[0]]);
+        (self.brick([c >> 3, a >> 3, b >> 3]), (b & 7) as usize, (c & 7) + 8 * (a & 7))
+    }
+
+    fn solid(&self, a: i32, b: i32, c: i32) -> bool {
+        let (i, word, bit) = self.locate(a, b, c);
+        self.bricks.borrow()[i][0][word] >> bit & 1 != 0
+    }
+
+    /// No wood, or taken by this blow.
+    fn open(&self, a: i32, b: i32, c: i32) -> bool {
+        let (i, word, bit) = self.locate(a, b, c);
+        let [wood, gone] = &self.bricks.borrow()[i];
+        (wood[word] & !gone[word]) >> bit & 1 == 0
+    }
+
+    fn take(&self, a: i32, b: i32, c: i32) {
+        let (i, word, bit) = self.locate(a, b, c);
+        self.bricks.borrow_mut()[i][1][word] |= 1 << bit;
+    }
+
+    /// Wood of the plane at `c` in one 8 x 8 tile (its brick across the
+    /// grain): bit (a & 7) + 8 (b & 7).
+    fn tile(&self, ta: i32, tb: i32, c: i32) -> u64 {
+        let c = c + self.at[self.axes[0]];
+        let i = self.brick([c >> 3, ta, tb]);
+        let wood = &self.bricks.borrow()[i][0];
+        // the product gathers one bit of each byte in the top byte
+        let row = |w: u64| (w >> (c & 7) & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        wood.iter().enumerate().fold(0, |m, (b, &w)| m | row(w) << (8 * b))
+    }
+}
+
+// One transverse plane of the piece, sampled around the line of the blow.
+struct Section {
+    /// Where the blow meets it (a, b).
+    entry: (i32, i32),
+    /// Connected wood, a word per tile of the frame.
+    wood: Vec<u64>,
+    count: usize,
+}
+
+struct Frame<F: Fn(IVec3) -> Bits> {
+    timber: Timber<F>,
+    reach: i32,
+    /// Lowest tile within reach and tiles per axis (a, b).
+    lo: [i32; 2],
+    tiles: [i32; 2],
+}
+
+impl<F: Fn(IVec3) -> Bits> Frame<F> {
+    fn new(timber: Timber<F>, reach: i32) -> Self {
+        let at = [timber.at[timber.axes[1]], timber.at[timber.axes[2]]];
+        let lo = at.map(|v| (v - reach) >> 3);
+        let tiles = [0, 1].map(|i| ((at[i] + reach) >> 3) - lo[i] + 1);
+        Self { timber, reach, lo, tiles }
     }
 
     fn slot(&self, a: i32, b: i32) -> Option<usize> {
@@ -46,48 +149,124 @@ impl<F: Fn(IVec3) -> MaterialId> Frame<'_, F> {
         ((0..side).contains(&a) && (0..side).contains(&b)).then(|| (b * side + a) as usize)
     }
 
-    /// Where the blow meets the wood of the plane `along` cells up the grain.
-    fn entry(&self, at: IVec3, dir: IVec3, along: i32) -> Option<IVec3> {
-        let start = self.cell(at, 0, 0, along);
-        let mut flat = dir;
-        flat[self.axes[0]] = 0;
-        let long = flat.abs().max_element();
-        if long == 0 {
-            return self.solid(start).then_some(start);
+    /// Tile and bit of a place within reach.
+    fn place(&self, a: i32, b: i32) -> (usize, i32) {
+        let t = &self.timber;
+        let (a, b) = (a + t.at[t.axes[1]], b + t.at[t.axes[2]]);
+        ((((b >> 3) - self.lo[1]) * self.tiles[0] + (a >> 3) - self.lo[0]) as usize, (a & 7) + 8 * (b & 7))
+    }
+
+    /// The (a, b) of the first cell of tile `i`.
+    fn corner(&self, i: usize) -> (i32, i32) {
+        let t = &self.timber;
+        let i = i as i32;
+        ((i % self.tiles[0] + self.lo[0]) * 8 - t.at[t.axes[1]], (i / self.tiles[0] + self.lo[1]) * 8 - t.at[t.axes[2]])
+    }
+
+    fn cells<'a>(&'a self, wood: &'a [u64]) -> impl Iterator<Item = (i32, i32)> + 'a {
+        wood.iter().enumerate().filter(|w| *w.1 != 0).flat_map(|(i, &word)| {
+            let (a, b) = self.corner(i);
+            (0..64).filter(move |bit| word >> bit & 1 != 0).map(move |bit| (a + (bit & 7), b + (bit >> 3)))
+        })
+    }
+
+    /// Wood of the plane `along` in tile `i`.
+    fn tile(&self, i: usize, along: i32) -> u64 {
+        let i = i as i32;
+        self.timber.tile(i % self.tiles[0] + self.lo[0], i / self.tiles[0] + self.lo[1], along)
+    }
+
+    /// Places of tile `i` within reach.
+    fn disc(&self, i: usize) -> u64 {
+        let (a, b) = self.corner(i);
+        let r2 = self.reach * self.reach;
+        let (fa, fb) = (a.abs().max((a + 7).abs()), b.abs().max((b + 7).abs()));
+        if fa * fa + fb * fb <= r2 {
+            return u64::MAX;
         }
-        let step = |t: i32| start + IVec3::from_array([0, 1, 2].map(|i| (2 * flat[i] * t + long).div_euclid(2 * long)));
+        (0..64).filter(|bit| (a + (bit & 7)).pow(2) + (b + (bit >> 3)).pow(2) <= r2).fold(0, |m, bit| m | 1 << bit)
+    }
+
+    /// Where the blow meets the wood of the plane `along` cells up the grain.
+    fn entry(&self, dir: IVec3, along: i32) -> Option<(i32, i32)> {
+        let [_, ka, kb] = self.timber.axes;
+        let (da, db) = (dir[ka], dir[kb]);
+        let solid = |(a, b): (i32, i32)| self.timber.solid(a, b, along);
+        let long = da.abs().max(db.abs());
+        if long == 0 {
+            return solid((0, 0)).then_some((0, 0));
+        }
+        let step = |t: i32| ((2 * da * t + long).div_euclid(2 * long), (2 * db * t + long).div_euclid(2 * long));
         let far = 8 * crate::res();
-        if self.solid(start) {
-            let back = (1..=far).find(|&t| !self.solid(step(-t))).unwrap_or(1);
+        if solid((0, 0)) {
+            let back = (1..=far).find(|&t| !solid(step(-t))).unwrap_or(1);
             Some(step(1 - back))
         } else {
-            (1..=far).map(step).find(|&p| self.solid(p))
+            (1..=far).map(step).find(|&p| solid(p))
         }
     }
 
-    fn section(&self, at: IVec3, dir: IVec3, along: i32, seen: &mut [u32], mark: u32) -> Option<Section> {
-        let entry = self.entry(at, dir, along)?;
-        let a0 = entry[self.axes[1]] - at[self.axes[1]];
-        let b0 = entry[self.axes[2]] - at[self.axes[2]];
-        let mut cells = vec![(a0, b0)];
-        *seen.get_mut(self.slot(a0, b0)?)? = mark;
+    /// The wood connected to the entry, flooded a tile at a time.
+    fn section(&self, dir: IVec3, along: i32) -> Option<Section> {
+        const A0: u64 = 0x0101_0101_0101_0101;
+        const A7: u64 = A0 << 7;
+        let entry = self.entry(dir, along)?;
+        self.slot(entry.0, entry.1)?;
+        let n = (self.tiles[0] * self.tiles[1]) as usize;
+        let mut wood = vec![0; n];
+        let mut within = vec![None; n];
+        let (first, bit) = self.place(entry.0, entry.1);
+        within[first] = Some(self.tile(first, along) & self.disc(first) | 1 << bit);
+        let mut open = vec![(first, 1_u64 << bit)];
+        while let Some((i, seed)) = open.pop() {
+            let fits = *within[i].get_or_insert_with(|| self.tile(i, along) & self.disc(i));
+            let mut m = wood[i] | seed & fits;
+            if m == wood[i] {
+                continue;
+            }
+            loop {
+                let grown = (m | m << 8 | m >> 8 | (m & !A7) << 1 | (m & !A0) >> 1) & fits;
+                if grown == m {
+                    break;
+                }
+                m = grown;
+            }
+            wood[i] = m;
+            let (ta, tb, w) = (i as i32 % self.tiles[0], i as i32 / self.tiles[0], self.tiles[0] as usize);
+            for (inside, to, seed) in [
+                (ta > 0, i.wrapping_sub(1), (m & A0) << 7),
+                (ta + 1 < self.tiles[0], i + 1, (m & A7) >> 7),
+                (tb > 0, i.wrapping_sub(w), m << 56),
+                (tb + 1 < self.tiles[1], i + w, m >> 56),
+            ] {
+                if inside && seed & !wood[to] != 0 {
+                    open.push((to, seed));
+                }
+            }
+        }
+        let count = wood.iter().map(|w| w.count_ones() as usize).sum();
+        Some(Section { entry, wood, count })
+    }
+
+    /// The places of a section in the order a walk from its entry meets them.
+    fn walk(&self, s: &Section) -> Vec<u32> {
+        let side = (2 * self.reach + 1) as usize;
+        let mut order = vec![u32::MAX; side * side];
+        let mut cells = vec![s.entry];
+        order[self.slot(s.entry.0, s.entry.1).unwrap()] = 0;
         let mut read = 0;
         while let Some(&(a, b)) = cells.get(read) {
             read += 1;
             for (a, b) in [(a - 1, b), (a + 1, b), (a, b - 1), (a, b + 1)] {
                 let Some(i) = self.slot(a, b) else { continue };
-                if seen[i] != mark && a * a + b * b <= self.reach * self.reach && self.solid(self.cell(at, a, b, along)) {
-                    seen[i] = mark;
+                let (t, bit) = self.place(a, b);
+                if order[i] == u32::MAX && s.wood[t] >> bit & 1 != 0 {
+                    order[i] = cells.len() as u32;
                     cells.push((a, b));
                 }
             }
         }
-        Some(Section { entry, cells })
-    }
-
-    fn open_or(&self, gone: &FastSet<IVec3>, at: IVec3, a: i32, b: i32, along: i32) -> bool {
-        let p = self.cell(at, a, b, along);
-        gone.contains(&p) || !self.solid(p)
+        order
     }
 
     /// A notch can part a section into islands, and the blow meets one of
@@ -95,26 +274,32 @@ impl<F: Fn(IVec3) -> MaterialId> Frame<'_, F> {
     /// the soundest section still carries the piece, so count it as well.
     /// The planes here are close enough to meet the notch of the blow
     /// before, even when the player looks down at it.
-    fn complete(&self, at: IVec3, dir: IVec3, sections: &mut Vec<(i32, Section)>, seen: &mut [u32]) {
-        let Some(outline) = sections.iter().max_by_key(|s| s.1.cells.len()).map(|s| s.1.cells.clone()) else { return };
-        let [_, ka, kb] = self.axes;
-        for (along, mark) in levels((crate::res() / 4).max(1)).zip(1000..) {
+    fn complete(&self, dir: IVec3, sections: &mut Vec<(i32, Section)>) {
+        let Some((_, best)) = sections.iter().max_by_key(|s| s.1.count) else { return };
+        let outline = Section { entry: best.entry, wood: best.wood.clone(), count: best.count };
+        let order = std::cell::OnceCell::new();
+        let [_, ka, kb] = self.timber.axes;
+        for along in levels((crate::res() / 4).max(1)) {
             let known = sections.iter().position(|s| s.0 == along);
-            for &(a, b) in known.iter().flat_map(|&j| &sections[j].1.cells) {
-                if let Some(slot) = self.slot(a, b) {
-                    seen[slot] = mark;
-                }
+            let mut more = vec![0; outline.wood.len()];
+            for (i, &o) in outline.wood.iter().enumerate().filter(|w| *w.1 != 0) {
+                more[i] = o & self.tile(i, along) & !known.map_or(0, |j| sections[j].1.wood[i]);
             }
-            let fresh = |&(a, b): &(i32, i32)| self.slot(a, b).is_some_and(|j| seen[j] != mark) && self.solid(self.cell(at, a, b, along));
-            let more: Vec<(i32, i32)> = outline.iter().copied().filter(fresh).collect();
+            let count: usize = more.iter().map(|w| w.count_ones() as usize).sum();
             if let Some(j) = known {
-                sections[j].1.cells.extend(more);
+                let s = &mut sections[j].1;
+                s.wood.iter_mut().zip(more).for_each(|(w, m)| *w |= m);
+                s.count += count;
             } else {
                 // The island nearest to the line of the blow, front first.
-                let nearest = more.iter().min_by_key(|&&(a, b)| dir[ka] * a + dir[kb] * b + 2 * (dir[kb] * a - dir[ka] * b).abs());
-                if let Some(&(a, b)) = nearest {
-                    sections.push((along, Section { entry: self.cell(at, a, b, along), cells: more }));
+                let key = |(a, b): (i32, i32)| dir[ka] * a + dir[kb] * b + 2 * (dir[kb] * a - dir[ka] * b).abs();
+                let Some(least) = self.cells(&more).map(key).min() else { continue };
+                let mut nearest: Vec<(i32, i32)> = self.cells(&more).filter(|&p| key(p) == least).collect();
+                if nearest.len() > 1 {
+                    let order = order.get_or_init(|| self.walk(&outline));
+                    nearest.sort_unstable_by_key(|&(a, b)| self.slot(a, b).map(|i| order[i]));
                 }
+                sections.push((along, Section { entry: nearest[0], wood: more, count }));
             }
         }
     }
@@ -135,39 +320,57 @@ fn grain_axis(solid: impl Fn(IVec3) -> bool, at: IVec3, dir: IVec3) -> usize {
         .unwrap_or(1)
 }
 
+/// Cells of a brick for which `wood` holds (x + 8y + 64z).
+pub(crate) fn bits_of(cells: &[MaterialId; 512], wood: &dyn Fn(MaterialId) -> bool) -> Bits {
+    let (mut last, mut is) = (cells[0], wood(cells[0]));
+    std::array::from_fn(|z| {
+        cells[64 * z..64 * (z + 1)].iter().enumerate().fold(0, |word, (i, &m)| {
+            if m != last {
+                (last, is) = (m, wood(m));
+            }
+            word | u64::from(is) << i
+        })
+    })
+}
+
 /// Cells taken out by one blow of size `bite` at `at`, travelling along
-/// `dir`. A break opens by `gap` cells. The second value tells whether the piece broke there.
+/// `dir`. `solid` tells the wood of the piece, `bits` the same for a whole
+/// brick (by its coordinate). A break opens by `gap` cells. The second value tells whether the piece broke there.
 pub(crate) fn blow(
-    get: &impl Fn(IVec3) -> MaterialId,
-    wood: &dyn Fn(MaterialId) -> bool,
+    solid: &impl Fn(IVec3) -> bool,
+    bits: impl Fn(IVec3) -> Bits,
     at: IVec3,
     dir: IVec3,
     bite: i32,
     gap: i32,
 ) -> (Vec<IVec3>, Option<(usize, i32)>) {
-    if dir == IVec3::ZERO || dir.abs().max_element() > 1024 || !wood(get(at)) {
+    if dir == IVec3::ZERO || dir.abs().max_element() > 1024 || !solid(at) {
         return (vec![], None);
     }
     let r = crate::res();
-    let k = grain_axis(|p| wood(get(p)), at, dir);
-    let frame = Frame { get, wood, axes: [k, (k + 1) % 3, (k + 2) % 3], reach: FELL_DM * r };
-    let side = (2 * frame.reach + 1) as usize;
-    let mut seen = vec![0_u32; side * side];
-    let mut sections: Vec<(i32, Section)> =
-        levels(r).zip(1..).filter_map(|(along, mark)| frame.section(at, dir, along, &mut seen, mark).map(|s| (along, s))).collect();
-    frame.complete(at, dir, &mut sections, &mut seen);
+    let k = grain_axis(solid, at, dir);
+    let reach = FELL_DM * r;
+    // Across the grain the wedge spreads 4 bites from a point of the
+    // section; along it, the planes lie 3 dm away at most and the wedge,
+    // the chips and the tear a bite or under 6 dm from theirs.
+    let timber = Timber::new(bits, [k, (k + 1) % 3, (k + 2) % 3], at, reach + 4 * bite + 2, 3 * r + bite.max(6 * r) + gap + 2);
+    let frame = Frame::new(timber, reach);
+    let side = (2 * reach + 1) as usize;
+    let mut sections: Vec<(i32, Section)> = levels(r).filter_map(|along| frame.section(dir, along).map(|s| (along, s))).collect();
+    frame.complete(dir, &mut sections);
     // The middle one: spreading roots or a fork would make any trunk above
     // them look thin, and a notch makes its own section small.
-    let mut sizes: Vec<usize> = sections.iter().map(|s| s.1.cells.len()).collect();
+    let mut sizes: Vec<usize> = sections.iter().map(|s| s.1.count).collect();
     sizes.sort_unstable();
     let sound = sizes.get(sizes.len() / 2).copied().unwrap_or(0);
     // Follow a notch that is already there rather than start beside it.
-    let Some((along, cut)) = sections.iter().min_by_key(|(o, s)| s.cells.len() + sound * o.unsigned_abs() as usize / (12 * r) as usize) else {
+    let Some((along, cut)) = sections.iter().min_by_key(|(o, s)| s.count + sound * o.unsigned_abs() as usize / (12 * r) as usize) else {
         return (vec![], None);
     };
     let along = *along;
-    let [_, ka, kb] = frame.axes;
-    let (ea, eb) = (cut.entry[ka] - at[ka], cut.entry[kb] - at[kb]);
+    let [_, ka, kb] = frame.timber.axes;
+    let (ea, eb) = cut.entry;
+    let cut: Vec<(i32, i32)> = frame.cells(&cut.wood).collect();
     let (da, db) = (dir[ka] as f32, dir[kb] as f32);
     let len = (da * da + db * db).sqrt();
     let (da, db) = if len > 0. { (da / len, db / len) } else { (0., 0.) };
@@ -175,58 +378,82 @@ pub(crate) fn blow(
     // Bundles of fibre chip off unevenly. Keyed to world or body cells, so
     // the next blow meets the same grain.
     let fibre = |a: i32, b: i32, span: i32| grain(5 * (ga + a) + 2 * (gb + b), 5 * (gb + b) - 2 * (ga + a), (5 * span).max(2)) as f32 / 128.;
+    let known = vec![Cell::new(f32::NAN); side * side];
     let pressure = |a: i32, b: i32| {
+        let memo = frame.slot(a, b).map(|i| &known[i]);
+        if let Some(v) = memo.map(Cell::get).filter(|v| !v.is_nan()) {
+            return v;
+        }
         let (x, y) = ((a - ea) as f32, (b - eb) as f32);
         let across = x * db - y * da;
         let deep = x * da + y * db;
         // A blade is wider than the cut is deep.
-        (deep * deep + across * across * 0.07).sqrt() * (1. + 0.24 * fibre(a, b, r / 2) + 0.15 * fibre(a, b, r * 3 / 2))
+        let v = (deep * deep + across * across * 0.07).sqrt() * (1. + 0.24 * fibre(a, b, r / 2) + 0.15 * fibre(a, b, r * 3 / 2));
+        if let Some(m) = memo {
+            m.set(v);
+        }
+        v
     };
-    let mut depths: Vec<f32> = cut.cells.iter().map(|&(a, b)| pressure(a, b)).collect();
+    let mut depths: Vec<f32> = cut.iter().map(|&(a, b)| pressure(a, b)).collect();
     let share = (sound * (40 * bite / (10 * r)).clamp(4, 40) as usize / 100).max((r * r) as usize);
     depths.sort_unstable_by(f32::total_cmp);
     let depth = depths[share.min(depths.len()) - 1].clamp(0.5, bite as f32);
     // The lower cheek of the notch is flat, the upper one slopes.
     let high = bite;
     let inside = |a: i32, b: i32, c: i32| {
+        // the slope only takes away from what the pressure leaves
+        let flat = pressure(a, b);
+        if c == 0 || flat > depth {
+            return flat <= depth;
+        }
         let rough = 1. + 0.22 * grain(3 * c + 7 * (ga + a), 3 * c + 7 * (gb + b), (4 * r).max(3)) as f32 / 128.;
-        pressure(a, b) + c.abs() as f32 * if c > 0 { 1.05 } else { 2.1 } * rough <= depth
+        flat + c.abs() as f32 * if c > 0 { 1.05 } else { 2.1 } * rough <= depth
     };
-    let mut gone = FastSet::default();
+    let mut gone = vec![];
+    let mut take = |a: i32, b: i32, c: i32| {
+        frame.timber.take(a, b, c);
+        gone.push(frame.timber.cell(a, b, c));
+    };
     // The blade spans a hole that is already there, to both sides of it.
-    let mut open: Vec<(i32, i32, i32)> = cut.cells.iter().filter(|&&(a, b)| inside(a, b, 0)).map(|&(a, b)| (a, b, 0)).collect();
+    let mut open: Vec<(i32, i32, i32)> = cut.iter().filter(|&&(a, b)| inside(a, b, 0)).map(|&(a, b)| (a, b, 0)).collect();
     while let Some((a, b, c)) = open.pop() {
-        let p = frame.cell(at, a, b, along + c);
-        if c.abs() > high || (a - ea).abs().max((b - eb).abs()) > 4 * bite || !inside(a, b, c) || !frame.solid(p) || !gone.insert(p) {
+        if c.abs() > high || (a - ea).abs().max((b - eb).abs()) > 4 * bite || frame.timber.open(a, b, along + c) || !inside(a, b, c) {
             continue;
         }
+        take(a, b, along + c);
         open.extend([(a - 1, b, c), (a + 1, b, c), (a, b - 1, c), (a, b + 1, c), (a, b, c - 1), (a, b, c + 1)]);
     }
     // Chips fly off the cheeks as well, so the mouth of the notch opens a
     // little further with every blow: a wedge whose tip is the deepest cut.
     let ahead = |a: i32, b: i32| a as f32 * da + b as f32 * db;
-    let columns: FastSet<(i32, i32)> = sections.iter().flat_map(|s| s.1.cells.iter().copied()).collect();
-    let fresh = cut.cells.iter().filter(|&&(a, b)| gone.contains(&frame.cell(at, a, b, along)));
+    let mut columns = vec![0_u64; (frame.tiles[0] * frame.tiles[1]) as usize];
+    for (_, s) in &sections {
+        columns.iter_mut().zip(&s.wood).for_each(|(c, w)| *c |= w);
+    }
+    let columns: Vec<(i32, i32)> = frame.cells(&columns).collect();
+    let fresh = cut.iter().filter(|&&(a, b)| frame.timber.open(a, b, along));
     let tip = fresh.map(|&(a, b)| ahead(a, b)).fold(f32::MIN, f32::max);
     let mut chips = vec![];
-    for (a, b) in columns {
+    for &(a, b) in &columns {
         let side = ((a - ea) as f32 * db - (b - eb) as f32 * da).abs();
         let back = (tip - ahead(a, b)) * (1. + 0.35 * fibre(a, b, r / 2) + 0.2 * fibre(a, b, r));
         // The mouth narrows towards its corners, like an eye.
         let back = back * (1. - (side / (4. * depth)).powi(2));
-        if back <= 0. || !frame.open_or(&gone, at, a, b, along) {
+        if back <= 0. || !frame.timber.open(a, b, along) {
             continue;
         }
         for (way, most) in [(1, (0.62 * back).min(2.4 * r as f32)), (-1, (0.45 * back).min(1.7 * r as f32))] {
-            let Some(skin) = (1..=most as i32).find(|&c| !frame.open_or(&gone, at, a, b, along + way * c)) else { continue };
+            let Some(skin) = (1..=most as i32).find(|&c| !frame.timber.open(a, b, along + way * c)) else { continue };
             let flake = skin + (r / 2).max(1);
-            chips.extend((skin..=(most as i32).min(flake)).map(|c| frame.cell(at, a, b, along + way * c)).filter(|&p| frame.solid(p)));
+            chips.extend((skin..=(most as i32).min(flake)).map(|c| (a, b, along + way * c)).filter(|&(a, b, c)| frame.timber.solid(a, b, c)));
         }
     }
-    gone.extend(chips);
-    let left = cut.cells.iter().filter(|&&(a, b)| !gone.contains(&frame.cell(at, a, b, along))).count();
+    for (a, b, c) in chips {
+        take(a, b, c);
+    }
+    let left = cut.iter().filter(|&&(a, b)| !frame.timber.open(a, b, along)).count();
     if left * 100 > sound * HINGE {
-        return (gone.into_iter().collect(), None);
+        return (gone, None);
     }
     // Height of the tear over every column of the piece. Lower wood stays
     // below `lo`, upper wood above `hi`. Sides that are already open keep
@@ -234,16 +461,9 @@ pub(crate) fn blow(
     const NONE: (i32, i32) = (i32::MAX, i32::MIN);
     let mut tear = vec![NONE; side * side];
     let reach = 4 * r;
-    let mut columns = vec![];
-    for (a, b) in sections.iter().flat_map(|s| s.1.cells.iter().copied()) {
+    for &(a, b) in &columns {
         let Some(i) = frame.slot(a, b) else { continue };
-        if tear[i] != NONE {
-            continue;
-        }
-        let open = |c: i32| {
-            let p = frame.cell(at, a, b, along + c);
-            gone.contains(&p) || !frame.solid(p)
-        };
+        let open = |c: i32| frame.timber.open(a, b, along + c);
         tear[i] = if open(0) {
             let lo = (1..=reach).find(|&c| !open(-c)).map_or(-reach, |c| 1 - c);
             let hi = (1..=reach).find(|&c| !open(c)).map_or(reach, |c| c - 1);
@@ -253,9 +473,9 @@ pub(crate) fn blow(
             let lo = h.round() as i32;
             (lo, lo + gap.max(1) - 1)
         };
-        columns.push((a, b, i));
     }
-    for &(a, b, i) in &columns {
+    for &(a, b) in &columns {
+        let Some(i) = frame.slot(a, b) else { continue };
         let (lo, mut hi) = tear[i];
         for (a, b) in [(a - 1, b), (a + 1, b), (a, b - 1), (a, b + 1)] {
             if let Some((z, _)) = frame.slot(a, b).map(|j| tear[j]).filter(|t| *t != NONE) {
@@ -263,22 +483,33 @@ pub(crate) fn blow(
             }
         }
         for c in lo..=hi {
-            let p = frame.cell(at, a, b, along + c);
-            if frame.solid(p) {
-                gone.insert(p);
+            if !frame.timber.open(a, b, along + c) {
+                take(a, b, along + c);
             }
         }
     }
-    (gone.into_iter().collect(), Some((k, at[k] + along)))
+    (gone, Some((k, at[k] + along)))
 }
 
 /// Round wood that the cut lays bare. It shows pale under the dark bark.
 pub(crate) fn skin(gone: &[IVec3], get: &impl Fn(IVec3) -> MaterialId) -> Vec<IVec3> {
-    let cut: FastSet<IVec3> = gone.iter().copied().collect();
+    // one bit per cell of the cut's box: cut, or looked at already
+    let Some(lo) = gone.iter().copied().reduce(IVec3::min).map(|p| p - 1) else { return vec![] };
+    let dims = (gone.iter().copied().fold(lo, IVec3::max) - lo + 2).as_usizevec3();
+    let mut done = vec![0_u64; (dims.x * dims.y * dims.z).div_ceil(64)];
+    let mut mark = |p: IVec3| {
+        let q = (p - lo).as_usizevec3();
+        let i = (q.z * dims.y + q.y) * dims.x + q.x;
+        let was = done[i >> 6] >> (i & 63) & 1 != 0;
+        done[i >> 6] |= 1 << (i & 63);
+        !was
+    };
+    for &p in gone {
+        mark(p);
+    }
     let mut bare: Vec<IVec3> =
-        gone.iter().flat_map(|&p| FACES.map(|d| p + d)).filter(|p| !cut.contains(p) && matches!(get(*p), LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE)).collect();
+        gone.iter().flat_map(|&p| FACES.map(|d| p + d)).filter(|&p| mark(p) && matches!(get(p), LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE)).collect();
     bare.sort_unstable_by_key(|p| (p.z, p.y, p.x));
-    bare.dedup();
     bare
 }
 
@@ -297,7 +528,8 @@ pub(super) fn standing(world: &World, at: IVec3, dir: IVec3, bite: i32) -> (Writ
         last.get().1.map_or(AIR, |ch: &Chunk| ch.get(l))
     };
     let wood = |m| timber(m) && (m == PLANKS) == (start == PLANKS);
-    let (gone, broke) = blow(&get, &wood, at, dir, bite, crate::res() / 2);
+    let bits = |b: IVec3| world.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
+    let (gone, broke) = blow(&|p| wood(get(p)), bits, at, dir, bite, crate::res() / 2);
     let bare = skin(&gone, &get);
     (gone.into_iter().map(|p| (p, AIR)).chain(bare.into_iter().map(|p| (p, HEARTWOOD))).collect(), broke.is_some())
 }
@@ -355,6 +587,40 @@ mod tests {
         assert!(counts[2] > counts[0], "{counts:?}");
         let mut sim = Sim::new(trunk(4));
         assert!(fell(&mut sim, 22, 5) < counts[1].max(3));
+    }
+
+    // The blow reads whole bricks turned along the grain: each place must be
+    // the cell `cell` names, on every axis and below zero too.
+    #[test]
+    fn turned_bricks_hold_the_same_wood() {
+        let solid = |p: IVec3| crate::rng::hash2(p.x as u32, p.y, p.z) > u32::MAX / 3;
+        let bits = |b: IVec3| std::array::from_fn(|z| (0..64).filter(|i| solid(b * 8 + IVec3::new(i & 7, i >> 3, z as i32))).fold(0, |w, i| w | 1 << i));
+        for k in 0..3 {
+            let t = Timber::new(bits, [k, (k + 1) % 3, (k + 2) % 3], IVec3::new(-5, 3, 14), 19, 11);
+            for (a, b, c) in (-19..=19).flat_map(|a| (-19..=19).flat_map(move |b| (-11..=11).map(move |c| (a, b, c)))) {
+                assert_eq!(t.solid(a, b, c), solid(t.cell(a, b, c)), "axis {k}: {a} {b} {c}");
+                assert_eq!(t.open(a, b, c), !t.solid(a, b, c));
+                let [_, ka, kb] = t.axes;
+                let (wa, wb) = (a + t.at[ka], b + t.at[kb]);
+                assert_eq!(t.tile(wa >> 3, wb >> 3, c) >> ((wa & 7) + 8 * (wb & 7)) & 1 != 0, t.solid(a, b, c));
+            }
+            t.take(1, -2, 3);
+            assert!(t.open(1, -2, 3));
+        }
+    }
+
+    // The box of bricks a blow reads must hold its wedge at any size.
+    #[test]
+    fn any_bite_stays_in_the_bricks_read() {
+        let w = trunk(12);
+        let wood = |m| timber(m);
+        for bite in [1, 2, 7, 25, 100] {
+            for dir in [IVec3::X, IVec3::new(3, -9, 2), IVec3::new(0, 1, 0), IVec3::new(-7, 1, 7)] {
+                let bits = |b: IVec3| w.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
+                let (gone, _) = blow(&|p| wood(w.material(p)), bits, IVec3::new(48, 30, 48), dir, bite, 2);
+                assert!(gone.iter().all(|&p| wood(w.material(p))));
+            }
+        }
     }
 
     #[test]

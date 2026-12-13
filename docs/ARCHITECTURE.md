@@ -302,7 +302,8 @@ out there shades the ground, the leaves and the haze; when that land is
 replaced round the eye, the old texels serve until the bands have passed.
 Blockers over 40 m off blur the edge of their shadow over the width of twelve
 samples; light through leaves averages the crown's thickness over the same
-samples. Loose-body edits leave the static sun map intact.
+samples. A second channel keeps the first blocker that is no leaf, at half the
+resolution: distant crowns read from it whether wood or ground shades them. Loose-body edits leave the static sun map intact.
 Shadow sampling uses a fixed noise pattern when temporal accumulation is disabled.
 
 **Falling leaves.** The runtime samples upward near the eye for exposed
