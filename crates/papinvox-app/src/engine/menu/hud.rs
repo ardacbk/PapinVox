@@ -1,0 +1,390 @@
+//! The belt fades to a single contextual tool in the field. All world
+//! markers use the same voxel coordinates as the commands behind them.
+use super::*;
+use papinvox_core::{field, res};
+
+fn key(e: &Engine, id: &str) -> String {
+    let label = if e.input.pad { e.bindings.get(id).and_then(|a| a.pad).map(crate::bindings::pad_label).map(String::from) } else { None };
+    match label.unwrap_or_else(|| e.bindings.describe(id)).as_str() {
+        "Mouse Left" => "LMB".into(),
+        "Mouse Right" => "RMB".into(),
+        "Mouse Middle" => "MMB".into(),
+        other => fit(other, 66, true),
+    }
+}
+
+impl Engine {
+    pub(in crate::engine) fn draw_equipment(&mut self) {
+        let tool = self.menu.tool;
+        if self.controls.editing && !self.aboard() {
+            self.world_guides();
+            if self.held.is_none() {
+                self.field_preview();
+            }
+        }
+
+        let (w, h) = (self.ui.size.0 as f32, self.ui.size.1 as f32);
+        let unit = self.hud_unit();
+        let (sw, sh) = ((w / unit).floor() as i32, (h / unit).floor() as i32);
+        let mut ui = std::mem::take(&mut self.ui);
+        let mut c = Canvas { ui: &mut ui, lang: self.language(), x: 0., y: 0., unit };
+        if !self.aboard() && (self.controls.editing || self.controls.carrying) {
+            let (cx, cy) = (sw / 2, sh / 2);
+            let (gap, col) = self
+                .brush_pulse
+                .and_then(|(tick, dig)| {
+                    let elapsed = self.sim.tick.saturating_sub(tick);
+                    (elapsed < 7).then(|| (3 - elapsed as i32 / 2, if dig { GOLD } else { MINT }))
+                })
+                .unwrap_or((0, LIGHT));
+            for (dx, dy, sx, sy) in [(-4 - gap, 0, 2, 1), (3 + gap, 0, 2, 1), (0, -4 - gap, 1, 2), (0, 3 + gap, 1, 2)] {
+                c.rect([cx + dx - 1, cy + dy - 1, sx + 2, sy + 2], fade(INK, 0.62));
+                c.rect([cx + dx, cy + dy, sx, sy], col);
+            }
+        }
+        if self.hud_keys {
+            self.help_overlay(&mut c, sw);
+        }
+        if self.controls.editing {
+            let id = self.material_in_hand();
+            let brush = (id, self.controls.brush, self.controls.cube_brush);
+            let changed = self.menu.last_brush.replace(brush).is_none_or(|old| old != brush);
+            if self.menu.last_tool.replace(tool) != Some(tool) || changed {
+                self.menu.hint_until = self.sim.tick + 200;
+            }
+            if self.aboard() {
+                self.helm(&mut c, sw, sh);
+            } else if self.held.is_some() {
+                let keys = [(key(self, action::DIG), "Throw"), (key(self, action::PICK_UP), "Drop"), ("Wheel".into(), "Distance")];
+                c.ribbon(sw / 2, sh - 30, &keys);
+            } else {
+                if tool.uses_material() {
+                    self.belt(&mut c, sw, sh);
+                }
+                self.implement(&mut c, sw, sh);
+            }
+        }
+        self.ui = ui;
+    }
+
+    fn belt(&self, c: &mut Canvas, sw: i32, sh: i32) {
+        let count = self.controls.materials.len().min(BAR_SLOTS);
+        let x = sw / 2 - count as i32 * 13;
+        let y = sh - 38;
+        for (i, &id) in self.controls.materials.iter().take(count).enumerate() {
+            let px = x + i as i32 * 26;
+            let active = self.controls.selected == i;
+            let py = y - if active { 3 } else { 0 };
+            c.rect([px, py, 25, 27], fade(INK, if active { 0.96 } else { 0.82 }));
+            if active {
+                c.rect([px, py + 25, 25, 3], GOLD);
+                c.rect([px, py, 25, 1], GOLD);
+            }
+            if let Some(tool) = self.field.pins[i] {
+                c.item(px + 5, py + 6, 1, tool);
+                if active {
+                    c.cube(px + 16, py + 16, 4, id);
+                }
+            } else {
+                c.cube(px + 5, py + 6, 8, id);
+            }
+            let [kx, ky, _, _] = c.bounds([px + 2, py + 2, 0, 0]);
+            c.ui.label(kx, ky, (c.unit * 0.65).round().max(1.), if active { GOLD } else { LIGHT }, &key(self, action::MATERIALS[i]), false);
+        }
+    }
+
+    fn implement(&self, c: &mut Canvas, sw: i32, sh: i32) {
+        let tool = self.menu.tool;
+        let active = tool.uses_material();
+        let more = self.hud_keys || self.sim.tick < self.menu.hint_until;
+        let spec = match tool {
+            Tool::Earth | Tool::Trail | Tool::Level => format!("{} cm", self.field.radius_dm * 10),
+            Tool::Grove | Tool::Garden => self.planting_label().into(),
+            Tool::Rope => self.field.rope.map_or_else(String::new, |(_, length)| format!("{length:.1} m")),
+            Tool::Hook if self.field.hook.is_some() => "Attached".into(),
+            Tool::Bridge => if self.field.rails { "Rails" } else { "Open" }.into(),
+            Tool::Beacon => {
+                self.field.waypoint.as_ref().map_or_else(String::new, |p| format!("{:.0} m", p.pos.distance(self.camera.pos) / Self::cells_per_metre()))
+            }
+            Tool::Build | Tool::Paint => format!(
+                "{}   {:.1} cm",
+                c.lang.text(&material_name(self.material_in_hand())),
+                (2 * self.controls.brush + 1) as f32 * papinvox_core::voxel_size_m() * 100.
+            ),
+            _ if tool.uses_material() => material_name(self.material_in_hand()),
+            _ => String::new(),
+        };
+        let name = c.lang.text(tool.label());
+        let label = if spec.is_empty() { name.to_owned() } else { format!("{}   {}", name, c.lang.text(&spec)) };
+        let title = fit(&label, 165, true);
+        if !active {
+            let w = Ui::label_width(&title, true) + 35;
+            let x = sw / 2 - w / 2;
+            let y = sh - 56;
+            c.rect([x, y, w, 22], fade(INK, 0.9));
+            c.icon(x + 3, y + 3, tool);
+            c.bold(x + 24, y + 7, 1, &title, PAPER);
+        }
+        if !active || more || tool != Tool::Build {
+            let [_, left, right, wheel] = tool.guide();
+            let (left, right) = match tool {
+                Tool::Water if self.draining() => ("Spray", "Drain"),
+                Tool::Bridge if self.field.bridge.is_some() => ("Finish", "Cancel"),
+                Tool::Bridge => ("First bank", "Cancel"),
+                Tool::Build if self.material_in_hand() == ids::WATER => ("Empty", "Pour"),
+                _ => (left, right),
+            };
+            let mut inputs = vec![(key(self, action::DIG), left), (key(self, action::BUILD), right)];
+            if !wheel.is_empty() {
+                inputs.push(("Wheel".into(), wheel));
+            }
+            if !active {
+                c.ribbon(sw / 2, sh - 31, &inputs);
+            } else if tool.is_shape() || tool == Tool::Fill {
+                let text = self.shape_hint();
+                c.note(sw / 2, sh - 65, &fit(&text, sw - 24, false), PAPER);
+            } else if more {
+                c.ribbon(sw / 2, sh - 65, &inputs);
+            }
+        }
+        if self.controls.pause_menu && !self.hud_keys && sw >= 450 {
+            let x = 11;
+            for (i, (action, label)) in [(action::PACK, "Tools"), (action::INVENTORY, "Materials")].into_iter().enumerate() {
+                let k = key(self, action);
+                let y = sh - 41 + i as i32 * 16;
+                c.rect([x, y, 82, 15], fade(INK, 0.79));
+                c.bold(x + 5, y + 4, 1, &fit(&k, 24, true), GOLD);
+                c.text(x + 33, y + 4, 1, label, PAPER);
+            }
+        }
+    }
+
+    fn helm(&self, c: &mut Canvas, sw: i32, sh: i32) {
+        let Some(b) = self.vessel() else {
+            return;
+        };
+        let speed = b.linvel.with_y(0.).length();
+        let x = sw / 2 - 62;
+        c.rect([x, sh - 60, 124, 25], fade(INK, 0.9));
+        c.item(x + 5, sh - 56, 1, Tool::Skiff);
+        c.bold(x + 28, sh - 53, 1, "Skiff", PAPER);
+        c.right(x + 115, sh - 53, &format!("{speed:.1} m/s"), MINT);
+        c.rect([x + 28, sh - 42, 87, 2], LINE);
+        c.rect([x + 28, sh - 42, (speed / 5. * 87.).clamp(0., 87.) as i32, 2], GOLD);
+        let pair = |a, b| format!("{} {}", key(self, a), key(self, b));
+        let (row, turn) = if self.input.pad { ("LS".into(), "LS".into()) } else { (pair(action::FORWARD, action::BACK), pair(action::LEFT, action::RIGHT)) };
+        c.ribbon(sw / 2, sh - 31, &[(row, "Row"), (turn, "Steer"), (key(self, action::JUMP), "Brake"), (key(self, action::PICK_UP), "Leave")]);
+    }
+
+    fn help_overlay(&self, c: &mut Canvas, sw: i32) {
+        let p = self.camera.pos / Self::cells_per_metre();
+        let f = self.camera.forward();
+        let deg = f.x.atan2(-f.z).to_degrees().rem_euclid(360.);
+        let dir = self.compass(deg);
+        let mode = if self.aboard() {
+            "Rowing"
+        } else if !self.controls.movement {
+            "Camera"
+        } else if self.player.as_ref().is_some_and(|p| p.swimming) {
+            "Swimming"
+        } else if self.player.is_some() {
+            "Walking"
+        } else {
+            "Flying"
+        };
+        let clock = self.day.map_or_else(String::new, |d| format!("{:02}:{:02}", d.hour as u32 % 24, (d.hour.fract() * 60.) as u32));
+        let coords = format!("{dir}   {:.0} {}    {:.0}  {:.0}  {:.0} m", deg, c.lang.text("deg"), p.x, p.y, p.z);
+        let w = Ui::label_width(&coords, false).max(104) + 18;
+        c.rect([6, 6, w, STATUS_CARD_BOTTOM - 6], fade(INK, 0.88));
+        c.bold(13, 11, 1, mode, PAPER);
+        c.right(1 + w, 11, &clock, GOLD);
+        c.text(13, 25, 1, &coords, MINT);
+        if !self.controls.pause_menu {
+            return;
+        }
+        let mut keys = vec![("Esc".to_owned(), "Menu"), (key(self, action::HIDE_KEYS), "Hide help")];
+        if self.controls.movement {
+            keys.push((key(self, action::FLY), "Fly / walk"));
+        }
+        if self.controls.editing {
+            keys.extend([
+                (key(self, action::PACK), "Tools"),
+                (key(self, action::INVENTORY), "Materials"),
+                (key(self, action::SWAP_TOOL), "Last tool"),
+                (key(self, action::NEXT_TOOL), "Next tool"),
+                (key(self, action::PICK_MATERIAL), "Sample"),
+                (format!("{} {}", key(self, action::BRUSH_SMALLER), key(self, action::BRUSH_LARGER)), "Brush size"),
+                (key(self, action::BREAK_OBJECT), "Break object"),
+                ("Ctrl Z".into(), "Undo"),
+            ]);
+        }
+        if self.controls.carrying {
+            keys.push((key(self, action::PICK_UP), "Pick up / drop"));
+        }
+        c.rect([sw - 154, 6, 147, keys.len() as i32 * 13 + 9], fade(INK, 0.88));
+        for (i, (k, action)) in keys.iter().enumerate() {
+            let y = 13 + i as i32 * 13;
+            c.bold(sw - 147, y, 1, k, GOLD);
+            c.right(sw - 16, y, action, PAPER);
+        }
+    }
+}
+
+impl Canvas<'_> {
+    fn ribbon(&mut self, cx: i32, y: i32, items: &[(String, &str)]) {
+        let mut w = 6;
+        for (k, label) in items {
+            w += Ui::label_width(self.lang.text(k), true) + Ui::label_width(self.lang.text(label), false) + 20;
+        }
+        let mut x = cx - w / 2;
+        self.rect([x, y, w, 19], fade(INK, 0.88));
+        x += 10;
+        for (k, label) in items {
+            self.bold(x, y + 6, 1, k, GOLD);
+            x += Ui::label_width(self.lang.text(k), true) + 5;
+            self.text(x, y + 6, 1, label, PAPER);
+            x += Ui::label_width(self.lang.text(label), false) + 15;
+        }
+    }
+
+    fn note(&mut self, cx: i32, y: i32, s: &str, color: Color) {
+        let w = Ui::label_width(self.lang.text(s), false);
+        self.rect([cx - w / 2 - 6, y, w + 12, 16], fade(INK, 0.86));
+        self.text(cx - w / 2, y + 4, 1, s, color);
+    }
+}
+
+impl Engine {
+    fn field_preview(&mut self) {
+        let hit = self.settings.selected.map(|h| h.0);
+        let tool = self.menu.tool;
+        match tool {
+            Tool::Earth | Tool::Trail | Tool::Level => {
+                let Some(cell) = hit.and_then(|p| self.patch_below(p)) else { return };
+                let (mode, r) = self.stroke_spec(!self.action_held(action::BUILD));
+                let blocked = mode.moves_soil() && self.in_earth_bank(cell, r, mode);
+                let col = if blocked { CORAL } else { GOLD };
+                self.footprint(cell, r, col);
+                if tool == Tool::Earth {
+                    self.footprint(cell, r + r * 2 / 3, fade(if blocked { CORAL } else { MINT }, 0.89));
+                }
+            }
+            Tool::Axe => {
+                if let Some(h) = self.pick_unblocked().filter(|h| field::timber(h.material) && h.t <= Self::cells_per_metre() * 3.7) {
+                    let axis = if h.normal.x != 0 { IVec3::Z } else { IVec3::X };
+                    let edge = |sign| {
+                        let mut end = h.cell;
+                        for i in 1..=10 * res() {
+                            let p = h.cell + axis * (i * sign);
+                            if !field::timber(self.site_material(p)) {
+                                break;
+                            }
+                            end = p;
+                        }
+                        end.as_vec3() + Vec3::splat(0.5) + h.normal.as_vec3() * 0.55
+                    };
+                    let (a, b) = (edge(-1), edge(1));
+                    self.dotted(a, b, GOLD);
+                    self.dotted(a + Vec3::Y * res() as f32, b + Vec3::Y * res() as f32, fade(LIGHT, 0.8));
+                }
+            }
+            Tool::Skiff => {
+                if let Some((at, size, turns)) = self.water_site() {
+                    let origin = at.as_vec3() + size.as_vec3() * Vec3::new(0.5, 0., 0.5);
+                    let f = [Vec3::X, Vec3::NEG_Z, Vec3::NEG_X, Vec3::Z][turns as usize] * res() as f32;
+                    let s = f.cross(Vec3::Y);
+                    let outline = [(-13., -7.), (-13., 7.), (5., 7.), (13., 3.), (13., -3.), (5., -7.), (-13., -7.)];
+                    for pts in outline.windows(2) {
+                        let point = |(x, z): (f32, f32)| origin + f * x + s * z;
+                        self.dotted(point(pts[0]), point(pts[1]), PAPER);
+                    }
+                    self.dotted(origin - 4. * f, origin + 6. * f, GOLD);
+                    for sign in [-1., 1.] {
+                        self.dotted(origin + 6. * f, origin + 2. * f + sign * 3. * s, GOLD);
+                    }
+                }
+            }
+            Tool::Garden | Tool::Lantern | Tool::Grove => {
+                if let Some(cell) = self.landing() {
+                    let r = if tool == Tool::Grove { 7 } else { 3 } * res();
+                    self.footprint(cell, r, MINT);
+                }
+            }
+            Tool::Bridge => {
+                if let Some(from) = self.field.bridge {
+                    let s = IVec3::splat(res());
+                    self.outline_box(from - s, from + s, GOLD);
+                    if let Some(to) = self.landing() {
+                        if let Ok(span) = self.bridge_span(from, to) {
+                            let mut prev = span.edges(0);
+                            for j in 1..=12 {
+                                let ends = span.edges(j * span.length / 12);
+                                for i in 0..2 {
+                                    self.dotted(prev[i], ends[i], MINT);
+                                }
+                                if j % 3 == 0 {
+                                    self.dotted(ends[0], ends[1], GOLD);
+                                }
+                                prev = ends;
+                            }
+                        } else {
+                            self.dotted(from.as_vec3(), to.as_vec3(), CORAL);
+                        }
+                    }
+                } else if let Some(to) = self.landing() {
+                    self.footprint(to, 2 * res(), GOLD);
+                }
+            }
+            Tool::Rope | Tool::Hook => {
+                let end = self
+                    .field
+                    .rope
+                    .and_then(|(id, _)| self.sim.bodies.iter().find(|b| b.id == id).map(VoxelBody::com_world))
+                    .or_else(|| self.field.hook.map(|p| p.as_vec3() + Vec3::splat(0.5)));
+                let Some(end) = end else { return };
+                let (f, r, u) = self.camera.basis();
+                let m = Self::cells_per_metre();
+                let start = self.camera.pos + (f * 0.34 + r * 0.26 - u * 0.28) * m;
+                let slack = self.field.rope.map_or(0., |(_, l)| (l - start.distance(end) / m).clamp(0., 1.3));
+                let line = |t: f32| start.lerp(end, t) - Vec3::Y * (t * (1. - t) * slack * 1.9 * m);
+                for i in 0..24 {
+                    let a = line(i as f32 / 24.);
+                    let b = line((i + 1) as f32 / 24.);
+                    self.dotted(a, b, if i % 2 == 0 { GOLD } else { PAPER });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // A ring follows the actual surface of the hill rather than a flat
+    // plane at the centre height. Leave gaps where a tree or water blocks it.
+    fn footprint(&mut self, cell: IVec3, r: i32, col: Color) {
+        let mut point = None;
+        let reach = 10 * res();
+        for i in 0..=48 {
+            let angle = i as f32 * std::f32::consts::TAU / 48.;
+            let (s, c) = angle.sin_cos();
+            let offset = Vec3::new(c, 0., s) * r as f32;
+            let mut p = cell + offset.round().as_ivec3();
+            if self.site_material(p) == AIR {
+                while p.y > cell.y - reach && self.site_material(p) == AIR {
+                    p.y -= 1;
+                }
+            } else {
+                while p.y < cell.y + reach && field::terrain(self.site_material(p + IVec3::Y)) {
+                    p.y += 1;
+                }
+            }
+            if !field::terrain(self.site_material(p)) || self.site_material(p + IVec3::Y) != AIR {
+                point = None;
+                continue;
+            }
+            let pos = cell.as_vec3().with_y(p.y as f32) + offset + Vec3::new(0.5, 1.28, 0.5);
+            if let Some(from) = point {
+                self.dotted(from, pos, col);
+            }
+            point = Some(pos);
+        }
+    }
+}

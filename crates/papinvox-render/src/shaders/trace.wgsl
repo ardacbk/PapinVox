@@ -1517,6 +1517,18 @@ fn to_world_dir(b: Body, v: vec3<f32>) -> vec3<f32> {
     return v.x * b.r0.xyz + v.y * b.r1.xyz + v.z * b.r2.xyz;
 }
 
+// Air protected by a hull below its lip. The record is only present for
+// bodies with dry cells and is refreshed when the voxel shape changes.
+fn inside_hull(b: Body, local: vec3<f32>) -> bool {
+    if (b.pos.w == 0.0 || b.r1.y < 0.68) { return false; }
+    let start = bitcast<u32>(b.pos.w) & 0x1FFFFFFFu;
+    let p = vec3<i32>(floor(local));
+    let d = vec3<i32>(i32(bindex[start]), i32(bindex[start+1u]), i32(bindex[start+2u]));
+    if (any(p < vec3<i32>(0)) || any(p >= d)) { return false; }
+    let bit = u32(p.x + d.x * (p.z + d.z * p.y));
+    return (bindex[start + 3u + (bit >> 5u)] & (1u << (bit & 31u))) != 0u;
+}
+
 // Entry distance of a ray into the box [0, size], INF if missed.
 fn box_enter(o: vec3<f32>, d: vec3<f32>, size: vec3<f32>) -> f32 {
     let inv = 1.0 / select(d, vec3<f32>(1e-20), d == vec3<f32>(0.0));
@@ -1753,6 +1765,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         h = bh.h;
         h.water_t = wl;
         h.water_x = wx;
+        if (wl > 0.001 && wl < h.t && dir.y < 0.0 && inside_hull(b,bh.lo + bh.ld * wl)) {
+            h.water_t = -1.0;
+            h.water_x = -1.0;
+        }
         n_body = to_world_dir(b, vec3<f32>(h.normal));
         hp_frame = bh.lo + bh.ld * h.t;
         ao_dims = b.dims.xyz;

@@ -4,23 +4,48 @@ use super::regions::{BoxOp, BAR_SLOTS};
 use super::*;
 use crate::bindings::Slot;
 
-type Color = [f32; 4];
-const INK: Color = [0.065, 0.085, 0.12, 1.0];
-const DARK: Color = [0.115, 0.15, 0.20, 1.0];
-const PAPER: Color = [0.92, 0.91, 0.84, 1.0];
-const TILE: Color = [0.98, 0.97, 0.91, 1.0];
-const LINE: Color = [0.73, 0.75, 0.65, 1.0];
-const MUTED: Color = [0.32, 0.39, 0.33, 1.0];
-const LIGHT: Color = [0.91, 0.94, 0.84, 1.0];
-const MINT: Color = [0.46, 0.9, 0.81, 1.0];
-const GOLD: Color = [1.0, 0.76, 0.36, 1.0];
+mod art;
+mod blocks;
+mod gear;
+mod hud;
+mod icons;
+mod language;
+use language::Language;
+mod layout;
+mod options;
+mod shelf;
+use art::*;
+use options::SettingsTab;
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Page {
+type Color = [f32; 4];
+const fn rgb(hex: u32) -> Color {
+    [((hex >> 16) & 255) as f32 / 255., ((hex >> 8) & 255) as f32 / 255., (hex & 255) as f32 / 255., 1.]
+}
+fn fade(mut c: Color, alpha: f32) -> Color {
+    c[3] = alpha.clamp(0.0, 1.0);
+    c
+}
+
+const INK: Color = rgb(0x091d21);
+const NIGHT: Color = rgb(0x09232a);
+const DARK: Color = rgb(0x123339);
+const TILE: Color = rgb(0x1b4346);
+const LINE: Color = rgb(0x335855);
+const PAPER: Color = rgb(0xffefc8);
+const LIGHT: Color = rgb(0xfff6dc);
+const MUTED: Color = rgb(0xa2c4ba);
+const MINT: Color = rgb(0xaddec0);
+const GOLD: Color = rgb(0xffc154);
+const CORAL: Color = rgb(0xff8b63);
+
+/// Full-screen sections of the pause menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Page {
     #[default]
     World,
     Inventory,
     Tools,
+    Workshop,
     /// What to do with the marked box (a tab of Tools).
     Box,
     Settings,
@@ -30,8 +55,10 @@ enum Page {
     Exit,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum Tool {
+/// The implement in the player's hand. The two halves of the pack cover
+/// field work and building respectively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tool {
     #[default]
     Build,
     Paint,
@@ -42,21 +69,55 @@ pub(super) enum Tool {
     Stamp,
     Line,
     Box,
-    /// A hollow box.
     Room,
     Ball,
     Fill,
+    Earth,
+    Level,
+    Trail,
+    Garden,
+    Axe,
+    Grove,
+    Lantern,
+    Bridge,
+    Skiff,
+    Rope,
+    Hook,
+    Beacon,
 }
 
-/// The order of the Tools page and of the next-tool key.
-const TOOLS: [Tool; 12] =
-    [Tool::Build, Tool::Paint, Tool::Line, Tool::Box, Tool::Room, Tool::Ball, Tool::Fill, Tool::Ignite, Tool::Water, Tool::Blast, Tool::Select, Tool::Stamp];
+const TOOLS: [Tool; 24] = [
+    Tool::Earth,
+    Tool::Level,
+    Tool::Trail,
+    Tool::Garden,
+    Tool::Axe,
+    Tool::Grove,
+    Tool::Lantern,
+    Tool::Bridge,
+    Tool::Skiff,
+    Tool::Rope,
+    Tool::Hook,
+    Tool::Beacon,
+    Tool::Build,
+    Tool::Paint,
+    Tool::Line,
+    Tool::Box,
+    Tool::Room,
+    Tool::Ball,
+    Tool::Fill,
+    Tool::Ignite,
+    Tool::Water,
+    Tool::Blast,
+    Tool::Select,
+    Tool::Stamp,
+];
 
-/// Lower edge of the HUD's status card, in design pixels.
 const STATUS_CARD_BOTTOM: i32 = 38;
 
 impl Tool {
-    pub(super) fn label(self) -> &'static str {
+    /// Short name displayed in the pack and on the HUD.
+    pub fn label(self) -> &'static str {
         match self {
             Self::Build => "Brush",
             Self::Paint => "Paint",
@@ -70,12 +131,33 @@ impl Tool {
             Self::Room => "Room",
             Self::Ball => "Ball",
             Self::Fill => "Fill",
+            Self::Earth => "Earthshift",
+            Self::Level => "Grader",
+            Self::Trail => "Path",
+            Self::Garden => "Wildflowers",
+            Self::Axe => "Wood axe",
+            Self::Grove => "Sapling",
+            Self::Lantern => "Lantern",
+            Self::Bridge => "Footbridge",
+            Self::Skiff => "Skiff",
+            Self::Rope => "Tow rope",
+            Self::Hook => "Grapple",
+            Self::Beacon => "Waystone",
         }
     }
+
     pub(super) fn repeats(self) -> bool {
-        matches!(self, Self::Build | Self::Paint | Self::Water)
+        matches!(self, Self::Build | Self::Paint | Self::Water | Self::Axe | Self::Earth | Self::Level | Self::Trail | Self::Garden)
     }
-    /// Choosing a material leaves these equipped; others give way to the brush.
+
+    pub(super) fn repeat_delay(self, ticks: u32) -> u64 {
+        match self {
+            Self::Axe => 20,
+            Self::Earth | Self::Level => 12,
+            Self::Trail | Self::Garden => 6,
+            _ => u64::from(ticks.max(1)),
+        }
+    }
     fn uses_material(self) -> bool {
         self.is_shape() || matches!(self, Self::Build | Self::Paint | Self::Fill)
     }
@@ -86,6 +168,7 @@ enum Action {
     Game(u32),
     Page(Page),
     Resume,
+    Language(Language),
     Quit,
     Material(usize),
     Equip(Tool),
@@ -98,7 +181,10 @@ enum Action {
     Larger,
     Undo,
     Redo,
-    Copy,
+    Shelf,
+    Plan(usize),
+    KeepPlan,
+    UsePlan,
     Rotate,
     Mirror,
     Fullscreen,
@@ -111,7 +197,7 @@ enum Action {
     Far,
     Shafts,
     Diagnostics,
-    Options(bool),
+    Options(SettingsTab),
     Flight,
     Support,
     Clock,
@@ -127,6 +213,7 @@ enum Action {
     ControlsList(bool),
     Slot(usize),
     NewSlot,
+    ConfirmName,
     SaveSlot,
     LoadSlot,
     DeleteSlot,
@@ -154,8 +241,13 @@ const AUTOSAVE_STEPS: [f32; 6] = [0.0, 1.0, 2.0, 5.0, 10.0, 15.0];
 pub(super) struct Menu {
     page: Page,
     pub(super) tool: Tool,
-    world_options: bool,
+    settings: SettingsTab,
+    shelf: Option<shelf::Shelf>,
+    preview: shelf::Preview,
+    seconds: f32,
+    entered: bool,
     spread: usize,
+    wheel: f32,
     pointer: Option<Vec2>,
     focus: Option<usize>,
     hits: Vec<(Action, [f32; 4])>,
@@ -172,13 +264,23 @@ pub(super) struct Menu {
     shift: bool,
     last_brush: Option<(MaterialId, i32, bool)>,
     hint_until: u64,
+    last_tool: Option<Tool>,
 }
 
 fn contains(rect: [f32; 4], p: Vec2) -> bool {
     p.x >= rect[0] && p.y >= rect[1] && p.x < rect[0] + rect[2] && p.y < rect[1] + rect[3]
 }
 
-fn material_name(id: MaterialId) -> String {
+fn binding_name(e: &Engine, action: &str) -> String {
+    match e.bindings.describe(action).as_str() {
+        "Mouse Left" => "Left click".into(),
+        "Mouse Right" => "Right click".into(),
+        "Mouse Middle" => "Middle".into(),
+        key => key.into(),
+    }
+}
+
+pub(super) fn material_name(id: MaterialId) -> String {
     let name = papinvox_core::material::get(id).map_or("Unknown", |m| m.name);
     let mut chars = name.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
@@ -192,11 +294,12 @@ fn tint(c: Color, v: f32) -> Color {
 /// the same transform, independently of the scene's trace resolution.
 struct Canvas<'a> {
     ui: &'a mut Ui,
+    lang: Language,
     x: f32,
     y: f32,
     unit: f32,
 }
-/// Content area of a game's pause page, 350 by 218 logical pixels.
+/// Content area of a game's pause page, 506 by 216 logical pixels.
 /// The same transform maps drawing and hit testing at every display scale.
 pub struct MenuPanel<'a, 'ui> {
     canvas: &'a mut Canvas<'ui>,
@@ -206,15 +309,31 @@ pub struct MenuPanel<'a, 'ui> {
 impl MenuPanel<'_, '_> {
     /// Filled rectangle at [x, y, width, height].
     pub fn rect(&mut self, [x, y, w, h]: [i32; 4], color: [f32; 4]) {
-        self.canvas.rect([124 + x, 46 + y, w, h], color);
+        self.canvas.rect([19 + x, 48 + y, w, h], color);
     }
     /// Text at the given multiple of the eight-pixel font.
     pub fn text(&mut self, x: i32, y: i32, scale: u32, label: &str, color: [f32; 4]) {
-        self.canvas.text(124 + x, 46 + y, scale, label, color);
+        self.canvas.text(19 + x, 48 + y, scale, label, color);
+    }
+    /// Bold proportional lettering in the same face as the menu.
+    pub fn bold(&mut self, x: i32, y: i32, scale: u32, label: &str, color: [f32; 4]) {
+        self.canvas.bold(19 + x, 48 + y, scale, label, color);
+    }
+    /// Centre a short caption under an image.
+    pub fn centre(&mut self, x: i32, y: i32, label: &str, color: [f32; 4]) {
+        self.canvas.centre(19 + x, 48 + y, label, color);
+    }
+    /// Draw a tool at a multiple of its native 16-pixel size.
+    pub fn item(&mut self, x: i32, y: i32, scale: i32, tool: Tool) {
+        self.canvas.item(19 + x, 48 + y, scale, tool);
+    }
+    /// Select a section in the header, to the right of the page title.
+    pub fn tab(&mut self, x: i32, width: i32, id: u32, label: &str, active: bool) {
+        self.menu.tab(self.canvas, x + 19, width, Action::Game(id), label, active);
     }
     /// Register an interactive button delivering its id to [`Game::menu_button`].
     pub fn button(&mut self, [x, y, w, h]: [i32; 4], id: u32, label: &str, selected: bool) {
-        self.menu.button(self.canvas, [124 + x, 46 + y, w, h], Action::Game(id), label, selected);
+        self.menu.button(self.canvas, [19 + x, 48 + y, w, h], Action::Game(id), label, selected);
     }
 }
 
@@ -223,8 +342,8 @@ impl Canvas<'_> {
         [
             (self.x + b[0] as f32 * self.unit).round(),
             (self.y + b[1] as f32 * self.unit).round(),
-            (b[2] as f32 * self.unit).round(),
-            (b[3] as f32 * self.unit).round(),
+            (self.x + (b[0] + b[2]) as f32 * self.unit).round() - (self.x + b[0] as f32 * self.unit).round(),
+            (self.y + (b[1] + b[3]) as f32 * self.unit).round() - (self.y + b[1] as f32 * self.unit).round(),
         ]
     }
     fn rect(&mut self, b: [i32; 4], c: Color) {
@@ -232,65 +351,20 @@ impl Canvas<'_> {
         self.ui.rect(x, y, w, h, c);
     }
     fn text(&mut self, x: i32, y: i32, scale: u32, s: &str, c: Color) {
+        self.raw(x, y, scale, self.lang.text(s), c, false);
+    }
+    fn raw(&mut self, x: i32, y: i32, scale: u32, s: &str, c: Color, bold: bool) {
         let [x, y, _, _] = self.bounds([x, y, 0, 0]);
-        self.ui.glyphs(x, y, (self.unit * scale as f32).floor().max(1.0) as u32, c, s);
-    }
-    // Three pixel-stepped faces. The grass cap, bark rings and brick courses
-    // distinguish common building materials even when their swatches are close.
-    fn cube(&mut self, x: i32, y: i32, r: i32, id: MaterialId) {
-        let c = papinvox_core::material::get(id).map_or([0.6; 3], |m| m.color);
-        let top = [c[0].max(0.0).sqrt(), c[1].max(0.0).sqrt(), c[2].max(0.0).sqrt(), 1.0];
-        let side = if id == ids::GRASS { [0.62, 0.43, 0.26, 1.0] } else { top };
-        for i in 0..2 * r {
-            let depth = i.min(2 * r - 1 - i) / 2;
-            let top_y = y + r / 2 - depth;
-            let side_y = y + r / 2 + depth + 1;
-            self.rect([x + i, top_y, 1, side_y - top_y], top);
-            let shade = if i < r { 0.83 } else { 0.62 };
-            self.rect([x + i, side_y, 1, r], tint(side, shade));
-            if id == ids::GRASS {
-                self.rect([x + i, side_y, 1, 2], tint(top, shade));
-            }
-            if matches!(id, ids::BRICK | ids::PLANKS) {
-                self.rect([x + i, side_y + r / 2, 1, 1], tint(side, shade * 0.7));
-            }
-        }
-        if id == ids::LOG {
-            self.rect([x + r - 3, y + r / 2 - 1, 6, 2], tint(top, 0.66));
-        }
-    }
-    fn icon(&mut self, x: i32, y: i32, tool: Tool) {
-        let (rows, c) = match tool {
-            Tool::Ignite => ([0x08, 0x0c, 0x2c, 0x3e, 0x7f, 0x7e, 0x3c, 0x18], [0.94, 0.43, 0.16, 1.0]),
-            Tool::Water => ([0x08, 0x18, 0x18, 0x3c, 0x7e, 0x7e, 0x3c, 0x18], [0.20, 0.59, 0.84, 1.0]),
-            Tool::Blast => ([0x0e, 0x18, 0x3c, 0x7e, 0x66, 0x66, 0x7e, 0x3c], [0.82, 0.28, 0.20, 1.0]),
-            Tool::Select => ([0xe7, 0x81, 0x81, 0, 0, 0x81, 0x81, 0xe7], [0.35, 0.56, 0.28, 1.0]),
-            Tool::Stamp => ([0x3c, 0x3c, 0x18, 0x18, 0x7e, 0xff, 0, 0x7e], [0.58, 0.38, 0.24, 1.0]),
-            Tool::Line => ([0xc0, 0xe0, 0x70, 0x38, 0x1c, 0x0e, 0x07, 0x03], [0.62, 0.48, 0.30, 1.0]),
-            Tool::Box => ([0x00, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x00], [0.45, 0.55, 0.66, 1.0]),
-            Tool::Room => ([0xff, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0xff], [0.45, 0.55, 0.66, 1.0]),
-            Tool::Ball => ([0x3c, 0x7e, 0xff, 0xff, 0xff, 0xff, 0x7e, 0x3c], [0.66, 0.42, 0.52, 1.0]),
-            Tool::Fill => ([0x81, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e], [0.60, 0.52, 0.22, 1.0]),
-            Tool::Paint => ([0x03, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0xe0, 0xc0], [0.62, 0.36, 0.72, 1.0]),
-            Tool::Build => {
-                self.cube(x, y, 8, ids::GRASS);
-                return;
-            }
-        };
-        for (j, row) in rows.iter().enumerate() {
-            for i in 0..8 {
-                if row & (1 << (7 - i)) != 0 {
-                    self.rect([x + i * 2, y + j as i32 * 2, 2, 2], c);
-                }
-            }
-        }
+        self.ui.label(x, y, self.unit * scale as f32, c, s, bold);
     }
 }
 
 impl Menu {
-    fn page(&mut self, p: Page) {
+    pub(super) fn page(&mut self, p: Page) {
         self.page = p;
+        self.shelf = None;
         self.spread = 0;
+        self.wheel = 0.;
         self.focus = None;
         self.hits.clear();
         self.rebind = None;
@@ -306,281 +380,11 @@ impl Menu {
         self.hits.push((a, rect));
         active
     }
-    fn button(&mut self, c: &mut Canvas, b: [i32; 4], a: Action, label: &str, selected: bool) {
-        let hover = self.register(c, b, a);
-        let [x, y, w, h] = b;
-        c.rect([x, y + 1, w, h], LINE);
-        c.rect(
-            [x, y, w, h - 1],
-            if hover {
-                MINT
-            } else if selected {
-                [0.82, 0.89, 0.70, 1.0]
-            } else {
-                TILE
-            },
-        );
-        if selected {
-            c.rect([x, y, 3, h - 1], MUTED);
-        }
-        c.text(x + 6, y + (h - 8) / 2, 1, label, INK);
-    }
-    fn draw(&mut self, ui: &mut Ui, e: &Engine, help: &[(String, String)], game: &impl Game) {
-        let (width, height) = (ui.size.0 as f32, ui.size.1 as f32);
-        let fit = (width / 500.0).min(height / 284.0);
-        let unit = if fit >= 1.0 { fit.floor().min(4.0) } else { fit.max(0.1) };
-        ui.rect(0.0, 0.0, width, height, [0.045, 0.085, 0.08, 0.60]);
-        let mut c = Canvas { x: ((width - 492.0 * unit) / 2.0).floor(), y: ((height - 276.0 * unit) / 2.0).floor(), unit, ui };
-        self.hits.clear();
-        c.rect([4, 5, 492, 276], [0.035, 0.055, 0.045, 0.65]);
-        c.rect([0, 0, 492, 276], INK);
-        c.rect([2, 36, 488, 238], PAPER);
-        c.cube(10, 5, 12, ids::GRASS);
-        c.text(43, 10, 2, "PapinVox", LIGHT);
-        c.rect([418, 15, 2, 7], GOLD);
-        c.rect([422, 15, 2, 7], GOLD);
-        c.text(431, 15, 1, "PAUSED", LIGHT);
-        c.rect([2, 36, 107, 238], DARK);
-        for (i, (page, label)) in [
-            (Page::World, "World"),
-            (Page::Inventory, "Inventory"),
-            (Page::Tools, "Tools"),
-            (Page::Settings, "Settings"),
-            (Page::Controls, "Controls"),
-            (Page::Saves, "Saves"),
-            (Page::Game, game.menu_title().unwrap_or_default()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let here = self.page == page || (self.page == Page::Box && page == Page::Tools);
-            if !e.controls.editing && matches!(page, Page::Inventory | Page::Tools) {
-                continue;
-            }
-            if label.is_empty() {
-                continue;
-            }
-            let y = 40 + 24 * i as i32;
-            let b = [7, y, 97, 23];
-            let hover = self.register(&c, b, Action::Page(page));
-            if here || hover {
-                c.rect(b, if here { PAPER } else { tint(DARK, 1.4) });
-            }
-            if here {
-                c.rect([7, y, 3, 23], MINT);
-            }
-            c.text(16, y + 8, 1, label, if here { INK } else { LIGHT });
-        }
-        let quit = [9, 211, 92, 21];
-        if self.register(&c, quit, Action::Page(Page::Exit)) {
-            c.rect(quit, tint(DARK, 1.4));
-        }
-        c.text(17, 218, 1, "Quit game", LIGHT);
-        let b = [9, 239, 92, 25];
-        let hover = self.register(&c, b, Action::Resume);
-        c.rect(b, if hover { LIGHT } else { MINT });
-        c.text(19, 248, 1, "Resume  >", INK);
-        match self.page {
-            Page::Game => game.menu_page(e, &mut MenuPanel { canvas: &mut c, menu: self }),
-            Page::Exit => {
-                c.text(125, 48, 2, "Leave world?", INK);
-                c.text(125, 91, 1, "Unsaved changes will be lost.", MUTED);
-                self.button(&mut c, [124, 126, 169, 27], Action::Page(Page::World), "Back to world menu", false);
-                self.button(&mut c, [302, 126, 172, 27], Action::Quit, "Quit game", false);
-            }
-            Page::World => {
-                c.text(125, 48, 2, "World", INK);
-                if let Some(title) = game.menu_title() {
-                    self.button(&mut c, [302, 44, 172, 23], Action::Page(Page::Game), &format!("F7   {title}"), false);
-                }
-                c.rect([124, 76, 350, 73], [0.24, 0.35, 0.29, 1.0]);
-                // A little voxel landscape shares its materials with the palette.
-                for (x, y, id) in [(376, 98, ids::STONE), (398, 105, ids::GRASS), (420, 94, ids::GRASS), (398, 81, ids::LOG), (396, 72, ids::LEAVES)] {
-                    c.cube(x, y + 12, 11, id);
-                }
-                let title = match e.origin.scene {
-                    Scene::Landscape => format!("VALLEY  {}", e.origin.seed),
-                    Scene::Wildwood => format!("WILDWOOD  {}", e.origin.seed),
-                    Scene::Gorge => format!("EMBER GORGE  {}", e.origin.seed),
-                    Scene::Highlands => format!("HIGHLANDS  {}", e.origin.seed),
-                    _ => "CURRENT WORLD".to_string(),
-                };
-                c.text(135, 93, 1, &title, MINT);
-                let meters = e.camera.pos * papinvox_core::voxel_size_m();
-                c.text(135, 114, 1, &format!("X {:.0}   Y {:.0}   Z {:.0} m", meters.x, meters.y, meters.z), LIGHT);
-                self.button(&mut c, [124, 164, 169, 27], Action::Page(Page::Saves), "Save or load", false);
-                if e.controls.quick_save.is_some() {
-                    self.button(&mut c, [302, 164, 172, 27], Action::QuickSave, "Quick save", false);
-                }
-                if e.controls.editing {
-                    self.button(&mut c, [124, 201, 169, 27], Action::Page(Page::Inventory), "Choose material", false);
-                    self.button(&mut c, [302, 201, 172, 27], Action::Page(Page::Tools), "Choose tool", false);
-                }
-                let status = if e.status.is_empty() { "Esc to return to the world" } else { &e.status };
-                c.text(125, 248, 1, &shorten(status, 43), MUTED);
-            }
-            Page::Inventory => {
-                c.text(125, 48, 2, "Inventory", INK);
-                // the bar's slots on top, the rest below in rows of nine
-                let materials = &e.controls.materials;
-                let rest = materials.len().saturating_sub(BAR_SLOTS);
-                let pages = rest.div_ceil(2 * BAR_SLOTS).max(1);
-                self.spread = self.spread.min(pages - 1);
-                let below = BAR_SLOTS + self.spread * 2 * BAR_SLOTS;
-                let mut named = e.controls.selected;
-                for slot in (0..materials.len().min(BAR_SLOTS)).chain(below..materials.len().min(below + 2 * BAR_SLOTS)) {
-                    let i = if slot < BAR_SLOTS { slot } else { slot - below + BAR_SLOTS };
-                    let x = 124 + (i % BAR_SLOTS) as i32 * 39;
-                    let y = 88 + (i / BAR_SLOTS) as i32 * 36 + if slot < BAR_SLOTS { 0 } else { 12 };
-                    let b = [x, y, 36, 33];
-                    let selected = self.tool.uses_material() && slot == e.controls.selected;
-                    let hover = self.register(&c, b, Action::Material(slot));
-                    if hover {
-                        named = slot;
-                    }
-                    c.rect([x, y + 2, 36, 33], LINE);
-                    c.rect(b, if hover || selected { MINT } else { TILE });
-                    c.cube(x + 8, y + 5, 10, materials[slot]);
-                    if slot < BAR_SLOTS {
-                        c.text(x + 2, y + 2, 1, &(slot + 1).to_string(), MUTED);
-                    }
-                }
-                c.text(125, 74, 1, "On the bar", MUTED);
-                if rest > 0 {
-                    c.text(125, 125, 1, "More: a click puts it in the slot in hand", MUTED);
-                }
-                if let Some(&id) = materials.get(named) {
-                    c.text(300, 74, 1, &shorten(&material_name(id), 21), INK);
-                }
-                if pages > 1 {
-                    self.pager(&mut c, pages, 209);
-                }
-                c.text(124, 233, 1, "Brush", MUTED);
-                self.button(&mut c, [176, 226, 91, 22], Action::Shape, if e.controls.cube_brush { "Cube" } else { "Sphere" }, false);
-                self.button(&mut c, [281, 226, 24, 22], Action::Smaller, "-", false);
-                c.text(312, 233, 1, &format!("{} cells", 2 * e.controls.brush + 1), INK);
-                self.button(&mut c, [389, 226, 24, 22], Action::Larger, "+", false);
-                c.text(125, 256, 1, "Select a material to equip it.", MUTED);
-            }
-            Page::Tools => {
-                c.text(125, 48, 2, "Tools", INK);
-                self.tool_tabs(&mut c);
-                for (i, t) in TOOLS.into_iter().enumerate() {
-                    if (t == Tool::Blast && e.controls.blast_m <= 0.0) || (t == Tool::Water && !e.controls.materials.contains(&ids::WATER)) {
-                        continue;
-                    }
-                    let x = 124 + (i % 3) as i32 * 118;
-                    let y = 72 + (i / 3) as i32 * 27;
-                    let b = [x, y, 113, 24];
-                    let hover = self.register(&c, b, Action::Equip(t));
-                    c.rect([x, y + 2, 113, 24], LINE);
-                    c.rect(b, if hover || self.tool == t { MINT } else { TILE });
-                    c.icon(x + 7, y + 4, t);
-                    c.text(x + 29, y + 8, 1, t.label(), INK);
-                }
-                c.text(124, 184, 1, "Editing", MUTED);
-                for (i, (a, label)) in
-                    [(Action::Undo, "Undo"), (Action::Redo, "Redo"), (Action::Copy, "Copy box"), (Action::Rotate, "Turn stamp"), (Action::Mirror, "Flip stamp")]
-                        .into_iter()
-                        .enumerate()
-                {
-                    self.button(&mut c, [124 + (i % 3) as i32 * 118, 197 + (i / 3) as i32 * 27, 113, 23], a, label, false);
-                }
-                c.text(124, 255, 1, &shorten(&e.status, 43), MUTED);
-            }
-            Page::Box => self.box_page(&mut c, e),
-            Page::Settings => self.settings(&mut c, e),
-            Page::Saves => self.saves_page(&mut c, e),
-            Page::Controls if !self.controls_list => self.bindings_page(&mut c, e),
-            Page::Controls => {
-                c.text(125, 48, 2, "Controls", INK);
-                self.button(&mut c, [300, 46, 84, 18], Action::ControlsList(false), "Bindings", false);
-                self.button(&mut c, [390, 46, 84, 18], Action::ControlsList(true), "All keys", true);
-                let pages = help.len().div_ceil(6).max(1);
-                self.spread = self.spread.min(pages - 1);
-                for (i, (key, act)) in help.iter().skip(self.spread * 6).take(6).enumerate() {
-                    let y = 78 + 26 * i as i32;
-                    c.text(125, y, 1, &shorten(key, 42), INK);
-                    c.text(125, y + 11, 1, &shorten(act, 44), MUTED);
-                }
-                self.pager(&mut c, pages, 242);
-            }
-        }
-    }
-    fn pager(&mut self, c: &mut Canvas, pages: usize, y: i32) {
-        if self.spread > 0 {
-            self.button(c, [124, y, 38, 18], Action::Prev, "<", false);
-        }
-        c.text(177, y + 5, 1, &format!("{} / {}", self.spread + 1, pages), MUTED);
-        if self.spread + 1 < pages {
-            self.button(c, [251, y, 38, 18], Action::Next, ">", false);
-        }
-    }
-    fn settings(&mut self, c: &mut Canvas, e: &Engine) {
-        c.text(125, 48, 2, "Settings", INK);
-        self.button(c, [124, 77, 169, 21], Action::Options(false), "Display", !self.world_options);
-        self.button(c, [302, 77, 172, 21], Action::Options(true), "World & sound", self.world_options);
-        let on = |v| if v { "On" } else { "Off" };
-        let s = &e.settings;
-        let g = &e.gpu_info;
-        if !self.world_options {
-            c.text(124, 113, 1, "Trace", MUTED);
-            for (i, (percent, label)) in [(100, "Native"), (75, "75%"), (50, "50%"), (0, "Auto")].into_iter().enumerate() {
-                let selected = if percent == 0 { g.auto_scale } else { !g.auto_scale && (g.render_scale * 100.0).round() as u8 == percent };
-                self.button(c, [177 + 75 * i as i32, 106, 70, 21], Action::Quality(percent), label, selected);
-            }
-        }
-        let dials: &[Dial] = if self.world_options {
-            &[Dial::Volume, Dial::Music, Dial::Ambience, Dial::Hour, Dial::Rain, Dial::Clouds, Dial::FlySpeed, Dial::Autosave]
-        } else {
-            &[Dial::Fov, Dial::Look]
-        };
-        let items = if self.world_options {
-            vec![
-                (Action::Clock, format!("Day cycle {}", on(e.day.is_some_and(|v| v.day_length_s > 0.0)))),
-                (Action::Flight, if e.player.is_none() { "Mode  Fly".into() } else { "Mode  Walk".into() }),
-                (Action::Support, format!("Support {}", on(e.sim.support_on_place))),
-                (Action::Grass, format!("Grass {}", on(s.grass))),
-                (Action::Glow, format!("Glow lights {}", on(s.glow_lights))),
-            ]
-        } else {
-            vec![
-                (Action::Fullscreen, format!("Fullscreen {}", on(g.fullscreen))),
-                (Action::Vsync, format!("VSync {}", on(g.vsync))),
-                (Action::Taa, format!("Anti-aliasing {}", on(s.taa))),
-                (Action::Shadows, format!("Shadows {}", on(s.shadows))),
-                (Action::Ao, format!("Occlusion {}", on(s.ao))),
-                (Action::Bloom, format!("Bloom {}", on(s.bloom))),
-                (Action::Shafts, format!("Sun shafts {}", on(s.shafts))),
-                (Action::Far, format!("Far detail {}", on(s.far_filter))),
-                (Action::Diagnostics, format!("Frame stats {}", on(e.diagnostics))),
-                (Action::Looks, format!("Materials {}", on(g.looks_enabled))),
-            ]
-        };
-        let top = if self.world_options { 104 } else { 131 };
-        let place = |i: usize| [124 + (i % 2) as i32 * 177, top + (i / 2) as i32 * 20, 171, 18];
-        for (i, &d) in dials.iter().enumerate() {
-            self.dial(c, place(i), d, e);
-        }
-        for (i, (a, label)) in items.iter().enumerate() {
-            self.button(c, place(dials.len() + i), *a, label, false);
-        }
-        if !self.world_options {
-            c.text(124, 253, 1, &format!("Display {}x{}  /  Trace {}x{}", g.output_size.0, g.output_size.1, g.internal_size.0, g.internal_size.1), MUTED);
-        }
-    }
-}
-
-fn shorten(s: &str, limit: usize) -> String {
-    if s.chars().count() <= limit {
-        s.into()
-    } else {
-        s.chars().take(limit.saturating_sub(3)).chain("...".chars()).collect()
-    }
 }
 
 impl Engine {
-    pub(super) fn draw_menu<G: Game>(&mut self, game: &G) {
+    pub(super) fn draw_menu<G: Game>(&mut self, game: &G, dt: f32) {
+        self.menu.seconds = (self.menu.seconds + dt.clamp(0.0, 0.1)) % 3600.0;
         let mut menu = std::mem::take(&mut self.menu);
         let mut ui = std::mem::take(&mut self.ui);
         let mut help = Vec::new();
@@ -607,8 +411,7 @@ impl Engine {
                 _ => true,
             };
             if usable {
-                self.menu.tool = t;
-                self.anchor = None;
+                self.equip_tool(t);
                 self.status = format!("{} equipped", t.label());
                 return;
             }
@@ -629,11 +432,8 @@ impl Engine {
         (6.0 * unit, (STATUS_CARD_BOTTOM + 6) as f32 * unit)
     }
 
-    /// The heads-up display while playing: the reticle; the material bar
-    /// (1-9) with the equipped tool beside it and what the buttons do above
-    /// it; where the player is and which way it faces; and the keys (F1).
-    pub(super) fn draw_equipment(&mut self) {
-        if self.menu.tool == Tool::Blast && self.held.is_none() {
+    fn world_guides(&mut self) {
+        if matches!(self.menu.tool, Tool::Axe | Tool::Blast) && self.held.is_none() {
             if let Some((i, local)) = self.cut_target() {
                 let b = &self.sim.bodies[i];
                 let (lo, hi, k) = b.cross_section(local);
@@ -680,185 +480,11 @@ impl Engine {
                 }
             }
         }
-        let (w, h) = (self.ui.size.0 as f32, self.ui.size.1 as f32);
-        let unit = self.hud_unit();
-        let (sw, sh) = ((w / unit).floor() as i32, (h / unit).floor() as i32);
-        let small = (unit / 2.0).floor().max(1.0) as u32;
-        let shade: Color = [0.032, 0.046, 0.065, 0.64];
-        let glass: Color = [0.042, 0.058, 0.09, 0.76];
-        // a marked box shows with every tool: Delete and Ctrl+X act on it
-        if self.controls.editing && (self.menu.tool == Tool::Select || self.selected_box().is_some()) {
+        if (self.menu.tool == Tool::Select || self.selected_box().is_some()) && self.controls.editing {
             if let Some((lo, hi)) = self.box_preview() {
                 self.outline_box(lo, hi, if self.selected_box().is_some() { MINT } else { GOLD });
             }
         }
-        let marked = self.selected_box();
-        let shape_hint = if self.menu.tool.is_shape() || self.menu.tool == Tool::Fill { self.shape_hint() } else { String::new() };
-        let mut c = Canvas { ui: &mut self.ui, x: 0.0, y: 0.0, unit };
-        // Draw the reticle at display resolution, after temporal AA and bloom.
-        let (cx, cy) = ((w / (2.0 * unit)).round() as i32, (h / (2.0 * unit)).round() as i32);
-        let (gap, colour) = self
-            .brush_pulse
-            .and_then(|(tick, dig)| {
-                let elapsed = self.sim.tick.saturating_sub(tick);
-                (elapsed < 6).then(|| (3 - elapsed as i32 / 2, if dig { GOLD } else { MINT }))
-            })
-            .unwrap_or((0, LIGHT));
-        for (dx, dy, sx, sy) in [(-4 - gap, 0, 2, 1), (3 + gap, 0, 2, 1), (0, -4 - gap, 1, 2), (0, 3 + gap, 1, 2)] {
-            c.rect([cx + dx - 1, cy + dy - 1, sx + 2, sy + 2], [0.07, 0.1, 0.09, 0.7]);
-            c.rect([cx + dx, cy + dy, sx, sy], colour);
-        }
-
-        // where: walking or flying, the hour, the position and the heading
-        let cpm = Self::cells_per_metre();
-        let p = self.camera.pos / cpm;
-        let (f, _, _) = self.camera.basis();
-        let deg = f.x.atan2(-f.z).to_degrees().rem_euclid(360.0);
-        let dir = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][((deg + 22.5) / 45.0) as usize % 8];
-        let mode = if !self.controls.movement {
-            "Camera"
-        } else if self.player.as_ref().is_some_and(|p| p.swimming) {
-            "Swimming"
-        } else if self.player.is_some() {
-            "Walking"
-        } else {
-            "Flying"
-        };
-        let hour = self.day.as_ref().map(|d| d.hour);
-        let lines = [
-            match hour {
-                Some(hr) => format!("{mode}  {:02}:{:02}", hr as u32 % 24, ((hr.fract()) * 60.0) as u32),
-                None => mode.to_owned(),
-            },
-            format!("{dir:<2} {:>3.0}  {:.0} {:.0} {:.0} m", deg, p.x, p.y, p.z),
-        ];
-        let card_w = lines.iter().map(|l| l.len() as i32).max().unwrap_or(0) * 8 + 14;
-        if self.hud_keys {
-            c.rect([6, 6, card_w, STATUS_CARD_BOTTOM - 6], glass);
-            c.rect([6, 6, 2, STATUS_CARD_BOTTOM - 6], if self.player.is_some() { MINT } else { GOLD });
-            c.text(12, 9, 1, &lines[0], LIGHT);
-            c.text(12, 24, 1, &lines[1], MINT);
-        }
-
-        // the keys, top right (F1 hides them)
-        if self.controls.pause_menu && self.hud_keys {
-            let n = |a: &str| self.bindings.describe(a);
-            let mut keys: Vec<(String, &str)> = vec![("Esc".into(), "menu"), (n(action::HIDE_KEYS), "hide keys")];
-            if self.controls.movement {
-                keys.push((n(action::FLY), if self.player.is_some() { "fly" } else { "walk" }));
-            }
-            if self.controls.editing {
-                keys.extend([
-                    (n(action::INVENTORY), "inventory"),
-                    (format!("{}-{}", n(action::MATERIALS[0]), n(action::MATERIALS[8])), "material"),
-                    (n(action::PICK_MATERIAL), "pick material"),
-                    (n(action::NEXT_TOOL), "next tool"),
-                    (format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size"),
-                    (n(action::BREAK_OBJECT), "break object"),
-                ]);
-            }
-            if self.controls.carrying {
-                keys.push((n(action::PICK_UP), "pick up / drop"));
-            }
-            // keys in one column, what they do in the next
-            let kcol = keys.iter().map(|(k, _)| k.len() as i32).max().unwrap_or(0) * 8 + 10;
-            let kw = kcol + keys.iter().map(|(_, v)| v.len() as i32).max().unwrap_or(0) * 8 + 8;
-            let x0 = sw - kw - 6;
-            c.rect([x0, 6, kw, keys.len() as i32 * 12 + 6], shade);
-            for (i, (k, v)) in keys.iter().enumerate() {
-                let y = 9 + i as i32 * 12;
-                c.rect([x0 + 3, y - 1, k.len() as i32 * 8 + 4, 10], [0.91, 0.94, 0.84, 0.18]);
-                c.text(x0 + 5, y, 1, k, MINT);
-                c.text(x0 + kcol, y, 1, v, LIGHT);
-            }
-        }
-
-        if !self.controls.editing {
-            return;
-        }
-        let tool = self.menu.tool;
-        let mats: Vec<MaterialId> = self.controls.materials.iter().copied().take(BAR_SLOTS).collect();
-        let id = self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE);
-        let (name, hint) = match tool {
-            Tool::Build => (
-                material_name(id),
-                if id == ids::WATER {
-                    "Left: dig   Right: spray".to_owned()
-                } else {
-                    format!("{} {}   Left: dig   Right: place", if self.controls.cube_brush { "Cube" } else { "Sphere" }, 2 * self.controls.brush + 1)
-                },
-            ),
-            Tool::Ignite => ("Fire".into(), "Click to ignite".into()),
-            Tool::Water => ("Water jet".into(), "LMB jet  RMB fill  Shift+RMB drain".into()),
-            Tool::Blast => ("Blast".into(), "Left: blast  Right: split body".into()),
-            Tool::Paint => (material_name(id), format!("Paint {}   Left: paint   Right: pick", 2 * self.controls.brush + 1)),
-            Tool::Select => match marked {
-                Some((lo, hi)) => {
-                    let m = (hi - lo).as_vec3() * papinvox_core::voxel_size_m();
-                    (format!("{:.1}x{:.1}x{:.1} m", m.x, m.y, m.z), "Ctrl+C copy  X cut  B fill  Wheel: height".into())
-                }
-                None => ("Box select".into(), "Left: corner 1   Right: corner 2".into()),
-            },
-            Tool::Line | Tool::Box | Tool::Room | Tool::Ball | Tool::Fill => (format!("{}: {}", tool.label(), material_name(id)), shape_hint),
-            Tool::Stamp => ("Stamp".into(), "Left: fix  Right: drop  Wheel: turn".into()),
-        };
-        // the bar: one slot per material, a gap, the tool slot
-        let n = mats.len() as i32;
-        let bar_w = n * 24 + 2 + 30;
-        let (bx, by) = ((sw - bar_w) / 2, sh - 32);
-        c.rect([bx, by, bar_w, 28], [0.012, 0.016, 0.018, 0.48]);
-        for (i, &m) in mats.iter().enumerate() {
-            let x = bx + 3 + i as i32 * 24;
-            let on = tool.uses_material() && i == self.controls.selected;
-            if on {
-                c.rect([x - 1, by + 1, 24, 25], GOLD);
-            }
-            c.rect([x, by + 2, 22, 23], if on { [0.14, 0.094, 0.047, 0.96] } else { [0.023, 0.022, 0.026, 0.67] });
-            c.cube(x + 3, by + 6, 8, m);
-        }
-        let tx = bx + 3 + n * 24 + 4;
-        if tool != Tool::Build {
-            c.rect([tx - 2, by + 1, 26, 26], GOLD);
-        }
-        c.rect([tx, by + 3, 22, 22], if tool != Tool::Build { INK } else { DARK });
-        if tool == Tool::Build {
-            // the brush itself: its shape and size
-            let r = (self.controls.brush + 1).clamp(1, 8);
-            if self.controls.cube_brush {
-                c.rect([tx + 11 - r, by + 14 - r, 2 * r, 2 * r], LINE);
-            } else {
-                for k in -r..r {
-                    let half = (((r * r) as f32 - (k as f32 + 0.5).powi(2)).max(0.0).sqrt()).round() as i32;
-                    c.rect([tx + 11 - half, by + 14 + k, 2 * half, 1], LINE);
-                }
-            }
-        } else {
-            c.icon(tx + 3, by + 6, tool);
-        }
-        // slot numbers and the tool key, in small type
-        let [ox, oy, _, _] = c.bounds([0, 0, 0, 0]);
-        for i in 0..n {
-            let x = ox + (bx + 4 + i * 24) as f32 * unit;
-            c.ui.glyphs(x, oy + (by + 4) as f32 * unit, small, [0.91, 0.94, 0.84, 0.75], &(i + 1).to_string());
-        }
-        let tool_key = self.bindings.describe(action::NEXT_TOOL);
-        c.ui.glyphs(ox + (tx + 1) as f32 * unit, oy + (by + 4) as f32 * unit, small, [1.0, 0.76, 0.36, 0.9], &tool_key);
-        // Briefly show brush changes in the compact HUD. F1 pins the legend.
-        let brush = (id, self.controls.brush, self.controls.cube_brush);
-        if self.menu.last_brush.replace(brush).is_some_and(|old| old != brush) {
-            self.menu.hint_until = self.sim.tick + 90;
-        }
-        if !self.hud_keys && tool == Tool::Build && id != ids::WATER && self.sim.tick >= self.menu.hint_until {
-            return;
-        }
-        // what is in hand and what the buttons do, just above the bar
-        let hint = shorten(&hint, ((sw / 8 - 6 - name.len().min(22) as i32).max(1)) as usize);
-        let label = format!("{}   {}", shorten(&name, 22), hint);
-        let lw = label.len() as i32 * 8 + 12;
-        let lx = (sw - lw) / 2;
-        c.rect([lx, by - 15, lw, 12], shade);
-        c.text(lx + 6, by - 13, 1, &shorten(&name, 22), LIGHT);
-        c.text(lx + 6 + (shorten(&name, 22).len() as i32 + 3) * 8, by - 13, 1, &hint, MINT);
     }
     fn drop_origin(&self, size: IVec3) -> IVec3 {
         let centre = self.camera.pos + self.camera.forward() * (3.0 * Self::cells_per_metre());
@@ -895,10 +521,14 @@ impl Engine {
         self.menu.pointer = p;
         self.menu.focus = None;
     }
-    fn open_menu(&mut self, page: Page) {
+    /// Open a specific section, releasing all held gameplay inputs.
+    pub fn open_menu(&mut self, page: Page) {
         self.input.release_all();
         self.throw_click = false;
         self.menu.page(page);
+        if page == Page::Saves {
+            self.refresh_slots();
+        }
     }
     /// Whether the game's custom pause page is visible.
     pub fn game_page_open(&self) -> bool {
@@ -910,12 +540,12 @@ impl Engine {
     }
     /// Equip the jet and pump directly from a game page.
     pub fn equip_water(&mut self) {
-        self.menu.tool = Tool::Water;
+        self.equip_tool(Tool::Water);
         self.resume_menu();
         self.status = "Water  |  Right to fill, Shift+right to drain".into();
     }
 
-    fn cut_target(&self) -> Option<(usize, IVec3)> {
+    pub(super) fn cut_target(&self) -> Option<(usize, IVec3)> {
         let reach = self.controls.reach_m;
         let max_t = self.pick(reach).map_or(reach * Self::cells_per_metre(), |h| h.t);
         self.sim
@@ -951,7 +581,7 @@ impl Engine {
     /// Equip a building plan for placement with the stamp tool.
     pub fn equip_stamp(&mut self, plan: Arc<Prefab>) {
         self.clipboard = Some(plan);
-        self.menu.tool = Tool::Stamp;
+        self.equip_tool(Tool::Stamp);
         self.resume_menu();
     }
     pub(crate) fn lose_focus(&mut self) {
@@ -962,7 +592,9 @@ impl Engine {
         self.prefs.dirty = true;
         self.view.fullscreen = Some(!self.view.fullscreen.unwrap_or(self.gpu_info.fullscreen));
     }
-    fn resume_menu(&mut self) {
+    /// Close the menu and return control to the player.
+    pub fn resume_menu(&mut self) {
+        self.menu.entered = true;
         self.input.release_all();
         self.input.captured = true;
         self.menu.page(Page::World);
@@ -973,14 +605,60 @@ impl Engine {
             self.menu_action(game, a);
         }
     }
+    pub(crate) fn menu_scroll<G: Game>(&mut self, game: &mut G, delta: f32) {
+        if self.menu.rebind.is_some() || self.menu.naming.is_some() {
+            return;
+        }
+        self.menu.wheel += delta;
+        if self.menu.wheel.abs() >= 1. {
+            let a = if self.menu.wheel > 0. { Action::Prev } else { Action::Next };
+            self.menu.wheel = 0.;
+            if self.menu.hits.iter().any(|h| h.0 == a) {
+                self.menu_action(game, a);
+            }
+        }
+    }
+
+    fn assign_slot(&mut self, key: KeyCode) -> bool {
+        let Some(id) = self.bindings.action_for(Binding::Key(key)) else { return false };
+        let Some(i) = action::MATERIALS.iter().position(|&m| m == id).filter(|&i| i < self.controls.materials.len()) else { return false };
+        match self.menu.page {
+            Page::Inventory => self.controls.selected = i,
+            Page::Tools | Page::Workshop => {
+                let m = &self.menu;
+                let Some(Action::Equip(t)) = m.hit().or_else(|| m.focus.and_then(|j| m.hits.get(j)).map(|h| h.0)) else { return false };
+                if t == Tool::Stamp || (t == Tool::Blast && self.controls.blast_m <= 0.) {
+                    return false;
+                }
+                let pins = &mut self.field.pins;
+                let remove = pins[i] == Some(t);
+                for pin in &mut *pins {
+                    if *pin == Some(t) {
+                        *pin = None;
+                    }
+                }
+                if !remove {
+                    pins[i] = Some(t);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Modal input belongs to the menu, including keys without a binding there.
     pub(crate) fn menu_key<G: Game>(&mut self, game: &mut G, key: KeyCode, pressed: bool) -> bool {
         if !self.controls.pause_menu {
             return false;
         }
         let inventory = self.controls.editing && self.bindings.action_for(crate::bindings::Binding::Key(key)) == Some(action::INVENTORY);
+        let pack = self.controls.editing && self.bindings.action_for(Binding::Key(key)) == Some(action::PACK);
         let game_key = key == KeyCode::F7 && game.menu_title().is_some();
         if !self.paused() {
+            if pressed && pack {
+                self.open_menu(Page::Tools);
+                return true;
+            }
             if pressed && game_key {
                 self.open_game_page();
                 return true;
@@ -1012,6 +690,13 @@ impl Engine {
                     self.menu.page(Page::Game);
                 }
             }
+            _ if pack => {
+                if self.menu.page == Page::Tools {
+                    self.resume_menu();
+                } else {
+                    self.menu.page(Page::Tools);
+                }
+            }
             _ if inventory => {
                 if self.menu.page == Page::Inventory {
                     self.resume_menu();
@@ -1019,16 +704,14 @@ impl Engine {
                     self.menu.page(Page::Inventory);
                 }
             }
+            _ if self.assign_slot(key) => {}
             KeyCode::ArrowUp | KeyCode::ArrowLeft | KeyCode::ArrowDown | KeyCode::ArrowRight => {
-                let n = self.menu.hits.len();
-                if n > 0 {
-                    let forward = matches!(key, KeyCode::ArrowRight | KeyCode::ArrowDown);
-                    self.menu.focus = Some(self.menu.focus.map_or(if forward { 0 } else { n - 1 }, |i| if forward { (i + 1) % n } else { (i + n - 1) % n }));
-                    self.menu.pointer = None;
-                }
+                self.menu.navigate(key);
             }
+            KeyCode::Backspace if self.menu.shelf.is_some() => self.menu.page(Page::Box),
+            KeyCode::Backspace if self.menu.page != Page::World => self.menu.page(Page::World),
             KeyCode::Enter | KeyCode::Space => {
-                if let Some((a, _)) = self.menu.focus.and_then(|i| self.menu.hits.get(i)).copied() {
+                if let Some((a, _)) = self.menu.focus.or_else(|| self.menu.default_focus()).and_then(|i| self.menu.hits.get(i)).copied() {
                     self.menu_action(game, a);
                 }
             }
@@ -1043,7 +726,7 @@ impl Engine {
     pub(super) fn select_material(&mut self, i: usize) {
         self.controls.selected = i;
         if !self.menu.tool.uses_material() {
-            self.menu.tool = Tool::Build;
+            self.equip_tool(Tool::Build);
         }
     }
     fn menu_action<G: Game>(&mut self, game: &mut G, a: Action) {
@@ -1056,10 +739,15 @@ impl Engine {
                 }
             }
             Action::Resume => self.resume_menu(),
+            Action::Language(lang) => {
+                let next = if lang == Language::English { "en" } else { "tr" };
+                self.set_setting("ui.language", next);
+            }
             Action::Quit => self.view.quit = true,
             Action::QuickSave => self.quick_save(game, true),
             Action::Material(i) => {
                 self.take_material(i);
+                self.field.pins[self.controls.selected] = None;
                 self.resume_menu();
             }
             Action::Equip(t) => {
@@ -1067,14 +755,16 @@ impl Engine {
                     self.status = "Select two corners and copy the box first".into();
                     return;
                 }
-                self.menu.tool = t;
-                self.anchor = None;
+                self.equip_tool(t);
                 self.resume_menu();
             }
             Action::BoxOp(op) => {
-                // back to the world to see it done
                 if self.box_op(op) {
-                    self.resume_menu();
+                    if op == BoxOp::Copy {
+                        self.menu.page(Page::Box);
+                    } else {
+                        self.resume_menu();
+                    }
                 }
             }
             Action::ClearBox => self.selection = [None; 2],
@@ -1082,7 +772,7 @@ impl Engine {
             Action::Shape => self.controls.cube_brush = !self.controls.cube_brush,
             Action::Smaller => self.controls.brush = (self.controls.brush - 1).max(0),
             Action::Larger => self.controls.brush = (self.controls.brush + 1).min(self.controls.max_brush),
-            Action::Copy => self.clipboard_key(KeyCode::KeyC),
+            Action::Shelf | Action::Plan(_) | Action::KeepPlan | Action::UsePlan => self.plans_action(a),
             Action::Rotate => self.clipboard_key(KeyCode::KeyR),
             Action::Mirror => self.clipboard_key(KeyCode::KeyM),
             Action::Undo => {
@@ -1103,8 +793,9 @@ impl Engine {
             Action::Far => self.settings.far_filter = !self.settings.far_filter,
             Action::Shafts => self.settings.shafts = !self.settings.shafts,
             Action::Bloom => self.settings.bloom = !self.settings.bloom,
-            Action::Options(world) => {
-                self.menu.world_options = world;
+            Action::Options(tab) => {
+                self.menu.page(Page::Settings);
+                self.menu.settings = tab;
                 self.menu.hits.clear();
                 self.menu.focus = None;
             }
@@ -1127,7 +818,7 @@ impl Engine {
                 self.menu.hits.clear();
             }
             Action::Rebind(..) | Action::ResetBindings | Action::ControlsList(_) => self.bindings_action(a),
-            Action::Slot(..) | Action::NewSlot | Action::SaveSlot | Action::LoadSlot | Action::DeleteSlot => self.slots_action(game, a),
+            Action::Slot(..) | Action::NewSlot | Action::ConfirmName | Action::SaveSlot | Action::LoadSlot | Action::DeleteSlot => self.slots_action(game, a),
         }
         // the player's choices are kept (written at the end of the frame if they changed)
         self.prefs.dirty = true;
@@ -1179,6 +870,7 @@ impl Engine {
             Tool::Line | Tool::Box | Tool::Room | Tool::Ball => self.shape_click(left),
             Tool::Fill if left => self.use_tool(true),
             Tool::Fill => self.fill_click(),
+            t => self.field_use(t, left),
         }
     }
     pub(super) fn mark_corner(&mut self, index: usize) {
@@ -1193,98 +885,8 @@ impl Engine {
     }
 }
 /// Rows of the binding table and of the slot list per page.
-const BIND_ROWS: usize = 7;
+const BIND_ROWS: usize = 8;
 const SLOT_ROWS: usize = 6;
-
-impl Menu {
-    /// Controls: each action with its two keys and its pad button; a click
-    /// waits for the input to put there.
-    fn bindings_page(&mut self, c: &mut Canvas, e: &Engine) {
-        c.text(125, 48, 2, "Controls", INK);
-        self.button(c, [300, 46, 84, 18], Action::ControlsList(false), "Bindings", true);
-        self.button(c, [390, 46, 84, 18], Action::ControlsList(true), "All keys", false);
-        c.text(125, 72, 1, "Action", MUTED);
-        c.text(260, 72, 1, "Key", MUTED);
-        c.text(342, 72, 1, "Key 2", MUTED);
-        c.text(424, 72, 1, "Pad", MUTED);
-        let actions = e.bindings.actions();
-        let pages = actions.len().div_ceil(BIND_ROWS).max(1);
-        self.spread = self.spread.min(pages - 1);
-        for (row, (i, a)) in actions.iter().enumerate().skip(self.spread * BIND_ROWS).take(BIND_ROWS).enumerate() {
-            let y = 84 + 20 * row as i32;
-            c.text(125, y + 5, 1, &shorten(&a.label, 16), INK);
-            for slot in 0..3u8 {
-                let waiting = self.rebind.is_some_and(|(j, s)| j == i && s == slot_of(slot));
-                let label = if waiting {
-                    "...".to_string()
-                } else if slot < 2 {
-                    a.keys[slot as usize].map_or_else(|| "-".to_string(), |b| b.label())
-                } else {
-                    a.pad.map_or("-", crate::bindings::pad_label).to_string()
-                };
-                let (x, w) = [(258, 78), (340, 78), (422, 52)][slot as usize];
-                self.button(c, [x, y, w, 18], Action::Rebind(i, slot), &shorten(&label, if slot < 2 { 9 } else { 6 }), waiting);
-            }
-        }
-        self.pager(c, pages, 228);
-        self.button(c, [390, 226, 84, 20], Action::ResetBindings, "Reset all", false);
-        let hint = match self.rebind.and_then(|(i, s)| actions.get(i).map(|a| (a, s))) {
-            Some((a, Slot::Pad)) => format!("Press a pad button for {} (Start cancels)", a.label),
-            Some((a, _)) => format!("Press a key or button for {} (Esc cancels, Backspace clears)", a.label),
-            None if e.status.is_empty() => "Click a key to change it; a key in use is swapped".into(),
-            None => e.status.clone(),
-        };
-        c.text(124, 255, 1, &shorten(&hint, 43), MUTED);
-    }
-
-    /// Saves: the slots, newest first, and what to do with the one picked.
-    fn saves_page(&mut self, c: &mut Canvas, e: &Engine) {
-        c.text(125, 48, 2, "Saves", INK);
-        let pages = self.slots.len().div_ceil(SLOT_ROWS).max(1);
-        self.spread = self.spread.min(pages - 1);
-        if self.slots.is_empty() {
-            c.text(125, 84, 1, "No saves yet. New save writes the first one.", MUTED);
-        }
-        let rows: Vec<(usize, crate::saves::SlotInfo)> = self.slots.iter().cloned().enumerate().skip(self.spread * SLOT_ROWS).take(SLOT_ROWS).collect();
-        for (row, (i, s)) in rows.into_iter().enumerate() {
-            let y = 72 + 21 * row as i32;
-            let b = [124, y, 350, 19];
-            let picked = self.slot == Some(i);
-            let hover = self.register(c, b, Action::Slot(i));
-            c.rect(b, if hover || picked { MINT } else { TILE });
-            if picked {
-                c.rect([124, y, 3, 19], MUTED);
-            }
-            let t = s.play_time_s() as u64;
-            let when = if s.damaged.is_some() { "damaged".to_string() } else { crate::saves::age(s.modified) };
-            c.text(131, y + 6, 1, &shorten(&s.name, 17), INK);
-            c.text(275, y + 6, 1, &shorten(&when, 11), if s.damaged.is_some() { [0.6, 0.2, 0.15, 1.0] } else { MUTED });
-            c.text(372, y + 6, 1, &format!("{}:{:02} {:>4.1}M", t / 60, t % 60, s.bytes as f64 / (1 << 20) as f64), MUTED);
-        }
-        if pages > 1 {
-            self.pager(c, pages, 200);
-        }
-        let picked = self.slot.is_some_and(|i| i < self.slots.len());
-        let naming = self.naming.is_some();
-        self.button(c, [124, 222, 84, 22], Action::NewSlot, "New save", naming);
-        if picked {
-            self.button(c, [213, 222, 84, 22], Action::SaveSlot, "Save here", false);
-            self.button(c, [302, 222, 84, 22], Action::LoadSlot, "Load", false);
-            self.button(c, [391, 222, 83, 22], Action::DeleteSlot, if self.confirm_delete { "Sure?" } else { "Delete" }, self.confirm_delete);
-        }
-        let line = if let Some(name) = &self.naming {
-            format!("Name: {name}_   Enter saves, Esc cancels")
-        } else if !e.status.is_empty() {
-            e.status.clone()
-        } else {
-            match e.saves.autosave_in() {
-                Some(s) => format!("Next autosave in {}:{:02}", s as u32 / 60, s as u32 % 60),
-                None => "Autosave is off (Settings, World & sound)".into(),
-            }
-        };
-        c.text(124, 255, 1, &shorten(&line, 43), if self.naming.is_some() { INK } else { MUTED });
-    }
-}
 
 fn slot_of(i: u8) -> Slot {
     if i < 2 {
@@ -1387,8 +989,10 @@ impl Engine {
         let key = match b {
             PadButton::B | PadButton::Start => KeyCode::Escape,
             PadButton::A => KeyCode::Enter,
-            PadButton::DPadUp | PadButton::LeftBumper | PadButton::DPadLeft => KeyCode::ArrowUp,
-            PadButton::DPadDown | PadButton::RightBumper | PadButton::DPadRight => KeyCode::ArrowDown,
+            PadButton::DPadUp => KeyCode::ArrowUp,
+            PadButton::DPadDown => KeyCode::ArrowDown,
+            PadButton::LeftBumper | PadButton::DPadLeft => KeyCode::ArrowLeft,
+            PadButton::RightBumper | PadButton::DPadRight => KeyCode::ArrowRight,
             _ => return true,
         };
         self.menu_key(game, key, pressed);
@@ -1429,7 +1033,7 @@ impl Engine {
 
     /// The next free "Save N" name.
     fn new_slot_name(&self) -> String {
-        (1..).map(|i| format!("Save {i}")).find(|n| !self.menu.slots.iter().any(|s| s.name.eq_ignore_ascii_case(n))).unwrap()
+        (1..).map(|i| format!("{} {i}", self.ui_text("Save"))).find(|n| !self.menu.slots.iter().any(|s| s.name.eq_ignore_ascii_case(n))).unwrap()
     }
 
     fn slots_action<G: Game>(&mut self, game: &mut G, a: Action) {
@@ -1443,6 +1047,11 @@ impl Engine {
                 self.menu.naming = None;
             }
             Action::NewSlot => self.menu.naming = if self.menu.naming.is_some() { None } else { Some(self.new_slot_name()) },
+            Action::ConfirmName => {
+                if let Some(name) = self.menu.naming.take() {
+                    self.save_named(game, &name);
+                }
+            }
             Action::SaveSlot => {
                 if let Some(name) = picked {
                     self.save_named(game, &name);
@@ -1451,8 +1060,8 @@ impl Engine {
             Action::LoadSlot => {
                 if let Some(name) = picked {
                     self.status = match self.load_slot(game, &name) {
-                        Ok(l) if l.from_backup => format!("'{name}' was damaged; loaded its backup (tick {})", self.sim.tick),
-                        Ok(_) => format!("loaded '{name}' (tick {})", self.sim.tick),
+                        Ok(l) if l.from_backup => format!("{}    {name}", self.ui_text("Previous save restored")),
+                        Ok(_) => format!("{}    {name}", self.ui_text("Loaded")),
                         Err(e) => format!("cannot load '{name}': {e}"),
                     };
                     self.refresh_slots();
@@ -1463,7 +1072,7 @@ impl Engine {
                     if self.menu.confirm_delete {
                         self.menu.confirm_delete = false;
                         self.status = match self.delete_slot(&name) {
-                            Ok(()) => format!("deleted '{name}'"),
+                            Ok(()) => format!("{}    {name}", self.ui_text("Deleted")),
                             Err(e) => e,
                         };
                         self.menu.slot = None;
@@ -1479,11 +1088,29 @@ impl Engine {
 
     fn save_named<G: Game>(&mut self, game: &G, name: &str) {
         self.status = match self.save_slot(game, name) {
-            Ok(s) => format!("saved '{}' (tick {}, {:.1} MiB)", s.name, s.tick, s.bytes as f64 / (1 << 20) as f64),
+            Ok(s) => format!("{}    {}   {:.1} MiB", self.ui_text("Saved"), s.name, s.bytes as f64 / (1 << 20) as f64),
             Err(e) => format!("cannot save: {e}"),
         };
         self.refresh_slots();
         self.menu.slot = self.menu.slots.iter().position(|s| s.name == name.trim());
+    }
+
+    // Window events have already applied the user's layout. Keep the
+    // physical key fallback for scripts and devices without text events.
+    pub(crate) fn menu_text(&mut self, text: &str) -> bool {
+        if !self.paused() || text.is_empty() || text.chars().all(char::is_control) {
+            return false;
+        }
+        let Some(name) = &mut self.menu.naming else { return false };
+        for ch in text.chars() {
+            if name.chars().count() >= 40 {
+                break;
+            }
+            if ch.is_alphanumeric() || " -_()".contains(ch) || ch == '.' && !name.is_empty() {
+                name.push(ch);
+            }
+        }
+        true
     }
 
     /// A key while a slot name is typed: letters, digits, space, `-`, `_`,
@@ -1492,6 +1119,7 @@ impl Engine {
         let Some(name) = &mut self.menu.naming else { return false };
         match key {
             KeyCode::Escape => self.menu.naming = None,
+            KeyCode::Delete => name.clear(),
             KeyCode::Backspace => {
                 name.pop();
             }
@@ -1509,66 +1137,10 @@ impl Engine {
     }
 }
 
-impl Menu {
-    /// The two tabs of the Tools page.
-    fn tool_tabs(&mut self, c: &mut Canvas) {
-        self.button(c, [300, 46, 84, 18], Action::Page(Page::Tools), "Equip", self.page == Page::Tools);
-        self.button(c, [390, 46, 84, 18], Action::Page(Page::Box), "Box", self.page == Page::Box);
-    }
-
-    /// What can be done with the marked box and the copy in hand.
-    fn box_page(&mut self, c: &mut Canvas, e: &Engine) {
-        c.text(125, 48, 2, "Box", INK);
-        self.tool_tabs(c);
-        let metres = |s: IVec3| {
-            let m = s.as_vec3() * papinvox_core::voxel_size_m();
-            format!("{:.1} x {:.1} x {:.1} m", m.x, m.y, m.z)
-        };
-        let marked = e.selected_box().map_or("none (Box select: two clicks)".into(), |(lo, hi)| metres(hi - lo));
-        c.text(124, 77, 1, &format!("Marked  {marked}"), INK);
-        c.text(124, 90, 1, &format!("Copied  {}", e.clipboard.as_ref().map_or("nothing".into(), |p| metres(p.size))), INK);
-        let m = e.material_in_hand();
-        let name = shorten(&material_name(m), 11);
-        let rows = [
-            (Action::Equip(Tool::Select), "Mark a box".to_string()),
-            (Action::ClearBox, "Unmark".into()),
-            (Action::BoxOp(BoxOp::Copy), "Copy     Ctrl+C".into()),
-            (Action::BoxOp(BoxOp::Cut), "Cut      Ctrl+X".into()),
-            (Action::BoxOp(BoxOp::Fill(m)), format!("Fill {name}")),
-            (Action::BoxOp(BoxOp::Repaint(m)), format!("Repaint {name}")),
-            (Action::BoxOp(BoxOp::Delete), format!("Delete   {}", e.bindings.describe(action::DELETE_BOX))),
-            (Action::Equip(Tool::Stamp), "Place the copy".into()),
-            (Action::Rotate, "Turn     Ctrl+R".into()),
-            (Action::Mirror, "Mirror   Ctrl+M".into()),
-        ];
-        for (i, (a, label)) in rows.into_iter().enumerate() {
-            self.button(c, [124 + (i % 2) as i32 * 177, 107 + (i / 2) as i32 * 27, 170, 23], a, &label, false);
-        }
-        c.text(124, 255, 1, &shorten(&e.status, 43), MUTED);
-    }
-
-    /// A value with a step down on its left, a step up on its right and a
-    /// bar for how far along it is.
-    fn dial(&mut self, c: &mut Canvas, [x, y, w, h]: [i32; 4], d: Dial, e: &Engine) {
-        let (label, share) = e.dial(d);
-        c.rect([x, y + 1, w, h], LINE);
-        c.rect([x, y, w, h - 1], TILE);
-        c.rect([x + 20, y + h - 4, w - 40, 2], LINE);
-        c.rect([x + 20, y + h - 4, ((w - 40) as f32 * share.clamp(0.0, 1.0)).round() as i32, 2], MUTED);
-        for (bx, sign, up) in [(x, "-", false), (x + w - 18, "+", true)] {
-            if self.register(c, [bx, y, 18, h - 1], Action::Dial(d, up)) {
-                c.rect([bx, y, 18, h - 1], MINT);
-            }
-            c.text(bx + 5, y + (h - 8) / 2, 1, sign, INK);
-        }
-        c.text(x + 22, y + (h - 12) / 2, 1, &label, INK);
-    }
-}
-
 impl Engine {
     /// A settings value as text, and how far along its range it is.
     fn dial(&self, d: Dial) -> (String, f32) {
-        let percent = |name: &str, v: f32| (format!("{name} {:.0}%", v * 100.0), v);
+        let percent = |name: &str, v: f32| (format!("{} {:.0}%", self.ui_text(name), v * 100.0), v);
         match d {
             Dial::Volume => percent("Volume", self.volume),
             Dial::Music => percent("Music", self.sound.music_volume),
@@ -1577,20 +1149,20 @@ impl Engine {
             Dial::Clouds => percent("Clouds", self.settings.clouds),
             Dial::Look => {
                 let v = self.controls.look_speed / 0.0025;
-                (format!("Look {v:.1}x"), (v - 0.2) / 2.8)
+                (format!("{} {v:.1}x", self.ui_text("Look")), (v - 0.2) / 2.8)
             }
             Dial::Fov => {
                 let v = self.camera.fov_y.to_degrees();
-                (format!("View {v:.0} deg"), (v - 40.0) / 70.0)
+                (format!("{} {v:.0} {}", self.ui_text("View"), self.ui_text("deg")), (v - 40.0) / 70.0)
             }
-            Dial::FlySpeed => (format!("Fly {:.0} m/s", self.controls.fly_speed), (self.controls.fly_speed - 2.0) / 18.0),
+            Dial::FlySpeed => (format!("{} {:.0} m/s", self.ui_text("Fly"), self.controls.fly_speed), (self.controls.fly_speed - 2.0) / 18.0),
             Dial::Hour => {
                 let h = self.day.map_or(papinvox_render::DEFAULT_HOUR, |v| v.hour);
-                (format!("Hour {h:.0}"), h / 24.0)
+                (format!("{} {h:.0}", self.ui_text("Hour")), h / 24.0)
             }
             Dial::Autosave => {
                 let v = self.saves.autosave_minutes;
-                (if v > 0.0 { format!("Autosave {v} min") } else { "Autosave Off".into() }, v / 15.0)
+                (if v > 0.0 { format!("{} {v} {}", self.ui_text("Autosave"), self.ui_text("min")) } else { "Autosave Off".into() }, v / 15.0)
             }
         }
     }
@@ -1736,6 +1308,61 @@ mod tests {
     }
 
     #[test]
+    fn belt_shortcuts_follow_the_pointer_or_focus_and_restore_the_block() {
+        let mut e = scene();
+        e.open_menu(Page::Tools);
+        e.frame(&mut (), 0.0);
+        let axe = e.menu.hits.iter().position(|h| h.0 == Action::Equip(Tool::Axe)).unwrap();
+        let [x, y, w, h] = e.menu.hits[axe].1;
+        e.menu_pointer(Some(Vec2::new(x + w * 0.5, y + h * 0.5)));
+        assert!(e.menu_key(&mut (), KeyCode::Digit2, true));
+        assert_eq!(e.field.pins[1], Some(Tool::Axe));
+        assert!(e.paused());
+        e.menu_pointer(None);
+        e.menu.focus = Some(axe);
+        e.menu_key(&mut (), KeyCode::Digit4, true);
+        assert_eq!(e.field.pins[1], None);
+        assert_eq!(e.field.pins[3], Some(Tool::Axe));
+        e.menu_key(&mut (), KeyCode::Digit4, true);
+        assert_eq!(e.field.pins[3], None);
+        e.menu_key(&mut (), KeyCode::Digit4, true);
+        e.resume_menu();
+        e.action(&mut (), action::MATERIALS[3], true);
+        assert_eq!(e.tool(), Tool::Axe);
+        e.open_menu(Page::Inventory);
+        e.menu_key(&mut (), KeyCode::Digit4, true);
+        let block = e.controls.materials[12];
+        click(&mut e, Action::Material(12));
+        assert_eq!(e.field.pins[3], None);
+        assert_eq!(e.controls.materials[3], block);
+        assert_eq!(e.tool(), Tool::Build);
+        e.action(&mut (), action::MATERIALS[3], true);
+        assert_eq!(e.material_in_hand(), block);
+    }
+
+    #[test]
+    fn menu_scrolling_stops_at_the_last_page_and_leaves_the_brush_alone() {
+        let mut e = scene();
+        e.controls.materials.resize(BAR_SLOTS * 5, ids::GRASS);
+        e.open_menu(Page::Inventory);
+        for (dy, page) in [(-0.5, 0), (-0.5, 1), (-2., 1), (1., 0)] {
+            e.frame(&mut (), 0.0);
+            e.menu_scroll(&mut (), dy);
+            assert_eq!(e.menu.spread, page);
+        }
+        assert_eq!(e.input.wheel, 0.);
+    }
+
+    #[test]
+    fn menu_language_takes_the_chosen_side_even_on_a_second_click() {
+        let mut e = scene();
+        for language in [Language::Turkish, Language::Turkish, Language::English] {
+            click(&mut e, Action::Language(language));
+            assert!(e.language() == language);
+        }
+    }
+
+    #[test]
     fn inventory_and_tools_equip_without_sending_the_menu_click_to_the_world() {
         let mut e = scene();
         e.frame(&mut (), 0.0);
@@ -1752,6 +1379,7 @@ mod tests {
         assert!(e.history.is_empty());
         e.menu_key(&mut (), KeyCode::Escape, true);
         click(&mut e, Action::Page(Page::Tools));
+        click(&mut e, Action::Page(Page::Workshop));
         click(&mut e, Action::Equip(Tool::Ignite));
         assert!(!e.paused());
         e.mouse(&mut (), MouseButton::Left, true);
@@ -1839,6 +1467,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = scene();
         e.saves.dir = Some(dir.clone());
+        e.set_setting("ui.language", "en");
         click(&mut e, Action::Page(Page::Saves));
         click(&mut e, Action::NewSlot);
         assert_eq!(e.menu.naming.as_deref(), Some("Save 1"));
@@ -1867,6 +1496,13 @@ mod tests {
     }
 }
 
+impl Engine {
+    pub(crate) fn loading_page(&mut self, steps: &[(&str, LoadStep)], seconds: f32) {
+        let lang = self.language();
+        art::loading(&mut self.ui, steps, seconds, lang);
+    }
+}
+
 /// A step of the loading screen (see [`draw_loading`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadStep {
@@ -1875,40 +1511,7 @@ pub enum LoadStep {
     Later,
 }
 
-/// The loading screen in the pause menu's style over the whole of `ui`:
-/// the steps in order, each done, under way or still to come, and how
-/// long it has been loading. It covers the frame (nothing is drawn under it).
+/// A landscape with the current load step and overall progress.
 pub fn draw_loading(ui: &mut Ui, steps: &[(&str, LoadStep)], seconds: f32) {
-    let (width, height) = (ui.size.0 as f32, ui.size.1 as f32);
-    let fit = (width / 500.0).min(height / 284.0);
-    let unit = if fit >= 1.0 { fit.floor().min(4.0) } else { fit.max(0.1) };
-    ui.rect(0.0, 0.0, width, height, [0.045, 0.085, 0.08, 1.0]);
-    let (w, h) = (300, 64 + 16 * steps.len() as i32);
-    let mut c = Canvas { x: ((width - w as f32 * unit) / 2.0).floor(), y: ((height - h as f32 * unit) / 2.0).floor(), unit, ui };
-    c.rect([4, 5, w, h], [0.035, 0.055, 0.045, 0.65]);
-    c.rect([0, 0, w, h], INK);
-    c.rect([2, 36, w - 4, h - 38], PAPER);
-    c.cube(10, 5, 12, ids::GRASS);
-    c.text(43, 10, 2, "PapinVox", LIGHT);
-    c.text(w - 76, 15, 1, "LOADING", LIGHT);
-    // a bar by the steps done, half of the one under way
-    let done = steps.iter().filter(|s| s.1 == LoadStep::Done).count() as f32;
-    let now = steps.iter().any(|s| s.1 == LoadStep::Now);
-    let n = steps.len().max(1) as f32;
-    let full = (w - 24) as f32;
-    let bar = ((done + if now { 0.5 } else { 0.0 }) / n * full) as i32;
-    c.rect([12, 46, w - 24, 6], LINE);
-    c.rect([12, 46, bar.max(2), 6], MINT);
-    for (i, (label, step)) in steps.iter().enumerate() {
-        let y = 62 + 16 * i as i32;
-        let (mark, color) = match step {
-            LoadStep::Done => ("+", MUTED),
-            LoadStep::Now => (">", INK),
-            LoadStep::Later => (" ", LINE),
-        };
-        c.text(14, y, 1, mark, if *step == LoadStep::Now { GOLD } else { color });
-        c.text(26, y, 1, label, color);
-    }
-    let secs = format!("{seconds:.0} s");
-    c.text(w - 12 - 8 * secs.len() as i32, h - 14, 1, &secs, MUTED);
+    art::loading(ui, steps, seconds, Language::system());
 }

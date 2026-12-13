@@ -29,11 +29,12 @@ use crate::pad::PadButton;
 use crate::Game;
 mod actions;
 mod exterior;
+mod fieldwork;
 mod menu;
 mod regions;
 mod shapes;
-pub use menu::{draw_loading, LoadStep, MenuPanel};
-use menu::{Menu, Tool};
+use menu::Menu;
+pub use menu::{draw_loading, LoadStep, MenuPanel, Page as MenuPage, Tool};
 
 /// Grass stays bent behind the player this long, seconds.
 const TRAIL_S: f32 = 2.0;
@@ -338,6 +339,7 @@ pub struct Engine {
     /// [`Game::frame`]; draw into it there.
     pub ui: Ui,
     menu: Menu,
+    field: fieldwork::FieldKit,
     /// Show the game's performance overlay when available.
     pub diagnostics: bool,
     /// Sounds waiting to be played; the window layer takes them after each
@@ -579,6 +581,7 @@ impl Engine {
             status: String::new(),
             ui: Ui::default(),
             menu: Menu::default(),
+            field: fieldwork::FieldKit::default(),
             diagnostics: false,
             sounds: Vec::new(),
             volume: 0.8,
@@ -866,7 +869,7 @@ impl Engine {
             KeyCode::KeyC => match self.selection {
                 [Some(a), Some(b)] => match self.copy(a, b) {
                     Some(p) => {
-                        self.status = format!("copied {} × {} × {} cells", p.size.x, p.size.y, p.size.z);
+                        self.status = format!("{}   {} x {} x {} {}", self.ui_text("Copied"), p.size.x, p.size.y, p.size.z, self.ui_text("cells"));
                         self.clipboard = Some(p);
                     }
                     None => self.status = "nothing to copy there (or the box is too large)".into(),
@@ -958,7 +961,9 @@ impl Engine {
     /// commands and the game's own data ([`Game::save_data`]).
     /// [`Engine::load`] reads it back.
     pub fn save<G: Game>(&self, game: &G) -> Vec<u8> {
-        papinvox_core::save::write_checkpoint_with(&self.sim, &self.origin, &game.save_data())
+        let data = game.save_data();
+        let data = if game.save_player() { self.pack_player(&data) } else { data };
+        papinvox_core::save::write_checkpoint_with(&self.sim, &self.origin, &data)
     }
 
     /// Load a checkpoint written by [`Engine::save`] for this world. A save
@@ -970,11 +975,14 @@ impl Engine {
         if !papinvox_core::save::same_scene(&p, &self.origin) {
             return Err(format!("the save belongs to another world (seed {}, {} chunks, {:?})", p.seed, p.chunks, p.scene));
         }
-        let (sim, info) = papinvox_core::save::read_checkpoint_with(bytes, Some((&mut self.sim.world, &self.origin)))?;
+        let (sim, mut info) = papinvox_core::save::read_checkpoint_with(bytes, Some((&mut self.sim.world, &self.origin)))?;
         // a generated world loads over the running one: only the chunks that
         // differ go to the GPU; a stored one is rebuilt
         let fresh = (self.origin.scene != Scene::Stored).then(|| info.fresh.clone());
         self.replace_sim(sim, fresh);
+        if game.save_player() {
+            self.unpack_player(&mut info.game_data);
+        }
         game.load_data(self, &info.game_data);
         Ok(info)
     }
@@ -1011,12 +1019,15 @@ impl Engine {
                 | Command::Undo { op_id, .. }
                 | Command::Object { op_id, .. }
                 | Command::Explode { op_id, .. }
+                | Command::Stroke { op_id, .. }
                 | Command::Launch { op_id, .. }
                 | Command::Stamp { op_id, .. } => Some(op_id),
                 Command::Push { .. }
                 | Command::Hold { .. }
                 | Command::Throw { .. }
                 | Command::Ignite { .. }
+                | Command::Row { .. }
+                | Command::Tow { .. }
                 | Command::Crosscut { .. }
                 | Command::Pump { .. }
                 | Command::SprayWater { .. }
@@ -1025,6 +1036,8 @@ impl Engine {
             .max()
             .unwrap_or(0)
             + 1;
+        self.end_ride();
+        self.field = fieldwork::FieldKit::default();
         self.history.clear();
         self.edits.clear();
         self.anchor = None;
@@ -1440,9 +1453,13 @@ impl Engine {
     // Reuse the worker's input on the next window shift. Cloning the
     // entire editable world on the frame thread would interrupt flight.
     fn sync_lod_source(&mut self, dirty: &[IVec3]) {
-        if let Some(source) = &mut self.lod_source {
+        Self::copy_lod_source(&mut self.lod_source, &self.sim.world, dirty);
+    }
+
+    fn copy_lod_source(source: &mut Option<World>, world: &World, dirty: &[IVec3]) {
+        if let Some(source) = source {
             for &b in dirty {
-                source.put_brick(b, self.sim.world.brick(b).cloned().unwrap_or(papinvox_core::world::Brick::Empty));
+                source.put_brick(b, world.brick(b).cloned().unwrap_or(papinvox_core::world::Brick::Empty));
             }
         }
     }
@@ -1492,8 +1509,9 @@ impl Engine {
             && self.held.is_none()
             && !self.throw_click
             && !self.ctrl_held()
+            && !self.aboard()
             && self.menu.tool.repeats()
-            && self.sim.tick >= self.last_edit_tick + u64::from(self.controls.edit_repeat_ticks.max(1))
+            && self.sim.tick >= self.last_edit_tick + self.menu.tool.repeat_delay(self.controls.edit_repeat_ticks)
         {
             if self.action_held(action::DIG) {
                 self.apply_equipped(true);
@@ -1502,15 +1520,17 @@ impl Engine {
             }
         }
         game.tick(self);
-        if self.controls.movement {
+        self.field_tick();
+        if self.controls.movement && !self.aboard() {
             self.movement(DT as f32);
         }
         self.carry();
         self.follow_land();
         let changes = self.sim.step();
+        self.field_feedback(&changes);
         for &(at, drain, units) in &self.sim.pumped {
             let litres = units as f32 / f32::from(papinvox_core::water::UNIT);
-            self.status = format!("{} {litres:.1} L", if drain { "Drained" } else { "Poured" });
+            self.status = format!("{} {litres:.1} L", self.ui_text(if drain { "Drained" } else { "Poured" }));
             let mut surface = at;
             while !drain && surface.y - at.y < 20 * papinvox_core::res() && self.sim.world.material(surface) == ids::WATER {
                 surface.y += 1;
@@ -1590,13 +1610,39 @@ impl Engine {
             // changed outside a tick (a load, a game's own edit): not known
             let change = change.unwrap_or_default();
             self.upload_change = Some(self.upload_change.map_or(change, |c| c.max(change)));
-            let up = self.grid.update(&self.sim.world, &dirty);
-            self.uploads.push(up);
             self.track_outside(&dirty);
         }
-        self.track_lod(&dirty);
+        // A detached crown changes thousands of bricks at once. Both
+        // mirrors only read the finished tick and write separate buffers.
         let mut ready = self.sim.take_ready_bricks();
-        if let Some(up) = self.grid.set_bodies_prepared(&self.sim.bodies, &mut ready) {
+        let large = dirty.len() >= 1024;
+        let fine = |grid: &mut GpuGrid, world: &World| {
+            if large && !ready.is_empty() {
+                grid.update_for_detach(world, &dirty)
+            } else {
+                grid.update(world, &dirty)
+            }
+        };
+        let parallel = large && self.lod_job.is_none();
+        if let Some(lod) = self.lod.as_mut().filter(|_| parallel).and_then(std::sync::Arc::get_mut) {
+            let world = &self.sim.world;
+            let source = &mut self.lod_source;
+            let (up, levels) = std::thread::scope(|scope| {
+                let coarse = scope.spawn(|| {
+                    Self::copy_lod_source(source, world, &dirty);
+                    lod.update(world, &dirty)
+                });
+                (fine(&mut self.grid, world), coarse.join().expect("level update"))
+            });
+            self.uploads.push(up);
+            self.lod_uploads.extend(levels);
+        } else {
+            if !dirty.is_empty() {
+                self.uploads.push(fine(&mut self.grid, &self.sim.world));
+            }
+            self.track_lod(&dirty);
+        }
+        if let Some(up) = self.grid.set_scene(&self.sim.bodies, &self.field.props, &mut ready) {
             self.uploads.push(up);
         }
     }
@@ -1615,7 +1661,7 @@ impl Engine {
             self.camera.yaw += s.x;
             self.camera.pitch = (self.camera.pitch + s.y).clamp(-1.55, 1.55);
         }
-        if self.input.wheel != 0.0 {
+        if self.input.wheel != 0.0 && !self.field_wheel(self.input.wheel) {
             let cpm = Self::cells_per_metre();
             if let (Some((_, dist)), true) = (&mut self.held, self.controls.carrying) {
                 *dist = (*dist + self.input.wheel * 0.25 * cpm).clamp(0.9 * cpm, 4.0 * cpm);
@@ -1655,13 +1701,15 @@ impl Engine {
             }
             self.settings.sun_dir = papinvox_render::sun_at(day.hour);
         }
+        self.ride_camera();
         self.update_targeting();
         self.settings.crosshair = false;
         self.settings.hotbar = None;
         self.ui.begin(self.gpu_info.output_size);
         game.frame(self, dt);
+        self.refresh_props();
         if self.paused() {
-            self.draw_menu(game);
+            self.draw_menu(game, dt);
         } else {
             self.draw_equipment();
             self.draw_message(dt);
@@ -1730,7 +1778,7 @@ impl Engine {
         self.controls.pause_menu && !self.input.captured
     }
 
-    /// The latest [`Engine::status`] at the bottom left, fading out.
+    /// The latest [`Engine::status`] above the tool hints, fading out.
     fn draw_message(&mut self, dt: f32) {
         if self.status != self.message.0 {
             self.message = (self.status.clone(), 0.0);
@@ -1740,12 +1788,14 @@ impl Engine {
             return;
         }
         let a = (MESSAGE_S - self.message.1).clamp(0.0, 1.0);
+        let message = self.language().text(&self.message.0);
         let ui = &mut self.ui;
-        let lh = ui.line_height();
-        // above the hotbar's row
-        let y = ui.size.1 as f32 - 5.5 * lh;
-        let x = 2.0 * lh;
-        ui.text(x, y, [1.0, 0.95, 0.8, a], &self.message.0);
+        let scale = (ui.size.1 as f32 / 360.).floor().clamp(1., 4.);
+        let width = (Ui::label_width(message, false) as f32 + 16.) * scale;
+        let x = ((ui.size.0 as f32 - width) * 0.5).round();
+        let y = ui.size.1 as f32 * 0.70;
+        ui.rect(x, y, width, 17. * scale, [0.028, 0.10, 0.12, 0.83 * a]);
+        ui.label(x + 8. * scale, y + 5. * scale, scale, [1., 0.95, 0.82, a], message, false);
     }
 
     fn ignite_target(&mut self) {
@@ -1828,7 +1878,7 @@ impl Engine {
         let Some(b) = self.sim.bodies.iter().find(|b| b.id == id) else { return };
         let kg = b.mass.mass_kg;
         if kg > papinvox_core::physics::HOLD_MAX_KG * 8.0 {
-            self.status = format!("too heavy ({kg:.0} kg)");
+            self.status = format!("{} ({kg:.0} kg)", self.ui_text("Too heavy"));
             return;
         }
         // far enough ahead that it does not touch the player
@@ -1857,8 +1907,8 @@ impl Engine {
 
     /// Cast once for both the brush footprint and the shorter pickup outline.
     fn update_targeting(&mut self) {
-        let editing = self.controls.editing && !self.paused();
-        let highlight = (self.controls.carrying || self.controls.editing) && !self.paused() && self.held.is_none();
+        let editing = self.controls.editing && !self.paused() && !self.aboard();
+        let highlight = (self.controls.carrying || self.controls.editing) && !self.paused() && self.held.is_none() && !self.aboard();
         let reach = if editing { self.controls.reach_m } else { 0.0 };
         let reach = if highlight { reach.max(3.5) } else { reach };
         let (terrain, body) = if reach > 0.0 { (self.pick(reach), self.pick_body(reach)) } else { (None, None) };
@@ -2055,6 +2105,7 @@ impl Engine {
         let run = k(action::RUN);
         let cpm = Self::cells_per_metre();
         let held = self.held.map(|h| h.0);
+        let lift = self.climbing_velocity();
         if let Some(pl) = &mut self.player {
             let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
             self.sim.player_crouch_in(ground, pl, crouch);
@@ -2066,7 +2117,11 @@ impl Engine {
                 } else {
                     1.0
                 };
-            let wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * amount * speed * cpm;
+            let mut wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * amount * speed * cpm;
+            if let Some(pull) = lift {
+                wish = (pull.with_y(0.0) + wish * 0.42).clamp_length_max(11.0 * cpm);
+                pl.vel.y = pull.y;
+            }
             let (was_ground, was_swimming, fall, before) = (pl.on_ground, pl.swimming, -pl.vel.y, pl.pos);
             self.sim.player_step_in(ground, pl, wish, jump, dt);
             // steps, jumps, landings and getting into water, heard at the feet

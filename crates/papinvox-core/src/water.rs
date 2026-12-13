@@ -892,10 +892,31 @@ impl Water {
         ok
     }
 
+    pub(crate) fn near_water(&self, lo: IVec3, hi: IVec3) -> bool {
+        let (c0, c1) = (Self::chunk_of(lo).0, Self::chunk_of(hi).0);
+        let n = (c1 - c0 + IVec3::ONE).as_i64vec3().element_product();
+        if n <= self.chunks.len() as i64 {
+            (c0.z..=c1.z).any(|z| (c0.y..=c1.y).any(|y| (c0.x..=c1.x).any(|x| self.chunks.contains_key(&IVec3::new(x, y, z)))))
+        } else {
+            self.chunks.keys().any(|c| c.cmpge(c0).all() && c.cmple(c1).all())
+        }
+    }
+
     /// React to an accepted world change (edit, undo, detachment): refresh the
     /// geometry, wake the region, displace water out of cells that filled up and
     /// count placed WATER as a source.
     pub fn on_world_change(&mut self, world: &World, cs: &ChangeSet) {
+        // A large canopy has hundreds of thousands of solid runs. Reject
+        // the dry case on conservative brick bounds before expanding them.
+        // A placed source still matters in a world without any water.
+        if cs.runs.len() > 512 && !cs.bricks.is_empty() {
+            let (lo, hi) = cs.bricks.iter().fold((IVec3::MAX, IVec3::MIN), |(lo, hi), &b| (lo.min(b), hi.max(b)));
+            let lo = wcell(lo * BRICK) - IVec3::ONE;
+            let hi = wcell(hi * BRICK + IVec3::splat(BRICK - 1)) + IVec3::ONE;
+            if !self.near_water(lo, hi) && !cs.runs.iter().any(|r| r.old == WATER || r.new == WATER) {
+                return;
+            }
+        }
         // each run touches a range of water cells along x: collect those ranges
         // (y, z, first x, last x, water involved), merge equal ones (the cell
         // rows of one water row mostly give the same range), then expand and
@@ -923,14 +944,7 @@ impl Water {
         if !ranges.is_empty() && !ranges.iter().any(|r| r.4) {
             let lo = ranges.iter().fold(IVec3::MAX, |a, r| a.min(IVec3::new(r.2, r.0, r.1))) - IVec3::ONE;
             let hi = ranges.iter().fold(IVec3::MIN, |a, r| a.max(IVec3::new(r.3, r.0, r.1))) + IVec3::ONE;
-            let (c0, c1) = (Self::chunk_of(lo).0, Self::chunk_of(hi).0);
-            let n = (c1 - c0 + IVec3::ONE).as_i64vec3().element_product();
-            let wet = if n <= self.chunks.len() as i64 {
-                (c0.z..=c1.z).any(|z| (c0.y..=c1.y).any(|y| (c0.x..=c1.x).any(|x| self.chunks.contains_key(&IVec3::new(x, y, z)))))
-            } else {
-                self.chunks.keys().any(|c| c.cmpge(c0).all() && c.cmple(c1).all())
-            };
-            if !wet {
+            if !self.near_water(lo, hi) {
                 return;
             }
         }
@@ -1679,6 +1693,18 @@ mod tests {
 
     /// Placing a block into a full closed reservoir is refused before
     /// anything changes; with room left the water is displaced and conserved.
+    #[test]
+    fn a_large_mostly_dry_edit_can_still_start_a_pool() {
+        let mut world = World::with_chunks(IVec3::splat(2));
+        let mut water = Water::new();
+        let mut cells: Vec<_> = (0..1024).map(|i| (IVec3::new(i % 32 * 2, i / 32, 0), crate::material::ids::STONE)).collect();
+        cells.push((IVec3::splat(32), WATER));
+        let cs = world.write_cells(&cells);
+        assert!(cs.runs.len() > 512);
+        water.on_world_change(&world, &cs);
+        assert_eq!(water.total, i64::from(UNIT));
+    }
+
     #[test]
     fn placement_displaces_or_is_refused() {
         let room = (IVec3::new(8, 8, 8), IVec3::new(24, 24, 24));

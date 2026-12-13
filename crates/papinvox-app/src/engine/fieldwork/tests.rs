@@ -1,0 +1,363 @@
+use super::*;
+
+fn valley(pond: bool) -> Engine {
+    let mut w = World::with_chunks(IVec3::new(4, 2, 3));
+    w.fill_box(IVec3::ZERO, IVec3::new(128, 17, 96), ids::DIRT);
+    w.fill_box(IVec3::new(0, 17, 0), IVec3::new(128, 18, 96), ids::GRASS);
+    if pond {
+        w.fill_box(IVec3::new(12, 3, 10), IVec3::new(118, 18, 88), ids::WATER);
+    }
+    let mut e = Engine::new(w).unwrap();
+    e.input.captured = true;
+    e.gpu_info.output_size = (1280, 720);
+    e.camera = Camera::look_at(Vec3::new(13.5, 34.0, 42.5), Vec3::new(45.5, 17.5, 42.5), 67.0);
+    e
+}
+
+fn tap(e: &mut Engine, b: MouseButton) {
+    e.mouse(&mut (), b, true);
+    e.mouse(&mut (), b, false);
+    e.step(&mut ());
+}
+
+fn point(e: &mut Engine, at: IVec3) {
+    let p = at.as_vec3() + Vec3::splat(0.5);
+    e.camera = Camera::look_at(p + Vec3::new(0.01, 29.0, 0.01), p, 67.0);
+}
+
+#[test]
+fn earth_moves_material_and_swaps_back_to_the_previous_tool() {
+    let mut e = valley(false);
+    let top = IVec3::new(63, 17, 48);
+    point(&mut e, top);
+    e.equip_tool(Tool::Earth);
+    let before = e.sim.world.material_counts();
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), 1);
+    assert_eq!(e.sim.world.material(top), AIR);
+    assert_eq!(e.sim.world.material_counts(), before);
+    assert!(e.surface_y(63, 48).unwrap() < 17);
+    assert!((71..75).any(|x| e.surface_y(x, 48).unwrap() > 17));
+    tap(&mut e, MouseButton::Right);
+    assert_eq!(e.history.len(), 2);
+    assert_eq!(e.sim.world.material_counts(), before);
+    assert!(e.surface_y(63, 48).unwrap() >= 17);
+    e.equip_tool(Tool::Axe);
+    e.key(&mut (), KeyCode::KeyR, true);
+    assert_eq!(e.tool(), Tool::Earth);
+    e.key(&mut (), KeyCode::KeyR, false);
+    e.mouse(&mut (), MouseButton::Middle, true);
+    e.mouse(&mut (), MouseButton::Middle, false);
+    e.select_material(1);
+    assert_eq!(e.tool(), Tool::Build);
+}
+
+#[test]
+fn axe_fells_a_planted_tree_but_will_not_dig_the_ground() {
+    let mut e = valley(false);
+    let top = IVec3::new(64, 17, 48);
+    point(&mut e, top);
+    e.equip_tool(Tool::Axe);
+    tap(&mut e, MouseButton::Right);
+    assert!(e.history.is_empty());
+    e.equip_tool(Tool::Grove);
+    // Stand clear of the canopy.
+    let aim = top.as_vec3() + Vec3::splat(0.5);
+    e.camera = Camera::look_at(aim + Vec3::new(0.02, 42.0, 0.02), aim, 68.0);
+    tap(&mut e, MouseButton::Left);
+    assert!(timber(e.sim.world.material(top + IVec3::Y * 5)));
+    e.equip_tool(Tool::Axe);
+    let face = top.as_vec3() + Vec3::new(0.5, 6.5, 0.5);
+    e.camera = Camera::look_at(face - Vec3::X * 18.0, face, 68.0);
+    tap(&mut e, MouseButton::Right);
+    for _ in 0..30 {
+        if !e.sim.bodies.is_empty() {
+            break;
+        }
+        e.step(&mut ());
+    }
+    assert_eq!(e.sim.world.material(top + IVec3::Y * 6), AIR);
+    assert_eq!(e.sim.world.material(top), ids::GRASS);
+    assert!(e.sim.bodies.iter().any(|b| b.solid > 500), "a connected crown must fall");
+}
+
+#[test]
+fn bridge_spans_two_banks_undoes_as_one_and_does_not_replace_a_house() {
+    let mut e = valley(true);
+    e.equip_tool(Tool::Bridge);
+    let a = IVec3::new(10, 17, 25);
+    let b = IVec3::new(119, 17, 47);
+    let before = e.sim.world.material_counts();
+    for p in [a, b] {
+        point(&mut e, p);
+        tap(&mut e, MouseButton::Left);
+    }
+    assert_eq!(e.history.len(), 1, "{}", e.status);
+    assert_eq!(e.sim.world.material(IVec3::new(64, 20, 36)), AIR, "the hull needs clearance below the arch");
+    assert!(timber(e.sim.world.material(IVec3::new(64, 28, 36))));
+    e.undo_last();
+    e.step(&mut ());
+    assert_eq!(before, e.sim.world.material_counts());
+    let obstacle = IVec3::new(64, 28, 36);
+    e.edit(EditShape::Box { min: obstacle, max: obstacle + IVec3::ONE }, ids::BRICK);
+    e.step(&mut ());
+    for p in [a, b] {
+        point(&mut e, p);
+        tap(&mut e, MouseButton::Left);
+    }
+    assert_eq!(e.sim.world.material(obstacle), ids::BRICK);
+    assert_eq!(e.sim.world.material(IVec3::new(63, 28, 36)), AIR);
+    assert_eq!(e.field.bridge, Some(a));
+    tap(&mut e, MouseButton::Right);
+    assert_eq!(e.field.bridge, None);
+}
+
+#[test]
+fn skiff_launch_board_steer_brake_and_leave() {
+    let mut e = valley(true);
+    e.equip_tool(Tool::Skiff);
+    tap(&mut e, MouseButton::Left);
+    assert!(e.aboard(), "{}", e.status);
+    let first = e.vessel().unwrap().com_world();
+    let heading = e.vessel().unwrap().bow();
+    assert!(heading.x > 0.99);
+    e.key(&mut (), KeyCode::KeyW, true);
+    for i in 0..85 {
+        if i == 49 {
+            e.key(&mut (), KeyCode::KeyD, true);
+        }
+        e.step(&mut ());
+    }
+    e.key(&mut (), KeyCode::KeyD, false);
+    e.key(&mut (), KeyCode::KeyW, false);
+    let b = e.vessel().unwrap();
+    let speed = b.linvel.length();
+    assert!(b.com_world().x > first.x + 5.0);
+    assert!(b.bow().z > 0.1);
+    assert!(e.camera.pos.distance(b.com_world()) < 60.0);
+    e.key(&mut (), KeyCode::Space, true);
+    for _ in 0..50 {
+        e.step(&mut ());
+    }
+    e.key(&mut (), KeyCode::Space, false);
+    assert!(e.vessel().unwrap().linvel.length() < speed);
+    let remaining = e.sim.bodies.len();
+    tap(&mut e, MouseButton::Right);
+    assert!(!e.aboard());
+    let pos = e.sim.bodies[0].com_world();
+    e.camera = Camera::look_at(pos + Vec3::new(1.0, 17.0, 12.0), pos, 65.0);
+    tap(&mut e, MouseButton::Right);
+    assert!(e.aboard(), "{}", e.status);
+    assert_eq!(e.sim.bodies.len(), remaining);
+    e.equip_tool(Tool::Earth);
+    assert!(!e.aboard());
+}
+
+#[test]
+fn four_launch_orientations_follow_the_tapered_end_and_dry_land_refuses() {
+    for i in 0..4 {
+        let p = Engine::skiff_plan(1).rotated_y(i);
+        let b = VoxelBody::from_world_cells(0, &p.cells_at(IVec3::ZERO));
+        assert_eq!(b.bow(), [Vec3::X, Vec3::NEG_Z, Vec3::NEG_X, Vec3::Z][i as usize]);
+    }
+    let mut e = valley(false);
+    e.equip_tool(Tool::Skiff);
+    tap(&mut e, MouseButton::Left);
+    assert!(e.sim.bodies.is_empty());
+    assert!(!e.aboard());
+}
+
+#[test]
+fn ropes_reel_loose_pieces_and_release_when_switching() {
+    let mut e = valley(false);
+    let cells: Vec<_> = (0..5).map(|x| (IVec3::new(42 + x, 18, 42), ids::LOG)).collect();
+    e.spawn_body(&cells);
+    e.camera = Camera::look_at(Vec3::new(8.5, 25.0, 42.5), Vec3::new(42.5, 18.5, 42.5), 70.0);
+    e.equip_tool(Tool::Rope);
+    tap(&mut e, MouseButton::Left);
+    assert!(e.field.rope.is_some());
+    e.input.wheel = 5.0;
+    e.frame(&mut (), 1.0 / 60.0);
+    for _ in 0..35 {
+        e.step(&mut ());
+    }
+    assert!(e.sim.bodies[0].com_world().x < 33.0);
+    e.equip_tool(Tool::Build);
+    assert!(e.field.rope.is_none());
+}
+
+#[test]
+fn waystone_checks_the_return_site_and_grappling_uses_the_walk_controller() {
+    let mut e = valley(false);
+    e.walk_at(28.0, 21.0);
+    e.equip_tool(Tool::Beacon);
+    let start = e.camera.pos;
+    tap(&mut e, MouseButton::Left);
+    e.walk_at(73.0, 21.0);
+    let min = start.floor().as_ivec3() - IVec3::splat(2);
+    e.edit(EditShape::Box { min, max: min + IVec3::splat(4) }, ids::STONE);
+    e.step(&mut ());
+    tap(&mut e, MouseButton::Right);
+    assert!(e.camera.pos.x > 65.0);
+    e.undo_last();
+    e.step(&mut ());
+    tap(&mut e, MouseButton::Right);
+    assert!(e.camera.pos.distance(start) < 1.0);
+    e.equip_tool(Tool::Hook);
+    e.camera = Camera::look_at(start, Vec3::new(92.0, 17.0, 21.0), 68.0);
+    tap(&mut e, MouseButton::Left);
+    for _ in 0..30 {
+        e.step(&mut ());
+    }
+    assert!(e.player.as_ref().unwrap().pos.x > 52.0);
+    tap(&mut e, MouseButton::Right);
+    assert!(e.field.hook.is_none());
+}
+
+#[test]
+fn a_post_and_a_sapling_fit_a_bank_without_replacing_it() {
+    for tool in [Tool::Lantern, Tool::Grove] {
+        let mut e = valley(false);
+        let p = IVec3::new(64, 17, 48);
+        let lip = p - IVec3::X + IVec3::Y;
+        e.edit(EditShape::Box { min: lip, max: lip + IVec3::ONE }, ids::DIRT);
+        e.step(&mut ());
+        let target = p.as_vec3() + Vec3::splat(0.5);
+        e.camera = Camera::look_at(target + Vec3::new(0.02, 42.0, 0.02), target, 68.0);
+        let before = e.sim.world.material_counts();
+        e.equip_tool(tool);
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.sim.world.material(lip), ids::DIRT);
+        assert_ne!(e.sim.world.material(p + IVec3::Y), AIR, "{tool:?} {}", e.status);
+        e.undo_last();
+        e.step(&mut ());
+        assert_eq!(e.sim.world.material_counts(), before);
+    }
+}
+
+#[test]
+fn planting_snaps_clear_of_a_flower_and_respects_the_eye() {
+    let mut e = valley(false);
+    let top = IVec3::new(64, 17, 48);
+    e.equip_tool(Tool::Grove);
+    point(&mut e, top);
+    tap(&mut e, MouseButton::Left);
+    assert!(e.history.is_empty(), "do not plant a crown through the camera");
+    let stem = top + IVec3::Y - IVec3::Z;
+    e.edit(EditShape::Box { min: stem, max: stem + IVec3::new(1, 4, 1) }, ids::STEM);
+    e.step(&mut ());
+    let aim = top.as_vec3() + Vec3::splat(0.5);
+    e.camera = Camera::look_at(aim + Vec3::new(0.02, 42.0, 0.02), aim, 67.0);
+    let snapped = e.landing().expect("nearest clear space");
+    assert_ne!(snapped, top);
+    assert!((snapped - top).length_squared() <= 4);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(stem), ids::STEM);
+    assert!(timber(e.sim.world.material(snapped + IVec3::Y)));
+}
+
+#[derive(Default)]
+struct Expedition(Vec<u8>);
+
+impl Game for Expedition {
+    fn save_player(&self) -> bool {
+        true
+    }
+    fn save_data(&self) -> Vec<u8> {
+        self.0.clone()
+    }
+    fn load_data(&mut self, _: &mut Engine, data: &[u8]) {
+        self.0 = data.to_vec();
+    }
+}
+
+#[test]
+fn player_roundtrip_keeps_feet_waystone_clock_and_game_payload() {
+    let mut e = valley(false);
+    e.walk_at(50., 51.);
+    e.equip_tool(Tool::Beacon);
+    tap(&mut e, MouseButton::Left);
+    let camp = e.camera.pos;
+    e.walk_at(18., 23.);
+    let mut d = Expedition(b"TR01abc".to_vec());
+    e.day = Some(DayNight::at(19.75));
+    e.settings.rain = 0.25;
+    e.camera.yaw = 0.45;
+    e.equip_tool(Tool::Earth);
+    e.field.radius_dm = 9;
+    e.controls.selected = 5;
+    let feet = e.player.as_ref().unwrap().pos;
+    let data = e.save(&d);
+    e.day = None;
+    e.settings.rain = 0.;
+    e.camera.yaw = 0.;
+    e.equip_tool(Tool::Build);
+    e.fly();
+    d.0.clear();
+    let info = e.load(&mut d, &data).unwrap();
+    assert_eq!(d.0, b"TR01abc");
+    assert_eq!(info.game_data, d.0);
+    assert_eq!(e.player.as_ref().unwrap().pos, feet);
+    assert_eq!(e.camera.yaw, 0.45);
+    assert_eq!(e.day.as_ref().unwrap().hour, 19.75);
+    assert_eq!(e.settings.rain, 0.25);
+    assert_eq!(e.controls.selected, 5);
+    assert_eq!(e.tool(), Tool::Earth);
+    assert_eq!(e.field.radius_dm, 9);
+    e.swap_tool();
+    assert_eq!(e.tool(), Tool::Beacon);
+    tap(&mut e, MouseButton::Right);
+    assert!(e.camera.pos.distance(camp) < 0.001);
+    let legacy = papinvox_core::save::write_checkpoint_with(&e.sim, &e.origin, b"TR01old");
+    e.load(&mut d, &legacy).unwrap();
+    assert_eq!(d.0, b"TR01old");
+    assert!(e.field.waypoint.is_none());
+}
+
+#[test]
+fn saved_belt_and_static_daylight_survive_new_world_settings() {
+    let mut e = valley(false);
+    let mut d = Expedition::default();
+    let sun = e.settings.sun_dir;
+    e.day = None;
+    e.controls.materials.swap(4, 11);
+    let chosen = e.controls.materials[4];
+    e.field.pins[2] = Some(Tool::Axe);
+    let data = e.save(&d);
+    e.controls.materials.swap(4, 11);
+    e.day = Some(DayNight::at(0.25));
+    e.settings.sun_dir = -Vec3::Y;
+    e.field.pins.fill(None);
+    e.load(&mut d, &data).unwrap();
+    assert!(e.day.is_none());
+    assert_eq!(e.settings.sun_dir, sun);
+    assert_eq!(e.controls.materials[4], chosen);
+    assert_eq!(e.field.pins[2], Some(Tool::Axe));
+    e.action(&mut d, action::MATERIALS[2], true);
+    assert_eq!(e.tool(), Tool::Axe);
+}
+
+#[test]
+fn reloading_a_boat_restores_its_seat_without_spawning_a_copy() {
+    let mut e = valley(true);
+    let mut d = Expedition::default();
+    e.equip_tool(Tool::Skiff);
+    tap(&mut e, MouseButton::Left);
+    e.zoom_ride(4.);
+    e.camera.yaw += 0.23;
+    e.ride_camera();
+    let id = e.vessel().unwrap().id;
+    let camera = e.camera.clone();
+    let saved = e.save(&d);
+    e.end_ride();
+    e.equip_tool(Tool::Lantern);
+    e.load(&mut d, &saved).unwrap();
+    assert_eq!(e.tool(), Tool::Skiff);
+    assert_eq!(e.vessel().unwrap().id, id);
+    assert_eq!(e.sim.bodies.len(), 1);
+    assert!(e.camera.pos.distance(camera.pos) < 0.01);
+    e.step(&mut d);
+    tap(&mut e, MouseButton::Right);
+    assert!(!e.aboard());
+    assert!(e.player.is_none());
+}

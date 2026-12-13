@@ -1507,15 +1507,34 @@ fn the_key_left_of_one_equips_the_next_tool() {
     }
     e.key(&mut (), KeyCode::Backquote, true);
     assert_eq!(e.status, "Water jet equipped");
-    // the stamp waits for a copy: past the box select back to the brush
-    for _ in 0..3 {
+    // The stamp waits for a copy. Cycle through the field pack and wrap
+    // to the brush, then visit the same tools in reverse with Shift.
+    let rest = [
+        "Blast",
+        "Box select",
+        "Earthshift",
+        "Grader",
+        "Path",
+        "Wildflowers",
+        "Wood axe",
+        "Sapling",
+        "Lantern",
+        "Footbridge",
+        "Skiff",
+        "Tow rope",
+        "Grapple",
+        "Waystone",
+        "Brush",
+    ];
+    for tool in rest {
         e.key(&mut (), KeyCode::Backquote, true);
+        assert_eq!(e.status, format!("{tool} equipped"));
     }
-    assert_eq!(e.status, "Brush equipped");
-    // with Shift, the one before
     e.key(&mut (), KeyCode::ShiftLeft, true);
-    e.key(&mut (), KeyCode::Backquote, true);
-    assert_eq!(e.status, "Box select equipped");
+    for tool in rest.into_iter().rev().skip(1) {
+        e.key(&mut (), KeyCode::Backquote, true);
+        assert_eq!(e.status, format!("{tool} equipped"));
+    }
 }
 
 /// Two clicks of a shape tool, looking straight down at (x, z) each time.

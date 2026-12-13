@@ -505,7 +505,7 @@ fn bench_fallen_tree(engine: &mut Engine, id: u64) {
 
 /// A repeatable large-tree cut and twenty grounded digs. Each measured
 /// frame includes one fixed tick, the CPU mirror, uploads and the GPU wait.
-pub(crate) fn play_tree() {
+pub(crate) fn play_tree(axe: bool) {
     let r = papinvox_core::res();
     let m = (10 * r) as f32;
     let mut app = App::with_params(GenParams::specimens(r, false));
@@ -516,6 +516,10 @@ pub(crate) fn play_tree() {
     let config = Config { looks: app.demo.looks_path.clone(), ..Default::default() };
     let mut off = papinvox_app::Offscreen::new(&mut app.e, (1920, 1080), &config).expect("tree benchmark adapter");
     println!("tree benchmark: {}, 1920x1080, {} cm", off.gfx.adapter_info.name, 100.0 * papinvox_core::voxel_size_m());
+    if axe {
+        axe_trip(&mut app, &mut off, cut, m);
+        return;
+    }
     let mut draw_tick = |app: &mut App| {
         let uploaded = off.gfx.renderer.uploads.total_bytes;
         let begin = Instant::now();
@@ -654,4 +658,82 @@ fn crown_at_ground(body: &papinvox_core::body::VoxelBody, poses: &[(Vec3, glam::
         let up = rot.inverse() * Vec3::Y;
         rows.iter().any(|(start, span)| pos.y + up.dot(*start) + up.x.min(0.0) * span <= height)
     })
+}
+
+/// Exercise the actual tool, hit test and frame scheduling. Frames keep
+/// drawing while a snapshot is busy. Unlike the deterministic edit bench,
+/// no step here blocks waiting for an unfinished support search.
+fn axe_trip(app: &mut App, off: &mut papinvox_app::Offscreen, cut: Vec3, m: f32) {
+    use papinvox_app::{MouseButton, Tool};
+    let e = &mut app.e;
+    e.camera = Camera::look_at(cut - Vec3::Z * 2.8 * m, cut, 68.);
+    e.equip_tool(Tool::Axe);
+    let frame = |e: &mut Engine, d: &mut Demo, off: &mut papinvox_app::Offscreen| {
+        off.draw_frame(e, d, 1., DT as f32);
+        off.gfx.device.poll(wgpu::Maintain::Wait);
+    };
+    for _ in 0..20 {
+        e.step(&mut app.demo);
+        frame(e, &mut app.demo, off);
+    }
+    println!("Axe contact: {:?}", e.pick(3.7).map(|h| (h.cell, h.material)));
+    let mut samples = vec![];
+    let mut peak = 0.;
+    let mut pending = 0;
+    let mut felled = false;
+    let mut steps = 0;
+    let start = Instant::now();
+    e.mouse(&mut app.demo, MouseButton::Right, true);
+    e.mouse(&mut app.demo, MouseButton::Right, false);
+    for n in 0..320 {
+        let begin = Instant::now();
+        if e.sim.step_ready() {
+            e.step(&mut app.demo);
+            steps += 1;
+        } else {
+            pending += 1;
+        }
+        let cpu = begin.elapsed().as_secs_f64() * 1000.;
+        let uploaded = off.gfx.renderer.uploads.total_bytes;
+        frame(e, &mut app.demo, off);
+        let wall = begin.elapsed().as_secs_f64() * 1000.;
+        samples.push(wall);
+        if cpu > peak {
+            peak = cpu;
+            let c = &e.sim.counters;
+            println!(
+                "Frame {n}: {:.2} ms (step {:.2}, upload {:.1} KiB), peak phases in ms: edit {:.2}, support {:.2}, water {:.2}, rigid {:.2}",
+                wall,
+                cpu,
+                (off.gfx.renderer.uploads.total_bytes - uploaded) as f64 / 1024.,
+                c.max_edit_us as f64 / 1000.,
+                c.max_support_us as f64 / 1000.,
+                c.max_water_us as f64 / 1000.,
+                c.max_rigid_us as f64 / 1000.
+            );
+        }
+        if !felled && e.sim.counters.detached_cells > 3000 {
+            println!(
+                "Axe: {} cells detached at step {steps}, frame {n}, {:.0} ms after input",
+                e.sim.counters.detached_cells,
+                start.elapsed().as_secs_f64() * 1000.
+            );
+            felled = true;
+            e.camera = Camera::look_at(cut + Vec3::new(4.5, 2., -6.) * m, cut + Vec3::Y * 2. * m, 67.);
+        }
+        if steps > 180 && e.sim.bodies.iter().all(|b| b.sleeping) {
+            break;
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    let p = |q: usize| samples[(samples.len() * q).div_ceil(100) - 1];
+    println!(
+        "Axe: {} frames, {pending} during background work, median {:.2}, p95 {:.2}, p99 {:.2}, worst {:.2} ms, longest step {peak:.2} ms",
+        samples.len(),
+        p(50),
+        p(95),
+        p(99),
+        p(100)
+    );
+    assert!(felled, "axe failed to fell the tree: {}", e.status);
 }

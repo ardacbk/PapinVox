@@ -462,15 +462,25 @@ impl Physics {
         // chunks covered by this pbrick (one at res 1)
         let c0 = (gb * BRICK * r).div_euclid(IVec3::splat(crate::world::CHUNK));
         let c1 = ((gb + IVec3::ONE) * BRICK * r - IVec3::ONE).div_euclid(IVec3::splat(crate::world::CHUNK));
+        // An air-only interior cannot contain an exposed solid, whatever
+        // its neighbours hold. Still mirror its revision: a later edit may
+        // add the first solid. Unloaded chunks are conservatively solid.
+        let mut empty = true;
         for z in c0.z..=c1.z {
             for y in c0.y..=c1.y {
                 for x in c0.x..=c1.x {
                     let c = IVec3::new(x, y, z);
                     if let Some(ch) = world.chunk(c) {
                         self.chunks.entry(key(c)).or_insert(ch.revision);
+                        empty &= ch.is_collapsed() && matches!(ch.brick(0), Brick::Empty);
+                    } else {
+                        empty = false;
                     }
                 }
             }
+        }
+        if empty {
+            return;
         }
         if r > 1 {
             // solid map of the pbrick plus a one-pcell border, then exposed pcells
@@ -621,8 +631,9 @@ impl Physics {
         }
         let mut touched: BTreeSet<(i32, i32, i32)> = BTreeSet::new();
         let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
+        let mirrored = near.values().any(|&v| v);
         for cs in changes {
-            for run in &cs.runs {
+            for run in if mirrored { &cs.runs[..] } else { &[] } {
                 if self.flexible_crowns && blocks_ray(run.old) == blocks_ray(run.new) {
                     continue;
                 }
@@ -1016,6 +1027,51 @@ impl Physics {
         if m <= HOLD_MAX_KG {
             let w = rb.angvel();
             rb.set_angvel(w * 0.8, true);
+        }
+    }
+
+    /// Advance the boat by an impulse at the centre of mass, leaving
+    /// heave, roll, current and collisions to the ordinary water solver.
+    pub(crate) fn row(&mut self, b: &VoxelBody, immersion: f32, throttle: i8, turn: i8, brake: bool) {
+        let Some(h) = self.handles.get(&b.id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        if immersion < 0.025 || (b.rot * Vec3::Y).y < 0.35 {
+            return;
+        }
+        let dt = crate::sim::DT as f32;
+        let bow = b.bow();
+        let right = bow.cross(Vec3::Y);
+        let v = rb.linvel();
+        let power = (immersion * 4.0).min(1.0);
+        let input = f32::from(throttle.clamp(-100, 100)) / 100.0;
+        let rudder = f32::from(turn.clamp(-100, 100)) / 100.0;
+        let drive = if brake { -v.dot(bow) * 10.0 } else { input * if input >= 0.0 { 10.5 } else { 6.0 } };
+        let acceleration = bow * drive.clamp(-14.0, 14.0) - right * (v.dot(right) * 4.0).clamp(-7.0, 7.0);
+        if acceleration.length_squared() > 0.0001 {
+            rb.apply_impulse(acceleration * (rb.mass() * dt * power), true);
+        }
+        let spin = rb.angvel();
+        let yaw = (-rudder * 1.9 - spin.y) * (8.0 * dt * power);
+        if yaw.abs() > 0.0001 {
+            rb.set_angvel(spin + Vec3::Y * yaw.clamp(-0.22, 0.22), true);
+        }
+    }
+
+    /// Pull only on the taut part of the line. The cap is a force, so
+    /// large loads accelerate less and cannot be snapped to the player.
+    pub(crate) fn tow(&mut self, id: u64, hand: Vec3, length_m: f32) {
+        let Some(h) = self.handles.get(&id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        let arm = hand * cell_m() - rb.center_of_mass();
+        let gap = arm.length() - length_m.clamp(0.5, 20.0);
+        if gap <= 0.0 || !gap.is_finite() {
+            return;
+        }
+        let dir = arm.normalize_or_zero();
+        let want = (gap * 6.0).min(6.0);
+        let impulse = ((want - rb.linvel().dot(dir)) * rb.mass()).clamp(0.0, 12500.0 * crate::sim::DT as f32);
+        if impulse > 0.0 {
+            rb.apply_impulse(dir * impulse, true);
         }
     }
 
@@ -1453,6 +1509,48 @@ mod tests {
             sim.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(4, 14, 40), max: IVec3::new(20, 40, 56) }, material: WATER });
         }
         sim
+    }
+
+    #[test]
+    fn paddling_moves_a_wet_board_and_the_brake_stops_it() {
+        let mut sim = channel(false, true);
+        for _ in 0..90 {
+            sim.step();
+        }
+        let id = sim.bodies[0].id;
+        let x = sim.bodies[0].pos.x;
+        let water = sim.water.total;
+        for i in 0..55 {
+            sim.submit(Command::Row { body: id, throttle: 95, turn: if i > 39 { 70 } else { 0 }, brake: false });
+            sim.step();
+        }
+        let boat = &sim.bodies[0];
+        assert!(boat.pos.x > x + 8.0, "moved {} cells", boat.pos.x - x);
+        assert!(boat.bow().z > 0.01, "right turn {:?}", boat.bow());
+        let speed = boat.linvel.x;
+        for _ in 0..24 {
+            sim.submit(Command::Row { body: id, throttle: 100, turn: 0, brake: true });
+            sim.step();
+        }
+        assert!(sim.bodies[0].linvel.x.abs() < speed * 0.25);
+        assert_eq!(water, sim.water.total);
+        assert!(sim.water.balanced());
+    }
+
+    #[test]
+    fn dry_paddles_and_slack_lines_apply_no_force() {
+        let mut sim = Sim::new(World::with_chunks(IVec3::splat(2)));
+        let id = sim.spawn_body(board(0, IVec3::new(8, 2, 4), Vec3::splat(24.0)));
+        for _ in 0..5 {
+            sim.submit(Command::Row { body: id, throttle: 100, turn: 100, brake: false });
+            sim.submit(Command::Tow { body: id, hand: Vec3::splat(28.0), length_m: 2.0 });
+            sim.step();
+        }
+        assert_eq!(sim.bodies[0].linvel.x, 0.0);
+        assert_eq!(sim.bodies[0].angvel.y, 0.0);
+        sim.submit(Command::Tow { body: id, hand: Vec3::new(2.0, 24.0, 25.0), length_m: 0.6 });
+        sim.step();
+        assert!(sim.bodies[0].linvel.x < -0.05);
     }
 
     #[test]

@@ -1,0 +1,310 @@
+//! Implements carried in the field. Input and visual feedback live here.
+//! Edits and forces enter the same fixed-tick command stream as the brush.
+use super::*;
+use papinvox_core::effects::{Emitter, Kind};
+use papinvox_core::field::{terrain, timber, Stroke};
+use papinvox_core::res;
+
+mod construction;
+mod nursery;
+mod props;
+mod session;
+mod travel;
+mod watercraft;
+
+struct Pending {
+    id: u64,
+    at: IVec3,
+    mode: Stroke,
+    radius: i32,
+    material: MaterialId,
+}
+
+pub(super) struct FieldKit {
+    pub(super) previous: Tool,
+    pub(super) pins: [Option<Tool>; regions::BAR_SLOTS],
+    pending: Vec<Pending>,
+    pub(super) radius_dm: i32,
+    pub(super) planted: usize,
+    pub(super) flower: usize,
+    pub(super) turns: i32,
+    pub(super) bridge: Option<IVec3>,
+    pub(super) rails: bool,
+    pub(super) rope: Option<(u64, f32)>,
+    pub(super) hook: Option<IVec3>,
+    pub(super) waypoint: Option<Camera>,
+    pub(super) swing: Option<u64>,
+    launched: Option<u64>,
+    seat: Option<watercraft::Seat>,
+    pub(super) props: Vec<VoxelBody>,
+    markers: usize,
+    marker_revision: u64,
+    displayed: Option<Tool>,
+}
+
+impl Default for FieldKit {
+    fn default() -> Self {
+        Self {
+            previous: Tool::Earth,
+            pins: [None; regions::BAR_SLOTS],
+            pending: vec![],
+            radius_dm: 7,
+            planted: 0,
+            flower: 0,
+            turns: 0,
+            bridge: None,
+            rails: true,
+            rope: None,
+            hook: None,
+            waypoint: None,
+            swing: None,
+            launched: None,
+            seat: None,
+            props: vec![],
+            markers: 0,
+            marker_revision: 0,
+            displayed: None,
+        }
+    }
+}
+
+impl Engine {
+    /// Active implement. Independent of material selection.
+    pub fn tool(&self) -> Tool {
+        self.menu.tool
+    }
+
+    /// Equip an implement, leaving any unfinished gesture behind.
+    /// The stamp needs a plan in the clipboard.
+    pub fn equip_tool(&mut self, t: Tool) -> bool {
+        if (t == Tool::Stamp && self.clipboard.is_none()) || (t == Tool::Blast && self.controls.blast_m <= 0.0) {
+            return false;
+        }
+        if self.menu.tool != t {
+            self.field.previous = self.menu.tool;
+            self.field.bridge = None;
+            self.field.rope = None;
+            self.field.hook = None;
+            self.field.swing = None;
+            self.anchor = None;
+            self.menu.tool = t;
+            if t != Tool::Skiff {
+                self.end_ride();
+            }
+        }
+        true
+    }
+
+    pub(super) fn swap_tool(&mut self) {
+        if !self.equip_tool(self.field.previous) {
+            self.equip_tool(Tool::Build);
+        }
+    }
+
+    pub(super) fn field_wheel(&mut self, wheel: f32) -> bool {
+        if self.held.is_some() || !self.controls.editing {
+            return false;
+        }
+        if self.aboard() {
+            self.zoom_ride(wheel);
+            return true;
+        }
+        let step = wheel.signum() as i32;
+        let f = &mut self.field;
+        match self.menu.tool {
+            Tool::Earth | Tool::Level | Tool::Trail => f.radius_dm = (f.radius_dm + step).clamp(2, 10),
+            Tool::Grove => f.planted = (f.planted as i32 + step).rem_euclid(construction::TREES.len() as i32) as usize,
+            Tool::Garden => f.flower = (f.flower as i32 + step).rem_euclid(construction::FLOWERS.len() as i32) as usize,
+            Tool::Bridge => f.rails = !f.rails,
+            Tool::Skiff => f.turns = (f.turns + step).rem_euclid(4),
+            Tool::Rope => {
+                if let Some((_, length)) = &mut f.rope {
+                    *length = (*length - wheel * 0.45).clamp(0.9, 18.0);
+                }
+            }
+            Tool::Axe | Tool::Beacon | Tool::Hook | Tool::Lantern => {}
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn field_use(&mut self, tool: Tool, left: bool) {
+        if self.aboard() {
+            if !left {
+                self.end_ride();
+            }
+            return;
+        }
+        match tool {
+            Tool::Axe | Tool::Earth | Tool::Level | Tool::Trail => self.aim_stroke(tool, left),
+            Tool::Skiff => self.skiff(left),
+            Tool::Rope => self.tether(left),
+            Tool::Hook => self.grapple(left),
+            Tool::Beacon => self.waystone(left),
+            Tool::Garden | Tool::Grove | Tool::Bridge | Tool::Lantern => self.construct(tool, left),
+            _ => unreachable!("workshop tools have their own input handlers"),
+        }
+    }
+
+    pub(super) fn stroke_spec(&self, left: bool) -> (Stroke, i32) {
+        let radius = self.field.radius_dm * res();
+        match self.menu.tool {
+            Tool::Axe => (Stroke::Chop, if left { 3 * res() } else { papinvox_core::field::FELL_DM * res() }),
+            Tool::Trail => (if left { Stroke::Trail } else { Stroke::Turf }, radius),
+            Tool::Level => (Stroke::Level, if left { radius } else { radius / 2 }),
+            _ => (if left { Stroke::Hollow } else { Stroke::Raise }, radius),
+        }
+    }
+
+    // The render hit may be a petal just above the soil. Resolve the same
+    // column for preview and click without reaching through a wall.
+    pub(in crate::engine) fn patch_below(&self, hit: IVec3) -> Option<IVec3> {
+        let m = self.site_material(hit);
+        if terrain(m) {
+            return Some(hit);
+        }
+        if !papinvox_core::field::wildflower(m) {
+            return None;
+        }
+        for i in 1..=7 * res() {
+            let p = hit - IVec3::Y * i;
+            let m = self.site_material(p);
+            if terrain(m) {
+                return Some(p);
+            }
+            if m != AIR && !papinvox_core::field::wildflower(m) {
+                break;
+            }
+        }
+        None
+    }
+
+    fn aim_stroke(&mut self, tool: Tool, left: bool) {
+        let (mode, radius) = self.stroke_spec(left);
+        let reach = if tool == Tool::Axe { self.controls.reach_m.min(3.7) } else { self.controls.reach_m };
+        if tool == Tool::Axe {
+            self.field.swing = Some(self.sim.tick);
+            if let Some((i, local)) = self.cut_target() {
+                let b = &self.sim.bodies[i];
+                let at = b.to_world(local.as_vec3() + Vec3::splat(0.5));
+                let m = b.get(local);
+                if !timber(m) || at.distance(self.camera.pos) > reach * Self::cells_per_metre() {
+                    self.status = "Move closer to the timber".into();
+                    return;
+                }
+                self.sim.submit(Command::Crosscut { body: b.id, local });
+                self.stroke_fx(at, radius, mode, m);
+                return;
+            }
+        }
+        let Some(mut h) = self.pick_unblocked().filter(|h| h.t <= reach * Self::cells_per_metre()) else {
+            self.status = if tool == Tool::Axe { "Reach a trunk or fallen log" } else { "Aim at exposed ground" }.into();
+            return;
+        };
+        if mode == Stroke::Chop && !timber(h.material) {
+            self.status = "Find a trunk, branch or plank".into();
+            return;
+        }
+        if mode != Stroke::Chop {
+            let Some(at) = self.patch_below(h.cell) else {
+                self.status = "Aim at exposed ground".into();
+                return;
+            };
+            h.cell = at;
+            h.material = self.site_material(at);
+        }
+        if mode.moves_soil() && self.in_earth_bank(h.cell, radius, mode) {
+            self.status = "Step away from the moving ground".into();
+            return;
+        }
+        self.field.swing = Some(self.sim.tick);
+        let id = self.next_op();
+        self.sim.submit(Command::Stroke { op_id: id, at: h.cell, radius, mode });
+        self.field.pending.push(Pending { id, at: h.cell, radius, material: h.material, mode });
+    }
+
+    // Keep the part of the bank that rises out of the player's capsule.
+    pub(super) fn in_earth_bank(&self, at: IVec3, radius: i32, mode: Stroke) -> bool {
+        let (min, max) = self.player.as_ref().map_or_else(
+            || {
+                let eye = self.camera.pos.floor().as_ivec3();
+                (eye, eye + IVec3::ONE)
+            },
+            Player::occupied_bounds,
+        );
+        if min.y > at.y + 2 * radius || max.y <= at.y - radius {
+            return false;
+        }
+        let extent = if mode == Stroke::Hollow { radius + 2 * radius / 3 } else { radius };
+        let nearest = at.clamp(min, max - IVec3::ONE);
+        let d = (at - nearest).with_y(0);
+        if d.length_squared() > extent * extent {
+            return false;
+        }
+        let far = (at - min).abs().max((at - max + IVec3::ONE).abs()).with_y(0);
+        mode != Stroke::Hollow || far.length_squared() > radius * radius
+    }
+
+    pub(super) fn field_tick(&mut self) {
+        self.steer();
+        self.tension();
+    }
+
+    pub(super) fn field_feedback(&mut self, changes: &[papinvox_core::world::ChangeSet]) {
+        for p in std::mem::take(&mut self.field.pending) {
+            if let Some(&(_, index)) = self.sim.strokes.iter().find(|&&(id, _)| id == p.id) {
+                if p.mode.moves_soil() {
+                    self.effects.earth(&changes[index], p.at, p.radius);
+                }
+                self.history.push(p.id);
+                self.stroke_fx(p.at.as_vec3() + Vec3::splat(0.5), p.radius, p.mode, p.material);
+            } else if p.mode.moves_soil() {
+                self.status = if p.mode == Stroke::Level { "No uneven ground in reach" } else { "Need free space for the bank" }.into();
+            }
+        }
+        self.follow_skiff();
+    }
+
+    fn stroke_fx(&mut self, at: Vec3, radius: i32, mode: Stroke, material: MaterialId) {
+        let cpm = Self::cells_per_metre();
+        let chop = mode == Stroke::Chop;
+        let sound = if chop {
+            Sound::Chop
+        } else if mode.moves_soil() {
+            Sound::Earth
+        } else {
+            Sound::Step { hardness: 0.3 }
+        };
+        self.builtin_sound(sound, Some(at), if chop { 1.0 } else { 0.77 });
+        self.brush_pulse = Some((self.sim.tick, chop || mode == Stroke::Hollow));
+        if mode.moves_soil() {
+            return;
+        }
+        let n = if chop { 1 } else { 12 };
+        for i in 0..n {
+            let (s, c) = (i as f32 * std::f32::consts::TAU / n as f32).sin_cos();
+            let dir = Vec3::new(c, 0.0, s);
+            let (spread, speed, lift) = match mode {
+                Stroke::Chop => (0.0, 0.0, 1.05),
+                _ => (0.7, 0.15, 0.6),
+            };
+            let out = if chop { -self.camera.forward() * cpm * 0.88 } else { dir * speed * radius as f32 };
+            self.effects.emit(Emitter {
+                pos: at + dir * spread * radius as f32 + Vec3::Y * (0.06 * cpm),
+                spread: Vec3::splat(0.06 * cpm),
+                vel: out + Vec3::Y * lift * cpm,
+                jitter: if chop { 1.8 } else { 0.54 } * cpm,
+                ring: 0.0,
+                up: 0.52 * cpm,
+                count: if chop { 36 } else { 1 },
+                kind: Kind::Debris,
+                size: (res() / 2).max(1) as u32,
+                material: if chop { ids::PLANKS } else { material },
+                life: (0.23, 0.57),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

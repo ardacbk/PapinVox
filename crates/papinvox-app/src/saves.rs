@@ -32,6 +32,9 @@ pub struct Saves {
     /// an engine built by hand has none until a game sets it (the slot
     /// functions then use `saves`, and autosaves are off).
     pub dir: Option<PathBuf>,
+    /// Optional shared location for the model shelf, otherwise a `plans`
+    /// subfolder of the saves folder. Each resolution has separate slots.
+    pub plans_dir: Option<PathBuf>,
     /// Minutes of play between two autosaves; 0 turns them off.
     pub autosave_minutes: f32,
     /// How many autosave files take turns (at least 1).
@@ -42,7 +45,7 @@ pub struct Saves {
 
 impl Default for Saves {
     fn default() -> Self {
-        Self { dir: None, autosave_minutes: 5.0, autosave_files: 2, since: 0.0 }
+        Self { dir: None, plans_dir: None, autosave_minutes: 5.0, autosave_files: 2, since: 0.0 }
     }
 }
 

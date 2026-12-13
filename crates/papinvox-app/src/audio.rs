@@ -36,6 +36,10 @@ pub use env::{measure, occlusion, Acoustics, ClipId, MusicCmd, SoundState};
 pub enum Sound {
     /// Material broken off: a short crunch.
     Dig,
+    /// A sharp bite followed by the hollow ring of a trunk.
+    Chop,
+    /// Low sliding rumble and a scattering of grains.
+    Earth,
     /// Material set down: a thump with a click.
     Place,
     /// A footstep. `hardness` 0 is grass and earth, 0.5 wood, 1 stone.
@@ -151,6 +155,8 @@ impl Voice {
         let pitch = 0.88 + 0.24 * next(&mut rng);
         let seconds = match sound {
             Sound::Dig => 0.16,
+            Sound::Chop => 0.32,
+            Sound::Earth => 0.41,
             Sound::Place => 0.14,
             Sound::Step { .. } => 0.09,
             Sound::Land { .. } => 0.22,
@@ -194,6 +200,22 @@ impl Voice {
         let lp = |hz: f32| 1.0 - (-tau * hz / rate).exp();
         let p = self.pitch;
         match self.sound {
+            Sound::Chop => {
+                self.lp += lp(4500.0 * p) * (noise - self.lp);
+                let strike = (noise - self.lp) * (-t * 140.0).exp();
+                let pitch = tau * (172.0 + 48.0 * (-t * 85.0).exp()) * p;
+                self.phase += pitch / rate;
+                let knock = (self.phase.sin() + 0.52 * (self.phase * 2.67).sin()) * (-t * 24.0).exp();
+                let crack = self.lp * (0.4 + 0.6 * (self.phase * 0.74).sin().abs()) * (-t * 23.0).exp();
+                0.75 * strike + 0.53 * knock + 0.62 * crack
+            }
+            Sound::Earth => {
+                self.lp += lp(130.0 * p) * (noise - self.lp);
+                self.lp2 += lp((1200.0 - 860.0 * u) * p) * (noise - self.lp2);
+                let envelope = (1.0 - (-t * 62.0).exp()) * (1.0 - u).powi(2);
+                let gravel = (self.lp2 - self.lp) * (1.0 + (t * 94.0).sin() * 0.46);
+                (self.lp * 5.0 + gravel * 0.83) * envelope
+            }
             Sound::Dig => {
                 // crumbly noise: grains of random loudness
                 self.lp += lp(1800.0 * p) * (noise - self.lp);
@@ -909,6 +931,8 @@ mod tests {
     fn every_sound_is_audible_finite_and_ends() {
         let all = [
             Sound::Dig,
+            Sound::Chop,
+            Sound::Earth,
             Sound::Place,
             Sound::Step { hardness: 0.0 },
             Sound::Step { hardness: 1.0 },

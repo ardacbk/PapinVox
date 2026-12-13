@@ -7,7 +7,7 @@
 
 use crate::packed::{Packed, PackedBrick};
 use glam::IVec3;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 pub type MaterialId = u16;
 pub const AIR: MaterialId = 0;
@@ -880,8 +880,8 @@ pub struct World {
     pub(crate) chunks: ChunkMap,
     pub revision: u64,
     pub(crate) applied_ops: std::collections::HashSet<u64>,
-    /// Bricks changed since last drain (for GPU upload).
-    dirty_bricks: BTreeSet<(i32, i32, i32)>,
+    /// One bit per brick changed since the last drain, grouped by chunk.
+    dirty_bricks: crate::fasthash::FastMap<IVec3, u64>,
     /// Every brick is dirty (fresh world / load); avoids a set of millions of entries.
     dirty_all: bool,
 }
@@ -948,11 +948,7 @@ impl World {
         if self.dirty_all {
             return;
         }
-        for i in 0..BRICKS_PER_CHUNK as i32 {
-            let b = IVec3::new(i % 4, (i / 4) % 4, i / 16);
-            let g = c * BRICKS_PER_AXIS + b;
-            self.dirty_bricks.insert((g.x, g.y, g.z));
-        }
+        self.dirty_bricks.insert(c, u64::MAX);
     }
 
     /// Make room for `n` more chunks.
@@ -1038,15 +1034,18 @@ impl World {
 
     pub fn drain_dirty_bricks(&mut self) -> Vec<IVec3> {
         if std::mem::take(&mut self.dirty_all) {
-            for &c in self.chunks.keys() {
-                for i in 0..BRICKS_PER_CHUNK as i32 {
-                    let g = c * BRICKS_PER_AXIS + IVec3::new(i % 4, (i / 4) % 4, i / 16);
-                    self.dirty_bricks.insert((g.x, g.y, g.z));
-                }
+            self.dirty_bricks.extend(self.chunks.keys().map(|&c| (c, u64::MAX)));
+        }
+        let mut v = Vec::with_capacity(self.dirty_bricks.values().map(|m| m.count_ones() as usize).sum());
+        for (chunk, mut mask) in self.dirty_bricks.drain() {
+            while mask != 0 {
+                let i = mask.trailing_zeros() as i32;
+                mask &= mask - 1;
+                v.push(chunk * BRICKS_PER_AXIS + IVec3::new(i % 4, (i / 4) % 4, i / 16));
             }
         }
-        let v = self.dirty_bricks.iter().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
-        self.dirty_bricks.clear();
+        // Preserve the original drain order for all consumers.
+        v.sort_unstable_by_key(|b| (b.x, b.y, b.z));
         v
     }
 
@@ -1327,13 +1326,14 @@ impl World {
             self.chunks.get_mut(&c).unwrap().revision = self.revision;
         }
         for &b in &cs.bricks {
+            let (c, l) = (b.div_euclid(IVec3::splat(4)), b.rem_euclid(IVec3::splat(4)));
+            let slot = (l.x + l.y * 4 + l.z * 16) as usize;
             if compact {
-                let (c, l) = (b.div_euclid(IVec3::splat(4)), b.rem_euclid(IVec3::splat(4)));
                 if let Some(ch) = self.chunks.get_mut(&c) {
-                    ch.compact_slot((l.x + l.y * 4 + l.z * 16) as usize);
+                    ch.compact_slot(slot);
                 }
             }
-            self.dirty_bricks.insert((b.x, b.y, b.z));
+            *self.dirty_bricks.entry(c).or_default() |= 1u64 << slot;
         }
     }
 

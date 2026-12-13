@@ -102,6 +102,8 @@ const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
 const K_RAIN: u32 = 5u;
 const K_LEAF: u32 = 6u;
+const K_BANK: u32 = 7u;
+const MAT_DIRT: u32 = 2u;
 const MAT_GRASS: u32 = 3u;
 
 // Reversed-z clip position of a grid-local point, with the trace's jitter so
@@ -155,6 +157,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         offset *= (0.64 + 0.45 * shade) * smoothstep(0.0, 0.38, p.life);
         if (kind == K_FOAM) { offset.y *= 0.52; }
     }
+    if (kind == K_BANK) {
+        center = p.pos;
+        offset *= vec3<f32>(1.06, 1.32, 1.06) * smoothstep(0.0, 0.07, p.life);
+    }
     if (kind == K_DEBRIS) {
         let angle = shade * 6.28 + p.life * (4.0 + 9.0 * shade);
         let cs = cos(angle);
@@ -184,7 +190,11 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     }
     if (kind == K_FOAM) { albedo = mix(vec3<f32>(0.43, 0.78, 0.85), vec3<f32>(0.97, 1.0, 0.94), shade); }
     if (kind == K_BUBBLE) { albedo = vec3<f32>(0.85, 0.95, 1.0) * 1.3; }
-    if (kind == K_DEBRIS || kind == K_LEAF) { albedo = palette[mat].rgb; }
+    if (kind == K_DEBRIS || kind == K_LEAF || kind == K_BANK) { albedo = palette[mat].rgb; }
+    if (kind == K_BANK && mat == MAT_GRASS) {
+        let sod = palette[MAT_GRASS].rgb * mix(vec3<f32>(0.53, 0.81, 1.21), vec3<f32>(1.01, 1.0, 0.62), shade);
+        albedo = select(palette[MAT_DIRT].rgb, sod, n.y > 0.5);
+    }
     if (kind == K_MOTE) {
         albedo = vec3<f32>(0.9, 0.85, 0.7);
         if (mat != 0u) { albedo = mix(palette[mat].rgb, albedo, 0.25 + shade * 0.45); }

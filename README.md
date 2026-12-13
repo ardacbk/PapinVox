@@ -32,13 +32,22 @@ cd PapinVox
 cargo run --release -p papinvox-demo
 ```
 
-Choose **Resume** to play: WASD walks, the left and right mouse buttons dig and build, Esc opens the menu. [docs/DEMO.md](docs/DEMO.md) has every control, option and tool.
+Choose **Play** to start. WASD walks, the mouse buttons dig and build,
+and Esc opens the menu. Switch between English and Turkish with EN/TR.
+Press **G** for field tools and the workshop, **Tab** for materials and
+**R** for the previous tool. In the pack, point at a tool and press 1–9
+to pin it to the belt. See [docs/DEMO.md](docs/DEMO.md) for the controls.
+
+Use **Earthshift** to move soil out to a rim or back into a hollow.
+Fell trees with the wood axe, pull a loose log with the tow rope, plant
+saplings, light a trail or build a bridge between two banks.
 
 Open the **Atlas** with **F7** to survey Wildwood, mark a camp and
-unlock building plans. Choose **Skiff** and right click over the
-river to drop a wooden boat. You can also launch a copied build.
+unlock building plans. With **Skiff**, left click on open water to launch,
+row with W/S, steer with A/D and leave with E. **F8** starts a two-lap
+time trial on a wide stretch of water. You can also launch a copied build.
 Right click with **Blast** to split a floating hull. Build a **Sluice**
-from the Atlas, right click with **Water** to fill it, then dig through
+from the Atlas, right click with **Water jet** to fill it, then dig through
 the timber gate to release the water.
 **New world** previews seeds for Wildwood, Ember Gorge, River Valley and Highlands.
 

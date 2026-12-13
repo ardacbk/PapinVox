@@ -386,6 +386,16 @@ impl VoxelBody {
         (w, w.cross(self.rot * (self.mass.com - base) * cell_m()))
     }
 
+    /// Horizontal heading for a hull, along the longer local deck axis.
+    pub fn bow(&self) -> Vec3 {
+        let axis = if self.dims.x >= self.dims.z { Vec3::X } else { Vec3::Z };
+        // A tapered hull is lighter at the bow. This survives quarter
+        // turns of the blueprint, including a launch facing west or north.
+        let trim = (self.mass.com - self.dims.as_vec3() * 0.5).dot(axis);
+        let heading = if trim > self.dims.as_vec3().dot(axis) * 0.01 { -axis } else { axis };
+        (self.rot * heading).with_y(0.0).normalize_or_zero()
+    }
+
     pub fn to_world(&self, local: Vec3) -> Vec3 {
         self.pos + self.rot * local
     }

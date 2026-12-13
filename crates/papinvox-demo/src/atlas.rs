@@ -2,13 +2,14 @@
 //! Only the procedural land is charted. Player edits remain in the checkpoint.
 use super::*;
 use glam::{Vec2, Vec3Swizzles};
+mod river;
 use papinvox_app::MenuPanel;
 use papinvox_core::{far::FarLand, gen::stream_center_z, material::ids, prefab::Prefab};
 use std::sync::Arc;
 
 type Color = [f32; 4];
 const INK: Color = [0.09, 0.18, 0.17, 1.0];
-const GREEN: Color = [0.19, 0.37, 0.30, 1.0];
+const GREEN: Color = [0.63, 0.77, 0.72, 1.0];
 const PAPER: Color = [1.0, 0.98, 0.88, 1.0];
 const GOLD: Color = [1.0, 0.75, 0.27, 1.0];
 const MINT: Color = [0.76, 0.92, 0.54, 1.0];
@@ -27,6 +28,9 @@ pub(super) struct Atlas {
     selected: usize,
     visited: u8,
     wide: bool,
+    plans: bool,
+    race: river::Races,
+    tracking: bool,
     // One row run per colour change. Rebuild only on a new centre or zoom.
     chart: Option<Chart>,
 }
@@ -96,6 +100,9 @@ impl Atlas {
             selected: 0,
             visited: 0,
             wide: true,
+            plans: false,
+            race: Default::default(),
+            tracking: false,
             chart: None,
         })
     }
@@ -104,7 +111,12 @@ impl Atlas {
         self.sites.get(self.selected).map_or_else(|| self.camp.unwrap_or(self.sites[0].xz()), |s| s.xz())
     }
 
+    pub(super) fn race(&mut self, e: &mut Engine) {
+        self.race.toggle(e);
+    }
+
     pub(super) fn visit(&mut self, e: &mut Engine) {
+        self.race.tick(e);
         let Some(player) = e.player.as_ref().filter(|p| p.on_ground) else { return };
         let feet = player.pos / Engine::cells_per_metre();
         for (i, site) in self.sites.iter().enumerate() {
@@ -112,7 +124,7 @@ impl Atlas {
                 continue;
             }
             self.visited |= 1 << i;
-            e.status = format!("{} reached!  F7 to build: {}", self.names[i], PLANS[i]);
+            e.status = format!("{}    {}    {}   F7", e.ui_text(self.names[i]), e.ui_text("Plan unlocked"), e.ui_text(PLANS[i]));
             if i == self.selected {
                 if let Some(next) = (0..3).find(|j| self.visited & (1 << j) == 0) {
                     self.selected = next;
@@ -123,7 +135,7 @@ impl Atlas {
 
     pub(super) fn save(&self) -> Vec<u8> {
         let mut data = b"TR01".to_vec();
-        data.extend([self.visited, self.selected as u8, self.wide as u8]);
+        data.extend([self.visited | (u8::from(self.tracking) << 3), self.selected as u8, self.wide as u8]);
         if let Some(c) = self.camp {
             data.extend(c.x.to_le_bytes());
             data.extend(c.y.to_le_bytes());
@@ -133,9 +145,12 @@ impl Atlas {
 
     pub(super) fn restore(&mut self, data: &[u8]) {
         self.draft = None;
+        self.race = Default::default();
         self.visited = 0;
         self.selected = 0;
         self.wide = true;
+        self.plans = false;
+        self.tracking = false;
         self.camp = None;
         self.chart = None;
         if !data.starts_with(b"TR01") || !matches!(data.len(), 7 | 15) {
@@ -148,6 +163,7 @@ impl Atlas {
             }
         }
         self.visited = data[4] & 7;
+        self.tracking = data[4] & 8 != 0;
         if data[5] < 3 || (data[5] == 3 && self.camp.is_some()) {
             self.selected = data[5] as usize;
         }
@@ -163,6 +179,22 @@ impl Atlas {
     }
 
     pub(super) fn button(&mut self, e: &mut Engine, id: u32) {
+        if (26..=28).contains(&id) && self.race.page {
+            self.race.button(e, id);
+            return;
+        }
+        if id == 10 {
+            self.race.page = false;
+        }
+        if matches!(id, 22 | 23 | 25) {
+            self.race.page = id == 25;
+            if self.race.page {
+                self.race.prepare(e);
+            }
+            self.draft = None;
+            self.plans = id == 23;
+            return;
+        }
         if let Some(draft) = &mut self.draft {
             match id {
                 21 => draft.scene = Scene::Wildwood,
@@ -188,26 +220,34 @@ impl Atlas {
             return;
         }
         match id {
+            24 => self.tracking = false,
             20 => e.equip_water(),
             19 => {
                 e.equip_stamp(Arc::new(plan(4, e.origin.res)));
                 e.status = "Sluice  |  Left to build, Water jet to fill, dig the wooden gate".into();
             }
             9 => {
-                e.equip_stamp(Arc::new(plan(3, e.origin.res)));
-                e.status = "Skiff equipped  |  Right click over water to launch".into();
+                e.equip_tool(papinvox_app::Tool::Skiff);
+                e.resume_menu();
             }
             10 => self.draft = Some(Draft::new(&e.origin)),
-            0..=2 => self.selected = id as usize,
-            3 if self.camp.is_some() => self.selected = CAMP,
+            0..=2 => {
+                self.selected = id as usize;
+                self.tracking = true;
+            }
+            3 if self.camp.is_some() => {
+                self.selected = CAMP;
+                self.tracking = true;
+            }
             4 => {
                 self.camp = Some(location(e));
                 self.selected = CAMP;
+                self.tracking = true;
             }
             5 => self.wide = !self.wide,
             6..=8 if self.visited & (1 << (id - 6)) != 0 => {
                 e.equip_stamp(Arc::new(plan((id - 6) as usize, e.origin.res)));
-                e.status = format!("{}  |  Click to build, Ctrl+R to turn", PLANS[(id - 6) as usize]);
+                e.status = format!("{}    {}", e.ui_text(PLANS[(id - 6) as usize]), e.ui_text("Click to build, Ctrl+R to turn"));
             }
             _ => {}
         }
@@ -217,118 +257,170 @@ impl Atlas {
         let pos = location(e);
         if !e.game_page_open() {
             self.draft = None;
+            self.plans = false;
+            self.race.page = false;
         }
+        let racing = self.race.frame(e);
         if e.game_page_open() {
             let scale = if self.wide { 1.5 } else { 0.5 };
             let center = (pos / scale).round() * scale;
             if self.chart.as_ref().is_none_or(|m| m.center != center || m.scale != scale) {
                 self.chart = Some(Chart::new(&self.land, center, scale, e.origin.wl() as f32));
             }
-        } else if !e.paused() && !e.diagnostics && e.hud_keys {
+        } else if !racing && !e.paused() && !e.diagnostics && (e.hud_keys || self.tracking) {
             let unit = (e.ui.size.0 as f32 / 385.0).min(e.ui.size.1 as f32 / 315.0).floor().clamp(1.0, 4.0);
             let delta = self.target() - pos;
             let bearing = delta.x.atan2(-delta.y).to_degrees().rem_euclid(360.0);
-            let dir = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][((bearing + 22.5) / 45.0) as usize % 8];
+            let dir = e.compass(bearing);
             let label = if self.visited == 7 && self.selected != CAMP && delta.length() < 3.0 {
-                "Trail complete".to_owned()
+                e.ui_text("Trail complete").to_owned()
             } else {
-                format!("{}  {:.0}m {dir}", self.names[self.selected], delta.length())
+                format!("{}  {:.0}m {dir}", e.ui_text(self.names[self.selected]), delta.length())
             };
-            let w = (label.len().max(15) * 8 + 14) as f32;
-            e.ui.rect(6.0 * unit, 41.0 * unit, w * unit, 30.0 * unit, [0.07, 0.14, 0.13, 0.87]);
-            e.ui.glyphs(12.0 * unit, 45.0 * unit, unit as u32, GOLD, &format!("F7 Atlas   {}/3", self.visited.count_ones()));
-            e.ui.glyphs(12.0 * unit, 58.0 * unit, unit as u32, PAPER, &label);
+            let width = papinvox_render::ui::Ui::label_width(&label, false) as f32;
+            let x = (e.ui.size.0 as f32 - width * unit) * 0.5;
+            e.ui.rect(x - 8. * unit, 7. * unit, (width + 16.) * unit, 21. * unit, [0.035, 0.10, 0.12, 0.87]);
+            e.ui.label(x, 13. * unit, unit, PAPER, &label, false);
+            let forward = e.camera.forward().xz().normalize_or_zero();
+            let turn = forward.perp_dot(delta.normalize_or_zero());
+            let offset = turn * (width + 8.) * 0.5;
+            let marker = x + (width * 0.5 + offset) * unit;
+            e.ui.rect(marker - 2. * unit, 26. * unit, 4. * unit, 3. * unit, GOLD);
         }
     }
 
     pub(super) fn draw(&self, e: &Engine, c: &mut MenuPanel<'_, '_>) {
+        let creating = self.draft.is_some();
+        c.tab(131, 81, 22, "Map", !creating && !self.plans && !self.race.page);
+        c.tab(212, 83, 23, "Plans", !creating && self.plans);
+        c.tab(295, 102, 25, "River cup", self.race.page);
+        c.tab(397, 104, 10, "New world", creating);
+        if self.race.page {
+            return self.race.draw(e, c);
+        }
         if let Some(draft) = &self.draft {
             return draft.draw(c);
         }
-        let Some(chart) = &self.chart else { return };
-        let name = if e.origin.scene == Scene::Wildwood {
-            "Wildwood"
-        } else if e.origin.scene == Scene::Gorge {
-            "Gorge"
-        } else if e.origin.scene == Scene::Highlands {
-            "Highlands"
-        } else {
-            "Valley"
-        };
-        c.text(0, 1, 2, name, INK);
-        c.text(169, 5, 1, &format!("#{}", e.origin.seed), GREEN);
-        c.button([260, 0, 90, 18], 10, "New world", false);
-        c.rect([0, 23, 188, 188], INK);
-        for &(b, color) in &chart.runs {
-            c.rect(b, color);
+        if self.plans {
+            return self.draw_plans(c);
         }
+        let Some(chart) = &self.chart else { return };
+        let name = match e.origin.scene {
+            Scene::Wildwood => "Wildwood",
+            Scene::Gorge => "Ember Gorge",
+            Scene::Highlands => "Highlands",
+            _ => "River valley",
+        };
+        c.bold(224, 8, 2, name, PAPER);
+        c.text(224, 33, 1, &format!("{} {}       {} / 3 {}", c.translate("Seed"), e.origin.seed, self.visited.count_ones(), c.translate("discovered")), GREEN);
+        chart.paper(c);
         let pos = location(e);
+        let coords = |q: Vec2| {
+            let delta = (q - chart.center) * 2.0 / chart.scale;
+            (delta * (84. / delta.abs().max_element().max(84.))).round().as_ivec2() + glam::IVec2::new(104, 100)
+        };
+        let target = coords(self.target());
+        let distance = target.as_vec2().distance(Vec2::new(104., 100.));
+        if self.tracking {
+            for j in (6..distance as i32).step_by(5) {
+                let t = j as f32 / distance;
+                let p = Vec2::new(104., 100.).lerp(target.as_vec2(), t).round().as_ivec2();
+                c.rect([p.x - 1, p.y - 1, 3, 3], INK);
+                c.rect([p.x, p.y, 1, 1], GOLD);
+            }
+        }
         for i in 0..4 {
             let Some(q) = self.sites.get(i).map(|s| s.xz()).or(self.camp) else { continue };
             let label = if i == CAMP { "C".into() } else { (i + 1).to_string() };
-            let v = ((q - chart.center) * 2.0 / chart.scale).round().clamp(Vec2::splat(-84.0), Vec2::splat(84.0)).as_ivec2();
-            let (x, y) = (94 + v.x, 117 + v.y);
-            c.rect([x - 7, y - 7, 14, 14], INK);
-            c.rect(
-                [x - 6, y - 6, 12, 12],
-                if self.selected == i {
-                    GOLD
-                } else if self.visited & (1 << i) != 0 {
-                    MINT
-                } else {
-                    PAPER
-                },
-            );
-            c.text(x - 4, y - 4, 1, &label, INK);
+            let p = coords(q);
+            let (x, y) = (p.x, p.y);
+            let color = if self.selected == i && self.tracking {
+                GOLD
+            } else if self.visited & (1 << i) != 0 {
+                MINT
+            } else {
+                PAPER
+            };
+            c.rect([x - 8, y - 8, 16, 16], INK);
+            c.rect([x - 6, y - 6, 12, 12], color);
+            c.bold(x - 3, y - 3, 1, &label, INK);
         }
-        // Compass needle at the player, a north tick and a ten metre scale.
+        // The needle follows the view, including an orbit round the skiff.
         let f = e.camera.forward().xz().normalize_or_zero();
-        c.rect([90, 113, 9, 9], INK);
-        c.rect([92, 115, 5, 5], PAPER);
+        c.rect([100, 96, 9, 9], INK);
+        c.rect([102, 98, 5, 5], PAPER);
         for t in 4..10 {
             let v = (f * t as f32).round().as_ivec2();
-            c.rect([93 + v.x, 116 + v.y, 3, 3], GOLD);
+            c.rect([103 + v.x, 99 + v.y, 3, 3], GOLD);
         }
-        c.rect([7, 29, 16, 15], INK);
-        c.text(11, 33, 1, "N", PAPER);
-        c.rect([7, 190, 79, 14], INK);
-        c.rect([11, 196, (20.0 / chart.scale).round() as i32, 2], PAPER);
-        c.text(55, 193, 1, "10m", PAPER);
-        c.button([117, 187, 65, 18], 5, if self.wide { "Zoom +" } else { "Zoom -" }, false);
-        c.text(196, 25, 1, &format!("SURVEY  {}/3", self.visited.count_ones()), INK);
-        c.text(196, 38, 1, "Walk within 3m", GREEN);
-        for (i, site) in self.sites.iter().enumerate() {
-            let done = self.visited & (1 << i) != 0;
-            let y = 51 + 23 * i as i32;
-            let d = site.xz().distance(pos);
-            let tag = if done {
-                "OK".to_owned()
-            } else if d > 999.0 {
-                ">1k".to_owned()
+        c.rect([17, 14, 16, 15], INK);
+        c.bold(22, 18, 1, e.compass(0.), PAPER);
+        c.rect([16, 173, 72, 14], INK);
+        c.rect([20, 179, (20.0 / chart.scale).round() as i32, 2], PAPER);
+        c.text(64, 176, 1, "10 m", PAPER);
+        c.button([12, 197, 91, 17], 5, if self.wide { "Zoom in" } else { "Zoom out" }, false);
+        let compass = |p: Vec2| {
+            let d = p - pos;
+            let heading = d.x.atan2(-d.y).to_degrees().rem_euclid(360.);
+            let dir = e.compass(heading);
+            if d.length() > 999. {
+                format!("{:.1} km {dir}", d.length() / 1000.)
             } else {
-                format!("{d:.0}m")
-            };
-            c.button([196, y, 154, 20], i as u32, &format!("{} {:10} {tag}", i + 1, self.names[i]), self.selected == i);
-        }
-        c.button([196, 121, 74, 18], 4, "Set camp", false);
+                format!("{:.0} m {dir}", d.length())
+            }
+        };
         if self.camp.is_some() {
-            c.button([275, 121, 75, 18], 3, "Track C", self.selected == CAMP);
+            c.button([107, 197, 89, 17], 3, "Track camp", self.selected == CAMP && self.tracking);
         }
-        c.button([196, 141, 48, 16], 9, "Skiff", false);
-        c.button([246, 141, 54, 16], 19, "Sluice", false);
-        c.button([302, 141, 48, 16], 20, "Water", false);
-        for (i, name) in PLANS.iter().enumerate() {
-            let y = 159 + 19 * i as i32;
-            if self.visited & (1 << i) != 0 {
-                c.button([196, y, 154, 17], 6 + i as u32, &format!("Build {name}"), false);
+        for (i, site) in self.sites.iter().enumerate() {
+            let y = 55 + 29 * i as i32;
+            let done = self.visited & (1 << i) != 0;
+            c.button([224, y, 122, 24], i as u32, &format!("{}   {}", i + 1, c.translate(self.names[i])), self.selected == i && self.tracking);
+            c.text(358, y + 8, 1, &compass(site.xz()), PAPER);
+            c.text(435, y + 8, 1, if done { "Visited" } else { PLANS[i] }, if done { MINT } else { GOLD });
+        }
+        c.text(224, 148, 1, "Visit a marker on foot to unlock its plan.", GREEN);
+        c.button([224, 178, 128, 25], 4, if self.camp.is_none() { "Set camp here" } else { "Move camp here" }, false);
+        if self.tracking {
+            c.button([361, 178, 132, 25], 24, "Stop tracking", false);
+        } else {
+            c.button([361, 178, 132, 25], 23, "Building plans", false);
+        }
+    }
+
+    fn draw_plans(&self, c: &mut MenuPanel<'_, '_>) {
+        use papinvox_app::Tool;
+        let rows = [
+            (9, Tool::Skiff, "Skiff", "Launch on open water", true),
+            (19, Tool::Box, "Sluice", "Fill it, then open the gate", true),
+            (20, Tool::Water, "Water jet", "Spray, pump and drain", true),
+            (6, Tool::Lantern, "Trail light", self.names[0], self.visited & 1 != 0),
+            (7, Tool::Line, "Stone steps", self.names[1], self.visited & 2 != 0),
+            (8, Tool::Room, "Shelter", self.names[2], self.visited & 4 != 0),
+        ];
+        for (i, (id, icon, name, description, unlocked)) in rows.into_iter().enumerate() {
+            let x = 6 + (i % 3) as i32 * 169;
+            let y = 5 + (i / 3) as i32 * 106;
+            c.item(x + 56, y, 3, icon);
+            if unlocked {
+                c.button([x + 10, y + 54, 140, 22], id, name, false);
+                c.centre(x + 80, y + 84, description, GREEN);
             } else {
-                c.text(201, y + 4, 1, &format!("{}  {name}  -", i + 1), GREEN);
+                c.centre(x + 80, y + 60, name, PAPER);
+                c.centre(x + 80, y + 80, &format!("{}   {}", c.translate("Visit"), c.translate(description)), GOLD);
             }
         }
     }
 }
 
 impl Chart {
+    fn paper(&self, c: &mut MenuPanel<'_, '_>) {
+        c.rect([8, 4, 192, 192], INK);
+        c.rect([10, 6, 188, 188], [0.75, 0.72, 0.5, 1.0]);
+        for &([x, y, w, h], color) in &self.runs {
+            c.rect([x + 10, y - 17, w, h], color);
+        }
+    }
     fn new(land: &FarLand, center: Vec2, scale: f32, wl: f32) -> Self {
         let mut runs = Vec::new();
         let cpm = Engine::cells_per_metre();
@@ -370,26 +462,20 @@ impl Chart {
 
 /// Dimensions in decimetres. At 1.25 cm the largest plan still fits MAX_CELLS.
 fn plan(index: usize, r: i32) -> Prefab {
-    let size = [IVec3::new(6, 19, 6), IVec3::new(12, 10, 15), IVec3::new(18, 22, 12), IVec3::new(26, 6, 14), IVec3::new(24, 14, 22)][index];
-    let mut p = Prefab::new(size * r);
-    let mut fill = |a: [i32; 3], b: [i32; 3], m| {
-        let (lo, hi) = (IVec3::from(a) * r, IVec3::from(b) * r);
-        for z in lo.z..hi.z {
-            for y in lo.y..hi.y {
-                for x in lo.x..hi.x {
-                    p.set(IVec3::new(x, y, z), m);
-                }
-            }
-        }
+    if index == 3 {
+        return Engine::skiff_plan(r);
+    }
+    if index == 0 {
+        return Engine::lantern_plan(r);
+    }
+    let size = match index {
+        1 => IVec3::new(12, 10, 15),
+        4 => IVec3::new(24, 14, 22),
+        _ => IVec3::new(18, 22, 12),
     };
+    let mut p = Prefab::new(size * r);
+    let mut fill = |a: [i32; 3], b: [i32; 3], m| p.fill_box(IVec3::from(a) * r, IVec3::from(b) * r, m);
     match index {
-        0 => {
-            fill([1, 0, 1], [5, 2, 5], ids::STONE);
-            fill([2, 2, 2], [4, 13, 4], ids::LOG);
-            fill([0, 13, 0], [6, 14, 6], ids::PLANKS);
-            fill([1, 14, 1], [5, 18, 5], ids::GLOW);
-            fill([0, 18, 0], [6, 19, 6], ids::PLANKS);
-        }
         1 => {
             for i in 0..5 {
                 fill([0, 0, i * 3], [12, 2 * i + 1, i * 3 + 3], ids::STONE);
@@ -414,21 +500,6 @@ fn plan(index: usize, r: i32) -> Prefab {
             }
             for y in [3, 10] {
                 fill([8, y, 21], [16, y + 1, 22], ids::LOG);
-            }
-        }
-        3 => {
-            // Shallow punt with a tapered bow, two thwarts and a thick keel.
-            for x in 0..26 {
-                let inset = ((x - 18) / 2).max(0);
-                fill([x, 0, inset], [x + 1, 2, 14 - inset], ids::PLANKS);
-                for z in [inset, 13 - inset] {
-                    fill([x, 2, z], [x + 1, 6, z + 1], ids::LOG);
-                }
-            }
-            fill([0, 2, 1], [1, 6, 13], ids::PLANKS);
-            fill([25, 2, 4], [26, 6, 10], ids::PLANKS);
-            for x in [5, 15] {
-                fill([x, 4, 1], [x + 3, 5, 13], ids::PLANKS);
             }
         }
         _ => {
@@ -610,39 +681,36 @@ impl Draft {
         true
     }
     fn draw(&self, c: &mut MenuPanel<'_, '_>) {
-        c.text(0, 1, 2, "New world", INK);
-        c.rect([0, 23, 188, 188], INK);
         if let Some(chart) = &self.preview {
-            for &(b, color) in &chart.runs {
-                c.rect(b, color);
-            }
-            c.rect([6, 190, 128, 16], INK);
-            c.text(10, 194, 1, "92m  /  Terrain", PAPER);
+            chart.paper(c);
+            c.rect([16, 171, 112, 16], INK);
+            c.text(23, 176, 1, "92 m   /   Terrain", PAPER);
         } else {
-            c.text(12, 110, 1, "Seed 0 to 4294967295", GOLD);
+            c.text(15, 114, 1, "Enter a seed from 0 to 4294967295.", GOLD);
         }
         if self.confirm {
-            c.text(196, 29, 1, "LEAVE THIS WORLD?", INK);
-            c.text(196, 52, 1, "Unsaved progress", GREEN);
-            c.text(196, 65, 1, "will be lost.", GREEN);
-            c.text(196, 98, 1, &format!("Seed {}", self.seed), INK);
-            c.button([196, 144, 154, 26], 16, "Leave and start", true);
-            c.button([196, 180, 154, 26], 17, "Cancel", false);
+            c.bold(224, 16, 2, "Leave this world?", GOLD);
+            c.text(224, 54, 1, "Unsaved changes will be lost.", PAPER);
+            c.text(224, 83, 1, &format!("{}   {}", c.translate("New seed"), self.seed), GREEN);
+            c.button([224, 143, 125, 28], 17, "Cancel", false);
+            c.button([358, 143, 140, 28], 16, "Start new world", true);
             return;
         }
-        c.text(196, 5, 1, "LANDSCAPE", GREEN);
-        c.button([196, 18, 154, 18], 11, "River valley", self.scene == Scene::Landscape);
-        c.button([196, 38, 154, 18], 12, "Highlands", self.scene == Scene::Highlands);
-        c.button([196, 58, 74, 18], 18, "Gorge", self.scene == Scene::Gorge);
-        c.button([272, 58, 78, 18], 21, "Wildwood", self.scene == Scene::Wildwood);
-        c.text(196, 81, 1, "TYPE A SEED", GREEN);
-        c.rect([196, 95, 154, 22], INK);
-        c.text(202, 102, 1, &format!("{}_", self.seed), if self.replace { GOLD } else { PAPER });
-        c.button([196, 123, 154, 20], 13, "Shuffle seed", false);
-        if self.preview.is_some() {
-            c.button([196, 158, 154, 24], 15, "Create world  >", true);
+        c.bold(224, 9, 1, "Landscape", PAPER);
+        for (i, (id, scene, label)) in
+            [(21, Scene::Wildwood, "Wildwood"), (11, Scene::Landscape, "River valley"), (18, Scene::Gorge, "Ember gorge"), (12, Scene::Highlands, "Highlands")]
+                .into_iter()
+                .enumerate()
+        {
+            c.button([224 + i as i32 % 2 * 139, 26 + i as i32 / 2 * 30, 134, 25], id, label, self.scene == scene);
         }
-        c.button([196, 189, 154, 21], 14, "Back to atlas", false);
+        c.bold(224, 94, 1, "Type a seed", PAPER);
+        c.rect([224, 111, 176, 27], INK);
+        c.text(235, 121, 1, &format!("{}_", self.seed), if self.replace { GOLD } else { PAPER });
+        c.button([405, 111, 92, 27], 13, "Shuffle", false);
+        if self.preview.is_some() {
+            c.button([224, 163, 273, 31], 15, "Create world", true);
+        }
     }
 }
 

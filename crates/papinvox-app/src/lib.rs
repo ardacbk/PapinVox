@@ -56,7 +56,7 @@ pub mod pad;
 pub mod saves;
 pub mod settings;
 
-pub use engine::{draw_loading, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, MenuPanel, ViewRequests};
+pub use engine::{draw_loading, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, MenuPage, MenuPanel, Tool, ViewRequests};
 pub use gfx::{Gfx, Offscreen};
 pub use winit::event::MouseButton;
 pub use winit::keyboard::KeyCode;
@@ -132,6 +132,12 @@ pub trait Game: 'static {
     /// key, mouse button or pad button (after the built-in controls saw it).
     fn action(&mut self, engine: &mut Engine, action: &str, pressed: bool) {
         let _ = (engine, action, pressed);
+    }
+    /// Include the built-in camera, player, vessel seat, hand tools and
+    /// time of day in checkpoints. Off by default for games that already
+    /// store their own player. Older checkpoints without a player still load.
+    fn save_player(&self) -> bool {
+        false
     }
     /// The game's own state for saves (score, inventory, ...), in any form:
     /// the engine stores the bytes with the world and hands them back to
@@ -826,6 +832,9 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && event.text.as_deref().is_some_and(|s| self.engine.menu_text(s)) {
+                    return;
+                }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if !event.repeat {
                         if self.engine.bindings.action_for(bindings::Binding::Key(code)) == Some(bindings::action::FULLSCREEN) && !self.engine.menu_rebinding()
@@ -873,13 +882,15 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                 self.engine.mouse(&mut self.game, button, pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.engine.paused() {
-                    return;
-                }
-                self.engine.input.wheel += match delta {
+                let wheel = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
+                if self.engine.paused() {
+                    self.engine.menu_scroll(&mut self.game, wheel);
+                } else {
+                    self.engine.input.wheel += wheel;
+                }
             }
             WindowEvent::Focused(false) => {
                 self.menu_click_held = false;

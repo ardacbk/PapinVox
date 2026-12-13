@@ -8,7 +8,8 @@ use super::*;
 pub struct GpuBody {
     /// Columns of the rotation = rows of the world→local rotation.
     pub r: [[f32; 4]; 3],
-    /// Local origin, grid-local cells.
+    /// Local origin, grid-local cells. Word 3 carries the optional offset
+    /// of the hull's dry mask as a normal float (zero means no mask).
     pub pos: [f32; 4],
     /// Brick dims xyz, w = index base; or with `FLAT_BIT` in w, cell dims
     /// and the pool word of the flat array.
@@ -28,7 +29,7 @@ pub fn gpu_bodies(grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) -> Vec<GpuBody> 
             let a = slot.pattern.as_vec3();
             GpuBody {
                 r: [m.x_axis.extend(a.x).to_array(), m.y_axis.extend(a.y).to_array(), m.z_axis.extend(a.z).to_array()],
-                pos: [p.x, p.y, p.z, 0.0],
+                pos: [p.x, p.y, p.z, slot.dry_offset.map_or(0.0, |off| f32::from_bits(off | 0x2000_0000))],
                 dims: [slot.dims.x, slot.dims.y, slot.dims.z, slot.index_base as i32],
             }
         })

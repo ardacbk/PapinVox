@@ -1,0 +1,586 @@
+Play	Oyna
+Resume	Devam et
+Tools	Araçlar
+Materials	Malzemeler
+Atlas	Atlas
+Save & load	Kayıtlar
+Settings	Ayarlar
+Controls	Kontroller
+Quit game	Çıkış
+River valley	Nehir vadisi
+Wildwood	Yaban ormanı
+Ember gorge	Kor geçidi
+Ember Gorge	Kor geçidi
+Highlands	Yayla
+Quit game?	Oyundan çıkılsın mı?
+Changes since your last save will be lost.	Son kayıttan bu yana yapılan değişiklikler silinecek.
+Stay	Geri dön
+Save first	Önce kaydet
+Quit	Çık
+Quick save	Hızlı kaydet
+Pack	Çanta
+Options	Ayarlar
+Saves	Kayıtlar
+D-pad   Move       A   Select       Start   Play	Yön tuşları   Gez       A   Seç       Start   Oyna
+Arrows   Move       Enter   Select       Esc   Play	Oklar   Gez       Enter   Seç       Esc   Oyna
+Field	Arazi
+Workshop	Atölye
+Selection	Seçim
+Brush	Fırça
+Paint	Boya
+Fire	Ateş
+Water jet	Su jeti
+Blast	Patlat
+Box select	Alan seç
+Stamp	Kalıp
+Line	Çizgi
+Box	Kutu
+Room	Oda
+Ball	Küre
+Fill	Doldur
+Earthshift	Toprak gücü
+Grader	Tesviye
+Path	Patika
+Wildflowers	Kır çiçeği
+Wood axe	Balta
+Sapling	Fidan
+Lantern	Fener
+Footbridge	Köprü
+Skiff	Kayık
+Tow rope	Çekme halatı
+Grapple	Kanca
+Waystone	Dönüş taşı
+Left click	Sol tık
+Right click	Sağ tık
+Middle	Orta tuş
+Wheel	Tekerlek
+Unknown	Bilinmiyor
+Move the earth between a hollow and its rim.	Toprağı çukur ile kenarları arasında taşı.
+Push out	Dışa it
+Pull in	İçe çek
+Radius	Yarıçap
+Spread high spots into low ground without losing soil.	Yüksek yerlerdeki toprağı çukurlara yay.
+Level patch	Düzle
+Fine pass	İnce ayar
+Lay a trail over the contours of a hillside.	Yamacın eğimini izleyen bir patika aç.
+Lay path	Yol aç
+Grow turf	Çim ek
+Width	Genişlik
+Plant wildflowers alone or in little clusters.	Tek tek ya da demetler halinde çiçek dik.
+Plant patch	Demet dik
+One bloom	Tek çiçek
+Species	Tür
+Cut a standing tree or split fallen timber.	Ağacı kes ya da devrilmiş kütüğü böl.
+Notch	Çentik aç
+Fell tree	Ağacı devir
+Plant a small tree. Leave room for its canopy.	Bir ağaç dik. Dalları için yer bırak.
+Plant tree	Ağaç dik
+Plant spruce	Ladin dik
+Mark a trail or light a room after sunset.	Patikaya bir fener koy ya da odanı aydınlat.
+Tall post	Direkli fener
+Small lamp	Küçük fener
+Link two banks up to 18 m apart with a timber span.	İki kıyı arasına 18 metreye kadar köprü kur.
+Pick both ends	İki uç seç
+Cancel	İptal
+Rails	Korkuluk
+Launch on open water. Board a boat or a floating build.	Bir kayığı suya indir ya da yüzen bir yapıya bin.
+Launch or board	İndir / bin
+Board or leave	Bin / in
+Rotate	Döndür
+Pull a log, a loose build or a beached boat.	Kütükleri ya da kıyıya oturan kayığı çek.
+Tie line	Bağla
+Release	Bırak
+Reel	Sar
+Climb to a ledge. Release early to jump clear.	Çıkıntıya tırman. Sıçramak için erken bırak.
+Remember a spot and return to it from anywhere.	Bulunduğun yeri işaretle ve dilediğin an geri dön.
+Set point	İşaretle
+Return	Geri dön
+Sculpt with the material and brush in your pack.	Seçtiğin malzeme ve fırça ile çevreyi şekillendir.
+Dig	Kaz
+Place	Yerleştir
+Material	Malzeme
+Recolour a surface without changing its shape.	Yüzeyin şeklini koruyarak rengini değiştir.
+Sample	Örnek al
+Join two points with a solid beam.	İki noktayı düz bir hatla birleştir.
+Cut line	Hat aç
+Draw line	Çiz
+Mark opposite corners of a solid block.	Dolu bir bloğun karşılıklı iki köşesini seç.
+Cut box	Kutu kes
+Build box	Kutu yap
+Mark opposite corners of a hollow shell.	İçi boş bir odanın karşılıklı köşelerini seç.
+Cut shell	Duvarları sil
+Build room	Oda yap
+Pick a centre, then a point on its surface.	Önce merkezi, sonra kürenin yüzeyinde bir nokta seç.
+Cut sphere	Küre kes
+Build sphere	Küre yap
+Fill an enclosed pit up to the aimed height.	Kapalı bir çukuru seçtiğin yüksekliğe kadar doldur.
+Fill pit	Çukuru doldur
+Set fire to wood and leaves. Water puts it out.	Odun ve yaprakları tutuştur. Su ateşi söndürür.
+Ignite	Tutuştur
+Spray a stream or fill a pool. Hold Shift to drain.	Su püskürt ya da bir havuz doldur. Boşaltmak için Shift basılı tut.
+Spray	Püskürt
+Pump	Doldur
+Blast terrain or split a loose build in two.	Yeri patlat ya da serbest bir yapıyı ikiye böl.
+Split	İkiye böl
+Mark a region to copy, cut, fill or paint.	Kopyalamak, kesmek veya boyamak için bir alan seç.
+First corner	İlk köşe
+Last corner	Son köşe
+Height	Yükseklik
+Use a plan or a copy of a marked region.	Bir planı veya seçili bölgenin kopyasını yerleştir.
+Build	İnşa et
+Drop loose	Serbest bırak
+Copy a selection or choose a plan in the atlas first.	Önce seçim kopyala ya da atlastan bir plan al.
+Belt	Kemer
+Press 1-9 for a slot, then pick a block	1-9 ile yuva seç, sonra bir blok al
+Point at a tool and press 1-9 to pin or unpin it	Bir aletin üzerine gel ve 1-9 ile kemere tak veya çıkar
+Undo	Geri al
+Redo	Yinele
+Cube	Küp
+Sphere	Küre
+Brush diameter	Fırça çapı
+Marked region	Seçili alan
+Clipboard	Pano
+Pick two corners to start	Başlamak için iki köşe seç
+No plan copied	Pano boş
+Mark a box	Alan seç
+Unmark	Seçimi kaldır
+Copy	Kopyala
+Cut	Kes
+Fill with	Doldur
+Delete	Sil
+My plans	Plan rafı
+Pick a slot to keep the copy in your clipboard.	Panodaki kopyayı saklamak için bir yuva seç.
+Choose a plan to put it on the clipboard.	Panoya almak için bir plan seç.
+Free	Boş
+Back	Geri
+Take plan	Panoya al
+Confirm replacement	Üzerine yaz
+Keep copy	Kopyayı sakla
+Replace plan	Planı değiştir
+Could not load the plan	Plan açılamadı
+Could not save the plan	Plan kaydedilemedi
+Plan saved on the shelf	Plan rafa kaydedildi
+Mark two opposite corners.	Karşılıklı iki köşeyi seç.
+The wheel changes the height.	Yüksekliği tekerlekle ayarla.
+Keep a copy here to build it again.	Yeniden kurmak için kopyasını sakla.
+Turn by 90 degrees	90 derece döndür
+Mirror	Aynala
+Place copy	Kopyayı yerleştir
+Stone	Taş
+Dirt	Toprak
+Grass	Çim
+Sand	Kum
+Planks	Tahta
+Log	Kütük
+Brick	Tuğla
+Glow	Işık taşı
+Water	Su
+Gravel	Çakıl
+Sandstone	Kumtaşı
+Leaves	Yaprak
+Snow	Kar
+Moss	Yosun
+Birch	Huş
+Blossom	Çiçekli
+Spruce	Ladin
+Copper	Bakır
+Lime	Ihlamur
+Poppy	Gelincik
+Daisy	Papatya
+Cornflower	Peygamber çiçeği
+Clover	Yonca
+Buttercup	Düğün çiçeği
+Violet	Menekşe
+Display	Görüntü
+World	Dünya
+Sound	Ses
+Resolution	Çözünürlük
+Auto	Oto
+Native	Tam
+Full screen	Tam ekran
+Shadows	Gölgeler
+Vertical sync	Dikey eşitleme
+Ambient occlusion	Ortam gölgeleri
+Anti-aliasing	Kenar yumuşatma
+Sun rays	Güneş ışınları
+Distant detail	Uzak ayrıntılar
+Bloom	Parlama
+Material patterns	Malzeme desenleri
+Local lights	Yerel ışıklar
+Performance overlay	Performans bilgisi
+Sky & weather	Gökyüzü ve hava
+Player & world	Oyuncu ve dünya
+Day cycle	Gün döngüsü
+Free flight	Serbest uçuş
+Loose builds fall	Desteksiz bloklar düşsün
+Mixer	Ses düzeyleri
+Forest ambience	Orman sesleri
+Wind, water and rain	Rüzgar, su ve yağmur
+On	Açık
+Off	Kapalı
+Rebind	Tuş ata
+All shortcuts	Kısayollar
+Restore defaults	Sıfırla
+Press input	Tuşa bas
+Press a key or button. Backspace clears. Esc cancels.	Bir tuşa bas. Backspace ile sil, Esc ile iptal et.
+Keyboard & mouse	Klavye ve fare
+Primary key	İlk tuş
+Alternate key	İkinci tuş
+Gamepad	Oyun kolu
++  New save	+  Yeni kayıt
+Name your save	Kayıt adı
+Enter to save        Esc to cancel	Enter ile kaydet        Esc ile iptal et
+No saves yet	Henüz kayıt yok
+Start with a new save or press F5 to quick save.	Yeni bir kayıt oluştur ya da F5 ile hızlı kaydet.
+Saved worlds	Kayıtlar
+Play time	Oyun süresi
+Damaged	Hasarlı
+Load	Yükle
+Save here	Buraya kaydet
+Confirm deletion	Silmeyi onayla
+Choose a save	Güncellemek ya da
+to load or update it.	yüklemek için seç.
+Autosave in	Otomatik kayda kalan
+Volume	Genel ses
+Music	Müzik
+Ambience	Ortam
+Rain	Yağmur
+Clouds	Bulutlar
+Look	Hassasiyet
+View	Görüş açısı
+Fly	Uçuş
+Hour	Saat
+Autosave	Otomatik kayıt
+Autosave Off	Otomatik kayıt kapalı
+min	dk
+deg	derece
+Walk forward	İleri
+Walk back	Geri
+Walk left	Sola
+Walk right	Sağa
+Jump / rise	Zıpla / yüksel
+Crouch / sink	Eğil / dal
+Run	Koş
+Fly / walk	Uç / yürü
+Pick up / drop	Al / bırak
+Break whole object	Nesneyi kır
+Dig / throw	Kaz / fırlat
+Pick material	Malzeme seç
+Delete marked box	Seçili alanı sil
+Inventory	Envanter
+Tool pack	Alet çantası
+Previous tool	Önceki araç
+Next tool	Sonraki araç
+Brush smaller	Fırçayı küçült
+Brush larger	Fırçayı büyüt
+Set on fire	Ateşe ver
+Previous material	Önceki malzeme
+Next material	Sonraki malzeme
+Show / hide keys	Tuşları göster / gizle
+Quick load	Hızlı yükle
+Fullscreen	Tam ekran
+Space	Boşluk
+Left Shift	Sol Shift
+Right Shift	Sağ Shift
+Left Ctrl	Sol Ctrl
+Right Ctrl	Sağ Ctrl
+Mouse Left	Sol tık
+Mouse Right	Sağ tık
+Mouse Middle	Orta tuş
+LMB	Sol tık
+RMB	Sağ tık
+MMB	Orta tuş
+Throw	Fırlat
+Drop	Bırak
+Distance	Mesafe
+Attached	Bağlı
+Open	Açık
+Drain	Boşalt
+Finish	Bitir
+First bank	İlk kıyı
+Empty	Boşalt
+Pour	Su ekle
+Row	Kürek çek
+Steer	Dön
+Brake	Fren
+Leave	İn
+Rowing	Kayıkta
+Camera	Kamera
+Swimming	Yüzme
+Walking	Yürüyüş
+Flying	Uçuş
+Menu	Menü
+Hide help	Yardımı gizle
+Last tool	Önceki araç
+Brush size	Fırça boyutu
+Break object	Nesneyi kır
+Ridge	Sırt
+River bend	Menderes
+Camp	Kamp
+Stairs	Merdiven
+Shelter	Barınak
+Narrows	Dar boğaz
+Trail complete	Rota tamam
+Map	Harita
+Plans	Planlar
+New world	Yeni dünya
+Seed	Tohum
+discovered	keşfedildi
+Zoom in	Yakınlaştır
+Zoom out	Uzaklaştır
+Track camp	Kampa yönel
+Visited	Gidildi
+Visit a marker on foot to unlock its plan.	İşarete yürüyerek ulaş ve planını aç.
+Set camp here	Buraya kamp kur
+Move camp here	Kampı buraya taşı
+Stop tracking	Takibi bırak
+Building plans	Yapı planları
+Launch on open water	Açık suya indir
+Sluice	Savak
+Fill it, then open the gate	Doldur ve kapağı aç
+Spray, pump and drain	Püskürt, doldur ve boşalt
+Trail light	Patika feneri
+Stone steps	Taş merdiven
+Visit	Keşfet
+92 m   /   Terrain	92 m   /   Arazi
+Enter a seed from 0 to 4294967295.	0 ile 4294967295 arası bir tohum gir.
+Leave this world?	Dünyadan ayrıl?
+Unsaved changes will be lost.	Kaydedilmemiş değişiklikler silinecek.
+New seed	Yeni tohum
+Start new world	Yeni dünyaya geç
+Landscape	Arazi
+Type a seed	Tohum gir
+Shuffle	Rastgele
+Create world	Dünya oluştur
+Entering the world	Dünyaya giriliyor
+Growing the forest	Orman büyüyor
+Terrain	Arazi
+Edit undone	Geri alındı
+Edit redone	Yinelendi
+Nothing to undo	Geri alınacak işlem yok
+Nothing to redo	Yinelenecek işlem yok
+Move closer to the timber	Ahşaba yaklaş
+Reach a trunk or fallen log	Bir gövdeye veya kütüğe yaklaş
+Aim at exposed ground	Açık zemini hedefle
+Find a trunk, branch or plank	Gövde, dal veya tahta hedefle
+Step away from the moving ground	Hareket edecek zeminden uzaklaş
+No uneven ground in reach	Zemin zaten düz
+Need free space for the bank	Toprağın yayılması için yer aç
+Choose a crossing above water	Suyun üstünden geçen bir yer seç
+A trunk or post is in the way	Köprünün önünde gövde ya da direk var
+Raise the crossing above the ground	Köprünün uçlarını daha yüksekten seç
+The bridge would hit a structure	Köprünün önünde bir yapı var
+Span cancelled	Köprü iptal edildi
+Now pick the other bank	Şimdi karşı kıyıyı seç
+Aim at the top of a surface	Yüzeyin üstünü hedefle
+Choose a solid footing	Sağlam bir zemin seç
+Plant on natural ground	Doğal zemine dik
+Choose a clear patch of ground	Boş bir alan seç
+Pick a bank at least 80 cm away	En az 80 cm uzakta bir kıyı seç
+A bridge spans up to 18 m	Köprü en fazla 18 m olabilir
+Choose banks closer in height	Benzer yükseklikte iki kıyı seç
+Start on solid ground or a pier	Zeminden ya da iskeleden başla
+Choose a shallower span	Daha az eğimli bir geçiş seç
+Find a floating deck	Yüzen bir güverte seç
+Aim at a boat to board it	Binmek için kayığı hedefle
+Find clear water at least 40 cm deep	En az 40 cm derinlikte açık su bul
+Move the skiff clear of the bank	Kayığı kıyıdan uzaklaştır
+No room to launch here	Kayık için alan yok
+Capsized	Kayık devrildi
+Line released	Halat bırakıldı
+Return point set	Dönüş noktası belirlendi
+Set a return point first	Önce dönüş noktası belirle
+The return point is blocked	Dönüş noktası kapalı
+Back at the waystone	Dönüş taşına ulaştın
+Select two corners and copy the box first	Önce iki köşe seç ve alanı kopyala
+Aim at water to drain	Boşaltmak için suyu hedefle
+Aim inside a basin	Bir çukurun içini hedefle
+Aim at a loose build to split it	Bölmek için serbest bir yapıyı hedefle
+Aim at open space above water or ground	Zeminin ya da suyun üstünde boş alan seç
+flying	Uçuş
+walking	Yürüyüş
+fire!	Ateş!
+Air	Hava
+Glowstone	Işık taşı
+Pink leaves	Pembe yaprak
+Copper leaves	Bakır yaprak
+Yellow flower	Sarı çiçek
+Purple flower	Mor çiçek
+Cyan flower	Turkuaz çiçek
+Pink flower	Pembe çiçek
+Flower centre	Çiçek göbeği
+Birch bark	Huş kabuğu
+Pine bark	Çam kabuğu
+Pine needles	Çam iğnesi
+Birch leaves	Huş yaprağı
+Autumn leaves	Sonbahar yaprağı
+Mushroom cap	Mantar şapkası
+Mushroom stem	Mantar sapı
+Stem	Sap
+White flower	Beyaz çiçek
+Red flower	Kırmızı çiçek
+Blue flower	Mavi çiçek
+Berry	Orman meyvesi
+Reed	Saz
+Cattail	Hasır otu
+Dark flower centre	Koyu çiçek göbeği
+Plane bark	Çınar kabuğu
+Willow leaves	Söğüt yaprağı
+Embers	Köz
+Char	Kömür
+Lime leaves	Ihlamur yaprağı
+Orange flower	Turuncu çiçek
+Material 1	Yuva 1
+Material 2	Yuva 2
+Material 3	Yuva 3
+Material 4	Yuva 4
+Material 5	Yuva 5
+Material 6	Yuva 6
+Material 7	Yuva 7
+Material 8	Yuva 8
+Material 9	Yuva 9
+North	K
+Northeast	KD
+East	D
+Southeast	GD
+South	G
+Southwest	GB
+West	B
+Northwest	KB
+Water  |  Right to fill, Shift+right to drain	Sağ tık ile doldur   Shift ve sağ tık ile boşalt
+Box marked: wheel sets its height, Ctrl+C copies, Ctrl+X cuts	Tekerlek ile yükseklik    Ctrl+C ile kopyala    Ctrl+X ile kes
+Corner 1 set	İlk köşe seçildi
+Corner 2 set	İkinci köşe seçildi
+not changed	Değişmedi
+every control back to its default	Tuşlar sıfırlandı
+Water cannot be painted on	Su boyanamaz
+That material is not in the inventory	Bu malzeme çantanda yok
+Mark both corners with Box select first	Önce iki köşeyi seç
+The box is empty	Seçilen alan boş
+Box deleted	Alan silindi
+Water is poured with the water jet	Doldurmak için su jetini kullan
+Step out of the box first	Önce seçilen alandan dışarı çık
+Box filled	Alan dolduruldu
+Nothing in the box to repaint	Bu alanda boyanacak yüzey yok
+Box repainted	Alan boyandı
+nothing to copy there (or the box is too large)	Seçilen alan boş veya çok büyük
+Choose Box select in Tools and mark both corners first	Araçlardan alan seçimini aç ve iki köşeyi işaretle
+Choose Box select in Tools, then copy the box	Alanı seç ve kopyala
+Step clear of the building plan	Planın dışına çık
+clipboard turned	Plan döndürüldü
+clipboard mirrored	Plan aynalandı
+aim at something within reach to set it on fire	Yakındaki bir nesneyi hedefle
+that does not burn: try wood, planks, leaves or moss	Ahşap, yaprak veya yosun gibi yanıcı bir malzeme seç
+dropped	Bırakıldı
+nothing to pick up within reach	Yakında alınacak bir şey yok
+thrown	Fırlatıldı
+slipped out of hand	Elinden kaydı
+Aim at a ledge within 26 m	26 metre içinde bir çıkıntı hedefle
+Aim at a loose log, boat or block	Serbest kütük, kayık veya blok seç
+Tools / Line, Box, Room, Ball	Atölye / Şekiller
+Tools / Fill	Atölye / Doldur
+Tools / Fire	Atölye / Ateş
+Tools / Water jet	Atölye / Su jeti
+Tools / Paint	Atölye / Boya
+Tools / Box select	Atölye / Alan seç
+Tools / Box	Çanta / Seçim
+Mouse	Fare
+Pad: sticks	Oyun kolu / Çubuklar
+Pad: buttons	Oyun kolu / Tuşlar
+Atlas, trails and building plans	Atlas, rotalar ve yapı planları
+the clock stands still	Zaman durdu
+appearance recipes: ON	Malzeme desenleri açık
+appearance recipes: OFF (catalog colours)	Malzeme desenleri kapalı
+support on place: ON (unsupported builds fall)	Desteksiz bloklar düşer
+support on place: OFF	Desteksiz bloklar havada kalır
+cube brush	Küp fırça
+sphere brush	Küre fırça
+Sluice  |  Left to build, Water jet to fill, dig the wooden gate	Sol tık ile kur, su jetiyle doldur, ahşap kapağı aç
+Menu, settings and resume	Menü, ayarlar ve oyuna dönüş
+Field and construction tools	Arazi ve inşa araçları
+Switch between the last two tools	Son iki alet arasında geçiş yap
+Choose a material, brush shape and size	Malzeme, fırça biçimi ve boyutu seç
+Right click both ends to build, left to dig	Sağ tıkla uçları seç ve kur, sol tıkla kaz
+Right click fills the pit or gap up to there	Sağ tıkla çukuru o seviyeye kadar doldur
+Equip, then click wood or leaves to ignite	Yakmak için ahşaba ya da yaprağa tıkla
+Left jet, right fill, Shift+right drain	Sol tık püskürtür, sağ doldurur, Shift ve sağ boşaltır
+Recolour the surface, the shape stays (right click picks)	Yüzeyi boya, sağ tıkla malzeme al
+Left and right click set the corners, wheel the height	Sol ve sağ tık köşeleri, tekerlek yüksekliği seçer
+Copy, cut, fill, repaint, turn or mirror, then stamp	Kopyala, kes, doldur, boya, döndür ve yerleştir
+jump / crouch (flying: up / down)	Zıpla ve eğil, uçarken yüksel ve alçal
+fly / walk	Uç veya yürü
+look	Etrafa bak
+dig / build (water sprays in the aim direction)	Kaz veya yerleştir
+material	Malzeme veya kemere takılan alet
+next tool (with Shift: the one before)	Sıradaki alet, Shift ile önceki
+brush size	Fırça boyutu
+break a whole object (a flower, a log)	Çiçek ya da kütük gibi nesneleri bütün olarak kır
+set on fire what is under the crosshair	Hedefi yak
+blast	Patlat
+take the material under the crosshair in hand	İşaretli malzemeyi al
+undo / redo	Geri al ve yinele
+copy / paste / turn / mirror / fire	Kopyala, yapıştır, döndür, aynala ve yak
+cut / fill / delete the marked box	Seçimi kes, doldur veya sil
+pick up a loose piece or a whole object / drop (dig throws)	Nesneyi tut ve bırak, kazma tuşuyla fırlat
+quick save / load	Hızlı kaydet ve yükle
+walk / look	Yürü ve etrafa bak
+as set in Controls (Start: pause / play)	Kontrollerdeki atamalar, Start ile duraklat
+show or hide the keys on screen	Ekrandaki tuşları göster veya gizle
+toggle fullscreen	Tam ekranı aç veya kapat
+sphere / cube brush	Küre veya küp fırça
+unsupported builds fall	Desteksiz yapıları düşür
+views: normal, steps, normals, depth, colour	Görünüm, adım, normal, derinlik, renk
+Settings / Display	Ayarlar / Görüntü
+Resolution, lighting and frame statistics	Çözünürlük, aydınlatma ve performans
+Settings / World & sound	Ayarlar / Dünya ve ses
+Time, weather, audio and movement	Saat, hava, ses ve hareket
+info panel	Bilgi paneli
+Poured	Dolduruldu
+Drained	Boşaltıldı
+Picked	Alındı
+Copied	Kopyalandı
+cells	voksel
+Plan unlocked	Plan açıldı
+Click to build, Ctrl+R to turn	Tıkla ve kur, Ctrl+R ile döndür
+Quick saved	Hızlı kayıt alındı
+Quick loaded	Hızlı kayıt yüklendi
+Previous save restored	Önceki kayıt geri yüklendi
+Saved	Kaydedildi
+Loaded	Yüklendi
+Deleted	Silindi
+Choose a save name	Bir kayıt adı seç
+Too heavy	Çok ağır
+Walk	Yürü
+Saved plans	Planlar
+Choose a slot to keep your design in the pack.	Tasarımını saklamak için bir yuva seç.
+Use the wheel to turn pages.	Sayfaları tekerlekle değiştir.
+Save	Kayıt
+Del clears the name    Esc cancels	Del adı temizler    Esc iptal eder
+min ago	dk önce
+h ago	saat önce
+days ago	gün önce
+just now	Az önce
+Save now	Kaydet
+Board a boat, then press F8	Kayığa bin, sonra F8 tuşuna bas
+Start or end the river cup while aboard	Kayıkta nehir yarışını başlat veya bitir
+Find a wider stretch of water	Daha geniş bir su alanı bul
+Race ended	Yarış bitti
+Lap	Tur
+Row to start	Kürek çek ve başla
+New best	Yeni rekor
+Finish time	Bitiş süresi
+Find open water	Açık su bul
+Board a skiff	Kayığa bin
+River cup	Nehir kupası
+Two laps. Three flags. Beat your best time.	İki tur, üç bayrak. Kendi rekorunu kır.
+Pass close to the orange flag.	Turuncu bayrağın yanından geç.
+The chequered flag marks the lap line.	Damalı bayrakta turu tamamla.
+The clock starts when you row.	Kürek çektiğinde süre başlar.
+Course best	Parkur rekoru
+Last run	Son yarış
+Continue race	Yarışa dön
+End race	Yarışı bitir
+Take skiff	Kayığı seç
+Start race	Yarışı başlat
+Chart here	Burada kur
+F8 aboard   Start or end a race	Kayıkta F8   Yarışı başlat veya bitir

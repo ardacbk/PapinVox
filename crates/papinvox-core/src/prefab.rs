@@ -49,6 +49,21 @@ impl Prefab {
         }
     }
 
+    /// Fill the intersection of a half-open box with this plan.
+    pub fn fill_box(&mut self, min: IVec3, max: IVec3, material: MaterialId) {
+        let lo = min.max(IVec3::ZERO);
+        let hi = max.min(self.size);
+        if lo.cmpge(hi).any() {
+            return;
+        }
+        for z in lo.z..hi.z {
+            for y in lo.y..hi.y {
+                let start = self.index(IVec3::new(lo.x, y, z));
+                self.cells[start..start + (hi.x - lo.x) as usize].fill(material);
+            }
+        }
+    }
+
     /// Copy the cells of the half-open box `[min, max)` out of the world
     /// (water and unloaded chunks as air). `None` past [`MAX_CELLS`].
     pub fn extract(world: &World, min: IVec3, max: IVec3) -> Option<Self> {

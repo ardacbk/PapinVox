@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 use papinvox_core::sim::FixedClock;
 use papinvox_render::Renderer;
 
-use crate::{draw_loading, Config, Engine, Game, LoadStep};
+use crate::{Config, Engine, Game, LoadStep};
 
 /// Bytes of new coarse levels sent to the GPU a frame (about 2 ms of copying;
 /// all 200 MB at once held a frame up 87-148 ms).
@@ -253,7 +253,7 @@ impl Gfx {
         steps.push(("Building the land round you", step(state.near, true)));
         steps.push(("Sending it to the graphics card", step(ready, state.built())));
         engine.ui.begin(self.size);
-        draw_loading(&mut engine.ui, &steps, seconds);
+        engine.loading_page(&steps, seconds);
         r.draw_ui(&self.device, &self.queue, view, &engine.ui);
         ready
     }
@@ -293,7 +293,7 @@ impl Gfx {
             r.upload_near(&self.device, &self.queue, near, LOD_UPLOAD_BYTES);
         }
         r.set_near_lights(engine.near());
-        let poses: Vec<_> = engine.sim.bodies.iter().map(|b| b.render_pose(alpha)).collect();
+        let poses = engine.render_poses(alpha);
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);
         r.emit(&engine.effects.emitters);
         let ripple_center = engine.camera.pos + engine.camera.forward() * (8.0 * Engine::cells_per_metre());

@@ -122,7 +122,7 @@ impl Engine {
         }
         let i = self.controls.materials.iter().position(|&x| x == m)?;
         self.take_material(i);
-        self.status = format!("Picked {}", papinvox_core::material::get(m).map_or("material", |m| m.name));
+        self.status = format!("{}    {}", self.ui_text("Picked"), self.ui_text(&super::menu::material_name(m)));
         Some(m)
     }
 
@@ -169,7 +169,14 @@ impl Engine {
                     self.status = "The box is empty".into();
                     return false;
                 };
-                self.status = format!("{} {} x {} x {} cells", if op == BoxOp::Cut { "Cut" } else { "Copied" }, p.size.x, p.size.y, p.size.z);
+                self.status = format!(
+                    "{}    {} x {} x {} {}",
+                    self.ui_text(if op == BoxOp::Cut { "Cut" } else { "Copied" }),
+                    p.size.x,
+                    p.size.y,
+                    p.size.z,
+                    self.ui_text("cells")
+                );
                 self.clipboard = Some(p);
                 if op == BoxOp::Cut {
                     self.edit(shape, AIR);
@@ -177,7 +184,7 @@ impl Engine {
                 }
                 // ready to place it
                 if self.menu.tool == Tool::Select {
-                    self.menu.tool = Tool::Stamp;
+                    self.equip_tool(Tool::Stamp);
                 }
             }
             BoxOp::Delete => {

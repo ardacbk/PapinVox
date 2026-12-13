@@ -54,6 +54,7 @@ const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
 const K_RAIN: u32 = 5u;
 const K_LEAF: u32 = 6u;
+const K_BANK: u32 = 7u;
 const MAT_GRASS: u32 = 3u;
 // palette w: material flags (papinvox_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
 
@@ -198,6 +199,16 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
                 dead = true;
             }
         }
+    } else if (!dead && k == K_BANK) {
+        // Integrate differences, so the same piece lands on its bank at
+        // any frame rate. The crest rises as the turf slides sideways.
+        let duration = 0.36;
+        let a = max(0.0, 1.0 - (p.life + dt) / duration);
+        let b = 1.0 - p.life / duration;
+        let travel = p.vel * duration;
+        let height = min(0.48 * cpm, length(travel) * 0.37 + 0.06 * cpm) * (0.84 + 0.32 * shade);
+        p.pos += travel * (smoothstep(0.0, 1.0, b) - smoothstep(0.0, 1.0, a));
+        p.pos.y += 4.0 * height * (b * (1.0 - b) - a * (1.0 - a));
     } else if (!dead && k == K_DEBRIS) {
         let in_water = world_mat(p.pos) == MAT_WATER;
         if (in_water) {

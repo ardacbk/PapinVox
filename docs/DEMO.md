@@ -18,7 +18,34 @@ while the leaves give way.
 cargo run --release -p papinvox-demo
 ```
 
-Choose **Resume** to play. While playing, the bar at the bottom shows the materials (1–9) and the equipped tool. The compass at the top shows your heading. **F1** expands the display with coordinates, trail tracking and key hints. Press **Esc** to pause and open the world menu. **Inventory** (also **Tab**) shows each material by name and block icon and lets you change brush shape and diameter. **Tools** equips fire, the water jet and editing tools. **Settings** controls the display, weather, audio and movement.
+Choose **Play**. Use EN/TR on the home screen to change the language.
+**Esc** pauses or resumes. **G** opens the pack. The Field and Workshop
+tabs show each tool's actions. Point at a tool or focus it with the arrow
+keys and press **1–9** to pin it. Repeat to unpin it. The clipboard stamp
+is temporary. **Tab** opens Materials. Press a number to select a belt slot
+and click a block to put it there, replacing any tool shortcut. **R**
+switches between your last two tools. **F1** shows coordinates and hints.
+
+### Field tools
+
+| Tool | Use |
+| --- | --- |
+| Earthshift | Left moves soil out to the rim. Right pulls it in. Roll the wheel for a 20–100 cm radius. Obstructed plants and water limit the move. |
+| Grader | Left redistributes high spots into low ones. Right makes a finer pass. |
+| Path | Left lays a trail. Right restores turf. Roll the wheel to set the width. |
+| Wildflowers / Sapling | Roll to choose a species. Left plants a cluster or tree. Right plants a single bloom or spruce. |
+| Wood axe | Left notches timber. Right cuts through a trunk. Aim at a fallen piece to split it. |
+| Lantern | Left builds a post. Right sets a small light. |
+| Footbridge | Left click two banks up to 18 m apart. Roll to switch rails. Right cancels. Undo removes the entire span. |
+| Tow rope | Left attaches to a loose body. Roll to reel in or pay out. Right releases it. |
+| Grapple | On foot, aim at a ledge and left click. Release with right click or jump. |
+| Waystone | Left remembers your position. Right returns there if clear. |
+
+Under **Selection**, copy a marked box and preview its rotation and mirror
+before placing it. **My plans** holds eight copies in `saves/plans` shared
+by worlds at the same resolution. Replacing a model needs a second click.
+World saves keep the player pose, belt, field settings, return point and
+boat seat. A temporary clipboard is separate from the save.
 
 The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm; the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. Automatic scaling targets 60 FPS by default. Choose a fixed scale in Settings to override it. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics uses 10 cm colliders. Water groups 10 cm subcells into 20 cm flow cells. Use the startup example to time generation locally.
 
@@ -50,13 +77,13 @@ you or the camera would be inside a solid cell. **Ctrl+R** turns the plan,
 
 ### Fill a well and release the water
 
-Choose **F7 → Water** or **Tools → Water jet**. Aim at the floor inside
+Choose **F7 → Plans → Water jet** or **G → Workshop → Water jet**. Aim at the floor inside
 a hole. Hold right mouse to pour, or Shift + right mouse over water to
 drain. The marker follows the surface and turns gold when draining. Each
 pulse transfers up to 1,024 litres. The counter reports the actual amount.
 Left mouse fires the narrow jet. Pumping is recorded and is not undoable.
 
-For a ready-made test, choose **F7 → Sluice** and left click on clear,
+For a ready-made test, choose **F7 → Plans → Sluice** and left click on clear,
 level ground. Fill the stone basin from above. Select a solid material
 with a number key and dig through the lower wooden gate. Water runs out
 through the hole and the level drops. The water grid resolves 10 cm
@@ -64,15 +91,19 @@ openings, so make the hole at least 20 cm wide for a strong flow.
 
 ### Launch a skiff or a custom build
 
-Choose **F7 → Skiff**. Aim at open space over the river. Gold corners
-mark the drop position three metres ahead. Right click to release the boat.
-The current carries it, and you can dig into the hull or break it apart.
-The same action works on a build copied with Box select. The copy starts
-as one rigid body. Its materials determine its mass and how low it floats.
-Launch is recorded in replays and checkpoints. Undo applies to fixed stamps
-only. The boat has no motor or steering controls.
+Choose **G → Skiff** or **F7 → Plans → Skiff**. Aim at clear water at
+least 40 cm deep. The wheel turns the launch guide. Left click launches
+and boards a boat. W/S row, A/D steer, Space brakes and the wheel zooms.
+E or right click leaves the boat. Aim at an existing floating build and
+click with Skiff to board it. To launch a copy, use Stamp and right click.
+Its materials determine its mass. Undo applies only to fixed stamps.
 
-With **Tools → Blast**, aim at a loose build. The gold rectangle follows
+Press **F8** aboard or use **F7 → River cup**. The course needs room
+for three flags and clear water between them. Row close to each flag
+in order for two laps. The clock starts with motion. Best times are
+stored per course. Press F8 again or leave the boat to end the race.
+
+With **Workshop → Blast**, aim at a loose build. The gold rectangle follows
 its local cross section. Right click cuts through that section, removing
 one voxel layer. Each surviving piece moves and floats independently.
 Left click blasts the nearest build or terrain. A cut on a moving build
@@ -106,14 +137,15 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | --- | --- |
 | Esc | Open the world menu, or resume play. Built-in actions can be changed on the Controls page (Bindings); they are the defaults. |
 | Tab | Open the material inventory: the nine on the bar, and 18 more below. A click on one of those puts it in the slot in hand. |
-| F7 | Open or close the Atlas in either landscape |
-| ` (left of 1) | Next tool: brush, paint, line, box, room, ball, fill, fire, water jet, blast, box select, stamp (the bar at the bottom shows it beside the materials). With Shift, the one before. |
-| Tools → Line / Box / Room / Ball | Right click both ends to build, or left click both to dig; the other button cancels. The outline and its size in metres follow the crosshair, and over the sky the second point stays as far away as the first. The brush size is the thickness. A room is hollow and gets 2.4 m of headroom when marked out on the ground. A ball goes from its centre to its edge. |
-| Tools → Fill | Right click a cell in a pit, a trench or between walls to fill it level with that cell. An open hollow is refused. |
-| Tools → Fire / Water jet | Fire ignites. Water sprays with left, fills with right and drains with Shift + right |
-| Tools → Paint | Left click recolours the surface with the material in hand (hold to repeat); the shape stays. Right click takes the material under the crosshair. Leaves and flowers only take other leaves and flowers. |
-| Tools → Box select | Left and right click mark opposite corners, the wheel raises or lowers the top. Copying or cutting equips Stamp: left click fixes the copy, right click drops it as a body, the wheel turns it. |
-| Tools → Box | Copy, cut, fill, repaint or delete the marked box (at most 4 m cubed at 2.5 cm), turn or mirror the copy |
+| G / R | Open field tools / return to the previous tool |
+| F7 / F8 | Open the Atlas / start or end a race aboard a boat |
+| ` (left of 1) | Cycle through available tools. Shift reverses the order. |
+| Workshop → Line / Box / Room / Ball | Right click both ends to build, or left click both to dig; the other button cancels. The outline and its size in metres follow the crosshair, and over the sky the second point stays as far away as the first. The brush size is the thickness. A room is hollow and gets 2.4 m of headroom when marked out on the ground. A ball goes from its centre to its edge. |
+| Workshop → Fill | Right click a cell in a pit, a trench or between walls to fill it level with that cell. An open hollow is refused. |
+| Workshop → Fire / Water jet | Fire ignites. Water sprays with left, fills with right and drains with Shift + right |
+| Workshop → Paint | Left click recolours the surface with the material in hand (hold to repeat); the shape stays. Right click takes the material under the crosshair. Leaves and flowers only take other leaves and flowers. |
+| Workshop → Box select | Left and right click mark opposite corners, the wheel raises or lowers the top. Copying or cutting equips Stamp: left click fixes the copy, right click drops it as a body, the wheel turns it. |
+| Selection | Copy, cut, fill, repaint or delete the marked box (at most 4 m cubed at 2.5 cm), turn or mirror the copy |
 | Settings → Display | Toggle fullscreen, choose a fixed trace size or Auto, set the field of view and look speed |
 | WASD | Walk (hold Shift to run) |
 | Space | Jump (swim up in deep water) |
@@ -140,7 +172,7 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Z | Light from glowing blocks on / off |
 | F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo); F1 toggles the key list and persistent brush details. With these hidden, changing the brush briefly displays its details |
 | M | Appearance recipes on / off (catalog colours) |
-| G / O / H / L / J / N / R / V | Shadows / ambient occlusion / temporal anti-aliasing / distant-voxel filtering / light shafts / bloom / fixed render scale (1, 0.75, 0.5) / vsync |
+| O / H / L / J / N / V | Ambient occlusion / temporal anti-aliasing / distant filtering / light shafts / bloom / vsync. Shadows and resolution are in Settings → Display. |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`); named saves and autosaves are on the menu's Saves page |
 | F10 | Show frame times, output and trace sizes, position, upload bytes and body counts |
 | F11 | Toggle borderless fullscreen on the current monitor |

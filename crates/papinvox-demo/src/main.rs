@@ -10,13 +10,15 @@
 //!   1-9 / wheel      material               [ / ]     brush radius
 //!   B sphere / cube brush                    K support on place
 //!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth  F6 surface colour
-//!   G shadows  O ambient occlusion  H anti-aliasing  L far filter
+//!   G tools  R previous tool  F7 atlas  F8 river cup while aboard
+//!   O ambient occlusion  H anti-aliasing  L far filter
 //!   J light shafts  N bloom  M appearance recipes  T / Y sun
-//!   R render scale  V vsync  F5 save  F9 load
+//!   V vsync  F5 save  F9 load
 //!   P counters
 
 mod atlas;
 mod bench;
+mod field_shots;
 mod import;
 mod offline;
 mod play;
@@ -154,6 +156,7 @@ impl App {
         e.controls.brush = if matches!(params.scene, Scene::Gorge | Scene::Wildwood) { params.res } else { 3 * params.res };
         e.controls.edit_repeat_ticks = 6;
         e.controls.cube_brush = true;
+        e.saves.plans_dir = Some(PathBuf::from("saves/plans"));
         let atlas = atlas::Atlas::new(&params);
         if atlas.is_some() && (params.scene != Scene::Landscape || params.seed != GenParams::default().seed) {
             let folder = PathBuf::from("saves").join(format!("{}-{}-r{}", params.scene.id(), params.seed, params.res));
@@ -251,6 +254,9 @@ impl Game for Demo {
             a.visit(e);
         }
     }
+    fn save_player(&self) -> bool {
+        true
+    }
     fn save_data(&self) -> Vec<u8> {
         self.atlas.as_ref().map_or_else(Vec::new, atlas::Atlas::save)
     }
@@ -285,6 +291,7 @@ impl Game for Demo {
         .collect();
         if self.atlas.is_some() {
             help.insert(0, ("F7".into(), "Atlas, trails and building plans".into()));
+            help.insert(1, ("F8".into(), "Start or end the river cup while aboard".into()));
         }
         help
     }
@@ -301,7 +308,6 @@ impl Game for Demo {
             KeyCode::F3 => s.debug_mode = 2,
             KeyCode::F4 => s.debug_mode = 3,
             KeyCode::F6 => s.debug_mode = 4,
-            KeyCode::KeyG => s.shadows = !s.shadows,
             KeyCode::KeyO => s.ao = !s.ao,
             KeyCode::KeyH => s.taa = !s.taa,
             KeyCode::KeyL => s.far_filter = !s.far_filter,
@@ -346,20 +352,12 @@ impl Game for Demo {
                 e.controls.cube_brush = !e.controls.cube_brush;
                 e.status = if e.controls.cube_brush { "cube brush".into() } else { "sphere brush".into() };
             }
-            KeyCode::F10 => e.diagnostics = !e.diagnostics,
-            KeyCode::KeyR => {
-                let now = e.gpu_info.render_scale;
-                let next = if now > 0.9 {
-                    0.75
-                } else if now > 0.6 {
-                    0.5
-                } else {
-                    1.0
-                };
-                e.view.render_scale = Some(next);
-                e.view.auto_scale = Some(false);
-                e.status = format!("render scale {next}");
+            KeyCode::F8 if e.aboard() => {
+                if let Some(a) = &mut self.atlas {
+                    a.race(e);
+                }
             }
+            KeyCode::F10 => e.diagnostics = !e.diagnostics,
             KeyCode::KeyV => {
                 let on = !e.gpu_info.vsync;
                 e.view.vsync = Some(on);
@@ -436,6 +434,14 @@ fn main() {
         landscape.scene = Scene::Wildwood;
         landscape.bridge = false;
     }
+    if args.iter().any(|v| v == "--earth-trial") {
+        field_shots::earth_trial(landscape);
+        return;
+    }
+    if let Some(i) = args.iter().position(|v| v == "--field-shot") {
+        field_shots::capture(landscape, args.get(i + 1).map_or("shots", String::as_str));
+        return;
+    }
     if let Some(i) = args.iter().position(|v| v == "--atlas-shot") {
         atlas::shots(landscape, args.get(i + 1).map_or("shots", String::as_str));
         return;
@@ -457,7 +463,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--play") {
         if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "trees") {
-            play::play_tree();
+            play::play_tree(args.iter().any(|a| a == "--axe"));
             return;
         }
         // --record DIR: also write every third frame (slower: measure without it)

@@ -23,7 +23,9 @@ const GLYPH: u32 = 8;
 /// Atlas layout: 16 glyphs per row; 128 ASCII + 96 Latin-1 glyphs, then
 /// [`EXTRA`].
 const ATLAS_COLS: u32 = 16;
-const ATLAS_GLYPHS: u32 = 224 + EXTRA.len() as u32;
+const FACE_SIZE: u32 = 224 + EXTRA.len() as u32;
+const ATLAS_GLYPHS: u32 = FACE_SIZE * 3;
+mod letters;
 /// Letters beyond Latin-1, drawn in the same style (rows top to bottom, bit 0
 /// is the leftmost pixel): the Turkish ones.
 const EXTRA: [(char, [u8; 8]); 6] = [
@@ -255,8 +257,10 @@ impl UiPass {
                 font8x8::legacy::BASIC_LEGACY[g as usize]
             } else if g < 224 {
                 font8x8::legacy::LATIN_LEGACY[(g - 128) as usize]
-            } else {
+            } else if g < FACE_SIZE {
                 EXTRA[(g - 224) as usize].1
+            } else {
+                letters::rows(g)
             }
         };
         for g in 0..ATLAS_GLYPHS {

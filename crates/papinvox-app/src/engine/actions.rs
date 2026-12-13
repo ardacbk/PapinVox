@@ -26,7 +26,9 @@ impl Engine {
         if c.pause_menu {
             add("Esc".into(), "Menu, settings and resume");
             if c.editing {
-                add(format!("{} / Inventory", n(action::INVENTORY)), "Choose a material, brush shape and size");
+                add(n(action::PACK), "Field and construction tools");
+                add(n(action::SWAP_TOOL), "Switch between the last two tools");
+                add(format!("{} / {}", n(action::INVENTORY), self.ui_text("Materials")), "Choose a material, brush shape and size");
                 add("Tools / Line, Box, Room, Ball".into(), "Right click both ends to build, left to dig");
                 add("Tools / Fill".into(), "Right click fills the pit or gap up to there");
                 add("Tools / Fire".into(), "Equip, then click wood or leaves to ignite");
@@ -37,14 +39,17 @@ impl Engine {
             }
         }
         if c.movement {
-            add(format!("{} {} {} {}", n(action::FORWARD), n(action::LEFT), n(action::BACK), n(action::RIGHT)), &format!("walk ({}: run)", n(action::RUN)));
+            add(
+                format!("{} {} {} {}", n(action::FORWARD), n(action::LEFT), n(action::BACK), n(action::RIGHT)),
+                &format!("{}    {}   {}", self.ui_text("Walk"), self.ui_text(&n(action::RUN)), self.ui_text("Run")),
+            );
             add(format!("{} / {}", n(action::JUMP), n(action::CROUCH)), "jump / crouch (flying: up / down)");
             add(n(action::FLY), "fly / walk");
             add("Mouse".into(), "look");
         }
         if c.editing {
             add(format!("{} / {}", n(action::DIG), n(action::BUILD)), "dig / build (water sprays in the aim direction)");
-            add(format!("{}-{}, wheel", n(action::MATERIALS[0]), n(action::MATERIALS[8])), "material");
+            add(format!("{}-{}, {}", n(action::MATERIALS[0]), n(action::MATERIALS[8]), self.ui_text("Wheel")), "material");
             if c.pause_menu {
                 add(n(action::NEXT_TOOL), "next tool (with Shift: the one before)");
             }
@@ -149,6 +154,16 @@ impl Engine {
             }
             return;
         }
+        if self.aboard() {
+            match id {
+                action::BUILD | action::PICK_UP => {
+                    self.end_ride();
+                    return;
+                }
+                action::DIG | action::BLAST | action::BREAK_OBJECT | action::FLY | action::PICK_MATERIAL | action::IGNITE | action::DELETE_BOX => return,
+                _ => {}
+            }
+        }
         match id {
             action::DIG | action::BUILD | action::BLAST => {
                 if !self.input.captured {
@@ -180,6 +195,7 @@ impl Engine {
                 self.hud_keys = !self.hud_keys;
                 self.prefs.dirty = true;
             }
+            action::SWAP_TOOL if c.editing && c.pause_menu => self.swap_tool(),
             action::NEXT_TOOL if c.editing && c.pause_menu => self.next_tool(),
             action::IGNITE if c.editing => self.ignite_target(),
             action::PICK_MATERIAL if c.editing && self.input.captured => {
@@ -197,7 +213,11 @@ impl Engine {
             action::FULLSCREEN => self.toggle_fullscreen(),
             _ if c.editing => {
                 if let Some(i) = action::MATERIALS.iter().position(|&m| m == id).filter(|&i| i < self.controls.materials.len()) {
-                    self.select_material(i);
+                    if let Some(tool) = self.field.pins[i] {
+                        self.equip_tool(tool);
+                    } else {
+                        self.select_material(i);
+                    }
                 }
             }
             _ => {}
@@ -206,6 +226,8 @@ impl Engine {
 
     /// Walk from where the eye is (it falls to the ground below), or fly.
     pub(super) fn toggle_flight(&mut self) {
+        self.end_ride();
+        self.cancel_hook();
         if self.player.take().is_some() {
             self.status = "flying".into();
             return;
@@ -231,13 +253,13 @@ impl Engine {
             match crate::saves::write_with_backup(&path, &self.save(game)) {
                 Ok(()) => {
                     let n = std::fs::metadata(&path).map_or(0, |m| m.len());
-                    format!("saved (tick {}, {:.1} MiB)", self.sim.tick, n as f64 / (1 << 20) as f64)
+                    format!("{}    {:.1} MiB", self.ui_text("Quick saved"), n as f64 / (1 << 20) as f64)
                 }
                 Err(e) => format!("save failed: {e}"),
             }
         } else {
             match crate::saves::read_with_fallback(&path).and_then(|(bytes, backup, problem)| self.load(game, &bytes).map(|_| (backup, problem))) {
-                Ok((false, _)) => format!("loaded (tick {})", self.sim.tick),
+                Ok((false, _)) => self.ui_text("Quick loaded").to_string(),
                 Ok((true, problem)) => format!("the quick save was damaged ({}); loaded the one before (tick {})", problem.unwrap_or_default(), self.sim.tick),
                 Err(e) => format!("load failed: {e}"),
             }

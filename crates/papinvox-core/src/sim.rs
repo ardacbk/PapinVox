@@ -18,6 +18,28 @@ pub enum Command {
         shape: EditShape,
         material: MaterialId,
     },
+    /// A single undoable stroke, centred at a global cell. The radius
+    /// is in cells and bounded to one metre in the simulation.
+    Stroke {
+        op_id: u64,
+        at: IVec3,
+        radius: i32,
+        mode: crate::field::Stroke,
+    },
+    /// Paddle a floating body along its local long axis. Inputs are signed
+    /// percentages. Positive steering turns to starboard.
+    Row {
+        body: u64,
+        throttle: i8,
+        turn: i8,
+        brake: bool,
+    },
+    /// A tension-only line from the player's hand to a loose body.
+    Tow {
+        body: u64,
+        hand: Vec3,
+        length_m: f32,
+    },
     /// Revert the cells changed by `target` that still hold its values.
     Undo {
         op_id: u64,
@@ -108,6 +130,7 @@ pub enum Command {
 enum Nudge {
     Push(u64, Vec3, Vec3, f32),
     Hold(u64, Vec3),
+    Tow(u64, Vec3, f32),
     Throw(u64, Vec3, f32),
     /// (centre in global cells, reach in cells, speed at the centre m/s).
     Blast(Vec3, f32, f32),
@@ -337,6 +360,10 @@ pub struct Sim {
     pub crumbs: Vec<Crumb>,
     /// Successful transfers in the last tick, for visual feedback.
     pub pumped: Vec<(IVec3, bool, i64)>,
+    /// Successful field strokes (operation id, change set index in this step).
+    pub strokes: Vec<(u64, usize)>,
+    /// Prefabs launched this tick, paired with their rigid body ids.
+    pub launched: Vec<(u64, u64)>,
     crumb_serial: u64,
     /// Objects lifted out of the world in the last tick: (op id, new body id).
     pub lifted: Vec<(u64, u64)>,
@@ -549,6 +576,8 @@ impl Sim {
             pushes: vec![],
             crumbs: vec![],
             pumped: vec![],
+            strokes: vec![],
+            launched: vec![],
             crumb_serial: 0,
             lifted: vec![],
             fire: Default::default(),
@@ -609,6 +638,9 @@ impl Sim {
         self.support_left = self.support_slice;
         self.lifted.clear();
         self.pumped.clear();
+        self.strokes.clear();
+        self.launched.clear();
+        let mut oars = Vec::new();
         for tc in due {
             match &tc.cmd {
                 Command::Edit { op_id, shape, material } => {
@@ -672,6 +704,49 @@ impl Sim {
                         changes.extend(detach);
                     } else {
                         self.counters.commands_rejected += 1;
+                    }
+                }
+                Command::Row { body, throttle, turn, brake } => {
+                    oars.push((*body, *throttle, *turn, *brake));
+                    self.counters.commands_applied += 1;
+                }
+                Command::Tow { body, hand, length_m } => {
+                    self.pushes.push(Nudge::Tow(*body, *hand, *length_m));
+                    self.counters.commands_applied += 1;
+                }
+                Command::Stroke { op_id, at, radius, mode } => {
+                    let chop = *mode == crate::field::Stroke::Chop;
+                    let limit = if chop { crate::field::FELL_DM } else { 10 };
+                    let r = (*radius).clamp(1, limit * crate::res());
+                    let pad = if chop { IVec3::new(r + 1, crate::res() + 1, r + 1) } else { IVec3::splat(2 * r + 1) };
+                    if self.world.is_applied(*op_id) {
+                        self.counters.commands_duplicate += 1;
+                    } else if at.as_i64vec3().abs().max_element() > i64::from(i32::MAX - 1024) {
+                        self.counters.commands_rejected += 1;
+                    } else {
+                        self.stream_ensure(*at - pad, *at + pad);
+                        stream_us += lap(&mut t);
+                        let writes = crate::field::plan(&self.world, &self.water, *at, r, *mode);
+                        if writes.is_empty() {
+                            self.counters.commands_rejected += 1;
+                        } else {
+                            self.world.claim_op(*op_id);
+                            let cs = self.world.write_cells(&writes);
+                            self.counters.commands_applied += 1;
+                            self.counters.cells_changed += cs.cells_changed as u64;
+                            self.strokes.push((*op_id, changes.len()));
+                            self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                            edit_us += lap(&mut t);
+                            let detach = self.spawn_detached(&cs);
+                            support_us += lap(&mut t);
+                            self.water.on_world_change(&self.world, &cs);
+                            for d in &detach {
+                                self.water.on_world_change(&self.world, d);
+                            }
+                            water_us += lap(&mut t);
+                            changes.push(cs);
+                            changes.extend(detach);
+                        }
                     }
                 }
                 Command::Push { body, at, dir, speed } => {
@@ -772,7 +847,9 @@ impl Sim {
                     } else if !self.can_launch(prefab, *at) {
                         self.counters.commands_rejected += 1;
                     } else if self.world.claim_op(*op_id) {
-                        self.spawn_body(crate::body::VoxelBody::from_world_cells(0, &prefab.cells_at(*at)));
+                        let id = self.spawn_body(crate::body::VoxelBody::from_world_cells(0, &prefab.cells_at(*at)));
+                        self.launched.push((*op_id, id));
+                        self.counters.commands_applied += 1;
                     }
                     edit_us += lap(&mut t);
                 }
@@ -920,6 +997,7 @@ impl Sim {
             for n in self.pushes.drain(..) {
                 match n {
                     Nudge::Push(id, at, dir, speed) => self.rigid.push(id, at, dir, speed),
+                    Nudge::Tow(id, hand, length) => self.rigid.tow(id, hand, length),
                     Nudge::Hold(id, target) => self.rigid.hold(id, target),
                     Nudge::Throw(id, dir, speed) => self.rigid.throw(id, dir, speed),
                     Nudge::Blast(at, reach, speed) => self.rigid.blast(at, reach, speed),
@@ -927,6 +1005,11 @@ impl Sim {
             }
             if !self.bodies.is_empty() {
                 self.water_forces = self.rigid.apply_water_with_drag(&self.world, &mut self.water, &self.bodies, self.support_rev >= 4);
+                for (id, throttle, turn, brake) in oars {
+                    if let Ok(i) = self.bodies.binary_search_by_key(&id, |b| b.id) {
+                        self.rigid.row(&self.bodies[i], self.water_forces[i].fraction, throttle, turn, brake);
+                    }
+                }
                 self.splash();
                 self.rigid.step();
                 self.rigid.read_back(&mut self.bodies);
@@ -1476,6 +1559,18 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} ignite {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
                 continue;
             }
+            Command::Stroke { op_id, at, radius, mode } => {
+                let _ = writeln!(s, "{} {} stroke {op_id} {} {} {} {radius} {}", c.tick, c.seq, at.x, at.y, at.z, mode.name());
+                continue;
+            }
+            Command::Row { body, throttle, turn, brake } => {
+                let _ = writeln!(s, "{} {} row {body} {throttle} {turn} {}", c.tick, c.seq, *brake as u8);
+                continue;
+            }
+            Command::Tow { body, hand, length_m } => {
+                let _ = writeln!(s, "{} {} tow {body} {} {} {} {length_m}", c.tick, c.seq, hand.x, hand.y, hand.z);
+                continue;
+            }
             Command::Crosscut { body, local } => {
                 let _ = writeln!(s, "{} {} crosscut {body} {} {} {}", c.tick, c.seq, local.x, local.y, local.z);
                 continue;
@@ -1587,6 +1682,36 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
         }
         let t: Vec<&str> = line.split_whitespace().collect();
         let err = |m: &str| format!("line {}: {m}: {line}", ln + 1);
+        if matches!((t.get(2).copied(), t.len()), (Some("stroke"), 9) | (Some("row"), 7) | (Some("tow"), 8)) {
+            let id = t[3].parse().map_err(|_| err("bad id"))?;
+            let cmd = match t[2] {
+                "stroke" => {
+                    let n = |i: usize| t[i].parse::<i32>().map_err(|_| err("bad stroke"));
+                    Command::Stroke {
+                        op_id: id,
+                        at: IVec3::new(n(4)?, n(5)?, n(6)?),
+                        radius: n(7)?,
+                        mode: crate::field::Stroke::parse(t[8]).ok_or_else(|| err("bad tool"))?,
+                    }
+                }
+                "row" => Command::Row {
+                    body: id,
+                    throttle: t[4].parse().map_err(|_| err("bad throttle"))?,
+                    turn: t[5].parse().map_err(|_| err("bad steering"))?,
+                    brake: match t[6] {
+                        "1" => true,
+                        "0" => false,
+                        _ => return Err(err("bad brake")),
+                    },
+                },
+                _ => {
+                    let n = |i: usize| t[i].parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| err("bad tow line"));
+                    Command::Tow { body: id, hand: Vec3::new(n(4)?, n(5)?, n(6)?), length_m: n(7)? }
+                }
+            };
+            out.push(TimedCommand { tick: t[0].parse().map_err(|_| err("bad tick"))?, seq: t[1].parse().map_err(|_| err("bad sequence"))?, cmd });
+            continue;
+        }
         if t.len() == 7 && t[2] == "crosscut" {
             let n = |i: usize| t[i].parse::<i32>().map_err(|_| err("bad local cell"));
             out.push(TimedCommand {

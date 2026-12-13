@@ -295,6 +295,8 @@ pub struct BodySlot {
     pub id: u64,
     pub revision: u64,
     pub index_base: u32,
+    /// Optional word offset into the GPU index for dry air inside a hull.
+    pub dry_offset: Option<u32>,
     pub dims: IVec3,
     /// The body's appearance anchor (`VoxelBody::pattern`, world cells).
     pub pattern: IVec3,
@@ -363,6 +365,11 @@ pub struct GpuGrid {
     /// A shared record is never written in place.
     shared: FastMap<u64, SmallVec<[u32; 1]>>,
     refs: FastMap<u32, u32>,
+    // During a large detachment, the old terrain records can be reused by
+    // the body. Until collected, this short queue owns their references.
+    retiring: Vec<(u32, u32)>,
+    retiring_words: u32,
+    retain_for_body: bool,
     /// free records by exact length (segregated free lists)
     free: FastMap<u32, Vec<u32>>,
     pages: usize,
@@ -395,6 +402,7 @@ struct BodyData {
     flat: Option<u32>,
     dims: IVec3,
     entries: Vec<u32>,
+    dry: Vec<u32>,
     /// Its glowing cells, in its local cells.
     lights: Vec<BrickLight>,
 }
@@ -417,6 +425,9 @@ impl GpuGrid {
             alloc: FastMap::default(),
             shared: FastMap::default(),
             refs: FastMap::default(),
+            retiring: vec![],
+            retiring_words: 0,
+            retain_for_body: false,
             free: FastMap::default(),
             pages: 0,
             uploaded_bytes_last: 0,
@@ -685,10 +696,10 @@ impl GpuGrid {
     /// Forget the record at `off` in the content table (before it changes or is freed).
     fn unshare(&mut self, off: u32, len: u32) {
         let h = record_hash(&self.pool[off as usize..(off + len) as usize]);
-        if let Some(offs) = self.shared.get_mut(&h) {
-            offs.retain(|o| *o != off);
-            if offs.is_empty() {
-                self.shared.remove(&h);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.shared.entry(h) {
+            entry.get_mut().retain(|o| *o != off);
+            if entry.get().is_empty() {
+                entry.remove();
             }
         }
     }
@@ -717,14 +728,28 @@ impl GpuGrid {
     /// [`Self::set_bodies`] with some bodies' bricks encoded ahead, by id
     /// (see [`Self::encode_body_bricks`]); the ones used are taken out.
     pub fn set_bodies_prepared(&mut self, bodies: &[crate::body::VoxelBody], pre: &mut FastMap<u64, BodyBricks>) -> Option<Upload> {
-        let same = self.body_slots.len() == bodies.len() && self.body_slots.iter().zip(bodies).all(|(s, b)| s.id == b.id && s.revision == b.revision);
+        self.set_scene(bodies, &[], pre)
+    }
+
+    /// Trace additional display-only bodies, such as a held tool, after
+    /// the simulated ones. Their ids must be disjoint. Both sets use
+    /// the same cache and share a single index upload.
+    pub fn set_scene(
+        &mut self,
+        bodies: &[crate::body::VoxelBody],
+        decorations: &[crate::body::VoxelBody],
+        pre: &mut FastMap<u64, BodyBricks>,
+    ) -> Option<Upload> {
+        self.collect_records(512);
+        let same = self.body_slots.len() == bodies.len() + decorations.len()
+            && self.body_slots.iter().zip(bodies.iter().chain(decorations)).all(|(s, b)| s.id == b.id && s.revision == b.revision);
         if same {
             return None;
         }
         let mut up = Upload { bodies_changed: true, ..Default::default() };
         let mut old = std::mem::take(&mut self.body_cache);
         let mut cache = FastMap::default();
-        for b in bodies {
+        for b in bodies.iter().chain(decorations) {
             let data = match old.remove(&b.id) {
                 Some(d) if d.revision == b.revision => d,
                 Some(mut d)
@@ -757,14 +782,15 @@ impl GpuGrid {
         let base = self.groups.len() as u32;
         let mut words = 0;
         let mut dirty = 0..0;
-        for b in bodies {
+        for b in bodies.iter().chain(decorations) {
             let d = &cache[&b.id];
             let index_base = match d.flat {
                 Some(off) => FLAT_BIT | off,
                 None => base + words as u32,
             };
             // Bound the changed blocks so a cut stays a single queue write.
-            for block in d.entries.chunks(256) {
+            let dry_offset = (!d.dry.is_empty()).then_some(base + words as u32 + d.entries.len() as u32);
+            for block in d.entries.chunks(256).chain(d.dry.chunks(256)) {
                 let end = words + block.len();
                 if self.body_index.get(words..end) != Some(block) {
                     if end > self.body_index.len() {
@@ -778,7 +804,7 @@ impl GpuGrid {
                 }
                 words = end;
             }
-            self.body_slots.push(BodySlot { id: b.id, revision: b.revision, index_base, dims: d.dims, pattern: b.pattern });
+            self.body_slots.push(BodySlot { id: b.id, revision: b.revision, index_base, dry_offset, dims: d.dims, pattern: b.pattern });
         }
         self.body_index.truncate(words);
         self.body_cache = cache;
@@ -816,6 +842,7 @@ impl GpuGrid {
             let p = brick(l);
             (p.z, p.y, p.x)
         });
+        data.dry = crate::hull::dry_cells(b);
         data.revision = b.revision;
     }
 
@@ -873,6 +900,7 @@ impl GpuGrid {
     fn encode_body(&mut self, b: &crate::body::VoxelBody, up: &mut Upload, pre: Option<BodyBricks>) -> BodyData {
         let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
         let BodyBricks { bricks, lights, .. } = pre.filter(|p| p.revision == b.revision).unwrap_or_else(|| Self::encode_body_bricks(b));
+        let dry = crate::hull::dry_cells(b);
         let cells = b.dims.x * b.dims.y * b.dims.z;
         let brick_words = bricks.len() + bricks.iter().map(|e| e.as_ref().err().map_or(0, |w| w.len())).sum::<usize>();
         let flat = match self.body_format {
@@ -884,7 +912,7 @@ impl GpuGrid {
             let cells: Vec<MaterialId> = b.cells.iter().collect();
             let words: Vec<u32> = cells.chunks(2).map(|p| p[0] as u32 | (p.get(1).copied().unwrap_or(AIR) as u32) << 16).collect();
             let off = self.place_body_record(&words, up);
-            return BodyData { revision: b.revision, flat: Some(off), dims: b.dims, entries: vec![], lights };
+            return BodyData { revision: b.revision, flat: Some(off), dims: b.dims, entries: vec![], dry, lights };
         }
         let entries = bricks
             .into_iter()
@@ -893,7 +921,7 @@ impl GpuGrid {
                 Err(words) => self.place_body_record(&words, up) + 1,
             })
             .collect();
-        BodyData { revision: b.revision, flat: None, dims: db, entries, lights }
+        BodyData { revision: b.revision, flat: None, dims: db, entries, dry, lights }
     }
 
     fn place_body_record(&mut self, words: &[u32], up: &mut Upload) -> u32 {
@@ -911,10 +939,10 @@ impl GpuGrid {
 
     /// One user less for the record at `off`; free it when it has none.
     fn drop_use(&mut self, off: u32, len: u32) {
-        let users = self.refs.get_mut(&off).expect("record has users");
-        *users -= 1;
-        if *users == 0 {
-            self.refs.remove(&off);
+        let std::collections::hash_map::Entry::Occupied(mut users) = self.refs.entry(off) else { panic!("record has no users") };
+        *users.get_mut() -= 1;
+        if *users.get() == 0 {
+            users.remove();
             self.unshare(off, len);
             // Safe to reuse: queue writes are ordered after in-flight GPU work.
             self.free.entry(len).or_default().push(off);
@@ -923,14 +951,41 @@ impl GpuGrid {
 
     fn release(&mut self, li: u32) {
         if let Some((off, len)) = self.alloc.remove(&li) {
+            if self.retain_for_body && self.retiring.len() < 16384 && self.retiring_words + len <= 1 << 20 {
+                self.retiring.push((off, len));
+                self.retiring_words += len;
+            } else {
+                self.drop_use(off, len);
+            }
+        }
+    }
+
+    fn collect_records(&mut self, budget: usize) {
+        for _ in 0..budget.min(self.retiring.len()) {
+            let (off, len) = self.retiring.pop().unwrap();
+            self.retiring_words -= len;
             self.drop_use(off, len);
         }
+    }
+
+    /// Update terrain just before publishing a large body. Defer recycling
+    /// at most 4 MiB of records, keeping them available to the next body.
+    /// Subsequent calls to [`Self::set_scene`] collect these in small batches.
+    pub fn update_for_detach(&mut self, world: &World, bricks: &[IVec3]) -> Upload {
+        self.retain_for_body = true;
+        let upload = self.update(world, bricks);
+        self.retain_for_body = false;
+        upload
     }
 
     /// The common entry of all in-grid bricks of a page, if there is one and it
     /// is empty or uniform (then the group can collapse).
     fn page_uniform(&self, gi: usize, off: usize) -> Option<u32> {
         let q = self.group_coord(gi) * GROUP;
+        if (q + IVec3::splat(GROUP)).cmple(self.dims).all() {
+            let first = self.pool[off];
+            return (!is_page(first) && self.pool[off + 1..off + PAGE].iter().all(|&v| v == first)).then_some(first);
+        }
         let mut v = None;
         for k in 0..PAGE {
             let l = q + IVec3::new(k as i32 % 4, (k as i32 / 4) % 4, k as i32 / 16);
@@ -1211,6 +1266,40 @@ mod tests {
         (w, IVec3::splat(-32), IVec3::splat(32))
     }
 
+    #[test]
+    fn retired_bricks_survive_reuse_and_release_all_references() {
+        let dims = IVec3::new(20, 8, 8);
+        let mut w = World::with_chunks(dims / 4);
+        let cells: Vec<_> = (0..dims.element_product())
+            .map(|i| {
+                let p = IVec3::new(i % dims.x, (i / dims.x) % dims.y, i / (dims.x * dims.y));
+                (p * BRICK, PLANKS)
+            })
+            .collect();
+        w.write_cells(&cells);
+        let mut g = GpuGrid::from_world(&w, IVec3::ZERO, dims);
+        let cleared = w.write_cells(&cells.iter().map(|&(c, _)| (c, AIR)).collect::<Vec<_>>());
+        g.update_for_detach(&w, &cleared.bricks);
+        assert!(g.brick_entries().all(|entry| entry == 0));
+        assert_eq!(g.retiring.len(), cells.len());
+        let b = crate::body::VoxelBody::from_local(1, dims * BRICK, &cells, Vec3::ZERO, glam::Quat::IDENTITY);
+        g.set_bodies(std::slice::from_ref(&b));
+        // A terrain edit reuses the same record before the queue empties.
+        let placed = w.write_cells(&cells[..1]);
+        g.update(&w, &placed.bricks);
+        for _ in 0..3 {
+            g.set_bodies(std::slice::from_ref(&b));
+            assert_eq!(body_cell(&g, &g.body_slots[0], cells[731].0), PLANKS);
+        }
+        assert_eq!(g.retiring_words, 0);
+        assert!(g.retiring.is_empty());
+        g.set_bodies(&[]);
+        assert_eq!(g.refs.values().copied().sum::<u32>(), 1);
+        let removed = w.write_cells(&[(IVec3::ZERO, AIR)]);
+        g.update(&w, &removed.bricks);
+        assert!(g.shared.is_empty() && g.refs.is_empty() && g.alloc.is_empty());
+    }
+
     /// Bricks encoded ahead give the grid it builds itself; a stale
     /// encoding (older revision) is not used.
     #[test]
@@ -1270,18 +1359,26 @@ mod tests {
         let mut grid = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
         grid.set_bodies(std::slice::from_ref(&b)).unwrap();
         let mut uploaded_index = grid.body_index.clone();
-        for (i, center) in [IVec3::new(16, 7, 8), IVec3::splat(20), IVec3::new(24, 29, 0)].into_iter().enumerate() {
+        // The open cut patches just the brick index. The next cut makes
+        // a sealed pocket, appending the dry mask to that index.
+        let cuts = [IVec3::new(0, 7, 8), IVec3::new(16, 7, 8), IVec3::splat(20), IVec3::new(24, 29, 0)];
+        for (i, center) in cuts.into_iter().enumerate() {
             let motion = b.motion();
             let removed = b.carve(&EditShape::Sphere { center, radius: 4.0 });
             b = b.into_parts_after_carve(&removed, motion, &mut 4).remove(0);
-            if i == 1 {
+            if i == 2 {
                 continue;
             } // renderer missed one revision
             let up = grid.set_bodies(std::slice::from_ref(&b)).unwrap();
             let dirty = up.body_index_range.unwrap();
             if i == 0 {
                 assert!(!dirty.is_empty() && dirty.len() < grid.body_index.len());
+                assert_eq!(grid.body_slots[0].dry_offset, None);
+            } else if i == 1 {
+                assert!(grid.body_slots[0].dry_offset.is_some());
+                assert!(grid.body_index.len() > uploaded_index.len());
             }
+            uploaded_index.resize(grid.body_index.len(), u32::MAX);
             uploaded_index[dirty.clone()].copy_from_slice(&grid.body_index[dirty]);
             assert_eq!(uploaded_index, grid.body_index);
             let mut fresh = GpuGrid::new(IVec3::ZERO, IVec3::ONE);

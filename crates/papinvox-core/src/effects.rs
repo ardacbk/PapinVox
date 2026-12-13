@@ -42,6 +42,8 @@ pub enum Kind {
     Rain = 5,
     /// A leaf from a nearby canopy, drifting down until it fades away.
     Leaf = 6,
+    /// Surface cells moved by the earth tool, with a fixed travel time.
+    Bank = 7,
 }
 
 /// A burst of `count` new particles. Each starts at a random point of the
@@ -129,6 +131,109 @@ fn big_size() -> u32 {
 }
 
 impl Effects {
+    /// Carry the skin of the cut in low arcs towards the bank that
+    /// actually received it. Sample columns, not the volume of the edit.
+    /// Every strip stays within the frame budget even on a 1.25 cm grid.
+    pub fn earth(&mut self, changes: &crate::world::ChangeSet, at: IVec3, radius: i32) {
+        const SECTORS: usize = 48;
+        let r = radius.clamp(1, 10 * crate::res());
+        let reach = r + (2 * r / 3).max(1);
+        let step = ((reach + 23) / 24).max(1);
+        let span = reach / step;
+        let side = 2 * span + 1;
+        let mut samples = vec![None; (side * side) as usize];
+        for run in &changes.runs {
+            let d = run.start - at;
+            if d.z.abs() > reach || d.z % step != 0 {
+                continue;
+            }
+            let from = run.new == crate::world::AIR;
+            let m = if from { run.old } else { run.new };
+            if !crate::field::terrain(m) {
+                continue;
+            }
+            let first = d.x + (-d.x).rem_euclid(step);
+            for x in (first..d.x + run.len as i32).step_by(step as usize) {
+                if x.abs() > reach {
+                    continue;
+                }
+                let i = ((d.z / step + span) * side + x / step + span) as usize;
+                let p = at + IVec3::new(x, d.y, d.z);
+                if samples[i].is_none_or(|(q, _, _): (IVec3, _, _)| q.y < p.y) {
+                    samples[i] = Some((p, from, m));
+                }
+            }
+        }
+        let sector = |p: IVec3| {
+            let d = (p - at).as_vec3();
+            ((d.z.atan2(d.x) / std::f32::consts::TAU + 1.0) * SECTORS as f32) as usize % SECTORS
+        };
+        let mut bank = [(Vec3::ZERO, 0); SECTORS];
+        let mut centre = Vec3::ZERO;
+        let mut n = 0;
+        for &(p, from, _) in samples.iter().flatten() {
+            if !from {
+                let offset = (p - at).as_vec3();
+                let (sum, count) = &mut bank[sector(p)];
+                *sum += offset;
+                *count += 1;
+                centre += offset;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        centre /= n as f32;
+        for (p, from, m) in samples.into_iter().flatten() {
+            if !from {
+                continue;
+            }
+            let (sum, count) = bank[sector(p)];
+            let end = if count > 0 { sum / count as f32 } else { centre };
+            let travel = end - (p - at).as_vec3();
+            let edge = step as f32;
+            self.emit(Emitter {
+                pos: p.as_vec3() + Vec3::splat(0.5),
+                spread: Vec3::splat(edge * 0.08),
+                vel: travel / 0.36,
+                jitter: 0.2 * edge,
+                ring: 0.0,
+                up: 0.0,
+                count: 1,
+                kind: Kind::Bank,
+                size: step as u32,
+                material: m,
+                life: (0.36, 0.36),
+            });
+        }
+    }
+
+    /// A paddle blade enters a wet column. Use one short pressure dip
+    /// and a matching crest at the blade's trailing edge.
+    pub fn paddle(&mut self, lip: Vec3, wake: Vec3) {
+        let radius = 1.55 * dm();
+        let tail = lip + wake * radius;
+        self.ripple(lip.x, lip.z, radius, 0.19);
+        self.ripple(tail.x, tail.z, radius, -0.19);
+        self.emit(Emitter {
+            spread: Vec3::splat(radius * 0.6),
+            vel: wake * dm() * 8.0,
+            up: 10.0 * dm(),
+            jitter: 5.5 * dm(),
+            life: (0.15, 0.52),
+            size: small_size(),
+            ..Emitter::new(Kind::Spray, lip, 7)
+        });
+        self.emit(Emitter {
+            spread: Vec3::splat(radius * 0.5),
+            vel: wake * dm() * 3.1,
+            life: (0.45, 1.12),
+            size: small_size(),
+            ..Emitter::new(Kind::Foam, tail, 9)
+        });
+    }
+
     /// The rim and aerated centre follow the actual transfer volume.
     pub fn pump(&mut self, at: Vec3, drain: bool, litres: f32) {
         let scale = (litres / 1024.0).cbrt().clamp(0.1, 1.0);
