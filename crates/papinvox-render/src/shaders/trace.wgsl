@@ -828,15 +828,12 @@ fn lod_solid(k: i32, c: vec3<i32>) -> f32 {
     return select(0.0, 1.0, blocks_ray(lod_mat(k, c)));
 }
 
-// face_ao in level k (cell and hit point in its cells)
-fn lod_face_ao(k: i32, cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>) -> f32 {
+// Same cell-centred occlusion in the distant grids.
+fn lod_face_ao(k: i32, cell: vec3<i32>, n: vec3<i32>) -> f32 {
     var u = vec3<i32>(1, 0, 0);
     var v = vec3<i32>(0, 0, 1);
     if (n.x != 0) { u = vec3<i32>(0, 1, 0); v = vec3<i32>(0, 0, 1); }
     if (n.z != 0) { u = vec3<i32>(1, 0, 0); v = vec3<i32>(0, 1, 0); }
-    let f = hp - vec3<f32>(cell);
-    let fu = clamp(dot(f, vec3<f32>(u)), 0.0, 1.0);
-    let fv = clamp(dot(f, vec3<f32>(v)), 0.0, 1.0);
     let o = cell + n;
     let local = o & vec3<i32>(7);
     let span = u + v;
@@ -852,8 +849,7 @@ fn lod_face_ao(k: i32, cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>) -> f32 {
     let pm = lod_solid(k, o + u - v);
     let mp = lod_solid(k, o - u + v);
     let mm = lod_solid(k, o - u - v);
-    var occ = pu * fu * fu + mu * (1.0 - fu) * (1.0 - fu) + pv * fv * fv + mv * (1.0 - fv) * (1.0 - fv);
-    occ += 0.6 * (pp * fu * fv + pm * fu * (1.0 - fv) + mp * (1.0 - fu) * fv + mm * (1.0 - fu) * (1.0 - fv));
+    let occ = 0.25 * (pu + mu + pv + mv) + 0.15 * (pp + pm + mp + mm);
     return clamp(1.0 - occ * 0.32, 0.35, 1.0);
 }
 
@@ -1224,13 +1220,7 @@ fn clouds(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
             // tops take the sky, sides half of it, undersides what the ground sends up
             let amb = mix(amb_bot, amb_top, n.y * 0.5 + 0.5) * (0.8 + 0.2 * sh);
             var col = 0.95 * (kc * (ndl * 0.4 + fwd * 0.12) * sh + amb);
-            // the voxel's edges, a little darker
-            let f = fract(hp / CLOUD_CELL);
-            var e = 1.0;
-            if (n.x == 0.0) { e = min(e, min(f.x, 1.0 - f.x)); }
-            if (n.y == 0.0) { e = min(e, min(f.y, 1.0 - f.y)); }
-            if (n.z == 0.0) { e = min(e, min(f.z, 1.0 - f.z)); }
-            col *= (0.88 + 0.12 * smoothstep(0.0, 0.05, e)) * (1.0 - 0.55 * P.lights_f.w);
+            col *= 1.0 - 0.55 * P.lights_f.w;
             let alpha = 0.35 + 0.63 * den;
             lit += tr * alpha * col;
             tr *= 1.0 - alpha;
@@ -1394,6 +1384,36 @@ fn brick_density(b: vec3<i32>, k: i32) -> f32 {
     return f32((header >> 21u) & 0x3FFu) / 512.0;
 }
 
+// Quadratic B-spline reconstruction for close banks. The derivative is
+// continuous at brick boundaries. Only the lighting changes, never the hit.
+fn bank_surface(p: vec3<f32>, k: i32) -> vec4<f32> {
+    let q = p / 8.0;
+    let c = vec3<i32>(floor(q));
+    let f = fract(q);
+    let lo = (1.0 - f) * (1.0 - f) * 0.5;
+    let hi = f * f * 0.5;
+    let mid = 1.0 - lo - hi;
+    let dl = f - 1.0;
+    let dc = 1.0 - 2.0*f;
+    let wx = vec3<f32>(lo.x,mid.x,hi.x);
+    let dx = vec3<f32>(dl.x,dc.x,f.x);
+    var sum = vec4<f32>(0.0);
+    for (var z = 0; z < 3; z++) {
+        let wz = select(select(lo.z,mid.z,z==1),hi.z,z==2);
+        let dz = select(select(dl.z,dc.z,z==1),f.z,z==2);
+        for (var y = 0; y < 3; y++) {
+            let wy = select(select(lo.y,mid.y,y==1),hi.y,y==2);
+            let dy = select(select(dl.y,dc.y,y==1),f.y,y==2);
+            let b = c + vec3<i32>(0,y-1,z-1);
+            let step_x = vec3<i32>(1,0,0);
+            let row = vec3<f32>(brick_density(b-step_x,k), brick_density(b,k), brick_density(b+step_x,k));
+            let v = dot(row,wx);
+            sum += vec4<f32>(dot(row,dx)*wy*wz, v*dy*wz, v*wy*dz, v*wy*wz);
+        }
+    }
+    return vec4<f32>(-sum.xyz * inverseSqrt(max(dot(sum.xyz,sum.xyz),1e-6)),sum.w);
+}
+
 // Interpolate occupancy at eight neighbouring sample centres. The gradient
 // and AO use the same samples. Stored brick density includes thin branches
 // and the slope across several terrace steps.
@@ -1467,15 +1487,13 @@ fn occluded_coarse(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> bool {
     return false;
 }
 
-// Smooth per-face voxel AO from the 8 neighbours in the outward layer.
-fn face_ao(cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>, d: vec3<i32>, ib: u32) -> f32 {
+// Evaluate once at the face centre. A neighbouring step must not
+// paint a dark border inside the receiving voxel.
+fn face_ao(cell: vec3<i32>, n: vec3<i32>, d: vec3<i32>, ib: u32) -> f32 {
     var u = vec3<i32>(1, 0, 0);
     var v = vec3<i32>(0, 0, 1);
     if (n.x != 0) { u = vec3<i32>(0, 1, 0); v = vec3<i32>(0, 0, 1); }
     if (n.z != 0) { u = vec3<i32>(1, 0, 0); v = vec3<i32>(0, 1, 0); }
-    let f = hp - vec3<f32>(cell);
-    let fu = clamp(dot(f, vec3<f32>(u)), 0.0, 1.0);
-    let fv = clamp(dot(f, vec3<f32>(v)), 0.0, 1.0);
     let o = cell + n;
     // When the whole stencil lies in an empty brick, all eight neighbours
     // are known from one lookup. Flat body storage has no brick entries.
@@ -1496,8 +1514,7 @@ fn face_ao(cell: vec3<i32>, n: vec3<i32>, hp: vec3<f32>, d: vec3<i32>, ib: u32) 
     let pm = solid_f(o + u - v, d, ib);
     let mp = solid_f(o - u + v, d, ib);
     let mm = solid_f(o - u - v, d, ib);
-    var occ = pu * fu * fu + mu * (1.0 - fu) * (1.0 - fu) + pv * fv * fv + mv * (1.0 - fv) * (1.0 - fv);
-    occ += 0.6 * (pp * fu * fv + pm * fu * (1.0 - fv) + mp * (1.0 - fu) * fv + mm * (1.0 - fu) * (1.0 - fv));
+    let occ = 0.25 * (pu + mu + pv + mv) + 0.15 * (pp + pm + mp + mm);
     return clamp(1.0 - occ * 0.32, 0.35, 1.0);
 }
 
@@ -1859,13 +1876,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // before its exit (the exit is the hit itself on the bottom)
             let submerged = h.water_t >= 0.0 && h.water_t < h.t && (h.water_x < 0.0 || h.water_x >= h.t - 0.01);
             let stone = h.mat == 1u || h.mat == 41u;
-            let terrain = stone || h.mat == 2u || h.mat == 3u || h.mat == 4u || h.mat == 8u;
-            if (!on_body && P.jitter.z > 0.5 && (fl > 0.5 || lvl >= 0 || stone || (terrain && submerged))) {
+            let terrain = stone || h.mat == 2u || h.mat == 3u || h.mat == 4u || h.mat == 8u || h.mat == 19u || h.mat == 25u;
+            if (!on_body && P.jitter.z > 0.5 && (fl > 0.5 || lvl >= 0 || terrain)) {
                 // Sample the bank at the voxel centre, keeping a single
                 // lighting value across the face even at arm's length.
-                let bank = select(0.0, 1.0 - smoothstep(0.35, 0.8, fl), stone && !submerged);
-                let ss = smooth_surface(mix(hp_frame, vec3<f32>(h.cell) + 0.5, bank), lvl);
-                if (dot(ss.xyz, ss.xyz) > 0.5) {
+                var ss: vec4<f32>;
+                if (terrain && fl < 1.0) {
+                    ss = bank_surface(vec3<f32>(h.cell) + 0.5, lvl);
+                } else {
+                    ss = smooth_surface(hp_frame, lvl);
+                }
+                // Opposite faces of a thin slab share the same density
+                // samples. Never light the floor with its underside normal.
+                let facing = dot(ss.xyz, n);
+                let slab = terrain && (facing < -0.1 || (ss.w < 0.24 && facing < 0.4));
+                if (!slab && dot(ss.xyz, ss.xyz) > 0.5) {
                     ns = ss.xyz;
                     smooth_v = ss.w;
                     lod = smoothstep(1.0, 3.0, fl);
@@ -1877,10 +1902,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // field shades it as one soft blob (a watercolour look)
                     if ((u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u) { light_lod = lod; }
                     // Share incident light across steps on a sloping bank.
-                    // Retain face contrast up close and leave flat walls alone.
-                    if (stone && !submerged && ns.y > 0.0) {
-                        let slope = smoothstep(0.06, 0.29, ns.y) * (1.0 - smoothstep(0.93, 0.999, ns.y));
-                        light_lod = max(light_lod, slope * mix(0.68, 0.96, smoothstep(0.035, 0.22, fl)));
+                    // Cover vertical and overhanging cuts as well as hills.
+                    if (terrain && !submerged) {
+                        light_lod = max(light_lod, 0.97);
                     }
                     if (terrain && submerged) {
                         light_lod = max(light_lod, smoothstep(0.0, 2.0 * dm, h.t - h.water_t));
@@ -1901,10 +1925,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (P.misc.y != 0 && ndl > 0.0) {
                 // pre-filtered: start clear of the terrace steps, which would
                 // shade each other's risers
-                let sp = hp + n * 0.002 + ns * (light_lod * min(1.5 * footprint + 1.0, 8.0));
+                let bank = terrain && !on_body && !submerged && light_lod > 0.9 && fl < 1.0;
+                let receiver = select(hp, hp + (vec3<f32>(h.cell) + 0.5 - hp_frame) * lod_s, bank);
+                let sp = receiver + n * 0.002 + ns * select(light_lod * min(1.5 * footprint + 1.0, 8.0), 1.65 * lod_s, bank);
                 var cached = -1.0;
                 if (terrain && !on_body && lvl < 0 && !submerged && light_lod > 0.34 && sun.y > 0.15) {
-                    cached = face_sun(hp + ns * 0.7, ns);
+                    cached = face_sun(receiver + ns * select(0.7, 1.25, bank), ns);
                 } else if (lvl < 0 && !on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
                     cached = ground_sun(hp);
                 } else if (lvl < 0 && !on_body && !submerged && sun.y > 0.15 && !all(h.normal == vec3<i32>(0))) {
@@ -1970,9 +1996,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // (fully pre-filtered pixels skip the per-face AO: it is not seen)
             if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0)) && light_lod < 0.999) {
                 if (lvl >= 0) {
-                    ao = lod_face_ao(lvl, h.cell, h.normal, hp_frame);
+                    ao = lod_face_ao(lvl, h.cell, h.normal);
                 } else {
-                    ao = face_ao(h.cell, h.normal, hp_frame, ao_dims, ao_base);
+                    ao = face_ao(h.cell, h.normal, ao_dims, ao_base);
                 }
             }
             // pre-filtered AO: more solid around the hit than a flat surface has = a crease
@@ -1990,7 +2016,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // (a cluster's underside stays darker than its top)
             let diffuse_up = select(up, mix(up, 0.6, 0.25), foliage);
             // (under cover the light comes through leaves and off the ground: warm, green-gold, dim)
-            let canopy = select(vec3<f32>(0.076, 0.083, 0.116), vec3<f32>(0.076, 0.058, 0.047), stone) * (0.6 + 0.4 * day_amount());
+            let canopy = select(vec3<f32>(0.076, 0.083, 0.116), vec3<f32>(0.096, 0.080, 0.069), stone) * (0.6 + 0.4 * day_amount());
             let ambient = mix(canopy, sky_fill(diffuse_up) + bounce, sky_amount);
             var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * 1.1;
             // Sunlight through the leaves: a crown lit from behind glows in

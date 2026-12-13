@@ -733,7 +733,7 @@ mod tests {
         for res in [1, 2, 4, 8] {
             let l = compile(DEFAULT_LOOKS, &keys(), res).unwrap_or_else(|e| panic!("looks.txt at res {res}: {e}"));
             assert!(l.count.0 >= 8 && l.count.1 >= 4, "{:?}", l.count);
-            for id in [ids::STONE, ids::GRASS, ids::LOG, ids::PLANKS, ids::LEAVES_PINK, ids::SAND] {
+            for id in [ids::STONE, ids::SANDSTONE, ids::DIRT, ids::BRICK, ids::GRAVEL, ids::GRASS, ids::LOG, ids::PLANKS, ids::LEAVES_PINK, ids::SAND] {
                 assert!(l.has_look[id as usize], "missing recipe for material {id} at res {res}");
             }
             validate(&l.wgsl);

@@ -549,3 +549,52 @@ pub(super) fn earth_trial(p: GenParams) {
         assert_eq!(e.sim.world.material(site), papinvox_core::material::ids::GRASS);
     }
 }
+
+// Fixed views of a cut bank, including a flat section and stair steps.
+// Use the same world dimensions in metres at all four resolutions.
+pub(super) fn surfaces(dir: &str) {
+    use papinvox_core::{material::ids, world::World};
+    std::fs::create_dir_all(dir).expect("surface shot directory");
+    let r = papinvox_core::res();
+    let m = (10 * r) as f32;
+    let mut world = World::with_chunks(IVec3::new(3, 2, 2) * r);
+    for x in 0..96 * r {
+        let u = x as f32 / m;
+        let h = ((3.1 + 0.12 * (3. * u).cos()) * m) as i32;
+        for y in 0..h {
+            let v = y as f32 / m;
+            let cut = 0.19 * (u * 3. + v).sin() + 0.08 * (v * 6. - u * 3.).sin() + 0.04 * (u * 13. + v * 7.).sin();
+            let front = ((3.1 + (cut + v * 0.27) * (7.1 - u).clamp(0., 1.)) * m) as i32;
+            let mat = if y >= h - r {
+                ids::GRASS
+            } else if u < 3.2 {
+                ids::STONE
+            } else if u < 5.2 {
+                ids::DIRT
+            } else if u < 7.1 {
+                ids::SANDSTONE
+            } else {
+                ids::BRICK
+            };
+            world.fill_box(IVec3::new(x, y, front), IVec3::new(x + 1, y + 1, front + 3 * r), mat);
+        }
+    }
+    world.fill_box(IVec3::ZERO, IVec3::new(96 * r, r, 64 * r), ids::GRASS);
+    let mut e = Engine::new(world).unwrap();
+    e.resume_menu();
+    e.controls.editing = false;
+    e.controls.carrying = false;
+    e.settings.sun_dir = Vec3::new(-0.65, 0.84, -0.45).normalize();
+    let size = (1280, 720);
+    e.gpu_info.output_size = size;
+    println!("Compiling surface shaders");
+    let mut gpu = Offscreen::new(&mut e, size, &Config::default()).expect("graphics");
+    println!("Rendering surfaces");
+    for (name, x, z) in [("rock", 1.6, 1.6), ("soil", 4.15, 2.6), ("beds", 5.97, 2.51), ("wall", 8.25, 1.7)] {
+        e.camera = Camera::look_at(Vec3::new(x - 0.22, 1.86, z) * m, Vec3::new(x, 1.5, 3.5) * m, 60.);
+        for _ in 0..16 {
+            gpu.draw_frame(&mut e, &mut (), 0., 1. / 60.);
+        }
+        write_bmp(&format!("{dir}/{name}.bmp"), size.0, size.1, &gpu.read_rgba()).unwrap();
+    }
+}

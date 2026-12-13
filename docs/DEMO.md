@@ -236,6 +236,7 @@ cargo run --release -p papinvox-demo -- --play                        # scripted
                                                                       # (--record DIR also writes every third frame; VOX_SHAFTS=0 / VOX_BLOOM=0 run it without light shafts / bloom)
                                                                       # (VOX_BENCH_ROWS="near water,full" runs only matching rows)
 cargo run --release -p papinvox-demo -- --shot shots                  # render the screenshot set offscreen
+cargo run --release -p papinvox-demo -- --surface-shot shots          # close views of stone, dirt, sandstone and masonry under the same light
                                                                       # (VOX_SHOTS=flora renders only the overview and the plant close-ups)
 cargo run --release -p papinvox-demo -- --scene forest                # the forest scene (--shot DIR --scene forest: its stills and timings)
 cargo run --release -p papinvox-demo -- --shot shots --scene shafts   # the woods against a low and a high sun, light shafts on and off, with timings

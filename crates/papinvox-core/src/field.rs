@@ -462,8 +462,8 @@ pub fn sculpt_depth(r: i32) -> i32 {
     (r * 3 / 8).max(1)
 }
 
-// Integer lattice noise anchored in the face plane. The same ridges persist
-// as the cursor moves through a bank, including across negative coordinates.
+// Integer lattice noise. Euclidean division keeps the field continuous
+// across the world origin.
 fn grain(x: i32, y: i32, span: i32) -> i32 {
     let (a, b) = (x.div_euclid(span), y.div_euclid(span));
     let (s, t) = (x.rem_euclid(span), y.rem_euclid(span));
@@ -473,6 +473,30 @@ fn grain(x: i32, y: i32, span: i32) -> i32 {
     };
     let row = |j| sample(a, j) * (span - s) + sample(a + 1, j) * s;
     (row(b) * (span - t) + row(b + 1) * t) / (span * span)
+}
+
+// Sample two oblique cuts through the earth as the stroke advances.
+// Changing depth moves the shoulders independently, so a held brush
+// cannot extrude a fixed stamp. Keep the strongest point under the ray.
+fn stroke_profile(p: IVec3, x: i32, y: i32, r: i32) -> i32 {
+    let IVec3 { x: a, y: b, z: c } = p;
+    let (a, b, c) = (a as i64, b as i64, c as i64);
+    let coarse = grain((6 * a + 3 * b) as i32, (6 * c - 4 * b) as i32, (3 * r).max(12));
+    let fine = grain((6 * b - 3 * c) as i32, (6 * a + 6 * c - 2 * b) as i32, (6 * r / 5).max(12));
+    let edge = x.abs().max(y.abs());
+    let bevel = x.abs().min(y.abs());
+    let reach = (edge * 100 + bevel * 38) * (256 + coarse / 2 + fine / 3) / 256;
+    let shoulder = (edge * 4).min(r);
+    // The two scales pull in opposite directions so small lips survive
+    // where the broad shoulder recedes.
+    // A tilted, slowly varying layer persists across strokes. Without
+    // this term the finer variations average back to a cone as it grows.
+    let layer = grain((8 * a + 3 * c + b) as i32, (8 * c - 3 * a - b) as i32, (4 * r).max(16));
+    let lobe = (layer * (r - 6).clamp(0, 18) / 36).clamp(-32, 34);
+    let push = shoulder * (13 + fine / 6 - coarse / 13 + lobe);
+    let ceiling = 100 * r - edge * (26 - lobe / 4);
+    let pressure = (100 * r - reach + push).clamp(0, ceiling).min((r - edge) * 156);
+    (sculpt_depth(r) * pressure + 50 * r) / (100 * r)
 }
 
 // Close short gaps below the advancing lip. Only extend into dry space
@@ -553,19 +577,13 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
     }
     let mut writes = Vec::new();
     let peak = sculpt_depth(r);
-    let (cx, cy) = (at.dot(u), at.dot(v));
+    let mut turf = Vec::new();
+    let mut raised = height.clone();
     for (x, y, i) in queue {
         let h = height[i as usize];
         let p = at + u * x + v * y + normal * h;
         let m = patch.material(p);
-        // Broad facets, broken by smaller pockets of harder material.
-        let broad = grain(cx + x, cy + y, (r / 2).max(2));
-        let fine = grain(cy + y, cx + x, (r / 6).max(1));
-        let edge = x.abs().max(y.abs());
-        let bevel = x.abs().min(y.abs());
-        let reach = (edge * 100 + bevel * 38) * (256 + broad / 2 + fine / 4) / 256;
-        let pressure = (100 * r - reach).clamp(0, 80 * r).min((r - edge) * 128);
-        let depth = (peak * pressure + 40 * r) / (80 * r);
+        let depth = stroke_profile(p, x, y, r);
         if depth == 0 {
             continue;
         }
@@ -600,9 +618,25 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
             if inner != m {
                 writes.push((p, inner));
             }
+            raised[i as usize] += count;
+            if m == GRASS {
+                turf.push((i, writes.len() + count as usize - 1));
+            }
             for t in 1..=count {
                 writes.push((p + normal * t, if t == count { m } else { inner }));
             }
+        }
+    }
+    // Keep turf only on walkable shoulders. A single green cell on
+    // each tall column otherwise draws a contour line at every step.
+    for (i, index) in turf {
+        let h = raised[i as usize];
+        let steep = [i - 1, i + 1, i - side, i + side].into_iter().any(|j| {
+            let z = raised[j as usize];
+            z != i32::MIN && (h - z).abs() > 1
+        });
+        if normal != IVec3::Y || steep {
+            writes[index].1 = DIRT;
         }
     }
     if !cut && normal.y == 0 {
@@ -826,6 +860,30 @@ mod tests {
                 assert_eq!(writes.contains(&((p + IVec3::X).with_y(level), DIRT)), y == 23);
             }
             assert!(writes.windows(2).all(|v| v[0].0 != v[1].0));
+        }
+    }
+
+    #[test]
+    fn exposed_grass_steps_turn_to_soil_on_steep_cuts() {
+        let mut w = flat();
+        w.fill_box(IVec3::new(20, 17, 10), IVec3::new(32, 20, 42), DIRT);
+        w.fill_box(IVec3::new(20, 20, 10), IVec3::new(32, 21, 42), GRASS);
+        let p = IVec3::new(31, 20, 25);
+        let writes = plan(&w, &Water::new(), p, 12, Stroke::Sculpt { normal: IVec3::Y, cut: false });
+        assert!(writes.contains(&(p + IVec3::Y * sculpt_depth(12), DIRT)));
+        assert!(writes.iter().any(|(q, m)| q.x < 30 && *m == GRASS));
+    }
+
+    #[test]
+    fn a_held_brush_changes_profile_as_it_crosses_layers() {
+        let r = 56;
+        for n in IVec3::AXES {
+            let u = if n.x == 0 { IVec3::X } else { IVec3::Z };
+            let profile = |layer| (-r..=r).map(|x| stroke_profile(n * layer + u * x, x, 0, r)).collect::<Vec<_>>();
+            let a = profile(90);
+            let b = profile(90 + sculpt_depth(r));
+            assert!(a.iter().zip(&b).filter(|(x, y)| x != y).count() > r as usize / 2);
+            assert!(a.iter().filter(|&&v| v == sculpt_depth(r)).count() < r as usize / 3);
         }
     }
 
