@@ -31,10 +31,16 @@ placement rules. Click once on clear ground to set down a glowstone.
 Start with **Sculpt** or press the middle mouse button. Hold left to
 cut a tunnel. Hold right to pull on the connected surface of the
 ground or a cliff. The new surface follows the crosshair and takes its
-material from the ground. Scroll for a wider or narrower stroke.
+material from the ground. Short dry gaps below a new ledge fill in.
+Aim at the lip and hold Shift + right to grow the underside downwards.
+Scroll for a wider or narrower stroke.
 The soft clay sound follows each stroke. The surface moves without
 a burst of dust or loose chips.
 For volume-preserving work, switch to Earthshift.
+
+Press **B** to open the side drawer. Click a tool to equip it, or
+hover and press 1–9 to pin it to the strip on the right. Press the
+same number again to unpin it. B or Escape closes the drawer.
 
 The starting belt holds Sculpt, Earthshift, Wood axe, Glowstone, Water
 jet, Sapling, Footbridge, Skiff and Lantern in that order.
@@ -60,7 +66,7 @@ by worlds at the same resolution. Replacing a model needs a second click.
 World saves keep the player pose, belt, field settings, return point and
 boat seat. A temporary clipboard is separate from the save.
 
-The default voxel is 2.5 cm. Pass `--res 1` (10 cm) or `--res 2` (5 cm) for coarser voxels, or `--res 8` for 1.25 cm; the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. Automatic scaling targets 60 FPS by default. Choose a fixed scale in Settings to override it. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics uses 10 cm colliders. Water groups 10 cm subcells into 20 cm flow cells. Use the startup example to time generation locally.
+The default voxel is 1.25 cm. Saves are separate per resolution. Use `--res 4` to reopen 2.5 cm worlds or reduce memory use. Other options include `--res 1` (10 cm) and `--res 2` (5 cm); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. Automatic scaling targets 60 FPS by default. Choose a fixed scale in Settings to override it. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics uses 10 cm colliders. Water groups 10 cm subcells into 20 cm flow cells. Use the startup example to time generation locally.
 
 ## Exploring and building
 
@@ -155,7 +161,7 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | ` (left of 1) | Cycle through available tools. Shift reverses the order. |
 | Workshop → Fire / Water jet | Fire ignites. Water sprays with left, fills with right and drains with Shift + right |
 | Workshop → Box select | Left and right click mark opposite corners, the wheel raises or lowers the top. Copying or cutting equips Stamp: left click fixes the copy, right click drops it as a body, the wheel turns it. |
-| Selection | Copy, cut or delete the marked box (at most 4 m cubed at 2.5 cm), turn or mirror the copy |
+| Selection | Copy, cut or delete the marked box (at most 2 m cubed at 1.25 cm), turn or mirror the copy |
 | Settings → Display | Toggle fullscreen, choose a fixed trace size or Auto, set the field of view and look speed |
 | WASD | Walk (hold Shift to run) |
 | Space | Jump (swim up in deep water) |
@@ -164,6 +170,8 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Q | Break the whole object under the crosshair (a flower, a log, a bush) and nothing around it |
 | F | Free camera (WASD, Space / C up / down) or back on foot |
 | Left / right mouse | With Sculpt, hold to dig into a surface or extend it towards you |
+| Shift + right mouse | Grow down from a ledge |
+| B | Open or close the tool drawer |
 | Middle mouse | Return to Sculpt |
 | Backspace | Blast at the crosshair (1 m) |
 | Ctrl + left / right mouse | Mark the two corners of a box to copy |

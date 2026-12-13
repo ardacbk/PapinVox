@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 static RES: AtomicI32 = AtomicI32::new(1);
 
-/// Set the resolution (cells per 10 cm: 1, 2, 4) once at startup, before any
+/// Set the resolution (cells per 10 cm: 1, 2, 4, 8) once at startup, before any
 /// world, simulation or physics is built. Generation takes it from `GenParams`;
 /// physics, bodies and the player read it from here.
 pub fn set_res(r: i32) {

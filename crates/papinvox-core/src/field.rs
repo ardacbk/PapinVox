@@ -457,6 +457,53 @@ fn earth(world: &Patch<'_>, at: IVec3, r: i32, mode: Stroke, plants: bool) -> Wr
     writes
 }
 
+/// Maximum advance of the brush centre per stroke, in cells.
+pub fn sculpt_depth(r: i32) -> i32 {
+    (r * 3 / 8).max(1)
+}
+
+// Integer lattice noise anchored in the face plane. The same ridges persist
+// as the cursor moves through a bank, including across negative coordinates.
+fn grain(x: i32, y: i32, span: i32) -> i32 {
+    let (a, b) = (x.div_euclid(span), y.div_euclid(span));
+    let (s, t) = (x.rem_euclid(span), y.rem_euclid(span));
+    let sample = |i: i32, j: i32| {
+        let h = (i as u32).wrapping_mul(0x9e3779b9) ^ (j as u32).wrapping_mul(0x85ebca6b);
+        (((h ^ (h >> 16)).wrapping_mul(0x7feb352d) >> 24) as i32) - 128
+    };
+    let row = |j| sample(a, j) * (span - s) + sample(a + 1, j) * s;
+    (row(b) * (span - t) + row(b + 1) * t) / (span * span)
+}
+
+// Close short gaps below the advancing lip. Only extend into dry space
+// with a natural floor. Never backfill a tunnel or span a deep drop.
+fn settle_lip(patch: &Patch<'_>, writes: &mut Writes, at: IVec3, r: i32) {
+    let mut feet = FastMap::default();
+    for &(p, m) in writes.iter() {
+        let foot = feet.entry((p.x, p.z)).or_insert((p, m));
+        if p.y < foot.0.y {
+            *foot = (p, m);
+        }
+    }
+    for &(p, m) in feet.values() {
+        let mut q = p - IVec3::Y;
+        let limit = (p.y - r).max(at.y - 2 * r);
+        while q.y >= limit && patch.vacant(q) {
+            q.y -= 1;
+        }
+        if q.y < limit || !terrain(patch.material(q)) {
+            continue;
+        }
+        let soil = match m {
+            GRASS | PATH | MOSS | SNOW => DIRT,
+            _ => m,
+        };
+        for y in q.y + 1..p.y {
+            writes.push((p.with_y(y), soil));
+        }
+    }
+}
+
 // Project onto the hit face. Trace the connected skin outwards from
 // the cursor, following steps in the existing surface. A second pass
 // spreads pressure over that skin. No column starts in empty space.
@@ -474,7 +521,7 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
     let mut height = vec![i32::MIN; (side * side) as usize];
     let mut queue = Vec::with_capacity(height.len());
     height[origin as usize] = 0;
-    queue.push((0, 0, origin));
+    queue.push((0_i32, 0_i32, origin));
     let mut read = 0;
     let climb = (r / 3).max(2);
     while read < queue.len() {
@@ -482,7 +529,7 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
         read += 1;
         let h = height[i as usize];
         for (a, b, j) in [(x + 1, y, i + 1), (x - 1, y, i - 1), (x, y + 1, i + side), (x, y - 1, i - side)] {
-            if a * a + b * b > r * r || height[j as usize] != i32::MIN {
+            if a.abs().max(b.abs()) > r || height[j as usize] != i32::MIN {
                 continue;
             }
             let column = at + u * a + v * b;
@@ -505,17 +552,20 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
         }
     }
     let mut writes = Vec::new();
-    let peak = (r + 2) / 4;
-    let rr = r * r;
+    let peak = sculpt_depth(r);
+    let (cx, cy) = (at.dot(u), at.dot(v));
     for (x, y, i) in queue {
         let h = height[i as usize];
         let p = at + u * x + v * y + normal * h;
         let m = patch.material(p);
-        // A soft shoulder with zero slope at the rim. Round only after
-        // weighting and pull sharp ridges back towards the local mean.
-        let weight = i64::from(rr - x * x - y * y);
-        let area = i64::from(rr) * i64::from(rr);
-        let depth = ((i64::from(peak.max(1)) * weight * weight + area / 2) / area) as i32;
+        // Broad facets, broken by smaller pockets of harder material.
+        let broad = grain(cx + x, cy + y, (r / 2).max(2));
+        let fine = grain(cy + y, cx + x, (r / 6).max(1));
+        let edge = x.abs().max(y.abs());
+        let bevel = x.abs().min(y.abs());
+        let reach = (edge * 100 + bevel * 38) * (256 + broad / 2 + fine / 4) / 256;
+        let pressure = (100 * r - reach).clamp(0, 80 * r).min((r - edge) * 128);
+        let depth = (peak * pressure + 40 * r) / (80 * r);
         if depth == 0 {
             continue;
         }
@@ -526,7 +576,7 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
                 lap += q - h;
             }
         }
-        let n = (depth + if cut { -lap / 6 } else { lap / 6 }).clamp(0, peak.max(1));
+        let n = (depth + if cut { -lap / 6 } else { lap / 6 }).clamp(0, peak);
         if cut {
             for t in 0..n {
                 let q = p - normal * t;
@@ -555,6 +605,9 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
             }
         }
     }
+    if !cut && normal.y == 0 {
+        settle_lip(patch, &mut writes, at, r);
+    }
     writes
 }
 
@@ -564,7 +617,33 @@ pub(crate) fn plan(world: &World, water: &Water, at: IVec3, radius: i32, mode: S
         Stroke::Sculpt { normal, cut } => sculpt(&Patch::new(world, water, at, radius), at, radius, normal, cut),
         _ => earth(&Patch::new(world, water, at, radius), at, radius, mode, mode.moves_soil()),
     };
-    writes.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
+    // Dense strokes spend most of their time sorting individual cells.
+    // Three stable counting passes produce the same x runs in z,y,x order.
+    if writes.len() >= 8192 && matches!(mode, Stroke::Sculpt { .. }) && radius <= 100 {
+        let mut scratch = vec![(IVec3::ZERO, AIR); writes.len()];
+        for axis in 0..3 {
+            // A sculpt column reaches at most 2r + the stroke depth.
+            let bin = |p: IVec3| (p[axis] - at[axis] + 256) as usize;
+            let mut start = [0_usize; 512];
+            for &(p, _) in &writes {
+                start[bin(p)] += 1;
+            }
+            let mut sum = 0;
+            for count in &mut start {
+                let n = *count;
+                *count = sum;
+                sum += n;
+            }
+            for &cell in &writes {
+                let i = &mut start[bin(cell.0)];
+                scratch[*i] = cell;
+                *i += 1;
+            }
+            std::mem::swap(&mut writes, &mut scratch);
+        }
+    } else {
+        writes.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
+    }
     writes
 }
 
@@ -724,6 +803,45 @@ mod tests {
     }
 
     #[test]
+    fn dense_stroke_keeps_the_same_run_order() {
+        let w = flat();
+        let water = Water::new();
+        let p = IVec3::new(31, 17, 31);
+        let r = 31;
+        let mut expected = sculpt(&Patch::new(&w, &water, p, r), p, r, IVec3::Y, false);
+        assert!(expected.len() >= 8192);
+        expected.sort_unstable_by_key(|(q, _)| (q.z, q.y, q.x));
+        assert_eq!(plan(&w, &water, p, r, Stroke::Sculpt { normal: IVec3::Y, cut: false }), expected);
+    }
+
+    #[test]
+    fn a_new_lip_joins_dry_ground_but_leaves_a_deep_drop_open() {
+        for y in [23, 30] {
+            let mut w = flat();
+            w.fill_box(IVec3::new(8, y, 20), IVec3::new(20, y + 1, 31), DIRT);
+            let p = IVec3::new(19, y, 25);
+            let writes = plan(&w, &Water::new(), p, 8, Stroke::Sculpt { normal: IVec3::X, cut: false });
+            assert!(writes.contains(&(p + IVec3::X, DIRT)));
+            for level in 18..y {
+                assert_eq!(writes.contains(&((p + IVec3::X).with_y(level), DIRT)), y == 23);
+            }
+            assert!(writes.windows(2).all(|v| v[0].0 != v[1].0));
+        }
+    }
+
+    #[test]
+    fn both_sculpt_directions_have_a_strong_centre_and_asymmetric_shoulders() {
+        let w = flat();
+        let p = IVec3::new(28, 17, 31);
+        for cut in [true, false] {
+            let writes = plan(&w, &Water::new(), p, 16, Stroke::Sculpt { normal: IVec3::Y, cut });
+            let depth = |x| writes.iter().filter(|(q, _)| q.x == p.x + x && q.z == p.z && (cut || q.y > p.y)).count();
+            assert_eq!(depth(0), 6);
+            assert!((1..16).any(|i| depth(i) != depth(-i)));
+        }
+    }
+
+    #[test]
     fn a_cliff_follows_its_steps_and_preserves_a_neighbouring_wall() {
         let mut w = flat();
         w.fill_box(IVec3::new(8, 18, 6), IVec3::new(20, 32, 50), STONE);
@@ -731,7 +849,7 @@ mod tests {
         w.fill_box(IVec3::new(20, 23, 20), IVec3::new(25, 26, 23), BRICK);
         let mut sim = Sim::new(w);
         let p = IVec3::new(19, 24, 25);
-        for (i, h) in [0, 2, 4].into_iter().enumerate() {
+        for (i, h) in [0, 3, 6].into_iter().enumerate() {
             sim.submit(Command::Stroke { op_id: 1 + i as u64, at: p + IVec3::X * h, radius: 8, mode: Stroke::Sculpt { normal: IVec3::X, cut: false } });
             sim.step();
         }
@@ -740,8 +858,10 @@ mod tests {
         }
         assert_eq!(sim.world.material(IVec3::new(23, 24, 27)), SANDSTONE);
         assert_eq!(sim.world.material(IVec3::new(22, 24, 21)), BRICK);
-        assert_eq!(sim.world.material(IVec3::new(20, 30, 25)), AIR);
-        assert_eq!(sim.world.material(IVec3::new(25, 24, 30)), AIR);
+        // The stronger shoulder reaches the upper step but stops at the rim.
+        assert_eq!(sim.world.material(IVec3::new(20, 30, 25)), STONE);
+        assert_eq!(sim.world.material(IVec3::new(20, 32, 25)), AIR);
+        assert_eq!(sim.world.material(IVec3::new(25, 24, 33)), AIR);
     }
 
     #[test]

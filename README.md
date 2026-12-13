@@ -6,7 +6,7 @@ An open-source voxel game engine written in Rust. Voxels are drawn directly on t
 
 ## Features
 
-- **Direct voxel ray tracing** with shadows, ambient occlusion, reflections, light shafts, bloom and temporal upscaling; 2.5 cm voxels by default.
+- **Direct voxel ray tracing** with shadows, ambient occlusion, reflections, light shafts, bloom and temporal upscaling; 1.25 cm voxels by default.
 - **A fully editable world:** dig, build, blast, copy and paste, set fire; undo.
 - **Structural support:** whatever loses its connection to the ground breaks off and falls as a rigid body ([Rapier](https://rapier.rs)).
 - **Volumetric water** that keeps its volume exactly, floats bodies and splashes.

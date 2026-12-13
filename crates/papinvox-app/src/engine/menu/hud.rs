@@ -1,4 +1,4 @@
-//! The belt fades to a single contextual tool in the field. All world
+//! The field belt and the current tool share the same bindings. All world
 //! markers use the same voxel coordinates as the commands behind them.
 use super::*;
 use papinvox_core::{field, res};
@@ -58,13 +58,44 @@ impl Engine {
                 let keys = [(key(self, action::DIG), "Throw"), (key(self, action::PICK_UP), "Drop"), ("Wheel".into(), "Distance")];
                 c.ribbon(sw / 2, sh - 30, &keys);
             } else {
-                if tool.uses_material() {
+                if self.controls.sculpting {
+                    self.strap(&mut c, sw, sh);
+                } else if tool.uses_material() {
                     self.belt(&mut c, sw, sh);
                 }
                 self.implement(&mut c, sw, sh);
             }
         }
         self.ui = ui;
+    }
+
+    fn strap(&self, c: &mut Canvas, sw: i32, sh: i32) {
+        let stride = ((sh - 48) / 9).clamp(17, 23);
+        let x = sw - 36;
+        let y = (sh - stride * 9) / 2;
+        c.rect([x, y - 4, 36, stride * 9 + 8], fade(INK, 0.76));
+        c.rect([x + 2, y - 6, 34, 2], fade(INK, 0.76));
+        for (i, slot) in self.field.pins.iter().enumerate() {
+            let py = y + i as i32 * stride;
+            let active = *slot == Some(self.menu.tool);
+            if active {
+                c.rect([x - 5, py, 41, stride], DARK);
+                c.rect([x - 7, py + 2, 3, stride - 4], GOLD);
+            }
+            let left = x - if active { 4 } else { 0 };
+            if let Some(tool) = slot {
+                c.item(left + 13, py + (stride - 16) / 2, 1, *tool);
+            }
+            c.centre(left + 6, py + (stride - 8) / 2, &fit(&key(self, action::MATERIALS[i]), 12, false), if active { GOLD } else { MUTED });
+        }
+        if self.controls.pause_menu && self.bindings.action_for(Binding::Key(KeyCode::KeyB)).is_none() {
+            let bottom = y + stride * 9 + 4;
+            c.rect([x, bottom, 36, 15], GOLD);
+            c.bold(x + 5, bottom + 4, 1, "B", INK);
+            for j in 0..3 {
+                c.rect([x + 18, bottom + 4 + j * 3, 11, 1], INK);
+            }
+        }
     }
 
     fn belt(&self, c: &mut Canvas, sw: i32, sh: i32) {
@@ -141,6 +172,9 @@ impl Engine {
             }
             if !wheel.is_empty() {
                 inputs.push(("Wheel".into(), wheel));
+            }
+            if tool == Tool::Sculpt && sw >= 520 {
+                inputs.push((format!("Shift+{}", key(self, action::BUILD)), "Extend down"));
             }
             if !active {
                 c.ribbon(sw / 2, sh - 31, &inputs);
@@ -264,7 +298,7 @@ impl Engine {
         let tool = self.menu.tool;
         match tool {
             Tool::Sculpt => {
-                if let Some((p, n)) = self.sculpt_target(true) {
+                if let Some((p, n)) = self.sculpt_target(!self.action_held(action::BUILD)) {
                     let s = self.sculpt_radius() as f32;
                     let u = if n.x == 0 { Vec3::X } else { Vec3::Z };
                     let v = n.as_vec3().cross(u);
@@ -403,5 +437,52 @@ impl Engine {
             }
             point = Some(pos);
         }
+    }
+}
+
+impl Menu {
+    pub(super) fn quick_drawer(&mut self, ui: &mut Ui, e: &Engine) {
+        let (w, h) = (ui.size.0 as f32, ui.size.1 as f32);
+        let scale = (h / 320.).min(w / 276.);
+        let unit = if scale >= 1. { scale.floor().min(4.) } else { scale.max(0.1) };
+        let mut c = Canvas { ui, lang: e.language(), x: w - 264. * unit, y: ((h - 300. * unit) * 0.5).round(), unit };
+        c.rect([-3, 5, 3, 294], fade(INK, 0.4));
+        c.rect([0, 0, 264, 300], fade(NIGHT, 0.965));
+        c.rect([0, 10, 3, 16], GOLD);
+        c.bold(12, 10, 2, "Tools", PAPER);
+        let close = self.register(&c, [209, 4, 50, 26], Action::Resume);
+        c.right(250, 14, "B  /  Esc", if close { LIGHT } else { GOLD });
+        c.rect([12, 34, 240, 1], LINE);
+        c.rect([131, 43, 1, 224], LINE);
+        for (i, t) in FIELD.iter().copied().chain([Tool::Glow, Tool::Lantern]).chain(WORKSHOP.iter().copied()).enumerate() {
+            let x = 5 + 127 * (i / 10) as i32;
+            let y = 40 + 23 * (i % 10) as i32;
+            let hot = self.register(&c, [x, y, 124, 23], Action::Equip(t));
+            let active = self.tool == t;
+            if hot || active {
+                c.rect([x, y, 124, 23], if hot { TILE } else { DARK });
+                c.rect([x, y + 3, 2, 17], if hot { GOLD } else { MINT });
+            }
+            c.item(x + 5, y + 3, 1, t);
+            c.text(
+                x + 25,
+                y + 8,
+                1,
+                &fit(c.lang.text(t.label()), 82, false),
+                if hot {
+                    GOLD
+                } else if active {
+                    MINT
+                } else {
+                    PAPER
+                },
+            );
+            if let Some(slot) = e.field.pins.iter().position(|&pin| pin == Some(t)) {
+                c.right(x + 119, y + 8, &fit(&key(e, action::MATERIALS[slot]), 12, false), GOLD);
+            }
+        }
+        c.rect([12, 274, 240, 1], LINE);
+        c.text(12, 284, 1, "Click to equip", PAPER);
+        c.right(251, 284, "1-9 to pin", GOLD);
     }
 }

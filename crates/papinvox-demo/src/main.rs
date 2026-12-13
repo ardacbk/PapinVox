@@ -405,12 +405,12 @@ fn forest_camera(res: i32) -> Camera {
     Camera::look_at(Vec3::new(173.0, 86.0, 147.0) * k, Vec3::new(123.0, 24.0, 55.0) * k, 49.0)
 }
 
-/// Demo voxel size: 4 cells per 10 cm = 2.5 cm.
-const DEFAULT_RES: i32 = 4;
+/// Demo voxel size: 8 cells per 10 cm = 1.25 cm.
+const DEFAULT_RES: i32 = 8;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm); default 2.5 cm
+    // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm); default 1.25 cm
     let r = args.iter().position(|a| a == "--res").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_RES);
     papinvox_core::set_res(r);
     let mut landscape = GenParams::at_res(r);

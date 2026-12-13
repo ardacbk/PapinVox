@@ -31,6 +31,10 @@ impl Menu {
 
     pub(super) fn draw(&mut self, ui: &mut Ui, e: &Engine, help: &[(String, String)], game: &impl Game) {
         self.hits.clear();
+        if self.page == Page::Quick {
+            self.quick_drawer(ui, e);
+            return;
+        }
         if self.page == Page::World {
             self.home(ui, e, game);
             return;
@@ -302,7 +306,9 @@ impl Menu {
         let first = |f: fn(Action) -> bool| self.hits.iter().position(|h| f(h.0));
         match self.page {
             Page::World => first(|a| a == Action::Resume),
-            Page::Tools | Page::Workshop => self.hits.iter().position(|h| h.0 == Action::Equip(self.tool)).or_else(|| first(|a| matches!(a, Action::Equip(_)))),
+            Page::Quick | Page::Tools | Page::Workshop => {
+                self.hits.iter().position(|h| h.0 == Action::Equip(self.tool)).or_else(|| first(|a| matches!(a, Action::Equip(_))))
+            }
             Page::Inventory => first(|a| matches!(a, Action::Material(_))),
             Page::Exit => first(|a| a == Action::Page(Page::World)),
             _ => None,

@@ -44,6 +44,7 @@ pub enum Page {
     #[default]
     World,
     Inventory,
+    Quick,
     Tools,
     Workshop,
     /// What to do with the marked box (a tab of Tools).
@@ -640,6 +641,8 @@ impl Engine {
     pub(crate) fn menu_click<G: Game>(&mut self, game: &mut G) {
         if let Some(a) = self.menu.hit() {
             self.menu_action(game, a);
+        } else if self.menu.page == Page::Quick {
+            self.resume_menu();
         }
     }
     pub(crate) fn menu_scroll<G: Game>(&mut self, game: &mut G, delta: f32) {
@@ -661,7 +664,7 @@ impl Engine {
         let Some(i) = action::MATERIALS.iter().position(|&m| m == id).filter(|&i| i < self.controls.materials.len()) else { return false };
         match self.menu.page {
             Page::Inventory if !self.controls.sculpting => self.controls.selected = i,
-            Page::Inventory | Page::Tools | Page::Workshop => {
+            Page::Inventory | Page::Tools | Page::Workshop | Page::Quick => {
                 let m = &self.menu;
                 let Some(Action::Equip(t)) = m.hit().or_else(|| m.focus.and_then(|j| m.hits.get(j)).map(|h| h.0)) else { return false };
                 if t == Tool::Stamp || (t == Tool::Blast && self.controls.blast_m <= 0.) {
@@ -687,6 +690,16 @@ impl Engine {
     pub(crate) fn menu_key<G: Game>(&mut self, game: &mut G, key: KeyCode, pressed: bool) -> bool {
         if !self.controls.pause_menu {
             return false;
+        }
+        if pressed && self.controls.sculpting && self.controls.editing && key == KeyCode::KeyB && self.bindings.action_for(Binding::Key(key)).is_none() {
+            if !self.paused() {
+                self.open_menu(Page::Quick);
+                return true;
+            }
+            if self.menu.page == Page::Quick {
+                self.resume_menu();
+                return true;
+            }
         }
         let inventory = self.controls.editing && self.bindings.action_for(crate::bindings::Binding::Key(key)) == Some(action::INVENTORY);
         let pack = self.controls.editing && self.bindings.action_for(Binding::Key(key)) == Some(action::PACK);
@@ -1346,6 +1359,23 @@ mod tests {
         assert!(e.menu_key(&mut g, KeyCode::F7, true));
         assert!(!e.paused());
         assert!(!e.menu_key(&mut (), KeyCode::F7, true));
+    }
+
+    #[test]
+    fn quick_drawer_equips_and_pins_from_the_field() {
+        let mut e = scene();
+        e.enable_sculpting();
+        e.resume_menu();
+        assert!(e.menu_key(&mut (), KeyCode::KeyB, true));
+        assert_eq!(e.menu.page, Page::Quick);
+        e.frame(&mut (), 0.);
+        assert_eq!(e.menu.hits.iter().filter(|h| matches!(h.0, Action::Equip(_))).count(), 19);
+        e.menu.focus = e.menu.hits.iter().position(|h| h.0 == Action::Equip(Tool::Hook));
+        assert!(e.menu_key(&mut (), KeyCode::Digit2, true));
+        assert_eq!(e.field.pins[1], Some(Tool::Hook));
+        click(&mut e, Action::Equip(Tool::Hook));
+        assert!(!e.paused());
+        assert_eq!(e.tool(), Tool::Hook);
     }
 
     #[test]

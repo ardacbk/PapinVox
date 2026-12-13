@@ -54,7 +54,7 @@ docs/              features, the demo, making a game, architecture, roadmap,
                    the recipe language guide, screenshots
 ```
 
-One cell is 2.5 cm by default. The world is 64 × 32 × 64 m at every voxel size: 20 × 10 × 20 chunks at 10 cm, 80 × 40 × 80 chunks at 2.5 cm.
+The demo defaults to 1.25 cm cells. The world is 64 × 32 × 64 m at every voxel size: 20 × 10 × 20 chunks at 10 cm, 160 × 80 × 160 chunks at 1.25 cm.
 
 ## Before you open a pull request
 

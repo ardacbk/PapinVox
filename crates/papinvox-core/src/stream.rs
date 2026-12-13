@@ -308,6 +308,13 @@ fn generate_ahead(shared: &Shared, far: &FarLand, cache: &ColumnCache, home: IVe
     let workers = (std::thread::available_parallelism().map_or(1, usize::from) - 1).max(1);
     let reach = half_chunks(LOAD_HALF_M) + 2;
     let in_home = |x: i32, z: i32| (0..home.x).contains(&x) && (0..home.z).contains(&z);
+    // Order offsets once, outside both locks. Resume at the next offset
+    // for each batch instead of rescanning the whole window (15,625
+    // columns at 1.25 cm) while the simulation waits to take a column.
+    let mut offsets: Vec<_> = (-reach..=reach).flat_map(|z| (-reach..=reach).map(move |x| (x, z))).collect();
+    offsets.sort_unstable_by_key(|&(x, z)| (x * x + z * z, z, x));
+    let mut centre = None;
+    let mut next = 0;
     loop {
         let batch: Vec<(i32, i32)> = {
             let mut s = shared.state.lock().unwrap();
@@ -316,19 +323,21 @@ fn generate_ahead(shared: &Shared, far: &FarLand, cache: &ColumnCache, home: IVe
                     return;
                 }
                 if let Some(c) = s.want {
+                    if centre != Some(c) {
+                        centre = Some(c);
+                        next = 0;
+                    }
                     let mut cols = vec![];
                     let made = cache.map.lock().unwrap();
-                    for z in c.y - reach..=c.y + reach {
-                        for x in c.x - reach..=c.x + reach {
-                            if !in_home(x, z) && !s.loaded.contains(&(x, z)) && !made.contains_key(&(x, z)) {
-                                cols.push((x, z));
-                            }
+                    while next < offsets.len() && cols.len() < 4 * workers {
+                        let (dx, dz) = offsets[next];
+                        next += 1;
+                        let (x, z) = (c.x + dx, c.y + dz);
+                        if !in_home(x, z) && !s.loaded.contains(&(x, z)) && !made.contains_key(&(x, z)) {
+                            cols.push((x, z));
                         }
                     }
-                    drop(made);
                     if !cols.is_empty() {
-                        cols.sort_by_key(|&(x, z)| ((x - c.x).pow(2) + (z - c.y).pow(2), z, x));
-                        cols.truncate(4 * workers);
                         break cols;
                     }
                 }

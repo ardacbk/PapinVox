@@ -458,3 +458,24 @@ fn old_material_slots_and_tools_cannot_bypass_the_sculpting_pack() {
     e.load(&mut d, &data).unwrap();
     assert_eq!(e.tool(), Tool::Glow);
 }
+
+#[test]
+fn shift_pulls_the_underface_to_the_floor_from_above() {
+    let top = IVec3::new(63, 25, 48);
+    let mut world = World::with_chunks(IVec3::new(4, 2, 3));
+    world.fill_box(IVec3::ZERO, IVec3::new(128, 18, 96), ids::DIRT);
+    world.fill_box(IVec3::new(56, 24, 41), IVec3::new(71, 26, 56), ids::DIRT);
+    let mut e = Engine::new(world).unwrap();
+    e.resume_menu();
+    e.enable_sculpting();
+    point(&mut e, top);
+    e.input.set_key(KeyCode::ShiftLeft, true);
+    assert_eq!(e.sculpt_target(false), Some((top - IVec3::Y, IVec3::NEG_Y)));
+    for _ in 0..3 {
+        tap(&mut e, MouseButton::Right);
+    }
+    for y in 18..=25 {
+        assert_eq!(e.site_material(top.with_y(y)), ids::DIRT);
+    }
+    assert_eq!(e.site_material(top + IVec3::Y), AIR);
+}

@@ -30,6 +30,23 @@ impl Engine {
     pub(in crate::engine) fn sculpt_target(&self, cut: bool) -> Option<(IVec3, IVec3)> {
         let h = self.pick_unblocked()?;
         let at = self.patch_below(h.cell).or_else(|| cut.then_some(h.cell))?;
+        if !cut && (self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight)) {
+            let mut lip = at;
+            for _ in 0..=40 * res() {
+                if lip.y <= 0 {
+                    return None;
+                }
+                let below = self.site_material(lip - IVec3::Y);
+                if below == AIR {
+                    return Some((lip, IVec3::NEG_Y));
+                }
+                if !terrain(below) {
+                    return None;
+                }
+                lip -= IVec3::Y;
+            }
+            return None;
+        }
         // A single grassy slope exposes alternating horizontal and
         // vertical voxel faces. Stay on the same sheet across those steps.
         let eye = -self.camera.forward();
@@ -74,8 +91,11 @@ impl Engine {
                 },
                 Player::occupied_bounds,
             );
-            let delta = at.clamp(lo, hi - IVec3::ONE) - at;
-            if delta.dot(normal).abs() <= ((radius + 2) / 4).max(1) + 1 && delta.cross(normal).length_squared() <= radius * radius {
+            let mut delta = at.clamp(lo, hi - IVec3::ONE) - at;
+            if normal.y == 0 && delta.y < 0 {
+                delta.y = (delta.y + radius).min(0);
+            }
+            if delta.dot(normal).abs() <= papinvox_core::field::sculpt_depth(radius) + 1 && delta.cross(normal).abs().max_element() <= radius {
                 return;
             }
         }

@@ -36,6 +36,7 @@ pub(super) fn capture(p: GenParams, dir: &str) {
     e.set_setting("ui.language", "tr");
     for (page, name) in [
         (MenuPage::World, "home"),
+        (MenuPage::Quick, "quick"),
         (MenuPage::Tools, "field"),
         (MenuPage::Workshop, "workshop"),
         (MenuPage::Inventory, "materials"),
@@ -257,14 +258,30 @@ fn clearing(e: &mut Engine, d: &mut Demo, gpu: &mut Offscreen, save: &impl Fn(&O
         e.camera = original.clone();
         photo(e, d, gpu, "bank");
         for (b, tag, n) in [(MouseButton::Right, "grow", 25), (MouseButton::Left, "bore", 45)] {
+            let mut times = Vec::new();
+            let c = &mut e.sim.counters;
+            c.max_edit_us = 0;
+            c.max_rigid_us = 0;
+            c.max_support_us = 0;
+            c.max_water_us = 0;
+            c.max_stream_us = 0;
             let changes = e.sim.counters.cells_changed;
             e.mouse(d, b, true);
             for i in 0..n {
+                let start = Instant::now();
                 e.step(d);
+                times.push(start.elapsed().as_micros());
                 gpu.draw_frame(e, d, 0., 1. / 60.);
                 record(gpu, tag, i);
             }
+            times.sort_unstable();
+            println!("{tag} simulation step (us) p50 {} p95 {} max {}", times[n / 2], times[n * 95 / 100], times[n - 1]);
             e.mouse(d, b, false);
+            let c = &e.sim.counters;
+            println!(
+                "{tag} phase maxima (us) edit {} support {} water {} rigid {} stream {}",
+                c.max_edit_us, c.max_support_us, c.max_water_us, c.max_rigid_us, c.max_stream_us
+            );
             println!("{tag} changed {} cells", e.sim.counters.cells_changed - changes);
             photo(e, d, gpu, tag);
             e.camera = Camera::look_at(p + Vec3::new(1.75, 1.03, 1.43) * m, p + Vec3::Y * 0.29 * m, 56.);
