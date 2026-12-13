@@ -1,19 +1,22 @@
 # PapinVox
 
-An open-source voxel game engine written in Rust. Voxels are drawn directly on the GPU: a compute shader casts a ray per pixel through a sparse brick grid, with no mesh generation step. The whole world can be edited, and every edit feeds into structural support, rigid-body physics and volumetric water. The simulation is deterministic, and games are built on it through a small `Game` trait.
+An open-source voxel game engine written in Rust. Voxels are drawn directly on the GPU: a compute shader casts a ray per pixel through a sparse brick grid, with no mesh generation step. Every cell of the world can be dug, sculpted, built on, painted, burnt or flooded, and every change feeds into structural support, rigid-body physics and volumetric water. The simulation is deterministic, and games are built on it through a small `Game` trait.
 
 ![Overview](docs/screenshots/overview.webp)
 
 ## Features
 
-- **Direct voxel ray tracing** with shadows, ambient occlusion, reflections, light shafts, bloom and temporal upscaling; 1.25 cm voxels by default.
-- **A fully editable world:** dig, build, blast, copy and paste, set fire; undo.
-- **Structural support:** whatever loses its connection to the ground breaks off and falls as a rigid body ([Rapier](https://rapier.rs)).
-- **Volumetric water** that keeps its volume exactly, floats bodies and splashes.
-- **A generated landscape** with no edge: a valley, a creek and seven kinds of tree, grown from a seed.
-- **Appearance recipes:** how each material looks is a small script, reloaded while the game runs.
+- **Direct voxel ray tracing:** 1.25 cm voxels in the demo, sun shadows, ambient occlusion, reflections, light shafts through the trees, bloom and temporal upscaling. A day runs from dawn to a starry night, with voxel clouds and rain.
+- **A living landscape with no edge:** Wildwood, Ember Gorge, River Valley and Highlands, each grown from a seed. Seven kinds of tree with clustered crowns in vivid colours, grass and leaves that sway in the wind, pools, streams and rock passes. The land goes on in every direction and works the same everywhere.
+- **Terrain sculpting:** pull a slope or a cliff towards you or tunnel into it, move soil between a hollow and its rim without losing any, level ground and lay paths.
+- **Building tools:** brush, paint, line, box, room, ball and fill, a material picker and an inventory of 27 materials. Mark a box to copy, cut, fill or repaint it, then turn, mirror and stamp the copy. Undo and redo.
+- **Field tools:** fell trees with an axe, tow logs with a rope, climb with a grapple, plant saplings and wildflowers, span a stream with a footbridge, row a skiff and race on the river.
+- **Structural support and physics:** whatever loses its connection to the ground breaks off and falls as a rigid body ([Rapier](https://rapier.rs)); a cut tree tips over from its foot.
+- **Volumetric water** that keeps its volume exactly: it fills wells and pours through broken sluice gates, floats boats and loose builds, splashes and leaves wakes.
+- **Fire** that spreads through wood and leaves, and blasts that break material by its hardness.
+- **Appearance recipes:** how each material looks (rock strata, wood grain, masonry, mineral veins) is a small script, reloaded while the game runs.
 - **Deterministic simulation and small saves:** replays match bit for bit; a save stores only what changed.
-- **For games:** a window, input, gamepads, rebindable keys, sound, saves with autosave, MagicaVoxel import.
+- **For games:** a window, input, gamepads, rebindable keys, English and Turkish menus, sound that echoes in caves and dulls under water, saves with autosave, MagicaVoxel and Blender import.
 
 The full list, with numbers, is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -32,24 +35,25 @@ cd PapinVox
 cargo run --release -p papinvox-demo
 ```
 
-Choose **Play** to start. WASD walks, hold left to dig or right to grow terrain,
-and Esc opens the menu. Switch between English and Turkish with EN/TR.
-Press **G** for field tools and the workshop, **Tab** for objects and
-**R** for the previous tool. In the pack, point at a tool and press 1–9
-to pin it to the belt. See [docs/DEMO.md](docs/DEMO.md) for the controls.
+Choose **Play** to start on a wooded bank in Wildwood. WASD walks, Space jumps, Esc opens the menu, and EN/TR on the home screen switches the language.
 
-Use **Earthshift** to move soil out to a rim or back into a hollow.
-Fell trees with the wood axe, pull a loose log with the tow rope, plant
-saplings, light a trail or build a bridge between two banks.
+| Key | Opens |
+| --- | --- |
+| **G** | The pack: Field and Workshop tools, Objects, Selection. Point at a tool and press 1–9 to pin it to the belt. |
+| **B** | The side drawer of tools |
+| **Tab** | Objects: glowstones, lanterns, the skiff, the footbridge |
+| **R** | The previous tool |
+| **F7** | The Atlas: map, camp marker, building plans, new worlds |
+| **F8** | A two-lap race, from a boat |
 
-Open the **Atlas** with **F7** to survey Wildwood, mark a camp and
-unlock building plans. With **Skiff**, left click on open water to launch,
-row with W/S, steer with A/D and leave with E. **F8** starts a two-lap
-time trial on a wide stretch of water. You can also launch a copied build.
-Right click with **Blast** to split a floating hull. Build a **Sluice**
-from the Atlas, right click with **Water jet** to fill it, then dig through
-the timber gate to release the water.
-**New world** previews seeds for Wildwood, Ember Gorge, River Valley and Highlands.
+| Tool group | Tools |
+| --- | --- |
+| Shaping the land | Sculpt, Earthshift, Grader, Path |
+| Trees and plants | Wood axe, Sapling, Wildflowers |
+| Getting around | Grapple, Tow rope, Waystone, Footbridge, Skiff |
+| Workshop | Water jet, Fire, Blast, Box select, Stamp |
+
+Visit sites on the Atlas to unlock plans (a lantern post, steps, a shelter, a stone sluice), then stamp them into the world. **New world** previews seeds for each landscape before it is built. [docs/DEMO.md](docs/DEMO.md) lists every control.
 
 ## Making a game
 
@@ -78,7 +82,9 @@ fn main() -> Result<(), String> {
 }
 ```
 
-[docs/GAMES.md](docs/GAMES.md) covers the rest (UI, saves, sound, key bindings, your own terrain and materials) and the examples: `cargo run --release -p papinvox-app --example glow_hunt`.
+A game gets the building tools by default: Brush, Paint, Line, Box, Room, Ball and Fill with the 27-material inventory on **Tab**, the middle button picks up the material under the crosshair, and Ctrl+Z / Ctrl+Y undo and redo. `Engine::enable_sculpting` swaps them for the demo's field tools and objects; each group of controls can also be switched off.
+
+[docs/GAMES.md](docs/GAMES.md) covers the rest (UI, menu pages, saves, sound, key bindings, your own terrain and materials) and the examples: `cargo run --release -p papinvox-app --example glow_hunt`.
 
 ## Crates
 
@@ -86,7 +92,7 @@ fn main() -> Result<(), String> {
 | --- | --- |
 | [`papinvox-core`](crates/papinvox-core) | World, generation, simulation, physics, water, saves. Needs no GPU. |
 | [`papinvox-render`](crates/papinvox-render) | The wgpu ray-tracing renderer. |
-| [`papinvox-app`](crates/papinvox-app) | Window, input, sound and the frame loop. Depend on this one for a game. |
+| [`papinvox-app`](crates/papinvox-app) | Window, input, tools, menus, sound and the frame loop. Depend on this one for a game. |
 | [`papinvox-demo`](crates/papinvox-demo) | The demo and its benchmark and screenshot tools (not published). |
 
 [ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the engine works inside; [ROADMAP.md](docs/ROADMAP.md) lists what it does not do yet; [CHANGELOG.md](CHANGELOG.md) lists the changes.
