@@ -3,12 +3,12 @@
 //! (screenshots, benchmarks, a scripted play run).
 //!
 //! Controls (the built-in ones of `papinvox-app`, plus the demo's)
-//!   Esc opens the world menu. Tab opens the material and brush inventory.
+//!   Esc opens the world menu. Tab opens the object pack.
 //!   WASD move, Space jump, C / Ctrl crouch, Shift run (F: free camera,
-//!   then Space / C up / down)                LMB / RMB dig / place
+//!   then Space / C up / down)                LMB / RMB carve / grow
 //!   E pick up / drop a loose body (LMB throws it, wheel: nearer / further)
-//!   1-9 / wheel      material               [ / ]     brush radius
-//!   B sphere / cube brush                    K support on place
+//!   1-9 / wheel      tools / radius               [ / ]     brush radius
+//!   K support on place
 //!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth  F6 surface colour
 //!   G tools  R previous tool  F7 atlas  F8 river cup while aboard
 //!   O ambient occlusion  H anti-aliasing  L far filter
@@ -153,9 +153,8 @@ impl App {
                 60.0,
             ),
         };
-        e.controls.brush = if matches!(params.scene, Scene::Gorge | Scene::Wildwood) { params.res } else { 3 * params.res };
         e.controls.edit_repeat_ticks = 6;
-        e.controls.cube_brush = true;
+        e.enable_sculpting();
         e.saves.plans_dir = Some(PathBuf::from("saves/plans"));
         let atlas = atlas::Atlas::new(&params);
         if atlas.is_some() && (params.scene != Scene::Landscape || params.seed != GenParams::default().seed) {
@@ -279,7 +278,6 @@ impl Game for Demo {
 
     fn help(&self) -> Vec<(String, String)> {
         let mut help: Vec<_> = [
-            ("B", "sphere / cube brush"),
             ("K", "unsupported builds fall"),
             ("F1-F4, F6", "views: normal, steps, normals, depth, colour"),
             ("Settings / Display", "Resolution, lighting and frame statistics"),
@@ -347,10 +345,6 @@ impl Game for Demo {
             KeyCode::KeyK => {
                 e.sim.support_on_place = !e.sim.support_on_place;
                 e.status = if e.sim.support_on_place { "support on place: ON (unsupported builds fall)".into() } else { "support on place: OFF".into() };
-            }
-            KeyCode::KeyB => {
-                e.controls.cube_brush = !e.controls.cube_brush;
-                e.status = if e.controls.cube_brush { "cube brush".into() } else { "sphere brush".into() };
             }
             KeyCode::F8 if e.aboard() => {
                 if let Some(a) = &mut self.atlas {
@@ -499,7 +493,7 @@ fn main() {
         shots(args.get(i + 1).map(String::as_str).unwrap_or("shots"), args.iter().any(|a| a == "--far"));
         return;
     }
-    println!("Choose Resume to play. Esc opens the world menu. Tab opens the material and brush inventory.");
+    println!("Choose Resume to play. Esc opens the world menu. Tab opens the object pack.");
     // --scene acceptance: the acceptance scene; the dam opens and the post is cut on
     // their own (a recorded tour) unless --free is given
     let acceptance = args.windows(2).any(|w| w[0] == "--scene" && w[1] == "acceptance");

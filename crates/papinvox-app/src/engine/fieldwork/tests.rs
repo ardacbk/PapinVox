@@ -361,3 +361,100 @@ fn reloading_a_boat_restores_its_seat_without_spawning_a_copy() {
     assert!(!e.aboard());
     assert!(e.player.is_none());
 }
+
+#[test]
+fn sculpt_follows_a_surface_in_both_directions_without_replacing_the_bank() {
+    let mut e = valley(false);
+    let top = IVec3::new(63, 17, 48);
+    e.enable_sculpting();
+    point(&mut e, top);
+    e.mouse(&mut (), MouseButton::Right, true);
+    for _ in 0..9 {
+        e.step(&mut ());
+    }
+    e.mouse(&mut (), MouseButton::Right, false);
+    assert_eq!(e.history.len(), 3);
+    assert_eq!(e.surface_y(63, 48), Some(23));
+    assert_eq!(e.site_material(top), ids::DIRT);
+    assert_eq!(e.site_material(top + IVec3::Y * 6), ids::GRASS);
+    assert_eq!(e.site_material(top + IVec3::new(6, 1, 0)), AIR);
+    let shoulder = e.surface_y(67, 48).unwrap();
+    assert!((18..23).contains(&shoulder));
+    assert!(e.sounds.iter().any(|s| matches!(s.sound, Sound::Clay { cut: false })));
+    assert!(!e.sounds.iter().any(|s| matches!(s.sound, Sound::Dig | Sound::Place)));
+    tap(&mut e, MouseButton::Left);
+    assert!(e.surface_y(63, 48).unwrap() < 23);
+    assert!(e.sounds.iter().any(|s| matches!(s.sound, Sound::Clay { cut: true })));
+    assert!(!e.sounds.iter().any(|s| matches!(s.sound, Sound::Dig | Sound::Place)));
+    assert!(!e.effects.emitters.iter().any(|p| matches!(p.kind, Kind::Debris | Kind::Mote)));
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert_eq!(e.surface_y(63, 48), Some(23));
+}
+
+#[test]
+fn crystal_is_one_undoable_ground_object_even_with_the_button_held() {
+    let mut e = valley(false);
+    let top = IVec3::new(63, 17, 48);
+    e.enable_sculpting();
+    point(&mut e, top);
+    let before = e.sim.world.material_counts();
+    e.key(&mut (), KeyCode::Digit4, true);
+    assert_eq!(e.tool(), Tool::Glow);
+    e.mouse(&mut (), MouseButton::Left, true);
+    for _ in 0..20 {
+        e.step(&mut ());
+    }
+    e.mouse(&mut (), MouseButton::Left, false);
+    assert_eq!(e.history.len(), 1);
+    assert_eq!(e.site_material(top + IVec3::new(0, 6, -1)), ids::GLOW);
+    assert_eq!(e.site_material(top + IVec3::new(3, 6, 3)), AIR);
+    point(&mut e, top - IVec3::Z);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), 1);
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material_counts(), before);
+}
+
+#[test]
+fn sculpting_wheel_edits_the_radius_and_still_rotates_plans() {
+    let mut e = valley(false);
+    e.enable_sculpting();
+    e.input.wheel = -1.;
+    e.frame(&mut (), 0.);
+    assert_eq!(e.sculpt_radius(), 6 * res());
+    e.clipboard = Some(Arc::new(Prefab::new(IVec3::new(8, 3, 4))));
+    assert!(e.equip_tool(Tool::Stamp));
+    e.input.wheel = 1.;
+    e.frame(&mut (), 0.);
+    assert_eq!(e.clipboard.as_ref().unwrap().size, IVec3::new(4, 3, 8));
+    e.mouse(&mut (), MouseButton::Middle, true);
+    assert_eq!(e.tool(), Tool::Sculpt);
+}
+
+#[test]
+fn old_material_slots_and_tools_cannot_bypass_the_sculpting_pack() {
+    let mut e = valley(false);
+    let mut d = Expedition::default();
+    e.equip_tool(Tool::Paint);
+    e.field.pins[2] = Some(Tool::Box);
+    e.controls.cube_brush = true;
+    let old = e.save(&d);
+    e.enable_sculpting();
+    e.load(&mut d, &old).unwrap();
+    assert_eq!(e.tool(), Tool::Sculpt);
+    assert!(!e.controls.cube_brush);
+    for i in 0..9 {
+        e.select_material(i);
+        assert_eq!(e.tool().for_pack(true), e.tool());
+    }
+    for _ in 0..35 {
+        e.next_tool();
+        assert_eq!(e.tool().for_pack(true), e.tool());
+    }
+    e.equip_tool(Tool::Glow);
+    let data = e.save(&d);
+    e.load(&mut d, &data).unwrap();
+    assert_eq!(e.tool(), Tool::Glow);
+}

@@ -81,7 +81,7 @@ pub(super) fn capture(p: GenParams, dir: &str) {
     save(&gpu, "loading");
     e.controls.editing = true;
     e.controls.carrying = true;
-    for (tool, name) in [(Tool::Build, "play"), (Tool::Earth, "earth"), (Tool::Axe, "axe"), (Tool::Lantern, "lantern"), (Tool::Level, "grader")] {
+    for (tool, name) in [(Tool::Sculpt, "play"), (Tool::Earth, "earth"), (Tool::Axe, "axe"), (Tool::Lantern, "lantern"), (Tool::Level, "grader")] {
         e.equip_tool(tool);
         for _ in 0..6 {
             gpu.draw_frame(e, d, 0., 1. / 60.);
@@ -91,6 +91,9 @@ pub(super) fn capture(p: GenParams, dir: &str) {
     e.fly();
     if e.origin.scene == Scene::Wildwood {
         clearing(e, d, &mut gpu, &save, &record);
+        if std::env::args().any(|v| v == "--sculpt") {
+            return;
+        }
         crossing(e, d, &mut gpu, &save);
     }
     let m = Engine::cells_per_metre();
@@ -240,6 +243,36 @@ fn clearing(e: &mut Engine, d: &mut Demo, gpu: &mut Offscreen, save: &impl Fn(&O
         println!("{:?} {:?}: {:.2} ms, strokes {}, {}", e.tool(), b, start.elapsed().as_secs_f64() * 1000., e.sim.strokes.len(), e.status);
     };
     e.camera = Camera::look_at(p + Vec3::new(-1.7, 2.0, 1.6) * m, p, 60.);
+    if std::env::args().any(|v| v == "--sculpt") {
+        let original = e.camera.clone();
+        e.equip_tool(Tool::Glow);
+        click(e, d, MouseButton::Left);
+        e.camera = Camera::look_at(p + Vec3::new(-0.94, 0.97, 1.31) * m, p + Vec3::Y * 0.30 * m, 56.);
+        photo(e, d, gpu, "crystal");
+        if e.status.is_empty() && e.undo_last() {
+            e.step(d);
+        }
+        e.status.clear();
+        e.equip_tool(Tool::Sculpt);
+        e.camera = original.clone();
+        photo(e, d, gpu, "bank");
+        for (b, tag, n) in [(MouseButton::Right, "grow", 25), (MouseButton::Left, "bore", 45)] {
+            let changes = e.sim.counters.cells_changed;
+            e.mouse(d, b, true);
+            for i in 0..n {
+                e.step(d);
+                gpu.draw_frame(e, d, 0., 1. / 60.);
+                record(gpu, tag, i);
+            }
+            e.mouse(d, b, false);
+            println!("{tag} changed {} cells", e.sim.counters.cells_changed - changes);
+            photo(e, d, gpu, tag);
+            e.camera = Camera::look_at(p + Vec3::new(1.75, 1.03, 1.43) * m, p + Vec3::Y * 0.29 * m, 56.);
+            photo(e, d, gpu, &format!("{tag}-side"));
+            e.camera = original.clone();
+        }
+        return;
+    }
     e.equip_tool(Tool::Earth);
     photo(e, d, gpu, "before");
     click(e, d, MouseButton::Left);

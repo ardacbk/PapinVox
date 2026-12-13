@@ -8,6 +8,7 @@ use papinvox_core::res;
 mod construction;
 mod nursery;
 mod props;
+mod sculpt;
 mod session;
 mod travel;
 mod watercraft;
@@ -77,6 +78,7 @@ impl Engine {
     /// Equip an implement, leaving any unfinished gesture behind.
     /// The stamp needs a plan in the clipboard.
     pub fn equip_tool(&mut self, t: Tool) -> bool {
+        let t = t.for_pack(self.controls.sculpting);
         if (t == Tool::Stamp && self.clipboard.is_none()) || (t == Tool::Blast && self.controls.blast_m <= 0.0) {
             return false;
         }
@@ -112,6 +114,7 @@ impl Engine {
         let step = wheel.signum() as i32;
         let f = &mut self.field;
         match self.menu.tool {
+            Tool::Sculpt => self.controls.brush = (self.controls.brush + step * res()).clamp(res(), 8 * res()),
             Tool::Earth | Tool::Level | Tool::Trail => f.radius_dm = (f.radius_dm + step).clamp(2, 10),
             Tool::Grove => f.planted = (f.planted as i32 + step).rem_euclid(construction::TREES.len() as i32) as usize,
             Tool::Garden => f.flower = (f.flower as i32 + step).rem_euclid(construction::FLOWERS.len() as i32) as usize,
@@ -141,7 +144,8 @@ impl Engine {
             Tool::Rope => self.tether(left),
             Tool::Hook => self.grapple(left),
             Tool::Beacon => self.waystone(left),
-            Tool::Garden | Tool::Grove | Tool::Bridge | Tool::Lantern => self.construct(tool, left),
+            Tool::Sculpt => self.sculpt(left),
+            Tool::Glow | Tool::Garden | Tool::Grove | Tool::Bridge | Tool::Lantern => self.construct(tool, left),
             _ => unreachable!("workshop tools have their own input handlers"),
         }
     }
@@ -266,6 +270,11 @@ impl Engine {
     }
 
     fn stroke_fx(&mut self, at: Vec3, radius: i32, mode: Stroke, material: MaterialId) {
+        if let Stroke::Sculpt { cut, .. } = mode {
+            self.effects.quiet_sculpt(self.sim.tick, at, radius);
+            self.builtin_sound(Sound::Clay { cut }, Some(at), 0.85);
+            return;
+        }
         let cpm = Self::cells_per_metre();
         let chop = mode == Stroke::Chop;
         let sound = if chop {

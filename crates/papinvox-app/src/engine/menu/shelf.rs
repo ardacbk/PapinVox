@@ -262,7 +262,9 @@ impl Menu {
                     (Action::Equip(Tool::Select), "Mark a box".into()),
                     (Action::ClearBox, "Unmark".into()),
                 ];
-                for (i, (a, label)) in rows.into_iter().enumerate() {
+                for (i, (a, label)) in
+                    rows.into_iter().filter(|(a, _)| !e.controls.sculpting || !matches!(a, Action::BoxOp(BoxOp::Fill(_) | BoxOp::Repaint(_)))).enumerate()
+                {
                     self.button(c, [22 + (i % 2) as i32 * 118, 104 + (i / 2) as i32 * 34, 114, 27], a, &label, i == 0);
                 }
             } else {

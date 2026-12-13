@@ -28,14 +28,24 @@ impl Engine {
             if c.editing {
                 add(n(action::PACK), "Field and construction tools");
                 add(n(action::SWAP_TOOL), "Switch between the last two tools");
-                add(format!("{} / {}", n(action::INVENTORY), self.ui_text("Materials")), "Choose a material, brush shape and size");
-                add("Tools / Line, Box, Room, Ball".into(), "Right click both ends to build, left to dig");
-                add("Tools / Fill".into(), "Right click fills the pit or gap up to there");
+                if self.controls.sculpting {
+                    add(n(action::INVENTORY), "Choose an object");
+                    add(n(action::PICK_MATERIAL), "Sculpt");
+                    add(n(action::PACK), "Hold to tunnel into a slope or grow it towards you.");
+                } else {
+                    add(format!("{} / {}", n(action::INVENTORY), self.ui_text("Materials")), "Choose a material, brush shape and size");
+                    add("Tools / Line, Box, Room, Ball".into(), "Right click both ends to build, left to dig");
+                    add("Tools / Fill".into(), "Right click fills the pit or gap up to there");
+                }
                 add("Tools / Fire".into(), "Equip, then click wood or leaves to ignite");
                 add("Tools / Water jet".into(), "Left jet, right fill, Shift+right drain");
-                add("Tools / Paint".into(), "Recolour the surface, the shape stays (right click picks)");
+                if !self.controls.sculpting {
+                    add("Tools / Paint".into(), "Recolour the surface, the shape stays (right click picks)");
+                }
                 add("Tools / Box select".into(), "Left and right click set the corners, wheel the height");
-                add("Tools / Box".into(), "Copy, cut, fill, repaint, turn or mirror, then stamp");
+                if !self.controls.sculpting {
+                    add("Tools / Box".into(), "Copy, cut, fill, repaint, turn or mirror, then stamp");
+                }
             }
         }
         if c.movement {
@@ -48,8 +58,13 @@ impl Engine {
             add("Mouse".into(), "look");
         }
         if c.editing {
-            add(format!("{} / {}", n(action::DIG), n(action::BUILD)), "dig / build (water sprays in the aim direction)");
-            add(format!("{}-{}, {}", n(action::MATERIALS[0]), n(action::MATERIALS[8]), self.ui_text("Wheel")), "material");
+            if self.controls.sculpting {
+                add(format!("{} / {}", n(action::DIG), n(action::BUILD)), "Dig / grow terrain");
+                add("1-9".into(), "Tool belt");
+            } else {
+                add(format!("{} / {}", n(action::DIG), n(action::BUILD)), "dig / build (water sprays in the aim direction)");
+                add(format!("{}-{}, {}", n(action::MATERIALS[0]), n(action::MATERIALS[8]), self.ui_text("Wheel")), "material");
+            }
             if c.pause_menu {
                 add(n(action::NEXT_TOOL), "next tool (with Shift: the one before)");
             }
@@ -59,10 +74,16 @@ impl Engine {
             if c.blast_m > 0.0 {
                 add(n(action::BLAST), "blast");
             }
-            add(n(action::PICK_MATERIAL), "take the material under the crosshair in hand");
+            if !self.controls.sculpting {
+                add(n(action::PICK_MATERIAL), "take the material under the crosshair in hand");
+            }
             add("Ctrl+Z / Ctrl+Y".into(), "undo / redo");
             add("Ctrl+C / V / R / M / F".into(), "copy / paste / turn / mirror / fire");
-            add(format!("Ctrl+X / Ctrl+B / {}", n(action::DELETE_BOX)), "cut / fill / delete the marked box");
+            if self.controls.sculpting {
+                add(format!("Ctrl+X / {}", n(action::DELETE_BOX)), "Cut / delete selection");
+            } else {
+                add(format!("Ctrl+X / Ctrl+B / {}", n(action::DELETE_BOX)), "cut / fill / delete the marked box");
+            }
         }
         if c.carrying {
             add(n(action::PICK_UP), "pick up a loose piece or a whole object / drop (dig throws)");
@@ -113,7 +134,7 @@ impl Engine {
                 self.box_op(BoxOp::Cut);
                 true
             }
-            KeyCode::KeyB => {
+            KeyCode::KeyB if !self.controls.sculpting => {
                 self.box_op(BoxOp::Fill(self.material_in_hand()));
                 true
             }
@@ -199,13 +220,21 @@ impl Engine {
             action::NEXT_TOOL if c.editing && c.pause_menu => self.next_tool(),
             action::IGNITE if c.editing => self.ignite_target(),
             action::PICK_MATERIAL if c.editing && self.input.captured => {
-                self.pick_material();
+                if self.controls.sculpting {
+                    self.equip_tool(Tool::Sculpt);
+                } else {
+                    self.pick_material();
+                }
             }
             action::DELETE_BOX if c.editing => {
                 self.box_op(BoxOp::Delete);
             }
-            action::BRUSH_SMALLER if c.editing => self.controls.brush = (self.controls.brush - 1).max(0),
-            action::BRUSH_LARGER if c.editing => self.controls.brush = (self.controls.brush + 1).min(self.controls.max_brush),
+            action::BRUSH_SMALLER if c.editing => {
+                self.controls.brush = (self.controls.brush - 1).max(if self.controls.sculpting { papinvox_core::res() } else { 0 })
+            }
+            action::BRUSH_LARGER if c.editing => {
+                self.controls.brush = (self.controls.brush + 1).min(if self.controls.sculpting { 8 * papinvox_core::res() } else { self.controls.max_brush })
+            }
             // as the wheel: up is the previous material
             action::MATERIAL_PREV => self.input.wheel += 1.0,
             action::MATERIAL_NEXT => self.input.wheel -= 1.0,

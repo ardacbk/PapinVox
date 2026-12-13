@@ -40,6 +40,8 @@ pub enum Sound {
     Chop,
     /// Low sliding rumble and a scattering of grains.
     Earth,
+    /// Soft friction under pressure, with a wet release as clay peels away.
+    Clay { cut: bool },
     /// Material set down: a thump with a click.
     Place,
     /// A footstep. `hardness` 0 is grass and earth, 0.5 wood, 1 stone.
@@ -157,6 +159,7 @@ impl Voice {
             Sound::Dig => 0.16,
             Sound::Chop => 0.32,
             Sound::Earth => 0.41,
+            Sound::Clay { .. } => 0.175,
             Sound::Place => 0.14,
             Sound::Step { .. } => 0.09,
             Sound::Land { .. } => 0.22,
@@ -208,6 +211,21 @@ impl Voice {
                 let knock = (self.phase.sin() + 0.52 * (self.phase * 2.67).sin()) * (-t * 24.0).exp();
                 let crack = self.lp * (0.4 + 0.6 * (self.phase * 0.74).sin().abs()) * (-t * 23.0).exp();
                 0.75 * strike + 0.53 * knock + 0.62 * crack
+            }
+            Sound::Clay { cut } => {
+                // A soft pressure envelope overlaps the next stroke. Sweep
+                // the resonance up as clay peels away and down as it packs.
+                let ease = (std::f32::consts::PI * u).sin();
+                let slide = if cut { u } else { 1. - u };
+                let pressure = 0.59 + 0.41 * (tau * t * (12. + 9. * p) * p + 70. * p).sin();
+                let hz = (125. + 510. * slide * slide + 142. * pressure) * p;
+                let k = (tau * hz / rate).min(0.48);
+                self.lp += k * (noise * 0.66 - self.lp2 - 0.39 * self.lp);
+                self.lp2 += k * self.lp;
+                let rub = self.lp2 * pressure;
+                let slip = self.bubbles.sample(&mut self.rng, rate, 65., (128. * p, 335. * p), 0.40);
+                self.drop += lp(190.) * (noise - self.drop);
+                (rub + slip + self.drop * 0.14) * ease * ease
             }
             Sound::Earth => {
                 self.lp += lp(130.0 * p) * (noise - self.lp);
@@ -933,6 +951,8 @@ mod tests {
             Sound::Dig,
             Sound::Chop,
             Sound::Earth,
+            Sound::Clay { cut: true },
+            Sound::Clay { cut: false },
             Sound::Place,
             Sound::Step { hardness: 0.0 },
             Sound::Step { hardness: 1.0 },

@@ -15,7 +15,7 @@ const SEATED: u8 = 64;
 const SWIMMING: u8 = 128;
 
 // Append only. These numbers must not depend on the order in the pack.
-const ITEMS: [Tool; 24] = [
+const ITEMS: [Tool; 26] = [
     Tool::Build,
     Tool::Paint,
     Tool::Ignite,
@@ -40,6 +40,8 @@ const ITEMS: [Tool; 24] = [
     Tool::Rope,
     Tool::Hook,
     Tool::Beacon,
+    Tool::Sculpt,
+    Tool::Glow,
 ];
 
 fn item(tool: Tool) -> u8 {
@@ -111,7 +113,8 @@ impl Engine {
         let pos = Vec3::new(x, y, z);
         let waypoint = Vec3::new(wx, wy, wz);
         let flags = header[4];
-        let tool = |i: usize| ITEMS.get(usize::from(header[i])).copied().unwrap_or(Tool::Build);
+        let sculpting = self.controls.sculpting;
+        let tool = |i: usize| ITEMS.get(usize::from(header[i])).copied().unwrap_or(Tool::Build).for_pack(sculpting);
         let selected = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
         let body = u64::from_le_bytes(header[16..24].try_into().unwrap());
         let valid = |p: Vec3| p.is_finite() && p.abs().max_element() < (i32::MAX / 4) as f32;
@@ -125,8 +128,11 @@ impl Engine {
             if flags & WAYSTONE != 0 && valid(waypoint) && wyaw.is_finite() && wpitch.is_finite() {
                 f.waypoint = Some(Camera { pos: waypoint, yaw: wyaw, pitch: wpitch.clamp(-1.56, 1.56), fov_y: self.camera.fov_y });
             }
-            self.controls.cube_brush = flags & SQUARE != 0;
+            self.controls.cube_brush = !sculpting && flags & SQUARE != 0;
             self.controls.brush = i32::from(header[11]).min(self.controls.max_brush);
+            if sculpting {
+                self.controls.brush = self.controls.brush.clamp(res(), 8 * res());
+            }
             self.controls.selected = selected.min(self.controls.materials.len().saturating_sub(1));
             self.day = (flags & CLOCK != 0).then_some(DayNight { hour: hour.rem_euclid(24.), day_length_s: day_length_s.max(0.) });
             self.settings.rain = rain.clamp(0., 1.);
@@ -143,14 +149,18 @@ impl Engine {
                     let last = materials.len() - 1;
                     materials.swap(i, last);
                 }
-                f.pins[i] = ITEMS.get(usize::from(slot[2])).copied().filter(|&t| t != Tool::Stamp && (t != Tool::Blast || self.controls.blast_m > 0.));
+                f.pins[i] = ITEMS
+                    .get(usize::from(slot[2]))
+                    .copied()
+                    .map(|t| t.for_pack(sculpting))
+                    .filter(|&t| t != Tool::Stamp && (t != Tool::Blast || self.controls.blast_m > 0.));
             }
             // A clipboard is transient. A saved stamp must never silently
             // acquire some other plan copied after the save.
             if tool(5) == Tool::Stamp || !self.equip_tool(tool(5)) {
                 self.equip_tool(Tool::Build);
             }
-            self.field.previous = if tool(6) == Tool::Stamp { Tool::Build } else { tool(6) };
+            self.field.previous = if tool(6) == Tool::Stamp { Tool::Build.for_pack(sculpting) } else { tool(6) };
             let seated = flags & SEATED != 0 && self.tool() == Tool::Skiff;
             self.player = (flags & WALK != 0).then(|| {
                 let mut p = Player::new(if seated { pos - Vec3::Y * eye_height() } else { pos });

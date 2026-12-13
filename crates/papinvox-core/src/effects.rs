@@ -108,6 +108,8 @@ pub struct Effects {
     budget_used: u32,
     /// Crumbs up to this serial have had their chips thrown.
     crumb_seen: u64,
+    // Support jobs may finish a few ticks after a quiet sculpt stroke.
+    quiet_soil: Vec<(u64, Vec3, f32)>,
 }
 
 impl Default for Effects {
@@ -271,6 +273,7 @@ impl Effects {
             landing: Vec::new(),
             budget_used: 0,
             crumb_seen: 0,
+            quiet_soil: Vec::new(),
         }
     }
 
@@ -722,14 +725,24 @@ impl Effects {
         });
     }
 
+    /// Keep the dust from small dislodged parts out of a sculpt stroke.
+    pub fn quiet_sculpt(&mut self, tick: u64, at: Vec3, radius: i32) {
+        self.quiet_soil.retain(|&(until, _, _)| until >= tick);
+        if self.quiet_soil.len() >= 16 {
+            self.quiet_soil.remove(0);
+        }
+        self.quiet_soil.push((tick + 30, at, (radius as f32 * 2.3).powi(2)));
+    }
+
     fn emit_crumbs(&mut self, sim: &Sim) {
+        self.quiet_soil.retain(|&(until, _, _)| until >= sim.tick);
         if sim.crumbs.last().is_some_and(|c| c.serial < self.crumb_seen) {
             self.crumb_seen = 0; // a new simulation
         }
         let cm = cell_m();
         for i in 0..sim.crumbs.len() {
             let c = sim.crumbs[i];
-            if c.serial <= self.crumb_seen {
+            if c.serial <= self.crumb_seen || self.quiet_soil.iter().any(|&(_, at, r2)| at.distance_squared(c.at) <= r2) {
                 continue;
             }
             let leaf = crate::material::is_foliage(c.material);
@@ -899,6 +912,29 @@ mod tests {
 
     /// Digging throws chips of what was there; digging or placing under water
     /// makes bubbles.
+    #[test]
+    fn quiet_strokes_filter_only_nearby_support_dust_for_a_short_time() {
+        let mut fx = Effects::new();
+        let mut sim = Sim::new(World::with_chunks(glam::IVec3::ONE));
+        let mut chip = crate::sim::Crumb { serial: 1, at: Vec3::ONE, vel: Vec3::ZERO, material: ids::DIRT, cells: 12 };
+        fx.quiet_sculpt(0, Vec3::ZERO, 5);
+        sim.crumbs.push(chip);
+        fx.emit_crumbs(&sim);
+        assert!(fx.emitters.is_empty());
+        chip.serial = 2;
+        chip.at = Vec3::X * 20.;
+        sim.crumbs.push(chip);
+        fx.emit_crumbs(&sim);
+        assert!(!fx.emitters.is_empty());
+        fx.begin_frame();
+        sim.tick = 31;
+        chip.serial = 3;
+        chip.at = Vec3::ONE;
+        sim.crumbs.push(chip);
+        fx.emit_crumbs(&sim);
+        assert!(!fx.emitters.is_empty());
+    }
+
     #[test]
     fn digging_and_placing_emit_chips_and_bubbles() {
         let world = generate_world(&GenParams::acceptance(1));

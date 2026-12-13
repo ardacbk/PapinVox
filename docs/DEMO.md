@@ -22,9 +22,22 @@ Choose **Play**. Use EN/TR on the home screen to change the language.
 **Esc** pauses or resumes. **G** opens the pack. The Field and Workshop
 tabs show each tool's actions. Point at a tool or focus it with the arrow
 keys and press **1–9** to pin it. Repeat to unpin it. The clipboard stamp
-is temporary. **Tab** opens Materials. Press a number to select a belt slot
-and click a block to put it there, replacing any tool shortcut. **R**
-switches between your last two tools. **F1** shows coordinates and hints.
+is temporary. **Tab** opens Objects. Each object has its own form and
+placement rules. Click once on clear ground to set down a glowstone.
+**R** switches between your last two tools. **F1** shows coordinates and hints.
+
+### Sculpting
+
+Start with **Sculpt** or press the middle mouse button. Hold left to
+cut a tunnel. Hold right to pull on the connected surface of the
+ground or a cliff. The new surface follows the crosshair and takes its
+material from the ground. Scroll for a wider or narrower stroke.
+The soft clay sound follows each stroke. The surface moves without
+a burst of dust or loose chips.
+For volume-preserving work, switch to Earthshift.
+
+The starting belt holds Sculpt, Earthshift, Wood axe, Glowstone, Water
+jet, Sapling, Footbridge, Skiff and Lantern in that order.
 
 ### Field tools
 
@@ -84,8 +97,8 @@ pulse transfers up to 1,024 litres. The counter reports the actual amount.
 Left mouse fires the narrow jet. Pumping is recorded and is not undoable.
 
 For a ready-made test, choose **F7 → Plans → Sluice** and left click on clear,
-level ground. Fill the stone basin from above. Select a solid material
-with a number key and dig through the lower wooden gate. Water runs out
+level ground. Fill the stone basin from above. Press the middle mouse
+button and dig through the lower wooden gate. Water runs out
 through the hole and the level drops. The water grid resolves 10 cm
 openings, so make the hole at least 20 cm wide for a strong flow.
 
@@ -136,16 +149,13 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Input | Action |
 | --- | --- |
 | Esc | Open the world menu, or resume play. Built-in actions can be changed on the Controls page (Bindings); they are the defaults. |
-| Tab | Open the material inventory: the nine on the bar, and 18 more below. A click on one of those puts it in the slot in hand. |
+| Tab | Choose a finished object, including the glowing crystal, lantern, skiff or footbridge |
 | G / R | Open field tools / return to the previous tool |
 | F7 / F8 | Open the Atlas / start or end a race aboard a boat |
 | ` (left of 1) | Cycle through available tools. Shift reverses the order. |
-| Workshop → Line / Box / Room / Ball | Right click both ends to build, or left click both to dig; the other button cancels. The outline and its size in metres follow the crosshair, and over the sky the second point stays as far away as the first. The brush size is the thickness. A room is hollow and gets 2.4 m of headroom when marked out on the ground. A ball goes from its centre to its edge. |
-| Workshop → Fill | Right click a cell in a pit, a trench or between walls to fill it level with that cell. An open hollow is refused. |
 | Workshop → Fire / Water jet | Fire ignites. Water sprays with left, fills with right and drains with Shift + right |
-| Workshop → Paint | Left click recolours the surface with the material in hand (hold to repeat); the shape stays. Right click takes the material under the crosshair. Leaves and flowers only take other leaves and flowers. |
 | Workshop → Box select | Left and right click mark opposite corners, the wheel raises or lowers the top. Copying or cutting equips Stamp: left click fixes the copy, right click drops it as a body, the wheel turns it. |
-| Selection | Copy, cut, fill, repaint or delete the marked box (at most 4 m cubed at 2.5 cm), turn or mirror the copy |
+| Selection | Copy, cut or delete the marked box (at most 4 m cubed at 2.5 cm), turn or mirror the copy |
 | Settings → Display | Toggle fullscreen, choose a fixed trace size or Auto, set the field of view and look speed |
 | WASD | Walk (hold Shift to run) |
 | Space | Jump (swim up in deep water) |
@@ -153,16 +163,15 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | E | Pick up the loose piece under the crosshair, or lift a whole object out of the world (a flower, a mushroom, a stump, a bush) / drop it (while held: left click throws, wheel moves it nearer / further) |
 | Q | Break the whole object under the crosshair (a flower, a log, a bush) and nothing around it |
 | F | Free camera (WASD, Space / C up / down) or back on foot |
-| Left / right mouse | Dig / place against a face (hold to repeat). With water selected, right click sprays a jet from the player. |
-| Middle mouse | Take the material under the crosshair in hand |
+| Left / right mouse | With Sculpt, hold to dig into a surface or extend it towards you |
+| Middle mouse | Return to Sculpt |
 | Backspace | Blast at the crosshair (1 m) |
 | Ctrl + left / right mouse | Mark the two corners of a box to copy |
 | Ctrl+C / Ctrl+V | Copy the box / paste it on the surface under the crosshair (Ctrl+R turns it, Ctrl+M mirrors it) |
-| Ctrl+X / Ctrl+B / Delete | Cut the marked box / fill it with the material in hand / delete what is in it |
+| Ctrl+X / Delete | Cut or delete the marked box |
 | 0 or Ctrl+F | Set fire to what is under the crosshair |
-| 1–9, mouse wheel | Material on the bar; at the start: stone, dirt, grass, sand, planks, log, brick, glowstone, water |
-| `[` `]` | Brush radius (0 = single cell) |
-| B | Switch between cube (default in the demo) and sphere brushes |
+| 1–9 | Equip a pinned tool or object |
+| Wheel or `[` `]` | Change sculpt radius from 10 to 80 cm |
 | Ctrl+Z / Ctrl+Y | Undo the last edit / bring it back (a shape is one step) |
 | K | Support check on placement (blocks placed in mid-air fall) |
 | T / Y | Time of day: half an hour back / on |
@@ -176,7 +185,7 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | F5 / F9 | Quick save / load (`saves/quick.vxs`); named saves and autosaves are on the menu's Saves page |
 | F10 | Show frame times, output and trace sizes, position, upload bytes and body counts |
 | F11 | Toggle borderless fullscreen on the current monitor |
-| Gamepad | Sticks walk and look, RT / LT dig and build, A jump, B crouch, Y fly, X pick up, D-pad left break whole, bumpers material, Start pause |
+| Gamepad | Sticks walk and look, RT / LT dig and build, A jump, B crouch, Y fly, X pick up, D-pad left break whole, bumpers adjust the tool, Start pause |
 | P | Print counters to the console |
 
 ## Importing a Blender object

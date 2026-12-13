@@ -98,6 +98,7 @@ impl Engine {
         let active = tool.uses_material();
         let more = self.hud_keys || self.sim.tick < self.menu.hint_until;
         let spec = match tool {
+            Tool::Sculpt => format!("{:.0} cm", self.sculpt_radius() as f32 * papinvox_core::voxel_size_m() * 100.),
             Tool::Earth | Tool::Trail | Tool::Level => format!("{} cm", self.field.radius_dm * 10),
             Tool::Grove | Tool::Garden => self.planting_label().into(),
             Tool::Rope => self.field.rope.map_or_else(String::new, |(_, length)| format!("{length:.1} m")),
@@ -134,7 +135,10 @@ impl Engine {
                 Tool::Build if self.material_in_hand() == ids::WATER => ("Empty", "Pour"),
                 _ => (left, right),
             };
-            let mut inputs = vec![(key(self, action::DIG), left), (key(self, action::BUILD), right)];
+            let mut inputs = vec![(key(self, action::DIG), left)];
+            if !right.is_empty() {
+                inputs.push((key(self, action::BUILD), right));
+            }
             if !wheel.is_empty() {
                 inputs.push(("Wheel".into(), wheel));
             }
@@ -149,7 +153,7 @@ impl Engine {
         }
         if self.controls.pause_menu && !self.hud_keys && sw >= 450 {
             let x = 11;
-            for (i, (action, label)) in [(action::PACK, "Tools"), (action::INVENTORY, "Materials")].into_iter().enumerate() {
+            for (i, (action, label)) in [(action::PACK, "Tools"), (action::INVENTORY, self.inventory_label())].into_iter().enumerate() {
                 let k = key(self, action);
                 let y = sh - 41 + i as i32 * 16;
                 c.rect([x, y, 82, 15], fade(INK, 0.79));
@@ -209,10 +213,10 @@ impl Engine {
         if self.controls.editing {
             keys.extend([
                 (key(self, action::PACK), "Tools"),
-                (key(self, action::INVENTORY), "Materials"),
+                (key(self, action::INVENTORY), self.inventory_label()),
                 (key(self, action::SWAP_TOOL), "Last tool"),
                 (key(self, action::NEXT_TOOL), "Next tool"),
-                (key(self, action::PICK_MATERIAL), "Sample"),
+                (key(self, action::PICK_MATERIAL), if self.controls.sculpting { "Sculpt" } else { "Sample" }),
                 (format!("{} {}", key(self, action::BRUSH_SMALLER), key(self, action::BRUSH_LARGER)), "Brush size"),
                 (key(self, action::BREAK_OBJECT), "Break object"),
                 ("Ctrl Z".into(), "Undo"),
@@ -259,6 +263,19 @@ impl Engine {
         let hit = self.settings.selected.map(|h| h.0);
         let tool = self.menu.tool;
         match tool {
+            Tool::Sculpt => {
+                if let Some((p, n)) = self.sculpt_target(true) {
+                    let s = self.sculpt_radius() as f32;
+                    let u = if n.x == 0 { Vec3::X } else { Vec3::Z };
+                    let v = n.as_vec3().cross(u);
+                    let center = p.as_vec3() + Vec3::splat(0.5) + n.as_vec3() * 0.54;
+                    // Four short ticks leave the working surface visible.
+                    for (dir, tangent) in [(u, v), (-u, v), (v, u), (-v, u)] {
+                        let q = center + dir * s;
+                        self.dotted(q - tangent * s * 0.085, q + tangent * s * 0.085, fade(PAPER, 0.68));
+                    }
+                }
+            }
             Tool::Earth | Tool::Trail | Tool::Level => {
                 let Some(cell) = hit.and_then(|p| self.patch_below(p)) else { return };
                 let (mode, r) = self.stroke_spec(!self.action_held(action::BUILD));
@@ -304,7 +321,7 @@ impl Engine {
                     }
                 }
             }
-            Tool::Garden | Tool::Lantern | Tool::Grove => {
+            Tool::Glow | Tool::Garden | Tool::Lantern | Tool::Grove => {
                 if let Some(cell) = self.landing() {
                     let r = if tool == Tool::Grove { 7 } else { 3 } * res();
                     self.footprint(cell, r, MINT);

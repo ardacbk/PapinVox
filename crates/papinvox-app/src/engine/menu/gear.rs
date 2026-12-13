@@ -4,6 +4,8 @@ impl Tool {
     /// Description, primary use, secondary use and wheel function.
     pub(super) fn guide(self) -> [&'static str; 4] {
         match self {
+            Self::Sculpt => ["Hold to tunnel into a slope or grow it towards you.", "Dig", "Grow", "Radius"],
+            Self::Glow => ["Set a glowing crystal cluster on bare ground.", "Place", "", ""],
             Self::Earth => ["Move the earth between a hollow and its rim.", "Push out", "Pull in", "Radius"],
             Self::Level => ["Spread high spots into low ground without losing soil.", "Level patch", "Fine pass", "Radius"],
             Self::Trail => ["Lay a trail over the contours of a hillside.", "Lay path", "Grow turf", "Width"],
@@ -35,19 +37,29 @@ impl Tool {
 impl Menu {
     pub(super) fn pack(&mut self, c: &mut Canvas, e: &Engine) {
         for (i, (page, label)) in
-            [(Page::Tools, "Field"), (Page::Workshop, "Workshop"), (Page::Inventory, "Materials"), (Page::Box, "Selection")].into_iter().enumerate()
+            [(Page::Tools, "Field"), (Page::Workshop, "Workshop"), (Page::Inventory, e.inventory_label()), (Page::Box, "Selection")].into_iter().enumerate()
         {
             self.tab(c, 158 + i as i32 * 92, 92, Action::Page(page), label, self.page == page);
         }
         match self.page {
-            Page::Inventory => self.materials(c, e),
+            Page::Inventory if !e.controls.sculpting => self.materials(c, e),
             Page::Box => self.box_page(c, e),
             _ => self.gear(c, e),
         }
     }
 
     fn gear(&mut self, c: &mut Canvas, e: &Engine) {
-        let set = if self.page == Page::Tools { &TOOLS[..12] } else { &TOOLS[12..] };
+        let set = if e.controls.sculpting {
+            match self.page {
+                Page::Tools => FIELD,
+                Page::Inventory => OBJECTS,
+                _ => WORKSHOP,
+            }
+        } else if self.page == Page::Tools {
+            &TOOLS[..12]
+        } else {
+            &TOOLS[12..]
+        };
         let mut tool = if set.contains(&self.tool) { self.tool } else { set[0] };
         for (i, &t) in set.iter().enumerate() {
             let x = 19 + (i % 4) as i32 * 83;

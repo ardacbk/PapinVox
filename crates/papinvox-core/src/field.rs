@@ -6,7 +6,11 @@ use crate::water::{wcell, Water};
 use crate::world::{split_cell, Chunk, MaterialId, World};
 use glam::IVec3;
 
-/// Work performed at an aimed cell. Earth tools never delete material.
+const FACES: [IVec3; 6] = [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z];
+const GROW: [&str; 6] = ["grow+x", "grow+y", "grow+z", "grow-x", "grow-y", "grow-z"];
+const CUT: [&str; 6] = ["cut+x", "cut+y", "cut+z", "cut-x", "cut-y", "cut-z"];
+
+/// Work performed at an aimed cell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stroke {
     /// Move the centre of a patch to a bank around its edge.
@@ -21,6 +25,8 @@ pub enum Stroke {
     Trail,
     /// Cover exposed terrain with turf.
     Turf,
+    /// Offset the connected surface along a signed unit grid axis.
+    Sculpt { normal: IVec3, cut: bool },
 }
 
 impl Stroke {
@@ -32,10 +38,16 @@ impl Stroke {
             Self::Chop => "chop",
             Self::Trail => "trail",
             Self::Turf => "turf",
+            Self::Sculpt { normal, cut } => FACES.iter().position(|&v| v == normal).map_or("invalid", |i| if cut { CUT[i] } else { GROW[i] }),
         }
     }
 
     pub(crate) fn parse(s: &str) -> Option<Self> {
+        for (cut, names) in [(false, GROW), (true, CUT)] {
+            if let Some(i) = names.iter().position(|&n| n == s) {
+                return Some(Self::Sculpt { normal: FACES[i], cut });
+            }
+        }
         [Self::Hollow, Self::Raise, Self::Level, Self::Chop, Self::Trail, Self::Turf].into_iter().find(|v| v.name() == s)
     }
 
@@ -445,9 +457,113 @@ fn earth(world: &Patch<'_>, at: IVec3, r: i32, mode: Stroke, plants: bool) -> Wr
     writes
 }
 
+// Project onto the hit face. Trace the connected skin outwards from
+// the cursor, following steps in the existing surface. A second pass
+// spreads pressure over that skin. No column starts in empty space.
+fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Writes {
+    let Some(k) = FACES.iter().position(|&d| d == normal) else { return vec![] };
+    let u = IVec3::AXES[(k % 3 + 1) % 3];
+    let v = IVec3::AXES[(k % 3 + 2) % 3];
+    let supports = |m| terrain(m) || cut && crate::material::blocks_ray(m) && !wildflower(m);
+    if !supports(patch.material(at)) {
+        return vec![];
+    }
+    let empty = |q| patch.vacant(q) || wildflower(patch.material(q));
+    let side = 2 * r + 3;
+    let origin = side * (r + 1) + r + 1;
+    let mut height = vec![i32::MIN; (side * side) as usize];
+    let mut queue = Vec::with_capacity(height.len());
+    height[origin as usize] = 0;
+    queue.push((0, 0, origin));
+    let mut read = 0;
+    let climb = (r / 3).max(2);
+    while read < queue.len() {
+        let (x, y, i) = queue[read];
+        read += 1;
+        let h = height[i as usize];
+        for (a, b, j) in [(x + 1, y, i + 1), (x - 1, y, i - 1), (x, y + 1, i + side), (x, y - 1, i - side)] {
+            if a * a + b * b > r * r || height[j as usize] != i32::MIN {
+                continue;
+            }
+            let column = at + u * a + v * b;
+            let mut z = h;
+            let p = column + normal * z;
+            if supports(patch.material(p)) {
+                while z < h + climb && supports(patch.material(column + normal * (z + 1))) {
+                    z += 1;
+                }
+            } else {
+                while z > h - climb && empty(column + normal * z) {
+                    z -= 1;
+                }
+            }
+            if z.abs() > r * 2 || !supports(patch.material(column + normal * z)) || !empty(column + normal * (z + 1)) {
+                continue;
+            }
+            height[j as usize] = z;
+            queue.push((a, b, j));
+        }
+    }
+    let mut writes = Vec::new();
+    let peak = (r + 2) / 4;
+    let rr = r * r;
+    for (x, y, i) in queue {
+        let h = height[i as usize];
+        let p = at + u * x + v * y + normal * h;
+        let m = patch.material(p);
+        // A soft shoulder with zero slope at the rim. Round only after
+        // weighting and pull sharp ridges back towards the local mean.
+        let weight = i64::from(rr - x * x - y * y);
+        let area = i64::from(rr) * i64::from(rr);
+        let depth = ((i64::from(peak.max(1)) * weight * weight + area / 2) / area) as i32;
+        if depth == 0 {
+            continue;
+        }
+        let mut lap = 0;
+        for j in [i - side, i + side, i - 1, i + 1] {
+            let q = height[j as usize];
+            if q != i32::MIN {
+                lap += q - h;
+            }
+        }
+        let n = (depth + if cut { -lap / 6 } else { lap / 6 }).clamp(0, peak.max(1));
+        if cut {
+            for t in 0..n {
+                let q = p - normal * t;
+                if !supports(patch.material(q)) {
+                    break;
+                }
+                writes.push((q, AIR));
+            }
+        } else {
+            let mut count = 0;
+            while count < n && empty(p + normal * (count + 1)) {
+                count += 1;
+            }
+            if count == 0 {
+                continue;
+            }
+            let inner = match m {
+                GRASS | PATH | MOSS | SNOW => DIRT,
+                _ => m,
+            };
+            if inner != m {
+                writes.push((p, inner));
+            }
+            for t in 1..=count {
+                writes.push((p + normal * t, if t == count { m } else { inner }));
+            }
+        }
+    }
+    writes
+}
+
 pub(crate) fn plan(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> Writes {
-    let mut writes =
-        if mode == Stroke::Chop { notch(world, at, radius) } else { earth(&Patch::new(world, water, at, radius), at, radius, mode, mode.moves_soil()) };
+    let mut writes = match mode {
+        Stroke::Chop => notch(world, at, radius),
+        Stroke::Sculpt { normal, cut } => sculpt(&Patch::new(world, water, at, radius), at, radius, normal, cut),
+        _ => earth(&Patch::new(world, water, at, radius), at, radius, mode, mode.moves_soil()),
+    };
     writes.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
     writes
 }
@@ -608,9 +724,42 @@ mod tests {
     }
 
     #[test]
+    fn a_cliff_follows_its_steps_and_preserves_a_neighbouring_wall() {
+        let mut w = flat();
+        w.fill_box(IVec3::new(8, 18, 6), IVec3::new(20, 32, 50), STONE);
+        w.fill_box(IVec3::new(20, 18, 27), IVec3::new(22, 32, 50), SANDSTONE);
+        w.fill_box(IVec3::new(20, 23, 20), IVec3::new(25, 26, 23), BRICK);
+        let mut sim = Sim::new(w);
+        let p = IVec3::new(19, 24, 25);
+        for (i, h) in [0, 2, 4].into_iter().enumerate() {
+            sim.submit(Command::Stroke { op_id: 1 + i as u64, at: p + IVec3::X * h, radius: 8, mode: Stroke::Sculpt { normal: IVec3::X, cut: false } });
+            sim.step();
+        }
+        for x in 20..=25 {
+            assert_eq!(sim.world.material(IVec3::new(x, 24, 25)), STONE);
+        }
+        assert_eq!(sim.world.material(IVec3::new(23, 24, 27)), SANDSTONE);
+        assert_eq!(sim.world.material(IVec3::new(22, 24, 21)), BRICK);
+        assert_eq!(sim.world.material(IVec3::new(20, 30, 25)), AIR);
+        assert_eq!(sim.world.material(IVec3::new(25, 24, 30)), AIR);
+    }
+
+    #[test]
     fn field_commands_replay_and_leave_builds_intact() {
         let mut sim = Sim::new(flat());
-        for (i, mode) in [Stroke::Hollow, Stroke::Raise, Stroke::Level, Stroke::Chop, Stroke::Trail, Stroke::Turf].into_iter().enumerate() {
+        for (i, mode) in [
+            Stroke::Hollow,
+            Stroke::Raise,
+            Stroke::Level,
+            Stroke::Chop,
+            Stroke::Trail,
+            Stroke::Turf,
+            Stroke::Sculpt { normal: IVec3::Y, cut: false },
+            Stroke::Sculpt { normal: IVec3::NEG_Z, cut: true },
+        ]
+        .into_iter()
+        .enumerate()
+        {
             sim.submit(Command::Stroke { op_id: i as u64 + 1, at: IVec3::new(25, 17, 22), radius: 5, mode });
             sim.step();
         }

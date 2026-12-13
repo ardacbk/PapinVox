@@ -32,9 +32,9 @@ cd PapinVox
 cargo run --release -p papinvox-demo
 ```
 
-Choose **Play** to start. WASD walks, the mouse buttons dig and build,
+Choose **Play** to start. WASD walks, hold left to dig or right to grow terrain,
 and Esc opens the menu. Switch between English and Turkish with EN/TR.
-Press **G** for field tools and the workshop, **Tab** for materials and
+Press **G** for field tools and the workshop, **Tab** for objects and
 **R** for the previous tool. In the pack, point at a tool and press 1–9
 to pin it to the belt. See [docs/DEMO.md](docs/DEMO.md) for the controls.
 

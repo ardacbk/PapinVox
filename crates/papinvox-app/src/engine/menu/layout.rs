@@ -129,7 +129,7 @@ impl Menu {
         let items = [
             (Action::Resume, entry, "".into(), true),
             (Action::Page(Page::Tools), "Tools", keys(action::PACK), e.controls.editing),
-            (Action::Page(Page::Inventory), "Materials", keys(action::INVENTORY), e.controls.editing),
+            (Action::Page(Page::Inventory), e.inventory_label(), keys(action::INVENTORY), e.controls.editing),
             (Action::Page(Page::Game), atlas.unwrap_or("Atlas"), "F7".into(), atlas.is_some()),
             (Action::Page(Page::Saves), "Save & load", "".into(), true),
             (Action::Page(Page::Settings), "Settings", "".into(), true),

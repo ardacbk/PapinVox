@@ -87,6 +87,11 @@ fn model(tool: Tool) -> Vec<VoxelBody> {
                 make([2, 2, 2], &[([0, 0, 0], [2, 2, 2], mat)]);
             }
         }
+        Tool::Glow => {
+            let p = Engine::glowstone_plan((res() / 4).max(1));
+            let id = BASE_ID + tool as u64 * 4;
+            parts.push(VoxelBody::from_local(id, p.size, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY));
+        }
         Tool::Lantern => {
             make(
                 [8, 13, 8],
@@ -169,7 +174,7 @@ impl Engine {
         } else if self.aboard() {
             Some(Tool::Skiff)
         } else {
-            matches!(tool, Tool::Axe | Tool::Level | Tool::Trail | Tool::Lantern | Tool::Earth).then_some(tool)
+            matches!(tool, Tool::Axe | Tool::Level | Tool::Trail | Tool::Lantern | Tool::Glow | Tool::Earth).then_some(tool)
         };
         if self.field.displayed != display {
             self.field.displayed = display;
@@ -228,6 +233,11 @@ impl Engine {
                     let shift = Vec3::new(phase.cos(), (phase * 1.35).sin() * 0.50, phase.sin()) * (0.16 + swing * 0.05);
                     held(centre + shift, Quat::from_rotation_y(phase), Vec3::splat(0.025));
                 }
+            }
+            Tool::Glow => {
+                let radius = (res() / 4).max(1) as f32 * 0.1 / res() as f32;
+                let center = hand * (radius / 0.025).max(1.) - Vec3::Y * (swing * 0.09);
+                held(center, Quat::from_euler(glam::EulerRot::YXZ, 0.4 + sway * 2., 0.2, -0.08), Vec3::new(3.5, 3.5, 3.5) * radius);
             }
             Tool::Lantern => held(hand, Quat::from_rotation_y(0.6 + sway * 3.), Vec3::new(0.1, 0.11, 0.1)),
             _ => {

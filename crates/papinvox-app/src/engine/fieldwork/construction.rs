@@ -69,6 +69,33 @@ fn blossom(r: i32, color: MaterialId, height: i32) -> Prefab {
 }
 
 impl Engine {
+    /// Three faceted light crystals on a single stepped stone socket.
+    pub fn glowstone_plan(r: i32) -> Prefab {
+        let mut plan = Prefab::new(IVec3::new(6 * r + 1, 7 * r + 1, 6 * r + 1));
+        for y in 0..=7 * r {
+            for z in -3 * r..=3 * r {
+                for x in -3 * r..=3 * r {
+                    let p = IVec3::new(x + 3 * r, y, z + 3 * r);
+                    if y < 2 * r {
+                        let d = x.abs().max(z.abs()) * 2 + x.abs().min(z.abs());
+                        if d <= if y < r { 6 * r } else { 5 * r } {
+                            plan.set(p, if y == r { SANDSTONE } else { STONE });
+                        }
+                        continue;
+                    }
+                    for (dx, dz, top) in [(0, -r, 7 * r), (-r, r, 4 * r), (r, r, 5 * r)] {
+                        let reach = (top - y).min(r);
+                        let lean = dx.signum() * (y - 2 * r) / 4;
+                        if (x - dx - lean).abs() + (z - dz).abs() <= reach {
+                            plan.set(p, GLOW);
+                        }
+                    }
+                }
+            }
+        }
+        plan
+    }
+
     /// A hooded light on a timber post with a low stone foot.
     pub fn lantern_plan(r: i32) -> Prefab {
         let mut p = Prefab::new(IVec3::new(6, 19, 6) * r);
@@ -114,7 +141,7 @@ impl Engine {
                 return false;
             }
             let old = self.site_material(q);
-            if old != AIR && !(wet && old == WATER) {
+            if old != AIR && !(wet && old == WATER || self.tool() == Tool::Glow && papinvox_core::field::wildflower(old)) {
                 return false;
             }
         }
@@ -169,19 +196,20 @@ impl Engine {
                 return None;
             }
         }
-        if !matches!(self.tool(), Tool::Grove | Tool::Lantern) {
+        if !matches!(self.tool(), Tool::Grove | Tool::Lantern | Tool::Glow) {
             return Some(p);
         }
         // A stem across the edge of a trunk is common in a meadow. Find
         // the nearest space for the foot in a 20 cm neighbourhood. The
         // preview and the placement share this exact snap.
-        let lamp = self.tool() == Tool::Lantern;
+        let lamp = matches!(self.tool(), Tool::Lantern | Tool::Glow);
         let fits = |q: IVec3| {
             let m = self.site_material(q);
             if !(terrain(m) || lamp && papinvox_core::material::blocks_player(m)) {
                 return false;
             }
-            if self.site_material(q + IVec3::Y) != AIR {
+            let above = self.site_material(q + IVec3::Y);
+            if above != AIR && !(self.tool() == Tool::Glow && papinvox_core::field::wildflower(above)) {
                 return false;
             }
             for y in 1..=8 * r {
@@ -189,7 +217,7 @@ impl Engine {
                 for z in -w..w {
                     for x in -w..w {
                         let old = self.site_material(q + IVec3::new(x, y, z));
-                        if old != AIR && !(terrain(old) && y <= 3 * r) {
+                        if old != AIR && !(terrain(old) && y <= 3 * r || self.tool() == Tool::Glow && papinvox_core::field::wildflower(old)) {
                             return false;
                         }
                     }
@@ -234,6 +262,9 @@ impl Engine {
 
     pub(super) fn construct(&mut self, tool: Tool, left: bool) {
         let r = res();
+        if tool == Tool::Glow && !left {
+            return;
+        }
         if tool == Tool::Bridge && !left {
             self.field.bridge = None;
             self.status = "Span cancelled".into();
@@ -263,8 +294,14 @@ impl Engine {
                 }
             }
             Tool::Garden => self.cluster(cell, !left),
-            Tool::Grove | Tool::Lantern => {
-                let mut p = if tool == Tool::Grove {
+            Tool::Grove | Tool::Lantern | Tool::Glow => {
+                let mut p = if tool == Tool::Glow {
+                    if !terrain(self.site_material(cell)) || (0..=2 * r).any(|i| self.site_material(cell - IVec3::Y * i) == GLOW) {
+                        self.status = "Set the crystal on bare ground".into();
+                        return;
+                    }
+                    Self::glowstone_plan(r)
+                } else if tool == Tool::Grove {
                     if !terrain(self.site_material(cell)) {
                         self.status = "Plant on natural ground".into();
                         return;
@@ -301,6 +338,11 @@ impl Engine {
             return;
         }
         self.field.bridge = None;
+        if tool == Tool::Glow {
+            self.field.swing = Some(self.sim.tick);
+            let at = cell.as_vec3() + Vec3::Y * (4 * r) as f32;
+            self.effects.place(&self.sim.world, &EditShape::Sphere { center: at.as_ivec3(), radius: (3 * r) as f32 }, GLOW);
+        }
         let mark = self.history.len();
         for (at, prefab) in parts {
             let op_id = self.next_op();

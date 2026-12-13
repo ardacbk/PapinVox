@@ -142,7 +142,27 @@ impl Menu {
                 c.text(211, y + 6, 1, &fit(c.lang.text(v), 305, false), PAPER);
             } else {
                 let a = &table[i];
-                c.text(24, y + 6, 1, &fit(c.lang.text(&a.label), 175, false), PAPER);
+                let slot_name;
+                let label = if e.controls.sculpting {
+                    match a.id.as_str() {
+                        action::INVENTORY => "Objects",
+                        action::PICK_MATERIAL => "Sculpt",
+                        action::MATERIAL_PREV => "Wheel up",
+                        action::MATERIAL_NEXT => "Wheel down",
+                        action::BUILD => "Grow / secondary",
+                        id => {
+                            if let Some(slot) = action::MATERIALS.iter().position(|&m| m == id) {
+                                slot_name = format!("{} {}", c.lang.text("Belt"), slot + 1);
+                                &slot_name
+                            } else {
+                                &a.label
+                            }
+                        }
+                    }
+                } else {
+                    &a.label
+                };
+                c.text(24, y + 6, 1, &fit(c.lang.text(label), 175, false), PAPER);
                 for slot in 0..3u8 {
                     let waiting = self.rebind == Some((i, slot_of(slot)));
                     let label = if waiting {

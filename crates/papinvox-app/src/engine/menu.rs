@@ -84,7 +84,25 @@ pub enum Tool {
     Rope,
     Hook,
     Beacon,
+    Sculpt,
+    Glow,
 }
+const FIELD: &[Tool] = &[
+    Tool::Sculpt,
+    Tool::Earth,
+    Tool::Level,
+    Tool::Trail,
+    Tool::Axe,
+    Tool::Rope,
+    Tool::Hook,
+    Tool::Beacon,
+    Tool::Garden,
+    Tool::Grove,
+    Tool::Bridge,
+    Tool::Skiff,
+];
+const WORKSHOP: &[Tool] = &[Tool::Water, Tool::Ignite, Tool::Blast, Tool::Select, Tool::Stamp];
+const OBJECTS: &[Tool] = &[Tool::Glow, Tool::Lantern, Tool::Skiff, Tool::Bridge, Tool::Grove, Tool::Garden];
 
 const TOOLS: [Tool; 24] = [
     Tool::Earth,
@@ -119,6 +137,8 @@ impl Tool {
     /// Short name displayed in the pack and on the HUD.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Sculpt => "Sculpt",
+            Self::Glow => "Glowstone",
             Self::Build => "Brush",
             Self::Paint => "Paint",
             Self::Ignite => "Fire",
@@ -147,11 +167,12 @@ impl Tool {
     }
 
     pub(super) fn repeats(self) -> bool {
-        matches!(self, Self::Build | Self::Paint | Self::Water | Self::Axe | Self::Earth | Self::Level | Self::Trail | Self::Garden)
+        matches!(self, Self::Sculpt | Self::Build | Self::Paint | Self::Water | Self::Axe | Self::Earth | Self::Level | Self::Trail | Self::Garden)
     }
 
     pub(super) fn repeat_delay(self, ticks: u32) -> u64 {
         match self {
+            Self::Sculpt => 4,
             Self::Axe => 20,
             Self::Earth | Self::Level => 12,
             Self::Trail | Self::Garden => 6,
@@ -400,11 +421,20 @@ impl Engine {
     /// held the one before; the stamp only once something is copied.
     pub(super) fn next_tool(&mut self) {
         let back = self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight);
-        let step = if back { TOOLS.len() - 1 } else { 1 };
-        let mut i = TOOLS.iter().position(|&t| t == self.menu.tool).unwrap_or(0);
+        let mut order = Vec::new();
+        let tools = if self.controls.sculpting {
+            order.extend_from_slice(FIELD);
+            order.extend_from_slice(WORKSHOP);
+            order.extend([Tool::Glow, Tool::Lantern]);
+            order.as_slice()
+        } else {
+            &TOOLS[..]
+        };
+        let step = if back { tools.len() - 1 } else { 1 };
+        let mut i = tools.iter().position(|&t| t == self.menu.tool).unwrap_or(0);
         loop {
-            i = (i + step) % TOOLS.len();
-            let t = TOOLS[i];
+            i = (i + step) % tools.len();
+            let t = tools[i];
             let usable = match t {
                 Tool::Stamp => self.clipboard.is_some(),
                 Tool::Blast => self.controls.blast_m > 0.0,
@@ -432,6 +462,13 @@ impl Engine {
         (6.0 * unit, (STATUS_CARD_BOTTOM + 6) as f32 * unit)
     }
 
+    fn inventory_label(&self) -> &'static str {
+        if self.controls.sculpting {
+            "Objects"
+        } else {
+            "Materials"
+        }
+    }
     fn world_guides(&mut self) {
         if matches!(self.menu.tool, Tool::Axe | Tool::Blast) && self.held.is_none() {
             if let Some((i, local)) = self.cut_target() {
@@ -623,8 +660,8 @@ impl Engine {
         let Some(id) = self.bindings.action_for(Binding::Key(key)) else { return false };
         let Some(i) = action::MATERIALS.iter().position(|&m| m == id).filter(|&i| i < self.controls.materials.len()) else { return false };
         match self.menu.page {
-            Page::Inventory => self.controls.selected = i,
-            Page::Tools | Page::Workshop => {
+            Page::Inventory if !self.controls.sculpting => self.controls.selected = i,
+            Page::Inventory | Page::Tools | Page::Workshop => {
                 let m = &self.menu;
                 let Some(Action::Equip(t)) = m.hit().or_else(|| m.focus.and_then(|j| m.hits.get(j)).map(|h| h.0)) else { return false };
                 if t == Tool::Stamp || (t == Tool::Blast && self.controls.blast_m <= 0.) {
@@ -724,6 +761,10 @@ impl Engine {
         true
     }
     pub(super) fn select_material(&mut self, i: usize) {
+        if self.controls.sculpting {
+            self.equip_tool(self.field.pins[i].unwrap_or(Tool::Sculpt));
+            return;
+        }
         self.controls.selected = i;
         if !self.menu.tool.uses_material() {
             self.equip_tool(Tool::Build);

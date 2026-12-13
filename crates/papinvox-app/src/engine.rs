@@ -146,6 +146,8 @@ pub struct Controls {
     pub max_brush: i32,
     /// Cube brush instead of a sphere.
     pub cube_brush: bool,
+    /// Replace loose material slots with sculpting and finished objects.
+    pub sculpting: bool,
     /// How far the crosshair reaches, metres.
     pub reach_m: f32,
     /// Radius of the blast Backspace sets off at the crosshair,
@@ -212,6 +214,7 @@ impl Default for Controls {
             brush: 2 * papinvox_core::res(),
             max_brush: 8 * papinvox_core::res(),
             cube_brush: false,
+            sculpting: false,
             reach_m: 16.0,
             blast_m: 1.0,
             look_speed: 0.0025,
@@ -1038,6 +1041,9 @@ impl Engine {
             + 1;
         self.end_ride();
         self.field = fieldwork::FieldKit::default();
+        if self.controls.sculpting {
+            self.enable_sculpting();
+        }
         self.history.clear();
         self.edits.clear();
         self.anchor = None;
@@ -1670,7 +1676,7 @@ impl Engine {
                 self.raise_box(self.input.wheel.signum() as i32 * papinvox_core::res());
             } else if let (true, Tool::Stamp, Some(p)) = (self.controls.editing, self.menu.tool, &self.clipboard) {
                 self.clipboard = Some(Arc::new(p.rotated_y(if self.input.wheel > 0.0 { 1 } else { -1 })));
-            } else if self.controls.editing && !self.controls.materials.is_empty() {
+            } else if self.controls.editing && !self.controls.sculpting && !self.controls.materials.is_empty() {
                 let n = self.controls.materials.len().min(regions::BAR_SLOTS) as i32;
                 self.select_material((self.controls.selected as i32 - self.input.wheel.signum() as i32).rem_euclid(n) as usize);
             }
