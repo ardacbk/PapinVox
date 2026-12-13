@@ -20,6 +20,11 @@
 //! }
 //! ```
 //!
+//! `relief = depth` sinks the surface cell by that depth (up to 4 cells): the
+//! renderer then shows whole cells standing out of the face, with their sides,
+//! shade and shadows. Only the picture changes, not the world. It may use the
+//! lines above it.
+//!
 //! Values are `f32` or `vec3`; a number may carry a unit (`m`, `cm`, `mm`
 //! become cells at the current voxel size). Inputs: `cell` (cell centre,
 //! world cells, fixed to the material when a part breaks off), `normal`,
@@ -481,6 +486,8 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
     let mut lut = vec![[0u8, 0, 0, 255]; LUT_ROWS * LUT_WIDTH];
     let mut has_look = vec![false; max_id + 1];
     let mut cases = String::new();
+    let mut reliefs = String::new();
+    let mut raised: Vec<String> = vec![];
     let mut uses_time = false;
     let mut looks = 0;
     let mut p = Parser { toks, at: 0, gradients: HashMap::new(), locals: HashMap::new(), uses_time: false };
@@ -568,6 +575,7 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                 p.locals.clear();
                 p.uses_time = false;
                 let mut body = String::new();
+                let mut relief = None;
                 loop {
                     p.skip_lines();
                     if p.eat('}') {
@@ -583,7 +591,8 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                     }
                     let at = |msg: String| LookError { line: sl, col: sc, msg };
                     if local {
-                        if matches!(target.as_str(), "cell" | "surface" | "face" | "normal" | "base" | "time" | "res" | "pi" | "albedo" | "emission") {
+                        if matches!(target.as_str(), "cell" | "surface" | "face" | "normal" | "base" | "time" | "res" | "pi" | "albedo" | "emission" | "relief")
+                        {
                             return Err(at(format!("'{target}' is taken")));
                         }
                         let ty_name = if v.ty == Ty::F { "f32" } else { "vec3<f32>" };
@@ -623,8 +632,18 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                         );
                         // later lines may read what was set
                         p.locals.insert(target.clone(), (Ty::V, format!("o.{target}")));
+                    } else if target == "relief" {
+                        if v.ty != Ty::F {
+                            return Err(at("relief must be a number (a depth)".into()));
+                        }
+                        if relief.is_some() {
+                            return Err(at("relief is set already".into()));
+                        }
+                        // the marching needs the depth alone: only the lines
+                        // above go into its function
+                        relief = Some(format!("{body}            return {};\n", v.code));
                     } else {
-                        return Err(at(format!("only 'albedo', 'emission' or 'let name' can be set, not '{target}'")));
+                        return Err(at(format!("only 'albedo', 'emission', 'relief' or 'let name' can be set, not '{target}'")));
                     }
                 }
                 uses_time |= p.uses_time;
@@ -633,6 +652,10 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                 }
                 let labels: Vec<String> = ids.iter().map(|i| format!("{i}u")).collect();
                 cases += &format!("        case {}: {{\n{body}        }}\n", labels.join(", "));
+                if let Some(code) = relief {
+                    reliefs += &format!("        case {}: {{\n{code}        }}\n", labels.join(", "));
+                    raised.extend(labels);
+                }
                 looks += 1;
             }
             _ => return Err(LookError { line, col, msg: format!("expected 'gradient' or 'look', got '{word}'") }),
@@ -645,7 +668,17 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
          \x20   o.albedo = base;\n\
          \x20   o.emission = vec3<f32>(0.0);\n\
          \x20   switch id {{\n{cases}        default: {{}}\n    }}\n\
-         \x20   return o;\n}}\n"
+         \x20   return o;\n}}\n\
+         // depth of the recess at a surface cell, in cells\n\
+         fn look_relief(id: u32, cell: vec3<f32>, face: vec3<f32>, fp: f32) -> f32 {{\n\
+         \x20   let surface = cell;\n\
+         \x20   let normal = face;\n\
+         \x20   let base = vec3<f32>(0.5);\n\
+         \x20   var o: LookOut;\n\
+         \x20   switch id {{\n{reliefs}        default: {{}}\n    }}\n\
+         \x20   return 0.0;\n}}\n\
+         fn look_raised(id: u32) -> bool {{\n    return {};\n}}\n",
+        if raised.is_empty() { "false".into() } else { raised.iter().map(|i| format!("id == {i}")).collect::<Vec<_>>().join(" || ") }
     );
     Ok(Looks { wgsl, lut, has_look, animated: uses_time, count: (looks, p.gradients.len()) })
 }
@@ -760,10 +793,28 @@ mod tests {
                    albedo = mix(gradient(g, n), base, c * 0.3) * (0.9 + 0.1 * normal.y)\n\
                    emission = hsv(fract(cell.x / 16 + time), 0.5, 1) * max(0, sin(time * 3)) + pow(albedo, vec3(2)) * 0\n\
                    }\n\
-                   look glow { albedo = clamp(base, 0, 1); emission = smoothstep(0, 1, base) * step(0.5, length(normal)) + rgb(dot(cell, normal) * 0, abs(-1), sqrt(exp(0))) }";
+                   look glow { relief = 2cm * hash(cell); albedo = clamp(base, 0, 1); emission = smoothstep(0, 1, base) * step(0.5, length(normal)) + rgb(dot(cell, normal) * 0, abs(-1), sqrt(exp(0))) }";
         let l = compile(src, &keys(), 4).unwrap_or_else(|e| panic!("{e}"));
         assert!(l.animated);
         validate(&l.wgsl);
+    }
+
+    #[test]
+    fn relief_runs_only_the_lines_above_it() {
+        let l = compile(
+            "look stone, dirt { let a = hash(cell)\n relief = 2cm * a\n let b = noise(cell, 1m)\n albedo = vec3(b) }\nlook sand { albedo = base }",
+            &keys(),
+            8,
+        )
+        .unwrap();
+        validate(&l.wgsl);
+        let (_, f) = l.wgsl.split_once("fn look_relief").unwrap();
+        assert!(f.contains("l_a") && !f.contains("l_b"), "{f}");
+        use papinvox_core::material::ids;
+        assert!(f.contains(&format!("return id == {}u || id == {}u;", ids::STONE, ids::DIRT)), "{f}");
+        validate(&compile("look sand { albedo = base }", &keys(), 8).unwrap().wgsl);
+        assert!(compile("look stone { relief = base }", &keys(), 4).unwrap_err().msg.contains("a number"));
+        assert!(compile("look stone { relief = 1; relief = 2 }", &keys(), 4).unwrap_err().msg.contains("already"));
     }
 
     #[test]

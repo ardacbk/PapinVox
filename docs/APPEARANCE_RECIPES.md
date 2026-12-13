@@ -141,6 +141,27 @@ look lantern {
 
 `emission` makes the lantern bright on screen. Because it reads `time`, it counts as animated. Emission in a recipe does not light anything around it: a material casts light when it is registered with `MaterialDef::glowing` (or has `light` set in the catalog), as the sandbox's lantern is.
 
+### Bricks that stand out
+
+`relief` sinks the surface by a depth, in whole voxels:
+
+```text
+look brick {
+    let row = floor(cell.y / 8.75cm)
+    let run = cell.x / 23.75cm + row * 0.5
+    let left = min(fract(run), 1 - fract(run)) * 23.75cm
+    let top = min(fract(cell.y / 8.75cm), 1 - fract(cell.y / 8.75cm)) * 8.75cm
+    let gap = 1 - step(0.9cm, min(left, top))
+    relief = gap * 3cm + 1cm * step(0.6, hash(vec3(floor(run), row, 9)))
+    albedo = mix(#b25636, #8f7a62, gap)
+}
+```
+
+- Near the camera the ray goes on into the sunken voxels, so a joint has sides, a floor and a shadow. The depth is rounded to whole voxels and stops at 4 of them.
+- Only the picture changes. Digging, walking and the world itself still use the flat face, and the outline of a block stays straight.
+- The march runs the lines above `relief` again for each voxel it passes. Put `relief` as early as you can, and the lines that only give colour below it.
+- It fades out as a voxel shrinks to about a pixel, so give the gaps their own colour too.
+
 ### Trodden earth
 
 A shorter form of `path` in the shipped `looks.txt`:
@@ -172,4 +193,4 @@ The demo watches its recipe file and swaps the new recipes in as soon as the fil
 
 ## Cost
 
-All recipes compile into one `switch` in the trace shader, and only the visible cell's case runs. With the shipped recipes a frame takes about 1 % longer than with plain catalog colours. `noise` is one texture read; `checker`, `hash` and the arithmetic are a few instructions each. `chips` and `seams` look at eight neighbouring fragments with arithmetic only; they cost more than `noise`, so use a few per recipe.
+All recipes compile into one `switch` in the trace shader, and only the visible cell's case runs. Flat recipes cost little. `relief` costs more the more of the screen is close to the camera: rock or soil filling a 1280 × 720 view traces in 11 ms instead of 4 to 5 ms on an RTX 3050 Ti, a brick wall in 3.4 ms instead of 2.1 ms. `noise` is one texture read; `checker`, `hash` and the arithmetic are a few instructions each. `chips` and `seams` look at eight neighbouring fragments with arithmetic only; they cost more than `noise`, so use a few per recipe.

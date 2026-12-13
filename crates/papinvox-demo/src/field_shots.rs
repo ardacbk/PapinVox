@@ -550,6 +550,16 @@ pub(super) fn earth_trial(p: GenParams) {
     }
 }
 
+/// Smooth random heights, -1 to 1, one lump per unit. Never repeats.
+fn bumps(x: f32, y: f32, seed: u32) -> f32 {
+    let (a, b) = (x.floor(), y.floor());
+    let ease = |t: f32| t * t * (3. - 2. * t);
+    let (s, t) = (ease(x - a), ease(y - b));
+    let at = |i: i32, j: i32| papinvox_core::rng::hash2(seed, a as i32 + i, b as i32 + j) as f32 / u32::MAX as f32 * 2. - 1.;
+    let row = |j| at(0, j) * (1. - s) + at(1, j) * s;
+    row(0) * (1. - t) + row(1) * t
+}
+
 // Fixed views of a cut bank, including a flat section and stair steps.
 // Use the same world dimensions in metres at all four resolutions.
 pub(super) fn surfaces(dir: &str) {
@@ -563,7 +573,7 @@ pub(super) fn surfaces(dir: &str) {
         let h = ((3.1 + 0.12 * (3. * u).cos()) * m) as i32;
         for y in 0..h {
             let v = y as f32 / m;
-            let cut = 0.19 * (u * 3. + v).sin() + 0.08 * (v * 6. - u * 3.).sin() + 0.04 * (u * 13. + v * 7.).sin();
+            let cut = 0.42 * bumps(u * 0.9, v * 0.9, 1) + 0.18 * bumps(u * 2.7, v * 2.7, 2) + 0.07 * bumps(u * 7.3, v * 7.3, 3);
             let front = ((3.1 + (cut + v * 0.27) * (7.1 - u).clamp(0., 1.)) * m) as i32;
             let mat = if y >= h - r {
                 ids::GRASS
@@ -588,15 +598,27 @@ pub(super) fn surfaces(dir: &str) {
     let size = (1280, 720);
     e.gpu_info.output_size = size;
     println!("Compiling surface shaders");
-    let mut gpu = Offscreen::new(&mut e, size, &Config::default()).expect("graphics");
+    let mut gpu = Offscreen::new(&mut e, size, &Config { looks: looks_arg(), ..Config::default() }).expect("graphics");
+    gpu.gfx.renderer.set_live_times(false);
     println!("Rendering surfaces");
     for (name, x, z) in [("rock", 1.6, 1.6), ("soil", 4.15, 2.6), ("beds", 5.97, 2.51), ("wall", 8.25, 1.7)] {
         e.camera = Camera::look_at(Vec3::new(x - 0.22, 1.86, z) * m, Vec3::new(x, 1.5, 3.5) * m, 60.);
-        for _ in 0..16 {
+        let mut trace = Vec::new();
+        for i in 0..32 {
             gpu.draw_frame(&mut e, &mut (), 0., 1. / 60.);
+            let t = gpu.gfx.renderer.pass_times(&gpu.gfx.device);
+            trace.extend(t.filter(|_| i >= 16).map(|t| t.trace));
         }
+        trace.sort_by(f64::total_cmp);
+        println!("{name}: trace pass {:.2} ms", trace.get(trace.len() / 2).copied().unwrap_or(0.));
         write_bmp(&format!("{dir}/{name}.bmp"), size.0, size.1, &gpu.read_rgba()).unwrap();
     }
+}
+
+/// The recipe file of `--looks FILE`.
+fn looks_arg() -> Option<PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter().position(|a| a == "--looks").and_then(|i| args.get(i + 1)).map(PathBuf::from)
 }
 
 /// Every solid material as a rough 3 m block in daylight, four to a picture.
@@ -607,8 +629,7 @@ pub(super) fn materials(dir: &str) {
     let r = papinvox_core::res();
     let m = (10 * r) as f32;
     let mats: Vec<_> = papinvox_core::material::catalog().iter().filter(|m| !m.transparent).map(|m| (m.id, m.key)).collect();
-    let args: Vec<String> = std::env::args().collect();
-    let looks = args.iter().position(|a| a == "--looks").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let looks = looks_arg();
     let mut shown = None;
     for (page, group) in mats.chunks(4).enumerate() {
         let mut world = World::with_chunks(IVec3::new(4, 2, 2) * r);
@@ -618,7 +639,7 @@ pub(super) fn materials(dir: &str) {
             for y in 0..36 * r {
                 let v = y as f32 / m;
                 // steep below, a broken slope above, like a natural bank
-                let z = 2.6 + 0.09 * (u * 4. + v * 2.).sin() + 0.05 * (v * 9. - u * 3.).sin() + (v - 2.2).max(0.) * 1.3;
+                let z = 2.6 + 0.3 * bumps(u * 0.8, v * 0.8, 4) + 0.12 * bumps(u * 2.9, v * 2.9, 5) + (v - 2.2).max(0.) * 1.3;
                 world.fill_box(IVec3::new(x, y, (z * m) as i32), IVec3::new(x + 1, y + 1, 64 * r), mat);
             }
         }

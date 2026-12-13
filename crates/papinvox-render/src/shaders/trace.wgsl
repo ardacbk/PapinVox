@@ -1779,6 +1779,95 @@ fn heat(x: f32) -> vec3<f32> {
     return clamp(vec3<f32>(t * 3.0, t * 3.0 - 1.0, t * 3.0 - 2.0), vec3<f32>(0.0), vec3<f32>(1.0)) + vec3<f32>(0.0, 0.0, 0.25 * (1.0 - t));
 }
 
+// Relief: a recipe may sink surface cells by whole cells. The ray goes on
+// from the face through the sunken columns, so bricks and stones show their
+// sides. World, collisions and the depth buffer keep the flat face.
+const RELIEF_MAX: f32 = 4.0;
+
+struct Relief {
+    column: vec3<i32>, // surface cell whose colour shows
+    n: vec3<f32>,      // face that was hit, in the hit frame
+    tilt: vec3<f32>,   // slope of the relief around the column
+    open: f32,         // skylight left by the neighbouring columns
+    sun: f32,          // sunlight left by them
+    below: f32,        // depth of the shown cell
+};
+
+fn relief_at(m: u32, c: vec3<i32>, org: vec3<f32>, face: vec3<f32>, fp: f32, fade: f32) -> f32 {
+    return clamp(look_relief(m, vec3<f32>(c) + 0.5 + org, face, fp) * fade, 0.0, RELIEF_MAX);
+}
+
+fn relief_trace(m: u32, cell: vec3<i32>, face: vec3<i32>, p: vec3<f32>, d: vec3<f32>, sun: vec3<f32>, org: vec3<f32>, fp: f32, dims: vec3<i32>, ib: u32) -> Relief {
+    let f = vec3<f32>(face);
+    let flat_axis = abs(face) == vec3<i32>(1);
+    let u = select(vec3<i32>(1, 0, 0), vec3<i32>(0, 1, 0), face.x != 0);
+    let v = select(vec3<i32>(0, 0, 1), vec3<i32>(0, 1, 0), face.z != 0);
+    let fade = 1.0 - smoothstep(0.45, 0.95, fp);
+    var r: Relief;
+    r.column = cell;
+    r.n = f;
+    r.sun = 1.0;
+    // columns the ray crosses
+    let into = max(-dot(d, f), 1e-4);
+    let stride = select(vec3<i32>(sign(d)), vec3<i32>(0), flat_axis);
+    let inv = 1.0 / select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
+    var c = cell;
+    var t = 0.0;
+    var here = relief_at(m, c, org, f, fp, fade);
+    var floor_d = round(here);
+    for (var i = 0; i < 10; i++) {
+        let t_floor = floor_d / into;
+        let edge = (vec3<f32>(c + max(stride, vec3<i32>(0))) - p) * inv;
+        let next = select(edge, vec3<f32>(1e9), stride == vec3<i32>(0));
+        let t_edge = min(next.x, min(next.y, next.z));
+        if (t_floor <= t_edge) {
+            t = t_floor;
+            break;
+        }
+        t = t_edge;
+        let side = next == vec3<f32>(t_edge);
+        var move_by = vec3<i32>(0);
+        if (side.x) { move_by.x = stride.x; } else if (side.y) { move_by.y = stride.y; } else { move_by.z = stride.z; }
+        let q = c + move_by;
+        // The lip and the riser of a slope's step end the relief. They keep
+        // the light of the face: as walls they would show as grain.
+        if (mat_at(q, dims, ib) != m || blocks_ray(mat_at(q + face, dims, ib))) { break; }
+        let q_depth = relief_at(m, q, org, f, fp, fade);
+        if (round(q_depth) < t * into - 1e-3) {
+            r.n = -vec3<f32>(move_by);
+            c = q;
+            break;
+        }
+        c = q;
+        here = q_depth;
+        floor_d = round(here);
+    }
+    r.column = c;
+    r.below = min(floor(t * into + 1e-3), 4.0);
+    // slope and shade from the four neighbours
+    let a0 = relief_at(m, c - u, org, f, fp, fade);
+    let a1 = relief_at(m, c + u, org, f, fp, fade);
+    let b0 = relief_at(m, c - v, org, f, fp, fade);
+    let b1 = relief_at(m, c + v, org, f, fp, fade);
+    r.tilt = vec3<f32>(u) * (a1 - a0) * 0.5 + vec3<f32>(v) * (b1 - b0) * 0.5;
+    let level = t * into;
+    let cover = max(vec4<f32>(level) - vec4<f32>(a0, a1, b0, b1), vec4<f32>(0.0));
+    r.open = 1.0 / (1.0 + 0.16 * dot(cover, vec4<f32>(1.0)));
+    // shadow of the neighbour towards the sun: the one column is at hand,
+    // and looking farther costs more than it shows
+    let up = dot(sun, f);
+    if (up > 0.02) {
+        let su = dot(sun, vec3<f32>(u));
+        let sv = dot(sun, vec3<f32>(v));
+        let run = max(abs(su), abs(sv));
+        let lip = select(select(b0, b1, sv > 0.0), select(a0, a1, su > 0.0), abs(su) >= abs(sv));
+        // how far up the column beside it the light of the cell centre goes
+        let rise = level - round(lip) - 0.5 * up / max(run, 1e-3);
+        r.sun = 1.0 - smoothstep(0.0, 0.75, rise);
+    }
+    return r;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = P.resolution.xy;
@@ -1958,7 +2047,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // by the camera lights back-facing slopes and stretches the
             // contrast of tree shadows across a whole hillside.
             let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-            let ndl = mix(max(dot(n, sun), 0.0), max(dot(ns, sun), 0.0), light_lod);
+            var ndl = mix(max(dot(n, sun), 0.0), max(dot(ns, sun), 0.0), light_lod);
+            // skylight follows the relief too, or it vanishes in the shade
+            var relief_sky = 1.0;
+            var rel: Relief;
+            rel.column = h.cell;
+            rel.open = 1.0;
+            rel.sun = 1.0;
+            if (L.flags.x != 0u && lvl < 0 && footprint < 0.95 && any(h.normal != vec3<i32>(0)) && look_raised(h.mat)) {
+                var d_in = dir;
+                var sun_in = sun;
+                var org = vec3<f32>(L.origin.xyz);
+                if (on_body) {
+                    let bb = bodies[body_i];
+                    d_in = bh.ld;
+                    sun_in = to_local(bb, sun);
+                    org = vec3<f32>(bb.r0.w, bb.r1.w, bb.r2.w);
+                }
+                // no shadow to look for on a face turned from the sun
+                sun_in = select(vec3<f32>(0.0), sun_in, ndl > 0.0);
+                rel = relief_trace(h.mat, h.cell, h.normal, hp_frame, d_in, sun_in, org, footprint, ao_dims, ao_base);
+                // Light the shown face, leaning with the relief around it.
+                var turn = rel.n - vec3<f32>(h.normal);
+                var tilt = rel.tilt;
+                if (on_body) {
+                    turn = to_world_dir(bodies[body_i], turn);
+                    tilt = to_world_dir(bodies[body_i], tilt);
+                }
+                let lean = turn * 0.8 + tilt * 0.58;
+                let lit = normalize(mix(n, ns, light_lod) + lean);
+                relief_sky = rel.open * clamp(1.0 + 0.34 * dot(lean, vec3<f32>(0.35, 0.85, 0.4)), 0.55, 1.4);
+                ndl = select(0.0, max(dot(lit, sun), 0.0) * rel.sun, ndl > 0.0);
+            }
             let up = mix(n.y, ns.y, light_lod) * 0.5 + 0.5;
             let down = mix(max(-n.y, 0.0), max(-ns.y, 0.0), light_lod);
             var shadow = 1.0;
@@ -2059,7 +2179,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // (under cover the light comes through leaves and off the ground: warm, green-gold, dim)
             let canopy = select(vec3<f32>(0.076, 0.083, 0.116), vec3<f32>(0.096, 0.080, 0.069), stone) * (0.6 + 0.4 * day_amount());
             let ambient = mix(canopy, sky_fill(diffuse_up) + bounce, sky_amount);
-            var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * 1.1;
+            var light = sun_light(sun) * sun_tint * ndl * shadow + ambient * ao * relief_sky * 1.1;
             // Sunlight through the leaves: a crown lit from behind glows in
             // its own deepened colour, most near its sunlit side and when
             // looking towards the sun (added once the colour is known).
@@ -2103,7 +2223,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let face = vec3<f32>(h.normal);
                 let delta = clamp(hp_frame - vec3<f32>(h.cell), vec3<f32>(0.0), vec3<f32>(1.0)) - 0.5;
                 let surface = pc + delta * select(1.0, lod_s, lvl >= 0);
-                let lk = look_eval(h.mat, pc, surface, face, n, pal.rgb, select(footprint, max(footprint, lod_s), lvl >= 0));
+                let shown = vec3<f32>(rel.column - h.cell);
+                let lk = look_eval(h.mat, pc + shown, surface + shown, face, n, pal.rgb, select(footprint, max(footprint, lod_s), lvl >= 0));
                 albedo = lk.albedo;
                 emission = lk.emission;
             } else {
