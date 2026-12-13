@@ -2,14 +2,14 @@
 
 An open-source voxel game engine written in Rust. Voxels are drawn directly on the GPU: a compute shader casts a ray per pixel through a sparse brick grid, with no mesh generation step. Every cell of the world can be dug, sculpted, built on, painted, burnt or flooded, and every change feeds into structural support, rigid-body physics and volumetric water. The simulation is deterministic, and games are built on it through a small `Game` trait.
 
-![Overview](docs/screenshots/overview.webp)
+![A pool in Wildwood between rock towers, spruces and red and orange crowns](docs/screenshots/overview.webp)
 
 ## Features
 
 - **Direct voxel ray tracing:** 1.25 cm voxels in the demo, sun shadows, ambient occlusion, reflections, light shafts through the trees, bloom and temporal upscaling. A day runs from dawn to a starry night, with voxel clouds and rain.
 - **A living landscape with no edge:** Wildwood, Ember Gorge, River Valley and Highlands, each grown from a seed. Seven kinds of tree with clustered crowns in vivid colours, grass and leaves that sway in the wind, pools, streams and rock passes. The land goes on in every direction and works the same everywhere.
 - **Terrain sculpting:** pull a slope or a cliff towards you or tunnel into it, move soil between a hollow and its rim without losing any, level ground and lay paths.
-- **Building tools:** brush, paint, line, box, room, ball and fill, a material picker and an inventory of 27 materials. Mark a box to copy, cut, fill or repaint it, then turn, mirror and stamp the copy. Undo and redo.
+- **Building tools:** brush, paint, line, box, room, ball and fill, a material picker and an inventory of 28 materials. Mark a box to copy, cut, fill or repaint it, then turn, mirror and stamp the copy. Undo and redo.
 - **Field tools:** fell trees with an axe, tow logs with a rope, climb with a grapple, plant saplings and wildflowers, span a stream with a footbridge, row a skiff and race on the river.
 - **Structural support and physics:** whatever loses its connection to the ground breaks off and falls as a rigid body ([Rapier](https://rapier.rs)); a cut tree tips over from its foot.
 - **Volumetric water** that keeps its volume exactly: it fills wells and pours through broken sluice gates, floats boats and loose builds, splashes and leaves wakes.
@@ -22,8 +22,8 @@ The full list, with numbers, is in [docs/FEATURES.md](docs/FEATURES.md).
 
 | | |
 | --- | --- |
-| ![Creek and bridge](docs/screenshots/creek-and-bridge.webp) | ![Light shafts](docs/screenshots/light-shafts.webp) |
-| ![Rigid bodies](docs/screenshots/rigid-bodies.webp) | ![Splash](docs/screenshots/splash.webp) |
+| ![A footbridge laid across the stream](docs/screenshots/footbridge.webp) | ![Rowing a skiff towards the first flag of the river cup](docs/screenshots/skiff-race.webp) |
+| ![A cherry tree tipping over from its cut trunk](docs/screenshots/felled-tree.webp) | ![The tool drawer open beside the stream](docs/screenshots/tools.webp) |
 
 ## Getting started
 
@@ -82,7 +82,7 @@ fn main() -> Result<(), String> {
 }
 ```
 
-A game gets the building tools by default: Brush, Paint, Line, Box, Room, Ball and Fill with the 27-material inventory on **Tab**, the middle button picks up the material under the crosshair, and Ctrl+Z / Ctrl+Y undo and redo. `Engine::enable_sculpting` swaps them for the demo's field tools and objects; each group of controls can also be switched off.
+A game gets the building tools by default: Brush, Paint, Line, Box, Room, Ball and Fill with the 28-material inventory on **Tab**, the middle button picks up the material under the crosshair, and Ctrl+Z / Ctrl+Y undo and redo. `Engine::enable_sculpting` swaps them for the demo's field tools and objects; each group of controls can also be switched off.
 
 [docs/GAMES.md](docs/GAMES.md) covers the rest (UI, menu pages, saves, sound, key bindings, your own terrain and materials) and the examples: `cargo run --release -p papinvox-app --example glow_hunt`.
 
