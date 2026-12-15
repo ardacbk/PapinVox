@@ -373,6 +373,38 @@ fn capture_view(off: &mut papinvox_app::Offscreen, camera: &Camera, sun_dir: Vec
 }
 
 #[test]
+fn body_depth_limits_the_land_without_hiding_a_nearer_wall() {
+    use papinvox_core::{body::VoxelBody, glam::Quat};
+    papinvox_core::set_res(1);
+    let mut world = World::with_chunks(IVec3::splat(2));
+    world.fill_box(IVec3::new(8, 8, 36), IVec3::new(56, 56, 38), ids::STONE);
+    let mut e = Engine::new(world).unwrap();
+    let _turn = gpu_turn();
+    let mut off = match papinvox_app::Offscreen::new(&mut e, (64, 64), &Default::default()) {
+        Ok(off) => off,
+        Err(err) if err == "no GPU adapter" => return,
+        Err(err) => panic!("offscreen renderer: {err}"),
+    };
+    let cells: Vec<_> = (0..256).map(|i| (IVec3::new(i % 16, i / 16, 0), ids::GLOW)).collect();
+    let body = VoxelBody::from_local(1, IVec3::new(16, 16, 1), &cells, Vec3::ZERO, Quat::IDENTITY);
+    let upload = e.grid_mut().set_bodies(&[body]).unwrap();
+    let g = &mut off.gfx;
+    g.renderer.apply_upload(&g.device, &g.queue, e.grid(), &upload);
+    let camera = Camera::look_at(Vec3::new(32., 32., 4.), Vec3::new(32., 32., 36.), 55.);
+    let mut sample = |z| {
+        let g = &mut off.gfx;
+        g.renderer.set_body_poses(&g.device, &g.queue, e.grid(), &[(Vec3::new(24., 24., z), Quat::IDENTITY)]);
+        let pixels = capture_view(&mut off, &camera, Vec3::new(0., 1., -1.), false, false);
+        let i = (35 * 64 + 35) * 4;
+        pixels[i..i + 3].to_vec()
+    };
+    let wall = sample(48.);
+    assert_ne!(sample(16.), wall);
+    assert_eq!(sample(36.), wall, "the wall wins a tie");
+    assert_eq!(sample(40.), wall);
+}
+
+#[test]
 fn air_separates_distant_silhouettes_from_near_ones() {
     papinvox_core::set_res(1);
     let mut world = World::with_chunks(IVec3::splat(2));

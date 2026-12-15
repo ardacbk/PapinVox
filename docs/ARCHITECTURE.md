@@ -330,6 +330,10 @@ local light even in a sealed room with bloom disabled.
 a world-space basis. Horizontal terrain faces filter four depth comparisons
 against the receiver plane. Grass near the receiver shares its sun visibility.
 Moving bodies still occlude the terrain through a separate ray test.
+A camera ray first tests the body hierarchy and uses its closest hit to
+bound the terrain walk. Terrain wins ties. Water in front of a moving
+object still contributes to the view. Moving faces sample static sun
+depths in world space before testing shadows from other moving geometry.
 Camera movement traces newly visible strips. A moving sun uses exact ground
 shadow rays, while shafts retain their projection until the map refreshes.
 Terrain edits refresh the sun rays crossing the edited bricks before the

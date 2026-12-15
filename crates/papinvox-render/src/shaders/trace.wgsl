@@ -813,9 +813,9 @@ fn merge_level(prev: LodHit, hit: Hit, k: i32, scale: f32) -> LodHit {
 
 // Each finer grid covers a continuous interval of the ray. A coarser
 // window can supply foreground before it as well as background after it.
-fn trace_landscape(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near: f32) -> LodHit {
+fn trace_landscape(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near: f32, stop_at: f32) -> LodHit {
     let n = P.lod_head.x;
-    if (n > 0) { trace_t_max = reach; }
+    trace_t_max = min(stop_at, select(INF, reach, n > 0));
     var r: LodHit;
     r.h = trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u, near);
     r.k = -1;
@@ -834,7 +834,7 @@ fn trace_landscape(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near:
         let dims = vec3<f32>(P.lod[3 * k + 1].xyz * 8);
         let bounds = grid_span(origin, d, dims) * scale;
         let lo = bounds.x;
-        let hi = min(bounds.y, end);
+        let hi = min(bounds.y, min(end, stop_at));
         if (lo >= hi) { continue; }
         // The fixed fine grid can be disjoint from the travelling windows.
         // Skip only intervals actually visited. On the way back home the
@@ -1409,7 +1409,7 @@ fn glow_light(hp: vec3<f32>, n: vec3<f32>, sp: vec3<f32>, px: vec2<u32>, max_ste
     var sh = trace(sp, dir, steps);
     // past the box: the land drawn there stands in the way
     if (!sh.hit && P.lod_head.y == 1 && any((sp < vec3<f32>(0.0)) | (sp >= vec3<f32>(P.grid_dims.xyz * 8)))) {
-        sh = trace_landscape(sp, dir, dist, steps, 0.0).h;
+        sh = trace_landscape(sp, dir, dist, steps, 0.0, INF).h;
     }
     // reached it: nothing on the way, or what it met glows itself (the lump)
     var seen = !sh.hit || sh.limit || sh.t >= dist - l.col.w - 1.0 || (u32(palette[sh.mat].w) & MAT_FLAG_EMIT) != 0u;
@@ -1971,14 +1971,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Keep fine detail at building distance. At high pixel counts the
     // world-space range would otherwise grow with the display height.
     let reach = min(f32(res.y) / (2.0 * tanf) * P.lod_f.x, 96.0 * max(dm, 4.0));
+    // A nearby loose object can cover the whole view. Bound the land
+    // traversal, including the far windows, by the first body surface.
+    // Keep terrain ties and any water between the eye and the body.
+    var bh = trace_bodies(o, dir, max_steps, INF, false);
+    let stop_at = select(INF, bh.h.t + max(0.001, bh.h.t * 1e-6), bh.hit);
     lod_sway = true;
-    let land = trace_landscape(o, dir, reach, max_steps, 3.0 * dm);
+    let land = trace_landscape(o, dir, reach, max_steps, 3.0 * dm, stop_at);
     lod_sway = false;
     var h = land.h;
     var lvl = land.k;
     let mode = P.misc.x;
     // moving bodies: nearest hit wins; shading then runs in the body's frame
-    let bh = trace_bodies(o, dir, max_steps, select(INF, h.t, h.hit), false);
+    if (h.hit && h.t <= bh.h.t) { bh.hit = false; }
     var on_body = false;
     var n_body = vec3<f32>(0.0);
     var hp_frame = o + dir * h.t;      // hit point in the frame of the hit grid
@@ -2186,7 +2191,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let receiver = select(hp, hp + (vec3<f32>(h.cell) + 0.5 - hp_frame) * lod_s, bank);
                 let sp = receiver + n * 0.002 + ns * select(light_lod * min(1.5 * footprint + 1.0, 8.0), 1.65 * lod_s, bank);
                 var cached = -1.0;
-                if (terrain && !on_body && lvl < 0 && !submerged && light_lod > 0.34 && sun.y > 0.15) {
+                if (on_body && !submerged && sun.y > 0.15) {
+                    // The map contains only terrain. Sample in world space,
+                    // then test the moving occluders separately below.
+                    cached = face_sun(hp, n);
+                } else if (terrain && !on_body && lvl < 0 && !submerged && light_lod > 0.34 && sun.y > 0.15) {
                     cached = face_sun(receiver + ns * select(0.7, 1.25, bank), ns);
                 } else if (lvl < 0 && !on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
                     cached = ground_sun(hp);
@@ -2241,7 +2250,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (submerged && sh.water_t >= 0.0 && sh.water_x >= 0.0) { sun_path = sh.water_x - sh.water_t; }
                 }
                 if (shadow > 0.0 && trace_bodies(sp, sun, max_steps, INF, true).hit) { shadow = 0.0; }
-                if (cached >= 0.0 && h.normal.y == 1) { ground_visibility = shadow; }
+                if (cached >= 0.0 && !on_body && h.normal.y == 1) { ground_visibility = shadow; }
             }
             var sun_tint = vec3<f32>(1.0);
             if (submerged) {
@@ -2882,7 +2891,7 @@ fn sun_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     // the land past the grid too: a hill there shades what is inside
     let top = dot(P.cam_pos.xyz, f.s) + SUN_MAP_UP_M * 10.0 * f32(max(P.resolution.w, 1u));
     let o = f.u * q.x + f.v * q.y + f.s * top;
-    let land = trace_landscape(o, -f.s, INF, u32(P.grid_dims.w), 0.0);
+    let land = trace_landscape(o, -f.s, INF, u32(P.grid_dims.w), 0.0, INF);
     let h = land.h;
     let first = select(select(-INF, top - h.t, h.hit), SUN_MAP_UNKNOWN, h.limit);
     var wood = first;
