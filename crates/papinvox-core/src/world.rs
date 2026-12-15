@@ -291,30 +291,59 @@ impl Chunk {
             self.list.shrink_to_fit();
             return;
         }
-        let mut all: Vec<Brick> = self.bricks().cloned().collect();
-        for b in all.iter_mut() {
+        // Most of a crown is air. With a strict majority of implicit
+        // slots the current fill cannot change. Keep the sparse list,
+        // without copying the packed payload of a single leaf.
+        for b in &mut self.list {
             b.compact();
         }
-        let mut best = (0usize, Brick::Empty);
-        for b in all.iter().filter(|b| matches!(b, Brick::Empty | Brick::Uniform(_))) {
-            let n = all.iter().filter(|o| *o == b).count();
-            if n > best.0 {
-                best = (n, b.clone());
-            }
-            if n > BRICKS_PER_CHUNK / 2 {
-                break;
+        if self.list.len() < BRICKS_PER_CHUNK / 2 {
+            let mut bits = self.mask;
+            self.list.retain(|b| {
+                let bit = 1u64 << bits.trailing_zeros();
+                bits &= !bit;
+                if *b == self.fill {
+                    self.mask &= !bit;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.list.shrink_to_fit();
+            return;
+        }
+        // Count each candidate once. Resolve ties in first-slot order,
+        // including when material ids belong to a game.
+        let mut counts = [(None, 0u8); BRICKS_PER_CHUNK];
+        let mut used = 0;
+        for b in self.bricks() {
+            let key = match b {
+                Brick::Empty => None,
+                Brick::Uniform(id) => Some(*id),
+                _ => continue,
+            };
+            if let Some(c) = counts[..used].iter_mut().find(|c| c.0 == key) {
+                c.1 += 1;
+            } else {
+                counts[used] = (key, 1);
+                used += 1;
             }
         }
-        self.fill = best.1;
-        self.mask = 0;
-        self.list.clear();
-        for (i, b) in all.into_iter().enumerate() {
-            if b != self.fill {
-                self.mask |= 1 << i;
-                self.list.push(b);
+        let &(mat, n) = counts[..used].iter().rev().max_by_key(|c| c.1).unwrap_or(&(None, 0));
+        let new_fill = mat.map_or(Brick::Empty, Brick::Uniform);
+        let mut list = Vec::with_capacity(BRICKS_PER_CHUNK - n as usize);
+        let mut mask = 0;
+        let mut entries = std::mem::take(&mut self.list).into_iter();
+        for i in 0..BRICKS_PER_CHUNK {
+            let b = if self.mask & (1 << i) != 0 { entries.next().unwrap() } else { self.fill.clone() };
+            if b != new_fill {
+                mask |= 1 << i;
+                list.push(b);
             }
         }
-        self.list.shrink_to_fit();
+        self.fill = new_fill;
+        self.mask = mask;
+        self.list = list;
     }
 }
 
@@ -851,6 +880,16 @@ impl ChunkMap {
 
     pub(crate) fn insert(&mut self, c: IVec3, chunk: Chunk) {
         self.shard_mut(&c).insert(c, std::sync::Arc::new(chunk));
+    }
+
+    /// Streaming can borrow generated terrain from the column cache until
+    /// the first edit. Returning the Arc avoids a deep copy on eviction.
+    pub(crate) fn insert_shared(&mut self, c: IVec3, chunk: std::sync::Arc<Chunk>) {
+        self.shard_mut(&c).insert(c, chunk);
+    }
+
+    pub(crate) fn remove_shared(&mut self, c: &IVec3) -> Option<std::sync::Arc<Chunk>> {
+        self.shard_mut(c).remove(c)
     }
 
     pub(crate) fn remove(&mut self, c: &IVec3) -> Option<Chunk> {
@@ -1497,6 +1536,42 @@ pub struct WorldStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_preserves_all_slots_and_chooses_the_first_modal_fill() {
+        for len in [0, 1, 9, 31, 32, 33, 63, 64] {
+            let mut chunk = Chunk::uniform(2);
+            for i in 0..len {
+                *chunk.brick_mut((i * 13) % 64) = match i % 6 {
+                    0 => Brick::Empty,
+                    1 | 2 => Brick::Uniform(1001),
+                    3 => Brick::Uniform(2),
+                    4 => Brick::Mixed(Box::new([1001; CELLS_PER_BRICK])),
+                    _ => {
+                        let mut b = Brick::Empty;
+                        b.set(57, 10);
+                        b
+                    }
+                };
+            }
+            let mut expected: Vec<_> = chunk.bricks().cloned().collect();
+            for b in &mut expected {
+                b.compact();
+            }
+            let fill = expected
+                .iter()
+                .rev()
+                .filter(|b| matches!(b, Brick::Empty | Brick::Uniform(_)))
+                .max_by_key(|b| expected.iter().filter(|v| v == b).count())
+                .unwrap();
+            for _ in 0..2 {
+                chunk.compact();
+                assert_eq!(chunk.fill, *fill);
+                assert_eq!(chunk.stored(), expected.iter().filter(|v| *v != fill).count());
+                assert!(chunk.bricks().eq(expected.iter()));
+            }
+        }
+    }
 
     #[test]
     fn snapshots_share_untouched_tables_and_isolate_writes() {

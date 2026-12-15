@@ -42,6 +42,8 @@ pub struct FrameSettings {
     /// How hard it rains, 0..1: a grey sky, dimmer sun, wet ground. The drops
     /// themselves are particles (`papinvox_core::effects::Effects::rain`).
     pub rain: f32,
+    /// Snow accumulation, local flurry strength and eastward climate offset (m).
+    pub snow: [f32; 3],
     /// How much leaves and grass sway in the wind, 0..1.
     pub sway: f32,
     /// An object to outline (the one under the crosshair).
@@ -88,6 +90,14 @@ impl Highlight {
     }
 }
 
+impl FrameSettings {
+    /// Fade rain out as it turns to snow without changing the player's
+    /// setting. The water, weather sounds and lighting share this weight.
+    pub fn liquid_rain(&self) -> f32 {
+        self.rain.clamp(0., 1.) * (1. - self.snow[1].clamp(0., 1.))
+    }
+}
+
 impl Default for FrameSettings {
     fn default() -> Self {
         Self {
@@ -113,6 +123,7 @@ impl Default for FrameSettings {
             wind: glam::Vec2::new(6.0, 2.0),
             glow_lights: true,
             rain: 0.0,
+            snow: [0.; 3],
             sway: 1.0,
             highlight: None,
         }

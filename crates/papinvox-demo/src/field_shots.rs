@@ -14,7 +14,7 @@ pub(super) fn capture(p: GenParams, dir: &str) {
     e.gpu_info.output_size = size;
     e.wait_lod();
     let mut gpu = Offscreen::new(e, size, &Config::default()).expect("graphics");
-    if e.origin.scene == Scene::Wildwood {
+    if e.origin.scene.woodland() {
         e.walk_from_camera();
     }
     let save = |gpu: &Offscreen, name: &str| {
@@ -90,7 +90,7 @@ pub(super) fn capture(p: GenParams, dir: &str) {
         save(&gpu, name);
     }
     e.fly();
-    if e.origin.scene == Scene::Wildwood {
+    if e.origin.scene.woodland() {
         clearing(e, d, &mut gpu, &save, &record);
         if std::env::args().any(|v| v == "--sculpt") {
             return;
@@ -567,7 +567,11 @@ pub(super) fn surfaces(dir: &str) {
     std::fs::create_dir_all(dir).expect("surface shot directory");
     let r = papinvox_core::res();
     let m = (10 * r) as f32;
-    let mut world = World::with_chunks(IVec3::new(3, 2, 2) * r);
+    let mut world = World::with_chunks(IVec3::new(4, 2, 2) * r);
+    // A well-lit board sample beside the same stone, earth and brick bank.
+    world.fill_box(IVec3::new(96, 1, 31) * r, IVec3::new(124, 31, 33) * r, ids::PLANKS);
+    world.fill_box(IVec3::new(108, 1, 29) * r, IVec3::new(110, 30, 31) * r, ids::POST);
+    world.fill_box(IVec3::new(96, 20, 29) * r, IVec3::new(124, 22, 31) * r, ids::BEAM_X);
     for x in 0..96 * r {
         let u = x as f32 / m;
         let h = ((3.1 + 0.12 * (3. * u).cos()) * m) as i32;
@@ -601,7 +605,7 @@ pub(super) fn surfaces(dir: &str) {
     let mut gpu = Offscreen::new(&mut e, size, &Config { looks: looks_arg(), ..Config::default() }).expect("graphics");
     gpu.gfx.renderer.set_live_times(false);
     println!("Rendering surfaces");
-    for (name, x, z) in [("rock", 1.6, 1.6), ("soil", 4.15, 2.6), ("beds", 5.97, 2.51), ("wall", 8.25, 1.7)] {
+    for (name, x, z) in [("rock", 1.6, 1.6), ("soil", 4.15, 2.6), ("beds", 5.97, 2.51), ("wall", 8.25, 1.7), ("timber", 11.1, 1.72)] {
         e.camera = Camera::look_at(Vec3::new(x - 0.22, 1.86, z) * m, Vec3::new(x, 1.5, 3.5) * m, 60.);
         let mut trace = Vec::new();
         for i in 0..32 {
@@ -616,7 +620,7 @@ pub(super) fn surfaces(dir: &str) {
 }
 
 /// The recipe file of `--looks FILE`.
-fn looks_arg() -> Option<PathBuf> {
+pub(super) fn looks_arg() -> Option<PathBuf> {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == "--looks").and_then(|i| args.get(i + 1)).map(PathBuf::from)
 }

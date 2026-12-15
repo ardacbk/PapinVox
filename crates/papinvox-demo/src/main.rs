@@ -18,6 +18,7 @@
 
 mod atlas;
 mod bench;
+mod build_shots;
 mod field_shots;
 mod import;
 mod offline;
@@ -25,6 +26,7 @@ mod play;
 mod scene_shots;
 mod shots;
 mod tool_shots;
+mod weather;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -64,6 +66,7 @@ struct App {
 /// What the demo adds to the engine: the scene's parameters (for saves and
 /// the offline tools), the sun, the title line and the recipe file.
 struct Demo {
+    weather: weather::Weather,
     atlas: Option<atlas::Atlas>,
     params: GenParams,
     /// Frame times (ms) since the title was last written.
@@ -101,6 +104,13 @@ impl App {
     }
 
     fn from_world(params: GenParams, world: papinvox_core::world::World, gen_ms: f32) -> Self {
+        // Build the far canopy while the grid and water mirror are
+        // being prepared. A cold first walk must not draw a whole tree
+        // synchronously when it reaches the first unloaded column.
+        if params.trees && papinvox_core::far::FarLand::new(&params).is_some() {
+            let (scene, res) = (params.scene, params.res);
+            std::thread::spawn(move || papinvox_core::flora::prepare_scene_trees(scene, res));
+        }
         let s = world.quick_stats();
         let t = Instant::now();
         let mut e = Engine::with_chunks(world, params.chunks);
@@ -128,6 +138,12 @@ impl App {
         e.camera = match params.scene {
             Scene::Acceptance => acceptance_camera(params.res),
             Scene::Forest => forest_camera(params.res),
+            Scene::Vale => {
+                let pad = papinvox_core::gen::vale_landing(&params).as_vec3();
+                let r = params.res as f32;
+                let eye = pad + Vec3::new(-22., 16.5, -22.) * r;
+                Camera::look_at(eye, pad + Vec3::new(9., 0., 12.) * r, 65.)
+            }
             Scene::Wildwood => {
                 let r = params.res as f32;
                 // Look downstream from a dry bank with enough headroom.
@@ -164,6 +180,7 @@ impl App {
             e.saves.dir = Some(folder);
         }
         let demo = Demo {
+            weather: Default::default(),
             atlas,
             params,
             frame_times: Vec::with_capacity(512),
@@ -261,11 +278,13 @@ impl Game for Demo {
         self.atlas.as_ref().map_or_else(Vec::new, atlas::Atlas::save)
     }
     fn load_data(&mut self, _e: &mut Engine, data: &[u8]) {
+        self.weather = Default::default();
         if let Some(a) = &mut self.atlas {
             a.restore(data);
         }
     }
     fn frame(&mut self, e: &mut Engine, dt: f32) {
+        self.weather.frame(e);
         if let Some(a) = &mut self.atlas {
             a.frame(e);
         }
@@ -279,6 +298,8 @@ impl Game for Demo {
 
     fn help(&self) -> Vec<(String, String)> {
         let mut help: Vec<_> = [
+            ("Shift+B", "Modular building kit"),
+            ("F12", "Local snowfall / thaw / regional weather"),
             ("K", "unsupported builds fall"),
             ("F1-F4, F6", "views: normal, steps, normals, depth, colour"),
             ("Settings / Display", "Resolution, lighting and frame statistics"),
@@ -352,6 +373,7 @@ impl Game for Demo {
                     a.race(e);
                 }
             }
+            KeyCode::F12 => self.weather.cycle(e),
             KeyCode::F10 => e.diagnostics = !e.diagnostics,
             KeyCode::KeyV => {
                 let on = !e.gpu_info.vsync;
@@ -426,8 +448,16 @@ fn main() {
     } else if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "gorge") {
         landscape.scene = Scene::Gorge;
     } else if !args.windows(2).any(|w| w[0] == "--scene" && w[1] == "valley") {
-        landscape.scene = Scene::Wildwood;
+        landscape.scene = if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "wildwood") { Scene::Wildwood } else { Scene::Vale };
         landscape.bridge = false;
+    }
+    if let Some(i) = args.iter().position(|v| v == "--weather-shot") {
+        weather::capture(landscape, args.get(i + 1).map_or("shots", String::as_str));
+        return;
+    }
+    if let Some(i) = args.iter().position(|v| v == "--build-shot") {
+        build_shots::capture(args.get(i + 1).map_or("shots", String::as_str));
+        return;
     }
     if args.iter().any(|v| v == "--earth-trial") {
         field_shots::earth_trial(landscape);
@@ -474,7 +504,8 @@ fn main() {
             return;
         }
         // --record DIR: also write every third frame (slower: measure without it)
-        play::play(args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str));
+        let record = args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str);
+        play::play(record, args.iter().any(|a| a == "--live").then_some(landscape));
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "look")) {
@@ -577,6 +608,28 @@ mod tests {
     use papinvox_core::body::VoxelBody;
     use papinvox_core::glam::Quat;
     use papinvox_core::material::ids::PLANKS;
+
+    #[test]
+    fn the_first_click_on_foot_fits_a_floor_then_a_whole_cabin() {
+        use papinvox_app::{MouseButton, Tool};
+        for seed in [1337, 7, 91, 2026] {
+            let p = GenParams { scene: Scene::Vale, seed, bridge: false, ..GenParams::default() };
+            let pad = papinvox_core::gen::vale_landing(&p);
+            let App { mut e, mut demo } = App::with_params(p);
+            e.walk_from_camera();
+            e.gpu_info.output_size = (1280, 720);
+            e.input.captured = true;
+            assert!(e.equip_tool(Tool::Modules));
+            e.mouse(&mut demo, MouseButton::Left, true);
+            e.mouse(&mut demo, MouseButton::Left, false);
+            e.step(&mut demo);
+            assert_eq!(e.sim.world.material(pad + IVec3::new(10, 0, 10)), PLANKS, "seed {seed}, {}", e.status);
+            assert!(e.undo_last());
+            e.step(&mut demo);
+            e.fly();
+            build_shots::assemble(&mut e, &mut demo, pad, |_, _, _| {});
+        }
+    }
 
     /// The demo's own pick-up path: E takes the board under the crosshair,
     /// it rises in front of the eye and follows a turn of the head, and a

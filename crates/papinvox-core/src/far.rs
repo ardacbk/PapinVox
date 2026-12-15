@@ -13,7 +13,7 @@
 //!
 //! The renderer and walking collision both regenerate it from the seed.
 
-use crate::flora::{far_tree, FarSpecies, FAR_VARIANTS};
+use crate::flora::{far_tree, FarSpecies, FarTree, FAR_VARIANTS};
 use crate::gen::{relief, small_world, stream_at_f, GenParams, Scene, StreamAt};
 use crate::lod::FarTerrain;
 use crate::material::ids::{
@@ -24,6 +24,7 @@ use crate::rng::{hash2, value_noise};
 use crate::world::{Brick, Chunk, MaterialId, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::{IVec2, IVec3, Vec2};
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 // Lengths below are in 10 cm units, like the landscape's.
 
@@ -151,6 +152,8 @@ pub struct FarLand {
     p: GenParams,
     /// The world's size in 10 cm units (x, z).
     size: Vec2,
+    /// Local slots avoid the global cache lock for every overlapping tree.
+    models: [[OnceLock<Arc<FarTree>>; FAR_VARIANTS as usize]; FarSpecies::Woodland as usize + 1],
 }
 
 impl FarLand {
@@ -158,8 +161,11 @@ impl FarLand {
     /// for test-sized landscapes.
     pub fn new(p: &GenParams) -> Option<Self> {
         let size = p.size();
-        (matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood) && !small_world(p))
-            .then(|| Self { p: p.clone(), size: Vec2::new(size.x as f32, size.z as f32) / p.res as f32 })
+        (matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood | Scene::Vale) && !small_world(p)).then(|| Self {
+            p: p.clone(),
+            models: Default::default(),
+            size: Vec2::new(size.x as f32, size.z as f32) / p.res as f32,
+        })
     }
 
     /// How far (x, z) is outside the world.
@@ -176,6 +182,13 @@ impl FarLand {
         let land = fbm_turned(s ^ 0xC0A7, x / 24000.0, z / 24000.0, 3);
         let hills = fbm_turned(s ^ 0xC1A7, x / 1200.0, z / 1200.0, 4);
         let range = smoothstep(0.42, 0.6, fbm_turned(s ^ 0xC3A7, x / 30000.0, z / 30000.0, 2));
+        if self.p.scene == Scene::Vale {
+            // Reserve mountains for sparse ranges. Rounded foothills break up
+            // their silhouettes without the repeated terraces of Wildwood.
+            let mass = fbm_turned(s ^ 0xC2A7, x / 6200.0 + land * 0.37, z / 6200.0 + hills * 0.26, 4);
+            let high = smoothstep(0.45, 0.83, mass);
+            return (land - 0.39) * 480.0 + (hills - 0.46) * 151.0 + mass * 220.0 + range * range * high * 1280.0;
+        }
         let peaks = if range > 0.0 { ridged(s ^ 0xC2A7, x / 7000.0, z / 7000.0, 5) } else { 0.0 };
         // Broad spurs are cut into benches with sloping lips. Keep the
         // cuts in metres at every resolution so the skyline and collision
@@ -197,7 +210,7 @@ impl FarLand {
         let across = (z - st.zc).abs() * st.across;
         let bank = st.bank_lo.max(st.bank_hi);
         let open = smoothstep(bank, bank + 600.0, across);
-        if self.p.scene == Scene::Wildwood {
+        if self.p.scene.woodland() {
             // Keep the forest floor and pools. Only positive uplifts add
             // hills, so distant lowlands never flatten into tidal flats.
             return base + self.lift(x, z).max(0.0) * open * ramp;
@@ -215,12 +228,17 @@ impl FarLand {
     /// Height of the terrain in fine cells under a world-space position.
     pub fn ground_y(&self, x: f32, z: f32) -> f32 {
         let res = self.p.res as f32;
+        if self.p.scene == Scene::Vale && self.p.res > 1 {
+            let o = Vec2::new(x, z).floor().as_ivec2();
+            let h = crate::gen::height_grid(&self.p, o, 1, self.p.res, 1. / res, 0., |x, z, st| self.height(x, z, st));
+            return (h[0] * res).round().max(1.);
+        }
         let x = x / res;
         (self.height(x, z / res, &self.stream(x)) * res).round().max(1.0)
     }
 
     fn spacing(&self) -> f32 {
-        if self.p.scene == Scene::Wildwood {
+        if self.p.scene.woodland() {
             42.0
         } else {
             TREE_GRID
@@ -234,7 +252,7 @@ impl FarLand {
         let x = (gx as f32 + 0.15 + 0.7 * unit(h)) * self.spacing();
         let z = (gz as f32 + 0.15 + 0.7 * unit(hash2(h, 1, 0))) * self.spacing();
         let outside = self.outside(x, z);
-        if outside == 0.0 || (self.p.scene != Scene::Wildwood && outside < 80.0) {
+        if outside == 0.0 || (!self.p.scene.woodland() && outside < 80.0) {
             return None; // the generated box owns its own trees
         }
         if unit(hash2(h, 2, 0)) >= self.woods(x, z) {
@@ -245,7 +263,7 @@ impl FarLand {
         if !self.tree_ground(x, z, y) {
             return None;
         }
-        let next = if self.p.scene == Scene::Wildwood { self.stream(x + 15.0) } else { st };
+        let next = if self.p.scene.woodland() { self.stream(x + 15.0) } else { st };
         let slope = (self.height(x + 15.0, z, &next) - y).abs().max((self.height(x, z + 15.0, &st) - y).abs()) / 15.0;
         if slope > 0.75 {
             return None;
@@ -254,7 +272,7 @@ impl FarLand {
         let species = match kind(h, y, stand).2 {
             LEAVES_PINE => FarSpecies::Pine,
             LEAVES_BIRCH => FarSpecies::Birch,
-            _ if self.p.scene == Scene::Wildwood => FarSpecies::Woodland,
+            _ if self.p.scene.woodland() => FarSpecies::Woodland,
             LEAVES_AUTUMN => FarSpecies::Maple,
             LEAVES_COPPER => FarSpecies::Copper,
             LEAVES_LIME => FarSpecies::Lime,
@@ -266,7 +284,10 @@ impl FarLand {
     /// The share of squares with a tree at (x, z): loose woods and open
     /// country between them.
     fn woods(&self, x: f32, z: f32) -> f32 {
-        if self.p.scene == Scene::Wildwood {
+        if self.p.scene == Scene::Vale {
+            return crate::flora::vale_density(crate::rng::fbm(self.p.seed ^ 0xf0e5, x / 220., z / 220., 3));
+        }
+        if self.p.scene.woodland() {
             return 0.52 + 0.42 * value_noise(self.p.seed ^ 0xf0e5, x / 220.0, z / 220.0);
         }
         smoothstep(0.42, 0.62, fbm_turned(self.p.seed ^ 0xF0E5, x / 3000.0, z / 3000.0, 3)) * 0.85 + 0.03
@@ -299,12 +320,11 @@ impl FarLand {
         let wl = self.p.water_level as f32;
         let slope = (around[0] - around[1]).abs().max((around[2] - around[3]).abs()) / (2.0 * cell);
         let cells = ((h / cell).round() as i32).max(1);
-        let snow = SNOW_LINE + (value_noise(s ^ 0x5A0, x / 600.0, z / 600.0) - 0.5) * 400.0;
-        let rocks = value_noise(s ^ 0x570, x / 90.0, z / 90.0);
-        let (top, sub) = if self.p.scene == Scene::Wildwood {
+        let snowy = || h > SNOW_LINE - 200.0 && h > SNOW_LINE + (value_noise(s ^ 0x5A0, x / 600.0, z / 600.0) - 0.5) * 400.0;
+        let (top, sub) = if self.p.scene.woodland() {
             if cells < (wl / cell).round() as i32 {
                 (SAND, SAND)
-            } else if h > snow {
+            } else if snowy() {
                 (SNOW, STONE)
             } else if crate::gen::wildwood_rock(around, cell) || h > TREE_LINE {
                 (STONE, STONE)
@@ -317,7 +337,7 @@ impl FarLand {
             (SANDSTONE, SANDSTONE)
         } else if slope > 1.0 {
             (STONE, STONE)
-        } else if h > snow {
+        } else if snowy() {
             (SNOW, STONE)
         } else if (self.p.scene == Scene::Gorge && (132.0..TREE_LINE).contains(&h))
             || (self.p.scene == Scene::Highlands && h >= 175.0 && self.outside(x, z) < RAMP.0)
@@ -325,7 +345,7 @@ impl FarLand {
             (STONE, DIRT)
         } else if h > TREE_LINE && slope > 0.5 {
             (GRAVEL, STONE)
-        } else if slope > 0.45 && rocks > 0.72 {
+        } else if slope > 0.45 && value_noise(s ^ 0x570, x / 90.0, z / 90.0) > 0.72 {
             (STONE, STONE)
         } else {
             (GRASS, DIRT)
@@ -369,25 +389,34 @@ impl FarLand {
     /// mirrored after its seed, into the air there.
     fn draw_tree(&self, t: &Tree, chunks: &mut [Option<Chunk>], cy0: i32, o: IVec2, shift: u32) {
         let res = self.p.res as f32;
-        let model = far_tree(t.species, t.seed % FAR_VARIANTS, self.p.res);
+        let which = t.seed % FAR_VARIANTS;
+        let model = self.models[t.species as usize][which as usize].get_or_init(|| far_tree(t.species, which, self.p.res));
         let Some(lv) = model.levels.get(shift as usize) else { return };
         let size = (1 << shift) as f32;
         let base = IVec3::new(((t.x * res).floor() as i32) >> shift, (t.y * res / size).round() as i32, ((t.z * res).floor() as i32) >> shift);
         let (mx, mz) = ((t.seed >> 20) & 1 == 1, (t.seed >> 21) & 1 == 1);
         let (y_lo, y_hi) = (cy0 * CHUNK, (cy0 + chunks.len() as i32) * CHUNK);
-        for iz in 0..lv.zs {
-            let rz = lv.lo.z + iz;
-            let z = base.z + if mz { -1 - rz } else { rz } - o.y;
-            if !(0..CHUNK).contains(&z) {
+        let first = if mz { base.z - o.y - lv.lo.z - CHUNK } else { o.y - base.z - lv.lo.z };
+        let first_y = base.y + lv.lo.y;
+        let left = if mx { base.x - o.x - CHUNK } else { o.x - base.x };
+        let right = left + CHUNK;
+        for iz in first.max(0)..(first + CHUNK).min(lv.zs) {
+            let [min_x, max_x, min_y, max_y] = lv.slices[iz as usize];
+            if max_x <= left || min_x >= right {
                 continue;
             }
-            for iy in 0..lv.ys {
-                let y = base.y + lv.lo.y + iy;
-                if y < y_lo || y >= y_hi {
-                    continue;
-                }
+            let rz = lv.lo.z + iz;
+            let z = base.z + if mz { -1 - rz } else { rz } - o.y;
+            for iy in (y_lo - first_y).max(min_y)..(y_hi - first_y).min(max_y) {
+                let y = first_y + iy;
                 let k = (iy + lv.ys * iz) as usize;
                 for &(x0, x1, m) in &lv.runs[lv.rows[k] as usize..lv.rows[k + 1] as usize] {
+                    if i32::from(x1) <= left {
+                        continue;
+                    }
+                    if i32::from(x0) >= right {
+                        break;
+                    }
                     let (x0, x1) = if mx { (-(x1 as i32), -(x0 as i32)) } else { (x0 as i32, x1 as i32) };
                     put_row(chunks, cy0, base.x + x0 - o.x, base.x + x1 - o.x, y, z, m);
                 }
@@ -406,34 +435,19 @@ impl FarTerrain for FarLand {
         // `step` cells on a lattice shared by all columns of the level, and
         // the cells between are interpolated.
         const N: usize = CHUNK as usize + 2;
-        let fine = self.p.scene == Scene::Wildwood && shift == 0;
+        let fine = self.p.scene.woodland() && shift == 0;
         let centre = if fine { 0.0 } else { 0.5 };
-        let step = if fine { 1 } else { ((12.0 / cell) as i32).clamp(2, 8) };
-        let step = 1 << (31 - step.leading_zeros()); // a power of two, so it divides a chunk
-        let k = (CHUNK / step + 3) as usize; // samples per side: one lattice step before and two after
-        let mut grid = vec![0.0f32; k * k];
-        for a in 0..k {
-            let x = ((o.x + (a as i32 - 1) * step) as f32 + centre) * cell;
-            let st = self.stream(x);
-            for b in 0..k {
-                let z = ((o.y + (b as i32 - 1) * step) as f32 + centre) * cell;
-                grid[a + b * k] = self.height(x, z, &st);
+        let step = if fine {
+            if self.p.scene == Scene::Vale {
+                self.p.res
+            } else {
+                1
             }
-        }
-        let mut hs = vec![0.0f32; N * N];
-        for i in 0..N {
-            // cell i - 1 of the column; lattice point a is cell (a - 1) * step
-            let fi = (i as i32 - 1 + step) as f32 / step as f32;
-            let (a, u) = (fi.floor() as usize, fi.fract());
-            for j in 0..N {
-                let fj = (j as i32 - 1 + step) as f32 / step as f32;
-                let (b, v) = (fj.floor() as usize, fj.fract());
-                let g = |a: usize, b: usize| grid[a + b * k];
-                let lo = g(a, b) + (g(a + 1, b) - g(a, b)) * u;
-                let hi = g(a, b + 1) + (g(a + 1, b + 1) - g(a, b + 1)) * u;
-                hs[i + j * N] = lo + (hi - lo) * v;
-            }
-        }
+        } else {
+            let span = ((12.0 / cell) as i32).clamp(2, 8);
+            1 << (31 - span.leading_zeros())
+        };
+        let hs = crate::gen::height_grid(&self.p, o - IVec2::ONE, N, step, cell, centre, |x, z, st| self.height(x, z, st));
         let mut cols = vec![Col { h: 0, top: AIR, sub: AIR, sub_lo: 0 }; (CHUNK * CHUNK) as usize];
         // A vertical stack of bricks shares one ground-height interval.
         let mut bounds = [(i32::MAX, i32::MIN); 16];
@@ -515,7 +529,7 @@ impl FarTerrain for FarLand {
         let res = self.p.res as f32;
         let (lo, hi) = (lo.as_vec2() / res, hi.as_vec2() / res);
         let far = [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)].iter().map(|c| self.outside(c.x, c.y)).fold(0.0, f32::max);
-        let relief_max = if self.p.scene == Scene::Wildwood { self.p.water_level as f32 + 132.0 } else { RELIEF_MAX };
+        let relief_max = if self.p.scene.woodland() { self.p.water_level as f32 + 132.0 } else { RELIEF_MAX };
         let top = relief_max + smoothstep(RAMP.0, RAMP.1, far) * LIFT_MAX + TREE_MAX + 10.0;
         (top * res).ceil() as i32
     }
@@ -592,28 +606,30 @@ mod tests {
     }
 
     #[test]
-    fn wildwood_continues_across_all_four_sides() {
-        let p = GenParams { scene: Scene::Wildwood, bridge: false, ..Default::default() };
-        let land = FarLand::new(&p).unwrap();
-        let end = p.size().x as f32;
-        for (lo, hi) in [
-            (Vec2::new(-180.0, 0.0), Vec2::new(0.0, end)),
-            (Vec2::new(end, 0.0), Vec2::new(end + 180.0, end)),
-            (Vec2::new(0.0, -180.0), Vec2::new(end, 0.0)),
-            (Vec2::new(0.0, end), Vec2::new(end, end + 180.0)),
-        ] {
-            let trees = land.trees_over(lo, hi);
-            assert!(trees.iter().any(|t| land.outside(t.x, t.z) < 80.0
-                && land.outside(t.x, t.z) > 0.0
-                && t.x >= lo.x
-                && t.x <= hi.x
-                && t.z >= lo.y
-                && t.z <= hi.y));
-        }
-        for x in [-3000.0, -700.0, -100.0, 800.0, 4000.0] {
-            for h in [96.0, 97.0, 140.0, 380.0] {
-                assert_eq!(land.col(x, 200.0, h, [h; 4], 1.0).top, GRASS);
-                assert_eq!(land.col(x, 200.0, h, [h - 2.0, h + 2.0, h, h], 1.0).top, STONE);
+    fn woodland_continues_across_all_four_sides() {
+        for scene in [Scene::Wildwood, Scene::Vale] {
+            let p = GenParams { scene, bridge: false, ..Default::default() };
+            let land = FarLand::new(&p).unwrap();
+            let end = p.size().x as f32;
+            for (lo, hi) in [
+                (Vec2::new(-180.0, 0.0), Vec2::new(0.0, end)),
+                (Vec2::new(end, 0.0), Vec2::new(end + 180.0, end)),
+                (Vec2::new(0.0, -180.0), Vec2::new(end, 0.0)),
+                (Vec2::new(0.0, end), Vec2::new(end, end + 180.0)),
+            ] {
+                let trees = land.trees_over(lo, hi);
+                assert!(trees.iter().any(|t| land.outside(t.x, t.z) < 80.0
+                    && land.outside(t.x, t.z) > 0.0
+                    && t.x >= lo.x
+                    && t.x <= hi.x
+                    && t.z >= lo.y
+                    && t.z <= hi.y));
+            }
+            for x in [-3000.0, -700.0, -100.0, 800.0, 4000.0] {
+                for h in [96.0, 97.0, 140.0, 380.0] {
+                    assert_eq!(land.col(x, 200.0, h, [h; 4], 1.0).top, GRASS);
+                    assert_eq!(land.col(x, 200.0, h, [h - 2.0, h + 2.0, h, h], 1.0).top, STONE);
+                }
             }
         }
     }
@@ -636,6 +652,44 @@ mod tests {
             assert_eq!(face.material(face.h - 2, 0), SANDSTONE);
             let meadow = far.col(-3500.0, 2600.0, h, [h; 4], cell);
             assert_eq!(meadow.material(meadow.h - 1, 0), GRASS);
+        }
+    }
+
+    /// Compare the clipped traversal with every row of the original
+    /// model, including all mirrors and columns away from the trunk.
+    #[test]
+    fn a_cropped_tree_agrees_with_the_full_model() {
+        let far = FarLand::new(&GenParams::default()).unwrap();
+        let model = far_tree(FarSpecies::Pine, 0, 1);
+        for (shift, level) in model.levels.iter().take(3).enumerate() {
+            for mirror in 0..4 {
+                let t = Tree { x: 0., y: 0., z: 0., species: FarSpecies::Pine, seed: mirror << 20 };
+                let m = |p: i32, k| if mirror & k != 0 { -1 - p } else { p };
+                for o in [IVec2::new(-12, -12), IVec2::new(-40, 0), IVec2::new(0, 4)] {
+                    let mut expected = vec![None; 3];
+                    let mut got = expected.clone();
+                    far.draw_tree(&t, &mut got, 0, o, shift as u32);
+                    for (i, row) in level.rows.windows(2).enumerate() {
+                        let y = level.lo.y + i as i32 % level.ys;
+                        let z = m(level.lo.z + i as i32 / level.ys, 2) - o.y;
+                        for &(x0, x1, mat) in &level.runs[row[0] as usize..row[1] as usize] {
+                            let a = m(x0 as i32, 1) - o.x;
+                            let b = m(x1 as i32 - 1, 1) - o.x;
+                            put_row(&mut expected, 0, a.min(b), a.max(b) + 1, y, z, mat);
+                        }
+                    }
+                    for (a, b) in expected.iter().zip(&got) {
+                        assert!(
+                            match (a, b) {
+                                (None, None) => true,
+                                (Some(a), Some(b)) => (0..64).all(|s| a.brick(s) == b.brick(s)),
+                                _ => false,
+                            },
+                            "level {shift} mirror {mirror} origin {o}"
+                        );
+                    }
+                }
+            }
         }
     }
 

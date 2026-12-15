@@ -21,6 +21,7 @@ struct Params {
     sky_sun: vec4<f32>,
     lights: vec4<i32>,
     lights_f: vec4<f32>,
+    snow: vec4<f32>,
     sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
     object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
     object_size: vec4<i32>, // its box, cells
@@ -40,7 +41,9 @@ struct FxParams {
     c: vec4<u32>,
     g: vec4<i32>,
     h: vec4<f32>,    // xyz = grass scan centre, w = grass radius (cells)
-    k: vec4<u32>,    // x = pusher count, y = grass scan margin in cells
+    k: vec4<u32>,    // pusher count, scan margin, cache generation, refresh flags
+    patch_lo: vec4<i32>,
+    patch_hi: vec4<i32>,
     // things bending the grass aside: xyz grid-local, w = radius (cells)
     pushers: array<vec4<f32>, 16>,
 };
@@ -102,6 +105,7 @@ const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
 const K_RAIN: u32 = 5u;
 const K_LEAF: u32 = 6u;
+const K_SNOW: u32 = 8u;
 const K_BANK: u32 = 7u;
 const MAT_DIRT: u32 = 2u;
 const MAT_GRASS: u32 = 3u;
@@ -169,6 +173,11 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         offset = vec3<f32>(cs * offset.x - sn * offset.y, sn * offset.x + cs * offset.y, offset.z);
         n = vec3<f32>(cs * n.x - sn * n.y, sn * n.x + cs * n.y, n.z);
     }
+    if (kind == K_SNOW) {
+        center = p.pos;
+        let dist = length(center - P.cam_pos.xyz) / (10.0 * f32(P.resolution.w));
+        offset *= (0.40 + shade * 0.60) * smoothstep(0.0,0.55,p.life) * smoothstep(0.28,1.15,dist) * min(1.0,0.013 * dist * 10.0 * f32(P.resolution.w) / size);
+    }
     if (kind == K_LEAF) {
         center = p.pos;
         let local = offset * vec3<f32>(1.0, 0.22, 0.65) * smoothstep(0.0, 0.55, p.life);
@@ -200,6 +209,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         if (mat != 0u) { albedo = mix(palette[mat].rgb, albedo, 0.25 + shade * 0.45); }
     }
     if (kind == K_RAIN) { albedo = vec3<f32>(0.42, 0.46, 0.52); }
+    if (kind == K_SNOW) { albedo = vec3<f32>(1.55,1.75,2.0); }
     o.albedo = albedo * (0.85 + 0.15 * shade);
     o.flags = vec3<f32>(select(0.0, 1.0, kind == K_BUBBLE), 1.0, 0.0);
     o.height = 1.0;
@@ -228,10 +238,10 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let single_box = vi >= 54u;
     let g = grass[select(ii, F.c.y - 1u - ii, single_box)];
     let bits = u32(g.w);
-    let seed = (u32(g.x) * 73856093u ^ u32(g.z) * 19349663u) & 0x7FFu;
+    let seed = (bitcast<u32>(i32(floor(g.x))) * 73856093u ^ bitcast<u32>(i32(floor(g.z))) * 19349663u) & 0x7FFu;
     let lit = select(1.0, f32((bits >> 11u) & 1u), P.misc.y != 0);
     let dm = f32(P.resolution.w); // cells per 10 cm
-    let h = f32(bits >> 12u) / 16.0;
+    let h = f32((bits >> 12u) & 255u) / 16.0;
     let root = vec3<f32>(floor(g.x), g.y, floor(g.z));
     // shrink away towards the edge of the grass window
     let offset = root - P.cam_pos.xyz;
@@ -315,10 +325,13 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     o.pos = project(wp);
     o.world = wp;
     o.normal = n;
-    let meadow = sin(wpos.x * 0.64 + sin(wpos.y * 0.86)) * 0.5 + 0.5;
-    let tint = floor(2.999 * (0.72 * meadow + 0.28 * f32(seed & 15u) / 15.0)) * 0.5;
+    let hue = bits >> 20u;
+    let tint = smoothstep(3.0, 11.0, f32(hue));
     let base = palette[MAT_GRASS].rgb;
-    o.albedo = base * mix(vec3<f32>(0.32, 0.92, 1.68), vec3<f32>(1.15, 1.12, 0.56), tint);
+    // Cool moss in short clumps, sage and sparse oat-coloured tips
+    // among the longer grass. Each segment is a single voxel colour.
+    let green = base * mix(vec3<f32>(0.29,0.61,7.8), vec3<f32>(1.90,1.06,2.7),tint);
+    o.albedo = select(green,vec3<f32>(0.50,0.35,0.083),hue == 15u && seg == 2u && !far);
     // crushed blades turn a duller, yellower green
     o.albedo *= mix(vec3<f32>(1.0), vec3<f32>(0.78, 0.72, 0.36), flat);
     o.flags = vec3<f32>(0.0, lit, 1.0);
@@ -364,6 +377,9 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     var albedo = in.albedo;
     if (blade) {
         // darker near the ground, light through the blade from behind
+        if (P.snow.x > 0.0 && sky_amount > 0.82) {
+            albedo = mix(albedo,vec3<f32>(0.73,0.81,0.91),P.snow.x*cold_belt(in.world.xz)*in.height);
+        }
         albedo *= 0.45 + 0.75 * in.height;
         let back = max(dot(-n, sun), 0.0);
         light += vec3<f32>(1.6, 1.8, 0.9) * back * 0.35 * visibility * in.height * sky_amount;

@@ -109,6 +109,19 @@ impl Engine {
         if pressed && key == KeyCode::Escape {
             self.input.captured = false;
         }
+        // Unbound kit shortcuts are local to the tool. Suppress the
+        // demo's rain, lighting and vsync keys while working with it.
+        if self.controls.editing
+            && self.tool() == Tool::Modules
+            && !self.ctrl_held()
+            && self.bindings.action_for(Binding::Key(key)).is_none()
+            && matches!(key, KeyCode::KeyX | KeyCode::KeyZ | KeyCode::KeyV)
+        {
+            if pressed && self.input.captured {
+                self.kit_key(key);
+            }
+            return;
+        }
         // Ctrl+key belongs to the editing keys, not to the key's action
         let combo = pressed && self.ctrl_held() && self.controls.editing && self.ctrl_key(key);
         if !combo {
@@ -170,6 +183,9 @@ impl Engine {
     fn builtin_action<G: Game>(&mut self, game: &mut G, id: &str, pressed: bool) {
         let c = self.controls.clone_flags();
         if !pressed {
+            if matches!(id, action::DIG | action::BUILD) {
+                self.field.kit.stroke = None;
+            }
             if id == action::DIG {
                 self.throw_click = false;
             }
@@ -199,6 +215,7 @@ impl Engine {
                 } else if c.editing && self.ctrl_held() && id != action::BLAST {
                     self.mark_corner(usize::from(id == action::BUILD));
                 } else if c.editing {
+                    self.field.kit.stroke = None;
                     self.press_tool();
                     match id {
                         action::DIG => self.apply_equipped(true),
@@ -221,7 +238,9 @@ impl Engine {
             action::NEXT_TOOL if c.editing && c.pause_menu => self.next_tool(),
             action::IGNITE if c.editing => self.ignite_target(),
             action::PICK_MATERIAL if c.editing && self.input.captured => {
-                if self.controls.sculpting {
+                if self.tool() == Tool::Modules {
+                    self.kit_finish();
+                } else if self.controls.sculpting {
                     self.equip_tool(Tool::Sculpt);
                 } else {
                     self.pick_material();
@@ -229,6 +248,9 @@ impl Engine {
             }
             action::DELETE_BOX if c.editing => {
                 self.box_op(BoxOp::Delete);
+            }
+            action::BRUSH_SMALLER | action::BRUSH_LARGER if c.editing && self.tool() == Tool::Modules => {
+                self.field.kit.select(if id == action::BRUSH_SMALLER { 9 } else { 10 });
             }
             action::BRUSH_SMALLER if c.editing => {
                 self.controls.brush = (self.controls.brush - 1).max(if self.controls.sculpting { papinvox_core::res() } else { 0 })
@@ -243,7 +265,9 @@ impl Engine {
             action::FULLSCREEN => self.toggle_fullscreen(),
             _ if c.editing => {
                 if let Some(i) = action::MATERIALS.iter().position(|&m| m == id).filter(|&i| i < self.controls.materials.len()) {
-                    if let Some(tool) = self.field.pins[i] {
+                    if self.tool() == Tool::Modules {
+                        self.field.kit.slot(i);
+                    } else if let Some(tool) = self.field.pins[i] {
                         self.equip_tool(tool);
                     } else {
                         self.select_material(i);

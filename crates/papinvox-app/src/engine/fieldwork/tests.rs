@@ -602,3 +602,524 @@ fn missed_world_ticks_do_not_stretch_a_jump_or_repeat_edits() {
     assert_eq!(e.sim.tick, tick);
     assert!(e.history.is_empty());
 }
+
+#[test]
+fn building_hotkeys_switch_tools_and_climb_the_entire_flight() {
+    use papinvox_core::player::Player;
+    let mut e = valley(false);
+    e.enable_sculpting();
+    let toggle = |e: &mut Engine| {
+        e.input.set_key(KeyCode::ShiftLeft, true);
+        assert!(e.menu_key(&mut (), KeyCode::KeyB, true));
+        e.input.set_key(KeyCode::ShiftLeft, false);
+    };
+    toggle(&mut e);
+    assert_eq!(e.tool(), Tool::Modules);
+    e.action(&mut (), action::BRUSH_LARGER, true);
+    assert!(e.field.kit.detail());
+    e.action(&mut (), action::BRUSH_SMALLER, true);
+    assert_eq!(e.field.kit.index, 9);
+    e.action(&mut (), action::MATERIALS[4], true);
+    assert_eq!(e.field.kit.index, 4);
+    point(&mut e, IVec3::new(70, 17, 50));
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), 1);
+    // An upstairs floor touches the top tread. Walk from ground to
+    // landing without jumping, at walking and running speeds.
+    e.action(&mut (), action::MATERIALS[0], true);
+    point(&mut e, IVec3::new(70, 17, 70));
+    e.field.kit.scroll(24, true);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 43, 70)), ids::PLANKS);
+    for speed in [11., 25., 42., 60.] {
+        let mut player = Player::new(Vec3::new(70., 18., 31.));
+        for _ in 0..240 {
+            player.step(&e.sim.world, Vec3::Z * speed, false, 1. / 60.);
+            if player.pos.z >= 66. {
+                break;
+            }
+        }
+        assert!(player.pos.z >= 66. && player.pos.y >= 43.99, "speed {speed}, feet {:?}", player.pos);
+    }
+    toggle(&mut e);
+    assert_eq!(e.tool(), Tool::Sculpt);
+}
+
+#[test]
+fn refit_an_intact_wall_on_every_side_and_protect_manual_edits() {
+    for normal in [IVec3::NEG_Z, IVec3::Z, IVec3::X, IVec3::NEG_X] {
+        let mut e = valley(false);
+        e.equip_tool(Tool::Modules);
+        let middle = IVec3::new(70, 17, 50);
+        let target = middle + normal * 9;
+        point(&mut e, target);
+        tap(&mut e, MouseButton::Left);
+        e.field.kit.select(1);
+        point(&mut e, target + IVec3::Y * 2);
+        tap(&mut e, MouseButton::Left);
+        let centre = target.with_y(31);
+        let along = if normal.x != 0 { IVec3::Z } else { IVec3::X };
+        let side = centre - along * 7;
+        assert_eq!(e.sim.world.material(centre), ids::PLANKS);
+        let aim = |e: &mut Engine, p: IVec3| {
+            let pos = p.as_vec3() + Vec3::splat(0.5);
+            e.camera = Camera::look_at(pos + normal.as_vec3() * 26., pos, 60.);
+        };
+        // A reload deliberately loses all knowledge of the last brush.
+        let data = e.save(&());
+        e.load(&mut (), &data).unwrap();
+        e.equip_tool(Tool::Modules);
+        e.input.captured = true;
+        let n = e.history.len();
+        aim(&mut e, centre);
+        e.input.set_key(KeyCode::ShiftLeft, true);
+        e.field.kit.select(3);
+        e.kit_preview();
+        assert!(e.field.kit.replacing && e.field.kit.reason.is_none());
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.sim.world.material(centre), AIR);
+        assert_eq!(e.sim.world.material(centre.with_y(24)), ids::PLANKS);
+        assert_eq!(e.history.len(), n + 1);
+        assert!(e.undo_last());
+        e.step(&mut ());
+        assert_eq!(e.sim.world.material(centre), ids::PLANKS);
+        assert!(e.redo_last());
+        e.step(&mut ());
+        assert_eq!(e.sim.world.material(centre), AIR);
+        aim(&mut e, side);
+        e.field.kit.select(2);
+        tap(&mut e, MouseButton::Middle);
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.sim.world.material(centre.with_y(24)), AIR);
+        assert_eq!(e.sim.world.material(side), ids::BRICK);
+        e.field.kit.select(1);
+        // Do not close a doorway on the player.
+        e.player = Some(papinvox_core::player::Player::new(centre.with_y(20).as_vec3()));
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.sim.world.material(centre), AIR);
+        e.player = None;
+        aim(&mut e, side);
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.sim.world.material(centre), ids::BRICK);
+        // One changed cell invalidates the panel. It must survive a click.
+        e.edit(EditShape::Cell(centre), ids::STONE);
+        e.step(&mut ());
+        e.field.kit.select(3);
+        e.kit_preview();
+        assert_eq!(e.field.kit.reason, Some("Wall was edited"));
+        let n = e.history.len();
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.history.len(), n);
+        assert_eq!(e.sim.world.material(centre), ids::STONE);
+    }
+}
+
+#[test]
+fn match_and_dismantle_intact_parts_after_reload_without_losing_the_corner() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    let top = IVec3::new(70, 17, 50);
+    point(&mut e, top);
+    tap(&mut e, MouseButton::Left);
+    e.field.kit.select(3);
+    tap(&mut e, MouseButton::Middle);
+    point(&mut e, top + IVec3::new(0, 2, -9));
+    tap(&mut e, MouseButton::Left);
+    e.field.kit.select(1);
+    point(&mut e, top + IVec3::new(-9, 2, 0));
+    tap(&mut e, MouseButton::Left);
+    let data = e.save(&());
+    e.load(&mut (), &data).unwrap();
+    e.input.captured = true;
+    e.equip_tool(Tool::Modules);
+    let corner = IVec3::new(60, 29, 40);
+    let wall = IVec3::new(60, 29, 50);
+    let window = IVec3::new(70, 23, 40);
+    assert_eq!(e.sim.world.material(corner), ids::POST);
+    assert_eq!(e.sim.world.material(window), ids::BRICK);
+    let aim = |e: &mut Engine| e.camera = Camera::look_at(Vec3::new(70.5, 23.5, 14.), window.as_vec3() + Vec3::splat(0.5), 60.);
+    aim(&mut e);
+    e.input.set_key(KeyCode::KeyX, true);
+    e.kit_preview();
+    assert_eq!(e.field.kit.target, Some((3, 1)));
+    tap(&mut e, MouseButton::Middle);
+    assert_eq!(e.field.kit.index, 3);
+    assert_eq!(e.field.kit.stock(), ids::BRICK);
+    let mark = e.history.len();
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), mark + 1);
+    assert_eq!(e.sim.world.material(corner), ids::POST);
+    assert_eq!(e.sim.world.material(wall), ids::BRICK);
+    assert_eq!(e.sim.world.material(window), AIR);
+    assert_eq!(e.sim.world.material(window.with_y(19)), ids::BEAM_X);
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(window), ids::BRICK);
+    assert!(e.redo_last());
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(window), AIR);
+    // Even a single manual change protects the whole panel.
+    e.edit(EditShape::Cell(wall), ids::STONE);
+    e.step(&mut ());
+    e.camera = Camera::look_at(Vec3::new(35., 26.5, 51.), Vec3::new(60., 26.5, 51.), 60.);
+    let before = e.history.len();
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), before);
+    assert_eq!(e.sim.world.material(wall), ids::STONE);
+    assert_eq!(e.sim.world.material(corner), ids::POST);
+}
+
+#[test]
+fn repeated_floors_share_one_template_and_can_be_removed_individually() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    for x in [45, 65, 85] {
+        point(&mut e, IVec3::new(x, 17, 46));
+        tap(&mut e, MouseButton::Left);
+    }
+    let tiles: Vec<_> = e
+        .sim
+        .log
+        .iter()
+        .filter_map(|cmd| match &cmd.cmd {
+            Command::Stamp { prefab, .. } => Some(prefab),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tiles.len(), 3);
+    assert!(tiles.iter().all(|p| Arc::ptr_eq(p, tiles[0])));
+    point(&mut e, IVec3::new(65, 19, 46));
+    e.input.set_key(KeyCode::KeyX, true);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(IVec3::new(65, 19, 46)), AIR);
+    for x in [45, 85] {
+        assert_eq!(e.sim.world.material(IVec3::new(x, 19, 46)), ids::PLANKS);
+    }
+}
+
+#[test]
+fn span_builds_a_rectangle_and_keeps_a_blocked_row_atomic() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    point(&mut e, IVec3::new(85, 17, 65));
+    e.key(&mut (), KeyCode::KeyZ, true);
+    e.key(&mut (), KeyCode::KeyZ, false);
+    point(&mut e, IVec3::new(45, 17, 45));
+    e.kit_preview();
+    assert_eq!(e.field.kit.dimensions, Some((3, 2)));
+    assert!(e.ui.blueprint.is_some());
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), 1);
+    for z in [45, 65] {
+        for x in [45, 65, 85] {
+            assert_eq!(e.sim.world.material(IVec3::new(x, 19, z)), ids::PLANKS);
+        }
+    }
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(IVec3::new(45, 19, 45)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(85, 19, 65)), AIR);
+    assert!(e.redo_last());
+    e.step(&mut ());
+    e.field.kit.select(1);
+    let barrier = IVec3::new(70, 25, 40);
+    e.edit(EditShape::Cell(barrier), ids::STONE);
+    e.step(&mut ());
+    point(&mut e, IVec3::new(45, 19, 41));
+    e.kit_key(KeyCode::KeyZ);
+    point(&mut e, IVec3::new(85, 19, 41));
+    let mark = e.history.len();
+    e.kit_preview();
+    assert_eq!(e.field.kit.dimensions, Some((3, 1)));
+    assert_eq!(e.field.kit.reason, Some("Space occupied"));
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), mark);
+    assert_eq!(e.sim.world.material(IVec3::new(45, 25, 40)), AIR);
+    e.edit(EditShape::Cell(barrier), AIR);
+    e.step(&mut ());
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), mark + 2);
+    for x in [45, 65, 85] {
+        assert_eq!(e.sim.world.material(IVec3::new(x, 25, 40)), ids::PLANKS);
+    }
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(IVec3::new(85, 25, 40)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(45, 25, 40)), AIR);
+}
+
+#[test]
+fn second_page_has_a_walkable_arch_and_cancel_is_free() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    e.key(&mut (), KeyCode::KeyV, true);
+    e.key(&mut (), KeyCode::KeyV, false);
+    e.key(&mut (), KeyCode::Digit3, true);
+    e.key(&mut (), KeyCode::Digit3, false);
+    assert_eq!(e.field.kit.index, 13);
+    point(&mut e, IVec3::new(70, 17, 41));
+    e.kit_key(KeyCode::KeyZ);
+    assert!(e.field.kit.spanning());
+    tap(&mut e, MouseButton::Right);
+    assert!(!e.field.kit.spanning());
+    assert!(e.history.is_empty());
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 38, 40)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 40, 40)), ids::BEAM_X);
+    assert_eq!(e.sim.world.material(IVec3::new(63, 38, 40)), ids::PLANKS);
+    e.kit_key(KeyCode::KeyV);
+    assert_eq!(e.field.kit.index, 2);
+}
+
+#[test]
+fn a_lintel_starts_an_upper_floor_without_resetting_the_ground_plane() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    point(&mut e, IVec3::new(70, 17, 50));
+    tap(&mut e, MouseButton::Left);
+    e.field.kit.select(1);
+    point(&mut e, IVec3::new(70, 19, 41));
+    tap(&mut e, MouseButton::Left);
+    e.field.kit.select(0);
+    point(&mut e, IVec3::new(85, 17, 50));
+    e.mouse(&mut (), MouseButton::Left, true);
+    e.step(&mut ());
+    e.camera = Camera::look_at(Vec3::new(70., 33., 14.), Vec3::new(70., 43., 40.), 60.);
+    for _ in 0..12 {
+        e.step(&mut ());
+    }
+    assert_eq!(e.sim.world.material(IVec3::new(70, 45, 50)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(85, 19, 50)), ids::PLANKS);
+    e.mouse(&mut (), MouseButton::Left, false);
+    e.kit_preview();
+    assert_eq!(e.field.kit.reason, None);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 45, 50)), ids::PLANKS, "{}", e.status);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 45, 30)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 44, 41)), ids::BEAM_X);
+    point(&mut e, IVec3::new(85, 44, 50));
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(IVec3::new(85, 45, 50)), ids::PLANKS);
+}
+
+#[test]
+fn house_edges_and_roof_snap_from_standing_height() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    point(&mut e, IVec3::new(70, 17, 50));
+    // No simulation tick between these clicks.
+    for _ in 0..2 {
+        e.mouse(&mut (), MouseButton::Left, true);
+        e.mouse(&mut (), MouseButton::Left, false);
+    }
+    e.step(&mut ());
+    assert_eq!(e.history.len(), 1);
+    e.field.kit.select(1);
+    for (x, z) in [(70, 41), (61, 50)] {
+        point(&mut e, IVec3::new(x, 19, z));
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.sim.world.material(IVec3::new(x, 29, z)), ids::PLANKS);
+    }
+    e.field.kit.select(5);
+    e.camera = Camera::look_at(Vec3::new(70., 33., 14.), Vec3::new(70., 38., 40.), 60.);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 44, 40)), ids::BEAM_X);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 53, 58)), ids::BEAM_X);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 44, 20)), AIR);
+}
+
+#[test]
+fn modular_floor_extends_level_walls_share_a_corner_and_detail_round_trips() {
+    let mut e = valley(false);
+    e.enable_sculpting();
+    e.equip_tool(Tool::Modules);
+    let top = IVec3::new(65, 17, 47);
+    point(&mut e, top);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(top + IVec3::Y * 2), ids::PLANKS);
+    point(&mut e, top + IVec3::X * 20);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(top + IVec3::X * 20 + IVec3::Y * 2), ids::PLANKS);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), 2, "a duplicate stamp must not consume undo");
+    e.field.kit.scroll(-2, false);
+    point(&mut e, IVec3::new(70, 19, 41));
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 30, 40)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(70, 42, 40)), ids::BEAM_X);
+    e.field.kit.scroll(-1, false);
+    tap(&mut e, MouseButton::Right);
+    point(&mut e, IVec3::new(61, 19, 49));
+    tap(&mut e, MouseButton::Left);
+    let post = IVec3::new(60, 31, 40);
+    let sill = IVec3::new(60, 28, 49);
+    assert_eq!(e.sim.world.material(post), ids::POST);
+    assert_eq!(e.sim.world.material(sill), ids::BEAM_Z);
+    assert_eq!(e.sim.world.material(sill + IVec3::Y), AIR);
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(post), ids::POST);
+    assert_eq!(e.sim.world.material(sill), AIR);
+    assert!(e.redo_last());
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(sill), ids::BEAM_Z);
+    e.field.kit.scroll(4, false);
+    assert!(e.field.kit.detail());
+    let p = top + IVec3::Y * 2;
+    point(&mut e, p);
+    tap(&mut e, MouseButton::Middle);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(p), AIR);
+    assert_eq!(e.sim.world.material(p + IVec3::X), ids::PLANKS);
+    tap(&mut e, MouseButton::Right);
+    assert_eq!(e.sim.world.material(p), ids::PLANKS);
+    let data = e.save(&());
+    e.load(&mut (), &data).unwrap();
+    assert_eq!(e.sim.world.material(p), ids::PLANKS);
+    assert_eq!(e.sim.world.material(sill), ids::BEAM_Z);
+}
+
+#[test]
+fn dragging_three_tiles_is_one_reversible_gesture() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    let floor = |x| IVec3::new(x, 19, 47);
+    point(&mut e, floor(45));
+    e.mouse(&mut (), MouseButton::Left, true);
+    for x in [45, 65, 85, 85] {
+        point(&mut e, floor(x));
+        for _ in 0..5 {
+            e.step(&mut ());
+        }
+        assert_eq!(e.sim.world.material(floor(x)), ids::PLANKS);
+    }
+    e.mouse(&mut (), MouseButton::Left, false);
+    assert_eq!(e.history.len(), 1);
+    assert!(e.undo_last());
+    e.step(&mut ());
+    for x in [45, 65, 85] {
+        assert_eq!(e.sim.world.material(floor(x)), AIR);
+    }
+    assert!(e.redo_last());
+    e.step(&mut ());
+    for x in [45, 65, 85] {
+        assert_eq!(e.sim.world.material(floor(x)), ids::PLANKS);
+    }
+    // A held rotation never starts a new stroke or keeps spinning.
+    e.mouse(&mut (), MouseButton::Right, true);
+    for _ in 0..16 {
+        e.step(&mut ());
+    }
+    e.mouse(&mut (), MouseButton::Right, false);
+    assert_eq!(e.field.kit.adjustment().0, 90);
+}
+
+#[test]
+fn free_aim_seats_rotated_beams_against_each_face() {
+    let anchor = IVec3::new(70, 40, 48);
+    for n in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+        for turn in 0..4 {
+            let mut e = valley(false);
+            e.edit(EditShape::Cell(anchor), ids::STONE);
+            e.step(&mut ());
+            e.equip_tool(Tool::Modules);
+            e.input.set_key(KeyCode::AltLeft, true);
+            e.field.kit.select(9);
+            let p = anchor.as_vec3() + Vec3::splat(0.5);
+            e.camera = Camera::look_at(p + n.as_vec3() * 21. + Vec3::splat(0.01), p, 60.);
+            for _ in 0..turn {
+                tap(&mut e, MouseButton::Right);
+            }
+            tap(&mut e, MouseButton::Left);
+            let mat = if turn % 2 == 0 { ids::BEAM_X } else { ids::BEAM_Z };
+            assert_eq!(e.sim.world.material(anchor + n), mat, "{n:?}, {turn}");
+            assert_eq!(e.sim.world.material(anchor), ids::STONE);
+            assert_eq!(e.sim.world.material(anchor - n), AIR);
+        }
+    }
+}
+
+#[test]
+fn build_above_streamed_headroom_on_both_sides_of_the_origin() {
+    let mut e = Engine::generate(GenParams { scene: Scene::Vale, trees: false, bridge: false, ..GenParams::default() });
+    e.input.captured = true;
+    e.equip_tool(Tool::Modules);
+    // Start on a terrace one cell below the top of a chunk. Only one
+    // air chunk above that row is allocated by the terrace edit.
+    let terrace = IVec3::new(-20, e.size.y - 2, 40);
+    e.edit(EditShape::Box { min: terrace, max: terrace + IVec3::new(40, 1, 20) }, ids::STONE);
+    e.step(&mut ());
+    point(&mut e, terrace);
+    e.start_near(true);
+    for x in [-10, 10] {
+        let base = IVec3::new(x, terrace.y, 40);
+        e.field.kit.select(1);
+        point(&mut e, base);
+        // A lifted plan reaches the next unallocated row of known air.
+        assert!(!e.sim.world.is_loaded(base + IVec3::Y * 76), "test needs an unallocated row at {x}");
+        e.field.kit.scroll(52, true);
+        e.kit_preview();
+        assert_eq!(e.field.kit.reason, None);
+        e.field.kit.reset_level();
+    }
+    for x in [-10, 10] {
+        let base = IVec3::new(x, terrace.y, 40);
+        point(&mut e, base);
+        e.field.kit.select(1);
+        tap(&mut e, MouseButton::Left);
+        let lintel = base + IVec3::Y * 24;
+        assert_eq!(e.sim.world.material(lintel), ids::BEAM_X);
+        let top = lintel + IVec3::Y * 24;
+        point(&mut e, lintel);
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.sim.world.material(top), ids::BEAM_X);
+        e.field.kit.select(5);
+        point(&mut e, top);
+        tap(&mut e, MouseButton::Left);
+        assert_eq!(e.sim.world.material(top + IVec3::new(0, 11, 18)), ids::BEAM_X);
+    }
+    let data = e.save(&());
+    e.load(&mut (), &data).unwrap();
+    for x in [-10, 10] {
+        assert_eq!(e.sim.world.material(IVec3::new(x, terrace.y + 59, 58)), ids::BEAM_X);
+    }
+}
+
+#[test]
+fn a_floor_can_cover_and_restore_a_fallen_leaf_but_not_a_tree() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    let p = IVec3::new(70, 18, 50);
+    e.edit(EditShape::Cell(p), ids::LEAVES);
+    e.step(&mut ());
+    point(&mut e, p);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(p), ids::PLANKS);
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert_eq!(e.sim.world.material(p), ids::LEAVES);
+    e.edit(EditShape::Cell(p + IVec3::Y), ids::LEAVES);
+    e.step(&mut ());
+    point(&mut e, p + IVec3::X * 3);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(p), ids::LEAVES);
+    assert_eq!(e.sim.world.material(p + IVec3::Y), ids::LEAVES);
+}
+
+#[test]
+fn building_respects_occupants_and_seats_on_uneven_ground() {
+    let mut e = valley(false);
+    e.equip_tool(Tool::Modules);
+    e.edit(EditShape::Cell(IVec3::new(61, 18, 41)), ids::STONE);
+    e.step(&mut ());
+    point(&mut e, IVec3::new(65, 17, 47));
+    e.player = Some(papinvox_core::player::Player::new(Vec3::new(73., 18., 52.)));
+    let n = e.history.len();
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), n);
+    e.player = None;
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.sim.world.material(IVec3::new(61, 18, 41)), ids::STONE);
+    assert_eq!(e.sim.world.material(IVec3::new(61, 19, 41)), ids::BEAM_X);
+    assert_eq!(e.sim.world.material(IVec3::new(65, 18, 47)), AIR);
+}

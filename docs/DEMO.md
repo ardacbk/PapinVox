@@ -1,8 +1,8 @@
 # The demo
 
-The demo opens on foot in Wildwood. A narrow stream links pools between
-rock towers. Follow the bank for a level route, or look for gaps between
-the outcrops to reach smaller woodland ponds. Chop through a trunk
+The demo opens on foot in Silver Vale. Follow the stream through rolling
+meadows, find a clearing for a house or head east to the snow belt.
+Wildwood and its rock towers are available in the Atlas. Chop through a trunk
 above its roots to fell a tree. Its branches take the impact
 while the leaves give way.
 
@@ -48,6 +48,73 @@ same number again to unpin it. B or Escape closes the drawer.
 
 The starting belt holds Sculpt, Earthshift, Wood axe, Glowstone, Water
 jet, Sapling, Footbridge, Skiff and Lantern in that order.
+
+### Building a house
+
+Press **Shift+B** to equip Build or return to your previous tool. You can
+also choose Build in the drawer. The belt now shows the parts. Scroll to
+change parts or use the shortcuts below. The numbers follow your key bindings.
+
+| Key | Part | Placement |
+| --- | --- | --- |
+| 1 | Floor | A 2 m square. The first tile finds the high ground under it and sets the level. Hold left and aim along that plane to lay more tiles in one undo step. |
+| 2, 3, 4 | Wall, doorway, window | Aim near any of the four edges. Neighbouring walls can share a post. A doorway has a 1 m by 2.1 m opening. |
+| 5 | Stairs | The top meets the next floor 2.6 m up. Leave 40 cm clear in front of the tile for the bottom treads. |
+| 6, 7 | Roof, gable | Aim at a wall from the ground. Use two opposing slopes for a 4 m span. Shift + right click mirrors a gable. |
+| 8, 9 | Railing, post | Aim at a tile edge or corner. |
+| `[` | Beam | Spans one tile, with the grain running along the beam. |
+| `]` | Chisel | Left removes a voxel, right adds one. Middle samples the surface. Hold to carve or fill and undo the stroke in one step. |
+
+Left click places the preview. Gold outlines mark the piece and the mint
+line marks its base. Red hatching and a message explain blocked placement.
+Right click turns the part. On walls this locks the axis for a straight run.
+Middle click cycles the infill between timber, brick and sandstone.
+The posts and beams stay wooden. **Shift + wheel** changes height in
+10 cm steps. **Shift + right click** resets height, floor level and wall
+alignment. Hold **Alt** to align a piece freely against the surface under
+the crosshair, including walls and ceilings. Undo with **Ctrl+Z**
+and redo with **Ctrl+Y**. Aim at a wall's top beam with Floor to start
+the next storey. Dragging a row stays on its original level.
+
+Hold **X** to highlight an intact part in amber. Use **X + middle click**
+to pick up its design and finish or **X + left click** to dismantle it.
+Shared corner posts stay with the neighbouring panel. Undo restores a
+whole part. This shortcut is available when X has no custom binding.
+
+Press **V** to switch between two parts pages. On the second page,
+1–9 select a raised deck, low wall, arch, slatted wall, porch steps,
+hip roof, roof valley, awning and pergola. The steps reach the deck's
+1.2 m surface. Hip and valley pieces join perpendicular roof slopes.
+An awning slopes out from the selected edge.
+
+For a larger build, point at the first floor, panel or beam and press
+**Z**. Aim at the opposite corner of a floor or the far end of a wall.
+The first piece fixes the height and direction. The preview shows the
+whole layout and part count. Left click places it as one undo step.
+Right click or Z cancels it. Shorten long runs to fit the preview, up
+to nine parts or 64 boxes. If any piece is blocked, nothing is placed.
+The kit uses unbound X, V and Z locally. Switch tools to use those
+keys for rain, vsync and glow lighting again.
+
+To change an existing grid wall, select a wall, doorway or window with
+zero height offset. Hold **Shift** and aim at the panel or its jamb. The
+refit preview marks the cut with mint hatching. Left click to apply the
+change or release Shift to cancel the preview. A refit checks the entire
+old panel and opening so it leaves hand-carved walls alone.
+
+### Snow
+
+Silver Vale's snow belt is marked in pale blue on the **F7** map. During
+each 150 seconds of world time, flakes fall for the first 55 seconds.
+Snow stays on exposed surfaces after the shower, starts melting at 68
+seconds and clears by 120. The cycle pauses with the game. Cover is visual.
+It leaves the solid grid, water volume and footing unchanged.
+
+Press **F12** in any scene to try a shorter local shower. It stops after
+23 seconds and melts away by 45 seconds. Press again for a ten-second
+thaw or once more to restore regional weather immediately. The test
+also ends on its own. On slow frames the game emits fewer flakes while
+the ground continues to accumulate and melt at the same rate.
 
 ### Field tools
 
@@ -135,13 +202,15 @@ subdirectory in the output folder before running `--atlas-shot`.
 
 ## Creating a world
 
-Open **Atlas → New world**. Choose **Wildwood**, **Gorge**, **River valley** or **Highlands**.
+Open **Atlas → New world**. Choose **Silver Vale**, **Wildwood**, **Gorge**, **River valley** or **Highlands**.
 Type a seed from 0 to 4294967295 or choose **Shuffle seed**. The 92 m
 preview samples the terrain around the centre without building the world.
 Choose **Create world** and confirm to leave the current game. Save first
 if you want to keep changes. You can also start directly from the terminal.
 
 ```sh
+cargo run --release -p papinvox-demo -- --scene vale --seed 42
+cargo run --release -p papinvox-demo -- --scene wildwood
 cargo run --release -p papinvox-demo -- --scene highlands --seed 42
 cargo run --release -p papinvox-demo -- --scene gorge
 cargo run --release -p papinvox-demo -- --scene valley
@@ -150,7 +219,7 @@ cargo run --release -p papinvox-demo -- --seed 42
 
 The original valley with seed 1337 uses the existing saves folder.
 Other worlds use separate folders under `saves/<scene>-<seed>-r<res>`
-(0 for valley, 6 for highlands, 7 for gorge, 8 for Wildwood). To revisit one, start with the same
+(0 for valley, 6 for highlands, 7 for gorge, 8 for Wildwood, 9 for Silver Vale). To revisit one, start with the same
 landscape, seed and resolution, then open Saves or press F9 to load the quick save.
 Older valley checkpoints from generator v7 start with an empty survey.
 
@@ -176,13 +245,14 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Left / right mouse | With Sculpt, hold to dig into a surface or extend it towards you |
 | Shift + right mouse | Grow down from a ledge |
 | B | Open or close the tool drawer |
-| Middle mouse | Return to Sculpt |
+| Shift+B | Equip the building kit or return to the previous tool |
+| Middle mouse | Cycle the building finish, sample with the chisel or return to Sculpt with other tools |
 | Backspace | Blast at the crosshair (1 m) |
 | Ctrl + left / right mouse | Mark the two corners of a box to copy |
 | Ctrl+C / Ctrl+V | Copy the box / paste it on the surface under the crosshair (Ctrl+R turns it, Ctrl+M mirrors it) |
 | Ctrl+X / Delete | Cut or delete the marked box |
 | 0 or Ctrl+F | Set fire to what is under the crosshair |
-| 1–9 | Equip a pinned tool or object |
+| 1–9 | Choose a building part with Build or equip a pinned tool or object otherwise |
 | Wheel or `[` `]` | Change sculpt radius from 10 to 80 cm |
 | Ctrl+Z / Ctrl+Y | Undo the last edit / bring it back (a shape is one step) |
 | K | Support check on placement (blocks placed in mid-air fall) |
@@ -197,6 +267,7 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | F5 / F9 | Quick save / load (`saves/quick.vxs`); named saves and autosaves are on the menu's Saves page |
 | F10 | Show frame times, output and trace sizes, position, upload bytes and body counts |
 | F11 | Toggle borderless fullscreen on the current monitor |
+| F12 | Local snow shower, early thaw, regional weather |
 | Gamepad | Sticks walk and look, RT / LT dig and build, A jump, B crouch, Y fly, X pick up, D-pad left break whole, bumpers adjust the tool, Start pause |
 | P | Print counters to the console |
 
@@ -233,8 +304,11 @@ Games can load the same geometry with `papinvox_core::mesh::import_obj`.
 ## Tools and benchmarks
 
 ```sh
+cargo run --release -p papinvox-demo -- --build-shot output/build      # build a cabin, refit a wall and time a local snowfall and thaw
+cargo run --release -p papinvox-demo -- --weather-shot output/snow     # snow belt, regional cycle, kit and cabin at full and half scales
 cargo run --release -p papinvox-demo -- --bench                       # fixed camera path at 1920×1080, frame-time stats and CSV
-cargo run --release -p papinvox-demo -- --play                        # scripted play session through the real frame loop: walk from a meadow
+cargo run --release -p papinvox-demo -- --play --live                 # selected landscape, window tick budget, dynamic resolution and dropped time
+cargo run --release -p papinvox-demo -- --play                        # fixed-scale stress test on the original landscape. Walk from a meadow
                                                                       # into the woods, turn, dig, cut a tree, walk away and back; frame times,
                                                                       # GPU passes, slowest tick and input-to-screen latency per phase
                                                                       # (--record DIR also writes every third frame; VOX_SHAFTS=0 / VOX_BLOOM=0 run it without light shafts / bloom)

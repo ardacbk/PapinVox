@@ -52,7 +52,11 @@ Each crate keeps what it embeds: `papinvox-core/assets/` holds the forest model,
   player moves) and round every body, and lets go of columns that are again
   exactly as generated (no changed chunk, water as seeded). Columns ahead
   are generated on background threads; which columns are loaded depends only
-  on the commands, so the run stays deterministic. Edits, water, fire,
+  on the commands, so the run stays deterministic. The simulation shares
+  immutable generated chunks with the column cache. A first edit takes a
+  private copy. A change of focus reuses the distance order of the last
+  search. The next batch can warm before its publication tick, with
+  `Sim::step_ready` reporting when to advance. Edits, water, fire,
   bodies and saves therefore work the same everywhere. Distant rendering
   builds nested voxel windows around the camera in the background as it
   travels. Both use the same exterior
@@ -123,7 +127,14 @@ Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
 placed in 10 cm units, so the same landscape comes out at every voxel size.
 Each chunk draws only the shapes that reach it.
 
-Generator v10 adds `Scene::Wildwood`, the demo's default landscape. The
+Generator v11 adds `Scene::Vale`, the demo's default landscape. It uses
+broader folds, gentler river banks and more open ground around the landing.
+All terrain queries, including the map and far land, interpolate the same
+seeded 10 cm height lattice. A column samples each node once and evaluates
+the height and slope at full voxel resolution. The snow belt belongs to
+the demo and renderer. It makes no changes to the generated material ids.
+
+Generator v10 adds `Scene::Wildwood`. The
 stream alternates between pools and shallow runs. Warped rock outcrops
 divide the woodland into passages. Broadleaf crowns grow narrower in
 dense stands to avoid welding adjacent trees together. The same woodland
@@ -266,6 +277,32 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
 point and use `face` for its local normal. They share the fixed material
 frame of `cell`, so wood grain follows a spinning or split plank.
 
+The built-in timber, posts and beams use discrete cell coordinates.
+`flecks` supplies small, filtered colour accents. At the transition to a
+coarser grid, joinery keeps its fine material coordinates on the visible
+face. The screen footprint controls how much grain remains visible.
+
+**Construction preview.** The kit resolves a part into disjoint boxes,
+then uses the same geometry for collision checks and `Blueprint`. A
+depth-aware pass evaluates the material recipes inside the projected
+rectangle. The first click on a design constructs a dense `Prefab`.
+Further stamps of the same design share its storage. Replays still use
+the original run encoding and can intern identical compressed shapes on
+load. A stamp writes non-empty row spans. Refitting a wall checks the old frame, panels and
+empty space against the world, so saved structures need no extra ids.
+The replacement stamp and any opening cut share an undo step. Matching
+and dismantling look up the last applied stamp at the hit and check its
+shape against the current cells. Shared posts remain in place up to the
+height of the neighbouring panel. Two-point placement validates the
+entire rectangle or row before queuing one stamp per tile. All stamps
+share a template and an undo group.
+
+**Snow.** `FrameSettings::snow` supplies coverage, local intensity and
+the belt offset. Exposed surfaces gather a mottled coat. GPU flakes use
+a fixed volume around the camera and share the effects pool. The demo
+scales emission with frame time and drives the cycle from the tick count.
+A local trial expires automatically and is cleared on load.
+
 **Wind sway and highlight.** Near grass blades use up to three boxes.
 `vs_grass` shifts each box sideways as a unit, keeping faces square. The primary trace bends exposed foliage faces inward in the wind,
 in the box and on the near land past it alike, and holds them still where a
@@ -347,11 +384,13 @@ look, `Game::frame`), and draws. `Engine` holds no window or GPU objects, so a
 game's logic can be stepped and tested headless. A game asks for renderer
 changes (render scale, vsync, recipes on or off) through `Engine::view`;
 `Gfx` holds the device and renderer and is shared by the window and by
-`Offscreen`, which draws the same loop into a texture. In the window,
-`autoscale.rs` picks the render scale: it keeps an average of the frame
-time, leaves out frames where the CPU took most of it, steps down when the
-average is over 60 FPS for half a second and up again after a wait that
-doubles whenever a step up does not hold.
+`Offscreen`, which draws into a texture. `Offscreen::live_frame` and the
+window share the tick budget, player catch-up and dynamic resolution.
+`Offscreen::frame` runs all due ticks at a fixed render scale for stress
+tests. With GPU timestamps, `autoscale.rs` estimates how much of the
+cost will scale with the traced pixel count. Otherwise it uses frame
+time and skips CPU-bound samples. After an unsuccessful step up, the
+next attempt waits twice as long.
 
 On-screen text is immediate mode: `Engine::ui` (`papinvox_render::ui::Ui`) is a
 list of quads, rectangles and glyphs from an 8×8 font atlas, filled each frame

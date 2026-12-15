@@ -9,6 +9,7 @@ use papinvox_core::raycast::{GpuGrid, Upload};
 use wgpu::util::DeviceExt;
 
 mod bloom;
+mod blueprint;
 mod bodies;
 mod camera;
 pub mod effects;
@@ -27,6 +28,7 @@ mod taa;
 mod timer;
 pub mod ui;
 
+pub use blueprint::Blueprint;
 pub use bodies::{gpu_bodies, with_bvh, GpuBody};
 pub use camera::Camera;
 pub use effects::TerrainChange;
@@ -62,6 +64,7 @@ pub struct Params {
     pub cam_pos: [f32; 4],
     pub cam_fwd: [f32; 4],
     pub cam_right: [f32; 4],
+    /// Camera up, w = snowfall at the eye.
     pub cam_up: [f32; 4],
     pub sun_dir: [f32; 4],
     pub grid_dims: [i32; 4],
@@ -83,6 +86,8 @@ pub struct Params {
     /// x = light grid cell (cells), yz = how far the clouds drifted (m, x z),
     /// w = rain (0..1).
     pub lights_f: [f32; 4],
+    /// Snow cover, climate offset and horizontal grid origin in metres.
+    pub snow: [f32; 4],
     /// x = leaf sway (cells), y = grass sway (0..1), zw = wind direction.
     pub sway: [f32; 4],
     /// The highlighted object: lowest cell (grid-local, xyz) and w = 1 when
@@ -114,7 +119,9 @@ mod tests {
         let looks = super::looks::compile(super::looks::DEFAULT_LOOKS, &super::material_keys(), 4).unwrap();
         let trace = super::trace_source(&looks);
         let effects = format!("{trace}\n{}", super::effects::EFFECTS_WGSL);
+        let plan = super::blueprint::source(&trace);
         for (name, src) in [
+            ("blueprint", plan.as_str()),
             ("trace", trace.as_str()),
             ("effects", effects.as_str()),
             ("blit", super::BLIT_WGSL),

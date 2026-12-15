@@ -39,6 +39,7 @@ struct Chart {
     center: Vec2,
     scale: f32,
     runs: Vec<([i32; 4], Color)>,
+    snow: bool,
 }
 
 fn location(e: &Engine) -> Vec2 {
@@ -47,7 +48,7 @@ fn location(e: &Engine) -> Vec2 {
 
 impl Atlas {
     pub(super) fn new(p: &GenParams) -> Option<Self> {
-        if !p.bridge && p.scene != Scene::Wildwood {
+        if !p.bridge && !p.scene.woodland() {
             return None;
         }
         let land = FarLand::new(p)?;
@@ -55,7 +56,7 @@ impl Atlas {
         let mid = p.size().x as f32 * 0.5 / cpm;
         let river = |x: f32| stream_center_z(p, x * cpm) / cpm;
         let mut names = NAMES;
-        let bridge = if p.scene == Scene::Wildwood {
+        let bridge = if p.scene.woodland() {
             names[0] = "Narrows";
             let z = river(mid) + 2.4;
             Vec3::new(mid, land.ground_y(mid * cpm, z * cpm) / cpm, z)
@@ -197,6 +198,7 @@ impl Atlas {
         }
         if let Some(draft) = &mut self.draft {
             match id {
+                26 => draft.scene = Scene::Vale,
                 21 => draft.scene = Scene::Wildwood,
                 18 => draft.scene = Scene::Gorge,
                 11 | 12 => draft.scene = if id == 11 { Scene::Landscape } else { Scene::Highlands },
@@ -265,7 +267,7 @@ impl Atlas {
             let scale = if self.wide { 1.5 } else { 0.5 };
             let center = (pos / scale).round() * scale;
             if self.chart.as_ref().is_none_or(|m| m.center != center || m.scale != scale) {
-                self.chart = Some(Chart::new(&self.land, center, scale, e.origin.wl() as f32));
+                self.chart = Some(Chart::new(&self.land, center, scale, &e.origin));
             }
         } else if !racing && !e.paused() && !e.diagnostics && (e.hud_keys || self.tracking) {
             let unit = (e.ui.size.0 as f32 / 385.0).min(e.ui.size.1 as f32 / 315.0).floor().clamp(1.0, 4.0);
@@ -307,6 +309,7 @@ impl Atlas {
         let Some(chart) = &self.chart else { return };
         let name = match e.origin.scene {
             Scene::Wildwood => "Wildwood",
+            Scene::Vale => "Silver Vale",
             Scene::Gorge => "Ember Gorge",
             Scene::Highlands => "Highlands",
             _ => "River valley",
@@ -420,8 +423,14 @@ impl Chart {
         for &([x, y, w, h], color) in &self.runs {
             c.rect([x + 10, y - 17, w, h], color);
         }
+        if self.snow {
+            c.rect([16, 150, 92, 14], INK);
+            c.rect([20, 154, 6, 6], [0.72, 0.88, 0.98, 1.]);
+            c.text(30, 153, 1, "Snow belt", PAPER);
+        }
     }
-    fn new(land: &FarLand, center: Vec2, scale: f32, wl: f32) -> Self {
+    fn new(land: &FarLand, center: Vec2, scale: f32, params: &GenParams) -> Self {
+        let wl = params.wl() as f32;
         let mut runs = Vec::new();
         let cpm = Engine::cells_per_metre();
         let palette = [
@@ -445,18 +454,26 @@ impl Chart {
                 } else {
                     let q = (center + (Vec2::new(x as f32, z as f32) - Vec2::splat(45.5)) * scale) * cpm;
                     let h = (land.ground_y(q.x, q.y) - wl) / cpm;
-                    Some([-0.8, 0.0, 0.45, 2.0, 4.0, 6.0, 8.0, 10.0, 15.0].partition_point(|v| *v <= h))
+                    let band = [-0.8, 0.0, 0.45, 2.0, 4.0, 6.0, 8.0, 10.0, 15.0].partition_point(|v| *v <= h);
+                    let mut shade = palette[band];
+                    if params.scene == Scene::Vale && band >= 2 {
+                        let snow = (super::weather::cold(q.x / cpm, q.y / cpm) * 4.).round() * 0.17;
+                        for (channel, ice) in shade.iter_mut().zip([0.83, 0.93, 1.]) {
+                            *channel += (ice - *channel) * snow;
+                        }
+                    }
+                    Some(shade)
                 };
                 if color != last {
-                    if let Some(index) = last {
-                        runs.push(([2 + start * 2, 25 + z * 2, (x - start) * 2, 2], palette[index]));
+                    if let Some(shade) = last {
+                        runs.push(([2 + start * 2, 25 + z * 2, (x - start) * 2, 2], shade));
                     }
                     last = color;
                     start = x;
                 }
             }
         }
-        Self { center, scale, runs }
+        Self { center, scale, runs, snow: params.scene == Scene::Vale }
     }
 }
 
@@ -527,13 +544,13 @@ pub(super) fn shots(p: GenParams, dir: &str) {
     // Upload the complete initial landscape before the first capture.
     e.wait_lod();
     let mut gpu = papinvox_app::Offscreen::new(e, size, &Config::default()).expect("graphics");
-    if e.origin.scene == Scene::Wildwood {
+    if e.origin.scene.woodland() {
         e.walk_from_camera();
     }
     let trail = e.camera.clone();
     for name in ["trail", "edge", "atlas", "create", "plan", "skiff", "split", "drift", "sluice", "breach", "outflow"] {
         if name == "edge" {
-            if e.origin.scene != Scene::Wildwood {
+            if !e.origin.scene.woodland() {
                 continue;
             }
             e.player = None;
@@ -541,7 +558,7 @@ pub(super) fn shots(p: GenParams, dir: &str) {
             e.camera = Camera::look_at(Vec3::new(22.0, 30.0, 14.0) * m, Vec3::new(38.0, 13.0, -15.0) * m, 70.0);
         }
         if name == "atlas" {
-            if e.origin.scene == Scene::Wildwood {
+            if e.origin.scene.woodland() {
                 e.camera = trail.clone();
             }
             e.player = None;
@@ -650,13 +667,13 @@ impl Draft {
         self.replace = true;
     }
     fn params(&self) -> Option<GenParams> {
-        Some(GenParams { seed: self.seed.parse().ok()?, scene: self.scene, bridge: self.scene != Scene::Wildwood, ..GenParams::at_res(self.res) })
+        Some(GenParams { seed: self.seed.parse().ok()?, scene: self.scene, bridge: !self.scene.woodland(), ..GenParams::at_res(self.res) })
     }
     fn refresh(&mut self) {
         self.confirm = false;
         self.preview = self.params().and_then(|p| {
             let center = p.size().as_vec3().xz() / (20.0 * self.res as f32);
-            Some(Chart::new(&FarLand::new(&p)?, center, 1.0, p.wl() as f32))
+            Some(Chart::new(&FarLand::new(&p)?, center, 1.0, &p))
         });
     }
     fn input(&mut self, key: KeyCode) -> bool {
@@ -697,12 +714,17 @@ impl Draft {
             return;
         }
         c.bold(224, 9, 1, "Landscape", PAPER);
-        for (i, (id, scene, label)) in
-            [(21, Scene::Wildwood, "Wildwood"), (11, Scene::Landscape, "River valley"), (18, Scene::Gorge, "Ember gorge"), (12, Scene::Highlands, "Highlands")]
-                .into_iter()
-                .enumerate()
+        for (i, (id, scene, label)) in [
+            (26, Scene::Vale, "Silver Vale"),
+            (21, Scene::Wildwood, "Wildwood"),
+            (11, Scene::Landscape, "River valley"),
+            (18, Scene::Gorge, "Ember gorge"),
+            (12, Scene::Highlands, "Highlands"),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            c.button([224 + i as i32 % 2 * 139, 26 + i as i32 / 2 * 30, 134, 25], id, label, self.scene == scene);
+            c.button([224 + i as i32 % 2 * 139, 23 + i as i32 / 2 * 23, 134, 21], id, label, self.scene == scene);
         }
         c.bold(224, 94, 1, "Type a seed", PAPER);
         c.rect([224, 111, 176, 27], INK);

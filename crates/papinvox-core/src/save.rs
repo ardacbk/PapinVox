@@ -551,6 +551,9 @@ fn header(i: &mut In, ver: u32) -> R<(GenParams, u64, Vec<u8>)> {
     }
     let mut p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0, ..GenParams::default() };
     p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
+    if gen_v < 11 && p.scene == crate::gen::Scene::Vale {
+        return Err("Silver Vale requires generator v11".into());
+    }
     if gen_v < 10 && p.scene == crate::gen::Scene::Wildwood {
         return Err("Wildwood requires generator v10".into());
     }

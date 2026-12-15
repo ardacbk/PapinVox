@@ -9,7 +9,7 @@
 //! only when the camera has moved a little or the terrain changed.
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{IVec3, Vec3};
 use papinvox_core::effects::{Emitter, MAX_NEW_PER_FRAME};
 
 pub const EFFECTS_WGSL: &str = include_str!("shaders/effects.wgsl");
@@ -27,6 +27,32 @@ const GRASS_DRAW_ARGS: [u32; 9] = [BLADE_VERTS, 0, 0, 0, 18, 0, BLADE_VERTS, 0, 
 /// Grass radius around the camera, metres.
 pub(crate) const GRASS_RADIUS_M: f32 = 18.0;
 const GRASS_RESCAN_M: f32 = 1.5;
+
+/// The scan grid is stable in world space. Its tail allocation has one
+/// cache record per column, indexed modulo this width in both directions.
+fn grass_columns(res: i32) -> u32 {
+    let spacing = (res / 2).max(1);
+    let diameter = 2. * (GRASS_RADIUS_M + GRASS_RESCAN_M) * (10 * res) as f32;
+    (diameter as i32 / spacing + 2) as u32
+}
+
+#[derive(Default)]
+struct GrassChanges {
+    bounds: Option<(IVec3, IVec3)>,
+    all: bool,
+    sun: bool,
+    near: bool,
+}
+
+impl GrassChanges {
+    fn include(&mut self, bounds: Option<(IVec3, IVec3)>) {
+        if let Some((min, max)) = bounds {
+            self.bounds = Some(self.bounds.map_or((min, max), |(lo, hi)| (lo.min(min), hi.max(max))));
+        } else {
+            self.all = true;
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Default)]
@@ -51,8 +77,10 @@ struct FxParams {
     c: [u32; 4],
     g: [i32; 4],
     h: [f32; 4],
-    /// x = pusher count, y = grass scan margin in cells
+    /// Pusher count, scan margin, column-cache generation, refresh flags.
     k: [u32; 4],
+    patch_lo: [i32; 4],
+    patch_hi: [i32; 4],
     /// what bends the grass aside: xyz (grid-local cells), w = radius (cells)
     pushers: [[f32; 4]; MAX_PUSHERS],
 }
@@ -104,6 +132,8 @@ pub struct Effects {
     grass_at: Option<Vec3>,
     grass_sun: Option<Vec3>,
     grass_dirty: bool,
+    changes: GrassChanges,
+    generation: u32,
     /// The ground was dug or built on: the blades are found again on the
     /// next frame.
     grass_now: bool,
@@ -234,10 +264,12 @@ impl Effects {
         use wgpu::BufferUsages as U;
         let particles = buffer(device, "particles", PARTICLE_CAP as u64 * 32, U::STORAGE | U::COPY_DST);
         let emitters = buffer(device, "emitters", (MAX_EMITTERS * std::mem::size_of::<GpuEmitter>()) as u64, U::STORAGE | U::COPY_DST);
-        let args = buffer(device, "effects draw args", 16 + std::mem::size_of_val(&GRASS_DRAW_ARGS) as u64, U::STORAGE | U::INDIRECT | U::COPY_DST);
+        let readback = if cfg!(test) { U::COPY_SRC } else { U::empty() };
+        let args = buffer(device, "effects draw args", 16 + std::mem::size_of_val(&GRASS_DRAW_ARGS) as u64, U::STORAGE | U::INDIRECT | U::COPY_DST | readback);
         let alive = buffer(device, "live particles", PARTICLE_CAP as u64 * 4, U::STORAGE);
         let params = buffer(device, "effects params", std::mem::size_of::<FxParams>() as u64, U::UNIFORM | U::COPY_DST);
-        let grass = buffer(device, "grass", GRASS_CAP as u64 * 16, U::STORAGE);
+        let columns = grass_columns(papinvox_core::res());
+        let grass = buffer(device, "grass and column cache", u64::from(GRASS_CAP + columns * columns) * 16, U::STORAGE | readback);
         Self {
             emit_pipe,
             update_pipe,
@@ -260,6 +292,8 @@ impl Effects {
             grass_at: None,
             grass_sun: None,
             grass_dirty: true,
+            changes: GrassChanges::default(),
+            generation: 0,
             grass_now: false,
             grass_wet: false,
             frames_since_scan: 0,
@@ -346,13 +380,23 @@ impl Effects {
 
     /// The terrain changed: rebuild the grass soon.
     pub fn terrain_changed(&mut self) {
+        self.terrain_changed_as(TerrainChange::Unknown);
+    }
+
+    pub(crate) fn near_changed(&mut self) {
         self.grass_dirty = true;
+        self.changes.near = true;
     }
 
     /// The terrain changed in the way `change` says: dug or built ground
     /// rebuilds the grass on the next frame, water alone within half a
     /// second (a flowing stream does not rebuild it every few frames).
     pub fn terrain_changed_as(&mut self, change: TerrainChange) {
+        self.terrain_patch(change, None);
+    }
+
+    pub(crate) fn terrain_patch(&mut self, change: TerrainChange, bounds: Option<(IVec3, IVec3)>) {
+        self.changes.include(bounds);
         match change {
             TerrainChange::Ground => self.grass_now = true,
             TerrainChange::Unknown => self.grass_dirty = true,
@@ -365,6 +409,7 @@ impl Effects {
         if self.grass_sun.is_none_or(|old| old.dot(direction) < 0.9994) {
             self.grass_sun = Some(direction);
             self.grass_dirty = true;
+            self.changes.sun = true;
         }
     }
 
@@ -406,28 +451,40 @@ impl Effects {
         let cpm = 10.0 * res as f32;
         let spacing = (res / 2).max(1);
         let radius = GRASS_RADIUS_M * cpm;
-        self.frames_since_scan += 1;
+        self.frames_since_scan = self.frames_since_scan.saturating_add(1);
         let moved = self.grass_at.is_none_or(|at| {
             let d = cam - at;
             Vec3::new(d.x, 0.0, d.z).length() > GRASS_RESCAN_M * cpm || d.y.abs() > 3.0 * cpm
         });
-        let scan = grass
-            && (moved
-                || self.grass_now
-                || (self.grass_dirty && self.frames_since_scan >= 6)
-                || (self.grass_wet && self.frames_since_scan >= 30)
-                || self.frames_since_scan >= 240);
+        let scan = grass && (moved || self.grass_now || (self.grass_dirty && self.frames_since_scan >= 6) || (self.grass_wet && self.frames_since_scan >= 30));
         let margin = GRASS_RESCAN_M * cpm;
         let scan_radius = radius + margin;
-        let n = ((2.0 * scan_radius) as i32 / spacing + 2) as u32;
+        let n = grass_columns(res);
+        // Keep the vertical interval fixed between height changes, so
+        // cached columns and newly exposed ones scan exactly the same rows.
+        let last = self.grass_at.filter(|a| (a.y - cam.y).abs() <= 3.0 * cpm);
+        let y = last.map_or(cam.y, |at| at.y);
+        if scan {
+            // Only entries touched in the immediately preceding scan can
+            // survive. Skip a generation to invalidate the whole cache.
+            let skip = self.changes.all || last.is_none();
+            self.generation = self.generation.wrapping_add(1 + u32::from(skip)) & 0x7fff_ffff;
+            if self.generation < 2 {
+                self.generation = 2;
+            }
+        }
+        let flags = u32::from(self.changes.sun) | (u32::from(self.changes.near) << 1);
+        let (lo, hi) = self.changes.bounds.unwrap_or_default();
         let low = |v: f32| ((v - scan_radius).floor() as i32).div_euclid(spacing) * spacing;
         let p = FxParams {
             a: [dt, time, 9.81 * cpm, cpm],
             b: [self.head, self.pending_n, self.pending.len() as u32, PARTICLE_CAP],
             c: [frame.wrapping_mul(2654435761), GRASS_CAP, n, spacing as u32],
-            g: [low(cam.x), (cam.y + 8.0 * cpm) as i32, low(cam.z), (cam.y - 30.0 * cpm) as i32],
+            g: [low(cam.x), (y + 8.0 * cpm) as i32, low(cam.z), (y - 30.0 * cpm) as i32],
             h: [cam.x, cam.y, cam.z, if grass { radius } else { 0.0 }],
-            k: [self.pushers.len().min(MAX_PUSHERS) as u32, margin.ceil() as u32, 0, 0],
+            k: [self.pushers.len().min(MAX_PUSHERS) as u32, margin.ceil() as u32, self.generation, flags],
+            patch_lo: lo.extend(0).to_array(),
+            patch_hi: hi.extend(0).to_array(),
             pushers: {
                 let mut a = [[0.0; 4]; MAX_PUSHERS];
                 for (d, s) in a.iter_mut().zip(&self.pushers) {
@@ -468,7 +525,8 @@ impl Effects {
             }
         }
         if scan {
-            self.grass_at = Some(cam);
+            self.grass_at = Some(cam.with_y(y));
+            self.changes = GrassChanges::default();
             self.grass_dirty = false;
             self.grass_now = false;
             self.grass_wet = false;
@@ -495,6 +553,88 @@ impl Effects {
             rp.set_pipeline(&self.blade_pipe);
             rp.draw_indirect(&self.args, 16);
             rp.draw_indirect(&self.args, 32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Camera, FrameSettings, Renderer};
+    use papinvox_core::{material::ids, raycast::GpuGrid, world::World};
+
+    /// Sort both indirect lists to compare roots, light, height and
+    /// draw distance without depending on GPU invocation order.
+    fn blades(fx: &Effects, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[u32; 4]> {
+        let bytes = u64::from(GRASS_CAP) * 16;
+        let buffer = super::buffer(device, "blade readback", bytes + 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&fx.args, 0, &buffer, 0, 52);
+        enc.copy_buffer_to_buffer(&fx.grass, 0, &buffer, 64, bytes);
+        queue.submit(Some(enc.finish()));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = buffer.slice(..).get_mapped_range();
+        let args: &[u32] = bytemuck::cast_slice(&data[..52]);
+        let all: &[[u32; 4]] = bytemuck::cast_slice(&data[64..]);
+        let mut records = all[..args[5] as usize].to_vec();
+        records.extend_from_slice(&all[all.len() - args[9] as usize..]);
+        records.sort_unstable();
+        records
+    }
+
+    #[test]
+    fn grass_patch_and_moving_window_match_full_gpu_scans() {
+        let Ok((device, queue, _)) = crate::probe::headless_device() else {
+            eprintln!("no GPU adapter for grass scan comparison");
+            return;
+        };
+        let mut world = World::with_chunks(IVec3::new(4, 2, 4));
+        world.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), ids::GRASS);
+        // Two exposed grass roots at the same horizontal coordinate.
+        world.fill_box(IVec3::new(46, 21, 60), IVec3::new(60, 22, 76), ids::GRASS);
+        let mut grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::new(16, 8, 16));
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("grass test"),
+            size: wgpu::Extent3d { width: 96, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let settings = FrameSettings::default();
+        let draw = |r: &mut Renderer, x| {
+            let cam = Camera::look_at(Vec3::new(x, 24., 44.), Vec3::new(60., 8., 60.), 65.);
+            r.render(&device, &queue, &view, &cam, 1.5, &settings, 0);
+            blades(&r.effects, &device, &queue)
+        };
+        let dry = draw(&mut renderer, 42.);
+        assert!(dry.len() > 1000);
+        let mut dirty = vec![];
+        for y in 1..4 {
+            for x in 6..9 {
+                dirty.push(IVec3::new(x, y, 6));
+            }
+        }
+        for (mat, camera) in [(ids::PLANKS, 42.), (ids::AIR, 42.), (ids::PLANKS, 69.), (ids::AIR, 31.)] {
+            world.fill_box(IVec3::new(48, 8, 48), IVec3::new(72, 32, 56), mat);
+            let up = grid.update(&world, &dirty);
+            renderer.apply_upload_as(&device, &queue, &grid, &up, TerrainChange::Ground);
+            let patch = draw(&mut renderer, camera);
+            renderer.effects.terrain_changed_as(TerrainChange::Ground);
+            let full = draw(&mut renderer, camera);
+            assert_eq!(patch.len(), full.len());
+            assert!(patch == full, "stale grass for material {mat}, camera {camera}");
+            if mat == ids::PLANKS {
+                assert!(patch.iter().all(|b| !(48.0..72.0).contains(&f32::from_bits(b[0])) || !(48.0..56.0).contains(&f32::from_bits(b[2]))));
+            } else if camera == 42. {
+                assert!(patch == dry);
+            }
         }
     }
 }

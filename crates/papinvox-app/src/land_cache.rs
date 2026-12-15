@@ -90,7 +90,10 @@ pub fn world(p: &GenParams, generate: impl FnOnce() -> World) -> (World, Option<
     if let Some(w) = store.read("world", key).and_then(|b| cache::world_from_bytes(&b, key)) {
         // the first view's land past the box needs the distant tree
         // models: drawn now, while the engine is made on few cores
-        std::thread::spawn(|| papinvox_core::flora::prepare_far_trees(papinvox_core::res()));
+        if papinvox_core::far::FarLand::new(p).is_some() {
+            let (scene, res) = (p.scene, p.res);
+            std::thread::spawn(move || papinvox_core::flora::prepare_scene_trees(scene, res));
+        }
         let revision = w.revision;
         return (w, Some(LandCache { store, world_key: key, revision, unwritten: None }), true);
     }

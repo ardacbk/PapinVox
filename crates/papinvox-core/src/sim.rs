@@ -530,6 +530,41 @@ impl UndoRuns {
         self.0.iter().flat_map(|r| r.cells().map(move |p| (p, r.old, r.new)))
     }
 
+    // Undo only cells still holding this operation's result. A large
+    // continuous floor needs one comparison per brick row and no
+    // temporary vector of individual voxel coordinates.
+    fn restorable(&self, world: &World) -> Vec<(IVec3, u32, MaterialId)> {
+        use crate::world::{brick_of, cell_index_in_brick, Brick, AIR, BRICK};
+        let mut writes: Vec<(IVec3, u32, MaterialId)> = Vec::with_capacity(self.0.len());
+        let mut add = |start, len, material| {
+            if let Some((p, n, m)) = writes.last_mut() {
+                if *m == material && *p + IVec3::X * (*n as i32) == start {
+                    *n += len;
+                    return;
+                }
+            }
+            writes.push((start, len, material));
+        };
+        for run in &self.0 {
+            for (a, b) in run.segments(BRICK) {
+                let len = (b.x - a.x + 1) as u32;
+                match world.brick(brick_of(a)) {
+                    Some(brick @ (Brick::Packed(_) | Brick::Mixed(_))) => {
+                        let i = cell_index_in_brick(a);
+                        for dx in 0..len {
+                            if brick.get(i + dx as usize) == run.new {
+                                add(a + IVec3::X * dx as i32, 1, run.old);
+                            }
+                        }
+                    }
+                    uniform if uniform.map_or(AIR, |v| v.get(0)) == run.new => add(a, len, run.old),
+                    _ => {}
+                }
+            }
+        }
+        writes
+    }
+
     pub fn bytes(&self) -> usize {
         self.0.len() * std::mem::size_of::<crate::world::CellRun>()
     }
@@ -714,9 +749,8 @@ impl Sim {
                     if !self.world.claim_op(*op_id) {
                         self.counters.commands_duplicate += 1;
                     } else if let Some(runs) = self.history.remove(target) {
-                        let writes: Vec<(IVec3, MaterialId)> =
-                            runs.cells().filter(|(p, _, new)| self.world.material(*p) == *new).map(|(p, old, _)| (p, old)).collect();
-                        let cs = self.world.write_cells(&writes);
+                        let writes = runs.restorable(&self.world);
+                        let cs = self.world.write_runs(&writes);
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
                         // undoing the undo brings the edit back
@@ -915,7 +949,7 @@ impl Sim {
                         self.counters.rejected_no_room += 1;
                     } else if self.world.claim_op(*op_id) {
                         water_us += lap(&mut t);
-                        let cs = self.world.write_cells(&prefab.cells_at(*at));
+                        let cs = self.world.write_runs(&prefab.spans(*at));
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
                         self.history.insert(*op_id, UndoRuns::new(&cs.runs));
@@ -1598,6 +1632,9 @@ impl Sim {
 
 pub fn write_replay(cmds: &[TimedCommand]) -> String {
     let mut s = String::from("# voxel-engine replay v1\n");
+    // Multiple placements of one immutable template share the payload.
+    // Reuse its bytes, leaving the replay text identical and self-contained.
+    let mut encoded = std::collections::HashMap::new();
     for c in cmds {
         let (op_id, shape, material) = match &c.cmd {
             Command::Edit { op_id, shape, material } => (op_id, shape, material),
@@ -1664,13 +1701,21 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
             }
             Command::Stamp { op_id, at, prefab } | Command::Launch { op_id, at, prefab } => {
                 let verb = if matches!(c.cmd, Command::Launch { .. }) { "launch" } else { "stamp" };
-                let z = prefab.size;
-                let runs = prefab.runs();
-                let _ = write!(s, "{} {} {verb} {} {} {} {} {} {} {} {}", c.tick, c.seq, op_id, at.x, at.y, at.z, z.x, z.y, z.z, runs.len());
-                for (n, m) in runs {
-                    let _ = write!(s, " {n} {m}");
+                let _ = write!(s, "{} {} {verb} {} {} {} {} ", c.tick, c.seq, op_id, at.x, at.y, at.z);
+                let id = std::sync::Arc::as_ptr(prefab);
+                if let Some(&(lo, hi)) = encoded.get(&id) {
+                    s.extend_from_within(lo..hi);
+                } else {
+                    let start = s.len();
+                    let z = prefab.size;
+                    let runs = prefab.runs();
+                    let _ = write!(s, "{} {} {} {}", z.x, z.y, z.z, runs.len());
+                    for (n, m) in runs {
+                        let _ = write!(s, " {n} {m}");
+                    }
+                    s.push('\n');
+                    encoded.insert(id, (start, s.len()));
                 }
-                s.push('\n');
                 continue;
             }
         };
@@ -1749,6 +1794,7 @@ pub fn check_save_header(text: &str) -> Result<u32, String> {
 
 pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
     let mut out = vec![];
+    let mut templates = std::collections::HashMap::new();
     for (ln, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1854,19 +1900,26 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             let at = IVec3::new(n(4)? as i32, n(5)? as i32, n(6)? as i32);
             let size = IVec3::new(n(7)? as i32, n(8)? as i32, n(9)? as i32);
             let count = n(10)? as usize;
-            if t.len() != 11 + 2 * count {
+            if count > t.len() || t.len() != 11 + 2 * count {
                 return Err(err("stamp: wrong number of runs"));
             }
             let runs: Vec<(u32, MaterialId)> = (0..count).map(|k| Ok((n(11 + 2 * k)? as u32, n(12 + 2 * k)? as MaterialId))).collect::<Result<_, String>>()?;
-            let prefab = crate::prefab::Prefab::from_runs(size, &runs).map_err(|e| err(&e))?;
+            // Recover sharing on load. Only retain keys whose run lists
+            // cost less than the dense payload of the template.
+            let key = (size, runs);
+            let prefab: std::sync::Arc<crate::prefab::Prefab> = if let Some(p) = templates.get(&key) {
+                std::sync::Arc::clone(p)
+            } else {
+                let p = std::sync::Arc::new(crate::prefab::Prefab::from_runs(size, &key.1).map_err(|e| err(&e))?);
+                if count < p.cells.len() / 4 {
+                    templates.insert(key, p.clone());
+                }
+                p
+            };
             out.push(TimedCommand {
                 tick: n(0)? as u64,
                 seq: n(1)? as u32,
-                cmd: if t[2] == "launch" {
-                    Command::Launch { op_id: n(3)? as u64, at, prefab: prefab.into() }
-                } else {
-                    Command::Stamp { op_id: n(3)? as u64, at, prefab: prefab.into() }
-                },
+                cmd: if t[2] == "launch" { Command::Launch { op_id: n(3)? as u64, at, prefab } } else { Command::Stamp { op_id: n(3)? as u64, at, prefab } },
             });
             continue;
         }
@@ -2273,6 +2326,47 @@ mod tests {
         let cell_bytes = cs.cells().count() * std::mem::size_of::<(IVec3, MaterialId, MaterialId)>();
         println!("undo: {} cells, {cell_bytes} bytes as cells, {} as runs", cs.cells().count(), runs.bytes());
         assert!(runs.bytes() * 4 < cell_bytes);
+    }
+
+    #[test]
+    fn undo_skips_later_changes_across_brick_and_chunk_boundaries() {
+        use crate::material::ids::*;
+        let mut w = World::new();
+        let min = IVec3::new(-39, 8, 8);
+        let max = IVec3::new(71, 17, 23);
+        w.fill_box(min, max, DIRT);
+        let (_, cs) = w.apply_edit(1, EditShape::Box { min, max }, PLANKS);
+        w.apply_edit(2, EditShape::Sphere { center: IVec3::new(-2, 11, 13), radius: 8.2 }, STONE);
+        w.compact_all();
+        w.set_raw(IVec3::new(35, 11, 13), GRASS);
+        let undo = UndoRuns::new(&cs.runs);
+        let cells: Vec<_> = undo.cells().filter(|(p, _, m)| w.material(*p) == *m).map(|(p, old, _)| (p, old)).collect();
+        assert!(cells.len() < cs.cells().count() && cells.len() > 10000);
+        assert_eq!(undo.restorable(&w), World::cell_runs(&cells));
+    }
+
+    #[test]
+    fn repeated_stamp_replays_restore_shared_templates() {
+        use std::sync::Arc;
+        let mut prefab = crate::prefab::Prefab::new(IVec3::new(20, 2, 20));
+        prefab.fill_box(IVec3::ZERO, prefab.size, crate::material::ids::PLANKS);
+        let prefab = Arc::new(prefab);
+        let commands: Vec<_> = (0..24)
+            .map(|i| TimedCommand { tick: i, seq: 0, cmd: Command::Stamp { op_id: i + 1, at: IVec3::X * (i as i32 * 20), prefab: prefab.clone() } })
+            .collect();
+        let text = write_replay(&commands);
+        let copy = parse_replay(&text).unwrap();
+        assert_eq!(copy, commands);
+        assert_eq!(write_replay(&copy), text);
+        let stamps: Vec<_> = copy
+            .iter()
+            .filter_map(|c| match &c.cmd {
+                Command::Stamp { prefab, .. } => Some(prefab),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stamps.len(), commands.len());
+        assert!(stamps.iter().all(|p| Arc::ptr_eq(p, stamps[0])));
     }
 
     /// Undo restores exactly the previous content, is idempotent, and replays.

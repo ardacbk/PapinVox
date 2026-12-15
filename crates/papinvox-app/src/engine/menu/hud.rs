@@ -1,5 +1,6 @@
 //! The field belt and the current tool share the same bindings. All world
 //! markers use the same voxel coordinates as the commands behind them.
+use super::super::fieldwork::building::{Kit, Part, PARTS};
 use super::*;
 use papinvox_core::{field, res};
 
@@ -58,12 +59,16 @@ impl Engine {
                 let keys = [(key(self, action::DIG), "Throw"), (key(self, action::PICK_UP), "Drop"), ("Wheel".into(), "Distance")];
                 c.ribbon(sw / 2, sh - 30, &keys);
             } else {
-                if self.controls.sculpting {
+                if self.controls.sculpting && tool != Tool::Modules {
                     self.strap(&mut c, sw, sh);
                 } else if tool.uses_material() {
                     self.belt(&mut c, sw, sh);
                 }
-                self.implement(&mut c, sw, sh);
+                if tool == Tool::Modules {
+                    self.kit_hud(&mut c, sw, sh);
+                } else {
+                    self.implement(&mut c, sw, sh);
+                }
             }
         }
         self.ui = ui;
@@ -122,6 +127,144 @@ impl Engine {
             let [kx, ky, _, _] = c.bounds([px + 2, py + 2, 0, 0]);
             c.ui.label(kx, ky, (c.unit * 0.65).round().max(1.), if active { GOLD } else { LIGHT }, &key(self, action::MATERIALS[i]), false);
         }
+    }
+
+    fn kit_hud(&self, c: &mut Canvas, sw: i32, sh: i32) {
+        let kit = &self.field.kit;
+        let targeting = self.kit_targeting();
+        let index = kit.target.map_or(kit.index, |t| t.0);
+        let (part, name) = PARTS[index];
+        let (angle, cm, locked) = kit.adjustment();
+        let cx = sw / 2;
+        let page = Kit::page(index);
+        let stride = ((sw - 16) / page.len() as i32).clamp(18, 26);
+        let width = stride * page.len() as i32;
+        let x = cx - width / 2;
+        let y = sh - 54;
+        let fault = kit.reason.filter(|_| targeting || !kit.detail());
+        let accent = if fault.is_some() { CORAL } else { GOLD };
+        let (stock, finish) = kit.target_stock().unwrap_or_else(|| (kit.stock(), kit.finish()));
+        let material = if kit.detail() && kit.target.is_none() { material_name(stock) } else { finish.into() };
+        let mode = if kit.replacing {
+            "Refit"
+        } else if self.unsnapped() {
+            "Free aim"
+        } else if locked {
+            "Level lock"
+        } else if kit.locked_edge() {
+            "Axis lock"
+        } else {
+            "Grid"
+        };
+        let detail = if targeting {
+            c.lang.text("Dismantle").into()
+        } else if let Some((nx, nz)) = kit.dimensions {
+            format!("{} x {} m", 2 * nx, 2 * nz)
+        } else if kit.detail() {
+            format!("{:.2} cm", 100. * papinvox_core::voxel_size_m())
+        } else {
+            let lift = if cm == 0 { String::new() } else { format!("  {cm:+} cm") };
+            if part == Part::Post {
+                format!("{}{lift}", c.lang.text(mode))
+            } else {
+                format!("{}  {angle}°{lift}", c.lang.text(mode))
+            }
+        };
+
+        // Keep the selected part, stock and snap mode on one line.
+        c.rect([x - 2, y - 23, width + 4, 52], fade(INK, 0.94));
+        c.rect([x, y - 21, width, 18], fade(DARK, 0.92));
+        c.rect([x, y - 21, 2, 18], accent);
+        c.bold(x + 7, y - 16, 1, name, LIGHT);
+        let start = x + 15 + Ui::label_width(c.lang.text(name), true);
+        let end = x + width - 14 - Ui::label_width(&detail, false);
+        let stock_w = 19 + Ui::label_width(c.lang.text(&material), false);
+        if end - start >= 16 {
+            let icon = (cx - stock_w / 2).clamp(start, (end - stock_w).max(start));
+            c.cube(icon, y - 19, 7, stock);
+            if end - icon >= 44 {
+                c.text(icon + 19, y - 16, 1, &fit(c.lang.text(&material), end - icon - 19, false), PAPER);
+            }
+        }
+        c.right(x + width - 6, y - 16, &detail, if locked { MINT } else { MUTED });
+        let unbound = |k| self.bindings.action_for(Binding::Key(k)).is_none();
+        if !targeting && sw >= width + 84 && unbound(KeyCode::KeyV) {
+            let bx = x + width + 2;
+            c.rect([bx, y - 21, 37, 18], fade(INK, 0.94));
+            c.bold(bx + 4, y - 16, 1, "V", GOLD);
+            c.text(bx + 15, y - 16, 1, if page.start == 0 { "1/2" } else { "2/2" }, LIGHT);
+        }
+        for (i, &(piece, _)) in PARTS[page.clone()].iter().enumerate() {
+            let selected = i + page.start == index;
+            let left = x + i as i32 * stride;
+            let px = left + stride / 2;
+            let top = y - i32::from(selected) * 2;
+            c.rect([left, top, stride - 1, 27], if selected { accent } else { DARK });
+            c.rect([left + 1, top + 1, stride - 3, 24], if selected { rgb(0x57422c) } else { rgb(0x15383c) });
+            c.part_icon(px - 8, top + 1, piece);
+            let binding = match i {
+                0..=8 => action::MATERIALS[i],
+                9 => action::BRUSH_SMALLER,
+                _ => action::BRUSH_LARGER,
+            };
+            let label = fit(&key(self, binding), stride - 2, false);
+            c.centre(px - 1, top + 17, &label, if selected { LIGHT } else { MUTED });
+        }
+        if targeting {
+            c.note(cx, y - 43, fault.unwrap_or("Release X to cancel"), if fault.is_some() { CORAL } else { PAPER });
+            c.ribbon(cx, sh - 22, &[(key(self, action::DIG), "Dismantle"), (key(self, action::PICK_MATERIAL), "Match part")]);
+            return;
+        }
+        if kit.spanning() {
+            let caption = kit.dimensions.map(|(nx, nz)| format!("{}  x{}", c.lang.text("Span"), nx * nz));
+            c.note(cx, y - 43, fault.or(caption.as_deref()).unwrap_or("Aim at a surface"), if fault.is_some() { CORAL } else { MINT });
+            c.ribbon(
+                cx,
+                sh - 22,
+                &[(key(self, action::DIG), "Place all"), (key(self, action::BUILD), "Cancel"), (key(self, action::PICK_MATERIAL), "Material")],
+            );
+            return;
+        }
+        let hint = match part {
+            Part::Detail => "Hold to carve   MMB: sample",
+            Part::Gable => "Shift+RMB: mirror",
+            _ if kit.replacing => "Refit wall   Release Shift to cancel",
+            Part::Wall | Part::Door | Part::Window if !self.unsnapped() && cm == 0 && !kit.locked_edge() => "Shift: refit wall   Alt: free",
+            Part::Floor if locked => "Hold to lay   Shift+RMB: reset level",
+            _ if kit.locked_edge() => "Shift+RMB: follow nearest edge",
+            _ => "Shift+wheel: lift   Alt: free",
+        };
+        if let Some(why) = fault {
+            c.note(cx, y - 43, why, CORAL);
+        } else if self.sim.tick < self.menu.hint_until || kit.detail() || kit.gable() || kit.replacing || locked || cm != 0 {
+            c.note(cx, y - 43, hint, PAPER);
+        }
+        let (left, right, middle) = if kit.detail() {
+            ("Dig", "Place", "Sample")
+        } else if kit.replacing {
+            ("Refit", "Reset", "Material")
+        } else {
+            ("Place", "Rotate", "Material")
+        };
+        let mut inputs = vec![(key(self, action::DIG), left)];
+        if part != Part::Post && !kit.replacing {
+            inputs.push((key(self, action::BUILD), right));
+        }
+        if !matches!(part, Part::Post | Part::Beam) && sw >= 314 {
+            inputs.push((key(self, action::PICK_MATERIAL), middle));
+        }
+        if sw >= 420 && part.spans() && unbound(KeyCode::KeyZ) {
+            inputs.push(("Z".into(), "Span"));
+        } else if sw >= 420 {
+            inputs.push(("Wheel".into(), "Piece"));
+        }
+        if sw >= 530 && unbound(KeyCode::KeyV) {
+            inputs.push(("V".into(), "Parts"));
+        }
+        if sw >= 480 && self.bindings.action_for(Binding::Key(KeyCode::KeyX)).is_none() {
+            inputs.push(("X".into(), "Dismantle"));
+        }
+        c.ribbon(cx, sh - 22, &inputs);
     }
 
     fn implement(&self, c: &mut Canvas, sw: i32, sh: i32) {
@@ -366,6 +509,7 @@ impl Engine {
                     self.footprint(cell, r, MINT);
                 }
             }
+            Tool::Modules => self.kit_preview(),
             Tool::Bridge => {
                 if let Some(from) = self.field.bridge {
                     let s = IVec3::splat(res());
@@ -451,7 +595,7 @@ impl Menu {
         c.right(250, 14, "B  /  Esc", if close { LIGHT } else { GOLD });
         c.rect([12, 34, 240, 1], LINE);
         c.rect([131, 43, 1, 224], LINE);
-        for (i, t) in FIELD.iter().copied().chain([Tool::Glow, Tool::Lantern]).chain(WORKSHOP.iter().copied()).enumerate() {
+        for (i, t) in FIELD.iter().copied().chain([Tool::Glow, Tool::Lantern, Tool::Modules]).chain(WORKSHOP.iter().copied()).enumerate() {
             let x = 5 + 127 * (i / 10) as i32;
             let y = 40 + 23 * (i % 10) as i32;
             let hot = self.register(&c, [x, y, 124, 23], Action::Equip(t));

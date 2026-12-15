@@ -34,7 +34,7 @@
 //! an angle to the grid so the repeat does not line up with it),
 //! `chips(p, size)` (a random value per angular fragment, never repeating),
 //! `seams(p, size)` (0 on the border between fragments, rising inwards),
-//! `checker(p, size)`, `hash(p)`, `gradient(name, s)`, `hsv(h, s, v)`,
+//! `checker(p, size)`, `flecks(p, size)` (filtered grains), `hash(p)`, `gradient(name, s)`, `hsv(h, s, v)`,
 //! `vec3(…)`/`rgb(…)`, `mix`, `clamp`, `smoothstep`, `step`, `min`, `max`,
 //! `pow`, `dot`, `length`, `sin`, `cos`, `abs`, `fract`, `floor`, `sqrt`,
 //! `exp`, and `.x .y .z`.
@@ -411,7 +411,7 @@ impl Parser {
         };
         let c = |i: usize| args[i].code.clone();
         Ok(match name {
-            "noise" | "checker" => {
+            "noise" | "checker" | "flecks" => {
                 want(2)?;
                 is(0, Ty::V, "the position")?;
                 is(1, Ty::F, "the size")?;

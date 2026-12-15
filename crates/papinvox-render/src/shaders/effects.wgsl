@@ -34,7 +34,9 @@ struct FxParams {
     c: vec4<u32>,    // x = frame seed, y = grass capacity, z = grass columns across, w = column spacing (cells)
     g: vec4<i32>,    // grass: x, z = low corner column (grid-local), y = scan top, w = scan bottom
     h: vec4<f32>,    // grass: xyz = scan centre (grid-local), w = radius (cells)
-    k: vec4<u32>,    // x = pusher count, y = grass scan margin in cells
+    k: vec4<u32>,    // pusher count, scan margin, cache generation, refresh flags
+    patch_lo: vec4<i32>,
+    patch_hi: vec4<i32>,
     // things bending the grass aside: xyz grid-local, w = radius (cells)
     pushers: array<vec4<f32>, 16>,
 };
@@ -45,7 +47,10 @@ struct FxParams {
 @group(0) @binding(12) var<storage, read_write> draw_args: array<atomic<u32>>;
 @group(0) @binding(13) var<storage, read_write> alive: array<u32>;
 @group(0) @binding(14) var<uniform> F: FxParams;
-@group(0) @binding(15) var<storage, read_write> grass: array<vec4<f32>>;
+// The draw records are four floats. The tail of the same buffer holds
+// the last scan's integer world column, root height and generation tag.
+@group(0) @binding(15) var<storage, read_write> grass: array<vec4<u32>>;
+const GRASS_EMPTY: u32 = 0x80000000u;
 
 const K_SPRAY: u32 = 0u;
 const K_FOAM: u32 = 1u;
@@ -54,6 +59,7 @@ const K_DEBRIS: u32 = 3u;
 const K_MOTE: u32 = 4u;
 const K_RAIN: u32 = 5u;
 const K_LEAF: u32 = 6u;
+const K_SNOW: u32 = 8u;
 const K_BANK: u32 = 7u;
 const MAT_GRASS: u32 = 3u;
 // palette w: material flags (papinvox_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
@@ -108,6 +114,14 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     p.vel = v;
     p.life = mix(e.life0, e.life1, rnd(&s));
     p.info = (e.info & 0xFFFFu) | ((s >> 16u) << 16u);
+    // Reject sheltered spawns once, including inside a building. Drifting
+    // flakes subsequently use only a point lookup for ground contact.
+    if (kind_of(p.info) == K_SNOW) {
+        if (cold_belt(pos.xz) < rnd(&s) || open_column(pos) == 0.0) { p.life = 0.0; }
+        if (P.lod_head.y == 1 && (any(pos.xz < vec2<f32>(0.0)) || any(pos.xz >= vec2<f32>(P.grid_dims.xz*8)))) {
+            if (near_open_column(pos) == 0.0) { p.life = 0.0; }
+        }
+    }
     particles[(F.b.x + i) % F.b.w] = p;
 }
 
@@ -225,6 +239,13 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         p.pos += p.vel * dt;
         let m = world_mat(p.pos);
         if (m == MAT_WATER || blocks_ray(m) || p.pos.y < 0.0) { dead = true; }
+    } else if (!dead && k == K_SNOW) {
+        let phase = t*(1.4+shade) + f32(seed);
+        p.pos += (p.vel + vec3<f32>(cos(phase),0.11*sin(phase),sin(phase*1.3)) * (0.28*cpm))*dt;
+        let c = vec3<i32>(floor(p.pos));
+        if (P.lod_head.y == 1 && (any(c < vec3<i32>(0)) || any(c >= P.grid_dims.xyz*8))) {
+            dead = lod_mat(0,c-P.lod[0].xyz) != 0u;
+        } else { dead = world_mat(p.pos) != 0u; }
     } else if (!dead && k == K_LEAF) {
         let phase = t * 3.0 + f32(seed);
         let flutter = vec3<f32>(cos(phase), 0.22 * sin(phase), sin(phase * 1.3));
@@ -247,15 +268,18 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // `near`: the root is on the far land round the eye (level 0), not in the grid.
-fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool) {
-    if (atomicAdd(&draw_args[12], 1u) >= F.c.y) { return; }
-    // sun visibility from just above the ground
+fn grass_light(root: vec3<f32>, near: bool) -> u32 {
+    // Sun visibility from just above the ground.
     let sun = normalize(P.sun_dir.xyz);
     let lift = root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5;
     var shaded: bool;
     if (near) { shaded = lod_occluded(lift, sun, 0, u32(P.grid_dims.w) / 2u); }
     else { shaded = trace(lift, sun, u32(P.grid_dims.w) / 2u).hit || land_occluded(lift, sun, u32(P.grid_dims.w) / 2u); }
-    let lit = select(1u, 0u, shaded);
+    return select(1u, 0u, shaded);
+}
+
+fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32) {
+    if (atomicAdd(&draw_args[12], 1u) >= F.c.y) { return; }
     // Near and far draw lists grow from opposite ends of the same allocation.
     // Allow for camera movement before the next scan when picking the list.
     var slot: u32;
@@ -264,21 +288,28 @@ fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool) {
     } else {
         slot = atomicAdd(&draw_args[5], 1u);
     }
-    // w: height (1/16 cells, 12 bits) << 12 | lit << 11 | draw distance (11 bits)
-    grass[slot] = vec4<f32>(root, f32((hq << 12u) | (lit << 11u) | reach));
+    // w: meadow colour (4 bits), height (8 bits), sun (1 bit), reach (11 bits)
+    grass[slot] = bitcast<vec4<u32>>(vec4<f32>(root, f32((hq << 12u) | (lit << 11u) | reach)));
+}
+
+fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool, cache: u32) {
+    let lit = grass_light(root, near);
+    // Multiple grass surfaces in one column (a ledge over grass) are
+    // uncommon. Leave the tag invalid and rescan those columns in full.
+    let first = grass[cache].y == GRASS_EMPTY;
+    grass[cache].y = bitcast<u32>(i32(root.y));
+    grass[cache].w = select(0u, (F.k.z << 1u) | lit, first);
+    append_blade(root, d, reach, hq, lit);
 }
 
 // A column of the grass window past the fine grid, on the far land in fine
 // cells round the eye (level 0 when lod_head.y is 1): the same scan.
-fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, s: ptr<function, u32>) {
+fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, hq: u32, cache: u32) {
     let o = vec3<i32>(P.lod[0].xyz);
     let bd = P.lod[1].xyz;
     let cx = x - o.x;
     let cz = z - o.z;
     if (cx < 0 || cz < 0 || cx >= bd.x * 8 || cz >= bd.z * 8) { return; }
-    let dm = f32(P.resolution.w);
-    let h = dm * (0.5 + 0.65 * rnd(s) * rnd(s));
-    let hq = u32(clamp(h * 16.0, 1.0, 4095.0));
     var y = min(F.g.y - o.y, bd.y * 8 - 1);
     let above = lod_mat(0, vec3<i32>(cx, y + 1, cz));
     var open = above == 0u || (u32(palette[above].w) & MAT_FLAG_FOLIAGE) != 0u;
@@ -289,7 +320,7 @@ fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, s: ptr<functi
         if (e == 0u) { y = b.y * 8 - 1; open = true; continue; }
         let mat = lod_cell(0, e, c - b * 8);
         let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-        if (mat == MAT_GRASS && open) { emit_grass(vec3<f32>(base.x, f32(y + o.y + 1), base.y), d, reach, hq, true); }
+        if (mat == MAT_GRASS && open) { emit_grass(vec3<f32>(base.x, f32(y + o.y + 1), base.y), d, reach, hq, true, cache); }
         open = through;
         if ((e & UNIFORM_BIT) != 0u) { y = b.y * 8 - 1; } else { y -= 1; }
     }
@@ -310,6 +341,16 @@ fn brick_without_grass(entry: u32) -> bool {
         if (((pool[base + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == MAT_GRASS) { return false; }
     }
     return true;
+}
+
+// Sample once per candidate, not at every vertex of the blade. Two
+// overlapping scales keep neighbouring stems together in small tufts.
+fn meadow_patch(q: vec2<f32>) -> f32 {
+    let p = vec2<i32>(floor(q));
+    let f = smoothstep(vec2<f32>(0.0), vec2<f32>(1.0), fract(q));
+    let k = bitcast<u32>(p.x) * 73856093u + bitcast<u32>(p.y) * 19349663u;
+    let u = vec4<f32>(f32(pcg(k)), f32(pcg(k + 73856093u)), f32(pcg(k + 19349663u)), f32(pcg(k + 93205756u))) * (1.0 / 4294967296.0);
+    return mix(mix(u.x, u.y, f.x), mix(u.z, u.w, f.x), f.y);
 }
 
 // One column of the grass window: find the ground from above; on grass, a
@@ -338,16 +379,53 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let reach = u32(mix(1.0 / 3.0, 1.0, rank2 * rank2) * 2047.0);
     if (d > radius * f32(reach) / 2047.0 + f32(F.k.y)) { return; }
     let dims = P.grid_dims.xyz;
-    if (x < 0 || z < 0 || x >= dims.x * 8 || z >= dims.z * 8) {
-        if (P.lod_head.y == 1) { grass_near(x, z, base, d, reach, &s); }
+    let near = x < 0 || z < 0 || x >= dims.x * 8 || z >= dims.z * 8;
+    if (near && P.lod_head.y != 1) { return; }
+    let dm = f32(P.resolution.w);
+    let site = base / dm;
+    let meadow = meadow_patch(site * 0.065);
+    let tuft = meadow_patch(site * 0.43 + vec2<f32>(23.0, -27.0));
+    let fleck = rnd(&s);
+    let ear = fleck > 0.92 && tuft > 0.56 && meadow > 0.48;
+    let h = dm * (0.23 + tuft * 0.68 + 0.41 * rnd(&s) + select(0.0,0.27,ear));
+    let tone = clamp(0.54 * meadow + 0.29 * tuft + 0.17 * fleck,0.0,1.0);
+    let hue = select(u32(round(14.0 * tone)), 15u, ear);
+    let hq = (hue << 8u) | u32(clamp(h * 16.0, 8.1, 255.0));
+
+    // A translated n by n scan owns every slot exactly once, including
+    // across negative coordinates. World tags reject wrapped columns.
+    let rem = (col / sp) % i32(n);
+    let tile = vec2<u32>(select(rem, rem + vec2<i32>(i32(n)), rem < vec2<i32>(0)));
+    let cache = F.c.y + tile.x + tile.y * n;
+    let old = grass[cache];
+    let coord = vec2<u32>(u32(x), u32(z));
+    let tag = F.k.z << 1u;
+    let lo = F.patch_lo.xyz;
+    let hi = F.patch_hi.xyz;
+    let edited = x >= lo.x && x < hi.x && z >= lo.z && z < hi.z;
+    if (!edited && (old.w >> 1u) == F.k.z - 1u && all(old.xz == coord) && (!near || (F.k.w & 2u) == 0u)) {
+        var lit = old.w & 1u;
+        if (old.y != GRASS_EMPTY) {
+            let root = vec3<f32>(base.x, f32(bitcast<i32>(old.y)), base.y);
+            // A tall new wall can darken untouched ground. Retest the
+            // cached blade if its shadow ray crosses any changed brick.
+            let sun = normalize(P.sun_dir.xyz);
+            let lift = root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5;
+            let changed = hi.x > lo.x && aabb_enter(lift, 1.0 / sun, vec3<f32>(lo), vec3<f32>(hi)) < INF;
+            if ((F.k.w & 1u) != 0u || changed) { lit = grass_light(root, near); }
+            append_blade(root, d, reach, hq, lit);
+        }
+        grass[cache].w = tag | lit;
+        return;
+    }
+    grass[cache] = vec4<u32>(coord.x, GRASS_EMPTY, coord.y, tag);
+    if (near) {
+        grass_near(x, z, base, d, reach, hq, cache);
         return;
     }
     // An overhang and the ground below can both grow grass. Visit each
     // exposed surface in the window, skipping homogeneous spans at once.
     var y = min(F.g.y, dims.y * 8 - 1);
-    let dm = f32(P.resolution.w);
-    let h = dm * (0.5 + 0.65 * rnd(&s) * rnd(&s));
-    let hq = u32(clamp(h * 16.0, 1.0, 4095.0));
     let above = mat_at(vec3<i32>(x, y + 1, z), dims, 0u);
     var open = above == 0u || (u32(palette[above].w) & MAT_FLAG_FOLIAGE) != 0u;
     while (y >= max(F.g.w, 0)) {
@@ -367,7 +445,7 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let mat = cell_mat(e, c - b * 8);
         let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-        if (mat == MAT_GRASS && open) { emit_grass(vec3<f32>(base.x, f32(y + 1), base.y), d, reach, hq, false); }
+        if (mat == MAT_GRASS && open) { emit_grass(vec3<f32>(base.x, f32(y + 1), base.y), d, reach, hq, false, cache); }
         open = through;
         if ((ge & UNIFORM_BIT) != 0u) { y = (b.y / 4) * 32 - 1; }
         else if ((e & UNIFORM_BIT) != 0u) { y = b.y * 8 - 1; }

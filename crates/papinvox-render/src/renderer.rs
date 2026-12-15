@@ -13,6 +13,7 @@ pub struct UploadStats {
 pub struct Renderer {
     timer: Option<GpuTimer>,
     ui_pass: ui::UiPass,
+    blueprint: blueprint::BlueprintPass,
     trace_pipeline: ScenePipelines,
     sky_pipeline: ScenePipelines,
     sky_samples: wgpu::Buffer,
@@ -135,8 +136,10 @@ impl Renderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, grid: &GpuGrid, size: (u32, u32)) -> Self {
         let default_looks = looks::compile(looks::DEFAULT_LOOKS, &material_keys(), papinvox_core::res()).expect("the shipped appearance recipes compile");
         let trace_src = trace_source(&default_looks);
-        let trace_mod =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(trace_src.as_str().into()) });
+        let trace_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("trace"),
+            source: wgpu::ShaderSource::Wgsl(blueprint::source(&trace_src).into()),
+        });
         let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
 
         let trace_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -381,6 +384,7 @@ impl Renderer {
         Self {
             timer: GpuTimer::new(device, queue),
             ui_pass: ui::UiPass::new(device, queue, surface_format),
+            blueprint: blueprint::BlueprintPass::new(device, surface_format, &trace_mod, &scene_depth_view, &params_buf, &palette_buf, &look),
             trace_pipeline,
             sky_pipeline,
             sky_samples,
@@ -497,7 +501,7 @@ impl Renderer {
     /// returned. Returns (recipes, gradients) on success.
     pub fn set_looks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, src: &str) -> Result<(usize, usize), String> {
         let l = looks::compile(src, &material_keys(), papinvox_core::res()).map_err(|e| e.to_string())?;
-        let src = trace_source(&l);
+        let src = blueprint::source(&trace_source(&l));
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -506,10 +510,12 @@ impl Renderer {
             push_constant_ranges: &[],
         });
         let pipeline = ScenePipelines::new(device, &pl, &module, "main");
+        let guide = self.blueprint.recompile(device, &module);
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("shader: {e}"));
         }
         self.trace_pipeline = pipeline;
+        self.blueprint.pipeline = guide;
         let count = l.count;
         self.look.current = l;
         self.look.generation += 1;
@@ -593,6 +599,7 @@ impl Renderer {
         self.internal_size = internal;
         (self.hdr_tex, self.hdr_view) = make_hdr(device, self.internal_size.0, self.internal_size.1);
         self.scene_depth_view = make_scene_depth(device, self.internal_size);
+        self.blueprint.resize(device, &self.scene_depth_view, &self.params_buf, &self.palette_buf, &self.look);
         self.sky_samples = sky_buffer(device, self.internal_size);
         self.zbuf_view = make_zbuf(device, self.internal_size);
         self.rebind(device);
@@ -614,7 +621,7 @@ impl Renderer {
     pub fn apply_upload_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload, change: TerrainChange) {
         let mut bytes = 0u64;
         if !up.index_entries.is_empty() || (!up.bodies_changed && !up.pool_ranges.is_empty()) {
-            self.effects.terrain_changed_as(change);
+            self.effects.terrain_patch(change, up.terrain_bounds);
             self.reflect.terrain_changed(up.terrain_bounds);
         }
         if grid.pool_words() > self.pool_capacity_words {
@@ -763,7 +770,7 @@ impl Renderer {
         let old = std::mem::replace(&mut self.near, self.near_pending.take().unwrap().0);
         self.near_spare = Some(old.buf);
         self.rebind(device);
-        self.effects.terrain_changed(); // its grass
+        self.effects.near_changed();
         self.reflect.land_changed();
         false
     }
@@ -778,7 +785,8 @@ impl Renderer {
     /// the grass growing on the near land follows it.
     pub fn apply_near_upload_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &papinvox_core::lod::Level, up: &Upload, change: TerrainChange) {
         if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
-            self.effects.terrain_changed_as(change);
+            let delta = near.grid.origin_brick * papinvox_core::world::BRICK - self.grid_origin_cells;
+            self.effects.terrain_patch(change, up.terrain_bounds.map(|(lo, hi)| (lo + delta, hi + delta)));
             self.reflect.land_changed();
         }
         let fits = match &self.near_pending {
@@ -993,6 +1001,7 @@ impl Renderer {
         let (f, r, u) = cam.basis();
         let o = cam.pos - self.grid_origin_cells.as_vec3();
         let taa_on = s.taa && s.debug_mode == 0;
+        let detail_scale = if taa_on { (self.internal_size.1 as f32 / self.output_size.1.max(1) as f32).clamp(0.5, 1.0) } else { 1.0 };
         // upscaling needs more sample positions per traced pixel
         let cycle = if self.internal_size == self.output_size { 8 } else { 16 };
         let (jx, jy) = if taa_on { taa_jitter(frame, cycle) } else { (0.0, 0.0) };
@@ -1005,10 +1014,11 @@ impl Renderer {
             None => ([0; 4], [0, 0, 0, s.brush_radius]),
         };
         let (key_dir, key_col, night) = key_light(s.sun_dir);
-        let rain = s.rain.clamp(0.0, 1.0);
+        let rain = s.liquid_rain();
         // rain comes with an overcast sky
-        let key_col = key_col * (1.0 - 0.75 * rain);
-        let cover = s.clouds.clamp(0.0, 1.0).max(rain * 0.9);
+        let overcast = rain.max(s.snow[1].clamp(0., 1.) * 0.68);
+        let key_col = key_col * (1.0 - 0.75 * overcast);
+        let cover = s.clouds.clamp(0.0, 1.0).max(overcast * 0.9);
         let sun = s.sun_dir.normalize_or(Vec3::Y);
         let drift = s.wind * s.time;
         // the highlighted object: its mask uploaded when it changes
@@ -1036,13 +1046,19 @@ impl Renderer {
             sky: [sun.x, sun.y, sun.z, cover],
             lights: [lr.dims.x, lr.dims.y, lr.dims.z, if s.glow_lights { lr.count as i32 } else { 0 }],
             lights_f: [lr.cell, drift.x, drift.y, rain],
+            snow: [
+                s.snow[0].clamp(0., 1.),
+                s.snow[2],
+                self.grid_origin_cells.x as f32 * papinvox_core::voxel_size_m(),
+                self.grid_origin_cells.z as f32 * papinvox_core::voxel_size_m(),
+            ],
             sway: [0.5 * s.sway.clamp(0.0, 1.0) * (1.0 + 0.5 * rain), s.sway.clamp(0.0, 1.0), wind_dir.x, wind_dir.y],
             object,
             object_size,
             cam_pos: [o.x, o.y, o.z, (cam.fov_y * 0.5).tan()],
             cam_fwd: [f.x, f.y, f.z, aspect],
             cam_right: [r.x, r.y, r.z, sky_stride(self.internal_size.1) as f32],
-            cam_up: [u.x, u.y, u.z, 0.0],
+            cam_up: [u.x, u.y, u.z, s.snow[1].clamp(0., 1.)],
             sun_dir: [key_dir.x, key_dir.y, key_dir.z, s.time],
             grid_dims: [self.grid_dims.x, self.grid_dims.y, self.grid_dims.z, s.max_steps],
             misc: [s.debug_mode, s.shadows as i32, s.ao as i32, self.body_count as i32],
@@ -1069,7 +1085,7 @@ impl Renderer {
                 (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, 0, 0],
             },
             lights_o: [lr.origin.x as f32, lr.origin.y as f32, lr.origin.z as f32, 0.0],
-            lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, 0.0, 0.0],
+            lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, detail_scale, 0.0],
             lod: {
                 // the near land first, as level 0, then the coarse levels
                 let mut rows = [[0; 4]; 3 * (papinvox_core::lod::MAX_LEVELS + 1)];
@@ -1272,7 +1288,7 @@ impl Renderer {
     /// Draw on-screen text and panels over the frame just rendered into
     /// `target` (call after [`Renderer::render`]).
     pub fn draw_ui(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, ui: &ui::Ui) {
-        self.ui_pass.draw(device, queue, target, self.output_size, ui);
+        self.ui_pass.draw_overlay(device, queue, target, self.output_size, ui, Some(&self.blueprint));
     }
 
     /// GPU time per pass of the last rendered frame. Blocks until the GPU has

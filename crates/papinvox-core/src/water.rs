@@ -870,6 +870,12 @@ impl Water {
 
     /// Pre-check: can these cells become solid without destroying water?
     pub fn can_fill(&mut self, world: &World, shape: &EditShape) -> bool {
+        // A dry placement cannot displace any water. Check coarse bounds
+        // before counting the open fine cells under every row of a stamp.
+        let (lo, hi) = shape.bounds();
+        if lo.cmpge(hi).any() || !self.near_water(wcell(lo), wcell(hi - IVec3::ONE)) {
+            return true;
+        }
         let excess = self.excess_if_solid(world, shape);
         if excess.is_empty() {
             return true;

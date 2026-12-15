@@ -102,12 +102,16 @@ pub mod ids {
     pub const FLOWER_ORANGE: MaterialId = 43;
     // catalog 9: the pale wood that a blow of the axe lays bare
     pub const HEARTWOOD: MaterialId = 44;
+    // Catalog 10: square-sawn framing, with the grain fixed to the timber.
+    pub const POST: MaterialId = 45;
+    pub const BEAM_X: MaterialId = 46;
+    pub const BEAM_Z: MaterialId = 47;
 }
 
 /// The catalog only grows: ids are never reused or changed, new ones are
 /// added at the end and the version goes up. A save made with an older
 /// catalog therefore still opens (see `save::header`).
-pub const CATALOG_VERSION: u32 = 9;
+pub const CATALOG_VERSION: u32 = 10;
 
 /// Every material: the built-in ones, then the registered ones, by id.
 pub fn catalog() -> Vec<Material> {
@@ -379,6 +383,9 @@ fn builtin() -> Vec<Material> {
         leaf(LEAVES_LIME, "leaves_lime", "lime leaves", srgb(126, 160, 24)),
         flower(FLOWER_ORANGE, "flower_orange", "orange flower", srgb(246, 128, 24)),
         wood(0.4, 25.0, m(HEARTWOOD, "heartwood", "fresh wood", srgb(226, 176, 112), 650.0, 0.6, false)),
+        wood(0.4, 25.0, m(POST, "post", "hewn post", srgb(127, 72, 41), 700.0, 0.6, false)),
+        wood(0.4, 25.0, m(BEAM_X, "beam_x", "hewn beam", srgb(133, 78, 44), 700.0, 0.6, false)),
+        wood(0.4, 25.0, m(BEAM_Z, "beam_z", "hewn beam", srgb(133, 78, 44), 700.0, 0.6, false)),
     ]
 }
 

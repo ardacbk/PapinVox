@@ -520,7 +520,7 @@ fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, back
     // first met one by one, the far tree models held the first levels up
     // (12-14 s at 2.5 cm); drawn here on all cores they take 2-3 s
     if far.is_some() {
-        papinvox_core::flora::prepare_far_trees(papinvox_core::res());
+        papinvox_core::flora::prepare_scene_trees(origin.scene, origin.res);
     }
     Lod::build_lending(world, size, &specs, far, available, old)
 }
@@ -1325,10 +1325,19 @@ impl Engine {
             }
         }
         self.outside.revision += 1;
+        // Building vertically doesn't move the horizontal streaming
+        // centre. Request a taller fine window before a tower outgrows it.
+        if self.near.is_none() && self.near_job.is_none() {
+            self.near_at = None;
+        }
         if let Some(near) = &mut self.near {
             let (lo, hi) = (near.spec.origin / BRICK, (near.spec.origin + near.spec.dims) / BRICK);
             let mut patch = vec![];
+            let reserve = (30 * papinvox_core::res() + BRICK - 1) / BRICK;
             for b in out {
+                if (lo.x..hi.x).contains(&b.x) && (lo.z..hi.z).contains(&b.z) && (b.y < lo.y || b.y >= hi.y - reserve) {
+                    self.near_at = None;
+                }
                 if b.cmpge(lo).all() && b.cmplt(hi).all() {
                     let brick = self.sim.world.brick(b).cloned().unwrap_or(papinvox_core::world::Brick::Empty);
                     if near.world.put_brick(b, brick) {
@@ -1410,7 +1419,7 @@ impl Engine {
                 if let Some(lod) = store.read("lod", key).and_then(|b| papinvox_core::cache::lod_from_bytes(&b, key)) {
                     read.store(true, std::sync::atomic::Ordering::Relaxed);
                     // the land past the box drawn in fine cells meets them
-                    std::thread::spawn(|| papinvox_core::flora::prepare_far_trees(papinvox_core::res()));
+                    std::thread::spawn(move || papinvox_core::flora::prepare_scene_trees(origin.scene, origin.res));
                     return (lod, world);
                 }
             }
@@ -1518,7 +1527,11 @@ impl Engine {
             && !self.throw_click
             && !self.ctrl_held()
             && !self.aboard()
-            && self.menu.tool.repeats()
+            && (self.menu.tool.repeats()
+                || self.menu.tool == Tool::Modules
+                    && !self.kit_targeting()
+                    && self.field.kit.repeats(self.action_held(action::DIG))
+                    && (!self.unsnapped() || self.field.kit.detail()))
             && self.sim.tick >= self.last_edit_tick + self.menu.tool.repeat_delay(self.controls.edit_repeat_ticks)
         {
             if self.action_held(action::DIG) {
@@ -1689,10 +1702,12 @@ impl Engine {
             }
         }
         self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) };
-        self.effects.falling_leaves(&self.grid, self.camera.pos, self.settings.wind, self.settings.sway, self.settings.dt);
-        if self.settings.rain > 0.0 {
+        let sway = self.settings.sway * (1. - self.settings.snow[1].clamp(0., 1.));
+        self.effects.falling_leaves(&self.grid, self.camera.pos, self.settings.wind, sway, self.settings.dt);
+        let rain = self.settings.liquid_rain();
+        if rain > 0.0 {
             // Queue rain rings before update collects this frame's water impacts.
-            self.effects.rain(self.camera.pos, self.settings.rain, self.settings.wind * 0.5, self.settings.dt);
+            self.effects.rain(self.camera.pos, rain, self.settings.wind * 0.5, self.settings.dt);
         }
         self.effects.update(&mut self.sim);
         for (at, strength) in self.effects.splashes.clone() {
@@ -1780,7 +1795,7 @@ impl Engine {
             calm_at: (calm_w > 0.0).then(|| calm_at / calm_w),
             flow: (flow / 4.0).min(1.0),
             flow_at: (flow > 0.0).then(|| flow_at / flow),
-            rain: self.settings.rain.clamp(0.0, 1.0),
+            rain: self.settings.liquid_rain(),
         }
     }
 
@@ -2225,7 +2240,7 @@ fn hardness(m: MaterialId) -> f32 {
     use papinvox_core::material::ids as m_;
     match m {
         m_::STONE | m_::BRICK | m_::GRAVEL | m_::GLOW => 1.0,
-        m_::PLANKS | m_::LOG | m_::BARK_BIRCH | m_::BARK_PINE | m_::HEARTWOOD => 0.5,
+        m_::PLANKS | m_::LOG | m_::BARK_BIRCH | m_::BARK_PINE | m_::HEARTWOOD | m_::POST | m_::BEAM_X | m_::BEAM_Z => 0.5,
         _ => 0.0,
     }
 }

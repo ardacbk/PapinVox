@@ -7,9 +7,9 @@ use crate::flora::Flora;
 use crate::material::ids::*;
 use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, EditShape, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
-use glam::IVec3;
+use glam::{IVec2, IVec3};
 
-pub const GENERATOR_VERSION: u32 = 10; // v10: Wildwood. v9: Ember Gorge, earlier scenes unchanged; v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
+pub const GENERATOR_VERSION: u32 = 11; // v11: Silver Vale. v10: Wildwood. v9: Ember Gorge, earlier scenes unchanged; v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -41,6 +41,8 @@ pub enum Scene {
     Gorge,
     /// Forest pools between weathered rock towers.
     Wildwood,
+    /// Rolling woodland with sheltered building sites and snowy uplands.
+    Vale,
     /// The acceptance scene: a reservoir dammed off from a channel that
     /// leads to an empty basin, with a plank walkway on a single post.
     Acceptance,
@@ -208,6 +210,11 @@ pub fn chunk_from_fn<C>(c: IVec3, brick: impl Fn(IVec3) -> BrickFill<C>, cell: i
 }
 
 impl Scene {
+    /// Scenes sharing the woodland river, vegetation and rock rules.
+    pub fn woodland(self) -> bool {
+        matches!(self, Self::Wildwood | Self::Vale)
+    }
+
     pub fn id(self) -> u8 {
         match self {
             Scene::Landscape => 0,
@@ -219,6 +226,7 @@ impl Scene {
             Scene::Highlands => 6,
             Scene::Gorge => 7,
             Scene::Wildwood => 8,
+            Scene::Vale => 9,
             Scene::Custom { slot } => 64 + slot.min(63),
         }
     }
@@ -233,6 +241,7 @@ impl Scene {
             6 => Some(Scene::Highlands),
             7 => Some(Scene::Gorge),
             8 => Some(Scene::Wildwood),
+            9 => Some(Scene::Vale),
             64..=127 => Some(Scene::Custom { slot: id - 64 }),
             _ => None,
         }
@@ -347,13 +356,21 @@ pub fn stream_center_z(p: &GenParams, x: f32) -> f32 {
     if small_world(p) {
         return (size_z * 0.5 + 55.0 * (x / 110.0).sin() + 20.0 * (x / 47.0 + 1.3).sin()) * r;
     }
-    if p.scene == Scene::Wildwood {
+    if p.scene.woodland() {
         let bend = 53.0 * ((x - 214.0) / 64.0).sin() + 29.0 * noise1(p.seed ^ 0x5c1, x / 72.0);
         return (size_z * 0.5 + bend + far_meander(p, x)) * r;
     }
     let z = size_z * 0.5 + 170.0 * noise1(p.seed ^ 0x5C0, x / 320.0) + 45.0 * noise1(p.seed ^ 0x5C1, x / 110.0);
     let margin = (size_z * 0.5 - 40.0).clamp(0.0, 170.0);
     (z.clamp(size_z * 0.5 - margin, size_z * 0.5 + margin) + far_meander(p, x)) * r
+}
+
+/// Centre of the first buildable terrace in Silver Vale, in cells.
+/// The four 2 m floor tiles around this grid intersection sit level.
+pub fn vale_landing(p: &GenParams) -> IVec3 {
+    let x = 180 * p.res;
+    let z = (stream_center_z(p, x as f32) / p.res as f32 - 76.) / 20.;
+    IVec3::new(x, p.wl() + 9 * p.res, z.round() as i32 * 20 * p.res)
 }
 
 /// Beyond the world's ends (the distant land, see [`crate::far`]) the
@@ -378,7 +395,7 @@ fn stream_section(p: &GenParams, x: f32) -> (f32, f32, f32) {
         return (26.0, 70.0, 70.0);
     }
     let u = |salt: u32, scale: f32| noise1(p.seed ^ salt, x / scale) * 0.5 + 0.5;
-    if p.scene == Scene::Wildwood {
+    if p.scene.woodland() {
         // Spring pools taper into shallow runs. Vary spacing without
         // introducing discontinuities where adjacent reaches meet.
         let phase = (x - 247.0) / 69.0 + 0.35 * noise1(p.seed ^ 0xbee, x / 130.0);
@@ -427,8 +444,74 @@ pub(crate) fn wildwood_rock(around: [f32; 4], cell: f32) -> bool {
     (around[0] - around[1]).abs().max((around[2] - around[3]).abs()) > 1.7 * cell
 }
 
+/// Heights on a globally aligned lattice, returned at every cell of a
+/// square. Vale has metre-scale hills. Even at the finest voxel setting it
+/// needs just one noise sample per decimetre, with continuous slopes across
+/// chunks. Use identical weights for the generator, queries and far land.
+pub(crate) fn height_grid(
+    p: &GenParams,
+    origin: IVec2,
+    side: usize,
+    stride: i32,
+    cell: f32,
+    centre: f32,
+    height: impl Fn(f32, f32, &StreamAt) -> f32,
+) -> Vec<f32> {
+    let phase = origin.rem_euclid(IVec2::splat(stride));
+    let lo = origin - phase;
+    let step = stride as usize;
+    let count = |offset: i32| (side - 1 + offset as usize).div_ceil(step) + 1;
+    let (width, depth) = (count(phase.x), count(phase.y));
+    let mut grid = vec![0.; width * depth];
+    for i in 0..width {
+        let x = ((lo.x + i as i32 * stride) as f32 + centre) * cell;
+        let st = stream_at_f(p, x * p.res as f32);
+        for j in 0..depth {
+            let z = ((lo.y + j as i32 * stride) as f32 + centre) * cell;
+            grid[i + j * width] = height(x, z, &st);
+        }
+    }
+    if step == 1 {
+        return grid;
+    }
+    let weights = |i: usize| (i / step, (i % step) as f32 / stride as f32);
+    let mut out = Vec::with_capacity(side * side);
+    for j in 0..side {
+        let (a, v) = weights(j + phase.y as usize);
+        let b = (a + 1).min(depth - 1);
+        for i in 0..side {
+            let (l, u) = weights(i + phase.x as usize);
+            let r = (l + 1).min(width - 1);
+            let span = |k| grid[l + k * width] + (grid[r + k * width] - grid[l + k * width]) * u;
+            let first = span(a);
+            out.push(first + (span(b) - first) * v);
+        }
+    }
+    out
+}
+
+fn vale_grid(p: &GenParams, origin: IVec2, side: usize) -> Vec<f32> {
+    height_grid(p, origin, side, p.res, 1. / p.res as f32, 0., |x, z, st| relief(p, x, z, st))
+}
+
+fn woodland_cell(p: &GenParams, grid: &[f32], side: usize, i: usize) -> (i32, MaterialId) {
+    let r = p.res as f32;
+    let h = (grid[i] * r).round() as i32;
+    let top = if h < p.wl() {
+        SAND
+    } else if wildwood_rock([grid[i + 1], grid[i - 1], grid[i + side], grid[i - side]], 1. / r) {
+        STONE
+    } else {
+        GRASS
+    };
+    (h.max(1), top)
+}
+
 /// Terrain height (number of solid cells in the column) and top material.
 pub fn column(p: &GenParams, x: i32, z: i32) -> (i32, MaterialId) {
+    if p.scene == Scene::Vale && p.res > 1 {
+        return woodland_cell(p, &vale_grid(p, IVec2::new(x - 1, z - 1), 3), 3, 4);
+    }
     column_at(p, x, z, &stream_at(p, x))
 }
 
@@ -440,7 +523,7 @@ fn column_at(p: &GenParams, x: i32, z: i32, st: &StreamAt) -> (i32, MaterialId) 
     let r = p.res as f32;
     let h = relief(p, x as f32 / r, z as f32 / r, st);
     let hi = (h * r).round() as i32;
-    if p.scene == Scene::Wildwood {
+    if p.scene.woodland() {
         let fx = x as f32 / r;
         let fz = z as f32 / r;
         let step = 1.0 / r;
@@ -475,6 +558,41 @@ pub(crate) fn relief(p: &GenParams, fx: f32, fz: f32, st: &StreamAt) -> f32 {
     } else {
         ((fbm(p.seed ^ 0xD1, fx / 90.0, fz / 90.0, 2) - 0.5) * 70.0, (fbm(p.seed ^ 0xD2, fx / 90.0, fz / 90.0, 2) - 0.5) * 70.0)
     };
+    if p.scene == Scene::Vale {
+        // Broad folds leave long, gently pitched meadows between the hills.
+        // The stream cuts through them with a shallow, asymmetric floodplain.
+        let ease = |v: f32| {
+            let t = v.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let u = fx + wx * 0.52;
+        let v = fz + wz * 0.52;
+        let roll = fbm(p.seed, u / 354.0, v / 321.0, 2);
+        let ridge = fbm(p.seed ^ 0x7391, (u + 0.31 * v) / 231.0, (v - 0.31 * u) / 382.0, 2);
+        let grit = fbm(p.seed ^ 0xabcd, fx / 29.0, fz / 29.0, 2) - 0.5;
+        let dz = fz - st.zc;
+        let shore = dz.abs() * st.across - st.width + wx * 0.17 + grit * 4.0;
+        let bend = if dz < 0.0 { wx } else { -wx };
+        let inland = ease((shore - 9.0) / (116.0 + bend));
+        let hill = 49.0 * ease((roll - 0.43) / 0.52) + 27.0 * ease((ridge - 0.48) / 0.45);
+        let hollow = 18.0 * ease((0.28 - ridge) / 0.21);
+        let land = 8.0 + inland * (hill - hollow) + grit * (1.4 + inland * 0.8);
+        let bed = -5.0 - st.width * 0.28 + grit * 2.0;
+        // Keep a wet channel through narrow bends, even where the two
+        // bank gradients would otherwise meet just above the waterline.
+        let channel = ease(dz.abs() * st.across / (st.width * 0.6));
+        let ground = bed + (land - bed) * ease((shore + 16.0) / 36.0) * channel;
+        // Fade a broad, dry terrace into the bank. Its centre is fixed
+        // in world space so the stream's bends cannot tilt the floor.
+        let base = p.water_level as f32;
+        if (fx - 180.).abs() >= 70. {
+            return base + ground;
+        }
+        let z = vale_landing(p).z as f32 / p.res as f32;
+        let distance = ((fx - 180.).powi(2) + (fz - z).powi(2)).sqrt();
+        let terrace = (1.0 - ease((distance - 29.0) / 41.0)) * ease((dz.abs() - 5.) / 14.);
+        return base + ground + (9.0 - ground) * terrace;
+    }
     let hills = fbm(p.seed, (fx + wx) / 160.0, (fz + wz) / 160.0, 5);
     let detail = fbm(p.seed ^ 0xABCD, fx / 23.0, fz / 23.0, 2);
     let mut h = 105.0 + hills * 90.0 + detail * 6.0;
@@ -484,7 +602,7 @@ pub(crate) fn relief(p: &GenParams, fx: f32, fz: f32, st: &StreamAt) -> f32 {
     let bed = (p.water_level - 18) as f32;
     let width = st.width;
     let bank = if dz < 0.0 { st.bank_lo } else { st.bank_hi };
-    if p.scene == Scene::Wildwood {
+    if p.scene.woodland() {
         let ease = |v: f32| {
             let t = v.clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
@@ -545,10 +663,11 @@ pub(crate) fn relief(p: &GenParams, fx: f32, fz: f32, st: &StreamAt) -> f32 {
     h
 }
 
+#[cfg(test)]
 fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32) -> MaterialId {
     if y < h {
         let dirt_depth = (4 + (hash2(p.seed, x / p.res, z / p.res) % 3) as i32) * p.res;
-        if y >= h - p.res || (p.scene == Scene::Wildwood && top == STONE) {
+        if y >= h - p.res || (p.scene.woodland() && top == STONE) {
             // the top layer is 10 cm thick at every resolution
             top
         } else if y >= h - dirt_depth {
@@ -571,44 +690,44 @@ fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32)
 
 struct Heights {
     surface: [[(i32, MaterialId); CHUNK as usize]; CHUNK as usize],
+    soil_floor: [[i32; CHUNK as usize]; CHUNK as usize],
     brick_range: [[(i32, i32); 4]; 4],
     top: i32,
 }
 
 /// Terrain heights of one 32×32 chunk column (shared by every chunk above it).
 fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
-    let mut heights = Box::new(Heights { surface: [[(0, AIR); CHUNK as usize]; CHUNK as usize], brick_range: [[(i32::MAX, i32::MIN); 4]; 4], top: i32::MIN });
+    let mut heights = Box::new(Heights {
+        soil_floor: [[0; CHUNK as usize]; CHUNK as usize],
+        surface: [[(0, AIR); CHUNK as usize]; CHUNK as usize],
+        brick_range: [[(i32::MAX, i32::MIN); 4]; 4],
+        top: i32::MIN,
+    });
     // One shared halo for slope samples across chunk boundaries.
-    let wild = p.scene == Scene::Wildwood;
-    let streams: Vec<StreamAt> = (-1..=CHUNK).map(|lx| stream_at(p, cx * CHUNK + lx)).collect();
+    let wild = p.scene.woodland();
     let side = (CHUNK + 2) as usize;
-    let r = p.res as f32;
-    let mut grid = Vec::new();
-    if wild {
-        grid.reserve(side * side);
-        for z in -1..=CHUNK {
-            for x in -1..=CHUNK {
-                grid.push(relief(p, (cx * CHUNK + x) as f32 / r, (cz * CHUNK + z) as f32 / r, &streams[(x + 1) as usize]));
-            }
-        }
-    }
+    let streams: Vec<StreamAt> = if wild { vec![] } else { (0..CHUNK).map(|lx| stream_at(p, cx * CHUNK + lx)).collect() };
+    let origin = IVec2::new(cx, cz) * CHUNK - IVec2::ONE;
+    let grid = if p.scene == Scene::Vale {
+        vale_grid(p, origin, side)
+    } else if wild {
+        height_grid(p, origin, side, 1, 1. / p.res as f32, 0., |x, z, st| relief(p, x, z, st))
+    } else {
+        vec![]
+    };
     for lz in 0..CHUNK {
         for lx in 0..CHUNK {
             let cell = if wild {
                 let i = (lz + 1) as usize * side + (lx + 1) as usize;
-                let h = (grid[i] * r).round() as i32;
-                let top = if h < p.wl() {
-                    SAND
-                } else if wildwood_rock([grid[i + 1], grid[i - 1], grid[i + side], grid[i - side]], 1.0 / r) {
-                    STONE
-                } else {
-                    GRASS
-                };
-                (h.max(1), top)
+                woodland_cell(p, &grid, side, i)
             } else {
-                column_at(p, cx * CHUNK + lx, cz * CHUNK + lz, &streams[(lx + 1) as usize])
+                column_at(p, cx * CHUNK + lx, cz * CHUNK + lz, &streams[lx as usize])
             };
             heights.surface[lz as usize][lx as usize] = cell;
+            // A soil column shares one depth across every brick it
+            // crosses. At 1.25 cm this replaces up to 64 hashes.
+            let (x, z) = ((cx * CHUNK + lx) / p.res, (cz * CHUNK + lz) / p.res);
+            heights.soil_floor[lz as usize][lx as usize] = cell.0 - (4 + (hash2(p.seed, x, z) % 3) as i32) * p.res;
             let range = &mut heights.brick_range[(lz / BRICK) as usize][(lx / BRICK) as usize];
             range.0 = range.0.min(cell.0);
             range.1 = range.1.max(cell.0);
@@ -645,24 +764,56 @@ fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
                     *chunk.brick_mut(slot) = Brick::Uniform(WATER);
                     continue;
                 }
-                let mut d = Box::new([AIR; CELLS_PER_BRICK]);
-                for lz in 0..BRICK {
-                    for ly in 0..BRICK {
-                        for lx in 0..BRICK {
-                            let gx = base.x + bx * BRICK + lx;
-                            let gz = base.z + bz * BRICK + lz;
-                            let (h, top) = heights.surface[(bz * BRICK + lz) as usize][(bx * BRICK + lx) as usize];
-                            d[(lx + ly * BRICK + lz * BRICK * BRICK) as usize] = cell_material(p, y0 + ly, h, top, gx, gz);
-                        }
-                    }
-                }
-                let mut b = Brick::Mixed(d);
-                b.compact();
-                *chunk.brick_mut(slot) = b;
+                let o = base + IVec3::new(bx, by, bz) * BRICK;
+                *chunk.brick_mut(slot) = surface_brick(p, heights, o, bx, bz);
             }
         }
     }
     chunk
+}
+
+fn surface_brick(p: &GenParams, heights: &Heights, o: IVec3, bx: i32, bz: i32) -> Brick {
+    // At the finest resolution a gravel band is exactly one brick
+    // high. All 512 cells share the same gravel decision.
+    let deep = if p.res == BRICK && gravel(p, o.x, o.y, o.z) { GRAVEL } else { STONE };
+    let mut d = [AIR; CELLS_PER_BRICK];
+    for lz in 0..BRICK {
+        let z = (bz * BRICK + lz) as usize;
+        for lx in 0..BRICK {
+            let x = (bx * BRICK + lx) as usize;
+            let (h, top) = heights.surface[z][x];
+            let sub = if top == SAND { SAND } else { DIRT };
+            let skin = if p.scene.woodland() && top == STONE { i32::MIN } else { h - p.res };
+            let floor = heights.soil_floor[z][x];
+            for ly in 0..BRICK {
+                let y = o.y + ly;
+                let m = if y >= h {
+                    if y < p.wl() {
+                        WATER
+                    } else {
+                        AIR
+                    }
+                } else if y >= skin {
+                    top
+                } else if y >= floor {
+                    sub
+                } else if p.res == BRICK {
+                    deep
+                } else if gravel(p, o.x + lx, y, o.z + lz) {
+                    GRAVEL
+                } else {
+                    STONE
+                };
+                d[(lx + ly * BRICK + lz * BRICK * BRICK) as usize] = m;
+            }
+        }
+    }
+    if d.iter().all(|&m| m == d[0]) {
+        return if d[0] == AIR { Brick::Empty } else { Brick::Uniform(d[0]) };
+    }
+    let mut b = Brick::Mixed(Box::new(d));
+    b.compact();
+    b
 }
 
 /// Deep bricks are uniform stone unless a gravel vein crosses them.
@@ -680,6 +831,9 @@ fn deep_brick(p: &GenParams, o: IVec3) -> Brick {
     // Gravel is constant over 3 × 1 × 3 decimetres. Fill the intersecting
     // runs directly so a single vein doesn't require 512 material queries.
     let r = p.res;
+    if r == BRICK {
+        return Brick::Uniform(if gravel_block(p.seed, o.x.div_euclid(3 * r), o.y.div_euclid(r), o.z.div_euclid(3 * r)) { GRAVEL } else { STONE });
+    }
     let mut cells = None;
     let block = IVec3::new(3 * r, r, 3 * r);
     let span = |a: i32, d: i32| a.div_euclid(d)..=(a + BRICK - 1).div_euclid(d);
@@ -770,7 +924,8 @@ static CORES_FREED: [std::sync::Condvar; 3] = [const { std::sync::Condvar::new()
 /// time slice: with all but two given away, fast flight over new land had
 /// a tick median of 7 ms and 15 dropped ticks in 20 s, with half 2 ms and 1.
 pub fn background_cores() -> usize {
-    (std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1)
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| (std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1))
 }
 
 /// One core for one piece of background work, until dropped.
@@ -927,7 +1082,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
         });
         return Some(coords.iter().copied().zip(chunks).collect());
     }
-    if !matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood) {
+    if !matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood | Scene::Vale) {
         return None;
     }
     let flora = p.trees.then(|| landscape_flora(p));
@@ -1234,6 +1389,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn surface_layers_match_the_cell_definition() {
+        for res in [1, 2, 4, 8] {
+            for scene in [Scene::Landscape, Scene::Wildwood, Scene::Vale] {
+                let p = GenParams { res, scene, ..Default::default() };
+                for (cx, cz) in [(-1, -7), (6, 10), (14, 0), (18, 19)] {
+                    let h = column_heights(&p, cx * res, cz * res);
+                    for (bx, bz) in [(0, 3), (2, 1)] {
+                        let y = h.surface[bz * 8][bx * 8].0;
+                        for by in y.div_euclid(BRICK) - res..=y.div_euclid(BRICK) + 1 {
+                            let (bx, bz) = (bx as i32, bz as i32);
+                            let o = IVec3::new(cx * res * CHUNK + bx * BRICK, by * BRICK, cz * res * CHUNK + bz * BRICK);
+                            let b = surface_brick(&p, &h, o, bx, bz);
+                            for i in 0..CELLS_PER_BRICK {
+                                let k = i as i32;
+                                let d = IVec3::new(k % 8, k / 8 % 8, k / 64);
+                                let (height, top) = h.surface[(bz * 8 + d.z) as usize][(bx * 8 + d.x) as usize];
+                                let c = o + d;
+                                assert_eq!(b.get(i), cell_material(&p, c.y, height, top, c.x, c.z));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn deep_bricks_match_gravel_at_every_resolution() {
         for res in [1, 2, 4, 8] {
             let p = GenParams { res, ..Default::default() };
@@ -1294,6 +1476,83 @@ mod tests {
         let (a, b) = (course(seeds[0]), course(seeds[1]));
         let most = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
         assert!(most > 30.0, "two seeds, nearly the same stream: {most} cells apart at most");
+    }
+
+    #[test]
+    fn vale_has_more_buildable_land_and_fewer_cliffs() {
+        for seed in [1337, 7, 91, 2026] {
+            let slopes = |scene| {
+                let p = GenParams { scene, seed, ..Default::default() };
+                let (mut flat, mut steep, mut high) = (0, 0, 0);
+                for x in (0..640).step_by(5) {
+                    for z in (0..640).step_by(5) {
+                        let h = |x, z| relief(&p, x as f32, z as f32, &stream_at(&p, x));
+                        let a = h(x, z);
+                        if a <= p.water_level as f32 {
+                            continue;
+                        }
+                        let slope = (h(x + 5, z) - a).hypot(h(x, z + 5) - a) / 5.0;
+                        flat += i32::from(slope < 0.25);
+                        steep += i32::from(slope > 1.0);
+                        high = high.max(a as i32);
+                    }
+                }
+                (flat, steep, high)
+            };
+            let old = slopes(Scene::Wildwood);
+            let new = slopes(Scene::Vale);
+            println!("seed {seed}, gentle / steep / highest dm: {old:?} -> {new:?}");
+            assert!(new.0 > old.0 && new.1 * 2 < old.1 && new.2 > 135);
+        }
+    }
+
+    #[test]
+    fn vale_landings_fit_four_level_floors_without_damming_the_river() {
+        for seed in (0..32).chain([91, 1337, 2026, u32::MAX]) {
+            for r in [1, 2, 4, 8] {
+                let p = GenParams { seed, scene: Scene::Vale, bridge: false, ..GenParams::at_res(r) };
+                let pad = vale_landing(&p);
+                assert_eq!(pad.x % (20 * r), 0);
+                assert_eq!(pad.z % (20 * r), 0);
+                for dx in -20..=20 {
+                    let x = pad.x + dx * r;
+                    for dz in [-20, -13, 0, 8, 20] {
+                        assert_eq!(column(&p, x, pad.z + dz * r), (pad.y, GRASS));
+                    }
+                    let river = stream_center_z(&p, x as f32).round() as i32;
+                    assert!(column(&p, x, river).0 < p.wl(), "seed {seed}, x {x}, res {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vale_columns_and_the_stream_meet_the_world_edges() {
+        for r in [1, 2, 4, 8] {
+            let p = GenParams { scene: Scene::Vale, bridge: false, trees: false, ..GenParams::at_res(r) };
+            assert_eq!(Scene::from_id(p.scene.id()), Some(Scene::Vale));
+            let far = crate::far::FarLand::new(&p).unwrap();
+            for (cx, cz) in [(0, 0), (p.chunks.x - 1, 6), (3, p.chunks.z - 1), (-1, 2), (3, -1)] {
+                let heights = column_heights(&p, cx, cz);
+                for lx in [0, 9, 22, 31] {
+                    let x = cx * CHUNK + lx;
+                    for lz in [0, 17, 31] {
+                        let z = cz * CHUNK + lz;
+                        let col = column(&p, x, z);
+                        assert_eq!(heights.surface[lz as usize][lx as usize], col);
+                        // The river relief extends unchanged across the
+                        // boundary, up to the start of the distant uplift.
+                        if x >= -28 * r && z >= -28 * r {
+                            assert_eq!(col.0, far.ground_y(x as f32, z as f32) as i32);
+                        }
+                    }
+                }
+            }
+            for x in [-1, 0, p.size().x - 1, p.size().x] {
+                let mid = stream_center_z(&p, x as f32).round() as i32;
+                assert!(column(&p, x, mid).0 < p.wl());
+            }
+        }
     }
 
     #[test]

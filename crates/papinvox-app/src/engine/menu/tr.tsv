@@ -171,6 +171,8 @@ Dirt	Toprak
 Grass	Çim
 Sand	Kum
 Planks	Tahta
+Hewn post	Yontma direk
+Hewn beam	Yontma kiriş
 Log	Kütük
 Brick	Tuğla
 Glow	Işık taşı
@@ -603,3 +605,59 @@ Extend down	Aşağı uzat
 Click to equip	Tıkla ve kuşan
 1-9 to pin	1-9 ile sabitle
 Shift+RMB	Shift+Sağ tık
+Snap walls and floors together. Shift+B equips the kit.	Duvarları ve döşemeleri hizala. Shift+B ile kuşan.
+Piece	Parça
+Floor	Döşeme
+Wall	Duvar
+Refit	Dönüştür
+Refit wall   Release Shift to cancel	Duvarı dönüştür   İptal için Shift tuşunu bırak
+Shift: refit wall   Alt: free	Shift duvar değiştir   Alt serbest
+Wall was edited	Duvar elle düzenlenmiş
+Dismantle	Sök
+Match part	Parçayı seç
+Release X to cancel	Vazgeçmek için X tuşunu bırak
+Aim at an intact part	Hasarsız bir parçaya nişan al
+Already built	Bu parça zaten burada
+Plan exceeds the stamp limit	Plan boyut sınırını aşıyor
+Doorway	Kapı boşluğu
+Window	Pencere
+Roof	Çatı
+Gable	Çatı alnı
+Railing	Korkuluk
+Post	Direk
+Beam	Kiriş
+Chisel	Keski
+Timber	Ahşap
+Free aim	Serbest
+Level lock	Kilitli
+Axis lock	Eksen
+Shift+RMB: follow nearest edge	Shift+Sağ tık ile en yakın kenara geç
+Grid	Izgara
+Hold to carve   MMB: sample	Basılı tutarak oy   Orta tuş örnek al
+Shift+RMB: mirror	Shift+Sağ tık ile aynala
+Hold to lay   Shift+RMB: reset level	Basılı tutarak döşe   Shift+Sağ sıfırla
+Shift+wheel: lift   Alt: free	Shift+teker yükseklik   Alt serbest
+Aim at a surface	Bir yüzeye nişan al
+Step out of the plan	Planın dışına çık
+Space occupied	Alan dolu
+Moving object in the way	Hareketli cisim engelliyor
+Waiting for terrain	Arazi yükleniyor
+Silver Vale	Gümüş Vadi
+Snow belt	Kar kuşağı
+Local snow test   F12 to thaw	Yerel kar testi   F12 ile erit
+Thaw   F12 for regional weather	Erime   F12 ile bölgesel havaya dön
+Regional weather	Bölgesel hava
+Raised deck	Yüksek teras
+Low wall	Alçak duvar
+Arch	Kemer
+Slatted wall	Çıtalı duvar
+Porch steps	Basamak
+Hip roof	Dış köşe
+Roof valley	İç köşe
+Awning	Sundurma
+Pergola	Pergola
+Parts	Parçalar
+Span	Çoklu
+Place all	Tümünü yerleştir
+Shorten the span	Daha kısa bir aralık seç
+Select a snapped floor, panel or beam	Izgarada döşeme, duvar ya da kiriş seç

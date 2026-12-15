@@ -124,6 +124,19 @@ impl Engine {
         }
     }
 
+    /// Extend an ongoing gesture without including intervening edits
+    /// or an operation that the user has already undone.
+    pub(super) fn join_edits(&mut self, previous: u64, next: u64) {
+        if !self.history.ends_with(&[previous, next]) {
+            return;
+        }
+        let mut group = self.edits.groups.remove(&previous).unwrap_or_else(|| vec![previous]);
+        group.push(next);
+        self.edits.groups.insert(next, group);
+        self.history.pop();
+        *self.history.last_mut().unwrap() = next;
+    }
+
     /// Take back the last edit in [`Engine::history`] (every part of it,
     /// for a shape made of several); false when there is none.
     /// [`Engine::redo_last`] brings it back.

@@ -126,6 +126,10 @@ fn noise3(seed: u32, p: Vec3) -> f32 {
     lerp(lerp(x00, x10, s.y), lerp(x01, x11, s.y), s.z)
 }
 
+pub(crate) fn vale_density(forest: f32) -> f32 {
+    0.065 + 0.77 * smoothstep(0.37, 0.65, forest)
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -855,12 +859,18 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
     let wl = p.wl();
     // woodland where this is high, meadow where it is low (22 m features)
     let forest = |x: f32, z: f32| fbm(p.seed ^ 0xF0E5, x / 220.0, z / 220.0, 3);
-    let wild = p.scene == crate::gen::Scene::Wildwood;
+    let wild = p.scene.woodland();
     let start = 174 * r;
     let bank = crate::gen::stream_center_z(p, start as f32) as i32 - 49 * r;
+    let clearing = (p.scene == crate::gen::Scene::Vale).then(|| crate::gen::vale_landing(p));
     let blocked = |x: i32, z: i32, margin: i32| {
-        (wild && (x - start).abs() < margin + 10 * r && (z - bank).abs() < margin + 6 * r)
-            || avoid.is_some_and(|(x0, x1, z0, z1)| x >= x0 - margin && x < x1 + margin && z >= z0 - margin && z < z1 + margin)
+        // Leave room at the river landing while keeping a ragged verge.
+        let landing = if let Some(pad) = clearing {
+            (x - pad.x).pow(2) + (z - pad.z).pow(2) < (margin + 33 * r).pow(2)
+        } else {
+            wild && (x - start).abs() < margin + 10 * r && (z - bank).abs() < margin + 6 * r
+        };
+        landing || avoid.is_some_and(|(x0, x1, z0, z1)| x >= x0 - margin && x < x1 + margin && z >= z0 - margin && z < z1 + margin)
     };
     // a point of a jittered grid of `g` (10 cm units): cells, and its RNG
     let slot = |salt: u32, gx: i32, gz: i32, g: i32| {
@@ -953,7 +963,13 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let (x, z, mut rng, own) = slot(0x7EE5, gx, gz, g);
             b.begin(own);
             let f = forest(x, z);
-            let density = if wild { 0.44 + 0.54 * smoothstep(0.26, 0.57, f) } else { smoothstep(0.42, 0.66, f) * 0.9 + 0.03 };
+            let density = if p.scene == crate::gen::Scene::Vale {
+                vale_density(f)
+            } else if wild {
+                0.44 + 0.54 * smoothstep(0.26, 0.57, f)
+            } else {
+                smoothstep(0.42, 0.66, f) * 0.9 + 0.03
+            };
             if rng.f32() > density {
                 continue;
             }
@@ -1449,9 +1465,14 @@ fn abs_cos(x: f32) -> f32 {
     1.0 + s * (-0.5 + s * (1.0 / 24.0 + s * (-1.0 / 720.0 + s * (1.0 / 40320.0 - s / 3628800.0))))
 }
 
-const UNKNOWN: u8 = 0;
 const IN: u8 = 1;
-const OUT: u8 = 2;
+
+struct LeafMask {
+    lo: IVec3,
+    d: IVec3,
+    state: Vec<u8>,
+    spans: Vec<(u16, u16)>,
+}
 
 /// One step along the walk from a leaf cell to its centre cell, `d` away:
 /// along the axis it is furthest on.
@@ -1550,7 +1571,7 @@ impl Prim {
     /// The cells of the box `lo..hi` (inside this shape's box) it covers,
     /// in z, y, x order, with their material: [`Prim::material_at`] of each.
     fn cover(&self, lo: IVec3, hi: IVec3, mut put: impl FnMut(IVec3, MaterialId)) {
-        let Some((inside, spans)) = self.leaf_mask(lo, hi) else {
+        let Some(mask) = self.leaf_mask(lo, hi) else {
             for z in lo.z..hi.z {
                 for y in lo.y..hi.y {
                     let (x0, x1) = self.row_span(y, z).map_or((lo.x, hi.x), |(a, b)| (a.max(lo.x), b.min(hi.x)));
@@ -1564,15 +1585,14 @@ impl Prim {
             }
             return;
         };
-        let d = self.hi - self.lo;
+        let (o, d) = (mask.lo, mask.d);
         for z in lo.z..hi.z {
             for y in lo.y..hi.y {
-                let row = (y - self.lo.y + d.y * (z - self.lo.z)) as usize;
-                // only the cells of the row in the ellipsoid can be in
-                let (a, b) = spans[row];
-                let (x0, x1) = (lo.x.max(self.lo.x + a as i32), hi.x.min(self.lo.x + b as i32));
+                let row = (y - o.y + d.y * (z - o.z)) as usize;
+                let (a, b) = mask.spans[row];
+                let (x0, x1) = (lo.x.max(o.x + a as i32), hi.x.min(o.x + b as i32));
                 for x in x0..x1 {
-                    if inside[(x - self.lo.x) as usize + d.x as usize * row] == IN {
+                    if mask.state[(x - o.x) as usize + d.x as usize * row] == IN {
                         put(IVec3::new(x, y, z), self.mat);
                     }
                 }
@@ -1631,89 +1651,67 @@ impl Prim {
         Some(((t0 + c.x - 0.5).floor() as i32 - 1, (t1 + c.x - 0.5).ceil() as i32 + 2))
     }
 
-    /// A leaf's cells over its box: [`Prim::material_at`] walks from each
-    /// cell to the centre one; the walks of neighbouring cells meet, so each
-    /// cell's answer is kept and every cell is tested once. Only the cells
-    /// of `want_lo..want_hi` (and those on their walks) are answered. None:
-    /// not a leaf (or its centre is off its box).
-    /// Also the span of each row (y, z) (index `y + d.y * z` from the box's
-    /// corner) where its cells may be in; all others are out.
-    #[allow(clippy::type_complexity)] // (mask, spans), used once
-    fn leaf_mask(&self, want_lo: IVec3, want_hi: IVec3) -> Option<(Vec<u8>, Vec<(u16, u16)>)> {
-        let Shape::Leaf { c, .. } = self.shape else { return None };
+    /// Visit rows away from the centre. In the middle of a row the
+    /// step towards home goes to the preceding y or z row. On each wing
+    /// it moves along x, so the first gap excludes the rest of that wing.
+    /// This is the same walk as material_at with no per-cell path stack.
+    fn leaf_mask(&self, want_lo: IVec3, want_hi: IVec3) -> Option<LeafMask> {
         let test = LeafTest::new(self)?;
-        let (lo, d) = (self.lo, self.hi - self.lo);
-        let home = c.floor().as_ivec3();
-        let at = |p: IVec3| {
-            let l = p - lo;
-            (l.cmpge(IVec3::ZERO).all() && l.cmplt(d).all()).then(|| (l.x + d.x * (l.y + d.y * l.z)) as usize)
-        };
-        let h = at(home)?;
-        // cells well off the leaf's ellipsoid are out (their walks need not
-        // be tested: the leaf test there fails on its first line)
-        let mut state = vec![OUT; (d.x * d.y * d.z) as usize];
+        let home = test.c.floor().as_ivec3();
+        if home.cmplt(self.lo).any() || home.cmpge(self.hi).any() {
+            return None;
+        }
+        // No walk can leave the box enclosing the request and the centre.
+        let lo = want_lo.min(home);
+        let d = want_hi.max(home + IVec3::ONE) - lo;
+        let h = home - lo;
+        let mut state = vec![0u8; (d.x * d.y * d.z) as usize];
         let mut spans = vec![(0u16, 0u16); (d.y * d.z) as usize];
-        // Walks only approach home. A column clipping a crown needs no
-        // spans beyond the box enclosing the requested cells and home.
-        let (wlo, whi) = (want_lo.max(lo), want_hi.min(self.hi));
-        let first = wlo.min(home) - lo;
-        let end = whi.max(home + IVec3::ONE) - lo;
-        for z in first.z..end.z {
-            for y in first.y..end.y {
-                let Some((x0, x1)) = self.leaf_row(lo.y + y, lo.z + z) else { continue };
-                let row = (d.x * (y + d.y * z)) as usize;
-                let (x0, x1) = ((x0 - lo.x).clamp(0, d.x) as usize, (x1 - lo.x).clamp(0, d.x) as usize);
-                state[row + x0..row + x1].fill(UNKNOWN);
-                spans[(y + d.y * z) as usize] = (x0 as u16, x1 as u16);
+        state[(h.x + d.x * (h.y + d.y * h.z)) as usize] = IN;
+        let outward = |m: i32, end: i32| (m..end).chain((0..m).rev());
+        for z in outward(h.z, d.z) {
+            for y in outward(h.y, d.y) {
+                let yz = y + d.y * z;
+                let row = d.x * yz;
+                let centre = y == h.y && z == h.z;
+                let (mut a, mut b) = self.leaf_row(lo.y + y, lo.z + z).map_or((h.x, h.x), |(a, b)| ((a - lo.x).max(0), (b - lo.x).min(d.x)));
+                if centre {
+                    a = a.min(h.x);
+                    b = b.max(h.x + 1);
+                }
+                if a >= b {
+                    continue;
+                }
+                spans[yz as usize] = (a as u16, b as u16);
+                let (dy, dz) = (y - h.y, z - h.z);
+                let radius = dy.abs().max(dz.abs());
+                let point = |x| (lo + IVec3::new(x, y, z)).as_vec3() + Vec3::splat(0.5);
+                if radius > 0 {
+                    let stride = if dy.abs() >= dz.abs() { d.x * dy.signum() } else { d.x * d.y * dz.signum() };
+                    for x in a.max(h.x - radius + 1)..b.min(h.x + radius) {
+                        if state[(row + x - stride) as usize] == IN && test.has(point(x)) {
+                            state[(row + x) as usize] = IN;
+                        }
+                    }
+                }
+                let wing = radius.max(1);
+                for x in (a..b.min(h.x - wing + 1)).rev() {
+                    let k = (row + x) as usize;
+                    if state[k + 1] != IN || !test.has(point(x)) {
+                        break;
+                    }
+                    state[k] = IN;
+                }
+                for x in a.max(h.x + wing)..b {
+                    let k = (row + x) as usize;
+                    if state[k - 1] != IN || !test.has(point(x)) {
+                        break;
+                    }
+                    state[k] = IN;
+                }
             }
         }
-        state[h] = IN;
-        let (hy, hz) = ((home.y - lo.y) as usize, (home.z - lo.z) as usize);
-        let hs = &mut spans[hy + d.y as usize * hz];
-        let hx = (home.x - lo.x) as u16;
-        *hs = if hs.0 >= hs.1 { (hx, hx + 1) } else { (hs.0.min(hx), hs.1.max(hx + 1)) };
-        let mut path = vec![];
-        // the cells wanted that may be in: those of the rows' spans
-        let sp = &spans;
-        let want = (wlo.z..whi.z).flat_map(|z| {
-            (wlo.y..whi.y).flat_map(move |y| {
-                let (a, b) = sp[(y - lo.y + d.y * (z - lo.z)) as usize];
-                (wlo.x.max(lo.x + a as i32)..whi.x.min(lo.x + b as i32)).map(move |x| IVec3::new(x, y, z))
-            })
-        });
-        for q in want {
-            let mut k = at(q)?;
-            if state[k] != UNKNOWN {
-                continue;
-            }
-            let mut p = q;
-            // walk as material_at does until a cell already known
-            path.clear();
-            let end = loop {
-                if state[k] != UNKNOWN {
-                    break state[k];
-                }
-                // A known gap towards the centre excludes this cell too.
-                // Each step stays in the box, so use its linear stride.
-                let step = step_home(home - p);
-                let next = (k as i32 + step.x + d.x * (step.y + d.y * step.z)) as usize;
-                if state[next] == OUT {
-                    state[k] = OUT;
-                    break OUT;
-                }
-                if !test.has(p.as_vec3() + Vec3::splat(0.5)) {
-                    state[k] = OUT;
-                    break OUT;
-                }
-                path.push(k);
-                p += step;
-                k = next;
-            };
-            for &k in &path {
-                state[k] = end;
-            }
-        }
-        Some((state, spans))
+        Some(LeafMask { lo, d, state, spans })
     }
 
     /// The material this shape puts in cell `q`, if it covers it.
@@ -1814,6 +1812,9 @@ pub(crate) struct Runs {
     /// Rows along y in the box (they go z by z).
     pub ys: i32,
     pub zs: i32,
+    /// Occupied x interval relative to the trunk, then occupied y rows
+    /// for each z slice. A fine column usually misses most of the crown.
+    pub slices: Vec<[i32; 4]>,
     /// Row `y + ys * z` holds `runs[rows[k]..rows[k + 1]]`.
     pub rows: Vec<u32>,
     /// x from and to (exclusive), from the base, and the material.
@@ -1874,20 +1875,14 @@ struct Dense {
 }
 
 impl Dense {
-    fn get(&self, q: IVec3) -> MaterialId {
-        let l = q - self.lo;
-        if l.cmpge(IVec3::ZERO).all() && l.cmplt(self.cells.dims()).all() {
-            self.cells.get(l)
-        } else {
-            AIR_ID
-        }
-    }
-
     /// The next coarser level, cell by cell from its eight children.
     fn coarser(&self) -> Dense {
         let lo = self.lo.div_euclid(IVec3::splat(2));
         let hi = (self.lo + self.cells.dims() + IVec3::ONE).div_euclid(IVec3::splat(2));
         let mut cells = crate::body_cells::BodyCells::new(hi - lo);
+        let width = ((hi.x - lo.x) * 2) as usize;
+        let start = (self.lo.x - 2 * lo.x) as usize;
+        let mut rows = vec![AIR_ID; 4 * width];
         for z in lo.z..hi.z {
             for y in lo.y..hi.y {
                 // two fine rows a coarse row covers that are all air: air
@@ -1897,9 +1892,21 @@ impl Dense {
                 if !(stored(fy, fz) || stored(fy + 1, fz) || stored(fy, fz + 1) || stored(fy + 1, fz + 1)) {
                     continue;
                 }
+                // Unpack four child rows once, with air padding at odd bounds.
+                for (k, row) in rows.chunks_exact_mut(width).enumerate() {
+                    let (y, z) = (fy + (k as i32 & 1), fz + (k as i32 >> 1));
+                    if (0..d.y).contains(&y) && (0..d.z).contains(&z) {
+                        self.cells.row(y, z, &mut row[start..]);
+                    } else {
+                        row.fill(AIR_ID)
+                    }
+                }
                 for x in lo.x..hi.x {
-                    let c = IVec3::new(x, y, z) * 2;
-                    let m: [MaterialId; 8] = std::array::from_fn(|k| self.get(c + IVec3::new((k & 1) as i32, ((k >> 1) & 1) as i32, (k >> 2) as i32)));
+                    let i = ((x - lo.x) * 2) as usize;
+                    let m: [MaterialId; 8] = std::array::from_fn(|k| rows[i + (k & 1) + (k >> 1) * width]);
+                    if m == [AIR_ID; 8] {
+                        continue;
+                    }
                     let m = crate::lod::coarse_cell(m);
                     if m != AIR_ID {
                         cells.set(IVec3::new(x, y, z) - lo, m);
@@ -1914,9 +1921,11 @@ impl Dense {
         let d = self.cells.dims();
         let (ys, zs) = (d.y, d.z);
         let mut rows = Vec::with_capacity((ys * zs) as usize + 1);
+        let mut slices = Vec::with_capacity(zs as usize);
         let mut runs = vec![];
         let mut row = vec![AIR_ID; d.x as usize];
         for z in 0..zs {
+            let mut span = [i32::MAX, i32::MIN, ys, 0];
             for y in 0..ys {
                 rows.push(runs.len() as u32);
                 if !self.cells.row(y, z, &mut row) {
@@ -1931,13 +1940,19 @@ impl Dense {
                     }
                     if m != AIR_ID {
                         let x0 = self.lo.x + start as i32;
-                        runs.push((x0 as i16, (self.lo.x + x as i32) as i16, m));
+                        let x1 = self.lo.x + x as i32;
+                        span[0] = span[0].min(x0);
+                        span[1] = span[1].max(x1);
+                        span[2] = span[2].min(y);
+                        span[3] = y + 1;
+                        runs.push((x0 as i16, x1 as i16, m));
                     }
                 }
             }
+            slices.push(span);
         }
         rows.push(runs.len() as u32);
-        Runs { lo: self.lo, ys, zs, rows, runs }
+        Runs { lo: self.lo, ys, zs, slices, rows, runs }
     }
 }
 
@@ -1981,7 +1996,21 @@ pub(crate) fn far_tree(species: FarSpecies, v: u32, res: i32) -> std::sync::Arc<
 /// as they are first met, one by one, they held the first far land up for
 /// 12-14 s at 2.5 cm).
 pub fn prepare_far_trees(res: i32) {
-    let all: Vec<(FarSpecies, u32)> = FAR_SPECIES.iter().flat_map(|&s| (0..FAR_VARIANTS).map(move |v| (s, v))).collect();
+    prepare_species(res, &FAR_SPECIES);
+}
+
+/// Warm only the variants that can actually appear in this landscape.
+/// Woodland uses a different crown and never samples the four broad forms.
+pub fn prepare_scene_trees(scene: crate::gen::Scene, res: i32) {
+    if scene.woodland() {
+        prepare_species(res, &[FarSpecies::Woodland, FarSpecies::Pine, FarSpecies::Birch]);
+    } else {
+        prepare_far_trees(res);
+    }
+}
+
+fn prepare_species(res: i32, species: &[FarSpecies]) {
+    let all: Vec<(FarSpecies, u32)> = species.iter().flat_map(|&s| (0..FAR_VARIANTS).map(move |v| (s, v))).collect();
     // taken one by one from the list, broad crowns first, so no core is
     // left drawing one at the end
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -2046,6 +2075,38 @@ mod tests {
 
     /// A shape's cells drawn a box at a time (a leaf's walks to its centre
     /// shared) are the cells it covers one by one.
+    #[test]
+    fn clipped_leaves_follow_the_same_walk_as_whole_leaves() {
+        for res in [2, 4, 8] {
+            let prims = far_prims(FarSpecies::Woodland, 1, res);
+            let mut n = 0;
+            for pr in prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(40) {
+                n += 1;
+                for i in 0..8 {
+                    let split = (pr.lo + pr.hi).div_euclid(IVec3::splat(2));
+                    let mask = IVec3::new(i & 1, (i >> 1) & 1, i >> 2).cmpne(IVec3::ZERO);
+                    let lo = IVec3::select(mask, split, pr.lo);
+                    let hi = IVec3::select(mask, pr.hi, split);
+                    let mut got = vec![];
+                    pr.cover(lo, hi, |p, m| got.push((p, m)));
+                    let mut want = vec![];
+                    for z in lo.z..hi.z {
+                        for y in lo.y..hi.y {
+                            for x in lo.x..hi.x {
+                                let p = IVec3::new(x, y, z);
+                                if let Some(m) = pr.material_at(p) {
+                                    want.push((p, m));
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(got, want);
+                }
+            }
+            assert!(n > 0);
+        }
+    }
+
     #[test]
     fn cover_is_material_at() {
         let res = crate::res();

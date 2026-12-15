@@ -7,7 +7,7 @@ struct Params {
     cam_pos: vec4<f32>,     // xyz grid-local, w = tan(fov/2)
     cam_fwd: vec4<f32>,     // w = aspect
     cam_right: vec4<f32>,
-    cam_up: vec4<f32>,
+    cam_up: vec4<f32>,       // w = local snowfall intensity
     sun_dir: vec4<f32>,     // w = time (s)
     grid_dims: vec4<i32>,   // bricks, w = max steps
     misc: vec4<i32>,        // x = debug mode, y = shadows on, z = ao on, w = body count
@@ -21,12 +21,13 @@ struct Params {
     sky_sun: vec4<f32>,     // xyz = the sun's own direction, w = cloud cover 0..1
     lights: vec4<i32>,      // light grid cells along xyz, w = light count
     lights_f: vec4<f32>,    // x = light grid cell (cells), yz = cloud drift (m), w = rain 0..1
+    snow: vec4<f32>,
     sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
     object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
     object_size: vec4<i32>, // its box, cells
     lights_o: vec4<f32>,    // xyz = low corner of the light grid (cells)
     lod_head: vec4<i32>,    // x = coarse levels drawn, y = 1 when level 0 is the near window (near_data)
-    lod_f: vec4<f32>,       // x = pixels per cell at hand-over, y = grass radius (m)
+    lod_f: vec4<f32>,       // x = pixels per cell at hand-over, y = grass radius (m), z = TAA detail scale
     lod: array<vec4<i32>, 24>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
 };
 
@@ -67,6 +68,8 @@ const LOOK_LUT_ROWS: f32 = 64.0;
 const LOOK_NOISE_TEXELS: f32 = 64.0;
 const MAT_FLAG_LOOK: u32 = 1u;
 const MAT_FLAG_FOLIAGE: u32 = 2u;
+const MAT_FLAG_JOINERY: u32 = 8u;
+const MAT_FLAG_TIMBER: u32 = 16u;
 const MAT_FLAG_EMIT: u32 = 4u;  // palette[256 + id].rgb = the light it gives off
 
 // Lights from glowing cells (papinvox_render::lights): centre (grid-local
@@ -136,6 +139,14 @@ fn look_shard(p: vec3<f32>, size: f32, fp: f32) -> vec2<f32> {
     let v = f32(((id * 0x5bd1e995u) >> 16u) & 0xFFFFu) / 65535.0;
     let e = sqrt(near);
     return mix(vec2<f32>(v, e.y - e.x), vec2<f32>(0.5, 0.3), far);
+}
+
+// Irregular grains with a controlled physical size. In contrast to a
+// raw cell hash this fades to the average before a grain is subpixel.
+fn look_flecks(p: vec3<f32>, size: f32, fp: f32) -> f32 {
+    let s = max(1.0, size);
+    let h = hash3(vec3<i32>(floor(p / s)));
+    return mix(h, 0.5, smoothstep(0.35, 1.0, fp / s));
 }
 
 fn look_hash(p: vec3<f32>) -> f32 {
@@ -1652,7 +1663,7 @@ fn trace_body_materials(o: vec3<f32>, d: vec3<f32>, max_steps: u32, t_max: f32, 
 
 // A vertical sky query never changes column. Skip empty or transmissive
 // groups and bricks by integer address instead of running a 3D DDA.
-fn sky_above(p: vec3<f32>, steps: u32) -> f32 {
+fn open_column(p: vec3<f32>) -> f32 {
     let dims = P.grid_dims.xyz;
     var c = vec3<i32>(floor(p));
     c.y = max(c.y, 0);
@@ -1678,6 +1689,34 @@ fn sky_above(p: vec3<f32>, steps: u32) -> f32 {
             c.y = end;
         }
     }
+    return 1.0;
+}
+
+// The near exterior uses a separate brick pool. A vertical lookup needs
+// neither a general ray walk nor the moving-body buffers used by lighting.
+fn near_open_column(p: vec3<f32>) -> f32 {
+    var c = vec3<i32>(floor(p)) - P.lod[0].xyz;
+    let dims = P.lod[1].xyz * 8;
+    if (any(c.xz < vec2<i32>(0)) || any(c.xz >= dims.xz)) {return 1.0;}
+    c.y = max(0,c.y);
+    while (c.y < dims.y) {
+        let b = c / 8;
+        let entry = lod_brick(0,b);
+        let end = (b.y+1)*8;
+        if (entry != 0u) {
+            while (c.y < end) {
+                let m = lod_cell(0,entry,c-b*8);
+                if (blocks_ray(m) && (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u) {return 0.0;}
+                c.y++;
+            }
+        }
+        c.y = end;
+    }
+    return 1.0;
+}
+
+fn sky_above(p: vec3<f32>, steps: u32) -> f32 {
+    if (open_column(p) == 0.0) { return 0.0; }
     return select(1.0, 0.0, trace_body_materials(p, vec3<f32>(0,1,0), steps, INF, true, true).hit);
 }
 
@@ -2087,11 +2126,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var ndl = mix(max(dot(n, sun), 0.0), max(dot(ns, sun), 0.0), light_lod);
             // skylight follows the relief too, or it vanishes in the shade
             var relief_sky = 1.0;
+            // Temporal upscaling resolves several samples per trace pixel.
+            // Keep the plank grain and notches it can reconstruct, even
+            // when the adaptive scale has stepped down.
+            let pal = palette[h.mat];
+            let detail_fp = footprint * select(1.0, P.lod_f.z, (u32(pal.w) & MAT_FLAG_TIMBER) != 0u);
             var rel: Relief;
             rel.column = h.cell;
             rel.open = 1.0;
             rel.sun = 1.0;
-            if (L.flags.x != 0u && lvl < 0 && footprint < 0.95 && any(h.normal != vec3<i32>(0)) && look_raised(h.mat)) {
+            if (L.flags.x != 0u && lvl < 0 && detail_fp < 0.95 && any(h.normal != vec3<i32>(0)) && look_raised(h.mat)) {
                 var d_in = dir;
                 var sun_in = sun;
                 var org = vec3<f32>(L.origin.xyz);
@@ -2103,7 +2147,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 // no shadow to look for on a face turned from the sun
                 sun_in = select(vec3<f32>(0.0), sun_in, ndl > 0.0);
-                rel = relief_trace(h.mat, h.cell, h.normal, hp_frame, d_in, sun_in, org, footprint, ao_dims, ao_base);
+                rel = relief_trace(h.mat, h.cell, h.normal, hp_frame, d_in, sun_in, org, detail_fp, ao_dims, ao_base);
                 // Light the shown face, leaning with the relief around it.
                 var turn = rel.n - vec3<f32>(h.normal);
                 var tilt = rel.tilt;
@@ -2207,7 +2251,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // pre-filtered AO: more solid around the hit than a flat surface has = a crease
             ao = mix(ao, clamp(1.0 - (smooth_v - 0.45) * 1.5, 0.4, 1.0), light_lod);
             // (the sky probes see the fine grid only: open sky out there)
-            if (mode == 0 && P.misc.y != 0 && (ndl <= 0.0 || shadow < 1.0) && lvl < 0) {
+            let sampled_sky = mode == 0 && P.misc.y != 0 && (ndl <= 0.0 || shadow < 1.0) && lvl < 0;
+            if (sampled_sky) {
                 sky_amount = surface_sky(gid.xy, h.t, hp + n * 0.02);
             }
             // (sunlight through the leaves below needs it too: worked out once)
@@ -2245,7 +2290,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             // surface colour last: it is not needed by the shadow and AO
             // walks above, so it holds no registers through them
-            let pal = palette[h.mat];
             var albedo = pal.rgb;
             var emission = vec3<f32>(0.0);
             if ((u32(pal.w) & MAT_FLAG_LOOK) != 0u && L.flags.x != 0u) {
@@ -2260,13 +2304,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else {
                     pc += vec3<f32>(L.origin.xyz);
                 }
-                // Keep continuous grain in the same space as the voxel, even
-                // on rotating builds. Let custom recipes keep their cell tint.
+                // Custom recipes can also access the exact local hit point.
                 let face = vec3<f32>(h.normal);
                 let delta = clamp(hp_frame - vec3<f32>(h.cell), vec3<f32>(0.0), vec3<f32>(1.0)) - 0.5;
                 let surface = pc + delta * select(1.0, lod_s, lvl >= 0);
                 let shown = vec3<f32>(rel.column - h.cell);
-                let lk = look_eval(h.mat, pc + shown, surface + shown, face, n, pal.rgb, select(footprint, max(footprint, lod_s), lvl >= 0));
+                var filter_size = select(detail_fp, max(footprint, lod_s), lvl >= 0);
+                if (lvl >= 0 && (u32(pal.w) & MAT_FLAG_JOINERY) != 0u) {
+                    // At hand-over a ray can still resolve individual plank
+                    // cells. Shade the original cell inside the coarse face,
+                    // with the projected pixel footprint. Using the LOD cell
+                    // width as a blur radius erased grain on half a wall.
+                    let local = clamp(floor((delta + 0.5) * lod_s), vec3<f32>(0.0), vec3<f32>(lod_s - 1.0));
+                    pc += local + (0.5 - 0.5 * lod_s);
+                    filter_size = detail_fp;
+                }
+                let lk = look_eval(h.mat, pc + shown, surface + shown, face, n, pal.rgb, filter_size);
                 albedo = lk.albedo;
                 emission = lk.emission;
             } else {
@@ -2293,6 +2346,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     albedo *= 1.0 - 0.32 * wet;
                     let sheen = pow(1.0 - clamp(dot(n, -dir), 0.0, 1.0), 3.0);
                     emission += vec3<f32>(0.046, 0.085, 0.102) * wet * sky_amount * sheen;
+                }
+            }
+            // Reuse the skylight probes where available. A sheltered probe
+            // can receive at most 0.8 from the four side directions.
+            // The grass cap is one cell deep. Coat its exposed edge too,
+            // otherwise every step on a snowy hillside has a green stripe.
+            let grassy_edge = h.mat == 3u && n.y == 0.0;
+            if (P.snow.x > 0.0 && (n.y > 0.5 || grassy_edge || foliage) && !emits && !submerged && !on_body) {
+                let snow_cell = floor(hp - n * 0.01) + 0.5;
+                let amount = P.snow.x * cold_belt(snow_cell.xz);
+                if (amount > 0.0) {
+                    var exposed = sky_amount;
+                    let main_grid = all(hp >= vec3<f32>(0)) && all(hp < vec3<f32>(P.grid_dims.xyz * 8));
+                    let edge = select(0.0,1.0,grassy_edge);
+                    let roof_probe = hp + vec3<f32>(0.0, max(0.0, lod_s-1.0) + 0.02 + edge, 0.0);
+                    if (main_grid) {
+                        if (foliage) {
+                            // Foliage transmits skylight. Dim the underside
+                            // of each clump rather than tracing every leaf.
+                            exposed = 1.0;
+                        } else if (!terrain || P.misc.y == 0 || h.mat == 41u) {
+                            // A beam can fall between two lighting probes.
+                            exposed = open_column(roof_probe);
+                        } else if (!sampled_sky) {
+                            exposed = surface_sky(gid.xy, h.t, roof_probe);
+                        }
+                    } else if (lvl >= 0 && P.lod_head.y == 1 && !foliage) {
+                        exposed = near_open_column(roof_probe);
+                    }
+                    let drift_noise = 0.72 * look_noise(snow_cell, 4.5 * dm, footprint) + 0.28 * look_flecks(snow_cell, 0.4 * dm, footprint);
+                    let coat = smoothstep(drift_noise*0.76,drift_noise*0.76+0.24,amount) * smoothstep(0.81,0.98,exposed);
+                    let cap = select(1.0,0.21 + 0.76 * max(n.y,0.0),foliage);
+                    albedo = mix(albedo,vec3<f32>(0.76,0.84,0.94)*(0.83+0.28*drift_noise),coat*cap);
+                    through *= 1.0 - 0.7 * coat;
                 }
             }
             // Rain wets what is open to the sky and faces up.

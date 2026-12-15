@@ -123,7 +123,12 @@ impl Prefab {
                 for y in 0..s.y {
                     for x in 0..s.x {
                         // (x, z) -> (z, sx - 1 - x)
-                        out.set(IVec3::new(z, y, s.x - 1 - x), cur.get(IVec3::new(x, y, z)));
+                        let mat = match cur.get(IVec3::new(x, y, z)) {
+                            ids::BEAM_X => ids::BEAM_Z,
+                            ids::BEAM_Z => ids::BEAM_X,
+                            m => m,
+                        };
+                        out.set(IVec3::new(z, y, s.x - 1 - x), mat);
                     }
                 }
             }
@@ -166,6 +171,28 @@ impl Prefab {
             }
         }
         out
+    }
+
+    /// Non-air spans in exactly the order of cells_at, without allocating
+    /// one coordinate per voxel. A span never crosses a row boundary.
+    pub(crate) fn spans(&self, at: IVec3) -> Vec<(IVec3, u32, MaterialId)> {
+        let mut spans = Vec::new();
+        for (i, row) in self.cells.chunks(self.size.x.max(1) as usize).enumerate() {
+            let mut x = 0;
+            while x < row.len() {
+                let start = x;
+                let m = row[x];
+                x += 1;
+                while x < row.len() && row[x] == m {
+                    x += 1;
+                }
+                if m != AIR {
+                    let p = IVec3::new(start as i32, i as i32 % self.size.y, i as i32 / self.size.y);
+                    spans.push((at + p, (x - start) as u32, m));
+                }
+            }
+        }
+        spans
     }
 
     /// Runs of equal materials in storage order: (count, material).
@@ -277,6 +304,26 @@ mod tests {
         p.set(IVec3::new(2, 0, 0), LOG);
         p.set(IVec3::new(2, 1, 3), PLANKS);
         p
+    }
+
+    #[test]
+    fn stamp_spans_match_cell_order() {
+        let at = IVec3::new(-11, 0, 27);
+        for p in [sample(), sample().rotated_y(1), Prefab::new(IVec3::ZERO)] {
+            assert_eq!(p.spans(at), World::cell_runs(&p.cells_at(at)));
+        }
+    }
+
+    #[test]
+    fn beams_rotate_with_their_grain() {
+        let mut p = Prefab::new(IVec3::new(12, 1, 1));
+        p.fill_box(IVec3::ZERO, p.size, BEAM_X);
+        let vertical = p.rotated_y(1);
+        assert_eq!(vertical.size, IVec3::new(1, 1, 12));
+        assert!(vertical.cells.iter().all(|&m| m == BEAM_Z));
+        assert_eq!(vertical.rotated_y(1), p);
+        assert_eq!(vertical.mirrored_x(), vertical);
+        assert_eq!(Prefab::from_bytes(&vertical.to_bytes()).unwrap(), vertical);
     }
 
     #[test]

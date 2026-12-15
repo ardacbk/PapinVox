@@ -58,12 +58,14 @@ pub struct Ui {
     /// height by [`Ui::begin`] (1 up to 360 lines, 2 up to 720, ...); may be
     /// changed after it.
     pub scale: u32,
+    /// Optional depth-tested building guide, drawn behind the HUD.
+    pub blueprint: Option<crate::Blueprint>,
     quads: Vec<Quad>,
 }
 
 impl Default for Ui {
     fn default() -> Self {
-        Self { size: (1, 1), scale: 1, quads: Vec::new() }
+        Self { size: (1, 1), scale: 1, blueprint: None, quads: Vec::new() }
     }
 }
 
@@ -93,13 +95,14 @@ impl Ui {
     /// Start a frame: clear the list and fit the text scale to `size`.
     pub fn begin(&mut self, size: (u32, u32)) {
         self.quads.clear();
+        self.blueprint = None;
         self.size = (size.0.max(1), size.1.max(1));
         self.scale = self.size.1.div_ceil(360).clamp(1, 6);
     }
 
     /// Nothing to draw.
     pub fn is_empty(&self) -> bool {
-        self.quads.is_empty()
+        self.quads.is_empty() && self.blueprint.is_none()
     }
 
     /// A filled rectangle.
@@ -369,7 +372,23 @@ impl UiPass {
 
     /// Draw the list over `target` (its contents are kept).
     pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, size: (u32, u32), ui: &Ui) {
-        if ui.quads.is_empty() {
+        self.draw_overlay(device, queue, target, size, ui, None);
+    }
+
+    pub(crate) fn draw_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        ui: &Ui,
+        guide: Option<&crate::blueprint::BlueprintPass>,
+    ) {
+        let plan = guide.zip(ui.blueprint.as_ref());
+        if let Some((pipeline, boxes)) = plan {
+            pipeline.prepare(queue, boxes);
+        }
+        if ui.quads.is_empty() && plan.is_none() {
             return;
         }
         if ui.quads.len() > self.capacity {
@@ -391,6 +410,9 @@ impl UiPass {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            if let Some((pipeline, _)) = plan {
+                pipeline.draw(&mut rp);
+            }
             rp.set_pipeline(&self.pipeline);
             rp.set_bind_group(0, &self.bg, &[]);
             rp.set_vertex_buffer(0, self.instances.slice(..));

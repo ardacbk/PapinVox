@@ -608,6 +608,27 @@ struct Fps {
     shown: f32,
 }
 
+/// Tick budget, streaming readiness and player catch-up are shared by
+/// the interactive window and real-time offscreen runs.
+fn advance_live<G: Game>(clock: &mut FixedClock, engine: &mut Engine, game: &mut G, dt: f64) -> f32 {
+    let dropped = clock.dropped_time;
+    let (n, alpha) = clock.advance(dt);
+    // paused: the ticks that came due are dropped, not caught up later
+    let n = if engine.paused() { 0 } else { n };
+    // slow ticks (a heap of pieces tumbling) slow the game down rather
+    // than piling up: past the budget the remaining ticks are dropped
+    let start = Instant::now();
+    for k in 0..n {
+        if (k > 0 && start.elapsed().as_secs_f64() > TICK_BUDGET_S) || !engine.sim.step_ready() {
+            clock.dropped_time += (n - k) as f64 * papinvox_core::sim::DT;
+            break;
+        }
+        engine.step(game);
+    }
+    engine.catch_up_player(clock.dropped_time - dropped);
+    alpha
+}
+
 struct Runner<G: Game> {
     config: Config,
     engine: Engine,
@@ -678,21 +699,7 @@ impl<G: Game> Runner<G> {
         if let Some(p) = &mut self.pads {
             p.poll(&mut self.engine, &mut self.game);
         }
-        let dropped = self.clock.dropped_time;
-        let (n, alpha) = self.clock.advance(dt);
-        // paused: the ticks that came due are dropped, not caught up later
-        let n = if self.engine.paused() { 0 } else { n };
-        // slow ticks (a heap of pieces tumbling) slow the game down rather
-        // than piling up: past the budget the remaining ticks are dropped
-        let start = Instant::now();
-        for k in 0..n {
-            if (k > 0 && start.elapsed().as_secs_f64() > TICK_BUDGET_S) || !self.engine.sim.step_ready() {
-                self.clock.dropped_time += (n - k) as f64 * papinvox_core::sim::DT;
-                break;
-            }
-            self.engine.step(&mut self.game);
-        }
-        self.engine.catch_up_player(self.clock.dropped_time - dropped);
+        let alpha = advance_live(&mut self.clock, &mut self.engine, &mut self.game, dt);
         self.engine.frame(&mut self.game, dt as f32);
         if self.engine.view.quit {
             let _ = self.engine.store_settings();
@@ -705,25 +712,9 @@ impl<G: Game> Runner<G> {
         }
         self.sync_cursor();
         self.update_title();
-        if let Some(enabled) = self.engine.view.auto_scale.take() {
-            self.config.auto_scale = enabled;
-            self.auto_scale = autoscale::AutoScale::new(self.auto_scale.max);
-        }
-        self.engine.gpu_info.auto_scale = self.config.auto_scale;
-        if let Some(s) = self.engine.view.render_scale {
-            self.auto_scale.max = s;
-        }
-        self.engine.gpu_info.scale_limit = self.auto_scale.max;
         let Some(w) = &mut self.win else { return };
-        let gpu = w.gfx.renderer.live_pass_times(&w.gfx.device);
-        self.engine.gpu_info.gpu_ms = gpu.map(|t| t.total() as f32);
-        // the trace grows with the traced pixels, the passes after it do not
-        let gpu = gpu.map(|t| (t.trace / 1000.0, (t.particles + t.taa + t.blit) / 1000.0));
-        // by the GPU's time also behind the pause menu (the world is still drawn)
-        if self.engine.view.render_scale.is_none() && self.config.auto_scale && (gpu.is_some() || !self.engine.paused()) {
-            let cpu = now.elapsed().as_secs_f64();
-            self.engine.view.render_scale = self.auto_scale.update(self.engine.gpu_info.render_scale, dt, cpu, gpu);
-        }
+        w.gfx.adapt_scale(&mut self.engine, &mut self.auto_scale, dt, now);
+        self.config.auto_scale = self.engine.gpu_info.auto_scale;
         if let Some(full) = self.engine.view.fullscreen.take() {
             w.window.set_fullscreen(full.then(|| Fullscreen::Borderless(w.window.current_monitor())));
         }

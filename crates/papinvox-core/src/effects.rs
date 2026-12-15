@@ -44,6 +44,8 @@ pub enum Kind {
     Leaf = 6,
     /// Surface cells moved by the earth tool, with a fixed travel time.
     Bank = 7,
+    /// A wind-blown flake. Snow cover is shaded separately from the particles.
+    Snow = 8,
 }
 
 /// A burst of `count` new particles. Each starts at a random point of the

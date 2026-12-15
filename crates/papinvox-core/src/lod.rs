@@ -250,6 +250,9 @@ fn thin(m: MaterialId) -> bool {
             | BARK_PINE
             | BARK_PLANE
             | HEARTWOOD
+            | POST
+            | BEAM_X
+            | BEAM_Z
             | LEAVES
             | LEAVES_PINK
             | LEAVES_COPPER
@@ -330,7 +333,12 @@ fn plain(b: Option<&Brick>) -> Option<MaterialId> {
 /// The coarse brick `b` (global, of the level above `src`) from the eight
 /// bricks of `src` under it.
 pub fn shrink_brick(src: &World, b: IVec3) -> Brick {
-    let kids: [Option<&Brick>; 8] = std::array::from_fn(|k| src.brick(b * 2 + IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2)));
+    // The 2x2x2 block always belongs to one 4x4x4 chunk. Look it up
+    // once, including for negative coordinates at the edge of a window.
+    let Some(chunk) = src.chunk(b.div_euclid(IVec3::splat(2))) else { return Brick::Empty };
+    let local = b.rem_euclid(IVec3::splat(2)) * 2;
+    let start = (local.x + 4 * local.y + 16 * local.z) as usize;
+    let kids = [0, 1, 4, 5, 16, 17, 20, 21].map(|i| Some(chunk.brick(start + i)));
     if let Some(m0) = plain(kids[0]) {
         if kids.iter().all(|&k| plain(k) == Some(m0)) {
             let m = coarse_cell([m0; 8]);
@@ -565,8 +573,10 @@ pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, w
     }
     w.clear_dirty();
     let origin = IVec3::new(lo.x, align_down(IVec3::splat(bottom * CHUNK)).y, lo.z);
-    // room over the land to build in
-    let end = IVec3::new(hi.x, align_up(IVec3::splat((ceiling + 4) * CHUNK)).y, hi.z);
+    // Reserve at least two storeys of sky over the highest occupied
+    // row. Four chunks alone would shrink to just 1.6 m at 1.25 cm.
+    let headroom = (2 * crate::res()).max(4);
+    let end = IVec3::new(hi.x, align_up(IVec3::splat((ceiling + headroom) * CHUNK)).y, hi.z);
     let spec = LevelSpec { shift: 0, origin, dims: end - origin };
     let grid = GpuGrid::from_world(&w, spec.origin / BRICK, spec.dims / BRICK);
     Some(Level { spec, world: w, grid })

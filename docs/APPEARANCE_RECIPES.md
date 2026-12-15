@@ -54,7 +54,9 @@ look leaves_pink, leaves_copper {        # one recipe for two materials
 | Name | Type | What it is |
 | --- | --- | --- |
 | `cell` | vec3 | Centre of the cell, in world cells. On a piece that broke off and moves, the position is fixed to the material, so the pattern travels and turns with it. |
-| `normal` | vec3 | The face's normal: one of ±x, ±y, ±z. |
+| `face` | vec3 | Local face normal before rotation. Use it to orient a grain along a beam. |
+| `normal` | vec3 | Face normal in world space. |
+| `surface` | vec3 | Continuous hit point for custom materials. The shipped recipes use `cell` to keep the face pixelated. |
 | `base` | vec3 | The material's catalog colour (linear). |
 | `time` | number | Seconds since start. A recipe that reads it is animated: its cells are treated as changing every frame. |
 | `res` | number | Cells per 10 cm (1 at 10 cm voxels, 4 at 2.5 cm). |
@@ -79,6 +81,7 @@ look leaves_pink, leaves_copper {        # one recipe for two materials
 | `noise(p, size)` | number 0..1 | Smooth 3D noise: blobs about `size` across, with finer detail inside. It repeats every 4 × `size`, at an angle to the grid so the repeat does not line up with it. Far away it fades to its average instead of flickering. |
 | `chips(p, size)` | 0 to 1 | One random value per angular fragment about `size` wide: rock facets, pebbles, bark plates. It never repeats, and fades to 0.5 once a fragment is smaller than a pixel. |
 | `seams(p, size)` | 0 and up | 0 on the border between the same fragments, rising inwards. Use it for cracks and gaps. It fades to 0.3 far away. |
+| `flecks(p, size)` | 0 to 1 | Irregular grains sampled in blocks of the given size. The value fades to the mean once a grain becomes too small to resolve. Stretch the input along an axis to make wood fibres. |
 | `checker(p, size)` | 0 or 1 | 3D checkerboard of blocks `size` wide. It fades to 0.5 once a block is smaller than a pixel. |
 | `hash(p)` | number 0..1 | A random value per whole cell of `p`. `hash(cell)` varies cell by cell; `hash(floor(cell / 2.5cm))` varies in 2.5 cm blocks. |
 | `gradient(name, s)` | vec3 | The colour at `s` (0..1) on a [gradient](#gradients) defined above the recipe. |

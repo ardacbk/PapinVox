@@ -83,7 +83,7 @@ fn pixel(id: MaterialId, base: Color, x: i32, y: i32) -> Color {
                 color = mix(color, rgb(0xe7f36a), 0.39);
             }
         }
-        LOG | BARK_BIRCH | BARK_PLANE | BARK_PINE | HEARTWOOD => {
+        LOG | BARK_BIRCH | BARK_PLANE | BARK_PINE | HEARTWOOD | BEAM_X | BEAM_Z | POST => {
             if top {
                 let ring = (7 - x).abs().max((8 - x).abs()) + 2 * (y - 4).abs();
                 color = match ring {

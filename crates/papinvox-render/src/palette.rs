@@ -29,6 +29,8 @@ const RELIEF_CACHE: u64 = 1 << 21;
 pub(crate) const MAT_FLAG_LOOK: u32 = 1;
 pub(crate) const MAT_FLAG_FOLIAGE: u32 = 2;
 pub(crate) const MAT_FLAG_EMIT: u32 = 4;
+const MAT_FLAG_JOINERY: u32 = 8;
+const MAT_FLAG_TIMBER: u32 = 16;
 
 /// 256 entries of colour (linear) and flags, then 256 of the light each
 /// material gives off (trace.wgsl `palette[256 + id]`).
@@ -39,6 +41,13 @@ pub(crate) fn base_palette() -> Vec<[f32; 4]> {
         // catalog colours are authored in sRGB; shading happens in linear space
         let lin = |c: f32| c.powf(2.2);
         let flags = if m.foliage { MAT_FLAG_FOLIAGE } else { 0 } | if m.emits() { MAT_FLAG_EMIT } else { 0 };
+        use papinvox_core::material::ids::{BEAM_X, BEAM_Z, BRICK, PLANKS, POST};
+        let flags = flags
+            | match m.id {
+                PLANKS | POST | BEAM_X | BEAM_Z => MAT_FLAG_JOINERY | MAT_FLAG_TIMBER,
+                BRICK => MAT_FLAG_JOINERY,
+                _ => 0,
+            };
         pal[m.id as usize] = [lin(m.color[0]), lin(m.color[1]), lin(m.color[2]), flags as f32];
         pal[256 + m.id as usize] = [m.light[0], m.light[1], m.light[2], 0.0];
     }

@@ -4,6 +4,7 @@ impl Tool {
     /// Description, primary use, secondary use and wheel function.
     pub(super) fn guide(self) -> [&'static str; 4] {
         match self {
+            Self::Modules => ["Snap walls and floors together. Shift+B equips the kit.", "Place", "Rotate", "Piece"],
             Self::Sculpt => ["Hold to dig or grow. The free end follows your look and joins the ground.", "Dig", "Grow", "Radius"],
             Self::Glow => ["Set a glowing crystal cluster on bare ground.", "Place", "", ""],
             Self::Earth => ["Move the earth between a hollow and its rim.", "Push out", "Pull in", "Radius"],

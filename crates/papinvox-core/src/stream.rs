@@ -52,7 +52,7 @@ const CACHE_COLUMNS: usize = 20_000;
 /// The rows of one column, as generated: `chunks[i]` is chunk row `floor + i`.
 pub(crate) struct Column {
     floor: i32,
-    chunks: Vec<Chunk>,
+    chunks: Vec<Arc<Chunk>>,
 }
 
 /// Loaded columns past the box: (x, z) chunk column to its loaded rows
@@ -70,6 +70,11 @@ pub struct Stream {
     columns: Columns,
     /// Columns still to load for the focus, nearest last.
     pending: Vec<(i32, i32)>,
+    /// One distance order for both the deterministic loader and prefetch.
+    offsets: Arc<[(i32, i32)]>,
+    /// Cleared after the last clean-up until the focus moves or new land
+    /// outside the keep square arrives (a body or an edit).
+    check_outside: bool,
     // Warm only the cache. The tick still chooses the actual columns
     // after commands, body movement and changes of focus.
     warming: Option<std::thread::JoinHandle<()>>,
@@ -106,7 +111,7 @@ fn half_chunks(metres: f32) -> i32 {
 
 /// The rows of the far land's fine column (`cx`, `cz`) as generated, from
 /// row 0 up to over everything on it (all air above).
-type Rows = Arc<[Option<Chunk>]>;
+type Rows = Arc<[Option<Arc<Chunk>>]>;
 type CachedRows = Arc<std::sync::OnceLock<Rows>>;
 
 /// Fine columns of the far land as generated, shared by the land loaded
@@ -154,7 +159,7 @@ impl ColumnCache {
         rows.get_or_init(|| {
             let o = IVec2::new(cx, cz) * CHUNK;
             let top = (far.top(o, o + IVec2::splat(CHUNK)).div_euclid(CHUNK) + 1).max(1);
-            far.column(0, cx, cz, 0..top).into()
+            far.column(0, cx, cz, 0..top).into_iter().map(|ch| ch.map(Arc::new)).collect()
         })
         .clone()
     }
@@ -176,7 +181,7 @@ impl FarTerrain for CachedFar<'_> {
         // under row 0 (dug out land only): made here
         let under = if cy.start < 0 { self.far.column(0, cx, cz, cy.start..cy.end.min(0)) } else { vec![] };
         let start = cy.start;
-        cy.map(|y| if y < 0 { under[(y - start) as usize].clone() } else { rows.get(y as usize).cloned().flatten() }).collect()
+        cy.map(|y| if y < 0 { under[(y - start) as usize].clone() } else { rows.get(y as usize).and_then(Option::as_deref).cloned() }).collect()
     }
 
     fn top(&self, lo: IVec2, hi: IVec2) -> i32 {
@@ -188,14 +193,13 @@ impl FarTerrain for CachedFar<'_> {
 /// its deepest rock (rays and water stop on that) to [`HEADROOM_M`] of air
 /// over everything that grows on it.
 fn make_column(far: &FarLand, cache: &ColumnCache, cx: i32, cz: i32) -> Column {
-    let mut chunks: Vec<Option<Chunk>> = cache.get_or_make(far, cx, cz).to_vec();
-    let deep = |c: &Option<Chunk>| c.as_ref().is_some_and(|ch| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m)));
+    let chunks = cache.get_or_make(far, cx, cz);
+    let deep = |c: &Option<Arc<Chunk>>| c.as_ref().is_some_and(|ch| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m)));
     let floor = (chunks.iter().position(|c| !deep(c)).unwrap_or(0) as i32 - 1).max(0);
     // room over the land for a walker's head and a thrown piece
     let air = (HEADROOM_M / crate::voxel_size_m() / CHUNK as f32).ceil() as i32;
     let end = chunks.iter().rposition(Option::is_some).map_or(floor, |i| i as i32 + 1) + air;
-    chunks.resize((end as usize).max(chunks.len()), None);
-    let chunks = chunks.into_iter().skip(floor as usize).take((end - floor) as usize).map(Option::unwrap_or_default).collect();
+    let chunks = (floor..end).map(|y| chunks.get(y as usize).cloned().flatten().unwrap_or_default()).collect();
     Column { floor, chunks }
 }
 
@@ -203,12 +207,17 @@ impl Stream {
     /// The land around the landscape `p`; None for worlds without far land.
     pub fn new(p: &GenParams) -> Option<Self> {
         let far = Arc::new(FarLand::new(p)?);
+        let reach = half_chunks(LOAD_HALF_M) + 2;
+        let mut offsets: Vec<_> = (-reach..=reach).flat_map(|z| (-reach..=reach).map(move |x| (x, z))).collect();
+        offsets.sort_unstable_by_key(|&(x, z)| (x * x + z * z, z, x));
         Some(Self {
             far,
             home: p.chunks,
             focus: None,
             columns: BTreeMap::new(),
             pending: vec![],
+            offsets: offsets.into(),
+            check_outside: true,
             warming: None,
             changed: Default::default(),
             shared: Arc::default(),
@@ -233,6 +242,13 @@ impl Stream {
     /// loaded over or under it): chunk column → chunk rows (from, to).
     pub fn columns(&self) -> &Columns {
         &self.columns
+    }
+
+    /// An unallocated row above a fully generated column is known sky.
+    /// Edits materialize it on demand in `stream_ensure`. Unknown columns
+    /// and the rock below a column are never reported as empty space.
+    pub fn above_loaded(&self, chunk: IVec3) -> bool {
+        self.band(chunk.x, chunk.z).is_some_and(|(_, top)| chunk.y >= top)
     }
 
     fn in_home(&self, cx: i32, cz: i32) -> bool {
@@ -286,17 +302,17 @@ impl Stream {
         self.focus = Some(at);
         let c = IVec2::new(at.x, at.z).div_euclid(IVec2::splat(CHUNK));
         let r = half_chunks(LOAD_HALF_M);
-        let mut cols = vec![];
-        for z in c.y - r..=c.y + r {
-            for x in c.x - r..=c.x + r {
-                if !self.in_home(x, z) && !self.columns.contains_key(&(x, z)) {
-                    cols.push((x, z));
-                }
+        self.pending.clear();
+        self.check_outside = true;
+        for &(dx, dz) in self.offsets.iter().rev() {
+            if dx.abs().max(dz.abs()) > r {
+                continue;
+            }
+            let (x, z) = (c.x + dx, c.y + dz);
+            if !self.in_home(x, z) && !self.columns.contains_key(&(x, z)) {
+                self.pending.push((x, z));
             }
         }
-        // nearest last, ties in a fixed order
-        cols.sort_by_key(|&(x, z)| (std::cmp::Reverse((x - c.x).pow(2) + (z - c.y).pow(2)), std::cmp::Reverse((z, x))));
-        self.pending = cols;
         self.prefetch(at);
     }
 
@@ -314,7 +330,8 @@ impl Stream {
         if !s.running {
             s.running = true;
             let (shared, far, cache, home) = (self.shared.clone(), self.far.clone(), self.cache.clone(), self.home);
-            std::thread::spawn(move || crate::gen::as_background(crate::gen::Background::Ahead, || generate_ahead(&shared, &far, &cache, home)));
+            let offsets = self.offsets.clone();
+            std::thread::spawn(move || crate::gen::as_background(crate::gen::Background::Ahead, || generate_ahead(&shared, &far, &cache, home, &offsets)));
         }
         drop(s);
         self.shared.wake.notify_all();
@@ -331,15 +348,10 @@ impl Drop for Stream {
 /// The generating thread: the columns around the wanted place that are
 /// neither loaded nor made, nearest first, a batch at a time on the cores
 /// that background work may use (first of all background work).
-fn generate_ahead(shared: &Shared, far: &FarLand, cache: &ColumnCache, home: IVec3) {
-    let workers = (std::thread::available_parallelism().map_or(1, usize::from) - 1).max(1);
-    let reach = half_chunks(LOAD_HALF_M) + 2;
+fn generate_ahead(shared: &Shared, far: &FarLand, cache: &ColumnCache, home: IVec3, offsets: &[(i32, i32)]) {
+    let workers = crate::gen::background_cores();
     let in_home = |x: i32, z: i32| (0..home.x).contains(&x) && (0..home.z).contains(&z);
-    // Order offsets once, outside both locks. Resume at the next offset
-    // for each batch instead of rescanning the whole window (15,625
-    // columns at 1.25 cm) while the simulation waits to take a column.
-    let mut offsets: Vec<_> = (-reach..=reach).flat_map(|z| (-reach..=reach).map(move |x| (x, z))).collect();
-    offsets.sort_unstable_by_key(|&(x, z)| (x * x + z * z, z, x));
+    // Resume at the next offset rather than rescanning the whole window.
     let mut centre = None;
     let mut next = 0;
     loop {
@@ -356,7 +368,7 @@ fn generate_ahead(shared: &Shared, far: &FarLand, cache: &ColumnCache, home: IVe
                     }
                     let mut cols = vec![];
                     let made = cache.map.lock().unwrap();
-                    while next < offsets.len() && cols.len() < 4 * workers {
+                    while next < offsets.len() && cols.len() < 20 * workers {
                         let (dx, dz) = offsets[next];
                         next += 1;
                         let (x, z) = (c.x + dx, c.y + dz);
@@ -411,10 +423,15 @@ impl Sim {
         for (cy, ch) in (col.floor..).zip(col.chunks) {
             let c = IVec3::new(cx, cy, cz);
             self.water.on_chunk_loaded(c, &ch, true);
-            self.world.insert_generated(c, ch);
+            self.world.chunks.insert_shared(c, ch);
             coords.push(c);
         }
         st.columns.insert((cx, cz), (col.floor, end));
+        if let Some(f) = st.focus {
+            let dx = (cx - f.x.div_euclid(CHUNK)).abs();
+            let dz = (cz - f.z.div_euclid(CHUNK)).abs();
+            st.check_outside |= dx.max(dz) > half_chunks(KEEP_HALF_M);
+        }
         self.rigid.forget_chunks(&coords);
     }
 
@@ -551,7 +568,7 @@ impl Sim {
     fn unload_far(&mut self, bodies: &[(i32, i32)]) {
         let st = self.stream.as_ref().unwrap();
         let Some(f) = st.focus else { return };
-        if st.columns.len() <= st.changed.len() {
+        if !st.check_outside || st.columns.len() <= st.changed.len() {
             return;
         }
         let f = IVec2::new(f.x, f.z).div_euclid(IVec2::splat(CHUNK));
@@ -564,6 +581,10 @@ impl Sim {
             })
             .map(|(&k, &v)| (k, v))
             .collect();
+        if far.is_empty() {
+            self.stream.as_mut().unwrap().check_outside = bodies.iter().any(|&(x, z)| (x - f.x).abs().max((z - f.y).abs()) > keep);
+            return;
+        }
         let mut gone = vec![];
         for ((x, z), (from, to)) in far {
             if gone.len() >= UNLOADS_PER_TICK {
@@ -586,7 +607,7 @@ impl Sim {
         for (x, z, from, to) in gone {
             for y in from..to {
                 let c = IVec3::new(x, y, z);
-                if let Some(ch) = self.world.unload_chunk(c) {
+                if let Some(ch) = self.world.chunks.remove_shared(&c) {
                     self.water.on_chunk_unloaded(c);
                     coords.push(c);
                     freed.push(ch);
@@ -648,6 +669,44 @@ mod tests {
 
     fn landscape() -> GenParams {
         GenParams::default()
+    }
+
+    #[test]
+    fn sorted_offsets_keep_the_original_tie_order() {
+        let p = landscape();
+        let mut st = Stream::new(&p).unwrap();
+        let c = IVec2::new(-2, 7);
+        let r = half_chunks(LOAD_HALF_M);
+        st.set_focus(IVec3::new(c.x, 0, c.y) * CHUNK);
+        let mut expected = vec![];
+        for z in c.y - r..=c.y + r {
+            for x in c.x - r..=c.x + r {
+                if !st.in_home(x, z) {
+                    expected.push((x, z));
+                }
+            }
+        }
+        expected.sort_unstable_by_key(|&(x, z)| ((x - c.x).pow(2) + (z - c.y).pow(2), z, x));
+        assert_eq!(st.pending.iter().rev().copied().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn editing_a_shared_column_preserves_its_generated_copy() {
+        let mut sim = Sim::new(crate::world::World::new());
+        sim.set_terrain(&landscape());
+        sim.load_column(-1, 3);
+        let stream = sim.stream.as_ref().unwrap();
+        let (from, _) = stream.columns[&(-1, 3)];
+        let chunk = IVec3::new(-1, from, 3);
+        let p = chunk * CHUNK;
+        let original = stream.cache.get_or_make(&stream.far, -1, 3);
+        let pristine = original[from as usize].as_deref().unwrap();
+        assert!(std::ptr::eq(pristine, sim.world.chunk(chunk).unwrap()));
+        assert_eq!(sim.world.material(p), STONE);
+        sim.world.set_raw(p, AIR);
+        assert_eq!(sim.world.material(p), AIR);
+        assert_eq!(pristine.brick(0).get(0), STONE);
+        assert!(!std::ptr::eq(pristine, sim.world.chunk(chunk).unwrap()));
     }
 
     /// Any rows of a far column are the same chunks: loading, digging under

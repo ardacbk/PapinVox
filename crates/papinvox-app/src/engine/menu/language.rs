@@ -98,7 +98,7 @@ mod tests {
             assert!(keys.insert(key) && !value.is_empty(), "{line}");
         }
         let tr = Language::Turkish;
-        for t in TOOLS.into_iter().chain([Tool::Glow, Tool::Sculpt]) {
+        for t in TOOLS.into_iter().chain([Tool::Glow, Tool::Sculpt, Tool::Modules]) {
             let title = tr.text(t.label());
             assert!(keys.contains(t.label()) && Ui::label_width(title, true) <= 81, "{title}");
             let [desc, left, right, wheel] = t.guide();

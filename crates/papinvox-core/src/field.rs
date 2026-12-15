@@ -92,7 +92,7 @@ pub const FELL_DM: i32 = 22;
 
 /// Materials the axe can cut, including the different forest barks.
 pub fn timber(m: MaterialId) -> bool {
-    matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE | HEARTWOOD | PLANKS | CHAR)
+    matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE | HEARTWOOD | PLANKS | CHAR | POST | BEAM_X | BEAM_Z)
 }
 
 type Writes = Vec<(IVec3, MaterialId)>;

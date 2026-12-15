@@ -217,6 +217,7 @@ impl Menu {
         let region = match e.origin.scene {
             Scene::Landscape => "River valley",
             Scene::Wildwood => "Wildwood",
+            Scene::Vale => "Silver Vale",
             Scene::Gorge => "Ember gorge",
             Scene::Highlands => "Highlands",
             _ => "",

@@ -9,6 +9,8 @@
 //! the time from the input to the end of the first frame that shows it.
 //! `--record DIR` also writes every third frame (for a clip; the readback
 //! slows it down, so measure without it).
+//! With `--live`, use the selected landscape and the window's simulation
+//! budget and dynamic resolution. We still wait for each image to finish.
 
 use super::*;
 use papinvox_core::material::ids;
@@ -86,6 +88,8 @@ struct FrameRec {
     tick_ms: f64,
     upload: u64,
     bodies: usize,
+    scale: f32,
+    dropped_s: f64,
 }
 
 /// An edit waiting to be seen: (label, cell, input time).
@@ -95,8 +99,9 @@ struct Pending {
     at: Instant,
 }
 
-pub(crate) fn play(record: Option<&str>) {
-    let mut app = App::new();
+pub(crate) fn play(record: Option<&str>, landscape: Option<GenParams>) {
+    let live = landscape.is_some();
+    let mut app = landscape.map_or_else(App::new, App::with_params);
     let r = app.demo.params.res;
     let m = 10.0 * r as f32; // cells per metre
     let (w, h) = (1920u32, 1080u32);
@@ -169,9 +174,22 @@ pub(crate) fn play(record: Option<&str>) {
     }
     app.e.player = Some(pl);
     app.e.camera = Camera::look_at(app.e.player.as_ref().unwrap().eye(), woods + Vec3::Y * 1.6 * m, 70.0);
+    if live {
+        println!("window budgets, adaptive resolution, scene {:?}, seed {}", app.demo.params.scene, app.demo.params.seed);
+        app.e.wait_lod();
+        off.reset_clock();
+    }
+    let frame = |off: &mut papinvox_app::Offscreen, app: &mut App| {
+        if live {
+            off.live_frame(&mut app.e, &mut app.demo)
+        } else {
+            off.frame(&mut app.e, &mut app.demo);
+            0.
+        }
+    };
     // warm up: the first frames build the grass and fill the history
     for _ in 0..30 {
-        off.frame(&mut app.e, &mut app.demo);
+        frame(&mut off, &mut app);
         off.gfx.device.poll(wgpu::Maintain::Wait);
     }
     off.reset_clock();
@@ -332,14 +350,16 @@ pub(crate) fn play(record: Option<&str>) {
         let ticks0 = app.e.sim.tick;
         let up0 = off.gfx.renderer.uploads.total_bytes;
         let t = Instant::now();
-        off.frame(&mut app.e, &mut app.demo);
+        let dropped_s = frame(&mut off, &mut app);
         let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
-        let g = &off.gfx;
+        let g = &mut off.gfx;
         g.device.poll(wgpu::Maintain::Wait);
         let ms = t.elapsed().as_secs_f64() * 1e3;
         let done = Instant::now();
-        let gpu = g.renderer.pass_times(&g.device).unwrap_or_default();
+        let gpu = if live { g.renderer.live_pass_times(&g.device) } else { g.renderer.pass_times(&g.device) }.unwrap_or_default();
         recs.push(FrameRec {
+            scale: g.renderer.render_scale,
+            dropped_s,
             phase,
             t: (app.e.sim.tick - phase_t0) as f32 / 60.0,
             ms,
@@ -405,6 +425,21 @@ pub(crate) fn play(record: Option<&str>) {
         summary(p.name(), &f);
     }
     summary("whole route", &recs.iter().collect::<Vec<_>>());
+    if live && !recs.is_empty() {
+        let mut scales: Vec<_> = recs.iter().map(|r| r.scale).collect();
+        scales.sort_by(f32::total_cmp);
+        let dropped = recs.iter().map(|r| r.dropped_s).sum::<f64>();
+        let elapsed = recs.iter().map(|r| r.ticks).sum::<u64>() as f64 / 60. + dropped;
+        println!(
+            "render scale min/median/max: {:.0}/{:.0}/{:.0}%, simulation time dropped: {:.3} s of {:.2} s ({:.1}%)",
+            scales[0] * 100.,
+            scales[scales.len() / 2] * 100.,
+            scales[scales.len() - 1] * 100.,
+            dropped,
+            elapsed,
+            100. * dropped / elapsed.max(0.001)
+        );
+    }
     println!("stuck (walking without moving): {stuck_s:.1} s");
     for label in ["dig", "tree cut"] {
         let l: Vec<f64> = latencies.iter().filter(|(k, _)| *k == label).map(|(_, v)| *v).collect();
@@ -436,13 +471,14 @@ pub(crate) fn play(record: Option<&str>) {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let path = format!("bench/play_{stamp}.csv");
     let mut csv = format!(
-        "# play source={} voxel_cm={}\nphase,t,ms,cpu_ms,gpu_trace_ms,gpu_total_ms,ticks,tick_ms,upload_bytes,bodies\n",
+        "# play source={} voxel_cm={} live={live} scene={:?} seed={}\nphase,t,ms,cpu_ms,gpu_trace_ms,gpu_total_ms,ticks,tick_ms,upload_bytes,bodies,scale,dropped_ms\n",
         source_id(),
-        papinvox_core::voxel_size_m() * 100.0
+        papinvox_core::voxel_size_m() * 100.0,
+        app.demo.params.scene, app.demo.params.seed
     );
     for r in &recs {
         csv += &format!(
-            "{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{},{}\n",
+            "{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.3},{},{},{:.2},{:.3}\n",
             r.phase.name(),
             r.t,
             r.ms,
@@ -452,7 +488,9 @@ pub(crate) fn play(record: Option<&str>) {
             r.ticks,
             r.tick_ms,
             r.upload,
-            r.bodies
+            r.bodies,
+            r.scale,
+            1000. * r.dropped_s
         );
     }
     match std::fs::write(&path, csv) {

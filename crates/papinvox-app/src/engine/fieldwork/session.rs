@@ -15,7 +15,7 @@ const SEATED: u8 = 64;
 const SWIMMING: u8 = 128;
 
 // Append only. These numbers must not depend on the order in the pack.
-const ITEMS: [Tool; 26] = [
+const ITEMS: [Tool; 27] = [
     Tool::Build,
     Tool::Paint,
     Tool::Ignite,
@@ -42,6 +42,7 @@ const ITEMS: [Tool; 26] = [
     Tool::Beacon,
     Tool::Sculpt,
     Tool::Glow,
+    Tool::Modules,
 ];
 
 fn item(tool: Tool) -> u8 {

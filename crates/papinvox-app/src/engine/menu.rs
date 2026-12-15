@@ -87,6 +87,8 @@ pub enum Tool {
     Beacon,
     Sculpt,
     Glow,
+    /// Modular construction and fine finishing.
+    Modules,
 }
 const FIELD: &[Tool] = &[
     Tool::Sculpt,
@@ -103,7 +105,7 @@ const FIELD: &[Tool] = &[
     Tool::Skiff,
 ];
 const WORKSHOP: &[Tool] = &[Tool::Water, Tool::Ignite, Tool::Blast, Tool::Select, Tool::Stamp];
-const OBJECTS: &[Tool] = &[Tool::Glow, Tool::Lantern, Tool::Skiff, Tool::Bridge, Tool::Grove, Tool::Garden];
+const OBJECTS: &[Tool] = &[Tool::Modules, Tool::Glow, Tool::Lantern, Tool::Skiff, Tool::Bridge, Tool::Grove, Tool::Garden];
 
 const TOOLS: [Tool; 24] = [
     Tool::Earth,
@@ -140,6 +142,7 @@ impl Tool {
         match self {
             Self::Sculpt => "Sculpt",
             Self::Glow => "Glowstone",
+            Self::Modules => "Build",
             Self::Build => "Brush",
             Self::Paint => "Paint",
             Self::Ignite => "Fire",
@@ -173,7 +176,7 @@ impl Tool {
 
     pub(super) fn repeat_delay(self, ticks: u32) -> u64 {
         match self {
-            Self::Sculpt => 4,
+            Self::Sculpt | Self::Modules => 4,
             Self::Axe => 20,
             Self::Earth | Self::Level => 12,
             Self::Trail | Self::Garden => 6,
@@ -426,7 +429,7 @@ impl Engine {
         let tools = if self.controls.sculpting {
             order.extend_from_slice(FIELD);
             order.extend_from_slice(WORKSHOP);
-            order.extend([Tool::Glow, Tool::Lantern]);
+            order.extend([Tool::Glow, Tool::Lantern, Tool::Modules]);
             order.as_slice()
         } else {
             &TOOLS[..]
@@ -693,6 +696,14 @@ impl Engine {
         }
         if pressed && self.controls.sculpting && self.controls.editing && key == KeyCode::KeyB && self.bindings.action_for(Binding::Key(key)).is_none() {
             if !self.paused() {
+                if self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight) {
+                    if self.tool() == Tool::Modules {
+                        self.swap_tool()
+                    } else {
+                        self.equip_tool(Tool::Modules);
+                    }
+                    return true;
+                }
                 self.open_menu(Page::Quick);
                 return true;
             }
@@ -1369,7 +1380,7 @@ mod tests {
         assert!(e.menu_key(&mut (), KeyCode::KeyB, true));
         assert_eq!(e.menu.page, Page::Quick);
         e.frame(&mut (), 0.);
-        assert_eq!(e.menu.hits.iter().filter(|h| matches!(h.0, Action::Equip(_))).count(), 19);
+        assert_eq!(e.menu.hits.iter().filter(|h| matches!(h.0, Action::Equip(_))).count(), 20);
         e.menu.focus = e.menu.hits.iter().position(|h| h.0 == Action::Equip(Tool::Hook));
         assert!(e.menu_key(&mut (), KeyCode::Digit2, true));
         assert_eq!(e.field.pins[1], Some(Tool::Hook));

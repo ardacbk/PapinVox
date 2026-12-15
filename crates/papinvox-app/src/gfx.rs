@@ -7,6 +7,7 @@ use std::time::{Instant, SystemTime};
 use papinvox_core::sim::FixedClock;
 use papinvox_render::Renderer;
 
+use crate::autoscale::AutoScale;
 use crate::{Config, Engine, Game, LoadStep};
 
 /// Bytes of new coarse levels sent to the GPU a frame (about 2 ms of copying;
@@ -141,6 +142,29 @@ impl Gfx {
                 println!("{}", engine.status);
                 Ok(())
             }
+        }
+    }
+
+    pub(crate) fn adapt_scale(&mut self, engine: &mut Engine, scale: &mut AutoScale, dt: f64, now: Instant) {
+        self.renderer.set_live_times(true);
+        if let Some(enabled) = engine.view.auto_scale.take() {
+            engine.gpu_info.auto_scale = enabled;
+            let target = scale.target_s;
+            *scale = AutoScale::new(scale.max);
+            scale.target_s = target;
+        }
+        if let Some(s) = engine.view.render_scale {
+            scale.max = s;
+        }
+        engine.gpu_info.scale_limit = scale.max;
+        let gpu = self.renderer.live_pass_times(&self.device);
+        engine.gpu_info.gpu_ms = gpu.map(|t| t.total() as f32);
+        // the trace grows with the traced pixels, the passes after it do not
+        let gpu = gpu.map(|t| (t.trace / 1000.0, (t.particles + t.taa + t.blit) / 1000.0));
+        // by the GPU's time also behind the pause menu (the world is still drawn)
+        if engine.view.render_scale.is_none() && engine.gpu_info.auto_scale && (gpu.is_some() || !engine.paused()) {
+            let cpu = now.elapsed().as_secs_f64();
+            engine.view.render_scale = scale.update(engine.gpu_info.render_scale, dt, cpu, gpu);
         }
     }
 
@@ -320,6 +344,7 @@ pub struct Offscreen {
     pub gfx: Gfx,
     tex: wgpu::Texture,
     clock: FixedClock,
+    scale: AutoScale,
     last_frame: Instant,
     frame: u32,
 }
@@ -341,7 +366,9 @@ impl Offscreen {
             view_formats: &[],
         });
         let gfx = Gfx::new(device, queue, adapter.get_info(), format, size, engine, config)?;
-        Ok(Self { gfx, tex, clock: FixedClock::default(), last_frame: Instant::now(), frame: 0 })
+        let mut scale = AutoScale::new(config.render_scale);
+        scale.target_s = 1.0 / f64::from(config.target_fps.max(1.0));
+        Ok(Self { gfx, tex, clock: FixedClock::default(), scale, last_frame: Instant::now(), frame: 0 })
     }
 
     /// The frame drawn last.
@@ -356,8 +383,23 @@ impl Offscreen {
         self.last_frame = Instant::now();
     }
 
-    /// One frame of the live loop, as in the window: the ticks that are due
-    /// by the wall clock, [`Engine::frame`], then the draw.
+    /// Run the window's tick budget and adaptive resolution offscreen.
+    /// Enables asynchronous GPU timings for this renderer. Returns seconds
+    /// of simulation time dropped in this frame, if any.
+    pub fn live_frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G) -> f64 {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f64();
+        self.last_frame = now;
+        let before = self.clock.dropped_time;
+        let alpha = crate::advance_live(&mut self.clock, engine, game, dt);
+        engine.frame(game, dt as f32);
+        self.gfx.adapt_scale(engine, &mut self.scale, dt, now);
+        self.present(engine, alpha, dt as f32);
+        self.clock.dropped_time - before
+    }
+
+    /// All ticks due by the wall clock, [`Engine::frame`], then the draw.
+    /// For stress tests with fixed image quality and synchronous ticks.
     pub fn frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64();
@@ -374,6 +416,10 @@ impl Offscreen {
     /// benchmark sequence). Includes the same view updates as a live frame.
     pub fn draw_frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G, alpha: f32, dt: f32) {
         engine.frame(game, dt);
+        self.present(engine, alpha, dt);
+    }
+
+    fn present(&mut self, engine: &mut Engine, alpha: f32, dt: f32) {
         // no sound off screen
         engine.sounds.clear();
         self.gfx.service(engine);
