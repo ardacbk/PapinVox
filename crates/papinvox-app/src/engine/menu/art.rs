@@ -66,20 +66,20 @@ impl Canvas<'_> {
         Canvas { x: ((w - 544. * unit) * 0.5).round(), y: ((h - 300. * unit) * 0.5).round(), ui, unit, lang }
     }
 
-    pub(super) fn bold(&mut self, x: i32, y: i32, scale: u32, s: &str, color: Color) {
+    pub fn bold(&mut self, x: i32, y: i32, scale: u32, s: &str, color: Color) {
         let [x, y, _, _] = self.bounds([x, y, 0, 0]);
         self.ui.label(x, y, self.unit * scale as f32, color, self.lang.text(s), true);
     }
 
-    pub(super) fn centre(&mut self, cx: i32, y: i32, s: &str, color: Color) {
+    pub fn centre(&mut self, cx: i32, y: i32, s: &str, color: Color) {
         self.text(cx - Ui::label_width(self.lang.text(s), false) / 2, y, 1, s, color);
     }
 
-    pub(super) fn right(&mut self, x: i32, y: i32, s: &str, color: Color) {
+    pub fn right(&mut self, x: i32, y: i32, s: &str, color: Color) {
         self.text(x - Ui::label_width(self.lang.text(s), false), y, 1, s, color);
     }
 
-    pub(super) fn sprite(&mut self, x: i32, y: i32, r: i32, rows: &[&str]) {
+    pub fn sprite(&mut self, x: i32, y: i32, r: i32, rows: &[&str]) {
         for (i, row) in rows.iter().enumerate() {
             let mut pixels = row.as_bytes();
             let mut dx = 0;
@@ -150,6 +150,15 @@ impl Canvas<'_> {
         );
     }
 
+    pub(super) fn brand(&mut self, x: i32, y: i32, seconds: f32, brand: Option<&str>) {
+        let Some(title) = brand else { return self.wordmark(x, y, 3, seconds) };
+        let title = fit(title, 190 / 3, true);
+        self.bold(x + 2, y + 4, 3, &title, INK);
+        self.bold(x, y, 3, &title, GOLD);
+        self.rect([x, y + 31, 184, 2], MINT);
+        self.glint(x + 182, y + 31, 2, LIGHT);
+    }
+
     /// The wordmark is cut from eight different stepped blocks. Draw all
     /// outlines first so the carved faces share a single dark silhouette.
     pub(super) fn wordmark(&mut self, x: i32, y: i32, r: i32, phase: f32) {
@@ -199,7 +208,7 @@ impl Canvas<'_> {
     }
 }
 
-pub(super) fn loading(ui: &mut Ui, steps: &[(&str, LoadStep)], seconds: f32, lang: Language) {
+pub(super) fn loading(ui: &mut Ui, steps: &[(&str, LoadStep)], seconds: f32, lang: Language, brand: Option<&str>) {
     let (w, h) = (ui.size.0 as f32, ui.size.1 as f32);
     let unit = (w / 400.).min(h / 310.).max(0.1);
     let mut c = Canvas { x: (w * 0.5).floor(), y: (h * 0.5).floor(), ui, unit, lang };
@@ -282,7 +291,7 @@ pub(super) fn loading(ui: &mut Ui, steps: &[(&str, LoadStep)], seconds: f32, lan
             c.rect([x + side * 2, y - 1 + flap, 2, 1], INK);
         }
     }
-    c.wordmark(-106, -74, 3, seconds);
+    c.brand(-106, -74, seconds, brand);
     let current = steps.iter().find(|s| s.1 == LoadStep::Now).map_or("Entering the world", |s| s.0);
     let done = steps.iter().filter(|s| s.1 == LoadStep::Done).count() as f32;
     let progress = ((done + 0.35) / steps.len().max(1) as f32).min(1.);

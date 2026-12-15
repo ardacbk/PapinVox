@@ -2,7 +2,6 @@ Play	Oyna
 Resume	Devam et
 Tools	Araçlar
 Materials	Malzemeler
-Atlas	Atlas
 Save & load	Kayıtlar
 Settings	Ayarlar
 Controls	Kontroller
@@ -129,7 +128,7 @@ Height	Yükseklik
 Use a plan or a copy of a marked region.	Bir planı veya seçili bölgenin kopyasını yerleştir.
 Build	İnşa et
 Drop loose	Serbest bırak
-Copy a selection or choose a plan in the atlas first.	Önce seçim kopyala ya da atlastan bir plan al.
+Copy a selection or load a saved plan first.	Önce bir seçim kopyala ya da kayıtlı bir plan yükle.
 Belt	Kemer
 Press 1-9 for a slot, then pick a block	1-9 ile yuva seç, sonra bir blok al
 Point at a tool and press 1-9 to pin or unpin it	Bir aletin üzerine gel ve 1-9 ile kemere tak veya çıkar
@@ -315,45 +314,6 @@ Menu	Menü
 Hide help	Yardımı gizle
 Last tool	Önceki araç
 Brush size	Fırça boyutu
-Break object	Nesneyi kır
-Ridge	Sırt
-River bend	Menderes
-Camp	Kamp
-Stairs	Merdiven
-Shelter	Barınak
-Narrows	Dar boğaz
-Trail complete	Rota tamam
-Map	Harita
-Plans	Planlar
-New world	Yeni dünya
-Seed	Tohum
-discovered	keşfedildi
-Zoom in	Yakınlaştır
-Zoom out	Uzaklaştır
-Track camp	Kampa yönel
-Visited	Gidildi
-Visit a marker on foot to unlock its plan.	İşarete yürüyerek ulaş ve planını aç.
-Set camp here	Buraya kamp kur
-Move camp here	Kampı buraya taşı
-Stop tracking	Takibi bırak
-Building plans	Yapı planları
-Launch on open water	Açık suya indir
-Sluice	Savak
-Fill it, then open the gate	Doldur ve kapağı aç
-Spray, pump and drain	Püskürt, doldur ve boşalt
-Trail light	Patika feneri
-Stone steps	Taş merdiven
-Visit	Keşfet
-92 m   /   Terrain	92 m   /   Arazi
-Enter a seed from 0 to 4294967295.	0 ile 4294967295 arası bir tohum gir.
-Leave this world?	Dünyadan ayrıl?
-Unsaved changes will be lost.	Kaydedilmemiş değişiklikler silinecek.
-New seed	Yeni tohum
-Start new world	Yeni dünyaya geç
-Landscape	Arazi
-Type a seed	Tohum gir
-Shuffle	Rastgele
-Create world	Dünya oluştur
 Entering the world	Dünyaya giriliyor
 Growing the forest	Orman büyüyor
 Terrain	Arazi
@@ -490,7 +450,6 @@ Tools / Box	Çanta / Seçim
 Mouse	Fare
 Pad: sticks	Oyun kolu / Çubuklar
 Pad: buttons	Oyun kolu / Tuşlar
-Atlas, trails and building plans	Atlas, rotalar ve yapı planları
 the clock stands still	Zaman durdu
 appearance recipes: ON	Malzeme desenleri açık
 appearance recipes: OFF (catalog colours)	Malzeme desenleri kapalı
@@ -498,7 +457,6 @@ support on place: ON (unsupported builds fall)	Desteksiz bloklar düşer
 support on place: OFF	Desteksiz bloklar havada kalır
 cube brush	Küp fırça
 sphere brush	Küre fırça
-Sluice  |  Left to build, Water jet to fill, dig the wooden gate	Sol tık ile kur, su jetiyle doldur, ahşap kapağı aç
 Menu, settings and resume	Menü, ayarlar ve oyuna dönüş
 Field and construction tools	Arazi ve inşa araçları
 Switch between the last two tools	Son iki alet arasında geçiş yap
@@ -543,8 +501,6 @@ Drained	Boşaltıldı
 Picked	Alındı
 Copied	Kopyalandı
 cells	voksel
-Plan unlocked	Plan açıldı
-Click to build, Ctrl+R to turn	Tıkla ve kur, Ctrl+R ile döndür
 Quick saved	Hızlı kayıt alındı
 Quick loaded	Hızlı kayıt yüklendi
 Previous save restored	Önceki kayıt geri yüklendi
@@ -564,29 +520,6 @@ h ago	saat önce
 days ago	gün önce
 just now	Az önce
 Save now	Kaydet
-Board a boat, then press F8	Kayığa bin, sonra F8 tuşuna bas
-Start or end the river cup while aboard	Kayıkta nehir yarışını başlat veya bitir
-Find a wider stretch of water	Daha geniş bir su alanı bul
-Race ended	Yarış bitti
-Lap	Tur
-Row to start	Kürek çek ve başla
-New best	Yeni rekor
-Finish time	Bitiş süresi
-Find open water	Açık su bul
-Board a skiff	Kayığa bin
-River cup	Nehir kupası
-Two laps. Three flags. Beat your best time.	İki tur, üç bayrak. Kendi rekorunu kır.
-Pass close to the orange flag.	Turuncu bayrağın yanından geç.
-The chequered flag marks the lap line.	Damalı bayrakta turu tamamla.
-The clock starts when you row.	Kürek çektiğinde süre başlar.
-Course best	Parkur rekoru
-Last run	Son yarış
-Continue race	Yarışa dön
-End race	Yarışı bitir
-Take skiff	Kayığı seç
-Start race	Yarışı başlat
-Chart here	Burada kur
-F8 aboard   Start or end a race	Kayıkta F8   Yarışı başlat veya bitir
 Objects	Eşyalar
 Sculpt	Yont
 Grow	Uzat
@@ -605,59 +538,11 @@ Extend down	Aşağı uzat
 Click to equip	Tıkla ve kuşan
 1-9 to pin	1-9 ile sabitle
 Shift+RMB	Shift+Sağ tık
-Snap walls and floors together. Shift+B equips the kit.	Duvarları ve döşemeleri hizala. Shift+B ile kuşan.
+Shift+B toggles the construction tool.	Shift+B ile inşa aracına geç veya geri dön.
 Piece	Parça
-Floor	Döşeme
-Wall	Duvar
-Refit	Dönüştür
-Refit wall   Release Shift to cancel	Duvarı dönüştür   İptal için Shift tuşunu bırak
-Shift: refit wall   Alt: free	Shift duvar değiştir   Alt serbest
-Wall was edited	Duvar elle düzenlenmiş
-Dismantle	Sök
-Match part	Parçayı seç
-Release X to cancel	Vazgeçmek için X tuşunu bırak
-Aim at an intact part	Hasarsız bir parçaya nişan al
-Already built	Bu parça zaten burada
-Plan exceeds the stamp limit	Plan boyut sınırını aşıyor
-Doorway	Kapı boşluğu
-Window	Pencere
-Roof	Çatı
-Gable	Çatı alnı
-Railing	Korkuluk
-Post	Direk
-Beam	Kiriş
-Chisel	Keski
-Timber	Ahşap
-Free aim	Serbest
-Level lock	Kilitli
-Axis lock	Eksen
-Shift+RMB: follow nearest edge	Shift+Sağ tık ile en yakın kenara geç
-Grid	Izgara
-Hold to carve   MMB: sample	Basılı tutarak oy   Orta tuş örnek al
-Shift+RMB: mirror	Shift+Sağ tık ile aynala
-Hold to lay   Shift+RMB: reset level	Basılı tutarak döşe   Shift+Sağ sıfırla
-Shift+wheel: lift   Alt: free	Shift+teker yükseklik   Alt serbest
-Aim at a surface	Bir yüzeye nişan al
-Step out of the plan	Planın dışına çık
-Space occupied	Alan dolu
-Moving object in the way	Hareketli cisim engelliyor
-Waiting for terrain	Arazi yükleniyor
 Silver Vale	Gümüş Vadi
 Snow belt	Kar kuşağı
 Local snow test   F12 to thaw	Yerel kar testi   F12 ile erit
 Thaw   F12 for regional weather	Erime   F12 ile bölgesel havaya dön
 Regional weather	Bölgesel hava
-Raised deck	Yüksek teras
-Low wall	Alçak duvar
-Arch	Kemer
-Slatted wall	Çıtalı duvar
-Porch steps	Basamak
-Hip roof	Dış köşe
-Roof valley	İç köşe
-Awning	Sundurma
-Pergola	Pergola
-Parts	Parçalar
-Span	Çoklu
-Place all	Tümünü yerleştir
-Shorten the span	Daha kısa bir aralık seç
-Select a snapped floor, panel or beam	Izgarada döşeme, duvar ya da kiriş seç
+Break object	Nesneyi kır

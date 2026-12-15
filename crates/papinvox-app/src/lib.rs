@@ -56,7 +56,9 @@ pub mod pad;
 pub mod saves;
 pub mod settings;
 
-pub use engine::{draw_loading, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, MenuPage, MenuPanel, Tool, ViewRequests};
+pub use engine::{
+    draw_loading, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, MenuPage, MenuPanel, Tool, ViewRequests,
+};
 pub use gfx::{Gfx, Offscreen};
 pub use winit::event::MouseButton;
 pub use winit::keyboard::KeyCode;
@@ -78,6 +80,13 @@ pub mod prelude {
 
 /// A game: hooks the runtime calls. Every hook has an empty default.
 pub trait Game: 'static {
+    /// Short title on the boot screen and main menu. Defaults to the engine logo.
+    fn brand() -> Option<&'static str>
+    where
+        Self: Sized,
+    {
+        None
+    }
     /// In [`run_loading`], request a fresh engine and game at the current
     /// resolution. The window stays open. Confirm unsaved progress in the
     /// game before returning a builder as the current world will be dropped.
@@ -315,6 +324,7 @@ const STARTING: &str = "Starting the graphics";
 impl<G: Game> Runner<G> {
     /// The game started on `engine`, with the player's own settings.
     fn new(mut config: Config, mut engine: Engine, mut game: G) -> Self {
+        engine.brand = G::brand();
         game.start(&mut engine);
         if engine.saves.dir.is_none() {
             engine.saves.dir = Some(config.saves_dir.clone());
@@ -426,11 +436,11 @@ impl Surfaced {
     }
 
     /// Show the loading screen with `steps`.
-    fn draw(&self, pass: &mut papinvox_render::ui::UiPass, ui: &mut papinvox_render::ui::Ui, steps: &[(&str, LoadStep)], seconds: f32) {
+    fn draw(&self, pass: &mut papinvox_render::ui::UiPass, ui: &mut papinvox_render::ui::Ui, steps: &[(&str, LoadStep)], seconds: f32, brand: Option<&str>) {
         let Some(frame) = acquire(&self.surface, &self.device, &self.config) else { return };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         ui.begin((self.config.width, self.config.height));
-        draw_loading(ui, steps, seconds);
+        engine::branded_loading(ui, steps, seconds, brand);
         pass.draw(&self.device, &self.queue, &view, ui.size, ui);
         self.window.pre_present_notify();
         frame.present();
@@ -461,7 +471,7 @@ impl<G: Game> Boot<G> {
         if !self.job.as_ref().is_some_and(|j| j.is_finished()) {
             let mut steps = vec![(MAKING, LoadStep::Now), (STARTING, LoadStep::Later)];
             steps.extend(rest);
-            s.draw(pass, &mut self.ui, &steps, secs);
+            s.draw(pass, &mut self.ui, &steps, secs, G::brand());
             return;
         }
         println!("world made {secs:.1} s after the start");
@@ -478,7 +488,7 @@ impl<G: Game> Boot<G> {
         // first time: seconds)
         let mut steps = vec![(MAKING, LoadStep::Done), (STARTING, LoadStep::Now)];
         steps.extend(rest);
-        s.draw(pass, &mut self.ui, &steps, secs);
+        s.draw(pass, &mut self.ui, &steps, secs, G::brand());
         let mut runner = Runner::new(self.config.take().unwrap(), engine, game);
         let (s, _) = self.win.take().unwrap();
         // the player's own settings, read with the engine

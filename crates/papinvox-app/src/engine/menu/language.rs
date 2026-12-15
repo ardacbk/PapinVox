@@ -8,9 +8,13 @@ use std::sync::OnceLock;
 pub(in crate::engine) enum Language {
     English,
     Turkish,
+    Localized(&'static HashMap<&'static str, &'static str>),
 }
 
 impl Language {
+    pub(super) fn is_turkish(self) -> bool {
+        self != Self::English
+    }
     pub(super) fn system() -> Self {
         static LANGUAGE: OnceLock<Language> = OnceLock::new();
         *LANGUAGE.get_or_init(|| {
@@ -46,6 +50,11 @@ impl Language {
         if self == Self::English {
             return s;
         }
+        if let Self::Localized(map) = self {
+            if let Some(v) = map.get(s) {
+                return v;
+            }
+        }
         static TABLE: OnceLock<HashMap<&str, &str>> = OnceLock::new();
         let table = TABLE.get_or_init(|| include_str!("tr.tsv").lines().filter_map(|l| l.split_once('\t')).collect());
         table.get(s).copied().unwrap_or(s)
@@ -53,11 +62,23 @@ impl Language {
 }
 
 impl Engine {
+    pub fn turkish_ui(&self) -> bool {
+        self.language().is_turkish()
+    }
+    /// Install game captions for Turkish mode, overriding the built-in fallback.
+    pub fn set_turkish_translations(&mut self, map: &'static HashMap<&'static str, &'static str>) {
+        self.translations = Some(map);
+    }
     pub(in crate::engine) fn language(&self) -> Language {
-        match self.setting("ui.language") {
+        let base = match self.setting("ui.language") {
             Some("en") => Language::English,
             Some("tr") => Language::Turkish,
             _ => Language::system(),
+        };
+        if base.is_turkish() {
+            self.translations.map_or(base, Language::Localized)
+        } else {
+            base
         }
     }
 

@@ -10,15 +10,13 @@
 //!   1-9 / wheel      tools / radius               [ / ]     brush radius
 //!   K support on place
 //!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth  F6 surface colour
-//!   G tools  R previous tool  F7 atlas  F8 river cup while aboard
+//!   G tools  R previous tool
 //!   O ambient occlusion  H anti-aliasing  L far filter
 //!   J light shafts  N bloom  M appearance recipes  T / Y sun
 //!   V vsync  F5 save  F9 load
 //!   P counters
 
-mod atlas;
 mod bench;
-mod build_shots;
 mod field_shots;
 mod import;
 mod offline;
@@ -67,7 +65,8 @@ struct App {
 /// the offline tools), the sun, the title line and the recipe file.
 struct Demo {
     weather: weather::Weather,
-    atlas: Option<atlas::Atlas>,
+    // Preserve unknown payloads when opening a legacy checkpoint.
+    payload: Vec<u8>,
     params: GenParams,
     /// Frame times (ms) since the title was last written.
     frame_times: Vec<f32>,
@@ -173,15 +172,17 @@ impl App {
         e.controls.edit_repeat_ticks = 6;
         e.enable_sculpting();
         e.saves.plans_dir = Some(PathBuf::from("saves/plans"));
-        let atlas = atlas::Atlas::new(&params);
-        if atlas.is_some() && (params.scene != Scene::Landscape || params.seed != GenParams::default().seed) {
+        if (params.bridge || params.scene.woodland())
+            && papinvox_core::far::FarLand::new(&params).is_some()
+            && (params.scene != Scene::Landscape || params.seed != GenParams::default().seed)
+        {
             let folder = PathBuf::from("saves").join(format!("{}-{}-r{}", params.scene.id(), params.seed, params.res));
             e.controls.quick_save = Some(folder.join("quick.vxs"));
             e.saves.dir = Some(folder);
         }
         let demo = Demo {
             weather: Default::default(),
-            atlas,
+            payload: Vec::new(),
             params,
             frame_times: Vec::with_capacity(512),
             last_title: Instant::now(),
@@ -240,54 +241,18 @@ impl Demo {
 }
 
 impl Game for Demo {
-    fn take_world(&mut self) -> Option<papinvox_app::WorldBuilder<Self>> {
-        let params = self.atlas.as_mut()?.pending.take()?;
-        let looks = self.looks_path.clone();
-        Some(Box::new(move || {
-            let mut app = App::with_params_cached(params);
-            app.demo.looks_path = looks;
-            app.e.walk_from_camera();
-            (app.e, app.demo)
-        }))
-    }
-    fn menu_input(&mut self, key: KeyCode) -> bool {
-        self.atlas.as_mut().is_some_and(|a| a.input(key))
-    }
-    fn menu_title(&self) -> Option<&str> {
-        self.atlas.as_ref().map(|_| "Atlas")
-    }
-    fn menu_page(&self, e: &Engine, panel: &mut papinvox_app::MenuPanel<'_, '_>) {
-        if let Some(a) = &self.atlas {
-            a.draw(e, panel);
-        }
-    }
-    fn menu_button(&mut self, e: &mut Engine, id: u32) {
-        if let Some(a) = &mut self.atlas {
-            a.button(e, id);
-        }
-    }
-    fn tick(&mut self, e: &mut Engine) {
-        if let Some(a) = &mut self.atlas {
-            a.visit(e);
-        }
-    }
     fn save_player(&self) -> bool {
         true
     }
     fn save_data(&self) -> Vec<u8> {
-        self.atlas.as_ref().map_or_else(Vec::new, atlas::Atlas::save)
+        self.payload.clone()
     }
     fn load_data(&mut self, _e: &mut Engine, data: &[u8]) {
         self.weather = Default::default();
-        if let Some(a) = &mut self.atlas {
-            a.restore(data);
-        }
+        self.payload = data.to_vec();
     }
     fn frame(&mut self, e: &mut Engine, dt: f32) {
         self.weather.frame(e);
-        if let Some(a) = &mut self.atlas {
-            a.frame(e);
-        }
         if e.diagnostics && !e.paused() {
             self.frame_times.push(dt * 1000.0);
             self.info_panel(e);
@@ -297,8 +262,8 @@ impl Game for Demo {
     }
 
     fn help(&self) -> Vec<(String, String)> {
-        let mut help: Vec<_> = [
-            ("Shift+B", "Modular building kit"),
+        [
+            ("Shift+B", "Construction brush"),
             ("F12", "Local snowfall / thaw / regional weather"),
             ("K", "unsupported builds fall"),
             ("F1-F4, F6", "views: normal, steps, normals, depth, colour"),
@@ -308,12 +273,7 @@ impl Game for Demo {
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-        if self.atlas.is_some() {
-            help.insert(0, ("F7".into(), "Atlas, trails and building plans".into()));
-            help.insert(1, ("F8".into(), "Start or end the river cup while aboard".into()));
-        }
-        help
+        .collect()
     }
 
     fn key(&mut self, e: &mut Engine, code: KeyCode, pressed: bool) {
@@ -367,11 +327,6 @@ impl Game for Demo {
             KeyCode::KeyK => {
                 e.sim.support_on_place = !e.sim.support_on_place;
                 e.status = if e.sim.support_on_place { "support on place: ON (unsupported builds fall)".into() } else { "support on place: OFF".into() };
-            }
-            KeyCode::F8 if e.aboard() => {
-                if let Some(a) = &mut self.atlas {
-                    a.race(e);
-                }
             }
             KeyCode::F12 => self.weather.cycle(e),
             KeyCode::F10 => e.diagnostics = !e.diagnostics,
@@ -456,10 +411,6 @@ fn main() {
         weather::capture(landscape, args.get(i + 1).map_or("shots", String::as_str), native);
         return;
     }
-    if let Some(i) = args.iter().position(|v| v == "--build-shot") {
-        build_shots::capture(args.get(i + 1).map_or("shots", String::as_str));
-        return;
-    }
     if args.iter().any(|v| v == "--earth-trial") {
         field_shots::earth_trial(landscape);
         return;
@@ -478,10 +429,6 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|v| v == "--field-shot") {
         field_shots::capture(landscape, args.get(i + 1).map_or("shots", String::as_str));
-        return;
-    }
-    if let Some(i) = args.iter().position(|v| v == "--atlas-shot") {
-        atlas::shots(landscape, args.get(i + 1).map_or("shots", String::as_str));
         return;
     }
     let mut imported = import::from_args(&args).unwrap_or_else(|e| {
@@ -611,28 +558,6 @@ mod tests {
     use papinvox_core::body::VoxelBody;
     use papinvox_core::glam::Quat;
     use papinvox_core::material::ids::PLANKS;
-
-    #[test]
-    fn the_first_click_on_foot_fits_a_floor_then_a_whole_cabin() {
-        use papinvox_app::{MouseButton, Tool};
-        for seed in [1337, 7, 91, 2026] {
-            let p = GenParams { scene: Scene::Vale, seed, bridge: false, ..GenParams::default() };
-            let pad = papinvox_core::gen::vale_landing(&p);
-            let App { mut e, mut demo } = App::with_params(p);
-            e.walk_from_camera();
-            e.gpu_info.output_size = (1280, 720);
-            e.input.captured = true;
-            assert!(e.equip_tool(Tool::Modules));
-            e.mouse(&mut demo, MouseButton::Left, true);
-            e.mouse(&mut demo, MouseButton::Left, false);
-            e.step(&mut demo);
-            assert_eq!(e.sim.world.material(pad + IVec3::new(10, 0, 10)), PLANKS, "seed {seed}, {}", e.status);
-            assert!(e.undo_last());
-            e.step(&mut demo);
-            e.fly();
-            build_shots::assemble(&mut e, &mut demo, pad, |_, _, _| {});
-        }
-    }
 
     /// The demo's own pick-up path: E takes the board under the crosshair,
     /// it rises in front of the eye and follows a turn of the head, and a

@@ -43,7 +43,6 @@ pub(super) fn capture(p: GenParams, dir: &str) {
         (MenuPage::Box, "selection"),
         (MenuPage::Settings, "settings"),
         (MenuPage::Controls, "controls"),
-        (MenuPage::Game, "map"),
         (MenuPage::Saves, "saves"),
         (MenuPage::Exit, "exit"),
     ] {
@@ -57,15 +56,6 @@ pub(super) fn capture(p: GenParams, dir: &str) {
             gpu.draw_frame(e, d, 0., 0.);
             save(&gpu, "model");
             e.clipboard = None;
-        }
-        if page == MenuPage::Game {
-            for (id, tag) in [(1, "route"), (23, "plans"), (25, "river-cup"), (10, "generate")] {
-                d.menu_button(e, id);
-                gpu.draw_frame(e, d, 0., 1. / 60.);
-                save(&gpu, tag);
-            }
-            d.menu_button(e, 14);
-            d.menu_button(e, 24);
         }
     }
     e.resume_menu();
@@ -139,23 +129,6 @@ pub(super) fn capture(p: GenParams, dir: &str) {
                     "turn"
                 },
             );
-        }
-        if i == 27 && e.aboard() {
-            e.open_game_page();
-            d.menu_button(e, 25);
-            gpu.draw_frame(e, d, 0., 0.);
-            save(&gpu, "course");
-            e.resume_menu();
-            e.key(d, KeyCode::F8, true);
-            e.key(d, KeyCode::F8, false);
-            println!("River cup: {}", if e.status.is_empty() { "ready" } else { &e.status });
-        }
-        if i == 45 {
-            save(&gpu, "race");
-            if e.status.is_empty() {
-                e.key(d, KeyCode::F8, true);
-                e.key(d, KeyCode::F8, false);
-            }
         }
         if i == 72 {
             last = e.vessel().map(|b| b.linvel.length());

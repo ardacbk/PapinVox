@@ -2,7 +2,7 @@
 
 The demo opens on foot in Silver Vale. Follow the stream through rolling
 meadows, find a clearing for a house or head east to the snow belt.
-Wildwood and its rock towers are available in the Atlas. Chop through a trunk
+Wildwood and its rock towers are available with `--scene wildwood`. Chop through a trunk
 above its roots to fell a tree. Its branches take the impact
 while the leaves give way.
 
@@ -49,63 +49,13 @@ same number again to unpin it. B or Escape closes the drawer.
 The starting belt holds Sculpt, Earthshift, Wood axe, Glowstone, Water
 jet, Sapling, Footbridge, Skiff and Lantern in that order.
 
-### Building a house
+### Construction brush
 
-Press **Shift+B** to equip Build or return to your previous tool. You can
-also choose Build in the drawer. The belt now shows the parts. Scroll to
-change parts or use the shortcuts below. The numbers follow your key bindings.
-
-| Key | Part | Placement |
-| --- | --- | --- |
-| 1 | Floor | A 2 m square. The first tile finds the high ground under it and sets the level. Hold left and aim along that plane to lay more tiles in one undo step. |
-| 2, 3, 4 | Wall, doorway, window | Aim near any of the four edges. Neighbouring walls can share a post. A doorway has a 1 m by 2.1 m opening. |
-| 5 | Stairs | The top meets the next floor 2.6 m up. Leave 40 cm clear in front of the tile for the bottom treads. |
-| 6, 7 | Roof, gable | Aim at a wall from the ground. Use two opposing slopes for a 4 m span. Shift + right click mirrors a gable. |
-| 8, 9 | Railing, post | Aim at a tile edge or corner. |
-| `[` | Beam | Spans one tile, with the grain running along the beam. |
-| `]` | Chisel | Left removes a voxel, right adds one. Middle samples the surface. Hold to carve or fill and undo the stroke in one step. |
-
-Left click places the preview. Gold outlines mark the piece and the mint
-line marks its base. Red hatching and a message explain blocked placement.
-Right click turns the part. On walls this locks the axis for a straight run.
-Middle click cycles the infill between timber, brick and sandstone.
-The posts and beams stay wooden. **Shift + wheel** changes height in
-10 cm steps. **Shift + right click** resets height, floor level and wall
-alignment. Hold **Alt** to align a piece freely against the surface under
-the crosshair, including walls and ceilings. Undo with **Ctrl+Z**
-and redo with **Ctrl+Y**. Aim at a wall's top beam with Floor to start
-the next storey. Dragging a row stays on its original level.
-
-Hold **X** to highlight an intact part in amber. Use **X + middle click**
-to pick up its design and finish or **X + left click** to dismantle it.
-Shared corner posts stay with the neighbouring panel. Undo restores a
-whole part. This shortcut is available when X has no custom binding.
-
-Press **V** to switch between two parts pages. On the second page,
-1–9 select a raised deck, low wall, arch, slatted wall, porch steps,
-hip roof, roof valley, awning and pergola. The steps reach the deck's
-1.2 m surface. Hip and valley pieces join perpendicular roof slopes.
-An awning slopes out from the selected edge.
-
-For a larger build, point at the first floor, panel or beam and press
-**Z**. Aim at the opposite corner of a floor or the far end of a wall.
-The first piece fixes the height and direction. The preview shows the
-whole layout and part count. Left click places it as one undo step.
-Right click or Z cancels it. Shorten long runs to fit the preview, up
-to nine parts or 64 boxes. If any piece is blocked, nothing is placed.
-The kit uses unbound X, V and Z locally. Switch tools to use those
-keys for rain, vsync and glow lighting again.
-
-To change an existing grid wall, select a wall, doorway or window with
-zero height offset. Hold **Shift** and aim at the panel or its jamb. The
-refit preview marks the cut with mint hatching. Left click to apply the
-change or release Shift to cancel the preview. A refit checks the entire
-old panel and opening so it leaves hand-carved walls alone.
+Press **Shift+B** to toggle the brush. Left click digs, right click places material, and the wheel changes material. Use the number keys for direct selection.
 
 ### Snow
 
-Silver Vale's snow belt is marked in pale blue on the **F7** map. During
-each 150 seconds of world time, flakes fall for the first 55 seconds.
+In the snow belt, flakes fall for the first 55 seconds of each 150-second cycle.
 Snow stays on exposed surfaces after the shower, starts melting at 68
 seconds and clears by 120. The cycle pauses with the game. Cover is visual.
 It leaves the solid grid, water volume and footing unchanged.
@@ -141,72 +91,32 @@ The default voxel is 2.5 cm. Saves are separate per resolution. Use `--res 8` to
 
 ## Exploring and building
 
-Press **F7** in a landscape to pause and open the Atlas. North is up.
-The white square marks you and its gold pointer shows your heading.
-Blue marks water, sand marks the shore, and green gives way to rock at
-higher elevations. The map shows the generated terrain. Trees, buildings
-and later edits are omitted. Zoom switches between 138 m and 46 m across.
-Targets beyond the view sit on its edge.
-
-Select a numbered destination to track its compass direction and distance
-while playing. Walk within 3 m horizontally and 2.5 m vertically of each
-site with your feet on the ground. Any order works. **Set camp** marks
-your current position. **Track C** points the way back. The marker stays
-until you move it. Saves include the marker, discoveries, tracking and zoom.
-
-| Site | Plan unlocked |
-| --- | --- |
-| Narrows (Footbridge on older maps) | A luminous lantern on a wooden post |
-| Ridge | Five steps with a 1 m rise |
-| River bend, beyond the initial valley | An open shelter with a built-in ceiling lamp |
-
-Choose an unlocked plan in the Atlas to replace the clipboard and equip
-Stamp. Aim at the ground. The dotted box previews placement. Red means
-you or the camera would be inside a solid cell. **Ctrl+R** turns the plan,
-**Ctrl+M** mirrors it, a left click builds it and **Ctrl+Z** undoes it.
-
 ### Fill a well and release the water
 
-Choose **F7 → Plans → Water jet** or **G → Workshop → Water jet**. Aim at the floor inside
+Choose **G → Workshop → Water jet**. Aim at the floor inside
 a hole. Hold right mouse to pour, or Shift + right mouse over water to
 drain. The marker follows the surface and turns gold when draining. Each
 pulse transfers up to 1,024 litres. The counter reports the actual amount.
 Left mouse fires the narrow jet. Pumping is recorded and is not undoable.
 
-For a ready-made test, choose **F7 → Plans → Sluice** and left click on clear,
-level ground. Fill the stone basin from above. Press the middle mouse
-button and dig through the lower wooden gate. Water runs out
-through the hole and the level drops. The water grid resolves 10 cm
-openings, so make the hole at least 20 cm wide for a strong flow.
-
 ### Launch a skiff or a custom build
 
-Choose **G → Skiff** or **F7 → Plans → Skiff**. Aim at clear water at
+Choose **G → Skiff**. Aim at clear water at
 least 40 cm deep. The wheel turns the launch guide. Left click launches
 and boards a boat. W/S row, A/D steer, Space brakes and the wheel zooms.
 E or right click leaves the boat. Aim at an existing floating build and
 click with Skiff to board it. To launch a copy, use Stamp and right click.
 Its materials determine its mass. Undo applies only to fixed stamps.
 
-Press **F8** aboard or use **F7 → River cup**. The course needs room
-for three flags and clear water between them. Row close to each flag
-in order for two laps. The clock starts with motion. Best times are
-stored per course. Press F8 again or leave the boat to end the race.
-
 With **Workshop → Blast**, aim at a loose build. The gold rectangle follows
 its local cross section. Right click cuts through that section, removing
 one voxel layer. Each surviving piece moves and floats independently.
 Left click blasts the nearest build or terrain. A cut on a moving build
-cannot be undone. For a sequence of test frames, create a `frames`
-subdirectory in the output folder before running `--atlas-shot`.
+cannot be undone.
 
 ## Creating a world
 
-Open **Atlas → New world**. Choose **Silver Vale**, **Wildwood**, **Gorge**, **River valley** or **Highlands**.
-Type a seed from 0 to 4294967295 or choose **Shuffle seed**. The 92 m
-preview samples the terrain around the centre without building the world.
-Choose **Create world** and confirm to leave the current game. Save first
-if you want to keep changes. You can also start directly from the terminal.
+Choose a landscape and seed from the terminal.
 
 ```sh
 cargo run --release -p papinvox-demo -- --scene vale --seed 42
@@ -221,7 +131,6 @@ The original valley with seed 1337 uses the existing saves folder.
 Other worlds use separate folders under `saves/<scene>-<seed>-r<res>`
 (0 for valley, 6 for highlands, 7 for gorge, 8 for Wildwood, 9 for Silver Vale). To revisit one, start with the same
 landscape, seed and resolution, then open Saves or press F9 to load the quick save.
-Older valley checkpoints from generator v7 start with an empty survey.
 
 ## Controls
 
@@ -230,7 +139,6 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Esc | Open the world menu, or resume play. Built-in actions can be changed on the Controls page (Bindings); they are the defaults. |
 | Tab | Choose a finished object, including the glowing crystal, lantern, skiff or footbridge |
 | G / R | Open field tools / return to the previous tool |
-| F7 / F8 | Open the Atlas / start or end a race aboard a boat |
 | ` (left of 1) | Cycle through available tools. Shift reverses the order. |
 | Workshop → Fire / Water jet | Fire ignites. Water sprays with left, fills with right and drains with Shift + right |
 | Workshop → Box select | Left and right click mark opposite corners, the wheel raises or lowers the top. Copying or cutting equips Stamp: left click fixes the copy, right click drops it as a body, the wheel turns it. |
@@ -245,8 +153,8 @@ Older valley checkpoints from generator v7 start with an empty survey.
 | Left / right mouse | With Sculpt, hold to dig into a surface or extend it towards you |
 | Shift + right mouse | Grow down from a ledge |
 | B | Open or close the tool drawer |
-| Shift+B | Equip the building kit or return to the previous tool |
-| Middle mouse | Cycle the building finish, sample with the chisel or return to Sculpt with other tools |
+| Shift+B | Equip the construction brush or return to the previous tool |
+| Middle mouse | Sample a material with the construction brush or return to Sculpt with other tools |
 | Backspace | Blast at the crosshair (1 m) |
 | Ctrl + left / right mouse | Mark the two corners of a box to copy |
 | Ctrl+C / Ctrl+V | Copy the box / paste it on the surface under the crosshair (Ctrl+R turns it, Ctrl+M mirrors it) |
@@ -304,8 +212,7 @@ Games can load the same geometry with `papinvox_core::mesh::import_obj`.
 ## Tools and benchmarks
 
 ```sh
-cargo run --release -p papinvox-demo -- --build-shot output/build      # build a cabin, refit a wall and time a local snowfall and thaw
-cargo run --release -p papinvox-demo -- --weather-shot output/snow     # snow belt, kit and cabin at 100%, 75%, 50%. Add --native for 1080p
+cargo run --release -p papinvox-demo -- --weather-shot output/snow     # snow belt and weather timings. Add --native for 1080p
 cargo run --release -p papinvox-demo -- --bench                       # fixed camera path at 1920×1080, frame-time stats and CSV
 cargo run --release -p papinvox-demo -- --play --live                 # selected landscape, window tick budget, dynamic resolution and dropped time
 cargo run --release -p papinvox-demo -- --play --live --native        # same route, fixed 1920 x 1080

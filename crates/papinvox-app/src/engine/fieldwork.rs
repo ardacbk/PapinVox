@@ -6,7 +6,6 @@ use papinvox_core::field::{terrain, timber, Stroke};
 use papinvox_core::res;
 
 mod axe;
-pub(in crate::engine) mod building;
 mod construction;
 mod line;
 mod nursery;
@@ -25,7 +24,6 @@ struct Pending {
 }
 
 pub(super) struct FieldKit {
-    pub(super) kit: building::Kit,
     pub(super) previous: Tool,
     pub(super) pins: [Option<Tool>; regions::BAR_SLOTS],
     pending: Vec<Pending>,
@@ -64,7 +62,6 @@ pub(super) struct FieldKit {
 impl Default for FieldKit {
     fn default() -> Self {
         Self {
-            kit: Default::default(),
             previous: Tool::Earth,
             pins: [None; regions::BAR_SLOTS],
             pending: vec![],
@@ -109,7 +106,9 @@ impl Engine {
             return false;
         }
         if self.menu.tool != t {
-            self.field.kit.reset_level();
+            if self.menu.tool == Tool::Modules {
+                self.build_event(BuildEvent::Deselect);
+            }
             self.field.previous = self.menu.tool;
             self.field.bridge = None;
             self.field.rope = None;
@@ -143,7 +142,7 @@ impl Engine {
         let step = wheel.signum() as i32;
         let f = &mut self.field;
         match self.menu.tool {
-            Tool::Modules => f.kit.scroll(step, self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight)),
+            Tool::Modules => self.build_event(BuildEvent::Scroll(step)),
             Tool::Sculpt => self.controls.brush = (self.controls.brush + step * res()).clamp(res(), 8 * res()),
             Tool::Earth | Tool::Level | Tool::Trail => f.radius_dm = (f.radius_dm + step).clamp(2, 10),
             Tool::Grove => f.planted = (f.planted as i32 + step).rem_euclid(construction::TREES.len() as i32) as usize,
@@ -169,7 +168,7 @@ impl Engine {
             return;
         }
         match tool {
-            Tool::Modules => self.use_kit(left),
+            Tool::Modules => self.build_event(BuildEvent::Apply(left)),
             Tool::Axe => self.swing_axe(!left),
             Tool::Earth | Tool::Level | Tool::Trail => self.aim_stroke(left),
             Tool::Skiff => self.skiff(left),

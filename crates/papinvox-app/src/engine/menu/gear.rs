@@ -2,9 +2,9 @@ use super::*;
 
 impl Tool {
     /// Description, primary use, secondary use and wheel function.
-    pub(super) fn guide(self) -> [&'static str; 4] {
+    pub(in crate::engine) fn guide(self) -> [&'static str; 4] {
         match self {
-            Self::Modules => ["Snap walls and floors together. Shift+B equips the kit.", "Place", "Rotate", "Piece"],
+            Self::Modules => ["Shift+B toggles the construction tool.", "Dig", "Place", "Material"],
             Self::Sculpt => ["Hold to dig or grow. The free end follows your look and joins the ground.", "Dig", "Grow", "Radius"],
             Self::Glow => ["Set a glowing crystal cluster on bare ground.", "Place", "", ""],
             Self::Earth => ["Move the earth between a hollow and its rim.", "Push out", "Pull in", "Radius"],
@@ -110,9 +110,10 @@ impl Menu {
             c.glint(cx + dx, 96 + dy, 1, MINT);
         }
         c.bold(cx - Ui::label_width(c.lang.text(tool.label()), true), 145, 2, tool.label(), GOLD);
-        let [mut description, primary, secondary, wheel] = tool.guide();
+        let [mut description, primary, secondary, wheel] =
+            if tool == Tool::Modules { e.builder.as_ref().map_or_else(|| tool.guide(), |b| b.guide(e)) } else { tool.guide() };
         if tool == Tool::Stamp && e.clipboard.is_none() {
-            description = "Copy a selection or choose a plan in the atlas first.";
+            description = "Copy a selection or load a saved plan first.";
         }
         let mut line = String::new();
         let mut y = 168;

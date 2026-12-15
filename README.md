@@ -9,10 +9,9 @@ An open-source voxel game engine written in Rust. Voxels are drawn directly on t
 - **Direct voxel ray tracing:** 2.5 cm voxels by default (`--res 8` for 1.25 cm), sun shadows, ambient occlusion, reflections, light shafts through the trees, bloom and temporal upscaling. A day runs from dawn to a starry night, with voxel clouds and rain.
 - **A living landscape with no edge** grows from a seed in Silver Vale, Wildwood, Ember Gorge, River Valley and Highlands. Seven kinds of tree with clustered crowns in vivid colours, grass and leaves that sway in the wind, pools, streams and rock passes. The land goes on in every direction and works the same everywhere.
 - **Terrain sculpting:** pull a slope or a cliff towards you or tunnel into it, move soil between a hollow and its rim without losing any, level ground and lay paths.
-- **Modular building.** Choose from 19 pieces, from floors and walls to arches, roof corners and pergolas. Preview a whole row or deck, refit a wall, match or dismantle an existing piece, and carve a single voxel with the chisel.
 - **Weather.** Snow falls on one side of Silver Vale. Watch it gather on roofs and melt back into the grass. On slower frames the game draws fewer flakes.
 - **Editing tools** include brush, paint, line, box, room, ball and fill, a material picker and an inventory of 28 materials. Mark a box to copy, cut, fill or repaint it, then turn, mirror and stamp the copy. Undo and redo.
-- **Field tools:** fell trees with an axe, tow logs with a rope, climb with a grapple, plant saplings and wildflowers, span a stream with a footbridge, row a skiff and race on the river.
+- **Field tools:** fell trees with an axe, tow logs with a rope, climb with a grapple, plant saplings and wildflowers, span a stream with a footbridge, row a skiff.
 - **Structural support and physics:** whatever loses its connection to the ground breaks off and falls as a rigid body ([Rapier](https://rapier.rs)); a cut tree tips over from its foot.
 - **Volumetric water** that keeps its volume exactly: it fills wells and pours through broken sluice gates, floats boats and loose builds, splashes and leaves wakes.
 - **Fire** that spreads through wood and leaves, and blasts that break material by its hardness.
@@ -24,7 +23,7 @@ The full list, with numbers, is in [docs/FEATURES.md](docs/FEATURES.md).
 
 | | |
 | --- | --- |
-| ![A footbridge laid across the stream](docs/screenshots/footbridge.webp) | ![Rowing a skiff towards the first flag of the river cup](docs/screenshots/skiff-race.webp) |
+| ![A footbridge laid across the stream](docs/screenshots/footbridge.webp) | ![Sunlight in the forest](docs/screenshots/light-shafts.webp) |
 | ![A cherry tree tipping over from its cut trunk](docs/screenshots/felled-tree.webp) | ![The tool drawer open beside the stream](docs/screenshots/tools.webp) |
 
 ## Getting started
@@ -37,7 +36,7 @@ cd PapinVox
 cargo run --release -p papinvox-demo
 ```
 
-Choose **Play** to start on a wooded bank in Silver Vale. **Shift+B** equips the building kit. **V** switches parts pages and **Z** starts a row or floor area. **F7** shows the snow belt and **F12** starts a local snow shower. WASD walks, Space jumps, Esc opens the menu, and EN/TR on the home screen switches the language.
+Choose **Play** to start on a wooded bank in Silver Vale. **Shift+B** toggles the construction brush. **F12** starts a local snow shower. WASD walks, Space jumps, Esc opens the menu, and EN/TR on the home screen switches the language.
 
 | Key | Opens |
 | --- | --- |
@@ -45,8 +44,6 @@ Choose **Play** to start on a wooded bank in Silver Vale. **Shift+B** equips the
 | **B** | The side drawer of tools |
 | **Tab** | Objects: glowstones, lanterns, the skiff, the footbridge |
 | **R** | The previous tool |
-| **F7** | The Atlas: map, camp marker, building plans, new worlds |
-| **F8** | A two-lap race, from a boat |
 
 | Tool group | Tools |
 | --- | --- |
@@ -55,7 +52,7 @@ Choose **Play** to start on a wooded bank in Silver Vale. **Shift+B** equips the
 | Getting around | Grapple, Tow rope, Waystone, Footbridge, Skiff |
 | Workshop | Water jet, Fire, Blast, Box select, Stamp |
 
-Visit sites on the Atlas to unlock plans (a lantern post, steps, a shelter, a stone sluice), then stamp them into the world. **New world** previews seeds for each landscape before it is built. [docs/DEMO.md](docs/DEMO.md) lists every control.
+[docs/DEMO.md](docs/DEMO.md) lists every control.
 
 ## Making a game
 

@@ -61,8 +61,23 @@ Games launched through `run_loading` can return a one-shot `WorldBuilder`
 from `Game::take_world`. Confirm any loss of unsaved changes first.
 The runtime keeps the existing window and graphics device, drops the
 old world and builds the replacement on the loading thread at the current
-resolution. The [demo atlas](../crates/papinvox-demo/src/atlas.rs)
-also shows how to equip a prefab with `Engine::equip_stamp`.
+resolution. Use `Engine::equip_stamp` to equip a prefab.
+
+## Custom construction
+
+Implement `BuildTool` in your own crate and register it with
+`Engine::set_build_tool` when creating each world. Use `Tool::Modules`
+to equip it. The demo uses a simple brush when no tool is registered.
+
+Handle `BuildEvent::Preview` by projecting boxes into `engine.ui.blueprint`.
+Use `Engine::site_brick` to distinguish air from unloaded terrain.
+Submit changes through `Engine::stamp` or `Engine::edit` on apply.
+Use `Engine::group_since` for a single undo step across multiple edits.
+Clear cached world references on `BuildEvent::Reset`. Store persistent
+tool data in your game's save payload.
+
+Use `Game::brand` for the short menu title and
+`Engine::set_turkish_translations` for game-specific captions.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) explains the engine internals.
 [ROADMAP.md](ROADMAP.md) lists planned work.

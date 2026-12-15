@@ -115,7 +115,7 @@ impl Tool {
 impl Engine {
     /// Make the ops pushed to [`Engine::history`] since it was `mark` long
     /// one step for undo.
-    pub(super) fn group_since(&mut self, mark: usize) {
+    pub fn group_since(&mut self, mark: usize) {
         if self.history.len() > mark + 1 {
             let ops = self.history.split_off(mark);
             let last = ops[ops.len() - 1];
@@ -126,7 +126,7 @@ impl Engine {
 
     /// Extend an ongoing gesture without including intervening edits
     /// or an operation that the user has already undone.
-    pub(super) fn join_edits(&mut self, previous: u64, next: u64) {
+    pub fn join_edits(&mut self, previous: u64, next: u64) {
         if !self.history.ends_with(&[previous, next]) {
             return;
         }
@@ -429,7 +429,7 @@ impl Engine {
         }
     }
 
-    pub(super) fn outline_box(&mut self, lo: IVec3, hi: IVec3, color: [f32; 4]) {
+    pub fn outline_box(&mut self, lo: IVec3, hi: IVec3, color: [f32; 4]) {
         let corner = |i: i32| (lo + IVec3::new(i & 1, (i >> 1) & 1, i >> 2) * (hi - lo)).as_vec3();
         for i in 0..8 {
             for axis in [1, 2, 4] {

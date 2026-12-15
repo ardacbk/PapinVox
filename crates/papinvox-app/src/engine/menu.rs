@@ -87,7 +87,7 @@ pub enum Tool {
     Beacon,
     Sculpt,
     Glow,
-    /// Modular construction and fine finishing.
+    /// Construction slot for the game's BuildTool.
     Modules,
 }
 const FIELD: &[Tool] = &[
@@ -317,7 +317,7 @@ fn tint(c: Color, v: f32) -> Color {
 
 /// All layout coordinates are in design pixels. Drawing and hit testing use
 /// the same transform, independently of the scene's trace resolution.
-struct Canvas<'a> {
+pub struct Canvas<'a> {
     ui: &'a mut Ui,
     lang: Language,
     x: f32,
@@ -371,11 +371,11 @@ impl Canvas<'_> {
             (self.y + (b[1] + b[3]) as f32 * self.unit).round() - (self.y + b[1] as f32 * self.unit).round(),
         ]
     }
-    fn rect(&mut self, b: [i32; 4], c: Color) {
+    pub fn rect(&mut self, b: [i32; 4], c: Color) {
         let [x, y, w, h] = self.bounds(b);
         self.ui.rect(x, y, w, h, c);
     }
-    fn text(&mut self, x: i32, y: i32, scale: u32, s: &str, c: Color) {
+    pub fn text(&mut self, x: i32, y: i32, scale: u32, s: &str, c: Color) {
         self.raw(x, y, scale, self.lang.text(s), c, false);
     }
     fn raw(&mut self, x: i32, y: i32, scale: u32, s: &str, c: Color, bold: bool) {
@@ -690,7 +690,7 @@ impl Engine {
     }
 
     /// Modal input belongs to the menu, including keys without a binding there.
-    pub(crate) fn menu_key<G: Game>(&mut self, game: &mut G, key: KeyCode, pressed: bool) -> bool {
+    pub fn menu_key<G: Game>(&mut self, game: &mut G, key: KeyCode, pressed: bool) -> bool {
         if !self.controls.pause_menu {
             return false;
         }
@@ -1581,7 +1581,7 @@ mod tests {
 impl Engine {
     pub(crate) fn loading_page(&mut self, steps: &[(&str, LoadStep)], seconds: f32) {
         let lang = self.language();
-        art::loading(&mut self.ui, steps, seconds, lang);
+        art::loading(&mut self.ui, steps, seconds, lang, self.brand);
     }
 }
 
@@ -1595,5 +1595,8 @@ pub enum LoadStep {
 
 /// A landscape with the current load step and overall progress.
 pub fn draw_loading(ui: &mut Ui, steps: &[(&str, LoadStep)], seconds: f32) {
-    art::loading(ui, steps, seconds, Language::system());
+    branded_loading(ui, steps, seconds, None);
+}
+pub(crate) fn branded_loading(ui: &mut Ui, steps: &[(&str, LoadStep)], seconds: f32, brand: Option<&str>) {
+    art::loading(ui, steps, seconds, Language::system(), brand);
 }

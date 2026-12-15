@@ -164,7 +164,7 @@ fn pixel(id: MaterialId, base: Color, x: i32, y: i32) -> Color {
 }
 
 impl Canvas<'_> {
-    pub(super) fn cube(&mut self, x: i32, y: i32, r: i32, id: MaterialId) {
+    pub fn cube(&mut self, x: i32, y: i32, r: i32, id: MaterialId) {
         let base = pigment(id);
         let scale = |p: i32| (p * r + 4) / 8;
         for j in 0..16 {

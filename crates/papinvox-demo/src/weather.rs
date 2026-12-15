@@ -203,44 +203,6 @@ pub(super) fn capture(p: GenParams, dir: &str, native: bool) {
         }
         println!("{name} {:?}: p50 {:.2} p95 {:.2} ms", e.settings.snow, samples[29], samples[56]);
     }
-    if demo.params.scene != Scene::Vale {
-        return;
-    }
-    // Use the actual landing, including the surrounding flora, for a
-    // second pass at the construction preview and the finished timber.
-    e.sim.tick = 0;
-    e.camera = spawn;
-    e.controls.editing = true;
-    e.input.captured = true;
-    e.equip_tool(papinvox_app::Tool::Modules);
-    e.wait_lod();
-    let pad = papinvox_core::gen::vale_landing(&demo.params);
-    let mut capture = |e: &mut Engine, demo: &mut Demo, name: &str| {
-        for _ in 0..if name == "cabin-snow" { 150 } else { 32 } {
-            gpu.draw_frame(e, demo, 0., 1. / 60.);
-        }
-        save(&gpu, name);
-    };
-    capture(&mut e, &mut demo, "landing");
-    super::build_shots::assemble(&mut e, &mut demo, pad, |e, demo, name| {
-        if matches!(name, "preview" | "placed" | "window" | "span" | "arch") {
-            capture(e, demo, name);
-        }
-    });
-    e.controls.editing = false;
-    let centre = pad.as_vec3();
-    e.camera = Camera::look_at(centre + Vec3::new(3.8, 2.6, -6.1) * m, centre + Vec3::Y * 1.55 * m, 58.);
-    capture(&mut e, &mut demo, "cabin");
-    e.view.render_scale = Some(0.5);
-    capture(&mut e, &mut demo, "cabin-half");
-    e.view.render_scale = Some(0.75);
-    capture(&mut e, &mut demo, "cabin-75");
-    e.view.render_scale = Some(1.);
-    demo.key(&mut e, KeyCode::F12, true);
-    e.sim.tick += 15 * 60;
-    capture(&mut e, &mut demo, "cabin-snow");
-    e.camera = Camera::look_at(centre + Vec3::new(4.4, 6.4, -6.3) * m, centre + Vec3::Y * 1.55 * m, 51.);
-    capture(&mut e, &mut demo, "roof-snow");
 }
 
 #[cfg(test)]

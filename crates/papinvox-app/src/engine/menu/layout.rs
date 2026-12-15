@@ -58,7 +58,7 @@ impl Menu {
             Page::Inventory | Page::Tools | Page::Workshop | Page::Box => "Pack",
             Page::Settings | Page::Controls => "Options",
             Page::Saves => "Saves",
-            Page::Game => game.menu_title().unwrap_or("Atlas"),
+            Page::Game => game.menu_title().unwrap_or("Game"),
             _ => "",
         };
         let back = self.register(&c, [8, 8, 30, 28], Action::Page(Page::World));
@@ -125,16 +125,16 @@ impl Menu {
                 c.rect([x, y, 1 + i % 2, 1], fade(GOLD, 0.45 + 0.4 * (self.seconds * 1.6 + i as f32).sin()));
             }
         }
-        c.wordmark(x, top + 39, 3, self.seconds);
+        c.brand(x, top + 39, self.seconds, e.brand);
         let started = self.entered || e.sim.tick > 0;
         let entry = if started { "Resume" } else { "Play" };
-        let atlas = game.menu_title();
+        let game_page = game.menu_title();
         let keys = |id| e.bindings.describe(id);
         let items = [
             (Action::Resume, entry, "".into(), true),
             (Action::Page(Page::Tools), "Tools", keys(action::PACK), e.controls.editing),
             (Action::Page(Page::Inventory), e.inventory_label(), keys(action::INVENTORY), e.controls.editing),
-            (Action::Page(Page::Game), atlas.unwrap_or("Atlas"), "F7".into(), atlas.is_some()),
+            (Action::Page(Page::Game), game_page.unwrap_or("Game"), "F7".into(), game_page.is_some()),
             (Action::Page(Page::Saves), "Save & load", "".into(), true),
             (Action::Page(Page::Settings), "Settings", "".into(), true),
         ];
@@ -196,7 +196,7 @@ impl Menu {
         for (i, (lang, label)) in [(Language::Turkish, "TR"), (Language::English, "EN")].into_iter().enumerate() {
             let sx = bx + 36 * i as i32;
             let hovered = self.register(&c, [sx, by, 36, 20], Action::Language(lang));
-            let active = c.lang == lang;
+            let active = c.lang.is_turkish() == lang.is_turkish();
             if active {
                 c.rect([sx + 1, by + 1, 34, 18], if hovered { GOLD } else { MINT });
             }

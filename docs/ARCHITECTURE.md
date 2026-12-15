@@ -151,12 +151,12 @@ The headless runner still blocks at the same publication tick.
 
 Generator v9 adds `Scene::Gorge`. A winding
 beach leads up to a second, steeper rise on each bank. Both use the same
-world coordinates in the atlas, the initial box and streamed land.
+world coordinates in the initial box and streamed land.
 The v7 and v8 scenes keep their generation rules and checkpoints.
 
 Generator v8 adds `Scene::Highlands`. Its shelves and lake basins use
 warped world coordinates in decimetres. The initial terrain, streamed
-columns, distant levels and the demo's atlas share the height function.
+columns and distant levels share the height function.
 Generation workers claim the next available column, then sort by input
 index before insertion. A clipped leaf only needs spans between the
 requested box and its centre, since every step moves one cell towards it.
@@ -286,20 +286,7 @@ The built-in timber, posts and beams use discrete cell coordinates.
 coarser grid, joinery keeps its fine material coordinates on the visible
 face. The screen footprint controls how much grain remains visible.
 
-**Construction preview.** The kit resolves a part into disjoint boxes,
-then uses the same geometry for collision checks and `Blueprint`. A
-depth-aware pass evaluates the material recipes inside the projected
-rectangle. The first click on a design constructs a dense `Prefab`.
-Further stamps of the same design share its storage. Replays still use
-the original run encoding and can intern identical compressed shapes on
-load. A stamp writes non-empty row spans. Refitting a wall checks the old frame, panels and
-empty space against the world, so saved structures need no extra ids.
-The replacement stamp and any opening cut share an undo step. Matching
-and dismantling look up the last applied stamp at the hit and check its
-shape against the current cells. Shared posts remain in place up to the
-height of the neighbouring panel. Two-point placement validates the
-entire rectangle or row before queuing one stamp per tile. All stamps
-share a template and an undo group.
+**Construction preview.** Games can register a per-world BuildTool. The tool projects disjoint boxes with Blueprint for the depth-aware preview pass. The renderer evaluates material recipes inside the projected rectangle. Persistent edits use ordinary commands. A stamp writes non-empty row spans and multiple placements can share an immutable prefab and an undo group.
 
 **Snow.** `FrameSettings::snow` supplies coverage, local intensity and
 the belt offset. Exposed surfaces gather a mottled coat. GPU flakes use

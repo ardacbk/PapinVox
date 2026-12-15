@@ -28,11 +28,15 @@ use crate::bindings::{action, Binding, Bindings};
 use crate::pad::PadButton;
 use crate::Game;
 mod actions;
+mod builder;
+pub use builder::{BuildEvent, BuildTool};
+pub use menu::Canvas as BuildCanvas;
 mod exterior;
 mod fieldwork;
 mod menu;
 mod regions;
 mod shapes;
+pub(crate) use menu::branded_loading;
 use menu::Menu;
 pub use menu::{draw_loading, LoadStep, MenuPanel, Page as MenuPage, Tool};
 
@@ -343,6 +347,9 @@ pub struct Engine {
     /// [`Game::frame`]; draw into it there.
     pub ui: Ui,
     menu: Menu,
+    pub(crate) brand: Option<&'static str>,
+    translations: Option<&'static std::collections::HashMap<&'static str, &'static str>>,
+    builder: Option<Box<dyn BuildTool>>,
     field: fieldwork::FieldKit,
     /// Show the game's performance overlay when available.
     pub diagnostics: bool,
@@ -585,6 +592,9 @@ impl Engine {
             status: String::new(),
             ui: Ui::default(),
             menu: Menu::default(),
+            brand: None,
+            translations: None,
+            builder: Some(Box::new(builder::Brush)),
             field: fieldwork::FieldKit::default(),
             diagnostics: false,
             sounds: Vec::new(),
@@ -739,7 +749,7 @@ impl Engine {
     }
 
     /// The world cell under the crosshair if no body is in front of it.
-    fn pick_unblocked(&self) -> Option<Hit> {
+    pub fn pick_unblocked(&self) -> Option<Hit> {
         let reach = self.controls.reach_m;
         let h = self.pick(reach)?;
         self.pick_body(reach).is_none_or(|(_, bt, _)| bt >= h.t).then_some(h)
@@ -755,7 +765,7 @@ impl Engine {
     }
 
     /// A built-in sound, if [`Controls::sounds`] is on.
-    fn builtin_sound(&mut self, sound: Sound, at: Option<Vec3>, volume: f32) {
+    pub fn builtin_sound(&mut self, sound: Sound, at: Option<Vec3>, volume: f32) {
         if self.controls.sounds {
             self.play(sound, at, volume);
         }
@@ -1043,6 +1053,7 @@ impl Engine {
             + 1;
         self.end_ride();
         self.field = fieldwork::FieldKit::default();
+        self.build_event(BuildEvent::Reset);
         if self.controls.sculpting {
             self.enable_sculpting();
         }
@@ -1528,10 +1539,7 @@ impl Engine {
             && !self.ctrl_held()
             && !self.aboard()
             && (self.menu.tool.repeats()
-                || self.menu.tool == Tool::Modules
-                    && !self.kit_targeting()
-                    && self.field.kit.repeats(self.action_held(action::DIG))
-                    && (!self.unsnapped() || self.field.kit.detail()))
+                || self.menu.tool == Tool::Modules && self.builder.as_ref().is_some_and(|b| b.repeat(self, self.action_held(action::DIG))))
             && self.sim.tick >= self.last_edit_tick + self.menu.tool.repeat_delay(self.controls.edit_repeat_ticks)
         {
             if self.action_held(action::DIG) {
