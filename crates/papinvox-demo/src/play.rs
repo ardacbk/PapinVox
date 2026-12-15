@@ -99,9 +99,10 @@ struct Pending {
     at: Instant,
 }
 
-pub(crate) fn play(record: Option<&str>, landscape: Option<GenParams>, native: bool) {
+pub(crate) fn play(record: Option<&str>, landscape: Option<GenParams>, native: bool, fast_lighting: bool) {
     let live = landscape.is_some();
     let mut app = landscape.map_or_else(App::new, App::with_params);
+    app.e.settings.fast_lighting = fast_lighting;
     let r = app.demo.params.res;
     let m = 10.0 * r as f32; // cells per metre
     let (w, h) = (1920u32, 1080u32);
@@ -456,6 +457,14 @@ pub(crate) fn play(record: Option<&str>, landscape: Option<GenParams>, native: b
         println!("edits never seen: {}", pending.len());
     }
     println!("{cut_report}");
+    let stats = &app.e.sim.rigid.stats;
+    println!(
+        "physics peaks: mirror {:.2} ms, sync {:.2} ms, step {:.2} ms, water {:.2} ms",
+        stats.max_mirror_us as f64 / 1e3,
+        stats.max_sync_us as f64 / 1e3,
+        stats.max_step_us as f64 / 1e3,
+        stats.max_water_us as f64 / 1e3
+    );
     let c = &app.e.sim.counters;
     println!(
         "simulation: longest stages edit {:.2} ms, support {:.2} ms, water {:.2} ms, rigid bodies {:.2} ms, streaming {:.2} ms; a support search waited at most {} ticks; searches out of budget {}",

@@ -6,6 +6,8 @@ use super::*;
 pub struct FrameSettings {
     pub debug_mode: i32,
     pub shadows: bool,
+    /// Prioritize full display sampling over distant geometry and secondary rays.
+    pub fast_lighting: bool,
     pub ao: bool,
     pub max_steps: i32,
     pub sun_dir: Vec3,
@@ -103,6 +105,7 @@ impl Default for FrameSettings {
         Self {
             debug_mode: 0,
             shadows: true,
+            fast_lighting: false,
             ao: true,
             max_steps: 1024 * papinvox_core::res(),
             sun_dir: crate::sun_at(crate::DEFAULT_HOUR),

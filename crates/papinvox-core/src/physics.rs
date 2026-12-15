@@ -84,6 +84,9 @@ struct Handle {
     revision: u64,
     /// Remaining 10 cm voxels at the current occupancy threshold.
     collider_cells: usize,
+    /// Local collider bounds, excluding non-colliding leaves. Removing cells
+    /// in place keeps these bounds conservative until the next rebuild.
+    bounds: (Vec3, Vec3),
     threshold: i32,
     structural_only: bool,
     /// Built from the current shape on its first contact with water.
@@ -386,6 +389,18 @@ fn coarse_count(b: &VoxelBody, q: IVec3, r: i32, flexible: bool) -> i32 {
     count
 }
 
+fn collider_bounds(keys: &[IVec3], r: i32) -> (Vec3, Vec3) {
+    let (lo, hi) = keys.iter().fold((IVec3::MAX, IVec3::MIN), |(lo, hi), &c| (lo.min(c), hi.max(c)));
+    (lo.as_vec3() * r as f32, (hi.as_vec3() + Vec3::ONE) * r as f32)
+}
+
+fn mirror_bounds(b: &VoxelBody, (lo, hi): (Vec3, Vec3)) -> (Vec3, Vec3) {
+    let centre = b.to_world((lo + hi) * 0.5);
+    let h = (hi - lo) * 0.5;
+    let span = (b.rot * Vec3::X).abs() * h.x + (b.rot * Vec3::Y).abs() * h.y + (b.rot * Vec3::Z).abs() * h.z;
+    (centre - span, centre + span)
+}
+
 /// The collider shape of a body with these collider cells (built off the
 /// simulation thread for a big part).
 pub(crate) fn body_shape(keys: &[IVec3]) -> SharedShape {
@@ -486,54 +501,92 @@ impl Physics {
             // solid map of the pbrick plus a one-pcell border, then exposed pcells
             const N: i32 = BRICK + 2;
             let base = gb * BRICK - IVec3::ONE;
-            // fast path: all air, or all solid, around here (most of the box
-            // around a falling tree crown is open sky)
-            let (b0, b1) = ((base * r).div_euclid(IVec3::splat(BRICK)), ((base + IVec3::splat(N)) * r - IVec3::ONE).div_euclid(IVec3::splat(BRICK)));
-            let (mut any_air, mut any_solid) = (false, false);
-            'scan: for z in b0.z..=b1.z {
-                for y in b0.y..=b1.y {
-                    for x in b0.x..=b1.x {
-                        match world.brick(IVec3::new(x, y, z)) {
-                            None => any_solid = true,
-                            Some(Brick::Empty) => any_air = true,
-                            Some(Brick::Uniform(m)) if blocks_ray(*m) => any_solid = true,
-                            Some(Brick::Uniform(_)) => any_air = true,
-                            Some(_) => {
-                                any_air = true;
-                                any_solid = true;
+            let mut g = [false; (N * N * N) as usize];
+            if r == BRICK {
+                // One render brick per physics cell. Read each chunk once,
+                // including the one-cell halo, without expanding 512-bit masks.
+                let hi = base + IVec3::splat(N);
+                let first = base.div_euclid(IVec3::splat(4));
+                let last = (hi - IVec3::ONE).div_euclid(IVec3::splat(4));
+                for cz in first.z..=last.z {
+                    for cy in first.y..=last.y {
+                        for cx in first.x..=last.x {
+                            let coord = IVec3::new(cx, cy, cz);
+                            let chunk = world.chunk(coord);
+                            let origin = coord * 4;
+                            let lo = base.max(origin);
+                            let end = hi.min(origin + IVec3::splat(4));
+                            let uniform = match chunk {
+                                None => Some(true),
+                                Some(c) if c.is_collapsed() => Some(c.brick(0).solid_count() >= 256),
+                                _ => None,
+                            };
+                            if uniform == Some(false) {
+                                continue;
                             }
-                        }
-                        if any_air && any_solid {
-                            break 'scan;
+                            for z in lo.z..end.z {
+                                for y in lo.y..end.y {
+                                    for x in lo.x..end.x {
+                                        let p = IVec3::new(x, y, z);
+                                        let d = p - base;
+                                        let l = p - origin;
+                                        g[(d.x + N * (d.y + N * d.z)) as usize] =
+                                            uniform.unwrap_or_else(|| chunk.unwrap().brick((l.x + 4 * l.y + 16 * l.z) as usize).solid_count() >= 256);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            if !(any_air && any_solid) {
-                return;
-            }
-            // each world brick's solid cells as bits, once (unloaded: all solid)
-            let span = b1 - b0 + IVec3::ONE;
-            let bits: Vec<[u64; BRICK as usize]> = (0..span.x * span.y * span.z)
-                .map(|i| {
-                    let b = b0 + IVec3::new(i % span.x, (i / span.x) % span.y, i / (span.x * span.y));
-                    world.brick(b).map_or([u64::MAX; BRICK as usize], |br| br.solid_bits())
-                })
-                .collect();
-            // majority of the r³ cells of a pcell, counted off the bits
-            let row = (1u64 << r) - 1;
-            let mut g = [false; (N * N * N) as usize];
-            for z in 0..N {
-                for y in 0..N {
-                    for x in 0..N {
-                        let p = (base + IVec3::new(x, y, z)) * r;
-                        let b = p.div_euclid(IVec3::splat(BRICK));
-                        let l = p - b * BRICK;
-                        let d = b - b0;
-                        let slices = &bits[(d.x + d.y * span.x + d.z * span.x * span.y) as usize];
-                        let mask = (0..r).fold(0u64, |m, j| m | (row << l.x) << (8 * (l.y + j)));
-                        let n: u32 = (0..r).map(|k| (slices[(l.z + k) as usize] & mask).count_ones()).sum();
-                        g[(x + y * N + z * N * N) as usize] = 2 * n as i32 >= r * r * r;
+            } else {
+                // fast path: all air, or all solid, around here (most of the box
+                // around a falling tree crown is open sky)
+                let (b0, b1) = ((base * r).div_euclid(IVec3::splat(BRICK)), ((base + IVec3::splat(N)) * r - IVec3::ONE).div_euclid(IVec3::splat(BRICK)));
+                let (mut any_air, mut any_solid) = (false, false);
+                'scan: for z in b0.z..=b1.z {
+                    for y in b0.y..=b1.y {
+                        for x in b0.x..=b1.x {
+                            match world.brick(IVec3::new(x, y, z)) {
+                                None => any_solid = true,
+                                Some(Brick::Empty) => any_air = true,
+                                Some(Brick::Uniform(m)) if blocks_ray(*m) => any_solid = true,
+                                Some(Brick::Uniform(_)) => any_air = true,
+                                Some(_) => {
+                                    any_air = true;
+                                    any_solid = true;
+                                }
+                            }
+                            if any_air && any_solid {
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+                if !(any_air && any_solid) {
+                    return;
+                }
+                // each world brick's solid cells as bits, once (unloaded: all solid)
+                let span = b1 - b0 + IVec3::ONE;
+                let bits: Vec<[u64; BRICK as usize]> = (0..span.x * span.y * span.z)
+                    .map(|i| {
+                        let b = b0 + IVec3::new(i % span.x, (i / span.x) % span.y, i / (span.x * span.y));
+                        world.brick(b).map_or([u64::MAX; BRICK as usize], |br| br.solid_bits())
+                    })
+                    .collect();
+                // majority of the r³ cells of a pcell, counted off the bits
+                let row = (1u64 << r) - 1;
+                for z in 0..N {
+                    for y in 0..N {
+                        for x in 0..N {
+                            let p = (base + IVec3::new(x, y, z)) * r;
+                            let b = p.div_euclid(IVec3::splat(BRICK));
+                            let l = p - b * BRICK;
+                            let d = b - b0;
+                            let slices = &bits[(d.x + d.y * span.x + d.z * span.x * span.y) as usize];
+                            let mask = (0..r).fold(0u64, |m, j| m | (row << l.x) << (8 * (l.y + j)));
+                            let n: u32 = (0..r).map(|k| (slices[(l.z + k) as usize] & mask).count_ones()).sum();
+                            g[(x + y * N + z * N * N) as usize] = 2 * n as i32 >= r * r * r;
+                        }
                     }
                 }
             }
@@ -684,7 +737,18 @@ impl Physics {
         // 2. mirror terrain around every body (sleeping ones too: they rest on it)
         let tm = std::time::Instant::now();
         for b in bodies {
-            let (bl, bh) = b.world_aabb();
+            // At fine resolutions a tree's flexible crown can dwarf its
+            // actual collider. Mirror the terrain around the solid shape.
+            let bounds = if r == BRICK && self.flexible_crowns {
+                self.handles
+                    .get(&b.id)
+                    .filter(|h| h.revision == b.revision)
+                    .map(|h| h.bounds)
+                    .or_else(|| self.ready_keys.get(&b.id).filter(|(k, _)| !k.is_empty()).map(|(keys, _)| collider_bounds(keys, r)))
+            } else {
+                None
+            };
+            let (bl, bh) = bounds.map_or_else(|| b.world_aabb(), |a| mirror_bounds(b, a));
             let m = MARGIN_CELLS * crate::res() as f32 + b.linvel.length() / cell_m() * crate::sim::DT as f32 * 2.0;
             let b0 = (bl - Vec3::splat(m)).floor().as_ivec3().div_euclid(pb);
             let b1 = (bh + Vec3::splat(m)).floor().as_ivec3().div_euclid(pb);
@@ -741,6 +805,7 @@ impl Physics {
                     rb,
                     revision: b.revision,
                     collider_cells: keys.len(),
+                    bounds: if keys.is_empty() { (Vec3::ZERO, b.dims.as_vec3()) } else { collider_bounds(&keys, r) },
                     structural_only,
                     threshold,
                     samples: None,

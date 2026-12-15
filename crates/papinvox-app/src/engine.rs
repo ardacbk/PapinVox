@@ -414,6 +414,8 @@ pub struct Engine {
     /// meanwhile (brought in when they are done).
     lod_centre: IVec2,
     lod_job: Option<std::thread::JoinHandle<(Lod, World)>>,
+    // The GPU keeps the previous coarse levels while a large edit is reduced.
+    lod_patch: Option<std::thread::JoinHandle<LevelPatch>>,
     lod_source: Option<World>,
     /// The first view's coarse levels in the land cache: where, their key,
     /// and whether they were read from it (see [`Engine::land_cache`]).
@@ -623,6 +625,7 @@ impl Engine {
             lod: None,
             lod_centre: IVec2::new(size.x, size.z) / 2,
             lod_job: None,
+            lod_patch: None,
             lod_source: None,
             lod_cache: None,
             land_cache: None,
@@ -1098,7 +1101,7 @@ impl Engine {
                 self.view.rebuild = true;
                 // the levels are made again from the new world when asked for
                 // (a build under way is left to finish and dropped)
-                let wanted = self.lod.is_some() || self.lod_job.is_some();
+                let wanted = self.lod.is_some() || self.lod_job.is_some() || self.lod_patch.take().is_some();
                 self.lod = None;
                 self.lod_job = None;
                 self.lod_source = None;
@@ -1393,7 +1396,8 @@ impl Engine {
     }
 
     fn start_lod(&mut self, background: bool) {
-        if self.lod_job.is_some() {
+        self.finish_patch(!background);
+        if self.lod_patch.is_some() || self.lod_job.is_some() {
             return;
         }
         let eye = IVec2::new(self.camera.pos.x.floor() as i32, self.camera.pos.z.floor() as i32);
@@ -1492,9 +1496,47 @@ impl Engine {
         }
     }
 
+    // Only take ownership once the renderer has consumed prior uploads.
+    // Never interrupt a full rebuild or an outstanding view transfer.
+    fn start_patch(&mut self, dirty: &[IVec3]) -> bool {
+        if self.lod_job.is_some() || self.lod_new || !self.lod_uploads.is_empty() || self.loading {
+            return false;
+        }
+        let Some(levels) = self.lod.take() else { return false };
+        let Ok(mut lod) = Arc::try_unwrap(levels).map_err(|levels| self.lod = Some(levels)) else { return false };
+        let world = self.sim.world.snapshot();
+        let mut source = self.lod_source.take();
+        let dirty = dirty.to_vec();
+        self.lod_patch = Some(std::thread::spawn(move || {
+            Self::copy_lod_source(&mut source, &world, &dirty);
+            let uploads = lod.update(&world, &dirty);
+            LevelPatch { lod, source, uploads }
+        }));
+        true
+    }
+
+    fn finish_patch(&mut self, wait: bool) {
+        let Some(job) = self.lod_patch.take_if(|j| wait || j.is_finished()) else { return };
+        let LevelPatch { mut lod, source, uploads } = job.join().expect("coarse terrain update");
+        self.lod_source = source;
+        self.lod_uploads.extend(uploads);
+        // Edits made during the reduction must win over its snapshot.
+        let missed = std::mem::take(&mut self.lod_missed);
+        if !missed.is_empty() {
+            self.sync_lod_source(&missed);
+            self.lod_uploads.extend(lod.update(&self.sim.world, &missed));
+        }
+        self.lod = Some(Arc::new(lod));
+    }
+
     /// Bring the coarse levels after the changed bricks `dirty` (or keep them
     /// for a build under way), and take a finished build.
     fn track_lod(&mut self, dirty: &[IVec3]) {
+        self.finish_patch(false);
+        if self.lod_patch.is_some() {
+            self.lod_missed.extend_from_slice(dirty);
+            return;
+        }
         if self.lod_job.as_ref().is_some_and(|j| j.is_finished()) {
             if let Some(Ok(lod)) = self.lod_job.take().map(|j| j.join()) {
                 self.finish_lod(lod);
@@ -1657,6 +1699,7 @@ impl Engine {
                 grid.update(world, &dirty)
             }
         };
+        let patching = dirty.len() >= 4096 && !ready.is_empty() && self.start_patch(&dirty);
         let parallel = large && self.lod_job.is_none();
         if let Some(lod) = self.lod.as_mut().filter(|_| parallel).and_then(std::sync::Arc::get_mut) {
             let world = &self.sim.world;
@@ -1674,7 +1717,9 @@ impl Engine {
             if !dirty.is_empty() {
                 self.uploads.push(fine(&mut self.grid, &self.sim.world));
             }
-            self.track_lod(&dirty);
+            if !patching {
+                self.track_lod(&dirty);
+            }
         }
         if let Some(up) = self.grid.set_scene(&self.sim.bodies, &self.field.props, &mut ready) {
             self.uploads.push(up);
@@ -2250,5 +2295,37 @@ fn hardness(m: MaterialId) -> f32 {
         m_::STONE | m_::BRICK | m_::GRAVEL | m_::GLOW => 1.0,
         m_::PLANKS | m_::LOG | m_::BARK_BIRCH | m_::BARK_PINE | m_::HEARTWOOD | m_::POST | m_::BEAM_X | m_::BEAM_Z => 0.5,
         _ => 0.0,
+    }
+}
+
+struct LevelPatch {
+    lod: Lod,
+    source: Option<World>,
+    uploads: Vec<(usize, Upload)>,
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+    use papinvox_core::lod::LevelSpec;
+
+    #[test]
+    fn edits_during_a_coarse_patch_win_over_the_snapshot() {
+        let chunks = IVec3::splat(4);
+        let mut e = Engine::with_chunks(World::with_chunks(chunks), chunks);
+        let spec = LevelSpec { shift: 1, origin: IVec3::ZERO, dims: IVec3::splat(64) };
+        e.lod = Some(Arc::new(Lod::from_levels(vec![(spec, World::with_chunks(IVec3::splat(2)))])));
+        e.lod_source = Some(e.sim.world.snapshot());
+        e.sim.world.fill_box(IVec3::ZERO, IVec3::splat(8), ids::STONE);
+        assert!(e.start_patch(&[IVec3::ZERO]));
+        e.sim.world.fill_box(IVec3::ZERO, IVec3::splat(8), ids::DIRT);
+        e.track_lod(&[IVec3::ZERO]);
+        e.finish_patch(true);
+        assert_eq!(e.lod().unwrap().levels[0].world.material(IVec3::ONE), ids::DIRT);
+        assert_eq!(e.lod_source.as_ref().unwrap().material(IVec3::ONE), ids::DIRT);
+        assert!(!e.start_patch(&[IVec3::ZERO]), "pending uploads must be submitted first");
+        let (fresh, uploads) = e.take_lod_changes();
+        assert!(!fresh && !uploads.is_empty());
+        assert!(e.lod_missed.is_empty());
     }
 }

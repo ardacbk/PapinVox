@@ -373,6 +373,27 @@ how a material looks: gradients and noise in world space, written in a small
 language that is compiled into the trace shader. Editing the file while the
 demo runs reloads it.
 
+### Native rendering on a tighter GPU budget
+
+`FrameSettings::fast_lighting` keeps the requested output and trace dimensions.
+It switches to coarse terrain earlier, spaces skylight probes twice as far
+apart, reduces face occlusion beyond close range and samples fewer directions
+for contact lighting and haze. The sun map supplies static shadows with an
+approximation outside its coverage. Moving bodies still cast shadows.
+The default path retains the full secondary ray budget.
+
+Compare `--play --live --res 8 --native` with the same command plus
+`--fast-lighting` in the release demo. Both paths wait for each GPU frame.
+The log includes peak terrain mirroring, physics synchronization and solver
+times. The CSV records each frame's scale and upload size.
+
+Large detachments update the fine grid immediately. When the coarse levels
+are idle, a worker reduces a snapshot while the GPU displays the previous
+coarse buffers. The engine reapplies edits made during the job before
+submitting incremental uploads. `Engine::wait_lod` waits for this work too.
+At 1.25 cm the terrain collider reads a whole brick per physics cell and
+checks the same majority threshold as the smaller cell groups at other scales.
+
 ## The app layer
 
 `papinvox-app` owns the window and the loop. Each frame it advances a fixed clock,

@@ -132,3 +132,22 @@ fn tiny_parts_crumble_at_1_25cm() {
     assert_eq!((crumb.material, crumb.cells), (STONE, 64));
     assert!((crumb.at - papinvox_core::glam::Vec3::new(26.0, 77.0, 26.0)).length() < 0.01, "{}", crumb.at);
 }
+
+#[test]
+fn terrain_mirror_counts_half_bricks_across_chunk_boundaries() {
+    use papinvox_core::{body::VoxelBody, glam::Quat};
+    papinvox_core::set_res(R);
+    let mut world = World::with_chunks(IVec3::splat(4));
+    let p = IVec3::splat(CHUNK);
+    world.fill_box(p, p + IVec3::new(8, 4, 8), STONE);
+    let q = p - IVec3::X * R;
+    world.fill_box(q, q + IVec3::new(8, 4, 8), STONE);
+    world.set_raw(q, AIR);
+    world.compact_all();
+    let mut sim = Sim::new(world);
+    sim.spawn_body(VoxelBody::from_local(1, IVec3::ONE, &[(IVec3::ZERO, STONE)], (p + IVec3::Y * 12).as_vec3(), Quat::IDENTITY));
+    sim.step();
+    assert!(sim.rigid.mirrors(p) && sim.rigid.mirrors(q));
+    assert!(sim.rigid.terrain_has(p));
+    assert!(!sim.rigid.terrain_has(q));
+}

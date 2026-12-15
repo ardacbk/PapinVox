@@ -186,6 +186,9 @@ const MAT_WATER: u32 = 9u;
 const MAT_GLOW: u32 = 11u;
 const INF: f32 = 1e30;
 override TRACE_BODIES: bool = true;
+// Keep a full camera ray per pixel. Bound secondary work to the sun map
+// and the moving objects that aren't baked into it.
+override MAP_LIGHTING: bool = false;
 
 struct Hit {
     hit: bool,
@@ -2129,7 +2132,7 @@ fn main_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // the face's ambient occlusion, here where few registers are live
     var ao = 1.0;
-    if (h.hit && P.misc.z != 0 && !all(h.normal == vec3<i32>(0))) {
+    if (h.hit && P.misc.z != 0 && (P.lod_f.w == 0.0 || bh.hit || (lvl < 0 && h.t < 22.0 * dm)) && !all(h.normal == vec3<i32>(0))) {
         if (bh.hit) {
             let b = bodies[bh.idx];
             ao = face_ao(h.cell, h.normal, b.dims.xyz, u32(b.dims.w));
@@ -2367,6 +2370,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 if (cached >= 0.0) {
                     shadow = cached;
+                } else if (MAP_LIGHTING) {
+                    // Outside the map use diffuse sky instead of a long shadow ray.
+                    shadow = 0.8;
                 } else if (lvl >= 0) {
                     // from over a cell out, clear of the steps of a slope
                     // (a cell is about a pixel here: a step's own shadow
@@ -3116,7 +3122,7 @@ fn leaf_sun(p: vec3<f32>) -> f32 {
 // steps to spend the leaf is taken to lie in its own crown.
 fn leaf_depth(p: vec3<f32>, lvl: i32, sunlit: bool, max_steps: u32) -> f32 {
     if (P.misc.y == 0 || sunlit) { return 0.0; }
-    if (max_steps == 0u) { return 2.0; }
+    if (MAP_LIGHTING || max_steps == 0u) { return 2.0; }
     let sun = normalize(P.sun_dir.xyz);
     let q = p + sun * (4.0 * 10.0 * f32(max(P.resolution.w, 1u)));
     var blocked: bool;
@@ -3157,7 +3163,8 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
     let jit = fract(52.982918 * fract(dot(pf, vec2<f32>(0.06711056, 0.00583715))));
     var lit = 0.0;
     // Faint shafts converge with fewer jittered samples.
-    let count = select(SHAFT_STEPS / 2, SHAFT_STEPS, most > 0.12);
+    let full = select(SHAFT_STEPS / 2, SHAFT_STEPS, most > 0.12);
+    let count = select(full, full / 2, P.lod_f.w > 0.0);
     let n = f32(count);
     for (var i = 0; i < count; i++) {
         // denser near the eye, where the shafts are largest on screen
@@ -3191,8 +3198,14 @@ fn forest_light(px: vec2<i32>, depth: f32, colour: vec3<f32>) -> vec3<f32> {
     var occlusion = 0.0;
     var bounced = vec3<f32>(0.0);
     var axis = vec2<f32>(0.924, 0.383);
-    for (var i = 0; i < 5; i++) {
-        let radius = 1.5 + reach * (0.08 + 0.055 * f32(i * i));
+    // Alternate the two sample pairs in the fast profile. Each frame
+    // still covers the full radius rather than just its inner rings.
+    let fast = P.lod_f.w > 0.0;
+    let axes = select(5, 2, fast);
+    if (fast && (P.resolution.z & 1u) != 0u) { axis = vec2<f32>(-axis.y,axis.x); }
+    for (var i = 0; i < axes; i++) {
+        let ring = select(i,i*3,fast);
+        let radius = 1.5 + reach * (0.08 + 0.055 * f32(ring * ring));
         let step_px = vec2<i32>(round(axis * radius));
         let span = length(vec2<f32>(step_px)) * pixel;
         var horizon = 0.0;
@@ -3209,8 +3222,9 @@ fn forest_light(px: vec2<i32>, depth: f32, colour: vec3<f32>) -> vec3<f32> {
         occlusion += max(horizon, 0.0);
         axis = vec2<f32>(0.309 * axis.x - 0.951 * axis.y, 0.951 * axis.x + 0.309 * axis.y);
     }
-    let contact = exp(-0.145 * occlusion);
-    let indirect = bounced * 0.085 * sqrt(max(colour, vec3<f32>(0.0)));
+    let weight = 5.0 / f32(axes);
+    let contact = exp(-0.145 * weight * occlusion);
+    let indirect = bounced * weight * 0.085 * sqrt(max(colour, vec3<f32>(0.0)));
     return mix(colour * contact + indirect, colour, smoothstep(14.0, 32.0, metres));
 }
 

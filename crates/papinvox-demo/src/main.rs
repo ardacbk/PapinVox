@@ -453,7 +453,7 @@ fn main() {
         }
         // --record DIR: also write every third frame (slower: measure without it)
         let record = args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str);
-        play::play(record, args.iter().any(|a| a == "--live").then_some(landscape), native);
+        play::play(record, args.iter().any(|a| a == "--live").then_some(landscape), native, args.iter().any(|a| a == "--fast-lighting"));
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "look")) {

@@ -15,6 +15,7 @@ pub struct Renderer {
     ui_pass: ui::UiPass,
     blueprint: blueprint::BlueprintPass,
     trace_pipeline: ScenePipelines,
+    fast_pipeline: ScenePipelines,
     /// The camera rays' first pass (`main_hit`): what each pixel sees,
     /// shaded after by `trace_pipeline`.
     hit_pipeline: ScenePipelines,
@@ -101,8 +102,12 @@ struct ScenePipelines {
 
 impl ScenePipelines {
     fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str) -> Self {
+        Self::variant(device, layout, module, entry, false)
+    }
+
+    fn variant(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str, fast: bool) -> Self {
         let compile = |bodies| {
-            let constants = std::collections::HashMap::from([("TRACE_BODIES".to_owned(), bodies)]);
+            let constants = std::collections::HashMap::from([("TRACE_BODIES".to_owned(), bodies), ("MAP_LIGHTING".to_owned(), u8::from(fast) as f64)]);
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(layout),
@@ -430,6 +435,7 @@ impl Renderer {
             ui_pass: ui::UiPass::new(device, queue, surface_format),
             blueprint: blueprint::BlueprintPass::new(device, surface_format, &trace_mod, &scene_depth_view, &params_buf, &palette_buf, &look),
             trace_pipeline,
+            fast_pipeline: ScenePipelines::variant(device, &trace_pl, &trace_mod, "main", true),
             hit_pipeline,
             sky_pipeline,
             hits,
@@ -559,12 +565,14 @@ impl Renderer {
             push_constant_ranges: &[],
         });
         let pipeline = ScenePipelines::new(device, &pl, &module, "main");
+        let fast = ScenePipelines::variant(device, &pl, &module, "main", true);
         let hit_pipeline = ScenePipelines::new(device, &pl, &module, "main_hit");
         let guide = self.blueprint.recompile(device, &module);
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("shader: {e}"));
         }
         self.trace_pipeline = pipeline;
+        self.fast_pipeline = fast;
         self.hit_pipeline = hit_pipeline;
         self.blueprint.pipeline = guide;
         let count = l.count;
@@ -1054,6 +1062,7 @@ impl Renderer {
         let (f, r, u) = cam.basis();
         let o = cam.pos - self.grid_origin_cells.as_vec3();
         let taa_on = s.taa && s.debug_mode == 0;
+        let probe_stride = sky_stride(self.internal_size.1) * if s.fast_lighting { 2 } else { 1 };
         let detail_scale = if taa_on { (self.internal_size.1 as f32 / self.output_size.1.max(1) as f32).clamp(0.5, 1.0) } else { 1.0 };
         // upscaling needs more sample positions per traced pixel
         let cycle = if self.internal_size == self.output_size { 8 } else { 16 };
@@ -1110,7 +1119,7 @@ impl Renderer {
             object_size,
             cam_pos: [o.x, o.y, o.z, (cam.fov_y * 0.5).tan()],
             cam_fwd: [f.x, f.y, f.z, aspect],
-            cam_right: [r.x, r.y, r.z, sky_stride(self.internal_size.1) as f32],
+            cam_right: [r.x, r.y, r.z, probe_stride as f32],
             cam_up: [u.x, u.y, u.z, s.snow[1].clamp(0., 1.)],
             sun_dir: [key_dir.x, key_dir.y, key_dir.z, s.time],
             grid_dims: [self.grid_dims.x, self.grid_dims.y, self.grid_dims.z, s.max_steps],
@@ -1138,7 +1147,12 @@ impl Renderer {
                 (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, 0, 0],
             },
             lights_o: [lr.origin.x as f32, lr.origin.y as f32, lr.origin.z as f32, 0.0],
-            lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, detail_scale, 0.0],
+            lod_f: [
+                if s.fast_lighting { self.lod_px.min(0.36) } else { self.lod_px },
+                if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 },
+                detail_scale,
+                u8::from(s.fast_lighting) as f32,
+            ],
             lod: {
                 // the near land first, as level 0, then the coarse levels
                 let mut rows = [[0; 4]; 3 * (papinvox_core::lod::MAX_LEVELS + 1)];
@@ -1171,13 +1185,14 @@ impl Renderer {
             cp.set_bind_group(0, &self.trace_bg, &[]);
             if s.shadows && fx_on {
                 cp.set_pipeline(self.sky_pipeline.for_scene(self.body_count));
-                let tile = 8 * sky_stride(self.internal_size.1);
+                let tile = 8 * probe_stride;
                 cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
             }
             // what each pixel sees, then its shading (trace.wgsl main_hit, main)
             cp.set_pipeline(self.hit_pipeline.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
-            cp.set_pipeline(self.trace_pipeline.for_scene(self.body_count));
+            let shading = if s.fast_lighting { &self.fast_pipeline } else { &self.trace_pipeline };
+            cp.set_pipeline(shading.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
         }
         if fx_on {
