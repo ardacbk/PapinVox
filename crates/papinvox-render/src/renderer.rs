@@ -1021,16 +1021,23 @@ impl Renderer {
     /// cells, usually the camera) and add `impacts` (global cells: x, z,
     /// radius, strength; a positive strength pushes the surface down).
     pub fn update_ripples(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, center: Vec3, dt: f32, impacts: &[[f32; 4]]) {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripples") });
+        if self.encode_ripples(&mut enc, queue, center, dt, impacts) {
+            queue.submit(Some(enc.finish()));
+        }
+    }
+
+    fn encode_ripples(&mut self, enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, center: Vec3, dt: f32, impacts: &[[f32; 4]]) -> bool {
         let rp = &mut self.ripples;
         let (steps, impacts) = rp.clock.advance(dt, impacts);
         if steps == 0 {
-            return;
+            return false;
         }
         // The first step below consumes all queued impacts.
         // The zero-initialized field stays flat until its first impact.
         rp.active |= !impacts.is_empty();
         if !rp.active {
-            return;
+            return false;
         }
         let texel = ripple_texel();
         let o = self.grid_origin_cells.as_vec3();
@@ -1042,23 +1049,47 @@ impl Renderer {
             queue.write_buffer(&rp.impacts, 0, bytemuck::cast_slice(&imp));
         }
         for k in 0..steps {
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripples") });
+            let slot = usize::from(k > 0);
             let p = RippleParams { origin, prev_origin: rp.origin, count: if k == 0 { imp.len() as u32 } else { 0 }, c2: 0.23, damp: 0.964, n: RIPPLE_N };
-            queue.write_buffer(&rp.params, 0, bytemuck::bytes_of(&p));
+            if k < 2 {
+                queue.write_buffer(&rp.params[slot], 0, bytemuck::bytes_of(&p));
+            }
             {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ripple step"), timestamp_writes: None });
                 cp.set_pipeline(&rp.pipeline);
-                cp.set_bind_group(0, &rp.bg, &[]);
+                cp.set_bind_group(0, &rp.bg[slot], &[]);
                 cp.dispatch_workgroups((RIPPLE_N as u32).div_ceil(8), (RIPPLE_N as u32).div_ceil(8), 1);
             }
             enc.copy_texture_to_texture(rp.b.as_image_copy(), rp.a.as_image_copy(), ripple_extent());
-            queue.submit(Some(enc.finish()));
             rp.origin = origin;
         }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
+        self.render_frame(device, queue, target, cam, aspect, s, frame, None, None);
+    }
+
+    /// Draw the scene, optional ripple steps and HUD in a single submission.
+    /// Ripple inputs are the global window centre, elapsed seconds and impacts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        cam: &Camera,
+        aspect: f32,
+        s: &FrameSettings,
+        frame: u32,
+        ui: Option<&ui::Ui>,
+        ripples: Option<(Vec3, f32, &[[f32; 4]])>,
+    ) {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        if let Some((center, dt, impacts)) = ripples {
+            self.encode_ripples(&mut enc, queue, center, dt, impacts);
+        }
         let (f, r, u) = cam.basis();
         let o = cam.pos - self.grid_origin_cells.as_vec3();
         let taa_on = s.taa && s.debug_mode == 0;
@@ -1147,12 +1178,7 @@ impl Renderer {
                 (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, 0, 0],
             },
             lights_o: [lr.origin.x as f32, lr.origin.y as f32, lr.origin.z as f32, 0.0],
-            lod_f: [
-                if s.fast_lighting { self.lod_px.min(0.36) } else { self.lod_px },
-                if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 },
-                detail_scale,
-                u8::from(s.fast_lighting) as f32,
-            ],
+            lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, detail_scale, u8::from(s.fast_lighting) as f32],
             lod: {
                 // the near land first, as level 0, then the coarse levels
                 let mut rows = [[0; 4]; 3 * (papinvox_core::lod::MAX_LEVELS + 1)];
@@ -1166,7 +1192,6 @@ impl Renderer {
             p.hotbar[3] |= 1 << 31;
         }
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&p));
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let fx_on = s.debug_mode == 0;
         let start = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
             query_set: &t.set,
@@ -1189,11 +1214,21 @@ impl Renderer {
                 cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
             }
             // what each pixel sees, then its shading (trace.wgsl main_hit, main)
+            let profile = self.timer.as_ref().filter(|t| t.detailed);
+            if let Some(t) = profile {
+                cp.write_timestamp(&t.set, 8);
+            }
             cp.set_pipeline(self.hit_pipeline.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
+            if let Some(t) = profile {
+                cp.write_timestamp(&t.set, 9);
+            }
             let shading = if s.fast_lighting { &self.fast_pipeline } else { &self.trace_pipeline };
             cp.set_pipeline(shading.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
+            if let Some(t) = profile {
+                cp.write_timestamp(&t.set, 10);
+            }
         }
         if fx_on {
             let ts = self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
@@ -1295,6 +1330,9 @@ impl Renderer {
             rp.set_bind_group(0, if taa_on { &self.taa.blit_bg[self.taa.dst] } else { &self.blit_bg }, &[]);
             rp.set_bind_group(1, self.bloom.out_bg.as_ref(), &[]);
             rp.draw(0..3, 0..1);
+            if let Some(ui) = ui {
+                self.ui_pass.overlay_pass(device, queue, &mut rp, self.output_size, ui, Some(&self.blueprint));
+            }
         }
         let particles_ran = fx_on;
         if let Some(t) = &self.timer {
@@ -1309,10 +1347,10 @@ impl Renderer {
         let mut map_after = false;
         if let Some(t) = &mut self.timer {
             t.ran = [true, particles_ran, taa_on, true];
-            enc.resolve_query_set(&t.set, 0..(TIMER_PASSES * 2) as u32, &t.resolve, 0);
+            enc.resolve_query_set(&t.set, 0..(t.read.size() / 8) as u32, &t.resolve, 0);
             // live: only into a read buffer that is not mapped or waiting
             if !t.live || t.map_state.load(std::sync::atomic::Ordering::Acquire) == MAP_IDLE {
-                enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, (TIMER_PASSES * 16) as u64);
+                enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, t.read.size());
                 map_after = t.live;
                 t.mapped_ran = t.ran;
             }
@@ -1348,9 +1386,9 @@ impl Renderer {
         device.poll(wgpu::Maintain::Poll);
         if t.map_state.load(std::sync::atomic::Ordering::Acquire) == MAP_READY {
             let slice = t.read.slice(..);
-            let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+            let times = t.times_of(bytemuck::cast_slice(&slice.get_mapped_range()), t.mapped_ran);
             t.read.unmap();
-            t.last = Some(t.times_of(&ticks, t.mapped_ran));
+            t.last = Some(times);
             t.map_state.store(MAP_IDLE, std::sync::atomic::Ordering::Release);
         }
         t.last
@@ -1372,9 +1410,9 @@ impl Renderer {
         let slice = t.read.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::Maintain::Wait);
-        let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        let times = t.times_of(bytemuck::cast_slice(&slice.get_mapped_range()), t.ran);
         t.read.unmap();
-        Some(t.times_of(&ticks, t.ran))
+        Some(times)
     }
 }
 

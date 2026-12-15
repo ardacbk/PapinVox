@@ -468,7 +468,7 @@ impl Effects {
             // Only entries touched in the immediately preceding scan can
             // survive. Skip a generation to invalidate the whole cache.
             let skip = self.changes.all || last.is_none();
-            self.generation = self.generation.wrapping_add(1 + u32::from(skip)) & 0x7fff_ffff;
+            self.generation = self.generation.wrapping_add(1 + u32::from(skip)) & 0x3fff_ffff;
             if self.generation < 2 {
                 self.generation = 2;
             }

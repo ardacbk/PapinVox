@@ -275,7 +275,11 @@ fn grass_light(root: vec3<f32>, near: bool) -> u32 {
     var shaded: bool;
     if (near) { shaded = lod_occluded(lift, sun, 0, u32(P.grid_dims.w) / 2u); }
     else { shaded = trace(lift, sun, u32(P.grid_dims.w) / 2u).hit || land_occluded(lift, sun, u32(P.grid_dims.w) / 2u); }
-    return select(1u, 0u, shaded);
+    // Cache vertical exposure separately from sun visibility.
+    var sky = 1.0;
+    if (near) { sky = near_open_column(root); }
+    else { sky = open_column(root); }
+    return select(1u, 0u, shaded) | (u32(sky) << 1u);
 }
 
 fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32) {
@@ -289,7 +293,9 @@ fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32) {
         slot = atomicAdd(&draw_args[5], 1u);
     }
     // w: meadow colour (4 bits), height (8 bits), sun (1 bit), reach (11 bits)
-    grass[slot] = bitcast<vec4<u32>>(vec4<f32>(root, f32((hq << 12u) | (lit << 11u) | reach)));
+    // The magnitude uses all 24 exact integer bits. Sign marks shelter.
+    let packed = f32((hq << 12u) | ((lit & 1u) << 11u) | reach);
+    grass[slot] = bitcast<vec4<u32>>(vec4<f32>(root, select(-packed, packed, lit >= 2u)));
 }
 
 fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool, cache: u32) {
@@ -298,7 +304,7 @@ fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool, cache: u
     // uncommon. Leave the tag invalid and rescan those columns in full.
     let first = grass[cache].y == GRASS_EMPTY;
     grass[cache].y = bitcast<u32>(i32(root.y));
-    grass[cache].w = select(0u, (F.k.z << 1u) | lit, first);
+    grass[cache].w = select(0u, (F.k.z << 2u) | lit, first);
     append_blade(root, d, reach, hq, lit);
 }
 
@@ -399,12 +405,12 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cache = F.c.y + tile.x + tile.y * n;
     let old = grass[cache];
     let coord = vec2<u32>(u32(x), u32(z));
-    let tag = F.k.z << 1u;
+    let tag = F.k.z << 2u;
     let lo = F.patch_lo.xyz;
     let hi = F.patch_hi.xyz;
     let edited = x >= lo.x && x < hi.x && z >= lo.z && z < hi.z;
-    if (!edited && (old.w >> 1u) == F.k.z - 1u && all(old.xz == coord) && (!near || (F.k.w & 2u) == 0u)) {
-        var lit = old.w & 1u;
+    if (!edited && (old.w >> 2u) == F.k.z - 1u && all(old.xz == coord) && (!near || (F.k.w & 2u) == 0u)) {
+        var lit = old.w & 3u;
         if (old.y != GRASS_EMPTY) {
             let root = vec3<f32>(base.x, f32(bitcast<i32>(old.y)), base.y);
             // A tall new wall can darken untouched ground. Retest the

@@ -8,6 +8,34 @@ use papinvox_core::world::{EditShape, World, AIR, CHUNK};
 
 const R: i32 = 8;
 
+#[test]
+fn a_rotated_log_keeps_its_crosscut_at_shallow_view_angles() {
+    use papinvox_core::body::VoxelBody;
+    use papinvox_core::glam::{Quat, Vec3};
+    use papinvox_core::material::ids::LOG;
+
+    papinvox_core::set_res(R);
+    let mut cells = Vec::new();
+    for y in 0..160 {
+        for z in 0..32 {
+            for x in 0..32 {
+                cells.push((IVec3::new(x, y, z), LOG));
+            }
+        }
+    }
+    let rot = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let mut sim = Sim::new(World::with_chunks(IVec3::splat(8)));
+    sim.spawn_body(VoxelBody::from_local(0, IVec3::new(32, 160, 32), &cells, Vec3::splat(128.), rot));
+    let local = IVec3::new(16, 80, 0);
+    let dir = (rot.inverse() * Vec3::new(0., -8., 63.)).round().as_ivec3();
+    sim.submit(Command::Hew { body: sim.bodies[0].id, local, dir, bite: 12 });
+    sim.step();
+    assert_eq!(sim.bodies.len(), 1);
+    let removed: Vec<_> = cells.iter().filter(|(p, _)| sim.bodies[0].get(*p) == AIR).collect();
+    assert!(!removed.is_empty());
+    assert!(removed.iter().all(|(p, _)| (p.y - local.y).abs() <= 18));
+}
+
 fn rock(n: IVec3, room: (IVec3, IVec3)) -> World {
     papinvox_core::set_res(R);
     let mut w = World::new();

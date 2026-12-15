@@ -305,17 +305,33 @@ impl<F: Fn(IVec3) -> Bits> Frame<F> {
     }
 }
 
-// The grain runs along the longest stretch of wood through the blow.
-// Chopping straight at an end cuts across it instead of down its length.
-fn grain_axis(solid: impl Fn(IVec3) -> bool, at: IVec3, dir: IVec3) -> usize {
-    let len2 = dir.length_squared();
-    let limit = FELL_DM * crate::res();
+// A ray along the trunk can meet end grain. Never discard that axis.
+// Sample neighbouring chords in the piece's own coordinates so a notch
+// or a ridge of bark cannot decide the grain on its own.
+fn grain_axis(solid: impl Fn(IVec3) -> bool, at: IVec3) -> usize {
+    let r = crate::res();
+    let limit = FELL_DM * r;
     (0..3)
-        .filter(|&k| 25 * dir[k] * dir[k] < 16 * len2)
         .max_by_key(|&k| {
-            let run = |s: i32| (1..limit).take_while(|&t| solid(at + IVec3::AXES[k] * (s * t))).count();
-            // Ties go to an upright trunk.
-            (run(1) + run(-1), k == 1)
+            let chord = |p: IVec3| {
+                if !solid(p) {
+                    return 0;
+                }
+                let run = |s: i32| (1..limit).take_while(|&t| solid(p + IVec3::AXES[k] * (s * t))).count();
+                1 + run(1) + run(-1)
+            };
+            let mut spans = [0; 9];
+            spans[0] = chord(at);
+            for (i, offset) in [-r, r, -2 * r, 2 * r].into_iter().enumerate() {
+                for j in 1..=2 {
+                    spans[2 * i + j] = chord(at + IVec3::AXES[(k + j) % 3] * offset);
+                }
+            }
+            // The last continuous fibre at a nearly severed section
+            // can be the only chord crossing the gap.
+            let centre = spans[0];
+            spans.sort_unstable();
+            (centre + spans[6..].iter().sum::<usize>(), k == 1)
         })
         .unwrap_or(1)
 }
@@ -348,7 +364,10 @@ pub(crate) fn blow(
         return (vec![], None);
     }
     let r = crate::res();
-    let k = grain_axis(solid, at, dir);
+    let k = grain_axis(solid, at);
+    // End-on hits have no projected direction. Give the wedge a
+    // deterministic transverse direction instead of zero pressure.
+    let dir = if dir[(k + 1) % 3] == 0 && dir[(k + 2) % 3] == 0 { IVec3::AXES[(k + 1) % 3] } else { dir };
     let reach = FELL_DM * r;
     // Across the grain the wedge spreads 4 bites from a point of the
     // section; along it, the planes lie 3 dm away at most and the wedge,
@@ -606,6 +625,30 @@ mod tests {
             }
             t.take(1, -2, 3);
             assert!(t.open(1, -2, 3));
+        }
+    }
+
+    #[test]
+    fn grain_survives_a_notch_on_each_local_axis() {
+        for k in 0..3 {
+            let solid = |p: IVec3| {
+                let a = p[(k + 1) % 3];
+                let b = p[(k + 2) % 3];
+                p[k].abs() < 40 && a.abs() <= 5 && b.abs() <= 5 && !(p[k] == 1 && a >= 4)
+            };
+            assert_eq!(grain_axis(solid, IVec3::AXES[(k + 1) % 3] * 5), k);
+        }
+    }
+
+    #[test]
+    fn steep_and_end_on_views_keep_the_same_transverse_cut() {
+        let w = trunk(7);
+        let wood = |m| timber(m);
+        for dir in [IVec3::Z, IVec3::new(0, -63, 1), -IVec3::Y] {
+            let bits = |b: IVec3| w.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
+            let (gone, _) = blow(&|p| wood(w.material(p)), bits, IVec3::new(48, 30, 41), dir, 3, 1);
+            assert!(!gone.is_empty());
+            assert!(gone.iter().all(|p| (p.y - 30).abs() <= 5));
         }
     }
 

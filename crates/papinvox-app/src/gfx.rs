@@ -54,10 +54,17 @@ impl Gfx {
             force_fallback_adapter: false,
         }))
         .ok_or("no GPU adapter")?;
+        let mut features = wgpu::Features::empty();
+        if timestamps {
+            features |= wgpu::Features::TIMESTAMP_QUERY;
+            if surface.is_none() {
+                features |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+            }
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("device"),
-                required_features: if timestamps { adapter.features() & wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
+                required_features: adapter.features() & features,
                 required_limits: adapter.limits(),
                 memory_hints: Default::default(),
             },
@@ -286,6 +293,7 @@ impl Gfx {
     /// `alpha`: how far the clock is between the last tick and the next.
     pub fn draw(&mut self, engine: &mut Engine, alpha: f32, dt: f32, frame: u32, view: &wgpu::TextureView) {
         let r = &mut self.renderer;
+        let upload_start = r.uploads.total_bytes;
         let change = engine.take_terrain_change();
         for up in engine.take_uploads() {
             r.apply_upload_as(&self.device, &self.queue, engine.grid(), &up, change);
@@ -321,17 +329,26 @@ impl Gfx {
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);
         r.emit(&engine.effects.emitters);
         let ripple_center = engine.camera.pos + engine.camera.forward() * (8.0 * Engine::cells_per_metre());
-        r.update_ripples(&self.device, &self.queue, ripple_center, dt.min(0.1), &engine.effects.impacts);
-        engine.effects.begin_frame();
+
         let pushers = engine.grass_pushers(engine.settings.time);
         r.set_grass_pushers(&pushers);
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
-        r.render(&self.device, &self.queue, view, &engine.camera, aspect, &engine.settings, frame);
-        r.draw_ui(&self.device, &self.queue, view, &engine.ui);
+        r.render_frame(
+            &self.device,
+            &self.queue,
+            view,
+            &engine.camera,
+            aspect,
+            &engine.settings,
+            frame,
+            Some(&engine.ui),
+            Some((ripple_center, dt.min(0.1), &engine.effects.impacts)),
+        );
+        engine.effects.begin_frame();
         let info = &mut engine.gpu_info;
         info.internal_size = r.internal_size;
         info.output_size = self.size;
-        info.upload_bytes = r.uploads.last_bytes;
+        info.upload_bytes = r.uploads.total_bytes - upload_start;
         info.render_scale = r.render_scale;
         info.vsync = self.vsync;
         info.looks_enabled = self.looks.enabled;

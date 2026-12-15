@@ -20,7 +20,8 @@ struct RippleParams {
 @group(0) @binding(3) var<storage, read> impacts: array<vec4<f32>>;
 
 fn wrap(a: vec2<i32>) -> vec2<i32> {
-    return ((a % R.n) + R.n) % R.n;
+    // The host guarantees a power-of-two window, including below zero.
+    return a & vec2<i32>(R.n - 1);
 }
 
 // World texel stored at texel t for a window starting at `o`.

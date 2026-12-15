@@ -6,7 +6,7 @@ use super::*;
 pub struct FrameSettings {
     pub debug_mode: i32,
     pub shadows: bool,
-    /// Prioritize full display sampling over distant geometry and secondary rays.
+    /// Reduce secondary lighting samples without changing geometry detail.
     pub fast_lighting: bool,
     pub ao: bool,
     pub max_steps: i32,

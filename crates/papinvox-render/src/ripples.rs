@@ -6,6 +6,7 @@ use super::*;
 pub(crate) const RIPPLE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 /// Ripple window, texels across (5 cm each: 25.6 m).
 pub const RIPPLE_N: i32 = 512;
+const _: () = assert!((RIPPLE_N as u32).is_power_of_two());
 /// Most ripple impacts applied per step.
 pub const MAX_IMPACTS: usize = 64;
 /// Ripple steps per second.
@@ -56,8 +57,8 @@ fn impacts_survive_short_frames_and_fire_once() {
 /// follows the camera (see ripple.wgsl).
 pub(crate) struct Ripples {
     pub(crate) pipeline: wgpu::ComputePipeline,
-    pub(crate) bg: wgpu::BindGroup,
-    pub(crate) params: wgpu::Buffer,
+    pub(crate) bg: [wgpu::BindGroup; 2],
+    pub(crate) params: [wgpu::Buffer; 2],
     pub(crate) impacts: wgpu::Buffer,
     pub(crate) a: wgpu::Texture,
     pub(crate) b: wgpu::Texture,
@@ -129,11 +130,15 @@ impl Ripples {
                 storage_entry(3),
             ],
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ripple params"),
-            size: std::mem::size_of::<RippleParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        // The initial step moves the window and adds the impacts.
+        // All catch-up steps share a second immutable parameter block.
+        let params = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ripple params"),
+                size: std::mem::size_of::<RippleParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         let impacts = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ripple impacts"),
@@ -141,15 +146,17 @@ impl Ripples {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ripple bg"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&b_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: impacts.as_entire_binding() },
-            ],
+        let bg = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ripple bg"),
+                layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params[i].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&b_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: impacts.as_entire_binding() },
+                ],
+            })
         });
         let pl =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ripple pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });

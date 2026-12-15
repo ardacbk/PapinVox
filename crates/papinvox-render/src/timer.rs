@@ -4,6 +4,10 @@
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimes {
     pub trace: f64,
+    /// Primary traversal and shading are included in trace. Available
+    /// when the device enables timestamps inside compute passes.
+    pub primary: Option<f64>,
+    pub shading: Option<f64>,
     pub particles: f64,
     pub taa: f64,
     pub blit: f64,
@@ -19,6 +23,7 @@ impl PassTimes {
 /// `TIMESTAMP_QUERY`): two per pass, resolved into a buffer read back on demand.
 pub(crate) struct GpuTimer {
     pub(crate) set: wgpu::QuerySet,
+    pub(crate) detailed: bool,
     pub(crate) resolve: wgpu::Buffer,
     pub(crate) read: wgpu::Buffer,
     pub(crate) period_ns: f32,
@@ -47,9 +52,11 @@ impl GpuTimer {
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
-        let n = (TIMER_PASSES * 2) as u32;
+        let detailed = device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
+        let n = (TIMER_PASSES * 2) as u32 + if detailed { 3 } else { 0 };
         let size = n as u64 * 8;
         Some(Self {
+            detailed,
             set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("pass times"), ty: wgpu::QueryType::Timestamp, count: n }),
             resolve: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("pass times resolve"),
@@ -75,7 +82,8 @@ impl GpuTimer {
     /// The pass times in the mapped read buffer (ticks to ms).
     pub(crate) fn times_of(&self, ticks: &[u64], ran: [bool; TIMER_PASSES]) -> PassTimes {
         let ms = |i: usize| if ran[i] { ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f64 * self.period_ns as f64 / 1e6 } else { 0.0 };
-        PassTimes { trace: ms(0), particles: ms(1), taa: ms(2), blit: ms(3) }
+        let interval = |i: usize| self.detailed.then(|| ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.period_ns as f64 / 1e6);
+        PassTimes { trace: ms(0), primary: interval(8), shading: interval(9), particles: ms(1), taa: ms(2), blit: ms(3) }
     }
 
     pub(crate) fn compute(&self, pass: usize) -> wgpu::ComputePassTimestampWrites<'_> {

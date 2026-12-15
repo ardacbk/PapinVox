@@ -223,6 +223,11 @@ fn cell_mat(entry: u32, c: vec3<i32>) -> u32 {
         }
         base += 16u;
     }
+    return packed_material(hdr, base, i);
+}
+
+// Sparse traversal has already tested the occupancy word.
+fn packed_material(hdr: u32, base: u32, i: u32) -> u32 {
     let b = hdr & 0xFFu;
     if (b == 0u) {
         return pool[base] & 0xFFFFu;
@@ -290,14 +295,17 @@ fn next_t(cell: vec3<i32>, scale: i32, step: vec3<i32>, o: vec3<f32>, inv: vec3<
 }
 
 fn first_axis_normal(mask: vec3<bool>, step: vec3<i32>) -> vec3<i32> {
-    if (mask.x) { return vec3<i32>(-step.x, 0, 0); }
-    if (mask.y) { return vec3<i32>(0, -step.y, 0); }
-    return vec3<i32>(0, 0, -step.z);
+    // Keep X/Y/Z tie priority without branching on each ray step.
+    let yz = select(vec3<i32>(0, 0, -step.z), vec3<i32>(0, -step.y, 0), mask.y);
+    return select(yz, vec3<i32>(-step.x, 0, 0), mask.x);
 }
 
 // Direction-aware cell lookup (a point on a boundary belongs to the cell the ray moves into).
 fn cell_at(p: vec3<f32>, step: vec3<i32>) -> vec3<i32> {
-    return select(vec3<i32>(floor(p)), vec3<i32>(ceil(p)) - vec3<i32>(1), step < vec3<i32>(0));
+    // ceil(p) - 1 = ~floor(-p), including exact grid boundaries.
+    let negative = step < vec3<i32>(0);
+    let cell = vec3<i32>(floor(select(p, -p, negative)));
+    return select(cell, ~cell, negative);
 }
 
 // How far a leaf cell has swayed in the wind (cells): smooth over space and
@@ -426,7 +434,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
             let glo = (group + step * select(vec3<i32>(0), vec3<i32>(1), gmask)) * 4;
             normal = first_axis_normal(gmask, step);
             bcell = clamp(cell_at((o + d * t) / 8.0, step), glo, glo + vec3<i32>(3));
-            if (any(bcell < vec3<i32>(0)) || any(bcell >= dims) || t > trace_t_max) {
+            if (any(vec3<u32>(bcell) >= vec3<u32>(dims)) || t > trace_t_max) {
                 h.steps = steps;
                 return h;
             }
@@ -437,7 +445,9 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
             var c = clamp(cell_at(o + d * t, step) - base, vec3<i32>(0), vec3<i32>(7));
             var tc = t;
             var n = normal;
-            let sparse = (entry & UNIFORM_BIT) == 0u && (pool[entry - 1u] & PACKED_FULL) == 0u;
+            var header = PACKED_FULL;
+            if ((entry & UNIFORM_BIT) == 0u) { header = pool[entry - 1u]; }
+            let sparse = (header & PACKED_FULL) == 0u;
             loop {
                 steps += 1u;
                 if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
@@ -446,7 +456,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                 if (sparse) {
                     let i = u32(c.x + c.y * 8 + c.z * 64);
                     if (((pool[entry + (i >> 5u)] >> (i & 31u)) & 1u) != 0u) {
-                        m = cell_mat(entry, c);
+                        m = packed_material(header, entry + 16u, i);
                     } else if (skip_air) {
                         // occupancy words 2z + y/4 hold 8x4 cells; the
                         // quarter is their x half over four slices
@@ -522,7 +532,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                     tc = mq;
                     let qlo = q * 4 + step * select(vec3<i32>(0), vec3<i32>(4), qmask);
                     n = first_axis_normal(qmask, step);
-                    if (any(qlo < vec3<i32>(0)) || any(qlo > vec3<i32>(7))) { break; }
+                    if (any(vec3<u32>(qlo) >= vec3<u32>(8u))) { break; }
                     c = clamp(cell_at(o + d * tc, step) - base, qlo, qlo + vec3<i32>(3));
                     continue;
                 }
@@ -532,7 +542,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                 tc = mn;
                 c += step * select(vec3<i32>(0), vec3<i32>(1), mask);
                 n = first_axis_normal(mask, step);
-                if (any(c < vec3<i32>(0)) || any(c > vec3<i32>(7))) { break; }
+                if (any(vec3<u32>(c) >= vec3<u32>(8u))) { break; }
             }
         }
         steps += 1u;
@@ -543,7 +553,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
         t = mn;
         bcell += step * select(vec3<i32>(0), vec3<i32>(1), mask);
         normal = first_axis_normal(mask, step);
-        if (any(bcell < vec3<i32>(0)) || any(bcell >= dims) || t > trace_t_max) {
+        if (any(vec3<u32>(bcell) >= vec3<u32>(dims)) || t > trace_t_max) {
             h.steps = steps;
             return h;
         }
@@ -601,6 +611,10 @@ fn lod_cell(k: i32, entry: u32, c: vec3<i32>) -> u32 {
         }
         base += 16u;
     }
+    return packed_lod_material(k, hdr, base, i);
+}
+
+fn packed_lod_material(k: i32, hdr: u32, base: u32, i: u32) -> u32 {
     let b = hdr & 0xFFu;
     if (b == 0u) {
         return lw(k, base) & 0xFFFFu;
@@ -713,7 +727,7 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
             let glo = (q + step * select(vec3<i32>(0), vec3<i32>(1), gmask)) * 4;
             normal = first_axis_normal(gmask, step);
             bcell = clamp(cell_at((o + d * t) / 8.0, step), glo, glo + vec3<i32>(3));
-            if (any(bcell < vec3<i32>(0)) || any(bcell >= dims) || t >= stop) {
+            if (any(vec3<u32>(bcell) >= vec3<u32>(dims)) || t >= stop) {
                 h.steps = steps;
                 h.t = min(t, stop);
                 return h;
@@ -726,7 +740,9 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
             var tc = t;
             var n = normal;
             // (see trace_grid)
-            let sparse = (entry & UNIFORM_BIT) == 0u && (lw(k, pool0 + entry - 1u) & PACKED_FULL) == 0u;
+            var header = PACKED_FULL;
+            if ((entry & UNIFORM_BIT) == 0u) { header = lw(k, pool0 + entry - 1u); }
+            let sparse = (header & PACKED_FULL) == 0u;
             loop {
                 steps += 1u;
                 if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
@@ -735,7 +751,7 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
                 if (sparse) {
                     let i = u32(c.x + c.y * 8 + c.z * 64);
                     if (((lw(k, pool0 + entry + (i >> 5u)) >> (i & 31u)) & 1u) != 0u) {
-                        m = lod_cell(k, entry, c);
+                        m = packed_lod_material(k, header, pool0 + entry + 16u, i);
                     } else if (skip_air) {
                         let q = c >> vec3<u32>(2);
                         let w = pool0 + entry + u32(8 * q.z + q.y);
@@ -808,7 +824,7 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
                     tc = mq;
                     let qlo = q * 4 + step * select(vec3<i32>(0), vec3<i32>(4), qmask);
                     n = first_axis_normal(qmask, step);
-                    if (any(qlo < vec3<i32>(0)) || any(qlo > vec3<i32>(7))) { break; }
+                    if (any(vec3<u32>(qlo) >= vec3<u32>(8u))) { break; }
                     c = clamp(cell_at(o + d * tc, step) - base, qlo, qlo + vec3<i32>(3));
                     continue;
                 }
@@ -818,7 +834,7 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
                 tc = mn;
                 c += step * select(vec3<i32>(0), vec3<i32>(1), mask);
                 n = first_axis_normal(mask, step);
-                if (any(c < vec3<i32>(0)) || any(c > vec3<i32>(7))) { break; }
+                if (any(vec3<u32>(c) >= vec3<u32>(8u))) { break; }
             }
         }
         steps += 1u;
@@ -829,7 +845,7 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
         t = mn;
         bcell += step * select(vec3<i32>(0), vec3<i32>(1), mask);
         normal = first_axis_normal(mask, step);
-        if (any(bcell < vec3<i32>(0)) || any(bcell >= dims) || t >= stop) {
+        if (any(vec3<u32>(bcell) >= vec3<u32>(dims)) || t >= stop) {
             h.steps = steps;
             h.t = min(t, stop);
             return h;
@@ -2075,7 +2091,8 @@ fn main_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     // A stationary surface crosses a level at the same distance each frame.
     // Keep fine detail at building distance. At high pixel counts the
     // world-space range would otherwise grow with the display height.
-    let reach = min(f32(res.y) / (2.0 * tanf) * P.lod_f.x, 96.0 * max(dm, 4.0));
+    // At the default bias protect twelve metres even during adaptive scaling.
+    let reach = clamp(f32(res.y) / (2.0 * tanf), 150.0 * dm, 200.0 * max(dm, 4.0)) * P.lod_f.x;
     // A nearby loose object can cover the whole view. Bound the land
     // traversal, including the far windows, by the first body surface.
     // Keep terrain ties and any water between the eye and the body.
@@ -2132,7 +2149,7 @@ fn main_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // the face's ambient occlusion, here where few registers are live
     var ao = 1.0;
-    if (h.hit && P.misc.z != 0 && (P.lod_f.w == 0.0 || bh.hit || (lvl < 0 && h.t < 22.0 * dm)) && !all(h.normal == vec3<i32>(0))) {
+    if (h.hit && P.misc.z != 0 && (P.lod_f.w == 0.0 || bh.hit || (lvl < 0 && h.t < 60.0 * dm)) && !all(h.normal == vec3<i32>(0))) {
         if (bh.hit) {
             let b = bodies[bh.idx];
             ao = face_ao(h.cell, h.normal, b.dims.xyz, u32(b.dims.w));
@@ -2528,36 +2545,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     emission += vec3<f32>(0.046, 0.085, 0.102) * wet * sky_amount * sheen;
                 }
             }
-            // Reuse the skylight probes where available. A sheltered probe
-            // can receive at most 0.8 from the four side directions.
-            // The grass cap is one cell deep. Coat its exposed edge too,
-            // otherwise every step on a snowy hillside has a green stripe.
-            let grassy_edge = h.mat == 3u && n.y == 0.0;
-            if (P.snow.x > 0.0 && (n.y > 0.5 || grassy_edge || foliage) && !emits && !submerged && !on_body) {
-                let snow_cell = floor(hp - n * 0.01) + 0.5;
+            // Accumulation belongs to a voxel, independent of the camera,
+            // sun direction and the lighting probes behind a blade.
+            // Wrap the exposed edge of the top terrain cell too,
+            // otherwise every step on a snowy hillside has a bare stripe.
+            let terrain_edge = terrain && n.y == 0.0;
+            if (P.snow.x > 0.0 && (n.y > 0.5 || terrain_edge || foliage) && !emits && !submerged && !on_body) {
+                var snow_cell = vec3<f32>(h.cell) + 0.5;
+                if (lvl >= 0) { snow_cell = (snow_cell + lod_corner(lvl)) * lod_s; }
                 let amount = P.snow.x * cold_belt(snow_cell.xz);
                 if (amount > 0.0) {
-                    var exposed = sky_amount;
+                    var exposed = 1.0;
                     let main_grid = all(hp >= vec3<f32>(0)) && all(hp < vec3<f32>(P.grid_dims.xyz * 8));
-                    let edge = select(0.0,1.0,grassy_edge);
-                    let roof_probe = hp + vec3<f32>(0.0, max(0.0, lod_s-1.0) + 0.02 + edge, 0.0);
-                    if (main_grid) {
-                        if (foliage) {
-                            // Foliage transmits skylight. Dim the underside
-                            // of each clump rather than tracing every leaf.
-                            exposed = 1.0;
-                        } else if (!terrain || P.misc.y == 0 || h.mat == 41u) {
-                            // A beam can fall between two lighting probes.
-                            exposed = open_column(roof_probe);
-                        } else if (!sampled_sky) {
-                            exposed = surface_sky(gid.xy, h.t, roof_probe);
-                        }
-                    } else if (lvl >= 0 && P.lod_head.y == 1 && !foliage) {
+                    let roof_probe = snow_cell + vec3<f32>(0.0, 0.5 * lod_s + 0.02, 0.0);
+                    if (!foliage && main_grid) {
+                        exposed = open_column(roof_probe);
+                    } else if (!foliage && lvl >= 0 && P.lod_head.y == 1) {
                         exposed = near_open_column(roof_probe);
                     }
                     let drift_noise = 0.72 * look_noise(snow_cell, 4.5 * dm, footprint) + 0.28 * look_flecks(snow_cell, 0.4 * dm, footprint);
-                    let coat = smoothstep(drift_noise*0.76,drift_noise*0.76+0.24,amount) * smoothstep(0.81,0.98,exposed);
-                    let cap = select(1.0,0.21 + 0.76 * max(n.y,0.0),foliage);
+                    let coat = smoothstep(drift_noise*0.76,drift_noise*0.76+0.24,amount) * exposed;
+                    let cap = select(1.0,0.21 * step(0.0,n.y) + 0.76 * max(n.y,0.0),foliage);
                     albedo = mix(albedo,vec3<f32>(0.76,0.84,0.94)*(0.83+0.28*drift_noise),coat*cap);
                     through *= 1.0 - 0.7 * coat;
                 }

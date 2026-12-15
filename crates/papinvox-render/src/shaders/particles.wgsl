@@ -237,7 +237,7 @@ fn hidden_vertex(root: vec3<f32>) -> VOut {
 fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
     let single_box = vi >= 54u;
     let g = grass[select(ii, F.c.y - 1u - ii, single_box)];
-    let bits = u32(g.w);
+    let bits = u32(abs(g.w));
     let seed = (bitcast<u32>(i32(floor(g.x))) * 73856093u ^ bitcast<u32>(i32(floor(g.z))) * 19349663u) & 0x7FFu;
     let lit = select(1.0, f32((bits >> 11u) & 1u), P.misc.y != 0);
     let dm = f32(P.resolution.w); // cells per 10 cm
@@ -334,7 +334,7 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     o.albedo = select(green,vec3<f32>(0.50,0.35,0.083),hue == 15u && seg == 2u && !far);
     // crushed blades turn a duller, yellower green
     o.albedo *= mix(vec3<f32>(1.0), vec3<f32>(0.78, 0.72, 0.36), flat);
-    o.flags = vec3<f32>(0.0, lit, 1.0);
+    o.flags = vec3<f32>(0.0, lit, select(1.0, 2.0, g.w > 0.0));
     // one shade per box: darker near the ground, lighter towards the tip
     o.height = (f32(y1) - 0.5) / f32(cells);
     return o;
@@ -377,8 +377,8 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     var albedo = in.albedo;
     if (blade) {
         // darker near the ground, light through the blade from behind
-        if (P.snow.x > 0.0 && sky_amount > 0.82) {
-            albedo = mix(albedo,vec3<f32>(0.73,0.81,0.91),P.snow.x*cold_belt(in.world.xz)*in.height);
+        if (P.snow.x > 0.0 && in.flags.z > 1.5) {
+            albedo = mix(albedo,vec3<f32>(0.73,0.81,0.91),P.snow.x*cold_belt(in.world.xz)*(0.85 + 0.15*in.height));
         }
         albedo *= 0.45 + 0.75 * in.height;
         let back = max(dot(-n, sun), 0.0);

@@ -289,7 +289,9 @@ face. The screen footprint controls how much grain remains visible.
 **Construction preview.** Games can register a per-world BuildTool. The tool projects disjoint boxes with Blueprint for the depth-aware preview pass. The renderer evaluates material recipes inside the projected rectangle. Persistent edits use ordinary commands. A stamp writes non-empty row spans and multiple placements can share an immutable prefab and an undo group.
 
 **Snow.** `FrameSettings::snow` supplies coverage, local intensity and
-the belt offset. Exposed surfaces gather a mottled coat. GPU flakes use
+the belt offset. Exposed surfaces gather a mottled coat. The vertical
+column above each receiving voxel determines shelter. Grass caches the
+same test at its root independently of sun visibility. GPU flakes use
 a fixed volume around the camera and share the effects pool. The demo
 scales emission with frame time and drives the cycle from the tick count.
 A local trial expires automatically and is cleared on load.
@@ -376,8 +378,10 @@ demo runs reloads it.
 ### Native rendering on a tighter GPU budget
 
 `FrameSettings::fast_lighting` keeps the requested output and trace dimensions.
-It switches to coarse terrain earlier, spaces skylight probes twice as far
-apart, reduces face occlusion beyond close range and samples fewer directions
+Both profiles use the same geometry thresholds. At the default bias the
+fine grid covers at least 12 metres where resident, even at reduced render
+scales. Fast lighting spaces skylight probes twice as far apart, reduces
+face occlusion beyond six metres and samples fewer directions
 for contact lighting and haze. The sun map supplies static shadows with an
 approximation outside its coverage. Moving bodies still cast shadows.
 The default path retains the full secondary ray budget.
@@ -413,7 +417,18 @@ next attempt waits twice as long.
 
 On-screen text is immediate mode: `Engine::ui` (`papinvox_render::ui::Ui`) is a
 list of quads, rectangles and glyphs from an 8×8 font atlas, filled each frame
-and drawn by one instanced pass over the finished image. While the cursor is
+and drawn in the final blit pass. The runtime submits ripple updates, the
+scene and the overlay together. The first ripple step moves the window
+and applies impacts. Catch-up steps use a second uniform block so pending
+writes cannot overwrite the initial parameters.
+
+Offscreen devices with in-pass timestamp support report primary traversal
+and shading separately. Both intervals are already included in trace time.
+Live timing uses the latest completed sample, which can span multiple host
+frames. Grid upload statistics count changes to the main grid and voxel
+bodies during the frame, excluding staged land and ordinary uniforms.
+
+While the cursor is
 free the loop runs no ticks and the engine draws the pause screen. Sounds are
 events (`Engine::play`, and the built-in ones from edits, the player's
 movement and the water splashes `Effects` reports); after each frame the

@@ -384,19 +384,9 @@ impl UiPass {
         ui: &Ui,
         guide: Option<&crate::blueprint::BlueprintPass>,
     ) {
-        let plan = guide.zip(ui.blueprint.as_ref());
-        if let Some((pipeline, boxes)) = plan {
-            pipeline.prepare(queue, boxes);
-        }
-        if ui.quads.is_empty() && plan.is_none() {
+        if ui.quads.is_empty() && (guide.is_none() || ui.blueprint.is_none()) {
             return;
         }
-        if ui.quads.len() > self.capacity {
-            self.capacity = ui.quads.len().next_power_of_two();
-            self.instances = Self::instance_buffer(device, self.capacity);
-        }
-        queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 0.0, 0.0]));
-        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&ui.quads));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui") });
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -410,15 +400,42 @@ impl UiPass {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let Some((pipeline, _)) = plan {
-                pipeline.draw(&mut rp);
-            }
+            self.overlay_pass(device, queue, &mut rp, size, ui, guide);
+        }
+        queue.submit(Some(enc.finish()));
+    }
+
+    pub(crate) fn overlay_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rp: &mut wgpu::RenderPass<'_>,
+        size: (u32, u32),
+        ui: &Ui,
+        guide: Option<&crate::blueprint::BlueprintPass>,
+    ) {
+        let plan = guide.zip(ui.blueprint.as_ref());
+        if let Some((pipeline, boxes)) = plan {
+            pipeline.prepare(queue, boxes);
+        }
+        if ui.quads.is_empty() && plan.is_none() {
+            return;
+        }
+        if ui.quads.len() > self.capacity {
+            self.capacity = ui.quads.len().next_power_of_two();
+            self.instances = Self::instance_buffer(device, self.capacity);
+        }
+        queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 0.0, 0.0]));
+        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&ui.quads));
+        if let Some((pipeline, _)) = plan {
+            pipeline.draw(rp);
+        }
+        if !ui.quads.is_empty() {
             rp.set_pipeline(&self.pipeline);
             rp.set_bind_group(0, &self.bg, &[]);
             rp.set_vertex_buffer(0, self.instances.slice(..));
             rp.draw(0..6, 0..ui.quads.len() as u32);
         }
-        queue.submit(Some(enc.finish()));
     }
 }
 

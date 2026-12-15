@@ -268,7 +268,7 @@ pub struct GpuInfo {
     pub adapter: String,
     /// Size the trace runs at.
     pub internal_size: (u32, u32),
-    /// Bytes uploaded for the last frame.
+    /// Main grid and body voxel bytes uploaded in the last frame.
     pub upload_bytes: u64,
     pub render_scale: f32,
     /// The largest scale dynamic resolution may use (the chosen one).
