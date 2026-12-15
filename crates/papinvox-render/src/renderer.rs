@@ -15,7 +15,12 @@ pub struct Renderer {
     ui_pass: ui::UiPass,
     blueprint: blueprint::BlueprintPass,
     trace_pipeline: ScenePipelines,
+    /// The camera rays' first pass (`main_hit`): what each pixel sees,
+    /// shaded after by `trace_pipeline`.
+    hit_pipeline: ScenePipelines,
     sky_pipeline: ScenePipelines,
+    /// Per pixel, what `main_hit` found (two `vec4<u32>`, trace.wgsl `hits`).
+    hits: wgpu::Buffer,
     sky_samples: wgpu::Buffer,
     trace_bgl: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
@@ -39,6 +44,7 @@ pub struct Renderer {
     hdr_view: wgpu::TextureView,
     /// Traced distances and ground sunlight per pixel, read by the effects.
     scene_depth_view: wgpu::TextureView,
+    scene_z_view: wgpu::TextureView,
     hdr_tex: wgpu::Texture,
     reflect: Reflect,
     /// Depth buffer for the effects among themselves.
@@ -119,12 +125,18 @@ impl ScenePipelines {
 }
 
 // Keep the angular spacing similar when the trace runs at full or reduced resolution.
+/// Pixels between sky probes: from 720 lines up, the same 90 rows of
+/// probes over the view whatever the display height.
 fn sky_stride(height: u32) -> u32 {
     if height >= 720 {
-        8
+        (height / 90).max(8)
     } else {
         4
     }
+}
+
+fn hit_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
+    lights::light_buffer(device, "camera hits", size.0 as usize * size.1 as usize * 32)
 }
 
 fn sky_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
@@ -181,6 +193,16 @@ impl Renderer {
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format: SCENE_DEPTH_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 32,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: SCENE_Z_FORMAT,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -252,6 +274,14 @@ impl Renderer {
                     },
                     ..storage_entry(31)
                 },
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..storage_entry(34)
+                },
                 storage_entry(29),
                 storage_entry(30),
             ],
@@ -262,6 +292,7 @@ impl Renderer {
             push_constant_ranges: &[],
         });
         let trace_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main");
+        let hit_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main_hit");
         let sky_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "sample_skylight");
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bgl"),
@@ -348,12 +379,14 @@ impl Renderer {
         let internal_size = ((size.0 as f32 * render_scale) as u32, (size.1 as f32 * render_scale) as u32);
         let (hdr_tex, hdr_view) = make_hdr(device, internal_size.0, internal_size.1);
         let scene_depth_view = make_scene_depth(device, internal_size);
+        let scene_z_view = make_scene_z(device, internal_size);
         let zbuf_view = make_zbuf(device, internal_size);
         let ripples = Ripples::new(device);
         let taa = Taa::new(device, size, &hdr_view, &scene_depth_view, &sampler, &blit_bgl);
         bloom.bind(device, size, &hdr_view, &taa.views, &sampler);
         let highlight_buf = lights::light_buffer(device, "highlight", 16 * 4);
         let sky_samples = sky_buffer(device, internal_size);
+        let hits = hit_buffer(device, internal_size);
         let mut reflect = Reflect::new(device, &trace_mod);
         let lod = lod::LodRes::empty(device);
         let near = lod::NearRes::empty(device);
@@ -367,26 +400,39 @@ impl Renderer {
             &palette_buf,
             &body_buf,
             &hdr_view,
-            &scene_depth_view,
+            (&scene_depth_view, &scene_z_view),
             &ripples.a_view,
             &sampler,
             &look,
             &light_res,
             &highlight_buf,
-            &sky_samples,
+            (&sky_samples, &hits),
             &reflect,
             &lod.buf,
             &near.buf,
         );
         effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid), (&lod.buf, &near.buf));
-        reflect.bind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &hdr_view, &scene_depth_view, internal_size, &look, (&lod.buf, &near.buf));
+        reflect.bind(
+            device,
+            &params_buf,
+            &index_buf,
+            &pool_buf,
+            &palette_buf,
+            &hdr_view,
+            (&scene_depth_view, &scene_z_view),
+            internal_size,
+            &look,
+            (&lod.buf, &near.buf),
+        );
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
         Self {
             timer: GpuTimer::new(device, queue),
             ui_pass: ui::UiPass::new(device, queue, surface_format),
             blueprint: blueprint::BlueprintPass::new(device, surface_format, &trace_mod, &scene_depth_view, &params_buf, &palette_buf, &look),
             trace_pipeline,
+            hit_pipeline,
             sky_pipeline,
+            hits,
             sky_samples,
             trace_bgl,
             blit_pipeline,
@@ -408,6 +454,7 @@ impl Renderer {
             hdr_view,
             reflect,
             scene_depth_view,
+            scene_z_view,
             zbuf_view,
             effects,
             fx_clock: 0.0,
@@ -447,13 +494,13 @@ impl Renderer {
         palette: &wgpu::Buffer,
         bodies: &wgpu::Buffer,
         hdr: &wgpu::TextureView,
-        scene_depth: &wgpu::TextureView,
+        (scene_depth, scene_z): (&wgpu::TextureView, &wgpu::TextureView),
         ripples: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         look: &LookRes,
         lights: &LightRes,
         highlight: &wgpu::Buffer,
-        sky_samples: &wgpu::Buffer,
+        (sky_samples, hits): (&wgpu::Buffer, &wgpu::Buffer),
         reflect: &Reflect,
         lod: &wgpu::Buffer,
         near: &wgpu::Buffer,
@@ -469,6 +516,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
                 wgpu::BindGroupEntry { binding: 7, resource: bodies.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                wgpu::BindGroupEntry { binding: 32, resource: wgpu::BindingResource::TextureView(scene_z) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ripples) },
                 wgpu::BindGroupEntry { binding: 18, resource: look.params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&look.noise_view) },
@@ -478,6 +526,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 26, resource: lights.grid.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 27, resource: highlight.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 28, resource: sky_samples.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 34, resource: hits.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&reflect.map_view) },
                 wgpu::BindGroupEntry { binding: 24, resource: reflect.jobs_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
@@ -510,11 +559,13 @@ impl Renderer {
             push_constant_ranges: &[],
         });
         let pipeline = ScenePipelines::new(device, &pl, &module, "main");
+        let hit_pipeline = ScenePipelines::new(device, &pl, &module, "main_hit");
         let guide = self.blueprint.recompile(device, &module);
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("shader: {e}"));
         }
         self.trace_pipeline = pipeline;
+        self.hit_pipeline = hit_pipeline;
         self.blueprint.pipeline = guide;
         let count = l.count;
         self.look.current = l;
@@ -551,13 +602,13 @@ impl Renderer {
             &self.palette_buf,
             &self.body_buf,
             &self.hdr_view,
-            &self.scene_depth_view,
+            (&self.scene_depth_view, &self.scene_z_view),
             &self.ripples.a_view,
             &self.sampler,
             &self.look,
             &self.lights,
             &self.highlight_buf,
-            &self.sky_samples,
+            (&self.sky_samples, &self.hits),
             &self.reflect,
             &self.lod.buf,
             &self.near.buf,
@@ -581,7 +632,7 @@ impl Renderer {
             &self.pool_buf,
             &self.palette_buf,
             &self.hdr_view,
-            &self.scene_depth_view,
+            (&self.scene_depth_view, &self.scene_z_view),
             self.internal_size,
             &self.look,
             (&self.lod.buf, &self.near.buf),
@@ -599,8 +650,10 @@ impl Renderer {
         self.internal_size = internal;
         (self.hdr_tex, self.hdr_view) = make_hdr(device, self.internal_size.0, self.internal_size.1);
         self.scene_depth_view = make_scene_depth(device, self.internal_size);
+        self.scene_z_view = make_scene_z(device, self.internal_size);
         self.blueprint.resize(device, &self.scene_depth_view, &self.params_buf, &self.palette_buf, &self.look);
         self.sky_samples = sky_buffer(device, self.internal_size);
+        self.hits = hit_buffer(device, self.internal_size);
         self.zbuf_view = make_zbuf(device, self.internal_size);
         self.rebind(device);
         if output_changed {
@@ -1121,6 +1174,9 @@ impl Renderer {
                 let tile = 8 * sky_stride(self.internal_size.1);
                 cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
             }
+            // what each pixel sees, then its shading (trace.wgsl main_hit, main)
+            cp.set_pipeline(self.hit_pipeline.for_scene(self.body_count));
+            cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
             cp.set_pipeline(self.trace_pipeline.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
         }

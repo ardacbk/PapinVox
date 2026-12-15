@@ -54,6 +54,7 @@ pub const RIPPLE_WGSL: &str = include_str!("shaders/ripple.wgsl");
 pub const TAA_WGSL: &str = include_str!("shaders/taa.wgsl");
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+const SCENE_Z_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const ZBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// The uniforms of the trace shader (`shaders/trace.wgsl` has the same

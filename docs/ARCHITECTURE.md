@@ -244,7 +244,11 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
 `bodies.rs`, `palette.rs`, `sky.rs`).
 
 1. **Trace** (`shaders/trace.wgsl`). One compute thread per pixel walks the grid with
-   a DDA, skipping empty groups and bricks in large steps. It shades with
+   a DDA, skipping empty groups and bricks in large steps, and inside a
+   brick the empty quarters its occupancy mask shows. This walk
+   (`main_hit`) stores the hit and its face's ambient occlusion per pixel;
+   a second dispatch (`main`) shades it, so the walk does not carry the
+   registers of the shading's own rays. It shades with
    per-face lighting, ambient occlusion and a sun shadow ray, looks up the
    material's appearance recipe, and handles water (absorption,
    screen-space refraction and reflections, caustics), bodies (through a BVH rebuilt every
@@ -314,10 +318,13 @@ uploaded only when the object changes; a loose piece is tinted by its body
 index instead.
 
 **Diffuse skylight.** With shadows enabled, a compute pass samples the visible
-surface every eight internal pixels (four below 720p). An integer voxel-column
+surface on 90 rows of probes from 720p up (every eight internal pixels at
+720p, twelve at 1080p; every four below 720p). An integer voxel-column
 walk checks the sky overhead, skipping empty and transmissive groups and
 bricks. A separate vertical ray checks loose objects. Beneath a roof, four
-inclined rays look for openings.
+inclined rays look for openings. Where a probe meets about the same
+surface as in the last frame, only one of the four is traced again, in
+turn, and the others are kept.
 Diffuse sky rays pass through foliage, which still casts direct sun shadows.
 A small neutral ambient term keeps enclosed surfaces readable.
 Probe positions stay fixed through the temporal jitter cycle. The trace

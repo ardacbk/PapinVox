@@ -39,6 +39,12 @@ pub(crate) fn make_scene_depth(device: &wgpu::Device, size: (u32, u32)) -> wgpu:
     make_target(device, size, SCENE_DEPTH_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
 }
 
+/// The scene distance alone (the depth texture's x), for the passes that
+/// read many neighbours of a pixel: a quarter of the bytes per tap.
+pub(crate) fn make_scene_z(device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
+    make_target(device, size, SCENE_Z_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
+}
+
 pub(crate) fn make_zbuf(device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
     make_target(device, size, ZBUF_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT)
 }
