@@ -99,13 +99,13 @@ struct Pending {
     at: Instant,
 }
 
-pub(crate) fn play(record: Option<&str>, landscape: Option<GenParams>) {
+pub(crate) fn play(record: Option<&str>, landscape: Option<GenParams>, native: bool) {
     let live = landscape.is_some();
     let mut app = landscape.map_or_else(App::new, App::with_params);
     let r = app.demo.params.res;
     let m = 10.0 * r as f32; // cells per metre
     let (w, h) = (1920u32, 1080u32);
-    let config = papinvox_app::Config { looks: app.demo.looks_path.clone(), ..papinvox_app::Config::default() };
+    let config = papinvox_app::Config { auto_scale: !native, looks: app.demo.looks_path.clone(), ..papinvox_app::Config::default() };
     let mut off = papinvox_app::Offscreen::new(&mut app.e, (w, h), &config).expect("offscreen renderer");
     let info = off.gfx.adapter_info.clone();
     println!(
@@ -175,7 +175,7 @@ pub(crate) fn play(record: Option<&str>, landscape: Option<GenParams>) {
     app.e.player = Some(pl);
     app.e.camera = Camera::look_at(app.e.player.as_ref().unwrap().eye(), woods + Vec3::Y * 1.6 * m, 70.0);
     if live {
-        println!("window budgets, adaptive resolution, scene {:?}, seed {}", app.demo.params.scene, app.demo.params.seed);
+        println!("window budgets, adaptive resolution {}, scene {:?}, seed {}", !native, app.demo.params.scene, app.demo.params.seed);
         app.e.wait_lod();
         off.reset_clock();
     }

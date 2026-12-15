@@ -137,7 +137,7 @@ by worlds at the same resolution. Replacing a model needs a second click.
 World saves keep the player pose, belt, field settings, return point and
 boat seat. A temporary clipboard is separate from the save.
 
-The default voxel is 1.25 cm. Saves are separate per resolution. Use `--res 4` to reopen 2.5 cm worlds or reduce memory use. Other options include `--res 1` (10 cm) and `--res 2` (5 cm); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. Automatic scaling targets 60 FPS by default. Choose a fixed scale in Settings to override it. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics uses 10 cm colliders. Water groups 10 cm subcells into 20 cm flow cells. Use the startup example to time generation locally.
+The default voxel is 2.5 cm. Saves are separate per resolution. Use `--res 8` to reopen 1.25 cm worlds. Other options include `--res 1` (10 cm) and `--res 2` (5 cm); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. New installations start at native resolution. Use `--native` to override a saved scale on startup. Auto in Display targets 60 FPS and keeps at least 75% of each dimension. A lower fixed scale remains available. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics uses 10 cm colliders. Water groups 10 cm subcells into 20 cm flow cells. Use the startup example to time generation locally.
 
 ## Exploring and building
 
@@ -305,9 +305,10 @@ Games can load the same geometry with `papinvox_core::mesh::import_obj`.
 
 ```sh
 cargo run --release -p papinvox-demo -- --build-shot output/build      # build a cabin, refit a wall and time a local snowfall and thaw
-cargo run --release -p papinvox-demo -- --weather-shot output/snow     # snow belt, regional cycle, kit and cabin at full and half scales
+cargo run --release -p papinvox-demo -- --weather-shot output/snow     # snow belt, kit and cabin at 100%, 75%, 50%. Add --native for 1080p
 cargo run --release -p papinvox-demo -- --bench                       # fixed camera path at 1920×1080, frame-time stats and CSV
 cargo run --release -p papinvox-demo -- --play --live                 # selected landscape, window tick budget, dynamic resolution and dropped time
+cargo run --release -p papinvox-demo -- --play --live --native        # same route, fixed 1920 x 1080
 cargo run --release -p papinvox-demo -- --play                        # fixed-scale stress test on the original landscape. Walk from a meadow
                                                                       # into the woods, turn, dig, cut a tree, walk away and back; frame times,
                                                                       # GPU passes, slowest tick and input-to-screen latency per phase

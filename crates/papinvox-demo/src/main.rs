@@ -428,12 +428,12 @@ fn forest_camera(res: i32) -> Camera {
     Camera::look_at(Vec3::new(173.0, 86.0, 147.0) * k, Vec3::new(123.0, 24.0, 55.0) * k, 49.0)
 }
 
-/// Demo voxel size: 8 cells per 10 cm = 1.25 cm.
-const DEFAULT_RES: i32 = 8;
+/// Demo voxel size: 4 cells per 10 cm = 2.5 cm.
+const DEFAULT_RES: i32 = 4;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm); default 1.25 cm
+    // --res N: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm, 8 = 1.25 cm)
     let r = args.iter().position(|a| a == "--res").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_RES);
     papinvox_core::set_res(r);
     let mut landscape = GenParams::at_res(r);
@@ -451,8 +451,9 @@ fn main() {
         landscape.scene = if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "wildwood") { Scene::Wildwood } else { Scene::Vale };
         landscape.bridge = false;
     }
+    let native = args.iter().any(|a| a == "--native");
     if let Some(i) = args.iter().position(|v| v == "--weather-shot") {
-        weather::capture(landscape, args.get(i + 1).map_or("shots", String::as_str));
+        weather::capture(landscape, args.get(i + 1).map_or("shots", String::as_str), native);
         return;
     }
     if let Some(i) = args.iter().position(|v| v == "--build-shot") {
@@ -505,7 +506,7 @@ fn main() {
         }
         // --record DIR: also write every third frame (slower: measure without it)
         let record = args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str);
-        play::play(record, args.iter().any(|a| a == "--live").then_some(landscape));
+        play::play(record, args.iter().any(|a| a == "--live").then_some(landscape), native);
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--shot").filter(|_| args.windows(2).any(|w| w[0] == "--scene" && w[1] == "look")) {
@@ -557,6 +558,8 @@ fn main() {
         fullscreen: !args.iter().any(|a| a == "--windowed"),
         res: r,
         render_scale,
+        auto_scale: false,
+        native_on_start: native,
         show_fps: true,
         looks: looks.clone(),
         watch_looks: true,

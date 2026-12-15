@@ -133,12 +133,13 @@ impl Weather {
 
 /// Fixed seed and cameras for visual and performance comparisons of the
 /// automatic cycle. No local override or editing of the landscape.
-pub(super) fn capture(p: GenParams, dir: &str) {
+pub(super) fn capture(p: GenParams, dir: &str, native: bool) {
     use papinvox_app::{MenuPage, Offscreen};
     use papinvox_core::gen::{column, stream_center_z};
     std::fs::create_dir_all(dir).expect("capture directory");
     let App { mut e, mut demo } = App::with_params(p);
-    let size = (1280, 720);
+    let size = if native { (1920, 1080) } else { (1280, 720) };
+    println!("weather and construction at {}x{}", size.0, size.1);
     e.gpu_info.output_size = size;
     e.input.captured = true;
     e.wait_lod();
@@ -232,6 +233,8 @@ pub(super) fn capture(p: GenParams, dir: &str) {
     capture(&mut e, &mut demo, "cabin");
     e.view.render_scale = Some(0.5);
     capture(&mut e, &mut demo, "cabin-half");
+    e.view.render_scale = Some(0.75);
+    capture(&mut e, &mut demo, "cabin-75");
     e.view.render_scale = Some(1.);
     demo.key(&mut e, KeyCode::F12, true);
     e.sim.tick += 15 * 60;

@@ -249,7 +249,7 @@ fn brick_entry(b: vec3<i32>, d: vec3<i32>, ibase: u32) -> u32 {
         return 0u;
     }
     if (ibase == 0u) {
-        return page_entry(group_entry(b / 4, d), b);
+        return page_entry(group_entry(b >> vec3<u32>(2), d), b);
     }
     return bindex[ibase + u32(b.x + b.y * d.x + b.z * d.x * d.y)];
 }
@@ -390,7 +390,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
         var g = 1u; // bodies: no group level
         var entry = 0u;
         if (ibase == 0u) {
-            g = group_entry(bcell / 4, dims);
+            g = group_entry(bcell >> vec3<u32>(2), dims);
             entry = page_entry(g, bcell);
         } else {
             entry = bindex[ibase + u32(bcell.x + bcell.y * dims.x + bcell.z * dims.x * dims.y)];
@@ -408,7 +408,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
             // step over the whole empty group of 4x4x4 bricks
             steps += 1u;
             if (steps > max_steps) { h.limit = true; h.steps = steps; return h; }
-            let group = vec3<i32>(floor(vec3<f32>(bcell) / 4.0));
+            let group = bcell >> vec3<u32>(2);
             let tg = next_t(group, 32, step, o, inv);
             let mg = min(tg.x, min(tg.y, tg.z));
             let gmask = tg == vec3<f32>(mg);
@@ -436,7 +436,7 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
                     var ht = tc;
                     var hn = n;
                     var hit = true;
-                    if (sways(m, near)) {
+                    if (sways(m, near) && sway_visible(tc)) {
                         // Bend exposed faces into the cell. Faces shared with
                         // another solid stay joined, including across bricks.
                         let cell = base + c;
@@ -540,7 +540,7 @@ fn lod_brick(k: i32, b: vec3<i32>) -> u32 {
     let d = P.lod[3 * k + 1].xyz;
     if (any(b < vec3<i32>(0)) || any(b >= d)) { return 0u; }
     let gd = (d + vec3<i32>(3)) / 4;
-    let q = b / 4;
+    let q = b >> vec3<u32>(2);
     let g = lw(k, u32(P.lod[3 * k + 1].w) + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y));
     if (g == 0u || (g & UNIFORM_BIT) != 0u) { return g; }
     let r = b & vec3<i32>(3);
@@ -586,12 +586,23 @@ fn lod_mat(k: i32, c: vec3<i32>) -> u32 {
 // land past the box in fine cells, level 0) as they do in the box.
 var<private> lod_sway: bool = false;
 
-// How far a leaf cell sways, faded out where a cell is a pixel or less
+// Preserve motion on large leaf voxels whose outline remains visible
+// farther away. At 2.5 cm and finer, fade from five to eight metres.
+fn sway_range() -> f32 {
+    return 80.0 * f32(max(P.resolution.w, 4u));
+}
+
+// Skip the three neighbour reads and box test when motion has faded.
+fn sway_visible(t: f32) -> bool {
+    return t < sway_range() && t * 2.0 * P.cam_pos.w < 0.7 * f32(P.resolution.y);
+}
+
 // (`t`: distance, cells): a sway of part of a pixel only makes the outline
 // flicker.
 fn leaf_sway_at(cell: vec3<i32>, t: f32) -> vec3<f32> {
     let px_cells = t * 2.0 * P.cam_pos.w / f32(P.resolution.y);
-    return leaf_sway(cell) * (1.0 - smoothstep(0.3, 0.7, px_cells));
+    let range = sway_range();
+    return leaf_sway(cell) * (1.0 - smoothstep(0.3, 0.7, px_cells)) * (1.0 - smoothstep(0.625 * range, range, t));
 }
 
 // One level, from t_start to t_end along the ray (its cells). A miss leaves
@@ -640,7 +651,7 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
     let gd = (dims + vec3<i32>(3)) / 4;
     var steps = 0u;
     loop {
-        let q = bcell / 4;
+        let q = bcell >> vec3<u32>(2);
         let g = lw(k, table + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y));
         var entry = g;
         if (g != 0u && (g & UNIFORM_BIT) == 0u) {
@@ -685,7 +696,7 @@ fn trace_level(k: i32, o: vec3<f32>, d: vec3<f32>, t_start: f32, t_end: f32, max
                     var hn = n;
                     var hit = true;
                     // a leaf of the near land sways as in the box (see trace_grid)
-                    if (lod_sway && k == 0 && P.lod_head.y == 1 && sways(m, 1.0)) {
+                    if (lod_sway && k == 0 && P.lod_head.y == 1 && sways(m, 1.0) && sway_visible(tc)) {
                         let cell = base + c;
                         let sway = leaf_sway_at(cell + vec3<i32>(lod_corner(0)), tc);
                         var lo = vec3<f32>(cell);
@@ -1957,7 +1968,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let time = P.sun_dir.w;
 
     // A stationary surface crosses a level at the same distance each frame.
-    let reach = f32(res.y) / (2.0 * tanf) * P.lod_f.x;
+    // Keep fine detail at building distance. At high pixel counts the
+    // world-space range would otherwise grow with the display height.
+    let reach = min(f32(res.y) / (2.0 * tanf) * P.lod_f.x, 96.0 * max(dm, 4.0));
     lod_sway = true;
     let land = trace_landscape(o, dir, reach, max_steps, 3.0 * dm);
     lod_sway = false;
@@ -2083,14 +2096,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let submerged = h.water_t >= 0.0 && h.water_t < h.t && (h.water_x < 0.0 || h.water_x >= h.t - 0.01);
             let stone = h.mat == 1u || h.mat == 41u;
             let terrain = stone || h.mat == 2u || h.mat == 3u || h.mat == 4u || h.mat == 8u || h.mat == 19u || h.mat == 25u;
-            if (!on_body && P.jitter.z > 0.5 && (fl > 0.5 || lvl >= 0 || terrain)) {
+            // Leaf lighting uses only lod until a cell becomes subpixel.
+            let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
+            if (!on_body && P.jitter.z > 0.5 && (fl > 0.5 || lvl >= 0 || terrain) && (!foliage || fl > 1.0)) {
                 // Sample the bank at the voxel centre, keeping a single
                 // lighting value across the face even at arm's length.
                 var ss: vec4<f32>;
-                if (terrain && fl < 1.0) {
+                if (terrain && fl < 1.0 && h.t < 60.0 * dm) {
                     ss = bank_surface(vec3<f32>(h.cell) + 0.5, lvl);
                 } else {
-                    ss = smooth_surface(hp_frame, lvl);
+                    // Beyond six metres use eight density taps instead of 27.
+                    ss = smooth_surface(select(hp_frame, vec3<f32>(h.cell) + 0.5, terrain && fl < 1.0), lvl);
                 }
                 // Opposite faces of a thin slab share the same density
                 // samples. Never light the floor with its underside normal.
@@ -2122,7 +2138,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // projected area towards the sun. Averaging only the faces seen
             // by the camera lights back-facing slopes and stretches the
             // contrast of tree shadows across a whole hillside.
-            let foliage = (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) != 0u;
             var ndl = mix(max(dot(n, sun), 0.0), max(dot(ns, sun), 0.0), light_lod);
             // skylight follows the relief too, or it vanishes in the shade
             var relief_sky = 1.0;
@@ -2184,6 +2199,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // ground may sit up to a cell of it below the fine one,
                     // so the receiver is raised that much towards the sun
                     cached = ground_sun(hp + sun * (1.5 * lod_s));
+                } else if (lvl >= 0 && foliage && !submerged && sun.y > 0.15) {
+                    // Project a coarse crown onto the sun map. Use the
+                    // regular ray fallback for missing or stale texels.
+                    cached = face_sun(hp + sun * (1.5 * lod_s), sun);
                 }
                 if (cached >= 0.0) {
                     shadow = cached;
@@ -2241,7 +2260,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             var ao = 1.0;
             // (fully pre-filtered pixels skip the per-face AO: it is not seen)
-            if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0)) && light_lod < 0.999) {
+            if (P.misc.z != 0 && !all(h.normal == vec3<i32>(0)) && light_lod < 0.96) {
                 if (lvl >= 0) {
                     ao = lod_face_ao(lvl, h.cell, h.normal);
                 } else {
@@ -2736,7 +2755,8 @@ fn sun_frame() -> SunFrame {
 }
 
 fn wrap_texel(k: vec2<i32>) -> vec2<i32> {
-    return ((k % SUN_MAP_N) + vec2<i32>(SUN_MAP_N)) % SUN_MAP_N;
+    // Power-of-two torus, including negative coordinates.
+    return k & vec2<i32>(SUN_MAP_N - 1);
 }
 
 // Twelve points of a unit disc, the rim first.
@@ -2921,15 +2941,16 @@ fn leaf_sun(p: vec3<f32>) -> f32 {
     let uv = vec2<f32>(dot(p, f.u), dot(p, f.v));
     let height = dot(p, f.s);
     var sum = 0.0;
-    for (var i = 0; i < 12; i++) {
-        let k = vec2<i32>(floor((uv + SUN_DISC[i] * (SUN_SOFT_M * cells)) / f.texel));
+    // Four outer and four inner points capture broad transmission.
+    for (var i = 0; i < 8; i++) {
+        let k = vec2<i32>(floor((uv + SUN_DISC[select(i, i+4, i>=4)] * (SUN_SOFT_M * cells)) / f.texel));
         let d = k - SJ.window.xy;
         if (any(d < vec2<i32>(0)) || any(d >= vec2<i32>(SUN_MAP_N))) { return -1.0; }
         let blocker = textureLoad(sun_map, wrap_texel(k), 0).x;
         if (blocker == SUN_MAP_UNKNOWN) { return -1.0; }
         sum += exp(-LEAF_PER_M * max(blocker - height, 0.0) / cells);
     }
-    return sum / 12.0;
+    return sum / 8.0;
 }
 
 // How deep a leaf off the map lies in what is in front of it towards the
@@ -2979,8 +3000,10 @@ fn light_shafts(px: vec2<i32>, o: vec3<f32>, dir: vec3<f32>, scene_t: f32) -> ve
     let pf = vec2<f32>(px) + vec2<f32>(f32(P.resolution.z % 64u) * 5.588238);
     let jit = fract(52.982918 * fract(dot(pf, vec2<f32>(0.06711056, 0.00583715))));
     var lit = 0.0;
-    let n = f32(SHAFT_STEPS);
-    for (var i = 0; i < SHAFT_STEPS; i++) {
+    // Faint shafts converge with fewer jittered samples.
+    let count = select(SHAFT_STEPS / 2, SHAFT_STEPS, most > 0.12);
+    let n = f32(count);
+    for (var i = 0; i < count; i++) {
         // denser near the eye, where the shafts are largest on screen
         let x = (f32(i) + jit) / n;
         let t = t_end * x * x;

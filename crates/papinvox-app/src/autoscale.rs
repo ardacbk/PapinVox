@@ -9,7 +9,8 @@
 //! and a step up is taken only when the larger image is expected to fit.
 
 /// The render scales it moves between, largest first.
-const STEPS: [f32; 6] = [1.0, 0.85, 0.75, 0.67, 0.58, 0.5];
+// Keep fine edges readable in motion. Lower fixed scales remain available.
+const STEPS: [f32; 3] = [1.0, 0.85, 0.75];
 /// Slower than this (seconds a frame, averaged) for half a second: smaller.
 const SLOW_S: f64 = 1.0 / 52.0;
 /// Faster than this for a while: try larger.
@@ -153,7 +154,12 @@ mod tests {
                 assert_eq!(step, None);
             }
         }
-        assert_eq!(step, Some(0.5));
+        assert_eq!(step, Some(0.75));
+        let mut scale = step.unwrap();
+        run_gpu(&mut a, &mut scale, |_| 0.040, 10.);
+        assert_eq!(scale, 0.75);
+        run_gpu(&mut a, &mut scale, |_| 0.006, 15.);
+        assert_eq!(scale, 1.0);
     }
 
     fn run(a: &mut AutoScale, scale: &mut f32, frame: impl Fn(f32) -> f64, cpu: f64, secs: f64) {

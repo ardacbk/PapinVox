@@ -177,10 +177,13 @@ pub struct Config {
     /// anti-aliasing resolves to the full size.
     pub render_scale: f32,
     /// Dynamic resolution: trace at a smaller share of the window (down to
-    /// half) while the GPU takes longer than `target_fps` allows, and go
+    /// 75%) while the GPU takes longer than `target_fps` allows, and go
     /// back up to `render_scale` once the larger image fits. A game's own
     /// [`ViewRequests::render_scale`] becomes the new upper limit.
     pub auto_scale: bool,
+    /// Start at full resolution even when saved display settings request scaling.
+    /// The player can still change quality from the menu.
+    pub native_on_start: bool,
     /// The frame rate dynamic resolution aims for.
     pub target_fps: f32,
     /// Wait for the display before showing a frame. Where the display can
@@ -222,6 +225,7 @@ impl Default for Config {
             on_foot: true,
             render_scale: 1.0,
             auto_scale: true,
+            native_on_start: false,
             target_fps: 60.0,
             vsync: true,
             max_fps: None,
@@ -322,6 +326,10 @@ impl<G: Game> Runner<G> {
             config.vsync = w.vsync.unwrap_or(config.vsync);
             config.render_scale = w.render_scale.unwrap_or(config.render_scale);
             config.auto_scale = w.auto_scale.unwrap_or(config.auto_scale);
+        }
+        if config.native_on_start {
+            config.render_scale = 1.0;
+            config.auto_scale = false;
         }
         let audio = if config.audio { audio::Audio::open() } else { None };
         let mut auto_scale = autoscale::AutoScale::new(config.render_scale);
