@@ -68,7 +68,7 @@ impl Engine {
             if c.pause_menu {
                 add(n(action::NEXT_TOOL), "next tool (with Shift: the one before)");
             }
-            add(format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size");
+            add(format!("{} {}", n(action::BRUSH_SMALLER), n(action::BRUSH_LARGER)), "brush size (axe: how the blade is held)");
             add(n(action::BREAK_OBJECT), "break a whole object (a flower, a log)");
             add(n(action::IGNITE), "set on fire what is under the crosshair");
             if c.blast_m > 0.0 {
@@ -252,6 +252,10 @@ impl Engine {
             }
             action::BRUSH_SMALLER | action::BRUSH_LARGER if c.editing && self.tool() == Tool::Modules => {
                 self.build_event(BuildEvent::Resize(id == action::BRUSH_LARGER));
+            }
+            action::BRUSH_SMALLER | action::BRUSH_LARGER if c.editing && self.tool() == Tool::Axe => {
+                self.field.blade = self.field.blade.turn(id == action::BRUSH_LARGER);
+                self.status = self.ui_text(self.field.blade.label()).into();
             }
             action::BRUSH_SMALLER if c.editing => {
                 self.controls.brush = (self.controls.brush - 1).max(if self.controls.sculpting { papinvox_core::res() } else { 0 })

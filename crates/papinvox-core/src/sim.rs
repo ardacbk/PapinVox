@@ -95,11 +95,14 @@ pub enum Command {
         local: IVec3,
     },
     /// One axe blow of size `bite` at a cell of a moving build, along `dir`,
-    /// both in its own frame. It breaks after enough of them.
+    /// all in its own frame. It breaks after enough of them. `edge`: the
+    /// line of the blade, zero to cut across the grain (see
+    /// [`crate::field::Stroke::Hew`]).
     Hew {
         body: u64,
         local: IVec3,
         dir: IVec3,
+        edge: IVec3,
         bite: i32,
     },
     /// Add or remove a bounded volume at a connected water cell.
@@ -890,10 +893,10 @@ impl Sim {
                     }
                     edit_us += lap(&mut t);
                 }
-                Command::Hew { body, local, dir, bite } => {
+                Command::Hew { body, local, dir, edge, bite } => {
                     let before = self.counters.body_cells_dug;
                     let bite = (*bite).clamp(1, 10 * crate::res());
-                    self.cut_bodies(|b| if b.id == *body { b.hew(*local, *dir, bite) } else { vec![] }, Parting::Broken);
+                    self.cut_bodies(|b| if b.id == *body { b.hew(*local, *dir, *edge, bite) } else { vec![] }, Parting::Broken);
                     if self.counters.body_cells_dug > before {
                         self.counters.commands_applied += 1;
                     } else {
@@ -1685,8 +1688,12 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} crosscut {body} {} {} {}", c.tick, c.seq, local.x, local.y, local.z);
                 continue;
             }
-            Command::Hew { body, local, dir, bite } => {
-                let _ = writeln!(s, "{} {} hew {body} {} {} {} {} {} {} {bite}", c.tick, c.seq, local.x, local.y, local.z, dir.x, dir.y, dir.z);
+            Command::Hew { body, local, dir, edge, bite } => {
+                let _ = write!(s, "{} {} hew {body} {} {} {} {} {} {} {bite}", c.tick, c.seq, local.x, local.y, local.z, dir.x, dir.y, dir.z);
+                if *edge != IVec3::ZERO {
+                    let _ = write!(s, " {} {} {}", edge.x, edge.y, edge.z);
+                }
+                s.push('\n');
                 continue;
             }
             Command::Pump { at, drain } => {
@@ -1844,7 +1851,7 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             });
             continue;
         }
-        if t.len() == 11 && t[2] == "hew" {
+        if (t.len() == 11 || t.len() == 14) && t[2] == "hew" {
             let n = |i: usize| t[i].parse::<i32>().map_err(|_| err("bad axe blow"));
             out.push(TimedCommand {
                 tick: t[0].parse().map_err(|_| err("bad tick"))?,
@@ -1853,6 +1860,7 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
                     body: t[3].parse().map_err(|_| err("bad body"))?,
                     local: IVec3::new(n(4)?, n(5)?, n(6)?),
                     dir: IVec3::new(n(7)?, n(8)?, n(9)?),
+                    edge: if t.len() == 14 { IVec3::new(n(11)?, n(12)?, n(13)?) } else { IVec3::ZERO },
                     bite: n(10)?,
                 },
             });

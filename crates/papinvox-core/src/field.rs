@@ -31,8 +31,10 @@ pub enum Stroke {
     /// Offset the connected surface along a signed unit grid axis.
     Sculpt { normal: IVec3, cut: bool },
     /// One axe blow along `dir`, as deep as the radius at most. The piece
-    /// breaks once too little of its section is left.
-    Hew { dir: IVec3 },
+    /// breaks once too little of its section is left. `edge` is the line
+    /// of the blade: the cut runs in the plane of `dir` and `edge`, snapped
+    /// to the grid. Zero: across the grain of the wood that is hit.
+    Hew { dir: IVec3, edge: IVec3 },
     /// Draw the brush from the aimed cell to `to` (relative to it), adding
     /// ground or boring through it.
     Sweep { to: IVec3, cut: bool },
@@ -41,7 +43,8 @@ pub enum Stroke {
 impl Stroke {
     pub(crate) fn name(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Hew { dir } => return format!("hew:{}:{}:{}", dir.x, dir.y, dir.z).into(),
+            Self::Hew { dir, edge } if edge == IVec3::ZERO => return format!("hew:{}:{}:{}", dir.x, dir.y, dir.z).into(),
+            Self::Hew { dir, edge } => return format!("hew:{}:{}:{}:{}:{}:{}", dir.x, dir.y, dir.z, edge.x, edge.y, edge.z).into(),
             Self::Sweep { to, cut } => return format!("{}:{}:{}:{}", if cut { "bore" } else { "draw" }, to.x, to.y, to.z).into(),
             Self::Hollow => "hollow",
             Self::Raise => "raise",
@@ -58,9 +61,16 @@ impl Stroke {
         if let Some((verb, v)) = s.split_once(':') {
             let mut n = v.split(':').map(|n| n.parse().ok());
             let v = IVec3::new(n.next()??, n.next()??, n.next()??);
+            if verb == "hew" {
+                let rest: Vec<Option<i32>> = n.collect();
+                return match rest[..] {
+                    [] => Some(Self::Hew { dir: v, edge: IVec3::ZERO }),
+                    [Some(x), Some(y), Some(z)] => Some(Self::Hew { dir: v, edge: IVec3::new(x, y, z) }),
+                    _ => None,
+                };
+            }
             return match verb {
                 _ if n.next().is_some() => None,
-                "hew" => Some(Self::Hew { dir: v }),
                 "draw" | "bore" => Some(Self::Sweep { to: v, cut: verb == "bore" }),
                 _ => None,
             };
@@ -704,8 +714,8 @@ pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, 
         }
         Stroke::Sweep { .. } => vec![],
         Stroke::Chop => notch(world, at, radius),
-        Stroke::Hew { dir } => {
-            let (writes, through) = hew::standing(world, at, dir, radius);
+        Stroke::Hew { dir, edge } => {
+            let (writes, through) = hew::standing(world, at, dir, edge, radius);
             broke = through;
             writes
         }
@@ -996,7 +1006,8 @@ mod tests {
             Stroke::Turf,
             Stroke::Sculpt { normal: IVec3::Y, cut: false },
             Stroke::Sculpt { normal: IVec3::NEG_Z, cut: true },
-            Stroke::Hew { dir: IVec3::new(40, -50, -3) },
+            Stroke::Hew { dir: IVec3::new(40, -50, -3), edge: IVec3::ZERO },
+            Stroke::Hew { dir: IVec3::new(40, -50, -3), edge: IVec3::new(0, 64, 1) },
         ]
         .into_iter()
         .enumerate()

@@ -28,7 +28,7 @@ fn a_rotated_log_keeps_its_crosscut_at_shallow_view_angles() {
     sim.spawn_body(VoxelBody::from_local(0, IVec3::new(32, 160, 32), &cells, Vec3::splat(128.), rot));
     let local = IVec3::new(16, 80, 0);
     let dir = (rot.inverse() * Vec3::new(0., -8., 63.)).round().as_ivec3();
-    sim.submit(Command::Hew { body: sim.bodies[0].id, local, dir, bite: 12 });
+    sim.submit(Command::Hew { body: sim.bodies[0].id, local, dir, edge: IVec3::ZERO, bite: 12 });
     sim.step();
     assert_eq!(sim.bodies.len(), 1);
     let removed: Vec<_> = cells.iter().filter(|(p, _)| sim.bodies[0].get(*p) == AIR).collect();

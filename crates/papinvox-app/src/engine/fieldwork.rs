@@ -51,6 +51,8 @@ pub(super) struct FieldKit {
     felled: bool,
     /// Tick of that blow.
     fell: u64,
+    /// How the axe's blade is held.
+    pub(in crate::engine) blade: axe::Blade,
     launched: Option<u64>,
     seat: Option<watercraft::Seat>,
     pub(super) props: Vec<VoxelBody>,
@@ -82,6 +84,7 @@ impl Default for FieldKit {
             pen: None,
             felled: false,
             fell: 0,
+            blade: axe::Blade::Across,
             launched: None,
             seat: None,
             props: vec![],

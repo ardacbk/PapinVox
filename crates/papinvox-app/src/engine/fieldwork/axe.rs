@@ -6,6 +6,33 @@ const REACH_M: f32 = 3.7;
 /// Ticks between blows: a quick chop, then a wide swing.
 const PACE: [u64; 2] = [18, 28];
 
+/// How the blade is held. Across the grain is how a tree is felled; held
+/// level or upright the cut lies in the plane of the swing and the blade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blade {
+    Across,
+    Level,
+    Upright,
+}
+
+impl Blade {
+    const ALL: [Blade; 3] = [Blade::Across, Blade::Level, Blade::Upright];
+
+    /// The next way to hold it, or the one before.
+    pub fn turn(self, forward: bool) -> Blade {
+        let i = Self::ALL.iter().position(|&b| b == self).unwrap_or(0) as i32 + if forward { 1 } else { -1 };
+        Self::ALL[i.rem_euclid(Self::ALL.len() as i32) as usize]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Blade::Across => "Axe: across the grain",
+            Blade::Level => "Axe: blade level",
+            Blade::Upright => "Axe: blade upright",
+        }
+    }
+}
+
 /// Wood within the swing: a cell of the world, or of a body in its frame.
 pub(in crate::engine) struct Timber {
     body: Option<usize>,
@@ -74,6 +101,17 @@ impl Engine {
         timber(hit.material).then_some(hit)
     }
 
+    /// The line of the blade in the world, zero when it cuts across the
+    /// grain.
+    pub(in crate::engine) fn blade_edge(&self) -> Vec3 {
+        let (_, right, up) = self.camera.basis();
+        match self.field.blade {
+            Blade::Across => Vec3::ZERO,
+            Blade::Level => right,
+            Blade::Upright => up,
+        }
+    }
+
     pub(super) fn swing_axe(&mut self, heavy: bool) {
         // Clicking fast does not swing faster than holding.
         let now = self.sim.tick;
@@ -86,6 +124,7 @@ impl Engine {
         self.field.swing = Some(now);
         let aim = |v: Vec3| (v * 64.).round().as_ivec3();
         let forward = self.camera.forward();
+        let edge = self.blade_edge();
         let bite = Self::bite(heavy);
         let Some(wood) = self.timber_ahead() else {
             self.status = "Reach a trunk, log or hull".into();
@@ -93,7 +132,8 @@ impl Engine {
         };
         if let Some(i) = wood.body {
             let b = &self.sim.bodies[i];
-            self.sim.submit(Command::Hew { body: b.id, local: wood.cell, dir: aim(b.rot.inverse() * forward), bite });
+            let (dir, edge) = (aim(b.rot.inverse() * forward), aim(b.rot.inverse() * edge));
+            self.sim.submit(Command::Hew { body: b.id, local: wood.cell, dir, edge, bite });
             self.chips(wood.at, wood.material, heavy);
             return;
         }
@@ -103,7 +143,7 @@ impl Engine {
             return;
         }
         let id = self.next_op();
-        let mode = Stroke::Hew { dir: aim(forward) };
+        let mode = Stroke::Hew { dir: aim(forward), edge: aim(edge) };
         self.sim.submit(Command::Stroke { op_id: id, at: wood.cell, radius: bite, mode });
         self.field.pending.push(Pending { id, at: wood.cell, radius: bite, material: wood.material, mode });
     }

@@ -720,3 +720,49 @@ fn a_blow_at_a_felled_tree_stays_round_the_hit() {
     }
     assert!(blows >= 6);
 }
+
+/// The brush keys turn the axe's blade; a blow carries the blade's line
+/// and cuts in its plane: level across a standing trunk, upright down it.
+#[test]
+fn the_blade_turns_and_cuts_in_its_plane() {
+    let mut cut = vec![];
+    for turns in [0, 1, 2] {
+        let mut e = valley(false);
+        let top = IVec3::new(64, 17, 48);
+        e.equip_tool(Tool::Grove);
+        let aim = top.as_vec3() + Vec3::splat(0.5);
+        e.camera = Camera::look_at(aim + Vec3::new(0.02, 42.0, 0.02), aim, 68.0);
+        tap(&mut e, MouseButton::Left);
+        e.equip_tool(Tool::Axe);
+        for _ in 0..turns {
+            e.action(&mut (), action::BRUSH_LARGER, true);
+            e.action(&mut (), action::BRUSH_LARGER, false);
+        }
+        assert_eq!(e.field.blade, [axe::Blade::Across, axe::Blade::Level, axe::Blade::Upright][turns]);
+        let face = top.as_vec3() + Vec3::new(0.5, 6.5, 0.5);
+        e.camera = Camera::look_at(face - Vec3::X * 18.0, face, 68.0);
+        for _ in 0..40 {
+            e.step(&mut ());
+        }
+        let before = e.sim.world.material_counts();
+        let wood_before: Vec<IVec3> = (58..72)
+            .flat_map(|x| (18..40).flat_map(move |y| (42..56).map(move |z| IVec3::new(x, y, z))))
+            .filter(|&p| timber(e.sim.world.material(p)))
+            .collect();
+        tap(&mut e, MouseButton::Right);
+        let edge = e.sim.log.iter().rev().find_map(|c| match c.cmd {
+            Command::Stroke { mode: Stroke::Hew { edge, .. }, .. } => Some(edge),
+            _ => None,
+        });
+        assert_eq!(edge.map(|v| v == IVec3::ZERO), Some(turns == 0), "the blow carries the blade");
+        assert_ne!(before, e.sim.world.material_counts(), "the blow cut");
+        let gone: Vec<IVec3> = wood_before.into_iter().filter(|&p| e.sim.world.material(p) == AIR).collect();
+        let lo = gone.iter().copied().reduce(IVec3::min).unwrap();
+        let hi = gone.iter().copied().reduce(IVec3::max).unwrap();
+        cut.push(hi - lo + IVec3::ONE);
+    }
+    assert!(cut[1].z >= cut[1].y, "level: {cut:?}");
+    assert!(cut[2].y > cut[2].z, "upright: {cut:?}");
+    assert_eq!(axe::Blade::Upright.turn(true), axe::Blade::Across);
+    assert_eq!(axe::Blade::Across.turn(false), axe::Blade::Upright);
+}

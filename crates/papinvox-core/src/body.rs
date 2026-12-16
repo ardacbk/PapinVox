@@ -571,7 +571,7 @@ impl VoxelBody {
 
     /// One axe blow (see [`crate::field::hew`]). Where a trunk gives way, the
     /// leaves hanging across the break part with it.
-    pub(crate) fn hew(&mut self, local: IVec3, dir: IVec3, bite: i32) -> Vec<(IVec3, MaterialId)> {
+    pub(crate) fn hew(&mut self, local: IVec3, dir: IVec3, edge: IVec3, bite: i32) -> Vec<(IVec3, MaterialId)> {
         let leaf = crate::material::is_foliage;
         if !crate::field::timber(self.get(local)) {
             return vec![];
@@ -584,7 +584,7 @@ impl VoxelBody {
             let inside = o.cmpge(IVec3::ZERO).all() && o.cmplt(self.dims).all();
             inside.then(|| self.cells.brick(o)).flatten().map_or([0; 8], |c| crate::field::hew::bits_of(c, &wood))
         };
-        let (mut cells, broke) = crate::field::hew::blow(&|p| wood(self.get(p)), bits, local, dir, bite, gap);
+        let (mut cells, broke) = crate::field::hew::blow(&|p| wood(self.get(p)), bits, local, dir, edge, bite, gap);
         if let Some((axis, at)) = broke {
             // Leaves in the gap of the break go with it, but only those
             // right beside the wood that the blow tore: a blade does not
@@ -1179,7 +1179,7 @@ mod tests {
         for n in 0..3 {
             let motion = log.motion();
             let face = (0..40).map(|x| IVec3::new(x, 20, 20)).find(|&c| blocks_ray(log.get(c))).unwrap();
-            let gone = log.hew(face, IVec3::X * 64, 3);
+            let gone = log.hew(face, IVec3::X * 64, IVec3::ZERO, 3);
             assert!(!gone.is_empty());
             log = log.into_parts_after_carve(&gone, motion, &mut 9).swap_remove(0);
             assert!(log.solid_cells().any(|c| c.1 == crate::material::ids::HEARTWOOD), "blow {n} shows no fresh wood");

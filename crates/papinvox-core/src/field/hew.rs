@@ -357,6 +357,7 @@ pub(crate) fn blow(
     bits: impl Fn(IVec3) -> Bits,
     at: IVec3,
     dir: IVec3,
+    edge: IVec3,
     bite: i32,
     gap: i32,
 ) -> (Vec<IVec3>, Option<(usize, i32)>) {
@@ -364,7 +365,14 @@ pub(crate) fn blow(
         return (vec![], None);
     }
     let r = crate::res();
-    let k = grain_axis(solid, at);
+    // A blade held at an angle cuts in the plane of its swing and its edge;
+    // otherwise across the grain.
+    let normal = dir.as_vec3().cross(edge.as_vec3()).abs();
+    let k = if normal.max_element() > 0.1 * dir.as_vec3().length() * edge.as_vec3().length() {
+        (0..3).max_by(|&a, &b| normal[a].total_cmp(&normal[b]).then(b.cmp(&a))).unwrap_or(1)
+    } else {
+        grain_axis(solid, at)
+    };
     // End-on hits have no projected direction. Give the wedge a
     // deterministic transverse direction instead of zero pressure.
     let dir = if dir[(k + 1) % 3] == 0 && dir[(k + 2) % 3] == 0 { IVec3::AXES[(k + 1) % 3] } else { dir };
@@ -560,7 +568,7 @@ pub(crate) fn skin(gone: &[IVec3], get: &impl Fn(IVec3) -> MaterialId) -> Vec<IV
 }
 
 /// One blow at standing timber, and whether the trunk gave way. Planks next to a trunk are another piece.
-pub(super) fn standing(world: &World, at: IVec3, dir: IVec3, bite: i32) -> (Writes, bool) {
+pub(super) fn standing(world: &World, at: IVec3, dir: IVec3, edge: IVec3, bite: i32) -> (Writes, bool) {
     let start = world.material(at);
     if !timber(start) {
         return (vec![], false);
@@ -575,7 +583,7 @@ pub(super) fn standing(world: &World, at: IVec3, dir: IVec3, bite: i32) -> (Writ
     };
     let wood = |m| timber(m) && (m == PLANKS) == (start == PLANKS);
     let bits = |b: IVec3| world.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
-    let (gone, broke) = blow(&|p| wood(get(p)), bits, at, dir, bite, crate::res() / 2);
+    let (gone, broke) = blow(&|p| wood(get(p)), bits, at, dir, edge, bite, crate::res() / 2);
     let bare = skin(&gone, &get);
     (gone.into_iter().map(|p| (p, AIR)).chain(bare.into_iter().map(|p| (p, HEARTWOOD))).collect(), broke.is_some())
 }
@@ -607,7 +615,7 @@ mod tests {
             // The blade also catches what stands beside the line.
             let near = [0, 1, -1, 2, -2, 3, -3, 4, -4, 6, -6, 8, -8].into_iter().flat_map(|z| (20..80).map(move |x| IVec3::new(x, y, 48 + z)));
             let Some(at) = near.into_iter().find(|&p| matches!(sim.world.material(p), LOG | HEARTWOOD)) else { return n as usize - 1 };
-            sim.submit(Command::Stroke { op_id: n, at, radius: bite, mode: Stroke::Hew { dir: IVec3::new(60, -14, 9) } });
+            sim.submit(Command::Stroke { op_id: n, at, radius: bite, mode: Stroke::Hew { dir: IVec3::new(60, -14, 9), edge: IVec3::ZERO } });
             for _ in 0..12 {
                 sim.step();
             }
@@ -673,7 +681,7 @@ mod tests {
         let wood = |m| timber(m);
         for dir in [IVec3::Z, IVec3::new(0, -63, 1), -IVec3::Y] {
             let bits = |b: IVec3| w.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
-            let (gone, _) = blow(&|p| wood(w.material(p)), bits, IVec3::new(48, 30, 41), dir, 3, 1);
+            let (gone, _) = blow(&|p| wood(w.material(p)), bits, IVec3::new(48, 30, 41), dir, IVec3::ZERO, 3, 1);
             assert!(!gone.is_empty());
             assert!(gone.iter().all(|p| (p.y - 30).abs() <= 5));
         }
@@ -687,7 +695,7 @@ mod tests {
         for bite in [1, 2, 7, 25, 100] {
             for dir in [IVec3::X, IVec3::new(3, -9, 2), IVec3::new(0, 1, 0), IVec3::new(-7, 1, 7)] {
                 let bits = |b: IVec3| w.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
-                let (gone, _) = blow(&|p| wood(w.material(p)), bits, IVec3::new(48, 30, 48), dir, bite, 2);
+                let (gone, _) = blow(&|p| wood(w.material(p)), bits, IVec3::new(48, 30, 48), dir, IVec3::ZERO, bite, 2);
                 assert!(gone.iter().all(|&p| wood(w.material(p))));
             }
         }
@@ -739,7 +747,7 @@ mod tests {
                     let b = &sim.bodies[0];
                     let hit = (0..14).flat_map(|z| [5, 4, 3, 2, 1, 0].map(|y| IVec3::new(12, y, z))).find(|&p| b.get(p) != AIR);
                     if let Some(local) = hit {
-                        sim.submit(Command::Hew { body: 1, local, dir: IVec3::new(0, -20, 60), bite: 3 });
+                        sim.submit(Command::Hew { body: 1, local, dir: IVec3::new(0, -20, 60), edge: IVec3::ZERO, bite: 3 });
                         blows += 1;
                     }
                 }
@@ -761,10 +769,33 @@ mod tests {
         // Two sound webs stand beside an opened notch with a loose sliver.
         w.fill_box(IVec3::new(0, 29, 42), IVec3::new(96, 32, 55), AIR);
         w.fill_box(IVec3::new(47, 29, 48), IVec3::new(48, 32, 49), LOG);
-        let (writes, broke) = standing(&w, IVec3::new(47, 30, 48), IVec3::new(64, -10, 0), 3);
+        let (writes, broke) = standing(&w, IVec3::new(47, 30, 48), IVec3::new(64, -10, 0), IVec3::ZERO, 3);
         assert!(!broke && !writes.is_empty());
         let mut w = trunk(12);
         w.fill_box(IVec3::new(0, 29, 37), IVec3::new(96, 32, 96), AIR);
-        assert!(standing(&w, IVec3::new(48, 30, 36), IVec3::new(64, -10, 0), 3).1);
+        assert!(standing(&w, IVec3::new(48, 30, 36), IVec3::new(64, -10, 0), IVec3::ZERO, 3).1);
+    }
+
+    /// The blade's angle sets the plane of the notch: held level it cuts
+    /// across an upright trunk, held upright it cuts a groove down it.
+    #[test]
+    fn the_blade_angle_sets_the_plane_of_the_notch() {
+        let w = trunk(7);
+        let wood = |m| timber(m);
+        let at = IVec3::new(48, 30, 41);
+        let spread = |edge: IVec3| {
+            let (gone, _) = standing(&w, at, IVec3::new(0, -8, 64), edge, 3);
+            assert!(!gone.is_empty(), "{edge}");
+            assert!(gone.iter().all(|&(p, m)| m == AIR || m == HEARTWOOD || wood(w.material(p))));
+            let cut: Vec<IVec3> = gone.iter().filter(|g| g.1 == AIR).map(|g| g.0).collect();
+            let lo = cut.iter().copied().reduce(IVec3::min).unwrap();
+            let hi = cut.iter().copied().reduce(IVec3::max).unwrap();
+            hi - lo + IVec3::ONE
+        };
+        let level = spread(IVec3::new(64, 0, 0));
+        let upright = spread(IVec3::new(0, 64, 0));
+        assert_eq!(spread(IVec3::ZERO), level, "level is the cut across the grain of a standing trunk");
+        assert!(level.x > level.y, "a level blade cuts sideways: {level}");
+        assert!(upright.y > upright.x, "an upright blade cuts a groove down the trunk: {upright}");
     }
 }

@@ -260,7 +260,10 @@ impl Engine {
                 (key(self, action::SWAP_TOOL), "Last tool"),
                 (key(self, action::NEXT_TOOL), "Next tool"),
                 (key(self, action::PICK_MATERIAL), if self.controls.sculpting { "Sculpt" } else { "Sample" }),
-                (format!("{} {}", key(self, action::BRUSH_SMALLER), key(self, action::BRUSH_LARGER)), "Brush size"),
+                (
+                    format!("{} {}", key(self, action::BRUSH_SMALLER), key(self, action::BRUSH_LARGER)),
+                    if self.tool() == Tool::Axe { "Blade angle" } else { "Brush size" },
+                ),
                 (key(self, action::BREAK_OBJECT), "Break object"),
                 ("Ctrl Z".into(), "Undo"),
             ]);
@@ -345,7 +348,10 @@ impl Engine {
             Tool::Axe => {
                 // Two short marks around the spot the blade will meet.
                 if let Some(at) = self.timber_ahead().map(|t| t.at) {
-                    let (f, r, _) = self.camera.basis();
+                    let (f, right, _) = self.camera.basis();
+                    // the marks lie along the blade (across the grain: level)
+                    let edge = self.blade_edge();
+                    let r = if edge == Vec3::ZERO { right } else { edge };
                     let at = at - f * (0.06 * res() as f32);
                     for side in [-1., 1.] {
                         let q = at + r * (side * 0.7 * res() as f32);
