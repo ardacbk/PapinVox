@@ -2015,7 +2015,9 @@ impl Engine {
     /// Outline what E or Q would take: the loose piece or the whole object
     /// under the crosshair. A large object is looked up over a few frames.
     fn update_highlight(&mut self, cell: Option<Hit>, body: Option<(u64, f32, IVec3)>) {
-        const BUDGET: usize = 20_000;
+        // cells a frame: about 1.5 ms on a tree's crown, which can take
+        // a dozen frames to turn out too big to lift
+        const BUDGET: usize = 10_000;
         match (body, cell) {
             (Some((id, t, _)), cell) if cell.is_none_or(|h| t <= h.t) => {
                 self.hover = None;

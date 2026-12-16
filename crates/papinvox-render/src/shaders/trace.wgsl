@@ -1840,44 +1840,66 @@ fn view_direction(px: vec2<u32>, offset: vec2<f32>) -> vec3<f32> {
     return normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * P.cam_pos.w * P.cam_fwd.w) - P.cam_up.xyz * (uv.y * P.cam_pos.w));
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn sample_skylight(@builtin(global_invocation_id) gid: vec3<u32>) {
+// The open sides of the probes of a workgroup (8 x 8 probes), gathered
+// from the four invocations of each probe (zeroed at the dispatch's start).
+var<workgroup> probe_sides: array<atomic<u32>, 64>;
+
+// Four invocations a probe, x = 4 * probe + side: each traces one of the
+// side rays, the long ones under a canopy. One after another they took
+// most of the time of this small dispatch (2.1 of 2.6 ms at 1080p).
+@compute @workgroup_size(32, 8, 1)
+fn sample_skylight(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let stride = u32(P.cam_right.w);
     let dims = (P.resolution.xy + stride - 1u) / stride;
-    if (any(gid.xy >= dims)) { return; }
-    // A single probe supplies many pixels. Jittering its receiver would
-    // make their shared lighting flip at silhouettes even with a still eye.
-    let dir = view_direction(min(gid.xy * stride + stride / 2u, P.resolution.xy - 1u), vec2<f32>(0.0));
-    let o = P.cam_pos.xyz;
-    let steps = u32(P.grid_dims.w);
-    let h = trace_grid(o, dir, steps, P.grid_dims.xyz, 0u, 3.0 * f32(P.resolution.w));
-    var t = select(INF, h.t, h.hit);
-    var n = vec3<f32>(h.normal);
-    let bh = trace_bodies(o, dir, steps, t, false);
-    if (bh.hit) { t = bh.h.t; n = to_world_dir(bodies[bh.idx], vec3<f32>(bh.h.normal)); }
-    if (dir.y < 0.0 && h.water_t > 0.001 && h.water_t < t) { t = h.water_t; n = vec3<f32>(0, 1, 0); }
-    var fill = 1.0;
-    var sides = 0u;
-    let idx = gid.x + gid.y * dims.x;
-    if (t < INF) {
-        let p = o + dir * t + n * 0.02;
-        if (sky_above(p, steps) == 0.0) {
-            // The sides change slowly as the eye moves. One of the four is
-            // traced again each frame where the probe still meets about the
-            // same surface (a few centimetres, or 5% of the distance).
-            let prev = sky_samples[idx];
-            let dm = f32(max(P.resolution.w, 1u));
-            let frame = P.resolution.z;
-            if (frame != 0u && prev.y < 0.0 && abs(prev.x - t) < max(1.5 * dm, 0.05 * t)) {
-                let i = frame % 4u;
-                sides = (u32(-1.0 - prev.y) & ~(1u << i)) | (sky_side(p, i, steps) << i);
-            } else {
-                for (var i = 0u; i < 4u; i++) { sides |= sky_side(p, i, steps) << i; }
+    let side = gid.x & 3u;
+    let probe = vec2<u32>(gid.x >> 2u, gid.y);
+    let slot = (lid.x >> 2u) + lid.y * 8u;
+    // (no early return: the barrier below needs the whole workgroup)
+    let valid = all(probe < dims);
+    let idx = probe.x + probe.y * dims.x;
+    var t = INF;
+    var covered = false;
+    var kept = 0u;
+    if (valid) {
+        // A single probe supplies many pixels. Jittering its receiver would
+        // make their shared lighting flip at silhouettes even with a still eye.
+        let dir = view_direction(min(probe * stride + stride / 2u, P.resolution.xy - 1u), vec2<f32>(0.0));
+        let o = P.cam_pos.xyz;
+        let steps = u32(P.grid_dims.w);
+        let h = trace_grid(o, dir, steps, P.grid_dims.xyz, 0u, 3.0 * f32(P.resolution.w));
+        t = select(INF, h.t, h.hit);
+        var n = vec3<f32>(h.normal);
+        let bh = trace_bodies(o, dir, steps, t, false);
+        if (bh.hit) { t = bh.h.t; n = to_world_dir(bodies[bh.idx], vec3<f32>(bh.h.normal)); }
+        if (dir.y < 0.0 && h.water_t > 0.001 && h.water_t < t) { t = h.water_t; n = vec3<f32>(0, 1, 0); }
+        if (t < INF) {
+            let p = o + dir * t + n * 0.02;
+            if (sky_above(p, steps) == 0.0) {
+                covered = true;
+                // The sides change slowly as the eye moves. One of the four is
+                // traced again each frame where the probe still meets about the
+                // same surface (a few centimetres, or 5% of the distance).
+                let prev = sky_samples[idx];
+                let dm = f32(max(P.resolution.w, 1u));
+                let frame = P.resolution.z;
+                var trace_side = true;
+                if (frame != 0u && prev.y < 0.0 && abs(prev.x - t) < max(1.5 * dm, 0.05 * t)) {
+                    let i = frame % 4u;
+                    kept = u32(-1.0 - prev.y) & ~(1u << i);
+                    trace_side = side == i;
+                }
+                if (trace_side && sky_side(p, side, steps) != 0u) {
+                    atomicOr(&probe_sides[slot], 1u << side);
+                }
             }
-            fill = -1.0 - f32(sides);
         }
     }
-    sky_samples[idx] = vec2<f32>(t, fill);
+    workgroupBarrier();
+    if (valid && side == 0u) {
+        var fill = 1.0;
+        if (covered) { fill = -1.0 - f32(kept | atomicLoad(&probe_sides[slot])); }
+        sky_samples[idx] = vec2<f32>(t, fill);
+    }
 }
 
 // Interpolate sky visibility on the same surface. Across silhouettes, prefer
@@ -2361,15 +2383,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let receiver = select(hp, hp + (vec3<f32>(h.cell) + 0.5 - hp_frame) * lod_s, bank);
                 let sp = receiver + n * 0.002 + ns * select(light_lod * min(1.5 * footprint + 1.0, 8.0), 1.65 * lod_s, bank);
                 var cached = -1.0;
+                // The map holds the first solid towards the sun and lets
+                // water through, so a river bed reads it as dry ground does
+                // (a shadow ray from each bed pixel cost 15 ms of a 1080p
+                // view into a stream). Light's path through the water is
+                // then taken from the surface overhead.
                 if (on_body && !submerged && sun.y > 0.15) {
                     // The map contains only terrain. Sample in world space,
                     // then test the moving occluders separately below.
                     cached = face_sun(hp, n);
-                } else if (terrain && !on_body && lvl < 0 && !submerged && light_lod > 0.34 && sun.y > 0.15) {
+                } else if (terrain && !on_body && lvl < 0 && light_lod > 0.34 && sun.y > 0.15) {
                     cached = face_sun(receiver + ns * select(0.7, 1.25, bank), ns);
-                } else if (lvl < 0 && !on_body && !submerged && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
+                } else if (lvl < 0 && !on_body && h.normal.y == 1 && sun.y > 0.15 && (u32(palette[h.mat].w) & MAT_FLAG_FOLIAGE) == 0u) {
                     cached = ground_sun(hp);
-                } else if (lvl < 0 && !on_body && !submerged && sun.y > 0.15 && !all(h.normal == vec3<i32>(0))) {
+                } else if (lvl < 0 && !on_body && sun.y > 0.15 && !all(h.normal == vec3<i32>(0))) {
                     // any other face of the fine grid (sides, leaves): the
                     // sun map too, compared with the plane of the face
                     cached = face_sun(hp, vec3<f32>(h.normal));

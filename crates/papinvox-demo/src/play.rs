@@ -411,8 +411,14 @@ pub(crate) fn play(record: Option<&str>, landscape: Option<GenParams>, native: b
         let tick = f.iter().map(|r| r.tick_ms).fold(0.0, f64::max);
         let up = f.iter().map(|r| r.upload).max().unwrap_or(0);
         let over = f.iter().filter(|r| r.ms > 1000.0 / 60.0).count();
+        // the trace's parts, where the device times inside its pass
+        let part = |p: fn(&papinvox_render::PassTimes) -> Option<f64>| f.iter().map(|r| p(&r.gpu)).sum::<Option<f64>>().map(|t| t / n);
+        let split = match (part(|g| g.before), part(|g| g.primary), part(|g| g.shading), part(|g| g.after)) {
+            (Some(b), Some(p), Some(s), Some(a)) => format!(" [before {b:.2} primary {p:.2} shading {s:.2} after {a:.2}]"),
+            _ => String::new(),
+        };
         println!(
-            "  {name:>15}: {:>4} frames | avg {avg:5.2} ms | p95 {:5.2} | p99 {:5.2} | longest {:6.2} | GPU trace {gt:5.2} (all passes {gall:5.2}) | CPU {cpu:4.2} | longest tick {tick:5.2} ms | largest upload {:.1} KiB | over 16.7 ms {over}",
+            "  {name:>15}: {:>4} frames | avg {avg:5.2} ms | p95 {:5.2} | p99 {:5.2} | longest {:6.2} | GPU trace {gt:5.2}{split} (all passes {gall:5.2}) | CPU {cpu:4.2} | longest tick {tick:5.2} ms | largest upload {:.1} KiB | over 16.7 ms {over}",
             f.len(),
             pct(0.95),
             pct(0.99),

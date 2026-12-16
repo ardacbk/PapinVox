@@ -35,7 +35,8 @@ pub(crate) fn bench() {
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: None,
-            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+            // inside the passes too: the trace split into primary rays and shading
+            required_features: adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
             required_limits: adapter.limits(),
             memory_hints: Default::default(),
         },
@@ -44,7 +45,9 @@ pub(crate) fn bench() {
     .expect("device");
     let (w, h) = (1920u32, 1080u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let t = Instant::now();
     let mut renderer = Renderer::new(&device, &queue, fmt, app.e.grid(), (w, h));
+    println!("renderer (shaders and pipelines) built in {:.2} s", t.elapsed().as_secs_f32());
     let t = Instant::now();
     app.e.wait_lod();
     app.e.take_lod_changes();
@@ -66,10 +69,17 @@ pub(crate) fn bench() {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        // (copied out for VOX_BENCH_SHOTS)
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
+    // VOX_BENCH_SHOTS=dir: each row's last frame as dir/<row>.bmp, to compare
+    // images before and after a change of the renderer
+    let shots_dir = std::env::var("VOX_BENCH_SHOTS").ok();
+    if let Some(d) = &shots_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
     let mid = (app.demo.params.chunks * 32).as_vec3() * 0.5;
     let mut settings = FrameSettings::default();
     println!("bench: {} ({:?}, {} {}), {}x{}", info.name, info.backend, info.driver, info.driver_info, w, h);
@@ -249,11 +259,34 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         let avg = times.iter().sum::<f64>() / times.len() as f64;
         let gavg = |f: fn(&papinvox_render::PassTimes) -> f64| gpu.iter().map(f).sum::<f64>() / gpu.len().max(1) as f64;
         let gpu_line = if gpu.iter().any(|g| g.total() > 0.0) {
-            format!(" | GPU trace {:.2} particles {:.2} TAA {:.2} blit {:.2} ms", gavg(|g| g.trace), gavg(|g| g.particles), gavg(|g| g.taa), gavg(|g| g.blit))
+            let split = match (gpu.iter().all(|g| g.primary.is_some()), gpu.iter().all(|g| g.shading.is_some())) {
+                (true, true) => format!(
+                    " (before {:.2} primary {:.2} shading {:.2} after {:.2})",
+                    gavg(|g| g.before.unwrap_or(0.0)),
+                    gavg(|g| g.primary.unwrap_or(0.0)),
+                    gavg(|g| g.shading.unwrap_or(0.0)),
+                    gavg(|g| g.after.unwrap_or(0.0))
+                ),
+                _ => String::new(),
+            };
+            format!(
+                " | GPU trace {:.2}{split} particles {:.2} TAA {:.2} blit {:.2} ms",
+                gavg(|g| g.trace),
+                gavg(|g| g.particles),
+                gavg(|g| g.taa),
+                gavg(|g| g.blit)
+            )
         } else {
             String::new()
         };
         let pct = |p: f64| times[((times.len() as f64 - 1.0) * p) as usize];
+        if let Some(d) = &shots_dir {
+            let rgba = read_rgba(&device, &queue, &tex, (w, h));
+            let file = format!("{d}/{}.bmp", label.replace(' ', "_"));
+            if let Err(e) = crate::offline::write_bmp(&file, w, h, &rgba) {
+                eprintln!("{file}: {e}");
+            }
+        }
         println!(
             "  {label:>10}: avg {avg:.2} ms ({:.0} FPS) | p95 {:.2} | p99 {:.2} | internal {}x{}{gpu_line}",
             1000.0 / avg,
@@ -621,4 +654,31 @@ pub(crate) fn source_id() -> String {
         }
         None => "?".into(),
     }
+}
+
+/// The texture's pixels (RGBA8, rows top to bottom).
+fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, (w, h): (u32, u32)) -> Vec<u8> {
+    let row = (w * 4).div_ceil(256) * 256;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    queue.submit(Some(enc.finish()));
+    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::Maintain::Wait);
+    let data = buf.slice(..).get_mapped_range();
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let s = (y * row) as usize;
+        rgba.extend_from_slice(&data[s..s + (w * 4) as usize]);
+    }
+    rgba
 }

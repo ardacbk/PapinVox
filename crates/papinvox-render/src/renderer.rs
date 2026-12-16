@@ -1210,6 +1210,7 @@ impl Renderer {
             cp.set_bind_group(0, &self.trace_bg, &[]);
             if s.shadows && fx_on {
                 cp.set_pipeline(self.sky_pipeline.for_scene(self.body_count));
+                // 8 x 8 probes a workgroup (four invocations each, one per side ray)
                 let tile = 8 * probe_stride;
                 cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
             }

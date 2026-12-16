@@ -8,6 +8,10 @@ pub struct PassTimes {
     /// when the device enables timestamps inside compute passes.
     pub primary: Option<f64>,
     pub shading: Option<f64>,
+    /// Also inside trace: the sun map and sky probes before the primary
+    /// rays, and the water reflections after the shading.
+    pub before: Option<f64>,
+    pub after: Option<f64>,
     pub particles: f64,
     pub taa: f64,
     pub blit: f64,
@@ -83,7 +87,17 @@ impl GpuTimer {
     pub(crate) fn times_of(&self, ticks: &[u64], ran: [bool; TIMER_PASSES]) -> PassTimes {
         let ms = |i: usize| if ran[i] { ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f64 * self.period_ns as f64 / 1e6 } else { 0.0 };
         let interval = |i: usize| self.detailed.then(|| ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.period_ns as f64 / 1e6);
-        PassTimes { trace: ms(0), primary: interval(8), shading: interval(9), particles: ms(1), taa: ms(2), blit: ms(3) }
+        let span = |a: usize, b: usize| self.detailed.then(|| ticks[b].saturating_sub(ticks[a]) as f64 * self.period_ns as f64 / 1e6);
+        PassTimes {
+            trace: ms(0),
+            primary: interval(8),
+            shading: interval(9),
+            before: span(0, 8),
+            after: span(10, 1).filter(|_| ran[1]),
+            particles: ms(1),
+            taa: ms(2),
+            blit: ms(3),
+        }
     }
 
     pub(crate) fn compute(&self, pass: usize) -> wgpu::ComputePassTimestampWrites<'_> {
