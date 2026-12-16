@@ -586,14 +586,35 @@ impl VoxelBody {
         };
         let (mut cells, broke) = crate::field::hew::blow(&|p| wood(self.get(p)), bits, local, dir, bite, gap);
         if let Some((axis, at)) = broke {
-            let (mut lo, mut hi) = (IVec3::ZERO, self.dims);
+            // Leaves in the gap of the break go with it, but only those
+            // right beside the wood that the blow tore: a blade does not
+            // slit a whole crown.
+            let flatten = |mut c: IVec3| {
+                c[axis] = 0;
+                c
+            };
+            let torn: crate::fasthash::FastSet<IVec3> = cells.iter().map(|&c| flatten(c)).collect();
+            let reach = (crate::res() / 2).max(1);
+            let (cut_lo, cut_hi) = cells.iter().fold((local, local), |(l, h), &c| (l.min(c), h.max(c)));
+            let (mut lo, mut hi) = ((cut_lo - IVec3::splat(reach)).max(IVec3::ZERO), (cut_hi + IVec3::splat(reach + 1)).min(self.dims));
             lo[axis] = at.max(0);
             hi[axis] = (at + (crate::res() / 2).max(1)).min(self.dims[axis]);
+            let beside = |c: IVec3| {
+                let flat = flatten(c);
+                (-reach..=reach).any(|u| {
+                    (-reach..=reach).any(|v| {
+                        let mut d = IVec3::ZERO;
+                        d[(axis + 1) % 3] = u;
+                        d[(axis + 2) % 3] = v;
+                        torn.contains(&(flat + d))
+                    })
+                })
+            };
             for z in lo.z..hi.z {
                 for y in lo.y..hi.y {
                     for x in lo.x..hi.x {
                         let c = IVec3::new(x, y, z);
-                        if leaf(self.cells.get(c)) {
+                        if leaf(self.cells.get(c)) && beside(c) {
                             cells.push(c);
                         }
                     }

@@ -368,7 +368,34 @@ pub(crate) fn blow(
     // End-on hits have no projected direction. Give the wedge a
     // deterministic transverse direction instead of zero pressure.
     let dir = if dir[(k + 1) % 3] == 0 && dir[(k + 2) % 3] == 0 { IVec3::AXES[(k + 1) % 3] } else { dir };
-    let reach = FELL_DM * r;
+    // A blow cuts the trunk or branch it meets, not every limb that joins
+    // it in the same plane: reach no further than that piece is thick
+    // where the blade goes in.
+    let reach = {
+        let (ka, kb) = ((k + 1) % 3, (k + 2) % 3);
+        let (da, db) = (dir[ka], dir[kb]);
+        let long = da.abs().max(db.abs()).max(1);
+        let step = |from: IVec3, t: i32| {
+            let mut p = from;
+            p[ka] += (2 * da * t + long).div_euclid(2 * long);
+            p[kb] += (2 * db * t + long).div_euclid(2 * long);
+            p
+        };
+        let limit = FELL_DM * r;
+        // Measured on sound wood above and below the notch as well, so the
+        // reach does not shrink as the notch deepens.
+        let chord = |c: i32| {
+            let mut from = at;
+            from[k] += c;
+            let first = (0..=4 * r).find(|&t| solid(step(from, t)))?;
+            let from = step(from, first);
+            let run = |s: i32| (1..limit).take_while(|&t| solid(step(from, s * t))).count() as i32;
+            Some(1 + run(1) + run(-1))
+        };
+        let away = bite + 3 * r;
+        let thick = [0, away, -away].into_iter().filter_map(chord).max().unwrap_or(0);
+        (2 * thick + 2 * r).clamp(3 * r, limit)
+    };
     // Across the grain the wedge spreads 4 bites from a point of the
     // section; along it, the planes lie 3 dm away at most and the wedge,
     // the chips and the tear a bite or under 6 dm from theirs.
@@ -721,7 +748,7 @@ mod tests {
             (sim, blows)
         };
         let (sim, blows) = run(None);
-        assert!((6..=20).contains(&blows), "{blows}");
+        assert!((6..=30).contains(&blows), "{blows}");
         assert!(sim.bodies.len() >= 2);
         let log = parse_replay(&write_replay(&sim.log)).unwrap();
         assert_eq!(log, sim.log);

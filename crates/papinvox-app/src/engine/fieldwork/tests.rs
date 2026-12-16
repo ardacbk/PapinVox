@@ -651,3 +651,72 @@ fn axe_chops_a_felled_log_through_its_leaves_and_chips_stay_up() {
     }
     assert!(e.sim.bodies.iter().map(|b| b.solid).sum::<usize>() < before, "the blows cut wood");
 }
+
+/// A blow at a felled tree takes a notch round the point it meets. It does
+/// not slit the crown or the limbs joined in the same plane: the old blade
+/// took up to 48 leaf cells a blow, as far as 17 cells from the hit.
+#[test]
+fn a_blow_at_a_felled_tree_stays_round_the_hit() {
+    use papinvox_core::material::is_foliage;
+    let mut e = valley(false);
+    let top = IVec3::new(64, 17, 48);
+    e.equip_tool(Tool::Grove);
+    let aim = top.as_vec3() + Vec3::splat(0.5);
+    e.camera = Camera::look_at(aim + Vec3::new(0.02, 42.0, 0.02), aim, 68.0);
+    tap(&mut e, MouseButton::Left);
+    e.equip_tool(Tool::Axe);
+    let face = top.as_vec3() + Vec3::new(0.5, 6.5, 0.5);
+    e.camera = Camera::look_at(face - Vec3::X * 18.0, face, 68.0);
+    e.mouse(&mut (), MouseButton::Right, true);
+    for _ in 0..400 {
+        if !e.sim.bodies.is_empty() {
+            break;
+        }
+        e.step(&mut ());
+    }
+    e.mouse(&mut (), MouseButton::Right, false);
+    for _ in 0..900 {
+        e.step(&mut ());
+    }
+    let cells = |e: &Engine| -> Vec<(u64, IVec3, MaterialId)> {
+        e.sim
+            .bodies
+            .iter()
+            .flat_map(|b| (0..b.dims.z).flat_map(move |z| (0..b.dims.y).flat_map(move |y| (0..b.dims.x).map(move |x| (b, IVec3::new(x, y, z))))))
+            .filter(|(b, c)| b.get(*c) != AIR)
+            .map(|(b, c)| (b.id, c, b.get(c)))
+            .collect()
+    };
+    let log = e.sim.bodies.iter().max_by_key(|b| b.solid).unwrap();
+    let mut wood: Vec<Vec3> = (0..log.dims.z)
+        .flat_map(|z| (0..log.dims.y).flat_map(move |y| (0..log.dims.x).map(move |x| IVec3::new(x, y, z))))
+        .filter(|&c| timber(log.get(c)))
+        .map(|c| log.to_world(c.as_vec3() + Vec3::splat(0.5)))
+        .collect();
+    wood.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let mid = wood[wood.len() / 3];
+    let mut blows = 0;
+    for eye in [mid + Vec3::new(0.3, 14., 0.2), mid + Vec3::new(0., 2., -12.)] {
+        for _ in 0..6 {
+            e.camera = Camera::look_at(eye, mid, 68.0);
+            let Some(hit) = e.timber_ahead().map(|t| t.at) else { break };
+            let before = cells(&e);
+            let pose: Vec<_> = e.sim.bodies.iter().map(|b| (b.id, b.pos, b.rot)).collect();
+            tap(&mut e, MouseButton::Right);
+            blows += 1;
+            let after = cells(&e);
+            let gone: Vec<_> = before.iter().filter(|c| !after.iter().any(|a| a.0 == c.0 && a.1 == c.1)).collect();
+            let leaves = gone.iter().filter(|c| is_foliage(c.2)).count();
+            assert!(leaves <= 24, "a blow took {leaves} leaf cells");
+            for c in &gone {
+                let Some(&(_, pos, rot)) = pose.iter().find(|p| p.0 == c.0) else { continue };
+                let at = pos + rot * (c.1.as_vec3() + Vec3::splat(0.5));
+                assert!((at - hit).length() <= 12., "a blow took a cell {:.1} cells from the hit", (at - hit).length());
+            }
+            for _ in 0..30 {
+                e.step(&mut ());
+            }
+        }
+    }
+    assert!(blows >= 6);
+}
