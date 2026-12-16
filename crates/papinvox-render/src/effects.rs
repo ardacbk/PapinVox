@@ -637,4 +637,40 @@ mod tests {
             }
         }
     }
+
+    /// Water that settled a cell above the grass (a thin gap of air between
+    /// them) grows no blades: they would stand up out of the water.
+    #[test]
+    fn no_blades_under_water_across_a_gap() {
+        let Ok((device, queue, _)) = crate::probe::headless_device() else {
+            eprintln!("no GPU adapter for the grass scan");
+            return;
+        };
+        let mut world = World::with_chunks(IVec3::new(4, 2, 4));
+        world.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), ids::GRASS);
+        // a pool over the grass from x 50 to 70, one cell of air under it
+        world.fill_box(IVec3::new(50, 9, 50), IVec3::new(70, 12, 70), ids::WATER);
+        let grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::new(16, 8, 16));
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("grass test"),
+            size: wgpu::Extent3d { width: 96, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let cam = Camera::look_at(Vec3::new(42., 24., 44.), Vec3::new(60., 8., 60.), 65.);
+        renderer.render(&device, &queue, &view, &cam, 1.5, &FrameSettings::default(), 0);
+        let all = blades(&renderer.effects, &device, &queue);
+        assert!(all.len() > 1000);
+        let wet = |b: &&[u32; 4]| (50.0..70.0).contains(&f32::from_bits(b[0])) && (50.0..70.0).contains(&f32::from_bits(b[2]));
+        assert_eq!(all.iter().filter(wet).count(), 0);
+        // just outside the pool the meadow keeps its grass
+        assert!(all.iter().any(|b| (40.0..48.0).contains(&f32::from_bits(b[0])) && (50.0..70.0).contains(&f32::from_bits(b[2]))));
+    }
 }

@@ -942,7 +942,7 @@ impl Engine {
         if let Some(h) = self.pick_unblocked() {
             self.selection[index] = Some(h.cell);
             self.status = if self.selection.iter().all(Option::is_some) {
-                "Box marked: wheel sets its height, Ctrl+C copies, Ctrl+X cuts".into()
+                "Box marked: wheel sets its height, Copy and Cut are in the tool panel".into()
             } else {
                 format!("Corner {} set", index + 1)
             };

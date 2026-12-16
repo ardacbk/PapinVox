@@ -78,12 +78,8 @@ impl Engine {
                 add(n(action::PICK_MATERIAL), "take the material under the crosshair in hand");
             }
             add("Ctrl+Z / Ctrl+Y".into(), "undo / redo");
-            add("Ctrl+C / V / R / M / F".into(), "copy / paste / turn / mirror / fire");
-            if self.controls.sculpting {
-                add(format!("Ctrl+X / {}", n(action::DELETE_BOX)), "Cut / delete selection");
-            } else {
-                add(format!("Ctrl+X / Ctrl+B / {}", n(action::DELETE_BOX)), "cut / fill / delete the marked box");
-            }
+            add("Ctrl+F".into(), "set on fire what is under the crosshair");
+            add(n(action::DELETE_BOX), "delete the marked box");
         }
         if c.carrying {
             add(n(action::PICK_UP), "pick up a loose piece or a whole object / drop (dig throws)");
@@ -131,7 +127,8 @@ impl Engine {
         game.key(self, key, pressed);
     }
 
-    /// Ctrl+Z / Y / C / V / R / M / F: undo, redo, copy, paste, turn, mirror, fire.
+    /// Ctrl+Z / Y / F: undo, redo, fire. Ctrl alone crouches, so it adds
+    /// nothing else: a crouching player still digs, chops and places.
     fn ctrl_key(&mut self, key: KeyCode) -> bool {
         match key {
             KeyCode::KeyZ => {
@@ -142,16 +139,8 @@ impl Engine {
                 self.redo_last();
                 true
             }
-            KeyCode::KeyX => {
-                self.box_op(BoxOp::Cut);
-                true
-            }
-            KeyCode::KeyB if !self.controls.sculpting => {
-                self.box_op(BoxOp::Fill(self.material_in_hand()));
-                true
-            }
-            KeyCode::KeyC | KeyCode::KeyV | KeyCode::KeyR | KeyCode::KeyM | KeyCode::KeyF => {
-                self.clipboard_key(key);
+            KeyCode::KeyF => {
+                self.ignite_target();
                 true
             }
             _ => false,
@@ -211,8 +200,6 @@ impl Engine {
                         // the same press must not go on to dig the piece in flight
                         self.throw_click = true;
                     }
-                } else if c.editing && self.ctrl_held() && id != action::BLAST {
-                    self.mark_corner(usize::from(id == action::BUILD));
                 } else if c.editing {
                     if self.tool() == Tool::Modules {
                         self.build_event(BuildEvent::EndStroke);
@@ -252,6 +239,13 @@ impl Engine {
             }
             action::BRUSH_SMALLER | action::BRUSH_LARGER if c.editing && self.tool() == Tool::Modules => {
                 self.build_event(BuildEvent::Resize(id == action::BRUSH_LARGER));
+            }
+            action::BRUSH_SMALLER | action::BRUSH_LARGER if c.editing && self.tool() == Tool::Stamp && self.clipboard.is_some() => {
+                // [ mirrors the copy, ] turns it a quarter (the wheel turns it too)
+                let p = self.clipboard.as_ref().unwrap();
+                let (turned, status) = if id == action::BRUSH_LARGER { (p.rotated_y(1), "Copy turned") } else { (p.mirrored_x(), "Copy mirrored") };
+                self.clipboard = Some(std::sync::Arc::new(turned));
+                self.status = self.ui_text(status).into();
             }
             action::BRUSH_SMALLER | action::BRUSH_LARGER if c.editing && self.tool() == Tool::Axe => {
                 self.field.blade = self.field.blade.turn(id == action::BRUSH_LARGER);

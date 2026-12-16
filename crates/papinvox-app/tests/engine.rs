@@ -124,10 +124,12 @@ fn the_builtin_controls_dig_where_the_crosshair_is() {
     assert!(!e.input.captured);
 }
 
-/// Ctrl+click marks two corners, Ctrl+C copies, Ctrl+R turns and Ctrl+V
-/// stamps the copy on the surface under the crosshair; Ctrl+Z takes it back.
+/// The Mark a box tool takes two corners (left and right click); Copy puts
+/// the box on the clipboard, ] turns it and a click with the Stamp tool
+/// places it on the surface under the crosshair; Ctrl+Z takes it back.
 #[test]
 fn the_builtin_controls_copy_turn_and_paste() {
+    use papinvox_app::{BoxOp, Tool};
     let mut e = floor();
     e.edit(EditShape::Box { min: IVec3::new(10, 5, 10), max: IVec3::new(13, 6, 11) }, ids::BRICK);
     e.edit(EditShape::Cell(IVec3::new(10, 6, 10)), ids::LOG);
@@ -135,7 +137,7 @@ fn the_builtin_controls_copy_turn_and_paste() {
     e.history.clear();
     e.input.captured = true;
     let aim = |e: &mut Engine, x: f32, z: f32| e.camera = Camera::look_at(Vec3::new(x, 20.0, z), Vec3::new(x, 0.0, z + 0.1), 70.0);
-    e.key(&mut (), KeyCode::ControlLeft, true);
+    assert!(e.equip_tool(Tool::Select));
     aim(&mut e, 10.5, 10.5);
     e.mouse(&mut (), MouseButton::Left, true);
     e.mouse(&mut (), MouseButton::Left, false);
@@ -146,21 +148,47 @@ fn the_builtin_controls_copy_turn_and_paste() {
     assert_eq!(e.sim.world.material(IVec3::new(12, 4, 10)), ids::STONE, "marking does not dig");
     // the selection runs from the log's top down to the brick row
     e.selection[1] = Some(IVec3::new(12, 5, 10));
+    // Ctrl+C no longer copies: Ctrl is crouch
+    e.key(&mut (), KeyCode::ControlLeft, true);
     e.key(&mut (), KeyCode::KeyC, true);
+    e.key(&mut (), KeyCode::KeyC, false);
+    e.key(&mut (), KeyCode::ControlLeft, false);
+    assert!(e.clipboard.is_none());
+    assert!(e.box_op(BoxOp::Copy));
     let p = e.clipboard.clone().expect("copied");
     assert_eq!(p.size, IVec3::new(3, 2, 1));
-    e.key(&mut (), KeyCode::KeyR, true);
+    assert!(e.equip_tool(Tool::Stamp));
+    e.key(&mut (), KeyCode::BracketRight, true);
+    e.key(&mut (), KeyCode::BracketRight, false);
     assert_eq!(e.clipboard.as_ref().unwrap().size, IVec3::new(1, 2, 3));
     aim(&mut e, 40.5, 40.5);
-    e.key(&mut (), KeyCode::KeyV, true);
+    e.mouse(&mut (), MouseButton::Left, true);
+    e.mouse(&mut (), MouseButton::Left, false);
     e.step(&mut ());
     // turned a quarter: the row runs along z, centred on (40, 40), on the floor
     assert_eq!(e.sim.world.material(IVec3::new(40, 5, 39)), ids::BRICK);
     assert_eq!(e.sim.world.material(IVec3::new(40, 5, 41)), ids::BRICK);
     assert_eq!(e.sim.world.material(IVec3::new(40, 6, 41)), ids::LOG);
+    e.key(&mut (), KeyCode::ControlLeft, true);
     e.key(&mut (), KeyCode::KeyZ, true);
     e.step(&mut ());
     assert_eq!(e.sim.world.material(IVec3::new(40, 5, 39)), AIR);
+}
+
+/// Holding Ctrl (crouch) does not turn a click into anything else: the
+/// tool in hand digs as it does standing.
+#[test]
+fn a_crouching_player_still_digs() {
+    let mut e = floor();
+    e.step(&mut ());
+    e.input.captured = true;
+    e.camera = Camera::look_at(Vec3::new(30.5, 20.0, 30.5), Vec3::new(30.5, 0.0, 30.6), 70.0);
+    e.key(&mut (), KeyCode::ControlLeft, true);
+    e.mouse(&mut (), MouseButton::Left, true);
+    e.mouse(&mut (), MouseButton::Left, false);
+    e.step(&mut ());
+    assert_eq!(e.selection, [None, None], "no box corner is marked");
+    assert_eq!(e.sim.world.material(IVec3::new(30, 4, 30)), AIR, "the click dug");
 }
 
 /// Ctrl+F sets fire to the planks under the crosshair: they glow as embers

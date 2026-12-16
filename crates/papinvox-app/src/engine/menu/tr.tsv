@@ -411,7 +411,7 @@ Southwest	GB
 West	B
 Northwest	KB
 Water  |  Right to fill, Shift+right to drain	Sağ tık ile doldur   Shift ve sağ tık ile boşalt
-Box marked: wheel sets its height, Ctrl+C copies, Ctrl+X cuts	Tekerlek ile yükseklik    Ctrl+C ile kopyala    Ctrl+X ile kes
+Box marked: wheel sets its height, Copy and Cut are in the tool panel	Kutu işaretlendi: tekerlek yüksekliği ayarlar, Kopyala ve Kes alet panelinde
 Corner 1 set	İlk köşe seçildi
 Corner 2 set	İkinci köşe seçildi
 not changed	Değişmedi
@@ -480,8 +480,6 @@ set on fire what is under the crosshair	Hedefi yak
 blast	Patlat
 take the material under the crosshair in hand	İşaretli malzemeyi al
 undo / redo	Geri al ve yinele
-copy / paste / turn / mirror / fire	Kopyala, yapıştır, döndür, aynala ve yak
-cut / fill / delete the marked box	Seçimi kes, doldur veya sil
 pick up a loose piece or a whole object / drop (dig throws)	Nesneyi tut ve bırak, kazma tuşuyla fırlat
 quick save / load	Hızlı kaydet ve yükle
 walk / look	Yürü ve etrafa bak
@@ -530,7 +528,6 @@ Set the crystal on bare ground	Kristali açık zemine koy
 Choose an object	Eşya seç
 Dig / grow terrain	Kaz / zemini uzat
 Tool belt	Alet kemeri
-Cut / delete selection	Seçimi kes / sil
 Wheel up	Tekerlek yukarı
 Wheel down	Tekerlek aşağı
 Grow / secondary	Uzat / ikinci işlev
@@ -546,3 +543,6 @@ Local snow test   F12 to thaw	Yerel kar testi   F12 ile erit
 Thaw   F12 for regional weather	Erime   F12 ile bölgesel havaya dön
 Regional weather	Bölgesel hava
 Break object	Nesneyi kır
+Copy turned	Kopya döndürüldü
+Copy mirrored	Kopya aynalandı
+delete the marked box	işaretli kutuyu sil

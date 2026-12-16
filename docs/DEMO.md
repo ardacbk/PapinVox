@@ -157,8 +157,8 @@ landscape, seed and resolution, then open Saves or press F9 to load the quick sa
 | Middle mouse | Sample a material with the construction brush or return to Sculpt with other tools |
 | Backspace | Blast at the crosshair (1 m) |
 | Ctrl + left / right mouse | Mark the two corners of a box to copy |
-| Ctrl+C / Ctrl+V | Copy the box / paste it on the surface under the crosshair (Ctrl+R turns it, Ctrl+M mirrors it) |
-| Ctrl+X / Delete | Cut or delete the marked box |
+| Copy / Cut (Mark a box panel) | Copy or cut the marked box; the Stamp tool then places it on the surface under the crosshair (wheel or `]` turns it, `[` mirrors it) |
+| Delete | Delete the marked box |
 | 0 or Ctrl+F | Set fire to what is under the crosshair |
 | 1–9 | Choose a building part with Build or equip a pinned tool or object otherwise |
 | Wheel or `[` `]` | Change sculpt radius from 10 to 80 cm |

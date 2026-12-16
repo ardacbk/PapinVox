@@ -35,6 +35,7 @@ mod exterior;
 mod fieldwork;
 mod menu;
 mod regions;
+pub use regions::BoxOp;
 mod shapes;
 pub(crate) use menu::branded_loading;
 use menu::Menu;
@@ -389,10 +390,10 @@ pub struct Engine {
     edits: shapes::Edits,
     /// The first click of a shape tool, until the second.
     anchor: Option<shapes::Anchor>,
-    /// The two corners of the box Ctrl+C copies (Ctrl+left / Ctrl+right
-    /// click set them), global cells, both inside the box.
+    /// The two corners of the marked box (left and right click with the
+    /// Mark a box tool set them), global cells, both inside the box.
     pub selection: [Option<IVec3>; 2],
-    /// What Ctrl+V stamps ([`Engine::copy`], or a prefab a game loads).
+    /// What the Stamp tool places ([`Engine::copy`], or a prefab a game loads).
     pub clipboard: Option<Arc<Prefab>>,
     /// Requests to the renderer, carried out before the next frame.
     pub view: ViewRequests,
@@ -878,21 +879,10 @@ impl Engine {
         false
     }
 
-    /// Ctrl+C / V / R / M / F: copy the marked box, stamp the clipboard on the
-    /// surface under the crosshair (centred on it), turn or mirror it, or set
-    /// fire to what is under the crosshair.
+    /// The Stamp tool and the tool panel: stamp the clipboard on the surface
+    /// under the crosshair (V, centred on it), turn it (R) or mirror it (M).
     fn clipboard_key(&mut self, key: KeyCode) {
         match key {
-            KeyCode::KeyC => match self.selection {
-                [Some(a), Some(b)] => match self.copy(a, b) {
-                    Some(p) => {
-                        self.status = format!("{}   {} x {} x {} {}", self.ui_text("Copied"), p.size.x, p.size.y, p.size.z, self.ui_text("cells"));
-                        self.clipboard = Some(p);
-                    }
-                    None => self.status = "nothing to copy there (or the box is too large)".into(),
-                },
-                _ => self.status = "Choose Box select in Tools and mark both corners first".into(),
-            },
             KeyCode::KeyV => {
                 let Some(p) = self.clipboard.clone() else {
                     self.status = "Choose Box select in Tools, then copy the box".into();
@@ -906,7 +896,6 @@ impl Engine {
                 }
                 self.stamp(p, at);
             }
-            KeyCode::KeyF => self.ignite_target(),
             KeyCode::KeyR | KeyCode::KeyM => {
                 if let Some(p) = &self.clipboard {
                     let turned = if key == KeyCode::KeyR { p.rotated_y(1) } else { p.mirrored_x() };
@@ -1578,7 +1567,6 @@ impl Engine {
             && self.input.captured
             && self.held.is_none()
             && !self.throw_click
-            && !self.ctrl_held()
             && !self.aboard()
             && (self.menu.tool.repeats()
                 || self.menu.tool == Tool::Modules && self.builder.as_ref().is_some_and(|b| b.repeat(self, self.action_held(action::DIG))))
