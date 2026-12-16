@@ -19,8 +19,11 @@ pub struct Renderer {
     /// The camera rays' first pass (`main_hit`): what each pixel sees,
     /// shaded after by `trace_pipeline`.
     hit_pipeline: ScenePipelines,
+    /// The tiles' beams before `main_hit` (trace.wgsl `main_beam`).
+    beam_pipeline: ScenePipelines,
     sky_pipeline: ScenePipelines,
-    /// Per pixel, what `main_hit` found (two `vec4<u32>`, trace.wgsl `hits`).
+    /// Per pixel, what `main_hit` found (two `vec4<u32>`, trace.wgsl `hits`),
+    /// then distances per 8 x 8 tile from `main_beam`.
     hits: wgpu::Buffer,
     sky_samples: wgpu::Buffer,
     trace_bgl: wgpu::BindGroupLayout,
@@ -141,8 +144,23 @@ fn sky_stride(height: u32) -> u32 {
 }
 
 fn hit_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
-    lights::light_buffer(device, "camera hits", size.0 as usize * size.1 as usize * 32)
+    let tile = beam_tile(size.1).max(1);
+    let tiles = if beam_tile(size.1) == 0 { 0 } else { size.0.div_ceil(tile) as usize * size.1.div_ceil(tile) as usize };
+    lights::light_buffer(device, "camera hits", size.0 as usize * size.1 as usize * 32 + tiles * BEAM_SLOTS * 4)
 }
+
+/// Pixels a side of the tiles `main_beam` traces one ray for (trace.wgsl
+/// `beam_tile`): about the same angle at any trace resolution, no beams
+/// below 600 lines.
+fn beam_tile(height: u32) -> u32 {
+    match height {
+        800.. => 16,
+        600.. => 8,
+        _ => 0,
+    }
+}
+/// Distances a tile (trace.wgsl `BEAM_SLOTS`).
+const BEAM_SLOTS: usize = 20;
 
 fn sky_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
     let stride = sky_stride(size.1);
@@ -298,6 +316,7 @@ impl Renderer {
         });
         let trace_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main");
         let hit_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main_hit");
+        let beam_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main_beam");
         let sky_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "sample_skylight");
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bgl"),
@@ -437,6 +456,7 @@ impl Renderer {
             trace_pipeline,
             fast_pipeline: ScenePipelines::variant(device, &trace_pl, &trace_mod, "main", true),
             hit_pipeline,
+            beam_pipeline,
             sky_pipeline,
             hits,
             sky_samples,
@@ -567,6 +587,7 @@ impl Renderer {
         let pipeline = ScenePipelines::new(device, &pl, &module, "main");
         let fast = ScenePipelines::variant(device, &pl, &module, "main", true);
         let hit_pipeline = ScenePipelines::new(device, &pl, &module, "main_hit");
+        let beam_pipeline = ScenePipelines::new(device, &pl, &module, "main_beam");
         let guide = self.blueprint.recompile(device, &module);
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("shader: {e}"));
@@ -574,6 +595,7 @@ impl Renderer {
         self.trace_pipeline = pipeline;
         self.fast_pipeline = fast;
         self.hit_pipeline = hit_pipeline;
+        self.beam_pipeline = beam_pipeline;
         self.blueprint.pipeline = guide;
         let count = l.count;
         self.look.current = l;
@@ -1218,6 +1240,12 @@ impl Renderer {
             let profile = self.timer.as_ref().filter(|t| t.detailed);
             if let Some(t) = profile {
                 cp.write_timestamp(&t.set, 8);
+            }
+            let tile = beam_tile(self.internal_size.1);
+            if tile > 0 {
+                let tiles = (self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile));
+                cp.set_pipeline(self.beam_pipeline.for_scene(0));
+                cp.dispatch_workgroups(tiles.0.div_ceil(8), tiles.1.div_ceil(8), 1);
             }
             cp.set_pipeline(self.hit_pipeline.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);

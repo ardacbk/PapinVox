@@ -245,7 +245,12 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
 
 1. **Trace** (`shaders/trace.wgsl`). One compute thread per pixel walks the grid with
    a DDA, skipping empty groups and bricks in large steps, and inside a
-   brick the empty quarters its occupancy mask shows. This walk
+   brick the empty quarters its occupancy mask shows. Before it, one
+   beam a tile of 16 x 16 pixels (`main_beam`, 8 x 8 below 800 lines)
+   walks the fine grid and each coarse level, crossing a group or brick
+   only when the box around its way through it, widened by the tile's
+   spread at that distance, overlaps nothing; the tile's rays start
+   where it stopped, with the same hits. This walk
    (`main_hit`) stores the hit and its face's ambient occlusion per pixel;
    a second dispatch (`main`) shades it, so the walk does not carry the
    registers of the shading's own rays. It shades with

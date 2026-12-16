@@ -356,6 +356,11 @@ fn trace(o: vec3<f32>, d: vec3<f32>, max_steps: u32) -> Hit {
 // over to the coarse levels there. Everything else traces to the end.
 var<private> trace_t_max: f32 = INF;
 
+// ... and starts no nearer than this: the camera's rays from where their
+// tile's beam (main_beam) found the way clear.
+var<private> trace_t_min: f32 = 0.0;
+
+
 // The camera's rays: in a brick, cross an empty quarter (4x4x4 cells) in
 // one step.
 var<private> skip_air: bool = false;
@@ -393,13 +398,14 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_steps: u32, dims: vec3<i32>, ibase
         if (n > t0) { t0 = n; entry_axis = a; }
         t1 = min(t1, f);
     }
-    var t = max(t0, 0.0);
+    // a later start lies in an empty brick: the first step sets the normal
+    var t = max(t0, trace_t_min);
     if (t1 < t || t > trace_t_max) { return h; }
 
     let step = vec3<i32>(sign(d));
     var bcell = clamp(cell_at((o + d * t) / 8.0, step), vec3<i32>(0), dims - vec3<i32>(1));
     var normal = vec3<i32>(0);
-    if (t0 > 0.0 && entry_axis >= 0) {
+    if (t0 > 0.0 && entry_axis >= 0 && t0 >= trace_t_min) {
         normal[entry_axis] = -step[entry_axis];
     }
 
@@ -931,6 +937,65 @@ fn trace_landscape(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near:
             if (fine.x > t) { stop = min(stop, fine.x); }
             if (covered.x > t) { stop = min(stop, covered.x); }
             r = merge_level(r, trace_level(k, origin, d, t / scale, stop / scale, max_steps), k, scale);
+            t = stop;
+        }
+        covered = vec2<f32>(lo, hi);
+        if (lo == 0.0 && r.h.hit && r.h.t <= hi) { break; }
+    }
+    return r;
+}
+
+// trace_landscape for a camera ray, skipping what the beam of its tile found
+// clear (main_beam; its distances from `beam`).
+fn trace_camera(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near: f32, stop_at: f32, beam: u32) -> LodHit {
+    let n = P.lod_head.x;
+    trace_t_max = min(stop_at, select(INF, reach, n > 0));
+    trace_t_min = beam_get(beam);
+    var r: LodHit;
+    r.h = trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u, near);
+    r.k = -1;
+    trace_t_max = INF;
+    trace_t_min = 0.0;
+    if (n == 0) { return r; }
+    let size = vec3<f32>(P.grid_dims.xyz * 8);
+    if (r.h.hit && all(o >= vec3<f32>(0)) && all(o < size)) { return r; }
+    var fine = grid_span(o, d, size);
+    fine.y = min(fine.y, reach);
+    if (fine.y <= fine.x) { fine = vec2<f32>(INF, 0.0); }
+    var covered = vec2<f32>(INF, 0.0);
+    for (var k = 0; k < n; k++) {
+        let scale = lod_scale(k);
+        let origin = o / scale - lod_corner(k);
+        let end = select(reach * scale, INF, k == n - 1);
+        let dims = vec3<f32>(P.lod[3 * k + 1].xyz * 8);
+        let bounds = grid_span(origin, d, dims) * scale;
+        let lo = bounds.x;
+        let hi = min(bounds.y, min(end, stop_at));
+        if (lo >= hi) { continue; }
+        // The fixed fine grid can be disjoint from the travelling windows.
+        // Skip only intervals actually visited. On the way back home the
+        // land between them can hide geometry in either one.
+        var t = lo;
+        loop {
+            if (t >= min(hi, r.h.t)) { break; }
+            if (t >= fine.x && t < fine.y) { t = fine.y; continue; }
+            if (t >= covered.x && t < covered.y) { t = covered.y; continue; }
+            var stop = min(hi, r.h.t);
+            if (fine.x > t) { stop = min(stop, fine.x); }
+            if (covered.x > t) { stop = min(stop, covered.x); }
+            // the beam found this level clear from t_from to `clear`
+            let t_from = beam_get(beam + 1u + 2u * u32(k));
+            let clear = beam_get(beam + 2u + 2u * u32(k));
+            var go = t;
+            if (t < t_from) {
+                let part = min(stop, t_from);
+                r = merge_level(r, trace_level(k, origin, d, t / scale, part / scale, max_steps), k, scale);
+                go = part;
+            }
+            if (go >= t_from) { go = max(go, clear); }
+            if (go < min(stop, r.h.t)) {
+                r = merge_level(r, trace_level(k, origin, d, go / scale, stop / scale, max_steps), k, scale);
+            }
             t = stop;
         }
         covered = vec2<f32>(lo, hi);
@@ -1836,7 +1901,12 @@ fn probe_fill(y: f32) -> f32 {
 }
 
 fn view_direction(px: vec2<u32>, offset: vec2<f32>) -> vec3<f32> {
-    let uv = (vec2<f32>(px) + vec2<f32>(0.5) + offset) / vec2<f32>(P.resolution.xy) * 2.0 - vec2<f32>(1.0);
+    return view_dir_at(vec2<f32>(px) + vec2<f32>(0.5) + offset);
+}
+
+// The camera ray through a point of the view (pixels).
+fn view_dir_at(p: vec2<f32>) -> vec3<f32> {
+    let uv = p / vec2<f32>(P.resolution.xy) * 2.0 - vec2<f32>(1.0);
     return normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * P.cam_pos.w * P.cam_fwd.w) - P.cam_up.xyz * (uv.y * P.cam_pos.w));
 }
 
@@ -2099,6 +2169,194 @@ fn unpack_cell(w: vec2<u32>) -> vec3<i32> {
     return (bitcast<vec3<i32>>(u << vec3<u32>(11u))) >> vec3<u32>(11u);
 }
 
+// ---------------------------------------------------------------------------
+// Beam prepass. One ray a tile of beam_tile() pixels square finds, in the
+// fine grid and in each coarse level, how far all of the tile's camera rays
+// can go before they may meet anything there: a group or brick is crossed
+// only when the box around the ray's way through it, widened by the tile's
+// spread at that distance, overlaps no group or brick holding anything
+// (water included). The tile's rays then skip that stretch: most of a
+// camera ray's steps were on its way to the surface (a 1080p view of the
+// woods took 10 ms, 3 ms with each ray started next to its hit).
+
+// Tiles of about the same angle at any trace resolution (renderer.rs
+// beam_tile), none below 600 lines: too few pixels a beam to pay for it.
+fn beam_tile() -> u32 {
+    return select(select(0u, 8u, P.resolution.y >= 600u), 16u, P.resolution.y >= 800u);
+}
+// A tile's distances: how far the fine grid is clear, then for each level
+// (at most MAX_LEVELS + 1) from where and to where.
+const BEAM_SLOTS: u32 = 20u;
+
+// The tile's first distance, after the pixels' hits.
+fn beam_base(tile: vec2<u32>) -> u32 {
+    let tiles_x = (P.resolution.x + beam_tile() - 1u) / beam_tile();
+    return 8u * P.resolution.x * P.resolution.y + (tile.y * tiles_x + tile.x) * BEAM_SLOTS;
+}
+
+fn beam_get(i: u32) -> f32 {
+    return bitcast<f32>(hits[i >> 2u][i & 3u]);
+}
+
+// The fine grid (k < 0) or a coarse level.
+fn beam_dims(k: i32) -> vec3<i32> {
+    if (k < 0) { return P.grid_dims.xyz; }
+    return P.lod[3 * k + 1].xyz;
+}
+
+fn beam_group(k: i32, q: vec3<i32>) -> u32 {
+    if (k < 0) { return group_entry(q, P.grid_dims.xyz); }
+    let gd = (P.lod[3 * k + 1].xyz + vec3<i32>(3)) / 4;
+    return lw(k, u32(P.lod[3 * k + 1].w) + u32(q.x + q.y * gd.x + q.z * gd.x * gd.y));
+}
+
+fn beam_brick(k: i32, b: vec3<i32>) -> u32 {
+    if (k < 0) { return page_entry(group_entry(b >> vec3<u32>(2), P.grid_dims.xyz), b); }
+    return lod_brick(k, b);
+}
+
+// Are all groups (scale 32) or bricks (scale 8) the box [lo, hi] overlaps
+// empty? No when there are more than `most` of them to look at.
+fn beam_box_clear(k: i32, lo: vec3<f32>, hi: vec3<f32>, scale: f32, most: i32) -> bool {
+    let dims = beam_dims(k);
+    let groups = scale > 8.0;
+    let lim = select(dims, (dims + vec3<i32>(3)) / 4, groups);
+    let a = max(vec3<i32>(floor(lo / scale)), vec3<i32>(0));
+    let b = min(vec3<i32>(floor(hi / scale)), lim - vec3<i32>(1));
+    if (any(b < a)) { return true; } // outside the grid
+    let n = b - a + vec3<i32>(1);
+    if (n.x * n.y * n.z > most) { return false; }
+    for (var z = a.z; z <= b.z; z++) {
+        for (var y = a.y; y <= b.y; y++) {
+            for (var x = a.x; x <= b.x; x++) {
+                let c = vec3<i32>(x, y, z);
+                if (groups) {
+                    if (beam_group(k, c) != 0u) { return false; }
+                } else if (beam_brick(k, c) != 0u) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// How far from `t_from` towards `to` (the grid's cells, from o along d)
+// every ray within spread * t of this one (at the same t) is clear of the
+// grid's contents. `t_from` itself when this ray is outside the grid there.
+fn beam_clear(k: i32, o: vec3<f32>, d: vec3<f32>, t_from: f32, to: f32, spread: f32, max_steps: u32) -> f32 {
+    let dims = beam_dims(k);
+    let span = grid_span(o, d, vec3<f32>(dims * 8));
+    if (span.x > t_from || span.y <= t_from || to <= t_from) { return t_from; }
+    let zero = d == vec3<f32>(0.0);
+    let safe = select(d, vec3<f32>(1.0), zero);
+    let inv = select(vec3<f32>(1.0) / safe, vec3<f32>(INF), zero);
+    let step = vec3<i32>(sign(d));
+    var t = t_from;
+    var bcell = clamp(cell_at((o + d * t) / 8.0, step), vec3<i32>(0), dims - vec3<i32>(1));
+    for (var i = 0u; i < max_steps; i++) {
+        let pa = o + d * t;
+        // the whole group of 4x4x4 bricks, else the brick
+        let group = bcell >> vec3<u32>(2);
+        let tg = next_t(group, 32, step, o, inv);
+        let mg = min(tg.x, min(tg.y, tg.z));
+        let pg = o + d * mg;
+        let rg = spread * mg + 0.05;
+        if (beam_group(k, group) == 0u && beam_box_clear(k, min(pa, pg) - rg, max(pa, pg) + rg, 32.0, 8)) {
+            let gmask = tg == vec3<f32>(mg);
+            t = mg;
+            let glo = (group + step * select(vec3<i32>(0), vec3<i32>(1), gmask)) * 4;
+            bcell = clamp(cell_at((o + d * t) / 8.0, step), glo, glo + vec3<i32>(3));
+        } else {
+            let tb = next_t(bcell, 8, step, o, inv);
+            let mb = min(tb.x, min(tb.y, tb.z));
+            let pb = o + d * mb;
+            let rb = spread * mb + 0.05;
+            let blo = min(pa, pb) - rb;
+            let bhi = max(pa, pb) + rb;
+            if (!beam_box_clear(k, blo, bhi, 32.0, 1) && !beam_box_clear(k, blo, bhi, 8.0, 27)) { return t; }
+            t = mb;
+            bcell += step * select(vec3<i32>(0), vec3<i32>(1), tb == vec3<f32>(mb));
+        }
+        if (any(vec3<u32>(bcell) >= vec3<u32>(dims)) || t >= to) { return t; }
+    }
+    return t;
+}
+
+// How far the camera's rays trace the fine grid (and the near level) before
+// the coarse levels take over.
+fn camera_reach() -> f32 {
+    // A stationary surface crosses a level at the same distance each frame.
+    // Keep fine detail at building distance. At high pixel counts the
+    // world-space range would otherwise grow with the display height.
+    // At the default bias protect twelve metres even during adaptive scaling.
+    let dm = f32(max(P.resolution.w, 1u)); // cells per 10 cm
+    return clamp(f32(P.resolution.y) / (2.0 * P.cam_pos.w), 150.0 * dm, 200.0 * max(dm, 4.0)) * P.lod_f.x;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main_beam(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = P.resolution.xy;
+    let tile = beam_tile();
+    let tiles = (res + vec2<u32>(tile - 1u)) / tile;
+    if (any(gid.xy >= tiles)) { return; }
+    // the tile's first and last pixel centres, as main_hit jitters them
+    let lo = vec2<f32>(gid.xy * tile) + vec2<f32>(0.5) + P.jitter.xy;
+    let hi = lo + vec2<f32>(f32(tile - 1u));
+    let d = view_dir_at((lo + hi) * 0.5);
+    // a rectangle's rays are furthest from its centre's at a corner
+    var spread = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        let c = select(lo, hi, vec2<bool>((k & 1u) != 0u, (k & 2u) != 0u));
+        spread = max(spread, length(view_dir_at(c) - d));
+    }
+    spread = spread * 1.001 + 1e-6;
+    let o = P.cam_pos.xyz;
+    let max_steps = u32(P.grid_dims.w);
+    let reach = camera_reach();
+    let base = beam_base(gid.xy);
+    let n = P.lod_head.x;
+    let fine_end = select(INF, reach, n > 0);
+    let fine_clear = beam_clear(-1, o, d, 0.0, fine_end, spread, max_steps);
+    hits[base >> 2u][base & 3u] = bitcast<u32>(fine_clear);
+    // each level from where this ray would begin tracing it (trace_landscape),
+    // a little sooner for the tile's other rays
+    let size = vec3<f32>(P.grid_dims.xyz * 8);
+    var fine = grid_span(o, d, size);
+    fine.y = min(fine.y, reach);
+    if (fine.y <= fine.x) { fine = vec2<f32>(INF, 0.0); }
+    var covered = vec2<f32>(INF, 0.0);
+    // Once the beam meets something most of the tile's rays end there; the
+    // others trace the further levels in full (from INF: no skip).
+    var blocked = fine_clear < min(fine.y, fine_end) && fine.x <= 0.0;
+    for (var k = 0; k < n; k++) {
+        let i = base + 1u + 2u * u32(k);
+        if (blocked) {
+            hits[i >> 2u][i & 3u] = bitcast<u32>(INF);
+            continue;
+        }
+        let scale = lod_scale(k);
+        let origin = o / scale - lod_corner(k);
+        let end = select(reach * scale, INF, k == n - 1);
+        let bounds = grid_span(origin, d, vec3<f32>(P.lod[3 * k + 1].xyz * 8)) * scale;
+        var t = bounds.x;
+        for (var r = 0; r < 2; r++) {
+            if (t >= fine.x && t < fine.y) { t = fine.y; }
+            if (t >= covered.x && t < covered.y) { t = covered.y; }
+        }
+        let t_from = t * 0.97;
+        let to = min(bounds.y, end);
+        var clear = t_from;
+        if (t_from < to) {
+            clear = beam_clear(k, origin, d, t_from / scale, to / scale, spread, max_steps) * scale;
+            blocked = clear < to * 0.999;
+        }
+        hits[i >> 2u][i & 3u] = bitcast<u32>(t_from);
+        hits[(i + 1u) >> 2u][(i + 1u) & 3u] = bitcast<u32>(clear);
+        covered = vec2<f32>(bounds.x, min(bounds.y, end));
+    }
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = P.resolution.xy;
@@ -2110,11 +2368,7 @@ fn main_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_steps = u32(P.grid_dims.w);
     let dm = f32(max(P.resolution.w, 1u)); // cells per 10 cm
 
-    // A stationary surface crosses a level at the same distance each frame.
-    // Keep fine detail at building distance. At high pixel counts the
-    // world-space range would otherwise grow with the display height.
-    // At the default bias protect twelve metres even during adaptive scaling.
-    let reach = clamp(f32(res.y) / (2.0 * tanf), 150.0 * dm, 200.0 * max(dm, 4.0)) * P.lod_f.x;
+    let reach = camera_reach();
     // A nearby loose object can cover the whole view. Bound the land
     // traversal, including the far windows, by the first body surface.
     // Keep terrain ties and any water between the eye and the body.
@@ -2122,7 +2376,12 @@ fn main_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stop_at = select(INF, bh.h.t + max(0.001, bh.h.t * 1e-6), bh.hit);
     lod_sway = true;
     skip_air = true;
-    let land = trace_landscape(o, dir, reach, max_steps, 3.0 * dm, stop_at);
+    var land: LodHit;
+    if (beam_tile() == 0u) {
+        land = trace_landscape(o, dir, reach, max_steps, 3.0 * dm, stop_at);
+    } else {
+        land = trace_camera(o, dir, reach, max_steps, 3.0 * dm, stop_at, beam_base(gid.xy / beam_tile()));
+    }
     skip_air = false;
     lod_sway = false;
     var h = land.h;
