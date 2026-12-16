@@ -986,14 +986,16 @@ fn trace_camera(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near: f3
             // the beam found this level clear from t_from to `clear`
             let t_from = beam_get(beam + 1u + 2u * u32(k));
             let clear = beam_get(beam + 2u + 2u * u32(k));
+            // Walk only one contiguous interval per iteration. Re-enter
+            // at the beam boundary for a possible second interval, sharing
+            // the same traversal code for both sides of the empty span.
             var go = t;
             if (t < t_from) {
-                let part = min(stop, t_from);
-                r = merge_level(r, trace_level(k, origin, d, t / scale, part / scale, max_steps), k, scale);
-                go = part;
+                stop = min(stop, t_from);
+            } else {
+                go = max(t, clear);
             }
-            if (go >= t_from) { go = max(go, clear); }
-            if (go < min(stop, r.h.t)) {
+            if (go < stop) {
                 r = merge_level(r, trace_level(k, origin, d, go / scale, stop / scale, max_steps), k, scale);
             }
             t = stop;
@@ -1910,27 +1912,23 @@ fn view_dir_at(p: vec2<f32>) -> vec3<f32> {
     return normalize(P.cam_fwd.xyz + P.cam_right.xyz * (uv.x * P.cam_pos.w * P.cam_fwd.w) - P.cam_up.xyz * (uv.y * P.cam_pos.w));
 }
 
-// The open sides of the probes of a workgroup (8 x 8 probes), gathered
-// from the four invocations of each probe (zeroed at the dispatch's start).
-var<workgroup> probe_sides: array<atomic<u32>, 64>;
-
-// Four invocations a probe, x = 4 * probe + side: each traces one of the
-// side rays, the long ones under a canopy. One after another they took
-// most of the time of this small dispatch (2.1 of 2.6 ms at 1080p).
-@compute @workgroup_size(32, 8, 1)
-fn sample_skylight(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+// One lane per receiver, then four per covered probe. Before main_hit
+// the camera buffer is free: use one record per receiver and a separate
+// record per side so no two lanes ever write the same storage vector.
+// Both barriers are uniform, including the partial tiles at the edges.
+@compute @workgroup_size(256, 1, 1)
+fn sample_skylight(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let stride = u32(P.cam_right.w);
     let dims = (P.resolution.xy + stride - 1u) / stride;
-    let side = gid.x & 3u;
-    let probe = vec2<u32>(gid.x >> 2u, gid.y);
-    let slot = (lid.x >> 2u) + lid.y * 8u;
-    // (no early return: the barrier below needs the whole workgroup)
-    let valid = all(probe < dims);
+    let count = dims.x * dims.y;
+    let probe = group.xy * 8u + vec2<u32>(lane % 8u, lane / 8u);
+    let owner = lane < 64u && all(probe < dims);
     let idx = probe.x + probe.y * dims.x;
     var t = INF;
     var covered = false;
     var kept = 0u;
-    if (valid) {
+    if (owner) {
+        var receiver = vec4<u32>(0u);
         // A single probe supplies many pixels. Jittering its receiver would
         // make their shared lighting flip at silhouettes even with a still eye.
         let dir = view_direction(min(probe * stride + stride / 2u, P.resolution.xy - 1u), vec2<f32>(0.0));
@@ -1952,22 +1950,38 @@ fn sample_skylight(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local
                 let prev = sky_samples[idx];
                 let dm = f32(max(P.resolution.w, 1u));
                 let frame = P.resolution.z;
-                var trace_side = true;
+                var mask = 15u;
                 if (frame != 0u && prev.y < 0.0 && abs(prev.x - t) < max(1.5 * dm, 0.05 * t)) {
-                    let i = frame % 4u;
-                    kept = u32(-1.0 - prev.y) & ~(1u << i);
-                    trace_side = side == i;
+                    mask = 1u << (frame % 4u);
+                    kept = u32(-1.0 - prev.y) & ~mask;
                 }
-                if (trace_side && sky_side(p, side, steps) != 0u) {
-                    atomicOr(&probe_sides[slot], 1u << side);
-                }
+                receiver = vec4<u32>(bitcast<vec3<u32>>(p), mask);
             }
         }
+        hits[idx] = receiver;
     }
-    workgroupBarrier();
-    if (valid && side == 0u) {
+    storageBarrier();
+    let slot = lane >> 2u;
+    let side = lane & 3u;
+    let cell = group.xy * 8u + vec2<u32>(slot % 8u, slot / 8u);
+    if (all(cell < dims)) {
+        let i = cell.x + cell.y * dims.x;
+        let r = hits[i];
+        if (r.w != 0u) {
+            var bit = 0u;
+            if ((r.w & (1u << side)) != 0u) {
+                bit = sky_side(bitcast<vec3<f32>>(r.xyz), side, u32(P.grid_dims.w)) << side;
+            }
+            hits[count + 4u * i + side] = vec4<u32>(bit);
+        }
+    }
+    storageBarrier();
+    if (owner) {
         var fill = 1.0;
-        if (covered) { fill = -1.0 - f32(kept | atomicLoad(&probe_sides[slot])); }
+        if (covered) {
+            let j = count + 4u * idx;
+            fill = -1.0 - f32(kept | hits[j].x | hits[j+1u].x | hits[j+2u].x | hits[j+3u].x);
+        }
         sky_samples[idx] = vec2<f32>(t, fill);
     }
 }
@@ -2182,7 +2196,7 @@ fn unpack_cell(w: vec2<u32>) -> vec3<i32> {
 // Tiles of about the same angle at any trace resolution (renderer.rs
 // beam_tile), none below 600 lines: too few pixels a beam to pay for it.
 fn beam_tile() -> u32 {
-    return select(select(0u, 8u, P.resolution.y >= 600u), 16u, P.resolution.y >= 800u);
+    return select(select(0u, 8u, P.resolution.y >= 600u), 16u, P.resolution.y >= 1400u);
 }
 // A tile's distances: how far the fine grid is clear, then for each level
 // (at most MAX_LEVELS + 1) from where and to where.

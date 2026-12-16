@@ -282,8 +282,15 @@ fn grass_light(root: vec3<f32>, near: bool) -> u32 {
     return select(1u, 0u, shaded) | (u32(sky) << 1u);
 }
 
-fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32) {
-    if (atomicAdd(&draw_args[12], 1u) >= F.c.y) { return; }
+// Queue only roots whose lighting needs to be recomputed. The second
+// dispatch traces dense batches instead of keeping a whole scan group
+// waiting for a handful of rays at the moving edge of the window.
+fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32, cache: u32, near: bool, refresh: bool) {
+    if (atomicAdd(&draw_args[12], 1u) >= F.c.y) {
+        // Never reuse a placeholder if this column returns under budget.
+        grass[cache].w = 0u;
+        return;
+    }
     // Near and far draw lists grow from opposite ends of the same allocation.
     // Allow for camera movement before the next scan when picking the list.
     var slot: u32;
@@ -292,20 +299,42 @@ fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32) {
     } else {
         slot = atomicAdd(&draw_args[5], 1u);
     }
+    if (refresh) {
+        let job = F.b.w + 2u * atomicAdd(&draw_args[13], 1u);
+        alive[job] = slot;
+        alive[job + 1u] = cache | select(0u, 0x80000000u, near);
+    }
     // w: meadow colour (4 bits), height (8 bits), sun (1 bit), reach (11 bits)
     // The magnitude uses all 24 exact integer bits. Sign marks shelter.
     let packed = f32((hq << 12u) | ((lit & 1u) << 11u) | reach);
     grass[slot] = bitcast<vec4<u32>>(vec4<f32>(root, select(-packed, packed, lit >= 2u)));
 }
 
+@compute @workgroup_size(64, 1, 1)
+fn fx_light_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= atomicLoad(&draw_args[13])) { return; }
+    let job = F.b.w + 2u * gid.x;
+    let slot = alive[job];
+    let key = alive[job + 1u];
+    let cache = key & 0x7FFFFFFFu;
+    let blade = bitcast<vec4<f32>>(grass[slot]);
+    let lit = grass_light(blade.xyz, (key >> 31u) != 0u);
+    let packed = abs(blade.w) + f32((lit & 1u) << 11u);
+    grass[slot].w = bitcast<u32>(select(-packed, packed, lit >= 2u));
+    // A stacked column has an invalid tag. Only one root per valid
+    // column can reach this write, regardless of the job order.
+    if ((grass[cache].w >> 2u) == F.k.z) {
+        grass[cache].w = (F.k.z << 2u) | lit;
+    }
+}
+
 fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool, cache: u32) {
-    let lit = grass_light(root, near);
     // Multiple grass surfaces in one column (a ledge over grass) are
     // uncommon. Leave the tag invalid and rescan those columns in full.
     let first = grass[cache].y == GRASS_EMPTY;
     grass[cache].y = bitcast<u32>(i32(root.y));
-    grass[cache].w = select(0u, (F.k.z << 2u) | lit, first);
-    append_blade(root, d, reach, hq, lit);
+    grass[cache].w = select(0u, F.k.z << 2u, first);
+    append_blade(root, d, reach, hq, 0u, cache, near, true);
 }
 
 // A grass cell at the water's edge: water beside it at its own height or
@@ -467,8 +496,11 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
             let sun = normalize(P.sun_dir.xyz);
             let lift = root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5;
             let changed = hi.x > lo.x && aabb_enter(lift, 1.0 / sun, vec3<f32>(lo), vec3<f32>(hi)) < INF;
-            if ((F.k.w & 1u) != 0u || changed) { lit = grass_light(root, near); }
-            append_blade(root, d, reach, hq, lit);
+            let refresh = (F.k.w & 1u) != 0u || changed;
+            lit = select(lit, 0u, refresh);
+            grass[cache].w = tag | lit;
+            append_blade(root, d, reach, hq, lit, cache, near, refresh);
+            return;
         }
         grass[cache].w = tag | lit;
         return;

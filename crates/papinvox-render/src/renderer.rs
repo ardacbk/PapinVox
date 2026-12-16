@@ -146,7 +146,9 @@ fn sky_stride(height: u32) -> u32 {
 fn hit_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
     let tile = beam_tile(size.1).max(1);
     let tiles = if beam_tile(size.1) == 0 { 0 } else { size.0.div_ceil(tile) as usize * size.1.div_ceil(tile) as usize };
-    lights::light_buffer(device, "camera hits", size.0 as usize * size.1 as usize * 32 + tiles * BEAM_SLOTS * 4)
+    // sample_skylight borrows five records per probe before the camera trace.
+    let bytes = size.0 as usize * size.1 as usize * 32 + tiles * BEAM_SLOTS * 4;
+    lights::light_buffer(device, "camera hits", bytes.max(probe_count(size) * 5 * 16))
 }
 
 /// Pixels a side of the tiles `main_beam` traces one ray for (trace.wgsl
@@ -154,7 +156,7 @@ fn hit_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
 /// below 600 lines.
 fn beam_tile(height: u32) -> u32 {
     match height {
-        800.. => 16,
+        1400.. => 16,
         600.. => 8,
         _ => 0,
     }
@@ -162,9 +164,13 @@ fn beam_tile(height: u32) -> u32 {
 /// Distances a tile (trace.wgsl `BEAM_SLOTS`).
 const BEAM_SLOTS: usize = 20;
 
-fn sky_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
+fn probe_count(size: (u32, u32)) -> usize {
     let stride = sky_stride(size.1);
-    lights::light_buffer(device, "sky visibility", size.0.div_ceil(stride) as usize * size.1.div_ceil(stride) as usize * 8)
+    size.0.div_ceil(stride) as usize * size.1.div_ceil(stride) as usize
+}
+
+fn sky_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
+    lights::light_buffer(device, "sky visibility", probe_count(size) * 8)
 }
 
 impl Renderer {
@@ -1232,7 +1238,7 @@ impl Renderer {
             cp.set_bind_group(0, &self.trace_bg, &[]);
             if s.shadows && fx_on {
                 cp.set_pipeline(self.sky_pipeline.for_scene(self.body_count));
-                // 8 x 8 probes a workgroup (four invocations each, one per side ray)
+                // 8 x 8 shared receivers, four side rays per probe
                 let tile = 8 * probe_stride;
                 cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
             }

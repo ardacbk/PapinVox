@@ -88,7 +88,7 @@ pub(crate) fn bench() {
     let csv_path = format!("bench/bench_{stamp}.csv");
     let mut csv = format!(
         "# gpu={} backend={:?} driver={} {} res={}x{} cpus={} os={} seed={} gen=v{} voxel_cm={} vres={} source={}
-profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
+profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms,gpu_before_ms,gpu_primary_ms,gpu_shading_ms,gpu_after_ms
 ",
         info.name,
         info.backend,
@@ -111,6 +111,7 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
     let wl = app.demo.params.wl() as f32;
     for (label, scale, shadows, ao, bodies, water, parts, taa, far) in [
         ("full quality", 1.0f32, true, true, 0usize, false, false, true, true),
+        ("fast lighting", 1.0, true, true, 0, false, false, true, true),
         ("LOD off", 1.0, true, true, 0, false, false, true, true),
         ("far view", 1.0, true, true, 0, false, false, true, true),
         ("far view LOD off", 1.0, true, true, 0, false, false, true, true),
@@ -216,6 +217,7 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
         renderer.resize(&device, (w, h));
         settings.shadows = shadows;
         settings.ao = ao;
+        settings.fast_lighting = label == "fast lighting";
         let mut times = vec![];
         let mut gpu: Vec<papinvox_render::PassTimes> = vec![];
         for f in 0..(15 + 240) {
@@ -250,7 +252,19 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms
             if f >= 15 {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 let g = renderer.pass_times(&device).unwrap_or_default();
-                csv.push_str(&format!("{label},{},{ms:.4},{:.4},{:.4},{:.4},{:.4}\n", f - 15, g.trace, g.particles, g.taa, g.blit));
+                let optional = |v: Option<f64>| v.map(|ms| format!("{ms:.4}")).unwrap_or_default();
+                csv.push_str(&format!(
+                    "{label},{},{ms:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{}\n",
+                    f - 15,
+                    g.trace,
+                    g.particles,
+                    g.taa,
+                    g.blit,
+                    optional(g.before),
+                    optional(g.primary),
+                    optional(g.shading),
+                    optional(g.after)
+                ));
                 times.push(ms);
                 gpu.push(g);
             }

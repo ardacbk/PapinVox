@@ -246,7 +246,8 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
 1. **Trace** (`shaders/trace.wgsl`). One compute thread per pixel walks the grid with
    a DDA, skipping empty groups and bricks in large steps, and inside a
    brick the empty quarters its occupancy mask shows. Before it, one
-   beam a tile of 16 x 16 pixels (`main_beam`, 8 x 8 below 800 lines)
+   beam per tile (`main_beam`, 8 × 8 at 600–1399 lines, 16 × 16 above that,
+   disabled below 600 lines)
    walks the fine grid and each coarse level, crossing a group or brick
    only when the box around its way through it, widened by the tile's
    spread at that distance, overlaps nothing; the tile's rays start
@@ -277,9 +278,12 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
    side. A fast entry adds spray jets, foam and rising bubbles. The
    surface shader uses the wave slope for refraction and broken foam.
    These effects do not change the water volume or the body's motion.
-   The grass scan walks down each column to the first grass cell
-   with air above it, passing leaves and solid cells up to 2 m thick, so
-   grass under an overhang or a placed block is still found.
+   The grass scan visits exposed roots down each column, including
+   ground beneath overhangs. It appends only new or invalidated roots to
+   a lighting list after the live particle indices. A second compute
+   dispatch traces their sun and sky rays together, then writes the draw
+   records and single-root cache before the indirect draws. Both lists
+   share the blade capacity. Stacked roots bypass cache reuse.
 4. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`).
 
 **Material coordinates.** Recipes can sample `surface` at the precise hit
@@ -316,7 +320,10 @@ surface on 90 rows of probes from 720p up (every eight internal pixels at
 720p, twelve at 1080p; every four below 720p). An integer voxel-column
 walk checks the sky overhead, skipping empty and transmissive groups and
 bricks. A separate vertical ray checks loose objects. Beneath a roof, four
-inclined rays look for openings. Where a probe meets about the same
+inclined rays look for openings. Each 8 × 8 probe tile locates its
+receivers once, borrows the camera hit buffer for scratch space before
+the primary trace and evaluates the four
+directions in parallel. Where a probe meets about the same
 surface as in the last frame, only one of the four is traced again, in
 turn, and the others are kept.
 Diffuse sky rays pass through foliage, which still casts direct sun shadows.
@@ -390,6 +397,12 @@ face occlusion beyond six metres and samples fewer directions
 for contact lighting and haze. The sun map supplies static shadows with an
 approximation outside its coverage. Moving bodies still cast shadows.
 The default path retains the full secondary ray budget.
+
+For a fixed 1080p orbit, set `VOX_BENCH_ROWS=full quality,fast lighting`
+and run `cargo run --release -p papinvox-demo -- --bench --res 8`.
+The four detailed GPU columns in the CSV subdivide trace time, so do
+not add them to the trace total. They are empty when the corresponding
+timestamps are unavailable. Particle time includes grass scans and draws.
 
 Compare `--play --live --res 8 --native` with the same command plus
 `--fast-lighting` in the release demo. Both paths wait for each GPU frame.

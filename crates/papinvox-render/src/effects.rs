@@ -21,9 +21,9 @@ pub const MAX_EMITTERS: usize = 4096;
 pub const GRASS_CAP: u32 = 3 << 16;
 const CUBE_VERTS: u32 = 36;
 const BLADE_VERTS: u32 = 54;
-// Two DrawIndirect commands followed by the shared blade allocation count.
+// Two DrawIndirect commands followed by the blade and lighting job counts.
 // Starting the far draw at vertex 54 selects the single-box blade geometry.
-const GRASS_DRAW_ARGS: [u32; 9] = [BLADE_VERTS, 0, 0, 0, 18, 0, BLADE_VERTS, 0, 0];
+const GRASS_DRAW_ARGS: [u32; 10] = [BLADE_VERTS, 0, 0, 0, 18, 0, BLADE_VERTS, 0, 0, 0];
 /// Grass radius around the camera, metres.
 pub(crate) const GRASS_RADIUS_M: f32 = 18.0;
 const GRASS_RESCAN_M: f32 = 1.5;
@@ -113,6 +113,7 @@ pub struct Effects {
     emit_pipe: wgpu::ComputePipeline,
     update_pipe: wgpu::ComputePipeline,
     grass_pipe: wgpu::ComputePipeline,
+    light_pipe: wgpu::ComputePipeline,
     cube_pipe: wgpu::RenderPipeline,
     blade_pipe: wgpu::RenderPipeline,
     cbgl: wgpu::BindGroupLayout,
@@ -266,7 +267,8 @@ impl Effects {
         let emitters = buffer(device, "emitters", (MAX_EMITTERS * std::mem::size_of::<GpuEmitter>()) as u64, U::STORAGE | U::COPY_DST);
         let readback = if cfg!(test) { U::COPY_SRC } else { U::empty() };
         let args = buffer(device, "effects draw args", 16 + std::mem::size_of_val(&GRASS_DRAW_ARGS) as u64, U::STORAGE | U::INDIRECT | U::COPY_DST | readback);
-        let alive = buffer(device, "live particles", PARTICLE_CAP as u64 * 4, U::STORAGE);
+        // Two words per blade after the particle indices, without an extra storage binding.
+        let alive = buffer(device, "live particles and grass lighting jobs", u64::from(PARTICLE_CAP + 2 * GRASS_CAP) * 4, U::STORAGE);
         let params = buffer(device, "effects params", std::mem::size_of::<FxParams>() as u64, U::UNIFORM | U::COPY_DST);
         let columns = grass_columns(papinvox_core::res());
         let grass = buffer(device, "grass and column cache", u64::from(GRASS_CAP + columns * columns) * 16, U::STORAGE | readback);
@@ -274,6 +276,7 @@ impl Effects {
             emit_pipe,
             update_pipe,
             grass_pipe,
+            light_pipe: compute("fx_light_grass"),
             cube_pipe,
             blade_pipe,
             cbgl,
@@ -522,6 +525,8 @@ impl Effects {
             if scan {
                 cp.set_pipeline(&self.grass_pipe);
                 cp.dispatch_workgroups(n.div_ceil(8), n.div_ceil(8), 1);
+                cp.set_pipeline(&self.light_pipe);
+                cp.dispatch_workgroups(GRASS_CAP.div_ceil(64), 1, 1);
             }
         }
         if scan {
@@ -565,22 +570,24 @@ mod tests {
 
     /// Sort both indirect lists to compare roots, light, height and
     /// draw distance without depending on GPU invocation order.
-    fn blades(fx: &Effects, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[u32; 4]> {
+    fn blades(fx: &Effects, device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<[u32; 4]>, u32) {
         let bytes = u64::from(GRASS_CAP) * 16;
         let buffer = super::buffer(device, "blade readback", bytes + 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let mut enc = device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&fx.args, 0, &buffer, 0, 52);
+        enc.copy_buffer_to_buffer(&fx.args, 0, &buffer, 0, 56);
         enc.copy_buffer_to_buffer(&fx.grass, 0, &buffer, 64, bytes);
         queue.submit(Some(enc.finish()));
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::Maintain::Wait);
         let data = buffer.slice(..).get_mapped_range();
-        let args: &[u32] = bytemuck::cast_slice(&data[..52]);
+        let args: &[u32] = bytemuck::cast_slice(&data[..56]);
+        assert_eq!(args[5] + args[9], args[12].min(GRASS_CAP));
+        assert!(args[13] <= args[5] + args[9]);
         let all: &[[u32; 4]] = bytemuck::cast_slice(&data[64..]);
         let mut records = all[..args[5] as usize].to_vec();
         records.extend_from_slice(&all[all.len() - args[9] as usize..]);
         records.sort_unstable();
-        records
+        (records, args[13])
     }
 
     #[test]
@@ -613,7 +620,11 @@ mod tests {
             r.render(&device, &queue, &view, &cam, 1.5, &settings, 0);
             blades(&r.effects, &device, &queue)
         };
-        let dry = draw(&mut renderer, 42.);
+        let (dry, jobs) = draw(&mut renderer, 42.);
+        assert_eq!(jobs as usize, dry.len());
+        // Open ground and the ground beneath the ledge have opposite exposure signs.
+        assert!(dry.iter().any(|b| f32::from_bits(b[3]) > 0.));
+        assert!(dry.iter().any(|b| f32::from_bits(b[3]) < 0.));
         assert!(dry.len() > 1000);
         let mut dirty = vec![];
         for y in 1..4 {
@@ -625,9 +636,13 @@ mod tests {
             world.fill_box(IVec3::new(48, 8, 48), IVec3::new(72, 32, 56), mat);
             let up = grid.update(&world, &dirty);
             renderer.apply_upload_as(&device, &queue, &grid, &up, TerrainChange::Ground);
-            let patch = draw(&mut renderer, camera);
+            let (patch, refreshed) = draw(&mut renderer, camera);
             renderer.effects.terrain_changed_as(TerrainChange::Ground);
-            let full = draw(&mut renderer, camera);
+            let (full, jobs) = draw(&mut renderer, camera);
+            assert_eq!(jobs as usize, full.len());
+            if camera == 42. {
+                assert!(refreshed < jobs);
+            }
             assert_eq!(patch.len(), full.len());
             assert!(patch == full, "stale grass for material {mat}, camera {camera}");
             if mat == ids::PLANKS {
@@ -666,7 +681,8 @@ mod tests {
         let view = target.create_view(&Default::default());
         let cam = Camera::look_at(Vec3::new(42., 24., 44.), Vec3::new(60., 8., 60.), 65.);
         renderer.render(&device, &queue, &view, &cam, 1.5, &FrameSettings::default(), 0);
-        let all = blades(&renderer.effects, &device, &queue);
+        let (all, jobs) = blades(&renderer.effects, &device, &queue);
+        assert_eq!(jobs as usize, all.len());
         assert!(all.len() > 1000);
         let wet = |b: &&[u32; 4]| (50.0..70.0).contains(&f32::from_bits(b[0])) && (50.0..70.0).contains(&f32::from_bits(b[2]));
         assert_eq!(all.iter().filter(wet).count(), 0);
