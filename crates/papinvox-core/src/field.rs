@@ -84,6 +84,13 @@ pub fn terrain(m: MaterialId) -> bool {
     matches!(m, DIRT | GRASS | SAND | STONE | GRAVEL | MOSS | PATH | SANDSTONE | SNOW)
 }
 
+/// Cells a placed block may take over: open air and water (the water is
+/// displaced) and small soft plants (flowers, reeds, cattails, berries).
+/// Ground, rock, wood, leaves and built work are never overwritten.
+pub fn open_for_building(m: MaterialId) -> bool {
+    !crate::material::blocks_ray(m) || wildflower(m) || matches!(m, REED | CATTAIL | BERRY)
+}
+
 /// Longest sweep of the round brush in one stroke, in radii.
 pub const MAX_SWEEP: i32 = 4;
 

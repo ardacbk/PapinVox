@@ -602,3 +602,52 @@ fn missed_world_ticks_do_not_stretch_a_jump_or_repeat_edits() {
     assert_eq!(e.sim.tick, tick);
     assert!(e.history.is_empty());
 }
+
+/// A tree felled onto its crown is chopped from its side, low down, through
+/// the leaves; the chips it sheds stay on the ground.
+#[test]
+fn axe_chops_a_felled_log_through_its_leaves_and_chips_stay_up() {
+    let mut e = valley(false);
+    let top = IVec3::new(64, 17, 48);
+    e.equip_tool(Tool::Grove);
+    let aim = top.as_vec3() + Vec3::splat(0.5);
+    e.camera = Camera::look_at(aim + Vec3::new(0.02, 42.0, 0.02), aim, 68.0);
+    tap(&mut e, MouseButton::Left);
+    e.equip_tool(Tool::Axe);
+    let face = top.as_vec3() + Vec3::new(0.5, 6.5, 0.5);
+    e.camera = Camera::look_at(face - Vec3::X * 18.0, face, 68.0);
+    e.mouse(&mut (), MouseButton::Right, true);
+    for _ in 0..400 {
+        if e.sim.bodies.iter().any(|b| b.solid > 500) {
+            break;
+        }
+        e.step(&mut ());
+    }
+    e.mouse(&mut (), MouseButton::Right, false);
+    for _ in 0..900 {
+        e.step(&mut ());
+    }
+    let log = e.sim.bodies.iter().max_by_key(|b| b.solid).expect("a felled tree");
+    let mut wood: Vec<Vec3> = (0..log.dims.z)
+        .flat_map(|z| (0..log.dims.y).flat_map(move |y| (0..log.dims.x).map(move |x| IVec3::new(x, y, z))))
+        .filter(|&c| timber(log.get(c)))
+        .map(|c| log.to_world(c.as_vec3() + Vec3::splat(0.5)))
+        .collect();
+    wood.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let low = wood[wood.len() / 20];
+    let before = e.sim.bodies.iter().map(|b| b.solid).sum::<usize>();
+    for (eye, look) in [(low + Vec3::new(0., 3., -12.), low), (low + Vec3::new(0., 0.5, -8.), low), (low + Vec3::new(0., -0.8, -5.), low + Vec3::Y * 0.4)] {
+        e.camera = Camera::look_at(eye, look, 68.0);
+        assert!(e.timber_ahead().is_some(), "the blade must reach the log past its leaves");
+        for _ in 0..6 {
+            tap(&mut e, MouseButton::Right);
+            for _ in 0..30 {
+                e.step(&mut ());
+                for b in &e.sim.bodies {
+                    assert!(b.com_world().y > 17.0, "a piece sank into the ground: {} at {}", b.solid, b.com_world());
+                }
+            }
+        }
+    }
+    assert!(e.sim.bodies.iter().map(|b| b.solid).sum::<usize>() < before, "the blows cut wood");
+}

@@ -206,6 +206,8 @@ pub struct Counters {
     pub crumbled_cells: u64,
     /// Cells of bodies that fell below the kill plane.
     pub cells_lost: u64,
+    /// Bodies lifted back out of solid ground they had sunk into.
+    pub bodies_surfaced: u64,
     /// Solid placements refused because the water there had nowhere to go.
     pub rejected_no_room: u64,
     /// Worst single-tick time per phase (µs): writing edits, support search,
@@ -1095,6 +1097,7 @@ impl Sim {
                 self.splash();
                 self.rigid.step();
                 self.rigid.read_back(&mut self.bodies);
+                self.counters.bodies_surfaced += self.rigid.surface_buried(&self.world, &mut self.bodies) as u64;
                 let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();
                 self.counters.cells_lost += lost;
                 self.bodies.retain(|b| b.pos.y >= crate::physics::KILL_Y_CELLS);

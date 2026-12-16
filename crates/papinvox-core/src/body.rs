@@ -475,6 +475,12 @@ impl VoxelBody {
     /// Ray in world cells → first solid local cell (same half-open, direction-aware
     /// rules as the world DDA). `t` is in world cells (rotation keeps lengths).
     pub fn raycast(&self, o: Vec3, d: Vec3, max_t: f32) -> Option<BodyHit> {
+        self.raycast_where(o, d, max_t, blocks_ray)
+    }
+
+    /// Like [`Self::raycast`], stopping at the first cell whose material
+    /// `stop` accepts (a tool that goes through leaves, say).
+    pub fn raycast_where(&self, o: Vec3, d: Vec3, max_t: f32, stop: impl Fn(MaterialId) -> bool) -> Option<BodyHit> {
         let inv_rot = self.rot.inverse();
         let ol = inv_rot * (o - self.pos);
         let dl = inv_rot * d;
@@ -512,7 +518,7 @@ impl VoxelBody {
         }
         loop {
             let m = self.get(c);
-            if blocks_ray(m) {
+            if stop(m) {
                 return Some(BodyHit { t, local_cell: c, local_normal: n, normal: self.rot * n.as_vec3(), material: m });
             }
             let mut tm = Vec3::splat(f32::INFINITY);

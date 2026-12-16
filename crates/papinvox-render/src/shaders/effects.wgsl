@@ -308,6 +308,24 @@ fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool, cache: u
     append_blade(root, d, reach, hq, lit);
 }
 
+// A grass cell at the water's edge: water beside it at its own height or
+// just above. Blades there would stand on the water surface.
+fn shore_fine(c: vec3<i32>, dims: vec3<i32>) -> bool {
+    for (var i = 0; i < 4; i++) {
+        let d = select(select(vec3<i32>(0, 0, 1), vec3<i32>(0, 0, -1), i == 3), select(vec3<i32>(1, 0, 0), vec3<i32>(-1, 0, 0), i == 1), i < 2);
+        if (mat_at(c + d, dims, 0u) == MAT_WATER || mat_at(c + d + vec3<i32>(0, 1, 0), dims, 0u) == MAT_WATER) { return true; }
+    }
+    return false;
+}
+
+fn shore_lod(c: vec3<i32>) -> bool {
+    for (var i = 0; i < 4; i++) {
+        let d = select(select(vec3<i32>(0, 0, 1), vec3<i32>(0, 0, -1), i == 3), select(vec3<i32>(1, 0, 0), vec3<i32>(-1, 0, 0), i == 1), i < 2);
+        if (lod_mat(0, c + d) == MAT_WATER || lod_mat(0, c + d + vec3<i32>(0, 1, 0)) == MAT_WATER) { return true; }
+    }
+    return false;
+}
+
 // A column of the grass window past the fine grid, on the far land in fine
 // cells round the eye (level 0 when lod_head.y is 1): the same scan.
 fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, hq: u32, cache: u32) {
@@ -326,7 +344,7 @@ fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, hq: u32, cach
         if (e == 0u) { y = b.y * 8 - 1; open = true; continue; }
         let mat = lod_cell(0, e, c - b * 8);
         let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-        if (mat == MAT_GRASS && open) { emit_grass(vec3<f32>(base.x, f32(y + o.y + 1), base.y), d, reach, hq, true, cache); }
+        if (mat == MAT_GRASS && open && !shore_lod(c)) { emit_grass(vec3<f32>(base.x, f32(y + o.y + 1), base.y), d, reach, hq, true, cache); }
         open = through;
         if ((e & UNIFORM_BIT) != 0u) { y = b.y * 8 - 1; } else { y -= 1; }
     }
@@ -451,7 +469,7 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let mat = cell_mat(e, c - b * 8);
         let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-        if (mat == MAT_GRASS && open) { emit_grass(vec3<f32>(base.x, f32(y + 1), base.y), d, reach, hq, false, cache); }
+        if (mat == MAT_GRASS && open && !shore_fine(c, dims)) { emit_grass(vec3<f32>(base.x, f32(y + 1), base.y), d, reach, hq, false, cache); }
         open = through;
         if ((ge & UNIFORM_BIT) != 0u) { y = (b.y / 4) * 32 - 1; }
         else if ((e & UNIFORM_BIT) != 0u) { y = b.y * 8 - 1; }

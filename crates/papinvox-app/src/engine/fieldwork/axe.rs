@@ -32,16 +32,37 @@ impl Engine {
     }
 
     fn timber_along(&self, d: Vec3, reach: f32) -> Option<Timber> {
+        use papinvox_core::material::{blocks_ray, is_foliage};
         let o = self.camera.pos;
+        // The blade goes through leaves, as the player does: a tree felled
+        // onto its crown still shows its trunk to the axe from below.
+        let past_leaves = |g: &papinvox_core::raycast::GpuGrid| {
+            let mut t = 0.0;
+            for _ in 0..512 {
+                let h = g.raycast(o + d * t, d, 4096).hit()?;
+                if !is_foliage(h.material) {
+                    return Some(papinvox_core::raycast::Hit { t: t + h.t, ..h });
+                }
+                // leave the leaf cell and look on
+                let p = o + d * t;
+                let exit = (0..3).filter(|&a| d[a] != 0.0).map(|a| ((h.cell[a] + (d[a] > 0.0) as i32) as f32 - p[a]) / d[a]).fold(f32::INFINITY, f32::min);
+                t += exit.max(h.t) + 1e-3;
+                if t > reach {
+                    return None;
+                }
+            }
+            None
+        };
         let world = [Some(&self.grid), self.near.as_ref().map(|n| &n.grid)]
             .into_iter()
             .flatten()
-            .filter_map(|g| g.raycast(o, d, 4096).hit())
+            .filter_map(past_leaves)
             .min_by(|a, b| a.t.total_cmp(&b.t))
             .filter(|h| h.t <= reach);
         let limit = world.map_or(reach, |h| h.t);
         let bodies = self.sim.bodies.iter().enumerate();
-        let body = bodies.filter_map(|(i, b)| b.raycast(o, d, limit).map(|h| (i, h))).min_by(|a, b| a.1.t.total_cmp(&b.1.t));
+        let solid = |m| blocks_ray(m) && !is_foliage(m);
+        let body = bodies.filter_map(|(i, b)| b.raycast_where(o, d, limit, solid).map(|h| (i, h))).min_by(|a, b| a.1.t.total_cmp(&b.1.t));
         let hit = match (body, world) {
             (Some((i, h)), _) => {
                 let b = &self.sim.bodies[i];

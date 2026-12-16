@@ -1191,6 +1191,41 @@ impl Physics {
         }
     }
 
+    /// Bodies whose centre of mass sank into solid ground. The terrain
+    /// collider mirrors only the exposed skin, and a thin chip can slip
+    /// through it: it would fall out of the world, or sink again at once.
+    /// Such a body comes up to the first open pcell above and is laid to
+    /// rest there; a touch or an edit wakes it as usual. Returns how many.
+    pub fn surface_buried(&mut self, world: &World, bodies: &mut [VoxelBody]) -> u32 {
+        let r = crate::res();
+        let mut lifted = 0;
+        for b in bodies.iter_mut() {
+            if b.sleeping {
+                continue;
+            }
+            let Some(h) = self.handles.get(&b.id) else { continue };
+            let com = b.com_world();
+            let q = com.floor().as_ivec3().div_euclid(IVec3::splat(r));
+            if !self.mirrors(q * r) || !psolid(world, q, r) {
+                continue;
+            }
+            let Some(up) = (1..64).find(|&k| !psolid(world, q + IVec3::Y * k, r)) else { continue };
+            // the centre ends half a pcell into the open
+            b.pos.y += ((q.y + up) * r) as f32 + 0.5 * r as f32 - com.y;
+            b.prev_pos = b.pos;
+            b.linvel = Vec3::ZERO;
+            b.angvel = Vec3::ZERO;
+            b.sleeping = true;
+            let rb = &mut self.pw.bodies[h.rb];
+            rb.set_position(Pose::from_parts(b.pos * cell_m(), b.rot), false);
+            rb.set_linvel(Vec3::ZERO, false);
+            rb.set_angvel(Vec3::ZERO, false);
+            rb.sleep();
+            lifted += 1;
+        }
+        lifted
+    }
+
     /// Is this cell's brick mirrored into the terrain collider?
     pub fn mirrors(&self, p: IVec3) -> bool {
         self.bricks.contains(&key(p.div_euclid(IVec3::splat(BRICK * crate::res()))))

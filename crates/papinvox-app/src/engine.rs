@@ -1928,11 +1928,84 @@ impl Engine {
             return;
         }
         let shape = brush(if dig { h.cell } else { h.cell + h.normal * (r + 1) });
-        if !dig && (shape.contains(self.camera.pos.floor().as_ivec3()) || self.player.as_ref().is_some_and(|p| p.overlaps_shape(&shape))) {
-            return;
+        if dig {
+            self.edit(shape, material);
+        } else {
+            match self.placement(&shape, material) {
+                Ok(prefab) => {
+                    let (lo, hi) = shape.bounds();
+                    // The tick runs the same check on the stamp's box: say
+                    // so here rather than lose the placement without a word.
+                    if !self.sim.water.can_fill(&self.sim.world, &EditShape::Box { min: lo, max: hi }) {
+                        self.status = self.ui_text("No room for the water here").into();
+                        return;
+                    }
+                    self.effects.place(&self.sim.world, &shape, material);
+                    self.builtin_sound(Sound::Place, Some((lo + hi).as_vec3() * 0.5), 0.8);
+                    let op_id = self.next_op();
+                    self.sim.submit(Command::Stamp { op_id, at: lo, prefab: Arc::new(prefab) });
+                    self.history.push(op_id);
+                }
+                Err(why) => {
+                    self.status = self.ui_text(why).into();
+                    return;
+                }
+            }
         }
-        self.edit(shape, material);
         self.brush_pulse = Some((self.sim.tick, dig));
+    }
+
+    /// The cells of `shape` a placement of `material` may fill, as a stamp
+    /// at the shape's lower corner: open air, water and small plants
+    /// ([`papinvox_core::field::open_for_building`]). Ground and built work
+    /// inside the brush stay as they are, and the cells the player and the
+    /// eye take are left open instead of refusing the whole placement.
+    pub fn placement(&self, shape: &EditShape, material: MaterialId) -> Result<Prefab, &'static str> {
+        use papinvox_core::field::open_for_building;
+        use papinvox_core::world::cell_index_in_brick;
+        let (lo, hi) = shape.bounds();
+        let mut prefab = Prefab::new(hi - lo);
+        let eye = self.camera.pos.floor().as_ivec3();
+        let body = self.player.as_ref().map(Player::occupied_bounds);
+        let taken = |p: IVec3| p == eye || body.is_some_and(|(a, b)| p.cmpge(a).all() && p.cmplt(b).all());
+        let (mut filled, mut blocked) = (false, false);
+        let (a, c) = (lo.div_euclid(IVec3::splat(BRICK)), (hi - IVec3::ONE).div_euclid(IVec3::splat(BRICK)));
+        for bz in a.z..=c.z {
+            for by in a.y..=c.y {
+                for bx in a.x..=c.x {
+                    let k = IVec3::new(bx, by, bz);
+                    let brick = self.site_brick(k).ok_or("Waiting for terrain")?;
+                    if let papinvox_core::world::Brick::Uniform(m) = brick {
+                        if !open_for_building(*m) {
+                            continue;
+                        }
+                    }
+                    let o = k * BRICK;
+                    let (from, to) = (lo.max(o), hi.min(o + IVec3::splat(BRICK)));
+                    for z in from.z..to.z {
+                        for y in from.y..to.y {
+                            for x in from.x..to.x {
+                                let p = IVec3::new(x, y, z);
+                                if !shape.contains(p) || !open_for_building(brick.get(cell_index_in_brick(p))) {
+                                    continue;
+                                }
+                                if taken(p) {
+                                    blocked = true;
+                                } else {
+                                    prefab.set(p - lo, material);
+                                    filled = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match (filled, blocked) {
+            (true, _) => Ok(prefab),
+            (false, true) => Err("Step back to build here"),
+            (false, false) => Err("No room to build here"),
+        }
     }
 
     /// Pick up the loose piece under the crosshair (within 3.5 m), or lift

@@ -1300,6 +1300,51 @@ mod tests {
         assert!(e.history.is_empty());
     }
 
+    /// A round brush against a step and a flower fills the open cells and
+    /// the flower but never the step, and the player's own cells stay open.
+    #[test]
+    fn placing_fills_open_cells_and_never_the_ground() {
+        use papinvox_core::player::Player;
+        let mut e = scene();
+        e.sim.world.fill_box(IVec3::new(18, 5, 10), IVec3::new(32, 9, 32), ids::DIRT);
+        e.sim.world.fill_box(IVec3::new(15, 5, 16), IVec3::new(16, 7, 17), ids::FLOWER_RED);
+        e.step(&mut ());
+        let before: Vec<_> = (0..32 * 16 * 32).map(|i| IVec3::new(i % 32, (i / 32) % 16, i / 512)).map(|p| (p, e.sim.world.material(p))).collect();
+        e.camera = Camera::look_at(Vec3::new(16.5, 16.0, 16.5), Vec3::new(16.5, 4.0, 16.6), 60.0);
+        e.menu.tool = Tool::Build;
+        e.controls.materials = vec![ids::STONE];
+        e.controls.brush = 3;
+        e.apply_equipped(false);
+        e.step(&mut ());
+        let mut placed = 0;
+        for (p, m) in before {
+            let now = e.sim.world.material(p);
+            if now != m {
+                assert!(papinvox_core::field::open_for_building(m), "overwrote {m} at {p}");
+                assert_eq!(now, ids::STONE);
+                placed += 1;
+            }
+        }
+        assert!(placed > 20, "{placed} cells, {}", e.status);
+        assert_ne!(e.sim.world.material(IVec3::new(15, 5, 16)), ids::FLOWER_RED, "the flower gives way");
+        // standing where the brush lands: the rest is built around the player
+        assert!(e.undo_last());
+        e.step(&mut ());
+        let mut pl = Player::new(Vec3::new(16.5, 8.0, 16.5));
+        pl.on_ground = true;
+        let (lo, hi) = pl.occupied_bounds();
+        e.player = Some(pl);
+        let shape = EditShape::Sphere { center: IVec3::new(16, 8, 16), radius: 3.5 };
+        let prefab = e.placement(&shape, ids::STONE).expect("built around the player");
+        let corner = shape.bounds().0;
+        for (p, _) in prefab.cells_at(corner) {
+            assert!(!(p.cmpge(lo).all() && p.cmplt(hi).all()), "built into the player at {p}");
+        }
+        // nothing but the player's cells: say so instead of doing nothing
+        let inside = EditShape::Cell(lo);
+        assert_eq!(e.placement(&inside, ids::STONE).err(), Some("Step back to build here"));
+    }
+
     #[test]
     fn right_stamp_drops_a_body_and_rejects_a_second_copy_inside_it() {
         let mut e = scene();
