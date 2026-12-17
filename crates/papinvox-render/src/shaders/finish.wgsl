@@ -259,11 +259,19 @@ fn cell_tilt(cell: vec3<f32>, n: vec3<f32>, amount: f32) -> vec3<f32> {
     return normalize(n + (v - n * dot(v, n)) * amount);
 }
 
-// The mirror rays of a tile of pixels are gathered first and then shared out
-// among its invocations, so the GPU traces them side by side however few of
-// the pixels need one. A faint image (a window looked at straight on gives
-// back a twelfth of the light) is traced for one pixel in four, another one
-// each frame, and lent to the three beside it.
+// A faint mirror image (a window looked at straight on gives back a twelfth
+// of the light) is traced for one pixel in four, another one each frame, and
+// lent to the three beside it. Those rays are traced by a pass of their own
+// (finish_lend), one invocation a square, before the one that finishes the
+// pixels: traced among the rest of the finish, few of a tile's invocations
+// had a ray and the others waited for them.
+@group(0) @binding(39) var<storage, read_write> far: array<vec4<u32>>;
+// Below this share of the light a pane's mirror image is faint.
+const FAINT: f32 = 0.3;
+
+// The rays the pixels of a tile need of their own are gathered first and then
+// shared out among its invocations, so the GPU traces them side by side
+// however few of the pixels need one.
 struct MirrorRay {
     x: f32,
     y: f32,
@@ -276,10 +284,12 @@ const NO_MIRROR: u32 = 0xFFFFu;
 var<workgroup> mirror_count: atomic<u32>;
 var<workgroup> mirror_rays: array<MirrorRay, 400>;
 var<workgroup> mirror_light: array<vec2<u32>, 400>;
-// For both panes of the pixel that traces for its square: how far it is and
-// its face and ray (NO_MIRROR: none).
+// For both panes of the pixel that lends to its square: how far it is and
+// its face and ray (NO_MIRROR: none; from MIRRORS on: the faint image
+// finish_lend traced, in lent_light).
 var<workgroup> lent_t: array<f32, 128>;
 var<workgroup> lent_ray: array<u32, 128>;
+var<workgroup> lent_light: array<vec2<u32>, 128>;
 // The light caught in both panes when they are frosted, and what it takes to
 // work it out: the pixel, the pane's place along its ray and how far the ray
 // goes in it.
@@ -318,8 +328,13 @@ fn ask_mirror(p: vec3<f32>, d: vec3<f32>, rough: f32, rays: bool, pixel: u32) ->
 }
 
 fn mirrored(i: u32) -> vec3<f32> {
-    if (i >= MIRRORS) { return vec3<f32>(0.0); }
-    let v = mirror_light[i];
+    if (i >= MIRRORS + 128u) { return vec3<f32>(0.0); }
+    var v: vec2<u32>;
+    if (i >= MIRRORS) {
+        v = lent_light[i - MIRRORS];
+    } else {
+        v = mirror_light[i];
+    }
     return vec3<f32>(unpack2x16float(v.x), unpack2x16float(v.y).x);
 }
 
@@ -349,6 +364,100 @@ fn same_pane(lent: u32, lent_at: f32, face: u32, t: f32) -> bool {
     return (lent >> 16u) == face && abs(lent_at - t) < 0.03 * t + 1.0;
 }
 
+// The panes on the camera's ray, for finish_lend: the two in front, how far
+// and which way each faces, and the ray that shows its mirror image. (finish
+// walks them the same way, and finishes the pixel on the way.)
+struct Walk {
+    t: vec2<f32>,
+    face: vec2<u32>,
+    ray_p: array<vec3<f32>, 2>,
+    ray_d: array<vec3<f32>, 2>,
+    rough: vec2<f32>,
+    asks: vec2<bool>,
+    shadows: vec2<bool>,
+};
+
+var<private> w: Walk;
+
+// Into `w`.
+fn walk_panes(o: vec3<f32>, dir: vec3<f32>, g0: vec4<u32>, depth: vec4<f32>, fx_t: f32, px: vec2<u32>) {
+    let max_steps = u32(P.grid_dims.w);
+    let dm = f32(max(P.resolution.w, 1u));
+    let spread = 2.0 * P.cam_pos.w / f32(P.resolution.y);
+    let span = unpack2x16float(g0.w);
+    let t_end = min(min(depth.y, fx_t), span.y);
+    var from_t = span.x;
+    var out_t = -INF;
+    var left = vec3<f32>(1.0);
+    for (var i = 0; i < 4; i++) {
+        if (from_t >= t_end) { break; }
+        let p = next_pane(o, dir, from_t, t_end, max_steps);
+        if (!p.hit || p.t >= t_end) { break; }
+        let frost = palette[256u + p.m].w;
+        var f = 0.0;
+        if (p.t > out_t + 0.05 && p.t < depth.x && any(p.normal != vec3<i32>(0))) {
+            var scale = 1.0;
+            if (p.lvl >= 0) { scale = lod_scale(p.lvl); }
+            let n = cell_tilt(vec3<f32>(p.cell), p.n, (0.004 + 0.05 * frost) * (1.0 - smoothstep(0.7, 2.0, p.t * spread / scale)));
+            let one = fresnel(0.04, -dot(dir, n));
+            f = 2.0 * one / (1.0 + one);
+            if (i < 2) {
+                w.t[i] = p.t;
+                let side = vec3<u32>(p.normal + vec3<i32>(1));
+                w.face[i] = side.x | (side.y << 2u) | (side.z << 4u) | select(0u, 64u, p.body >= 0);
+                w.ray_p[i] = o + dir * p.t + p.n * 0.02;
+                w.ray_d[i] = mirror_dir(dir, n, 0.55 * frost, px);
+                w.rough[i] = 0.5 * frost;
+                let much = f * max(left.r, max(left.g, left.b));
+                let again = i == 1 && much < 0.15 && w.face[0] == w.face[1];
+                w.asks[i] = much > 0.005 && !again;
+                w.shadows[i] = i == 0 && f > 0.15 && p.t < 60.0 * dm;
+            }
+        }
+        left *= glass_clear(p.m, p.through) * ((1.0 - f) * (1.0 - 0.35 * frost));
+        out_t = p.t + p.through;
+        from_t = out_t + 0.005;
+    }
+}
+
+// The pixel of its square whose rays are lent out this frame.
+fn lending_turn() -> vec2<u32> {
+    return vec2<u32>(P.resolution.z & 1u, ((P.resolution.z >> 1u) ^ P.resolution.z) & 1u);
+}
+
+// The faint mirror images of both panes of the pixel that lends to its
+// square, into `far`: how far the pane is, its face, the light.
+@compute @workgroup_size(8, 8, 1)
+fn finish_lend(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = P.resolution.xy;
+    let half = (res + 1u) / 2u;
+    if (any(gid.xy >= half)) { return; }
+    let slot = (gid.y * half.x + gid.x) * 2u;
+    let px = gid.xy * 2u + lending_turn();
+    var out = array<vec4<u32>, 2>(vec4<u32>(0u, 0xFFFFFFFFu, 0u, 0u), vec4<u32>(0u, 0xFFFFFFFFu, 0u, 0u));
+    let gi = (px.y * res.x + px.x) * 2u;
+    // (most squares have no glass: they write that they lend nothing)
+    let g1z = select(HIT_DONE, hits[gi + 1u].z, HAS_GLASS && all(px < res));
+    if (g1z != HIT_DONE && ((g1z >> 28u) & 1u) != 0u) {
+        let g0 = hits[gi];
+        let depth = textureLoad(depth_in, vec2<i32>(px), 0);
+        if (depth.x >= 0.0) {
+            let o = P.cam_pos.xyz;
+            let dir = view_direction(px, P.jitter.xy);
+            let z = textureLoad(fx_depth, vec2<i32>(px), 0);
+            let fx_t = select(INF, FX_NEAR / max(z * dot(dir, P.cam_fwd.xyz), 1e-12), z > 0.0);
+            walk_panes(o, dir, g0, depth, fx_t, px);
+            for (var i = 0u; i < 2u; i++) {
+                if (!w.asks[i]) { continue; }
+                let c = min(mirror(w.ray_p[i], w.ray_d[i], w.rough[i], w.shadows[i], px, u32(P.grid_dims.w)), vec3<f32>(60000.0));
+                out[i] = vec4<u32>(bitcast<u32>(w.t[i]), w.face[i] << 16u, pack2x16float(c.rg), pack2x16float(vec2<f32>(c.b, 0.0)));
+            }
+        }
+    }
+    far[slot] = out[0];
+    far[slot + 1u] = out[1];
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) tile: vec3<u32>) {
     let res = P.resolution.xy;
@@ -375,8 +484,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
     let dm = f32(max(P.resolution.w, 1u));
     let spread = 2.0 * P.cam_pos.w / f32(res.y); // pixel size at one cell
     // the pixel of its square whose rays are lent out this frame
-    let turn = vec2<u32>(P.resolution.z & 1u, ((P.resolution.z >> 1u) ^ P.resolution.z) & 1u);
-    let lender = all((lid.xy & vec2<u32>(1u)) == turn);
+    let lender = all((lid.xy & vec2<u32>(1u)) == lending_turn());
     let square = ((lid.y / 2u) * 8u + lid.x / 2u) * 2u;
     var fx_t = INF;
     var col = vec3<f32>(0.0);
@@ -479,7 +587,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
                     // in line with the first shows the same image again)
                     again = i == 1 && much < 0.15 && pane_face[0] == pane_face[1];
                     asks[i] = much > 0.005 && !again;
-                    if (asks[i] && (much > 0.3 || lender)) {
+                    if (asks[i] && much > FAINT) {
                         pane_ray[i] = ask_mirror(own_p[i], own_d[i], own_rough[i], i == 0 && f > 0.15 && p.t < 60.0 * dm, pixel);
                         asks[i] = false;
                     }
@@ -506,9 +614,18 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
         }
     }
     if (lender) {
+        // what finish_lend traced for the square, from this pixel
+        let sq = ((gid.y / 2u) * ((res.x + 1u) / 2u) + gid.x / 2u) * 2u;
         for (var i = 0u; i < 2u; i++) {
+            let v = far[sq + i];
+            var ray = pane_ray[i];
+            if (ray == NO_MIRROR && same_pane(v.y, bitcast<f32>(v.x), pane_face[i], pane_t[i])) {
+                ray = MIRRORS + square + i;
+                lent_light[square + i] = v.zw;
+                asks[i] = false;
+            }
             lent_t[square + i] = pane_t[i];
-            lent_ray[square + i] = pane_ray[i] | (pane_face[i] << 16u);
+            lent_ray[square + i] = ray | (pane_face[i] << 16u);
             lent_glow[square + i] = vec2<u32>(0u);
         }
     }
@@ -516,7 +633,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
     for (var i = 0u; i < 2u; i++) {
         if (!asks[i]) { continue; }
         let lent = lent_ray[square + i];
-        if ((lent & 0xFFFFu) < MIRRORS && same_pane(lent, lent_t[square + i], pane_face[i], pane_t[i])) {
+        if ((lent & 0xFFFFu) != NO_MIRROR && same_pane(lent, lent_t[square + i], pane_face[i], pane_t[i])) {
             pane_ray[i] = lent & 0xFFFFu;
         } else {
             pane_ray[i] = ask_mirror(own_p[i], own_d[i], own_rough[i], false, pixel);

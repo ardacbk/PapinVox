@@ -1866,6 +1866,165 @@ fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
     b.prims
 }
 
+/// Trees that grow up from a planted sapling (see [`grown`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Grown {
+    /// A cherry in blossom.
+    Cherry,
+    Pine,
+    Birch,
+    /// A maple in copper leaf.
+    Copper,
+    /// A broad-leaved tree in lime leaf.
+    Lime,
+}
+
+impl Grown {
+    pub const ALL: [Grown; 5] = [Grown::Cherry, Grown::Pine, Grown::Birch, Grown::Copper, Grown::Lime];
+}
+
+/// A grown tree's cells, as runs along x (start relative to the base,
+/// length, material), ordered by row: by y, then z, then x.
+#[derive(Debug)]
+pub struct GrownTree {
+    pub runs: Vec<(IVec3, u32, MaterialId)>,
+    /// The box round it, relative to the base.
+    pub lo: IVec3,
+    pub hi: IVec3,
+}
+
+impl GrownTree {
+    /// The runs in rows `lo..hi` (cells above the base).
+    pub fn rows(&self, lo: i32, hi: i32) -> &[(IVec3, u32, MaterialId)] {
+        let a = self.runs.partition_point(|r| r.0.y < lo);
+        let b = self.runs.partition_point(|r| r.0.y < hi);
+        &self.runs[a..b.max(a)]
+    }
+
+    /// Cells in it.
+    pub fn cells(&self) -> usize {
+        self.runs.iter().map(|r| r.1 as usize).sum()
+    }
+}
+
+type GrownKey = (Grown, u32, i32);
+
+fn grown_cache() -> &'static std::sync::Mutex<std::collections::HashMap<GrownKey, std::sync::Arc<GrownTree>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<GrownKey, std::sync::Arc<GrownTree>>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The tree of `kind` that grows from a planted sapling, as the landscape
+/// grows them, its base at the origin, in cells of `res`; `seed` picks its
+/// shape, the roots reach below the base. Drawing one takes a fraction of
+/// a second: the last few drawn are kept, and [`grown_ready`] draws one
+/// ahead on another thread.
+pub fn grown(kind: Grown, seed: u32, res: i32) -> std::sync::Arc<GrownTree> {
+    let key = (kind, seed, res);
+    if let Some(t) = grown_cache().lock().unwrap().get(&key) {
+        return t.clone();
+    }
+    let tree = std::sync::Arc::new(draw_grown(kind, seed, res));
+    let mut cache = grown_cache().lock().unwrap();
+    if cache.len() >= 12 {
+        let old = *cache.keys().next().unwrap();
+        cache.remove(&old);
+    }
+    cache.insert(key, tree.clone());
+    tree
+}
+
+/// The tree [`grown`] gives, if it is drawn already; else it starts
+/// drawing it on another thread (once) and says `None`.
+pub fn grown_ready(kind: Grown, seed: u32, res: i32) -> Option<std::sync::Arc<GrownTree>> {
+    static DRAWING: std::sync::Mutex<Vec<GrownKey>> = std::sync::Mutex::new(Vec::new());
+    let key = (kind, seed, res);
+    if let Some(t) = grown_cache().lock().unwrap().get(&key) {
+        return Some(t.clone());
+    }
+    let mut drawing = DRAWING.lock().unwrap();
+    if !drawing.contains(&key) {
+        drawing.push(key);
+        std::thread::spawn(move || {
+            grown(kind, seed, res);
+            DRAWING.lock().unwrap().retain(|k| *k != key);
+        });
+    }
+    None
+}
+
+fn draw_grown(kind: Grown, seed: u32, res: i32) -> GrownTree {
+    // the broad crowns a size smaller than the landscape's old trees: a
+    // planted tree in its prime, not a veteran
+    let scale = match kind {
+        Grown::Copper | Grown::Lime => 0.72,
+        Grown::Birch => 1.15,
+        _ => 1.0,
+    };
+    let mut b = Builder { prims: vec![], m: 10.0 * res as f32 * scale, seed: 0, bare: false };
+    let tag = kind as u32;
+    let mut rng = Rng::new(hash2(0x6E0_57A6 ^ tag, seed as i32, 7) as u64);
+    b.begin(hash2(0x05EE_D6E0 ^ tag, seed as i32, 3));
+    let base = Vec3::new(0.5, 0.0, 0.5);
+    match kind {
+        Grown::Cherry => cherry(&mut b, &mut rng, base, 0.35),
+        Grown::Pine => pine(&mut b, &mut rng, base, 0.2),
+        Grown::Birch => birch(&mut b, &mut rng, base, 0.2),
+        Grown::Copper => {
+            let form = if seed % 3 == 1 { MapleForm::Forked } else { MapleForm::Upright };
+            maple(&mut b, &mut rng, base, LEAVES_COPPER, 0.2, form)
+        }
+        Grown::Lime => oak(&mut b, &mut rng, base, 0.2, None, LEAVES_LIME),
+    }
+    let prims = b.prims;
+    let lo = prims.iter().fold(IVec3::MAX, |a, p| a.min(p.lo));
+    let hi = prims.iter().fold(IVec3::MIN, |a, p| a.max(p.hi));
+    // drawn a tile at a time (the box is mostly air)
+    const TILE: i32 = 64;
+    let tiles = (hi - lo + IVec3::splat(TILE - 1)) / TILE;
+    let mut runs = vec![];
+    for tz in 0..tiles.z {
+        for ty in 0..tiles.y {
+            for tx in 0..tiles.x {
+                let t0 = lo + IVec3::new(tx, ty, tz) * TILE;
+                let t1 = (t0 + IVec3::splat(TILE)).min(hi);
+                let mut part = crate::prefab::Prefab::new(t1 - t0);
+                for pr in &prims {
+                    let (a, z) = (pr.lo.max(t0), pr.hi.min(t1));
+                    if a.cmpge(z).any() {
+                        continue;
+                    }
+                    pr.cover(a, z, |q, m| {
+                        let l = q - t0;
+                        let ok = match pr.rule {
+                            Rule::Solid => true,
+                            Rule::Fill => part.get(l) == AIR_ID,
+                            Rule::Reed => !matches!(part.get(l), LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE),
+                        };
+                        if ok {
+                            part.set(l, m);
+                        }
+                    });
+                }
+                runs.extend(part.spans(t0));
+            }
+        }
+    }
+    runs.sort_unstable_by_key(|r| (r.0.y, r.0.z, r.0.x));
+    // runs cut at tile edges join up again
+    let mut joined: Vec<(IVec3, u32, MaterialId)> = Vec::with_capacity(runs.len());
+    for r in runs {
+        if let Some(last) = joined.last_mut() {
+            if last.2 == r.2 && last.0.y == r.0.y && last.0.z == r.0.z && last.0.x + last.1 as i32 == r.0.x {
+                last.1 += r.1;
+                continue;
+            }
+        }
+        joined.push(r);
+    }
+    GrownTree { runs: joined, lo, hi }
+}
+
 /// Cells of a box while a far tree is drawn (8³ bricks, the all-air ones
 /// not stored: a broad crown's box at 2.5 cm is 60 million cells, mostly
 /// air).
@@ -2105,6 +2264,27 @@ mod tests {
             }
             assert!(n > 0);
         }
+    }
+
+    #[test]
+    fn grown_trees_stand_tall_on_their_trunk_in_rows() {
+        let res = 4;
+        for kind in [Grown::Cherry, Grown::Pine, Grown::Birch, Grown::Copper, Grown::Lime] {
+            let t = std::time::Instant::now();
+            let tree = draw_grown(kind, 7, res);
+            let ms = t.elapsed().as_secs_f32() * 1e3;
+            eprintln!("{kind:?}: {} m tall, {} cells in {} runs, {ms:.0} ms", tree.hi.y as f32 / (10 * res) as f32, tree.cells(), tree.runs.len());
+            assert!(tree.runs.windows(2).all(|w| (w[0].0.y, w[0].0.z, w[0].0.x) < (w[1].0.y, w[1].0.z, w[1].0.x)));
+            let foot =
+                tree.rows(2, 3).iter().any(|r| r.0.z == 0 && r.0.x <= 0 && r.0.x + r.1 as i32 > 0 && matches!(r.2, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE));
+            assert!(foot, "{kind:?} stands on its trunk");
+            assert!(tree.hi.y as f32 > 2.5 * (10 * res) as f32, "{kind:?} is a grown tree");
+            let rows: usize = (tree.lo.y..tree.hi.y).step_by(16).map(|y| tree.rows(y, y + 16).len()).sum();
+            assert_eq!(rows, tree.runs.len(), "the rows cover it");
+        }
+        let a = grown(Grown::Birch, 1, 2);
+        assert!(std::sync::Arc::ptr_eq(&a, &grown(Grown::Birch, 1, 2)), "kept");
+        assert_eq!(a.runs, draw_grown(Grown::Birch, 1, 2).runs, "the same every time");
     }
 
     #[test]

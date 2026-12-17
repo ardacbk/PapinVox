@@ -48,6 +48,9 @@ pub struct FrameSettings {
     pub snow: [f32; 3],
     /// How much leaves and grass sway in the wind, 0..1.
     pub sway: f32,
+    /// A tint creeping in from the edges of the view (frost when cold):
+    /// colour and reach, 0 (none) to 1.
+    pub edge: [f32; 4],
     /// An object to outline (the one under the crosshair).
     pub highlight: Option<Highlight>,
 }
@@ -128,6 +131,7 @@ impl Default for FrameSettings {
             rain: 0.0,
             snow: [0.; 3],
             sway: 1.0,
+            edge: [0.0; 4],
             highlight: None,
         }
     }

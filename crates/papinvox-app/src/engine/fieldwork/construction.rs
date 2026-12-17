@@ -306,7 +306,7 @@ impl Engine {
                         self.status = "Plant on natural ground".into();
                         return;
                     }
-                    tree(if left { self.field.planted } else { 1 }, r, (cell.x ^ cell.z).rem_euclid(4))
+                    tree(if left { self.field.planted } else { 1 }, self.field.sapling.unwrap_or(r), (cell.x ^ cell.z).rem_euclid(4))
                 } else {
                     let lamp = Self::lantern_plan(r);
                     if left {
@@ -349,6 +349,10 @@ impl Engine {
         let mark = self.history.len();
         for (at, prefab) in parts {
             let op_id = self.next_op();
+            if tool == Tool::Grove {
+                let (kind, size) = (if left { self.field.planted } else { 1 }, self.field.sapling.unwrap_or(r));
+                self.field.plantings.push(Planting { op_id, ground: cell, at, kind, size, turn: (cell.x ^ cell.z).rem_euclid(4) });
+            }
             self.sim.submit(Command::Stamp { op_id, at, prefab });
             self.history.push(op_id);
         }

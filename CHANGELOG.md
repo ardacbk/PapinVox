@@ -8,6 +8,23 @@ until then, anything may change between commits.
 
 ### Added
 
+- Saplings that grow: `Engine::set_sapling_size` plants the grove tool's
+  trees small (`young_tree`) and reports each one (`take_plantings`,
+  `Planting`); `Engine::grow` turns a young tree into a larger one and
+  `Engine::grow_tree` into a full tree of its kind, which grows from the
+  roots up a slice of rows a tick round whatever was built beside it
+  (`Command::Grow`, `Growth`, recorded and replayed like any command).
+  The full trees are drawn once per kind and seed on another thread and
+  kept as sorted runs (`flora::grown`, `grown_ready`, `GrownTree`,
+  `Grown`); `World::runs_where` keeps only the runs that meet a condition
+  on what is there. A growth tick costs 2.7 ms in the median at 2.5 cm
+  and under 12 ms in all but one tick of 230 (26 ms), from 259 ms when
+  whole trees were stamped at once.
+- Needs and their feel for a game: `Engine::set_gauge` (`Gauge`: an icon
+  and a bar over the counters, edged in coral when short),
+  `Engine::set_edge_tint` (`FrameSettings::edge`: frost or heat creeping
+  in from the corners of the view, rounded and grainy, darker at night)
+  and `Engine::set_veil` (a fade over everything, for sleep or a faint).
 - A ledger of what the player gathers and spends: `Sim::taken` per step
   (digging, building, taking down, undo, the trunk of a felled tree),
   summed for the game by `Engine::take_harvest`. `Engine::set_supply`
@@ -18,6 +35,10 @@ until then, anything may change between commits.
   sliding out beside them.
 
 - Glass (`MaterialDef::glass`, `Finish::Glass`): clear, tinted or frosted.
+  The faint mirror images of panes are traced in a pass of their own, one
+  ray for four pixels at full occupancy (`finish_lend`): two panes over the
+  whole view went from 12.5 to 7.3 ms of glass work and a pane seen at a
+  slant from 6.4 to 4.4 ms (RTX 3050 Ti Laptop, 1440x810).
   What is behind shows through in its colour, the sun shines through it and
   leaves that colour on the floor, and it mirrors at a slant.
 - Polished stone and metal (`MaterialDef::polished`, `Finish::Polished`)

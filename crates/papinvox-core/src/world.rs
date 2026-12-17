@@ -1018,6 +1018,63 @@ impl World {
         }
     }
 
+    /// The parts of `runs` (start, length along x, material) where
+    /// `keep(material in the world, the run's material)` holds, in order;
+    /// unloaded chunks are left out. Empty and uniform bricks are decided
+    /// a brick row at a time, so a large write into open air costs about as
+    /// much as the write itself.
+    pub fn runs_where(&self, runs: &[(IVec3, u32, MaterialId)], keep: impl Fn(MaterialId, MaterialId) -> bool) -> Vec<(IVec3, u32, MaterialId)> {
+        let mut out: Vec<(IVec3, u32, MaterialId)> = Vec::with_capacity(runs.len());
+        let mut push = |p: IVec3, n: u32, m: MaterialId| {
+            if let Some((q, k, w)) = out.last_mut() {
+                if *w == m && q.y == p.y && q.z == p.z && q.x + *k as i32 == p.x {
+                    *k += n;
+                    return;
+                }
+            }
+            out.push((p, n, m));
+        };
+        let mut cached: Option<(IVec3, Option<&Chunk>)> = None;
+        for &(start, n, m) in runs {
+            let end = start.x + n as i32;
+            let mut x = start.x;
+            while x < end {
+                let p = IVec3::new(x, start.y, start.z);
+                let (c, l) = split_cell(p);
+                // to the end of this brick's row, or of the run
+                let stop = (x - (l.x & (BRICK - 1)) + BRICK).min(end);
+                let ch = match cached {
+                    Some((k, ch)) if k == c => ch,
+                    _ => {
+                        let ch = self.chunks.get(&c);
+                        cached = Some((c, ch));
+                        ch
+                    }
+                };
+                if let Some(ch) = ch {
+                    let b = ch.brick(brick_slot(l));
+                    match b {
+                        Brick::Empty | Brick::Uniform(_) => {
+                            if keep(b.get(0), m) {
+                                push(p, (stop - x) as u32, m);
+                            }
+                        }
+                        _ => {
+                            let i0 = cell_index_in_brick(l);
+                            for k in 0..stop - x {
+                                if keep(b.get(i0 + k as usize), m) {
+                                    push(p + IVec3::X * k, 1, m);
+                                }
+                            }
+                        }
+                    }
+                }
+                x = stop;
+            }
+        }
+        out
+    }
+
     /// Material at a cell; unloaded reads as air.
     #[inline]
     pub fn material(&self, p: IVec3) -> MaterialId {

@@ -26,6 +26,14 @@ pub(super) struct Edits {
 }
 
 impl Edits {
+    /// Drop `op` from every gesture: it can no longer be undone.
+    pub(super) fn forget(&mut self, op: u64) {
+        self.groups.remove(&op);
+        for ops in self.groups.values_mut() {
+            ops.retain(|&o| o != op);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }

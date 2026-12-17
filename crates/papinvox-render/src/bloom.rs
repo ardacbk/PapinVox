@@ -86,7 +86,7 @@ impl Bloom {
         };
         let strength = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bloom strength"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -159,11 +159,13 @@ impl Bloom {
         }));
     }
 
-    /// How much bloom the blit adds (0: none, the chain need not run), and
-    /// how much it sharpens (0: not at all; an upscaled image).
-    pub fn set_composite(&self, queue: &wgpu::Queue, strength: f32, exposure: f32, sharpen: f32) {
+    /// How much bloom the blit adds (0: none, the chain need not run), how
+    /// much it sharpens (0: not at all; an upscaled image) and the tint at
+    /// the edges of the view (rgb and reach, 0: none).
+    pub fn set_composite(&self, queue: &wgpu::Queue, strength: f32, exposure: f32, sharpen: f32, edge: [f32; 4]) {
         // the chain sums one blurred copy per level
-        queue.write_buffer(&self.strength, 0, bytemuck::cast_slice(&[strength / LEVELS as f32, exposure, sharpen, 0.0]));
+        let [r, g, b, a] = edge;
+        queue.write_buffer(&self.strength, 0, bytemuck::cast_slice(&[strength / LEVELS as f32, exposure, sharpen, 0.0, r, g, b, a.clamp(0.0, 1.0)]));
     }
 
     pub fn run(&self, cp: &mut wgpu::ComputePass<'_>, taa: Option<usize>) {

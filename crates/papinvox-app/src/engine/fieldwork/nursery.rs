@@ -3,6 +3,7 @@
 use super::construction::TREES;
 use super::*;
 use ids::{AIR, *};
+use papinvox_core::sim::Growth;
 
 // Work on a five-centimetre lattice for stepped tips and knotty limbs.
 // Each block is expanded without smoothing on the final voxel grid.
@@ -146,6 +147,132 @@ impl Sapling {
             }
         }
         grown
+    }
+}
+
+/// A sapling planted with [`Tool::Grove`], as [`Engine::take_plantings`]
+/// reports it: enough to grow it ([`young_tree`], [`Engine::grow`],
+/// [`Engine::grow_tree`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Planting {
+    /// The stamp that planted it (in [`Engine::history`] until it grows).
+    pub op_id: u64,
+    /// The ground cell it stands on; its trunk rises from the cell above.
+    pub ground: IVec3,
+    /// Minimum corner of the planted shape (its footing included).
+    pub at: IVec3,
+    /// Species, an index into the planting list (blossom, spruce, birch,
+    /// copper, lime).
+    pub kind: usize,
+    /// The size it was planted at ([`young_tree`]'s `size`).
+    pub size: i32,
+    /// Which way round it was turned.
+    pub turn: i32,
+}
+
+/// The young tree [`Tool::Grove`] plants, without its footing: `size` is
+/// cells per decimetre of its plan (the world's own resolution plants a
+/// three-metre tree, half of it one half as tall), `turn` quarter turns.
+/// Its trunk rises from the middle of its bottom.
+pub fn young_tree(kind: usize, size: i32, turn: i32) -> Prefab {
+    tree(kind.min(TREES.len() - 1), size.max(1), turn)
+}
+
+/// A tree growing up from a young one (see [`Engine::grow_tree`]).
+pub(in crate::engine) struct Growing {
+    kind: papinvox_core::flora::Grown,
+    seed: u32,
+    base: IVec3,
+    /// The young tree it was, cleared with the first rows.
+    from: Option<(IVec3, Arc<Prefab>)>,
+    /// The next row to grow (`None`: from the roots).
+    next: Option<i32>,
+}
+
+/// The grown tree a sapling of `kind` becomes ([`papinvox_core::flora::Grown`]).
+fn grown_kind(kind: usize) -> papinvox_core::flora::Grown {
+    papinvox_core::flora::Grown::ALL[kind.min(TREES.len() - 1)]
+}
+
+impl Engine {
+    /// Plant saplings at `size` ([`young_tree`]) instead of as three-metre
+    /// trees; `None` goes back to that.
+    pub fn set_sapling_size(&mut self, size: Option<i32>) {
+        self.field.sapling = size.map(|s| s.max(1));
+    }
+
+    /// The saplings planted since the last call.
+    pub fn take_plantings(&mut self) -> Vec<Planting> {
+        std::mem::take(&mut self.field.plantings)
+    }
+
+    /// The stamp `planted` leaves [`Engine::history`]: undo no longer
+    /// pulls a tree that grew out by the roots.
+    fn rooted(&mut self, planted: u64) {
+        self.history.retain(|&op| op != planted);
+        self.edits.forget(planted);
+    }
+
+    /// A young tree grows into a larger young shape on the next tick (see
+    /// [`Command::Grow`]): `from` at `at` gives way to `to` at `to_at`.
+    /// Not undoable, not counted as harvest. Returns the op id.
+    pub fn grow(&mut self, planted: u64, at: IVec3, from: Arc<Prefab>, to_at: IVec3, to: Arc<Prefab>) -> u64 {
+        self.rooted(planted);
+        let op_id = self.next_op();
+        self.sim.submit(Command::Grow { op_id, at, from, into: Growth::Shape { at: to_at, prefab: to } });
+        op_id
+    }
+
+    /// A young tree of species `kind` (as planted) grows into a grown one,
+    /// as big as the woods' own, its trunk rising from `base` where the
+    /// young one (`from` at `at`) stood; `seed` picks its shape. It is
+    /// drawn on another thread, then grows from the roots up a slice of
+    /// rows a tick (a second or two for a broad crown).
+    pub fn grow_tree(&mut self, planted: u64, at: IVec3, from: Arc<Prefab>, kind: usize, seed: u32, base: IVec3) {
+        self.rooted(planted);
+        let kind = grown_kind(kind);
+        let _ = papinvox_core::flora::grown_ready(kind, seed, res());
+        self.field.growing.push(Growing { kind, seed, base, from: Some((at, from)), next: None });
+    }
+
+    /// Trees growing up: a few rows each, once drawn.
+    pub(in crate::engine) fn grow_trees(&mut self) {
+        if self.field.growing.is_empty() {
+            return;
+        }
+        // one tree a tick, a slice of rows of at most about this many cells
+        // (a few milliseconds)
+        const CELLS: usize = 15_000;
+        let mut done = vec![];
+        for i in 0..self.field.growing.len() {
+            let g = &self.field.growing[i];
+            let Some(tree) = papinvox_core::flora::grown_ready(g.kind, g.seed, res()) else { continue };
+            let y = g.next.unwrap_or(tree.lo.y);
+            let (mut end, mut cells) = (y, 0);
+            while end < tree.hi.y && (end == y || cells + tree.rows(end, end + 1).iter().map(|r| r.1 as usize).sum::<usize>() <= CELLS) {
+                cells += tree.rows(end, end + 1).iter().map(|r| r.1 as usize).sum::<usize>();
+                end += 1;
+            }
+            let (at, from) = g.from.clone().unwrap_or((g.base, Arc::new(Prefab::new(IVec3::ZERO))));
+            let into = Growth::Tree { kind: g.kind, seed: g.seed, base: g.base, rows: [y, end] };
+            let op_id = self.next_op();
+            self.sim.submit(Command::Grow { op_id, at, from, into });
+            let g = &mut self.field.growing[i];
+            g.from = None;
+            g.next = Some(end);
+            if end >= tree.hi.y {
+                done.push(i);
+            }
+            break;
+        }
+        for i in done.into_iter().rev() {
+            self.field.growing.swap_remove(i);
+        }
+    }
+
+    /// Trees still growing up.
+    pub fn trees_growing(&self) -> usize {
+        self.field.growing.len()
     }
 }
 

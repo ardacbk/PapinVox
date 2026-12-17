@@ -9,6 +9,7 @@ mod axe;
 mod construction;
 mod line;
 mod nursery;
+pub use nursery::{young_tree, Planting};
 mod props;
 mod sculpt;
 mod session;
@@ -41,9 +42,22 @@ pub struct Tally {
     pub short: bool,
 }
 
+/// A need the game shows over its counters (see [`Engine::set_gauge`]): a
+/// cube of `icon` and a bar filled to `fill` (0 to 1) in `color`, its
+/// edge in coral when `short`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gauge {
+    pub icon: MaterialId,
+    pub fill: f32,
+    pub color: [f32; 4],
+    pub short: bool,
+}
+
 pub(super) struct FieldKit {
     pub(super) previous: Tool,
     pub(super) tally: Vec<Tally>,
+    pub(super) gauge: Option<Gauge>,
+    pub(super) veil: [f32; 4],
     /// The latest change of each counter and when it happened.
     pub(super) moved: Vec<(i64, u64)>,
     /// What the player's commands took and gave since the game last asked.
@@ -53,6 +67,13 @@ pub(super) struct FieldKit {
     pending: Vec<Pending>,
     pub(super) radius_dm: i32,
     pub(super) planted: usize,
+    /// The size saplings are planted at (cells per decimetre of the young
+    /// tree's plan; `None`: the world's own) and the plantings not yet
+    /// taken by the game.
+    pub(super) sapling: Option<i32>,
+    pub(super) plantings: Vec<Planting>,
+    /// Trees growing up, a few rows a tick.
+    pub(super) growing: Vec<nursery::Growing>,
     pub(super) flower: usize,
     pub(super) turns: i32,
     pub(super) bridge: Option<IVec3>,
@@ -102,6 +123,8 @@ impl Default for FieldKit {
         Self {
             previous: Tool::Earth,
             tally: vec![],
+            gauge: None,
+            veil: [0.0; 4],
             moved: vec![],
             harvest: vec![],
             supply: None,
@@ -109,6 +132,9 @@ impl Default for FieldKit {
             pending: vec![],
             radius_dm: 7,
             planted: 0,
+            sapling: None,
+            plantings: vec![],
+            growing: vec![],
             flower: 0,
             turns: 0,
             bridge: None,
@@ -179,6 +205,30 @@ impl Engine {
     /// The counters shown beside the tool row.
     pub fn tally(&self) -> &[Tally] {
         &self.field.tally
+    }
+
+    /// Show a need over the counters at the bottom right, such as warmth
+    /// or hunger; `None` shows none.
+    pub fn set_gauge(&mut self, gauge: Option<Gauge>) {
+        self.field.gauge = gauge;
+    }
+
+    pub fn gauge(&self) -> Option<Gauge> {
+        self.field.gauge
+    }
+
+    /// Wash `color` in from the edges of the view, under the HUD: frost, a
+    /// wound, the heat of a fire. Its alpha is how far it reaches, 0 (none)
+    /// to 1; it is drawn rounded and grainy, deepest in the corners
+    /// ([`papinvox_render::FrameSettings::edge`]).
+    pub fn set_edge_tint(&mut self, color: [f32; 4]) {
+        self.settings.edge = color;
+    }
+
+    /// Cover the whole view in `color` (its alpha the cover), over the HUD:
+    /// a fade to black and back. Not drawn under the pause menu.
+    pub fn set_veil(&mut self, color: [f32; 4]) {
+        self.field.veil = color;
     }
 
     /// Whether the supply set with [`Engine::set_supply`] covers `need`, in

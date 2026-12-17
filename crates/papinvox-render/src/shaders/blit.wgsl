@@ -4,8 +4,13 @@
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(1) @binding(0) var bloom: texture_2d<f32>;
-// x: bloom strength; y: scene exposure; z: sharpening (0 off, upscaling)
-@group(1) @binding(1) var<uniform> bloom_k: vec4<f32>;
+struct Composite {
+    // x: bloom strength; y: scene exposure; z: sharpening (0 off, upscaling)
+    k: vec4<f32>,
+    // a tint creeping in from the edges of the view: rgb and how far
+    edge: vec4<f32>,
+};
+@group(1) @binding(1) var<uniform> comp: Composite;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -121,6 +126,7 @@ fn grade(c_in: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(src, samp, in.uv).rgb;
+    let bloom_k = comp.k;
     if (bloom_k.z > 0.0) { c = sharpen(vec2<i32>(in.pos.xy), bloom_k.z); }
     c += textureSample(bloom, samp, in.uv).rgb * bloom_k.x;
     // Compress daylight midtones and highlights. The dark toe keeps
@@ -131,5 +137,23 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // Soft optical falloff toward the corners, before the HUD.
     let radial = in.uv * 2.0 - 1.0;
     c *= 1.0 - 0.19 * smoothstep(0.38, 1.95, dot(radial, radial));
+    // The edge tint (frost when cold): creeps in from the border, deepest
+    // in the corners, in feathery grains, and lit like the scene behind it
+    // (pale by day, a dim blue at night), so it reads as rime on the eye's
+    // edge, not a painted frame.
+    if (comp.edge.a > 0.0) {
+        let size = vec2<f32>(textureDimensions(src));
+        let aspect = vec2<f32>(size.x / size.y, 1.0);
+        let q = abs(radial) * aspect;
+        let box = length(max(q - aspect + vec2<f32>(0.75), vec2<f32>(0.0))) / 0.75;
+        let fine = fract(sin(dot(floor(in.pos.xy / 2.0), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+        let coarse = fract(sin(dot(floor(in.pos.xy / 9.0), vec2<f32>(39.346, 11.135))) * 24634.6345);
+        let reach = comp.edge.a;
+        let front = box + (coarse - 0.5) * 0.10 + (fine - 0.5) * 0.05;
+        let f = smoothstep(1.0 - 0.45 * reach, 1.0 + 0.12 - 0.3 * reach, front);
+        let lit = mix(0.07, 1.0, sqrt(clamp(luma(c) * 2.0, 0.0, 1.0)));
+        let rime = comp.edge.rgb * lit * (0.85 + 0.3 * fine);
+        c = mix(c, max(rime, c), f * min(0.3 + reach, 0.7));
+    }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

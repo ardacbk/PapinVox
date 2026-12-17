@@ -839,3 +839,72 @@ fn the_blade_turns_and_a_blow_carries_its_line() {
     assert_eq!(axe::Blade(90).turn(true), axe::Blade(-75));
     assert_eq!(axe::Blade(-75).turn(false), axe::Blade(90));
 }
+
+/// A sapling planted small is reported, grows through a larger young tree
+/// into a grown one, which leaves the undo history, is not counted as
+/// harvest and stands on its own trunk.
+#[test]
+fn a_planted_sapling_grows_into_a_tree() {
+    let mut w = World::with_chunks(IVec3::new(4, 4, 3));
+    w.fill_box(IVec3::ZERO, IVec3::new(128, 17, 96), ids::DIRT);
+    w.fill_box(IVec3::new(0, 17, 0), IVec3::new(128, 18, 96), ids::GRASS);
+    let mut e = Engine::new(w).unwrap();
+    e.input.captured = true;
+    e.gpu_info.output_size = (1280, 720);
+    let top = IVec3::new(64, 17, 48);
+    let aim = top.as_vec3() + Vec3::splat(0.5);
+    e.camera = Camera::look_at(aim + Vec3::new(0.02, 42.0, 0.02), aim, 68.0);
+    e.set_sapling_size(Some(1));
+    e.equip_tool(Tool::Grove);
+    // a spruce
+    tap(&mut e, MouseButton::Right);
+    e.step(&mut ());
+    let planted = e.take_plantings();
+    assert_eq!(planted.len(), 1, "{}", e.status);
+    let p = planted[0];
+    assert_eq!((p.ground, p.size, p.kind), (top, 1, 1));
+    assert!(e.take_plantings().is_empty());
+    // what planting it spent
+    assert!(e.take_harvest().iter().any(|&(_, n)| n < 0));
+    let trunk = |e: &Engine, y: i32| timber(e.sim.world.material(top + IVec3::Y * y));
+    assert!(trunk(&e, 1));
+    let mut from = Arc::new(young_tree(p.kind, p.size, p.turn));
+    let base = p.ground + IVec3::Y;
+    let mut at = base - IVec3::new(from.size.x / 2, 0, from.size.z / 2);
+    // a size up (at this world's 10 cm, size 1 is already full size)
+    let young = young_tree(p.kind, 1, (p.turn + 1) % 4);
+    let next = base - IVec3::new(young.size.x / 2, 0, young.size.z / 2);
+    e.grow(p.op_id, at, from.clone(), next, Arc::new(young.clone()));
+    e.step(&mut ());
+    assert!(e.history.is_empty(), "the planting can no longer be undone");
+    assert!(trunk(&e, 8));
+    (from, at) = (Arc::new(young), next);
+    let solid_before = e.sim.world.content_hash();
+    let wood = |e: &Engine| {
+        let mut n = 0;
+        for z in 0..96 {
+            for y in 18..128 {
+                for x in 0..128 {
+                    n += usize::from(timber(e.sim.world.material(IVec3::new(x, y, z))));
+                }
+            }
+        }
+        n
+    };
+    let young_wood = wood(&e);
+    e.grow_tree(0, at, from, p.kind, 3, base);
+    for _ in 0..2000 {
+        if e.trees_growing() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        e.step(&mut ());
+    }
+    assert_eq!(e.trees_growing(), 0, "grown");
+    e.step(&mut ());
+    assert_ne!(e.sim.world.content_hash(), solid_before);
+    assert!(e.take_harvest().iter().all(|&(_, n)| n == 0), "growing is not harvest");
+    assert!(trunk(&e, 2) && trunk(&e, 8), "a grown trunk");
+    assert!(wood(&e) > 2 * young_wood, "{} > 2 × {young_wood}", wood(&e));
+    assert!(e.sim.bodies.is_empty(), "nothing fell");
+}

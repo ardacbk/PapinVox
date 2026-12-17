@@ -107,6 +107,24 @@ build tool asks the same check with `Engine::can_supply`.
 a material cube, a value, coral when short); a change of a value slides
 out beside it for a moment.
 
+## Needs, sleep and growing things
+
+`Engine::set_gauge` shows one need (`Gauge`: a material icon, how full,
+its colour, and whether it is short, edged in coral) above the counters.
+`Engine::set_edge_tint` creeps a colour in from the corners of the view
+(alpha: how far), drawn by the renderer so it follows the light of the
+scene; `Engine::set_veil` covers the whole view, for a fade through sleep
+or a faint. The game decides what the need is and how it changes.
+
+With `Engine::set_sapling_size` the grove tool plants young trees of that
+size, and `Engine::take_plantings` reports each (`Planting`: where, which
+kind, which size and turn). The game decides when they grow: `Engine::grow`
+replaces a young tree with a larger one, `Engine::grow_tree` with a full
+tree of its kind that rises from the roots over a few ticks, round what
+was built beside it. Both are commands of the simulation, so they replay
+with a save; `Engine::trees_growing` tells whether any is still rising.
+The setting outlives loading a save.
+
 Use `Game::brand` for the short menu title and
 `Engine::set_turkish_translations` for game-specific captions.
 

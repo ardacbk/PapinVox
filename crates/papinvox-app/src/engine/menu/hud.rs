@@ -70,7 +70,6 @@ impl Engine {
                 } else if tool.uses_material() {
                     self.belt(&mut c, sw, sh);
                 }
-                self.draw_tally(&mut c, sw, sh);
                 if tool == Tool::Modules {
                     if let Some(b) = &self.builder {
                         b.hud(self, &mut c, sw, floor, self.sim.tick < self.menu.hint_until);
@@ -79,6 +78,11 @@ impl Engine {
                     self.implement(&mut c, sw, floor);
                 }
             }
+        }
+        self.draw_tally(&mut c, sw, sh);
+        let veil = self.field.veil;
+        if veil[3] > 0.0 {
+            ui.rect(0.0, 0.0, w, h, veil);
         }
         self.ui = ui;
     }
@@ -130,16 +134,33 @@ impl Engine {
     /// tool row and what is over it; a change slides out to their left.
     fn draw_tally(&self, c: &mut Canvas, sw: i32, sh: i32) {
         let tally = &self.field.tally;
-        if tally.is_empty() {
+        let gauge = self.field.gauge;
+        if tally.is_empty() && gauge.is_none() {
             return;
         }
         let (size, gap) = (20, 2);
         let texts: Vec<String> = tally.iter().map(|t| t.value.to_string()).collect();
-        let width = 22 + texts.iter().map(|s| Ui::label_width(s, true)).max().unwrap_or(0).max(18);
+        let width = 22 + texts.iter().map(|s| Ui::label_width(s, true)).max().unwrap_or(0).max(26);
         let x = sw - width - 8;
-        let count = tally.len() as i32;
-        let top = sh - 7 - count * (size + gap) + gap;
-        c.rect([x - 3, top - 3, width + 6, count * (size + gap) - gap + 6], fade(INK, 0.55));
+        let rows = tally.len() as i32 + i32::from(gauge.is_some());
+        let top = sh - 7 - rows * (size + gap) + gap;
+        c.rect([x - 3, top - 3, width + 6, rows * (size + gap) - gap + 6], fade(INK, 0.55));
+        let top = if let Some(g) = gauge {
+            c.rect([x, top, width, size], fade(INK, 0.78));
+            if g.short {
+                c.rect([x - 1, top, 1, size], CORAL);
+            }
+            c.cube(x + 4, top + 4, 6, g.icon);
+            let (bx, bw) = (x + 19, width - 24);
+            c.rect([bx, top + 8, bw, 4], fade(INK, 0.9));
+            let fill = (bw as f32 * g.fill.clamp(0.0, 1.0)).round() as i32;
+            if fill > 0 {
+                c.rect([bx, top + 8, fill, 4], g.color);
+            }
+            top + size + gap
+        } else {
+            top
+        };
         for (i, (t, text)) in tally.iter().zip(&texts).enumerate() {
             let y = top + i as i32 * (size + gap);
             c.rect([x, y, width, size], fade(INK, 0.78));

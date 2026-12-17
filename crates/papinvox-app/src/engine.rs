@@ -36,7 +36,7 @@ mod exterior;
 mod fieldwork;
 mod menu;
 mod regions;
-pub use fieldwork::{Supply, Tally};
+pub use fieldwork::{young_tree, Gauge, Planting, Supply, Tally};
 pub use regions::BoxOp;
 mod shapes;
 pub(crate) use menu::branded_loading;
@@ -1032,6 +1032,7 @@ impl Engine {
                 | Command::Explode { op_id, .. }
                 | Command::Stroke { op_id, .. }
                 | Command::Launch { op_id, .. }
+                | Command::Grow { op_id, .. }
                 | Command::Stamp { op_id, .. } => Some(op_id),
                 Command::Push { .. }
                 | Command::Hold { .. }
@@ -1054,9 +1055,12 @@ impl Engine {
             sim.submit(Command::Rules { rev: papinvox_core::sim::SUPPORT_REV });
         }
         self.end_ride();
-        // the tools a game chose belong to the game, not to the world
+        // the tools a game chose belong to the game, not to the world, and
+        // so does the size its saplings go in at
         let toolset = self.field.toolset();
+        let sapling = self.field.sapling;
         self.field = fieldwork::FieldKit::default();
+        self.field.sapling = sapling;
         self.build_event(BuildEvent::Reset);
         if self.controls.sculpting {
             self.enable_sculpting();
@@ -1595,6 +1599,7 @@ impl Engine {
         }
         game.tick(self);
         self.field_tick();
+        self.grow_trees();
         if self.controls.movement && !self.aboard() {
             self.movement(DT as f32, true);
         }

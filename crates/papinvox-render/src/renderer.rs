@@ -1520,7 +1520,7 @@ impl Renderer {
         // an upscaled image: sharpened back a little (VOX_SHARPEN overrides)
         let upscaled = taa_on && self.internal_size != self.output_size;
         let sharpen = if upscaled { sharpen_for(self.render_scale) } else { 0.0 };
-        self.bloom.set_composite(queue, if bloom_on { bloom::BLOOM_STRENGTH } else { 0.0 }, exposure, sharpen);
+        self.bloom.set_composite(queue, if bloom_on { bloom::BLOOM_STRENGTH } else { 0.0 }, exposure, sharpen, s.edge);
         if bloom_on {
             // timed together with the blit (it opens that slot)
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {

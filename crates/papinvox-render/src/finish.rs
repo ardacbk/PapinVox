@@ -1,6 +1,8 @@
 //! Glass and polished surfaces (finish.wgsl): a pass after the particles
 //! that mirrors, tints and blurs the pixels the trace marked. It exists only
 //! when some registered material needs it, and runs only while one is about.
+//! The faint mirror images of glass are traced first, one invocation for a
+//! square of four pixels (`finish_lend`), then the pixels are finished.
 
 use super::*;
 use crate::renderer::{Later, ScenePipelines};
@@ -12,9 +14,12 @@ pub(crate) fn source(trace: &str) -> String {
 pub(crate) struct FinishPass {
     bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
-    /// With full lighting in the mirrors, and with the fast one.
-    pipelines: Later<[ScenePipelines; 2]>,
+    /// With full lighting in the mirrors, and with the fast one: the faint
+    /// images, then the pixels.
+    pipelines: Later<[[ScenePipelines; 2]; 2]>,
     bg: wgpu::BindGroup,
+    /// The faint images of both panes of each square of pixels.
+    far: wgpu::Buffer,
     extent: wgpu::Extent3d,
 }
 
@@ -66,20 +71,28 @@ impl FinishPass {
                     ..storage_entry(34)
                 },
                 tex(35, false, D2),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..storage_entry(39)
+                },
                 entry(36, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: D2, multisampled: false }),
             ],
         });
         let layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("finish pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
         let pipelines = Self::compile(device, &layout, module);
-        let (bg, extent) = Self::bind_group(device, &bgl, inputs);
-        Self { bgl, layout, pipelines, bg, extent }
+        let (bg, far, extent) = Self::bind_group(device, &bgl, inputs);
+        Self { bgl, layout, pipelines, bg, far, extent }
     }
 
     /// In the background: seldom does a game start in front of glass.
-    fn compile(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule) -> Later<[ScenePipelines; 2]> {
+    fn compile(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule) -> Later<[[ScenePipelines; 2]; 2]> {
         let (device, layout, module) = (device.clone(), layout.clone(), module.clone());
-        Later::new(move || [false, true].map(|fast| ScenePipelines::new(&device, &layout, &module, "finish", fast, true)))
+        Later::new(move || ["finish_lend", "finish"].map(|entry| [false, true].map(|fast| ScenePipelines::new(&device, &layout, &module, entry, fast, true))))
     }
 
     /// The pipelines again from changed recipes.
@@ -87,17 +100,25 @@ impl FinishPass {
         self.pipelines = Self::compile(device, &self.layout, module);
     }
 
-    fn bind_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, inputs: &FinishInputs) -> (wgpu::BindGroup, wgpu::Extent3d) {
+    fn bind_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, inputs: &FinishInputs) -> (wgpu::BindGroup, wgpu::Buffer, wgpu::Extent3d) {
+        let squares = u64::from(inputs.size.0.max(1).div_ceil(2)) * u64::from(inputs.size.1.max(1).div_ceil(2));
+        let far = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("faint mirror images"),
+            size: squares * 2 * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let mut entries: Vec<wgpu::BindGroupEntry> =
             inputs.buffers.iter().map(|&(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }).collect();
         entries.extend(inputs.textures.iter().map(|&(binding, v)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) }));
         entries.push(wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::Sampler(inputs.sampler) });
+        entries.push(wgpu::BindGroupEntry { binding: 39, resource: far.as_entire_binding() });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("finish bg"), layout: bgl, entries: &entries });
-        (bg, wgpu::Extent3d { width: inputs.size.0.max(1), height: inputs.size.1.max(1), depth_or_array_layers: 1 })
+        (bg, far, wgpu::Extent3d { width: inputs.size.0.max(1), height: inputs.size.1.max(1), depth_or_array_layers: 1 })
     }
 
     pub(crate) fn bind(&mut self, device: &wgpu::Device, inputs: &FinishInputs) {
-        (self.bg, self.extent) = Self::bind_group(device, &self.bgl, inputs);
+        (self.bg, self.far, self.extent) = Self::bind_group(device, &self.bgl, inputs);
     }
 
     /// Work on the finished picture `hdr`, through the copy the water
@@ -112,8 +133,11 @@ impl FinishPass {
     ) {
         enc.copy_texture_to_texture(hdr.as_image_copy(), copy.as_image_copy(), self.extent);
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glass and polish"), timestamp_writes: ts });
-        cp.set_pipeline(self.pipelines.get()[usize::from(fast)].for_scene(bodies));
+        let [lend, finish] = self.pipelines.get();
         cp.set_bind_group(0, &self.bg, &[]);
+        cp.set_pipeline(lend[usize::from(fast)].for_scene(bodies));
+        cp.dispatch_workgroups(self.extent.width.div_ceil(16), self.extent.height.div_ceil(16), 1);
+        cp.set_pipeline(finish[usize::from(fast)].for_scene(bodies));
         cp.dispatch_workgroups(self.extent.width.div_ceil(16), self.extent.height.div_ceil(16), 1);
     }
 }

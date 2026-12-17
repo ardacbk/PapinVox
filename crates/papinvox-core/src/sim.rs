@@ -11,6 +11,17 @@ pub const TICK_HZ: u32 = 60;
 pub const DT: f64 = 1.0 / TICK_HZ as f64;
 pub const MAX_CATCHUP_STEPS: u32 = 4;
 
+/// What a plant grows into (see [`Command::Grow`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Growth {
+    /// A young shape, its minimum corner at `at`.
+    Shape { at: IVec3, prefab: std::sync::Arc<crate::prefab::Prefab> },
+    /// Rows `rows[0]..rows[1]` (cells above `base`, where the trunk
+    /// rises) of the grown tree [`crate::flora::grown`] of `kind` and
+    /// `seed`.
+    Tree { kind: crate::flora::Grown, seed: u32, base: IVec3, rows: [i32; 2] },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Edit {
@@ -128,6 +139,18 @@ pub enum Command {
         op_id: u64,
         at: IVec3,
         prefab: std::sync::Arc<crate::prefab::Prefab>,
+    },
+    /// A plant grows: the cells of `from` (its minimum corner at `at`; an
+    /// empty prefab for none) that still hold its material clear, then
+    /// `into` fills the air it covers. What was built or dug since stays as
+    /// it is and the crown grows round it; water is never displaced. Not
+    /// undoable and not counted in [`Sim::taken`]: nothing was taken or
+    /// spent. A grown tree comes a few rows a tick, from the roots up.
+    Grow {
+        op_id: u64,
+        at: IVec3,
+        from: std::sync::Arc<crate::prefab::Prefab>,
+        into: Growth,
     },
     /// The player is around `at` (global cells): the land past the
     /// generated box is loaded around it (see [`crate::stream`]).
@@ -1029,6 +1052,48 @@ impl Sim {
                         changes.extend(detach);
                     }
                 }
+                Command::Grow { op_id, at, from, into } => {
+                    let tree = match into {
+                        Growth::Tree { kind, seed, .. } => Some(crate::flora::grown(*kind, *seed, crate::res())),
+                        Growth::Shape { .. } => None,
+                    };
+                    let fill: Vec<_> = match (into, &tree) {
+                        (Growth::Shape { at, prefab }, _) => prefab.spans(*at),
+                        (Growth::Tree { base, rows, .. }, Some(t)) => t.rows(rows[0], rows[1]).iter().map(|&(p, n, m)| (*base + p, n, m)).collect(),
+                        _ => vec![],
+                    };
+                    let (lo, hi) = fill.iter().fold((*at, *at + from.size), |(lo, hi), &(p, n, _)| (lo.min(p), hi.max(p + IVec3::new(n as i32, 1, 1))));
+                    self.stream_ensure(lo, hi);
+                    stream_us += lap(&mut t);
+                    if self.world.is_applied(*op_id) {
+                        self.counters.commands_duplicate += 1;
+                    } else if self.world.claim_op(*op_id) {
+                        let mut clear = self.world.runs_where(&from.spans(*at), |there, own| there == own);
+                        for r in &mut clear {
+                            r.2 = crate::world::AIR;
+                        }
+                        self.counters.commands_applied += 1;
+                        // Nothing is let fall: the young plant gives way to the
+                        // larger one in the same place, and a crown still
+                        // waiting for the limb below it stays where it grows.
+                        if !clear.is_empty() {
+                            let cs = self.world.write_runs(&clear);
+                            self.counters.cells_changed += cs.cells_changed as u64;
+                            self.water.on_world_change(&self.world, &cs);
+                            changes.push(cs);
+                        }
+                        // (after the young plant cleared: it grows through it)
+                        let fill = self.world.runs_where(&fill, |there, _| there == crate::world::AIR);
+                        if !fill.is_empty() {
+                            let cs = self.world.write_runs(&fill);
+                            self.counters.cells_changed += cs.cells_changed as u64;
+                            edit_us += lap(&mut t);
+                            self.water.on_world_change(&self.world, &cs);
+                            changes.push(cs);
+                        }
+                        water_us += lap(&mut t);
+                    }
+                }
                 Command::Explode { op_id, center, radius } => {
                     let r = IVec3::splat(radius.ceil() as i32 + 1);
                     self.stream_ensure(*center - r, *center + r);
@@ -1837,6 +1902,15 @@ impl Sim {
 //   tick seq stamp op_id x y z sx sy sz runs (count material)...
 // ---------------------------------------------------------------------------
 
+/// A prefab as the replay writes it: size, run count, runs.
+fn write_prefab(s: &mut String, p: &crate::prefab::Prefab) {
+    let runs = p.runs();
+    let _ = write!(s, "{} {} {} {}", p.size.x, p.size.y, p.size.z, runs.len());
+    for (n, m) in runs {
+        let _ = write!(s, " {n} {m}");
+    }
+}
+
 pub fn write_replay(cmds: &[TimedCommand]) -> String {
     let mut s = String::from("# voxel-engine replay v1\n");
     // Multiple placements of one immutable template share the payload.
@@ -1912,6 +1986,21 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
             }
             Command::SprayWater { from, dir } => {
                 let _ = writeln!(s, "{} {} spray {} {} {} {} {} {}", c.tick, c.seq, from.x, from.y, from.z, dir.x, dir.y, dir.z);
+                continue;
+            }
+            Command::Grow { op_id, at, from, into } => {
+                let _ = write!(s, "{} {} grow {} {} {} {} ", c.tick, c.seq, op_id, at.x, at.y, at.z);
+                write_prefab(&mut s, from);
+                match into {
+                    Growth::Shape { at, prefab } => {
+                        let _ = write!(s, " shape {} {} {} ", at.x, at.y, at.z);
+                        write_prefab(&mut s, prefab);
+                    }
+                    Growth::Tree { kind, seed, base, rows } => {
+                        let _ = write!(s, " tree {} {seed} {} {} {} {} {}", *kind as u8, base.x, base.y, base.z, rows[0], rows[1]);
+                    }
+                }
+                s.push('\n');
                 continue;
             }
             Command::Stamp { op_id, at, prefab } | Command::Launch { op_id, at, prefab } => {
@@ -2117,6 +2206,53 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
         if t.len() == 6 && t[2] == "ignite" {
             let n = |i: usize| t[i].parse::<i64>().map_err(|_| err("bad int"));
             out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Ignite { at: IVec3::new(n(3)? as i32, n(4)? as i32, n(5)? as i32) } });
+            continue;
+        }
+        if t.len() >= 11 && t[2] == "grow" {
+            // (a cell, so the field reader and the words between share it)
+            let i = std::cell::Cell::new(3);
+            let mut next = || -> Result<i64, String> {
+                let v = t.get(i.get()).ok_or(err("missing field"))?.parse::<i64>().map_err(|_| err("bad int"));
+                i.set(i.get() + 1);
+                v
+            };
+            let op_id = next()? as u64;
+            let vec3 =
+                |next: &mut dyn FnMut() -> Result<i64, String>| -> Result<IVec3, String> { Ok(IVec3::new(next()? as i32, next()? as i32, next()? as i32)) };
+            let prefab = |next: &mut dyn FnMut() -> Result<i64, String>| -> Result<std::sync::Arc<crate::prefab::Prefab>, String> {
+                let size = IVec3::new(next()? as i32, next()? as i32, next()? as i32);
+                let count = next()? as usize;
+                if count > t.len() {
+                    return Err(err("grow: wrong number of runs"));
+                }
+                let runs: Vec<(u32, MaterialId)> = (0..count).map(|_| Ok((next()? as u32, next()? as MaterialId))).collect::<Result<_, String>>()?;
+                Ok(std::sync::Arc::new(crate::prefab::Prefab::from_runs(size, &runs).map_err(|e| err(&e))?))
+            };
+            let at = vec3(&mut next)?;
+            let from = prefab(&mut next)?;
+            let into = match t.get(i.get()).copied() {
+                Some("shape") => {
+                    i.set(i.get() + 1);
+                    let at = vec3(&mut next)?;
+                    let prefab = prefab(&mut next)?;
+                    Growth::Shape { at, prefab }
+                }
+                Some("tree") => {
+                    i.set(i.get() + 1);
+                    let kind = *crate::flora::Grown::ALL.get(next()? as usize).ok_or(err("grow: unknown tree"))?;
+                    let seed = next()? as u32;
+                    let base = vec3(&mut next)?;
+                    let rows = [next()? as i32, next()? as i32];
+                    Growth::Tree { kind, seed, base, rows }
+                }
+                _ => return Err(err("grow: what into")),
+            };
+            if i.get() != t.len() {
+                return Err(err("grow: trailing fields"));
+            }
+            let tick = t[0].parse().map_err(|_| err("bad tick"))?;
+            let seq = t[1].parse().map_err(|_| err("bad sequence"))?;
+            out.push(TimedCommand { tick, seq, cmd: Command::Grow { op_id, at, from, into } });
             continue;
         }
         if t.len() >= 11 && matches!(t[2], "stamp" | "launch") {
@@ -2524,6 +2660,70 @@ mod tests {
         sim.submit(Command::Undo { op_id: 2, target: 1 });
         sim.step();
         assert_eq!(sim.world.content_hash(), before);
+    }
+
+    /// A sapling grows into the next shape: its own cells clear, the new
+    /// shape fills only air (a wall built since stays whole, a cell dug out
+    /// of the sapling stays dug), nothing counts as taken, and the log
+    /// replays to the same digest.
+    #[test]
+    fn a_plant_grows_round_what_was_built_and_replays() {
+        use crate::material::ids::*;
+        use crate::prefab::Prefab;
+        let make = || {
+            let mut w = World::with_chunks(IVec3::new(4, 4, 4));
+            w.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), DIRT);
+            w
+        };
+        let mut sim = Sim::new(make());
+        let mut sprout = Prefab::new(IVec3::new(3, 6, 3));
+        sprout.fill_box(IVec3::new(1, 0, 1), IVec3::new(2, 4, 2), LOG);
+        sprout.fill_box(IVec3::new(0, 4, 0), IVec3::new(3, 6, 3), LEAVES);
+        let at = IVec3::new(40, 8, 40);
+        sim.submit(Command::Stamp { op_id: 1, at, prefab: std::sync::Arc::new(sprout.clone()) });
+        // a wall right beside it, and a leaf of it picked
+        sim.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: IVec3::new(43, 8, 38), max: IVec3::new(44, 20, 46) }, material: STONE });
+        sim.step();
+        sim.submit(Command::Edit { op_id: 3, shape: EditShape::Cell(at + IVec3::new(0, 5, 0)), material: AIR });
+        sim.step();
+        let mut tree = Prefab::new(IVec3::new(9, 14, 9));
+        tree.fill_box(IVec3::new(4, 0, 4), IVec3::new(5, 9, 5), LOG);
+        tree.fill_box(IVec3::new(0, 9, 0), IVec3::new(9, 14, 9), LEAVES);
+        let into = Growth::Shape { at: at - IVec3::new(3, 0, 3), prefab: std::sync::Arc::new(tree) };
+        sim.submit(Command::Grow { op_id: 4, at, from: std::sync::Arc::new(sprout), into });
+        sim.step();
+        assert!(sim.taken.is_empty(), "{:?}", sim.taken);
+        let m = |p: IVec3| sim.world.material(p);
+        assert_eq!(m(at + IVec3::new(1, 4, 1)), LOG, "the trunk thickened through the old crown");
+        assert_eq!(m(at + IVec3::new(0, 5, 0)), AIR, "the old crown cleared");
+        assert_eq!(m(at + IVec3::new(2, 4, 2)), AIR);
+        assert_eq!(m(at + IVec3::new(1, 11, 1)), LEAVES, "the new crown");
+        assert_eq!(m(IVec3::new(43, 18, 40)), STONE, "the wall stays");
+        assert_eq!(m(IVec3::new(44, 18, 40)), LEAVES, "the crown goes round it");
+        assert!(sim.bodies.is_empty());
+        // and on into a grown birch, a slice of rows a tick from the roots up
+        let base = at + IVec3::new(1, 0, 1) + IVec3::X * 40;
+        let tree = crate::flora::grown(crate::flora::Grown::Birch, 5, 1);
+        let mut op = 5;
+        for y in (tree.lo.y..tree.hi.y).step_by(4) {
+            let into = Growth::Tree { kind: crate::flora::Grown::Birch, seed: 5, base, rows: [y, y + 4] };
+            sim.submit(Command::Grow { op_id: op, at: base, from: std::sync::Arc::new(Prefab::new(IVec3::ZERO)), into });
+            op += 1;
+            sim.step();
+        }
+        assert!(sim.bodies.is_empty(), "grown from the roots up, nothing fell");
+        let wood = tree.runs.iter().filter(|r| r.0.y >= 0 && r.2 == BARK_BIRCH).map(|r| r.1 as usize).sum::<usize>();
+        let there: usize = tree
+            .runs
+            .iter()
+            .filter(|r| r.0.y >= 0 && r.2 == BARK_BIRCH)
+            .map(|r| (0..r.1 as i32).filter(|&k| sim.world.material(base + r.0 + IVec3::X * k) == BARK_BIRCH).count())
+            .sum();
+        assert_eq!(there, wood, "the whole birch above ground");
+        let log = write_replay(&sim.log);
+        assert!(log.contains(" grow 4 ") && log.contains(" tree 2 5 "));
+        let again = run_headless(make(), &parse_replay(&log).unwrap(), sim.tick);
+        assert_eq!(again.digest(), sim.digest());
     }
 
     /// Save = replay log. Rebuilding from the log reproduces the exact state at
