@@ -478,6 +478,39 @@ fn a_tally_remembers_its_last_change_and_adds_up_quick_ones() {
     assert!(e.tally().is_empty());
 }
 
+/// Steps that are already groups stay whole when they are grouped or
+/// joined again: one undo takes back every op of them.
+#[test]
+fn grouping_steps_that_are_groups_keeps_all_their_ops() {
+    let mut e = valley(false);
+    let cell = |x| IVec3::new(x, 20, 40);
+    let at = |e: &Engine, x| e.sim.world.material(cell(x));
+    let put = |e: &mut Engine, x| {
+        let op = e.edit(EditShape::Cell(cell(x)), ids::STONE);
+        e.step(&mut ());
+        op
+    };
+    // two joined pairs, then grouped together
+    let mark = e.history.len();
+    let (a, b) = (put(&mut e, 10), put(&mut e, 11));
+    e.join_edits(a, b);
+    let (c, d) = (put(&mut e, 12), put(&mut e, 13));
+    e.join_edits(c, d);
+    e.group_since(mark);
+    assert_eq!(e.history.len(), mark + 1);
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert!((10..14).all(|x| at(&e, x) == AIR), "one undo takes back all four");
+    // a pair joined to the step before it
+    let f = put(&mut e, 14);
+    let (g, h) = (put(&mut e, 15), put(&mut e, 16));
+    e.join_edits(g, h);
+    e.join_edits(f, h);
+    assert!(e.undo_last());
+    e.step(&mut ());
+    assert!((14..17).all(|x| at(&e, x) == AIR), "and all three here");
+}
+
 #[test]
 fn the_same_message_said_again_shows_again() {
     let mut e = valley(false);

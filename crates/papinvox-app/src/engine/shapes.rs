@@ -122,11 +122,13 @@ impl Tool {
 
 impl Engine {
     /// Make the ops pushed to [`Engine::history`] since it was `mark` long
-    /// one step for undo.
+    /// one step for undo. Steps that were already groups are taken in
+    /// whole.
     pub fn group_since(&mut self, mark: usize) {
         if self.history.len() > mark + 1 {
-            let ops = self.history.split_off(mark);
-            let last = ops[ops.len() - 1];
+            let steps = self.history.split_off(mark);
+            let last = steps[steps.len() - 1];
+            let ops = steps.into_iter().flat_map(|op| self.edits.groups.remove(&op).unwrap_or_else(|| vec![op])).collect();
             self.history.push(last);
             self.edits.groups.insert(last, ops);
         }
@@ -139,7 +141,7 @@ impl Engine {
             return;
         }
         let mut group = self.edits.groups.remove(&previous).unwrap_or_else(|| vec![previous]);
-        group.push(next);
+        group.extend(self.edits.groups.remove(&next).unwrap_or_else(|| vec![next]));
         self.edits.groups.insert(next, group);
         self.history.pop();
         *self.history.last_mut().unwrap() = next;

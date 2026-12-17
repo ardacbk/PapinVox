@@ -180,6 +180,11 @@ until then, anything may change between commits.
 
 ### Changed
 
+- `Engine::group_since` and `Engine::join_edits` take a step that is
+  already a group in whole. Grouping two joined pairs, or joining a pair
+  to the step before it, kept only the last op of each pair, so one undo
+  left the others in the world.
+
 - A window starts in a fraction of the time. The trace was compiled
   twice, first with the built-in recipes and again with the program's
   own (some 85 s on a laptop's RTX 3050 Ti, 60 of them the second time);
