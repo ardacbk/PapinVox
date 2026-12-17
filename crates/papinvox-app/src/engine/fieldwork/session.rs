@@ -150,6 +150,10 @@ impl Engine {
                     let last = materials.len() - 1;
                     materials.swap(i, last);
                 }
+                // a game that chose its tools keeps its own row
+                if f.offered.is_some() {
+                    continue;
+                }
                 f.pins[i] = ITEMS
                     .get(usize::from(slot[2]))
                     .copied()
@@ -158,10 +162,14 @@ impl Engine {
             }
             // A clipboard is transient. A saved stamp must never silently
             // acquire some other plan copied after the save.
-            if tool(5) == Tool::Stamp || !self.equip_tool(tool(5)) {
-                self.equip_tool(Tool::Build);
+            if tool(5) == Tool::Stamp || !self.offers(tool(5)) || !self.equip_tool(tool(5)) {
+                let first = self.field.pins.iter().flatten().next().copied();
+                self.equip_tool(first.filter(|_| self.field.offered.is_some()).unwrap_or(Tool::Build));
             }
             self.field.previous = if tool(6) == Tool::Stamp { Tool::Build.for_pack(sculpting) } else { tool(6) };
+            if !self.offers(self.field.previous) {
+                self.field.previous = self.tool();
+            }
             let seated = flags & SEATED != 0 && self.tool() == Tool::Skiff;
             self.player = (flags & WALK != 0).then(|| {
                 let mut p = Player::new(if seated { pos - Vec3::Y * eye_height() } else { pos });

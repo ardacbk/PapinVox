@@ -53,6 +53,8 @@ pub enum Page {
     Controls,
     Saves,
     Game,
+    /// The build tool's catalogue ([`BuildTool::menu_page`]).
+    Build,
     Exit,
 }
 
@@ -191,6 +193,7 @@ impl Tool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Game(u32),
+    Build(u32),
     Page(Page),
     Resume,
     Language(Language),
@@ -329,6 +332,8 @@ pub struct Canvas<'a> {
 pub struct MenuPanel<'a, 'ui> {
     canvas: &'a mut Canvas<'ui>,
     menu: &'a mut Menu,
+    /// The build tool's page: buttons go to it, not to the game.
+    build: bool,
 }
 
 impl MenuPanel<'_, '_> {
@@ -354,11 +359,35 @@ impl MenuPanel<'_, '_> {
     }
     /// Select a section in the header, to the right of the page title.
     pub fn tab(&mut self, x: i32, width: i32, id: u32, label: &str, active: bool) {
-        self.menu.tab(self.canvas, x + 19, width, Action::Game(id), label, active);
+        let a = self.action(id);
+        self.menu.tab(self.canvas, x + 19, width, a, label, active);
+    }
+    fn action(&self, id: u32) -> Action {
+        if self.build {
+            Action::Build(id)
+        } else {
+            Action::Game(id)
+        }
+    }
+    /// A material as a small cube, `size` pixels wide.
+    pub fn swatch(&mut self, x: i32, y: i32, size: i32, material: MaterialId) {
+        self.canvas.cube(19 + x, 48 + y, size / 2, material);
+    }
+    /// A clickable area without a drawn face, delivering `id`; true while
+    /// the pointer or the keyboard focus is on it.
+    pub fn hotspot(&mut self, [x, y, w, h]: [i32; 4], id: u32) -> bool {
+        let a = self.action(id);
+        self.menu.register(self.canvas, [19 + x, 48 + y, w, h], a)
+    }
+    /// Pixel art, one string per row: `r` pixels a character, `.` clear
+    /// (the letters are the menu's own palette).
+    pub fn sprite(&mut self, x: i32, y: i32, r: i32, rows: &[&str]) {
+        self.canvas.sprite(19 + x, 48 + y, r, rows);
     }
     /// Register an interactive button delivering its id to [`Game::menu_button`].
     pub fn button(&mut self, [x, y, w, h]: [i32; 4], id: u32, label: &str, selected: bool) {
-        self.menu.button(self.canvas, [19 + x, 48 + y, w, h], Action::Game(id), label, selected);
+        let a = self.action(id);
+        self.menu.button(self.canvas, [19 + x, 48 + y, w, h], a, label, selected);
     }
 }
 
@@ -411,6 +440,8 @@ impl Engine {
     pub(super) fn draw_menu<G: Game>(&mut self, game: &G, dt: f32) {
         self.menu.seconds = (self.menu.seconds + dt.clamp(0.0, 0.1)) % 3600.0;
         let mut menu = std::mem::take(&mut self.menu);
+        // pages drawn from the engine still see the tool in hand
+        self.menu.tool = menu.tool;
         let mut ui = std::mem::take(&mut self.ui);
         let mut help = Vec::new();
         if menu.page == Page::Controls {
@@ -434,8 +465,12 @@ impl Engine {
         } else {
             &TOOLS[..]
         };
+        // a game that chose its tools cycles its belt
+        let belt: Vec<Tool> = self.field.pins.iter().flatten().copied().collect();
+        let tools = if self.field.offered.is_some() && !belt.is_empty() { &belt[..] } else { tools };
         let step = if back { tools.len() - 1 } else { 1 };
-        let mut i = tools.iter().position(|&t| t == self.menu.tool).unwrap_or(0);
+        let current = if self.under_build(self.menu.tool) { Tool::Modules } else { self.menu.tool };
+        let mut i = tools.iter().position(|&t| t == current).unwrap_or(0);
         loop {
             i = (i + step) % tools.len();
             let t = tools[i];
@@ -704,10 +739,18 @@ impl Engine {
                     }
                     return true;
                 }
+                // the build catalogue, when the build tool has one
+                if self.builder.as_ref().is_some_and(|b| b.menu_title().is_some()) {
+                    if self.tool() != Tool::Modules && !self.under_build(self.tool()) {
+                        self.equip_tool(Tool::Modules);
+                    }
+                    self.open_menu(Page::Build);
+                    return true;
+                }
                 self.open_menu(Page::Quick);
                 return true;
             }
-            if self.menu.page == Page::Quick {
+            if matches!(self.menu.page, Page::Quick | Page::Build) {
                 self.resume_menu();
                 return true;
             }
@@ -797,6 +840,12 @@ impl Engine {
     fn menu_action<G: Game>(&mut self, game: &mut G, a: Action) {
         match a {
             Action::Game(id) => game.menu_button(self, id),
+            Action::Build(id) => {
+                if let Some(mut tool) = self.builder.take() {
+                    tool.menu_button(self, id);
+                    self.builder.get_or_insert(tool);
+                }
+            }
             Action::Page(p) => {
                 self.menu.page(p);
                 if p == Page::Saves {
@@ -1386,6 +1435,96 @@ mod tests {
         assert!(!e.stamp_blocked(&p, at));
         p.set(e.camera.pos.floor().as_ivec3() - at, ids::STONE);
         assert!(e.stamp_blocked(&p, at));
+    }
+
+    #[test]
+    fn a_curated_tool_row_and_a_build_catalogue() {
+        #[derive(Default)]
+        struct Shop {
+            bought: Vec<u32>,
+            turned: u32,
+        }
+        impl BuildTool for Shop {
+            fn event(&mut self, _: &mut Engine, event: BuildEvent) {
+                if event == BuildEvent::Key(KeyCode::KeyR) {
+                    self.turned += 1;
+                }
+            }
+            fn captures(&self, key: KeyCode) -> bool {
+                key == KeyCode::KeyR
+            }
+            fn menu_title(&self) -> Option<&str> {
+                Some("Shop")
+            }
+            fn menu_page(&self, _: &Engine, p: &mut MenuPanel<'_, '_>) {
+                p.button([0, 0, 80, 20], 7, "Buy", false);
+                p.hotspot([0, 30, 40, 40], 8);
+                p.swatch(4, 34, 16, ids::BRICK);
+            }
+            fn menu_button(&mut self, e: &mut Engine, id: u32) {
+                self.bought.push(id);
+                if id == 8 {
+                    e.equip_tool(Tool::Bridge);
+                    e.resume_menu();
+                }
+            }
+        }
+        let shop = |e: &mut Engine| e.build_tool_mut::<Shop>().map(|s| (s.bought.clone(), s.turned)).unwrap();
+        let mut e = scene();
+        e.input.captured = true;
+        e.set_build_tool(Shop::default());
+        e.enable_sculpting();
+        e.offer_tools(&[Tool::Modules, Tool::Axe, Tool::Sculpt], &[Tool::Bridge, Tool::Level]);
+        assert_eq!(e.tool(), Tool::Sculpt, "a tool on offer stays in hand");
+        assert!(e.offers(Tool::Level) && !e.offers(Tool::Earth) && !e.offers(Tool::Garden));
+        // the numbers pick from the row, the next-tool key cycles it
+        e.action(&mut (), action::MATERIALS[2], true);
+        assert_eq!(e.tool(), Tool::Sculpt);
+        for t in [Tool::Modules, Tool::Axe, Tool::Sculpt] {
+            e.action(&mut (), action::NEXT_TOOL, true);
+            assert_eq!(e.tool(), t);
+        }
+        // R belongs to the build tool in hand, and only there
+        e.action(&mut (), action::MATERIALS[0], true);
+        e.key(&mut (), KeyCode::KeyR, true);
+        e.key(&mut (), KeyCode::KeyR, false);
+        assert_eq!(shop(&mut e).1, 1);
+        assert_eq!(e.tool(), Tool::Modules, "R did not swap tools");
+        // B opens the catalogue; its buttons go to the tool, not the game
+        e.action(&mut (), action::MATERIALS[1], true);
+        assert!(e.menu_key(&mut (), KeyCode::KeyB, true));
+        assert!(e.paused() && e.menu.page == Page::Build);
+        assert_eq!(e.tool(), Tool::Modules, "the catalogue is the build tool's");
+        click(&mut e, Action::Build(7));
+        assert_eq!(shop(&mut e).0, [7]);
+        assert!(e.paused());
+        click(&mut e, Action::Build(8));
+        assert_eq!(shop(&mut e).0, [7, 8]);
+        assert!(!e.paused());
+        // a tool it hands out is held in the Build slot of the row
+        assert_eq!(e.tool(), Tool::Bridge);
+        assert!(e.under_build(Tool::Bridge));
+        e.frame(&mut (), 0.0);
+        // the pack shows the offered tools only
+        e.open_menu(Page::Tools);
+        e.frame(&mut (), 0.0);
+        let shown: Vec<Tool> = e.menu.hits.iter().filter_map(|h| if let Action::Equip(t) = h.0 { Some(t) } else { None }).collect();
+        assert!(shown.contains(&Tool::Level) && !shown.contains(&Tool::Earth), "{shown:?}");
+        // the row belongs to the game: a save from an older pack keeps it
+        struct Keeper;
+        impl Game for Keeper {
+            fn save_player(&self) -> bool {
+                true
+            }
+        }
+        e.resume_menu();
+        e.action(&mut (), action::MATERIALS[1], true);
+        assert_eq!(e.tool(), Tool::Axe);
+        let data = e.save(&Keeper);
+        e.load(&mut Keeper, &data).unwrap();
+        assert_eq!(e.field.pins[..4], [Some(Tool::Modules), Some(Tool::Axe), Some(Tool::Sculpt), None]);
+        assert!(e.offers(Tool::Level) && !e.offers(Tool::Earth));
+        assert_eq!(e.tool(), Tool::Axe, "the tool in hand comes back");
     }
 
     #[test]

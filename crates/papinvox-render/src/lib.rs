@@ -13,6 +13,8 @@ mod blueprint;
 mod bodies;
 mod camera;
 pub mod effects;
+mod finish;
+mod flames;
 mod gpu;
 pub mod lights;
 mod lod;
@@ -32,6 +34,7 @@ pub use blueprint::Blueprint;
 pub use bodies::{gpu_bodies, with_bvh, GpuBody};
 pub use camera::Camera;
 pub use effects::TerrainChange;
+pub use flames::MAX_FLAMES;
 pub use palette::{material_keys, trace_source};
 pub use renderer::{Renderer, UploadStats};
 pub use ripples::{MAX_IMPACTS, RIPPLE_N};
@@ -47,9 +50,27 @@ use ripples::*;
 use taa::*;
 use timer::*;
 
-pub const TRACE_WGSL: &str = concat!(include_str!("shaders/trace.wgsl"), "\n", include_str!("shaders/air.wgsl"));
+pub const TRACE_WGSL: &str = concat!(
+    include_str!("shaders/trace.wgsl"),
+    "\n",
+    include_str!("shaders/air.wgsl"),
+    "\n",
+    include_str!("shaders/flame.wgsl"),
+    "\n",
+    include_str!("shaders/glass.wgsl")
+);
 pub const BLIT_WGSL: &str = include_str!("shaders/blit.wgsl");
-pub const PARTICLES_WGSL: &str = concat!(include_str!("shaders/particles.wgsl"), "\n", include_str!("shaders/air.wgsl"));
+pub const PARTICLES_WGSL: &str =
+    concat!(include_str!("shaders/particles.wgsl"), "\n", include_str!("shaders/air.wgsl"), "\n", include_str!("shaders/flame.wgsl"));
+const FLAMES_WGSL: &str = concat!(
+    include_str!("shaders/particles.wgsl"),
+    "\n",
+    include_str!("shaders/air.wgsl"),
+    "\n",
+    include_str!("shaders/flame.wgsl"),
+    "\n",
+    include_str!("shaders/flames.wgsl")
+);
 pub const RIPPLE_WGSL: &str = include_str!("shaders/ripple.wgsl");
 pub const TAA_WGSL: &str = include_str!("shaders/taa.wgsl");
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -96,7 +117,8 @@ pub struct Params {
     pub object: [i32; 4],
     /// Size of the highlighted object's box, cells.
     pub object_size: [i32; 4],
-    /// Low corner of the light grid (grid-local cells, xyz).
+    /// Low corner of the light grid (grid-local cells, xyz), w = 1 when
+    /// there is glass about, plus 2 for polished surfaces.
     pub lights_o: [f32; 4],
     /// Coarse levels (`papinvox_core::lod`): x = how many are drawn, y = 1
     /// when the first is the far land in fine cells around the eye.
@@ -120,9 +142,17 @@ mod tests {
         let looks = super::looks::compile(super::looks::DEFAULT_LOOKS, &super::material_keys(), 4).unwrap();
         let trace = super::trace_source(&looks);
         let effects = format!("{trace}\n{}", super::effects::EFFECTS_WGSL);
-        let plan = super::blueprint::source(&trace);
+        let plan = super::finish::source(&super::blueprint::source(&trace));
+        // (as it is with glass and polished materials registered)
+        let glazed = plan.replace(
+            &super::palette::finish_source(&papinvox_core::material::catalog()),
+            "const HAS_GLASS: bool = true; const HAS_POLISH: bool = true; fn is_glass(m: u32) -> bool { return m == 70u; } fn is_polished(m: u32) -> bool { return m == 71u; }",
+        );
+        assert_ne!(plan, glazed);
         for (name, src) in [
-            ("blueprint", plan.as_str()),
+            ("blueprint and finish", plan.as_str()),
+            ("finish", glazed.as_str()),
+            ("flames", super::FLAMES_WGSL),
             ("trace", trace.as_str()),
             ("effects", effects.as_str()),
             ("blit", super::BLIT_WGSL),

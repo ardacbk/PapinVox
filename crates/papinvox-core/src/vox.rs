@@ -11,12 +11,13 @@
 //! (x, z, y), as [`VoxModel::engine_dims`] and [`VoxModel::dense`] give
 //! them.
 //!
-//! The renderer has no glass or metal surfaces, so a file's materials are
-//! mapped to the nearest the engine has ([`VoxScene::material_def`]):
-//! emission becomes a glowing material ([`MaterialDef::glowing`]), glass is
-//! light and brittle with a paler look, metal heavy and hard with a sheen
-//! that follows the surface; roughness sets the friction. What the file
-//! says is kept in [`VoxMaterial`] for a game to use as it likes.
+//! A file's materials are mapped to the nearest the engine has
+//! ([`VoxScene::material_def`]): emission becomes a glowing material
+//! ([`MaterialDef::glowing`]), glass a see-through one, light and brittle
+//! ([`MaterialDef::glass`]), metal and smooth plastic a polished one
+//! ([`MaterialDef::polished`]), metal heavy and hard besides; roughness sets
+//! the friction and how blurred the mirror image is. What the file says is
+//! kept in [`VoxMaterial`] for a game to use as it likes.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -608,8 +609,6 @@ impl VoxScene {
         let m = self.material(i);
         let mut d = MaterialDef::new(&format!("{prefix}_{i}"), c);
         d.name = format!("{prefix} {i}");
-        // rough surfaces grip, polished ones slide
-        d.friction = 0.3 + 0.6 * m.rough;
         let (density, hardness) = match m.surface {
             VoxSurface::Metal => (2700.0 + 5100.0 * m.metal, 0.6 + 0.35 * m.metal),
             VoxSurface::Glass => (2500.0, 0.1),
@@ -619,9 +618,17 @@ impl VoxScene {
         };
         d.density = density;
         d.hardness = hardness;
-        if m.surface == VoxSurface::Media {
-            d.foliage = true;
+        match m.surface {
+            VoxSurface::Media => d.foliage = true,
+            // (the file says how much of the light goes through, we keep its
+            // colour in what is left after 5 cm)
+            VoxSurface::Glass => d = d.glass(c.map(|v| (0.35 + 0.65 * v) * (0.4 + 0.6 * m.trans)), m.rough),
+            VoxSurface::Metal => d = d.polished(m.rough, true),
+            VoxSurface::Blend if m.rough < 0.5 => d = d.polished(m.rough, m.metal > 0.5),
+            _ => {}
         }
+        // rough surfaces grip, polished ones slide
+        d.friction = 0.3 + 0.6 * m.rough;
         if m.emit > 0.0 && m.surface == VoxSurface::Emit {
             // linear radiance; MagicaVoxel's flux is a power of ten-ish boost
             let lin = c.map(|v| v * v);
@@ -633,16 +640,13 @@ impl VoxScene {
 
     /// An appearance recipe for the material [`VoxScene::material_def`]
     /// made of index `i` (add it to `Config::extra_looks`): glass paler,
-    /// metal with a sheen that follows the surface, emission bright.
+    /// emission bright, the rest in the file's plain colour.
     pub fn look(&self, prefix: &str, i: u8) -> String {
         let m = self.material(i);
         let key = format!("{prefix}_{i}");
         // `{:.2}` keeps the numbers plain decimals the recipe language reads
         let body = match m.surface {
             VoxSurface::Glass => format!("albedo = mix(base, vec3(1), {:.2})", 0.35 * m.trans),
-            VoxSurface::Metal | VoxSurface::Blend => {
-                format!("albedo = base * ({:.2} + {:.2} * pow(max(0, normal.y), 2))", 1.0 - 0.3 * m.metal, 0.5 * m.metal * (1.0 - m.rough))
-            }
             VoxSurface::Emit => format!("emission = base * {:.2}", m.emit * (1.0 + m.flux)),
             _ => "albedo = base".into(),
         };
@@ -765,6 +769,7 @@ impl VoxScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::material::Finish;
 
     fn chunk(id: &[u8], body: &[u8]) -> Vec<u8> {
         let mut o = id.to_vec();
@@ -916,6 +921,7 @@ mod tests {
         assert!(s.material_def("m", 2).light.iter().any(|&c| c > 0.0));
         let metal = s.material_def("m", 1);
         assert!(metal.density > 6000.0 && metal.hardness > 0.8 && metal.friction < 0.5, "{metal:?}");
+        assert_eq!(metal.finish, Finish::Polished { roughness: 0.2, metal: true });
         assert_eq!(s.material(9), VoxMaterial::default());
         assert!(s.look("m", 1).starts_with("look m_1 {"));
         // the prefab: engine axes (file z up → y), lowest corner at the origin, 2³ cells a voxel
@@ -947,6 +953,9 @@ mod tests {
         };
         s.materials.insert(2, VoxMaterial { surface: VoxSurface::Glass, rough: 0.1, metal: 0.0, ior: 1.5, emit: 0.0, flux: 0.0, trans: 0.75, spec: 0.5 });
         s.materials.insert(4, VoxMaterial { surface: VoxSurface::Emit, emit: 2.0, flux: 3.0, ior: 1.25, ..VoxMaterial::default() });
+        let pane = s.material_def("m", 2);
+        assert!(matches!(pane.finish, Finish::Glass { clear, frost } if clear.iter().all(|&c| c > 0.2 && c < 1.0) && frost == 0.1), "{pane:?}");
+        assert!((pane.friction - 0.36).abs() < 1e-6, "the file's roughness sets the friction: {pane:?}");
         let back = VoxScene::parse(&s.write()).unwrap();
         for m in &mut s.models {
             m.palette = s.palette.clone();

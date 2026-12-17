@@ -83,7 +83,9 @@ impl Gfx {
         engine: &mut Engine,
         config: &Config,
     ) -> Result<Self, String> {
+        let clk = std::time::Instant::now();
         let mut renderer = Renderer::new(&device, &queue, format, engine.grid(), size);
+        eprintln!("CLK renderer {:?}", clk.elapsed());
         renderer.render_scale = config.render_scale.clamp(0.25, 1.0);
         renderer.resize(&device, size);
         // the renderer was built from the current grid (and levels, if any)

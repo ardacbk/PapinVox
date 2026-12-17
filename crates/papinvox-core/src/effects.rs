@@ -22,6 +22,10 @@ const RAIN_PER_S: f32 = 24_000.0;
 const RAIN_RINGS_PER_S: f32 = 900.0;
 /// A splashing body throws at most this many spray particles.
 const MAX_SPLASH: u32 = 400;
+/// Flames this near the eye throw sparks and smoke, metres, and the most
+/// flames that do, the nearest ones.
+const FIRE_RANGE_M: f32 = 32.0;
+const MAX_FIRES: usize = 24;
 
 /// What a particle does; the GPU update pass implements each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +50,10 @@ pub enum Kind {
     Bank = 7,
     /// A wind-blown flake. Snow cover is shaded separately from the particles.
     Snow = 8,
+    /// A glowing fleck off a fire: shoots up, swirls and burns out.
+    Spark = 9,
+    /// A puff of smoke: rises, swelling a little, and thins away.
+    Smoke = 10,
 }
 
 /// A burst of `count` new particles. Each starts at a random point of the
@@ -379,6 +387,46 @@ impl Effects {
                 life: (4.0, 9.0),
                 ..Emitter::new(Kind::Mote, eye - Vec3::Y * 0.2 * m, pollen)
             });
+        }
+    }
+
+    /// Sparks and smoke off the `flames` (global cells) near `eye`, for a
+    /// frame of `dt` seconds. The taller the flame, the more of both.
+    pub fn fires(&mut self, flames: &[crate::lights::Flame], eye: Vec3, dt: f32) {
+        if dt <= 0.0 || flames.is_empty() {
+            return;
+        }
+        let m = 1.0 / cell_m();
+        let mut near: Vec<(f32, &crate::lights::Flame)> = flames.iter().map(|f| (f.heart().distance(eye), f)).filter(|(d, _)| *d < FIRE_RANGE_M * m).collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (d, f) in near.into_iter().take(MAX_FIRES) {
+            let tall = f.height / m;
+            let half = (f.hi - f.lo) * 0.5;
+            let foot = (f.lo + f.hi) * 0.5;
+            // fewer where they are specks
+            let share = 1.0 - 0.7 * d / (FIRE_RANGE_M * m);
+            let sparks = self.count(40.0 * tall * share * dt.min(0.1));
+            if sparks > 0 {
+                self.emit(Emitter {
+                    spread: Vec3::new(half.x * 0.7, f.height * 0.2, half.z * 0.7),
+                    vel: Vec3::Y * (0.9 + 0.8 * tall) * m,
+                    jitter: 0.45 * m,
+                    size: small_size(),
+                    life: (0.35, 1.0 + tall.min(1.0)),
+                    ..Emitter::new(Kind::Spark, foot + Vec3::Y * (half.y + f.height * 0.35), sparks)
+                });
+            }
+            let smoke = self.count(9.0 * tall * share * dt.min(0.1));
+            if smoke > 0 {
+                self.emit(Emitter {
+                    spread: Vec3::new(half.x * 0.5 + 0.06 * f.height, f.height * 0.08, half.z * 0.5 + 0.06 * f.height),
+                    vel: Vec3::Y * 0.7 * m,
+                    jitter: 0.08 * m,
+                    size: if tall > 0.5 { big_size() } else { small_size() },
+                    life: (0.7, 1.3 + tall.min(1.5)),
+                    ..Emitter::new(Kind::Smoke, foot + Vec3::Y * (half.y + f.height * 0.98), smoke)
+                });
+            }
         }
     }
 
@@ -935,6 +983,25 @@ mod tests {
         sim.crumbs.push(chip);
         fx.emit_crumbs(&sim);
         assert!(!fx.emitters.is_empty());
+    }
+
+    #[test]
+    fn only_flames_near_the_eye_throw_sparks_and_smoke() {
+        let m = 1.0 / cell_m();
+        let flame =
+            |x: f32| crate::lights::Flame { lo: Vec3::X * x * m, hi: (Vec3::X * x + 0.1) * m, height: 0.4 * m, radiance: Vec3::ONE, cells: 4, beat: 0.0 };
+        let mut fx = Effects::new();
+        for _ in 0..60 {
+            fx.fires(&[flame(3.0), flame(90.0)], Vec3::ZERO, 1.0 / 60.0);
+        }
+        for kind in [Kind::Spark, Kind::Smoke] {
+            let n: u32 = fx.emitters.iter().filter(|e| e.kind == kind).map(|e| e.count).sum();
+            assert!((2..=24).contains(&n), "{kind:?}: {n} a second");
+        }
+        assert!(fx.emitters.iter().all(|e| e.pos.x < 4.0 * m));
+        fx.begin_frame();
+        fx.fires(&[flame(3.0)], Vec3::ZERO, 0.0);
+        assert!(fx.emitters.is_empty(), "nothing while the game stands still");
     }
 
     #[test]

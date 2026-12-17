@@ -24,6 +24,7 @@ pub mod body;
 pub mod body_cells;
 pub mod cache;
 pub mod effects;
+pub mod fall;
 pub mod far;
 pub mod fasthash;
 pub mod field;

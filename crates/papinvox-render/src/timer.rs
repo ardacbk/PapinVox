@@ -12,6 +12,7 @@ pub struct PassTimes {
     /// rays, and the water reflections after the shading.
     pub before: Option<f64>,
     pub after: Option<f64>,
+    /// Particles, grass and flames, and glass and polished surfaces after.
     pub particles: f64,
     pub taa: f64,
     pub blit: f64,

@@ -438,6 +438,7 @@ pub fn crown_reach() -> u32 {
 }
 
 mod crown;
+pub mod fell;
 use crown::{Crown, CrownMask};
 
 /// A set of cells as 512-bit masks of 8³ bricks: the walks test a cell's
@@ -524,6 +525,8 @@ enum Walk {
     /// foliage they touch (in the order seen).
     Frame(FrameWalk),
     Crown(Box<Crown>),
+    /// One side of a cut trunk against what it still touches.
+    Bond(Box<fell::Bond>),
     /// Foliage from a foliage seed: held if it reaches a cell that carries.
     Loose {
         stack: Vec<IVec3>,
@@ -586,6 +589,10 @@ pub struct SupportJob {
     /// Seeds next to removed cells, and placed cells (support on placement).
     pub removal: Vec<IVec3>,
     pub placed: Vec<IVec3>,
+    /// The trunk this job's cut went through, if it did (rule 6).
+    pub felled: Option<fell::Felled>,
+    /// Sides of that cut weighed so far.
+    weighed: usize,
     /// Work units since the job (re)started: re-running this many units on
     /// the same world rebuilds the job's state (checkpoints).
     pub units: u64,
@@ -619,6 +626,8 @@ impl SupportJob {
         Self {
             removal,
             placed,
+            felled: None,
+            weighed: 0,
             units: 0,
             budget,
             phase: 0,
@@ -639,7 +648,8 @@ impl SupportJob {
     /// Forget all progress (a solid cell it depends on changed).
     pub fn restart(&mut self) {
         let (removal, placed) = (std::mem::take(&mut self.removal), std::mem::take(&mut self.placed));
-        *self = Self::from_seeds(removal, placed, self.budget);
+        let felled = self.felled.take();
+        *self = Self { felled, ..Self::from_seeds(removal, placed, self.budget) };
     }
 
     pub fn done(&self) -> bool {
@@ -701,10 +711,17 @@ impl SupportJob {
     fn free_seed_ahead(&self, world: &World) -> bool {
         let seeds = if self.phase == 0 { &self.removal } else { &self.placed };
         let Some(&s) = seeds.get(self.next).or_else(|| self.extra.get(self.next - seeds.len())) else {
-            return true; // the end of a phase
+            // the end of a phase, unless a cut trunk has still to be weighed
+            return !self.bond_ahead();
         };
         let m = world.material(s);
         self.claimed.contains(&s) || if is_foliage(m) { self.leaf_held.contains(&s) } else { self.anchored.contains(&s) || !carries(m) }
+    }
+
+    /// Is there a side of a cut trunk left to weigh? None is once a side
+    /// came loose.
+    fn bond_ahead(&self) -> bool {
+        self.phase == 0 && self.felled.as_ref().is_some_and(|f| self.weighed < f.sides.len() && !f.sides.iter().flatten().any(|c| self.claimed.contains(c)))
     }
 
     /// A part is proven detached: claim its cells. Foliage proven held so
@@ -724,6 +741,13 @@ impl SupportJob {
             Some(&s) => s,
             None => match self.extra.get(self.next - seeds.len()) {
                 Some(&s) => s,
+                None if self.bond_ahead() => {
+                    let felled = self.felled.as_ref().unwrap();
+                    let bond = fell::Bond::new(world, &felled.sides[self.weighed], felled.over(self.weighed));
+                    self.weighed += 1;
+                    self.walk = Some(Walk::Bond(Box::new(bond)));
+                    return 1;
+                }
                 None => {
                     // the placement pass starts from fresh caches
                     self.phase += 1;
@@ -770,11 +794,28 @@ impl SupportJob {
         1
     }
 
-    /// One pop of the walk (one unit).
+    /// One pop of the walk (one unit), or a bigger step of it and its units.
     fn walk_step(&mut self, world: &World, anchor_y: i32) -> u64 {
         match self.walk.take().unwrap() {
             Walk::Frame(walk) => self.frame_pop(world, anchor_y, walk),
             Walk::Loose { stack, seen, cells } => self.loose_pop(world, stack, seen, cells),
+            Walk::Bond(mut bond) => {
+                let verdict = bond.step(world, anchor_y, &mut self.memo);
+                if bond.lo.x <= bond.hi.x {
+                    self.touch(bond.lo);
+                    self.touch(bond.hi);
+                }
+                match verdict {
+                    fell::Verdict::Working(units) => {
+                        self.walk = Some(Walk::Bond(bond));
+                        return units;
+                    }
+                    fell::Verdict::Held => {}
+                    fell::Verdict::Loose(cells, seen, leaves) => {
+                        self.walk = Some(Walk::Crown(Box::new(Crown::new(cells, seen, leaves, self.lo, self.hi))));
+                    }
+                }
+            }
             Walk::Crown(mut crown) => {
                 if crown.step(world, &self.claimed) {
                     let (cells, frame, mask, frontier) = crown.finish();

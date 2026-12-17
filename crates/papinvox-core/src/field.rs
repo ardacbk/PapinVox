@@ -704,13 +704,13 @@ pub(crate) fn plan(world: &World, water: &Water, at: IVec3, radius: i32, mode: S
     plan_stroke(world, water, at, radius, mode).0.into_iter().flat_map(|(p, n, m)| (0..n).map(move |i| (p + IVec3::X * i as i32, m))).collect()
 }
 
-/// The ordered x runs a stroke changes, and whether it broke a standing trunk.
-pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> (StrokeRuns, bool) {
-    let mut broke = false;
+/// The ordered x runs a stroke changes, and the axis of a standing trunk it broke.
+pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> (StrokeRuns, Option<usize>) {
+    let mut broke = None;
     let mut writes = match mode {
         Stroke::Sweep { to, cut } if to.clamp(IVec3::splat(-MAX_SWEEP * radius), IVec3::splat(MAX_SWEEP * radius)) == to => {
             let reach = radius + to.abs().max_element() / 2 + 1;
-            return (sweep::sweep(&Patch::new(world, water, at, reach), at, radius, to, cut), false);
+            return (sweep::sweep(&Patch::new(world, water, at, reach), at, radius, to, cut), None);
         }
         Stroke::Sweep { .. } => vec![],
         Stroke::Chop => notch(world, at, radius),

@@ -61,6 +61,8 @@ const K_RAIN: u32 = 5u;
 const K_LEAF: u32 = 6u;
 const K_SNOW: u32 = 8u;
 const K_BANK: u32 = 7u;
+const K_SPARK: u32 = 9u;
+const K_SMOKE: u32 = 10u;
 const MAT_GRASS: u32 = 3u;
 // palette w: material flags (papinvox_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
 
@@ -257,6 +259,22 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         // (pollen carried by the wind: gone where it meets something)
         dead = dot(p.vel, p.vel) > 0.0 && blocks_ray(world_mat(p.pos));
     }
+    // (what rises from a fire, in the wind that bends the flames)
+    if (!dead && (k == K_SPARK || k == K_SMOKE)) {
+        let wind = vec3<f32>(P.sway.z, 0.0, P.sway.w) * ((0.12 + 0.5 * P.sway.y) * cpm);
+        let ph = t * (2.2 + 3.0 * shade) + f32(seed) * 0.37;
+        let curl = vec3<f32>(sin(ph), 0.35 * sin(ph * 1.7), cos(ph * 1.21));
+        if (k == K_SPARK) {
+            // hot air carries it up; it slows, swirls and burns out
+            p.vel += (wind + vec3<f32>(0.0, 0.55 * cpm, 0.0) - p.vel) * min(1.3 * dt, 1.0);
+            p.pos += (p.vel + curl * (0.22 * cpm)) * dt;
+        } else {
+            p.vel += (wind * 1.4 + vec3<f32>(0.0, 0.32 * cpm, 0.0) - p.vel) * min(0.8 * dt, 1.0);
+            p.pos += (p.vel + curl * (0.07 * cpm)) * dt;
+        }
+        let m = world_mat(p.pos);
+        dead = m == MAT_WATER || blocks_ray(m);
+    }
     if (dead) {
         p.life = 0.0;
         particles[i] = p;
@@ -269,7 +287,8 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // `near`: the root is on the far land round the eye (level 0), not in the grid.
 fn grass_light(root: vec3<f32>, near: bool) -> u32 {
-    // Sun visibility from just above the ground.
+    // Sun visibility from just above the ground (glass lets light in).
+    pass_glass = true;
     let sun = normalize(P.sun_dir.xyz);
     let lift = root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5;
     var shaded: bool;
@@ -477,8 +496,11 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // A translated n by n scan owns every slot exactly once, including
     // across negative coordinates. World tags reject wrapped columns.
-    let rem = (col / sp) % i32(n);
-    let tile = vec2<u32>(select(rem, rem + vec2<i32>(i32(n)), rem < vec2<i32>(0)));
+    // Vulkan leaves the remainder of a negative integer undefined (one
+    // driver takes it as unsigned, so columns west of zero landed in the
+    // slots of others and left blades at their height in the air): shift
+    // the column index above zero by whole windows first.
+    let tile = vec2<u32>(col / sp + vec2<i32>(i32(n) * (0x40000000 / i32(n)))) % n;
     let cache = F.c.y + tile.x + tile.y * n;
     let old = grass[cache];
     let coord = vec2<u32>(u32(x), u32(z));

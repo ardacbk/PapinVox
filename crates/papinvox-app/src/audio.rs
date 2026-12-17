@@ -6,7 +6,8 @@
 //! ([`crate::Engine::play`]); the window layer places them around the
 //! listener (distance and left/right) and mixes them on the audio thread.
 //! Besides these, three beds play all the time at levels the engine sets
-//! ([`Ambience`]): still water lapping, flowing water babbling, and rain.
+//! ([`Ambience`]): still water lapping, flowing water babbling,
+//! rain, and fire crackling.
 //!
 //! The world shapes what is heard ([`Acoustics`]): with the head under
 //! water everything is muffled and lower, crossfading at the surface; in a
@@ -148,6 +149,37 @@ impl Bubbles {
         self.t += 1.0 / rate;
         self.phase += std::f32::consts::TAU * self.hz * (1.0 + 0.6 * u) / rate;
         self.phase.sin() * self.amp * (1.0 - u) * (self.t / 0.002).min(1.0)
+    }
+}
+
+/// Wood snapping in a fire: short bursts of bright noise, many faint ones
+/// and now and then a loud pop, thicker some moments than others.
+#[derive(Clone, Copy, Default)]
+struct Crackle {
+    level: f32,
+    /// How fast the snap dies away, seconds.
+    fade: f32,
+    lp: f32,
+    /// How lively the fire is just now, and what that drifts towards.
+    fit: f32,
+    to: f32,
+}
+
+impl Crackle {
+    fn sample(&mut self, rng: &mut u32, rate: f32) -> f32 {
+        if next(rng) < 2.0 / rate {
+            self.to = next(rng).powi(2);
+        }
+        self.fit += (self.to - self.fit) * 4.0 / rate;
+        if next(rng) < (3.0 + 26.0 * self.fit) / rate {
+            let hard = next(rng).powi(5);
+            self.level = self.level.max(0.10 + 0.75 * hard);
+            self.fade = 0.0012 + 0.006 * hard;
+        }
+        self.level *= (-1.0 / (self.fade.max(1e-4) * rate)).exp();
+        let white = next(rng) * 2.0 - 1.0;
+        self.lp += 0.45 * (white - self.lp);
+        (0.35 * white + self.lp) * self.level
     }
 }
 
@@ -649,7 +681,7 @@ fn music_thread(path: std::path::PathBuf, looped: bool) -> Result<(Receiver<Vec<
     Ok((rx, rate, channels))
 }
 
-/// How loud the beds play: still water, flowing water and rain, each as the
+/// How loud the beds play: still water, flowing water, rain and fire, each as the
 /// gains for the left and right ear (see [`Ambience::gains`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ambience {
@@ -661,16 +693,19 @@ pub struct Ambience {
     pub flow_at: Option<Vec3>,
     /// Rain, 0..1, all around.
     pub rain: f32,
+    /// Fires burning nearby, 0..1, and where most of them are.
+    pub fire: f32,
+    pub fire_at: Option<Vec3>,
 }
 
-/// Bed gains, left and right: still water, flowing water, rain.
-pub type BedGains = [[f32; 2]; 3];
+/// Bed gains, left and right: still water, flowing water, rain, fire.
+pub type BedGains = [[f32; 2]; 4];
 
 impl Ambience {
     /// The beds' gains as heard from `camera`.
     pub fn gains(&self, camera: &Camera, cells_per_metre: f32, master: f32) -> BedGains {
-        // the water beds are placed like sounds, but never quite to one side:
-        // water is spread out
+        // these beds are placed like sounds, but never quite to one side:
+        // water is spread out, and a fire lights up a whole room
         let at = |level: f32, at: Option<Vec3>| {
             let ev = SoundEvent::new(Sound::Swim, at, level);
             let g = place(&ev, camera, cells_per_metre, master).unwrap_or([0.0; 2]);
@@ -678,7 +713,12 @@ impl Ambience {
             [0.6 * g[0] + 0.4 * mid, 0.6 * g[1] + 0.4 * mid]
         };
         let r = self.rain.clamp(0.0, 1.0) * master * std::f32::consts::FRAC_1_SQRT_2;
-        [at(self.calm.clamp(0.0, 1.0) * 0.3, self.calm_at), at(self.flow.clamp(0.0, 1.0) * 0.5, self.flow_at), [r, r]]
+        [
+            at(self.calm.clamp(0.0, 1.0) * 0.3, self.calm_at),
+            at(self.flow.clamp(0.0, 1.0) * 0.5, self.flow_at),
+            [r, r],
+            at(self.fire.clamp(0.0, 1.0) * 0.55, self.fire_at),
+        ]
     }
 }
 
@@ -688,14 +728,24 @@ struct Beds {
     target: BedGains,
     rng: u32,
     t: f32,
-    lp: [f32; 6],
+    lp: [f32; 8],
+    crackle: Crackle,
     bubbles: [Bubbles; 2],
     drop: f32,
 }
 
 impl Beds {
     fn new() -> Self {
-        Self { gain: [[0.0; 2]; 3], target: [[0.0; 2]; 3], rng: 0x5EED_1234, t: 0.0, lp: [0.0; 6], bubbles: [Bubbles::default(); 2], drop: 0.0 }
+        Self {
+            gain: [[0.0; 2]; 4],
+            target: [[0.0; 2]; 4],
+            rng: 0x5EED_1234,
+            t: 0.0,
+            lp: [0.0; 8],
+            crackle: Crackle::default(),
+            bubbles: [Bubbles::default(); 2],
+            drop: 0.0,
+        }
     }
 
     /// One frame: left and right.
@@ -752,6 +802,15 @@ impl Beds {
             let v = (self.lp[4] - self.lp[5]) * (0.35 + self.drop);
             out[0] += v * self.gain[2][0];
             out[1] += v * self.gain[2][1];
+        }
+        // fire: a low flutter of burning gas, and wood snapping in fits
+        if self.gain[3][0] + self.gain[3][1] > 1e-4 {
+            self.lp[6] += lp(420.0) * (noise - self.lp[6]);
+            self.lp[7] += lp(70.0) * (self.lp[6] - self.lp[7]);
+            let flutter = 0.55 + 0.25 * (t * 23.0 + 3.0 * (t * 1.7).sin()).sin() * (t * 2.9).sin() + 0.2 * (t * 7.3).sin();
+            let v = (self.lp[6] - self.lp[7]) * 1.5 * flutter + self.crackle.sample(&mut self.rng, rate);
+            out[0] += v * self.gain[3][0];
+            out[1] += v * self.gain[3][1];
         }
         out
     }
@@ -990,7 +1049,7 @@ mod tests {
         let rate = 48000.0;
         let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
         let bed = |k: usize| {
-            let mut g = [[0.0; 2]; 3];
+            let mut g = [[0.0; 2]; 4];
             g[k] = [0.5, 0.5];
             let x = render_beds(g, 4.0, rate);
             let x = &x[x.len() / 4..];
@@ -1007,10 +1066,10 @@ mod tests {
     fn beds_play_at_their_levels() {
         let rate = 48000.0;
         let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
-        let silent = render_beds([[0.0; 2]; 3], 0.5, rate);
+        let silent = render_beds([[0.0; 2]; 4], 0.5, rate);
         assert!(silent.iter().all(|v| *v == 0.0));
-        for k in 0..3 {
-            let mut g = [[0.0; 2]; 3];
+        for k in 0..4 {
+            let mut g = [[0.0; 2]; 4];
             g[k] = [0.5, 0.5];
             let x = render_beds(g, 1.0, rate);
             assert!(x.iter().all(|v| v.is_finite() && v.abs() <= 1.0), "bed {k}");
@@ -1020,9 +1079,10 @@ mod tests {
         }
         // far water is quieter, rain is the same everywhere
         let cam = Camera::look_at(Vec3::ZERO, Vec3::X, 70.0);
-        let a = |at: Vec3| Ambience { calm: 1.0, calm_at: Some(at), flow: 1.0, flow_at: Some(at), rain: 0.5 }.gains(&cam, 10.0, 1.0);
+        let a =
+            |at: Vec3| Ambience { calm: 1.0, calm_at: Some(at), flow: 1.0, flow_at: Some(at), rain: 0.5, fire: 1.0, fire_at: Some(at) }.gains(&cam, 10.0, 1.0);
         let (near, far) = (a(Vec3::new(20.0, 0.0, 0.0)), a(Vec3::new(300.0, 0.0, 0.0)));
-        assert!(far[1][0] < 0.5 * near[1][0] && far[2] == near[2]);
+        assert!(far[1][0] < 0.5 * near[1][0] && far[3][0] < 0.5 * near[3][0] && far[2] == near[2]);
     }
 
     #[test]

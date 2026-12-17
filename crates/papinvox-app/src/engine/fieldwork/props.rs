@@ -254,7 +254,9 @@ impl Engine {
             _ => {
                 let axe = tool == Tool::Axe;
                 let base = hand * 1.18 + Vec3::new(0.035, 0.082, -0.16) + Vec3::new(-0.26, 0.07, -0.17) * swing;
-                let rot = Quat::from_euler(glam::EulerRot::YXZ, -0.71, -0.22 - swing * 0.96, 0.35 + sway - swing * 0.65);
+                // the axe swings in the plane its cut leans in
+                let lean = if axe { Quat::from_rotation_z(-(self.field.blade.degrees() as f32).to_radians()) } else { Quat::IDENTITY };
+                let rot = lean * Quat::from_euler(glam::EulerRot::YXZ, -0.71, -0.22 - swing * 0.96, 0.35 + sway - swing * 0.65);
                 let pivot = if axe { Vec3::new(0.23, 0.57, 0.06) } else { Vec3::new(0.125, 0.56, 0.05) };
                 held(base, rot, pivot);
             }

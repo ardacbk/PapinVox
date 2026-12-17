@@ -2,6 +2,7 @@
 //! appearance recipes compiled into the trace shader.
 
 use super::*;
+use papinvox_core::material::{Finish, Material};
 
 /// Inputs of the appearance recipes on the GPU.
 pub(crate) struct LookRes {
@@ -33,7 +34,9 @@ const MAT_FLAG_JOINERY: u32 = 8;
 const MAT_FLAG_TIMBER: u32 = 16;
 
 /// 256 entries of colour (linear) and flags, then 256 of the light each
-/// material gives off (trace.wgsl `palette[256 + id]`).
+/// material gives off, or of what its finish needs: glass what 5 cm of it
+/// let through and its frost, a polished one its roughness and whether it is
+/// metal (trace.wgsl `palette[256 + id]`).
 pub(crate) fn base_palette() -> Vec<[f32; 4]> {
     let mut pal: Vec<[f32; 4]> = vec![[1.0, 0.0, 1.0, 0.0]; 256];
     pal.resize(512, [0.0; 4]);
@@ -49,7 +52,11 @@ pub(crate) fn base_palette() -> Vec<[f32; 4]> {
                 _ => 0,
             };
         pal[m.id as usize] = [lin(m.color[0]), lin(m.color[1]), lin(m.color[2]), flags as f32];
-        pal[256 + m.id as usize] = [m.light[0], m.light[1], m.light[2], 0.0];
+        pal[256 + m.id as usize] = match m.finish {
+            Finish::Matte => [m.light[0], m.light[1], m.light[2], 0.0],
+            Finish::Polished { roughness, metal } => [roughness, f32::from(u8::from(metal)), 0.0, 0.0],
+            Finish::Glass { clear, frost } => [clear[0], clear[1], clear[2], frost],
+        };
     }
     pal
 }
@@ -61,7 +68,41 @@ pub fn material_keys() -> Vec<(&'static str, u16)> {
 
 /// The trace shader with a set of compiled recipes.
 pub fn trace_source(l: &looks::Looks) -> String {
-    format!("{TRACE_WGSL}\n{}", l.wgsl)
+    format!("{TRACE_WGSL}\n{}\n{}", finish_source(&catalog()), l.wgsl)
+}
+
+/// The shader's tests for glass and polished materials, written out from the
+/// ids: comparisons the compiler folds away when there are none.
+pub(crate) fn finish_source(materials: &[Material]) -> String {
+    let test = |name: &str, flag: &str, want: fn(&Finish) -> bool| {
+        let mut ids: Vec<u16> = materials.iter().filter(|m| want(&m.finish)).map(|m| m.id).collect();
+        ids.sort_unstable();
+        // runs of neighbouring ids
+        let mut runs: Vec<(u16, u16)> = vec![];
+        for id in ids {
+            match runs.last_mut() {
+                Some((_, hi)) if *hi + 1 == id => *hi = id,
+                _ => runs.push((id, id)),
+            }
+        }
+        let any = if runs.is_empty() {
+            "false".into()
+        } else {
+            runs.iter().map(|(a, b)| if a == b { format!("m == {a}u") } else { format!("(m - {a}u) <= {}u", b - a) }).collect::<Vec<_>>().join(" || ")
+        };
+        format!("const {flag}: bool = {};\nfn {name}(m: u32) -> bool {{ return {any}; }}\n", !runs.is_empty())
+    };
+    test("is_glass", "HAS_GLASS", |f| matches!(f, Finish::Glass { .. })) + &test("is_polished", "HAS_POLISH", |f| matches!(f, Finish::Polished { .. }))
+}
+
+/// Whether any registered material is glass.
+pub(crate) fn has_glass() -> bool {
+    catalog().iter().any(|m| matches!(m.finish, Finish::Glass { .. }))
+}
+
+/// Whether any registered material is glass, or polished.
+pub(crate) fn any_finish() -> bool {
+    catalog().iter().any(|m| m.finish != Finish::Matte)
 }
 
 impl LookRes {
@@ -152,9 +193,31 @@ impl LookRes {
         base.iter()
             .enumerate()
             .map(|(i, p)| {
+                if i >= 256 {
+                    return *p;
+                }
                 let look = self.current.has_look.get(i).copied().unwrap_or(false);
                 [p[0], p[1], p[2], ((p[3] as u32 & !MAT_FLAG_LOOK) | if look { MAT_FLAG_LOOK } else { 0 }) as f32]
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_tests_cover_exactly_their_materials() {
+        let mut all = catalog();
+        let none = finish_source(&all);
+        assert!(none.contains("HAS_GLASS: bool = false") && none.contains("HAS_POLISH: bool = false"), "{none}");
+        let glass = Finish::Glass { clear: [0.9; 3], frost: 0.0 };
+        let base = all[1].clone();
+        for (id, finish) in [(70, glass), (71, glass), (73, glass), (72, Finish::Polished { roughness: 0.2, metal: false })] {
+            all.push(Material { id, finish, ..base.clone() });
+        }
+        let some = finish_source(&all);
+        assert!(some.contains("return (m - 70u) <= 1u || m == 73u;") && some.contains("return m == 72u;"), "{some}");
     }
 }

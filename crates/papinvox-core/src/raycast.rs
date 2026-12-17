@@ -16,6 +16,7 @@
 use crate::fasthash::FastMap;
 use crate::lights::{brick_light, dense_brick_light, BrickLight};
 use crate::material::blocks_ray;
+use crate::material::Glow;
 use crate::packed::{Packed, PackedBrick};
 use crate::world::{Brick, MaterialId, World, AIR, BRICK};
 use glam::{IVec3, Vec3};
@@ -386,8 +387,9 @@ pub struct GpuGrid {
     /// Encoded bodies by id, kept while their shape revision is unchanged.
     body_cache: FastMap<u64, BodyData>,
     pub body_format: BodyFormat,
-    /// Glowing cells of the world, one light per grid-local brick (centres
-    /// in grid-local cells).
+    /// Glowing and burning cells of the world, one light per grid-local
+    /// brick (centres in grid-local cells), and the bricks that hold glass
+    /// or something polished.
     pub lights: FastMap<IVec3, BrickLight>,
     /// Goes up whenever [`Self::lights`] changes.
     pub lights_revision: u64,
@@ -443,7 +445,7 @@ struct BodyData {
     dims: IVec3,
     entries: Vec<u32>,
     dry: Vec<u32>,
-    /// Its glowing cells, in its local cells.
+    /// Its glowing, glass and polished cells, in its local cells.
     lights: Vec<BrickLight>,
 }
 
@@ -499,8 +501,8 @@ impl GpuGrid {
             len: usize,
         }
         type Built = (u32, Vec<(usize, Encoded<Record>)>);
-        let emitters = crate::material::emitters();
-        let emitters = &emitters;
+        let glows = crate::material::glows();
+        let glows = &glows;
         let mut found: Vec<Vec<(IVec3, BrickLight)>> = vec![];
         let mut slabs = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
@@ -523,7 +525,7 @@ impl GpuGrid {
                                         if ch.is_collapsed() {
                                             match ch.brick(0) {
                                                 Brick::Empty => continue,
-                                                Brick::Uniform(m) if !emitters.iter().any(|e| e.0 == *m) => {
+                                                Brick::Uniform(m) if !glows.iter().any(|e| e.id == *m) => {
                                                     out.push((gi, vec![(0, Encoded::Entry(UNIFORM_BIT | u32::from(*m)))]));
                                                     continue;
                                                 }
@@ -542,7 +544,7 @@ impl GpuGrid {
                                                 Some(ch) => Some(ch.brick(k)),
                                                 None => world.brick(origin_brick + l),
                                             };
-                                            if let Some(light) = brick.and_then(|b| brick_light(b, l * BRICK, emitters)) {
+                                            if let Some(light) = brick.and_then(|b| brick_light(b, l * BRICK, glows)) {
                                                 lights.push((l, light));
                                             }
                                             // One allocation stream per slab. Hash the final GPU
@@ -808,7 +810,19 @@ impl GpuGrid {
                         && b.edit_bounds.is_some_and(|(rev, _, _)| rev == d.revision && b.revision == rev + 1) =>
                 {
                     let (_, lo, hi) = b.edit_bounds.unwrap();
-                    self.patch_body(b, &mut d, lo / BRICK, hi / BRICK, &mut up);
+                    let (lo, hi) = (lo / BRICK, hi / BRICK);
+                    let bricks = (lo.z..=hi.z).flat_map(|z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))));
+                    self.patch_body(b, &mut d, &bricks.collect::<Vec<_>>(), &mut up);
+                    d.dry = crate::hull::dry_cells(b);
+                    d
+                }
+                // leaves keep no water out: the dry cells stay
+                Some(mut d)
+                    if d.flat.is_none()
+                        && self.body_format != BodyFormat::Flat
+                        && b.shed_bricks.as_ref().is_some_and(|(rev, _)| *rev == d.revision && b.revision == rev + 1) =>
+                {
+                    self.patch_body(b, &mut d, &b.shed_bricks.as_ref().unwrap().1, &mut up);
                     d
                 }
                 stale => {
@@ -872,45 +886,41 @@ impl GpuGrid {
         self.body_slots.get(i).and_then(|s| self.body_cache.get(&s.id)).map_or(&[], |d| &d.lights)
     }
 
-    fn patch_body(&mut self, b: &crate::body::VoxelBody, data: &mut BodyData, lo: IVec3, hi: IVec3, up: &mut Upload) {
-        let emitters = crate::material::emitters();
-        let brick = |l: &BrickLight| l.centre.as_ivec3() / BRICK;
-        data.lights.retain(|l| brick(l).cmplt(lo).any() || brick(l).cmpgt(hi).any());
-        for z in lo.z..=hi.z {
-            for y in lo.y..=hi.y {
-                for x in lo.x..=hi.x {
-                    let i = (x + data.dims.x * (y + data.dims.y * z)) as usize;
-                    let entry = match Self::encode_body_brick(b, IVec3::new(x, y, z) * BRICK, &emitters, &mut data.lights) {
-                        Ok(entry) => entry,
-                        Err(words) => self.place_body_record(&words, up) + 1,
-                    };
-                    let old = std::mem::replace(&mut data.entries[i], entry);
-                    if old != 0 && old & UNIFORM_BIT == 0 && !data.in_span(old - 1) {
-                        self.drop_body_brick(old - 1);
-                    }
-                }
+    /// Encode `bricks` of a cached body again (in z, y, x order).
+    fn patch_body(&mut self, b: &crate::body::VoxelBody, data: &mut BodyData, bricks: &[IVec3], up: &mut Upload) {
+        let glows = crate::material::glows();
+        let key = |p: IVec3| (p.z, p.y, p.x);
+        let brick = |l: &BrickLight| key(l.centre.as_ivec3() / BRICK);
+        if !data.lights.is_empty() {
+            data.lights.retain(|l| bricks.binary_search_by_key(&brick(l), |&p| key(p)).is_err());
+        }
+        for &p in bricks {
+            let i = (p.x + data.dims.x * (p.y + data.dims.y * p.z)) as usize;
+            let entry = match Self::encode_body_brick(b, p * BRICK, &glows, &mut data.lights) {
+                Ok(entry) => entry,
+                Err(words) => self.place_body_record(&words, up) + 1,
+            };
+            let old = std::mem::replace(&mut data.entries[i], entry);
+            if old != 0 && old & UNIFORM_BIT == 0 && !data.in_span(old - 1) {
+                self.drop_body_brick(old - 1);
             }
         }
-        data.lights.sort_by_key(|l| {
-            let p = brick(l);
-            (p.z, p.y, p.x)
-        });
-        data.dry = crate::hull::dry_cells(b);
+        data.lights.sort_by_key(brick);
         data.revision = b.revision;
     }
 
-    fn encode_body_brick(b: &crate::body::VoxelBody, o: IVec3, emitters: &[(MaterialId, [f32; 3])], lights: &mut Vec<BrickLight>) -> Result<u32, Box<[u32]>> {
+    fn encode_body_brick(b: &crate::body::VoxelBody, o: IVec3, glows: &[Glow], lights: &mut Vec<BrickLight>) -> Result<u32, Box<[u32]>> {
         // the body's bricks are the GPU's (8³ from the same corner)
         let Some(d) = b.cells.brick(o).filter(|d| d.iter().any(|&m| m != AIR)) else { return Ok(0) };
         let packed = PackedBrick::pack(d);
-        let glows = !emitters.is_empty()
+        let special = !glows.is_empty()
             && match &packed {
                 Packed::Empty => false,
-                Packed::Uniform(m) => emitters.iter().any(|e| e.0 == *m),
-                Packed::Mixed(p) => emitters.iter().any(|e| p.may_contain(e.0)),
+                Packed::Uniform(m) => glows.iter().any(|e| e.id == *m),
+                Packed::Mixed(p) => glows.iter().any(|e| p.may_contain(e.id)),
             };
-        if glows {
-            lights.extend(dense_brick_light(d, o, emitters));
+        if special {
+            lights.extend(dense_brick_light(d, o, glows));
         }
         match packed {
             Packed::Empty => Ok(0),
@@ -925,7 +935,7 @@ impl GpuGrid {
     pub fn encode_body_bricks(b: &crate::body::VoxelBody) -> BodyBricks {
         let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
         // the glowing cells, one light per brick, found while packing
-        let emitters = crate::material::emitters();
+        let glows = crate::material::glows();
         // the brick form first: it decides the format. A layer of bricks at
         // a time, on all cores for a big body (a felled tree is tens of
         // thousands of bricks), in order.
@@ -933,7 +943,7 @@ impl GpuGrid {
             let (mut out, mut lights) = (Vec::with_capacity((db.x * db.y) as usize), vec![]);
             for by in 0..db.y {
                 for bx in 0..db.x {
-                    out.push(Self::encode_body_brick(b, IVec3::new(bx, by, *bz) * BRICK, &emitters, &mut lights));
+                    out.push(Self::encode_body_brick(b, IVec3::new(bx, by, *bz) * BRICK, &glows, &mut lights));
                 }
             }
             (out, lights)
@@ -1073,11 +1083,11 @@ impl GpuGrid {
     }
 
     /// Re-encode one global brick into `up`.
-    fn set_brick(&mut self, world: &World, gb: IVec3, up: &mut Upload, emitters: &[(MaterialId, [f32; 3])]) {
+    fn set_brick(&mut self, world: &World, gb: IVec3, up: &mut Upload, glows: &[Glow]) {
         let local = gb - self.origin_brick;
         let Some((gi, k)) = self.slot(local) else { return };
         let brick = world.brick(gb);
-        let light = brick.and_then(|b| brick_light(b, local * BRICK, emitters));
+        let light = brick.and_then(|b| brick_light(b, local * BRICK, glows));
         if self.lights.get(&local) != light.as_ref() {
             match light {
                 Some(l) => self.lights.insert(local, l),
@@ -1147,10 +1157,10 @@ impl GpuGrid {
     /// (final group entries, pool ranges merged).
     pub fn update(&mut self, world: &World, bricks: &[IVec3]) -> Upload {
         let mut up = Upload::default();
-        let emitters = crate::material::emitters();
+        let glows = crate::material::glows();
         for &b in bricks {
             let writes = up.index_entries.len() + up.pool_ranges.len();
-            self.set_brick(world, b, &mut up, &emitters);
+            self.set_brick(world, b, &mut up, &glows);
             if up.index_entries.len() + up.pool_ranges.len() != writes {
                 let lo = (b - self.origin_brick) * BRICK;
                 let hi = lo + IVec3::splat(BRICK);

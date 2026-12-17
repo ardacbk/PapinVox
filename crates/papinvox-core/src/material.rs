@@ -12,6 +12,47 @@ use std::sync::RwLock;
 
 use crate::world::MaterialId;
 
+/// What a material's surface does with light besides showing its colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Finish {
+    /// Scatters it evenly: soil, wood, brick.
+    #[default]
+    Matte,
+    /// Mirrors its surroundings, sharply at a `roughness` of 0 and as a soft
+    /// sheen towards 1. A `metal` tints the mirror image with its colour and
+    /// reflects from every angle; anything else (polished stone, glaze)
+    /// reflects mostly at a slant.
+    Polished { roughness: f32, metal: bool },
+    /// Seen through. Light passes, tinted: `clear` is the share of each
+    /// linear RGB channel left after 5 cm of it. `frost` (0..1) blurs what
+    /// lies behind and lets the pane itself catch the light. Glass is as
+    /// solid as anything else to the player, to bodies, water and weather.
+    Glass { clear: [f32; 3], frost: f32 },
+}
+
+impl Finish {
+    /// Bits of [`Glow::finish`]: a brick holds glass, or something polished.
+    pub const GLASS: u8 = 1;
+    pub const POLISHED: u8 = 2;
+
+    fn bits(self) -> u8 {
+        match self {
+            Finish::Matte => 0,
+            Finish::Polished { .. } => Self::POLISHED,
+            Finish::Glass { .. } => Self::GLASS,
+        }
+    }
+
+    fn valid(self) -> bool {
+        let unit = |v: f32| (0.0..=1.0).contains(&v);
+        match self {
+            Finish::Matte => true,
+            Finish::Polished { roughness, .. } => unit(roughness),
+            Finish::Glass { clear, frost } => unit(frost) && clear.iter().all(|&c| unit(c)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Material {
     pub id: MaterialId,
@@ -39,6 +80,12 @@ pub struct Material {
     /// Seconds a 10 cm block of it burns once it catches fire (it turns to
     /// glowing embers, then to nothing); 0 does not burn.
     pub burn: f32,
+    /// Glass, polished or plain.
+    pub finish: Finish,
+    /// Height in metres of the flame that burns on it (see
+    /// [`crate::lights::Flame`]); 0 for none. Only drawn and lit: nothing
+    /// catches fire from it.
+    pub flame: f32,
 }
 
 impl Material {
@@ -161,17 +208,52 @@ pub struct MaterialDef {
     pub hardness: f32,
     /// Seconds a 10 cm block burns, 0 for never (see [`Material::burn`]).
     pub burn: f32,
+    /// Glass, polished or plain (see [`Finish`]).
+    pub finish: Finish,
+    /// Height of the flame on it, metres (see [`Material::flame`]).
+    pub flame: f32,
 }
 
 impl MaterialDef {
     /// A solid material with the density of wood and no foliage.
     pub fn new(key: &str, color: [f32; 3]) -> Self {
-        Self { key: key.into(), name: key.into(), color, density: 700.0, friction: 0.6, foliage: false, light: [0.0; 3], hardness: 0.35, burn: 0.0 }
+        Self {
+            key: key.into(),
+            name: key.into(),
+            color,
+            density: 700.0,
+            friction: 0.6,
+            foliage: false,
+            light: [0.0; 3],
+            hardness: 0.35,
+            burn: 0.0,
+            finish: Finish::Matte,
+            flame: 0.0,
+        }
     }
 
     /// The same, giving off light of this linear RGB radiance.
     pub fn glowing(self, light: [f32; 3]) -> Self {
         Self { light, ..self }
+    }
+
+    /// The same as glass: `clear` is the share of linear RGB light 5 cm of
+    /// it lets through, `frost` blurs what is behind (see [`Finish::Glass`]).
+    /// Brittle and heavy unless set otherwise afterwards.
+    pub fn glass(self, clear: [f32; 3], frost: f32) -> Self {
+        Self { finish: Finish::Glass { clear, frost }, density: 2500.0, hardness: 0.1, friction: 0.4, ..self }
+    }
+
+    /// The same, polished: it mirrors what is around it (see
+    /// [`Finish::Polished`]).
+    pub fn polished(self, roughness: f32, metal: bool) -> Self {
+        Self { finish: Finish::Polished { roughness, metal }, ..self }
+    }
+
+    /// The same with a flame `height` metres tall on it. Give it light too
+    /// ([`Self::glowing`]): the flame sheds it, flickering.
+    pub fn burning(self, height: f32) -> Self {
+        Self { flame: height, ..self }
     }
 }
 
@@ -209,6 +291,15 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
     if !def.burn.is_finite() || def.burn < 0.0 {
         return Err(format!("material '{}': burn must be finite and not negative", def.key));
     }
+    if !def.finish.valid() {
+        return Err(format!("material '{}': the numbers of its finish must be in 0..1", def.key));
+    }
+    if !(0.0..=8.0).contains(&def.flame) {
+        return Err(format!("material '{}': its flame must be 0..8 m tall", def.key));
+    }
+    if def.finish != Finish::Matte && (def.foliage || def.flame > 0.0 || def.light.iter().any(|&c| c > 0.0)) {
+        return Err(format!("material '{}': what glows, burns or is foliage cannot be glass or polished", def.key));
+    }
     let mut custom = CUSTOM.write().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = custom.iter().find(|m| m.key == def.key) {
         return Ok(m.id);
@@ -232,14 +323,16 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
         color: def.color,
         density: def.density,
         friction: def.friction,
-        transparent: false,
+        transparent: matches!(def.finish, Finish::Glass { .. }),
         foliage: def.foliage,
         light: def.light,
         hardness: def.hardness,
         burn: def.burn,
+        finish: def.finish,
+        flame: def.flame,
     });
-    if def.light.iter().any(|&c| c > 0.0) {
-        EMITTERS.write().unwrap_or_else(|e| e.into_inner()).push((id as MaterialId, def.light));
+    if let Some(glow) = custom.last().and_then(Glow::of) {
+        GLOWS.write().unwrap_or_else(|e| e.into_inner()).push(glow);
     }
     Ok(id as MaterialId)
 }
@@ -301,15 +394,36 @@ pub fn burn(m: MaterialId) -> f32 {
     t.get(m as usize).copied().unwrap_or(0.0)
 }
 
-/// The registered materials that give off light, with their radiance.
-static EMITTERS: RwLock<Vec<(MaterialId, [f32; 3])>> = RwLock::new(Vec::new());
+/// What a brick scan looks for in a material (see [`crate::lights`]): light,
+/// a flame, or a finish that takes more than a coloured surface to draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glow {
+    pub id: MaterialId,
+    /// Radiance, linear RGB (see [`Material::light`]).
+    pub light: [f32; 3],
+    /// Height of the flame on it, metres.
+    pub flame: f32,
+    /// [`Finish::GLASS`], [`Finish::POLISHED`] or 0.
+    pub finish: u8,
+}
 
-/// Every material that gives off light, with its radiance (built-in ones
-/// first). Small; fetch it once for a scan over many cells.
-pub fn emitters() -> Vec<(MaterialId, [f32; 3])> {
-    static BUILTIN: std::sync::OnceLock<Vec<(MaterialId, [f32; 3])>> = std::sync::OnceLock::new();
-    let mut out = BUILTIN.get_or_init(|| builtin().into_iter().filter(|m| m.emits()).map(|m| (m.id, m.light)).collect()).clone();
-    out.extend(EMITTERS.read().unwrap_or_else(|e| e.into_inner()).iter().copied());
+impl Glow {
+    fn of(m: &Material) -> Option<Self> {
+        let glow = Self { id: m.id, light: m.light, flame: m.flame, finish: m.finish.bits() };
+        (m.emits() || glow.flame > 0.0 || glow.finish != 0).then_some(glow)
+    }
+}
+
+/// The registered materials among [`glows`].
+static GLOWS: RwLock<Vec<Glow>> = RwLock::new(Vec::new());
+
+/// Every material that gives off light, burns with a flame, or is glass or
+/// polished (built-in ones first). Small; fetch it once for a scan over many
+/// cells.
+pub fn glows() -> Vec<Glow> {
+    static BUILTIN: std::sync::OnceLock<Vec<Glow>> = std::sync::OnceLock::new();
+    let mut out = BUILTIN.get_or_init(|| builtin().iter().filter_map(Glow::of).collect()).clone();
+    out.extend(GLOWS.read().unwrap_or_else(|e| e.into_inner()).iter().copied());
     out
 }
 
@@ -328,6 +442,8 @@ fn builtin() -> Vec<Material> {
         // soil and wood by default; stone-like and soft materials below
         hardness: 0.3,
         burn: 0.0,
+        finish: Finish::Matte,
+        flame: 0.0,
     };
     let leaf = |id, key, name, color: [f32; 3]| Material { foliage: true, hardness: 0.0, burn: 3.0, ..m(id, key, name, color, 300.0, 0.5, false) };
     let flower = |id, key, name, color: [f32; 3]| Material { foliage: true, hardness: 0.0, burn: 2.0, ..m(id, key, name, color, 200.0, 0.4, false) };
@@ -376,7 +492,7 @@ fn builtin() -> Vec<Material> {
         leaf(LEAVES_WILLOW, "leaves_willow", "willow leaves", srgb(150, 172, 84)),
         // what burns turns to embers (glowing, lighting what is near) and
         // then to nothing; embers that water puts out turn to char
-        Material { light: [1.6, 0.5, 0.1], hardness: 0.05, ..m(EMBER, "ember", "embers", srgb(150, 50, 20), 300.0, 0.5, false) },
+        Material { light: [1.6, 0.5, 0.1], hardness: 0.05, flame: 0.42, ..m(EMBER, "ember", "embers", srgb(150, 50, 20), 300.0, 0.5, false) },
         hard(0.1, m(CHAR, "char", "char", srgb(34, 30, 28), 300.0, 0.6, false)),
         hard(0.05, m(SNOW, "snow", "snow", srgb(236, 240, 246), 400.0, 0.3, false)),
         hard(0.5, m(SANDSTONE, "sandstone", "sandstone", srgb(167, 112, 80), 2300.0, 0.75, false)),

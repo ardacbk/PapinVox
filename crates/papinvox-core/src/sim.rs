@@ -134,6 +134,12 @@ pub enum Command {
     Focus {
         at: IVec3,
     },
+    /// Go on under the rules of this build (see [`SUPPORT_REV`]): a world
+    /// saved earlier that is played on gets what was improved since, and its
+    /// log still replays.
+    Rules {
+        rev: u8,
+    },
 }
 
 /// How two halves of a cut body come apart.
@@ -269,7 +275,10 @@ pub fn support_slice() -> u64 {
 ///   experience speed-dependent water resistance. Earlier records keep
 ///   the original fragment threshold and linear drag.
 /// * 5: flexible foliage on moving bodies and no collider churn for water edits.
-pub const SUPPORT_REV: u8 = 5;
+/// * 6: a felled tree comes down: it brushes through the leaves around it,
+///   tears free where it only touches other wood (see
+///   [`crate::support::fell`]) and tips away from the blow.
+pub const SUPPORT_REV: u8 = 6;
 
 /// Rule 3: ticks between the start of a finished search's build and its
 /// parts leaving the world.
@@ -328,6 +337,8 @@ fn restart_reading(jobs: &mut [JobEntry], solid: &[(IVec3, IVec3)]) {
 pub struct SupportRecord {
     pub removal: Vec<IVec3>,
     pub placed: Vec<IVec3>,
+    /// The trunk its cut went through (rule 6).
+    pub felled: Option<crate::support::fell::Felled>,
     pub units: u64,
     /// Its parts are found and wait to leave the world.
     pub ready: bool,
@@ -385,6 +396,9 @@ pub struct Sim {
     pub strokes: Vec<(u64, usize)>,
     /// Axe strokes of this step that broke the last of a trunk.
     pub breaks: Vec<u64>,
+    /// The trunk the stroke being applied cut through: along which axis it
+    /// grew and the direction of the blow.
+    felled: Option<(usize, IVec3)>,
     /// Prefabs launched this tick, paired with their rigid body ids.
     pub launched: Vec<(u64, u64)>,
     crumb_serial: u64,
@@ -425,6 +439,11 @@ pub fn tiny_part_cells() -> usize {
 // and larger crowns in the solver, even when most of their cells are leaves.
 fn crumbles(rule: u8, count: usize, mut materials: impl Iterator<Item = MaterialId>) -> bool {
     let unit = tiny_part_cells();
+    if rule >= 6 {
+        // leaves without wood do not hold together: they flutter down
+        let mut other = materials.filter(|&m| !crate::material::is_foliage(m));
+        return count <= unit || other.all(|m| m == crate::material::ids::EMBER && count <= 8 * unit);
+    }
     count <= unit || (rule >= 4 && count <= 8 * unit && materials.all(|m| crate::material::is_foliage(m) || m == crate::material::ids::EMBER))
 }
 
@@ -443,6 +462,8 @@ pub(crate) struct Prepared {
     crumbs: Vec<Vec<(IVec3, MaterialId)>>,
     /// Runs of cells to clear, in y, z, x order per part.
     clear: Vec<(IVec3, u32, MaterialId)>,
+    /// The blow that cut the parts' trunk through, if one did.
+    blow: Option<IVec3>,
     /// Cells of all parts.
     cells: u64,
     /// The clearing worked out on a snapshot (rule 3).
@@ -477,7 +498,7 @@ impl Ready {
 }
 
 /// Crumbs kept for the effects (a few ticks' worth).
-const MAX_CRUMBS: usize = 64;
+const MAX_CRUMBS: usize = 128;
 
 /// Speed a blast gives a body at its centre, m/s (it falls off to zero at
 /// twice the blast radius).
@@ -636,6 +657,7 @@ impl Sim {
             pumped: vec![],
             strokes: vec![],
             breaks: vec![],
+            felled: None,
             launched: vec![],
             crumb_serial: 0,
             lifted: vec![],
@@ -800,8 +822,11 @@ impl Sim {
                         self.stream_ensure(*at - pad, *at + pad);
                         stream_us += lap(&mut t);
                         let (writes, broke) = crate::field::plan_stroke(&self.world, &self.water, *at, r, *mode);
-                        if broke {
+                        if let Some(axis) = broke {
                             self.breaks.push(*op_id);
+                            if let crate::field::Stroke::Hew { dir, .. } = mode {
+                                self.felled = Some((axis, *dir));
+                            }
                         }
                         if writes.is_empty() {
                             self.counters.commands_rejected += 1;
@@ -903,6 +928,32 @@ impl Sim {
                         self.counters.commands_rejected += 1;
                     }
                     edit_us += lap(&mut t);
+                }
+                Command::Rules { rev } => {
+                    if *rev > self.support_rev && *rev <= SUPPORT_REV {
+                        self.support_rev = *rev;
+                        // searches under way start over under the new rule
+                        for (job, _, ready) in &mut self.support_jobs {
+                            job.restart();
+                            *ready = None;
+                        }
+                        // trees felled before lose their leaves now
+                        if *rev >= 6 {
+                            for b in &mut self.bodies {
+                                if b.fall.is_none()
+                                    && b.tilt() > 0.9
+                                    && b.solid_cells().all(|c| crate::fall::grown(c.1))
+                                    && b.solid_cells().any(|c| crate::material::is_foliage(c.1))
+                                {
+                                    let f = crate::fall::Fall { dir: Vec3::X, foot: Vec3::ZERO, stump: 0.0, since: self.tick, down: self.tick, shed: 0 };
+                                    b.fall = Some(f);
+                                }
+                            }
+                        }
+                        self.counters.commands_applied += 1;
+                    } else {
+                        self.counters.commands_rejected += 1;
+                    }
                 }
                 Command::Pump { at, drain } => {
                     let pad = IVec3::splat(20 * crate::res());
@@ -1079,7 +1130,7 @@ impl Sim {
         water_us += lap(&mut t);
         // rigid bodies: collider sync at the accepted revision, then one step
         if !self.bodies.is_empty() || !changes.is_empty() {
-            self.rigid.flexible_crowns = self.support_rev >= 5;
+            self.rigid.set_rules(self.support_rev >= 5, self.support_rev >= 6);
             self.rigid.sync(&self.world, &changes, &self.bodies);
             for n in self.pushes.drain(..) {
                 match n {
@@ -1098,8 +1149,17 @@ impl Sim {
                     }
                 }
                 self.splash();
-                self.rigid.step();
+                if self.support_rev >= 6 {
+                    let falling: Vec<_> =
+                        self.bodies.iter().filter_map(|b| b.fall.filter(|f| f.falling()).map(|f| (b.id, f.stump, self.tick - f.since))).collect();
+                    self.rigid.step_falling(Some(&self.world), &falling);
+                } else {
+                    self.rigid.step();
+                }
                 self.rigid.read_back(&mut self.bodies);
+                if self.support_rev >= 6 {
+                    self.tend_falls();
+                }
                 self.counters.bodies_surfaced += self.rigid.surface_buried(&self.world, &mut self.bodies) as u64;
                 let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();
                 self.counters.cells_lost += lost;
@@ -1152,6 +1212,7 @@ impl Sim {
             return vec![];
         }
         self.invalidate_support(cs);
+        let blow = self.felled.take();
         let removed = crate::support::merge_runs(
             cs.runs.iter().filter(|r| crate::material::blocks_ray(r.old) && !crate::material::blocks_ray(r.new)).map(|r| (r.start, r.len)),
         );
@@ -1160,7 +1221,11 @@ impl Sim {
         if removed.is_empty() && placed.is_empty() {
             return vec![];
         }
-        self.support_jobs.push((crate::support::SupportJob::new(&removed, placed, support_budget()), self.tick, None));
+        let mut job = crate::support::SupportJob::new(&removed, placed, support_budget());
+        if self.support_rev >= 6 {
+            job.felled = blow.map(|(axis, dir)| crate::support::fell::Felled::new(&self.world, &removed, axis, dir));
+        }
+        self.support_jobs.push((job, self.tick, None));
         if self.support_rev >= 2 {
             // searched at the search turn, on the other thread
             return vec![];
@@ -1222,10 +1287,11 @@ impl Sim {
             if ready.is_some() || !job.done() {
                 continue;
             }
+            let blow = job.felled.as_ref().map(|f| f.dir);
             let parts = job.take_parts();
             if parts.iter().map(|p| p.len() as u64).sum::<u64>() <= PUBLISH_AT_ONCE_CELLS {
                 // small: built here, out of the world at this tick's turn
-                *ready = Some(Ready { at: self.tick, parts: Parts::Built(Self::prepare_parts(parts, rule)) });
+                *ready = Some(Ready { at: self.tick, parts: Parts::Built(Prepared { blow, ..Self::prepare_parts(parts, rule) }) });
                 continue;
             }
             let world = base.get_or_insert_with(|| std::sync::Arc::new(self.world.snapshot())).clone();
@@ -1234,6 +1300,7 @@ impl Sim {
                 let mut p = Self::prepare_parts(parts, rule);
                 p.write = Some(Box::new(world.prepare_runs(&p.clear)));
                 p.clear = Vec::new();
+                p.blow = blow;
                 if encode {
                     p.gpu = p.bodies.iter().map(|b| crate::raycast::GpuGrid::encode_body_bricks(&b.0)).collect();
                 }
@@ -1289,7 +1356,8 @@ impl Sim {
                 if left == 0 {
                     break;
                 }
-                left -= job.run(&world, 0, left);
+                // the last step may go a little past its share
+                left = left.saturating_sub(job.run(&world, 0, left));
                 if build_here && job.done() {
                     *ready = Some(Ready::built(Self::prepare_parts(job.take_parts(), rule)));
                 }
@@ -1315,7 +1383,7 @@ impl Sim {
                     continue;
                 }
                 let used = self.support_jobs[i].0.run(&self.world, 0, left);
-                left -= used;
+                left = left.saturating_sub(used);
                 self.support_left = self.support_left.saturating_sub(used);
                 if !self.support_jobs[i].0.done() {
                     i += 1;
@@ -1359,7 +1427,13 @@ impl Sim {
             // the walk recorded each cell's material (a change to it restarts
             // the search); the id is given when it is published
             let mut body = crate::body::VoxelBody::from_world_cells(0, &part);
-            (body.angvel, body.linvel) = body.felling_tip();
+            if let Some(s) = body.stance() {
+                (body.angvel, body.linvel) = body.tip(&s, s.lean);
+                if rule >= 6 && s.trunk {
+                    // which way it goes is settled when it leaves the world
+                    body.fall = Some(crate::fall::Fall { dir: s.lean, foot: s.foot, stump: body.to_world(s.foot).y, since: 0, down: 0, shed: 0 });
+                }
+            }
             // cleared in y, z, x order, read off the body's grid
             let at = body.pos.as_ivec3();
             let keys = crate::physics::body_run_pcells(&body, crate::res(), rule >= 5, |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
@@ -1375,10 +1449,21 @@ impl Sim {
             return None;
         }
         for part in &ready.crumbs {
+            if part.len() > 8 * tiny_part_cells() {
+                // a whole clump of leaves comes down from all over
+                self.counters.crumbled_parts += 1;
+                self.counters.crumbled_cells += part.len() as u64;
+                for batch in part.chunks(part.len().div_ceil(24)) {
+                    let (p, m) = batch[batch.len() / 2];
+                    self.record_chips(p.as_vec3() + Vec3::splat(0.5), Vec3::ZERO, m, batch.len() as u32);
+                }
+                continue;
+            }
             let at = part.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / part.len() as f32 + Vec3::splat(0.5);
             self.crumble(at, Vec3::ZERO, part.iter().map(|c| c.1));
         }
         let mut gpu = ready.gpu.into_iter();
+        let first = self.next_body;
         for (mut body, keys, shape) in ready.bodies {
             self.counters.detached_clusters += 1;
             self.counters.detached_cells += body.solid as u64;
@@ -1395,7 +1480,74 @@ impl Sim {
             None => self.world.write_runs(&ready.clear),
         };
         self.invalidate_support(&cs);
+        self.start_falls(first, ready.blow);
         Some(cs)
+    }
+
+    /// The trees among the bodies from id `first` on begin to fall: away
+    /// from the blow that felled them, or the way they lean.
+    fn start_falls(&mut self, first: u64, blow: Option<IVec3>) {
+        let from = self.bodies.partition_point(|b| b.id < first);
+        for b in &mut self.bodies[from..] {
+            let Some(mut f) = b.fall else { continue };
+            let wish = blow.map(|d| d.as_vec3().with_y(0.0)).filter(|d| d.length_squared() > 1.0).unwrap_or(f.dir);
+            f.dir = crate::fall::Fall::choose(&self.world, b.to_world(f.foot), 2.0 * (b.mass.com - f.foot).y, wish);
+            f.since = self.tick;
+            b.fall = Some(f);
+            (b.angvel, b.linvel) = b.tip(&crate::body::Stance { foot: f.foot, lean: f.dir, trunk: true }, f.dir);
+        }
+    }
+
+    /// Falling trees get the push they need, fallen ones lose their leaves,
+    /// and small twigs that lie about rot away (rule 6).
+    fn tend_falls(&mut self) {
+        let mut shed = vec![];
+        for b in &mut self.bodies {
+            let Some(mut f) = b.fall else { continue };
+            if f.falling() {
+                if crate::fall::landed(b, &f, self.tick) {
+                    f.down = self.tick;
+                } else {
+                    let dw = crate::fall::urge(b, &f);
+                    if dw != Vec3::ZERO {
+                        self.rigid.urge(b.id, dw, b.to_world(f.foot));
+                    }
+                }
+            }
+            let to = crate::fall::shed_at(&f, self.tick);
+            if to > f.shed {
+                let motion = b.motion();
+                for (p, m, n) in b.shed(f.shed, to) {
+                    let at = b.to_world(p);
+                    shed.push((at, motion.at(at) * (0.4 / crate::body::cell_m()), m, n));
+                }
+                f.shed = to;
+            }
+            b.fall = (f.shed < 1000).then_some(f);
+        }
+        // a tick's leaves in at most a dozen flurries
+        for group in shed.chunks(shed.len().div_ceil(12).max(1)) {
+            let (at, vel, m, _) = group[0];
+            self.record_chips(at, vel, m, group.iter().map(|g| g.3).sum());
+        }
+        let mut rotten = vec![];
+        let rigid = &mut self.rigid;
+        self.bodies.retain_mut(|b| {
+            let gone = b.fall.is_none() && crate::fall::rot(b);
+            if !gone {
+                rigid.settle(b, crate::fall::rests(b));
+            }
+            if gone {
+                let m = b.solid_cells().next().map_or(crate::world::AIR, |c| c.1);
+                rotten.push((b.com_world(), m, b.solid as u32));
+            }
+            !gone
+        });
+        for (at, m, n) in rotten {
+            self.counters.crumbled_parts += 1;
+            self.counters.crumbled_cells += n as u64;
+            self.record_chips(at, Vec3::ZERO, m, n);
+        }
     }
 
     /// The bricks of new bodies encoded for the GPU on the build thread, for
@@ -1413,6 +1565,7 @@ impl Sim {
         let record = |(j, _, r): &JobEntry| SupportRecord {
             removal: j.removal.clone(),
             placed: j.placed.clone(),
+            felled: j.felled.clone(),
             units: j.units,
             ready: r.is_some(),
             publish_at: r.as_ref().map_or(0, |r| r.at),
@@ -1424,12 +1577,18 @@ impl Sim {
     /// loaded world, which rebuilds exactly the state it was saved in, and
     /// make its parts ready again if they were (to leave the world at the
     /// search turn of tick `publish_at` or the first after it).
-    pub fn restore_support_job(&mut self, removal: Vec<IVec3>, placed: Vec<IVec3>, units: u64, ready: bool, publish_at: u64) {
+    pub fn restore_support_job(&mut self, r: SupportRecord) {
+        let SupportRecord { removal, placed, felled, units, ready, publish_at } = r;
         let mut job = crate::support::SupportJob::from_seeds(removal, placed, support_budget());
+        let blow = felled.as_ref().map(|f| f.dir);
+        job.felled = felled;
         // Older checkpoints counted individual leaves. A ready job must
         // rebuild its entire result regardless of how its work was counted.
         job.run(&self.world, 0, if ready { u64::MAX } else { units });
-        let ready = (ready && job.done()).then(|| Ready { at: publish_at, parts: Parts::Built(Self::prepare_parts(job.take_parts(), self.support_rev)) });
+        let ready = (ready && job.done()).then(|| {
+            let built = Self::prepare_parts(job.take_parts(), self.support_rev);
+            Ready { at: publish_at, parts: Parts::Built(Prepared { blow, ..built }) }
+        });
         self.support_jobs.push((job, self.tick, ready));
     }
 
@@ -1443,6 +1602,7 @@ impl Sim {
         let mut out = Vec::with_capacity(self.bodies.len());
         for mut b in std::mem::take(&mut self.bodies) {
             let motion = b.motion();
+            let fall = b.fall;
             let removed = cut(&mut b);
             if removed.is_empty() {
                 out.push(b);
@@ -1478,6 +1638,11 @@ impl Sim {
             }
             if parts.len() > 1 {
                 self.counters.body_splits += 1;
+            }
+            for p in &mut parts {
+                // what was felled goes on losing its leaves in pieces
+                p.fall = fall.map(|f| crate::fall::Fall { down: if f.falling() { self.tick } else { f.down }, ..f });
+                p.still = 0;
             }
             for p in parts {
                 if !crumbles(self.support_rev, p.solid, p.solid_cells().map(|c| c.1)) {
@@ -1633,6 +1798,7 @@ impl Sim {
 //   tick seq explode op_id x y z radius
 //   tick seq ignite x y z
 //   tick seq focus x y z
+//   tick seq rules rev
 //   tick seq stamp op_id x y z sx sy sz runs (count material)...
 // ---------------------------------------------------------------------------
 
@@ -1703,6 +1869,10 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
             }
             Command::Focus { at } => {
                 let _ = writeln!(s, "{} {} focus {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
+                continue;
+            }
+            Command::Rules { rev } => {
+                let _ = writeln!(s, "{} {} rules {rev}", c.tick, c.seq);
                 continue;
             }
             Command::SprayWater { from, dir } => {
@@ -1863,6 +2033,14 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
                     edge: if t.len() == 14 { IVec3::new(n(11)?, n(12)?, n(13)?) } else { IVec3::ZERO },
                     bite: n(10)?,
                 },
+            });
+            continue;
+        }
+        if t.len() == 4 && t[2] == "rules" {
+            out.push(TimedCommand {
+                tick: t[0].parse().map_err(|_| err("bad tick"))?,
+                seq: t[1].parse().map_err(|_| err("bad sequence"))?,
+                cmd: Command::Rules { rev: t[3].parse().map_err(|_| err("bad rule"))? },
             });
             continue;
         }
@@ -2074,8 +2252,10 @@ mod tests {
         twig[0].1 = LOG;
         assert_eq!(Sim::prepare_parts(vec![part(n)], 3).bodies.len(), 1);
         let ready = Sim::prepare_parts(vec![part(n), twig, part(n + 1)], SUPPORT_REV);
-        assert_eq!(ready.crumbs, [part(n)]);
-        assert_eq!(ready.bodies.len(), 2);
+        assert_eq!(ready.crumbs, [part(n), part(n + 1)]);
+        assert_eq!(ready.bodies.len(), 1);
+        // before rule 6 a larger clump fell in one piece
+        assert_eq!(Sim::prepare_parts(vec![part(n + 1)], 5).bodies.len(), 1);
         assert_eq!(ready.clear.iter().map(|c| c.1 as usize).sum::<usize>(), 3 * n + 1);
     }
 

@@ -1,0 +1,178 @@
+//! Glass, polish and flames on the GPU, with a test's own materials (own
+//! binary: the registry is process-wide). Skipped without an adapter.
+
+use papinvox_app::prelude::*;
+use papinvox_app::Offscreen;
+use papinvox_render::FrameSettings;
+
+const SIZE: (u32, u32) = (160, 120);
+
+/// The materials of these tests, registered once, and the turn on the GPU.
+fn turn() -> (std::sync::MutexGuard<'static, ()>, [MaterialId; 6]) {
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    papinvox_core::set_res(1);
+    let of = |key: &str, c| MaterialDef::new(key, c);
+    let ids = [
+        of("ruby", [0.8, 0.1, 0.1]).glass([0.9, 0.05, 0.05], 0.0),
+        of("milk", [0.9, 0.9, 0.9]).glass([0.9, 0.9, 0.9], 1.0),
+        of("mirror", [0.9, 0.9, 0.9]).polished(0.0, true),
+        of("dull", [0.9, 0.9, 0.9]),
+        of("wick", [0.1, 0.1, 0.1]).glowing([9.0, 4.0, 1.0]).burning(0.6),
+        of("coal", [0.1, 0.1, 0.1]).glowing([9.0, 4.0, 1.0]),
+    ]
+    .map(|d| register(d).unwrap());
+    (guard, ids)
+}
+
+/// One world and its renderer, changed and photographed by turns.
+struct Stage {
+    engine: Engine,
+    off: Offscreen,
+}
+
+impl Stage {
+    /// None without an adapter.
+    fn new(world: World, sun: Vec3) -> Option<Self> {
+        let mut engine = Engine::new(world).unwrap();
+        let off = match Offscreen::new(&mut engine, SIZE, &Config { render_scale: 1.0, ..Default::default() }) {
+            Ok(off) => off,
+            Err(e) if e == "no GPU adapter" => {
+                eprintln!("render test skipped: {e}");
+                return None;
+            }
+            Err(e) => panic!("offscreen renderer: {e}"),
+        };
+        engine.settings =
+            FrameSettings { sun_dir: sun.normalize(), grass: false, clouds: 0.0, taa: false, bloom: false, shafts: false, sway: 0.0, ..Default::default() };
+        Some(Self { engine, off })
+    }
+
+    fn fill(&mut self, min: IVec3, max: IVec3, mat: MaterialId) {
+        self.engine.edit(EditShape::Box { min, max }, mat);
+        self.engine.step(&mut ());
+    }
+
+    /// The view from `eye` after `ticks` more of them.
+    fn shoot(&mut self, eye: Vec3, at: Vec3, ticks: u32) -> Vec<u8> {
+        self.engine.camera = Camera::look_at(eye, at, 70.0);
+        for _ in 0..ticks {
+            self.engine.step(&mut ());
+        }
+        let view = self.off.texture().create_view(&Default::default());
+        self.engine.frame(&mut (), ticks as f32 / 60.0);
+        self.off.gfx.draw(&mut self.engine, 1.0, ticks as f32 / 60.0, 0, &view);
+        self.off.read_rgba()
+    }
+}
+
+/// Mean colour of the pixels `x0..x1`, `y0..y1`.
+fn mean(shot: &[u8], (x0, x1): (u32, u32), (y0, y1): (u32, u32)) -> [f32; 3] {
+    let mut sum = [0.0; 3];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y * SIZE.0 + x) * 4) as usize;
+            (0..3).for_each(|c| sum[c] += shot[i + c] as f32);
+        }
+    }
+    sum.map(|v| v / ((x1 - x0) * (y1 - y0)) as f32)
+}
+
+fn level(c: [f32; 3]) -> f32 {
+    c[0] + c[1] + c[2]
+}
+
+const DAY: Vec3 = Vec3::new(0.3, 0.8, -0.5);
+
+/// A stone floor four cells thick.
+fn floor() -> World {
+    let mut w = World::with_chunks(IVec3::splat(2));
+    w.fill_box(IVec3::ZERO, IVec3::new(64, 4, 64), ids::STONE);
+    w
+}
+
+#[test]
+fn clear_glass_tints_what_is_behind_it_and_frost_blurs_it() {
+    let (_turn, [ruby, milk, _, dull, ..]) = turn();
+    // a wall, white on one side and dark on the other, behind a pane
+    let mut w = floor();
+    w.fill_box(IVec3::new(0, 4, 44), IVec3::new(32, 60, 46), dull);
+    w.fill_box(IVec3::new(32, 4, 44), IVec3::new(64, 60, 46), ids::DIRT);
+    let Some(mut stage) = Stage::new(w, DAY) else { return };
+    let mut look = |glass| {
+        stage.fill(IVec3::new(0, 4, 24), IVec3::new(64, 60, 25), glass);
+        stage.shoot(Vec3::new(32.0, 24.0, 8.0), Vec3::new(32.0, 24.0, 44.0), 1)
+    };
+    let (open, red, frosted) = (look(AIR), look(ruby), look(milk));
+    let sides = |s: &[u8]| [mean(s, (20, 60), (40, 80)), mean(s, (100, 140), (40, 80))];
+    let (o, r) = (sides(&open), sides(&red));
+    let bright = if level(o[0]) > level(o[1]) { 0 } else { 1 };
+    assert!(level(o[bright]) > level(o[1 - bright]) * 1.3, "the wall has two halves: {o:?}");
+    assert!(level(r[bright]) > level(r[1 - bright]) * 1.2, "and they show through the pane: {r:?}");
+    let warmth = |c: [f32; 3]| c[0] / (c[1] + c[2]).max(1.0);
+    assert!(warmth(r[bright]) > warmth(o[bright]) * 1.5, "in the pane's colour: {:?} and {:?}", o[bright], r[bright]);
+    // the edge between the halves: a step in the open, a slope behind frost
+    // (below the crosshair)
+    let column = |s: &[u8], x| level(mean(s, (x, x + 3), (70, 90)));
+    let step = |s: &[u8]| (60..97).map(|x| (column(s, x) - column(s, x + 3)).abs()).fold(0.0, f32::max);
+    assert!(step(&frosted) < step(&open) * 0.6, "frost blurs the edge: {} and {}", step(&frosted), step(&open));
+}
+
+#[test]
+fn sunlight_falls_through_stained_glass_in_its_colour() {
+    let (_turn, [ruby, ..]) = turn();
+    let Some(mut stage) = Stage::new(floor(), Vec3::new(0.05, 1.0, 0.05)) else { return };
+    let mut look = |roof| {
+        stage.fill(IVec3::new(16, 30, 0), IVec3::new(48, 31, 64), roof);
+        // (the sun map follows an edit over a few frames)
+        let shots: Vec<_> = (0..12).map(|_| stage.shoot(Vec3::new(32.0, 24.0, 8.0), Vec3::new(32.0, 4.0, 32.0), 1)).collect();
+        mean(shots.last().unwrap(), (60, 100), (70, 95))
+    };
+    let (open, red, shade) = (look(AIR), look(ruby), look(ids::STONE));
+    assert!(red[0] > shade[0] * 1.15, "red light comes through, stone stops it: {red:?} and {shade:?}");
+    assert!(red[0] / red[2] > open[0] / open[2] * 1.2, "and only the red of it: {red:?} and {open:?}");
+}
+
+#[test]
+fn a_polished_floor_mirrors_the_wall_behind_it() {
+    let (_turn, [_, _, mirror, dull, ..]) = turn();
+    let Some(mut stage) = Stage::new(floor(), DAY) else { return };
+    let mut look = |ground, wall| {
+        stage.fill(IVec3::ZERO, IVec3::new(64, 4, 64), ground);
+        stage.fill(IVec3::new(0, 4, 44), IVec3::new(64, 60, 46), wall);
+        level(mean(&stage.shoot(Vec3::new(32.0, 14.0, 6.0), Vec3::new(32.0, 8.0, 44.0), 1), (60, 100), (88, 110)))
+    };
+    let mirrored = look(mirror, dull) - look(mirror, ids::DIRT);
+    let bounced = (look(dull, dull) - look(dull, ids::DIRT)).abs();
+    assert!(mirrored > 40.0 && mirrored > 10.0 * bounced, "the wall's brightness shows in the polished floor only: {mirrored} and {bounced}");
+}
+
+#[test]
+fn a_wick_burns_with_a_moving_flame_that_water_mirrors() {
+    let (_turn, [.., wick, coal]) = turn();
+    let mut w = floor();
+    w.fill_box(IVec3::new(31, 4, 40), IVec3::new(33, 20, 42), ids::STONE);
+    let Some(mut stage) = Stage::new(w, Vec3::new(0.2, -0.6, 0.3)) else { return };
+    let mut look = |top, ground, eye, at| {
+        stage.fill(IVec3::new(1, 2, 1), IVec3::new(63, 4, 30), ground);
+        stage.fill(IVec3::new(31, 20, 40), IVec3::new(33, 21, 42), top);
+        (0..4).map(|_| stage.shoot(eye, at, 7)).collect::<Vec<_>>()
+    };
+    // straight at the flame: 1 to 5 cells above the wick
+    let (eye, at) = (Vec3::new(32.0, 23.0, 24.0), Vec3::new(32.0, 23.0, 41.0));
+    let (fire, embers) = (look(wick, ids::STONE, eye, at), look(coal, ids::STONE, eye, at));
+    let above = |s: &[u8]| mean(s, (72, 88), (45, 56));
+    for s in &fire {
+        let (f, e) = (above(s), above(&embers[0]));
+        assert!(f[0] > e[0] + 60.0 && f[0] > f[2] * 1.3, "a flame stands over the wick: {f:?} and {e:?}");
+    }
+    let moved = fire[0].iter().zip(&fire[1]).filter(|(a, b)| a.abs_diff(**b) > 24).count();
+    assert!(moved > 60, "it never stands still ({moved} values changed)");
+    // down at the water, with the post's top out of the picture
+    let (eye, at) = (Vec3::new(32.0, 14.0, 14.0), Vec3::new(32.0, 4.0, 25.0));
+    let (fire, embers) = (look(wick, ids::WATER, eye, at), look(coal, ids::WATER, eye, at));
+    // (where its mirror image lies, a little under the crosshair)
+    let warmest = |s: &[Vec<u8>]| s.iter().map(|s| mean(s, (74, 86), (66, 76))).map(|c| c[0] - c[2]).fold(f32::MIN, f32::max);
+    let (f, e) = (warmest(&fire), warmest(&embers));
+    assert!(f > e + 10.0, "the flame shows in the water: {f} and {e}");
+}

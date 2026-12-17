@@ -6,30 +6,42 @@ const REACH_M: f32 = 3.7;
 /// Ticks between blows: a quick chop, then a wide swing.
 const PACE: [u64; 2] = [18, 28];
 
-/// How the blade is held. Across the grain is how a tree is felled; held
-/// level or upright the cut lies in the plane of the swing and the blade.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Blade {
-    Across,
-    Level,
-    Upright,
-}
+/// How the blade is held: the tilt of the cut from level, in degrees, set
+/// by the player. Level fells a standing trunk; upright cuts a log lying
+/// across the view. The plane leans to the right for positive angles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Blade(pub i32);
 
 impl Blade {
-    const ALL: [Blade; 3] = [Blade::Across, Blade::Level, Blade::Upright];
+    /// One turn of the wheel or the brush keys.
+    pub const STEP: i32 = 15;
 
-    /// The next way to hold it, or the one before.
+    /// Tilt one step further, or back: -75 to 90, upright being one way
+    /// whichever side it is turned from.
     pub fn turn(self, forward: bool) -> Blade {
-        let i = Self::ALL.iter().position(|&b| b == self).unwrap_or(0) as i32 + if forward { 1 } else { -1 };
-        Self::ALL[i.rem_euclid(Self::ALL.len() as i32) as usize]
+        let d = self.0 + if forward { Self::STEP } else { -Self::STEP };
+        Blade((d + 90 - Self::STEP).rem_euclid(180) - 90 + Self::STEP)
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Blade::Across => "Axe: across the grain",
-            Blade::Level => "Axe: blade level",
-            Blade::Upright => "Axe: blade upright",
-        }
+    pub fn degrees(self) -> i32 {
+        self.0
+    }
+
+    /// Normal of the cut: up tilted towards the horizontal right of the view.
+    pub fn normal(self, right: Vec3) -> Vec3 {
+        let right = right.with_y(0.).normalize_or(Vec3::X);
+        let a = (self.0 as f32).to_radians();
+        Vec3::Y * a.cos() + right * a.sin()
+    }
+
+    /// The line of the edge for a swing along `forward`: it lies in the
+    /// plane of the cut, across the swing. A swing square to the plane
+    /// goes in as the view would, levelled.
+    pub fn edge(self, forward: Vec3, right: Vec3) -> Vec3 {
+        let n = self.normal(right);
+        let swing = forward - n * forward.dot(n);
+        let swing = if swing.length() > 0.2 { swing } else { Vec3::Y.cross(right.with_y(0.).normalize_or(Vec3::X)) };
+        n.cross(swing).normalize_or_zero()
     }
 }
 
@@ -101,15 +113,16 @@ impl Engine {
         timber(hit.material).then_some(hit)
     }
 
-    /// The line of the blade in the world, zero when it cuts across the
-    /// grain.
+    /// The line of the blade in the world.
     pub(in crate::engine) fn blade_edge(&self) -> Vec3 {
-        let (_, right, up) = self.camera.basis();
-        match self.field.blade {
-            Blade::Across => Vec3::ZERO,
-            Blade::Level => right,
-            Blade::Upright => up,
-        }
+        let (forward, right, _) = self.camera.basis();
+        self.field.blade.edge(forward, right)
+    }
+
+    /// Turn the blade a step and say how it is held.
+    pub(in crate::engine) fn turn_blade(&mut self, forward: bool) {
+        self.field.blade = self.field.blade.turn(forward);
+        self.status = format!("{} {}\u{b0}", self.ui_text("Axe angle"), self.field.blade.degrees());
     }
 
     pub(super) fn swing_axe(&mut self, heavy: bool) {
@@ -123,8 +136,10 @@ impl Engine {
         self.last_edit_tick = (now + pace).saturating_sub(Tool::Axe.repeat_delay(0));
         self.field.swing = Some(now);
         let aim = |v: Vec3| (v * 64.).round().as_ivec3();
-        let forward = self.camera.forward();
         let edge = self.blade_edge();
+        // A blade square to the swing goes in levelled, so the blow travels
+        // in the plane of the cut.
+        let forward = edge.cross(self.field.blade.normal(self.camera.basis().1));
         let bite = Self::bite(heavy);
         let Some(wood) = self.timber_ahead() else {
             self.status = "Reach a trunk, log or hull".into();

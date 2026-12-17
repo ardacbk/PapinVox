@@ -69,7 +69,7 @@ Plant wildflowers alone or in little clusters.	Tek tek ya da demetler halinde ç
 Plant patch	Demet dik
 One bloom	Tek çiçek
 Species	Tür
-Chop a tree, a log or a hull until it splinters and breaks.	Ağaç, kütük ya da tekneyi kırılana kadar vurarak parçala.
+Chop a tree, a log or a hull until it splinters and breaks. The wheel tilts the cut.	Ağaç, kütük ya da tekneyi kırılana kadar vurarak parçala. Tekerlek kesimi eğer.
 Chop	Vur
 Heavy blow	Güçlü vuruş
 Plant a small tree. Leave room for its canopy.	Bir ağaç dik. Dalları için yer bırak.
@@ -313,6 +313,8 @@ Flying	Uçuş
 Menu	Menü
 Hide help	Yardımı gizle
 Last tool	Önceki araç
+Axe angle	Balta açısı
+Cut angle	Kesim açısı
 Brush size	Fırça boyutu
 Entering the world	Dünyaya giriliyor
 Growing the forest	Orman büyüyor

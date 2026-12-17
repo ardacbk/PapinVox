@@ -61,50 +61,67 @@ impl Engine {
                 let keys = [(key(self, action::DIG), "Throw"), (key(self, action::PICK_UP), "Drop"), ("Wheel".into(), "Distance")];
                 c.ribbon(sw / 2, sh - 30, &keys);
             } else {
-                if self.controls.sculpting && tool != Tool::Modules {
-                    self.strap(&mut c, sw, sh);
+                // the hand tools along the bottom; what is over them is the
+                // tool's own
+                let mut floor = sh;
+                if self.controls.sculpting {
+                    floor = self.hotbar(&mut c, sw, sh);
                 } else if tool.uses_material() {
                     self.belt(&mut c, sw, sh);
                 }
                 if tool == Tool::Modules {
                     if let Some(b) = &self.builder {
-                        b.hud(self, &mut c, sw, sh, self.sim.tick < self.menu.hint_until);
+                        b.hud(self, &mut c, sw, floor, self.sim.tick < self.menu.hint_until);
                     }
                 } else {
-                    self.implement(&mut c, sw, sh);
+                    self.implement(&mut c, sw, floor);
                 }
             }
         }
         self.ui = ui;
     }
 
-    fn strap(&self, c: &mut Canvas, sw: i32, sh: i32) {
-        let stride = ((sh - 48) / 9).clamp(17, 23);
-        let x = sw - 36;
-        let y = (sh - stride * 9) / 2;
-        c.rect([x, y - 4, 36, stride * 9 + 8], fade(INK, 0.76));
-        c.rect([x + 2, y - 6, 34, 2], fade(INK, 0.76));
-        for (i, slot) in self.field.pins.iter().enumerate() {
-            let py = y + i as i32 * stride;
-            let active = *slot == Some(self.menu.tool);
+    /// The tools at hand in a row at the bottom middle, their keys in the
+    /// corner; returns the top of the row. The build key opens the pack
+    /// (or the build catalogue) at the end of the row.
+    fn hotbar(&self, c: &mut Canvas, sw: i32, sh: i32) -> i32 {
+        let count = self.field.pins.iter().rposition(Option::is_some).map_or(0, |i| i + 1) as i32;
+        if count == 0 {
+            return sh;
+        }
+        let (size, gap) = (24, 2);
+        let menu = self.controls.pause_menu && self.bindings.action_for(Binding::Key(KeyCode::KeyB)).is_none();
+        let extra = if menu { size / 2 + gap * 2 } else { 0 };
+        let width = count * (size + gap) - gap + extra;
+        let x = sw / 2 - width / 2;
+        let y = sh - size - 7;
+        c.rect([x - 3, y - 3, width + 6, size + 6], fade(INK, 0.55));
+        // a tool the build catalogue handed out is held in the Build slot
+        let held = if self.under_build(self.menu.tool) { Tool::Modules } else { self.menu.tool };
+        for (i, slot) in self.field.pins.iter().take(count as usize).enumerate() {
+            let px = x + i as i32 * (size + gap);
+            let active = *slot == Some(held);
+            c.rect([px, y, size, size], fade(INK, if active { 0.95 } else { 0.78 }));
             if active {
-                c.rect([x - 5, py, 41, stride], DARK);
-                c.rect([x - 7, py + 2, 3, stride - 4], GOLD);
+                c.rect([px, y - 1, size, 1], GOLD);
+                c.rect([px, y + size, size, 2], GOLD);
+                c.rect([px - 1, y, 1, size], GOLD);
+                c.rect([px + size, y, 1, size], GOLD);
             }
-            let left = x - if active { 4 } else { 0 };
-            if let Some(tool) = slot {
-                c.item(left + 13, py + (stride - 16) / 2, 1, *tool);
+            if let Some(t) = slot {
+                // the slot shows what is in hand of its family
+                let shown = if active { self.menu.tool } else { *t };
+                c.item(px + (size - 16) / 2, y + (size - 16) / 2 + 1, 1, shown);
             }
-            c.centre(left + 6, py + (stride - 8) / 2, &fit(&key(self, action::MATERIALS[i]), 12, false), if active { GOLD } else { MUTED });
+            let [kx, ky, _, _] = c.bounds([px + 2, y + 2, 0, 0]);
+            c.ui.label(kx, ky, (c.unit * 0.65).round().max(1.), if active { GOLD } else { LIGHT }, &fit(&key(self, action::MATERIALS[i]), 12, false), false);
         }
-        if self.controls.pause_menu && self.bindings.action_for(Binding::Key(KeyCode::KeyB)).is_none() {
-            let bottom = y + stride * 9 + 4;
-            c.rect([x, bottom, 36, 15], GOLD);
-            c.bold(x + 5, bottom + 4, 1, "B", INK);
-            for j in 0..3 {
-                c.rect([x + 18, bottom + 4 + j * 3, 11, 1], INK);
-            }
+        if menu {
+            let px = x + width - size / 2;
+            c.rect([px, y + 4, size / 2, size - 8], fade(GOLD, 0.92));
+            c.bold(px + 3, y + 9, 1, "B", INK);
         }
+        y - 6
     }
 
     fn belt(&self, c: &mut Canvas, sw: i32, sh: i32) {
@@ -158,10 +175,11 @@ impl Engine {
         let name = c.lang.text(tool.label());
         let label = if spec.is_empty() { name.to_owned() } else { format!("{}   {}", name, c.lang.text(&spec)) };
         let title = fit(&label, 165, true);
-        if !active {
+        let curated = self.field.offered.is_some();
+        if !active && (more || !curated) {
             let w = Ui::label_width(&title, true) + 35;
             let x = sw / 2 - w / 2;
-            let y = sh - 56;
+            let y = sh - 26;
             c.rect([x, y, w, 22], fade(INK, 0.9));
             c.icon(x + 3, y + 3, tool);
             c.bold(x + 24, y + 7, 1, &title, PAPER);
@@ -185,8 +203,8 @@ impl Engine {
             if tool == Tool::Sculpt && sw >= 520 {
                 inputs.push((format!("Shift+{}", key(self, action::BUILD)), "Extend down"));
             }
-            if !active {
-                c.ribbon(sw / 2, sh - 31, &inputs);
+            if !active && (more || !curated) {
+                c.ribbon(sw / 2, sh - 48, &inputs);
             } else if tool.is_shape() || tool == Tool::Fill {
                 let text = self.shape_hint();
                 c.note(sw / 2, sh - 65, &fit(&text, sw - 24, false), PAPER);
@@ -194,7 +212,7 @@ impl Engine {
                 c.ribbon(sw / 2, sh - 65, &inputs);
             }
         }
-        if self.controls.pause_menu && !self.hud_keys && sw >= 450 {
+        if self.controls.pause_menu && !self.hud_keys && !curated && sw >= 450 {
             let x = 11;
             for (i, (action, label)) in [(action::PACK, "Tools"), (action::INVENTORY, self.inventory_label())].into_iter().enumerate() {
                 let k = key(self, action);
@@ -262,7 +280,7 @@ impl Engine {
                 (key(self, action::PICK_MATERIAL), if self.controls.sculpting { "Sculpt" } else { "Sample" }),
                 (
                     format!("{} {}", key(self, action::BRUSH_SMALLER), key(self, action::BRUSH_LARGER)),
-                    if self.tool() == Tool::Axe { "Blade angle" } else { "Brush size" },
+                    if self.tool() == Tool::Axe { "Axe angle" } else { "Brush size" },
                 ),
                 (key(self, action::BREAK_OBJECT), "Break object"),
                 ("Ctrl Z".into(), "Undo"),
@@ -346,16 +364,15 @@ impl Engine {
                 }
             }
             Tool::Axe => {
-                // Two short marks around the spot the blade will meet.
+                // The line the cut will follow, through the spot the blade
+                // meets, with a gap where it bites.
                 if let Some(at) = self.timber_ahead().map(|t| t.at) {
-                    let (f, right, _) = self.camera.basis();
-                    // the marks lie along the blade (across the grain: level)
-                    let edge = self.blade_edge();
-                    let r = if edge == Vec3::ZERO { right } else { edge };
+                    let (f, ..) = self.camera.basis();
+                    let r = self.blade_edge();
                     let at = at - f * (0.06 * res() as f32);
                     for side in [-1., 1.] {
                         let q = at + r * (side * 0.7 * res() as f32);
-                        self.dotted(q, q + r * (side * 1.1 * res() as f32), GOLD);
+                        self.dotted(q, q + r * (side * 2.6 * res() as f32), GOLD);
                     }
                 }
             }
@@ -467,7 +484,8 @@ impl Menu {
         c.right(250, 14, "B  /  Esc", if close { LIGHT } else { GOLD });
         c.rect([12, 34, 240, 1], LINE);
         c.rect([131, 43, 1, 224], LINE);
-        for (i, t) in FIELD.iter().copied().chain([Tool::Glow, Tool::Lantern, Tool::Modules]).chain(WORKSHOP.iter().copied()).enumerate() {
+        let tools = FIELD.iter().copied().chain([Tool::Glow, Tool::Lantern, Tool::Modules]).chain(WORKSHOP.iter().copied());
+        for (i, t) in tools.filter(|&t| e.offers(t)).enumerate() {
             let x = 5 + 127 * (i / 10) as i32;
             let y = 40 + 23 * (i % 10) as i32;
             let hot = self.register(&c, [x, y, 124, 23], Action::Equip(t));

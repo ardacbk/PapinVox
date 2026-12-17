@@ -4,7 +4,7 @@
 use papinvox_core::body::density;
 use papinvox_core::gen::{generate_world, GenParams};
 use papinvox_core::glam::IVec3;
-use papinvox_core::material::{blocks_player, catalog, get, is_foliage, lookup, register, MaterialDef, FIRST_CUSTOM};
+use papinvox_core::material::{blocks_player, blocks_ray, catalog, get, glows, is_foliage, lookup, register, Finish, MaterialDef, FIRST_CUSTOM};
 use papinvox_core::save::{read_checkpoint, write_checkpoint};
 use papinvox_core::sim::{Command, Sim};
 use papinvox_core::world::EditShape;
@@ -25,6 +25,22 @@ fn registered_materials_work_like_built_in_ones() {
     assert!(is_foliage(vine) && !is_foliage(iron));
     assert!(blocks_player(iron) && !blocks_player(vine));
     assert_eq!(density(iron), 7800.0);
+
+    // finishes and flames: solid to the player and the tools, listed for the
+    // brick scan; numbers out of range and impossible mixtures are refused
+    let pane = register(MaterialDef::new("pane", [0.9; 3]).glass([0.9, 0.5, 0.2], 0.3)).unwrap();
+    let marble = register(MaterialDef::new("marble", [0.9; 3]).polished(0.1, false)).unwrap();
+    let torch = register(MaterialDef::new("torch", [0.1; 3]).glowing([5.0, 2.0, 0.5]).burning(0.3)).unwrap();
+    assert!(blocks_player(pane) && blocks_ray(pane) && get(pane).unwrap().transparent);
+    let glow = |id| glows().into_iter().find(|g| g.id == id);
+    assert_eq!((glow(pane).unwrap().finish, glow(marble).unwrap().finish), (Finish::GLASS, Finish::POLISHED));
+    assert_eq!(glow(torch).unwrap().flame, 0.3);
+    assert!(glow(iron).is_none());
+    let bad = MaterialDef::new("bad", [0.5; 3]);
+    assert!(register(bad.clone().glass([1.2, 0.0, 0.0], 0.0)).is_err());
+    assert!(register(bad.clone().polished(f32::NAN, true)).is_err());
+    assert!(register(bad.clone().burning(-1.0)).is_err());
+    assert!(register(bad.polished(0.2, true).glowing([1.0; 3])).is_err());
 
     // placed in a world, broken off and saved: it keeps its weight and id
     let p = GenParams { chunks: IVec3::new(4, 4, 4), trees: false, bridge: false, ..GenParams::at_res(1) };

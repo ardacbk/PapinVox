@@ -59,6 +59,18 @@ pub(super) struct FieldKit {
     markers: usize,
     marker_revision: u64,
     displayed: Option<(Tool, bool)>,
+    /// The tools a game offers ([`Engine::offer_tools`]); None offers all.
+    pub(in crate::engine) offered: Option<Vec<Tool>>,
+    /// Of those, the ones its build catalogue hands out.
+    under_build: Vec<Tool>,
+}
+
+impl FieldKit {
+    /// The row and the catalogue tools [`Engine::offer_tools`] was given.
+    pub(super) fn toolset(&self) -> Option<(Vec<Tool>, Vec<Tool>)> {
+        self.offered.as_ref()?;
+        Some((self.pins.iter().map_while(|p| *p).collect(), self.under_build.clone()))
+    }
 }
 
 impl Default for FieldKit {
@@ -84,18 +96,51 @@ impl Default for FieldKit {
             pen: None,
             felled: false,
             fell: 0,
-            blade: axe::Blade::Across,
+            blade: axe::Blade::default(),
             launched: None,
             seat: None,
             props: vec![],
             markers: 0,
             marker_revision: 0,
             displayed: None,
+            offered: None,
+            under_build: vec![],
         }
     }
 }
 
 impl Engine {
+    /// Whether the player can take up `tool` (see [`Engine::offer_tools`]).
+    pub fn offers(&self, tool: Tool) -> bool {
+        self.field.offered.as_ref().is_none_or(|o| o.contains(&tool))
+    }
+
+    /// Offer the player only these tools: `belt` on the tool belt, in its
+    /// order (nine at most), and `building`, which the build tool's
+    /// catalogue hands out (they count as the Build slot on the belt). The
+    /// pack, the tools drawer and the next-tool key show no others; a game
+    /// can still equip any tool itself.
+    pub fn offer_tools(&mut self, belt: &[Tool], building: &[Tool]) {
+        self.field.pins = std::array::from_fn(|i| belt.get(i).copied());
+        let mut all: Vec<Tool> = belt.iter().chain(building).copied().collect();
+        if self.builder.is_some() {
+            all.push(Tool::Modules);
+        }
+        self.field.offered = Some(all);
+        self.field.under_build = building.to_vec();
+        if !self.offers(self.menu.tool) {
+            if let Some(&t) = belt.first() {
+                self.equip_tool(t);
+            }
+        }
+        self.field.previous = belt.get(1).or(belt.first()).copied().unwrap_or(Tool::Modules);
+    }
+
+    /// Whether `tool` belongs to the build catalogue (see [`Engine::offer_tools`]).
+    pub fn under_build(&self, tool: Tool) -> bool {
+        self.field.under_build.contains(&tool)
+    }
+
     /// Active implement. Independent of material selection.
     pub fn tool(&self) -> Tool {
         self.menu.tool
@@ -157,7 +202,8 @@ impl Engine {
                     *length = (*length - wheel * 0.45).clamp(0.9, 18.0);
                 }
             }
-            Tool::Axe | Tool::Beacon | Tool::Hook | Tool::Lantern => {}
+            Tool::Axe => self.turn_blade(step > 0),
+            Tool::Beacon | Tool::Hook | Tool::Lantern => {}
             _ => return false,
         }
         true

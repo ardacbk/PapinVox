@@ -9,6 +9,7 @@ use glam::{IVec3, Vec3};
 use std::collections::HashMap;
 
 use crate::*;
+use papinvox_core::lights::Flame;
 
 /// Edge of a light grid cell, metres.
 pub const LIGHT_CELL_M: f32 = 2.0;
@@ -29,7 +30,8 @@ pub struct GpuLight {
     /// Centre (grid-local cells), w = reach (cells).
     pub pos: [f32; 4],
     /// Intensity (linear RGB, cells²: a surface `d` cells away receives
-    /// `col / d²`), w = radius of the glowing lump (cells, for soft shadows).
+    /// `col / d²`), w = radius of the glowing lump (cells, for soft shadows), negative
+    /// for a flame.
     pub col: [f32; 4],
 }
 
@@ -40,6 +42,35 @@ pub struct Source {
     pub centre: Vec3,
     pub radius: f32,
     pub intensity: Vec3,
+    /// A flame: its light flickers and wanders a little.
+    pub flicker: bool,
+}
+
+impl Source {
+    /// The light of glowing cells, moved by `shift` (None: it has none, or
+    /// belongs to a flame).
+    pub(crate) fn of(l: &papinvox_core::lights::BrickLight, shift: Vec3) -> Option<Self> {
+        (l.cells > 0 && l.wick.is_none()).then(|| Self { centre: l.centre + shift, radius: l.half.max_element(), intensity: l.intensity(), flicker: false })
+    }
+
+    /// The light of a whole flame.
+    pub(crate) fn flame(f: &papinvox_core::lights::Flame) -> Self {
+        Self { centre: f.heart(), radius: f.radius(), intensity: f.intensity(), flicker: true }
+    }
+}
+
+/// A flame's light at `time` seconds: it flickers and wanders a little with
+/// the tongues of fire. Flames side by side keep their own time, and one
+/// that is carried along does not skip.
+pub(crate) fn flicker(l: &GpuLight, time: f32) -> GpuLight {
+    let p = Vec3::new(l.pos[0], l.pos[1], l.pos[2]);
+    let s = p.dot(Vec3::new(0.071, 0.053, 0.089));
+    let wave = |hz: f32, k: f32| (time * hz + s * k).sin();
+    // (slowly: every shadow swings with it, many times as far)
+    let lean = Vec3::new(wave(3.7, 1.0) + 0.5 * wave(6.1, 2.1), 1.2 * wave(5.3, 1.3), wave(3.1, 1.7) + 0.5 * wave(6.7, -1.0));
+    let glow = 1.0 + 0.17 * wave(9.1, 1.0) * wave(5.3, 1.7) + 0.09 * wave(19.0, 2.3) + 0.08 * wave(3.1, 0.7);
+    let at = p + lean * (0.12 * l.col[3].abs());
+    GpuLight { pos: [at.x, at.y, at.z, l.pos[3]], col: [l.col[0] * glow, l.col[1] * glow, l.col[2] * glow, l.col[3]] }
 }
 
 /// The lights and their grid, ready to upload.
@@ -75,7 +106,10 @@ pub fn layout(sources: &[Source], origin: IVec3, size: IVec3, cells_per_metre: f
         .iter()
         .map(|s| {
             let reach = (luminance(s.intensity) / MIN_IRRADIANCE).sqrt().clamp(RANGE_M.0 * cells_per_metre, RANGE_M.1 * cells_per_metre);
-            GpuLight { pos: [s.centre.x, s.centre.y, s.centre.z, reach], col: [s.intensity.x, s.intensity.y, s.intensity.z, s.radius] }
+            GpuLight {
+                pos: [s.centre.x, s.centre.y, s.centre.z, reach],
+                col: [s.intensity.x, s.intensity.y, s.intensity.z, if s.flicker { -s.radius.max(0.5) } else { s.radius }],
+            }
         })
         .collect();
     // per grid cell: (how much it gets from the light at its centre, light)
@@ -139,6 +173,17 @@ pub(crate) struct LightRes {
     pub(crate) near: Vec<Source>,
     pub(crate) near_box: Option<(IVec3, IVec3)>,
     pub(crate) near_key: Option<(IVec3, u64)>,
+    /// What burns on the near land past the box, brick by brick.
+    pub(crate) near_flames: Vec<Flame>,
+    /// The uploaded lights when there are flames among them (they change
+    /// from frame to frame).
+    pub(crate) lively: Vec<GpuLight>,
+    /// Every whole flame, of the land and of bodies (grid-local cells).
+    pub(crate) flames: Vec<Flame>,
+    /// Finish bits (`papinvox_core::material::Finish::GLASS`, `POLISHED`) of
+    /// what is about: on the near land past the box, and anywhere.
+    pub(crate) near_finish: u8,
+    pub(crate) finish: u8,
 }
 
 impl LightRes {
@@ -156,6 +201,11 @@ impl LightRes {
             near: vec![],
             near_box: None,
             near_key: None,
+            near_flames: vec![],
+            lively: vec![],
+            flames: vec![],
+            near_finish: 0,
+            finish: 0,
         }
     }
 }
@@ -176,7 +226,7 @@ mod tests {
     #[test]
     fn a_light_is_listed_where_it_reaches() {
         let cpm = 20.0;
-        let s = Source { centre: Vec3::new(100.0, 50.0, 100.0), radius: 3.0, intensity: Vec3::splat(40.0) };
+        let s = Source { centre: Vec3::new(100.0, 50.0, 100.0), radius: 3.0, intensity: Vec3::splat(40.0), flicker: false };
         let l = layout(&[s], IVec3::ZERO, IVec3::new(1280, 640, 1280), cpm);
         assert_eq!(l.lights.len(), 1);
         assert_eq!(l.dims, IVec3::new(32, 16, 32));
@@ -196,7 +246,7 @@ mod tests {
     #[test]
     fn a_grid_past_the_box_lists_lights_from_its_corner() {
         let cpm = 20.0;
-        let s = Source { centre: Vec3::new(-500.0, 30.0, 2000.0), radius: 2.0, intensity: Vec3::splat(40.0) };
+        let s = Source { centre: Vec3::new(-500.0, 30.0, 2000.0), radius: 2.0, intensity: Vec3::splat(40.0), flicker: false };
         let origin = IVec3::new(-800, -40, 1800);
         let l = layout(&[s], origin, IVec3::new(640, 320, 640), cpm);
         let g = ((s.centre - origin.as_vec3()) / l.cell).floor().as_ivec3();
@@ -207,9 +257,21 @@ mod tests {
     }
 
     #[test]
+    fn a_flame_flickers_about_its_mean() {
+        let l = GpuLight { pos: [40.0, 20.0, 60.0, 100.0], col: [8.0, 4.0, 1.0, -3.0] };
+        let seen: Vec<f32> = (0..600).map(|i| flicker(&l, i as f32 / 60.0).col[0] / 8.0).collect();
+        let mean = seen.iter().sum::<f32>() / seen.len() as f32;
+        let (lo, hi) = seen.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!((mean - 1.0).abs() < 0.03 && lo > 0.6 && lo < 0.85 && hi < 1.4 && hi > 1.15, "{lo} {mean} {hi}");
+        let at = flicker(&l, 3.0).pos;
+        assert!((at[0] - 40.0).abs() < 1.5 && at[3] == 100.0);
+    }
+
+    #[test]
     fn a_crowded_cell_keeps_the_strongest() {
-        let srcs: Vec<Source> =
-            (0..40).map(|i| Source { centre: Vec3::new(10.0 + i as f32, 10.0, 10.0), radius: 1.0, intensity: Vec3::splat(1.0 + i as f32) }).collect();
+        let srcs: Vec<Source> = (0..40)
+            .map(|i| Source { centre: Vec3::new(10.0 + i as f32, 10.0, 10.0), radius: 1.0, intensity: Vec3::splat(1.0 + i as f32), flicker: false })
+            .collect();
         let l = layout(&srcs, IVec3::ZERO, IVec3::splat(200), 10.0);
         let h = l.grid[0];
         assert_eq!(h & 0xFF, MAX_PER_CELL as u32);

@@ -32,7 +32,7 @@ The window layer also gives every game:
 - **On-screen text and panels.** `engine.ui` is cleared each frame; `Game::frame` draws text, rectangles and panels into it, in pixels from the top left. `engine.status = "..."` shows a message for a few seconds.
 - **A pause screen.** Escape frees the mouse and pauses the simulation. The world menu offers save and load, material inventory, tools and settings. The Controls page includes bindings from `Game::help`.
 - **Saves.** `Engine::save` / `load` (or `save_to` / `load_from` a file) write and read the whole state at one tick, together with the game's own data (`Game::save_data` / `load_data`). F5 and F9 do this for the player (`Controls::quick_save`). Named slots live in `Config::saves_dir`: `Engine::save_slot`, `load_slot`, `list_slots` (newest first, with tick, play time and size) and `delete_slot`, and the Saves page of the menu offers the same. A slot keeps its previous save as `<name>.vxs.bak` and loads from it when the file is damaged (`Loaded::from_backup`). `Engine::saves.autosave_minutes` (5 by default, 0 for never) saves every few minutes of unpaused play into `autosave-1` and `autosave-2` in turn. A world generated from `GenParams` stores only what changed; a world built in code is stored whole.
-- **Time of day and weather.** `engine.day = Some(DayNight::at(17.5).lasting(1440.0))` moves the sun on its own (a day in 24 minutes here); `engine.settings` sets the clouds, the wind, the rain and the light of glowing blocks. A material registered with `MaterialDef::new(..).glowing([r, g, b])` gives off light.
+- **Time of day and weather.** `engine.day = Some(DayNight::at(17.5).lasting(1440.0))` moves the sun on its own (a day in 24 minutes here); `engine.settings` sets the clouds, the wind, the rain and the light of glowing blocks. A material registered with `MaterialDef::new(..).glowing([r, g, b])` gives off light; add `.burning(0.3)` for a flame 30 cm tall on it, or make it `.glass([r, g, b], frost)` or `.polished(roughness, metal)`.
 - **Key bindings and settings.** Built-in controls are actions (`papinvox_app::bindings::action`) bound to up to two keys or mouse buttons and one gamepad button; `engine.bindings.add("jetpack", "Jetpack", Some(Binding::Key(KeyCode::KeyG)), Some(PadButton::RightStick))` adds a game's own, and `Game::action(engine, "jetpack", pressed)` hears it from whatever the player bound it to. The player rebinds on the Controls page. `Config::settings` (`saves/settings.txt` by default) keeps the bindings and the menu's settings between runs; `Engine::setting` / `set_setting` store a game's own values there.
 - **Sound.** Digging, building, footsteps (soft on grass, hard on stone), jumps, landings, pieces hitting the ground, splashes, swimming strokes and throws make sounds, synthesised while the game runs and placed by distance and direction. Still water laps, flowing water babbles and rain patters for as long as they are nearby (`Engine::ambience`); water is bright and bubbly rather than a low rumble. `Engine::play(Sound::.., at, volume)` plays them, or a tone, from game code; `Controls::sounds` turns the built-in ones off. `Engine::load_sound(path)` reads an `.ogg` (Vorbis) or `.wav` file once and `Engine::play_clip(id, at, volume, speed)` plays it, placed like the built-in sounds; `Engine::play_music(path, fade_s, looped)` streams a track with a fade-in and `stop_music(fade_s)` fades it out. Under water, in enclosed spaces and behind terrain every placed sound is muffled, echoes or dulls on its own (`Engine::sound.acoustics`).
 - **Display resolution.** The default traces at the full output size in windowed and fullscreen play. Display settings offer fixed native, 75% and 50% scales. Auto adjusts the trace scale to target 60 FPS and ignores CPU-bound frames. Games can opt in with `Config::auto_scale`. The menu, reticle and equipment HUD always draw at output resolution.
@@ -46,6 +46,7 @@ cargo run --release -p papinvox-app --example sandbox        # a world built in 
 cargo run --release -p papinvox-app --example headless       # game logic without a window
 cargo run --release -p papinvox-app --example glow_hunt      # a small complete game: find the crystals before time runs out
 cargo run --release -p papinvox-app --example caves          # a game's own generator: hills over winding caves with glowing ore
+cargo run --release -p papinvox-app --example glass_hall     # torches, stained glass and a polished floor
 ```
 
 ## A custom pause page
@@ -75,6 +76,17 @@ Submit changes through `Engine::stamp` or `Engine::edit` on apply.
 Use `Engine::group_since` for a single undo step across multiple edits.
 Clear cached world references on `BuildEvent::Reset`. Store persistent
 tool data in your game's save payload.
+
+A tool can bring its own catalogue: return a title from
+`BuildTool::menu_title` and draw tiles with `MenuPanel::hotspot`,
+`swatch` and `sprite` in `BuildTool::menu_page`; clicks arrive in
+`BuildTool::menu_button`. B (when unbound) or `Engine::open_build_menu`
+opens it. `Engine::offer_tools(row, catalogue)` limits the player to a
+row of up to nine tools on the number keys plus the ones the catalogue
+hands out, which are held in the build slot of the row
+(`Engine::offers`, `Engine::under_build`). The choice outlives loading a
+save. While the build tool is in hand, keys it captures (such as R) go to
+it before any binding.
 
 Use `Game::brand` for the short menu title and
 `Engine::set_turkish_translations` for game-specific captions.

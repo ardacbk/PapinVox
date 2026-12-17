@@ -1403,6 +1403,13 @@ impl World {
         self.chunks.contains_key(&split_cell(p).0)
     }
 
+    /// Is brick `b`, in no loaded chunk, open sky: is there loaded land below
+    /// it? A column is loaded up to a little over what stands on it.
+    pub fn open_sky(&self, b: IVec3) -> bool {
+        let c = b.div_euclid(IVec3::splat(BRICKS_PER_AXIS));
+        (1..=64).any(|k| self.chunks.contains_key(&(c - IVec3::Y * k)))
+    }
+
     /// Counts of the chunks and bricks and their memory, on all cores (a
     /// world at 2.5 cm holds two million mixed bricks: 5.8 s on one).
     pub fn stats(&self) -> WorldStats {

@@ -46,6 +46,9 @@ fn history_depth(d: f32) -> f32 {
     return log2(1.0 + d);
 }
 
+// In place of a depth: fire, a spark or a mote was drawn here.
+const FIRE: f32 = -3.0;
+
 fn to_ycocg(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.25 * (c.r + 2.0 * c.g + c.b), 0.5 * (c.r - c.b), 0.25 * (-c.r + 2.0 * c.g - c.b));
 }
@@ -187,6 +190,22 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     // release history that belonged to a newly uncovered surface.
     let motion = length((huv - center) * ores);
     let cubic = history_cubic(huv, ores);
+    // Lamp light comes from one random shadow ray a pixel. In a half shadow
+    // all nine neighbours can miss the lamp at once, and the box round them
+    // would throw away the average that the history holds. The trace says how
+    // far apart its samples may lie (alpha over 1); the box opens that much.
+    let mark = textureLoad(cur_tex, p, 0).a;
+    var span = clamp(mark - 1.0, 0.0, 1.0) * 4.0 * mix(1.0, 0.3, smoothstep(0.5, 4.0, motion));
+    let previous_px = clamp(vec2<i32>(huv * ores), vec2<i32>(0), vec2<i32>(osize) - 1);
+    let old_depth = textureLoad(hist_tex, previous_px, 0).a;
+    if (span > 0.0) {
+        // not for what a spark or a flame left there a frame ago
+        for (var i = 0; i < 4; i++) {
+            let q = previous_px + vec2<i32>(i32(i & 1) * 4 - 2, (i >> 1u) * 4 - 2);
+            if (textureLoad(hist_tex, clamp(q, vec2<i32>(0), vec2<i32>(osize) - 1), 0).a == FIRE) { span = 0.0; }
+        }
+        if (old_depth == FIRE) { span = 0.0; }
+    }
     var hist: vec3<f32>;
     if (up) {
         // moving: the box narrows to the spread of the colours, tighter
@@ -194,21 +213,23 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         // over a new one (still, the extremes: the jittered samples of a
         // fine edge differ a lot from frame to frame)
         let k = mix(4.0, 1.25, smoothstep(0.5, 4.0, motion));
-        hist = from_ycocg(clamp(to_ycocg(cubic), max(lo, mean - k * sigma), min(hi, mean + k * sigma)));
+        let room = span * vec3<f32>(1.0, 0.5, 0.5);
+        hist = from_ycocg(clamp(to_ycocg(cubic), max(lo, mean - k * sigma) - room, min(hi, mean + k * sigma) + room));
     } else {
-        hist = clamp(cubic, lo, hi);
+        hist = clamp(cubic, max(lo - span, vec3<f32>(0.0)), hi + span);
     }
-    let previous_px = clamp(vec2<i32>(huv * ores), vec2<i32>(0), vec2<i32>(osize) - 1);
-    let old_depth = textureLoad(hist_tex, previous_px, 0).a;
     let expected = select(history_depth(length(v)), depth, depth < 0.0);
     let tolerance = 0.04 + 1.5 / (1.0 + length(v));
-    let mismatch = old_depth != expected && (min(old_depth, expected) < 0.0 || abs(old_depth - expected) > tolerance);
+    let mismatch = old_depth != expected && old_depth != FIRE && (min(old_depth, expected) < 0.0 || abs(old_depth - expected) > tolerance);
     // a still pixel takes more frames: the jittered samples at a crown's
     // or a ridge's outline then average out instead of flickering
     var a = mix(T.jitter.z * 0.5, 0.32, smoothstep(0.1, 3.0, motion)) * near;
     if (mismatch) { a = mix(a, 1.0, smoothstep(0.1, 1.0, motion)); }
     let wc = a * luma_w(cur);
     let wh = (1.0 - a) * luma_w(hist);
-    let outc = (cur * wc + hist * wh) / (wc + wh);
-    textureStore(out_tex, o, vec4<f32>(outc, depth));
+    // Fire changes faster than the blend follows: its pixels (drawn with
+    // alpha towards 0) show mostly this frame.
+    let quick = 1.0 - clamp(mark, 0.0, 1.0);
+    let outc = mix((cur * wc + hist * wh) / (wc + wh), fresh, 0.85 * quick);
+    textureStore(out_tex, o, vec4<f32>(outc, select(depth, FIRE, quick > 0.01)));
 }

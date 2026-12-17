@@ -42,7 +42,8 @@ pub struct Player {
 }
 
 /// Does the box [min, max) overlap a cell that stops the player (see
-/// [`blocks_player`]) or an unloaded chunk?
+/// [`blocks_player`]) or an unloaded chunk (the sky over the loaded land
+/// is open)?
 /// Walks the bricks it touches: empty and uniform bricks are decided at once,
 /// only mixed ones are read cell by cell over the overlap (at 2.5 cm the
 /// player box is ~39 000 cells, mostly in empty or solid bricks).
@@ -56,6 +57,7 @@ pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
             for bx in blo.x..=bhi.x {
                 let gb = IVec3::new(bx, by, bz);
                 let b = match world.brick(gb) {
+                    None if world.open_sky(gb) => continue,
                     None => return true,
                     Some(Brick::Empty) => continue,
                     Some(Brick::Uniform(m)) => {
@@ -92,7 +94,8 @@ fn box_collides_cells(world: &World, min: Vec3, max: Vec3) -> bool {
         for y in lo.y..=hi.y {
             for x in lo.x..=hi.x {
                 let p = IVec3::new(x, y, z);
-                if !world.is_loaded(p) || blocks_player(world.material(p)) {
+                let shut = !world.is_loaded(p) && !world.open_sky(p.div_euclid(IVec3::splat(crate::world::BRICK)));
+                if shut || blocks_player(world.material(p)) {
                     return true;
                 }
             }

@@ -59,6 +59,7 @@ impl Menu {
             Page::Settings | Page::Controls => "Options",
             Page::Saves => "Saves",
             Page::Game => game.menu_title().unwrap_or("Game"),
+            Page::Build => e.builder.as_ref().and_then(|b| b.menu_title()).unwrap_or("Build"),
             _ => "",
         };
         let back = self.register(&c, [8, 8, 30, 28], Action::Page(Page::World));
@@ -68,7 +69,12 @@ impl Menu {
             Page::Inventory | Page::Tools | Page::Workshop | Page::Box => self.pack(&mut c, e),
             Page::Settings | Page::Controls => self.options(&mut c, e, help),
             Page::Saves => self.saves_page(&mut c, e),
-            Page::Game => game.menu_page(e, &mut MenuPanel { canvas: &mut c, menu: self }),
+            Page::Game => game.menu_page(e, &mut MenuPanel { canvas: &mut c, menu: self, build: false }),
+            Page::Build => {
+                if let Some(b) = &e.builder {
+                    b.menu_page(e, &mut MenuPanel { canvas: &mut c, menu: self, build: true });
+                }
+            }
             _ => {}
         }
         let enter = if self.entered || e.sim.tick > 0 { "Resume" } else { "Play" };

@@ -11,7 +11,7 @@ impl Tool {
             Self::Level => ["Spread high spots into low ground without losing soil.", "Level patch", "Fine pass", "Radius"],
             Self::Trail => ["Lay a trail over the contours of a hillside.", "Lay path", "Grow turf", "Width"],
             Self::Garden => ["Plant wildflowers alone or in little clusters.", "Plant patch", "One bloom", "Species"],
-            Self::Axe => ["Chop a tree, a log or a hull until it splinters and breaks.", "Chop", "Heavy blow", ""],
+            Self::Axe => ["Chop a tree, a log or a hull until it splinters and breaks. The wheel tilts the cut.", "Chop", "Heavy blow", "Cut angle"],
             Self::Grove => ["Plant a small tree. Leave room for its canopy.", "Plant tree", "Plant spruce", "Species"],
             Self::Lantern => ["Mark a trail or light a room after sunset.", "Tall post", "Small lamp", ""],
             Self::Bridge => ["Link two banks up to 18 m apart with a timber span.", "Pick both ends", "Cancel", "Rails"],
@@ -61,7 +61,12 @@ impl Menu {
         } else {
             &TOOLS[12..]
         };
-        let mut tool = if set.contains(&self.tool) { self.tool } else { set[0] };
+        let set: Vec<Tool> = set.iter().copied().filter(|&t| e.offers(t)).collect();
+        let Some(&first) = set.first() else {
+            c.text(19, 60, 1, "Nothing here", MUTED);
+            return;
+        };
+        let mut tool = if set.contains(&self.tool) { self.tool } else { first };
         for (i, &t) in set.iter().enumerate() {
             let x = 19 + (i % 4) as i32 * 83;
             let y = 54 + (i / 4) as i32 * 68;

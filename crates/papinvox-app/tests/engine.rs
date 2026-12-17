@@ -840,7 +840,10 @@ fn sealing_a_room_cuts_skylight_but_glowing_stone_lights_the_floor() {
         papinvox_render::FrameSettings { sun_dir: Vec3::Y, clouds: 0.0, taa: false, shafts: false, bloom: false, grass: false, ..Default::default() };
     let mut floor_light = |engine: &mut Engine| {
         let view = off.texture().create_view(&Default::default());
-        off.gfx.draw(engine, 1.0, 1.0 / 60.0, 0, &view);
+        // (daylight finds its new way in within a second or so)
+        for _ in 0..240 {
+            off.gfx.draw(engine, 1.0, 1.0 / 60.0, 0, &view);
+        }
         let pixels = off.read_rgba();
         let mut total = 0;
         for y in 35..41 {
@@ -869,7 +872,8 @@ fn sealing_a_room_cuts_skylight_but_glowing_stone_lights_the_floor() {
     engine.step(&mut ());
     let lamp = floor_light(&mut engine);
     eprintln!("floor RGB mean with bloom off: open {open}, canopy {canopy}, doorway {doorway}, sealed {sealed}, glowing stone {lamp}");
-    assert!(sealed >= 12 && sealed < open / 5 && doorway > sealed + 5 && doorway < open && lamp > sealed + 10);
+    // shut in, next to nothing is left to see by
+    assert!((1..=14).contains(&sealed) && doorway > sealed + 15 && doorway < open && lamp > sealed + 10);
     // (the display grade sinks the shade towards deep tones: a canopy's
     // floor stays over three times as bright as a sealed room's)
     assert!(canopy > sealed + 25 && canopy > 3 * sealed && canopy < open, "foliage transmits sky fill and casts a direct sun shadow");

@@ -16,8 +16,9 @@
 //!   `enhanced-determinism`.
 
 use crate::body::{cell_m, VoxelBody};
+
 use crate::material::blocks_ray;
-use crate::world::{Brick, ChangeSet, World, BRICK};
+use crate::world::{Brick, ChangeSet, MaterialId, World, BRICK};
 use glam::{IVec3, Vec3};
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +42,11 @@ fn pcell_m() -> f32 {
 pub const SLEEP_LINEAR_MS: f32 = 0.1;
 /// ... and this turning rate (rad/s), held for two seconds.
 pub const SLEEP_ANGULAR: f32 = 0.8;
+/// A body that has lain still for a while sleeps below this many times the
+/// usual speeds. Its velocity is then near zero, but the solver still nudges
+/// a long log resting on rough ground by up to 2-3 cm a tick, which rapier
+/// counts as motion.
+const SETTLED: f32 = 12.0;
 /// Terrain within this many cells of a body's AABB is mirrored into the collider
 /// (plus the distance the body can travel in two ticks).
 const MARGIN_CELLS: f32 = 3.0; // × res: 30 cm
@@ -98,6 +104,8 @@ struct Handle {
     water_rev: Option<u64>,
     /// Floating out of balance and touching nothing at the last query.
     unbalanced: bool,
+    /// Lain still a while: it may sleep with its ends still quivering.
+    settled: bool,
 }
 
 /// Water density for buoyancy, kg/m³.
@@ -166,6 +174,8 @@ pub struct WaterForce {
 pub struct Physics {
     pw: PhysicsWorld,
     pub(crate) flexible_crowns: bool,
+    /// Bodies brush through the leaves of the terrain (rule 6).
+    soft_leaves: bool,
     terrain: ColliderHandle,
     /// Chunk (with ≥ 1 mirrored brick) → world revision the collider reflects.
     chunks: BTreeMap<(i32, i32, i32), u64>,
@@ -183,30 +193,111 @@ impl Default for Physics {
     }
 }
 
+/// The contacts of falling trees with standing ones: they sweep past the
+/// branches and slide off the trunks, so none gets hung up half way.
+struct Brushing<'a> {
+    world: &'a World,
+    /// Collider, height of the stump (cells) and ticks since it came loose.
+    trees: &'a [(ColliderHandle, f32, u64)],
+}
+
+/// Ticks after which a tree that still leans on a trunk slips past it.
+const SLIP_TICKS: u64 = 5 * crate::sim::TICK_HZ as u64 / 2;
+
+impl PhysicsHooks for Brushing<'_> {
+    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        let (a, b) = (context.collider1, context.collider2);
+        let Some(&(_, stump, age)) = self.trees.iter().find(|t| t.0 == a || t.0 == b) else { return };
+        // only against the terrain
+        if context.rigid_body1.is_some() && context.rigid_body2.is_some() {
+            return;
+        }
+        let terrain_first = context.rigid_body1.is_none();
+        let Some(m) = context.rigid_mut() else { return };
+        // a wall, not a floor
+        let sideways = m.normal.y.abs() < 0.7;
+        let out = if terrain_first { *m.normal } else { -*m.normal };
+        let r = crate::res();
+        // what a physics cell is made of: branches thinner than it count
+        let made_of =
+            |q: IVec3, f: &dyn Fn(MaterialId) -> bool| (0..r * r * r).any(|i| f(self.world.material(q * r + IVec3::new(i % r, i / r % r, i / (r * r)))));
+        let wood = |q: IVec3| made_of(q, &crate::field::timber);
+        let mut i = 0;
+        while i < m.solver_contacts.len() {
+            let c = &m.solver_contacts[i];
+            let p = if terrain_first { c.anchor1 } else { c.anchor2 };
+            let q = (p / pcell_m() - out * 0.5).floor().as_ivec3();
+            let height = p.y / pcell_m() - stump / r as f32;
+            let near = |f: &dyn Fn(IVec3) -> bool| (0..27).any(|k| f(q + IVec3::new(k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1)));
+            let solid = |q: IVec3| made_of(q, &|m| m != crate::world::AIR && !crate::material::is_foliage(m) && !crate::field::timber(m));
+            let pass = if height.abs() <= 4.0 {
+                // the splinters of the stump carry the trunk but do not hold
+                // it by its own like a socket
+                sideways && near(&wood)
+            } else if height > 4.0 && near(&wood) && !near(&solid) {
+                // a trunk goes on half a metre up and down, a branch does not
+                let trunk = near(&|q| wood(q) && wood(q + IVec3::Y * 5) && wood(q - IVec3::Y * 5));
+                *m.friction = 0.05;
+                !trunk || age > SLIP_TICKS
+            } else {
+                false
+            };
+            if pass {
+                m.solver_contacts.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
 fn key(c: IVec3) -> (i32, i32, i32) {
     (c.x, c.y, c.z)
 }
 
-fn solid_or_unloaded(world: &World, p: IVec3) -> bool {
-    !world.is_loaded(p) || blocks_ray(world.material(p))
+/// Does `m` stop a body? `soft`: leaves and flowers give way.
+#[inline]
+fn stops(soft: bool, m: crate::world::MaterialId) -> bool {
+    blocks_ray(m) && !(soft && crate::material::is_foliage(m))
+}
+
+/// Cells of a brick that stop a body.
+fn stop_bits(soft: bool, b: &Brick) -> [u64; BRICK as usize] {
+    if soft {
+        b.bits_where(&|m| stops(true, m))
+    } else {
+        b.solid_bits()
+    }
+}
+
+fn stop_count(soft: bool, b: &Brick) -> i32 {
+    if soft {
+        stop_bits(true, b).iter().map(|w| w.count_ones() as i32).sum()
+    } else {
+        b.solid_count() as i32
+    }
+}
+
+fn solid_or_unloaded(world: &World, p: IVec3, soft: bool) -> bool {
+    !world.is_loaded(p) || stops(soft, world.material(p))
 }
 
 /// Solid cell with at least one face on air/water (unloaded neighbours count as solid).
-fn exposed(world: &World, p: IVec3) -> bool {
-    blocks_ray(world.material(p)) && NEIGH.iter().any(|&n| !solid_or_unloaded(world, p + n))
+fn exposed(world: &World, p: IVec3, soft: bool) -> bool {
+    stops(soft, world.material(p)) && NEIGH.iter().any(|&n| !solid_or_unloaded(world, p + n, soft))
 }
 
 /// Is the 10 cm pcell `q` (cells `q·r .. q·r + r`) solid? Majority of its cells;
 /// unloaded counts as solid. A pcell never straddles a brick (r divides 8).
-fn psolid(world: &World, q: IVec3, r: i32) -> bool {
+fn psolid(world: &World, q: IVec3, r: i32, soft: bool) -> bool {
     let p = q * r;
     let gb = p.div_euclid(IVec3::splat(BRICK));
     match world.brick(gb) {
         None => true,
         Some(Brick::Empty) => false,
-        Some(Brick::Uniform(m)) => blocks_ray(*m),
+        Some(Brick::Uniform(m)) => stops(soft, *m),
         // the pcell is the whole brick (1.25 cm): count from the mask
-        Some(b) if r == BRICK => 2 * b.solid_count() as i32 >= r * r * r,
+        Some(b) if r == BRICK => 2 * stop_count(soft, b) >= r * r * r,
         Some(b) => {
             let l = p - gb * BRICK;
             let mut n = 0;
@@ -214,7 +305,7 @@ fn psolid(world: &World, q: IVec3, r: i32) -> bool {
                 for y in 0..r {
                     for x in 0..r {
                         let c = l + IVec3::new(x, y, z);
-                        n += blocks_ray(b.get((c.x + c.y * BRICK + c.z * BRICK * BRICK) as usize)) as i32;
+                        n += stops(soft, b.get((c.x + c.y * BRICK + c.z * BRICK * BRICK) as usize)) as i32;
                     }
                 }
             }
@@ -223,8 +314,8 @@ fn psolid(world: &World, q: IVec3, r: i32) -> bool {
     }
 }
 
-fn pexposed(world: &World, q: IVec3, r: i32) -> bool {
-    psolid(world, q, r) && NEIGH.iter().any(|&n| !psolid(world, q + n, r))
+fn pexposed(world: &World, q: IVec3, r: i32, soft: bool) -> bool {
+    psolid(world, q, r, soft) && NEIGH.iter().any(|&n| !psolid(world, q + n, r, soft))
 }
 
 /// Collider keys (pcells) of a body: majority rule, or any solid cell when the
@@ -416,12 +507,30 @@ impl Physics {
         Self {
             pw,
             flexible_crowns: false,
+            soft_leaves: false,
             terrain,
             chunks: BTreeMap::new(),
             bricks: BTreeSet::new(),
             handles: BTreeMap::new(),
             ready_keys: BTreeMap::new(),
             stats: PhysicsStats::default(),
+        }
+    }
+
+    /// The rules of the simulation: do a body's own leaves, and the leaves of
+    /// the terrain, give way? A change builds the colliders again.
+    pub(crate) fn set_rules(&mut self, flexible_crowns: bool, soft_leaves: bool) {
+        if (self.flexible_crowns, self.soft_leaves) == (flexible_crowns, soft_leaves) {
+            return;
+        }
+        (self.flexible_crowns, self.soft_leaves) = (flexible_crowns, soft_leaves);
+        if self.bricks.is_empty() && self.handles.is_empty() {
+            return;
+        }
+        let chunks: Vec<IVec3> = self.chunks.keys().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
+        self.forget_chunks(&chunks);
+        for h in std::mem::take(&mut self.handles).into_values() {
+            self.pw.remove_body(h.rb);
         }
     }
 
@@ -473,7 +582,7 @@ impl Physics {
     fn load_brick(&mut self, world: &World, gb: IVec3) {
         self.bricks.insert(key(gb));
         self.stats.bricks_mirrored = self.bricks.len();
-        let r = crate::res();
+        let (r, soft) = (crate::res(), self.soft_leaves);
         // chunks covered by this pbrick (one at res 1)
         let c0 = (gb * BRICK * r).div_euclid(IVec3::splat(crate::world::CHUNK));
         let c1 = ((gb + IVec3::ONE) * BRICK * r - IVec3::ONE).div_euclid(IVec3::splat(crate::world::CHUNK));
@@ -518,7 +627,7 @@ impl Physics {
                             let end = hi.min(origin + IVec3::splat(4));
                             let uniform = match chunk {
                                 None => Some(true),
-                                Some(c) if c.is_collapsed() => Some(c.brick(0).solid_count() >= 256),
+                                Some(c) if c.is_collapsed() => Some(stop_count(soft, c.brick(0)) >= 256),
                                 _ => None,
                             };
                             if uniform == Some(false) {
@@ -531,7 +640,7 @@ impl Physics {
                                         let d = p - base;
                                         let l = p - origin;
                                         g[(d.x + N * (d.y + N * d.z)) as usize] =
-                                            uniform.unwrap_or_else(|| chunk.unwrap().brick((l.x + 4 * l.y + 16 * l.z) as usize).solid_count() >= 256);
+                                            uniform.unwrap_or_else(|| stop_count(soft, chunk.unwrap().brick((l.x + 4 * l.y + 16 * l.z) as usize)) >= 256);
                                     }
                                 }
                             }
@@ -549,7 +658,7 @@ impl Physics {
                             match world.brick(IVec3::new(x, y, z)) {
                                 None => any_solid = true,
                                 Some(Brick::Empty) => any_air = true,
-                                Some(Brick::Uniform(m)) if blocks_ray(*m) => any_solid = true,
+                                Some(Brick::Uniform(m)) if stops(soft, *m) => any_solid = true,
                                 Some(Brick::Uniform(_)) => any_air = true,
                                 Some(_) => {
                                     any_air = true;
@@ -570,7 +679,7 @@ impl Physics {
                 let bits: Vec<[u64; BRICK as usize]> = (0..span.x * span.y * span.z)
                     .map(|i| {
                         let b = b0 + IVec3::new(i % span.x, (i / span.x) % span.y, i / (span.x * span.y));
-                        world.brick(b).map_or([u64::MAX; BRICK as usize], |br| br.solid_bits())
+                        world.brick(b).map_or([u64::MAX; BRICK as usize], |br| stop_bits(soft, br))
                     })
                     .collect();
                 // majority of the r³ cells of a pcell, counted off the bits
@@ -609,10 +718,10 @@ impl Physics {
             self.stats.terrain_voxels += cells.len();
             return;
         }
-        let solid_m = |b: &Brick| matches!(b, Brick::Uniform(m) if blocks_ray(*m));
+        let solid_m = |b: &Brick| matches!(b, Brick::Uniform(m) if stops(soft, *m));
         match world.brick(gb) {
             None | Some(Brick::Empty) => return,
-            Some(Brick::Uniform(m)) if !blocks_ray(*m) => return,
+            Some(Brick::Uniform(m)) if !stops(soft, *m) => return,
             _ => {}
         }
         let mut nb: [Option<&Brick>; 27] = [None; 27];
@@ -631,7 +740,7 @@ impl Physics {
                 None => true, // unloaded: unknown support counts as solid
                 Some(br) => {
                     let cl = l.rem_euclid(IVec3::splat(BRICK));
-                    blocks_ray(br.get((cl.x + cl.y * BRICK + cl.z * BRICK * BRICK) as usize))
+                    stops(soft, br.get((cl.x + cl.y * BRICK + cl.z * BRICK * BRICK) as usize))
                 }
             }
         };
@@ -663,7 +772,7 @@ impl Physics {
         let t = std::time::Instant::now();
         // 1. world edits → collider cells (+ neighbours whose exposure changed)
         // only cells in or next to a mirrored brick matter; decide that per brick
-        let r = crate::res();
+        let (r, soft) = (crate::res(), self.soft_leaves);
         let pb = IVec3::splat(BRICK * r); // cells per pbrick
         let mut near = crate::fasthash::FastMap::default();
         if !self.bricks.is_empty() {
@@ -678,7 +787,7 @@ impl Physics {
                     continue;
                 }
                 for run in &cs.runs {
-                    if self.flexible_crowns && blocks_ray(run.old) == blocks_ray(run.new) {
+                    if self.flexible_crowns && stops(soft, run.old) == stops(soft, run.new) {
                         continue;
                     }
                     for (p, _) in run.segments(pb.x) {
@@ -696,7 +805,7 @@ impl Physics {
         let mirrored = near.values().any(|&v| v);
         for cs in changes {
             for run in if mirrored { &cs.runs[..] } else { &[] } {
-                if self.flexible_crowns && blocks_ray(run.old) == blocks_ray(run.new) {
+                if self.flexible_crowns && stops(soft, run.old) == stops(soft, run.new) {
                     continue;
                 }
                 for (p, l) in run.segments(pb.x) {
@@ -730,7 +839,7 @@ impl Physics {
         for (x, y, z) in touched {
             let q = IVec3::new(x, y, z);
             if self.bricks.contains(&key(q.div_euclid(IVec3::splat(BRICK)))) {
-                let e = if r == 1 { exposed(world, q) } else { pexposed(world, q, r) };
+                let e = if r == 1 { exposed(world, q, soft) } else { pexposed(world, q, r, soft) };
                 self.set_cell(q, e);
             }
         }
@@ -776,7 +885,7 @@ impl Physics {
             if self.handles.get(&b.id).is_some_and(|h| h.revision == b.revision) {
                 continue;
             }
-            if self.patch_body(b) {
+            if self.shed_body(b) || self.patch_body(b) {
                 continue;
             }
             if let Some(h) = self.handles.remove(&b.id) {
@@ -813,6 +922,7 @@ impl Physics {
                     last: WaterForce::default(),
                     water_rev: None,
                     unbalanced: false,
+                    settled: false,
                 },
             );
         }
@@ -874,6 +984,53 @@ impl Physics {
         h.samples = None;
         h.water_rev = None;
         true
+    }
+
+    /// A piece that only lost leaves: its collider is wood already, so just
+    /// its weight changes, without waking it.
+    fn shed_body(&mut self, b: &VoxelBody) -> bool {
+        let Some(h) = self.handles.get_mut(&b.id) else { return false };
+        if !h.structural_only || !b.shed_bricks.as_ref().is_some_and(|(rev, _)| *rev == h.revision && b.revision == rev + 1) {
+            return false;
+        }
+        let rb = &mut self.pw.bodies[h.rb];
+        rb.set_additional_mass_properties(MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia), false);
+        rb.recompute_mass_properties_from_colliders(&self.pw.colliders);
+        if !rb.is_sleeping() {
+            rb.set_linvel(b.linvel, false);
+        }
+        h.revision = b.revision;
+        h.samples = None;
+        h.water_rev = None;
+        true
+    }
+
+    /// Let `b` rest, or stir again. The far end of something long quivers
+    /// on its contacts enough to keep it awake for good, though it goes
+    /// nowhere: once it has lain still a while it may sleep at a looser
+    /// threshold, which the solver applies so that what lies on it and
+    /// under it stays in step. Not in water, which carries it.
+    pub(crate) fn settle(&mut self, b: &VoxelBody, rests: bool) {
+        let Some(h) = self.handles.get_mut(&b.id) else { return };
+        let rests = rests && h.submerged == 0.0;
+        if h.settled == rests || (!rests && b.still > 0) {
+            return;
+        }
+        h.settled = rests;
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        let act = rb.activation_mut();
+        let k = if rests { SETTLED } else { 1.0 };
+        act.normalized_linear_threshold = SLEEP_LINEAR_MS * k;
+        act.angular_threshold = SLEEP_ANGULAR * k;
+    }
+
+    /// Turn body `id` a little faster, about `pivot` (global cells).
+    pub(crate) fn urge(&mut self, id: u64, dw: Vec3, pivot: Vec3) {
+        let Some(h) = self.handles.get(&id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        let arm = rb.center_of_mass() - pivot * cell_m();
+        rb.set_angvel(rb.angvel() + dw, true);
+        rb.set_linvel(rb.linvel() + dw.cross(arm), true);
     }
 
     fn insert_body(&mut self, b: &VoxelBody, shape: SharedShape) -> RigidBodyHandle {
@@ -1009,8 +1166,26 @@ impl Physics {
     }
 
     pub fn step(&mut self) {
+        self.step_falling(None, &[]);
+    }
+
+    /// One step in which the bodies `falling` (id, height of the stump in
+    /// cells, ticks on its way) pass the branches of the trees of `world`.
+    pub(crate) fn step_falling(&mut self, world: Option<&World>, falling: &[(u64, f32, u64)]) {
         let t = std::time::Instant::now();
-        self.pw.step();
+        let trees: Vec<_> = falling
+            .iter()
+            .filter_map(|&(id, stump, age)| {
+                let h = self.handles.get(&id)?;
+                let c = self.pw.bodies[h.rb].colliders()[0];
+                self.pw.colliders[c].set_active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+                Some((c, stump, age))
+            })
+            .collect();
+        match world {
+            Some(world) if !trees.is_empty() => self.pw.step_with_events(&Brushing { world, trees: &trees }, &()),
+            _ => self.pw.step(),
+        }
         self.stats.last_step_us = t.elapsed().as_micros() as u64;
         self.stats.max_step_us = self.stats.max_step_us.max(self.stats.last_step_us);
     }
@@ -1197,7 +1372,7 @@ impl Physics {
     /// Such a body comes up to the first open pcell above and is laid to
     /// rest there; a touch or an edit wakes it as usual. Returns how many.
     pub fn surface_buried(&mut self, world: &World, bodies: &mut [VoxelBody]) -> u32 {
-        let r = crate::res();
+        let (r, soft) = (crate::res(), self.soft_leaves);
         let mut lifted = 0;
         for b in bodies.iter_mut() {
             if b.sleeping {
@@ -1206,10 +1381,10 @@ impl Physics {
             let Some(h) = self.handles.get(&b.id) else { continue };
             let com = b.com_world();
             let q = com.floor().as_ivec3().div_euclid(IVec3::splat(r));
-            if !self.mirrors(q * r) || !psolid(world, q, r) {
+            if !self.mirrors(q * r) || !psolid(world, q, r, soft) {
                 continue;
             }
-            let Some(up) = (1..64).find(|&k| !psolid(world, q + IVec3::Y * k, r)) else { continue };
+            let Some(up) = (1..64).find(|&k| !psolid(world, q + IVec3::Y * k, r, soft)) else { continue };
             // the centre ends half a pcell into the open
             b.pos.y += ((q.y + up) * r) as f32 + 0.5 * r as f32 - com.y;
             b.prev_pos = b.pos;
@@ -1404,7 +1579,7 @@ mod tests {
                     for dx in -1..=1 {
                         let q = p + IVec3::new(dx, dy, dz);
                         if sim.rigid.mirrors(q) {
-                            assert_eq!(sim.rigid.terrain_has(q), exposed(&sim.world, q), "edit {i} cell {q}");
+                            assert_eq!(sim.rigid.terrain_has(q), exposed(&sim.world, q, true), "edit {i} cell {q}");
                             checked += 1;
                         }
                     }

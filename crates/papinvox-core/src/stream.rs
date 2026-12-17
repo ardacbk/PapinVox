@@ -435,6 +435,26 @@ impl Sim {
         self.rigid.forget_chunks(&coords);
     }
 
+    /// Bring in several columns, in order; the ones not made ahead are made
+    /// side by side.
+    fn load_columns(&mut self, batch: Vec<(i32, i32)>) {
+        let Some(st) = &mut self.stream else { return };
+        let cold = batch.iter().filter(|&&key| !st.cache.contains(key)).count();
+        if cold >= 3 {
+            st.shared.state.lock().unwrap().loaded.extend(batch.iter().copied());
+            st.loaded_count += batch.len() as u64;
+            st.made_here += cold as u64;
+            let columns = crate::gen::par_map_with_workers(&batch, 4, |&(x, z)| make_column(&st.far, &st.cache, x, z));
+            for ((x, z), col) in batch.into_iter().zip(columns) {
+                self.install_column(x, z, col);
+            }
+        } else {
+            for (x, z) in batch {
+                self.load_column(x, z);
+            }
+        }
+    }
+
     /// Put the generated rows `rows` of column (`cx`, `cz`) into the world
     /// (next to its loaded ones).
     fn load_rows(&mut self, cx: i32, cz: i32, rows: std::ops::Range<i32>) {
@@ -521,6 +541,32 @@ impl Sim {
         out
     }
 
+    /// Load the sky the bodies are in: a column is loaded up
+    /// to a little over its own land, so the top of a tall tree tipping over
+    /// the low land next to it would hit the end of the world in mid-air.
+    fn ensure_body_rows(&mut self) {
+        let Some(st) = &self.stream else { return };
+        let reach = BODY_REACH_M / crate::voxel_size_m();
+        let mut short = vec![];
+        for b in &self.bodies {
+            let (lo, hi) = b.world_aabb();
+            let c0 = (lo - reach).floor().as_ivec3().div_euclid(IVec3::splat(CHUNK));
+            let c1 = (hi + reach).floor().as_ivec3().div_euclid(IVec3::splat(CHUNK));
+            for z in c0.z..=c1.z {
+                for x in c0.x..=c1.x {
+                    let Some((_, to)) = st.band(x, z) else { continue };
+                    // something flung out of the world does not take it along
+                    if c1.y >= to && c1.y < to + 64 {
+                        short.push((x, z, to, c1.y + 1));
+                    }
+                }
+            }
+        }
+        for (x, z, from, to) in short {
+            self.load_rows(x, z, from..to);
+        }
+    }
+
     /// The land's part of a tick: the land round the bodies, some of the
     /// land round the focus, and now and then letting go of what is far.
     pub(crate) fn stream_tick(&mut self) {
@@ -528,10 +574,11 @@ impl Sim {
             return;
         }
         let bodies = self.body_columns();
-        for &(x, z) in &bodies {
-            if !self.stream.as_ref().unwrap().columns.contains_key(&(x, z)) {
-                self.load_column(x, z);
-            }
+        let st = self.stream.as_ref().unwrap();
+        let wanted: Vec<(i32, i32)> = bodies.iter().copied().filter(|k| !st.columns.contains_key(k)).collect();
+        self.load_columns(wanted);
+        if self.support_rev >= 6 {
+            self.ensure_body_rows();
         }
         // A cold cache can otherwise serialize a full tick of terrain
         // generation on the player thread. Keep installation in focus order.
@@ -546,20 +593,7 @@ impl Sim {
                 batch.push(key);
             }
         }
-        let cold = batch.iter().filter(|&&key| !st.cache.contains(key)).count();
-        if cold >= 3 {
-            st.shared.state.lock().unwrap().loaded.extend(batch.iter().copied());
-            st.loaded_count += batch.len() as u64;
-            st.made_here += cold as u64;
-            let columns = crate::gen::par_map_with_workers(&batch, 4, |&(x, z)| make_column(&st.far, &st.cache, x, z));
-            for ((x, z), col) in batch.into_iter().zip(columns) {
-                self.install_column(x, z, col);
-            }
-        } else {
-            for (x, z) in batch {
-                self.load_column(x, z);
-            }
-        }
+        self.load_columns(batch);
         self.unload_far(&bodies);
         self.stream.as_mut().unwrap().warm_next();
     }
@@ -666,6 +700,7 @@ mod tests {
     use super::*;
     use crate::sim::Command;
     use crate::world::{EditShape, AIR};
+    use glam::Vec3;
 
     fn landscape() -> GenParams {
         GenParams::default()
@@ -808,5 +843,36 @@ mod tests {
         assert!(sim.world.is_loaded(IVec3::new(x, -20, z)));
         assert_eq!(sim.world.material(IVec3::new(x, -20, z)), AIR, "dug under it");
         assert_eq!(sim.world.material(IVec3::new(x, -30, z)), STONE, "rock under it");
+    }
+
+    /// Over the land there is sky, however high: a piece falls through it
+    /// and a player walks through it, also where no column reaches.
+    #[test]
+    fn the_sky_over_the_land_is_open() {
+        let p = landscape();
+        let mut sim = Sim::new(crate::gen::generate_world(&p));
+        sim.set_terrain(&p);
+        let out = IVec3::new(p.size().x + 60, 0, -50);
+        sim.submit(Command::Focus { at: out });
+        for _ in 0..300 {
+            sim.step();
+        }
+        let c = out.div_euclid(IVec3::splat(CHUNK));
+        let top = sim.stream.as_ref().unwrap().band(c.x, c.z).unwrap().1 * CHUNK;
+        let at = IVec3::new(out.x, top + 40, out.z);
+        assert!(!sim.world.is_loaded(at));
+        assert!(!crate::player::box_collides(&sim.world, at.as_vec3(), at.as_vec3() + Vec3::new(6.0, 18.0, 6.0)), "nothing in the way up there");
+        assert!(crate::player::box_collides(&sim.world, at.as_vec3() + Vec3::X * 1e5, at.as_vec3() + Vec3::X * 1e5 + 6.0), "land that is not there yet stops");
+        // a beam across the border of two columns, half over each
+        let x = (c.x + 1) * CHUNK - 10;
+        let cells: Vec<_> = (0..20).flat_map(|i| (0..4).map(move |k| (IVec3::new(x + i, top + 20 + k / 2, out.z + k % 2), STONE))).collect();
+        let id = sim.spawn_body(crate::body::VoxelBody::from_world_cells(0, &cells));
+        for _ in 0..240 {
+            sim.step();
+        }
+        let b = sim.bodies.iter().find(|b| b.id == id).expect("it is there");
+        assert!(b.pos.y < top as f32 - 10.0, "it fell to the land: {} under {top}", b.pos.y);
+        // and the sky is let go with the land
+        assert!(sim.water.balanced());
     }
 }

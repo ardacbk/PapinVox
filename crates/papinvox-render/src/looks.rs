@@ -625,8 +625,10 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                     }
                     let at = |msg: String| LookError { line: sl, col: sc, msg };
                     if local {
-                        if matches!(target.as_str(), "cell" | "surface" | "face" | "normal" | "base" | "time" | "res" | "pi" | "albedo" | "emission" | "relief")
-                        {
+                        if matches!(
+                            target.as_str(),
+                            "cell" | "surface" | "face" | "normal" | "base" | "time" | "res" | "pi" | "albedo" | "emission" | "gloss" | "relief"
+                        ) {
                             return Err(at(format!("'{target}' is taken")));
                         }
                         let ty_name = if v.ty == Ty::F { "f32" } else { "vec3<f32>" };
@@ -669,6 +671,12 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                         p.reassigned(&format!("o.{target}"));
                         // later lines may read what was set
                         p.locals.insert(target.clone(), (Ty::V, format!("o.{target}")));
+                    } else if target == "gloss" {
+                        if v.ty != Ty::F {
+                            return Err(at("gloss must be a number (0 dull .. 1 polished)".into()));
+                        }
+                        body += &format!("            o.gloss = {};\n", v.code);
+                        p.reassigned("o.gloss");
                     } else if target == "relief" {
                         if v.ty != Ty::F {
                             return Err(at("relief must be a number (a depth)".into()));
@@ -681,7 +689,7 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
                         relief_live |= p.uses_time;
                         relief = Some(format!("{body}            return {};\n", v.code));
                     } else {
-                        return Err(at(format!("only 'albedo', 'emission', 'relief' or 'let name' can be set, not '{target}'")));
+                        return Err(at(format!("only 'albedo', 'emission', 'gloss', 'relief' or 'let name' can be set, not '{target}'")));
                     }
                 }
                 uses_time |= p.uses_time;
@@ -705,6 +713,7 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
          \x20   var o: LookOut;\n\
          \x20   o.albedo = base;\n\
          \x20   o.emission = vec3<f32>(0.0);\n\
+         \x20   o.gloss = 1.0;\n\
          \x20   switch id {{\n{cases}        default: {{}}\n    }}\n\
          \x20   return o;\n}}\n\
          // some depth changes with time\n\
@@ -793,7 +802,7 @@ mod tests {
     }
 
     fn validate(extra: &str) {
-        let src = format!("{}\n{extra}", crate::TRACE_WGSL);
+        let src = format!("{}\n{}\n{extra}", crate::TRACE_WGSL, crate::palette::finish_source(&papinvox_core::material::catalog()));
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&module)

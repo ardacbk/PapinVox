@@ -33,6 +33,15 @@ pub trait BuildTool: Any + Send {
         false
     }
     fn hud(&self, _engine: &Engine, _canvas: &mut BuildCanvas, _width: i32, _height: i32, _hint: bool) {}
+    /// Title of the tool's own pause page, its catalogue, or None for none.
+    /// With a page, the build key opens it (the tools drawer otherwise).
+    fn menu_title(&self) -> Option<&str> {
+        None
+    }
+    /// Draw the catalogue page; its buttons come back to [`BuildTool::menu_button`].
+    fn menu_page(&self, _engine: &Engine, _panel: &mut MenuPanel<'_, '_>) {}
+    /// A button of the catalogue page was activated.
+    fn menu_button(&mut self, _engine: &mut Engine, _id: u32) {}
 }
 
 /// The default tool uses the same brush and collision checks as the editor.
@@ -84,6 +93,15 @@ impl Engine {
             tool.event(self, event);
             self.builder.get_or_insert(tool);
         }
+    }
+    /// Open the build tool's catalogue page (see [`BuildTool::menu_title`]).
+    /// Returns false when the tool has none.
+    pub fn open_build_menu(&mut self) -> bool {
+        if self.builder.as_ref().and_then(|b| b.menu_title()).is_none() {
+            return false;
+        }
+        self.open_menu(menu::Page::Build);
+        true
     }
     pub fn pulse_brush(&mut self, dig: bool) {
         self.brush_pulse = Some((self.sim.tick, dig));

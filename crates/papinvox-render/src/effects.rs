@@ -117,7 +117,7 @@ pub struct Effects {
     cube_pipe: wgpu::RenderPipeline,
     blade_pipe: wgpu::RenderPipeline,
     cbgl: wgpu::BindGroupLayout,
-    rbgl: wgpu::BindGroupLayout,
+    pub(crate) rbgl: wgpu::BindGroupLayout,
     cbg: Option<wgpu::BindGroup>,
     rbg: Option<wgpu::BindGroup>,
     particles: wgpu::Buffer,
@@ -649,6 +649,76 @@ mod tests {
                 assert!(patch.iter().all(|b| !(48.0..72.0).contains(&f32::from_bits(b[0])) || !(48.0..56.0).contains(&f32::from_bits(b[2]))));
             } else if camera == 42. {
                 assert!(patch == dry);
+            }
+        }
+    }
+
+    /// Ground at one height in every column.
+    struct Plain(i32);
+
+    impl papinvox_core::lod::FarTerrain for Plain {
+        fn column(&self, shift: u32, _: i32, _: i32, cy: std::ops::Range<i32>) -> Vec<Option<papinvox_core::world::Chunk>> {
+            let top = self.0 >> shift;
+            let n = papinvox_core::world::CHUNK;
+            cy.map(|y| {
+                (y * n < top).then(|| {
+                    let mut w = World::with_chunks(IVec3::ONE);
+                    w.fill_box(IVec3::ZERO, IVec3::new(n, (top - y * n).min(n), n), ids::GRASS);
+                    w.chunk(IVec3::ZERO).unwrap().clone()
+                })
+            })
+            .collect()
+        }
+        fn top(&self, _: glam::IVec2, _: glam::IVec2) -> i32 {
+            self.0
+        }
+    }
+
+    /// The window of grass reaches over x = 0 and z = 0 onto land of another
+    /// height: every blade stands on the ground of its own column, scan
+    /// after scan. (The remainder of a negative column index once sent the
+    /// land west of zero into the cache slots of columns in the box.)
+    #[test]
+    fn blades_keep_to_their_own_ground_across_zero() {
+        let Ok((device, queue, _)) = crate::probe::headless_device() else {
+            eprintln!("no GPU adapter for the grass scan");
+            return;
+        };
+        let (low, high) = (8, 40);
+        let size = IVec3::new(1024, 128, 1024);
+        let mut world = World::with_chunks(size / papinvox_core::world::CHUNK);
+        world.fill_box(IVec3::ZERO, IVec3::new(size.x, low, size.z), ids::GRASS);
+        let grid = GpuGrid::from_world(&world, IVec3::ZERO, size / papinvox_core::world::BRICK);
+        let half = grass_columns(papinvox_core::res()) as i32 * (papinvox_core::res() / 2).max(1);
+        let near = papinvox_core::lod::near_level(size, &Plain(high), glam::IVec2::ZERO, half, 4, None, None).unwrap();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("grass test"),
+            size: wgpu::Extent3d { width: 96, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        renderer.set_lod(&device, &queue, Some(&papinvox_core::lod::Lod::default()));
+        renderer.set_near(&device, &queue, Some(&near));
+        for step in 0..4 {
+            let eye = Vec3::new(20. * step as f32 - 10., 60., 12. * step as f32 - 8.);
+            let cam = Camera::look_at(eye, Vec3::new(60., 8., 60.), 65.);
+            renderer.effects.terrain_patch(TerrainChange::Ground, Some((IVec3::splat(-4), IVec3::splat(4))));
+            renderer.render(&device, &queue, &view, &cam, 1.5, &FrameSettings::default(), step);
+            let (all, _) = blades(&renderer.effects, &device, &queue);
+            let at = |b: &[u32; 4]| [b[0], b[1], b[2]].map(f32::from_bits);
+            let home = |p: [f32; 3]| p[0] >= 0. && p[2] >= 0.;
+            assert!(all.iter().filter(|b| home(at(b))).count() > 1000);
+            assert!(all.iter().filter(|b| !home(at(b))).count() > 1000);
+            for b in &all {
+                let p = at(b);
+                assert_eq!(p[1], if home(p) { low } else { high } as f32, "a blade at {p:?} on scan {step}");
             }
         }
     }

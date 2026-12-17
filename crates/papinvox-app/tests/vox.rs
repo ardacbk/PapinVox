@@ -41,6 +41,8 @@ fn a_vox_scene_becomes_materials_looks_and_a_prefab() {
     let mat = |k: &str| papinvox_core::material::get(id(k)).unwrap();
     assert!(mat("lamp_2").light.iter().all(|&c| c > 0.0), "the glowing top lights");
     assert!(mat("lamp_1").density > mat("lamp_3").density, "metal outweighs glass");
+    use papinvox_core::material::Finish;
+    assert!(matches!(mat("lamp_1").finish, Finish::Polished { metal: true, .. }) && matches!(mat("lamp_3").finish, Finish::Glass { .. }));
 
     // the recipes compile next to the built-in ones
     let keys: Vec<(&str, u16)> = papinvox_core::material::catalog().iter().map(|m| (m.key, m.id)).collect();

@@ -1,6 +1,7 @@
 //! The renderer: owns the GPU copy of the world and runs the passes of a frame.
 
 use super::*;
+use papinvox_core::lights::{join_flames, Flame};
 
 #[derive(Default, Clone, Debug)]
 pub struct UploadStats {
@@ -14,18 +15,18 @@ pub struct Renderer {
     timer: Option<GpuTimer>,
     ui_pass: ui::UiPass,
     blueprint: blueprint::BlueprintPass,
-    trace_pipeline: ScenePipelines,
-    fast_pipeline: ScenePipelines,
-    /// The camera rays' first pass (`main_hit`): what each pixel sees,
-    /// shaded after by `trace_pipeline`.
-    hit_pipeline: ScenePipelines,
-    /// The tiles' beams before `main_hit` (trace.wgsl `main_beam`).
-    beam_pipeline: ScenePipelines,
-    sky_pipeline: ScenePipelines,
+    /// The trace where no glass is near, and where some is.
+    trace: TraceSet,
+    trace_glass: Option<Later<TraceSet>>,
     /// Per pixel, what `main_hit` found (two `vec4<u32>`, trace.wgsl `hits`),
     /// then distances per 8 x 8 tile from `main_beam`.
     hits: wgpu::Buffer,
     sky_samples: wgpu::Buffer,
+    /// Daylight under cover round the eye (trace.wgsl `daylight`) and where
+    /// the eye was when it was last spread.
+    daylight: wgpu::Buffer,
+    daylight_at: Option<Vec3>,
+    frames: u32,
     trace_bgl: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
     blit_bgl: wgpu::BindGroupLayout,
@@ -51,6 +52,9 @@ pub struct Renderer {
     scene_z_view: wgpu::TextureView,
     hdr_tex: wgpu::Texture,
     reflect: Reflect,
+    /// Glass and polished surfaces, when any material has such a finish.
+    finish: Option<finish::FinishPass>,
+    flames: flames::Flames,
     /// Depth buffer for the effects among themselves.
     zbuf_view: wgpu::TextureView,
     /// Particles and grass (GPU-simulated).
@@ -98,19 +102,21 @@ const POOL_WRITE_GAP_WORDS: usize = 4096;
 
 // The static path needs no transformed body grids or BVH traversal. Giving
 // the compiler this information also frees registers in the terrain trace.
-struct ScenePipelines {
+pub(crate) struct ScenePipelines {
     terrain: wgpu::ComputePipeline,
     with_bodies: wgpu::ComputePipeline,
 }
 
 impl ScenePipelines {
-    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str) -> Self {
-        Self::variant(device, layout, module, entry, false)
-    }
-
-    fn variant(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str, fast: bool) -> Self {
+    /// Entry point `entry`, with the cheaper lighting (`fast`) and rays that
+    /// go through glass (`glass`) or not.
+    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str, fast: bool, glass: bool) -> Self {
         let compile = |bodies| {
-            let constants = std::collections::HashMap::from([("TRACE_BODIES".to_owned(), bodies), ("MAP_LIGHTING".to_owned(), u8::from(fast) as f64)]);
+            let constants = std::collections::HashMap::from([
+                ("TRACE_BODIES".to_owned(), bodies),
+                ("MAP_LIGHTING".to_owned(), f64::from(fast)),
+                ("GLASS_NEAR".to_owned(), f64::from(glass)),
+            ]);
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(layout),
@@ -123,11 +129,76 @@ impl ScenePipelines {
         Self { terrain: compile(0.0), with_bodies: compile(1.0) }
     }
 
-    fn for_scene(&self, bodies: u32) -> &wgpu::ComputePipeline {
+    pub(crate) fn for_scene(&self, bodies: u32) -> &wgpu::ComputePipeline {
         if bodies == 0 {
             &self.terrain
         } else {
             &self.with_bodies
+        }
+    }
+}
+
+/// The passes that trace the picture.
+struct TraceSet {
+    full: ScenePipelines,
+    fast: ScenePipelines,
+    /// The camera rays' first pass (`main_hit`): what each pixel sees,
+    /// shaded after by `full` or `fast`.
+    hit: ScenePipelines,
+    /// The tiles' beams before `main_hit` (trace.wgsl `main_beam`).
+    beam: ScenePipelines,
+    sky: ScenePipelines,
+    /// The daylight under cover (trace.wgsl `spread_daylight`).
+    day: ScenePipelines,
+}
+
+impl TraceSet {
+    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, glass: bool) -> Self {
+        let of = |entry, fast| ScenePipelines::new(device, layout, module, entry, fast, glass);
+        // side by side: the driver takes a second or so for each
+        std::thread::scope(|s| {
+            let [full, fast, hit, beam] =
+                [("main", false), ("main", true), ("main_hit", false), ("main_beam", false)].map(|(entry, fast)| s.spawn(move || of(entry, fast)));
+            let day = s.spawn(move || of("spread_daylight", false));
+            let sky = of("sample_skylight", false);
+            let [full, fast, hit, beam] = [full, fast, hit, beam].map(|t| t.join().expect("pipelines"));
+            Self { full, fast, hit, beam, sky, day: day.join().expect("pipelines") }
+        })
+    }
+
+    /// The same for rays through glass, made while the game goes on; None
+    /// when no material is glass.
+    fn later(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule) -> Option<Later<Self>> {
+        let (device, layout, module) = (device.clone(), layout.clone(), module.clone());
+        has_glass().then(|| Later::new(move || Self::new(&device, &layout, &module, true)))
+    }
+}
+
+/// Something another thread is making.
+pub(crate) struct Later<T> {
+    making: Option<std::thread::JoinHandle<T>>,
+    made: Option<T>,
+}
+
+impl<T: Send + 'static> Later<T> {
+    pub(crate) fn new(make: impl FnOnce() -> T + Send + 'static) -> Self {
+        Self { making: Some(std::thread::spawn(make)), made: None }
+    }
+
+    /// It, when it is done: waits if it must.
+    pub(crate) fn get(&mut self) -> &T {
+        if let Some(t) = self.making.take() {
+            self.made = Some(t.join().expect("made in another thread"));
+        }
+        self.made.as_ref().expect("made above")
+    }
+}
+
+impl<T> Drop for Later<T> {
+    fn drop(&mut self) {
+        // the driver must not be left at work while the device goes
+        if let Some(t) = self.making.take() {
+            let _ = t.join();
         }
     }
 }
@@ -146,9 +217,8 @@ fn sky_stride(height: u32) -> u32 {
 fn hit_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
     let tile = beam_tile(size.1).max(1);
     let tiles = if beam_tile(size.1) == 0 { 0 } else { size.0.div_ceil(tile) as usize * size.1.div_ceil(tile) as usize };
-    // sample_skylight borrows five records per probe before the camera trace.
     let bytes = size.0 as usize * size.1 as usize * 32 + tiles * BEAM_SLOTS * 4;
-    lights::light_buffer(device, "camera hits", bytes.max(probe_count(size) * 5 * 16))
+    lights::light_buffer(device, "camera hits", bytes)
 }
 
 /// Pixels a side of the tiles `main_beam` traces one ray for (trace.wgsl
@@ -163,6 +233,12 @@ fn beam_tile(height: u32) -> u32 {
 }
 /// Distances a tile (trace.wgsl `BEAM_SLOTS`).
 const BEAM_SLOTS: usize = 20;
+
+/// Points of the daylight kept round the eye, 40 cm apart (trace.wgsl
+/// `DAY_N`).
+const DAYLIGHT_N: [u32; 3] = [96, 48, 96];
+/// How many points on it gets when it starts anew.
+const DAYLIGHT_REACH: u32 = 40;
 
 fn probe_count(size: (u32, u32)) -> usize {
     let stride = sky_stride(size.1);
@@ -179,7 +255,7 @@ impl Renderer {
         let trace_src = trace_source(&default_looks);
         let trace_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trace"),
-            source: wgpu::ShaderSource::Wgsl(blueprint::source(&trace_src).into()),
+            source: wgpu::ShaderSource::Wgsl(finish::source(&blueprint::source(&trace_src)).into()),
         });
         let blit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
 
@@ -280,6 +356,16 @@ impl Renderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
+                    binding: 35,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
                     binding: 24,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
@@ -311,6 +397,14 @@ impl Renderer {
                     },
                     ..storage_entry(34)
                 },
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..storage_entry(38)
+                },
                 storage_entry(29),
                 storage_entry(30),
             ],
@@ -320,10 +414,7 @@ impl Renderer {
             bind_group_layouts: &[&trace_bgl],
             push_constant_ranges: &[],
         });
-        let trace_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main");
-        let hit_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main_hit");
-        let beam_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "main_beam");
-        let sky_pipeline = ScenePipelines::new(device, &trace_pl, &trace_mod, "sample_skylight");
+        let trace = TraceSet::new(device, &trace_pl, &trace_mod, false);
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bgl"),
             entries: &[
@@ -417,6 +508,7 @@ impl Renderer {
         let highlight_buf = lights::light_buffer(device, "highlight", 16 * 4);
         let sky_samples = sky_buffer(device, internal_size);
         let hits = hit_buffer(device, internal_size);
+        let daylight = lights::light_buffer(device, "daylight", DAYLIGHT_N.iter().product::<u32>() as usize * 4);
         let mut reflect = Reflect::new(device, &trace_mod);
         let lod = lod::LodRes::empty(device);
         let near = lod::NearRes::empty(device);
@@ -436,7 +528,7 @@ impl Renderer {
             &look,
             &light_res,
             &highlight_buf,
-            (&sky_samples, &hits),
+            (&sky_samples, &hits, &daylight),
             &reflect,
             &lod.buf,
             &near.buf,
@@ -453,19 +545,21 @@ impl Renderer {
             internal_size,
             &look,
             (&lod.buf, &near.buf),
+            &light_res,
         );
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
-        Self {
+        let flames = flames::Flames::new(device, &effects.rbgl, &look);
+        let mut renderer = Self {
             timer: GpuTimer::new(device, queue),
             ui_pass: ui::UiPass::new(device, queue, surface_format),
             blueprint: blueprint::BlueprintPass::new(device, surface_format, &trace_mod, &scene_depth_view, &params_buf, &palette_buf, &look),
-            trace_pipeline,
-            fast_pipeline: ScenePipelines::variant(device, &trace_pl, &trace_mod, "main", true),
-            hit_pipeline,
-            beam_pipeline,
-            sky_pipeline,
+            trace,
+            trace_glass: TraceSet::later(device, &trace_pl, &trace_mod),
             hits,
             sky_samples,
+            daylight,
+            daylight_at: None,
+            frames: 0,
             trace_bgl,
             blit_pipeline,
             blit_bgl,
@@ -485,6 +579,8 @@ impl Renderer {
             hdr_tex,
             hdr_view,
             reflect,
+            finish: None,
+            flames,
             scene_depth_view,
             scene_z_view,
             zbuf_view,
@@ -512,6 +608,42 @@ impl Renderer {
             near,
             near_pending: None,
             near_spare: None,
+        };
+        if any_finish() {
+            renderer.finish = Some(finish::FinishPass::new(device, &trace_mod, &renderer.finish_inputs()));
+        }
+        renderer
+    }
+
+    fn finish_inputs(&self) -> finish::FinishInputs<'_> {
+        finish::FinishInputs {
+            buffers: [
+                (0, &self.params_buf),
+                (1, &self.index_buf),
+                (2, &self.pool_buf),
+                (3, &self.palette_buf),
+                (7, &self.body_buf),
+                (18, &self.look.params),
+                (24, &self.reflect.jobs_buf),
+                (25, &self.lights.list),
+                (26, &self.lights.grid),
+                (27, &self.highlight_buf),
+                (29, &self.lod.buf),
+                (30, &self.near.buf),
+                (34, &self.hits),
+            ],
+            textures: [
+                (4, &self.hdr_view),
+                (16, &self.scene_depth_view),
+                (17, &self.reflect.copy.as_ref().expect("bound before").1),
+                (19, &self.look.noise_view),
+                (20, &self.look.lut_view),
+                (23, &self.reflect.map_view),
+                (35, &self.reflect.glass_view),
+                (36, &self.zbuf_view),
+            ],
+            sampler: &self.look.sampler,
+            size: self.internal_size,
         }
     }
 
@@ -532,7 +664,7 @@ impl Renderer {
         look: &LookRes,
         lights: &LightRes,
         highlight: &wgpu::Buffer,
-        (sky_samples, hits): (&wgpu::Buffer, &wgpu::Buffer),
+        (sky_samples, hits, daylight): (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer),
         reflect: &Reflect,
         lod: &wgpu::Buffer,
         near: &wgpu::Buffer,
@@ -559,7 +691,9 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 27, resource: highlight.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 28, resource: sky_samples.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 34, resource: hits.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 38, resource: daylight.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&reflect.map_view) },
+                wgpu::BindGroupEntry { binding: 35, resource: wgpu::BindingResource::TextureView(&reflect.glass_view) },
                 wgpu::BindGroupEntry { binding: 24, resource: reflect.jobs_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
@@ -582,7 +716,7 @@ impl Renderer {
     /// returned. Returns (recipes, gradients) on success.
     pub fn set_looks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, src: &str) -> Result<(usize, usize), String> {
         let l = looks::compile(src, &material_keys(), papinvox_core::res()).map_err(|e| e.to_string())?;
-        let src = blueprint::source(&trace_source(&l));
+        let src = finish::source(&blueprint::source(&trace_source(&l)));
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -590,19 +724,17 @@ impl Renderer {
             bind_group_layouts: &[&self.trace_bgl],
             push_constant_ranges: &[],
         });
-        let pipeline = ScenePipelines::new(device, &pl, &module, "main");
-        let fast = ScenePipelines::variant(device, &pl, &module, "main", true);
-        let hit_pipeline = ScenePipelines::new(device, &pl, &module, "main_hit");
-        let beam_pipeline = ScenePipelines::new(device, &pl, &module, "main_beam");
+        let trace = TraceSet::new(device, &pl, &module, false);
         let guide = self.blueprint.recompile(device, &module);
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("shader: {e}"));
         }
-        self.trace_pipeline = pipeline;
-        self.fast_pipeline = fast;
-        self.hit_pipeline = hit_pipeline;
-        self.beam_pipeline = beam_pipeline;
+        self.trace = trace;
+        self.trace_glass = TraceSet::later(device, &pl, &module);
         self.blueprint.pipeline = guide;
+        if let Some(pass) = &mut self.finish {
+            pass.recompile(device, &module);
+        }
         let count = l.count;
         self.look.current = l;
         self.look.generation += 1;
@@ -644,7 +776,7 @@ impl Renderer {
             &self.look,
             &self.lights,
             &self.highlight_buf,
-            (&self.sky_samples, &self.hits),
+            (&self.sky_samples, &self.hits, &self.daylight),
             &self.reflect,
             &self.lod.buf,
             &self.near.buf,
@@ -672,7 +804,12 @@ impl Renderer {
             self.internal_size,
             &self.look,
             (&self.lod.buf, &self.near.buf),
+            &self.lights,
         );
+        if let Some(mut pass) = self.finish.take() {
+            pass.bind(device, &self.finish_inputs());
+            self.finish = Some(pass);
+        }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
@@ -940,6 +1077,8 @@ impl Renderer {
         let lr = &mut self.lights;
         lr.near_key = key;
         lr.near.clear();
+        lr.near_flames.clear();
+        lr.near_finish = 0;
         lr.near_box = None;
         if let Some(l) = near {
             let shift = l.grid.origin_brick * papinvox_core::world::BRICK - self.grid_origin_cells;
@@ -950,7 +1089,9 @@ impl Renderer {
                 if at.cmpge(IVec3::ZERO).all() && at.cmplt(size).all() {
                     continue;
                 }
-                lr.near.push(lights::Source { centre: light.centre + shift.as_vec3(), radius: light.half.max_element(), intensity: light.intensity() });
+                lr.near.extend(lights::Source::of(light, shift.as_vec3()));
+                lr.near_flames.extend(light.flame(shift.as_vec3()));
+                lr.near_finish |= light.finish;
             }
             lr.near_box = Some((shift, shift + l.grid.dims * papinvox_core::world::BRICK));
         }
@@ -959,20 +1100,29 @@ impl Renderer {
 
     /// Lay out lights when terrain light sources or luminous bodies change.
     fn update_lights(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)]) {
-        let bodies_glow = (0..poses.len()).any(|i| !grid.body_lights(i).is_empty());
+        let bodies_glow = (0..poses.len()).any(|i| grid.body_lights(i).iter().any(|l| l.cells > 0 || l.wick.is_some()));
+        let bodies_finish = (0..poses.len()).flat_map(|i| grid.body_lights(i)).fold(0, |f, l| f | l.finish);
+        let land_finish = grid.lights.values().fold(self.lights.near_finish, |f, l| f | l.finish);
+        self.lights.finish = land_finish | bodies_finish;
         let key = (grid.lights_revision, bodies_glow);
         if self.lights.built == Some(key) && !bodies_glow {
             return;
         }
         let o = self.grid_origin_cells.as_vec3();
-        let mut sources: Vec<lights::Source> =
-            grid.lights.values().map(|l| lights::Source { centre: l.centre, radius: l.half.max_element(), intensity: l.intensity() }).collect();
+        let mut sources: Vec<lights::Source> = grid.lights.values().filter_map(|l| lights::Source::of(l, Vec3::ZERO)).collect();
+        let mut burning: Vec<Flame> = grid.lights.values().filter_map(|l| l.flame(Vec3::ZERO)).collect();
+        burning.extend_from_slice(&self.lights.near_flames);
+        let mut flames = join_flames(burning);
         for (i, (pos, rot)) in poses.iter().enumerate() {
-            for l in grid.body_lights(i) {
-                sources.push(lights::Source { centre: *pos + *rot * l.centre - o, radius: l.half.max_element(), intensity: l.intensity() });
+            let lit = grid.body_lights(i);
+            for l in lit {
+                sources.extend(lights::Source::of(l, Vec3::ZERO).map(|s| lights::Source { centre: *pos + *rot * s.centre - o, ..s }));
             }
+            flames.extend(join_flames(lit.iter().filter_map(|l| l.flame_on(*pos - o, *rot)).collect()));
         }
         sources.extend_from_slice(&self.lights.near);
+        sources.extend(flames.iter().map(lights::Source::flame));
+        self.lights.flames = flames;
         // the same order every time, whatever the map's order
         sources.sort_by(|a, b| a.centre.x.total_cmp(&b.centre.x).then(a.centre.y.total_cmp(&b.centre.y)).then(a.centre.z.total_cmp(&b.centre.z)));
         let cpm = 10.0 * papinvox_core::res() as f32;
@@ -1003,6 +1153,7 @@ impl Renderer {
             queue.write_buffer(&lr.grid, 0, bytemuck::cast_slice(&lay.grid));
         }
         lr.count = lay.lights.len() as u32;
+        lr.lively = if lay.lights.iter().any(|l| l.col[3] < 0.0) { lay.lights } else { vec![] };
         lr.dims = lay.dims;
         lr.cell = lay.cell;
         lr.origin = lay.origin;
@@ -1141,6 +1292,10 @@ impl Renderer {
         let key_col = key_col * (1.0 - 0.75 * overcast);
         let cover = s.clouds.clamp(0.0, 1.0).max(overcast * 0.9);
         let sun = s.sun_dir.normalize_or(Vec3::Y);
+        if !self.lights.lively.is_empty() {
+            let now: Vec<lights::GpuLight> = self.lights.lively.iter().map(|l| if l.col[3] < 0.0 { lights::flicker(l, s.time) } else { *l }).collect();
+            queue.write_buffer(&self.lights.list, 0, bytemuck::cast_slice(&now));
+        }
         let drift = s.wind * s.time;
         // the highlighted object: its mask uploaded when it changes
         let (object, object_size) = match &s.highlight {
@@ -1160,6 +1315,9 @@ impl Renderer {
             Some(Highlight::Body(i)) => ([*i as i32, 0, 0, 2], [0; 4]),
             None => ([0; 4], [0; 4]),
         };
+        self.frames = self.frames.wrapping_add(1);
+        // (which points of the daylight are looked at again this frame)
+        let object_size = [object_size[0], object_size[1], object_size[2], (self.frames & 15) as i32];
         let wind_dir = s.wind.normalize_or(glam::Vec2::new(0.87, 0.49));
         let lr = &self.lights;
         let mut p = Params {
@@ -1205,7 +1363,7 @@ impl Renderer {
                 (true, None) => [self.lod.levels() as i32, 0, 0, 0],
                 (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, 0, 0],
             },
-            lights_o: [lr.origin.x as f32, lr.origin.y as f32, lr.origin.z as f32, 0.0],
+            lights_o: [lr.origin.x as f32, lr.origin.y as f32, lr.origin.z as f32, if self.finish.is_some() { f32::from(lr.finish) } else { 0.0 }],
             lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, detail_scale, u8::from(s.fast_lighting) as f32],
             lod: {
                 // the near land first, as level 0, then the coarse levels
@@ -1234,11 +1392,24 @@ impl Renderer {
                 beginning_of_pass_write_index: Some(0),
                 end_of_pass_write_index: if fx_on { None } else { Some(1) },
             });
+            let trace = match &mut self.trace_glass {
+                Some(set) if self.lights.finish & 1 != 0 => set.get(),
+                _ => &self.trace,
+            };
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: ts });
             cp.set_bind_group(0, &self.trace_bg, &[]);
             if s.shadows && fx_on {
-                cp.set_pipeline(self.sky_pipeline.for_scene(self.body_count));
-                // 8 x 8 shared receivers, four side rays per probe
+                // Daylight goes one point further each time: from nothing (a
+                // start, a jump) at once, as it changes a step a frame.
+                let window = DAYLIGHT_N.map(|n| n as f32 * 0.25 * 4.0 * papinvox_core::res() as f32);
+                let jump = self.daylight_at.replace(o).is_none_or(|at| (o - at).abs().cmpgt(Vec3::from_array(window)).any());
+                cp.set_pipeline(trace.day.for_scene(0));
+                let [x, y, z] = DAYLIGHT_N.map(|n| n / 4);
+                for _ in 0..if jump { DAYLIGHT_REACH } else { 1 } {
+                    cp.dispatch_workgroups(x / 2, y, if jump { 2 * z } else { z });
+                }
+                cp.set_pipeline(trace.sky.for_scene(self.body_count));
+                // 8 x 8 receivers a group, each shared by the pixels around it
                 let tile = 8 * probe_stride;
                 cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
             }
@@ -1250,15 +1421,15 @@ impl Renderer {
             let tile = beam_tile(self.internal_size.1);
             if tile > 0 {
                 let tiles = (self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile));
-                cp.set_pipeline(self.beam_pipeline.for_scene(0));
+                cp.set_pipeline(trace.beam.for_scene(0));
                 cp.dispatch_workgroups(tiles.0.div_ceil(8), tiles.1.div_ceil(8), 1);
             }
-            cp.set_pipeline(self.hit_pipeline.for_scene(self.body_count));
+            cp.set_pipeline(trace.hit.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
             if let Some(t) = profile {
                 cp.write_timestamp(&t.set, 9);
             }
-            let shading = if s.fast_lighting { &self.fast_pipeline } else { &self.trace_pipeline };
+            let shading = if s.fast_lighting { &trace.fast } else { &trace.full };
             cp.set_pipeline(shading.for_scene(self.body_count));
             cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
             if let Some(t) = profile {
@@ -1283,6 +1454,10 @@ impl Renderer {
             self.fx_clock = s.time;
             self.effects.set_grass_sun(key_dir);
             self.effects.simulate(queue, &mut enc, o, s.dt, s.time, frame, s.grass, ts);
+            self.flames.prepare(queue, &self.lights.flames, o, f);
+            // glass and polished surfaces are timed with the particles
+            let finish = self.finish.as_mut().filter(|_| self.lights.finish != 0);
+            let timer = self.timer.as_ref();
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("particles"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1292,10 +1467,13 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.zbuf_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: if finish.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                timestamp_writes: timer.filter(|_| finish.is_none()).map(|t| wgpu::RenderPassTimestampWrites {
                     query_set: &t.set,
                     beginning_of_pass_write_index: None,
                     end_of_pass_write_index: Some(3),
@@ -1303,6 +1481,16 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             self.effects.draw(&mut rp, s.grass);
+            self.flames.draw(&mut rp);
+            drop(rp);
+            if let (Some(pass), Some((copy, _))) = (finish, &self.reflect.copy) {
+                let ts = timer.map(|t| wgpu::ComputePassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(3),
+                });
+                pass.run(&mut enc, (&self.hdr_tex, copy), s.fast_lighting, self.body_count, ts);
+            }
         }
         if taa_on {
             self.taa.dst = 1 - self.taa.dst;

@@ -70,7 +70,8 @@ look stone {
 # lengths. Recessed joints collect moss, raised lips catch the light.
 look brick {
     # Hand-made red bricks in a running bond. Every brick sits a little
-    # deeper or prouder than the next, with broken corners and sunk mortar.
+    # deeper or prouder than the next, with broken corners and mortar sunk
+    # two cells deep, so the courses still read from across a room.
     let across = mix(cell.y, cell.z, abs(face.y))
     let axis = mix(cell.x, cell.z, abs(face.x))
     let chip = noise(cell, 43mm) - 0.5
@@ -87,7 +88,7 @@ look brick {
     let decay = smoothstep(0.4, 0.7, noise(cell + vec3(3m, 1m, 8m), 1.1m))
     let worn = smoothstep(0.57, 0.72, noise(cell, 13cm) + chip * 0.58 + decay * 0.11 + grit * 0.22)
     let lost = step(0.965 - decay * 0.06, hash(vec3(floor(run), row, 47)))
-    relief = max(gap * (2.2cm + 1.6cm * decay), id * id * 2.6cm + worn * 2.4cm + lost * 3.5cm + grit * 1.65cm + chip * 1.5cm)
+    relief = max(gap * (4.6cm + 1.6cm * decay), id * id * 2.6cm + worn * 2.4cm + lost * 3.5cm + grit * 1.65cm + chip * 1.5cm)
     let burnt = step(0.86, hash(vec3(floor(run), row, 31)))
     let shade = 0.36 + id * 0.36 + wave * 0.3 + chip * 0.36 + grit * 0.53 - burnt * 0.3 - max(worn * 0.12, lost * 0.3)
     let mortar = mix(#7d6a55, #a8927a, noise(cell, 31cm) + grit)

@@ -15,6 +15,7 @@ An open-source voxel game engine written in Rust. Voxels are drawn directly on t
 - **Structural support and physics:** whatever loses its connection to the ground breaks off and falls as a rigid body ([Rapier](https://rapier.rs)); a cut tree tips over from its foot.
 - **Volumetric water** that keeps its volume exactly: it fills wells and pours through broken sluice gates, floats boats and loose builds, splashes and leaves wakes.
 - **Fire** that spreads through wood and leaves, and blasts that break material by its hardness.
+- **Torches, glass and polished floors:** flames made of voxels that flicker and light the room, clear, stained and frosted glass, ray-traced mirror images in stone and metal.
 - **Appearance recipes:** how each material looks (rock strata, wood grain, masonry, mineral veins) is a small script, reloaded while the game runs.
 - **Deterministic simulation and small saves:** replays match bit for bit; a save stores only what changed.
 - **For games:** a window, input, gamepads, rebindable keys, English and Turkish menus, sound that echoes in caves and dulls under water, saves with autosave, MagicaVoxel and Blender import.

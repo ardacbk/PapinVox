@@ -241,6 +241,22 @@ pub struct VoxelBody {
     moments_revision: u64,
     /// Inclusive local box containing all changes since the specified revision.
     pub(crate) edit_bounds: Option<(u64, IVec3, IVec3)>,
+    /// The bricks that lost leaves since the specified revision; nothing
+    /// else changed.
+    pub(crate) shed_bricks: Option<(u64, Vec<IVec3>)>,
+    /// A felled tree coming down or losing its leaves (see [`crate::fall`]).
+    pub fall: Option<crate::fall::Fall>,
+    /// Ticks it has been lying still.
+    pub still: u32,
+}
+
+/// How a tall part stands: the middle of its foot (local cells), the way it
+/// leans (world, horizontal) and whether it stands on a trunk.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stance {
+    pub foot: Vec3,
+    pub lean: Vec3,
+    pub trunk: bool,
 }
 
 /// Initial spin of a tall part cut loose (rad/s).
@@ -328,6 +344,9 @@ impl VoxelBody {
             moments: MaterialMoments::new(),
             moments_revision: 1,
             edit_bounds: None,
+            shed_bricks: None,
+            fall: None,
+            still: 0,
         };
         if solid >= LARGE_PIECE {
             b.moments = grid_moments(&b.cells, dims);
@@ -344,6 +363,33 @@ impl VoxelBody {
     pub(crate) fn set_shape_revision(&mut self, revision: u64) {
         self.revision = revision;
         self.moments_revision = revision;
+    }
+
+    /// Take out `gone`, loose leaves in `bricks`: the piece keeps its box and
+    /// its frame, and only those bricks have to be drawn again.
+    pub(crate) fn drop_cells(&mut self, gone: &[(IVec3, MaterialId)], bricks: Vec<IVec3>) {
+        let large = self.solid >= LARGE_PIECE;
+        if large && (self.moments.is_empty() || self.moments_revision != self.revision) {
+            self.moments = grid_moments(&self.cells, self.dims);
+        }
+        let com = self.com_world();
+        for &(c, m) in gone {
+            self.cells.set(c, AIR);
+            if large {
+                self.moments.get_mut(&m).expect("material in body").add_run(c, 1, -1.0);
+            }
+        }
+        self.solid -= gone.len();
+        if large {
+            self.mass = large_mass(&self.moments);
+        } else {
+            self.moments.clear();
+            self.mass = mass_properties(self.solid_cells(), density);
+        }
+        // the centre of mass moved within the piece: so does its velocity
+        self.linvel += self.angvel.cross((self.com_world() - com) * cell_m());
+        self.shed_bricks = Some((self.revision, bricks));
+        self.set_shape_revision(self.revision + 1);
     }
 
     /// Local coordinates of the solid cells, ordered by y, then z, then x.
@@ -384,9 +430,22 @@ impl VoxelBody {
     /// and the matching velocity of its centre of mass in m/s). A tree can
     /// have a wider crown than its height but still stand on a narrow trunk.
     pub fn felling_tip(&self) -> (Vec3, Vec3) {
+        self.stance().map_or((Vec3::ZERO, Vec3::ZERO), |s| self.tip(&s, s.lean))
+    }
+
+    /// The spin that starts a piece standing like `s` towards `dir`, and the
+    /// velocity of its centre of mass that goes with it.
+    pub(crate) fn tip(&self, s: &Stance, dir: Vec3) -> (Vec3, Vec3) {
+        let w = Vec3::Y.cross(dir) * if s.trunk { TRUNK_TIP } else { FELLING_TIP };
+        // the foot stays put: the centre of mass turns about it
+        (w, w.cross(self.rot * (self.mass.com - s.foot) * cell_m()))
+    }
+
+    /// How a tall part stands on its cut; none for one that will not tip.
+    pub(crate) fn stance(&self) -> Option<Stance> {
         let d = self.dims;
         if d.y < (2.0 / cell_m()) as i32 {
-            return (Vec3::ZERO, Vec3::ZERO);
+            return None;
         }
         // where it stands: the cells of its lowest 10 cm
         let foot = (0.1 / cell_m()).ceil() as i32;
@@ -403,7 +462,7 @@ impl VoxelBody {
             trunk |= crate::object::family(self.get(c)) == crate::object::family(crate::material::ids::LOG);
         }
         if d.y <= d.x.max(d.z) && (!trunk || 2 * (hi.x - lo.x + 1).max(hi.z - lo.z + 1) >= d.y) {
-            return (Vec3::ZERO, Vec3::ZERO);
+            return None;
         }
         let base = sum / n.max(1.0);
         let lean = Vec3::new(self.mass.com.x - base.x, 0.0, self.mass.com.z - base.z);
@@ -414,9 +473,7 @@ impl VoxelBody {
             let a = (self.id as f32 * 2.399_963) % std::f32::consts::TAU;
             Vec3::new(a.cos(), 0.0, a.sin())
         };
-        let w = Vec3::Y.cross(dir) * if trunk { TRUNK_TIP } else { FELLING_TIP };
-        // the foot stays put: the centre of mass turns about it
-        (w, w.cross(self.rot * (self.mass.com - base) * cell_m()))
+        Some(Stance { foot: base, lean: dir, trunk })
     }
 
     /// Horizontal heading for a hull, along the longer local deck axis.

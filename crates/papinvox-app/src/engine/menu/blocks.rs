@@ -2,6 +2,7 @@
 //! in the enlarged preview. Runs on each row share one rectangle.
 use super::{ids, mix, rgb, tint, Canvas, Color, MaterialId, INK, PAPER};
 use ids::*;
+use papinvox_core::material::Finish;
 
 pub(super) fn pigment(id: MaterialId) -> Color {
     match id {
@@ -153,7 +154,30 @@ fn pixel(id: MaterialId, base: Color, x: i32, y: i32) -> Color {
                 color = mix(base, PAPER, 0.28);
             }
         }
-        _ => {}
+        _ => match papinvox_core::material::get(id).map(|m| (m.finish, m.flame)) {
+            // see-through: a pale rim and two slanting glints
+            Some((Finish::Glass { frost, .. }, _)) => {
+                let glint = matches!((x - dy).rem_euclid(8), 0 | 1) && !top;
+                color = mix(
+                    base,
+                    PAPER,
+                    if edge || i == 7 || dy == 0 {
+                        0.6
+                    } else if glint {
+                        0.55 - 0.25 * frost
+                    } else {
+                        0.1 + 0.3 * frost
+                    },
+                );
+                amount = 1.1;
+            }
+            // one broad shine across the faces
+            Some((Finish::Polished { .. }, _)) if (x + 2 * dy) % 16 < 3 => color = mix(base, PAPER, 0.5),
+            Some((_, flame)) if flame > 0. => {
+                color = if top || fleck < 9 { rgb(0xffb13d) } else { base };
+            }
+            _ => {}
+        },
     }
     let color = tint(color, shade * amount);
     if edge && x < 9 {

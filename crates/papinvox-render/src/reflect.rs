@@ -19,6 +19,9 @@ pub(crate) struct Reflect {
     pub(crate) map_bgl: wgpu::BindGroupLayout,
     pub(crate) map_bg: Option<wgpu::BindGroup>,
     pub(crate) map_view: wgpu::TextureView,
+    /// Glass on the way to the sun (trace.wgsl `sun_glass`), a texel without
+    /// any glass registered.
+    pub(crate) glass_view: wgpu::TextureView,
     /// Which texels of the sun map to trace this frame (trace.wgsl SunJobs).
     pub(crate) jobs_buf: wgpu::Buffer,
     /// Window corner and sun direction the map was last traced for.
@@ -173,10 +176,13 @@ impl Reflect {
                 },
                 storage_entry(1),
                 storage_entry(2),
+                storage_entry(25),
+                storage_entry(26),
                 tex(16),
                 tex(17),
                 tex(33),
                 tex(23),
+                tex(35),
                 wgpu::BindGroupLayoutEntry {
                     binding: 19,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -214,6 +220,16 @@ impl Reflect {
             compilation_options: Default::default(),
             cache: None,
         });
+        let map_out = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rg32Float,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        };
         let map_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun map bgl"),
             entries: &[
@@ -228,16 +244,8 @@ impl Reflect {
                 storage_entry(3),
                 storage_entry(29),
                 storage_entry(30),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 22,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rg32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
+                map_out(22),
+                map_out(37),
                 wgpu::BindGroupLayoutEntry {
                     binding: 24,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -259,18 +267,22 @@ impl Reflect {
             compilation_options: Default::default(),
             cache: None,
         });
-        let map_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("sun map"),
-                size: wgpu::Extent3d { width: SUN_MAP_N, height: SUN_MAP_N, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg32Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let map = |label, n| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rg32Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let map_view = map("sun map", SUN_MAP_N);
+        let glass_view = map("sun through glass", if any_finish() { SUN_MAP_N } else { 1 });
         let jobs_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sun map jobs"),
             size: std::mem::size_of::<SunJobs>() as u64,
@@ -287,6 +299,7 @@ impl Reflect {
             map_bgl,
             map_bg: None,
             map_view,
+            glass_view,
             jobs_buf,
             map_last: None,
             map_band: 0,
@@ -313,6 +326,7 @@ impl Reflect {
         size: (u32, u32),
         look: &LookRes,
         (lod, near): (&wgpu::Buffer, &wgpu::Buffer),
+        lights: &LightRes,
     ) {
         self.map_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sun map bg"),
@@ -325,6 +339,7 @@ impl Reflect {
                 wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&self.map_view) },
+                wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(&self.glass_view) },
                 wgpu::BindGroupEntry { binding: 24, resource: self.jobs_buf.as_entire_binding() },
             ],
         }));
@@ -356,11 +371,14 @@ impl Reflect {
                 wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: index.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: pool.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 25, resource: lights.list.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 26, resource: lights.grid.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(hdr) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(depth) },
                 wgpu::BindGroupEntry { binding: 33, resource: wgpu::BindingResource::TextureView(z) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(copy_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&self.map_view) },
+                wgpu::BindGroupEntry { binding: 35, resource: wgpu::BindingResource::TextureView(&self.glass_view) },
                 wgpu::BindGroupEntry { binding: 24, resource: self.jobs_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&look.noise_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::Sampler(&look.sampler) },

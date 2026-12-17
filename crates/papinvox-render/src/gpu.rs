@@ -46,7 +46,7 @@ pub(crate) fn make_scene_z(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Tex
 }
 
 pub(crate) fn make_zbuf(device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
-    make_target(device, size, ZBUF_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT)
+    make_target(device, size, ZBUF_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
 }
 
 pub(crate) fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

@@ -373,6 +373,26 @@ covers the box and the near land past it (`Renderer::set_near_lights` adds
 the near window's lights; its corner is `Params::lights_o`); past the box the
 shadow ray is traced through the drawn land.
 
+**Flames.** A material with a `flame` height burns wherever its cells have
+open space above. `lights.rs` in the core turns each brick of them into one
+`Flame`, and flames that touch become one fire. The renderer
+(`flames.rs`, `shaders/flames.wgsl`) draws a box per fire and walks the
+voxels in it, so a flame is made of whole cells of the same size as the
+world's; nothing is simulated or stored for it. Its light is a `GpuLight`
+whose strength and place waver on the CPU once a frame. The temporal blend
+would smear a flame over some twenty frames, so it writes how much history
+may be kept into the picture's alpha.
+
+**Glass and polish.** The trace walks on through glass to what is behind it
+and marks the pixel; a polished cell leaves its gloss there. If any such
+material is registered and near, one more pass (`finish.rs`,
+`shaders/finish.wgsl`) runs after the particles: for a marked pixel it walks
+the ray through the panes, tints, blurs behind frost, and traces one
+mirrored ray. A world without such materials compiles and runs none of it.
+The sun map keeps a second layer with what glass leaves of the sunlight.
+Flames are not voxels in the grid, so mirrors and water add their shape from
+the list of lights.
+
 **Sky.** `sky.rs` turns a sun direction into the key light (the sun, or the
 moon once the sun is down). The trace draws the sky, the stars and the moon,
 and the clouds: a layer of 20 m voxels from 240 to 400 m, found by a grid walk
@@ -452,8 +472,8 @@ events (`Engine::play`, and the built-in ones from edits, the player's
 movement and the water splashes `Effects` reports); after each frame the
 window layer places them around the camera and sends them to the audio thread
 (`audio.rs`, on `cpal`), which synthesises and mixes them. Besides these
-one-off sounds the audio thread plays beds for still water, flowing water
-and rain; four times a second the engine measures how much of each is
+one-off sounds the audio thread plays beds for still water, flowing water,
+rain and fire; four times a second the engine measures how much of each is
 around the camera (`Engine::ambience`) and the beds fade to those levels. Gamepads (`gamepad.rs`, on
 `gilrs`) are read once a frame and turned by `pad.rs` into the key and mouse
 events they stand for, plus the analog sticks in `Input`. Sound and gamepads

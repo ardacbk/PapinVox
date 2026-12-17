@@ -74,7 +74,7 @@ fn glow_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let head = light_grid[u32(g.x + g.y * P.lights.x + g.z * P.lights.x * P.lights.y)];
     var sum = vec3<f32>(0.0);
     for (var i = 0u; i < (head & 0xFFu); i++) {
-        let l = lights[light_grid[(head >> 8u) + i]];
+        let l = flame_light(lights[light_grid[(head >> 8u) + i]]);
         let v = l.pos.xyz - p;
         let d2 = dot(v, v);
         if (d2 >= l.pos.w * l.pos.w) { continue; }
@@ -107,6 +107,8 @@ const K_RAIN: u32 = 5u;
 const K_LEAF: u32 = 6u;
 const K_SNOW: u32 = 8u;
 const K_BANK: u32 = 7u;
+const K_SPARK: u32 = 9u;
+const K_SMOKE: u32 = 10u;
 const MAT_DIRT: u32 = 2u;
 const MAT_GRASS: u32 = 3u;
 
@@ -165,6 +167,16 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         center = p.pos;
         offset *= vec3<f32>(1.06, 1.32, 1.06) * smoothstep(0.0, 0.07, p.life);
     }
+    if (kind == K_SPARK) {
+        // a fleck of ember that burns out, a little longer the faster it flies
+        center = p.pos;
+        offset *= (0.35 + 0.45 * shade) * smoothstep(0.0, 0.35, p.life);
+    }
+    if (kind == K_SMOKE) {
+        // a puff: swells as it leaves the flame, then thins away to nothing
+        center = p.pos;
+        offset *= (0.5 + 0.8 * shade) * smoothstep(0.0, 1.1, p.life);
+    }
     if (kind == K_DEBRIS) {
         let angle = shade * 6.28 + p.life * (4.0 + 9.0 * shade);
         let cs = cos(angle);
@@ -208,11 +220,17 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         albedo = vec3<f32>(0.9, 0.85, 0.7);
         if (mat != 0u) { albedo = mix(palette[mat].rgb, albedo, 0.25 + shade * 0.45); }
     }
+    if (kind == K_SMOKE) { albedo = mix(vec3<f32>(0.016, 0.015, 0.014), vec3<f32>(0.060, 0.057, 0.055), shade); }
     if (kind == K_RAIN) { albedo = vec3<f32>(0.42, 0.46, 0.52); }
     if (kind == K_SNOW) { albedo = vec3<f32>(1.55,1.75,2.0); }
     o.albedo = albedo * (0.85 + 0.15 * shade);
     o.flags = vec3<f32>(select(0.0, 1.0, kind == K_BUBBLE), 1.0, 0.0);
     o.height = 1.0;
+    if (kind == K_SPARK) {
+        // its own light (height < 0): white-hot, cooling to a dull red
+        o.albedo = fire_colour(clamp(p.life * 1.1, 0.12, 0.95)) * 1.4;
+        o.height = -1.0;
+    }
     return o;
 }
 
@@ -360,6 +378,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     // bubbles show through the water surface; the rest stops at it
     let limit = select(sd.x, sd.y, bubble);
     if (sd.x < 0.0 || d > limit + 0.02) { discard; }
+    if (in.height < 0.0) { return vec4<f32>(in.albedo, 0.0); } // (alpha: see taa.wgsl `quick`)
     let sun = normalize(P.sun_dir.xyz);
     let n = in.normal;
     let blade = in.flags.z > 0.5;
@@ -394,7 +413,8 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let mid_height = (in.world.y + P.cam_pos.y) * 0.05 / dm;
     let scatter = air_scatter(d * 0.1 / dm, mid_height) * sky_amount;
     col = mix(col, air_colour((in.world - P.cam_pos.xyz) / max(d, 0.001)), scatter);
-    return vec4<f32>(col, 1.0);
+    // (a little under 1 for what flies: it leaves no trail, see taa.wgsl)
+    return vec4<f32>(col, select(0.98, 1.0, blade));
 }
 
 @fragment

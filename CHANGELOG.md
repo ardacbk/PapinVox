@@ -8,6 +8,26 @@ until then, anything may change between commits.
 
 ### Added
 
+- Glass (`MaterialDef::glass`, `Finish::Glass`): clear, tinted or frosted.
+  What is behind shows through in its colour, the sun shines through it and
+  leaves that colour on the floor, and it mirrors at a slant.
+- Polished stone and metal (`MaterialDef::polished`, `Finish::Polished`)
+  mirror the voxels, the sky and the flames around them by ray tracing; the
+  recipe output `gloss` dulls part of a surface (joints, worn spots).
+- Flames made of voxels (`MaterialDef::burning`): they leap, lean in the
+  wind, throw sparks and smoke, crackle, light what is near with a flicker
+  and show in water, glass and polished floors. Embers burn with one too.
+  `papinvox_core::lights::Flame`, `Engine::fires`, `Ambience::fire`.
+- The `glass_hall` example: torches, a brazier, stained and frosted windows
+  and a polished floor at dusk.
+- A build tool's own catalogue page (`BuildTool::menu_title`, `menu_page`,
+  `menu_button`, `Engine::open_build_menu`, `MenuPanel::hotspot`, `swatch`,
+  `sprite`) and a curated tool row (`Engine::offer_tools`, `offers`,
+  `under_build`): the row sits at the bottom centre with the B tab beside
+  it, and tool names and hints show only after a change of tool.
+- The axe blade turns in 15 degree steps with the wheel; a dotted line on
+  the bark shows the cut and the axe in hand leans with it.
+- MagicaVoxel glass and metal import as see-through and mirroring materials.
 - Line, box, room and ball tools that build or dig between two clicks, with
   an outline and the size in metres; a fill tool for pits and trenches; redo
   on Ctrl+Y (`Engine::undo_last`, `Engine::redo_last`).
@@ -125,6 +145,24 @@ until then, anything may change between commits.
 
 ### Changed
 
+- A felled tree tips over away from the blow, clears the crowns it
+  brushes, sheds its leaves once it lies and its twigs rot away
+  (`papinvox_core::fall`). A trunk cut through that only leans on a
+  neighbour by a few branches tears free (`support::fell`). Pieces that
+  lie still settle and stop costing physics time. Saves are format 14.
+- Grass no longer floats where the ground under it was dug or built over,
+  and the water surface no longer shows repeating stepped waves.
+- Caves and closed rooms are dark: daylight under cover spreads from the
+  openings (`World::open_sky`) instead of lighting everything below ground.
+- Glass costs less where it is not in view: a scene with windows draws at
+  8.5 ms until panes come near; two full-screen panes of ruby glass take
+  26.5 ms at 1440x810 on an RTX 3050 Ti Laptop, down from 47.2 ms.
+- Brick mortar sits two cells deep, so the courses read in relief from
+  across a room and not only up close.
+- `material::emitters` is now `material::glows` and lists flames and finishes
+  next to light; `Ambience` and `BrickLight` have new fields.
+- Light from glowing cells uses an even noise pattern, so its soft shadows
+  settle with less grain.
 - The axe takes several blows (`Stroke::Hew`, `Command::Hew`). Each one
   knocks a few chips out of a trunk, log or hull, so the notch grows little
   by little and shows pale fresh wood (`HEARTWOOD`, material catalog 9). Once too little wood is left, the

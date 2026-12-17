@@ -27,6 +27,7 @@ use crate::audio::{Ambience, Sound, SoundEvent, SoundState};
 use crate::bindings::{action, Binding, Bindings};
 use crate::pad::PadButton;
 use crate::Game;
+use papinvox_core::lights::Flame;
 mod actions;
 mod builder;
 pub use builder::{BuildEvent, BuildTool};
@@ -483,6 +484,8 @@ pub struct Engine {
     /// until the next measurement.
     pub ambience: Ambience,
     ambience_due: f32,
+    /// What burns, as of the last look.
+    fires: Vec<Flame>,
     /// Each body's velocity at the last tick and the tick of its last hit
     /// sound.
     body_motion: std::collections::HashMap<u64, (Vec3, u64)>,
@@ -661,6 +664,7 @@ impl Engine {
             stride: 0.0,
             ambience: Ambience::default(),
             ambience_due: 0.0,
+            fires: Vec::new(),
             body_motion: Default::default(),
         };
         // above the middle of the world, looking along +X
@@ -1038,16 +1042,26 @@ impl Engine {
                 | Command::Hew { .. }
                 | Command::Pump { .. }
                 | Command::SprayWater { .. }
+                | Command::Rules { .. }
                 | Command::Focus { .. } => None,
             })
             .max()
             .unwrap_or(0)
             + 1;
+        // an older world goes on under the rules of this build
+        if sim.support_rev < papinvox_core::sim::SUPPORT_REV {
+            sim.submit(Command::Rules { rev: papinvox_core::sim::SUPPORT_REV });
+        }
         self.end_ride();
+        // the tools a game chose belong to the game, not to the world
+        let toolset = self.field.toolset();
         self.field = fieldwork::FieldKit::default();
         self.build_event(BuildEvent::Reset);
         if self.controls.sculpting {
             self.enable_sculpting();
+        }
+        if let Some((belt, building)) = toolset {
+            self.offer_tools(&belt, &building);
         }
         self.history.clear();
         self.edits.clear();
@@ -1750,6 +1764,7 @@ impl Engine {
             // Queue rain rings before update collects this frame's water impacts.
             self.effects.rain(self.camera.pos, rain, self.settings.wind * 0.5, self.settings.dt);
         }
+        self.effects.fires(&self.fires, self.camera.pos, self.settings.dt);
         self.effects.update(&mut self.sim);
         for (at, strength) in self.effects.splashes.clone() {
             self.builtin_sound(Sound::Splash { strength }, Some(at), 0.4 + 0.6 * strength);
@@ -1757,6 +1772,7 @@ impl Engine {
         self.ambience_due -= dt;
         if self.ambience_due <= 0.0 {
             self.ambience_due = 0.25;
+            self.fires = self.find_fires();
             self.ambience = if self.paused() || !self.controls.sounds { Ambience::default() } else { self.listen() };
             if !self.paused() {
                 self.measure_acoustics();
@@ -1788,8 +1804,24 @@ impl Engine {
         self.settings_due();
     }
 
+    /// Every flame there is, in global cells: on the land and on bodies.
+    fn find_fires(&self) -> Vec<Flame> {
+        let mut all = papinvox_core::lights::land_flames(&self.grid, self.near.as_ref().map(|l| &l.grid));
+        for (i, b) in self.sim.bodies.iter().enumerate() {
+            let wicks = self.grid.body_lights(i).iter().filter_map(|l| l.flame_on(b.pos, b.rot)).collect();
+            all.extend(papinvox_core::lights::join_flames(wicks));
+        }
+        all
+    }
+
+    /// The flames burning now (global cells), looked up a few times a second:
+    /// where they stand, how tall they are and the light they give.
+    pub fn fires(&self) -> &[Flame] {
+        &self.fires
+    }
+
     /// Measure the ambient beds around the camera: still water surfaces
-    /// and flowing water within earshot, and the rain.
+    /// and flowing water within earshot, the rain, and fires.
     fn listen(&self) -> Ambience {
         let cpm = Self::cells_per_metre();
         let w = 2 * papinvox_core::res();
@@ -1831,12 +1863,25 @@ impl Engine {
                 flow_at += at * k;
             }
         }
+        // fires: a tall one carries further
+        let (mut fire, mut fire_at) = (0.0f32, Vec3::ZERO);
+        for f in &self.fires {
+            let at = f.heart();
+            let d2 = at.distance_squared(eye) / (cpm * cpm);
+            if d2 < 20.0 * 20.0 {
+                let k = (f.height / cpm * 1.6).min(1.5) / (1.0 + d2 / 9.0);
+                fire += k;
+                fire_at += at * k;
+            }
+        }
         Ambience {
             calm: (calm / 12.0).min(1.0),
             calm_at: (calm_w > 0.0).then(|| calm_at / calm_w),
             flow: (flow / 4.0).min(1.0),
             flow_at: (flow > 0.0).then(|| flow_at / flow),
             rain: self.settings.liquid_rain(),
+            fire: fire.min(1.0),
+            fire_at: (fire > 0.0).then(|| fire_at / fire),
         }
     }
 

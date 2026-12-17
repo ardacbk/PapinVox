@@ -46,6 +46,7 @@ look leaves_pink, leaves_copper {        # one recipe for two materials
   - `let name = expression` defines a local value. Assigning a `let` name again (with or without `let`) gives it a new value of the same type.
   - `albedo = expression` sets the colour.
   - `emission = expression` sets the light the cell gives off.
+  - `gloss = expression` dulls part of a polished material.
 
   Statements end at the end of the line or at `;`.
 
@@ -102,6 +103,7 @@ When a function takes two or three values and one of them is a vec3, the numbers
 
 - `albedo`: the surface colour, linear RGB. Before the recipe runs it is `base`, so a recipe that only sets `emission` keeps the catalog colour.
 - `emission`: light the cell gives off, linear RGB, added on top of the lit colour. It starts at zero. Values above 1 glow brighter and feed the bloom.
+- `gloss`: a number from 0 (dull) to 1 (as polished as the material is). It starts at 1 and only matters for a material registered with `MaterialDef::polished`: `gloss = 1 - joint` keeps the mortar between polished tiles dull.
 
 A statement can read `albedo` or `emission` once they are set, for example `emission = albedo * 0.3`.
 

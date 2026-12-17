@@ -40,7 +40,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 13; // v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 14; // v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -488,6 +488,35 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         }
         None => o.u8(0),
     }
+    // trees coming down or losing their leaves, and the time each piece has
+    // lain still (v14)
+    o.len(sim.bodies.len());
+    for b in &sim.bodies {
+        o.i32(b.still as i32);
+        o.u8(b.fall.is_some() as u8);
+        if let Some(f) = &b.fall {
+            o.vec3(f.dir);
+            o.vec3(f.foot);
+            o.vec3(Vec3::new(f.stump, 0.0, 0.0));
+            o.u64(f.since);
+            o.u64(f.down);
+            o.u16(f.shed);
+        }
+    }
+    // the trunks the cuts of the pending searches went through (v14)
+    o.len(jobs.len());
+    for j in &jobs {
+        o.u8(j.felled.is_some() as u8);
+        if let Some(f) = &j.felled {
+            o.ivec(f.dir);
+            for side in &f.sides {
+                o.len(side.len());
+                for &c in side {
+                    o.ivec(c);
+                }
+            }
+        }
+    }
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -785,6 +814,38 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         }
         stream = Some((has.then_some(at), cols));
     }
+    let mut felled: Vec<Option<crate::support::fell::Felled>> = jobs.iter().map(|_| None).collect();
+    if ver >= 14 {
+        if i.len(5)? != bodies.len() {
+            return Err("falls in save do not match the bodies".into());
+        }
+        for b in bodies.iter_mut() {
+            b.still = i.i32()?.max(0) as u32;
+            if i.u8()? != 0 {
+                let (dir, foot, stump) = (i.vec3()?, i.vec3()?, i.vec3()?.x);
+                let (since, down, shed) = (i.u64()?, i.u64()?, i.u16()?);
+                if since > tick || down > tick || shed > 1000 {
+                    return Err("corrupt fall in save".into());
+                }
+                b.fall = Some(crate::fall::Fall { dir, foot, stump, since, down, shed });
+            }
+        }
+        if i.len(1)? != jobs.len() {
+            return Err("cut trunks in save do not match the searches".into());
+        }
+        for f in &mut felled {
+            if i.u8()? != 0 {
+                let dir = i.ivec()?;
+                let mut sides = [vec![], vec![]];
+                for side in &mut sides {
+                    for _ in 0..i.len(12)? {
+                        side.push(i.ivec()?);
+                    }
+                }
+                *f = Some(crate::support::fell::Felled { sides, dir });
+            }
+        }
+    }
     if i.at != i.b.len() {
         return Err("extra bytes at the end of the save".into());
     }
@@ -888,8 +949,9 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     for c in queue {
         sim.submit_timed(c);
     }
-    for (removal, placed, units, ready) in jobs {
-        sim.restore_support_job(removal, placed, units, ready != 0, tick + ready.saturating_sub(1) as u64);
+    for ((removal, placed, units, ready), felled) in jobs.into_iter().zip(felled) {
+        let publish_at = tick + ready.saturating_sub(1) as u64;
+        sim.restore_support_job(crate::sim::SupportRecord { removal, placed, felled, units, ready: ready != 0, publish_at });
     }
     lap("kuyruk", &mut t);
     let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages, game_data };
@@ -1038,8 +1100,9 @@ mod tests {
         // v3 = the same layout without the trailing search and flight counts,
         // the body pattern anchors (a count, then 12 bytes a body), the
         // ready flags of the searches (a count, no search) and the burning
-        // blocks (v10: a count, no fire) and the loaded land (v12: none)
-        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1;
+        // blocks (v10: a count, no fire), the loaded land (v12: none) and the
+        // falls (v14: a count, 5 bytes a body, and no search)
+        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1 + 4 + 5 * sim.bodies.len() + 4;
         let end = v4.len() - 8;
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());
