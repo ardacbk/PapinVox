@@ -54,6 +54,9 @@ pub struct Renderer {
     reflect: Reflect,
     /// Glass and polished surfaces, when any material has such a finish.
     finish: Option<finish::FinishPass>,
+    /// Where the trace's compiled pipelines are kept between starts, if the
+    /// device can (see [`Renderer::with_looks`]).
+    pipeline_cache: Option<wgpu::PipelineCache>,
     flames: flames::Flames,
     /// Depth buffer for the effects among themselves.
     zbuf_view: wgpu::TextureView,
@@ -109,8 +112,16 @@ pub(crate) struct ScenePipelines {
 
 impl ScenePipelines {
     /// Entry point `entry`, with the cheaper lighting (`fast`) and rays that
-    /// go through glass (`glass`) or not.
-    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str, fast: bool, glass: bool) -> Self {
+    /// go through glass (`glass`) or not; from and into `cache`, if given.
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        entry: &str,
+        fast: bool,
+        glass: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let compile = |bodies| {
             let constants = std::collections::HashMap::from([
                 ("TRACE_BODIES".to_owned(), bodies),
@@ -123,7 +134,7 @@ impl ScenePipelines {
                 module,
                 entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
-                cache: None,
+                cache,
             })
         };
         Self { terrain: compile(0.0), with_bodies: compile(1.0) }
@@ -153,8 +164,8 @@ struct TraceSet {
 }
 
 impl TraceSet {
-    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, glass: bool) -> Self {
-        let of = |entry, fast| ScenePipelines::new(device, layout, module, entry, fast, glass);
+    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, glass: bool, cache: Option<&wgpu::PipelineCache>) -> Self {
+        let of = |entry, fast| ScenePipelines::new(device, layout, module, entry, fast, glass, cache);
         // side by side: the driver takes a second or so for each
         std::thread::scope(|s| {
             let [full, fast, hit, beam] =
@@ -168,9 +179,9 @@ impl TraceSet {
 
     /// The same for rays through glass, made while the game goes on; None
     /// when no material is glass.
-    fn later(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule) -> Option<Later<Self>> {
-        let (device, layout, module) = (device.clone(), layout.clone(), module.clone());
-        has_glass().then(|| Later::new(move || Self::new(&device, &layout, &module, true)))
+    fn later(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) -> Option<Later<Self>> {
+        let (device, layout, module, cache) = (device.clone(), layout.clone(), module.clone(), cache.cloned());
+        has_glass().then(|| Later::new(move || Self::new(&device, &layout, &module, true, cache.as_ref())))
     }
 }
 
@@ -251,8 +262,31 @@ fn sky_buffer(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat, grid: &GpuGrid, size: (u32, u32)) -> Self {
-        let default_looks = looks::compile(looks::DEFAULT_LOOKS, &material_keys(), papinvox_core::res()).expect("the shipped appearance recipes compile");
-        let trace_src = trace_source(&default_looks);
+        Self::with_looks(device, queue, surface_format, grid, size, looks::DEFAULT_LOOKS, None).expect("the shipped appearance recipes compile").0
+    }
+
+    /// [`Renderer::new`] drawing with the appearance recipes `src` (see
+    /// [`Renderer::set_looks`]), with how many recipes and gradients they
+    /// hold. The trace is compiled once, for these recipes: making the
+    /// renderer and then setting its recipes compiles it twice, the first
+    /// time for nothing (tens of seconds on a laptop). Its pipelines come
+    /// from and go into `cache` when given (a device with
+    /// [`wgpu::Features::PIPELINE_CACHE`]): kept on disk with
+    /// [`Renderer::pipeline_cache_data`], the next start takes a fraction of
+    /// the time.
+    pub fn with_looks(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        grid: &GpuGrid,
+        size: (u32, u32),
+        src: &str,
+        cache: Option<wgpu::PipelineCache>,
+    ) -> Result<(Self, (usize, usize)), String> {
+        let chosen_looks = looks::compile(src, &material_keys(), papinvox_core::res()).map_err(|e| e.to_string())?;
+        let count = chosen_looks.count;
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let trace_src = trace_source(&chosen_looks);
         let trace_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trace"),
             source: wgpu::ShaderSource::Wgsl(finish::source(&blueprint::source(&trace_src)).into()),
@@ -414,7 +448,7 @@ impl Renderer {
             bind_group_layouts: &[&trace_bgl],
             push_constant_ranges: &[],
         });
-        let trace = TraceSet::new(device, &trace_pl, &trace_mod, false);
+        let trace = TraceSet::new(device, &trace_pl, &trace_mod, false, cache.as_ref());
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bgl"),
             entries: &[
@@ -487,7 +521,7 @@ impl Renderer {
             queue.write_buffer(&pool_buf, 0, bytemuck::cast_slice(&grid.pool));
         }
         let light_res = LightRes::new(device);
-        let look = LookRes::new(device, queue, default_looks);
+        let look = LookRes::new(device, queue, chosen_looks);
         look.write_params(queue, grid.origin_brick * 8);
         let palette = base_palette();
         let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -554,7 +588,7 @@ impl Renderer {
             ui_pass: ui::UiPass::new(device, queue, surface_format),
             blueprint: blueprint::BlueprintPass::new(device, surface_format, &trace_mod, &scene_depth_view, &params_buf, &palette_buf, &look),
             trace,
-            trace_glass: TraceSet::later(device, &trace_pl, &trace_mod),
+            trace_glass: TraceSet::later(device, &trace_pl, &trace_mod, cache.as_ref()),
             hits,
             sky_samples,
             daylight,
@@ -580,6 +614,7 @@ impl Renderer {
             hdr_view,
             reflect,
             finish: None,
+            pipeline_cache: cache,
             flames,
             scene_depth_view,
             scene_z_view,
@@ -610,9 +645,19 @@ impl Renderer {
             near_spare: None,
         };
         if any_finish() {
-            renderer.finish = Some(finish::FinishPass::new(device, &trace_mod, &renderer.finish_inputs()));
+            renderer.finish = Some(finish::FinishPass::new(device, &trace_mod, &renderer.finish_inputs(), renderer.pipeline_cache.as_ref()));
         }
-        renderer
+        if let Some(e) = pollster::block_on(device.pop_error_scope()) {
+            return Err(format!("shader: {e}"));
+        }
+        Ok((renderer, count))
+    }
+
+    /// What the pipeline cache holds now, to be given back to
+    /// [`Renderer::with_looks`] on the next start; None without a cache.
+    /// Pipelines compiled in the background (glass) are in it once made.
+    pub fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        self.pipeline_cache.as_ref().and_then(wgpu::PipelineCache::get_data)
     }
 
     fn finish_inputs(&self) -> finish::FinishInputs<'_> {
@@ -724,16 +769,16 @@ impl Renderer {
             bind_group_layouts: &[&self.trace_bgl],
             push_constant_ranges: &[],
         });
-        let trace = TraceSet::new(device, &pl, &module, false);
+        let trace = TraceSet::new(device, &pl, &module, false, self.pipeline_cache.as_ref());
         let guide = self.blueprint.recompile(device, &module);
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("shader: {e}"));
         }
         self.trace = trace;
-        self.trace_glass = TraceSet::later(device, &pl, &module);
+        self.trace_glass = TraceSet::later(device, &pl, &module, self.pipeline_cache.as_ref());
         self.blueprint.pipeline = guide;
         if let Some(pass) = &mut self.finish {
-            pass.recompile(device, &module);
+            pass.recompile(device, &module, self.pipeline_cache.as_ref());
         }
         let count = l.count;
         self.look.current = l;

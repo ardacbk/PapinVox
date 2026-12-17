@@ -344,7 +344,8 @@ pub struct Engine {
     pub input: Input,
     pub controls: Controls,
     /// A message for the player: shown on screen for a few seconds each
-    /// time it changes (see [`Controls::messages`]).
+    /// time it changes (see [`Controls::messages`]). Once shown and faded
+    /// it is cleared, so the same words said again show again.
     pub status: String,
     /// On-screen text and panels for this frame. Cleared before
     /// [`Game::frame`]; draw into it there.
@@ -1904,6 +1905,12 @@ impl Engine {
             self.message = (self.status.clone(), 0.0);
         }
         self.message.1 += dt;
+        if self.message.1 > MESSAGE_S && !self.message.0.is_empty() {
+            // gone from the screen: the same words, said again (a second
+            // refusal, a key pressed twice), show again
+            self.status.clear();
+            self.message.0.clear();
+        }
         if !self.controls.messages || self.message.0.is_empty() || self.message.1 > MESSAGE_S {
             return;
         }

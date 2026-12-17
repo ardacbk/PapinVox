@@ -173,8 +173,22 @@ until then, anything may change between commits.
   with fades (`play_music`, `stop_music`, a Music volume on the menu).
   Decoding uses `lewton` and `hound`.
 
+- `Renderer::with_looks`: a renderer whose trace is compiled once, with
+  the given appearance recipes, from and into an optional
+  `wgpu::PipelineCache`; `Renderer::pipeline_cache_data` gives what the
+  cache holds, to keep it for the next start.
+
 ### Changed
 
+- A window starts in a fraction of the time. The trace was compiled
+  twice, first with the built-in recipes and again with the program's
+  own (some 85 s on a laptop's RTX 3050 Ti, 60 of them the second time);
+  it is now compiled once, and its pipelines are kept in the land cache's folder where the
+  driver allows (Vulkan), checksummed and dropped past 48 MiB. The first
+  view of a game came up 76 s after the start, now in 20 s at the first
+  start and 8 s at the next (warm caches).
+- A message said again once it has faded (a second refusal, a key
+  pressed twice) shows again; it used to show only when the words changed.
 - A felled tree tips over away from the blow, clears the crowns it
   brushes, sheds its leaves once it lies and its twigs rot away
   (`papinvox_core::fall`). A trunk cut through that only leans on a

@@ -479,6 +479,24 @@ fn a_tally_remembers_its_last_change_and_adds_up_quick_ones() {
 }
 
 #[test]
+fn the_same_message_said_again_shows_again() {
+    let mut e = valley(false);
+    e.input.captured = true;
+    e.status = "Not here".into();
+    e.frame(&mut (), 0.1);
+    assert_eq!(e.message.0, "Not here");
+    // shown and faded, it is cleared
+    for _ in 0..10 {
+        e.frame(&mut (), 0.5);
+    }
+    assert!(e.status.is_empty() && e.message.0.is_empty());
+    // the same refusal a second time is on screen again
+    e.status = "Not here".into();
+    e.frame(&mut (), 0.1);
+    assert_eq!(e.message, ("Not here".to_string(), 0.1));
+}
+
+#[test]
 fn sculpting_wheel_edits_the_radius_and_still_rotates_plans() {
     let mut e = valley(false);
     e.enable_sculpting();

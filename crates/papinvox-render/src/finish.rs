@@ -32,7 +32,7 @@ pub(crate) struct FinishInputs<'a> {
 }
 
 impl FinishPass {
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, inputs: &FinishInputs) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, inputs: &FinishInputs, cache: Option<&wgpu::PipelineCache>) -> Self {
         let c = wgpu::ShaderStages::COMPUTE;
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: c, ty, count: None };
         let uniform = |b| entry(b, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None });
@@ -84,20 +84,27 @@ impl FinishPass {
         });
         let layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("finish pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
-        let pipelines = Self::compile(device, &layout, module);
+        let pipelines = Self::compile(device, &layout, module, cache);
         let (bg, far, extent) = Self::bind_group(device, &bgl, inputs);
         Self { bgl, layout, pipelines, bg, far, extent }
     }
 
     /// In the background: seldom does a game start in front of glass.
-    fn compile(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule) -> Later<[[ScenePipelines; 2]; 2]> {
-        let (device, layout, module) = (device.clone(), layout.clone(), module.clone());
-        Later::new(move || ["finish_lend", "finish"].map(|entry| [false, true].map(|fast| ScenePipelines::new(&device, &layout, &module, entry, fast, true))))
+    fn compile(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Later<[[ScenePipelines; 2]; 2]> {
+        let (device, layout, module, cache) = (device.clone(), layout.clone(), module.clone(), cache.cloned());
+        Later::new(move || {
+            ["finish_lend", "finish"].map(|entry| [false, true].map(|fast| ScenePipelines::new(&device, &layout, &module, entry, fast, true, cache.as_ref())))
+        })
     }
 
     /// The pipelines again from changed recipes.
-    pub(crate) fn recompile(&mut self, device: &wgpu::Device, module: &wgpu::ShaderModule) {
-        self.pipelines = Self::compile(device, &self.layout, module);
+    pub(crate) fn recompile(&mut self, device: &wgpu::Device, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) {
+        self.pipelines = Self::compile(device, &self.layout, module, cache);
     }
 
     fn bind_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, inputs: &FinishInputs) -> (wgpu::BindGroup, wgpu::Buffer, wgpu::Extent3d) {

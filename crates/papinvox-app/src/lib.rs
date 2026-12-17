@@ -370,6 +370,7 @@ impl<G: Game> Runner<G> {
 
     fn finish(self) -> Result<(), String> {
         if let Some(w) = &self.win {
+            w.gfx.keep_pipelines();
             println!("closed on {} ({:?})", w.gfx.adapter_info.name, w.gfx.adapter_info.backend);
         }
         self.error.map_or(Ok(()), Err)
