@@ -1,6 +1,7 @@
 //! The field belt and the current tool share the same bindings. All world
 //! markers use the same voxel coordinates as the commands behind them.
 use super::*;
+use crate::engine::fieldwork::TALLY_TICKS;
 use papinvox_core::{field, res};
 
 fn key(e: &Engine, id: &str) -> String {
@@ -69,6 +70,7 @@ impl Engine {
                 } else if tool.uses_material() {
                     self.belt(&mut c, sw, sh);
                 }
+                self.draw_tally(&mut c, sw, sh);
                 if tool == Tool::Modules {
                     if let Some(b) = &self.builder {
                         b.hud(self, &mut c, sw, floor, self.sim.tick < self.menu.hint_until);
@@ -122,6 +124,42 @@ impl Engine {
             c.bold(px + 3, y + 9, 1, "B", INK);
         }
         y - 6
+    }
+
+    /// The game's counters in a column at the bottom right, clear of the
+    /// tool row and what is over it; a change slides out to their left.
+    fn draw_tally(&self, c: &mut Canvas, sw: i32, sh: i32) {
+        let tally = &self.field.tally;
+        if tally.is_empty() {
+            return;
+        }
+        let (size, gap) = (20, 2);
+        let texts: Vec<String> = tally.iter().map(|t| t.value.to_string()).collect();
+        let width = 22 + texts.iter().map(|s| Ui::label_width(s, true)).max().unwrap_or(0).max(18);
+        let x = sw - width - 8;
+        let count = tally.len() as i32;
+        let top = sh - 7 - count * (size + gap) + gap;
+        c.rect([x - 3, top - 3, width + 6, count * (size + gap) - gap + 6], fade(INK, 0.55));
+        for (i, (t, text)) in tally.iter().zip(&texts).enumerate() {
+            let y = top + i as i32 * (size + gap);
+            c.rect([x, y, width, size], fade(INK, 0.78));
+            if t.short {
+                c.rect([x - 1, y, 1, size], CORAL);
+            }
+            c.cube(x + 4, y + 4, 6, t.icon);
+            c.bold(x + width - 5 - Ui::label_width(text, true), y + 7, 1, text, if t.short { CORAL } else { LIGHT });
+            let Some(&(change, at)) = self.field.moved.get(i) else { continue };
+            let age = self.sim.tick.saturating_sub(at) as f32 / TALLY_TICKS as f32;
+            if change == 0 || at == 0 || age >= 1. {
+                continue;
+            }
+            let label = format!("{change:+}");
+            let alpha = ((1. - age) * 2.5).min(1.);
+            let lw = Ui::label_width(&label, true);
+            let lx = x - 10 - lw - (age * 8.) as i32;
+            c.rect([lx - 3, y + 4, lw + 6, size - 8], fade(INK, 0.75 * alpha));
+            c.bold(lx, y + 7, 1, &label, fade(if change > 0 { MINT } else { CORAL }, alpha));
+        }
     }
 
     fn belt(&self, c: &mut Canvas, sw: i32, sh: i32) {

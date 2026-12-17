@@ -88,6 +88,25 @@ hands out, which are held in the build slot of the row
 save. While the build tool is in hand, keys it captures (such as R) go to
 it before any binding.
 
+## Gathering and spending
+
+`Sim::taken` lists, after every step, what the commands of that step took
+out of the world (positive) and put into it (negative), in cells by
+material: digging, building, taking down, undo and redo, and the trunk of
+a felled tree when it comes loose. Leaves, water and air are not counted.
+`Engine::take_harvest` hands a game the sum since it last asked, so a
+stock of materials only has to add it up every tick; building and taking
+down then balance by themselves.
+
+`Engine::set_supply` gives the built-in tools a check (`Supply`) to ask
+before they put material into the world: raising ground with the chisel,
+a bridge, a lantern, a crystal, a planted tree, a skiff. It answers with
+the cells it needs by material and refuses with the message to show. A
+build tool asks the same check with `Engine::can_supply`.
+`Engine::set_tally` shows a game's counters at the bottom right (`Tally`:
+a material cube, a value, coral when short); a change of a value slides
+out beside it for a moment.
+
 Use `Game::brand` for the short menu title and
 `Engine::set_turkish_translations` for game-specific captions.
 

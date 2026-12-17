@@ -36,6 +36,7 @@ mod exterior;
 mod fieldwork;
 mod menu;
 mod regions;
+pub use fieldwork::{Supply, Tally};
 pub use regions::BoxOp;
 mod shapes;
 pub(crate) use menu::branded_loading;

@@ -57,8 +57,8 @@ pub mod saves;
 pub mod settings;
 
 pub use engine::{
-    draw_loading, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, MenuPage, MenuPanel, Tool,
-    ViewRequests,
+    draw_loading, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Engine, GpuInfo, Input, LoadState, LoadStep, MenuPage, MenuPanel, Supply,
+    Tally, Tool, ViewRequests,
 };
 pub use gfx::{Gfx, Offscreen};
 pub use winit::event::MouseButton;

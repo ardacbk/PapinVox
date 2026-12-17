@@ -103,6 +103,9 @@ impl Engine {
             self.status = "Move the skiff clear of the bank".into();
             return;
         }
+        if !self.supplied(&Self::need_of(&[(at, prefab.clone())])) {
+            return;
+        }
         let op_id = self.next_op();
         self.field.launched = Some(op_id);
         self.sim.submit(Command::Launch { op_id, at, prefab });

@@ -427,6 +427,58 @@ fn crystal_is_one_undoable_ground_object_even_with_the_button_held() {
 }
 
 #[test]
+fn a_supply_holds_back_what_the_player_cannot_pay_and_the_harvest_counts_the_rest() {
+    let mut e = valley(false);
+    let top = IVec3::new(63, 17, 48);
+    e.enable_sculpting();
+    e.equip_tool(Tool::Glow);
+    point(&mut e, top);
+    e.set_supply(Some(Box::new(|need: &[(MaterialId, u64)]| {
+        assert!(need.iter().any(|&(m, n)| m == ids::GLOW && n > 0), "{need:?}");
+        Err("Not enough crystal".into())
+    })));
+    tap(&mut e, MouseButton::Left);
+    assert!(e.history.is_empty() && e.status == "Not enough crystal");
+    assert!(e.take_harvest().is_empty());
+    e.set_supply(Some(Box::new(|_: &[(MaterialId, u64)]| Ok(()))));
+    tap(&mut e, MouseButton::Left);
+    e.step(&mut ());
+    let placed = e.take_harvest();
+    assert!(placed.iter().any(|&(m, n)| m == ids::GLOW && n < 0), "{placed:?}");
+    assert!(e.take_harvest().is_empty(), "taken once");
+    // undo gives it back
+    assert!(e.undo_last());
+    e.step(&mut ());
+    let back: i64 = e.take_harvest().iter().filter(|t| t.0 == ids::GLOW).map(|t| t.1).sum();
+    assert_eq!(back, -placed.iter().filter(|t| t.0 == ids::GLOW).map(|t| t.1).sum::<i64>());
+    // raising ground asks too
+    e.equip_tool(Tool::Sculpt);
+    e.set_supply(Some(Box::new(|need: &[(MaterialId, u64)]| if need.iter().all(|t| t.0 == ids::GRASS) { Err("No earth".into()) } else { Ok(()) })));
+    point(&mut e, top);
+    tap(&mut e, MouseButton::Right);
+    assert_eq!(e.status, "No earth");
+    assert_eq!(e.site_material(top + IVec3::Y), AIR);
+}
+
+#[test]
+fn a_tally_remembers_its_last_change_and_adds_up_quick_ones() {
+    let mut e = valley(false);
+    let t = |value| [Tally { icon: ids::LOG, value, short: false }];
+    e.set_tally(&t(10));
+    assert_eq!(e.field.moved, [(0, 0)], "new counters show no change");
+    e.sim.tick = 100;
+    e.set_tally(&t(13));
+    e.sim.tick = 110;
+    e.set_tally(&t(15));
+    assert_eq!(e.field.moved, [(5, 110)], "two quick gains are one");
+    e.sim.tick = 110 + 2 * u64::from(TALLY_TICKS);
+    e.set_tally(&t(12));
+    assert_eq!(e.field.moved[0].0, -3, "a later loss stands alone");
+    e.set_tally(&[]);
+    assert!(e.tally().is_empty());
+}
+
+#[test]
 fn sculpting_wheel_edits_the_radius_and_still_rotates_plans() {
     let mut e = valley(false);
     e.enable_sculpting();

@@ -396,6 +396,12 @@ pub struct Sim {
     pub strokes: Vec<(u64, usize)>,
     /// Axe strokes of this step that broke the last of a trunk.
     pub breaks: Vec<u64>,
+    /// What the commands of this step took out of the world (positive) or
+    /// put into it (negative), in cells by material, sorted by material:
+    /// every edit, stroke, stamp, blast and undo, and the wood of each trunk
+    /// that came loose and started to fall. Water is not counted. A game
+    /// can keep the player's stock of materials with it.
+    pub taken: Vec<(MaterialId, i64)>,
     /// The trunk the stroke being applied cut through: along which axis it
     /// grew and the direction of the blow.
     felled: Option<(usize, IVec3)>,
@@ -657,6 +663,7 @@ impl Sim {
             pumped: vec![],
             strokes: vec![],
             breaks: vec![],
+            taken: vec![],
             felled: None,
             launched: vec![],
             crumb_serial: 0,
@@ -730,6 +737,7 @@ impl Sim {
         self.pumped.clear();
         self.strokes.clear();
         self.breaks.clear();
+        self.taken.clear();
         self.launched.clear();
         let mut oars = Vec::new();
         for tc in due {
@@ -752,7 +760,7 @@ impl Sim {
                         EditStatus::Accepted => {
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
-                            self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                            self.record(*op_id, &cs);
                             edit_us += lap(&mut t);
                             let detach = self.spawn_detached(&cs);
                             support_us += lap(&mut t);
@@ -781,7 +789,7 @@ impl Sim {
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
                         // undoing the undo brings the edit back
-                        self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                        self.record(*op_id, &cs);
                         edit_us += lap(&mut t);
                         let detach = self.spawn_detached(&cs);
                         support_us += lap(&mut t);
@@ -836,7 +844,7 @@ impl Sim {
                             self.counters.commands_applied += 1;
                             self.counters.cells_changed += cs.cells_changed as u64;
                             self.strokes.push((*op_id, changes.len()));
-                            self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                            self.record(*op_id, &cs);
                             edit_us += lap(&mut t);
                             let detach = self.spawn_detached(&cs);
                             support_us += lap(&mut t);
@@ -876,7 +884,7 @@ impl Sim {
                                 let id = self.spawn_body(crate::body::VoxelBody::from_world_cells(0, &cells));
                                 self.lifted.push((*op_id, id));
                             } else {
-                                self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                                self.record(*op_id, &cs);
                                 self.fracture(&cells, |p| (p, Vec3::ZERO));
                             }
                             edit_us += lap(&mut t);
@@ -1008,7 +1016,7 @@ impl Sim {
                         let cs = self.world.write_runs(&prefab.spans(*at));
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
-                        self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                        self.record(*op_id, &cs);
                         edit_us += lap(&mut t);
                         let detach = self.spawn_detached(&cs);
                         support_us += lap(&mut t);
@@ -1033,7 +1041,7 @@ impl Sim {
                         let cs = self.world.write_cells(&clear);
                         self.counters.commands_applied += 1;
                         self.counters.cells_changed += cs.cells_changed as u64;
-                        self.history.insert(*op_id, UndoRuns::new(&cs.runs));
+                        self.record(*op_id, &cs);
                         // chips fly out of each eighth of the blast (effects only)
                         let (parts, crumbled) = (self.counters.crumbled_parts, self.counters.crumbled_cells);
                         let c = center.as_vec3() + Vec3::splat(0.5);
@@ -1207,6 +1215,27 @@ impl Sim {
     /// runs with what is left of this tick's slice. Detached parts leave the
     /// world in one transaction (one revision) per search and become rigid
     /// bodies in the same tick, so no cell is ever owned twice.
+    /// Keep an operation for undo and count what it took and gave.
+    fn record(&mut self, op_id: u64, cs: &crate::world::ChangeSet) {
+        self.history.insert(op_id, UndoRuns::new(&cs.runs));
+        for r in &cs.runs {
+            let n = i64::from(r.len);
+            if crate::material::blocks_ray(r.old) {
+                Self::count(&mut self.taken, r.old, n);
+            }
+            if crate::material::blocks_ray(r.new) {
+                Self::count(&mut self.taken, r.new, -n);
+            }
+        }
+    }
+
+    fn count(taken: &mut Vec<(MaterialId, i64)>, m: MaterialId, n: i64) {
+        match taken.binary_search_by_key(&m, |t| t.0) {
+            Ok(i) => taken[i].1 += n,
+            Err(i) => taken.insert(i, (m, n)),
+        }
+    }
+
     fn spawn_detached(&mut self, cs: &crate::world::ChangeSet) -> Vec<crate::world::ChangeSet> {
         if !self.physics {
             return vec![];
@@ -1469,6 +1498,12 @@ impl Sim {
             self.counters.detached_cells += body.solid as u64;
             body.id = self.next_body;
             self.next_body += 1;
+            if body.fall.is_some() {
+                // a felled trunk is the wood of the blow that brought it down
+                for (_, m) in body.solid_cells().filter(|c| !crate::material::is_foliage(c.1)) {
+                    Self::count(&mut self.taken, m, 1);
+                }
+            }
             self.rigid.set_ready_keys(body.id, keys, shape);
             if let Some(g) = gpu.next() {
                 self.ready_bricks.insert(body.id, g);
@@ -2202,6 +2237,24 @@ mod tests {
     }
 
     /// Same record, three runs, identical integer digest.
+    #[test]
+    fn taken_counts_what_edits_and_undo_move() {
+        use crate::material::ids;
+        let mut sim = Sim::new(World::with_chunks(IVec3::ONE));
+        let wall = EditShape::Box { min: IVec3::ZERO, max: IVec3::new(4, 2, 3) };
+        sim.submit(Command::Edit { op_id: 1, shape: wall, material: ids::BRICK });
+        sim.step();
+        assert_eq!(sim.taken, [(ids::BRICK, -24)], "built: given");
+        sim.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: IVec3::ZERO, max: IVec3::new(4, 1, 3) }, material: ids::STONE });
+        sim.step();
+        assert_eq!(sim.taken, [(ids::STONE, -12), (ids::BRICK, 12)], "rebuilt in stone");
+        sim.submit(Command::Undo { op_id: 3, target: 2 });
+        sim.step();
+        assert_eq!(sim.taken, [(ids::STONE, 12), (ids::BRICK, -12)], "and back");
+        sim.step();
+        assert!(sim.taken.is_empty(), "a quiet step takes nothing");
+    }
+
     #[test]
     fn same_record_same_digest() {
         let p = small();

@@ -235,6 +235,39 @@ mod tests {
         assert!(sim.world.material_counts()[&LEAVES] < leaves);
     }
 
+    /// The chips of the notch and then the whole trunk count as taken; the
+    /// leaves do not, and the trunk counts once.
+    #[test]
+    fn a_felled_trunk_is_wood_taken() {
+        let mut sim = Sim::new(grove());
+        let mut wood = 0;
+        let tally = |sim: &Sim, wood: &mut i64| {
+            // the notch turns some bark and log into pale heartwood: wood all the same
+            assert!(sim.taken.iter().all(|&(m, _)| crate::field::timber(m)), "{:?}", sim.taken);
+            *wood += sim.taken.iter().map(|t| t.1).sum::<i64>();
+        };
+        for id in 1..40 {
+            let at = (0..6).flat_map(|z| (50..64).map(move |x| IVec3::new(x, 14, 59 + z))).find(|&p| crate::field::timber(sim.world.material(p)));
+            let Some(at) = at else { break };
+            sim.submit(Command::Stroke { op_id: id, at, radius: 3, mode: crate::field::Stroke::Hew { dir: IVec3::new(64, 0, 0), edge: IVec3::ZERO } });
+            sim.step();
+            tally(&sim, &mut wood);
+            if sim.breaks.contains(&id) {
+                break;
+            }
+        }
+        let notch = wood;
+        assert!(notch > 0);
+        for _ in 0..40 {
+            sim.step();
+            tally(&sim, &mut wood);
+        }
+        let tree = sim.bodies.iter().max_by_key(|b| b.solid).expect("it came loose");
+        let logs = tree.solid_cells().filter(|c| !is_foliage(c.1)).count() as i64;
+        assert!(logs > 500);
+        assert_eq!(wood - notch, logs, "the trunk, every cell of it once");
+    }
+
     /// Saved half way down, the tree goes on falling and shedding.
     #[test]
     fn a_fall_survives_a_save() {

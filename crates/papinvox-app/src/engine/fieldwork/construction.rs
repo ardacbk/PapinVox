@@ -337,6 +337,9 @@ impl Engine {
             self.status = "Choose a crossing above water".into();
             return;
         }
+        if !self.supplied(&Self::need_of(&parts)) {
+            return;
+        }
         self.field.bridge = None;
         if tool == Tool::Glow {
             self.field.swing = Some(self.sim.tick);

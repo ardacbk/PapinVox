@@ -8,6 +8,15 @@ until then, anything may change between commits.
 
 ### Added
 
+- A ledger of what the player gathers and spends: `Sim::taken` per step
+  (digging, building, taking down, undo, the trunk of a felled tree),
+  summed for the game by `Engine::take_harvest`. `Engine::set_supply`
+  (`Supply`) lets a game refuse what the built-in tools would put into the
+  world when its stock cannot pay, with its own message, and
+  `Engine::can_supply` asks the same for a build tool. `Engine::set_tally`
+  (`Tally`) shows a game's counters at the bottom right, with each change
+  sliding out beside them.
+
 - Glass (`MaterialDef::glass`, `Finish::Glass`): clear, tinted or frosted.
   What is behind shows through in its colour, the sun shines through it and
   leaves that colour on the floor, and it mirrors at a slant.

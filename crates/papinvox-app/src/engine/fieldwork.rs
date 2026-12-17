@@ -23,8 +23,32 @@ struct Pending {
     material: MaterialId,
 }
 
+/// Whether the player can pay for what a tool is about to put into the
+/// world, in cells by material (see [`Engine::set_supply`]): `Err` holds the
+/// message to show instead.
+/// How long a change of a counter shows, in ticks.
+pub(in crate::engine) const TALLY_TICKS: u32 = 2 * papinvox_core::sim::TICK_HZ;
+
+pub type Supply = Box<dyn Fn(&[(MaterialId, u64)]) -> Result<(), String> + Send>;
+
+/// A counter the game shows beside the tool row (see [`Engine::set_tally`]):
+/// a cube of `icon` and `value`, in coral when `short`. When the value
+/// changes, the change rises over it for a moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tally {
+    pub icon: MaterialId,
+    pub value: i64,
+    pub short: bool,
+}
+
 pub(super) struct FieldKit {
     pub(super) previous: Tool,
+    pub(super) tally: Vec<Tally>,
+    /// The latest change of each counter and when it happened.
+    pub(super) moved: Vec<(i64, u64)>,
+    /// What the player's commands took and gave since the game last asked.
+    harvest: Vec<(MaterialId, i64)>,
+    supply: Option<Supply>,
     pub(super) pins: [Option<Tool>; regions::BAR_SLOTS],
     pending: Vec<Pending>,
     pub(super) radius_dm: i32,
@@ -77,6 +101,10 @@ impl Default for FieldKit {
     fn default() -> Self {
         Self {
             previous: Tool::Earth,
+            tally: vec![],
+            moved: vec![],
+            harvest: vec![],
+            supply: None,
             pins: [None; regions::BAR_SLOTS],
             pending: vec![],
             radius_dm: 7,
@@ -110,6 +138,82 @@ impl Default for FieldKit {
 }
 
 impl Engine {
+    /// What the player took out of the world (positive) and put into it
+    /// (negative) since the last call, in cells by material, sorted by
+    /// material: digging, building, taking down, undo and redo, and the wood
+    /// of the trees they felled ([`papinvox_core::sim::Sim::taken`]). A game
+    /// that keeps a stock of materials adds this to it every tick.
+    pub fn take_harvest(&mut self) -> Vec<(MaterialId, i64)> {
+        std::mem::take(&mut self.field.harvest)
+    }
+
+    /// Make the built-in tools ask before they put material into the world:
+    /// raising ground with the chisel, a bridge, a lantern, a crystal, a
+    /// planted tree's footing, a skiff. `None`, the default, asks nothing.
+    /// The game's own build tool asks its own way. Kept until replaced; a
+    /// game usually sets it again whenever its stock changes.
+    pub fn set_supply(&mut self, supply: Option<Supply>) {
+        self.field.supply = supply;
+    }
+
+    /// Show these counters beside the tool row, in this order; an empty list
+    /// shows none. Call it whenever they change: a change of a value rises
+    /// over its counter as `+3` or `-3` for a moment.
+    pub fn set_tally(&mut self, tally: &[Tally]) {
+        let tick = self.sim.tick;
+        let f = &mut self.field;
+        if f.tally.len() != tally.len() || f.tally.iter().zip(tally).any(|(a, b)| a.icon != b.icon) {
+            f.moved = vec![(0, 0); tally.len()];
+        } else {
+            for ((old, new), moved) in f.tally.iter().zip(tally).zip(&mut f.moved) {
+                if new.value != old.value {
+                    // changes close together add up
+                    let recent = tick.saturating_sub(moved.1) < u64::from(TALLY_TICKS) / 2;
+                    *moved = (new.value - old.value + if recent { moved.0 } else { 0 }, tick);
+                }
+            }
+        }
+        f.tally = tally.to_vec();
+    }
+
+    /// The counters shown beside the tool row.
+    pub fn tally(&self) -> &[Tally] {
+        &self.field.tally
+    }
+
+    /// Whether the supply set with [`Engine::set_supply`] covers `need`, in
+    /// cells by material; with no supply, always. A build tool asks before
+    /// it places.
+    pub fn can_supply(&self, need: &[(MaterialId, u64)]) -> Result<(), String> {
+        self.field.supply.as_ref().map_or(Ok(()), |f| f(need))
+    }
+
+    /// Whether the supply covers `need`; says why not when it does not.
+    pub(super) fn supplied(&mut self, need: &[(MaterialId, u64)]) -> bool {
+        let Err(why) = self.can_supply(need) else {
+            return true;
+        };
+        self.status = why;
+        false
+    }
+
+    /// The solid cells of `parts` by material.
+    pub(super) fn need_of(parts: &[(IVec3, Arc<Prefab>)]) -> Vec<(MaterialId, u64)> {
+        let mut need: Vec<(MaterialId, u64)> = vec![];
+        for (_, p) in parts {
+            for (n, m) in p.runs() {
+                if !papinvox_core::material::blocks_ray(m) {
+                    continue;
+                }
+                match need.binary_search_by_key(&m, |t| t.0) {
+                    Ok(i) => need[i].1 += u64::from(n),
+                    Err(i) => need.insert(i, (m, u64::from(n))),
+                }
+            }
+        }
+        need
+    }
+
     /// Whether the player can take up `tool` (see [`Engine::offer_tools`]).
     pub fn offers(&self, tool: Tool) -> bool {
         self.field.offered.as_ref().is_none_or(|o| o.contains(&tool))
@@ -313,6 +417,12 @@ impl Engine {
     }
 
     pub(super) fn field_feedback(&mut self, changes: &[papinvox_core::world::ChangeSet]) {
+        for &(m, n) in &self.sim.taken {
+            match self.field.harvest.binary_search_by_key(&m, |t| t.0) {
+                Ok(i) => self.field.harvest[i].1 += n,
+                Err(i) => self.field.harvest.insert(i, (m, n)),
+            }
+        }
         for p in std::mem::take(&mut self.field.pending) {
             if let Some(&(_, index)) = self.sim.strokes.iter().find(|&&(id, _)| id == p.id) {
                 if p.mode.moves_soil() {

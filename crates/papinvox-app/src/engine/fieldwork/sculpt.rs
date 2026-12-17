@@ -139,7 +139,15 @@ impl Engine {
     }
 
     fn submit_sculpt(&mut self, at: IVec3, mode: Stroke) {
-        let (id, radius) = (self.next_op(), self.sculpt_radius());
+        let radius = self.sculpt_radius();
+        if let Stroke::Sculpt { cut: false, .. } | Stroke::Sweep { cut: false, .. } = mode {
+            // ground raised is ground the player brings: half a ball of it
+            let cells = (std::f32::consts::PI * 2.0 / 3.0 * (radius as f32).powi(3)) as u64;
+            if !self.supplied(&[(self.site_material(at), cells)]) {
+                return;
+            }
+        }
+        let id = self.next_op();
         self.sim.submit(Command::Stroke { op_id: id, at, radius, mode });
         self.field.pending.push(Pending { id, at, radius, mode, material: self.site_material(at) });
     }
