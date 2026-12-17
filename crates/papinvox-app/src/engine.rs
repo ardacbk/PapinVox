@@ -72,7 +72,10 @@ pub struct Input {
     /// The cursor is hidden and held by the window during play.
     /// Set it to false to release it.
     pub captured: bool,
-    /// A gamepad is in use ([`Engine::pad_button`]).
+    /// A gamepad was used last: the prompts show its buttons. Set by a pad
+    /// button, stick or trigger ([`Engine::pad_button`]), cleared by a key,
+    /// a mouse button, the wheel or mouse movement
+    /// ([`Engine::keyboard_used`]).
     pub pad: bool,
     /// Gamepad sticks past the dead zone, -1..1 (y is forward / up): the
     /// left one walks, the right one looks. Zero without a pad.

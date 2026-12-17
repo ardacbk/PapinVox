@@ -850,6 +850,9 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                 }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if !event.repeat {
+                        if event.state == ElementState::Pressed {
+                            self.engine.keyboard_used();
+                        }
                         if self.engine.bindings.action_for(bindings::Binding::Key(code)) == Some(bindings::action::FULLSCREEN) && !self.engine.menu_rebinding()
                         {
                             if event.state == ElementState::Pressed {
@@ -870,6 +873,9 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             WindowEvent::CursorLeft { .. } => self.engine.menu_pointer(None),
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                if pressed {
+                    self.engine.keyboard_used();
+                }
                 if button == MouseButton::Left && !pressed && std::mem::take(&mut self.menu_click_held) {
                     return;
                 }
@@ -899,6 +905,7 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
+                self.engine.keyboard_used();
                 if self.engine.paused() {
                     self.engine.menu_scroll(&mut self.game, wheel);
                 } else {
@@ -916,6 +923,10 @@ impl<G: Game> ApplicationHandler for Runner<G> {
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
+            // a nudge of the desk is not a switch back from the pad
+            if delta.0.abs() + delta.1.abs() > 4.0 {
+                self.engine.keyboard_used();
+            }
             if self.engine.input.captured {
                 self.engine.input.look += Vec2::new(delta.0 as f32, delta.1 as f32);
             }

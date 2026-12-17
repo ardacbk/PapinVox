@@ -68,7 +68,9 @@ pub fn dead_zone(v: Vec2) -> Vec2 {
 impl Engine {
     /// A gamepad button went down or up.
     pub fn pad_button<G: Game>(&mut self, game: &mut G, b: PadButton, pressed: bool) {
-        self.input.pad = true;
+        if pressed {
+            self.input.pad = true;
+        }
         if self.menu_pad(game, b, pressed) {
             return;
         }
@@ -104,8 +106,13 @@ impl Engine {
     /// The sticks (raw, -1..1, y up) and the triggers (0..1) of the active
     /// pad, once a frame. Triggers press and release
     /// [`PadButton::RightTrigger`] and [`PadButton::LeftTrigger`].
+    /// A pad that is only plugged in (or a driver's virtual one, which some
+    /// laptops have) reports still sticks every frame: it takes the prompts
+    /// over only once a stick leaves the dead zone or a trigger is pulled.
     pub fn pad_axes<G: Game>(&mut self, game: &mut G, left: Vec2, right: Vec2, left_trigger: f32, right_trigger: f32) {
-        self.input.pad = true;
+        if dead_zone(left) != Vec2::ZERO || dead_zone(right) != Vec2::ZERO {
+            self.input.pad = true;
+        }
         let paused = self.paused();
         self.input.stick_move = if paused { Vec2::ZERO } else { dead_zone(left) };
         // look: squared, for fine aim near the centre
@@ -135,11 +142,42 @@ impl Engine {
         }
         self.input.pad = false;
     }
+
+    /// A key, a mouse button, the wheel or the mouse itself was used: the
+    /// prompts go back to keys and buttons until the pad is used again.
+    pub fn keyboard_used(&mut self) {
+        self.input.pad = false;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The prompts follow the device last used, and a pad that is only
+    /// plugged in does not take them.
+    #[test]
+    fn prompts_follow_the_device_last_used() {
+        let mut e = Engine::new(crate::World::with_chunks(glam::IVec3::ONE)).unwrap();
+        e.input.captured = true;
+        for _ in 0..10 {
+            e.pad_axes(&mut (), Vec2::new(0.05, -0.08), Vec2::ZERO, 0.0, 0.1);
+        }
+        assert!(!e.input.pad, "a still pad does not take the prompts");
+        e.pad_axes(&mut (), Vec2::new(0.0, 0.9), Vec2::ZERO, 0.0, 0.0);
+        assert!(e.input.pad, "a stick pushed does");
+        e.keyboard_used();
+        assert!(!e.input.pad);
+        e.pad_axes(&mut (), Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+        assert!(!e.input.pad, "letting go of the stick leaves the keys");
+        e.pad_button(&mut (), PadButton::A, true);
+        assert!(e.input.pad);
+        e.keyboard_used();
+        e.pad_button(&mut (), PadButton::A, false);
+        assert!(!e.input.pad, "a release after the keys were used leaves them");
+        e.pad_axes(&mut (), Vec2::ZERO, Vec2::ZERO, 0.0, 0.8);
+        assert!(e.input.pad, "a trigger pulled takes them");
+    }
 
     #[test]
     fn dead_zone_starts_from_zero_and_keeps_direction() {

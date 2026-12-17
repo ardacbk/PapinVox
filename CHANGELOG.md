@@ -180,6 +180,14 @@ until then, anything may change between commits.
 
 ### Changed
 
+- On-screen prompts follow the device used last. A paired pad lying idle
+  (or a driver's virtual one) turned every prompt into pad buttons ("RT",
+  "Down Up") for good while the player used keys and mouse, since its
+  still sticks were read as use each frame. A pad now takes the prompts
+  when a button is pressed, a stick leaves the dead zone or a trigger is
+  pulled; a key, a mouse button, the wheel or moving the mouse gives them
+  back (`Engine::keyboard_used`).
+
 - `Engine::group_since` and `Engine::join_edits` take a step that is
   already a group in whole. Grouping two joined pairs, or joining a pair
   to the step before it, kept only the last op of each pair, so one undo
