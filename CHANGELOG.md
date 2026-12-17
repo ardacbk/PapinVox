@@ -180,6 +180,11 @@ until then, anything may change between commits.
 
 ### Changed
 
+- `Gauge` has a `trend` (-1, 0, 1): a chevron at the end of its bar, up
+  in mint while it fills, down in coral while it empties, so a player
+  sees at once whether a fire or a roof works. The bar is 8 px shorter
+  to leave it room. A game building a `Gauge` sets the new field.
+
 - On-screen prompts follow the device used last. A paired pad lying idle
   (or a driver's virtual one) turned every prompt into pad buttons ("RT",
   "Down Up") for good while the player used keys and mouse, since its

@@ -151,11 +151,20 @@ impl Engine {
                 c.rect([x - 1, top, 1, size], CORAL);
             }
             c.cube(x + 4, top + 4, 6, g.icon);
-            let (bx, bw) = (x + 19, width - 24);
+            // the bar, and room at its end for the chevron of the trend
+            let (bx, bw) = (x + 19, width - 32);
             c.rect([bx, top + 8, bw, 4], fade(INK, 0.9));
             let fill = (bw as f32 * g.fill.clamp(0.0, 1.0)).round() as i32;
             if fill > 0 {
                 c.rect([bx, top + 8, fill, 4], g.color);
+            }
+            if g.trend != 0 {
+                let (cx, up) = (bx + bw + 3, g.trend > 0);
+                for row in 0..3 {
+                    // a 5 x 3 chevron: its point up when filling
+                    let (dx, y) = (2 - row, if up { top + 7 + row } else { top + 11 - row });
+                    c.rect([cx + dx, y, 1 + 2 * row, 1], if up { MINT } else { CORAL });
+                }
             }
             top + size + gap
         } else {

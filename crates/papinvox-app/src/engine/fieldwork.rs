@@ -44,13 +44,17 @@ pub struct Tally {
 
 /// A need the game shows over its counters (see [`Engine::set_gauge`]): a
 /// cube of `icon` and a bar filled to `fill` (0 to 1) in `color`, its
-/// edge in coral when `short`.
+/// edge in coral when `short`. `trend` puts a chevron at the bar's end:
+/// up in mint while it fills (above 0), down in coral while it empties
+/// (below 0), none when it holds (0), so a player sees at once whether
+/// what they did (a fire, a roof) works.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gauge {
     pub icon: MaterialId,
     pub fill: f32,
     pub color: [f32; 4],
     pub short: bool,
+    pub trend: i8,
 }
 
 pub(super) struct FieldKit {
