@@ -917,10 +917,13 @@ thread_local! {
 }
 
 /// Run `f` as background work of kind `kind`: the parallel maps it starts
-/// take their share of the cores by priority (see [`Background`]).
+/// take their share of the cores by priority (see [`Background`]), and
+/// the calling thread gives way to the frame's meanwhile.
 pub fn as_background<R>(kind: Background, f: impl FnOnce() -> R) -> R {
     let before = BACKGROUND.replace(Some(kind));
+    let priority = yield_to_frame();
     let r = f();
+    restore_priority(priority);
     BACKGROUND.set(before);
     r
 }
@@ -946,6 +949,53 @@ static CORES_FREED: [std::sync::Condvar; 3] = [const { std::sync::Condvar::new()
 pub fn background_cores() -> usize {
     static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *COUNT.get_or_init(|| (std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1))
+}
+
+/// Let the calling thread, one that does only background work, give way
+/// to the frame's: at the same priority the frame's thread waited for the
+/// cores in fast flight over new land, between two frames with nothing to
+/// do, up to half a second (2.4 to 3.5 s in 40 waits over 5 ms in 1,500
+/// frames; with this 0.3 to 0.5 s, none over 80 ms). Returns the priority
+/// it had, for [`restore_priority`].
+fn yield_to_frame() -> Option<i32> {
+    #[cfg(windows)]
+    {
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        // SAFETY: the pseudo handle of the calling thread is always valid,
+        // and a failure leaves the priority as it was.
+        unsafe {
+            let was = thread_priority::GetThreadPriority(thread_priority::GetCurrentThread());
+            if was > THREAD_PRIORITY_BELOW_NORMAL && was != thread_priority::THREAD_PRIORITY_ERROR_RETURN {
+                thread_priority::SetThreadPriority(thread_priority::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                return Some(was);
+            }
+        }
+    }
+    None
+}
+
+/// Give the calling thread back the priority [`yield_to_frame`] took.
+fn restore_priority(was: Option<i32>) {
+    #[cfg(windows)]
+    if let Some(p) = was {
+        // SAFETY: as in `yield_to_frame`
+        unsafe {
+            thread_priority::SetThreadPriority(thread_priority::GetCurrentThread(), p);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = was;
+}
+
+#[cfg(windows)]
+mod thread_priority {
+    pub const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7fff_ffff;
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetCurrentThread() -> *mut std::ffi::c_void;
+        pub fn GetThreadPriority(thread: *mut std::ffi::c_void) -> i32;
+        pub fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
 }
 
 /// One core for one piece of background work, until dropped.
@@ -1021,6 +1071,9 @@ pub(crate) fn par_map_with_workers<T: Sync, U: Send>(items: &[T], workers: usize
         let handles: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(move || {
+                    if prio.is_some() {
+                        yield_to_frame(); // a thread of its own, gone after
+                    }
                     let mut out = Vec::with_capacity(items.len().div_ceil(threads));
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

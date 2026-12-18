@@ -193,6 +193,13 @@ until then, anything may change between commits.
 
 ### Changed
 
+- On Windows the threads of background land work (the parallel maps
+  run under `gen::as_background`) give way to the frame's: their
+  priority is below normal while they work. In fast flight over new
+  land the frame's thread had waited for the cores up to half a second
+  between frames; now at most 80 ms. Frames over 33 ms at 30 m/s: 6 to
+  8 instead of 16 to 25 in 600, the slowest 62 to 87 ms instead of 212
+  to 513.
 - A focus whose nearest land is not made yet waits up to half a second
   for the generating threads (`Stream::made_around`) instead of having
   it made on the simulation's thread in the middle of a tick, and the
