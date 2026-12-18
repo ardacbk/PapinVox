@@ -280,6 +280,23 @@ impl Stream {
         make_column(&self.far, &self.cache, cx, cz)
     }
 
+    /// Whether the land a focus at `at` (global cells) loads first is made
+    /// already: then [`Command::Focus`](crate::sim::Command::Focus) loads it
+    /// without making any on the simulation's thread.
+    pub fn made_around(&self, at: IVec3) -> bool {
+        let c = IVec2::new(at.x, at.z).div_euclid(IVec2::splat(CHUNK));
+        let r = half_chunks(LOAD_HALF_M);
+        let first = self
+            .offsets
+            .iter()
+            .filter(|&&(dx, dz)| dx.abs().max(dz.abs()) <= r)
+            .map(|&(dx, dz)| (c.x + dx, c.y + dz))
+            .filter(|&(x, z)| !self.in_home(x, z) && !self.columns.contains_key(&(x, z)))
+            .take(LOADS_PER_TICK);
+        let map = self.cache.map.lock().unwrap();
+        first.into_iter().all(|k| map.get(&k).is_some_and(|(rows, _)| rows.get().is_some()))
+    }
+
     pub(crate) fn ready(&self) -> bool {
         self.warming.as_ref().is_none_or(|h| h.is_finished())
     }
@@ -291,10 +308,14 @@ impl Stream {
             return;
         }
         let (far, cache) = (self.far.clone(), self.cache.clone());
+        // as the rest of the land made ahead: on the cores background work
+        // may use, so that the frame keeps its own
         self.warming = Some(std::thread::spawn(move || {
-            crate::gen::par_map_with_workers(&cold, 4, |&(x, z)| {
-                cache.get_or_make(&far, x, z);
-            });
+            crate::gen::as_background(crate::gen::Background::Ahead, || {
+                crate::gen::par_map_with_workers(&cold, 4, |&(x, z)| {
+                    cache.get_or_make(&far, x, z);
+                });
+            })
         }));
     }
 

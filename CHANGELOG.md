@@ -193,6 +193,13 @@ until then, anything may change between commits.
 
 ### Changed
 
+- A focus whose nearest land is not made yet waits up to half a second
+  for the generating threads (`Stream::made_around`) instead of having
+  it made on the simulation's thread in the middle of a tick, and the
+  next columns are made on the cores background work may use. In fast
+  flight (30 m/s) the slowest tick takes 25 ms instead of 100 to 300,
+  the slowest frame 80 to 100 ms instead of 290; riding at 12 m/s,
+  frames over 33 ms drop from 22-39 to 10-19 in 900.
 - The daylight on the sky probes under cover is found in a pass of its
   own (`cover_skylight`) instead of inside every probe's trace, whose
   registers it crowded: the sky probes over open land at 1080p take 0.7

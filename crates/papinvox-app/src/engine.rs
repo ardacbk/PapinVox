@@ -462,6 +462,9 @@ pub struct Engine {
     /// The eye's horizontal speed (cells/s, smoothed) and where it was
     /// last seen, to build the next window ahead of it.
     near_vel: Vec2,
+    /// Ticks the next [`Command::Focus`] has waited for its land to be made
+    /// (see [`Self::follow_land`]).
+    focus_wait: u32,
     near_seen: Option<(Vec3, std::time::Instant)>,
     /// When the window being built was started, and how long one took
     /// lately (seconds, smoothed).
@@ -541,6 +544,8 @@ const NEAR_SEND_S: f32 = 0.2;
 /// The land past the box is loaded round where the player was last this
 /// far away, metres (see [`papinvox_core::stream`]).
 const FOCUS_STEP_M: f32 = 2.0;
+/// Ticks a focus waits at most for its land to be made (half a second).
+const FOCUS_WAIT_TICKS: u32 = 30;
 
 /// The coarse levels over `world` (`size` cells from the origin), with the
 /// far land of the landscape `origin` around it when it has one, as the
@@ -676,6 +681,7 @@ impl Engine {
             near_missed: Vec::new(),
             near_old: None,
             near_vel: Vec2::ZERO,
+            focus_wait: 0,
             near_started: None,
             near_build_s: 0.0,
             tick_change: None,
@@ -1427,8 +1433,16 @@ impl Engine {
         let step = (FOCUS_STEP_M * m) as i32;
         let moved = st.focus().is_none_or(|f| IVec2::new(f.x - at.x, f.z - at.z).abs().max_element() >= step);
         let lead = (self.near_vel * NEAR_LEAD_S * 1.5).clamp_length_max(2.0 * NEAR_STEP_M * m);
-        st.prefetch(at + IVec3::new(lead.x as i32, 0, lead.y as i32));
-        if moved {
+        // A focus whose nearest land is not made yet has it made on the
+        // simulation's thread in the middle of a tick (179 ms once in fast
+        // flight): it waits a few ticks for the generating threads instead.
+        // The land under the player and the bodies loads all the same.
+        let waits = moved && self.focus_wait < FOCUS_WAIT_TICKS && !st.made_around(at);
+        st.prefetch(if waits { at } else { at + IVec3::new(lead.x as i32, 0, lead.y as i32) });
+        if waits {
+            self.focus_wait += 1;
+        } else if moved {
+            self.focus_wait = 0;
             self.sim.submit(Command::Focus { at });
         }
     }
