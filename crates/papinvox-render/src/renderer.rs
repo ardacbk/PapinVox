@@ -1044,7 +1044,7 @@ impl Renderer {
         let old = std::mem::replace(&mut self.near, self.near_pending.take().unwrap().0);
         self.near_spare = Some(old.buf);
         self.rebind(device);
-        self.effects.near_changed();
+        self.effects.near_changed(old.rows);
         self.reflect.land_changed();
         false
     }

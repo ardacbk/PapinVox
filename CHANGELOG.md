@@ -200,6 +200,10 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The far land in fine cells round the eye moving on no longer makes
+  the grass scan every column on it again: the columns the old window
+  reached keep their blades. Effect frames over 5 ms riding and
+  flying 39 down to 19 to 23 in 3,000.
 - The first frame after the camera jumps (a new start, a teleport) no
   longer takes 34 to 38 ms on a laptop GPU: the daylight under cover
   spreads 40 times then, and each time the same eighth of its points

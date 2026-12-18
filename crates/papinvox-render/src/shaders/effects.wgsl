@@ -37,6 +37,9 @@ struct FxParams {
     k: vec4<u32>,    // pusher count, scan margin, cache generation, refresh flags
     patch_lo: vec4<i32>,
     patch_hi: vec4<i32>,
+    // the far land in fine cells the last scan saw (cells), when it was replaced
+    kept_lo: vec4<i32>,
+    kept_hi: vec4<i32>,
     // things bending the grass aside: xyz grid-local, w = radius (cells)
     pushers: array<vec4<f32>, 16>,
 };
@@ -533,7 +536,14 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hi = F.patch_hi.xyz;
     let edited = x >= lo.x && x < hi.x && z >= lo.z && z < hi.z;
     let wet = old.y != GRASS_EMPTY && root_wet(x, bitcast<i32>(old.y), z, near);
-    if (!edited && !wet && (old.w >> 2u) == F.k.z - 1u && all(old.xz == coord) && (!near || (F.k.w & 2u) == 0u)) {
+    // The far land in fine cells was replaced: the same land where the old
+    // one reached this column (a brick in from its edge, for the shore
+    // tests) over the same rows (the scan reads no others).
+    let o = P.lod[0].xyz;
+    let top = o.y + P.lod[1].y * 8;
+    let kept = x >= F.kept_lo.x + 8 && x < F.kept_hi.x - 8 && z >= F.kept_lo.z + 8 && z < F.kept_hi.z - 8
+        && max(F.kept_lo.y, F.g.w) == max(o.y, F.g.w) && min(F.kept_hi.y, F.g.y + 2) == min(top, F.g.y + 2);
+    if (!edited && !wet && (old.w >> 2u) == F.k.z - 1u && all(old.xz == coord) && (!near || (F.k.w & 2u) == 0u || kept)) {
         var lit = old.w & 3u;
         if (old.y != GRASS_EMPTY) {
             let root = vec3<f32>(base.x, f32(bitcast<i32>(old.y)), base.y);

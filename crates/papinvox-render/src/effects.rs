@@ -42,6 +42,9 @@ struct GrassChanges {
     all: bool,
     sun: bool,
     near: bool,
+    /// The far land in fine cells the last scan saw (low and high corner,
+    /// cells), when `near`: the columns inside it keep what it found there.
+    kept_near: Option<(IVec3, IVec3)>,
 }
 
 impl GrassChanges {
@@ -81,6 +84,10 @@ struct FxParams {
     k: [u32; 4],
     patch_lo: [i32; 4],
     patch_hi: [i32; 4],
+    /// The far land in fine cells the last scan saw (cells; empty: none),
+    /// read when the refresh flags say it was replaced.
+    kept_lo: [i32; 4],
+    kept_hi: [i32; 4],
     /// what bends the grass aside: xyz (grid-local cells), w = radius (cells)
     pushers: [[f32; 4]; MAX_PUSHERS],
 }
@@ -386,7 +393,18 @@ impl Effects {
         self.terrain_changed_as(TerrainChange::Unknown);
     }
 
-    pub(crate) fn near_changed(&mut self) {
+    /// The far land in fine cells round the eye was replaced; `old` its
+    /// rows before (see `lod::NearRes::rows`). The land is the same where
+    /// the two overlap: only the columns the old one did not reach are
+    /// scanned again (all of them took 6 to 9 ms riding at 12 m/s).
+    pub(crate) fn near_changed(&mut self, old: Option<[[i32; 4]; 3]>) {
+        if !self.changes.near {
+            // the land the last scan saw: later ones are never scanned
+            self.changes.kept_near = old.map(|r| {
+                let lo = IVec3::new(r[0][0], r[0][1], r[0][2]);
+                (lo, lo + IVec3::new(r[1][0], r[1][1], r[1][2]) * 8)
+            });
+        }
         self.grass_dirty = true;
         self.changes.near = true;
     }
@@ -488,6 +506,8 @@ impl Effects {
             k: [self.pushers.len().min(MAX_PUSHERS) as u32, margin.ceil() as u32, self.generation, flags],
             patch_lo: lo.extend(0).to_array(),
             patch_hi: hi.extend(0).to_array(),
+            kept_lo: self.changes.kept_near.map_or([0; 4], |k| k.0.extend(0).to_array()),
+            kept_hi: self.changes.kept_near.map_or([0; 4], |k| k.1.extend(0).to_array()),
             pushers: {
                 let mut a = [[0.0; 4]; MAX_PUSHERS];
                 for (d, s) in a.iter_mut().zip(&self.pushers) {
@@ -721,6 +741,62 @@ mod tests {
                 assert_eq!(p[1], if home(p) { low } else { high } as f32, "a blade at {p:?} on scan {step}");
             }
         }
+    }
+
+    /// The far land in fine cells replaced by a window moved along the same
+    /// land keeps the blades it already had there: the scan after equals a
+    /// full one, and only the columns the old window did not reach are
+    /// looked at again.
+    #[test]
+    fn moved_near_land_keeps_its_blades() {
+        let Ok((device, queue, _)) = crate::probe::headless_device() else {
+            eprintln!("no GPU adapter for the grass scan");
+            return;
+        };
+        let size = IVec3::new(128, 64, 128);
+        let mut world = World::with_chunks(size / papinvox_core::world::CHUNK);
+        world.fill_box(IVec3::ZERO, IVec3::new(size.x, 8, size.z), ids::GRASS);
+        let grid = GpuGrid::from_world(&world, IVec3::ZERO, size / papinvox_core::world::BRICK);
+        let half = grass_columns(papinvox_core::res()) as i32 * (papinvox_core::res() / 2).max(1);
+        let near = |x| papinvox_core::lod::near_level(size, &Plain(20), glam::IVec2::new(x, 64), half, 4, None, None).unwrap();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("grass test"),
+            size: wgpu::Extent3d { width: 96, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        renderer.set_lod(&device, &queue, Some(&papinvox_core::lod::Lod::default()));
+        renderer.set_near(&device, &queue, Some(&near(64)));
+        let cam = Camera::look_at(Vec3::new(60., 40., 44.), Vec3::new(60., 8., 60.), 65.);
+        let settings = FrameSettings::default();
+        renderer.render(&device, &queue, &view, &cam, 1.5, &settings, 0);
+        let (first, _) = blades(&renderer.effects, &device, &queue);
+        let outside = |b: &[u32; 4]| {
+            let [x, z] = [b[0], b[2]].map(f32::from_bits);
+            x < 0. || z < 0. || x >= size.x as f32 || z >= size.z as f32
+        };
+        assert!(first.iter().filter(|b| outside(b)).count() > 1000);
+        renderer.set_near(&device, &queue, Some(&near(64 + 48)));
+        // the scan waits a few frames after the land changes
+        for frame in 1..10 {
+            renderer.render(&device, &queue, &view, &cam, 1.5, &settings, frame);
+        }
+        let (moved, refreshed) = blades(&renderer.effects, &device, &queue);
+        renderer.effects.terrain_changed();
+        for frame in 10..20 {
+            renderer.render(&device, &queue, &view, &cam, 1.5, &settings, frame);
+        }
+        let (full, jobs) = blades(&renderer.effects, &device, &queue);
+        assert_eq!(moved.len(), full.len());
+        assert!(moved == full, "the grass on the moved near land differs from a full scan");
+        assert!(refreshed * 2 < jobs, "{refreshed} of {jobs} blades looked at again");
     }
 
     /// Water that settled a cell above the grass (a thin gap of air between
