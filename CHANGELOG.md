@@ -200,6 +200,10 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The grass scans every column again once the eye has climbed or
+  dropped 6 m instead of 3, and reaches 14 m over where its rows were
+  set instead of 8: full grass scans in a ride over hills 13 down to 6,
+  the slowest effect frame walking 9.4 down to 4.4 ms.
 - The far land in fine cells round the eye moving on no longer makes
   the grass scan every column on it again: the columns the old window
   reached keep their blades. Effect frames over 5 ms riding and

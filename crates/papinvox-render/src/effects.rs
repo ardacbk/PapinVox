@@ -27,6 +27,12 @@ const GRASS_DRAW_ARGS: [u32; 10] = [BLADE_VERTS, 0, 0, 0, 18, 0, BLADE_VERTS, 0,
 /// Grass radius around the camera, metres.
 pub(crate) const GRASS_RADIUS_M: f32 = 18.0;
 const GRASS_RESCAN_M: f32 = 1.5;
+/// The rows scanned stay put until the eye has climbed or dropped this far
+/// (metres): moving them scans every column again (a slope walked up or a
+/// hill flown over). Over the eye the scan reaches `GRASS_UP_M` from where
+/// they were set, so at least this much less.
+const GRASS_RESCAN_Y_M: f32 = 6.0;
+const GRASS_UP_M: f32 = 14.0;
 
 /// The scan grid is stable in world space. Its tail allocation has one
 /// cache record per column, indexed modulo this width in both directions.
@@ -475,7 +481,7 @@ impl Effects {
         self.frames_since_scan = self.frames_since_scan.saturating_add(1);
         let moved = self.grass_at.is_none_or(|at| {
             let d = cam - at;
-            Vec3::new(d.x, 0.0, d.z).length() > GRASS_RESCAN_M * cpm || d.y.abs() > 3.0 * cpm
+            Vec3::new(d.x, 0.0, d.z).length() > GRASS_RESCAN_M * cpm || d.y.abs() > GRASS_RESCAN_Y_M * cpm
         });
         let scan = grass && (moved || self.grass_now || (self.grass_dirty && self.frames_since_scan >= 6) || (self.grass_wet && self.frames_since_scan >= 30));
         let margin = GRASS_RESCAN_M * cpm;
@@ -483,7 +489,7 @@ impl Effects {
         let n = grass_columns(res);
         // Keep the vertical interval fixed between height changes, so
         // cached columns and newly exposed ones scan exactly the same rows.
-        let last = self.grass_at.filter(|a| (a.y - cam.y).abs() <= 3.0 * cpm);
+        let last = self.grass_at.filter(|a| (a.y - cam.y).abs() <= GRASS_RESCAN_Y_M * cpm);
         let y = last.map_or(cam.y, |at| at.y);
         if scan {
             // Only entries touched in the immediately preceding scan can
@@ -501,7 +507,7 @@ impl Effects {
             a: [dt, time, 9.81 * cpm, cpm],
             b: [self.head, self.pending_n, self.pending.len() as u32, PARTICLE_CAP],
             c: [frame.wrapping_mul(2654435761), GRASS_CAP, n, spacing as u32],
-            g: [low(cam.x), (y + 8.0 * cpm) as i32, low(cam.z), (y - 30.0 * cpm) as i32],
+            g: [low(cam.x), (y + GRASS_UP_M * cpm) as i32, low(cam.z), (y - 30.0 * cpm) as i32],
             h: [cam.x, cam.y, cam.z, if grass { radius } else { 0.0 }],
             k: [self.pushers.len().min(MAX_PUSHERS) as u32, margin.ceil() as u32, self.generation, flags],
             patch_lo: lo.extend(0).to_array(),
