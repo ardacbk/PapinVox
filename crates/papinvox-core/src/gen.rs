@@ -918,10 +918,13 @@ thread_local! {
 
 /// Run `f` as background work of kind `kind`: the parallel maps it starts
 /// take their share of the cores by priority (see [`Background`]), and
-/// the calling thread gives way to the frame's meanwhile.
+/// the calling thread gives way to the frame's meanwhile. Not the land
+/// the simulation loads next, which a tick waits for: below normal it
+/// held back 113 to 320 ticks in 600 frames of fast flight instead of 51
+/// to 128.
 pub fn as_background<R>(kind: Background, f: impl FnOnce() -> R) -> R {
     let before = BACKGROUND.replace(Some(kind));
-    let priority = yield_to_frame();
+    let priority = if kind == Background::Ahead { None } else { yield_to_frame() };
     let r = f();
     restore_priority(priority);
     BACKGROUND.set(before);
@@ -1071,7 +1074,7 @@ pub(crate) fn par_map_with_workers<T: Sync, U: Send>(items: &[T], workers: usize
         let handles: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(move || {
-                    if prio.is_some() {
+                    if prio.is_some_and(|p| p != Background::Ahead) {
                         yield_to_frame(); // a thread of its own, gone after
                     }
                     let mut out = Vec::with_capacity(items.len().div_ceil(threads));
