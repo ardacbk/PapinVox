@@ -8,6 +8,13 @@ until then, anything may change between commits.
 
 ### Added
 
+- `gen::frame_thread`: the thread that draws the frames and steps the
+  simulation runs above normal priority on Windows; `run_engine` and
+  `run_loading` call it. In flight at 30 m/s over new land it had
+  waited for a core 1.4 to 1.6 s in all over 1,500 frames (up to
+  275 ms at once): now not at all. Frames over 33 ms at 30 m/s 1 to 7
+  instead of 44 to 50 in 600, the 99th percentile 18 to 35 ms instead
+  of 74; the simulation keeps 75 ticks a second there instead of 60.
 - Natural caves (`caves` module, `GenParams::caves`, off by default):
   winding tunnels two to three metres across under land three metres or
   more over the water, with two metres of rock over them except where a

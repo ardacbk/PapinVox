@@ -977,6 +977,25 @@ fn yield_to_frame() -> Option<i32> {
     None
 }
 
+/// Make the calling thread the one that draws the frames and steps the
+/// simulation: above normal priority on Windows (elsewhere nothing), so
+/// that the land made on the other cores never makes it wait for a core.
+/// At normal priority, in flight at 30 m/s over new land, it waited 1.4
+/// to 1.6 s in all over 1,500 frames, up to 275 ms at once, and the
+/// simulation kept 60 ticks a second; above normal it does not wait, and
+/// keeps 77. The thread mostly sleeps waiting for the display, so the
+/// other cores lose little.
+pub fn frame_thread() {
+    #[cfg(windows)]
+    {
+        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+        // SAFETY: as in `yield_to_frame`
+        unsafe {
+            thread_priority::SetThreadPriority(thread_priority::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+}
+
 /// Give the calling thread back the priority [`yield_to_frame`] took.
 fn restore_priority(was: Option<i32>) {
     #[cfg(windows)]

@@ -288,6 +288,7 @@ pub fn run<G: Game, S: Into<Start>>(config: Config, world: impl FnOnce() -> S, g
 /// Run `game` on an engine built beforehand (the resolution must already be
 /// set and `config.res` is not used; neither is `config.on_foot`).
 pub fn run_engine<G: Game>(config: Config, engine: Engine, game: G) -> Result<(), String> {
+    papinvox_core::gen::frame_thread();
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut runner = Runner::new(config, engine, game);
@@ -300,6 +301,7 @@ pub fn run_engine<G: Game>(config: Config, engine: Engine, game: G) -> Result<()
 /// world at 2.5 cm takes seconds to generate), then while the first view
 /// is built. The resolution must be set before.
 pub fn run_loading<G: Game + Send>(config: Config, make: impl FnOnce() -> Result<(Engine, G), String> + Send + 'static) -> Result<(), String> {
+    papinvox_core::gen::frame_thread();
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut boot = Boot {
