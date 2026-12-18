@@ -6,45 +6,6 @@ const REACH_M: f32 = 3.7;
 /// Ticks between blows: a quick chop, then a wide swing.
 const PACE: [u64; 2] = [18, 28];
 
-/// How the blade is held: the tilt of the cut from level, in degrees, set
-/// by the player. Level fells a standing trunk; upright cuts a log lying
-/// across the view. The plane leans to the right for positive angles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct Blade(pub i32);
-
-impl Blade {
-    /// One turn of the wheel or the brush keys.
-    pub const STEP: i32 = 15;
-
-    /// Tilt one step further, or back: -75 to 90, upright being one way
-    /// whichever side it is turned from.
-    pub fn turn(self, forward: bool) -> Blade {
-        let d = self.0 + if forward { Self::STEP } else { -Self::STEP };
-        Blade((d + 90 - Self::STEP).rem_euclid(180) - 90 + Self::STEP)
-    }
-
-    pub fn degrees(self) -> i32 {
-        self.0
-    }
-
-    /// Normal of the cut: up tilted towards the horizontal right of the view.
-    pub fn normal(self, right: Vec3) -> Vec3 {
-        let right = right.with_y(0.).normalize_or(Vec3::X);
-        let a = (self.0 as f32).to_radians();
-        Vec3::Y * a.cos() + right * a.sin()
-    }
-
-    /// The line of the edge for a swing along `forward`: it lies in the
-    /// plane of the cut, across the swing. A swing square to the plane
-    /// goes in as the view would, levelled.
-    pub fn edge(self, forward: Vec3, right: Vec3) -> Vec3 {
-        let n = self.normal(right);
-        let swing = forward - n * forward.dot(n);
-        let swing = if swing.length() > 0.2 { swing } else { Vec3::Y.cross(right.with_y(0.).normalize_or(Vec3::X)) };
-        n.cross(swing).normalize_or_zero()
-    }
-}
-
 /// Wood within the swing: a cell of the world, or of a body in its frame.
 pub(in crate::engine) struct Timber {
     body: Option<usize>,
@@ -113,18 +74,6 @@ impl Engine {
         timber(hit.material).then_some(hit)
     }
 
-    /// The line of the blade in the world.
-    pub(in crate::engine) fn blade_edge(&self) -> Vec3 {
-        let (forward, right, _) = self.camera.basis();
-        self.field.blade.edge(forward, right)
-    }
-
-    /// Turn the blade a step and say how it is held.
-    pub(in crate::engine) fn turn_blade(&mut self, forward: bool) {
-        self.field.blade = self.field.blade.turn(forward);
-        self.status = format!("{} {}\u{b0}", self.ui_text("Axe angle"), self.field.blade.degrees());
-    }
-
     pub(super) fn swing_axe(&mut self, heavy: bool) {
         // Clicking fast does not swing faster than holding.
         let now = self.sim.tick;
@@ -136,10 +85,9 @@ impl Engine {
         self.last_edit_tick = (now + pace).saturating_sub(Tool::Axe.repeat_delay(0));
         self.field.swing = Some(now);
         let aim = |v: Vec3| (v * 64.).round().as_ivec3();
-        let edge = self.blade_edge();
-        // A blade square to the swing goes in levelled, so the blow travels
-        // in the plane of the cut.
-        let forward = edge.cross(self.field.blade.normal(self.camera.basis().1));
+        // The core cuts across the grain of what it meets: a standing trunk
+        // level, a lying log through.
+        let forward = self.camera.forward();
         let bite = Self::bite(heavy);
         let Some(wood) = self.timber_ahead() else {
             self.status = "Reach a trunk, log or hull".into();
@@ -147,8 +95,8 @@ impl Engine {
         };
         if let Some(i) = wood.body {
             let b = &self.sim.bodies[i];
-            let (dir, edge) = (aim(b.rot.inverse() * forward), aim(b.rot.inverse() * edge));
-            self.sim.submit(Command::Hew { body: b.id, local: wood.cell, dir, edge, bite });
+            let dir = aim(b.rot.inverse() * forward);
+            self.sim.submit(Command::Hew { body: b.id, local: wood.cell, dir, bite });
             self.chips(wood.at, wood.material, heavy);
             return;
         }
@@ -158,7 +106,7 @@ impl Engine {
             return;
         }
         let id = self.next_op();
-        let mode = Stroke::Hew { dir: aim(forward), edge: aim(edge) };
+        let mode = Stroke::Hew { dir: aim(forward) };
         self.sim.submit(Command::Stroke { op_id: id, at: wood.cell, radius: bite, mode });
         self.field.pending.push(Pending { id, at: wood.cell, radius: bite, material: wood.material, mode });
     }

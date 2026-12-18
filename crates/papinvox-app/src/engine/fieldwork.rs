@@ -100,8 +100,6 @@ pub(super) struct FieldKit {
     felled: bool,
     /// Tick of that blow.
     fell: u64,
-    /// How the axe's blade is held.
-    pub(in crate::engine) blade: axe::Blade,
     launched: Option<u64>,
     seat: Option<watercraft::Seat>,
     pub(super) props: Vec<VoxelBody>,
@@ -154,7 +152,6 @@ impl Default for FieldKit {
             pen: None,
             felled: false,
             fell: 0,
-            blade: axe::Blade::default(),
             launched: None,
             seat: None,
             props: vec![],
@@ -350,7 +347,7 @@ impl Engine {
         match self.menu.tool {
             Tool::Modules => self.build_event(BuildEvent::Scroll(step)),
             Tool::Sculpt => self.controls.brush = (self.controls.brush + step * res()).clamp(res(), 8 * res()),
-            Tool::Earth | Tool::Level | Tool::Trail => f.radius_dm = (f.radius_dm + step).clamp(2, 10),
+            Tool::Earth | Tool::Level | Tool::Shovel | Tool::Trail => f.radius_dm = (f.radius_dm + step).clamp(2, 10),
             Tool::Grove => f.planted = (f.planted as i32 + step).rem_euclid(construction::TREES.len() as i32) as usize,
             Tool::Garden => f.flower = (f.flower as i32 + step).rem_euclid(construction::FLOWERS.len() as i32) as usize,
             Tool::Bridge => f.rails = !f.rails,
@@ -360,8 +357,7 @@ impl Engine {
                     *length = (*length - wheel * 0.45).clamp(0.9, 18.0);
                 }
             }
-            Tool::Axe => self.turn_blade(step > 0),
-            Tool::Beacon | Tool::Hook | Tool::Lantern => {}
+            Tool::Axe | Tool::Beacon | Tool::Hook | Tool::Lantern => {}
             _ => return false,
         }
         true
@@ -377,7 +373,7 @@ impl Engine {
         match tool {
             Tool::Modules => self.build_event(BuildEvent::Apply(left)),
             Tool::Axe => self.swing_axe(!left),
-            Tool::Earth | Tool::Level | Tool::Trail => self.aim_stroke(left),
+            Tool::Earth | Tool::Level | Tool::Shovel | Tool::Trail => self.aim_stroke(left),
             Tool::Skiff => self.skiff(left),
             Tool::Rope => self.tether(left),
             Tool::Hook => self.grapple(left),
@@ -393,6 +389,7 @@ impl Engine {
         match self.menu.tool {
             Tool::Trail => (if left { Stroke::Trail } else { Stroke::Turf }, radius),
             Tool::Level => (Stroke::Level, if left { radius } else { radius / 2 }),
+            Tool::Shovel => (if left { Stroke::Scoop } else { Stroke::Heap }, radius),
             _ => (if left { Stroke::Hollow } else { Stroke::Raise }, radius),
         }
     }
@@ -432,6 +429,17 @@ impl Engine {
         };
         h.cell = at;
         h.material = self.site_material(at);
+        if mode == Stroke::Scoop && !papinvox_core::field::loose(h.material) {
+            self.status = "Too hard for the shovel: dig rock with Sculpt".into();
+            return;
+        }
+        if mode == Stroke::Heap {
+            // a mound about a third as high as it is wide
+            let cells = (std::f32::consts::PI / 3.0 * (radius as f32).powi(3)) as u64;
+            if !self.supplied(&[(papinvox_core::material::ids::DIRT, cells)]) {
+                return;
+            }
+        }
         if mode.moves_soil() && self.in_earth_bank(h.cell, radius, mode) {
             self.status = "Step away from the moving ground".into();
             return;
@@ -489,7 +497,13 @@ impl Engine {
                 self.history.push(p.id);
                 self.stroke_fx(p.at.as_vec3() + Vec3::splat(0.5), p.radius, p.mode, p.material);
             } else if p.mode.moves_soil() {
-                self.status = if p.mode == Stroke::Level { "No uneven ground in reach" } else { "Need free space for the bank" }.into();
+                self.status = match p.mode {
+                    Stroke::Level => "No uneven ground in reach",
+                    Stroke::Scoop => "Too hard for the shovel: dig rock with Sculpt",
+                    Stroke::Heap => "No room for a heap",
+                    _ => "Need free space for the bank",
+                }
+                .into();
             }
         }
         self.follow_skiff();

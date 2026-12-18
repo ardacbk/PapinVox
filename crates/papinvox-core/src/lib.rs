@@ -23,6 +23,7 @@
 pub mod body;
 pub mod body_cells;
 pub mod cache;
+pub mod caves;
 pub mod effects;
 pub mod fall;
 pub mod far;

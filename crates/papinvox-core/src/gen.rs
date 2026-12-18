@@ -9,7 +9,7 @@ use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, EditShape, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::{IVec2, IVec3};
 
-pub const GENERATOR_VERSION: u32 = 11; // v11: Silver Vale. v10: Wildwood. v9: Ember Gorge, earlier scenes unchanged; v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
+pub const GENERATOR_VERSION: u32 = 12; // v12: optional caves ([`GenParams::caves`]), stored in saves, other cells unchanged. v11: Silver Vale. v10: Wildwood. v9: Ember Gorge, earlier scenes unchanged; v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -26,6 +26,10 @@ pub struct GenParams {
     pub bridge: bool,
     /// Which world to build: the default landscape or the acceptance scene.
     pub scene: Scene,
+    /// Winding tunnels through the rock that open here and there in a
+    /// hillside ([`crate::caves`]), in the built-in landscapes. Off by
+    /// default, so older worlds keep their ground.
+    pub caves: bool,
 }
 
 /// Generated world kind. Saves store it, so a checkpoint regenerates the
@@ -210,6 +214,12 @@ pub fn chunk_from_fn<C>(c: IVec3, brick: impl Fn(IVec3) -> BrickFill<C>, cell: i
 }
 
 impl Scene {
+    /// Whether the scene's ground can hold caves ([`GenParams::caves`]):
+    /// the landscapes, not the made scenes.
+    pub fn has_caves(self) -> bool {
+        matches!(self, Self::Landscape | Self::Highlands | Self::Gorge | Self::Wildwood | Self::Vale)
+    }
+
     /// Scenes sharing the woodland river, vegetation and rock rules.
     pub fn woodland(self) -> bool {
         matches!(self, Self::Wildwood | Self::Vale)
@@ -285,7 +295,7 @@ impl AcceptanceLayout {
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { seed: 1337, chunks: IVec3::new(20, 10, 20), water_level: 96, res: 1, trees: true, bridge: true, scene: Scene::Landscape }
+        Self { seed: 1337, chunks: IVec3::new(20, 10, 20), water_level: 96, res: 1, trees: true, bridge: true, scene: Scene::Landscape, caves: false }
     }
 }
 
@@ -309,7 +319,7 @@ impl GenParams {
     /// A world of `chunks` made by a registered generator's `scene` (see
     /// [`register_generator`]), at `res` cells per 10 cm.
     pub fn custom(scene: Scene, seed: u32, chunks: IVec3, res: i32) -> Self {
-        Self { seed, chunks, res, trees: false, bridge: false, scene, water_level: 0 }
+        Self { seed, chunks, res, trees: false, bridge: false, scene, water_level: 0, caves: false }
     }
 
     /// The specimen row at `res`: 18 trees 7–13 m apart on flat ground, 12.8 m
@@ -747,6 +757,16 @@ fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
     if base.y >= heights.top.max(p.wl()) {
         return chunk; // all air
     }
+    if let Some(caves) = crate::caves::Caves::new(p).filter(|_| p.scene.has_caves()) {
+        chunk = plain_chunk(p, base, heights);
+        caves.carve(c, |lx, lz| heights.surface[lz as usize][lx as usize].0, &mut chunk);
+        return chunk;
+    }
+    plain_chunk(p, base, heights)
+}
+
+fn plain_chunk(p: &GenParams, base: IVec3, heights: &Heights) -> Chunk {
+    let mut chunk = Chunk::default();
     for bz in 0..4 {
         for by in 0..4 {
             for bx in 0..4 {

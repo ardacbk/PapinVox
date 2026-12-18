@@ -243,9 +243,6 @@ impl Engine {
                 self.clipboard = Some(std::sync::Arc::new(turned));
                 self.status = self.ui_text(status).into();
             }
-            action::BRUSH_SMALLER | action::BRUSH_LARGER if c.editing && self.tool() == Tool::Axe => {
-                self.turn_blade(id == action::BRUSH_LARGER);
-            }
             action::BRUSH_SMALLER if c.editing => {
                 self.controls.brush = (self.controls.brush - 1).max(if self.controls.sculpting { papinvox_core::res() } else { 0 })
             }

@@ -28,13 +28,17 @@ pub enum Stroke {
     Trail,
     /// Cover exposed terrain with turf.
     Turf,
+    /// Dig a round scoop of loose soil (earth, sand, gravel, snow), not
+    /// rock: a shovel's bite, taken away.
+    Scoop,
+    /// Heap earth into a low round mound: a shovelful put down.
+    Heap,
     /// Offset the connected surface along a signed unit grid axis.
     Sculpt { normal: IVec3, cut: bool },
     /// One axe blow along `dir`, as deep as the radius at most. The piece
-    /// breaks once too little of its section is left. `edge` is the line
-    /// of the blade: the cut runs in the plane of `dir` and `edge`, snapped
-    /// to the grid. Zero: across the grain of the wood that is hit.
-    Hew { dir: IVec3, edge: IVec3 },
+    /// breaks once too little of its section is left. The cut runs across
+    /// the grain of the wood that is hit.
+    Hew { dir: IVec3 },
     /// Draw the brush from the aimed cell to `to` (relative to it), adding
     /// ground or boring through it.
     Sweep { to: IVec3, cut: bool },
@@ -43,8 +47,7 @@ pub enum Stroke {
 impl Stroke {
     pub(crate) fn name(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Hew { dir, edge } if edge == IVec3::ZERO => return format!("hew:{}:{}:{}", dir.x, dir.y, dir.z).into(),
-            Self::Hew { dir, edge } => return format!("hew:{}:{}:{}:{}:{}:{}", dir.x, dir.y, dir.z, edge.x, edge.y, edge.z).into(),
+            Self::Hew { dir } => return format!("hew:{}:{}:{}", dir.x, dir.y, dir.z).into(),
             Self::Sweep { to, cut } => return format!("{}:{}:{}:{}", if cut { "bore" } else { "draw" }, to.x, to.y, to.z).into(),
             Self::Hollow => "hollow",
             Self::Raise => "raise",
@@ -52,6 +55,8 @@ impl Stroke {
             Self::Chop => "chop",
             Self::Trail => "trail",
             Self::Turf => "turf",
+            Self::Scoop => "scoop",
+            Self::Heap => "heap",
             Self::Sculpt { normal, cut } => FACES.iter().position(|&v| v == normal).map_or("invalid", |i| if cut { CUT[i] } else { GROW[i] }),
         }
         .into()
@@ -64,8 +69,9 @@ impl Stroke {
             if verb == "hew" {
                 let rest: Vec<Option<i32>> = n.collect();
                 return match rest[..] {
-                    [] => Some(Self::Hew { dir: v, edge: IVec3::ZERO }),
-                    [Some(x), Some(y), Some(z)] => Some(Self::Hew { dir: v, edge: IVec3::new(x, y, z) }),
+                    // a blade line written by older versions is read and
+                    // dropped: every blow cuts across the grain
+                    [] | [Some(_), Some(_), Some(_)] => Some(Self::Hew { dir: v }),
                     _ => None,
                 };
             }
@@ -80,13 +86,18 @@ impl Stroke {
                 return Some(Self::Sculpt { normal: FACES[i], cut });
             }
         }
-        [Self::Hollow, Self::Raise, Self::Level, Self::Chop, Self::Trail, Self::Turf].into_iter().find(|v| v.name() == s)
+        [Self::Hollow, Self::Raise, Self::Level, Self::Chop, Self::Trail, Self::Turf, Self::Scoop, Self::Heap].into_iter().find(|v| v.name() == s)
     }
 
     /// Whether a stroke transfers existing material between columns.
     pub fn moves_soil(self) -> bool {
-        matches!(self, Self::Hollow | Self::Raise | Self::Level)
+        matches!(self, Self::Hollow | Self::Raise | Self::Level | Self::Scoop | Self::Heap)
     }
+}
+
+/// Ground a shovel goes into: soil and what lies loose on it, not rock.
+pub fn loose(m: MaterialId) -> bool {
+    matches!(m, DIRT | GRASS | SAND | GRAVEL | MOSS | PATH | SNOW)
 }
 
 /// Soil, natural outcrops and their cover. Timber and masonry stay put.
@@ -440,7 +451,7 @@ fn earth(world: &Patch<'_>, at: IVec3, r: i32, mode: Stroke, plants: bool) -> Wr
                 let t = i64::from(d - r * r);
                 ((4 * i64::from(r) * t * (w - t) + w * w / 2) / (w * w)) as i32
             };
-            if mode == Stroke::Hollow {
+            if matches!(mode, Stroke::Hollow | Stroke::Scoop) {
                 profile
             } else {
                 -profile
@@ -448,7 +459,8 @@ fn earth(world: &Patch<'_>, at: IVec3, r: i32, mode: Stroke, plants: bool) -> Wr
         };
         if delta < 0 {
             let mut n = 0;
-            while n < -delta && terrain(world.material(top - IVec3::Y * n)) {
+            let takes = |m| if mode == Stroke::Scoop { loose(m) } else { terrain(m) };
+            while n < -delta && takes(world.material(top - IVec3::Y * n)) {
                 n += 1;
             }
             if plants && wildflower(world.material(top + IVec3::Y)) {
@@ -466,6 +478,23 @@ fn earth(world: &Patch<'_>, at: IVec3, r: i32, mode: Stroke, plants: bool) -> Wr
             }
             target.push(top + IVec3::Y, n);
         }
+    }
+    // A scoop is taken away and a heap brought: nothing to balance. The
+    // flowers on a scoop go with it.
+    if mode == Stroke::Scoop {
+        for &(top, n) in &source.columns {
+            writes.extend((0..n).map(|i| (top - IVec3::Y * i, AIR)));
+            if wildflower(world.material(top + IVec3::Y)) {
+                writes.push((top + IVec3::Y, AIR));
+            }
+        }
+        return writes;
+    }
+    if mode == Stroke::Heap {
+        for &(foot, n) in &target.columns {
+            writes.extend((0..n).map(|i| (foot + IVec3::Y * i, DIRT)));
+        }
+        return writes;
     }
     // An obstructed flower at the very edge must not leave spires under
     // every other flower in the bowl. Exclude just its roots and balance
@@ -714,8 +743,8 @@ pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, 
         }
         Stroke::Sweep { .. } => vec![],
         Stroke::Chop => notch(world, at, radius),
-        Stroke::Hew { dir, edge } => {
-            let (writes, through) = hew::standing(world, at, dir, edge, radius);
+        Stroke::Hew { dir } => {
+            let (writes, through) = hew::standing(world, at, dir, radius);
             broke = through;
             writes
         }
@@ -858,6 +887,35 @@ mod tests {
         }
         assert_eq!(sim.world.material_counts(), before);
         assert!(sim.bodies.is_empty());
+    }
+
+    /// A scoop takes loose soil away and stops at rock; a heap puts earth
+    /// down in a mound. Neither moves anything elsewhere, and both undo.
+    #[test]
+    fn a_scoop_takes_soil_but_not_rock_and_a_heap_puts_it_back() {
+        let mut world = flat();
+        world.fill_box(IVec3::new(0, 0, 0), IVec3::new(64, 15, 64), STONE);
+        let before = world.material_counts();
+        let mut sim = Sim::new(world);
+        let at = IVec3::new(32, 17, 32);
+        sim.submit(Command::Stroke { op_id: 1, at, radius: 8, mode: Stroke::Scoop });
+        sim.step();
+        assert_eq!(top(&sim.world, 32, 32), 14, "down to the rock and no further");
+        assert_eq!(top(&sim.world, 44, 32), 17, "nothing past the scoop");
+        let after = sim.world.material_counts();
+        assert_eq!(after[&STONE], before[&STONE], "no rock taken");
+        let dug = before[&DIRT] - after[&DIRT];
+        assert!(dug > 20, "{dug} cells of earth dug");
+        sim.submit(Command::Undo { op_id: 2, target: 1 });
+        sim.step();
+        assert_eq!(sim.world.material_counts(), before);
+        sim.submit(Command::Stroke { op_id: 3, at, radius: 8, mode: Stroke::Heap });
+        sim.step();
+        assert!(top(&sim.world, 32, 32) >= 20, "a mound: {}", top(&sim.world, 32, 32));
+        assert_eq!(top(&sim.world, 44, 32), 17);
+        assert_eq!(sim.world.material(IVec3::new(32, 18, 32)), DIRT);
+        assert_eq!(Stroke::parse("scoop"), Some(Stroke::Scoop));
+        assert_eq!(Stroke::parse(&Stroke::Heap.name()), Some(Stroke::Heap));
     }
 
     #[test]
@@ -1004,10 +1062,11 @@ mod tests {
             Stroke::Chop,
             Stroke::Trail,
             Stroke::Turf,
+            Stroke::Scoop,
+            Stroke::Heap,
             Stroke::Sculpt { normal: IVec3::Y, cut: false },
             Stroke::Sculpt { normal: IVec3::NEG_Z, cut: true },
-            Stroke::Hew { dir: IVec3::new(40, -50, -3), edge: IVec3::ZERO },
-            Stroke::Hew { dir: IVec3::new(40, -50, -3), edge: IVec3::new(0, 64, 1) },
+            Stroke::Hew { dir: IVec3::new(40, -50, -3) },
         ]
         .into_iter()
         .enumerate()

@@ -59,6 +59,19 @@ fn model(tool: Tool, out: bool) -> Vec<VoxelBody> {
                 ],
             );
         }
+        Tool::Shovel => {
+            // an ash handle with a crossed grip, a broad iron-grey blade
+            make(
+                [10, 32, 4],
+                &[
+                    ([4, 9, 1], [6, 29, 3], LOG),
+                    ([2, 29, 1], [8, 31, 3], PLANKS),
+                    ([4, 6, 1], [6, 9, 3], CHAR),
+                    ([1, 0, 1], [9, 7, 2], STONE),
+                    ([2, 7, 1], [8, 8, 2], GRAVEL),
+                ],
+            );
+        }
         Tool::Level | Tool::Trail => {
             make(
                 [10, 32, 4],
@@ -180,7 +193,8 @@ impl Engine {
         } else if self.aboard() {
             Some(Tool::Skiff)
         } else {
-            matches!(tool, Tool::Axe | Tool::Level | Tool::Trail | Tool::Lantern | Tool::Glow | Tool::Earth | Tool::Hook | Tool::Rope).then_some(tool)
+            matches!(tool, Tool::Axe | Tool::Level | Tool::Shovel | Tool::Trail | Tool::Lantern | Tool::Glow | Tool::Earth | Tool::Hook | Tool::Rope)
+                .then_some(tool)
         };
         let display = display.map(|tool| (tool, self.line_out()));
         if self.field.displayed != display {
@@ -254,9 +268,7 @@ impl Engine {
             _ => {
                 let axe = tool == Tool::Axe;
                 let base = hand * 1.18 + Vec3::new(0.035, 0.082, -0.16) + Vec3::new(-0.26, 0.07, -0.17) * swing;
-                // the axe swings in the plane its cut leans in
-                let lean = if axe { Quat::from_rotation_z(-(self.field.blade.degrees() as f32).to_radians()) } else { Quat::IDENTITY };
-                let rot = lean * Quat::from_euler(glam::EulerRot::YXZ, -0.71, -0.22 - swing * 0.96, 0.35 + sway - swing * 0.65);
+                let rot = Quat::from_euler(glam::EulerRot::YXZ, -0.71, -0.22 - swing * 0.96, 0.35 + sway - swing * 0.65);
                 let pivot = if axe { Vec3::new(0.23, 0.57, 0.06) } else { Vec3::new(0.125, 0.56, 0.05) };
                 held(base, rot, pivot);
             }

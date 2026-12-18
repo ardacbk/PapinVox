@@ -69,7 +69,7 @@ Plant wildflowers alone or in little clusters.	Tek tek ya da demetler halinde ç
 Plant patch	Demet dik
 One bloom	Tek çiçek
 Species	Tür
-Chop a tree, a log or a hull until it splinters and breaks. The wheel tilts the cut.	Ağaç, kütük ya da tekneyi kırılana kadar vurarak parçala. Tekerlek kesimi eğer.
+Chop a tree, a log or a hull until it splinters and breaks.	Ağaç, kütük ya da tekneyi kırılana kadar vurarak parçala.
 Chop	Vur
 Heavy blow	Güçlü vuruş
 Plant a small tree. Leave room for its canopy.	Bir ağaç dik. Dalları için yer bırak.
@@ -313,8 +313,6 @@ Flying	Uçuş
 Menu	Menü
 Hide help	Yardımı gizle
 Last tool	Önceki araç
-Axe angle	Balta açısı
-Cut angle	Kesim açısı
 Brush size	Fırça boyutu
 Entering the world	Dünyaya giriliyor
 Growing the forest	Orman büyüyor
@@ -548,3 +546,8 @@ Break object	Nesneyi kır
 Copy turned	Kopya döndürüldü
 Copy mirrored	Kopya aynalandı
 delete the marked box	işaretli kutuyu sil
+Shovel	Kürek
+Dig earth, sand or gravel into your stock, or heap earth back. Rock needs Sculpt.	Toprak, kum ya da çakılı kazıp stoğuna kat, ya da toprağı geri yığ. Kaya için Yont gerekir.
+Heap	Yığ
+Too hard for the shovel: dig rock with Sculpt	Kürek için fazla sert: kayayı Yont ile kaz
+No room for a heap	Yığın için yer yok

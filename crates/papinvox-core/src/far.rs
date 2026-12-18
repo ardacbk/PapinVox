@@ -426,6 +426,22 @@ impl FarLand {
 }
 
 impl FarTerrain for FarLand {
+    fn hollow(&self, cx: i32, cz: i32) -> Option<i32> {
+        let caves = crate::caves::Caves::new(&self.p)?;
+        // the lowest ground over the column, less what falls between samples
+        let res = self.p.res as f32;
+        let o = Vec2::new(cx as f32, cz as f32) * CHUNK as f32 / res;
+        let side = CHUNK as f32 / res;
+        let ground = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
+            .iter()
+            .map(|&(u, v)| {
+                let (x, z) = (o.x + u * side, o.y + v * side);
+                self.height(x, z, &self.stream(x))
+            })
+            .fold(f32::MAX, f32::min);
+        caves.lowest(cx, cz, ((ground - 30.0) * res) as i32)
+    }
+
     fn column(&self, shift: u32, cx: i32, cz: i32, cy: Range<i32>) -> Vec<Option<Chunk>> {
         let res = self.p.res as f32;
         let cell = (1 << shift) as f32 / res;
@@ -513,6 +529,13 @@ impl FarTerrain for FarLand {
                 any.then_some(ch)
             })
             .collect();
+        // the caves of the fine cells, before the trees whose roots fill them
+        if let Some(caves) = crate::caves::Caves::new(&self.p).filter(|_| shift == 0) {
+            for (cy, slot) in cy.clone().zip(chunks.iter_mut()) {
+                let Some(ch) = slot else { continue };
+                caves.carve(IVec3::new(cx, cy, cz), |lx, lz| cols[(lx + lz * CHUNK) as usize].h, ch);
+            }
+        }
         if self.p.trees {
             let lo = o.as_vec2() * cell;
             for t in self.trees_over(lo - cell, lo + Vec2::splat((CHUNK + 1) as f32 * cell)) {

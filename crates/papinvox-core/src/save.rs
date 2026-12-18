@@ -40,7 +40,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 14; // v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 15; // v15: whether the land has caves; v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -318,9 +318,10 @@ pub struct CheckpointInfo {
     pub stages: Vec<(&'static str, f64)>,
 }
 
-/// Same scene (seed, size, voxel size, water, trees, bridge, scene kind)?
+/// Same scene (seed, size, voxel size, water, trees, bridge, scene kind, caves)?
 pub fn same_scene(a: &GenParams, b: &GenParams) -> bool {
-    (a.res, a.seed, a.chunks, a.water_level, a.trees, a.bridge, a.scene.id()) == (b.res, b.seed, b.chunks, b.water_level, b.trees, b.bridge, b.scene.id())
+    (a.res, a.seed, a.chunks, a.water_level, a.trees, a.bridge, a.scene.id(), a.caves)
+        == (b.res, b.seed, b.chunks, b.water_level, b.trees, b.bridge, b.scene.id(), b.caves)
 }
 
 /// Serialise the simulation at its current (finished) tick.
@@ -344,6 +345,7 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
     o.u8(p.trees as u8);
     o.u8(p.bridge as u8);
     o.u8(p.scene.id());
+    o.u8(p.caves as u8);
     if let Some(g) = crate::gen::generator(p.scene) {
         o.str(g.key());
         o.u32(g.version());
@@ -580,6 +582,8 @@ fn header(i: &mut In, ver: u32) -> R<(GenParams, u64, Vec<u8>)> {
     }
     let mut p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0, ..GenParams::default() };
     p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
+    // a world from before caves has none
+    p.caves = ver >= 15 && i.u8()? != 0;
     if gen_v < 11 && p.scene == crate::gen::Scene::Vale {
         return Err("Silver Vale requires generator v11".into());
     }
@@ -1107,6 +1111,10 @@ mod tests {
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());
         let mut body = v4[..end - tail].to_vec();
+        // and without the caves flag after the scene kind (v15, here none)
+        let caves = MAGIC.len() + 4 + 4 + 4 + 4 + 4 + 12 + 4 + 3;
+        assert_eq!(body[caves], 0, "no caves");
+        body.remove(caves);
         // and without the registered material keys after the tick (v8: a
         // count, here none) and the game's data (v9: a length, here none)
         let keys = MAGIC.len() + 4 + 4 + 4 + 4 + 4 + 12 + 4 + 3 + 8;
@@ -1250,6 +1258,18 @@ mod tests {
         flipped[new.len() / 2] ^= 1;
         assert!(read_checkpoint(&flipped).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A world with caves is saved as one: loaded, it is made again with
+    /// them, and it is not the same scene as one without.
+    #[test]
+    fn the_caves_setting_is_kept() {
+        let p = GenParams { caves: true, ..params() };
+        let (back, info) = read_checkpoint(&write_checkpoint(&sim_at(&p, 3), &p)).unwrap();
+        assert!(info.params.caves);
+        assert!(same_scene(&info.params, &p));
+        assert!(!same_scene(&info.params, &params()));
+        assert_eq!(back.digest(), sim_at(&p, 3).digest());
     }
 
     /// An older format, generator or voxel size is explained and the

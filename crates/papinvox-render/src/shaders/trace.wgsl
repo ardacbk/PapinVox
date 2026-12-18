@@ -947,7 +947,7 @@ fn merge_level(prev: LodHit, hit: Hit, k: i32, scale: f32) -> LodHit {
 // window can supply foreground before it as well as background after it.
 fn trace_landscape(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near: f32, stop_at: f32) -> LodHit {
     let n = P.lod_head.x;
-    trace_t_max = min(stop_at, select(INF, reach, n > 0));
+    trace_t_max = min(stop_at, select(INF, reach, coarse_levels()));
     var r: LodHit;
     r.h = trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u, near);
     r.k = -1;
@@ -956,7 +956,7 @@ fn trace_landscape(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near:
     let size = vec3<f32>(P.grid_dims.xyz * 8);
     if (r.h.hit && all(o >= vec3<f32>(0)) && all(o < size)) { return r; }
     var fine = grid_span(o, d, size);
-    fine.y = min(fine.y, reach);
+    fine.y = min(fine.y, select(INF, reach, coarse_levels()));
     if (fine.y <= fine.x) { fine = vec2<f32>(INF, 0.0); }
     var covered = vec2<f32>(INF, 0.0);
     for (var k = 0; k < n; k++) {
@@ -992,7 +992,7 @@ fn trace_landscape(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near:
 // clear (main_beam; its distances from `beam`).
 fn trace_camera(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near: f32, stop_at: f32, beam: u32) -> LodHit {
     let n = P.lod_head.x;
-    trace_t_max = min(stop_at, select(INF, reach, n > 0));
+    trace_t_max = min(stop_at, select(INF, reach, coarse_levels()));
     trace_t_min = beam_get(beam);
     var r: LodHit;
     r.h = trace_grid(o, d, max_steps, P.grid_dims.xyz, 0u, near);
@@ -1003,7 +1003,7 @@ fn trace_camera(o: vec3<f32>, d: vec3<f32>, reach: f32, max_steps: u32, near: f3
     let size = vec3<f32>(P.grid_dims.xyz * 8);
     if (r.h.hit && all(o >= vec3<f32>(0)) && all(o < size)) { return r; }
     var fine = grid_span(o, d, size);
-    fine.y = min(fine.y, reach);
+    fine.y = min(fine.y, select(INF, reach, coarse_levels()));
     if (fine.y <= fine.x) { fine = vec2<f32>(INF, 0.0); }
     var covered = vec2<f32>(INF, 0.0);
     for (var k = 0; k < n; k++) {
@@ -2038,6 +2038,27 @@ fn daylight_at(p: vec3<f32>, n: vec3<f32>) -> f32 {
     let eye = p + n * 0.02;
     var total = 0.0;
     var weight = 0.0;
+    // Where the points around hold about the same light (deep in a cave, in
+    // the middle of a room) a point hidden behind a wall changes little:
+    // their blend is used as it is, without the walks to them.
+    var lo = DAY_FULL;
+    var hi = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let corner = vec3<i32>(i & 1, (i >> 1u) & 1, i >> 2u);
+        let v = day_get(base + corner);
+        if (v == 0u || (v & 8u) != 0u) { continue; }
+        let l = f32(v >> 16u);
+        lo = min(lo, l);
+        hi = max(hi, l);
+        let b = select(1.0 - f, f, corner == vec3<i32>(1));
+        let share = b.x * b.y * b.z + 1e-3;
+        total += share * l;
+        weight += share;
+    }
+    if (weight == 0.0) { return 0.0; }
+    if (hi - lo <= 0.08 * hi) { return total / (DAY_FULL * weight); }
+    total = 0.0;
+    weight = 0.0;
     for (var i = 0; i < 8; i++) {
         let corner = vec3<i32>(i & 1, (i >> 1u) & 1, i >> 2u);
         let w = base + corner;
@@ -2050,6 +2071,20 @@ fn daylight_at(p: vec3<f32>, n: vec3<f32>) -> f32 {
         weight += share;
     }
     return select(0.0, total / (DAY_FULL * max(weight, 1e-6)), weight > 0.0);
+}
+
+// Whether p is under a roof, from the daylight points around it: none of
+// them under the open sky, all of them looked at. Off the window: not known.
+fn day_covered(p: vec3<f32>) -> bool {
+    let s = f32(day_step());
+    let base = vec3<i32>(floor((p - day_point(vec3<i32>(0))) / s));
+    let origin = day_origin();
+    if (any(base < origin) || any(base + 1 >= origin + DAY_N)) { return false; }
+    for (var i = 0; i < 8; i++) {
+        let v = day_get(base + vec3<i32>(i & 1, (i >> 1u) & 1, i >> 2u));
+        if (v == 0u || (v & 16u) != 0u) { return false; }
+    }
+    return true;
 }
 
 // Skylight on a covered place of the open sky's 1.
@@ -2411,6 +2446,14 @@ fn beam_clear(k: i32, o: vec3<f32>, d: vec3<f32>, t_from: f32, to: f32, spread: 
 
 // How far the camera's rays trace the fine grid (and the near level) before
 // the coarse levels take over.
+// Whether coarse levels past the near land are drawn: the fine grid hands
+// over to them at the camera's reach. Until they are built (a new world, a
+// far jump) the fine grid is traced to its end, or past the reach the box
+// would show the sky through its own ground.
+fn coarse_levels() -> bool {
+    return P.lod_head.x > P.lod_head.y;
+}
+
 fn camera_reach() -> f32 {
     // A stationary surface crosses a level at the same distance each frame.
     // Keep fine detail at building distance. At high pixel counts the
@@ -2442,14 +2485,14 @@ fn main_beam(@builtin(global_invocation_id) gid: vec3<u32>) {
     let reach = camera_reach();
     let base = beam_base(gid.xy);
     let n = P.lod_head.x;
-    let fine_end = select(INF, reach, n > 0);
+    let fine_end = select(INF, reach, coarse_levels());
     let fine_clear = beam_clear(-1, o, d, 0.0, fine_end, spread, max_steps);
     hits[base >> 2u][base & 3u] = bitcast<u32>(fine_clear);
     // each level from where this ray would begin tracing it (trace_landscape),
     // a little sooner for the tile's other rays
     let size = vec3<f32>(P.grid_dims.xyz * 8);
     var fine = grid_span(o, d, size);
-    fine.y = min(fine.y, reach);
+    fine.y = min(fine.y, select(INF, reach, coarse_levels()));
     if (fine.y <= fine.x) { fine = vec2<f32>(INF, 0.0); }
     var covered = vec2<f32>(INF, 0.0);
     // Once the beam meets something most of the tile's rays end there; the
@@ -2913,6 +2956,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let sampled_sky = mode == 0 && P.misc.y != 0 && (ndl <= 0.0 || shadow < 1.0) && (lvl < 0 || (lvl == 0 && P.lod_head.y == 1));
             if (sampled_sky) {
                 sky_amount = surface_sky(gid.xy, h.t, hp + n * 0.02);
+            } else if (mode == 0 && lvl >= 0 && (ndl <= 0.0 || shadow < 1.0)) {
+                // A coarse face past the probes is lit as they light the
+                // box: under a roof only by the daylight that finds its way
+                // in, so a tunnel stays dark past the fine cells. (The far
+                // land's coarse levels hold no caves: open sky there.)
+                let roof_p = hp + n * (1.1 * lod_s);
+                if (day_covered(roof_p)) { sky_amount = DAY_INDOORS * daylight_at(roof_p, n); }
             }
             // (sunlight through the leaves below needs it too: worked out once)
             let leaf_through = foliage && mode == 0 && sun.y > 0.0 && !submerged;

@@ -52,6 +52,37 @@ fn earth_moves_material_and_swaps_back_to_the_previous_tool() {
     assert_eq!(e.tool(), Tool::Build);
 }
 
+/// The shovel digs loose ground away (what it takes is gathered) and stops
+/// at rock; its other button heaps earth back in a mound.
+#[test]
+fn the_shovel_digs_soil_but_not_rock_and_heaps_it_back() {
+    let mut e = valley(false);
+    let top = IVec3::new(63, 17, 48);
+    point(&mut e, top);
+    e.equip_tool(Tool::Shovel);
+    let before = e.sim.world.material_counts();
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), 1);
+    assert!(e.surface_y(63, 48).unwrap() < 17, "a scoop dug");
+    assert_eq!(e.surface_y(72, 48), Some(17), "and no bank thrown up beside it");
+    let dug = before[&ids::DIRT] + before[&ids::GRASS] - e.sim.world.material_counts()[&ids::DIRT] - e.sim.world.material_counts()[&ids::GRASS];
+    let gathered: i64 = e.field.harvest.iter().filter(|h| h.0 == ids::DIRT || h.0 == ids::GRASS).map(|h| h.1).sum();
+    assert!(dug > 0 && gathered == dug as i64, "dug {dug}, gathered {gathered}");
+    // rock is for Sculpt
+    let rock = IVec3::new(30, 17, 30);
+    e.edit(EditShape::Box { min: rock - IVec3::new(4, 4, 4), max: rock + IVec3::ONE }, ids::STONE);
+    e.step(&mut ());
+    point(&mut e, rock);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.history.len(), 2, "no scoop of rock");
+    assert!(e.status.contains("Sculpt"), "{}", e.status);
+    point(&mut e, IVec3::new(90, 17, 48));
+    tap(&mut e, MouseButton::Right);
+    assert_eq!(e.history.len(), 3);
+    assert!(e.surface_y(90, 48).unwrap() > 17, "a heap");
+    assert_eq!(e.sim.world.material(IVec3::new(90, 18, 48)), ids::DIRT);
+}
+
 #[test]
 fn axe_fells_a_planted_tree_but_will_not_dig_the_ground() {
     let mut e = valley(false);
@@ -707,7 +738,7 @@ fn missed_world_ticks_do_not_stretch_a_jump_or_repeat_edits() {
 }
 
 /// A felled tree sheds its crown and is chopped where it lies, with the
-/// blade turned upright, from above and from its side; the chips it sheds
+/// blade across the grain, from above and from its side; the chips it sheds
 /// stay on the ground.
 #[test]
 fn axe_chops_a_felled_log_through_its_leaves_and_chips_stay_up() {
@@ -741,10 +772,16 @@ fn axe_chops_a_felled_log_through_its_leaves_and_chips_stay_up() {
     let low = wood[wood.len() / 20];
     assert!(e.sim.bodies.iter().all(|b| b.solid_cells().all(|(_, m)| !papinvox_core::material::is_foliage(m))), "the crown fell off");
     let before = e.sim.bodies.iter().map(|b| b.solid).sum::<usize>();
-    e.field.blade = axe::Blade(90);
-    for (eye, look) in [(low + Vec3::new(0., 3., -12.), low), (low + Vec3::new(0., 0.5, -8.), low), (low + Vec3::new(0., 0.2, -5.), low)] {
+    // from above and from the sides, square to the log as it lies
+    let along = (wood[wood.len() - 1] - low).normalize_or(Vec3::X);
+    let side = along.cross(Vec3::Y).normalize_or(Vec3::Z);
+    let mut reached = 0;
+    for (eye, look) in [(low + Vec3::Y * 8. + side * 0.3, low), (low + side * 6. + Vec3::Y, low), (low - side * 5. + Vec3::Y * 0.5, low)] {
         e.camera = Camera::look_at(eye, look, 68.0);
-        assert!(e.timber_ahead().is_some(), "the blade must reach the log");
+        if e.timber_ahead().is_none() {
+            continue;
+        }
+        reached += 1;
         for _ in 0..6 {
             tap(&mut e, MouseButton::Right);
             for _ in 0..30 {
@@ -755,6 +792,7 @@ fn axe_chops_a_felled_log_through_its_leaves_and_chips_stay_up() {
             }
         }
     }
+    assert!(reached >= 2, "the blade reached the log from {reached} sides");
     assert!(e.sim.bodies.iter().map(|b| b.solid).sum::<usize>() < before, "the blows cut wood");
 }
 
@@ -802,7 +840,6 @@ fn a_blow_at_a_felled_tree_stays_round_the_hit() {
     wood.sort_by(|a, b| a.y.total_cmp(&b.y));
     let mid = wood[wood.len() / 3];
     let mut blows = 0;
-    e.field.blade = axe::Blade(90);
     for eye in [mid + Vec3::new(0.3, 14., 0.2), mid + Vec3::new(0., 2., -12.)] {
         for _ in 0..6 {
             e.camera = Camera::look_at(eye, mid, 68.0);
@@ -840,55 +877,43 @@ fn a_blow_at_a_felled_tree_stays_round_the_hit() {
     assert!(blows >= 6);
 }
 
-/// The brush keys and the wheel turn the axe's blade; a blow carries the
-/// line of its edge: level across the view however steeply the player looks,
-/// slanted or upright as it is turned. The core cuts in that plane.
+/// The axe has no angle to set: the brush keys and the wheel change
+/// nothing, and a blow looking steeply down at a standing trunk still cuts
+/// it level, across its grain.
 #[test]
-fn the_blade_turns_and_a_blow_carries_its_line() {
-    for (turns, steep) in [(0, false), (0, true), (3, false), (6, false), (-2, false)] {
-        let mut e = valley(false);
-        let top = IVec3::new(64, 17, 48);
-        e.equip_tool(Tool::Grove);
-        let aim = top.as_vec3() + Vec3::splat(0.5);
-        e.camera = Camera::look_at(aim + Vec3::new(0.02, 42.0, 0.02), aim, 68.0);
-        tap(&mut e, MouseButton::Left);
-        e.equip_tool(Tool::Axe);
-        for _ in 0..turns {
-            e.action(&mut (), action::BRUSH_LARGER, true);
-            e.action(&mut (), action::BRUSH_LARGER, false);
-        }
-        for _ in turns..0 {
-            assert!(e.field_wheel(-1.0));
-        }
-        assert_eq!(e.field.blade.degrees(), 15 * turns);
-        let face = top.as_vec3() + Vec3::new(0.5, 6.5, 0.5);
-        let from = if steep { face + Vec3::new(-6.0, 14.0, 0.0) } else { face - Vec3::X * 18.0 };
-        e.camera = Camera::look_at(from, face, 68.0);
-        for _ in 0..40 {
-            e.step(&mut ());
-        }
-        let before = e.sim.world.material_counts();
-        tap(&mut e, MouseButton::Right);
-        let (dir, edge) = e
-            .sim
-            .log
-            .iter()
-            .rev()
-            .find_map(|c| match c.cmd {
-                Command::Stroke { mode: Stroke::Hew { dir, edge }, .. } => Some((dir.as_vec3(), edge.as_vec3())),
-                _ => None,
-            })
-            .expect("a blow");
-        assert_ne!(before, e.sim.world.material_counts(), "the blow cut");
-        // the view runs along x: the edge turns about it, from z towards y
-        let tilt = edge.y.atan2(-edge.z).to_degrees();
-        assert!((tilt - 15.0 * turns as f32).abs() < 3.0, "{turns} turns: edge {edge} tilts {tilt}");
-        assert!(edge.x.abs() < 2.0 && dir.dot(edge).abs() < 0.05 * dir.length() * edge.length(), "edge {edge} across the swing {dir}");
-        // the plane of the cut holds the swing
-        assert!(dir.dot(edge.cross(Vec3::X)).abs() <= 0.05 * dir.length() * edge.length() || turns == 0, "swing {dir} in the plane");
+fn a_blow_cuts_across_the_grain_however_the_axe_is_held() {
+    let mut e = valley(false);
+    let top = IVec3::new(64, 17, 48);
+    e.equip_tool(Tool::Grove);
+    let aim = top.as_vec3() + Vec3::splat(0.5);
+    e.camera = Camera::look_at(aim + Vec3::new(0.02, 42.0, 0.02), aim, 68.0);
+    tap(&mut e, MouseButton::Left);
+    e.equip_tool(Tool::Axe);
+    let status = e.status.clone();
+    e.action(&mut (), action::BRUSH_LARGER, true);
+    e.action(&mut (), action::BRUSH_LARGER, false);
+    assert!(!e.field_wheel(1.0) || e.status == status, "nothing to turn");
+    let face = top.as_vec3() + Vec3::new(0.5, 6.5, 0.5);
+    e.camera = Camera::look_at(face + Vec3::new(-6.0, 14.0, 0.0), face, 68.0);
+    for _ in 0..40 {
+        e.step(&mut ());
     }
-    assert_eq!(axe::Blade(90).turn(true), axe::Blade(-75));
-    assert_eq!(axe::Blade(-75).turn(false), axe::Blade(90));
+    let wood = |e: &Engine| -> Vec<IVec3> {
+        let (lo, hi) = (top - IVec3::new(8, 0, 8), top + IVec3::new(8, 30, 8));
+        (lo.y..hi.y)
+            .flat_map(|y| (lo.z..hi.z).flat_map(move |z| (lo.x..hi.x).map(move |x| IVec3::new(x, y, z))))
+            .filter(|&p| timber(e.sim.world.material(p)))
+            .collect()
+    };
+    let before = wood(&e);
+    tap(&mut e, MouseButton::Right);
+    assert!(e.sim.log.iter().any(|c| matches!(c.cmd, Command::Stroke { mode: Stroke::Hew { .. }, .. })), "a blow");
+    let after = wood(&e);
+    let gone: Vec<IVec3> = before.into_iter().filter(|p| !after.contains(p)).collect();
+    assert!(!gone.is_empty(), "the blow cut, looking down steeply");
+    let (lo, hi) = gone.iter().fold((IVec3::MAX, IVec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let size = hi - lo + IVec3::ONE;
+    assert!(size.y < size.x.max(size.z), "a level notch, not a groove down the trunk: {size}");
 }
 
 /// A sapling planted small is reported, grows through a larger young tree

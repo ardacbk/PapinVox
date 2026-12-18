@@ -8,6 +8,19 @@ until then, anything may change between commits.
 
 ### Added
 
+- Natural caves (`caves` module, `GenParams::caves`, off by default):
+  winding tunnels two to three metres across under land three metres or
+  more over the water, with two metres of rock over them except where a
+  mouth breaks through a hillside, gravel floors and moss near the
+  mouths. The fields are sampled on a 40 cm lattice fixed in the world,
+  so the box, the far land and the near land carve the same tunnels at
+  every voxel size. The generator version is 12; a save stores the
+  setting (save format v15). Columns with caves cost 198 ms instead of 138 ms for 225 at
+  10 cm; the home box at 2.5 cm 4.4 s instead of 4.1 s.
+- A shovel (`Tool::Shovel`, `Stroke::Scoop`, `Stroke::Heap`): left click
+  digs loose ground (`field::loose`: earth, grass, sand, gravel, moss,
+  path, snow) into the stock and refuses rock, right click heaps earth
+  back. Its guide, icon and model come with it.
 - Saplings that grow: `Engine::set_sapling_size` plants the grove tool's
   trees small (`young_tree`) and reports each one (`take_plantings`,
   `Planting`); `Engine::grow` turns a young tree into a larger one and
@@ -180,6 +193,22 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The axe no longer takes an angle: `Stroke::Hew`, `Command::Hew` and
+  the hull's cut lose their `edge`, and the axe props and prompts that set
+  it are gone. Old recordings with an angle still read.
+- Chips thrown by digging and building scale with the cells changed, so
+  a small cut no longer throws a large burst.
+- The near land keeps the rock round anything dug past the box and round
+  natural caves (`FarTerrain::hollow`), down to a chunk under them: the
+  walls of a deep dig or a cave no longer open onto the sky.
+- With no coarse levels built yet (a new world, a far jump) the box is
+  traced to its end instead of to the camera's reach, so land past twelve
+  metres no longer shows the sky. Coarse faces under a roof take their
+  skylight from the daylight field, so a tunnel stays dark past the fine
+  cells (shading in the open +0.1 ms).
+- Daylight under cover blends its points without the walks to them where
+  they hold about the same light: in a tunnel the sky probes went from
+  2.9 to 0.9 ms a frame at 1440 x 810.
 - `Gauge` has a `trend` (-1, 0, 1): a chevron at the end of its bar, up
   in mint while it fills, down in coral while it empties, so a player
   sees at once whether a fire or a roof works. The bar is 8 px shorter

@@ -204,7 +204,7 @@ mod tests {
             let mut line = (0..6).flat_map(|z| (50..64).map(move |x| IVec3::new(x, 14, 59 + z)));
             let at = line.find(|&p| crate::field::timber(sim.world.material(p)));
             let Some(at) = at else { break };
-            sim.submit(Command::Stroke { op_id: id, at, radius: 3, mode: crate::field::Stroke::Hew { dir, edge: IVec3::ZERO } });
+            sim.submit(Command::Stroke { op_id: id, at, radius: 3, mode: crate::field::Stroke::Hew { dir } });
             sim.step();
             if sim.breaks.contains(&id) {
                 return;
@@ -249,7 +249,7 @@ mod tests {
         for id in 1..40 {
             let at = (0..6).flat_map(|z| (50..64).map(move |x| IVec3::new(x, 14, 59 + z))).find(|&p| crate::field::timber(sim.world.material(p)));
             let Some(at) = at else { break };
-            sim.submit(Command::Stroke { op_id: id, at, radius: 3, mode: crate::field::Stroke::Hew { dir: IVec3::new(64, 0, 0), edge: IVec3::ZERO } });
+            sim.submit(Command::Stroke { op_id: id, at, radius: 3, mode: crate::field::Stroke::Hew { dir: IVec3::new(64, 0, 0) } });
             sim.step();
             tally(&sim, &mut wood);
             if sim.breaks.contains(&id) {

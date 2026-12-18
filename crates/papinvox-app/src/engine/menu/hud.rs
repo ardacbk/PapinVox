@@ -224,7 +224,7 @@ impl Engine {
         let more = self.hud_keys || self.sim.tick < self.menu.hint_until;
         let spec = match tool {
             Tool::Sculpt => format!("{:.0} cm", self.sculpt_radius() as f32 * papinvox_core::voxel_size_m() * 100.),
-            Tool::Earth | Tool::Trail | Tool::Level => format!("{} cm", self.field.radius_dm * 10),
+            Tool::Earth | Tool::Trail | Tool::Level | Tool::Shovel => format!("{} cm", self.field.radius_dm * 10),
             Tool::Grove | Tool::Garden => self.planting_label().into(),
             Tool::Rope => self.field.rope.map_or_else(String::new, |(_, length)| format!("{length:.1} m")),
             Tool::Hook if self.field.hook.is_some() => "Attached".into(),
@@ -346,10 +346,7 @@ impl Engine {
                 (key(self, action::SWAP_TOOL), "Last tool"),
                 (key(self, action::NEXT_TOOL), "Next tool"),
                 (key(self, action::PICK_MATERIAL), if self.controls.sculpting { "Sculpt" } else { "Sample" }),
-                (
-                    format!("{} {}", key(self, action::BRUSH_SMALLER), key(self, action::BRUSH_LARGER)),
-                    if self.tool() == Tool::Axe { "Axe angle" } else { "Brush size" },
-                ),
+                (format!("{} {}", key(self, action::BRUSH_SMALLER), key(self, action::BRUSH_LARGER)), "Brush size"),
                 (key(self, action::BREAK_OBJECT), "Break object"),
                 ("Ctrl Z".into(), "Undo"),
             ]);
@@ -421,7 +418,7 @@ impl Engine {
                     }
                 }
             }
-            Tool::Earth | Tool::Trail | Tool::Level => {
+            Tool::Earth | Tool::Trail | Tool::Level | Tool::Shovel => {
                 let Some(cell) = hit.and_then(|p| self.patch_below(p)) else { return };
                 let (mode, r) = self.stroke_spec(!self.action_held(action::BUILD));
                 let blocked = mode.moves_soil() && self.in_earth_bank(cell, r, mode);
@@ -432,11 +429,10 @@ impl Engine {
                 }
             }
             Tool::Axe => {
-                // The line the cut will follow, through the spot the blade
+                // Two marks across the view, through the spot the blade
                 // meets, with a gap where it bites.
                 if let Some(at) = self.timber_ahead().map(|t| t.at) {
-                    let (f, ..) = self.camera.basis();
-                    let r = self.blade_edge();
+                    let (f, r, _) = self.camera.basis();
                     let at = at - f * (0.06 * res() as f32);
                     for side in [-1., 1.] {
                         let q = at + r * (side * 0.7 * res() as f32);

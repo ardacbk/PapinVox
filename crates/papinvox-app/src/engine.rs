@@ -506,6 +506,29 @@ const FAR_REACH_M: f32 = 6000.0;
 
 /// The far land is drawn in fine cells this far round the eye, metres (the
 /// fine cells hand over to coarser ones about 15 m out at 1080p) ...
+/// The near window leaves out the rock under the ground (rays stop on the
+/// ground above it). Dug into, the rock round the hole must be there, or
+/// the sky shows through the walls of a cave: the chunks round `dug` that
+/// the window lacks are taken from `world` (outside the home box of
+/// `home` chunks). Returns the bricks to upload.
+fn rock_round(near: &mut Level, dug: &[IVec3], world: &World, home: IVec3) -> Vec<IVec3> {
+    let per = IVec3::splat(BRICKS_PER_AXIS);
+    let (lo, hi) = (near.spec.origin / BRICK, (near.spec.origin + near.spec.dims) / BRICK);
+    let mut bricks = vec![];
+    for &c in dug {
+        for n in (-1..=1).flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| c + IVec3::new(x, y, z)))) {
+            let at_home = n.cmpge(IVec3::ZERO).all() && n.cmplt(home).all();
+            if at_home || !(n * per).cmpge(lo).all() || !((n + IVec3::ONE) * per).cmple(hi).all() || near.world.chunk(n).is_some() {
+                continue;
+            }
+            let Some(ch) = world.chunk(n) else { continue };
+            near.world.insert_chunk(n, ch.clone());
+            bricks.extend((0..64).map(|i| n * per + IVec3::new(i % 4, (i / 4) % 4, i / 16)));
+        }
+    }
+    bricks
+}
+
 const NEAR_HALF_M: f32 = 28.0;
 /// ... and built again once the eye is this far from its centre ...
 const NEAR_STEP_M: f32 = 8.0;
@@ -1209,12 +1232,14 @@ impl Engine {
                 // the player's changes made while it was built
                 if let Some(l) = &mut level {
                     let mut bricks = vec![];
-                    for c in std::mem::take(&mut self.near_missed) {
+                    for &c in &self.near_missed {
                         if let Some(ch) = self.outside.chunk(c) {
                             l.world.insert_chunk(c, ch.clone());
                             bricks.extend((0..64).map(|i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16)));
                         }
                     }
+                    let missed = std::mem::take(&mut self.near_missed);
+                    bricks.extend(rock_round(l, &missed, &self.sim.world, self.size / CHUNK));
                     let (lo, hi) = (l.spec.origin / BRICK, (l.spec.origin + l.spec.dims) / BRICK);
                     bricks.retain(|b| b.cmpge(lo).all() && b.cmplt(hi).all());
                     l.grid.update(&l.world, &bricks);
@@ -1371,6 +1396,7 @@ impl Engine {
                     }
                 }
             }
+            patch.extend(rock_round(near, &chunks, &self.sim.world, self.size / CHUNK));
             if !patch.is_empty() {
                 self.near_uploads.push(near.grid.update(&near.world, &patch));
             }

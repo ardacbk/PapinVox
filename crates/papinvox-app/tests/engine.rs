@@ -1578,6 +1578,7 @@ fn the_key_left_of_one_equips_the_next_tool() {
         "Box select",
         "Earthshift",
         "Grader",
+        "Shovel",
         "Path",
         "Wildflowers",
         "Wood axe",

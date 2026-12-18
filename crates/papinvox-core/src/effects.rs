@@ -818,14 +818,20 @@ impl Effects {
 
     /// Effects for removing the cells of `shape` from `world` (call before
     /// the edit is applied): chips of the removed materials thrown out, and
-    /// bubbles where the brush digs under water.
+    /// bubbles where the brush digs under water. The chips go with what is
+    /// taken: a cell or two gives a puff of crumbs no larger than the cut,
+    /// a brush a spray, and only cuts of 10 cm or more throw lumps.
     pub fn dig(&mut self, world: &World, shape: &EditShape) {
         let (lo, hi) = shape.bounds();
         let size = (hi - lo).as_vec3();
         let centre = (lo + hi).as_vec3() * 0.5;
         let cm = cell_m();
+        let volume = size.x * size.y * size.z;
+        // how big the cut is next to a 10 cm block, 0.1 at the least
+        let scale = (size.min_element() / dm()).clamp(0.1, 1.0);
+        let biggest = (size.min_element().max(1.0) as u32).max(1);
         // sample the brush: each sample with a removable material throws a chip
-        let samples = 48;
+        let samples = (volume.sqrt().ceil() as usize).clamp(1, 48);
         let mut wet = 0;
         let mut chips = 0;
         for _ in 0..samples {
@@ -841,19 +847,19 @@ impl Effects {
             if !blocks_ray(m) {
                 continue;
             }
-            if !crate::material::is_foliage(m) && chips < 3 {
+            if !crate::material::is_foliage(m) && chips < 3 && scale >= 1.0 {
                 self.fragments(p, m, size.min_element() * 0.22, Vec3::ZERO, 8);
                 chips += 1;
             }
             let out = (p - centre).normalize_or_zero();
-            let speed = (1.0 + 2.0 * self.rng.f32()) / cm;
-            let size = small_size().max(big_size() * (self.rng.f32() < 0.3) as u32);
+            let speed = (1.0 + 2.0 * self.rng.f32()) * scale / cm;
+            let size = small_size().max(big_size() * (self.rng.f32() < 0.3) as u32).min(biggest);
             self.emit(Emitter {
                 vel: (out + Vec3::Y * 0.8) * speed,
-                jitter: 0.4 / cm,
+                jitter: 0.4 * scale / cm,
                 size,
                 material: m,
-                life: (2.5, 4.0),
+                life: if scale < 1.0 { (0.4, 0.9) } else { (2.5, 4.0) },
                 ..Emitter::new(if crate::material::is_foliage(m) { Kind::Leaf } else { Kind::Debris }, p, 1)
             });
         }
@@ -885,9 +891,9 @@ impl Effects {
                 jitter: 0.35 / cell_m(),
                 vel: Vec3::Y * (0.32 / cell_m()),
                 material,
-                size: small_size(),
+                size: small_size().min(size.min_element().max(1.0) as u32),
                 life: (0.12, 0.28),
-                ..Emitter::new(Kind::Debris, centre, 6)
+                ..Emitter::new(Kind::Debris, centre, ((size.x * size.y * size.z).sqrt().ceil() as u32).clamp(1, 6))
             });
             return;
         }

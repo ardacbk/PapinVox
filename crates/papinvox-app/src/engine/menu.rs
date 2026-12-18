@@ -77,6 +77,8 @@ pub enum Tool {
     Fill,
     Earth,
     Level,
+    /// Dig loose ground into the stock, or heap earth from it.
+    Shovel,
     Trail,
     Garden,
     Axe,
@@ -96,6 +98,7 @@ const FIELD: &[Tool] = &[
     Tool::Sculpt,
     Tool::Earth,
     Tool::Level,
+    Tool::Shovel,
     Tool::Trail,
     Tool::Axe,
     Tool::Rope,
@@ -109,9 +112,10 @@ const FIELD: &[Tool] = &[
 const WORKSHOP: &[Tool] = &[Tool::Water, Tool::Ignite, Tool::Blast, Tool::Select, Tool::Stamp];
 const OBJECTS: &[Tool] = &[Tool::Modules, Tool::Glow, Tool::Lantern, Tool::Skiff, Tool::Bridge, Tool::Grove, Tool::Garden];
 
-const TOOLS: [Tool; 24] = [
+const TOOLS: [Tool; 25] = [
     Tool::Earth,
     Tool::Level,
+    Tool::Shovel,
     Tool::Trail,
     Tool::Garden,
     Tool::Axe,
@@ -159,6 +163,7 @@ impl Tool {
             Self::Fill => "Fill",
             Self::Earth => "Earthshift",
             Self::Level => "Grader",
+            Self::Shovel => "Shovel",
             Self::Trail => "Path",
             Self::Garden => "Wildflowers",
             Self::Axe => "Wood axe",
@@ -173,14 +178,17 @@ impl Tool {
     }
 
     pub(super) fn repeats(self) -> bool {
-        matches!(self, Self::Sculpt | Self::Build | Self::Paint | Self::Water | Self::Axe | Self::Earth | Self::Level | Self::Trail | Self::Garden)
+        matches!(
+            self,
+            Self::Sculpt | Self::Build | Self::Paint | Self::Water | Self::Axe | Self::Earth | Self::Level | Self::Shovel | Self::Trail | Self::Garden
+        )
     }
 
     pub(super) fn repeat_delay(self, ticks: u32) -> u64 {
         match self {
             Self::Sculpt | Self::Modules => 4,
             Self::Axe => 20,
-            Self::Earth | Self::Level => 12,
+            Self::Earth | Self::Level | Self::Shovel => 12,
             Self::Trail | Self::Garden => 6,
             _ => u64::from(ticks.max(1)),
         }
@@ -1564,7 +1572,7 @@ mod tests {
         assert!(e.menu_key(&mut (), KeyCode::KeyB, true));
         assert_eq!(e.menu.page, Page::Quick);
         e.frame(&mut (), 0.);
-        assert_eq!(e.menu.hits.iter().filter(|h| matches!(h.0, Action::Equip(_))).count(), 20);
+        assert_eq!(e.menu.hits.iter().filter(|h| matches!(h.0, Action::Equip(_))).count(), 21);
         e.menu.focus = e.menu.hits.iter().position(|h| h.0 == Action::Equip(Tool::Hook));
         assert!(e.menu_key(&mut (), KeyCode::Digit2, true));
         assert_eq!(e.field.pins[1], Some(Tool::Hook));

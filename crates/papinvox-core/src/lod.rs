@@ -38,6 +38,12 @@ pub trait FarTerrain: Send + Sync {
     /// The highest fine cell anything reaches (ground, water, plants) over
     /// the fine-cell columns from `lo` up to `hi` (exclusive).
     fn top(&self, lo: IVec2, hi: IVec2) -> i32;
+    /// The lowest chunk row of fine chunk column (`cx`, `cz`) that may hold
+    /// a cave, None where none can: the near window keeps the rock round
+    /// it, as round a dug one.
+    fn hollow(&self, _cx: i32, _cz: i32) -> Option<i32> {
+        None
+    }
 }
 
 /// A distant landscape as the player changed it: the changed fine chunks
@@ -85,6 +91,10 @@ fn shrink_chunk(ch: &Chunk, shift: u32) -> Vec<MaterialId> {
 }
 
 impl FarTerrain for Edited<'_> {
+    fn hollow(&self, cx: i32, cz: i32) -> Option<i32> {
+        self.far.hollow(cx, cz)
+    }
+
     fn column(&self, shift: u32, cx: i32, cz: i32, cy: std::ops::Range<i32>) -> Vec<Option<Chunk>> {
         let mut out = self.far.column(shift, cx, cz, cy.clone());
         // past a chunk a cell, a changed chunk is less than one of them
@@ -510,11 +520,35 @@ pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, w
     let cols: Vec<(i32, i32)> =
         (c0.z..c1.z).flat_map(|z| (c0.x..c1.x).map(move |x| (x, z))).filter(|&(x, z)| !in_home(x, z) || over_home.contains(&(x, z))).collect();
     let deep = |ch: &Chunk| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m));
+    // Stone round a dug chunk is kept, down to a chunk under it, in its
+    // column and the eight beside it: from a cave a ray goes sideways and
+    // down into the rock, which left out would show the sky through it.
+    let mut dug: crate::fasthash::FastMap<(i32, i32), i32> = Default::default();
+    for c in edits.iter().flat_map(|e| e.chunk_coords()) {
+        for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
+            let low = dug.entry((c.x + dx, c.z + dz)).or_insert(i32::MAX);
+            *low = (*low).min(c.y - 1);
+        }
+    }
+    // and so is the rock round a cave
+    let ring: Vec<(i32, i32)> = (c0.z - 1..=c1.z).flat_map(|z| (c0.x - 1..=c1.x).map(move |x| (x, z))).collect();
+    let hollows = par_map_with_workers(&ring, workers, |&(x, z)| far.hollow(x, z));
+    for (&(x, z), low) in ring.iter().zip(hollows) {
+        let Some(low) = low else { continue };
+        for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
+            let at = dug.entry((x + dx, z + dz)).or_insert(i32::MAX);
+            *at = (*at).min(low - 1);
+        }
+    }
     let lent = old.as_ref().map(|l| (l.spec.origin.div_euclid(IVec3::splat(CHUNK)), l.spec.end().div_euclid(IVec3::splat(CHUNK)), &l.world));
     let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
         // chunk row `base + i` in slot i
         let home_col = in_home(cx, cz);
-        let lent = lent.filter(|(a, b, _)| !home_col && (a.x..b.x).contains(&cx) && (a.z..b.z).contains(&cz));
+        let need = dug.get(&(cx, cz)).map(|&y| y.max(base));
+        // a column the old window cut above the rock now wanted is made again
+        let lent = lent.filter(|(a, b, w)| {
+            !home_col && (a.x..b.x).contains(&cx) && (a.z..b.z).contains(&cz) && need.is_none_or(|y| y >= top || w.chunk(IVec3::new(cx, y, cz)).is_some())
+        });
         let mut chunks = match lent {
             Some((a, b, w)) => {
                 let mut v = vec![None; (top.max(b.y) - base) as usize];
@@ -544,6 +578,9 @@ pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, w
         if lent.is_some() || home_col {
             // it starts where the old window cut it
             floor = chunks.iter().position(Option::is_some).unwrap_or(0) as i32;
+        }
+        if let Some(y) = need {
+            floor = floor.min(y - base);
         }
         let out: Vec<(IVec3, Chunk)> = chunks
             .into_iter()
@@ -884,5 +921,103 @@ mod tests {
             assert!(blocks_ray(near.world.material(IVec3::new(centre.x, ground - 1, centre.y))), "ground under the centre");
             assert!(near.world.chunk(IVec3::new(fine.x / CHUNK - 1, ground / CHUNK, fine.z / CHUNK / 2)).is_none(), "the fine world is left to its grid");
         }
+    }
+
+    /// A cave dug outside the home box keeps its walls in the near window:
+    /// the rock round it, left out under untouched ground, is kept beside
+    /// and under the dug chunks, so no ray from inside gets out.
+    #[test]
+    fn a_cave_dug_past_the_box_keeps_its_walls() {
+        use crate::gen::GenParams;
+        let p = GenParams::at_res(4);
+        let far = crate::far::FarLand::new(&p).unwrap();
+        let fine = p.size();
+        let m = 40;
+        let centre = IVec2::new(fine.x + 40 * m, fine.z / 2);
+        let ground = far.ground_y(centre.x as f32, centre.y as f32) as i32;
+        // a chamber of whole chunks (1.6 m) 3 m under the ground: its walls
+        // are the chunks round it, which nothing changed
+        let lo = IVec3::new(centre.x - m, ground - 5 * m, centre.y - m).div_euclid(IVec3::splat(CHUNK)) * CHUNK;
+        let hi = lo + IVec3::splat(2 * CHUNK);
+        let mut edits = World::new();
+        let (c0, c1) = (lo.div_euclid(IVec3::splat(CHUNK)), (hi - IVec3::ONE).div_euclid(IVec3::splat(CHUNK)));
+        for cz in c0.z..=c1.z {
+            for cx in c0.x..=c1.x {
+                for (i, ch) in far.column(0, cx, cz, c0.y..c1.y + 1).into_iter().enumerate() {
+                    edits.insert_chunk(IVec3::new(cx, c0.y + i as i32, cz), ch.expect("rock under the ground"));
+                }
+            }
+        }
+        edits.fill_box(lo, hi, AIR);
+        let near = near_level(fine, &far, centre, 28 * m, 8, Some(&edits), None).expect("land in the window");
+        assert_eq!(near.world.material(lo + IVec3::splat(m)), AIR, "the chamber is dug");
+        let mut open = vec![];
+        for z in lo.z - 1..=hi.z {
+            for y in lo.y - 1..=hi.y {
+                for x in lo.x - 1..=hi.x {
+                    let c = IVec3::new(x, y, z);
+                    let inside = c.cmpge(lo).all() && c.cmplt(hi).all();
+                    if !inside && !blocks_ray(near.world.material(c)) {
+                        open.push(c);
+                    }
+                }
+            }
+        }
+        assert!(open.is_empty(), "{} cells of the walls open, as {:?}", open.len(), &open[..open.len().min(4)]);
+    }
+
+    /// Natural caves in the far land are drawn in the near window with
+    /// their walls: every cell beside a cave's air is in the window, so no
+    /// ray from inside one meets a hole.
+    #[test]
+    fn natural_caves_keep_their_walls_in_the_near_window() {
+        use crate::gen::GenParams;
+        let p = GenParams { caves: true, ..GenParams::at_res(1) };
+        let far = crate::far::FarLand::new(&p).unwrap();
+        let fine = p.size();
+        let (mut caves, mut mouths) = (0, 0);
+        let plain = crate::far::FarLand::new(&GenParams::at_res(1)).unwrap();
+        for k in 0..4 {
+            let centre = IVec2::new(fine.x + 300 + 500 * k, fine.z / 2 + 300 * k);
+            let t = std::time::Instant::now();
+            let near = near_level(fine, &far, centre, 240, 8, None, None).expect("land in the window");
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            let t = std::time::Instant::now();
+            near_level(fine, &plain, centre, 240, 8, None, None).unwrap();
+            let without = t.elapsed().as_secs_f32() * 1000.0;
+            let mut grounds = crate::fasthash::FastMap::default();
+            let present = |c: IVec3| near.world.chunk(c.div_euclid(IVec3::splat(CHUNK))).is_some();
+            let mut here = 0;
+            for c in near.world.chunk_coords().copied().collect::<Vec<_>>() {
+                if near.world.chunk(c).unwrap().is_collapsed() {
+                    continue;
+                }
+                for i in 0..CHUNK * CHUNK * CHUNK {
+                    let q = c * CHUNK + IVec3::new(i % CHUNK, (i / CHUNK) % CHUNK, i / (CHUNK * CHUNK));
+                    if near.world.material(q) != AIR {
+                        continue;
+                    }
+                    let ground = *grounds.entry((q.x, q.z)).or_insert_with(|| far.ground_y(q.x as f32 + 0.5, q.z as f32 + 0.5) as i32);
+                    if q.y >= ground - 2 {
+                        continue;
+                    }
+                    if near.world.material(q + IVec3::Y * 4) == AIR && q.y + 4 >= ground {
+                        mouths += 1;
+                    }
+                    here += 1;
+                    for d in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                        // past the window's sides the next level draws the land
+                        let n = q + d;
+                        let inside = n.x >= near.spec.origin.x && n.z >= near.spec.origin.z && n.x < near.spec.end().x && n.z < near.spec.end().z;
+                        assert!(!inside || present(n), "the cave at {q} opens into a hole at {n}");
+                    }
+                }
+            }
+            println!("window {k}: {here} cave cells, built in {ms:.0} ms ({without:.0} ms without caves)");
+            caves += here;
+        }
+        println!("{caves} cave cells, {mouths} under a mouth");
+        assert!(caves > 10_000, "{caves} cave cells");
+        assert!(mouths > 0, "no cave opens to the sky");
     }
 }

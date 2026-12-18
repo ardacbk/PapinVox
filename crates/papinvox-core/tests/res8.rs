@@ -28,7 +28,7 @@ fn a_rotated_log_keeps_its_crosscut_at_shallow_view_angles() {
     sim.spawn_body(VoxelBody::from_local(0, IVec3::new(32, 160, 32), &cells, Vec3::splat(128.), rot));
     let local = IVec3::new(16, 80, 0);
     let dir = (rot.inverse() * Vec3::new(0., -8., 63.)).round().as_ivec3();
-    sim.submit(Command::Hew { body: sim.bodies[0].id, local, dir, edge: IVec3::ZERO, bite: 12 });
+    sim.submit(Command::Hew { body: sim.bodies[0].id, local, dir, bite: 12 });
     sim.step();
     assert_eq!(sim.bodies.len(), 1);
     let removed: Vec<_> = cells.iter().filter(|(p, _)| sim.bodies[0].get(*p) == AIR).collect();
@@ -178,4 +178,26 @@ fn terrain_mirror_counts_half_bricks_across_chunk_boundaries() {
     assert!(sim.rigid.mirrors(p) && sim.rigid.mirrors(q));
     assert!(sim.rigid.terrain_has(p));
     assert!(!sim.rigid.terrain_has(q));
+}
+
+/// Chiselling one 1.25 cm cell gives a puff of a crumb or two, no larger
+/// than the cell and short-lived; a 20 cm brush still throws a spray.
+#[test]
+fn a_dig_throws_chips_in_proportion_to_the_cut() {
+    use papinvox_core::effects::Effects;
+    papinvox_core::set_res(R);
+    let mut world = World::new();
+    world.fill_box(IVec3::splat(-4 * R), IVec3::splat(4 * R), STONE);
+    let thrown = |shape: EditShape| {
+        let mut fx = Effects::new();
+        fx.dig(&world, &shape);
+        let n = fx.emitters.iter().map(|e| e.count).sum::<u32>();
+        (n, fx.emitters.iter().map(|e| e.size).max().unwrap_or(0), fx.emitters.iter().map(|e| e.life.1).fold(0.0, f32::max))
+    };
+    let (one, size, life) = thrown(EditShape::Cell(IVec3::ZERO));
+    assert!((1..=2).contains(&one), "one cell threw {one} chips");
+    assert_eq!(size, 1, "a chip no larger than the cell");
+    assert!(life < 1.0, "crumbs of a cell settle within a second: {life}");
+    let (brush, ..) = thrown(EditShape::Sphere { center: IVec3::ZERO, radius: 2.0 * R as f32 });
+    assert!(brush >= 40, "a brush threw only {brush} chips");
 }
