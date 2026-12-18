@@ -159,6 +159,8 @@ struct TraceSet {
     /// The tiles' beams before `main_hit` (trace.wgsl `main_beam`).
     beam: ScenePipelines,
     sky: ScenePipelines,
+    /// The daylight on the sky probes under cover (trace.wgsl `cover_skylight`).
+    cover: ScenePipelines,
     /// The daylight under cover (trace.wgsl `spread_daylight`).
     day: ScenePipelines,
 }
@@ -171,9 +173,10 @@ impl TraceSet {
             let [full, fast, hit, beam] =
                 [("main", false), ("main", true), ("main_hit", false), ("main_beam", false)].map(|(entry, fast)| s.spawn(move || of(entry, fast)));
             let day = s.spawn(move || of("spread_daylight", false));
+            let cover = s.spawn(move || of("cover_skylight", false));
             let sky = of("sample_skylight", false);
             let [full, fast, hit, beam] = [full, fast, hit, beam].map(|t| t.join().expect("pipelines"));
-            Self { full, fast, hit, beam, sky, day: day.join().expect("pipelines") }
+            Self { full, fast, hit, beam, sky, cover: cover.join().expect("pipelines"), day: day.join().expect("pipelines") }
         })
     }
 
@@ -1456,6 +1459,8 @@ impl Renderer {
                 cp.set_pipeline(trace.sky.for_scene(self.body_count));
                 // 8 x 8 receivers a group, each shared by the pixels around it
                 let tile = 8 * probe_stride;
+                cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
+                cp.set_pipeline(trace.cover.for_scene(0));
                 cp.dispatch_workgroups(self.internal_size.0.div_ceil(tile), self.internal_size.1.div_ceil(tile), 1);
             }
             // what each pixel sees, then its shading (trace.wgsl main_hit, main)

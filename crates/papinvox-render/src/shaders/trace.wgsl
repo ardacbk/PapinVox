@@ -1941,8 +1941,36 @@ fn day_clear(a: vec3<f32>, b: vec3<f32>) -> bool {
     var c = vec3<i32>(floor(a));
     let edge = vec3<f32>(c + max(step, vec3<i32>(0)));
     var next = abs(edge - a) * inv;
+    // The brick a cell is in is looked up once for all its cells on the
+    // way (day_mat for each cell went through the whole index each time).
+    let dims = P.grid_dims.xyz;
+    let near = P.lod_head.y == 1;
+    var held = vec3<i32>(1 << 30);
+    var held_in = -1;
+    var entry = 0u;
     for (var i = 0; i < 96; i++) {
-        if (stops_daylight(day_mat(c))) { return false; }
+        // 0: the box, 1: the land past it in fine cells, 2: air past both
+        var at = 2;
+        var lc = c;
+        if (all(c >= vec3<i32>(0)) && all(c < dims * 8)) {
+            at = 0;
+        } else if (near) {
+            at = 1;
+            lc = c - P.lod[0].xyz;
+        }
+        var m = 0u;
+        if (at < 2) {
+            let b = lc >> vec3<u32>(3u);
+            if (at != held_in || any(b != held)) {
+                held_in = at;
+                held = b;
+                if (at == 0) { entry = brick_entry(b, dims, 0u); } else { entry = lod_brick(0, b); }
+            }
+            if (entry != 0u) {
+                if (at == 0) { m = cell_mat(entry, lc & vec3<i32>(7)); } else { m = lod_cell(0, entry, lc & vec3<i32>(7)); }
+            }
+        }
+        if (stops_daylight(m)) { return false; }
         let t = min(next.x, min(next.y, next.z));
         if (t >= len) { return true; }
         if (next.x <= next.y && next.x <= next.z) { c.x += step.x; next.x += inv.x; }
@@ -2128,9 +2156,38 @@ fn sample_skylight(@builtin(global_invocation_id) gid: vec3<u32>) {
     var fill = 1.0;
     if (t < INF) {
         let p = o + dir * t + n * 0.02;
-        if (sky_above(p, steps) == 0.0) { fill = DAY_INDOORS * daylight_at(p, n); }
+        // under cover: the daylight there is blended by cover_skylight
+        if (sky_above(p, steps) == 0.0) { fill = -1.0 - f32(pack_normal(n)); }
     }
     sky_samples[gid.x + gid.y * dims.x] = vec2<f32>(t, fill);
+}
+
+// A normal in 24 bits (8 a component), exact in an f32.
+fn pack_normal(n: vec3<f32>) -> u32 {
+    let u = vec3<u32>(round(clamp(n * 0.5 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
+    return u.x | (u.y << 8u) | (u.z << 16u);
+}
+
+fn unpack_normal(k: u32) -> vec3<f32> {
+    let u = vec3<u32>(k & 255u, (k >> 8u) & 255u, (k >> 16u) & 255u);
+    return normalize(vec3<f32>(u) / 255.0 * 2.0 - 1.0);
+}
+
+// The daylight on the probes that sample_skylight found under cover. A pass
+// of its own: few probes need it, and inlined there its walks made every
+// probe's trace slower (the open land's probes went from 1.9 to 0.9 ms).
+@compute @workgroup_size(8, 8, 1)
+fn cover_skylight(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let stride = u32(P.cam_right.w);
+    let dims = (P.resolution.xy + stride - 1u) / stride;
+    if (any(gid.xy >= dims)) { return; }
+    let i = gid.x + gid.y * dims.x;
+    let s = sky_samples[i];
+    if (s.y >= 0.0) { return; }
+    let n = unpack_normal(u32(-s.y - 1.0 + 0.5));
+    let dir = view_direction(min(gid.xy * stride + stride / 2u, P.resolution.xy - 1u), vec2<f32>(0.0));
+    let p = P.cam_pos.xyz + dir * s.x + n * 0.02;
+    sky_samples[i] = vec2<f32>(s.x, DAY_INDOORS * daylight_at(p, n));
 }
 
 // Interpolate sky visibility on the same surface. Across silhouettes, prefer

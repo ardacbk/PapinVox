@@ -420,6 +420,14 @@ fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, hq: u32, cach
         let b = c / 8;
         let e = lod_brick(0, b);
         if (e == 0u) { y = b.y * 8 - 1; open = true; continue; }
+        // as in the box: a mixed brick with no grass is crossed at once
+        // (cell by cell, the near land's scan took 8 to 20 ms when it moved)
+        if ((e & UNIFORM_BIT) == 0u && lod_brick_without_grass(e)) {
+            let low = lod_cell(0, e, vec3<i32>(c.x - b.x * 8, 0, c.z - b.z * 8));
+            open = low == 0u || (u32(palette[low].w) & MAT_FLAG_FOLIAGE) != 0u;
+            y = b.y * 8 - 1;
+            continue;
+        }
         let mat = lod_cell(0, e, c - b * 8);
         let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
         if (mat == MAT_GRASS && open && !shore_lod(c) && !water_over_lod(c)) { emit_grass(vec3<f32>(base.x, f32(y + o.y + 1), base.y), d, reach, hq, true, cache); }
@@ -441,6 +449,22 @@ fn brick_without_grass(entry: u32) -> bool {
     let n = (hdr >> 8u) & 0x1FFu;
     for (var i = 0u; i < n; i++) {
         if (((pool[base + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == MAT_GRASS) { return false; }
+    }
+    return true;
+}
+
+// brick_without_grass for a record in the near land's pool
+fn lod_brick_without_grass(entry: u32) -> bool {
+    let off = u32(P.lod[2].x) + entry - 1u;
+    let hdr = lw(0, off);
+    var base = off + 1u;
+    if ((hdr & PACKED_FULL) == 0u) { base += 16u; }
+    let b = hdr & 0xFFu;
+    if (b == 0u) { return (lw(0, base) & 0xFFFFu) != MAT_GRASS; }
+    if (b == 16u) { return false; }
+    let n = (hdr >> 8u) & 0x1FFu;
+    for (var i = 0u; i < n; i++) {
+        if (((lw(0, base + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu) == MAT_GRASS) { return false; }
     }
     return true;
 }

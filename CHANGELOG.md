@@ -193,6 +193,16 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The daylight on the sky probes under cover is found in a pass of its
+  own (`cover_skylight`) instead of inside every probe's trace, whose
+  registers it crowded: the sky probes over open land at 1080p take 0.7
+  to 1.1 ms instead of 1.0 to 2.0, a frame 10.5 to 12.0 ms instead of
+  11.5 to 12.7. The walk to the sky looks up each brick once for all its
+  cells on the way.
+- The grass over the near land crosses bricks without grass at once, as the
+  scan in the box already did: rescanning it as the near land moves takes 3
+  ms instead of 8 at the 99th percentile while walking, 9 ms instead of
+  22 at worst; frames over 33 ms on a walk drop from 9 to 4 in 900.
 - The axe no longer takes an angle: `Stroke::Hew`, `Command::Hew` and
   the hull's cut lose their `edge`, and the axe props and prompts that set
   it are gone. Old recordings with an angle still read.
