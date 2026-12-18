@@ -200,6 +200,12 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The daylight under cover looks again for walls only in the 32 frames
+  after the land changed (an edit, a body, the land past the grid), not
+  every frame: 0.6 ms a frame less on a laptop GPU when nothing changes,
+  walking in a window 14.7 down to 14.0 ms a frame (median). A shaft
+  dug open and filled again lights and darkens the room as before,
+  frame for frame.
 - The ground keeps its sun shadows from the sun map while the day goes
   by: once the sun has turned 0.1 degrees a second map is traced for
   where it is now, an eighth a frame, and copied over the first. Before,

@@ -26,6 +26,9 @@ pub struct Renderer {
     /// the eye was when it was last spread.
     daylight: wgpu::Buffer,
     daylight_at: Option<Vec3>,
+    /// Frames left in which points of the daylight look again for walls
+    /// built or dug (only the land changing moves them).
+    daylight_recheck: u32,
     frames: u32,
     trace_bgl: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
@@ -253,6 +256,10 @@ const BEAM_SLOTS: usize = 20;
 const DAYLIGHT_N: [u32; 3] = [96, 48, 96];
 /// How many points on it gets when it starts anew.
 const DAYLIGHT_REACH: u32 = 40;
+/// Frames the daylight looks again for walls after the land changed: any
+/// 16 frames in a row look at every point once (trace.wgsl
+/// `spread_daylight`), two such spans to be sure.
+const DAYLIGHT_RECHECK_FRAMES: u32 = 32;
 
 fn probe_count(size: (u32, u32)) -> usize {
     let stride = sky_stride(size.1);
@@ -596,6 +603,7 @@ impl Renderer {
             sky_samples,
             daylight,
             daylight_at: None,
+            daylight_recheck: DAYLIGHT_RECHECK_FRAMES,
             frames: 0,
             trace_bgl,
             blit_pipeline,
@@ -898,6 +906,10 @@ impl Renderer {
             self.effects.terrain_patch(change, up.terrain_bounds);
             self.reflect.terrain_changed(up.terrain_bounds);
         }
+        if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
+            // (bodies too: they stand in the grid)
+            self.daylight_recheck = DAYLIGHT_RECHECK_FRAMES;
+        }
         if grid.pool_words() > self.pool_capacity_words {
             self.pool_capacity_words = grid.pool_words() * 3 / 2;
             self.pool_buf = pool_buffer(device, self.pool_capacity_words);
@@ -997,7 +1009,7 @@ impl Renderer {
         let old = std::mem::replace(&mut self.lod, self.lod_pending.take().unwrap().0);
         self.lod_spare = Some(old.buf);
         self.rebind(device);
-        self.reflect.land_changed();
+        self.land_changed();
         false
     }
 
@@ -1019,7 +1031,7 @@ impl Renderer {
                 let old = std::mem::replace(&mut self.near, lod::NearRes::empty(device));
                 self.near_spare = Some(old.buf);
                 self.rebind(device);
-                self.reflect.land_changed();
+                self.land_changed();
             }
         }
     }
@@ -1045,7 +1057,7 @@ impl Renderer {
         self.near_spare = Some(old.buf);
         self.rebind(device);
         self.effects.near_changed(old.rows);
-        self.reflect.land_changed();
+        self.land_changed();
         false
     }
 
@@ -1061,7 +1073,7 @@ impl Renderer {
         if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
             let delta = near.grid.origin_brick * papinvox_core::world::BRICK - self.grid_origin_cells;
             self.effects.terrain_patch(change, up.terrain_bounds.map(|(lo, hi)| (lo + delta, hi + delta)));
-            self.reflect.land_changed();
+            self.land_changed();
         }
         let fits = match &self.near_pending {
             Some((res, _)) => res.apply(queue, near, up),
@@ -1242,6 +1254,14 @@ impl Renderer {
     pub fn reset_history(&mut self) {
         self.taa.prev = None;
         self.reflect.forget();
+        self.daylight_recheck = DAYLIGHT_RECHECK_FRAMES;
+    }
+
+    /// The land past the grid changed: the sun map and the daylight under
+    /// cover look at it again.
+    fn land_changed(&mut self) {
+        self.reflect.land_changed();
+        self.daylight_recheck = DAYLIGHT_RECHECK_FRAMES;
     }
 
     /// Advance the surface ripples by `dt` seconds around `center` (global
@@ -1364,8 +1384,16 @@ impl Renderer {
             None => ([0; 4], [0; 4]),
         };
         self.frames = self.frames.wrapping_add(1);
-        // (which points of the daylight are looked at again this frame)
-        let object_size = [object_size[0], object_size[1], object_size[2], (self.frames & 31) as i32];
+        // Daylight goes one point further each time: from nothing (a start,
+        // a jump) at once, as it changes a step a frame.
+        let window = DAYLIGHT_N.map(|n| n as f32 * 0.25 * 4.0 * papinvox_core::res() as f32);
+        let day_jump = s.shadows && s.debug_mode == 0 && self.daylight_at.replace(o).is_none_or(|at| (o - at).abs().cmpgt(Vec3::from_array(window)).any());
+        // (which points of the daylight are looked at again this frame, and
+        // whether any are: 32 while the land has changed of late, but not
+        // while the light spreads many times, the same points each time)
+        let recheck = if self.daylight_recheck > 0 && !day_jump { 32 } else { 0 };
+        self.daylight_recheck = self.daylight_recheck.saturating_sub(1);
+        let object_size = [object_size[0], object_size[1], object_size[2], (self.frames & 31) as i32 | recheck];
         let wind_dir = s.wind.normalize_or(glam::Vec2::new(0.87, 0.49));
         let lr = &self.lights;
         let mut p = Params {
@@ -1447,10 +1475,7 @@ impl Renderer {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("trace"), timestamp_writes: ts });
             cp.set_bind_group(0, &self.trace_bg, &[]);
             if s.shadows && fx_on {
-                // Daylight goes one point further each time: from nothing (a
-                // start, a jump) at once, as it changes a step a frame.
-                let window = DAYLIGHT_N.map(|n| n as f32 * 0.25 * 4.0 * papinvox_core::res() as f32);
-                let jump = self.daylight_at.replace(o).is_none_or(|at| (o - at).abs().cmpgt(Vec3::from_array(window)).any());
+                let jump = day_jump;
                 cp.set_pipeline(trace.day.for_scene(0));
                 let [x, y, z] = DAYLIGHT_N.map(|n| n / 4);
                 for _ in 0..if jump { DAYLIGHT_REACH } else { 1 } {

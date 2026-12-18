@@ -1996,7 +1996,8 @@ fn day_get(w: vec3<i32>) -> u32 {
 @compute @workgroup_size(4, 4, 4)
 fn spread_daylight(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = DAY_U;
-    let turn = u32(P.object_size.w);
+    let turn = u32(P.object_size.w) & 31u;
+    let recheck = (u32(P.object_size.w) & 32u) != 0u;
     let z = gid.z % n.z;
     let at = vec3<u32>(gid.x * 2u + ((gid.y + z + turn + gid.z / n.z) & 1u), gid.y, z);
     let i = at.x + n.x * (at.y + n.y * at.z);
@@ -2010,13 +2011,13 @@ fn spread_daylight(@builtin(global_invocation_id) gid: vec3<u32>) {
     var v = held;
     let fresh = (v & 0x7FE0u) != tag;
     var light = f32(v >> 16u);
-    // An eighth of the points look again for walls built or dug each
-    // frame, every point once a round of 16 frames. Bit 15 holds the round
-    // a point looked in last, so that it looks once a round: on a jump the
-    // light spreads many times in one frame and the same eighth looked
-    // again each time (40 times, 33 ms on a laptop GPU).
-    let round = ((turn >> 4u) & 1u) << 15u;
-    let due = ((gid.x + at.y * 3u + at.z * 5u + turn / 2u) & 7u) == 0u && (held & 0x8000u) != round;
+    // While the land has changed of late (`recheck`), an eighth of the
+    // points look again for walls built or dug each frame, every point once
+    // in any 16 frames in a row (0.6 ms a frame on a laptop GPU, for nothing
+    // when nothing changed). Not on a jump: the light spreads many times in
+    // that frame and the same eighth would look again each time (40 times,
+    // 33 ms on a laptop GPU).
+    let due = recheck && ((gid.x + at.y * 3u + at.z * 5u + turn / 2u) & 7u) == 0u;
     if (fresh || due) {
         let p = day_point(w);
         let s = f32(day_step());
@@ -2027,7 +2028,7 @@ fn spread_daylight(@builtin(global_invocation_id) gid: vec3<u32>) {
                 | select(4u, 0u, day_clear(p, p + vec3<f32>(0.0, 0.0, s)))
                 | select(0u, 16u, sky_column(p) > 0.0);
         }
-        v = tag | shut | round;
+        v = tag | shut;
         if (fresh) { light = 0.0; }
     }
     if ((v & 16u) != 0u) {
