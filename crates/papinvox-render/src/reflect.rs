@@ -628,6 +628,18 @@ mod tests {
     /// band a frame behind it is the one a full trace makes.
     #[test]
     fn a_turning_sun_gets_its_map_a_band_a_frame() {
+        turning_sun(None);
+    }
+
+    /// A pillar raised while the next map is under way, after most of its
+    /// bands: the map in front once it is done still matches a full trace
+    /// of the land with the pillar.
+    #[test]
+    fn an_edit_reaches_the_map_traced_behind() {
+        turning_sun(Some(7));
+    }
+
+    fn turning_sun(edit_at: Option<i32>) {
         use crate::{Camera, FrameSettings, Renderer};
         use papinvox_core::{material::ids, raycast::GpuGrid, world::World};
         let Ok((device, queue, _)) = crate::probe::headless_device() else {
@@ -640,7 +652,7 @@ mod tests {
         for x in [12, 30, 48] {
             world.fill_box(IVec3::new(x, 8, 20), IVec3::new(x + 4, 40, 24), ids::STONE);
         }
-        let grid = GpuGrid::from_world(&world, IVec3::ZERO, size / papinvox_core::world::BRICK);
+        let mut grid = GpuGrid::from_world(&world, IVec3::ZERO, size / papinvox_core::world::BRICK);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sun map test"),
@@ -667,6 +679,22 @@ mod tests {
         while renderer.reflect.map_last.unwrap().1 == before {
             frames += 1;
             assert!(frames <= 1 + SUN_MAP_N as i32 / SUN_MAP_BAND, "the back map never came in front");
+            if edit_at == Some(frames) {
+                let (lo, hi) = (IVec3::new(40, 8, 36), IVec3::new(46, 44, 42));
+                world.fill_box(lo, hi, ids::STONE);
+                let b = papinvox_core::world::BRICK;
+                let mut bricks = Vec::new();
+                for x in lo.x / b..=(hi.x - 1) / b {
+                    for y in lo.y / b..=(hi.y - 1) / b {
+                        for z in lo.z / b..=(hi.z - 1) / b {
+                            bricks.push(IVec3::new(x, y, z));
+                        }
+                    }
+                }
+                let up = grid.update(&world, &bricks);
+                assert!(up.terrain_bounds.is_some());
+                renderer.apply_upload(&device, &queue, &grid, &up);
+            }
             renderer.render(&device, &queue, &view, &cam, 64. / 48., &settings, 2 + frames as u32);
             assert!(renderer.reflect.ground_valid, "frame {frames}: the ground left the map");
             assert_eq!(renderer.reflect.map_last.unwrap().0, corner);
