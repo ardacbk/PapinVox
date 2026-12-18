@@ -51,7 +51,7 @@ pub struct Renderer {
     scene_depth_view: wgpu::TextureView,
     scene_z_view: wgpu::TextureView,
     hdr_tex: wgpu::Texture,
-    reflect: Reflect,
+    pub(crate) reflect: Reflect,
     /// Glass and polished surfaces, when any material has such a finish.
     finish: Option<finish::FinishPass>,
     /// Where the trace's compiled pipelines are kept between starts, if the
@@ -1241,7 +1241,7 @@ impl Renderer {
     /// Forget the temporal history (camera cut, new still).
     pub fn reset_history(&mut self) {
         self.taa.prev = None;
-        self.reflect.map_last = None;
+        self.reflect.forget();
     }
 
     /// Advance the surface ripples by `dt` seconds around `center` (global

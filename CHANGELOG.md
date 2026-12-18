@@ -200,6 +200,13 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The ground keeps its sun shadows from the sun map while the day goes
+  by: once the sun has turned 0.1 degrees a second map is traced for
+  where it is now, an eighth a frame, and copied over the first. Before,
+  every pixel cast its own ray to the sun whenever the sun moved: the
+  shading pass 8.1 down to 3.5 ms at 1080p on a laptop GPU, frames
+  walking at sunrise 16.5 down to 14.8 ms (median), frames over 20 ms
+  32 to 107 down to 9 to 13 in 1,500. The second map takes 8 MB more (16 MB with glass).
 - The grass scans every column again once the eye has climbed or
   dropped 6 m instead of 3, and reaches 14 m over where its rows were
   set instead of 8: full grass scans in a ride over hills 13 down to 6,

@@ -18,10 +18,15 @@ pub(crate) struct Reflect {
     pub(crate) map_pipeline: wgpu::ComputePipeline,
     pub(crate) map_bgl: wgpu::BindGroupLayout,
     pub(crate) map_bg: Option<wgpu::BindGroup>,
+    map_tex: wgpu::Texture,
     pub(crate) map_view: wgpu::TextureView,
     /// Glass on the way to the sun (trace.wgsl `sun_glass`), a texel without
     /// any glass registered.
+    glass_tex: wgpu::Texture,
     pub(crate) glass_view: wgpu::TextureView,
+    /// The map for where the sun has gone meanwhile, a band a frame.
+    back: BackMap,
+    fill: Option<Fill>,
     /// Which texels of the sun map to trace this frame (trace.wgsl SunJobs).
     pub(crate) jobs_buf: wgpu::Buffer,
     /// Window corner and sun direction the map was last traced for.
@@ -38,10 +43,38 @@ pub(crate) struct Reflect {
     ground_valid: bool,
 }
 
+/// A second sun map, traced a band a frame for where the sun has turned to
+/// while the first one serves, then copied over it.
+struct BackMap {
+    map_tex: wgpu::Texture,
+    glass_tex: wgpu::Texture,
+    jobs_buf: wgpu::Buffer,
+    bg: Option<wgpu::BindGroup>,
+}
+
+/// The back map under way: its corner, its sun and how many bands are done.
+#[derive(Clone, Copy, Debug)]
+struct Fill {
+    corner: [i32; 2],
+    direction: Vec3,
+    bands: i32,
+    /// The land past the grid changed after some of its bands: swept again
+    /// once it is in front, as the front map would have been.
+    land_changed: bool,
+}
+
 /// Texels across the sun-space depth map (trace.wgsl SUN_MAP_N).
 pub(crate) const SUN_MAP_N: u32 = 1024;
 /// Metres the sun map spans (trace.wgsl SUN_MAP_M).
 pub(crate) const SUN_MAP_M: f32 = 72.0;
+/// How far the sun turns (degrees) before a back map is begun for where it
+/// is now: a day of 24 minutes turns it this far in 0.4 s, and a shadow
+/// 20 m long moves 3.5 cm.
+const SUN_MAP_TURN_DEG: f32 = 0.1;
+/// How far behind the sun the map may lag while the ground takes its
+/// shadows from it (exact rays past that): room for a back map of 8 frames
+/// at 20 frames a second in a day of 10 minutes.
+const SUN_MAP_LAG_DEG: f32 = 0.5;
 /// Rows of the sun map traced again each frame: all of it every 8 frames.
 pub(crate) const SUN_MAP_BAND: i32 = SUN_MAP_N as i32 / 8;
 
@@ -268,27 +301,40 @@ impl Reflect {
             cache: None,
         });
         let map = |label, n| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rg32Float,
-                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&wgpu::TextureViewDescriptor::default())
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg32Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
         };
-        let map_view = map("sun map", SUN_MAP_N);
-        let glass_view = map("sun through glass", if any_finish() { SUN_MAP_N } else { 1 });
-        let jobs_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sun map jobs"),
-            size: std::mem::size_of::<SunJobs>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let glass_n = if any_finish() { SUN_MAP_N } else { 1 };
+        let map_tex = map("sun map", SUN_MAP_N);
+        let map_view = map_tex.create_view(&Default::default());
+        let glass_tex = map("sun through glass", glass_n);
+        let glass_view = glass_tex.create_view(&Default::default());
+        let jobs = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<SunJobs>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let jobs_buf = jobs("sun map jobs");
+        let back = BackMap {
+            map_tex: map("next sun map", SUN_MAP_N),
+            glass_tex: map("next sun through glass", glass_n),
+            jobs_buf: jobs("next sun map jobs"),
+            bg: None,
+        };
         Self {
             pipeline,
             bgl,
@@ -298,8 +344,12 @@ impl Reflect {
             map_pipeline,
             map_bgl,
             map_bg: None,
+            map_tex,
             map_view,
+            glass_tex,
             glass_view,
+            back,
+            fill: None,
             jobs_buf,
             map_last: None,
             map_band: 0,
@@ -328,21 +378,26 @@ impl Reflect {
         (lod, near): (&wgpu::Buffer, &wgpu::Buffer),
         lights: &LightRes,
     ) {
-        self.map_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun map bg"),
-            layout: &self.map_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: index.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: pool.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: palette.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&self.map_view) },
-                wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(&self.glass_view) },
-                wgpu::BindGroupEntry { binding: 24, resource: self.jobs_buf.as_entire_binding() },
-            ],
-        }));
+        let map_bg = |label, map: &wgpu::TextureView, glass: &wgpu::TextureView, jobs: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.map_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: index.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: pool.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: palette.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 29, resource: lod.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(map) },
+                    wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(glass) },
+                    wgpu::BindGroupEntry { binding: 24, resource: jobs.as_entire_binding() },
+                ],
+            })
+        };
+        self.map_bg = Some(map_bg("sun map bg", &self.map_view, &self.glass_view, &self.jobs_buf));
+        let (back_map, back_glass) = (self.back.map_tex.create_view(&Default::default()), self.back.glass_tex.create_view(&Default::default()));
+        self.back.bg = Some(map_bg("next sun map bg", &back_map, &back_glass, &self.back.jobs_buf));
         let extent = wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 };
         if self.extent != extent {
             self.copy = None;
@@ -398,6 +453,21 @@ impl Reflect {
     fn sweep(&mut self) {
         self.bands_left = SUN_MAP_N as i32 / SUN_MAP_BAND;
         self.sweep_soft = false;
+        self.restart_fill();
+    }
+
+    /// Trace the whole map again next frame, the back one dropped.
+    pub(crate) fn forget(&mut self) {
+        self.map_last = None;
+        self.fill = None;
+    }
+
+    /// Rows of the back map already traced may be stale: begin it again.
+    fn restart_fill(&mut self) {
+        if let Some(fill) = &mut self.fill {
+            fill.bands = 0;
+            fill.land_changed = false;
+        }
     }
 
     /// The land past the grid was replaced or extended round the eye: trace
@@ -405,6 +475,10 @@ impl Reflect {
     pub(crate) fn land_changed(&mut self) {
         self.sweep_soft |= self.bands_left == 0;
         self.bands_left = SUN_MAP_N as i32 / SUN_MAP_BAND;
+        // (often while walking: begun again each time it might never end)
+        if let Some(fill) = &mut self.fill {
+            fill.land_changed |= fill.bands > 0;
+        }
     }
 
     /// Update the world-space depth map before terrain or shafts sample it.
@@ -417,45 +491,98 @@ impl Reflect {
     ) -> bool {
         match (light, self.map_bg.clone()) {
             (Some((sun, cam, steps)), Some(mbg)) => {
+                let n = SUN_MAP_N as i32;
+                let current = sun.normalize();
                 let steady = self.last_light.is_none_or(|last| last == sun);
                 self.last_light = Some(sun);
-                if steady && self.map_last.is_some_and(|(_, anchor)| anchor != sun.normalize()) {
-                    self.map_last = None;
-                }
                 if self.last_steps != Some(steps) {
                     self.sweep();
                 }
                 self.last_steps = Some(steps);
+                // A finished back map replaces the front one, rows and all.
+                let swap = self.fill.filter(|fill| fill.bands * SUN_MAP_BAND >= n);
+                if let Some(fill) = swap {
+                    self.fill = None;
+                    self.map_last = Some((fill.corner, fill.direction));
+                    self.bands_left = if fill.land_changed { n / SUN_MAP_BAND } else { 0 };
+                    self.sweep_soft = fill.land_changed;
+                }
                 let band = (self.bands_left > 0).then_some(self.map_band);
                 let (mut jobs, corner) = sun_map_jobs(sun, cam, self.map_last, band);
-                if self.dirty_cells.take().is_some_and(|bounds| !jobs.refresh_cells(bounds)) {
+                let dirty = self.dirty_cells.take();
+                if dirty.is_some_and(|bounds| !jobs.refresh_cells(bounds)) {
                     self.sweep();
                 }
-                if jobs.rects[0][2..] == [SUN_MAP_N as i32, SUN_MAP_N as i32] {
+                let whole = jobs.rects[0][2..] == [n, n];
+                if whole {
                     self.bands_left = 0;
+                    self.fill = None;
                 } else if band.is_some() {
                     self.bands_left -= 1;
-                    self.map_band = (self.map_band + SUN_MAP_BAND) % SUN_MAP_N as i32;
+                    self.map_band = (self.map_band + SUN_MAP_BAND) % n;
                 }
-                self.map_last = Some((corner, Vec3::from_slice(&jobs.direction)));
+                let anchor = Vec3::from_slice(&jobs.direction[..3]);
+                self.map_last = Some((corner, anchor));
+                // The sun has gone on with the day, or stopped short of the
+                // map's: the map for where it is now is traced behind this
+                // one a band a frame (all at once: 5 ms more in one frame
+                // at 1080p), and the ground keeps its shadows from the map
+                // (exact rays from every pixel: 4.6 ms more each frame).
+                let turned = anchor.dot(current) < SUN_MAP_TURN_DEG.to_radians().cos() || (steady && anchor != current);
+                if self.fill.is_none() && turned {
+                    let (next, next_corner) = sun_map_jobs(sun, cam, None, None);
+                    self.fill = Some(Fill { corner: next_corner, direction: Vec3::from_slice(&next.direction[..3]), bands: 0, land_changed: false });
+                }
+                let mut back = None;
+                if let Some(fill) = &mut self.fill {
+                    let mut next = SunJobs {
+                        window: [fill.corner[0], fill.corner[1], 1, n * SUN_MAP_BAND],
+                        direction: fill.direction.extend(0.0).to_array(),
+                        ..Default::default()
+                    };
+                    next.rects[0] = [fill.corner[0], fill.corner[1] + fill.bands * SUN_MAP_BAND, n, SUN_MAP_BAND];
+                    if dirty.is_some_and(|bounds| !next.refresh_cells(bounds)) {
+                        fill.bands = 0;
+                        fill.land_changed = false;
+                        next.rects[0][1] = fill.corner[1];
+                        next.window[2] = 1;
+                        next.window[3] = n * SUN_MAP_BAND;
+                    }
+                    fill.bands += 1;
+                    queue.write_buffer(&self.back.jobs_buf, 0, bytemuck::bytes_of(&next));
+                    back = Some(next.window[3]);
+                }
                 // Ground uses exact rays until edits have reached every row.
-                let valid = (self.bands_left == 0 || self.sweep_soft) && steady;
+                let near_sun = anchor.dot(current) >= SUN_MAP_LAG_DEG.to_radians().cos();
+                let valid = (self.bands_left == 0 || self.sweep_soft) && near_sun;
                 jobs.direction[3] = if valid { 1.0 } else { 0.0 };
-                if jobs.window[3] > 0 || valid != self.ground_valid {
+                if jobs.window[3] > 0 || valid != self.ground_valid || swap.is_some() {
                     queue.write_buffer(&self.jobs_buf, 0, bytemuck::bytes_of(&jobs));
                 }
                 self.ground_valid = valid;
-                if jobs.window[3] > 0 {
+                if swap.is_some() && !whole {
+                    for (from, to) in [(&self.back.map_tex, &self.map_tex), (&self.back.glass_tex, &self.glass_tex)] {
+                        enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
+                    }
+                }
+                if jobs.window[3] > 0 || back.is_some() {
                     let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sun map"), timestamp_writes: ts });
                     cp.set_pipeline(&self.map_pipeline);
-                    cp.set_bind_group(0, &mbg, &[]);
-                    cp.dispatch_workgroups((jobs.window[3] as u32).div_ceil(64), 1, 1);
+                    if jobs.window[3] > 0 {
+                        cp.set_bind_group(0, &mbg, &[]);
+                        cp.dispatch_workgroups((jobs.window[3] as u32).div_ceil(64), 1, 1);
+                    }
+                    if let (Some(texels), Some(bg)) = (back, &self.back.bg) {
+                        cp.set_bind_group(0, bg, &[]);
+                        cp.dispatch_workgroups((texels as u32).div_ceil(64), 1, 1);
+                    }
                     return true;
                 }
             }
             _ => {
                 self.map_last = None;
                 self.last_light = None;
+                self.fill = None;
             }
         }
         false
@@ -474,6 +601,87 @@ impl Reflect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_map(r: &Reflect, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[f32; 2]> {
+        let n = SUN_MAP_N;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sun map readback"),
+            size: u64::from(n * n * 8),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            r.map_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 8), rows_per_image: None } },
+            r.map_tex.size(),
+        );
+        queue.submit(Some(enc.finish()));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = buffer.slice(..).get_mapped_range();
+        bytemuck::cast_slice(&data).to_vec()
+    }
+
+    /// The sun goes on a little: the ground keeps its shadows from the map
+    /// all the while, no frame traces the whole map, and the map traced a
+    /// band a frame behind it is the one a full trace makes.
+    #[test]
+    fn a_turning_sun_gets_its_map_a_band_a_frame() {
+        use crate::{Camera, FrameSettings, Renderer};
+        use papinvox_core::{material::ids, raycast::GpuGrid, world::World};
+        let Ok((device, queue, _)) = crate::probe::headless_device() else {
+            eprintln!("no GPU adapter for the sun map");
+            return;
+        };
+        let size = IVec3::new(64, 64, 64);
+        let mut world = World::with_chunks(size / papinvox_core::world::CHUNK);
+        world.fill_box(IVec3::ZERO, IVec3::new(size.x, 8, size.z), ids::GRASS);
+        for x in [12, 30, 48] {
+            world.fill_box(IVec3::new(x, 8, 20), IVec3::new(x + 4, 40, 24), ids::STONE);
+        }
+        let grid = GpuGrid::from_world(&world, IVec3::ZERO, size / papinvox_core::world::BRICK);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun map test"),
+            size: wgpu::Extent3d { width: 64, height: 48, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let cam = Camera::look_at(Vec3::new(32., 30., 60.), Vec3::new(32., 8., 30.), 65.);
+        let first = Vec3::new(0.5, 0.7, 0.3).normalize();
+        let turned = glam::Quat::from_rotation_y(0.3f32.to_radians()) * first;
+        let mut settings = FrameSettings { sun_dir: first, ..FrameSettings::default() };
+        let mut renderer = Renderer::new(&device, &queue, format, &grid, (64, 48));
+        for frame in 0..3 {
+            renderer.render(&device, &queue, &view, &cam, 64. / 48., &settings, frame);
+        }
+        let (corner, before) = renderer.reflect.map_last.unwrap();
+        settings.sun_dir = turned;
+        let mut frames = 0;
+        while renderer.reflect.map_last.unwrap().1 == before {
+            frames += 1;
+            assert!(frames <= 1 + SUN_MAP_N as i32 / SUN_MAP_BAND, "the back map never came in front");
+            renderer.render(&device, &queue, &view, &cam, 64. / 48., &settings, 2 + frames as u32);
+            assert!(renderer.reflect.ground_valid, "frame {frames}: the ground left the map");
+            assert_eq!(renderer.reflect.map_last.unwrap().0, corner);
+        }
+        // (a frame to begin it, a band a frame, in front the frame after)
+        assert_eq!(frames, 1 + SUN_MAP_N as i32 / SUN_MAP_BAND);
+        let mut fresh = Renderer::new(&device, &queue, format, &grid, (64, 48));
+        fresh.render(&device, &queue, &view, &cam, 64. / 48., &settings, 0);
+        assert_eq!(renderer.reflect.map_last, fresh.reflect.map_last);
+        let (banded, whole) = (read_map(&renderer.reflect, &device, &queue), read_map(&fresh.reflect, &device, &queue));
+        let lit = whole.iter().filter(|t| t[0] > -f32::INFINITY).count();
+        assert!(lit > 1000, "{lit} texels hit anything");
+        let differ = banded.iter().zip(&whole).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "{differ} texels differ from a full trace");
+    }
 
     #[test]
     fn terrain_edits_cover_their_projected_texels_within_the_refresh_budget() {
