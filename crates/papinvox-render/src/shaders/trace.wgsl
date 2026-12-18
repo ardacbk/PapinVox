@@ -2010,7 +2010,14 @@ fn spread_daylight(@builtin(global_invocation_id) gid: vec3<u32>) {
     var v = held;
     let fresh = (v & 0x7FE0u) != tag;
     var light = f32(v >> 16u);
-    if (fresh || ((gid.x + at.y * 3u + at.z * 5u + turn / 2u) & 7u) == 0u) {
+    // An eighth of the points look again for walls built or dug each
+    // frame, every point once a round of 16 frames. Bit 15 holds the round
+    // a point looked in last, so that it looks once a round: on a jump the
+    // light spreads many times in one frame and the same eighth looked
+    // again each time (40 times, 33 ms on a laptop GPU).
+    let round = ((turn >> 4u) & 1u) << 15u;
+    let due = ((gid.x + at.y * 3u + at.z * 5u + turn / 2u) & 7u) == 0u && (held & 0x8000u) != round;
+    if (fresh || due) {
         let p = day_point(w);
         let s = f32(day_step());
         var shut = 8u;
@@ -2020,7 +2027,7 @@ fn spread_daylight(@builtin(global_invocation_id) gid: vec3<u32>) {
                 | select(4u, 0u, day_clear(p, p + vec3<f32>(0.0, 0.0, s)))
                 | select(0u, 16u, sky_column(p) > 0.0);
         }
-        v = tag | shut;
+        v = tag | shut | round;
         if (fresh) { light = 0.0; }
     }
     if ((v & 16u) != 0u) {

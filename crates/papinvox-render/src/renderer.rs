@@ -1365,7 +1365,7 @@ impl Renderer {
         };
         self.frames = self.frames.wrapping_add(1);
         // (which points of the daylight are looked at again this frame)
-        let object_size = [object_size[0], object_size[1], object_size[2], (self.frames & 15) as i32];
+        let object_size = [object_size[0], object_size[1], object_size[2], (self.frames & 31) as i32];
         let wind_dir = s.wind.normalize_or(glam::Vec2::new(0.87, 0.49));
         let lr = &self.lights;
         let mut p = Params {

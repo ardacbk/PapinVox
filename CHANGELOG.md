@@ -200,6 +200,11 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The first frame after the camera jumps (a new start, a teleport) no
+  longer takes 34 to 38 ms on a laptop GPU: the daylight under cover
+  spreads 40 times then, and each time the same eighth of its points
+  looked again for walls. Now a point looks once a round of 16 frames;
+  that frame takes 19 to 22 ms.
 - On Windows the threads of background land work (the parallel maps
   run under `gen::as_background`) give way to the frame's: their
   priority is below normal while they work, but for the land the
