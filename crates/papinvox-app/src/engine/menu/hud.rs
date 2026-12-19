@@ -134,18 +134,19 @@ impl Engine {
     /// tool row and what is over it; a change slides out to their left.
     fn draw_tally(&self, c: &mut Canvas, sw: i32, sh: i32) {
         let tally = &self.field.tally;
-        let gauge = self.field.gauge;
-        if tally.is_empty() && gauge.is_none() {
+        let gauges = &self.field.gauges;
+        if tally.is_empty() && gauges.is_empty() {
             return;
         }
         let (size, gap) = (20, 2);
         let texts: Vec<String> = tally.iter().map(|t| t.value.to_string()).collect();
         let width = 22 + texts.iter().map(|s| Ui::label_width(s, true)).max().unwrap_or(0).max(26);
         let x = sw - width - 8;
-        let rows = tally.len() as i32 + i32::from(gauge.is_some());
+        let rows = (tally.len() + gauges.len()) as i32;
         let top = sh - 7 - rows * (size + gap) + gap;
         c.rect([x - 3, top - 3, width + 6, rows * (size + gap) - gap + 6], fade(INK, 0.55));
-        let top = if let Some(g) = gauge {
+        for (i, g) in gauges.iter().enumerate() {
+            let top = top + i as i32 * (size + gap);
             c.rect([x, top, width, size], fade(INK, 0.78));
             if g.short {
                 c.rect([x - 1, top, 1, size], CORAL);
@@ -166,10 +167,8 @@ impl Engine {
                     c.rect([cx + dx, y, 1 + 2 * row, 1], if up { MINT } else { CORAL });
                 }
             }
-            top + size + gap
-        } else {
-            top
-        };
+        }
+        let top = top + gauges.len() as i32 * (size + gap);
         for (i, (t, text)) in tally.iter().zip(&texts).enumerate() {
             let y = top + i as i32 * (size + gap);
             c.rect([x, y, width, size], fade(INK, 0.78));

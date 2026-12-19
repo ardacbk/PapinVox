@@ -57,10 +57,24 @@ pub struct Gauge {
     pub trend: i8,
 }
 
+/// What the player's body did since the game last asked
+/// ([`Engine::take_effort`]): what a game charges its player's stamina or
+/// hunger for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Effort {
+    /// Strokes of the working tools ([`Tool::works`]) that reached what
+    /// they work: a blow of the axe into wood, a cut or scoop of the land.
+    pub strokes: u32,
+    /// Jumps off the ground.
+    pub jumps: u32,
+    /// Seconds spent running on the ground.
+    pub run_s: f32,
+}
+
 pub(super) struct FieldKit {
     pub(super) previous: Tool,
     pub(super) tally: Vec<Tally>,
-    pub(super) gauge: Option<Gauge>,
+    pub(super) gauges: Vec<Gauge>,
     pub(super) veil: [f32; 4],
     /// The latest change of each counter and when it happened.
     pub(super) moved: Vec<(i64, u64)>,
@@ -125,7 +139,7 @@ impl Default for FieldKit {
         Self {
             previous: Tool::Earth,
             tally: vec![],
-            gauge: None,
+            gauges: vec![],
             veil: [0.0; 4],
             moved: vec![],
             harvest: vec![],
@@ -209,13 +223,34 @@ impl Engine {
     }
 
     /// Show a need over the counters at the bottom right, such as warmth
-    /// or hunger; `None` shows none.
+    /// or hunger; `None` shows none. The same as [`Engine::set_gauges`]
+    /// with one gauge or none.
     pub fn set_gauge(&mut self, gauge: Option<Gauge>) {
-        self.field.gauge = gauge;
+        self.set_gauges(gauge.as_slice());
     }
 
+    /// The first gauge shown.
     pub fn gauge(&self) -> Option<Gauge> {
-        self.field.gauge
+        self.field.gauges.first().copied()
+    }
+
+    /// Show these needs over the counters at the bottom right, one bar a
+    /// row from the top down (warmth, stamina, what was eaten and how much
+    /// of it is left); an empty list shows none.
+    pub fn set_gauges(&mut self, gauges: &[Gauge]) {
+        self.field.gauges.clear();
+        self.field.gauges.extend_from_slice(gauges);
+    }
+
+    /// The gauges shown.
+    pub fn gauges(&self) -> &[Gauge] {
+        &self.field.gauges
+    }
+
+    /// What the player's body did since the last call: the strokes of the
+    /// working tools, jumps and seconds of running (see [`Effort`]).
+    pub fn take_effort(&mut self) -> Effort {
+        std::mem::take(&mut self.effort)
     }
 
     /// Wash `color` in from the edges of the view, under the HUD: frost, a
@@ -445,6 +480,7 @@ impl Engine {
             return;
         }
         self.field.swing = Some(self.sim.tick);
+        self.effort.strokes += 1;
         let id = self.next_op();
         self.sim.submit(Command::Stroke { op_id: id, at: h.cell, radius, mode });
         self.field.pending.push(Pending { id, at: h.cell, radius, material: h.material, mode });

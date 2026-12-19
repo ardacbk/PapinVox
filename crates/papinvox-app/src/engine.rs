@@ -36,7 +36,7 @@ mod exterior;
 mod fieldwork;
 mod menu;
 mod regions;
-pub use fieldwork::{young_tree, Gauge, Planting, Supply, Tally};
+pub use fieldwork::{young_tree, Effort, Gauge, Planting, Supply, Tally};
 pub use regions::BoxOp;
 mod shapes;
 pub(crate) use menu::branded_loading;
@@ -167,9 +167,17 @@ pub struct Controls {
     pub look_speed: f32,
     /// Radians per second with the gamepad's look stick all the way over.
     pub pad_look_speed: f32,
-    /// Walking speed, metres per second (Shift runs 1.6 times faster,
-    /// crouching is 0.45 times as fast).
+    /// Walking speed, metres per second (Shift runs [`Controls::run_factor`]
+    /// times faster, crouching is 0.45 times as fast).
     pub walk_speed: f32,
+    /// How much faster running is than walking: 1.6 by default; 1 takes
+    /// running away (a game's exhausted player).
+    pub run_factor: f32,
+    /// How long the working tools (the axe, Sculpt, the land tools; see
+    /// [`Tool::works`]) take between strokes, as a multiple of their own
+    /// pace: 1 by default, 2 works half as fast (a tired player). Clicking
+    /// faster does not get round it.
+    pub work_pace: f32,
     /// Flying speed, metres per second.
     pub fly_speed: f32,
     /// Flying speed with Shift, metres per second. The land past the world's
@@ -231,6 +239,8 @@ impl Default for Controls {
             look_speed: 0.0025,
             pad_look_speed: 2.8,
             walk_speed: 4.0,
+            run_factor: 1.6,
+            work_pace: 1.0,
             fly_speed: 14.0,
             fly_fast_speed: 20.0,
             pause_menu: true,
@@ -287,6 +297,9 @@ pub struct GpuInfo {
     /// Size of the drawn frame in pixels.
     pub output_size: (u32, u32),
 }
+
+/// How far the player reaches to pick something up, metres.
+pub(crate) const GRAB_REACH_M: f32 = 3.5;
 
 /// The time of day, which moves the sun (and the moon) across the sky.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -488,6 +501,8 @@ pub struct Engine {
     message: (String, f32),
     /// Distance walked since the last footstep, cells.
     stride: f32,
+    /// What the player's body did since the game last asked.
+    effort: Effort,
     /// The ambient beds (water, rain) as last measured, and the seconds
     /// until the next measurement.
     pub ambience: Ambience,
@@ -696,6 +711,7 @@ impl Engine {
             trail: Vec::new(),
             message: (String::new(), 0.0),
             stride: 0.0,
+            effort: Effort::default(),
             ambience: Ambience::default(),
             ambience_due: 0.0,
             fires: Vec::new(),
@@ -1633,7 +1649,7 @@ impl Engine {
             && !self.aboard()
             && (self.menu.tool.repeats()
                 || self.menu.tool == Tool::Modules && self.builder.as_ref().is_some_and(|b| b.repeat(self, self.action_held(action::DIG))))
-            && self.sim.tick >= self.last_edit_tick + self.menu.tool.repeat_delay(self.controls.edit_repeat_ticks)
+            && self.sim.tick >= self.last_edit_tick + self.stroke_delay()
         {
             if self.action_held(action::DIG) {
                 self.apply_equipped(true);
@@ -2106,7 +2122,7 @@ impl Engine {
             self.status = "dropped".into();
             return;
         }
-        let reach = 3.5;
+        let reach = GRAB_REACH_M;
         let body = self.pick_body(reach);
         let cell = self.pick(reach);
         match (body, cell) {
@@ -2254,6 +2270,42 @@ impl Engine {
         }
     }
 
+    /// Take the whole object holding cell `at` out of the world for the
+    /// game (a mushroom picked, a flower gathered): its cells, or why there
+    /// is none. Unlike [`Engine::break_object`] it is not an undo step, so
+    /// undo cannot put back what the game has already counted; the cells
+    /// are in [`Engine::take_harvest`] like any other.
+    pub fn take_object(&mut self, at: IVec3) -> Result<Vec<(IVec3, MaterialId)>, String> {
+        let cells = self.object_at(at)?;
+        let op_id = self.next_op();
+        self.sim.submit(Command::Object { op_id, at, lift: false });
+        Ok(cells)
+    }
+
+    /// Give the cells of `from` in `shape` the material `to` on the next
+    /// tick, for the game (berries picked off a bush leave leaves): how
+    /// many. Not an undo step, like [`Engine::take_object`]. `to` must not
+    /// be air or water; nothing changes then.
+    pub fn swap_cells(&mut self, shape: EditShape, from: MaterialId, to: MaterialId) -> usize {
+        if from == to || matches!(to, AIR | ids::WATER) {
+            return 0;
+        }
+        let (lo, hi) = shape.bounds();
+        let mut prefab = papinvox_core::prefab::Prefab::new(hi - lo);
+        let mut n = 0;
+        shape.for_each_cell(|p| {
+            if self.sim.world.material(p) == from {
+                prefab.set(p - lo, to);
+                n += 1;
+            }
+        });
+        if n > 0 {
+            let op_id = self.next_op();
+            self.sim.submit(Command::Stamp { op_id, at: lo, prefab: Arc::new(prefab) });
+        }
+        n
+    }
+
     /// Throw the carried piece where the camera looks.
     pub fn throw(&mut self) {
         let Some((id, _)) = self.held.take() else { return };
@@ -2336,6 +2388,18 @@ impl Engine {
         }
     }
 
+    /// Ticks between repeated strokes of the tool in hand while a button is
+    /// held: its own pace, slowed by [`Controls::work_pace`] for a working
+    /// tool.
+    pub(crate) fn stroke_delay(&self) -> u64 {
+        let ticks = self.menu.tool.repeat_delay(self.controls.edit_repeat_ticks);
+        if self.menu.tool.works() {
+            (ticks as f32 * self.controls.work_pace.max(1.0)).round() as u64
+        } else {
+            ticks
+        }
+    }
+
     fn movement(&mut self, dt: f32, push_bodies: bool) {
         let (f, r, _) = self.camera.basis();
         let flat = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
@@ -2370,11 +2434,14 @@ impl Engine {
                 * if pl.crouching {
                     0.45
                 } else if run {
-                    1.6
+                    self.controls.run_factor
                 } else {
                     1.0
                 };
             let mut wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * amount * speed * cpm;
+            if run && !pl.crouching && pl.on_ground && !pl.swimming && wish != Vec3::ZERO && self.controls.run_factor > 1.0 {
+                self.effort.run_s += dt;
+            }
             if let Some(pull) = lift {
                 wish = (pull.with_y(0.0) + wish * 0.42).clamp_length_max(11.0 * cpm);
                 pl.vel.y = pull.y;
@@ -2390,6 +2457,7 @@ impl Engine {
                 self.stride = 0.0;
             } else if was_ground && !pl.on_ground && pl.vel.y > 0.0 {
                 heard.push((Sound::Jump, 0.5));
+                self.effort.jumps += 1;
             }
             if pl.swimming && !was_swimming {
                 let strength = (fall / cpm / 8.0).clamp(0.2, 1.0);

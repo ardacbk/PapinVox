@@ -115,6 +115,20 @@ its colour, and whether it is short, edged in coral) above the counters.
 (alpha: how far), drawn by the renderer so it follows the light of the
 scene; `Engine::set_veil` covers the whole view, for a fade through sleep
 or a faint. The game decides what the need is and how it changes.
+`Engine::set_gauges` shows several, one row each from the top down
+(warmth, stamina, what was eaten).
+
+What the player's body does is the game's to charge for:
+`Engine::take_effort` hands it the strokes of the working tools (the axe,
+Sculpt, the land tools: `Tool::works`), the jumps and the seconds of
+running since it last asked (`Effort`). `Controls::run_factor` (1.6) and
+`Controls::work_pace` (1) are how the game makes a tired player feel
+tired: 1 takes running away, 2 works half as fast, and clicking faster
+does not get round it. `Game::reach` hears Pick up aimed at a cell before
+the engine tries to lift it, so a game can let the player take a berry or
+a herb its own way: `Engine::take_object` takes a whole object (a
+mushroom), `Engine::swap_cells` changes the cells of one material (the
+berries of a bush into leaves), neither of them an undo step.
 
 With `Engine::set_sapling_size` the grove tool plants young trees of that
 size, and `Engine::take_plantings` reports each (`Planting`: where, which

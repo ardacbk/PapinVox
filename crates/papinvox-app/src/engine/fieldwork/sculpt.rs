@@ -148,6 +148,7 @@ impl Engine {
             }
         }
         let id = self.next_op();
+        self.effort.strokes += 1;
         self.sim.submit(Command::Stroke { op_id: id, at, radius, mode });
         self.field.pending.push(Pending { id, at, radius, mode, material: self.site_material(at) });
     }

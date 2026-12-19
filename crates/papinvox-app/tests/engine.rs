@@ -40,6 +40,112 @@ fn player_starts_on_the_floor_and_walks() {
     assert!(e.player.is_some());
 }
 
+/// Running and jumping are reported for the game to charge for, and a game
+/// can take running away (an exhausted player walks).
+#[test]
+fn running_and_jumps_are_reported_and_running_can_be_taken_away() {
+    let mut e = floor();
+    e.walk_at(10.0, 40.0);
+    for _ in 0..30 {
+        e.step(&mut ());
+    }
+    e.camera.yaw = 0.0;
+    e.camera.pitch = 0.0;
+    e.take_effort();
+    let run = |e: &mut Engine| {
+        let x = e.player.as_ref().unwrap().pos.x;
+        e.key(&mut (), KeyCode::KeyW, true);
+        e.key(&mut (), KeyCode::ShiftLeft, true);
+        for _ in 0..30 {
+            e.step(&mut ());
+        }
+        e.key(&mut (), KeyCode::KeyW, false);
+        e.key(&mut (), KeyCode::ShiftLeft, false);
+        for _ in 0..20 {
+            e.step(&mut ());
+        }
+        e.player.as_ref().unwrap().pos.x - x
+    };
+    let fast = run(&mut e);
+    let effort = e.take_effort();
+    assert!((effort.run_s - 0.5).abs() < 0.02, "{effort:?}");
+    assert_eq!(effort.jumps, 0);
+    e.controls.run_factor = 1.0;
+    let slow = run(&mut e);
+    assert!(fast > 1.4 * slow, "ran {fast}, walked {slow} cells");
+    assert_eq!(e.take_effort().run_s, 0.0, "walking is not running");
+    e.key(&mut (), KeyCode::Space, true);
+    for _ in 0..3 {
+        e.step(&mut ());
+    }
+    e.key(&mut (), KeyCode::Space, false);
+    for _ in 0..60 {
+        e.step(&mut ());
+    }
+    assert_eq!(e.take_effort().jumps, 1);
+}
+
+/// Pick up asks the game first: it can take what is aimed at itself (a
+/// berry, a herb); otherwise the engine tries to lift it.
+#[test]
+fn pick_up_lets_the_game_take_a_cell_first() {
+    #[derive(Default)]
+    struct Forager {
+        take: bool,
+        reached: Vec<(IVec3, MaterialId)>,
+    }
+    impl Game for Forager {
+        fn reach(&mut self, _: &mut Engine, at: IVec3, material: MaterialId) -> bool {
+            self.reached.push((at, material));
+            self.take
+        }
+    }
+    let mut e = floor();
+    e.camera = Camera::look_at(Vec3::new(40.5, 20.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
+    let mut game = Forager { take: true, ..Default::default() };
+    e.key(&mut game, KeyCode::KeyE, true);
+    e.key(&mut game, KeyCode::KeyE, false);
+    assert_eq!(game.reached, [(IVec3::new(40, 4, 40), ids::STONE)]);
+    assert!(e.status.is_empty(), "the engine left it to the game: {}", e.status);
+    game.take = false;
+    e.key(&mut game, KeyCode::KeyE, true);
+    assert_eq!(game.reached.len(), 2);
+    assert!(!e.status.is_empty(), "the engine tried to lift the floor");
+    // out of reach the game is not asked
+    e.camera = Camera::look_at(Vec3::new(40.5, 60.0, 40.5), Vec3::new(40.5, 0.0, 40.6), 70.0);
+    e.key(&mut game, KeyCode::KeyE, true);
+    assert_eq!(game.reached.len(), 2);
+}
+
+/// A game takes what the player picked: a whole mushroom, berries off a
+/// bush (the leaves stay). Neither is an undo step, and the cells count in
+/// the harvest like any other.
+#[test]
+fn a_game_takes_a_mushroom_and_berries_off_a_bush() {
+    let mut e = floor();
+    e.edit(EditShape::Box { min: IVec3::new(20, 5, 20), max: IVec3::new(21, 7, 21) }, ids::MUSHROOM_STEM);
+    e.edit(EditShape::Box { min: IVec3::new(19, 7, 19), max: IVec3::new(22, 8, 22) }, ids::MUSHROOM_CAP);
+    e.edit(EditShape::Sphere { center: IVec3::new(50, 9, 50), radius: 3.0 }, ids::LEAVES);
+    for p in [IVec3::new(50, 12, 50), IVec3::new(53, 9, 50), IVec3::new(50, 9, 47)] {
+        e.edit(EditShape::Cell(p), ids::BERRY);
+    }
+    e.step(&mut ());
+    e.take_harvest();
+    let undo_steps = e.history.len();
+    let cells = e.take_object(IVec3::new(20, 7, 20)).expect("a mushroom");
+    assert_eq!(cells.len(), 2 + 9);
+    assert_eq!(e.swap_cells(EditShape::Sphere { center: IVec3::new(50, 9, 50), radius: 4.0 }, ids::BERRY, ids::LEAVES), 3);
+    assert_eq!(e.swap_cells(EditShape::Cell(IVec3::new(50, 9, 50)), ids::LEAVES, AIR), 0, "only into something solid");
+    e.step(&mut ());
+    assert_eq!(e.history.len(), undo_steps, "no undo steps");
+    assert_eq!(e.sim.world.material(IVec3::new(20, 6, 20)), AIR);
+    assert_eq!(e.sim.world.material(IVec3::new(50, 12, 50)), ids::LEAVES);
+    assert_eq!(e.sim.world.material(IVec3::new(50, 9, 50)), ids::LEAVES);
+    let harvest = e.take_harvest();
+    assert!(harvest.contains(&(ids::MUSHROOM_CAP, 9)) && harvest.contains(&(ids::BERRY, 3)) && harvest.contains(&(ids::LEAVES, -3)), "{harvest:?}");
+    assert!(e.take_object(IVec3::new(40, 4, 40)).is_err(), "the floor is no object");
+}
+
 #[test]
 fn edits_and_bodies_go_through_the_simulation() {
     let mut e = floor();

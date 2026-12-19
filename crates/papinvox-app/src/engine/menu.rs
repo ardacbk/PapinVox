@@ -184,6 +184,13 @@ impl Tool {
         )
     }
 
+    /// A tool that works the land or wood by hand, stroke by stroke: the
+    /// axe, Sculpt and the land tools. Their strokes are counted in
+    /// [`crate::Effort`] and slowed by [`crate::Controls::work_pace`].
+    pub fn works(self) -> bool {
+        matches!(self, Self::Axe | Self::Sculpt | Self::Earth | Self::Level | Self::Shovel | Self::Trail)
+    }
+
     pub(super) fn repeat_delay(self, ticks: u32) -> u64 {
         match self {
             Self::Sculpt | Self::Modules => 4,

@@ -984,3 +984,59 @@ fn a_planted_sapling_grows_into_a_tree() {
     assert!(wood(&e) > 2 * young_wood, "{} > 2 × {young_wood}", wood(&e));
     assert!(e.sim.bodies.is_empty(), "nothing fell");
 }
+
+/// Each stroke of a working tool that reaches the land is counted once for
+/// the game, and a tired player (`work_pace`) strokes half as often for
+/// holding the button or clicking fast.
+#[test]
+fn strokes_are_counted_and_a_tired_player_works_slower() {
+    let strokes = |pace: f32| {
+        let mut e = valley(false);
+        point(&mut e, IVec3::new(63, 17, 48));
+        // a path can be laid over and over in the same place
+        e.equip_tool(Tool::Trail);
+        e.controls.work_pace = pace;
+        e.take_effort();
+        e.mouse(&mut (), MouseButton::Left, true);
+        for _ in 0..240 {
+            e.step(&mut ());
+        }
+        e.mouse(&mut (), MouseButton::Left, false);
+        e.step(&mut ());
+        let held = e.take_effort().strokes;
+        assert_eq!(e.take_effort(), Effort::default(), "taken once");
+        for _ in 0..30 {
+            tap(&mut e, MouseButton::Left);
+        }
+        (held, e.take_effort().strokes)
+    };
+    let (rested, rested_clicks) = strokes(1.0);
+    let (tired, tired_clicks) = strokes(2.0);
+    assert!(rested >= 18, "a stroke every 12 ticks held: {rested}");
+    assert!((rested as f32 / tired as f32 - 2.0).abs() < 0.25, "held: {rested} rested, {tired} tired");
+    assert!(tired_clicks <= 30 / 24 + 2 && rested_clicks > tired_clicks, "clicks: {rested_clicks} rested, {tired_clicks} tired");
+    // a stroke that reaches nothing is no effort
+    let mut e = valley(false);
+    e.equip_tool(Tool::Shovel);
+    e.camera = Camera::look_at(Vec3::new(64.0, 40.0, 48.0), Vec3::new(64.0, 80.0, 48.1), 67.0);
+    tap(&mut e, MouseButton::Left);
+    assert_eq!(e.take_effort().strokes, 0);
+}
+
+/// Several needs stack over the counters, each a row; one gauge or none is
+/// what `set_gauge` shows.
+#[test]
+fn gauges_stack_over_the_counters() {
+    let mut e = valley(false);
+    let g = |icon, fill| Gauge { icon, fill, color: [1.0; 4], short: false, trend: 0 };
+    e.set_gauges(&[g(ids::GLOW, 0.5), g(ids::LEAVES, 1.0), g(ids::BERRY, 0.25)]);
+    e.set_tally(&[Tally { icon: ids::LOG, value: 12, short: false }]);
+    assert_eq!(e.gauges().len(), 3);
+    assert_eq!(e.gauge(), Some(g(ids::GLOW, 0.5)));
+    e.ui.begin((1280, 720));
+    e.draw_equipment();
+    e.set_gauge(None);
+    assert!(e.gauges().is_empty() && e.gauge().is_none());
+    e.set_gauge(Some(g(ids::BERRY, 1.0)));
+    assert_eq!(e.gauges(), [g(ids::BERRY, 1.0)]);
+}

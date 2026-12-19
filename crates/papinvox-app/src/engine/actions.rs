@@ -200,6 +200,14 @@ impl Engine {
                     if self.tool() == Tool::Modules {
                         self.build_event(BuildEvent::EndStroke);
                     }
+                    // a tired player's strokes come no faster for clicking
+                    if self.menu.tool.works()
+                        && self.controls.work_pace > 1.0
+                        && self.last_edit_tick > 0
+                        && self.sim.tick < self.last_edit_tick + self.stroke_delay()
+                    {
+                        return;
+                    }
                     self.press_tool();
                     match id {
                         action::DIG => self.apply_equipped(true),
@@ -212,7 +220,17 @@ impl Engine {
                 }
             }
             action::FLY if c.movement && !self.ctrl_held() => self.toggle_flight(),
-            action::PICK_UP if c.carrying => self.grab(),
+            action::PICK_UP if c.carrying => {
+                if self.held.is_none() {
+                    let cell = self.pick(GRAB_REACH_M).filter(|h| self.pick_body(GRAB_REACH_M).is_none_or(|(_, t, _)| h.t < t));
+                    if let Some(h) = cell {
+                        if game.reach(self, h.cell, h.material) {
+                            return;
+                        }
+                    }
+                }
+                self.grab();
+            }
             action::BREAK_OBJECT if c.editing => self.break_object(),
             action::HIDE_KEYS if c.pause_menu => {
                 self.hud_keys = !self.hud_keys;

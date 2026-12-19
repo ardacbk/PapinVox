@@ -57,8 +57,8 @@ pub mod saves;
 pub mod settings;
 
 pub use engine::{
-    draw_loading, young_tree, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Engine, Gauge, GpuInfo, Input, LoadState, LoadStep, MenuPage,
-    MenuPanel, Planting, Supply, Tally, Tool, ViewRequests,
+    draw_loading, young_tree, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Effort, Engine, Gauge, GpuInfo, Input, LoadState, LoadStep,
+    MenuPage, MenuPanel, Planting, Supply, Tally, Tool, ViewRequests,
 };
 pub use gfx::{Gfx, Offscreen};
 pub use winit::event::MouseButton;
@@ -142,6 +142,14 @@ pub trait Game: 'static {
     /// key, mouse button or pad button (after the built-in controls saw it).
     fn action(&mut self, engine: &mut Engine, action: &str, pressed: bool) {
         let _ = (engine, action, pressed);
+    }
+    /// The player pressed Pick up with empty hands, aiming within reach at
+    /// the world cell `at` of `material`, with nothing loose nearer: return
+    /// true to take it the game's own way (a berry, a herb, a lever)
+    /// instead of the engine lifting it. Called before [`Game::action`].
+    fn reach(&mut self, engine: &mut Engine, at: glam::IVec3, material: papinvox_core::world::MaterialId) -> bool {
+        let _ = (engine, at, material);
+        false
     }
     /// Include the built-in camera, player, vessel seat, hand tools and
     /// time of day in checkpoints. Off by default for games that already

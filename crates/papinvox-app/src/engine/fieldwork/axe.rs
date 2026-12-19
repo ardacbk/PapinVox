@@ -80,7 +80,8 @@ impl Engine {
         if now < self.field.rested || self.field.felled {
             return;
         }
-        let pace = PACE[usize::from(heavy)];
+        // a tired player swings slower
+        let pace = (PACE[usize::from(heavy)] as f32 * self.controls.work_pace.max(1.0)).round() as u64;
         self.field.rested = now + pace;
         self.last_edit_tick = (now + pace).saturating_sub(Tool::Axe.repeat_delay(0));
         self.field.swing = Some(now);
@@ -97,6 +98,7 @@ impl Engine {
             let b = &self.sim.bodies[i];
             let dir = aim(b.rot.inverse() * forward);
             self.sim.submit(Command::Hew { body: b.id, local: wood.cell, dir, bite });
+            self.effort.strokes += 1;
             self.chips(wood.at, wood.material, heavy);
             return;
         }
@@ -107,6 +109,7 @@ impl Engine {
         }
         let id = self.next_op();
         let mode = Stroke::Hew { dir: aim(forward) };
+        self.effort.strokes += 1;
         self.sim.submit(Command::Stroke { op_id: id, at: wood.cell, radius: bite, mode });
         self.field.pending.push(Pending { id, at: wood.cell, radius: bite, material: wood.material, mode });
     }

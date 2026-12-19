@@ -8,6 +8,19 @@ until then, anything may change between commits.
 
 ### Added
 
+- A body that tires, for a game to charge: `Engine::take_effort`
+  (`Effort`) reports the strokes of the working tools that reached what
+  they work (`Tool::works`: the axe, Sculpt and the land tools), the
+  jumps off the ground and the seconds of running since the game last
+  asked. `Controls::run_factor` (1.6 by default) sets how much faster
+  running is, `Controls::work_pace` (1) how much longer a working tool
+  takes between strokes, held or clicked. Several needs show at once
+  (`Engine::set_gauges`, `gauges`; `set_gauge` shows one or none), and
+  `Game::reach` lets a game take a cell aimed at with Pick up (a berry, a
+  herb) before the engine tries to lift it; `Engine::take_object` and
+  `Engine::swap_cells` take a whole object or change the cells of one
+  material (berries off a bush leave leaves) without an undo step, so
+  undo cannot give back what the game already counted.
 - `gen::frame_thread`: the thread that draws the frames and steps the
   simulation runs above normal priority on Windows; `run_engine` and
   `run_loading` call it. In flight at 30 m/s over new land it had
