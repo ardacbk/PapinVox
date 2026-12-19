@@ -64,6 +64,15 @@ pub enum Command {
         dir: Vec3,
         speed: f32,
     },
+    /// Pull `body` by its point `at` towards `target` (both global cells)
+    /// with at most `force` N this tick: a grab that swings a hanging
+    /// weight or drags a piece; see [`crate::physics::Physics::pull`].
+    Pull {
+        body: u64,
+        at: Vec3,
+        target: Vec3,
+        force: f32,
+    },
     /// The player holds `body` with its centre of mass at `target` (global
     /// cells) this tick; see [`crate::physics::Physics::hold`].
     Hold {
@@ -94,6 +103,27 @@ pub enum Command {
         op_id: u64,
         center: IVec3,
         radius: f32,
+    },
+    /// Tie the points `a` and `b` (global cells) together with a joint of
+    /// `kind` (a [`crate::joint::JointKind`]): each end holds on to the
+    /// loose body that has material there (on it, or a third of a cell
+    /// under its surface), else to that point of the world. A rope is
+    /// `length` cells long (0: as far as the points are apart). The other
+    /// kinds hold the two together half way between `a` and `b`, which
+    /// must be within a cell of both; a hinge turns about `axis`. It snaps above `strength` N (0:
+    /// never). Nothing happens when neither end is on a body, or both
+    /// are on the same one. The new joint is the last of [`Sim::joints`].
+    Join {
+        kind: u8,
+        a: Vec3,
+        b: Vec3,
+        length: f32,
+        axis: Vec3,
+        strength: f32,
+    },
+    /// Cut joint `joint` (an id of [`Sim::joints`]).
+    Unjoin {
+        joint: u64,
     },
     /// Set fire to the 10 cm block holding cell `at` (see [`crate::fire`]).
     /// Nothing happens when nothing in it burns or it is already burning.
@@ -175,6 +205,7 @@ enum Parting {
 #[derive(Clone, Copy, Debug)]
 enum Nudge {
     Push(u64, Vec3, Vec3, f32),
+    Pull(u64, Vec3, Vec3, f32),
     Hold(u64, Vec3),
     Tow(u64, Vec3, f32),
     Throw(u64, Vec3, f32),
@@ -299,7 +330,9 @@ pub fn support_slice() -> u64 {
 /// * 6: a felled tree comes down: it brushes through the leaves around it,
 ///   tears free where it only touches other wood (see
 ///   [`crate::support::fell`]) and tips away from the blow.
-pub const SUPPORT_REV: u8 = 6;
+/// * 7: hard collisions break what they hit and what hits (see
+///   [`crate::impact`]).
+pub const SUPPORT_REV: u8 = 7;
 
 /// Rule 3: ticks between the start of a finished search's build and its
 /// parts leaving the world.
@@ -431,6 +464,13 @@ pub struct Sim {
     crumb_serial: u64,
     /// Objects lifted out of the world in the last tick: (op id, new body id).
     pub lifted: Vec<(u64, u64)>,
+    /// The hard contacts of the last tick, at most [`MAX_BLOWS`] (rule 7).
+    pub blows: Vec<crate::impact::Blow>,
+    /// The joints between bodies and to the world, by id (see [`crate::joint`]).
+    pub joints: Vec<crate::joint::Joint>,
+    pub next_joint: u64,
+    /// The joints that snapped or lost their hold in the last tick.
+    pub snapped: Vec<crate::joint::Joint>,
     /// Burning 10 cm blocks (see [`crate::fire`]).
     pub fire: crate::fire::Fire,
     /// The land past the generated box, loaded around the player (see
@@ -523,6 +563,9 @@ impl Ready {
         }
     }
 }
+
+/// The most hard contacts of one tick that are reported and break things.
+pub const MAX_BLOWS: usize = 32;
 
 /// Crumbs kept for the effects (a few ticks' worth).
 const MAX_CRUMBS: usize = 128;
@@ -689,6 +732,10 @@ impl Sim {
             launched: vec![],
             crumb_serial: 0,
             lifted: vec![],
+            blows: vec![],
+            joints: vec![],
+            next_joint: 1,
+            snapped: vec![],
             fire: Default::default(),
             stream: None,
         }
@@ -760,6 +807,8 @@ impl Sim {
         self.breaks.clear();
         self.taken.clear();
         self.launched.clear();
+        self.blows.clear();
+        self.snapped.clear();
         let mut oars = Vec::new();
         for tc in due {
             match &tc.cmd {
@@ -883,9 +932,25 @@ impl Sim {
                     self.counters.commands_applied += 1;
                     self.pushes.push(Nudge::Push(*body, *at, *dir, *speed));
                 }
+                Command::Pull { body, at, target, force } => {
+                    self.counters.commands_applied += 1;
+                    self.pushes.push(Nudge::Pull(*body, *at, *target, *force));
+                }
                 Command::Hold { body, target } => {
                     self.counters.commands_applied += 1;
                     self.pushes.push(Nudge::Hold(*body, *target));
+                }
+                Command::Join { kind, a, b, length, axis, strength } => {
+                    if let Some(kind) = crate::joint::JointKind::from_u8(*kind) {
+                        if self.join(kind, [*a, *b], *length, *axis, *strength) {
+                            self.counters.commands_applied += 1;
+                        }
+                    }
+                }
+                Command::Unjoin { joint } => {
+                    let before = self.joints.len();
+                    self.joints.retain(|j| j.id != *joint);
+                    self.counters.commands_applied += (self.joints.len() < before) as u64;
                 }
                 Command::Throw { body, dir, speed } => {
                     self.counters.commands_applied += 1;
@@ -1202,10 +1267,14 @@ impl Sim {
         // rigid bodies: collider sync at the accepted revision, then one step
         if !self.bodies.is_empty() || !changes.is_empty() {
             self.rigid.set_rules(self.support_rev >= 5, self.support_rev >= 6);
+            self.rigid.track_impacts = self.support_rev >= 7;
+            self.tend_joints();
             self.rigid.sync(&self.world, &changes, &self.bodies);
+            self.rigid.sync_joints(&self.joints, &self.bodies);
             for n in self.pushes.drain(..) {
                 match n {
                     Nudge::Push(id, at, dir, speed) => self.rigid.push(id, at, dir, speed),
+                    Nudge::Pull(id, at, target, force) => self.rigid.pull(id, at, target, force),
                     Nudge::Tow(id, hand, length) => self.rigid.tow(id, hand, length),
                     Nudge::Hold(id, target) => self.rigid.hold(id, target),
                     Nudge::Throw(id, dir, speed) => self.rigid.throw(id, dir, speed),
@@ -1227,7 +1296,19 @@ impl Sim {
                 } else {
                     self.rigid.step();
                 }
+                let hits = if self.support_rev >= 7 { self.rigid.impacts() } else { vec![] };
                 self.rigid.read_back(&mut self.bodies);
+                // a joint that had to carry too much is gone for the next step
+                let torn = self.rigid.torn_joints(&self.joints);
+                if !torn.is_empty() {
+                    self.snapped.extend(self.joints.iter().filter(|j| torn.contains(&j.id)).copied());
+                    self.joints.retain(|j| !torn.contains(&j.id));
+                }
+                for j in &mut self.joints {
+                    for k in 0..2 {
+                        j.at[k] = j.end_world(k, &self.bodies).unwrap_or(j.at[k]);
+                    }
+                }
                 if self.support_rev >= 6 {
                     self.tend_falls();
                 }
@@ -1235,6 +1316,15 @@ impl Sim {
                 let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();
                 self.counters.cells_lost += lost;
                 self.bodies.retain(|b| b.pos.y >= crate::physics::KILL_Y_CELLS);
+                if !hits.is_empty() {
+                    let broke = self.break_on_impact(&hits);
+                    for cs in &broke {
+                        self.water.on_world_change(&self.world, cs);
+                    }
+                    // the pieces and the dents are there for the next step
+                    self.rigid.sync(&self.world, &broke, &self.bodies);
+                    changes.extend(broke);
+                }
             }
         }
         self.pushes.clear();
@@ -1248,6 +1338,158 @@ impl Sim {
         self.counters.ticks += 1;
         self.counters.max_tick_us = self.counters.max_tick_us.max(start.elapsed().as_micros() as u64);
         changes
+    }
+
+    /// Make a joint between the world points `p` (see [`Command::Join`]).
+    fn join(&mut self, kind: crate::joint::JointKind, p: [Vec3; 2], length: f32, axis: Vec3, strength: f32) -> bool {
+        use crate::joint::{End, Joint};
+        if !(p[0].is_finite() && p[1].is_finite() && length.is_finite() && axis.is_finite() && strength.is_finite()) {
+            return false;
+        }
+        // a rope holds each end where it is; the others hold both half way
+        let hold = if kind == crate::joint::JointKind::Rope { p } else { [(p[0] + p[1]) * 0.5; 2] };
+        let end = |k: usize| match self.bodies.iter().find(|b| b.touches(p[k])) {
+            Some(b) => (End::Body { id: b.id, at: b.to_pattern(hold[k]) }, b.rot.inverse()),
+            None => (End::World(hold[k]), glam::Quat::IDENTITY),
+        };
+        let ((a, fa), (b, fb)) = (end(0), end(1));
+        match (a, b) {
+            (End::World(_), End::World(_)) => return false,
+            (End::Body { id: x, .. }, End::Body { id: y, .. }) if x == y => return false,
+            _ => {}
+        }
+        let length = if length > 0.0 { length } else { p[0].distance(p[1]) };
+        let axis = axis.try_normalize().unwrap_or(Vec3::Y);
+        self.joints.push(Joint { id: self.next_joint, kind, ends: [a, b], frames: [fa, fb], length, axis, strength: strength.max(0.0), at: hold });
+        self.next_joint += 1;
+        true
+    }
+
+    /// Every joint still has its hold: an end whose body was cut goes with
+    /// the part that has its cell, and a joint whose cell is gone lets go
+    /// (listed in [`Sim::snapped`]).
+    fn tend_joints(&mut self) {
+        use crate::joint::End;
+        let bodies = &self.bodies;
+        let mut lost = vec![];
+        for j in &mut self.joints {
+            for k in 0..2 {
+                let End::Body { id, at } = j.ends[k] else { continue };
+                if bodies.binary_search_by_key(&id, |b| b.id).is_ok_and(|i| bodies[i].holds(at)) {
+                    continue;
+                }
+                // the part that has the cell, where the end last was
+                match bodies.iter().find(|b| b.holds(at) && b.from_pattern(at).distance_squared(j.at[k]) <= 9.0) {
+                    Some(b) => j.ends[k] = End::Body { id: b.id, at },
+                    None => lost.push(j.id),
+                }
+            }
+        }
+        if !lost.is_empty() {
+            self.snapped.extend(self.joints.iter().filter(|j| lost.contains(&j.id)).copied());
+            self.joints.retain(|j| !lost.contains(&j.id));
+        }
+        // two ends on one body tie nothing
+        self.joints.retain(|j| !matches!(j.ends, [End::Body { id: a, .. }, End::Body { id: b, .. }] if a == b));
+    }
+
+    /// Rule 7: what this tick's hard contacts break (see [`crate::impact`]).
+    /// The terrain loses the crushed and cracked cells at once (what that
+    /// leaves unsupported falls like after any edit), the bodies are cut and
+    /// fall apart. A body that broke through goes on with the speed the
+    /// breaking did not take. Felled trees on their way down neither break
+    /// nor break anything. Returns the changes to the terrain.
+    fn break_on_impact(&mut self, hits: &[crate::physics::Impact]) -> Vec<crate::world::ChangeSet> {
+        use crate::impact::{broken_cells, shares, spent, Blow, Damage};
+        let r = crate::res();
+        let cm = crate::body::cell_m();
+        let mut out = vec![];
+        let mut cuts: Vec<(u64, Vec3, Damage, u32)> = vec![];
+        for (k, hit) in hits.iter().take(MAX_BLOWS).enumerate() {
+            let Ok(i) = self.bodies.binary_search_by_key(&hit.body, |b| b.id) else { continue };
+            if self.bodies[i].fall.is_some() {
+                continue;
+            }
+            let Some(ma) = self.bodies[i].material_near(hit.point, r) else { continue };
+            let other = match hit.other {
+                Some(o) => match self.bodies.binary_search_by_key(&o, |b| b.id) {
+                    Ok(j) if self.bodies[j].fall.is_none() => self.bodies[j].material_near(hit.point, r),
+                    _ => None,
+                },
+                None => {
+                    // the nearest solid cell on the terrain's side of the contact
+                    let c = (hit.point - hit.normal * (0.5 * r as f32)).floor().as_ivec3();
+                    let mut best = None;
+                    for z in -r..=r {
+                        for y in -r..=r {
+                            for x in -r..=r {
+                                let d = IVec3::new(x, y, z);
+                                let m = self.world.material(c + d);
+                                if crate::material::blocks_ray(m) && best.is_none_or(|(n, _)| d.length_squared() < n) {
+                                    best = Some((d.length_squared(), m));
+                                }
+                            }
+                        }
+                    }
+                    best.map(|b| b.1)
+                }
+            };
+            let Some(mb) = other else { continue };
+            let (sa, sb) = shares(ma, mb);
+            let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, hit.body as i32, k as i32), (self.tick >> 32) as i32, 0x1b0e);
+            let (da, db) = (Damage::of(hit.energy * sa, ma), Damage::of(hit.energy * sb, mb));
+            let mut broken = 0;
+            if !da.is_none() {
+                cuts.push((hit.body, hit.point + hit.normal * (da.crush * 0.4), da, seed));
+            }
+            match hit.other {
+                Some(o) if !db.is_none() => cuts.push((o, hit.point - hit.normal * (db.crush * 0.4), db, seed ^ 0x9E37)),
+                None if !db.is_none() => {
+                    let centre = hit.point - hit.normal * (db.crush * 0.4);
+                    let cells = broken_cells(|c| self.world.material(c), centre, &db, seed ^ 0x9E37, IVec3::MIN / 2, IVec3::MAX / 2);
+                    if !cells.is_empty() {
+                        broken = cells.len() as u32;
+                        let clear: Vec<(IVec3, MaterialId)> = cells.iter().map(|c| (c.0, crate::world::AIR)).collect();
+                        let cs = self.world.write_cells(&clear);
+                        self.counters.cells_changed += cs.cells_changed as u64;
+                        let away = hit.normal * (0.3 * hit.speed / cm);
+                        self.fracture(&cells, |p| (p, away));
+                        let detach = self.spawn_detached(&cs);
+                        out.push(cs);
+                        out.extend(detach);
+                        // what gave way lets the body on with the speed that is left
+                        // (crushing is what costs; the cracks round it are cheap)
+                        let reach = (db.crush + 0.5) * (db.crush + 0.5);
+                        let crushed: Vec<_> = cells.iter().copied().filter(|c| (c.0.as_vec3() + 0.5 - centre).length_squared() <= reach).collect();
+                        let left = (1.0 - spent(&crushed) / hit.energy).max(0.0).sqrt() * hit.speed * 0.9;
+                        if left > 0.5 {
+                            self.rigid.kick(hit.body, -hit.normal * left);
+                            self.bodies[i].linvel -= hit.normal * left;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.blows.push(Blow { at: hit.point, energy: hit.energy, material: mb, broken });
+        }
+        if !cuts.is_empty() {
+            let before = self.counters.body_cells_dug;
+            self.cut_bodies(
+                |b| {
+                    let (id, mut gone) = (b.id, vec![]);
+                    for (_, centre, d, seed) in cuts.iter().filter(|c| c.0 == id) {
+                        gone.extend(b.shatter(*centre, d, *seed));
+                    }
+                    gone
+                },
+                Parting::Loose,
+            );
+            let cut = (self.counters.body_cells_dug - before) as u32;
+            if let Some(b) = self.blows.last_mut() {
+                b.broken += cut;
+            }
+        }
+        out
     }
 
     /// Bodies coming down through the water surface throw water up: the part
@@ -1883,6 +2125,9 @@ impl Sim {
         }
         h ^= self.water.state_hash().rotate_left(13);
         h ^= self.fire.state_hash().rotate_left(29);
+        for j in &self.joints {
+            h = h.rotate_left(11) ^ j.digest();
+        }
         h
     }
 }
@@ -1895,6 +2140,8 @@ impl Sim {
 //   tick seq push body x y z dx dy dz speed
 //   tick seq explode op_id x y z radius
 //   tick seq ignite x y z
+//   tick seq join kind ax ay az bx by bz length axis_x axis_y axis_z strength
+//   tick seq unjoin joint
 //   tick seq focus x y z
 //   tick seq rules rev
 //   tick seq stamp op_id x y z sx sy sz runs (count material)...
@@ -1925,6 +2172,10 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} push {} {} {} {} {} {} {} {}", c.tick, c.seq, body, at.x, at.y, at.z, dir.x, dir.y, dir.z, speed);
                 continue;
             }
+            Command::Pull { body, at, target, force } => {
+                let _ = writeln!(s, "{} {} pull {} {} {} {} {} {} {} {}", c.tick, c.seq, body, at.x, at.y, at.z, target.x, target.y, target.z, force);
+                continue;
+            }
             Command::Hold { body, target } => {
                 let _ = writeln!(s, "{} {} hold {} {} {} {}", c.tick, c.seq, body, target.x, target.y, target.z);
                 continue;
@@ -1943,6 +2194,18 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
             }
             Command::Ignite { at } => {
                 let _ = writeln!(s, "{} {} ignite {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
+                continue;
+            }
+            Command::Join { kind, a, b, length, axis, strength } => {
+                let _ = writeln!(
+                    s,
+                    "{} {} join {kind} {} {} {} {} {} {} {length} {} {} {} {strength}",
+                    c.tick, c.seq, a.x, a.y, a.z, b.x, b.y, b.z, axis.x, axis.y, axis.z
+                );
+                continue;
+            }
+            Command::Unjoin { joint } => {
+                let _ = writeln!(s, "{} {} unjoin {joint}", c.tick, c.seq);
                 continue;
             }
             Command::Stroke { op_id, at, radius, mode } => {
@@ -2196,6 +2459,18 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Focus { at: IVec3::new(n(3)? as i32, n(4)? as i32, n(5)? as i32) } });
             continue;
         }
+        if (t.len() == 15 && t[2] == "join") || (t.len() == 4 && t[2] == "unjoin") {
+            let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
+            let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
+            let v = |i: usize| -> Result<Vec3, String> { Ok(Vec3::new(f(i)?, f(i + 1)?, f(i + 2)?)) };
+            let cmd = if t[2] == "join" {
+                Command::Join { kind: n(3)? as u8, a: v(4)?, b: v(7)?, length: f(10)?, axis: v(11)?, strength: f(14)? }
+            } else {
+                Command::Unjoin { joint: n(3)? }
+            };
+            out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd });
+            continue;
+        }
         if t.len() == 6 && t[2] == "ignite" {
             let n = |i: usize| t[i].parse::<i64>().map_err(|_| err("bad int"));
             out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Ignite { at: IVec3::new(n(3)? as i32, n(4)? as i32, n(5)? as i32) } });
@@ -2281,6 +2556,13 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             let center = IVec3::new(n(4)? as i32, n(5)? as i32, n(6)? as i32);
             let radius = t[7].parse::<f32>().map_err(|_| err("bad radius"))?;
             out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Explode { op_id: n(3)? as u64, center, radius } });
+            continue;
+        }
+        if t.len() == 11 && t[2] == "pull" {
+            let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
+            let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
+            let v = |i: usize| -> Result<Vec3, String> { Ok(Vec3::new(f(i)?, f(i + 1)?, f(i + 2)?)) };
+            out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd: Command::Pull { body: n(3)?, at: v(4)?, target: v(7)?, force: f(10)? } });
             continue;
         }
         if t.len() == 11 && t[2] == "push" {
@@ -2479,8 +2761,10 @@ mod tests {
         let text = write_replay(&cmds);
         assert_eq!(parse_replay(&text).unwrap(), cmds);
         assert!(parse_replay("0 0 edit 1 2 blob 1 2 3").is_err());
-        let push =
-            vec![TimedCommand { tick: 7, seq: 3, cmd: Command::Push { body: 4, at: Vec3::new(10.25, 3.1, -2.0), dir: Vec3::new(0.6, 0.0, 0.8), speed: 1.3 } }];
+        let push = vec![
+            TimedCommand { tick: 7, seq: 3, cmd: Command::Push { body: 4, at: Vec3::new(10.25, 3.1, -2.0), dir: Vec3::new(0.6, 0.0, 0.8), speed: 1.3 } },
+            TimedCommand { tick: 8, seq: 4, cmd: Command::Pull { body: 4, at: Vec3::new(1.5, 2.0, -3.25), target: Vec3::new(4.0, 6.5, 0.0), force: 900.0 } },
+        ];
         assert_eq!(parse_replay(&write_replay(&push)).unwrap(), push);
         let hold = vec![
             TimedCommand { tick: 6, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: false } },

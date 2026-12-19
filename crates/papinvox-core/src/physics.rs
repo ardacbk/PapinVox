@@ -106,6 +106,34 @@ struct Handle {
     unbalanced: bool,
     /// Lain still a while: it may sleep with its ends still quivering.
     settled: bool,
+    /// Velocity, spin and centre of mass (m/s, rad/s, m) going into the
+    /// last step (see [`Physics::impacts`]).
+    pre: (Vec3, Vec3, Vec3),
+    /// Collides as a few boxes and not as a grid of cells.
+    boxed: bool,
+}
+
+/// Contacts closing slower than this (m/s, a fall of 46 cm) break nothing.
+/// How far ahead a moving body's contacts are looked for under rule 7: one
+/// step at 36 m/s.
+const SOFT_CCD_M: f32 = 0.6;
+
+pub const IMPACT_SPEED_MS: f32 = 3.0;
+
+/// A contact that closed fast in the last step (see [`crate::impact`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Impact {
+    pub body: u64,
+    /// The other body; None for the terrain.
+    pub other: Option<u64>,
+    /// Where they met, global cells.
+    pub point: Vec3,
+    /// Unit normal from the other side into `body`.
+    pub normal: Vec3,
+    /// Closing speed along the normal going into the step, m/s.
+    pub speed: f32,
+    /// Energy the contact took out of the motion, J.
+    pub energy: f32,
 }
 
 /// Water density for buoyancy, kg/m³.
@@ -184,6 +212,13 @@ pub struct Physics {
     handles: BTreeMap<u64, Handle>,
     /// Collider cells worked out ahead for bodies about to be inserted.
     ready_keys: BTreeMap<u64, (Vec<IVec3>, SharedShape)>,
+    /// Note every body's motion going into a step, for [`Physics::impacts`]
+    /// (rule 7).
+    pub(crate) track_impacts: bool,
+    /// The fixed body the world ends of joints hold on to.
+    anchor: Option<RigidBodyHandle>,
+    /// Rapier's joint for each [`crate::joint::Joint`], and what it was made from.
+    joints: BTreeMap<u64, (ImpulseJointHandle, [RigidBodyHandle; 2], crate::joint::Joint)>,
     pub stats: PhysicsStats,
 }
 
@@ -492,6 +527,47 @@ fn mirror_bounds(b: &VoxelBody, (lo, hi): (Vec3, Vec3)) -> (Vec3, Vec3) {
     (centre - span, centre + span)
 }
 
+/// A body of at most this many collider cells that falls into at most
+/// [`MAX_BOXES`] boxes collides as those boxes (rule 7).
+const MAX_BOX_CELLS: usize = 64;
+const MAX_BOXES: usize = 6;
+
+/// These collider cells as a few boxes (corners, inclusive), if they are
+/// that simple: rubble, a beam, a slab, an L. Greedy, in the order of the
+/// cells: each box grows along x, then y, then z.
+fn boxes(keys: &[IVec3]) -> Option<Vec<(IVec3, IVec3)>> {
+    if keys.is_empty() || keys.len() > MAX_BOX_CELLS {
+        return None;
+    }
+    let mut left: BTreeSet<(i32, i32, i32)> = keys.iter().map(|k| (k.z, k.y, k.x)).collect();
+    let mut out = vec![];
+    while let Some(&(z, y, x)) = left.first() {
+        if out.len() == MAX_BOXES {
+            return None;
+        }
+        let lo = IVec3::new(x, y, z);
+        let mut hi = lo;
+        while left.contains(&(z, y, hi.x + 1)) {
+            hi.x += 1;
+        }
+        while (lo.x..=hi.x).all(|x| left.contains(&(z, hi.y + 1, x))) {
+            hi.y += 1;
+        }
+        while (lo.y..=hi.y).all(|y| (lo.x..=hi.x).all(|x| left.contains(&(hi.z + 1, y, x)))) {
+            hi.z += 1;
+        }
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    left.remove(&(z, y, x));
+                }
+            }
+        }
+        out.push((lo, hi));
+    }
+    Some(out)
+}
+
 /// The collider shape of a body with these collider cells (built off the
 /// simulation thread for a big part).
 pub(crate) fn body_shape(keys: &[IVec3]) -> SharedShape {
@@ -513,6 +589,9 @@ impl Physics {
             bricks: BTreeSet::new(),
             handles: BTreeMap::new(),
             ready_keys: BTreeMap::new(),
+            track_impacts: false,
+            anchor: None,
+            joints: BTreeMap::new(),
             stats: PhysicsStats::default(),
         }
     }
@@ -900,7 +979,7 @@ impl Physics {
                     (keys, shape)
                 }
             };
-            let rb = self.insert_body(b, shape);
+            let rb = self.insert_body(b, shape, &keys);
             let r = crate::res();
             let majority = (r * r * r + 1) / 2;
             // A leaf-only part falls back to all cells. Keep that same
@@ -923,6 +1002,8 @@ impl Physics {
                     water_rev: None,
                     unbalanced: false,
                     settled: false,
+                    pre: (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
+                    boxed: self.pw.bodies[rb].colliders().iter().all(|&c| self.pw.colliders[c].shape().as_voxels().is_none()),
                 },
             );
         }
@@ -961,7 +1042,8 @@ impl Physics {
             return false;
         }
         let rb = &mut self.pw.bodies[h.rb];
-        let vox = self.pw.colliders[rb.colliders()[0]].shape_mut().as_voxels_mut().expect("voxel body");
+        // (a box collider is built again)
+        let Some(vox) = self.pw.colliders[rb.colliders()[0]].shape_mut().as_voxels_mut() else { return false };
         for z in lo.z..=hi.z {
             for y in lo.y..=hi.y {
                 for x in lo.x..=hi.x {
@@ -1033,7 +1115,7 @@ impl Physics {
         rb.set_linvel(rb.linvel() + dw.cross(arm), true);
     }
 
-    fn insert_body(&mut self, b: &VoxelBody, shape: SharedShape) -> RigidBodyHandle {
+    fn insert_body(&mut self, b: &VoxelBody, shape: SharedShape, keys: &[IVec3]) -> RigidBodyHandle {
         let mp = MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia);
         let rb = RigidBodyBuilder::dynamic()
             .pose(Pose::from_parts(b.pos * cell_m(), b.rot))
@@ -1041,7 +1123,9 @@ impl Physics {
             .angvel(b.angvel)
             .sleeping(b.sleeping)
             .additional_mass_properties(mp)
-            .ccd_enabled(b.solid < 64)
+            // (rule 7 looks ahead for the contacts of whatever is fast instead:
+            // sweeping every box of a landing heap costs a step of 20 ms)
+            .ccd_enabled(b.solid < 64 && !self.track_impacts)
             .user_data(b.id as u128)
             .build();
         let h = self.pw.insert_body(rb);
@@ -1050,8 +1134,22 @@ impl Physics {
         let act = self.pw.bodies[h].activation_mut();
         act.normalized_linear_threshold = SLEEP_LINEAR_MS;
         act.angular_threshold = SLEEP_ANGULAR;
-        let col = ColliderBuilder::new(shape).density(0.0).friction(0.7).restitution(0.05).build();
-        self.pw.insert_collider(col, Some(h));
+        // rule 7: a piece made of a few boxes is those boxes to the solver
+        // too, which finds their contacts ten times sooner than those of a
+        // grid of cells (1000 pieces of rubble: 16 ms a step to 1.5 ms)
+        let cols = match self.track_impacts.then(|| boxes(keys)).flatten() {
+            Some(boxes) => boxes
+                .iter()
+                .map(|&(lo, hi)| {
+                    let (lo, hi) = (lo.as_vec3() * pcell_m(), (hi + IVec3::ONE).as_vec3() * pcell_m());
+                    ColliderBuilder::cuboid((hi.x - lo.x) * 0.5, (hi.y - lo.y) * 0.5, (hi.z - lo.z) * 0.5).translation((lo + hi) * 0.5)
+                })
+                .collect(),
+            None => vec![ColliderBuilder::new(shape)],
+        };
+        for col in cols {
+            self.pw.insert_collider(col.density(0.0).friction(0.7).restitution(0.05).build(), Some(h));
+        }
         h
     }
 
@@ -1078,7 +1176,7 @@ impl Physics {
                 out.push(WaterForce::default());
                 continue;
             };
-            let Some(col) = self.pw.bodies.get(h.rb).and_then(|rb| rb.colliders().first().copied()) else {
+            let Some(cols) = self.pw.bodies.get(h.rb).map(|rb| rb.colliders().to_vec()).filter(|c| !c.is_empty()) else {
                 out.push(WaterForce::default());
                 continue;
             };
@@ -1104,7 +1202,7 @@ impl Physics {
                 continue;
             }
             h.water_rev = Some(rev);
-            let touching = self.pw.narrow_phase.contact_pairs_with(col).any(|c| c.has_any_active_contact());
+            let touching = cols.iter().any(|&col| self.pw.narrow_phase.contact_pairs_with(col).any(|c| c.has_any_active_contact()));
             let pose = *rb.position();
             // from the pose, not rb.center_of_mass(): that is only refreshed by a step
             let com = pose.rotation * (b.mass.com * cm) + pose.translation;
@@ -1175,19 +1273,203 @@ impl Physics {
         let t = std::time::Instant::now();
         let trees: Vec<_> = falling
             .iter()
-            .filter_map(|&(id, stump, age)| {
-                let h = self.handles.get(&id)?;
-                let c = self.pw.bodies[h.rb].colliders()[0];
-                self.pw.colliders[c].set_active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
-                Some((c, stump, age))
-            })
+            .filter_map(|&(id, stump, age)| Some((self.handles.get(&id)?.rb, stump, age)))
+            .flat_map(|(rb, stump, age)| self.pw.bodies[rb].colliders().iter().map(move |&c| (c, stump, age)).collect::<Vec<_>>())
             .collect();
+        for &(c, ..) in &trees {
+            self.pw.colliders[c].set_active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+        }
+        if self.track_impacts {
+            for h in self.handles.values_mut() {
+                if let Some(rb) = self.pw.bodies.get_mut(h.rb) {
+                    // the contacts of a fast body are found a step ahead, so
+                    // it meets a wall at its face and not from the inside: a
+                    // grid of cells from a cell a step on (a slower one keeps
+                    // the plain contacts it rests on), a box from a quarter
+                    // of that, which also spares it the costly way out of a
+                    // deep overlap
+                    let limit = if h.boxed { 0.5 } else { 2.0 } * IMPACT_SPEED_MS;
+                    let fast = !rb.is_sleeping() && rb.linvel().length() + 0.5 * rb.angvel().length() >= limit;
+                    let ahead = if fast { SOFT_CCD_M } else { 0.0 };
+                    if rb.soft_ccd_prediction() != ahead {
+                        rb.set_soft_ccd_prediction(ahead);
+                    }
+                    h.pre = if rb.is_sleeping() { (Vec3::ZERO, Vec3::ZERO, rb.center_of_mass()) } else { (rb.linvel(), rb.angvel(), rb.center_of_mass()) };
+                }
+            }
+        }
         match world {
             Some(world) if !trees.is_empty() => self.pw.step_with_events(&Brushing { world, trees: &trees }, &()),
             _ => self.pw.step(),
         }
         self.stats.last_step_us = t.elapsed().as_micros() as u64;
         self.stats.max_step_us = self.stats.max_step_us.max(self.stats.last_step_us);
+    }
+
+    /// The contacts of the last step that closed faster than
+    /// [`IMPACT_SPEED_MS`], by body id; two bodies that met are listed once
+    /// (under the lower id if both were moving fast). Only under rule 7 and later.
+    pub fn impacts(&self) -> Vec<Impact> {
+        let mut out = vec![];
+        let fast = |h: &Handle| h.pre.0.length_squared() + 0.25 * h.pre.1.length_squared() >= 0.5 * IMPACT_SPEED_MS * IMPACT_SPEED_MS;
+        for (&id, h) in &self.handles {
+            // (most bodies lie still or creep: their contacts are not read)
+            if !fast(h) {
+                continue;
+            }
+            let Some(rb) = self.pw.bodies.get(h.rb) else { continue };
+            // where and which way, by what was met: the points that pushed,
+            // all alike, so that a run continued from a save sees the same
+            // blow (the body's and the other's boxes are taken together)
+            let mut met: BTreeMap<Option<u64>, (f32, Vec3, Vec3)> = BTreeMap::new();
+            for &col in rb.colliders() {
+                for pair in self.pw.narrow_phase.contact_pairs_with(col) {
+                    let first = pair.collider1 == col;
+                    let other_col = if first { pair.collider2 } else { pair.collider1 };
+                    let other = self.pw.colliders.get(other_col).and_then(|c| c.parent()).and_then(|p| self.pw.bodies.get(p)).map(|b| b.user_data as u64);
+                    if other.is_some_and(|o| o == id || (o < id && self.handles.get(&o).is_some_and(fast))) {
+                        continue;
+                    }
+                    let Some(pose) = self.pw.colliders.get(pair.collider1).map(|c| *c.position()) else { continue };
+                    // the manifold's normal points from the first collider to the second
+                    let side = if first { -1.0 } else { 1.0 };
+                    for m in pair.solver_manifolds() {
+                        for p in &m.points {
+                            if p.data.impulse > 0.0 {
+                                let e = met.entry(other).or_default();
+                                e.0 += 1.0;
+                                // (a point on one cell of a grid is given in that cell's frame)
+                                e.1 += pose * m.subshape_pos1().map_or(p.local_p1, |sub| *sub * p.local_p1);
+                                e.2 += m.data.normal * side;
+                            }
+                        }
+                    }
+                }
+            }
+            for (other, (k, at, n)) in met {
+                let (at, n) = (at / k, n.normalize_or_zero());
+                if std::env::var("DBGI").is_ok() {
+                    eprintln!("id {id} other {other:?} k {k} at {at:?} n {n:?} pre {:?}", h.pre);
+                }
+                let oh = other.and_then(|o| self.handles.get(&o));
+                let at_point = |pre: &(Vec3, Vec3, Vec3)| pre.0 + pre.1.cross(at - pre.2);
+                let v = at_point(&h.pre) - oh.map_or(Vec3::ZERO, |o| at_point(&o.pre));
+                let speed = -v.dot(n);
+                if !(speed >= IMPACT_SPEED_MS && speed.is_finite()) {
+                    continue;
+                }
+                // what a dead stop along the normal takes out of the motion
+                let yield_of = |h: &Handle| {
+                    self.pw.bodies.get(h.rb).map_or(0.0, |rb| {
+                        let mp = rb.mass_properties();
+                        let arm = (at - h.pre.2).cross(n);
+                        mp.local_mprops.inv_mass + arm.dot(mp.effective_world_inv_inertia * arm)
+                    })
+                };
+                let w = yield_of(h) + oh.map_or(0.0, yield_of);
+                if w > 0.0 {
+                    out.push(Impact { body: id, other, point: at / cell_m(), normal: n, speed, energy: 0.5 * speed * speed / w });
+                }
+            }
+        }
+        out
+    }
+
+    /// Rapier's joints follow `joints` (sorted by id): new ones are made,
+    /// cut ones removed, and one whose body was built again or whose end
+    /// moved to another part is tied again.
+    pub(crate) fn sync_joints(&mut self, joints: &[crate::joint::Joint], bodies: &[VoxelBody]) {
+        use crate::joint::{End, JointKind};
+        if joints.is_empty() && self.joints.is_empty() {
+            return;
+        }
+        let gone: Vec<u64> = self.joints.keys().filter(|id| joints.binary_search_by_key(id, |j| &j.id).is_err()).copied().collect();
+        for id in gone {
+            let (h, ..) = self.joints.remove(&id).unwrap();
+            self.pw.remove_impulse_joint(h);
+        }
+        let cm = cell_m();
+        for j in joints {
+            // the body and the point on it, in its frame (m), of each end
+            let mut ends = [(RigidBodyHandle::invalid(), Vec3::ZERO); 2];
+            let mut whole = true;
+            for (end, of) in ends.iter_mut().zip(j.ends) {
+                *end = match of {
+                    End::World(p) => {
+                        let fixed = *self.anchor.get_or_insert_with(|| self.pw.insert_body(RigidBodyBuilder::fixed().build()));
+                        (fixed, p * cm)
+                    }
+                    End::Body { id, at } => match (self.handles.get(&id), bodies.binary_search_by_key(&id, |b| b.id)) {
+                        (Some(h), Ok(i)) => (h.rb, (at - bodies[i].pattern.as_vec3()) * cm),
+                        _ => {
+                            whole = false;
+                            continue;
+                        }
+                    },
+                };
+            }
+            let rbs = [ends[0].0, ends[1].0];
+            if let Some((h, was, made)) = self.joints.get(&j.id) {
+                let same = |a: &crate::joint::Joint, b: &crate::joint::Joint| (a.ends, a.length, a.kind) == (b.ends, b.length, b.kind);
+                if whole && *was == rbs && same(made, j) && self.pw.impulse_joints.get(*h).is_some() {
+                    continue;
+                }
+                let h = *h;
+                self.joints.remove(&j.id);
+                self.pw.remove_impulse_joint(h);
+            }
+            if !whole {
+                continue;
+            }
+            let (p1, p2) = (ends[0].1, ends[1].1);
+            let mut data: GenericJoint = match j.kind {
+                JointKind::Rope => RopeJointBuilder::new(j.length * cm).build().into(),
+                JointKind::Ball => SphericalJointBuilder::new().build().into(),
+                JointKind::Hinge => RevoluteJointBuilder::new(Vector::X).build().into(),
+                JointKind::Weld => FixedJointBuilder::new().build().into(),
+            };
+            match j.kind {
+                JointKind::Hinge => {
+                    data.set_local_axis1(j.frames[0] * j.axis).set_local_axis2(j.frames[1] * j.axis);
+                    data.set_local_anchor1(p1).set_local_anchor2(p2);
+                }
+                JointKind::Weld => {
+                    data.set_local_frame1(Pose::from_parts(p1, j.frames[0])).set_local_frame2(Pose::from_parts(p2, j.frames[1]));
+                }
+                _ => {
+                    data.set_local_anchor1(p1).set_local_anchor2(p2);
+                }
+            }
+            let h = self.pw.insert_impulse_joint(rbs[0], rbs[1], data);
+            self.joints.insert(j.id, (h, rbs, *j));
+        }
+    }
+
+    /// What a joint carried in the last step along the directions it locks
+    /// and limits, N s (the solver keeps the impulse of one of its substeps).
+    fn joint_impulse(&self, ij: &ImpulseJoint) -> f32 {
+        let substeps = self.pw.integration_parameters.num_solver_iterations as f32;
+        (0..3).map(|k| ij.impulses[k] * ij.impulses[k] + ij.data.limits[k].impulse * ij.data.limits[k].impulse).sum::<f32>().sqrt() * substeps
+    }
+    /// The joints that carried more than their strength in the last step.
+    pub(crate) fn torn_joints(&self, joints: &[crate::joint::Joint]) -> Vec<u64> {
+        let dt = crate::sim::DT as f32;
+        joints
+            .iter()
+            .filter(|j| j.strength > 0.0)
+            .filter(|j| {
+                let Some(ij) = self.joints.get(&j.id).and_then(|(h, ..)| self.pw.impulse_joints.get(*h)) else { return false };
+                self.joint_impulse(ij) / dt > j.strength
+            })
+            .map(|j| j.id)
+            .collect()
+    }
+
+    /// Change the velocity of body `id` by `dv` (m/s) at its centre of mass.
+    pub(crate) fn kick(&mut self, id: u64, dv: Vec3) {
+        let Some(h) = self.handles.get(&id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        rb.set_linvel(rb.linvel() + dv, true);
     }
 
     /// Copy poses, velocities and sleep state back into the engine bodies.
@@ -1215,11 +1497,15 @@ impl Physics {
     pub fn cast_ray_body(&self, id: u64, o: Vec3, d: Vec3, max_t: f32) -> Option<f32> {
         let h = self.handles.get(&id)?;
         let rb = &self.pw.bodies[h.rb];
-        let col = &self.pw.colliders[rb.colliders()[0]];
         let ray = Ray::new(o * cell_m(), d);
         // the collider sits at the body origin; use the body pose so the query is
         // valid even before the next step propagates a teleport
-        col.shape().cast_ray(rb.position(), &ray, max_t * cell_m(), true).map(|t| t / cell_m())
+        let hit = |c: &ColliderHandle| {
+            let col = &self.pw.colliders[*c];
+            let pose = col.position_wrt_parent().map_or(*rb.position(), |local| *rb.position() * *local);
+            col.shape().cast_ray(&pose, &ray, max_t * cell_m(), true)
+        };
+        rb.colliders().iter().filter_map(hit).min_by(f32::total_cmp).map(|t| t / cell_m())
     }
 
     /// First body (by id) whose collider overlaps the box [`min`, `max`]
@@ -1232,11 +1518,10 @@ impl Physics {
         let aabb = rapier3d::parry::bounding_volume::Aabb::new(lo, hi);
         for (&id, h) in &self.handles {
             let Some(rb) = self.pw.bodies.get(h.rb) else { continue };
-            let Some(col) = rb.colliders().first().map(|&c| &self.pw.colliders[c]) else { continue };
-            if !col.compute_aabb().intersects(&aabb) {
-                continue;
-            }
-            let hit = rapier3d::parry::query::intersection_test(&pose, &shape, col.position(), col.shape()).is_ok_and(|r| r.intersecting);
+            let hit = rb.colliders().iter().map(|&c| &self.pw.colliders[c]).any(|col| {
+                col.compute_aabb().intersects(&aabb)
+                    && rapier3d::parry::query::intersection_test(&pose, &shape, col.position(), col.shape()).is_ok_and(|r| r.intersecting)
+            });
             if hit {
                 return Some(id);
             }
@@ -1258,6 +1543,25 @@ impl Physics {
         let j = need.min(PUSH_FORCE_N * crate::sim::DT as f32);
         if j > 0.0 {
             rb.apply_impulse_at_point(dir * j, point, true);
+        }
+    }
+
+    /// Pull body `id` by its point `at` towards `target` (both global
+    /// cells) with at most `force` N for one tick: the point is brought
+    /// towards the target in about 0.15 s, never faster than 8 m/s. A
+    /// light piece follows the target, a heavy one is only tugged, so a
+    /// hanging weight can be swung.
+    pub fn pull(&mut self, id: u64, at: Vec3, target: Vec3, force: f32) {
+        let Some(h) = self.handles.get(&id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        if !force.is_finite() || force <= 0.0 {
+            return;
+        }
+        let point = at * cell_m();
+        let want = ((target * cell_m() - point) / 0.15).clamp_length_max(8.0);
+        let j = ((want - rb.velocity_at_point(point)) * rb.mass()).clamp_length_max(force * crate::sim::DT as f32);
+        if j.is_finite() && j.length_squared() > 0.0 {
+            rb.apply_impulse_at_point(j, point, true);
         }
     }
 
@@ -1458,6 +1762,75 @@ mod tests {
 
     /// Cutting both posts drops the deck as one rigid body; it lands on the floor,
     /// comes to rest and every material balances exactly, with Rapier.
+    #[test]
+    fn simple_pieces_fall_into_a_few_boxes_and_tangled_ones_do_not() {
+        let cells = |b: &[(IVec3, IVec3)]| -> Vec<IVec3> {
+            let mut out = vec![];
+            for &(lo, hi) in b {
+                for z in lo.z..=hi.z {
+                    for y in lo.y..=hi.y {
+                        for x in lo.x..=hi.x {
+                            out.push(IVec3::new(x, y, z));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let covers = |keys: &[IVec3]| {
+            let b = boxes(keys).expect("simple");
+            let mut got = cells(&b);
+            let mut want = keys.to_vec();
+            got.sort_by_key(|k| (k.z, k.y, k.x));
+            want.sort_by_key(|k| (k.z, k.y, k.x));
+            assert_eq!(got, want, "the boxes cover the cells, each once");
+            b.len()
+        };
+        assert_eq!(covers(&cells(&[(IVec3::ZERO, IVec3::new(3, 1, 2))])), 1);
+        // an L and a T
+        assert_eq!(covers(&cells(&[(IVec3::ZERO, IVec3::new(3, 0, 0)), (IVec3::new(0, 1, 0), IVec3::new(0, 2, 0))])), 2);
+        assert_eq!(covers(&cells(&[(IVec3::ZERO, IVec3::new(4, 0, 0)), (IVec3::new(2, 1, 0), IVec3::new(2, 3, 0))])), 2);
+        // a checkerboard, and something large
+        let checker: Vec<IVec3> = (0..27).map(|i| IVec3::new(i % 3, (i / 3) % 3, i / 9)).filter(|c| (c.x + c.y + c.z) % 2 == 0).collect();
+        assert!(boxes(&checker).is_none());
+        assert!(boxes(&cells(&[(IVec3::ZERO, IVec3::splat(4))])).is_none());
+        assert!(boxes(&[]).is_none());
+    }
+
+    /// Rubble collides as boxes under rule 7: it lands, piles up and sleeps
+    /// on the ground like the grids of cells of rule 6 do, and a ray finds
+    /// every part of an L.
+    #[test]
+    fn rubble_of_boxes_piles_up_and_comes_to_rest() {
+        for rule in [6, crate::sim::SUPPORT_REV] {
+            let mut w = World::with_chunks(IVec3::new(2, 2, 2));
+            w.apply_edit(1, EditShape::Box { min: IVec3::ZERO, max: IVec3::new(64, 4, 64) }, STONE);
+            let mut sim = Sim::new(w);
+            sim.support_rev = rule;
+            for i in 0..60 {
+                let at = IVec3::new(20 + (i % 5) * 3, 8 + (i / 25) * 4, 20 + ((i / 5) % 5) * 3);
+                let mut cells = vec![(at, PLANKS), (at + IVec3::X, PLANKS)];
+                if i % 2 == 0 {
+                    cells.push((at + IVec3::Y, PLANKS));
+                }
+                sim.spawn_body(VoxelBody::from_world_cells(0, &cells));
+            }
+            sim.step();
+            let h = &sim.rigid.handles[&1];
+            assert_eq!(h.boxed, rule >= 7);
+            assert_eq!(sim.rigid.pw.bodies[h.rb].colliders().len(), if rule >= 7 { 2 } else { 1 });
+            // the upright cell of the first L, from above
+            let t = sim.rigid.cast_ray_body(1, sim.bodies[0].pos + Vec3::new(0.5, 6.0, 0.5), -Vec3::Y, 20.0).expect("hit");
+            assert!((t - 4.0).abs() < 0.2, "rule {rule}: {t}");
+            for _ in 0..600 {
+                sim.step();
+            }
+            assert_eq!(sim.bodies.len(), 60, "rule {rule}");
+            assert!(sim.bodies.iter().all(|b| b.sleeping), "rule {rule}: {} awake", sim.bodies.iter().filter(|b| !b.sleeping).count());
+            assert!(sim.bodies.iter().all(|b| b.com_world().y > 4.0 && b.com_world().y < 12.0), "rule {rule}");
+        }
+    }
+
     #[test]
     fn cut_deck_falls_rests_and_balances() {
         let mut sim = Sim::new(world());

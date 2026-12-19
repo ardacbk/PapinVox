@@ -8,6 +8,42 @@ until then, anything may change between commits.
 
 ### Added
 
+- Hard collisions break things (simulation rule 7, `papinvox_core::impact`).
+  A contact that closes faster than 3 m/s takes energy out of the motion;
+  the two sides share it, the weaker more, and it crushes material where
+  they met (`material::toughness`). Stone, brick and glass also crack
+  round the blow (`material::brittle`): a block of stone dropped from high
+  up lands in pieces, something heavy goes through a thin wall and stops
+  in a thick one, wood and earth only dent. `Sim::blows` lists the hard
+  contacts of a tick (where, how much energy, what was hit, how many cells
+  broke) for a game's sound, dust or score. Saves and replays made under
+  an earlier rule keep it until `Command::Rules` moves them on.
+- Joints (`papinvox_core::joint`, `Engine::join`, `Engine::unjoin`,
+  `Command::Join`, `Command::Unjoin`): a rope, a ball joint, a hinge or a
+  weld between two loose bodies or a body and a point of the world, with
+  a strength above which it snaps. A joint follows its cell when the body
+  is cut, lets go when the cell is destroyed (`Sim::snapped`), and is part
+  of replays and saves (save format 16).
+- `Command::Pull` (`Physics::pull`): pull a body by one of its points
+  towards a target with a force limit, to swing a hanging weight or drag
+  a piece by where it was grabbed.
+- Finer than 10 cm, impact breaking works on the 10 cm grid the physics
+  collides on, so pieces and craters are never thinner than a collider
+  cell.
+- `cargo run --release -p papinvox-core --example pile` times the
+  simulation with 250 to 4000 small loose pieces.
+
+### Changed
+
+- Many small loose pieces cost about a tenth of what they did. Under rule
+  7 a piece of up to 64 collider cells that falls into at most six boxes
+  collides as those boxes instead of as a grid of cells: 1000 pieces of
+  rubble take 2.8 ms a step instead of 15.8 ms, 2000 take 7.6 ms instead
+  of 65 ms, and the worst step of the 2000 goes from 640 ms to 33 ms.
+- Under rule 7 the contacts of a fast body are found a step ahead, so it
+  meets a wall at its face: a block at 14 m/s used to end up inside a wall
+  of two cells without touching it.
+
 - `Controls::swim_speed` (2.4 m/s by default) sets how fast the player
   swims. Running and crouching no longer change it: Shift in water was
   1.6 times faster and spent no running. `player::SWIM_PACE` names the

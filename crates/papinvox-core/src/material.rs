@@ -261,6 +261,8 @@ static CUSTOM: RwLock<Vec<Material>> = RwLock::new(Vec::new());
 /// Foliage flags of the registered materials, one bit per id from FIRST_CUSTOM.
 static CUSTOM_FOLIAGE: [AtomicU64; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64] =
     [const { AtomicU64::new(0) }; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64];
+/// The registered materials that are glass, one bit per id from FIRST_CUSTOM.
+static CUSTOM_GLASS: [AtomicU64; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64] = [const { AtomicU64::new(0) }; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64];
 /// Hardness of the registered materials (f32 bits of hardness + 1, so 0 means unset).
 static CUSTOM_HARDNESS: [AtomicU32; MATERIAL_LIMIT - FIRST_CUSTOM as usize] = [const { AtomicU32::new(0) }; MATERIAL_LIMIT - FIRST_CUSTOM as usize];
 /// Burn times of the registered materials (f32 bits).
@@ -311,6 +313,9 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
     let slot = id - FIRST_CUSTOM as usize;
     if def.foliage {
         CUSTOM_FOLIAGE[slot / 64].fetch_or(1 << (slot % 64), Ordering::Relaxed);
+    }
+    if matches!(def.finish, Finish::Glass { .. }) {
+        CUSTOM_GLASS[slot / 64].fetch_or(1 << (slot % 64), Ordering::Relaxed);
     }
     CUSTOM_DENSITY[slot].store(def.density.to_bits(), Ordering::Relaxed);
     CUSTOM_HARDNESS[slot].store((def.hardness + 1.0).to_bits(), Ordering::Relaxed);
@@ -392,6 +397,38 @@ pub fn burn(m: MaterialId) -> f32 {
         t
     });
     t.get(m as usize).copied().unwrap_or(0.0)
+}
+
+/// Energy it takes to crush a cubic metre of this material in a collision,
+/// J/m³ (see [`crate::impact`]); infinite for air, water and what never
+/// breaks (a hardness of one). It follows from the hardness; wood, which
+/// burns, is fibrous and takes eight times what a mineral as hard would.
+pub fn toughness(m: MaterialId) -> f32 {
+    if !blocks_ray(m) {
+        return f32::INFINITY;
+    }
+    let h = hardness(m);
+    if h >= 0.999 {
+        return f32::INFINITY;
+    }
+    let mineral = 2.5e6 * h * h + 4.0e4;
+    if burn(m) > 0.0 && !is_foliage(m) {
+        8.0 * mineral
+    } else {
+        mineral
+    }
+}
+
+/// Does a hard blow crack this material into pieces around where it lands
+/// (stone, brick, glass), rather than only dent it (soil, sand, wood)?
+pub fn brittle(m: MaterialId) -> bool {
+    if m >= FIRST_CUSTOM {
+        let slot = (m - FIRST_CUSTOM) as usize;
+        if CUSTOM_GLASS.get(slot / 64).is_some_and(|w| w.load(Ordering::Relaxed) & (1 << (slot % 64)) != 0) {
+            return true;
+        }
+    }
+    blocks_ray(m) && burn(m) == 0.0 && !is_foliage(m) && (0.45..0.999).contains(&hardness(m))
 }
 
 /// What a brick scan looks for in a material (see [`crate::lights`]): light,

@@ -40,7 +40,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 15; // v15: whether the land has caves; v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 16; // v16: joints; v15: whether the land has caves; v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -519,6 +519,32 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
             }
         }
     }
+    // joints (v16)
+    o.u64(sim.next_joint);
+    o.len(sim.joints.len());
+    for j in &sim.joints {
+        o.u64(j.id);
+        o.u8(j.kind as u8);
+        for k in 0..2 {
+            match j.ends[k] {
+                crate::joint::End::World(p) => {
+                    o.u8(0);
+                    o.u64(0);
+                    o.vec3(p);
+                }
+                crate::joint::End::Body { id, at } => {
+                    o.u8(1);
+                    o.u64(id);
+                    o.vec3(at);
+                }
+            }
+            o.quat(j.frames[k]);
+            o.vec3(j.at[k]);
+        }
+        o.f32(j.length);
+        o.vec3(j.axis);
+        o.f32(j.strength);
+    }
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -850,6 +876,29 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             }
         }
     }
+    let (mut next_joint, mut joints) = (1, vec![]);
+    if ver >= 16 {
+        next_joint = i.u64()?;
+        for _ in 0..i.len(94)? {
+            let (id, kind) = (i.u64()?, crate::joint::JointKind::from_u8(i.u8()?).ok_or("unknown joint in save")?);
+            let (mut ends, mut frames, mut at) = ([crate::joint::End::World(Vec3::ZERO); 2], [Quat::IDENTITY; 2], [Vec3::ZERO; 2]);
+            for k in 0..2 {
+                let (tag, body, p) = (i.u8()?, i.u64()?, i.vec3()?);
+                ends[k] = match tag {
+                    0 => crate::joint::End::World(p),
+                    1 if bodies.iter().any(|b| b.id == body) => crate::joint::End::Body { id: body, at: p },
+                    _ => return Err("corrupt joint in save".into()),
+                };
+                frames[k] = i.quat()?;
+                at[k] = i.vec3()?;
+            }
+            let (length, axis, strength) = (i.f32()?, i.vec3()?, i.f32()?);
+            if id >= next_joint || joints.last().is_some_and(|j: &crate::joint::Joint| j.id >= id) || !(length.is_finite() && strength >= 0.0) {
+                return Err("corrupt joint in save".into());
+            }
+            joints.push(crate::joint::Joint { id, kind, ends, frames, length, axis, strength, at });
+        }
+    }
     if i.at != i.b.len() {
         return Err("extra bytes at the end of the save".into());
     }
@@ -944,6 +993,8 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     sim.support_rev = support_rev;
     sim.support_slice = support_slice;
     sim.bodies = bodies;
+    sim.joints = joints;
+    sim.next_joint = next_joint;
     sim.fire = crate::fire::Fire::from_blocks(fire);
     sim.set_terrain(&p);
     if let Some((focus, cols)) = stream {
@@ -1105,8 +1156,9 @@ mod tests {
         // the body pattern anchors (a count, then 12 bytes a body), the
         // ready flags of the searches (a count, no search) and the burning
         // blocks (v10: a count, no fire), the loaded land (v12: none) and the
-        // falls (v14: a count, 5 bytes a body, and no search)
-        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1 + 4 + 5 * sim.bodies.len() + 4;
+        // falls (v14: a count, 5 bytes a body, and no search), the joints
+        // (v16: the next id and a count, none)
+        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1 + 4 + 5 * sim.bodies.len() + 4 + 8 + 4;
         let end = v4.len() - 8;
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());

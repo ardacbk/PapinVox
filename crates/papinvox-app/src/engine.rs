@@ -878,6 +878,23 @@ impl Engine {
         op_id
     }
 
+    /// Tie two points (global cells) together on the next tick: a rope
+    /// `length_m` long (0: as far as they are apart), a ball joint, a hinge
+    /// about `axis` or a weld (see [`Command::Join`] and
+    /// [`papinvox_core::joint`]). Each end holds on to the loose body it
+    /// touches, else to that point of the world; the joint snaps above
+    /// `strength_n` newtons (0: never). The joints are in
+    /// [`Sim::joints`], those that snapped last tick in [`Sim::snapped`].
+    pub fn join(&mut self, kind: papinvox_core::joint::JointKind, a: Vec3, b: Vec3, length_m: f32, axis: Vec3, strength_n: f32) {
+        let length = length_m / papinvox_core::voxel_size_m();
+        self.sim.submit(Command::Join { kind: kind as u8, a, b, length, axis, strength: strength_n });
+    }
+
+    /// Cut joint `joint` (an id of [`Sim::joints`]) on the next tick.
+    pub fn unjoin(&mut self, joint: u64) {
+        self.sim.submit(Command::Unjoin { joint });
+    }
+
     /// Set fire to the 10 cm block holding cell `at` on the next tick (see
     /// [`papinvox_core::fire`]): what burns there turns to embers, the fire
     /// spreads to what burns around it, and burnt blocks fall away.
@@ -1116,7 +1133,10 @@ impl Engine {
                 | Command::Grow { op_id, .. }
                 | Command::Stamp { op_id, .. } => Some(op_id),
                 Command::Push { .. }
+                | Command::Pull { .. }
                 | Command::Hold { .. }
+                | Command::Join { .. }
+                | Command::Unjoin { .. }
                 | Command::Throw { .. }
                 | Command::Ignite { .. }
                 | Command::Row { .. }

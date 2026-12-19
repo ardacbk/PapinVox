@@ -33,6 +33,8 @@ pub mod fire;
 pub mod flora;
 pub mod gen;
 mod hull;
+pub mod impact;
+pub mod joint;
 pub mod lights;
 pub mod lod;
 pub mod material;
