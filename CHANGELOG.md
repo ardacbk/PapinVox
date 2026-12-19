@@ -8,6 +8,10 @@ until then, anything may change between commits.
 
 ### Added
 
+- `Controls::swim_speed` (2.4 m/s by default) sets how fast the player
+  swims. Running and crouching no longer change it: Shift in water was
+  1.6 times faster and spent no running. `player::SWIM_PACE` names the
+  share of the wished velocity the water lets through (0.6).
 - `Engine::launch` makes a body of loose cells and throws it once the
   physics has it, a step later (a body thrown in the step it was made
   stood still); `Engine::remove_body` takes a loose body out of the world

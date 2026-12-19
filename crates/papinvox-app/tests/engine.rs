@@ -85,6 +85,44 @@ fn running_and_jumps_are_reported_and_running_can_be_taken_away() {
     assert_eq!(e.take_effort().jumps, 1);
 }
 
+/// Swimming goes at [`Controls::swim_speed`], held Shift or not, and a
+/// game can set it.
+#[test]
+fn swimming_keeps_its_own_speed() {
+    papinvox_core::set_res(1);
+    let mut w = World::with_chunks(IVec3::new(3, 2, 3));
+    w.fill_box(IVec3::ZERO, IVec3::new(96, 5, 96), ids::STONE);
+    w.fill_box(IVec3::new(0, 5, 0), IVec3::new(96, 30, 96), ids::WATER);
+    w.compact_all();
+    let mut e = Engine::new(w).expect("world");
+    let swim = |e: &mut Engine, run: bool| {
+        e.walk_at(10.0, 48.0);
+        e.camera.yaw = 0.0;
+        e.camera.pitch = 0.0;
+        e.key(&mut (), KeyCode::KeyW, true);
+        e.key(&mut (), KeyCode::ShiftLeft, run);
+        for _ in 0..30 {
+            e.step(&mut ());
+        }
+        let x = e.player.as_ref().unwrap().pos.x;
+        for _ in 0..60 {
+            e.step(&mut ());
+        }
+        assert!(e.player.as_ref().unwrap().swimming);
+        e.key(&mut (), KeyCode::KeyW, false);
+        e.key(&mut (), KeyCode::ShiftLeft, false);
+        (e.player.as_ref().unwrap().pos.x - x) / Engine::cells_per_metre()
+    };
+    let plain = swim(&mut e, false);
+    assert!((plain - 2.4).abs() < 0.1, "swam {plain} m in a second");
+    let running = swim(&mut e, true);
+    assert!((running - plain).abs() < 0.05, "Shift: {running} m, plain {plain} m");
+    assert_eq!(e.take_effort().run_s, 0.0, "swimming is not running");
+    e.controls.swim_speed = 2.0;
+    let slower = swim(&mut e, false);
+    assert!((slower - 2.0).abs() < 0.1, "swam {slower} m in a second");
+}
+
 /// Pick up asks the game first: it can take what is aimed at itself (a
 /// berry, a herb); otherwise the engine tries to lift it.
 #[test]

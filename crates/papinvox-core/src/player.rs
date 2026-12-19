@@ -24,6 +24,8 @@ pub const JUMP_V: f32 = 42.0; // ≈ 0.9 m jump
 /// Swimming: rise speed with jump held, sink speed without (cells/s at 10 cm).
 pub const SWIM_UP: f32 = 20.0;
 pub const SINK: f32 = 8.0;
+/// In water the player moves this fraction of the wished velocity.
+pub const SWIM_PACE: f32 = 0.6;
 const SUB: f32 = 0.25;
 
 #[derive(Clone, Debug)]
@@ -234,8 +236,8 @@ impl Player {
         }
         self.swimming = world.material(chest) == crate::material::ids::WATER;
         if self.swimming {
-            self.vel.x = wish.x * 0.6;
-            self.vel.z = wish.z * 0.6;
+            self.vel.x = wish.x * SWIM_PACE;
+            self.vel.z = wish.z * SWIM_PACE;
             let target = if jump { SWIM_UP * s } else { -SINK * s };
             // water drag: ease towards the swim / sink speed within ~0.3 s
             self.vel.y += (target - self.vel.y) * (dt * 3.5).min(1.0);

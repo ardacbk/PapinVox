@@ -124,7 +124,8 @@ Sculpt, the land tools: `Tool::works`), the jumps and the seconds of
 running since it last asked (`Effort`). `Controls::run_factor` (1.6) and
 `Controls::work_pace` (1) are how the game makes a tired player feel
 tired: 1 takes running away, 2 works half as fast, and clicking faster
-does not get round it. `Game::reach` hears Pick up aimed at a cell before
+does not get round it. `Controls::swim_speed` (2.4 m/s) is the pace in
+water, the same with Shift held. `Game::reach` hears Pick up aimed at a cell before
 the engine tries to lift it, so a game can let the player take a berry or
 a herb its own way: `Engine::take_object` takes a whole object (a
 mushroom), `Engine::swap_cells` changes the cells of one material (the

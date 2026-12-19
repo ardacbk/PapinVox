@@ -173,6 +173,9 @@ pub struct Controls {
     /// How much faster running is than walking: 1.6 by default; 1 takes
     /// running away (a game's exhausted player).
     pub run_factor: f32,
+    /// Swimming speed, metres per second: 2.4 by default. Running and
+    /// crouching do not change it, so Shift in water is no faster.
+    pub swim_speed: f32,
     /// How long the working tools (the axe, Sculpt, the land tools; see
     /// [`Tool::works`]) take between strokes, as a multiple of their own
     /// pace: 1 by default, 2 works half as fast (a tired player). Clicking
@@ -240,6 +243,7 @@ impl Default for Controls {
             pad_look_speed: 2.8,
             walk_speed: 4.0,
             run_factor: 1.6,
+            swim_speed: 2.4,
             work_pace: 1.0,
             fly_speed: 14.0,
             fly_fast_speed: 20.0,
@@ -2462,8 +2466,10 @@ impl Engine {
         if let Some(pl) = &mut self.player {
             let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
             self.sim.player_crouch_in(ground, pl, crouch);
-            let speed = self.controls.walk_speed
-                * if pl.crouching {
+            let speed = if pl.swimming { self.controls.swim_speed / papinvox_core::player::SWIM_PACE } else { self.controls.walk_speed }
+                * if pl.swimming {
+                    1.0
+                } else if pl.crouching {
                     0.45
                 } else if run {
                     self.controls.run_factor
