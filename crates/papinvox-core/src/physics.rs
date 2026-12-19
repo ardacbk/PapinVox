@@ -142,6 +142,9 @@ pub const WATER_DENSITY: f32 = 1000.0;
 /// water. 1.5 /s damps a floating plank in well under a second.
 pub const WATER_DRAG: f32 = 1.5;
 
+/// The deepest step in the water level that pushes a body, m.
+const MAX_HEAD_M: f32 = 2.0;
+
 /// Most water samples per body: bigger bodies sample 20/40/.. cm blocks.
 const MAX_WATER_SAMPLES: usize = 1500;
 
@@ -154,6 +157,15 @@ struct WaterSample {
 fn drag_rate(relative: Vec3) -> f32 {
     // Quadratic resistance at speed, capped for light objects hitting water.
     WATER_DRAG + (0.55 * relative.length()).min(3.0)
+}
+
+/// Rule 8: water faster than this past a body goes on taking hold of it,
+/// m/s (a fall on a wheel, a ball shot into a lake), up to this much more.
+const FAST_WATER_MS: f32 = 3.0;
+const FAST_DRAG: f32 = 10.0;
+
+fn fast_drag(relative: Vec3) -> f32 {
+    (1.5 * (relative.length() - FAST_WATER_MS)).clamp(0.0, FAST_DRAG)
 }
 
 /// Integrate the actual displaced volume in 10 cm blocks. Collider cells are
@@ -215,6 +227,11 @@ pub struct Physics {
     /// Note every body's motion going into a step, for [`Physics::impacts`]
     /// (rule 7).
     pub(crate) track_impacts: bool,
+    /// Rule 8: what a joint holds together does not collide, and jointed
+    /// bodies are solved with [`JOINT_ITERATIONS`] more iterations.
+    pub(crate) stiff_joints: bool,
+    /// Rule 8: what each joint that can snap has carried lately, N.
+    loads: BTreeMap<u64, f32>,
     /// The fixed body the world ends of joints hold on to.
     anchor: Option<RigidBodyHandle>,
     /// Rapier's joint for each [`crate::joint::Joint`], and what it was made from.
@@ -574,6 +591,13 @@ pub(crate) fn body_shape(keys: &[IVec3]) -> SharedShape {
     SharedShape::voxels(Vector::splat(pcell_m()), keys)
 }
 
+/// Rule 8: the solver iterations a body on a joint gets on top of the
+/// usual four. Under a ball 270 times a link, twelve links down, the ball
+/// hung 87 cm low with none, 3 cm with 12 and 5 mm with 28.
+pub const JOINT_ITERATIONS: usize = 28;
+/// Rule 8: a joint snaps under a load it carries for about this long.
+pub const SNAP_SECONDS: f32 = 0.1;
+
 impl Physics {
     pub fn new() -> Self {
         let mut pw = PhysicsWorld::new();
@@ -590,6 +614,8 @@ impl Physics {
             handles: BTreeMap::new(),
             ready_keys: BTreeMap::new(),
             track_impacts: false,
+            stiff_joints: false,
+            loads: BTreeMap::new(),
             anchor: None,
             joints: BTreeMap::new(),
             stats: PhysicsStats::default(),
@@ -1154,10 +1180,11 @@ impl Physics {
     }
 
     /// Buoyancy and drag from the water volume, set as the bodies' user
-    /// force and torque for the next step. One-way: the water never sees the
-    /// bodies. Each sample carries the occupied volume of its block.
+    /// force and torque for the next step, with the push of a step in the
+    /// water level across the body. Each sample carries the occupied volume
+    /// of its block. (What the bodies do to the water: [`crate::water::Water::obstruct`].)
     pub fn apply_water(&mut self, world: &World, water: &mut crate::water::Water, bodies: &[VoxelBody]) -> Vec<WaterForce> {
-        self.apply_water_with_drag(world, water, bodies, true)
+        self.apply_water_with_drag(world, water, bodies, true, true)
     }
 
     pub(crate) fn apply_water_with_drag(
@@ -1166,11 +1193,13 @@ impl Physics {
         water: &mut crate::water::Water,
         bodies: &[VoxelBody],
         speed_dependent: bool,
+        pressure: bool,
     ) -> Vec<WaterForce> {
         let t = std::time::Instant::now();
         let g = -self.pw.gravity.y;
         let cm = cell_m();
         let mut out = Vec::with_capacity(bodies.len());
+        let mut heads: crate::fasthash::FastMap<IVec3, f32> = Default::default();
         for b in bodies {
             let Some(h) = self.handles.get_mut(&b.id) else {
                 out.push(WaterForce::default());
@@ -1210,19 +1239,39 @@ impl Physics {
             let vol = b.solid as f32 * cm * cm * cm;
             let mut wf = WaterForce::default();
             let mut moment = Vec3::ZERO;
+            // the drag may take a third of the relative speed in a step, no
+            // more: of a light body all of whose volume is in the water
+            let wet = h.submerged.max(0.1 * vol);
+            let most_drag = b.mass.mass_kg / (3.0 * crate::sim::DT as f32 * WATER_DENSITY * wet);
             let local_up = (pose.rotation.inverse() * Vec3::Y).abs();
             for sample in h.samples.get_or_insert_with(|| water_samples(b)).iter() {
                 let p = pose.rotation * (sample.centre * cm) + pose.translation;
                 let height = local_up.dot(sample.extent) * cm;
                 let (fill, vw) = water.sample_h(world, p / cm, height);
+                let arm = p - com;
+                if pressure {
+                    // Deeper water on one side than on the other: what a
+                    // body holding water back, or met by a surge, is pushed
+                    // with. Over the 20 cm the level steps across.
+                    let drop = water.head_drop(world, p / cm, &mut heads);
+                    if drop != Vec3::ZERO {
+                        let f = drop.clamp_length_max(MAX_HEAD_M) * (WATER_DENSITY * g * sample.share * vol / 0.2);
+                        wf.force += f;
+                        wf.torque += arm.cross(f);
+                    }
+                }
                 if fill == 0.0 {
                     continue;
                 }
                 let dv = fill * sample.share * vol;
-                let arm = p - com;
                 let vp = v + w.cross(arm);
+                let vw = if pressure { water.current(p / cm) } else { vw };
                 let relative = vp - vw;
-                let drag = if speed_dependent { drag_rate(relative) } else { WATER_DRAG };
+                let drag = match (speed_dependent, pressure) {
+                    (_, true) => (drag_rate(relative) + fast_drag(relative)).min(most_drag.max(WATER_DRAG)),
+                    (true, _) => drag_rate(relative),
+                    _ => WATER_DRAG,
+                };
                 let mut f = Vec3::Y * (WATER_DENSITY * g * dv) - relative * (drag * WATER_DENSITY * dv);
                 if fill < 1.0 {
                     // A shallow waterline is a stiff spring: the same vertical
@@ -1379,7 +1428,7 @@ impl Physics {
     /// cut ones removed, and one whose body was built again or whose end
     /// moved to another part is tied again.
     pub(crate) fn sync_joints(&mut self, joints: &[crate::joint::Joint], bodies: &[VoxelBody]) {
-        use crate::joint::{End, JointKind};
+        use crate::joint::End;
         if joints.is_empty() && self.joints.is_empty() {
             return;
         }
@@ -1421,48 +1470,86 @@ impl Physics {
             if !whole {
                 continue;
             }
-            let (p1, p2) = (ends[0].1, ends[1].1);
-            let mut data: GenericJoint = match j.kind {
-                JointKind::Rope => RopeJointBuilder::new(j.length * cm).build().into(),
-                JointKind::Ball => SphericalJointBuilder::new().build().into(),
-                JointKind::Hinge => RevoluteJointBuilder::new(Vector::X).build().into(),
-                JointKind::Weld => FixedJointBuilder::new().build().into(),
-            };
-            match j.kind {
-                JointKind::Hinge => {
-                    data.set_local_axis1(j.frames[0] * j.axis).set_local_axis2(j.frames[1] * j.axis);
-                    data.set_local_anchor1(p1).set_local_anchor2(p2);
-                }
-                JointKind::Weld => {
-                    data.set_local_frame1(Pose::from_parts(p1, j.frames[0])).set_local_frame2(Pose::from_parts(p2, j.frames[1]));
-                }
-                _ => {
-                    data.set_local_anchor1(p1).set_local_anchor2(p2);
-                }
-            }
+            let data = self.joint_data(j, ends);
             let h = self.pw.insert_impulse_joint(rbs[0], rbs[1], data);
             self.joints.insert(j.id, (h, rbs, *j));
         }
+        // Rule 8. A heavy weight on a chain of light links pulled every
+        // second joint open: the solver's few iterations do not carry a load
+        // through many joints. What is jointed gets more of them.
+        if self.stiff_joints {
+            let jointed: Vec<RigidBodyHandle> = self.joints.values().flat_map(|(_, rbs, _)| *rbs).collect();
+            for h in self.handles.values() {
+                let more = if jointed.contains(&h.rb) { JOINT_ITERATIONS } else { 0 };
+                if let Some(rb) = self.pw.bodies.get_mut(h.rb).filter(|rb| rb.additional_solver_iterations() != more) {
+                    rb.set_additional_solver_iterations(more);
+                }
+            }
+        }
+    }
+
+    /// Rapier's joint for `j` between `ends` (body, point on it in m).
+    fn joint_data(&self, j: &crate::joint::Joint, ends: [(RigidBodyHandle, Vec3); 2]) -> GenericJoint {
+        use crate::joint::JointKind;
+        let (p1, p2) = (ends[0].1, ends[1].1);
+        let mut data: GenericJoint = match j.kind {
+            JointKind::Rope => RopeJointBuilder::new(j.length * cell_m()).build().into(),
+            JointKind::Ball => SphericalJointBuilder::new().build().into(),
+            JointKind::Hinge => RevoluteJointBuilder::new(Vector::X).build().into(),
+            JointKind::Weld => FixedJointBuilder::new().build().into(),
+        };
+        match j.kind {
+            JointKind::Hinge => {
+                data.set_local_axis1(j.frames[0] * j.axis).set_local_axis2(j.frames[1] * j.axis);
+                data.set_local_anchor1(p1).set_local_anchor2(p2);
+            }
+            JointKind::Weld => {
+                data.set_local_frame1(Pose::from_parts(p1, j.frames[0])).set_local_frame2(Pose::from_parts(p2, j.frames[1]));
+            }
+            _ => {
+                data.set_local_anchor1(p1).set_local_anchor2(p2);
+            }
+        }
+        // Rule 8. What a joint holds together does not also push itself
+        // apart: a ring through a ring, a pin in its socket overlap as
+        // colliders of 10 cm blocks. (What hangs on a rope can still hit
+        // what it hangs from.)
+        if self.stiff_joints && j.kind != JointKind::Rope {
+            data.set_contacts_enabled(false);
+        }
+        data
     }
 
     /// What a joint carried in the last step along the directions it locks
     /// and limits, N s (the solver keeps the impulse of one of its substeps).
     fn joint_impulse(&self, ij: &ImpulseJoint) -> f32 {
-        let substeps = self.pw.integration_parameters.num_solver_iterations as f32;
+        // (what is jointed is solved in more substeps under rule 8)
+        let more = if self.stiff_joints { JOINT_ITERATIONS } else { 0 };
+        let substeps = (self.pw.integration_parameters.num_solver_iterations + more) as f32;
         (0..3).map(|k| ij.impulses[k] * ij.impulses[k] + ij.data.limits[k].impulse * ij.data.limits[k].impulse).sum::<f32>().sqrt() * substeps
     }
-    /// The joints that carried more than their strength in the last step.
-    pub(crate) fn torn_joints(&self, joints: &[crate::joint::Joint]) -> Vec<u64> {
+    /// The joints that carried more than their strength: in the last step,
+    /// or under rule 8 on average over [`SNAP_SECONDS`]. (Solved stiffly, a
+    /// line that comes taut stops its load in one step, a shock no rope
+    /// takes that fast: it gives a little and spreads it.)
+    pub(crate) fn torn_joints(&mut self, joints: &[crate::joint::Joint]) -> Vec<u64> {
         let dt = crate::sim::DT as f32;
-        joints
-            .iter()
-            .filter(|j| j.strength > 0.0)
-            .filter(|j| {
-                let Some(ij) = self.joints.get(&j.id).and_then(|(h, ..)| self.pw.impulse_joints.get(*h)) else { return false };
-                self.joint_impulse(ij) / dt > j.strength
-            })
-            .map(|j| j.id)
-            .collect()
+        let mut torn = vec![];
+        let mut loads = BTreeMap::new();
+        for j in joints.iter().filter(|j| j.strength > 0.0) {
+            let Some(ij) = self.joints.get(&j.id).and_then(|(h, ..)| self.pw.impulse_joints.get(*h)) else { continue };
+            let mut load = self.joint_impulse(ij) / dt;
+            if self.stiff_joints {
+                let was = self.loads.get(&j.id).copied().unwrap_or(0.0);
+                load = was + (load - was) * (dt / SNAP_SECONDS);
+                loads.insert(j.id, load);
+            }
+            if load > j.strength {
+                torn.push(j.id);
+            }
+        }
+        self.loads = loads;
+        torn
     }
 
     /// Change the velocity of body `id` by `dv` (m/s) at its centre of mass.
@@ -1607,7 +1694,8 @@ impl Physics {
         let drive = if brake { -v.dot(bow) * 10.0 } else { input * if input >= 0.0 { 10.5 } else { 6.0 } };
         let acceleration = bow * drive.clamp(-14.0, 14.0) - right * (v.dot(right) * 4.0).clamp(-7.0, 7.0);
         if acceleration.length_squared() > 0.0001 {
-            rb.apply_impulse(acceleration * (rb.mass() * dt * power), true);
+            let j = acceleration * (rb.mass() * dt * power);
+            rb.apply_impulse(j, true);
         }
         let spin = rb.angvel();
         let yaw = (-rudder * 1.9 - spin.y) * (8.0 * dt * power);
@@ -1666,7 +1754,8 @@ impl Physics {
             let v = speed * (1.0 - d / reach_m);
             // pushed a little below the centre of mass, so pieces tumble
             let point = com - dir * 0.05 - Vec3::Y * 0.05;
-            rb.apply_impulse_at_point(dir * v * rb.mass(), point, true);
+            let j = dir * v * rb.mass();
+            rb.apply_impulse_at_point(j, point, true);
         }
     }
 
@@ -2280,12 +2369,13 @@ mod tests {
         assert_eq!(sim.water.total, held);
     }
 
-    /// One-way coupling. The water evolves exactly the same with and
+    /// Under rule 7 and before, the water evolves exactly the same with and
     /// without the board, and the board drifts with the current.
     #[test]
     fn water_ignores_board_and_board_drifts() {
         let mut a = channel(true, true);
         let mut b = channel(true, false);
+        (a.support_rev, b.support_rev) = (7, 7);
         let x0 = a.bodies[0].world_aabb().0.x;
         for t in 0..900 {
             a.step();
@@ -2299,6 +2389,105 @@ mod tests {
         let dx = (a.bodies[0].world_aabb().0.x - x0) * cell_m();
         eprintln!("one-way coupling: board drifted {dx:.2} m in +x");
         assert!(dx > 0.3, "board should drift with the current, moved {dx} m");
+    }
+
+    /// Water held in `x0..` of the channel, litres.
+    fn water_past(sim: &Sim, x0: i32) -> f32 {
+        let mut units = 0u64;
+        for x in x0 / 2..46 {
+            for y in 4..24 {
+                for z in 20..28 {
+                    units += sim.water.vol(IVec3::new(x, y, z)) as u64;
+                }
+            }
+        }
+        units as f32 * 8.0 / 512.0
+    }
+
+    /// A heavy block that fills most of the channel: under rule 8 the surge
+    /// backs up behind it and the step in the level leans on it, under
+    /// rule 7 the water runs through as if it were not there.
+    #[test]
+    fn a_block_across_the_channel_holds_the_surge_back_and_is_leant_on() {
+        let run = |rule: u8| {
+            let mut sim = channel(true, false);
+            sim.support_rev = rule;
+            let cells: Vec<(IVec3, MaterialId)> = (0..4 * 20 * 16).map(|i| (IVec3::new(i % 4, (i / 4) % 20, i / 80), STONE)).collect();
+            sim.spawn_body(VoxelBody::from_local(0, IVec3::new(4, 20, 16), &cells, Vec3::new(48.0, 8.0, 40.0), Quat::IDENTITY));
+            let still = water_past(&sim, 52);
+            let mut push = 0f32;
+            for _ in 0..240 {
+                sim.step();
+                push = push.max(sim.water_forces[0].force.x);
+            }
+            assert!(sim.water.balanced());
+            (push, water_past(&sim, 52) - still)
+        };
+        let (open, shut) = (run(7), run(8));
+        eprintln!("block across the channel, rule 7: {open:?}, rule 8: {shut:?} (push N, litres of the surge past it after 4 s)");
+        assert!(shut.1 < 0.6 * open.1, "less water got past: {} of {} L", shut.1, open.1);
+        assert!(shut.0 > 1.5 * open.0.max(100.0), "the held water leans on it: {} N against {} N", shut.0, open.0);
+    }
+
+    /// A paddle wheel on an axle across the channel: the surge under it
+    /// turns it the way the water runs.
+    #[test]
+    fn a_wheel_on_an_axle_turns_in_the_stream() {
+        let mut sim = channel(true, false);
+        let mut cells = vec![];
+        for z in 0..12 {
+            for a in -8..=8i32 {
+                for b in -1..=1i32 {
+                    cells.push((IVec3::new(a + 8, b + 8, z), PLANKS));
+                    if a.abs() > 1 {
+                        cells.push((IVec3::new(b + 8, a + 8, z), PLANKS));
+                    }
+                }
+            }
+        }
+        // axle 0.8 m over the still water, a cell from the wall at z = 39
+        sim.spawn_body(VoxelBody::from_local(0, IVec3::new(17, 17, 12), &cells, Vec3::new(52.0, 14.0, 41.0), Quat::IDENTITY));
+        sim.submit(Command::Join {
+            kind: crate::joint::JointKind::Hinge as u8,
+            a: Vec3::new(60.5, 22.5, 39.5),
+            b: Vec3::new(60.5, 22.5, 41.5),
+            length: 0.0,
+            axis: Vec3::Z,
+            strength: 0.0,
+        });
+        let (mut turned, mut last) = (0f32, 0f32);
+        for _ in 0..600 {
+            sim.step();
+            let arm = sim.bodies[0].rot * Vec3::X;
+            let angle = arm.y.atan2(arm.x);
+            let mut d = angle - last;
+            d -= (d / std::f32::consts::TAU).round() * std::f32::consts::TAU;
+            turned += d;
+            last = angle;
+        }
+        assert_eq!(sim.joints.len(), 1, "the axle holds");
+        let hub = sim.bodies[0].to_world(Vec3::new(8.5, 8.5, 0.5));
+        eprintln!("wheel in the stream: turned {:.0} degrees, hub at {hub}", turned.to_degrees());
+        assert!(hub.distance(Vec3::new(60.5, 22.5, 41.5)) < 1.5, "on its axle: {hub}");
+        assert!(turned > std::f32::consts::FRAC_PI_6, "turned with the water: {} degrees", turned.to_degrees());
+    }
+
+    /// The current carries a player standing in it; still water does not.
+    #[test]
+    fn the_current_carries_a_player_and_still_water_does_not() {
+        let dt = 1.0 / 60.0;
+        let run = |surge: bool| {
+            let mut sim = channel(surge, false);
+            let mut pl = crate::player::Player::new(Vec3::new(44.0, 8.0, 48.0));
+            for _ in 0..360 {
+                sim.player_step(&mut pl, Vec3::ZERO, false, dt);
+                sim.step();
+            }
+            pl.pos.x - 44.0
+        };
+        let (still, flowing) = (run(false), run(true));
+        eprintln!("player in the channel: moved {still:.2} cells in still water, {flowing:.2} in the surge");
+        assert!(still.abs() < 0.01 && flowing > 1.0, "still {still}, surge {flowing}");
     }
 
     #[test]

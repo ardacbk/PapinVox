@@ -199,6 +199,27 @@ pub struct Water {
     /// Splashed water in the air, in launch order. Invariant with it:
     /// total + airborne() = initial + sources − sinks.
     pub flights: Vec<Flight>,
+    /// What each loose body stands in the way of (derived from the bodies,
+    /// see [`Water::obstruct`]), and how many bodies shut each 10 cm sub-cell.
+    obstacles: crate::fasthash::FastMap<u64, Obstacle>,
+    shut: crate::fasthash::FastMap<IVec3, u16>,
+    /// The bodies have been looked at since this water was made or loaded.
+    obstructed: bool,
+    /// Rule 8: water on its way down is drawn as falling drops (see
+    /// `effects`), not as a thin layer on the floor of every cell it
+    /// passes.
+    pub(crate) strands: bool,
+}
+
+/// The 10 cm sub-cells a loose body fills at a pose.
+struct Obstacle {
+    pos: Vec3,
+    rot: glam::Quat,
+    revision: u64,
+    /// Centres of the 10 cm blocks it fills at least half of (local cells).
+    blocks: Vec<Vec3>,
+    /// Sorted, unique.
+    shut: Vec<(i32, i32, i32)>,
 }
 
 /// Water speed per unit of [`Water::flow`]: one unit through a 20 cm face in
@@ -430,6 +451,10 @@ impl Water {
             rev: 0,
             stats: WaterStats::default(),
             flights: Vec::new(),
+            obstacles: Default::default(),
+            shut: Default::default(),
+            obstructed: false,
+            strands: false,
         }
     }
 
@@ -604,6 +629,7 @@ impl Water {
             }
         }
         for (axis, f) in g.face.iter_mut().enumerate() {
+            let mut free = 0;
             for a in 0..2 {
                 for b in 0..2 {
                     let mut inner = IVec3::ZERO;
@@ -614,9 +640,17 @@ impl Water {
                     let mut outer = inner;
                     outer[axis] = 2;
                     if open(world, base + inner) && open(world, base + outer) {
-                        *f += 1;
+                        free += 1;
+                        if self.shut.is_empty() || !(self.shut.contains_key(&(base + inner)) || self.shut.contains_key(&(base + outer))) {
+                            *f += 1;
+                        }
                     }
                 }
+            }
+            // a body in the way narrows the face, it never seals it: the
+            // water it stands in stays connected to the water around it
+            if free > 0 {
+                *f = (*f).max(1);
             }
         }
         self.chunks.entry(c).or_insert_with(WChunk::new).geo[i] = g.pack();
@@ -670,6 +704,203 @@ impl Water {
             }
         }
         (wet, rev)
+    }
+
+    /// Loose bodies stand in the way of the water (rule 8): a face of a
+    /// water cell loses the quarters a body fills, down to one, so water
+    /// backs up behind a log across a stream and runs on past it. The volume
+    /// a cell holds does not change. A pure function of the poses, so a
+    /// loaded world shuts the same faces as the one that was saved.
+    ///
+    /// Call it at the end of a tick. Water cells next to a face that
+    /// changed wake up, except on the first call after this water was made
+    /// or loaded: that one only finds again what the bodies already shut
+    /// (see [`Self::obstruct_first`]).
+    pub fn obstruct(&mut self, bodies: &[crate::body::VoxelBody]) {
+        self.obstruct_waking(bodies, self.obstructed);
+        self.obstructed = true;
+    }
+
+    /// At the start of a tick: the faces the bodies shut when the water was
+    /// saved, found again without waking anything (the saved water already
+    /// holds what was awake).
+    pub fn obstruct_first(&mut self, bodies: &[crate::body::VoxelBody]) {
+        if !self.obstructed {
+            self.obstruct(bodies);
+        }
+    }
+
+    fn obstruct_waking(&mut self, bodies: &[crate::body::VoxelBody], wake: bool) {
+        let r = crate::res();
+        let gone: Vec<u64> = self.obstacles.keys().copied().filter(|id| bodies.binary_search_by_key(id, |b| b.id).is_err()).collect();
+        for id in gone {
+            let old = self.obstacles.remove(&id).unwrap();
+            self.reshut(&old.shut, &[], wake);
+        }
+        for b in bodies {
+            let (lo, hi) = b.world_aabb();
+            if !self.region(lo, hi).0 {
+                if let Some(old) = self.obstacles.remove(&b.id) {
+                    self.reshut(&old.shut, &[], wake);
+                }
+                continue;
+            }
+            let known = self.obstacles.get(&b.id);
+            if known.is_some_and(|o| o.pos == b.pos && o.rot == b.rot && o.revision == b.revision) {
+                continue;
+            }
+            let blocks = match self.obstacles.remove(&b.id) {
+                Some(o) if o.revision == b.revision => {
+                    self.obstacles.insert(b.id, Obstacle { shut: o.shut, blocks: vec![], ..o });
+                    o.blocks
+                }
+                other => {
+                    if let Some(o) = other {
+                        self.obstacles.insert(b.id, Obstacle { blocks: vec![], ..o });
+                    }
+                    let mut bins: BTreeMap<(i32, i32, i32), i32> = BTreeMap::new();
+                    for (cell, _) in b.solid_cells() {
+                        *bins.entry(key(cell.div_euclid(IVec3::splat(r)))).or_default() += 1;
+                    }
+                    bins.into_iter().filter(|&(_, n)| 2 * n >= r * r * r).map(|((x, y, z), _)| (IVec3::new(x, y, z).as_vec3() + 0.5) * r as f32).collect()
+                }
+            };
+            // eight points per block: a turned body leaves no gaps
+            let q = 0.25 * r as f32;
+            let mut shut: Vec<(i32, i32, i32)> = Vec::with_capacity(blocks.len() * 8);
+            for &c in &blocks {
+                for k in 0..8 {
+                    let o = (sub(k).as_vec3() * 2.0 - 1.0) * q;
+                    shut.push(key((b.to_world(c + o) / r as f32).floor().as_ivec3()));
+                }
+            }
+            shut.sort_unstable();
+            shut.dedup();
+            let old = self.obstacles.remove(&b.id).map(|o| o.shut).unwrap_or_default();
+            self.reshut(&old, &shut, wake);
+            self.obstacles.insert(b.id, Obstacle { pos: b.pos, rot: b.rot, revision: b.revision, blocks, shut });
+        }
+    }
+
+    /// A body left the sub-cells `old` and fills `new` (both sorted).
+    fn reshut(&mut self, old: &[(i32, i32, i32)], new: &[(i32, i32, i32)], wake: bool) {
+        let (mut i, mut j) = (0, 0);
+        let mut touched = vec![];
+        while i < old.len() || j < new.len() {
+            let leave = j == new.len() || (i < old.len() && old[i] < new[j]);
+            let enter = i == old.len() || (j < new.len() && new[j] < old[i]);
+            if leave {
+                let s = IVec3::new(old[i].0, old[i].1, old[i].2);
+                let n = self.shut.get_mut(&s).expect("a sub-cell a body filled");
+                *n -= 1;
+                if *n == 0 {
+                    self.shut.remove(&s);
+                    touched.push(s);
+                }
+                i += 1;
+            } else if enter {
+                let s = IVec3::new(new[j].0, new[j].1, new[j].2);
+                let n = self.shut.entry(s).or_default();
+                *n += 1;
+                if *n == 1 {
+                    touched.push(s);
+                }
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+        for s in touched {
+            // the faces of its cell, and the + faces of the cells before it
+            let w = s.div_euclid(IVec3::splat(2));
+            for m in [w, w - IVec3::X, w - IVec3::Y, w - IVec3::Z] {
+                let (c, i) = Self::chunk_of(m);
+                if let Some(ch) = self.chunks.get_mut(&c) {
+                    ch.geo[i] = UNKNOWN;
+                }
+            }
+            if wake {
+                self.wake(w);
+            }
+        }
+    }
+
+    /// Height of the water surface over cell `w` (water cells), through the
+    /// full cells above it; `None` where `w` is dry.
+    fn surface(&mut self, world: &World, w: IVec3) -> Option<f32> {
+        if self.vol(w) == 0 {
+            return None;
+        }
+        let mut top = w;
+        for _ in 0..64 {
+            let up = top + IVec3::Y;
+            if self.vol(top) >= self.cap(world, top) && self.vol(up) > 0 && self.face(world, top, IVec3::Y) > 0 {
+                top = up;
+            } else {
+                break;
+            }
+        }
+        Some(top.y as f32 + self.fill_height(world, top))
+    }
+
+    /// How much deeper the water stands on the −x / −z side of the point `p`
+    /// (solid cells) than on the + side, in metres of head: what pushes a
+    /// body that holds water back, or that a surge reaches. Zero inside
+    /// level water and against a wall.
+    pub(crate) fn head_drop(&mut self, world: &World, p: Vec3, memo: &mut crate::fasthash::FastMap<IVec3, f32>) -> Vec3 {
+        let cell = 2.0 * crate::res() as f32;
+        let q = p / cell;
+        let mut out = Vec3::ZERO;
+        for axis in [0, 2] {
+            let mut half = Vec3::ZERO;
+            half[axis] = 0.5;
+            let (a, b) = ((q - half).floor().as_ivec3(), (q + half).floor().as_ivec3());
+            if a == b {
+                continue;
+            }
+            let (ha, hb) = (Self::head_at(self, world, a, q.y, memo), Self::head_at(self, world, b, q.y, memo));
+            if let (Some(ha), Some(hb)) = (ha, hb) {
+                out[axis] = (ha - hb) * 0.2;
+            }
+        }
+        out
+    }
+
+    /// Depth of point height `y` (water cells) under the surface over `w`;
+    /// `None` where `w` is solid. `memo` holds the surfaces found so far
+    /// (−1 solid, −2 dry).
+    fn head_at(&mut self, world: &World, w: IVec3, y: f32, memo: &mut crate::fasthash::FastMap<IVec3, f32>) -> Option<f32> {
+        let s = match memo.get(&w) {
+            Some(&s) => s,
+            None => {
+                let s = if self.cap(world, w) == 0 { -1.0 } else { self.surface(world, w).unwrap_or(-2.0) };
+                memo.insert(w, s);
+                s
+            }
+        };
+        if s == -1.0 {
+            None
+        } else if s == -2.0 {
+            Some(0.0)
+        } else {
+            Some((s - y).max(0.0))
+        }
+    }
+
+    /// The speed the water itself moves at through solid-cell point `p`,
+    /// m/s (zero where dry): the part of the cell's water that went on in
+    /// the last step, times a cell per step. A thin sheet coming down a
+    /// fall is as fast as a full cell of it; [`Self::sample`] gives the
+    /// speed of the volume instead, which is slow where there is little.
+    pub fn current(&self, p: Vec3) -> Vec3 {
+        let w = (p / (2.0 * crate::res() as f32)).floor().as_ivec3();
+        let v = self.vol(w);
+        if v == 0 {
+            return Vec3::ZERO;
+        }
+        let through = self.flow.get(&w).copied().unwrap_or(IVec3::ZERO).as_vec3() * 0.5;
+        (through / v.max(UNIT) as f32).clamp_length_max(1.0) * (FLOW_MS_PER_UNIT * FULL as f32)
     }
 
     /// Water surface height inside cell `w`, in cell heights (0 = dry, 1 = full).
@@ -1148,6 +1379,10 @@ impl Water {
             self.active.extend(wake);
         }
         self.render_dirty.extend(changed.iter().map(|&k| key(unpk(k).0)));
+        if self.strands {
+            // whether the cell over a changed one is still falling
+            self.render_dirty.extend(changed.iter().map(|&k| key(unpk(k).0 + IVec3::Y)));
+        }
         self.stats.moved_last = moved;
         self.stats.steps += 1;
         let td = std::time::Instant::now();
@@ -1192,6 +1427,11 @@ impl Water {
     }
 
     /// Solid-grid writes for every water cell whose display may be stale.
+    /// Water with room under it: on its way down.
+    pub(crate) fn falls(&mut self, world: &World, c: IVec3) -> bool {
+        self.vol(c) > 0 && self.face(world, c, IVec3::NEG_Y) > 0 && 2 * self.vol(c - IVec3::Y) < self.cap(world, c - IVec3::Y)
+    }
+
     pub fn render_writes(&mut self, world: &World) -> Vec<(IVec3, MaterialId)> {
         let mut writes = vec![];
         for (x, y, z) in std::mem::take(&mut self.render_dirty) {
@@ -1205,7 +1445,11 @@ impl Water {
             let (lo_cap, hi_cap) = (g.lo as i32 * UNIT as i32, g.hi as i32 * UNIT as i32);
             let rows = |amount: i32, cap: i32| if cap == 0 { 0 } else { (amount.clamp(0, cap) * 2 * r + cap) / (2 * cap) };
             let (rows_lo, rows_hi) = (rows(v, lo_cap), rows(v - lo_cap, hi_cap));
+            // (only while it does run down: what stands on a ledge is drawn)
+            let falling = self.strands && g.cap() > 0 && self.flow.get(&w).is_some_and(|f| f.y < 0) && self.falls(world, w);
             // unchanged rows and no world change here since: nothing to write
+            // (water on its way down is drawn as drops, see `effects`)
+            let (rows_lo, rows_hi) = if falling { (0, 0) } else { (rows_lo, rows_hi) };
             let code = rows_lo as u16 | (rows_hi as u16) << 8;
             let (c, i) = Self::chunk_of(w);
             let ch = self.chunks.entry(c).or_insert_with(WChunk::new);
@@ -1404,6 +1648,13 @@ impl Water {
     /// Prefer low layers when filling and the surface when draining. The
     /// frontier is bounded even in open air or a fully flooded river.
     pub fn pump(&mut self, world: &World, at: IVec3, drain: bool) -> i64 {
+        self.pump_up_to(world, at, drain, 1024)
+    }
+
+    /// [`Water::pump`] for up to `litres` (1024 at most). Draining less than
+    /// that takes nothing from above the nozzle.
+    pub fn pump_up_to(&mut self, world: &World, at: IVec3, drain: bool, litres: u16) -> i64 {
+        let most = i64::from(litres.min(1024)) * i64::from(FULL) / 8;
         let start = wcell(at);
         if !world.is_loaded(at) || self.cap(world, start) == 0 || (drain && self.vol(start) == 0) {
             return 0;
@@ -1411,7 +1662,7 @@ impl Water {
         let mut frontier = BTreeSet::new();
         let mut seen = BTreeSet::from([key(start)]);
         frontier.insert((0, 0, key(start)));
-        let mut left = 128 * i64::from(FULL);
+        let mut left = most;
         for _ in 0..384 {
             let Some((_, _, (x, y, z))) = frontier.pop_first() else { break };
             let w = IVec3::new(x, y, z);
@@ -1437,7 +1688,10 @@ impl Water {
             for d in NEIGH {
                 let next = w + d;
                 let off = next - start;
-                if off.abs().max_element() > 8 || seen.contains(&key(next)) || (drain && self.vol(next) == 0) || self.face(world, w, d) == 0 {
+                // (a trickle is drawn off at the nozzle's own level: it does not
+                // reach up into water that is falling past it)
+                let over = drain && litres < 1024 && off.y > 0;
+                if over || off.abs().max_element() > 8 || seen.contains(&key(next)) || (drain && self.vol(next) == 0) || self.face(world, w, d) == 0 {
                     continue;
                 }
                 seen.insert(key(next));
@@ -1453,7 +1707,7 @@ impl Water {
                 frontier.insert((rank, off.length_squared(), key(next)));
             }
         }
-        128 * i64::from(FULL) - left
+        most - left
     }
 
     /// Order-independent hash of all volumes (save/replay checks).

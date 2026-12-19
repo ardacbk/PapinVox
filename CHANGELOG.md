@@ -8,6 +8,33 @@ until then, anything may change between commits.
 
 ### Added
 
+- Water pushes things (simulation rule 8). Loose bodies stand in the way
+  of the water they fill (`Water::obstruct`): a block across a channel
+  holds a surge back (138 L past it in 3 s before, 53 L now) and is leant
+  on by the step in the level it makes (47 N before, 963 N now). Water
+  moves bodies at the speed it really runs at (`Water::current`), so a
+  thin fast stream turns a paddle wheel on a hinge, and the player is
+  carried along by a current (`sim::CURRENT_CARRY`). Saves and replays
+  made under an earlier rule keep it until `Command::Rules` moves them
+  on. After loading a save, water round a body that is touching
+  something can differ from the unbroken run, as the solver's contact
+  cache is not saved.
+- Joints hold under a heavy load (rule 8). Bodies on a joint are solved
+  with `physics::JOINT_ITERATIONS` more iterations: a ball 270 times the
+  weight of a link, twelve links down, hung 87 cm low and never came to
+  rest, and now hangs 5 mm low and still. What a ball joint, a hinge or
+  a weld holds together no longer collides with itself, so rings that
+  pass through each other or a pin in its socket (which overlap as
+  colliders of 10 cm blocks) do not push themselves apart. A joint with
+  a strength snaps under the load it carries over
+  `physics::SNAP_SECONDS`, not under the shock of one step.
+- Falling water is drawn as drops, as many as there is water, instead of
+  a thin layer in every cell it passes (rule 8). Drops splash off loose
+  bodies and the land instead of passing through bodies.
+- `Command::Pump` has `litres` (`sim::PUMP_LITRES` at most,
+  `Water::pump_up_to`): a smaller amount is a steady trickle, is not
+  listed in `Sim::pumped`, and when draining takes nothing from above
+  the nozzle.
 - Hard collisions break things (simulation rule 7, `papinvox_core::impact`).
   A contact that closes faster than 3 m/s takes energy out of the motion;
   the two sides share it, the weaker more, and it crushes material where

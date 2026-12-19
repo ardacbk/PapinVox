@@ -168,6 +168,34 @@ mod tests {
         assert!(sim.snapped.is_empty());
     }
 
+    /// What hangs still loads its rope with its weight: a rope a third
+    /// stronger than that holds it, one a third weaker does not, alone and
+    /// as the last of a row of weights on ropes.
+    #[test]
+    fn a_hanging_weight_loads_its_rope_with_its_weight() {
+        for row in [1usize, 4] {
+            for (factor, holds) in [(1.3, true), (0.7, false)] {
+                let mut sim = Sim::new(floor());
+                let mut weight = 0.0;
+                for k in 0..row {
+                    let y = 52 - 8 * k as i32;
+                    sim.spawn_body(block(STONE, IVec3::new(60, y - 6, 30), IVec3::splat(4)));
+                    weight = sim.bodies[0].mass.mass_kg * crate::physics::GRAVITY_MS2;
+                    // the top one carries them all
+                    let strength = if k == 0 { weight * row as f32 * factor } else { 0.0 };
+                    sim.submit(join(JointKind::Rope, Vec3::new(62.0, y as f32 + 2.5, 32.0), Vec3::new(62.0, y as f32 - 2.5, 32.0), strength));
+                }
+                let mut snapped = false;
+                for t in 0..240 {
+                    sim.step();
+                    assert!(t > 0 || sim.joints.iter().filter(|j| matches!(j.ends, [End::Body { .. }, End::Body { .. }])).count() == row - 1, "tied in a row");
+                    snapped |= !sim.snapped.is_empty();
+                }
+                assert_eq!(!snapped, holds, "{row} weights of {weight} N on a rope of {factor} times that");
+            }
+        }
+    }
+
     #[test]
     fn a_rope_too_weak_for_its_load_snaps_and_one_cut_by_command_lets_go() {
         // 166 kg at the bottom of a swing of 2 m pulls with three times its weight

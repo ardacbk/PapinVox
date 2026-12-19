@@ -139,7 +139,7 @@ impl Player {
         (p - Vec3::new(HALF_W * s, 0.0, HALF_W * s), p + Vec3::new(HALF_W * s, h * s, HALF_W * s))
     }
 
-    fn bounds(&self, p: Vec3) -> (Vec3, Vec3) {
+    pub(crate) fn bounds(&self, p: Vec3) -> (Vec3, Vec3) {
         Self::bounds_h(p, self.height())
     }
 

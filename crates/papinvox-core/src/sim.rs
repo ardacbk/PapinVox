@@ -144,10 +144,13 @@ pub enum Command {
         dir: IVec3,
         bite: i32,
     },
-    /// Add or remove a bounded volume at a connected water cell.
+    /// Add or remove a bounded volume at a connected water cell: up to
+    /// `litres`, at most [`PUMP_LITRES`]. A smaller amount is a steady
+    /// trickle and is not listed in [`Sim::pumped`].
     Pump {
         at: IVec3,
         drain: bool,
+        litres: u16,
     },
     /// Launch a water jet from a position in global cells along an aim direction.
     SprayWater {
@@ -332,7 +335,17 @@ pub fn support_slice() -> u64 {
 ///   [`crate::support::fell`]) and tips away from the blow.
 /// * 7: hard collisions break what they hit and what hits (see
 ///   [`crate::impact`]).
-pub const SUPPORT_REV: u8 = 7;
+/// * 8: loose bodies stand in the way of the water and a step in the water
+///   level pushes them (see [`crate::water::Water::obstruct`]); water moves
+///   them at the speed it runs at, however thin; falling water is drawn
+///   as drops.
+pub const SUPPORT_REV: u8 = 8;
+
+/// The most one [`Command::Pump`] moves, litres.
+pub const PUMP_LITRES: u16 = 1024;
+
+/// The part of the water's speed a player standing in it is carried with.
+pub const CURRENT_CARRY: f32 = 0.85;
 
 /// Rule 3: ticks between the start of a finished search's build and its
 /// parts leaving the world.
@@ -1049,14 +1062,16 @@ impl Sim {
                         self.counters.commands_rejected += 1;
                     }
                 }
-                Command::Pump { at, drain } => {
+                Command::Pump { at, drain, litres } => {
                     let pad = IVec3::splat(20 * crate::res());
                     self.stream_ensure(at.saturating_sub(pad), at.saturating_add(pad));
                     stream_us += lap(&mut t);
-                    let units = self.water.pump(&self.world, *at, *drain);
+                    let units = self.water.pump_up_to(&self.world, *at, *drain, *litres);
                     if units > 0 {
                         self.counters.commands_applied += 1;
-                        self.pumped.push((*at, *drain, units));
+                        if *litres >= PUMP_LITRES {
+                            self.pumped.push((*at, *drain, units));
+                        }
                     } else {
                         self.counters.commands_rejected += 1;
                     }
@@ -1259,6 +1274,10 @@ impl Sim {
         // water: flow at 30 Hz; edits are re-displayed in the same tick
         lap(&mut t);
         self.water.land(&self.world, self.tick);
+        self.water.strands = self.support_rev >= 8;
+        if self.support_rev >= 8 {
+            self.water.obstruct_first(&self.bodies);
+        }
         let writes = if self.tick.is_multiple_of(2) { self.water.step(&self.world) } else { self.water.render_writes(&self.world) };
         if !writes.is_empty() {
             changes.push(self.world.write_cells(&writes));
@@ -1268,6 +1287,7 @@ impl Sim {
         if !self.bodies.is_empty() || !changes.is_empty() {
             self.rigid.set_rules(self.support_rev >= 5, self.support_rev >= 6);
             self.rigid.track_impacts = self.support_rev >= 7;
+            self.rigid.stiff_joints = self.support_rev >= 8;
             self.tend_joints();
             self.rigid.sync(&self.world, &changes, &self.bodies);
             self.rigid.sync_joints(&self.joints, &self.bodies);
@@ -1282,7 +1302,7 @@ impl Sim {
                 }
             }
             if !self.bodies.is_empty() {
-                self.water_forces = self.rigid.apply_water_with_drag(&self.world, &mut self.water, &self.bodies, self.support_rev >= 4);
+                self.water_forces = self.rigid.apply_water_with_drag(&self.world, &mut self.water, &self.bodies, self.support_rev >= 4, self.support_rev >= 8);
                 for (id, throttle, turn, brake) in oars {
                     if let Ok(i) = self.bodies.binary_search_by_key(&id, |b| b.id) {
                         self.rigid.row(&self.bodies[i], self.water_forces[i].fraction, throttle, turn, brake);
@@ -1328,6 +1348,9 @@ impl Sim {
             }
         }
         self.pushes.clear();
+        if self.support_rev >= 8 {
+            self.water.obstruct(&self.bodies);
+        }
         let c = &mut self.counters;
         c.max_rigid_us = c.max_rigid_us.max(lap(&mut t));
         c.max_edit_us = c.max_edit_us.max(edit_us);
@@ -2065,6 +2088,19 @@ impl Sim {
                 pl.pos = np;
             }
         }
+        // the current carries a player who is in it to the waist or deeper
+        let tall = crate::player::HEIGHT * crate::res() as f32;
+        let flow = [0.25, 0.5, 0.75].iter().map(|&k| self.water.current(pl.pos + Vec3::Y * (k * tall))).sum::<Vec3>() / 3.0;
+        if flow.length_squared() > 1e-4 {
+            let v = flow.with_y(0.0) * (CURRENT_CARRY / crate::body::cell_m());
+            for step in [Vec3::X * v.x * dt, Vec3::Z * v.z * dt] {
+                let np = pl.pos + step;
+                let (a, b) = pl.bounds(np);
+                if !pl.collides_at(world, np) && !extra(a, b) {
+                    pl.pos = np;
+                }
+            }
+        }
         pl.step_with(world, &extra, wish, jump, dt);
     }
 
@@ -2228,9 +2264,13 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 let _ = writeln!(s, "{} {} hew {body} {} {} {} {} {} {} {bite}", c.tick, c.seq, local.x, local.y, local.z, dir.x, dir.y, dir.z);
                 continue;
             }
-            Command::Pump { at, drain } => {
+            Command::Pump { at, drain, litres } => {
                 let verb = if *drain { "drain" } else { "pour" };
-                let _ = writeln!(s, "{} {} {verb} {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
+                let _ = write!(s, "{} {} {verb} {} {} {}", c.tick, c.seq, at.x, at.y, at.z);
+                if *litres < PUMP_LITRES {
+                    let _ = write!(s, " {litres}");
+                }
+                let _ = writeln!(s);
                 continue;
             }
             Command::Focus { at } => {
@@ -2445,12 +2485,19 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             });
             continue;
         }
-        if t.len() == 6 && matches!(t[2], "pour" | "drain") {
+        if matches!(t.len(), 6 | 7) && matches!(t[2], "pour" | "drain") {
             let n = |i: usize| t[i].parse::<i32>().map_err(|_| err("bad pump coordinate"));
             out.push(TimedCommand {
                 tick: t[0].parse().map_err(|_| err("bad tick"))?,
                 seq: t[1].parse().map_err(|_| err("bad sequence"))?,
-                cmd: Command::Pump { at: IVec3::new(n(3)?, n(4)?, n(5)?), drain: t[2] == "drain" },
+                cmd: Command::Pump {
+                    at: IVec3::new(n(3)?, n(4)?, n(5)?),
+                    drain: t[2] == "drain",
+                    litres: match t.get(6) {
+                        Some(l) => l.parse().map_err(|_| err("bad pump volume"))?,
+                        None => PUMP_LITRES,
+                    },
+                },
             });
             continue;
         }
@@ -2767,8 +2814,8 @@ mod tests {
         ];
         assert_eq!(parse_replay(&write_replay(&push)).unwrap(), push);
         let hold = vec![
-            TimedCommand { tick: 6, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: false } },
-            TimedCommand { tick: 7, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: true } },
+            TimedCommand { tick: 6, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: false, litres: PUMP_LITRES } },
+            TimedCommand { tick: 7, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: true, litres: 40 } },
             TimedCommand { tick: 8, seq: 0, cmd: Command::Hold { body: 4, target: Vec3::new(1.5, -2.25, 30.0) } },
             TimedCommand { tick: 9, seq: 1, cmd: Command::Throw { body: 4, dir: Vec3::new(0.0, 0.6, 0.8), speed: 9.5 } },
             TimedCommand { tick: 9, seq: 2, cmd: Command::Object { op_id: 12, at: IVec3::new(-3, 40, 7), lift: true } },

@@ -167,7 +167,38 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!dead && k == K_SPRAY) {
         p.vel.y -= g * dt;
         p.vel *= 1.0 - min(0.4 * dt, 0.5);
-        p.pos += p.vel * dt;
+        // a drop that meets a loose body or the land splashes off it: most
+        // of its speed into the surface is lost, the rest scatters along it
+        var go = p.vel * dt;
+        let far = length(go);
+        var struck = false;
+        if (far > 1e-4) {
+            let dir = go / far;
+            let bh = trace_bodies(p.pos, dir, 24u, far, false);
+            if (bh.hit) {
+                let n = to_world_dir(bodies[bh.idx], vec3<f32>(bh.h.normal));
+                p.pos += dir * max(bh.h.t - 0.05, 0.0);
+                p.vel -= 1.25 * dot(p.vel, n) * n;
+                struck = true;
+                go = vec3<f32>(0.0);
+            }
+        }
+        for (var ax = 0; ax < 3; ax++) {
+            var q = p.pos;
+            q[ax] += go[ax];
+            if (blocks_ray(world_mat(q))) {
+                p.vel[ax] *= -0.25;
+                struck = true;
+            } else {
+                p.pos = q;
+            }
+        }
+        if (struck) {
+            var rs = seed ^ (u32(t * 977.0) * 2654435761u) ^ i;
+            let fling = (vec3<f32>(rnd(&rs), rnd(&rs), rnd(&rs)) - 0.5) * 1.2 * cpm;
+            p.vel = p.vel * 0.55 + vec3<f32>(fling.x, abs(fling.y) * 0.5, fling.z);
+            p.life = min(p.life, 0.25 + 0.5 * shade);
+        }
         let m = world_mat(p.pos);
         if (m == MAT_WATER) {
             // back into the water: some of it stays as foam

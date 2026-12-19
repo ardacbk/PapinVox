@@ -135,3 +135,104 @@ fn hollow_plane_fits_a_crouching_player_at_2_5cm() {
     let pl = walk(false);
     assert!(base.z - pl.pos.z > 5.0 * R as f32, "standing it stops at the doorway: {} (base {base})", pl.pos);
 }
+
+/// A chain of oval rings, each through the next and resting on it, hangs
+/// from a hook with a heavy ball on its end and nothing else to carry it:
+/// it comes to rest, straight down, and stays as long as it was made.
+#[test]
+fn a_chain_of_rings_through_each_other_hangs_still_under_a_heavy_ball() {
+    use papinvox_core::{
+        body::VoxelBody,
+        glam::IVec3,
+        joint::JointKind,
+        material::{ids::STONE, lookup},
+        sim::{Command, Sim},
+        world::World,
+    };
+    papinvox_core::set_res(R);
+    let mut world = World::with_chunks(IVec3::new(3, 8, 3));
+    world.fill_box(IVec3::ZERO, IVec3::new(96, 4, 96), STONE);
+    let mut sim = Sim::new(world);
+    let iron = lookup("iron").unwrap_or(STONE);
+    let (bar, link, n, radius) = (2, IVec3::new(8, 12, 2), 12, 20);
+    let pitch = link.y - 2 * bar;
+    let hook = IVec3::new(48, 240, 48);
+    let join = |sim: &mut Sim, a: Vec3, b: Vec3| sim.submit(Command::Join { kind: JointKind::Ball as u8, a, b, length: 0.0, axis: Vec3::Y, strength: 0.0 });
+    let mut links = vec![];
+    for i in 0..n {
+        let turned = i % 2 == 1;
+        let size = if turned { IVec3::new(link.z, link.y, link.x) } else { link };
+        let lo = hook - IVec3::new(size.x / 2, link.y + i * pitch, size.z / 2);
+        let mut ring = vec![];
+        for z in 0..size.z {
+            for y in 0..size.y {
+                for x in 0..size.x {
+                    let across = if turned { z } else { x };
+                    if !(across >= bar && across < link.x - bar && y >= bar && y < link.y - bar) {
+                        ring.push((lo + IVec3::new(x, y, z), iron));
+                    }
+                }
+            }
+        }
+        links.push(sim.spawn_body(VoxelBody::from_world_cells(0, &ring)));
+        let top = (lo + IVec3::new(size.x / 2, link.y - 1, size.z / 2)).as_vec3() + 0.5;
+        if i == 0 {
+            join(&mut sim, top + Vec3::Y * 2.0, top);
+        } else {
+            join(&mut sim, top - Vec3::Y * bar as f32, top - Vec3::Y * (bar - 1) as f32);
+        }
+    }
+    let length = n * pitch + 2 * bar;
+    let centre = hook - IVec3::Y * (length + radius + 2);
+    let mut ball = vec![];
+    for i in 0..(2 * radius + 1).pow(3) {
+        let d = IVec3::new(i % (2 * radius + 1), (i / (2 * radius + 1)) % (2 * radius + 1), i / (2 * radius + 1).pow(2)) - radius;
+        if d.as_vec3().length() <= radius as f32 + 0.3 {
+            ball.push((centre + d, STONE));
+        }
+    }
+    let ball = sim.spawn_body(VoxelBody::from_world_cells(0, &ball));
+    let crown = (centre + IVec3::Y * radius).as_vec3() + 0.5;
+    join(&mut sim, crown + Vec3::Y * 2.0, crown);
+    let at = |sim: &Sim, id: u64| sim.bodies.iter().find(|b| b.id == id).map(|b| b.com_world());
+    let start = at(&sim, ball).unwrap();
+    let (mut fastest, mut blows) = (0f32, 0);
+    for tick in 0..600 {
+        sim.step();
+        blows += sim.blows.len();
+        if tick >= 300 {
+            for b in &sim.bodies {
+                fastest = fastest.max(b.linvel.length() / (10.0 * R as f32));
+            }
+        }
+    }
+    let end = at(&sim, ball).unwrap();
+    let (sag, aside) = ((start.y - end.y) / (10.0 * R as f32), (end - start).with_y(0.0).length() / (10.0 * R as f32));
+    eprintln!(
+        "chain of rings: {} joints, {} bodies, ball sank {sag:.3} m and went {aside:.3} m aside, fastest piece {fastest:.3} m/s, {blows} hard contacts",
+        sim.joints.len(),
+        sim.bodies.len()
+    );
+    assert_eq!((sim.joints.len(), sim.bodies.len()), (n as usize + 1, n as usize + 1), "nothing broke or let go");
+    assert!(fastest < 0.05, "at rest: {fastest} m/s");
+    assert!(sag.abs() < 0.05 && aside < 0.05, "hangs where it was made: {sag} m down, {aside} m aside");
+    assert_eq!(blows, 0, "rings resting on each other are not blows");
+    // pulled aside for a second and let go, it swings on its hook as one length
+    let (mut open, mut far, mut reach) = (0f32, 0f32, 0f32);
+    for tick in 0..600 {
+        if tick < 60 {
+            let from = at(&sim, ball).unwrap();
+            sim.submit(Command::Pull { body: ball, at: from, target: from + Vec3::X * 80.0, force: 20_000.0 });
+        }
+        sim.step();
+        open = sim.joints.iter().map(|j| j.at[0].distance(j.at[1])).fold(open, f32::max);
+        let at = at(&sim, ball).unwrap();
+        far = far.max((at.x - start.x) / (10.0 * R as f32));
+        reach = reach.max(at.distance(hook.as_vec3()));
+    }
+    eprintln!("chain of rings, pushed: swung {far:.2} m out, joints opened {open:.3} cells at most, {} joints left", sim.joints.len());
+    assert!(far > 0.5, "it swung: {far} m");
+    assert!(open < 0.25, "no joint came open: {open} cells");
+    assert!(reach < start.distance(hook.as_vec3()) + 1.0, "and it got no longer: {reach} cells");
+    assert_eq!(sim.joints.len(), n as usize + 1);
+}

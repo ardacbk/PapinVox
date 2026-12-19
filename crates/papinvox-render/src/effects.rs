@@ -195,6 +195,8 @@ impl Effects {
                 layout_entry(2, c, storage(true)),
                 // palette: material flags for the grass scan
                 layout_entry(3, c, storage(true)),
+                // loose bodies: drops splash off them
+                layout_entry(7, c, storage(true)),
                 layout_entry(10, c, storage(false)),
                 layout_entry(11, c, storage(true)),
                 layout_entry(12, c, storage(false)),
@@ -330,6 +332,7 @@ impl Effects {
         depth: &wgpu::TextureView,
         lights: (&wgpu::Buffer, &wgpu::Buffer),
         lod: (&wgpu::Buffer, &wgpu::Buffer),
+        bodies: &wgpu::Buffer,
     ) {
         self.cbg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects bg"),
@@ -339,6 +342,7 @@ impl Effects {
                 e(1, index),
                 e(2, pool),
                 e(3, palette),
+                e(7, bodies),
                 e(10, &self.particles),
                 e(11, &self.emitters),
                 e(12, &self.args),

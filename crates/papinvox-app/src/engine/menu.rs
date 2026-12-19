@@ -967,7 +967,7 @@ impl Engine {
                     self.status = if drain { "Aim at water to drain" } else { "Aim inside a basin" }.into();
                     return;
                 };
-                self.sim.submit(Command::Pump { at, drain });
+                self.sim.submit(Command::Pump { at, drain, litres: papinvox_core::sim::PUMP_LITRES });
             }
             Tool::Water => self.sim.submit(Command::SprayWater { from: self.camera.pos, dir: self.camera.forward() }),
             Tool::Blast if !left => {

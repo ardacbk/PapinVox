@@ -490,7 +490,24 @@ impl Effects {
             let surface = Vec3::new(base.x + sf * 0.5, top + 0.5, base.z + sf * 0.5);
             let cell_box = Vec3::new(sf * 0.5, 0.0, sf * 0.5);
             let fall = -f.y;
-            if fall > 24 {
+            let dropping = fall > 0 && water.strands && water.falls(world, w);
+            if dropping {
+                // free fall, not drawn as cells: the water itself, as
+                // drops, as many as there is water
+                let c = base + Vec3::splat(sf * 0.5);
+                let n = self.count(here as f32 / 16.0).clamp(2, 30);
+                for (size, count) in [(big, n - n / 3), (small, n / 3)] {
+                    self.emit(Emitter {
+                        spread: Vec3::splat(sf * 0.5),
+                        jitter: 0.12 / cm,
+                        vel: Vec3::new(0.0, -3.0 / cm, 0.0),
+                        size,
+                        life: (1.5, 1.5),
+                        ..Emitter::new(Kind::Spray, c, count)
+                    });
+                }
+            }
+            if fall > 24 && !dropping {
                 let below = w - IVec3::Y;
                 let room = water.cap(world, below) as i32 - water.vol(below) as i32;
                 if room < 32 {
@@ -796,15 +813,17 @@ impl Effects {
                 continue;
             }
             let leaf = crate::material::is_foliage(c.material);
-            let n = c.cells.div_ceil(2).clamp(1, if leaf { 8 } else { 24 });
+            // a few chips where something broke, not a cloud: the pieces
+            // themselves are what is seen
+            let n = c.cells.div_ceil(6).clamp(1, if leaf { 8 } else { 5 });
             let radius = (c.cells as f32).cbrt() * 0.42;
-            if !leaf && n >= 3 {
-                self.fragments(c.at, c.material, radius, c.vel, n);
+            if !leaf && c.cells >= 48 {
+                self.fragments(c.at, c.material, radius, c.vel, 2);
             }
             self.emit(Emitter {
                 spread: Vec3::splat(radius),
                 vel: c.vel,
-                jitter: if leaf { 0.5 } else { 2.4 } / cm,
+                jitter: if leaf { 0.5 } else { 1.2 } / cm,
                 size: small_size(),
                 material: c.material,
                 life: (2.0, 3.5),

@@ -577,7 +577,17 @@ impl Renderer {
             &lod.buf,
             &near.buf,
         );
-        effects.rebind(device, &params_buf, &index_buf, &pool_buf, &palette_buf, &scene_depth_view, (&light_res.list, &light_res.grid), (&lod.buf, &near.buf));
+        effects.rebind(
+            device,
+            &params_buf,
+            &index_buf,
+            &pool_buf,
+            &palette_buf,
+            &scene_depth_view,
+            (&light_res.list, &light_res.grid),
+            (&lod.buf, &near.buf),
+            &body_buf,
+        );
         reflect.bind(
             device,
             &params_buf,
@@ -848,6 +858,7 @@ impl Renderer {
             &self.scene_depth_view,
             (&self.lights.list, &self.lights.grid),
             (&self.lod.buf, &self.near.buf),
+            &self.body_buf,
         );
         self.reflect.bind(
             device,
