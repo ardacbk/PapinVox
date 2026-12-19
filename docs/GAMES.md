@@ -129,6 +129,8 @@ the engine tries to lift it, so a game can let the player take a berry or
 a herb its own way: `Engine::take_object` takes a whole object (a
 mushroom), `Engine::swap_cells` changes the cells of one material (the
 berries of a bush into leaves), neither of them an undo step.
+`Engine::launch` throws a body of loose cells (a stone from a sling) and
+`Engine::remove_body` takes one out of the world again.
 
 With `Engine::set_sapling_size` the grove tool plants young trees of that
 size, and `Engine::take_plantings` reports each (`Planting`: where, which

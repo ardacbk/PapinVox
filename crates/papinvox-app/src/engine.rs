@@ -503,6 +503,9 @@ pub struct Engine {
     stride: f32,
     /// What the player's body did since the game last asked.
     effort: Effort,
+    /// Bodies launched and the tick they were made: thrown once the
+    /// physics has them.
+    launches: Vec<(u64, Vec3, f32, u64)>,
     /// The ambient beds (water, rain) as last measured, and the seconds
     /// until the next measurement.
     pub ambience: Ambience,
@@ -712,6 +715,7 @@ impl Engine {
             message: (String::new(), 0.0),
             stride: 0.0,
             effort: Effort::default(),
+            launches: Vec::new(),
             ambience: Ambience::default(),
             ambience_due: 0.0,
             fires: Vec::new(),
@@ -973,6 +977,30 @@ impl Engine {
     /// Returns the body's id.
     pub fn spawn_body(&mut self, cells: &[(IVec3, MaterialId)]) -> u64 {
         self.sim.spawn_body(VoxelBody::from_world_cells(0, cells))
+    }
+
+    /// [`Engine::spawn_body`], thrown along `dir` (a unit vector) at up to
+    /// `speed` m/s: a stone from a sling, a spear. Returns the body's id.
+    pub fn launch(&mut self, cells: &[(IVec3, MaterialId)], dir: Vec3, speed: f32) -> u64 {
+        let id = self.spawn_body(cells);
+        // thrown once the physics has it, after the next step
+        self.launches.push((id, dir, speed, self.sim.tick));
+        id
+    }
+
+    /// Take the loose body `id` out of the world whole (a thrown stone
+    /// picked up again, a piece put in a pack): what it was made of, or
+    /// `None` when there is no such body. Like [`Engine::spawn_body`] it
+    /// is not a command: the game keeps account of it.
+    pub fn remove_body(&mut self, id: u64) -> Option<Vec<(MaterialId, u64)>> {
+        let i = self.sim.bodies.iter().position(|b| b.id == id)?;
+        let body = self.sim.bodies.remove(i);
+        if self.held.is_some_and(|(h, _)| h == id) {
+            self.held = None;
+        }
+        let mut made: Vec<(MaterialId, u64)> = body.material_counts().into_iter().collect();
+        made.sort_unstable();
+        Some(made)
     }
 
     /// Put a walking player on the ground at (x, z) (cells), or as near as
@@ -1656,6 +1684,10 @@ impl Engine {
             } else if self.action_held(action::BUILD) {
                 self.apply_equipped(false);
             }
+        }
+        let tick = self.sim.tick;
+        for (body, dir, speed, _) in self.launches.extract_if(.., |l| l.3 < tick) {
+            self.sim.submit(Command::Throw { body, dir, speed });
         }
         game.tick(self);
         self.field_tick();

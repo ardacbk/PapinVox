@@ -146,6 +146,33 @@ fn a_game_takes_a_mushroom_and_berries_off_a_bush() {
     assert!(e.take_object(IVec3::new(40, 4, 40)).is_err(), "the floor is no object");
 }
 
+/// A stone launched flies off at the speed asked, lands, and can be taken
+/// out of the world again whole.
+#[test]
+fn a_launched_stone_flies_and_can_be_taken_back() {
+    let mut e = floor();
+    let cells = [(IVec3::new(20, 20, 40), ids::STONE)];
+    let dir = Vec3::new(1.0, 0.3, 0.0).normalize();
+    let id = e.launch(&cells, dir, 6.0);
+    for _ in 0..3 {
+        e.step(&mut ());
+    }
+    let b = e.sim.bodies.iter().find(|b| b.id == id).expect("in flight");
+    let speed = b.linvel.length(); // m/s
+    assert!((5.0..6.5).contains(&speed) && b.linvel.normalize().dot(dir) > 0.9, "{speed} m/s, {:?}", b.linvel);
+    for _ in 0..240 {
+        e.step(&mut ());
+    }
+    let b = e.sim.bodies.iter().find(|b| b.id == id).unwrap();
+    assert!(b.com_world().x > 30.0 && b.com_world().y < 8.0, "landed at {:?}", b.com_world());
+    assert_eq!(e.remove_body(id), Some(vec![(ids::STONE, 1)]));
+    assert!(e.remove_body(id).is_none());
+    for _ in 0..3 {
+        e.step(&mut ());
+    }
+    assert!(e.sim.bodies.is_empty());
+}
+
 #[test]
 fn edits_and_bodies_go_through_the_simulation() {
     let mut e = floor();

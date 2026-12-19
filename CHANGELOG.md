@@ -8,6 +8,11 @@ until then, anything may change between commits.
 
 ### Added
 
+- `Engine::launch` makes a body of loose cells and throws it once the
+  physics has it, a step later (a body thrown in the step it was made
+  stood still); `Engine::remove_body` takes a loose body out of the world
+  whole and says what it was made of. A game can sling stones and pick
+  them up again.
 - A body that tires, for a game to charge: `Engine::take_effort`
   (`Effort`) reports the strokes of the working tools that reached what
   they work (`Tool::works`: the axe, Sculpt and the land tools), the
