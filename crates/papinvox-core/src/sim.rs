@@ -375,7 +375,9 @@ pub fn support_slice() -> u64 {
 ///   area in brittle chunks is limited by the work of the impact.
 ///   Thin sheets retain their footing. Jets follow the open area
 ///   of an outlet when drawing cells and transferring momentum.
-pub const SUPPORT_REV: u8 = 12;
+/// * 13: a spray carries mass and momentum through a finite cone.
+///   Each parcel can be stopped by a different face.
+pub const SUPPORT_REV: u8 = 13;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;

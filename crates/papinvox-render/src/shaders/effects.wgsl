@@ -67,6 +67,7 @@ const K_BANK: u32 = 7u;
 const K_SPARK: u32 = 9u;
 const K_SMOKE: u32 = 10u;
 const K_STEAM: u32 = 11u;
+const K_PARCEL: u32 = 12u;
 const MAT_GRASS: u32 = 3u;
 // palette w: material flags (papinvox_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
 
@@ -102,6 +103,17 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (emitters[mid].first <= i) { lo = mid; } else { hi = mid; }
     }
     let e = emitters[lo];
+    if (kind_of(e.info) == K_PARCEL) {
+        // Sample the same ballistic arc as the collision sweep. The head
+        // position and instantaneous velocity come from the last tick.
+        let t = f32(i - e.first) * e.life0;
+        let pos = e.pos - e.vel * t - vec3<f32>(0.0, 0.5 * F.a.z * t * t, 0.0);
+        let cell = bitcast<vec3<u32>>(vec3<i32>(floor(pos)));
+        let seed = pcg(cell.x ^ pcg(cell.y) ^ pcg(cell.z * 997u));
+        let info = (e.info & 0xFFFFu) | (seed & 0xFFFF0000u);
+        particles[(F.b.x + i) % F.b.w] = Particle(pos, 1.0, vec3<f32>(0.0), info);
+        return;
+    }
     var s = pcg(i * 9781u + F.c.x * 6271u + 17u);
     let box = vec3<f32>(rnd(&s), rnd(&s), rnd(&s)) * 2.0 - vec3<f32>(1.0);
     let pos = e.pos + box * e.spread;
@@ -169,7 +181,12 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     p.life -= dt;
     var dead = p.life <= 0.0;
     let k = kind_of(p.info);
-    if (!dead && k == K_SPRAY) {
+    if (k == K_PARCEL) {
+        // Draw once, even at a paused clock. A later frame can only
+        // contain the parcels still present in its simulation snapshot.
+        p.life = 0.0;
+        dead = false;
+    } else if (!dead && k == K_SPRAY) {
         p.vel.y -= g * dt;
         p.vel *= 1.0 - min(0.4 * dt, 0.5);
         // a drop that meets a loose body or the land splashes off it: most

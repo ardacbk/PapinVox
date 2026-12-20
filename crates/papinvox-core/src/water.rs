@@ -168,7 +168,8 @@ pub struct Flight {
     pub launch: u64,
     /// Tick it lands at.
     pub land: u64,
-    /// Water cell it was taken from and the one it lands in (search start).
+    /// Source water cell and destination (search start). From rule 13,
+    /// [`Self::EXTERNAL`] denotes a tool supply or a drain out of the world.
     pub src: IVec3,
     pub to: IVec3,
 }
@@ -181,10 +182,51 @@ pub(crate) struct Hit {
 }
 
 impl Flight {
-    // A water coordinate is a solid cell divided by at least two, so this
-    // destination is outside its range. Outgoing jets keep the same flight
-    // layout in checkpoints as splashes with an in-world destination.
-    pub(crate) const OUTFLOW: IVec3 = IVec3::MIN;
+    /// Outside the coordinate range of a water cell. A source or drain
+    /// fits in the existing flight layout in checkpoints and replays.
+    pub const EXTERNAL: IVec3 = IVec3::MIN;
+
+    fn sweep(world: &World, start: Vec3, end: Vec3, water: bool) -> Option<crate::raycast::Hit> {
+        let lo = start.min(end).floor().as_ivec3();
+        let hi = start.max(end).floor().as_ivec3() + IVec3::ONE;
+        let steps = (hi - lo).element_sum() as u32 + 1;
+        crate::raycast::raycast_cells(world, lo, hi, start, end - start, steps, |m| blocks_ray(m) || (water && m == WATER)).hit().filter(|h| h.t <= 1.)
+    }
+
+    fn destination(hit: crate::raycast::Hit) -> IVec3 {
+        wcell(if hit.material == WATER { hit.cell } else { hit.cell + hit.normal })
+    }
+
+    // An estimate for streaming and stand-alone fluid users. If the scene
+    // changes in flight, the simulation verifies it at the time of contact.
+    fn forecast(&mut self, world: &World, tick: u64) {
+        let last = self.launch + 3 * u64::from(crate::sim::TICK_HZ);
+        let gravity = Vec3::NEG_Y * (crate::physics::GRAVITY_MS2 / crate::voxel_size_m());
+        let mut prev = self.sample(tick).0;
+        self.land = last;
+        self.to = Flight::EXTERNAL;
+        for step in tick + 1..=last {
+            let t = (step - self.launch) as f32 * crate::sim::DT as f32;
+            let next = self.from + self.vel * t + gravity * (0.5 * t * t);
+            if let Some(hit) = Self::sweep(world, prev, next, true) {
+                self.to = Self::destination(hit);
+                self.land = step;
+                break;
+            }
+            if next.y < prev.y && !world.is_loaded(next.floor().as_ivec3()) && next.y < self.from.y {
+                self.land = step;
+                break;
+            }
+            prev = next;
+        }
+    }
+
+    /// World position and velocity on the swept arc, in voxels and voxels/s.
+    pub(crate) fn sample(&self, tick: u64) -> (Vec3, Vec3) {
+        let t = tick.saturating_sub(self.launch) as f32 * crate::sim::DT as f32;
+        let g = crate::physics::GRAVITY_MS2 / crate::voxel_size_m();
+        (self.from + self.vel * t - Vec3::Y * (0.5 * g * t * t), self.vel - Vec3::Y * (g * t))
+    }
 }
 
 /// Water units per cubic metre (a full 20 cm cell holds 0.008 m³).
@@ -228,12 +270,16 @@ pub struct Water {
     pub(crate) coupled: bool,
     /// Rule 12 resolves the free section of a partially open channel.
     pub(crate) fit_outlets: bool,
+    /// Rule 13 resolves the cross-section of a tool jet.
+    resolved_spray: bool,
     passages: crate::fasthash::FastMap<IVec3, Passage>,
     pub(crate) down: crate::fasthash::FastMap<IVec3, u16>,
     pub(crate) impacts: crate::fasthash::FastMap<u64, cascade::Impact>,
     /// Momentum lost at a landing surface or breaking wave in the latest solve,
     /// in volume units scaled by a 3 m/s fall. Derived, for surface foam.
     pub(crate) landings: crate::fasthash::FastMap<IVec3, i32>,
+    /// Recent deposits into water, for ripples between rendered frames.
+    pub(crate) arrivals: VecDeque<(u64, IVec3, u16)>,
 }
 
 /// The 10 cm sub-cells a loose body fills at a pose.
@@ -572,10 +618,12 @@ impl Water {
             strands: false,
             coupled: true,
             fit_outlets: true,
+            resolved_spray: true,
             passages: Default::default(),
             down: Default::default(),
             impacts: Default::default(),
             landings: Default::default(),
+            arrivals: VecDeque::new(),
         }
     }
 
@@ -1766,61 +1814,79 @@ impl Water {
         if !from.is_finite() || !dir.is_finite() || !open_cell(world, from.floor().as_ivec3()) {
             return false;
         }
-        let vel = dir * (SPRAY_SPEED / crate::voxel_size_m());
-        let gravity = Vec3::NEG_Y * (crate::physics::GRAVITY_MS2 / crate::voxel_size_m());
-        let mut prev = from;
-        let max_ticks = 3 * u64::from(crate::sim::TICK_HZ);
-        let mut destination = Flight::OUTFLOW;
-        let mut travel = max_ticks;
-        for step in 1..=max_ticks {
-            let t = step as f32 * crate::sim::DT as f32;
-            let next = from + vel * t + gravity * (0.5 * t * t);
-            let delta = next - prev;
-            let lo = prev.min(next).floor().as_ivec3();
-            let hi = prev.max(next).floor().as_ivec3() + IVec3::ONE;
-            let max_steps = (hi - lo).element_sum() as u32 + 1;
-            let hit = crate::raycast::raycast_cells(world, lo, hi, prev, delta, max_steps, |m| m != crate::world::AIR).hit();
-            if let Some(h) = hit.filter(|h| h.t <= 1.0) {
-                destination = wcell(if h.material == WATER { h.cell } else { h.cell + h.normal });
-                travel = step;
-                break;
+        // Sample the disk of a 10 cm nozzle on the voxel lattice. Launch
+        // from the same point so a nearby wall cannot be skipped. The rim
+        // diverges by 8 cm per metre. Keep the axial ray for precise aim.
+        let diameter = if self.resolved_spray { crate::res().min(8) } else { 1 };
+        let radius = diameter / 2;
+        let (right, up) = dir.any_orthonormal_pair();
+        let mut offsets = Vec::new();
+        for y in 0..=radius {
+            for x in -radius..=radius {
+                if (y > 0 || x > 0) && 4 * (x * x + y * y) <= diameter * diameter {
+                    offsets.push((right * x as f32 + up * y as f32) * (0.16 / diameter as f32));
+                }
             }
-            if delta.y < 0.0 && !world.is_loaded(next.floor().as_ivec3()) && next.y < from.y {
-                travel = step;
-                break;
-            }
-            prev = next;
         }
+        // Opposite parcels have equal mass, including the integer remainder.
+        // The command supplies exactly four litres at every resolution.
         let units = FULL / 2;
+        let count = 2 * offsets.len() as u16 + 1;
+        let share = units / count;
+        let extra = units % count;
         self.sources += i64::from(units);
-        self.flights.push(Flight { units, from, vel, launch: tick, land: tick + travel, src: wcell(from.floor().as_ivec3()), to: destination });
+        self.launch_jet(world, tick, from, dir, share + extra % 2);
+        for (i, offset) in offsets.into_iter().enumerate() {
+            let amount = share + u16::from(i < usize::from(extra / 2));
+            self.launch_jet(world, tick, from, (dir + offset).normalize(), amount);
+            self.launch_jet(world, tick, from, (dir - offset).normalize(), amount);
+        }
         true
     }
 
+    fn launch_jet(&mut self, world: &World, tick: u64, from: Vec3, dir: Vec3, units: u16) {
+        let mut jet = Flight {
+            units,
+            from,
+            vel: dir * (SPRAY_SPEED / crate::voxel_size_m()),
+            launch: tick,
+            land: tick,
+            src: if self.resolved_spray { Flight::EXTERNAL } else { wcell(from.floor().as_ivec3()) },
+            to: Flight::EXTERNAL,
+        };
+        jet.forecast(world, tick);
+        self.flights.push(jet);
+    }
     /// Sweep each airborne portion before deposition. The landing column
     /// cannot tell which solid face a jet actually struck. It may already
     /// have flowed down several cells by the end of this tick.
     pub(crate) fn contacts(&mut self, world: &World, bodies: &[crate::body::VoxelBody], tick: u64) -> Vec<Hit> {
         let mut impacts = vec![];
+        if self.flights.is_empty() {
+            return impacts;
+        }
+        // Transform each body's bounds once for the whole batch. Only a
+        // segment crossing the box needs a sweep in the body's local grid.
+        let targets: Vec<_> = bodies.iter().map(|b| (b, b.world_aabb())).collect();
         for f in &mut self.flights {
             if tick <= f.launch || tick > f.land {
                 continue;
             }
-            let point = |n: u64| {
-                let t = (n - f.launch) as f32 * crate::sim::DT as f32;
-                f.from + f.vel * t - Vec3::Y * (0.5 * crate::physics::GRAVITY_MS2 / crate::voxel_size_m() * t * t)
-            };
-            let start = point(tick - 1);
-            let end = point(tick);
+            let start = f.sample(tick - 1).0;
+            let end = f.sample(tick).0;
             let delta = end - start;
-            let lo = start.min(end).floor().as_ivec3();
-            let hi = start.max(end).floor().as_ivec3() + IVec3::ONE;
-            let steps = (hi - lo).element_sum() as u32 + 1;
-            let hit = crate::raycast::raycast_cells(world, lo, hi, start, delta, steps, crate::material::blocks_ray).hit().filter(|h| h.t <= 1.);
+            // A splash starts on a wet surface and must be able to leave it.
+            let wet = self.resolved_spray && (delta.y <= 0. || world.material(start.floor().as_ivec3()) != WATER);
+            let hit = Flight::sweep(world, start, end, wet);
             let mut max = hit.as_ref().map_or(1., |h| h.t);
-            let mut hit = hit.map(|h| (Hit { body: 0, cell: h.cell }, wcell(h.cell + h.normal)));
+            let mut hit = hit.map(|h| (Hit { body: 0, cell: h.cell }, Flight::destination(h)));
             let mut struck = None;
-            for b in bodies {
+            let lo = start.min(end).floor();
+            let hi = start.max(end).ceil();
+            for &(b, (min, max_corner)) in &targets {
+                if hi.cmplt(min).any() || lo.cmpgt(max_corner).any() {
+                    continue;
+                }
                 if let Some(h) = b.raycast(start, delta, max) {
                     if h.t <= max {
                         max = h.t;
@@ -1839,6 +1905,11 @@ impl Water {
                 impacts.push(face);
                 f.to = at;
                 f.land = tick;
+            } else if f.src == Flight::EXTERNAL && f.land == tick && (f.to != Flight::EXTERNAL || world.is_loaded(end.floor().as_ivec3())) {
+                // The surface moved, drained or broke before a jet arrived.
+                // A splash, by contrast, hands its mass back to the fluid
+                // grid when it falls to the height it left, even over air.
+                f.forecast(world, tick);
             }
         }
         impacts
@@ -1885,10 +1956,12 @@ impl Water {
                 keep.push(f);
                 continue;
             }
-            if f.to == Flight::OUTFLOW {
+            if f.to == Flight::EXTERNAL {
                 self.sinks += i64::from(f.units);
                 continue;
             }
+            let units = f.units;
+            let wet = self.vol(f.to) > 0;
             if self.coupled {
                 self.deposit(world, &mut f);
             } else {
@@ -1924,9 +1997,19 @@ impl Water {
                     w.y += 1;
                 }
             }
+            if wet && units > f.units {
+                if self.arrivals.len() == crate::effects::MAX_IMPACTS {
+                    self.arrivals.pop_front();
+                }
+                self.arrivals.push_back((tick, f.to, units - f.units));
+            }
             if f.units > 0 {
-                f.to = f.src;
+                f.to = if f.src == Flight::EXTERNAL { wcell(f.from.floor().as_ivec3()) } else { f.src };
                 f.land = tick + 1;
+                if self.resolved_spray {
+                    // A return is a pending deposit, with no second impact.
+                    f.launch = f.land;
+                }
                 keep.push(f);
             }
         }
@@ -2136,6 +2219,28 @@ mod tests {
     use crate::material::ids::STONE;
     use crate::sim::{parse_replay, run_headless, write_replay, Command, Sim};
     use crate::world::EditShape;
+
+    #[test]
+    fn a_sheet_of_drops_hits_each_near_cell_once_and_misses_every_distant_body() {
+        use crate::body::VoxelBody;
+        let world = World::with_chunks(IVec3::splat(2));
+        let mut water = Water::new();
+        let mut bodies = vec![];
+        for id in 0..512 {
+            let cell = IVec3::new(17 + 8 * (id / 128), 16 + (id / 16) % 8, 16 + id % 16);
+            bodies.push(VoxelBody::from_world_cells(id as u64 + 1, &[(cell, STONE)]));
+            if id < 128 {
+                let from = cell.as_vec3() + 0.5 - Vec3::X;
+                assert!(water.spray(&world, 0, from, Vec3::X));
+            }
+        }
+        let hits = water.contacts(&world, &bodies, 1);
+        assert_eq!(hits.len(), 128);
+        for (i, h) in hits.iter().enumerate() {
+            assert_eq!(h.body, i as u64 + 1);
+            assert_eq!(h.cell, IVec3::ZERO);
+        }
+    }
 
     #[test]
     fn fine_water_import_matches_cell_counts_across_resolutions() {

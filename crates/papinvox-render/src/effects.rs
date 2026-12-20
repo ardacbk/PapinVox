@@ -289,9 +289,9 @@ impl Effects {
         };
         let (cube_pipe, blade_pipe) = (render("vs"), render("vs_grass"));
         use wgpu::BufferUsages as U;
-        let particles = buffer(device, "particles", PARTICLE_CAP as u64 * 32, U::STORAGE | U::COPY_DST);
-        let emitters = buffer(device, "emitters", (MAX_EMITTERS * std::mem::size_of::<GpuEmitter>()) as u64, U::STORAGE | U::COPY_DST);
         let readback = if cfg!(test) { U::COPY_SRC } else { U::empty() };
+        let particles = buffer(device, "particles", PARTICLE_CAP as u64 * 32, U::STORAGE | U::COPY_DST | readback);
+        let emitters = buffer(device, "emitters", (MAX_EMITTERS * std::mem::size_of::<GpuEmitter>()) as u64, U::STORAGE | U::COPY_DST);
         let vapour_pipe = render("vs_vapour");
         let args = buffer(device, "effects draw args", VAPOUR_ARGS + 16, U::STORAGE | U::INDIRECT | U::COPY_DST | readback);
         // Two words per blade after the particle indices, without an extra storage binding.
@@ -521,7 +521,7 @@ impl Effects {
         let (lo, hi) = self.changes.bounds.unwrap_or_default();
         let low = |v: f32| ((v - scan_radius).floor() as i32).div_euclid(spacing) * spacing;
         let p = FxParams {
-            a: [dt, time, 9.81 * cpm, cpm],
+            a: [dt, time, papinvox_core::physics::GRAVITY_MS2 * cpm, cpm],
             b: [self.head, self.pending_n, self.pending.len() as u32, PARTICLE_CAP],
             c: [frame.wrapping_mul(2654435761), GRASS_CAP, n, spacing as u32],
             g: [low(cam.x), (y + GRASS_UP_M * cpm) as i32, low(cam.z), (y - 30.0 * cpm) as i32],
@@ -640,6 +640,54 @@ mod tests {
         records.extend_from_slice(&all[all.len() - args[9] as usize..]);
         records.sort_unstable();
         (records, args[13])
+    }
+
+    #[test]
+    fn airborne_water_uses_the_supplied_arc_once_even_when_paused() {
+        let Ok((device, queue, _)) = crate::probe::headless_device() else {
+            eprintln!("no GPU adapter for water flight readback");
+            return;
+        };
+        let world = World::with_chunks(IVec3::splat(2));
+        let grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::splat(8));
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &grid, (96, 64));
+        let e = Emitter {
+            kind: papinvox_core::effects::Kind::Parcel,
+            pos: Vec3::splat(31.5),
+            vel: Vec3::new(75., -37., 4.),
+            count: 4,
+            size: 1,
+            material: 0,
+            spread: Vec3::ZERO,
+            jitter: 0.,
+            up: 0.,
+            ring: 0.,
+            life: (0.0125, 0.0125),
+        };
+        let data = buffer(&device, "arc readback", 16 + 32 * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        r.emit(&[e]);
+        for count in [4, 0] {
+            r.simulate_effects(&device, &queue, 0.);
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&r.effects.args, 0, &data, 0, 16);
+            enc.copy_buffer_to_buffer(&r.effects.particles, 0, &data, 16, 32 * 4);
+            queue.submit(Some(enc.finish()));
+            data.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::Maintain::Wait);
+            let bytes = data.slice(..).get_mapped_range();
+            let args: &[u32] = bytemuck::cast_slice(&bytes[..16]);
+            assert_eq!((args[0], args[1]), (CUBE_VERTS, count));
+            for k in 0..count as usize {
+                let start = 16 + k * 32;
+                let xyz: &[f32] = bytemuck::cast_slice(&bytes[start..start + 12]);
+                let t = k as f32 * e.life.0;
+                let g = papinvox_core::physics::GRAVITY_MS2 / papinvox_core::voxel_size_m();
+                let expected = e.pos - e.vel * t - Vec3::Y * (0.5 * g * t * t);
+                assert!(Vec3::from_slice(xyz).distance(expected) < 0.0001);
+            }
+            drop(bytes);
+            data.unmap();
+        }
     }
 
     #[test]

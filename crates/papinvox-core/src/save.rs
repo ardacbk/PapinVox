@@ -953,8 +953,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             joints.push(crate::joint::Joint { id, kind, ends, frames, length, axis, strength, drive, load, at });
         }
     }
-    water.coupled = support_rev >= 10;
-    water.fit_outlets = support_rev >= 12;
+    water.set_rule(support_rev);
     if ver >= 17 {
         for _ in 0..i.len(14)? {
             let p = i.ivec()?;

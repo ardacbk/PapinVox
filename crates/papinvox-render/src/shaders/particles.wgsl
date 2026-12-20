@@ -109,6 +109,7 @@ const K_SNOW: u32 = 8u;
 const K_BANK: u32 = 7u;
 const K_SPARK: u32 = 9u;
 const K_STEAM: u32 = 11u;
+const K_PARCEL: u32 = 12u;
 const MAT_DIRT: u32 = 2u;
 const MAT_GRASS: u32 = 3u;
 
@@ -189,7 +190,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     o.world = wp;
     o.normal = n;
     var albedo = vec3<f32>(0.70, 0.84, 0.90);
-    if (kind == K_SPRAY) {
+    if (kind == K_SPRAY || kind == K_PARCEL) {
         albedo = mix(vec3<f32>(0.19, 0.59, 0.81), vec3<f32>(1.0, 0.98, 0.85), shade);
         albedo *= 1.0 + 1.8 * step(0.85, shade) * max(n.y, 0.0);
     }

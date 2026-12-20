@@ -69,6 +69,189 @@ fn a_horizontal_jet_hits_fuel_before_the_water_drains_down_the_column() {
 }
 
 #[test]
+fn one_pulse_wets_both_edges_of_its_stream_and_stops_at_the_near_face() {
+    use papinvox_core::{
+        gen::{GenParams, Scene},
+        save::{read_checkpoint, write_checkpoint},
+        water::{spray_direction, UNIT},
+    };
+    papinvox_core::set_res(4);
+    let chunks = IVec3::new(5, 3, 3);
+    let p = GenParams { chunks, res: 4, scene: Scene::Stored, ..Default::default() };
+    let mut w = World::with_chunks(chunks);
+    let aim = IVec3::new(112, 65, 65);
+    let from = Vec3::new(28.5, 65.5, 65.5);
+    let dir = spray_direction(from, aim.as_vec3() + 0.5).unwrap();
+    w.fill_box(IVec3::new(112, 0, 44), IVec3::new(116, 88, 88), ids::PLANKS);
+    let behind = aim + IVec3::X * 8;
+    w.write_cells(&[(behind, ids::PLANKS)]);
+    let mut s = Sim::new(w);
+    for y in -4..=4 {
+        for z in -4..=4 {
+            s.submit(Command::Ignite { at: aim + IVec3::new(0, 4 * y, 4 * z) });
+        }
+    }
+    s.submit(Command::Ignite { at: behind });
+    s.submit(Command::SprayWater { from, dir });
+    s.step();
+    assert_eq!(s.water.airborne(), 4 * i64::from(UNIT));
+    let (mut resumed, _) = read_checkpoint(&write_checkpoint(&s, &p)).unwrap();
+    let mut wet = std::collections::BTreeSet::new();
+    let mut impulse = Vec3::ZERO;
+    for f in &s.water.flights {
+        impulse += f.vel * (0.025 * f32::from(f.units) / f32::from(UNIT));
+    }
+    assert!(impulse.cross(dir).length() < 0.001);
+    assert!((31.8..=32.001).contains(&impulse.length()));
+    for _ in 0..20 {
+        s.step();
+        resumed.step();
+        assert_eq!(s.water.flights, resumed.water.flights);
+        assert_eq!(s.digest(), resumed.digest());
+        for at in &s.fire.steam {
+            let d = block_of(at.floor().as_ivec3()) - block_of(aim);
+            wet.insert((d.y, d.z));
+            assert_eq!(d.x, 0);
+        }
+    }
+    eprintln!("wet blocks: {wet:?}, jet momentum: {impulse}");
+    assert!(wet.contains(&(0, 0)));
+    for (a, b) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+        assert!(wet.iter().any(|(y, z)| y * a + z * b > 0), "dry edge {a}, {b}");
+    }
+    assert!(s.fire.is_burning(block_of(behind)));
+    assert!(s.fire.is_burning(block_of(aim + IVec3::Z * 16)));
+    assert_eq!(s.water.airborne(), 0);
+    assert!(s.water.balanced());
+}
+
+#[test]
+fn a_moving_plate_intercepts_the_drawn_stream_and_cancels_the_distant_landing() {
+    use papinvox_core::effects::{Effects, Kind};
+    papinvox_core::set_res(4);
+    let mut w = World::with_chunks(IVec3::new(5, 3, 3));
+    w.fill_box(IVec3::new(112, 0, 0), IVec3::new(116, 96, 96), ids::STONE);
+    let mut s = Sim::new(w);
+    let from = Vec3::new(24.5, 48.5, 48.5);
+    s.submit(Command::SprayWater { from, dir: Vec3::X });
+    s.step();
+    let forecast = s.water.flights[0].land;
+    let cells: Vec<_> = (28..68).flat_map(|y| (28..68).map(move |z| (IVec3::new(56, y, z), ids::STONE))).collect();
+    let mut plate = VoxelBody::from_world_cells(0, &cells);
+    plate.linvel = Vec3::Z;
+    s.spawn_body(plate);
+    let mut fx = Effects::new();
+    let mut last_visible = 0;
+    let mut impulse = 0.;
+    while s.tick <= forecast + 3 {
+        s.step();
+        impulse += s.water_forces[0].force.x / 60.;
+        fx.begin_frame();
+        fx.update(&mut s);
+        let jets: Vec<_> = fx.emitters.iter().filter(|e| e.kind == Kind::Parcel).collect();
+        let flights = &s.water.flights;
+        assert_eq!(jets.len(), flights.len());
+        for (e, f) in jets.iter().zip(flights) {
+            let t = (s.tick - 1 - f.launch) as f32 / 60.;
+            let gravity = Vec3::Y * (papinvox_core::physics::GRAVITY_MS2 / 0.025);
+            assert!(e.pos.distance(from + f.vel * t - gravity * (0.5 * t * t)) < 0.001);
+            assert!(e.vel.distance(f.vel - gravity * t) < 0.001);
+            assert_eq!(e.jitter, 0.);
+            assert!(e.pos.x < 56.);
+            last_visible = s.tick;
+        }
+        assert!(fx.impacts.iter().all(|p| p[0] < 96.), "ring beyond plate");
+    }
+    assert!(last_visible > 1 && last_visible < forecast);
+    assert!((15.0..=32.01).contains(&impulse));
+    assert_eq!(s.water.airborne(), 0);
+    assert!(s.water.balanced());
+}
+
+#[test]
+fn removing_the_forecast_wall_in_flight_lets_the_stream_reach_the_next_one() {
+    use papinvox_core::water::spray_direction;
+    let mut w = empty();
+    let gate = (IVec3::new(40, 0, 16), IVec3::new(41, 80, 80));
+    w.fill_box(gate.0, gate.1, ids::STONE);
+    let at = IVec3::new(80, 48, 48);
+    w.fill_box(IVec3::new(80, 0, 16), IVec3::new(84, 80, 80), ids::PLANKS);
+    let mut s = Sim::new(w);
+    let from = Vec3::new(12.5, 48.5, 48.5);
+    s.submit(Command::Ignite { at });
+    s.submit(Command::SprayWater { from, dir: spray_direction(from, at.as_vec3() + 0.5).unwrap() });
+    s.step();
+    let forecast = s.water.flights[0].land;
+    s.submit(Command::Edit { op_id: 1, shape: papinvox_core::world::EditShape::Box { min: gate.0, max: gate.1 }, material: ids::AIR });
+    while s.tick <= forecast {
+        s.step();
+    }
+    assert_eq!(s.water.total, 0, "nothing left for the water to hit");
+    while s.tick < 18 {
+        s.step();
+    }
+    assert_eq!(s.world.material(at), ids::CHAR);
+    assert_eq!(s.water.airborne(), 0);
+    assert!(s.water.balanced());
+}
+
+#[test]
+fn a_deposit_in_a_pool_ripples_once_even_if_the_camera_pauses() {
+    use papinvox_core::effects::Effects;
+    let mut w = empty();
+    w.fill_box(IVec3::ZERO, IVec3::new(96, 24, 96), ids::WATER);
+    let mut s = Sim::new(w);
+    let mut fx = Effects::new();
+    s.submit(Command::SprayWater { from: Vec3::splat(48.5), dir: Vec3::NEG_Y });
+    s.step();
+    while s.water.airborne() != 0 && s.tick < 30 {
+        fx.begin_frame();
+        fx.update(&mut s);
+        assert!(fx.impacts.is_empty());
+        s.step();
+    }
+    fx.begin_frame();
+    fx.update(&mut s);
+    assert!(!fx.impacts.is_empty());
+    assert!(fx.impacts.iter().all(|v| (v[0] - 48.).abs() <= 4. && (v[1] - 48.).abs() <= 4.));
+    fx.begin_frame();
+    fx.update(&mut s);
+    assert!(fx.impacts.is_empty());
+    assert!(s.water.balanced());
+}
+
+#[test]
+fn a_recorded_nozzle_retains_its_rule_through_a_checkpoint_and_replay() {
+    use papinvox_core::{
+        gen::{GenParams, Scene},
+        save::{read_checkpoint, write_checkpoint},
+        sim::{parse_replay, write_replay},
+        water::UNIT,
+    };
+    let mut old = Sim::new(empty());
+    old.support_rev = 12;
+    let p = GenParams { chunks: IVec3::splat(3), res: 4, scene: Scene::Stored, ..Default::default() };
+    let bytes = write_checkpoint(&old, &p);
+    for advance in [false, true] {
+        let (mut s, _) = read_checkpoint(&bytes).unwrap();
+        if advance {
+            s.submit(Command::Rules { rev: 13 });
+        }
+        s.submit(Command::SprayWater { from: Vec3::splat(48.5), dir: Vec3::Y });
+        s.step();
+        let mut replay = read_checkpoint(&bytes).unwrap().0;
+        for c in parse_replay(&write_replay(&s.log)).unwrap() {
+            replay.submit_timed(c);
+        }
+        replay.step();
+        assert_eq!(s.water.flights, replay.water.flights);
+        assert_eq!(s.water.flights.len(), if advance { 13 } else { 1 });
+        assert_eq!(s.water.airborne(), 4 * i64::from(UNIT));
+        assert_eq!(s.digest(), replay.digest());
+    }
+}
+
+#[test]
 fn an_aimed_jet_reaches_a_voxel_above_or_below_the_nozzle() {
     use papinvox_core::water::spray_direction;
     papinvox_core::set_res(4);

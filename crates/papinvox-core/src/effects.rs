@@ -56,6 +56,10 @@ pub enum Kind {
     Smoke = 10,
     /// Water vapour from an extinguished source.
     Steam = 11,
+    /// A strip of cubes on an airborne water parcel's actual arc. Rebuilt
+    /// each frame. `pos` and `vel` describe the leading edge and `life.0`
+    /// gives the time between samples, going backwards along the arc.
+    Parcel = 12,
 }
 
 /// A burst of `count` new particles. Each starts at a random point of the
@@ -112,10 +116,8 @@ pub struct Effects {
     last_step: u64,
     /// Body id → submerged fraction at the last update.
     wet: Vec<(u64, f32)>,
-    /// Ticks before this one have had their splash flights drawn.
+    /// Earlier surface impacts have already made their rings.
     seen_tick: u64,
-    /// Splashed water still in the air: landing tick, x, z, units.
-    landing: Vec<(u64, f32, f32, u16)>,
     /// Particles requested this frame.
     budget_used: u32,
     /// Crumbs up to this serial have had their chips thrown.
@@ -282,7 +284,7 @@ impl Effects {
             last_step: 0,
             wet: Vec::new(),
             seen_tick: 0,
-            landing: Vec::new(),
+
             budget_used: 0,
             crumb_seen: 0,
             quiet_soil: Vec::new(),
@@ -776,50 +778,41 @@ impl Effects {
         self.wet = wet;
     }
 
-    /// Each flight produces a jet of drops along its arc, then a ring
-    /// where the simulation returns its volume to the water.
+    /// Only the simulation advances airborne water. Draw a short, solid
+    /// trail behind each leading edge. A hit removes the whole parcel,
+    /// including when it strikes a moving surface ahead of the forecast.
     fn emit_flights(&mut self, sim: &Sim) {
-        if sim.tick < self.seen_tick {
-            self.seen_tick = sim.tick;
-            self.landing.clear();
-        }
+        let tick = sim.tick.saturating_sub(1);
         let cm = cell_m();
-        let drop_m3 = (small_size() as f32 * cm).powi(3);
+        let dt = crate::sim::DT as f32;
+        let span = 0.05;
         for f in &sim.water.flights {
-            if f.launch < self.seen_tick {
+            if tick <= f.launch || tick >= f.land {
                 continue;
             }
-            // Large jets overlap in projection. Sample their surface area
-            // instead of filling the entire volume with opaque cubes.
-            let drops = f.units as f32 / crate::water::UNITS_PER_M3 / drop_m3;
-            let n = self.count(drops.min(drops.powf(2.0 / 3.0) * 1.3)).min(MAX_SPLASH);
-            self.emit(Emitter {
-                spread: Vec3::splat(dm() * 0.5),
-                vel: f.vel,
-                jitter: f.vel.length() * 0.08,
-                size: small_size(),
-                life: (2.0, 2.5),
-                ..Emitter::new(Kind::Spray, f.from, n)
-            });
-            if f.to != crate::water::Flight::OUTFLOW {
-                let at = f.from + f.vel * ((f.land - f.launch) as f32 * crate::sim::DT as f32);
-                self.landing.push((f.land, at.x, at.z, f.units));
+            let (pos, vel) = f.sample(tick);
+            let cells = f.units as f32 / crate::water::UNITS_PER_M3 / cm.powi(3);
+            // A filament covers at most 50 ms of the path. Widen it if
+            // the volume fills more than a line of single voxels.
+            let length = (f.vel.length() * span).max(1.0);
+            let size = (cells / length).sqrt().min(cells.cbrt()).round().clamp(1.0, 15.0);
+            let full = (length / size).min(cells / size.powi(3)).round().max(1.);
+            let trail = span.min((tick - f.launch) as f32 * dt);
+            let n = (full * trail / span).ceil() as u32;
+            let stride = trail / n as f32;
+            self.emit(Emitter { vel, size: size as u32, life: (stride, stride), ..Emitter::new(Kind::Parcel, pos, n) });
+        }
+        // Use the deposits that actually reached water. A predicted landing
+        // on the other side of a moving obstacle must never leave a ring.
+        let diameter = 2. * dm();
+        for &(t, w, units) in &sim.water.arrivals {
+            if t >= self.seen_tick {
+                let p = (w.as_vec3() + 0.5) * diameter;
+                self.ripple(p.x, p.z, diameter, (units as f32 * 0.00012).min(0.09));
             }
         }
         self.seen_tick = sim.tick;
-        let now = sim.tick;
-        let mut i = 0;
-        while i < self.landing.len() {
-            let (t, x, z, u) = self.landing[i];
-            if t < now {
-                self.landing.swap_remove(i);
-                self.ripple(x, z, 2.0 * dm(), 0.012 + (u as f32 * 7e-5).min(0.085));
-            } else {
-                i += 1;
-            }
-        }
     }
-
     /// Tiny parts that crumbled away: a chip per cell or two, falling from
     /// where the part was, at its speed.
     // Coarse rotating shards, then a slower cloud of suspended fines.
@@ -1018,7 +1011,7 @@ mod tests {
             b.submit_timed(c);
         }
         let mut fx = Effects::new();
-        let mut kinds = [0u64; 5];
+        let mut kinds = [0u64; Kind::Parcel as usize + 1];
         while a.tick < OPEN_TICK + 300 {
             a.step();
             b.step();

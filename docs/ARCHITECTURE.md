@@ -101,6 +101,13 @@ tick it applies in. One tick runs, in order:
    moves only the volume available at both ports in one operation.
    The outlet layer limits the delivery head. Airborne water remains in
    the volume balance until it lands in a reachable cell.
+   From revision 13 a four-litre spray samples a 10 cm disk on the
+   solid grid. The axial parcel and opposite pairs carry the full
+   volume. Each follows its own arc, cools the face it reaches and
+   delivers only its share of momentum. If the expected surface moves,
+   the jet keeps flying. A splash returns to the volume grid at launch
+   height, keeping the mass it borrowed inside the simulated region.
+   Older replays retain one ray.
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
    simulated with Rapier (enhanced determinism). Colliders use a 10 cm
    grid at every resolution. From revision 12 a sheet thinner than a
@@ -317,7 +324,10 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
    internal render scale. Resizing the output or cutting the camera resets it.
 3. **Effects** (`shaders/effects.wgsl`, `shaders/particles.wgsl`). Particles
    (spray, foam, bubbles, chips, raindrops) and grass blades live entirely on
-   the GPU. The ripple field steps at 60 Hz. Impacts wait in world
+   the GPU except for airborne water with simulated mass. Its cubes
+   sample the swept arcs afresh each frame. A moving obstacle can stop
+   a parcel early, and only a deposit into water creates a landing ring.
+   The ripple field steps at 60 Hz. Impacts wait in world
    coordinates between steps so a fast display cannot drop them. A
    moving, partly submerged body emits a crest and trough on each wet
    side. A fast entry adds spray jets, foam and rising bubbles. The

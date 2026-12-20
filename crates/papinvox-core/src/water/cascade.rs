@@ -117,6 +117,7 @@ struct Target<'a> {
 
 impl Water {
     pub(crate) fn set_rule(&mut self, rev: u8) {
+        self.resolved_spray = rev >= 13;
         if self.fit_outlets != (rev >= 12) {
             self.fit_outlets = rev >= 12;
             for &w in self.down.keys() {
