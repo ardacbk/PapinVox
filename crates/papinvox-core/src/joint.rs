@@ -47,8 +47,9 @@ pub enum Drive {
     /// Stiffness in N/m and damping in N s/m. A slider centres on its
     /// initial position. A spring spans the rest length set when joined.
     Elastic { stiffness: f32, damping: f32 },
-    /// Target speed (rad/s on a hinge, m/s on a slider) and maximum
-    /// torque (N m) or force (N). Zero speed brakes the shaft or slide.
+    /// Target speed of the second end relative to the first (rad/s on
+    /// a hinge, m/s on a slider) and maximum torque (N m) or force (N).
+    /// Zero speed brakes the shaft or slide.
     Motor { speed: f32, limit: f32 },
 }
 
@@ -88,7 +89,8 @@ pub struct Joint {
     pub axis: Vec3,
     /// Motor or elastic response in the joint's free direction.
     pub drive: Drive,
-    /// Running mean of the reaction force, in newtons, for breakable joints.
+    /// Running mean of the reaction force in newtons. Revision 11
+    /// reports this even when the joint has no breaking load.
     pub load: f32,
     /// The force it carries before it snaps, N; 0 for any.
     pub strength: f32,

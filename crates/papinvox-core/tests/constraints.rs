@@ -79,6 +79,187 @@ fn a_motor_respects_torque_reverses_and_brakes() {
 }
 
 #[test]
+fn a_lightly_damped_oscillator_reaches_its_static_deflection() {
+    for kind in [JointKind::Spring, JointKind::Slider] {
+        let mass = machine(kind, Drive::Free).bodies[0].mass.mass_kg;
+        let mut sim = machine(kind, Drive::Elastic { stiffness: 64. * mass, damping: 1.92 * mass });
+        let rest = sim.bodies[0].com_world().y * 0.1 - 9.81 / 64.;
+        let mut first_sleep = None;
+        for t in 0..600 {
+            sim.step();
+            let b = &sim.bodies[0];
+            if b.sleeping && first_sleep.is_none() {
+                first_sleep = Some(t);
+            }
+        }
+        let err = (sim.bodies[0].com_world().y * 0.1 - rest).abs();
+        eprintln!("{kind:?} first sleep {first_sleep:?}, equilibrium error {err} m");
+        assert!(err < 0.001, "spring went to sleep out of balance");
+    }
+}
+
+#[test]
+fn a_slow_motor_and_a_coasting_shaft_stay_in_motion() {
+    let mut sim = machine(JointKind::Hinge, Drive::Motor { speed: 0.08, limit: 1. });
+    let mut samples = vec![];
+    for tick in 0..720 {
+        if tick == 360 {
+            sim.submit(Command::Drive { joint: 1, drive: Drive::Free });
+        }
+        sim.step();
+        if tick % 120 == 119 {
+            samples.push(sim.bodies[0].angvel.z);
+        }
+    }
+    eprintln!("shaft, driven and coasting {samples:?}");
+    assert!(samples.iter().all(|v| (*v - 0.08).abs() < 0.002));
+}
+
+#[test]
+fn switching_rules_wakes_an_old_slow_drive() {
+    let mut sim = machine(JointKind::Hinge, Drive::Motor { speed: 0.08, limit: 1. });
+    sim.support_rev = 10;
+    for _ in 0..240 {
+        sim.step();
+    }
+    assert!(sim.bodies[0].sleeping, "old logs keep their settling rule");
+    sim.submit(Command::Rules { rev: 11 });
+    for _ in 0..240 {
+        sim.step();
+    }
+    assert!((sim.bodies[0].angvel.z - 0.08).abs() < 0.002, "upgraded drive at {} rad/s", sim.bodies[0].angvel.z);
+}
+
+fn shaft(backing: bool, stop: bool, gap: i32) -> (f32, f32) {
+    let mut world = World::with_chunks(IVec3::splat(2));
+    if backing {
+        world.fill_box(IVec3::new(20, 25, 17), IVec3::new(32, 39, 24 - gap), STONE);
+    }
+    if stop {
+        world.fill_box(IVec3::new(30, 34, 24), IVec3::new(33, 37, 29), STONE);
+    }
+    let mut sim = Sim::new(world);
+    let mut cells = vec![];
+    for z in 24..31 {
+        let r = if (26..=28).contains(&z) { 8 } else { 1 };
+        for x in -r..r {
+            for y in -1..1 {
+                cells.push((IVec3::new(26 + x, 32 + y, z), STONE));
+            }
+        }
+    }
+    let id = sim.spawn_body(VoxelBody::from_world_cells(0, &cells));
+    let axis = Vec3::Z;
+    let at = Vec3::new(26., 32., 24.);
+    sim.submit(Command::Join { kind: JointKind::Hinge as u8, a: at - axis, b: at + axis, axis, length: 0., strength: 0. });
+    for _ in 0..180 {
+        sim.step();
+    }
+    let inertia = sim.bodies[0].mass.inertia.z_axis.z;
+    sim.submit(Command::Drive { joint: 1, drive: Drive::Motor { speed: 2., limit: inertia * 2. } });
+    let mut travelled = 0.;
+    for _ in 0..240 {
+        sim.step();
+        let b = &sim.bodies[0];
+        assert_eq!(b.id, id);
+        travelled += b.angvel.z / 60.;
+    }
+    (travelled, sim.bodies[0].angvel.z)
+}
+
+#[test]
+fn a_flush_axle_can_turn_until_its_arm_meets_a_stop() {
+    let free = shaft(false, false, 0);
+    let gap = shaft(true, false, 1);
+    let flush = shaft(true, false, 0);
+    let stop = shaft(true, true, 0);
+    eprintln!("free {free:?}, gap {gap:?}, flush {flush:?}, stop {stop:?}");
+    assert!(free.0 > 6. && gap.0 > 6. && flush.0 > 6.);
+    assert!(stop.0 > 0.03 && stop.0 < 0.4 && stop.1.abs() < 0.01);
+}
+
+#[test]
+fn cutting_the_pivot_restores_floor_contacts_and_sleep() {
+    let mut world = World::with_chunks(IVec3::splat(2));
+    world.fill_box(IVec3::new(12, 10, 12), IVec3::new(40, 12, 40), STONE);
+    let mut sim = Sim::new(world);
+    block(&mut sim, IVec3::new(24, 30, 24), IVec3::splat(4), PLANKS);
+    // The ground needs the contact direction previously carried by
+    // the vertical pivot.
+    let pivot = Vec3::new(26., 34., 26.);
+    sim.submit(Command::Join { kind: JointKind::Hinge as u8, a: pivot + Vec3::Y, b: pivot - Vec3::Y, axis: Vec3::Y, length: 0., strength: 0. });
+    sim.submit(Command::Drive { joint: 1, drive: Drive::Motor { speed: 0.02, limit: 1. } });
+    for _ in 0..240 {
+        sim.step();
+    }
+    assert!((sim.bodies[0].angvel.y - 0.02).abs() < 0.001);
+    sim.submit(Command::Unjoin { joint: 1 });
+    for _ in 0..600 {
+        sim.step();
+    }
+    let b = &sim.bodies[0];
+    assert!(sim.joints.is_empty() && b.sleeping);
+    assert!((b.com_world().y - 14.).abs() < 0.1);
+}
+#[test]
+fn a_spindle_turns_between_two_static_faces() {
+    for small in [true, false] {
+        let mut world = World::with_chunks(IVec3::splat(2));
+        for (a, b) in [(16, 24), (34, 42)] {
+            world.fill_box(IVec3::new(24, a, 24), IVec3::new(40, b, 40), STONE);
+        }
+        let mut sim = Sim::new(world);
+        // Exercise both a small compound collider and a toothed voxel
+        // collider. Their end caps touch both faces from the first step.
+        let mut cells = vec![];
+        for y in 24..34 {
+            for x in -8i32..8 {
+                for z in -8i32..8 {
+                    let u = (2 * x + 1).abs();
+                    let v = (2 * z + 1).abs();
+                    let shaft = u.max(v) <= 1;
+                    let wheel = if small {
+                        u <= 7 && v <= 1 && y == 28
+                    } else {
+                        let r2 = u * u + v * v;
+                        (27..31).contains(&y) && (r2 <= 12 * 12 || u.min(v) <= 3 || (u - v).abs() <= 2 && r2 <= 16 * 16)
+                    };
+                    if shaft || wheel {
+                        cells.push((IVec3::new(32 + x, y, 32 + z), STONE));
+                    }
+                }
+            }
+        }
+        let id = sim.spawn_body(VoxelBody::from_world_cells(0, &cells));
+        let pivot = Vec3::new(32., 34., 32.);
+        let inertia = sim.bodies[0].mass.inertia.y_axis.y;
+        // The target is b relative to a. Reverse the ends to check
+        // both orientations of a world pivot.
+        let sign = if small { -1. } else { 1. };
+        sim.submit(Command::Join {
+            kind: JointKind::Hinge as u8,
+            a: pivot + Vec3::Y * sign,
+            b: pivot - Vec3::Y * sign,
+            axis: Vec3::Y,
+            length: 0.,
+            strength: 0.,
+        });
+        sim.submit(Command::Drive { joint: 1, drive: Drive::Motor { speed: -2., limit: 2. * inertia } });
+        let mut angle = 0.;
+        for _ in 0..240 {
+            sim.step();
+            let b = &sim.bodies[0];
+            assert_eq!(b.id, id);
+            angle += b.angvel.y / 60.;
+        }
+        let b = &sim.bodies[0];
+        eprintln!("{} cells between two bearings: {angle} rad, {} rad/s", cells.len(), b.angvel.y);
+        assert!(sign * angle < -6. && (sign * b.angvel.y + 2.).abs() < 0.01);
+        assert!((sim.joints[0].load - b.mass.mass_kg * 9.81).abs() < 0.05 * b.mass.mass_kg * 9.81);
+    }
+}
+
+#[test]
 fn drives_and_load_history_survive_a_checkpoint_and_replay() {
     use papinvox_core::{
         gen::{GenParams, Scene},

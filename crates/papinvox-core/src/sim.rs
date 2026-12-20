@@ -369,7 +369,9 @@ pub fn support_slice() -> u64 {
 ///   rotation. Springs, guided slides and motors use SI units.
 ///   Free jets and water impacts carry momentum. Wet fuel goes out on
 ///   contact. Point blows split fibres and crack connected glass panes.
-pub const SUPPORT_REV: u8 = 10;
+/// * 11: motion along a mechanical joint is preserved at low speed.
+///   World bearings do not duplicate axial contacts with the terrain.
+pub const SUPPORT_REV: u8 = 11;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;
@@ -1370,6 +1372,7 @@ impl Sim {
             self.rigid.track_impacts = self.support_rev >= 7;
             self.rigid.stiff_joints = self.support_rev >= 8;
             self.rigid.coupled_controls = self.support_rev >= 10;
+            self.rigid.guided_motion = self.support_rev >= 11;
             self.tend_joints();
             self.rigid.sync(&self.world, &changes, &self.bodies);
             self.rigid.sync_joints(&self.joints, &self.bodies);

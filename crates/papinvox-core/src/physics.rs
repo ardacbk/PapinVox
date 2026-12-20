@@ -234,7 +234,10 @@ pub struct Physics {
     pub(crate) stiff_joints: bool,
     /// Rule 10: point controls and dissipative joints.
     pub(crate) coupled_controls: bool,
-    joints_coupled: bool,
+    /// Keep guided motion separate from pile settling (rule 11).
+    pub(crate) guided_motion: bool,
+    joint_rules: (bool, bool),
+    mechanisms: BTreeMap<u64, Mechanism>,
     /// Forces applied for one tick, independently of the persistent water load.
     controls: Vec<(RigidBodyHandle, Vec3, Vec3)>,
     /// The fixed body the world ends of joints hold on to.
@@ -250,10 +253,65 @@ impl Default for Physics {
     }
 }
 
-/// The contacts of falling trees with standing ones: they sweep past the
-/// branches and slide off the trunks, so none gets hung up half way.
-struct Brushing<'a> {
+/// Derived from the joint graph only when a connection changes.
+#[derive(Default)]
+struct Mechanism {
+    powered: bool,
+    /// A pivot held by the static world, in world coordinates. The
+    /// axis of a hinge between moving parts need not stay fixed.
+    world_axis: Option<Vec3>,
+}
+
+impl Mechanism {
+    fn collect(joints: &[crate::joint::Joint]) -> BTreeMap<u64, Self> {
+        use crate::joint::{Drive, End, JointKind};
+        let mut map = BTreeMap::<u64, Self>::new();
+        for j in joints {
+            if !matches!(j.kind, JointKind::Hinge | JointKind::Slider | JointKind::Spring) {
+                continue;
+            }
+            for k in 0..2 {
+                let End::Body { id, .. } = j.ends[k] else { continue };
+                let m = map.entry(id).or_default();
+                m.powered |= matches!(j.drive,Drive::Motor{speed,..} if speed!=0.);
+                if j.kind == JointKind::Hinge && matches!(j.ends[1 - k], End::World(_)) {
+                    m.world_axis = Some(j.axis);
+                }
+            }
+        }
+        map
+    }
+
+    /// Restore the usual free-body behaviour when the last guide is cut.
+    fn configure(pw: &mut PhysicsWorld, h: &mut Handle, machine: Option<&Self>) {
+        let Some(rb) = pw.bodies.get_mut(h.rb) else { return };
+        h.settled = false;
+        // The solver compares the fastest point on a collider with
+        // the linear limit. Let a passive mechanism sleep only below
+        // one contact tolerance per second. Drives may be slower still.
+        let velocity = pw.integration_parameters.normalized_allowed_linear_error;
+        let (linear, angular) = match machine {
+            Some(m) if m.powered => (-1., -1.),
+            Some(_) => (velocity, velocity),
+            None => (SLEEP_LINEAR_MS, SLEEP_ANGULAR),
+        };
+        let active = rb.activation_mut();
+        active.normalized_linear_threshold = linear;
+        active.angular_threshold = angular;
+        for &c in rb.colliders() {
+            let col = &mut pw.colliders[c];
+            let mut flags = col.active_hooks();
+            flags.set(ActiveHooks::MODIFY_SOLVER_CONTACTS, machine.is_some_and(|m| m.world_axis.is_some()));
+            col.set_active_hooks(flags);
+        }
+    }
+}
+
+/// Contact constraints at the terrain. Free bodies always use the full
+/// manifold. Falling crowns can brush past branches as before.
+struct Contacts<'a> {
     world: &'a World,
+    mechanisms: &'a BTreeMap<u64, Mechanism>,
     /// Collider, height of the stump (cells) and ticks since it came loose.
     trees: &'a [(ColliderHandle, f32, u64)],
 }
@@ -261,14 +319,27 @@ struct Brushing<'a> {
 /// Ticks after which a tree that still leans on a trunk slips past it.
 const SLIP_TICKS: u64 = 5 * crate::sim::TICK_HZ as u64 / 2;
 
-impl PhysicsHooks for Brushing<'_> {
+impl PhysicsHooks for Contacts<'_> {
     fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        let body = match (context.rigid_body1, context.rigid_body2) {
+            (Some(h), None) | (None, Some(h)) => h,
+            _ => return,
+        };
+        let id = context.bodies[body].user_data as u64;
+        if let Some(axis) = self.mechanisms.get(&id).and_then(|m| m.world_axis) {
+            let Some(m) = context.rigid_mut() else { return };
+            // The pivot already fixes translation along the axis. A
+            // contact parallel to it has zero moment about that axis:
+            // (r x n) . axis = 0 for every point on the face. Solving
+            // this redundant row builds an arbitrary normal impulse
+            // and friction locks the shaft. Side impacts still act.
+            if m.normal.cross(axis).length_squared() <= f32::EPSILON {
+                m.solver_contacts.clear();
+                return;
+            }
+        }
         let (a, b) = (context.collider1, context.collider2);
         let Some(&(_, stump, age)) = self.trees.iter().find(|t| t.0 == a || t.0 == b) else { return };
-        // only against the terrain
-        if context.rigid_body1.is_some() && context.rigid_body2.is_some() {
-            return;
-        }
         let terrain_first = context.rigid_body1.is_none();
         let Some(m) = context.rigid_mut() else { return };
         // a wall, not a floor
@@ -621,7 +692,9 @@ impl Physics {
             track_impacts: false,
             stiff_joints: false,
             coupled_controls: true,
-            joints_coupled: true,
+            guided_motion: true,
+            joint_rules: (true, true),
+            mechanisms: BTreeMap::new(),
             controls: vec![],
             anchor: None,
             joints: BTreeMap::new(),
@@ -1126,6 +1199,9 @@ impl Physics {
     /// threshold, which the solver applies so that what lies on it and
     /// under it stays in step. Not in water, which carries it.
     pub(crate) fn settle(&mut self, b: &VoxelBody, rests: bool) {
+        if self.mechanisms.contains_key(&b.id) {
+            return;
+        }
         let Some(h) = self.handles.get_mut(&b.id) else { return };
         let rests = rests && h.submerged == 0.0;
         if h.settled == rests || (!rests && b.still > 0) {
@@ -1379,7 +1455,9 @@ impl Physics {
             }
         }
         match world {
-            Some(world) if !trees.is_empty() => self.pw.step_with_events(&Brushing { world, trees: &trees }, &()),
+            Some(world) if !trees.is_empty() || !self.mechanisms.is_empty() => {
+                self.pw.step_with_events(&Contacts { world, trees: &trees, mechanisms: &self.mechanisms }, &());
+            }
             _ => self.pw.step(),
         }
         for (h, f, m) in self.controls.drain(..).rev() {
@@ -1470,8 +1548,9 @@ impl Physics {
     pub(crate) fn sync_joints(&mut self, joints: &[crate::joint::Joint], bodies: &[VoxelBody]) {
         // A running replay can upgrade its solver. A hinge made under
         // the previous rules lacks the common transverse reference frame.
-        if self.joints_coupled != self.coupled_controls {
-            self.joints_coupled = self.coupled_controls;
+        let rules = (self.coupled_controls, self.guided_motion);
+        if self.joint_rules != rules {
+            self.joint_rules = rules;
             for (h, ..) in std::mem::take(&mut self.joints).into_values() {
                 self.pw.remove_impulse_joint(h);
             }
@@ -1544,8 +1623,16 @@ impl Physics {
                 })
                 .collect();
             let suspended = if self.coupled_controls { crate::joint::suspended(joints) } else { BTreeSet::new() };
-            for (&id, h) in &self.handles {
+            let old = std::mem::take(&mut self.mechanisms);
+            if self.guided_motion {
+                self.mechanisms = Mechanism::collect(joints);
+            }
+            for (&id, h) in &mut self.handles {
                 let more = if jointed.contains(&id) { JOINT_ITERATIONS } else { 0 };
+                let machine = self.mechanisms.get(&id);
+                if machine.is_some() || old.contains_key(&id) {
+                    Mechanism::configure(&mut self.pw, h, machine);
+                }
                 let Some(rb) = self.pw.bodies.get_mut(h.rb) else { continue };
                 if rb.additional_solver_iterations() != more {
                     rb.set_additional_solver_iterations(more);
@@ -1655,7 +1742,7 @@ impl Physics {
     pub(crate) fn torn_joints(&self, joints: &mut [crate::joint::Joint]) -> Vec<u64> {
         let dt = crate::sim::DT as f32;
         let mut torn = vec![];
-        for j in joints.iter_mut().filter(|j| j.strength > 0.0 || (self.coupled_controls && j.kind == crate::joint::JointKind::Ball)) {
+        for j in joints.iter_mut().filter(|j| self.guided_motion || j.strength > 0.0 || (self.coupled_controls && j.kind == crate::joint::JointKind::Ball)) {
             let Some(ij) = self.joints.get(&j.id).and_then(|(h, ..)| self.pw.impulse_joints.get(*h)) else { continue };
             let mut load = self.joint_impulse(ij) / dt;
             if self.stiff_joints {

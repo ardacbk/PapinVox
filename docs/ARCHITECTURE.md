@@ -111,7 +111,15 @@ on each side of its neutral position in world cells. A spring's length
 is the distance between its ends at rest. `Command::Drive` can centre a
 slider or tune a spring with `Drive::Elastic` (N/m and N s/m). A
 `Drive::Motor` on a hinge takes rad/s and a torque limit in N m, on a
-slider m/s and a force limit in N. Zero target speed applies the brake.
+slider m/s and a force limit in N. Speed is that of the second end
+relative to the first. Zero target speed applies the brake.
+
+From simulation revision 11, a shaft with a fixed pivot turns freely
+against an axial support. The pivot already supplies that reaction.
+Contacts with side stops and moving bodies still act. Rails, springs
+and shafts use a tighter sleep threshold than loose debris, and a
+drive commanded to move stays awake. `Joint::load` reports the mean
+reaction force in N even for unbreakable joints.
 
 `Damage::natural` resolves a directed impact on the material grid.
 Indentation work depends on hardness. The spread of the contact patch
@@ -226,7 +234,7 @@ search as digging. A detached block keeps its remaining burn time in
 the moving body's pattern frame. Water on an exposed face or a jet
 hitting the fuel quenches it and emits steam. Format 17 checkpoints
 include moving fuel, falling water speeds and joint drives and loads.
-These behaviours use simulation revision 10.
+These behaviours first appeared in simulation revision 10.
 The land made from parameters can be kept on disk between starts
 (`cache.rs`: chunks as in saves, LZ4-compressed, checksummed). The app's
 `land_cache` keeps the world and the first view's coarse levels in the
