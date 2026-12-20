@@ -377,7 +377,10 @@ pub fn support_slice() -> u64 {
 ///   of an outlet when drawing cells and transferring momentum.
 /// * 13: a spray carries mass and momentum through a finite cone.
 ///   Each parcel can be stopped by a different face.
-pub const SUPPORT_REV: u8 = 13;
+/// * 14: ball joints and tethers retain slow motion until they
+///   meet the same rest criteria as other moving mechanisms.
+///   A taut rope resists bending relative to each attachment.
+pub const SUPPORT_REV: u8 = 14;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;
@@ -1376,9 +1379,7 @@ impl Sim {
         if !self.bodies.is_empty() || !changes.is_empty() || !self.strikes.is_empty() {
             self.rigid.set_rules(self.support_rev >= 5, self.support_rev >= 6, self.support_rev >= 12);
             self.rigid.track_impacts = self.support_rev >= 7;
-            self.rigid.stiff_joints = self.support_rev >= 8;
-            self.rigid.coupled_controls = self.support_rev >= 10;
-            self.rigid.guided_motion = self.support_rev >= 11;
+            self.rigid.set_joint_rules(self.support_rev);
             self.tend_joints();
             self.rigid.sync(&self.world, &changes, &self.bodies);
             self.rigid.sync_joints(&self.joints, &self.bodies);

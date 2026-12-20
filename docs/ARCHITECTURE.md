@@ -132,6 +132,16 @@ and shafts use a tighter sleep threshold than loose debris, and a
 drive commanded to move stays awake. `Joint::load` reports the mean
 reaction force in N even for unbreakable joints.
 
+From revision 14, ropes and ball joints keep their slow motion at
+a reversal. When the suspension changes, the solver follows the
+attachment arms and cord lengths out from each support. A load
+must stay within one contact tolerance for at least half the
+estimated pendulum period to sleep. A taut cord also resists turning
+at the ends. The reaction at each pin is an opposite impulse at the
+same point on the other body. This dissipates energy while preserving
+the linear and angular momentum of a free pair. A slack cord exerts
+no such resistance.
+
 `Damage::natural` resolves a directed impact on the material grid.
 Indentation work depends on hardness. The spread of the contact patch
 distributes the load on fibres. A concentrated blow splits wood along

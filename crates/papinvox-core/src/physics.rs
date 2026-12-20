@@ -38,9 +38,11 @@ pub const THROW_IMPULSE_NS: f32 = 120.0;
 fn pcell_m() -> f32 {
     cell_m() * crate::res() as f32
 }
-/// A body may fall asleep below this speed (m/s) ...
+/// Normalized linear sleep threshold for free pieces (m/s).
 pub const SLEEP_LINEAR_MS: f32 = 0.1;
-/// ... and this turning rate (rad/s), held for two seconds.
+/// Angular sleep threshold (rad/s) for a body without colliders.
+/// With colliders the solver checks pose drift at their extent.
+/// A suspended load also needs time to pass a turning point.
 pub const SLEEP_ANGULAR: f32 = 0.8;
 /// A body that has lain still for a while sleeps below this many times the
 /// usual speeds. Its velocity is then near zero, but the solver still nudges
@@ -231,14 +233,11 @@ pub struct Physics {
     pub(crate) track_impacts: bool,
     /// Rule 8: what a joint holds together does not collide, and jointed
     /// bodies are solved with [`JOINT_ITERATIONS`] more iterations.
-    pub(crate) stiff_joints: bool,
-    /// Rule 10: point controls and dissipative joints.
-    pub(crate) coupled_controls: bool,
-    /// Keep guided motion separate from pile settling (rule 11).
-    pub(crate) guided_motion: bool,
+    stiff_joints: bool,
     /// A thin sheet cannot fill a full 10 cm cube (rule 12).
     thin_contacts: bool,
-    joint_rules: (bool, bool),
+    motion: JointMotion,
+    built_motion: JointMotion,
     mechanisms: BTreeMap<u64, Mechanism>,
     /// Forces applied for one tick, independently of the persistent water load.
     controls: Vec<(RigidBodyHandle, Vec3, Vec3)>,
@@ -255,6 +254,19 @@ impl Default for Physics {
     }
 }
 
+/// Only revisions that change joint behaviour require rebuilding
+/// the constraints of a running simulation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum JointMotion {
+    Legacy,
+    /// Rule 10: point controls and dissipative ball joints.
+    Coupled,
+    /// Rule 11: low-speed rails, springs and shafts.
+    Guided,
+    /// Rule 14: suspended loads and friction at rope attachments.
+    Suspended,
+}
+
 /// Derived from the joint graph only when a connection changes.
 #[derive(Default)]
 struct Mechanism {
@@ -262,16 +274,39 @@ struct Mechanism {
     /// A pivot held by the static world, in world coordinates. The
     /// axis of a hinge between moving parts need not stay fixed.
     world_axis: Option<Vec3>,
+    /// Distance along the suspension from its support, in metres.
+    reach: Option<f32>,
 }
 
 impl Mechanism {
-    fn collect(joints: &[crate::joint::Joint]) -> BTreeMap<u64, Self> {
+    fn collect(joints: &[crate::joint::Joint], bodies: &[VoxelBody], suspended_motion: bool) -> BTreeMap<u64, Self> {
         use crate::joint::{Drive, End, JointKind};
+        use std::collections::VecDeque;
         let mut map = BTreeMap::<u64, Self>::new();
+        let mut neighbours = BTreeMap::<u64, Vec<(u64, f32)>>::new();
+        let mut supports = VecDeque::new();
         for j in joints {
-            if !matches!(j.kind, JointKind::Hinge | JointKind::Slider | JointKind::Spring) {
-                continue;
-            }
+            let swinging = match j.kind {
+                JointKind::Hinge | JointKind::Slider | JointKind::Spring => false,
+                JointKind::Ball | JointKind::Rope if suspended_motion => true,
+                _ => continue,
+            };
+            // Use pattern-frame arms, independent of the load's current
+            // pose. Rebuilding the same topology at the top of a swing
+            // must not shorten its estimated period.
+            let span = if swinging {
+                let arms = j.ends.map(|end| match end {
+                    End::Body { id, at } => bodies.binary_search_by_key(&id, |b| b.id).map_or(0., |i| {
+                        let body = &bodies[i];
+                        (at - body.pattern.as_vec3()).distance(body.mass.com)
+                    }),
+                    End::World(_) => 0.,
+                });
+                let cord = if j.kind == JointKind::Rope { j.length } else { 0. };
+                (arms[0] + arms[1] + cord) * cell_m()
+            } else {
+                0.
+            };
             for k in 0..2 {
                 let End::Body { id, .. } = j.ends[k] else { continue };
                 let m = map.entry(id).or_default();
@@ -279,6 +314,24 @@ impl Mechanism {
                 if j.kind == JointKind::Hinge && matches!(j.ends[1 - k], End::World(_)) {
                     m.world_axis = Some(j.axis);
                 }
+                if swinging {
+                    match j.ends[1 - k] {
+                        End::World(_) => supports.push_back((id, span)),
+                        End::Body { id: other, .. } => neighbours.entry(id).or_default().push((other, span)),
+                    }
+                }
+            }
+        }
+        // Follow the first path from a support to each centre of mass.
+        // A loop or a second attachment need not be walked twice.
+        while let Some((id, length)) = supports.pop_front() {
+            let m = map.get_mut(&id).unwrap();
+            if m.reach.is_some() {
+                continue;
+            }
+            m.reach = Some(length);
+            if let Some(edges) = neighbours.get(&id) {
+                supports.extend(edges.iter().map(|&(to, span)| (to, length + span)));
             }
         }
         map
@@ -288,16 +341,24 @@ impl Mechanism {
     fn configure(pw: &mut PhysicsWorld, h: &mut Handle, machine: Option<&Self>) {
         let Some(rb) = pw.bodies.get_mut(h.rb) else { return };
         h.settled = false;
-        // The solver compares the fastest point on a collider with
-        // the linear limit. Let a passive mechanism sleep only below
-        // one contact tolerance per second. Drives may be slower still.
-        let velocity = pw.integration_parameters.normalized_allowed_linear_error;
+        // A pendulum can be almost stationary for the default sleep
+        // interval on either side of a reversal. Observe at least half
+        // its small-angle period. Rapier tests half the pose drift per
+        // step, so the entire window admits one contact tolerance.
+        let default = RigidBodyActivation::default_time_until_sleep();
+        let mut window = default;
+        let mut velocity = pw.integration_parameters.normalized_allowed_linear_error;
+        if let Some(length) = machine.and_then(|m| m.reach) {
+            window = window.max(std::f32::consts::PI * (length / GRAVITY_MS2).sqrt());
+            velocity /= 2. * window;
+        }
         let (linear, angular) = match machine {
             Some(m) if m.powered => (-1., -1.),
             Some(_) => (velocity, velocity),
             None => (SLEEP_LINEAR_MS, SLEEP_ANGULAR),
         };
         let active = rb.activation_mut();
+        active.time_until_sleep = window;
         active.normalized_linear_threshold = linear;
         active.angular_threshold = angular;
         for &c in rb.colliders() {
@@ -708,16 +769,25 @@ impl Physics {
             ready_keys: BTreeMap::new(),
             track_impacts: false,
             stiff_joints: false,
-            coupled_controls: true,
-            guided_motion: true,
             thin_contacts: true,
-            joint_rules: (true, true),
+            motion: JointMotion::Suspended,
+            built_motion: JointMotion::Suspended,
             mechanisms: BTreeMap::new(),
             controls: vec![],
             anchor: None,
             joints: BTreeMap::new(),
             stats: PhysicsStats::default(),
         }
+    }
+
+    pub(crate) fn set_joint_rules(&mut self, revision: u8) {
+        self.stiff_joints = revision >= 8;
+        self.motion = match revision {
+            0..=9 => JointMotion::Legacy,
+            10 => JointMotion::Coupled,
+            11..=13 => JointMotion::Guided,
+            _ => JointMotion::Suspended,
+        };
     }
 
     /// The rules of the simulation: do a body's own leaves, and the leaves of
@@ -1281,7 +1351,7 @@ impl Physics {
         for col in cols {
             self.pw.insert_collider(col.density(0.0).friction(0.7).restitution(0.05).build(), Some(h));
         }
-        if self.coupled_controls {
+        if self.motion >= JointMotion::Coupled {
             // Controls can arrive in the same tick as the body, before
             // the solver would normally refresh its inertia and centre.
             self.pw.bodies[h].recompute_mass_properties_from_colliders(&self.pw.colliders);
@@ -1568,21 +1638,23 @@ impl Physics {
     /// cut ones removed, and one whose body was built again or whose end
     /// moved to another part is tied again.
     pub(crate) fn sync_joints(&mut self, joints: &[crate::joint::Joint], bodies: &[VoxelBody]) {
-        // A running replay can upgrade its solver. A hinge made under
-        // the previous rules lacks the common transverse reference frame.
-        let rules = (self.coupled_controls, self.guided_motion);
-        if self.joint_rules != rules {
-            self.joint_rules = rules;
+        use crate::joint::End;
+        let mut topology_changed = false;
+        if self.built_motion != self.motion {
+            // A rule change can coincide with cutting the last joint.
+            // Restore the free body's solver, drag and sleep settings
+            // even when there are no replacement joints to insert.
+            topology_changed = self.motion >= JointMotion::Suspended && !self.joints.is_empty();
+            self.built_motion = self.motion;
             for (h, ..) in std::mem::take(&mut self.joints).into_values() {
                 self.pw.remove_impulse_joint(h);
             }
         }
-        use crate::joint::End;
-        if joints.is_empty() && self.joints.is_empty() {
+        if joints.is_empty() && self.joints.is_empty() && !topology_changed {
             return;
         }
         let gone: Vec<u64> = self.joints.keys().filter(|id| joints.binary_search_by_key(id, |j| &j.id).is_err()).copied().collect();
-        let mut topology_changed = !gone.is_empty();
+        topology_changed |= !gone.is_empty();
         for id in gone {
             let (h, ..) = self.joints.remove(&id).unwrap();
             self.pw.remove_impulse_joint(h);
@@ -1607,11 +1679,14 @@ impl Physics {
                     },
                 };
             }
+            if self.motion >= JointMotion::Suspended && whole && j.kind == crate::joint::JointKind::Rope {
+                self.rope_friction(ends, j);
+            }
             let rbs = [ends[0].0, ends[1].0];
             if let Some((h, was, made)) = self.joints.get_mut(&j.id) {
                 let same = |a: &crate::joint::Joint, b: &crate::joint::Joint| (a.ends, a.length, a.kind, a.drive) == (b.ends, b.length, b.kind, b.drive);
                 if whole && *was == rbs && same(made, j) && self.pw.impulse_joints.get(*h).is_some() {
-                    if self.coupled_controls && j.kind == crate::joint::JointKind::Ball && made.load != j.load {
+                    if self.motion >= JointMotion::Coupled && j.kind == crate::joint::JointKind::Ball && made.load != j.load {
                         if let Some(ij) = self.pw.impulse_joints.get_mut(*h, false) {
                             Self::bearing(&mut ij.data, j.load);
                             made.load = j.load;
@@ -1644,10 +1719,10 @@ impl Physics {
                     _ => None,
                 })
                 .collect();
-            let suspended = if self.coupled_controls { crate::joint::suspended(joints) } else { BTreeSet::new() };
+            let suspended = if self.motion >= JointMotion::Coupled { crate::joint::suspended(joints) } else { BTreeSet::new() };
             let old = std::mem::take(&mut self.mechanisms);
-            if self.guided_motion {
-                self.mechanisms = Mechanism::collect(joints);
+            if self.motion >= JointMotion::Guided {
+                self.mechanisms = Mechanism::collect(joints, bodies, self.motion >= JointMotion::Suspended);
             }
             for (&id, h) in &mut self.handles {
                 let more = if jointed.contains(&id) { JOINT_ITERATIONS } else { 0 };
@@ -1671,13 +1746,68 @@ impl Physics {
         }
     }
 
-    /// Regularized dry friction in a ball joint. A contact half a physics
-    /// cell from the pivot carries half the normal load tangentially. Slip
-    /// below 5 mm/s is viscous so that friction never reverses a slow turn.
-    fn bearing(data: &mut GenericJoint, load: f32) {
+    /// A taut cord bends at both attachments. At one pin, compare
+    /// the velocity of the opposite end with the velocity the pin's
+    /// frame would have at that same point. Its transverse component
+    /// is the cord's relative angular speed times its length.
+    ///
+    /// Applying opposite impulses at that common point supplies the
+    /// reaction couple at the pin and preserves both linear and angular
+    /// momentum of a free pair. Limit each impulse to the slip it can
+    /// remove, including the rotational inertia of both bodies.
+    fn rope_friction(&mut self, ends: [(RigidBodyHandle, Vec3); 2], j: &crate::joint::Joint) {
+        if j.load <= 0.0 {
+            return;
+        }
+        let [(a, _), (b, _)] = ends;
+        let bodies = &mut self.pw.bodies;
+        if [a, b].iter().all(|&h| !bodies[h].is_dynamic() || bodies[h].is_sleeping()) {
+            return;
+        }
+        let points = ends.map(|(h, p)| {
+            let pose = bodies[h].position();
+            pose.translation + pose.rotation * p
+        });
+        let delta = points[1] - points[0];
+        let length = delta.length();
+        if length <= f32::EPSILON || length + self.pw.integration_parameters.allowed_linear_error() < j.length * cell_m() {
+            return;
+        }
+        let axis = delta / length;
+        let (torque, damping) = Self::bearing_resistance(j.load);
+        for point in points {
+            let velocity = bodies[b].velocity_at_point(point) - bodies[a].velocity_at_point(point);
+            let slip = velocity - axis * velocity.dot(axis);
+            let Some(dir) = slip.try_normalize() else { continue };
+            let inv_mass = Self::point_inverse_mass(&bodies[a], point, dir) + Self::point_inverse_mass(&bodies[b], point, dir);
+            if inv_mass <= 0. {
+                continue;
+            }
+            let speed = slip.length();
+            let force = (damping * speed / length).min(torque) / length;
+            let impulse = dir * (force * crate::sim::DT as f32).min(speed / inv_mass);
+            bodies[a].apply_impulse_at_point(impulse, point, false);
+            bodies[b].apply_impulse_at_point(-impulse, point, false);
+        }
+    }
+
+    fn point_inverse_mass(rb: &RigidBody, point: Vec3, dir: Vec3) -> f32 {
+        let mp = rb.mass_properties();
+        let lever = (point - rb.center_of_mass()).cross(dir);
+        mp.local_mprops.inv_mass + lever.dot(mp.effective_world_inv_inertia * lever)
+    }
+
+    /// Maximum dry torque and its viscous slope near zero slip. A
+    /// contact half a physics cell from the pivot carries half the
+    /// normal load tangentially. The transition is at 5 mm/s.
+    fn bearing_resistance(load: f32) -> (f32, f32) {
         let radius = pcell_m() * 0.5;
         let limit = 0.5 * load * radius;
-        let damping = limit * radius / 0.005;
+        (limit, limit * radius / 0.005)
+    }
+
+    fn bearing(data: &mut GenericJoint, load: f32) {
+        let (limit, damping) = Self::bearing_resistance(load);
         for axis in [JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ] {
             data.set_motor_model(axis, MotorModel::ForceBased).set_motor_velocity(axis, 0.0, damping).set_motor_max_force(axis, limit);
         }
@@ -1702,7 +1832,7 @@ impl Physics {
             }
         };
         match j.kind {
-            JointKind::Hinge if !self.coupled_controls => {
+            JointKind::Hinge if self.motion < JointMotion::Coupled => {
                 data.set_local_axis1(j.frames[0] * j.axis).set_local_axis2(j.frames[1] * j.axis);
                 data.set_local_anchor1(p1).set_local_anchor2(p2);
             }
@@ -1739,7 +1869,7 @@ impl Physics {
         // A ball and socket can rotate in every direction but their
         // surfaces rub. Solve the resistance in the joint, against relative
         // motion, so both bodies get equal and opposite torques.
-        if self.coupled_controls && j.kind == JointKind::Ball {
+        if self.motion >= JointMotion::Coupled && j.kind == JointKind::Ball {
             Self::bearing(&mut data, j.load);
         }
         data
@@ -1764,7 +1894,9 @@ impl Physics {
     pub(crate) fn torn_joints(&self, joints: &mut [crate::joint::Joint]) -> Vec<u64> {
         let dt = crate::sim::DT as f32;
         let mut torn = vec![];
-        for j in joints.iter_mut().filter(|j| self.guided_motion || j.strength > 0.0 || (self.coupled_controls && j.kind == crate::joint::JointKind::Ball)) {
+        for j in joints.iter_mut().filter(|j| {
+            self.motion >= JointMotion::Guided || j.strength > 0.0 || (self.motion >= JointMotion::Coupled && j.kind == crate::joint::JointKind::Ball)
+        }) {
             let Some(ij) = self.joints.get(&j.id).and_then(|(h, ..)| self.pw.impulse_joints.get(*h)) else { continue };
             let mut load = self.joint_impulse(ij) / dt;
             if self.stiff_joints {
@@ -1852,13 +1984,7 @@ impl Physics {
         let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
         let point = at * cell_m();
         let along = rb.velocity_at_point(point).dot(dir);
-        let mass = if self.coupled_controls {
-            let mp = rb.mass_properties();
-            let lever = (point - rb.center_of_mass()).cross(dir);
-            (mp.local_mprops.inv_mass + lever.dot(mp.effective_world_inv_inertia * lever)).recip()
-        } else {
-            rb.mass()
-        };
+        let mass = if self.motion >= JointMotion::Coupled { Self::point_inverse_mass(rb, point, dir).recip() } else { rb.mass() };
         let need = (speed - along).max(0.0) * mass;
         let j = need.min(PUSH_FORCE_N * crate::sim::DT as f32);
         if j > 0.0 {
@@ -1929,7 +2055,7 @@ impl Physics {
         let dt = crate::sim::DT as f32;
         let m = rb.mass();
         let com = rb.center_of_mass();
-        if self.coupled_controls {
+        if self.motion >= JointMotion::Coupled {
             let limit = HOLD_FORCE_N + m.min(HOLD_MAX_KG) * self.pw.gravity.length();
             self.pull(id, com / cell_m(), target, limit);
             return;
@@ -2156,6 +2282,51 @@ mod tests {
         assert!(boxes(&checker).is_none());
         assert!(boxes(&cells(&[(IVec3::ZERO, IVec3::splat(4))])).is_none());
         assert!(boxes(&[]).is_none());
+    }
+
+    /// A slack cord cannot slow a free pair. Once it carries tension,
+    /// bending dissipates energy without a net force or a net torque.
+    #[test]
+    fn rope_resistance_preserves_the_momenta_of_a_free_pair() {
+        let mut sim = Sim::new(world());
+        let ids = [20, 40].map(|x| {
+            let cells = [IVec3::new(x, 25, 15), IVec3::new(x, 26, 15)].map(|c| (c, STONE));
+            sim.spawn_body(VoxelBody::from_world_cells(0, &cells))
+        });
+        let [a, b] = [0, 1].map(|i| sim.bodies[i].com_world());
+        sim.submit(Command::Join { kind: crate::joint::JointKind::Rope as u8, a, b, length: 0., axis: Vec3::Y, strength: 0. });
+        sim.step();
+        let mut cord = sim.joints[0];
+        let p = &mut sim.rigid;
+        let ends = ids.map(|id| {
+            let handle = p.handles[&id].rb;
+            let body = sim.bodies.iter().find(|b| b.id == id).unwrap();
+            (handle, body.mass.com * cell_m())
+        });
+        p.pw.bodies[ends[1].0].set_linvel(Vec3::new(0., 1.2, 0.6), true);
+        let state = |p: &Physics| {
+            let (mut linear, mut angular, mut energy) = (Vec3::ZERO, Vec3::ZERO, 0.);
+            for &(h, _) in &ends {
+                let rb = &p.pw.bodies[h];
+                let mv = rb.linvel() * rb.mass();
+                let spin = rb.mass_properties().effective_angular_inertia() * rb.angvel();
+                linear += mv;
+                angular += rb.center_of_mass().cross(mv) + spin;
+                energy += 0.5 * (mv.dot(rb.linvel()) + spin.dot(rb.angvel()));
+            }
+            (linear, angular, energy)
+        };
+        let before = state(p);
+        cord.load = 100.;
+        cord.length += 2.;
+        p.rope_friction(ends, &cord);
+        assert_eq!(before, state(p));
+        cord.length -= 2.;
+        p.rope_friction(ends, &cord);
+        let after = state(p);
+        assert!(after.2 < before.2);
+        assert!(after.0.distance(before.0) < 1e-5);
+        assert!(after.1.distance(before.1) < 1e-5);
     }
 
     /// Rubble collides as boxes under rule 7: it lands, piles up and sleeps

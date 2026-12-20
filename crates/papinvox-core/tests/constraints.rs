@@ -371,4 +371,123 @@ fn a_jointed_load_loses_energy_after_repeated_off_centre_tugs() {
     assert_eq!(sim.joints.len(), n as usize + 1);
     assert!(peak > 0.8 && gap < 0.02);
     assert!(last < peak * 0.2 && angular < 0.3);
+
+    // Let the same suspension run through its low-velocity regime.
+    // A low speed at a turning point need not imply equilibrium.
+    let mut residual = 0.0f32;
+    let mut first_sleep = None;
+    for tick in 2100..5400 {
+        sim.step();
+
+        let b = sim.bodies.last().unwrap();
+        if b.sleeping && first_sleep.is_none() {
+            first_sleep = Some(tick);
+        }
+        if tick >= 5100 {
+            residual = residual.max(b.com_world().distance(centre) * 0.1);
+        }
+    }
+    eprintln!("late deflection {residual:.5} m, first sleep {first_sleep:?}, delta {:?}", (sim.bodies.last().unwrap().com_world() - centre) * 0.1);
+    assert!(residual < 0.02);
+    for _ in 0..5400 {
+        if sim.bodies.iter().all(|b| b.sleeping) {
+            break;
+        }
+        sim.step();
+    }
+    let b = sim.bodies.last().unwrap();
+    eprintln!("rest after {} ticks: v {:.7}, spin {:.7}", sim.tick, b.linvel.length(), b.angvel.length());
+    assert!(sim.bodies.iter().all(|b| b.sleeping));
+}
+
+#[test]
+fn detaching_during_a_rule_change_drops_the_support_drag() {
+    let mut sim = Sim::new(World::with_chunks(IVec3::splat(2)));
+    sim.support_rev = 13;
+    block(&mut sim, IVec3::new(30, 30, 30), IVec3::splat(4), STONE);
+    let a = Vec3::new(32., 35., 32.);
+    sim.submit(Command::Join { kind: JointKind::Ball as u8, a, b: a - 2. * Vec3::Y, length: 0., axis: Vec3::Y, strength: 0. });
+    for _ in 0..60 {
+        sim.step();
+    }
+    assert_eq!(sim.joints.len(), 1);
+    let v = sim.bodies[0].linvel;
+    sim.submit(Command::Unjoin { joint: sim.joints[0].id });
+    sim.submit(Command::Rules { rev: 14 });
+    for _ in 0..12 {
+        sim.step();
+    }
+    assert!(sim.joints.is_empty());
+    let dv = sim.bodies[0].linvel - v;
+    assert!((dv.y + 9.81 * 0.2).abs() < 0.001, "free fall after release: {dv}");
+}
+
+fn tether() -> (Sim, Vec3) {
+    let mut sim = Sim::new(World::with_chunks(IVec3::splat(2)));
+    block(&mut sim, IVec3::new(30, 12, 30), IVec3::splat(4), STONE);
+    let b = sim.bodies[0].com_world();
+    let a = b + Vec3::new(-1.2, 30., 0.);
+    sim.submit(Command::Join { kind: JointKind::Rope as u8, a, b, length: 0., axis: Vec3::Y, strength: 0. });
+    (sim, a)
+}
+
+#[test]
+fn a_suspended_load_wakes_on_upgrade_and_can_be_released() {
+    use papinvox_core::{
+        gen::{GenParams, Scene},
+        save::{read_checkpoint, write_checkpoint},
+    };
+    let (mut sim, hook) = tether();
+    sim.support_rev = 13;
+    for _ in 0..720 {
+        sim.step();
+    }
+    let from = sim.bodies[0].com_world();
+    assert!(sim.bodies[0].sleeping && (from.x - hook.x).abs() > 0.5);
+    let p = GenParams { chunks: IVec3::splat(2), scene: Scene::Stored, ..Default::default() };
+    let (mut restored, _) = read_checkpoint(&write_checkpoint(&sim, &p)).unwrap();
+    assert_eq!(restored.support_rev, 13);
+    assert_eq!(sim.digest(), restored.digest());
+    for s in [&mut sim, &mut restored] {
+        s.submit(Command::Rules { rev: 14 });
+        for _ in 0..60 {
+            s.step();
+        }
+        let b = &s.bodies[0];
+        assert!(!b.sleeping && b.com_world().distance(from) > 0.5);
+        let v = b.linvel;
+        s.submit(Command::Unjoin { joint: s.joints[0].id });
+        for _ in 0..12 {
+            s.step();
+        }
+        let after = s.bodies[0].linvel;
+        assert!(s.joints.is_empty());
+        assert!((v.x - after.x).abs() < 0.0001 && (v.y - 9.81 * 0.2 - after.y).abs() < 0.001);
+    }
+}
+
+#[test]
+fn a_rope_still_carries_a_slow_pendulum_through_vertical() {
+    let (mut sim, a) = tether();
+    let mut closest = f32::MAX;
+    let mut farthest = f32::MIN;
+    for tick in 0..720 {
+        sim.step();
+        if tick >= 420 {
+            let x = (sim.bodies[0].com_world().x - a.x) * 0.1;
+            closest = closest.min(x);
+            farthest = farthest.max(x);
+        }
+    }
+    eprintln!("late excursion {closest:.4}..{farthest:.4} m, sleeping {}", sim.bodies[0].sleeping);
+    assert!(closest < -0.02 && farthest > 0.02);
+    let mut residual = 0.0f32;
+    for tick in 720..5400 {
+        sim.step();
+        if tick >= 5100 {
+            residual = residual.max((sim.bodies[0].com_world().x - a.x).abs() * 0.1);
+        }
+    }
+    eprintln!("rope, final 5 s: {residual:.6} m");
+    assert!(residual < 0.003);
 }

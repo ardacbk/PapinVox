@@ -8,6 +8,28 @@ until then, anything may change between commits.
 
 ### Added
 
+- Springs, sliders and motor drives (`Engine::drive`). Motors can
+  reverse or brake under a force or torque limit. `Joint::load` reports
+  the mean reaction force. A point grip accounts for the full inertia
+  of the body. Suspended loads keep moving through slow reversals.
+  A taut rope resists bending at its attachments.
+- Falling water follows the open area of the outlet and transfers
+  momentum where it meets a moving blade. `Command::Transfer` moves
+  water between ports. Each `Command::SprayWater` pulse splits its
+  volume across thirteen trajectories with separate voxel contacts.
+- Fire stays with a moving block of fuel. Water quenches the faces
+  it reaches and releases steam. A shared heat and fuel field feeds
+  the visible flame cubes at twice the world's linear resolution.
+  Compare identical fires with `--fireline` and measure a burning
+  tree with `--burn` in `papinvox-demo`.
+- Fracture fronts follow connected material and spend impact work
+  on new cracks. Timber sheds splinters, air gaps stop cracks in
+  glass and thin fragments keep their footing.
+- Checkpoint format 17 stores joint loads, drive settings, moving
+  fuel and falling water velocities. Simulation revisions 10–14
+  retain the original behaviour of earlier recordings until an
+  explicit `Command::Rules` upgrade.
+
 - Every material breaks its own way (simulation rule 9,
   `material::Fracture`, `impact::Damage::natural`). Glass cracks in
   spokes that run four times as far as cracks in stone, wander, fork and
