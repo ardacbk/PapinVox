@@ -254,9 +254,12 @@ const CROWN: f32 = 0.25;
 /// m/s: a direction and a share of [`SPLAT`] of its own for every parcel.
 fn fan(normal: Vec3, approach: f32, tick: u64, index: usize, units: u16) -> Vec3 {
     let h = crate::rng::hash2(tick as u32, index as i32, i32::from(units));
-    let turn = (h & 0xffff) as f32 / 65536.0 * std::f32::consts::TAU;
+    // A direction from two numbers and a square root: sines and cosines
+    // differ in their last bit from one machine to the next.
+    let (x, y) = ((h & 0xfff) as f32 - 2047.5, ((h >> 12) & 0xfff) as f32 - 2047.5);
+    let turn = glam::Vec2::new(x, y) / (x * x + y * y).sqrt();
     let side = normal.any_orthonormal_vector();
-    (side * turn.cos() + normal.cross(side) * turn.sin()) * (approach * SPLAT * ((h >> 16) & 0xff) as f32 / 255.0)
+    (side * turn.x + normal.cross(side) * turn.y) * (approach * SPLAT * (h >> 24) as f32 / 255.0)
 }
 
 /// Directions one splash tick throws water in.
@@ -2257,11 +2260,31 @@ impl Water {
         if self.drops {
             // Water that went in under the surface comes up to it: there
             // is room there, however much full water lies around.
-            // What was built shut around it in the air goes on down if
-            // there is a way within reach, else up as well.
+
             if self.cap(world, f.to) == 0 {
-                if let Some(under) = (1..=8).map(|d| f.to - IVec3::Y * d).find(|&w| self.cap(world, w) > 0) {
-                    f.to = under;
+                // It met something solid: it is on the side it came from,
+                // never through to what lies behind. Only water that
+                // something was built around comes out of it the nearest
+                // way, on along its path as well.
+                let (at, vel) = f.sample(f.land);
+                let before = if f.land > f.launch { f.sample(f.land - 1).0 } else { f.from };
+                let shut_in = !matches!(world.material(before.floor().as_ivec3()), AIR | WATER);
+                let back = -vel.normalize_or_zero();
+                let n = 2 * crate::res();
+                let mut found = None;
+                for k in 1..=2 * n {
+                    let ways = [
+                        Some(before + back * k as f32).filter(|_| shut_in),
+                        shut_in.then(|| before - back * k as f32),
+                        Some(at + back * k as f32).filter(|_| !shut_in),
+                    ];
+                    found = ways.into_iter().flatten().map(|p| wcell(p.floor().as_ivec3())).find(|&w| self.cap(world, w) > self.vol(w));
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                if let Some(w) = found {
+                    f.to = w;
                 }
             }
             for _ in 0..64 {

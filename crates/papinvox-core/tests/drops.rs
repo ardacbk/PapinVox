@@ -135,3 +135,36 @@ fn water_runs_off_an_edge_with_the_speed_it_ran_at() {
     eprintln!("the water lands up to {:.2} m out from the edge", reach * 0.025);
     assert!(reach * 0.025 > 0.25, "it leaves the edge in an arc, not straight down");
 }
+
+#[test]
+fn water_falling_on_a_floor_stays_on_the_side_it_fell_on() {
+    papinvox_core::set_res(4);
+    let mut w = World::with_chunks(IVec3::new(3, 4, 3));
+    // a slab 40 cm thick over a hollow with a rim round it, and on it a
+    // kerb that leaves a slot one cube wide in the cells it stands in
+    w.fill_box(IVec3::new(0, 40, 0), IVec3::new(96, 56, 96), ids::STONE);
+    w.fill_box(IVec3::new(0, 56, 0), IVec3::new(96, 128, 96), ids::STONE);
+    w.fill_box(IVec3::new(8, 56, 8), IVec3::new(88, 128, 88), ids::AIR);
+    w.fill_box(IVec3::ZERO, IVec3::new(96, 8, 96), ids::STONE);
+    w.fill_box(IVec3::new(41, 56, 8), IVec3::new(55, 72, 88), ids::STONE);
+    let mut s = Sim::new(w);
+    for t in 0..600 {
+        if t % 2 == 0 && t < 400 {
+            // into the slots, on the kerb and to either side of it
+            let x = [40, 55, 44, 36, 60][t as usize / 2 % 5];
+            s.submit(Command::Pump { at: IVec3::new(x, 120, 44 + (t / 10 % 3) * 4), drain: false, litres: 4 });
+        }
+        s.step();
+        assert!(s.water.balanced());
+    }
+    let mut under = 0;
+    for x in 0..12 {
+        for z in 0..12 {
+            for y in 0..5 {
+                under += i64::from(s.water.vol(IVec3::new(x, y, z)));
+            }
+        }
+    }
+    assert_eq!(under, 0, "water under the slab");
+    assert_eq!(s.water.sinks, 0, "and none left the world through it");
+}
