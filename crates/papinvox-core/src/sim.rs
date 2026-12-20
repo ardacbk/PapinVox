@@ -73,6 +73,14 @@ pub enum Command {
         target: Vec3,
         force: f32,
     },
+    /// A blow of `energy` J at the point `at` (global cells) going along
+    /// `dir`: it breaks the body or the land there the way a collision
+    /// that hard would (see [`crate::impact`]). Does nothing before rule 9.
+    Strike {
+        at: Vec3,
+        dir: Vec3,
+        energy: f32,
+    },
     /// The player holds `body` with its centre of mass at `target` (global
     /// cells) this tick; see [`crate::physics::Physics::hold`].
     Hold {
@@ -339,7 +347,11 @@ pub fn support_slice() -> u64 {
 ///   level pushes them (see [`crate::water::Water::obstruct`]); water moves
 ///   them at the speed it runs at, however thin; falling water is drawn
 ///   as drops.
-pub const SUPPORT_REV: u8 = 8;
+/// * 9: every material breaks its own way, cell by cell at any
+///   resolution (see [`crate::impact::Damage::natural`]): glass in spokes
+///   and rings, brick along its courses, wood in splinters along its
+///   grain, stone in lumps; [`Command::Strike`] deals such a blow.
+pub const SUPPORT_REV: u8 = 9;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;
@@ -455,6 +467,8 @@ pub struct Sim {
     history: std::collections::HashMap<u64, UndoRuns>,
     /// Pushes from this tick's commands, applied once the bodies are in sync.
     pushes: Vec<Nudge>,
+    /// This tick's [`Command::Strike`]s: where, which way, energy.
+    strikes: Vec<(Vec3, Vec3, f32)>,
     /// The latest tiny parts that crumbled away (for the effects).
     pub crumbs: Vec<Crumb>,
     /// Successful transfers in the last tick, for visual feedback.
@@ -736,6 +750,7 @@ impl Sim {
             support_left: 0,
             history: Default::default(),
             pushes: vec![],
+            strikes: vec![],
             crumbs: vec![],
             pumped: vec![],
             strokes: vec![],
@@ -948,6 +963,12 @@ impl Sim {
                 Command::Pull { body, at, target, force } => {
                     self.counters.commands_applied += 1;
                     self.pushes.push(Nudge::Pull(*body, *at, *target, *force));
+                }
+                Command::Strike { at, dir, energy } => {
+                    self.counters.commands_applied += 1;
+                    if self.support_rev >= 9 && at.is_finite() && dir.is_finite() && energy.is_finite() {
+                        self.strikes.push((*at, *dir, *energy));
+                    }
                 }
                 Command::Hold { body, target } => {
                     self.counters.commands_applied += 1;
@@ -1284,7 +1305,7 @@ impl Sim {
         }
         water_us += lap(&mut t);
         // rigid bodies: collider sync at the accepted revision, then one step
-        if !self.bodies.is_empty() || !changes.is_empty() {
+        if !self.bodies.is_empty() || !changes.is_empty() || !self.strikes.is_empty() {
             self.rigid.set_rules(self.support_rev >= 5, self.support_rev >= 6);
             self.rigid.track_impacts = self.support_rev >= 7;
             self.rigid.stiff_joints = self.support_rev >= 8;
@@ -1336,7 +1357,7 @@ impl Sim {
                 let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();
                 self.counters.cells_lost += lost;
                 self.bodies.retain(|b| b.pos.y >= crate::physics::KILL_Y_CELLS);
-                if !hits.is_empty() {
+                if !hits.is_empty() || !self.strikes.is_empty() {
                     let broke = self.break_on_impact(&hits);
                     for cs in &broke {
                         self.water.on_world_change(&self.world, cs);
@@ -1346,8 +1367,18 @@ impl Sim {
                     changes.extend(broke);
                 }
             }
+            if !self.strikes.is_empty() {
+                // a blow on the land with no body about
+                let broke = self.break_on_impact(&[]);
+                for cs in &broke {
+                    self.water.on_world_change(&self.world, cs);
+                }
+                self.rigid.sync(&self.world, &broke, &self.bodies);
+                changes.extend(broke);
+            }
         }
         self.pushes.clear();
+        self.strikes.clear();
         if self.support_rev >= 8 {
             self.water.obstruct(&self.bodies);
         }
@@ -1423,11 +1454,38 @@ impl Sim {
     /// breaking did not take. Felled trees on their way down neither break
     /// nor break anything. Returns the changes to the terrain.
     fn break_on_impact(&mut self, hits: &[crate::physics::Impact]) -> Vec<crate::world::ChangeSet> {
-        use crate::impact::{broken_cells, shares, spent, Blow, Damage};
+        use crate::impact::{shares, spent, Blow, Damage};
         let r = crate::res();
         let cm = crate::body::cell_m();
         let mut out = vec![];
         let mut cuts: Vec<(u64, Vec3, Damage, u32)> = vec![];
+        let natural = self.support_rev >= 9;
+        let damage = |energy: f32, m: MaterialId, along: Vec3| if natural { Damage::natural(energy, m, along) } else { Damage::of(energy, m) };
+        for (k, &(at, dir, energy)) in std::mem::take(&mut self.strikes).iter().take(MAX_BLOWS).enumerate() {
+            let dir = dir.try_normalize().unwrap_or(Vec3::NEG_Y);
+            let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, k as i32, 0x57a1), (self.tick >> 32) as i32, 0x1b0e);
+            // the body there, else the land
+            let body = self.bodies.iter().filter(|b| b.fall.is_none()).find_map(|b| {
+                let (lo, hi) = b.world_aabb();
+                (at.cmpge(lo - r as f32).all() && at.cmple(hi + r as f32).all()).then(|| b.material_near(at, r)).flatten().map(|m| (b.id, m))
+            });
+            let (material, broken) = match body {
+                Some((id, m)) => {
+                    let d = damage(energy, m, dir);
+                    if !d.is_none() {
+                        cuts.push((id, at + dir * (d.crush * 0.4), d, seed));
+                    }
+                    (m, 0)
+                }
+                None => {
+                    let Some(m) = self.land_near(at, r) else { continue };
+                    let d = damage(energy, m, dir);
+                    let cells = if d.is_none() { vec![] } else { self.break_land(at + dir * (d.crush * 0.4), &d, seed, -dir * (2.0 / cm), &mut out) };
+                    (m, cells.len() as u32)
+                }
+            };
+            self.blows.push(Blow { at, energy, material, broken });
+        }
         for (k, hit) in hits.iter().take(MAX_BLOWS).enumerate() {
             let Ok(i) = self.bodies.binary_search_by_key(&hit.body, |b| b.id) else { continue };
             if self.bodies[i].fall.is_some() {
@@ -1439,28 +1497,13 @@ impl Sim {
                     Ok(j) if self.bodies[j].fall.is_none() => self.bodies[j].material_near(hit.point, r),
                     _ => None,
                 },
-                None => {
-                    // the nearest solid cell on the terrain's side of the contact
-                    let c = (hit.point - hit.normal * (0.5 * r as f32)).floor().as_ivec3();
-                    let mut best = None;
-                    for z in -r..=r {
-                        for y in -r..=r {
-                            for x in -r..=r {
-                                let d = IVec3::new(x, y, z);
-                                let m = self.world.material(c + d);
-                                if crate::material::blocks_ray(m) && best.is_none_or(|(n, _)| d.length_squared() < n) {
-                                    best = Some((d.length_squared(), m));
-                                }
-                            }
-                        }
-                    }
-                    best.map(|b| b.1)
-                }
+                // the nearest solid cell on the terrain's side of the contact
+                None => self.land_near(hit.point - hit.normal * (0.5 * r as f32), r),
             };
             let Some(mb) = other else { continue };
             let (sa, sb) = shares(ma, mb);
             let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, hit.body as i32, k as i32), (self.tick >> 32) as i32, 0x1b0e);
-            let (da, db) = (Damage::of(hit.energy * sa, ma), Damage::of(hit.energy * sb, mb));
+            let (da, db) = (damage(hit.energy * sa, ma, -hit.normal), damage(hit.energy * sb, mb, -hit.normal));
             let mut broken = 0;
             if !da.is_none() {
                 cuts.push((hit.body, hit.point + hit.normal * (da.crush * 0.4), da, seed));
@@ -1469,17 +1512,9 @@ impl Sim {
                 Some(o) if !db.is_none() => cuts.push((o, hit.point - hit.normal * (db.crush * 0.4), db, seed ^ 0x9E37)),
                 None if !db.is_none() => {
                     let centre = hit.point - hit.normal * (db.crush * 0.4);
-                    let cells = broken_cells(|c| self.world.material(c), centre, &db, seed ^ 0x9E37, IVec3::MIN / 2, IVec3::MAX / 2);
+                    let cells = self.break_land(centre, &db, seed ^ 0x9E37, hit.normal * (0.3 * hit.speed / cm), &mut out);
                     if !cells.is_empty() {
                         broken = cells.len() as u32;
-                        let clear: Vec<(IVec3, MaterialId)> = cells.iter().map(|c| (c.0, crate::world::AIR)).collect();
-                        let cs = self.world.write_cells(&clear);
-                        self.counters.cells_changed += cs.cells_changed as u64;
-                        let away = hit.normal * (0.3 * hit.speed / cm);
-                        self.fracture(&cells, |p| (p, away));
-                        let detach = self.spawn_detached(&cs);
-                        out.push(cs);
-                        out.extend(detach);
                         // what gave way lets the body on with the speed that is left
                         // (crushing is what costs; the cracks round it are cheap)
                         let reach = (db.crush + 0.5) * (db.crush + 0.5);
@@ -1513,6 +1548,49 @@ impl Sim {
             }
         }
         out
+    }
+
+    /// The material of the solid cell of the land nearest to `at` (global
+    /// cells), looking `reach` cells each way.
+    fn land_near(&self, at: Vec3, reach: i32) -> Option<MaterialId> {
+        let c = at.floor().as_ivec3();
+        let mut best = None;
+        for z in -reach..=reach {
+            for y in -reach..=reach {
+                for x in -reach..=reach {
+                    let d = IVec3::new(x, y, z);
+                    let m = self.world.material(c + d);
+                    if crate::material::blocks_ray(m) && best.is_none_or(|(n, _)| d.length_squared() < n) {
+                        best = Some((d.length_squared(), m));
+                    }
+                }
+            }
+        }
+        best.map(|b: (i32, MaterialId)| b.1)
+    }
+
+    /// Take what a blow of damage `d` round `centre` breaks out of the
+    /// land, chips flying off at `away` (cells/s); what that leaves
+    /// unsupported comes loose. The changes go to `out`; returns the cells.
+    fn break_land(
+        &mut self,
+        centre: Vec3,
+        d: &crate::impact::Damage,
+        seed: u32,
+        away: Vec3,
+        out: &mut Vec<crate::world::ChangeSet>,
+    ) -> Vec<(IVec3, MaterialId)> {
+        let cells = crate::impact::broken_cells(|c| self.world.material(c), centre, d, seed, IVec3::MIN / 2, IVec3::MAX / 2);
+        if !cells.is_empty() {
+            let clear: Vec<(IVec3, MaterialId)> = cells.iter().map(|c| (c.0, crate::world::AIR)).collect();
+            let cs = self.world.write_cells(&clear);
+            self.counters.cells_changed += cs.cells_changed as u64;
+            self.fracture(&cells, |p| (p, away));
+            let detach = self.spawn_detached(&cs);
+            out.push(cs);
+            out.extend(detach);
+        }
+        cells
     }
 
     /// Bodies coming down through the water surface throw water up: the part
@@ -1783,7 +1861,7 @@ impl Sim {
             }
             // the walk recorded each cell's material (a change to it restarts
             // the search); the id is given when it is published
-            let mut body = crate::body::VoxelBody::from_world_cells(0, &part);
+            let mut body = crate::body::VoxelBody::from_world_cells_on(0, &part, if rule >= 9 { crate::res() } else { 1 });
             if let Some(s) = body.stance() {
                 (body.angvel, body.linvel) = body.tip(&s, s.lean);
                 if rule >= 6 && s.trunk {
@@ -1977,7 +2055,9 @@ impl Sim {
                 let at = b.to_world(local);
                 (at, motion.at(at) / crate::body::cell_m())
             });
-            let mut parts = b.into_parts_after_carve(&removed, motion, &mut self.next_body);
+            // from rule 9 the parts keep to the collider blocks of the whole
+            let grid = if self.support_rev >= 9 { crate::res() } else { 1 };
+            let mut parts = b.into_parts_on(&removed, motion, &mut self.next_body, grid);
             // Equal and opposite impulses open the cut without propelling
             // the pair. The heavier half of a loaded deck moves less.
             let halves = match &mut parts[..] {
@@ -2206,6 +2286,10 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
             }
             Command::Push { body, at, dir, speed } => {
                 let _ = writeln!(s, "{} {} push {} {} {} {} {} {} {} {}", c.tick, c.seq, body, at.x, at.y, at.z, dir.x, dir.y, dir.z, speed);
+                continue;
+            }
+            Command::Strike { at, dir, energy } => {
+                let _ = writeln!(s, "{} {} strike {} {} {} {} {} {} {}", c.tick, c.seq, at.x, at.y, at.z, dir.x, dir.y, dir.z, energy);
                 continue;
             }
             Command::Pull { body, at, target, force } => {
@@ -2605,6 +2689,13 @@ pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
             out.push(TimedCommand { tick: n(0)? as u64, seq: n(1)? as u32, cmd: Command::Explode { op_id: n(3)? as u64, center, radius } });
             continue;
         }
+        if t.len() == 10 && t[2] == "strike" {
+            let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
+            let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
+            let v = |i: usize| -> Result<Vec3, String> { Ok(Vec3::new(f(i)?, f(i + 1)?, f(i + 2)?)) };
+            out.push(TimedCommand { tick: n(0)?, seq: n(1)? as u32, cmd: Command::Strike { at: v(3)?, dir: v(6)?, energy: f(9)? } });
+            continue;
+        }
         if t.len() == 11 && t[2] == "pull" {
             let n = |i: usize| t[i].parse::<u64>().map_err(|_| err("bad int"));
             let f = |i: usize| t[i].parse::<f32>().map_err(|_| err("bad number"));
@@ -2811,6 +2902,7 @@ mod tests {
         let push = vec![
             TimedCommand { tick: 7, seq: 3, cmd: Command::Push { body: 4, at: Vec3::new(10.25, 3.1, -2.0), dir: Vec3::new(0.6, 0.0, 0.8), speed: 1.3 } },
             TimedCommand { tick: 8, seq: 4, cmd: Command::Pull { body: 4, at: Vec3::new(1.5, 2.0, -3.25), target: Vec3::new(4.0, 6.5, 0.0), force: 900.0 } },
+            TimedCommand { tick: 8, seq: 5, cmd: Command::Strike { at: Vec3::new(1.5, 2.0, -3.25), dir: Vec3::new(0.0, -1.0, 0.0), energy: 4500.5 } },
         ];
         assert_eq!(parse_replay(&write_replay(&push)).unwrap(), push);
         let hold = vec![

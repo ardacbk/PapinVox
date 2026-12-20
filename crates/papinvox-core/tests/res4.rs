@@ -236,3 +236,58 @@ fn a_chain_of_rings_through_each_other_hangs_still_under_a_heavy_ball() {
     assert!(reach < start.distance(hook.as_vec3()) + 1.0, "and it got no longer: {reach} cells");
     assert_eq!(sim.joints.len(), n as usize + 1);
 }
+
+/// Every material breaks its own way at 2.5 cm, with cracks one cell wide,
+/// and what a blow has cracked does not burst apart: the pieces stay where
+/// they were until something moves them.
+#[test]
+fn walls_struck_at_2_5cm_crack_each_their_own_way_and_do_not_burst() {
+    use papinvox_core::{
+        glam::IVec3,
+        material::{ids::*, register, MaterialDef},
+        sim::{Command, Sim},
+        world::World,
+    };
+    papinvox_core::set_res(R);
+    let glass = register(MaterialDef::new("res4_test_glass", [0.8, 0.9, 0.9]).glass([0.9; 3], 0.0)).unwrap();
+    // a wall 2 m wide and 1.6 m high on a stone floor, struck in the middle
+    for (name, m, thick, energy) in [("glass", glass, 2, 900.0), ("stone", STONE, 8, 3.0e4), ("brick", BRICK, 8, 3.0e4), ("wood", PLANKS, 4, 6.0e4)] {
+        let mut world = World::with_chunks(IVec3::new(4, 3, 2));
+        world.fill_box(IVec3::ZERO, IVec3::new(128, 8, 64), STONE);
+        world.fill_box(IVec3::new(24, 8, 28), IVec3::new(104, 72, 28 + thick), m);
+        let whole = (80 * 64 * thick) as i64;
+        let floor = if m == STONE { 128 * 8 * 64 } else { 0 };
+        let mut sim = Sim::new(world);
+        sim.submit(Command::Strike { at: Vec3::new(64.0, 40.0, 28.0), dir: Vec3::Z, energy });
+        let (mut fastest, mut slowest_tick, mut most) = (0.0f32, 0.0f32, 0);
+        let mut blows = 0;
+        for k in 0..240 {
+            let t = std::time::Instant::now();
+            sim.step();
+            slowest_tick = slowest_tick.max(t.elapsed().as_secs_f32() * 1000.0);
+            if k > 0 {
+                blows += sim.blows.len();
+            }
+            most = most.max(sim.bodies.len());
+            if k < 12 {
+                // sideways: what is not falling
+                fastest = sim.bodies.iter().map(|b| (b.linvel * Vec3::new(1.0, 0.0, 1.0)).length()).fold(fastest, f32::max);
+            }
+        }
+        let left = sim.world.material_counts().get(&m).copied().unwrap_or(0) as i64;
+        let loose: i64 = sim.bodies.iter().map(|b| b.solid as i64).sum();
+        let lost = whole + floor - left - loose;
+        let moving = sim.bodies.iter().filter(|b| b.linvel.length() > 0.05).count();
+        // cracks one cell wide: little is lost, and the wall is in pieces
+        let (pieces, most_lost) = match name {
+            "glass" => (5, 0.2),
+            "stone" => (3, 0.15),
+            "brick" => (20, 0.25),
+            _ => (0, 0.15),
+        };
+        assert!(most >= pieces && lost > 0 && (lost as f32) < most_lost * whole as f32, "{name}: {most} pieces, {lost} of {whole} lost");
+        // nothing is thrown, nothing goes on knocking, and it comes to rest
+        assert!(fastest < 1.5 && blows <= 8 && moving == 0, "{name}: {fastest} m/s sideways, {blows} hard contacts, {moving} moving");
+        println!("{name}: {most} pieces, {lost} of {whole} cells lost ({:.1} %), fastest sideways at first {fastest:.2} m/s, {moving} still moving, {blows} hard contacts after, slowest tick {slowest_tick:.1} ms", 100.0 * lost as f32 / whole as f32);
+    }
+}

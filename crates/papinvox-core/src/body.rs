@@ -300,7 +300,16 @@ impl Owners {
 impl VoxelBody {
     /// Build from world cells (identity rotation, origin at the cluster's min corner).
     pub fn from_world_cells(id: u64, cells: &[(IVec3, MaterialId)]) -> Self {
+        Self::from_world_cells_on(id, cells, 1)
+    }
+
+    /// [`Self::from_world_cells`] with the body's own grid starting on a
+    /// multiple of `grid` cells: with the resolution for `grid`, its 10 cm
+    /// collider blocks are those of the grid the cells came from, so that
+    /// what a thin crack parted does not overlap as colliders.
+    pub fn from_world_cells_on(id: u64, cells: &[(IVec3, MaterialId)], grid: i32) -> Self {
         let (min, max) = cells.iter().fold((IVec3::MAX, IVec3::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
+        let min = min.div_euclid(IVec3::splat(grid)) * grid;
         let dims = max - min + IVec3::ONE;
         let mut grid = BodyCells::new(dims);
         let mut solid = 0;
@@ -803,7 +812,15 @@ impl VoxelBody {
         self.clone().into_parts_after_carve(removed, motion, next_id)
     }
 
-    pub(crate) fn into_parts_after_carve(mut self, removed: &[(IVec3, MaterialId)], motion: Motion, next_id: &mut u64) -> Vec<VoxelBody> {
+    pub(crate) fn into_parts_after_carve(self, removed: &[(IVec3, MaterialId)], motion: Motion, next_id: &mut u64) -> Vec<VoxelBody> {
+        self.into_parts_on(removed, motion, next_id, 1)
+    }
+
+    /// [`Self::into_parts_after_carve`] with the grid of every part
+    /// starting a multiple of `grid` cells from this body's (see
+    /// [`Self::from_world_cells_on`]).
+    pub(crate) fn into_parts_on(mut self, removed: &[(IVec3, MaterialId)], motion: Motion, next_id: &mut u64, grid: i32) -> Vec<VoxelBody> {
+        let snap = |min: IVec3| min.div_euclid(IVec3::splat(grid)) * grid;
         const DIRS: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
         if self.solid == 0 {
             return vec![];
@@ -918,7 +935,7 @@ impl VoxelBody {
                         (c, m)
                     })
                     .collect();
-                let mut b = Self::from_world_cells(*next_id, &cells);
+                let mut b = Self::from_world_cells_on(*next_id, &cells, grid);
                 *next_id += 1;
                 let offset = b.pos;
                 b.pos = self.pos + self.rot * offset;
@@ -941,19 +958,19 @@ impl VoxelBody {
             parts.insert(0, self);
             return parts;
         }
-        let mut grid = std::mem::take(&mut self.cells);
+        let mut cells_left = std::mem::take(&mut self.cells);
         // Keep the large remainder in its original allocation. Only move the
         // completed fragments out before cropping the remainder.
         let fragments: Vec<_> = done
             .iter()
             .map(|part| {
-                let min = part.iter().fold(IVec3::MAX, |a, &c| a.min(c));
+                let min = snap(part.iter().fold(IVec3::MAX, |a, &c| a.min(c)));
                 let max = part.iter().fold(IVec3::MIN, |a, &c| a.max(c));
-                let local: Vec<_> = part.iter().map(|&c| (c - min, grid.replace(c, AIR))).collect();
+                let local: Vec<_> = part.iter().map(|&c| (c - min, cells_left.replace(c, AIR))).collect();
                 (min, max - min + IVec3::ONE, local)
             })
             .collect();
-        let rest_first = rest.map(|_| grid.solid().first().map_or(0, |&(c, _)| idx(c)));
+        let rest_first = rest.map(|_| cells_left.solid().first().map_or(0, |&(c, _)| idx(c)));
         let mut order: Vec<(usize, usize, Option<usize>)> = done.iter().enumerate().map(|(i, p)| (p.len(), idx(p[0]), Some(i))).collect();
         if let Some(f) = rest_first {
             order.push((self.solid - small, f, None));
@@ -978,7 +995,7 @@ impl VoxelBody {
                     let mut r = vec![AIR; d.x as usize];
                     for z in 0..d.z {
                         for y in 0..d.y {
-                            if !grid.row(y, z, &mut r) {
+                            if !cells_left.row(y, z, &mut r) {
                                 continue;
                             }
                             if let (Some(a), Some(b)) = (r.iter().position(|&m| m != AIR), r.iter().rposition(|&m| m != AIR)) {
@@ -987,8 +1004,9 @@ impl VoxelBody {
                             }
                         }
                     }
+                    let min = snap(min);
                     let nd = max - min + IVec3::ONE;
-                    let g = if min == IVec3::ZERO && nd == d { std::mem::take(&mut grid) } else { grid.crop(min, nd) };
+                    let g = if min == IVec3::ZERO && nd == d { std::mem::take(&mut cells_left) } else { cells_left.crop(min, nd) };
                     (min, Self::from_grid(id, nd, g, n, self.to_world(min.as_vec3()), self.rot))
                 }
             };

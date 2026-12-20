@@ -8,6 +8,22 @@ until then, anything may change between commits.
 
 ### Added
 
+- Every material breaks its own way (simulation rule 9,
+  `material::Fracture`, `impact::Damage::natural`). Glass cracks in
+  spokes that run four times as far as cracks in stone, wander, fork and
+  are joined by rings; brick parts along courses 10 cm high into whole
+  bricks; wood splits along its grain into splinters, and only under a
+  blow that crushes a ball 20 cm across (`impact::SPLIT_FROM_M`); stone
+  breaks into lumps as before; soil only dents. The grain is the way a
+  post or a beam is turned, else the way the wood runs furthest. A
+  registered material says how it breaks with `MaterialDef::breaking`.
+- Breaks are worked out cell by cell at any resolution, with cracks one
+  cell wide: a stone wall struck at 2.5 cm loses 10 % of the cells in
+  reach where it lost 28 %. The pieces keep to the 10 cm collider blocks
+  of what they broke from (`VoxelBody::from_world_cells_on`), so that
+  what a thin crack parted does not overlap and push itself apart.
+- `Command::Strike` / `Engine::strike`: a blow of so many joules at a
+  point, on the land or on a body, without anything having to hit it.
 - Water pushes things (simulation rule 8). Loose bodies stand in the way
   of the water they fill (`Water::obstruct`): a block across a channel
   holds a surge back (138 L past it in 3 s before, 53 L now) and is leant

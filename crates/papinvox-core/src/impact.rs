@@ -14,7 +14,7 @@
 //! Everything here is a pure function of the cells and the hit, so the
 //! simulation stays deterministic and nothing new is kept between ticks.
 
-use crate::material::{blocks_ray, brittle, toughness};
+use crate::material::{blocks_ray, brittle, fracture, toughness, Fracture};
 use crate::world::MaterialId;
 use glam::{IVec3, Vec3};
 
@@ -26,6 +26,9 @@ pub const MAX_CRUSH_M: f32 = 0.5;
 /// than [`MAX_CRACK_M`].
 pub const CRACK_REACH: f32 = 3.0;
 pub const MAX_CRACK_M: f32 = 1.0;
+/// Wood splits along its grain only when the crushed ball is at least
+/// this large, metres; a lighter blow dents it.
+pub const SPLIT_FROM_M: f32 = 0.1;
 
 /// A hard contact as the game sees it: for a thud, dust, a camera shake.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,10 +54,19 @@ pub struct Damage {
     pub spacing: i32,
     /// The toughness the radius was worked out for, J/m³.
     pub toughness: f32,
+    /// The way the material hit breaks; only material that breaks the
+    /// same way cracks with it.
+    pub style: Fracture,
+    /// The way the blow went, a unit vector in the frame of the cells: the
+    /// spokes of shattered glass stand round it.
+    pub axis: Vec3,
+    /// Work the break out cell by cell at any resolution, with cracks one
+    /// cell wide (see [`broken_cells`]).
+    pub fine: bool,
 }
 
 impl Damage {
-    pub const NONE: Self = Self { crush: 0.0, crack: 0.0, spacing: 1, toughness: f32::INFINITY };
+    pub const NONE: Self = Self { crush: 0.0, crack: 0.0, spacing: 1, toughness: f32::INFINITY, style: Fracture::Dent, axis: Vec3::Y, fine: false };
 
     /// What `energy` (J) does to material `m`.
     pub fn of(energy: f32, m: MaterialId) -> Self {
@@ -71,7 +83,33 @@ impl Damage {
         let crack = if brittle(m) { (r * CRACK_REACH).min(MAX_CRACK_M) } else { 0.0 };
         // pieces of 15 to 40 cm, larger for a heavier blow
         let spacing = (r * 1.5).clamp(0.15, 0.4);
-        Self { crush: r / cm, crack: crack / cm, spacing: ((spacing / cm).round() as i32).max(2), toughness: g }
+        let style = if brittle(m) { Fracture::Chunks } else { Fracture::Dent };
+        Self { crush: r / cm, crack: crack / cm, spacing: ((spacing / cm).round() as i32).max(2), toughness: g, style, axis: Vec3::Y, fine: false }
+    }
+
+    /// What `energy` (J) of a blow going along `axis` does to material `m`,
+    /// each material breaking its own way ([`crate::material::fracture`]):
+    /// stone into lumps of 15 to 40 cm, glass in spokes that run four
+    /// times as far, brick along courses 10 cm high, wood in splinters
+    /// 7.5 cm thick along its grain (from [`SPLIT_FROM_M`]).
+    pub fn natural(energy: f32, m: MaterialId, axis: Vec3) -> Self {
+        let d = Self::of(energy, m);
+        if d.is_none() {
+            return d;
+        }
+        let cm = crate::body::cell_m();
+        let r = d.crush * cm;
+        let cells = |metres: f32, least: i32| ((metres / cm).round() as i32).max(least);
+        let style = fracture(m);
+        let (crack, spacing) = match style {
+            Fracture::Dent => (0.0, 2),
+            Fracture::Chunks => ((r * CRACK_REACH).min(MAX_CRACK_M), cells((r * 1.5).clamp(0.15, 0.4), 2)),
+            Fracture::Shatter => ((r * 4.0 * CRACK_REACH).min(3.0 * MAX_CRACK_M), cells((r * 2.0).clamp(0.1, 0.3), 3)),
+            Fracture::Courses => ((r * CRACK_REACH).min(MAX_CRACK_M), cells(0.1, 3)),
+            Fracture::Splinter if r < SPLIT_FROM_M => (0.0, cells(0.075, 3)),
+            Fracture::Splinter => ((r * 2.0 * CRACK_REACH).min(1.5 * MAX_CRACK_M), cells(0.075, 3)),
+        };
+        Self { crack: crack / cm, spacing, style, axis: axis.try_normalize().unwrap_or(Vec3::Y), fine: true, ..d }
     }
 
     pub fn is_none(&self) -> bool {
@@ -116,6 +154,13 @@ fn unit(h: u32) -> f32 {
 /// would leave pieces the colliders cannot tell apart.
 pub fn broken_cells(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3) -> Vec<(IVec3, MaterialId)> {
     let r = crate::res();
+    if d.fine && !d.is_none() {
+        return match d.style {
+            Fracture::Dent | Fracture::Chunks => broken_grid(get, centre, d, seed, lo, hi),
+            Fracture::Shatter => shattered(get, centre, d, seed, lo, hi),
+            _ => broken_along(get, centre, d, seed, lo, hi),
+        };
+    }
     if r <= 1 || d.is_none() {
         return broken_grid(get, centre, d, seed, lo, hi);
     }
@@ -128,7 +173,7 @@ pub fn broken_cells(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage,
         }
         (0..r * r * r).map(|i| get(q * r + IVec3::new(i % r, (i / r) % r, i / (r * r)))).find(|&m| blocks_ray(m)).unwrap_or(m)
     };
-    let coarse = Damage { crush: d.crush / rf, crack: d.crack / rf, spacing: (d.spacing / r).max(2), toughness: d.toughness };
+    let coarse = Damage { crush: d.crush / rf, crack: d.crack / rf, spacing: (d.spacing / r).max(2), ..*d };
     let mut out = vec![];
     for (q, _) in broken_grid(block, centre / rf, &coarse, seed, lo.div_euclid(rv), hi.div_euclid(rv)) {
         for i in 0..r * r * r {
@@ -175,7 +220,10 @@ fn broken_grid(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed
                 for x in 0..size.x {
                     let c = a + IVec3::new(x, y, z);
                     let p = c.as_vec3() + Vec3::splat(0.5);
-                    if (p - centre).length_squared() > limit || c.cmpgt(hi).any() || !brittle(get(c)) {
+                    if (p - centre).length_squared() > limit
+                        || c.cmpgt(hi).any()
+                        || !(if d.fine { fracture(get(c)) == Fracture::Chunks } else { brittle(get(c)) })
+                    {
                         continue;
                     }
                     let g = c.div_euclid(IVec3::splat(s)) - g0;
@@ -235,6 +283,281 @@ fn broken_grid(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed
     out
 }
 
+/// [`broken_cells`] for glass: the crushed ball, and the cracks of
+/// [`Spokes`] in the plane across the grid axis the blow went along most,
+/// cut through as deep as the glass goes.
+fn shattered(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3) -> Vec<(IVec3, MaterialId)> {
+    let mut out = vec![];
+    let reach = d.crush.max(d.crack);
+    let a = (centre - Vec3::splat(reach)).floor().as_ivec3().max(lo);
+    let b = (centre + Vec3::splat(reach)).ceil().as_ivec3().min(hi);
+    if a.cmpgt(b).any() {
+        return out;
+    }
+    let across = d.axis.abs();
+    let w = if across.x > across.y && across.x > across.z {
+        0
+    } else if across.y >= across.z {
+        1
+    } else {
+        2
+    };
+    let (u, v) = ((w + 1) % 3, (w + 2) % 3);
+    let spokes = Spokes::new(d, seed);
+    let (crush2, crack2) = (d.crush * d.crush, d.crack * d.crack);
+    // the crushed ball of the softest material reaches this far
+    let ball2 = crush2 * (1.25 * 1.15) * (1.25 * 1.15);
+    for cv in a[v]..=b[v] {
+        for cu in a[u]..=b[u] {
+            let flat = glam::Vec2::new(cu as f32 + 0.5 - centre[u], cv as f32 + 0.5 - centre[v]);
+            let flat2 = flat.length_squared();
+            let crack = flat2 <= crack2 && spokes.on_crack(flat);
+            if !crack && flat2 > ball2 {
+                continue;
+            }
+            for cw in a[w]..=b[w] {
+                let mut c = IVec3::ZERO;
+                (c[u], c[v], c[w]) = (cu, cv, cw);
+                let deep = cw as f32 + 0.5 - centre[w];
+                let dist2 = flat2 + deep * deep;
+                if dist2 > crush2.max(crack2) {
+                    continue;
+                }
+                let m = get(c);
+                let g = toughness(m);
+                if !blocks_ray(m) || !g.is_finite() {
+                    continue;
+                }
+                let k = (d.toughness / g).cbrt().min(1.25) * (0.85 + 0.3 * unit(hash3(seed ^ 0x51ed, c)));
+                if dist2 <= crush2 * k * k || (crack && dist2 <= crack2 && fracture(m) == Fracture::Shatter) {
+                    out.push((c, m));
+                }
+            }
+        }
+    }
+    out.sort_unstable_by_key(|c| (c.0.z, c.0.y, c.0.x));
+    out
+}
+
+/// [`broken_cells`] for what breaks along the lines it was built on: the
+/// joints of brick, the grain of wood.
+fn broken_along(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3) -> Vec<(IVec3, MaterialId)> {
+    let mut out = vec![];
+    let reach = d.crush.max(d.crack);
+    let a = (centre - Vec3::splat(reach)).floor().as_ivec3().max(lo);
+    let b = (centre + Vec3::splat(reach)).ceil().as_ivec3().min(hi);
+    if a.cmpgt(b).any() {
+        return out;
+    }
+    let s = d.spacing.max(2);
+    let grain = if d.style == Fracture::Splinter { grain(&get, centre, a, b) } else { 1 };
+    let (crush2, crack2) = (d.crush * d.crush, d.crack * d.crack);
+    // the crushed ball of the softest material reaches this far
+    let ball2 = crush2 * (1.25 * 1.15) * (1.25 * 1.15);
+    let (u, v) = ((grain + 1) % 3, (grain + 2) % 3);
+    let wide = d.crush * 1.5 + s as f32;
+    for z in a.z..=b.z {
+        for y in a.y..=b.y {
+            for x in a.x..=b.x {
+                let c = IVec3::new(x, y, z);
+                let off = c.as_vec3() + Vec3::splat(0.5) - centre;
+                let dist2 = off.length_squared();
+                if dist2 > crush2.max(crack2) {
+                    continue;
+                }
+                // (crushed across the grain and how far along, on a line it parts along)
+                let (crushed, parted) = if d.style == Fracture::Courses {
+                    // blocks two courses long, every other course half a block on
+                    let shift = c.y.div_euclid(s).rem_euclid(2) * s;
+                    let joint = (c.y + 1).rem_euclid(s) == 0 || (c.x + shift + 1).rem_euclid(2 * s) == 0 || (c.z + shift + 1).rem_euclid(2 * s) == 0;
+                    (dist2 <= ball2, joint && dist2 <= crack2)
+                } else {
+                    // splinters: columns along the grain, each of its own length
+                    let row = c[v].div_euclid(s);
+                    let shift = (hash3(seed ^ 0x6a09, IVec3::new(row, 0, 0)) % s as u32) as i32;
+                    let column = IVec3::new((c[u] + shift).div_euclid(s), row, 7);
+                    let long = unit(hash3(seed ^ 0x3c6e, column));
+                    let (along, across2) = (off[grain].abs(), off[u] * off[u] + off[v] * off[v]);
+                    // every other face between two columns splits
+                    let face = |side: i32| unit(hash3(seed ^ 0x1f83, IVec3::new(column.x, row, side))) < 0.5;
+                    let split = ((c[u] + shift + 1).rem_euclid(s) == 0 && face(1)) || ((c[v] + 1).rem_euclid(s) == 0 && face(2));
+                    (
+                        across2 <= ball2 && along <= d.crush * 1.25 * 1.15 * (0.5 + 2.0 * long),
+                        split && across2 <= wide * wide && along <= d.crack * (0.35 + 0.65 * long),
+                    )
+                };
+                if !crushed && !parted {
+                    continue;
+                }
+                let m = get(c);
+                let g = toughness(m);
+                if !blocks_ray(m) || !g.is_finite() {
+                    continue;
+                }
+                let k = (d.toughness / g).cbrt().min(1.25) * (0.85 + 0.3 * unit(hash3(seed ^ 0x51ed, c)));
+                let same = fracture(m) == d.style;
+                let crushed = crushed
+                    && if same && d.style == Fracture::Splinter {
+                        let long = {
+                            let row = c[v].div_euclid(s);
+                            let shift = (hash3(seed ^ 0x6a09, IVec3::new(row, 0, 0)) % s as u32) as i32;
+                            unit(hash3(seed ^ 0x3c6e, IVec3::new((c[u] + shift).div_euclid(s), row, 7)))
+                        };
+                        off[u] * off[u] + off[v] * off[v] <= crush2 * k * k && off[grain].abs() <= d.crush * k * (0.5 + 2.0 * long)
+                    } else {
+                        dist2 <= crush2 * k * k
+                    };
+                if crushed || (parted && same) {
+                    out.push((c, m));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The grain of the wood round `centre`, an axis (0, 1 or 2): the way a
+/// post or a beam is turned, else the way the wood runs furthest, lying
+/// rather than upright unless it is half as tall again as it is long
+/// (boards are laid lying, trunks stand). Upright when nothing tells.
+fn grain(get: &impl Fn(IVec3) -> MaterialId, centre: Vec3, a: IVec3, b: IVec3) -> usize {
+    let wood = |c: IVec3| c.cmpge(a).all() && c.cmple(b).all() && fracture(get(c)) == Fracture::Splinter;
+    let c0 = centre.floor().as_ivec3();
+    // the nearest wood to the blow
+    let mut start = None;
+    'find: for reach in 0..=3 {
+        for i in 0..27 {
+            let c = c0 + IVec3::new(i % 3 - 1, (i / 3) % 3 - 1, i / 9 - 1) * reach;
+            if wood(c) {
+                start = Some(c);
+                break 'find;
+            }
+        }
+    }
+    let Some(start) = start else { return 1 };
+    match get(start) {
+        crate::material::ids::POST => return 1,
+        crate::material::ids::BEAM_X => return 0,
+        crate::material::ids::BEAM_Z => return 2,
+        _ => {}
+    }
+    let run = |axis: usize| {
+        let mut n = 0;
+        for dir in [1, -1] {
+            let mut c = start;
+            loop {
+                c[axis] += dir;
+                if !wood(c) {
+                    break;
+                }
+                n += 1;
+            }
+        }
+        n
+    };
+    let (x, y, z) = (run(0), run(1), run(2));
+    if 2 * y >= 3 * x.max(z) {
+        1
+    } else if x >= z {
+        0
+    } else {
+        2
+    }
+}
+
+/// The cracks of shattered glass in the plane across the blow: spokes out
+/// from it that wander and fork, and rings between neighbouring spokes.
+struct Spokes {
+    /// Crack segments in the plane, cells from the blow.
+    lines: Vec<(glam::Vec2, glam::Vec2)>,
+    /// The segments near each square of `cell` cells, `side` squares a side.
+    near: Vec<Vec<u32>>,
+    cell: f32,
+    side: i32,
+}
+
+impl Spokes {
+    fn new(d: &Damage, seed: u32) -> Self {
+        use glam::Vec2;
+        let step = d.spacing.max(2) as f32;
+        let mut n = 0u32;
+        let mut rnd = || {
+            n += 1;
+            unit(crate::rng::hash2(seed ^ 0x5bd1, n as i32, 0x2f))
+        };
+        let mut lines = vec![];
+        let count = 6 + (rnd() * 4.0) as usize;
+        let turn = std::f32::consts::TAU / count as f32;
+        // cracks still to run: from, heading, length, how often forked
+        let mut ahead: Vec<(Vec2, f32, f32, u8)> =
+            (0..count).map(|i| (Vec2::ZERO, (i as f32 + (rnd() - 0.5) * 0.6) * turn, d.crack * (0.55 + 0.45 * rnd()), 0)).collect();
+        ahead.reverse();
+        let mut main: Vec<Vec<Vec2>> = vec![];
+        while let Some((from, mut heading, length, forked)) = ahead.pop() {
+            let mut points = vec![from];
+            let mut gone = 0.0;
+            while gone < length {
+                let last = *points.last().expect("a point");
+                // it wanders, and now and then a crack forks off it
+                heading += (rnd() - 0.5) * 0.5;
+                let next = last + Vec2::from_angle(heading) * step;
+                lines.push((last, next));
+                points.push(next);
+                gone += step;
+                let left = length - gone;
+                if forked < 2 && points.len() > 2 && left > step && rnd() < 0.4 {
+                    let aside = if rnd() < 0.5 { 1.0 } else { -1.0 } * (0.4 + 0.4 * rnd());
+                    ahead.push((next, heading + aside, left * (0.5 + 0.5 * rnd()), forked + 1));
+                }
+            }
+            if forked == 0 {
+                main.push(points);
+            }
+        }
+        // rings: here and there a crack from one spoke across to the next
+        for i in 0..count {
+            let (p, q) = (&main[i], &main[(i + 1) % count]);
+            for k in 2..p.len().min(q.len()) {
+                if rnd() < 0.3 {
+                    lines.push((p[k], q[k]));
+                }
+            }
+        }
+        let cell = step * 2.0;
+        let half = (d.crack * 1.5 / cell).ceil() as i32 + 2;
+        let side = 2 * half;
+        let mut near = vec![vec![]; (side * side) as usize];
+        for (i, (p, q)) in lines.iter().enumerate() {
+            let lo = ((p.min(*q) - Vec2::splat(1.0)) / cell).floor().as_ivec2() + half;
+            let hi = ((p.max(*q) + Vec2::splat(1.0)) / cell).floor().as_ivec2() + half;
+            for y in lo.y.max(0)..=hi.y.min(side - 1) {
+                for x in lo.x.max(0)..=hi.x.min(side - 1) {
+                    near[(x + side * y) as usize].push(i as u32);
+                }
+            }
+        }
+        Self { lines, near, cell, side }
+    }
+
+    /// Is the cell whose middle is `p` cells from the blow on a crack? The
+    /// cells of a crack touch at least corner to corner, so that no face
+    /// of a cell leads across it.
+    fn on_crack(&self, p: glam::Vec2) -> bool {
+        let q = (p / self.cell).floor().as_ivec2() + self.side / 2;
+        if q.cmplt(glam::IVec2::ZERO).any() || q.cmpge(glam::IVec2::splat(self.side)).any() {
+            return false;
+        }
+        self.near[(q.x + self.side * q.y) as usize].iter().any(|&i| {
+            let (a, b) = self.lines[i as usize];
+            let length = (b - a).length().max(1e-3);
+            let dir = (b - a) / length;
+            let along = (p - a).dot(dir);
+            // a little past both ends, so that it meets the next piece
+            (-0.75..=length + 0.75).contains(&along) && (p - a).perp_dot(dir).abs() <= 0.5 * dir.abs().max_element() + 0.01
+        })
+    }
+}
+
 impl crate::body::VoxelBody {
     /// The material of the solid cell nearest to the world point `at`
     /// (cells), looking `reach` cells each way.
@@ -260,6 +583,7 @@ impl crate::body::VoxelBody {
     /// for [`crate::body::VoxelBody::rebuild_after_carve`].
     pub fn shatter(&mut self, centre: Vec3, d: &Damage, seed: u32) -> Vec<(IVec3, MaterialId)> {
         let local = self.to_local(centre);
+        let d = &Damage { axis: self.rot.inverse() * d.axis, ..*d };
         let gone = broken_cells(|c| self.get(c), local, d, seed, IVec3::ZERO, self.dims - IVec3::ONE);
         for &(c, _) in &gone {
             self.cells.set(c, crate::world::AIR);
@@ -295,7 +619,7 @@ mod tests {
 
     #[test]
     fn cracks_cut_a_solid_block_into_separate_pieces() {
-        let d = Damage { crush: 1.0, crack: 12.0, spacing: 6, toughness: toughness(STONE) };
+        let d = Damage { crush: 1.0, crack: 12.0, spacing: 6, toughness: toughness(STONE), ..Damage::of(1e5, STONE) };
         let (lo, hi) = (IVec3::ZERO, IVec3::splat(23));
         let centre = Vec3::splat(12.0);
         let gone = broken_cells(|_| STONE, centre, &d, 7, lo, hi);
@@ -319,7 +643,7 @@ mod tests {
 
     #[test]
     fn wood_in_the_way_of_a_crack_is_left_whole() {
-        let d = Damage { crush: 0.0001, crack: 10.0, spacing: 5, toughness: toughness(STONE) };
+        let d = Damage { crush: 0.0001, crack: 10.0, spacing: 5, toughness: toughness(STONE), ..Damage::of(1e5, STONE) };
         let gone = broken_cells(|c| if c.x < 8 { PLANKS } else { STONE }, Vec3::new(8.0, 8.0, 8.0), &d, 3, IVec3::ZERO, IVec3::splat(15));
         assert!(gone.iter().any(|c| c.1 == STONE));
         assert!(gone.iter().all(|c| c.1 != PLANKS || (c.0.as_vec3() + Vec3::splat(0.5) - Vec3::splat(8.0)).length() < 1.0));
@@ -423,6 +747,132 @@ mod tests {
         let (a, b) = (drop_block(STONE, 6, 110), drop_block(STONE, 6, 110));
         assert_eq!(a.digest(), b.digest());
         assert_eq!(a.bodies.len(), b.bodies.len());
+    }
+
+    /// What is left of a box of `m` after a blow, as separate parts.
+    fn parts_left(m: MaterialId, size: IVec3, gone: &[(IVec3, MaterialId)]) -> Vec<Vec<(IVec3, MaterialId)>> {
+        let cells: Vec<(IVec3, MaterialId)> = (0..size.x * size.y * size.z)
+            .map(|i| IVec3::new(i % size.x, (i / size.x) % size.y, i / (size.x * size.y)))
+            .filter(|c| gone.binary_search_by_key(&(c.z, c.y, c.x), |g| (g.0.z, g.0.y, g.0.x)).is_err())
+            .map(|c| (c, m))
+            .collect();
+        crate::body::VoxelBody::from_world_cells(1, &cells).components()
+    }
+
+    #[test]
+    fn brick_parts_along_its_courses_into_whole_bricks() {
+        assert_eq!(fracture(BRICK), Fracture::Courses);
+        let size = IVec3::new(60, 36, 6);
+        let centre = Vec3::new(30.0, 18.0, 3.0);
+        let d = Damage { crush: 4.0, crack: 16.0, spacing: 4, ..Damage::natural(4.0e4, BRICK, Vec3::Z) };
+        assert_eq!(d.style, Fracture::Courses);
+        let s = d.spacing;
+        let gone = broken_cells(|_| BRICK, centre, &d, 5, IVec3::ZERO, size - 1);
+        // away from the crushed middle only joints went
+        let reach = (d.crush * 1.5 + 1.0) * (d.crush * 1.5 + 1.0);
+        let joints: Vec<_> = gone.iter().filter(|c| (c.0.as_vec3() + 0.5 - centre).length_squared() > reach).collect();
+        assert!(joints.len() > 100, "{} joint cells", joints.len());
+        for (c, _) in &joints {
+            let shift = (c.y / s % 2) * s;
+            assert!((c.y + 1) % s == 0 || (c.x + shift + 1) % (2 * s) == 0 || (c.z + shift + 1) % (2 * s) == 0, "{c} is in a brick");
+        }
+        // the upright joints of one course stand over the middle of the bricks below
+        let upright =
+            |row: i32| -> std::collections::BTreeSet<i32> { joints.iter().filter(|c| c.0.y == row * s && c.0.z == 1).map(|c| (c.0.x + 1) % (2 * s)).collect() };
+        let rows = (centre.y as i32) / s;
+        let (here, above) = (upright(rows), upright(rows + 1));
+        assert!(here.len() == 1 && above.len() == 1 && (here.first().unwrap() - above.first().unwrap()).rem_euclid(2 * s) == s, "{here:?} {above:?}");
+        // what came loose is bricks: no part larger than one
+        let parts = parts_left(BRICK, size, &gone);
+        let bricks = parts.iter().filter(|p| p.len() <= ((s - 1) * (2 * s - 1) * (2 * s - 1)) as usize).count();
+        assert!(bricks >= 8 && parts.len() <= bricks + 2, "{bricks} bricks of {} parts", parts.len());
+        println!("brick: course {s} cells, {} joint cells, {bricks} bricks loose", joints.len());
+    }
+
+    #[test]
+    fn wood_splits_along_its_grain_whichever_way_it_lies() {
+        assert_eq!(fracture(PLANKS), Fracture::Splinter);
+        assert_eq!(fracture(LEAVES), Fracture::Dent);
+        // a wall of boards a little taller than wide splits lying, a post upright
+        let wall = |m: MaterialId| grain(&|_| m, Vec3::new(20.0, 22.0, 2.0), IVec3::ZERO, IVec3::new(39, 43, 3));
+        assert_eq!((wall(PLANKS), wall(POST), wall(BEAM_Z)), (0, 1, 2));
+        for axis in 0..3 {
+            let mut size = IVec3::splat(9);
+            size[axis] = 80;
+            let centre = size.as_vec3() * 0.5;
+            let mut blow = Vec3::ZERO;
+            blow[(axis + 1) % 3] = 1.0;
+            let light = Damage::natural(3000.0, PLANKS, blow);
+            assert!(light.crush > 0.0 && light.crack == 0.0, "a light blow only dents: {light:?}");
+            let d = Damage { crush: 7.0, crack: 40.0, spacing: 3, ..Damage::natural(1.0e5, PLANKS, blow) };
+            assert!(d.style == Fracture::Splinter && Damage::natural(1.0e5, PLANKS, blow).crack > 0.0);
+            let gone = broken_cells(|_| PLANKS, centre, &d, 3, IVec3::ZERO, size - 1);
+            let along = gone.iter().map(|c| (c.0.as_vec3() + 0.5 - centre)[axis].abs()).fold(0.0, f32::max);
+            assert!(along > 4.0 * d.crush && along <= d.crack + 1.0, "axis {axis}: splits run {along}, crush {}", d.crush);
+            // the splits are sheets along the grain: beyond the crushed
+            // middle a cell that went has gone neighbours up and down the grain
+            let mut step = IVec3::ZERO;
+            step[axis] = 1;
+            let has = |c: IVec3| gone.binary_search_by_key(&(c.z, c.y, c.x), |g| (g.0.z, g.0.y, g.0.x)).is_ok();
+            let outer: Vec<IVec3> = gone.iter().map(|c| c.0).filter(|c| (c.as_vec3() + 0.5 - centre)[axis].abs() > 3.0 * d.crush).collect();
+            let runs = outer.iter().filter(|&&c| has(c + step) || has(c - step)).count();
+            assert!(outer.len() > 20 && runs * 10 >= outer.len() * 9, "axis {axis}: {runs} of {} in runs", outer.len());
+            // the beam is broken through, its ends ragged
+            let parts = parts_left(PLANKS, size, &gone);
+            let big: Vec<_> = parts.iter().filter(|p| p.len() > 800).collect();
+            assert_eq!(big.len(), 2, "axis {axis}: {:?}", parts.iter().map(|p| p.len()).collect::<Vec<_>>());
+            let ends: std::collections::BTreeSet<i32> = big[0].iter().map(|c| c.0[axis]).filter(|&v| (v as f32 - centre[axis]).abs() < d.crack).collect();
+            assert!(ends.len() > 3, "axis {axis}: a clean cut");
+            if axis == 0 {
+                println!("wood: crush {:.1}, splits run {along:.1} cells, parts {:?}", d.crush, parts.iter().map(|p| p.len()).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn stone_breaks_into_lumps_as_before_and_soil_only_dents() {
+        let d = Damage::natural(5000.0, STONE, Vec3::Y);
+        assert_eq!(Damage { fine: false, ..d }, Damage::of(5000.0, STONE));
+        let cells = |d: &Damage| broken_cells(|_| STONE, Vec3::splat(12.0), d, 7, IVec3::ZERO, IVec3::splat(23));
+        assert_eq!(cells(&d), cells(&Damage::of(5000.0, STONE)));
+        let soil = Damage::natural(5000.0, DIRT, Vec3::Y);
+        assert!(soil.crush > 0.0 && soil.crack == 0.0, "{soil:?}");
+    }
+
+    #[test]
+    fn a_strike_breaks_the_land_or_the_body_it_lands_on_and_is_in_the_log() {
+        use crate::sim::Command;
+        // the land, with no body about
+        let mut sim = Sim::new(floor());
+        sim.submit(Command::Strike { at: Vec3::new(20.0, 4.0, 44.0), dir: Vec3::NEG_Y, energy: 4.0e4 });
+        sim.step();
+        assert!(sim.blows.len() == 1 && sim.blows[0].broken > 20, "{:?}", sim.blows);
+        let id = sim.spawn_body(block(STONE, IVec3::new(8, 4, 8), IVec3::new(10, 10, 10)));
+        for _ in 0..30 {
+            sim.step();
+        }
+        // the land beside a body
+        sim.submit(Command::Strike { at: Vec3::new(40.0, 4.0, 40.0), dir: Vec3::NEG_Y, energy: 4.0e4 });
+        sim.step();
+        assert_eq!(sim.blows.len(), 1);
+        assert!(sim.blows[0].broken > 20 && sim.blows[0].material == STONE, "{:?}", sim.blows);
+        assert!(sim.world.material_counts()[&STONE] < 64 * 64 * 4);
+        assert_eq!(sim.bodies.iter().filter(|b| b.id == id).map(|b| b.solid).sum::<usize>(), 1000);
+        // the body
+        sim.submit(Command::Strike { at: Vec3::new(13.0, 14.0, 13.0), dir: Vec3::NEG_Y, energy: 4.0e4 });
+        sim.step();
+        assert!(sim.bodies.len() > 1 && sim.bodies.iter().map(|b| b.solid).sum::<usize>() < 1000, "{} bodies", sim.bodies.len());
+        // a tap leaves no mark, and the old rule knows no strikes
+        for _ in 0..120 {
+            sim.step();
+        }
+        let before = sim.world.material_counts()[&STONE];
+        sim.submit(Command::Strike { at: Vec3::new(50.0, 4.0, 20.0), dir: Vec3::NEG_Y, energy: 20.0 });
+        sim.step();
+        sim.support_rev = 8;
+        sim.submit(Command::Strike { at: Vec3::new(50.0, 4.0, 20.0), dir: Vec3::NEG_Y, energy: 4.0e4 });
+        sim.step();
+        assert_eq!(sim.world.material_counts()[&STONE], before);
     }
 
     #[test]

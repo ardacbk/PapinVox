@@ -7,7 +7,7 @@
 //! work everywhere the built-in ones do (editing, support, bodies, the
 //! renderer, appearance recipes, saves).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::RwLock;
 
 use crate::world::MaterialId;
@@ -212,6 +212,26 @@ pub struct MaterialDef {
     pub finish: Finish,
     /// Height of the flame on it, metres (see [`Material::flame`]).
     pub flame: f32,
+    /// How it breaks under a hard blow; None for what follows from the
+    /// rest (see [`fracture`]).
+    pub fracture: Option<Fracture>,
+}
+
+/// How a material gives way under a hard blow (see [`crate::impact`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fracture {
+    /// It is crushed where it is hit and keeps its shape around that:
+    /// soil, sand.
+    Dent,
+    /// It cracks into lumps around the blow: stone.
+    Chunks,
+    /// Cracks run out from the blow like the spokes of a wheel, fork and
+    /// are joined by rings: glass.
+    Shatter,
+    /// It parts along its joints into the blocks it was laid of: brick.
+    Courses,
+    /// It splits along its grain into splinters: wood.
+    Splinter,
 }
 
 impl MaterialDef {
@@ -229,7 +249,13 @@ impl MaterialDef {
             burn: 0.0,
             finish: Finish::Matte,
             flame: 0.0,
+            fracture: None,
         }
+    }
+
+    /// The same, breaking this way under a hard blow.
+    pub fn breaking(self, fracture: Fracture) -> Self {
+        Self { fracture: Some(fracture), ..self }
     }
 
     /// The same, giving off light of this linear RGB radiance.
@@ -263,6 +289,9 @@ static CUSTOM_FOLIAGE: [AtomicU64; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64
     [const { AtomicU64::new(0) }; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64];
 /// The registered materials that are glass, one bit per id from FIRST_CUSTOM.
 static CUSTOM_GLASS: [AtomicU64; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64] = [const { AtomicU64::new(0) }; (MATERIAL_LIMIT - FIRST_CUSTOM as usize) / 64];
+/// How the registered materials break: 0 for what follows from the rest,
+/// else 1 + the [`Fracture`].
+static CUSTOM_FRACTURE: [AtomicU8; MATERIAL_LIMIT - FIRST_CUSTOM as usize] = [const { AtomicU8::new(0) }; MATERIAL_LIMIT - FIRST_CUSTOM as usize];
 /// Hardness of the registered materials (f32 bits of hardness + 1, so 0 means unset).
 static CUSTOM_HARDNESS: [AtomicU32; MATERIAL_LIMIT - FIRST_CUSTOM as usize] = [const { AtomicU32::new(0) }; MATERIAL_LIMIT - FIRST_CUSTOM as usize];
 /// Burn times of the registered materials (f32 bits).
@@ -317,6 +346,7 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
     if matches!(def.finish, Finish::Glass { .. }) {
         CUSTOM_GLASS[slot / 64].fetch_or(1 << (slot % 64), Ordering::Relaxed);
     }
+    CUSTOM_FRACTURE[slot].store(def.fracture.map_or(0, |f| 1 + f as u8), Ordering::Relaxed);
     CUSTOM_DENSITY[slot].store(def.density.to_bits(), Ordering::Relaxed);
     CUSTOM_HARDNESS[slot].store((def.hardness + 1.0).to_bits(), Ordering::Relaxed);
     CUSTOM_BURN[slot].store(def.burn.to_bits(), Ordering::Relaxed);
@@ -429,6 +459,39 @@ pub fn brittle(m: MaterialId) -> bool {
         }
     }
     blocks_ray(m) && burn(m) == 0.0 && !is_foliage(m) && (0.45..0.999).contains(&hardness(m))
+}
+
+/// How this material breaks under a hard blow: as it was registered
+/// ([`MaterialDef::breaking`]), else glass shatters, wood (what burns and
+/// is no foliage) splinters, brick parts along its courses, other
+/// [`brittle`] material breaks into lumps and the rest only dents.
+pub fn fracture(m: MaterialId) -> Fracture {
+    if !toughness(m).is_finite() {
+        return Fracture::Dent;
+    }
+    if m >= FIRST_CUSTOM {
+        let slot = (m - FIRST_CUSTOM) as usize;
+        match CUSTOM_FRACTURE.get(slot).map_or(0, |f| f.load(Ordering::Relaxed)) {
+            0 => {}
+            1 => return Fracture::Dent,
+            2 => return Fracture::Chunks,
+            3 => return Fracture::Shatter,
+            4 => return Fracture::Courses,
+            _ => return Fracture::Splinter,
+        }
+        if CUSTOM_GLASS.get(slot / 64).is_some_and(|w| w.load(Ordering::Relaxed) & (1 << (slot % 64)) != 0) {
+            return Fracture::Shatter;
+        }
+    }
+    if burn(m) > 0.0 && !is_foliage(m) {
+        Fracture::Splinter
+    } else if m == ids::BRICK {
+        Fracture::Courses
+    } else if brittle(m) {
+        Fracture::Chunks
+    } else {
+        Fracture::Dent
+    }
 }
 
 /// What a brick scan looks for in a material (see [`crate::lights`]): light,

@@ -890,6 +890,13 @@ impl Engine {
         self.sim.submit(Command::Join { kind: kind as u8, a, b, length, axis, strength: strength_n });
     }
 
+    /// Deal a blow of `energy` J at the point `at` (global cells) going
+    /// along `dir` on the next tick: the body or the land there breaks the
+    /// way its material does (see [`papinvox_core::impact`]).
+    pub fn strike(&mut self, at: Vec3, dir: Vec3, energy: f32) {
+        self.sim.submit(Command::Strike { at, dir, energy });
+    }
+
     /// Cut joint `joint` (an id of [`Sim::joints`]) on the next tick.
     pub fn unjoin(&mut self, joint: u64) {
         self.sim.submit(Command::Unjoin { joint });
@@ -1134,6 +1141,7 @@ impl Engine {
                 | Command::Stamp { op_id, .. } => Some(op_id),
                 Command::Push { .. }
                 | Command::Pull { .. }
+                | Command::Strike { .. }
                 | Command::Hold { .. }
                 | Command::Join { .. }
                 | Command::Unjoin { .. }
