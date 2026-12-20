@@ -66,6 +66,7 @@ const K_SNOW: u32 = 8u;
 const K_BANK: u32 = 7u;
 const K_SPARK: u32 = 9u;
 const K_SMOKE: u32 = 10u;
+const K_STEAM: u32 = 11u;
 const MAT_GRASS: u32 = 3u;
 // palette w: material flags (papinvox_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
 
@@ -119,6 +120,10 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     p.vel = v;
     p.life = mix(e.life0, e.life1, rnd(&s));
     p.info = (e.info & 0xFFFFu) | ((s >> 16u) << 16u);
+    if (kind_of(p.info) == K_SMOKE || kind_of(p.info) == K_STEAM) {
+        // Vapour has no solid material. Store its initial lifetime instead.
+        p.info = (p.info & ~0xFF00u) | (u32(clamp(p.life * 60.0, 1.0, 255.0)) << 8u);
+    }
     // Reject sheltered spawns once, including inside a building. Drifting
     // flakes subsequently use only a point lookup for ground contact.
     if (kind_of(p.info) == K_SNOW) {
@@ -294,7 +299,7 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         dead = dot(p.vel, p.vel) > 0.0 && blocks_ray(world_mat(p.pos));
     }
     // (what rises from a fire, in the wind that bends the flames)
-    if (!dead && (k == K_SPARK || k == K_SMOKE)) {
+    if (!dead && (k == K_SPARK || k == K_SMOKE || k == K_STEAM)) {
         let wind = vec3<f32>(P.sway.z, 0.0, P.sway.w) * ((0.12 + 0.5 * P.sway.y) * cpm);
         let ph = t * (2.2 + 3.0 * shade) + f32(seed) * 0.37;
         let curl = vec3<f32>(sin(ph), 0.35 * sin(ph * 1.7), cos(ph * 1.21));
@@ -303,8 +308,8 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
             p.vel += (wind + vec3<f32>(0.0, 0.55 * cpm, 0.0) - p.vel) * min(1.3 * dt, 1.0);
             p.pos += (p.vel + curl * (0.22 * cpm)) * dt;
         } else {
-            p.vel += (wind * 1.4 + vec3<f32>(0.0, 0.32 * cpm, 0.0) - p.vel) * min(0.8 * dt, 1.0);
-            p.pos += (p.vel + curl * (0.07 * cpm)) * dt;
+            p.vel += (wind * 1.4 + vec3<f32>(0.0, 0.65 * cpm, 0.0) - p.vel) * min(0.8 * dt, 1.0);
+            p.pos += (p.vel + curl * (0.14 * cpm)) * dt;
         }
         let m = world_mat(p.pos);
         dead = m == MAT_WATER || blocks_ray(m);
@@ -315,6 +320,11 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     particles[i] = p;
+    if (k == K_SMOKE || k == K_STEAM) {
+        let slot = atomicAdd(&draw_args[17], 1u);
+        alive[F.b.w - 1u - slot] = i;
+        return;
+    }
     let slot = atomicAdd(&draw_args[1], 1u);
     alive[slot] = i;
 }

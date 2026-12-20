@@ -108,7 +108,7 @@ const K_LEAF: u32 = 6u;
 const K_SNOW: u32 = 8u;
 const K_BANK: u32 = 7u;
 const K_SPARK: u32 = 9u;
-const K_SMOKE: u32 = 10u;
+const K_STEAM: u32 = 11u;
 const MAT_DIRT: u32 = 2u;
 const MAT_GRASS: u32 = 3u;
 
@@ -146,57 +146,41 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let shade = f32((p.info >> 16u) & 0xFFu) / 255.0;
     // snapped to a grid of its own size: the voxel look
     let c = floor(p.pos / size) * size + vec3<f32>(size * 0.5);
-    var half = vec3<f32>(0.5 * size);
-    if (kind == K_RAIN) {
-        // a thin streak, as long as the drop falls in 1/25 s
-        half = vec3<f32>(0.3 * size, max(length(p.vel) * 0.04, 3.0 * size) * 0.5, 0.3 * size);
-    }
+    // One cube per particle. Rain, debris, leaves and surface foam
+    // keep the same edge length along all three local axes.
     var center = c;
-    var offset = corner * half;
-    if (kind == K_DEBRIS || kind == K_MOTE || kind == K_SPRAY) {
+    var scale = size;
+    if kind == K_SPRAY || kind == K_DEBRIS || kind == K_MOTE {
         center = p.pos;
-        offset *= smoothstep(0.0, 0.22, p.life);
+        scale *= smoothstep(0.0, 0.22, p.life);
     }
-    if (kind == K_FOAM || kind == K_BUBBLE) {
-        // Flecks drift continuously, then break up before disappearing.
+    if kind == K_FOAM || kind == K_BUBBLE {
         center = p.pos;
-        offset *= (0.64 + 0.45 * shade) * smoothstep(0.0, 0.38, p.life);
-        if (kind == K_FOAM) { offset.y *= 0.52; }
+        scale *= (0.64 + 0.45 * shade) * smoothstep(0.0, 0.38, p.life);
     }
-    if (kind == K_BANK) {
+    if kind == K_BANK {
         center = p.pos;
-        offset *= vec3<f32>(1.06, 1.32, 1.06) * smoothstep(0.0, 0.07, p.life);
+        scale *= smoothstep(0.0, 0.07, p.life);
     }
-    if (kind == K_SPARK) {
-        // a fleck of ember that burns out, a little longer the faster it flies
+    if kind == K_SPARK {
         center = p.pos;
-        offset *= (0.35 + 0.45 * shade) * smoothstep(0.0, 0.35, p.life);
+        scale *= (0.35 + 0.45 * shade) * smoothstep(0.0, 0.35, p.life);
     }
-    if (kind == K_SMOKE) {
-        // a puff: swells as it leaves the flame, then thins away to nothing
-        center = p.pos;
-        offset *= (0.5 + 0.8 * shade) * smoothstep(0.0, 1.1, p.life);
-    }
-    if (kind == K_DEBRIS) {
-        let angle = shade * 6.28 + p.life * (4.0 + 9.0 * shade);
-        let cs = cos(angle);
-        let sn = sin(angle);
-        offset *= vec3<f32>(1.0 + shade, 0.38 + shade * 0.5, 0.8);
-        offset = vec3<f32>(cs * offset.x - sn * offset.y, sn * offset.x + cs * offset.y, offset.z);
-        n = vec3<f32>(cs * n.x - sn * n.y, sn * n.x + cs * n.y, n.z);
-    }
-    if (kind == K_SNOW) {
+    if kind == K_SNOW {
         center = p.pos;
         let dist = length(center - P.cam_pos.xyz) / (10.0 * f32(P.resolution.w));
-        offset *= (0.40 + shade * 0.60) * smoothstep(0.0,0.55,p.life) * smoothstep(0.28,1.15,dist) * min(1.0,0.013 * dist * 10.0 * f32(P.resolution.w) / size);
+        scale *= (0.40 + shade * 0.60) * smoothstep(0.0,0.55,p.life) * smoothstep(0.28,1.15,dist) * min(1.0,0.013 * dist * 10.0 * f32(P.resolution.w) / size);
     }
-    if (kind == K_LEAF) {
+    if kind == K_LEAF {
         center = p.pos;
-        let local = offset * vec3<f32>(1.0, 0.22, 0.65) * smoothstep(0.0, 0.55, p.life);
-        let angle = P.sun_dir.w * 3.0 + shade * 6.28;
+        scale *= smoothstep(0.0, 0.55, p.life);
+    }
+    var offset = corner * (0.5 * scale);
+    if kind == K_DEBRIS || kind == K_LEAF {
+        let angle = shade * 6.28 + select(p.life * (4.0 + 9.0 * shade), P.sun_dir.w * 3.0, kind == K_LEAF);
         let cs = cos(angle);
         let sn = sin(angle);
-        offset = vec3<f32>(cs * local.x - sn * local.y, sn * local.x + cs * local.y, local.z);
+        offset = vec3<f32>(cs * offset.x - sn * offset.y, sn * offset.x + cs * offset.y, offset.z);
         n = vec3<f32>(cs * n.x - sn * n.y, sn * n.x + cs * n.y, n.z);
     }
     let wp = center + offset;
@@ -220,7 +204,6 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         albedo = vec3<f32>(0.9, 0.85, 0.7);
         if (mat != 0u) { albedo = mix(palette[mat].rgb, albedo, 0.25 + shade * 0.45); }
     }
-    if (kind == K_SMOKE) { albedo = mix(vec3<f32>(0.016, 0.015, 0.014), vec3<f32>(0.060, 0.057, 0.055), shade); }
     if (kind == K_RAIN) { albedo = vec3<f32>(0.42, 0.46, 0.52); }
     if (kind == K_SNOW) { albedo = vec3<f32>(1.55,1.75,2.0); }
     o.albedo = albedo * (0.85 + 0.15 * shade);
@@ -232,6 +215,45 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         o.height = -1.0;
     }
     return o;
+}
+
+// Smoke and vapour are translucent voxel parcels on the world lattice.
+// Draw their three visible faces. A parcel grows as it cools and disperses.
+struct VapourOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) @interpolate(flat) colour: vec4<f32>,
+};
+@vertex
+fn vs_vapour(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VapourOut {
+    let p = particles[alive[F.b.w - 1u - ii]];
+    let steam = (p.info & 15u) == K_STEAM;
+    let seed = f32(p.info >> 16u) / 65535.0;
+    let age = clamp(1.0 - 60.0 * p.life / max(1.0, f32((p.info >> 8u) & 255u)), 0.0, 1.0);
+    let size = max(1.0, round(F.a.w * (0.74 + seed * 0.55) * (0.054 + 0.11 * age)));
+    let a = smoothstep(0.0, 0.10, age) * (1.0 - smoothstep(0.22, 1.0, age));
+    let soot = mix(vec3<f32>(0.062,0.051,0.047), vec3<f32>(0.18,0.169,0.151), seed);
+    let colour = select(soot, vec3<f32>(0.76,0.84,0.90), steam) * (1.0 - 0.78 * P.key_light.w);
+    let lo=floor(p.pos-size*0.5);
+    let side=select(vec3<f32>(0.0),vec3<f32>(1.0),P.cam_pos.xyz>lo+size*0.5);
+    var coords=array<vec2<f32>,6>(vec2<f32>(0.,0.),vec2<f32>(1.,0.),vec2<f32>(1.,1.),vec2<f32>(0.,0.),vec2<f32>(1.,1.),vec2<f32>(0.,1.));
+    let uv=coords[vi%6u];
+    var k=vec3<f32>(side.x,uv);
+    if vi/6u==1u {k=vec3<f32>(uv.x,side.y,uv.y);}
+    if vi/6u==2u {k=vec3<f32>(uv,side.z);}
+    var o: VapourOut;
+    o.world=lo+k*size;
+    o.pos=project(o.world);
+    let shade=select(0.83,1.0,vi/6u==1u);
+    o.colour=vec4<f32>(colour*shade,a*select(0.32,0.46,steam));
+    return o;
+}
+
+@fragment
+fn fs_vapour(in: VapourOut) -> @location(0) vec4<f32> {
+    let scene=textureLoad(scene_depth,vec2<i32>(in.pos.xy),0).x;
+    if scene<distance(in.world,P.cam_pos.xyz){discard;}
+    return vec4<f32>(in.colour.rgb*in.colour.w,in.colour.w);
 }
 
 // One grass blade, built of voxels: a column of whole cells on its grass

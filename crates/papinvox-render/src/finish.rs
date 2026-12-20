@@ -32,7 +32,13 @@ pub(crate) struct FinishInputs<'a> {
 }
 
 impl FinishPass {
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, inputs: &FinishInputs, cache: Option<&wgpu::PipelineCache>) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        inputs: &FinishInputs,
+        fire: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let c = wgpu::ShaderStages::COMPUTE;
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: c, ty, count: None };
         let uniform = |b| entry(b, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None });
@@ -82,8 +88,11 @@ impl FinishPass {
                 entry(36, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: D2, multisampled: false }),
             ],
         });
-        let layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("finish pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("finish pl"),
+            bind_group_layouts: &[&bgl, fire],
+            push_constant_ranges: &[],
+        });
         let pipelines = Self::compile(device, &layout, module, cache);
         let (bg, far, extent) = Self::bind_group(device, &bgl, inputs);
         Self { bgl, layout, pipelines, bg, far, extent }
@@ -136,12 +145,14 @@ impl FinishPass {
         (hdr, copy): (&wgpu::Texture, &wgpu::Texture),
         fast: bool,
         bodies: u32,
+        fire: &wgpu::BindGroup,
         ts: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         enc.copy_texture_to_texture(hdr.as_image_copy(), copy.as_image_copy(), self.extent);
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glass and polish"), timestamp_writes: ts });
         let [lend, finish] = self.pipelines.get();
         cp.set_bind_group(0, &self.bg, &[]);
+        cp.set_bind_group(1, fire, &[]);
         cp.set_pipeline(lend[usize::from(fast)].for_scene(bodies));
         cp.dispatch_workgroups(self.extent.width.div_ceil(16), self.extent.height.div_ceil(16), 1);
         cp.set_pipeline(finish[usize::from(fast)].for_scene(bodies));

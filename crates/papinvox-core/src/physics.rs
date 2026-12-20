@@ -134,6 +134,8 @@ pub struct Impact {
     pub speed: f32,
     /// Energy the contact took out of the motion, J.
     pub energy: f32,
+    /// Mean squared radius of the loaded contact patch in m².
+    pub spread: f32,
 }
 
 /// Water density for buoyancy, kg/m³.
@@ -230,8 +232,11 @@ pub struct Physics {
     /// Rule 8: what a joint holds together does not collide, and jointed
     /// bodies are solved with [`JOINT_ITERATIONS`] more iterations.
     pub(crate) stiff_joints: bool,
-    /// Rule 8: what each joint that can snap has carried lately, N.
-    loads: BTreeMap<u64, f32>,
+    /// Rule 10: point controls and dissipative joints.
+    pub(crate) coupled_controls: bool,
+    joints_coupled: bool,
+    /// Forces applied for one tick, independently of the persistent water load.
+    controls: Vec<(RigidBodyHandle, Vec3, Vec3)>,
     /// The fixed body the world ends of joints hold on to.
     anchor: Option<RigidBodyHandle>,
     /// Rapier's joint for each [`crate::joint::Joint`], and what it was made from.
@@ -615,7 +620,9 @@ impl Physics {
             ready_keys: BTreeMap::new(),
             track_impacts: false,
             stiff_joints: false,
-            loads: BTreeMap::new(),
+            coupled_controls: true,
+            joints_coupled: true,
+            controls: vec![],
             anchor: None,
             joints: BTreeMap::new(),
             stats: PhysicsStats::default(),
@@ -1176,6 +1183,11 @@ impl Physics {
         for col in cols {
             self.pw.insert_collider(col.density(0.0).friction(0.7).restitution(0.05).build(), Some(h));
         }
+        if self.coupled_controls {
+            // Controls can arrive in the same tick as the body, before
+            // the solver would normally refresh its inertia and centre.
+            self.pw.bodies[h].recompute_mass_properties_from_colliders(&self.pw.colliders);
+        }
         h
     }
 
@@ -1213,7 +1225,8 @@ impl Physics {
             // cheap exits: no water anywhere near, or asleep with the water around unchanged
             let (lo, hi) = b.world_aabb();
             let (wet, rev) = water.region(lo, hi);
-            if !wet {
+            let jet = water.impacts.get(&b.id).copied();
+            if !wet && jet.is_none() {
                 if h.submerged > 0.0 && rb.is_sleeping() {
                     rb.wake_up(true);
                 }
@@ -1226,7 +1239,7 @@ impl Physics {
                 out.push(h.last);
                 continue;
             }
-            if rb.is_sleeping() && h.water_rev == Some(rev) && !h.unbalanced {
+            if jet.is_none() && rb.is_sleeping() && h.water_rev == Some(rev) && !h.unbalanced {
                 out.push(h.last);
                 continue;
             }
@@ -1247,6 +1260,11 @@ impl Physics {
             for sample in h.samples.get_or_insert_with(|| water_samples(b)).iter() {
                 let p = pose.rotation * (sample.centre * cm) + pose.translation;
                 let height = local_up.dot(sample.extent) * cm;
+                // A free stream transfers momentum at its intercepted
+                // surface. It has no static head or displaced-water spring.
+                if water.in_fall(p / cm) {
+                    continue;
+                }
                 let (fill, vw) = water.sample_h(world, p / cm, height);
                 let arm = p - com;
                 if pressure {
@@ -1295,7 +1313,12 @@ impl Physics {
             let weight = b.mass.mass_kg * g;
             let unbalanced = wf.submerged > 0.0 && !touching && (wf.force.y - weight).abs() > 0.02 * weight;
             let current_changed = (wf.force - h.last.force).with_y(0.0).length() > 0.02 * weight;
-            let wake = (wf.submerged - h.submerged).abs() > 0.02 * vol || (rb.is_sleeping() && (unbalanced || current_changed));
+            if let Some(jet) = jet {
+                let (force, torque) = jet.load(b);
+                wf.force += force;
+                wf.torque += torque;
+            }
+            let wake = jet.is_some() || (wf.submerged - h.submerged).abs() > 0.02 * vol || (rb.is_sleeping() && (unbalanced || current_changed));
             h.unbalanced = unbalanced;
             h.submerged = wf.submerged;
             rb.reset_forces(false);
@@ -1347,9 +1370,25 @@ impl Physics {
                 }
             }
         }
+        for (h, f, m) in &mut self.controls {
+            if let Some(rb) = self.pw.bodies.get_mut(*h) {
+                let was = (rb.user_force(), rb.user_torque());
+                rb.add_force(*f, true);
+                rb.add_torque(*m, true);
+                (*f, *m) = was;
+            }
+        }
         match world {
             Some(world) if !trees.is_empty() => self.pw.step_with_events(&Brushing { world, trees: &trees }, &()),
             _ => self.pw.step(),
+        }
+        for (h, f, m) in self.controls.drain(..).rev() {
+            if let Some(rb) = self.pw.bodies.get_mut(h) {
+                rb.reset_forces(false);
+                rb.reset_torques(false);
+                rb.add_force(f, false);
+                rb.add_torque(m, false);
+            }
         }
         self.stats.last_step_us = t.elapsed().as_micros() as u64;
         self.stats.max_step_us = self.stats.max_step_us.max(self.stats.last_step_us);
@@ -1370,7 +1409,7 @@ impl Physics {
             // where and which way, by what was met: the points that pushed,
             // all alike, so that a run continued from a save sees the same
             // blow (the body's and the other's boxes are taken together)
-            let mut met: BTreeMap<Option<u64>, (f32, Vec3, Vec3)> = BTreeMap::new();
+            let mut met: BTreeMap<Option<u64>, (f32, Vec3, Vec3, f32)> = BTreeMap::new();
             for &col in rb.colliders() {
                 for pair in self.pw.narrow_phase.contact_pairs_with(col) {
                     let first = pair.collider1 == col;
@@ -1388,18 +1427,18 @@ impl Physics {
                                 let e = met.entry(other).or_default();
                                 e.0 += 1.0;
                                 // (a point on one cell of a grid is given in that cell's frame)
-                                e.1 += pose * m.subshape_pos1().map_or(p.local_p1, |sub| *sub * p.local_p1);
+                                let point = pose * m.subshape_pos1().map_or(p.local_p1, |sub| *sub * p.local_p1);
+                                e.1 += point;
                                 e.2 += m.data.normal * side;
+                                e.3 += (point - h.pre.2).length_squared();
                             }
                         }
                     }
                 }
             }
-            for (other, (k, at, n)) in met {
+            for (other, (k, at, n, moment)) in met {
                 let (at, n) = (at / k, n.normalize_or_zero());
-                if std::env::var("DBGI").is_ok() {
-                    eprintln!("id {id} other {other:?} k {k} at {at:?} n {n:?} pre {:?}", h.pre);
-                }
+
                 let oh = other.and_then(|o| self.handles.get(&o));
                 let at_point = |pre: &(Vec3, Vec3, Vec3)| pre.0 + pre.1.cross(at - pre.2);
                 let v = at_point(&h.pre) - oh.map_or(Vec3::ZERO, |o| at_point(&o.pre));
@@ -1417,7 +1456,8 @@ impl Physics {
                 };
                 let w = yield_of(h) + oh.map_or(0.0, yield_of);
                 if w > 0.0 {
-                    out.push(Impact { body: id, other, point: at / cell_m(), normal: n, speed, energy: 0.5 * speed * speed / w });
+                    let spread = (moment / k - (at - h.pre.2).length_squared()).max(0.);
+                    out.push(Impact { body: id, other, point: at / cell_m(), normal: n, speed, energy: 0.5 * speed * speed / w, spread });
                 }
             }
         }
@@ -1428,11 +1468,20 @@ impl Physics {
     /// cut ones removed, and one whose body was built again or whose end
     /// moved to another part is tied again.
     pub(crate) fn sync_joints(&mut self, joints: &[crate::joint::Joint], bodies: &[VoxelBody]) {
+        // A running replay can upgrade its solver. A hinge made under
+        // the previous rules lacks the common transverse reference frame.
+        if self.joints_coupled != self.coupled_controls {
+            self.joints_coupled = self.coupled_controls;
+            for (h, ..) in std::mem::take(&mut self.joints).into_values() {
+                self.pw.remove_impulse_joint(h);
+            }
+        }
         use crate::joint::End;
         if joints.is_empty() && self.joints.is_empty() {
             return;
         }
         let gone: Vec<u64> = self.joints.keys().filter(|id| joints.binary_search_by_key(id, |j| &j.id).is_err()).copied().collect();
+        let mut topology_changed = !gone.is_empty();
         for id in gone {
             let (h, ..) = self.joints.remove(&id).unwrap();
             self.pw.remove_impulse_joint(h);
@@ -1458,12 +1507,19 @@ impl Physics {
                 };
             }
             let rbs = [ends[0].0, ends[1].0];
-            if let Some((h, was, made)) = self.joints.get(&j.id) {
-                let same = |a: &crate::joint::Joint, b: &crate::joint::Joint| (a.ends, a.length, a.kind) == (b.ends, b.length, b.kind);
+            if let Some((h, was, made)) = self.joints.get_mut(&j.id) {
+                let same = |a: &crate::joint::Joint, b: &crate::joint::Joint| (a.ends, a.length, a.kind, a.drive) == (b.ends, b.length, b.kind, b.drive);
                 if whole && *was == rbs && same(made, j) && self.pw.impulse_joints.get(*h).is_some() {
+                    if self.coupled_controls && j.kind == crate::joint::JointKind::Ball && made.load != j.load {
+                        if let Some(ij) = self.pw.impulse_joints.get_mut(*h, false) {
+                            Self::bearing(&mut ij.data, j.load);
+                            made.load = j.load;
+                        }
+                    }
                     continue;
                 }
                 let h = *h;
+                topology_changed = true;
                 self.joints.remove(&j.id);
                 self.pw.remove_impulse_joint(h);
             }
@@ -1471,37 +1527,91 @@ impl Physics {
                 continue;
             }
             let data = self.joint_data(j, ends);
+            topology_changed = true;
             let h = self.pw.insert_impulse_joint(rbs[0], rbs[1], data);
             self.joints.insert(j.id, (h, rbs, *j));
         }
         // Rule 8. A heavy weight on a chain of light links pulled every
         // second joint open: the solver's few iterations do not carry a load
         // through many joints. What is jointed gets more of them.
-        if self.stiff_joints {
-            let jointed: Vec<RigidBodyHandle> = self.joints.values().flat_map(|(_, rbs, _)| *rbs).collect();
-            for h in self.handles.values() {
-                let more = if jointed.contains(&h.rb) { JOINT_ITERATIONS } else { 0 };
-                if let Some(rb) = self.pw.bodies.get_mut(h.rb).filter(|rb| rb.additional_solver_iterations() != more) {
+        if self.stiff_joints && topology_changed {
+            let jointed: BTreeSet<_> = joints
+                .iter()
+                .flat_map(|j| j.ends)
+                .filter_map(|end| match end {
+                    End::Body { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let suspended = if self.coupled_controls { crate::joint::suspended(joints) } else { BTreeSet::new() };
+            for (&id, h) in &self.handles {
+                let more = if jointed.contains(&id) { JOINT_ITERATIONS } else { 0 };
+                let Some(rb) = self.pw.bodies.get_mut(h.rb) else { continue };
+                if rb.additional_solver_iterations() != more {
                     rb.set_additional_solver_iterations(more);
+                }
+                // The mass term of Rayleigh damping models losses of the
+                // whole suspension. The angular term in the joint acts on
+                // bending alone and cannot damp a common pendulum mode.
+                let rate = if suspended.contains(&id) { 0.16 } else { 0.0 };
+                if rb.linear_damping() != rate {
+                    rb.set_linear_damping(rate);
+                    rb.set_angular_damping(rate);
                 }
             }
         }
     }
 
+    /// Regularized dry friction in a ball joint. A contact half a physics
+    /// cell from the pivot carries half the normal load tangentially. Slip
+    /// below 5 mm/s is viscous so that friction never reverses a slow turn.
+    fn bearing(data: &mut GenericJoint, load: f32) {
+        let radius = pcell_m() * 0.5;
+        let limit = 0.5 * load * radius;
+        let damping = limit * radius / 0.005;
+        for axis in [JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ] {
+            data.set_motor_model(axis, MotorModel::ForceBased).set_motor_velocity(axis, 0.0, damping).set_motor_max_force(axis, limit);
+        }
+    }
+
     /// Rapier's joint for `j` between `ends` (body, point on it in m).
     fn joint_data(&self, j: &crate::joint::Joint, ends: [(RigidBodyHandle, Vec3); 2]) -> GenericJoint {
-        use crate::joint::JointKind;
+        use crate::joint::{Drive, JointKind};
         let (p1, p2) = (ends[0].1, ends[1].1);
         let mut data: GenericJoint = match j.kind {
             JointKind::Rope => RopeJointBuilder::new(j.length * cell_m()).build().into(),
             JointKind::Ball => SphericalJointBuilder::new().build().into(),
             JointKind::Hinge => RevoluteJointBuilder::new(Vector::X).build().into(),
             JointKind::Weld => FixedJointBuilder::new().build().into(),
+            JointKind::Slider => {
+                let d = j.length * cell_m();
+                PrismaticJointBuilder::new(Vec3::X).limits([-d, d]).build().into()
+            }
+            JointKind::Spring => {
+                let Drive::Elastic { stiffness, damping } = j.drive else { unreachable!("a spring needs elasticity") };
+                SpringJointBuilder::new(j.length * cell_m(), stiffness, damping).build().into()
+            }
         };
         match j.kind {
-            JointKind::Hinge => {
+            JointKind::Hinge if !self.coupled_controls => {
                 data.set_local_axis1(j.frames[0] * j.axis).set_local_axis2(j.frames[1] * j.axis);
                 data.set_local_anchor1(p1).set_local_anchor2(p2);
+            }
+            JointKind::Hinge | JointKind::Slider => {
+                // Use the same transverse axes on both ends, including
+                // when an already rotated body is fitted to a rail.
+                let frame = glam::Quat::from_rotation_arc(Vec3::X, j.axis);
+                data.set_local_frame1(Pose::from_parts(p1, j.frames[0] * frame)).set_local_frame2(Pose::from_parts(p2, j.frames[1] * frame));
+                let axis = if j.kind == JointKind::Hinge { JointAxis::AngX } else { JointAxis::LinX };
+                match j.drive {
+                    Drive::Free => {}
+                    Drive::Motor { speed, limit } => {
+                        data.set_motor_velocity(axis, speed, 60.0).set_motor_max_force(axis, limit);
+                    }
+                    Drive::Elastic { stiffness, damping } => {
+                        data.set_motor_model(axis, MotorModel::ForceBased).set_motor_position(axis, 0.0, stiffness, damping);
+                    }
+                }
             }
             JointKind::Weld => {
                 data.set_local_frame1(Pose::from_parts(p1, j.frames[0])).set_local_frame2(Pose::from_parts(p2, j.frames[1]));
@@ -1514,8 +1624,14 @@ impl Physics {
         // apart: a ring through a ring, a pin in its socket overlap as
         // colliders of 10 cm blocks. (What hangs on a rope can still hit
         // what it hangs from.)
-        if self.stiff_joints && j.kind != JointKind::Rope {
+        if self.stiff_joints && !matches!(j.kind, JointKind::Rope | JointKind::Spring) {
             data.set_contacts_enabled(false);
+        }
+        // A ball and socket can rotate in every direction but their
+        // surfaces rub. Solve the resistance in the joint, against relative
+        // motion, so both bodies get equal and opposite torques.
+        if self.coupled_controls && j.kind == JointKind::Ball {
+            Self::bearing(&mut data, j.load);
         }
         data
     }
@@ -1526,29 +1642,30 @@ impl Physics {
         // (what is jointed is solved in more substeps under rule 8)
         let more = if self.stiff_joints { JOINT_ITERATIONS } else { 0 };
         let substeps = (self.pw.integration_parameters.num_solver_iterations + more) as f32;
-        (0..3).map(|k| ij.impulses[k] * ij.impulses[k] + ij.data.limits[k].impulse * ij.data.limits[k].impulse).sum::<f32>().sqrt() * substeps
+        (0..3)
+            .map(|k| ij.impulses[k] * ij.impulses[k] + ij.data.limits[k].impulse * ij.data.limits[k].impulse + ij.data.motors[k].impulse.powi(2))
+            .sum::<f32>()
+            .sqrt()
+            * substeps
     }
     /// The joints that carried more than their strength: in the last step,
     /// or under rule 8 on average over [`SNAP_SECONDS`]. (Solved stiffly, a
     /// line that comes taut stops its load in one step, a shock no rope
     /// takes that fast: it gives a little and spreads it.)
-    pub(crate) fn torn_joints(&mut self, joints: &[crate::joint::Joint]) -> Vec<u64> {
+    pub(crate) fn torn_joints(&self, joints: &mut [crate::joint::Joint]) -> Vec<u64> {
         let dt = crate::sim::DT as f32;
         let mut torn = vec![];
-        let mut loads = BTreeMap::new();
-        for j in joints.iter().filter(|j| j.strength > 0.0) {
+        for j in joints.iter_mut().filter(|j| j.strength > 0.0 || (self.coupled_controls && j.kind == crate::joint::JointKind::Ball)) {
             let Some(ij) = self.joints.get(&j.id).and_then(|(h, ..)| self.pw.impulse_joints.get(*h)) else { continue };
             let mut load = self.joint_impulse(ij) / dt;
             if self.stiff_joints {
-                let was = self.loads.get(&j.id).copied().unwrap_or(0.0);
-                load = was + (load - was) * (dt / SNAP_SECONDS);
-                loads.insert(j.id, load);
+                load = j.load + (load - j.load) * (dt / SNAP_SECONDS);
+                j.load = load;
             }
-            if load > j.strength {
+            if j.strength > 0.0 && load > j.strength {
                 torn.push(j.id);
             }
         }
-        self.loads = loads;
         torn
     }
 
@@ -1626,7 +1743,14 @@ impl Physics {
         let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
         let point = at * cell_m();
         let along = rb.velocity_at_point(point).dot(dir);
-        let need = (speed - along).max(0.0) * rb.mass();
+        let mass = if self.coupled_controls {
+            let mp = rb.mass_properties();
+            let lever = (point - rb.center_of_mass()).cross(dir);
+            (mp.local_mprops.inv_mass + lever.dot(mp.effective_world_inv_inertia * lever)).recip()
+        } else {
+            rb.mass()
+        };
+        let need = (speed - along).max(0.0) * mass;
         let j = need.min(PUSH_FORCE_N * crate::sim::DT as f32);
         if j > 0.0 {
             rb.apply_impulse_at_point(dir * j, point, true);
@@ -1639,6 +1763,40 @@ impl Physics {
     /// light piece follows the target, a heavy one is only tugged, so a
     /// hanging weight can be swung.
     pub fn pull(&mut self, id: u64, at: Vec3, target: Vec3, force: f32) {
+        let Some(h) = self.handles.get(&id) else { return };
+        let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
+        if !force.is_finite() || force <= 0.0 || !at.is_finite() || !target.is_finite() {
+            return;
+        }
+        let dt = crate::sim::DT as f32;
+        let point = at * cell_m();
+        let arm = point - rb.center_of_mass();
+        // A hand has a finite contact patch. Resist turning with a couple
+        // limited by the grip force acting over five centimetres.
+        let mass = rb.mass_properties();
+        let spin = rb.angvel();
+        let momentum = mass.effective_angular_inertia() * spin + arm.cross(spin.cross(arm)) * rb.mass();
+        let couple = (-momentum / (0.15 + dt)).clamp_length_max(force * 0.05);
+        // A point moves both with the centre of mass and around it. Solve
+        // the full 3D point response, including cross-axis coupling, before
+        // applying the force limit. Using the body's mass here instead can
+        // reverse and amplify the velocity at a corner on every tick.
+        let response = |j: Vec3| mass.effective_inv_mass * j + (mass.effective_world_inv_inertia * arm.cross(j)).cross(arm);
+        let k = glam::Mat3::from_cols(response(Vec3::X), response(Vec3::Y), response(Vec3::Z));
+        if k.determinant() <= 0.0 {
+            return;
+        }
+        let want = ((target * cell_m() - point) / 0.15).clamp_length_max(8.0);
+        let dv = want - rb.velocity_at_point(point);
+        let accel = dv / dt - self.pw.gravity - (mass.effective_world_inv_inertia * couple).cross(arm);
+        let f = (k.inverse() * accel).clamp_length_max(force);
+        let torque = arm.cross(f) + couple;
+        if f.is_finite() && torque.is_finite() {
+            self.controls.push((h.rb, f, torque));
+        }
+    }
+
+    pub(crate) fn pull_legacy(&mut self, id: u64, at: Vec3, target: Vec3, force: f32) {
         let Some(h) = self.handles.get(&id) else { return };
         let Some(rb) = self.pw.bodies.get_mut(h.rb) else { return };
         if !force.is_finite() || force <= 0.0 {
@@ -1662,6 +1820,11 @@ impl Physics {
         let dt = crate::sim::DT as f32;
         let m = rb.mass();
         let com = rb.center_of_mass();
+        if self.coupled_controls {
+            let limit = HOLD_FORCE_N + m.min(HOLD_MAX_KG) * self.pw.gravity.length();
+            self.pull(id, com / cell_m(), target, limit);
+            return;
+        }
         let to = target * cell_m() - com;
         // close the gap in about 0.1 s, never faster than 7 m/s
         let want = (to / 0.1).clamp_length_max(7.0);

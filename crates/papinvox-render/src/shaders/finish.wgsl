@@ -28,6 +28,41 @@ struct Pane {
     body: i32,       // -1 = the land
 };
 
+// A fractured edge exposes a complete voxel face beside the one
+// facing the eye. Query in the pane's own frame so moving shards keep
+// their edges. Shared faces in an unbroken pane stay clear.
+fn same_glass(p: Pane, d: vec3<i32>) -> bool {
+    let q=p.cell+d;
+    if p.body<0 {return land_mat(q,p.lvl)==p.m;}
+    let b=bodies[u32(p.body)];
+    return mat_at(q,b.dims.xyz,u32(b.dims.w))==p.m;
+}
+
+fn exposed_glass(p: Pane) -> f32 {
+    let u=abs(p.normal.zxy);
+    let v=abs(p.normal.yzx);
+    let faces=vec4<bool>(same_glass(p,u),same_glass(p,-u),same_glass(p,v),same_glass(p,-v));
+    let edges=select(vec4<f32>(1.0),vec4<f32>(0.0),faces);
+    return min(dot(edges,vec4<f32>(1.0)),2.0);
+}
+
+// Parallel interfaces leave the sightline parallel to its original
+// direction, offset by the segment travelled inside the sheet. Project
+// the shifted ray onto the background, rejecting foreground occluders.
+fn pane_background(p:Pane,dir:vec3<f32>,t:f32,colour:vec3<f32>)->vec3<f32>{
+    let cos_i=-dot(p.n,dir);
+    if cos_i<=0.0 || cos_i>=0.99999 || t<=p.t || t>=INF*0.5{return colour;}
+    let bent=refract(dir,p.n,1.0/1.51);
+    let length_in=p.through*cos_i/max(-dot(bent,p.n),0.01);
+    let displacement=bent*length_in-dir*p.through;
+    let q=ssr_pixel(P.cam_pos.xyz+dir*t+displacement);
+    let px=vec2<i32>(round(q.xy));
+    if q.z<=0.0 || any(px<vec2<i32>(0)) || any(px>=vec2<i32>(P.resolution.xy)){return colour;}
+    let z=textureLoad(depth_in,px,0).x;
+    if z<=p.t{return colour;}
+    return textureLoad(scene_in,px,0).rgb;
+}
+
 fn body_glass(p: vec3<f32>, d: vec3<f32>, cell: vec3<i32>, m: u32, b: Body) -> f32 {
     let zero = d == vec3<f32>(0.0);
     let inv = select(vec3<f32>(1.0) / select(d, vec3<f32>(1.0), zero), vec3<f32>(INF), zero);
@@ -216,7 +251,7 @@ fn mirror(p: vec3<f32>, d: vec3<f32>, rough: f32, rays: bool, px: vec2<u32>, max
         }
     }
     if (seen != 0u) { c *= palette[256u + seen].rgb; }
-    return c + mirror_flames(p, d, t, rough);
+    return mirror_flames(p, d, t, c);
 }
 
 // A random number 0..1 for pixel `px`, this frame, draw `k`. (No
@@ -574,6 +609,15 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
                 let n = cell_tilt(vec3<f32>(p.cell), p.n, (0.004 + 0.05 * frost) * (1.0 - smoothstep(0.7, 2.0, fp / scale)));
                 let one = fresnel(0.04, -dot(dir, n));
                 f = 2.0 * one / (1.0 + one); // both its faces
+                if fp<1.6*scale {
+                    let edge=exposed_glass(p)*(1.0-smoothstep(0.6,1.6,fp/scale));
+                    // A cut face redirects some of the sky light into the
+                    // pane. Keep the absorption colour of a longer path.
+                    let tint=glass_clear(p.m,0.8*dm);
+                    let rim=min(0.38,0.16*edge)*(1.0-f);
+                    glare+=left*rim*tint*sky_fill(0.75);
+                    left*=mix(vec3<f32>(1.0),tint,0.32*edge)*(1.0-rim);
+                }
                 if (i < 2) {
                     pane_tint[i] = left * f;
                     pane_t[i] = p.t;
@@ -675,7 +719,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
             let half_way = o.y + 0.5 * dir.y * pane_t[i];
             glare += pane_tint[i] * mix(mirrored(pane_ray[i]), air_colour(dir), air_scatter(pane_t[i] * 0.1 / dm, half_way * 0.1 / dm));
         }
-        var behind = col;
+        var behind = pane_background(first,dir,min(fx_t,depth.x),col);
         if (blur > 0.05) {
             // what lies close behind the pane stays sharper than what is far
             let gap = max(min(depth.x, 200.0 * dm) - blur_t, 0.0);

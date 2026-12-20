@@ -177,7 +177,7 @@ pub(crate) fn sun_map_jobs(sun: Vec3, cam: Vec3, last: Option<([i32; 2], Vec3)>,
 }
 
 impl Reflect {
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, fire: &wgpu::BindGroupLayout) -> Self {
         let tex = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -242,7 +242,7 @@ impl Reflect {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("reflect pl"),
-            bind_group_layouts: &[&bgl],
+            bind_group_layouts: &[&bgl, fire],
             push_constant_ranges: &[],
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -588,12 +588,13 @@ impl Reflect {
         false
     }
 
-    pub(crate) fn run(&self, enc: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, ts: Option<wgpu::ComputePassTimestampWrites<'_>>) {
+    pub(crate) fn run(&self, enc: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, fire: &wgpu::BindGroup, ts: Option<wgpu::ComputePassTimestampWrites<'_>>) {
         let (Some((copy, _)), Some(bg)) = (&self.copy, &self.bg) else { return };
         enc.copy_texture_to_texture(hdr.as_image_copy(), copy.as_image_copy(), self.extent);
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("water reflections"), timestamp_writes: ts });
         cp.set_pipeline(&self.pipeline);
         cp.set_bind_group(0, bg, &[]);
+        cp.set_bind_group(1, fire, &[]);
         cp.dispatch_workgroups(self.extent.width.div_ceil(8), self.extent.height.div_ceil(8), 1);
     }
 }

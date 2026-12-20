@@ -59,33 +59,62 @@ fn glass_path(o: vec3<f32>, d: vec3<f32>, t_end: f32, max_steps: u32) -> vec4<f3
     return vec4<f32>(tint, first);
 }
 
-// The flames a mirror ray passes before it ends (they are drawn, not traced).
-fn mirror_flames(p: vec3<f32>, d: vec3<f32>, t_end: f32, rough: f32) -> vec3<f32> {
-    if (P.lights.w <= 0) { return vec3<f32>(0.0); }
-    let g = vec3<i32>(floor((p - P.lights_o.xyz) / P.lights_f.x));
-    if (any(g < vec3<i32>(0)) || any(g >= P.lights.xyz)) { return vec3<f32>(0.0); }
-    let head = light_grid[u32(g.x + g.y * P.lights.x + g.z * P.lights.x * P.lights.y)];
-    var sum = vec3<f32>(0.0);
-    for (var i = 0u; i < min(head & 0xFFu, 16u); i++) {
-        let raw = lights[light_grid[(head >> 8u) + i]];
-        if (raw.col.w >= 0.0) { continue; }
-        let l = flame_light(raw);
-        let v = l.pos.xyz - p;
-        let flat2 = dot(d.xz, d.xz);
-        // where the ray passes the flame's upright middle
-        let along = select(dot(v, d), dot(v.xz, d.xz) / max(flat2, 1e-4), flat2 > 0.05);
-        if (along <= 0.0 || along > t_end + 2.0 * l.col.w) { continue; }
-        // from its foot a little under the light's middle up to the tip
-        let at = p + d * along;
-        let tall = 4.0 * l.col.w;
-        let off = floor(at - l.pos.xyz) + 0.5;
-        let h = off.y / tall + 0.3;
-        if (h < -0.5 || h > 1.6) { continue; }
-        let wide = l.col.w * (1.15 - 0.95 * h) + rough * along * 0.35;
-        let side = length(off.xz) / max(wide, 0.5);
-        let soft = clamp(l.col.w / (l.col.w + rough * along * 0.35), 0.0, 1.0);
-        let k = (1.0 - smoothstep(1.0 - 0.9 * (1.0 - soft) - 0.2, 1.05, side)) * smoothstep(-0.1 - (1.0 - soft), 0.02, h) * (1.0 - smoothstep(0.75, 1.05 + (1.0 - soft), h)) * soft * soft;
-        sum += fire_colour(clamp(0.9 - 0.35 * side - 0.45 * h, 0.1, 1.0)) * k;
+// After the 512 page masks: the occupied region, the transport pitch
+// and an open-addressed table from signed page coordinates to atlas ids.
+fn fire_slot(key: vec3<i32>) -> u32 {
+    let k = bitcast<vec3<u32>>(key);
+    var slot = (k.x * 73856093u ^ k.y * 19349663u ^ k.z * 83492791u) & 2047u;
+    for (var n=0u;n<2048u;n++) {
+        let item = fire_bounds[514u+slot];
+        if item.w == 0u || all(item.xyz == k) {return item.w;}
+        slot = (slot+1u) & 2047u;
     }
-    return sum;
+    return 0u;
+}
+
+// Traverse the sparse atlas at page resolution before tracing individual
+// cubes. Both kinds of reflection see the same hot faces as the main view.
+fn mirror_flames(p: vec3<f32>, d: vec3<f32>, t_end: f32, background: vec3<f32>) -> vec3<f32> {
+    let header = bitcast<vec4<i32>>(fire_bounds[512u]);
+    if header.w == 0 { return background; }
+    let span = f32(header.w * 16);
+    let lo = vec3<f32>(header.xyz) * span;
+    let hi = vec3<f32>(bitcast<vec3<i32>>(fire_bounds[513u].xyz)) * span;
+    let inv = 1.0/select(d,vec3<f32>(1e-7),abs(d)<vec3<f32>(1e-7));
+    let enter = min((lo-p)*inv,(hi-p)*inv);
+    let leave = max((lo-p)*inv,(hi-p)*inv);
+    var t = max(0.,max(enter.x,max(enter.y,enter.z)));
+    let end = min(t_end,min(leave.x,min(leave.y,leave.z)));
+    if t>=end {return background;}
+    let step = sign(inv);
+    var key = floor((p+d*(t+0.001))/span);
+    var edge = ((key+max(step,vec3<f32>(0.)))*span-p)*inv;
+    loop {
+        let next = min(end,min(edge.x,min(edge.y,edge.z)));
+        let slot = fire_slot(vec3<i32>(key));
+        if slot!=0u {
+            let id = slot-1u;
+            let mask = fire_bounds[id].xyz;
+            if mask.x!=0u {
+                let page = fire_pages[id].origin;
+                let a = (fire_low(page,mask)-p)*inv;
+                let b = (fire_high(page,mask)-p)*inv;
+                let entry = min(a,b);
+                let exit_t = max(a,b);
+                let first = max(t,max(entry.x,max(entry.y,entry.z)));
+                let last = min(next,min(exit_t.x,min(exit_t.y,exit_t.z)));
+                if first<last {
+                    let face = entry>=vec3<f32>(first-0.001);
+                    let hit = fire_ray(p,d,inv,page,fire_tile(id),first,last,face);
+                    if hit.w>=0.0 {return hit.rgb;}
+                }
+            }
+        }
+        if next>=end {break;}
+        t = next;
+        let axis = edge<=vec3<f32>(t);
+        key += select(vec3<f32>(0.),step,axis);
+        edge += select(vec3<f32>(0.),abs(inv)*span,axis);
+    }
+    return background;
 }

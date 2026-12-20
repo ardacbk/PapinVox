@@ -40,7 +40,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 16; // v16: joints; v15: whether the land has caves; v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 17; // v17: joint drives and load history, falling water velocity and loose fuel; v16: joints; v15: whether the land has caves; v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -416,6 +416,7 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         o.ivec(IVec3::new(x, y, z));
         o.ivec(IVec3::new(fx, fy, fz));
     }
+
     // bodies
     o.len(sim.bodies.len());
     for b in &sim.bodies {
@@ -474,6 +475,7 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         o.ivec(b);
         o.u64(out);
     }
+
     // the land loaded past the box (v12): where it is loaded round and its
     // columns; their unchanged chunks are generated again on load
     match &sim.stream {
@@ -544,6 +546,33 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         o.f32(j.length);
         o.vec3(j.axis);
         o.f32(j.strength);
+        o.f32(j.load);
+        match j.drive {
+            crate::joint::Drive::Free => o.u8(0),
+            crate::joint::Drive::Elastic { stiffness, damping } => {
+                o.u8(1);
+                o.f32(stiffness);
+                o.f32(damping);
+            }
+            crate::joint::Drive::Motor { speed, limit } => {
+                o.u8(2);
+                o.f32(speed);
+                o.f32(limit);
+            }
+        }
+    }
+    // Falling streams and detached fuel (v17).
+    let falling = sorted(w.down.iter().map(|(&p, &v)| (p.to_array(), v)));
+    o.len(falling.len());
+    for (p, v) in falling {
+        o.ivec(IVec3::from_array(p));
+        o.u16(v);
+    }
+    o.len(sim.fire.loose.len());
+    for (&(id, x, y, z), &out) in &sim.fire.loose {
+        o.u64(id);
+        o.ivec(IVec3::new(x, y, z));
+        o.u64(out);
     }
     let h = fnv(&o.0);
     o.u64(h);
@@ -750,6 +779,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         let f = i.ivec()?;
         water.flow.insert(c, f);
     }
+
     water.rev = 1;
     let sum: i64 = water.chunks.values().flat_map(|c| c.vol.iter()).map(|&v| v as i64).sum();
     if sum != water.total {
@@ -830,6 +860,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             fire.push((i.ivec()?, i.u64()?));
         }
     }
+
     let mut stream: Option<(Option<IVec3>, crate::stream::Columns)> = None;
     if ver >= 12 && i.u8()? != 0 {
         let has = i.u8()? != 0;
@@ -893,10 +924,59 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
                 at[k] = i.vec3()?;
             }
             let (length, axis, strength) = (i.f32()?, i.vec3()?, i.f32()?);
-            if id >= next_joint || joints.last().is_some_and(|j: &crate::joint::Joint| j.id >= id) || !(length.is_finite() && strength >= 0.0) {
+            use crate::joint::Drive;
+            let (load, drive) = if ver >= 17 {
+                let load = i.f32()?;
+                let drive = match i.u8()? {
+                    0 => Drive::Free,
+                    1 => Drive::Elastic { stiffness: i.f32()?, damping: i.f32()? },
+                    2 => Drive::Motor { speed: i.f32()?, limit: i.f32()? },
+                    _ => return Err("unknown joint drive in save".into()),
+                };
+                (load, drive)
+            } else {
+                (0.0, Drive::Free)
+            };
+            if id >= next_joint
+                || (support_rev < 10 && (drive != Drive::Free || matches!(kind, crate::joint::JointKind::Slider | crate::joint::JointKind::Spring)))
+                || joints.last().is_some_and(|j: &crate::joint::Joint| j.id >= id)
+                || !(length.is_finite()
+                    && strength.is_finite()
+                    && strength >= 0.0
+                    && axis.is_normalized()
+                    && load.is_finite()
+                    && load >= 0.0
+                    && drive.valid(kind))
+            {
                 return Err("corrupt joint in save".into());
             }
-            joints.push(crate::joint::Joint { id, kind, ends, frames, length, axis, strength, at });
+            joints.push(crate::joint::Joint { id, kind, ends, frames, length, axis, strength, drive, load, at });
+        }
+    }
+    water.coupled = support_rev >= 10;
+    if ver >= 17 {
+        for _ in 0..i.len(14)? {
+            let p = i.ivec()?;
+            let speed = i.u16()?;
+            if !water.coupled || speed == 0 || speed > crate::water::MAX_FALL_SPEED || water.vol(p) == 0 || water.down.insert(p, speed).is_some() {
+                return Err("invalid falling water in save".into());
+            }
+        }
+    }
+    let mut loose = BTreeMap::new();
+    if ver >= 17 {
+        for _ in 0..i.len(28)? {
+            let id = i.u64()?;
+            let p = i.ivec()?;
+            let end = i.u64()?;
+            let valid = bodies.binary_search_by_key(&id, |b| b.id).is_ok_and(|n| {
+                let b = &bodies[n];
+                let hi = b.pattern.saturating_add(b.dims - IVec3::ONE);
+                p.cmpge(crate::fire::block_of(b.pattern)).all() && p.cmple(crate::fire::block_of(hi)).all()
+            });
+            if support_rev < 10 || !valid || loose.insert((id, p.x, p.y, p.z), end).is_some() {
+                return Err("invalid moving fuel in save".into());
+            }
         }
     }
     if i.at != i.b.len() {
@@ -996,6 +1076,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     sim.joints = joints;
     sim.next_joint = next_joint;
     sim.fire = crate::fire::Fire::from_blocks(fire);
+    sim.fire.loose = loose;
     sim.set_terrain(&p);
     if let Some((focus, cols)) = stream {
         sim.restore_stream(focus, cols);
@@ -1143,8 +1224,18 @@ mod tests {
     #[test]
     fn v3_checkpoint_opens() {
         let p = params();
+        // Build the same moving stream under the v3 rules. A v3 file
+        // cannot represent the vertical velocity of a falling column.
+        let mut sim = Sim::new(crate::gen::generate_world(&p));
+        sim.support_rev = 1;
+        for command in commands(&p) {
+            sim.submit_timed(command);
+        }
+        for _ in 0..60 {
+            sim.step();
+        }
+        assert!(sim.water.down.is_empty());
         // v3 holds neither pending searches nor water in flight: a moment with none
-        let mut sim = sim_at(&p, 60);
         for _ in 0..600 {
             if sim.support_jobs().is_empty() && sim.water.flights.is_empty() {
                 break;
@@ -1157,8 +1248,9 @@ mod tests {
         // ready flags of the searches (a count, no search) and the burning
         // blocks (v10: a count, no fire), the loaded land (v12: none) and the
         // falls (v14: a count, 5 bytes a body, and no search), the joints
-        // (v16: the next id and a count, none)
-        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1 + 4 + 5 * sim.bodies.len() + 4 + 8 + 4;
+        // (v16: the next id and a count, none), falling streams and
+        // loose fuel (v17: two counts, both empty)
+        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1 + 4 + 5 * sim.bodies.len() + 4 + 8 + 4 + 8;
         let end = v4.len() - 8;
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());

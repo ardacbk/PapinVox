@@ -178,10 +178,10 @@ struct Acc<'a> {
     sum: Vec3,
     radiance: Vec3,
     cells: u32,
-    /// the burning ones, and the highest water among them
+    /// The burning cells and whether the brick holds water.
     wick: (IVec3, IVec3),
     flame: f32,
-    water: i32,
+    water: bool,
     finish: u8,
     /// the last material looked up and where it is in `glows`
     last: (MaterialId, Option<usize>),
@@ -198,7 +198,7 @@ impl<'a> Acc<'a> {
             cells: 0,
             wick: (IVec3::MAX, IVec3::MIN),
             flame: 0.0,
-            water: i32::MIN,
+            water: false,
             finish: 0,
             last: (crate::world::AIR, None),
         }
@@ -207,7 +207,7 @@ impl<'a> Acc<'a> {
     #[inline]
     fn add(&mut self, c: IVec3, m: MaterialId) {
         if m == ids::WATER {
-            self.water = self.water.max(c.y);
+            self.water = true;
         }
         if m != self.last.0 {
             self.last = (m, self.glows.iter().position(|g| g.id == m));
@@ -227,10 +227,34 @@ impl<'a> Acc<'a> {
         }
     }
 
-    fn finish(self, corner: IVec3) -> Option<BrickLight> {
-        // no flame burns under water
-        let dry = self.water < self.wick.1.y;
-        let wick = (self.flame > 0.0 && dry).then(|| Wick { lo: self.wick.0.as_vec3(), hi: (self.wick.1 + IVec3::ONE).as_vec3(), height: self.flame });
+    fn finish(mut self, corner: IVec3, cell: impl Fn(usize) -> MaterialId) -> Option<BrickLight> {
+        // A wet wick in a freshly built brick has no visible flame. Water
+        // elsewhere in the brick cannot put out a dry neighbour.
+        if self.water && self.flame > 0. {
+            let (lo, hi) = self.wick;
+            self.wick = (IVec3::MAX, IVec3::MIN);
+            self.flame = 0.;
+            for z in lo.z..=hi.z {
+                for y in lo.y..=hi.y {
+                    for x in lo.x..=hi.x {
+                        let c = IVec3::new(x, y, z);
+                        let p = c - corner;
+                        let m = cell(cell_index_in_brick(p));
+                        let Some(g) = self.glows.iter().find(|g| g.id == m && g.flame > 0.) else { continue };
+                        let wet = |d: IVec3| {
+                            let n = p + d;
+                            n.min_element() >= 0 && n.max_element() < BRICK && cell(cell_index_in_brick(n)) == ids::WATER
+                        };
+                        if IVec3::AXES.into_iter().any(|d| wet(d) || wet(-d)) {
+                            continue;
+                        }
+                        self.wick = (self.wick.0.min(c), self.wick.1.max(c));
+                        self.flame = self.flame.max(g.flame);
+                    }
+                }
+            }
+        }
+        let wick = (self.flame > 0.).then(|| Wick { lo: self.wick.0.as_vec3(), hi: (self.wick.1 + IVec3::ONE).as_vec3(), height: self.flame });
         if self.cells == 0 {
             let half = Vec3::splat(BRICK as f32 * 0.5);
             let shows = self.finish != 0 || wick.is_some();
@@ -247,7 +271,6 @@ impl<'a> Acc<'a> {
         })
     }
 }
-
 /// The light of one world brick whose low corner is the cell `corner`, or
 /// `None` if nothing in it glows, burns, or is glass or polished. `glows` is
 /// [`crate::material::glows`].
@@ -282,7 +305,7 @@ pub fn brick_light(brick: &Brick, corner: IVec3, glows: &[Glow]) -> Option<Brick
                     }
                 }
             }
-            acc.finish(corner)
+            acc.finish(corner, |i| brick.get(i))
         }
     }
 }
@@ -297,9 +320,8 @@ pub fn dense_brick_light(cells: &[MaterialId; CELLS_PER_BRICK], corner: IVec3, g
             acc.add(corner + IVec3::new(i % BRICK, (i / BRICK) % BRICK, i / (BRICK * BRICK)), m);
         }
     }
-    acc.finish(corner)
+    acc.finish(corner, |i| cells[i])
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

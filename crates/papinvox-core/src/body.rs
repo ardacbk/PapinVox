@@ -374,6 +374,24 @@ impl VoxelBody {
         self.moments_revision = revision;
     }
 
+    /// Replace spent or doused fuel without changing connectivity. Keep
+    /// point velocities continuous if the new material shifts the centre.
+    pub(crate) fn char_cells(&mut self, cells: &[IVec3]) {
+        let com = self.com_world();
+        for &p in cells {
+            self.cells.set(p, crate::material::ids::CHAR);
+        }
+        if self.solid >= LARGE_PIECE {
+            self.moments = grid_moments(&self.cells, self.dims);
+            self.mass = large_mass(&self.moments);
+        } else {
+            self.moments.clear();
+            self.mass = mass_properties(self.solid_cells(), density);
+        }
+        self.linvel += self.angvel.cross((self.com_world() - com) * cell_m());
+        self.set_shape_revision(self.revision + 1);
+    }
+
     /// Take out `gone`, loose leaves in `bricks`: the piece keeps its box and
     /// its frame, and only those bricks have to be drawn again.
     pub(crate) fn drop_cells(&mut self, gone: &[(IVec3, MaterialId)], bricks: Vec<IVec3>) {

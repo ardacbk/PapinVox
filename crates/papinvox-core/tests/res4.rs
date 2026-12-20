@@ -202,7 +202,7 @@ fn a_chain_of_rings_through_each_other_hangs_still_under_a_heavy_ball() {
         blows += sim.blows.len();
         if tick >= 300 {
             for b in &sim.bodies {
-                fastest = fastest.max(b.linvel.length() / (10.0 * R as f32));
+                fastest = fastest.max(b.linvel.length());
             }
         }
     }

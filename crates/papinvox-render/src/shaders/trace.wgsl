@@ -1510,11 +1510,11 @@ fn glow_light(hp: vec3<f32>, n: vec3<f32>, sp: vec3<f32>, px: vec2<u32>, max_ste
         let d2 = dot(v, v);
         let reach = l.pos.w;
         if (d2 >= reach * reach) { continue; }
-        let dist = sqrt(d2);
-        let ndl = max(dot(n, v / max(dist, 1e-4)), 0.0);
+        let ndl = max(dot(n,v),0.)*inverseSqrt(max(d2,1e-8));
         // a lump up close lights a wide angle, not a point: soften inside it
         let r = l.col.w;
-        let win = clamp(1.0 - pow(dist / reach, 4.0), 0.0, 1.0);
+        let rr = d2/(reach*reach);
+        let win = 1.0 - rr * rr;
         let e = l.col.rgb * (ndl * win * win / max(d2, r * r + 1.0));
         let w = dot(e, vec3<f32>(0.2126, 0.7152, 0.0722));
         if (w <= 0.0) { continue; }
@@ -3927,9 +3927,9 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c = textureLoad(scene_in, vec2<i32>(hit_px + vec2<f32>(0.5)), 0).rgb;
         refl = mix(refl, c, edge);
     }
-    // (the flames are drawn after this pass, so the picture has none yet)
+    // Sample the same gas voxels before the primary fire draw.
     if (w >= 0.05) {
-        refl += mirror_flames(p0, rd, select(INF, t, found), 0.06);
+        refl = mirror_flames(p0, rd, select(INF, t, found), refl);
     }
     var base = textureLoad(scene_in, px, 0).rgb;
     // Recover the wave normal from the incident and reflected rays. Trace

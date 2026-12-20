@@ -553,7 +553,8 @@ impl Renderer {
         let sky_samples = sky_buffer(device, internal_size);
         let hits = hit_buffer(device, internal_size);
         let daylight = lights::light_buffer(device, "daylight", DAYLIGHT_N.iter().product::<u32>() as usize * 4);
-        let mut reflect = Reflect::new(device, &trace_mod);
+        let flames = flames::Flames::new(device, &effects.rbgl, &look);
+        let mut reflect = Reflect::new(device, &trace_mod, &flames.layout);
         let lod = lod::LodRes::empty(device);
         let near = lod::NearRes::empty(device);
         let (trace_bg, blit_bg) = Self::bind_groups(
@@ -602,7 +603,7 @@ impl Renderer {
             &light_res,
         );
         let initial = (grid.groups.len() * 4 + grid.pool.len() * 4) as u64;
-        let flames = flames::Flames::new(device, &effects.rbgl, &look);
+
         let mut renderer = Self {
             timer: GpuTimer::new(device, queue),
             ui_pass: ui::UiPass::new(device, queue, surface_format),
@@ -666,7 +667,8 @@ impl Renderer {
             near_spare: None,
         };
         if any_finish() {
-            renderer.finish = Some(finish::FinishPass::new(device, &trace_mod, &renderer.finish_inputs(), renderer.pipeline_cache.as_ref()));
+            renderer.finish =
+                Some(finish::FinishPass::new(device, &trace_mod, &renderer.finish_inputs(), &renderer.flames.layout, renderer.pipeline_cache.as_ref()));
         }
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("shader: {e}"));
@@ -1183,17 +1185,16 @@ impl Renderer {
         let mut sources: Vec<lights::Source> = grid.lights.values().filter_map(|l| lights::Source::of(l, Vec3::ZERO)).collect();
         let mut burning: Vec<Flame> = grid.lights.values().filter_map(|l| l.flame(Vec3::ZERO)).collect();
         burning.extend_from_slice(&self.lights.near_flames);
-        let mut flames = join_flames(burning);
         for (i, (pos, rot)) in poses.iter().enumerate() {
             let lit = grid.body_lights(i);
             for l in lit {
                 sources.extend(lights::Source::of(l, Vec3::ZERO).map(|s| lights::Source { centre: *pos + *rot * s.centre - o, ..s }));
             }
-            flames.extend(join_flames(lit.iter().filter_map(|l| l.flame_on(*pos - o, *rot)).collect()));
+            burning.extend(lit.iter().filter_map(|l| l.flame_on(*pos - o, *rot)));
         }
         sources.extend_from_slice(&self.lights.near);
-        sources.extend(flames.iter().map(lights::Source::flame));
-        self.lights.flames = flames;
+        sources.extend(join_flames(burning.clone()).iter().map(lights::Source::flame));
+        self.lights.flames = burning;
         // the same order every time, whatever the map's order
         sources.sort_by(|a, b| a.centre.x.total_cmp(&b.centre.x).then(a.centre.y.total_cmp(&b.centre.y)).then(a.centre.z.total_cmp(&b.centre.z)));
         let cpm = 10.0 * papinvox_core::res() as f32;
@@ -1528,7 +1529,8 @@ impl Renderer {
                 beginning_of_pass_write_index: None,
                 end_of_pass_write_index: Some(1),
             });
-            self.reflect.run(&mut enc, &self.hdr_tex, ts);
+            self.flames.prepare((device, queue, &mut enc), &self.look, &self.lights.flames, (o, f), s);
+            self.reflect.run(&mut enc, &self.hdr_tex, self.flames.reflections(), ts);
         }
         if fx_on {
             // the effects pass is timed from the start of their simulation to the end of their drawing
@@ -1540,7 +1542,7 @@ impl Renderer {
             self.fx_clock = s.time;
             self.effects.set_grass_sun(key_dir);
             self.effects.simulate(queue, &mut enc, o, s.dt, s.time, frame, s.grass, ts);
-            self.flames.prepare(queue, &self.lights.flames, o, f);
+
             // glass and polished surfaces are timed with the particles
             let finish = self.finish.as_mut().filter(|_| self.lights.finish != 0);
             let timer = self.timer.as_ref();
@@ -1568,6 +1570,7 @@ impl Renderer {
             });
             self.effects.draw(&mut rp, s.grass);
             self.flames.draw(&mut rp);
+            self.effects.draw_vapour(&mut rp);
             drop(rp);
             if let (Some(pass), Some((copy, _))) = (finish, &self.reflect.copy) {
                 let ts = timer.map(|t| wgpu::ComputePassTimestampWrites {
@@ -1575,7 +1578,7 @@ impl Renderer {
                     beginning_of_pass_write_index: None,
                     end_of_pass_write_index: Some(3),
                 });
-                pass.run(&mut enc, (&self.hdr_tex, copy), s.fast_lighting, self.body_count, ts);
+                pass.run(&mut enc, (&self.hdr_tex, copy), s.fast_lighting, self.body_count, self.flames.reflections(), ts);
             }
         }
         if taa_on {

@@ -17,6 +17,7 @@
 //!   P counters
 
 mod bench;
+mod burn;
 mod field_shots;
 mod import;
 mod offline;
@@ -407,6 +408,14 @@ fn main() {
         landscape.bridge = false;
     }
     let native = args.iter().any(|a| a == "--native");
+    if let Some(i) = args.iter().position(|a| a == "--fireline") {
+        burn::line(args.get(i + 1).map_or("output/fireline", String::as_str));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--burn") {
+        burn::run(args.get(i + 1).map_or("output/burn", String::as_str));
+        return;
+    }
     if let Some(i) = args.iter().position(|v| v == "--weather-shot") {
         weather::capture(landscape, args.get(i + 1).map_or("shots", String::as_str), native);
         return;

@@ -13,8 +13,10 @@ An open-source voxel game engine written in Rust. Voxels are drawn directly on t
 - **Editing tools** include brush, paint, line, box, room, ball and fill, a material picker and an inventory of 28 materials. Mark a box to copy, cut, fill or repaint it, then turn, mirror and stamp the copy. Undo and redo.
 - **Field tools:** fell trees with an axe, tow logs with a rope, climb with a grapple, plant saplings and wildflowers, span a stream with a footbridge, row a skiff.
 - **Structural support and physics:** whatever loses its connection to the ground breaks off and falls as a rigid body ([Rapier](https://rapier.rs)); a cut tree tips over from its foot.
-- **Volumetric water** that keeps its volume exactly: it fills wells and pours through broken sluice gates, floats boats and loose builds, splashes and leaves wakes.
-- **Fire** that spreads through wood and leaves, and blasts that break material by its hardness.
+- **Volumetric water** fills wells, floats boats and drives moving blades in a falling stream. A return pump conserves water between two ports.
+- **Fire** spreads through wood and leaves, follows falling branches and goes out on contact with water. Flames share a rising field of heat and fuel.
+- **Material fracture** splits timber along the grain, sends radial cracks through connected panes and breaks stone into chunks.
+- **Joints** include ropes, hinges, welds, ball joints, springs and sliders. Motors can drive, reverse or brake under a torque or force limit.
 - **Torches, glass and polished floors:** flames made of voxels that flicker and light the room, clear, stained and frosted glass, ray-traced mirror images in stone and metal.
 - **Appearance recipes:** how each material looks (rock strata, wood grain, masonry, mineral veins) is a small script, reloaded while the game runs.
 - **Deterministic simulation and small saves:** replays match bit for bit; a save stores only what changed.
@@ -38,6 +40,12 @@ cargo run --release -p papinvox-demo
 ```
 
 Choose **Play** to start on a wooded bank in Silver Vale. **Shift+B** toggles the construction brush. **F12** starts a local snow shower. WASD walks, Space jumps, Esc opens the menu, and EN/TR on the home screen switches the language.
+
+For a repeatable 1080p burning-tree benchmark, run
+`cargo run --release -p papinvox-demo -- --burn output/burn`. It saves
+sample frames and a CSV of simulation and rendering times. Use
+`--fireline output/fireline` to compare four identical fires side by
+side over time.
 
 | Key | Opens |
 | --- | --- |

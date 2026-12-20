@@ -429,26 +429,31 @@ pub fn burn(m: MaterialId) -> f32 {
     t.get(m as usize).copied().unwrap_or(0.0)
 }
 
-/// Energy it takes to crush a cubic metre of this material in a collision,
-/// J/m³ (see [`crate::impact`]); infinite for air, water and what never
-/// breaks (a hardness of one). It follows from the hardness; wood, which
-/// burns, is fibrous and takes eight times what a mineral as hard would.
+/// Crushing work per cubic metre, J/m³. Material hardness sets the
+/// indentation resistance. Splitting along fibres and the distribution
+/// of work over a contact patch are handled separately by `crate::impact`.
 pub fn toughness(m: MaterialId) -> f32 {
     if !blocks_ray(m) {
         return f32::INFINITY;
     }
     let h = hardness(m);
     if h >= 0.999 {
-        return f32::INFINITY;
-    }
-    let mineral = 2.5e6 * h * h + 4.0e4;
-    if burn(m) > 0.0 && !is_foliage(m) {
-        8.0 * mineral
+        f32::INFINITY
     } else {
-        mineral
+        2.5e6 * h * h + 4.0e4
     }
 }
 
+/// Old recordings tied resistance to flammability, including materials
+/// with no fibres. Keep this relationship local to the old impact rules.
+pub(crate) fn old_toughness(m: MaterialId) -> f32 {
+    let g = toughness(m);
+    if burn(m) > 0. && !is_foliage(m) {
+        8. * g
+    } else {
+        g
+    }
+}
 /// Does a hard blow crack this material into pieces around where it lands
 /// (stone, brick, glass), rather than only dent it (soil, sand, wood)?
 pub fn brittle(m: MaterialId) -> bool {

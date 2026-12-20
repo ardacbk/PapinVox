@@ -879,8 +879,9 @@ impl Engine {
     }
 
     /// Tie two points (global cells) together on the next tick: a rope
-    /// `length_m` long (0: as far as they are apart), a ball joint, a hinge
-    /// about `axis` or a weld (see [`Command::Join`] and
+    /// `length_m` long (0: as far as they are apart), a spring, a slider
+    /// with `length_m` travel each way, a ball joint, a hinge about `axis`
+    /// or a weld (see [`Command::Join`] and
     /// [`papinvox_core::joint`]). Each end holds on to the loose body it
     /// touches, else to that point of the world; the joint snaps above
     /// `strength_n` newtons (0: never). The joints are in
@@ -888,6 +889,11 @@ impl Engine {
     pub fn join(&mut self, kind: papinvox_core::joint::JointKind, a: Vec3, b: Vec3, length_m: f32, axis: Vec3, strength_n: f32) {
         let length = length_m / papinvox_core::voxel_size_m();
         self.sim.submit(Command::Join { kind: kind as u8, a, b, length, axis, strength: strength_n });
+    }
+
+    /// Power, brake, suspend or release a joint from [`Sim::joints`].
+    pub fn drive(&mut self, joint: u64, drive: papinvox_core::joint::Drive) {
+        self.sim.submit(Command::Drive { joint, drive });
     }
 
     /// Deal a blow of `energy` J at the point `at` (global cells) going
@@ -1144,6 +1150,7 @@ impl Engine {
                 | Command::Strike { .. }
                 | Command::Hold { .. }
                 | Command::Join { .. }
+                | Command::Drive { .. }
                 | Command::Unjoin { .. }
                 | Command::Throw { .. }
                 | Command::Ignite { .. }
@@ -1152,6 +1159,7 @@ impl Engine {
                 | Command::Crosscut { .. }
                 | Command::Hew { .. }
                 | Command::Pump { .. }
+                | Command::Transfer { .. }
                 | Command::SprayWater { .. }
                 | Command::Rules { .. }
                 | Command::Focus { .. } => None,
@@ -1730,6 +1738,10 @@ impl Engine {
         self.carry();
         self.follow_land();
         let changes = self.sim.step();
+        if !self.sim.fire.steam.is_empty() {
+            self.effects.quench(&self.sim.world, &self.sim.fire.steam);
+            self.ambience_due = 0.;
+        }
         self.field_feedback(&changes);
         for &(at, drain, units) in &self.sim.pumped {
             let litres = units as f32 / f32::from(papinvox_core::water::UNIT);
@@ -1894,15 +1906,17 @@ impl Engine {
             // Queue rain rings before update collects this frame's water impacts.
             self.effects.rain(self.camera.pos, rain, self.settings.wind * 0.5, self.settings.dt);
         }
+        self.ambience_due -= dt;
+        if self.ambience_due <= 0. {
+            self.fires = self.find_fires();
+        }
         self.effects.fires(&self.fires, self.camera.pos, self.settings.dt);
         self.effects.update(&mut self.sim);
         for (at, strength) in self.effects.splashes.clone() {
             self.builtin_sound(Sound::Splash { strength }, Some(at), 0.4 + 0.6 * strength);
         }
-        self.ambience_due -= dt;
         if self.ambience_due <= 0.0 {
             self.ambience_due = 0.25;
-            self.fires = self.find_fires();
             self.ambience = if self.paused() || !self.controls.sounds { Ambience::default() } else { self.listen() };
             if !self.paused() {
                 self.measure_acoustics();

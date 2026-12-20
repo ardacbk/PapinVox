@@ -20,6 +20,9 @@ pub const MAX_EMITTERS: usize = 4096;
 /// Grass blades at most (16 bytes each).
 pub const GRASS_CAP: u32 = 3 << 16;
 const CUBE_VERTS: u32 = 36;
+// Keep the two grass draws and their counters distinct from the per-frame
+// volume draw. The live particle lists grow from opposite ends.
+const VAPOUR_ARGS: u64 = 64;
 const BLADE_VERTS: u32 = 54;
 // Two DrawIndirect commands followed by the blade and lighting job counts.
 // Starting the far draw at vertex 54 selects the single-box blade geometry.
@@ -128,6 +131,7 @@ pub struct Effects {
     grass_pipe: wgpu::ComputePipeline,
     light_pipe: wgpu::ComputePipeline,
     cube_pipe: wgpu::RenderPipeline,
+    vapour_pipe: wgpu::RenderPipeline,
     blade_pipe: wgpu::RenderPipeline,
     cbgl: wgpu::BindGroupLayout,
     pub(crate) rbgl: wgpu::BindGroupLayout,
@@ -253,20 +257,27 @@ impl Effects {
             push_constant_ranges: &[],
         });
         let render = |entry: &str| {
+            let vapour = entry == "vs_vapour";
+            let over = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            };
+            let blend = vapour.then_some(wgpu::BlendState { color: over, alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, ..over } });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&rpl),
                 vertex: wgpu::VertexState { module: &rmod, entry_point: Some(entry), compilation_options: Default::default(), buffers: &[] },
                 fragment: Some(wgpu::FragmentState {
                     module: &rmod,
-                    entry_point: Some("fs"),
+                    entry_point: Some(if vapour { "fs_vapour" } else { "fs" }),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format: hdr, blend, write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: zbuf,
-                    depth_write_enabled: true,
+                    depth_write_enabled: !vapour,
                     depth_compare: wgpu::CompareFunction::Greater,
                     stencil: Default::default(),
                     bias: Default::default(),
@@ -281,7 +292,8 @@ impl Effects {
         let particles = buffer(device, "particles", PARTICLE_CAP as u64 * 32, U::STORAGE | U::COPY_DST);
         let emitters = buffer(device, "emitters", (MAX_EMITTERS * std::mem::size_of::<GpuEmitter>()) as u64, U::STORAGE | U::COPY_DST);
         let readback = if cfg!(test) { U::COPY_SRC } else { U::empty() };
-        let args = buffer(device, "effects draw args", 16 + std::mem::size_of_val(&GRASS_DRAW_ARGS) as u64, U::STORAGE | U::INDIRECT | U::COPY_DST | readback);
+        let vapour_pipe = render("vs_vapour");
+        let args = buffer(device, "effects draw args", VAPOUR_ARGS + 16, U::STORAGE | U::INDIRECT | U::COPY_DST | readback);
         // Two words per blade after the particle indices, without an extra storage binding.
         let alive = buffer(device, "live particles and grass lighting jobs", u64::from(PARTICLE_CAP + 2 * GRASS_CAP) * 4, U::STORAGE);
         let params = buffer(device, "effects params", std::mem::size_of::<FxParams>() as u64, U::UNIFORM | U::COPY_DST);
@@ -293,6 +305,7 @@ impl Effects {
             grass_pipe,
             light_pipe: compute("fx_light_grass"),
             cube_pipe,
+            vapour_pipe,
             blade_pipe,
             cbgl,
             rbgl,
@@ -540,6 +553,7 @@ impl Effects {
             queue.write_buffer(&self.emitters, 0, bytemuck::cast_slice(&self.pending));
         }
         queue.write_buffer(&self.args, 0, bytemuck::cast_slice(&[CUBE_VERTS, 0, 0, 0]));
+        queue.write_buffer(&self.args, VAPOUR_ARGS, bytemuck::cast_slice(&[18u32, 0, 0, 0]));
         if scan {
             queue.write_buffer(&self.args, 16, bytemuck::cast_slice(&GRASS_DRAW_ARGS));
         }
@@ -573,6 +587,14 @@ impl Effects {
         self.stats.emitted_total += self.pending_n as u64;
         self.pending.clear();
         self.pending_n = 0;
+    }
+
+    /// Blend smoke over the hot core of the flames and all opaque particles.
+    pub(crate) fn draw_vapour<'a>(&'a self, rp: &mut wgpu::RenderPass<'a>) {
+        let Some(rbg) = &self.rbg else { return };
+        rp.set_pipeline(&self.vapour_pipe);
+        rp.set_bind_group(0, rbg, &[]);
+        rp.draw_indirect(&self.args, VAPOUR_ARGS);
     }
 
     /// Draw the live particles and (if `grass`) the blades, in a render pass

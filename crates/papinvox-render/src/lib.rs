@@ -57,6 +57,8 @@ pub const TRACE_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/flame.wgsl"),
     "\n",
+    include_str!("shaders/fire_grid.wgsl"),
+    "\n",
     include_str!("shaders/glass.wgsl")
 );
 pub const BLIT_WGSL: &str = include_str!("shaders/blit.wgsl");
@@ -68,6 +70,8 @@ const FLAMES_WGSL: &str = concat!(
     include_str!("shaders/air.wgsl"),
     "\n",
     include_str!("shaders/flame.wgsl"),
+    "\n",
+    include_str!("shaders/fire_grid.wgsl"),
     "\n",
     include_str!("shaders/flames.wgsl")
 );
@@ -153,6 +157,7 @@ mod tests {
             ("blueprint and finish", plan.as_str()),
             ("finish", glazed.as_str()),
             ("flames", super::FLAMES_WGSL),
+            ("voxel gas", super::flames::GAS_WGSL),
             ("trace", trace.as_str()),
             ("effects", effects.as_str()),
             ("blit", super::BLIT_WGSL),

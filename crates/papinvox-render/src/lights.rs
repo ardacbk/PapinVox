@@ -6,7 +6,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
-use std::collections::HashMap;
+use papinvox_core::fasthash::FastMap;
 
 use crate::*;
 use papinvox_core::lights::Flame;
@@ -113,7 +113,7 @@ pub fn layout(sources: &[Source], origin: IVec3, size: IVec3, cells_per_metre: f
         })
         .collect();
     // per grid cell: (how much it gets from the light at its centre, light)
-    let mut lists: HashMap<u32, Vec<(f32, u32)>> = HashMap::new();
+    let mut lists: FastMap<u32, Vec<(f32, u32)>> = FastMap::default();
     for (i, l) in lights.iter().enumerate() {
         let c = Vec3::new(l.pos[0], l.pos[1], l.pos[2]);
         let reach = l.pos[3];
@@ -143,8 +143,12 @@ pub fn layout(sources: &[Source], origin: IVec3, size: IVec3, cells_per_metre: f
     for k in keys {
         let list = lists.get_mut(&k).expect("listed cell");
         if list.len() > MAX_PER_CELL {
-            list.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // Sorting every candidate dominates the cost of dense moving
+            // lights. Partition first, retaining the same tie break by id.
+            let strongest = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+            list.select_nth_unstable_by(MAX_PER_CELL, strongest);
             list.truncate(MAX_PER_CELL);
+            list.sort_unstable_by(strongest);
         }
         grid[k as usize] = ((grid.len() as u32) << 8) | list.len() as u32;
         grid.extend(list.iter().map(|e| e.1));

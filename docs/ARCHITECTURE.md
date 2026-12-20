@@ -87,15 +87,39 @@ tick it applies in. One tick runs, in order:
    `Command::Object` takes a whole object out at once (`object.rs`: the
    touching cells of one family, such as a flower or a log), as a body or
    removed.
-3. **Water** (`water.rs`). Water lives on its own 20 cm grid and keeps its
-   volume exactly: it flows, fills basins and pushes bodies.
-   `Command::Pump` walks open faces around the picked cell in a stable
-   order, with a 384-cell search budget. It books the actual transfer to
-   sources or sinks, wakes affected neighbours and refreshes the surface.
+3. **Water** (`water.rs`, `water/cascade.rs`). A 20 cm volume cell has
+   eight 10 cm subcells. Solid planes on the fine grid also seal faces.
+   Each unit is 1/64 of a litre. Gravity advances water from the bottom
+   up at 30 Hz, reusing the space that the downstream parcel just freed.
+   Free streams carry vertical momentum. Each column of occupied world
+   voxels in the stream tests the first moving face it reaches and
+   transfers a share of the parcel's impulse there. Submerged cells
+   instead exchange buoyancy and drag with the surrounding current.
+   `Command::Pump` adds or removes water at a port. `Command::Transfer`
+   moves only the volume available at both ports in one operation.
+   The outlet layer limits the delivery head. Airborne water remains in
+   the volume balance until it lands in a reachable cell.
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
-   simulated with Rapier (enhanced determinism). Colliders are built on a
-   10 cm grid whatever the cell size.
+   simulated with Rapier (enhanced determinism). Colliders use a 10 cm
+   grid at every resolution. A grip solves for the effective mass at the
+   picked point, including its angular response about the centre of mass.
+   Ball joints connected to a support dissipate swing. A free assembly
+   retains its linear momentum.
 
+`Command::Join` attaches two points. A slider's length is the travel
+on each side of its neutral position in world cells. A spring's length
+is the distance between its ends at rest. `Command::Drive` can centre a
+slider or tune a spring with `Drive::Elastic` (N/m and N s/m). A
+`Drive::Motor` on a hinge takes rad/s and a torque limit in N m, on a
+slider m/s and a force limit in N. Zero target speed applies the brake.
+
+`Damage::natural` resolves a directed impact on the material grid.
+Indentation work depends on hardness. The spread of the contact patch
+distributes the load on fibres. A concentrated blow splits wood along
+its grain. The glass solver finds the local sheet normal and follows
+connected glass columns for radial cracks and rings. Stone parts into
+chunks and masonry along courses. Rules through revision 9 retain their
+original impact response for replay.
 A `Command::Crosscut` removes a local slice through the longest dimension
 of a moving build. It targets a body id and local hit cell, so the cut
 stays aligned with the build. When two pieces separate, they receive
@@ -195,13 +219,14 @@ Search revision 4 stores these physics rules in new checkpoints and
 replays. Earlier revisions retain linear drag and the original 10 cm
 fragment threshold for every material.
 
-`fire.rs` keeps the burning 10 cm blocks with the tick each burns out in.
-`Command::Ignite` lights one; every sixth tick the fire spreads by hashed
-chances, turns burning cells to the glowing `ember` material, burns blocks
-away (the cleared cells go through the support search like a dig) or, with
-water in or above them, puts them out (`char`). Saves store the burning
-blocks; the digest includes them.
-
+`fire.rs` tracks the expiry tick of each burning 10 cm block.
+`Command::Ignite` lights fuel and every sixth tick a deterministic
+spread step chars or consumes cells. Removal triggers the same support
+search as digging. A detached block keeps its remaining burn time in
+the moving body's pattern frame. Water on an exposed face or a jet
+hitting the fuel quenches it and emits steam. Format 17 checkpoints
+include moving fuel, falling water speeds and joint drives and loads.
+These behaviours use simulation revision 10.
 The land made from parameters can be kept on disk between starts
 (`cache.rs`: chunks as in saves, LZ4-compressed, checksummed). The app's
 `land_cache` keeps the world and the first view's coarse levels in the
@@ -373,26 +398,24 @@ covers the box and the near land past it (`Renderer::set_near_lights` adds
 the near window's lights; its corner is `Params::lights_o`); past the box the
 shadow ray is traced through the drawn land.
 
-**Flames.** A material with a `flame` height burns wherever its cells have
-open space above. `lights.rs` in the core turns each brick of them into one
-`Flame`, and flames that touch become one fire. The renderer
-(`flames.rs`, `shaders/flames.wgsl`) draws a box per fire and walks the
-voxels in it, so a flame is made of whole cells of the same size as the
-world's; nothing is simulated or stored for it. Its light is a `GpuLight`
-whose strength and place waver on the CPU once a frame. The temporal blend
-would smear a flame over some twenty frames, so it writes how much history
-may be kept into the picture's alpha.
+**Flames.** Each burning surface brick feeds the same sparse field
+(`flames.rs`, `shaders/gas.wgsl`). Up to 512 pages of 16³ gas cells
+carry heat, fuel, lift and soot between frames. A one-cell halo allows
+transport across page boundaries. A larger fire can use a coarser
+transport pitch. Each world voxel contains 2×2×2 separately shaded
+fire cubes, 1.25 cm on a side at the default resolution.
+`shaders/fire_grid.wgsl` walks to the first hot cube, samples its heat
+once at its centre and shades its visible face. A hot pixel rejects
+temporal history. Smoke, sparks and steam also have cubic geometry.
+The visual field never feeds back into the deterministic simulation.
 
-**Glass and polish.** The trace walks on through glass to what is behind it
-and marks the pixel; a polished cell leaves its gloss there. If any such
-material is registered and near, one more pass (`finish.rs`,
-`shaders/finish.wgsl`) runs after the particles: for a marked pixel it walks
-the ray through the panes, tints, blurs behind frost, and traces one
-mirrored ray. A world without such materials compiles and runs none of it.
-The sun map keeps a second layer with what glass leaves of the sunlight.
-Flames are not voxels in the grid, so mirrors and water add their shape from
-the list of lights.
-
+**Glass and polish.** The trace walks through glass and marks pixels for
+a second pass (`finish.rs`, `shaders/finish.wgsl`). This pass tints and
+offsets the view through a pane, highlights exposed cut edges, blurs
+behind frost and traces a reflected ray. The sun map stores a second
+layer for glass transmission. Reflected rays in glass, polished surfaces
+and water step across occupied gas pages and visit exactly the same
+fire cubes as the primary view.
 **Sky.** `sky.rs` turns a sun direction into the key light (the sun, or the
 moon once the sun is down). The trace draws the sky, the stars and the moon,
 and the clouds: a layer of 20 m voxels from 240 to 400 m, found by a grid walk

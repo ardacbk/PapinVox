@@ -1,19 +1,14 @@
 //! What a hard collision breaks.
 //!
-//! A contact that closes faster than [`crate::physics::IMPACT_SPEED_MS`]
-//! takes energy out of the motion (half the contact impulse times the
-//! closing speed). That energy is shared between the two sides, the weaker
-//! one taking more, and crushes material where they met: the volume it pays
-//! for at the material's [`crate::material::toughness`]. A
-//! [`crate::material::brittle`] material also cracks around the crushed
-//! spot, along the faces of a cell pattern, so that a block of stone
-//! dropped from high up lands in pieces and a wall hit by something heavy
-//! comes down in lumps. What only dents (soil, wood) keeps its shape around
-//! the dent.
+//! A contact loses the kinetic energy of its normal motion. The weaker
+//! side takes the larger share. Hardness sets the volume that can be
+//! crushed. Brittle stone fractures into lumps, masonry parts along
+//! courses, fibres part along the grain and cracks travel within the
+//! connected sheet of glass they started in.
 //!
-//! Everything here is a pure function of the cells and the hit, so the
-//! simulation stays deterministic and nothing new is kept between ticks.
-
+//! These functions use the material grid, contact and seed only.
+mod fibre;
+mod pane;
 use crate::material::{blocks_ray, brittle, fracture, toughness, Fracture};
 use crate::world::MaterialId;
 use glam::{IVec3, Vec3};
@@ -68,9 +63,17 @@ pub struct Damage {
 impl Damage {
     pub const NONE: Self = Self { crush: 0.0, crack: 0.0, spacing: 1, toughness: f32::INFINITY, style: Fracture::Dent, axis: Vec3::Y, fine: false };
 
-    /// What `energy` (J) does to material `m`.
+    /// A coarse dent or crush at 10 cm resolution. Use [`Damage::natural`]
+    /// for directed blows with material-specific cracks at full resolution.
     pub fn of(energy: f32, m: MaterialId) -> Self {
-        let g = toughness(m);
+        Self::crushing(energy, m, toughness(m))
+    }
+
+    pub(crate) fn legacy(energy: f32, m: MaterialId) -> Self {
+        Self::crushing(energy, m, crate::material::old_toughness(m))
+    }
+
+    fn crushing(energy: f32, m: MaterialId, g: f32) -> Self {
         if !g.is_finite() || !energy.is_finite() || energy <= 0.0 {
             return Self::NONE;
         }
@@ -93,7 +96,11 @@ impl Damage {
     /// times as far, brick along courses 10 cm high, wood in splinters
     /// 7.5 cm thick along its grain (from [`SPLIT_FROM_M`]).
     pub fn natural(energy: f32, m: MaterialId, axis: Vec3) -> Self {
-        let d = Self::of(energy, m);
+        Self::directed(energy, m, axis, false)
+    }
+
+    pub(crate) fn directed(energy: f32, m: MaterialId, axis: Vec3, legacy: bool) -> Self {
+        let mut d = if legacy { Self::legacy(energy, m) } else { Self::of(energy, m) };
         if d.is_none() {
             return d;
         }
@@ -101,12 +108,21 @@ impl Damage {
         let r = d.crush * cm;
         let cells = |metres: f32, least: i32| ((metres / cm).round() as i32).max(least);
         let style = fracture(m);
+        // A fibre bundle loaded across the grain shares work along the
+        // fibres. Its length is three times its width at the onset of
+        // tearing. Equate its ellipsoidal volume to the crushed volume.
+        let onset = if legacy { SPLIT_FROM_M } else { SPLIT_FROM_M * 3.0f32.cbrt() };
+        if !legacy && style == Fracture::Splinter && r > onset {
+            // After fibres separate most of the remaining work opens
+            // the split. Little of it goes into further indentation.
+            d.crush = (onset + 0.08 * (r - onset)) / cm;
+        }
         let (crack, spacing) = match style {
             Fracture::Dent => (0.0, 2),
             Fracture::Chunks => ((r * CRACK_REACH).min(MAX_CRACK_M), cells((r * 1.5).clamp(0.15, 0.4), 2)),
             Fracture::Shatter => ((r * 4.0 * CRACK_REACH).min(3.0 * MAX_CRACK_M), cells((r * 2.0).clamp(0.1, 0.3), 3)),
             Fracture::Courses => ((r * CRACK_REACH).min(MAX_CRACK_M), cells(0.1, 3)),
-            Fracture::Splinter if r < SPLIT_FROM_M => (0.0, cells(0.075, 3)),
+            Fracture::Splinter if r < onset => (0.0, cells(0.075, 3)),
             Fracture::Splinter => ((r * 2.0 * CRACK_REACH).min(1.5 * MAX_CRACK_M), cells(0.075, 3)),
         };
         Self { crack: crack / cm, spacing, style, axis: axis.try_normalize().unwrap_or(Vec3::Y), fine: true, ..d }
@@ -120,7 +136,11 @@ impl Damage {
 /// The shares of a blow's energy that the two sides of materials `a` and
 /// `b` take: the weaker one more, an unbreakable one nothing.
 pub fn shares(a: MaterialId, b: MaterialId) -> (f32, f32) {
-    let (ga, gb) = (toughness(a), toughness(b));
+    energy_shares(a, b, toughness)
+}
+
+pub(crate) fn energy_shares(a: MaterialId, b: MaterialId, work: fn(MaterialId) -> f32) -> (f32, f32) {
+    let (ga, gb) = (work(a), work(b));
     match (ga.is_finite(), gb.is_finite()) {
         (false, false) => (0.0, 0.0),
         (true, false) => (1.0, 0.0),
@@ -131,8 +151,23 @@ pub fn shares(a: MaterialId, b: MaterialId) -> (f32, f32) {
 
 /// Energy it took to break these cells, J.
 pub fn spent(cells: &[(IVec3, MaterialId)]) -> f32 {
+    crush_work(cells, toughness)
+}
+
+pub(crate) fn crush_work(cells: &[(IVec3, MaterialId)], work: fn(MaterialId) -> f32) -> f32 {
     let cm = crate::body::cell_m();
-    cells.iter().map(|c| toughness(c.1)).filter(|g| g.is_finite()).sum::<f32>() * cm * cm * cm
+    cells.iter().map(|c| work(c.1)).filter(|g| g.is_finite()).sum::<f32>() * cm * cm * cm
+}
+
+/// Fibres distribute the work of a broad landing along the grain. Use
+/// the measured spread of the manifold about its centroid in m². A point
+/// tool puts all its work into one local fracture.
+pub(crate) fn local_work(energy: f32, m: MaterialId, spread: f32) -> f32 {
+    if fracture(m) == Fracture::Splinter {
+        energy / (1. + spread / SPLIT_FROM_M.powi(2))
+    } else {
+        energy
+    }
 }
 
 fn hash3(seed: u32, p: IVec3) -> u32 {
@@ -149,20 +184,34 @@ fn unit(h: u32) -> f32 {
 /// edge ragged by a hash of `seed`), and those on the crack faces round it.
 /// Only cells in `lo..=hi` are looked at.
 ///
-/// Finer than 10 cm the break is worked out on the 10 cm grid the physics
-/// collides on, and whole blocks of it go: a crack thinner than that
-/// would leave pieces the colliders cannot tell apart.
+/// Directed blows are cut on the material grid, including at fine
+/// resolutions. The coarse model keeps 10 cm cells intact.
 pub fn broken_cells(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3) -> Vec<(IVec3, MaterialId)> {
+    broken_under(get, centre, d, seed, lo, hi, false)
+}
+
+pub(crate) fn broken_under(
+    get: impl Fn(IVec3) -> MaterialId,
+    centre: Vec3,
+    d: &Damage,
+    seed: u32,
+    lo: IVec3,
+    hi: IVec3,
+    legacy: bool,
+) -> Vec<(IVec3, MaterialId)> {
+    let work = if legacy { crate::material::old_toughness } else { toughness };
     let r = crate::res();
     if d.fine && !d.is_none() {
         return match d.style {
-            Fracture::Dent | Fracture::Chunks => broken_grid(get, centre, d, seed, lo, hi),
+            Fracture::Dent | Fracture::Chunks => broken_grid(get, centre, d, seed, lo, hi, work),
+            Fracture::Shatter if !legacy => pane::shatter(get, centre, d, seed, lo, hi),
+            Fracture::Splinter if !legacy => fibre::split(get, centre, d, seed, lo, hi),
             Fracture::Shatter => shattered(get, centre, d, seed, lo, hi),
-            _ => broken_along(get, centre, d, seed, lo, hi),
+            _ => broken_along(get, centre, d, seed, lo, hi, work),
         };
     }
     if r <= 1 || d.is_none() {
-        return broken_grid(get, centre, d, seed, lo, hi);
+        return broken_grid(get, centre, d, seed, lo, hi, work);
     }
     let (rv, rf) = (IVec3::splat(r), r as f32);
     // a block is of the material at its middle, or of any cell in it
@@ -175,7 +224,7 @@ pub fn broken_cells(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage,
     };
     let coarse = Damage { crush: d.crush / rf, crack: d.crack / rf, spacing: (d.spacing / r).max(2), ..*d };
     let mut out = vec![];
-    for (q, _) in broken_grid(block, centre / rf, &coarse, seed, lo.div_euclid(rv), hi.div_euclid(rv)) {
+    for (q, _) in broken_grid(block, centre / rf, &coarse, seed, lo.div_euclid(rv), hi.div_euclid(rv), work) {
         for i in 0..r * r * r {
             let c = q * r + IVec3::new(i % r, (i / r) % r, i / (r * r));
             let m = get(c);
@@ -188,7 +237,15 @@ pub fn broken_cells(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage,
     out
 }
 
-fn broken_grid(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3) -> Vec<(IVec3, MaterialId)> {
+fn broken_grid(
+    get: impl Fn(IVec3) -> MaterialId,
+    centre: Vec3,
+    d: &Damage,
+    seed: u32,
+    lo: IVec3,
+    hi: IVec3,
+    work: fn(MaterialId) -> f32,
+) -> Vec<(IVec3, MaterialId)> {
     let mut out = vec![];
     if d.is_none() {
         return out;
@@ -258,7 +315,7 @@ fn broken_grid(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed
                 if !blocks_ray(m) {
                     continue;
                 }
-                let g = toughness(m);
+                let g = work(m);
                 if !g.is_finite() {
                     continue;
                 }
@@ -303,6 +360,7 @@ fn shattered(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: 
         2
     };
     let (u, v) = ((w + 1) % 3, (w + 2) % 3);
+    let work = crate::material::old_toughness;
     let spokes = Spokes::new(d, seed);
     let (crush2, crack2) = (d.crush * d.crush, d.crack * d.crack);
     // the crushed ball of the softest material reaches this far
@@ -324,7 +382,7 @@ fn shattered(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: 
                     continue;
                 }
                 let m = get(c);
-                let g = toughness(m);
+                let g = work(m);
                 if !blocks_ray(m) || !g.is_finite() {
                     continue;
                 }
@@ -341,7 +399,15 @@ fn shattered(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: 
 
 /// [`broken_cells`] for what breaks along the lines it was built on: the
 /// joints of brick, the grain of wood.
-fn broken_along(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3) -> Vec<(IVec3, MaterialId)> {
+fn broken_along(
+    get: impl Fn(IVec3) -> MaterialId,
+    centre: Vec3,
+    d: &Damage,
+    seed: u32,
+    lo: IVec3,
+    hi: IVec3,
+    work: fn(MaterialId) -> f32,
+) -> Vec<(IVec3, MaterialId)> {
     let mut out = vec![];
     let reach = d.crush.max(d.crack);
     let a = (centre - Vec3::splat(reach)).floor().as_ivec3().max(lo);
@@ -390,7 +456,7 @@ fn broken_along(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, see
                     continue;
                 }
                 let m = get(c);
-                let g = toughness(m);
+                let g = work(m);
                 if !blocks_ray(m) || !g.is_finite() {
                     continue;
                 }
@@ -415,7 +481,6 @@ fn broken_along(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, see
     }
     out
 }
-
 /// The grain of the wood round `centre`, an axis (0, 1 or 2): the way a
 /// post or a beam is turned, else the way the wood runs furthest, lying
 /// rather than upright unless it is half as tall again as it is long
@@ -582,9 +647,12 @@ impl crate::body::VoxelBody {
     /// (cells) takes out of this body; returns them (local cell, material)
     /// for [`crate::body::VoxelBody::rebuild_after_carve`].
     pub fn shatter(&mut self, centre: Vec3, d: &Damage, seed: u32) -> Vec<(IVec3, MaterialId)> {
+        self.shatter_under(centre, d, seed, false)
+    }
+    pub(crate) fn shatter_under(&mut self, centre: Vec3, d: &Damage, seed: u32, legacy: bool) -> Vec<(IVec3, MaterialId)> {
         let local = self.to_local(centre);
         let d = &Damage { axis: self.rot.inverse() * d.axis, ..*d };
-        let gone = broken_cells(|c| self.get(c), local, d, seed, IVec3::ZERO, self.dims - IVec3::ONE);
+        let gone = broken_under(|c| self.get(c), local, d, seed, IVec3::ZERO, self.dims - IVec3::ONE, legacy);
         for &(c, _) in &gone {
             self.cells.set(c, crate::world::AIR);
         }
@@ -612,7 +680,11 @@ mod tests {
         assert!(Damage::of(50.0, STONE).is_none());
         let stone = Damage::of(5000.0, STONE);
         assert!(stone.crush > 0.0 && stone.crack > stone.crush, "{stone:?}");
-        let wood = Damage::of(5000.0, PLANKS);
+        let plank = Damage::of(5000.0, PLANKS);
+        assert!(plank.crush > stone.crush && plank.crack == 0.0, "{plank:?}");
+        assert_eq!(plank.toughness, toughness(PLANKS));
+        // Recordings through rule 9 used the old burn multiplier.
+        let wood = Damage::legacy(5000.0, PLANKS);
         assert!(wood.crush > 0.0 && wood.crush < stone.crush && wood.crack == 0.0, "{wood:?}");
         assert!(Damage::of(1e9, AIR).is_none());
     }

@@ -17,6 +17,7 @@ gradient shale_g = 0 #34363a, 0.25 #565a5e, 0.5 #7c7e7c, 0.75 #a19d92, 1 #c9c3b4
 gradient brick_g = 0 #4c2018, 0.3 #853a25, 0.6 #b25636, 0.82 #cc7650, 1 #e09c76
 gradient oak_g = 0 #321914, 0.22 #69341f, 0.49 #aa6031, 0.7 #d59350, 0.89 #eebb78, 1 #ffda97
 gradient ash_g = 0 #22191b, 0.19 #423132, 0.38 #6d5041, 0.59 #9b7a5a, 0.78 #b79e78, 1 #e4d1aa
+gradient sawn_g = 0 #432614, 0.18 #784528, 0.36 #a56637, 0.56 #c5894d, 0.76 #dea965, 1 #f7d49b
 gradient beds_g = 0 #7a4a2c, 0.3 #ad7442, 0.55 #cf9a5c, 0.8 #e6bf83, 1 #f6dfb0
 gradient dirt_g = 0 #2a1c13, 0.28 #4a3221, 0.52 #6d4c32, 0.76 #8f6a48, 1 #b89268
 gradient grass_g = 0 #183f32, 0.29 #326b3d, 0.48 #60963a, 0.68 #90b648, 1 #e2ce73
@@ -104,41 +105,47 @@ look heartwood {
     albedo = mix(#aa6944, #f6d8a0, 0.41 + fleck)
 }
 
-# Weathered ash. Pale chips and long interruptions in the grain, sampled
-# only at cell centres. The frame follows the cut of each post and beam.
+# Sawn timber. One colour per voxel in material coordinates. Growth
+# bands wrap around knots and continue across a cut on a moving piece.
 look planks {
-    let u = mix(cell.x, cell.z, abs(face.x))
+    let u = cell.x
     let v = mix(cell.y, cell.z, abs(face.y))
-    let facepos = abs(dot(cell, face))
-    let cut = floor(facepos / 72mm)
-    let w = noise(vec3(u * 0.31, v, facepos + 3cm), 14cm) - 0.5
-    # Vary the width, length and seam positions independently. The
-    # two ends of a board meet at the same chipped line.
-    let course = (v + w * 46mm + (noise(cell, 77cm) - 0.5) * 93mm) / 20cm
+    let w = mix(cell.z, cell.y, abs(face.y))
+    let course = v / 20cm
     let row = floor(course)
-    let length = 1.29m + 1.32m * hash(vec3(row, cut, 61))
-    let run = u / length + hash(vec3(row, cut, 243))
-    let shift = (hash(vec3(row, floor(run + 0.5), cut)) - 0.5) * 0.42
-    let along = run + shift + w * 2cm / length
-    let seed = hash(vec3(row, floor(along), cut))
-    let dist = min(0.5 - abs(fract(course) - 0.5), (0.5 - abs(fract(along) - 0.5)) * length / 20cm)
-    let nick = flecks(vec3(u * 0.6, v, facepos), 24mm)
-    let gap = 1 - step(0.034 + (nick - 0.5) * 0.041, dist)
-    let rim = step(0.91 + (nick - 0.5) * 0.080, fract(course)) * (1 - gap)
-    let band = v + w * 7cm
-    let grain = flecks(vec3(u * (0.052 + seed * 0.041), band, seed * 7m), 19mm)
-    let patch = noise(vec3(u * 0.43, band, seed * 6m), 15cm)
-    let chip = flecks(vec3(u * 0.6, band, seed * 13m), 21mm)
-    let worn = smoothstep(0.64, 0.80, patch + (1 - chip) * 0.20 + (grain - 0.5) * 0.12)
-    relief = max(gap * (16mm + nick * 11mm), 3mm + seed * 7mm + worn * 18mm + (grain - 0.5) * 8mm)
-    let pale = step(0.686, patch + chip * 0.19)
-    let streak = flecks(vec3(u * 0.167, band + seed * 26cm, seed * 11m), 48mm)
-    let split = smoothstep(0.74, 0.89, streak + (patch - 0.5) * 0.51)
-    let wood = 0.47 + 0.35 * (seed - 0.5) + floor(grain * 4) * 0.043 + (chip - 0.5) * 0.115 + 0.15 * pale - 0.17 * step(0.95, grain) + (0.5 - streak) * 0.12 - 0.13 * split
-    let tint = mix(vec3(1), vec3(0.77, 0.92, 1.18), pale * 0.8)
-    albedo = gradient(ash_g, wood + 0.11 * rim - 0.32 * gap - worn * 0.074) * tint
+    let depth = floor(w / 10cm)
+    let boardlength = 1.6m + hash(vec3(row, depth, 33)) * 1.7m
+    let section = u / boardlength + hash(vec3(row, depth, 91))
+    let board = vec3(row, floor(section), depth)
+    let warm = hash(board + vec3(16, 9, 4))
+    let phase = warm * 3.7m
+    let axial = fract(section) * boardlength
+    let transverse = fract(course) * 20cm
+    let d = min(transverse, 20cm - transverse)
+    let gap = 1 - step(0.55 * 10cm / res, min(d, min(axial, boardlength - axial)))
+    let lip = 1 - step(1.5 * 10cm / res, transverse)
+    let knotx = axial - boardlength * (0.13 + hash(board) * 0.74)
+    let knoty = transverse - 20cm * (0.22 + hash(board + vec3(42, 3, 71)) * 0.56)
+    let radius = length(vec3(knotx * 0.54, knoty, 0))
+    let knot = 1 - smoothstep(1cm, 3cm, radius)
+    let bow = (1 - smoothstep(0cm, 14cm, radius)) * knoty * 0.95
+    let wave = noise(vec3(u * 0.17, v, phase), 22cm) - 0.5
+    let line = v - bow + wave * 11cm + u * (warm - 0.5) * 0.04
+    let fibre = noise(vec3(u * 0.085, line, phase), 45mm)
+    let grain = noise(vec3(u * 0.025, line, phase), 19mm)
+    let streak = step(0.65, fibre) * (0.5 + 0.5 * grain)
+    let ring = fract((line + phase) / 77mm)
+    let band = 1 - smoothstep(0.05, 0.31, ring)
+    let variation = 0.24 * (warm - 0.5) + 0.30 * (fibre - 0.5) + 0.18 * (grain - 0.5)
+    let colour = 0.61 + variation + 0.07 * lip - 0.12 * band - 0.10 * streak - 0.37 * knot - 0.30 * gap
+    let core = length(vec3(fract(cell.y / 20cm) - 0.5, (fract(cell.z / 10cm) - 0.5) * 0.5, 0))
+    let rings = fract(5.6 * core + wave * 0.50)
+    let end = 0.48 + 0.20 * warm - 0.14 * step(0.62, rings) - 0.25 * gap
+    relief = gap * 14mm + knot * 8mm + 3mm * band
+    albedo = gradient(sawn_g, mix(colour, end, abs(face.x)))
 }
 
+# Weathered structural timber. Each beam follows its own cut.
 look post {
     let u = cell.y
     let v = mix(cell.x, cell.z, abs(face.x))

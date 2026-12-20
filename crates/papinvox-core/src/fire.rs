@@ -3,8 +3,8 @@
 //! embers ([`ids::EMBER`], which light their surroundings) and, when the
 //! block's burn time is up, to nothing, so what it held up falls. Ten times a
 //! second each burning block may set fire to its neighbours: upwards most
-//! readily, downwards least. Water in the block or just above it puts the
-//! fire out and leaves char.
+//! readily, downwards least. Water touching a burning face puts the block out
+//! and leaves char. A wall or a diagonal gap insulates the fuel.
 //!
 //! Like physics and water the fire works on 10 cm blocks whatever the voxel
 //! size, and like everything in the simulation it is deterministic: the
@@ -13,7 +13,9 @@
 use crate::material::{self, ids};
 use crate::rng::hash2;
 use crate::world::{brick_of, cell_index_in_brick, Brick, ChangeSet, MaterialId, World, AIR, BRICK};
-use glam::IVec3;
+use glam::{IVec3, Vec3};
+
+mod contact;
 use std::collections::BTreeMap;
 
 /// The fire updates every this many ticks (10 Hz).
@@ -39,6 +41,10 @@ pub fn can_burn(world: &World, at: IVec3) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Fire {
     burning: BTreeMap<(i32, i32, i32), u64>,
+    pub(crate) loose: BTreeMap<(u64, i32, i32, i32), u64>,
+    moving: BTreeMap<u64, contact::Wicks>,
+    /// Contact points that produced steam in the last tick (cosmetic).
+    pub steam: Vec<Vec3>,
 }
 
 /// The 10 cm block holding a cell.
@@ -82,12 +88,12 @@ fn contains_water(world: &World, b: IVec3) -> bool {
 
 impl Fire {
     pub fn is_empty(&self) -> bool {
-        self.burning.is_empty()
+        self.burning.is_empty() && self.loose.is_empty()
     }
 
-    /// Number of burning blocks.
+    /// Number of burning blocks on the land and on detached pieces.
     pub fn len(&self) -> usize {
-        self.burning.len()
+        self.burning.len() + self.loose.len()
     }
 
     /// Is this 10 cm block burning?
@@ -95,19 +101,22 @@ impl Fire {
         self.burning.contains_key(&(block.x, block.y, block.z))
     }
 
-    /// The burning blocks and the tick each burns out in, in block order (saves).
+    /// Burning land blocks and the tick each burns out in, in block order (saves).
     pub fn blocks(&self) -> Vec<(IVec3, u64)> {
         self.burning.iter().map(|(&(x, y, z), &t)| (IVec3::new(x, y, z), t)).collect()
     }
 
     pub fn from_blocks(blocks: Vec<(IVec3, u64)>) -> Self {
-        Self { burning: blocks.into_iter().map(|(b, t)| ((b.x, b.y, b.z), t)).collect() }
+        Self { burning: blocks.into_iter().map(|(b, t)| ((b.x, b.y, b.z), t)).collect(), ..Self::default() }
     }
 
     pub fn state_hash(&self) -> u64 {
         let mut h = 0u64;
         for (&(x, y, z), &t) in &self.burning {
             h = h.rotate_left(9) ^ (hash2(hash2(x as u32, y, z), t as i32, 0x11) as u64) ^ t;
+        }
+        for (&(id, x, y, z), &t) in &self.loose {
+            h = h.rotate_left(11) ^ id.rotate_left(33) ^ hash2(hash2(x as u32, y, z), t as i32, 0x91) as u64 ^ t;
         }
         h
     }
@@ -116,8 +125,12 @@ impl Fire {
     /// cells turn to embers. An empty change when nothing in it burns, it is
     /// already burning, or too many blocks burn.
     pub fn ignite(&mut self, world: &mut World, at: IVec3, tick: u64) -> ChangeSet {
+        self.light(world, at, tick, true)
+    }
+
+    pub(crate) fn light(&mut self, world: &mut World, at: IVec3, tick: u64, contact: bool) -> ChangeSet {
         let mut writes = vec![];
-        self.catch(world, block_of(at), tick, &mut writes);
+        self.catch(world, block_of(at), tick, &mut writes, contact);
         if writes.is_empty() {
             return ChangeSet::default();
         }
@@ -126,13 +139,16 @@ impl Fire {
 
     /// Light block `b` if it holds something that burns: note when it burns
     /// out and add its ember writes.
-    fn catch(&mut self, world: &World, b: IVec3, tick: u64, writes: &mut Vec<(IVec3, MaterialId)>) {
+    fn catch(&mut self, world: &World, b: IVec3, tick: u64, writes: &mut Vec<(IVec3, MaterialId)>, contact: bool) {
         if self.burning.len() >= MAX_BURNING || self.is_burning(b) {
             return;
         }
         let mut longest = 0.0f32;
         let start = writes.len();
         let brick = block_brick(world, b);
+        if matches!(brick, Some(Brick::Empty)) {
+            return;
+        }
         for c in cells(b) {
             let t = material::burn(block_material(world, brick, c));
             if t > 0.0 {
@@ -141,15 +157,23 @@ impl Fire {
             }
         }
         if writes.len() > start {
+            if contact && contact::wet(world, b, writes[start..].iter().map(|v| v.0)) {
+                writes.truncate(start);
+                return;
+            }
             let ticks = (longest * crate::sim::TICK_HZ as f32).ceil().max(1.0) as u64;
             self.burning.insert((b.x, b.y, b.z), tick + ticks);
         }
     }
 
-    /// One update: blocks with water in or above them go out (embers to
+    /// One update: blocks with a wet face go out (embers to
     /// char), blocks whose time is up burn away (embers to air), and the
     /// others may set fire to their neighbours. All writes land in one change.
     pub fn step(&mut self, world: &mut World, tick: u64) -> ChangeSet {
+        self.advance(world, tick, true, true)
+    }
+
+    pub(crate) fn advance(&mut self, world: &mut World, tick: u64, contact: bool, water: bool) -> ChangeSet {
         let embers = |b: IVec3, to: MaterialId, writes: &mut Vec<(IVec3, MaterialId)>| {
             let brick = block_brick(world, b);
             writes.extend(cells(b).filter(|&c| block_material(world, brick, c) == ids::EMBER).map(|c| (c, to)));
@@ -159,7 +183,22 @@ impl Fire {
         let mut catch = vec![];
         for (&(x, y, z), &end) in &self.burning {
             let b = IVec3::new(x, y, z);
-            if contains_water(world, b) || contains_water(world, b + IVec3::Y) {
+            let wet = if contact {
+                let brick = block_brick(world, b);
+                let mut hot = cells(b).filter(|&c| block_material(world, brick, c) == ids::EMBER).peekable();
+                if hot.peek().is_none() {
+                    // The last ember may have been cut out or fallen away.
+                    done.push(b);
+                    continue;
+                }
+                water && contact::wet(world, b, hot)
+            } else {
+                contains_water(world, b) || contains_water(world, b + IVec3::Y)
+            };
+            if wet {
+                if contact {
+                    self.steam.push((b.as_vec3() + 0.5) * crate::res() as f32);
+                }
                 embers(b, ids::CHAR, &mut writes);
                 done.push(b);
                 continue;
@@ -188,7 +227,7 @@ impl Fire {
         catch.sort_unstable_by_key(|b| (b.z, b.y, b.x));
         catch.dedup();
         for b in catch {
-            self.catch(world, b, tick, &mut writes);
+            self.catch(world, b, tick, &mut writes, contact && water);
         }
         if writes.is_empty() {
             return ChangeSet::default();

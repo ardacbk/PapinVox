@@ -25,7 +25,7 @@ const MAX_SPLASH: u32 = 400;
 /// Flames this near the eye throw sparks and smoke, metres, and the most
 /// flames that do, the nearest ones.
 const FIRE_RANGE_M: f32 = 32.0;
-const MAX_FIRES: usize = 24;
+const MAX_FIRES: usize = 96;
 
 /// What a particle does; the GPU update pass implements each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +54,8 @@ pub enum Kind {
     Spark = 9,
     /// A puff of smoke: rises, swelling a little, and thins away.
     Smoke = 10,
+    /// Water vapour from an extinguished source.
+    Steam = 11,
 }
 
 /// A burst of `count` new particles. Each starts at a random point of the
@@ -390,6 +392,43 @@ impl Effects {
         }
     }
 
+    /// A short burst of steam at each wet face. Escape through the air
+    /// adjacent to a wick or up the contiguous water column.
+    pub fn quench(&mut self, world: &World, contacts: &[Vec3]) {
+        let cpm = 1. / cell_m();
+        for &p in contacts {
+            let base = p.floor().as_ivec3();
+            let mut at = None;
+            for dir in [IVec3::Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::NEG_Y, IVec3::ZERO] {
+                let mut c = base + dir;
+                let mut m = world.material(c);
+                if m == ids::WATER {
+                    for _ in 0..(4 * crate::res()) {
+                        c += IVec3::Y;
+                        m = world.material(c);
+                        if m != ids::WATER {
+                            break;
+                        }
+                    }
+                }
+                if m == ids::AIR {
+                    at = Some(c.as_vec3() + 0.5);
+                    break;
+                }
+            }
+            if let Some(origin) = at {
+                self.emit(Emitter {
+                    spread: Vec3::splat(0.42),
+                    vel: Vec3::Y * cpm * 1.2,
+                    jitter: 0.34 * cpm,
+                    size: small_size(),
+                    life: (0.36, 1.18),
+                    ..Emitter::new(Kind::Steam, origin, 12)
+                });
+            }
+        }
+    }
+
     /// Sparks and smoke off the `flames` (global cells) near `eye`, for a
     /// frame of `dt` seconds. The taller the flame, the more of both.
     pub fn fires(&mut self, flames: &[crate::lights::Flame], eye: Vec3, dt: f32) {
@@ -399,7 +438,11 @@ impl Effects {
         let m = 1.0 / cell_m();
         let mut near: Vec<(f32, &crate::lights::Flame)> = flames.iter().map(|f| (f.heart().distance(eye), f)).filter(|(d, _)| *d < FIRE_RANGE_M * m).collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (d, f) in near.into_iter().take(MAX_FIRES) {
+        // Stratify over the visible range. The closest fallen embers
+        // cannot consume the entire smoke budget of a larger fire.
+        let stride = near.len().div_ceil(MAX_FIRES).max(1);
+        for group in near.chunks(stride) {
+            let (d, f) = group[self.rng.next_u32() as usize % group.len()];
             let tall = f.height / m;
             let half = (f.hi - f.lo) * 0.5;
             let foot = (f.lo + f.hi) * 0.5;
@@ -416,15 +459,15 @@ impl Effects {
                     ..Emitter::new(Kind::Spark, foot + Vec3::Y * (half.y + f.height * 0.35), sparks)
                 });
             }
-            let smoke = self.count(9.0 * tall * share * dt.min(0.1));
+            let smoke = self.count(22.0 * tall * share * dt.min(0.1));
             if smoke > 0 {
                 self.emit(Emitter {
                     spread: Vec3::new(half.x * 0.5 + 0.06 * f.height, f.height * 0.08, half.z * 0.5 + 0.06 * f.height),
-                    vel: Vec3::Y * 0.7 * m,
-                    jitter: 0.08 * m,
+                    vel: Vec3::Y * (1.2 + tall) * m,
+                    jitter: 0.17 * m,
                     size: if tall > 0.5 { big_size() } else { small_size() },
-                    life: (0.7, 1.3 + tall.min(1.5)),
-                    ..Emitter::new(Kind::Smoke, foot + Vec3::Y * (half.y + f.height * 0.98), smoke)
+                    life: (1.4, 2.4 + tall.min(1.5)),
+                    ..Emitter::new(Kind::Smoke, foot + Vec3::Y * (half.y + f.height * 0.72), smoke)
                 });
             }
         }
@@ -489,7 +532,17 @@ impl Effects {
             let top = (w.y as f32 + water.fill_height(world, w).clamp(0.0, 1.0)) * sf;
             let surface = Vec3::new(base.x + sf * 0.5, top + 0.5, base.z + sf * 0.5);
             let cell_box = Vec3::new(sf * 0.5, 0.0, sf * 0.5);
-            let fall = -f.y;
+            // A full reservoir also has a vertical flow when it feeds a
+            // drain. Only the momentum lost by a free jet or a breaking
+            // wave at the exposed surface makes foam and spray.
+            let fall = if water.coupled { water.landings.get(&w).copied().unwrap_or(0) } else { -f.y };
+            if water.down.contains_key(&w) {
+                continue;
+            }
+            let above = w + IVec3::Y;
+            if water.coupled && water.vol(above) > 0 && !water.down.contains_key(&above) {
+                continue;
+            }
             let dropping = fall > 0 && water.strands && water.falls(world, w);
             if dropping {
                 // free fall, not drawn as cells: the water itself, as
@@ -507,15 +560,18 @@ impl Effects {
                     });
                 }
             }
-            if fall > 24 && !dropping {
+            if fall > 0 && (water.coupled || fall > 24) && !dropping {
                 let below = w - IVec3::Y;
                 let room = water.cap(world, below) as i32 - water.vol(below) as i32;
-                if room < 32 {
+                if water.coupled || room < 32 {
                     // falling water lands here: droplets up and out, foam on
                     // top, and air pulled under that comes back up as bubbles
                     let strength = (fall as f32 / 512.0).sqrt().min(1.5);
                     self.ripple(surface.x, surface.z, sf, 0.12 * strength);
-                    let n = self.count(fall as f32 / 96.0).min(10);
+                    // The impact map is momentum in volume units at 3 m/s.
+                    // A small fraction becomes short-lived 2.5 cm droplets.
+                    let impulse = fall as f32 * 3. / f32::from(crate::water::UNIT);
+                    let n = self.count(if water.coupled { impulse * 0.04 / (0.015625 * 1.5) } else { fall as f32 / 96. }).min(10);
                     self.emit(Emitter {
                         spread: cell_box,
                         jitter: 0.6 / cm,
@@ -527,7 +583,7 @@ impl Effects {
                     });
                     self.emit(Emitter { spread: cell_box, size: big, life: (2.0, 5.0), ..Emitter::new(Kind::Foam, surface, n / 2) });
                     let depth = sf * 1.5;
-                    let nb = self.count(fall as f32 / 256.0).min(4);
+                    let nb = self.count(if water.coupled { 0.5 * impulse } else { fall as f32 / 256. }).min(4);
                     self.emit(Emitter {
                         spread: Vec3::new(sf * 0.5, depth * 0.5, sf * 0.5),
                         jitter: 0.1 / cm,
@@ -535,7 +591,7 @@ impl Effects {
                         life: (1.5, 3.0),
                         ..Emitter::new(Kind::Bubble, surface - Vec3::new(0.0, depth * 0.5 + 1.0, 0.0), nb)
                     });
-                } else if self.rng.f32() < fall as f32 / 1024.0 {
+                } else if !water.coupled && self.rng.f32() < fall as f32 / 1024.0 {
                     // free fall: drops peel off the falling sheet
                     let c = base + Vec3::splat(sf * 0.5);
                     self.emit(Emitter {
@@ -562,7 +618,7 @@ impl Effects {
                         ..Emitter::new(Kind::Foam, surface, 1)
                     });
                 }
-                if speed > 0.7 && self.rng.f32() < (speed - 0.7) * 0.15 {
+                if !water.coupled && speed > 0.7 && self.rng.f32() < (speed - 0.7) * 0.15 {
                     self.emit(Emitter {
                         spread: cell_box,
                         vel: Vec3::new(dir.x * speed, 1.0, dir.y * speed) / cm,

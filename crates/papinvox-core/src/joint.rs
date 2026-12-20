@@ -2,7 +2,8 @@
 //!
 //! A [`Joint`] ties two [`End`]s together: a rope (no further apart than
 //! its length), a ball joint (the two points stay together, free to turn),
-//! a hinge (they turn about one axis only) or a weld. An end is a point in
+//! a hinge (they turn about one axis only), a weld, a spring or a slider
+//! with stops. A [`Drive`] can power, brake or suspend a joint. An end is a point in
 //! the world or a cell of a body. A joint follows its cell when the body is
 //! cut in two, lets go when the cell is destroyed, and snaps when it has to
 //! carry more than its strength. Joints are made and cut by commands
@@ -23,11 +24,43 @@ pub enum JointKind {
     Hinge = 2,
     /// The bodies keep the pose they had to each other.
     Weld = 3,
+    /// The bodies slide along an axis, with a stop at either end.
+    /// Length is the distance from the neutral position to each stop.
+    Slider = 4,
+    /// An axial spring between the two picked points, free to swing.
+    /// Length is the distance between the ends at rest.
+    Spring = 5,
 }
 
 impl JointKind {
     pub fn from_u8(v: u8) -> Option<Self> {
-        [Self::Rope, Self::Ball, Self::Hinge, Self::Weld].get(v as usize).copied()
+        [Self::Rope, Self::Ball, Self::Hinge, Self::Weld, Self::Slider, Self::Spring].get(v as usize).copied()
+    }
+}
+
+/// Actuation in SI units, independent of the voxel size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Drive {
+    /// No motor or spring. A slider still has its two stops.
+    #[default]
+    Free,
+    /// Stiffness in N/m and damping in N s/m. A slider centres on its
+    /// initial position. A spring spans the rest length set when joined.
+    Elastic { stiffness: f32, damping: f32 },
+    /// Target speed (rad/s on a hinge, m/s on a slider) and maximum
+    /// torque (N m) or force (N). Zero speed brakes the shaft or slide.
+    Motor { speed: f32, limit: f32 },
+}
+
+impl Drive {
+    pub(crate) fn valid(self, kind: JointKind) -> bool {
+        match self {
+            Self::Free => kind != JointKind::Spring,
+            Self::Elastic { stiffness, damping } => {
+                matches!(kind, JointKind::Spring | JointKind::Slider) && stiffness.is_finite() && stiffness > 0.0 && damping.is_finite() && damping >= 0.0
+            }
+            Self::Motor { speed, limit } => matches!(kind, JointKind::Slider | JointKind::Hinge) && speed.is_finite() && limit.is_finite() && limit > 0.0,
+        }
     }
 }
 
@@ -49,15 +82,46 @@ pub struct Joint {
     /// What turns a direction of the world as it was when the joint was
     /// made into each end's frame (a weld's pose, a hinge's axis).
     pub frames: [Quat; 2],
-    /// A rope's length, cells.
+    /// A rope or spring's length or a slider's half travel, cells.
     pub length: f32,
-    /// A hinge's axis, in the world as it was when the joint was made.
+    /// A hinge or slider axis, in the world as it was when the joint was made.
     pub axis: Vec3,
+    /// Motor or elastic response in the joint's free direction.
+    pub drive: Drive,
+    /// Running mean of the reaction force, in newtons, for breakable joints.
+    pub load: f32,
     /// The force it carries before it snaps, N; 0 for any.
     pub strength: f32,
     /// Where the ends are now, global cells (for drawing; kept up by the
     /// simulation).
     pub at: [Vec3; 2],
+}
+
+/// Ball joints transmit resistance to a fixed support. Free assemblies
+/// have no support to transfer their linear momentum to.
+pub(crate) fn suspended(joints: &[Joint]) -> std::collections::BTreeSet<u64> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut edges: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut stack = Vec::new();
+    let mut fixed = BTreeSet::new();
+    for j in joints.iter().filter(|j| j.kind == JointKind::Ball) {
+        match j.ends {
+            [End::Body { id: a, .. }, End::Body { id: b, .. }] => {
+                edges.entry(a).or_default().push(b);
+                edges.entry(b).or_default().push(a);
+            }
+            [End::Body { id, .. }, _] | [_, End::Body { id, .. }] => stack.push(id),
+            _ => {}
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if fixed.insert(id) {
+            if let Some(next) = edges.get(&id) {
+                stack.extend(next);
+            }
+        }
+    }
+    fixed
 }
 
 impl VoxelBody {
@@ -98,6 +162,10 @@ impl Joint {
     }
 
     pub fn digest(&self) -> u64 {
+        self.digest_with_load(true)
+    }
+
+    pub(crate) fn digest_with_load(&self, include_load: bool) -> u64 {
         let mut h = self.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (self.kind as u64) << 56;
         let mut mix = |v: f32| h = h.rotate_left(9) ^ u64::from(v.to_bits()).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         for e in &self.ends {
@@ -111,6 +179,22 @@ impl Joint {
         }
         mix(self.length);
         mix(self.strength);
+        match self.drive {
+            Drive::Free => {}
+            Drive::Motor { speed, limit } => {
+                mix(1.0);
+                mix(speed);
+                mix(limit);
+            }
+            Drive::Elastic { stiffness, damping } => {
+                mix(2.0);
+                mix(stiffness);
+                mix(damping);
+            }
+        }
+        if include_load && self.load != 0.0 {
+            mix(self.load);
+        }
         h
     }
 }
