@@ -236,6 +236,8 @@ pub struct Physics {
     pub(crate) coupled_controls: bool,
     /// Keep guided motion separate from pile settling (rule 11).
     pub(crate) guided_motion: bool,
+    /// A thin sheet cannot fill a full 10 cm cube (rule 12).
+    thin_contacts: bool,
     joint_rules: (bool, bool),
     mechanisms: BTreeMap<u64, Mechanism>,
     /// Forces applied for one tick, independently of the persistent water load.
@@ -507,7 +509,22 @@ pub(crate) fn body_grid_pcells(b: &VoxelBody, r: i32, flexible: bool) -> Vec<IVe
 
 /// Build the coarse collider while emitting the material runs to remove from
 /// terrain. A big sparse crown only needs one traversal of its bounding box.
-pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, flexible: bool, mut run: impl FnMut(IVec3, u32)) -> Vec<IVec3> {
+pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, flexible: bool, run: impl FnMut(IVec3, u32)) -> Vec<IVec3> {
+    contact_cells(b, r, flexible, false, run)
+}
+
+// A ragged sheet can have one completely filled patch and many
+// almost full patches. A majority of a whole cube would discard every
+// edge as soon as one patch just qualified, leaving the contact shape
+// on one side of the centre of mass. Use the thickness of the sheet
+// to measure fill. Keep the same 10 cm grid for all shapes.
+fn majority(b: &VoxelBody, r: i32, thin: bool) -> i32 {
+    let cell = IVec3::splat(r);
+    let span = if thin { b.dims.min(cell) } else { cell };
+    (span.element_product() + 1) / 2
+}
+
+pub(crate) fn contact_cells(b: &VoxelBody, r: i32, flexible: bool, thin: bool, mut run: impl FnMut(IVec3, u32)) -> Vec<IVec3> {
     if r == 1 {
         for (c, n) in b.solid_runs_yzx() {
             run(c, n);
@@ -571,7 +588,7 @@ pub(crate) fn body_run_pcells(b: &VoxelBody, r: i32, flexible: bool, mut run: im
             }
         }
     }
-    let need = (r * r * r + 1) / 2;
+    let need = majority(b, r, thin);
     let cells = |min: i32| {
         (0..size.x)
             .flat_map(move |x| (0..size.y).flat_map(move |y| (0..size.z).map(move |z| IVec3::new(x, y, z))))
@@ -693,6 +710,7 @@ impl Physics {
             stiff_joints: false,
             coupled_controls: true,
             guided_motion: true,
+            thin_contacts: true,
             joint_rules: (true, true),
             mechanisms: BTreeMap::new(),
             controls: vec![],
@@ -704,11 +722,11 @@ impl Physics {
 
     /// The rules of the simulation: do a body's own leaves, and the leaves of
     /// the terrain, give way? A change builds the colliders again.
-    pub(crate) fn set_rules(&mut self, flexible_crowns: bool, soft_leaves: bool) {
-        if (self.flexible_crowns, self.soft_leaves) == (flexible_crowns, soft_leaves) {
+    pub(crate) fn set_rules(&mut self, flexible_crowns: bool, soft_leaves: bool, thin_contacts: bool) {
+        if (self.flexible_crowns, self.soft_leaves, self.thin_contacts) == (flexible_crowns, soft_leaves, thin_contacts) {
             return;
         }
-        (self.flexible_crowns, self.soft_leaves) = (flexible_crowns, soft_leaves);
+        (self.flexible_crowns, self.soft_leaves, self.thin_contacts) = (flexible_crowns, soft_leaves, thin_contacts);
         if self.bricks.is_empty() && self.handles.is_empty() {
             return;
         }
@@ -1080,14 +1098,18 @@ impl Physics {
             let (keys, shape) = match self.ready_keys.remove(&b.id) {
                 Some((keys, shape)) => (keys, shape),
                 None => {
-                    let keys = body_grid_pcells(b, crate::res(), self.flexible_crowns);
+                    let keys = if self.thin_contacts && b.dims.min_element() < r {
+                        contact_cells(b, r, self.flexible_crowns, true, |_, _| {})
+                    } else {
+                        body_grid_pcells(b, r, self.flexible_crowns)
+                    };
                     let shape = body_shape(&keys);
                     (keys, shape)
                 }
             };
             let rb = self.insert_body(b, shape, &keys);
             let r = crate::res();
-            let majority = (r * r * r + 1) / 2;
+            let majority = majority(b, r, self.thin_contacts);
             // A leaf-only part falls back to all cells. Keep that same
             // occupancy rule when carving in place, including thin parts.
             let first = keys.first().copied().unwrap_or_default();

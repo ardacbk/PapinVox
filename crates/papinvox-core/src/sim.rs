@@ -371,7 +371,11 @@ pub fn support_slice() -> u64 {
 ///   contact. Point blows split fibres and crack connected glass panes.
 /// * 11: motion along a mechanical joint is preserved at low speed.
 ///   World bearings do not duplicate axial contacts with the terrain.
-pub const SUPPORT_REV: u8 = 11;
+/// * 12: a contact propagates through solid faces. New fracture
+///   area in brittle chunks is limited by the work of the impact.
+///   Thin sheets retain their footing. Jets follow the open area
+///   of an outlet when drawing cells and transferring momentum.
+pub const SUPPORT_REV: u8 = 12;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;
@@ -859,7 +863,7 @@ impl Sim {
         self.snapped.clear();
         self.fire.steam.clear();
         self.water.impacts.clear();
-        self.water.set_coupled(self.support_rev >= 10);
+        self.water.set_rule(self.support_rev);
         let mut oars = Vec::new();
         for tc in due {
             match &tc.cmd {
@@ -1094,7 +1098,7 @@ impl Sim {
                 Command::Rules { rev } => {
                     if *rev > self.support_rev && *rev <= SUPPORT_REV {
                         self.support_rev = *rev;
-                        self.water.set_coupled(*rev >= 10);
+                        self.water.set_rule(*rev);
                         // searches under way start over under the new rule
                         for (job, _, ready) in &mut self.support_jobs {
                             job.restart();
@@ -1368,7 +1372,7 @@ impl Sim {
         }
         // rigid bodies: collider sync at the accepted revision, then one step
         if !self.bodies.is_empty() || !changes.is_empty() || !self.strikes.is_empty() {
-            self.rigid.set_rules(self.support_rev >= 5, self.support_rev >= 6);
+            self.rigid.set_rules(self.support_rev >= 5, self.support_rev >= 6, self.support_rev >= 12);
             self.rigid.track_impacts = self.support_rev >= 7;
             self.rigid.stiff_joints = self.support_rev >= 8;
             self.rigid.coupled_controls = self.support_rev >= 10;
@@ -1541,10 +1545,11 @@ impl Sim {
         let cm = crate::body::cell_m();
         let mut out = vec![];
         let mut cuts: Vec<(u64, Vec3, Damage, u32)> = vec![];
-        let natural = self.support_rev >= 9;
-        let legacy = self.support_rev < 10;
+        let rev = self.support_rev;
+        let natural = rev >= 9;
+        let legacy = rev < 10;
         let resistance = if legacy { crate::material::old_toughness } else { crate::material::toughness };
-        let damage = |energy: f32, m: MaterialId, along: Vec3| if natural { Damage::directed(energy, m, along, legacy) } else { Damage::legacy(energy, m) };
+        let damage = |energy: f32, m: MaterialId, along: Vec3| if natural { Damage::directed(energy, m, along, rev) } else { Damage::legacy(energy, m) };
         for (k, &(at, dir, energy)) in std::mem::take(&mut self.strikes).iter().take(MAX_BLOWS).enumerate() {
             let dir = dir.try_normalize().unwrap_or(Vec3::NEG_Y);
             let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, k as i32, 0x57a1), (self.tick >> 32) as i32, 0x1b0e);
@@ -1587,11 +1592,13 @@ impl Sim {
             let Some(mb) = other else { continue };
             let (sa, sb) = energy_shares(ma, mb, resistance);
             let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, hit.body as i32, k as i32), (self.tick >> 32) as i32, 0x1b0e);
-            let contact = |m, share| {
+            let contact = |m, share, axis| {
                 let e = hit.energy * share;
-                damage(if legacy { e } else { local_work(e, m, hit.spread) }, m, -hit.normal)
+                damage(if legacy { e } else { local_work(e, m, hit.spread) }, m, axis)
             };
-            let (da, db) = (contact(ma, sa), contact(mb, sb));
+            // The two fronts enter opposite sides of the contact.
+            let inward = if rev >= 12 { hit.normal } else { -hit.normal };
+            let (da, db) = (contact(ma, sa, inward), contact(mb, sb, -hit.normal));
             let mut broken = 0;
             if !da.is_none() {
                 cuts.push((hit.body, hit.point + hit.normal * (da.crush * 0.4), da, seed));
@@ -1624,7 +1631,7 @@ impl Sim {
                 |b| {
                     let (id, mut gone) = (b.id, vec![]);
                     for (_, centre, d, seed) in cuts.iter().filter(|c| c.0 == id) {
-                        gone.extend(b.shatter_under(*centre, d, *seed, legacy));
+                        gone.extend(b.shatter_under(*centre, d, *seed, rev));
                     }
                     gone
                 },
@@ -1668,7 +1675,7 @@ impl Sim {
         away: Vec3,
         out: &mut Vec<crate::world::ChangeSet>,
     ) -> Vec<(IVec3, MaterialId)> {
-        let cells = crate::impact::broken_under(|c| self.world.material(c), centre, d, seed, IVec3::MIN / 2, IVec3::MAX / 2, self.support_rev < 10);
+        let cells = crate::impact::broken_under(|c| self.world.material(c), centre, d, seed, IVec3::MIN / 2, IVec3::MAX / 2, self.support_rev);
         if !cells.is_empty() {
             let clear: Vec<(IVec3, MaterialId)> = cells.iter().map(|c| (c.0, crate::world::AIR)).collect();
             let cs = self.world.write_cells(&clear);
@@ -1959,7 +1966,7 @@ impl Sim {
             }
             // cleared in y, z, x order, read off the body's grid
             let at = body.pos.as_ivec3();
-            let keys = crate::physics::body_run_pcells(&body, crate::res(), rule >= 5, |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
+            let keys = crate::physics::contact_cells(&body, crate::res(), rule >= 5, rule >= 12, |c, n| ready.clear.push((at + c, n, crate::world::AIR)));
             let shape = crate::physics::body_shape(&keys);
             ready.bodies.push((body, keys, shape));
         }

@@ -70,17 +70,35 @@ pub(crate) fn line(dir: &str) {
     e.input.captured = true;
     e.controls.movement = false;
     e.controls.editing = false;
-    let at = Vec3::new(3., 1.22, 4.) * m as f32;
-    e.camera = Camera::look_at(at - Vec3::Z * (3.6 * m as f32), at, 2. * (1.0f32 / 3.).atan().to_degrees());
     let mut gpu = Offscreen::new(&mut e, size, &Config { render_scale: 1.0, res: r, ..Default::default() }).expect("offscreen adapter");
+    e.gpu_info.output_size = size;
+    let record = std::env::args().any(|arg| arg == "--frames");
+    if record {
+        std::fs::create_dir_all(format!("{dir}/frames")).expect("frame directory");
+    }
     let mut previous = vec![];
-    for t in 0..=132 {
+    for t in 0..if record { 420 } else { 133 } {
+        // Hold the view still for all comparisons, then approach the second
+        // bed so that the outlines and individual cube faces are visible.
+        let u = ((t as f32 - 180.) / 130.).clamp(0., 1.);
+        let d = u * u * (3. - 2. * u);
+        let at = Vec3::new(3. - 0.5 * d, 1.22 + 0.05 * d, 4.);
+        let eye = Vec3::new(3. - 1.1 * d, 1.22 + 0.13 * d, 0.4 + 2.06 * d);
+        e.camera = Camera::look_at(eye * m as f32, at * m as f32, 2. * (1.0f32 / 3.).atan().to_degrees());
         e.step(&mut Tree);
         gpu.draw_frame(&mut e, &mut Tree, 0., DT as f32);
-        if !matches!(t, 60 | 90 | 120 | 126 | 132) {
+        let sample = matches!(t, 60 | 90 | 120 | 126 | 132);
+        let capture = record && t >= 60 && t % 2 == 0;
+        if !sample && !capture {
             continue;
         }
         let img = gpu.read_rgba();
+        if capture {
+            write_bmp(&format!("{dir}/frames/{:04}.bmp", (t - 60) / 2), size.0, size.1, &img).expect("movie frame");
+        }
+        if !sample {
+            continue;
+        }
         write_bmp(&format!("{dir}/row-{t}.bmp"), size.0, size.1, &img).expect("frame");
         let mut current = vec![];
         for x in [285, 735, 1185, 1635] {
@@ -95,17 +113,41 @@ pub(crate) fn line(dir: &str) {
         }
         let delta = |a: &Vec<bool>, b: &Vec<bool>| a.iter().zip(b).filter(|(u, v)| u != v).count();
         let mut least = usize::MAX;
+        let mut centred = usize::MAX;
+        let mut aligned = vec![];
         for (i, a) in current.iter().enumerate() {
             assert!(a.iter().any(|&v| v), "no fire at {i}");
-            for b in &current[..i] {
+            let shape = centre_mask(a, 304);
+            for (b, other) in current[..i].iter().zip(&aligned) {
                 least = least.min(delta(a, b));
+                centred = centred.min(delta(&shape, other));
             }
+            aligned.push(shape);
         }
         let drift: Vec<_> = current.iter().zip(&previous).map(|(a, b)| delta(a, b)).collect();
-        println!("tick {t}: closest pair differs by {least} hot pixels, motion {drift:?}");
-        assert!(least > 0 && drift.iter().all(|&n| n > 0));
+        println!("tick {t}: closest pair differs by {least} hot pixels, {centred} after alignment, motion {drift:?}");
+        assert!(least > 0 && centred > 0 && drift.iter().all(|&n| n > 0));
         previous = current;
     }
+}
+
+/// Compare silhouettes even if the same sprite were shifted sideways.
+/// Double the width so aligning on the centroid cannot clip a flame.
+fn centre_mask(mask: &[bool], width: usize) -> Vec<bool> {
+    let mut total = 0;
+    let mut count = 0;
+    for (i, &hot) in mask.iter().enumerate() {
+        if hot {
+            total += i % width;
+            count += 1;
+        }
+    }
+    let offset = width - (total + count / 2) / count;
+    let mut aligned = vec![false; 2 * mask.len()];
+    for (row, src) in aligned.chunks_exact_mut(2 * width).zip(mask.chunks_exact(width)) {
+        row[offset..offset + width].copy_from_slice(src);
+    }
+    aligned
 }
 
 pub(crate) fn run(dir: &str) {

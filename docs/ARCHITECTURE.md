@@ -93,15 +93,19 @@ tick it applies in. One tick runs, in order:
    up at 30 Hz, reusing the space that the downstream parcel just freed.
    Free streams carry vertical momentum. Each column of occupied world
    voxels in the stream tests the first moving face it reaches and
-   transfers a share of the parcel's impulse there. Submerged cells
-   instead exchange buoyancy and drag with the surrounding current.
+   transfers a share of the parcel's impulse there. From revision 12,
+   the same mask of open voxels allocates the visible water and the
+   incident mass at a partial opening. Submerged cells exchange
+   buoyancy and drag with the surrounding current.
    `Command::Pump` adds or removes water at a port. `Command::Transfer`
    moves only the volume available at both ports in one operation.
    The outlet layer limits the delivery head. Airborne water remains in
    the volume balance until it lands in a reachable cell.
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
    simulated with Rapier (enhanced determinism). Colliders use a 10 cm
-   grid at every resolution. A grip solves for the effective mass at the
+   grid at every resolution. From revision 12 a sheet thinner than a
+   grid cell uses a majority of its own thickness for contact coverage.
+   A grip solves for the effective mass at the
    picked point, including its angular response about the centre of mass.
    Ball joints connected to a support dissipate swing. A free assembly
    retains its linear momentum.
@@ -126,8 +130,16 @@ Indentation work depends on hardness. The spread of the contact patch
 distributes the load on fibres. A concentrated blow splits wood along
 its grain. The glass solver finds the local sheet normal and follows
 connected glass columns for radial cracks and rings. Stone parts into
-chunks and masonry along courses. Rules through revision 9 retain their
-original impact response for replay.
+chunks and masonry along courses.
+
+From simulation revision 12, impact fronts start on opposite sides of
+the contact. They follow face-connected material from that surface.
+An air gap arrests a crack even if the next piece is within reach.
+Stone's crack front consumes work per area, modelled with a 1 cm
+process zone independent of voxel size. A transverse load bends the
+wood between adjacent splits. Where both cuts reach through the board
+the bundle can tear free as a solid splinter. Older recordings use
+their original reach, impact normals and fibre response.
 A `Command::Crosscut` removes a local slice through the longest dimension
 of a moving build. It targets a body id and local hit cell, so the cut
 stays aligned with the build. When two pieces separate, they receive

@@ -45,7 +45,9 @@ For a repeatable 1080p burning-tree benchmark, run
 `cargo run --release -p papinvox-demo -- --burn output/burn`. It saves
 sample frames and a CSV of simulation and rendering times. Use
 `--fireline output/fireline` to compare four identical fires side by
-side over time.
+side over time. The comparison also centres each silhouette to detect
+horizontal copies. Append `--frames` to save a six-second 30 fps sequence
+in `output/fireline/frames` (about 1.1 GB), with a close-up at the end.
 
 | Key | Opens |
 | --- | --- |

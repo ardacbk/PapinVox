@@ -139,14 +139,17 @@ struct Geo {
     hi: u16,
     /// open area of the +x, +y, +z faces (0..4)
     face: [u16; 3],
+    /// A falling section here needs the solid mask, even if every
+    /// 10 cm sub-cell is more than half open.
+    partial: bool,
 }
 
 impl Geo {
     fn pack(&self) -> u16 {
-        self.lo | self.hi << 3 | self.face[0] << 6 | self.face[1] << 9 | self.face[2] << 12
+        self.lo | self.hi << 3 | self.face[0] << 6 | self.face[1] << 9 | self.face[2] << 12 | (u16::from(self.partial) << 15)
     }
     fn unpack(g: u16) -> Self {
-        Geo { lo: g & 7, hi: (g >> 3) & 7, face: [(g >> 6) & 7, (g >> 9) & 7, (g >> 12) & 7] }
+        Geo { lo: g & 7, hi: (g >> 3) & 7, face: [(g >> 6) & 7, (g >> 9) & 7, (g >> 12) & 7], partial: g >> 15 != 0 }
     }
     fn cap(&self) -> u16 {
         (self.lo + self.hi) * UNIT
@@ -223,6 +226,8 @@ pub struct Water {
     pub(crate) strands: bool,
     /// Rule 10 transports the velocity of falling water with its volume.
     pub(crate) coupled: bool,
+    /// Rule 12 resolves the free section of a partially open channel.
+    pub(crate) fit_outlets: bool,
     passages: crate::fasthash::FastMap<IVec3, Passage>,
     pub(crate) down: crate::fasthash::FastMap<IVec3, u16>,
     pub(crate) impacts: crate::fasthash::FastMap<u64, cascade::Impact>,
@@ -566,6 +571,7 @@ impl Water {
             obstructed: false,
             strands: false,
             coupled: true,
+            fit_outlets: true,
             passages: Default::default(),
             down: Default::default(),
             impacts: Default::default(),
@@ -754,13 +760,14 @@ impl Water {
             }
         }
         let base = w * 2;
-        let mut g = Geo { lo: 0, hi: 0, face: [0; 3] };
+        let mut g = Geo { lo: 0, hi: 0, partial: false, face: [0; 3] };
         let r = crate::res();
         let mut masks = [0; 3];
         for k in 0..8 {
             let offset = sub(k);
             let accessible = if r > 1 && self.coupled {
                 let (n, planes) = openings(world, base + offset, r);
+                g.partial |= n < r * r * r;
                 for axis in 0..3 {
                     masks[axis] |= planes[axis] << (offset[axis] * r);
                 }
@@ -768,6 +775,7 @@ impl Water {
             } else {
                 open(world, base + offset)
             };
+            g.partial |= !accessible;
             if accessible {
                 if k & 2 == 0 {
                     g.lo += 1;

@@ -47,25 +47,65 @@ impl Impact {
 /// A vertical sheet occupies the middle of a column first. Adjacent wet
 /// columns share the wide axis. This ordering drives both contact probes
 /// and the visible water cubes.
-#[derive(Clone, Copy)]
 struct Section {
     edge: i32,
     along_x: bool,
     cubes: i32,
+    /// One bit per wet row, only needed at a constriction.
+    mask: Option<Box<[u16]>>,
 }
 impl Section {
     fn new(v: u16, along_x: bool) -> Self {
         let edge = 2 * crate::res();
         let cubes = (i32::from(v) * edge.pow(3) + i32::from(FULL) / 2) / i32::from(FULL);
-        Self { edge, along_x, cubes }
+        Self { edge, along_x, cubes, mask: None }
     }
-    fn rank(self, x: i32, z: i32) -> i32 {
+    fn rank(&self, x: i32, z: i32) -> i32 {
         let centre = |x: i32| if x >= self.edge / 2 { 2 * x - self.edge } else { self.edge - 1 - 2 * x };
         let (major, minor) = if self.along_x { (z, x) } else { (x, z) };
         centre(major) * self.edge + centre(minor)
     }
-    fn height(self, x: i32, z: i32) -> i32 {
-        (self.cubes - self.rank(x, z) * self.edge).clamp(0, self.edge)
+    fn rows(&self, x: i32, z: i32) -> u16 {
+        if let Some(mask) = &self.mask {
+            return mask[(x + z * self.edge) as usize];
+        }
+        let depth = (self.cubes - self.rank(x, z) * self.edge).clamp(0, self.edge);
+        (((1u32 << depth) - 1) << (self.edge - depth)) as u16
+    }
+
+    /// Visit lanes from the middle of the opening outwards, in the
+    /// same order as `rank` on a free sheet. Spend volume only on air
+    /// and water. Clipping a full-width section after allocating volume
+    /// would put some of the water inside a solid lip.
+    fn fit(&mut self, world: &World, w: IVec3, opening: Option<Passage>) {
+        let n = self.edge;
+        let origin = w * n;
+        let Passage { lo, hi } = opening.unwrap_or(Passage { lo: origin, hi: origin + n });
+        let span = hi - lo;
+        let lane = |i: i32, len: i32| len / 2 + if i % 2 == 0 { i / 2 } else { -(i / 2) - 1 };
+        let mut mask = vec![0u16; (n * n) as usize];
+        let mut left = self.cubes;
+        let (u, v) = if self.along_x { (0, 2) } else { (2, 0) };
+        'lanes: for major in 0..span[v] {
+            for minor in 0..span[u] {
+                let mut p = lo;
+                p[u] += lane(minor, span[u]);
+                p[v] += lane(major, span[v]);
+                let i = ((p.x - origin.x) + n * (p.z - origin.z)) as usize;
+                for y in (lo.y..hi.y).rev() {
+                    p.y = y;
+                    if matches!(world.material(p), AIR | WATER) {
+                        mask[i] |= 1 << (y - origin.y);
+                        left -= 1;
+                        if left == 0 {
+                            break 'lanes;
+                        }
+                    }
+                }
+            }
+        }
+        self.mask = Some(mask.into_boxed_slice());
+        self.cubes -= left;
     }
 }
 
@@ -76,7 +116,18 @@ struct Target<'a> {
 }
 
 impl Water {
-    pub(crate) fn set_coupled(&mut self, enabled: bool) {
+    pub(crate) fn set_rule(&mut self, rev: u8) {
+        if self.fit_outlets != (rev >= 12) {
+            self.fit_outlets = rev >= 12;
+            for &w in self.down.keys() {
+                self.render_dirty.insert(key(w));
+                let (c, i) = Self::chunk_of(w);
+                if let Some(ch) = self.chunks.get_mut(&c) {
+                    ch.shown[i] = UNKNOWN;
+                }
+            }
+        }
+        let enabled = rev >= 10;
         if enabled == self.coupled {
             return;
         }
@@ -157,6 +208,14 @@ impl Water {
         self.down.contains_key(&wcell(p.floor().as_ivec3()))
     }
 
+    fn section(&mut self, world: &World, w: IVec3, v: u16, along_x: bool) -> Section {
+        let mut shape = Section::new(v, along_x);
+        if self.fit_outlets && shape.cubes > 0 && self.geo(world, w).partial {
+            shape.fit(world, w, self.passages.get(&w).copied());
+        }
+        shape
+    }
+
     pub(super) fn falling_writes(&mut self, world: &World, w: IVec3, writes: &mut Vec<(IVec3, MaterialId)>) -> bool {
         if !self.down.contains_key(&w) {
             return false;
@@ -170,18 +229,18 @@ impl Water {
             return true;
         }
         ch.shown[i] = code;
-        let shape = Section::new(v, along_x);
+        let shape = self.section(world, w, v, along_x);
         let n = shape.edge;
         for z in 0..n {
             for x in 0..n {
-                let height = shape.height(x, z);
+                let rows = shape.rows(x, z);
                 for y in 0..n {
                     let p = w * n + IVec3::new(x, y, z);
                     let m = world.material(p);
                     if m != AIR && m != WATER {
                         continue;
                     }
-                    let target = if y >= n - height && self.passages.get(&w).is_none_or(|c| c.contains(p)) { WATER } else { AIR };
+                    let target = if rows & (1 << y) != 0 && self.passages.get(&w).is_none_or(|c| c.contains(p)) { WATER } else { AIR };
                     if m != target {
                         writes.push((p, target));
                     }
@@ -193,24 +252,26 @@ impl Water {
 
     /// One ray through each occupied voxel column, at the actual body
     /// pose. Only the nearest surface can take that column's momentum.
-    fn intercept(&mut self, w: IVec3, v: u16, units: u16, velocity: i32, objects: &[Target<'_>]) -> u16 {
+    fn intercept(&mut self, world: &World, w: IVec3, v: u16, units: u16, velocity: i32, objects: &[Target<'_>]) -> u16 {
         let mut candidates = objects.iter().filter(|o| w.cmpge(o.lo).all() && w.cmple(o.hi).all()).peekable();
         if candidates.peek().is_none() {
             return 0;
         }
-        let shape = Section::new(v, self.along_x(w));
+        let shape = self.section(world, w, v, self.along_x(w));
         let n = shape.edge;
         let mut covered = 0;
         let speed = velocity as f32 * 0.001;
         let dv = Vec3::NEG_Y * n as f32;
         for z in 0..n {
             for x in 0..n {
-                let depth = shape.height(x, z);
+                let wet = shape.rows(x, z);
+                let depth = wet.count_ones() as i32;
                 if depth == 0 {
                     continue;
                 }
-                let start = (w * n + IVec3::new(x, n, z)).as_vec3() + Vec3::new(0.5, 0., 0.5);
-                let mut nearest = 1.;
+                let top = 16 - wet.leading_zeros() as i32;
+                let start = (w * n + IVec3::new(x, top, z)).as_vec3() + Vec3::new(0.5, 0., 0.5);
+                let mut nearest = top as f32 / n as f32;
                 let mut contact = None;
                 for obj in candidates.clone() {
                     if let Some(hit) = obj.body.raycast(start, dv, nearest) {
@@ -278,7 +339,7 @@ impl Water {
             }
             // Only a free jet carries ballistic momentum. A submerged
             // obstacle already receives the current and buoyancy force.
-            let blocked = if supported { 0 } else { self.intercept(w, v, f, speed, &objects) };
+            let blocked = if supported { 0 } else { self.intercept(world, w, v, f, speed, &objects) };
             let passed = f - blocked;
             if passed > 0 {
                 out.insert(w, passed);
@@ -328,5 +389,33 @@ impl Water {
         }
         self.down = down;
         moved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material::ids::STONE;
+
+    #[test]
+    fn the_open_half_of_a_channel_carries_the_whole_load() {
+        let n = 2 * crate::res();
+        let w = IVec3::splat(1);
+        let origin = w * n;
+        for side in [0, 1] {
+            let mut world = World::with_chunks(IVec3::splat(2));
+            let stone = origin + IVec3::X * ((1 - side) * n / 2);
+            world.fill_box(stone, stone + IVec3::new(n / 2, n, n), STONE);
+            let blade_origin = origin + IVec3::X * (side * n / 2);
+            let blade: Vec<_> = (0..n).flat_map(|z| (0..n / 2).map(move |x| (blade_origin + IVec3::new(x, 0, z), STONE))).collect();
+            let body = VoxelBody::from_world_cells(3, &blade);
+            let objects = [Target { body: &body, lo: w, hi: w }];
+            let mut water = Water::new();
+            let incoming = UNIT;
+            let stopped = water.intercept(&world, w, FULL / 2, incoming, 3000, &objects);
+            let impulse = water.impacts[&body.id].impulse;
+            assert_eq!(stopped, incoming);
+            assert!((impulse - Vec3::NEG_Y * 3.).length() < 0.001, "{side}: {impulse}");
+        }
     }
 }

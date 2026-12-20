@@ -38,14 +38,16 @@ fn same_glass(p: Pane, d: vec3<i32>) -> bool {
     return mat_at(q,b.dims.xyz,u32(b.dims.w))==p.m;
 }
 
-fn exposed_glass(p: Pane) -> f32 {
-    let u=abs(p.normal.zxy);
-    let v=abs(p.normal.yzx);
-    let faces=vec4<bool>(same_glass(p,u),same_glass(p,-u),same_glass(p,v),same_glass(p,-v));
-    let edges=select(vec4<f32>(1.0),vec4<f32>(0.0),faces);
-    return min(dot(edges,vec4<f32>(1.0)),2.0);
+fn exposed_glass(p: Pane) -> vec4<f32> {
+    let u = abs(p.normal.zxy);
+    let v = abs(p.normal.yzx);
+    let faces = vec4<bool>(same_glass(p, u), same_glass(p, -u), same_glass(p, v), same_glass(p, -v));
+    let open = select(vec4<f32>(1.0), vec4<f32>(0.0), faces);
+    let local = vec3<f32>(u) * (open.x - open.y) + vec3<f32>(v) * (open.z - open.w);
+    var n = local / max(1.0, length(local));
+    if (p.body >= 0) { n = to_world_dir(bodies[u32(p.body)], n); }
+    return vec4<f32>(n, min(dot(open, vec4<f32>(1.0)), 2.0));
 }
-
 // Parallel interfaces leave the sightline parallel to its original
 // direction, offset by the segment travelled inside the sheet. Project
 // the shifted ray onto the background, rejecting foreground occluders.
@@ -609,14 +611,19 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
                 let n = cell_tilt(vec3<f32>(p.cell), p.n, (0.004 + 0.05 * frost) * (1.0 - smoothstep(0.7, 2.0, fp / scale)));
                 let one = fresnel(0.04, -dot(dir, n));
                 f = 2.0 * one / (1.0 + one); // both its faces
-                if fp<1.6*scale {
-                    let edge=exposed_glass(p)*(1.0-smoothstep(0.6,1.6,fp/scale));
-                    // A cut face redirects some of the sky light into the
-                    // pane. Keep the absorption colour of a longer path.
-                    let tint=glass_clear(p.m,0.8*dm);
-                    let rim=min(0.38,0.16*edge)*(1.0-f);
-                    glare+=left*rim*tint*sky_fill(0.75);
-                    left*=mix(vec3<f32>(1.0),tint,0.32*edge)*(1.0-rim);
+                if (fp < 1.6 * scale) {
+                    let edge = exposed_glass(p);
+                    if (edge.w > 0.0) {
+                        // Light entering a cut face follows a longer path
+                        // through the sheet. Its orientation determines
+                        // which lip catches the sun and which stays dark.
+                        let area = edge.w * (1.0 - smoothstep(0.6, 1.6, fp / scale));
+                        let tint = glass_clear(p.m, 2.5 * dm);
+                        let rim = min(0.72, 0.48 * area) * (1.0 - f);
+                        let daylight = sky_fill(0.5 + 0.5 * edge.y) + 0.55 * mirror_sun(hp, edge.xyz, false);
+                        glare += left * rim * tint * daylight;
+                        left *= mix(vec3<f32>(1.0), tint, 0.4 * area) * (1.0 - rim);
+                    }
                 }
                 if (i < 2) {
                     pane_tint[i] = left * f;

@@ -954,6 +954,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         }
     }
     water.coupled = support_rev >= 10;
+    water.fit_outlets = support_rev >= 12;
     if ver >= 17 {
         for _ in 0..i.len(14)? {
             let p = i.ivec()?;

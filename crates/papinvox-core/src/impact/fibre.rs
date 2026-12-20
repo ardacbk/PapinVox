@@ -13,17 +13,83 @@ struct Split {
 }
 
 impl Split {
+    fn at(&self, t: f32) -> f32 {
+        self.start + self.drift * t + self.bend * t * (1. - t)
+    }
+
+    fn half_depth(&self, t: f32) -> f32 {
+        self.depth * (1. - 0.86 * t * t)
+    }
     fn runs(&self, along: f32, across: f32, depth: f32) -> bool {
         let t = along / self.reach;
-        if t > 1.0 || depth.abs() > self.depth * (1. - 0.86 * t * t) {
+        if t > 1.0 || depth.abs() > self.half_depth(t) {
             return false;
         }
-        let centre = self.start + self.drift * t + self.bend * t * (1. - t);
-        let offset = across - centre;
+        let offset = across - self.at(t);
         (-0.5..0.5).contains(&offset)
     }
 }
 
+/// A bundle between neighbouring splits bends under a transverse load.
+/// At its root the bending moment can tear it across the grain. Only
+/// fibres common to both split faces can detach. A thick beam keeps a
+/// ligament behind the split and end grain has no such bending load.
+struct Tear {
+    end: f32,
+    rake: f32,
+    slope: f32,
+    lower: f32,
+    upper: f32,
+    half_depth: f32,
+}
+
+impl Tear {
+    fn cuts(&self, along: f32, across: f32, depth: f32) -> bool {
+        if across < self.lower || across > self.upper || depth.abs() > self.half_depth {
+            return false;
+        }
+        let tip = self.end + self.rake * (across - 0.5 * (self.lower + self.upper)) + self.slope * depth;
+        (-0.5..0.5).contains(&(along - tip))
+    }
+}
+
+/// The first bundle that ruptures unloads the others on this side.
+/// Work out the largest bending moment per unit width.
+fn tear(cuts: &[Split], radius: f32, transverse: f32, seed: u32) -> Option<Tear> {
+    let mut best = None;
+    let mut peak = 0.;
+    for (i, pair) in cuts.windows(2).enumerate() {
+        let (a, b) = (&pair[0], &pair[1]);
+        let arm = a.reach.min(b.reach);
+        let mid = 0.5 * (a.start + b.start);
+        let load = transverse * (1. - (mid / radius).powi(2)).max(0.);
+        if arm * load < 2.5 * radius {
+            continue;
+        }
+        let noise = |k| unit(hash3(seed, IVec3::new(i as i32, k, 4)));
+        let end = arm * (0.62 + 0.15 * noise(0));
+        let (ta, tb) = (end / a.reach, end / b.reach);
+        let (lower, upper) = (a.at(ta), b.at(tb));
+        // Adjacent cut faces must leave a bundle of intact fibres.
+        if upper - lower <= 1. {
+            continue;
+        }
+        let moment = arm * load / (upper - lower);
+        if moment <= peak {
+            continue;
+        }
+        peak = moment;
+        best = Some(Tear {
+            end,
+            rake: noise(1) - 0.5,
+            slope: noise(2) - 0.5,
+            lower: lower - 0.5,
+            upper: upper + 0.5,
+            half_depth: a.half_depth(ta).min(b.half_depth(tb)),
+        });
+    }
+    best
+}
 fn paths(d: &Damage, seed: u32) -> Vec<Split> {
     if d.crack <= d.crush {
         return vec![];
@@ -46,25 +112,39 @@ fn paths(d: &Damage, seed: u32) -> Vec<Split> {
         .collect()
 }
 
-pub(super) fn split(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3) -> Vec<(IVec3, MaterialId)> {
+/// The outermost path is bounded by its start plus maximum drift and bow.
+pub(super) fn bound(centre: Vec3, crush: f32, long: usize, a: &mut IVec3, b: &mut IVec3) {
+    for axis in [(long + 1) % 3, (long + 2) % 3] {
+        a[axis] = a[axis].max((centre[axis] - 1.8 * crush - 1.).floor() as i32);
+        b[axis] = b[axis].min((centre[axis] + 1.8 * crush + 1.).ceil() as i32);
+    }
+}
+
+pub(super) fn split(
+    get: impl Fn(IVec3) -> MaterialId,
+    centre: Vec3,
+    d: &Damage,
+    seed: u32,
+    lo: IVec3,
+    hi: IVec3,
+    direction: Option<usize>,
+) -> Vec<(IVec3, MaterialId)> {
     let reach = d.crack.max(d.crush * 1.5);
     let mut a = (centre - reach).floor().as_ivec3().max(lo);
     let mut b = (centre + reach).ceil().as_ivec3().min(hi);
     if a.cmpgt(b).any() {
         return vec![];
     }
-    let long = grain(&get, centre, a, b);
+    let long = direction.unwrap_or_else(|| grain(&get, centre, a, b));
     let (mut across, mut depth) = ((long + 1) % 3, (long + 2) % 3);
     if d.axis[across].abs() > d.axis[depth].abs() {
         std::mem::swap(&mut depth, &mut across);
     }
-    // The outermost path is bounded by its start plus the maximum
-    // drift and bow. Walk only the slender prism touched by the blow.
-    for axis in [across, depth] {
-        a[axis] = a[axis].max((centre[axis] - 1.8 * d.crush - 1.).floor() as i32);
-        b[axis] = b[axis].min((centre[axis] + 1.8 * d.crush + 1.).ceil() as i32);
-    }
-    let cuts = [paths(d, seed ^ 0xc052), paths(d, seed ^ 0x19e2)];
+    bound(centre, d.crush, long, &mut a, &mut b);
+    let seeds = [seed ^ 0xc052, seed ^ 0x19e2];
+    let cuts = seeds.map(|s| paths(d, s));
+    let transverse = if direction.is_some() { (1. - d.axis[long].powi(2)).max(0.).sqrt() } else { 0. };
+    let tips = [0, 1].map(|i| tear(&cuts[i], d.crush, transverse, seeds[i]));
     let mut out = vec![];
     for z in a.z..=b.z {
         for y in a.y..=b.y {
@@ -76,7 +156,7 @@ pub(super) fn split(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage,
                 let (u, v) = (off[across], off[depth]);
                 let cross2 = u * u + v * v;
                 let candidate = cross2 <= d.crush * d.crush * 1.5625 && t <= d.crush * 2.;
-                let split = cuts[side].iter().any(|p| p.runs(t, u, v));
+                let split = cuts[side].iter().any(|p| p.runs(t, u, v)) || tips[side].as_ref().is_some_and(|p| p.cuts(t, u, v));
                 if !candidate && !split {
                     continue;
                 }

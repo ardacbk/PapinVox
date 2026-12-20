@@ -12,35 +12,7 @@ pub(super) fn shatter(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damag
     let b = (centre + radius).ceil().as_ivec3().min(hi);
     let glass = |c: IVec3| c.cmpge(a).all() && c.cmple(b).all() && fracture(get(c)) == Fracture::Shatter;
     let entry = centre - d.axis * (0.4 * d.crush);
-    let mut root = None;
-    // The damage centre may lie beyond the back face of a thin pane.
-    // Search from first contact, allowing for a rounded physics cell.
-    for i in 0..=(d.crush * 0.8).ceil() as i32 + 1 {
-        let p = (entry + d.axis * (i as f32 * 0.5)).floor().as_ivec3();
-        if glass(p) {
-            root = Some(p);
-            break;
-        }
-    }
-    let Some(root) = root.or_else(|| {
-        let r = crate::res();
-        let p = entry.floor().as_ivec3();
-        let mut best = None;
-        let mut nearest = f32::INFINITY;
-        for z in -r..=r {
-            for y in -r..=r {
-                for x in -r..=r {
-                    let c = p + IVec3::new(x, y, z);
-                    let dist = (c.as_vec3() + 0.5 - entry).length_squared();
-                    if dist < nearest && glass(c) {
-                        nearest = dist;
-                        best = Some(c);
-                    }
-                }
-            }
-        }
-        best
-    }) else {
+    let Some(root) = front::entry(entry, d, a, b, glass) else {
         return vec![];
     };
 

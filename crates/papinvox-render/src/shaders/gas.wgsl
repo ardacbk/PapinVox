@@ -102,7 +102,9 @@ fn transport(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = f32(source & 65535u) / 256.0;
     let rate = clamp(sqrt(h * 0.15), 0.55, 1.18);
     let jets = clamp(0.90 + 1.30*curl.y + local*1.25, 0.47, 1.22);
-    let feed = supply * jets * rate;
+    // A hot surface supplies gas continuously. Turbulent entrainment
+    // modulates the dilute outer plume, not the dense fuel at its root.
+    let feed = supply * rate * mix(jets, 1.0, supply);
     let fuel_left = max(feed, old.g - tick * (1.75 - 1.3*local));
     let reacted = min(old.g, tick * (1.75 - 1.3*local));
     let cooled = max(0.0, old.r - tick * (2.92 + 0.60*old.r - 3.35*curl.y - local));

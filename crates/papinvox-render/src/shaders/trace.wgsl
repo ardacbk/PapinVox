@@ -1212,6 +1212,19 @@ fn caustics(p: vec2<f32>, t: f32) -> f32 {
     return min(2.0, a * 0.55 + b * 0.45 + a * b * 2.2);
 }
 
+// A ray entering a water voxel hits an integer plane. Choose the
+// nearest crossing in ray time, ignoring axes parallel to the ray.
+// Both daylight and shading must see the same face, including above
+// the horizon and when two faces meet.
+fn water_face(p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    let speed = abs(d);
+    let epsilon = vec3<f32>(1e-6);
+    let dt = select(vec3<f32>(INF), abs(p - round(p)) / max(speed, epsilon), speed > epsilon);
+    if (dt.y <= min(dt.x, dt.z)) { return vec3<f32>(0.0, -sign(d.y), 0.0); }
+    if (dt.x < dt.z) { return vec3<f32>(-sign(d.x), 0.0, 0.0); }
+    return vec3<f32>(0.0, 0.0, -sign(d.z));
+}
+
 // Calm water surface normal: a few directional waves, analytic gradient.
 fn water_normal(p: vec2<f32>, t: f32, dist: f32) -> vec3<f32> {
     var g = vec2<f32>(0.0);
@@ -2160,7 +2173,10 @@ fn sample_skylight(@builtin(global_invocation_id) gid: vec3<u32>) {
     var n = vec3<f32>(h.normal);
     let bh = trace_bodies(o, dir, steps, t, false);
     if (bh.hit) { t = bh.h.t; n = to_world_dir(bodies[bh.idx], vec3<f32>(bh.h.normal)); }
-    if (dir.y < 0.0 && h.water_t > 0.001 && h.water_t < t) { t = h.water_t; n = vec3<f32>(0, 1, 0); }
+    if (h.water_t > 0.001 && h.water_t < t) {
+        t = h.water_t;
+        n = water_face(o + dir * t, dir);
+    }
     var fill = 1.0;
     if (t < INF) {
         let p = o + dir * t + n * 0.02;
@@ -2756,8 +2772,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     h.hit = ((g1.z >> 26u) & 1u) != 0u;
     h.limit = false;
     h.steps = 0u;
-    // where the ray met the water's surface from above
-    let wtop = select(-1.0, h.water_t, mode == 0 && h.water_t > 1e-3 && dir.y < 0.0 && (!h.hit || h.water_t < h.t));
+    // A free sheet has a visible front at every camera pitch.
+    let water_front = select(-1.0, h.water_t, mode == 0 && h.water_t > 1e-3 && (!h.hit || h.water_t < h.t));
     let on_body = ((g1.z >> 27u) & 1u) != 0u;
     let body_i = g1.w & 0xFFFFFFu;
     let face_occ = f32(g1.w >> 24u) / 255.0; // one value a face: 8 bits do
@@ -2787,7 +2803,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sky_amount = 1.0;
     var ground_visibility = -1.0;
     var scene_t = select(INF, h.t, h.hit);
-    if (h.water_t > 1e-3 && dir.y < 0.0 && h.water_t < scene_t) { scene_t = h.water_t; }
+    if (water_front > 0.0) { scene_t = water_front; }
     if (h.hit) {
         var n = vec3<f32>(h.normal);
         if (on_body) { n = n_body; }
@@ -3211,7 +3227,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ext = 1.0 - exp(-depth * 0.057);
         // Diffuse light reaches the water column from adjacent surface
         // patches too. Keep a solid roof dark and reject distant banks.
-        if (P.misc.y != 0 && sky_amount < 0.98 && h.water_t > 0.001 && dir.y < 0.0) {
+        if (P.misc.y != 0 && sky_amount < 0.98 && water_front > 0.0) {
             let stride = u32(P.cam_right.w);
             let dims = (P.resolution.xy + stride - 1u) / stride;
             let centre = vec2<i32>(gid.xy / stride);
@@ -3253,23 +3269,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let skylight = sky_amount * vec3<f32>(0.14, 0.19, 0.33) * (0.14 + 0.86 * day_amount());
         let pool_light = skylight + column_light * sky_amount * day_amount() * vec3<f32>(1.56, 1.68, 1.86);
         col = col * absorb * (1.0 - ext * 0.56) + scatter * ext * pool_light;
-        let from_above = h.water_t > 1e-3 && dir.y < 0.0;
-        if (from_above) {
-            let sp = o + dir * h.water_t;
-            // per-cell facet: the calm waves at the cell centre, the ripple
-            // rings and a small wobble of the cell's own; smooth far away
-            // the face the ray met: a top (on a whole-cell height) or the
-            // side of a fall or a bank of water (on a whole-cell x or z)
-            let fy = abs(sp.y - round(sp.y));
-            let side = fy > 1e-3;
-            var sn = vec3<f32>(0.0, 1.0, 0.0);
-            if (side) {
-                let fx = abs(sp.x - round(sp.x));
-                let fz = abs(sp.z - round(sp.z));
-                sn = select(vec3<f32>(0.0, 0.0, -sign(dir.z)), vec3<f32>(-sign(dir.x), 0.0, 0.0), fx < fz);
-            }
+        let sn = water_face(entry, dir);
+        if (water_front > 0.0 && sn.y >= 0.0) {
+            let sp = entry;
+            let side = sn.y == 0.0;
+            // Sample waves at the centre of each top face. The side
+            // of a jet has its geometric voxel normal.
             let wcell = vec2<i32>(floor(sp.xz - sn.xz * 0.5 + dir.xz * 1e-4));
-            let wlod = smoothstep(0.35, 1.0, wtop * 2.0 * tanf / f32(res.y));
+            let wlod = smoothstep(0.35, 1.0, water_front * 2.0 * tanf / f32(res.y));
             let cc = (vec2<f32>(wcell) + vec2<f32>(0.5));
             let surface_cell = mix(cc, sp.xz, wlod);
             let current = surface_cell / dm;
@@ -3308,8 +3315,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 col = mix(col, vec3<f32>(0.10, 0.48, 0.44) * (skylight * 1.6 + vec3<f32>(ls)), 0.7);
                 defer_w *= 0.3;
             }
-            // waterline foam: the bottom or a wall is within a few cm below
-            if (h.hit) {
+            // Waterline foam needs a shallow horizontal surface.
+            if (h.hit && !side) {
                 let vdepth = (t_end - h.water_t) * -dir.y / dm; // 10 cm units
                 let foam_n = caustic_layer(fq / dm * 1.7, time * 0.6);
                 let wash = 1.0 - smoothstep(0.025, 0.44 + agitation * 0.6, vdepth);

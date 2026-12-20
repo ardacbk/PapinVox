@@ -8,6 +8,7 @@
 //!
 //! These functions use the material grid, contact and seed only.
 mod fibre;
+mod front;
 mod pane;
 use crate::material::{blocks_ray, brittle, fracture, toughness, Fracture};
 use crate::world::MaterialId;
@@ -66,14 +67,14 @@ impl Damage {
     /// A coarse dent or crush at 10 cm resolution. Use [`Damage::natural`]
     /// for directed blows with material-specific cracks at full resolution.
     pub fn of(energy: f32, m: MaterialId) -> Self {
-        Self::crushing(energy, m, toughness(m))
+        Self::crushing(energy, m, toughness(m), true)
     }
 
     pub(crate) fn legacy(energy: f32, m: MaterialId) -> Self {
-        Self::crushing(energy, m, crate::material::old_toughness(m))
+        Self::crushing(energy, m, crate::material::old_toughness(m), false)
     }
 
-    fn crushing(energy: f32, m: MaterialId, g: f32) -> Self {
+    fn crushing(energy: f32, m: MaterialId, g: f32, limit_area: bool) -> Self {
         if !g.is_finite() || !energy.is_finite() || energy <= 0.0 {
             return Self::NONE;
         }
@@ -83,10 +84,23 @@ impl Damage {
         }
         let cm = crate::body::cell_m();
         let r = (volume * 3.0 / (4.0 * std::f32::consts::PI)).cbrt().min(MAX_CRUSH_M);
-        let crack = if brittle(m) { (r * CRACK_REACH).min(MAX_CRACK_M) } else { 0.0 };
+        let chunks = limit_area && fracture(m) == Fracture::Chunks;
+        let style = if chunks || brittle(m) { Fracture::Chunks } else { Fracture::Dent };
+        let mut crack = if style == Fracture::Chunks { (r * CRACK_REACH).min(MAX_CRACK_M) } else { 0.0 };
+        if chunks {
+            // For brittle grains a crack front needs work per unit area.
+            // Model it as crushing a 1 cm layer at the same resistance,
+            // independently of voxel pitch. Growth of a spherical front
+            // costs 4 pi (R² - r²) times that surface work. At low energy
+            // this arrests cracks well inside the geometric reach.
+            const PROCESS_ZONE_M: f32 = 0.01;
+            let front_work = g * PROCESS_ZONE_M;
+            let area = energy / front_work;
+            crack = crack.min((r * r + area / (4. * std::f32::consts::PI)).sqrt());
+        }
         // pieces of 15 to 40 cm, larger for a heavier blow
         let spacing = (r * 1.5).clamp(0.15, 0.4);
-        let style = if brittle(m) { Fracture::Chunks } else { Fracture::Dent };
+
         Self { crush: r / cm, crack: crack / cm, spacing: ((spacing / cm).round() as i32).max(2), toughness: g, style, axis: Vec3::Y, fine: false }
     }
 
@@ -96,11 +110,12 @@ impl Damage {
     /// times as far, brick along courses 10 cm high, wood in splinters
     /// 7.5 cm thick along its grain (from [`SPLIT_FROM_M`]).
     pub fn natural(energy: f32, m: MaterialId, axis: Vec3) -> Self {
-        Self::directed(energy, m, axis, false)
+        Self::directed(energy, m, axis, crate::sim::SUPPORT_REV)
     }
 
-    pub(crate) fn directed(energy: f32, m: MaterialId, axis: Vec3, legacy: bool) -> Self {
-        let mut d = if legacy { Self::legacy(energy, m) } else { Self::of(energy, m) };
+    pub(crate) fn directed(energy: f32, m: MaterialId, axis: Vec3, rev: u8) -> Self {
+        let legacy = rev < 10;
+        let mut d = if legacy { Self::legacy(energy, m) } else { Self::crushing(energy, m, toughness(m), rev >= 12) };
         if d.is_none() {
             return d;
         }
@@ -117,15 +132,17 @@ impl Damage {
             // the split. Little of it goes into further indentation.
             d.crush = (onset + 0.08 * (r - onset)) / cm;
         }
+        // Both lengths below are in cells. Chunks use the same front as a coarse hit.
         let (crack, spacing) = match style {
             Fracture::Dent => (0.0, 2),
-            Fracture::Chunks => ((r * CRACK_REACH).min(MAX_CRACK_M), cells((r * 1.5).clamp(0.15, 0.4), 2)),
-            Fracture::Shatter => ((r * 4.0 * CRACK_REACH).min(3.0 * MAX_CRACK_M), cells((r * 2.0).clamp(0.1, 0.3), 3)),
-            Fracture::Courses => ((r * CRACK_REACH).min(MAX_CRACK_M), cells(0.1, 3)),
+            Fracture::Chunks if rev >= 12 => (d.crack, d.spacing),
+            Fracture::Chunks => ((r * CRACK_REACH).min(MAX_CRACK_M) / cm, cells((r * 1.5).clamp(0.15, 0.4), 2)),
+            Fracture::Shatter => ((r * 4.0 * CRACK_REACH).min(3.0 * MAX_CRACK_M) / cm, cells((r * 2.0).clamp(0.1, 0.3), 3)),
+            Fracture::Courses => ((r * CRACK_REACH).min(MAX_CRACK_M) / cm, cells(0.1, 3)),
             Fracture::Splinter if r < onset => (0.0, cells(0.075, 3)),
-            Fracture::Splinter => ((r * 2.0 * CRACK_REACH).min(1.5 * MAX_CRACK_M), cells(0.075, 3)),
+            Fracture::Splinter => ((r * 2.0 * CRACK_REACH).min(1.5 * MAX_CRACK_M) / cm, cells(0.075, 3)),
         };
-        Self { crack: crack / cm, spacing, style, axis: axis.try_normalize().unwrap_or(Vec3::Y), fine: true, ..d }
+        Self { crack, spacing, style, axis: axis.try_normalize().unwrap_or(Vec3::Y), fine: true, ..d }
     }
 
     pub fn is_none(&self) -> bool {
@@ -187,30 +204,36 @@ fn unit(h: u32) -> f32 {
 /// Directed blows are cut on the material grid, including at fine
 /// resolutions. The coarse model keeps 10 cm cells intact.
 pub fn broken_cells(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3) -> Vec<(IVec3, MaterialId)> {
-    broken_under(get, centre, d, seed, lo, hi, false)
+    broken_under(get, centre, d, seed, lo, hi, crate::sim::SUPPORT_REV)
 }
 
-pub(crate) fn broken_under(
-    get: impl Fn(IVec3) -> MaterialId,
-    centre: Vec3,
-    d: &Damage,
-    seed: u32,
-    lo: IVec3,
-    hi: IVec3,
-    legacy: bool,
-) -> Vec<(IVec3, MaterialId)> {
+pub(crate) fn broken_under(get: impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3, rev: u8) -> Vec<(IVec3, MaterialId)> {
+    let legacy = rev < 10;
     let work = if legacy { crate::material::old_toughness } else { toughness };
     let r = crate::res();
-    if d.fine && !d.is_none() {
+    if d.is_none() {
+        return vec![];
+    }
+    // A pane has its own connected, two-dimensional front.
+    let domain = if rev >= 12 && !(d.fine && d.style == Fracture::Shatter) {
+        let Some(region) = front::Region::at(&get, centre, d, lo, hi) else {
+            return vec![];
+        };
+        Some(region)
+    } else {
+        None
+    };
+    let get = |cell| if let Some(r) = &domain { r.get(cell) } else { get(cell) };
+    if d.fine {
         return match d.style {
             Fracture::Dent | Fracture::Chunks => broken_grid(get, centre, d, seed, lo, hi, work),
             Fracture::Shatter if !legacy => pane::shatter(get, centre, d, seed, lo, hi),
-            Fracture::Splinter if !legacy => fibre::split(get, centre, d, seed, lo, hi),
+            Fracture::Splinter if !legacy => fibre::split(get, centre, d, seed, lo, hi, domain.as_ref().and_then(|r| r.grain)),
             Fracture::Shatter => shattered(get, centre, d, seed, lo, hi),
             _ => broken_along(get, centre, d, seed, lo, hi, work),
         };
     }
-    if r <= 1 || d.is_none() {
+    if r <= 1 {
         return broken_grid(get, centre, d, seed, lo, hi, work);
     }
     let (rv, rf) = (IVec3::splat(r), r as f32);
@@ -647,12 +670,12 @@ impl crate::body::VoxelBody {
     /// (cells) takes out of this body; returns them (local cell, material)
     /// for [`crate::body::VoxelBody::rebuild_after_carve`].
     pub fn shatter(&mut self, centre: Vec3, d: &Damage, seed: u32) -> Vec<(IVec3, MaterialId)> {
-        self.shatter_under(centre, d, seed, false)
+        self.shatter_under(centre, d, seed, crate::sim::SUPPORT_REV)
     }
-    pub(crate) fn shatter_under(&mut self, centre: Vec3, d: &Damage, seed: u32, legacy: bool) -> Vec<(IVec3, MaterialId)> {
+    pub(crate) fn shatter_under(&mut self, centre: Vec3, d: &Damage, seed: u32, rev: u8) -> Vec<(IVec3, MaterialId)> {
         let local = self.to_local(centre);
         let d = &Damage { axis: self.rot.inverse() * d.axis, ..*d };
-        let gone = broken_under(|c| self.get(c), local, d, seed, IVec3::ZERO, self.dims - IVec3::ONE, legacy);
+        let gone = broken_under(|c| self.get(c), local, d, seed, IVec3::ZERO, self.dims - IVec3::ONE, rev);
         for &(c, _) in &gone {
             self.cells.set(c, crate::world::AIR);
         }

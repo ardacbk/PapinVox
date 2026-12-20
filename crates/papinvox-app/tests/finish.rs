@@ -35,6 +35,12 @@ impl Stage {
     /// None without an adapter.
     fn new(world: World, sun: Vec3) -> Option<Self> {
         let mut engine = Engine::new(world).unwrap();
+        // Measure the rendered scene. The default input is uncaptured,
+        // which would composite the pause menu across these pixels.
+        engine.input.captured = true;
+        engine.controls.editing = false;
+        engine.controls.carrying = false;
+        engine.controls.messages = false;
         let off = match Offscreen::new(&mut engine, SIZE, &Config { render_scale: 1.0, ..Default::default() }) {
             Ok(off) => off,
             Err(e) if e == "no GPU adapter" => {
@@ -89,6 +95,56 @@ fn floor() -> World {
     let mut w = World::with_chunks(IVec3::splat(2));
     w.fill_box(IVec3::ZERO, IVec3::new(64, 4, 64), ids::STONE);
     w
+}
+
+/// A ray enters the same vertical sheet on either side of the horizon.
+/// Looking slightly upwards used to lose the whole side surface.
+#[test]
+fn water_shows_the_same_vertical_face_above_and_below_eye_level() {
+    let (_turn, [_, _, _, dull, ..]) = turn();
+    let mut world = floor();
+    world.fill_box(IVec3::new(0, 4, 44), IVec3::new(64, 60, 48), dull);
+    world.fill_box(IVec3::new(24, 4, 32), IVec3::new(40, 60, 34), ids::WATER);
+    let Some(mut stage) = Stage::new(world, DAY) else {
+        return;
+    };
+    let frame = stage.shoot(Vec3::new(32., 32., 8.), Vec3::new(32., 32., 42.), 0);
+    let contrast = |y| {
+        let water = mean(&frame, (58, 74), (y, y + 8));
+        let dry = mean(&frame, (24, 40), (y, y + 8));
+        eprintln!("water side y={y}: {water:?}, bank {dry:?}");
+        (water[1] - water[0]) - (dry[1] - dry[0])
+    };
+    let (above, below) = (contrast(49), contrast(63));
+    assert!(above > 10. && below > 10. && (above - below).abs() < 10., "side contrast {above} {below}");
+}
+
+#[test]
+fn a_cut_through_clear_glass_has_visible_faces_in_front_of_the_sky() {
+    let (_turn, _) = turn();
+    let clear = register(MaterialDef::new("clear_edge", [0.9; 3]).glass([0.96, 0.99, 0.985], 0.)).unwrap();
+    let mut world = floor();
+    // Project the two sides of a slit 5.35 pixels from the centre,
+    // each exposed voxel occupying another 5.35 pixels.
+    for (x0, x1) in [(8, 31), (33, 56)] {
+        world.fill_box(IVec3::new(x0, 4, 24), IVec3::new(x1, 56, 25), clear);
+    }
+    let Some(mut stage) = Stage::new(world, DAY) else {
+        return;
+    };
+    let shot = stage.shoot(Vec3::new(32., 24., 8.), Vec3::new(32., 24., 24.), 0);
+    let band = |x| mean(&shot, (x, x + 3), (36, 51));
+    let sky = band(78);
+    let difference = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / 3.;
+    let mut contrast = 0.;
+    for (edge, clear) in [(71, 65), (86, 92)] {
+        let (rim, pane) = (band(edge), band(clear));
+        let step = difference(rim, pane);
+        eprintln!("sky {sky:?}, clear {pane:?}, cut {rim:?}, contrast {step:.2}");
+        assert!(difference(pane, sky) < 25., "the intact pane stays transparent");
+        contrast += step;
+    }
+    assert!(contrast > 25., "cut edges merged into the background: {contrast}");
 }
 
 #[test]
@@ -162,6 +218,7 @@ fn a_wick_burns_with_a_moving_flame_that_water_mirrors() {
     let (eye, at) = (Vec3::new(32.0, 23.0, 24.0), Vec3::new(32.0, 23.0, 41.0));
     let (fire, embers) = (look(wick, ids::STONE, eye, at), look(coal, ids::STONE, eye, at));
     let above = |s: &[u8]| mean(s, (72, 88), (45, 56));
+
     for s in &fire {
         let (f, e) = (above(s), above(&embers[0]));
         assert!(f[0] > e[0] + 60.0 && f[0] > f[2] * 1.3, "a flame stands over the wick: {f:?} and {e:?}");

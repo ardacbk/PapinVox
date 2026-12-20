@@ -54,6 +54,56 @@ fn a_steady_pour_makes_a_connected_accelerating_column() {
     assert_eq!(s.water.held(), 100 * 64);
 }
 
+/// Even a half-cell slot must have a wet section in the aperture,
+/// and in every layer below it while the tank discharges.
+#[test]
+fn an_offset_outlet_keeps_its_wet_section() {
+    papinvox_core::set_res(4);
+    for (x0, width) in [(36, 4), (44, 8), (36, 16)] {
+        let mut w = World::with_chunks(IVec3::new(3, 6, 3));
+        w.fill_box(IVec3::ZERO, IVec3::new(96, 8, 96), ids::STONE);
+        w.fill_box(IVec3::new(8, 96, 8), IVec3::new(88, 184, 88), ids::STONE);
+        w.fill_box(IVec3::new(16, 104, 16), IVec3::new(80, 176, 80), ids::WATER);
+        let mut s = Sim::new(w);
+        let gate: Vec<_> = (32..64).flat_map(|z| (96..104).flat_map(move |y| (x0..x0 + width).map(move |x| (IVec3::new(x, y, z), ids::AIR)))).collect();
+        let cs = s.world.write_cells(&gate);
+        s.water.on_world_change(&s.world, &cs);
+        let mut worst = 0;
+        let mut mismatch = 0;
+        let mut mass = 0;
+        for i in 0..64 {
+            s.step();
+            assert!(s.water.balanced());
+            if i < 30 || i % 2 != 0 {
+                continue;
+            }
+            let row = |y| (32..64).map(|z| (32..56).filter(|&x| s.world.material(IVec3::new(x, y, z)) == ids::WATER).count()).sum::<usize>();
+            let profile: Vec<_> = (64..112)
+                .rev()
+                .step_by(8)
+                .map(|y| {
+                    let volume = (4..8).map(|z| (4..7).map(|x| s.water.vol(IVec3::new(x, y / 8, z)) as usize).sum::<usize>()).sum::<usize>();
+                    let shown = (y - 7..=y).map(row).sum::<usize>();
+                    mass += volume;
+                    if y == 103 {
+                        mismatch = mismatch.max(shown.abs_diff(volume));
+                    }
+                    (volume, shown)
+                })
+                .collect();
+            let empty = (64..104).filter(|&y| row(y) == 0).count();
+            worst = worst.max(empty);
+            if i == 50 {
+                eprintln!("slot {width}: stored / drawn (top to bottom) {profile:?}");
+            }
+        }
+        eprintln!("slot {width}: {worst} dry rows, {mismatch} missing in the throat");
+        assert!(mass > 0);
+        assert_eq!(worst, 0);
+        assert_eq!(mismatch, 0);
+    }
+}
+
 fn paddle(x: i32) -> (f32, f32) {
     let mut s = basin();
     let mut cells = vec![];
