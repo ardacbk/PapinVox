@@ -90,6 +90,53 @@ fn level(c: [f32; 3]) -> f32 {
 
 const DAY: Vec3 = Vec3::new(0.3, 0.8, -0.5);
 
+/// Read the colours of burning cubes, excluding the background. The dark
+/// tips should follow each fuel bed even when one bed sits above the
+/// others and the three columns cross different gas-page boundaries.
+#[test]
+fn flame_tips_cool_relative_to_their_own_fuel() {
+    let (_turn, [.., wick, _]) = turn();
+    let mut w = floor();
+    let beds = [(23, 18), (32, 25), (41, 21)];
+    for (x, y) in beds {
+        w.fill_box(IVec3::new(x - 1, 4, 40), IVec3::new(x + 1, y - 1, 42), ids::STONE);
+        w.fill_box(IVec3::new(x - 1, y - 1, 40), IVec3::new(x + 1, y, 42), wick);
+    }
+    let Some(mut stage) = Stage::new(w, Vec3::new(0.2, -0.6, 0.3)) else { return };
+    let eye = Vec3::new(32., 24., 24.);
+    let at = eye + Vec3::Z * 17.;
+    let camera = Camera::look_at(eye, at, 70.);
+    let (forward, right, up) = camera.basis();
+    let mut readings = [[(0u32, 0u32); 2]; 3];
+    for _ in 0..24 {
+        let s = stage.shoot(eye, at, 2);
+        for ((x, y), bands) in beds.into_iter().zip(&mut readings) {
+            let ray = Vec3::new(x as f32, y as f32, at.z) - eye;
+            let scale = 0.5 * SIZE.1 as f32 / ((0.5 * camera.fov_y).tan() * ray.dot(forward));
+            let middle = SIZE.0 as f32 * 0.5 + ray.dot(right) * scale;
+            let base = SIZE.1 as f32 * 0.5 - ray.dot(up) * scale;
+            // One to two cells above the fuel, then four to six cells.
+            for ((lo, hi), (sum, count)) in [(1., 2.), (4., 6.)].into_iter().zip(bands) {
+                for row in (base - hi * scale) as usize..(base - lo * scale) as usize {
+                    for col in middle as usize - 16..middle as usize + 16 {
+                        let k = (row * SIZE.0 as usize + col) * 4;
+                        let (red, green, blue) = (s[k], s[k + 1], s[k + 2]);
+                        if red > 220 && green > 60 && red.saturating_sub(blue) > 50 {
+                            *sum += u32::from(green);
+                            *count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let colours = readings.map(|bands| bands.map(|(sum, n)| sum as f32 / n as f32));
+    eprintln!("green at bases and tips: {colours:?}");
+    for (bed, [base, tip]) in beds.into_iter().zip(colours) {
+        assert!(base > tip + 20., "expected a gold base and a redder tip at {bed:?}: {base}, {tip}");
+    }
+}
+
 /// A stone floor four cells thick.
 fn floor() -> World {
     let mut w = World::with_chunks(IVec3::splat(2));

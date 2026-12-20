@@ -438,15 +438,44 @@ covers the box and the near land past it (`Renderer::set_near_lights` adds
 the near window's lights; its corner is `Params::lights_o`); past the box the
 shadow ray is traced through the drawn land.
 
-**Flames.** Each burning surface brick feeds the same sparse field
-(`flames.rs`, `shaders/gas.wgsl`). Up to 512 pages of 16³ gas cells
-carry heat, fuel, lift and soot between frames. A one-cell halo allows
-transport across page boundaries. A larger fire can use a coarser
-transport pitch. Each world voxel contains 2×2×2 separately shaded
-fire cubes, 1.25 cm on a side at the default resolution.
+**Flames.** `GpuGrid::light_sources` expands each burning brick into
+solid fuel boxes. The brick scan packs horizontal runs of the same
+material across rows and layers, excluding cells in contact with water.
+A gap between coals stays empty even when both coals belong to one
+brick. An edit that moves fuel within the same bounds invalidates the
+cached sources. Body uploads use the same packing in local coordinates.
+Steady light from a lamp beside the fuel stays separate.
+The light, ambient sound and smoke budgets can group adjacent sources.
+The grouping pass indexes each cluster by a point it always contains,
+the centre of its first fuel box. A height sweep and a search of nearby
+horizontal bins find all possible neighbours, even in a large fire.
+
+Up to 32 boxes of the same kind in one brick travel together. Their
+inclusive corners need three bits per axis. A common pose and visual
+bounds suffice for visibility and lighting. One page reference packs
+the group index and a nine-bit atlas slot. The shader transforms each
+box separately before depositing its fuel. This keeps a sparse canopy
+within the same upload budget as solid logs.
+
+The dry boxes feed a shared sparse field (`flames.rs`,
+`shaders/gas.wgsl`). Up to 512 pages of 16³ gas cells
+carry heat, fuel, lift and spent gas between frames. The mixing length
+of each jet sets its initial burn fraction. The fraction travels with
+the heat. Fresh fuel can brighten the base of a second fire above a
+cooling column. A one-cell halo carries gas across page boundaries.
+Neighbouring pages interpolate the same velocity vectors at shared
+world positions. Using unwrapped lattice coordinates for this motion
+keeps regularly spaced fires from surging together. Each world voxel
+contains 2×2×2 separately shaded fire cubes, 1.25 cm on a side at the
+default resolution. The transport grid aims for eight samples over the
+flame height and snaps to a whole number of fire cubes. For a 42 cm
+source this gives a 5 cm pitch at all four world resolutions. The grid
+coarsens if the active region would overflow the page budget.
 `shaders/fire_grid.wgsl` walks to the first hot cube, samples its heat
-once at its centre and shades its visible face. A hot pixel rejects
-temporal history. Smoke, sparks and steam also have cubic geometry.
+once at its centre and shades its visible face. Eight temperature
+bands run from deep red exhaust to a gold core. The amount of burning
+gas in a cube modulates emission across its entire opaque face. A hot
+pixel rejects temporal history. Smoke, sparks and steam also have cubic geometry.
 The visual field never feeds back into the deterministic simulation.
 
 **Glass and polish.** The trace walks through glass and marks pixels for

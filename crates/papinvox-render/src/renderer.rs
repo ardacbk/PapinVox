@@ -1,7 +1,7 @@
 //! The renderer: owns the GPU copy of the world and runs the passes of a frame.
 
 use super::*;
-use papinvox_core::lights::{join_flames, Flame};
+use papinvox_core::lights::join_flames;
 
 #[derive(Default, Clone, Debug)]
 pub struct UploadStats {
@@ -1156,16 +1156,17 @@ impl Renderer {
         if let Some(l) = near {
             let shift = l.grid.origin_brick * papinvox_core::world::BRICK - self.grid_origin_cells;
             let size = self.grid_dims * papinvox_core::world::BRICK;
-            for (b, light) in &l.grid.lights {
-                // the box's own lights come from its grid
-                let at = *b * papinvox_core::world::BRICK + shift;
+            let mut finish = 0;
+            let outside = l.grid.light_sources().filter_map(|(b, light)| {
+                let at = b * papinvox_core::world::BRICK + shift;
                 if at.cmpge(IVec3::ZERO).all() && at.cmplt(size).all() {
-                    continue;
+                    return None;
                 }
-                lr.near.extend(lights::Source::of(light, shift.as_vec3()));
-                lr.near_flames.extend(light.flame(shift.as_vec3()));
-                lr.near_finish |= light.finish;
-            }
+                finish |= light.finish;
+                Some(light)
+            });
+            flames::gather(outside, shift.as_vec3(), glam::Quat::IDENTITY, &mut lr.near_flames, &mut lr.near);
+            lr.near_finish = finish;
             lr.near_box = Some((shift, shift + l.grid.dims * papinvox_core::world::BRICK));
         }
         lr.built = None;
@@ -1182,19 +1183,17 @@ impl Renderer {
             return;
         }
         let o = self.grid_origin_cells.as_vec3();
-        let mut sources: Vec<lights::Source> = grid.lights.values().filter_map(|l| lights::Source::of(l, Vec3::ZERO)).collect();
-        let mut burning: Vec<Flame> = grid.lights.values().filter_map(|l| l.flame(Vec3::ZERO)).collect();
+        let mut sources = Vec::new();
+        let burning = &mut self.lights.flames;
+        burning.clear();
+        flames::gather(grid.light_sources().map(|(_, l)| l), Vec3::ZERO, glam::Quat::IDENTITY, burning, &mut sources);
         burning.extend_from_slice(&self.lights.near_flames);
         for (i, (pos, rot)) in poses.iter().enumerate() {
-            let lit = grid.body_lights(i);
-            for l in lit {
-                sources.extend(lights::Source::of(l, Vec3::ZERO).map(|s| lights::Source { centre: *pos + *rot * s.centre - o, ..s }));
-            }
-            burning.extend(lit.iter().filter_map(|l| l.flame_on(*pos - o, *rot)));
+            flames::gather(grid.body_lights(i), *pos - o, *rot, burning, &mut sources);
         }
         sources.extend_from_slice(&self.lights.near);
-        sources.extend(join_flames(burning.clone()).iter().map(lights::Source::flame));
-        self.lights.flames = burning;
+        let envelopes = burning.iter().map(|b| b.envelope).collect();
+        sources.extend(join_flames(envelopes).iter().map(lights::Source::flame));
         // the same order every time, whatever the map's order
         sources.sort_by(|a, b| a.centre.x.total_cmp(&b.centre.x).then(a.centre.y.total_cmp(&b.centre.y)).then(a.centre.z.total_cmp(&b.centre.z)));
         let cpm = 10.0 * papinvox_core::res() as f32;
@@ -1238,6 +1237,13 @@ impl Renderer {
     /// Number of lights from glowing cells in the last layout.
     pub fn light_count(&self) -> u32 {
         self.lights.count
+    }
+
+    /// Solid fuel boxes and upload groups before view culling. The
+    /// visible group budget is [`crate::MAX_FLAMES`].
+    pub fn fuel_load(&self) -> (usize, usize) {
+        let groups = &self.lights.flames;
+        (groups.iter().map(flames::Batch::boxes).sum(), groups.len())
     }
 
     /// New particles for the next frame (global cell units, see

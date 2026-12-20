@@ -77,7 +77,8 @@ pub(crate) fn line(dir: &str) {
         std::fs::create_dir_all(format!("{dir}/frames")).expect("frame directory");
     }
     let mut previous = vec![];
-    for t in 0..if record { 420 } else { 133 } {
+    let mut growth = Vec::with_capacity(60);
+    for t in 0..if record { 420 } else { 180 } {
         // Hold the view still for all comparisons, then approach the second
         // bed so that the outlines and individual cube faces are visible.
         let u = ((t as f32 - 180.) / 130.).clamp(0., 1.);
@@ -89,19 +90,18 @@ pub(crate) fn line(dir: &str) {
         gpu.draw_frame(&mut e, &mut Tree, 0., DT as f32);
         let sample = matches!(t, 60 | 90 | 120 | 126 | 132);
         let capture = record && t >= 60 && t % 2 == 0;
-        if !sample && !capture {
+        let measure = (60..180).contains(&t) && t % 2 == 0;
+        if !sample && !capture && !measure {
             continue;
         }
         let img = gpu.read_rgba();
         if capture {
             write_bmp(&format!("{dir}/frames/{:04}.bmp", (t - 60) / 2), size.0, size.1, &img).expect("movie frame");
         }
-        if !sample {
+        if !measure {
             continue;
         }
-        write_bmp(&format!("{dir}/row-{t}.bmp"), size.0, size.1, &img).expect("frame");
-        let mut current = vec![];
-        for x in [285, 735, 1185, 1635] {
+        let current = [285, 735, 1185, 1635].map(|x| {
             let mut mask = vec![];
             for y in 180..640 {
                 for col in x - 152..x + 152 {
@@ -109,8 +109,13 @@ pub(crate) fn line(dir: &str) {
                     mask.push(img[k] > 220 && img[k + 1] > 60 && img[k] > img[k + 2].saturating_add(50));
                 }
             }
-            current.push(mask);
+            mask
+        });
+        growth.push(current.each_ref().map(|a| a.iter().filter(|&&hot| hot).count() as f64));
+        if !sample {
+            continue;
         }
+        write_bmp(&format!("{dir}/row-{t}.bmp"), size.0, size.1, &img).expect("frame");
         let delta = |a: &Vec<bool>, b: &Vec<bool>| a.iter().zip(b).filter(|(u, v)| u != v).count();
         let mut least = usize::MAX;
         let mut centred = usize::MAX;
@@ -127,8 +132,44 @@ pub(crate) fn line(dir: &str) {
         let drift: Vec<_> = current.iter().zip(&previous).map(|(a, b)| delta(a, b)).collect();
         println!("tick {t}: closest pair differs by {least} hot pixels, {centred} after alignment, motion {drift:?}");
         assert!(least > 0 && centred > 0 && drift.iter().all(|&n| n > 0));
-        previous = current;
+        previous = current.into();
     }
+    let shared = shared_variance(&growth);
+    println!("{} frames, largest shared variance between any pair of beds: {shared:.3}", growth.len());
+    assert!(shared < 0.5, "one fire predicts most of another fire's changes in area");
+}
+
+/// Compare growth as well as shape. A shared pulse, shifted or scaled
+/// differently in each bed, can pass every single-frame comparison.
+/// Squaring the correlation also catches two copies moving in opposition.
+fn shared_variance(samples: &[[f64; 4]]) -> f64 {
+    let centred: [Vec<f64>; 4] = std::array::from_fn(|i| {
+        let mean = samples.iter().map(|a| a[i]).sum::<f64>() / samples.len() as f64;
+        samples.iter().map(|a| a[i] - mean).collect()
+    });
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let mut peak = 0.0_f64;
+    for (i, a) in centred.iter().enumerate() {
+        let aa = dot(a, a);
+        assert!(aa > 0., "bed {i} never changes in size");
+        for b in &centred[..i] {
+            peak = peak.max(dot(a, b).powi(2) / (aa * dot(b, b)));
+        }
+    }
+    peak
+}
+
+#[test]
+fn distinct_shapes_can_still_move_in_lockstep() {
+    let mut cycles = [[0.; 4]; 8];
+    for (tick, sizes) in cycles.iter_mut().enumerate() {
+        *sizes = [1usize, 2, 3, 4].map(|mask| 100. + f64::from((tick & mask).count_ones() % 2));
+    }
+    assert_eq!(shared_variance(&cycles), 0.);
+    for sizes in &mut cycles {
+        sizes[3] = 350. - 2. * sizes[1];
+    }
+    assert_eq!(shared_variance(&cycles), 1.);
 }
 
 /// Compare silhouettes even if the same sprite were shifted sideways.
@@ -173,6 +214,7 @@ pub(crate) fn run(dir: &str) {
     writeln!(csv, "tick,burning,lights,bodies,step_ms,draw_ms,frame_ms,gpu_ms,trace_ms,effects_ms").unwrap();
     let mut frames = Vec::new();
     let mut peak = 0;
+    let (mut most_boxes, mut most_groups) = (0, 0);
     for t in 0..2400 {
         if t == 60 {
             e.ignite(ignite);
@@ -184,6 +226,9 @@ pub(crate) fn run(dir: &str) {
         gpu.gfx.device.poll(wgpu::Maintain::Wait);
         let ms = start.elapsed().as_secs_f64() * 1000.;
         let gpu_ms = gpu.gfx.renderer.pass_times(&gpu.gfx.device).unwrap_or_default();
+        let (boxes, groups) = gpu.gfx.renderer.fuel_load();
+        most_boxes = most_boxes.max(boxes);
+        most_groups = most_groups.max(groups);
         let fire = e.sim.fire.len();
         peak = peak.max(fire);
         writeln!(
@@ -216,6 +261,9 @@ pub(crate) fn run(dir: &str) {
             frames.clear();
         }
     }
+    println!("fuel peaks: {most_boxes} solid boxes, {most_groups} groups, capacity {}", papinvox_render::MAX_FLAMES);
+    assert!(most_groups <= papinvox_render::MAX_FLAMES, "tree exceeds the visible fuel budget");
+    assert!(most_groups > 0 && most_boxes >= most_groups);
     assert!(peak > 0);
     println!("{} cells in tree, {peak} blocks burning at peak, digest {:016x}", tree.cells(), e.sim.digest());
 }

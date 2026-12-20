@@ -59,7 +59,7 @@ fn glass_path(o: vec3<f32>, d: vec3<f32>, t_end: f32, max_steps: u32) -> vec4<f3
     return vec4<f32>(tint, first);
 }
 
-// After the 512 page masks: the occupied region, the transport pitch
+// After the 512 page masks: the occupied region, the page span in world cells
 // and an open-addressed table from signed page coordinates to atlas ids.
 fn fire_slot(key: vec3<i32>) -> u32 {
     let k = bitcast<vec3<u32>>(key);
@@ -77,7 +77,7 @@ fn fire_slot(key: vec3<i32>) -> u32 {
 fn mirror_flames(p: vec3<f32>, d: vec3<f32>, t_end: f32, background: vec3<f32>) -> vec3<f32> {
     let header = bitcast<vec4<i32>>(fire_bounds[512u]);
     if header.w == 0 { return background; }
-    let span = f32(header.w * 16);
+    let span = f32(header.w);
     let lo = vec3<f32>(header.xyz) * span;
     let hi = vec3<f32>(bitcast<vec3<i32>>(fire_bounds[513u].xyz)) * span;
     let inv = 1.0/select(d,vec3<f32>(1e-7),abs(d)<vec3<f32>(1e-7));

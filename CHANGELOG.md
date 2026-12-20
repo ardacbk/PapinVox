@@ -20,8 +20,13 @@ until then, anything may change between commits.
 - Fire stays with a moving block of fuel. Water quenches the faces
   it reaches and releases steam. A shared heat and fuel field feeds
   the visible flame cubes at twice the world's linear resolution.
-  Compare identical fires with `--fireline` and measure a burning
-  tree with `--burn` in `papinvox-demo`.
+  `GpuGrid::light_sources` preserves gaps between coals within one
+  brick. `Renderer::fuel_load` counts the dry boxes and their upload
+  groups. Distant fires no longer split a nearby light source.
+  Flame tips cool as gas rises above each source. Compare
+  silhouettes and changes in area across four identical fuel beds
+  with `--fireline`, or time a burning tree with `--burn` in
+  `papinvox-demo`.
 - Fracture fronts follow connected material and spend impact work
   on new cracks. Timber sheds splinters, air gaps stop cracks in
   glass and thin fragments keep their footing.

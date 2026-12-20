@@ -8,8 +8,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
 use papinvox_core::fasthash::FastMap;
 
+use crate::flames::Batch;
 use crate::*;
-use papinvox_core::lights::Flame;
 
 /// Edge of a light grid cell, metres.
 pub const LIGHT_CELL_M: f32 = 2.0;
@@ -178,12 +178,12 @@ pub(crate) struct LightRes {
     pub(crate) near_box: Option<(IVec3, IVec3)>,
     pub(crate) near_key: Option<(IVec3, u64)>,
     /// What burns on the near land past the box, brick by brick.
-    pub(crate) near_flames: Vec<Flame>,
+    pub(crate) near_flames: Vec<Batch>,
     /// The uploaded lights when there are flames among them (they change
     /// from frame to frame).
     pub(crate) lively: Vec<GpuLight>,
     /// Every whole flame, of the land and of bodies (grid-local cells).
-    pub(crate) flames: Vec<Flame>,
+    pub(crate) flames: Vec<Batch>,
     /// Finish bits (`papinvox_core::material::Finish::GLASS`, `POLISHED`) of
     /// what is about: on the near land past the box, and anywhere.
     pub(crate) near_finish: u8,

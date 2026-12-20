@@ -14,7 +14,7 @@
 //! * a ray starting inside a solid cell hits it at t = 0 with normal 0.
 
 use crate::fasthash::FastMap;
-use crate::lights::{brick_light, dense_brick_light, BrickLight};
+use crate::lights::{brick_sources, dense_sources, BrickLight, FuelParts, Sources};
 use crate::material::blocks_ray;
 use crate::material::Glow;
 use crate::packed::{Packed, PackedBrick};
@@ -391,7 +391,8 @@ pub struct GpuGrid {
     /// brick (centres in grid-local cells), and the bricks that hold glass
     /// or something polished.
     pub lights: FastMap<IVec3, BrickLight>,
-    /// Goes up whenever [`Self::lights`] changes.
+    pub(crate) fuel_parts: FastMap<IVec3, FuelParts>,
+    /// Goes up whenever the aggregate or its fuel geometry changes.
     pub lights_revision: u64,
 }
 
@@ -483,6 +484,7 @@ impl GpuGrid {
             body_cache: FastMap::default(),
             body_format: BodyFormat::Auto,
             lights: FastMap::default(),
+            fuel_parts: FastMap::default(),
             lights_revision: 0,
         }
     }
@@ -503,7 +505,7 @@ impl GpuGrid {
         type Built = (u32, Vec<(usize, Encoded<Record>)>);
         let glows = crate::material::glows();
         let glows = &glows;
-        let mut found: Vec<Vec<(IVec3, BrickLight)>> = vec![];
+        let mut found: Vec<Vec<(IVec3, Sources)>> = vec![];
         let mut slabs = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
                 .map(|t| {
@@ -544,7 +546,7 @@ impl GpuGrid {
                                                 Some(ch) => Some(ch.brick(k)),
                                                 None => world.brick(origin_brick + l),
                                             };
-                                            if let Some(light) = brick.and_then(|b| brick_light(b, l * BRICK, glows)) {
+                                            if let Some(light) = brick.and_then(|b| brick_sources(b, l * BRICK, glows)) {
                                                 lights.push((l, light));
                                             }
                                             // One allocation stream per slab. Hash the final GPU
@@ -588,7 +590,12 @@ impl GpuGrid {
                 })
                 .collect::<Vec<_>>()
         });
-        g.lights = found.into_iter().flatten().collect();
+        for (key, src) in found.into_iter().flatten() {
+            g.lights.insert(key, src.light);
+            if let Some(parts) = src.parts {
+                g.fuel_parts.insert(key, FuelParts::new(parts));
+            }
+        }
         slabs.sort_unstable_by_key(|s| s.0);
         g.alloc.reserve(slabs.iter().map(|s| s.3).sum());
         for (_, groups, data, _) in slabs {
@@ -880,6 +887,34 @@ impl GpuGrid {
         Some(up)
     }
 
+    /// Light sources in local brick coordinates. The aggregate in
+    /// [`Self::lights`] tracks one record per brick. Here each dry fuel
+    /// box is separate, together with any steady light in the same brick.
+    pub fn light_sources(&self) -> impl Iterator<Item = (IVec3, &BrickLight)> {
+        self.lights.iter().flat_map(|(&key, l)| {
+            let parts = if l.wick.is_some() { self.fuel_parts.get(&key) } else { None };
+            parts.map_or_else(|| std::slice::from_ref(l), |p| p.boxes.as_ref()).iter().map(move |s| (key, s))
+        })
+    }
+
+    fn update_light(&mut self, key: IVec3, sources: Option<Sources>) {
+        let changed = self.lights.get(&key) != sources.as_ref().map(|s| &s.light)
+            || self.fuel_parts.get(&key).map(|p| &p.boxes) != sources.as_ref().and_then(|s| s.parts.as_ref());
+        if !changed {
+            return;
+        }
+        self.lights_revision += 1;
+        self.fuel_parts.remove(&key);
+        if let Some(sources) = sources {
+            self.lights.insert(key, sources.light);
+            if let Some(parts) = sources.parts {
+                self.fuel_parts.insert(key, FuelParts::new(parts));
+            }
+        } else {
+            self.lights.remove(&key);
+        }
+    }
+
     /// The glowing cells of body slot `i` ([`Self::body_slots`]), in the
     /// body's local cells.
     pub fn body_lights(&self, i: usize) -> &[BrickLight] {
@@ -920,7 +955,13 @@ impl GpuGrid {
                 Packed::Mixed(p) => glows.iter().any(|e| p.may_contain(e.id)),
             };
         if special {
-            lights.extend(dense_brick_light(d, o, glows));
+            if let Some(s) = dense_sources(d, o, glows) {
+                if let Some(parts) = s.parts {
+                    lights.extend(parts.into_vec());
+                } else {
+                    lights.push(s.light);
+                }
+            }
         }
         match packed {
             Packed::Empty => Ok(0),
@@ -1087,14 +1128,7 @@ impl GpuGrid {
         let local = gb - self.origin_brick;
         let Some((gi, k)) = self.slot(local) else { return };
         let brick = world.brick(gb);
-        let light = brick.and_then(|b| brick_light(b, local * BRICK, glows));
-        if self.lights.get(&local) != light.as_ref() {
-            match light {
-                Some(l) => self.lights.insert(local, l),
-                None => self.lights.remove(&local),
-            };
-            self.lights_revision += 1;
-        }
+        self.update_light(local, brick.and_then(|b| brick_sources(b, local * BRICK, glows)));
         let li = (local.x + local.y * self.dims.x + local.z * self.dims.x * self.dims.y) as u32;
         let entry = match encode_brick(brick, PackedBrick::with_density) {
             Encoded::Entry(e) => {
