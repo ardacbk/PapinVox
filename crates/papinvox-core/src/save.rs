@@ -22,6 +22,7 @@
 //! water: totals, run-length coded volumes per water chunk, active and
 //!        display sets, persistent face flux, last-step flow
 //! bodies: id, dims, run-length coded cells, revision, poses, velocities, sleep
+//! support, joints, fuel and solver translations (metres)
 //! FNV-1a 64 of everything above
 //! ```
 //! A file that is cut short or damaged fails the checksum and is refused.
@@ -40,7 +41,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 17; // v17: joint drives and load history, falling water velocity and loose fuel; v16: joints; v15: whether the land has caves; v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 18; // v18: solver translations in metres; v17: joint drives and load history, falling water velocity and loose fuel; v16: joints; v15: whether the land has caves; v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -574,6 +575,12 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         o.ivec(IVec3::new(x, y, z));
         o.u64(out);
     }
+    // Rebuilding from a position in cells can move a contact by one
+    // floating-point step. Keep the original solver coordinates too.
+    o.len(sim.bodies.len());
+    for b in &sim.bodies {
+        o.vec3(b.position_m());
+    }
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -979,6 +986,19 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
             }
         }
     }
+    if ver >= 18 {
+        if i.len(12)? != bodies.len() {
+            return Err("wrong number of solver positions in save".into());
+        }
+        let cm = crate::body::cell_m();
+        for b in &mut bodies {
+            let origin = i.vec3()?;
+            if !origin.is_finite() || (origin / cm != b.pos && origin != b.pos * cm) {
+                return Err("invalid solver position in save".into());
+            }
+            b.origin_m = origin;
+        }
+    }
     if i.at != i.b.len() {
         return Err("extra bytes at the end of the save".into());
     }
@@ -1249,8 +1269,9 @@ mod tests {
         // blocks (v10: a count, no fire), the loaded land (v12: none) and the
         // falls (v14: a count, 5 bytes a body, and no search), the joints
         // (v16: the next id and a count, none), falling streams and
-        // loose fuel (v17: two counts, both empty)
-        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1 + 4 + 5 * sim.bodies.len() + 4 + 8 + 4 + 8;
+        // loose fuel (v17: two counts, both empty) and solver translations
+        // (v18: one count, then 12 bytes per body)
+        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1 + 4 + 5 * sim.bodies.len() + 4 + 8 + 4 + 8 + 4 + 12 * sim.bodies.len();
         let end = v4.len() - 8;
         assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
         assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());
@@ -1284,6 +1305,55 @@ mod tests {
     }
 
     /// Save and load give back the same state: same digest, same counts.
+    #[test]
+    fn a_checkpoint_keeps_the_solver_position_alongside_the_cell_position() {
+        use crate::material::ids::STONE;
+        let cm = crate::body::cell_m();
+        let p = GenParams { chunks: IVec3::splat(2), scene: crate::gen::Scene::Stored, ..Default::default() };
+        let mut sim = Sim::new(World::with_chunks(p.chunks));
+        sim.spawn_body(VoxelBody::from_world_cells(0, &[(IVec3::splat(16), STONE)]));
+        // A metre → cells → metre round trip loses one unit in the last place.
+        let exact = Vec3::splat(1.601);
+        let cells = exact / cm;
+        assert_ne!(cells * cm, exact);
+        sim.bodies[0].pos = cells;
+        sim.bodies[0].origin_m = exact;
+        let bytes = write_checkpoint(&sim, &p);
+        let (mut loaded, _) = read_checkpoint(&bytes).unwrap();
+        assert_eq!(loaded.bodies[0].pos, cells);
+        assert_eq!(loaded.bodies[0].position_m(), exact);
+        loaded.step();
+        assert_eq!(loaded.bodies[0].origin_m.x, exact.x);
+
+        // A public pose edit supersedes the old solver translation.
+        loaded.bodies[0].pos = Vec3::splat(25.);
+        assert_eq!(loaded.bodies[0].position_m(), Vec3::splat(25. * cm));
+
+        let seal = |mut data: Vec<u8>| {
+            data.extend_from_slice(&fnv(&data).to_le_bytes());
+            data
+        };
+        let mut data = bytes[..bytes.len() - 8].to_vec();
+        let tail = data.len() - 16;
+        data[tail + 4..tail + 8].copy_from_slice(&0f32.to_le_bytes());
+        let e = read_checkpoint(&seal(data.clone())).err().unwrap();
+        assert!(e.contains("solver position"), "{e}");
+        data[tail..tail + 4].copy_from_slice(&0u32.to_le_bytes());
+        let e = read_checkpoint(&seal(data)).err().unwrap();
+        assert!(e.contains("solver positions"), "{e}");
+
+        // Format 17 ended immediately before the saved solver translations.
+        sim.support_rev = 14;
+        let mut old = write_checkpoint(&sim, &p);
+        old.truncate(tail);
+        old[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&17u32.to_le_bytes());
+        let (legacy, _) = read_checkpoint(&seal(old)).unwrap();
+        assert_eq!(legacy.support_rev, 14);
+        assert_eq!(legacy.bodies[0].pos, cells);
+        assert_eq!(legacy.bodies[0].position_m(), cells * cm);
+        assert_eq!(legacy.digest(), sim.digest());
+    }
+
     #[test]
     fn checkpoint_round_trip() {
         let p = params();

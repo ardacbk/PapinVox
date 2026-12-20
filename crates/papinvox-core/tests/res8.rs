@@ -61,7 +61,7 @@ fn placed_water_counts_at_1_25cm() {
     // 64 × 16 × 64 cells = 4 × 1 × 4 full 20 cm water cells (16 cells across) of 512 units
     sim.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(16, 48, 16), max: IVec3::new(80, 64, 80) }, material: WATER });
     sim.step();
-    assert_eq!(sim.water.total, 16 * 512, "placed water in units");
+    assert_eq!(sim.water.held(), 16 * 512, "placed water in units");
     for _ in 0..300 {
         sim.step();
     }

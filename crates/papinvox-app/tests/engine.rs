@@ -416,7 +416,8 @@ fn tools_place_flush_and_spray_from_the_player() {
     let params = GenParams { chunks: IVec3::new(3, 2, 3), scene: papinvox_core::gen::Scene::Stored, ..Default::default() };
     let bytes = papinvox_core::save::write_checkpoint(&e.sim, &params);
     let (mut loaded, _) = papinvox_core::save::read_checkpoint(&bytes).unwrap();
-    while e.sim.tick <= f.land {
+    // (it comes back off the wall and falls: until all of it is down)
+    while e.sim.tick <= f.land || (e.sim.water.airborne() > 0 && e.sim.tick < f.land + 150) {
         e.step(&mut ());
         loaded.step();
     }

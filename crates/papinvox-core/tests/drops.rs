@@ -1,0 +1,137 @@
+//! Falling water is parcels with a velocity of their own (rule 16): what
+//! they do to a wheel, and what a wheel does to them.
+use glam::{IVec3, Vec3};
+use papinvox_core::{
+    body::VoxelBody,
+    joint::{Drive, JointKind},
+    material::ids,
+    sim::{Command, Sim},
+    world::World,
+};
+
+/// A stone floor, and a wheel of four blades on an axle along z, 1.2 m
+/// across, with its hub 1.2 m over the floor.
+fn wheel() -> Sim {
+    papinvox_core::set_res(4);
+    let mut w = World::with_chunks(IVec3::new(3, 4, 3));
+    w.fill_box(IVec3::ZERO, IVec3::new(96, 8, 96), ids::STONE);
+    let mut s = Sim::new(w);
+    let mut cells = vec![];
+    for z in 36..60 {
+        for r in -24..24 {
+            for t in -1..1 {
+                cells.push((IVec3::new(48 + r, 56 + t, z), ids::PLANKS));
+                if !(-1..1).contains(&r) {
+                    cells.push((IVec3::new(48 + t, 56 + r, z), ids::PLANKS));
+                }
+            }
+        }
+    }
+    s.world.write_cells(&[(IVec3::new(48, 56, 35), ids::STONE)]);
+    s.spawn_body(VoxelBody::from_world_cells(0, &cells));
+    s.submit(Command::Join {
+        kind: JointKind::Hinge as u8,
+        a: Vec3::new(48., 56., 35.5),
+        b: Vec3::new(48., 56., 36.5),
+        length: 0.,
+        axis: Vec3::Z,
+        strength: 0.,
+    });
+    s
+}
+
+/// Pour 4 L a step from 2.6 m up, over the blade that points to +x.
+fn pour(s: &mut Sim) {
+    if s.tick.is_multiple_of(2) {
+        s.submit(Command::Pump { at: IVec3::new(64, 104, 48), drain: false, litres: 4 });
+    }
+    s.step();
+    assert!(s.water.balanced());
+}
+
+/// Water in the air: litres, and litres on the way up.
+fn airborne(s: &Sim) -> (f32, f32) {
+    let (mut all, mut rising) = (0., 0.);
+    for f in &s.water.flights {
+        let litres = f32::from(f.units) / 64.;
+        let t = s.tick.saturating_sub(f.launch) as f32 / 30.;
+        all += litres;
+        if f.vel.y * 0.025 - 9.81 * t > 0.5 {
+            rising += litres;
+        }
+    }
+    (all, rising)
+}
+
+#[test]
+fn falling_water_turns_a_wheel_and_a_wheel_turned_against_it_throws_it_back() {
+    // left alone, the water turns the wheel the way it falls
+    let mut s = wheel();
+    let mut most = (0f32, 0f32);
+    for _ in 0..150 {
+        pour(&mut s);
+        let a = airborne(&s);
+        most = (most.0.max(a.0), most.1.max(a.1));
+    }
+    let with = s.bodies[0].angvel.z;
+    eprintln!("left alone: {with:.2} rad/s after 5 s, {:.1} L in the air at most, {:.2} L of it rising", most.0, most.1);
+    assert!(with < -0.5, "the blade under the water goes down");
+    assert!(most.0 > 2.0, "the fall is water in the air, not cells of the grid");
+    // turned against the water, the blades come up into it: they throw
+    // it up, and it takes their spin away
+    let mut s = wheel();
+    let mut dry = wheel();
+    let mut thrown = 0f32;
+    for t in 0..120 {
+        // a motor brings both wheels to 6 rad/s against the fall, then lets go
+        if t == 0 || t == 60 {
+            let drive = if t == 0 { Drive::Motor { speed: 6., limit: 4000. } } else { Drive::Free };
+            s.submit(Command::Drive { joint: 1, drive });
+            dry.submit(Command::Drive { joint: 1, drive });
+        }
+        pour(&mut s);
+        dry.step();
+        if t == 59 {
+            assert!(s.bodies[0].angvel.z > 5.0 && dry.bodies[0].angvel.z > 5.0, "{} {}", s.bodies[0].angvel.z, dry.bodies[0].angvel.z);
+        }
+        if t < 60 {
+            thrown = thrown.max(airborne(&s).1);
+        }
+    }
+    let (wet, free) = (s.bodies[0].angvel.z, dry.bodies[0].angvel.z);
+    eprintln!("turned against it: {wet:.2} rad/s in the water, {free:.2} rad/s out of it, {thrown:.2} L thrown up at once");
+    assert!(thrown > 0.5, "the blades throw the water up");
+    assert!(wet < free - 1.0, "and the water slows them");
+}
+
+#[test]
+fn water_runs_off_an_edge_with_the_speed_it_ran_at() {
+    papinvox_core::set_res(4);
+    let mut w = World::with_chunks(IVec3::new(4, 4, 3));
+    w.fill_box(IVec3::ZERO, IVec3::new(128, 8, 96), ids::STONE);
+    // a channel 40 cm wide on a table 1.6 m up, open at its +x end
+    w.fill_box(IVec3::new(8, 8, 32), IVec3::new(64, 72, 64), ids::STONE);
+    w.fill_box(IVec3::new(8, 72, 32), IVec3::new(64, 88, 40), ids::STONE);
+    w.fill_box(IVec3::new(8, 72, 56), IVec3::new(64, 88, 64), ids::STONE);
+    w.fill_box(IVec3::new(8, 72, 40), IVec3::new(16, 88, 56), ids::STONE);
+    let mut s = Sim::new(w);
+    let mut reach = 0f32;
+    for t in 0..240 {
+        if t % 2 == 0 {
+            s.submit(Command::Pump { at: IVec3::new(20, 74, 48), drain: false, litres: 8 });
+        }
+        s.step();
+        assert!(s.water.balanced());
+        if t > 150 {
+            for f in &s.water.flights {
+                let age = s.tick.saturating_sub(f.launch) as f32 / 30.;
+                let p = f.from + f.vel * age - Vec3::Y * (0.5 * 9.81 / 0.025 * age * age);
+                if p.y < 20. {
+                    reach = reach.max(p.x - 64.);
+                }
+            }
+        }
+    }
+    eprintln!("the water lands up to {:.2} m out from the edge", reach * 0.025);
+    assert!(reach * 0.025 > 0.25, "it leaves the edge in an arc, not straight down");
+}

@@ -786,12 +786,22 @@ impl Effects {
         let cm = cell_m();
         let dt = crate::sim::DT as f32;
         let span = 0.05;
+        let drops = sim.water.drops;
         for f in &sim.water.flights {
-            if tick <= f.launch || tick >= f.land {
+            if tick < f.launch || (tick == f.launch && !drops) || tick >= f.land {
                 continue;
             }
             let (pos, vel) = f.sample(tick);
             let cells = f.units as f32 / crate::water::UNITS_PER_M3 / cm.powi(3);
+            if drops {
+                // A parcel of falling water is a lump: one cube of about
+                // its volume, or a few of them nose to tail.
+                let size = (cells.cbrt() * 0.8).round().clamp(1.0, 6.0);
+                let n = (cells / size.powi(3)).round().clamp(1.0, 4.0);
+                let stride = size / vel.length().max(1.0);
+                self.emit(Emitter { vel, size: size as u32, life: (stride, stride), ..Emitter::new(Kind::Parcel, pos, n as u32) });
+                continue;
+            }
             // A filament covers at most 50 ms of the path. Widen it if
             // the volume fills more than a line of single voxels.
             let length = (f.vel.length() * span).max(1.0);

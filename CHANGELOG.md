@@ -30,10 +30,28 @@ until then, anything may change between commits.
 - Fracture fronts follow connected material and spend impact work
   on new cracks. Timber sheds splinters, air gaps stop cracks in
   glass and thin fragments keep their footing.
+- Free shafts retain their speed. An asymmetric top precesses
+  under its own angular momentum. Fast turns sweep terrain and
+  moving bodies between ticks. Damage follows the struck faces
+  even when the parts have already moved apart. A broad impact
+  can detach brittle surface flakes and strike the rim of an opening.
+- Simulation revision 16: falling water is parcels with their own
+  velocity. A wheel turned against the fall throws the water back and
+  is braked by exactly that momentum (6.0 to -5.7 rad/s in 2 s in
+  `tests/drops.rs`). Water leaves an edge at the speed it ran at. A
+  draining vessel keeps a level surface: its deep layers move under
+  pressure. Open water is shown as one slope between its columns
+  instead of a terrace per cell, and a puddle on a floor stays one
+  row of cells deep. Earlier revisions replay unchanged.
+- A heap of thousands of loose pieces is solved in as many passes as
+  fit a fixed budget: 4050 pieces in contact, 160 ms to 90 ms a tick.
+  A body at rest wakes when its support is dug away in the first
+  tick after a load.
 - Checkpoint format 17 stores joint loads, drive settings, moving
-  fuel and falling water velocities. Simulation revisions 10–14
-  retain the original behaviour of earlier recordings until an
-  explicit `Command::Rules` upgrade.
+  fuel and falling water velocities. Format 18 also keeps solver
+  positions in metres. Earlier checkpoints remain readable.
+  Simulation revisions 10–15 retain the original behaviour of
+  earlier recordings until an explicit `Command::Rules` upgrade.
 
 - Every material breaks its own way (simulation rule 9,
   `material::Fracture`, `impact::Damage::natural`). Glass cracks in

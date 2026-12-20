@@ -380,7 +380,13 @@ pub fn support_slice() -> u64 {
 /// * 14: ball joints and tethers retain slow motion until they
 ///   meet the same rest criteria as other moving mechanisms.
 ///   A taut rope resists bending relative to each attachment.
-pub const SUPPORT_REV: u8 = 14;
+/// * 15: a shaft keeps its speed without a drive and a free body
+///   carries angular momentum through each change of orientation.
+/// * 16: water with nothing under it falls as parcels with a velocity of
+///   their own: it leaves an edge with the speed it ran at, takes the
+///   speed of a moving face it meets and gives that face the momentum
+///   it lost, spreads over it and falls on.
+pub const SUPPORT_REV: u8 = 16;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;
@@ -1409,7 +1415,7 @@ impl Sim {
                 } else {
                     self.rigid.step();
                 }
-                let hits = if self.support_rev >= 7 { self.rigid.impacts() } else { vec![] };
+                let hits = if self.support_rev >= 7 { self.rigid.collisions() } else { vec![] };
                 self.rigid.read_back(&mut self.bodies);
                 // a joint that had to carry too much is gone for the next step
                 let torn = self.rigid.torn_joints(&mut self.joints);
@@ -1542,7 +1548,7 @@ impl Sim {
     /// fall apart. A body that broke through goes on with the speed the
     /// breaking did not take. Felled trees on their way down neither break
     /// nor break anything. Returns the changes to the terrain.
-    fn break_on_impact(&mut self, hits: &[crate::physics::Impact]) -> Vec<crate::world::ChangeSet> {
+    fn break_on_impact(&mut self, hits: &[crate::physics::Collision]) -> Vec<crate::world::ChangeSet> {
         use crate::impact::{crush_work, energy_shares, local_work, Blow, Damage};
         let r = crate::res();
         let cm = crate::body::cell_m();
@@ -1578,19 +1584,30 @@ impl Sim {
             };
             self.blows.push(Blow { at, energy, material, broken });
         }
-        for (k, hit) in hits.iter().take(MAX_BLOWS).enumerate() {
+        for (k, collision) in hits.iter().take(MAX_BLOWS).enumerate() {
+            let mut hit = collision.hit;
             let Ok(i) = self.bodies.binary_search_by_key(&hit.body, |b| b.id) else { continue };
             if self.bodies[i].fall.is_some() {
                 continue;
             }
-            let Some(ma) = self.bodies[i].material_near(hit.point, r) else { continue };
+            let Some((face, axis, ma)) = collision.on_body(&self.bodies[i]) else { continue };
+            let mut opposite = (hit.point, -hit.normal);
             let other = match hit.other {
                 Some(o) => match self.bodies.binary_search_by_key(&o, |b| b.id) {
-                    Ok(j) if self.bodies[j].fall.is_none() => self.bodies[j].material_near(hit.point, r),
+                    Ok(j) if self.bodies[j].fall.is_none() => collision.on_body(&self.bodies[j]).map(|(point, axis, m)| {
+                        opposite = (point, axis);
+                        m
+                    }),
                     _ => None,
                 },
                 // the nearest solid cell on the terrain's side of the contact
-                None => self.land_near(hit.point - hit.normal * (0.5 * r as f32), r),
+                None => {
+                    let near = |p| self.land_near(p - hit.normal * (0.5 * r as f32), r);
+                    near(hit.point).or_else(|| {
+                        hit.point = collision.land_point()?;
+                        near(hit.point)
+                    })
+                }
             };
             let Some(mb) = other else { continue };
             let (sa, sb) = energy_shares(ma, mb, resistance);
@@ -1600,27 +1617,36 @@ impl Sim {
                 damage(if legacy { e } else { local_work(e, m, hit.spread) }, m, axis)
             };
             // The two fronts enter opposite sides of the contact.
-            let inward = if rev >= 12 { hit.normal } else { -hit.normal };
-            let (da, db) = (contact(ma, sa, inward), contact(mb, sb, -hit.normal));
+            let inward = if rev >= 12 { axis } else { -hit.normal };
+            let (da, db) = (contact(ma, sa, inward), contact(mb, sb, opposite.1));
             let mut broken = 0;
             if !da.is_none() {
-                cuts.push((hit.body, hit.point + hit.normal * (da.crush * 0.4), da, seed));
+                cuts.push((hit.body, face + axis * (da.crush * 0.4), da, seed));
             }
             match hit.other {
-                Some(o) if !db.is_none() => cuts.push((o, hit.point - hit.normal * (db.crush * 0.4), db, seed ^ 0x9E37)),
+                Some(o) if !db.is_none() => cuts.push((o, opposite.0 + opposite.1 * (db.crush * 0.4), db, seed ^ 0x9E37)),
                 None if !db.is_none() => {
                     let centre = hit.point - hit.normal * (db.crush * 0.4);
-                    let cells = self.break_land(centre, &db, seed ^ 0x9E37, hit.normal * (0.3 * hit.speed / cm), &mut out);
+                    let mut cells = self.land_breaks(centre, &db, seed ^ 0x9E37);
+                    let reach = (db.crush + 0.5) * (db.crush + 0.5);
+                    let crushed: Vec<_> = cells.iter().copied().filter(|c| (c.0.as_vec3() + 0.5 - centre).length_squared() <= reach).collect();
+                    let mut work = crush_work(&crushed, resistance);
+                    if rev >= 15 && work < hit.energy * sb {
+                        let loaded = collision.loaded_cells(&self.bodies[i], &self.world);
+                        work += db.spall(&self.world, &loaded, collision.hit.point, hit.energy * sb - work, &mut cells);
+                    }
                     if !cells.is_empty() {
+                        self.apply_land_break(&cells, hit.normal * (0.3 * hit.speed / cm), &mut out);
                         broken = cells.len() as u32;
-                        // what gave way lets the body on with the speed that is left
-                        // (crushing is what costs; the cracks round it are cheap)
-                        let reach = (db.crush + 0.5) * (db.crush + 0.5);
-                        let crushed: Vec<_> = cells.iter().copied().filter(|c| (c.0.as_vec3() + 0.5 - centre).length_squared() <= reach).collect();
-                        let left = (1.0 - crush_work(&crushed, resistance) / hit.energy).max(0.0).sqrt() * hit.speed * 0.9;
-                        if left > 0.5 {
-                            self.rigid.kick(hit.body, -hit.normal * left);
-                            self.bodies[i].linvel -= hit.normal * left;
+                        if rev >= 15 {
+                            // Retain 90% of the remaining contact speed, or 81% of its energy.
+                            self.rigid.follow_through(&mut self.bodies[i], face, -axis, (hit.energy - work).max(0.) * 0.81);
+                        } else {
+                            let left = (1.0 - work / hit.energy).max(0.0).sqrt() * hit.speed * 0.9;
+                            if left > 0.5 {
+                                self.rigid.kick(hit.body, -hit.normal * left);
+                                self.bodies[i].linvel -= hit.normal * left;
+                            }
                         }
                     }
                 }
@@ -1678,17 +1704,25 @@ impl Sim {
         away: Vec3,
         out: &mut Vec<crate::world::ChangeSet>,
     ) -> Vec<(IVec3, MaterialId)> {
-        let cells = crate::impact::broken_under(|c| self.world.material(c), centre, d, seed, IVec3::MIN / 2, IVec3::MAX / 2, self.support_rev);
+        let cells = self.land_breaks(centre, d, seed);
+        self.apply_land_break(&cells, away, out);
+        cells
+    }
+
+    fn land_breaks(&self, centre: Vec3, d: &crate::impact::Damage, seed: u32) -> Vec<(IVec3, MaterialId)> {
+        crate::impact::broken_under(|c| self.world.material(c), centre, d, seed, IVec3::MIN / 2, IVec3::MAX / 2, self.support_rev)
+    }
+
+    fn apply_land_break(&mut self, cells: &[(IVec3, MaterialId)], away: Vec3, out: &mut Vec<crate::world::ChangeSet>) {
         if !cells.is_empty() {
             let clear: Vec<(IVec3, MaterialId)> = cells.iter().map(|c| (c.0, crate::world::AIR)).collect();
             let cs = self.world.write_cells(&clear);
             self.counters.cells_changed += cs.cells_changed as u64;
-            self.fracture(&cells, |p| (p, away));
+            self.fracture(cells, |p| (p, away));
             let detach = self.spawn_detached(&cs);
             out.push(cs);
             out.extend(detach);
         }
-        cells
     }
 
     /// Bodies coming down through the water surface throw water up: the part

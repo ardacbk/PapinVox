@@ -108,6 +108,21 @@ tick it applies in. One tick runs, in order:
    the jet keeps flying. A splash returns to the volume grid at launch
    height, keeping the mass it borrowed inside the simulated region.
    Older replays retain one ray.
+   From revision 16, water with nothing under it leaves the grid as
+   parcels of at most eight per cell. Each has its own velocity: the
+   head over the outlet and the speed the water ran at. On a body a
+   parcel takes the velocity of the face it meets, runs off or comes
+   back, and the body gets the momentum the parcel lost. A parcel
+   settles on a floor that holds water, spreads once on hard ground
+   and throws a quarter of itself up out of deep water. The level in
+   a vessel follows in two sideways passes a step. Water pushed into
+   a full cell under an open column lifts the top of that column, no
+   higher than the level it is pushed from, and a cell gives up to
+   half of itself through a face. Open water is written with the
+   height of each fine column read off the levels at the corners of
+   its cell, so a surface slopes instead of stepping, and water lying
+   on a floor spreads no thinner than one row. `spin::slices` cuts the passes of a
+   tick to what 2048 awake bodies need in all.
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
    simulated with Rapier (enhanced determinism). Colliders use a 10 cm
    grid at every resolution. From revision 12 a sheet thinner than a
@@ -141,6 +156,41 @@ at the ends. The reaction at each pin is an opposite impulse at the
 same point on the other body. This dissipates energy while preserving
 the linear and angular momentum of a free pair. A slack cord exerts
 no such resistance.
+
+From revision 15 the solver integrates the change in angular
+velocity in principal axes. The midpoint step matches the rotation
+used by the impulse solver. On a fixed shaft the bearing carries
+the perpendicular gyroscopic moment. Removing the joint restores
+free precession. The terrain mirror includes the swept bounds of
+each turning body. The rotational speed of the fastest corner and
+the angular speed divide the tick into up to 32 collision passes.
+The targets per pass are one collision cell of arc and 30 degrees.
+Spring and joint loads
+use the impulse accumulated over the full tick.
+
+For each pair the strongest closing contact in the tick supplies
+the impact energy. The solver records both witnesses in local
+cell coordinates, so each surface can move and turn before the
+fracture pass. The normal inverse mass includes the turning arm
+on both bodies. If terrain yields, an impulse at the contact
+restores the residual normal speed after accounting for work
+spent on fracture and motion left by the collision solver.
+The recorded contacts survive removal of the original colliders.
+
+A contact spanning an opening can have its centroid in air.
+In that case the greatest normal impulse supplies a witness on
+the rim. A broad face bearing on brittle ground can shear off
+a flake. Project the opposing solid voxels onto the exposed
+surface and include one crack along the edge of the loaded area.
+The cost accounts for the new faces cut through solid material,
+including the back of a supported flake. The flake comes loose
+only if the work left after crushing can pay for those faces.
+
+The narrow phase keeps stationary contact patches. When it needs
+fresh contacts, it computes the witnesses from both current poses
+and orders them by position and normal. Separate voxel faces keep
+their own contacts. The order of the terrain chunks in the spatial
+index can change on load without reordering the forces on a body.
 
 `Damage::natural` resolves a directed impact on the material grid.
 Indentation work depends on hardness. The spread of the contact patch
@@ -286,6 +336,15 @@ untouched chunks from the seed. A world built in code (scene kind `Stored`)
 has no generator, so all its chunks are written. Saves carry the format,
 generator and catalog versions and refuse, with a message, what they cannot
 read.
+
+Format 18 keeps the solver translation in metres alongside the
+position in world cells. Converting to cells and back can lose
+one unit in the last place. On a tipping body even that small
+change in the initial pose can move a later fracture. Public
+edits of the cell position take precedence. Older saves rebuild
+the translation from cells. The file does not preserve internal
+solver history, so continuing after a load can still give small
+differences in motion.
 
 ## Rendering
 

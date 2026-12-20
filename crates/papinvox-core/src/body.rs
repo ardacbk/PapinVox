@@ -224,6 +224,9 @@ pub struct VoxelBody {
     /// Pose of the local origin (world cells).
     pub pos: Vec3,
     pub rot: Quat,
+    /// Solver translation before the rounded conversion to world cells.
+    /// A public edit of `pos` invalidates it (see `position_m`).
+    pub(crate) origin_m: Vec3,
     /// Pose at the previous tick (render interpolation).
     pub prev_pos: Vec3,
     pub prev_rot: Quat,
@@ -298,6 +301,14 @@ impl Owners {
 }
 
 impl VoxelBody {
+    pub(crate) fn position_m(&self) -> Vec3 {
+        let cm = cell_m();
+        if self.origin_m / cm == self.pos {
+            self.origin_m
+        } else {
+            self.pos * cm
+        }
+    }
     /// Build from world cells (identity rotation, origin at the cluster's min corner).
     pub fn from_world_cells(id: u64, cells: &[(IVec3, MaterialId)]) -> Self {
         Self::from_world_cells_on(id, cells, 1)
@@ -343,6 +354,7 @@ impl VoxelBody {
             revision: 1,
             pos,
             rot,
+            origin_m: pos * cell_m(),
             prev_pos: pos,
             prev_rot: rot,
             linvel: Vec3::ZERO,

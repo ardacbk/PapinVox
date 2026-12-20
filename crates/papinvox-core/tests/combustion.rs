@@ -103,7 +103,8 @@ fn one_pulse_wets_both_edges_of_its_stream_and_stops_at_the_near_face() {
     }
     assert!(impulse.cross(dir).length() < 0.001);
     assert!((31.8..=32.001).contains(&impulse.length()));
-    for _ in 0..20 {
+    // the water comes back off the face and falls: follow it down
+    for _ in 0..120 {
         s.step();
         resumed.step();
         assert_eq!(s.water.flights, resumed.water.flights);
@@ -132,6 +133,9 @@ fn a_moving_plate_intercepts_the_drawn_stream_and_cancels_the_distant_landing() 
     let mut w = World::with_chunks(IVec3::new(5, 3, 3));
     w.fill_box(IVec3::new(112, 0, 0), IVec3::new(116, 96, 96), ids::STONE);
     let mut s = Sim::new(w);
+    // the stream as one arc from the nozzle: from rule 16 it goes on from
+    // the plate (see `drops.rs`)
+    s.support_rev = 15;
     let from = Vec3::new(24.5, 48.5, 48.5);
     s.submit(Command::SprayWater { from, dir: Vec3::X });
     s.step();
@@ -187,7 +191,7 @@ fn removing_the_forecast_wall_in_flight_lets_the_stream_reach_the_next_one() {
         s.step();
     }
     assert_eq!(s.water.total, 0, "nothing left for the water to hit");
-    while s.tick < 18 {
+    while s.tick < 18 || (s.tick < 150 && s.water.airborne() > 0) {
         s.step();
     }
     assert_eq!(s.world.material(at), ids::CHAR);
@@ -204,14 +208,15 @@ fn a_deposit_in_a_pool_ripples_once_even_if_the_camera_pauses() {
     let mut fx = Effects::new();
     s.submit(Command::SprayWater { from: Vec3::splat(48.5), dir: Vec3::NEG_Y });
     s.step();
-    while s.water.airborne() != 0 && s.tick < 30 {
+    // until the first of it is in the pool (half of it comes up again)
+    while s.tick < 30 {
         fx.begin_frame();
         fx.update(&mut s);
-        assert!(fx.impacts.is_empty());
+        if !fx.impacts.is_empty() {
+            break;
+        }
         s.step();
     }
-    fx.begin_frame();
-    fx.update(&mut s);
     assert!(!fx.impacts.is_empty());
     assert!(fx.impacts.iter().all(|v| (v[0] - 48.).abs() <= 4. && (v[1] - 48.).abs() <= 4.));
     fx.begin_frame();

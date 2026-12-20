@@ -115,6 +115,8 @@ fn a_slow_motor_and_a_coasting_shaft_stay_in_motion() {
     assert!(samples.iter().all(|v| (*v - 0.08).abs() < 0.002));
 }
 
+#[path = "constraints/rotation.rs"]
+mod rotation;
 #[test]
 fn switching_rules_wakes_an_old_slow_drive() {
     let mut sim = machine(JointKind::Hinge, Drive::Motor { speed: 0.08, limit: 1. });

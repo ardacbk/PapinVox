@@ -26,6 +26,9 @@ pub const MAX_CRACK_M: f32 = 1.0;
 /// this large, metres; a lighter blow dents it.
 pub const SPLIT_FROM_M: f32 = 0.1;
 
+/// Thickness of material crushed as a brittle fracture advances.
+const PROCESS_ZONE_M: f32 = 0.01;
+
 /// A hard contact as the game sees it: for a thud, dust, a camera shake.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Blow {
@@ -93,7 +96,7 @@ impl Damage {
             // independently of voxel pitch. Growth of a spherical front
             // costs 4 pi (R² - r²) times that surface work. At low energy
             // this arrests cracks well inside the geometric reach.
-            const PROCESS_ZONE_M: f32 = 0.01;
+
             let front_work = g * PROCESS_ZONE_M;
             let area = energy / front_work;
             crack = crack.min((r * r + area / (4. * std::f32::consts::PI)).sqrt());
@@ -184,6 +187,59 @@ pub(crate) fn local_work(energy: f32, m: MaterialId, spread: f32) -> f32 {
         energy / (1. + spread / SPLIT_FROM_M.powi(2))
     } else {
         energy
+    }
+}
+
+/// A broad contact can shear flakes off the surface around its loaded
+/// area. A point blow only has the radial front. The crack is one voxel
+/// wide and cannot cross a gap or turn into another material. Charge
+/// each new interface by its area, including the back of a supported
+/// flake. Never spend more than crushing it would cost.
+impl Damage {
+    pub(crate) fn spall(
+        &self,
+        world: &crate::world::World,
+        loaded: &[(IVec3, MaterialId)],
+        centre: Vec3,
+        budget: f32,
+        cells: &mut Vec<(IVec3, MaterialId)>,
+    ) -> f32 {
+        use crate::fasthash::FastSet;
+        if budget <= 0. || loaded.len() < 2 || !matches!(self.style, Fracture::Chunks | Fracture::Courses) {
+            return 0.;
+        }
+        let cm = crate::body::cell_m();
+        let mut touched: FastSet<_> = cells.iter().map(|&(p, _)| p).collect();
+        let dirs = [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z];
+        let normal = (self.axis / self.axis.abs().max_element()).trunc().as_ivec3();
+        let mut flake = vec![];
+        for &(p, m) in loaded {
+            if fracture(m) != self.style || !toughness(m).is_finite() {
+                continue;
+            }
+            for offset in std::iter::once(IVec3::ZERO).chain(dirs.into_iter().filter(|q| q.dot(normal) == 0)) {
+                let q = p + offset;
+                if (q.as_vec3() + 0.5 - centre).length_squared() > self.crack * self.crack || world.material(q) != m || blocks_ray(world.material(q - normal)) {
+                    continue;
+                }
+                if touched.insert(q) {
+                    flake.push((q, m));
+                }
+            }
+        }
+        let mut work = 0.;
+        for &(p, m) in &flake {
+            let bonds = dirs.into_iter().map(|d| p + d).filter(|q| !touched.contains(q) && blocks_ray(world.material(*q))).count();
+            work += toughness(m) * cm * cm * (PROCESS_ZONE_M * bonds as f32).min(cm);
+            if work > budget {
+                return 0.;
+            }
+        }
+        if !flake.is_empty() {
+            cells.extend(flake);
+            cells.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
+        }
+        work
     }
 }
 
@@ -815,6 +871,33 @@ mod tests {
     }
 
     #[test]
+    fn a_surface_flake_costs_work_on_all_new_faces() {
+        let p = IVec3::new(20, 15, 18);
+        let blow = Damage::natural(20000., BRICK, Vec3::X);
+        let centre = p.as_vec3() + Vec3::new(0., 1., 0.5);
+        let loaded = [(p, BRICK), (p + IVec3::Y, BRICK)];
+        let run = |depth, budget| {
+            let mut w = floor();
+            w.apply_edit(2, EditShape::Box { min: IVec3::new(20, 4, 10), max: IVec3::new(20 + depth, 30, 30) }, BRICK);
+            let mut cells = vec![];
+            let work = blow.spall(&w, &loaded, centre, budget, &mut cells);
+            assert!(cells.windows(2).all(|ab| {
+                let k = |x: IVec3| (x.z, x.y, x.x);
+                k(ab[0].0) < k(ab[1].0)
+            }));
+            assert!(cells.iter().all(|&(q, m)| q.x == p.x && m == BRICK));
+            (work, cells)
+        };
+        let (thin, cells) = run(1, 20000.);
+        let (backed, others) = run(2, 20000.);
+        assert_eq!(cells, others);
+        assert!(thin > 0. && thin < backed);
+        let want = cells.len() as f32 * crate::body::cell_m().powi(2) * PROCESS_ZONE_M * toughness(BRICK);
+        assert!((backed - thin - want).abs() < want * 1e-4);
+        assert_eq!(run(2, thin), (0., vec![]));
+    }
+
+    #[test]
     fn something_heavy_goes_through_a_thin_wall_and_stops_at_a_thick_one() {
         let run = |thick: i32| {
             let mut w = floor();
@@ -823,16 +906,25 @@ mod tests {
             let mut b = block(STONE, IVec3::new(20, 12, 28), IVec3::splat(5));
             b.linvel = Vec3::new(14.0, 1.5, 0.0);
             sim.spawn_body(b);
+            let mut impacts = 0;
             for _ in 0..45 {
                 sim.step();
+                // The struck collider can have been split or removed by now.
+                // Contacts must still describe the step that just finished.
+                impacts += sim.rigid.impacts().iter().filter(|hit| hit.other.is_none()).count();
             }
+            assert!(impacts > 0);
             let far = sim.bodies.iter().map(|b| b.com_world().x).fold(f32::MIN, f32::max);
-            (far, sim.world.material_counts().get(&BRICK).copied().unwrap_or(0))
+            let projectile = sim.bodies.iter().filter(|b| b.solid_cells().any(|(_, m)| m == STONE)).max_by_key(|b| b.solid).unwrap();
+            eprintln!("thickness {thick}: largest piece at {}, {} cells, farthest {far}", projectile.com_world().x, projectile.solid);
+            (far, projectile.com_world().x, sim.world.material_counts().get(&BRICK).copied().unwrap_or(0))
         };
-        let (far, bricks) = run(1);
+        let (far, stone, bricks) = run(1);
+        assert!(stone > 48., "the main piece of the projectile should pass through: {stone}");
         assert!(far > 48.0, "it came out the other side: {far}");
         assert!(bricks < 26 * 44, "{bricks}");
-        let (far, bricks) = run(12);
+        let (far, stone, bricks) = run(12);
+        assert!(stone < 44., "the thick wall stopped the projectile: {stone}");
         assert!(far < 44.0, "it did not pass 1.2 m of brick: {far}");
         assert!(bricks < 12 * 26 * 44, "but left a dent: {bricks}");
     }

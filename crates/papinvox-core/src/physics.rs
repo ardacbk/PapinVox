@@ -23,6 +23,11 @@ use glam::{IVec3, Vec3};
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod contacts;
+mod manifolds;
+mod spin;
+pub(crate) use contacts::Collision;
+
 pub const GRAVITY_MS2: f32 = 9.81;
 
 /// How hard the walking player pushes a body, N (a braced shove).
@@ -111,15 +116,17 @@ struct Handle {
     /// Velocity, spin and centre of mass (m/s, rad/s, m) going into the
     /// last step (see [`Physics::impacts`]).
     pre: (Vec3, Vec3, Vec3),
+    pre_pose: Pose,
+    may_hit: bool,
     /// Collides as a few boxes and not as a grid of cells.
     boxed: bool,
 }
 
-/// Contacts closing slower than this (m/s, a fall of 46 cm) break nothing.
 /// How far ahead a moving body's contacts are looked for under rule 7: one
 /// step at 36 m/s.
 const SOFT_CCD_M: f32 = 0.6;
 
+/// Contacts closing slower than this (m/s, a fall of 46 cm) break nothing.
 pub const IMPACT_SPEED_MS: f32 = 3.0;
 
 /// A contact that closed fast in the last step (see [`crate::impact`]).
@@ -236,6 +243,11 @@ pub struct Physics {
     stiff_joints: bool,
     /// A thin sheet cannot fill a full 10 cm cube (rule 12).
     thin_contacts: bool,
+    /// Symmetric rotation update from rule 15. Older records use the original substeps.
+    spin: Option<spin::Spin>,
+    reactions: Option<contacts::Reactions>,
+    /// A support touching a resting body when loaded is an existing contact.
+    resting: Vec<ColliderHandle>,
     motion: JointMotion,
     built_motion: JointMotion,
     mechanisms: BTreeMap<u64, Mechanism>,
@@ -373,7 +385,7 @@ impl Mechanism {
 /// Contact constraints at the terrain. Free bodies always use the full
 /// manifold. Falling crowns can brush past branches as before.
 struct Contacts<'a> {
-    world: &'a World,
+    world: Option<&'a World>,
     mechanisms: &'a BTreeMap<u64, Mechanism>,
     /// Collider, height of the stump (cells) and ticks since it came loose.
     trees: &'a [(ColliderHandle, f32, u64)],
@@ -383,6 +395,16 @@ struct Contacts<'a> {
 const SLIP_TICKS: u64 = 5 * crate::sim::TICK_HZ as u64 / 2;
 
 impl PhysicsHooks for Contacts<'_> {
+    // New pairs normally wake both sides. During registration of saved
+    // sleepers, neither the floor nor another sleeper is a new impact.
+    // Any moving body or a support edited this tick still participates.
+    fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
+        let moving = |h: RigidBodyHandle| {
+            let rb = &c.bodies[h];
+            !rb.is_fixed() && !rb.is_sleeping()
+        };
+        (c.rigid_body1.is_some_and(moving) || c.rigid_body2.is_some_and(moving)).then_some(SolverFlags::default())
+    }
     fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
         let body = match (context.rigid_body1, context.rigid_body2) {
             (Some(h), None) | (None, Some(h)) => h,
@@ -403,6 +425,7 @@ impl PhysicsHooks for Contacts<'_> {
         }
         let (a, b) = (context.collider1, context.collider2);
         let Some(&(_, stump, age)) = self.trees.iter().find(|t| t.0 == a || t.0 == b) else { return };
+        let Some(world) = self.world else { return };
         let terrain_first = context.rigid_body1.is_none();
         let Some(m) = context.rigid_mut() else { return };
         // a wall, not a floor
@@ -410,8 +433,7 @@ impl PhysicsHooks for Contacts<'_> {
         let out = if terrain_first { *m.normal } else { -*m.normal };
         let r = crate::res();
         // what a physics cell is made of: branches thinner than it count
-        let made_of =
-            |q: IVec3, f: &dyn Fn(MaterialId) -> bool| (0..r * r * r).any(|i| f(self.world.material(q * r + IVec3::new(i % r, i / r % r, i / (r * r)))));
+        let made_of = |q: IVec3, f: &dyn Fn(MaterialId) -> bool| (0..r * r * r).any(|i| f(world.material(q * r + IVec3::new(i % r, i / r % r, i / (r * r)))));
         let wood = |q: IVec3| made_of(q, &crate::field::timber);
         let mut i = 0;
         while i < m.solver_contacts.len() {
@@ -755,6 +777,7 @@ pub const SNAP_SECONDS: f32 = 0.1;
 impl Physics {
     pub fn new() -> Self {
         let mut pw = PhysicsWorld::new();
+        manifolds::configure(&mut pw, true);
         pw.gravity = Vector::new(0.0, -GRAVITY_MS2, 0.0);
         pw.integration_parameters.dt = crate::sim::DT as f32;
         let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(pcell_m()), &[]).friction(0.8).build(), None);
@@ -770,6 +793,9 @@ impl Physics {
             track_impacts: false,
             stiff_joints: false,
             thin_contacts: true,
+            spin: Some(spin::Spin::default()),
+            reactions: None,
+            resting: Vec::new(),
             motion: JointMotion::Suspended,
             built_motion: JointMotion::Suspended,
             mechanisms: BTreeMap::new(),
@@ -782,6 +808,21 @@ impl Physics {
 
     pub(crate) fn set_joint_rules(&mut self, revision: u8) {
         self.stiff_joints = revision >= 8;
+
+        match (revision >= 15, self.spin.is_some()) {
+            (true, false) => {
+                manifolds::configure(&mut self.pw, true);
+                self.spin = Some(spin::Spin::default());
+            }
+            (false, true) => {
+                manifolds::configure(&mut self.pw, false);
+                self.spin = None;
+                for h in self.handles.values() {
+                    self.pw.bodies[h.rb].enable_gyroscopic_forces(true);
+                }
+            }
+            _ => {}
+        }
         self.motion = match revision {
             0..=9 => JointMotion::Legacy,
             10 => JointMotion::Coupled,
@@ -1130,7 +1171,8 @@ impl Physics {
             } else {
                 None
             };
-            let (bl, bh) = bounds.map_or_else(|| b.world_aabb(), |a| mirror_bounds(b, a));
+            let world_box = bounds.map_or_else(|| b.world_aabb(), |a| mirror_bounds(b, a));
+            let (bl, bh) = if self.spin.is_some() { spin::swept_bounds(b, bounds.unwrap_or((Vec3::ZERO, b.dims.as_vec3())), world_box) } else { world_box };
             let m = MARGIN_CELLS * crate::res() as f32 + b.linvel.length() / cell_m() * crate::sim::DT as f32 * 2.0;
             let b0 = (bl - Vec3::splat(m)).floor().as_ivec3().div_euclid(pb);
             let b1 = (bh + Vec3::splat(m)).floor().as_ivec3().div_euclid(pb);
@@ -1201,11 +1243,26 @@ impl Physics {
                     unbalanced: false,
                     settled: false,
                     pre: (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
+                    pre_pose: Pose::from_parts(Vec3::ZERO, glam::Quat::IDENTITY),
+                    may_hit: false,
                     boxed: self.pw.bodies[rb].colliders().iter().all(|&c| self.pw.colliders[c].shape().as_voxels().is_none()),
                 },
             );
         }
         // 4. wake bodies near edited terrain (a support may have been dug away)
+        if !mirrored && !bodies.is_empty() {
+            // Nothing was mirrored yet (the first tick after a load): the
+            // edit still took a support away.
+            for run in changes.iter().flat_map(|cs| &cs.runs) {
+                if self.flexible_crowns && stops(soft, run.old) == stops(soft, run.new) {
+                    continue;
+                }
+                for (p, l) in run.segments(pb.x) {
+                    lo = lo.min(p);
+                    hi = hi.max(l);
+                }
+            }
+        }
         if lo.x <= hi.x {
             let (l, h) = (lo.as_vec3() - Vec3::splat(2.0), hi.as_vec3() + Vec3::splat(3.0));
             for b in bodies {
@@ -1319,7 +1376,7 @@ impl Physics {
     fn insert_body(&mut self, b: &VoxelBody, shape: SharedShape, keys: &[IVec3]) -> RigidBodyHandle {
         let mp = MassProperties::with_inertia_matrix(b.mass.com * cell_m(), b.mass.mass_kg, b.mass.inertia);
         let rb = RigidBodyBuilder::dynamic()
-            .pose(Pose::from_parts(b.pos * cell_m(), b.rot))
+            .pose(Pose::from_parts(if self.spin.is_some() { b.position_m() } else { b.pos * cell_m() }, b.rot))
             .linvel(b.linvel)
             .angvel(b.angvel)
             .sleeping(b.sleeping)
@@ -1349,7 +1406,11 @@ impl Physics {
             None => vec![ColliderBuilder::new(shape)],
         };
         for col in cols {
-            self.pw.insert_collider(col.density(0.0).friction(0.7).restitution(0.05).build(), Some(h));
+            let c = self.pw.insert_collider(col.density(0.0).friction(0.7).restitution(0.05).build(), Some(h));
+            if self.spin.is_some() && b.sleeping {
+                self.pw.colliders[c].set_active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS);
+                self.resting.push(c);
+            }
         }
         if self.motion >= JointMotion::Coupled {
             // Controls can arrive in the same tick as the body, before
@@ -1517,26 +1578,8 @@ impl Physics {
             .flat_map(|(rb, stump, age)| self.pw.bodies[rb].colliders().iter().map(move |&c| (c, stump, age)).collect::<Vec<_>>())
             .collect();
         for &(c, ..) in &trees {
-            self.pw.colliders[c].set_active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
-        }
-        if self.track_impacts {
-            for h in self.handles.values_mut() {
-                if let Some(rb) = self.pw.bodies.get_mut(h.rb) {
-                    // the contacts of a fast body are found a step ahead, so
-                    // it meets a wall at its face and not from the inside: a
-                    // grid of cells from a cell a step on (a slower one keeps
-                    // the plain contacts it rests on), a box from a quarter
-                    // of that, which also spares it the costly way out of a
-                    // deep overlap
-                    let limit = if h.boxed { 0.5 } else { 2.0 } * IMPACT_SPEED_MS;
-                    let fast = !rb.is_sleeping() && rb.linvel().length() + 0.5 * rb.angvel().length() >= limit;
-                    let ahead = if fast { SOFT_CCD_M } else { 0.0 };
-                    if rb.soft_ccd_prediction() != ahead {
-                        rb.set_soft_ccd_prediction(ahead);
-                    }
-                    h.pre = if rb.is_sleeping() { (Vec3::ZERO, Vec3::ZERO, rb.center_of_mass()) } else { (rb.linvel(), rb.angvel(), rb.center_of_mass()) };
-                }
-            }
+            let flags = self.pw.colliders[c].active_hooks();
+            self.pw.colliders[c].set_active_hooks(flags | ActiveHooks::MODIFY_SOLVER_CONTACTS);
         }
         for (h, f, m) in &mut self.controls {
             if let Some(rb) = self.pw.bodies.get_mut(*h) {
@@ -1546,12 +1589,61 @@ impl Physics {
                 (*f, *m) = was;
             }
         }
-        match world {
-            Some(world) if !trees.is_empty() || !self.mechanisms.is_empty() => {
-                self.pw.step_with_events(&Contacts { world, trees: &trees, mechanisms: &self.mechanisms }, &());
+        let dt = self.pw.integration_parameters.dt;
+        let count = if self.spin.is_some() { spin::slices(&self.pw, &self.handles) } else { 1 };
+        // Keep the last tick's contacts even when one pass suffices.
+        // Fracture can replace the colliders before impacts are queried.
+        let mut reactions = (self.spin.is_some() && (count > 1 || self.track_impacts)).then(contacts::Reactions::default);
+
+        self.pw.integration_parameters.dt = dt / count as f32;
+        for _ in 0..count {
+            if self.track_impacts {
+                for h in self.handles.values_mut() {
+                    if let Some(rb) = self.pw.bodies.get_mut(h.rb) {
+                        h.prepare_contact(rb, self.spin.is_some());
+                    }
+                }
             }
-            _ => self.pw.step(),
+            if let Some(spin) = &mut self.spin {
+                let params = &self.pw.integration_parameters;
+                for (&id, h) in &self.handles {
+                    let rb = &mut self.pw.bodies[h.rb];
+                    let n = params.num_solver_iterations + rb.additional_solver_iterations();
+                    let fixed_axis = self.mechanisms.get(&id).is_some_and(|m| m.world_axis.is_some());
+                    spin.begin(h.rb, rb, params.dt, n, fixed_axis);
+                }
+            }
+            if !self.resting.is_empty() || (world.is_some() && (!trees.is_empty() || !self.mechanisms.is_empty())) {
+                self.pw.step_with_events(&Contacts { world, trees: &trees, mechanisms: &self.mechanisms }, &());
+                for c in self.resting.drain(..) {
+                    if let Some(col) = self.pw.colliders.get_mut(c) {
+                        col.set_active_hooks(col.active_hooks() - ActiveHooks::FILTER_CONTACT_PAIRS);
+                    }
+                }
+            } else {
+                self.pw.step();
+            }
+            if let Some(spin) = &mut self.spin {
+                spin.end(&mut self.pw.bodies);
+            }
+            if let Some(total) = &mut reactions {
+                if self.track_impacts {
+                    for hit in self.step_impacts() {
+                        total.hit(hit);
+                    }
+                }
+                if count > 1 {
+                    for (&id, &(h, ..)) in &self.joints {
+                        if let Some(j) = self.pw.impulse_joints.get(h) {
+                            *total.impulses.entry(id).or_default() += self.joint_impulse(j);
+                        }
+                    }
+                }
+            }
         }
+        self.pw.integration_parameters.dt = dt;
+        self.reactions = reactions;
+
         for (h, f, m) in self.controls.drain(..).rev() {
             if let Some(rb) = self.pw.bodies.get_mut(h) {
                 rb.reset_forces(false);
@@ -1562,76 +1654,6 @@ impl Physics {
         }
         self.stats.last_step_us = t.elapsed().as_micros() as u64;
         self.stats.max_step_us = self.stats.max_step_us.max(self.stats.last_step_us);
-    }
-
-    /// The contacts of the last step that closed faster than
-    /// [`IMPACT_SPEED_MS`], by body id; two bodies that met are listed once
-    /// (under the lower id if both were moving fast). Only under rule 7 and later.
-    pub fn impacts(&self) -> Vec<Impact> {
-        let mut out = vec![];
-        let fast = |h: &Handle| h.pre.0.length_squared() + 0.25 * h.pre.1.length_squared() >= 0.5 * IMPACT_SPEED_MS * IMPACT_SPEED_MS;
-        for (&id, h) in &self.handles {
-            // (most bodies lie still or creep: their contacts are not read)
-            if !fast(h) {
-                continue;
-            }
-            let Some(rb) = self.pw.bodies.get(h.rb) else { continue };
-            // where and which way, by what was met: the points that pushed,
-            // all alike, so that a run continued from a save sees the same
-            // blow (the body's and the other's boxes are taken together)
-            let mut met: BTreeMap<Option<u64>, (f32, Vec3, Vec3, f32)> = BTreeMap::new();
-            for &col in rb.colliders() {
-                for pair in self.pw.narrow_phase.contact_pairs_with(col) {
-                    let first = pair.collider1 == col;
-                    let other_col = if first { pair.collider2 } else { pair.collider1 };
-                    let other = self.pw.colliders.get(other_col).and_then(|c| c.parent()).and_then(|p| self.pw.bodies.get(p)).map(|b| b.user_data as u64);
-                    if other.is_some_and(|o| o == id || (o < id && self.handles.get(&o).is_some_and(fast))) {
-                        continue;
-                    }
-                    let Some(pose) = self.pw.colliders.get(pair.collider1).map(|c| *c.position()) else { continue };
-                    // the manifold's normal points from the first collider to the second
-                    let side = if first { -1.0 } else { 1.0 };
-                    for m in pair.solver_manifolds() {
-                        for p in &m.points {
-                            if p.data.impulse > 0.0 {
-                                let e = met.entry(other).or_default();
-                                e.0 += 1.0;
-                                // (a point on one cell of a grid is given in that cell's frame)
-                                let point = pose * m.subshape_pos1().map_or(p.local_p1, |sub| *sub * p.local_p1);
-                                e.1 += point;
-                                e.2 += m.data.normal * side;
-                                e.3 += (point - h.pre.2).length_squared();
-                            }
-                        }
-                    }
-                }
-            }
-            for (other, (k, at, n, moment)) in met {
-                let (at, n) = (at / k, n.normalize_or_zero());
-
-                let oh = other.and_then(|o| self.handles.get(&o));
-                let at_point = |pre: &(Vec3, Vec3, Vec3)| pre.0 + pre.1.cross(at - pre.2);
-                let v = at_point(&h.pre) - oh.map_or(Vec3::ZERO, |o| at_point(&o.pre));
-                let speed = -v.dot(n);
-                if !(speed >= IMPACT_SPEED_MS && speed.is_finite()) {
-                    continue;
-                }
-                // what a dead stop along the normal takes out of the motion
-                let yield_of = |h: &Handle| {
-                    self.pw.bodies.get(h.rb).map_or(0.0, |rb| {
-                        let mp = rb.mass_properties();
-                        let arm = (at - h.pre.2).cross(n);
-                        mp.local_mprops.inv_mass + arm.dot(mp.effective_world_inv_inertia * arm)
-                    })
-                };
-                let w = yield_of(h) + oh.map_or(0.0, yield_of);
-                if w > 0.0 {
-                    let spread = (moment / k - (at - h.pre.2).length_squared()).max(0.);
-                    out.push(Impact { body: id, other, point: at / cell_m(), normal: n, speed, energy: 0.5 * speed * speed / w, spread });
-                }
-            }
-        }
-        out
     }
 
     /// Rapier's joints follow `joints` (sorted by id): new ones are made,
@@ -1898,7 +1920,7 @@ impl Physics {
             self.motion >= JointMotion::Guided || j.strength > 0.0 || (self.motion >= JointMotion::Coupled && j.kind == crate::joint::JointKind::Ball)
         }) {
             let Some(ij) = self.joints.get(&j.id).and_then(|(h, ..)| self.pw.impulse_joints.get(*h)) else { continue };
-            let mut load = self.joint_impulse(ij) / dt;
+            let mut load = self.reactions.as_ref().and_then(|r| r.impulses.get(&j.id)).copied().unwrap_or_else(|| self.joint_impulse(ij)) / dt;
             if self.stiff_joints {
                 load = j.load + (load - j.load) * (dt / SNAP_SECONDS);
                 j.load = load;
@@ -1926,6 +1948,7 @@ impl Physics {
             b.prev_rot = b.rot;
             let pose = rb.position();
             b.pos = pose.translation / cell_m();
+            b.origin_m = pose.translation;
             b.rot = pose.rotation;
             b.linvel = rb.linvel();
             b.angvel = rb.angvel();
