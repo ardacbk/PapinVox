@@ -29,6 +29,8 @@
 //!   vertical columns of whole voxels instead.
 
 mod cascade;
+mod chunks;
+mod show;
 
 use crate::material::{blocks_ray, ids::WATER};
 use crate::world::{Brick, ChangeSet, Chunk, EditShape, MaterialId, World, AIR, BRICK, CHUNK};
@@ -42,11 +44,10 @@ pub const FULL: u16 = 8 * UNIT;
 /// Water cells per chunk axis (one world chunk).
 const WC: i32 = CHUNK / 2;
 const UNKNOWN: u16 = 0xFFFF;
-/// The level that drives the water of a cell and the height of the cell
-/// whose surface it is, found once in a pass.
-type Heads = crate::fasthash::FastMap<IVec3, (i32, i32)>;
-/// The level shown for the column at a cell, found once in a pass.
-type Levels = crate::fasthash::FastMap<IVec3, Option<i32>>;
+/// Cells to show that are looked at in one piece of work, and faces
+/// between cells.
+const SHOWN_PER_PART: usize = 1024;
+const SIDES_PER_PART: usize = 2048;
 /// No display of this cell is known to be in the world.
 pub(crate) const UNSHOWN: u32 = u32::MAX;
 /// Level units per water cell height.
@@ -269,7 +270,7 @@ fn fan(normal: Vec3, approach: f32, tick: u64, index: usize, units: u16) -> Vec3
 const SPLASH_JETS: usize = 8;
 
 pub struct Water {
-    pub(crate) chunks: crate::fasthash::FastMap<IVec3, WChunk>,
+    pub(crate) chunks: chunks::Chunks,
     pub(crate) active: BTreeSet<(i32, i32, i32)>,
     pub(crate) render_dirty: BTreeSet<(i32, i32, i32)>,
     /// Current total (units). Invariant: total = initial + sources − sinks.
@@ -888,7 +889,7 @@ impl Water {
     fn set_vol(&mut self, w: IVec3, v: u16) {
         let (c, i) = Self::chunk_of(w);
         self.rev += 1;
-        let ch = self.chunks.entry(c).or_insert_with(WChunk::new);
+        let ch = self.chunks.get_or_new(c);
         match (ch.vol[i] == 0, v == 0) {
             (true, false) => ch.wet += 1,
             (false, true) => ch.wet -= 1,
@@ -976,7 +977,7 @@ impl Water {
                 *f = (*f).max(1);
             }
         }
-        self.chunks.entry(c).or_insert_with(WChunk::new).geo[i] = g.pack();
+        self.chunks.get_or_new(c).geo[i] = g.pack();
         g
     }
 
@@ -999,11 +1000,15 @@ impl Water {
             2
         };
         let (a, b) = if d[axis] > 0 { (w, w + d) } else { (w + d, w) };
-        let open = self.geo(world, a).face[axis];
+        let ga = self.geo(world, a);
+        let open = ga.face[axis];
         if open > 0 && self.coupled && crate::res() > 1 {
-            self.geo(world, b);
+            // (a cell with no ground in it has no passage)
+            let gb = self.geo(world, b);
             let face = b[axis] * (2 * crate::res());
-            if self.passages.get(&a).is_some_and(|c| c.hi[axis] < face) || self.passages.get(&b).is_some_and(|c| c.lo[axis] > face) {
+            if (ga.partial && self.passages.get(&a).is_some_and(|c| c.hi[axis] < face))
+                || (gb.partial && self.passages.get(&b).is_some_and(|c| c.lo[axis] > face))
+            {
                 return 0;
             }
         }
@@ -1287,30 +1292,6 @@ impl Water {
             LEVEL
         };
         w.y * LEVEL + local
-    }
-
-    /// Level that drives sideways flow out of `w`: its own surface, or for a
-    /// full cell under more water, the surface of the column above it
-    /// (hydrostatic pressure). Memoised per step in `memo`.
-    fn column_level(&mut self, world: &World, w: IVec3, memo: &mut Heads) -> i32 {
-        self.column_head(world, w, memo).0
-    }
-
-    /// [`Self::column_level`] of `w` and the height of the cell whose
-    /// surface it is.
-    fn column_head(&mut self, world: &World, w: IVec3, memo: &mut Heads) -> (i32, i32) {
-        if let Some(&l) = memo.get(&w) {
-            return l;
-        }
-        let v = self.vol(w);
-        let up = w + IVec3::Y;
-        let l = if v > 0 && v >= self.cap(world, w) && self.vol(up) > 0 && !self.down.contains_key(&up) && self.face(world, w, IVec3::Y) > 0 {
-            self.column_head(world, up, memo)
-        } else {
-            (self.level(world, w, v), w.y)
-        };
-        memo.insert(w, l);
-        l
     }
 
     /// Mark `w` and its neighbours for the next step. Dry cells are skipped:
@@ -1656,13 +1637,17 @@ impl Water {
         // as it should go. Falling water empties a cell in one step: from
         // rule 16 the level behind it follows in two passes a step.
         let mut flowing = vec![];
-        let thinnest = MIN_SPREAD.max(FULL / (2 * crate::res() as u16));
         for pass in 0..if self.drops { 2 } else { 1 } {
             if pass > 0 {
                 flux.clear();
             }
-            let mut col = Heads::default();
-            col.reserve(act.len() * 2);
+            // what can be told of each face before any water moves
+            let ahead = self.ahead(&faces, SIDES_PER_PART, |reader, heads: &mut show::Heads, face| {
+                let (a, axis) = unpk(face);
+                reader.side(a, if axis == 0 { IVec3::X } else { IVec3::Z }, heads)
+            });
+            // (for the few faces at cells not looked at before)
+            let mut heads = show::Heads::default();
             // how far up the walk from a full cell has come in this pass:
             // the cells under that stay full while the pass lasts
             let mut lifted: crate::fasthash::FastMap<IVec3, i32> = Default::default();
@@ -1672,7 +1657,7 @@ impl Water {
             let mut oi = 0;
             let mut keep: Vec<((i32, i32, i32, u8), i32)> = vec![];
             let pipe_key = |p: &((i32, i32, i32, u8), i32)| pk(IVec3::new(p.0 .0, p.0 .1, p.0 .2), p.0 .3);
-            for &fk in &faces {
+            for (&fk, side) in faces.iter().zip(ahead) {
                 let (a, axis) = unpk(fk);
                 let (x, y, z) = (a.x, a.y, a.z);
                 let d = if axis == 0 { IVec3::X } else { IVec3::Z };
@@ -1682,14 +1667,20 @@ impl Water {
                     oi += 1;
                 }
                 let old = if oi < old_pipes.len() && pipe_key(&old_pipes[oi]) == fk { old_pipes[oi].1 } else { 0 };
-                let k = self.face(world, a, d) as i32;
-                let (va, vb) = (self.vol(a), self.vol(b));
-                // (the floor under a cell is looked at only for water this thin)
-                let (ta, tb) = (if va < thinnest { self.thin(world, a) } else { 0 }, if vb < thinnest { self.thin(world, b) } else { 0 });
-                if k == 0 || (va < ta && vb < tb) {
-                    continue; // closed or nothing to move: the pipe empties
-                }
-                let dl = self.column_level(world, a, &mut col) - self.column_level(world, b, &mut col);
+                let side = match side {
+                    Some(side) => side,
+                    None => loop {
+                        match show::Reader::new(self).side(a, d, &mut heads) {
+                            Ok(side) => break side,
+                            Err(cell) => {
+                                self.geo(world, cell);
+                            }
+                        }
+                    },
+                };
+                // closed or nothing to move: the pipe empties
+                let Some(show::Side { k, va, vb, ta, tb, heads: [head_a, head_b] }) = side else { continue };
+                let dl = head_a.0 - head_b.0;
                 let mut pipe = old * PIPE_KEEP_NUM / PIPE_KEEP_DEN + dl * PIPE_GAIN_NUM / PIPE_GAIN_DEN * k / 4;
                 let mut want = dl / SPREAD_DIV * k / 4 + pipe / FLUX_ONE;
                 if dl.abs() < SPREAD_DIV && pipe.abs() < FLUX_ONE {
@@ -1719,12 +1710,13 @@ impl Water {
                     // Water does not give: what is pushed into a full cell
                     // under an open column lifts the top of that column, as
                     // far as the level it is pushed from.
-                    let (head, head_y) = self.column_head(world, src, &mut col);
+                    let (head, head_y) = if src == a { head_a } else { head_b };
                     let mut top = dst;
                     let mut room = 0;
                     // (64 cells up at most, of which those gone over
                     // before in this pass are not looked at again)
-                    top.y = lifted.get(&dst).copied().unwrap_or(dst.y);
+                    let known = lifted.get(&dst).copied();
+                    top.y = known.unwrap_or(dst.y);
                     for _ in top.y - dst.y..64 {
                         room = i32::from(self.cap(world, top).saturating_sub(self.vol(top))) - inflow.get(&top).copied().unwrap_or(0);
                         let up = top + IVec3::Y;
@@ -1733,8 +1725,10 @@ impl Water {
                         }
                         top = up;
                     }
-                    for y in dst.y..top.y {
-                        lifted.insert(IVec3::new(dst.x, y, dst.z), top.y);
+                    if known != Some(top.y) {
+                        for y in dst.y..top.y {
+                            lifted.insert(IVec3::new(dst.x, y, dst.z), top.y);
+                        }
                     }
                     if top != dst && room > 0 && self.level(world, top, self.vol(top)) < head {
                         // Every layer of the column is pushed by the same
@@ -1877,129 +1871,70 @@ impl Water {
         self.vol(c) > 0 && self.face(world, c, IVec3::NEG_Y) > 0 && 2 * self.vol(c - IVec3::Y) < self.cap(world, c - IVec3::Y)
     }
 
-    /// Less than this in `w` does not spread sideways. From rule 16 water
-    /// lying on a floor spreads no thinner than the one row of cells that
-    /// shows it: a puddle stays where it can be seen.
-    fn thin(&mut self, world: &World, w: IVec3) -> u16 {
-        if self.drops && self.cap(world, w - IVec3::Y) == 0 {
-            FULL / (2 * crate::res() as u16)
-        } else {
-            MIN_SPREAD
+    /// What `one` finds for each of `keys` from the water as it stands,
+    /// where that can be told without working out the geometry of a cell
+    /// first (`None` where it cannot). The keys are gone over in parts
+    /// of `per_part`, several at a time: nothing is changed, and what is found for one
+    /// does not depend on what was found for another.
+    fn ahead<T: Send, M: Default>(&self, keys: &[u64], per_part: usize, one: impl Fn(&show::Reader, &mut M, u64) -> show::Known<T> + Sync) -> Vec<Option<T>> {
+        let part = |keys: &[u64]| -> Vec<Option<T>> {
+            let reader = show::Reader::new(self);
+            let mut memo = M::default();
+            keys.iter().map(|&key| one(&reader, &mut memo, key).ok()).collect()
+        };
+        if keys.len() < 2 * per_part {
+            return part(keys);
         }
-    }
-
-    /// The level shown for the column of `c`, in sixteenths of a row of
-    /// cells: the top of the water at `c` or just under it.
-    fn shown_level(&mut self, world: &World, c: IVec3, memo: &mut Levels) -> Option<i32> {
-        if let Some(&l) = memo.get(&c) {
-            return l;
-        }
-        let l = self.find_level(world, c);
-        memo.insert(c, l);
-        l
-    }
-
-    fn find_level(&mut self, world: &World, c: IVec3) -> Option<i32> {
-        let mut top = c;
-        if self.vol(top) == 0 {
-            loop {
-                if top.y < c.y - 1 || self.face(world, top, IVec3::NEG_Y) == 0 {
-                    return None;
-                }
-                top -= IVec3::Y;
-                if self.vol(top) > 0 {
-                    break;
-                }
-            }
-        } else {
-            while top.y < c.y + 4 && self.vol(top + IVec3::Y) > 0 && self.face(world, top, IVec3::Y) > 0 {
-                top += IVec3::Y;
-            }
-        }
-        // what has nothing under it is on its way down: drops, no surface
-        let mut foot = top;
-        while foot.y > top.y - 6 && self.vol(foot - IVec3::Y) > 0 && self.face(world, foot, IVec3::NEG_Y) > 0 {
-            foot -= IVec3::Y;
-        }
-        let under = foot - IVec3::Y;
-        if self.face(world, foot, IVec3::NEG_Y) > 0 && self.vol(under) == 0 && self.cap(world, under) > 0 {
-            return None;
-        }
-        let cap = i32::from(self.cap(world, top));
-        let n = 2 * crate::res();
-        (cap > 0).then(|| (top.y * n * 16) + i32::from(self.vol(top)).min(cap) * n * 16 / cap)
-    }
-
-    /// The shown level at the four corners of `w` (-x-z, +x-z, -x+z,
-    /// +x+z): the mean over the wet columns that meet there and are open
-    /// to this one. `None` over a dry column.
-    fn corners(&mut self, world: &World, w: IVec3, memo: &mut Levels) -> Option<[i32; 4]> {
-        let own = self.shown_level(world, w, memo)?;
-        let mut out = [own; 4];
-        for (i, (dx, dz)) in [(-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter().enumerate() {
-            let (ex, ez) = (IVec3::X * dx, IVec3::Z * dz);
-            let (ox, oz) = (self.face(world, w, ex) > 0, self.face(world, w, ez) > 0);
-            let around = (ox && self.face(world, w + ex, ez) > 0) || (oz && self.face(world, w + ez, ex) > 0);
-            let (mut sum, mut count) = (own, 1);
-            for (open, c) in [(ox, w + ex), (oz, w + ez), (around, w + ex + ez)] {
-                if let Some(l) = open.then(|| self.shown_level(world, c, memo)).flatten() {
-                    sum += l;
-                    count += 1;
-                }
-            }
-            out[i] = sum.div_euclid(count);
-        }
-        Some(out)
+        use rayon::prelude::*;
+        // (few and large: what a part finds out about a column it does
+        // not share with the next)
+        let size = keys.len().div_ceil(rayon::current_num_threads()).max(per_part);
+        let parts: Vec<Vec<Option<T>>> = keys.par_chunks(size).map(part).collect();
+        parts.into_iter().flatten().collect()
     }
 
     pub fn render_writes(&mut self, world: &World) -> Vec<(IVec3, MaterialId)> {
         let mut writes = vec![];
-        let mut dirty: Vec<(i32, i32, i32)> = std::mem::take(&mut self.render_dirty).into_iter().collect();
+        let mut dirty: Vec<u64> = std::mem::take(&mut self.render_dirty).into_iter().map(|(x, y, z)| pk(IVec3::new(x, y, z), 0)).collect();
         if self.drops && !dirty.is_empty() {
-            // a level shows in the cells around it too
-            let mut around = Vec::with_capacity(dirty.len() * 27);
-            for &(x, y, z) in &dirty {
-                for dz in -1..=1 {
-                    for dy in -1..=1 {
-                        around.extend((-1..=1).map(|dx| (x + dx, y + dy, z + dz)));
-                    }
+            // a level shows in the cells around it too (one axis at a
+            // time: the cells that changed lie together, and most of
+            // what is around one is around the next as well)
+            for d in [IVec3::Z, IVec3::Y, IVec3::X] {
+                let step = pk(d, 0) - pk(IVec3::ZERO, 0);
+                let mut around = Vec::with_capacity(dirty.len() * 3);
+                for &k in &dirty {
+                    around.extend([k - step, k, k + step]);
                 }
+                around.sort_unstable();
+                around.dedup();
+                dirty = around;
             }
-            around.sort_unstable();
-            around.dedup();
-            dirty = around;
         }
-        let mut levels = Levels::default();
-        for (x, y, z) in dirty {
-            let w = IVec3::new(x, y, z);
-            if self.falling_writes(world, w, &mut writes) {
+        let ahead = self.ahead(&dirty, SHOWN_PER_PART, |reader, levels: &mut show::Levels, cell| reader.shown(unpk(cell).0, levels));
+        // (for the few cells with ground or water not looked at before)
+        let mut levels = show::Levels::default();
+        let r = crate::res();
+        let n = 2 * r;
+        for (k, shown) in dirty.into_iter().zip(ahead) {
+            let w = unpk(k).0;
+            let shown = match shown {
+                Some(shown) => shown,
+                None => loop {
+                    match show::Reader::new(self).shown(w, &mut levels) {
+                        Ok(shown) => break shown,
+                        Err(cell) => {
+                            self.geo(world, cell);
+                        }
+                    }
+                },
+            };
+            let show::Shown::Still { code, slope, rows: (rows_lo, rows_hi) } = shown else {
+                self.falling_writes(world, w, &mut writes);
                 continue;
-            }
-            // each layer of open sub-cells shows a flat surface at its fill
-            // height (rounded to whole cell rows), so a slowly sinking surface
-            // does not break up into stripes of full and empty sub-cells
-            let r = crate::res();
-            let g = self.geo(world, w);
-            let v = self.vol(w) as i32;
-            let (lo_cap, hi_cap) = (g.lo as i32 * UNIT as i32, g.hi as i32 * UNIT as i32);
-            let rows = |amount: i32, cap: i32| if cap == 0 { 0 } else { (amount.clamp(0, cap) * 2 * r + cap) / (2 * cap) };
-            let (rows_lo, rows_hi) = (rows(v, lo_cap), rows(v - lo_cap, hi_cap));
-            // (only while it does run down: what stands on a ledge is drawn)
-            let falling = self.strands && g.cap() > 0 && self.flow.get(&w).is_some_and(|f| f.y < 0) && self.falls(world, w);
-            // unchanged rows and no world change here since: nothing to write
-            // (water on its way down is drawn as drops, see `effects`)
-            let (rows_lo, rows_hi) = if falling { (0, 0) } else { (rows_lo, rows_hi) };
-            // From rule 16 the surface is one slope through the levels of
-            // the columns around a cell and not a flat step in each.
-            let slope = if self.drops && !falling && g.lo == 4 && g.hi == 4 { self.corners(world, w, &mut levels) } else { None };
-            let n = 2 * r;
-            let code = match slope {
-                // (a mark over four heights of five bits)
-                Some(c) => c.iter().fold(1 << 11, |code, &l| (code << 5) | (((l + 8).div_euclid(16) - w.y * n).clamp(-1, n + 1) + 1) as u32),
-                None => rows_lo as u32 | (rows_hi as u32) << 8,
             };
             let (c, i) = Self::chunk_of(w);
-            let ch = self.chunks.entry(c).or_insert_with(WChunk::new);
+            let ch = self.chunks.get_or_new(c);
             if ch.shown[i] == code {
                 continue;
             }

@@ -14,5 +14,6 @@ readme = "README.md"
 glam.workspace = true
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 rapier3d.workspace = true
+rayon = "1"
 smallvec = "1"
 tobj = { version = "4", default-features = false }

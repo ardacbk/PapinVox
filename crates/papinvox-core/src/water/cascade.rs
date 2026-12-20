@@ -252,7 +252,7 @@ impl Water {
         let along_x = self.along_x(w);
         let code = u32::from(0x8000 | (u16::from(along_x) << 10) | v);
         let (c, i) = Self::chunk_of(w);
-        let ch = self.chunks.entry(c).or_insert_with(WChunk::new);
+        let ch = self.chunks.get_or_new(c);
         if ch.shown[i] == code {
             return true;
         }
