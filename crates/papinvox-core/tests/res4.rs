@@ -291,3 +291,63 @@ fn walls_struck_at_2_5cm_crack_each_their_own_way_and_do_not_burst() {
         println!("{name}: {most} pieces, {lost} of {whole} cells lost ({:.1} %), fastest sideways at first {fastest:.2} m/s, {moving} still moving, {blows} hard contacts after, slowest tick {slowest_tick:.1} ms", 100.0 * lost as f32 / whole as f32);
     }
 }
+
+/// The land past the box comes in round the player with its water at rest:
+/// nothing flows in a lake that nobody touched. At 2.5 cm the bed of a lake
+/// is partly ground in many 10 cm cells; counted by the cells the ground
+/// left them, those came in a quarter short of water, and as soon as loading
+/// woke them the whole lake ran into its own bed (a third of a million
+/// units, over six thousand cells awake for as long as the game ran).
+#[test]
+fn a_lake_loaded_round_the_player_is_at_rest_at_2_5cm() {
+    use papinvox_core::gen::{vale_landing, Scene};
+    use papinvox_core::sim::{Command, Sim};
+    papinvox_core::set_res(R);
+    let p = GenParams { caves: true, scene: Scene::Vale, bridge: false, ..GenParams::at_res(R) };
+    let mut sim = Sim::new(generate_world(&p));
+    sim.set_terrain(&p);
+    sim.submit(Command::Focus { at: vale_landing(&p) });
+    let box_water = sim.water.total;
+    let (mut moved, mut awake) = (0, 0);
+    for tick in 0..240 {
+        sim.step();
+        moved += sim.water.stats.moved_last;
+        if tick >= 120 {
+            awake = awake.max(sim.water.active_count());
+        }
+    }
+    assert!(sim.water.total > box_water + box_water / 20, "water came in with the land: {} to {}", box_water, sim.water.total);
+    assert!(sim.water.balanced());
+    assert_eq!((moved, awake), (0, 0), "units moved, cells awake two seconds on");
+}
+
+/// A world begun under rule 16 has the short water of that rule in the bed
+/// of its lakes, and a save keeps it. Woken, such a lake never came to rest
+/// under rule 16: the water pushed sideways at depth came out of the full
+/// cell it was pushed from, each gap had a level of its own far under the
+/// surface, and the water round it ran in (some seven thousand cells awake
+/// after half a minute, 50 ms a step). Under the rule a world is brought to
+/// when it is opened the lake fills its bed once and sleeps.
+#[test]
+fn a_lake_of_rule_16_comes_to_rest_under_the_newest_rule_at_2_5cm() {
+    use papinvox_core::gen::{vale_landing, Scene};
+    use papinvox_core::sim::{Command, Sim, SUPPORT_REV};
+    papinvox_core::set_res(R);
+    let p = GenParams { caves: true, scene: Scene::Vale, bridge: false, ..GenParams::at_res(R) };
+    let mut sim = Sim::new(generate_world(&p));
+    let full = sim.water.total;
+    sim.configure_from_replay("# seed 1337 gen-v1 place-support=0 res=4 search=16/12000\n");
+    assert!(sim.water.total < full, "rule 16 took in less water: {} of {full}", sim.water.total);
+    sim.set_terrain(&p);
+    sim.submit(Command::Focus { at: vale_landing(&p) });
+    sim.submit(Command::Rules { rev: SUPPORT_REV });
+    let mut most = 0;
+    for _ in 0..1000 {
+        sim.step();
+        most = most.max(sim.water.active_count());
+    }
+    assert_eq!(sim.support_rev, SUPPORT_REV);
+    assert!(most > 1000, "the lake was woken: {most} cells");
+    assert!(sim.water.balanced());
+    assert_eq!((sim.water.active_count(), sim.water.stats.moved_last), (0, 0));
+}

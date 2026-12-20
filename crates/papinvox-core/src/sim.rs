@@ -386,7 +386,10 @@ pub fn support_slice() -> u64 {
 ///   their own: it leaves an edge with the speed it ran at, takes the
 ///   speed of a moving face it meets and gives that face the momentum
 ///   it lost, spreads over it and falls on.
-pub const SUPPORT_REV: u8 = 16;
+/// * 17: water pushed sideways from under a column leaves the top of that
+///   column, so a disturbed lake comes to rest, and the water of a new
+///   world fills the open part of the cells of its bed.
+pub const SUPPORT_REV: u8 = 17;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;
@@ -2596,9 +2599,9 @@ impl Sim {
         // Older replays count a majority-wet 10 cm cell as one litre.
         // Choose the importer before the first step. Changing rules in
         // a live world or resuming a checkpoint keeps its measured volume.
-        let coupled = self.support_rev >= 10;
-        if self.tick == 0 && self.water.coupled != coupled {
-            self.water = crate::water::Water::from_world_with_rule(&self.world, coupled);
+        let (coupled, level_tops) = (self.support_rev >= 10, self.support_rev >= 17);
+        if self.tick == 0 && (self.water.coupled, self.water.level_tops) != (coupled, level_tops) {
+            self.water = crate::water::Water::from_world_with_rule(&self.world, self.support_rev);
         }
     }
 }

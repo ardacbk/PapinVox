@@ -42,6 +42,9 @@ pub const FULL: u16 = 8 * UNIT;
 /// Water cells per chunk axis (one world chunk).
 const WC: i32 = CHUNK / 2;
 const UNKNOWN: u16 = 0xFFFF;
+/// The level that drives the water of a cell and the height of the cell
+/// whose surface it is, found once in a pass.
+type Heads = crate::fasthash::FastMap<IVec3, (i32, i32)>;
 /// The level shown for the column at a cell, found once in a pass.
 type Levels = crate::fasthash::FastMap<IVec3, Option<i32>>;
 /// No display of this cell is known to be in the world.
@@ -316,6 +319,10 @@ pub struct Water {
     pub(crate) drops: bool,
     /// The tick of the simulation this water belongs to.
     pub(crate) now: u64,
+    /// Rule 17: water pushed sideways under a column comes off the top of
+    /// that column, and the water of a new world fills the open part of
+    /// every cell it lies in.
+    pub(crate) level_tops: bool,
 }
 
 /// The 10 cm sub-cells a loose body fills at a pose.
@@ -349,13 +356,30 @@ fn chunk_wcells(c: IVec3) -> (IVec3, IVec3) {
 /// The water the generator left in chunk `c` (its WATER cells), as volumes
 /// added to water cells. At 10 cm a water cell holds one unit per WATER
 /// cell. Rules before 10 used majority occupancy in each sub-cell.
+#[cfg(test)]
 fn seed_cells(c: IVec3, ch: &Chunk, r: i32, add: impl FnMut(IVec3, u16)) {
-    seed_volume(c, ch, r, false, add)
+    seed_volume(c, ch, r, Seed::Majority, add)
+}
+
+/// How the WATER cells of a chunk become volumes.
+#[derive(Clone, Copy, PartialEq)]
+enum Seed {
+    /// Before rule 10: a sub-cell most of whose open cells are water is full.
+    Majority,
+    /// Rules 10 to 16: the share of a sub-cell's cells that are water.
+    Cells,
+    /// From rule 17: the share of a sub-cell's open cells that are water.
+    Open,
 }
 
 /// Count fine voxels when importing water. A partially filled cell is
 /// already a measured volume, even before the solver first wakes it.
-fn seed_volume(c: IVec3, ch: &Chunk, r: i32, exact: bool, mut add: impl FnMut(IVec3, u16)) {
+///
+/// A sub-cell that is partly ground holds as much as an open one (see
+/// [`Water::geo`]). Under water it is full: counted by the cells the ground
+/// leaves it, the bed of every lake came in short of water, and the lake
+/// ran into its own bed as soon as anything woke it.
+fn seed_volume(c: IVec3, ch: &Chunk, r: i32, seed: Seed, mut add: impl FnMut(IVec3, u16)) {
     if ch.is_collapsed() && !matches!(ch.brick(0), Brick::Uniform(WATER)) {
         return;
     }
@@ -405,8 +429,9 @@ fn seed_volume(c: IVec3, ch: &Chunk, r: i32, exact: bool, mut add: impl FnMut(IV
                 if water_n == 0 || 2 * open_n < volume {
                     continue;
                 }
-                if exact {
-                    let units = (water_n * i32::from(UNIT) + volume / 2) / volume;
+                if seed != Seed::Majority {
+                    let of = if seed == Seed::Open { open_n } else { volume };
+                    let units = (water_n * i32::from(UNIT) + of / 2) / of;
                     if units > 0 {
                         add((o / r + local).div_euclid(IVec3::splat(2)), units as u16);
                     }
@@ -698,19 +723,22 @@ impl Water {
             arrivals: VecDeque::new(),
             drops: false,
             now: 0,
+            level_tops: true,
         }
     }
 
     /// Take over the WATER cells the generator wrote (asleep: already at rest).
     pub fn from_world(world: &World) -> Self {
-        Self::from_world_with_rule(world, true)
+        Self::from_world_with_rule(world, crate::sim::SUPPORT_REV)
     }
 
-    pub(crate) fn from_world_with_rule(world: &World, coupled: bool) -> Self {
+    /// As [`Self::from_world`], taking the water in as rule `rev` does.
+    pub(crate) fn from_world_with_rule(world: &World, rev: u8) -> Self {
+        let (coupled, level_tops) = (rev >= 10, rev >= 17);
         let t = std::time::Instant::now();
         let r = crate::res();
         assert!(matches!(r, 1 | 2 | 4 | 8), "water supports 10, 5, 2.5 and 1.25 cm cells");
-        let mut wt = Self { coupled, ..Self::new() };
+        let mut wt = Self { coupled, level_tops: level_tops && coupled, ..Self::new() };
         let mut coords: Vec<IVec3> = world.chunk_coords().copied().collect();
         coords.sort_by_key(|c| (c.x, c.y, c.z));
         for c in coords {
@@ -721,20 +749,25 @@ impl Water {
         wt
     }
 
+    fn seed(&self) -> Seed {
+        if self.level_tops {
+            Seed::Open
+        } else if self.coupled {
+            Seed::Cells
+        } else {
+            Seed::Majority
+        }
+    }
+
     /// Take over the WATER cells of chunk `c` (at rest, as the generator left
     /// them). Returns the units added; the caller books them.
     fn seed_chunk(&mut self, c: IVec3, ch: &Chunk) -> i64 {
         let mut added = 0;
-        let exact = self.coupled;
-        let mut add = |w, a| {
+        let seed = self.seed();
+        seed_volume(c, ch, crate::res(), seed, |w, a| {
             self.set_vol(w, self.vol(w) + a);
             added += i64::from(a);
-        };
-        if exact {
-            seed_volume(c, ch, crate::res(), true, &mut add);
-        } else {
-            seed_cells(c, ch, crate::res(), &mut add);
-        }
+        });
         added
     }
 
@@ -754,7 +787,7 @@ impl Water {
     /// is its water still exactly what [`Water::on_chunk_loaded`] put there?
     pub(crate) fn chunk_untouched(&self, c: IVec3, ch: &Chunk) -> bool {
         let mut seeded: BTreeMap<(i32, i32, i32), u16> = BTreeMap::new();
-        seed_volume(c, ch, crate::res(), self.coupled, |w, a| *seeded.entry(key(w)).or_insert(0) += a);
+        seed_volume(c, ch, crate::res(), self.seed(), |w, a| *seeded.entry(key(w)).or_insert(0) += a);
         let (lo, hi) = chunk_wcells(c);
         // most land holds no water and none came: its water chunk is dry
         // (a chunk's water cells lie in one water chunk)
@@ -1259,16 +1292,22 @@ impl Water {
     /// Level that drives sideways flow out of `w`: its own surface, or for a
     /// full cell under more water, the surface of the column above it
     /// (hydrostatic pressure). Memoised per step in `memo`.
-    fn column_level(&mut self, world: &World, w: IVec3, memo: &mut crate::fasthash::FastMap<IVec3, i32>) -> i32 {
+    fn column_level(&mut self, world: &World, w: IVec3, memo: &mut Heads) -> i32 {
+        self.column_head(world, w, memo).0
+    }
+
+    /// [`Self::column_level`] of `w` and the height of the cell whose
+    /// surface it is.
+    fn column_head(&mut self, world: &World, w: IVec3, memo: &mut Heads) -> (i32, i32) {
         if let Some(&l) = memo.get(&w) {
             return l;
         }
         let v = self.vol(w);
         let up = w + IVec3::Y;
         let l = if v > 0 && v >= self.cap(world, w) && self.vol(up) > 0 && !self.down.contains_key(&up) && self.face(world, w, IVec3::Y) > 0 {
-            self.column_level(world, up, memo)
+            self.column_head(world, up, memo)
         } else {
-            self.level(world, w, v)
+            (self.level(world, w, v), w.y)
         };
         memo.insert(w, l);
         l
@@ -1617,12 +1656,16 @@ impl Water {
         // as it should go. Falling water empties a cell in one step: from
         // rule 16 the level behind it follows in two passes a step.
         let mut flowing = vec![];
+        let thinnest = MIN_SPREAD.max(FULL / (2 * crate::res() as u16));
         for pass in 0..if self.drops { 2 } else { 1 } {
             if pass > 0 {
                 flux.clear();
             }
-            let mut col: crate::fasthash::FastMap<IVec3, i32> = Default::default();
+            let mut col = Heads::default();
             col.reserve(act.len() * 2);
+            // how far up the walk from a full cell has come in this pass:
+            // the cells under that stay full while the pass lasts
+            let mut lifted: crate::fasthash::FastMap<IVec3, i32> = Default::default();
             let mut inflow: crate::fasthash::FastMap<IVec3, i32> = Default::default();
             let mut outflow: crate::fasthash::FastMap<IVec3, i32> = Default::default();
             let old_pipes = std::mem::take(&mut self.pipes);
@@ -1641,7 +1684,8 @@ impl Water {
                 let old = if oi < old_pipes.len() && pipe_key(&old_pipes[oi]) == fk { old_pipes[oi].1 } else { 0 };
                 let k = self.face(world, a, d) as i32;
                 let (va, vb) = (self.vol(a), self.vol(b));
-                let (ta, tb) = (self.thin(world, a), self.thin(world, b));
+                // (the floor under a cell is looked at only for water this thin)
+                let (ta, tb) = (if va < thinnest { self.thin(world, a) } else { 0 }, if vb < thinnest { self.thin(world, b) } else { 0 });
                 if k == 0 || (va < ta && vb < tb) {
                     continue; // closed or nothing to move: the pipe empties
                 }
@@ -1651,7 +1695,7 @@ impl Water {
                 if dl.abs() < SPREAD_DIV && pipe.abs() < FLUX_ONE {
                     pipe = 0; // at rest: let the water settle
                 }
-                let (src, dst, vs, mut amount) = if want >= 0 { (a, b, va, want) } else { (b, a, vb, -want) };
+                let (mut src, dst, mut vs, mut amount) = if want >= 0 { (a, b, va, want) } else { (b, a, vb, -want) };
                 // Free jets do not exert hydrostatic pressure. A supported
                 // layer can still feed one over a lip.
                 if self.down.contains_key(&src) {
@@ -1661,6 +1705,13 @@ impl Water {
                     pipe = 0;
                     want = 0;
                 }
+                // Water too thin to spread does not push either. A head too
+                // small to move a unit built up a flux all the same, which
+                // was thrown away the step it could have moved one: the two
+                // cells were awake for good and nothing ever flowed.
+                if self.level_tops && want == 0 && (if pipe > 0 { va < ta } else { vb < tb }) {
+                    pipe = 0;
+                }
                 let mut dst = dst;
                 let mut free = self.cap(world, dst).saturating_sub(self.vol(dst)) as i32;
                 let mut share = 4;
@@ -1668,10 +1719,13 @@ impl Water {
                     // Water does not give: what is pushed into a full cell
                     // under an open column lifts the top of that column, as
                     // far as the level it is pushed from.
-                    let head = self.column_level(world, src, &mut col);
+                    let (head, head_y) = self.column_head(world, src, &mut col);
                     let mut top = dst;
                     let mut room = 0;
-                    for _ in 0..64 {
+                    // (64 cells up at most, of which those gone over
+                    // before in this pass are not looked at again)
+                    top.y = lifted.get(&dst).copied().unwrap_or(dst.y);
+                    for _ in top.y - dst.y..64 {
                         room = i32::from(self.cap(world, top).saturating_sub(self.vol(top))) - inflow.get(&top).copied().unwrap_or(0);
                         let up = top + IVec3::Y;
                         if room > 0 || self.face(world, top, IVec3::Y) == 0 || self.cap(world, up) == 0 {
@@ -1679,12 +1733,24 @@ impl Water {
                         }
                         top = up;
                     }
+                    for y in dst.y..top.y {
+                        lifted.insert(IVec3::new(dst.x, y, dst.z), top.y);
+                    }
                     if top != dst && room > 0 && self.level(world, top, self.vol(top)) < head {
                         // Every layer of the column is pushed by the same
                         // head. Only the flux that builds up face by face
                         // is stable over that depth.
                         amount = amount.min((pipe / FLUX_ONE * want.signum()).max(0));
                         dst = top;
+                        // The head it is pushed by is the top of its own
+                        // column: that is the water that goes. Taken out
+                        // of the full cell under it, it would leave a gap
+                        // with no level in the middle of the water, and
+                        // the water round the gap would never come to rest.
+                        if self.level_tops {
+                            src.y = head_y;
+                            vs = self.vol(src);
+                        }
                         free = self.cap(world, dst).saturating_sub(self.vol(dst)) as i32;
                         // the layers under it come in together
                         share = 2;
@@ -1932,6 +1998,12 @@ impl Water {
                 Some(c) => c.iter().fold(1 << 11, |code, &l| (code << 5) | (((l + 8).div_euclid(16) - w.y * n).clamp(-1, n + 1) + 1) as u32),
                 None => rows_lo as u32 | (rows_hi as u32) << 8,
             };
+            let (c, i) = Self::chunk_of(w);
+            let ch = self.chunks.entry(c).or_insert_with(WChunk::new);
+            if ch.shown[i] == code {
+                continue;
+            }
+            ch.shown[i] = code;
             let tall: Vec<i32> = slope.map_or(vec![], |c| {
                 let mut tall = Vec::with_capacity((n * n) as usize);
                 for z in 0..n {
@@ -1943,12 +2015,6 @@ impl Water {
                 }
                 tall
             });
-            let (c, i) = Self::chunk_of(w);
-            let ch = self.chunks.entry(c).or_insert_with(WChunk::new);
-            if ch.shown[i] == code {
-                continue;
-            }
-            ch.shown[i] = code;
             for k in 0..8 {
                 let p = w * 2 + sub(k);
                 if !open(world, p) {
