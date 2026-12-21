@@ -258,12 +258,26 @@ pub const UNIFORM_BIT: u32 = 0x8000_0000;
 /// origin), and 64-entry pages of brick entries for the groups that need them.
 pub const GROUP: i32 = 4;
 const PAGE: usize = (GROUP * GROUP * GROUP) as usize;
+/// Words in front of a page's entries that say which of them are not empty,
+/// a bit a brick (see [`page_bit`]): a ray crosses the group's empty bricks,
+/// alone or eight at a time, without reading an entry.
+const PAGE_MASK: usize = 2;
+
+/// Word and bit of a page's slot `k` (`x + 4y + 16z`) in its mask: bit
+/// `x + 8y + 4(z & 1)` of word `z / 2`, so that the eight bricks of an even
+/// 2x2x2 cube are the bits 0x3333 of one word, shifted.
+#[inline]
+fn page_bit(k: usize) -> (usize, u32) {
+    let (x, y, z) = (k % 4, k / 4 % 4, k / 16);
+    (z / 2, 1 << (x + 8 * y + 4 * (z % 2)))
+}
 
 /// Group table entry encoding:
 /// * `0`                  → all bricks of the group are empty (rays skip it)
 /// * `UNIFORM | mat`      → all bricks are uniform `mat` (deep stone, open water)
 /// * otherwise `offset+1` → a page of 64 brick entries at word `offset` of the
-///   pool, brick `(x, y, z)` of the group at `x + 4y + 16z`.
+///   pool, brick `(x, y, z)` of the group at `x + 4y + 16z`, and just before
+///   it the mask of those that are not empty ([`PAGE_MASK`]).
 #[inline]
 fn is_page(g: u32) -> bool {
     g != 0 && g & UNIFORM_BIT == 0
@@ -663,9 +677,17 @@ impl GpuGrid {
         (l.x + l.y * self.dims.x + l.z * self.dims.x * self.dims.y) as u32
     }
 
+    /// Store a page and point group `gi` at it. Returns the pool offset of
+    /// its words (the mask comes first) and whether the pool grew.
     fn place_page(&mut self, gi: usize, page: &[u32; PAGE]) -> (u32, bool) {
-        let (off, grew) = self.alloc_words(page);
-        self.groups[gi] = off + 1;
+        let mut words = [0u32; PAGE_MASK + PAGE];
+        words[PAGE_MASK..].copy_from_slice(page);
+        for (k, _) in page.iter().enumerate().filter(|e| *e.1 != 0) {
+            let (w, bit) = page_bit(k);
+            words[w] |= bit;
+        }
+        let (off, grew) = self.alloc_words(&words);
+        self.groups[gi] = off + PAGE_MASK as u32 + 1;
         self.pages += 1;
         (off, grew)
     }
@@ -723,7 +745,7 @@ impl GpuGrid {
 
     /// Index memory: group table + pages, bytes.
     pub fn index_bytes(&self) -> usize {
-        self.groups.len() * 4 + self.pages * PAGE * 4
+        self.groups.len() * 4 + self.pages * (PAGE_MASK + PAGE) * 4
     }
 
     pub fn page_count(&self) -> usize {
@@ -1182,10 +1204,16 @@ impl GpuGrid {
             if self.pool[off + k] != entry {
                 self.pool[off + k] = entry;
                 up.pool_ranges.push((off as u32 + k as u32, 1));
+                let (w, bit) = page_bit(k);
+                let word = &mut self.pool[off - PAGE_MASK + w];
+                if (*word & bit != 0) != (entry != 0) {
+                    *word ^= bit;
+                    up.pool_ranges.push(((off - PAGE_MASK + w) as u32, 1));
+                }
             }
             if !is_page(entry) {
                 if let Some(u) = self.page_uniform(gi, off) {
-                    self.free.entry(PAGE as u32).or_default().push(off as u32);
+                    self.free.entry((PAGE_MASK + PAGE) as u32).or_default().push((off - PAGE_MASK) as u32);
                     self.pages -= 1;
                     self.groups[gi] = u;
                     up.index_entries.push((gi as u32, u));
@@ -1196,8 +1224,8 @@ impl GpuGrid {
             page[k] = entry;
             let (off, grew) = self.place_page(gi, &page);
             up.pool_grew |= grew;
-            up.pool_ranges.push((off, PAGE as u32));
-            up.index_entries.push((gi as u32, off + 1));
+            up.pool_ranges.push((off, (PAGE_MASK + PAGE) as u32));
+            up.index_entries.push((gi as u32, self.groups[gi]));
         }
     }
 
@@ -1675,6 +1703,15 @@ mod tests {
             let up = g.update(&w, &dirty);
             for &(gi, e) in &up.index_entries {
                 assert_eq!(g.groups[gi as usize], e);
+            }
+            // the words in front of a page say which of its bricks hold
+            // anything, whatever was put in, taken out or uploaded
+            for &e in g.groups.iter().filter(|e| is_page(**e)) {
+                let page = e as usize - 1;
+                for k in 0..PAGE {
+                    let (word, bit) = page_bit(k);
+                    assert_eq!(g.pool[page - PAGE_MASK + word] & bit != 0, g.pool[page + k] != 0, "brick {k} of a page after edit {i}");
+                }
             }
         }
         let fresh = GpuGrid::from_world(&w, IVec3::ZERO, dims);

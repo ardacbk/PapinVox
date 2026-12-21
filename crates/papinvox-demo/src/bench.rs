@@ -4,7 +4,11 @@
 use super::*;
 
 /// Fixed camera path benchmark at 1920x1080: `papinvox-demo --bench`.
-pub(crate) fn bench() {
+pub(crate) fn bench(landscape: GenParams) {
+    if std::env::var("VOX_BENCH_ROWS").as_deref() == Ok("ground") {
+        bench_ground(&mut App::with_params_cached(landscape));
+        return;
+    }
     let mut app = App::new();
     if std::env::var("VOX_BENCH_ROWS").as_deref() == Ok("recenter") {
         bench_recenter(&mut app);
@@ -314,6 +318,74 @@ profile,frame,ms,gpu_trace_ms,gpu_particles_ms,gpu_taa_ms,gpu_blit_ms,gpu_before
         Ok(_) => println!("raw frame times: {csv_path}"),
         Err(e) => eprintln!("cannot write the csv: {e}"),
     }
+}
+
+/// What a walker sees: at eye height at three places of the landscape given
+/// on the command line and once from a height over the far land, a full turn
+/// at each while walking on. The frames are the same in every run, so stills
+/// (`VOX_BENCH_SHOTS`) of two builds can be compared pixel by pixel.
+fn bench_ground(app: &mut App) {
+    let m = Engine::cells_per_metre();
+    app.e.wait_lod();
+    let mut off = papinvox_app::Offscreen::new(&mut app.e, (1920, 1080), &Config { auto_scale: false, ..Config::default() }).expect("benchmark device");
+    let view = off.texture().create_view(&Default::default());
+    let shots_dir = std::env::var("VOX_BENCH_SHOTS").ok();
+    if let Some(d) = &shots_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+    println!("ground: {} | source {} | voxel {} cm", app.e.gpu_info.adapter, source_id(), papinvox_core::voxel_size_m() * 100.0);
+    let start = app.e.camera.clone();
+    let mut all: Vec<(f64, papinvox_render::PassTimes)> = Vec::new();
+    let mut frame = 0;
+    for (name, dx, dz, up) in [("landing", 0.0, 0.0, 0.0), ("east", 32.0, 9.0, 0.0), ("south", -8.0, 34.0, 0.0), ("height", 0.0, 0.0, 14.0)] {
+        app.e.walk_at(start.pos.x + dx * m, start.pos.z + dz * m);
+        let eye = app.e.camera.pos + Vec3::Y * up * m;
+        app.e.fly();
+        // the far land follows from another thread: every run with all of it
+        app.e.wait_lod();
+        let mut spot = Vec::new();
+        for f in -60i32..120 {
+            let turn = f.max(0) as f32 / 120.0;
+            app.e.camera = start.clone();
+            app.e.camera.yaw = start.yaw + turn * std::f32::consts::TAU;
+            app.e.camera.pitch = -0.12;
+            app.e.camera.pos = eye + Vec3::new(start.yaw.cos(), 0.0, start.yaw.sin()) * (turn * 2.0 * m);
+            let t = Instant::now();
+            off.gfx.draw(&mut app.e, 1.0, 1.0 / 60.0, frame, &view);
+            off.gfx.device.poll(wgpu::Maintain::Wait);
+            frame += 1;
+            if f >= 0 {
+                spot.push((t.elapsed().as_secs_f64() * 1e3, off.gfx.renderer.pass_times(&off.gfx.device).unwrap_or_default()));
+            }
+            if let Some(d) = shots_dir.as_ref().filter(|_| f >= 0 && f % 40 == 20) {
+                let _ = crate::offline::write_bmp(&format!("{d}/{name}-{f:03}.bmp"), 1920, 1080, &off.read_rgba());
+            }
+        }
+        ground_line(name, &spot);
+        all.append(&mut spot);
+    }
+    ground_line("all", &all);
+}
+
+fn ground_line(name: &str, frames: &[(f64, papinvox_render::PassTimes)]) {
+    let mut ms: Vec<f64> = frames.iter().map(|f| f.0).collect();
+    ms.sort_by(f64::total_cmp);
+    let pct = |p: f64| ms[((ms.len() - 1) as f64 * p) as usize];
+    let mean = |f: &dyn Fn(&papinvox_render::PassTimes) -> f64| frames.iter().map(|x| f(&x.1)).sum::<f64>() / frames.len() as f64;
+    println!(
+        "  {name:>8}: median {:.2} p95 {:.2} max {:.2} ms | GPU {:.2} = before {:.2} primary {:.2} shading {:.2} after {:.2} particles {:.2} TAA {:.2} blit {:.2}",
+        pct(0.5),
+        pct(0.95),
+        pct(1.0),
+        mean(&|t| t.total()),
+        mean(&|t| t.before.unwrap_or(0.0)),
+        mean(&|t| t.primary.unwrap_or(0.0)),
+        mean(&|t| t.shading.unwrap_or(0.0)),
+        mean(&|t| t.after.unwrap_or(0.0)),
+        mean(&|t| t.particles),
+        mean(&|t| t.taa),
+        mean(&|t| t.blit)
+    );
 }
 
 /// Cross the streaming threshold once at cruising speed, drawing through

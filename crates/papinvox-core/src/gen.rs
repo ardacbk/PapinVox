@@ -9,7 +9,7 @@ use crate::rng::{fbm, hash2};
 use crate::world::{Brick, Chunk, EditShape, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use glam::{IVec2, IVec3};
 
-pub const GENERATOR_VERSION: u32 = 12; // v12: optional caves ([`GenParams::caves`]), stored in saves, other cells unchanged. v11: Silver Vale. v10: Wildwood. v9: Ember Gorge, earlier scenes unchanged; v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
+pub const GENERATOR_VERSION: u32 = 13; // v13: the Alpine scene, other cells unchanged. v12: optional caves ([`GenParams::caves`]), stored in saves, other cells unchanged. v11: Silver Vale. v10: Wildwood. v9: Ember Gorge, earlier scenes unchanged; v8: optional highlands, all v7 scenes unchanged; v7: broad-leaved forest trees 8-11 m tall with hundreds of flat lobed leaf clusters on bark twigs, lime leaves; v6: leaf masses with lobes and bays instead of balls; v5: old plane trees (some hollow) and willows by the water; v4: the stream's course, width and banks from the seed, warped hills, maples by growth form; v3: flora
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -47,6 +47,8 @@ pub enum Scene {
     Wildwood,
     /// Rolling woodland with sheltered building sites and snowy uplands.
     Vale,
+    /// A wooded valley among high, snow-capped mountains (`alpine.rs`).
+    Alpine,
     /// The acceptance scene: a reservoir dammed off from a channel that
     /// leads to an empty basin, with a plank walkway on a single post.
     Acceptance,
@@ -217,12 +219,18 @@ impl Scene {
     /// Whether the scene's ground can hold caves ([`GenParams::caves`]):
     /// the landscapes, not the made scenes.
     pub fn has_caves(self) -> bool {
-        matches!(self, Self::Landscape | Self::Highlands | Self::Gorge | Self::Wildwood | Self::Vale)
+        matches!(self, Self::Landscape | Self::Highlands | Self::Gorge | Self::Wildwood | Self::Vale | Self::Alpine)
     }
 
     /// Scenes sharing the woodland river, vegetation and rock rules.
     pub fn woodland(self) -> bool {
-        matches!(self, Self::Wildwood | Self::Vale)
+        matches!(self, Self::Wildwood | Self::Vale | Self::Alpine)
+    }
+
+    /// Scenes that begin on the broad meadow terraces by a stream
+    /// ([`vale_landing`]).
+    pub fn meadows(self) -> bool {
+        matches!(self, Self::Vale | Self::Alpine)
     }
 
     pub fn id(self) -> u8 {
@@ -237,6 +245,7 @@ impl Scene {
             Scene::Gorge => 7,
             Scene::Wildwood => 8,
             Scene::Vale => 9,
+            Scene::Alpine => 10,
             Scene::Custom { slot } => 64 + slot.min(63),
         }
     }
@@ -252,6 +261,7 @@ impl Scene {
             7 => Some(Scene::Gorge),
             8 => Some(Scene::Wildwood),
             9 => Some(Scene::Vale),
+            10 => Some(Scene::Alpine),
             64..=127 => Some(Scene::Custom { slot: id - 64 }),
             _ => None,
         }
@@ -375,12 +385,20 @@ pub fn stream_center_z(p: &GenParams, x: f32) -> f32 {
     (z.clamp(size_z * 0.5 - margin, size_z * 0.5 + margin) + far_meander(p, x)) * r
 }
 
-/// Centre of the first buildable terrace in Silver Vale, in cells.
+/// Centre of the first buildable terrace of the meadow scenes
+/// ([`Scene::meadows`]), in cells.
 /// The four 2 m floor tiles around this grid intersection sit level.
 pub fn vale_landing(p: &GenParams) -> IVec3 {
     let x = 180 * p.res;
     let z = (stream_center_z(p, x as f32) / p.res as f32 - 76.) / 20.;
     IVec3::new(x, p.wl() + 9 * p.res, z.round() as i32 * 20 * p.res)
+}
+
+/// The middle of the valley the stream winds in: its course without the
+/// small bends, 10 cm units at `x` in cells.
+pub(crate) fn valley_center_z(p: &GenParams, x: f32) -> f32 {
+    let r = p.res as f32;
+    (p.chunks.z * CHUNK) as f32 / r * 0.5 + far_meander(p, x / r)
 }
 
 /// Beyond the world's ends (the distant land, see [`crate::far`]) the
@@ -519,7 +537,7 @@ fn woodland_cell(p: &GenParams, grid: &[f32], side: usize, i: usize) -> (i32, Ma
 
 /// Terrain height (number of solid cells in the column) and top material.
 pub fn column(p: &GenParams, x: i32, z: i32) -> (i32, MaterialId) {
-    if p.scene == Scene::Vale && p.res > 1 {
+    if p.scene.meadows() && p.res > 1 {
         return woodland_cell(p, &vale_grid(p, IVec2::new(x - 1, z - 1), 3), 3, 4);
     }
     column_at(p, x, z, &stream_at(p, x))
@@ -568,7 +586,7 @@ pub(crate) fn relief(p: &GenParams, fx: f32, fz: f32, st: &StreamAt) -> f32 {
     } else {
         ((fbm(p.seed ^ 0xD1, fx / 90.0, fz / 90.0, 2) - 0.5) * 70.0, (fbm(p.seed ^ 0xD2, fx / 90.0, fz / 90.0, 2) - 0.5) * 70.0)
     };
-    if p.scene == Scene::Vale {
+    if p.scene.meadows() {
         // Broad folds leave long, gently pitched meadows between the hills.
         // The stream cuts through them with a shallow, asymmetric floodplain.
         let ease = |v: f32| {
@@ -718,7 +736,7 @@ fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
     let side = (CHUNK + 2) as usize;
     let streams: Vec<StreamAt> = if wild { vec![] } else { (0..CHUNK).map(|lx| stream_at(p, cx * CHUNK + lx)).collect() };
     let origin = IVec2::new(cx, cz) * CHUNK - IVec2::ONE;
-    let grid = if p.scene == Scene::Vale {
+    let grid = if p.scene.meadows() {
         vale_grid(p, origin, side)
     } else if wild {
         height_grid(p, origin, side, 1, 1. / p.res as f32, 0., |x, z, st| relief(p, x, z, st))
@@ -1190,7 +1208,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
         });
         return Some(coords.iter().copied().zip(chunks).collect());
     }
-    if !matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood | Scene::Vale) {
+    if !matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood | Scene::Vale | Scene::Alpine) {
         return None;
     }
     let flora = p.trees.then(|| landscape_flora(p));

@@ -26,6 +26,7 @@ mod renderer;
 mod ripples;
 mod settings;
 mod sky;
+mod surfaces;
 mod taa;
 mod timer;
 pub mod ui;
@@ -125,7 +126,8 @@ pub struct Params {
     /// there is glass about, plus 2 for polished surfaces.
     pub lights_o: [f32; 4],
     /// Coarse levels (`papinvox_core::lod`): x = how many are drawn, y = 1
-    /// when the first is the far land in fine cells around the eye.
+    /// when the first is the far land in fine cells around the eye, z = the
+    /// epoch of the kept densities, w = of the kept places (`surfaces`).
     pub lod_head: [i32; 4],
     /// x = how many pixels a level's cell spans where the next coarser
     /// level takes over (1: a cell is a pixel).

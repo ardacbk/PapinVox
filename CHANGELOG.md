@@ -8,6 +8,11 @@ until then, anything may change between commits.
 
 ### Added
 
+- `Scene::Alpine` (`--scene alpine`, the demo's default): snow-capped
+  mountains with gullied slopes round a wooded valley. Generator v13.
+  Earlier landscapes keep their cells and saves.
+- `papinvox-demo --vista DIR` takes stills of the near and far country
+  from chosen places (`--views "name:east,south,up,yaw,pitch ..."`).
 - Springs, sliders and motor drives (`Engine::drive`). Motors can
   reverse or brake under a force or torque limit. `Joint::load` reports
   the mean reaction force. A point grip accounts for the full inertia
@@ -122,6 +127,16 @@ until then, anything may change between commits.
   simulation with 250 to 4000 small loose pieces.
 
 ### Changed
+
+- The demo starts at 1.25 cm voxels. `--res 4` keeps 2.5 cm.
+- Rays walk the fine grid and all coarse levels in one loop, cross empty
+  bricks by a mask in front of each index page, and reuse the light worked
+  out for places that have not changed. At 1.25 cm and 1920 x 1080 the
+  ground benchmark went from 19.9 to 18.0 ms a frame (p95 24.7 to 21.7).
+- Distant crowns keep their outline. One leaf cell in eight no longer
+  fills the coarser cell, so trees stop growing with distance. The air is
+  clearer and bluer, clouds stand at 560 m with lighter undersides, and
+  leaves, needles, grass and earth have calmer colours.
 
 - Falling water costs less while it moves exactly as before. What the
   parcels in the air meet and where they will land is worked out on

@@ -1,7 +1,8 @@
 # The demo
 
-The demo opens on foot in Silver Vale. Follow the stream through rolling
-meadows, find a clearing for a house or head east to the snow belt.
+The demo opens on foot in the High Alps, a wooded valley among snow-capped
+mountains. Follow the stream through the meadows, find a clearing for a
+house or climb a ridge. Silver Vale, with its snow belt, is `--scene vale`.
 Wildwood and its rock towers are available with `--scene wildwood`. Chop through a trunk
 above its roots to fell a tree. Its branches take the impact
 while the leaves give way.
@@ -87,7 +88,7 @@ by worlds at the same resolution. Replacing a model needs a second click.
 World saves keep the player pose, belt, field settings, return point and
 boat seat. A temporary clipboard is separate from the save.
 
-The default voxel is 2.5 cm. Saves are separate per resolution. Use `--res 8` to reopen 1.25 cm worlds. Other options include `--res 1` (10 cm) and `--res 2` (5 cm); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. New installations start at native resolution. Use `--native` to override a saved scale on startup. Auto in Display targets 60 FPS and keeps at least 75% of each dimension. A lower fixed scale remains available. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics uses 10 cm colliders. Water groups 10 cm subcells into 20 cm flow cells. Use the startup example to time generation locally.
+The default voxel is 1.25 cm. Saves are separate per resolution. Use `--res 4` to reopen 2.5 cm worlds. Other options include `--res 1` (10 cm) and `--res 2` (5 cm); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. New installations start at native resolution. Use `--native` to override a saved scale on startup. Auto in Display targets 60 FPS and keeps at least 75% of each dimension. A lower fixed scale remains available. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics uses 10 cm colliders. Water groups 10 cm subcells into 20 cm flow cells. Use the startup example to time generation locally.
 
 ## Exploring and building
 
@@ -119,7 +120,8 @@ cannot be undone.
 Choose a landscape and seed from the terminal.
 
 ```sh
-cargo run --release -p papinvox-demo -- --scene vale --seed 42
+cargo run --release -p papinvox-demo -- --scene alpine --seed 42
+cargo run --release -p papinvox-demo -- --scene vale
 cargo run --release -p papinvox-demo -- --scene wildwood
 cargo run --release -p papinvox-demo -- --scene highlands --seed 42
 cargo run --release -p papinvox-demo -- --scene gorge
@@ -222,6 +224,7 @@ cargo run --release -p papinvox-demo -- --play                        # fixed-sc
                                                                       # (--record DIR also writes every third frame; VOX_SHAFTS=0 / VOX_BLOOM=0 run it without light shafts / bloom)
                                                                       # (VOX_BENCH_ROWS="near water,full" runs only matching rows)
 cargo run --release -p papinvox-demo -- --shot shots                  # render the screenshot set offscreen
+cargo run --release -p papinvox-demo -- --vista vista                # stills of the near and far country (--views "name:east,south,up,yaw,pitch ...", metres from the start)
 cargo run --release -p papinvox-demo -- --surface-shot shots          # close views of stone, dirt, sandstone and bricks with their GPU time (--looks FILE as below)
 cargo run --release -p papinvox-demo -- --material-shot shots         # every solid material as a rough block, four to a picture (--looks FILE tries other recipes)
                                                                       # (VOX_SHOTS=flora renders only the overview and the plant close-ups)

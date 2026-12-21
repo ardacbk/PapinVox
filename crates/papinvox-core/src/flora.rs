@@ -860,9 +860,10 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
     // woodland where this is high, meadow where it is low (22 m features)
     let forest = |x: f32, z: f32| fbm(p.seed ^ 0xF0E5, x / 220.0, z / 220.0, 3);
     let wild = p.scene.woodland();
+    let alpine = p.scene == crate::gen::Scene::Alpine;
     let start = 174 * r;
     let bank = crate::gen::stream_center_z(p, start as f32) as i32 - 49 * r;
-    let clearing = (p.scene == crate::gen::Scene::Vale).then(|| crate::gen::vale_landing(p));
+    let clearing = p.scene.meadows().then(|| crate::gen::vale_landing(p));
     let blocked = |x: i32, z: i32, margin: i32| {
         // Leave room at the river landing while keeping a ragged verge.
         let landing = if let Some(pad) = clearing {
@@ -963,7 +964,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let (x, z, mut rng, own) = slot(0x7EE5, gx, gz, g);
             b.begin(own);
             let f = forest(x, z);
-            let density = if p.scene == crate::gen::Scene::Vale {
+            let density = if p.scene.meadows() {
                 vale_density(f)
             } else if wild {
                 0.44 + 0.54 * smoothstep(0.26, 0.57, f)
@@ -989,7 +990,13 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             let high = ground as f32 / rf > 165.0;
             // mostly broad crowns in red, orange, lime and green; birch
             // groves, a few pines and blossoming cherries between them
-            let k = if wild && rng.f32() < 0.38 {
+            let k = if alpine {
+                match rng.f32() {
+                    v if v < 0.54 => 1,
+                    v if v < 0.61 => 2,
+                    _ => 0,
+                }
+            } else if wild && rng.f32() < 0.38 {
                 if kind < 0.41 {
                     2
                 } else {
@@ -1058,7 +1065,13 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
             match k {
                 0 => {
                     let pick = rng.f32();
-                    let leaf = if (wild || p.scene == crate::gen::Scene::Gorge) && pick < 0.38 {
+                    let leaf = if alpine {
+                        if pick < 0.95 {
+                            LEAVES
+                        } else {
+                            LEAVES_LIME
+                        }
+                    } else if (wild || p.scene == crate::gen::Scene::Gorge) && pick < 0.38 {
                         LEAVES_COPPER
                     } else if pick < 0.4 {
                         LEAVES_LIME
@@ -1796,6 +1809,8 @@ pub(crate) enum FarSpecies {
     Lime,
     /// Narrow crowns that fit the closer spacing in Wildwood.
     Woodland,
+    /// The same in summer green.
+    Summer,
 }
 
 /// The original distant tree models, prewarmed for older landscapes.
@@ -1849,6 +1864,10 @@ fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
         FarSpecies::Woodland => {
             let leaf = [LEAVES_LIME, LEAVES_COPPER, LEAVES_AUTUMN, LEAVES][(v % 4) as usize];
             broadleaf(&mut b, &mut rng, base, leaf, 0.75, MapleForm::Upright, 1.8);
+        }
+        FarSpecies::Summer => {
+            let leaf = if v == 3 { LEAVES_LIME } else { LEAVES };
+            broadleaf(&mut b, &mut rng, base, leaf, 0.6 + 0.1 * v as f32, MapleForm::Upright, 1.8 + 0.12 * v as f32);
         }
         FarSpecies::Pine => pine(&mut b, &mut rng, base, woods),
         FarSpecies::Birch => birch(&mut b, &mut rng, base, woods),
@@ -2161,7 +2180,9 @@ pub fn prepare_far_trees(res: i32) {
 /// Warm only the variants that can actually appear in this landscape.
 /// Woodland uses a different crown and never samples the four broad forms.
 pub fn prepare_scene_trees(scene: crate::gen::Scene, res: i32) {
-    if scene.woodland() {
+    if scene == crate::gen::Scene::Alpine {
+        prepare_species(res, &[FarSpecies::Summer, FarSpecies::Pine, FarSpecies::Birch]);
+    } else if scene.woodland() {
         prepare_species(res, &[FarSpecies::Woodland, FarSpecies::Pine, FarSpecies::Birch]);
     } else {
         prepare_far_trees(res);

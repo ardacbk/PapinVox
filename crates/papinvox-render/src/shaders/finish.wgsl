@@ -87,17 +87,13 @@ fn next_pane(o: vec3<f32>, d: vec3<f32>, from_t: f32, t_end: f32, max_steps: u32
     r.body = -1;
     let q = o + d * from_t;
     let reach = max(camera_reach() - from_t, 1.0);
-    let near = max(3.0 * f32(max(P.resolution.w, 1u)) - from_t, 0.0);
+    let near = max(3.0 * f32(max(P.resolution.w, 1u)) - from_t, 0.001);
     pass_glass = false;
-    lod_sway = true;
     let left = t_end - from_t;
     let bh = trace_bodies(q, d, max_steps, left, false);
     let stop_at = select(left, bh.h.t, bh.hit);
     var land: LodHit;
-    skip_air = true;
     land = trace_landscape(q, d, reach, max_steps, near, stop_at);
-    skip_air = false;
-    lod_sway = false;
     pass_glass = true;
     if (land.h.hit && land.h.t < stop_at) {
         if (!is_glass(land.h.mat)) { return r; }

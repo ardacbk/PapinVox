@@ -13,6 +13,7 @@
 //!
 //! The renderer and walking collision both regenerate it from the seed.
 
+use crate::alpine;
 use crate::flora::{far_tree, FarSpecies, FarTree, FAR_VARIANTS};
 use crate::gen::{relief, small_world, stream_at_f, GenParams, Scene, StreamAt};
 use crate::lod::FarTerrain;
@@ -153,7 +154,7 @@ pub struct FarLand {
     /// The world's size in 10 cm units (x, z).
     size: Vec2,
     /// Local slots avoid the global cache lock for every overlapping tree.
-    models: [[OnceLock<Arc<FarTree>>; FAR_VARIANTS as usize]; FarSpecies::Woodland as usize + 1],
+    models: [[OnceLock<Arc<FarTree>>; FAR_VARIANTS as usize]; FarSpecies::Summer as usize + 1],
 }
 
 impl FarLand {
@@ -161,11 +162,8 @@ impl FarLand {
     /// for test-sized landscapes.
     pub fn new(p: &GenParams) -> Option<Self> {
         let size = p.size();
-        (matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood | Scene::Vale) && !small_world(p)).then(|| Self {
-            p: p.clone(),
-            models: Default::default(),
-            size: Vec2::new(size.x as f32, size.z as f32) / p.res as f32,
-        })
+        (matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood | Scene::Vale | Scene::Alpine) && !small_world(p))
+            .then(|| Self { p: p.clone(), models: Default::default(), size: Vec2::new(size.x as f32, size.z as f32) / p.res as f32 })
     }
 
     /// How far (x, z) is outside the world.
@@ -209,6 +207,14 @@ impl FarLand {
         // the stream keeps its valley: the lift fades in over 60 m from its banks
         let across = (z - st.zc).abs() * st.across;
         let bank = st.bank_lo.max(st.bank_hi);
+        if self.p.scene == Scene::Alpine {
+            // A broad valley floor, so the river keeps room between the
+            // walls. The river's own small bends must not reach the slopes:
+            // there they would cut a row of furrows all the way up.
+            let middle = crate::gen::valley_center_z(&self.p, x * self.p.res as f32);
+            let floor = smoothstep(130.0, 3200.0, (z - middle).abs());
+            return base + alpine::lift(self.p.seed, x, z, self.size * 0.5) * ramp * floor;
+        }
         let open = smoothstep(bank, bank + 600.0, across);
         if self.p.scene.woodland() {
             // Keep the forest floor and pools. Only positive uplifts add
@@ -228,7 +234,7 @@ impl FarLand {
     /// Height of the terrain in fine cells under a world-space position.
     pub fn ground_y(&self, x: f32, z: f32) -> f32 {
         let res = self.p.res as f32;
-        if self.p.scene == Scene::Vale && self.p.res > 1 {
+        if self.p.scene.meadows() && self.p.res > 1 {
             let o = Vec2::new(x, z).floor().as_ivec2();
             let h = crate::gen::height_grid(&self.p, o, 1, self.p.res, 1. / res, 0., |x, z, st| self.height(x, z, st));
             return (h[0] * res).round().max(1.);
@@ -265,8 +271,25 @@ impl FarLand {
         }
         let next = if self.p.scene.woodland() { self.stream(x + 15.0) } else { st };
         let slope = (self.height(x + 15.0, z, &next) - y).abs().max((self.height(x, z + 15.0, &st) - y).abs()) / 15.0;
-        if slope > 0.75 {
+        let alpine = self.p.scene == Scene::Alpine;
+        if slope > if alpine { 0.55 + 0.6 * unit(hash2(h, 5, 0)) } else { 0.75 } {
             return None;
+        }
+        if alpine {
+            // conifers everywhere, alone near the tree line; broad crowns
+            // fill the valleys
+            let pick = unit(hash2(h, 3, 0));
+            let pines = 0.54 + 0.46 * smoothstep(300.0, 950.0, y) + 0.3 * (value_noise(s ^ 0x1EAF, x / 720.0, z / 720.0) - 0.5);
+            let species = if pick < pines {
+                FarSpecies::Pine
+            } else if pick > 0.97 {
+                FarSpecies::Birch
+            } else {
+                FarSpecies::Summer
+            };
+            // (variant 3 of the broad crowns is the lighter one: a few)
+            let seed = if species == FarSpecies::Summer && h % 4 == 3 && unit(hash2(h, 6, 0)) > 0.15 { h - 2 } else { h };
+            return Some(Tree { x, z, y, species, seed });
         }
         let stand = value_noise(s ^ 0x1EAF, x / 720.0, z / 720.0);
         let species = match kind(h, y, stand).2 {
@@ -284,6 +307,13 @@ impl FarLand {
     /// The share of squares with a tree at (x, z): loose woods and open
     /// country between them.
     fn woods(&self, x: f32, z: f32) -> f32 {
+        if self.p.scene == Scene::Alpine {
+            // closed woods with glades: the meadow's own density at the
+            // world's edge, thicker towards the slopes
+            let edge = crate::flora::vale_density(crate::rng::fbm(self.p.seed ^ 0xf0e5, x / 220., z / 220., 3));
+            let wide = 0.05 + 0.9 * smoothstep(0.34, 0.50, fbm_turned(self.p.seed ^ 0xA1B0, x / 1500.0, z / 1500.0, 4));
+            return edge + (wide - edge) * smoothstep(100.0, 1500.0, self.outside(x, z));
+        }
         if self.p.scene == Scene::Vale {
             return crate::flora::vale_density(crate::rng::fbm(self.p.seed ^ 0xf0e5, x / 220., z / 220., 3));
         }
@@ -296,7 +326,8 @@ impl FarLand {
     /// Can a tree grow on ground `y` high at (x, z)? Not in or by the water,
     /// not above the tree line.
     fn tree_ground(&self, x: f32, z: f32, y: f32) -> bool {
-        let line = TREE_LINE + (value_noise(self.p.seed ^ 0x7E1, x / 500.0, z / 500.0) - 0.5) * 300.0;
+        let line =
+            if self.p.scene == Scene::Alpine { alpine::TREE_LINE } else { TREE_LINE } + (value_noise(self.p.seed ^ 0x7E1, x / 500.0, z / 500.0) - 0.5) * 300.0;
         y >= self.p.water_level as f32 + 4.0 && y <= line
     }
 
@@ -321,7 +352,9 @@ impl FarLand {
         let slope = (around[0] - around[1]).abs().max((around[2] - around[3]).abs()) / (2.0 * cell);
         let cells = ((h / cell).round() as i32).max(1);
         let snowy = || h > SNOW_LINE - 200.0 && h > SNOW_LINE + (value_noise(s ^ 0x5A0, x / 600.0, z / 600.0) - 0.5) * 400.0;
-        let (top, sub) = if self.p.scene.woodland() {
+        let (top, sub) = if self.p.scene == Scene::Alpine {
+            self.alpine_ground(x, z, h, slope)
+        } else if self.p.scene.woodland() {
             if cells < (wl / cell).round() as i32 {
                 (SAND, SAND)
             } else if snowy() {
@@ -353,6 +386,39 @@ impl FarLand {
         let depth = if sub == SANDSTONE { 42.0 } else { 6.0 };
         let sub_lo = cells - 1 - ((depth / cell).ceil() as i32).max(1);
         Col { h: cells, top, sub, sub_lo }
+    }
+}
+
+impl FarLand {
+    /// What lies on a mountain side: the steeper, the barer. Turf in the
+    /// valleys, brown earth and scree on the slopes, rock where nothing
+    /// holds, and snow that begins lower where it can lie.
+    fn alpine_ground(&self, x: f32, z: f32, h: f32, slope: f32) -> (MaterialId, MaterialId) {
+        let s = self.p.seed;
+        let wl = self.p.water_level as f32;
+        if h < wl {
+            return (SAND, SAND);
+        }
+        let patch = value_noise(s ^ 0x5A0, x / 420.0, z / 420.0) - 0.5;
+        let fine = value_noise(s ^ 0x5A1, x / 61.0, z / 61.0) - 0.5;
+        // Snow clings to all but the steepest faces high up; its lower edge
+        // runs down the hollows and stops at the ribs.
+        if h > alpine::SNOW_LINE + (slope - 0.9) * 420.0 + patch * 460.0 + fine * 300.0 {
+            return if slope > 2.5 + 0.8 * fine { (STONE, STONE) } else { (SNOW, STONE) };
+        }
+        let high = smoothstep(alpine::TREE_LINE - 500.0, alpine::TREE_LINE + 250.0, h);
+        // bare rock higher up, earth on the slopes under it
+        if slope > 1.75 - 0.2 * high + 0.5 * fine + 0.7 * patch {
+            return (STONE, STONE);
+        }
+        let bare = slope + 0.45 * patch + 0.35 * fine + 0.4 * high;
+        // (the first slopes round the world keep its turf)
+        let turf = 0.80 + 0.5 * (1.0 - smoothstep(wl + 40.0, wl + 260.0, h));
+        if bare > turf {
+            (DIRT, STONE)
+        } else {
+            (GRASS, DIRT)
+        }
     }
 }
 
@@ -454,7 +520,7 @@ impl FarTerrain for FarLand {
         let fine = self.p.scene.woodland() && shift == 0;
         let centre = if fine { 0.0 } else { 0.5 };
         let step = if fine {
-            if self.p.scene == Scene::Vale {
+            if self.p.scene.meadows() {
                 self.p.res
             } else {
                 1
@@ -553,7 +619,7 @@ impl FarTerrain for FarLand {
         let (lo, hi) = (lo.as_vec2() / res, hi.as_vec2() / res);
         let far = [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)].iter().map(|c| self.outside(c.x, c.y)).fold(0.0, f32::max);
         let relief_max = if self.p.scene.woodland() { self.p.water_level as f32 + 132.0 } else { RELIEF_MAX };
-        let top = relief_max + smoothstep(RAMP.0, RAMP.1, far) * LIFT_MAX + TREE_MAX + 10.0;
+        let top = relief_max + smoothstep(RAMP.0, RAMP.1, far) * if self.p.scene == Scene::Alpine { alpine::LIFT_MAX } else { LIFT_MAX } + TREE_MAX + 10.0;
         (top * res).ceil() as i32
     }
 }
@@ -630,7 +696,7 @@ mod tests {
 
     #[test]
     fn woodland_continues_across_all_four_sides() {
-        for scene in [Scene::Wildwood, Scene::Vale] {
+        for scene in [Scene::Wildwood, Scene::Vale, Scene::Alpine] {
             let p = GenParams { scene, bridge: false, ..Default::default() };
             let land = FarLand::new(&p).unwrap();
             let end = p.size().x as f32;
@@ -721,8 +787,16 @@ mod tests {
     #[test]
     fn far_trees_fit_their_bounds_and_agree_across_levels() {
         for res in [1, 4] {
-            for species in [FarSpecies::Pine, FarSpecies::Birch, FarSpecies::Oak, FarSpecies::Maple, FarSpecies::Copper, FarSpecies::Lime, FarSpecies::Woodland]
-            {
+            for species in [
+                FarSpecies::Pine,
+                FarSpecies::Birch,
+                FarSpecies::Oak,
+                FarSpecies::Maple,
+                FarSpecies::Copper,
+                FarSpecies::Lime,
+                FarSpecies::Woodland,
+                FarSpecies::Summer,
+            ] {
                 for v in 0..FAR_VARIANTS {
                     let t = std::time::Instant::now();
                     let tree = far_tree(species, v, res);
@@ -746,6 +820,7 @@ mod tests {
                         FarSpecies::Maple => LEAVES_AUTUMN,
                         FarSpecies::Copper => LEAVES_COPPER,
                         FarSpecies::Lime => LEAVES_LIME,
+                        FarSpecies::Summer => [LEAVES, LEAVES, LEAVES, LEAVES_LIME][(v % 4) as usize],
                         FarSpecies::Woodland => [LEAVES_LIME, LEAVES_COPPER, LEAVES_AUTUMN, LEAVES][(v % 4) as usize],
                     };
                     // a crown at every level whose cells are under a quarter of the tree
@@ -753,6 +828,35 @@ mod tests {
                         assert!(count(lv, leaf) > 0, "{species:?} {v} at res {res}, level {k}: no leaves");
                     }
                     assert!(count(fine, leaf) > 1000, "{species:?}: {} leaves", count(fine, leaf));
+                }
+            }
+        }
+    }
+
+    /// The stream's small bends stay on the valley floor. Carried up the
+    /// slopes by the height's distance from the stream they cut a row of
+    /// furrows into every mountain side.
+    #[test]
+    fn valley_walls_do_not_repeat_the_streams_bends() {
+        let mut p = GenParams { scene: Scene::Alpine, bridge: false, ..GenParams::default() };
+        for seed in [1337, 7, 90210] {
+            p.seed = seed;
+            let far = FarLand::new(&p).unwrap();
+            let home = far.size * 0.5;
+            for x in (-9000..9000).step_by(150) {
+                let x = x as f32 + 0.5;
+                let st = far.stream(x);
+                for side in [-1.0, 1.0] {
+                    let z = crate::gen::valley_center_z(&p, x) + side * 1500.0;
+                    if far.outside(x, z) < RAMP.1 {
+                        continue;
+                    }
+                    // half way up the walls the lift is a fixed share of the
+                    // mountains, wherever the stream itself swings to
+                    let lift = far.height(x, z, &st) - relief(&p, x, z, &st);
+                    let whole = alpine::lift(seed, x, z, home);
+                    let share = smoothstep(130.0, 3200.0, 1500.0);
+                    assert!((lift - whole * share).abs() < 0.5, "seed {seed} at {x}, {z}: {lift} of {whole}");
                 }
             }
         }

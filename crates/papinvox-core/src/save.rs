@@ -646,6 +646,9 @@ fn header(i: &mut In, ver: u32) -> R<(GenParams, u64, Vec<u8>)> {
     p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
     // a world from before caves has none
     p.caves = ver >= 15 && i.u8()? != 0;
+    if gen_v < 13 && p.scene == crate::gen::Scene::Alpine {
+        return Err("the Alpine scene requires generator v13".into());
+    }
     if gen_v < 11 && p.scene == crate::gen::Scene::Vale {
         return Err("Silver Vale requires generator v11".into());
     }

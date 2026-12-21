@@ -712,6 +712,61 @@ mod tests {
         assert_eq!(differ, 0, "{differ} texels differ from a full trace");
     }
 
+    /// A sun ray that crosses the coarse land before it reaches the world's
+    /// own cells finds the same things there as one that starts among them.
+    #[test]
+    fn sun_rays_through_the_far_land_still_hit_the_world() {
+        use crate::{Camera, FrameSettings, Renderer};
+        use papinvox_core::lod::{Level, LevelSpec, Lod};
+        use papinvox_core::{material::ids, raycast::GpuGrid, world::World};
+        let Ok((device, queue, _)) = crate::probe::headless_device() else {
+            eprintln!("no GPU adapter for the sun map");
+            return;
+        };
+        let size = IVec3::splat(64);
+        let mut world = World::with_chunks(size / papinvox_core::world::CHUNK);
+        world.fill_box(IVec3::ZERO, IVec3::new(size.x, 8, size.z), ids::GRASS);
+        world.fill_box(IVec3::new(24, 8, 24), IVec3::new(32, 40, 32), ids::STONE);
+        let grid = GpuGrid::from_world(&world, IVec3::ZERO, size / papinvox_core::world::BRICK);
+        // two levels, with something in a corner that shades nothing
+        let levels = [1, 2]
+            .map(|shift| {
+                let spec = LevelSpec { shift, origin: IVec3::new(-64, 0, -64), dims: IVec3::new(192, 128, 192) };
+                let mut world = World::new();
+                world.fill_box(spec.origin, spec.origin + IVec3::splat(3), ids::STONE);
+                let grid = GpuGrid::from_world(&world, spec.origin / 8, spec.dims / 8);
+                Level { spec, world, grid }
+            })
+            .into();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun map test"),
+            size: wgpu::Extent3d { width: 64, height: 48, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let cam = Camera::look_at(Vec3::new(32., 30., 60.), Vec3::new(32., 8., 30.), 65.);
+        let settings = FrameSettings { sun_dir: Vec3::new(0.5, 0.7, 0.3).normalize(), lod: true, ..FrameSettings::default() };
+        let map = |lod: Option<&Lod>| {
+            let mut renderer = Renderer::new(&device, &queue, format, &grid, (64, 48));
+            renderer.set_lod(&device, &queue, lod);
+            renderer.render(&device, &queue, &view, &cam, 64. / 48., &settings, 0);
+            (renderer.reflect.map_last, read_map(&renderer.reflect, &device, &queue))
+        };
+        let (near, far) = (map(None), map(Some(&Lod { levels })));
+        assert_eq!(near.0, far.0, "the two maps look from the same place");
+        // (a ray that hits nothing leaves -1e30)
+        let hits = near.1.iter().filter(|t| t[0] > -1e29).count();
+        let lost = near.1.iter().zip(&far.1).filter(|(a, b)| a[0] > -1e29 && (a[0] - b[0]).abs() > 0.05).count();
+        assert!(hits > 1000, "{hits} texels hit anything");
+        assert_eq!(lost, 0, "of {hits} texels on the world, {lost} differ behind the far land");
+    }
+
     #[test]
     fn terrain_edits_cover_their_projected_texels_within_the_refresh_budget() {
         let n = SUN_MAP_N as i32;

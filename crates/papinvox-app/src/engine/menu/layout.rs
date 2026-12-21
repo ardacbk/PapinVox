@@ -224,6 +224,7 @@ impl Menu {
             Scene::Landscape => "River valley",
             Scene::Wildwood => "Wildwood",
             Scene::Vale => "Silver Vale",
+            Scene::Alpine => "High Alps",
             Scene::Gorge => "Ember gorge",
             Scene::Highlands => "Highlands",
             _ => "",

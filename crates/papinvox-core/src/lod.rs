@@ -292,7 +292,7 @@ fn majority(m: &[MaterialId], keep: impl Fn(MaterialId) -> bool) -> MaterialId {
 /// One coarse cell from its eight children (`x + 2y + 4z`):
 /// * half or more of them stop rays: solid, with the material most of the
 ///   children on top show (a meadow stays green over its dirt);
-/// * else any wood or leaves: that (thin trunks and twigs stay);
+/// * else two or more of wood and leaves: those (thin trunks stay);
 /// * else water where water and ground fill half of it (a lake keeps its
 ///   level and its shore);
 /// * else air (flowers and pebbles go, the ground does not grow a cell).
@@ -322,8 +322,14 @@ pub fn coarse_cell(m: [MaterialId; 8]) -> MaterialId {
         let top = majority(&tops, blocks_ray);
         return if top != AIR { top } else { majority(&m, blocks_ray) };
     }
-    if m.iter().any(|&x| thin(x)) {
-        return majority(&m, thin);
+    // One leaf or twig in eight is the gap between leaves: kept, a crown
+    // would grow by a cell at every level and stand far off as a solid ball.
+    // Trunks and posts run on through the cell above or beside.
+    let leaves = m.iter().filter(|&&x| is_foliage(x)).count();
+    let wood = m.iter().filter(|&&x| thin(x) && !is_foliage(x)).count();
+    if leaves + wood >= 2 {
+        // (twigs show through a crown only close by)
+        return if leaves * 2 >= wood { majority(&m, |x| thin(x) && is_foliage(x)) } else { majority(&m, |x| thin(x) && !is_foliage(x)) };
     }
     let water = m.iter().filter(|&&x| x == ids::WATER).count();
     if water > 0 && water + solid >= 4 {
@@ -715,9 +721,13 @@ mod tests {
         assert_eq!(coarse_cell([DIRT, DIRT, AIR, AIR, DIRT, DIRT, GRASS, AIR]), GRASS, "turf on a slope survives the dirt vote");
         // a single grass child is a bump, not ground
         assert_eq!(coarse_cell([GRASS, AIR, AIR, AIR, AIR, AIR, AIR, AIR]), AIR);
-        // a twig stays
-        assert_eq!(coarse_cell([AIR, AIR, AIR, LOG, AIR, AIR, AIR, AIR]), LOG);
-        assert_eq!(coarse_cell([AIR, LEAVES, AIR, AIR, AIR, AIR, AIR, AIR]), LEAVES);
+        // a trunk a cell wide stays, the end of a twig does not
+        assert_eq!(coarse_cell([AIR, LOG, AIR, LOG, AIR, AIR, AIR, AIR]), LOG);
+        assert_eq!(coarse_cell([AIR, AIR, AIR, LOG, AIR, AIR, AIR, AIR]), AIR);
+        assert_eq!(coarse_cell([LEAVES, LOG, AIR, LOG, AIR, AIR, AIR, AIR]), LEAVES);
+        // leaves keep the outline of a crown without widening it
+        assert_eq!(coarse_cell([AIR, LEAVES, AIR, AIR, LEAVES, AIR, AIR, AIR]), LEAVES);
+        assert_eq!(coarse_cell([AIR, LEAVES, AIR, AIR, AIR, AIR, AIR, AIR]), AIR);
         // a flower does not
         assert_eq!(coarse_cell([FLOWER_RED, AIR, AIR, AIR, AIR, AIR, AIR, AIR]), AIR);
         // the water's surface half way up a cell: water, not a raised lake

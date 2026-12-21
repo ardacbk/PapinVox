@@ -10,13 +10,13 @@ fn air_scatter(metres: f32, mid_height: f32) -> vec3<f32> {
     // The flakes occupy just the space near the eye. Beyond it the
     // suspended snow scatters daylight as a soft, cold haze.
     let veil = max(metres - 3.0, 0.0) * 0.007 * P.cam_up.w;
-    let depth = veil + max(metres - 10.0, 0.0) * mix(0.00036, 0.00110, low_air) * (1.0 + 1.6 * P.lights_f.w);
+    let depth = veil + max(metres - 10.0, 0.0) * mix(0.00016, 0.00046, low_air) * (1.0 + 1.6 * P.lights_f.w);
     return vec3<f32>(1.0) - exp(-depth * vec3<f32>(0.78, 0.98, 1.24));
 }
 
 fn air_colour(dir: vec3<f32>) -> vec3<f32> {
     let to_sun = max(dot(dir, P.sky_sun.xyz), 0.0);
-    let glow = to_sun * to_sun * to_sun * (1.0 - smoothstep(0.05, 0.70, P.sky_sun.y));
+    let glow = pow(to_sun, 7.0) * (1.0 - smoothstep(0.05, 0.70, P.sky_sun.y));
     let day = mix(vec3<f32>(0.49, 0.57, 0.64), vec3<f32>(0.91, 0.66, 0.39), glow);
     return mix(day, vec3<f32>(0.018, 0.026, 0.05), P.key_light.w);
 }

@@ -29,6 +29,10 @@ pub struct Renderer {
     /// Frames left in which points of the daylight look again for walls
     /// built or dug (only the land changing moves them).
     daylight_recheck: u32,
+    /// The densities around the bricks in view.
+    surfaces: surfaces::Surfaces,
+    /// What rays from cells of the land found.
+    places: surfaces::Places,
     frames: u32,
     trace_bgl: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
@@ -159,6 +163,8 @@ struct TraceSet {
     /// The camera rays' first pass (`main_hit`): what each pixel sees,
     /// shaded after by `full` or `fast`.
     hit: ScenePipelines,
+    /// The pixels `hit` left at a swaying leaf (trace.wgsl `main_leaf`).
+    leaf: ScenePipelines,
     /// The tiles' beams before `main_hit` (trace.wgsl `main_beam`).
     beam: ScenePipelines,
     sky: ScenePipelines,
@@ -173,13 +179,13 @@ impl TraceSet {
         let of = |entry, fast| ScenePipelines::new(device, layout, module, entry, fast, glass, cache);
         // side by side: the driver takes a second or so for each
         std::thread::scope(|s| {
-            let [full, fast, hit, beam] =
-                [("main", false), ("main", true), ("main_hit", false), ("main_beam", false)].map(|(entry, fast)| s.spawn(move || of(entry, fast)));
+            let [full, fast, hit, leaf, beam] = [("main", false), ("main", true), ("main_hit", false), ("main_leaf", false), ("main_beam", false)]
+                .map(|(entry, fast)| s.spawn(move || of(entry, fast)));
             let day = s.spawn(move || of("spread_daylight", false));
             let cover = s.spawn(move || of("cover_skylight", false));
             let sky = of("sample_skylight", false);
-            let [full, fast, hit, beam] = [full, fast, hit, beam].map(|t| t.join().expect("pipelines"));
-            Self { full, fast, hit, beam, sky, cover: cover.join().expect("pipelines"), day: day.join().expect("pipelines") }
+            let [full, fast, hit, leaf, beam] = [full, fast, hit, leaf, beam].map(|t| t.join().expect("pipelines"));
+            Self { full, fast, hit, leaf, beam, sky, cover: cover.join().expect("pipelines"), day: day.join().expect("pipelines") }
         })
     }
 
@@ -449,6 +455,22 @@ impl Renderer {
                     },
                     ..storage_entry(38)
                 },
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..storage_entry(40)
+                },
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..storage_entry(41)
+                },
                 storage_entry(29),
                 storage_entry(30),
             ],
@@ -553,6 +575,8 @@ impl Renderer {
         let sky_samples = sky_buffer(device, internal_size);
         let hits = hit_buffer(device, internal_size);
         let daylight = lights::light_buffer(device, "daylight", DAYLIGHT_N.iter().product::<u32>() as usize * 4);
+        let surfaces = surfaces::Surfaces::new(device);
+        let places = surfaces::Places::new(device);
         let flames = flames::Flames::new(device, &effects.rbgl, &look);
         let mut reflect = Reflect::new(device, &trace_mod, &flames.layout);
         let lod = lod::LodRes::empty(device);
@@ -573,7 +597,7 @@ impl Renderer {
             &look,
             &light_res,
             &highlight_buf,
-            (&sky_samples, &hits, &daylight),
+            [&sky_samples, &hits, &daylight, &surfaces.buf, &places.buf],
             &reflect,
             &lod.buf,
             &near.buf,
@@ -615,6 +639,8 @@ impl Renderer {
             daylight,
             daylight_at: None,
             daylight_recheck: DAYLIGHT_RECHECK_FRAMES,
+            surfaces,
+            places,
             frames: 0,
             trace_bgl,
             blit_pipeline,
@@ -732,7 +758,7 @@ impl Renderer {
         look: &LookRes,
         lights: &LightRes,
         highlight: &wgpu::Buffer,
-        (sky_samples, hits, daylight): (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer),
+        [sky_samples, hits, daylight, surfaces, places]: [&wgpu::Buffer; 5],
         reflect: &Reflect,
         lod: &wgpu::Buffer,
         near: &wgpu::Buffer,
@@ -760,6 +786,8 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 28, resource: sky_samples.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 34, resource: hits.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 38, resource: daylight.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 40, resource: surfaces.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 41, resource: places.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&reflect.map_view) },
                 wgpu::BindGroupEntry { binding: 35, resource: wgpu::BindingResource::TextureView(&reflect.glass_view) },
                 wgpu::BindGroupEntry { binding: 24, resource: reflect.jobs_buf.as_entire_binding() },
@@ -844,7 +872,7 @@ impl Renderer {
             &self.look,
             &self.lights,
             &self.highlight_buf,
-            (&self.sky_samples, &self.hits, &self.daylight),
+            [&self.sky_samples, &self.hits, &self.daylight, &self.surfaces.buf, &self.places.buf],
             &self.reflect,
             &self.lod.buf,
             &self.near.buf,
@@ -918,10 +946,11 @@ impl Renderer {
         if !up.index_entries.is_empty() || (!up.bodies_changed && !up.pool_ranges.is_empty()) {
             self.effects.terrain_patch(change, up.terrain_bounds);
             self.reflect.terrain_changed(up.terrain_bounds);
+            self.surfaces.changed(queue, up);
         }
         if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
             // (bodies too: they stand in the grid)
-            self.daylight_recheck = DAYLIGHT_RECHECK_FRAMES;
+            self.look_again();
         }
         if grid.pool_words() > self.pool_capacity_words {
             self.pool_capacity_words = grid.pool_words() * 3 / 2;
@@ -1086,7 +1115,9 @@ impl Renderer {
         if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
             let delta = near.grid.origin_brick * papinvox_core::world::BRICK - self.grid_origin_cells;
             self.effects.terrain_patch(change, up.terrain_bounds.map(|(lo, hi)| (lo + delta, hi + delta)));
-            self.land_changed();
+            self.reflect.land_changed();
+            self.look_again();
+            self.surfaces.changed(queue, up);
         }
         let fits = match &self.near_pending {
             Some((res, _)) => res.apply(queue, near, up),
@@ -1100,6 +1131,7 @@ impl Renderer {
     /// Send the changes of coarse level `k` (from `Lod::update`), to the
     /// staged levels while there are some.
     pub fn apply_lod_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: &papinvox_core::lod::Lod, k: usize, up: &Upload) {
+        self.surfaces.changed(queue, up);
         let fits = match &mut self.lod_pending {
             Some((res, _)) => res.apply(queue, lod, k, up),
             None => self.lod.apply(queue, lod, k, up),
@@ -1272,14 +1304,23 @@ impl Renderer {
     pub fn reset_history(&mut self) {
         self.taa.prev = None;
         self.reflect.forget();
+        self.surfaces.forget();
+        self.look_again();
+    }
+
+    /// The land changed: the daylight under cover and the kept places look
+    /// at it again over the next frames.
+    fn look_again(&mut self) {
         self.daylight_recheck = DAYLIGHT_RECHECK_FRAMES;
+        self.places.stale();
     }
 
     /// The land past the grid changed: the sun map and the daylight under
     /// cover look at it again.
     fn land_changed(&mut self) {
         self.reflect.land_changed();
-        self.daylight_recheck = DAYLIGHT_RECHECK_FRAMES;
+        self.surfaces.forget();
+        self.look_again();
     }
 
     /// Advance the surface ripples by `dt` seconds around `center` (global
@@ -1372,6 +1413,7 @@ impl Renderer {
             None => ([0; 4], [0, 0, 0, s.brush_radius]),
         };
         let (key_dir, key_col, night) = key_light(s.sun_dir);
+        self.places.follow_sun(key_dir);
         let rain = s.liquid_rain();
         // rain comes with an overcast sky
         let overcast = rain.max(s.snow[1].clamp(0., 1.) * 0.68);
@@ -1453,9 +1495,9 @@ impl Renderer {
                 None => [0, 0, 0, 0xFF],
             },
             lod_head: match (s.lod, self.near.rows) {
-                (false, _) => [0; 4],
-                (true, None) => [self.lod.levels() as i32, 0, 0, 0],
-                (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, 0, 0],
+                (false, _) => [0, 0, self.surfaces.epoch as i32, self.places.epoch as i32],
+                (true, None) => [self.lod.levels() as i32, 0, self.surfaces.epoch as i32, self.places.epoch as i32],
+                (true, Some(_)) => [self.lod.levels() as i32 + 1, 1, self.surfaces.epoch as i32, self.places.epoch as i32],
             },
             lights_o: [lr.origin.x as f32, lr.origin.y as f32, lr.origin.z as f32, if self.finish.is_some() { f32::from(lr.finish) } else { 0.0 }],
             lod_f: [self.lod_px, if s.grass { crate::effects::GRASS_RADIUS_M } else { 0.0 }, detail_scale, u8::from(s.fast_lighting) as f32],
@@ -1517,8 +1559,10 @@ impl Renderer {
                 cp.set_pipeline(trace.beam.for_scene(0));
                 cp.dispatch_workgroups(tiles.0.div_ceil(8), tiles.1.div_ceil(8), 1);
             }
-            cp.set_pipeline(trace.hit.for_scene(self.body_count));
-            cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
+            for pass in [&trace.hit, &trace.leaf] {
+                cp.set_pipeline(pass.for_scene(self.body_count));
+                cp.dispatch_workgroups(self.internal_size.0.div_ceil(8), self.internal_size.1.div_ceil(8), 1);
+            }
             if let Some(t) = profile {
                 cp.write_timestamp(&t.set, 9);
             }

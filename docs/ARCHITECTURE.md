@@ -238,7 +238,18 @@ Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
 placed in 10 cm units, so the same landscape comes out at every voxel size.
 Each chunk draws only the shapes that reach it.
 
-Generator v11 adds `Scene::Vale`, the demo's default landscape. It uses
+Generator v13 adds `Scene::Alpine`, the demo's default landscape. It starts
+on the meadow terraces of the Vale, and `FarLand` raises mountains round
+them (`alpine.rs`). Massifs and long rounded crests give the large forms.
+Gullies are stripes that follow the slope, six sets from 340 m down, each
+bent along the ones before it, so side gullies join the main ones. They
+need no simulation, and every column stays a function of seed and place.
+The valley floor is measured from the river's course without its small
+bends, which would otherwise repeat as furrows all the way up the walls.
+Slope and height choose turf, earth, rock or snow. The woods are conifers
+and green broadleaf trees that thin out towards 120 m.
+
+Generator v11 adds `Scene::Vale`. It uses
 broader folds, gentler river banks and more open ground around the landing.
 All terrain queries, including the map and far land, interpolate the same
 seeded 10 cm height lattice. A column samples each node once and evaluates

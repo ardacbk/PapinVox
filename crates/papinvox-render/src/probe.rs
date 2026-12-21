@@ -100,6 +100,8 @@ fn run_probe(
                 count: None,
             },
             ro_storage(7),
+            ro_storage(29),
+            ro_storage(30),
         ],
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
@@ -124,6 +126,9 @@ fn run_probe(
     let bbuf = init("bodies", bytemuck::cast_slice(&body_data), st);
     let pool: &[u32] = if grid.pool.is_empty() { &[0; 64] } else { &grid.pool };
     let poolbuf = init("pool", bytemuck::cast_slice(pool), st);
+    // no levels past the grid: the walk through them ends with it
+    let levels = init("levels", &[0; 64], st);
+    let near = init("near land", &[0; 64], st);
     let rbuf = init("rays", bytemuck::cast_slice(&ray_data), st);
     // the catalog palette: the trace reads material flags (foliage) from it
     let palbuf = init("palette", bytemuck::cast_slice(&crate::base_palette()), st);
@@ -151,6 +156,8 @@ fn run_probe(
             wgpu::BindGroupEntry { binding: 5, resource: rbuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: obuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 7, resource: bbuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 29, resource: levels.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
         ],
     });
     let mut enc = device.create_command_encoder(&Default::default());

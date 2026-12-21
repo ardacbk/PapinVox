@@ -25,6 +25,7 @@ mod play;
 mod scene_shots;
 mod shots;
 mod tool_shots;
+mod vista;
 mod weather;
 
 use std::path::PathBuf;
@@ -138,7 +139,7 @@ impl App {
         e.camera = match params.scene {
             Scene::Acceptance => acceptance_camera(params.res),
             Scene::Forest => forest_camera(params.res),
-            Scene::Vale => {
+            Scene::Vale | Scene::Alpine => {
                 let pad = papinvox_core::gen::vale_landing(&params).as_vec3();
                 let r = params.res as f32;
                 let eye = pad + Vec3::new(-22., 16.5, -22.) * r;
@@ -384,8 +385,8 @@ fn forest_camera(res: i32) -> Camera {
     Camera::look_at(Vec3::new(173.0, 86.0, 147.0) * k, Vec3::new(123.0, 24.0, 55.0) * k, 49.0)
 }
 
-/// Demo voxel size: 4 cells per 10 cm = 2.5 cm.
-const DEFAULT_RES: i32 = 4;
+/// Demo voxel size: 8 cells per 10 cm = 1.25 cm.
+const DEFAULT_RES: i32 = 8;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -399,12 +400,19 @@ fn main() {
             std::process::exit(2);
         });
     }
-    if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "highlands") {
+    let scene = |name: &str| args.windows(2).any(|w| w[0] == "--scene" && w[1] == name);
+    if scene("highlands") {
         landscape.scene = Scene::Highlands;
-    } else if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "gorge") {
+    } else if scene("gorge") {
         landscape.scene = Scene::Gorge;
-    } else if !args.windows(2).any(|w| w[0] == "--scene" && w[1] == "valley") {
-        landscape.scene = if args.windows(2).any(|w| w[0] == "--scene" && w[1] == "wildwood") { Scene::Wildwood } else { Scene::Vale };
+    } else if !scene("valley") {
+        landscape.scene = if scene("wildwood") {
+            Scene::Wildwood
+        } else if scene("vale") {
+            Scene::Vale
+        } else {
+            Scene::Alpine
+        };
         landscape.bridge = false;
     }
     let native = args.iter().any(|a| a == "--native");
@@ -451,8 +459,13 @@ fn main() {
         Stills::new(app).take(app, &format!("{dir}/import"), &cam);
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--vista") {
+        let views = args.iter().position(|a| a == "--views").and_then(|i| args.get(i + 1)).map(String::as_str);
+        vista::vista(landscape, args.get(i + 1).map_or("output/vista", String::as_str), views);
+        return;
+    }
     if args.iter().any(|a| a == "--bench") {
-        bench();
+        bench(landscape);
         return;
     }
     if args.iter().any(|a| a == "--play") {

@@ -20,6 +20,7 @@
 //! The voxel size is one setting for the whole process ([`set_res`]); set it
 //! before building a world.
 
+mod alpine;
 pub mod body;
 pub mod body_cells;
 pub mod cache;
