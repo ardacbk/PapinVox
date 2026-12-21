@@ -389,7 +389,9 @@ pub fn support_slice() -> u64 {
 /// * 17: water pushed sideways from under a column leaves the top of that
 ///   column, so a disturbed lake comes to rest, and the water of a new
 ///   world fills the open part of the cells of its bed.
-pub const SUPPORT_REV: u8 = 17;
+/// * 18: a step of the water is shown in the world one tick later, by the
+///   display pass of the tick between two steps.
+pub const SUPPORT_REV: u8 = 18;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;
@@ -1359,6 +1361,7 @@ impl Sim {
             support_us += lap(&mut t);
         }
         // water: flow at 30 Hz; edits are re-displayed in the same tick
+        // (from rule 18 what a tick with a step changes in the next one)
         lap(&mut t);
         let impacts = if self.support_rev >= 10 { self.water.contacts(&self.world, &self.bodies, self.tick) } else { vec![] };
         self.water.land(&self.world, self.tick);

@@ -31,6 +31,7 @@
 mod cascade;
 mod chunks;
 mod show;
+mod tally;
 
 use crate::material::{blocks_ray, ids::WATER};
 use crate::world::{Brick, ChangeSet, Chunk, EditShape, MaterialId, World, AIR, BRICK, CHUNK};
@@ -324,6 +325,10 @@ pub struct Water {
     /// that column, and the water of a new world fills the open part of
     /// every cell it lies in.
     pub(crate) level_tops: bool,
+    /// Rule 18: a step of the simulation only moves the water; what it
+    /// moved is shown by the [`Water::render_writes`] of the next tick, so
+    /// the two halves of the work fall in two frames.
+    pub(crate) display_apart: bool,
 }
 
 /// The 10 cm sub-cells a loose body fills at a pose.
@@ -695,6 +700,81 @@ fn sub(i: usize) -> IVec3 {
     IVec3::new((i & 1) as i32, ((i >> 1) & 1) as i32, (i >> 2) as i32)
 }
 
+/// `set` with the cells of `sorted` (in order, each once) in it as well.
+fn union(set: BTreeSet<(i32, i32, i32)>, sorted: Vec<(i32, i32, i32)>) -> BTreeSet<(i32, i32, i32)> {
+    if set.is_empty() {
+        return sorted.into_iter().collect();
+    }
+    let mut all: Vec<(i32, i32, i32)> = set.into_iter().collect();
+    all.extend(sorted);
+    // (two runs in order: a merge)
+    all.sort();
+    all.dedup();
+    all.into_iter().collect()
+}
+
+/// Cells shown anew in a piece of work, at least (see [`Water::render_writes`]).
+const STILL_PER_PART: usize = 64;
+
+/// What one cell is to write into the world.
+enum Piece {
+    /// Worked out already (water on its way down).
+    Ready(Vec<(IVec3, MaterialId)>),
+    /// Water at rest or spreading, with the passage through the cell.
+    Still { w: IVec3, slope: Option<[i32; 4]>, rows: (i32, i32), cut: Option<Passage> },
+}
+
+/// The writes that make water cell `w` show water at rest: a flat height
+/// in each layer of sub-cells (`rows`), or a slope through the levels at
+/// its four corners.
+fn still_writes(world: &World, w: IVec3, slope: Option<[i32; 4]>, (rows_lo, rows_hi): (i32, i32), cut: Option<Passage>, writes: &mut Vec<(IVec3, MaterialId)>) {
+    let r = crate::res();
+    let n = 2 * r;
+    let tall: Vec<i32> = slope.map_or(vec![], |c| {
+        let mut tall = Vec::with_capacity((n * n) as usize);
+        for z in 0..n {
+            for x in 0..n {
+                let (u, v) = (2 * x + 1, 2 * z + 1);
+                let h = c[0] * (2 * n - u) * (2 * n - v) + c[1] * u * (2 * n - v) + c[2] * (2 * n - u) * v + c[3] * u * v;
+                tall.push(((h.div_euclid(4 * n * n) + 8).div_euclid(16) - w.y * n).clamp(0, n));
+            }
+        }
+        tall
+    });
+    for k in 0..8 {
+        let p = w * 2 + sub(k);
+        if !open(world, p) {
+            if r > 1 {
+                // a mostly solid sub-cell shows no water in its few open cells
+                sub_writes(world, p, r, None, writes);
+            }
+            continue;
+        }
+        if !tall.is_empty() {
+            let o = sub(k) * r;
+            let rows = |x: i32, z: i32| (tall[((o.z + z) * n + o.x + x) as usize] - o.y).clamp(0, r);
+            if r == 1 {
+                let want = if rows(0, 0) > 0 { WATER } else { AIR };
+                if world.material(p) != want {
+                    writes.push((p, want));
+                }
+            } else {
+                sub_slope(world, p, r, &rows, cut, writes);
+            }
+            continue;
+        }
+        let n = if sub(k).y == 0 { rows_lo } else { rows_hi };
+        if r == 1 {
+            let want = if n > 0 { WATER } else { AIR };
+            if world.material(p) != want {
+                writes.push((p, want));
+            }
+        } else {
+            sub_rows(world, p, r, n, cut, writes);
+        }
+    }
+}
+
 impl Water {
     pub fn new() -> Self {
         Self {
@@ -725,6 +805,7 @@ impl Water {
             drops: false,
             now: 0,
             level_tops: true,
+            display_apart: false,
         }
     }
 
@@ -869,12 +950,19 @@ impl Water {
         }
     }
 
+    /// The chunk of a cell and its index there. Every look at a cell
+    /// starts here: shifts and masks, which for a power of two are the
+    /// same as the euclidean quotient and remainder.
+    #[inline]
     fn chunk_of(w: IVec3) -> (IVec3, usize) {
-        let c = w.div_euclid(IVec3::splat(WC));
-        let l = w.rem_euclid(IVec3::splat(WC));
+        const SHIFT: u32 = WC.trailing_zeros();
+        const _: () = assert!(WC == 1 << SHIFT);
+        let c = IVec3::new(w.x >> SHIFT, w.y >> SHIFT, w.z >> SHIFT);
+        let l = IVec3::new(w.x & (WC - 1), w.y & (WC - 1), w.z & (WC - 1));
         (c, (l.x + l.y * WC + l.z * WC * WC) as usize)
     }
 
+    #[inline]
     pub fn vol(&self, w: IVec3) -> u16 {
         let (c, i) = Self::chunk_of(w);
         self.chunks.get(&c).map_or(0, |ch| ch.vol[i])
@@ -908,6 +996,7 @@ impl Water {
         ch.rev = self.rev;
     }
 
+    #[inline]
     fn geo(&mut self, world: &World, w: IVec3) -> Geo {
         let (c, i) = Self::chunk_of(w);
         if let Some(ch) = self.chunks.get(&c) {
@@ -915,6 +1004,13 @@ impl Water {
                 return Geo::unpack(ch.geo[i]);
             }
         }
+        self.work_out_geo(world, w)
+    }
+
+    /// The geometry of a cell not looked at since the ground there changed.
+    #[inline(never)]
+    fn work_out_geo(&mut self, world: &World, w: IVec3) -> Geo {
+        let (c, i) = Self::chunk_of(w);
         let base = w * 2;
         let mut g = Geo { lo: 0, hi: 0, partial: false, face: [0; 3] };
         let r = crate::res();
@@ -991,6 +1087,7 @@ impl Water {
     }
 
     /// Open area (0..4) of the face of `w` towards neighbour `w + d`.
+    #[inline]
     fn face(&mut self, world: &World, w: IVec3, d: IVec3) -> u16 {
         let axis = if d.x != 0 {
             0
@@ -1624,14 +1721,13 @@ impl Water {
         }
         // pass 2: sideways, per face, from the snapshot after the fall
         flux.clear();
+        // (four runs in order, since the awake cells are: a merge sorts them)
         let mut faces: Vec<u64> = Vec::with_capacity(act.len() * 4);
-        for &w in &act {
-            for (axis, d) in [(0u8, IVec3::X), (1u8, IVec3::Z)] {
-                faces.push(pk(w, axis));
-                faces.push(pk(w - d, axis));
-            }
+        for (axis, d) in [(0u8, IVec3::X), (1u8, IVec3::Z)] {
+            faces.extend(act.iter().map(|&w| pk(w, axis)));
+            faces.extend(act.iter().map(|&w| pk(w - d, axis)));
         }
-        faces.sort_unstable();
+        faces.sort();
         faces.dedup();
         // A pass moves a quarter of a cell at most and a wave half as far
         // as it should go. Falling water empties a cell in one step: from
@@ -1650,9 +1746,11 @@ impl Water {
             let mut heads = show::Heads::default();
             // how far up the walk from a full cell has come in this pass:
             // the cells under that stay full while the pass lasts
-            let mut lifted: crate::fasthash::FastMap<IVec3, i32> = Default::default();
-            let mut inflow: crate::fasthash::FastMap<IVec3, i32> = Default::default();
-            let mut outflow: crate::fasthash::FastMap<IVec3, i32> = Default::default();
+            // (no cell is as low as this)
+            const NOT_LIFTED: i32 = i32::MIN;
+            let mut lifted = tally::Tally::new(NOT_LIFTED);
+            let mut inflow = tally::Tally::new(0);
+            let mut outflow = tally::Tally::new(0);
             let old_pipes = std::mem::take(&mut self.pipes);
             let mut oi = 0;
             let mut keep: Vec<((i32, i32, i32, u8), i32)> = vec![];
@@ -1715,10 +1813,10 @@ impl Water {
                     let mut room = 0;
                     // (64 cells up at most, of which those gone over
                     // before in this pass are not looked at again)
-                    let known = lifted.get(&dst).copied();
+                    let known = Some(lifted.get(dst)).filter(|&y| y != NOT_LIFTED);
                     top.y = known.unwrap_or(dst.y);
                     for _ in top.y - dst.y..64 {
-                        room = i32::from(self.cap(world, top).saturating_sub(self.vol(top))) - inflow.get(&top).copied().unwrap_or(0);
+                        room = i32::from(self.cap(world, top).saturating_sub(self.vol(top))) - inflow.get(top);
                         let up = top + IVec3::Y;
                         if room > 0 || self.face(world, top, IVec3::Y) == 0 || self.cap(world, up) == 0 {
                             break;
@@ -1727,7 +1825,7 @@ impl Water {
                     }
                     if known != Some(top.y) {
                         for y in dst.y..top.y {
-                            lifted.insert(IVec3::new(dst.x, y, dst.z), top.y);
+                            *lifted.get_mut(IVec3::new(dst.x, y, dst.z)) = top.y;
                         }
                     }
                     if top != dst && room > 0 && self.level(world, top, self.vol(top)) < head {
@@ -1752,14 +1850,14 @@ impl Water {
                 }
                 // From rule 16 a cell gives up to half of itself through a face
                 // (3 m/s in two passes), and no more than it holds in all.
-                let gives = if self.drops { (vs as i32 / 2).min(vs as i32 - outflow.get(&src).copied().unwrap_or(0)) } else { vs as i32 / 4 };
+                let gives = if self.drops { (vs as i32 / 2).min(vs as i32 - outflow.get(src)) } else { vs as i32 / 4 };
                 let mut f = if self.coupled && want == 0 { 0 } else { amount.min(gives).min(free / share).max(0) };
                 if self.drops && f > 0 {
                     // a cell takes what is lifted into it and what comes in at its sides
-                    let had = inflow.entry(dst).or_insert(0);
+                    let had = inflow.get_mut(dst);
                     f = f.min(free - *had);
                     *had += f;
-                    *outflow.entry(src).or_insert(0) += f;
+                    *outflow.get_mut(src) += f;
                 }
                 if want != 0 && f < amount {
                     // capped: keep only what actually flowed (no wind-up)
@@ -1798,26 +1896,25 @@ impl Water {
         if self.coupled {
             self.column_current(world);
         }
-        changed.sort_unstable();
+        // (a few runs in order: a merge sorts them)
+        changed.sort();
         changed.dedup();
         // wake changed cells and their neighbours, and cells on open pipes (wet only), in bulk
         let mut wake: Vec<u64> = Vec::with_capacity(changed.len() * 7 + flowing.len());
-        for &k in &changed {
-            let w = unpk(k).0;
-            wake.push(k);
-            wake.extend(NEIGH.iter().map(|&n| pk(w + n, 0)));
+        wake.extend_from_slice(&changed);
+        for n in NEIGH {
+            // (each a run in order: moved by one cell, the cells keep their order)
+            wake.extend(changed.iter().map(|&k| pk(unpk(k).0 + n, 0)));
         }
         // a cell on an open pipe stays awake; its neighbours only if its volume changes
         wake.extend(flowing.iter().map(|&w| pk(w, 0)));
-        wake.sort_unstable();
+        wake.sort();
         wake.dedup();
         let wake: Vec<(i32, i32, i32)> = wake.into_iter().map(|k| key(unpk(k).0)).filter(|&(x, y, z)| self.vol(IVec3::new(x, y, z)) > 0).collect();
-        if self.active.is_empty() {
-            self.active = wake.into_iter().collect();
-        } else {
-            self.active.extend(wake);
-        }
-        self.render_dirty.extend(changed.iter().map(|&k| key(unpk(k).0)));
+        // (sets built in one go from what is in order and once each: a
+        // cell at a time, a set of tens of thousands took milliseconds)
+        self.active = union(std::mem::take(&mut self.active), wake);
+        self.render_dirty = union(std::mem::take(&mut self.render_dirty), changed.iter().map(|&k| key(unpk(k).0)).collect());
         if self.strands {
             // whether the cell over a changed one is still falling
             self.render_dirty.extend(changed.iter().map(|&k| key(unpk(k).0 + IVec3::Y)));
@@ -1825,7 +1922,7 @@ impl Water {
         self.stats.moved_last = moved;
         self.stats.steps += 1;
         let td = std::time::Instant::now();
-        let writes = self.render_writes(world);
+        let writes = if self.display_apart { vec![] } else { self.render_writes(world) };
         self.stats.display_us_max = self.stats.display_us_max.max(td.elapsed().as_micros() as u64);
         self.stats.step_us_last = t.elapsed().as_micros() as u64;
         self.stats.step_us_max = self.stats.step_us_max.max(self.stats.step_us_last);
@@ -1888,13 +1985,13 @@ impl Water {
         use rayon::prelude::*;
         // (few and large: what a part finds out about a column it does
         // not share with the next)
-        let size = keys.len().div_ceil(rayon::current_num_threads()).max(per_part);
-        let parts: Vec<Vec<Option<T>>> = keys.par_chunks(size).map(part).collect();
+        let pool = crate::gen::tick_workers();
+        let size = keys.len().div_ceil(pool.current_num_threads()).max(per_part);
+        let parts: Vec<Vec<Option<T>>> = pool.install(|| keys.par_chunks(size).map(part).collect());
         parts.into_iter().flatten().collect()
     }
 
     pub fn render_writes(&mut self, world: &World) -> Vec<(IVec3, MaterialId)> {
-        let mut writes = vec![];
         let mut dirty: Vec<u64> = std::mem::take(&mut self.render_dirty).into_iter().map(|(x, y, z)| pk(IVec3::new(x, y, z), 0)).collect();
         if self.drops && !dirty.is_empty() {
             // a level shows in the cells around it too (one axis at a
@@ -1903,10 +2000,11 @@ impl Water {
             for d in [IVec3::Z, IVec3::Y, IVec3::X] {
                 let step = pk(d, 0) - pk(IVec3::ZERO, 0);
                 let mut around = Vec::with_capacity(dirty.len() * 3);
-                for &k in &dirty {
-                    around.extend([k - step, k, k + step]);
-                }
-                around.sort_unstable();
+                // (three runs in order: a merge sorts them)
+                around.extend(dirty.iter().map(|&k| k - step));
+                around.extend_from_slice(&dirty);
+                around.extend(dirty.iter().map(|&k| k + step));
+                around.sort();
                 around.dedup();
                 dirty = around;
             }
@@ -1914,8 +2012,10 @@ impl Water {
         let ahead = self.ahead(&dirty, SHOWN_PER_PART, |reader, levels: &mut show::Levels, cell| reader.shown(unpk(cell).0, levels));
         // (for the few cells with ground or water not looked at before)
         let mut levels = show::Levels::default();
-        let r = crate::res();
-        let n = 2 * r;
+        // Which cells show something new is decided in order; what each
+        // writes into its own cells is worked out after, many at a time,
+        // and comes out in the same order.
+        let mut pieces: Vec<Piece> = Vec::new();
         for (k, shown) in dirty.into_iter().zip(ahead) {
             let w = unpk(k).0;
             let shown = match shown {
@@ -1929,8 +2029,12 @@ impl Water {
                     }
                 },
             };
-            let show::Shown::Still { code, slope, rows: (rows_lo, rows_hi) } = shown else {
-                self.falling_writes(world, w, &mut writes);
+            let show::Shown::Still { code, slope, rows } = shown else {
+                let mut falling = vec![];
+                self.falling_writes(world, w, &mut falling);
+                if !falling.is_empty() {
+                    pieces.push(Piece::Ready(falling));
+                }
                 continue;
             };
             let (c, i) = Self::chunk_of(w);
@@ -1939,50 +2043,27 @@ impl Water {
                 continue;
             }
             ch.shown[i] = code;
-            let tall: Vec<i32> = slope.map_or(vec![], |c| {
-                let mut tall = Vec::with_capacity((n * n) as usize);
-                for z in 0..n {
-                    for x in 0..n {
-                        let (u, v) = (2 * x + 1, 2 * z + 1);
-                        let h = c[0] * (2 * n - u) * (2 * n - v) + c[1] * u * (2 * n - v) + c[2] * (2 * n - u) * v + c[3] * u * v;
-                        tall.push(((h.div_euclid(4 * n * n) + 8).div_euclid(16) - w.y * n).clamp(0, n));
-                    }
-                }
-                tall
-            });
-            for k in 0..8 {
-                let p = w * 2 + sub(k);
-                if !open(world, p) {
-                    if r > 1 {
-                        // a mostly solid sub-cell shows no water in its few open cells
-                        sub_writes(world, p, r, None, &mut writes);
-                    }
-                    continue;
-                }
-                if !tall.is_empty() {
-                    let o = sub(k) * r;
-                    let rows = |x: i32, z: i32| (tall[((o.z + z) * n + o.x + x) as usize] - o.y).clamp(0, r);
-                    if r == 1 {
-                        let want = if rows(0, 0) > 0 { WATER } else { AIR };
-                        if world.material(p) != want {
-                            writes.push((p, want));
-                        }
-                    } else {
-                        sub_slope(world, p, r, &rows, self.passages.get(&w).copied(), &mut writes);
-                    }
-                    continue;
-                }
-                let n = if sub(k).y == 0 { rows_lo } else { rows_hi };
-                if r == 1 {
-                    let want = if n > 0 { WATER } else { AIR };
-                    if world.material(p) != want {
-                        writes.push((p, want));
-                    }
-                } else {
-                    sub_rows(world, p, r, n, self.passages.get(&w).copied(), &mut writes);
+            pieces.push(Piece::Still { w, slope, rows, cut: self.passages.get(&w).copied() });
+        }
+        let run = |pieces: &[Piece]| {
+            let mut out = vec![];
+            for piece in pieces {
+                match piece {
+                    Piece::Ready(ready) => out.extend_from_slice(ready),
+                    &Piece::Still { w, slope, rows, cut } => still_writes(world, w, slope, rows, cut, &mut out),
                 }
             }
-        }
+            out
+        };
+        let writes = if pieces.len() < 2 * STILL_PER_PART {
+            run(&pieces)
+        } else {
+            use rayon::prelude::*;
+            let pool = crate::gen::tick_workers();
+            let size = pieces.len().div_ceil(4 * pool.current_num_threads()).max(STILL_PER_PART);
+            let parts: Vec<Vec<(IVec3, MaterialId)>> = pool.install(|| pieces.par_chunks(size).map(run).collect());
+            parts.concat()
+        };
         self.stats.cells_written += writes.len() as u64;
         writes
     }
@@ -2765,6 +2846,46 @@ mod tests {
         assert_eq!(wt.vol(wcell(IVec3::new(8, 10, 20))), 0);
         assert_eq!(wt.stats.active_last, 0, "water should settle");
         eprintln!("closed box: {} units, 10000 steps, peak active {max_active}, settled", start);
+    }
+
+    /// Rule 18 shows a step by the display pass after it: the same cells
+    /// are written as by a step that shows itself, only one call later,
+    /// and the step itself writes nothing.
+    #[test]
+    fn a_step_shown_apart_writes_the_same_cells_one_call_later() {
+        let make = || {
+            let (lo, hi) = (IVec3::new(4, 4, 4), IVec3::new(36, 28, 36));
+            let mut world = rock(IVec3::new(2, 1, 2), &[(lo, hi)]);
+            world.apply_edit(1 << 42, EditShape::Box { min: IVec3::new(4, 4, 4), max: IVec3::new(15, 9, 36) }, STONE);
+            fill(&mut world, IVec3::new(24, 16, 24), IVec3::new(34, 26, 34));
+            world
+        };
+        let (mut world, mut apart_world) = (make(), make());
+        let mut together = Water::from_world(&world);
+        let mut apart = Water::from_world(&world);
+        apart.display_apart = true;
+        for wt in [&mut together, &mut apart] {
+            for z in 12..17 {
+                for y in 8..13 {
+                    for x in 12..17 {
+                        wt.wake(IVec3::new(x, y, z));
+                    }
+                }
+            }
+        }
+        let mut shown = 0;
+        for i in 0..400 {
+            let writes = together.step(&world);
+            world.write_cells(&writes);
+            assert!(apart.step(&apart_world).is_empty(), "step {i}");
+            let later = apart.render_writes(&apart_world);
+            assert_eq!(later, writes, "step {i}");
+            apart_world.write_cells(&later);
+            shown += writes.len();
+        }
+        assert!(shown > 1000, "the water should have moved and been shown ({shown} writes)");
+        assert_eq!(apart.total, together.total);
+        assert_eq!(apart.audit(&apart_world), together.audit(&world));
     }
 
     /// A 0.4 m channel and a low tunnel carry finite water from a

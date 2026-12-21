@@ -996,6 +996,19 @@ pub fn frame_thread() {
     }
 }
 
+/// The threads that share out the parallel parts of a tick (the water's
+/// look ahead, its display, the currents of its columns). They run only
+/// while a tick waits for them, so they get the priority of the frame's
+/// thread: at normal priority the land made for the walk ahead took their
+/// cores, and a wave in a lake took twice as long a step in the game as
+/// it did alone.
+pub(crate) fn tick_workers() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new().thread_name(|i| format!("tick worker {i}")).start_handler(|_| frame_thread()).build().expect("tick worker threads")
+    })
+}
+
 /// Give the calling thread back the priority [`yield_to_frame`] took.
 fn restore_priority(was: Option<i32>) {
     #[cfg(windows)]

@@ -133,6 +133,7 @@ impl Water {
     pub(crate) fn set_rule(&mut self, rev: u8) {
         self.resolved_spray = rev >= 13;
         self.level_tops = rev >= 17;
+        self.display_apart = rev >= 18;
         if self.fit_outlets != (rev >= 12) {
             self.fit_outlets = rev >= 12;
             for &w in self.down.keys() {
@@ -177,37 +178,25 @@ impl Water {
     // Redistribute the measured horizontal momentum by mass, including
     // the residue. Never mix across a floor or into a free jet.
     pub(super) fn column_current(&mut self, world: &World) {
-        let mut visited = FastSet::default();
         let seeds: Vec<_> = self.flow.iter().filter_map(|(&p, v)| (v.x != 0 || v.z != 0).then_some(p)).collect();
-        for seed in seeds {
-            if self.vol(seed) == 0 || visited.contains(&seed) || self.down.contains_key(&seed) {
-                continue;
+        // Each column of water that moves as one is found from every seed
+        // in it alike, and shares out only its own current: the columns are
+        // found many at a time and dealt with in the order of their seeds.
+        let found = self.columns(world, &seeds);
+        let mut done = FastSet::default();
+        let mut columns = vec![];
+        for (seed, found) in seeds.into_iter().zip(found) {
+            if let Some((lo, hi)) = found {
+                if done.insert((seed.x, lo, seed.z)) {
+                    columns.push((seed.with_y(lo), hi));
+                }
             }
-            let mut lo = seed;
-            let mut hi = seed;
-            let connected = |water: &mut Self, w: IVec3| {
-                let up = w + IVec3::Y;
-                water.vol(w) > 0
-                    && water.vol(up) > 0
-                    && water.vol(w) >= water.cap(world, w)
-                    && !water.down.contains_key(&w)
-                    && !water.down.contains_key(&up)
-                    && water.face(world, w, IVec3::Y) > 0
-            };
-            while connected(self, lo - IVec3::Y) {
-                lo -= IVec3::Y;
-            }
-            while connected(self, hi) {
-                hi += IVec3::Y;
-            }
-            if lo == hi {
-                continue;
-            }
+        }
+        let share = |&(lo, hi): &(IVec3, i32)| -> Vec<IVec3> {
             let mut momentum = IVec3::ZERO;
             let mut mass = 0i64;
-            for y in lo.y..=hi.y {
+            for y in lo.y..=hi {
                 let p = lo.with_y(y);
-                visited.insert(p);
                 mass += i64::from(self.vol(p));
                 if let Some(f) = self.flow.get(&p) {
                     momentum += *f;
@@ -215,16 +204,64 @@ impl Water {
             }
             let mut assigned = IVec3::ZERO;
             let mut volume = 0i64;
-            for y in lo.y..=hi.y {
-                let p = lo.with_y(y);
-                volume += i64::from(self.vol(p));
+            let mut out = Vec::with_capacity((hi - lo.y + 1) as usize);
+            for y in lo.y..=hi {
+                volume += i64::from(self.vol(lo.with_y(y)));
                 let share = (momentum.as_i64vec3() * volume / mass).as_ivec3();
-                let f = self.flow.entry(p).or_default();
-                f.x = share.x - assigned.x;
-                f.z = share.z - assigned.z;
+                out.push(share - assigned);
                 assigned = share;
             }
+            out
+        };
+        let shares: Vec<Vec<IVec3>> = if columns.len() < 256 {
+            columns.iter().map(share).collect()
+        } else {
+            use rayon::prelude::*;
+            crate::gen::tick_workers().install(|| columns.par_iter().with_min_len(64).map(share).collect())
+        };
+        for ((lo, _), shares) in columns.into_iter().zip(shares) {
+            for (y, d) in (lo.y..).zip(shares) {
+                let f = self.flow.entry(lo.with_y(y)).or_default();
+                f.x = d.x;
+                f.z = d.z;
+            }
         }
+    }
+
+    /// [`show::Reader::column`] of every seed.
+    fn columns(&mut self, world: &World, seeds: &[IVec3]) -> Vec<Option<(i32, i32)>> {
+        let one = |reader: &show::Reader, seed: IVec3| reader.column(seed).ok();
+        let found: Vec<Option<Option<(i32, i32)>>> = if seeds.len() < 512 {
+            let reader = show::Reader::new(self);
+            seeds.iter().map(|&seed| one(&reader, seed)).collect()
+        } else {
+            use rayon::prelude::*;
+            let water = &*self;
+            crate::gen::tick_workers().install(|| {
+                seeds
+                    .par_chunks(256)
+                    .flat_map_iter(|part| {
+                        let reader = show::Reader::new(water);
+                        part.iter().map(move |&seed| one(&reader, seed)).collect::<Vec<_>>()
+                    })
+                    .collect()
+            })
+        };
+        seeds
+            .iter()
+            .zip(found)
+            .map(|(&seed, found)| {
+                found.unwrap_or_else(|| loop {
+                    // (a cell whose ground was not looked at before)
+                    match show::Reader::new(self).column(seed) {
+                        Ok(found) => break found,
+                        Err(cell) => {
+                            self.geo(world, cell);
+                        }
+                    }
+                })
+            })
+            .collect()
     }
 
     fn along_x(&self, w: IVec3) -> bool {

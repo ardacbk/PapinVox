@@ -270,6 +270,36 @@ impl<'a> Reader<'a> {
         Ok(Some(out))
     }
 
+    /// As `connected` in [`Water::column_current`]: `w` is full and the
+    /// water over it presses on it, so the two move as one.
+    fn presses(&self, w: IVec3) -> Known<bool> {
+        let up = w + IVec3::Y;
+        let down = &self.water.down;
+        Ok(self.vol(w) > 0
+            && self.vol(up) > 0
+            && self.vol(w) >= self.cap(w)?
+            && !down.contains_key(&w)
+            && !down.contains_key(&up)
+            && self.face(w, IVec3::Y)? > 0)
+    }
+
+    /// The lowest and highest cell of the column of water that moves as
+    /// one with `seed` (see [`Water::column_current`]), or `None` where the
+    /// current of `seed` is not shared out.
+    pub(super) fn column(&self, seed: IVec3) -> Known<Option<(i32, i32)>> {
+        if self.vol(seed) == 0 || self.water.down.contains_key(&seed) {
+            return Ok(None);
+        }
+        let (mut lo, mut hi) = (seed, seed);
+        while self.presses(lo - IVec3::Y)? {
+            lo -= IVec3::Y;
+        }
+        while self.presses(hi)? {
+            hi += IVec3::Y;
+        }
+        Ok((lo != hi).then_some((lo.y, hi.y)))
+    }
+
     /// What `w` is to show.
     pub(super) fn shown(&self, w: IVec3, memo: &mut Levels) -> Known<Shown> {
         let water = self.water;
