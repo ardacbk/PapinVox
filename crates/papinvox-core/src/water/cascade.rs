@@ -416,8 +416,8 @@ impl Water {
             let from = origin.as_vec3() + Vec3::new(x as f32 + 0.5, -down, z as f32 + 0.5);
             let stir = Vec3::new(((h >> 16) & 0xff) as f32 / 255.0 - 0.5, 0.0, (h >> 24) as f32 / 255.0 - 0.5) * (0.25 * speed.min(1.5));
             let launch = self.now;
-            let mut drop = Flight { units, from, vel: (run + stir - Vec3::Y * speed) / cm, launch, land: launch, src: Flight::EXTERNAL, to: Flight::EXTERNAL };
-            drop.forecast(world, launch);
+            let drop = Flight { units, from, vel: (run + stir - Vec3::Y * speed) / cm, launch, land: launch, src: Flight::EXTERNAL, to: Flight::EXTERNAL };
+            // (where it lands is foretold for all of them, see `fall`)
             self.flights.push(drop);
         }
         self.set_vol(w, v - f);
@@ -433,6 +433,7 @@ impl Water {
     /// budget is forwarded to the next cell. A parcel moves at most once.
     pub(super) fn fall(&mut self, world: &World, act: &[IVec3], bodies: &[VoxelBody], before: &FastMap<IVec3, IVec3>, changed: &mut Vec<u64>) -> u64 {
         let mut shed = 0;
+        let airborne = self.flights.len();
         let objects: Vec<_> = bodies
             .iter()
             .map(|b| {
@@ -492,6 +493,7 @@ impl Water {
                 *momentum.entry(w).or_default() += i32::from(v - passed) * speed;
             }
         }
+        Flight::forecast_all(self.flights[airborne..].iter_mut().collect(), world, self.now);
         let moved = self.apply(&flux, changed) + shed;
         let mut down = FastMap::default();
         for (w, impulse) in momentum {

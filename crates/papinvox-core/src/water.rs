@@ -34,7 +34,7 @@ mod show;
 mod tally;
 
 use crate::material::{blocks_ray, ids::WATER};
-use crate::world::{Brick, ChangeSet, Chunk, EditShape, MaterialId, World, AIR, BRICK, CHUNK};
+use crate::world::{Brick, Cells, ChangeSet, Chunk, EditShape, MaterialId, World, AIR, BRICK, CHUNK};
 use glam::{IVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -49,6 +49,9 @@ const UNKNOWN: u16 = 0xFFFF;
 /// between cells.
 const SHOWN_PER_PART: usize = 1024;
 const SIDES_PER_PART: usize = 2048;
+/// Parcels in the air followed, and paths foretold, in one piece of work.
+const FLIGHTS_PER_PART: usize = 256;
+const PATHS_PER_PART: usize = 32;
 /// No display of this cell is known to be in the world.
 pub(crate) const UNSHOWN: u32 = u32::MAX;
 /// Level units per water cell height.
@@ -78,6 +81,17 @@ const NEIGH: [IVec3; 6] = [IVec3::Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NE
 /// 10 cm; at resolution `res` a sub-cell is `res³` solid cells.
 pub fn wcell(p: IVec3) -> IVec3 {
     p.div_euclid(IVec3::splat(2 * crate::res()))
+}
+
+/// `v.floor().as_ivec3()` for coordinates in the world, without a call
+/// into the maths library for each axis.
+#[inline]
+fn floor(v: Vec3) -> IVec3 {
+    let down = |v: f32| {
+        let whole = v as i32;
+        whole - i32::from(whole as f32 > v)
+    };
+    IVec3::new(down(v.x), down(v.y), down(v.z))
 }
 
 fn key(w: IVec3) -> (i32, i32, i32) {
@@ -183,6 +197,19 @@ pub struct Flight {
     pub to: IVec3,
 }
 
+/// What a parcel meets on its way through one tick.
+struct Met<'a> {
+    start: Vec3,
+    end: Vec3,
+    ground: Option<crate::raycast::Hit>,
+    /// The body before the ground, the normal of its face and the point.
+    struck: Option<(&'a crate::body::VoxelBody, Vec3, Vec3)>,
+    /// The nearer of the two: what was hit, the cell the water comes to
+    /// lie in, and how far along the way it is.
+    hit: Option<(Hit, IVec3)>,
+    max: f32,
+}
+
 /// A water impact in the frame of the surface it reached.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Hit {
@@ -195,11 +222,18 @@ impl Flight {
     /// fits in the existing flight layout in checkpoints and replays.
     pub const EXTERNAL: IVec3 = IVec3::MIN;
 
-    fn sweep(world: &World, start: Vec3, end: Vec3, water: bool) -> Option<crate::raycast::Hit> {
-        let lo = start.min(end).floor().as_ivec3();
-        let hi = start.max(end).floor().as_ivec3() + IVec3::ONE;
+    fn sweep(cells: &mut Cells, start: Vec3, end: Vec3, water: bool) -> Option<crate::raycast::Hit> {
+        let lo = floor(start.min(end));
+        let hi = floor(start.max(end));
+        // Most of a fall is through open air.
+        if cells.empty(lo, hi) {
+            return None;
+        }
+        let hi = hi + IVec3::ONE;
         let steps = (hi - lo).element_sum() as u32 + 1;
-        crate::raycast::raycast_cells(world, lo, hi, start, end - start, steps, |m| blocks_ray(m) || (water && m == WATER)).hit().filter(|h| h.t <= 1.)
+        crate::raycast::raycast_through(|p| cells.material(p), lo, hi, start, end - start, steps, |m| blocks_ray(m) || (water && m == WATER))
+            .hit()
+            .filter(|h| h.t <= 1.)
     }
 
     fn destination(hit: crate::raycast::Hit) -> IVec3 {
@@ -209,25 +243,42 @@ impl Flight {
     // An estimate for streaming and stand-alone fluid users. If the scene
     // changes in flight, the simulation verifies it at the time of contact.
     fn forecast(&mut self, world: &World, tick: u64) {
+        (self.land, self.to) = self.path_end(&mut Cells::new(world), tick);
+    }
+
+    /// The tick and the water cell this lands at if nothing changes.
+    fn path_end(&self, cells: &mut Cells, tick: u64) -> (u64, IVec3) {
         let last = self.launch + 3 * u64::from(crate::sim::TICK_HZ);
         let gravity = Vec3::NEG_Y * (crate::physics::GRAVITY_MS2 / crate::voxel_size_m());
         let mut prev = self.sample(tick).0;
-        self.land = last;
-        self.to = Flight::EXTERNAL;
         for step in tick + 1..=last {
             let t = (step - self.launch) as f32 * crate::sim::DT as f32;
             let next = self.from + self.vel * t + gravity * (0.5 * t * t);
-            if let Some(hit) = Self::sweep(world, prev, next, true) {
-                self.to = Self::destination(hit);
-                self.land = step;
-                break;
+            if let Some(hit) = Self::sweep(cells, prev, next, true) {
+                return (step, Self::destination(hit));
             }
-            if next.y < prev.y && !world.is_loaded(next.floor().as_ivec3()) && next.y < self.from.y {
-                self.land = step;
-                break;
+            if next.y < prev.y && next.y < self.from.y && !cells.world().is_loaded(next.floor().as_ivec3()) {
+                return (step, Flight::EXTERNAL);
             }
             prev = next;
         }
+        (last, Flight::EXTERNAL)
+    }
+
+    /// [`Self::forecast`] of `flights`, several at a time: the path of one
+    /// does not depend on another.
+    fn forecast_all(mut flights: Vec<&mut Flight>, world: &World, tick: u64) {
+        let run = |part: &mut [&mut Flight]| {
+            let mut cells = Cells::new(world);
+            for f in part {
+                (f.land, f.to) = f.path_end(&mut cells, tick);
+            }
+        };
+        if flights.len() < 2 * PATHS_PER_PART {
+            return run(&mut flights);
+        }
+        use rayon::prelude::*;
+        crate::gen::tick_workers().install(|| flights.par_chunks_mut(PATHS_PER_PART).for_each(run));
     }
 
     /// World position and velocity on the swept arc, in voxels and voxels/s.
@@ -1198,15 +1249,17 @@ impl Water {
             };
             // eight points per block: a turned body leaves no gaps
             let q = 0.25 * r as f32;
-            let mut shut: Vec<(i32, i32, i32)> = Vec::with_capacity(blocks.len() * 8);
+            let mut shut: Vec<u64> = Vec::with_capacity(blocks.len() * 8);
             for &c in &blocks {
                 for k in 0..8 {
                     let o = (sub(k).as_vec3() * 2.0 - 1.0) * q;
-                    shut.push(key((b.to_world(c + o) / r as f32).floor().as_ivec3()));
+                    // (packed keys sort as the cells do, only faster)
+                    shut.push(pk(floor(b.to_world(c + o) / r as f32), 0));
                 }
             }
             shut.sort_unstable();
             shut.dedup();
+            let shut: Vec<(i32, i32, i32)> = shut.into_iter().map(|k| key(unpk(k).0)).collect();
             let old = self.obstacles.remove(&b.id).map(|o| o.shut).unwrap_or_default();
             self.reshut(&old, &shut, wake);
             self.obstacles.insert(b.id, Obstacle { pos: b.pos, rot: b.rot, revision: b.revision, blocks, shut });
@@ -2195,46 +2248,16 @@ impl Water {
         if self.flights.is_empty() {
             return impacts;
         }
-        // Transform each body's bounds once for the whole batch. Only a
-        // segment crossing the box needs a sweep in the body's local grid.
-        let targets: Vec<_> = bodies.iter().map(|b| (b, b.world_aabb())).collect();
         let cm = crate::voxel_size_m();
-        let dt = crate::sim::DT as f32;
         let mut thrown = vec![];
+        let mut renewed = vec![];
         let mut flights = std::mem::take(&mut self.flights);
-        for (index, f) in flights.iter_mut().enumerate() {
-            if tick <= f.launch || tick > f.land {
-                continue;
-            }
-            let start = f.sample(tick - 1).0;
-            let end = f.sample(tick).0;
+        // What each one meets is looked for many at a time, and nothing is
+        // changed by it. What comes of it is worked out in order.
+        let met = self.meetings(world, bodies, &flights, tick);
+        for (index, (f, met)) in flights.iter_mut().zip(met).enumerate() {
+            let Some(Met { start, end, ground, struck, hit, max }) = met else { continue };
             let delta = end - start;
-            // A splash starts on a wet surface and must be able to leave it.
-            let wet = self.resolved_spray && (delta.y <= 0. || world.material(start.floor().as_ivec3()) != WATER);
-            let ground = Flight::sweep(world, start, end, wet);
-            let mut max = ground.as_ref().map_or(1., |h| h.t);
-            let mut hit = ground.map(|h| (Hit { body: 0, cell: h.cell }, Flight::destination(h)));
-            let mut struck = None;
-            let lo = start.min(end).floor() - 1.0;
-            let hi = start.max(end).ceil() + 1.0;
-            for &(b, (min, max_corner)) in &targets {
-                if hi.cmplt(min).any() || lo.cmpgt(max_corner).any() {
-                    continue;
-                }
-                // Seen from the body, the water also comes at it with the
-                // speed the body has: a blade can strike water that is
-                // slower than it is, or standing in the air.
-                let from = if self.drops { start + b.motion().at(start) * (dt / cm) } else { start };
-                if let Some(h) = b.raycast(from, end - from, max) {
-                    if h.t <= max {
-                        max = h.t;
-                        let at = from + (end - from) * max;
-                        let surface = (at + h.normal * 0.01).floor().as_ivec3();
-                        hit = Some((Hit { body: b.id, cell: h.local_cell }, wcell(surface)));
-                        struck = Some((b, h.normal, at));
-                    }
-                }
-            }
             if let Some((body, normal, at)) = struck {
                 let mass = f32::from(f.units) / f32::from(UNIT);
                 if self.drops {
@@ -2274,7 +2297,7 @@ impl Water {
                             f.from = at + normal * 0.05;
                             f.vel = leaving / cm;
                             f.launch = tick;
-                            f.forecast(world, tick);
+                            renewed.push(index);
                             continue;
                         }
                         if !inside {
@@ -2285,7 +2308,7 @@ impl Water {
                         continue;
                     }
                 } else {
-                    let velocity = delta * (cm / dt);
+                    let velocity = delta * (cm / crate::sim::DT as f32);
                     self.impacts.entry(body.id).or_default().collide(body, at, normal, velocity, mass);
                 }
             }
@@ -2302,15 +2325,14 @@ impl Water {
                     f.from = at + normal * 0.05;
                     f.vel = (arriving + normal * approach) * SLIDE / cm + (normal * (approach * REBOUND) + fan(normal, approach, tick, index, f.units)) / cm;
                     f.launch = tick;
-                    f.forecast(world, tick);
+                    renewed.push(index);
                     continue;
                 }
                 if g.material == WATER && approach > CROWN_MS && f.units >= 4 {
                     let units = f.units / 4;
                     f.units -= units;
                     let vel = (Vec3::Y * (approach * CROWN) + fan(Vec3::Y, approach, tick, index, units)) / cm;
-                    let mut up = Flight { units, from: at + Vec3::Y * 0.5, vel, launch: tick, land: tick, src: Flight::EXTERNAL, to: Flight::EXTERNAL };
-                    up.forecast(world, tick);
+                    let up = Flight { units, from: at + Vec3::Y * 0.5, vel, launch: tick, land: tick, src: Flight::EXTERNAL, to: Flight::EXTERNAL };
                     thrown.push(up);
                 }
             }
@@ -2327,12 +2349,78 @@ impl Water {
                     (f.from, f.vel) = f.sample(tick);
                     f.launch = tick;
                 }
-                f.forecast(world, tick);
+                renewed.push(index);
             }
         }
+        renewed.extend(flights.len()..flights.len() + thrown.len());
         flights.extend(thrown);
+        let mut next = renewed.into_iter().peekable();
+        let anew = flights.iter_mut().enumerate().filter(|(i, _)| next.next_if_eq(i).is_some()).map(|(_, f)| f).collect();
+        Flight::forecast_all(anew, world, tick);
         self.flights = flights;
         impacts
+    }
+
+    /// What each of `flights` meets first on its way through `tick`: the
+    /// ground or a body (`None` for one that is not on its way).
+    fn meetings<'a>(&self, world: &World, bodies: &'a [crate::body::VoxelBody], flights: &[Flight], tick: u64) -> Vec<Option<Met<'a>>> {
+        // Transform each body's bounds once for the whole batch. Only a
+        // segment crossing the box needs a sweep in the body's local grid.
+        let targets: Vec<_> = bodies.iter().map(|b| (b, b.world_aabb())).collect();
+        let turn = crate::sim::DT as f32 / crate::voxel_size_m();
+        let part = |flights: &[Flight]| -> Vec<Option<Met<'a>>> {
+            let ways: Vec<_> = flights.iter().map(|f| (tick > f.launch && tick <= f.land).then(|| (f.sample(tick - 1).0, f.sample(tick).0))).collect();
+            // Most bodies are nowhere near any of this water.
+            let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+            for (start, end) in ways.iter().flatten() {
+                lo = lo.min(start.min(*end));
+                hi = hi.max(start.max(*end));
+            }
+            let (lo, hi) = (lo.floor() - 1.0, hi.ceil() + 1.0);
+            let near: Vec<_> = targets.iter().filter(|(_, (min, max))| !(hi.cmplt(*min).any() || lo.cmpgt(*max).any())).collect();
+            let mut cells = Cells::new(world);
+            ways.into_iter().map(|way| way.map(|(start, end)| self.meeting(&mut cells, &near, start, end, turn))).collect()
+        };
+        if flights.len() < 2 * FLIGHTS_PER_PART {
+            return part(flights);
+        }
+        use rayon::prelude::*;
+        let parts: Vec<_> = crate::gen::tick_workers().install(|| flights.par_chunks(FLIGHTS_PER_PART).map(part).collect());
+        parts.into_iter().flatten().collect()
+    }
+
+    /// One way of [`Self::meetings`]. `turn` takes a speed in m/s to cells
+    /// a tick.
+    fn meeting<'a>(&self, cells: &mut Cells, targets: &[&(&'a crate::body::VoxelBody, (Vec3, Vec3))], start: Vec3, end: Vec3, turn: f32) -> Met<'a> {
+        // A splash starts on a wet surface and must be able to leave it.
+        let wet = self.resolved_spray && (end.y - start.y <= 0. || cells.material(floor(start)) != WATER);
+        let ground = Flight::sweep(cells, start, end, wet);
+        let mut max = ground.as_ref().map_or(1., |h| h.t);
+        let mut hit = ground.map(|h| (Hit { body: 0, cell: h.cell }, Flight::destination(h)));
+        let mut struck = None;
+        if !targets.is_empty() {
+            let lo = start.min(end).floor() - 1.0;
+            let hi = start.max(end).ceil() + 1.0;
+            for &&(b, (min, max_corner)) in targets {
+                if hi.cmplt(min).any() || lo.cmpgt(max_corner).any() {
+                    continue;
+                }
+                // Seen from the body, the water also comes at it with the
+                // speed the body has: a blade can strike water that is
+                // slower than it is, or standing in the air.
+                let from = if self.drops { start + b.motion().at(start) * turn } else { start };
+                if let Some(h) = b.raycast(from, end - from, max) {
+                    if h.t <= max {
+                        max = h.t;
+                        let at = from + (end - from) * max;
+                        let surface = (at + h.normal * 0.01).floor().as_ivec3();
+                        hit = Some((Hit { body: b.id, cell: h.local_cell }, wcell(surface)));
+                        struck = Some((b, h.normal, at));
+                    }
+                }
+            }
+        }
+        Met { start, end, ground, struck, hit, max }
     }
 
     // A hit can finish inside a full water cell. Follow open faces
@@ -2681,6 +2769,70 @@ mod tests {
     use crate::material::ids::STONE;
     use crate::sim::{parse_replay, run_headless, write_replay, Command, Sim};
     use crate::world::EditShape;
+
+    /// Thousands of parcels are followed in parts on several cores, through
+    /// a reader that skips open air: each must meet exactly what it meets
+    /// alone, by a plain ray through the world, on both sides of the origin.
+    #[test]
+    fn a_crowd_of_parcels_meets_what_each_would_alone() {
+        let mut world = World::with_chunks(IVec3::new(3, 3, 3));
+        world.fill_box(IVec3::ZERO, IVec3::new(96, 9, 96), STONE);
+        world.fill_box(IVec3::new(0, 9, 0), IVec3::new(48, 20, 96), WATER);
+        let h = |i: i32, k: i32| (crate::rng::hash2(7, i, k) % 10_000) as f32 / 10_000.;
+        for i in 0..200 {
+            let p = (Vec3::new(h(i, 0), h(i, 1), h(i, 2)) * 90.).as_ivec3();
+            world.write_cells(&[(p, STONE)]);
+        }
+        let cells: Vec<_> = (0..4096).map(|i| (IVec3::new(40 + i % 16, 40 + i / 16 % 16, 40 + i / 256), STONE)).collect();
+        let mut near = crate::body::VoxelBody::from_world_cells(1, &cells);
+        near.angvel = Vec3::new(1., 4., 2.);
+        let mut far = near.clone();
+        far.id = 2;
+        far.pos += Vec3::X * 5_000.;
+        let bodies = [near, far];
+        let flights: Vec<Flight> = (0..6000)
+            .map(|i| Flight {
+                units: 8,
+                from: Vec3::new(h(i, 3), h(i, 4), h(i, 5)) * 110. - 8.,
+                vel: (Vec3::new(h(i, 6), h(i, 7), h(i, 8)) - 0.5) * 900.,
+                launch: 0,
+                land: 1000,
+                src: Flight::EXTERNAL,
+                to: Flight::EXTERNAL,
+            })
+            .collect();
+        let mut water = Water::new();
+        water.set_rule(crate::sim::SUPPORT_REV);
+        let (mut ground, mut struck, mut open) = (0, 0, 0);
+        for tick in 1..4 {
+            let together = water.meetings(&world, &bodies, &flights, tick);
+            assert_eq!(together.len(), flights.len());
+            for (f, met) in flights.iter().zip(together) {
+                let met = met.expect("on its way");
+                let (start, end) = (f.sample(tick - 1).0, f.sample(tick).0);
+                let wet = end.y <= start.y || world.material(start.floor().as_ivec3()) != WATER;
+                let (lo, hi) = (start.min(end).floor().as_ivec3(), start.max(end).floor().as_ivec3() + IVec3::ONE);
+                let steps = (hi - lo).element_sum() as u32 + 1;
+                let ray = crate::raycast::raycast_cells(&world, lo, hi, start, end - start, steps, |m| blocks_ray(m) || (wet && m == WATER));
+                assert_eq!(met.ground, ray.hit().filter(|h| h.t <= 1.), "{start} to {end}");
+                let alone = water.meetings(&world, &bodies, std::slice::from_ref(f), tick).remove(0).unwrap();
+                assert_eq!(met.max, alone.max);
+                assert_eq!(met.struck.map(|s| (s.0.id, s.1, s.2)), alone.struck.map(|s| (s.0.id, s.1, s.2)));
+                assert_eq!(met.hit.map(|h| h.1), alone.hit.map(|h| h.1));
+                ground += i32::from(met.ground.is_some());
+                struck += i32::from(met.struck.is_some());
+                open += i32::from(met.hit.is_none());
+            }
+        }
+        assert!(ground > 500 && struck > 50 && open > 500, "{ground} on the ground, {struck} on the body, {open} on their way");
+        // and so are the landings foretold for all of them at once
+        let mut together = flights.clone();
+        Flight::forecast_all(together.iter_mut().collect(), &world, 0);
+        for (mut alone, f) in flights.into_iter().zip(together) {
+            alone.forecast(&world, 0);
+            assert_eq!(alone, f);
+        }
+    }
 
     #[test]
     fn a_sheet_of_drops_hits_each_near_cell_once_and_misses_every_distant_body() {

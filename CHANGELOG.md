@@ -123,6 +123,11 @@ until then, anything may change between commits.
 
 ### Changed
 
+- Falling water costs less while it moves exactly as before. What the
+  parcels in the air meet and where they will land is worked out on
+  several cores, open air is passed a brick at a time, and only bodies
+  near the water are looked at. With 5000 to 9000 parcels over a turning
+  wheel a tick takes 10.8 ms instead of 13.6 ms.
 - Many small loose pieces cost about a tenth of what they did. Under rule
   7 a piece of up to 64 collider cells that falls into at most six boxes
   collides as those boxes instead of as a grid of cells: 1000 pieces of

@@ -816,6 +816,54 @@ impl Default for ChunkMap {
     }
 }
 
+/// Reads the cells of a world one after another. The brick read last is
+/// kept: cells along a path lie in the same one, and only a step into
+/// another looks its chunk up.
+pub(crate) struct Cells<'a> {
+    world: &'a World,
+    at: IVec3,
+    brick: Option<&'a Brick>,
+}
+
+impl<'a> Cells<'a> {
+    pub(crate) fn new(world: &'a World) -> Self {
+        Self { world, at: IVec3::ZERO, brick: world.brick(IVec3::ZERO) }
+    }
+
+    /// The coordinate of the brick a cell is in, along one axis.
+    const SHIFT: u32 = BRICK.trailing_zeros();
+
+    #[inline]
+    fn brick(&mut self, at: IVec3) -> Option<&'a Brick> {
+        if at != self.at {
+            self.at = at;
+            self.brick = self.world.brick(at);
+        }
+        self.brick
+    }
+
+    /// As [`World::material`].
+    #[inline]
+    pub(crate) fn material(&mut self, p: IVec3) -> MaterialId {
+        const _: () = assert!(BRICK == 1 << Cells::SHIFT);
+        let Some(brick) = self.brick(IVec3::new(p.x >> Self::SHIFT, p.y >> Self::SHIFT, p.z >> Self::SHIFT)) else { return AIR };
+        let l = IVec3::new(p.x & (BRICK - 1), p.y & (BRICK - 1), p.z & (BRICK - 1));
+        brick.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize)
+    }
+
+    /// Are all bricks with a cell of the box `lo` to `hi` (inclusive) empty?
+    #[inline]
+    pub(crate) fn empty(&mut self, lo: IVec3, hi: IVec3) -> bool {
+        let part = |p: IVec3| IVec3::new(p.x >> Self::SHIFT, p.y >> Self::SHIFT, p.z >> Self::SHIFT);
+        let (a, b) = (part(lo), part(hi));
+        (a.z..=b.z).all(|z| (a.y..=b.y).all(|y| (a.x..=b.x).all(|x| matches!(self.brick(IVec3::new(x, y, z)), None | Some(Brick::Empty)))))
+    }
+
+    pub(crate) fn world(&self) -> &'a World {
+        self.world
+    }
+}
+
 impl ChunkMap {
     #[inline]
     fn index_of(c: &IVec3) -> usize {
@@ -1434,15 +1482,17 @@ impl World {
         for &c in &cs.chunks {
             self.chunks.get_mut(&c).unwrap().revision = self.revision;
         }
-        for &b in &cs.bricks {
-            let (c, l) = (b.div_euclid(IVec3::splat(4)), b.rem_euclid(IVec3::splat(4)));
-            let slot = (l.x + l.y * 4 + l.z * 16) as usize;
+        // (the bricks of a chunk mostly follow one another: one lookup for them)
+        let chunk_of = |b: IVec3| b.div_euclid(IVec3::splat(4));
+        for bricks in cs.bricks.chunk_by(|a, b| chunk_of(*a) == chunk_of(*b)) {
+            let c = chunk_of(bricks[0]);
+            let slots = bricks.iter().map(|b| b.rem_euclid(IVec3::splat(4))).map(|l| (l.x + l.y * 4 + l.z * 16) as usize);
             if compact {
                 if let Some(ch) = self.chunks.get_mut(&c) {
-                    ch.compact_slot(slot);
+                    slots.clone().for_each(|slot| ch.compact_slot(slot));
                 }
             }
-            *self.dirty_bricks.entry(c).or_default() |= 1u64 << slot;
+            *self.dirty_bricks.entry(c).or_default() |= slots.fold(0, |all, slot| all | 1u64 << slot);
         }
     }
 

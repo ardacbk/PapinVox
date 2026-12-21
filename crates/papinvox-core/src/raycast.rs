@@ -161,6 +161,20 @@ pub fn pick_liquid(world: &World, o: Vec3, d: Vec3, reach: f32) -> Option<Hit> {
 }
 
 pub(crate) fn raycast_cells(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3, d: Vec3, max_steps: u32, stops: impl Fn(MaterialId) -> bool) -> RayResult {
+    raycast_through(|cell| world.material(cell), bmin, bmax, o, d, max_steps, stops)
+}
+
+/// [`raycast_cells`], the cells read by `material`: many short rays close
+/// to one another share a [`crate::world::Cells`].
+pub(crate) fn raycast_through(
+    mut material: impl FnMut(IVec3) -> MaterialId,
+    bmin: IVec3,
+    bmax: IVec3,
+    o: Vec3,
+    d: Vec3,
+    max_steps: u32,
+    stops: impl Fn(MaterialId) -> bool,
+) -> RayResult {
     let inv = inv_dir(d);
     let (t0, t1, entry_axis) = slab(o, inv, bmin.as_vec3(), bmax.as_vec3());
     let t_start = t0.max(0.0);
@@ -176,7 +190,7 @@ pub(crate) fn raycast_cells(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3, d:
     }
     let mut t = t_start;
     for _ in 0..max_steps {
-        let m = world.material(cell);
+        let m = material(cell);
         if stops(m) {
             return RayResult::Hit(Hit { cell, normal, t, material: m });
         }
