@@ -8,6 +8,7 @@
 use crate::packed::{Packed, PackedBrick};
 use glam::IVec3;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub type MaterialId = u16;
 pub const AIR: MaterialId = 0;
@@ -214,6 +215,25 @@ impl Default for Chunk {
 }
 
 impl Chunk {
+    /// The chunk to keep in a world. Chunks of one material (or air), as
+    /// generated, are one and the same allocation, however many there are:
+    /// a mountain is millions of chunks of plain rock.
+    pub fn shared(self) -> Arc<Chunk> {
+        // a few materials a thread, and no count that every thread writes
+        thread_local! {
+            static WHOLE: std::cell::RefCell<crate::fasthash::FastMap<MaterialId, Arc<Chunk>>> = Default::default();
+        }
+        let m = match self.fill {
+            Brick::Empty => AIR,
+            Brick::Uniform(m) if m != AIR => m,
+            _ => return Arc::new(self),
+        };
+        if !self.is_collapsed() || self.revision != 0 {
+            return Arc::new(self);
+        }
+        WHOLE.with_borrow_mut(|whole| whole.entry(m).or_insert_with(|| Arc::new(self)).clone())
+    }
+
     /// A solid chunk stored as one fill brick.
     pub(crate) fn uniform(material: MaterialId) -> Self {
         Self { fill: Brick::Uniform(material), ..Default::default() }
@@ -914,20 +934,12 @@ impl ChunkMap {
         self.0.iter().flat_map(|s| s.values()).map(|a| &**a)
     }
 
-    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Chunk> {
-        std::sync::Arc::make_mut(&mut self.0)
-            .iter_mut()
-            .filter(|s| !s.is_empty())
-            .flat_map(|s| std::sync::Arc::make_mut(s).values_mut())
-            .map(std::sync::Arc::make_mut)
+    fn shared_mut(&mut self) -> impl Iterator<Item = &mut Arc<Chunk>> {
+        std::sync::Arc::make_mut(&mut self.0).iter_mut().filter(|s| !s.is_empty()).flat_map(|s| std::sync::Arc::make_mut(s).values_mut())
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&IVec3, &Chunk)> {
         self.0.iter().flat_map(|s| s.iter()).map(|(c, a)| (c, &**a))
-    }
-
-    pub(crate) fn insert(&mut self, c: IVec3, chunk: Chunk) {
-        self.shard_mut(&c).insert(c, std::sync::Arc::new(chunk));
     }
 
     /// Streaming can borrow generated terrain from the column cache until
@@ -1028,6 +1040,12 @@ impl World {
         self.chunks.get(&c)
     }
 
+    /// Chunk `c` to share with another world ([`World::insert_shared_chunk`]):
+    /// neither sees what is later written to the other.
+    pub fn shared_chunk(&self, c: IVec3) -> Option<&Arc<Chunk>> {
+        self.chunks.shard(&c).get(&c)
+    }
+
     pub fn chunk_coords(&self) -> impl Iterator<Item = &IVec3> {
         self.chunks.keys()
     }
@@ -1037,7 +1055,12 @@ impl World {
     }
 
     pub fn insert_chunk(&mut self, c: IVec3, chunk: Chunk) {
-        self.chunks.insert(c, chunk);
+        self.insert_shared_chunk(c, chunk.shared());
+    }
+
+    /// [`World::insert_chunk`] without a copy of the cells.
+    pub fn insert_shared_chunk(&mut self, c: IVec3, chunk: Arc<Chunk>) {
+        self.chunks.insert_shared(c, chunk);
         if self.dirty_all {
             return;
         }
@@ -1049,10 +1072,25 @@ impl World {
         self.chunks.reserve(n);
     }
 
+    /// A world of these chunks, nothing dirty. Its tables are made for the
+    /// count of them: grown a chunk at a time, each would leave the smaller
+    /// ones it was copied from behind as holes in the heap.
+    pub(crate) fn of_chunks(parts: Vec<Vec<(IVec3, Arc<Chunk>)>>) -> Self {
+        let mut counts = vec![0usize; SHARDS];
+        for (c, _) in parts.iter().flatten() {
+            counts[ChunkMap::index_of(c)] += 1;
+        }
+        let mut shards: Vec<Shard> = counts.into_iter().map(|n| Shard::with_capacity_and_hasher(n, Default::default())).collect();
+        for (c, ch) in parts.into_iter().flatten() {
+            shards[ChunkMap::index_of(&c)].insert(c, ch);
+        }
+        World { chunks: ChunkMap(Arc::new(shards.into_iter().map(Arc::new).collect())), ..World::default() }
+    }
+
     /// Put in a chunk that holds what the generator makes there (loading
     /// land, see [`crate::stream`]): nothing to redraw, no revision.
-    pub(crate) fn insert_generated(&mut self, c: IVec3, chunk: Chunk) {
-        self.chunks.insert(c, chunk);
+    pub(crate) fn insert_generated(&mut self, c: IVec3, chunk: Arc<Chunk>) {
+        self.chunks.insert_shared(c, chunk);
     }
 
     pub fn get(&self, p: IVec3) -> Voxel {
@@ -1166,8 +1204,13 @@ impl World {
     }
 
     pub fn compact_all(&mut self) {
-        for ch in self.chunks.values_mut() {
-            ch.compact();
+        for slot in self.chunks.shared_mut() {
+            if !slot.is_collapsed() {
+                Arc::make_mut(slot).compact();
+            }
+            if slot.is_collapsed() {
+                *slot = Chunk::clone(slot).shared();
+            }
         }
     }
 

@@ -508,7 +508,7 @@ impl FarTerrain for FarLand {
         caves.lowest(cx, cz, ((ground - 30.0) * res) as i32)
     }
 
-    fn column(&self, shift: u32, cx: i32, cz: i32, cy: Range<i32>) -> Vec<Option<Chunk>> {
+    fn column(&self, shift: u32, cx: i32, cz: i32, cy: Range<i32>) -> Vec<Option<Arc<Chunk>>> {
         let res = self.p.res as f32;
         let cell = (1 << shift) as f32 / res;
         let o = IVec2::new(cx, cz) * CHUNK;
@@ -608,10 +608,14 @@ impl FarTerrain for FarLand {
                 self.draw_tree(&t, &mut chunks, cy.start, o, shift);
             }
         }
-        for ch in chunks.iter_mut().flatten() {
-            ch.compact();
-        }
         chunks
+            .into_iter()
+            .map(|ch| {
+                let mut ch = ch?;
+                ch.compact();
+                Some(ch.shared())
+            })
+            .collect()
     }
 
     fn top(&self, lo: IVec2, hi: IVec2) -> i32 {

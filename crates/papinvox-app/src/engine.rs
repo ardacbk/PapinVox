@@ -11,7 +11,7 @@ use glam::{IVec2, IVec3, Vec2, Vec3, Vec4};
 use papinvox_core::body::VoxelBody;
 use papinvox_core::effects::Effects;
 use papinvox_core::gen::{GenParams, Scene};
-use papinvox_core::lod::{FarTerrain, Level, Lod};
+use papinvox_core::lod::{FarTerrain, Level, LevelSpec, Lod};
 use papinvox_core::material::{ids, PLACEABLE};
 use papinvox_core::player::{eye_height, Player};
 use papinvox_core::prefab::Prefab;
@@ -431,9 +431,10 @@ pub struct Engine {
     uploads: Vec<Upload>,
     /// Coarse copies of the world and the far land for distant pixels
     /// ([`Engine::want_lod`]), once built.
-    /// Shared with the build of the next levels, which takes most of its
-    /// columns from them (the edits made meanwhile wait in `lod_missed`).
-    lod: Option<std::sync::Arc<Lod>>,
+    /// Their cells are lent to the build of the next levels, which takes
+    /// most of its columns from them: while it runs these only hold what
+    /// the renderer draws (the edits made meanwhile wait in `lod_missed`).
+    lod: Option<Lod>,
     /// The levels being built on another thread, and the bricks changed
     /// meanwhile (brought in when they are done).
     lod_centre: IVec2,
@@ -449,8 +450,9 @@ pub struct Engine {
     /// kept with it. None for a world not made so, and after a load.
     pub land_cache: Option<crate::land_cache::LandCache>,
     lod_missed: Vec<IVec3>,
-    /// The levels show land that is no longer there: built again from
-    /// scratch.
+    /// The window on screen or the levels show land that is no longer
+    /// there: built again from scratch.
+    near_stale: bool,
     lod_stale: bool,
     /// Changes of the levels for the renderer, by level; `lod_new`: the
     /// levels were built anew (or dropped) and go up whole.
@@ -474,8 +476,6 @@ pub struct Engine {
     /// draw instead of it. And those changed while a near window was built.
     outside: World,
     near_missed: Vec<IVec3>,
-    /// The window before the one drawn: it lends the next one its columns.
-    near_old: Option<Level>,
     /// The eye's horizontal speed (cells/s, smoothed) and where it was
     /// last seen, to build the next window ahead of it.
     near_vel: Vec2,
@@ -546,8 +546,8 @@ fn rock_round(near: &mut Level, dug: &[IVec3], world: &World, home: IVec3) -> Ve
             if at_home || !(n * per).cmpge(lo).all() || !((n + IVec3::ONE) * per).cmple(hi).all() || near.world.chunk(n).is_some() {
                 continue;
             }
-            let Some(ch) = world.chunk(n) else { continue };
-            near.world.insert_chunk(n, ch.clone());
+            let Some(ch) = world.shared_chunk(n) else { continue };
+            near.world.insert_shared_chunk(n, ch.clone());
             bricks.extend((0..64).map(|i| n * per + IVec3::new(i % 4, (i / 4) % 4, i / 16)));
         }
     }
@@ -572,8 +572,9 @@ const FOCUS_WAIT_TICKS: u32 = 30;
 /// The coarse levels over `world` (`size` cells from the origin), with the
 /// far land of the landscape `origin` around it when it has one, as the
 /// changed chunks `edits` past the box make it.
-/// `old`: the levels on screen, to take the columns they share from.
-fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, background: bool, old: Option<&Lod>, edits: &World) -> Lod {
+/// `old`: the cells of the levels on screen, to take the columns they share
+/// from.
+fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, background: bool, old: Vec<(LevelSpec, World)>, edits: &World) -> Lod {
     let far = papinvox_core::far::FarLand::new(origin);
     let edited = far.as_ref().map(|f| papinvox_core::lod::Edited::new(f, edits));
     let far = edited.as_ref().map(|f| f as &dyn FarTerrain);
@@ -689,6 +690,7 @@ impl Engine {
             lod_cache: None,
             land_cache: None,
             lod_missed: Vec::new(),
+            near_stale: false,
             lod_stale: false,
             lod_uploads: Vec::new(),
             lod_new: false,
@@ -701,7 +703,6 @@ impl Engine {
             near_uploads: Vec::new(),
             outside: World::new(),
             near_missed: Vec::new(),
-            near_old: None,
             near_vel: Vec2::ZERO,
             focus_wait: 0,
             near_started: None,
@@ -1214,7 +1215,7 @@ impl Engine {
                 self.track_lod(&bricks);
                 if had {
                     self.near_at = None;
-                    self.near_old = None;
+                    self.near_stale = true;
                     self.lod_stale = true;
                 }
                 self.view.reset_history = true;
@@ -1240,7 +1241,6 @@ impl Engine {
                 self.outside = World::new();
                 self.take_outside_changes();
                 self.near_missed.clear();
-                self.near_old = None;
                 if wanted {
                     self.want_lod();
                 }
@@ -1280,8 +1280,11 @@ impl Engine {
         // what was made, not read, is kept for the next start (written
         // now, not while the first view was built on every core)
         let world = self.land_cache.as_mut().and_then(|c| c.unwritten.take().map(|w| (c.store.clone(), c.world_key, w)));
-        let lod =
-            self.lod_cache.take().filter(|c| !c.2.load(std::sync::atomic::Ordering::Relaxed)).and_then(|(store, key, _)| Some((store, key, self.lod.clone()?)));
+        let lod = self
+            .lod_cache
+            .take()
+            .filter(|c| !c.2.load(std::sync::atomic::Ordering::Relaxed))
+            .and_then(|(store, key, _)| Some((store, key, self.lod.as_ref()?.cells())));
         if world.is_none() && lod.is_none() {
             return;
         }
@@ -1323,8 +1326,8 @@ impl Engine {
                 if let Some(l) = &mut level {
                     let mut bricks = vec![];
                     for &c in &self.near_missed {
-                        if let Some(ch) = self.outside.chunk(c) {
-                            l.world.insert_chunk(c, ch.clone());
+                        if let Some(ch) = self.outside.shared_chunk(c) {
+                            l.world.insert_shared_chunk(c, ch.clone());
                             bricks.extend((0..64).map(|i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16)));
                         }
                     }
@@ -1334,11 +1337,8 @@ impl Engine {
                     bricks.retain(|b| b.cmpge(lo).all() && b.cmplt(hi).all());
                     l.grid.update(&l.world, &bricks);
                 }
-                // the next window borrows from this one
                 if let Some(old) = std::mem::replace(&mut self.near, level) {
-                    if let Some(older) = self.near_old.replace(old) {
-                        std::thread::spawn(move || drop(older)); // thousands of chunks
-                    }
+                    std::thread::spawn(move || drop(old)); // thousands of chunks
                 }
                 self.near_new = true;
                 self.near_uploads.clear();
@@ -1383,7 +1383,9 @@ impl Engine {
         let workers = if now_or_never { cores } else { (cores - 1).max(1) };
         let edits = self.outside.snapshot();
         self.near_missed.clear();
-        let old = self.near_old.take();
+        // the window on screen lends this one its columns
+        let stale = std::mem::take(&mut self.near_stale);
+        let old = self.near.as_ref().filter(|_| !stale).map(|l| (l.spec, l.world.snapshot()));
         // the columns the simulation's land made are not made again
         let cache = self.sim.stream.as_ref().map(|st| st.cache());
         self.near_started = Some(now);
@@ -1437,9 +1439,9 @@ impl Engine {
         let mut keys: Vec<IVec3> = self.sim.world.chunk_coords().filter(|c| !inside(c)).copied().collect();
         keys.sort_unstable_by_key(|c| (c.x, c.y, c.z));
         for c in keys {
-            let ch = self.sim.world.chunk(c).unwrap();
+            let ch = self.sim.world.shared_chunk(c).unwrap();
             if ch.revision > 0 {
-                self.outside.insert_chunk(c, ch.clone());
+                self.outside.insert_shared_chunk(c, ch.clone());
             }
         }
         self.outside.revision += 1;
@@ -1457,8 +1459,8 @@ impl Engine {
         chunks.sort_unstable_by_key(|c| (c.x, c.y, c.z));
         chunks.dedup();
         for &c in &chunks {
-            match self.sim.world.chunk(c) {
-                Some(ch) => self.outside.insert_chunk(c, ch.clone()),
+            match self.sim.world.shared_chunk(c) {
+                Some(ch) => self.outside.insert_shared_chunk(c, ch.clone()),
                 None => drop(self.outside.unload_chunk(c)),
             }
             if self.near_job.is_some() {
@@ -1552,12 +1554,15 @@ impl Engine {
         let world = self.lod_source.take().unwrap_or_else(|| self.sim.world.snapshot());
         let (size, origin) = (self.size, self.origin.clone());
         self.lod_missed.clear();
-        let old = if std::mem::take(&mut self.lod_stale) { None } else { self.lod.clone() };
+        let mut old = self.lod.as_mut().map(Lod::take_cells).unwrap_or_default();
+        let stale = std::mem::take(&mut self.lod_stale);
         let edits = self.outside.snapshot();
         // the first view of the world as made: kept on disk (see `land_cache`)
         self.lod_cache = None;
-        if let Some(c) =
-            self.land_cache.as_ref().filter(|c| self.loading && old.is_none() && c.revision == world.revision && edits.chunk_coords().next().is_none())
+        if let Some(c) = self
+            .land_cache
+            .as_ref()
+            .filter(|c| self.loading && (stale || old.is_empty()) && c.revision == world.revision && edits.chunk_coords().next().is_none())
         {
             let reach = (FAR_REACH_M * Self::cells_per_metre()) as i32;
             let parts = [centre.x, centre.y, size.x, size.y, size.z, reach].map(i32::to_le_bytes);
@@ -1566,6 +1571,9 @@ impl Engine {
         }
         let cached = self.lod_cache.clone();
         self.lod_job = Some(std::thread::spawn(move || {
+            if stale {
+                old.clear(); // here, not on the frame thread
+            }
             if let Some((store, key, read)) = cached {
                 if let Some(lod) = store.read("lod", key).and_then(|b| papinvox_core::cache::lod_from_bytes(&b, key)) {
                     read.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1574,7 +1582,7 @@ impl Engine {
                     return (lod, world);
                 }
             }
-            (build_lod(&world, size, &origin, centre, background, old.as_deref(), &edits), world)
+            (build_lod(&world, size, &origin, centre, background, old, &edits), world)
         }));
     }
 
@@ -1582,16 +1590,20 @@ impl Engine {
     pub fn wait_lod(&mut self) {
         self.start_lod(false);
         while let Some(job) = self.lod_job.take() {
-            let Ok(lod) = job.join() else { break };
+            let Ok(lod) = job.join() else {
+                self.lod_stale = true;
+                break;
+            };
             self.finish_lod(lod);
             self.start_lod(false);
         }
         self.start_near(true);
     }
 
-    /// The coarse levels, once built.
+    /// The coarse levels, once built. (While the next ones are built their
+    /// cells are away; their GPU forms stay.)
     pub fn lod(&self) -> Option<&Lod> {
-        self.lod.as_deref()
+        self.lod.as_ref()
     }
 
     /// Changes of the coarse levels since the last call: whether they were
@@ -1608,7 +1620,7 @@ impl Engine {
             lod.update(&self.sim.world, &missed);
             self.sync_lod_source(&missed);
         }
-        if let Some(retired) = self.lod.replace(std::sync::Arc::new(lod)) {
+        if let Some(retired) = self.lod.replace(lod) {
             // A window contains thousands of separately allocated chunks.
             // Releasing those on the frame thread stalls the swap even
             // when the new GPU buffer is uploaded in slices.
@@ -1638,8 +1650,7 @@ impl Engine {
         if self.lod_job.is_some() || self.lod_new || !self.lod_uploads.is_empty() || self.loading {
             return false;
         }
-        let Some(levels) = self.lod.take() else { return false };
-        let Ok(mut lod) = Arc::try_unwrap(levels).map_err(|levels| self.lod = Some(levels)) else { return false };
+        let Some(mut lod) = self.lod.take() else { return false };
         let world = self.sim.world.snapshot();
         let mut source = self.lod_source.take();
         let dirty = dirty.to_vec();
@@ -1662,7 +1673,7 @@ impl Engine {
             self.sync_lod_source(&missed);
             self.lod_uploads.extend(lod.update(&self.sim.world, &missed));
         }
-        self.lod = Some(Arc::new(lod));
+        self.lod = Some(lod);
     }
 
     /// Bring the coarse levels after the changed bricks `dirty` (or keep them
@@ -1674,8 +1685,10 @@ impl Engine {
             return;
         }
         if self.lod_job.as_ref().is_some_and(|j| j.is_finished()) {
-            if let Some(Ok(lod)) = self.lod_job.take().map(|j| j.join()) {
-                self.finish_lod(lod);
+            match self.lod_job.take().map(|j| j.join()) {
+                Some(Ok(lod)) => self.finish_lod(lod),
+                // the cells it had are gone
+                _ => self.lod_stale = true,
             }
         }
         if dirty.is_empty() {
@@ -1683,11 +1696,10 @@ impl Engine {
         }
         if self.lod_job.is_some() {
             self.lod_missed.extend_from_slice(dirty);
-        } else {
-            self.sync_lod_source(dirty);
+            return;
         }
-        // (not while the next build reads them: `lod_missed` holds these)
-        if let Some(lod) = self.lod.as_mut().and_then(std::sync::Arc::get_mut) {
+        self.sync_lod_source(dirty);
+        if let Some(lod) = &mut self.lod {
             let ups = lod.update(&self.sim.world, dirty);
             self.lod_uploads.extend(ups);
         }
@@ -1845,7 +1857,7 @@ impl Engine {
         };
         let patching = dirty.len() >= 4096 && !ready.is_empty() && self.start_patch(&dirty);
         let parallel = large && self.lod_job.is_none();
-        if let Some(lod) = self.lod.as_mut().filter(|_| parallel).and_then(std::sync::Arc::get_mut) {
+        if let Some(lod) = self.lod.as_mut().filter(|_| parallel) {
             let world = &self.sim.world;
             let source = &mut self.lod_source;
             let (up, levels) = std::thread::scope(|scope| {
@@ -2619,14 +2631,65 @@ struct LevelPatch {
 #[cfg(test)]
 mod patch_tests {
     use super::*;
-    use papinvox_core::lod::LevelSpec;
+    use papinvox_core::world::{Brick, Chunk};
+
+    /// The eye moves on, and the next levels are built from the cells of the
+    /// last: what is dug before and meanwhile is in them, as if they were
+    /// built from nothing.
+    #[test]
+    fn edits_during_a_build_reach_the_levels_made_from_the_last() {
+        papinvox_core::set_res(1);
+        let mut e = Engine::generate(GenParams { chunks: IVec3::new(4, 8, 10), trees: false, bridge: false, ..Default::default() });
+        e.wait_lod();
+        let dig = |e: &mut Engine, at: IVec3| {
+            let mut bricks = vec![];
+            for i in 0..64 {
+                let b = at + IVec3::new(i % 4, (i / 4) % 4, i / 16);
+                e.sim.world.fill_box(b * 8, b * 8 + 8, ids::GLOW);
+                bricks.push(b);
+            }
+            e.track_lod(&bricks);
+        };
+        dig(&mut e, IVec3::new(4, 24, 8));
+        let last = e.lod().unwrap().cells();
+        e.camera.pos.x -= (LOD_STEP_M + 1.0) * Engine::cells_per_metre();
+        e.start_lod(true);
+        assert!(e.lod_job.is_some());
+        assert!(e.lod().unwrap().levels.iter().all(|l| l.world.chunk_coords().next().is_none()), "the cells are lent");
+        dig(&mut e, IVec3::new(8, 24, 20));
+        e.wait_lod();
+        assert!(e.lod_missed.is_empty());
+        let fresh = build_lod(&e.sim.world, e.size, &e.origin, e.lod_centre, false, vec![], &e.outside);
+        let lod = e.lod().unwrap();
+        assert_eq!(lod.levels.len(), fresh.levels.len());
+        for ((l, f), (_, last)) in lod.levels.iter().zip(&fresh.levels).zip(&last) {
+            assert_eq!(l.spec, f.spec);
+            assert!(f.world.chunk_coords().next().is_some());
+            let coords: std::collections::HashSet<IVec3> = l.world.chunk_coords().chain(f.world.chunk_coords()).copied().collect();
+            for c in coords {
+                let same =
+                    |a: Option<&Chunk>, b: Option<&Chunk>| (0..64).all(|k| a.map_or(&Brick::Empty, |a| a.brick(k)) == b.map_or(&Brick::Empty, |b| b.brick(k)));
+                // (A column the finer level has just reached, or left, may
+                // stay as it was: made by the landscape in place of reduced
+                // from that level, or the other way round.)
+                let lent = l.world.chunk(c);
+                assert!(same(lent, f.world.chunk(c)) || same(lent, last.chunk(c)), "level {} chunk {c}", l.spec.shift);
+            }
+        }
+        // 32 cells a side: whole cells up to level 5
+        for l in lod.levels.iter().filter(|l| l.spec.shift <= 5) {
+            for at in [IVec3::new(4, 24, 8), IVec3::new(8, 24, 20)] {
+                assert_eq!(l.world.material((at * 8) >> l.spec.shift), ids::GLOW, "level {}, dug at {at}", l.spec.shift);
+            }
+        }
+    }
 
     #[test]
     fn edits_during_a_coarse_patch_win_over_the_snapshot() {
         let chunks = IVec3::splat(4);
         let mut e = Engine::with_chunks(World::with_chunks(chunks), chunks);
         let spec = LevelSpec { shift: 1, origin: IVec3::ZERO, dims: IVec3::splat(64) };
-        e.lod = Some(Arc::new(Lod::from_levels(vec![(spec, World::with_chunks(IVec3::splat(2)))])));
+        e.lod = Some(Lod::from_levels(vec![(spec, World::with_chunks(IVec3::splat(2)))]));
         e.lod_source = Some(e.sim.world.snapshot());
         e.sim.world.fill_box(IVec3::ZERO, IVec3::splat(8), ids::STONE);
         assert!(e.start_patch(&[IVec3::ZERO]));

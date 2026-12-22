@@ -111,8 +111,31 @@ fn half_chunks(metres: f32) -> i32 {
 
 /// The rows of the far land's fine column (`cx`, `cz`) as generated, from
 /// row 0 up to over everything on it (all air above).
-type Rows = Arc<[Option<Arc<Chunk>>]>;
-type CachedRows = Arc<std::sync::OnceLock<Rows>>;
+struct Rows {
+    /// The rows under this one hold the same chunk as it, the first of
+    /// `chunks`: the rock of a mountain, hundreds of rows deep.
+    deep: usize,
+    chunks: Box<[Option<Arc<Chunk>>]>,
+}
+
+impl Rows {
+    fn new(mut chunks: Vec<Option<Arc<Chunk>>>) -> Self {
+        let same = |a: &Option<Arc<Chunk>>, b: &Option<Arc<Chunk>>| matches!((a, b), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
+        let deep = chunks.iter().skip(1).take_while(|c| same(c, &chunks[0])).count();
+        chunks.drain(..deep);
+        Self { deep, chunks: chunks.into() }
+    }
+
+    fn len(&self) -> usize {
+        self.deep + self.chunks.len()
+    }
+
+    fn get(&self, row: usize) -> Option<&Arc<Chunk>> {
+        self.chunks.get(row.saturating_sub(self.deep))?.as_ref()
+    }
+}
+
+type CachedRows = Arc<std::sync::OnceLock<Arc<Rows>>>;
 
 /// Fine columns of the far land as generated, shared by the land loaded
 /// into the simulation ([`Stream`]) and the land drawn in fine cells round
@@ -135,7 +158,7 @@ impl ColumnCache {
     }
 
     /// Column (`cx`, `cz`), made here if no one made it yet.
-    fn get_or_make(&self, far: &FarLand, cx: i32, cz: i32) -> Rows {
+    fn get_or_make(&self, far: &FarLand, cx: i32, cz: i32) -> Arc<Rows> {
         // The focus, prefetch and display workers often meet at the same
         // column. Reserve its slot before generating outside the map lock.
         let mut map = self.map.lock().unwrap();
@@ -159,7 +182,7 @@ impl ColumnCache {
         rows.get_or_init(|| {
             let o = IVec2::new(cx, cz) * CHUNK;
             let top = (far.top(o, o + IVec2::splat(CHUNK)).div_euclid(CHUNK) + 1).max(1);
-            far.column(0, cx, cz, 0..top).into_iter().map(|ch| ch.map(Arc::new)).collect()
+            Arc::new(Rows::new(far.column(0, cx, cz, 0..top)))
         })
         .clone()
     }
@@ -173,7 +196,7 @@ pub struct CachedFar<'a> {
 }
 
 impl FarTerrain for CachedFar<'_> {
-    fn column(&self, shift: u32, cx: i32, cz: i32, cy: std::ops::Range<i32>) -> Vec<Option<Chunk>> {
+    fn column(&self, shift: u32, cx: i32, cz: i32, cy: std::ops::Range<i32>) -> Vec<Option<Arc<Chunk>>> {
         if shift != 0 {
             return self.far.column(shift, cx, cz, cy);
         }
@@ -181,7 +204,7 @@ impl FarTerrain for CachedFar<'_> {
         // under row 0 (dug out land only): made here
         let under = if cy.start < 0 { self.far.column(0, cx, cz, cy.start..cy.end.min(0)) } else { vec![] };
         let start = cy.start;
-        cy.map(|y| if y < 0 { under[(y - start) as usize].clone() } else { rows.get(y as usize).and_then(Option::as_deref).cloned() }).collect()
+        cy.map(|y| if y < 0 { under[(y - start) as usize].clone() } else { rows.get(y as usize).cloned() }).collect()
     }
 
     fn top(&self, lo: IVec2, hi: IVec2) -> i32 {
@@ -193,13 +216,13 @@ impl FarTerrain for CachedFar<'_> {
 /// its deepest rock (rays and water stop on that) to [`HEADROOM_M`] of air
 /// over everything that grows on it.
 fn make_column(far: &FarLand, cache: &ColumnCache, cx: i32, cz: i32) -> Column {
-    let chunks = cache.get_or_make(far, cx, cz);
-    let deep = |c: &Option<Arc<Chunk>>| c.as_ref().is_some_and(|ch| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m)));
-    let floor = (chunks.iter().position(|c| !deep(c)).unwrap_or(0) as i32 - 1).max(0);
+    let rows = cache.get_or_make(far, cx, cz);
+    let deep = |y: &usize| rows.get(*y).is_some_and(|ch| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m)));
+    let floor = ((0..rows.len()).find(|y| !deep(y)).unwrap_or(0) as i32 - 1).max(0);
     // room over the land for a walker's head and a thrown piece
     let air = (HEADROOM_M / crate::voxel_size_m() / CHUNK as f32).ceil() as i32;
-    let end = chunks.iter().rposition(Option::is_some).map_or(floor, |i| i as i32 + 1) + air;
-    let chunks = (floor..end).map(|y| chunks.get(y as usize).cloned().flatten().unwrap_or_default()).collect();
+    let end = (0..rows.len()).rev().find(|&y| rows.get(y).is_some()).map_or(floor, |i| i as i32 + 1) + air;
+    let chunks = (floor..end).map(|y| rows.get(y as usize).cloned().unwrap_or_else(|| Chunk::default().shared())).collect();
     Column { floor, chunks }
 }
 
@@ -261,12 +284,12 @@ impl Stream {
     }
 
     /// Chunk `c` as generated (one past a column's loaded rows).
-    fn generated(&self, c: IVec3) -> Chunk {
+    fn generated(&self, c: IVec3) -> Arc<Chunk> {
         if self.in_home(c.x, c.z) {
             // under the box is rock, over it sky
-            return if c.y < 0 { Chunk::uniform(STONE) } else { Chunk::default() };
+            return if c.y < 0 { Chunk::uniform(STONE) } else { Chunk::default() }.shared();
         }
-        self.far.column(0, c.x, c.z, c.y..c.y + 1).pop().flatten().unwrap_or_default()
+        self.far.column(0, c.x, c.z, c.y..c.y + 1).pop().flatten().unwrap_or_else(|| Chunk::default().shared())
     }
 
     /// The column (`cx`, `cz`), from the threads that generate ahead or made
@@ -486,15 +509,15 @@ impl Sim {
         let (from, to) = st.band(cx, cz).unwrap_or((rows.start, rows.start));
         // under the far land: its rock, made together; under the box: rock;
         // over the loaded rows (everything that grows is under their top): air
-        let mut made: Vec<Chunk> = if st.in_home(cx, cz) {
+        let made: Vec<Arc<Chunk>> = if st.in_home(cx, cz) {
             rows.clone().map(|cy| st.generated(IVec3::new(cx, cy, cz))).collect()
         } else if rows.start < from {
-            st.far.column(0, cx, cz, rows.clone()).into_iter().map(Option::unwrap_or_default).collect()
+            st.far.column(0, cx, cz, rows.clone()).into_iter().map(|ch| ch.unwrap_or_else(|| Chunk::default().shared())).collect()
         } else {
-            rows.clone().map(|_| Chunk::default()).collect()
+            rows.clone().map(|_| Chunk::default().shared()).collect()
         };
         let mut coords = vec![];
-        for (cy, ch) in rows.clone().zip(made.drain(..)) {
+        for (cy, ch) in rows.clone().zip(made) {
             let c = IVec3::new(cx, cy, cz);
             if self.world.chunk(c).is_some() {
                 continue;
@@ -698,7 +721,7 @@ impl Sim {
 
 /// The generated rows of the columns `columns` (chunk column → rows) that
 /// `have` does not hold, made on all cores: what a save leaves out.
-pub(crate) fn regenerate(p: &GenParams, columns: &Columns, have: impl Fn(IVec3) -> bool + Sync) -> Vec<(IVec3, Chunk)> {
+pub(crate) fn regenerate(p: &GenParams, columns: &Columns, have: impl Fn(IVec3) -> bool + Sync) -> Vec<(IVec3, Arc<Chunk>)> {
     let Some(st) = Stream::new(p) else { return vec![] };
     let cols: Vec<((i32, i32), (i32, i32))> = columns.iter().map(|(&k, &v)| (k, v)).collect();
     let parts = crate::gen::par_map(&cols, |&((x, z), (from, to))| {
@@ -711,7 +734,7 @@ pub(crate) fn regenerate(p: &GenParams, columns: &Columns, have: impl Fn(IVec3) 
         }
         let (lo, hi) = (missing[0], missing[missing.len() - 1] + 1);
         let made = st.far.column(0, x, z, lo..hi);
-        missing.into_iter().map(|y| (IVec3::new(x, y, z), made[(y - lo) as usize].clone().unwrap_or_default())).collect()
+        missing.into_iter().map(|y| (IVec3::new(x, y, z), made[(y - lo) as usize].clone().unwrap_or_else(|| Chunk::default().shared()))).collect()
     });
     parts.into_iter().flatten().collect()
 }
@@ -756,7 +779,7 @@ mod tests {
         let chunk = IVec3::new(-1, from, 3);
         let p = chunk * CHUNK;
         let original = stream.cache.get_or_make(&stream.far, -1, 3);
-        let pristine = original[from as usize].as_deref().unwrap();
+        let pristine = &**original.get(from as usize).unwrap();
         assert!(std::ptr::eq(pristine, sim.world.chunk(chunk).unwrap()));
         assert_eq!(sim.world.material(p), STONE);
         sim.world.set_raw(p, AIR);

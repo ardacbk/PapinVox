@@ -40,6 +40,12 @@ Each crate keeps what it embeds: `papinvox-core/assets/` holds the forest model,
   copies the directory if shared, then only the affected tables and chunks.
   A table holds groups of 4 × 4 × 4 adjacent chunks. The 1,024 tables are
   selected by a spatial hash, including for negative coordinates.
+- Worlds share chunks too (`World::shared_chunk`, `World::insert_shared_chunk`):
+  the land loaded into the simulation, the window drawn round the eye and the
+  windows made after it hold the same allocation until one of them is written.
+  Chunks of a single material are one allocation each time
+  (`Chunk::shared`), so the rock inside a mountain takes a table entry per
+  chunk and no more.
 - A cell holds a `MaterialId`. The material catalog (`material.rs`) says what
   each id is: density, friction, whether it stops rays, whether it is foliage.
   Ids are stable keys and the built-in catalog (ids below 64) only grows.
@@ -361,7 +367,9 @@ differences in motion.
 
 `papinvox-render` keeps a GPU copy of the grid (`raycast::GpuGrid`): a two-level
 index (groups of 4³ bricks, then bricks) and a pool of packed bricks. After
-each tick only the bricks that changed are uploaded.
+each tick only the bricks that changed are uploaded. Bricks with the same
+packed words use one record. The table that finds a record by its content
+takes 17 bytes each, as the words themselves are compared in the pool.
 
 During initial grid construction, workers pack and hash records in buffers
 per Z slab. Merging slabs in order keeps the pool layout reproducible.
@@ -595,6 +603,18 @@ Large detachments update the fine grid immediately. When the coarse levels
 are idle, a worker reduces a snapshot while the GPU displays the previous
 coarse buffers. The engine reapplies edits made during the job before
 submitting incremental uploads. `Engine::wait_lod` waits for this work too.
+
+When the eye travels, the next coarse levels are built from the cells of the
+last (`Lod::take_cells`), level by level. What a level cannot use is freed
+before it is built. The GPU form of the last levels stays until the new ones
+are sent. `tests/memory.rs` counts this with its own allocator.
+
+On Windows the demo asks for the segment heap in its manifest
+(`crates/papinvox-demo/app.manifest`, put in by `build.rs`). Bricks are
+millions of small blocks that come and go with the land. After a jump to the
+mountains the default heap held 3.9 GB for 2.4 GB in use, the segment heap
+2.6 GB. A game does well to copy both files, since only a program can choose
+its heap.
 At 1.25 cm the terrain collider reads a whole brick per physics cell and
 checks the same majority threshold as the smaller cell groups at other scales.
 

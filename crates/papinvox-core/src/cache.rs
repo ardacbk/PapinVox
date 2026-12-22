@@ -138,20 +138,19 @@ fn unpack_chunk(b: &[u8]) -> Option<Chunk> {
     chunk_from_bytes(&raw).ok()
 }
 
-/// The coarse levels as a cache file's bytes under `key`: per level its
-/// window and its cells.
-pub fn lod_bytes(lod: &Lod, key: u64) -> Vec<u8> {
+/// The coarse levels ([`Lod::cells`]) as a cache file's bytes under `key`:
+/// per level its window and its cells.
+pub fn lod_bytes(levels: &[(LevelSpec, World)], key: u64) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(LOD_MAGIC);
     out.extend_from_slice(&key.to_le_bytes());
-    out.extend_from_slice(&(lod.levels.len() as u32).to_le_bytes());
-    for l in &lod.levels {
-        let s = l.spec;
+    out.extend_from_slice(&(levels.len() as u32).to_le_bytes());
+    for (s, cells) in levels {
         let mut head = s.shift.to_le_bytes().to_vec();
         for v in [s.origin.x, s.origin.y, s.origin.z, s.dims.x, s.dims.y, s.dims.z] {
             head.extend_from_slice(&v.to_le_bytes());
         }
-        let world = world_bytes(&l.world, level_key(key, &head));
+        let world = world_bytes(cells, level_key(key, &head));
         out.extend_from_slice(&head);
         out.extend_from_slice(&(world.len() as u64).to_le_bytes());
         out.extend_from_slice(&world);
@@ -343,8 +342,8 @@ mod tests {
         let w = generate_world(&p);
         let size = p.chunks * crate::world::CHUNK;
         let specs = crate::lod::plan_at(size, None, glam::IVec2::new(size.x / 2, size.z / 2));
-        let lod = Lod::build_lending(&w, size, &specs, None, 2, None);
-        let bytes = lod_bytes(&lod, 3);
+        let lod = Lod::build_lending(&w, size, &specs, None, 2, vec![]);
+        let bytes = lod_bytes(&lod.cells(), 3);
         let mut r = lod_from_bytes(&bytes, 3).expect("read back");
         assert!(lod_from_bytes(&bytes, 4).is_none());
         for offset in [16, 20, 24, 36, 40, 44] {

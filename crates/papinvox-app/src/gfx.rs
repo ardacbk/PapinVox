@@ -167,7 +167,9 @@ impl Gfx {
                 label: Some("device"),
                 required_features: adapter.features() & features,
                 required_limits: adapter.limits(),
-                memory_hints: Default::default(),
+                // blocks of 8 to 64 MB instead of 128 to 512: everything
+                // large here has a block of its own either way
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
         ))

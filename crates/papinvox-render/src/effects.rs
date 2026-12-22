@@ -757,14 +757,14 @@ mod tests {
     struct Plain(i32);
 
     impl papinvox_core::lod::FarTerrain for Plain {
-        fn column(&self, shift: u32, _: i32, _: i32, cy: std::ops::Range<i32>) -> Vec<Option<papinvox_core::world::Chunk>> {
+        fn column(&self, shift: u32, _: i32, _: i32, cy: std::ops::Range<i32>) -> Vec<Option<std::sync::Arc<papinvox_core::world::Chunk>>> {
             let top = self.0 >> shift;
             let n = papinvox_core::world::CHUNK;
             cy.map(|y| {
                 (y * n < top).then(|| {
                     let mut w = World::with_chunks(IVec3::ONE);
                     w.fill_box(IVec3::ZERO, IVec3::new(n, (top - y * n).min(n), n), ids::GRASS);
-                    w.chunk(IVec3::ZERO).unwrap().clone()
+                    w.shared_chunk(IVec3::ZERO).unwrap().clone()
                 })
             })
             .collect()

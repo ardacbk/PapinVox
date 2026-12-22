@@ -12,6 +12,7 @@ readme = "README.md"
 
 [dependencies]
 glam.workspace = true
+hashbrown = { version = "0.17", default-features = false }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 rapier3d.workspace = true
 rayon = "1"

@@ -128,6 +128,16 @@ until then, anything may change between commits.
 
 ### Changed
 
+- The drawn land takes much less memory. Over five jumps of 4 to 9 km at
+  1.25 cm the demo peaked at 9.8 GB and now peaks at 6.3 GB, 7.1 to 4.4 GB
+  of it in RAM. Worlds share generated chunks instead of copying them, rock
+  is one chunk however deep, the coarse levels left behind are freed before
+  the new ones are made, and the table of brick records is a fraction of
+  its size. On Windows the demo runs on the segment heap (`app.manifest`).
+- `FarTerrain::column` gives `Arc<Chunk>`s, compact and passed through
+  `Chunk::shared`. `near_level` and `Lod::build_lending` take the cells of
+  earlier windows (`Lod::cells`, `Lod::take_cells`), `cache::lod_bytes`
+  too.
 - The demo starts at 1.25 cm voxels. `--res 4` keeps 2.5 cm.
 - Rays walk the fine grid and all coarse levels in one loop, cross empty
   bricks by a mask in front of each index page, and reuse the light worked

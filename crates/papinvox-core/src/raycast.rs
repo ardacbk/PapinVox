@@ -13,14 +13,14 @@
 //! * the reported normal uses axis priority x > y > z among tied axes;
 //! * a ray starting inside a solid cell hits it at t = 0 with normal 0.
 
-use crate::fasthash::FastMap;
+use crate::fasthash::{FastMap, FastSet};
 use crate::lights::{brick_sources, dense_sources, BrickLight, FuelParts, Sources};
 use crate::material::blocks_ray;
 use crate::material::Glow;
 use crate::packed::{Packed, PackedBrick};
 use crate::world::{Brick, MaterialId, World, AIR, BRICK};
 use glam::{IVec3, Vec3};
-use smallvec::SmallVec;
+use hashbrown::HashTable;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Hit {
@@ -363,6 +363,62 @@ fn record_hash(words: &[u32]) -> u64 {
     h.finish()
 }
 
+/// One stored record: where it is in the pool, and how many bricks use it.
+#[derive(Clone, Copy)]
+struct Record {
+    off: u32,
+    len: u32,
+    users: u32,
+    /// Half of its [`record_hash`], so that the table grows without reading
+    /// the pool.
+    hash: u32,
+}
+
+/// The records of a pool by content: bricks with the same packed words use
+/// one record. The words themselves are read from the pool, so a record
+/// takes 17 bytes here however long it is (a view holds millions).
+#[derive(Default)]
+struct Records(HashTable<Record>);
+
+impl Records {
+    /// The table's hash of a record's half hash: all of its bits decide
+    /// both the bucket and the tag.
+    fn spread(hash: u32) -> u64 {
+        let h = u64::from(hash).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^ (h >> 32)
+    }
+
+    fn half(hash: u64) -> u32 {
+        (hash >> 32) as u32
+    }
+
+    /// The record that holds `words`.
+    fn find(&self, pool: &[u32], words: &[u32], hash: u64) -> Option<&Record> {
+        let h = Self::half(hash);
+        self.0.find(Self::spread(h), |r| r.hash == h && r.len as usize == words.len() && pool[r.off as usize..][..words.len()] == *words)
+    }
+
+    fn find_mut(&mut self, pool: &[u32], words: &[u32], hash: u64) -> Option<&mut Record> {
+        let h = Self::half(hash);
+        self.0.find_mut(Self::spread(h), |r| r.hash == h && r.len as usize == words.len() && pool[r.off as usize..][..words.len()] == *words)
+    }
+
+    /// The record at `off`, `len` words long, as the pool holds it.
+    fn at(&mut self, pool: &[u32], off: u32, len: u32) -> hashbrown::hash_table::OccupiedEntry<'_, Record> {
+        let h = Self::half(record_hash(&pool[off as usize..(off + len) as usize]));
+        self.0.find_entry(Self::spread(h), |r| r.off == off).ok().expect("record has no users")
+    }
+
+    fn insert(&mut self, off: u32, len: u32, users: u32, hash: u64) {
+        let hash = Self::half(hash);
+        self.0.insert_unique(Self::spread(hash), Record { off, len, users, hash }, |r| Self::spread(r.hash));
+    }
+
+    fn reserve(&mut self, n: usize) {
+        self.0.reserve(n, |r| Self::spread(r.hash));
+    }
+}
+
 /// One brick encoded for the GPU: a plain entry, or a packed record to place.
 enum Encoded<T> {
     Entry(u32),
@@ -393,13 +449,9 @@ pub struct GpuGrid {
     pub groups: Vec<u32>,
     /// Word heap: packed brick records and group pages.
     pub pool: Vec<u32>,
-    /// brick linear index → (offset, len) of its record
-    alloc: FastMap<u32, (u32, u32)>,
-    /// Terrain records are shared: bricks with the same packed words use one
-    /// record. Content hash → offsets, and offset → number of bricks using it.
-    /// A shared record is never written in place.
-    shared: FastMap<u64, SmallVec<[u32; 1]>>,
-    refs: FastMap<u32, u32>,
+    /// The brick records in the pool. One with several users is never
+    /// written in place.
+    records: Records,
     // During a large detachment, the old terrain records can be reused by
     // the body. Until collected, this short queue owns their references.
     retiring: Vec<(u32, u32)>,
@@ -498,9 +550,7 @@ impl GpuGrid {
             gdims,
             groups: vec![0; (gdims.x * gdims.y * gdims.z) as usize],
             pool: Vec::new(),
-            alloc: FastMap::default(),
-            shared: FastMap::default(),
-            refs: FastMap::default(),
+            records: Records::default(),
             retiring: vec![],
             retiring_words: 0,
             retain_for_body: false,
@@ -525,12 +575,12 @@ impl GpuGrid {
         let gd = g.gdims;
         let aligned = origin_brick % GROUP == IVec3::ZERO;
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(gd.z.max(1) as usize);
-        struct Record {
+        struct Encoding {
             hash: u64,
             start: usize,
             len: usize,
         }
-        type Built = (u32, Vec<(usize, Encoded<Record>)>);
+        type Built = (u32, Vec<(usize, Encoded<Encoding>)>);
         let glows = crate::material::glows();
         let glows = &glows;
         let mut found: Vec<Vec<(IVec3, Sources)>> = vec![];
@@ -543,7 +593,6 @@ impl GpuGrid {
                         for gz in (t as i32..gd.z).step_by(threads) {
                             let mut out: Vec<Built> = vec![];
                             let mut words = Vec::new();
-                            let mut records = 0;
                             for gy in 0..gd.y {
                                 for gx in 0..gd.x {
                                     let gi = (gx + gy * gd.x + gz * gd.x * gd.y) as u32;
@@ -584,8 +633,7 @@ impl GpuGrid {
                                                 words.extend_from_slice(src);
                                                 let dst = &mut words[start..];
                                                 PackedBrick::set_density(dst);
-                                                records += 1;
-                                                Record { hash: record_hash(dst), start, len: dst.len() }
+                                                Encoding { hash: record_hash(dst), start, len: dst.len() }
                                             });
                                             bricks.push((k, b));
                                         }
@@ -604,7 +652,7 @@ impl GpuGrid {
                                     }
                                 }
                             }
-                            slabs.push((gz, out, words, records));
+                            slabs.push((gz, out, words));
                         }
                         (slabs, lights)
                     })
@@ -625,8 +673,7 @@ impl GpuGrid {
             }
         }
         slabs.sort_unstable_by_key(|s| s.0);
-        g.alloc.reserve(slabs.iter().map(|s| s.3).sum());
-        for (_, groups, data, _) in slabs {
+        for (_, groups, data) in slabs {
             for (gi, bricks) in groups {
                 if bricks.len() == 1 && bricks[0].0 == 0 && matches!(bricks[0].1, Encoded::Entry(_)) && g.group_bricks_in_grid(gi) > 1 {
                     // collapsed uniform group
@@ -639,13 +686,7 @@ impl GpuGrid {
                 for (k, b) in bricks {
                     page[k] = match b {
                         Encoded::Entry(e) => e,
-                        Encoded::Record(r) => {
-                            let li = g.brick_li(gi, k);
-                            let words = &data[r.start..r.start + r.len];
-                            let (off, _, _) = g.acquire_hashed(words, r.hash);
-                            g.alloc.insert(li, (off, words.len() as u32));
-                            off + 1
-                        }
+                        Encoded::Record(r) => g.acquire_hashed(&data[r.start..r.start + r.len], r.hash).0 + 1,
                     };
                 }
                 g.place_page(gi as usize, &page);
@@ -653,9 +694,11 @@ impl GpuGrid {
         }
         // Room for a felled tree's records: growing any of these in the
         // frame that needs it would copy them whole, over 100 MB of pool.
-        g.pool.reserve_exact((g.pool.len() / 4).min(1 << 22));
-        g.shared.reserve((g.shared.len() / 4).min(1 << 17));
-        g.refs.reserve((g.refs.len() / 4).min(1 << 17));
+        // (What doubling it on the way here left over goes back.)
+        let room = (g.pool.len() / 4).min(1 << 22);
+        g.pool.shrink_to(g.pool.len() + room);
+        g.pool.reserve_exact(room);
+        g.records.reserve((g.records.0.len() / 4).min(1 << 17));
         g
     }
 
@@ -671,10 +714,21 @@ impl GpuGrid {
         IVec3::new(gi % self.gdims.x, (gi / self.gdims.x) % self.gdims.y, gi / (self.gdims.x * self.gdims.y))
     }
 
-    /// Linear brick index (record key) of slot `k` of group `gi`.
-    fn brick_li(&self, gi: u32, k: usize) -> u32 {
-        let l = self.group_coord(gi as usize) * GROUP + IVec3::new(k as i32 % 4, (k as i32 / 4) % 4, k as i32 / 16);
-        (l.x + l.y * self.dims.x + l.z * self.dims.x * self.dims.y) as u32
+    /// Pool offset and length of the record the brick entry `e` points at.
+    fn record_of(&self, e: u32) -> Option<(u32, u32)> {
+        is_page(e).then(|| (e - 1, crate::packed::record_len(&self.pool[(e - 1) as usize..]) as u32))
+    }
+
+    /// The records the terrain's bricks point at (one with several users
+    /// comes as often), and the grid-local bricks.
+    fn brick_records(&self) -> impl Iterator<Item = (IVec3, (u32, u32))> + '_ {
+        self.groups.iter().enumerate().filter(|g| is_page(*g.1)).flat_map(move |(gi, &g)| {
+            let base = self.group_coord(gi) * GROUP;
+            (0..PAGE).filter_map(move |k| {
+                let l = base + IVec3::new(k as i32 % 4, (k as i32 / 4) % 4, k as i32 / 16);
+                Some((l, self.record_of(self.pool[(g - 1) as usize + k])?))
+            })
+        })
     }
 
     /// Store a page and point group `gi` at it. Returns the pool offset of
@@ -755,12 +809,13 @@ impl GpuGrid {
     /// Terrain records in the pool, the bricks that point at them, and the
     /// words those bricks would take with a record each.
     pub fn shared_records(&self) -> (usize, usize, usize) {
-        (self.refs.len(), self.alloc.len(), self.alloc.values().map(|&(_, len)| len as usize).sum())
+        let (bricks, words) = self.brick_records().fold((0, 0), |(n, w), (_, (_, len))| (n + 1, w + len as usize));
+        (self.records.0.len(), bricks, words)
     }
 
     /// Words held by the terrain records.
     pub fn shared_words(&self) -> usize {
-        self.alloc.values().map(|&(o, l)| (o, l)).collect::<std::collections::BTreeSet<_>>().iter().map(|&(_, l)| l as usize).sum()
+        self.brick_records().map(|r| r.1).collect::<FastSet<_>>().iter().map(|&(_, l)| l as usize).sum()
     }
 
     /// A terrain record with these words: an existing one (one more user) or
@@ -770,33 +825,13 @@ impl GpuGrid {
     }
 
     fn acquire_hashed(&mut self, words: &[u32], h: u64) -> (u32, bool, bool) {
-        let len = words.len();
-        if let Some(offs) = self.shared.get(&h) {
-            if let Some(&o) = offs.iter().find(|&&o| self.pool.get(o as usize..o as usize + len) == Some(words)) {
-                *self.refs.get_mut(&o).expect("shared record has users") += 1;
-                return (o, false, false);
-            }
+        if let Some(r) = self.records.find_mut(&self.pool, words, h) {
+            r.users += 1;
+            return (r.off, false, false);
         }
         let (o, grew) = self.alloc_words(words);
-        self.shared.entry(h).or_default().push(o);
-        self.refs.insert(o, 1);
+        self.records.insert(o, words.len() as u32, 1, h);
         (o, grew, true)
-    }
-
-    /// Is a record with these words already in the pool?
-    fn find_shared(&self, words: &[u32]) -> bool {
-        self.shared.get(&record_hash(words)).is_some_and(|offs| offs.iter().any(|&o| self.pool.get(o as usize..o as usize + words.len()) == Some(words)))
-    }
-
-    /// Forget the record at `off` in the content table (before it changes or is freed).
-    fn unshare(&mut self, off: u32, len: u32) {
-        let h = record_hash(&self.pool[off as usize..(off + len) as usize]);
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.shared.entry(h) {
-            entry.get_mut().retain(|o| *o != off);
-            if entry.get().is_empty() {
-                entry.remove();
-            }
-        }
     }
 
     /// Store a record in the pool (exact-size free list first). Returns (offset, grew).
@@ -1097,18 +1132,18 @@ impl GpuGrid {
 
     /// One user less for the record at `off`; free it when it has none.
     fn drop_use(&mut self, off: u32, len: u32) {
-        let std::collections::hash_map::Entry::Occupied(mut users) = self.refs.entry(off) else { panic!("record has no users") };
-        *users.get_mut() -= 1;
-        if *users.get() == 0 {
-            users.remove();
-            self.unshare(off, len);
+        let mut record = self.records.at(&self.pool, off, len);
+        record.get_mut().users -= 1;
+        if record.get().users == 0 {
+            record.remove();
             // Safe to reuse: queue writes are ordered after in-flight GPU work.
             self.free.entry(len).or_default().push(off);
         }
     }
 
-    fn release(&mut self, li: u32) {
-        if let Some((off, len)) = self.alloc.remove(&li) {
+    /// The brick no longer uses the record `old` (see [`Self::record_of`]).
+    fn release(&mut self, old: Option<(u32, u32)>) {
+        if let Some((off, len)) = old {
             if self.retain_for_body && self.retiring.len() < RETIRE_MAX && self.retiring_words + len <= RETIRE_WORDS {
                 self.retiring.push((off, len));
                 self.retiring_words += len;
@@ -1165,33 +1200,33 @@ impl GpuGrid {
         let Some((gi, k)) = self.slot(local) else { return };
         let brick = world.brick(gb);
         self.update_light(local, brick.and_then(|b| brick_sources(b, local * BRICK, glows)));
-        let li = (local.x + local.y * self.dims.x + local.z * self.dims.x * self.dims.y) as u32;
+        let old = self.record_of(self.brick_entry(local));
         let entry = match encode_brick(brick, PackedBrick::with_density) {
             Encoded::Entry(e) => {
-                self.release(li);
+                self.release(old);
                 e
             }
             Encoded::Record(words) => {
                 let len = words.len() as u32;
-                let off = match self.alloc.get(&li) {
+                let hash = record_hash(&words);
+                let off = match old {
                     // unchanged
-                    Some(&(o, l)) if l == len && self.pool[o as usize..(o + len) as usize] == *words => o,
+                    Some((o, l)) if l == len && self.pool[o as usize..(o + len) as usize] == *words => o,
                     // its own record, and no other has the new words: rewrite in place
-                    Some(&(o, l)) if l == len && self.refs.get(&o) == Some(&1) && !self.find_shared(&words) => {
-                        self.unshare(o, len);
+                    Some((o, l)) if l == len && self.records.at(&self.pool, o, l).get().users == 1 && self.records.find(&self.pool, &words, hash).is_none() => {
+                        self.records.at(&self.pool, o, l).remove();
                         self.pool[o as usize..(o + len) as usize].copy_from_slice(&words);
-                        self.shared.entry(record_hash(&words)).or_default().push(o);
+                        self.records.insert(o, len, 1, hash);
                         up.pool_ranges.push((o, len));
                         o
                     }
                     _ => {
-                        self.release(li);
-                        let (o, g, new) = self.acquire(&words);
+                        self.release(old);
+                        let (o, g, new) = self.acquire_hashed(&words, hash);
                         up.pool_grew |= g;
                         if new {
                             up.pool_ranges.push((o, len));
                         }
-                        self.alloc.insert(li, (o, len));
                         o
                     }
                 };
@@ -1451,10 +1486,10 @@ mod tests {
         assert_eq!(g.retiring_words, 0);
         assert!(g.retiring.is_empty());
         g.set_bodies(&[]);
-        assert_eq!(g.refs.values().copied().sum::<u32>(), 1);
+        assert_eq!(g.records.0.iter().map(|r| r.users).sum::<u32>(), 1);
         let removed = w.write_cells(&[(IVec3::ZERO, AIR)]);
         g.update(&w, &removed.bricks);
-        assert!(g.shared.is_empty() && g.refs.is_empty() && g.alloc.is_empty());
+        assert!(g.records.0.is_empty() && g.brick_records().next().is_none());
     }
 
     /// Bricks encoded ahead give the grid it builds itself; a stale
@@ -1518,7 +1553,7 @@ mod tests {
         for id in 1..=2 {
             let mut b = VoxelBody::from_local(id, IVec3::splat(26 * BRICK), &cells, Vec3::ZERO, glam::Quat::IDENTITY);
             grid.set_bodies(std::slice::from_ref(&b));
-            assert!(grid.refs.is_empty());
+            assert!(grid.records.0.is_empty());
             for &(p, m) in &cells {
                 assert_eq!(body_cell(&grid, &grid.body_slots[0], p), m);
             }
@@ -1529,7 +1564,7 @@ mod tests {
             assert_eq!(body_cell(&grid, &grid.body_slots[0], IVec3::ZERO), AIR);
             assert_eq!(body_cell(&grid, &grid.body_slots[0], IVec3::splat(5)), PLANKS);
             grid.set_bodies(&[]);
-            assert!(grid.refs.is_empty());
+            assert!(grid.records.0.is_empty());
             assert_eq!(*size.get_or_insert(grid.pool.len()), grid.pool.len());
         }
     }
@@ -1581,7 +1616,7 @@ mod tests {
             }
         }
         grid.set_bodies(&[]);
-        assert!(grid.refs.is_empty());
+        assert!(grid.records.0.is_empty());
     }
 
     /// Hand-picked boundary cases.
@@ -1739,6 +1774,17 @@ mod tests {
         }
     }
 
+    /// The table of records says what the bricks and bodies do: `users` of
+    /// each offset, and the content it is found by.
+    fn check_users(g: &GpuGrid, users: &HashMap<u32, u32>) {
+        assert_eq!(users.len(), g.records.0.len());
+        for r in g.records.0.iter() {
+            assert_eq!(users.get(&r.off), Some(&r.users), "record {}", r.off);
+            let words = &g.pool[r.off as usize..(r.off + r.len) as usize];
+            assert_eq!(g.records.find(&g.pool, words, record_hash(words)).map(|f| f.off), Some(r.off), "one record holds these words");
+        }
+    }
+
     /// Shared records: equal bricks use one record, every record's user count
     /// matches the bricks pointing at it, an edit to one of two equal bricks
     /// leaves the other alone, and after many edits the bricks still mean
@@ -1751,19 +1797,10 @@ mod tests {
         let mut g = GpuGrid::from_world(&w, IVec3::ZERO, dims);
         let check = |g: &GpuGrid| {
             let mut users: HashMap<u32, u32> = HashMap::new();
-            for &(o, _) in g.alloc.values() {
+            for (_, (o, _)) in g.brick_records() {
                 *users.entry(o).or_default() += 1;
             }
-            assert_eq!(users.len(), g.refs.len());
-            for (o, n) in &users {
-                assert_eq!(g.refs.get(o), Some(n), "record {o}");
-            }
-            for (h, offs) in &g.shared {
-                for &o in offs {
-                    let len = g.alloc.values().find(|a| a.0 == o).expect("shared record in use").1;
-                    assert_eq!(record_hash(&g.pool[o as usize..(o + len) as usize]), *h);
-                }
-            }
+            check_users(g, &users);
         };
         let (records, users, _) = g.shared_records();
         assert!(records < users, "{records} records for {users} bricks");
@@ -1772,8 +1809,8 @@ mod tests {
         // two bricks that share a record: change one, the other keeps its cells
         let shared_pair = {
             let mut by_off: HashMap<u32, Vec<u32>> = HashMap::new();
-            for (&li, &(o, _)) in &g.alloc {
-                by_off.entry(o).or_default().push(li);
+            for (l, (o, _)) in g.brick_records() {
+                by_off.entry(o).or_default().push((l.x + dims.x * (l.y + dims.y * l.z)) as u32);
             }
             let mut v: Vec<_> = by_off.into_values().filter(|v| v.len() >= 2).collect();
             v.sort();
@@ -1883,7 +1920,7 @@ mod tests {
         }
         // user counts: terrain bricks plus body records
         let mut users: HashMap<u32, u32> = HashMap::new();
-        for &(o, _) in g.alloc.values() {
+        for (_, (o, _)) in g.brick_records() {
             *users.entry(o).or_default() += 1;
         }
         for d in g.body_cache.values() {
@@ -1891,13 +1928,10 @@ mod tests {
                 *users.entry(o).or_default() += 1;
             }
         }
-        assert_eq!(users.len(), g.refs.len());
-        for (o, n) in &users {
-            assert_eq!(g.refs.get(o), Some(n));
-        }
+        check_users(&g, &users);
         // all bodies gone: their records are free again
         g.set_bodies(&[]).unwrap();
-        assert_eq!(g.refs.len(), g.alloc.values().map(|a| a.0).collect::<std::collections::HashSet<_>>().len());
+        assert_eq!(g.records.0.len(), g.brick_records().map(|r| r.1 .0).collect::<std::collections::HashSet<_>>().len());
     }
 
     /// A single-brick edit uploads only that brick + its index entry.

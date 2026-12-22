@@ -1077,7 +1077,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         let made = crate::stream::regenerate(&p, cols, |c| world.chunk(c).is_some());
         generated += made.len();
         for (c, ch) in made {
-            world.insert_chunk(c, ch);
+            world.insert_shared_chunk(c, ch);
             fresh.push(c);
         }
     }

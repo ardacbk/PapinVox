@@ -41,16 +41,16 @@ impl WalkingWorld {
         }
         let far = FarLand::new(origin);
         let same = self.cached.as_ref().is_some_and(|(_, _, _, _, s)| papinvox_core::save::same_scene(s, origin));
-        let mut old = std::mem::take(&mut self.world);
+        let old = std::mem::take(&mut self.world);
         let mut local = World::new();
         local.mark_all_dirty(); // collision chunks never need per-brick uploads
         for z in lo.z..=hi.z {
             for x in lo.x..=hi.x {
-                let mut made: Option<Vec<Option<papinvox_core::world::Chunk>>> = None;
+                let mut made: Option<Vec<Option<std::sync::Arc<papinvox_core::world::Chunk>>>> = None;
                 for y in lo.y..=hi.y {
                     let c = IVec3::new(x, y, z);
-                    if let Some(ch) = world.chunk(c) {
-                        local.insert_chunk(c, ch.clone());
+                    if let Some(ch) = world.shared_chunk(c) {
+                        local.insert_shared_chunk(c, ch.clone());
                     } else if home(x, z) {
                         // over the box: sky; under it: rock (the walker
                         // stands on it, as on any unloaded cell)
@@ -59,11 +59,11 @@ impl WalkingWorld {
                         }
                     } else if let Some(far) = &far {
                         // what was made here before is the same land
-                        let ch = match old.unload_chunk(c).filter(|_| same) {
-                            Some(ch) => Some(ch),
+                        let ch = match old.shared_chunk(c).filter(|_| same) {
+                            Some(ch) => Some(ch.clone()),
                             None => made.get_or_insert_with(|| far.column(0, x, z, lo.y..hi.y + 1))[(y - lo.y) as usize].take(),
                         };
-                        local.insert_chunk(c, ch.unwrap_or_default());
+                        local.insert_shared_chunk(c, ch.unwrap_or_default());
                     }
                     // past the sides of a world without far land: a wall
                 }
