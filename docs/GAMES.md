@@ -89,9 +89,13 @@ Implement `BuildTool` in your own crate and register it with
 `Engine::set_build_tool` when creating each world. Use `Tool::Modules`
 to equip it. The demo uses a simple brush when no tool is registered.
 
-Handle `BuildEvent::Preview` by projecting boxes into `engine.ui.blueprint`.
+Handle `BuildEvent::Preview` by putting what is to be built into
+`engine.ui.blueprint`: `block` for a box, `model` for a prefab, each with
+a `Tint` for what is placed, cut or removed. `Engine::pick_unblocked` gives
+the cell aimed at, `Engine::pick_liquid` stops at water too.
 Use `Engine::site_brick` to distinguish air from unloaded terrain.
-Submit changes through `Engine::stamp` or `Engine::edit` on apply.
+Submit changes through `Engine::stamp` or `Engine::edit` on apply, and
+take a stamp back with `Engine::unstamp`.
 Use `Engine::group_since` for a single undo step across multiple edits.
 Clear cached world references on `BuildEvent::Reset`. Store persistent
 tool data in your game's save payload.

@@ -373,7 +373,7 @@ impl Game for Expedition {
     fn save_player(&self) -> bool {
         true
     }
-    fn save_data(&self) -> Vec<u8> {
+    fn save_data(&self, _: &Engine) -> Vec<u8> {
         self.0.clone()
     }
     fn load_data(&mut self, _: &mut Engine, data: &[u8]) {

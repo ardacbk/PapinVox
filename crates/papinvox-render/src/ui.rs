@@ -382,7 +382,7 @@ impl UiPass {
         target: &wgpu::TextureView,
         size: (u32, u32),
         ui: &Ui,
-        guide: Option<(&crate::blueprint::BlueprintPass, &wgpu::BindGroup)>,
+        guide: Option<(&mut crate::blueprint::BlueprintPass, &wgpu::BindGroup)>,
     ) {
         if ui.quads.is_empty() && (guide.is_none() || ui.blueprint.is_none()) {
             return;
@@ -412,12 +412,9 @@ impl UiPass {
         rp: &mut wgpu::RenderPass<'_>,
         size: (u32, u32),
         ui: &Ui,
-        guide: Option<(&crate::blueprint::BlueprintPass, &wgpu::BindGroup)>,
+        guide: Option<(&mut crate::blueprint::BlueprintPass, &wgpu::BindGroup)>,
     ) {
-        let plan = guide.zip(ui.blueprint.as_ref());
-        if let Some(((ghost, _), boxes)) = plan {
-            ghost.prepare(queue, boxes);
-        }
+        let plan = guide.zip(ui.blueprint.as_ref()).and_then(|((ghost, group), plan)| ghost.prepare(device, queue, plan).then_some((ghost, group)));
         if ui.quads.is_empty() && plan.is_none() {
             return;
         }
@@ -427,7 +424,7 @@ impl UiPass {
         }
         queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 0.0, 0.0]));
         queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&ui.quads));
-        if let Some(((ghost, group), _)) = plan {
+        if let Some((ghost, group)) = plan {
             ghost.draw(rp, group);
         }
         if !ui.quads.is_empty() {

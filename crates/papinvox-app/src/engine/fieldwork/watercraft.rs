@@ -49,17 +49,7 @@ impl Engine {
     // Do not start a second craft inside an existing one. A body closer
     // than the water surface takes precedence even if the lakebed is visible.
     pub(in crate::engine) fn water_site(&self) -> Option<(IVec3, IVec3, i32)> {
-        let o = self.camera.pos;
-        let d = self.camera.forward();
-        let range = self.controls.reach_m;
-        let ray = |w: &World| papinvox_core::raycast::pick_liquid(w, o, d, range * Self::cells_per_metre());
-        let h = ray(&self.sim.world)
-            .into_iter()
-            .chain(self.near().and_then(|n| ray(&n.world)).filter(|h| !self.sim.world.is_loaded(h.cell)))
-            .min_by(|a, b| a.t.total_cmp(&b.t))?;
-        if h.material != ids::WATER || self.pick_body(range).is_some_and(|(_, t, _)| t < h.t) {
-            return None;
-        }
+        let h = self.pick_liquid().filter(|h| h.material == ids::WATER)?;
         let turns = (self.field.turns - (self.camera.yaw / FRAC_PI_2).round() as i32).rem_euclid(4);
         let size = if turns % 2 == 0 { IVec3::new(26, 6, 14) } else { IVec3::new(14, 6, 26) } * RES;
         let mut at = h.cell;

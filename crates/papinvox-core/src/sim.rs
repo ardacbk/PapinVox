@@ -193,6 +193,14 @@ pub enum Command {
         at: IVec3,
         prefab: std::sync::Arc<crate::prefab::Prefab>,
     },
+    /// Take away what a stamp of `prefab` put there: its cells that still
+    /// hold its material clear, everything else stays. Undoable like an
+    /// edit.
+    Unstamp {
+        op_id: u64,
+        at: IVec3,
+        prefab: std::sync::Arc<crate::prefab::Prefab>,
+    },
     /// A plant grows: the cells of `from` (its minimum corner at `at`; an
     /// empty prefab for none) that still hold its material clear, then
     /// `into` fills the air it covers. What was built or dug since stays as
@@ -224,6 +232,7 @@ impl Command {
             | Command::Explode { op_id, .. }
             | Command::Launch { op_id, .. }
             | Command::Stamp { op_id, .. }
+            | Command::Unstamp { op_id, .. }
             | Command::Grow { op_id, .. } => Some(*op_id),
             _ => None,
         }
@@ -918,6 +927,7 @@ impl Sim {
             Command::Object { op_id, at, lift } => return self.take_object(*op_id, *at, *lift, w),
             Command::Launch { op_id, at, prefab } => return self.launch(*op_id, *at, prefab, w),
             Command::Stamp { op_id, at, prefab } => return self.stamp(*op_id, *at, prefab, w),
+            Command::Unstamp { op_id, at, prefab } => return self.unstamp(*op_id, *at, prefab, w),
             Command::Grow { op_id, at, from, into } => return self.grow(*op_id, *at, from, into, w),
             Command::Explode { op_id, center, radius } => return self.explode(*op_id, *center, *radius, w),
             Command::Row { body, throttle, turn, brake } => w.oars.push((*body, *throttle, *turn, *brake)),
@@ -1113,6 +1123,27 @@ impl Sim {
         Outcome::Applied
     }
 
+    fn unstamp(&mut self, op_id: u64, at: IVec3, prefab: &crate::prefab::Prefab, w: &mut TickWork) -> Outcome {
+        self.ensure(at, at + prefab.size, w);
+        if !self.world.claim_op(op_id) {
+            return Outcome::Duplicate;
+        }
+        let cs = self.world.write_runs(&self.left_of(at, prefab));
+        self.record(op_id, &cs);
+        self.changed(cs, w);
+        Outcome::Applied
+    }
+
+    /// Runs of air over the cells of a stamp of `prefab` at `at` that are
+    /// still there.
+    fn left_of(&self, at: IVec3, prefab: &crate::prefab::Prefab) -> Vec<(IVec3, u32, MaterialId)> {
+        let mut runs = self.world.runs_where(&prefab.spans(at), |there, own| there == own);
+        for r in &mut runs {
+            r.2 = AIR;
+        }
+        runs
+    }
+
     /// A plant gives way to a larger one in the same place.
     fn grow(&mut self, op_id: u64, at: IVec3, from: &crate::prefab::Prefab, into: &Growth, w: &mut TickWork) -> Outcome {
         let fill: Vec<_> = match into {
@@ -1127,10 +1158,7 @@ impl Sim {
         if !self.world.claim_op(op_id) {
             return Outcome::Duplicate;
         }
-        let mut clear = self.world.runs_where(&from.spans(at), |there, own| there == own);
-        for r in &mut clear {
-            r.2 = AIR;
-        }
+        let clear = self.left_of(at, from);
         self.regrow(&clear, w);
         // (after the young plant cleared: it grows through it)
         let fill = self.world.runs_where(&fill, |there, _| is_empty(there));
@@ -1214,7 +1242,7 @@ impl Sim {
         self.water.step(&self.world, &self.bodies, self.tick);
         let writes = self.water.show(&self.world, self.tick);
         if !writes.is_empty() {
-            w.changes.push(self.world.write_runs(&writes));
+            w.changes.push(self.world.write_patches(&writes));
         }
         let hits = self.water.hits().to_vec();
         if !hits.is_empty() || self.tick == 0 || !w.changes.is_empty() {
@@ -2497,8 +2525,20 @@ mod tests {
         assert_eq!(sim.counters.commands_duplicate, 1);
         let again = run_headless(make(), &parse_replay(&write_replay(&sim.log)).unwrap(), sim.tick);
         assert_eq!(again.digest(), sim.digest());
-        sim.submit(Command::Undo { op_id: 2, target: 1 });
+        // taken down: all of it but the cell that was changed since
+        let foot = placed.iter().map(|p| p.0).min_by_key(|c| c.y).unwrap();
+        sim.submit(Command::Edit { op_id: 3, shape: crate::world::EditShape::Cell(foot), material: BRICK });
+        sim.submit(Command::Unstamp { op_id: 4, at, prefab: p.clone() });
         sim.step();
+        assert!(placed.iter().all(|&(c, _)| sim.world.material(c) == if c == foot { BRICK } else { AIR }));
+        let again = run_headless(make(), &parse_replay(&write_replay(&sim.log)).unwrap(), sim.tick);
+        assert_eq!(again.digest(), sim.digest());
+        // and back in three steps
+        for (op_id, target) in [(5, 4), (6, 3), (7, 1)] {
+            sim.submit(Command::Undo { op_id, target });
+            sim.step();
+            assert_eq!(sim.world.material(foot), [BRICK, LOG, AIR][op_id as usize - 5]);
+        }
         assert_eq!(sim.world.content_hash(), before);
     }
 

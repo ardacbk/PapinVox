@@ -239,7 +239,7 @@ impl Game for Hunt {
 
     /// The round as bytes: seed, state, clock and every crystal, then the
     /// hour of the day.
-    fn save_data(&self) -> Vec<u8> {
+    fn save_data(&self, _: &Engine) -> Vec<u8> {
         // (the hour is kept up to date in `frame`)
         let mut out = vec![];
         out.extend_from_slice(&self.seed.to_le_bytes());

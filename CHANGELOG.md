@@ -25,14 +25,64 @@ until then, anything may change between commits.
   their own frame and spill it over their rims.
 - The surface shows the current: ripples and foam move with the water,
   faster where it is shallow or falls.
+- Water carried in a body lies in each hollow of its cells by itself,
+  behind boards a cell thick and slanting. A wheel's buckets keep what
+  falls in them: 67 % of the power of the fall on the axle, 27 % before.
+- `Blueprint::model` and `Blueprint::block`: previews that are the model
+  itself in its own materials, tinted by `blueprint::Tint` (placed, cut,
+  removed) and outlined where it really ends.
+- `Command::Unstamp`, `Engine::unstamp`: take back the cells of a stamp
+  that are still as it left them.
+- `Engine::pick_liquid`: what the crosshair is on, water included.
+- `Engine::build_tool`: the registered tool, to read from.
+- `Drive::Elastic` with no stiffness is a brake that grows with speed,
+  such as a generator.
 
 ### Changed
 
-- Save format 20, generator 15, catalogue 11: worlds of older versions
+- Grass stands in tufts of voxel blades that fan out of one foot and arch
+  over, thick where a meadow does well and absent where it does not. The
+  turf between them goes by the same field, down to bare earth. It was
+  one straight blade every 5 cm, everywhere.
+- Still water mirrors what is round it cube by cube: trees, reeds and the
+  far bank are told apart in it. Gusts go over it and ruffle one place
+  while the next lies like glass, the light on the bed falls in cells, and
+  a line of froth laps at the bank in place of a drawn net. It takes as
+  long on the graphics card as before (18.7 ms a frame over ten views).
+- `Game::save_data` is given the engine.
+- A prefab may be 200 cells on a side, 2.5 m (`prefab::MAX_CELLS`).
+- Falling water is a cluster of small cubes in one piece, and a drop
+  that lands wets all the ground under it instead of one 10 cm column.
+- What pours down through a hole goes by the size of the hole and the
+  head over it, 0.6 A √(2 g h). A pump's outlet is as wide as its flow
+  needs at 6 m/s and shuts no water up into a column.
+- Water is written into the world by the brick (`World::write_patches`,
+  `Patch`) and on several threads, ripples of a fall at 20 Hz: 15-26 ms a
+  tick down to 5-7 ms with 50 falls and 5,000 columns running at once.
+  Bricks unpack five times and pack twice as fast.
+- Save format 21, generator 15, catalogue 11: worlds of older versions
   are refused with a message.
 
 ### Fixed
 
+- Water placed deeper than 10 cm fell from where it was put, a layer at a
+  time, and threw waves over the brim. It stands where it is placed.
+- A body that nearly filled the depth of the water and turned in it was
+  spun up and flung away at 30 m/s: water that two of its sides had hold
+  of passed forces between them like a rod.
+- Water that a body barely touched ran past the limits of its opening.
+- A fall that a wheel lets through now and then was drawn whole for a
+  tick and gone the next. It is shown where there is water on its way.
+- A loaded world drew a natural fall that something had touched otherwise
+  than the world that was saved.
+- What was built in a dry column, or well over the water, was not there
+  for water that came later: it ran through lids and stopped at decks,
+  and could leave a save that did not load.
+- Water that stood in a chink or among crooked stones changed its volume
+  by some cells when it was first stirred. It is worth its cells.
+- What came down hard on water heaped up under itself, up to 1.7 m under
+  a cubic metre a second. No column takes more than a litre a tick.
+- Snow left the upper edge of every step of a stepped roof bare.
 - A tick with a very large loose body took 140 to 190 ms: water listed
   every cell of it. It now goes by the masks of its bricks: 1.8 ms when
   the body comes loose and 0.06 ms a tick after that.

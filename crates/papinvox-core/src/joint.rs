@@ -46,8 +46,10 @@ pub enum Drive {
     /// No motor or spring. A slider still has its two stops.
     #[default]
     Free,
-    /// Stiffness in N/m and damping in N s/m. A slider centres on its
-    /// initial position. A spring spans the rest length set when joined.
+    /// Stiffness in N/m and damping in N s/m; on a hinge N m a radian and
+    /// N m s a radian. A slider or a hinge centres on its initial position;
+    /// with no stiffness it only slows down, as with a generator's load. A
+    /// spring spans the rest length set when joined.
     Elastic { stiffness: f32, damping: f32 },
     /// Target speed of the second end relative to the first (rad/s on
     /// a hinge, m/s on a slider) and maximum torque (N m) or force (N).
@@ -60,7 +62,12 @@ impl Drive {
         match self {
             Self::Free => kind != JointKind::Spring,
             Self::Elastic { stiffness, damping } => {
-                matches!(kind, JointKind::Spring | JointKind::Slider) && stiffness.is_finite() && stiffness > 0.0 && damping.is_finite() && damping >= 0.0
+                let (stiff, damped) = (stiffness.is_finite() && stiffness >= 0.0, damping.is_finite() && damping >= 0.0);
+                // (a slider or a hinge can do with damping alone: a brake, a generator)
+                stiff
+                    && damped
+                    && (stiffness > 0.0 || kind != JointKind::Spring && damping > 0.0)
+                    && !matches!(kind, JointKind::Rope | JointKind::Ball | JointKind::Weld)
             }
             Self::Motor { speed, limit } => matches!(kind, JointKind::Slider | JointKind::Hinge) && speed.is_finite() && limit.is_finite() && limit > 0.0,
         }

@@ -83,6 +83,10 @@ impl Engine {
     pub fn set_build_tool(&mut self, tool: impl BuildTool) {
         self.builder = Some(Box::new(tool));
     }
+    /// The registered tool, outside its event callback.
+    pub fn build_tool<T: BuildTool>(&self) -> Option<&T> {
+        (self.builder.as_deref()? as &dyn Any).downcast_ref()
+    }
     /// Access a registered tool outside its event callback.
     pub fn build_tool_mut<T: BuildTool>(&mut self) -> Option<&mut T> {
         (self.builder.as_deref_mut()? as &mut dyn Any).downcast_mut()

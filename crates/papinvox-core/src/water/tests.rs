@@ -9,6 +9,7 @@ use crate::material::{is_falling, is_water};
 use crate::river::Fall;
 use crate::save;
 use crate::sim::{Command, Sim};
+use crate::world::MaterialId;
 use crate::RES;
 
 /// The land around the first fall of a scene, `along` and `across` it, 10 cm

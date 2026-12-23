@@ -657,12 +657,7 @@ impl Engine {
     }
 
     fn pump_target(&self) -> Option<IVec3> {
-        let reach = self.controls.reach_m;
-        let h = papinvox_core::raycast::pick_liquid(&self.sim.world, self.camera.pos, self.camera.forward(), reach * Self::cells_per_metre())
-            .or_else(|| self.pick(reach))?;
-        if self.pick_body(reach).is_some_and(|(_, t, _)| t < h.t) {
-            return None;
-        }
+        let h = self.pick_liquid()?;
         if h.material == ids::WATER {
             Some(h.cell)
         } else if self.draining() || h.normal == IVec3::ZERO {

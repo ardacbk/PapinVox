@@ -1,7 +1,7 @@
 //! One frame: its uniforms, and its passes in the order they run.
 
 use super::*;
-use crate::effects::{EffectsStep, GRASS_RADIUS_M};
+use crate::effects::EffectsStep;
 use crate::renderer::{Groups, Renderer};
 use papinvox_core::lod::MAX_LEVELS;
 
@@ -210,7 +210,7 @@ impl Renderer {
             current: self.currents.places(self.grid_origin_cells),
             jitter: [eye.jitter.0, eye.jitter.1, f32::from(s.far_filter), f32::from(s.shafts)],
             lod_head: [levels as i32, near as i32, self.surfaces.epoch as i32, self.places.epoch as i32],
-            lod_f: [HAND_OVER_PX, if s.grass { GRASS_RADIUS_M } else { 0.0 }, detail, 0.0],
+            lod_f: [HAND_OVER_PX, 0.0, detail, 0.0],
             lod,
             ..Default::default()
         }
@@ -342,7 +342,7 @@ impl Renderer {
         rp.set_bind_group(1, &self.glow.out, &[]);
         rp.draw(0..3, 0..1);
         if let Some(ui) = ui {
-            self.ui_pass.overlay_pass(device, queue, &mut rp, self.output_size, ui, Some((&self.blueprint, &groups.blueprint)));
+            self.ui_pass.overlay_pass(device, queue, &mut rp, self.output_size, ui, Some((&mut self.blueprint, &groups.blueprint)));
         }
     }
 }

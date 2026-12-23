@@ -242,12 +242,15 @@ look dirt {
 }
 
 look grass {
-    let meadow = noise(cell, 4.3m)
-    let patch = noise(cell, 71cm)
-    let tuft = noise(cell, 17cm)
-    let tips = noise(cell, 59mm)
-    let seed = flecks(cell, 24mm)
-    albedo = gradient(grass_g, 0.36 * meadow + 0.24 * patch + 0.18 * tuft + 0.24 * tips + 0.16 * seed - 0.09)
+    # Turf: deep green where the tufts stand (lushness() in effects.wgsl is
+    # the same field), dry between them, and worn down to the earth where it
+    # does worst.
+    let flat = vec3(cell.x, 0, cell.z)
+    let lush = 0.62 * noise(flat, 4.3m) + 0.38 * noise(flat, 71cm)
+    let fine = 0.4 * noise(cell, 17cm) + 0.35 * noise(cell, 59mm) + 0.25 * flecks(cell, 24mm)
+    let green = gradient(grass_g, 0.80 - 0.72 * lush + 0.34 * (fine - 0.5))
+    let earth = gradient(dirt_g, 0.4 + 0.5 * fine)
+    albedo = mix(green, earth, smoothstep(0.36, 0.27, lush + 0.3 * (fine - 0.5)))
 }
 
 look sand {

@@ -6,7 +6,7 @@
 //! edges add to a node is a whole number.
 
 use super::ground::{beside, Column, Gap, Ground, Span, SIDES, SKY};
-use super::{River, Veil, PART};
+use super::{layer_cells, River, Veil, PART};
 use crate::fasthash::FastMap;
 use crate::world::BRICK;
 use glam::IVec3;
@@ -61,8 +61,10 @@ pub(crate) struct Node {
     pub lain: f32,
     /// Its surface in the land as made with water in it; NaN for any other.
     pub base: f32,
-    /// Units it was made with.
+    /// Units it was made with: as many as there were cells of water. The
+    /// span knows only its foot, so by that it would have been `spare` more.
     pub made: i32,
+    pub spare: i32,
     /// A river runs through it. At rest it takes and gives any amount.
     pub runs: bool,
     /// The layer over the highest one shown as water (the span's foot: none).
@@ -98,6 +100,7 @@ impl Node {
             lain: span.lo as f32,
             base: f32::NAN,
             made: 0,
+            spare: 0,
             runs: false,
             shown: span.lo,
             known: i32::MIN,
@@ -122,7 +125,7 @@ impl Node {
     /// is as wide as keeps a pressure wave no faster than a step can carry.
     pub(crate) fn surface(&self, v: i32) -> f32 {
         let (s, span) = (&self.stay, &self.span);
-        let up = v as f32 / self.layer() as f32;
+        let up = self.by_span(v) / self.layer() as f32;
         let mut fill = up;
         if s.shut > 0.0 {
             let below = span.fill(s.foot);
@@ -145,7 +148,23 @@ impl Node {
         let (s, span) = (&self.stay, &self.span);
         let up = span.fill(level.min(span.hi as f32));
         let taken = if s.shut == 0.0 { 0.0 } else { (up.min(span.fill(s.head)) - span.fill(s.foot)).max(0.0) * s.shut };
-        ((up - taken) * self.layer() as f32).round() as i32
+        let units = (up - taken) * self.layer() as f32;
+        let made = self.made + self.spare;
+        if units >= made as f32 {
+            units.round() as i32 - self.spare
+        } else {
+            (units * (self.made as f32 / made as f32)).round() as i32
+        }
+    }
+
+    /// Units that would stand as high as `v` do, had the span no more in it
+    /// than its foot shows.
+    fn by_span(&self, v: i32) -> f32 {
+        if v >= self.made {
+            (v + self.spare) as f32
+        } else {
+            v as f32 * ((self.made + self.spare) as f32 / self.made as f32)
+        }
     }
 
     pub(crate) fn settle(&mut self) {
@@ -211,8 +230,11 @@ pub(crate) struct Edge {
     pub held: f32,
     /// The water behind it is so low that it falls.
     pub falls: bool,
-    /// Hold of bodies on the water in it, as a share a step, and that hold
-    /// times their speed.
+    /// How much of it gets through the hole it falls down ([`Ground::hole`]).
+    /// NaN: not looked, or it is too shallow to matter.
+    pub hole: f32,
+    /// Hold of bodies on the water in it, as a share a step, and the speed
+    /// along it, m/s, that they hold it at.
     pub grip: f32,
     pub haul: f32,
 }
@@ -225,6 +247,17 @@ impl Edge {
             self.a
         }
     }
+}
+
+/// The natural water that a span held before the land there changed, for
+/// when that is as it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Once {
+    pub area: i32,
+    pub floor: f32,
+    pub base: f32,
+    pub made: i32,
+    pub spare: i32,
 }
 
 #[derive(Default)]
@@ -245,7 +278,7 @@ pub(crate) struct Net {
     /// The natural water of spans whose land has changed since, by their
     /// key: the area and the floor they had, and its surface. When the land
     /// is as it was again, so is the water ([`Net::recall`]).
-    pub once: BTreeMap<(i32, i32, i32), (i32, f32, f32)>,
+    pub once: BTreeMap<(i32, i32, i32), Once>,
     gaps: Vec<(i32, i32)>,
     /// Speed of the edges that were there before the land around them was
     /// read again, by axis, column on the low side and sill.
@@ -404,10 +437,11 @@ impl Net {
         }
         let span = ground.span(c, y)?;
         let mut node = Node::new(c, span);
-        if let Some(level) = natural_level(ground, &node) {
+        if let Some((level, units)) = natural_water(ground, &node) {
             node.base = level as f32;
-            node.made = node.units_to(node.base);
-            node.vol = node.made;
+            node.spare = node.units_to(node.base) - units;
+            node.made = units;
+            node.vol = units;
             node.shown = level;
             node.state = State::Rim;
         } else {
@@ -425,10 +459,10 @@ impl Net {
     /// water stood? Then so is what that comes back to.
     fn recall(&mut self, node: &mut Node) {
         let s = &node.span;
-        let same = |&(area, floor, base): &(i32, f32, f32)| (area, floor) == (s.area, s.floor) && s.hi as f32 >= base;
+        let same = |o: &Once| (o.area, o.floor) == (s.area, s.floor) && s.hi as f32 >= o.base;
         if self.once.get(&node.key()).is_some_and(same) {
-            node.base = self.once.remove(&node.key()).unwrap().2;
-            node.made = node.units_to(node.base);
+            let o = self.once.remove(&node.key()).unwrap();
+            (node.base, node.made, node.spare) = (o.base, o.made, o.spare);
         }
     }
 
@@ -530,6 +564,7 @@ impl Net {
             weir: 1.0,
             held: 0.0,
             falls: false,
+            hole: f32::NAN,
             grip: 0.0,
             haul: 0.0,
         };
@@ -580,6 +615,11 @@ impl Net {
             self.nodes[k as usize].links = links;
         }
         self.stale = true;
+    }
+
+    /// The land changed: the holes in it have to be looked at again.
+    pub(crate) fn holes_changed(&mut self) {
+        self.edges.iter_mut().for_each(|e| e.hole = f32::NAN);
     }
 
     /// Take the levels from the volumes, between two steps.
@@ -673,7 +713,8 @@ impl Net {
                 }
                 let node = &self.nodes[n as usize];
                 if node.natural() {
-                    self.once.insert(node.key(), (node.span.area, node.span.floor, node.base));
+                    let Span { area, floor, .. } = node.span;
+                    self.once.insert(node.key(), Once { area, floor, base: node.base, made: node.made, spare: node.spare });
                 }
                 self.remove(n);
             }
@@ -704,7 +745,7 @@ impl Net {
             let n = n.unwrap_or_else(|| {
                 let span = ground.span(c, open).unwrap();
                 let mut node = Node::new(c, span);
-                node.shown = natural_level(ground, &node).unwrap_or(span.lo);
+                node.shown = natural_water(ground, &node).map_or(span.lo, |w| w.0);
                 self.recall(&mut node);
                 self.insert(node)
             });
@@ -724,29 +765,32 @@ impl Net {
     }
 }
 
-/// The layer over the natural water in a node's span.
-fn natural_level(ground: &Ground, node: &Node) -> Option<i32> {
+/// The layer over the natural water in a node's span, and how much it is.
+fn natural_water(ground: &mut Ground, node: &Node) -> Option<(i32, i32)> {
     let o = IVec3::new(node.col.0, 0, node.col.1);
-    let mut top = None;
+    let mut found = None;
+    let mut units = 0;
     let mut by = node.span.lo.div_euclid(BRICK);
     while by * BRICK < node.span.hi {
         let at = o.with_y(by);
         if ground.world().brick(at).is_none() {
-            return top;
+            return found;
         }
-        let row = ground.wet(at).iter().fold(0, |a, b| a | b);
+        let own = (at, ground.free(at));
+        let parts: Vec<_> = std::iter::once(own).chain(ground.strips(at)).collect();
+        let parts: Vec<_> = parts.into_iter().map(|(b, free)| (ground.wet(b), free)).collect();
         for y in (by * BRICK).max(node.span.lo)..(by * BRICK + BRICK).min(node.span.hi) {
-            if row >> (8 * (y - by * BRICK)) & 0xFF == 0 {
-                if top.is_some() || y > node.span.lo + BRICK {
-                    return top;
-                }
-            } else {
-                top = Some(y + 1);
+            let cells: u32 = parts.iter().map(|(wet, free)| layer_cells(wet, free, y - by * BRICK)).sum();
+            if cells > 0 {
+                units += cells as i32 * PART;
+                found = Some((y + 1, units));
+            } else if found.is_some() || y > node.span.lo + BRICK {
+                return found;
             }
         }
         by += 1;
     }
-    top
+    found
 }
 
 #[cfg(test)]

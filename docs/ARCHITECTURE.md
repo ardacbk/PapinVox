@@ -98,7 +98,8 @@ tick it applies in. One tick runs, in order:
    holds water wherever it stands. The shallow-water equations run on
    the net at 60 Hz (`flow.rs`): every edge has a speed, pushed by the
    difference in level, carried along by the momentum that comes in and
-   held back by the bed. Whole units move, 1/131 072 of a litre each
+   held back by the bed. Down a hole goes what its size and the head over
+   it allow (`Ground::hole`). Whole units move, 1/131 072 of a litre each
    (`LITRE`), so the volume adds up to the last one. Water that pours
    over a lip is a sheet on one ballistic path with a queue of what is
    on each tick of it (`fall.rs`): a tick costs one step of the queue
@@ -110,6 +111,8 @@ tick it applies in. One tick runs, in order:
    takes up room there. Across the current a block holds the water back
    by how much of the opening it covers, and the body gets exactly the
    momentum the water loses, so a wheel loads the stream that turns it.
+   What several blocks take from the same water is shared out by their
+   grip, so the water is no rod between them.
    Buckets and tubs carry water in 5 cm pockets of the body's own frame,
    by weight, and let it go over their rims (`hold.rs`).
    Natural water that nothing touches is not in the net and costs
@@ -120,7 +123,8 @@ tick it applies in. One tick runs, in order:
    edge, and lets go once it runs as it was made to.
    Water is written into the world as cells: `ids::WATER` standing,
    `ids::WATERFALL` the clear body of a fall and `ids::WHITEWATER` the
-   beaten water round it (`show.rs`). `chart.rs` gives the renderer the
+   beaten water round it (`show.rs`), as masks of whole bricks
+   (`World::write_patches`). `chart.rs` gives the renderer the
    speed and froth of the surface round the eye.
    `Command::Pump` adds or removes water at a port, `Command::Transfer`
    moves only the volume available at both ports, the outlet's layer
@@ -402,9 +406,9 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
    internal render scale. Resizing the output or cutting the camera resets it.
 3. **Effects** (`shaders/effects.wgsl`, `shaders/particles.wgsl`). Particles
    (spray, foam, bubbles, chips, raindrops) and grass blades live entirely on
-   the GPU except for airborne water with simulated mass. Its cubes
-   sample the swept arcs afresh each frame. A moving obstacle can stop
-   a parcel early, and only a deposit into water creates a landing ring.
+   the GPU except for airborne water with simulated mass: a drop is a
+   cluster of cubes, placed afresh each frame where the simulation has it,
+   and only a deposit into water creates a landing ring.
    The ripple field steps at 60 Hz. Impacts wait in world
    coordinates between steps so a fast display cannot drop them. A
    moving, partly submerged body emits a crest and trough on each wet
@@ -428,7 +432,7 @@ The built-in timber, posts and beams use discrete cell coordinates.
 coarser grid, joinery keeps its fine material coordinates on the visible
 face. The screen footprint controls how much grain remains visible.
 
-**Construction preview.** Games can register a per-world BuildTool. The tool projects disjoint boxes with Blueprint for the depth-aware preview pass. The renderer evaluates material recipes inside the projected rectangle. Persistent edits use ordinary commands. A stamp writes non-empty row spans and multiple placements can share an immutable prefab and an undo group.
+**Construction preview.** Games can register a per-world BuildTool. The tool gives Blueprint boxes (`block`) or whole prefabs (`model`) with a tint for the depth-aware preview pass, which traces them inside the rectangle they cover, evaluates their material recipes and outlines them where they end. Persistent edits use ordinary commands. A stamp writes non-empty row spans and multiple placements can share an immutable prefab and an undo group.
 
 **Snow.** `FrameSettings::snow` supplies coverage, local intensity and
 the belt offset. Exposed surfaces gather a mottled coat. The vertical
@@ -438,7 +442,16 @@ a fixed volume around the camera and share the effects pool. The demo
 scales emission with frame time and drives the cycle from the tick count.
 A local trial expires automatically and is cleared on load.
 
-**Wind sway and highlight.** Near grass blades use up to three boxes.
+**Grass.** `lushness` in effects.wgsl, a field of two noises, says how well
+grass does at a place; the `grass` recipe colours the turf by the same
+field. Each square of 34 cm may hold a tuft, more likely where the field
+is high. The scan gives every 5 cm column within a tuft one of its
+blades, rooted near the tuft's foot: tall and upright in the middle,
+shorter and arching over at the edge. All blades of a tuft share its
+colour and draw distance.
+
+**Wind sway and highlight.** Blades within 10 m have four boxes, farther
+ones a single box.
 `vs_grass` shifts each box sideways as a unit, keeping faces square. The primary trace bends exposed foliage faces inward in the wind,
 in the box and on the near land past it alike, and holds them still where a
 cell is a pixel or less (a sway of part of a pixel only flickers).

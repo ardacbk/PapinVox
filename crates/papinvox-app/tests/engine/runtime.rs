@@ -395,7 +395,7 @@ struct Scored {
 }
 
 impl Game for Scored {
-    fn save_data(&self) -> Vec<u8> {
+    fn save_data(&self, _: &Engine) -> Vec<u8> {
         self.score.to_le_bytes().to_vec()
     }
     fn load_data(&mut self, _: &mut Engine, data: &[u8]) {

@@ -144,7 +144,7 @@ landscape and seed, then open Saves or press F9 to load the quick save.
 | ` (left of 1) | Cycle through available tools. Shift reverses the order. |
 | Workshop → Fire / Water jet | Fire ignites. Water sprays with left, fills with right and drains with Shift + right |
 | Workshop → Box select | Left and right click mark opposite corners, the wheel raises or lowers the top. Copying or cutting equips Stamp: left click fixes the copy, right click drops it as a body, the wheel turns it. |
-| Selection | Copy, cut or delete the marked box (at most 2 m cubed at 1.25 cm), turn or mirror the copy |
+| Selection | Copy, cut or delete the marked box (at most 2.5 m cubed at 1.25 cm), turn or mirror the copy |
 | Settings → Display | Toggle fullscreen, choose a fixed trace size or Auto, set the field of view and look speed |
 | WASD | Walk (hold Shift to run) |
 | Space | Jump (swim up in deep water); held against a wall, pull up onto its edge |

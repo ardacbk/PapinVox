@@ -3,8 +3,10 @@
 use glam::{IVec3, Vec3};
 use papinvox_core::{
     body::VoxelBody,
+    gen::{GenParams, Scene},
     joint::{Drive, JointKind},
     material::ids,
+    save,
     sim::{Command, Sim},
     water::{Water, LITRE},
     world::{EditShape, World},
@@ -321,13 +323,51 @@ fn wood_floats_at_its_density_and_stone_sinks() {
     }
 }
 
+/// A crate that nearly fills the depth of the water has hold of the same
+/// water with more than one of its sides, and at different speeds when it
+/// turns. The water between them must not drive it.
+#[test]
+fn water_only_ever_slows_what_turns_and_drifts_in_it() {
+    for size in [20, 32, 44] {
+        for (turn, drift) in
+            [(Vec3::Z * 6.0, Vec3::ZERO), (Vec3::new(2.0, 1.0, -15.0), Vec3::X), (Vec3::X * 0.5, Vec3::new(3.0, 0.0, 2.0)), (Vec3::Y * 20.0, Vec3::ZERO)]
+        {
+            let mut w = trough(IVec3::new(8, 3, 8));
+            fill(&mut w, [1, 2, 1], [31, 6, 31], ids::WATER);
+            let mut s = Sim::new(w);
+            let (lo, mut cells) = (IVec3::new(120, 30, 120), vec![]);
+            for i in 0..size * size * size {
+                cells.push((lo + IVec3::new(i % size, i / size % size, i / size / size), ids::PLANKS));
+            }
+            let mut b = VoxelBody::from_world_cells(0, &cells);
+            (b.linvel, b.angvel) = (drift, turn);
+            // of its motion, J
+            let energy = |b: &VoxelBody| {
+                let w = b.rot.inverse() * b.angvel;
+                0.5 * (b.mass.mass_kg * b.linvel.length_squared() + w.dot(b.mass.inertia * w))
+            };
+            // (and what it gets by coming up 15 cm)
+            let most = energy(&b) + b.mass.mass_kg * 9.81 * 0.15;
+            s.spawn_body(b);
+            for _ in 0..240 {
+                step(&mut s);
+                let b = &s.bodies[0];
+                assert!(
+                    energy(b) < most,
+                    "{size} cells from {drift} and {turn}, tick {}: {} J of {most}, {} m/s, {} rad/s",
+                    s.tick,
+                    energy(b),
+                    b.linvel,
+                    b.angvel
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_checkpoint_goes_on_bit_for_bit() {
-    use papinvox_core::{
-        gen::{GenParams, Scene},
-        replay::{parse_replay, write_replay},
-        save,
-    };
+    use papinvox_core::replay::{parse_replay, write_replay};
     let mut a = Sim::new(floor(IVec3::new(6, 8, 6)));
     wheel(&mut a, IVec3::new(96, 112, 72), 48, 48);
     for _ in 0..50 {
@@ -401,6 +441,142 @@ fn a_gate_lets_a_tank_run_out_into_the_basin_below() {
     assert!(air > 20 * LITRE && left < 20 * LITRE);
 }
 
+/// A pool that was there from the start is as much water as it has cells,
+/// however the land in it is cut up, untouched, stirred or built in.
+#[test]
+fn a_pool_among_crooked_stones_is_worth_its_cells() {
+    let mut w = trough(IVec3::new(6, 3, 6));
+    fill(&mut w, [1, 2, 1], [23, 6, 23], ids::WATER);
+    let mut rng = papinvox_core::rng::Rng::new(5);
+    let mut any = |lo: i32, hi: i32| lo + (rng.next_u32() % (hi - lo) as u32) as i32;
+    for _ in 0..160 {
+        let lo = IVec3::new(any(8, 170), any(16, 46), any(8, 170));
+        w.fill_box(lo, lo + IVec3::new(any(1, 14), any(1, 12), any(1, 14)), ids::STONE);
+    }
+    let cells = |w: &World| {
+        let (a, b) = (IVec3::splat(0), IVec3::new(192, 96, 192));
+        (a.z..b.z).flat_map(|z| (a.y..b.y).flat_map(move |y| (a.x..b.x).map(move |x| IVec3::new(x, y, z)))).filter(|&p| w.material(p) == ids::WATER).count()
+            as i64
+    };
+    let all = cells(&w) * LITRE / 512;
+    let mut s = Sim::new(w);
+    assert_eq!(s.water.all_units(&s.world), all);
+    board(&mut s, IVec3::new(80, 60, 80), IVec3::new(112, 84, 112), ids::PLANKS);
+    let wall = EditShape::Box { min: IVec3::new(40, 16, 40), max: IVec3::new(60, 60, 44) };
+    for tick in 0..900 {
+        match tick {
+            200 => s.submit(Command::Edit { op_id: 1, shape: wall, material: ids::STONE }),
+            400 => s.submit(Command::Edit { op_id: 2, shape: wall, material: ids::AIR }),
+            _ => {}
+        }
+        step(&mut s);
+        assert_eq!(s.water.all_units(&s.world), all, "tick {tick}");
+    }
+}
+
+/// What is built where there is no water yet, beside it or over it, is there
+/// for the water that comes later: it runs over a deck and stops at a lid.
+#[test]
+fn water_finds_what_was_built_while_it_was_away() {
+    // a deck on legs beside a pool that swells
+    let mut w = trough(IVec3::new(5, 4, 3));
+    fill(&mut w, [9, 2, 1], [19, 3, 11], ids::STONE);
+    fill(&mut w, [1, 2, 1], [9, 3, 11], ids::WATER);
+    let mut s = Sim::new(w);
+    let pump = |s: &mut Sim, litres| s.submit(Command::Pump { at: IVec3::new(20, 18, 44), drain: false, litres });
+    pump(&mut s, 4);
+    for _ in 0..30 {
+        step(&mut s);
+    }
+    let deck = EditShape::Box { min: IVec3::new(80, 40, 8), max: IVec3::new(152, 44, 88) };
+    s.submit(Command::Edit { op_id: 1, shape: deck, material: ids::PLANKS });
+    for tick in 0..900 {
+        if tick < 500 {
+            pump(&mut s, 4);
+        }
+        step(&mut s);
+    }
+    let over = s.water.litres_in(&s.world, IVec3::new(80, 44, 8), IVec3::new(152, 120, 88));
+    let under = s.water.litres_in(&s.world, IVec3::new(80, 24, 8), IVec3::new(152, 40, 88));
+    eprintln!("{over} L over the deck and {under} L under it");
+    assert!(over > 200.0 && under > 100.0);
+    let p = GenParams { scene: Scene::Stored, chunks: IVec3::new(5, 4, 3), ..GenParams::default() };
+    save::read_checkpoint(&save::write_checkpoint(&s, &p)).unwrap();
+
+    // a lid on a tank half full
+    let mut w = trough(IVec3::new(3, 5, 3));
+    fill(&mut w, [1, 2, 1], [11, 5, 11], ids::WATER);
+    let mut s = Sim::new(w);
+    let pump = |s: &mut Sim| s.submit(Command::Pump { at: IVec3::new(44, 20, 44), drain: false, litres: 8 });
+    pump(&mut s);
+    step(&mut s);
+    let lid = EditShape::Box { min: IVec3::new(8, 96, 8), max: IVec3::new(88, 100, 88) };
+    s.submit(Command::Edit { op_id: 1, shape: lid, material: ids::PLANKS });
+    for _ in 0..600 {
+        pump(&mut s);
+        step(&mut s);
+        assert_eq!(s.water.units_in(&s.world, IVec3::new(8, 100, 8), IVec3::new(88, 160, 88)), 0, "over the lid at tick {}", s.tick);
+    }
+    let full = s.water.litres_in(&s.world, IVec3::new(8, 16, 8), IVec3::new(88, 96, 88));
+    // (the pump presses a little more in than there is room for)
+    assert!((full - 1000.0).abs() < 80.0, "{full} L under the lid");
+}
+
+/// Water runs down a hatch no faster than its own height drives it through
+/// an opening of that size: 0.6 of its area at the root of 2 g h.
+#[test]
+fn a_hatch_lets_down_what_its_size_and_the_head_allow() {
+    for wide in [1, 2, 4] {
+        let mut w = trough(IVec3::new(5, 9, 5));
+        fill(&mut w, [1, 14, 1], [19, 16, 19], ids::STONE);
+        fill(&mut w, [1, 16, 1], [19, 26, 19], ids::WATER);
+        let mut s = Sim::new(w);
+        let deep = |s: &Sim| s.water.litres_in(&s.world, IVec3::new(8, 128, 8), IVec3::new(152, 288, 152)) / (18.0 * 18.0);
+        for _ in 0..10 {
+            step(&mut s);
+        }
+        s.submit(Command::Edit {
+            op_id: 1,
+            shape: EditShape::Box { min: IVec3::new(72, 112, 72), max: IVec3::new(72 + 8 * wide, 128, 72 + 8 * wide) },
+            material: ids::AIR,
+        });
+        // (until it runs)
+        for _ in 0..60 {
+            step(&mut s);
+        }
+        let (from, area) = (deep(&s), (wide * wide) as f32 * 0.01);
+        for _ in 0..120 {
+            step(&mut s);
+        }
+        let to = deep(&s);
+        let went = (from - to) * 0.1 * 3.24;
+        let may = 0.6 * area * (2.0 * 9.81 * 0.05 * (from + to)).sqrt() * 2.0;
+        eprintln!("{wide}0 cm: from {from:.2} to {to:.2} dm, {went:.3} m3 of {may:.3}");
+        assert!(went > 0.5 * may && went < 1.4 * may);
+    }
+}
+
+/// What a strong pump brings spreads out as it comes, from under the water
+/// or from over it: a cubic metre a second heaps up less than half a metre.
+#[test]
+fn a_strong_pump_heaps_no_water_up() {
+    for over in [-6, 0, 40, 160] {
+        let mut w = trough(IVec3::new(8, 12, 8));
+        fill(&mut w, [1, 2, 1], [31, 12, 31], ids::WATER);
+        let mut s = Sim::new(w);
+        let mut worst = 0.0f32;
+        for _ in 0..120 {
+            s.submit(Command::Pump { at: IVec3::new(100, 96 + over, 130), drain: false, litres: 16 });
+            step(&mut s);
+            let levels: Vec<f32> = (1..31).flat_map(|x| (1..31).map(move |z| (x, z))).map(|(x, z)| level(&s, x, z)).collect();
+            let mean = levels.iter().sum::<f32>() / levels.len() as f32;
+            worst = levels.iter().fold(worst, |hi, &l| hi.max(l - mean));
+        }
+        eprintln!("from {over}: {worst:.1} cells over the mean");
+        assert!(worst * VOXEL_M < 0.4);
+    }
+}
+
 #[test]
 fn pumping_round_neither_makes_nor_loses_a_unit() {
     let mut w = trough(IVec3::new(4, 4, 4));
@@ -411,4 +587,30 @@ fn pumping_round_neither_makes_nor_loses_a_unit() {
     assert_eq!(water.transfer(&w, from, to, 30), 30 * LITRE);
     assert!(water.balanced());
     assert_eq!((water.all_units(&w), water.sources, water.sinks), (all, 0, 0));
+}
+
+#[test]
+fn a_ditch_dug_and_filled_in_one_tick_is_full_to_the_brim_and_no_higher() {
+    let mut w = World::with_chunks(IVec3::new(12, 6, 12));
+    fill(&mut w, [0, 0, 0], [48, 18, 48], ids::DIRT);
+    let mut s = Sim::new(w);
+    for (id, (hi, m)) in [(18, ids::AIR), (17, ids::WATER)].into_iter().enumerate() {
+        let shape = EditShape::Box { min: IVec3::new(4, 11, 12) * 8, max: IVec3::new(44, hi, 36) * 8 };
+        s.submit(Command::Edit { op_id: id as u64 + 1, shape, material: m });
+    }
+    for _ in 0..60 {
+        step(&mut s);
+        for (x, z) in [(5, 13), (25, 25), (42, 34)] {
+            let l = level(&s, x, z);
+            assert!((l - 136.0).abs() < 1.0, "tick {}: {l} at {x}, {z}", s.tick);
+        }
+    }
+    // half a metre more on top of it stands there too, until it runs out
+    // over the banks
+    let more = EditShape::Box { min: IVec3::new(16, 17, 16) * 8, max: IVec3::new(32, 22, 32) * 8 };
+    s.submit(Command::Edit { op_id: 3, shape: more, material: ids::WATER });
+    step(&mut s);
+    assert_eq!(s.water.airborne(), 0);
+    let l = level(&s, 24, 24);
+    assert!(l > 160.0 && l < 177.0, "{l}");
 }

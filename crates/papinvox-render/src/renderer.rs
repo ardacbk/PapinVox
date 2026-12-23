@@ -575,7 +575,7 @@ impl Renderer {
     /// `target` (call after [`Renderer::render`]).
     pub fn draw_ui(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, ui: &ui::Ui) {
         let groups = self.groups(device);
-        self.ui_pass.draw_overlay(device, queue, target, self.output_size, ui, Some((&self.blueprint, &groups.blueprint)));
+        self.ui_pass.draw_overlay(device, queue, target, self.output_size, ui, Some((&mut self.blueprint, &groups.blueprint)));
     }
 
     /// GPU time per pass of the last rendered frame. Blocks until the GPU has

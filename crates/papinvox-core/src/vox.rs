@@ -928,7 +928,7 @@ mod tests {
         let p = s.to_prefab(2, MaterialId::from).unwrap();
         // models placed far apart are refused rather than filling memory
         let mut far = s.clone();
-        far.instances[1].translation = IVec3::new(-100_000, 0, 0);
+        far.instances[1].translation = IVec3::new(-(crate::prefab::MAX_CELLS as i32), 0, 0);
         assert!(far.to_prefab(1, MaterialId::from).is_err());
         assert_eq!(p.size, IVec3::new(4, 6, 12) * 2);
         assert_eq!(p.get(IVec3::new(0, 0, 0)), 2, "the single voxel at the low corner");

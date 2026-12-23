@@ -929,28 +929,60 @@ fn water_face(p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 0.0, -sign(d.z));
 }
 
-// Calm water surface normal: a few directional waves, analytic gradient.
-fn water_normal(p: vec2<f32>, t: f32, dist: f32) -> vec3<f32> {
+// How far the cells of a surface `dist` away run into one another in the
+// picture: 0 where each has pixels of its own, 1 where it has none.
+fn cells_blend(dist: f32) -> f32 {
+    return smoothstep(0.35, 1.0, dist * 2.0 * P.cam_pos.w / f32(P.resolution.y));
+}
+
+// How much the wind ruffles still water at p (cells): 0 where it lies like
+// glass, 1 in a gust. The gusts are some metres across and go with the wind.
+fn gust_at(p: vec2<f32>, t: f32) -> f32 {
+    let q = p - P.sway.zw * (t * 7.0 * DM);
+    let wide = look_noise(vec3<f32>(q.x, t * 0.6 * DM, q.y), 42.0 * DM, 0.0);
+    let frayed = look_noise(vec3<f32>(q.y, t * 0.9 * DM, q.x), 11.0 * DM, 0.0);
+    return smoothstep(0.44, 0.64, 0.72 * wide + 0.28 * frayed);
+}
+
+// The surface of still water at p (10 cm units): a slow swell all over, and
+// in the gusts short waves across the wind.
+fn lake_normal(p: vec2<f32>, t: f32, dist: f32, gust: f32) -> vec3<f32> {
+    let wind = P.sway.zw;
+    let across = vec2<f32>(-wind.y, wind.x);
+    // (turn from the wind, wavenumber per 10 cm, slope, pace)
+    let waves = array<vec4<f32>, 6>(
+        vec4<f32>(0.35, 0.37, 0.020, 0.9),
+        vec4<f32>(-0.80, 0.61, 0.022, 1.2),
+        vec4<f32>(0.15, 1.27, 0.080, 1.9),
+        vec4<f32>(-0.45, 1.93, 0.075, 2.5),
+        vec4<f32>(0.70, 2.71, 0.065, 3.1),
+        vec4<f32>(-0.10, 3.90, 0.050, 3.9),
+    );
+    // from afar the small ones are under a pixel
+    let far = vec2<f32>(1.0 / (1.0 + dist * 0.008), 1.0 / (1.0 + dist * 0.035));
+    // (crests that never quite repeat)
+    let bend = 5.0 * look_noise(vec3<f32>(p.x, t * 0.8, p.y) * DM, 14.0 * DM, 0.0);
     var g = vec2<f32>(0.0);
-    // (direction xy, wavenumber per 10 cm, amplitude); speeds in sp
-    let w0 = vec4<f32>(0.8, 0.6, 0.55, 0.010);
-    let w1 = vec4<f32>(-0.4, 0.92, 0.95, 0.007);
-    let w2 = vec4<f32>(0.2, -0.98, 1.6, 0.005);
-    let w3 = vec4<f32>(-0.9, -0.43, 2.4, 0.003);
-    let ws = array<vec4<f32>, 4>(w0, w1, w2, w3);
-    let sp = vec4<f32>(1.1, 1.5, 2.1, 2.7);
-    // flatten with distance: at grazing angles the fresnel term turns any
-    // slope into bright bands, and small waves would shimmer
-    let fade_big = 1.0 / (1.0 + dist * 0.012);
-    let fade_small = 1.0 / (1.0 + dist * 0.035);
-    for (var k = 0; k < 4; k++) {
-        let w = ws[k];
-        let d = normalize(w.xy);
-        let ph = dot(p, d) * w.z + t * sp[k];
-        let a = w.w * w.z * select(fade_big, fade_small, k >= 2);
-        g += d * (a * cos(ph) * 10.0);
+    for (var k = 0; k < 6; k++) {
+        let w = waves[k];
+        let d = normalize(wind + across * w.x);
+        let much = select(far.y * (0.25 + 0.75 * gust), far.x, k < 2);
+        g += d * (w.z * much * cos(dot(p, d) * w.y - t * w.w + bend * (0.4 + 0.2 * f32(k))));
     }
     return normalize(vec3<f32>(-g.x, 1.0, -g.y));
+}
+
+// How near the bank is to surface cell c, 0..1: 1 beside something solid.
+fn bank_at(c: vec3<i32>) -> f32 {
+    for (var k = 0; k < 3; k++) {
+        let r = array<i32, 3>(3, 8, 16)[k];
+        for (var i = 0; i < 4; i++) {
+            let side = array<vec3<i32>, 4>(vec3<i32>(1, 0, 0), vec3<i32>(0, 0, 1), vec3<i32>(-1, 0, 0), vec3<i32>(0, 0, -1))[i];
+            let m = fine_mat(c + side * r);
+            if (m != 0u && m != MAT_WATER && !falls(m)) { return array<f32, 3>(1.0, 0.8, 0.55)[k]; }
+        }
+    }
+    return 0.0;
 }
 
 // Ripple height at texel t (world texels), zero outside the window (a
@@ -2713,7 +2745,14 @@ fn sun_in_water(path: f32, sun: vec3<f32>) -> vec3<f32> {
     let d = way / DM; // 10 cm units
     // Sample the pattern where this sunbeam crossed the surface: a
     // continuous light field across adjacent bed voxels.
-    let c = caustics((seen.p + sun * way).xz / DM, P.sun_dir.w);
+    // Each cell of the bed takes one light, so the net of light has steps.
+    var bed = seen.p;
+    if (seen.body < 0 && !seen.coarse) {
+        let centre = floor(seen.p - seen.n * 0.5) + 0.5 + seen.n * 0.5;
+        bed = mix(centre, seen.p, cells_blend(seen.h.t));
+    }
+    let crossed = (bed + sun * way).xz;
+    let c = caustics(crossed / DM, P.sun_dir.w) * (0.75 + 0.45 * gust_at(crossed, P.sun_dir.w));
     let near = clamp(d * 1.5, 0.0, 1.0) * exp(-d * 0.025);
     return exp(-d * vec3<f32>(0.045, 0.018, 0.014)) * (0.86 + 4.2 * c * near);
 }
@@ -2778,10 +2817,10 @@ fn cell_middle() -> vec3<f32> {
 // How much snow lies about where a face is, were the sky open above it. It
 // belongs to a voxel, independent of the camera, sun direction and the
 // lighting probes behind a blade, and wraps the exposed edge of the top
-// terrain cell too, otherwise every step on a snowy hillside has a bare
+// cell too, otherwise every step of a snowy hillside or roof has a bare
 // stripe.
 fn snowfall() -> f32 {
-    if (P.snow.x <= 0.0 || seen.body >= 0 || !(seen.n.y > 0.5 || has(MAT_FLAG_FOLIAGE) || (is_terrain() && seen.n.y == 0.0))) { return 0.0; }
+    if (P.snow.x <= 0.0 || seen.body >= 0 || !(seen.n.y >= 0.0 || has(MAT_FLAG_FOLIAGE))) { return 0.0; }
     return P.snow.x * cold_belt(cell_middle().xz);
 }
 
@@ -2881,13 +2920,6 @@ fn shade(sun: vec3<f32>, max_steps: u32) -> Shaded {
     var emission = look.emission;
     var gloss = look.gloss;
     if (seen.body < 0 && !seen.submerged) {
-        if (seen.h.mat == MAT_GRASS && P.lod_f.y > 0.0 && plain) {
-            // Match the mean blade-tip colour as individual blades end.
-            // Preserve the underlying meadow pattern and bare cut faces.
-            let metres = length(seen.p.xz - P.cam_pos.xz) * 0.1 / DM;
-            let cover = smoothstep(P.lod_f.y * 0.55, P.lod_f.y, metres) * max(s.n.y, 0.0);
-            albedo = mix(albedo, palette[seen.h.mat].rgb * vec3<f32>(1.11, 1.16, 1.02), 0.30 * cover);
-        }
         // Moisture darkens a thin irregular rim at the waterline. Read the
         // actual neighbouring water so pools dug by the player behave the
         // same as generated shores.
@@ -2963,9 +2995,10 @@ fn water_sky(px: vec2<u32>, t: f32, p: vec3<f32>, from_above: bool) -> f32 {
 }
 
 // Water in front of what a pixel sees (`behind`): a clear turquoise body
-// (absorption and in-scatter along the submerged segment), a rippled surface
-// with fresnel sky reflection and sun glints, and a foam line where it is
-// very shallow. `from_above`: its surface is seen, not only its inside.
+// (absorption and in-scatter along the submerged segment), a surface of cubes
+// that each mirror what is round them and flash in the sun, ruffled by gusts,
+// and cubes of froth where it runs fast and along the bank. `from_above`: its
+// surface is seen, not only its inside.
 fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
     let o = P.cam_pos.xyz;
     let dir = seen.dir;
@@ -3017,7 +3050,7 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
         // Sample waves at the centre of each top face. The side
         // of a jet has its geometric voxel normal.
         let wcell = vec2<i32>(floor(entry.xz - sn.xz * 0.5 + dir.xz * 1e-4));
-        let wlod = smoothstep(0.35, 1.0, front * 2.0 * P.cam_pos.w / f32(P.resolution.y));
+        let wlod = cells_blend(front);
         let flow = current_at(wcell);
         // (from afar no single cell is seen to run)
         let near = hash3(vec3<i32>(wcell.x, 23, wcell.y)) >= wlod;
@@ -3025,21 +3058,24 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
         let rapid = smoothstep(60.0, 200.0, length(flow.xy));
         let cc = (vec2<f32>(wcell) + vec2<f32>(0.5));
         let surface_cell = mix(cc, entry.xz, wlod);
-        let current = surface_cell / DM;
-        let curl = vec2<f32>(sin(dot(current, vec2<f32>(0.63, 0.35)) + time),
-            cos(dot(current, vec2<f32>(-0.31, 0.81)) - time * 0.72));
-        let fq = surface_cell + curl * (0.58 * DM);
         let slope = ripple_slope(surface_cell);
         let agitation = smoothstep(0.012, 0.095, length(slope));
         let rs = slope * (4.5 / (1.0 + length(slope) * 10.0));
-        var wn = normalize(water_normal(fq / DM, time, front / DM) + vec3<f32>(-rs.x, 0.0, -rs.y));
+        let gust = gust_at(surface_cell, time);
+        var wn = normalize(lake_normal(surface_cell / DM, time, front / DM, gust) + vec3<f32>(-rs.x, 0.0, -rs.y));
         let r = hash3(vec3<i32>(from_cell.x, 3, from_cell.y));
         let a = r * 6.2831 + time * (1.2 + 0.8 * r);
-        wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * ((0.046 + 0.042 * agitation + 0.06 * rapid) * (1.0 - wlod)));
-        if (side) { wn = sn; }
-        let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
+        wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * ((0.010 + 0.030 * gust + 0.042 * agitation + 0.06 * rapid) * (1.0 - wlod)));
+        // Each cube of the surface is one flat mirror: it is seen, and
+        // mirrors, as its middle does.
+        var look = normalize(vec3<f32>(surface_cell.x, entry.y, surface_cell.y) - o);
+        if (side) {
+            wn = sn;
+            look = dir;
+        }
+        let cosi = clamp(-dot(look, wn), 0.0, 1.0);
         let fres = 0.032 + 0.968 * pow(1.0 - cosi, 3.8);
-        var rd = reflect(dir, wn);
+        var rd = reflect(look, wn);
         // steep facets would mirror the ground colour below the horizon
         rd = normalize(vec3<f32>(rd.x, max(rd.y, 0.03), rd.z));
         // Preserve the ray even looking straight down: the second
@@ -3047,7 +3083,7 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
         w.mirrored = rd;
         w.weight = fres * w.sky;
         // Broad reflected light and small animated glints under the canopy.
-        let hv = normalize(sun - dir);
+        let hv = normalize(sun - look);
         let alignment = clamp(dot(wn, hv), 0.0, 1.0);
         // Individual sun-facing squares flash to ivory. Integrate
         // their highlights into a broad streak below pixel size.
@@ -3064,7 +3100,13 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
         // White water: cubes of froth that go along with it, in flecks that
         // close up where it falls in or runs fast.
         if (!side) {
-            let white = max(flow.z, 0.55 * rapid);
+            var white = max(max(flow.z, 0.55 * rapid), 0.5 * agitation);
+            // it laps at the bank: a broken line of froth that comes and goes
+            if (front < 300.0 * DM) {
+                let along = surface_cell / DM;
+                let lap = 0.5 + 0.5 * sin(time * 0.9 + 0.9 * sin(along.x * 0.31) + 1.1 * sin(along.y * 0.27) + 0.12 * (along.x + along.y));
+                white = max(white, bank_at(vec3<i32>(wcell.x, i32(floor(entry.y - 0.5)), wcell.y)) * (0.3 + 0.7 * lap));
+            }
             if (white > 0.0) {
                 let fleck = hash3(vec3<i32>(from_cell.x >> 3u, 31, from_cell.y >> 3u));
                 let lump = hash3(vec3<i32>(from_cell.x >> 1u, 37, from_cell.y >> 1u));
@@ -3074,18 +3116,6 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
                     w.weight *= 0.12;
                 }
             }
-        }
-        // Waterline foam needs a shallow horizontal surface.
-        if (seen.h.hit && !side) {
-            let vdepth = (t_end - front) * -dir.y / DM; // 10 cm units
-            let foam_n = caustic_layer(fq / DM * 1.7, time * 0.6);
-            let wash = 1.0 - smoothstep(0.025, 0.44 + agitation * 0.6, vdepth);
-            let froth = agitation * smoothstep(0.38, 0.79, r * 0.55 + foam_n);
-            let foam = wash * (0.13 + 0.78 * foam_n) + froth * 0.85;
-            let lit = vec3<f32>(0.95, 0.97, 1.0) * (0.55 + 0.6 * max(sun.y, 0.0)) * w.sky
-                * (0.06 + 0.94 * day_amount());
-            col = mix(col, lit, clamp(foam, 0.0, 0.85));
-            w.weight *= 1.0 - clamp(foam, 0.0, 0.85);
         }
     }
     w.colour = col;
@@ -3581,7 +3611,10 @@ fn reflect_ssr(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rx = dd.z - qw * 4.0 - 1.0;
     let rz = dd.w;
     let rd = vec3<f32>(rx, sqrt(max(1.0 - rx * rx - rz * rz, 0.0)), rz);
-    let p0 = P.cam_pos.xyz + dir * dd.x;
+    // (from the middle of the cube, as water_over took the ray)
+    let at = P.cam_pos.xyz + dir * dd.x;
+    let middle = floor(at.xz + dir.xz * 1e-4) + 0.5;
+    let p0 = vec3<f32>(mix(middle, at.xz, cells_blend(dd.x)), at.y).xzy;
     let rf = vec2<f32>(res);
     // first step about two pixels at the surface's distance
     let pix = dd.x * 2.0 * tanf / rf.y;

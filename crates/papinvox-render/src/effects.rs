@@ -25,12 +25,12 @@ const CUBE_VERTS: u32 = 36;
 // Keep the two grass draws and their counters distinct from the per-frame
 // volume draw. The live particle lists grow from opposite ends.
 const VAPOUR_ARGS: u64 = 64;
-const BLADE_VERTS: u32 = 54;
+const BLADE_VERTS: u32 = 72;
 // Two DrawIndirect commands followed by the blade and lighting job counts.
-// Starting the far draw at vertex 54 selects the single-box blade geometry.
+// Starting the far draw past the vertices of a whole blade selects the single-box blade geometry.
 const GRASS_DRAW_ARGS: [u32; 10] = [BLADE_VERTS, 0, 0, 0, 18, 0, BLADE_VERTS, 0, 0, 0];
 /// Grass radius around the camera, metres.
-pub(crate) const GRASS_RADIUS_M: f32 = 18.0;
+const GRASS_RADIUS_M: f32 = 18.0;
 const GRASS_RESCAN_M: f32 = 1.5;
 /// The rows scanned stay put until the eye has climbed or dropped this far
 /// (metres): moving them scans every column again (a slope walked up or a
@@ -515,7 +515,7 @@ impl Effects {
 mod tests {
     use super::*;
     use crate::{Camera, FrameSettings, Renderer};
-    use papinvox_core::{material::ids, raycast::GpuGrid, world::World};
+    use papinvox_core::{material::ids, raycast::GpuGrid, world::World, RES};
 
     /// Sort both indirect lists to compare roots, light, height and
     /// draw distance without depending on GPU invocation order.
@@ -540,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn airborne_water_uses_the_supplied_arc_once_even_when_paused() {
+    fn a_drop_is_the_same_cluster_of_cubes_each_time_it_is_drawn() {
         let Ok((device, queue, _)) = crate::probe::headless_device() else {
             eprintln!("no GPU adapter for water flight readback");
             return;
@@ -551,19 +551,22 @@ mod tests {
         let e = Emitter {
             kind: papinvox_core::effects::Kind::Parcel,
             pos: Vec3::splat(31.5),
-            vel: Vec3::new(75., -37., 4.),
+            vel: Vec3::ZERO,
             count: 4,
             size: 1,
-            material: 0,
-            spread: Vec3::ZERO,
+            material: 9,
+            spread: Vec3::splat(3.),
             jitter: 0.,
             up: 0.,
             ring: 0.,
             life: (0.0125, 0.0125),
         };
         let data = buffer(&device, "arc readback", 16 + 32 * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-        r.emit(&[e]);
-        for count in [4, 0] {
+        let mut first = vec![];
+        for count in [4, 4, 0] {
+            if count > 0 {
+                r.emit(&[e]);
+            }
             r.simulate_effects(&device, &queue, 0.);
             let mut enc = device.create_command_encoder(&Default::default());
             enc.copy_buffer_to_buffer(&r.effects.args, 0, &data, 0, 16);
@@ -574,14 +577,15 @@ mod tests {
             let bytes = data.slice(..).get_mapped_range();
             let args: &[u32] = bytemuck::cast_slice(&bytes[..16]);
             assert_eq!((args[0], args[1]), (CUBE_VERTS, count));
-            for k in 0..count as usize {
-                let start = 16 + k * 32;
-                let xyz: &[f32] = bytemuck::cast_slice(&bytes[start..start + 12]);
-                let t = k as f32 * e.life.0;
-                let g = papinvox_core::physics::GRAVITY_MS2 / papinvox_core::VOXEL_M;
-                let expected = e.pos - e.vel * t - Vec3::Y * (0.5 * g * t * t);
-                assert!(Vec3::from_slice(xyz).distance(expected) < 0.0001);
+            let cubes: Vec<u8> = bytes[16..16 + 32 * count as usize].to_vec();
+            for cube in cubes.chunks(32) {
+                let xyz: &[f32] = bytemuck::cast_slice(&cube[..12]);
+                assert!((Vec3::from_slice(xyz) - e.pos).abs().max_element() <= 3.);
             }
+            if count > 0 && !first.is_empty() {
+                assert_eq!(cubes, first, "its cubes jump about");
+            }
+            first = cubes;
             drop(bytes);
             data.unmap();
         }
@@ -596,7 +600,7 @@ mod tests {
         let mut world = World::with_chunks(IVec3::new(4, 2, 4));
         world.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), ids::GRASS);
         // Two exposed grass roots at the same horizontal coordinate.
-        world.fill_box(IVec3::new(46, 21, 60), IVec3::new(60, 22, 76), ids::GRASS);
+        world.fill_box(IVec3::new(30, 21, 57), IVec3::new(70, 22, 100), ids::GRASS);
         let mut grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::new(16, 8, 16));
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
@@ -623,7 +627,7 @@ mod tests {
         assert!(dry.iter().any(|b| f32::from_bits(b[3]) > 0.));
         assert!(dry.iter().any(|b| f32::from_bits(b[3]) < 0.));
         let columns = (128 / GRASS_SPACING).pow(2) as usize;
-        assert!(dry.len() > columns * 3 / 4, "{} blades on {columns} columns", dry.len());
+        assert!((columns / 20..columns * 3 / 4).contains(&dry.len()), "{} blades on {columns} columns", dry.len());
         let mut dirty = vec![];
         for y in 1..4 {
             for x in 6..9 {
@@ -714,6 +718,15 @@ mod tests {
             let home = |p: [f32; 3]| (0.0..size.x as f32).contains(&p[0]) && (0.0..size.z as f32).contains(&p[2]);
             assert!(all.iter().filter(|b| home(at(b))).count() > 1000);
             assert!(all.iter().filter(|b| !home(at(b))).count() > 1000);
+            // in tufts, with open turf between them
+            let mut squares = std::collections::HashMap::<(i32, i32), u32>::new();
+            for b in &all {
+                let [x, _, z] = at(b).map(|v| (v / (1.5 * RES as f32)).floor() as i32);
+                *squares.entry((x, z)).or_default() += 1;
+            }
+            let full = squares.values().filter(|&&n| n >= 5).count();
+            let within = std::f32::consts::PI * (GRASS_RADIUS_M / 0.15).powi(2);
+            assert!(full > 500 && (squares.len() as f32) < 0.6 * within, "{full} full squares, {} of {within} with any", squares.len());
             for b in &all {
                 let p = at(b);
                 assert_eq!(p[1], if home(p) { low } else { high } as f32, "a blade at {p:?} on scan {step}");
@@ -785,33 +798,37 @@ mod tests {
             eprintln!("no GPU adapter for the grass scan");
             return;
         };
-        let mut world = World::with_chunks(IVec3::new(4, 2, 4));
-        world.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), ids::GRASS);
-        // a pool over the grass from x 50 to 70, one cell of air under it
-        world.fill_box(IVec3::new(50, 9, 50), IVec3::new(70, 12, 70), ids::WATER);
-        let grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::new(16, 8, 16));
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("grass test"),
-            size: wgpu::Extent3d { width: 96, height: 64, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = target.create_view(&Default::default());
-        let cam = Camera::look_at(Vec3::new(42., 24., 44.), Vec3::new(60., 8., 60.), 65.);
-        renderer.render(&device, &queue, &view, &cam, 1.5, &FrameSettings::default(), 0);
-        let (all, jobs) = blades(&renderer.effects, &device, &queue);
-        assert_eq!(jobs as usize, all.len());
-        let columns = (128 / GRASS_SPACING).pow(2) as usize;
-        assert!(all.len() > columns * 3 / 4, "{} blades on {columns} columns", all.len());
-        let wet = |b: &&[u32; 4]| (50.0..70.0).contains(&f32::from_bits(b[0])) && (50.0..70.0).contains(&f32::from_bits(b[2]));
-        assert_eq!(all.iter().filter(wet).count(), 0);
-        // just outside the pool the meadow keeps its grass
-        assert!(all.iter().any(|b| (40.0..48.0).contains(&f32::from_bits(b[0])) && (50.0..70.0).contains(&f32::from_bits(b[2]))));
+        let scan = |pool: bool| {
+            let mut world = World::with_chunks(IVec3::new(4, 2, 4));
+            world.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), ids::GRASS);
+            if pool {
+                // one cell of air under it
+                world.fill_box(IVec3::new(40, 9, 40), IVec3::new(90, 12, 90), ids::WATER);
+            }
+            let grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::new(16, 8, 16));
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("grass test"),
+                size: wgpu::Extent3d { width: 96, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let cam = Camera::look_at(Vec3::new(42., 24., 44.), Vec3::new(60., 8., 60.), 65.);
+            renderer.render(&device, &queue, &view, &cam, 1.5, &FrameSettings::default(), 0);
+            let (all, _) = blades(&renderer.effects, &device, &queue);
+            let at = all.iter().map(|b| [b[0], b[2]].map(f32::from_bits));
+            let (under, beside): (Vec<_>, Vec<_>) = at.partition(|p| p.iter().all(|v| (39.0..91.0).contains(v)));
+            (under.into_iter().filter(|p| p.iter().all(|v| (40.0..90.0).contains(v))).count(), beside)
+        };
+        let (dry, wet) = (scan(false), scan(true));
+        assert!(dry.0 > 50, "{} blades where the pool goes", dry.0);
+        assert_eq!(wet.0, 0);
+        assert!(!wet.1.is_empty() && wet.1 == dry.1, "the meadow round the pool keeps its grass");
     }
 }

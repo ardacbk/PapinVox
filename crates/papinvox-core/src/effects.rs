@@ -720,17 +720,24 @@ impl Effects {
     /// frame where the simulation has them, as cubes of their volume. (What
     /// pours over a lip falls through cells of the world.)
     fn emit_flights(&mut self, sim: &Sim) {
-        let cm = crate::VOXEL_M;
         let dt = crate::sim::DT as f32;
+        // a big drop is a cluster of cubes; `look` tells them apart, and is
+        // the same for one water from frame to frame
+        let mut parcel = |at: Vec3, units: i32, look: i32| {
+            let edge = crate::water::cube(units);
+            let size = edge.round().clamp(1.0, 4.0);
+            let count = (edge / size).powi(3).round().clamp(1.0, 12.0) as u32;
+            let spread = if count > 1 { Vec3::splat(0.5 * edge) } else { Vec3::ZERO };
+            let material = (look as u32).wrapping_mul(0x9E37_79B1).to_be_bytes()[0].into();
+            self.emit(Emitter { size: size as u32, spread, material, life: (dt, dt), ..Emitter::new(Kind::Parcel, at, count) });
+        };
         for d in sim.water.drops() {
-            let size = crate::water::cube(d.units).round().clamp(1.0, 6.0);
-            self.emit(Emitter { vel: d.vel / cm, size: size as u32, life: (dt, dt), ..Emitter::new(Kind::Parcel, d.pos, 1) });
+            parcel(d.pos, d.units, d.units);
         }
         for b in &sim.bodies {
             let Some(held) = sim.water.held_by(b.id) else { continue };
-            for (at, units) in held.places(b) {
-                let size = crate::water::cube(units).round().clamp(1.0, 4.0);
-                self.emit(Emitter { size: size as u32, life: (dt, dt), ..Emitter::new(Kind::Parcel, at, 1) });
+            for (k, (at, units)) in held.places(b).enumerate() {
+                parcel(at, units, k as i32);
             }
         }
         self.seen_tick = sim.tick;

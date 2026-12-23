@@ -11,7 +11,7 @@
 //! Nothing may cross more than a column in a step: where deep water runs
 //! fast, a tick is taken in two parts ([`parts`]).
 
-use super::ground::SKY;
+use super::ground::{Ground, SKY};
 use super::net::{Edge, Net, Node, State};
 use super::PART;
 use crate::physics::GRAVITY_MS2 as G;
@@ -20,7 +20,7 @@ use crate::world::BRICK;
 use crate::VOXEL_M;
 
 /// Length of an edge, m.
-const DX: f32 = VOXEL_M * BRICK as f32;
+pub(crate) const DX: f32 = VOXEL_M * BRICK as f32;
 const STEP: f32 = DT as f32;
 /// Manning's roughness of the ground.
 const ROUGH: f32 = 0.028;
@@ -256,7 +256,7 @@ fn bed(u: f32, radius: f32, step: f32) -> f32 {
 
 /// The fastest water runs from `up` cells over a sill to `down` over it (no
 /// more energy than it came with and falls by), where it is `depth` deep.
-fn limit(up: f32, down: f32, depth: f32, d: &Drift, falls: bool, held: f32) -> f32 {
+fn limit(up: f32, down: f32, depth: f32, d: &Drift, e: &Edge, falls: bool, held: f32) -> f32 {
     let came = if falls { d.toward } else { d.fastest };
     let most = (came * came + 2.0 * G * (up - down).max(0.0) * VOXEL_M).sqrt();
     if down >= 0.667 * up {
@@ -264,14 +264,27 @@ fn limit(up: f32, down: f32, depth: f32, d: &Drift, falls: bool, held: f32) -> f
     }
     // over a weir: at most the flow of its head
     let h = up * VOXEL_M + came * came / (2.0 * G);
-    most.min(1.705 * (h * h.sqrt() - held).max(0.0) / (depth * VOXEL_M))
+    let over = 1.705 * (h * h.sqrt() - held).max(0.0) / VOXEL_M;
+    // down a hole: at most what its head presses through it, a jet that
+    // draws in to 0.6 of it (NaN: the lesser of the two is the first)
+    let through = if falls { 0.6 * (2.0 * G * h).sqrt() * e.hole } else { f32::NAN };
+    most.min(over.min(through) / depth)
 }
 
-/// Find what holds the current of a river up where it is not known, and
-/// how its ledges let it over: such that water that is as it was made goes
+/// Find the holes that deep water falls down, what holds the current of a
+/// river up where it is not known, and how its ledges let it over: such that water that is as it was made goes
 /// on that way, whatever is worked out and whatever is taken as it was.
-pub(crate) fn steady(net: &mut Net) {
+pub(crate) fn steady(net: &mut Net, ground: &mut Ground) {
     for i in 0..net.live.len() {
+        let e = &mut net.edges[net.live[i] as usize];
+        if e.falls && e.hole.is_nan() {
+            let (a, b) = (&net.nodes[e.a as usize], &net.nodes[e.b as usize]);
+            let (up, low) = if a.level > b.level { (a, b) } else { (b, a) };
+            // (shallower water than this gets down any)
+            if up.level > e.gap.sill as f32 + 3.0 {
+                e.hole = ground.hole(low.col, e.gap.sill - 1);
+            }
+        }
         let e = &net.edges[net.live[i] as usize];
         if e.push.is_nan() {
             let (push, weir, held) = support(net, e);
@@ -299,7 +312,7 @@ fn support(net: &Net, e: &Edge) -> (f32, f32, f32) {
     }
     let (fa, fb) = (Flux::made(net, e.a), Flux::made(net, e.b));
     let d = Drift::new((!falls || ha > 0.0).then_some(&fa), (!falls || hb > 0.0).then_some(&fb), e.axis, e.own(ha, hb), e.u0);
-    let most = limit(up, down, depth, &d, falls, 0.0);
+    let most = limit(up, down, depth, &d, e, falls, 0.0);
     if falls {
         return (0.0, e.u0.abs() / most.max(0.01), 0.0);
     }
@@ -548,10 +561,10 @@ impl Flow {
         if up <= FILM || (if u > 0.0 { a } else { b }).vol == 0 {
             return (0.0, 0, f32::NAN, falls);
         }
-        let mut most = edge.weir * limit(up, down, depth, &d, falls, edge.held) + push.abs();
+        let mut most = edge.weir * limit(up, down, depth, &d, edge, falls, edge.held) + push.abs();
         if edge.grip > 0.0 {
             // (a body may drive it faster)
-            most = most.max((edge.haul / edge.grip).abs());
+            most = most.max(edge.haul.abs());
         }
         if most.is_finite() {
             u = u.clamp(-most, most);

@@ -683,6 +683,17 @@ impl Engine {
         self.pick_body(reach).is_none_or(|(_, bt, _)| bt >= h.t).then_some(h)
     }
 
+    /// Like [`Self::pick_unblocked`], but it stops at the surface of water
+    /// too, where the other picks go on to the bed.
+    pub fn pick_liquid(&self) -> Option<Hit> {
+        let reach = self.controls.reach_m;
+        let (o, d) = (self.camera.pos, self.camera.forward());
+        let ray = |w: &World| papinvox_core::raycast::pick_liquid(w, o, d, reach * Self::cells_per_metre());
+        let far = self.near().and_then(|n| ray(&n.world)).filter(|h| !self.sim.world.is_loaded(h.cell));
+        let h = ray(&self.sim.world).into_iter().chain(far).min_by(|a, b| a.t.total_cmp(&b.t))?;
+        self.pick_body(reach).is_none_or(|(_, t, _)| t >= h.t).then_some(h)
+    }
+
     /// Play `sound` at `at` (global cells; `None` for an interface sound heard
     /// at the listener), `volume` 1 being full loudness at the listener.
     pub fn play(&mut self, sound: Sound, at: Option<Vec3>, volume: f32) {
@@ -793,6 +804,16 @@ impl Engine {
         self.builtin_sound(Sound::Place, Some(centre), 1.0);
         let op_id = self.next_op();
         self.sim.submit(Command::Stamp { op_id, at, prefab });
+        self.history.push(op_id);
+        op_id
+    }
+
+    /// Take away what a stamp of `prefab` at `at` put there and is still
+    /// there (see [`Command::Unstamp`]), on the next tick. Recorded in
+    /// [`Engine::history`] like an edit; returns the op id.
+    pub fn unstamp(&mut self, prefab: Arc<Prefab>, at: IVec3) -> u64 {
+        let op_id = self.next_op();
+        self.sim.submit(Command::Unstamp { op_id, at, prefab });
         self.history.push(op_id);
         op_id
     }
@@ -945,7 +966,7 @@ impl Engine {
     /// commands and the game's own data ([`Game::save_data`]).
     /// [`Engine::load`] reads it back.
     pub fn save<G: Game>(&self, game: &G) -> Vec<u8> {
-        let data = game.save_data();
+        let data = game.save_data(self);
         let data = if game.save_player() { self.pack_player(&data) } else { data };
         papinvox_core::save::write_checkpoint_with(&self.sim, &self.origin, &data)
     }

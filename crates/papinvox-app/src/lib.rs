@@ -167,7 +167,8 @@ pub trait Game: 'static {
     /// The game's own state for saves (score, inventory, ...), in any form:
     /// the engine stores the bytes with the world and hands them back to
     /// [`Game::load_data`]. Nothing by default.
-    fn save_data(&self) -> Vec<u8> {
+    fn save_data(&self, engine: &Engine) -> Vec<u8> {
+        let _ = engine;
         Vec::new()
     }
     /// Restore what [`Game::save_data`] returned, after the world has been

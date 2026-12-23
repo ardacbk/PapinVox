@@ -166,6 +166,33 @@ fn shaft(backing: bool, stop: bool, gap: i32) -> (f32, f32) {
     (travelled, sim.bodies[0].angvel.z)
 }
 
+/// The load of a generator holds a shaft back by how fast it goes: alone it
+/// slows by the same share each second, against a steady torque it settles
+/// where the two are even.
+#[test]
+fn a_damped_hinge_loads_the_shaft_by_its_speed() {
+    let mut sim = machine(JointKind::Hinge, Drive::Motor { speed: 6., limit: 4000. });
+    for _ in 0..120 {
+        sim.step();
+    }
+    let (from, inertia) = (sim.bodies[0].angvel.z, sim.bodies[0].mass.inertia.z_axis.z);
+    assert!(from > 5.9, "{from}");
+    let damping = inertia * 1.5;
+    sim.submit(Command::Drive { joint: 1, drive: Drive::Elastic { stiffness: 0., damping } });
+    for second in 1..=2 {
+        for _ in 0..60 {
+            sim.step();
+        }
+        let (now, due) = (sim.bodies[0].angvel.z, from * (-1.5 * second as f32).exp());
+        eprintln!("after {second} s {now:.2} rad/s, by the damping {due:.2}");
+        assert!((now - due).abs() < 0.06 * from);
+    }
+    // nothing to hold it by
+    sim.submit(Command::Drive { joint: 1, drive: Drive::Elastic { stiffness: 0., damping: 0. } });
+    sim.step();
+    assert_eq!(sim.joints[0].drive, Drive::Elastic { stiffness: 0., damping });
+}
+
 #[test]
 fn a_flush_axle_can_turn_until_its_arm_meets_a_stop() {
     let free = shaft(false, false, 0);

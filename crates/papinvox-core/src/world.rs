@@ -299,11 +299,22 @@ impl Chunk {
 
     /// Compact one slot after a write; drop it if it became the fill brick.
     pub fn compact_slot(&mut self, slot: usize) {
-        if self.mask & (1 << slot) == 0 {
-            return;
+        if self.mask & (1 << slot) != 0 {
+            let k = self.rank(slot);
+            self.list[k].compact();
+            self.drop_fill(slot);
         }
+    }
+
+    /// Put a compact brick in a slot.
+    fn put_brick(&mut self, slot: usize, brick: Brick) {
+        *self.brick_mut(slot) = brick;
+        self.drop_fill(slot);
+    }
+
+    /// A stored brick that is as the fill brick is not kept.
+    fn drop_fill(&mut self, slot: usize) {
         let k = self.rank(slot);
-        self.list[k].compact();
         if self.list[k] == self.fill {
             self.list.remove(k);
             self.mask &= !(1 << slot);
@@ -637,6 +648,61 @@ fn split_segments(runs: &[(IVec3, u32, MaterialId)]) -> (Vec<(IVec3, u32, Materi
     (segs, lo, hi)
 }
 
+/// Cells of one brick, as bits of x + 8 y by z, that are all to be set to
+/// `material`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Patch {
+    pub brick: IVec3,
+    pub cells: [u64; BRICK as usize],
+    pub material: MaterialId,
+}
+
+/// Patched bricks: what they are now, the cells that changed, and the runs
+/// of those.
+#[derive(Default)]
+struct Patched {
+    bricks: Vec<(IVec3, Brick, [u64; BRICK as usize])>,
+    runs: Vec<CellRun>,
+}
+
+impl Patched {
+    /// All `patches` of one brick of `world`.
+    fn patch(&mut self, world: &World, patches: &[&Patch]) {
+        let at = patches[0].brick;
+        let Some(brick) = world.brick(at) else { return };
+        let (mut now, mut all) = (std::borrow::Cow::Borrowed(brick), [0; BRICK as usize]);
+        for p in patches {
+            let there = now.bits_where(&|m| p.material == AIR || m == p.material);
+            let set: [u64; BRICK as usize] = std::array::from_fn(|z| p.cells[z] & if p.material == AIR { there[z] } else { !there[z] });
+            if set == [0; BRICK as usize] {
+                continue;
+            }
+            let d = now.to_mut().cells_mut();
+            for (z, mut left) in set.into_iter().enumerate() {
+                all[z] |= left;
+                while left != 0 {
+                    let i = left.trailing_zeros();
+                    // (runs stay within a row of cells)
+                    let len = (left >> i).trailing_ones().min(BRICK as u32 - i % BRICK as u32);
+                    left &= !((u64::MAX >> (64 - len)) << i);
+                    let from = z * (BRICK * BRICK) as usize + i as usize;
+                    let mut start = at * BRICK + IVec3::new(i as i32 % BRICK, i as i32 / BRICK, z as i32);
+                    for run in d[from..from + len as usize].chunk_by_mut(|a, b| a == b) {
+                        self.runs.push(CellRun { start, len: run.len() as u32, old: run[0], new: p.material });
+                        run.fill(p.material);
+                        start.x += run.len() as i32;
+                    }
+                }
+            }
+        }
+        if all != [0; BRICK as usize] {
+            let mut brick = now.into_owned();
+            brick.compact();
+            self.bricks.push((at, brick, all));
+        }
+    }
+}
+
 /// Consecutive segments in one chunk (they share one table lookup).
 fn group_segments(segs: &[(IVec3, u32, MaterialId)]) -> Vec<(IVec3, std::ops::Range<usize>)> {
     let mut groups = vec![];
@@ -762,6 +828,25 @@ impl BrickFlags {
 }
 
 impl WriteTrack {
+    /// The cells `set` of brick `b`, all changed.
+    fn note_cells(&mut self, b: IVec3, set: &[u64; BRICK as usize]) {
+        const FIRST: u64 = 0x0101_0101_0101_0101;
+        let (c, l) = split_cell(b * BRICK);
+        self.bricks.push((b.x, b.y, b.z));
+        let ck = (c.x, c.y, c.z);
+        if self.chunks.last() != Some(&ck) {
+            self.chunks.push(ck);
+        }
+        let any = set.iter().fold(0, |a, w| a | w);
+        let ends = [(any & FIRST, any & FIRST << 7), (any & 0xFF, any >> 56), (set[0], set[BRICK as usize - 1])];
+        let mut mask = 0u8;
+        for (axis, (low, high)) in ends.into_iter().enumerate() {
+            mask |= u8::from(l[axis] == 0 && low != 0) << (2 * axis);
+            mask |= u8::from(l[axis] == CHUNK - BRICK && high != 0) << (2 * axis + 1);
+        }
+        self.note_faces(ck, mask);
+    }
+
     /// Changed cells of one row inside one brick (same y and z, one chunk),
     /// from `first` to `last`; `new`: the first run in that brick.
     fn note_run_in(&mut self, first: IVec3, last: IVec3, new: bool) {
@@ -792,10 +877,14 @@ impl WriteTrack {
                 mask |= 2 << (2 * axis);
             }
         }
+        self.note_faces((c.x, c.y, c.z), mask);
+    }
+
+    /// Changed cells lie on these faces of chunk `ck`.
+    fn note_faces(&mut self, ck: (i32, i32, i32), mask: u8) {
         if mask == 0 {
             return;
         }
-        let ck = (c.x, c.y, c.z);
         if let Some((k, m)) = self.last_face {
             if k == ck && m & mask == mask {
                 return;
@@ -1415,6 +1504,38 @@ impl World {
         cs
     }
 
+    /// [`World::write_runs`] for cells that come by the brick, as those of
+    /// the water do: each patch all set to its material, those of one brick
+    /// in their order.
+    pub fn write_patches(&mut self, patches: &[Patch]) -> ChangeSet {
+        use rayon::prelude::*;
+        let mut order: Vec<&Patch> = patches.iter().collect();
+        // (the bricks of a chunk one after another)
+        order.sort_by_cached_key(|p| (p.brick.div_euclid(IVec3::splat(BRICKS_PER_AXIS)).to_array(), p.brick.to_array()));
+        let bricks: Vec<&[&Patch]> = order.chunk_by(|a, b| a.brick == b.brick).collect();
+        let done: Vec<Patched> = bricks
+            .par_chunks(64)
+            .map(|some| {
+                let mut out = Patched::default();
+                some.iter().for_each(|patches| out.patch(self, patches));
+                out
+            })
+            .collect();
+        let mut cs = ChangeSet::default();
+        let mut track = WriteTrack::default();
+        for part in done {
+            part.runs.iter().for_each(|r| cs.push_run(r.start, r.len, r.old, r.new));
+            for (b, brick, set) in part.bricks {
+                let (c, l) = split_cell(b * BRICK);
+                self.chunks.get_mut(&c).expect("a brick that was read").put_brick(brick_slot(l), brick);
+                track.note_cells(b, &set);
+            }
+        }
+        seal_record(&mut cs, track);
+        self.revise(&mut cs, false);
+        cs
+    }
+
     /// The work of [`World::write_runs`] done ahead on a snapshot of this
     /// world (on another thread): the written copies of the chunks.
     /// [`World::apply_prepared`] then puts them in where the chunk is still
@@ -1996,6 +2117,40 @@ mod tests {
         let s = w.stats();
         assert_eq!(s.mixed_bricks, base.mixed_bricks);
         assert_eq!(s.heap_bytes, base.heap_bytes);
+    }
+
+    /// Patches change the cells, and make the record, that the same cells
+    /// written run by run do, over ground, water and chunk borders alike.
+    #[test]
+    fn patches_match_write_runs() {
+        let make = || {
+            let mut w = loaded_world(IVec3::splat(-1), IVec3::splat(1));
+            w.apply_edit(1, EditShape::Sphere { center: IVec3::new(2, 3, -1), radius: 9.5 }, 3);
+            w.apply_edit(2, EditShape::Sphere { center: IVec3::new(9, 3, 4), radius: 6.0 }, 7);
+            w
+        };
+        let (mut a, mut b) = (make(), make());
+        let mut rng = crate::rng::Rng::new(7);
+        let mut one = || std::array::from_fn(|_| rng.next_u64() & rng.next_u64());
+        let bricks = [IVec3::ZERO, IVec3::new(-1, 0, 0), IVec3::new(3, 3, 3), IVec3::new(0, -1, -4), IVec3::new(900, 0, 0), IVec3::ZERO];
+        let patches: Vec<Patch> = bricks.into_iter().zip([5, AIR, 5, 7, 5, AIR]).map(|(brick, material)| Patch { brick, cells: one(), material }).collect();
+        for p in &patches {
+            let runs: Vec<_> = (0..512)
+                .filter(|i| p.cells[i / 64] >> (i % 64) & 1 != 0)
+                .map(|i| i as i32)
+                .map(|i| (p.brick * BRICK + IVec3::new(i % 8, i / 8 % 8, i / 64), 1, p.material))
+                .collect();
+            let (x, y) = (a.write_patches(&[*p]), b.write_runs(&runs));
+            assert_eq!(x.runs, y.runs);
+            assert_eq!(
+                (x.revision, x.cells_changed, x.bricks, x.chunks, x.boundary_neighbors),
+                (y.revision, y.cells_changed, y.bricks, y.chunks, y.boundary_neighbors)
+            );
+        }
+        assert_eq!(a.dirty_bricks, b.dirty_bricks);
+        for c in a.chunk_coords() {
+            assert!(a.chunk(*c).unwrap().bricks().eq(b.chunk(*c).unwrap().bricks()), "chunk {c}");
+        }
     }
 
     /// A write worked out on a snapshot and put in later gives the world

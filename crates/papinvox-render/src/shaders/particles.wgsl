@@ -107,6 +107,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     // keep the same edge length along all three local axes.
     var center = c;
     var scale = size;
+    if kind == K_PARCEL { center = p.pos; }
     if kind == K_SPRAY || kind == K_DEBRIS || kind == K_MOTE {
         center = p.pos;
         scale *= smoothstep(0.0, 0.22, p.life);
@@ -146,10 +147,12 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     o.world = wp;
     o.normal = n;
     var albedo = vec3<f32>(0.70, 0.84, 0.90);
-    if (kind == K_SPRAY || kind == K_PARCEL) {
+    if (kind == K_SPRAY) {
         albedo = mix(vec3<f32>(0.46, 0.68, 0.76), vec3<f32>(0.94, 0.98, 1.0), sqrt(shade));
         albedo *= 1.0 + 1.8 * step(0.85, shade) * max(n.y, 0.0);
     }
+    // (water in one piece: some of it white, the rest as clear as a stream)
+    if (kind == K_PARCEL) { albedo = mix(vec3<f32>(0.20, 0.50, 0.58), vec3<f32>(0.90, 0.97, 1.0), smoothstep(0.25, 0.85, shade)); }
     if (kind == K_FOAM) { albedo = mix(vec3<f32>(0.62, 0.80, 0.85), vec3<f32>(0.95, 0.99, 1.0), shade); }
     if (kind == K_BUBBLE) { albedo = vec3<f32>(0.85, 0.95, 1.0) * 1.3; }
     if (kind == K_DEBRIS || kind == K_LEAF || kind == K_BANK) { albedo = palette[mat].rgb; }
@@ -213,12 +216,28 @@ fn fs_vapour(in: VapourOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.colour.rgb*in.colour.w,in.colour.w);
 }
 
-// One grass blade, built of voxels: a column of whole cells on its grass
-// cell, cut into three runs. Each run is a box one cell across, shifted as
-// the blade bends (a slow lean, a gentle sway in the wind, more towards the
-// tip; pushed aside and flattened where something walks or lies on it). The
-// sway is smooth, not from cell to cell. Only the three faces of a box that
-// can face the camera are drawn: 54 vertices; far blades are one box.
+// One grass blade, built of voxels: runs of whole cells, each a box, that
+// step outwards from the foot of the tuft as they go up; the outermost
+// blades arch over and hang at the tip. Each run is shifted as the blade
+// bends (a gentle sway in the wind, more towards the tip; pushed aside and
+// flattened where something walks or lies on it). The sway is smooth, not
+// from cell to cell. Only the three faces of a box that can face the camera
+// are drawn: 72 vertices; far blades are one box.
+const RUNS: u32 = 4u;
+
+// The foot and the top of a run in sixteenths of the height, and how many
+// steps out it stands.
+fn blade_run(curl: u32, seg: u32) -> vec3<i32> {
+    var upright = array<vec3<i32>, 4>(vec3<i32>(0, 7, 0), vec3<i32>(7, 12, 0), vec3<i32>(12, 15, 0), vec3<i32>(15, 16, 0));
+    var leaning = array<vec3<i32>, 4>(vec3<i32>(0, 6, 0), vec3<i32>(6, 11, 0), vec3<i32>(10, 14, 1), vec3<i32>(13, 16, 2));
+    var bent = array<vec3<i32>, 4>(vec3<i32>(0, 6, 0), vec3<i32>(5, 11, 1), vec3<i32>(10, 14, 2), vec3<i32>(13, 15, 3));
+    var arched = array<vec3<i32>, 4>(vec3<i32>(0, 7, 0), vec3<i32>(6, 12, 1), vec3<i32>(11, 13, 2), vec3<i32>(8, 12, 3));
+    if (curl == 0u) { return upright[seg]; }
+    if (curl == 1u) { return leaning[seg]; }
+    if (curl == 2u) { return bent[seg]; }
+    return arched[seg];
+}
+
 fn hidden_vertex(root: vec3<f32>) -> VOut {
     var o: VOut;
     o.pos = vec4<f32>(2.0, 2.0, 0.5, 1.0);
@@ -232,12 +251,17 @@ fn hidden_vertex(root: vec3<f32>) -> VOut {
 
 @vertex
 fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-    let single_box = vi >= 54u;
+    let single_box = vi >= 18u * RUNS;
     let g = grass[select(ii, F.c.y - 1u - ii, single_box)];
     let bits = u32(abs(g.w));
     let seed = (bitcast<u32>(i32(floor(g.x))) * 73856093u ^ bitcast<u32>(i32(floor(g.z))) * 19349663u) & 0x7FFu;
-    let lit = select(1.0, f32((bits >> 11u) & 1u), P.misc.y != 0);
-    let h = f32((bits >> 12u) & 255u) / 16.0;
+    let lit = select(1.0, f32((bits >> 6u) & 1u), P.misc.y != 0);
+    // (it stays low where it does not see the sky)
+    let h = f32((bits >> 7u) & 63u) * select(0.6, 1.0, g.w > 0.0);
+    let way = (bits >> 13u) & 7u;
+    let curl = (bits >> 16u) & 3u;
+    let hue = (bits >> 18u) & 15u;
+    let ear = (bits >> 22u) != 0u;
     let root = vec3<f32>(floor(g.x), g.y, floor(g.z));
     // shrink away towards the edge of the grass window
     let offset = root - P.cam_pos.xyz;
@@ -248,13 +272,13 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
         return hidden_vertex(root);
     }
     let dist = length(offset);
-    let reach = F.h.w * f32(bits & 0x7FFu) / 2047.0;
+    let reach = F.h.w * f32(bits & GRASS_REACH) / f32(GRASS_REACH);
     let fade = 1.0 - smoothstep(reach - 2.0 * F.a.w, reach, dist);
     if (fade <= 0.0) { return hidden_vertex(root); }
-    let seg = (vi % 54u) / 18u;
+    let seg = (vi % (18u * RUNS)) / 18u;
     let face = (vi % 18u) / 6u;
     let k = vi % 6u;
-    let far = single_box || dist > 4.2 * F.a.w;
+    let far = single_box || dist > GRASS_NEAR_M * F.a.w;
     if (far && seg > 0u) { return hidden_vertex(root); }
     // trampled: pushed away from whatever walks or lies on it, and flattened
     var push = vec2<f32>(0.0);
@@ -274,28 +298,33 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     // a flattened blade lies down to a single cell
     let cells = i32(round(mix(h, min(h, 1.0), smoothstep(0.0, 0.7, flat))));
     if (cells < 1) { return hidden_vertex(root); }
-    // this run's cells: [y0, y1) of the column
-    var y0 = 0;
-    var y1 = cells;
-    if (!far) {
-        y0 = (cells * i32(seg)) / 3;
-        y1 = (cells * i32(seg + 1u)) / 3;
-    }
-    if (y1 <= y0) { return hidden_vertex(root); }
+    // this run's cells, [y0, y1) of the height, and its place in the tuft
+    let run = select(blade_run(curl, seg), vec3<i32>(0, 12, i32(curl)), far);
+    let y0 = (cells * run.x) / 16;
+    let y1 = max((cells * run.y + 8) / 16, y0 + 1);
+    // (a tall blade takes two cells at a step)
+    let step = select(1 + cells / 18, 1, ear);
+    var ways = array<vec2<i32>, 8>(vec2<i32>(1, 0), vec2<i32>(1, 1), vec2<i32>(0, 1), vec2<i32>(-1, 1),
+                                   vec2<i32>(-1, 0), vec2<i32>(-1, -1), vec2<i32>(0, -1), vec2<i32>(1, -1));
+    let dir = ways[way];
+    var wide = vec2<i32>(1);
+    if (run.z > 0) { wide = max(abs(dir) * step, vec2<i32>(1)); }
+    // half of them have broad leaves
+    if (far || (seed & 1u) == 0u && seg < 2u && !ear) { wide += select(vec2<i32>(0), vec2<i32>(1), dir == vec2<i32>(0)); }
+    let stand = vec2<f32>(dir * (run.z * step) - select(vec2<i32>(0), wide - 1, dir < vec2<i32>(0)) * sign(run.z));
     // Translate each run as a rigid box, keeping the faces axis-aligned.
-    let t = (f32(y0 + y1) * 0.5) / f32(cells);
+    let t = min(f32(y0 + y1) * 0.5 / f32(cells) + 0.2 * f32(run.z > 1), 1.0);
     let time = P.sun_dir.w;
     let wpos = root.xz / DM; // 10 cm units
     let wd = P.sway.zw;
     let gust = sin(time * 0.8 - dot(wpos, wd) * 0.05) * 0.5 + 0.5;
     let flutter = sin(time * 2.3 + f32(seed) * 0.37 + wpos.x * 0.21);
     let wind = (wd * (0.1 + 0.3 * gust) + vec2<f32>(-wd.y, wd.x) * 0.12 * flutter) * P.sway.y;
-    let lean = vec2<f32>(cos(f32(seed) * 0.61), sin(f32(seed) * 0.61)) * 0.25;
-    var bend = (wind + lean) * h * 0.7 * t * t * (1.0 - flat) + push * h * 0.9 * t;
+    var bend = wind * h * 0.6 * t * t * (1.0 - flat) + push * h * 0.9 * t;
     if (far) { bend = vec2<f32>(0.0); }
-    let off = bend;
+    let off = stand + bend;
     let lo = root + vec3<f32>(off.x, f32(y0) * fade, off.y);
-    let size = vec3<f32>(1.0, f32(y1 - y0) * fade, 1.0);
+    let size = vec3<f32>(f32(wide.x), f32(y1 - y0) * fade, f32(wide.y));
     // the face of the box on the camera's side along this axis
     let toward = P.cam_pos.xyz - (lo + size * 0.5);
     var uvs = array<vec2<f32>, 6>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
@@ -321,13 +350,11 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     o.pos = project(wp);
     o.world = wp;
     o.normal = n;
-    let hue = bits >> 20u;
-    let tint = smoothstep(3.0, 11.0, f32(hue));
-    let base = palette[MAT_GRASS].rgb;
-    // Cool moss in short clumps, sage and sparse oat-coloured tips
-    // among the longer grass. Each segment is a single voxel colour.
-    let green = base * mix(vec3<f32>(0.29,0.61,7.8), vec3<f32>(1.90,1.06,2.7),tint);
-    o.albedo = select(green,vec3<f32>(0.50,0.35,0.083),hue == 15u && seg == 2u && !far);
+    // Tufts take the green of the ground they stand on, deep where the grass
+    // does well and yellower where it is thin; ears are the colour of straw.
+    // Each run is a single voxel colour.
+    let green = mix(vec3<f32>(0.088, 0.235, 0.027), vec3<f32>(0.028, 0.155, 0.035), f32(hue) / 15.0);
+    o.albedo = select(green, vec3<f32>(0.19, 0.20, 0.055), ear && seg >= 2u);
     // crushed blades turn a duller, yellower green
     o.albedo *= mix(vec3<f32>(1.0), vec3<f32>(0.78, 0.72, 0.36), flat);
     o.flags = vec3<f32>(0.0, lit, select(1.0, 2.0, g.w > 0.0));
@@ -349,16 +376,23 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let sun = normalize(P.sun_dir.xyz);
     let n = in.normal;
     let blade = in.flags.z > 0.5;
-    let ndl = max(dot(n, sun), 0.0);
+    var ndl = max(dot(n, sun), 0.0) * 0.8;
+    var sky = sky_fill(n.y * 0.5 + 0.5) * 1.3;
+    if (blade) {
+        // Light goes through a leaf: most of what falls on the turf round it
+        // reaches all its sides, and the sides still differ.
+        ndl = 0.72 * max(sun.y, 0.0) + 0.45 * ndl;
+        sky = sky_fill(0.75 + 0.25 * n.y) * 1.2;
+    }
     let sky_amount = select(scene.w, 1.0, scene.z > 0.0);
     var visibility = in.flags.y;
     if (blade && scene.z <= -1.0) {
         // Match the ground immediately behind the blade. Where its tip
         // silhouettes against a distant surface, use the root's own shadow.
-        let near = 1.0 - smoothstep(1.0, 4.0, (sd.x - d) / DM);
+        let near = 1.0 - smoothstep(0.5, 2.0, (sd.x - d) / DM);
         visibility = mix(visibility, -1.0 - scene.z, near);
     }
-    var light = (sun_light() * ndl * 0.8 * visibility + sky_fill(n.y * 0.5 + 0.5) * 1.3) * sky_amount + glow_light(in.world, n);
+    var light = (sun_light() * ndl * visibility + sky) * sky_amount + glow_light(in.world, n);
     light += vec3<f32>(0.125, 0.115, 0.075) * (1.0 - sky_amount);
     var albedo = in.albedo;
     if (blade) {
@@ -366,7 +400,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
         if (P.snow.x > 0.0 && in.flags.z > 1.5) {
             albedo = mix(albedo,vec3<f32>(0.73,0.81,0.91),P.snow.x*cold_belt(in.world.xz)*(0.85 + 0.15*in.height));
         }
-        albedo *= 0.45 + 0.75 * in.height;
+        albedo *= 0.3 + 0.75 * in.height;
         let back = max(dot(-n, sun), 0.0);
         light += vec3<f32>(1.6, 1.8, 0.9) * back * 0.35 * visibility * in.height * sky_amount;
     }

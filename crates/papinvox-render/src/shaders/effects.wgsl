@@ -82,13 +82,12 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let e = emitters[lo];
     if (kind_of(e.info) == K_PARCEL) {
-        // Sample the same ballistic arc as the collision sweep. The head
-        // position and instantaneous velocity come from the last tick.
-        let t = f32(i - e.first) * e.life0;
-        let pos = e.pos - e.vel * t - vec3<f32>(0.0, 0.5 * F.a.z * t * t, 0.0);
-        let cell = bitcast<vec3<u32>>(vec3<i32>(floor(pos)));
-        let seed = pcg(cell.x ^ pcg(cell.y) ^ pcg(cell.z * 997u));
-        let info = (e.info & 0xFFFFu) | (seed & 0xFFFF0000u);
+        // The cubes of one drop keep their places in it, and their colours,
+        // from frame to frame.
+        var look = pcg((e.info >> 8u) & 0xFFu) + (i - e.first) * 7919u;
+        let off = vec3<f32>(rnd(&look), rnd(&look), rnd(&look)) * 2.0 - vec3<f32>(1.0);
+        let pos = e.pos + off * e.spread;
+        let info = (e.info & 0xFFFFu) | (pcg(look) & 0xFFFF0000u);
         particles[(F.b.x + i) % F.b.w] = Particle(pos, 1.0, vec3<f32>(0.0), info);
         return;
     }
@@ -337,7 +336,7 @@ fn grass_light(root: vec3<f32>, k: i32) -> u32 {
 // Queue only roots whose lighting needs to be recomputed. The second
 // dispatch traces dense batches instead of keeping a whole scan group
 // waiting for a handful of rays at the moving edge of the window.
-fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32, cache: u32, k: i32, refresh: bool) {
+fn append_blade(root: vec3<f32>, d: f32, reach: u32, shape: u32, lit: u32, cache: u32, k: i32, refresh: bool) {
     if (atomicAdd(&draw_args[12], 1u) >= F.c.y) {
         // Never reuse a placeholder if this column returns under budget.
         grass[cache].w = 0u;
@@ -346,7 +345,7 @@ fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32, cache: u
     // Near and far draw lists grow from opposite ends of the same allocation.
     // Allow for camera movement before the next scan when picking the list.
     var slot: u32;
-    if (d > 4.2 * F.a.w + f32(F.k.y) + 2.0) {
+    if (d > GRASS_NEAR_M * F.a.w + f32(F.k.y) + 2.0) {
         slot = F.c.y - 1u - atomicAdd(&draw_args[9], 1u);
     } else {
         slot = atomicAdd(&draw_args[5], 1u);
@@ -356,9 +355,10 @@ fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32, cache: u
         alive[job] = slot;
         alive[job + 1u] = cache | select(0u, 0x80000000u, k == 0);
     }
-    // w: meadow colour (4 bits), height (8 bits), sun (1 bit), reach (11 bits)
-    // The magnitude uses all 24 exact integer bits. Sign marks shelter.
-    let packed = f32((hq << 12u) | ((lit & 1u) << 11u) | reach);
+    // w: whether it bears an ear (1 bit), colour (4), curl (2), way it leans
+    // (3), height in cells (6), sun (1), reach (6): within the 24 bits a
+    // float holds exactly. The sign marks shelter.
+    let packed = f32(shape | ((lit & 1u) << 6u) | reach);
     grass[slot] = bitcast<vec4<u32>>(vec4<f32>(root, select(-packed, packed, lit >= 2u)));
 }
 
@@ -371,7 +371,7 @@ fn fx_light_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cache = key & 0x7FFFFFFFu;
     let blade = bitcast<vec4<f32>>(grass[slot]);
     let lit = grass_light(blade.xyz, i32(key >> 31u) - 1);
-    let packed = abs(blade.w) + f32((lit & 1u) << 11u);
+    let packed = abs(blade.w) + f32((lit & 1u) << 6u);
     grass[slot].w = bitcast<u32>(select(-packed, packed, lit >= 2u));
     // A stacked column has an invalid tag. Only one root per valid
     // column can reach this write, regardless of the job order.
@@ -380,13 +380,13 @@ fn fx_light_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, k: i32, cache: u32) {
+fn emit_grass(root: vec3<f32>, d: f32, reach: u32, shape: u32, k: i32, cache: u32) {
     // Multiple grass surfaces in one column (a ledge over grass) are
     // uncommon. Leave the tag invalid and rescan those columns in full.
     let first = grass[cache].y == GRASS_EMPTY;
     grass[cache].y = bitcast<u32>(i32(root.y));
     grass[cache].w = select(0u, F.k.z << 2u, first);
-    append_blade(root, d, reach, hq, 0u, cache, k, true);
+    append_blade(root, d, reach, shape, 0u, cache, k, true);
 }
 
 // Air and leaves: what a blade can grow into.
@@ -425,18 +425,48 @@ fn brick_without_grass(g: Grid, entry: u32) -> bool {
     return true;
 }
 
-// Sample once per candidate, not at every vertex of the blade. Two
-// overlapping scales keep neighbouring stems together in small tufts.
-fn meadow_patch(q: vec2<f32>) -> f32 {
-    let p = vec2<i32>(floor(q));
-    let f = smoothstep(vec2<f32>(0.0), vec2<f32>(1.0), fract(q));
-    let k = bitcast<u32>(p.x) * 73856093u + bitcast<u32>(p.y) * 19349663u;
-    let u = vec4<f32>(f32(pcg(k)), f32(pcg(k + 73856093u)), f32(pcg(k + 19349663u)), f32(pcg(k + 93205756u))) * (1.0 / 4294967296.0);
-    return mix(mix(u.x, u.y, f.x), mix(u.z, u.w, f.x), f.y);
+// How well grass does at a place: tufts stand where it is high, and where
+// it is low the turf wears thin. The grass recipe in looks.txt goes by the
+// same field, so the ground under a tuft has its colour.
+fn lushness(at: vec2<f32>) -> f32 {
+    let p = vec3<f32>(at.x, 0.0, at.y);
+    return 0.62 * look_noise(p, 43.0 * DM, 1.0) + 0.38 * look_noise(p, 7.1 * DM, 1.0);
 }
 
-// One column of the grass window: find the ground from above; on grass, a
-// blade with a random height, its sun visibility traced once here.
+// A tuft: blades that fan out of one foot.
+struct Tuft {
+    foot: vec2<f32>,
+    // how far out its blades begin to lean from, 0 = there is none
+    spread: f32,
+    lush: f32,
+    seed: u32,
+};
+
+// The tuft column `p` gives a blade to. One may stand in each square of
+// `TUFT` cells, and none reaches past half a square from its foot.
+const TUFT: f32 = 3.4 * DM;
+fn tuft_at(p: vec2<f32>) -> Tuft {
+    var best = Tuft(p, 0.0, 0.0, 0u);
+    var nearest = 1.0;
+    let corner = vec2<i32>(round(p / TUFT));
+    for (var i = 0; i < 4; i++) {
+        let c = corner - vec2<i32>(i & 1, i >> 1u);
+        var s = pcg(u32(c.x + 0x4000) * 19349663u ^ u32(c.y + 0x4000) * 83492791u);
+        let foot = (vec2<f32>(c) + vec2<f32>(rnd(&s), rnd(&s))) * TUFT;
+        let spread = TUFT * mix(0.28, 0.5, rnd(&s));
+        let d = distance(p, foot) / spread;
+        if (d >= nearest) { continue; }
+        let lush = lushness(foot);
+        if (rnd(&s) > 0.02 + smoothstep(0.42, 0.56, lush)) { continue; }
+        nearest = d;
+        best = Tuft(foot, spread, lush, s);
+    }
+    return best;
+}
+
+// One column of the grass window: a blade of the tuft it belongs to, if any.
+// Find the ground from above; on grass it grows, its sun visibility traced
+// once here.
 @compute @workgroup_size(8, 8, 1)
 fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = F.c.z;
@@ -445,36 +475,38 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let col = vec2<i32>(F.g.x, F.g.z) + vec2<i32>(gid.xy) * sp;
     // stable per world column, so blades stay put as the window moves
     var s = pcg(u32(col.x + 0x4000) * 73856093u ^ u32(col.y + 0x4000) * 19349663u);
-    let jx = rnd(&s);
-    let jz = rnd(&s);
-    let x = col.x + i32(jx * f32(sp));
-    let z = col.y + i32(jz * f32(sp));
-    let base = vec2<f32>(f32(x) + fract(jx * f32(sp)), f32(z) + fract(jz * f32(sp)));
+    let own = vec2<f32>(col) + vec2<f32>(rnd(&s), rnd(&s)) * f32(sp);
+    let tuft = tuft_at(own);
+    if (tuft.spread == 0.0) { return; }
+    let out = own - tuft.foot;
+    let base = tuft.foot + out * 0.3;
+    let x = i32(floor(base.x));
+    let z = i32(floor(base.y));
     let d = length(base - F.h.xz);
     let radius = F.h.w;
-    // Each column keeps its own draw distance. The extra scan margin covers
-    // camera movement until the next scan, so a refresh cannot pop blades in.
-    let pick = rnd(&s);
-    if (pick >= 0.85) { return; }
-    let rank = pick / 0.85;
-    let rank2 = rank * rank;
-    let reach = u32(mix(1.0 / 3.0, 1.0, rank2 * rank2) * 2047.0);
-    if (d > radius * f32(reach) / 2047.0 + f32(F.k.y)) { return; }
+    // Each tuft has its own draw distance, for all its blades. The extra scan
+    // margin covers camera movement until the next scan, so a refresh cannot
+    // pop blades in.
+    var t = tuft.seed;
+    let reach = u32(mix(0.7, 1.0, rnd(&t)) * f32(GRASS_REACH));
+    if (d > radius * f32(reach) / f32(GRASS_REACH) + f32(F.k.y)) { return; }
     // the grid the column is in, and its cells' distance from the box's
     let size = P.grid_dims.xyz * 8;
     let k = select(-1, 0, x < 0 || z < 0 || x >= size.x || z >= size.z);
     if (k >= P.lod_head.y) { return; }
     let g = grid_of(k);
     let o = vec3<i32>(lod_corner(k));
-    let site = base / DM;
-    let meadow = meadow_patch(site * 0.065);
-    let tuft = meadow_patch(site * 0.43 + vec2<f32>(23.0, -27.0));
-    let fleck = rnd(&s);
-    let ear = fleck > 0.92 && tuft > 0.56 && meadow > 0.48;
-    let h = DM * (0.23 + tuft * 0.68 + 0.41 * rnd(&s) + select(0.0,0.27,ear));
-    let tone = clamp(0.54 * meadow + 0.29 * tuft + 0.17 * fleck,0.0,1.0);
-    let hue = select(u32(round(14.0 * tone)), 15u, ear);
-    let hq = (hue << 8u) | u32(clamp(h * 16.0, 8.1, 255.0));
+    // The blades in the middle stand up, the outer ones are shorter and
+    // arch over, each its own way out. Where the grass does best some of the
+    // middle ones carry an ear.
+    let edge = length(out) / tuft.spread;
+    let grown = mix(0.45, 1.25, smoothstep(0.42, 0.68, tuft.lush)) * mix(0.75, 1.2, rnd(&t));
+    let ear = tuft.lush > 0.54 && rnd(&t) > 0.75 && edge < 0.6 && rnd(&s) > 0.75;
+    let h = DM * 2.6 * grown * (1.0 - 0.5 * edge * edge) * mix(0.75, 1.1, rnd(&s)) * select(1.0, 1.35, ear);
+    let hue = u32(clamp(24.0 * (tuft.lush - 0.4) + 3.0 * rnd(&t), 0.0, 15.0));
+    let way = u32(round(atan2(out.y, out.x) / 0.7853982) + 8.0) & 7u;
+    let curl = select(u32(clamp(edge * 4.2 + rnd(&s) - 0.5, 0.0, 3.0)), 1u, ear);
+    let shape = (u32(ear) << 22u) | (hue << 18u) | (curl << 16u) | (way << 13u) | (u32(clamp(round(h), 2.0, 63.0)) << 7u);
 
     // A translated n by n scan owns every slot exactly once, including
     // across negative coordinates. World tags reject wrapped columns.
@@ -510,7 +542,7 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
             let refresh = (F.k.w & 1u) != 0u || changed;
             lit = select(lit, 0u, refresh);
             grass[cache].w = tag | lit;
-            append_blade(root, d, reach, hq, lit, cache, k, refresh);
+            append_blade(root, d, reach, shape, lit, cache, k, refresh);
             return;
         }
         grass[cache].w = tag | lit;
@@ -537,7 +569,7 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let m = land_mat(k, c);
-        if (m == MAT_GRASS && open && !grass_wet(k, c)) { emit_grass(vec3<f32>(base.x, f32(c.y + o.y + 1), base.y), d, reach, hq, k, cache); }
+        if (m == MAT_GRASS && open && !grass_wet(k, c)) { emit_grass(vec3<f32>(base.x, f32(c.y + o.y + 1), base.y), d, reach, shape, k, cache); }
         open = lets_grow(m);
         c.y = select(c.y, foot.y, whole) - 1;
     }

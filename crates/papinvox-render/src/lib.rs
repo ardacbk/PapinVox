@@ -37,7 +37,7 @@ mod taa;
 mod timer;
 pub mod ui;
 
-pub use blueprint::Blueprint;
+pub use blueprint::{Blueprint, Tint};
 pub use bodies::{gpu_bodies, with_bvh, GpuBody};
 pub use camera::Camera;
 pub use effects::TerrainChange;

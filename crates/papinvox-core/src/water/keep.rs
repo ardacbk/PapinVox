@@ -2,13 +2,12 @@
 //! the file does not depend on how the net came about, and a session goes
 //! on from it bit for bit.
 
-use super::fall::Lip;
+use super::fall::{Lip, Run, Veil, View};
 use super::ground::{Gap, Span};
-use super::net::{Edge, Node, State, Stay};
+use super::net::{Edge, Node, Once, State, Stay};
 use super::{Drop, Held, Sheet, Water};
 use crate::fasthash::FastMap;
 use crate::save::{In, Out, R};
-use glam::IVec3;
 
 const BAD: &str = "corrupt water in save";
 
@@ -20,7 +19,7 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
     let place: FastMap<u32, u32> = nodes.iter().enumerate().map(|(i, &n)| (n, i as u32)).collect();
     o.list(&nodes, |o, &n| {
         let n = &w.net.nodes[n as usize];
-        for v in [n.col.0, n.col.1, n.span.lo, n.span.hi, n.span.area, n.vol, n.made, n.shown, n.known] {
+        for v in [n.col.0, n.col.1, n.span.lo, n.span.hi, n.span.area, n.vol, n.made, n.spare, n.shown, n.known] {
             o.i32(v);
         }
         for v in [n.span.floor, n.level, n.lain, n.base, n.stay.foot, n.stay.head, n.stay.shut] {
@@ -31,9 +30,9 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
         o.u16(n.calm);
     });
     let once: Vec<_> = w.net.once.iter().collect();
-    o.list(&once, |o, &(&(x, z, lo), &(area, floor, base))| {
-        [x, z, lo, area].into_iter().for_each(|v| o.i32(v));
-        [floor, base].into_iter().for_each(|v| o.f32(v));
+    o.list(&once, |o, &(&(x, z, lo), w)| {
+        [x, z, lo, w.area, w.made, w.spare].into_iter().for_each(|v| o.i32(v));
+        [w.floor, w.base].into_iter().for_each(|v| o.f32(v));
     });
     o.list(&w.net.sorted_edges(), |o, &e| {
         let e = &w.net.edges[e as usize];
@@ -71,18 +70,18 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
     o.list(&held, |o, &(&id, h)| {
         o.u64(id);
         o.vec3(h.at);
-        let pockets: Vec<_> = h.pockets.iter().collect();
-        o.list(&pockets, |o, &(&(x, y, z), &v)| [x, y, z, v].into_iter().for_each(|v| o.i32(v)));
+        let nooks: Vec<_> = h.nooks.iter().collect();
+        o.list(&nooks, |o, &(&(x, y, z), &v)| [x, y, z, v].into_iter().for_each(|v| o.i32(v)));
     });
 }
 
 pub(crate) fn get(i: &mut In) -> R<Water> {
     let mut w = Water::new();
     (w.nature, w.sources, w.sinks) = (i.i64()?, i.i64()?, i.i64()?);
-    let nodes = i.list(68, |i| {
+    let nodes = i.list(72, |i| {
         let col = (i.i32()?, i.i32()?);
         let (lo, hi, area) = (i.i32()?, i.i32()?, i.i32()?);
-        let (vol, made, shown, known) = (i.i32()?, i.i32()?, i.i32()?, i.i32()?);
+        let (vol, made, spare, shown, known) = (i.i32()?, i.i32()?, i.i32()?, i.i32()?, i.i32()?);
         let (floor, level, lain, base) = (i.f32()?, i.f32()?, i.f32()?, i.f32()?);
         let stay = Stay { foot: i.f32()?, head: i.f32()?, shut: i.f32()? };
         let state = match i.u8()? {
@@ -93,13 +92,14 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
         };
         let marks = i.u8()?;
         let calm = i.u16()?;
-        if hi <= lo || !(1..=256).contains(&area) || vol < 0 || !level.is_finite() || !floor.is_finite() {
+        if hi <= lo || !(1..=256).contains(&area) || vol < 0 || made < 0 || !level.is_finite() || !floor.is_finite() {
             return Err(BAD.into());
         }
         let mut n = Node::new(col, Span { lo, hi, area, floor });
         n.stay = stay;
         n.fresh = marks & 1 != 0;
-        (n.vol, n.made, n.shown, n.known, n.level, n.lain, n.base, n.state, n.calm) = (vol, made, shown, known, level, lain, base, state, calm);
+        (n.vol, n.made, n.spare, n.shown, n.known) = (vol, made, spare, shown, known);
+        (n.level, n.lain, n.base, n.state, n.calm) = (level, lain, base, state, calm);
         Ok((n, marks & 2 != 0))
     })?;
     if !nodes.windows(2).all(|n| n[0].0.key() < n[1].0.key()) {
@@ -113,7 +113,10 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
             w.net.stir(n);
         }
     }
-    let once = i.list(24, |i| Ok(((i.i32()?, i.i32()?, i.i32()?), (i.i32()?, i.f32()?, i.f32()?))))?;
+    let once = i.list(32, |i| {
+        let key = (i.i32()?, i.i32()?, i.i32()?);
+        Ok((key, Once { area: i.i32()?, made: i.i32()?, spare: i.i32()?, floor: i.f32()?, base: i.f32()? }))
+    })?;
     w.net.once = once.into_iter().collect();
     for e in i.list(50, |i| {
         let node = |n: u32| at.get(n as usize).copied().ok_or(BAD);
@@ -125,7 +128,25 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
         if a == b || axis > 1 || !u.is_finite() || !u0.is_finite() {
             return Err(BAD.into());
         }
-        Ok(Edge { a, b, axis, gap: Gap { sill, top, width }, u, q, was: u, felt: f32::NAN, u0, q0, push, weir, held, falls, grip: 0.0, haul: 0.0 })
+        Ok(Edge {
+            a,
+            b,
+            axis,
+            gap: Gap { sill, top, width },
+            u,
+            q,
+            was: u,
+            felt: f32::NAN,
+            u0,
+            q0,
+            push,
+            weir,
+            held,
+            falls,
+            hole: f32::NAN,
+            grip: 0.0,
+            haul: 0.0,
+        })
     })? {
         w.net.join(e);
     }
@@ -134,11 +155,11 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
         Ok((lip, get_sheet(i)?))
     })?;
     w.air.sheets = sheets.into_iter().collect();
-    w.air.loose = i.list(74, |i| get_sheet(i).and_then(|s| if s.path.len() < 2 { Err(BAD.into()) } else { Ok(s) }))?;
+    w.air.loose = i.list(72, |i| get_sheet(i).and_then(|s| if s.path.len() < 2 { Err(BAD.into()) } else { Ok(s) }))?;
     w.air.drops = i.list(38, |i| Ok(Drop { pos: i.vec3()?, vel: i.vec3()?, units: i.i32()?, from: i.u64()?, age: i.u16()? }))?;
     w.air.sunk = i.list(12, |i| Ok((i.i32()?, i.i32()?, i.i32()?)))?.into_iter().collect();
-    for (id, at, pockets) in i.list(24, |i| Ok((i.u64()?, i.vec3()?, i.list(16, |i| Ok(((i.i32()?, i.i32()?, i.i32()?), i.i32()?)))?)))? {
-        w.held.insert(id, Held { at, pockets: pockets.into_iter().collect() });
+    for (id, at, nooks) in i.list(24, |i| Ok((i.u64()?, i.vec3()?, i.list(16, |i| Ok(((i.i32()?, i.i32()?, i.i32()?), i.i32()?)))?)))? {
+        w.held.insert(id, Held { at, nooks: nooks.into_iter().collect() });
     }
     w.bodies.recall(&w.net);
     if !w.balanced() {
@@ -159,7 +180,22 @@ fn put_sheet(o: &mut Out, s: &Sheet) {
     o.list(&s.path, |o, &p| o.vec3(p));
     let queue: Vec<i32> = s.queue.iter().copied().collect();
     o.list(&queue, |o, &v| o.i32(v));
-    o.list(&s.bricks, |o, b| b.to_array().into_iter().for_each(|v| o.i32(v)));
+    o.option(s.made, |o, (c, v)| {
+        o.f32(v.speed);
+        [c.0, c.1, v.axis as i32, v.side, v.off, v.reach, v.sill, v.depth, v.foot, v.units].into_iter().for_each(|v| o.i32(v));
+    });
+    o.option(s.view.as_ref(), |o, v| match v {
+        View::Made => o.bool(true),
+        View::Own { speed, depth, lanes, runs } => {
+            o.bool(false);
+            o.f32(*speed);
+            [*depth, lanes.0, lanes.1].into_iter().for_each(|v| o.i32(v));
+            o.list(runs, |o, r| {
+                [r.out.0, r.out.1, r.rows.0, r.rows.1].into_iter().for_each(|v| o.i32(v));
+                o.bool(r.lands);
+            });
+        }
+    });
 }
 
 fn get_sheet(i: &mut In) -> Result<Sheet, String> {
@@ -170,6 +206,31 @@ fn get_sheet(i: &mut In) -> Result<Sheet, String> {
     s.cut = i.u16()?;
     s.path = i.list(12, In::vec3)?;
     s.queue = i.list(4, In::i32)?.into();
-    s.bricks = i.list(12, |i| Ok(IVec3::new(i.i32()?, i.i32()?, i.i32()?)))?;
+    let ints = |i: &mut In, n: usize| (0..n).map(|_| i.i32()).collect::<R<Vec<_>>>();
+    s.made = i.option(|i| {
+        let speed = i.f32()?;
+        let v = ints(i, 10)?;
+        // (how long it is says how long it takes to draw)
+        if !(0..=1).contains(&v[2]) || v[3].abs() != 1 || !(0..1 << 12).contains(&v[5]) || !(0..1 << 16).contains(&(v[6] - v[8])) {
+            return Err(BAD.into());
+        }
+        Ok(((v[0], v[1]), Veil { axis: v[2] as usize, side: v[3], off: v[4], reach: v[5], sill: v[6], speed, depth: v[7], foot: v[8], units: v[9] }))
+    })?;
+    s.view = i.option(|i| {
+        if i.bool()? {
+            return Ok(View::Made);
+        }
+        let speed = i.f32()?;
+        let v = ints(i, 3)?;
+        let runs = i.list(17, |i| {
+            let r = ints(i, 4)?;
+            if !(0..=r[1]).contains(&r[0]) || r[1] >= 1 << 15 || (s.from.y as i32 - r[2]).abs() >= 1 << 16 {
+                return Err(BAD.into());
+            }
+            Ok(Run { out: (r[0], r[1]), rows: (r[2], r[3]), lands: i.bool()? })
+        })?;
+        Ok(View::Own { speed, depth: v[0], lanes: (v[1], v[2]), runs })
+    })?;
+    s.shown = s.view.as_ref().map_or(vec![], |v| s.cells(v));
     Ok(s)
 }

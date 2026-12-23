@@ -298,7 +298,11 @@ impl Bodies {
                 if e.felt.is_nan() {
                     continue;
                 }
-                let all = h.mass * h.grip * (e.felt - h.speed);
+                // What several holds take from the same water is shared out
+                // by their grip. It is no rod between them: were each to get
+                // its own speed's part, two sides of a body that turns would
+                // throw it about.
+                let all = h.mass * h.grip * (e.felt - e.haul);
                 let change = h.mass * h.grip / e.grip.max(h.grip) * (e.was - e.felt);
                 let push = (all - (1.0 - share) * change) / STEP;
                 let push = if e.axis == 0 { Vec3::X } else { Vec3::Z } * push;

@@ -89,6 +89,26 @@ struct Was {
 /// First cells along x of the rows of a brick word.
 const LOW: u64 = 0x0101_0101_0101_0101;
 
+/// The cells of a brick word in the layers `lo..hi`.
+pub(crate) fn layers(lo: i32, hi: i32) -> u64 {
+    let (lo, hi) = (lo.max(0), hi.min(BRICK));
+    if hi <= lo {
+        0
+    } else {
+        u64::MAX >> (8 * (BRICK - hi + lo)) << (8 * lo)
+    }
+}
+
+/// The cells of a brick word at `lo..hi` along x.
+pub(crate) fn lanes(lo: i32, hi: i32) -> u64 {
+    let (lo, hi) = (lo.max(0), hi.min(BRICK));
+    if hi <= lo {
+        0
+    } else {
+        (0xFF >> (BRICK - hi + lo) << lo) * LOW
+    }
+}
+
 /// The open cells of a brick that a wall cuts off from its middle.
 fn cut_off(solid: &[u64; 8]) -> Option<[[u64; 8]; 4]> {
     if *solid == [0; 8] || *solid == [u64::MAX; 8] {
@@ -130,7 +150,8 @@ fn cut_off(solid: &[u64; 8]) -> Option<[[u64; 8]; 4]> {
         }
         walled &= LOW;
         for z in order {
-            out[side][z] = beyond[z] & (walled * 0xFF);
+            // (a corner that two walls cut off goes to the first)
+            out[side][z] = beyond[z] & (walled * 0xFF) & !(out[0][z] | out[1][z] | out[2][z]);
             any |= out[side][z] != 0;
         }
     }
@@ -373,6 +394,34 @@ impl<'a> Ground<'a> {
             }
         }
         throat.min(last)
+    }
+
+    /// Room for water to fall through the hole in the ground at layer `y`
+    /// of column `c`: its open cells there to a lane of the edge it pours
+    /// over. Infinite where there is no hole but open air.
+    pub(crate) fn hole(&mut self, c: Column, y: i32) -> f32 {
+        const LARGEST: usize = 64;
+        let mut at = vec![c];
+        let (mut area, mut edge) = (0, 0);
+        let mut i = 0;
+        while let Some(&c) = at.get(i) {
+            i += 1;
+            area += self.open(c, y).unwrap_or(0);
+            for side in SIDES {
+                let far = beside(c, side);
+                let mut lanes = self.lanes(if side.1 > 0 { c } else { far }, side.0);
+                let (through, over) = (lanes(y), lanes(y + 1));
+                if through < LANES {
+                    edge += over;
+                } else if !at.contains(&far) {
+                    if at.len() == LARGEST {
+                        return f32::INFINITY;
+                    }
+                    at.push(far);
+                }
+            }
+        }
+        area as f32 / edge.max(1) as f32
     }
 
     /// Lanes closed in the layers of the brick row `by` between `c` and the

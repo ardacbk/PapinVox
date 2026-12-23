@@ -16,7 +16,7 @@ fn kind(number: u32, compute: bool) -> BindingType {
         |filterable, view_dimension| BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension, multisampled: false };
     let out = |format| BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format, view_dimension: D2 };
     match number {
-        PARAMS | EFFECT_PARAMS | LOOK_PARAMS | SUN_JOBS | BLUEPRINT => {
+        PARAMS | EFFECT_PARAMS | LOOK_PARAMS | SUN_JOBS => {
             BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
         }
         HDR_OUT => out(HDR_FORMAT),
@@ -76,7 +76,6 @@ pub(crate) const FAINT_IMAGES: u32 = 39;
 pub(crate) const SURFACES: u32 = 40;
 pub(crate) const PLACES: u32 = 41;
 pub(crate) const CURRENTS: u32 = 43;
-pub(crate) const BLUEPRINT: u32 = 42;
 
 /// The numbers one pass uses, and their layout.
 pub(crate) struct Slots {

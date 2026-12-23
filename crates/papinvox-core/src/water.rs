@@ -34,7 +34,7 @@ use crate::material::ids::WATER;
 use crate::material::{blocks_ray, is_empty};
 use crate::physics::{WaterForce, GRAVITY_MS2 as G, WATER_DENSITY};
 use crate::sim::DT;
-use crate::world::{brick_of, Brick, ChangeSet, EditShape, MaterialId, World, BRICK, BRICKS_PER_AXIS, CHUNK};
+use crate::world::{brick_of, Brick, ChangeSet, EditShape, Patch, World, BRICK, BRICKS_PER_AXIS, CHUNK};
 use crate::VOXEL_M;
 use glam::{IVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,13 +48,15 @@ pub(crate) use keep::{get, put};
 use fall::{column_of, landing_node, Air, Lip};
 use flow::Flow;
 use ground::{beside, Column, Ground, SIDES, SKY};
-use net::{Net, State, Stay};
+use net::{Net, Node, State, Stay};
 
 /// Units in one cell of water.
 pub const PART: i32 = 256;
 /// Units in a litre and in a cubic metre.
 pub const LITRE: i64 = 512 * PART as i64;
 pub const UNITS_PER_M3: f32 = 1000.0 * LITRE as f32;
+/// Units a step that come in through one column: a litre, at 6 m/s.
+const MOUTH: i64 = LITRE;
 
 /// Muzzle speed of a [`Water::spray`] jet, metres per second.
 pub const SPRAY_SPEED: f32 = 8.0;
@@ -146,6 +148,8 @@ pub struct Water {
     /// What came down on nodes, and its speed along x and z, for the next
     /// step to take up.
     rain: Vec<(u32, i32, [f32; 2])>,
+    /// What came down and is yet to be shared out, by node.
+    landed: Vec<(u32, i32, [f32; 2])>,
     /// Bricks that may show water that is not there any more.
     stale: Vec<IVec3>,
     /// The ledger, in units: what natural water gave (less what went back
@@ -173,6 +177,7 @@ impl Water {
             shapes: FastMap::default(),
             river: None,
             rain: vec![],
+            landed: vec![],
             stale: vec![],
             nature: 0,
             sources: 0,
@@ -484,13 +489,30 @@ impl Water {
     pub fn on_world_change(&mut self, world: &World, cs: &ChangeSet) {
         // the columns whose openings changed, near water
         let mut at: BTreeSet<Column> = BTreeSet::new();
+        let mut over: BTreeSet<Column> = BTreeSet::new();
         let mut seen: FastSet<IVec3> = FastSet::default();
         for &b in &cs.bricks {
             // (in the way of falling water, or no longer)
             self.rouse_falls(&mut Ground::new(world), (b.x, b.z), b.y * BRICK, b.y * BRICK + BRICK);
             self.air.unsettle(b);
-            if self.water_near(world, b, &mut seen) {
-                at.insert((b.x, b.z));
+            let c = (b.x, b.z);
+            let (foot, head) = (b.y * BRICK, b.y * BRICK + BRICK);
+            let touched: Vec<&Node> = self.net.spans(c).map(|n| &self.net.nodes[n as usize]).filter(|n| n.span.lo <= head && n.span.hi >= foot).collect();
+            // (where it is dry, too, what there is to find has changed)
+            if touched.iter().any(|n| n.vol == 0 || n.known >= foot) || self.water_near(world, b, &mut seen) {
+                at.insert(c);
+            } else if !touched.is_empty() {
+                over.insert(c);
+            }
+        }
+        // built well over the water: it has not looked that far up yet
+        let mut ground = Ground::new(world);
+        for &c in over.difference(&at) {
+            for n in self.net.spans(c).collect::<Vec<_>>() {
+                let node = &mut self.net.nodes[n as usize];
+                if let Some(span) = ground.span(c, node.span.lo) {
+                    node.span.hi = span.hi;
+                }
             }
         }
         let mut lumps: BTreeMap<Column, BTreeMap<i32, i64>> = BTreeMap::new();
@@ -506,8 +528,23 @@ impl Water {
                 }
             }
         }
+        self.net.holes_changed();
         if at.is_empty() {
             return;
+        }
+        // layers one over the other stand on the lowest of them
+        for layers in lumps.values_mut() {
+            let mut foot = i32::MIN;
+            let mut last = i32::MIN;
+            let mut stand = BTreeMap::new();
+            for (&y, &units) in layers.iter() {
+                if y - 1 != last {
+                    foot = y;
+                }
+                last = y;
+                *stand.entry(foot).or_insert(0) += units;
+            }
+            *layers = stand;
         }
         // (a thin wall may give some of a column to the ones beside it)
         let around: Vec<Column> = at.iter().flat_map(|&c| SIDES.map(|s| beside(c, s))).collect();
@@ -550,7 +587,9 @@ impl Water {
                 if units <= 0 {
                     continue;
                 }
-                if ground.span(c, y).is_some_and(|s| y > s.lo + BRICK) {
+                // (on the bed, or on the water that was put in just before)
+                let on = ground.span(c, y).map(|s| self.net.find(c, y).map_or(s.lo, |n| self.net.nodes[n as usize].level as i32));
+                if on.is_some_and(|on| y > on + BRICK) {
                     self.let_fall(c, y, units);
                     continue;
                 }
@@ -617,7 +656,10 @@ impl Water {
                 let cells: u32 = parts.iter().map(|(wet, free)| layer_cells(wet, free, y - by * BRICK)).sum();
                 if cells == 0 {
                     foot = None;
-                } else if self.net.find(c, y).is_none() {
+                } else if let Some(n) = self.net.find(c, y) {
+                    // (what goes on in a chink over it is part of it)
+                    foot = Some(self.net.nodes[n as usize].span.lo);
+                } else {
                     *out.entry(*foot.get_or_insert(y)).or_insert(0) += i64::from(cells) * i64::from(PART);
                 }
             }
@@ -769,11 +811,12 @@ impl Water {
             let l = self.air.ends.landings[i];
             self.receive(&mut ground, l.at, l.vel, l.units);
         }
+        self.share_out(&mut ground);
         self.open(&mut ground, opened);
         self.net.refresh();
         self.feed(world);
         self.net.unsteady_stirred();
-        flow::steady(&mut self.net);
+        flow::steady(&mut self.net, &mut ground);
         let parts = flow::parts(&self.net);
         for part in 0..parts {
             self.flow.begin(&self.net, parts);
@@ -791,6 +834,7 @@ impl Water {
         self.settle(&mut ground);
         self.bodies.leave(&self.net, bodies);
         self.carry(&mut ground, bodies);
+        self.share_out(&mut ground);
         if tick.is_multiple_of(TIDY) {
             self.tidy();
         }
@@ -835,20 +879,66 @@ impl Water {
             return;
         };
         let node = &self.net.nodes[n as usize];
-        if node.state == State::Rim && node.runs {
-            // it comes down as it always has?
-            let as_made = |v: &Veil| {
-                let made = v.lands();
-                (units - v.units).abs() <= v.units / 16 && (vel.x - made[0]).abs().max((vel.z - made[1]).abs()) < 2.0 * STIR_MS
-            };
-            if node.feeds.iter().any(|(_, v)| as_made(v)) {
+        let vel = [vel.x, vel.z];
+        // it comes down as it always has?
+        let as_made = |v: &Veil| {
+            let made = v.lands();
+            (units - v.units).abs() <= v.units / 16 && (vel[0] - made[0]).abs().max((vel[1] - made[1]).abs()) < 2.0 * STIR_MS
+        };
+        if node.feeds.iter().any(|(_, v)| as_made(v)) {
+            if node.state == State::Rim && node.runs {
                 self.nature -= i64::from(units);
-                return;
+            } else {
+                self.join(n, units, vel);
             }
+            return;
         }
+        match self.landed.iter_mut().find(|l| l.0 == n) {
+            Some((_, sum, v)) => {
+                let share = units as f32 / (*sum + units).max(1) as f32;
+                (0..2).for_each(|k| v[k] += (vel[k] - v[k]) * share);
+                *sum += units;
+            }
+            None => self.landed.push((n, units, vel)),
+        }
+    }
+
+    /// `units` go into node `n` at the horizontal speed `vel`.
+    fn join(&mut self, n: u32, units: i32, vel: [f32; 2]) {
         self.nature += self.net.wake(n);
         self.net.nodes[n as usize].vol += units;
-        self.rain.push((n, units, [vel.x, vel.z]));
+        self.rain.push((n, units, vel));
+    }
+
+    /// What landed goes into the water: no more in a column than the mouth
+    /// of a pump lets through, the rest beside it. (In a heap on the one
+    /// column it would meet what comes after it the sooner the higher it
+    /// stands, and so swallow in a tick what falls in ten.)
+    fn share_out(&mut self, ground: &mut Ground) {
+        let mut had: FastMap<u32, i32> = FastMap::default();
+        for (n, units, vel) in std::mem::take(&mut self.landed) {
+            let mut left = units;
+            let mut take = |water: &mut Self, m: u32, left: &mut i32| {
+                let had = had.entry(m).or_insert(0);
+                let part = (*left).min(MOUTH as i32 - *had).max(0);
+                if part > 0 {
+                    water.join(m, part, vel);
+                    (*had, *left) = (*had + part, *left - part);
+                }
+            };
+            take(self, n, &mut left);
+            if left > 0 {
+                let node = &self.net.nodes[n as usize];
+                let at = IVec3::new(node.col.0 * BRICK, node.level as i32, node.col.1 * BRICK);
+                // (as many again may be full already)
+                for m in self.pool(ground, at, (2 * left / MOUTH as i32 + 8).min(256) as usize) {
+                    take(self, m, &mut left);
+                }
+            }
+            if left > 0 {
+                self.join(n, left, vel);
+            }
+        }
     }
 
     fn pour(&mut self) {
@@ -967,7 +1057,7 @@ impl Water {
             let b = &bodies[c.body];
             let own = b.linvel + b.angvel.cross((c.at - b.com_world()) * VOXEL_M);
             self.bodies.press(b, c.at, (c.vel - own) * (mass(c.units) / DT as f32));
-            self.held.entry(b.id).or_default().catch(c.cell, c.units);
+            self.held.entry(b.id).or_default().catch(b, self.shapes.entry(b.id).or_default(), c.cell, c.units);
         }
         if self.held.is_empty() {
             return;
@@ -1000,16 +1090,12 @@ impl Water {
             for (p, units) in given {
                 self.receive(ground, p, Vec3::ZERO, units);
             }
-            let (mut sum, mut at) = (0i64, Vec3::ZERO);
-            for (&(x, y, z), &v) in &h.pockets {
-                sum += i64::from(v);
-                at += (IVec3::new(x, y, z).as_vec3() + 0.5) * v as f32;
-            }
+            let sum = h.units();
             if sum > 0 {
-                h.at = b.to_world(at / sum as f32 * hold::POCKET as f32);
+                h.at = h.places(b).map(|(p, v)| (p - b.pos) * v as f32).sum::<Vec3>() / sum as f32 + b.pos;
                 self.bodies.press(b, h.at, Vec3::NEG_Y * (sum as f32 / UNITS_PER_M3 * WATER_DENSITY * G));
             }
-            !h.pockets.is_empty()
+            !h.nooks.is_empty()
         });
         self.held = held;
         self.shapes.retain(|id, _| self.held.contains_key(id));
@@ -1036,10 +1122,10 @@ impl Water {
     }
 
     /// The cells to write so that the world shows the water as it is.
-    pub fn show(&mut self, world: &World, tick: u64) -> Vec<(IVec3, u32, MaterialId)> {
+    pub fn show(&mut self, world: &World, tick: u64) -> Vec<Patch> {
         let mut out = show::writes(&mut self.net, &mut self.air, world, tick);
         show::clear(&self.net, world, &mut self.stale, &mut out);
-        show::falls(&self.net, &mut self.air, self.river.as_ref(), world, &mut out);
+        show::falls(&self.net, &mut self.air, self.river.as_ref(), world, tick, &mut out);
         out
     }
 
@@ -1087,29 +1173,41 @@ impl Water {
         moved
     }
 
+    /// The columns the mouth of a pump that moves `units` a step takes up.
+    fn mouth(&mut self, ground: &mut Ground, at: IVec3, units: i64) -> Vec<u32> {
+        self.pool(ground, at, (units / MOUTH).clamp(1, 256) as usize)
+    }
+
     fn give(&mut self, world: &World, at: IVec3, units: i64) -> i64 {
         let mut ground = Ground::new(world);
         let c = (at.x.div_euclid(BRICK), at.z.div_euclid(BRICK));
         let Some(n) = self.net.node_at(&mut ground, c, at.y) else { return 0 };
         let node = &self.net.nodes[n as usize];
         if at.y as f32 > node.level.max(node.span.lo as f32) + flow::LIP {
-            // it falls from the outlet
+            // it shoots down from the outlet, as fast as it comes through:
+            // let go at rest it would hang there and come down in one lump
             let room = if node.span.hi >= SKY { units } else { i64::from((node.units_to(node.span.hi as f32) - node.vol).max(0)) };
             let given = units.min(room);
-            let lots = (given / LITRE).clamp(1, 8);
-            for k in 0..lots {
-                let lot = given / lots + i64::from(k < given % lots);
-                if lot > 0 {
-                    let spot = Vec3::new([2.0, 6.0][(k & 1) as usize], (k >> 2) as f32 * 4.0, [2.0, 6.0][(k >> 1 & 1) as usize]);
-                    let pos = Vec3::new((c.0 * BRICK) as f32, at.y as f32 + 0.5, (c.1 * BRICK) as f32) + spot;
-                    let pos = if blocks_ray(world.material(pos.floor().as_ivec3())) { at.as_vec3() + 0.5 } else { pos };
-                    self.air.drop(Drop { pos, vel: Vec3::ZERO, units: lot as i32, from: 0, age: 0 });
+            let foot = node.level.max(node.span.lo as f32) as i32;
+            let mut out = vec![at];
+            for m in self.mouth(&mut ground, at.with_y(foot), given) {
+                let mid = |c: i32| c * BRICK + BRICK / 2;
+                let col = self.net.nodes[m as usize].col;
+                let cell = IVec3::new(mid(col.0), at.y, mid(col.1));
+                if m != n && self.net.find(col, at.y) == Some(m) && !blocks_ray(world.material(cell)) {
+                    out.push(cell);
                 }
+            }
+            let speed = given as f32 / UNITS_PER_M3 / (out.len() as f32 * flow::DX * flow::DX) / DT as f32;
+            let lots = out.len().min(8) as i64;
+            for k in 0..lots {
+                let pos = out[k as usize * out.len() / lots as usize].as_vec3() + 0.5;
+                let units = (given / lots + i64::from(k < given % lots)) as i32;
+                self.air.drop(Drop { pos, vel: Vec3::NEG_Y * speed, units, from: 0, age: 0 });
             }
             return given;
         }
-        let most = (units / (4 * LITRE)).clamp(1, 256) as usize;
-        let pool = self.pool(&mut ground, at, most);
+        let pool = self.mouth(&mut ground, at, units);
         if pool.is_empty() {
             return 0;
         }
@@ -1135,8 +1233,7 @@ impl Water {
 
     fn draw(&mut self, world: &World, at: IVec3, units: i64) -> i64 {
         let mut ground = Ground::new(world);
-        let most = (units / LITRE).clamp(1, 256) as usize;
-        let pool: Vec<u32> = self.pool(&mut ground, at, most).into_iter().filter(|&n| self.net.nodes[n as usize].vol > 0).collect();
+        let pool: Vec<u32> = self.mouth(&mut ground, at, units).into_iter().filter(|&n| self.net.nodes[n as usize].vol > 0).collect();
         let there: i64 = pool.iter().map(|&n| i64::from(self.net.nodes[n as usize].vol)).sum();
         let want = units.min(there);
         let mut left = want;
@@ -1248,7 +1345,7 @@ impl Water {
             out = d.pos.to_array().iter().chain(&d.vel.to_array()).fold(mix(out, d.units as u64), |h, v| mix(h, u64::from(v.to_bits())));
         }
         for (id, h) in &self.held {
-            out = h.pockets.iter().fold(mix(out, *id), |o, (k, &v)| [k.0, k.1, k.2, v].iter().fold(o, |o, &v| mix(o, v as u64)));
+            out = h.nooks.iter().fold(mix(out, *id), |o, (k, &v)| [k.0, k.1, k.2, v].iter().fold(o, |o, &v| mix(o, v as u64)));
         }
         out
     }

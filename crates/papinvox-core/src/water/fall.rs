@@ -7,10 +7,12 @@
 //!
 //! Drops are what leaves on its own: jets, splashes, what runs off a body.
 
-use super::ground::{Column, Ground};
+use super::ground::{lanes, layers, Column, Ground};
 use super::net::Net;
+use super::show::ripples_now;
 use super::PART;
 use crate::body::VoxelBody;
+use crate::fasthash::FastMap;
 use crate::material::blocks_ray;
 use crate::material::ids::{WATER, WATERFALL, WHITEWATER};
 use crate::physics::GRAVITY_MS2 as G;
@@ -56,22 +58,45 @@ pub struct Sheet {
     pub(crate) cut: u16,
     /// The natural fall it goes on from, off the ledge at this column.
     pub(crate) made: Option<(Column, Veil)>,
-    /// What of it is shown, as [`Sheet::now`] had it, and the bricks that
-    /// takes.
+    /// What of it is shown, as [`Sheet::now`] had it, and the cells that
+    /// takes up, brick by brick in order.
     pub(crate) view: Option<View>,
-    pub(crate) bricks: Vec<IVec3>,
+    pub(crate) shown: Vec<(IVec3, Falling)>,
 }
 
 /// What a sheet looks like.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum View {
     /// As the natural fall it is.
     Made,
     /// By its speed, m/s, and in cells its depth on the lip, the lanes it
-    /// takes up across, and the part of its way where there is water: from
-    /// `out.0` to `out.1` past the lip, down to layer `foot` (`lands`: where
-    /// it comes down on something).
-    Own { speed: f32, depth: i32, lanes: (i32, i32), out: (i32, i32), foot: i32, lands: bool },
+    /// takes up across, and the parts of its way where there is water.
+    Own { speed: f32, depth: i32, lanes: (i32, i32), runs: Vec<Run> },
+}
+
+/// Water that follows on without a gap on the way of a sheet: from `out.0`
+/// to `out.1` cells past the lip and in the layers `rows.0..rows.1`
+/// (`lands`: it ends where it comes down on something).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Run {
+    pub out: (i32, i32),
+    pub rows: (i32, i32),
+    pub lands: bool,
+}
+
+impl View {
+    /// Is `next` no more than a ripple away: nothing of it moves by more
+    /// than a cell, or a 16th of its depth where it is deep?
+    fn ripples(&self, next: &View) -> bool {
+        let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1;
+        match (self, next) {
+            (Self::Own { depth, lanes, runs, .. }, Self::Own { depth: d, lanes: l, runs: r, .. }) => {
+                let same = |(a, b): (&Run, &Run)| a.lands == b.lands && near(a.out, b.out) && near(a.rows, b.rows);
+                (depth - d).abs() <= (depth / 16).max(1) && near(*lanes, *l) && runs.len() == r.len() && runs.iter().zip(r).all(same)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A loose drop.
@@ -200,21 +225,8 @@ impl Veil {
 
     /// Its cells in the brick at layer `y0`.
     pub fn bits(&self, y0: i32) -> Falling {
-        let mut bits = Falling::default();
         let nappe = self.nappe();
-        let from = self.off * BRICK;
-        let along = |out: i32| if self.side > 0 { out } else { BRICK - 1 - out };
-        for out in 0..BRICK {
-            let (lo, hi) = nappe.body(from + out);
-            put_bits(&mut bits.body, self.axis, along(out), (0, BRICK), (lo - y0, hi - y0));
-        }
-        for y in 0..BRICK {
-            let (a, b) = nappe.white(y0 + y);
-            for out in (a - from).max(0)..(b - from).min(BRICK) {
-                put_bits(&mut bits.white, self.axis, along(out), (0, BRICK), (y, y + 1));
-            }
-        }
-        bits
+        Falling::fill(self.axis, self.side, self.off * BRICK, y0, (0, BRICK), |x| nappe.body(x), |y| nappe.white(y))
     }
 
     /// Fill the air it falls through in the cells `d` of the brick at `y0`.
@@ -312,6 +324,29 @@ pub struct Falling {
 }
 
 impl Falling {
+    /// Its cells in the brick from `out` past the ledge on and from layer
+    /// `y0` up, in the lanes `across`: the layers of the body by how far out
+    /// it is, and how far out the white water is by the layer.
+    fn fill(axis: usize, side: i32, out: i32, y0: i32, across: (i32, i32), body: impl Fn(i32) -> (i32, i32), white: impl Fn(i32) -> (i32, i32)) -> Self {
+        let mut bits = Self::default();
+        let mut put = |white: bool, (a, b): (i32, i32), rows: u64| {
+            if a >= b || rows == 0 {
+                return;
+            }
+            let along = if side > 0 { (a, b) } else { (BRICK - b, BRICK - a) };
+            let (x, z) = if axis == 0 { (along, across) } else { (across, along) };
+            let bits = if white { &mut bits.white } else { &mut bits.body };
+            bits[z.0 as usize..z.1 as usize].iter_mut().for_each(|w| *w |= rows & lanes(x.0, x.1));
+        };
+        for k in 0..BRICK {
+            let (lo, hi) = body(out + k);
+            put(false, (k, k + 1), layers(lo - y0, hi - y0));
+            let (a, b) = white(y0 + k);
+            put(true, ((a - out).max(0), (b - out).min(BRICK)), layers(k, k + 1));
+        }
+        bits
+    }
+
     pub(crate) fn add(&mut self, other: &Falling) {
         self.body.iter_mut().zip(other.body).for_each(|(a, b)| *a |= b);
         self.white.iter_mut().zip(other.white).for_each(|(a, b)| *a |= b);
@@ -320,17 +355,6 @@ impl Falling {
     /// The cells of each material.
     pub(crate) fn by_material(&self) -> [(MaterialId, [u64; 8]); 2] {
         [(WATERFALL, self.body), (WHITEWATER, std::array::from_fn(|z| self.white[z] & !self.body[z]))]
-    }
-}
-
-/// Set the bits of one row of cells across a fall, `along` its axis, from
-/// `lanes.0` to `lanes.1` across it and from layer `rows.0` to `rows.1`.
-fn put_bits(bits: &mut [u64; 8], axis: usize, along: i32, lanes: (i32, i32), rows: (i32, i32)) {
-    for y in rows.0.max(0)..rows.1.min(BRICK) {
-        for k in lanes.0..lanes.1 {
-            let (x, z) = if axis == 0 { (along, k) } else { (k, along) };
-            bits[z as usize] |= 1 << (x + BRICK * y);
-        }
     }
 }
 
@@ -441,7 +465,7 @@ impl Sheet {
             cut: u16::MAX,
             made: None,
             view: None,
-            bricks: vec![],
+            shown: vec![],
         }
     }
 
@@ -562,22 +586,22 @@ impl Sheet {
             return Some(View::Made);
         }
         let end = self.path.len().checked_sub(1)?;
-        let from = self.queue.iter().position(|&v| v != 0)?;
-        let to = self.queue.iter().rposition(|&v| v != 0)?;
-        let to = (to + 1).min(end).min(usize::from(self.cut) + 1);
-        // (the newest is still on the lip)
-        let from = if from <= 1 { 0 } else { from };
         let axis = self.axis();
         let out = |p: Vec3| ((p[axis] - self.from[axis].round()) * self.dir[axis]).max(0.0) as i32;
+        let wet = |k: usize| self.queue[k] != 0;
+        let n = self.queue.len().min(end);
+        let (mut runs, mut k) = (vec![], 0);
+        while let Some(from) = (k..n).find(|&k| wet(k)) {
+            let to = (from..n).find(|&k| !wet(k)).unwrap_or(n);
+            let (a, b) = (self.path[from], self.path[to]);
+            // (the newest is still on the lip, as deep as it is there)
+            let (start, top) = if from <= 1 { (0, i32::MAX) } else { (out(a), a.y.round() as i32) };
+            runs.push(Run { out: (start, out(b)), rows: (b.y.round() as i32, top), lands: to == end || to == usize::from(self.cut) + 1 });
+            k = to;
+        }
         let (across, half) = (self.from[2 - axis], (0.5 * self.width).clamp(0.5, 0.5 * BRICK as f32));
-        Some(View::Own {
-            speed: self.looked,
-            depth: (self.depth.round() as i32).max(2),
-            lanes: ((across - half).round() as i32, (across + half).round() as i32),
-            out: (out(self.path[from]), out(self.path[to])),
-            foot: self.path[to].y.round() as i32,
-            lands: to == end || to == usize::from(self.cut) + 1,
-        })
+        let lanes = ((across - half).round() as i32, (across + half).round() as i32);
+        (!runs.is_empty()).then(|| View::Own { speed: self.looked, depth: (self.depth.round() as i32).max(2), lanes, runs })
     }
 
     /// The axis it pours along, as an index of [`Vec3`] (0 or 2).
@@ -589,40 +613,53 @@ impl Sheet {
         }
     }
 
-    /// The cells it takes up, by brick.
-    fn cells(&self, v: &View, into: &mut BTreeMap<(i32, i32, i32), Falling>) {
-        let View::Own { speed, depth, lanes, out, foot, lands } = *v else {
-            for (b, v) in self.made.iter().flat_map(|(c, v)| v.bricks(*c)) {
-                into.entry((b.x, b.y, b.z)).or_default().add(&v.bits(b.y * BRICK));
-            }
-            return;
-        };
-        let axis = self.axis();
-        let (face, side) = (self.from[axis].round(), self.dir[axis]);
-        let nappe = Nappe { speed, depth, sill: (self.from.y - above(self.depth)).round() as i32, foot, heap: lands };
-        let row = lanes.0.div_euclid(BRICK);
-        let lanes = (lanes.0 - row * BRICK, lanes.1 - row * BRICK);
-        let mut put = |x: i32, (lo, hi): (i32, i32), white: bool| {
-            let at = (face + side * (x as f32 + 0.5)).floor() as i32;
-            let (col, cell) = (at.div_euclid(BRICK), at.rem_euclid(BRICK));
-            for by in lo.div_euclid(BRICK)..=(hi - 1).div_euclid(BRICK) {
-                let brick = if axis == 0 { (col, by, row) } else { (row, by, col) };
-                let bits = into.entry(brick).or_default();
-                put_bits(if white { &mut bits.white } else { &mut bits.body }, axis / 2, cell, lanes, (lo - by * BRICK, hi - by * BRICK));
+    /// The cells it takes up, by brick, in order.
+    pub(crate) fn cells(&self, v: &View) -> Vec<(IVec3, Falling)> {
+        let mut all = vec![];
+        let mut put = |b: IVec3, bits: Falling| {
+            if bits != Falling::default() {
+                all.push((b, bits));
             }
         };
-        for x in out.0..=out.1 {
-            // (at the end of its way straight down)
-            let (lo, hi) = nappe.body(x);
-            let lo = if x == out.1 { foot.min(lo) } else { lo };
-            if hi > lo {
-                put(x, (lo, hi), false);
+        match v {
+            View::Made => self.made.iter().flat_map(|(c, v)| v.bricks(*c)).for_each(|(b, v)| put(b, v.bits(b.y * BRICK))),
+            &View::Own { speed, depth, lanes, ref runs } => {
+                let axis = self.axis();
+                let (face, side) = ((self.from[axis].round() as i32).div_euclid(BRICK), self.dir[axis] as i32);
+                let sill = (self.from.y - above(self.depth)).round() as i32;
+                let row = lanes.0.div_euclid(BRICK);
+                let lanes = (lanes.0 - row * BRICK, lanes.1 - row * BRICK);
+                for &Run { out, rows: (foot, top), lands } in runs {
+                    let nappe = Nappe { speed, depth, sill, foot, heap: lands };
+                    let top = nappe.body(out.0).1.min(top);
+                    let white: Vec<_> = (foot..top).map(|y| nappe.white(y)).map(|(lo, hi)| (lo.max(out.0), hi)).collect();
+                    let far = white.iter().map(|w| w.1 - 1).fold(out.1, i32::max);
+                    // (at the end of its way straight down)
+                    let body = |x: i32| match nappe.body(x) {
+                        _ if x < out.0 || x > out.1 => (0, 0),
+                        (_, hi) if x == out.1 => (foot, hi.min(top)),
+                        (lo, hi) => (lo, hi.min(top)),
+                    };
+                    let white = |y: i32| usize::try_from(y - foot).ok().and_then(|k| white.get(k).copied()).unwrap_or_default();
+                    for off in out.0.div_euclid(BRICK)..=far.div_euclid(BRICK) {
+                        let col = if side > 0 { face + off } else { face - 1 - off };
+                        for y in foot.div_euclid(BRICK)..=(top - 1).div_euclid(BRICK) {
+                            let b = if axis == 0 { IVec3::new(col, y, row) } else { IVec3::new(row, y, col) };
+                            put(b, Falling::fill(axis / 2, side, off * BRICK, y * BRICK, lanes, body, white));
+                        }
+                    }
+                }
             }
         }
-        for y in foot..nappe.body(out.0).1 {
-            let (lo, hi) = nappe.white(y);
-            (lo.max(out.0)..hi).for_each(|x| put(x, (y, y + 1), true));
-        }
+        all.sort_unstable_by_key(|b| b.0.to_array());
+        all.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.1.add(&b.1);
+            }
+            same
+        });
+        all
     }
 }
 
@@ -683,7 +720,7 @@ impl Air {
         let boxes: Vec<(Vec3, Vec3)> = bodies.iter().map(VoxelBody::world_aabb).collect();
         self.sheets.retain(|_, s| {
             if tick >= s.due && s.queue.iter().all(|&v| v == 0) {
-                self.stale.append(&mut s.bricks);
+                self.stale.extend(s.shown.drain(..).map(|b| b.0));
                 return false;
             }
             if s.path.is_empty() || (s.speed - s.looked).abs() > 0.06 * s.looked.max(0.3) || tick >= s.due {
@@ -701,7 +738,7 @@ impl Air {
             s.fall_on(world, bodies, &boxes, &mut out);
             let some = s.queue.iter().any(|&v| v != 0);
             if !some {
-                self.stale.append(&mut s.bricks);
+                self.stale.extend(s.shown.drain(..).map(|b| b.0));
             }
             some
         });
@@ -731,7 +768,7 @@ impl Air {
                     (d.pos, d.vel) = (at, Vec3::Y * d.vel.y.min(0.0));
                     return true;
                 }
-                landings.push(Landing { at, vel: d.vel, units: d.units });
+                spread(&mut cells, net, at, d, landings);
                 return false;
             }
             if let Some((_, i, free, solid)) = first {
@@ -746,7 +783,7 @@ impl Air {
             }
             let c = to.floor().as_ivec3();
             if under(net, column_of(to), to) || cells.material(c) == WATER {
-                landings.push(Landing { at: to, vel: d.vel, units: d.units });
+                spread(&mut cells, net, to, d, landings);
                 return false;
             }
             true
@@ -791,52 +828,53 @@ impl Air {
         // (it may not have looked as it was made until now)
         self.stale.extend(v.bricks(c).map(|(b, _)| b));
         self.sheets.remove(&v.lip(c)).map_or(0, |mut s| {
-            self.stale.append(&mut s.bricks);
+            self.stale.extend(s.shown.drain(..).map(|b| b.0));
             s.units()
         })
     }
 
     /// The land in brick `b` changed: look again where what falls there goes.
     pub(crate) fn unsettle(&mut self, b: IVec3) {
-        for s in self.sheets.values_mut().chain(&mut self.loose).filter(|s| s.bricks.contains(&b)) {
+        for s in self.sheets.values_mut().chain(&mut self.loose).filter(|s| s.shown.binary_search_by_key(&b.to_array(), |k| k.0.to_array()).is_ok()) {
             s.due = 0;
             self.stale.push(b);
         }
     }
 
     /// The bricks whose falling water looks different from what was last
-    /// asked for, with the cells it takes up in them now.
-    pub(crate) fn changed(&mut self) -> BTreeMap<(i32, i32, i32), Falling> {
-        let mut dirty: BTreeMap<_, Falling> = self.stale.drain(..).map(|b| ((b.x, b.y, b.z), Falling::default())).collect();
-        let mut own = BTreeMap::new();
-        for s in self.sheets.values_mut().chain(&mut self.loose) {
+    /// asked for, with the cells it takes up in them now. Like a column, a
+    /// sheet shows its ripples at 20 Hz.
+    pub(crate) fn changed(&mut self, tick: u64) -> Vec<(IVec3, Falling)> {
+        use rayon::prelude::*;
+        let mut dirty: FastMap<IVec3, Falling> = self.stale.drain(..).map(|b| (b, Falling::default())).collect();
+        let mut sheets: Vec<_> = self.sheets.values_mut().chain(&mut self.loose).collect();
+        let looks = |s: &mut &mut Sheet| {
             let now = s.now();
-            // (from a save it has its bricks, but not how it looks in them)
-            if now == s.view && (now.is_some() || s.bricks.is_empty()) {
-                continue;
+            if now == s.view || !ripples_now(column_of(s.from), tick) && s.view.as_ref().zip(now.as_ref()).is_some_and(|(was, now)| was.ripples(now)) {
+                return vec![];
             }
+            let is = now.as_ref().map_or(vec![], |v| s.cells(v));
             s.view = now;
-            dirty.extend(s.bricks.drain(..).map(|b| ((b.x, b.y, b.z), Falling::default())));
-            own.clear();
-            if let Some(v) = now {
-                s.cells(&v, &mut own);
-            }
-            s.bricks = own.keys().map(|&(x, y, z)| IVec3::new(x, y, z)).collect();
-            dirty.extend(own.keys().map(|&b| (b, Falling::default())));
-        }
+            let was = std::mem::replace(&mut s.shown, is);
+            let gone = |a: &[(IVec3, Falling)], b: &[(IVec3, Falling)]| {
+                let same = |k: &(IVec3, Falling)| b.binary_search_by_key(&k.0.to_array(), |b| b.0.to_array()).is_ok_and(|i| b[i].1 == k.1);
+                a.iter().filter(|k| !same(k)).map(|k| k.0).collect::<Vec<_>>()
+            };
+            [gone(&was, &s.shown), gone(&s.shown, &was)].concat()
+        };
+        let changed: Vec<Vec<IVec3>> = sheets.par_iter_mut().map(looks).collect();
+        dirty.extend(changed.into_iter().flatten().map(|b| (b, Falling::default())));
         if dirty.is_empty() {
-            return dirty;
+            return vec![];
         }
-        for s in self.sheets.values().chain(&self.loose) {
-            let Some(v) = s.view.filter(|_| s.bricks.iter().any(|b| dirty.contains_key(&(b.x, b.y, b.z)))) else { continue };
-            own.clear();
-            s.cells(&v, &mut own);
-            for (b, bits) in &own {
-                if let Some(d) = dirty.get_mut(b) {
-                    d.add(bits);
-                }
+        for (b, bits) in self.sheets.values().chain(&self.loose).flat_map(|s| &s.shown) {
+            if let Some(d) = dirty.get_mut(b) {
+                d.add(bits);
             }
         }
+        let mut dirty: Vec<_> = dirty.into_iter().collect();
+        // (one column after another)
+        dirty.sort_unstable_by_key(|b| (b.0.x, b.0.z, b.0.y));
         dirty
     }
 
@@ -864,7 +902,67 @@ pub(crate) fn landing_node(net: &mut Net, ground: &mut Ground, at: Vec3) -> Opti
     (0..BRICK).find_map(|k| net.node_at(ground, c, y + k))
 }
 
+/// A drop comes down at `at`: on all the columns it covers that it finds at
+/// the same height, not in a heap on one.
+fn spread(cells: &mut Cells, net: &Net, at: Vec3, d: &Drop, landings: &mut Vec<Landing>) {
+    let half = 0.5 * cube(d.units);
+    let (own, from, to) = (column_of(at), column_of(at - half), column_of(at + half));
+    let edge = BRICK as f32;
+    let mut rest = d.units;
+    for c in (from.1..=to.1).flat_map(|z| (from.0..=to.0).map(move |x| (x, z))).filter(|&c| c != own) {
+        let mid = Vec3::new((c.0 as f32 + 0.5) * edge, at.y, (c.1 as f32 + 0.5) * edge);
+        let over = (0.5 * edge + half - (at - mid).abs()).min(Vec3::splat(edge.min(2.0 * half)));
+        let cell = mid.floor().as_ivec3();
+        let rests = under(net, c, mid) || !blocks_ray(cells.material(cell)) && blocks_ray(cells.material(cell - IVec3::Y));
+        let units = (d.units as f32 * over.x * over.z / (4.0 * half * half)) as i32;
+        if rests && units > 0 {
+            landings.push(Landing { at: mid, vel: d.vel, units });
+            rest -= units;
+        }
+    }
+    landings.push(Landing { at, vel: d.vel, units: rest });
+}
+
 /// Edge of a cube of this much water, cells.
 pub fn cube(units: i32) -> f32 {
     (units as f32 / PART as f32).cbrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fall is drawn where there is water on its way: not in the gap that
+    /// a passing blade leaves in it, and as one whole without one.
+    #[test]
+    fn a_gap_in_a_fall_is_open() {
+        let mut s = Sheet::new(Vec3::new(80.01, 404.0, 84.0), Vec3::X);
+        (s.speed, s.looked, s.width, s.depth) = (1.5, 1.5, 8.0, 8.0);
+        let (mut p, mut vel) = (s.from, s.dir * s.speed);
+        while p.y > 200.0 {
+            s.path.push(p);
+            p = fly(p, &mut vel);
+        }
+        let n = s.path.len();
+        s.queue = vec![500_000; n - 1].into();
+        // the layers in which some of it shows
+        let rows = |s: &Sheet| {
+            let mut on = std::collections::BTreeSet::new();
+            for (b, bits) in s.cells(&s.now().unwrap()) {
+                let any = (0..8).fold(0, |a, z| a | bits.body[z] | bits.white[z]);
+                on.extend((0..BRICK).filter(|&y| any & layers(y, y + 1) != 0).map(|y| b.y * BRICK + y));
+            }
+            on
+        };
+        let foot = s.path[n - 1].y.round() as i32;
+        assert!((foot..404).all(|y| rows(&s).contains(&y)));
+        let (from, to) = (n / 2, n / 2 + 4);
+        s.queue.range_mut(from..to).for_each(|v| *v = 0);
+        let (top, low) = (s.path[from].y.round() as i32, s.path[to].y.round() as i32);
+        assert!(top - low > 20);
+        let on = rows(&s);
+        for y in foot..404 {
+            assert_eq!(on.contains(&y), !(low..top).contains(&y), "layer {y}, the gap is {low}..{top}");
+        }
+    }
 }

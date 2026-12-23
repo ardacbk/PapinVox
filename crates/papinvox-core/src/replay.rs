@@ -136,8 +136,13 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                     Growth::Tree { kind, seed, base, rows } => l.put("tree").put(*kind as u8).put(seed).cell(*base).put(rows[0]).put(rows[1]),
                 };
             }
-            Command::Stamp { op_id, at, prefab } | Command::Launch { op_id, at, prefab } => {
-                l.put(if matches!(c.cmd, Command::Launch { .. }) { "launch" } else { "stamp" }).put(op_id).cell(*at);
+            Command::Stamp { op_id, at, prefab } | Command::Unstamp { op_id, at, prefab } | Command::Launch { op_id, at, prefab } => {
+                let word = match &c.cmd {
+                    Command::Launch { .. } => "launch",
+                    Command::Unstamp { .. } => "unstamp",
+                    _ => "stamp",
+                };
+                l.put(word).put(op_id).cell(*at);
                 let id = Arc::as_ptr(prefab);
                 if let Some(&(lo, hi)) = encoded.get(&id) {
                     s.extend_from_within(lo..hi);
@@ -283,6 +288,7 @@ impl<'a> Fields<'a> {
                 Command::Grow { op_id, at, from, into }
             }
             "stamp" => Command::Stamp { op_id: self.get("operation")?, at: self.cell("cell")?, prefab: self.prefab()? },
+            "unstamp" => Command::Unstamp { op_id: self.get("operation")?, at: self.cell("cell")?, prefab: self.prefab()? },
             "launch" => Command::Launch { op_id: self.get("operation")?, at: self.cell("cell")?, prefab: self.prefab()? },
             other => return Err(format!("unknown command `{other}`")),
         })

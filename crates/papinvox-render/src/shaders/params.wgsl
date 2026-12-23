@@ -3,6 +3,11 @@
 // Cells per 10 cm (papinvox_core::RES).
 const DM: f32 = 8.0;
 
+// Metres from the eye within which a blade of grass has all its runs.
+const GRASS_NEAR_M: f32 = 10.0;
+// How far off a blade is drawn, in steps of this many to the grass radius.
+const GRASS_REACH: u32 = 63u;
+
 struct Params {
     cam_pos: vec4<f32>,     // xyz grid-local, w = tan(fov/2)
     cam_fwd: vec4<f32>,     // w = aspect
@@ -28,7 +33,7 @@ struct Params {
     lights_o: vec4<f32>,    // xyz = low corner of the light grid (cells), w = 1 glass + 2 polished things about
     work: vec4<i32>,        // the daylight's turn: x = 0..31, y = 1 to look for walls again
     lod_head: vec4<i32>,    // x = coarse levels drawn, y = 1 when level 0 is the near window (near_data), z = what the kept densities go by, w = the kept places
-    lod_f: vec4<f32>,       // x = pixels per cell at hand-over, y = grass radius (m), z = TAA detail scale
+    lod_f: vec4<f32>,       // x = pixels per cell at hand-over, y = free, z = TAA detail scale
     lod: array<vec4<i32>, 24>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
 };
 
