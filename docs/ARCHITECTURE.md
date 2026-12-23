@@ -227,7 +227,9 @@ collides with cells and bodies, climbs steps up to 30 cm and slopes up to 50°,
 and passes through foliage.
 
 **Determinism.** Given the same seed and the same commands, a run ends in the
-same state, bit for bit, on every machine. `Sim::digest` hashes the state;
+same state, bit for bit, whatever the number of cores. Between operating
+systems it does not yet: generation calls the system's `sin` and `exp`, and
+their last bit differs. `Sim::digest` hashes the state;
 the `determinism` example replays a session and compares digests, and
 CI runs it on every push. This is what makes replays, saves made from a
 command log, and future lockstep multiplayer possible. The rules that keep it

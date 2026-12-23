@@ -83,9 +83,9 @@ cargo run --release --locked -p papinvox-core --example determinism
 
 ## Rules that keep the engine working
 
-**Determinism.** The simulation must give the same result on every machine
-and every run: the headless runner replays a session three times and compares
-digests bit for bit. In `papinvox-core`:
+**Determinism.** The simulation must give the same result on every run and
+any number of cores: the `determinism` example replays a session twice and
+compares digests bit for bit. In `papinvox-core`:
 
 - never decide anything from the iteration order of a `HashMap` or `HashSet`;
   sort first, or use a `BTreeMap`;

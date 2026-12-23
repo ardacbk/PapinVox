@@ -12,7 +12,7 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_RELEASE_DEBUG: 0
 jobs:
-  # the three jobs run side by side, each on the dependencies its last run
+  # the jobs run side by side, each on the dependencies its last run
   # left in the cache; the crates of this repository are always built anew
   lint:
     runs-on: ubuntu-latest
@@ -28,6 +28,18 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - uses: ./.github/actions/trim
+  # half of the tests' time is the core's own
+  test-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          job: test-core
+      # builds the examples as well
+      - run: cargo test --release --locked -p papinvox-core
+      - run: target/release/examples/determinism
+      - uses: ./.github/actions/trim
   test:
     # GPU-free: tests that draw skip themselves
     runs-on: ubuntu-latest
@@ -36,9 +48,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           job: test
-      # builds the examples as well
-      - run: cargo test --release --locked --workspace
-      - run: target/release/examples/determinism
+      - run: cargo test --release --locked --workspace --exclude papinvox-core
       - run: target/release/examples/headless
       - uses: ./.github/actions/trim
   build:

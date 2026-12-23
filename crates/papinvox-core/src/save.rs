@@ -995,7 +995,7 @@ mod tests {
     }
 
     fn sim_at(p: &GenParams, ticks: u64) -> Sim {
-        let mut sim = Sim::new(crate::gen::generate_world(p));
+        let mut sim = Sim::new(crate::gen::test_world(p));
         for c in commands(p) {
             sim.submit_timed(c);
         }
@@ -1143,12 +1143,12 @@ mod tests {
                 for (x, y) in a.bodies.iter().zip(&b.bodies) {
                     worst = worst.max((x.com_world() - y.com_world()).length() * cell);
                 }
-                if t % 10 == 9 {
+                if t % 100 == 99 {
                     same_digest += (a.digest() == b.digest()) as u32;
                 }
             }
             println!(
-                "saved at tick {save_tick}: body moved {:.2} m after the load, worst gap {worst:.5} m, digest equal on {same_digest}/30 samples",
+                "saved at tick {save_tick}: body moved {:.2} m after the load, worst gap {worst:.5} m, digest equal on {same_digest}/3 samples",
                 (a.bodies[0].com_world() - start).length() * cell
             );
             assert!(worst <= 0.1, "gap {worst} m");

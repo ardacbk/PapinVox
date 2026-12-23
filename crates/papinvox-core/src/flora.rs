@@ -2701,7 +2701,7 @@ mod tests {
         use crate::material::{blocks_ray, is_foliage};
         const CELLS: usize = (CHUNK * CHUNK * CHUNK) as usize;
         let dims = IVec3::new(40, 80, 80);
-        let world = generate_world(&GenParams { chunks: dims, ..Default::default() });
+        let world = crate::gen::test_world(&GenParams { chunks: dims, ..Default::default() });
         let wood = |m: MaterialId| matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE);
         let flat = |c: IVec3, n: IVec3| (c * IVec3::new(1, n.x, n.x * n.y)).element_sum() as usize;
         // every cell of the box is asked for several times: by index

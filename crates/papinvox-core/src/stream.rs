@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn the_land_follows_the_focus_and_is_let_go_unless_changed() {
         let p = landscape();
-        let mut sim = Sim::new(crate::gen::generate_world(&p));
+        let mut sim = Sim::new(crate::gen::test_world(&p));
         sim.set_terrain(&p);
         let size = p.size();
         let out = IVec3::new(size.x + 80 * RES, 0, size.z / 2);
@@ -853,7 +853,7 @@ mod tests {
                 sim.step();
             }
         };
-        let mut sim = Sim::new(crate::gen::generate_world(&p));
+        let mut sim = Sim::new(crate::gen::test_world(&p));
         sim.set_terrain(&p);
         sim.submit(Command::Focus { at: out });
         run(&mut sim, 300);
@@ -873,7 +873,7 @@ mod tests {
     #[test]
     fn digging_below_the_box_and_building_over_it() {
         let p = landscape();
-        let mut sim = Sim::new(crate::gen::generate_world(&p));
+        let mut sim = Sim::new(crate::gen::test_world(&p));
         sim.set_terrain(&p);
         let size = p.size();
         let (x, z) = (size.x / 2, size.z / 2);
@@ -895,7 +895,7 @@ mod tests {
     #[test]
     fn the_sky_over_the_land_is_open() {
         let p = landscape();
-        let mut sim = Sim::new(crate::gen::generate_world(&p));
+        let mut sim = Sim::new(crate::gen::test_world(&p));
         sim.set_terrain(&p);
         let out = IVec3::new(p.size().x + 60 * RES, 0, -50 * RES);
         sim.submit(Command::Focus { at: out });

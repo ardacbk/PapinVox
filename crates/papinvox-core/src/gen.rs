@@ -1167,6 +1167,17 @@ pub fn generate_world(p: &GenParams) -> World {
     w
 }
 
+/// [`generate_world`] for tests: made once for all of them, its chunks
+/// shared until a test changes them.
+#[cfg(test)]
+pub(crate) fn test_world(p: &GenParams) -> World {
+    use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+    type Made = crate::fasthash::FastMap<String, Arc<OnceLock<World>>>;
+    static MADE: LazyLock<Mutex<Made>> = LazyLock::new(Default::default);
+    let slot = MADE.lock().unwrap().entry(format!("{p:?}")).or_default().clone();
+    slot.get_or_init(|| generate_world(p)).snapshot()
+}
+
 /// Base terrain for some chunks, exactly as [`generate_world`] makes them
 /// (checkpoint load: only the chunks it cannot take elsewhere). The chunk
 /// columns under the bridge are generated together in a small world and the
