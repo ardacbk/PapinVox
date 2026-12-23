@@ -311,6 +311,6 @@ impl Reader<'_> {
 }
 
 fn main() -> Result<(), String> {
-    let config = Config { title: "Glow hunt".into(), res: 2, ..Config::default() };
-    run(config, || GenParams::at_res(papinvox_core::res()), Hunt::new())
+    let config = Config { title: "Glow hunt".into(), ..Config::default() };
+    run(config, GenParams::default, Hunt::new())
 }

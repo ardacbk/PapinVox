@@ -15,14 +15,12 @@
 
 use crate::alpine;
 use crate::flora::{far_tree, FarSpecies, FarTree, FAR_VARIANTS};
-use crate::gen::{relief, small_world, stream_at_f, GenParams, Scene, StreamAt};
+use crate::gen::{relief, small_world, stream_at, GenParams, Scene, StreamAt};
 use crate::lod::FarTerrain;
-use crate::material::ids::{
-    BARK_BIRCH, BARK_PINE, BARK_PLANE, DIRT, GRASS, GRAVEL, LEAVES, LEAVES_AUTUMN, LEAVES_BIRCH, LEAVES_COPPER, LEAVES_LIME, LEAVES_PINE, LOG, SAND, SANDSTONE,
-    SNOW, STONE, WATER,
-};
-use crate::rng::{hash2, value_noise};
+use crate::material::ids::{DIRT, GRASS, GRAVEL, SAND, SANDSTONE, SNOW, STONE, WATER};
+use crate::rng::{hash2, smoothstep, unit, value_noise};
 use crate::world::{Brick, Chunk, MaterialId, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
+use crate::RES;
 use glam::{IVec2, IVec3, Vec2};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -45,15 +43,6 @@ const TREE_LINE: f32 = 1150.0;
 const TREE_GRID: f32 = 60.0;
 /// The widest crown reaches this far from its trunk.
 const CROWN_MAX: f32 = 60.0;
-
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn unit(h: u32) -> f32 {
-    (h >> 8) as f32 / (1u32 << 24) as f32
-}
 
 /// Fractal value noise in 0..1 whose octaves are turned against each other,
 /// so that the lattice does not show as ridges along the axes.
@@ -100,22 +89,20 @@ struct Tree {
     seed: u32,
 }
 
-/// A tree's kind from its hash and the height it grows at: (pine, wood,
-/// leaves). Pines take over higher up.
-fn kind(h: u32, y: f32, stand: f32) -> (bool, MaterialId, MaterialId) {
-    if unit(hash2(h, 3, 0)) < 0.02 + 0.75 * smoothstep(250.0, 850.0, y) + 0.2 * smoothstep(0.70, 0.90, stand) {
-        return (true, BARK_PINE, LEAVES_PINE);
+/// The kind of the tree with hash `h` at height `y`: neighbours share a
+/// growing `site`, with individual variation at its margins, so groves keep
+/// a readable colour mass on the horizon; pines take over higher up.
+fn species(h: u32, y: f32, site: f32) -> FarSpecies {
+    if unit(hash2(h, 3, 0)) < 0.02 + 0.75 * smoothstep(250.0, 850.0, y) + 0.2 * smoothstep(0.70, 0.90, site) {
+        return FarSpecies::Pine;
     }
-    // Neighbouring trees share a growing site, with individual variation
-    // at its margins. Groves keep a readable colour mass on the horizon.
-    let (wood, leaf) = match ((stand + (unit(hash2(h, 4, 0)) - 0.5) * 0.20) * 100.0) as i32 {
-        ..=30 => (BARK_PLANE, LEAVES_COPPER),
-        31..=48 => (LOG, LEAVES_AUTUMN),
-        49..=65 => (BARK_BIRCH, LEAVES_BIRCH),
-        66..=84 => (LOG, LEAVES_LIME),
-        _ => (LOG, LEAVES),
-    };
-    (false, wood, leaf)
+    match ((site + (unit(hash2(h, 4, 0)) - 0.5) * 0.20) * 100.0) as i32 {
+        ..=30 => FarSpecies::Copper,
+        31..=48 => FarSpecies::Maple,
+        49..=65 => FarSpecies::Birch,
+        66..=84 => FarSpecies::Lime,
+        _ => FarSpecies::Oak,
+    }
 }
 
 /// The ground of one column of level cells.
@@ -162,8 +149,20 @@ impl FarLand {
     /// for test-sized landscapes.
     pub fn new(p: &GenParams) -> Option<Self> {
         let size = p.size();
-        (matches!(p.scene, Scene::Landscape | Scene::Highlands | Scene::Gorge | Scene::Wildwood | Scene::Vale | Scene::Alpine) && !small_world(p))
-            .then(|| Self { p: p.clone(), models: Default::default(), size: Vec2::new(size.x as f32, size.z as f32) / p.res as f32 })
+        (p.scene.is_landscape() && !small_world(p)).then(|| Self {
+            p: p.clone(),
+            models: Default::default(),
+            size: Vec2::new(size.x as f32, size.z as f32) / RES as f32,
+        })
+    }
+
+    /// The tree line, and the most the lift adds.
+    fn limits(&self) -> (f32, f32) {
+        if self.p.scene == Scene::Alpine {
+            (alpine::TREE_LINE, alpine::LIFT_MAX)
+        } else {
+            (TREE_LINE, LIFT_MAX)
+        }
     }
 
     /// How far (x, z) is outside the world.
@@ -189,7 +188,7 @@ impl FarLand {
         }
         let peaks = if range > 0.0 { ridged(s ^ 0xC2A7, x / 7000.0, z / 7000.0, 5) } else { 0.0 };
         // Broad spurs are cut into benches with sloping lips. Keep the
-        // cuts in metres at every resolution so the skyline and collision
+        // cuts in metres so the skyline and collision
         // follow the same rock. High ranges gradually take over the spurs.
         let spur = value_noise(s ^ 0x8EB1, x / 1850.0 + 0.8 * hills, z / 1850.0 - 1.4 * land);
         let benches = 0.33 * smoothstep(0.36, 0.44, spur) + 0.39 * smoothstep(0.52, 0.58, spur) + 0.28 * smoothstep(0.67, 0.71, spur);
@@ -211,7 +210,7 @@ impl FarLand {
             // A broad valley floor, so the river keeps room between the
             // walls. The river's own small bends must not reach the slopes:
             // there they would cut a row of furrows all the way up.
-            let middle = crate::gen::valley_center_z(&self.p, x * self.p.res as f32);
+            let middle = crate::gen::valley_center_z(&self.p, x);
             let floor = smoothstep(130.0, 3200.0, (z - middle).abs());
             return base + alpine::lift(self.p.seed, x, z, self.size * 0.5) * ramp * floor;
         }
@@ -228,19 +227,15 @@ impl FarLand {
     }
 
     fn stream(&self, x: f32) -> StreamAt {
-        stream_at_f(&self.p, x * self.p.res as f32)
+        stream_at(&self.p, x * RES as f32)
     }
 
     /// Height of the terrain in fine cells under a world-space position.
     pub fn ground_y(&self, x: f32, z: f32) -> f32 {
-        let res = self.p.res as f32;
-        if self.p.scene.meadows() && self.p.res > 1 {
-            let o = Vec2::new(x, z).floor().as_ivec2();
-            let h = crate::gen::height_grid(&self.p, o, 1, self.p.res, 1. / res, 0., |x, z, st| self.height(x, z, st));
-            return (h[0] * res).round().max(1.);
-        }
-        let x = x / res;
-        (self.height(x, z / res, &self.stream(x)) * res).round().max(1.0)
+        let res = RES as f32;
+        let o = Vec2::new(x, z).floor().as_ivec2();
+        let h = crate::gen::height_grid(&self.p, o, 1, self.p.scene.height_step(), 1.0 / res, 0.0, |x, z, st| self.height(x, z, st));
+        (h[0] * res).round().max(1.0)
     }
 
     fn spacing(&self) -> f32 {
@@ -269,39 +264,38 @@ impl FarLand {
         if !self.tree_ground(x, z, y) {
             return None;
         }
-        let next = if self.p.scene.woodland() { self.stream(x + 15.0) } else { st };
-        let slope = (self.height(x + 15.0, z, &next) - y).abs().max((self.height(x, z + 15.0, &st) - y).abs()) / 15.0;
-        let alpine = self.p.scene == Scene::Alpine;
-        if slope > if alpine { 0.55 + 0.6 * unit(hash2(h, 5, 0)) } else { 0.75 } {
+        let slope = (self.height(x + 15.0, z, &self.stream(x + 15.0)) - y).abs().max((self.height(x, z + 15.0, &st) - y).abs()) / 15.0;
+        // (some conifers hold on where nothing else does)
+        let steepest = if self.p.scene == Scene::Alpine { 0.55 + 0.6 * unit(hash2(h, 5, 0)) } else { 0.75 };
+        if slope > steepest {
             return None;
         }
-        if alpine {
+        let (species, seed) = self.species(h, x, z, y);
+        Some(Tree { x, z, y, species, seed })
+    }
+
+    /// The kind of the tree with hash `h`, and the seed of its shape.
+    fn species(&self, h: u32, x: f32, z: f32, y: f32) -> (FarSpecies, u32) {
+        let site = value_noise(self.p.seed ^ 0x1EAF, x / 720.0, z / 720.0);
+        let pick = unit(hash2(h, 3, 0));
+        if self.p.scene == Scene::Alpine {
             // conifers everywhere, alone near the tree line; broad crowns
             // fill the valleys
-            let pick = unit(hash2(h, 3, 0));
-            let pines = 0.54 + 0.46 * smoothstep(300.0, 950.0, y) + 0.3 * (value_noise(s ^ 0x1EAF, x / 720.0, z / 720.0) - 0.5);
-            let species = if pick < pines {
-                FarSpecies::Pine
+            let pines = 0.54 + 0.46 * smoothstep(300.0, 950.0, y) + 0.3 * (site - 0.5);
+            return if pick < pines {
+                (FarSpecies::Pine, h)
             } else if pick > 0.97 {
-                FarSpecies::Birch
+                (FarSpecies::Birch, h)
             } else {
-                FarSpecies::Summer
+                // (variant 3 of the broad crowns is the lighter one: a few)
+                (FarSpecies::Summer, if h % 4 == 3 && unit(hash2(h, 6, 0)) > 0.15 { h - 2 } else { h })
             };
-            // (variant 3 of the broad crowns is the lighter one: a few)
-            let seed = if species == FarSpecies::Summer && h % 4 == 3 && unit(hash2(h, 6, 0)) > 0.15 { h - 2 } else { h };
-            return Some(Tree { x, z, y, species, seed });
         }
-        let stand = value_noise(s ^ 0x1EAF, x / 720.0, z / 720.0);
-        let species = match kind(h, y, stand).2 {
-            LEAVES_PINE => FarSpecies::Pine,
-            LEAVES_BIRCH => FarSpecies::Birch,
-            _ if self.p.scene.woodland() => FarSpecies::Woodland,
-            LEAVES_AUTUMN => FarSpecies::Maple,
-            LEAVES_COPPER => FarSpecies::Copper,
-            LEAVES_LIME => FarSpecies::Lime,
-            _ => FarSpecies::Oak,
+        let species = match species(h, y, site) {
+            FarSpecies::Copper | FarSpecies::Maple | FarSpecies::Lime | FarSpecies::Oak if self.p.scene.woodland() => FarSpecies::Woodland,
+            s => s,
         };
-        Some(Tree { x, z, y, species, seed: h })
+        (species, h)
     }
 
     /// The share of squares with a tree at (x, z): loose woods and open
@@ -326,8 +320,8 @@ impl FarLand {
     /// Can a tree grow on ground `y` high at (x, z)? Not in or by the water,
     /// not above the tree line.
     fn tree_ground(&self, x: f32, z: f32, y: f32) -> bool {
-        let line =
-            if self.p.scene == Scene::Alpine { alpine::TREE_LINE } else { TREE_LINE } + (value_noise(self.p.seed ^ 0x7E1, x / 500.0, z / 500.0) - 0.5) * 300.0;
+        let (middle, _) = self.limits();
+        let line = middle + (value_noise(self.p.seed ^ 0x7E1, x / 500.0, z / 500.0) - 0.5) * 300.0;
         y >= self.p.water_level as f32 + 4.0 && y <= line
     }
 
@@ -347,41 +341,22 @@ impl FarLand {
     /// The ground of the column of level cells at (`x`, `z`) (centre, 10 cm
     /// units) with the heights around it, in cells `cell` units wide.
     fn col(&self, x: f32, z: f32, h: f32, around: [f32; 4], cell: f32) -> Col {
-        let s = self.p.seed;
-        let wl = self.p.water_level as f32;
         let slope = (around[0] - around[1]).abs().max((around[2] - around[3]).abs()) / (2.0 * cell);
         let cells = ((h / cell).round() as i32).max(1);
-        let snowy = || h > SNOW_LINE - 200.0 && h > SNOW_LINE + (value_noise(s ^ 0x5A0, x / 600.0, z / 600.0) - 0.5) * 400.0;
-        let (top, sub) = if self.p.scene == Scene::Alpine {
-            self.alpine_ground(x, z, h, slope)
-        } else if self.p.scene.woodland() {
-            if cells < (wl / cell).round() as i32 {
-                (SAND, SAND)
-            } else if snowy() {
-                (SNOW, STONE)
-            } else if crate::gen::wildwood_rock(around, cell) || h > TREE_LINE {
-                (STONE, STONE)
-            } else {
-                (GRASS, DIRT)
+        let (top, sub) = match self.p.scene {
+            Scene::Alpine => self.alpine_ground(x, z, h, slope),
+            Scene::Wildwood | Scene::Vale => {
+                if cells < (self.p.water_level as f32 / cell).round() as i32 {
+                    (SAND, SAND)
+                } else if self.snowy(x, z, h) {
+                    (SNOW, STONE)
+                } else if crate::gen::wildwood_rock(around, cell) || h > TREE_LINE {
+                    (STONE, STONE)
+                } else {
+                    (GRASS, DIRT)
+                }
             }
-        } else if h <= wl + 3.0 {
-            (SAND, SAND)
-        } else if slope > 0.65 && h < TREE_LINE && self.outside(x, z) > RAMP.0 + 140.0 && h > wl + 36.0 {
-            (SANDSTONE, SANDSTONE)
-        } else if slope > 1.0 {
-            (STONE, STONE)
-        } else if snowy() {
-            (SNOW, STONE)
-        } else if (self.p.scene == Scene::Gorge && (132.0..TREE_LINE).contains(&h))
-            || (self.p.scene == Scene::Highlands && h >= 175.0 && self.outside(x, z) < RAMP.0)
-        {
-            (STONE, DIRT)
-        } else if h > TREE_LINE && slope > 0.5 {
-            (GRAVEL, STONE)
-        } else if slope > 0.45 && value_noise(s ^ 0x570, x / 90.0, z / 90.0) > 0.72 {
-            (STONE, STONE)
-        } else {
-            (GRASS, DIRT)
+            _ => self.hill_ground(x, z, h, slope),
         };
         let depth = if sub == SANDSTONE { 42.0 } else { 6.0 };
         let sub_lo = cells - 1 - ((depth / cell).ceil() as i32).max(1);
@@ -390,6 +365,39 @@ impl FarLand {
 }
 
 impl FarLand {
+    fn snowy(&self, x: f32, z: f32, h: f32) -> bool {
+        h > SNOW_LINE - 200.0 && h > SNOW_LINE + (value_noise(self.p.seed ^ 0x5A0, x / 600.0, z / 600.0) - 0.5) * 400.0
+    }
+
+    /// Top and what is under it round the hilly scenes.
+    fn hill_ground(&self, x: f32, z: f32, h: f32, slope: f32) -> (MaterialId, MaterialId) {
+        let wl = self.p.water_level as f32;
+        let outside = self.outside(x, z);
+        // the scene's own bare tops
+        let shelf = match self.p.scene {
+            Scene::Gorge => (132.0..TREE_LINE).contains(&h),
+            Scene::Highlands => h >= 175.0 && outside < RAMP.0,
+            _ => false,
+        };
+        if h <= wl + 3.0 {
+            (SAND, SAND)
+        } else if slope > 0.65 && h < TREE_LINE && outside > RAMP.0 + 140.0 && h > wl + 36.0 {
+            (SANDSTONE, SANDSTONE)
+        } else if slope > 1.0 {
+            (STONE, STONE)
+        } else if self.snowy(x, z, h) {
+            (SNOW, STONE)
+        } else if shelf {
+            (STONE, DIRT)
+        } else if h > TREE_LINE && slope > 0.5 {
+            (GRAVEL, STONE)
+        } else if slope > 0.45 && value_noise(self.p.seed ^ 0x570, x / 90.0, z / 90.0) > 0.72 {
+            (STONE, STONE)
+        } else {
+            (GRASS, DIRT)
+        }
+    }
+
     /// What lies on a mountain side: the steeper, the barer. Turf in the
     /// valleys, brown earth and scree on the slopes, rock where nothing
     /// holds, and snow that begins lower where it can lie.
@@ -454,9 +462,9 @@ impl FarLand {
     /// whose corner cell is `o` (x, z, in cells): its shape at that level,
     /// mirrored after its seed, into the air there.
     fn draw_tree(&self, t: &Tree, chunks: &mut [Option<Chunk>], cy0: i32, o: IVec2, shift: u32) {
-        let res = self.p.res as f32;
+        let res = RES as f32;
         let which = t.seed % FAR_VARIANTS;
-        let model = self.models[t.species as usize][which as usize].get_or_init(|| far_tree(t.species, which, self.p.res));
+        let model = self.models[t.species as usize][which as usize].get_or_init(|| far_tree(t.species, which));
         let Some(lv) = model.levels.get(shift as usize) else { return };
         let size = (1 << shift) as f32;
         let base = IVec3::new(((t.x * res).floor() as i32) >> shift, (t.y * res / size).round() as i32, ((t.z * res).floor() as i32) >> shift);
@@ -495,7 +503,7 @@ impl FarTerrain for FarLand {
     fn hollow(&self, cx: i32, cz: i32) -> Option<i32> {
         let caves = crate::caves::Caves::new(&self.p)?;
         // the lowest ground over the column, less what falls between samples
-        let res = self.p.res as f32;
+        let res = RES as f32;
         let o = Vec2::new(cx as f32, cz as f32) * CHUNK as f32 / res;
         let side = CHUNK as f32 / res;
         let ground = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
@@ -509,7 +517,7 @@ impl FarTerrain for FarLand {
     }
 
     fn column(&self, shift: u32, cx: i32, cz: i32, cy: Range<i32>) -> Vec<Option<Arc<Chunk>>> {
-        let res = self.p.res as f32;
+        let res = RES as f32;
         let cell = (1 << shift) as f32 / res;
         let o = IVec2::new(cx, cz) * CHUNK;
         // heights at the cell centres, one cell more on every side (slopes).
@@ -520,11 +528,7 @@ impl FarTerrain for FarLand {
         let fine = self.p.scene.woodland() && shift == 0;
         let centre = if fine { 0.0 } else { 0.5 };
         let step = if fine {
-            if self.p.scene.meadows() {
-                self.p.res
-            } else {
-                1
-            }
+            self.p.scene.height_step()
         } else {
             let span = ((12.0 / cell) as i32).clamp(2, 8);
             1 << (31 - span.leading_zeros())
@@ -619,11 +623,11 @@ impl FarTerrain for FarLand {
     }
 
     fn top(&self, lo: IVec2, hi: IVec2) -> i32 {
-        let res = self.p.res as f32;
+        let res = RES as f32;
         let (lo, hi) = (lo.as_vec2() / res, hi.as_vec2() / res);
         let far = [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)].iter().map(|c| self.outside(c.x, c.y)).fold(0.0, f32::max);
         let relief_max = if self.p.scene.woodland() { self.p.water_level as f32 + 132.0 } else { RELIEF_MAX };
-        let top = relief_max + smoothstep(RAMP.0, RAMP.1, far) * if self.p.scene == Scene::Alpine { alpine::LIFT_MAX } else { LIFT_MAX } + TREE_MAX + 10.0;
+        let top = relief_max + smoothstep(RAMP.0, RAMP.1, far) * self.limits().1 + TREE_MAX + 10.0;
         (top * res).ceil() as i32
     }
 }
@@ -632,6 +636,7 @@ impl FarTerrain for FarLand {
 mod tests {
     use super::*;
     use crate::gen::column;
+    use crate::material::ids::{LEAVES, LEAVES_AUTUMN, LEAVES_BIRCH, LEAVES_COPPER, LEAVES_LIME, LEAVES_PINE};
 
     /// At the world's edge the far land is the world's own ground; further
     /// out it rises into hills and mountains, with snow on some tops, and
@@ -642,20 +647,19 @@ mod tests {
         let far = FarLand::new(&p).expect("the default landscape has far land");
         let size = p.size();
         // along the edges the heights agree (to a cell)
-        for k in (0..size.x).step_by(37) {
+        for k in (0..size.x).step_by(293) {
             for (x, z) in [(k, 0), (k, size.z - 1), (0, k), (size.x - 1, k)] {
                 let (h, _) = column(&p, x, z);
-                let st = far.stream(x as f32 + 0.5);
-                let f = far.height(x as f32 + 0.5, z as f32 + 0.5, &st);
+                let f = far.ground_y(x as f32 + 0.5, z as f32 + 0.5);
                 assert!((f - h as f32).abs() <= 2.0, "edge ({x}, {z}): far {f} world {h}");
             }
         }
         // a ring 2 km out: higher on average, mountains somewhere, some snow
         let (mut sum, mut highest, mut n) = (0.0, f32::MIN, 0);
-        let c = Vec2::new(size.x as f32, size.z as f32) * 0.5;
+        let c = Vec2::new(size.x as f32, size.z as f32) * 0.5 / RES as f32;
         for a in 0..720 {
             let t = a as f32 / 720.0 * std::f32::consts::TAU;
-            for r in [5000.0, 10000.0, 20000.0] {
+            for r in [500.0, 1000.0, 2000.0].map(|m| m * 10.0) {
                 let (x, z) = (c.x + t.cos() * r, c.y + t.sin() * r);
                 let h = far.height(x, z, &far.stream(x));
                 sum += h;
@@ -703,12 +707,13 @@ mod tests {
         for scene in [Scene::Wildwood, Scene::Vale, Scene::Alpine] {
             let p = GenParams { scene, bridge: false, ..Default::default() };
             let land = FarLand::new(&p).unwrap();
-            let end = p.size().x as f32;
+            let end = (p.size().x / RES) as f32;
+            let strip = 180.0;
             for (lo, hi) in [
-                (Vec2::new(-180.0, 0.0), Vec2::new(0.0, end)),
-                (Vec2::new(end, 0.0), Vec2::new(end + 180.0, end)),
-                (Vec2::new(0.0, -180.0), Vec2::new(end, 0.0)),
-                (Vec2::new(0.0, end), Vec2::new(end, end + 180.0)),
+                (Vec2::new(-strip, 0.0), Vec2::new(0.0, end)),
+                (Vec2::new(end, 0.0), Vec2::new(end + strip, end)),
+                (Vec2::new(0.0, -strip), Vec2::new(end, 0.0)),
+                (Vec2::new(0.0, end), Vec2::new(end, end + strip)),
             ] {
                 let trees = land.trees_over(lo, hi);
                 assert!(trees.iter().any(|t| land.outside(t.x, t.z) < 80.0
@@ -734,8 +739,8 @@ mod tests {
         let mut birch = 0;
         for i in 0..128 {
             let seed = hash2(42, i, 3);
-            copper += usize::from(kind(seed, 190.0, 0.14).2 == LEAVES_COPPER);
-            birch += usize::from(kind(seed, 190.0, 0.57).2 == LEAVES_BIRCH);
+            copper += usize::from(species(seed, 190.0, 0.14) == FarSpecies::Copper);
+            birch += usize::from(species(seed, 190.0, 0.57) == FarSpecies::Birch);
         }
         assert!(copper > 100 && birch > 85, "copper {copper}, birch {birch}");
         for cell in [1.0, 4.0, 16.0] {
@@ -753,7 +758,7 @@ mod tests {
     #[test]
     fn a_cropped_tree_agrees_with_the_full_model() {
         let far = FarLand::new(&GenParams::default()).unwrap();
-        let model = far_tree(FarSpecies::Pine, 0, 1);
+        let model = far_tree(FarSpecies::Pine, 0);
         for (shift, level) in model.levels.iter().take(3).enumerate() {
             for mirror in 0..4 {
                 let t = Tree { x: 0., y: 0., z: 0., species: FarSpecies::Pine, seed: mirror << 20 };
@@ -790,49 +795,47 @@ mod tests {
     /// land is planned with, and each level is the one under it coarsened.
     #[test]
     fn far_trees_fit_their_bounds_and_agree_across_levels() {
-        for res in [1, 4] {
-            for species in [
-                FarSpecies::Pine,
-                FarSpecies::Birch,
-                FarSpecies::Oak,
-                FarSpecies::Maple,
-                FarSpecies::Copper,
-                FarSpecies::Lime,
-                FarSpecies::Woodland,
-                FarSpecies::Summer,
-            ] {
-                for v in 0..FAR_VARIANTS {
-                    let t = std::time::Instant::now();
-                    let tree = far_tree(species, v, res);
-                    let fine = &tree.levels[0];
-                    let wide = fine.lo.x.min(fine.lo.z).abs().max(fine.lo.x + fine.runs.iter().map(|r| r.1 as i32 - fine.lo.x).max().unwrap_or(0));
-                    let tall = fine.lo.y + fine.ys;
-                    println!(
-                        "res {res} {species:?} {v}: {} runs, {:.1} m wide, {:.1} m tall, {:.0} ms",
-                        fine.runs.len(),
-                        wide as f32 / (10.0 * res as f32),
-                        tall as f32 / (10.0 * res as f32),
-                        t.elapsed().as_secs_f32() * 1000.0
-                    );
-                    assert!((wide as f32) < CROWN_MAX * res as f32, "{species:?} {v} at res {res}: {wide} cells from its trunk");
-                    assert!((tall as f32) < TREE_MAX * res as f32, "{species:?} {v} at res {res}: {tall} cells tall");
-                    let count = |r: &crate::flora::Runs, m: MaterialId| r.runs.iter().filter(|x| x.2 == m).map(|x| (x.1 - x.0) as usize).sum::<usize>();
-                    let leaf = match species {
-                        FarSpecies::Pine => LEAVES_PINE,
-                        FarSpecies::Birch => LEAVES_BIRCH,
-                        FarSpecies::Oak => LEAVES,
-                        FarSpecies::Maple => LEAVES_AUTUMN,
-                        FarSpecies::Copper => LEAVES_COPPER,
-                        FarSpecies::Lime => LEAVES_LIME,
-                        FarSpecies::Summer => [LEAVES, LEAVES, LEAVES, LEAVES_LIME][(v % 4) as usize],
-                        FarSpecies::Woodland => [LEAVES_LIME, LEAVES_COPPER, LEAVES_AUTUMN, LEAVES][(v % 4) as usize],
-                    };
-                    // a crown at every level whose cells are under a quarter of the tree
-                    for (k, lv) in tree.levels.iter().enumerate().filter(|(k, _)| 4 << k <= tall) {
-                        assert!(count(lv, leaf) > 0, "{species:?} {v} at res {res}, level {k}: no leaves");
-                    }
-                    assert!(count(fine, leaf) > 1000, "{species:?}: {} leaves", count(fine, leaf));
+        for species in [
+            FarSpecies::Pine,
+            FarSpecies::Birch,
+            FarSpecies::Oak,
+            FarSpecies::Maple,
+            FarSpecies::Copper,
+            FarSpecies::Lime,
+            FarSpecies::Woodland,
+            FarSpecies::Summer,
+        ] {
+            for v in 0..FAR_VARIANTS {
+                let t = std::time::Instant::now();
+                let tree = far_tree(species, v);
+                let fine = &tree.levels[0];
+                let wide = fine.lo.x.min(fine.lo.z).abs().max(fine.lo.x + fine.runs.iter().map(|r| r.1 as i32 - fine.lo.x).max().unwrap_or(0));
+                let tall = fine.lo.y + fine.ys;
+                println!(
+                    "{species:?} {v}: {} runs, {:.1} m wide, {:.1} m tall, {:.0} ms",
+                    fine.runs.len(),
+                    wide as f32 / (10.0 * crate::RES as f32),
+                    tall as f32 / (10.0 * crate::RES as f32),
+                    t.elapsed().as_secs_f32() * 1000.0
+                );
+                assert!((wide as f32) < CROWN_MAX * crate::RES as f32, "{species:?} {v}: {wide} cells from its trunk");
+                assert!((tall as f32) < TREE_MAX * crate::RES as f32, "{species:?} {v}: {tall} cells tall");
+                let count = |r: &crate::flora::Runs, m: MaterialId| r.runs.iter().filter(|x| x.2 == m).map(|x| (x.1 - x.0) as usize).sum::<usize>();
+                let leaf = match species {
+                    FarSpecies::Pine => LEAVES_PINE,
+                    FarSpecies::Birch => LEAVES_BIRCH,
+                    FarSpecies::Oak => LEAVES,
+                    FarSpecies::Maple => LEAVES_AUTUMN,
+                    FarSpecies::Copper => LEAVES_COPPER,
+                    FarSpecies::Lime => LEAVES_LIME,
+                    FarSpecies::Summer => [LEAVES, LEAVES, LEAVES, LEAVES_LIME][(v % 4) as usize],
+                    FarSpecies::Woodland => [LEAVES_LIME, LEAVES_COPPER, LEAVES_AUTUMN, LEAVES][(v % 4) as usize],
+                };
+                // a crown at every level whose cells are under a quarter of the tree
+                for (k, lv) in tree.levels.iter().enumerate().filter(|(k, _)| 4 << k <= tall) {
+                    assert!(count(lv, leaf) > 0, "{species:?} {v}, level {k}: no leaves");
                 }
+                assert!(count(fine, leaf) > 1000, "{species:?}: {} leaves", count(fine, leaf));
             }
         }
     }

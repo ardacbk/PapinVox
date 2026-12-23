@@ -20,9 +20,8 @@ impl Game for Valley {
 }
 
 fn main() -> Result<(), String> {
-    // 5 cm voxels start faster than the demo's 2.5 cm
-    let config = Config { title: "Hello valley".into(), res: 2, ..Config::default() };
+    let config = Config { title: "Hello valley".into(), ..Config::default() };
     // generator parameters rather than a built world: saves then store only
     // what changed
-    run(config, || GenParams::at_res(papinvox_core::res()), Valley)
+    run(config, GenParams::default, Valley)
 }

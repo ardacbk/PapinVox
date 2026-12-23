@@ -1,13 +1,17 @@
 //! Repeatable burning-tree run. One fixed tick per frame, including
 //! the terrain, lighting and effects passes. Timings exclude readback.
-use super::*;
-use papinvox_app::Offscreen;
+use std::io::Write;
+use std::time::Instant;
+
+use glam::{IVec3, Vec3};
+use papinvox_app::{Config, Engine, Game, Offscreen};
 use papinvox_core::{
     flora::{grown, Grown},
     material::{ids, is_foliage},
+    sim::DT,
     world::World,
 };
-use std::io::Write;
+use papinvox_render::Camera;
 
 struct Tree;
 impl Game for Tree {}
@@ -15,9 +19,9 @@ impl Game for Tree {}
 /// Four identical beds of coals photographed head-on. Only position in
 /// the shared gas field varies. Compare the silhouettes across the row
 /// and over time, independently of the spread through the tree.
-pub(crate) fn line(dir: &str) {
+pub(crate) fn line(dir: &str, record: bool) {
     std::fs::create_dir_all(dir).expect("image directory");
-    let r = papinvox_core::res();
+    let r = papinvox_core::RES;
     let m = 10 * r;
     let size = (1920, 1080);
     let chunks = (IVec3::new(6, 4, 6) * m + 31) / 32;
@@ -70,9 +74,8 @@ pub(crate) fn line(dir: &str) {
     e.input.captured = true;
     e.controls.movement = false;
     e.controls.editing = false;
-    let mut gpu = Offscreen::new(&mut e, size, &Config { render_scale: 1.0, res: r, ..Default::default() }).expect("offscreen adapter");
+    let mut gpu = Offscreen::new(&mut e, size, &Config { render_scale: 1.0, ..Default::default() }).expect("offscreen adapter");
     e.gpu_info.output_size = size;
-    let record = std::env::args().any(|arg| arg == "--frames");
     if record {
         std::fs::create_dir_all(format!("{dir}/frames")).expect("frame directory");
     }
@@ -96,7 +99,7 @@ pub(crate) fn line(dir: &str) {
         }
         let img = gpu.read_rgba();
         if capture {
-            write_bmp(&format!("{dir}/frames/{:04}.bmp", (t - 60) / 2), size.0, size.1, &img).expect("movie frame");
+            gpu.save(format!("{dir}/frames/{:04}.bmp", (t - 60) / 2)).expect("movie frame");
         }
         if !measure {
             continue;
@@ -115,7 +118,7 @@ pub(crate) fn line(dir: &str) {
         if !sample {
             continue;
         }
-        write_bmp(&format!("{dir}/row-{t}.bmp"), size.0, size.1, &img).expect("frame");
+        gpu.save(format!("{dir}/row-{t}.bmp")).expect("frame");
         let delta = |a: &Vec<bool>, b: &Vec<bool>| a.iter().zip(b).filter(|(u, v)| u != v).count();
         let mut least = usize::MAX;
         let mut centred = usize::MAX;
@@ -193,8 +196,8 @@ fn centre_mask(mask: &[bool], width: usize) -> Vec<bool> {
 
 pub(crate) fn run(dir: &str) {
     std::fs::create_dir_all(dir).expect("benchmark output");
-    let r = papinvox_core::res();
-    let tree = grown(Grown::Lime, 17, r);
+    let r = papinvox_core::RES;
+    let tree = grown(Grown::Lime, 17);
     let base = IVec3::new(8, 1, 8) * 10 * r;
     let chunks = (IVec3::new(16, 16, 16) * 10 * r + 31) / 32;
     let mut w = World::with_chunks(chunks);
@@ -209,7 +212,7 @@ pub(crate) fn run(dir: &str) {
     let size = (1920, 1080);
     let height = tree.hi.y as f32;
     e.camera = Camera::look_at(base.as_vec3() + Vec3::new(0.35, 0.36, -0.91) * height, base.as_vec3() + Vec3::Y * height * 0.55, 64.);
-    let mut gpu = Offscreen::new(&mut e, size, &Config { render_scale: 1.0, res: r, ..Default::default() }).expect("offscreen adapter");
+    let mut gpu = Offscreen::new(&mut e, size, &Config { render_scale: 1.0, ..Default::default() }).expect("offscreen adapter");
     let mut csv = std::io::BufWriter::new(std::fs::File::create(format!("{dir}/frames.csv")).expect("frame log"));
     writeln!(csv, "tick,burning,lights,bodies,step_ms,draw_ms,frame_ms,gpu_ms,trace_ms,effects_ms").unwrap();
     let mut frames = Vec::new();
@@ -243,7 +246,7 @@ pub(crate) fn run(dir: &str) {
         )
         .unwrap();
         if matches!(t, 59 | 360 | 720 | 726 | 732 | 959 | 1200 | 1440 | 1800 | 2399) {
-            write_bmp(&format!("{dir}/tree-{t}.bmp"), size.0, size.1, &gpu.read_rgba()).expect("frame");
+            gpu.save(format!("{dir}/tree-{t}.bmp")).expect("frame");
         }
         if t >= 60 {
             frames.push(ms);

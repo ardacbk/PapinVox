@@ -225,8 +225,12 @@ impl Flames {
         };
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fire voxels"), source: wgpu::ShaderSource::Wgsl(FLAMES_WGSL.into()) });
-        let storage =
-            |binding| wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE, ..storage_entry(binding) };
+        let storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
         let volume = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
@@ -279,7 +283,7 @@ impl Flames {
             multiview: None,
             cache: None,
         });
-        let zero = light_buffer(device, "unlit fire index", (TILES + 1) * 16);
+        let zero = storage_buffer(device, "unlit fire index", (TILES + 1) * 16);
         let cold = read_group(device, &bgl, look, &zero, &zero, &look.noise_view);
         Self { pipeline, inject: compute("inject"), transport: compute("transport"), gas: None, layout: bgl, cold }
     }
@@ -308,12 +312,12 @@ impl Flames {
                 .create_view(&Default::default())
         };
         let atlas = [volume(), volume()];
-        let pages = light_buffer(device, "fire pages", TILES * std::mem::size_of::<Page>());
-        let seeds = light_buffer(device, "fuel page references", SEEDS * std::mem::size_of::<u32>());
-        let blocks = light_buffer(device, "dry fuel boxes", MAX_FLAMES * std::mem::size_of::<Block>());
-        let fuel = light_buffer(device, "voxel fuel", TILES * EDGE.pow(3) as usize * 4);
-        let bounds = light_buffer(device, "hot voxel bounds and page index", (TILES + INDEX_LEN) * 16);
-        let params = light_buffer(device, "gas time and wind", 64);
+        let pages = storage_buffer(device, "fire pages", TILES * std::mem::size_of::<Page>());
+        let seeds = storage_buffer(device, "fuel page references", SEEDS * std::mem::size_of::<u32>());
+        let blocks = storage_buffer(device, "dry fuel boxes", MAX_FLAMES * std::mem::size_of::<Block>());
+        let fuel = storage_buffer(device, "voxel fuel", TILES * EDGE.pow(3) as usize * 4);
+        let bounds = storage_buffer(device, "hot voxel bounds and page index", (TILES + INDEX_LEN) * 16);
+        let params = storage_buffer(device, "gas time and wind", 64);
         let emit = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fuel"),
             layout: &self.inject.get_bind_group_layout(0),
@@ -353,7 +357,7 @@ impl Flames {
         (eye, forward): (Vec3, Vec3),
         s: &FrameSettings,
     ) {
-        let cpm = 10. * papinvox_core::res() as f32;
+        let cpm = 10. * papinvox_core::RES as f32;
         // A near mirror can see fires behind the eye. Use the same
         // 24 m reach as the reflected rays in the finish pass.
         let all = in_view(flames, eye, forward, cpm, 24.);
@@ -426,7 +430,7 @@ mod tests {
 
     #[test]
     fn a_small_fire_keeps_its_transport_scale_in_a_coarse_world() {
-        // Same 40 cm wide bed and 42 cm exhaust at each world resolution.
+        // Same 40 cm wide bed and 42 cm exhaust.
         for cells_per_metre in [10., 20., 40., 80.] {
             let source = Flame { lo: Vec3::ZERO, hi: Vec3::new(0.4, 0.1, 0.4) * cells_per_metre, height: 0.42 * cells_per_metre, ..flame(0.) };
             let grid = Layout::new(&[&source], Vec3::ZERO, &Layout::default(), cells_per_metre);

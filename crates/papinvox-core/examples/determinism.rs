@@ -1,21 +1,25 @@
-//! GPU-free runner: `cargo run -p papinvox-core --release --example determinism -- [--seed N] [--ticks N] [--replay file]`
-//! Runs the same record three times and prints the integer digest of each run.
+//! GPU-free runner: `cargo run -p papinvox-core --release --example determinism -- [--seed N] [--ticks N] [--runs N]`
+//! Runs the same record twice and prints the integer digest of each run, with
+//! what the world takes in time and memory.
+//! `--scenario river|acceptance`, `--replay file`: another record than the
+//! sample of digs and placements.
 //! `--checkpoint-at T`: also save at tick T, load, run to the end and compare.
-//! `--prepare-trees`: time distant tree preparation separately, as at game startup.
 
 use papinvox_core::gen::stream_center_z;
 use papinvox_core::gen::{generate_world, GenParams, GENERATOR_VERSION};
 use papinvox_core::glam::IVec3;
 use papinvox_core::material::ids::{STONE, WATER};
-use papinvox_core::sim::{parse_replay, sample_commands_res, Command, TimedCommand};
+use papinvox_core::replay::parse_replay;
+use papinvox_core::sim::{sample_commands, Command, TimedCommand};
 use papinvox_core::world::{EditShape, AIR};
+use papinvox_core::{RES, VOXEL_M};
 use std::time::Instant;
 
 /// Water load scenario: cut a channel out of the stream into a pit, dam it with
 /// a stone block (displacement), then pour extra water in (a source).
 fn river_commands(p: &GenParams) -> Vec<TimedCommand> {
-    // coordinates in 10 cm units, scaled to cells
-    let r = p.res;
+    // coordinates in decimetres
+    let r = RES;
     let zc = (stream_center_z(p, 303.0 * r as f32) / r as f32).round() as i32;
     let b = |min: IVec3, max: IVec3| EditShape::Box { min: min * r, max: max * r };
     let edit = |tick, op_id, shape, material| TimedCommand { tick, seq: 0, cmd: Command::Edit { op_id, shape, material } };
@@ -32,16 +36,21 @@ fn main() {
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let seed: u32 = get("--seed").and_then(|s| s.parse().ok()).unwrap_or(1337);
     let ticks: u64 = get("--ticks").and_then(|s| s.parse().ok()).unwrap_or(600);
-    let res: i32 = get("--res").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let runs: usize = get("--runs").and_then(|s| s.parse().ok()).unwrap_or(if res > 1 { 1 } else { 3 });
-    papinvox_core::set_res(res);
-    let acceptance = get("--scenario").as_deref() == Some("acceptance");
-    let params = if acceptance { GenParams::acceptance(res) } else { GenParams { seed, ..GenParams::at_res(res) } };
-    let cmds = match (get("--replay"), get("--scenario").as_deref()) {
-        (None, Some("acceptance")) => papinvox_core::scenario::acceptance_commands(res),
-        (Some(path), _) => parse_replay(&std::fs::read_to_string(&path).expect("read replay")).expect("parse replay"),
-        (None, Some("river")) => river_commands(&params),
-        _ => sample_commands_res(seed as u64, 150, params.size(), 130 * res, res),
+    let runs: usize = get("--runs").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let whole = GenParams { seed, ..GenParams::default() };
+    let (params, cmds) = match (get("--replay"), get("--scenario").as_deref()) {
+        (Some(path), _) => (whole, parse_replay(&std::fs::read_to_string(&path).expect("read replay")).expect("parse replay")),
+        (None, Some("acceptance")) => (GenParams::acceptance(), papinvox_core::scenario::acceptance_commands()),
+        (None, Some("river")) => {
+            let cmds = river_commands(&whole);
+            (whole, cmds)
+        }
+        // a quarter of the landscape, 32 m a side
+        _ => {
+            let p = GenParams { chunks: IVec3::splat(10 * RES), ..whole };
+            let cmds = sample_commands(seed as u64, 150, p.size(), 130 * RES);
+            (p, cmds)
+        }
     };
     println!(
         "machine: {} logical cpus, {} {}",
@@ -51,16 +60,11 @@ fn main() {
     );
     println!(
         "scene: seed {seed}, generator v{GENERATOR_VERSION}, cell {:.1} cm, {} chunks, {} commands, {ticks} ticks",
-        papinvox_core::voxel_size_m() * 100.0,
+        VOXEL_M * 100.0,
         params.chunks.x * params.chunks.y * params.chunks.z,
         cmds.len()
     );
     let mut digests = vec![];
-    if !acceptance && args.iter().any(|a| a == "--prepare-trees") {
-        let start = Instant::now();
-        papinvox_core::flora::prepare_far_trees(res);
-        println!("Distant tree preparation: {:?}", start.elapsed());
-    }
     for run in 0..runs {
         let t = Instant::now();
         let world = generate_world(&params);
@@ -182,7 +186,7 @@ fn checkpoint_check(params: &GenParams, cmds: &[TimedCommand], at: u64, ticks: u
     // a little differently)
     let world_same = sim.world.content_hash() == back.world.content_hash();
     let water_same = sim.water.state_hash() == back.water.state_hash();
-    let gap = sim.bodies.iter().zip(&back.bodies).map(|(a, b)| (a.com_world() - b.com_world()).length() * papinvox_core::body::cell_m()).fold(0f32, f32::max);
+    let gap = sim.bodies.iter().zip(&back.bodies).map(|(a, b)| (a.com_world() - b.com_world()).length() * VOXEL_M).fold(0f32, f32::max);
     let bodies_ok = sim.bodies.len() == back.bodies.len() && sim.bodies.iter().zip(&back.bodies).all(|(a, b)| a.id == b.id) && gap <= 0.1;
     // F9 in the running session: load the same file over the world as it is
     // now (its unchanged chunks move into the loaded world)

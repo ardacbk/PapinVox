@@ -43,14 +43,14 @@ impl Engine {
     pub fn enable_sculpting(&mut self) {
         self.controls.sculpting = true;
         self.controls.cube_brush = false;
-        self.controls.brush = 7 * res();
+        self.controls.brush = 7 * RES;
         self.field.pins = [Tool::Sculpt, Tool::Earth, Tool::Axe, Tool::Glow, Tool::Water, Tool::Grove, Tool::Bridge, Tool::Skiff, Tool::Lantern].map(Some);
         self.equip_tool(Tool::Sculpt);
         self.field.previous = Tool::Earth;
     }
 
     pub(in crate::engine) fn sculpt_radius(&self) -> i32 {
-        self.controls.brush.clamp(res(), 8 * res())
+        self.controls.brush.clamp(RES, 8 * RES)
     }
 
     pub(in crate::engine) fn sculpt_target(&self, cut: bool) -> Option<(IVec3, IVec3)> {
@@ -58,7 +58,7 @@ impl Engine {
         let at = self.patch_below(h.cell).or_else(|| cut.then_some(h.cell))?;
         if !cut && (self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight)) {
             let mut lip = at;
-            for _ in 0..=40 * res() {
+            for _ in 0..=40 * RES {
                 if lip.y <= 0 {
                     return None;
                 }
@@ -276,7 +276,7 @@ impl Engine {
         let (eye, f) = (self.camera.pos, self.camera.forward());
         let own = |p: Vec3| pen.trail.iter().any(|t| t.distance_squared(p) < (1.6 * r).powi(2));
         let first = self.pick_unblocked()?;
-        let range = depth + (6. * r).max(30. * res() as f32);
+        let range = depth + (6. * r).max(30. * RES as f32);
         let mut t = first.t;
         let mut hit = Some(first.cell);
         if own(first.cell.as_vec3()) {

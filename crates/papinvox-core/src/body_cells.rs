@@ -1,6 +1,6 @@
 //! The cells of a rigid body: 8³ bricks over its box, the empty ones not
-//! stored. A felled tree's box is mostly air (a plane tree at 2.5 cm: 22
-//! million cells in the box, a tenth of them wood and leaves).
+//! stored. A felled tree's box is mostly air (a tenth of a plane tree's
+//! box is wood and leaves).
 
 use crate::world::{MaterialId, AIR};
 use glam::IVec3;

@@ -11,7 +11,7 @@ categories.workspace = true
 readme = "README.md"
 
 [dependencies]
-papinvox-core = { path = "../papinvox-core", version = "0.1.0" }
+papinvox-core = { path = "../papinvox-core", version = "0.2.0" }
 glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true

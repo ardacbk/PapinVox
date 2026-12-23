@@ -46,7 +46,7 @@ impl Engine {
             up: 0.5 * cpm,
             count: 14,
             kind: Kind::Debris,
-            size: (res() / 4).max(1) as u32,
+            size: (RES / 4) as u32,
             material: self.site_material(hook),
             life: (0.25, 0.8),
         });
@@ -54,13 +54,12 @@ impl Engine {
 
     /// The controller still sweeps the player against terrain and bodies.
     /// Aim above the latch so the last part of the pull clears the lip.
-    pub(in crate::engine) fn climbing_velocity(&mut self) -> Option<Vec3> {
+    pub(in crate::engine) fn climbing_velocity(&mut self, p: &Player) -> Option<Vec3> {
         let hook = self.field.hook?;
         if self.sim.tick < self.field.lands {
             return None;
         }
         let cpm = Self::cells_per_metre();
-        let p = self.player.as_ref()?;
         let delta = hook.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 0.28 * cpm - p.pos;
         let d = delta.length() / cpm;
         let elapsed = self.sim.tick.saturating_sub(self.field.swing.unwrap_or(0));
@@ -121,7 +120,7 @@ impl Engine {
             self.status = "Set a return point first".into();
             return;
         };
-        let pl = Player::new(dest.pos - Vec3::Y * eye_height());
+        let pl = Player::new(dest.pos - Vec3::Y * EYE);
         let world = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
         let (min, max) = pl.body_box();
         let occupied = self.sim.bodies.iter().any(|b| {

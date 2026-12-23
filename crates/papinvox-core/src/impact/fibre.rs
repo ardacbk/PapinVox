@@ -120,22 +120,13 @@ pub(super) fn bound(centre: Vec3, crush: f32, long: usize, a: &mut IVec3, b: &mu
     }
 }
 
-pub(super) fn split(
-    get: impl Fn(IVec3) -> MaterialId,
-    centre: Vec3,
-    d: &Damage,
-    seed: u32,
-    lo: IVec3,
-    hi: IVec3,
-    direction: Option<usize>,
-) -> Vec<(IVec3, MaterialId)> {
+pub(super) fn split(region: &front::Region, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3, long: usize) -> Vec<(IVec3, MaterialId)> {
     let reach = d.crack.max(d.crush * 1.5);
     let mut a = (centre - reach).floor().as_ivec3().max(lo);
     let mut b = (centre + reach).ceil().as_ivec3().min(hi);
     if a.cmpgt(b).any() {
         return vec![];
     }
-    let long = direction.unwrap_or_else(|| grain(&get, centre, a, b));
     let (mut across, mut depth) = ((long + 1) % 3, (long + 2) % 3);
     if d.axis[across].abs() > d.axis[depth].abs() {
         std::mem::swap(&mut depth, &mut across);
@@ -143,7 +134,7 @@ pub(super) fn split(
     bound(centre, d.crush, long, &mut a, &mut b);
     let seeds = [seed ^ 0xc052, seed ^ 0x19e2];
     let cuts = seeds.map(|s| paths(d, s));
-    let transverse = if direction.is_some() { (1. - d.axis[long].powi(2)).max(0.).sqrt() } else { 0. };
+    let transverse = (1. - d.axis[long].powi(2)).max(0.).sqrt();
     let tips = [0, 1].map(|i| tear(&cuts[i], d.crush, transverse, seeds[i]));
     let mut out = vec![];
     for z in a.z..=b.z {
@@ -160,21 +151,16 @@ pub(super) fn split(
                 if !candidate && !split {
                     continue;
                 }
-                let m = get(c);
-                let g = toughness(m);
-                if !g.is_finite() {
+                let m = region.get(c);
+                if m == AIR {
                     continue;
                 }
-                let r = d.crush * (d.toughness / g).cbrt().min(1.25);
-                let gone = if fracture(m) == Fracture::Splinter {
-                    // Fibre ends vary independently on the entry and exit
-                    // sides. Longer fibres pull free at a different depth.
-                    let h = hash3(seed, IVec3::new(c[across], c[depth], side as i32));
-                    let stretch = 0.55 + 1.01 * unit(h);
-                    split || cross2 + (t / stretch).powi(2) <= r * r
-                } else {
-                    off.length_squared() <= r * r
-                };
+                let r = d.crush * (d.toughness / toughness(m)).cbrt().min(1.25);
+                // Fibre ends vary independently on the entry and exit
+                // sides. Longer fibres pull free at a different depth.
+                let h = hash3(seed, IVec3::new(c[across], c[depth], side as i32));
+                let stretch = 0.55 + 1.01 * unit(h);
+                let gone = split || cross2 + (t / stretch).powi(2) <= r * r;
                 if gone {
                     out.push((c, m));
                 }

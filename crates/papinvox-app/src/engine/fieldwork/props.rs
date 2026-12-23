@@ -6,9 +6,8 @@ use glam::{Mat3, Quat};
 type Pose = (Vec3, Quat);
 const BASE_ID: u64 = u64::MAX - 256;
 
-fn scale(n: i32) -> i32 {
-    (n * res() + 2) / 4
-}
+/// The tool models are laid out in units of 2.5 cm.
+const UNIT: i32 = RES / 4;
 
 fn model(tool: Tool, out: bool) -> Vec<VoxelBody> {
     if matches!(tool, Tool::Hook | Tool::Rope) {
@@ -17,15 +16,12 @@ fn model(tool: Tool, out: bool) -> Vec<VoxelBody> {
         let solid = |(i, p): (usize, Prefab)| VoxelBody::from_local(first + i as u64, p.size, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY);
         return line::kit(tool, out).into_iter().enumerate().map(solid).collect();
     }
-    // Author in 2.5 cm units and snap to the active grid. Retain thin
-    // details even on a 10 cm grid.
     let mut parts = Vec::new();
     let mut make = |size: [i32; 3], shapes: &[([i32; 3], [i32; 3], MaterialId)]| {
-        let dims = IVec3::from(size.map(scale)).max(IVec3::ONE);
+        let dims = IVec3::from(size) * UNIT;
         let mut p = Prefab::new(dims);
         for &(lo, hi, mat) in shapes {
-            let a = IVec3::from(lo.map(scale)).min(dims - IVec3::ONE);
-            p.fill_box(a, IVec3::from(hi.map(scale)).max(a + IVec3::ONE), mat);
+            p.fill_box(IVec3::from(lo) * UNIT, IVec3::from(hi) * UNIT, mat);
         }
         let id = BASE_ID + tool as u64 * 4 + parts.len() as u64;
         parts.push(VoxelBody::from_local(id, dims, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY));
@@ -107,7 +103,7 @@ fn model(tool: Tool, out: bool) -> Vec<VoxelBody> {
             }
         }
         Tool::Glow => {
-            let p = Engine::glowstone_plan((res() / 4).max(1));
+            let p = Engine::glowstone_plan(RES / 4);
             let id = BASE_ID + tool as u64 * 4;
             parts.push(VoxelBody::from_local(id, p.size, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY));
         }
@@ -260,7 +256,7 @@ impl Engine {
                 }
             }
             Tool::Glow => {
-                let radius = (res() / 4).max(1) as f32 * 0.1 / res() as f32;
+                let radius = (RES / 4) as f32 * 0.1 / RES as f32;
                 let center = hand * (radius / 0.025).max(1.) - Vec3::Y * (swing * 0.09);
                 held(center, Quat::from_euler(glam::EulerRot::YXZ, 0.4 + sway * 2., 0.2, -0.08), Vec3::new(3.5, 3.5, 3.5) * radius);
             }
@@ -292,7 +288,7 @@ impl Engine {
             if self.site_material(p) != ids::WATER {
                 continue;
             }
-            for _ in 0..5 * res() {
+            for _ in 0..5 * RES {
                 if self.site_material(p) != ids::WATER {
                     break;
                 }

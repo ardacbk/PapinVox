@@ -14,7 +14,7 @@
 //! two runs share, the source the fresh cut and the sink whatever stands by
 //! itself. The flow stops as soon as it shows that the bond holds.
 
-use super::{carries, column_anchored_low, is_foliage, CellSet, ColumnMemo, NEIGH};
+use super::{carries, column_anchored, is_foliage, CellSet, ColumnMemo, FLOOR, NEIGH};
 use crate::fasthash::FastMap;
 use crate::field::terrain;
 use crate::world::{cell_index_in_brick, MaterialId, Voxel, World, AIR};
@@ -40,7 +40,7 @@ impl Felled {
             let face: Vec<IVec3> = cells().map(|c| c + d).filter(|c| !gone.contains(c) && wood(world.material(*c))).collect();
             // the last blow takes out a sliver of a notch cut before: the
             // trunk is whole again a little further on
-            let sections: Vec<Vec<IVec3>> = (0..=6).map(|k| section(world, face.iter().map(|&c| c + d * k * crate::res()), axis)).collect();
+            let sections: Vec<Vec<IVec3>> = (0..=6).map(|k| section(world, face.iter().map(|&c| c + d * k * crate::RES), axis)).collect();
             let most = sections.iter().map(Vec::len).max().unwrap_or(0);
             sections.into_iter().find(|s| 10 * s.len() >= 9 * most).unwrap_or_default()
         };
@@ -64,7 +64,7 @@ fn section(world: &World, seeds: impl Iterator<Item = IVec3>, axis: usize) -> Ve
         next += 1;
         for d in NEIGH {
             let q = c + d;
-            if d[axis] == 0 && (q - first).abs().max_element() <= 15 * crate::res() && wood(world.material(q)) && seen.insert(q) {
+            if d[axis] == 0 && (q - first).abs().max_element() <= 15 * crate::RES && wood(world.material(q)) && seen.insert(q) {
                 found.push(q);
             }
         }
@@ -201,7 +201,7 @@ impl Bond {
 
     /// The edges of the next run. A run that stands by itself is no node: the
     /// faces towards it lead to the sink.
-    fn flood(&mut self, world: &World, anchor_y: i32, memo: &mut ColumnMemo) {
+    fn flood(&mut self, world: &World, memo: &mut ColumnMemo) {
         let i = self.next;
         self.next += 1;
         let (start, len) = self.runs[i];
@@ -230,7 +230,7 @@ impl Bond {
                     continue;
                 }
                 let known = self.at.get(&q).copied();
-                let stands = |memo: &mut ColumnMemo, low: &mut i32| terrain(m) || q.y <= anchor_y || column_anchored_low(world, q, anchor_y, memo, low);
+                let stands = |memo: &mut ColumnMemo, low: &mut i32| terrain(m) || q.y <= FLOOR || column_anchored(world, q, memo, low);
                 let mut low = q.y;
                 if known.is_none() && (self.runs.len() >= REACH || stands(memo, &mut low)) {
                     self.sink[i] += 1;
@@ -430,11 +430,11 @@ impl Bond {
         }
     }
 
-    pub(super) fn step(&mut self, world: &World, anchor_y: i32, memo: &mut ColumnMemo) -> Verdict {
+    pub(super) fn step(&mut self, world: &World, memo: &mut ColumnMemo) -> Verdict {
         match self.stage {
             Stage::Flood if self.runs.is_empty() => Verdict::Held,
             Stage::Flood if self.next < self.runs.len() => {
-                self.flood(world, anchor_y, memo);
+                self.flood(world, memo);
                 Verdict::Working(1)
             }
             Stage::Flood => {
@@ -490,16 +490,16 @@ mod tests {
         let gap = EditBox(IVec3::new(10, 10, 10), IVec3::new(16, 12, 16));
         w.fill_box(gap.0, gap.1, AIR);
         let removed: Vec<(IVec3, u32)> = (gap.0.z..gap.1.z).flat_map(|z| (gap.0.y..gap.1.y).map(move |y| (IVec3::new(10, y, z), 6))).collect();
-        let mut job = SupportJob::new(&removed, vec![], 100_000);
+        let mut job = SupportJob::new(&removed, vec![]);
         job.felled = Some(Felled::new(&w, &removed, 1, IVec3::X * 64));
-        let mut small = SupportJob::new(&removed, vec![], 100_000);
+        let mut small = SupportJob::new(&removed, vec![]);
         small.felled = job.felled.clone();
         while !job.done() {
-            job.run(&w, 0, 1_000_000);
+            job.run(&w, 1_000_000);
         }
         // the same in small steps, as it is spread over ticks
         while !small.done() {
-            small.run(&w, 0, 3);
+            small.run(&w, 3);
         }
         let parts = job.take_parts();
         assert_eq!(parts, small.take_parts());

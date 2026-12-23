@@ -1,0 +1,187 @@
+//! Regional snow follows the world clock. The cover is independent of the
+//! number of flakes drawn, so a slow frame never delays a thaw.
+
+use glam::Vec3;
+use papinvox_core::effects::{Emitter, Kind};
+use papinvox_core::gen::Scene;
+
+use crate::Engine;
+
+/// The snow of Silver Vale's cold belt, and a shower to try anywhere: call
+/// [`Weather::frame`] every frame.
+#[derive(Default)]
+pub struct Weather {
+    mode: Mode,
+    cost: f32,
+    remainder: f32,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Mode {
+    #[default]
+    Regional,
+    Shower {
+        start: u64,
+        offset: f32,
+    },
+    Thaw {
+        start: u64,
+        offset: f32,
+        cover: f32,
+    },
+}
+
+fn ease(t: f32) -> f32 {
+    let u = t.clamp(0., 1.);
+    u * u * (3. - 2. * u)
+}
+
+/// How cold it is at a place (metres), 0..=1: snow falls and lies where it
+/// is. The same field as `cold_belt` in light.wgsl.
+pub fn cold(x: f32, z: f32) -> f32 {
+    let s = ((x - 40.) * 0.038 + 0.32 * (z * 0.052).sin() + 0.12 * (z * 0.18).sin()).sin();
+    ease((s + 0.19) / 0.51)
+}
+
+impl Mode {
+    /// Precipitation, accumulated cover and climate offset.
+    fn sample(self, tick: u64, regional: bool) -> [f32; 3] {
+        let elapsed = |start| tick.saturating_sub(start) as f32 / 60.;
+        match self {
+            Self::Regional if regional => {
+                let t = (tick % (150 * 60)) as f32 / 60.;
+                let flakes = ease(t / 5.) * ease((55. - t) / 12.);
+                let cover = ease(t / 47.) * ease((120. - t) / 52.);
+                [flakes, cover, 0.]
+            }
+            Self::Regional => [0.; 3],
+            Self::Shower { start, offset } => {
+                let t = elapsed(start);
+                [ease((t + 0.5) / 2.) * ease((23. - t) / 4.), ease(t / 18.) * ease((45. - t) / 16.), offset]
+            }
+            Self::Thaw { start, offset, cover } => [0., cover * ease(1. - elapsed(start) / 10.), offset],
+        }
+    }
+}
+
+impl Weather {
+    /// From regional weather to a local shower, a thaw and back.
+    pub fn cycle(&mut self, e: &mut Engine) {
+        self.mode = match self.mode {
+            Mode::Regional => {
+                e.status = e.ui_text("Local snow test   F12 to thaw").into();
+                Mode::Shower { start: e.sim.tick, offset: e.camera.pos.x / Engine::cells_per_metre() - 80. }
+            }
+            Mode::Shower { offset, .. } => {
+                e.status = e.ui_text("Thaw   F12 for regional weather").into();
+                Mode::Thaw { start: e.sim.tick, offset, cover: e.settings.snow[0] }
+            }
+            Mode::Thaw { .. } => {
+                e.status = e.ui_text("Regional weather").into();
+                Mode::Regional
+            }
+        };
+    }
+
+    fn restore_region(&mut self, tick: u64) {
+        let over = match self.mode {
+            Mode::Regional => false,
+            Mode::Shower { start, .. } => tick.saturating_sub(start) >= 45 * 60,
+            Mode::Thaw { start, .. } => tick.saturating_sub(start) >= 10 * 60,
+        };
+        if over {
+            self.mode = Mode::Regional;
+            self.remainder = 0.;
+        }
+    }
+
+    fn budget(&mut self, dt: f32, amount: f32) -> u32 {
+        if dt <= 0. {
+            return 0;
+        }
+        self.cost += (dt - self.cost) * (dt * 3.).min(1.);
+        // 1100 flakes/s on a fast display, 180/s under pressure. Bound
+        // catch-up too, so a stall cannot produce a burst of particles.
+        let rate = 1100. - 920. * ease((self.cost - 0.016) / 0.018);
+        self.remainder += amount * rate * dt.min(0.04);
+        let n = self.remainder.floor();
+        self.remainder -= n;
+        n as u32
+    }
+
+    /// Set the snow cover and let the flakes of this frame fall.
+    pub fn frame(&mut self, e: &mut Engine) {
+        self.restore_region(e.sim.tick);
+        let m = Engine::cells_per_metre();
+        let eye = e.camera.pos / m;
+        let [fall, cover, offset] = self.mode.sample(e.sim.tick, e.origin.scene == Scene::Vale);
+        let local = fall * cold(eye.x - offset, eye.z);
+        e.settings.snow = [cover, local, offset];
+        let n = self.budget(e.settings.dt, local);
+        if n == 0 {
+            return;
+        }
+        let wind = e.settings.wind.clamp_length_max(2.) * 0.34;
+        let drift = Vec3::new(wind.x, 0., wind.y);
+        e.effects.emit(Emitter {
+            kind: Kind::Snow,
+            count: n,
+            // Bias the small simulation volume toward the view. Keep
+            // enough behind the eye for quick turns.
+            pos: (eye + e.camera.forward() * 2.3 + Vec3::Y * 2.8 - drift * 1.5) * m,
+            spread: Vec3::new(6., 4.5, 6.) * m,
+            vel: (drift - Vec3::Y * 1.42) * m,
+            jitter: 0.29 * m,
+            up: 0.,
+            ring: 0.,
+            size: (m * 0.026).round() as u32,
+            material: 0,
+            life: (2.5, 6.5),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn snowfall_stops_before_the_ground_thaws() {
+        let at = |s: u64| Mode::Regional.sample(60 * s, true);
+        assert_eq!(at(0), [0.; 3]);
+        assert!(at(17)[0] > 0.9 && at(17)[1] < 0.5);
+        assert_eq!(at(60), [0., 1., 0.]);
+        assert!(at(90)[1] > 0. && at(90)[1] < 1.);
+        assert_eq!(at(120), [0.; 3]);
+        assert_eq!(at(177), at(27));
+        assert_eq!(Mode::Regional.sample(600, false), [0.; 3]);
+        assert_eq!(cold(17.4, 28.), 0.);
+        assert_eq!(cold(58., 28.), 1.);
+        for x in -300..300 {
+            assert!((cold(x as f32, 15.) - cold(x as f32 + 0.1, 15.)).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn local_test_returns_to_regional_weather() {
+        let mut w = Weather { mode: Mode::Shower { start: 120, offset: 15. }, ..Default::default() };
+        w.restore_region(46 * 60);
+        assert!(matches!(w.mode, Mode::Shower { .. }));
+        w.restore_region(47 * 60);
+        assert!(matches!(w.mode, Mode::Regional));
+        w.mode = Mode::Thaw { start: 10, offset: 2., cover: 0.73 };
+        assert_eq!(w.mode.sample(10, false)[1], 0.73);
+        w.restore_region(610);
+        assert!(matches!(w.mode, Mode::Regional));
+    }
+
+    #[test]
+    fn slow_frames_shed_flakes_and_pause_emits_none() {
+        let mut w = Weather::default();
+        let mut count = |fps| (0..fps).map(|_| w.budget(1. / fps as f32, 1.)).sum::<u32>();
+        let fast = count(90);
+        count(24);
+        let slow = count(24);
+        assert!(fast > 1050 && slow < 210);
+        assert_eq!(w.budget(0., 1.), 0);
+    }
+}

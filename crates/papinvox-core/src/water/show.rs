@@ -3,10 +3,13 @@
 //! whose display does change, so this part of a step is read-only and
 //! can be done for many cells at a time.
 
-use super::{Geo, WChunk, Water, FULL, LEVEL, MIN_SPREAD, UNIT, UNKNOWN};
+use super::{Geo, WChunk, Water, FULL, LEVEL, MIN_SPREAD, SIDE, UNIT, UNKNOWN};
 use crate::fasthash::FastMap;
 use glam::IVec3;
 use std::cell::Cell;
+
+/// The volume of one row of solid cells over a whole water cell.
+const ROW: u16 = FULL / SIDE as u16;
 
 /// A value, or the cell whose geometry has to be worked out first.
 pub(super) type Known<T> = Result<T, IVec3>;
@@ -44,14 +47,55 @@ pub(super) struct Side {
 pub(super) enum Shown {
     /// On its way down: drawn as a falling section.
     Falling,
-    Still {
-        /// The mark kept of what was written last.
-        code: u32,
-        /// The level at the four corners, where the surface slopes.
-        slope: Option<[i32; 4]>,
-        /// Rows of cells in the lower and the upper half otherwise.
-        rows: (i32, i32),
-    },
+    /// At rest or spreading (see [`Still`]).
+    Still(Still),
+}
+
+/// How water at rest stands in a cell, in one number: that number is kept
+/// to tell whether the cell has to be drawn anew, so nothing that is drawn
+/// may depend on anything it does not hold.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Still(pub(super) u32);
+
+impl Still {
+    const SLOPE: u32 = 1 << 28;
+    /// Corner levels are seven bits each, from so many rows under the cell.
+    const UNDER: i32 = 40;
+
+    /// So many rows of cells in the lower and in the upper half.
+    fn flat((lower, upper): (i32, i32)) -> Self {
+        Self(lower as u32 | (upper as u32) << 8)
+    }
+
+    /// A slope through the level at the four corners, in rows over the
+    /// bottom of the cell.
+    fn slope(corners: [i32; 4]) -> Self {
+        Self(corners.iter().fold(Self::SLOPE >> 28, |code, &rows| code << 7 | (rows + Self::UNDER).clamp(0, 127) as u32))
+    }
+
+    /// How many rows of the upper or the lower half are water, by the
+    /// column (x, z) of the cell.
+    pub(super) fn rows(self) -> impl Fn(bool, i32, i32) -> i32 {
+        const N: i32 = SIDE;
+        const HALF: i32 = SIDE / 2;
+        let mut tall = [0; (N * N) as usize];
+        let sloped = self.0 & Self::SLOPE != 0;
+        if sloped {
+            let c = [21, 14, 7, 0].map(|bits| (self.0 >> bits & 127) as i32 - Self::UNDER);
+            for (z, x) in (0..N).flat_map(|z| (0..N).map(move |x| (z, x))) {
+                let (u, v) = (2 * x + 1, 2 * z + 1);
+                let h = c[0] * (2 * N - u) * (2 * N - v) + c[1] * u * (2 * N - v) + c[2] * (2 * N - u) * v + c[3] * u * v;
+                tall[(z * N + x) as usize] = (h + 2 * N * N).div_euclid(4 * N * N);
+            }
+        }
+        move |upper, x, z| {
+            if sloped {
+                (tall[(z * N + x) as usize] - if upper { HALF } else { 0 }).clamp(0, HALF)
+            } else {
+                (self.0 >> if upper { 8 } else { 0 } & 0xff) as i32
+            }
+        }
+    }
 }
 
 /// A chunk asked for and what was there.
@@ -59,14 +103,13 @@ type Seen<'a> = (IVec3, Option<&'a WChunk>);
 
 pub(super) struct Reader<'a> {
     water: &'a Water,
-    res: i32,
     /// The chunks asked for last (see `chunks`): `None` for one not there.
     recent: [Cell<Option<Seen<'a>>>; 4],
 }
 
 impl<'a> Reader<'a> {
     pub(super) fn new(water: &'a Water) -> Self {
-        Self { water, res: crate::res(), recent: Default::default() }
+        Self { water, recent: Default::default() }
     }
 
     #[inline]
@@ -113,20 +156,15 @@ impl<'a> Reader<'a> {
         let (a, b) = if d[axis] > 0 { (w, w + d) } else { (w + d, w) };
         let ga = self.geo(a)?;
         let open = ga.face[axis];
-        if open > 0 && self.water.coupled && self.res > 1 {
+        if open > 0 {
             let gb = self.geo(b)?;
-            let face = b[axis] * (2 * self.res);
+            let face = b[axis] * SIDE;
             let passages = &self.water.passages;
             if (ga.partial && passages.get(&a).is_some_and(|c| c.hi[axis] < face)) || (gb.partial && passages.get(&b).is_some_and(|c| c.lo[axis] > face)) {
                 return Ok(0);
             }
         }
         Ok(open)
-    }
-
-    /// As [`Water::falls`].
-    fn falls(&self, c: IVec3) -> Known<bool> {
-        Ok(self.vol(c) > 0 && self.face(c, IVec3::NEG_Y)? > 0 && 2 * self.vol(c - IVec3::Y) < self.cap(c - IVec3::Y)?)
     }
 
     /// As [`Water::level`].
@@ -164,11 +202,11 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    /// Less than this in `w` does not spread sideways. From rule 16 water
-    /// lying on a floor spreads no thinner than the one row of cells that
-    /// shows it: a puddle stays where it can be seen.
+    /// Less than this in `w` does not spread sideways. Water lying on a
+    /// floor spreads no thinner than the one row of cells that shows it: a
+    /// puddle stays where it can be seen.
     fn thin(&self, w: IVec3) -> Known<u16> {
-        Ok(if self.water.drops && self.cap(w - IVec3::Y)? == 0 { FULL / (2 * self.res as u16) } else { MIN_SPREAD })
+        Ok(if self.cap(w - IVec3::Y)? == 0 { ROW } else { MIN_SPREAD })
     }
 
     /// The face of `a` towards `d`, or `None` for one that is closed or
@@ -178,7 +216,7 @@ impl<'a> Reader<'a> {
         let k = self.face(a, d)? as i32;
         let (va, vb) = (self.vol(a), self.vol(b));
         // (the floor under a cell is looked at only for water this thin)
-        let thinnest = MIN_SPREAD.max(FULL / (2 * self.res as u16));
+        let thinnest = MIN_SPREAD.max(ROW);
         let (ta, tb) = (if va < thinnest { self.thin(a)? } else { 0 }, if vb < thinnest { self.thin(b)? } else { 0 });
         if k == 0 || (va < ta && vb < tb) {
             return Ok(None);
@@ -237,7 +275,7 @@ impl<'a> Reader<'a> {
             return Ok(None);
         }
         let cap = i32::from(self.cap(top)?);
-        let n = 2 * self.res;
+        let n = SIDE;
         Ok((cap > 0).then(|| (top.y * n * 16) + i32::from(self.vol(top)).min(cap) * n * 16 / cap))
     }
 
@@ -309,24 +347,17 @@ impl<'a> Reader<'a> {
         // each layer of open sub-cells shows a flat surface at its fill
         // height (rounded to whole cell rows), so a slowly sinking surface
         // does not break up into stripes of full and empty sub-cells
-        let r = self.res;
         let g = self.geo(w)?;
         let v = self.vol(w) as i32;
         let (lo_cap, hi_cap) = (g.lo as i32 * UNIT as i32, g.hi as i32 * UNIT as i32);
-        let rows = |amount: i32, cap: i32| if cap == 0 { 0 } else { (amount.clamp(0, cap) * 2 * r + cap) / (2 * cap) };
-        // (only while it does run down: what stands on a ledge is drawn)
-        let falling = water.strands && g.cap() > 0 && water.flow.get(&w).is_some_and(|f| f.y < 0) && self.falls(w)?;
-        // (water on its way down is drawn as drops, see `effects`)
-        let rows = if falling { (0, 0) } else { (rows(v, lo_cap), rows(v - lo_cap, hi_cap)) };
-        // From rule 16 the surface is one slope through the levels of
+        let rows = |amount: i32, cap: i32| if cap == 0 { 0 } else { (amount.clamp(0, cap) * SIDE + cap) / (2 * cap) };
+        let rows = (rows(v, lo_cap), rows(v - lo_cap, hi_cap));
+        // Over open ground the surface is one slope through the levels of
         // the columns around a cell and not a flat step in each.
-        let slope = if water.drops && !falling && g.lo == 4 && g.hi == 4 { self.corners(w, memo)? } else { None };
-        let n = 2 * r;
-        let code = match slope {
-            // (a mark over four heights of five bits)
-            Some(c) => c.iter().fold(1 << 11, |code, &l| (code << 5) | (((l + 8).div_euclid(16) - w.y * n).clamp(-1, n + 1) + 1) as u32),
-            None => rows.0 as u32 | (rows.1 as u32) << 8,
-        };
-        Ok(Shown::Still { code, slope, rows })
+        let slope = if g.lo == 4 && g.hi == 4 { self.corners(w, memo)? } else { None };
+        Ok(Shown::Still(match slope {
+            Some(corners) => Still::slope(corners.map(|level| (level + 8).div_euclid(16) - w.y * SIDE)),
+            None => Still::flat(rows),
+        }))
     }
 }

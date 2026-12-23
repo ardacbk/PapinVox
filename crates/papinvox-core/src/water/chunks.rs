@@ -106,10 +106,6 @@ impl Chunks {
     pub(crate) fn values(&self) -> impl Iterator<Item = &WChunk> {
         self.slab.iter()
     }
-
-    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut WChunk> {
-        self.slab.iter_mut()
-    }
 }
 
 impl std::ops::Index<&IVec3> for Chunks {

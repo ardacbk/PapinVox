@@ -275,8 +275,8 @@ mod tests {
 
     #[test]
     fn crown_masks_match_cell_distances_at_faces_and_reach_limit() {
-        let mut world = World::with_chunks(IVec3::ONE);
-        world.fill_box(IVec3::new(0, 4, 3), IVec3::new(32, 20, 26), LEAVES);
+        let mut world = World::with_chunks(IVec3::new(7, 1, 1));
+        world.fill_box(IVec3::new(0, 4, 3), IVec3::new(200, 20, 26), LEAVES);
         let start = IVec3::new(12, 4, 10);
         let trunk = start - IVec3::Y;
         let other = IVec3::new(13, 20, 11);

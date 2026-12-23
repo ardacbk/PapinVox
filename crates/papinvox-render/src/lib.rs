@@ -8,6 +8,7 @@ use papinvox_core::material::catalog;
 use papinvox_core::raycast::{GpuGrid, Upload};
 use wgpu::util::DeviceExt;
 
+mod bind;
 mod bloom;
 mod blueprint;
 mod bodies;
@@ -15,15 +16,19 @@ mod camera;
 pub mod effects;
 mod finish;
 mod flames;
+mod frame;
 mod gpu;
 pub mod lights;
 mod lod;
 pub mod looks;
+mod mirror;
 mod palette;
+mod pipelines;
 pub mod probe;
 mod reflect;
 mod renderer;
 mod ripples;
+mod screen;
 mod settings;
 mod sky;
 mod surfaces;
@@ -36,25 +41,33 @@ pub use bodies::{gpu_bodies, with_bvh, GpuBody};
 pub use camera::Camera;
 pub use effects::TerrainChange;
 pub use flames::MAX_FLAMES;
+pub use mirror::UploadStats;
 pub use palette::{material_keys, trace_source};
-pub use renderer::{Renderer, UploadStats};
+pub use renderer::Renderer;
 pub use ripples::{MAX_IMPACTS, RIPPLE_N};
 pub use settings::{FrameSettings, Highlight};
 pub use sky::{key_light, sun_at, DEFAULT_HOUR};
 pub use timer::PassTimes;
 
+use bind::*;
 use gpu::*;
 use lights::*;
+use lod::*;
+use mirror::*;
 use palette::*;
+use pipelines::*;
 use reflect::*;
 use ripples::*;
+use screen::*;
 use taa::*;
 use timer::*;
 
 pub const TRACE_WGSL: &str = concat!(
+    include_str!("shaders/params.wgsl"),
+    "\n",
     include_str!("shaders/trace.wgsl"),
     "\n",
-    include_str!("shaders/air.wgsl"),
+    include_str!("shaders/light.wgsl"),
     "\n",
     include_str!("shaders/flame.wgsl"),
     "\n",
@@ -63,12 +76,21 @@ pub const TRACE_WGSL: &str = concat!(
     include_str!("shaders/glass.wgsl")
 );
 pub const BLIT_WGSL: &str = include_str!("shaders/blit.wgsl");
-pub const PARTICLES_WGSL: &str =
-    concat!(include_str!("shaders/particles.wgsl"), "\n", include_str!("shaders/air.wgsl"), "\n", include_str!("shaders/flame.wgsl"));
-const FLAMES_WGSL: &str = concat!(
+pub const PARTICLES_WGSL: &str = concat!(
+    include_str!("shaders/params.wgsl"),
+    "\n",
     include_str!("shaders/particles.wgsl"),
     "\n",
-    include_str!("shaders/air.wgsl"),
+    include_str!("shaders/light.wgsl"),
+    "\n",
+    include_str!("shaders/flame.wgsl")
+);
+const FLAMES_WGSL: &str = concat!(
+    include_str!("shaders/params.wgsl"),
+    "\n",
+    include_str!("shaders/particles.wgsl"),
+    "\n",
+    include_str!("shaders/light.wgsl"),
     "\n",
     include_str!("shaders/flame.wgsl"),
     "\n",
@@ -83,8 +105,8 @@ const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float
 const SCENE_Z_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const ZBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// The uniforms of the trace shader (`shaders/trace.wgsl` has the same
-/// struct; `shaders/particles.wgsl` a copy).
+/// The uniforms of the passes that draw the world (`shaders/params.wgsl`
+/// has the same struct).
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Default)]
 pub struct Params {
@@ -98,9 +120,10 @@ pub struct Params {
     pub misc: [i32; 4],
     pub selected: [i32; 4],
     pub sel_normal: [i32; 4],
+    /// Size of the traced image in xy, z = frame.
     pub resolution: [u32; 4],
-    /// Hotbar: 9 material ids packed as bytes in x..z, w = selected slot (0xFF = hidden).
-    pub hotbar: [u32; 4],
+    /// Water ripples: the window's corner (texels), a texel's size (cells; 0:
+    /// there are none) and texels across.
     pub ripple: [f32; 4],
     pub jitter: [f32; 4],
     /// Key light (the sun by day, the moon by night): linear RGB, w = how
@@ -125,6 +148,9 @@ pub struct Params {
     /// Low corner of the light grid (grid-local cells, xyz), w = 1 when
     /// there is glass about, plus 2 for polished surfaces.
     pub lights_o: [f32; 4],
+    /// Points of the daylight under cover looked at in this frame: x = which
+    /// of 32 turns, y = 1 when they look for walls again.
+    pub work: [i32; 4],
     /// Coarse levels (`papinvox_core::lod`): x = how many are drawn, y = 1
     /// when the first is the far land in fine cells around the eye, z = the
     /// epoch of the kept densities, w = of the kept places (`surfaces`).
@@ -142,10 +168,15 @@ type CamRows = [[f32; 4]; 4];
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shaders_know_the_voxel_size() {
+        assert!(super::TRACE_WGSL.contains(&format!("const DM: f32 = {:.1};", papinvox_core::RES as f32)));
+    }
+
     /// The WGSL must parse and validate (no GPU needed).
     #[test]
     fn shaders_validate() {
-        let looks = super::looks::compile(super::looks::DEFAULT_LOOKS, &super::material_keys(), 4).unwrap();
+        let looks = super::looks::compile(super::looks::DEFAULT_LOOKS, &super::material_keys()).unwrap();
         let trace = super::trace_source(&looks);
         let effects = format!("{trace}\n{}", super::effects::EFFECTS_WGSL);
         let plan = super::finish::source(&super::blueprint::source(&trace));

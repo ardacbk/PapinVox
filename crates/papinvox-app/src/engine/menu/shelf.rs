@@ -104,7 +104,7 @@ enum Card {
 }
 
 fn path(e: &Engine, index: usize) -> PathBuf {
-    e.saves.plans_dir.clone().unwrap_or_else(|| e.saves.folder().join("plans")).join(format!("res{}-{}.vxp", papinvox_core::res(), index + 1))
+    e.saves.plans_dir.clone().unwrap_or_else(|| e.saves.folder().join("plans")).join(format!("{}.vxp", index + 1))
 }
 
 fn read(path: &Path) -> Result<Arc<Prefab>, String> {
@@ -121,7 +121,7 @@ fn read(path: &Path) -> Result<Arc<Prefab>, String> {
 }
 
 fn metres(size: IVec3) -> String {
-    let d = size.as_vec3() * papinvox_core::voxel_size_m();
+    let d = size.as_vec3() * papinvox_core::VOXEL_M;
     format!("{:.1} x {:.1} x {:.1} m", d.x, d.y, d.z)
 }
 
@@ -326,7 +326,7 @@ mod tests {
         ));
         e.saves.dir = Some(root.clone());
         e.gpu_info.output_size = (1280, 720);
-        let launch = Arc::new(Engine::skiff_plan(1));
+        let launch = Arc::new(Engine::skiff_plan());
         e.clipboard = Some(launch.clone());
         e.open_menu(Page::Box);
         let click = |e: &mut Engine, a| {

@@ -41,7 +41,6 @@ fn luma_w(c: vec3<f32>) -> f32 {
 // Store ray distance in the spare FP16 history channel. A negative tag
 // separates sky from geometry, even at long view distances.
 fn history_depth(d: f32) -> f32 {
-    if (d < 0.0) { return -2.0; } // HUD
     if (d >= 1e20) { return -1.0; }
     return log2(1.0 + d);
 }
@@ -161,7 +160,7 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     // what to show without history: the sample itself, or the samples round
     // this pixel when upscaling
     let fresh = gathered;
-    if (T.jitter.w < 0.5 || d < 0.0) {
+    if (T.jitter.w < 0.5) {
         textureStore(out_tex, o, vec4<f32>(fresh, depth));
         return;
     }

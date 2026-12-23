@@ -3,38 +3,6 @@
 // cubes that sway smoothly in the wind. Hidden where the traced scene is nearer; both sort
 // among themselves with a depth buffer.
 
-struct Params {
-    cam_pos: vec4<f32>,     // xyz grid-local, w = tan(fov/2)
-    cam_fwd: vec4<f32>,     // w = aspect
-    cam_right: vec4<f32>,
-    cam_up: vec4<f32>,
-    sun_dir: vec4<f32>,     // w = time (s)
-    grid_dims: vec4<i32>,
-    misc: vec4<i32>,
-    selected: vec4<i32>,
-    sel_normal: vec4<i32>,
-    resolution: vec4<u32>,  // xy internal resolution, z = frame, w = res
-    hotbar: vec4<u32>,
-    ripple: vec4<f32>,
-    jitter: vec4<f32>,      // xy = sub-pixel offset this frame (pixels, TAA)
-    key_light: vec4<f32>,   // rgb = sun or moon light, w = night 0..1
-    sky_sun: vec4<f32>,
-    lights: vec4<i32>,
-    lights_f: vec4<f32>,
-    snow: vec4<f32>,
-    sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
-    object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
-    object_size: vec4<i32>, // its box, cells
-    lights_o: vec4<f32>,    // xyz = low corner of the light grid (cells)
-};
-
-struct Particle {
-    pos: vec3<f32>,
-    life: f32,
-    vel: vec3<f32>,
-    info: u32,
-};
-
 struct FxParams {
     a: vec4<f32>,
     b: vec4<u32>,
@@ -50,20 +18,20 @@ struct FxParams {
 
 @group(0) @binding(0) var<uniform> P: Params;
 // x = distance to the first opaque surface (the water counts when seen from
-// above), y = distance to the first solid one; -1 = HUD
-@group(0) @binding(1) var scene_depth: texture_2d<f32>;
-@group(0) @binding(2) var<storage, read> particles: array<Particle>;
-@group(0) @binding(3) var<storage, read> alive: array<u32>;
-@group(0) @binding(4) var<storage, read> palette: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read> grass: array<vec4<f32>>;
-@group(0) @binding(6) var<uniform> F: FxParams;
+// above), y = distance to the first solid one
+@group(0) @binding(16) var scene_depth: texture_2d<f32>;
+@group(0) @binding(10) var<storage, read> particles: array<Particle>;
+@group(0) @binding(13) var<storage, read> alive: array<u32>;
+@group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
+@group(0) @binding(15) var<storage, read> grass: array<vec4<f32>>;
+@group(0) @binding(14) var<uniform> F: FxParams;
 // trace.wgsl's lights from glowing cells
 struct Light {
     pos: vec4<f32>,
     col: vec4<f32>,
 };
-@group(0) @binding(7) var<storage, read> lights: array<Light>;
-@group(0) @binding(8) var<storage, read> light_grid: array<u32>;
+@group(0) @binding(25) var<storage, read> lights: array<Light>;
+@group(0) @binding(26) var<storage, read> light_grid: array<u32>;
 
 // Light from the glowing cells nearby, without shadows (blades and specks
 // are too small to need them): every light of the grid cell.
@@ -98,18 +66,6 @@ struct VOut {
 };
 
 const NEAR: f32 = 0.05;
-const K_SPRAY: u32 = 0u;
-const K_FOAM: u32 = 1u;
-const K_BUBBLE: u32 = 2u;
-const K_DEBRIS: u32 = 3u;
-const K_MOTE: u32 = 4u;
-const K_RAIN: u32 = 5u;
-const K_LEAF: u32 = 6u;
-const K_SNOW: u32 = 8u;
-const K_BANK: u32 = 7u;
-const K_SPARK: u32 = 9u;
-const K_STEAM: u32 = 11u;
-const K_PARCEL: u32 = 12u;
 const MAT_DIRT: u32 = 2u;
 const MAT_GRASS: u32 = 3u;
 
@@ -169,8 +125,8 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     }
     if kind == K_SNOW {
         center = p.pos;
-        let dist = length(center - P.cam_pos.xyz) / (10.0 * f32(P.resolution.w));
-        scale *= (0.40 + shade * 0.60) * smoothstep(0.0,0.55,p.life) * smoothstep(0.28,1.15,dist) * min(1.0,0.013 * dist * 10.0 * f32(P.resolution.w) / size);
+        let dist = length(center - P.cam_pos.xyz) / (10.0 * DM);
+        scale *= (0.40 + shade * 0.60) * smoothstep(0.0,0.55,p.life) * smoothstep(0.28,1.15,dist) * min(1.0,0.013 * dist * 10.0 * DM / size);
     }
     if kind == K_LEAF {
         center = p.pos;
@@ -281,7 +237,6 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let bits = u32(abs(g.w));
     let seed = (bitcast<u32>(i32(floor(g.x))) * 73856093u ^ bitcast<u32>(i32(floor(g.z))) * 19349663u) & 0x7FFu;
     let lit = select(1.0, f32((bits >> 11u) & 1u), P.misc.y != 0);
-    let dm = f32(P.resolution.w); // cells per 10 cm
     let h = f32((bits >> 12u) & 255u) / 16.0;
     let root = vec3<f32>(floor(g.x), g.y, floor(g.z));
     // shrink away towards the edge of the grass window
@@ -330,7 +285,7 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     // Translate each run as a rigid box, keeping the faces axis-aligned.
     let t = (f32(y0 + y1) * 0.5) / f32(cells);
     let time = P.sun_dir.w;
-    let wpos = root.xz / dm; // 10 cm units
+    let wpos = root.xz / DM; // 10 cm units
     let wd = P.sway.zw;
     let gust = sin(time * 0.8 - dot(wpos, wd) * 0.05) * 0.5 + 0.5;
     let flutter = sin(time * 2.3 + f32(seed) * 0.37 + wpos.x * 0.21);
@@ -381,17 +336,6 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     return o;
 }
 
-// trace.wgsl's sunlight (or moonlight) and sky fill
-fn sun_light(sun: vec3<f32>) -> vec3<f32> {
-    return P.key_light.rgb;
-}
-
-fn sky_fill(up: f32) -> vec3<f32> {
-    let day = mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
-    let night = mix(vec3<f32>(0.012, 0.015, 0.026), vec3<f32>(0.030, 0.042, 0.080), up);
-    return mix(night, day, 1.0 - P.key_light.w) * (1.0 - 0.3 * P.lights_f.w);
-}
-
 fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let px = vec2<i32>(in.pos.xy);
     let scene = textureLoad(scene_depth, px, 0);
@@ -400,7 +344,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let bubble = in.flags.x > 0.5;
     // bubbles show through the water surface; the rest stops at it
     let limit = select(sd.x, sd.y, bubble);
-    if (sd.x < 0.0 || d > limit + 0.02) { discard; }
+    if (d > limit + 0.02) { discard; }
     if (in.height < 0.0) { return vec4<f32>(in.albedo, 0.0); } // (alpha: see taa.wgsl `quick`)
     let sun = normalize(P.sun_dir.xyz);
     let n = in.normal;
@@ -411,10 +355,10 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     if (blade && scene.z <= -1.0) {
         // Match the ground immediately behind the blade. Where its tip
         // silhouettes against a distant surface, use the root's own shadow.
-        let near = 1.0 - smoothstep(1.0, 4.0, (sd.x - d) / f32(P.resolution.w));
+        let near = 1.0 - smoothstep(1.0, 4.0, (sd.x - d) / DM);
         visibility = mix(visibility, -1.0 - scene.z, near);
     }
-    var light = (sun_light(sun) * ndl * 0.8 * visibility + sky_fill(n.y * 0.5 + 0.5) * 1.3) * sky_amount + glow_light(in.world, n);
+    var light = (sun_light() * ndl * 0.8 * visibility + sky_fill(n.y * 0.5 + 0.5) * 1.3) * sky_amount + glow_light(in.world, n);
     light += vec3<f32>(0.125, 0.115, 0.075) * (1.0 - sky_amount);
     var albedo = in.albedo;
     if (blade) {
@@ -427,14 +371,13 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
         light += vec3<f32>(1.6, 1.8, 0.9) * back * 0.35 * visibility * in.height * sky_amount;
     }
     var col = albedo * light;
-    let dm = f32(max(P.resolution.w, 1u));
     if (bubble && d > sd.x) {
         // seen through the water: fade towards its colour with depth
-        let w = 1.0 - exp(-((d - sd.x) / dm) * 0.12);
+        let w = 1.0 - exp(-((d - sd.x) / DM) * 0.12);
         col = mix(col, vec3<f32>(0.05, 0.16, 0.2) * sky_amount, clamp(w, 0.0, 0.85));
     }
-    let mid_height = (in.world.y + P.cam_pos.y) * 0.05 / dm;
-    let scatter = air_scatter(d * 0.1 / dm, mid_height) * sky_amount;
+    let mid_height = (in.world.y + P.cam_pos.y) * 0.05 / DM;
+    let scatter = air_scatter(d * 0.1 / DM, mid_height) * sky_amount;
     col = mix(col, air_colour((in.world - P.cam_pos.xyz) / max(d, 0.001)), scatter);
     // (a little under 1 for what flies: it leaves no trail, see taa.wgsl)
     return vec4<f32>(col, select(0.98, 1.0, blade));

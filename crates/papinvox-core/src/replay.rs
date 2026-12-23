@@ -1,0 +1,316 @@
+//! The command log as plain text: `tick seq verb fields...`, one command a
+//! line. Checkpoints keep their log in it, and a replay of the same commands
+//! over the same world gives the same digest.
+
+use crate::field::Stroke;
+use crate::flora::Grown;
+use crate::joint::Drive;
+use crate::prefab::Prefab;
+use crate::sim::{Command, Growth, TimedCommand, PUMP_LITRES};
+use crate::world::{EditShape, MaterialId};
+use glam::{IVec3, Vec3};
+use std::collections::HashMap;
+use std::fmt::{Display, Write as _};
+use std::str::{FromStr, SplitWhitespace};
+use std::sync::Arc;
+
+/// Appends fields to a line, a space before each.
+struct Line<'a>(&'a mut String);
+
+impl Line<'_> {
+    fn put(&mut self, v: impl Display) -> &mut Self {
+        write!(self.0, " {v}").expect("a string takes all text");
+        self
+    }
+
+    fn cell(&mut self, p: IVec3) -> &mut Self {
+        self.put(p.x).put(p.y).put(p.z)
+    }
+
+    fn point(&mut self, p: Vec3) -> &mut Self {
+        self.put(p.x).put(p.y).put(p.z)
+    }
+
+    /// Size, number of runs, runs of (count, material).
+    fn prefab(&mut self, p: &Prefab) -> &mut Self {
+        let runs = p.runs();
+        self.cell(p.size).put(runs.len());
+        for (n, m) in runs {
+            self.put(n).put(m);
+        }
+        self
+    }
+}
+
+pub fn write_replay(cmds: &[TimedCommand]) -> String {
+    let mut s = String::from("# voxel-engine replay v1\n");
+    // Placements of one shared template copy the text of the first.
+    let mut encoded: HashMap<*const Prefab, (usize, usize)> = HashMap::new();
+    for c in cmds {
+        write!(s, "{} {}", c.tick, c.seq).expect("a string takes all text");
+        let mut l = Line(&mut s);
+        match &c.cmd {
+            Command::Edit { op_id, shape, material } => {
+                l.put("edit").put(op_id).put(material);
+                match *shape {
+                    EditShape::Cell(p) => l.put("cell").cell(p),
+                    EditShape::Sphere { center, radius } => l.put("sphere").cell(center).put(radius),
+                    EditShape::Box { min, max } => l.put("box").cell(min).cell(max),
+                };
+            }
+            Command::Undo { op_id, target } => {
+                l.put("undo").put(op_id).put(target);
+            }
+            Command::Push { body, at, dir, speed } => {
+                l.put("push").put(body).point(*at).point(*dir).put(speed);
+            }
+            Command::Strike { at, dir, energy } => {
+                l.put("strike").point(*at).point(*dir).put(energy);
+            }
+            Command::Pull { body, at, target, force } => {
+                l.put("pull").put(body).point(*at).point(*target).put(force);
+            }
+            Command::Hold { body, target } => {
+                l.put("hold").put(body).point(*target);
+            }
+            Command::Throw { body, dir, speed } => {
+                l.put("throw").put(body).point(*dir).put(speed);
+            }
+            Command::Object { op_id, at, lift } => {
+                l.put("object").put(op_id).cell(*at).put(*lift as u8);
+            }
+            Command::Explode { op_id, center, radius } => {
+                l.put("explode").put(op_id).cell(*center).put(radius);
+            }
+            Command::Ignite { at } => {
+                l.put("ignite").cell(*at);
+            }
+            Command::Join { kind, a, b, length, axis, strength } => {
+                l.put("join").put(kind).point(*a).point(*b).put(length).point(*axis).put(strength);
+            }
+            Command::Drive { joint, drive } => {
+                l.put("drive").put(joint);
+                match drive {
+                    Drive::Free => l.put("free"),
+                    Drive::Motor { speed, limit } => l.put("motor").put(speed).put(limit),
+                    Drive::Elastic { stiffness, damping } => l.put("elastic").put(stiffness).put(damping),
+                };
+            }
+            Command::Unjoin { joint } => {
+                l.put("unjoin").put(joint);
+            }
+            Command::Stroke { op_id, at, radius, mode } => {
+                l.put("stroke").put(op_id).cell(*at).put(radius).put(mode.name());
+            }
+            Command::Row { body, throttle, turn, brake } => {
+                l.put("row").put(body).put(throttle).put(turn).put(*brake as u8);
+            }
+            Command::Tow { body, hand, length_m } => {
+                l.put("tow").put(body).point(*hand).put(length_m);
+            }
+            Command::Crosscut { body, local } => {
+                l.put("crosscut").put(body).cell(*local);
+            }
+            Command::Hew { body, local, dir, bite } => {
+                l.put("hew").put(body).cell(*local).cell(*dir).put(bite);
+            }
+            Command::Transfer { from, to, litres } => {
+                l.put("transfer").cell(*from).cell(*to).put(litres);
+            }
+            Command::Pump { at, drain, litres } => {
+                l.put(if *drain { "drain" } else { "pour" }).cell(*at);
+                if *litres < PUMP_LITRES {
+                    l.put(litres);
+                }
+            }
+            Command::Focus { at } => {
+                l.put("focus").cell(*at);
+            }
+            Command::SprayWater { from, dir } => {
+                l.put("spray").point(*from).point(*dir);
+            }
+            Command::Grow { op_id, at, from, into } => {
+                l.put("grow").put(op_id).cell(*at).prefab(from);
+                match into {
+                    Growth::Shape { at, prefab } => l.put("shape").cell(*at).prefab(prefab),
+                    Growth::Tree { kind, seed, base, rows } => l.put("tree").put(*kind as u8).put(seed).cell(*base).put(rows[0]).put(rows[1]),
+                };
+            }
+            Command::Stamp { op_id, at, prefab } | Command::Launch { op_id, at, prefab } => {
+                l.put(if matches!(c.cmd, Command::Launch { .. }) { "launch" } else { "stamp" }).put(op_id).cell(*at);
+                let id = Arc::as_ptr(prefab);
+                if let Some(&(lo, hi)) = encoded.get(&id) {
+                    s.extend_from_within(lo..hi);
+                } else {
+                    let start = s.len();
+                    Line(&mut s).prefab(prefab);
+                    encoded.insert(id, (start, s.len()));
+                }
+            }
+        }
+        s.push('\n');
+    }
+    s
+}
+
+/// The fields of one line, read in order.
+struct Fields<'a> {
+    words: SplitWhitespace<'a>,
+    /// Templates read so far: placements of the same one share it again.
+    templates: &'a mut HashMap<(IVec3, Runs), Arc<Prefab>>,
+}
+
+type Runs = Vec<(u32, MaterialId)>;
+
+impl<'a> Fields<'a> {
+    fn word(&mut self, what: &str) -> Result<&'a str, String> {
+        self.words.next().ok_or_else(|| format!("no {what}"))
+    }
+
+    fn get<T: FromStr>(&mut self, what: &str) -> Result<T, String> {
+        let word = self.word(what)?;
+        word.parse().map_err(|_| format!("bad {what} `{word}`"))
+    }
+
+    fn flag(&mut self, what: &str) -> Result<bool, String> {
+        match self.word(what)? {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            word => Err(format!("bad {what} `{word}`")),
+        }
+    }
+
+    fn cell(&mut self, what: &str) -> Result<IVec3, String> {
+        Ok(IVec3::new(self.get(what)?, self.get(what)?, self.get(what)?))
+    }
+
+    fn point(&mut self, what: &str) -> Result<Vec3, String> {
+        let p = Vec3::new(self.get(what)?, self.get(what)?, self.get(what)?);
+        p.is_finite().then_some(p).ok_or_else(|| format!("{what} is not a number"))
+    }
+
+    fn prefab(&mut self) -> Result<Arc<Prefab>, String> {
+        let size = self.cell("prefab size")?;
+        let count: usize = self.get("number of runs")?;
+        // (the count is not trusted with an allocation)
+        let mut runs = Runs::new();
+        for _ in 0..count {
+            runs.push((self.get("run length")?, self.get("run material")?));
+        }
+        let key = (size, runs);
+        if let Some(p) = self.templates.get(&key) {
+            return Ok(p.clone());
+        }
+        let p = Arc::new(Prefab::from_runs(size, &key.1)?);
+        // Only keep keys that cost less than the dense payload.
+        if count < p.cells.len() / 4 {
+            self.templates.insert(key, p.clone());
+        }
+        Ok(p)
+    }
+
+    fn command(&mut self) -> Result<Command, String> {
+        Ok(match self.word("command")? {
+            "edit" => {
+                let (op_id, material) = (self.get("operation")?, self.get("material")?);
+                let shape = match self.word("shape")? {
+                    "cell" => EditShape::Cell(self.cell("cell")?),
+                    "sphere" => EditShape::Sphere { center: self.cell("centre")?, radius: self.get("radius")? },
+                    "box" => EditShape::Box { min: self.cell("corner")?, max: self.cell("corner")? },
+                    other => return Err(format!("unknown shape `{other}`")),
+                };
+                Command::Edit { op_id, shape, material }
+            }
+            "undo" => Command::Undo { op_id: self.get("operation")?, target: self.get("target")? },
+            "push" => Command::Push { body: self.get("body")?, at: self.point("point")?, dir: self.point("direction")?, speed: self.get("speed")? },
+            "strike" => Command::Strike { at: self.point("point")?, dir: self.point("direction")?, energy: self.get("energy")? },
+            "pull" => Command::Pull { body: self.get("body")?, at: self.point("point")?, target: self.point("target")?, force: self.get("force")? },
+            "hold" => Command::Hold { body: self.get("body")?, target: self.point("target")? },
+            "throw" => Command::Throw { body: self.get("body")?, dir: self.point("direction")?, speed: self.get("speed")? },
+            "object" => Command::Object { op_id: self.get("operation")?, at: self.cell("cell")?, lift: self.flag("lift")? },
+            "explode" => Command::Explode { op_id: self.get("operation")?, center: self.cell("centre")?, radius: self.get("radius")? },
+            "ignite" => Command::Ignite { at: self.cell("cell")? },
+            "join" => Command::Join {
+                kind: self.get("joint kind")?,
+                a: self.point("anchor")?,
+                b: self.point("anchor")?,
+                length: self.get("length")?,
+                axis: self.point("axis")?,
+                strength: self.get("strength")?,
+            },
+            "drive" => {
+                let joint = self.get("joint")?;
+                let drive = match self.word("drive")? {
+                    "free" => Drive::Free,
+                    "motor" => Drive::Motor { speed: self.get("speed")?, limit: self.get("limit")? },
+                    "elastic" => Drive::Elastic { stiffness: self.get("stiffness")?, damping: self.get("damping")? },
+                    other => return Err(format!("unknown drive `{other}`")),
+                };
+                Command::Drive { joint, drive }
+            }
+            "unjoin" => Command::Unjoin { joint: self.get("joint")? },
+            "stroke" => Command::Stroke {
+                op_id: self.get("operation")?,
+                at: self.cell("cell")?,
+                radius: self.get("radius")?,
+                mode: Stroke::parse(self.word("tool")?).ok_or("unknown tool")?,
+            },
+            "row" => Command::Row { body: self.get("body")?, throttle: self.get("throttle")?, turn: self.get("steering")?, brake: self.flag("brake")? },
+            "tow" => Command::Tow { body: self.get("body")?, hand: self.point("hand")?, length_m: self.get("length")? },
+            "crosscut" => Command::Crosscut { body: self.get("body")?, local: self.cell("cell")? },
+            "hew" => Command::Hew { body: self.get("body")?, local: self.cell("cell")?, dir: self.cell("direction")?, bite: self.get("bite")? },
+            "transfer" => Command::Transfer { from: self.cell("port")?, to: self.cell("port")?, litres: self.get("volume")? },
+            verb @ ("pour" | "drain") => {
+                let at = self.cell("cell")?;
+                // a full stroke of the pump goes without its volume
+                let litres = if self.at_end() { PUMP_LITRES } else { self.get("volume")? };
+                Command::Pump { at, drain: verb == "drain", litres }
+            }
+            "focus" => Command::Focus { at: self.cell("cell")? },
+            "spray" => Command::SprayWater { from: self.point("point")?, dir: self.point("direction")? },
+            "grow" => {
+                let (op_id, at, from) = (self.get("operation")?, self.cell("cell")?, self.prefab()?);
+                let into = match self.word("growth")? {
+                    "shape" => Growth::Shape { at: self.cell("cell")?, prefab: self.prefab()? },
+                    "tree" => Growth::Tree {
+                        kind: *Grown::ALL.get(self.get::<usize>("tree")?).ok_or("unknown tree")?,
+                        seed: self.get("seed")?,
+                        base: self.cell("base")?,
+                        rows: [self.get("row")?, self.get("row")?],
+                    },
+                    other => return Err(format!("unknown growth `{other}`")),
+                };
+                Command::Grow { op_id, at, from, into }
+            }
+            "stamp" => Command::Stamp { op_id: self.get("operation")?, at: self.cell("cell")?, prefab: self.prefab()? },
+            "launch" => Command::Launch { op_id: self.get("operation")?, at: self.cell("cell")?, prefab: self.prefab()? },
+            other => return Err(format!("unknown command `{other}`")),
+        })
+    }
+
+    fn at_end(&self) -> bool {
+        self.words.clone().next().is_none()
+    }
+
+    fn line(&mut self) -> Result<TimedCommand, String> {
+        let c = TimedCommand { tick: self.get("tick")?, seq: self.get("sequence")?, cmd: self.command()? };
+        match self.words.next() {
+            None => Ok(c),
+            Some(extra) => Err(format!("unexpected `{extra}`")),
+        }
+    }
+}
+
+pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
+    let mut templates = HashMap::new();
+    let mut out = vec![];
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let command = Fields { words: line.split_whitespace(), templates: &mut templates }.line();
+        out.push(command.map_err(|e| format!("line {}: {e}: {}", i + 1, line.chars().take(120).collect::<String>()))?);
+    }
+    Ok(out)
+}

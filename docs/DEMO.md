@@ -84,11 +84,11 @@ the ground continues to accumulate and melt at the same rate.
 
 Under **Selection**, copy a marked box and preview its rotation and mirror
 before placing it. **My plans** holds eight copies in `saves/plans` shared
-by worlds at the same resolution. Replacing a model needs a second click.
+by all worlds. Replacing a model needs a second click.
 World saves keep the player pose, belt, field settings, return point and
 boat seat. A temporary clipboard is separate from the save.
 
-The default voxel is 1.25 cm. Saves are separate per resolution. Use `--res 4` to reopen 2.5 cm worlds. Other options include `--res 1` (10 cm) and `--res 2` (5 cm); the demo tools below accept it too. `--scale 0.67` traces at two thirds of the window size and upscales over time. New installations start at native resolution. Use `--native` to override a saved scale on startup. Auto in Display targets 60 FPS and keeps at least 75% of each dimension. A lower fixed scale remains available. The game starts in borderless fullscreen (F11 or `--windowed` for a window). The determinism example defaults to 10 cm. Physics uses 10 cm colliders. Water groups 10 cm subcells into 20 cm flow cells. Use the startup example to time generation locally.
+A voxel is 1.25 cm. `--scale 0.67` traces at two thirds of the window size and upscales over time. New installations start at native resolution. Use `--native` to override a saved scale on startup. Auto in Display targets 60 FPS and keeps at least 75% of each dimension. A lower fixed scale remains available. The game starts in borderless fullscreen (F11 or `--windowed` for a window). Loose pieces collide as the boxes they are made of or on a 10 cm grid. Water groups 10 cm subcells into 20 cm flow cells.
 
 ## Exploring and building
 
@@ -130,9 +130,9 @@ cargo run --release -p papinvox-demo -- --seed 42
 ```
 
 The original valley with seed 1337 uses the existing saves folder.
-Other worlds use separate folders under `saves/<scene>-<seed>-r<res>`
+Other worlds use separate folders under `saves/<scene>-<seed>`
 (0 for valley, 6 for highlands, 7 for gorge, 8 for Wildwood, 9 for Silver Vale). To revisit one, start with the same
-landscape, seed and resolution, then open Saves or press F9 to load the quick save.
+landscape and seed, then open Saves or press F9 to load the quick save.
 
 ## Controls
 
@@ -147,7 +147,7 @@ landscape, seed and resolution, then open Saves or press F9 to load the quick sa
 | Selection | Copy, cut or delete the marked box (at most 2 m cubed at 1.25 cm), turn or mirror the copy |
 | Settings → Display | Toggle fullscreen, choose a fixed trace size or Auto, set the field of view and look speed |
 | WASD | Walk (hold Shift to run) |
-| Space | Jump (swim up in deep water) |
+| Space | Jump (swim up in deep water); held against a wall, pull up onto its edge |
 | C / Ctrl | Crouch |
 | E | Pick up the loose piece under the crosshair, or lift a whole object out of the world (a flower, a mushroom, a stump, a bush) / drop it (while held: left click throws, wheel moves it nearer / further) |
 | Q | Break the whole object under the crosshair (a flower, a log, a bush) and nothing around it |
@@ -208,36 +208,23 @@ to the nearest ordinary solid material. The importer reads static geometry
 and material colours. Enclosed meshes get solid interiors, and the scene
 opens in free camera with the usual editing controls. F5 and F9 use
 `saves/import.vxs` for the imported scene. Add
-`--shot output/bench` to render a preview, or `--res 2` for 5 cm cells.
+`--shot output/bench` to render a preview.
 Games can load the same geometry with `papinvox_core::mesh::import_obj`.
 
 ## Tools and benchmarks
 
 ```sh
-cargo run --release -p papinvox-demo -- --weather-shot output/snow     # snow belt and weather timings. Add --native for 1080p
-cargo run --release -p papinvox-demo -- --bench                       # fixed camera path at 1920×1080, frame-time stats and CSV
-cargo run --release -p papinvox-demo -- --play --live                 # selected landscape, window tick budget, dynamic resolution and dropped time
-cargo run --release -p papinvox-demo -- --play --live --native        # same route, fixed 1920 x 1080
-cargo run --release -p papinvox-demo -- --play                        # fixed-scale stress test on the original landscape. Walk from a meadow
-                                                                      # into the woods, turn, dig, cut a tree, walk away and back; frame times,
-                                                                      # GPU passes, slowest tick and input-to-screen latency per phase
-                                                                      # (--record DIR also writes every third frame; VOX_SHAFTS=0 / VOX_BLOOM=0 run it without light shafts / bloom)
-                                                                      # (VOX_BENCH_ROWS="near water,full" runs only matching rows)
-cargo run --release -p papinvox-demo -- --shot shots                  # render the screenshot set offscreen
-cargo run --release -p papinvox-demo -- --vista vista                # stills of the near and far country (--views "name:east,south,up,yaw,pitch ...", metres from the start)
-cargo run --release -p papinvox-demo -- --surface-shot shots          # close views of stone, dirt, sandstone and bricks with their GPU time (--looks FILE as below)
-cargo run --release -p papinvox-demo -- --material-shot shots         # every solid material as a rough block, four to a picture (--looks FILE tries other recipes)
-                                                                      # (VOX_SHOTS=flora renders only the overview and the plant close-ups)
-cargo run --release -p papinvox-demo -- --scene forest                # the forest scene (--shot DIR --scene forest: its stills and timings)
-cargo run --release -p papinvox-demo -- --shot shots --scene shafts   # the woods against a low and a high sun, light shafts on and off, with timings
-cargo run --release -p papinvox-demo -- --shot shots --scene look     # the same views of woods and meadow for comparing light and colour, with timings
-cargo run --release -p papinvox-demo -- --shot shots --scene trees    # a row of tree specimens, with and without leaves (--scene trees: walk among them)
-cargo run --release -p papinvox-demo -- --tool-shot shots --only axe # the axe, boat, line or sculpt scene
-cargo run --release -p papinvox-demo -- --shot shots --scene terrain  # four seeds from above and from the bridge, without and with plants
+cargo run --release -p papinvox-demo -- --bench                       # standing, turning, running and digging at 1920 x 1080: frame rate, percentiles, slowest tick
+cargo run --release -p papinvox-demo -- --shot shots                  # stills of the near and far country (--hour 18.5: the time of day)
+cargo run --release -p papinvox-demo -- --shot shots --views "ridge:0,-20,40,180,-8"  # chosen places: name:east,south,up,yaw,pitch, metres from the start
+cargo run --release -p papinvox-demo -- --materials materials         # every solid material as a rough block, four to a picture (--looks FILE tries other recipes)
+cargo run --release -p papinvox-demo -- --burn output/burn            # a burning tree: sample frames and timings
+cargo run --release -p papinvox-demo -- --fireline output/fireline    # four equal fires side by side
+cargo run --release -p papinvox-demo -- --scene forest                # another scene: alpine, valley, highlands, gorge, wildwood, vale, forest, trees
+cargo run --release -p papinvox-demo -- --scene acceptance            # small test scene: a dam opens, a walkway's post is cut, the plank drifts (--free: no script)
 cargo run --release -p papinvox-demo -- --looks my_looks.txt          # use another recipe file (default crates/papinvox-render/assets/looks.txt), reloaded on save
-cargo run --release -p papinvox-core --example determinism            # GPU-free simulation, three runs, digests compared
+cargo run --release -p papinvox-core --example determinism            # GPU-free simulation, run twice, digests compared
 cargo run --release -p papinvox-core --example determinism -- --scenario river     # water load scenario
 cargo run --release -p papinvox-core --example determinism -- --checkpoint-at 300  # save mid-run, load, compare with the uninterrupted run
-cargo run --release -p papinvox-demo -- --scene acceptance            # small test scene: a dam opens, a walkway's post is cut, the plank drifts (--free: no script)
 cargo test --release --workspace                                      # GPU tests are skipped when no adapter is available
 ```

@@ -19,7 +19,7 @@ pub struct Prefab {
 
 const MAGIC: &[u8; 8] = b"PAPINVXP";
 const VERSION: u32 = 1;
-/// Largest prefab, in cells (a 4 m cube at 2.5 cm).
+/// Largest prefab, in cells (a 2 m cube).
 pub const MAX_CELLS: usize = 160 * 160 * 160;
 
 impl Prefab {

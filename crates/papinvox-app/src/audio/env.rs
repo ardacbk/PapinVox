@@ -54,7 +54,7 @@ pub fn measure(e: &Engine) -> Acoustics {
     let cpm = Engine::cells_per_metre();
     let eye = e.camera.pos;
     // water: how far the surface is above the eye, 20 cm cells
-    let w = (2 * papinvox_core::res()) as f32;
+    let w = (2 * papinvox_core::RES) as f32;
     let wc = papinvox_core::water::wcell(eye.floor().as_ivec3());
     let level = |c: IVec3| (e.sim.water.vol(c) as f32 / papinvox_core::water::FULL as f32).min(1.0);
     let surface = if level(wc + IVec3::Y) > 0.0 { (wc.y + 1) as f32 * w + level(wc + IVec3::Y) * w } else { wc.y as f32 * w + level(wc) * w };

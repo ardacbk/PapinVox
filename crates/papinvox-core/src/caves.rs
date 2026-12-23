@@ -1,6 +1,6 @@
 //! Natural caves: winding tunnels two to three metres across through the
-//! rock under the ground, which open here and there in a hillside. Shapes
-//! are in 10 cm units, so the caves are the same at every voxel size.
+//! rock under the ground, which open here and there in a hillside. Lengths
+//! are in decimetres.
 //!
 //! A tunnel runs where two smooth noise fields are both near zero; a finer
 //! third field roughs its walls. Tunnels keep two metres of rock over them
@@ -18,15 +18,13 @@
 
 use crate::gen::GenParams;
 use crate::material::ids::{GRAVEL, MOSS, WATER};
-use crate::rng::{fbm, hash2, value_noise, value_noise3};
+use crate::rng::{fbm, hash2, smoothstep, value_noise, value_noise3};
 use crate::world::{Brick, Chunk, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
+use crate::RES;
 use glam::IVec3;
 
 /// Tenths of a metre per unit of the tunnel fields.
 const SCALE: f32 = 110.0;
-/// Vertical squeeze of the fields (over 1, tunnels run more level than
-/// steep; at 1 they are round and as tall as they are wide).
-const SQUASH: f32 = 1.0;
 /// A tunnel's squared radius, in field units.
 const R2: f32 = 0.0042;
 /// Amplitude of the wall roughness, in field units, and its size in 10 cm.
@@ -41,52 +39,45 @@ const DEEPEST: f32 = 110.0;
 /// The ground over the water under which tunnels start, and under which
 /// they are full width, in 10 cm.
 const DRY: (f32, f32) = (30.0, 60.0);
-/// Spacing of the field samples, in 10 cm.
-const LATTICE: i32 = 4;
-
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+/// Cells between the field samples.
+const STEP: i32 = 4 * RES;
+const _: () = assert!(CHUNK % STEP == 0);
 
 /// The caves of one landscape.
 #[derive(Clone, Copy, Debug)]
 pub struct Caves {
     seed: u32,
-    res: i32,
     /// The lowest cell a tunnel opens.
     low: i32,
     /// The water's surface, in cells.
     water: i32,
-    /// Cells between field samples.
-    step: i32,
 }
 
 impl Caves {
     /// The caves of `p`, None where it has none.
     pub fn new(p: &GenParams) -> Option<Self> {
-        p.caves.then(|| Self { seed: p.seed ^ 0xCA7E_5EED, res: p.res, low: 10 * p.res, water: p.wl(), step: (LATTICE * p.res).min(CHUNK) })
+        p.caves.then(|| Self { seed: p.seed ^ 0xCA7E_5EED, low: 10 * RES, water: p.wl() })
     }
 
     /// How much cave the land at cell column (`x`, `z`) has, 0 to 1: about
     /// one stretch of land in four has some.
     pub fn region(&self, x: i32, z: i32) -> f32 {
-        let r = self.res as f32;
+        let r = RES as f32;
         smoothstep(0.50, 0.58, fbm(self.seed ^ 0x51, x as f32 / r / 480.0, z as f32 / r / 480.0, 2))
     }
 
     /// How far a mouth opens at cell column (`x`, `z`), 0 to 1.
     fn mouth(&self, x: i32, z: i32) -> f32 {
-        let r = self.res as f32;
+        let r = RES as f32;
         smoothstep(0.66, 0.76, value_noise(self.seed ^ 0x77, x as f32 / r / 140.0, z as f32 / r / 140.0))
     }
 
-    /// The two tunnel fields at lattice point `q` (cells `q * step`).
+    /// The two tunnel fields at lattice point `q` (cells `q * STEP`).
     fn sample(&self, q: IVec3) -> (f32, f32) {
-        let c = (q * self.step).as_vec3() / self.res as f32;
+        let c = (q * STEP).as_vec3() / RES as f32;
         let f = c / SCALE;
-        let a = value_noise3(self.seed ^ 0xA1, f.x, f.y * SQUASH, f.z) - 0.5;
-        let b = value_noise3(self.seed ^ 0xB2, f.x, f.y * SQUASH, f.z) - 0.5;
+        let a = value_noise3(self.seed ^ 0xA1, f.x, f.y, f.z) - 0.5;
+        let b = value_noise3(self.seed ^ 0xB2, f.x, f.y, f.z) - 0.5;
         let g = c / ROUGH_DM;
         let k = (value_noise3(self.seed ^ 0xC3, g.x, g.y, g.z) - 0.5) * 2.0 * ROUGH;
         (a + k, b - 0.7 * k)
@@ -94,7 +85,7 @@ impl Caves {
 
     /// How dry the land is under ground `ground` (cells), 0 to 1.
     fn dry(&self, ground: i32) -> f32 {
-        smoothstep(DRY.0, DRY.1, (ground - self.water) as f32 / self.res as f32)
+        smoothstep(DRY.0, DRY.1, (ground - self.water) as f32 / RES as f32)
     }
 
     /// The squared radius of a tunnel `depth` (10 cm) under the ground.
@@ -108,7 +99,7 @@ impl Caves {
     pub fn lowest(&self, cx: i32, cz: i32, ground: i32) -> Option<i32> {
         let o = IVec3::new(cx, 0, cz) * CHUNK + IVec3::splat(BRICK / 2);
         let any = (0..16).any(|i| self.region(o.x + (i % 4) * BRICK, o.z + (i / 4) * BRICK) > 0.0);
-        let low = (ground - (DEEPEST * self.res as f32) as i32).max(self.low);
+        let low = (ground - (DEEPEST * RES as f32) as i32).max(self.low);
         (any && ground > self.water).then(|| low.div_euclid(CHUNK))
     }
 
@@ -137,7 +128,7 @@ impl Caves {
                 }
             }
         }
-        let r = self.res as f32;
+        let r = RES as f32;
         // the widest a tunnel gets in the chunk (and the row over it)
         let widest = land
             .iter()
@@ -156,7 +147,7 @@ impl Caves {
         }
         let rw = widest.sqrt();
         // the field samples over the chunk and the row of cells over it
-        let s = self.step;
+        let s = STEP;
         let n = CHUNK / s;
         let side = (n + 1) as usize;
         let base = o.div_euclid(IVec3::splat(s));
@@ -275,7 +266,7 @@ impl Caves {
         if p.y < self.low || p.y >= ground {
             return false;
         }
-        let s = self.step;
+        let s = STEP;
         let q = p.div_euclid(IVec3::splat(s));
         let t = (p - q * s).as_vec3() / s as f32;
         let lerp = |u: (f32, f32), v: (f32, f32), t: f32| (u.0 + (v.0 - u.0) * t, u.1 + (v.1 - u.1) * t);
@@ -285,7 +276,7 @@ impl Caves {
         };
         let (a, b) = lerp(plane(0), plane(1), t.y);
         let k = p.div_euclid(IVec3::splat(BRICK)) * BRICK + IVec3::splat(BRICK / 2);
-        let w = self.dry(ground) * Self::width((ground - p.y) as f32 / self.res as f32, self.region(k.x, k.z), self.mouth(k.x, k.z));
+        let w = self.dry(ground) * Self::width((ground - p.y) as f32 / RES as f32, self.region(k.x, k.z), self.mouth(k.x, k.z));
         a * a + b * b < w
     }
 }
@@ -295,14 +286,14 @@ mod tests {
     use super::*;
     use crate::material::ids::STONE;
 
-    fn caves(res: i32) -> (GenParams, Caves) {
-        let p = GenParams { caves: true, ..GenParams::at_res(res) };
+    fn caves() -> (GenParams, Caves) {
+        let p = GenParams { caves: true, ..Default::default() };
         let c = Caves::new(&p).unwrap();
         (p, c)
     }
 
-    fn cave_land(c: &Caves, res: i32) -> IVec3 {
-        let at = (0..900).map(|i| IVec3::new((i % 30) * 64 * res, 0, (i / 30) * 64 * res)).find(|p| c.region(p.x, p.z) > 0.99);
+    fn cave_land(c: &Caves) -> IVec3 {
+        let at = (0..900).map(|i| IVec3::new((i % 30) * 64 * RES, 0, (i / 30) * 64 * RES)).find(|p| c.region(p.x, p.z) > 0.99);
         at.expect("cave land").div_euclid(IVec3::splat(CHUNK))
     }
 
@@ -312,14 +303,15 @@ mod tests {
     /// without caves has none.
     #[test]
     fn tunnels_wind_through_the_rock_under_high_ground() {
-        let (p, c) = caves(1);
-        let at = cave_land(&c, 1);
-        let ground = p.wl() + 120;
+        let (p, c) = caves();
+        let at = cave_land(&c);
+        let ground = p.wl() + 120 * RES;
         let (mut open, mut floor) = (0, 0);
-        for cz in 0..8 {
-            for cy in 0..8 {
-                for cx in 0..8 {
-                    let k = IVec3::new(at.x + cx, cy + 2, at.z + cz);
+        // every other chunk of a block 13 m wide
+        for cz in (0..32).step_by(2) {
+            for cy in (0..64).step_by(2) {
+                for cx in (0..32).step_by(2) {
+                    let k = IVec3::new(at.x + cx, cy + 16, at.z + cz);
                     let mut ch = Chunk::uniform(STONE);
                     c.carve(k, |_, _| ground, &mut ch);
                     for i in 0..CHUNK * CHUNK * CHUNK {
@@ -328,7 +320,7 @@ mod tests {
                         match ch.get(l) {
                             AIR => {
                                 open += 1;
-                                assert!(y >= 10 && y < ground - 6, "an opening at {y}, ground {ground}");
+                                assert!(y >= 10 * RES && y < ground - 6 * RES, "an opening at {y}, ground {ground}");
                             }
                             GRAVEL | MOSS => floor += 1,
                             _ => {}
@@ -338,51 +330,53 @@ mod tests {
             }
         }
         println!("{open} open cells, {floor} floor");
-        assert!(open > 2000, "tunnels: {open} cells");
-        assert!(floor > open / 40, "floors: {floor}");
-        let none = (0..900).map(|i| IVec3::new((i % 30) * 64, 0, (i / 30) * 64)).find(|p| (0..4).all(|k| c.region(p.x + k * 10, p.z + k * 10) == 0.0)).unwrap();
-        for cy in 0..8 {
+        assert!(open > 200_000, "tunnels: {open} cells");
+        // (a floor is one cell thick: under tunnels 6 m high at most)
+        assert!(floor * 60 * RES > open, "floors: {floor}");
+        let none = (0..900)
+            .map(|i| IVec3::new((i % 30) * 64, 0, (i / 30) * 64) * RES)
+            .find(|p| (0..4).all(|k| c.region(p.x + k * 10 * RES, p.z + k * 10 * RES) == 0.0))
+            .unwrap();
+        for cy in 0..64 {
             let mut ch = Chunk::uniform(STONE);
             c.carve(IVec3::new(none.x / CHUNK, cy, none.z / CHUNK), |_, _| ground, &mut ch);
             assert!(ch.is_collapsed(), "rock carved where there are no caves");
         }
-        for cy in 0..8 {
-            for cx in 0..8 {
+        for cy in 0..64 {
+            for cx in (0..64).step_by(3) {
                 let mut ch = Chunk::uniform(STONE);
-                c.carve(IVec3::new(at.x + cx, cy, at.z), |_, _| p.wl() + 29, &mut ch);
+                c.carve(IVec3::new(at.x + cx, cy, at.z), |_, _| p.wl() + 29 * RES, &mut ch);
                 assert!(ch.is_collapsed(), "a cave under ground by the water");
             }
         }
-        assert!(Caves::new(&GenParams::at_res(1)).is_none());
+        assert!(Caves::new(&GenParams::default()).is_none());
     }
 
     /// Carving a chunk gives the same cells as asking the fields about each
     /// cell alone: passing over the rock never misses a tunnel.
     #[test]
     fn passing_over_the_rock_misses_no_tunnel() {
-        for res in [1, 4] {
-            let (p, c) = caves(res);
-            let ground = p.wl() + 60 * res;
-            // a tunnel, found from the fields, and the chunks round it
-            let land = cave_land(&c, res) * CHUNK;
-            let mut probe = (0..40 * 40 * 8).map(|i| land + IVec3::new(i % 40 * 5 * res, p.wl() - 15 * res + i / 1600 * 3 * res, i / 40 % 40 * 5 * res));
-            let hit = probe.find(|&q| c.open_at(q, ground)).expect("a tunnel near");
-            let (mut open, mut cells) = (0, 0);
-            for k in 0..27 {
-                let k = hit.div_euclid(IVec3::splat(CHUNK)) + IVec3::new(k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1);
-                let mut ch = Chunk::uniform(STONE);
-                c.carve(k, |_, _| ground, &mut ch);
-                for i in (0..CHUNK * CHUNK * CHUNK).step_by(if res == 1 { 1 } else { 3 }) {
-                    let l = IVec3::new(i % CHUNK, i / CHUNK % CHUNK, i / CHUNK / CHUNK);
-                    let want = c.open_at(k * CHUNK + l, ground);
-                    let floor = matches!(ch.get(l), GRAVEL | MOSS);
-                    assert!(floor || (ch.get(l) == AIR) == want, "res {res}: cell {}", k * CHUNK + l);
-                    open += want as usize;
-                    cells += 1;
-                }
+        let (p, c) = caves();
+        let ground = p.wl() + 60 * RES;
+        // a tunnel, found from the fields, and the chunks round it
+        let land = cave_land(&c) * CHUNK;
+        let mut probe = (0..40 * 40 * 8).map(|i| land + IVec3::new(i % 40 * 5 * RES, p.wl() - 15 * RES + i / 1600 * 3 * RES, i / 40 % 40 * 5 * RES));
+        let hit = probe.find(|&q| c.open_at(q, ground)).expect("a tunnel near");
+        let (mut open, mut cells) = (0, 0);
+        for k in 0..27 {
+            let k = hit.div_euclid(IVec3::splat(CHUNK)) + IVec3::new(k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1);
+            let mut ch = Chunk::uniform(STONE);
+            c.carve(k, |_, _| ground, &mut ch);
+            for i in (0..CHUNK * CHUNK * CHUNK).step_by(3) {
+                let l = IVec3::new(i % CHUNK, i / CHUNK % CHUNK, i / CHUNK / CHUNK);
+                let want = c.open_at(k * CHUNK + l, ground);
+                let floor = matches!(ch.get(l), GRAVEL | MOSS);
+                assert!(floor || (ch.get(l) == AIR) == want, "cell {}", k * CHUNK + l);
+                open += want as usize;
+                cells += 1;
             }
-            println!("res {res}: {open} open of {cells} cells looked at");
-            assert!(open > 100, "res {res}: {open} open cells");
         }
+        println!("{open} open of {cells} cells looked at");
+        assert!(open > 100, "{open} open cells");
     }
 }

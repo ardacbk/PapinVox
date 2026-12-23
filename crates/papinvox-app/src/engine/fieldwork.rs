@@ -3,7 +3,7 @@
 use super::*;
 use papinvox_core::effects::{Emitter, Kind};
 use papinvox_core::field::{terrain, timber, Stroke};
-use papinvox_core::res;
+use papinvox_core::RES;
 
 mod axe;
 mod construction;
@@ -381,7 +381,7 @@ impl Engine {
         let f = &mut self.field;
         match self.menu.tool {
             Tool::Modules => self.build_event(BuildEvent::Scroll(step)),
-            Tool::Sculpt => self.controls.brush = (self.controls.brush + step * res()).clamp(res(), 8 * res()),
+            Tool::Sculpt => self.controls.brush = (self.controls.brush + step * RES).clamp(RES, 8 * RES),
             Tool::Earth | Tool::Level | Tool::Shovel | Tool::Trail => f.radius_dm = (f.radius_dm + step).clamp(2, 10),
             Tool::Grove => f.planted = (f.planted as i32 + step).rem_euclid(construction::TREES.len() as i32) as usize,
             Tool::Garden => f.flower = (f.flower as i32 + step).rem_euclid(construction::FLOWERS.len() as i32) as usize,
@@ -420,7 +420,7 @@ impl Engine {
     }
 
     pub(super) fn stroke_spec(&self, left: bool) -> (Stroke, i32) {
-        let radius = self.field.radius_dm * res();
+        let radius = self.field.radius_dm * RES;
         match self.menu.tool {
             Tool::Trail => (if left { Stroke::Trail } else { Stroke::Turf }, radius),
             Tool::Level => (Stroke::Level, if left { radius } else { radius / 2 }),
@@ -439,7 +439,7 @@ impl Engine {
         if !papinvox_core::field::wildflower(m) {
             return None;
         }
-        for i in 1..=7 * res() {
+        for i in 1..=7 * RES {
             let p = hit - IVec3::Y * i;
             let m = self.site_material(p);
             if terrain(m) {
@@ -574,7 +574,7 @@ impl Engine {
                 up: 0.52 * cpm,
                 count: 1,
                 kind: Kind::Debris,
-                size: (res() / 2).max(1) as u32,
+                size: (RES / 2) as u32,
                 material,
                 life: (0.23, 0.57),
             });

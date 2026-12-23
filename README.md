@@ -6,7 +6,7 @@ An open-source voxel game engine written in Rust. Voxels are drawn directly on t
 
 ## Features
 
-- **Direct voxel ray tracing:** 1.25 cm voxels by default (`--res 4` for 2.5 cm), sun shadows, ambient occlusion, reflections, light shafts through the trees, bloom and temporal upscaling. A day runs from dawn to a starry night, with voxel clouds and rain.
+- **Direct voxel ray tracing:** 1.25 cm voxels, sun shadows, ambient occlusion, reflections, light shafts through the trees, bloom and temporal upscaling. A day runs from dawn to a starry night, with voxel clouds and rain.
 - **A living landscape with no edge** grows from a seed in the High Alps, Silver Vale, Wildwood, Ember Gorge, River Valley and Highlands. Seven kinds of tree with clustered crowns in vivid colours, grass and leaves that sway in the wind, pools, streams and rock passes. The land goes on in every direction and works the same everywhere.
 - **Terrain sculpting:** pull a slope or a cliff towards you or tunnel into it, move soil between a hollow and its rim without losing any, level ground and lay paths.
 - **Weather.** Snow falls on one side of Silver Vale. Watch it gather on roofs and melt back into the grass. On slower frames the game draws fewer flakes.
@@ -88,7 +88,7 @@ impl Game for Rain {
 }
 
 fn main() -> Result<(), String> {
-    run(Config::default(), || GenParams::at_res(papinvox_core::res()), Rain)
+    run(Config::default(), GenParams::default, Rain)
 }
 ```
 

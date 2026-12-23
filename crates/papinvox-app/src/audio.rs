@@ -471,7 +471,7 @@ impl Track {
 }
 
 /// From the game to the audio thread.
-// (without the udio feature only the tests send them)
+// (without the `audio` feature only the tests send them)
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
 enum Msg {
     Play(Sound, [f32; 2], f32),
@@ -1178,8 +1178,10 @@ mod tests {
         let mut m = Mixer::new(48000.0);
         let (rx, rate, channels) = music_thread(path.clone(), true).unwrap();
         assert_eq!((rate, channels), (22050, 2));
-        // the decoder runs ahead
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // (rendered here faster than it plays: decoded ahead, 2.5 s of it)
+        let song: Vec<f32> = rx.iter().flatten().take(2 * 22050 * 5 / 2).collect();
+        let (tx, rx) = sync_channel(1);
+        tx.send(song).unwrap();
         m.handle(Msg::Music { rx, rate, channels, fade_s: 0.5 });
         m.handle(Msg::MusicVolume(1.0));
         let x = run(&mut m, 1.5);

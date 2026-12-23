@@ -158,7 +158,7 @@ impl Engine {
         };
         let size = hi - lo;
         if size.x as i64 * size.y as i64 * size.z as i64 > MAX_CELLS as i64 {
-            let side = (MAX_CELLS as f32).cbrt() * papinvox_core::voxel_size_m();
+            let side = (MAX_CELLS as f32).cbrt() * papinvox_core::VOXEL_M;
             self.status = format!("The box is too large (at most {side:.0} x {side:.0} x {side:.0} m)");
             return false;
         }

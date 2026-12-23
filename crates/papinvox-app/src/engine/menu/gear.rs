@@ -199,7 +199,7 @@ impl Menu {
         self.button(c, [391, 178, 122, 21], Action::Shape, if e.controls.cube_brush { "Cube" } else { "Sphere" }, true);
         self.button(c, [391, 208, 25, 20], Action::Smaller, "-", false);
         self.button(c, [488, 208, 25, 20], Action::Larger, "+", false);
-        let cm = (2 * e.controls.brush + 1) as f32 * papinvox_core::voxel_size_m() * 100.;
+        let cm = (2 * e.controls.brush + 1) as f32 * papinvox_core::VOXEL_M * 100.;
         c.centre(452, 215, &format!("{cm:.1} cm"), PAPER);
         c.centre(452, 241, "Brush diameter", MUTED);
     }

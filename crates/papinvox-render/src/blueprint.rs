@@ -77,79 +77,34 @@ impl Blueprint {
         for b in &mut data.boxes[..count] {
             b[1][3] = b[0][1] - floor;
         }
-        data.params = [count as u32, u32::from(blocked), papinvox_core::res() as u32, 0];
+        data.params = [count as u32, u32::from(blocked), 0, 0];
         Some(data)
     }
 }
 
 pub(crate) struct BlueprintPass {
+    slots: Slots,
     pub(crate) pipeline: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
     data: wgpu::Buffer,
-    group: wgpu::BindGroup,
 }
 
 impl BlueprintPass {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        module: &wgpu::ShaderModule,
-        depth: &wgpu::TextureView,
-        params: &wgpu::Buffer,
-        palette: &wgpu::Buffer,
-        look: &LookRes,
-    ) -> Self {
-        let data = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("blueprint boxes"),
-            size: std::mem::size_of::<Blueprint>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let fragment = wgpu::ShaderStages::FRAGMENT;
-        let buffer = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: fragment,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            count: None,
-        };
-        let texture = |binding, view_dimension, filterable| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: fragment,
-            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension, multisampled: false },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("blueprint"),
-            entries: &[
-                buffer(0),
-                wgpu::BindGroupLayoutEntry { visibility: fragment, ..storage_entry(3) },
-                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..buffer(10) },
-                texture(16, wgpu::TextureViewDimension::D2, false),
-                buffer(18),
-                texture(19, wgpu::TextureViewDimension::D3, true),
-                texture(20, wgpu::TextureViewDimension::D2, true),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 21,
-                    visibility: fragment,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let group = Self::bind(device, &layout, &data, depth, params, palette, look);
-        let pipeline = Self::compile(device, format, &layout, module);
-        Self { pipeline, format, data, group }
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, module: &wgpu::ShaderModule) -> Self {
+        let slots = Slots::new(
+            device,
+            "blueprint",
+            wgpu::ShaderStages::VERTEX_FRAGMENT,
+            &[PARAMS, PALETTE, DEPTH, LOOK_PARAMS, LOOK_NOISE, LOOK_LUT, LOOK_SAMPLER, BLUEPRINT],
+        );
+        let pipeline = Self::compile(device, format, &slots, module);
+        Self { slots, pipeline, format, data: uniform_buffer::<Blueprint>(device, "blueprint boxes") }
     }
 
-    fn compile(device: &wgpu::Device, format: wgpu::TextureFormat, layout: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("blueprint"),
-            bind_group_layouts: &[layout],
-            push_constant_ranges: &[],
-        });
+    fn compile(device: &wgpu::Device, format: wgpu::TextureFormat, slots: &Slots, module: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blueprint"),
-            layout: Some(&pipeline_layout),
+            layout: Some(&slots.pipeline_layout(device, &[])),
             vertex: wgpu::VertexState { module, entry_point: Some("vs_plan"), compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
                 module,
@@ -166,45 +121,20 @@ impl BlueprintPass {
     }
 
     pub(crate) fn recompile(&self, device: &wgpu::Device, module: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
-        Self::compile(device, self.format, &self.pipeline.get_bind_group_layout(0), module)
+        Self::compile(device, self.format, &self.slots, module)
     }
 
-    fn bind(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        data: &wgpu::Buffer,
-        depth: &wgpu::TextureView,
-        params: &wgpu::Buffer,
-        palette: &wgpu::Buffer,
-        look: &LookRes,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blueprint"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: palette.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: data.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(depth) },
-                wgpu::BindGroupEntry { binding: 18, resource: look.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&look.noise_view) },
-                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&look.lut_view) },
-                wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::Sampler(&look.sampler) },
-            ],
-        })
-    }
-
-    pub(crate) fn resize(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView, params: &wgpu::Buffer, palette: &wgpu::Buffer, look: &LookRes) {
-        self.group = Self::bind(device, &self.pipeline.get_bind_group_layout(0), &self.data, depth, params, palette, look);
+    pub(crate) fn group(&self, device: &wgpu::Device, bound: &Bound) -> wgpu::BindGroup {
+        self.slots.group(device, &bound.clone().buffers([(BLUEPRINT, &self.data)]))
     }
 
     pub(crate) fn prepare(&self, queue: &wgpu::Queue, blueprint: &Blueprint) {
         queue.write_buffer(&self.data, 0, bytemuck::bytes_of(blueprint));
     }
 
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, group: &wgpu::BindGroup) {
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.draw(0..6, 0..1);
     }
 }

@@ -444,16 +444,6 @@ pub fn toughness(m: MaterialId) -> f32 {
     }
 }
 
-/// Old recordings tied resistance to flammability, including materials
-/// with no fibres. Keep this relationship local to the old impact rules.
-pub(crate) fn old_toughness(m: MaterialId) -> f32 {
-    let g = toughness(m);
-    if burn(m) > 0. && !is_foliage(m) {
-        8. * g
-    } else {
-        g
-    }
-}
 /// Does a hard blow crack this material into pieces around where it lands
 /// (stone, brick, glass), rather than only dent it (soil, sand, wood)?
 pub fn brittle(m: MaterialId) -> bool {

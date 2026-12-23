@@ -60,13 +60,12 @@ look leaves_pink, leaves_copper {        # one recipe for two materials
 | `surface` | vec3 | Continuous hit point for custom materials. The shipped recipes use `cell` to keep the face pixelated. |
 | `base` | vec3 | The material's catalog colour (linear). |
 | `time` | number | Seconds since start. A recipe that reads it is animated: its cells are treated as changing every frame. |
-| `res` | number | Cells per 10 cm (1 at 10 cm voxels, 4 at 2.5 cm). |
 | `pi` | number | 3.14159… |
 
 ## Numbers, sizes and colours
 
 - **Numbers** are plain: `0.5`, `3`, `.25`.
-- **Sizes** take a unit: `m`, `cm` or `mm`. The value becomes a number of cells at the current voxel size, so `noise(cell, 20cm)` makes blobs 20 cm across at any resolution. A number without a unit stays as it is.
+- **Sizes** take a unit: `m`, `cm` or `mm`. The value becomes a number of cells, so `noise(cell, 20cm)` makes blobs 20 cm across. A number without a unit stays as it is.
 - **Colours** are written `#rrggbb` (sRGB, like on the web) and become linear values. Every colour inside a recipe is linear, including `vec3(1, 0.85, 0.55)`. A colour picked in an image editor therefore belongs in `#rrggbb` form.
 
 ## Operators and fields

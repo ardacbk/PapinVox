@@ -21,16 +21,14 @@ fn touching(world: &World, c: IVec3) -> bool {
     DIRS.iter().any(|&d| world.material(c + d) == ids::WATER)
 }
 
+/// Does water touch one of the `hot` cells of block `b`?
 pub(super) fn wet(world: &World, b: IVec3, mut hot: impl Iterator<Item = IVec3>) -> bool {
-    let r = crate::res();
-    let c = b * r;
-    let neighbour = |p| world.brick(brick_of(p)).is_some_and(|brick| might(brick, ids::WATER));
-    let near = neighbour(c)
-        || DIRS.iter().any(|&d| {
-            let outer = c + d.max(IVec3::ZERO) * r + d.min(IVec3::ZERO);
-            brick_of(c) != brick_of(outer) && neighbour(outer)
-        });
-    near && hot.any(|p| touching(world, p))
+    near_water(world, b) && hot.any(|p| touching(world, p))
+}
+
+/// Can water touch anything in brick `b`: is there some in it or next to it?
+fn near_water(world: &World, b: IVec3) -> bool {
+    std::iter::once(IVec3::ZERO).chain(DIRS).any(|d| world.brick(b + d).is_some_and(|n| might(n, ids::WATER)))
 }
 
 /// A derived index of burning cells on one body. Only the material revision
@@ -42,7 +40,7 @@ pub(super) struct Wicks {
 }
 
 fn key(p: IVec3) -> (i32, i32, i32) {
-    let b = block_of(p);
+    let b = brick_of(p);
     (b.x, b.y, b.z)
 }
 
@@ -96,31 +94,19 @@ impl Fire {
         }
         for k in bricks {
             let b = IVec3::from_array(k);
-            let Some(brick) = world.brick(b) else { continue };
-            // Skip the whole brick when all seven bricks are dry.
-            if !might(brick, ids::WATER) && !DIRS.iter().any(|d| world.brick(b + *d).is_some_and(|n| might(n, ids::WATER))) {
+            if !near_water(world, b) {
                 continue;
             }
-            for i in 0..BRICK.pow(3) {
-                let m = brick.get(i as usize);
-                if !hot.contains(&m) {
-                    continue;
-                }
-                let c = b * BRICK + IVec3::new(i % BRICK, i / BRICK % BRICK, i / (BRICK * BRICK));
-                if touching(world, c) {
-                    marked.insert(key(c), c);
-                }
+            let face = cells(world, b).find(|&(c, m)| hot.contains(&m) && touching(world, c));
+            if let Some((c, _)) = face {
+                marked.insert(k.into(), c);
             }
         }
         let mut writes = vec![];
         for (block, face) in marked {
             self.burning.remove(&block);
             self.steam.push(face.as_vec3() + 0.5);
-            for c in cells(IVec3::from(block)) {
-                if hot.contains(&world.material(c)) {
-                    writes.push((c, ids::CHAR));
-                }
-            }
+            writes.extend(cells(world, IVec3::from(block)).filter(|(_, m)| hot.contains(m)).map(|(c, _)| (c, ids::CHAR)));
         }
         if writes.is_empty() {
             ChangeSet::default()

@@ -108,7 +108,7 @@ impl Engine {
     }
     /// A fine brick at brick coordinates. Unknown terrain is distinct from air.
     pub fn site_brick(&self, k: IVec3) -> Option<&papinvox_core::world::Brick> {
-        self.sim.world.brick(k).or_else(|| self.near.as_ref()?.world.brick(k)).or_else(|| {
+        self.sim.world.brick(k).or_else(|| self.near()?.world.brick(k)).or_else(|| {
             let chunk = k.div_euclid(IVec3::splat(BRICKS_PER_AXIS));
             self.sim.stream.as_ref()?.above_loaded(chunk).then_some(&papinvox_core::world::Brick::Empty)
         })

@@ -32,7 +32,7 @@ fn mark_of(r: IVec3) -> usize {
 
 impl Surfaces {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        Self { buf: lights::light_buffer(device, "surface densities", SLOTS * 48 + MARKS * 4), marks: vec![0; MARKS], epoch: 1 }
+        Self { buf: storage_buffer(device, "surface densities", SLOTS * 48 + MARKS * 4), marks: vec![0; MARKS], epoch: 1 }
     }
 
     /// Everything may have changed (another window, another level).
@@ -95,7 +95,7 @@ pub(crate) struct Places {
 
 impl Places {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        Self { buf: lights::light_buffer(device, "kept places", PLACES * 8), epoch: 1, light: None }
+        Self { buf: storage_buffer(device, "kept places", PLACES * 8), epoch: 1, light: None }
     }
 
     /// The entries serve on until each has been looked at again.

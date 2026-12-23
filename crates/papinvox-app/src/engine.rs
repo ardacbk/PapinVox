@@ -11,9 +11,9 @@ use glam::{IVec2, IVec3, Vec2, Vec3, Vec4};
 use papinvox_core::body::VoxelBody;
 use papinvox_core::effects::Effects;
 use papinvox_core::gen::{GenParams, Scene};
-use papinvox_core::lod::{FarTerrain, Level, LevelSpec, Lod};
+use papinvox_core::lod::{Level, Lod};
 use papinvox_core::material::{ids, PLACEABLE};
-use papinvox_core::player::{eye_height, Player};
+use papinvox_core::player::{Player, EYE};
 use papinvox_core::prefab::Prefab;
 use papinvox_core::raycast::{GpuGrid, Hit, Upload};
 use papinvox_core::sim::{Command, Sim, DT};
@@ -32,7 +32,9 @@ mod actions;
 mod builder;
 pub use builder::{BuildEvent, BuildTool};
 pub use menu::Canvas as BuildCanvas;
+mod distance;
 mod exterior;
+pub use distance::LoadState;
 mod fieldwork;
 mod menu;
 mod regions;
@@ -181,6 +183,10 @@ pub struct Controls {
     /// pace: 1 by default, 2 works half as fast (a tired player). Clicking
     /// faster does not get round it.
     pub work_pace: f32,
+    /// How fast time goes: 1 as the clock, 0.25 in slow motion, with the
+    /// player, the water and every spark in it slowed alike. (The menu and
+    /// the eye turn as always.)
+    pub time_pace: f32,
     /// Flying speed, metres per second.
     pub fly_speed: f32,
     /// Flying speed with Shift, metres per second. The land past the world's
@@ -233,8 +239,8 @@ impl Default for Controls {
             selected: 0,
             pick_any: true,
             fov: None,
-            brush: 2 * papinvox_core::res(),
-            max_brush: 8 * papinvox_core::res(),
+            brush: 2 * papinvox_core::RES,
+            max_brush: 8 * papinvox_core::RES,
             cube_brush: false,
             sculpting: false,
             reach_m: 16.0,
@@ -245,6 +251,7 @@ impl Default for Controls {
             run_factor: 1.6,
             swim_speed: 2.4,
             work_pace: 1.0,
+            time_pace: 1.0,
             fly_speed: 14.0,
             fly_fast_speed: 20.0,
             pause_menu: true,
@@ -429,64 +436,8 @@ pub struct Engine {
     pub gpu_info: GpuInfo,
     grid: GpuGrid,
     uploads: Vec<Upload>,
-    /// Coarse copies of the world and the far land for distant pixels
-    /// ([`Engine::want_lod`]), once built.
-    /// Their cells are lent to the build of the next levels, which takes
-    /// most of its columns from them: while it runs these only hold what
-    /// the renderer draws (the edits made meanwhile wait in `lod_missed`).
-    lod: Option<Lod>,
-    /// The levels being built on another thread, and the bricks changed
-    /// meanwhile (brought in when they are done).
-    lod_centre: IVec2,
-    lod_job: Option<std::thread::JoinHandle<(Lod, World)>>,
-    // The GPU keeps the previous coarse levels while a large edit is reduced.
-    lod_patch: Option<std::thread::JoinHandle<LevelPatch>>,
-    lod_source: Option<World>,
-    /// The first view's coarse levels in the land cache: where, their key,
-    /// and whether they were read from it (see [`Engine::land_cache`]).
-    lod_cache: Option<(papinvox_core::cache::Store, u64, Arc<std::sync::atomic::AtomicBool>)>,
-    /// The world was made from the parameters [`Engine::origin`] and is kept
-    /// on disk ([`crate::land_cache`]): the first view's coarse levels are
-    /// kept with it. None for a world not made so, and after a load.
-    pub land_cache: Option<crate::land_cache::LandCache>,
-    lod_missed: Vec<IVec3>,
-    /// The window on screen or the levels show land that is no longer
-    /// there: built again from scratch.
-    near_stale: bool,
-    lod_stale: bool,
-    /// Changes of the levels for the renderer, by level; `lod_new`: the
-    /// levels were built anew (or dropped) and go up whole.
-    lod_uploads: Vec<(usize, Upload)>,
-    lod_new: bool,
-    /// The far land in fine cells around the eye, the centre it was asked
-    /// for, its build and whether it changed since the renderer took it.
-    near: Option<Level>,
-    near_at: Option<IVec2>,
-    near_job: Option<std::thread::JoinHandle<Option<Level>>>,
-    /// The first view is being made behind the loading screen: the far
-    /// land is built on every core (see [`Engine::load_view`]).
-    loading: bool,
-    /// What the loading screen last saw built, and since when it is shown.
-    load_seen: (LoadState, Option<std::time::Instant>),
-    near_new: bool,
-    /// Changes to it for the renderer (see [`Engine::take_near_uploads`]).
-    near_uploads: Vec<Upload>,
-    /// The chunks of the world past the box (and over and under it) that
-    /// differ from the far land as generated: what the windows of far land
-    /// draw instead of it. And those changed while a near window was built.
-    outside: World,
-    near_missed: Vec<IVec3>,
-    /// The eye's horizontal speed (cells/s, smoothed) and where it was
-    /// last seen, to build the next window ahead of it.
-    near_vel: Vec2,
-    /// Ticks the next [`Command::Focus`] has waited for its land to be made
-    /// (see [`Self::follow_land`]).
-    focus_wait: u32,
-    near_seen: Option<(Vec3, std::time::Instant)>,
-    /// When the window being built was started, and how long one took
-    /// lately (seconds, smoothed).
-    near_started: Option<std::time::Instant>,
-    near_build_s: f32,
+    /// The land round the box as it is drawn (see [`distance`]).
+    distance: distance::Distance,
     /// What the last tick changed in the terrain, and what the uploads
     /// waiting for the renderer changed (see [`Engine::take_terrain_change`]).
     tick_change: Option<papinvox_render::TerrainChange>,
@@ -521,95 +472,6 @@ pub struct Engine {
     body_motion: std::collections::HashMap<u64, (Vec3, u64)>,
 }
 
-/// The coarse levels are built again round the eye once it is this far
-/// from their centre, metres (their finest reaches about 30 m at 1080p and
-/// 70 m from its centre).
-const LOD_STEP_M: f32 = 32.0;
-
-/// How far the far land reaches across, metres (its last level ends there).
-const FAR_REACH_M: f32 = 6000.0;
-
-/// The far land is drawn in fine cells this far round the eye, metres (the
-/// fine cells hand over to coarser ones about 15 m out at 1080p) ...
-/// The near window leaves out the rock under the ground (rays stop on the
-/// ground above it). Dug into, the rock round the hole must be there, or
-/// the sky shows through the walls of a cave: the chunks round `dug` that
-/// the window lacks are taken from `world` (outside the home box of
-/// `home` chunks). Returns the bricks to upload.
-fn rock_round(near: &mut Level, dug: &[IVec3], world: &World, home: IVec3) -> Vec<IVec3> {
-    let per = IVec3::splat(BRICKS_PER_AXIS);
-    let (lo, hi) = (near.spec.origin / BRICK, (near.spec.origin + near.spec.dims) / BRICK);
-    let mut bricks = vec![];
-    for &c in dug {
-        for n in (-1..=1).flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| c + IVec3::new(x, y, z)))) {
-            let at_home = n.cmpge(IVec3::ZERO).all() && n.cmplt(home).all();
-            if at_home || !(n * per).cmpge(lo).all() || !((n + IVec3::ONE) * per).cmple(hi).all() || near.world.chunk(n).is_some() {
-                continue;
-            }
-            let Some(ch) = world.shared_chunk(n) else { continue };
-            near.world.insert_shared_chunk(n, ch.clone());
-            bricks.extend((0..64).map(|i| n * per + IVec3::new(i % 4, (i / 4) % 4, i / 16)));
-        }
-    }
-    bricks
-}
-
-const NEAR_HALF_M: f32 = 28.0;
-/// ... and built again once the eye is this far from its centre ...
-const NEAR_STEP_M: f32 = 8.0;
-/// ... centred where the eye will be this many seconds later (building
-/// and sending one takes about half a second).
-const NEAR_LEAD_S: f32 = 1.0;
-/// Sending a built window to the GPU takes about this long, seconds.
-const NEAR_SEND_S: f32 = 0.2;
-
-/// The land past the box is loaded round where the player was last this
-/// far away, metres (see [`papinvox_core::stream`]).
-const FOCUS_STEP_M: f32 = 2.0;
-/// Ticks a focus waits at most for its land to be made (half a second).
-const FOCUS_WAIT_TICKS: u32 = 30;
-
-/// The coarse levels over `world` (`size` cells from the origin), with the
-/// far land of the landscape `origin` around it when it has one, as the
-/// changed chunks `edits` past the box make it.
-/// `old`: the cells of the levels on screen, to take the columns they share
-/// from.
-fn build_lod(world: &World, size: IVec3, origin: &GenParams, centre: IVec2, background: bool, old: Vec<(LevelSpec, World)>, edits: &World) -> Lod {
-    let far = papinvox_core::far::FarLand::new(origin);
-    let edited = far.as_ref().map(|f| papinvox_core::lod::Edited::new(f, edits));
-    let far = edited.as_ref().map(|f| f as &dyn FarTerrain);
-    let reach = (FAR_REACH_M * Engine::cells_per_metre()) as i32;
-    let specs = papinvox_core::lod::plan_at(size, far.map(|f| (f, reach)), centre);
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
-    if background {
-        // the cores left by the land drawn and loaded round the eye
-        use papinvox_core::gen::{as_background, Background};
-        return as_background(Background::Coarse, || Lod::build_lending(world, size, &specs, far, (available - 1).max(1), old));
-    }
-    // first met one by one, the far tree models held the first levels up
-    // (12-14 s at 2.5 cm); drawn here on all cores they take 2-3 s
-    if far.is_some() {
-        papinvox_core::flora::prepare_scene_trees(origin.scene, origin.res);
-    }
-    Lod::build_lending(world, size, &specs, far, available, old)
-}
-
-/// How far the first view is (see [`Engine::load_view`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LoadState {
-    /// The coarse levels (the distant land) are built.
-    pub far: bool,
-    /// The land round the eye in fine cells is built (or not wanted here).
-    pub near: bool,
-}
-
-impl LoadState {
-    /// Everything is built.
-    pub fn built(self) -> bool {
-        self.far && self.near
-    }
-}
-
 impl Engine {
     /// Take over a built world. Its chunks must have non-negative
     /// coordinates; the world is the box from the origin to the furthest one.
@@ -618,14 +480,36 @@ impl Engine {
         Ok(Self::with_chunks(world, chunks))
     }
 
-    /// Generate the world described by `params` (the resolution must already
-    /// be set) and take it over. Saves then store only the changes.
+    /// The scene of `params`, seen from its first view: read from the land
+    /// cache if this build made it before ([`crate::land_cache`]), else
+    /// generated.
+    pub fn open(params: GenParams) -> Self {
+        let (world, cache) = crate::land_cache::world(&params, || papinvox_core::gen::generate_world(&params));
+        if params.trees && papinvox_core::far::FarLand::new(&params).is_some() {
+            // the first view needs the distant tree models: drawn while the
+            // engine is made, which takes few cores
+            let scene = params.scene;
+            std::thread::spawn(move || papinvox_core::flora::prepare_scene_trees(scene));
+        }
+        let mut e = Self::generated(params, world);
+        e.distance.kept = cache;
+        e
+    }
+
+    /// Generate the world described by `params` and take it over, as [`Engine::generated`] does.
     pub fn generate(params: GenParams) -> Self {
         let world = papinvox_core::gen::generate_world(&params);
+        Self::generated(params, world)
+    }
+
+    /// Take over the `world` that `params` generates, seen from its first
+    /// view. Saves then store only the changes.
+    pub fn generated(params: GenParams, world: World) -> Self {
         let mut e = Self::with_chunks(world, params.chunks);
         // a landscape goes on past its box: the land there is loaded round the player
         e.sim.set_terrain(&params);
         e.origin = params;
+        e.camera = crate::views::first_view(&e.origin, &e.sim.world);
         e
     }
 
@@ -639,7 +523,7 @@ impl Engine {
         // the grid takes a felled tree's bricks encoded on the build thread
         sim.encode_bodies = true;
         let size = chunks * CHUNK;
-        let origin = GenParams { res: papinvox_core::res(), chunks, scene: Scene::Stored, ..GenParams::default() };
+        let origin = GenParams { chunks, scene: Scene::Stored, ..GenParams::default() };
         let mut e = Self {
             sim,
             walking_world: Default::default(),
@@ -682,34 +566,9 @@ impl Engine {
             gpu_info: GpuInfo::default(),
             grid,
             uploads: Vec::new(),
-            lod: None,
-            lod_centre: IVec2::new(size.x, size.z) / 2,
-            lod_job: None,
-            lod_patch: None,
-            lod_source: None,
-            lod_cache: None,
-            land_cache: None,
-            lod_missed: Vec::new(),
-            near_stale: false,
-            lod_stale: false,
-            lod_uploads: Vec::new(),
-            lod_new: false,
-            near: None,
-            near_at: None,
-            near_job: None,
-            loading: false,
-            load_seen: (LoadState::default(), None),
-            near_new: false,
-            near_uploads: Vec::new(),
-            outside: World::new(),
-            near_missed: Vec::new(),
-            near_vel: Vec2::ZERO,
-            focus_wait: 0,
-            near_started: None,
-            near_build_s: 0.0,
+            distance: distance::Distance::around(IVec2::new(size.x, size.z) / 2),
             tick_change: None,
             upload_change: None,
-            near_seen: None,
             size,
             next_op: 1,
             last_edit_tick: 0,
@@ -749,9 +608,9 @@ impl Engine {
         Ok(hi + IVec3::ONE)
     }
 
-    /// Cells in one metre at the current resolution ([`papinvox_core::set_res`]).
+    /// Cells in one metre.
     pub fn cells_per_metre() -> f32 {
-        1.0 / papinvox_core::voxel_size_m()
+        1.0 / papinvox_core::VOXEL_M
     }
 
     /// The world's size in cells.
@@ -795,7 +654,8 @@ impl Engine {
         let (o, d) = (self.camera.pos, self.camera.forward());
         let fine = self.grid.raycast(o, d, 4096).hit().filter(|h| h.t <= reach);
         // the far land round the eye, in the same cells
-        let far = self.near.as_ref().and_then(|l| l.grid.raycast(o, d, 4096).hit()).filter(|h| h.t <= reach && !self.in_world(h.cell));
+        let boxed = |c: IVec3| c.cmpge(IVec3::ZERO).all() && c.cmplt(self.size).all();
+        let far = self.near().and_then(|l| l.grid.raycast(o, d, 4096).hit()).filter(|h| h.t <= reach && !boxed(h.cell));
         match (fine, far) {
             (Some(a), Some(b)) => Some(if b.t < a.t { b } else { a }),
             (a, b) => a.or(b),
@@ -871,7 +731,7 @@ impl Engine {
     /// what it leaves unsupported falls, and loose pieces nearby are thrown
     /// (see [`Command::Explode`]). Undoable like an edit; returns the op id.
     pub fn explode(&mut self, at: IVec3, radius_m: f32) -> u64 {
-        let radius = radius_m / papinvox_core::voxel_size_m();
+        let radius = radius_m / papinvox_core::VOXEL_M;
         self.builtin_sound(Sound::Blast { strength: (radius_m / 2.0).clamp(0.0, 1.0) }, Some(at.as_vec3()), 1.0);
         let op_id = self.next_op();
         self.sim.submit(Command::Explode { op_id, center: at, radius });
@@ -888,7 +748,7 @@ impl Engine {
     /// `strength_n` newtons (0: never). The joints are in
     /// [`Sim::joints`], those that snapped last tick in [`Sim::snapped`].
     pub fn join(&mut self, kind: papinvox_core::joint::JointKind, a: Vec3, b: Vec3, length_m: f32, axis: Vec3, strength_n: f32) {
-        let length = length_m / papinvox_core::voxel_size_m();
+        let length = length_m / papinvox_core::VOXEL_M;
         self.sim.submit(Command::Join { kind: kind as u8, a, b, length, axis, strength: strength_n });
     }
 
@@ -1134,44 +994,7 @@ impl Engine {
     /// rebuilds the whole GPU mirror. Undo history and the carried piece are
     /// dropped, particles cleared.
     pub fn replace_sim(&mut self, mut sim: Sim, fresh: Option<Vec<IVec3>>) {
-        self.next_op = sim
-            .log
-            .iter()
-            .filter_map(|c| match c.cmd {
-                Command::Edit { op_id, .. }
-                | Command::Undo { op_id, .. }
-                | Command::Object { op_id, .. }
-                | Command::Explode { op_id, .. }
-                | Command::Stroke { op_id, .. }
-                | Command::Launch { op_id, .. }
-                | Command::Grow { op_id, .. }
-                | Command::Stamp { op_id, .. } => Some(op_id),
-                Command::Push { .. }
-                | Command::Pull { .. }
-                | Command::Strike { .. }
-                | Command::Hold { .. }
-                | Command::Join { .. }
-                | Command::Drive { .. }
-                | Command::Unjoin { .. }
-                | Command::Throw { .. }
-                | Command::Ignite { .. }
-                | Command::Row { .. }
-                | Command::Tow { .. }
-                | Command::Crosscut { .. }
-                | Command::Hew { .. }
-                | Command::Pump { .. }
-                | Command::Transfer { .. }
-                | Command::SprayWater { .. }
-                | Command::Rules { .. }
-                | Command::Focus { .. } => None,
-            })
-            .max()
-            .unwrap_or(0)
-            + 1;
-        // an older world goes on under the rules of this build
-        if sim.support_rev < papinvox_core::sim::SUPPORT_REV {
-            sim.submit(Command::Rules { rev: papinvox_core::sim::SUPPORT_REV });
-        }
+        self.next_op = sim.log.iter().filter_map(|c| c.cmd.op_id()).max().unwrap_or(0) + 1;
         self.end_ride();
         // the tools a game chose belong to the game, not to the world, and
         // so does the size its saplings go in at
@@ -1198,510 +1021,28 @@ impl Engine {
         self.last_edit_tick = sim.tick;
         self.brush_pulse = None;
         self.sim = sim;
-        // the levels kept on disk are of the world as made
-        self.land_cache = None;
         self.walking_world = Default::default();
+        let home = self.size / CHUNK;
         match fresh {
             Some(chunks) => {
-                let bricks: Vec<IVec3> = chunks.iter().flat_map(|&c| (0..64).map(move |i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16))).collect();
-                let up = self.grid.update(&self.sim.world, &bricks);
-                self.uploads.push(up);
-                // the changed land past the box is the save's now; land the
-                // player had changed there is drawn again as generated
-                let had = self.outside.chunk_coords().next().is_some();
-                self.outside = World::new();
-                self.take_outside_changes();
-                self.track_outside(&bricks);
-                self.track_lod(&bricks);
-                if had {
-                    self.near_at = None;
-                    self.near_stale = true;
-                    self.lod_stale = true;
-                }
+                let bricks: Vec<IVec3> = chunks.iter().flat_map(|&c| distance::bricks_of(c)).collect();
+                self.uploads.push(self.grid.update(&self.sim.world, &bricks));
+                self.distance.reload_edits(&self.sim.world, home);
+                self.distance.follow(&self.sim.world, &bricks, home);
                 self.view.reset_history = true;
             }
             None => {
-                let chunks = self.size / CHUNK;
-                self.grid = GpuGrid::from_world(&self.sim.world, IVec3::ZERO, chunks * (CHUNK / BRICK));
+                self.grid = GpuGrid::from_world(&self.sim.world, IVec3::ZERO, home * BRICKS_PER_AXIS);
                 self.uploads.clear();
                 self.view.rebuild = true;
-                // the levels are made again from the new world when asked for
-                // (a build under way is left to finish and dropped)
-                let wanted = self.lod.is_some() || self.lod_job.is_some() || self.lod_patch.take().is_some();
-                self.lod = None;
-                self.lod_job = None;
-                self.lod_source = None;
-                self.lod_uploads.clear();
-                self.lod_new = true;
-                self.near = None;
-                self.near_at = None;
-                self.near_job = None;
-                self.near_new = true;
-                self.near_uploads.clear();
-                self.outside = World::new();
-                self.take_outside_changes();
-                self.near_missed.clear();
-                if wanted {
+                // the levels are made again from the new world
+                if self.distance.restart(&self.sim.world, home) {
                     self.want_lod();
                 }
             }
         }
         if let Some(up) = self.grid.set_bodies(&self.sim.bodies) {
             self.uploads.push(up);
-        }
-    }
-
-    /// Build the first view, the distant land and the land round the eye,
-    /// on every core: call it each frame of a loading screen until it says
-    /// both are built, then [`Engine::end_loading`]. (In play they are
-    /// built in the background on a share of the cores, and at 2.5 cm the
-    /// distant levels took over a minute so.)
-    pub fn load_view(&mut self) -> LoadState {
-        self.loading = true;
-        self.track_lod(&[]);
-        self.start_lod(false);
-        self.start_near(false);
-        let state = LoadState { far: self.lod.is_some() && self.lod_job.is_none(), near: self.near_job.is_none() };
-        let since = *self.load_seen.1.get_or_insert_with(std::time::Instant::now);
-        let seen = std::mem::replace(&mut self.load_seen.0, state);
-        if state.far && !seen.far {
-            println!("distant land built {:.1} s into the first view", since.elapsed().as_secs_f32());
-        }
-        if state.near && !seen.near {
-            println!("land round the eye built {:.1} s into the first view", since.elapsed().as_secs_f32());
-        }
-        state
-    }
-
-    /// The first view is on screen: from now on the far land is built in
-    /// the background.
-    pub fn end_loading(&mut self) {
-        self.loading = false;
-        // what was made, not read, is kept for the next start (written
-        // now, not while the first view was built on every core)
-        let world = self.land_cache.as_mut().and_then(|c| c.unwritten.take().map(|w| (c.store.clone(), c.world_key, w)));
-        let lod = self
-            .lod_cache
-            .take()
-            .filter(|c| !c.2.load(std::sync::atomic::Ordering::Relaxed))
-            .and_then(|(store, key, _)| Some((store, key, self.lod.as_ref()?.cells())));
-        if world.is_none() && lod.is_none() {
-            return;
-        }
-        std::thread::spawn(move || {
-            let t = std::time::Instant::now();
-            if let Some((store, key, w)) = world {
-                if let Err(e) = store.write("world", key, &papinvox_core::cache::world_bytes(&w, key)) {
-                    eprintln!("land cache: the world was not kept ({e})");
-                }
-            }
-            if let Some((store, key, lod)) = lod {
-                if let Err(e) = store.write("lod", key, &papinvox_core::cache::lod_bytes(&lod, key)) {
-                    eprintln!("land cache: the distant land was not kept ({e})");
-                }
-            }
-            println!("land kept for the next start in {:.1} s", t.elapsed().as_secs_f32());
-        });
-    }
-
-    /// Build distant levels on a worker when first requested and when
-    /// travel moves the landscape windows away from their last centre.
-    pub fn want_lod(&mut self) {
-        self.start_lod(true);
-        self.start_near(false);
-    }
-
-    /// Keep the far land in fine cells around the eye: built again on a
-    /// worker once the eye is [`NEAR_STEP_M`] from its centre (`wait`: here
-    /// and now).
-    fn start_near(&mut self, wait: bool) {
-        if let Some(job) = self.near_job.take_if(|j| wait || j.is_finished()) {
-            if let Some(at) = self.near_started.take() {
-                // how long a window takes, to build the next one far enough ahead
-                let took = at.elapsed().as_secs_f32();
-                self.near_build_s = if self.near_build_s == 0.0 { took } else { self.near_build_s + (took - self.near_build_s) * 0.5 };
-            }
-            if let Ok(mut level) = job.join() {
-                // the player's changes made while it was built
-                if let Some(l) = &mut level {
-                    let mut bricks = vec![];
-                    for &c in &self.near_missed {
-                        if let Some(ch) = self.outside.shared_chunk(c) {
-                            l.world.insert_shared_chunk(c, ch.clone());
-                            bricks.extend((0..64).map(|i| c * 4 + IVec3::new(i % 4, (i / 4) % 4, i / 16)));
-                        }
-                    }
-                    let missed = std::mem::take(&mut self.near_missed);
-                    bricks.extend(rock_round(l, &missed, &self.sim.world, self.size / CHUNK));
-                    let (lo, hi) = (l.spec.origin / BRICK, (l.spec.origin + l.spec.dims) / BRICK);
-                    bricks.retain(|b| b.cmpge(lo).all() && b.cmplt(hi).all());
-                    l.grid.update(&l.world, &bricks);
-                }
-                if let Some(old) = std::mem::replace(&mut self.near, level) {
-                    std::thread::spawn(move || drop(old)); // thousands of chunks
-                }
-                self.near_new = true;
-                self.near_uploads.clear();
-            }
-        }
-        if self.near_job.is_some() {
-            return;
-        }
-        let Some(far) = papinvox_core::far::FarLand::new(&self.origin) else { return };
-        let m = Self::cells_per_metre();
-        let pos = self.camera.pos;
-        let now = std::time::Instant::now();
-        if let Some((last, at)) = self.near_seen.replace((pos, now)) {
-            let dt = (now - at).as_secs_f32();
-            if dt > 1e-3 {
-                let v = Vec2::new(pos.x - last.x, pos.z - last.z) / dt;
-                // a jump (a teleport, a reset) is no speed
-                let v = if v.length() > 400.0 * m { Vec2::ZERO } else { v };
-                self.near_vel = self.near_vel.lerp(v, (dt * 4.0).min(1.0));
-            }
-        }
-        // centred where the eye will be once it is built and sent; at speed
-        // that is further than at a walk, but never so far that the eye is
-        // not in it when it starts
-        let ahead_s = NEAR_LEAD_S.max(self.near_build_s + NEAR_SEND_S);
-        let lead = if wait { Vec2::ZERO } else { (self.near_vel * ahead_s).clamp_length_max((NEAR_HALF_M - NEAR_STEP_M) * m) };
-        let eye = (Vec2::new(pos.x, pos.z) + lead).floor().as_ivec2();
-        if self.near_at.is_some_and(|c| (eye - c).abs().max_element() < (NEAR_STEP_M * m) as i32) {
-            return;
-        }
-        // high above the land its coarse levels are as sharp as these (built
-        // a little before, for a landing)
-        if pos.y - far.ground_y(pos.x, pos.z) > 2.0 * NEAR_HALF_M * m {
-            return;
-        }
-        self.near_at = Some(eye);
-        let (size, half) = (self.size, (NEAR_HALF_M * m) as i32);
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        // all but the frame's own core, shared by priority with the land
-        // loaded ahead and the coarse levels (see `Background`)
-        let now_or_never = wait || self.loading;
-        let workers = if now_or_never { cores } else { (cores - 1).max(1) };
-        let edits = self.outside.snapshot();
-        self.near_missed.clear();
-        // the window on screen lends this one its columns
-        let stale = std::mem::take(&mut self.near_stale);
-        let old = self.near.as_ref().filter(|_| !stale).map(|l| (l.spec, l.world.snapshot()));
-        // the columns the simulation's land made are not made again
-        let cache = self.sim.stream.as_ref().map(|st| st.cache());
-        self.near_started = Some(now);
-        let job = std::thread::spawn(move || {
-            let build = || match &cache {
-                Some(cache) => {
-                    papinvox_core::lod::near_level(size, &papinvox_core::stream::CachedFar { far: &far, cache }, eye, half, workers, Some(&edits), old)
-                }
-                None => papinvox_core::lod::near_level(size, &far, eye, half, workers, Some(&edits), old),
-            };
-            if now_or_never {
-                build()
-            } else {
-                papinvox_core::gen::as_background(papinvox_core::gen::Background::Near, build)
-            }
-        });
-        self.near_job = Some(job);
-        if wait {
-            self.start_near(true);
-        }
-    }
-
-    /// The far land in fine cells around the eye, once built (see
-    /// `Renderer::stage_near`).
-    pub fn near(&self) -> Option<&Level> {
-        self.near.as_ref()
-    }
-
-    /// Whether [`Engine::near`] changed since the last call.
-    pub fn take_near_change(&mut self) -> bool {
-        std::mem::take(&mut self.near_new)
-    }
-
-    /// The player's changes to [`Engine::near`] since the last call (send
-    /// them with `Renderer::apply_near_upload`).
-    pub fn take_near_uploads(&mut self) -> Vec<Upload> {
-        std::mem::take(&mut self.near_uploads)
-    }
-
-    /// Is `cell` in the generated box, which the main grid draws (the land
-    /// past it is drawn by the windows of far land)?
-    fn in_world(&self, cell: IVec3) -> bool {
-        cell.cmpge(IVec3::ZERO).all() && cell.cmplt(self.size).all()
-    }
-
-    /// Copy the changed land past the box (and over and under it) from the
-    /// world.
-    fn take_outside_changes(&mut self) {
-        let size = self.size / CHUNK;
-        let inside = |c: &IVec3| c.cmpge(IVec3::ZERO).all() && c.cmplt(size).all();
-        let mut keys: Vec<IVec3> = self.sim.world.chunk_coords().filter(|c| !inside(c)).copied().collect();
-        keys.sort_unstable_by_key(|c| (c.x, c.y, c.z));
-        for c in keys {
-            let ch = self.sim.world.shared_chunk(c).unwrap();
-            if ch.revision > 0 {
-                self.outside.insert_shared_chunk(c, ch.clone());
-            }
-        }
-        self.outside.revision += 1;
-    }
-
-    /// The world changed in the bricks `dirty`: those past the box go to the
-    /// copy of the changed land there and to the window drawn in fine cells.
-    fn track_outside(&mut self, dirty: &[IVec3]) {
-        let home = self.size / BRICK;
-        let out: Vec<IVec3> = dirty.iter().copied().filter(|b| !(b.cmpge(IVec3::ZERO).all() && b.cmplt(home).all())).collect();
-        if out.is_empty() {
-            return;
-        }
-        let mut chunks: Vec<IVec3> = out.iter().map(|b| b.div_euclid(IVec3::splat(BRICKS_PER_AXIS))).collect();
-        chunks.sort_unstable_by_key(|c| (c.x, c.y, c.z));
-        chunks.dedup();
-        for &c in &chunks {
-            match self.sim.world.shared_chunk(c) {
-                Some(ch) => self.outside.insert_shared_chunk(c, ch.clone()),
-                None => drop(self.outside.unload_chunk(c)),
-            }
-            if self.near_job.is_some() {
-                self.near_missed.push(c);
-            }
-        }
-        self.outside.revision += 1;
-        // Building vertically doesn't move the horizontal streaming
-        // centre. Request a taller fine window before a tower outgrows it.
-        if self.near.is_none() && self.near_job.is_none() {
-            self.near_at = None;
-        }
-        if let Some(near) = &mut self.near {
-            let (lo, hi) = (near.spec.origin / BRICK, (near.spec.origin + near.spec.dims) / BRICK);
-            let mut patch = vec![];
-            let reserve = (30 * papinvox_core::res() + BRICK - 1) / BRICK;
-            for b in out {
-                if (lo.x..hi.x).contains(&b.x) && (lo.z..hi.z).contains(&b.z) && (b.y < lo.y || b.y >= hi.y - reserve) {
-                    self.near_at = None;
-                }
-                if b.cmpge(lo).all() && b.cmplt(hi).all() {
-                    let brick = self.sim.world.brick(b).cloned().unwrap_or(papinvox_core::world::Brick::Empty);
-                    if near.world.put_brick(b, brick) {
-                        patch.push(b);
-                    }
-                }
-            }
-            patch.extend(rock_round(near, &chunks, &self.sim.world, self.size / CHUNK));
-            if !patch.is_empty() {
-                self.near_uploads.push(near.grid.update(&near.world, &patch));
-            }
-        }
-    }
-
-    /// Keep the land past the box loaded round the player (or the eye):
-    /// a new focus each [`FOCUS_STEP_M`], and the land ahead generated early.
-    fn follow_land(&mut self) {
-        if !self.endless {
-            self.sim.stream = None;
-            return;
-        }
-        if self.sim.stream.is_none() {
-            // a landscape given to the engine after it was made goes on too
-            self.sim.set_terrain(&self.origin);
-        }
-        let Some(st) = &self.sim.stream else { return };
-        let m = Self::cells_per_metre();
-        let pos = self.player.as_ref().map_or(self.camera.pos, |p| p.pos);
-        // high above the land there is nothing to touch
-        if let Some(far) = papinvox_core::far::FarLand::new(&self.origin) {
-            if self.player.is_none() && pos.y - far.ground_y(pos.x, pos.z) > 2.0 * NEAR_HALF_M * m {
-                return;
-            }
-        }
-        let at = pos.floor().as_ivec3();
-        let step = (FOCUS_STEP_M * m) as i32;
-        let moved = st.focus().is_none_or(|f| IVec2::new(f.x - at.x, f.z - at.z).abs().max_element() >= step);
-        let lead = (self.near_vel * NEAR_LEAD_S * 1.5).clamp_length_max(2.0 * NEAR_STEP_M * m);
-        // A focus whose nearest land is not made yet has it made on the
-        // simulation's thread in the middle of a tick (179 ms once in fast
-        // flight): it waits a few ticks for the generating threads instead.
-        // The land under the player and the bodies loads all the same.
-        let waits = moved && self.focus_wait < FOCUS_WAIT_TICKS && !st.made_around(at);
-        st.prefetch(if waits { at } else { at + IVec3::new(lead.x as i32, 0, lead.y as i32) });
-        if waits {
-            self.focus_wait += 1;
-        } else if moved {
-            self.focus_wait = 0;
-            self.sim.submit(Command::Focus { at });
-        }
-    }
-
-    fn start_lod(&mut self, background: bool) {
-        self.finish_patch(!background);
-        if self.lod_patch.is_some() || self.lod_job.is_some() {
-            return;
-        }
-        let eye = IVec2::new(self.camera.pos.x.floor() as i32, self.camera.pos.z.floor() as i32);
-        // Leave the current windows on screen while the next set builds.
-        // Use a dead band so crossing a chunk edge cannot launch a rebuild
-        // every time the walker changes direction.
-        let distance = (eye - self.lod_centre).abs().max_element();
-        let recenter = distance >= (LOD_STEP_M * Self::cells_per_metre()) as i32 && papinvox_core::far::FarLand::new(&self.origin).is_some();
-        if self.lod.is_some() && !recenter && !self.lod_stale {
-            return;
-        }
-        if recenter {
-            self.lod_centre = eye;
-        }
-        let centre = self.lod_centre;
-        let world = self.lod_source.take().unwrap_or_else(|| self.sim.world.snapshot());
-        let (size, origin) = (self.size, self.origin.clone());
-        self.lod_missed.clear();
-        let mut old = self.lod.as_mut().map(Lod::take_cells).unwrap_or_default();
-        let stale = std::mem::take(&mut self.lod_stale);
-        let edits = self.outside.snapshot();
-        // the first view of the world as made: kept on disk (see `land_cache`)
-        self.lod_cache = None;
-        if let Some(c) = self
-            .land_cache
-            .as_ref()
-            .filter(|c| self.loading && (stale || old.is_empty()) && c.revision == world.revision && edits.chunk_coords().next().is_none())
-        {
-            let reach = (FAR_REACH_M * Self::cells_per_metre()) as i32;
-            let parts = [centre.x, centre.y, size.x, size.y, size.z, reach].map(i32::to_le_bytes);
-            let key = papinvox_core::cache::key(&[b"lod", &c.world_key.to_le_bytes(), &parts.concat()]);
-            self.lod_cache = Some((c.store.clone(), key, Arc::default()));
-        }
-        let cached = self.lod_cache.clone();
-        self.lod_job = Some(std::thread::spawn(move || {
-            if stale {
-                old.clear(); // here, not on the frame thread
-            }
-            if let Some((store, key, read)) = cached {
-                if let Some(lod) = store.read("lod", key).and_then(|b| papinvox_core::cache::lod_from_bytes(&b, key)) {
-                    read.store(true, std::sync::atomic::Ordering::Relaxed);
-                    // the land past the box drawn in fine cells meets them
-                    std::thread::spawn(move || papinvox_core::flora::prepare_scene_trees(origin.scene, origin.res));
-                    return (lod, world);
-                }
-            }
-            (build_lod(&world, size, &origin, centre, background, old, &edits), world)
-        }));
-    }
-
-    /// Wait until the coarse levels are built (still pictures, benchmarks).
-    pub fn wait_lod(&mut self) {
-        self.start_lod(false);
-        while let Some(job) = self.lod_job.take() {
-            let Ok(lod) = job.join() else {
-                self.lod_stale = true;
-                break;
-            };
-            self.finish_lod(lod);
-            self.start_lod(false);
-        }
-        self.start_near(true);
-    }
-
-    /// The coarse levels, once built. (While the next ones are built their
-    /// cells are away; their GPU forms stay.)
-    pub fn lod(&self) -> Option<&Lod> {
-        self.lod.as_ref()
-    }
-
-    /// Changes of the coarse levels since the last call: whether they were
-    /// built anew (send them whole with `Renderer::set_lod`), and the
-    /// uploads of each level otherwise.
-    pub fn take_lod_changes(&mut self) -> (bool, Vec<(usize, Upload)>) {
-        (std::mem::take(&mut self.lod_new), std::mem::take(&mut self.lod_uploads))
-    }
-
-    fn finish_lod(&mut self, (mut lod, source): (Lod, World)) {
-        self.lod_source = papinvox_core::far::FarLand::new(&self.origin).map(|_| source);
-        let missed = std::mem::take(&mut self.lod_missed);
-        if !missed.is_empty() {
-            lod.update(&self.sim.world, &missed);
-            self.sync_lod_source(&missed);
-        }
-        if let Some(retired) = self.lod.replace(lod) {
-            // A window contains thousands of separately allocated chunks.
-            // Releasing those on the frame thread stalls the swap even
-            // when the new GPU buffer is uploaded in slices.
-            std::thread::spawn(move || drop(retired));
-        }
-        self.lod_uploads.clear();
-        self.lod_new = true;
-    }
-
-    // Reuse the worker's input on the next window shift. Cloning the
-    // entire editable world on the frame thread would interrupt flight.
-    fn sync_lod_source(&mut self, dirty: &[IVec3]) {
-        Self::copy_lod_source(&mut self.lod_source, &self.sim.world, dirty);
-    }
-
-    fn copy_lod_source(source: &mut Option<World>, world: &World, dirty: &[IVec3]) {
-        if let Some(source) = source {
-            for &b in dirty {
-                source.put_brick(b, world.brick(b).cloned().unwrap_or(papinvox_core::world::Brick::Empty));
-            }
-        }
-    }
-
-    // Only take ownership once the renderer has consumed prior uploads.
-    // Never interrupt a full rebuild or an outstanding view transfer.
-    fn start_patch(&mut self, dirty: &[IVec3]) -> bool {
-        if self.lod_job.is_some() || self.lod_new || !self.lod_uploads.is_empty() || self.loading {
-            return false;
-        }
-        let Some(mut lod) = self.lod.take() else { return false };
-        let world = self.sim.world.snapshot();
-        let mut source = self.lod_source.take();
-        let dirty = dirty.to_vec();
-        self.lod_patch = Some(std::thread::spawn(move || {
-            Self::copy_lod_source(&mut source, &world, &dirty);
-            let uploads = lod.update(&world, &dirty);
-            LevelPatch { lod, source, uploads }
-        }));
-        true
-    }
-
-    fn finish_patch(&mut self, wait: bool) {
-        let Some(job) = self.lod_patch.take_if(|j| wait || j.is_finished()) else { return };
-        let LevelPatch { mut lod, source, uploads } = job.join().expect("coarse terrain update");
-        self.lod_source = source;
-        self.lod_uploads.extend(uploads);
-        // Edits made during the reduction must win over its snapshot.
-        let missed = std::mem::take(&mut self.lod_missed);
-        if !missed.is_empty() {
-            self.sync_lod_source(&missed);
-            self.lod_uploads.extend(lod.update(&self.sim.world, &missed));
-        }
-        self.lod = Some(lod);
-    }
-
-    /// Bring the coarse levels after the changed bricks `dirty` (or keep them
-    /// for a build under way), and take a finished build.
-    fn track_lod(&mut self, dirty: &[IVec3]) {
-        self.finish_patch(false);
-        if self.lod_patch.is_some() {
-            self.lod_missed.extend_from_slice(dirty);
-            return;
-        }
-        if self.lod_job.as_ref().is_some_and(|j| j.is_finished()) {
-            match self.lod_job.take().map(|j| j.join()) {
-                Some(Ok(lod)) => self.finish_lod(lod),
-                // the cells it had are gone
-                _ => self.lod_stale = true,
-            }
-        }
-        if dirty.is_empty() {
-            return;
-        }
-        if self.lod_job.is_some() {
-            self.lod_missed.extend_from_slice(dirty);
-            return;
-        }
-        self.sync_lod_source(dirty);
-        if let Some(lod) = &mut self.lod {
-            let ups = lod.update(&self.sim.world, dirty);
-            self.lod_uploads.extend(ups);
         }
     }
 
@@ -1759,7 +1100,7 @@ impl Engine {
             let litres = units as f32 / f32::from(papinvox_core::water::UNIT);
             self.status = format!("{} {litres:.1} L", self.ui_text(if drain { "Drained" } else { "Poured" }));
             let mut surface = at;
-            while !drain && surface.y - at.y < 20 * papinvox_core::res() && self.sim.world.material(surface) == ids::WATER {
+            while !drain && surface.y - at.y < 20 * papinvox_core::RES && self.sim.world.material(surface) == ids::WATER {
                 surface.y += 1;
             }
             self.effects.pump(surface.as_vec3() + Vec3::splat(0.5), drain, litres);
@@ -1842,40 +1183,13 @@ impl Engine {
             // changed outside a tick (a load, a game's own edit): not known
             let change = change.unwrap_or_default();
             self.upload_change = Some(self.upload_change.map_or(change, |c| c.max(change)));
-            self.track_outside(&dirty);
         }
-        // A detached crown changes thousands of bricks at once. Both
-        // mirrors only read the finished tick and write separate buffers.
+        self.distance.follow(&self.sim.world, &dirty, self.size / CHUNK);
         let mut ready = self.sim.take_ready_bricks();
-        let large = dirty.len() >= 1024;
-        let fine = |grid: &mut GpuGrid, world: &World| {
-            if large && !ready.is_empty() {
-                grid.update_for_detach(world, &dirty)
-            } else {
-                grid.update(world, &dirty)
-            }
-        };
-        let patching = dirty.len() >= 4096 && !ready.is_empty() && self.start_patch(&dirty);
-        let parallel = large && self.lod_job.is_none();
-        if let Some(lod) = self.lod.as_mut().filter(|_| parallel) {
-            let world = &self.sim.world;
-            let source = &mut self.lod_source;
-            let (up, levels) = std::thread::scope(|scope| {
-                let coarse = scope.spawn(|| {
-                    Self::copy_lod_source(source, world, &dirty);
-                    lod.update(world, &dirty)
-                });
-                (fine(&mut self.grid, world), coarse.join().expect("level update"))
-            });
-            self.uploads.push(up);
-            self.lod_uploads.extend(levels);
-        } else {
-            if !dirty.is_empty() {
-                self.uploads.push(fine(&mut self.grid, &self.sim.world));
-            }
-            if !patching {
-                self.track_lod(&dirty);
-            }
+        if !dirty.is_empty() {
+            // a felled crown takes thousands of bricks out at once, encoded
+            // already as they were
+            self.uploads.push(if ready.is_empty() { self.grid.update(&self.sim.world, &dirty) } else { self.grid.update_for_detach(&self.sim.world, &dirty) });
         }
         if let Some(up) = self.grid.set_scene(&self.sim.bodies, &self.field.props, &mut ready) {
             self.uploads.push(up);
@@ -1902,7 +1216,7 @@ impl Engine {
                 *dist = (*dist + self.input.wheel * 0.25 * cpm).clamp(0.9 * cpm, 4.0 * cpm);
             } else if self.controls.editing && self.menu.tool == Tool::Select && self.selected_box().is_some() {
                 // the marked box grows or shrinks at the top, 10 cm a notch
-                self.raise_box(self.input.wheel.signum() as i32 * papinvox_core::res());
+                self.raise_box(self.input.wheel.signum() as i32 * papinvox_core::RES);
             } else if let (true, Tool::Stamp, Some(p)) = (self.controls.editing, self.menu.tool, &self.clipboard) {
                 self.clipboard = Some(Arc::new(p.rotated_y(if self.input.wheel > 0.0 { 1 } else { -1 })));
             } else if self.controls.editing && !self.controls.sculpting && !self.controls.materials.is_empty() {
@@ -1910,7 +1224,7 @@ impl Engine {
                 self.select_material((self.controls.selected as i32 - self.input.wheel.signum() as i32).rem_euclid(n) as usize);
             }
         }
-        self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) };
+        self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) * self.controls.time_pace };
         let sway = self.settings.sway * (1. - self.settings.snow[1].clamp(0., 1.));
         self.effects.falling_leaves(&self.grid, self.camera.pos, self.settings.wind, sway, self.settings.dt);
         let rain = self.settings.liquid_rain();
@@ -1944,8 +1258,6 @@ impl Engine {
         }
         self.ride_camera();
         self.update_targeting();
-        self.settings.crosshair = false;
-        self.settings.hotbar = None;
         self.ui.begin(self.gpu_info.output_size);
         game.frame(self, dt);
         self.refresh_props();
@@ -1962,7 +1274,7 @@ impl Engine {
 
     /// Every flame there is, in global cells: on the land and on bodies.
     fn find_fires(&self) -> Vec<Flame> {
-        let mut all = papinvox_core::lights::land_flames(&self.grid, self.near.as_ref().map(|l| &l.grid));
+        let mut all = papinvox_core::lights::land_flames(&self.grid, self.near().map(|l| &l.grid));
         for (i, b) in self.sim.bodies.iter().enumerate() {
             let wicks = self.grid.body_lights(i).iter().filter_map(|l| l.flame_on(b.pos, b.rot)).collect();
             all.extend(papinvox_core::lights::join_flames(wicks));
@@ -1980,7 +1292,7 @@ impl Engine {
     /// and flowing water within earshot, the rain, and fires.
     fn listen(&self) -> Ambience {
         let cpm = Self::cells_per_metre();
-        let w = 2 * papinvox_core::res();
+        let w = 2 * papinvox_core::RES;
         let eye = self.camera.pos;
         let wc = papinvox_core::water::wcell(eye.floor().as_ivec3());
         let water = &self.sim.water;
@@ -2490,124 +1802,126 @@ impl Engine {
         }
     }
 
-    fn movement(&mut self, dt: f32, push_bodies: bool) {
-        let (f, r, _) = self.camera.basis();
-        let flat = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
-        let k = |a: &str| self.action_held(a);
-        let mut v = Vec3::ZERO;
-        if k(action::FORWARD) {
-            v += flat;
-        }
-        if k(action::BACK) {
-            v -= flat;
-        }
-        if k(action::RIGHT) {
-            v += r;
-        }
-        if k(action::LEFT) {
-            v -= r;
-        }
-        // the stick adds to the keys; alone it walks as far as it is pushed
+    /// Which way the keys and the stick point over the ground (a unit vector
+    /// or zero), and how far: a stick pushed half way walks half as fast.
+    fn heading(&self) -> (Vec3, f32) {
+        let (f, right, _) = self.camera.basis();
+        let ahead = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
+        let axis = |plus, minus| f32::from(self.action_held(plus)) - f32::from(self.action_held(minus));
+        let keys = Vec2::new(axis(action::RIGHT, action::LEFT), axis(action::FORWARD, action::BACK));
         let stick = self.input.stick_move;
-        let amount = if v != Vec3::ZERO { 1.0 } else { stick.length().min(1.0) };
-        v += flat * stick.y + r * stick.x;
-        let jump = k(action::JUMP);
-        let crouch = k(action::CROUCH);
-        let run = k(action::RUN);
+        let amount = if keys != Vec2::ZERO { 1.0 } else { stick.length().min(1.0) };
+        let v = keys + stick;
+        ((ahead * v.y + right * v.x).with_y(0.0).normalize_or_zero(), amount)
+    }
+
+    fn movement(&mut self, dt: f32, push_bodies: bool) {
+        match self.player.take() {
+            Some(mut pl) => {
+                self.walk(&mut pl, dt, push_bodies);
+                self.player = Some(pl);
+            }
+            None => self.fly_on(dt),
+        }
+    }
+
+    fn fly_on(&mut self, dt: f32) {
+        let (mut v, mut amount) = self.heading();
+        for (key, way) in [(action::JUMP, Vec3::Y), (action::CROUCH, Vec3::NEG_Y)] {
+            if self.action_held(key) {
+                v += way;
+                amount = 1.0;
+            }
+        }
+        let speed = if self.action_held(action::RUN) { self.controls.fly_fast_speed } else { self.controls.fly_speed };
+        self.camera.pos += v.normalize_or_zero() * amount * speed * Self::cells_per_metre() * dt;
+    }
+
+    fn walk(&mut self, pl: &mut Player, dt: f32, push_bodies: bool) {
         let cpm = Self::cells_per_metre();
-        let held = self.held.map(|h| h.0);
-        let lift = self.climbing_velocity();
-        if let Some(pl) = &mut self.player {
-            let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
-            self.sim.player_crouch_in(ground, pl, crouch);
-            let speed = if pl.swimming { self.controls.swim_speed / papinvox_core::player::SWIM_PACE } else { self.controls.walk_speed }
-                * if pl.swimming {
-                    1.0
-                } else if pl.crouching {
-                    0.45
-                } else if run {
-                    self.controls.run_factor
-                } else {
-                    1.0
-                };
-            let mut wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * amount * speed * cpm;
-            if run && !pl.crouching && pl.on_ground && !pl.swimming && wish != Vec3::ZERO && self.controls.run_factor > 1.0 {
-                self.effort.run_s += dt;
+        let [run, crouch, jump] = [action::RUN, action::CROUCH, action::JUMP].map(|a| self.action_held(a));
+        let (heading, amount) = self.heading();
+        let lift = self.climbing_velocity(pl);
+        let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
+        self.sim.player_crouch_in(ground, pl, crouch);
+        let c = &self.controls;
+        let speed = if pl.swimming {
+            c.swim_speed / papinvox_core::player::SWIM_PACE
+        } else if pl.crouching {
+            c.walk_speed * 0.45
+        } else if run {
+            c.walk_speed * c.run_factor
+        } else {
+            c.walk_speed
+        };
+        let mut wish = heading * amount * speed * cpm;
+        if run && !pl.crouching && pl.on_ground && !pl.swimming && wish != Vec3::ZERO && c.run_factor > 1.0 {
+            self.effort.run_s += dt;
+        }
+        if let Some(pull) = lift {
+            wish = (pull.with_y(0.0) + wish * 0.42).clamp_length_max(11.0 * cpm);
+            pl.vel.y = pull.y;
+        }
+        let before = pl.clone();
+        self.sim.player_step_in(ground, pl, wish, jump, dt);
+        let under = ground.material((pl.pos - Vec3::Y * 0.5).floor().as_ivec3());
+        self.footsteps(&before, pl, run, under);
+        // leaning on a loose piece pushes it (not the one in hand)
+        if push_bodies {
+            let held = self.held.map(|h| h.0);
+            match self.sim.push_contact(pl, wish) {
+                Some(Command::Push { body, .. }) if Some(body) == held => {}
+                Some(push) => self.sim.submit(push),
+                None => {}
             }
-            if let Some(pull) = lift {
-                wish = (pull.with_y(0.0) + wish * 0.42).clamp_length_max(11.0 * cpm);
-                pl.vel.y = pull.y;
-            }
-            let (was_ground, was_swimming, fall, before) = (pl.on_ground, pl.swimming, -pl.vel.y, pl.pos);
-            self.sim.player_step_in(ground, pl, wish, jump, dt);
-            // steps, jumps, landings and getting into water, heard at the feet
-            let feet = pl.pos;
-            let mut heard: Vec<(Sound, f32)> = vec![];
-            if pl.on_ground && !was_ground && fall > 3.0 * cpm {
-                let strength = ((fall / cpm - 3.0) / 7.0).clamp(0.0, 1.0);
-                heard.push((Sound::Land { strength }, 0.5 + 0.5 * strength));
-                self.stride = 0.0;
-            } else if was_ground && !pl.on_ground && pl.vel.y > 0.0 {
-                heard.push((Sound::Jump, 0.5));
-                self.effort.jumps += 1;
-            }
-            if pl.swimming && !was_swimming {
-                let strength = (fall / cpm / 8.0).clamp(0.2, 1.0);
-                heard.push((Sound::Splash { strength }, 0.7));
-            }
-            if pl.on_ground && !pl.swimming {
-                self.stride += Vec3::new(feet.x - before.x, 0.0, feet.z - before.z).length();
-                let every = STRIDE_M
-                    * cpm
-                    * if pl.crouching {
-                        0.7
-                    } else if run {
-                        1.3
-                    } else {
-                        1.0
-                    };
-                if self.stride > every {
-                    self.stride = 0.0;
-                    let under = ground.material((feet - Vec3::Y * 0.5).floor().as_ivec3());
-                    let quiet = if pl.crouching { 0.25 } else { 0.5 };
-                    heard.push((Sound::Step { hardness: hardness(under) }, quiet));
-                }
-            } else if pl.swimming {
-                // a stroke every so often while swimming along
-                self.stride += Vec3::new(feet.x - before.x, 0.0, feet.z - before.z).length();
-                if self.stride > SWIM_STROKE_M * cpm {
-                    self.stride = 0.0;
-                    heard.push((Sound::Swim, 0.5));
-                }
-            }
-            for (sound, volume) in heard {
-                self.builtin_sound(sound, Some(feet), volume);
-            }
-            let Some(pl) = &mut self.player else { return };
-            // leaning on a loose piece pushes it (not the one in hand)
-            if let Some(push) =
-                push_bodies.then(|| self.sim.push_contact(pl, wish)).flatten().filter(|c| !matches!(c, Command::Push { body, .. } if Some(*body) == held))
-            {
-                self.sim.submit(push);
-            }
-            // the eye follows steps and crouching smoothly, never more than 30 cm behind
-            let eye = pl.eye();
-            let lag = 0.3 * cpm;
-            let y = if pl.on_ground { self.camera.pos.y + (eye.y - self.camera.pos.y) * (dt * 14.0).min(1.0) } else { eye.y };
-            self.camera.pos = Vec3::new(eye.x, y.clamp(eye.y - lag, eye.y + lag), eye.z);
+        }
+        // the eye follows steps and crouching smoothly, never more than 30 cm behind
+        let eye = pl.eye();
+        let lag = 0.3 * cpm;
+        let y = if pl.on_ground { self.camera.pos.y + (eye.y - self.camera.pos.y) * (dt * 14.0).min(1.0) } else { eye.y };
+        self.camera.pos = eye.with_y(y.clamp(eye.y - lag, eye.y + lag));
+    }
+
+    /// Steps, jumps, landings and getting into water, heard at the feet.
+    /// `under`: what the player stands on.
+    fn footsteps(&mut self, before: &Player, pl: &Player, run: bool, under: MaterialId) {
+        let cpm = Self::cells_per_metre();
+        // m/s downward as the tick began
+        let fall = -before.vel.y / cpm;
+        let mut hear = |sound, volume| self.builtin_sound(sound, Some(pl.pos), volume);
+        if pl.swimming && !before.swimming {
+            hear(Sound::Splash { strength: (fall / 8.0).clamp(0.2, 1.0) }, 0.7);
+        }
+        if pl.on_ground && !before.on_ground && fall > 3.0 {
+            let strength = ((fall - 3.0) / 7.0).clamp(0.0, 1.0);
+            hear(Sound::Land { strength }, 0.5 + 0.5 * strength);
+            self.stride = 0.0;
+        } else if before.on_ground && !pl.on_ground && pl.vel.y > 0.0 {
+            hear(Sound::Jump, 0.5);
+            self.effort.jumps += 1;
+        } else if pl.climbing() && !before.climbing() {
+            // the hands on the edge
+            hear(Sound::Step { hardness: 0.5 }, 0.6);
+            self.effort.jumps += 1;
+        }
+        if !pl.swimming && !pl.on_ground {
             return;
         }
-        let mut amount = amount;
-        if jump {
-            v += Vec3::Y;
-            amount = 1.0;
+        let pace = match () {
+            _ if pl.swimming => SWIM_STROKE_M,
+            _ if pl.crouching => STRIDE_M * 0.7,
+            _ if run => STRIDE_M * 1.3,
+            _ => STRIDE_M,
+        };
+        self.stride += (pl.pos - before.pos).with_y(0.0).length();
+        if self.stride > pace * cpm {
+            self.stride = 0.0;
+            if pl.swimming {
+                self.builtin_sound(Sound::Swim, Some(pl.pos), 0.5);
+            } else {
+                self.builtin_sound(Sound::Step { hardness: hardness(under) }, Some(pl.pos), if pl.crouching { 0.25 } else { 0.5 });
+            }
         }
-        if crouch {
-            v -= Vec3::Y;
-            amount = 1.0;
-        }
-        let speed = if run { self.controls.fly_fast_speed } else { self.controls.fly_speed } * cpm;
-        self.camera.pos += v.normalize_or_zero() * amount * speed * dt;
     }
 }
 
@@ -2619,88 +1933,5 @@ fn hardness(m: MaterialId) -> f32 {
         m_::STONE | m_::BRICK | m_::GRAVEL | m_::GLOW => 1.0,
         m_::PLANKS | m_::LOG | m_::BARK_BIRCH | m_::BARK_PINE | m_::HEARTWOOD | m_::POST | m_::BEAM_X | m_::BEAM_Z => 0.5,
         _ => 0.0,
-    }
-}
-
-struct LevelPatch {
-    lod: Lod,
-    source: Option<World>,
-    uploads: Vec<(usize, Upload)>,
-}
-
-#[cfg(test)]
-mod patch_tests {
-    use super::*;
-    use papinvox_core::world::{Brick, Chunk};
-
-    /// The eye moves on, and the next levels are built from the cells of the
-    /// last: what is dug before and meanwhile is in them, as if they were
-    /// built from nothing.
-    #[test]
-    fn edits_during_a_build_reach_the_levels_made_from_the_last() {
-        papinvox_core::set_res(1);
-        let mut e = Engine::generate(GenParams { chunks: IVec3::new(4, 8, 10), trees: false, bridge: false, ..Default::default() });
-        e.wait_lod();
-        let dig = |e: &mut Engine, at: IVec3| {
-            let mut bricks = vec![];
-            for i in 0..64 {
-                let b = at + IVec3::new(i % 4, (i / 4) % 4, i / 16);
-                e.sim.world.fill_box(b * 8, b * 8 + 8, ids::GLOW);
-                bricks.push(b);
-            }
-            e.track_lod(&bricks);
-        };
-        dig(&mut e, IVec3::new(4, 24, 8));
-        let last = e.lod().unwrap().cells();
-        e.camera.pos.x -= (LOD_STEP_M + 1.0) * Engine::cells_per_metre();
-        e.start_lod(true);
-        assert!(e.lod_job.is_some());
-        assert!(e.lod().unwrap().levels.iter().all(|l| l.world.chunk_coords().next().is_none()), "the cells are lent");
-        dig(&mut e, IVec3::new(8, 24, 20));
-        e.wait_lod();
-        assert!(e.lod_missed.is_empty());
-        let fresh = build_lod(&e.sim.world, e.size, &e.origin, e.lod_centre, false, vec![], &e.outside);
-        let lod = e.lod().unwrap();
-        assert_eq!(lod.levels.len(), fresh.levels.len());
-        for ((l, f), (_, last)) in lod.levels.iter().zip(&fresh.levels).zip(&last) {
-            assert_eq!(l.spec, f.spec);
-            assert!(f.world.chunk_coords().next().is_some());
-            let coords: std::collections::HashSet<IVec3> = l.world.chunk_coords().chain(f.world.chunk_coords()).copied().collect();
-            for c in coords {
-                let same =
-                    |a: Option<&Chunk>, b: Option<&Chunk>| (0..64).all(|k| a.map_or(&Brick::Empty, |a| a.brick(k)) == b.map_or(&Brick::Empty, |b| b.brick(k)));
-                // (A column the finer level has just reached, or left, may
-                // stay as it was: made by the landscape in place of reduced
-                // from that level, or the other way round.)
-                let lent = l.world.chunk(c);
-                assert!(same(lent, f.world.chunk(c)) || same(lent, last.chunk(c)), "level {} chunk {c}", l.spec.shift);
-            }
-        }
-        // 32 cells a side: whole cells up to level 5
-        for l in lod.levels.iter().filter(|l| l.spec.shift <= 5) {
-            for at in [IVec3::new(4, 24, 8), IVec3::new(8, 24, 20)] {
-                assert_eq!(l.world.material((at * 8) >> l.spec.shift), ids::GLOW, "level {}, dug at {at}", l.spec.shift);
-            }
-        }
-    }
-
-    #[test]
-    fn edits_during_a_coarse_patch_win_over_the_snapshot() {
-        let chunks = IVec3::splat(4);
-        let mut e = Engine::with_chunks(World::with_chunks(chunks), chunks);
-        let spec = LevelSpec { shift: 1, origin: IVec3::ZERO, dims: IVec3::splat(64) };
-        e.lod = Some(Lod::from_levels(vec![(spec, World::with_chunks(IVec3::splat(2)))]));
-        e.lod_source = Some(e.sim.world.snapshot());
-        e.sim.world.fill_box(IVec3::ZERO, IVec3::splat(8), ids::STONE);
-        assert!(e.start_patch(&[IVec3::ZERO]));
-        e.sim.world.fill_box(IVec3::ZERO, IVec3::splat(8), ids::DIRT);
-        e.track_lod(&[IVec3::ZERO]);
-        e.finish_patch(true);
-        assert_eq!(e.lod().unwrap().levels[0].world.material(IVec3::ONE), ids::DIRT);
-        assert_eq!(e.lod_source.as_ref().unwrap().material(IVec3::ONE), ids::DIRT);
-        assert!(!e.start_patch(&[IVec3::ZERO]), "pending uploads must be submitted first");
-        let (fresh, uploads) = e.take_lod_changes();
-        assert!(!fresh && !uploads.is_empty());
-        assert!(e.lod_missed.is_empty());
     }
 }

@@ -64,8 +64,8 @@ fn mat(key: &str) -> MaterialId {
 /// A torch: a wooden shaft in an iron collar and the wick on top. Boxes in
 /// cells from its foot.
 fn torch(at: IVec3) -> Vec<(IVec3, IVec3, MaterialId)> {
-    let r = papinvox_core::res();
-    let h = (r / 2).max(1);
+    let r = papinvox_core::RES;
+    let h = r / 2;
     let side = IVec3::new(h, 0, h);
     vec![
         (at - side, at + side + IVec3::Y * 4 * r, ids::POST),
@@ -76,7 +76,7 @@ fn torch(at: IVec3) -> Vec<(IVec3, IVec3, MaterialId)> {
 
 /// The hall: 12 by 8 m, on a lawn with a pond behind it.
 fn hall() -> World {
-    let r = papinvox_core::res();
+    let r = papinvox_core::RES;
     let m = 10 * r;
     let chunks = (IVec3::new(24, 9, 24) * m + 31) / 32;
     let mut w = World::with_chunks(chunks);
@@ -99,7 +99,7 @@ fn hall() -> World {
         let x = lo.x + m / 2 + i * (2 * m + 3 * r);
         let (a, b) = (IVec3::new(x, lo.y + 8 * r, hi.z), IVec3::new(x + 14 * r, hi.y - 8 * r, hi.z + wall));
         w.fill_box(a, b, AIR);
-        let pane = (a + IVec3::Z * (wall / 2), b - IVec3::Z * (wall / 2 - (r / 2).max(1)));
+        let pane = (a + IVec3::Z * (wall / 2), b - IVec3::Z * (wall / 2 - r / 2));
         match i {
             1 | 3 => {
                 let p = 3 * r + r / 2;
@@ -176,6 +176,6 @@ impl Game for Hall {
 
 fn main() -> Result<(), String> {
     materials()?;
-    let config = Config { title: "Glass hall".into(), res: 2, extra_looks: LOOKS.into(), ..Config::default() };
+    let config = Config { title: "Glass hall".into(), extra_looks: LOOKS.into(), ..Config::default() };
     run(config, hall, Hall)
 }

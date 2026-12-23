@@ -1,11 +1,12 @@
-//! Support / detachment and a temporary kinematic fall.
+//! What a change to the world leaves without support.
 //!
-//! * Face-sharing solid cells are connected; edge/corner contact is not a bond.
-//! * Anchors: the world floor (y == `anchor_y`) and any unloaded neighbour
-//!   (unknown support ⇒ keep the part fixed, per the plan).
-//! * Search is a depth-first walk that tries "down" first, so a supported
-//!   cell usually proves support in ~height steps instead of flooding terrain.
-//! * Detached parts become rigid bodies: see [`crate::body`] and [`crate::physics`].
+//! * Cells that share a face are connected; an edge or corner is no bond.
+//! * What reaches the world's floor or land that is not loaded is held.
+//! * The search ([`SupportJob`]) walks depth first and tries "down" first,
+//!   so a held cell usually proves it in about its height in steps instead
+//!   of flooding the terrain.
+//! * Parts that come loose become rigid bodies: see [`crate::body`] and
+//!   [`crate::physics`].
 
 pub use crate::fasthash::CellHasher;
 use crate::material::{blocks_ray, is_foliage};
@@ -14,6 +15,13 @@ use glam::IVec3;
 use std::hash::BuildHasherDefault;
 
 pub type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<CellHasher>>;
+
+/// Everything at or under this y is held.
+const FLOOR: i32 = 0;
+
+/// The most cells one walk takes in, 16 m³ of solid wood or masonry (128 MB
+/// of cells); a part larger than that is taken for held.
+const MAX_WALK: usize = 8_000_000;
 
 /// What straight-down column checks already showed, per (x, z):
 /// * `gap`: (gap y, top y): every cell in `gap+1 ..= top` sits on the same
@@ -33,12 +41,8 @@ pub struct ColumnMemo {
 /// Exact shortcut: is the straight column below `p` solid down to the floor
 /// (or into unloaded space)? A vertical run of solid cells is face-connected,
 /// so this proves `p` anchored. Uniform solid bricks are skipped whole.
-fn column_anchored(world: &World, p: IVec3, anchor_y: i32, memo: &mut ColumnMemo) -> bool {
-    column_anchored_low(world, p, anchor_y, memo, &mut 0)
-}
-
-/// [`column_anchored`] that also lowers `low` to the lowest y it read.
-fn column_anchored_low(world: &World, p: IVec3, anchor_y: i32, memo: &mut ColumnMemo, low: &mut i32) -> bool {
+/// `low` is lowered to the lowest y read.
+fn column_anchored(world: &World, p: IVec3, memo: &mut ColumnMemo, low: &mut i32) -> bool {
     let in_solid = |memo: &ColumnMemo, y: i32| memo.solid.get(&(p.x, p.z)).copied().filter(|&(lo, hi)| y >= lo && y <= hi);
     if in_solid(memo, p.y).is_some() {
         return true;
@@ -70,7 +74,7 @@ fn column_anchored_low(world: &World, p: IVec3, anchor_y: i32, memo: &mut Column
     };
     loop {
         *low = (*low).min(y);
-        if y <= anchor_y {
+        if y <= FLOOR {
             return ok(memo, y);
         }
         if let Some((lo, _)) = in_solid(memo, y) {
@@ -95,7 +99,7 @@ fn column_anchored_low(world: &World, p: IVec3, anchor_y: i32, memo: &mut Column
                         let mut g = gb.y;
                         loop {
                             let next = g * BRICK - 1;
-                            if next <= anchor_y || in_solid(memo, next).is_some() {
+                            if next <= FLOOR || in_solid(memo, next).is_some() {
                                 break;
                             }
                             match world.brick(IVec3::new(gb.x, g - 1, gb.z)) {
@@ -129,130 +133,12 @@ const NEIGH: [IVec3; 6] = [
     IVec3::new(0, 1, 0),
 ];
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Support {
-    Anchored,
-    /// Detached component (cells sorted for determinism).
-    Detached(Vec<IVec3>),
-    /// Work budget exhausted: treated as supported, retried later.
-    BudgetExceeded,
-}
-
 /// Does `m` hold anything up? Every solid but foliage: leaves, flowers and
 /// reeds hang on the wood or ground they touch, but a crown leaning on a
 /// neighbour's crown or on a slope does not keep a cut tree standing.
 #[inline]
 pub fn carries(m: MaterialId) -> bool {
     blocks_ray(m) && !is_foliage(m)
-}
-
-/// Cells the plain walks ([`component`], [`detached_after_removal`]) join:
-/// those that carry (they leave foliage alone; [`SupportJob`] shares it out).
-pub fn is_bonding(m: MaterialId) -> bool {
-    carries(m)
-}
-
-/// Explore the component containing `start`.
-pub fn component(world: &World, start: IVec3, anchor_y: i32, budget: usize) -> Support {
-    component_cached(world, start, anchor_y, budget, &mut HashSet::default(), &mut ColumnMemo::default())
-}
-
-/// Like [`component`], but reuses and extends a set of cells already proven
-/// to be anchored (or given up on: over budget), so many seeds from one edit
-/// share the work.
-pub fn component_cached(world: &World, start: IVec3, anchor_y: i32, budget: usize, anchored: &mut HashSet<IVec3>, memo: &mut ColumnMemo) -> Support {
-    if anchored.contains(&start) {
-        return Support::Anchored;
-    }
-    if !is_bonding(world.material(start)) {
-        return Support::Detached(vec![]);
-    }
-    // the walk's first step, without allocating: most seeds stand on a column
-    if start.y <= anchor_y || column_anchored(world, start, anchor_y, memo) {
-        anchored.insert(start);
-        return Support::Anchored;
-    }
-    let mut seen: HashSet<IVec3> = HashSet::default();
-    let mut stack = vec![start];
-    seen.insert(start);
-    while let Some(p) = stack.pop() {
-        if p.y <= anchor_y || column_anchored(world, p, anchor_y, memo) {
-            anchored.extend(seen);
-            return Support::Anchored;
-        }
-        if seen.len() > budget {
-            // Over budget counts as supported; remember the cells so other
-            // seeds on the same part stop at once instead of walking it again.
-            anchored.extend(seen);
-            return Support::BudgetExceeded;
-        }
-        // push in reverse so that NEIGH[0] (down) is popped first
-        for d in NEIGH.iter().rev() {
-            let q = p + *d;
-            if seen.contains(&q) {
-                continue;
-            }
-            let v = world.get(q);
-            if v == Voxel::Unloaded || anchored.contains(&q) {
-                anchored.extend(seen);
-                return Support::Anchored;
-            }
-            if matches!(v, Voxel::Solid(m) if is_bonding(m)) {
-                seen.insert(q);
-                stack.push(q);
-            }
-        }
-    }
-    let mut v: Vec<IVec3> = seen.into_iter().collect();
-    v.sort_by_key(|p| (p.y, p.z, p.x));
-    Support::Detached(v)
-}
-
-/// Set of cells as a bitset over their bounding box (a hash set when the box
-/// would be huge): membership tests for big removals stay cheap.
-enum CellBits {
-    Bits { lo: IVec3, size: IVec3, bits: Vec<u64> },
-    Hash(HashSet<IVec3>),
-}
-
-impl CellBits {
-    fn new(cells: &[IVec3]) -> Self {
-        let lo = cells.iter().fold(IVec3::MAX, |a, &c| a.min(c));
-        let hi = cells.iter().fold(IVec3::MIN, |a, &c| a.max(c));
-        let size = (hi - lo + IVec3::ONE).max(IVec3::ONE);
-        let n = size.x as u64 * size.y as u64 * size.z as u64;
-        if cells.is_empty() || n > 1 << 28 {
-            return CellBits::Hash(cells.iter().copied().collect());
-        }
-        let mut bits = vec![0u64; n.div_ceil(64) as usize];
-        for &c in cells {
-            let d = c - lo;
-            let i = d.x as usize + size.x as usize * (d.y as usize + size.y as usize * d.z as usize);
-            bits[i >> 6] |= 1 << (i & 63);
-        }
-        CellBits::Bits { lo, size, bits }
-    }
-
-    #[inline]
-    fn contains(&self, c: &IVec3) -> bool {
-        match self {
-            CellBits::Hash(h) => h.contains(c),
-            CellBits::Bits { lo, size, bits } => {
-                let d = *c - *lo;
-                if d.cmplt(IVec3::ZERO).any() || d.cmpge(*size).any() {
-                    return false;
-                }
-                let i = d.x as usize + size.x as usize * (d.y as usize + size.y as usize * d.z as usize);
-                bits[i >> 6] >> (i & 63) & 1 != 0
-            }
-        }
-    }
-}
-
-/// Removed cells as runs along +x (start, length), in the order they are
-/// listed: an edit lists whole rows, so a big dig is a few runs per row.
-pub fn removal_runs(cells: impl IntoIterator<Item = IVec3>) -> Vec<(IVec3, u32)> {
-    merge_runs(cells.into_iter().map(|c| (c, 1)))
 }
 
 /// Runs (start, length) along +x joined where one continues the last.
@@ -267,7 +153,7 @@ pub fn merge_runs(runs: impl IntoIterator<Item = (IVec3, u32)>) -> Vec<(IVec3, u
     out
 }
 
-/// The cells next to a removal (given as [`removal_runs`]) that were not
+/// The cells next to a removal (given as [`merge_runs`] joins it) that were not
 /// removed themselves, in the order the removal lists them (each removed
 /// cell's neighbors in `NEIGH` order), each once: the later copies of a
 /// seed are always skipped by the search, so dropping them changes nothing.
@@ -377,64 +263,10 @@ fn row_words(mut i: usize, b: u32, len: usize) -> impl Iterator<Item = (usize, u
     })
 }
 
-/// After cells were removed, find components that lost their support.
-/// `removed` are the cells that became non-solid.
-pub fn detached_after_removal(world: &World, removed: &[IVec3], anchor_y: i32, budget: usize, budget_hits: &mut u64) -> Vec<Vec<IVec3>> {
-    let mut out: Vec<Vec<IVec3>> = vec![];
-    let mut claimed: HashSet<IVec3> = HashSet::default();
-    let mut anchored: HashSet<IVec3> = HashSet::default();
-    let mut memo = ColumnMemo::default();
-    // interior cells of a big removal only border other removed cells
-    let gone = CellBits::new(removed);
-    for &r in removed {
-        for d in NEIGH {
-            let s = r + d;
-            if gone.contains(&s) || claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
-                continue;
-            }
-            match component_cached(world, s, anchor_y, budget, &mut anchored, &mut memo) {
-                Support::Detached(cells) => {
-                    claimed.extend(cells.iter().copied());
-                    if !cells.is_empty() {
-                        out.push(cells);
-                    }
-                }
-                Support::BudgetExceeded => *budget_hits += 1,
-                Support::Anchored => {}
-            }
-        }
-    }
-    out
-}
-
-/// Components containing any of `seeds` (e.g. freshly placed cells) that have no support.
-pub fn detached_from_seeds(world: &World, seeds: &[IVec3], anchor_y: i32, budget: usize, budget_hits: &mut u64) -> Vec<Vec<IVec3>> {
-    let mut out = vec![];
-    let mut claimed: HashSet<IVec3> = HashSet::default();
-    let mut anchored: HashSet<IVec3> = HashSet::default();
-    let mut memo = ColumnMemo::default();
-    for &s in seeds {
-        if claimed.contains(&s) || anchored.contains(&s) || !is_bonding(world.material(s)) {
-            continue;
-        }
-        match component_cached(world, s, anchor_y, budget, &mut anchored, &mut memo) {
-            Support::Detached(cells) => {
-                claimed.extend(cells.iter().copied());
-                if !cells.is_empty() {
-                    out.push(cells);
-                }
-            }
-            Support::BudgetExceeded => *budget_hits += 1,
-            Support::Anchored => {}
-        }
-    }
-    out
-}
-
 /// How far leaves go with a falling frame, through leaves, in cells: about
 /// 2 m, the reach of the widest crowns around their twigs.
 pub fn crown_reach() -> u32 {
-    (20 * crate::res()) as u32
+    (20 * crate::RES) as u32
 }
 
 mod crown;
@@ -554,15 +386,11 @@ impl FrameWalk {
         let material = |i: i32| brick.get(row + i as usize);
         let mut a = x;
         let mut b = x;
-        // The 10 cm simulation keeps its single-cell work units and replay
-        // timing. Fine grids discover adjacent cells within the same brick.
-        if crate::res() > 1 {
-            while a > 0 && carries(material(a - 1)) {
-                a -= 1;
-            }
-            while b < 7 && carries(material(b + 1)) {
-                b += 1;
-            }
+        while a > 0 && carries(material(a - 1)) {
+            a -= 1;
+        }
+        while b < 7 && carries(material(b + 1)) {
+            b += 1;
         }
         let start = p - IVec3::X * (x - a);
         for i in a..=b {
@@ -589,14 +417,13 @@ pub struct SupportJob {
     /// Seeds next to removed cells, and placed cells (support on placement).
     pub removal: Vec<IVec3>,
     pub placed: Vec<IVec3>,
-    /// The trunk this job's cut went through, if it did (rule 6).
+    /// The trunk this job's cut went through, if it did.
     pub felled: Option<fell::Felled>,
     /// Sides of that cut weighed so far.
     weighed: usize,
     /// Work units since the job (re)started: re-running this many units on
     /// the same world rebuilds the job's state (checkpoints).
     pub units: u64,
-    budget: usize,
     phase: usize,
     next: usize,
     /// Seeds found on the way (leaves beyond a crown's reach), after the
@@ -617,19 +444,18 @@ pub struct SupportJob {
 impl SupportJob {
     /// A job for the cells that became non-solid (`removed`, as runs) and, if given,
     /// the cells that became solid.
-    pub fn new(removed: &[(IVec3, u32)], placed: Vec<IVec3>, budget: usize) -> Self {
-        Self::from_seeds(removal_seeds(removed), placed, budget)
+    pub fn new(removed: &[(IVec3, u32)], placed: Vec<IVec3>) -> Self {
+        Self::from_seeds(removal_seeds(removed), placed)
     }
 
     /// A job from seed lists as saved in a checkpoint.
-    pub fn from_seeds(removal: Vec<IVec3>, placed: Vec<IVec3>, budget: usize) -> Self {
+    pub fn from_seeds(removal: Vec<IVec3>, placed: Vec<IVec3>) -> Self {
         Self {
             removal,
             placed,
             felled: None,
             weighed: 0,
             units: 0,
-            budget,
             phase: 0,
             next: 0,
             extra: vec![],
@@ -649,7 +475,7 @@ impl SupportJob {
     pub fn restart(&mut self) {
         let (removal, placed) = (std::mem::take(&mut self.removal), std::mem::take(&mut self.placed));
         let felled = self.felled.take();
-        *self = Self { felled, ..Self::from_seeds(removal, placed, self.budget) };
+        *self = Self { felled, ..Self::from_seeds(removal, placed) };
     }
 
     pub fn done(&self) -> bool {
@@ -686,25 +512,20 @@ impl SupportJob {
     /// Do up to `units` units of work; returns the units used. A seed that
     /// is skipped (not solid, or already decided) costs nothing: the edge of
     /// a big brush has many of them and they are cheap.
-    pub fn run(&mut self, world: &World, anchor_y: i32, units: u64) -> u64 {
+    pub fn run(&mut self, world: &World, units: u64) -> u64 {
         // the world may have changed since the last run
         self.memo.bricks.clear();
         let mut used = 0;
         while used < units && !self.done() {
-            used += if self.walk.is_none() { self.next_seed(world, anchor_y) } else { self.walk_step(world, anchor_y) };
+            used += if self.walk.is_none() { self.next_seed(world) } else { self.walk_step(world) };
+        }
+        // On to the next step that costs something, so that the units alone
+        // tell how far a search is (one run again from a checkpoint).
+        while !self.done() && self.walk.is_none() && self.free_seed_ahead(world) {
+            self.next_seed(world);
         }
         self.units += used;
         used
-    }
-
-    /// Take the steps that cost nothing (seeds already decided, the ends of
-    /// the passes) up to the next one that costs a unit. `run(units)` stops as
-    /// soon as `units` are used, so a search re-run from a checkpoint can
-    /// stop just short of `done` where the live one went on to it for free.
-    pub fn run_free(&mut self, world: &World, anchor_y: i32) {
-        while !self.done() && self.walk.is_none() && self.free_seed_ahead(world) {
-            self.next_seed(world, anchor_y);
-        }
     }
 
     /// Would the next seed cost nothing?
@@ -735,7 +556,7 @@ impl SupportJob {
 
     /// Start the walk from the next seed (or finish the phase); returns the
     /// units it cost.
-    fn next_seed(&mut self, world: &World, anchor_y: i32) -> u64 {
+    fn next_seed(&mut self, world: &World) -> u64 {
         let seeds = if self.phase == 0 { &self.removal } else { &self.placed };
         let s = match seeds.get(self.next) {
             Some(&s) => s,
@@ -780,7 +601,7 @@ impl SupportJob {
             return 0;
         }
         let mut low = s.y;
-        let up = s.y <= anchor_y || column_anchored_low(world, s, anchor_y, &mut self.memo, &mut low);
+        let up = s.y <= FLOOR || column_anchored(world, s, &mut self.memo, &mut low);
         self.touch(IVec3::new(s.x, low, s.z));
         if up {
             self.anchored.insert(s);
@@ -795,12 +616,12 @@ impl SupportJob {
     }
 
     /// One pop of the walk (one unit), or a bigger step of it and its units.
-    fn walk_step(&mut self, world: &World, anchor_y: i32) -> u64 {
+    fn walk_step(&mut self, world: &World) -> u64 {
         match self.walk.take().unwrap() {
-            Walk::Frame(walk) => self.frame_pop(world, anchor_y, walk),
+            Walk::Frame(walk) => self.frame_pop(world, walk),
             Walk::Loose { stack, seen, cells } => self.loose_pop(world, stack, seen, cells),
             Walk::Bond(mut bond) => {
-                let verdict = bond.step(world, anchor_y, &mut self.memo);
+                let verdict = bond.step(world, &mut self.memo);
                 if bond.lo.x <= bond.hi.x {
                     self.touch(bond.lo);
                     self.touch(bond.hi);
@@ -831,17 +652,17 @@ impl SupportJob {
         1
     }
 
-    /// The walk of [`component_cached`] over cells that carry, noting the
-    /// foliage it touches.
-    fn frame_pop(&mut self, world: &World, anchor_y: i32, mut walk: FrameWalk) {
+    /// One run of the walk over cells that carry, noting the foliage it
+    /// touches.
+    fn frame_pop(&mut self, world: &World, mut walk: FrameWalk) {
         let Some((p, len)) = walk.stack.pop() else {
             self.walk = Some(Walk::Crown(Box::new(Crown::new(walk.cells, walk.seen, walk.leaves, self.lo, self.hi))));
             return;
         };
         let mut low = p.y;
-        let up = p.y <= anchor_y || column_anchored_low(world, p, anchor_y, &mut self.memo, &mut low);
+        let up = p.y <= FLOOR || column_anchored(world, p, &mut self.memo, &mut low);
         self.touch(IVec3::new(p.x, low, p.z));
-        if up || walk.seen.len() > self.budget {
+        if up || walk.seen.len() > MAX_WALK {
             self.budget_hits += u64::from(!up);
             self.anchored.union(walk.seen);
             return;
@@ -895,7 +716,7 @@ impl SupportJob {
             return;
         };
         self.touch(p);
-        if seen.len() > self.budget {
+        if seen.len() > MAX_WALK {
             self.leaf_held.union(seen);
             self.budget_hits += 1;
             return;
@@ -946,6 +767,15 @@ mod tests {
         w
     }
 
+    /// The parts a removal leaves loose.
+    fn loose(w: &World, cs: &crate::world::ChangeSet) -> Vec<Vec<(IVec3, MaterialId)>> {
+        let mut job = SupportJob::new(&merge_runs(cs.runs.iter().map(|r| (r.start, r.len))), vec![]);
+        while !job.done() {
+            job.run(w, 1000);
+        }
+        job.take_parts()
+    }
+
     /// Two-support beam: cut one → fixed; cut both → one moving component.
     #[test]
     fn two_anchor_beam() {
@@ -955,11 +785,9 @@ mod tests {
         w.apply_edit(3, EditShape::Box { min: IVec3::new(40, 4, 10), max: IVec3::new(42, 20, 12) }, LOG);
         w.apply_edit(4, EditShape::Box { min: IVec3::new(8, 20, 10), max: IVec3::new(44, 22, 12) }, PLANKS);
         let (_, cs) = w.apply_edit(5, EditShape::Box { min: IVec3::new(10, 8, 10), max: IVec3::new(12, 9, 12) }, AIR);
-        let removed: Vec<IVec3> = cs.cells().map(|c| c.0).collect();
-        assert!(detached_after_removal(&w, &removed, 0, 100_000, &mut 0).is_empty());
+        assert!(loose(&w, &cs).is_empty());
         let (_, cs) = w.apply_edit(6, EditShape::Box { min: IVec3::new(40, 8, 10), max: IVec3::new(42, 9, 12) }, AIR);
-        let removed: Vec<IVec3> = cs.cells().map(|c| c.0).collect();
-        let parts = detached_after_removal(&w, &removed, 0, 100_000, &mut 0);
+        let parts = loose(&w, &cs);
         assert_eq!(parts.len(), 1, "beam + upper post stubs form one component");
         // beam 36*2*2 + two post stubs 2*2*11
         assert_eq!(parts[0].len(), 36 * 2 * 2 + 2 * (2 * 2 * 11));
@@ -970,12 +798,11 @@ mod tests {
     fn corner_contact_is_not_support() {
         let mut w = world();
         w.apply_edit(2, EditShape::Box { min: IVec3::new(20, 4, 20), max: IVec3::new(22, 10, 22) }, STONE);
-        // a cube touching the pillar's top only along an edge/corner
+        // a cube that touches the pillar's top only along an edge, once the
+        // cell that joined them is gone
         w.apply_edit(3, EditShape::Box { min: IVec3::new(22, 10, 22), max: IVec3::new(25, 13, 25) }, crate::material::ids::BRICK);
-        match component(&w, IVec3::new(23, 11, 23), 0, 10_000) {
-            Support::Detached(c) => assert_eq!(c.len(), 27),
-            other => panic!("expected detached, got {other:?}"),
-        }
+        let (_, cs) = w.apply_edit(4, EditShape::Cell(IVec3::new(22, 10, 22)), AIR);
+        assert_eq!(loose(&w, &cs)[0].len(), 26);
     }
 
     /// Leaves hold nothing up: a tree whose crown leans on its neighbour's
@@ -996,12 +823,7 @@ mod tests {
         box_(&mut w, 5, [20, 4, 31], [22, 32, 33], LOG);
         box_(&mut w, 6, [38, 4, 31], [40, 32, 33], LOG);
         let (_, cs) = w.apply_edit(7, EditShape::Box { min: IVec3::new(20, 10, 31), max: IVec3::new(22, 11, 33) }, AIR);
-        let removed = merge_runs(cs.runs.iter().map(|r| (r.start, r.len)));
-        let mut job = SupportJob::new(&removed, vec![], 100_000);
-        while !job.done() {
-            job.run(&w, 0, 1000);
-        }
-        let parts = job.take_parts();
+        let parts = loose(&w, &cs);
         assert_eq!(parts.len(), 1, "the cut tree falls");
         let count = |m| parts[0].iter().filter(|c| c.1 == m).count();
         assert_eq!(count(LOG), 2 * 2 * 21, "the trunk above the cut");
@@ -1066,7 +888,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(removal_seeds(&removal_runs(cells.iter().copied())), want);
+            assert_eq!(removal_seeds(&merge_runs(cells.iter().map(|&c| (c, 1)))), want);
         }
     }
 }

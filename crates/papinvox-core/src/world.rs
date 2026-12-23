@@ -105,16 +105,22 @@ impl Brick {
         });
     }
 
-    fn fill_runs(&mut self, i: usize, n: usize, m: MaterialId, mut changed: impl FnMut(usize, usize, MaterialId)) {
-        if !matches!(self, Brick::Mixed(_)) && (0..n).all(|k| self.get(i + k) == m) {
-            return;
-        }
+    /// Every cell, spread out to be written.
+    pub(crate) fn cells_mut(&mut self) -> &mut [MaterialId; CELLS_PER_BRICK] {
         match self {
             Brick::Mixed(_) => {}
             Brick::Packed(p) => *self = Brick::Mixed(p.unpack()),
             _ => *self = Brick::Mixed(Box::new([self.get(0); CELLS_PER_BRICK])),
         }
         let Brick::Mixed(d) = self else { unreachable!() };
+        d
+    }
+
+    fn fill_runs(&mut self, i: usize, n: usize, m: MaterialId, mut changed: impl FnMut(usize, usize, MaterialId)) {
+        if !matches!(self, Brick::Mixed(_)) && (0..n).all(|k| self.get(i + k) == m) {
+            return;
+        }
+        let d = self.cells_mut();
         let mut k = 0;
         for run in d[i..i + n].chunk_by_mut(|a, b| a == b) {
             if run[0] != m {
@@ -156,7 +162,7 @@ impl Brick {
 
     /// Cells whose material passes `test` (air never does), as in
     /// [`Self::solid_bits`].
-    pub(crate) fn bits_where(&self, test: &dyn Fn(MaterialId) -> bool) -> [u64; BRICK as usize] {
+    pub fn bits_where(&self, test: &dyn Fn(MaterialId) -> bool) -> [u64; BRICK as usize] {
         match self {
             Brick::Empty => [0; BRICK as usize],
             Brick::Uniform(m) => [if *m != AIR && test(*m) { u64::MAX } else { 0 }; BRICK as usize],
@@ -1023,10 +1029,34 @@ impl World {
     /// no revision, no undo, chunks made as needed. Call [`World::compact_all`]
     /// when done.
     pub fn fill_box(&mut self, min: IVec3, max: IVec3, m: MaterialId) {
-        for z in min.z..max.z {
-            for y in min.y..max.y {
-                for x in min.x..max.x {
-                    self.set_raw(IVec3::new(x, y, z), m);
+        if min.cmpge(max).any() {
+            return;
+        }
+        // the parts of the box in cubes of `size` cells: their index and
+        // their first and last cells
+        let cubes = |lo: IVec3, hi: IVec3, size: i32| {
+            let (a, b) = (lo.div_euclid(IVec3::splat(size)), (hi - 1).div_euclid(IVec3::splat(size)));
+            let keys = (a.z..=b.z).flat_map(move |z| (a.y..=b.y).flat_map(move |y| (a.x..=b.x).map(move |x| IVec3::new(x, y, z))));
+            keys.map(move |k| (k, lo.max(k * size), hi.min(k * size + size)))
+        };
+        let whole = |lo: IVec3, hi: IVec3, size: i32| hi - lo == IVec3::splat(size);
+        for (c, lo, hi) in cubes(min, max, CHUNK) {
+            if whole(lo, hi, CHUNK) {
+                let chunk = if m == AIR { Chunk::default() } else { Chunk::uniform(m) };
+                self.chunks.insert_shared(c, chunk.shared());
+                continue;
+            }
+            let chunk = self.ensure_chunk(c);
+            for (b, lo, hi) in cubes(lo, hi, BRICK) {
+                let slot = brick_slot((b * BRICK).rem_euclid(IVec3::splat(CHUNK)));
+                if whole(lo, hi, BRICK) {
+                    *chunk.brick_mut(slot) = if m == AIR { Brick::Empty } else { Brick::Uniform(m) };
+                    chunk.compact_slot(slot);
+                    continue;
+                }
+                let brick = chunk.brick_mut(slot);
+                for (z, y) in (lo.z..hi.z).flat_map(|z| (lo.y..hi.y).map(move |y| (z, y))) {
+                    brick.fill(cell_index_in_brick(IVec3::new(lo.x, y, z)), (hi.x - lo.x) as usize, m, |_, _| {});
                 }
             }
         }
@@ -1560,8 +1590,8 @@ impl World {
         (1..=64).any(|k| self.chunks.contains_key(&(c - IVec3::Y * k)))
     }
 
-    /// Counts of the chunks and bricks and their memory, on all cores (a
-    /// world at 2.5 cm holds two million mixed bricks: 5.8 s on one).
+    /// Counts of the chunks and bricks and their memory, on all
+    /// cores.
     pub fn stats(&self) -> WorldStats {
         self.stats_with(true)
     }
@@ -1629,27 +1659,24 @@ impl World {
         s
     }
 
-    /// Order-independent FNV-style hash of all solid cells (deterministic).
+    /// FNV-style hash of all cells, the same however the world was built and
+    /// its bricks are stored.
     pub fn content_hash(&self) -> u64 {
-        let mut keys: Vec<&IVec3> = self.chunks.keys().collect();
+        const START: u64 = 0xcbf29ce484222325;
+        let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x100000001b3);
+        let mut keys: Vec<IVec3> = self.chunks.keys().copied().collect();
         keys.sort_by_key(|c| (c.x, c.y, c.z));
-        let mut h: u64 = 0xcbf29ce484222325;
-        let mut mix = |v: u64| {
-            h ^= v;
-            h = h.wrapping_mul(0x100000001b3);
-        };
-        for c in keys {
-            let ch = &self.chunks[c];
-            mix(c.x as u64);
-            mix(c.y as u64);
-            mix(c.z as u64);
-            for b in ch.bricks() {
-                for i in 0..CELLS_PER_BRICK {
-                    mix(b.get(i) as u64);
+        let chunks = crate::gen::par_map(&keys, |c| {
+            self.chunks[c].bricks().fold(START, |h, b| {
+                let first = b.get(0);
+                if matches!(b, Brick::Empty | Brick::Uniform(_)) || (1..CELLS_PER_BRICK).all(|i| b.get(i) == first) {
+                    mix(h, 1 << 16 | u64::from(first))
+                } else {
+                    (0..CELLS_PER_BRICK).fold(h, |h, i| mix(h, u64::from(b.get(i))))
                 }
-            }
-        }
-        h
+            })
+        });
+        keys.iter().zip(chunks).fold(START, |h, (c, chunk)| [c.x as u64, c.y as u64, c.z as u64, chunk].into_iter().fold(h, mix))
     }
 
     /// Count solid cells per material (mass accounting).
@@ -1693,6 +1720,25 @@ pub struct WorldStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filled_box_is_the_box_filled_cell_by_cell() {
+        let (mut fast, mut slow) = (World::new(), World::new());
+        let boxes = [([-40, -3, 5], [70, 45, 80], 3), ([0, 0, 0], [32, 32, 32], AIR), ([-7, 8, 16], [9, 16, 24], 5), ([3, 3, 3], [3, 9, 9], 4)];
+        for (lo, hi, m) in boxes {
+            let (lo, hi) = (IVec3::from(lo), IVec3::from(hi));
+            fast.fill_box(lo, hi, m);
+            for (z, y, x) in (lo.z..hi.z).flat_map(|z| (lo.y..hi.y).flat_map(move |y| (lo.x..hi.x).map(move |x| (z, y, x)))) {
+                slow.set_raw(IVec3::new(x, y, z), m);
+            }
+        }
+        fast.compact_all();
+        slow.compact_all();
+        for (z, y, x) in (-48..96).flat_map(|z| (-16..64).flat_map(move |y| (-48..96).map(move |x| (z, y, x)))) {
+            let p = IVec3::new(x, y, z);
+            assert_eq!((fast.is_loaded(p), fast.material(p)), (slow.is_loaded(p), slow.material(p)), "{p}");
+        }
+    }
 
     #[test]
     fn compact_preserves_all_slots_and_chooses_the_first_modal_fill() {

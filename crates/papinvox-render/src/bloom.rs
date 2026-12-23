@@ -1,6 +1,7 @@
 //! Bloom (see bloom.wgsl): the bright parts of the frame blurred over a chain
 //! of half-size copies and added back in the blit, before tone mapping.
 
+use crate::gpu::{compute_pipeline, texture, uniform_buffer};
 use crate::HDR_FORMAT;
 
 pub const BLOOM_WGSL: &str = include_str!("shaders/bloom.wgsl");
@@ -18,14 +19,19 @@ pub(crate) struct Bloom {
     /// Group 1 of the blit: the bloom and its strength.
     pub out_bgl: wgpu::BindGroupLayout,
     strength: wgpu::Buffer,
+}
+
+/// The copies for an output size, and what each pass over them is bound to.
+pub(crate) struct Chain {
     sizes: Vec<(u32, u32)>,
     /// Prefilter reading the traced frame (TAA off) or the resolved one.
-    pre_hdr: Option<wgpu::BindGroup>,
-    pre_taa: Option<[wgpu::BindGroup; 2]>,
+    pre_hdr: wgpu::BindGroup,
+    pre_taa: [wgpu::BindGroup; 2],
     downs: Vec<wgpu::BindGroup>,
     /// From the smallest level up.
     ups: Vec<wgpu::BindGroup>,
-    pub out_bg: Option<wgpu::BindGroup>,
+    /// Group 1 of the blit.
+    pub(crate) out: wgpu::BindGroup,
 }
 
 impl Bloom {
@@ -74,59 +80,20 @@ impl Bloom {
         });
         let pl =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bloom pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
-        let pipe = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pl),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let strength = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bloom strength"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
-            prefilter: pipe("prefilter"),
-            down: pipe("down"),
-            up: pipe("up"),
-            bgl,
-            out_bgl,
-            strength,
-            sizes: Vec::new(),
-            pre_hdr: None,
-            pre_taa: None,
-            downs: Vec::new(),
-            ups: Vec::new(),
-            out_bg: None,
-        }
+        let pipe = |entry| compute_pipeline(device, &pl, &module, entry);
+        let strength = uniform_buffer::<[f32; 8]>(device, "bloom strength");
+        Self { prefilter: pipe("prefilter"), down: pipe("down"), up: pipe("up"), bgl, out_bgl, strength }
     }
 
-    /// (Re)make the chain for an output of `size`, reading `hdr` (TAA off) or
+    /// The chain for an output of `size`, reading `hdr` (TAA off) or
     /// `resolved` (TAA on).
-    pub fn bind(&mut self, device: &wgpu::Device, size: (u32, u32), hdr: &wgpu::TextureView, resolved: &[wgpu::TextureView; 2], sampler: &wgpu::Sampler) {
-        self.sizes = (0..LEVELS).map(|i| ((size.0 >> (i + 1)).max(1), (size.1 >> (i + 1)).max(1))).collect();
-        let make = |label, (w, h): (u32, u32)| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: HDR_FORMAT,
-                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let downs: Vec<_> = self.sizes.iter().map(|&s| make("bloom down", s)).collect();
+    pub fn chain(&self, device: &wgpu::Device, size: (u32, u32), hdr: &wgpu::TextureView, resolved: &[wgpu::TextureView; 2], sampler: &wgpu::Sampler) -> Chain {
+        let sizes: Vec<_> = (0..LEVELS).map(|i| ((size.0 >> (i + 1)).max(1), (size.1 >> (i + 1)).max(1))).collect();
+        let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
+        let make = |label, size| texture(device, label, size, HDR_FORMAT, usage).create_view(&Default::default());
+        let downs: Vec<_> = sizes.iter().map(|&s| make("bloom down", s)).collect();
         // ups[i] has the size of level i; the smallest level needs none
-        let ups: Vec<_> = self.sizes[..LEVELS - 1].iter().map(|&s| make("bloom up", s)).collect();
+        let ups: Vec<_> = sizes[..LEVELS - 1].iter().map(|&s| make("bloom up", s)).collect();
         let bg = |src: &wgpu::TextureView, dst: &wgpu::TextureView, add: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bloom bg"),
@@ -139,24 +106,27 @@ impl Bloom {
                 ],
             })
         };
-        self.pre_hdr = Some(bg(hdr, &downs[0], hdr));
-        self.pre_taa = Some(resolved.each_ref().map(|view| bg(view, &downs[0], view)));
-        self.downs = (1..LEVELS).map(|i| bg(&downs[i - 1], &downs[i], &downs[i - 1])).collect();
-        self.ups = (0..LEVELS - 1)
-            .rev()
-            .map(|i| {
-                let smaller = if i == LEVELS - 2 { &downs[i + 1] } else { &ups[i + 1] };
-                bg(smaller, &ups[i], &downs[i])
-            })
-            .collect();
-        self.out_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bloom out bg"),
-            layout: &self.out_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ups[0]) },
-                wgpu::BindGroupEntry { binding: 1, resource: self.strength.as_entire_binding() },
-            ],
-        }));
+        Chain {
+            pre_hdr: bg(hdr, &downs[0], hdr),
+            pre_taa: resolved.each_ref().map(|view| bg(view, &downs[0], view)),
+            downs: (1..LEVELS).map(|i| bg(&downs[i - 1], &downs[i], &downs[i - 1])).collect(),
+            ups: (0..LEVELS - 1)
+                .rev()
+                .map(|i| {
+                    let smaller = if i == LEVELS - 2 { &downs[i + 1] } else { &ups[i + 1] };
+                    bg(smaller, &ups[i], &downs[i])
+                })
+                .collect(),
+            out: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bloom out bg"),
+                layout: &self.out_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ups[0]) },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.strength.as_entire_binding() },
+                ],
+            }),
+            sizes,
+        }
     }
 
     /// How much bloom the blit adds (0: none, the chain need not run), how
@@ -168,24 +138,20 @@ impl Bloom {
         queue.write_buffer(&self.strength, 0, bytemuck::cast_slice(&[strength / LEVELS as f32, exposure, sharpen, 0.0, r, g, b, a.clamp(0.0, 1.0)]));
     }
 
-    pub fn run(&self, cp: &mut wgpu::ComputePass<'_>, taa: Option<usize>) {
+    pub fn run(&self, cp: &mut wgpu::ComputePass<'_>, chain: &Chain, taa: Option<usize>) {
         let dispatch = |cp: &mut wgpu::ComputePass<'_>, (w, h): (u32, u32)| cp.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         cp.set_pipeline(&self.prefilter);
-        let source = match taa {
-            Some(i) => self.pre_taa.as_ref().map(|groups| &groups[i]),
-            None => self.pre_hdr.as_ref(),
-        };
-        cp.set_bind_group(0, source, &[]);
-        dispatch(cp, self.sizes[0]);
+        cp.set_bind_group(0, taa.map_or(&chain.pre_hdr, |i| &chain.pre_taa[i]), &[]);
+        dispatch(cp, chain.sizes[0]);
         cp.set_pipeline(&self.down);
-        for (i, bg) in self.downs.iter().enumerate() {
+        for (bg, &size) in chain.downs.iter().zip(&chain.sizes[1..]) {
             cp.set_bind_group(0, bg, &[]);
-            dispatch(cp, self.sizes[i + 1]);
+            dispatch(cp, size);
         }
         cp.set_pipeline(&self.up);
-        for (k, bg) in self.ups.iter().enumerate() {
+        for (bg, &size) in chain.ups.iter().zip(chain.sizes[..LEVELS - 1].iter().rev()) {
             cp.set_bind_group(0, bg, &[]);
-            dispatch(cp, self.sizes[LEVELS - 2 - k]);
+            dispatch(cp, size);
         }
     }
 }

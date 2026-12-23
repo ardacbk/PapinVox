@@ -652,6 +652,7 @@ impl GpuGrid {
                                     }
                                 }
                             }
+                            words.shrink_to_fit();
                             slabs.push((gz, out, words));
                         }
                         (slabs, lights)
@@ -673,6 +674,12 @@ impl GpuGrid {
             }
         }
         slabs.sort_unstable_by_key(|s| s.0);
+        // What the pool can come to at most: equal records share a place, one
+        // word in eight. Doubling on the way there would hold it three times
+        // over, 1.6 GB of a landscape.
+        let pages = |groups: &[Built]| groups.iter().filter(|g| g.1.len() > 1).count();
+        let most: usize = slabs.iter().map(|(_, groups, data)| data.len() + pages(groups) * (PAGE_MASK + PAGE)).sum();
+        g.pool.reserve_exact(most);
         for (_, groups, data) in slabs {
             for (gi, bricks) in groups {
                 if bricks.len() == 1 && bricks[0].0 == 0 && matches!(bricks[0].1, Encoded::Entry(_)) && g.group_bricks_in_grid(gi) > 1 {
@@ -694,7 +701,7 @@ impl GpuGrid {
         }
         // Room for a felled tree's records: growing any of these in the
         // frame that needs it would copy them whole, over 100 MB of pool.
-        // (What doubling it on the way here left over goes back.)
+        // (What sharing records left over goes back.)
         let room = (g.pool.len() / 4).min(1 << 22);
         g.pool.shrink_to(g.pool.len() + room);
         g.pool.reserve_exact(room);
@@ -1720,7 +1727,7 @@ mod tests {
     /// still match the reference.
     #[test]
     fn two_level_index_follows_edits() {
-        let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, ..Default::default() };
+        let p = GenParams { chunks: IVec3::new(3, 40, 3), trees: false, ..Default::default() };
         let mut w = generate_world(&p);
         let dims = p.chunks * 4;
         let mut g = GpuGrid::from_world(&w, IVec3::ZERO, dims);
@@ -1728,7 +1735,7 @@ mod tests {
         w.drain_dirty_bricks();
         let mut rng = Rng::new(7);
         for i in 0..40u64 {
-            let c = IVec3::new((rng.f32() * 96.0) as i32, 140 + (rng.f32() * 100.0) as i32, (rng.f32() * 96.0) as i32);
+            let c = IVec3::new((rng.f32() * 96.0) as i32, 1150 + (rng.f32() * 100.0) as i32, (rng.f32() * 96.0) as i32);
             w.apply_edit(i + 1, EditShape::Sphere { center: c, radius: 1.0 + rng.f32() * 5.0 }, STONE);
             if i % 3 == 2 {
                 // clear some of them again
@@ -1760,7 +1767,7 @@ mod tests {
 
         let (lo, hi) = (IVec3::ZERO, dims * 8);
         for i in 0..5_000 {
-            let o = Vec3::new(rng.f32() * 140.0 - 22.0, 120.0 + rng.f32() * 180.0, rng.f32() * 140.0 - 22.0);
+            let o = Vec3::new(rng.f32() * 140.0 - 22.0, 1100.0 + rng.f32() * 180.0, rng.f32() * 140.0 - 22.0);
             let d = Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, rng.f32() - 0.5).normalize();
             let a = raycast_reference(&w, lo, hi, o, d, 10_000);
             let b = g.raycast(o, d, 10_000);
@@ -1791,7 +1798,7 @@ mod tests {
     /// what a fresh build says.
     #[test]
     fn shared_records_follow_edits() {
-        let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, ..Default::default() };
+        let p = GenParams { chunks: IVec3::new(3, 40, 3), trees: false, ..Default::default() };
         let mut w = generate_world(&p);
         let dims = p.chunks * 4;
         let mut g = GpuGrid::from_world(&w, IVec3::ZERO, dims);
@@ -1937,13 +1944,16 @@ mod tests {
     /// A single-brick edit uploads only that brick + its index entry.
     #[test]
     fn local_edit_upload_is_local() {
-        let p = GenParams { chunks: IVec3::new(3, 8, 3), trees: false, bridge: false, ..Default::default() };
+        let p = GenParams { chunks: IVec3::new(3, 40, 3), trees: false, bridge: false, ..Default::default() };
         let mut w = generate_world(&p);
         let mut g = GpuGrid::from_world(&w, IVec3::ZERO, p.chunks * 4);
         w.drain_dirty_bricks();
+        // a cell under the surface, in a brick that has lost one already
         let target = IVec3::new(40, 0, 40);
-        // find the surface
-        let top = (0..256).rev().find(|&y| w.is_solid(target.with_y(y))).unwrap();
+        let top = (0..p.size().y).rev().find(|&y| w.is_solid(target.with_y(y)) && y % BRICK < BRICK - 1).unwrap();
+        w.apply_edit(2, EditShape::Cell(target.with_y(top + 1)), PLANKS);
+        let dirty = w.drain_dirty_bricks();
+        g.update(&w, &dirty);
         let (_, cs) = w.apply_edit(1, EditShape::Cell(target.with_y(top)), AIR);
         assert_eq!(cs.bricks.len(), 1);
         let dirty = w.drain_dirty_bricks();

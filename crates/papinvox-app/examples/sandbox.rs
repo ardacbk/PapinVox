@@ -115,6 +115,6 @@ fn main() -> Result<(), String> {
     register(MaterialDef { density: 8900.0, ..MaterialDef::new("copper", [0.72, 0.45, 0.25]) })?;
     // a lantern gives off light: it lights what is around it, with shadows
     register(MaterialDef { density: 900.0, ..MaterialDef::new("lantern", [1.0, 0.85, 0.55]).glowing([4.0, 2.8, 1.2]) })?;
-    let config = Config { title: "Sandbox".into(), res: 2, extra_looks: LOOKS.into(), ..Config::default() };
+    let config = Config { title: "Sandbox".into(), extra_looks: LOOKS.into(), ..Config::default() };
     run(config, island, Sandbox::default())
 }

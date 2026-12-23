@@ -41,78 +41,54 @@ struct Looks {
 }
 
 /// The recipes to draw with (the file's or the built-in ones, then the
-/// extra ones) and where they come from; None when there is neither a file
-/// nor extra ones, for the renderer's own.
-fn looks_source(l: &mut Looks) -> Result<Option<(String, String)>, String> {
-    if l.path.is_none() && l.extra.is_empty() {
-        return Ok(None);
-    }
-    let mut src = match &l.path {
+/// extra ones) and where they come from.
+fn looks_source(l: &mut Looks) -> Result<(String, String), String> {
+    let (mut src, from) = match &l.path {
         Some(p) => {
             l.applied = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?
+            (std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?, p.display().to_string())
         }
-        None => papinvox_render::looks::DEFAULT_LOOKS.to_string(),
+        None => (papinvox_render::looks::DEFAULT_LOOKS.to_string(), "the built-in recipes".to_string()),
     };
-    let from = l.path.as_ref().map_or("the built-in recipes".to_string(), |p| p.display().to_string());
     // line numbers in errors count on from the file into the extra recipes
     src.push('\n');
     src.push_str(&l.extra);
-    Ok(Some((src, from)))
-}
-
-/// A renderer for `grid`, its trace compiled once with the recipes in use
-/// (through `pipelines`, if kept).
-fn make_renderer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    format: wgpu::TextureFormat,
-    grid: &papinvox_core::raycast::GpuGrid,
-    size: (u32, u32),
-    looks: &mut Looks,
-    pipelines: Option<&Pipelines>,
-) -> Result<Renderer, String> {
-    let cache = pipelines.map(|p| p.cache.clone());
-    match looks_source(looks)? {
-        None => Renderer::with_looks(device, queue, format, grid, size, papinvox_render::looks::DEFAULT_LOOKS, cache).map(|(r, _)| r),
-        Some((src, from)) => {
-            Renderer::with_looks(device, queue, format, grid, size, &src, cache).map(|(r, _)| r).map_err(|e| format!("appearance recipes ({from}):{e}"))
-        }
-    }
+    Ok((src, from))
 }
 
 /// The trace's compiled pipelines, kept in the land cache's folder between
 /// starts: the first start compiles them (some 25 s on a laptop's GPU),
-/// later ones read them back in a few seconds. Only where the driver can
+/// later ones read them back in a second or two. Only where the driver can
 /// (Vulkan); `PAPINVOX_CACHE=off` keeps none.
 struct Pipelines {
     cache: wgpu::PipelineCache,
     store: papinvox_core::cache::Store,
     key: u64,
+    /// Bytes of the driver's data on disk: it only ever grows.
+    kept: usize,
 }
 
 impl Pipelines {
     const KIND: &'static str = "pipelines";
     const MAGIC: &'static [u8; 8] = b"PVXPIPE1";
-    /// Over this, what was kept is dropped and only the pipelines in use
-    /// are kept again (each change of the shaders adds to the driver's data).
-    const CAP: usize = 48 << 20;
 
-    fn open(device: &wgpu::Device, adapter: &wgpu::AdapterInfo) -> Option<Self> {
+    /// Those of the shaders drawing with the recipes `looks`. Other shaders
+    /// have a file of their own, and the store lets the oldest files go.
+    fn open(device: &wgpu::Device, adapter: &wgpu::AdapterInfo, looks: &str) -> Option<Self> {
         if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return None;
         }
         let name = wgpu::util::pipeline_cache_key(adapter)?;
         let store = crate::land_cache::store()?;
-        let key = papinvox_core::cache::key(&[Self::KIND.as_bytes(), name.as_bytes()]);
-        let data = store.read(Self::KIND, key).and_then(|b| Self::unwrap(&b).map(<[u8]>::to_vec)).filter(|d| d.len() <= Self::CAP);
+        let key = papinvox_core::cache::key(&[Self::KIND.as_bytes(), name.as_bytes(), papinvox_render::TRACE_WGSL.as_bytes(), looks.as_bytes()]);
+        let data = store.read(Self::KIND, key).and_then(|b| Self::unwrap(&b).map(<[u8]>::to_vec));
         // SAFETY: the data is only ever what `get_data` gave for this
         // adapter, checked whole above (a damaged file is not used); wgpu
         // and the driver check the rest, and with `fallback` an outdated
         // file (another driver, another wgpu) starts an empty cache.
         let cache =
             unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("trace pipelines"), data: data.as_deref(), fallback: true }) };
-        Some(Self { cache, store, key })
+        Some(Self { cache, store, key, kept: data.map_or(0, |d| d.len()) })
     }
 
     /// The driver's data under a checksum of it.
@@ -130,11 +106,23 @@ impl Pipelines {
         (sum == papinvox_core::cache::key(&[data]).to_le_bytes()).then_some(data)
     }
 
-    /// Write what the cache holds now (a no-op when nothing was added).
-    fn keep(&self, renderer: &Renderer) {
-        let Some(data) = renderer.pipeline_cache_data() else { return };
-        if let Err(e) = self.store.write(Self::KIND, self.key, &Self::wrap(&data)) {
-            eprintln!("pipeline cache: not kept ({e})");
+    /// Write what the cache holds now, if anything was added.
+    fn keep(&mut self, renderer: &Renderer) {
+        let Some(data) = renderer.pipeline_cache_data().filter(|d| d.len() != self.kept) else { return };
+        match self.store.write(Self::KIND, self.key, &Self::wrap(&data)) {
+            Ok(()) => self.kept = data.len(),
+            Err(e) => eprintln!("pipeline cache: not kept ({e})"),
+        }
+    }
+}
+
+impl Drop for Gfx {
+    /// Keep the compiled pipelines for the next start, those made in the
+    /// background since this one too.
+    fn drop(&mut self) {
+        if let Some(p) = &mut self.pipelines {
+            self.renderer.wait_for_pipelines();
+            p.keep(&self.renderer);
         }
     }
 }
@@ -194,9 +182,12 @@ impl Gfx {
             checked: Instant::now(),
             enabled: true,
         };
-        let pipelines = Pipelines::open(&device, &adapter_info);
-        let mut renderer = make_renderer(&device, &queue, format, engine.grid(), size, &mut looks, pipelines.as_ref())?;
-        if let Some(p) = &pipelines {
+        let (recipes, from) = looks_source(&mut looks)?;
+        let mut pipelines = Pipelines::open(&device, &adapter_info, &recipes);
+        let cache = pipelines.as_ref().map(|p| p.cache.clone());
+        let (mut renderer, _) =
+            Renderer::with_looks(&device, &queue, format, engine.grid(), size, &recipes, cache).map_err(|e| format!("appearance recipes ({from}):{e}"))?;
+        if let Some(p) = &mut pipelines {
             p.keep(&renderer);
         }
         renderer.render_scale = config.render_scale.clamp(0.25, 1.0);
@@ -209,7 +200,7 @@ impl Gfx {
         engine.gpu_info = crate::engine::GpuInfo {
             adapter: format!("{} ({:?})", adapter_info.name, adapter_info.backend),
             output_size: size,
-            internal_size: renderer.internal_size,
+            internal_size: renderer.internal_size(),
             render_scale: renderer.render_scale,
             scale_limit: renderer.render_scale,
             vsync: config.vsync,
@@ -222,37 +213,19 @@ impl Gfx {
         Ok(Self { device, queue, renderer, adapter_info, format, size, vsync: config.vsync, looks, pipelines })
     }
 
-    /// Keep the compiled pipelines for the next start (at the end: those
-    /// made in the background since the start are in them by then).
-    pub(crate) fn keep_pipelines(&self) {
-        if let Some(p) = &self.pipelines {
-            p.keep(&self.renderer);
+    /// The recipe file changed: draw with it, or with a mistake in it say
+    /// so and stay with the last good recipes.
+    fn load_looks(&mut self, engine: &mut Engine) {
+        let loaded = looks_source(&mut self.looks).and_then(|(src, from)| match self.renderer.set_looks(&self.device, &self.queue, &src) {
+            Ok((n, gr)) => Ok(format!("appearance recipes loaded: {n} recipes, {gr} gradients ({from})")),
+            Err(e) => Err(format!("{from}:{e}")),
+        });
+        if loaded.is_ok() {
+            self.renderer.reset_history();
+            self.renderer.set_looks_enabled(&self.queue, self.looks.enabled);
         }
-    }
-
-    /// Compile the recipes (file or built-in, plus the extra ones). At start
-    /// a mistake is an error; later it is reported and the last good recipes stay.
-    fn load_looks(&mut self, engine: &mut Engine, first: bool) -> Result<(), String> {
-        let Some((src, from)) = looks_source(&mut self.looks)? else {
-            return Ok(());
-        };
-        match self.renderer.set_looks(&self.device, &self.queue, &src) {
-            Ok((n, gr)) => {
-                if !first {
-                    engine.status = format!("appearance recipes loaded: {n} recipes, {gr} gradients ({from})");
-                    println!("{}", engine.status);
-                }
-                self.renderer.reset_history();
-                self.renderer.set_looks_enabled(&self.queue, self.looks.enabled);
-                Ok(())
-            }
-            Err(e) if first => Err(format!("appearance recipes ({from}):{e}")),
-            Err(e) => {
-                engine.status = format!("error in the appearance recipes, keeping the previous ones: {from}:{e}");
-                println!("{}", engine.status);
-                Ok(())
-            }
-        }
+        engine.status = loaded.unwrap_or_else(|e| format!("error in the appearance recipes, keeping the previous ones: {e}"));
+        println!("{}", engine.status);
     }
 
     pub(crate) fn adapt_scale(&mut self, engine: &mut Engine, scale: &mut AutoScale, dt: f64, now: Instant) {
@@ -285,7 +258,10 @@ impl Gfx {
         let mut reconfigure = false;
         if req.rebuild {
             // (compiled once, with the recipes in use)
-            self.renderer = make_renderer(&self.device, &self.queue, self.format, engine.grid(), self.size, &mut self.looks, self.pipelines.as_ref())
+            let cache = self.pipelines.as_ref().map(|p| p.cache.clone());
+            self.renderer = looks_source(&mut self.looks)
+                .and_then(|(src, _)| Renderer::with_looks(&self.device, &self.queue, self.format, engine.grid(), self.size, &src, cache))
+                .map(|(renderer, _)| renderer)
                 .unwrap_or_else(|e| {
                     engine.status = format!("error in the appearance recipes, drawing with the built-in ones: {e}");
                     println!("{}", engine.status);
@@ -328,7 +304,7 @@ impl Gfx {
             if let Some(p) = &self.looks.path {
                 let stamp = std::fs::metadata(p).and_then(|m| m.modified()).ok();
                 if stamp.is_some() && stamp != self.looks.applied {
-                    let _ = self.load_looks(engine, false);
+                    self.load_looks(engine);
                 }
             }
         }
@@ -345,7 +321,7 @@ impl Gfx {
     pub(crate) fn resize_for(&mut self, engine: &mut Engine, size: (u32, u32)) {
         self.resize(size);
         engine.gpu_info.output_size = self.size;
-        engine.gpu_info.internal_size = self.renderer.internal_size;
+        engine.gpu_info.internal_size = self.renderer.internal_size();
     }
 
     /// One frame of the loading screen into `view` while the first view is
@@ -369,7 +345,7 @@ impl Gfx {
             for (k, up) in &lod_ups {
                 r.apply_lod_upload(&self.device, &self.queue, lod, *k, up);
             }
-            r.upload_lod(&self.device, &self.queue, lod, usize::MAX);
+            r.upload_lod(&self.queue, lod, usize::MAX);
         }
         if engine.take_near_change() {
             r.stage_near(&self.device, engine.near());
@@ -377,9 +353,9 @@ impl Gfx {
         let near_ups = engine.take_near_uploads();
         if let Some(near) = engine.near() {
             for up in &near_ups {
-                r.apply_near_upload_as(&self.device, &self.queue, near, up, change);
+                r.apply_near_upload(&self.device, &self.queue, near, up, change);
             }
-            r.upload_near(&self.device, &self.queue, near, usize::MAX);
+            r.upload_near(&self.queue, near, usize::MAX);
         }
         let ready = state.built() && !r.uploads_pending();
         let step = |done: bool, now: bool| match (done, now) {
@@ -399,9 +375,9 @@ impl Gfx {
 
     /// Send the engine's changes to the GPU and draw one frame into `view`.
     /// `alpha`: how far the clock is between the last tick and the next.
-    pub fn draw(&mut self, engine: &mut Engine, alpha: f32, dt: f32, frame: u32, view: &wgpu::TextureView) {
+    pub fn draw(&mut self, engine: &mut Engine, alpha: f32, frame: u32, view: &wgpu::TextureView) {
         let r = &mut self.renderer;
-        let upload_start = r.uploads.total_bytes;
+        let upload_start = r.uploads().total_bytes;
         let change = engine.take_terrain_change();
         for up in engine.take_uploads() {
             r.apply_upload_as(&self.device, &self.queue, engine.grid(), &up, change);
@@ -419,7 +395,7 @@ impl Gfx {
             for (k, up) in &lod_ups {
                 r.apply_lod_upload(&self.device, &self.queue, lod, *k, up);
             }
-            r.upload_lod(&self.device, &self.queue, lod, LOD_UPLOAD_BYTES);
+            r.upload_lod(&self.queue, lod, LOD_UPLOAD_BYTES);
         }
         // the far land in fine cells round the eye, the same way
         if engine.take_near_change() {
@@ -428,9 +404,9 @@ impl Gfx {
         let near_ups = engine.take_near_uploads();
         if let Some(near) = engine.near() {
             for up in &near_ups {
-                r.apply_near_upload_as(&self.device, &self.queue, near, up, change);
+                r.apply_near_upload(&self.device, &self.queue, near, up, change);
             }
-            r.upload_near(&self.device, &self.queue, near, LOD_UPLOAD_BYTES);
+            r.upload_near(&self.queue, near, LOD_UPLOAD_BYTES);
         }
         r.set_near_lights(engine.near());
         let poses = engine.render_poses(alpha);
@@ -450,13 +426,13 @@ impl Gfx {
             &engine.settings,
             frame,
             Some(&engine.ui),
-            Some((ripple_center, dt.min(0.1), &engine.effects.impacts)),
+            Some((ripple_center, engine.settings.dt, &engine.effects.impacts)),
         );
         engine.effects.begin_frame();
         let info = &mut engine.gpu_info;
-        info.internal_size = r.internal_size;
+        info.internal_size = r.internal_size();
         info.output_size = self.size;
-        info.upload_bytes = r.uploads.total_bytes - upload_start;
+        info.upload_bytes = r.uploads().total_bytes - upload_start;
         info.render_scale = r.render_scale;
         info.vsync = self.vsync;
         info.looks_enabled = self.looks.enabled;
@@ -519,7 +495,7 @@ impl Offscreen {
         let alpha = crate::advance_live(&mut self.clock, engine, game, dt);
         engine.frame(game, dt as f32);
         self.gfx.adapt_scale(engine, &mut self.scale, dt, now);
-        self.present(engine, alpha, dt as f32);
+        self.present(engine, alpha);
         self.clock.dropped_time - before
     }
 
@@ -541,15 +517,15 @@ impl Offscreen {
     /// benchmark sequence). Includes the same view updates as a live frame.
     pub fn draw_frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G, alpha: f32, dt: f32) {
         engine.frame(game, dt);
-        self.present(engine, alpha, dt);
+        self.present(engine, alpha);
     }
 
-    fn present(&mut self, engine: &mut Engine, alpha: f32, dt: f32) {
+    fn present(&mut self, engine: &mut Engine, alpha: f32) {
         // no sound off screen
         engine.sounds.clear();
         self.gfx.service(engine);
         let view = self.tex.create_view(&wgpu::TextureViewDescriptor::default());
-        self.gfx.draw(engine, alpha, dt, self.frame, &view);
+        self.gfx.draw(engine, alpha, self.frame, &view);
         self.frame = self.frame.wrapping_add(1);
     }
 
@@ -582,4 +558,31 @@ impl Offscreen {
         }
         rgba
     }
+
+    /// Write the last frame to `path` as a BMP file.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let (w, h) = self.gfx.size;
+        std::fs::write(path, bmp(w, h, &self.read_rgba()))
+    }
+}
+
+/// An RGBA8 image, rows top to bottom, as a 24-bit BMP file.
+fn bmp(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let row = (w * 3).next_multiple_of(4);
+    let size = 54 + row * h;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(b"BM");
+    // file size, reserved, offset of the pixels; header size, width, height
+    for v in [size, 0, 54, 40, w, h] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // one plane of 24 bits, uncompressed
+    out.extend_from_slice(&[1, 0, 24, 0]);
+    out.resize(54, 0);
+    for line in rgba.chunks_exact(4 * w as usize).rev() {
+        out.extend(line.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+        // every line fills whole words
+        out.extend_from_slice(&[0; 3][..(row - 3 * w) as usize]);
+    }
+    out
 }

@@ -22,8 +22,6 @@ pub enum Stroke {
     Raise,
     /// Redistribute high spots into low ones.
     Level,
-    /// Cut only connected wood, starting on the selected face.
-    Chop,
     /// Compress the exposed ground into a trail.
     Trail,
     /// Cover exposed terrain with turf.
@@ -52,7 +50,6 @@ impl Stroke {
             Self::Hollow => "hollow",
             Self::Raise => "raise",
             Self::Level => "level",
-            Self::Chop => "chop",
             Self::Trail => "trail",
             Self::Turf => "turf",
             Self::Scoop => "scoop",
@@ -66,17 +63,9 @@ impl Stroke {
         if let Some((verb, v)) = s.split_once(':') {
             let mut n = v.split(':').map(|n| n.parse().ok());
             let v = IVec3::new(n.next()??, n.next()??, n.next()??);
-            if verb == "hew" {
-                let rest: Vec<Option<i32>> = n.collect();
-                return match rest[..] {
-                    // a blade line written by older versions is read and
-                    // dropped: every blow cuts across the grain
-                    [] | [Some(_), Some(_), Some(_)] => Some(Self::Hew { dir: v }),
-                    _ => None,
-                };
-            }
             return match verb {
                 _ if n.next().is_some() => None,
+                "hew" => Some(Self::Hew { dir: v }),
                 "draw" | "bore" => Some(Self::Sweep { to: v, cut: verb == "bore" }),
                 _ => None,
             };
@@ -86,7 +75,7 @@ impl Stroke {
                 return Some(Self::Sculpt { normal: FACES[i], cut });
             }
         }
-        [Self::Hollow, Self::Raise, Self::Level, Self::Chop, Self::Trail, Self::Turf, Self::Scoop, Self::Heap].into_iter().find(|v| v.name() == s)
+        [Self::Hollow, Self::Raise, Self::Level, Self::Trail, Self::Turf, Self::Scoop, Self::Heap].into_iter().find(|v| v.name() == s)
     }
 
     /// Whether a stroke transfers existing material between columns.
@@ -217,41 +206,6 @@ impl<'a> Patch<'a> {
     }
 }
 
-/// A disk through a trunk. Reach is measured from the notch, not the
-/// centre of the tree. A gap between trunks stops the cut.
-fn notch(world: &World, at: IVec3, radius: i32) -> Writes {
-    let start = world.material(at);
-    if !timber(start) {
-        return vec![];
-    }
-    let thickness = crate::res();
-    let width = 2 * radius + 1;
-    let mut seen = vec![false; (width * width * thickness) as usize];
-    let mut open = vec![at];
-    let mut writes = Vec::new();
-    while let Some(p) = open.pop() {
-        let d = p - at;
-        let y = d.y + thickness / 2;
-        if !(0..thickness).contains(&y) || d.x * d.x + d.z * d.z > radius * radius {
-            continue;
-        }
-        let index = ((y * width + d.z + radius) * width + d.x + radius) as usize;
-        if std::mem::replace(&mut seen[index], true) {
-            continue;
-        }
-        let m = world.material(p);
-        // A plank floor abutting a trunk is not part of its cross section.
-        if !timber(m) || (m == PLANKS) != (start == PLANKS) {
-            continue;
-        }
-        writes.push((p, AIR));
-        for a in [IVec3::X, IVec3::Y, IVec3::Z] {
-            open.extend([p - a, p + a]);
-        }
-    }
-    writes
-}
-
 #[derive(Clone, Copy)]
 struct Column {
     top: IVec3,
@@ -324,7 +278,7 @@ fn transplant(world: &Patch<'_>, roots: &[IVec3], to: &[IVec3], writes: &mut Wri
         surfaces.insert((top.x, top.z), top.y);
         beds.push(top + IVec3::Y);
     }
-    let r = crate::res();
+    let r = crate::RES;
     for &root in roots {
         if seen.contains(&root) {
             continue;
@@ -393,109 +347,111 @@ fn transplant(world: &Patch<'_>, roots: &[IVec3], to: &[IVec3], writes: &mut Wri
     blocked
 }
 
-fn earth(world: &Patch<'_>, at: IVec3, r: i32, mode: Stroke, plants: bool) -> Writes {
-    if !terrain(world.material(at)) {
-        return vec![];
-    }
-    let rim = if matches!(mode, Stroke::Hollow | Stroke::Raise) { r + (r * 2 / 3).max(1) } else { r };
-    let mut columns = Vec::new();
-    let mut offset = 0;
-    let mut writes = Vec::new();
-    for z in -rim..=rim {
-        for x in -rim..=rim {
-            let distance2 = x * x + z * z;
-            if distance2 > rim * rim {
-                continue;
-            }
-            let Some(top) = surface(world, at + IVec3::new(x, 0, z), r, plants) else { continue };
-            if matches!(mode, Stroke::Trail | Stroke::Turf) {
-                let cover = if mode == Stroke::Trail { PATH } else { GRASS };
-                if world.material(top) != cover {
-                    writes.push((top, cover));
-                }
-            } else {
-                offset += top.y - at.y;
-                columns.push(Column { top, distance2 });
-            }
+/// The exposed columns of ground within `reach` of `at`, found up to `r`
+/// cells above or below it. `plants`: also under wildflowers.
+fn columns<'a>(world: &'a Patch<'_>, at: IVec3, r: i32, reach: i32, plants: bool) -> impl Iterator<Item = Column> + 'a {
+    let across = move |z: i32| (-reach..=reach).map(move |x| IVec3::new(x, 0, z));
+    (-reach..=reach).flat_map(across).filter_map(move |d| {
+        let distance2 = d.length_squared();
+        (distance2 <= reach * reach).then(|| surface(world, at + d, r, plants)).flatten().map(|top| Column { top, distance2 })
+    })
+}
+
+/// Cells of the column under `top` that come away, `n` at most.
+fn loose_under(world: &Patch<'_>, top: IVec3, n: i32, takes: fn(MaterialId) -> bool) -> i32 {
+    (0..n).take_while(|&i| takes(world.material(top - IVec3::Y * i))).count() as i32
+}
+
+/// Room for new cells over `top`, `n` at most.
+fn room_over(world: &Patch<'_>, top: IVec3, n: i32) -> i32 {
+    (1..=n).take_while(|&i| world.vacant(top + IVec3::Y * i)).count() as i32
+}
+
+/// A round bowl `r` wide, its depth from the squared distance to its
+/// middle, so that hits across chunk borders have identical profiles.
+fn bowl(distance2: i32, r: i32) -> i32 {
+    let a = r * r - distance2;
+    (2 * a * a + 3 * r * r * r / 2) / (3 * r * r * r)
+}
+
+/// Cover the exposed ground: a trail, or turf.
+fn cover(world: &Patch<'_>, at: IVec3, r: i32, with: MaterialId) -> Writes {
+    columns(world, at, r, r, false).filter(|c| world.material(c.top) != with).map(|c| (c.top, with)).collect()
+}
+
+/// A shovel's bite taken away, with the flowers on it.
+fn scoop(world: &Patch<'_>, at: IVec3, r: i32) -> Writes {
+    let mut writes = vec![];
+    for Column { top, distance2 } in columns(world, at, r, r, true) {
+        let n = loose_under(world, top, bowl(distance2, r), loose);
+        writes.extend((0..n).map(|i| (top - IVec3::Y * i, AIR)));
+        if n > 0 && wildflower(world.material(top + IVec3::Y)) {
+            writes.push((top + IVec3::Y, AIR));
         }
     }
-    if columns.is_empty() {
-        return writes;
-    }
-    let len = columns.len() as i32;
-    let floor = at.y + offset.div_euclid(len);
+    writes
+}
+
+/// A shovelful of earth put down.
+fn heap(world: &Patch<'_>, at: IVec3, r: i32) -> Writes {
+    let column = |c: Column| (1..=room_over(world, c.top, bowl(c.distance2, r))).map(move |i| (c.top + IVec3::Y * i, DIRT));
+    columns(world, at, r, r, true).flat_map(column).collect()
+}
+
+/// How far each column of a patch moves up or down when it is levelled to
+/// its mean height.
+fn levelled(columns: &mut [Column], r: i32) -> Vec<i32> {
+    let len = columns.len() as i64;
+    let sum: i64 = columns.iter().map(|c| i64::from(c.top.y)).sum();
     // The mean can be fractional. Give the leftover layer to the highest
     // columns first, avoiding churn when the entire surface is already flat
     // to within a cell. This also levels a lone bump on a broad plain.
-    let extra = offset.rem_euclid(len) as usize;
-    if mode == Stroke::Level && extra > 0 {
+    let (floor, extra) = (sum.div_euclid(len) as i32, sum.rem_euclid(len) as usize);
+    if extra > 0 {
         columns.sort_by_key(|c| std::cmp::Reverse(c.top.y));
     }
+    columns.iter().enumerate().map(|(i, c)| (floor + i32::from(i < extra) - c.top.y).clamp(-r, r)).collect()
+}
+
+/// How far a column `distance2` from the middle of a hollow moves: down in
+/// the bowl, up in the broad bank round it (to `rim`). Both taper to zero at
+/// the seam, and the bank crests midway, without a vertical lip.
+fn hollowed(distance2: i32, r: i32, rim: i32) -> i32 {
+    if distance2 <= r * r {
+        return -bowl(distance2, r);
+    }
+    let w = i64::from(rim * rim - r * r);
+    let t = i64::from(distance2 - r * r);
+    ((4 * i64::from(r) * t * (w - t) + w * w / 2) / (w * w)) as i32
+}
+
+/// Move earth from the high columns of a patch to the low ones, or as much
+/// as there is and fits, with the flowers that grow on it.
+fn balance(world: &Patch<'_>, at: IVec3, r: i32, mode: Stroke) -> Writes {
+    let rim = r + (r * 2 / 3).max(1);
+    let mut patch: Vec<Column> = columns(world, at, r, if mode == Stroke::Level { r } else { rim }, true).collect();
+    if patch.is_empty() {
+        return vec![];
+    }
+    let moves: Vec<i32> = match mode {
+        Stroke::Level => levelled(&mut patch, r),
+        Stroke::Hollow => patch.iter().map(|c| hollowed(c.distance2, r, rim)).collect(),
+        _ => patch.iter().map(|c| -hollowed(c.distance2, r, rim)).collect(),
+    };
     let mut candidates = vec![];
     let mut source = Side::default();
     let mut target = Side::default();
-    for (i, Column { top, distance2: d }) in columns.into_iter().enumerate() {
-        let delta = if mode == Stroke::Level {
-            let level = floor + i32::from(i < extra);
-            (level - top.y).clamp(-r, r)
-        } else {
-            // Round bowl and a broad raised lip. Use squared distance so
-            // identical hits across chunk boundaries have identical profiles.
-            // Both sides taper to zero at the seam. The ridge crests
-            // between the inner and outer circles, without a vertical lip.
-            let profile = if d <= r * r {
-                let a = r * r - d;
-                -((2 * a * a + 3 * r * r * r / 2) / (3 * r * r * r))
-            } else {
-                let w = i64::from(rim * rim - r * r);
-                let t = i64::from(d - r * r);
-                ((4 * i64::from(r) * t * (w - t) + w * w / 2) / (w * w)) as i32
-            };
-            if matches!(mode, Stroke::Hollow | Stroke::Scoop) {
-                profile
-            } else {
-                -profile
-            }
-        };
-        if delta < 0 {
-            let mut n = 0;
-            let takes = |m| if mode == Stroke::Scoop { loose(m) } else { terrain(m) };
-            while n < -delta && takes(world.material(top - IVec3::Y * n)) {
-                n += 1;
-            }
-            if plants && wildflower(world.material(top + IVec3::Y)) {
+    for (Column { top, .. }, n) in patch.into_iter().zip(moves) {
+        if n < 0 {
+            if wildflower(world.material(top + IVec3::Y)) {
                 candidates.push(top + IVec3::Y);
             }
-            source.push(top, n);
-        } else if delta > 0 {
-            let mut n = 0;
-            for y in 1..=delta {
-                let q = top + IVec3::Y * y;
-                if !world.vacant(q) {
-                    break;
-                }
-                n += 1;
-            }
-            target.push(top + IVec3::Y, n);
+            source.push(top, loose_under(world, top, -n, terrain));
+        } else {
+            target.push(top + IVec3::Y, room_over(world, top, n));
         }
     }
-    // A scoop is taken away and a heap brought: nothing to balance. The
-    // flowers on a scoop go with it.
-    if mode == Stroke::Scoop {
-        for &(top, n) in &source.columns {
-            writes.extend((0..n).map(|i| (top - IVec3::Y * i, AIR)));
-            if wildflower(world.material(top + IVec3::Y)) {
-                writes.push((top + IVec3::Y, AIR));
-            }
-        }
-        return writes;
-    }
-    if mode == Stroke::Heap {
-        for &(foot, n) in &target.columns {
-            writes.extend((0..n).map(|i| (foot + IVec3::Y * i, DIRT)));
-        }
-        return writes;
-    }
+    let mut writes = vec![];
     // An obstructed flower at the very edge must not leave spires under
     // every other flower in the bowl. Exclude just its roots and balance
     // both sides again. Bound re-planning even in a wall of tangled plants.
@@ -736,56 +692,66 @@ pub(crate) fn plan(world: &World, water: &Water, at: IVec3, radius: i32, mode: S
 /// The ordered x runs a stroke changes, and the axis of a standing trunk it broke.
 pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> (StrokeRuns, Option<usize>) {
     let mut broke = None;
+    let patch = || Patch::new(world, water, at, radius);
     let mut writes = match mode {
         Stroke::Sweep { to, cut } if to.clamp(IVec3::splat(-MAX_SWEEP * radius), IVec3::splat(MAX_SWEEP * radius)) == to => {
             let reach = radius + to.abs().max_element() / 2 + 1;
             return (sweep::sweep(&Patch::new(world, water, at, reach), at, radius, to, cut), None);
         }
         Stroke::Sweep { .. } => vec![],
-        Stroke::Chop => notch(world, at, radius),
         Stroke::Hew { dir } => {
             let (writes, through) = hew::standing(world, at, dir, radius);
             broke = through;
             writes
         }
-        Stroke::Sculpt { normal, cut } => sculpt(&Patch::new(world, water, at, radius), at, radius, normal, cut),
-        _ => earth(&Patch::new(world, water, at, radius), at, radius, mode, mode.moves_soil()),
+        Stroke::Sculpt { normal, cut } => sculpt(&patch(), at, radius, normal, cut),
+        _ if !terrain(world.material(at)) => vec![],
+        Stroke::Trail => cover(&patch(), at, radius, PATH),
+        Stroke::Turf => cover(&patch(), at, radius, GRASS),
+        Stroke::Scoop => scoop(&patch(), at, radius),
+        Stroke::Heap => heap(&patch(), at, radius),
+        Stroke::Hollow | Stroke::Raise | Stroke::Level => balance(&patch(), at, radius, mode),
     };
-    // Dense strokes spend most of their time sorting individual cells.
-    // Three stable counting passes produce the same x runs in z,y,x order.
-    if writes.len() >= 8192 && matches!(mode, Stroke::Sculpt { .. } | Stroke::Hew { .. }) && radius <= 80 && crate::res() <= 8 {
-        let mut scratch = vec![(IVec3::ZERO, AIR); writes.len()];
-        for axis in 0..3 {
-            // A sculpt column reaches 2r plus its depth. A wedge spans
-            // at most FELL_DM * res + 4 * radius plus its exposed skin.
-            let bin = |p: IVec3| (p[axis] - at[axis] + 512) as usize;
-            let mut start = [0_usize; 1024];
-            for &(p, _) in &writes {
-                start[bin(p)] += 1;
-            }
-            let mut sum = 0;
-            for count in &mut start {
-                let n = *count;
-                *count = sum;
-                sum += n;
-            }
-            for &cell in &writes {
-                let i = &mut start[bin(cell.0)];
-                scratch[*i] = cell;
-                *i += 1;
-            }
-            std::mem::swap(&mut writes, &mut scratch);
-        }
-    } else {
-        writes.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
-    }
+    sort_cells(&mut writes);
     (World::cell_runs(&writes), broke)
+}
+
+/// Order cells by z, y, x. Sorting one by one takes most of the time of a
+/// dense stroke: many cells of a small box go through three stable counting
+/// passes instead.
+fn sort_cells(writes: &mut Writes) {
+    const SPAN: usize = 1024;
+    let Some(&(first, _)) = writes.first() else { return };
+    let (lo, hi) = writes.iter().fold((first, first), |(lo, hi), &(p, _)| (lo.min(p), hi.max(p)));
+    if writes.len() < 8 * SPAN || (hi - lo).max_element() >= SPAN as i32 {
+        writes.sort_unstable_by_key(|(p, _)| (p.z, p.y, p.x));
+        return;
+    }
+    let mut scratch = vec![(IVec3::ZERO, AIR); writes.len()];
+    for axis in 0..3 {
+        let bin = |p: IVec3| (p[axis] - lo[axis]) as usize;
+        let mut start = [0_usize; SPAN];
+        for &(p, _) in writes.iter() {
+            start[bin(p)] += 1;
+        }
+        let mut sum = 0;
+        for count in &mut start {
+            sum += std::mem::replace(count, sum);
+        }
+        for &cell in writes.iter() {
+            let i = &mut start[bin(cell.0)];
+            scratch[*i] = cell;
+            *i += 1;
+        }
+        std::mem::swap(writes, &mut scratch);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::{parse_replay, write_replay, Command, Sim};
+    use crate::replay::{parse_replay, write_replay};
+    use crate::sim::{Command, Sim};
     use crate::world::CHUNK;
     use glam::Vec3;
 
@@ -921,7 +887,8 @@ mod tests {
     #[test]
     fn raise_and_level_are_balanced_and_cannot_erase_a_pond() {
         let mut world = flat();
-        world.fill_box(IVec3::new(23, 14, 16), IVec3::new(32, 18, 32), WATER);
+        world.fill_box(IVec3::new(24, 8, 16), IVec3::new(32, 18, 32), AIR);
+        world.fill_box(IVec3::new(24, 8, 16), IVec3::new(32, 16, 32), WATER);
         let mut sim = Sim::new(world);
         let volume = sim.water.total;
         let at = IVec3::new(18, 17, 20);
@@ -938,32 +905,6 @@ mod tests {
         for m in [STONE, GRASS, DIRT] {
             assert_eq!(sim.world.material_counts().get(&m), initial.get(&m));
         }
-    }
-
-    #[test]
-    fn a_notch_stops_at_the_first_gap_and_spares_other_materials() {
-        let mut world = flat();
-        world.fill_box(IVec3::new(20, 18, 20), IVec3::new(23, 30, 23), BARK_PINE);
-        world.fill_box(IVec3::new(24, 18, 20), IVec3::new(26, 30, 23), LOG);
-        let mut sim = Sim::new(world);
-        sim.submit(Command::Stroke { op_id: 1, at: IVec3::new(20, 21, 21), radius: 8, mode: Stroke::Chop });
-        for _ in 0..50 {
-            sim.step();
-        }
-        assert_eq!(sim.world.material(IVec3::new(21, 21, 21)), AIR);
-        assert_eq!(sim.world.material(IVec3::new(24, 21, 21)), LOG);
-        assert_eq!(sim.world.material(IVec3::new(20, 17, 21)), GRASS);
-        assert!(sim.bodies.iter().any(|b| b.solid == 8 * 9));
-    }
-
-    #[test]
-    fn full_cut_reaches_the_far_face_of_a_plane_and_stops_at_a_walkway() {
-        let mut w = flat();
-        w.fill_box(IVec3::new(20, 18, 20), IVec3::new(35, 26, 34), BARK_PLANE);
-        w.fill_box(IVec3::new(35, 20, 20), IVec3::new(40, 21, 34), PLANKS);
-        let writes = notch(&w, IVec3::new(27, 20, 20), FELL_DM);
-        assert_eq!(writes.len(), 15 * 14);
-        assert!(writes.iter().all(|&(p, _)| w.material(p) == BARK_PLANE));
     }
 
     #[test]
@@ -1059,7 +1000,6 @@ mod tests {
             Stroke::Hollow,
             Stroke::Raise,
             Stroke::Level,
-            Stroke::Chop,
             Stroke::Trail,
             Stroke::Turf,
             Stroke::Scoop,

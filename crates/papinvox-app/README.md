@@ -19,7 +19,7 @@ impl Game for MyGame {
 }
 
 fn main() -> Result<(), String> {
-    run(Config::default(), || GenParams::at_res(papinvox_core::res()), MyGame)
+    run(Config::default(), GenParams::default, MyGame)
 }
 ```
 

@@ -2,20 +2,9 @@
 // finish pass (finish.wgsl), and flames in a mirror, for that pass and for
 // water (trace.wgsl reflect_ssr).
 
-fn land_mat(c: vec3<i32>, lvl: i32) -> u32 {
-    if (lvl >= 0) { return lod_mat(lvl, c); }
-    return mat_at(c, P.grid_dims.xyz, 0u);
-}
-
-// A point in the cells of the land's grid `lvl` (-1 = the fine grid).
-fn land_frame(p: vec3<f32>, lvl: i32) -> vec3<f32> {
-    if (lvl >= 0) { return p / lod_scale(lvl) - lod_corner(lvl); }
-    return p;
-}
-
-// How far a ray goes on in glass `m` of the land from the cell it entered
-// at `p` (both in the cells of grid `lvl`; so is the result).
-fn land_glass(p: vec3<f32>, d: vec3<f32>, cell: vec3<i32>, m: u32, lvl: i32) -> f32 {
+// How far a ray goes on in the glass `m` it entered at `p` in `cell` (in the
+// cells of body `body` or, when that is -1, of level `lvl`; so is the result).
+fn glass_run(p: vec3<f32>, d: vec3<f32>, cell: vec3<i32>, m: u32, body: i32, lvl: i32) -> f32 {
     let zero = d == vec3<f32>(0.0);
     let inv = select(vec3<f32>(1.0) / select(d, vec3<f32>(1.0), zero), vec3<f32>(INF), zero);
     let step = vec3<i32>(sign(d));
@@ -25,14 +14,14 @@ fn land_glass(p: vec3<f32>, d: vec3<f32>, cell: vec3<i32>, m: u32, lvl: i32) -> 
         let tm = next_t(c, 1, step, p, inv);
         t = min(tm.x, min(tm.y, tm.z));
         c += step * select(vec3<i32>(0), vec3<i32>(1), tm == vec3<f32>(t));
-        if (land_mat(c, lvl) != m) { break; }
+        if (mat_in(body, lvl, c) != m) { break; }
     }
     return max(t, 0.0);
 }
 
 // What `through` cells of glass `m` leave of the light.
 fn glass_clear(m: u32, through: f32) -> vec3<f32> {
-    let five_cm = 0.5 * f32(max(P.resolution.w, 1u));
+    let five_cm = 0.5 * DM;
     return pow(max(palette[256u + m].rgb, vec3<f32>(1e-4)), vec3<f32>(through / five_cm));
 }
 
@@ -48,9 +37,7 @@ fn glass_path(o: vec3<f32>, d: vec3<f32>, t_end: f32, max_steps: u32) -> vec4<f3
         let t = from_t + r.h.t;
         if (!r.h.hit || t >= t_end || !is_glass(r.h.mat)) { break; }
         first = min(first, t);
-        var scale = 1.0;
-        if (r.k >= 0) { scale = lod_scale(r.k); }
-        let through = land_glass(land_frame(o + d * t, r.k), d, r.h.cell, r.h.mat, r.k) * scale;
+        let through = glass_run(land_frame(o + d * t, r.k), d, r.h.cell, r.h.mat, -1, r.k) * lod_scale(r.k);
         // (frosted glass scatters part of the beam, and every pane mirrors a little)
         tint *= glass_clear(r.h.mat, through) * (0.94 - 0.3 * palette[256u + r.h.mat].w);
         from_t = t + through + 0.01;

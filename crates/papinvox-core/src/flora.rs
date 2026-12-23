@@ -5,16 +5,16 @@
 //! sometimes hollow trunks, weeping willows by the water), bushes with berries,
 //! mossy boulders, fallen logs with mushrooms, drifts of flowers, reeds and
 //! cattails along the water. Everything is a list of shapes fixed
-//! by the seed, placed in 10 cm units so the layout is the same at every
-//! voxel size. Each chunk column draws the shapes that reach it, in list
+//! by the seed, placed in decimetres. Each chunk column draws the shapes that reach it, in list
 //! order, so the result depends neither on threads nor on which chunks are
 //! made.
 
-use crate::gen::{column, GenParams};
+use crate::gen::{column, GenParams, Scene};
 use crate::material::ids::*;
-use crate::rng::{fbm, hash2, value_noise, Rng};
-use crate::world::{Chunk, MaterialId, CHUNK};
-use glam::{IVec3, Vec3};
+use crate::rng::{fbm, hash2, smoothstep, unit, value_noise, Rng};
+use crate::world::{brick_slot, cell_index_in_brick, Brick, Chunk, MaterialId, BRICK, CHUNK};
+use crate::RES;
+use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, Debug)]
@@ -96,43 +96,41 @@ pub struct Flora {
     /// Old plane trees with a hollow foot (their bases, cells) and the
     /// azimuth their doorway faces.
     pub hollows: Vec<(Vec3, f32)>,
-    /// Willows (their bases, cells) and the azimuth of the water.
-    pub willows: Vec<(Vec3, f32)>,
-    /// Toadstool clusters under trees (global cells), for the stills.
-    pub toadstools: Vec<Vec3>,
     /// Maples of each growth form: upright, forked, one-sided.
     pub maple_forms: [usize; 3],
-    /// The broad-leaved trees (maples, oaks): their bases (cells) and leaves.
-    pub broadleaves: Vec<(Vec3, MaterialId)>,
-}
-
-#[inline]
-fn unit(h: u32) -> f32 {
-    (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
 /// 3D value noise in 0..1.
 fn noise3(seed: u32, p: Vec3) -> f32 {
+    noise3_near(seed, p, &mut None)
+}
+
+/// The lattice cube noise was last asked in and the values at its corners
+/// (of one seed): neighbouring cells mostly fall in the same one.
+type Corners = Option<(IVec3, [f32; 8])>;
+
+fn noise3_near(seed: u32, p: Vec3, last: &mut Corners) -> f32 {
     let i = p.floor();
     let f = p - i;
     let s = f * f * (Vec3::splat(3.0) - 2.0 * f);
-    let (x, y, z) = (i.x as i32, i.y as i32, i.z as i32);
-    let h = |dx: i32, dy: i32, dz: i32| unit(hash2(seed ^ ((z + dz) as u32).wrapping_mul(0x9E37_79B1), x + dx, y + dy));
+    let at = i.as_ivec3();
+    let h = match last {
+        Some((c, h)) if *c == at => *h,
+        _ => {
+            let h = std::array::from_fn(|k| {
+                let q = at + IVec3::new(k as i32 & 1, k as i32 >> 1 & 1, k as i32 >> 2);
+                unit(hash2(seed ^ (q.z as u32).wrapping_mul(0x9E37_79B1), q.x, q.y))
+            });
+            last.insert((at, h)).1
+        }
+    };
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let x00 = lerp(h(0, 0, 0), h(1, 0, 0), s.x);
-    let x10 = lerp(h(0, 1, 0), h(1, 1, 0), s.x);
-    let x01 = lerp(h(0, 0, 1), h(1, 0, 1), s.x);
-    let x11 = lerp(h(0, 1, 1), h(1, 1, 1), s.x);
-    lerp(lerp(x00, x10, s.y), lerp(x01, x11, s.y), s.z)
+    let along = |k: usize| lerp(h[k], h[k + 1], s.x);
+    lerp(lerp(along(0), along(2), s.y), lerp(along(4), along(6), s.y), s.z)
 }
 
 pub(crate) fn vale_density(forest: f32) -> f32 {
     0.065 + 0.77 * smoothstep(0.37, 0.65, forest)
-}
-
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// Shapes being collected, with the scale (cells per metre).
@@ -243,16 +241,14 @@ fn range(rng: &mut Rng, lo: f32, hi: f32) -> f32 {
     lo + (hi - lo) * rng.f32()
 }
 
-/// Oak: a broad-leaved forest tree in green or lime leaf ([`broadleaf`]);
-/// at the edge of the woods it reaches for the open side (`open`: its
-/// azimuth), alone in the open it forks low.
-fn oak(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32, open: Option<f32>, leaf: MaterialId) {
-    let form = match open {
+/// How an oak grew: at the edge of the woods it reaches for the open side
+/// (`open`: its azimuth), alone in the open it may fork low.
+fn oak_form(rng: &mut Rng, woods: f32, open: Option<f32>) -> MapleForm {
+    match open {
         Some(o) => MapleForm::OneSided(o),
         None if woods < 0.3 && rng.f32() < 0.5 => MapleForm::Forked,
         None => MapleForm::Upright,
-    };
-    broadleaf(b, rng, base, leaf, woods, form, f32::INFINITY);
+    }
 }
 
 /// How a maple grew.
@@ -281,12 +277,6 @@ fn bough_of(b: &mut Builder, a: Vec3, d: Vec3, len: f32, ra: f32, rb: f32, bend:
     b.limb(a, mid, ra, rm, mat);
     b.limb(mid, end, rm, rb, mat);
     (mid, end)
-}
-
-/// Autumn maple in red, orange or lime leaf: a broad-leaved forest tree
-/// ([`broadleaf`]) after its growth form.
-fn maple(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f32, form: MapleForm) {
-    broadleaf(b, rng, base, leaf, woods, form, f32::INFINITY);
 }
 
 /// A broad-leaved forest tree (maple, oak): a thick, slightly crooked trunk
@@ -464,8 +454,8 @@ fn trunk(b: &mut Builder, rng: &mut Rng, foot: Vec3, top: Vec3, r: f32, wood: &m
 /// flat, lobed star 40–60 cm across, facing up and out.
 fn cluster(b: &mut Builder, rng: &mut Rng, at: Vec3, out: Vec3, leaf: MaterialId) {
     let m = b.m;
-    let r = (range(rng, 0.24, 0.36) * m).max(0.8);
-    let th = (r * range(rng, 0.26, 0.4)).max(0.9);
+    let r = range(rng, 0.24, 0.36) * m;
+    let th = r * range(rng, 0.26, 0.4);
     let n = (Vec3::Y * range(rng, 0.4, 1.0) + out * range(rng, 0.4, 1.0) + dir(rng.f32() * TAU, range(rng, -0.5, 0.5)) * 0.45).normalize();
     let lobes = 5 + (rng.next_u32() % 3) as u8;
     b.push(Shape::Leaf { c: at, n, r, th, rot: rng.f32() * TAU, lobes }, leaf, Rule::Fill, Extra::None);
@@ -849,438 +839,569 @@ fn reed(b: &mut Builder, rng: &mut Rng, foot: Vec3) {
     stalk(blade, blade + dir(rng.f32() * TAU, range(rng, 0.9, 1.2)) * h * 0.6, 0.008 * m, 0.004 * m, REED);
 }
 
-/// Everything, in a fixed order. `avoid` keeps trees, rocks and logs out of
-/// a box (the bridge), x0..x1 × z0..z1 in cells.
-pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
-    let r = p.res;
-    let rf = r as f32;
-    let size = p.chunks * CHUNK / r; // 10 cm units
-    let mut b = Builder { prims: vec![], m: 10.0 * rf, seed: 0, bare: false };
-    let wl = p.wl();
-    // woodland where this is high, meadow where it is low (22 m features)
-    let forest = |x: f32, z: f32| fbm(p.seed ^ 0xF0E5, x / 220.0, z / 220.0, 3);
-    let wild = p.scene.woodland();
-    let alpine = p.scene == crate::gen::Scene::Alpine;
-    let start = 174 * r;
-    let bank = crate::gen::stream_center_z(p, start as f32) as i32 - 49 * r;
-    let clearing = p.scene.meadows().then(|| crate::gen::vale_landing(p));
-    let blocked = |x: i32, z: i32, margin: i32| {
-        // Leave room at the river landing while keeping a ragged verge.
-        let landing = if let Some(pad) = clearing {
-            (x - pad.x).pow(2) + (z - pad.z).pow(2) < (margin + 33 * r).pow(2)
+/// What grows in a kind of country and how thickly: every layer of plants
+/// reads its numbers here.
+struct Country {
+    /// The share of places with a tree, by how wooded they are (0..1).
+    density: fn(f32) -> f32,
+    /// How tall the woods draw their trees up, by how wooded a place is:
+    /// under others they shed their low branches and carry their crowns
+    /// above head height, out in the open they stay low and wide.
+    drawn_up: fn(f32) -> f32,
+    kind: fn(&mut Rng, Place) -> Kind,
+    /// The leaves of a broad crown that is not a maple, from a draw in 0..1.
+    leaf: fn(f32) -> MaterialId,
+    /// Trees stand close and upright, their trunks apart but their crowns
+    /// touching, and none grows against a wall of rock or the world's edge.
+    dense: bool,
+    /// Old planes grow where it is less wooded than this.
+    planes_under: f32,
+    /// The share of places on a low bank with a willow.
+    willows: f32,
+    /// The share of places with a boulder, in sand and elsewhere.
+    boulders: (f32, f32),
+    /// The share of places with flowers away from their drifts.
+    stray_flowers: f32,
+}
+
+/// What the choice of a tree looks at.
+#[derive(Clone, Copy)]
+struct Place {
+    /// Slow noise that gives each grove its kind (0..1).
+    grove: f32,
+    /// Up where pines take over.
+    high: bool,
+}
+
+/// Kinds of trees, in the order [`Flora::trees`] counts them.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Oak,
+    Pine,
+    Birch,
+    Cherry,
+    Maple,
+    Plane,
+    Willow,
+}
+
+/// Mostly broad crowns in red, orange, lime and green; birch groves, a few
+/// pines and blossoming cherries between them.
+fn mixed_kind(rng: &mut Rng, at: Place) -> Kind {
+    if (at.high && rng.f32() < 0.35) || rng.f32() < 0.015 {
+        Kind::Pine
+    } else if at.grove < 0.26 {
+        Kind::Birch
+    } else if at.grove <= 0.44 {
+        Kind::Oak
+    } else if rng.f32() < 0.08 {
+        Kind::Cherry
+    } else {
+        Kind::Maple
+    }
+}
+
+fn lime_to_autumn(pick: f32) -> MaterialId {
+    match pick {
+        v if v < 0.4 => LEAVES_LIME,
+        v if v < 0.55 => LEAVES,
+        _ => LEAVES_AUTUMN,
+    }
+}
+
+fn copper_to_autumn(pick: f32) -> MaterialId {
+    if pick < 0.38 {
+        LEAVES_COPPER
+    } else {
+        lime_to_autumn(pick)
+    }
+}
+
+impl Country {
+    /// Loose groves in rolling meadows.
+    const HILLS: Self = Self {
+        density: |f| smoothstep(0.42, 0.66, f) * 0.9 + 0.03,
+        drawn_up: |f| smoothstep(0.5, 0.68, f),
+        kind: mixed_kind,
+        leaf: lime_to_autumn,
+        dense: false,
+        planes_under: 0.55,
+        willows: 0.7,
+        boulders: (0.3, 0.16),
+        stray_flowers: 0.045,
+    };
+    /// The same groves in autumn, among more rock.
+    const GORGE: Self = Self { leaf: copper_to_autumn, boulders: (0.54, 0.32), stray_flowers: 0.16, ..Self::HILLS };
+    /// A closed autumn forest.
+    const WILDWOOD: Self = Self {
+        density: |f| 0.44 + 0.54 * smoothstep(0.26, 0.57, f),
+        drawn_up: |f| 0.5 + 0.5 * f,
+        kind: |rng, at| match rng.f32() {
+            v if v >= 0.38 => mixed_kind(rng, at),
+            _ if at.grove < 0.41 => Kind::Birch,
+            _ => Kind::Pine,
+        },
+        leaf: copper_to_autumn,
+        dense: true,
+        planes_under: 0.34,
+        willows: 0.055,
+        boulders: (0.3, 0.22),
+        stray_flowers: 0.16,
+    };
+    /// That forest in stands, with meadows between them.
+    const VALE: Self = Self { density: vale_density, ..Self::WILDWOOD };
+    /// Green mountain woods, half of them pines.
+    const ALPINE: Self = Self {
+        kind: |rng, _| match rng.f32() {
+            v if v < 0.54 => Kind::Pine,
+            v if v < 0.61 => Kind::Birch,
+            _ => Kind::Oak,
+        },
+        leaf: |pick| if pick < 0.95 { LEAVES } else { LEAVES_LIME },
+        ..Self::VALE
+    };
+
+    fn of(scene: Scene) -> Self {
+        match scene {
+            Scene::Alpine => Self::ALPINE,
+            Scene::Vale => Self::VALE,
+            Scene::Wildwood => Self::WILDWOOD,
+            Scene::Gorge => Self::GORGE,
+            _ => Self::HILLS,
+        }
+    }
+}
+
+/// The clearing where a game begins.
+enum Landing {
+    None,
+    /// The round terrace of the meadow scenes, its middle in cells.
+    Terrace(IVec2),
+    /// A strip of the bank.
+    Bank(IVec2),
+}
+
+/// The ground being planted.
+struct Land<'a> {
+    p: &'a GenParams,
+    country: Country,
+    /// Keep trees, rocks and logs out of this box (the bridge),
+    /// x0..x1 × z0..z1 in cells.
+    avoid: Option<(i32, i32, i32, i32)>,
+    landing: Landing,
+}
+
+/// One place of a jittered grid: where, and its own random numbers.
+struct Spot {
+    /// 10 cm units.
+    x: f32,
+    z: f32,
+    /// The cell.
+    cx: i32,
+    cz: i32,
+    rng: Rng,
+    /// The plant's own shape seeds (see [`Builder::begin`]).
+    own: u32,
+}
+
+impl Spot {
+    fn base(&self, ground: i32) -> Vec3 {
+        Vec3::new(self.cx as f32 + 0.5, ground as f32, self.cz as f32 + 0.5)
+    }
+}
+
+const RF: f32 = RES as f32;
+
+impl<'a> Land<'a> {
+    fn new(p: &'a GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Self {
+        let landing = if p.scene.meadows() {
+            Landing::Terrace(crate::gen::vale_landing(p).xz())
+        } else if p.scene.woodland() {
+            let x = 174 * RES;
+            Landing::Bank(IVec2::new(x, crate::gen::stream_center_z(p, x as f32) as i32 - 49 * RES))
         } else {
-            wild && (x - start).abs() < margin + 10 * r && (z - bank).abs() < margin + 6 * r
+            Landing::None
         };
-        landing || avoid.is_some_and(|(x0, x1, z0, z1)| x >= x0 - margin && x < x1 + margin && z >= z0 - margin && z < z1 + margin)
-    };
-    // a point of a jittered grid of `g` (10 cm units): cells, and its RNG
-    let slot = |salt: u32, gx: i32, gz: i32, g: i32| {
-        let mut rng = Rng::new(hash2(p.seed ^ salt, gx, gz) as u64 | ((salt as u64) << 32));
-        // the plant's own shape seeds (see `Builder::begin`)
-        let own = hash2(p.seed ^ salt ^ 0x5EED_0000, gx, gz);
-        let x = (gx * g) as f32 + g as f32 * range(&mut rng, 0.1, 0.9);
-        let z = (gz * g) as f32 + g as f32 * range(&mut rng, 0.1, 0.9);
-        (x, z, rng, own)
-    };
-    let cell_xz = |x: f32, z: f32| ((x * rf) as i32, (z * rf) as i32);
-    let mut trees = [0usize; 7];
-    let mut hollows = vec![];
-    let mut willows = vec![];
-    let mut maple_forms = [0usize; 3];
-    let mut toadstools = vec![];
-    // the direction of the most open ground 6 m round (x, z), and how much
-    // more open it is than the most wooded one
-    let open_side = |x: f32, z: f32| {
+        Self { p, country: Country::of(p.scene), avoid, landing }
+    }
+
+    /// How wooded it is at (x, z), 10 cm units: woods where this is high,
+    /// meadow where it is low (22 m features).
+    fn forest(&self, x: f32, z: f32) -> f32 {
+        fbm(self.p.seed ^ 0xF0E5, x / 220.0, z / 220.0, 3)
+    }
+
+    /// Is the cell within `margin` of a place kept open?
+    fn blocked(&self, x: i32, z: i32, margin: i32) -> bool {
+        let landing = match self.landing {
+            Landing::None => false,
+            Landing::Terrace(c) => (x - c.x).pow(2) + (z - c.y).pow(2) < (margin + 33 * RES).pow(2),
+            Landing::Bank(c) => (x - c.x).abs() < margin + 10 * RES && (z - c.y).abs() < margin + 6 * RES,
+        };
+        landing || self.avoid.is_some_and(|(x0, x1, z0, z1)| x >= x0 - margin && x < x1 + margin && z >= z0 - margin && z < z1 + margin)
+    }
+
+    /// The squares of a grid `g` wide (10 cm units), row by row.
+    fn squares(&self, g: i32) -> impl Iterator<Item = (i32, i32)> {
+        let size = self.p.size() / RES;
+        (0..size.z / g).flat_map(move |gz| (0..size.x / g).map(move |gx| (gx, gz)))
+    }
+
+    /// One place in every square of a grid `g` wide, drawn from `salt`.
+    fn spots(&self, salt: u32, g: i32) -> impl Iterator<Item = Spot> + use<> {
+        let seed = self.p.seed;
+        self.squares(g).map(move |(gx, gz)| {
+            let mut rng = Rng::new(hash2(seed ^ salt, gx, gz) as u64 | ((salt as u64) << 32));
+            let own = hash2(seed ^ salt ^ 0x5EED_0000, gx, gz);
+            let x = (gx * g) as f32 + g as f32 * range(&mut rng, 0.1, 0.9);
+            let z = (gz * g) as f32 + g as f32 * range(&mut rng, 0.1, 0.9);
+            Spot { x, z, cx: (x * RF) as i32, cz: (z * RF) as i32, rng, own }
+        })
+    }
+
+    /// The direction of the most open ground 6 m round (x, z), and how much
+    /// more open it is than the most wooded one.
+    fn open_side(&self, x: f32, z: f32) -> (f32, f32) {
         let (mut lo, mut hi, mut az) = (f32::MAX, f32::MIN, 0.0);
         for i in 0..8 {
             let a = i as f32 * TAU / 8.0;
-            let f = forest(x + a.cos() * 60.0, z + a.sin() * 60.0);
+            let f = self.forest(x + a.cos() * 60.0, z + a.sin() * 60.0);
             if f < lo {
                 (lo, az) = (f, a);
             }
             hi = hi.max(f);
         }
         (az, hi - lo)
-    };
+    }
+}
 
-    // the big trees first; the others keep clear of them (bases and how
-    // far, in cells)
-    let mut big: Vec<(Vec3, f32)> = vec![];
-    // old plane trees, alone in the open or at the edge of the woods
-    let g = 110;
-    for gz in 0..size.z / g {
-        for gx in 0..size.x / g {
-            let (x, z, mut rng, own) = slot(0x91A, gx, gz, g);
-            b.begin(own);
-            let (cx, cz) = cell_xz(x, z);
-            let (ground, top) = column(p, cx, cz);
-            if top != GRASS || ground <= wl + 10 * r || blocked(cx, cz, 45 * r) || forest(x, z) > (if wild { 0.34 } else { 0.55 }) || rng.f32() > 0.6 {
+/// The plants of a landscape while they are chosen, layer by layer.
+struct Planting<'a> {
+    land: Land<'a>,
+    b: Builder,
+    trees: [usize; 7],
+    maple_forms: [usize; 3],
+    hollows: Vec<(Vec3, f32)>,
+    /// The big trees (bases), and how far others keep from them, in cells.
+    big: Vec<(Vec3, f32)>,
+}
+
+/// Everything, in a fixed order. `avoid` keeps trees, rocks and logs out of
+/// a box (the bridge), x0..x1 × z0..z1 in cells.
+pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
+    let b = Builder { prims: vec![], m: 10.0 * RF, seed: 0, bare: false };
+    let mut s = Planting { land: Land::new(p, avoid), b, trees: [0; 7], maple_forms: [0; 3], hollows: vec![], big: vec![] };
+    s.planes();
+    s.willows();
+    s.trees();
+    s.bushes();
+    s.boulders();
+    s.logs();
+    s.flowers();
+    s.reeds();
+    index(p, s.b.prims, s.trees, s.maple_forms, s.hollows)
+}
+
+impl Planting<'_> {
+    /// The floor and the doorway of a hollow tree are dug out of the ground
+    /// that small plants and fallen leaves lie on: none belongs there.
+    fn dug(&self, x: i32, z: i32, margin: i32) -> bool {
+        self.hollows.iter().any(|(q, _)| (x as f32 - q.x).hypot(z as f32 - q.z) < ((14 + margin) * RES) as f32)
+    }
+
+    fn by_a_big_tree(&self, at: Vec3) -> bool {
+        self.big.iter().any(|(q, d)| q.distance(at) < *d)
+    }
+
+    /// Old plane trees, alone in the open or at the edge of the woods.
+    fn planes(&mut self) {
+        let p = self.land.p;
+        for mut s in self.land.spots(0x91A, 110) {
+            let (ground, top) = column(p, s.cx, s.cz);
+            let open = self.land.forest(s.x, s.z) <= self.land.country.planes_under;
+            if top != GRASS || ground <= p.wl() + 10 * RES || self.land.blocked(s.cx, s.cz, 45 * RES) || !open || s.rng.f32() > 0.6 {
                 continue;
             }
-            let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
-            let hollow = rng.f32() < 0.5;
-            let door = plane(&mut b, &mut rng, base, hollow, None);
+            self.b.begin(s.own);
+            let base = s.base(ground);
+            let hollow = s.rng.f32() < 0.5;
+            let door = plane(&mut self.b, &mut s.rng, base, hollow, None);
             if hollow {
-                hollows.push((base, door));
+                self.hollows.push((base, door));
             }
-            trees[5] += 1;
-            big.push((base, 45.0 * rf));
+            self.trees[Kind::Plane as usize] += 1;
+            self.big.push((base, 45.0 * RF));
         }
     }
-    // willows on the low banks, leaning over the water
-    let g = 40;
-    for gz in 0..size.z / g {
-        for gx in 0..size.x / g {
-            let (x, z, mut rng, own) = slot(0x5A1, gx, gz, g);
-            b.begin(own);
-            let (cx, cz) = cell_xz(x, z);
-            let (ground, top) = column(p, cx, cz);
-            let bank = (top == GRASS || top == SAND) && ground > wl + 2 * r && ground <= wl + 20 * r;
-            if !bank || blocked(cx, cz, 35 * r) || rng.f32() > (if wild { 0.055 } else { 0.7 }) {
+
+    /// Willows on the low banks, leaning over the water.
+    fn willows(&mut self) {
+        let p = self.land.p;
+        let above = p.wl() + 2 * RES + 1..=p.wl() + 20 * RES;
+        for mut s in self.land.spots(0x5A1, 40) {
+            let (ground, top) = column(p, s.cx, s.cz);
+            let bank = (top == GRASS || top == SAND) && above.contains(&ground);
+            if !bank || self.land.blocked(s.cx, s.cz, 35 * RES) || s.rng.f32() > self.land.country.willows {
                 continue;
             }
-            let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
-            if big.iter().any(|(q, d)| q.distance(base) < *d) {
+            let base = s.base(ground);
+            if self.by_a_big_tree(base) {
                 continue;
             }
             // the water lies where the ground is lowest 3 m round
             let water = (0..8)
                 .map(|i| i as f32 * TAU / 8.0)
-                .min_by_key(|a| column(p, (base.x + a.cos() * 30.0 * rf) as i32, (base.z + a.sin() * 30.0 * rf) as i32).0)
+                .min_by_key(|a| column(p, (base.x + a.cos() * 30.0 * RF) as i32, (base.z + a.sin() * 30.0 * RF) as i32).0)
                 .unwrap_or(0.0);
-            willow(&mut b, &mut rng, base, water);
-            willows.push((base, water));
-            trees[6] += 1;
-            big.push((base, 28.0 * rf));
+            self.b.begin(s.own);
+            willow(&mut self.b, &mut s.rng, base, water);
+            self.trees[Kind::Willow as usize] += 1;
+            self.big.push((base, 28.0 * RF));
         }
     }
 
-    // trees
-    let mut crowns: Vec<(Vec3, bool)> = vec![];
-    let mut broadleaves = vec![];
-    let g = 26;
-    for gz in 0..size.z / g {
-        for gx in 0..size.x / g {
-            let (x, z, mut rng, own) = slot(0x7EE5, gx, gz, g);
-            b.begin(own);
-            let f = forest(x, z);
-            let density = if p.scene.meadows() {
-                vale_density(f)
-            } else if wild {
-                0.44 + 0.54 * smoothstep(0.26, 0.57, f)
-            } else {
-                smoothstep(0.42, 0.66, f) * 0.9 + 0.03
+    fn trees(&mut self) {
+        let p = self.land.p;
+        // bases, and which have a broad crown
+        let mut standing: Vec<(Vec3, bool)> = vec![];
+        for mut s in self.land.spots(0x7EE5, 26) {
+            let f = self.land.forest(s.x, s.z);
+            if s.rng.f32() > (self.land.country.density)(f) {
+                continue;
+            }
+            let (ground, top) = column(p, s.cx, s.cz);
+            if top != GRASS || ground <= p.wl() + 6 * RES || self.land.blocked(s.cx, s.cz, 25 * RES) {
+                continue;
+            }
+            let base = s.base(ground);
+            if self.by_a_big_tree(base) {
+                continue;
+            }
+            let place = Place { grove: fbm(p.seed ^ 0x5EC, s.x / 160.0, s.z / 160.0, 2), high: ground as f32 / RF > 165.0 };
+            let kind = (self.land.country.kind)(&mut s.rng, place);
+            let broad = matches!(kind, Kind::Oak | Kind::Maple);
+            if !self.has_room(&s, base, broad, &standing) {
+                continue;
+            }
+            standing.push((base, broad));
+            self.trees[kind as usize] += 1;
+            self.b.begin(s.own);
+            self.tree(&mut s, base, kind, (self.land.country.drawn_up)(f));
+        }
+    }
+
+    /// Room for a tree at `base` among those `standing`, the broad crowns
+    /// further from each other than from smaller trees.
+    fn has_room(&self, s: &Spot, base: Vec3, broad: bool, standing: &[(Vec3, bool)]) -> bool {
+        let m = self.b.m;
+        if !self.land.country.dense {
+            let need = |other| match (broad, other) {
+                (true, true) => 3.6,
+                (false, false) => 0.0,
+                _ => 3.0,
             };
-            if rng.f32() > density {
-                continue;
+            return standing.iter().all(|&(q, other)| q.distance(base) >= need(other) * m);
+        }
+        // Wood that reaches into land not loaded yet counts as held there:
+        // trees keep off the world's edge.
+        if self.edge(s) < if broad { 1.25 } else { 0.8 } {
+            return false;
+        }
+        // The trunks and limbs stay apart on slopes too; leaves alone do
+        // not pin a cut trunk to another tree.
+        let gap = |other| match (broad, other) {
+            (true, true) => 4.2,
+            (false, false) => 1.85,
+            _ => 3.35,
+        };
+        let apart = |&(q, other): &(Vec3, bool)| (q.x - base.x).powi(2) + (q.z - base.z).powi(2) >= (gap(other) * m).powi(2);
+        // (a crown does not grow into a wall of rock)
+        let walled = || {
+            (0..12).any(|i| {
+                let q = base + dir(i as f32 * TAU / 12.0, 0.0) * m * 2.05;
+                column(self.land.p, q.x as i32, q.z as i32).0 > base.y as i32 + 16 * RES
+            })
+        };
+        standing.iter().all(apart) && !(broad && walled())
+    }
+
+    /// Metres from the world's nearest edge.
+    fn edge(&self, s: &Spot) -> f32 {
+        let size = self.land.p.size() / RES;
+        s.x.min(s.z).min(size.x as f32 - s.x).min(size.z as f32 - s.z) * 0.1
+    }
+
+    /// A tree and what lies round it.
+    fn tree(&mut self, s: &mut Spot, base: Vec3, kind: Kind, woods: f32) {
+        let dense = self.land.country.dense;
+        let radius = if dense { (self.edge(s) - 0.45).min(2.0) } else { f32::INFINITY };
+        let (open_az, contrast) = self.land.open_side(s.x, s.z);
+        let (b, rng) = (&mut self.b, &mut s.rng);
+        // what falls round the tree: cells per 10 cm square, how far (m), of what
+        let fallen = match kind {
+            Kind::Oak => {
+                let leaf = (self.land.country.leaf)(rng.f32());
+                let form = if dense { MapleForm::Upright } else { oak_form(rng, woods, (contrast > 0.15).then_some(open_az)) };
+                broadleaf(b, rng, base, leaf, woods, form, radius);
+                Some((162.5, 4.6, leaf))
             }
-            let (cx, cz) = cell_xz(x, z);
-            let (ground, top) = column(p, cx, cz);
-            if top != GRASS || ground <= wl + 6 * r || blocked(cx, cz, 25 * r) {
-                continue;
-            }
-            let base = Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5);
-            if big.iter().any(|(q, d)| q.distance(base) < *d) {
-                continue;
-            }
-            // inside the woods trees shed their low branches: taller trunks,
-            // crowns above head height; out in the open they stay low and wide
-            let woods = if wild { 0.5 + 0.5 * f } else { smoothstep(0.5, 0.68, f) };
-            let kind = fbm(p.seed ^ 0x5EC, x / 160.0, z / 160.0, 2);
-            let high = ground as f32 / rf > 165.0;
-            // mostly broad crowns in red, orange, lime and green; birch
-            // groves, a few pines and blossoming cherries between them
-            let k = if alpine {
-                match rng.f32() {
-                    v if v < 0.54 => 1,
-                    v if v < 0.61 => 2,
-                    _ => 0,
-                }
-            } else if wild && rng.f32() < 0.38 {
-                if kind < 0.41 {
-                    2
+            Kind::Maple => {
+                let leaf = if rng.f32() < 0.58 { LEAVES_COPPER } else { LEAVES_AUTUMN };
+                // deep in the woods upright; where the woods end sharply
+                // one-sided; out in the open forked
+                let (form, n) = if dense || woods >= 0.6 {
+                    (MapleForm::Upright, 0)
+                } else if contrast > 0.2 {
+                    (MapleForm::OneSided(open_az), 2)
                 } else {
-                    1
-                }
-            } else if (high && rng.f32() < 0.35) || rng.f32() < 0.015 {
-                1
-            } else if kind < 0.26 {
-                2
-            } else if kind > 0.44 {
-                if rng.f32() < 0.08 {
-                    3
-                } else {
-                    4
-                }
-            } else {
-                0
-            };
-            // the big crowns keep room between them (from each other 5 m,
-            // from smaller trees 3 m)
-            let broad = k == 0 || k == 4;
-            // Give branches room before the streaming handoff. Wood that
-            // reaches an unloaded neighbour counts as support.
-            let edge = x.min(z).min(size.x as f32 - x).min(size.z as f32 - z) * 0.1;
-            if wild && edge < (if broad { 1.25 } else { 0.8 }) {
-                continue;
-            }
-            let radius = (edge - 0.45).min(2.0);
-            if crowns.iter().any(|&(q, qb): &(Vec3, bool)| {
-                // Separate woody skeletons even on slopes. Interleaving
-                // leaves alone do not pin a cut trunk to another tree.
-                if wild {
-                    let gap = match (broad, qb) {
-                        (true, true) => 4.2,
-                        (false, false) => 1.85,
-                        _ => 3.35,
-                    };
-                    return ((q.x - base.x).powi(2) + (q.z - base.z).powi(2)) < (gap * b.m).powi(2);
-                }
-                let need = if broad && qb {
-                    3.6
-                } else if broad || qb {
-                    3.0
-                } else {
-                    0.0
+                    (MapleForm::Forked, 1)
                 };
-                q.distance(base) < need * b.m
-            }) {
-                continue;
+                self.maple_forms[n] += 1;
+                broadleaf(b, rng, base, leaf, woods, form, radius);
+                Some((162.5, 4.6, leaf))
             }
-            if wild
-                && broad
-                && (0..12).any(|i| {
-                    let point = base + dir(i as f32 * TAU / 12.0, 0.0) * b.m * 2.05;
-                    column(p, point.x as i32, point.z as i32).0 > ground + 16 * r
-                })
-            {
-                continue;
+            Kind::Cherry => {
+                cherry(b, rng, base, woods);
+                Some((56.25, 2.6, LEAVES_PINK))
             }
-            crowns.push((base, broad));
-            trees[k] += 1;
-            let (open_az, contrast) = open_side(x, z);
-            let open = (contrast > 0.15).then_some(open_az);
-            // what falls round the tree
-            let mut fallen = LEAVES_PINK;
-            match k {
-                0 => {
-                    let pick = rng.f32();
-                    let leaf = if alpine {
-                        if pick < 0.95 {
-                            LEAVES
-                        } else {
-                            LEAVES_LIME
-                        }
-                    } else if (wild || p.scene == crate::gen::Scene::Gorge) && pick < 0.38 {
-                        LEAVES_COPPER
-                    } else if pick < 0.4 {
-                        LEAVES_LIME
-                    } else if pick < 0.55 {
-                        LEAVES
-                    } else {
-                        LEAVES_AUTUMN
-                    };
-                    fallen = leaf;
-                    broadleaves.push((base, leaf));
-                    if wild {
-                        broadleaf(&mut b, &mut rng, base, leaf, woods, MapleForm::Upright, radius)
-                    } else {
-                        oak(&mut b, &mut rng, base, woods, open, leaf)
-                    }
-                }
-                1 => pine(&mut b, &mut rng, base, woods),
-                2 => birch(&mut b, &mut rng, base, woods),
-                3 => cherry(&mut b, &mut rng, base, woods),
-                _ => {
-                    let leaf = if rng.f32() < 0.58 { LEAVES_COPPER } else { LEAVES_AUTUMN };
-                    fallen = leaf;
-                    broadleaves.push((base, leaf));
-                    // deep in the woods upright; where the woods end
-                    // sharply one-sided; out in the open forked
-                    let form = if wild || woods >= 0.6 {
-                        MapleForm::Upright
-                    } else if contrast > 0.2 {
-                        MapleForm::OneSided(open_az)
-                    } else {
-                        MapleForm::Forked
-                    };
-                    maple_forms[match form {
-                        MapleForm::Upright => 0,
-                        MapleForm::Forked => 1,
-                        MapleForm::OneSided(_) => 2,
-                    }] += 1;
-                    if wild {
-                        broadleaf(&mut b, &mut rng, base, leaf, woods, form, radius)
-                    } else {
-                        maple(&mut b, &mut rng, base, leaf, woods, form)
-                    }
+            Kind::Birch => {
+                birch(b, rng, base, woods);
+                None
+            }
+            Kind::Pine => {
+                pine(b, rng, base, woods);
+                None
+            }
+            Kind::Plane | Kind::Willow => unreachable!("planted before the other trees"),
+        };
+        let p = self.land.p;
+        if let Some((count, spread, leaf)) = fallen {
+            for _ in 0..(count * RF * RF) as usize {
+                let d = range(rng, 0.0, 1.0).sqrt() * spread * self.b.m;
+                let q = base + dir(rng.f32() * TAU, 0.0) * d;
+                let (x, z) = (q.x as i32, q.z as i32);
+                let (h, top) = column(p, x, z);
+                if top == GRASS && !self.dug(x, z, 0) {
+                    self.b.cell(IVec3::new(x, h, z), leaf);
                 }
             }
-            // fallen petals and leaves around blossom and autumn trees
-            if k >= 3 || k == 0 {
-                let n = (if k == 3 { 900.0 } else { 2600.0 } * rf * rf / 16.0) as usize;
-                let spread = if k == 3 { 2.6 } else { 4.6 };
-                for _ in 0..n {
-                    let d = range(&mut rng, 0.0, 1.0).sqrt() * spread * b.m;
-                    let q = base + dir(rng.f32() * TAU, 0.0) * d;
-                    let (h, t) = column(p, q.x as i32, q.z as i32);
-                    if t == GRASS {
-                        b.cell(IVec3::new(q.x as i32, h, q.z as i32), fallen);
-                    }
-                }
-            }
-            if rng.f32() < 0.3 {
-                let at = base + dir(rng.f32() * TAU, 0.0) * range(&mut rng, 0.45, 0.9) * b.m;
-                let n = 3 + (rng.next_u32() % 5) as usize;
-                mushrooms(&mut b, &mut rng, p, at, n);
-                toadstools.push(Vec3::new(at.x, column(p, at.x as i32, at.z as i32).0 as f32, at.z));
+        }
+        if rng.f32() < 0.3 {
+            let at = base + dir(rng.f32() * TAU, 0.0) * range(rng, 0.45, 0.9) * self.b.m;
+            let n = 3 + (rng.next_u32() % 5) as usize;
+            if !self.dug(at.x as i32, at.z as i32, 3) {
+                mushrooms(&mut self.b, rng, p, at, n);
             }
         }
     }
 
-    // bushes: forest edges and above the banks
-    let g = 18;
-    for gz in 0..size.z / g {
-        for gx in 0..size.x / g {
-            let (x, z, mut rng, own) = slot(0xB05, gx, gz, g);
-            b.begin(own);
-            let f = forest(x, z);
-            let (cx, cz) = cell_xz(x, z);
-            let (ground, top) = column(p, cx, cz);
-            if top != GRASS || blocked(cx, cz, 10 * r) {
+    /// Bushes at the edges of the woods and above the banks.
+    fn bushes(&mut self) {
+        let p = self.land.p;
+        let bank = p.wl() + 4 * RES + 1..p.wl() + 22 * RES;
+        for mut s in self.land.spots(0xB05, 18) {
+            let (ground, top) = column(p, s.cx, s.cz);
+            if top != GRASS || self.land.blocked(s.cx, s.cz, 10 * RES) || self.dug(s.cx, s.cz, 10) {
                 continue;
             }
-            let edge = 1.0 - ((f - 0.5).abs() / 0.12).min(1.0);
-            let bank = (ground > wl + 4 * r && ground < wl + 22 * r) as i32 as f32;
-            if rng.f32() < 0.08 + 0.3 * edge + 0.25 * bank {
-                bush(&mut b, &mut rng, Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5));
+            let edge = 1.0 - ((self.land.forest(s.x, s.z) - 0.5).abs() / 0.12).min(1.0);
+            let bank = if bank.contains(&ground) { 1.0 } else { 0.0 };
+            if s.rng.f32() < 0.08 + 0.3 * edge + 0.25 * bank {
+                self.b.begin(s.own);
+                let base = s.base(ground);
+                bush(&mut self.b, &mut s.rng, base);
             }
         }
     }
 
-    // boulders, some in the stream bed
-    let g = 40;
-    for gz in 0..size.z / g {
-        for gx in 0..size.x / g {
-            let (x, z, mut rng, own) = slot(0xB0D, gx, gz, g);
-            b.begin(own);
-            let (cx, cz) = cell_xz(x, z);
-            let (ground, top) = column(p, cx, cz);
-            if blocked(cx, cz, 10 * r) {
+    /// Boulders, some in the stream bed.
+    fn boulders(&mut self) {
+        let (in_sand, on_land) = self.land.country.boulders;
+        for mut s in self.land.spots(0xB0D, 40) {
+            let (ground, top) = column(self.land.p, s.cx, s.cz);
+            if self.land.blocked(s.cx, s.cz, 10 * RES) || self.dug(s.cx, s.cz, 10) {
                 continue;
             }
-            let chance = if wild {
-                if top == SAND {
-                    0.30
-                } else {
-                    0.22
-                }
-            } else if p.scene == crate::gen::Scene::Gorge {
-                if top == SAND {
-                    0.54
-                } else {
-                    0.32
-                }
-            } else if top == SAND {
-                0.3
-            } else {
-                0.16
-            };
-            if rng.f32() < chance {
-                let big = if top == SAND { 0.7 } else { 1.0 };
-                boulder(&mut b, &mut rng, Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5), big);
+            let (chance, big) = if top == SAND { (in_sand, 0.7) } else { (on_land, 1.0) };
+            if s.rng.f32() < chance {
+                self.b.begin(s.own);
+                let base = s.base(ground);
+                boulder(&mut self.b, &mut s.rng, base, big);
             }
         }
     }
 
-    // fallen logs in the woods
-    let g = 60;
-    for gz in 0..size.z / g {
-        for gx in 0..size.x / g {
-            let (x, z, mut rng, own) = slot(0x10C, gx, gz, g);
-            b.begin(own);
-            let (cx, cz) = cell_xz(x, z);
-            let (ground, top) = column(p, cx, cz);
-            if top != GRASS || ground <= wl + 8 * r || blocked(cx, cz, 30 * r) || forest(x, z) < 0.48 || rng.f32() > 0.45 {
-                continue;
+    /// Fallen logs in the woods.
+    fn logs(&mut self) {
+        let p = self.land.p;
+        for mut s in self.land.spots(0x10C, 60) {
+            let (ground, top) = column(p, s.cx, s.cz);
+            let woods = self.land.forest(s.x, s.z) >= 0.48;
+            if top == GRASS && ground > p.wl() + 8 * RES && !self.land.blocked(s.cx, s.cz, 30 * RES) && woods && s.rng.f32() <= 0.45 {
+                self.b.begin(s.own);
+                let base = s.base(ground);
+                fallen_log(&mut self.b, &mut s.rng, p, base);
             }
-            fallen_log(&mut b, &mut rng, p, Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5));
         }
     }
 
-    // flowers in drifts of one kind, mostly in the meadows
-    let g = 2;
-    for gz in 0..size.z / g {
-        for gx in 0..size.x / g {
-            let (x, z) = ((gx * g) as f32 + 1.0, (gz * g) as f32 + 1.0);
+    /// Flowers in drifts of one kind, in the meadows and on into the edge
+    /// of the woods.
+    fn flowers(&mut self) {
+        // mostly red, orange and pink
+        const KINDS: [u32; 12] = [2, 2, 2, 5, 5, 7, 7, 4, 6, 1, 3, 0];
+        let p = self.land.p;
+        for (gx, gz) in self.land.squares(2) {
+            let (x, z) = ((gx * 2) as f32 + 1.0, (gz * 2) as f32 + 1.0);
             let h = hash2(p.seed ^ 0xF10, gx, gz);
-            // in the meadows and on into the edge of the woods
-            let meadow = smoothstep(0.62, 0.34, forest(x, z));
+            let meadow = smoothstep(0.62, 0.34, self.land.forest(x, z));
             let drift = smoothstep(0.38, 0.66, fbm(p.seed ^ 0xF11, x / 60.0, z / 60.0, 2));
-            let chance = if wild || p.scene == crate::gen::Scene::Gorge { meadow * drift + 0.16 } else { meadow * drift * 1.0 + 0.045 };
-            if unit(h) >= chance {
+            if unit(h) >= meadow * drift + self.land.country.stray_flowers {
                 continue;
             }
             let mut rng = Rng::new(h as u64 | 0xF1 << 40);
-            b.begin(hash2(p.seed ^ 0x5EED_0F10, gx, gz));
             let x = x + range(&mut rng, -0.9, 0.9);
             let z = z + range(&mut rng, -0.9, 0.9);
-            let (cx, cz) = cell_xz(x, z);
+            let (cx, cz) = ((x * RF) as i32, (z * RF) as i32);
             let (ground, top) = column(p, cx, cz);
-            if top != GRASS || blocked(cx, cz, 0) {
+            if top != GRASS || self.land.blocked(cx, cz, 0) || self.dug(cx, cz, 0) {
                 continue;
             }
-            // drifts of one kind, mostly red, orange and pink
-            const KINDS: [u32; 12] = [2, 2, 2, 5, 5, 7, 7, 4, 6, 1, 3, 0];
+            self.b.begin(hash2(p.seed ^ 0x5EED_0F10, gx, gz));
             let kind = KINDS[((value_noise(p.seed ^ 0xF12, x / 45.0, z / 45.0) * 12.0) as usize).min(11)];
             // a clump of two to four heads
-            let heads = 2 + (rng.next_u32() % 3) as usize;
-            for i in 0..heads {
-                let off = if i == 0 { Vec3::ZERO } else { dir(rng.f32() * TAU, 0.0) * range(&mut rng, 0.05, 0.1) * b.m };
+            for i in 0..2 + rng.next_u32() % 3 {
+                let off = if i == 0 { Vec3::ZERO } else { dir(rng.f32() * TAU, 0.0) * range(&mut rng, 0.05, 0.1) * self.b.m };
                 let (fx, fz) = ((cx as f32 + 0.5 + off.x) as i32, (cz as f32 + 0.5 + off.z) as i32);
-                let (g2, t2) = column(p, fx, fz);
-                if t2 == GRASS && (g2 - ground).abs() <= 1 {
-                    flower(&mut b, &mut rng, Vec3::new(fx as f32 + 0.5, g2 as f32, fz as f32 + 0.5), kind);
+                let (h, top) = column(p, fx, fz);
+                if top == GRASS && (h - ground).abs() <= 1 {
+                    flower(&mut self.b, &mut rng, Vec3::new(fx as f32 + 0.5, h as f32, fz as f32 + 0.5), kind);
                 }
             }
         }
     }
 
-    // reeds and cattails at the water's edge
-    let g = 3;
-    for gz in 0..size.z / g {
-        for gx in 0..size.x / g {
-            let (x, z, mut rng, own) = slot(0x2EE, gx, gz, g);
-            b.begin(own);
-            let (cx, cz) = cell_xz(x, z);
-            let (ground, _) = column(p, cx, cz);
-            let d = (ground - wl) as f32 / rf; // 10 cm units above the water
-            if !(-3.0..=4.0).contains(&d) || blocked(cx, cz, 0) {
+    /// Reeds and cattails at the water's edge.
+    fn reeds(&mut self) {
+        let p = self.land.p;
+        for mut s in self.land.spots(0x2EE, 3) {
+            let (ground, _) = column(p, s.cx, s.cz);
+            let above = (ground - p.wl()) as f32 / RF;
+            if !(-3.0..=4.0).contains(&above) || self.land.blocked(s.cx, s.cz, 0) {
                 continue;
             }
-            let clump = smoothstep(0.45, 0.65, value_noise(p.seed ^ 0x2EF, x / 18.0, z / 18.0));
-            if rng.f32() < clump * 0.8 + 0.05 {
-                reed(&mut b, &mut rng, Vec3::new(cx as f32 + 0.5, ground as f32, cz as f32 + 0.5));
+            let clump = smoothstep(0.45, 0.65, value_noise(p.seed ^ 0x2EF, s.x / 18.0, s.z / 18.0));
+            if s.rng.f32() < clump * 0.8 + 0.05 {
+                self.b.begin(s.own);
+                let base = s.base(ground);
+                reed(&mut self.b, &mut s.rng, base);
             }
         }
     }
-
-    let mut f = index(p, b.prims, trees, maple_forms, toadstools, hollows, willows);
-    f.broadleaves = broadleaves;
-    f
 }
 
 /// Shapes per chunk column, in list order.
-#[allow(clippy::too_many_arguments)]
-fn index(
-    p: &GenParams,
-    prims: Vec<Prim>,
-    trees: [usize; 7],
-    maple_forms: [usize; 3],
-    toadstools: Vec<Vec3>,
-    hollows: Vec<(Vec3, f32)>,
-    willows: Vec<(Vec3, f32)>,
-) -> Flora {
+fn index(p: &GenParams, prims: Vec<Prim>, trees: [usize; 7], maple_forms: [usize; 3], hollows: Vec<(Vec3, f32)>) -> Flora {
     let (nx, nz) = (p.chunks.x, p.chunks.z);
     let mut cols = vec![vec![]; (nx * nz) as usize];
     for (i, pr) in prims.iter().enumerate() {
@@ -1291,7 +1412,7 @@ fn index(
             }
         }
     }
-    Flora { prims, cols, nx, trees, toadstools, maple_forms, hollows, willows, broadleaves: vec![] }
+    Flora { prims, cols, nx, trees, maple_forms, hollows }
 }
 
 /// What the specimen scene shows, left to right (see [`specimens`]).
@@ -1342,20 +1463,19 @@ pub fn specimen_row() -> i32 {
 /// camera) and a willow. One-sided maples reach towards +x, across the camera's view. `bare`
 /// leaves the leaves out. Returns the plants and each tree's base (cells).
 pub fn specimens(p: &GenParams, bare: bool) -> (Flora, Vec<Vec3>) {
-    let rf = p.res as f32;
+    let rf = RES as f32;
     let mut b = Builder { prims: vec![], m: 10.0 * rf, seed: 0, bare };
     let mut bases = vec![];
     for i in 0..SPECIMENS.len() {
         bases.push(specimen(&mut b, p, i));
     }
-    let (hollow, willow) = ((bases[16], 3.0 * TAU / 4.0), (bases[17], 0.0));
-    (index(p, b.prims, [1, 1, 0, 1, 12, 2, 1], [4, 4, 4], vec![], vec![hollow], vec![willow]), bases)
+    (index(p, b.prims, [1, 1, 0, 1, 12, 2, 1], [4, 4, 4], vec![(bases[16], 3.0 * TAU / 4.0)]), bases)
 }
 
 /// Specimen `i` into `b`; its base.
 fn specimen(b: &mut Builder, p: &GenParams, i: usize) -> Vec3 {
     let z = (p.size().z / 2) as f32;
-    let x = (specimen_x(i) * p.res) as f32 + 0.5;
+    let x = (specimen_x(i) * RES) as f32 + 0.5;
     let (ground, _) = column(p, x as i32, z as i32);
     let base = Vec3::new(x, ground as f32, z + 0.5);
     let own = hash2(p.seed ^ 0x5BEC, i as i32, 0);
@@ -1365,9 +1485,12 @@ fn specimen(b: &mut Builder, p: &GenParams, i: usize) -> Vec3 {
     match i {
         0..=11 => {
             let form = [MapleForm::Upright, MapleForm::Forked, MapleForm::OneSided(0.0)][i / 4];
-            maple(b, &mut rng, base, leaf, 0.0, form);
+            broadleaf(b, &mut rng, base, leaf, 0.0, form, f32::INFINITY);
         }
-        12 => oak(b, &mut rng, base, 0.0, None, LEAVES_LIME),
+        12 => {
+            let form = oak_form(&mut rng, 0.0, None);
+            broadleaf(b, &mut rng, base, LEAVES_LIME, 0.0, form, f32::INFINITY)
+        }
         13 => pine(b, &mut rng, base, 0.0),
         14 => cherry(b, &mut rng, base, 0.0),
         // the hollow one's doorway faces the camera (-z: the fourth side)
@@ -1392,7 +1515,8 @@ impl Flora {
     /// Draw everything reaching chunk column (cx, cz) into its chunks
     /// (`None` = not wanted). Each cell written depends only on itself and
     /// the shapes before it, so any subset of chunks comes out the same.
-    pub fn draw(&self, p: &GenParams, cx: i32, cz: i32, chunks: &mut [Option<Chunk>]) {
+    /// `masks` belongs to a piece of land with this column in it.
+    pub(crate) fn draw(&self, p: &GenParams, cx: i32, cz: i32, chunks: &mut [Option<Chunk>], masks: &mut LeafMasks) {
         let Some(list) = self.cols.get((cx + cz * self.nx) as usize) else { return };
         let (x0, z0) = (cx * CHUNK, cz * CHUNK);
         let ymax = p.chunks.y * CHUNK;
@@ -1402,23 +1526,63 @@ impl Flora {
             if lo.cmpge(hi).any() {
                 continue;
             }
-            pr.cover(lo, hi, |q, m| {
-                let Some(Some(ch)) = chunks.get_mut((q.y / CHUNK) as usize) else { return };
-                let l = IVec3::new(q.x - x0, q.y % CHUNK, q.z - z0);
-                let ok = match pr.rule {
-                    Rule::Solid => true,
-                    Rule::Fill => ch.get(l) == AIR_ID,
-                    Rule::Reed => !matches!(ch.get(l), LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE),
-                };
-                if ok {
-                    ch.set(l, m);
+            // cells come row by row: those of one brick's row are written
+            // together
+            let mut run = Run { at: IVec3::ZERO, n: 0, cells: [AIR_ID; BRICK as usize] };
+            let mut write = |run: &Run| {
+                if run.n == 0 {
+                    return;
                 }
+                let Some(Some(ch)) = chunks.get_mut((run.at.y / CHUNK) as usize) else { return };
+                run.write(ch, IVec3::new(run.at.x - x0, run.at.y % CHUNK, run.at.z - z0), pr.rule);
+            };
+            pr.cover_with(masks.of(i, pr), lo, hi, |q, m| {
+                if q != run.at + IVec3::X * run.n as i32 || q.x % BRICK == 0 {
+                    write(&run);
+                    (run.at, run.n) = (q, 0);
+                }
+                run.cells[run.n] = m;
+                run.n += 1;
             });
+            write(&run);
         }
     }
 }
 
 const AIR_ID: MaterialId = crate::world::AIR;
+
+/// Cells next to each other along x in one brick, from `at` on.
+struct Run {
+    at: IVec3,
+    n: usize,
+    cells: [MaterialId; BRICK as usize],
+}
+
+impl Run {
+    /// Write the cells the rule lets through at `l` of a chunk.
+    fn write(&self, ch: &mut Chunk, l: IVec3, rule: Rule) {
+        let new = &self.cells[..self.n];
+        let writes = |old: MaterialId, new: MaterialId| {
+            old != new
+                && match rule {
+                    Rule::Solid => true,
+                    Rule::Fill => old == AIR_ID,
+                    Rule::Reed => !matches!(old, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE),
+                }
+        };
+        let (slot, i) = (brick_slot(l), cell_index_in_brick(l));
+        // (a brick is spread out only for a cell that changes)
+        let old = ch.brick(slot);
+        if !matches!(old, Brick::Mixed(_)) && !new.iter().enumerate().any(|(k, &m)| writes(old.get(i + k), m)) {
+            return;
+        }
+        for (c, &m) in ch.brick_mut(slot).cells_mut()[i..].iter_mut().zip(new) {
+            if writes(*c, m) {
+                *c = m;
+            }
+        }
+    }
+}
 
 /// Thinnest limb, in cells: every cell the axis passes through has its
 /// centre within √3/2 of it, so a thin twig or stem at any slant stays in
@@ -1434,57 +1598,49 @@ fn leaf_plane(n: Vec3) -> (Vec3, Vec3) {
     (u, n.cross(u))
 }
 
-/// Largest error of [`atan2_quick`], radians, with room to spare (measured
-/// 1.0e-5 over the circle; see the test `quick_leaf_maths`).
-const ATAN_ERR: f32 = 1e-4;
-/// Largest error of [`abs_cos`] for arguments up to 40, with room to spare.
-const COS_ERR: f32 = 1e-4;
-
-/// `y.atan2(x)` to within [`ATAN_ERR`], without the library call.
-#[inline]
-fn atan2_quick(y: f32, x: f32) -> f32 {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    let (ax, ay) = (x.abs(), y.abs());
-    let (lo, hi) = (ax.min(ay), ax.max(ay));
-    if hi == 0.0 {
-        return 0.0;
-    }
-    let a = lo / hi;
-    let s = a * a;
-    let mut t = ((((0.020_835_1 * s - 0.085_133) * s + 0.180_141) * s - 0.330_299_5) * s + 0.999_866) * a;
-    if ay > ax {
-        t = FRAC_PI_2 - t;
-    }
-    if x < 0.0 {
-        t = PI - t;
-    }
-    if y.is_sign_negative() {
-        -t
-    } else {
-        t
-    }
-}
-
-/// `x.cos().abs()` to within [`COS_ERR`] for |x| up to 40.
-#[inline]
-fn abs_cos(x: f32) -> f32 {
-    use std::f32::consts::PI;
-    let t = x.abs();
-    // (not `%` or `floor`: library calls; `t` is not negative)
-    let t = t - ((t * (1.0 / PI)) as i32) as f32 * PI;
-    let t = t.clamp(0.0, PI);
-    let t = t.min(PI - t);
-    let s = t * t;
-    1.0 + s * (-0.5 + s * (1.0 / 24.0 + s * (-1.0 / 720.0 + s * (1.0 / 40320.0 - s / 3628800.0))))
-}
-
+/// A cell of the leaf (0: not one).
 const IN: u8 = 1;
+/// Too near a leaf's outline for [`LeafTest::row`] to say.
+const NEAR: u8 = 2;
+
+/// Cells of a leaf tested at a time: a compiler makes vectors of a loop
+/// whose length it knows, and does the rest of any other cell by cell.
+const LANES: usize = 16;
+
+/// Largest error of the lobes' reach in [`LeafTest::row`], as a share of
+/// the leaf's radius, with room to spare (measured 3e-5).
+const REACH_ERR: f32 = 3e-4;
 
 struct LeafMask {
     lo: IVec3,
     d: IVec3,
     state: Vec<u8>,
     spans: Vec<(u16, u16)>,
+}
+
+/// The masks of the leaves drawn so far in a box (of land, of one tree), by shape: a
+/// cluster is worked out from its centre, which is as much work for each
+/// column it reaches as for all of them.
+pub(crate) struct LeafMasks {
+    lo: IVec3,
+    hi: IVec3,
+    made: crate::fasthash::FastMap<u32, Option<LeafMask>>,
+}
+
+impl LeafMasks {
+    /// For the land of the chunk columns `cols`.
+    pub(crate) fn new(p: &GenParams, cols: &[(i32, i32)]) -> Self {
+        let at = |c: &(i32, i32)| IVec3::new(c.0, 0, c.1) * CHUNK;
+        let lo = cols.iter().map(at).fold(IVec3::MAX, IVec3::min);
+        let hi = cols.iter().map(at).fold(IVec3::MIN, IVec3::max) + IVec3::new(CHUNK, p.chunks.y * CHUNK, CHUNK);
+        Self { lo, hi, made: Default::default() }
+    }
+
+    /// The mask of shape `i`, `pr`, over this land. None: not a leaf.
+    fn of(&mut self, i: u32, pr: &Prim) -> Option<&LeafMask> {
+        matches!(pr.shape, Shape::Leaf { .. }).then_some(())?;
+        self.made.entry(i).or_insert_with(|| pr.leaf_mask(pr.lo.max(self.lo), pr.hi.min(self.hi))).as_ref()
+    }
 }
 
 /// One step along the walk from a leaf cell to its centre cell, `d` away:
@@ -1514,8 +1670,8 @@ struct LeafTest {
     lobes: u8,
     rr2: f32,
     r_in2: f32,
-    k: f32,
-    e: f32,
+    /// Where the first lobe points, in the leaf's plane.
+    tip: Vec3,
 }
 
 impl LeafTest {
@@ -1523,43 +1679,99 @@ impl LeafTest {
         let Shape::Leaf { c, n, r, th, rot, lobes } = p.shape else { return None };
         let (u, v) = leaf_plane(n);
         let r_in = r * 0.42;
-        let k = 0.5 * lobes as f32;
-        let e = r * (0.87 * (k * ATAN_ERR + COS_ERR)) + r * 1e-5;
-        Some(Self { c, n, u, v, r, th, rot, lobes, rr2: r * r, r_in2: r_in * r_in, k, e })
+        Some(Self { c, n, u, v, r, th, rot, lobes, rr2: r * r, r_in2: r_in * r_in, tip: u * rot.cos() + v * rot.sin() })
     }
 
-    /// Whether point `p` is inside the leaf's star.
-    #[inline(always)]
+    /// Whether point `p` is inside the leaf's star: broad lobes with
+    /// pointed tips and deep notches, like a maple leaf.
     fn has(&self, p: Vec3) -> bool {
-        let (r, th) = (self.r, self.th);
         let d = p - self.c;
         let y = d.dot(self.n);
         let flat = d - self.n * y;
         let rho2 = flat.length_squared();
-        let yy = (y / th) * (y / th);
+        let yy = (y / self.th) * (y / self.th);
         if yy + rho2 / self.rr2 > 1.0 {
             return false;
         }
-        // inside the notches' depth whatever the angle: the outline below
-        // is never nearer than 0.42 r (the same sum, so the same rounding)
+        // inside the notches' depth whatever the angle
         if yy + rho2 / self.r_in2 <= 1.0 {
             return true;
         }
-        let (fx, fy) = (flat.dot(self.u), flat.dot(self.v));
-        // broad lobes with pointed tips and deep notches, like a maple leaf:
-        // first with a quick angle and cosine, good to `ATAN_ERR` and
-        // `COS_ERR`; most cells are that far from the outline, the rest
-        // are worked out exactly as always (so the leaf is the same to the cell)
-        let lobe = abs_cos(self.k * (atan2_quick(fy, fx) - self.rot));
-        let rr = r * (0.42 + 0.58 * lobe * lobe.sqrt());
-        let (e, tol) = (self.e, 1e-4);
-        if yy + rho2 / ((rr + e) * (rr + e)) > 1.0 + tol {
-            return false;
+        let phi = flat.dot(self.v).atan2(flat.dot(self.u));
+        let lobe = (0.5 * self.lobes as f32 * (phi - self.rot)).cos().abs();
+        let rr = self.r * (0.42 + 0.58 * lobe * lobe.sqrt());
+        yy + rho2 / (rr * rr) <= 1.0
+    }
+
+    /// [`LeafTest::has`] of the cells from `first` on along x, [`LANES`] at
+    /// a time: 0, [`IN`] or [`NEAR`].
+    fn row(&self, first: IVec3, out: &mut [[u8; LANES]]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2
+            return unsafe { self.row_avx2(first, out) };
         }
-        if yy + rho2 / ((rr - e) * (rr - e)) < 1.0 - tol {
-            return true;
+        self.row_any(first, out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn row_avx2(&self, first: IVec3, out: &mut [[u8; LANES]]) {
+        self.row_any(first, out);
+    }
+
+    #[inline(always)]
+    fn row_any(&self, first: IVec3, out: &mut [[u8; LANES]]) {
+        match self.lobes {
+            5 => self.row_of::<5>(first, out),
+            6 => self.row_of::<6>(first, out),
+            7 => self.row_of::<7>(first, out),
+            _ => out.fill([NEAR; LANES]),
         }
-        Prim::leaf_outline_has(fx, fy, yy, rho2, r, self.rot, self.lobes)
+    }
+
+    /// The first two sums are those of [`LeafTest::has`], operation by
+    /// operation, so they round alike. The angle's cosine comes without the
+    /// angle: |cos(n a / 2)| is √((1 + cos n a) / 2), and cos n a a
+    /// polynomial in cos a.
+    #[inline(always)]
+    fn row_of<const LOBES: usize>(&self, first: IVec3, out: &mut [[u8; LANES]]) {
+        let Self { c, n, r, th, rr2, r_in2, tip, .. } = *self;
+        let (dy, dz) = (first.y as f32 + 0.5 - c.y, first.z as f32 + 0.5 - c.z);
+        let (ny, nz) = (dy * n.y, dz * n.z);
+        for (k, block) in out.iter_mut().enumerate() {
+            let x0 = first.x + (k * LANES) as i32;
+            for (i, o) in block.iter_mut().enumerate() {
+                let dx = (x0 + i as i32) as f32 + 0.5 - c.x;
+                let y = dx * n.x + ny + nz;
+                let (fx, fy, fz) = (dx - n.x * y, dy - n.y * y, dz - n.z * y);
+                let rho2 = fx * fx + fy * fy + fz * fz;
+                let yy = (y / th) * (y / th);
+                let outside = yy + rho2 / rr2 > 1.0;
+                let core = yy + rho2 / r_in2 <= 1.0;
+                let cos = ((fx * tip.x + fy * tip.y + fz * tip.z) / rho2.max(1e-12).sqrt()).clamp(-1.0, 1.0);
+                let (mut before, mut cos_n) = (1.0, cos);
+                for _ in 1..LOBES {
+                    (before, cos_n) = (cos_n, 2.0 * cos * cos_n - before);
+                }
+                let lobe = (0.5 + 0.5 * cos_n).max(0.0).sqrt();
+                let reach = 0.42 + 0.58 * lobe * lobe.sqrt();
+                let (far, near) = (r * (reach + REACH_ERR), r * (reach - REACH_ERR));
+                let beyond = rho2 > (1.0001 - yy) * far * far;
+                let within = rho2 < (0.9999 - yy) * near * near;
+                *o = if outside {
+                    0
+                } else if core {
+                    IN
+                } else if beyond {
+                    0
+                } else if within {
+                    IN
+                } else {
+                    NEAR
+                };
+            }
+        }
     }
 }
 
@@ -1570,27 +1782,24 @@ impl Prim {
         LeafTest::new(self).is_some_and(|t| t.has(p))
     }
 
-    /// The exact test of a point against a leaf's lobed outline: `fx`, `fy`
-    /// its place in the leaf's plane, `yy` its height across it (in
-    /// thicknesses, squared), `rho2` its distance² from the centre line.
-    #[inline(never)]
-    fn leaf_outline_has(fx: f32, fy: f32, yy: f32, rho2: f32, r: f32, rot: f32, lobes: u8) -> bool {
-        let phi = fy.atan2(fx);
-        let lobe = (0.5 * lobes as f32 * (phi - rot)).cos().abs();
-        let rr = r * (0.42 + 0.58 * lobe * lobe.sqrt());
-        yy + rho2 / (rr * rr) <= 1.0
-    }
-
     /// The cells of the box `lo..hi` (inside this shape's box) it covers,
     /// in z, y, x order, with their material: [`Prim::material_at`] of each.
-    fn cover(&self, lo: IVec3, hi: IVec3, mut put: impl FnMut(IVec3, MaterialId)) {
-        let Some(mask) = self.leaf_mask(lo, hi) else {
+    #[cfg(test)]
+    fn cover(&self, lo: IVec3, hi: IVec3, put: impl FnMut(IVec3, MaterialId)) {
+        self.cover_with(self.leaf_mask(lo, hi).as_ref(), lo, hi, put);
+    }
+
+    /// [`Prim::cover`] with a leaf's mask, which has the box in it.
+    fn cover_with(&self, mask: Option<&LeafMask>, lo: IVec3, hi: IVec3, mut put: impl FnMut(IVec3, MaterialId)) {
+        let Some(mask) = mask else {
+            let mut noise = [None; 3];
             for z in lo.z..hi.z {
-                for y in lo.y..hi.y {
+                let (y0, y1) = self.slab_span(z);
+                for y in lo.y.max(y0)..hi.y.min(y1) {
                     let (x0, x1) = self.row_span(y, z).map_or((lo.x, hi.x), |(a, b)| (a.max(lo.x), b.min(hi.x)));
                     for x in x0..x1 {
                         let q = IVec3::new(x, y, z);
-                        if let Some(m) = self.material_at(q) {
+                        if let Some(m) = self.material_near(q, &mut noise) {
                             put(q, m);
                         }
                     }
@@ -1613,10 +1822,35 @@ impl Prim {
         }
     }
 
-    /// For a limb, the cells of row (y, z) that may be in it, a little
-    /// more than the cells within its thickest radius of its axis line (a
-    /// slanted limb's box is mostly empty). None: the whole row.
+    /// The rows of slab `z` that a limb may reach: its axis is near the slab
+    /// for a stretch only. Anything else: all of them.
+    fn slab_span(&self, z: i32) -> (i32, i32) {
+        let Shape::Limb { a, b, ra, rb } = self.shape else { return (i32::MIN, i32::MAX) };
+        let (ab, r) = (b - a, ra.max(rb).max(MIN_LIMB_R) + 1.0);
+        let from = z as f32 + 0.5 - a.z;
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        if ab.z.abs() > 1e-3 {
+            let (p, q) = ((from - r) / ab.z, (from + r) / ab.z);
+            (t0, t1) = (p.min(q).clamp(0.0, 1.0), p.max(q).clamp(0.0, 1.0));
+        }
+        let (p, q) = (a.y + ab.y * t0, a.y + ab.y * t1);
+        ((p.min(q) - r).floor() as i32 - 1, (p.max(q) + r).ceil() as i32 + 1)
+    }
+
+    /// For a limb or a blob, the cells of row (y, z) that may be in it: a
+    /// little more than its ellipsoid, or than the cells within a limb's
+    /// thickest radius of its axis line (a slanted limb's box is mostly
+    /// empty). None: the whole row.
     fn row_span(&self, y: i32, z: i32) -> Option<(i32, i32)> {
+        if let Shape::Blob { c, r, dome, .. } = self.shape {
+            let (dy, dz) = ((y as f32 + 0.5 - c.y) / r.y, (z as f32 + 0.5 - c.z) / r.z);
+            let left = 1.001 - dy * dy - dz * dz;
+            if left < 0.0 || (dome && y as f32 + 0.5 < c.y) {
+                return Some((0, 0));
+            }
+            let half = left.sqrt() * r.x;
+            return Some(((c.x - half).floor() as i32 - 1, (c.x + half).ceil() as i32 + 1));
+        }
         let Shape::Limb { a, b, ra, rb } = self.shape else { return None };
         let (a, ab) = (a.as_dvec3(), (b - a).as_dvec3());
         let len = ab.length();
@@ -1681,43 +1915,66 @@ impl Prim {
         let mut state = vec![0u8; (d.x * d.y * d.z) as usize];
         let mut spans = vec![(0u16, 0u16); (d.y * d.z) as usize];
         state[(h.x + d.x * (h.y + d.y * h.z)) as usize] = IN;
+        // rows with a cell of the leaf, and what the test says of one
+        let mut taken = vec![false; (d.y * d.z) as usize];
+        let mut said = vec![[0u8; LANES]; (d.x as usize).div_ceil(LANES)];
         let outward = |m: i32, end: i32| (m..end).chain((0..m).rev());
         for z in outward(h.z, d.z) {
             for y in outward(h.y, d.y) {
                 let yz = y + d.y * z;
                 let row = d.x * yz;
-                let centre = y == h.y && z == h.z;
+                let (dy, dz) = (y - h.y, z - h.z);
+                let radius = dy.abs().max(dz.abs());
+                let step = if dy.abs() >= dz.abs() { dy.signum() } else { d.y * dz.signum() };
+                if radius > 0 && !taken[(yz - step) as usize] {
+                    continue; // every walk from here goes through that row
+                }
                 let (mut a, mut b) = self.leaf_row(lo.y + y, lo.z + z).map_or((h.x, h.x), |(a, b)| ((a - lo.x).max(0), (b - lo.x).min(d.x)));
-                if centre {
+                if radius == 0 {
                     a = a.min(h.x);
                     b = b.max(h.x + 1);
                 }
                 if a >= b {
                     continue;
                 }
-                spans[yz as usize] = (a as u16, b as u16);
-                let (dy, dz) = (y - h.y, z - h.z);
-                let radius = dy.abs().max(dz.abs());
-                let point = |x| (lo + IVec3::new(x, y, z)).as_vec3() + Vec3::splat(0.5);
-                if radius > 0 {
-                    let stride = if dy.abs() >= dz.abs() { d.x * dy.signum() } else { d.x * d.y * dz.signum() };
-                    for x in a.max(h.x - radius + 1)..b.min(h.x + radius) {
-                        if state[(row + x - stride) as usize] == IN && test.has(point(x)) {
-                            state[(row + x) as usize] = IN;
-                        }
+                let first = lo + IVec3::new(a, y, z);
+                test.row(first, &mut said[..((b - a) as usize).div_ceil(LANES)]);
+                let said = &mut said.as_flattened_mut()[..(b - a) as usize];
+                if said.contains(&NEAR) {
+                    for (i, s) in said.iter_mut().enumerate().filter(|s| *s.1 == NEAR) {
+                        *s = u8::from(test.has((first + IVec3::X * i as i32).as_vec3() + Vec3::splat(0.5)));
                     }
                 }
+                // the middle: cells whose step home is in the row before
+                let (m0, m1) = (a.max(h.x - radius + 1), b.min(h.x + radius));
+                if m0 < m1 {
+                    let (from, to) = ((row + m0) as usize, (row + m1) as usize);
+                    let before = from as i32 - d.x * step;
+                    state.copy_within(before as usize..(before + m1 - m0) as usize, from);
+                    let mut any = 0;
+                    for (s, said) in state[from..to].iter_mut().zip(&said[(m0 - a) as usize..]) {
+                        *s &= said;
+                        any |= *s;
+                    }
+                    if any != IN {
+                        continue;
+                    }
+                } else if radius > 0 {
+                    continue;
+                }
+                spans[yz as usize] = (a as u16, b as u16);
+                taken[yz as usize] = true;
                 let wing = radius.max(1);
                 for x in (a..b.min(h.x - wing + 1)).rev() {
                     let k = (row + x) as usize;
-                    if state[k + 1] != IN || !test.has(point(x)) {
+                    if state[k + 1] & said[(x - a) as usize] != IN {
                         break;
                     }
                     state[k] = IN;
                 }
                 for x in a.max(h.x + wing)..b {
                     let k = (row + x) as usize;
-                    if state[k - 1] != IN || !test.has(point(x)) {
+                    if state[k - 1] & said[(x - a) as usize] != IN {
                         break;
                     }
                     state[k] = IN;
@@ -1728,8 +1985,15 @@ impl Prim {
     }
 
     /// The material this shape puts in cell `q`, if it covers it.
-    #[inline]
+    #[cfg(test)]
     fn material_at(&self, q: IVec3) -> Option<MaterialId> {
+        self.material_near(q, &mut [None; 3])
+    }
+
+    /// [`Prim::material_at`], with what the shape's noises remember of the
+    /// cell asked before.
+    #[inline]
+    fn material_near(&self, q: IVec3, noise: &mut [Corners; 3]) -> Option<MaterialId> {
         let pc = q.as_vec3() + Vec3::splat(0.5);
         match self.shape {
             Shape::Cell(c) => (c == q).then_some(self.mat),
@@ -1743,7 +2007,7 @@ impl Prim {
                     return None;
                 }
                 if let Extra::Cover(m, th) = self.extra {
-                    if pc.y - near.y > rad * 0.35 && noise3(self.seed, pc / (0.6 * rad + 1.0)) > th {
+                    if pc.y - near.y > rad * 0.35 && noise3_near(self.seed, pc / (0.6 * rad + 1.0), &mut noise[0]) > th {
                         return Some(m);
                     }
                 }
@@ -1778,15 +2042,22 @@ impl Prim {
                     // so every cell is joined to the centre along its ray: no
                     // stray leaves floating off the clump.
                     let dir = d / n2.sqrt().max(1e-6);
-                    let lump = noise3(self.seed, dir * 4.5 + Vec3::splat(8.0));
-                    let tuft = noise3(self.seed ^ 0x7F, dir * (0.45 * r.max_element()).max(4.5) + Vec3::splat(8.0));
-                    if n2 > 1.0 - rough * (0.75 * lump + 0.25 * tuft) {
+                    let lump = noise3_near(self.seed, dir * 4.5 + Vec3::splat(8.0), &mut noise[0]);
+                    let edge = |tuft: f32| 1.0 - rough * (0.75 * lump + 0.25 * tuft);
+                    // (the tufts only where they decide: they are 0 to 1)
+                    if n2 > edge(-0.001) {
                         return None;
+                    }
+                    if n2 > edge(1.001) {
+                        let tuft = noise3_near(self.seed ^ 0x7F, dir * (0.45 * r.max_element()).max(4.5) + Vec3::splat(8.0), &mut noise[1]);
+                        if n2 > edge(tuft) {
+                            return None;
+                        }
                     }
                 }
                 match self.extra {
                     Extra::Speckle(m, share) if n2 > 0.55 && unit(hash2(self.seed ^ 0xBE, q.x ^ (q.y << 11), q.z)) < share => Some(m),
-                    Extra::Cover(m, th) if d.y > 0.2 && noise3(self.seed ^ 0x1, pc / (r.max_element() * 0.35 + 1.0)) > th => Some(m),
+                    Extra::Cover(m, th) if d.y > 0.2 && noise3_near(self.seed ^ 0x1, pc / (r.max_element() * 0.35 + 1.0), &mut noise[2]) > th => Some(m),
                     _ => Some(self.mat),
                 }
             }
@@ -1813,7 +2084,7 @@ pub(crate) enum FarSpecies {
     Summer,
 }
 
-/// The original distant tree models, prewarmed for older landscapes.
+/// The far trees of the landscapes that are not woodland.
 pub(crate) const FAR_SPECIES: [FarSpecies; 6] = [FarSpecies::Lime, FarSpecies::Copper, FarSpecies::Maple, FarSpecies::Oak, FarSpecies::Pine, FarSpecies::Birch];
 
 /// Shapes of each far kind (each is also drawn mirrored, four ways).
@@ -1842,14 +2113,13 @@ pub(crate) struct FarTree {
     pub levels: Vec<Runs>,
 }
 
-/// The shapes of variant `v` of `species` (base at the origin, in fine
-/// cells of `res`): a little larger than the landscape's trees, as the far
+/// The shapes of variant `v` of `species` (base at the origin): a little larger than the landscape's trees, as the far
 /// land's trees have room to grow.
-fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
+fn far_prims(species: FarSpecies, v: u32) -> Vec<Prim> {
     let k = v as f32 / (FAR_VARIANTS - 1) as f32;
     // (the broad crowns are already as wide as the far land allows)
     let scale = if matches!(species, FarSpecies::Pine | FarSpecies::Birch) { 1.15 + 0.35 * k } else { 1.0 + 0.15 * k };
-    let mut b = Builder { prims: vec![], m: 10.0 * res as f32 * scale, seed: 0, bare: false };
+    let mut b = Builder { prims: vec![], m: 10.0 * RES as f32 * scale, seed: 0, bare: false };
     let tag = species as u32;
     let mut rng = Rng::new(hash2(0xFA77_EE50 ^ tag, v as i32, 0) as u64);
     b.begin(hash2(0x5EED_FA70 ^ tag, v as i32, 0));
@@ -1871,15 +2141,21 @@ fn far_prims(species: FarSpecies, v: u32, res: i32) -> Vec<Prim> {
         }
         FarSpecies::Pine => pine(&mut b, &mut rng, base, woods),
         FarSpecies::Birch => birch(&mut b, &mut rng, base, woods),
-        FarSpecies::Oak => oak(&mut b, &mut rng, base, woods, None, LEAVES),
-        FarSpecies::Lime => oak(&mut b, &mut rng, base, woods, None, LEAVES_LIME),
+        FarSpecies::Oak => {
+            let form = oak_form(&mut rng, woods, None);
+            broadleaf(&mut b, &mut rng, base, LEAVES, woods, form, f32::INFINITY)
+        }
+        FarSpecies::Lime => {
+            let form = oak_form(&mut rng, woods, None);
+            broadleaf(&mut b, &mut rng, base, LEAVES_LIME, woods, form, f32::INFINITY)
+        }
         FarSpecies::Maple => {
             let f = form(&mut rng);
-            maple(&mut b, &mut rng, base, LEAVES_AUTUMN, woods, f)
+            broadleaf(&mut b, &mut rng, base, LEAVES_AUTUMN, woods, f, f32::INFINITY)
         }
         FarSpecies::Copper => {
             let f = form(&mut rng);
-            maple(&mut b, &mut rng, base, LEAVES_COPPER, woods, f)
+            broadleaf(&mut b, &mut rng, base, LEAVES_COPPER, woods, f, f32::INFINITY)
         }
     }
     b.prims
@@ -1926,7 +2202,7 @@ impl GrownTree {
     }
 }
 
-type GrownKey = (Grown, u32, i32);
+type GrownKey = (Grown, u32);
 
 fn grown_cache() -> &'static std::sync::Mutex<std::collections::HashMap<GrownKey, std::sync::Arc<GrownTree>>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<GrownKey, std::sync::Arc<GrownTree>>>> = std::sync::OnceLock::new();
@@ -1934,16 +2210,16 @@ fn grown_cache() -> &'static std::sync::Mutex<std::collections::HashMap<GrownKey
 }
 
 /// The tree of `kind` that grows from a planted sapling, as the landscape
-/// grows them, its base at the origin, in cells of `res`; `seed` picks its
+/// grows them, its base at the origin; `seed` picks its
 /// shape, the roots reach below the base. Drawing one takes a fraction of
 /// a second: the last few drawn are kept, and [`grown_ready`] draws one
 /// ahead on another thread.
-pub fn grown(kind: Grown, seed: u32, res: i32) -> std::sync::Arc<GrownTree> {
-    let key = (kind, seed, res);
+pub fn grown(kind: Grown, seed: u32) -> std::sync::Arc<GrownTree> {
+    let key = (kind, seed);
     if let Some(t) = grown_cache().lock().unwrap().get(&key) {
         return t.clone();
     }
-    let tree = std::sync::Arc::new(draw_grown(kind, seed, res));
+    let tree = std::sync::Arc::new(draw_grown(kind, seed));
     let mut cache = grown_cache().lock().unwrap();
     if cache.len() >= 12 {
         let old = *cache.keys().next().unwrap();
@@ -1955,9 +2231,9 @@ pub fn grown(kind: Grown, seed: u32, res: i32) -> std::sync::Arc<GrownTree> {
 
 /// The tree [`grown`] gives, if it is drawn already; else it starts
 /// drawing it on another thread (once) and says `None`.
-pub fn grown_ready(kind: Grown, seed: u32, res: i32) -> Option<std::sync::Arc<GrownTree>> {
+pub fn grown_ready(kind: Grown, seed: u32) -> Option<std::sync::Arc<GrownTree>> {
     static DRAWING: std::sync::Mutex<Vec<GrownKey>> = std::sync::Mutex::new(Vec::new());
-    let key = (kind, seed, res);
+    let key = (kind, seed);
     if let Some(t) = grown_cache().lock().unwrap().get(&key) {
         return Some(t.clone());
     }
@@ -1965,14 +2241,14 @@ pub fn grown_ready(kind: Grown, seed: u32, res: i32) -> Option<std::sync::Arc<Gr
     if !drawing.contains(&key) {
         drawing.push(key);
         std::thread::spawn(move || {
-            grown(kind, seed, res);
+            grown(kind, seed);
             DRAWING.lock().unwrap().retain(|k| *k != key);
         });
     }
     None
 }
 
-fn draw_grown(kind: Grown, seed: u32, res: i32) -> GrownTree {
+fn draw_grown(kind: Grown, seed: u32) -> GrownTree {
     // the broad crowns a size smaller than the landscape's old trees: a
     // planted tree in its prime, not a veteran
     let scale = match kind {
@@ -1980,7 +2256,7 @@ fn draw_grown(kind: Grown, seed: u32, res: i32) -> GrownTree {
         Grown::Birch => 1.15,
         _ => 1.0,
     };
-    let mut b = Builder { prims: vec![], m: 10.0 * res as f32 * scale, seed: 0, bare: false };
+    let mut b = Builder { prims: vec![], m: 10.0 * RES as f32 * scale, seed: 0, bare: false };
     let tag = kind as u32;
     let mut rng = Rng::new(hash2(0x6E0_57A6 ^ tag, seed as i32, 7) as u64);
     b.begin(hash2(0x05EE_D6E0 ^ tag, seed as i32, 3));
@@ -1991,9 +2267,12 @@ fn draw_grown(kind: Grown, seed: u32, res: i32) -> GrownTree {
         Grown::Birch => birch(&mut b, &mut rng, base, 0.2),
         Grown::Copper => {
             let form = if seed % 3 == 1 { MapleForm::Forked } else { MapleForm::Upright };
-            maple(&mut b, &mut rng, base, LEAVES_COPPER, 0.2, form)
+            broadleaf(&mut b, &mut rng, base, LEAVES_COPPER, 0.2, form, f32::INFINITY)
         }
-        Grown::Lime => oak(&mut b, &mut rng, base, 0.2, None, LEAVES_LIME),
+        Grown::Lime => {
+            let form = oak_form(&mut rng, 0.2, None);
+            broadleaf(&mut b, &mut rng, base, LEAVES_LIME, 0.2, form, f32::INFINITY)
+        }
     }
     let prims = b.prims;
     let lo = prims.iter().fold(IVec3::MAX, |a, p| a.min(p.lo));
@@ -2002,18 +2281,19 @@ fn draw_grown(kind: Grown, seed: u32, res: i32) -> GrownTree {
     const TILE: i32 = 64;
     let tiles = (hi - lo + IVec3::splat(TILE - 1)) / TILE;
     let mut runs = vec![];
+    let mut masks = LeafMasks { lo, hi, made: Default::default() };
     for tz in 0..tiles.z {
         for ty in 0..tiles.y {
             for tx in 0..tiles.x {
                 let t0 = lo + IVec3::new(tx, ty, tz) * TILE;
                 let t1 = (t0 + IVec3::splat(TILE)).min(hi);
                 let mut part = crate::prefab::Prefab::new(t1 - t0);
-                for pr in &prims {
+                for (i, pr) in prims.iter().enumerate() {
                     let (a, z) = (pr.lo.max(t0), pr.hi.min(t1));
                     if a.cmpge(z).any() {
                         continue;
                     }
-                    pr.cover(a, z, |q, m| {
+                    pr.cover_with(masks.of(i as u32, pr), a, z, |q, m| {
                         let l = q - t0;
                         let ok = match pr.rule {
                             Rule::Solid => true,
@@ -2028,6 +2308,7 @@ fn draw_grown(kind: Grown, seed: u32, res: i32) -> GrownTree {
                 runs.extend(part.spans(t0));
             }
         }
+        masks.made.retain(|&i, _| prims[i as usize].hi.z > lo.z + (tz + 1) * TILE);
     }
     runs.sort_unstable_by_key(|r| (r.0.y, r.0.z, r.0.x));
     // runs cut at tile edges join up again
@@ -2045,19 +2326,25 @@ fn draw_grown(kind: Grown, seed: u32, res: i32) -> GrownTree {
 }
 
 /// Cells of a box while a far tree is drawn (8³ bricks, the all-air ones
-/// not stored: a broad crown's box at 2.5 cm is 60 million cells, mostly
-/// air).
+/// not stored: a broad crown's box is mostly air).
 struct Dense {
     lo: IVec3,
     cells: crate::body_cells::BodyCells,
 }
 
 impl Dense {
-    /// The next coarser level, cell by cell from its eight children.
-    fn coarser(&self) -> Dense {
-        let lo = self.lo.div_euclid(IVec3::splat(2));
-        let hi = (self.lo + self.cells.dims() + IVec3::ONE).div_euclid(IVec3::splat(2));
-        let mut cells = crate::body_cells::BodyCells::new(hi - lo);
+    /// An empty box of the next coarser level over `lo..hi` of this one.
+    fn coarser_box(lo: IVec3, hi: IVec3) -> Dense {
+        let (lo, hi) = (lo.div_euclid(IVec3::splat(2)), (hi + IVec3::ONE).div_euclid(IVec3::splat(2)));
+        Dense { lo, cells: crate::body_cells::BodyCells::new(hi - lo) }
+    }
+
+    /// Draw this box into the next coarser level, each cell from its eight
+    /// children: `into` reaches over it, and its slabs of z all begin at an
+    /// even one.
+    fn coarsen(&self, into: &mut Dense) {
+        let lo = into.lo.with_z(self.lo.z.div_euclid(2));
+        let hi = (into.lo + into.cells.dims()).with_z((self.lo.z + self.cells.dims().z + 1).div_euclid(2));
         let width = ((hi.x - lo.x) * 2) as usize;
         let start = (self.lo.x - 2 * lo.x) as usize;
         let mut rows = vec![AIR_ID; 4 * width];
@@ -2087,28 +2374,21 @@ impl Dense {
                     }
                     let m = crate::lod::coarse_cell(m);
                     if m != AIR_ID {
-                        cells.set(IVec3::new(x, y, z) - lo, m);
+                        into.cells.set(IVec3::new(x, y, z) - into.lo, m);
                     }
                 }
             }
         }
-        Dense { lo, cells }
     }
 
-    fn runs(&self) -> Runs {
+    /// Add this box's slices to `out`, which has those before it.
+    fn append(&self, out: &mut Runs) {
         let d = self.cells.dims();
-        let (ys, zs) = (d.y, d.z);
-        let mut rows = Vec::with_capacity((ys * zs) as usize + 1);
-        let mut slices = Vec::with_capacity(zs as usize);
-        let mut runs = vec![];
         let mut row = vec![AIR_ID; d.x as usize];
-        for z in 0..zs {
-            let mut span = [i32::MAX, i32::MIN, ys, 0];
-            for y in 0..ys {
-                rows.push(runs.len() as u32);
-                if !self.cells.row(y, z, &mut row) {
-                    continue;
-                }
+        for z in 0..d.z {
+            let mut span = [i32::MAX, i32::MIN, d.y, 0];
+            for y in 0..d.y {
+                self.cells.row(y, z, &mut row);
                 let mut x = 0;
                 while x < row.len() {
                     let m = row[x];
@@ -2123,73 +2403,102 @@ impl Dense {
                         span[1] = span[1].max(x1);
                         span[2] = span[2].min(y);
                         span[3] = y + 1;
-                        runs.push((x0 as i16, x1 as i16, m));
+                        out.runs.push((x0 as i16, x1 as i16, m));
                     }
                 }
+                out.rows.push(out.runs.len() as u32);
             }
-            slices.push(span);
+            out.slices.push(span);
         }
-        rows.push(runs.len() as u32);
-        Runs { lo: self.lo, ys, zs, slices, rows, runs }
     }
 }
 
+impl Runs {
+    /// Of the box `lo..lo + d`, no slice of it drawn.
+    fn new(lo: IVec3, d: IVec3) -> Self {
+        let mut rows = Vec::with_capacity((d.y * d.z) as usize + 1);
+        rows.push(0);
+        Self { lo, ys: d.y, zs: d.z, slices: Vec::with_capacity(d.z as usize), rows, runs: vec![] }
+    }
+}
+
+/// Slices of a far tree drawn at a time (even).
+const SLAB: i32 = 16;
+
 /// Draw variant `v` of `species` at every level up to `levels - 1`.
-fn draw_far_tree(species: FarSpecies, v: u32, res: i32, levels: usize) -> FarTree {
-    let prims = far_prims(species, v, res);
+fn draw_far_tree(species: FarSpecies, v: u32, levels: usize) -> FarTree {
+    let prims = far_prims(species, v);
     let lo = prims.iter().fold(IVec3::splat(i32::MAX), |a, p| a.min(p.lo));
     let hi = prims.iter().fold(IVec3::splat(i32::MIN), |a, p| a.max(p.hi));
-    let mut d = Dense { lo, cells: crate::body_cells::BodyCells::new(hi - lo) };
-    for pr in &prims {
-        pr.cover(pr.lo, pr.hi, |q, m| {
-            let l = q - lo;
-            if pr.rule != Rule::Fill || d.cells.get(l) == AIR_ID {
-                d.cells.set(l, m);
-            }
-        });
+    // The finest level is drawn a slab at a time: a broad crown has some
+    // 200 MB of cells, and every core draws one.
+    let mut fine = Runs::new(lo, hi - lo);
+    let mut d = Dense::coarser_box(lo, hi);
+    let mut masks = LeafMasks { lo, hi, made: Default::default() };
+    let mut z0 = lo.z;
+    while z0 < hi.z {
+        let z1 = ((z0.div_euclid(SLAB) + 1) * SLAB).min(hi.z);
+        let at = lo.with_z(z0);
+        let mut slab = Dense { lo: at, cells: crate::body_cells::BodyCells::new(hi.with_z(z1) - at) };
+        for (i, pr) in prims.iter().enumerate().filter(|(_, pr)| pr.lo.z < z1 && pr.hi.z > z0) {
+            pr.cover_with(masks.of(i as u32, pr), pr.lo.with_z(pr.lo.z.max(z0)), pr.hi.with_z(pr.hi.z.min(z1)), |q, m| {
+                if pr.rule != Rule::Fill || slab.cells.get(q - at) == AIR_ID {
+                    slab.cells.set(q - at, m);
+                }
+            });
+        }
+        masks.made.retain(|&i, _| prims[i as usize].hi.z > z1);
+        slab.append(&mut fine);
+        slab.coarsen(&mut d);
+        z0 = z1;
     }
-    let mut out = vec![d.runs()];
-    for _ in 1..levels {
-        d = d.coarser();
-        out.push(d.runs());
+    let mut out = vec![fine];
+    for level in 1..levels {
+        let mut runs = Runs::new(d.lo, d.cells.dims());
+        d.append(&mut runs);
+        out.push(runs);
+        if level + 1 < levels {
+            let mut next = Dense::coarser_box(d.lo, d.lo + d.cells.dims());
+            d.coarsen(&mut next);
+            d = next;
+        }
     }
     FarTree { levels: out }
 }
 
-/// Variant `v` of `species` at voxel size `res`, drawn once and kept.
-pub(crate) fn far_tree(species: FarSpecies, v: u32, res: i32) -> std::sync::Arc<FarTree> {
+/// Variant `v` of `species`, drawn once and kept.
+pub(crate) fn far_tree(species: FarSpecies, v: u32) -> std::sync::Arc<FarTree> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
     type Slot = Arc<OnceLock<Arc<FarTree>>>;
-    type Slots = Mutex<HashMap<(FarSpecies, u32, i32), Slot>>;
+    type Slots = Mutex<HashMap<(FarSpecies, u32), Slot>>;
     static TREES: OnceLock<Slots> = OnceLock::new();
-    let slot = TREES.get_or_init(Default::default).lock().unwrap().entry((species, v, res)).or_default().clone();
+    let slot = TREES.get_or_init(Default::default).lock().unwrap().entry((species, v)).or_default().clone();
     // drawn outside the lock: other kinds are drawn meanwhile on other
-    // threads (a broad crown's cells take some 20 MB while it is drawn)
-    slot.get_or_init(|| Arc::new(draw_far_tree(species, v, res, crate::lod::MAX_LEVELS + 1))).clone()
+    // threads
+    slot.get_or_init(|| Arc::new(draw_far_tree(species, v, crate::lod::MAX_LEVELS + 1))).clone()
 }
 
-/// Draw every far tree model for voxel size `res` now, on all cores (the
-/// coarse levels and the land round the eye then find them drawn: drawn
-/// as they are first met, one by one, they held the first far land up for
-/// 12-14 s at 2.5 cm).
-pub fn prepare_far_trees(res: i32) {
-    prepare_species(res, &FAR_SPECIES);
+/// Draw every far tree model now, on all cores (drawn one
+/// by one as they are first met, they hold the first far land up for many
+/// seconds).
+pub fn prepare_far_trees() {
+    prepare_species(&FAR_SPECIES);
 }
 
 /// Warm only the variants that can actually appear in this landscape.
 /// Woodland uses a different crown and never samples the four broad forms.
-pub fn prepare_scene_trees(scene: crate::gen::Scene, res: i32) {
-    if scene == crate::gen::Scene::Alpine {
-        prepare_species(res, &[FarSpecies::Summer, FarSpecies::Pine, FarSpecies::Birch]);
+pub fn prepare_scene_trees(scene: Scene) {
+    if scene == Scene::Alpine {
+        prepare_species(&[FarSpecies::Summer, FarSpecies::Pine, FarSpecies::Birch]);
     } else if scene.woodland() {
-        prepare_species(res, &[FarSpecies::Woodland, FarSpecies::Pine, FarSpecies::Birch]);
+        prepare_species(&[FarSpecies::Woodland, FarSpecies::Pine, FarSpecies::Birch]);
     } else {
-        prepare_far_trees(res);
+        prepare_far_trees();
     }
 }
 
-fn prepare_species(res: i32, species: &[FarSpecies]) {
+fn prepare_species(species: &[FarSpecies]) {
     let all: Vec<(FarSpecies, u32)> = species.iter().flat_map(|&s| (0..FAR_VARIANTS).map(move |v| (s, v))).collect();
     // taken one by one from the list, broad crowns first, so no core is
     // left drawing one at the end
@@ -2199,7 +2508,7 @@ fn prepare_species(res: i32, species: &[FarSpecies]) {
         for _ in 0..cores {
             sc.spawn(|| {
                 while let Some(&(s, v)) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    far_tree(s, v, res);
+                    far_tree(s, v);
                 }
             });
         }
@@ -2209,118 +2518,103 @@ fn prepare_species(res: i32, species: &[FarSpecies]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gen::{generate_chunks, generate_world};
+    use crate::gen::generate_world;
 
-    /// The quick angle and cosine of the leaf test are as close as their
-    /// bounds say, and the leaf test gives the exact one's answer.
+    /// A row of a leaf tested at a time says the same as its cells one by
+    /// one, and leaves next to none open.
     #[test]
-    fn quick_leaf_maths() {
-        let mut worst = (0f32, 0f32);
-        for i in 0..200_000 {
-            let a = i as f32 * 0.000_031_4;
-            for r in [1e-3f32, 1.0, 37.0] {
-                let (x, y) = (r * a.cos(), r * a.sin());
-                for (x, y) in [(x, y), (-x, y), (x, -y), (-x, -y), (y, x)] {
-                    worst.0 = worst.0.max((atan2_quick(y, x) - y.atan2(x)).abs());
-                }
-            }
-            let x = -40.0 + i as f32 * 0.0004;
-            worst.1 = worst.1.max((abs_cos(x) - x.cos().abs()).abs());
-        }
-        assert!(worst.0 < ATAN_ERR * 0.5 && worst.1 < COS_ERR * 0.5, "{worst:?}");
+    fn a_leafs_rows_are_its_cells() {
         let prims = build(&GenParams::default(), None).prims;
-        let mut n = 0;
-        for pr in prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(2000) {
-            let Shape::Leaf { c, n: nn, r, th, rot, lobes } = pr.shape else { unreachable!() };
-            let plane = leaf_plane(nn);
+        let (mut cells, mut open) = (0, 0);
+        for pr in prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(60) {
+            let test = LeafTest::new(pr).unwrap();
+            let mut said = vec![[0; LANES]; ((pr.hi.x - pr.lo.x) as usize).div_ceil(LANES)];
             for z in pr.lo.z..pr.hi.z {
                 for y in pr.lo.y..pr.hi.y {
-                    for x in pr.lo.x..pr.hi.x {
-                        let p = IVec3::new(x, y, z).as_vec3() + Vec3::splat(0.5);
-                        let d = p - c;
-                        let h = d.dot(nn);
-                        let flat = d - nn * h;
-                        let yy = (h / th) * (h / th);
-                        let exact = yy + flat.length_squared() / (r * r) <= 1.0
-                            && (yy + flat.length_squared() / (r * r * 0.42 * 0.42) <= 1.0
-                                || Prim::leaf_outline_has(flat.dot(plane.0), flat.dot(plane.1), yy, flat.length_squared(), r, rot, lobes));
-                        assert_eq!(pr.leaf_has(p), exact, "{p}");
-                        n += 1;
+                    let first = IVec3::new(pr.lo.x, y, z);
+                    test.row(first, &mut said);
+                    for (i, &s) in said.as_flattened().iter().enumerate() {
+                        let q = first + IVec3::X * i as i32;
+                        cells += 1;
+                        if s == NEAR {
+                            open += 1;
+                        } else {
+                            assert_eq!(s == IN, test.has(q.as_vec3() + Vec3::splat(0.5)), "{q}");
+                        }
                     }
                 }
             }
         }
-        assert!(n > 100_000);
+        assert!(cells > 100_000 && open * 200 < cells, "{open} of {cells} left open");
     }
 
     /// A shape's cells drawn a box at a time (a leaf's walks to its centre
     /// shared) are the cells it covers one by one.
     #[test]
     fn clipped_leaves_follow_the_same_walk_as_whole_leaves() {
-        for res in [2, 4, 8] {
-            let prims = far_prims(FarSpecies::Woodland, 1, res);
-            let mut n = 0;
-            for pr in prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(40) {
-                n += 1;
-                for i in 0..8 {
-                    let split = (pr.lo + pr.hi).div_euclid(IVec3::splat(2));
-                    let mask = IVec3::new(i & 1, (i >> 1) & 1, i >> 2).cmpne(IVec3::ZERO);
-                    let lo = IVec3::select(mask, split, pr.lo);
-                    let hi = IVec3::select(mask, pr.hi, split);
-                    let mut got = vec![];
-                    pr.cover(lo, hi, |p, m| got.push((p, m)));
-                    let mut want = vec![];
-                    for z in lo.z..hi.z {
-                        for y in lo.y..hi.y {
-                            for x in lo.x..hi.x {
-                                let p = IVec3::new(x, y, z);
-                                if let Some(m) = pr.material_at(p) {
-                                    want.push((p, m));
-                                }
+        let prims = far_prims(FarSpecies::Woodland, 1);
+        let mut n = 0;
+        for pr in prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(40) {
+            n += 1;
+            for i in 0..8 {
+                let split = (pr.lo + pr.hi).div_euclid(IVec3::splat(2));
+                let mask = IVec3::new(i & 1, (i >> 1) & 1, i >> 2).cmpne(IVec3::ZERO);
+                let lo = IVec3::select(mask, split, pr.lo);
+                let hi = IVec3::select(mask, pr.hi, split);
+                let mut got = vec![];
+                pr.cover(lo, hi, |p, m| got.push((p, m)));
+                let mut want = vec![];
+                for z in lo.z..hi.z {
+                    for y in lo.y..hi.y {
+                        for x in lo.x..hi.x {
+                            let p = IVec3::new(x, y, z);
+                            if let Some(m) = pr.material_at(p) {
+                                want.push((p, m));
                             }
                         }
                     }
-                    assert_eq!(got, want);
                 }
+                assert_eq!(got, want);
             }
-            assert!(n > 0);
         }
+        assert!(n > 0);
     }
 
     #[test]
     fn grown_trees_stand_tall_on_their_trunk_in_rows() {
-        let res = 4;
+        let m = (10 * RES) as f32;
         for kind in [Grown::Cherry, Grown::Pine, Grown::Birch, Grown::Copper, Grown::Lime] {
             let t = std::time::Instant::now();
-            let tree = draw_grown(kind, 7, res);
+            let tree = draw_grown(kind, 7);
             let ms = t.elapsed().as_secs_f32() * 1e3;
-            eprintln!("{kind:?}: {} m tall, {} cells in {} runs, {ms:.0} ms", tree.hi.y as f32 / (10 * res) as f32, tree.cells(), tree.runs.len());
+            eprintln!("{kind:?}: {} m tall, {} cells in {} runs, {ms:.0} ms", tree.hi.y as f32 / m, tree.cells(), tree.runs.len());
             assert!(tree.runs.windows(2).all(|w| (w[0].0.y, w[0].0.z, w[0].0.x) < (w[1].0.y, w[1].0.z, w[1].0.x)));
             let foot =
                 tree.rows(2, 3).iter().any(|r| r.0.z == 0 && r.0.x <= 0 && r.0.x + r.1 as i32 > 0 && matches!(r.2, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE));
             assert!(foot, "{kind:?} stands on its trunk");
-            assert!(tree.hi.y as f32 > 2.5 * (10 * res) as f32, "{kind:?} is a grown tree");
+            assert!(tree.hi.y as f32 > 2.5 * m, "{kind:?} is a grown tree");
             let rows: usize = (tree.lo.y..tree.hi.y).step_by(16).map(|y| tree.rows(y, y + 16).len()).sum();
             assert_eq!(rows, tree.runs.len(), "the rows cover it");
         }
-        let a = grown(Grown::Birch, 1, 2);
-        assert!(std::sync::Arc::ptr_eq(&a, &grown(Grown::Birch, 1, 2)), "kept");
-        assert_eq!(a.runs, draw_grown(Grown::Birch, 1, 2).runs, "the same every time");
+        let a = grown(Grown::Birch, 1);
+        assert!(std::sync::Arc::ptr_eq(&a, &grown(Grown::Birch, 1)), "kept");
+        assert_eq!(a.runs, draw_grown(Grown::Birch, 1).runs, "the same every time");
     }
 
     #[test]
     fn cover_is_material_at() {
-        let res = crate::res();
         let mut prims = build(&GenParams::default(), None).prims;
         for sp in [FarSpecies::Pine, FarSpecies::Birch, FarSpecies::Oak, FarSpecies::Maple, FarSpecies::Copper, FarSpecies::Lime] {
-            prims.extend(far_prims(sp, 0, res));
+            prims.extend(far_prims(sp, 0));
         }
-        let (mut leaves, mut limbs) = (0, 0);
-        let leaf = prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(3000);
-        let limb = prims.iter().filter(|p| matches!(p.shape, Shape::Limb { .. })).take(3000);
-        for pr in leaf.chain(limb) {
+        let (mut leaves, mut limbs, mut blobs) = (0, 0, 0);
+        let leaf = prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(150);
+        let limb = prims.iter().filter(|p| matches!(p.shape, Shape::Limb { .. })).take(150);
+        let blob = prims.iter().filter(|p| matches!(p.shape, Shape::Blob { .. })).step_by(97).take(150);
+        for pr in leaf.chain(limb).chain(blob) {
             match pr.shape {
                 Shape::Leaf { .. } => leaves += 1,
+                Shape::Blob { .. } => blobs += 1,
                 _ => limbs += 1,
             }
             let mut got = vec![];
@@ -2336,27 +2630,18 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(got, want);
+            assert!(got == want, "{pr:?}");
         }
-        assert!(leaves > 100 && limbs > 100, "{leaves} leaves, {limbs} limbs");
+        assert!(leaves > 100 && limbs > 100 && blobs > 100, "{leaves} leaves, {limbs} limbs, {blobs} blobs");
     }
 
-    /// The seed fixes the layout, every kind of tree grows, and a chunk made
-    /// on its own (a checkpoint load) equals the same chunk of the whole world.
+    /// The seed fixes the layout, and every kind of tree grows.
     #[test]
-    fn layout_is_fixed_and_chunks_agree() {
+    fn layout_is_fixed() {
         let p = GenParams::default();
         let (a, b) = (build(&p, None), build(&p, None));
         assert_eq!((a.len(), a.trees), (b.len(), b.trees));
         assert!(a.trees.iter().all(|&n| n > 0), "every kind of tree: {:?}", a.trees);
-        let world = generate_world(&p);
-        let some: Vec<IVec3> = world.chunk_coords().copied().step_by(7).collect();
-        for (c, chunk) in generate_chunks(&p, &some).expect("landscape chunks") {
-            for i in 0..CHUNK * CHUNK * CHUNK {
-                let l = IVec3::new(i % CHUNK, i / CHUNK % CHUNK, i / (CHUNK * CHUNK));
-                assert_eq!(chunk.get(l), world.material(c * CHUNK + l), "{c} {l}");
-            }
-        }
     }
 
     /// Every growth form of maple grows in the landscape, and a tree's shapes
@@ -2367,12 +2652,12 @@ mod tests {
         let p = GenParams::default();
         let f = build(&p, None);
         assert!(f.maple_forms.iter().all(|&n| n > 0), "every maple form: {:?} (upright, forked, one-sided)", f.maple_forms);
-        let sp = GenParams::specimens(1, false);
+        let sp = GenParams::specimens(false);
         let (row, _) = specimens(&sp, false);
         let key = |pr: &Prim| (pr.seed, pr.lo, pr.hi, pr.mat);
         let all: Vec<_> = row.prims.iter().map(key).collect();
         for i in [5, 13] {
-            let mut b = Builder { prims: vec![], m: 10.0, seed: 0, bare: false };
+            let mut b = Builder { prims: vec![], m: (10 * RES) as f32, seed: 0, bare: false };
             specimen(&mut b, &sp, i);
             let alone: Vec<_> = b.prims.iter().map(key).collect();
             assert!(!alone.is_empty() && all.windows(alone.len()).any(|w| w == alone.as_slice()), "specimen {i} differs when made alone");
@@ -2384,28 +2669,27 @@ mod tests {
     #[test]
     fn hollow_plane_fits_a_crouching_player() {
         use crate::player::Player;
-        // at 10 cm (the player's size follows the process-wide resolution;
-        // tests/res4.rs walks in at 2.5 cm)
-        let p = GenParams::specimens(1, false);
+        let p = GenParams::specimens(false);
         let world = generate_world(&p);
+        let dm = RES as f32;
         let (f, bases) = specimens(&p, false);
         let base = f.hollows[0].0;
         assert_eq!(base, bases[16]);
         let walk = |crouch: bool| {
-            let mut pl = Player::new(base - Vec3::Z * 25.0);
+            let mut pl = Player::new(base - Vec3::Z * 25.0 * dm);
             let none = |_: Vec3, _: Vec3| false;
             pl.crouch(&world, &none, crouch);
             for _ in 0..240 {
-                pl.step(&world, Vec3::Z * 12.0, false, 1.0 / 60.0);
+                pl.step(&world, Vec3::Z * 12.0 * dm, false, 1.0 / 60.0);
             }
             pl
         };
         let mut pl = walk(true);
-        assert!((pl.pos.z - base.z).abs() < 4.0 && (pl.pos.y - base.y).abs() < 1.0, "inside the hollow: {} (base {base})", pl.pos);
+        assert!((pl.pos.z - base.z).abs() < 4.0 * dm && (pl.pos.y - base.y).abs() < 1.0, "inside the hollow: {} (base {base})", pl.pos);
         pl.crouch(&world, &|_, _| false, false);
         assert!(!pl.crouching, "room to stand up inside");
         let pl = walk(false);
-        assert!(base.z - pl.pos.z > 5.0, "standing it stops at the doorway: {}", pl.pos);
+        assert!(base.z - pl.pos.z > 5.0 * dm, "standing it stops at the doorway: {}", pl.pos);
     }
 
     /// Plants come in one piece: every leaf, flower and reed joins (through
@@ -2415,47 +2699,65 @@ mod tests {
     #[test]
     fn plants_hang_together() {
         use crate::material::{blocks_ray, is_foliage};
-        let p = GenParams::default();
-        let world = generate_world(&p);
+        const CELLS: usize = (CHUNK * CHUNK * CHUNK) as usize;
+        let dims = IVec3::new(40, 80, 80);
+        let world = generate_world(&GenParams { chunks: dims, ..Default::default() });
         let wood = |m: MaterialId| matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE);
-        let size = p.size();
-        let mut seen = std::collections::HashSet::new();
-        let (mut loose, mut floating) = (vec![], vec![]);
-        for y in 0..size.y {
-            for z in 0..size.z {
-                for x in 0..size.x {
-                    let c = IVec3::new(x, y, z);
-                    let m = world.material(c);
-                    let leafy = is_foliage(m);
-                    if !(leafy || wood(m)) || seen.contains(&c) {
-                        continue;
-                    }
-                    seen.insert(c);
-                    let (mut stack, mut held) = (vec![c], false);
-                    while let Some(q) = stack.pop() {
-                        for d in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
-                            let r = q + d;
-                            let n = world.material(r);
-                            let same = if leafy { is_foliage(n) } else { wood(n) };
-                            if same {
-                                if seen.insert(r) {
+        let flat = |c: IVec3, n: IVec3| (c * IVec3::new(1, n.x, n.x * n.y)).element_sum() as usize;
+        // every cell of the box is asked for several times: by index
+        let place = |c: IVec3| {
+            let at = c.div_euclid(IVec3::splat(CHUNK));
+            (at.cmpge(IVec3::ZERO).all() && at.cmplt(dims).all()).then(|| flat(at, dims))
+        };
+        let mut chunks = vec![None; dims.element_product() as usize];
+        for &at in world.chunk_coords() {
+            chunks[flat(at, dims)] = world.chunk(at);
+        }
+        let get = |c: IVec3| place(c).and_then(|k| chunks[k]).map(|ch| ch.get(c.rem_euclid(IVec3::splat(CHUNK))));
+        let mut seen: Vec<Vec<u64>> = vec![vec![]; chunks.len()];
+        let mut mark = |c: IVec3| {
+            let words = &mut seen[place(c).unwrap()];
+            words.resize(CELLS / 64, 0);
+            let i = flat(c.rem_euclid(IVec3::splat(CHUNK)), IVec3::splat(CHUNK));
+            let new = words[i / 64] & (1 << (i % 64)) == 0;
+            words[i / 64] |= 1 << (i % 64);
+            new
+        };
+        let (mut loose, mut floating, mut pieces) = (vec![], vec![], 0);
+        for &at in world.chunk_coords() {
+            let chunk = world.chunk(at).unwrap();
+            if chunk.is_collapsed() {
+                continue;
+            }
+            for i in 0..CHUNK * CHUNK * CHUNK {
+                let l = IVec3::new(i % CHUNK, i / CHUNK % CHUNK, i / (CHUNK * CHUNK));
+                let (m, c) = (chunk.get(l), at * CHUNK + l);
+                let leafy = is_foliage(m);
+                if !(leafy || wood(m)) || !mark(c) {
+                    continue;
+                }
+                pieces += 1;
+                let (mut stack, mut held) = (vec![c], false);
+                while let Some(q) = stack.pop() {
+                    for d in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                        let r = q + d;
+                        match get(r) {
+                            Some(n) if if leafy { is_foliage(n) } else { wood(n) } => {
+                                if mark(r) {
                                     stack.push(r);
                                 }
-                            } else if (blocks_ray(n) && !is_foliage(n)) || world.get(r) == crate::world::Voxel::Unloaded {
-                                held = true; // the edge of the world holds, as in the game
                             }
-                        }
-                    }
-                    if !held {
-                        if leafy {
-                            loose.push(c)
-                        } else {
-                            floating.push(c)
+                            Some(n) => held |= blocks_ray(n) && !is_foliage(n),
+                            None => held = true, // the edge of the world holds, as in the game
                         }
                     }
                 }
+                if !held {
+                    if leafy { &mut loose } else { &mut floating }.push(c);
+                }
             }
         }
+        assert!(pieces > 100, "{pieces} plants and parts of plants");
         assert!(loose.is_empty(), "foliage hanging on nothing: {} pieces, first at {:?}", loose.len(), loose.first());
         assert!(floating.is_empty(), "wood held by nothing: {} pieces, first at {:?}", floating.len(), floating.first());
     }

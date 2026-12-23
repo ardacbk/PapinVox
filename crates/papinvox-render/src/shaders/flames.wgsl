@@ -51,7 +51,7 @@ fn fs_flame(in:FlameOut)->FlamePx {
     let first = max(max(entry.x,max(entry.y,entry.z)),0.0);
     let last = min(far_t,scene-0.02);
     if first>=last {discard;}
-    let cpm = 10.0*f32(P.resolution.w);
+    let cpm = 10.0*DM;
     let hit = fire_ray(eye,dir,inv,in.origin,in.tile,first,last,entry>=vec3<f32>(first));
     if hit.w < 0.0 { discard; }
     let haze = air_scatter(hit.w/cpm,(eye.y+dir.y*hit.w)/cpm);

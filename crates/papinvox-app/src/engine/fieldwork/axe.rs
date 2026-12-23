@@ -17,7 +17,8 @@ pub(in crate::engine) struct Timber {
 impl Engine {
     /// Depth of a blow in cells.
     pub(super) fn bite(heavy: bool) -> i32 {
-        (if heavy { 42 } else { 26 } * res() / 10).max(2)
+        let tenths = if heavy { 42 } else { 26 };
+        tenths * RES / 10
     }
 
     /// The timber that a swing meets. The blade is wider than the crosshair,
@@ -26,7 +27,7 @@ impl Engine {
     pub(in crate::engine) fn timber_ahead(&self) -> Option<Timber> {
         let reach = self.controls.reach_m.min(REACH_M) * Self::cells_per_metre();
         let (f, r, u) = self.camera.basis();
-        let offset = |x: f32, y: f32| (f * reach + (r * x + u * y) * res() as f32 * 2.2).normalize();
+        let offset = |x: f32, y: f32| (f * reach + (r * x + u * y) * RES as f32 * 2.2).normalize();
         let sides = [0.3, 0.6, 1., 1.5, 2.].into_iter().flat_map(|k| [(k, 0.), (-k, 0.), (0., k * 0.5), (0., -k * 0.5)]);
         std::iter::once((0., 0.)).chain(sides).find_map(|(x, y)| self.timber_along(offset(x, y), reach))
     }
@@ -53,7 +54,7 @@ impl Engine {
             }
             None
         };
-        let world = [Some(&self.grid), self.near.as_ref().map(|n| &n.grid)]
+        let world = [Some(&self.grid), self.near().map(|n| &n.grid)]
             .into_iter()
             .flatten()
             .filter_map(past_leaves)
@@ -120,7 +121,7 @@ impl Engine {
         self.builtin_sound(Sound::Chop, Some(at), if heavy { 1.0 } else { 0.85 });
         self.brush_pulse = Some((self.sim.tick, true));
         let (f, right, _) = self.camera.basis();
-        let (big, small) = ((res() / 2).max(1) as u32, (res() / 4).max(1) as u32);
+        let (big, small) = ((RES / 2) as u32, (RES / 4) as u32);
         let n = if heavy { 2 } else { 1 };
         for side in [-1., 1.] {
             for (material, size, count, speed) in [(ids::PLANKS, big, n, 1.25), (ids::PLANKS, small, 3 * n, 1.7), (bark, small, 2 * n, 0.95)] {

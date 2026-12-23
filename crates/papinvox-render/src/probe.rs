@@ -1,18 +1,11 @@
 //! The ray traversal check on real hardware: trace rays on the GPU and read the hits back.
 
+use crate::bind::*;
+use crate::gpu::compute_pipeline;
 use crate::Params;
 use glam::{IVec3, Vec3};
 use papinvox_core::raycast::{GpuGrid, Hit, RayResult};
 use wgpu::util::DeviceExt;
-
-fn ro_storage(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
-        count: None,
-    }
-}
 
 /// Trace `rays` (global cell units) through `grid` on the GPU.
 pub fn probe_rays(device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, rays: &[(Vec3, Vec3)], max_steps: i32) -> Vec<RayResult> {
@@ -77,42 +70,11 @@ fn run_probe(
     }
     let n_bodies = bodies.map_or(0, |b| b.len() as i32);
     let params = Params { grid_dims: [grid.dims.x, grid.dims.y, grid.dims.z, max_steps], misc: [0, 0, 0, n_bodies], ..Default::default() };
-    let looks = crate::looks::compile(crate::looks::DEFAULT_LOOKS, &crate::material_keys(), papinvox_core::res()).expect("shipped recipes");
+    let looks = crate::looks::compile(crate::looks::DEFAULT_LOOKS, &crate::material_keys()).expect("shipped recipes");
     let src = crate::trace_source(&looks);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("probe"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("probe bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            },
-            ro_storage(1),
-            ro_storage(2),
-            ro_storage(3),
-            ro_storage(5),
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            },
-            ro_storage(7),
-            ro_storage(29),
-            ro_storage(30),
-        ],
-    });
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
-    let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("probe"),
-        layout: Some(&pl),
-        module: &module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+    let slots = Slots::new(device, "probe", wgpu::ShaderStages::COMPUTE, &[PARAMS, INDEX, POOL, PALETTE, RAYS, PROBED, BODIES, LEVELS, NEAR_LAND]);
+    let pipe = compute_pipeline(device, &slots.pipeline_layout(device, &[]), &module, entry);
     let init = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
     let st = wgpu::BufferUsages::STORAGE;
     let pbuf = init("params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM);
@@ -145,21 +107,20 @@ fn run_probe(
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &bgl,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: ibuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: poolbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: palbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: rbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 6, resource: obuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 7, resource: bbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 29, resource: levels.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 30, resource: near.as_entire_binding() },
-        ],
-    });
+    let bg = slots.group(
+        device,
+        &Bound::default().buffers([
+            (PARAMS, &pbuf),
+            (INDEX, &ibuf),
+            (POOL, &poolbuf),
+            (PALETTE, &palbuf),
+            (RAYS, &rbuf),
+            (PROBED, &obuf),
+            (BODIES, &bbuf),
+            (LEVELS, &levels),
+            (NEAR_LAND, &near),
+        ]),
+    );
     let mut enc = device.create_command_encoder(&Default::default());
     {
         let mut cp = enc.begin_compute_pass(&Default::default());

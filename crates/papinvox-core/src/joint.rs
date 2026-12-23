@@ -3,15 +3,17 @@
 //! A [`Joint`] ties two [`End`]s together: a rope (no further apart than
 //! its length), a ball joint (the two points stay together, free to turn),
 //! a hinge (they turn about one axis only), a weld, a spring or a slider
-//! with stops. A [`Drive`] can power, brake or suspend a joint. An end is a point in
-//! the world or a cell of a body. A joint follows its cell when the body is
-//! cut in two, lets go when the cell is destroyed, and snaps when it has to
-//! carry more than its strength. Joints are made and cut by commands
+//! with stops. A [`Drive`] can power, brake or suspend a joint. An end is a
+//! point in the world or of a body, held by the material it was tied to: it
+//! goes with the piece that has that material when a body is cut in two or a
+//! wall comes down, and lets go when the material is destroyed. A joint
+//! snaps when it has to carry more than its strength. Joints are made and cut by commands
 //! ([`crate::sim::Command::Join`], [`crate::sim::Command::Unjoin`]), so a
 //! replay ties the same knots, and they are part of a save.
 
 use crate::body::VoxelBody;
-use glam::{Quat, Vec3};
+use crate::world::{Voxel, World};
+use glam::{IVec3, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -80,6 +82,9 @@ pub struct Joint {
     pub id: u64,
     pub kind: JointKind,
     pub ends: [End; 2],
+    /// The material each end is tied to: a point in the same frame as the
+    /// end. None for an end fixed in the open air.
+    pub grips: [Option<Vec3>; 2],
     /// What turns a direction of the world as it was when the joint was
     /// made into each end's frame (a weld's pose, a hinge's axis).
     pub frames: [Quat; 2],
@@ -89,8 +94,8 @@ pub struct Joint {
     pub axis: Vec3,
     /// Motor or elastic response in the joint's free direction.
     pub drive: Drive,
-    /// Running mean of the reaction force in newtons. Revision 11
-    /// reports this even when the joint has no breaking load.
+    /// Running mean of the reaction force in newtons,
+    /// kept even when the joint has no breaking load.
     pub load: f32,
     /// The force it carries before it snaps, N; 0 for any.
     pub strength: f32,
@@ -148,8 +153,21 @@ impl VoxelBody {
 
     /// Is there material within a cell of the pattern-frame point `at`?
     pub fn holds(&self, at: Vec3) -> bool {
-        let c = (at - self.pattern.as_vec3()).floor().as_ivec3();
-        (-1..=1).any(|z| (-1..=1).any(|y| (-1..=1).any(|x| crate::material::blocks_ray(self.get(c + glam::IVec3::new(x, y, z))))))
+        holds(|c| crate::material::blocks_ray(self.get(c)), at - self.pattern.as_vec3())
+    }
+}
+
+/// Is a cell for which `solid` holds within a cell of `at`?
+fn holds(solid: impl Fn(IVec3) -> bool, at: Vec3) -> bool {
+    let c = at.floor().as_ivec3();
+    (0..27).any(|i| solid(c + IVec3::new(i % 3, i / 3 % 3, i / 9) - 1))
+}
+
+impl World {
+    /// Is there land to tie to within a cell of `at`? Land that is not
+    /// loaded holds what was tied to it.
+    pub(crate) fn holds(&self, at: Vec3) -> bool {
+        holds(|c| matches!(self.get(c), Voxel::Unloaded) || crate::material::blocks_ray(self.material(c)), at)
     }
 }
 
@@ -164,10 +182,6 @@ impl Joint {
     }
 
     pub fn digest(&self) -> u64 {
-        self.digest_with_load(true)
-    }
-
-    pub(crate) fn digest_with_load(&self, include_load: bool) -> u64 {
         let mut h = self.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (self.kind as u64) << 56;
         let mut mix = |v: f32| h = h.rotate_left(9) ^ u64::from(v.to_bits()).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         for e in &self.ends {
@@ -194,7 +208,7 @@ impl Joint {
                 mix(damping);
             }
         }
-        if include_load && self.load != 0.0 {
+        if self.load != 0.0 {
             mix(self.load);
         }
         h
@@ -205,20 +219,25 @@ impl Joint {
 mod tests {
     use super::*;
     use crate::material::ids::*;
+    use crate::scene::{self, dm, dmf};
     use crate::sim::{Command, Sim, TimedCommand};
-    use crate::world::{EditShape, MaterialId, World};
-    use glam::IVec3;
+    use crate::world::{EditShape, MaterialId};
+    use crate::RES;
 
     fn floor() -> World {
-        let mut w = World::with_chunks(IVec3::new(3, 3, 2));
-        w.apply_edit(1, EditShape::Box { min: IVec3::ZERO, max: IVec3::new(96, 4, 64) }, STONE);
+        let mut w = World::with_chunks(dm(3, 3, 2));
+        w.apply_edit(1, EditShape::Box { min: IVec3::ZERO, max: dm(96, 4, 64) }, STONE);
         w
     }
 
     fn block(m: MaterialId, at: IVec3, size: IVec3) -> VoxelBody {
-        let cells: Vec<(IVec3, MaterialId)> =
-            (0..size.x * size.y * size.z).map(|i| (at + IVec3::new(i % size.x, (i / size.x) % size.y, i / (size.x * size.y)), m)).collect();
+        let cells: Vec<_> = scene::block(size, m).iter().map(|c| (at + c.0, m)).collect();
         VoxelBody::from_world_cells(0, &cells)
+    }
+
+    /// Decimetres of a point.
+    fn in_dm(p: Vec3) -> Vec3 {
+        p / RES as f32
     }
 
     fn join(kind: JointKind, a: Vec3, b: Vec3, strength: f32) -> Command {
@@ -228,8 +247,8 @@ mod tests {
     /// A stone ball of 40 cm on 2 m of rope, let go from the side.
     fn pendulum(strength: f32) -> Sim {
         let mut sim = Sim::new(floor());
-        sim.spawn_body(block(STONE, IVec3::new(60, 48, 30), IVec3::splat(4)));
-        sim.submit(join(JointKind::Rope, Vec3::new(40.0, 50.0, 32.0), Vec3::new(60.5, 50.0, 32.0), strength));
+        sim.spawn_body(block(STONE, dm(60, 48, 30), dm(4, 4, 4)));
+        sim.submit(join(JointKind::Rope, dmf(40.0, 50.0, 32.0), dmf(60.5, 50.0, 32.0), strength));
         sim.step();
         sim
     }
@@ -243,7 +262,7 @@ mod tests {
         let (mut lowest, mut far_side) = (f32::MAX, f32::MAX);
         for _ in 0..240 {
             sim.step();
-            let at = sim.joints[0].at[1];
+            let at = in_dm(sim.joints[0].at[1]);
             assert!(at.distance(hook) < 20.5 * 1.03, "the rope holds: {}", at.distance(hook));
             lowest = lowest.min(at.y);
             far_side = far_side.min(at.x);
@@ -265,11 +284,11 @@ mod tests {
                 let mut weight = 0.0;
                 for k in 0..row {
                     let y = 52 - 8 * k as i32;
-                    sim.spawn_body(block(STONE, IVec3::new(60, y - 6, 30), IVec3::splat(4)));
+                    sim.spawn_body(block(STONE, dm(60, y - 6, 30), dm(4, 4, 4)));
                     weight = sim.bodies[0].mass.mass_kg * crate::physics::GRAVITY_MS2;
                     // the top one carries them all
                     let strength = if k == 0 { weight * row as f32 * factor } else { 0.0 };
-                    sim.submit(join(JointKind::Rope, Vec3::new(62.0, y as f32 + 2.5, 32.0), Vec3::new(62.0, y as f32 - 2.5, 32.0), strength));
+                    sim.submit(join(JointKind::Rope, dmf(62.0, y as f32 + 2.5, 32.0), dmf(62.0, y as f32 - 2.5, 32.0), strength));
                 }
                 let mut snapped = false;
                 for t in 0..240 {
@@ -295,7 +314,7 @@ mod tests {
         }
         assert!(snapped_at.is_some_and(|t| t > 10), "it snapped on the way down: {snapped_at:?}");
         assert!(sim.joints.is_empty());
-        assert!(sim.bodies[0].com_world().y < 9.0, "and the weight is on the ground");
+        assert!(in_dm(sim.bodies[0].com_world()).y < 9.0, "and the weight is on the ground");
         // the same rope, strong enough, cut by hand
         let mut sim = pendulum(40_000.0);
         for _ in 0..30 {
@@ -307,22 +326,22 @@ mod tests {
             sim.step();
         }
         assert!(sim.joints.is_empty() && sim.snapped.is_empty());
-        assert!(sim.bodies[0].com_world().y < 9.0);
+        assert!(in_dm(sim.bodies[0].com_world()).y < 9.0);
     }
 
     #[test]
     fn a_joint_goes_with_the_part_that_has_its_cell_and_lets_go_when_the_cell_is_gone() {
         let mut sim = Sim::new(floor());
         // a bar of 12 cells hanging by its right end from a ball joint
-        sim.spawn_body(block(PLANKS, IVec3::new(30, 40, 30), IVec3::new(12, 1, 1)));
-        sim.submit(join(JointKind::Ball, Vec3::new(41.5, 41.5, 30.5), Vec3::new(41.5, 40.5, 30.5), 0.0));
+        sim.spawn_body(block(PLANKS, dm(30, 40, 30), dm(12, 1, 1)));
+        sim.submit(join(JointKind::Ball, dmf(41.5, 41.5, 30.5), dmf(41.5, 40.5, 30.5), 0.0));
         for _ in 0..5 {
             sim.step();
         }
         assert_eq!(sim.joints.len(), 1);
         // cut it in the middle: the right part stays on the joint, the left one falls
-        let cut = sim.bodies[0].to_world(Vec3::new(5.5, 0.5, 0.5)).floor().as_ivec3();
-        sim.submit(Command::Edit { op_id: 9, shape: EditShape::Cell(cut), material: AIR });
+        let cut = sim.bodies[0].to_world(dmf(5.5, 0.5, 0.5)).floor().as_ivec3();
+        sim.submit(Command::Edit { op_id: 9, shape: EditShape::Sphere { center: cut, radius: RES as f32 }, material: AIR });
         for _ in 0..180 {
             sim.step();
         }
@@ -330,18 +349,18 @@ mod tests {
         assert_eq!(sim.joints.len(), 1, "{:?}", sim.snapped);
         let End::Body { id, .. } = sim.joints[0].ends[1] else { panic!("{:?}", sim.joints[0]) };
         let (held, fallen) = if sim.bodies[0].id == id { (&sim.bodies[0], &sim.bodies[1]) } else { (&sim.bodies[1], &sim.bodies[0]) };
-        assert!(held.com_world().y > 30.0 && fallen.com_world().y < 7.0, "{} {}", held.com_world(), fallen.com_world());
-        assert!(sim.joints[0].at[1].distance(Vec3::new(41.5, 41.5, 30.5)) < 1.5, "{:?}", sim.joints[0].at);
+        assert!(in_dm(held.com_world()).y > 30.0 && in_dm(fallen.com_world()).y < 7.0, "{} {}", held.com_world(), fallen.com_world());
+        assert!(sim.joints[0].at[1].distance(dmf(41.5, 41.5, 30.5)) < 1.5 * RES as f32, "{:?}", sim.joints[0].at);
         // dig the joint's own cell and its neighbours away
         let at = sim.joints[0].at[1];
-        sim.submit(Command::Edit { op_id: 10, shape: EditShape::Sphere { center: at.floor().as_ivec3(), radius: 2.0 }, material: AIR });
+        sim.submit(Command::Edit { op_id: 10, shape: EditShape::Sphere { center: at.floor().as_ivec3(), radius: 2.0 * RES as f32 }, material: AIR });
         let mut let_go = false;
         for _ in 0..180 {
             sim.step();
             let_go |= !sim.snapped.is_empty();
         }
         assert!(let_go && sim.joints.is_empty());
-        assert!(sim.bodies.iter().all(|b| b.com_world().y < 7.0));
+        assert!(sim.bodies.iter().all(|b| in_dm(b.com_world()).y < 7.0));
     }
 
     #[test]
@@ -349,22 +368,15 @@ mod tests {
         let door = |kind: JointKind| {
             let mut sim = Sim::new(floor());
             // a post in the ground and a door of 1 x 2 m a cell from it
-            sim.world.apply_edit(2, EditShape::Box { min: IVec3::new(30, 4, 30), max: IVec3::new(31, 30, 31) }, STONE);
-            sim.spawn_body(block(PLANKS, IVec3::new(32, 6, 30), IVec3::new(10, 20, 1)));
+            sim.world.apply_edit(2, EditShape::Box { min: dm(30, 4, 30), max: dm(31, 30, 31) }, STONE);
+            sim.spawn_body(block(PLANKS, dm(32, 6, 30), dm(10, 20, 1)));
             for y in [8.0, 24.0] {
-                sim.submit(Command::Join {
-                    kind: kind as u8,
-                    a: Vec3::new(30.5, y, 30.5),
-                    b: Vec3::new(32.5, y, 30.5),
-                    length: 0.0,
-                    axis: Vec3::Y,
-                    strength: 0.0,
-                });
+                sim.submit(Command::Join { kind: kind as u8, a: dmf(30.5, y, 30.5), b: dmf(32.5, y, 30.5), length: 0.0, axis: Vec3::Y, strength: 0.0 });
             }
             sim.step();
             assert_eq!(sim.joints.len(), 2);
             for _ in 0..40 {
-                let at = sim.bodies[0].to_world(Vec3::new(9.5, 10.0, 0.5));
+                let at = sim.bodies[0].to_world(dmf(9.5, 10.0, 0.5));
                 sim.submit(Command::Push { body: 1, at, dir: Vec3::Z, speed: 2.0 });
                 sim.step();
             }
@@ -372,13 +384,39 @@ mod tests {
                 sim.step();
             }
             let b = &sim.bodies[0];
-            (b.to_world(Vec3::new(9.5, 10.0, 0.5)), b.to_world(Vec3::new(0.5, 10.0, 0.5)))
+            (in_dm(b.to_world(dmf(9.5, 10.0, 0.5))), in_dm(b.to_world(dmf(0.5, 10.0, 0.5))))
         };
         let (free, hinge) = door(JointKind::Hinge);
         assert!((free.z - 30.5).abs() > 3.0, "the free edge swung out: {free}");
         assert!((hinge.distance(Vec3::new(31.5, 16.0, 30.5)) - 1.0).abs() < 0.3 && (free.y - 16.0).abs() < 0.6, "about the post, upright: {hinge} {free}");
         let (free, hinge) = door(JointKind::Weld);
         assert!(free.distance(Vec3::new(41.5, 16.0, 30.5)) < 1.0 && hinge.distance(Vec3::new(32.5, 16.0, 30.5)) < 0.6, "{free} {hinge}");
+    }
+
+    /// What hangs from a beam falls when the beam goes: with it when the
+    /// beam comes loose, on its own when the wood it is tied to is dug away.
+    #[test]
+    fn a_rope_goes_with_the_beam_it_is_tied_to() {
+        for cut_loose in [true, false] {
+            let mut sim = Sim::new(floor());
+            sim.world.apply_edit(2, EditShape::Box { min: dm(20, 4, 30), max: dm(22, 40, 32) }, LOG);
+            sim.world.apply_edit(3, EditShape::Box { min: dm(22, 38, 30), max: dm(50, 40, 32) }, LOG);
+            sim.spawn_body(block(STONE, dm(44, 20, 30), dm(3, 3, 3)));
+            sim.submit(join(JointKind::Rope, dmf(45.5, 38.0, 31.0), dmf(45.5, 23.0, 31.0), 0.0));
+            for _ in 0..30 {
+                sim.step();
+            }
+            assert!(in_dm(sim.bodies[0].com_world()).y > 20.0, "it hangs");
+            let gone = if cut_loose { (dm(20, 10, 30), dm(22, 14, 32)) } else { (dm(43, 38, 30), dm(48, 40, 32)) };
+            sim.submit(Command::Edit { op_id: 9, shape: EditShape::Box { min: gone.0, max: gone.1 }, material: AIR });
+            for _ in 0..180 {
+                sim.step();
+            }
+            let stone = sim.bodies.iter().find(|b| b.id == 1).unwrap();
+            assert!(in_dm(stone.com_world()).y < 12.0, "cut loose {cut_loose}: {}", stone.com_world());
+            assert_eq!(sim.joints.len(), usize::from(cut_loose));
+            assert!(sim.joints.iter().all(|j| matches!(j.ends, [End::Body { .. }, End::Body { .. }])), "tied to the fallen beam");
+        }
     }
 
     #[test]
@@ -398,14 +436,14 @@ mod tests {
             },
             TimedCommand { tick: 9, seq: 1, cmd: Command::Unjoin { joint: 4 } },
         ];
-        let text = crate::sim::write_replay(&cmds);
-        assert_eq!(crate::sim::parse_replay(&text).unwrap(), cmds);
+        let text = crate::replay::write_replay(&cmds);
+        assert_eq!(crate::replay::parse_replay(&text).unwrap(), cmds);
         // a save in the middle of a swing goes on as the run it was taken from
-        let p = crate::gen::GenParams { chunks: IVec3::new(2, 4, 2), trees: false, ..Default::default() };
+        let p = crate::gen::GenParams { chunks: dm(2, 4, 2), trees: false, ..Default::default() };
         let mut a = Sim::new(crate::gen::generate_world(&p));
-        let top = p.chunks.y * 32 - 8;
-        a.spawn_body(block(STONE, IVec3::new(40, top - 4, 30), IVec3::splat(3)));
-        a.submit(join(JointKind::Rope, Vec3::new(30.0, top as f32, 31.5), Vec3::new(40.5, top as f32 - 2.5, 31.5), 0.0));
+        let top = p.chunks.y * 32 / RES - 8;
+        a.spawn_body(block(STONE, dm(40, top - 4, 30), dm(3, 3, 3)));
+        a.submit(join(JointKind::Rope, dmf(30.0, top as f32, 31.5), dmf(40.5, top as f32 - 2.5, 31.5), 0.0));
         for _ in 0..20 {
             a.step();
         }
@@ -419,26 +457,24 @@ mod tests {
         }
         assert_eq!(b.joints.len(), 1);
         let gap = a.bodies[0].com_world().distance(b.bodies[0].com_world());
-        assert!(gap < 1.0, "{gap} cells apart");
-        assert!(b.joints[0].at[1].distance(Vec3::new(30.0, top as f32, 31.5)) < 11.5);
+        assert!(gap < RES as f32, "{gap} cells apart");
+        assert!(in_dm(b.joints[0].at[1]).distance(Vec3::new(30.0, top as f32, 31.5)) < 11.5);
     }
 
     /// A grab swings the hanging ball: pulled sideways by a point for a
     /// second it leaves the vertical and the rope still holds it.
     #[test]
     fn a_pull_swings_what_hangs_on_a_rope() {
-        crate::set_res(1);
         let mut w = World::new();
-        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(64, 2, 64), STONE);
-        w.fill_box(IVec3::new(30, 40, 30), IVec3::new(32, 42, 32), STONE);
+        w.fill_box(dm(0, 0, 0), dm(64, 2, 64), STONE);
+        w.fill_box(dm(30, 40, 30), dm(32, 42, 32), STONE);
         w.compact_all();
         let mut sim = Sim::new(w);
-        let cells: Vec<(IVec3, u16)> = (0..27).map(|i| (IVec3::new(i % 3, (i / 3) % 3, i / 9), STONE)).collect();
-        let id = sim.spawn_body(VoxelBody::from_local(0, IVec3::splat(3), &cells, Vec3::new(31.0, 21.5, 31.0), Quat::IDENTITY));
+        let id = sim.spawn_body(VoxelBody::from_local(0, dm(3, 3, 3), &scene::block(dm(3, 3, 3), STONE), dmf(31.0, 21.5, 31.0), Quat::IDENTITY));
         sim.submit(Command::Join {
             kind: JointKind::Rope as u8,
-            a: Vec3::new(31.0, 40.5, 31.0),
-            b: Vec3::new(31.0, 21.5, 31.0),
+            a: dmf(31.0, 40.5, 31.0),
+            b: dmf(31.0, 21.5, 31.0),
             length: 0.0,
             axis: Vec3::Y,
             strength: 0.0,
@@ -449,14 +485,14 @@ mod tests {
         let rest = sim.bodies[0].com_world();
         for _ in 0..60 {
             let at = sim.bodies[0].com_world();
-            sim.submit(Command::Pull { body: id, at, target: at + Vec3::X * 20.0, force: 1500.0 });
+            sim.submit(Command::Pull { body: id, at, target: at + dmf(20.0, 0.0, 0.0), force: 1500.0 });
             sim.step();
         }
         let b = &sim.bodies[0];
         let swung = b.com_world();
-        assert!(swung.x - rest.x > 5.0, "pulled aside: {rest} to {swung}");
+        assert!(swung.x - rest.x > 5.0 * RES as f32, "pulled aside: {rest} to {swung}");
         assert_eq!(sim.joints.len(), 1, "the rope holds");
-        let [hook, end] = sim.joints[0].at;
+        let [hook, end] = sim.joints[0].at.map(in_dm);
         assert!(hook.distance(end) < 19.0 * 1.05, "and keeps its length: {}", hook.distance(end));
     }
 }

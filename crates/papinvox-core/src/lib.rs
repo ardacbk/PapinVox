@@ -17,8 +17,8 @@
 //! * [`material`]: the material catalog.
 //! * [`prefab`]: boxes of cells to copy, turn and stamp back in.
 //!
-//! The voxel size is one setting for the whole process ([`set_res`]); set it
-//! before building a world.
+//! One cell is 1.25 cm ([`VOXEL_M`]); [`RES`] cells make up the 10 cm of a
+//! physics cell.
 
 mod alpine;
 pub mod body;
@@ -46,6 +46,7 @@ pub mod physics;
 pub mod player;
 pub mod prefab;
 pub mod raycast;
+pub mod replay;
 pub mod rng;
 pub mod save;
 pub mod scenario;
@@ -58,28 +59,33 @@ pub mod world;
 
 pub use glam;
 
-use std::sync::atomic::{AtomicI32, Ordering};
+/// Cells per 10 cm, the edge of a physics cell and of a brick.
+pub const RES: i32 = 8;
 
-static RES: AtomicI32 = AtomicI32::new(1);
-
-/// Set the resolution (cells per 10 cm: 1, 2, 4, 8) once at startup, before any
-/// world, simulation or physics is built. Generation takes it from `GenParams`;
-/// physics, bodies and the player read it from here.
-pub fn set_res(r: i32) {
-    RES.store(r.max(1), Ordering::Relaxed);
-}
-
-/// Cells per 10 cm.
-pub fn res() -> i32 {
-    RES.load(Ordering::Relaxed)
-}
-
-/// Size of one solid cell in metres.
-pub fn voxel_size_m() -> f32 {
-    0.1 / res() as f32
-}
+/// Edge of a cell in metres.
+pub const VOXEL_M: f32 = 0.1 / RES as f32;
 
 /// The crate README's example is compiled as a doc test.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctest;
+
+/// The tests lay their scenes out in decimetres.
+#[cfg(test)]
+pub(crate) mod scene {
+    use crate::{world::MaterialId, RES};
+    use glam::{IVec3, Vec3};
+
+    pub(crate) fn dm(x: i32, y: i32, z: i32) -> IVec3 {
+        IVec3::new(x, y, z) * RES
+    }
+
+    pub(crate) fn dmf(x: f32, y: f32, z: f32) -> Vec3 {
+        Vec3::new(x, y, z) * RES as f32
+    }
+
+    /// The cells of a block of `size` cells.
+    pub(crate) fn block(size: IVec3, m: MaterialId) -> Vec<(IVec3, MaterialId)> {
+        (0..size.element_product()).map(|i| (IVec3::new(i % size.x, i / size.x % size.y, i / (size.x * size.y)), m)).collect()
+    }
+}

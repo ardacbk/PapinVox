@@ -23,7 +23,7 @@ impl Game for Rain {
 
 fn main() -> Result<(), String> {
     // generator parameters (or any `World` built in code)
-    run(Config::default(), || GenParams::at_res(papinvox_core::res()), Rain)
+    run(Config::default(), GenParams::default, Rain)
 }
 ```
 
@@ -50,6 +50,23 @@ cargo run --release -p papinvox-app --example glow_hunt      # a small complete 
 cargo run --release -p papinvox-app --example caves          # a game's own generator: hills over winding caves with glowing ore
 cargo run --release -p papinvox-app --example glass_hall     # torches, stained glass and a polished floor
 ```
+
+## Starting, measuring and the rest of a program
+
+`args::Args` reads a command line (`has`, `value`, `parse`, with an error
+that names the flag) and `args::refuse` ends the program with it.
+`run_loading(config, make)` opens the window at once and makes the world
+behind the loading screen. `Engine::open(params)` takes a landscape from
+the land cache or generates it; `Engine::with_chunks` holds a world built
+in code. `Config::keep_scale` holds the display scale the command line
+asked for against the one in the settings file.
+
+`measure::benchmark` plays the stretches of `papinvox-demo --bench` in a
+game's own world, and `Offscreen::measure` times any stretch of play.
+`diagnostics::InfoPanel` draws the frame and tick times over a game, and
+`Engine::development_key` gives it the demo's debugging keys.
+`weather::Weather` brings snow and thaw. `Controls::time_pace` is how fast
+time goes: 0.25 is slow motion, for the player as for the water.
 
 ## A custom pause page
 
@@ -82,8 +99,8 @@ tool data in your game's save payload.
 A tool can bring its own catalogue: return a title from
 `BuildTool::menu_title` and draw tiles with `MenuPanel::hotspot`,
 `swatch` and `sprite` in `BuildTool::menu_page`; clicks arrive in
-`BuildTool::menu_button`. B (when unbound) or `Engine::open_build_menu`
-opens it. `Engine::offer_tools(row, catalogue)` limits the player to a
+`BuildTool::menu_button`. The action `action::CATALOGUE` (B unless the
+player chose another key) or `Engine::open_build_menu` opens it. `Engine::offer_tools(row, catalogue)` limits the player to a
 row of up to nine tools on the number keys plus the ones the catalogue
 hands out, which are held in the build slot of the row
 (`Engine::offers`, `Engine::under_build`). The choice outlives loading a

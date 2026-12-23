@@ -47,9 +47,8 @@ fn voxels(dims: IVec3, get: impl Fn(IVec3) -> MaterialId) -> Prefab {
 }
 
 fn piece() -> Prefab {
-    let r = res();
-    let w = (r / 4).max(1);
-    voxels(IVec3::new((PIECE_M * 10. * r as f32) as i32, w, w), |p| {
+    let w = RES / 4;
+    voxels(IVec3::new((PIECE_M * 10. * RES as f32) as i32, w, w), |p| {
         let (y, z) = (2 * p.y + 1 - w, 2 * p.z + 1 - w);
         let turn = match (y >= 0, z >= 0) {
             (true, true) => 0,
@@ -57,13 +56,13 @@ fn piece() -> Prefab {
             (false, false) => 2,
             _ => 3,
         };
-        strand(p.x, turn, (r / 4).max(1))
+        strand(p.x, turn, w)
     })
 }
 
 // Spare rope over the hand, wound a few turns thick.
 fn coil() -> Prefab {
-    let cell = 10. / res() as f32;
+    let cell = 10. / RES as f32;
     let dims = (Vec3::new(17., 17., 5.) / cell).ceil().as_ivec3().max(IVec3::ONE);
     let mid = dims.as_vec3() * 0.5;
     voxels(dims, |p| {
@@ -82,7 +81,7 @@ fn coil() -> Prefab {
 
 // Iron with four flukes. The eye for the rope is at x = 0.
 fn grapnel() -> Prefab {
-    let cell = 10. / res() as f32;
+    let cell = 10. / RES as f32;
     let dims = (Vec3::new(24., 17., 17.) / cell).ceil().as_ivec3().max(IVec3::ONE);
     let mid = dims.as_vec3() * 0.5;
     let fat = cell.max(1.25) * 0.75;
@@ -114,10 +113,10 @@ fn grapnel() -> Prefab {
 }
 
 fn knot() -> Prefab {
-    let w = (res() * 3 / 4).max(1);
+    let w = RES * 3 / 4;
     voxels(IVec3::splat(w), |p| {
         let corners = [p.x, p.y, p.z].iter().filter(|&&c| c == 0 || c == w - 1).count();
-        if corners == 3 && w > 2 {
+        if corners == 3 {
             AIR
         } else {
             strand(p.x + p.y, p.z / 2, 1)
@@ -219,10 +218,10 @@ impl Engine {
             for p in &mut points[1..n] {
                 let mut q = p.floor().as_ivec3();
                 let from = q.y;
-                while q.y < from + 15 * res() && papinvox_core::material::blocks_ray(self.site_material(q)) {
+                while q.y < from + 15 * RES && papinvox_core::material::blocks_ray(self.site_material(q)) {
                     q.y += 1;
                 }
-                if q.y > from && q.y < from + 15 * res() {
+                if q.y > from && q.y < from + 15 * RES {
                     p.y = q.y as f32 + lift;
                 }
             }

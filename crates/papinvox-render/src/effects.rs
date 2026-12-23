@@ -12,6 +12,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
 use papinvox_core::effects::{Emitter, MAX_NEW_PER_FRAME};
 
+use crate::*;
+
 pub const EFFECTS_WGSL: &str = include_str!("shaders/effects.wgsl");
 /// Particle slots (32 bytes each).
 pub const PARTICLE_CAP: u32 = 1 << 17;
@@ -37,12 +39,14 @@ const GRASS_RESCAN_M: f32 = 1.5;
 const GRASS_RESCAN_Y_M: f32 = 6.0;
 const GRASS_UP_M: f32 = 14.0;
 
+/// Cells between two columns of the grass scan (5 cm).
+const GRASS_SPACING: i32 = papinvox_core::RES / 2;
+
 /// The scan grid is stable in world space. Its tail allocation has one
 /// cache record per column, indexed modulo this width in both directions.
-fn grass_columns(res: i32) -> u32 {
-    let spacing = (res / 2).max(1);
-    let diameter = 2. * (GRASS_RADIUS_M + GRASS_RESCAN_M) * (10 * res) as f32;
-    (diameter as i32 / spacing + 2) as u32
+fn grass_columns() -> u32 {
+    let diameter = 2. * (GRASS_RADIUS_M + GRASS_RESCAN_M) / papinvox_core::VOXEL_M;
+    (diameter as i32 / GRASS_SPACING + 2) as u32
 }
 
 #[derive(Default)]
@@ -125,6 +129,17 @@ pub struct FxStats {
     pub grass_scans: u64,
 }
 
+/// A step of the effects: the eye (grid-local cells), seconds since the last
+/// and in all, the frame's number and whether there is grass.
+#[derive(Clone, Copy)]
+pub(crate) struct EffectsStep {
+    pub(crate) eye: Vec3,
+    pub(crate) dt: f32,
+    pub(crate) time: f32,
+    pub(crate) frame: u32,
+    pub(crate) grass: bool,
+}
+
 pub struct Effects {
     emit_pipe: wgpu::ComputePipeline,
     update_pipe: wgpu::ComputePipeline,
@@ -133,10 +148,8 @@ pub struct Effects {
     cube_pipe: wgpu::RenderPipeline,
     vapour_pipe: wgpu::RenderPipeline,
     blade_pipe: wgpu::RenderPipeline,
-    cbgl: wgpu::BindGroupLayout,
-    pub(crate) rbgl: wgpu::BindGroupLayout,
-    cbg: Option<wgpu::BindGroup>,
-    rbg: Option<wgpu::BindGroup>,
+    slots: Slots,
+    pub(crate) draw_slots: Slots,
     particles: wgpu::Buffer,
     emitters: wgpu::Buffer,
     args: wgpu::Buffer,
@@ -164,98 +177,31 @@ pub struct Effects {
     pub stats: FxStats,
 }
 
-fn layout_entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None }
-}
-
-fn storage(read_only: bool) -> wgpu::BindingType {
-    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }
-}
-
-fn uniform() -> wgpu::BindingType {
-    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
-}
-
 fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
 }
 
-fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
-}
-
 impl Effects {
-    pub fn new(device: &wgpu::Device, trace_wgsl: &str, particles_wgsl: &str, hdr: wgpu::TextureFormat, zbuf: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, trace_wgsl: &str) -> Self {
         let src = format!("{trace_wgsl}\n{EFFECTS_WGSL}");
         let cmod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("effects"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         let rmod =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("effects draw"), source: wgpu::ShaderSource::Wgsl(particles_wgsl.into()) });
-        let c = wgpu::ShaderStages::COMPUTE;
-        let cbgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("effects bgl"),
-            entries: &[
-                layout_entry(0, c, uniform()),
-                layout_entry(1, c, storage(true)),
-                layout_entry(2, c, storage(true)),
-                // palette: material flags for the grass scan
-                layout_entry(3, c, storage(true)),
-                // loose bodies: drops splash off them
-                layout_entry(7, c, storage(true)),
-                layout_entry(10, c, storage(false)),
-                layout_entry(11, c, storage(true)),
-                layout_entry(12, c, storage(false)),
-                layout_entry(13, c, storage(false)),
-                layout_entry(14, c, uniform()),
-                layout_entry(15, c, storage(false)),
-                // the coarse levels and the far land round the eye: grass past the grid
-                layout_entry(29, c, storage(true)),
-                layout_entry(30, c, storage(true)),
-            ],
-        });
-        let cpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("effects pl"),
-            bind_group_layouts: &[&cbgl],
-            push_constant_ranges: &[],
-        });
-        let compute = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&cpl),
-                module: &cmod,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let (emit_pipe, update_pipe, grass_pipe) = (compute("fx_emit"), compute("fx_update"), compute("fx_grass"));
-        let (v, vf, f) = (wgpu::ShaderStages::VERTEX, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::ShaderStages::FRAGMENT);
-        let rbgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("effects draw bgl"),
-            entries: &[
-                layout_entry(0, vf, uniform()),
-                layout_entry(
-                    1,
-                    f,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                layout_entry(2, v, storage(true)),
-                layout_entry(3, v, storage(true)),
-                layout_entry(4, v, storage(true)),
-                layout_entry(5, v, storage(true)),
-                layout_entry(6, v, uniform()),
-                layout_entry(7, f, storage(true)),
-                layout_entry(8, f, storage(true)),
-            ],
-        });
-        let rpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("effects draw pl"),
-            bind_group_layouts: &[&rbgl],
-            push_constant_ranges: &[],
-        });
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("effects draw"), source: wgpu::ShaderSource::Wgsl(PARTICLES_WGSL.into()) });
+        let slots = Slots::new(
+            device,
+            "effects",
+            wgpu::ShaderStages::COMPUTE,
+            &[PARAMS, INDEX, POOL, PALETTE, BODIES, PARTICLES, EMITTERS, DRAW_ARGS, ALIVE, EFFECT_PARAMS, GRASS, LEVELS, NEAR_LAND],
+        );
+        let layout = slots.pipeline_layout(device, &[]);
+        let compute = |entry| compute_pipeline(device, &layout, &cmod, entry);
+        let draw_slots = Slots::new(
+            device,
+            "effects draw",
+            wgpu::ShaderStages::VERTEX_FRAGMENT,
+            &[PARAMS, PALETTE, PARTICLES, ALIVE, EFFECT_PARAMS, GRASS, DEPTH, LIGHTS, LIGHT_GRID],
+        );
+        let draw_layout = draw_slots.pipeline_layout(device, &[]);
         let render = |entry: &str| {
             let vapour = entry == "vs_vapour";
             let over = wgpu::BlendComponent {
@@ -266,17 +212,17 @@ impl Effects {
             let blend = vapour.then_some(wgpu::BlendState { color: over, alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, ..over } });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
-                layout: Some(&rpl),
+                layout: Some(&draw_layout),
                 vertex: wgpu::VertexState { module: &rmod, entry_point: Some(entry), compilation_options: Default::default(), buffers: &[] },
                 fragment: Some(wgpu::FragmentState {
                     module: &rmod,
                     entry_point: Some(if vapour { "fs_vapour" } else { "fs" }),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: hdr, blend, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: zbuf,
+                    format: ZBUF_FORMAT,
                     depth_write_enabled: !vapour,
                     depth_compare: wgpu::CompareFunction::Greater,
                     stencil: Default::default(),
@@ -287,30 +233,26 @@ impl Effects {
                 cache: None,
             })
         };
-        let (cube_pipe, blade_pipe) = (render("vs"), render("vs_grass"));
         use wgpu::BufferUsages as U;
         let readback = if cfg!(test) { U::COPY_SRC } else { U::empty() };
         let particles = buffer(device, "particles", PARTICLE_CAP as u64 * 32, U::STORAGE | U::COPY_DST | readback);
         let emitters = buffer(device, "emitters", (MAX_EMITTERS * std::mem::size_of::<GpuEmitter>()) as u64, U::STORAGE | U::COPY_DST);
-        let vapour_pipe = render("vs_vapour");
         let args = buffer(device, "effects draw args", VAPOUR_ARGS + 16, U::STORAGE | U::INDIRECT | U::COPY_DST | readback);
         // Two words per blade after the particle indices, without an extra storage binding.
         let alive = buffer(device, "live particles and grass lighting jobs", u64::from(PARTICLE_CAP + 2 * GRASS_CAP) * 4, U::STORAGE);
         let params = buffer(device, "effects params", std::mem::size_of::<FxParams>() as u64, U::UNIFORM | U::COPY_DST);
-        let columns = grass_columns(papinvox_core::res());
+        let columns = grass_columns();
         let grass = buffer(device, "grass and column cache", u64::from(GRASS_CAP + columns * columns) * 16, U::STORAGE | readback);
         Self {
-            emit_pipe,
-            update_pipe,
-            grass_pipe,
+            emit_pipe: compute("fx_emit"),
+            update_pipe: compute("fx_update"),
+            grass_pipe: compute("fx_grass"),
             light_pipe: compute("fx_light_grass"),
-            cube_pipe,
-            vapour_pipe,
-            blade_pipe,
-            cbgl,
-            rbgl,
-            cbg: None,
-            rbg: None,
+            cube_pipe: render("vs"),
+            vapour_pipe: render("vs_vapour"),
+            blade_pipe: render("vs_grass"),
+            slots,
+            draw_slots,
             particles,
             emitters,
             args,
@@ -333,54 +275,17 @@ impl Effects {
         }
     }
 
-    /// Bind to the renderer's current buffers and depth image (after any of them was recreated).
-    #[allow(clippy::too_many_arguments)]
-    pub fn rebind(
-        &mut self,
-        device: &wgpu::Device,
-        params: &wgpu::Buffer,
-        index: &wgpu::Buffer,
-        pool: &wgpu::Buffer,
-        palette: &wgpu::Buffer,
-        depth: &wgpu::TextureView,
-        lights: (&wgpu::Buffer, &wgpu::Buffer),
-        lod: (&wgpu::Buffer, &wgpu::Buffer),
-        bodies: &wgpu::Buffer,
-    ) {
-        self.cbg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("effects bg"),
-            layout: &self.cbgl,
-            entries: &[
-                e(0, params),
-                e(1, index),
-                e(2, pool),
-                e(3, palette),
-                e(7, bodies),
-                e(10, &self.particles),
-                e(11, &self.emitters),
-                e(12, &self.args),
-                e(13, &self.alive),
-                e(14, &self.params),
-                e(15, &self.grass),
-                e(29, lod.0),
-                e(30, lod.1),
-            ],
-        }));
-        self.rbg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("effects draw bg"),
-            layout: &self.rbgl,
-            entries: &[
-                e(0, params),
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
-                e(2, &self.particles),
-                e(3, &self.alive),
-                e(4, palette),
-                e(5, &self.grass),
-                e(6, &self.params),
-                e(7, lights.0),
-                e(8, lights.1),
-            ],
-        }));
+    /// The groups to move the effects with, and to draw them.
+    pub(crate) fn groups(&self, device: &wgpu::Device, bound: &Bound) -> [wgpu::BindGroup; 2] {
+        let bound = bound.clone().buffers([
+            (PARTICLES, &self.particles),
+            (EMITTERS, &self.emitters),
+            (DRAW_ARGS, &self.args),
+            (ALIVE, &self.alive),
+            (EFFECT_PARAMS, &self.params),
+            (GRASS, &self.grass),
+        ]);
+        [&self.slots, &self.draw_slots].map(|slots| slots.group(device, &bound))
     }
 
     /// Queue new particles for the next frame; `origin` is the grid's low
@@ -417,10 +322,10 @@ impl Effects {
     }
 
     /// The far land in fine cells round the eye was replaced; `old` its
-    /// rows before (see `lod::NearRes::rows`). The land is the same where
+    /// rows before (see `LevelRows`). The land is the same where
     /// the two overlap: only the columns the old one did not reach are
     /// scanned again (all of them took 6 to 9 ms riding at 12 m/s).
-    pub(crate) fn near_changed(&mut self, old: Option<[[i32; 4]; 3]>) {
+    pub(crate) fn near_changed(&mut self, old: Option<&LevelRows>) {
         if !self.changes.near {
             // the land the last scan saw: later ones are never scanned
             self.changes.kept_near = old.map(|r| {
@@ -475,25 +380,17 @@ impl Effects {
     }
 
     /// Record this frame's simulation: emit, move, and (when due) rebuild the
-    /// grass. `cam` is grid-local; `grass` false hides and skips it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn simulate(
+    /// grass. `group`: the first of [`Self::groups`].
+    pub(crate) fn simulate(
         &mut self,
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
-        cam: Vec3,
-        dt: f32,
-        time: f32,
-        frame: u32,
-        grass: bool,
-        timestamp: Option<wgpu::ComputePassTimestampWrites>,
+        group: &wgpu::BindGroup,
+        step: EffectsStep,
+        timer: Option<&GpuTimer>,
     ) {
-        let (Some(cbg), true) = (&self.cbg, self.rbg.is_some()) else {
-            return;
-        };
-        let res = papinvox_core::res();
-        let cpm = 10.0 * res as f32;
-        let spacing = (res / 2).max(1);
+        let EffectsStep { eye: cam, dt, time, frame, grass } = step;
+        let cpm = 1.0 / papinvox_core::VOXEL_M;
         let radius = GRASS_RADIUS_M * cpm;
         self.frames_since_scan = self.frames_since_scan.saturating_add(1);
         let moved = self.grass_at.is_none_or(|at| {
@@ -503,7 +400,7 @@ impl Effects {
         let scan = grass && (moved || self.grass_now || (self.grass_dirty && self.frames_since_scan >= 6) || (self.grass_wet && self.frames_since_scan >= 30));
         let margin = GRASS_RESCAN_M * cpm;
         let scan_radius = radius + margin;
-        let n = grass_columns(res);
+        let n = grass_columns();
         // Keep the vertical interval fixed between height changes, so
         // cached columns and newly exposed ones scan exactly the same rows.
         let last = self.grass_at.filter(|a| (a.y - cam.y).abs() <= GRASS_RESCAN_Y_M * cpm);
@@ -519,11 +416,11 @@ impl Effects {
         }
         let flags = u32::from(self.changes.sun) | (u32::from(self.changes.near) << 1);
         let (lo, hi) = self.changes.bounds.unwrap_or_default();
-        let low = |v: f32| ((v - scan_radius).floor() as i32).div_euclid(spacing) * spacing;
+        let low = |v: f32| ((v - scan_radius).floor() as i32).div_euclid(GRASS_SPACING) * GRASS_SPACING;
         let p = FxParams {
             a: [dt, time, papinvox_core::physics::GRAVITY_MS2 * cpm, cpm],
             b: [self.head, self.pending_n, self.pending.len() as u32, PARTICLE_CAP],
-            c: [frame.wrapping_mul(2654435761), GRASS_CAP, n, spacing as u32],
+            c: [frame.wrapping_mul(2654435761), GRASS_CAP, n, GRASS_SPACING as u32],
             g: [low(cam.x), (y + GRASS_UP_M * cpm) as i32, low(cam.z), (y - 30.0 * cpm) as i32],
             h: [cam.x, cam.y, cam.z, if grass { radius } else { 0.0 }],
             k: [self.pushers.len().min(MAX_PUSHERS) as u32, margin.ceil() as u32, self.generation, flags],
@@ -558,8 +455,11 @@ impl Effects {
             queue.write_buffer(&self.args, 16, bytemuck::cast_slice(&GRASS_DRAW_ARGS));
         }
         {
-            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("effects"), timestamp_writes: timestamp });
-            cp.set_bind_group(0, cbg, &[]);
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("effects"),
+                timestamp_writes: timer.map(|t| t.compute(Timed::Particles, true, false)),
+            });
+            cp.set_bind_group(0, group, &[]);
             if self.pending_n > 0 {
                 cp.set_pipeline(&self.emit_pipe);
                 cp.dispatch_workgroups(self.pending_n.div_ceil(64), 1, 1);
@@ -590,20 +490,17 @@ impl Effects {
     }
 
     /// Blend smoke over the hot core of the flames and all opaque particles.
-    pub(crate) fn draw_vapour<'a>(&'a self, rp: &mut wgpu::RenderPass<'a>) {
-        let Some(rbg) = &self.rbg else { return };
+    pub(crate) fn draw_vapour(&self, rp: &mut wgpu::RenderPass<'_>, group: &wgpu::BindGroup) {
         rp.set_pipeline(&self.vapour_pipe);
-        rp.set_bind_group(0, rbg, &[]);
+        rp.set_bind_group(0, group, &[]);
         rp.draw_indirect(&self.args, VAPOUR_ARGS);
     }
 
     /// Draw the live particles and (if `grass`) the blades, in a render pass
-    /// over the HDR image with the effects depth buffer.
-    pub fn draw<'a>(&'a self, rp: &mut wgpu::RenderPass<'a>, grass: bool) {
-        let Some(rbg) = &self.rbg else {
-            return;
-        };
-        rp.set_bind_group(0, rbg, &[]);
+    /// over the HDR image with the effects depth buffer. `group`: the second
+    /// of [`Self::groups`].
+    pub(crate) fn draw(&self, rp: &mut wgpu::RenderPass<'_>, group: &wgpu::BindGroup, grass: bool) {
+        rp.set_bind_group(0, group, &[]);
         rp.set_pipeline(&self.cube_pipe);
         rp.draw_indirect(&self.args, 0);
         if grass {
@@ -681,7 +578,7 @@ mod tests {
                 let start = 16 + k * 32;
                 let xyz: &[f32] = bytemuck::cast_slice(&bytes[start..start + 12]);
                 let t = k as f32 * e.life.0;
-                let g = papinvox_core::physics::GRAVITY_MS2 / papinvox_core::voxel_size_m();
+                let g = papinvox_core::physics::GRAVITY_MS2 / papinvox_core::VOXEL_M;
                 let expected = e.pos - e.vel * t - Vec3::Y * (0.5 * g * t * t);
                 assert!(Vec3::from_slice(xyz).distance(expected) < 0.0001);
             }
@@ -725,7 +622,8 @@ mod tests {
         // Open ground and the ground beneath the ledge have opposite exposure signs.
         assert!(dry.iter().any(|b| f32::from_bits(b[3]) > 0.));
         assert!(dry.iter().any(|b| f32::from_bits(b[3]) < 0.));
-        assert!(dry.len() > 1000);
+        let columns = (128 / GRASS_SPACING).pow(2) as usize;
+        assert!(dry.len() > columns * 3 / 4, "{} blades on {columns} columns", dry.len());
         let mut dirty = vec![];
         for y in 1..4 {
             for x in 6..9 {
@@ -789,7 +687,7 @@ mod tests {
         let mut world = World::with_chunks(size / papinvox_core::world::CHUNK);
         world.fill_box(IVec3::ZERO, IVec3::new(size.x, low, size.z), ids::GRASS);
         let grid = GpuGrid::from_world(&world, IVec3::ZERO, size / papinvox_core::world::BRICK);
-        let half = grass_columns(papinvox_core::res()) as i32 * (papinvox_core::res() / 2).max(1);
+        let half = grass_columns() as i32 * GRASS_SPACING;
         let near = papinvox_core::lod::near_level(size, &Plain(high), glam::IVec2::ZERO, half, 4, None, None).unwrap();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
@@ -813,7 +711,7 @@ mod tests {
             renderer.render(&device, &queue, &view, &cam, 1.5, &FrameSettings::default(), step);
             let (all, _) = blades(&renderer.effects, &device, &queue);
             let at = |b: &[u32; 4]| [b[0], b[1], b[2]].map(f32::from_bits);
-            let home = |p: [f32; 3]| p[0] >= 0. && p[2] >= 0.;
+            let home = |p: [f32; 3]| (0.0..size.x as f32).contains(&p[0]) && (0.0..size.z as f32).contains(&p[2]);
             assert!(all.iter().filter(|b| home(at(b))).count() > 1000);
             assert!(all.iter().filter(|b| !home(at(b))).count() > 1000);
             for b in &all {
@@ -837,7 +735,7 @@ mod tests {
         let mut world = World::with_chunks(size / papinvox_core::world::CHUNK);
         world.fill_box(IVec3::ZERO, IVec3::new(size.x, 8, size.z), ids::GRASS);
         let grid = GpuGrid::from_world(&world, IVec3::ZERO, size / papinvox_core::world::BRICK);
-        let half = grass_columns(papinvox_core::res()) as i32 * (papinvox_core::res() / 2).max(1);
+        let half = grass_columns() as i32 * GRASS_SPACING;
         let near = |x| papinvox_core::lod::near_level(size, &Plain(20), glam::IVec2::new(x, 64), half, 4, None, None).unwrap();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut renderer = Renderer::new(&device, &queue, format, &grid, (96, 64));
@@ -909,7 +807,8 @@ mod tests {
         renderer.render(&device, &queue, &view, &cam, 1.5, &FrameSettings::default(), 0);
         let (all, jobs) = blades(&renderer.effects, &device, &queue);
         assert_eq!(jobs as usize, all.len());
-        assert!(all.len() > 1000);
+        let columns = (128 / GRASS_SPACING).pow(2) as usize;
+        assert!(all.len() > columns * 3 / 4, "{} blades on {columns} columns", all.len());
         let wet = |b: &&[u32; 4]| (50.0..70.0).contains(&f32::from_bits(b[0])) && (50.0..70.0).contains(&f32::from_bits(b[2]));
         assert_eq!(all.iter().filter(wet).count(), 0);
         // just outside the pool the meadow keeps its grass

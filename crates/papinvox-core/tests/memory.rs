@@ -31,7 +31,7 @@ static COUNTING: Counting = Counting;
 #[test]
 fn land_is_shared_and_the_old_goes_before_the_new() {
     let mb = |n: usize| n as f32 / 1e6;
-    let p = GenParams { scene: Scene::Alpine, trees: false, ..GenParams::at_res(1) };
+    let p = GenParams { scene: Scene::Alpine, trees: false, ..GenParams::default() };
     let far = FarLand::new(&p).unwrap();
     let fine = p.size();
     let world = generate_world(&p);

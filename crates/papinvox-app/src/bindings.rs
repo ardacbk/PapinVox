@@ -35,6 +35,8 @@ pub mod action {
     pub const DELETE_BOX: &str = "delete_box";
     pub const INVENTORY: &str = "inventory";
     pub const PACK: &str = "pack";
+    /// The build tool's catalogue, or the tools at hand without one.
+    pub const CATALOGUE: &str = "catalogue";
     pub const SWAP_TOOL: &str = "swap_tool";
     pub const NEXT_TOOL: &str = "next_tool";
     pub const BRUSH_SMALLER: &str = "brush_smaller";
@@ -233,6 +235,7 @@ impl Bindings {
         add(DELETE_BOX, "Delete marked box", [Some(K(C::Delete)), None], None);
         add(INVENTORY, "Inventory", [Some(K(C::Tab)), None], None);
         add(PACK, "Tool pack", [Some(K(C::KeyG)), None], None);
+        add(CATALOGUE, "Catalogue", [Some(K(C::KeyB)), None], None);
         add(SWAP_TOOL, "Previous tool", [Some(K(C::KeyR)), None], None);
         add(NEXT_TOOL, "Next tool", [Some(K(C::Backquote)), None], None);
         add(BRUSH_SMALLER, "Brush smaller", [Some(K(C::BracketLeft)), None], Some(PadButton::DPadDown));

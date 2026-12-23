@@ -70,7 +70,7 @@ pub(crate) struct Ripples {
 
 /// Ripple texel edge in cells (5 cm).
 pub(crate) fn ripple_texel() -> f32 {
-    papinvox_core::res() as f32 * 0.5
+    papinvox_core::RES as f32 * 0.5
 }
 
 pub(crate) fn ripple_extent() -> wgpu::Extent3d {
@@ -98,58 +98,22 @@ impl Ripples {
         let a_view = a.create_view(&Default::default());
         let b_view = b.create_view(&Default::default());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ripple"), source: wgpu::ShaderSource::Wgsl(RIPPLE_WGSL.into()) });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ripple bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: RIPPLE_FORMAT,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                storage_entry(3),
-            ],
-        });
         // The initial step moves the window and adds the impacts.
         // All catch-up steps share a second immutable parameter block.
-        let params = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ripple params"),
-                size: std::mem::size_of::<RippleParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        let impacts = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ripple impacts"),
-            size: (MAX_IMPACTS * 16) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let params = std::array::from_fn(|_| uniform_buffer::<RippleParams>(device, "ripple params"));
+        let impacts = storage_buffer(device, "ripple impacts", MAX_IMPACTS * 16);
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ripple"),
+            layout: None,
+            module: &module,
+            entry_point: Some("ripple_step"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let bg = std::array::from_fn(|i| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ripple bg"),
-                layout: &bgl,
+                layout: &pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: params[i].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a_view) },
@@ -158,17 +122,53 @@ impl Ripples {
                 ],
             })
         });
-        let pl =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ripple pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ripple"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("ripple_step"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         // a far-away start origin: the first step clears the whole window
         Self { pipeline, bg, params, impacts, a, b, a_view, origin: [i32::MIN / 4, i32::MIN / 4], clock: RippleClock::default(), active: false }
+    }
+
+    /// The window as the trace takes it (`Params::ripple`).
+    pub(crate) fn window(&self) -> [f32; 4] {
+        [self.origin[0] as f32, self.origin[1] as f32, if self.active { ripple_texel() } else { 0.0 }, RIPPLE_N as f32]
+    }
+
+    /// Advance by `dt` seconds around `center` (grid-local cells) and add
+    /// `impacts` (grid-local cells: x, z, radius, strength; a positive
+    /// strength pushes the surface down).
+    pub(crate) fn encode(&mut self, enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, center: Vec3, dt: f32, impacts: &[[f32; 4]]) {
+        let (steps, impacts) = self.clock.advance(dt, impacts);
+        if steps == 0 {
+            return;
+        }
+        // The first step below consumes all queued impacts.
+        // The zero-initialized field stays flat until its first impact.
+        self.active |= !impacts.is_empty();
+        if !self.active {
+            return;
+        }
+        let texel = ripple_texel();
+        let corner = |v: f32| (v / texel).floor() as i32 - RIPPLE_N / 2;
+        let origin = [corner(center.x), corner(center.z)];
+        let hits: Vec<[f32; 4]> =
+            impacts.iter().take(MAX_IMPACTS).map(|&[x, z, radius, strength]| [x / texel, z / texel, (radius / texel).max(1.0), -strength]).collect();
+        if !hits.is_empty() {
+            queue.write_buffer(&self.impacts, 0, bytemuck::cast_slice(&hits));
+        }
+        for k in 0..steps {
+            let first = k == 0;
+            let slot = usize::from(!first);
+            if k < 2 {
+                let count = if first { hits.len() as u32 } else { 0 };
+                let p = RippleParams { origin, prev_origin: self.origin, count, c2: 0.23, damp: 0.964, n: RIPPLE_N };
+                queue.write_buffer(&self.params[slot], 0, bytemuck::bytes_of(&p));
+            }
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ripple step"), timestamp_writes: None });
+                cp.set_pipeline(&self.pipeline);
+                cp.set_bind_group(0, &self.bg[slot], &[]);
+                cp.dispatch_workgroups((RIPPLE_N as u32).div_ceil(8), (RIPPLE_N as u32).div_ceil(8), 1);
+            }
+            enc.copy_texture_to_texture(self.b.as_image_copy(), self.a.as_image_copy(), ripple_extent());
+            self.origin = origin;
+        }
     }
 }

@@ -1,5 +1,8 @@
 //! GPU timestamps of the passes of a frame.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
 /// GPU time per pass of the last frame, in ms (0 for a pass that did not run).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimes {
@@ -24,33 +27,52 @@ impl PassTimes {
     }
 }
 
+/// The timed parts of a frame, in [`GpuTimer`]'s order: each has a query
+/// where it begins and one where it ends, and may span several passes.
+#[derive(Clone, Copy)]
+pub(crate) enum Timed {
+    Trace,
+    Particles,
+    Taa,
+    Blit,
+}
+
+const TIMED: [Timed; 4] = [Timed::Trace, Timed::Particles, Timed::Taa, Timed::Blit];
+/// The queries inside the trace, after those: before the primary rays,
+/// before the shading and after it.
+const INSIDE: u32 = TIMED.len() as u32 * 2;
+pub(crate) const PRIMARY: u32 = INSIDE;
+pub(crate) const SHADING: u32 = INSIDE + 1;
+pub(crate) const SHADED: u32 = INSIDE + 2;
+
+/// Which parts ran in a frame.
+type Ran = [bool; TIMED.len()];
+
 /// Timestamp queries around the frame's passes (when the device has
-/// `TIMESTAMP_QUERY`): two per pass, resolved into a buffer read back on demand.
+/// `TIMESTAMP_QUERY`): resolved into a buffer read back on demand.
 pub(crate) struct GpuTimer {
-    pub(crate) set: wgpu::QuerySet,
-    pub(crate) detailed: bool,
-    pub(crate) resolve: wgpu::Buffer,
-    pub(crate) read: wgpu::Buffer,
-    pub(crate) period_ns: f32,
-    pub(crate) ran: [bool; TIMER_PASSES],
+    set: wgpu::QuerySet,
+    /// The device takes timestamps inside compute passes.
+    detailed: bool,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    period_ns: f32,
+    /// What ran in the frame whose times are in the read buffer.
+    ran: Ran,
     /// Live mode ([`crate::Renderer::set_live_times`]): the read buffer is
     /// mapped without waiting and read a few frames later. `MAP_*` below.
     pub(crate) live: bool,
-    pub(crate) map_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    map_state: Arc<AtomicU8>,
     /// The times read last in live mode.
-    pub(crate) last: Option<PassTimes>,
-    /// Which passes ran in the frame whose times are being mapped.
-    pub(crate) mapped_ran: [bool; TIMER_PASSES],
+    last: Option<PassTimes>,
 }
 
 /// The read buffer is free: the next frame's times may be copied into it.
-pub(crate) const MAP_IDLE: u8 = 0;
+const MAP_IDLE: u8 = 0;
 /// Waiting for the GPU to map it.
-pub(crate) const MAP_PENDING: u8 = 1;
+const MAP_PENDING: u8 = 1;
 /// Mapped: ready to read.
-pub(crate) const MAP_READY: u8 = 2;
-
-pub(crate) const TIMER_PASSES: usize = 4; // trace, particles, taa, blit
+const MAP_READY: u8 = 2;
 
 impl GpuTimer {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
@@ -58,54 +80,121 @@ impl GpuTimer {
             return None;
         }
         let detailed = device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
-        let n = (TIMER_PASSES * 2) as u32 + if detailed { 3 } else { 0 };
-        let size = n as u64 * 8;
+        let count = if detailed { SHADED + 1 } else { INSIDE };
+        let buffer =
+            |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: u64::from(count) * 8, usage, mapped_at_creation: false });
+        use wgpu::BufferUsages as U;
         Some(Self {
             detailed,
-            set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("pass times"), ty: wgpu::QueryType::Timestamp, count: n }),
-            resolve: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("pass times resolve"),
-                size,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            read: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("pass times read"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }),
+            set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("pass times"), ty: wgpu::QueryType::Timestamp, count }),
+            resolve: buffer("pass times resolve", U::QUERY_RESOLVE | U::COPY_SRC),
+            read: buffer("pass times read", U::COPY_DST | U::MAP_READ),
             period_ns: queue.get_timestamp_period(),
-            ran: [false; TIMER_PASSES],
+            ran: Ran::default(),
             live: false,
             map_state: Default::default(),
             last: None,
-            mapped_ran: [false; TIMER_PASSES],
         })
     }
 
-    /// The pass times in the mapped read buffer (ticks to ms).
-    pub(crate) fn times_of(&self, ticks: &[u64], ran: [bool; TIMER_PASSES]) -> PassTimes {
-        let ms = |i: usize| if ran[i] { ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f64 * self.period_ns as f64 / 1e6 } else { 0.0 };
-        let interval = |i: usize| self.detailed.then(|| ticks[i + 1].saturating_sub(ticks[i]) as f64 * self.period_ns as f64 / 1e6);
-        let span = |a: usize, b: usize| self.detailed.then(|| ticks[b].saturating_sub(ticks[a]) as f64 * self.period_ns as f64 / 1e6);
-        PassTimes {
-            trace: ms(0),
-            primary: interval(8),
-            shading: interval(9),
-            before: span(0, 8),
-            after: span(10, 1).filter(|_| ran[1]),
-            particles: ms(1),
-            taa: ms(2),
-            blit: ms(3),
+    /// A compute pass of `part`: its first (`begins`), its last (`ends`) or both.
+    pub(crate) fn compute(&self, part: Timed, begins: bool, ends: bool) -> wgpu::ComputePassTimestampWrites<'_> {
+        let i = part as u32 * 2;
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: begins.then_some(i),
+            end_of_pass_write_index: ends.then_some(i + 1),
         }
     }
 
-    pub(crate) fn compute(&self, pass: usize) -> wgpu::ComputePassTimestampWrites<'_> {
-        wgpu::ComputePassTimestampWrites {
-            query_set: &self.set,
-            beginning_of_pass_write_index: Some(pass as u32 * 2),
-            end_of_pass_write_index: Some(pass as u32 * 2 + 1),
+    /// The same for a render pass.
+    pub(crate) fn render(&self, part: Timed, begins: bool, ends: bool) -> wgpu::RenderPassTimestampWrites<'_> {
+        let w = self.compute(part, begins, ends);
+        wgpu::RenderPassTimestampWrites {
+            query_set: w.query_set,
+            beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+            end_of_pass_write_index: w.end_of_pass_write_index,
         }
+    }
+
+    /// Take the time inside the trace, if the device can.
+    pub(crate) fn mark(&self, pass: &mut wgpu::ComputePass<'_>, query: u32) {
+        if self.detailed {
+            pass.write_timestamp(&self.set, query);
+        }
+    }
+
+    /// End the frame `enc`, in which the parts `ran`. Returns whether its
+    /// times go to the read buffer to be mapped ([`Self::map`], once it is
+    /// submitted).
+    pub(crate) fn finish(&mut self, enc: &mut wgpu::CommandEncoder, ran: impl Fn(Timed) -> bool) -> bool {
+        let ran = TIMED.map(ran);
+        // every query must be written before it is resolved (Vulkan waits
+        // for it otherwise): empty passes stand in for the skipped ones
+        for part in TIMED.into_iter().filter(|&p| !ran[p as usize]) {
+            enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("timer filler"), timestamp_writes: Some(self.compute(part, true, true)) });
+        }
+        enc.resolve_query_set(&self.set, 0..(self.read.size() / 8) as u32, &self.resolve, 0);
+        // live: only into a read buffer that is not mapped or waiting
+        if self.live && self.map_state.load(Ordering::Acquire) != MAP_IDLE {
+            return false;
+        }
+        enc.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, self.read.size());
+        self.ran = ran;
+        self.live
+    }
+
+    /// Have the read buffer mapped in the background.
+    pub(crate) fn map(&self) {
+        let state = self.map_state.clone();
+        state.store(MAP_PENDING, Ordering::Release);
+        self.read.slice(..).map_async(wgpu::MapMode::Read, move |r| state.store(if r.is_ok() { MAP_READY } else { MAP_IDLE }, Ordering::Release));
+    }
+
+    /// The latest times read in live mode; collects a mapped result.
+    pub(crate) fn live_times(&mut self, device: &wgpu::Device) -> Option<PassTimes> {
+        if !self.live {
+            return None;
+        }
+        device.poll(wgpu::Maintain::Poll);
+        if self.map_state.load(Ordering::Acquire) == MAP_READY {
+            self.last = Some(self.take());
+            self.map_state.store(MAP_IDLE, Ordering::Release);
+        }
+        self.last
+    }
+
+    /// The times of the last frame, waited for (in live mode: the latest read).
+    pub(crate) fn times(&self, device: &wgpu::Device) -> Option<PassTimes> {
+        if self.live {
+            return self.last;
+        }
+        self.read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        Some(self.take())
+    }
+
+    /// The times in the mapped read buffer (ticks to ms), which is unmapped.
+    fn take(&self) -> PassTimes {
+        let times = {
+            let data = self.read.slice(..).get_mapped_range();
+            let ticks: &[u64] = bytemuck::cast_slice(&data);
+            let span = |a: u32, b: u32| ticks[b as usize].saturating_sub(ticks[a as usize]) as f64 * self.period_ns as f64 / 1e6;
+            let part = |p: Timed| if self.ran[p as usize] { span(p as u32 * 2, p as u32 * 2 + 1) } else { 0.0 };
+            let inside = |a, b| self.detailed.then(|| span(a, b));
+            let (begin, end) = (Timed::Trace as u32 * 2, Timed::Trace as u32 * 2 + 1);
+            PassTimes {
+                trace: part(Timed::Trace),
+                primary: inside(PRIMARY, SHADING),
+                shading: inside(SHADING, SHADED),
+                before: inside(begin, PRIMARY),
+                after: inside(SHADED, end).filter(|_| self.ran[Timed::Particles as usize]),
+                particles: part(Timed::Particles),
+                taa: part(Timed::Taa),
+                blit: part(Timed::Blit),
+            }
+        };
+        self.read.unmap();
+        times
     }
 }

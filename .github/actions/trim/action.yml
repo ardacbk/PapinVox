@@ -1,0 +1,9 @@
+name: trim
+description: Leave only the dependencies in target, for the cache
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        cargo clean --release $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | tr -d '\r' | sed 's/^/-p /' | tr '\n' ' ')
+        rm -rf target/doc target/release/examples target/release/incremental

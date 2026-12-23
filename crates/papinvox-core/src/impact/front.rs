@@ -15,7 +15,7 @@ pub(super) fn entry(at: Vec3, d: &Damage, a: IVec3, b: IVec3, solid: impl Fn(IVe
             return Some(cell);
         }
     }
-    let r = crate::res();
+    let r = crate::RES;
     let p = at.floor().as_ivec3();
     let mut nearest = f32::INFINITY;
     let mut best = None;
@@ -57,10 +57,7 @@ impl Region {
 
     pub fn at(get: &impl Fn(IVec3) -> MaterialId, centre: Vec3, d: &Damage, lo: IVec3, hi: IVec3) -> Option<Self> {
         let fibres = d.style == Fracture::Splinter;
-        // The coarse model can take out an entire 10 cm block, including
-        // its far corner, when the block centre is in range.
-        let pad = if d.fine { 0. } else { crate::res() as f32 * 3.0f32.sqrt() };
-        let radius = d.crack.max(d.crush * if fibres { 1.5 } else { 1. }) + pad;
+        let radius = d.crack.max(d.crush * if fibres { 1.5 } else { 1. });
         let mut a = (centre - radius).floor().as_ivec3().max(lo);
         let mut b = (centre + radius).ceil().as_ivec3().min(hi);
         if a.cmpgt(b).any() {
@@ -68,10 +65,10 @@ impl Region {
         }
         // The centre lies *inside* the target. For a thin board that
         // can be behind it. Start from the actual face the tool reached.
-        let entry = if d.fine { centre - d.axis * (0.4 * d.crush) } else { centre };
+        let entry = centre - d.axis * (0.4 * d.crush);
         let material = |c| {
             let m = get(c);
-            if blocks_ray(m) && toughness(m).is_finite() && (!d.fine || fracture(m) == d.style) {
+            if blocks_ray(m) && toughness(m).is_finite() && fracture(m) == d.style {
                 m
             } else {
                 AIR
@@ -119,4 +116,59 @@ impl Region {
         }
         Some(region)
     }
+}
+
+/// The pieces that breaking the cells `gone` parted from the land: what they
+/// leave with no solid face to anything outside their bounds, plus a margin
+/// of `spare` cells. `solid` tells what holds together. Each cell is looked
+/// at once, and a piece that is still part of the land is left as soon as
+/// the way out of the bounds is found.
+pub(crate) fn freed(solid: impl Fn(IVec3) -> bool, gone: &[(IVec3, MaterialId)], spare: i32) -> Vec<Vec<IVec3>> {
+    const FACES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+    const LAND: u32 = 1;
+    let Some((lo, hi)) = gone.iter().map(|c| (c.0, c.0)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else { return vec![] };
+    let (lo, hi) = (lo - spare, hi + spare);
+    let dims = hi - lo + IVec3::ONE;
+    let slot = |c: IVec3| {
+        let p = c - lo;
+        (p.x + dims.x * (p.y + dims.y * p.z)) as usize
+    };
+    // 0 not looked at, LAND part of the land, else the number of a piece
+    let mut owner = vec![0_u32; dims.element_product() as usize];
+    let mut pieces = vec![];
+    for &(c, _) in gone {
+        for face in FACES {
+            let start = c + face;
+            if owner[slot(start)] != 0 || !solid(start) {
+                continue;
+            }
+            let own = pieces.len() as u32 + LAND + 1;
+            owner[slot(start)] = own;
+            let (mut piece, mut open) = (vec![start], vec![start]);
+            let mut land = false;
+            'walk: while let Some(p) = open.pop() {
+                for d in FACES {
+                    let q = p + d;
+                    if q.cmplt(lo).any() || q.cmpgt(hi).any() {
+                        land = solid(q);
+                    } else if owner[slot(q)] == LAND {
+                        land = true;
+                    } else if owner[slot(q)] == 0 && solid(q) {
+                        owner[slot(q)] = own;
+                        piece.push(q);
+                        open.push(q);
+                    }
+                    if land {
+                        break 'walk;
+                    }
+                }
+            }
+            if land {
+                piece.iter().for_each(|&p| owner[slot(p)] = LAND);
+            } else {
+                pieces.push(piece);
+            }
+        }
+    }
+    pieces
 }

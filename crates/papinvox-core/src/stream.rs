@@ -39,12 +39,12 @@ pub const KEEP_HALF_M: f32 = 32.0;
 const HEADROOM_M: f32 = 3.0;
 /// Land is loaded this far round a body, metres.
 const BODY_REACH_M: f32 = 2.0;
-/// Columns loaded for the focus in one tick at most: about 15 m of new
-/// land a second at 2.5 cm cells, more than a runner needs.
-const LOADS_PER_TICK: usize = 16;
+/// Columns loaded for the focus in one tick at most: about 10 m of new
+/// land a second, faster than anyone runs.
+const LOADS_PER_TICK: usize = 48;
 /// Land is let go a few columns a tick (faster than it comes in).
-const UNLOADS_PER_TICK: usize = 24;
-/// Columns kept made in a [`ColumnCache`] at most (about 115 m square:
+const UNLOADS_PER_TICK: usize = 64;
+/// Columns kept made in a [`ColumnCache`] at most (about 56 m square:
 /// the land loaded round the player, the land drawn round the eye and what
 /// is made ahead of both).
 const CACHE_COLUMNS: usize = 20_000;
@@ -106,7 +106,7 @@ struct Ahead {
 }
 
 fn half_chunks(metres: f32) -> i32 {
-    (metres / crate::voxel_size_m() / CHUNK as f32).ceil() as i32
+    (metres / crate::VOXEL_M / CHUNK as f32).ceil() as i32
 }
 
 /// The rows of the far land's fine column (`cx`, `cz`) as generated, from
@@ -220,7 +220,7 @@ fn make_column(far: &FarLand, cache: &ColumnCache, cx: i32, cz: i32) -> Column {
     let deep = |y: &usize| rows.get(*y).is_some_and(|ch| ch.is_collapsed() && matches!(ch.brick(0), Brick::Uniform(m) if blocks_ray(*m)));
     let floor = ((0..rows.len()).find(|y| !deep(y)).unwrap_or(0) as i32 - 1).max(0);
     // room over the land for a walker's head and a thrown piece
-    let air = (HEADROOM_M / crate::voxel_size_m() / CHUNK as f32).ceil() as i32;
+    let air = (HEADROOM_M / crate::VOXEL_M / CHUNK as f32).ceil() as i32;
     let end = (0..rows.len()).rev().find(|&y| rows.get(y).is_some()).map_or(floor, |i| i as i32 + 1) + air;
     let chunks = (floor..end).map(|y| rows.get(y as usize).cloned().unwrap_or_else(|| Chunk::default().shared())).collect();
     Column { floor, chunks }
@@ -566,7 +566,7 @@ impl Sim {
     /// The columns within reach of a body, past the box.
     fn body_columns(&self) -> Vec<(i32, i32)> {
         let Some(st) = &self.stream else { return vec![] };
-        let reach = BODY_REACH_M / crate::voxel_size_m();
+        let reach = BODY_REACH_M / crate::VOXEL_M;
         let mut out = vec![];
         for b in &self.bodies {
             let (lo, hi) = b.world_aabb();
@@ -590,7 +590,7 @@ impl Sim {
     /// the low land next to it would hit the end of the world in mid-air.
     fn ensure_body_rows(&mut self) {
         let Some(st) = &self.stream else { return };
-        let reach = BODY_REACH_M / crate::voxel_size_m();
+        let reach = BODY_REACH_M / crate::VOXEL_M;
         let mut short = vec![];
         for b in &self.bodies {
             let (lo, hi) = b.world_aabb();
@@ -621,9 +621,7 @@ impl Sim {
         let st = self.stream.as_ref().unwrap();
         let wanted: Vec<(i32, i32)> = bodies.iter().copied().filter(|k| !st.columns.contains_key(k)).collect();
         self.load_columns(wanted);
-        if self.support_rev >= 6 {
-            self.ensure_body_rows();
-        }
+        self.ensure_body_rows();
         // A cold cache can otherwise serialize a full tick of terrain
         // generation on the player thread. Keep installation in focus order.
         let st = self.stream.as_mut().unwrap();
@@ -744,10 +742,11 @@ mod tests {
     use super::*;
     use crate::sim::Command;
     use crate::world::{EditShape, AIR};
+    use crate::RES;
     use glam::Vec3;
 
     fn landscape() -> GenParams {
-        GenParams::default()
+        GenParams { chunks: IVec3::new(40, 80, 80), ..Default::default() }
     }
 
     #[test]
@@ -795,8 +794,8 @@ mod tests {
         let p = landscape();
         let far = FarLand::new(&p).expect("far land");
         let (cx, cz) = (p.chunks.x + 3, -2);
-        let whole = far.column(0, cx, cz, 0..12);
-        for y in 0..12 {
+        let whole = far.column(0, cx, cz, 0..80);
+        for y in 0..80 {
             let one = far.column(0, cx, cz, y..y + 1).pop().flatten();
             let same = match (&whole[y as usize], &one) {
                 (None, None) => true,
@@ -813,27 +812,29 @@ mod tests {
         let mut sim = Sim::new(crate::gen::generate_world(&p));
         sim.set_terrain(&p);
         let size = p.size();
-        let out = IVec3::new(size.x + 100, 0, size.z / 2);
+        let out = IVec3::new(size.x + 80 * RES, 0, size.z / 2);
         sim.submit(Command::Focus { at: out });
-        for _ in 0..400 {
+        // a square of 48 m, 10 m of it a second
+        for _ in 0..330 {
             sim.step();
         }
+        assert!(sim.stream.as_ref().unwrap().pending.is_empty(), "all of the land round the focus is loaded");
         let col = out.div_euclid(IVec3::splat(CHUNK));
         assert!(sim.stream.as_ref().unwrap().columns.contains_key(&(col.x, col.z)), "the land round the focus is loaded");
         // dig a hole there, at the ground
-        let ground = (0..2000).rev().find(|&y| crate::material::blocks_ray(sim.world.material(IVec3::new(out.x, y, out.z)))).expect("ground");
+        let ground = (0..p.size().y).rev().find(|&y| crate::material::blocks_ray(sim.world.material(IVec3::new(out.x, y, out.z)))).expect("ground");
         let water0 = sim.water.total;
         sim.submit(Command::Edit { op_id: 1, shape: EditShape::Sphere { center: IVec3::new(out.x, ground, out.z), radius: 3.0 }, material: AIR });
         sim.step();
         assert_eq!(sim.world.material(IVec3::new(out.x, ground, out.z)), AIR, "dug out of the far land");
         // walk away: the dug column stays, the rest goes
-        sim.submit(Command::Focus { at: IVec3::new(size.x / 2, 0, size.z / 2) });
-        for _ in 0..200 {
+        sim.submit(Command::Focus { at: out - IVec3::X * 600 * RES });
+        for _ in 0..330 {
             sim.step();
         }
         let st = sim.stream.as_ref().unwrap();
         assert!(st.columns.contains_key(&(col.x, col.z)), "changed land is kept");
-        let untouched = (col.x + 4, col.z + 4);
+        let untouched = (col.x + RES, col.z + RES);
         assert!(!st.columns.contains_key(&untouched), "untouched land is let go");
         assert!(!sim.world.is_loaded(IVec3::new(untouched.0, 0, untouched.1) * CHUNK + IVec3::new(0, ground, 0)));
         assert_eq!(sim.world.material(IVec3::new(out.x, ground, out.z)), AIR);
@@ -846,7 +847,7 @@ mod tests {
     fn a_save_keeps_the_land_past_the_box() {
         let p = landscape();
         let size = p.size();
-        let out = IVec3::new(size.x + 60, 0, -50);
+        let out = IVec3::new(size.x + 60 * RES, 0, -50 * RES);
         let run = |sim: &mut Sim, ticks: u64| {
             for _ in 0..ticks {
                 sim.step();
@@ -856,9 +857,9 @@ mod tests {
         sim.set_terrain(&p);
         sim.submit(Command::Focus { at: out });
         run(&mut sim, 300);
-        let ground = (0..2000).rev().find(|&y| crate::material::blocks_ray(sim.world.material(IVec3::new(out.x, y, out.z)))).expect("ground");
+        let ground = (0..p.size().y).rev().find(|&y| crate::material::blocks_ray(sim.world.material(IVec3::new(out.x, y, out.z)))).expect("ground");
         sim.submit(Command::Edit { op_id: 1, shape: EditShape::Sphere { center: IVec3::new(out.x, ground, out.z), radius: 6.0 }, material: AIR });
-        sim.submit(Command::Focus { at: out + IVec3::new(80, 0, 0) });
+        sim.submit(Command::Focus { at: out + IVec3::new(80 * RES, 0, 0) });
         run(&mut sim, 5);
         let bytes = crate::save::write_checkpoint(&sim, &p);
         let (mut back, _) = crate::save::read_checkpoint(&bytes).expect("loads");
@@ -896,7 +897,7 @@ mod tests {
         let p = landscape();
         let mut sim = Sim::new(crate::gen::generate_world(&p));
         sim.set_terrain(&p);
-        let out = IVec3::new(p.size().x + 60, 0, -50);
+        let out = IVec3::new(p.size().x + 60 * RES, 0, -50 * RES);
         sim.submit(Command::Focus { at: out });
         for _ in 0..300 {
             sim.step();
@@ -905,7 +906,7 @@ mod tests {
         let top = sim.stream.as_ref().unwrap().band(c.x, c.z).unwrap().1 * CHUNK;
         let at = IVec3::new(out.x, top + 40, out.z);
         assert!(!sim.world.is_loaded(at));
-        assert!(!crate::player::box_collides(&sim.world, at.as_vec3(), at.as_vec3() + Vec3::new(6.0, 18.0, 6.0)), "nothing in the way up there");
+        assert!(!crate::player::box_collides(&sim.world, at.as_vec3(), at.as_vec3() + crate::scene::dmf(6.0, 18.0, 6.0)), "nothing in the way up there");
         assert!(crate::player::box_collides(&sim.world, at.as_vec3() + Vec3::X * 1e5, at.as_vec3() + Vec3::X * 1e5 + 6.0), "land that is not there yet stops");
         // a beam across the border of two columns, half over each
         let x = (c.x + 1) * CHUNK - 10;

@@ -12,7 +12,7 @@ pub(crate) type Bits = [u64; 8];
 
 // Planes to compare, up and down the grain.
 fn levels(step: i32) -> impl Iterator<Item = i32> {
-    let r = crate::res();
+    let r = crate::RES;
     (-3 * r..=3 * r).step_by(step as usize)
 }
 
@@ -197,7 +197,7 @@ impl<F: Fn(IVec3) -> Bits> Frame<F> {
             return solid((0, 0)).then_some((0, 0));
         }
         let step = |t: i32| ((2 * da * t + long).div_euclid(2 * long), (2 * db * t + long).div_euclid(2 * long));
-        let far = 8 * crate::res();
+        let far = 8 * crate::RES;
         if solid((0, 0)) {
             let back = (1..=far).find(|&t| !solid(step(-t))).unwrap_or(1);
             Some(step(1 - back))
@@ -279,7 +279,7 @@ impl<F: Fn(IVec3) -> Bits> Frame<F> {
         let outline = Section { entry: best.entry, wood: best.wood.clone(), count: best.count };
         let order = std::cell::OnceCell::new();
         let [_, ka, kb] = self.timber.axes;
-        for along in levels((crate::res() / 4).max(1)) {
+        for along in levels(crate::RES / 4) {
             let known = sections.iter().position(|s| s.0 == along);
             let mut more = vec![0; outline.wood.len()];
             for (i, &o) in outline.wood.iter().enumerate().filter(|w| *w.1 != 0) {
@@ -309,7 +309,7 @@ impl<F: Fn(IVec3) -> Bits> Frame<F> {
 // Sample neighbouring chords in the piece's own coordinates so a notch
 // or a ridge of bark cannot decide the grain on its own.
 fn grain_axis(solid: impl Fn(IVec3) -> bool, at: IVec3) -> usize {
-    let r = crate::res();
+    let r = crate::RES;
     let limit = FELL_DM * r;
     (0..3)
         .max_by_key(|&k| {
@@ -363,7 +363,7 @@ pub(crate) fn blow(
     if dir == IVec3::ZERO || dir.abs().max_element() > 1024 || !solid(at) {
         return (vec![], None);
     }
-    let r = crate::res();
+    let r = crate::RES;
     let k = grain_axis(solid, at);
     // End-on hits have no projected direction. Give the wedge a
     // deterministic transverse direction instead of zero pressure.
@@ -452,7 +452,7 @@ pub(crate) fn blow(
         if c == 0 || flat > depth {
             return flat <= depth;
         }
-        let rough = 1. + 0.22 * grain(3 * c + 7 * (ga + a), 3 * c + 7 * (gb + b), (4 * r).max(3)) as f32 / 128.;
+        let rough = 1. + 0.22 * grain(3 * c + 7 * (ga + a), 3 * c + 7 * (gb + b), 4 * r) as f32 / 128.;
         flat + c.abs() as f32 * if c > 0 { 1.05 } else { 2.1 } * rough <= depth
     };
     let mut gone = vec![];
@@ -490,7 +490,7 @@ pub(crate) fn blow(
         }
         for (way, most) in [(1, (0.62 * back).min(2.4 * r as f32)), (-1, (0.45 * back).min(1.7 * r as f32))] {
             let Some(skin) = (1..=most as i32).find(|&c| !frame.timber.open(a, b, along + way * c)) else { continue };
-            let flake = skin + (r / 2).max(1);
+            let flake = skin + r / 2;
             chips.extend((skin..=(most as i32).min(flake)).map(|c| (a, b, along + way * c)).filter(|&(a, b, c)| frame.timber.solid(a, b, c)));
         }
     }
@@ -515,7 +515,7 @@ pub(crate) fn blow(
             let hi = (1..=reach).find(|&c| !open(c)).map_or(reach, |c| c - 1);
             (lo, hi)
         } else {
-            let h = (0.35 + 1.25 * fibre(a, b, r) + 0.95 * fibre(a, b, (r / 3).max(1))) * r as f32;
+            let h = (0.35 + 1.25 * fibre(a, b, r) + 0.95 * fibre(a, b, r / 3)) * r as f32;
             let lo = h.round() as i32;
             (lo, lo + gap.max(1) - 1)
         };
@@ -575,7 +575,7 @@ pub(super) fn standing(world: &World, at: IVec3, dir: IVec3, bite: i32) -> (Writ
     };
     let wood = |m| timber(m) && (m == PLANKS) == (start == PLANKS);
     let bits = |b: IVec3| world.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
-    let (gone, broke) = blow(&|p| wood(get(p)), bits, at, dir, bite, crate::res() / 2);
+    let (gone, broke) = blow(&|p| wood(get(p)), bits, at, dir, bite, crate::RES / 2);
     let bare = skin(&gone, &get);
     (gone.into_iter().map(|p| (p, AIR)).chain(bare.into_iter().map(|p| (p, HEARTWOOD))).collect(), broke.map(|b| b.0))
 }
@@ -584,34 +584,43 @@ pub(super) fn standing(world: &World, at: IVec3, dir: IVec3, bite: i32) -> (Writ
 mod tests {
     use super::*;
     use crate::body::VoxelBody;
-    use crate::sim::{parse_replay, write_replay, Command, Sim};
-    use glam::{Quat, Vec3};
+    use crate::replay::{parse_replay, write_replay};
+    use crate::scene::{dm, dmf};
+    use crate::sim::{Command, Sim};
+    use crate::RES;
+    use glam::Quat;
 
+    /// A round trunk of `radius` dm, 5 m tall, on a dirt floor.
     fn trunk(radius: i32) -> World {
-        let mut w = World::with_chunks(IVec3::new(3, 3, 3));
-        w.fill_box(IVec3::ZERO, IVec3::new(96, 10, 96), DIRT);
-        for z in -radius..=radius {
-            for x in -radius..=radius {
-                if x * x + z * z <= radius * radius {
-                    let p = IVec3::new(48 + x, 10, 48 + z);
-                    w.fill_box(p, p.with_y(60) + IVec3::new(1, 0, 1), LOG);
-                }
-            }
+        let mut w = World::with_chunks(dm(3, 3, 3));
+        w.fill_box(IVec3::ZERO, dm(96, 10, 96), DIRT);
+        let r = radius * RES;
+        for z in -r..=r {
+            let half = ((r * r - z * z) as f32).sqrt() as i32;
+            let p = dm(48, 10, 48) + IVec3::new(-half, 0, z);
+            w.fill_box(p, p + IVec3::new(2 * half + 1, 50 * RES, 1), LOG);
         }
         w
     }
 
     // Swing at the first wood on a fixed line until the trunk comes loose.
+    // `y` and `bite` in dm.
     fn fell(sim: &mut Sim, y: i32, bite: i32) -> usize {
         for n in 1..60_u64 {
             // The blade also catches what stands beside the line.
-            let near = [0, 1, -1, 2, -2, 3, -3, 4, -4, 6, -6, 8, -8].into_iter().flat_map(|z| (20..80).map(move |x| IVec3::new(x, y, 48 + z)));
+            let beside = (0..=16 * RES).map(|i| if i % 2 == 0 { i / 2 } else { -(i + 1) / 2 });
+            let near = beside.flat_map(|z| (20 * RES..80 * RES).map(move |x| IVec3::new(x, y * RES, 48 * RES + z)));
             let Some(at) = near.into_iter().find(|&p| matches!(sim.world.material(p), LOG | HEARTWOOD)) else { return n as usize - 1 };
-            sim.submit(Command::Stroke { op_id: n, at, radius: bite, mode: Stroke::Hew { dir: IVec3::new(60, -14, 9) } });
+            sim.submit(Command::Stroke { op_id: n, at, radius: bite * RES, mode: Stroke::Hew { dir: IVec3::new(60, -14, 9) } });
             for _ in 0..12 {
                 sim.step();
             }
-            if !sim.bodies.is_empty() {
+            // (a thick trunk is searched over several ticks)
+            while !sim.support_jobs().is_empty() {
+                sim.step();
+            }
+            // (a wedge that drops out of the notch does not count)
+            if sim.world.material(dm(48, 55, 48)) == AIR {
                 return n as usize;
             }
         }
@@ -625,9 +634,9 @@ mod tests {
             let mut sim = Sim::new(trunk(radius));
             let total = sim.world.material_counts()[&LOG];
             counts.push(fell(&mut sim, 22, 3));
-            let b = &sim.bodies[0];
-            assert!(b.solid as u64 > total / 2, "the upper trunk must fall whole");
-            assert!(timber(sim.world.material(IVec3::new(48, 14, 48))), "the stump stays");
+            let largest = sim.bodies.iter().map(|b| b.solid as u64).max().unwrap();
+            assert!(largest > total / 2, "the upper trunk must fall whole");
+            assert!(timber(sim.world.material(dm(48, 14, 48))), "the stump stays");
         }
         assert!((4..=12).contains(&counts[0]), "{counts:?}");
         assert!(counts[2] > counts[0], "{counts:?}");
@@ -673,9 +682,9 @@ mod tests {
         let wood = |m| timber(m);
         for dir in [IVec3::Z, IVec3::new(0, -63, 1), -IVec3::Y] {
             let bits = |b: IVec3| w.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
-            let (gone, _) = blow(&|p| wood(w.material(p)), bits, IVec3::new(48, 30, 41), dir, 3, 1);
+            let (gone, _) = blow(&|p| wood(w.material(p)), bits, dm(48, 30, 41), dir, 3 * RES, RES);
             assert!(!gone.is_empty());
-            assert!(gone.iter().all(|p| (p.y - 30).abs() <= 5));
+            assert!(gone.iter().all(|p| (p.y - 30 * RES).abs() <= 5 * RES));
         }
     }
 
@@ -684,10 +693,10 @@ mod tests {
     fn any_bite_stays_in_the_bricks_read() {
         let w = trunk(12);
         let wood = |m| timber(m);
-        for bite in [1, 2, 7, 25, 100] {
+        for bite in [1, 2, 7, 25, 100].map(|b| b * RES) {
             for dir in [IVec3::X, IVec3::new(3, -9, 2), IVec3::new(0, 1, 0), IVec3::new(-7, 1, 7)] {
                 let bits = |b: IVec3| w.brick(b).map_or([0; 8], |b| b.bits_where(&wood));
-                let (gone, _) = blow(&|p| wood(w.material(p)), bits, IVec3::new(48, 30, 48), dir, bite, 2);
+                let (gone, _) = blow(&|p| wood(w.material(p)), bits, dm(48, 30, 48), dir, bite, 2 * RES);
                 assert!(gone.iter().all(|&p| wood(w.material(p))));
             }
         }
@@ -697,7 +706,7 @@ mod tests {
     fn a_break_leaves_an_uneven_stump() {
         let mut sim = Sim::new(trunk(7));
         fell(&mut sim, 24, 4);
-        let top = |x: i32, z: i32| (10..70).rev().find(|&y| timber(sim.world.material(IVec3::new(x, y, z))));
+        let top = |x: i32, z: i32| (10 * RES..60 * RES).rev().find(|&y| timber(sim.world.material(IVec3::new(x * RES, y, z * RES))));
         let tops: FastSet<i32> = (41..=55).flat_map(|x| (41..=55).map(move |z| (x, z))).filter_map(|(x, z)| top(x, z)).collect();
         assert!(tops.len() >= 3, "{tops:?}");
     }
@@ -705,7 +714,7 @@ mod tests {
     #[test]
     fn a_blow_spares_the_ground_and_the_next_tree() {
         let mut w = trunk(3);
-        w.fill_box(IVec3::new(53, 10, 44), IVec3::new(58, 60, 52), PLANKS);
+        w.fill_box(dm(53, 10, 44), dm(58, 60, 52), PLANKS);
         let before = w.material_counts();
         let mut sim = Sim::new(w);
         fell(&mut sim, 12, 5);
@@ -716,19 +725,16 @@ mod tests {
 
     #[test]
     fn a_hull_is_holed_before_it_breaks_and_the_log_replays() {
-        let mut cells = vec![];
-        for x in 0..26 {
-            for z in 0..14 {
-                for y in 0..6 {
-                    if y < 2 || z == 0 || z == 13 {
-                        cells.push((IVec3::new(x, y, z), if y < 2 { PLANKS } else { LOG }));
-                    }
-                }
-            }
+        // a trough 2.6 m long: a floor of planks between two sides of logs
+        let mut hull = crate::prefab::Prefab::new(dm(26, 6, 14));
+        hull.fill_box(IVec3::ZERO, dm(26, 2, 14), PLANKS);
+        for z in [0, 13] {
+            hull.fill_box(dm(0, 2, z), dm(26, 6, z + 1), LOG);
         }
+        let cells = hull.cells_at(IVec3::ZERO);
         let run = |commands: Option<Vec<_>>| {
             let mut sim = Sim::new(trunk(1));
-            sim.spawn_body(VoxelBody::from_local(0, IVec3::new(26, 6, 14), &cells, Vec3::new(10., 12., 10.), Quat::IDENTITY));
+            sim.spawn_body(VoxelBody::from_local(0, hull.size, &cells, dmf(10., 12., 10.), Quat::IDENTITY));
             let replay = commands.is_some();
             for c in commands.into_iter().flatten() {
                 sim.submit_timed(c);
@@ -737,9 +743,9 @@ mod tests {
             for _ in 0..30 {
                 if !replay && sim.bodies.len() == 1 {
                     let b = &sim.bodies[0];
-                    let hit = (0..14).flat_map(|z| [5, 4, 3, 2, 1, 0].map(|y| IVec3::new(12, y, z))).find(|&p| b.get(p) != AIR);
+                    let hit = (0..14 * RES).flat_map(|z| (0..6).rev().map(move |y| IVec3::new(12 * RES, y * RES, z))).find(|&p| b.get(p) != AIR);
                     if let Some(local) = hit {
-                        sim.submit(Command::Hew { body: 1, local, dir: IVec3::new(0, -20, 60), bite: 3 });
+                        sim.submit(Command::Hew { body: 1, local, dir: IVec3::new(0, -20, 60), bite: 3 * RES });
                         blows += 1;
                     }
                 }
@@ -759,12 +765,13 @@ mod tests {
     fn a_hole_through_the_middle_does_not_count_as_a_break() {
         let mut w = trunk(12);
         // Two sound webs stand beside an opened notch with a loose sliver.
-        w.fill_box(IVec3::new(0, 29, 42), IVec3::new(96, 32, 55), AIR);
-        w.fill_box(IVec3::new(47, 29, 48), IVec3::new(48, 32, 49), LOG);
-        let (writes, broke) = standing(&w, IVec3::new(47, 30, 48), IVec3::new(64, -10, 0), 3);
+        w.fill_box(dm(0, 29, 42), dm(96, 32, 55), AIR);
+        w.fill_box(dm(47, 29, 48), dm(48, 32, 49), LOG);
+        let (writes, broke) = standing(&w, dm(47, 30, 48), IVec3::new(64, -10, 0), 3 * RES);
         assert!(broke.is_none() && !writes.is_empty());
         let mut w = trunk(12);
-        w.fill_box(IVec3::new(0, 29, 37), IVec3::new(96, 32, 96), AIR);
-        assert!(standing(&w, IVec3::new(48, 30, 36), IVec3::new(64, -10, 0), 3).1.is_some());
+        // all but a sliver half a decimetre thick
+        w.fill_box(dm(0, 29, 36) + IVec3::Z * 4, dm(96, 32, 96), AIR);
+        assert!(standing(&w, dm(48, 30, 36), IVec3::new(64, -10, 0), 3 * RES).1.is_some());
     }
 }

@@ -3,13 +3,13 @@
 # A recipe colours one material (or several, comma separated) by its key in
 # the material catalog. Use cell for discrete colour, surface for a
 # continuous material sample at the ray hit, and face for its local normal.
-# Both coordinates stay attached to moving bodies. Sizes take units (m, cm, mm) and stay the same
-# physical size at every voxel size. The demo reloads this file when it
+# Both coordinates stay attached to moving bodies. Sizes take units (m, cm, mm).
+# The demo reloads this file when it
 # changes; a mistake is reported with its line and the last good version
 # stays on screen. Materials without a recipe keep their catalog colour.
 #
-# Inputs: cell (world cell centre), normal, base (catalog colour), time (s),
-# res (cells per 10 cm). noise(p, size) gives blobs about size across.
+# Inputs: cell (world cell centre), normal, base (catalog colour), time (s).
+# noise(p, size) gives blobs about size across.
 # See papinvox_render::looks for all the functions.
 
 gradient stone_g = 0 #2f2d30, 0.25 #5a5757, 0.5 #8b867e, 0.75 #b5ac9a, 1 #ddd2ba

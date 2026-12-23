@@ -230,7 +230,8 @@ pub(super) fn sweep(patch: &Patch<'_>, at: IVec3, r: i32, to: IVec3, cut: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::{parse_replay, write_replay, Command, Sim};
+    use crate::replay::{parse_replay, write_replay};
+    use crate::sim::{Command, Sim};
 
     fn cliff() -> World {
         let mut w = World::with_chunks(IVec3::new(3, 3, 3));

@@ -9,7 +9,7 @@ struct Blueprint {
     params: vec4<u32>,
     parts: array<Part, 64>,
 };
-@group(0) @binding(10) var<uniform> plan: Blueprint;
+@group(0) @binding(42) var<uniform> plan: Blueprint;
 
 @vertex
 fn vs_plan(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -43,7 +43,6 @@ fn fs_plan(@builtin(position) px: vec4<f32>) -> @location(0) vec4<f32> {
     if (dist >= 1e8) { discard; }
     let elem = plan.parts[id];
     let mat = u32(elem.lo.w);
-    let dm = f32(plan.params.z);
     let pos = dir * dist - elem.lo.xyz;
     let edge = min(pos,elem.hi.xyz - elem.lo.xyz - pos);
     let span = max(0.2, dist / plan.forward.w) * max(1.0, size.y / 850.0);
@@ -87,7 +86,7 @@ fn fs_plan(@builtin(position) px: vec4<f32>) -> @location(0) vec4<f32> {
         // Keep the preview legible in shadow. A shallow wash in cut
         // marks reads at a distance without a second ray march.
         if (look_raised(mat)) {
-            color *= 1.0 - 0.31 * smoothstep(0.02,0.23,look_relief(mat,cell,face,fp) / dm);
+            color *= 1.0 - 0.31 * smoothstep(0.02,0.23,look_relief(mat,cell,face,fp) / DM);
         }
     }
     let light = 0.63 + 0.29 * max(face.y,0.0) + 0.43 * max(dot(face,P.sun_dir.xyz),0.0);

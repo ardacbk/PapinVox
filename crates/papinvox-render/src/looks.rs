@@ -26,10 +26,10 @@
 //! lines above it.
 //!
 //! Values are `f32` or `vec3`; a number may carry a unit (`m`, `cm`, `mm`
-//! become cells at the current voxel size). Inputs: `cell` (cell centre,
+//! become cells). Inputs: `cell` (cell centre,
 //! world cells, fixed to the material when a part breaks off), `normal`,
 //! `surface` (hit point in the material frame), `face` (local face normal),
-//! `base`, `time` (s), `res` (cells per 10 cm). Functions: `noise(p, size)` (blobs about
+//! `base`, `time` (s). Functions: `noise(p, size)` (blobs about
 //! `size` across, with finer detail; the volume repeats every 4 × size, at
 //! an angle to the grid so the repeat does not line up with it),
 //! `chips(p, size)` (a random value per angular fragment, never repeating),
@@ -104,7 +104,7 @@ fn srgb_to_linear(c: u8) -> f32 {
     (c as f32 / 255.0).powf(2.2)
 }
 
-fn lex(src: &str, res: i32) -> R<Vec<Token>> {
+fn lex(src: &str) -> R<Vec<Token>> {
     let mut out = vec![];
     for (li, line) in src.lines().enumerate() {
         let chars: Vec<char> = line.chars().collect();
@@ -135,7 +135,7 @@ fn lex(src: &str, res: i32) -> R<Vec<Token>> {
                     i += 1;
                 }
                 let unit: String = chars[ustart..i].iter().collect();
-                let cells_per_m = 10.0 * res as f64;
+                let cells_per_m = 10.0 * papinvox_core::RES as f64;
                 v *= match unit.as_str() {
                     "" => 1.0,
                     "m" => cells_per_m,
@@ -359,7 +359,6 @@ impl Parser {
                         self.uses_time = true;
                         Val { code: "P.sun_dir.w".into(), ty: Ty::F }
                     }
-                    "res" => Val { code: "f32(P.resolution.w)".into(), ty: Ty::F },
                     "pi" => Val { code: "3.14159265".into(), ty: Ty::F },
                     _ => return Err(LookError { line, col, msg: format!("unknown name '{name}'") }),
                 };
@@ -507,10 +506,156 @@ fn hex_srgb(c: [f32; 3]) -> [u8; 4] {
     [enc(c[0]), enc(c[1]), enc(c[2]), 255]
 }
 
-/// Compile a recipe file. `keys` maps material keys to ids; `res` turns
-/// length units into cells.
-pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
-    let toks = lex(src, res)?;
+/// Names a `let` cannot take.
+const TAKEN: [&str; 11] = ["cell", "surface", "face", "normal", "base", "time", "pi", "albedo", "emission", "gloss", "relief"];
+
+/// One `look` block, compiled.
+struct Recipe {
+    ids: Vec<u16>,
+    /// The case of `look_eval`.
+    body: String,
+    /// The case of `look_relief`, when it sets a relief.
+    relief: Option<String>,
+    uses_time: bool,
+    /// Its depth changes with time.
+    relief_live: bool,
+}
+
+impl Parser {
+    /// The token before this one was not what belongs there.
+    fn err_before<T>(&mut self, msg: &str) -> R<T> {
+        self.at -= 1;
+        self.err(msg)
+    }
+
+    fn skip_newlines(&mut self) {
+        while *self.peek() == Tok::Newline {
+            self.at += 1;
+        }
+    }
+
+    /// The stops of a gradient, after its name.
+    fn stops(&mut self) -> R<Vec<(f32, [f32; 3])>> {
+        self.expect('=')?;
+        let mut stops: Vec<(f32, [f32; 3])> = vec![];
+        loop {
+            self.skip_newlines();
+            let Tok::Num(at) = self.next() else { return self.err_before("expected a stop position (0..1)") };
+            let Tok::Color(colour) = self.next() else { return self.err_before("expected a colour like #a0c060") };
+            let at = at as f32;
+            if stops.last().is_some_and(|s| s.0 > at) || !(0.0..=1.0).contains(&at) {
+                return self.err_before("stop positions must rise from 0 to 1");
+            }
+            stops.push((at, colour));
+            if !self.eat(',') {
+                return Ok(stops);
+            }
+        }
+    }
+
+    /// The materials a look is for.
+    fn look_ids(&mut self, keys: &HashMap<&str, u16>, has_look: &[bool]) -> R<Vec<u16>> {
+        let mut ids = vec![];
+        loop {
+            let (line, col) = self.here();
+            let key = self.ident()?;
+            let id = *keys.get(key.as_str()).ok_or(LookError { line, col, msg: format!("no material '{key}'") })?;
+            if has_look[id as usize] || ids.contains(&id) {
+                return Err(LookError { line, col, msg: format!("material '{key}' has a look already") });
+            }
+            ids.push(id);
+            if !self.eat(',') {
+                return Ok(ids);
+            }
+        }
+    }
+
+    /// The lines of a look, after its materials.
+    fn look(&mut self, ids: Vec<u16>) -> R<Recipe> {
+        self.skip_newlines();
+        self.expect('{')?;
+        self.locals.clear();
+        self.shards.clear();
+        self.uses_time = false;
+        let mut recipe = Recipe { ids, body: String::new(), relief: None, uses_time: false, relief_live: false };
+        loop {
+            self.skip_lines();
+            if self.eat('}') {
+                recipe.uses_time = self.uses_time;
+                return Ok(recipe);
+            }
+            self.assignment(&mut recipe)?;
+        }
+    }
+
+    /// `let name = …`, a new value for such a name, or one of the outputs.
+    fn assignment(&mut self, recipe: &mut Recipe) -> R<()> {
+        let (line, col) = self.here();
+        let word = self.ident()?;
+        let (name, new) = if word == "let" { (self.ident()?, true) } else { (word, false) };
+        self.expect('=')?;
+        let v = self.expr()?;
+        recipe.body += &std::mem::take(&mut self.before);
+        if !matches!(self.peek(), Tok::Newline | Tok::Sym(';') | Tok::Sym('}')) {
+            return self.err("expected the end of the line");
+        }
+        let fail = |msg: String| Err(LookError { line, col, msg });
+        let known = self.locals.get(&name).cloned();
+        let (target, code) = match (name.as_str(), known) {
+            (taken, _) if new && TAKEN.contains(&taken) => return fail(format!("'{name}' is taken")),
+            ("albedo" | "emission", _) => {
+                // later lines may read what was set
+                let target = format!("o.{name}");
+                self.locals.insert(name, (Ty::V, target.clone()));
+                (target, splat(&v))
+            }
+            ("gloss" | "relief", _) if v.ty != Ty::F => {
+                return fail(if name == "gloss" { "gloss must be a number (0 dull .. 1 polished)" } else { "relief must be a number (a depth)" }.into());
+            }
+            ("gloss", _) => ("o.gloss".into(), v.code),
+            ("relief", _) => {
+                if recipe.relief.is_some() {
+                    return fail("relief is set already".into());
+                }
+                // the marching needs the depth alone: only the lines above
+                // go into its function
+                recipe.relief_live = self.uses_time;
+                recipe.relief = Some(format!("{}            return {};\n", recipe.body, v.code));
+                return Ok(());
+            }
+            (_, Some((ty, _))) if ty != v.ty => return fail(format!("'{name}' changes type")),
+            (_, Some((_, target))) => (target, v.code),
+            (_, None) if new => {
+                let target = format!("l_{name}");
+                recipe.body += &format!("            var {target}: {};\n", if v.ty == Ty::F { "f32" } else { "vec3<f32>" });
+                self.locals.insert(name, (v.ty, target.clone()));
+                (target, v.code)
+            }
+            _ => return fail(format!("only 'albedo', 'emission', 'gloss', 'relief' or 'let name' can be set, not '{name}'")),
+        };
+        recipe.body += &format!("            {target} = {code};\n");
+        self.reassigned(&target);
+        Ok(())
+    }
+}
+
+/// The colour at `s` (0..1) between the stops of a gradient.
+fn between(stops: &[(f32, [f32; 3])], s: f32) -> [f32; 3] {
+    let k = stops.partition_point(|stop| stop.0 < s);
+    if k == 0 {
+        return stops[0].1;
+    }
+    if k == stops.len() {
+        return stops[k - 1].1;
+    }
+    let ((s0, a), (s1, b)) = (stops[k - 1], stops[k]);
+    let t = (s - s0) / (s1 - s0);
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// Compile a recipe file. `keys` maps material keys to ids.
+pub fn compile(src: &str, keys: &[(&str, u16)]) -> R<Looks> {
+    let toks = lex(src)?;
     let key_id: HashMap<&str, u16> = keys.iter().copied().collect();
     let max_id = keys.iter().map(|k| k.1 as usize).max().unwrap_or(0);
     let mut lut = vec![[0u8, 0, 0, 255]; LUT_ROWS * LUT_WIDTH];
@@ -526,185 +671,42 @@ pub fn compile(src: &str, keys: &[(&str, u16)], res: i32) -> R<Looks> {
     loop {
         p.skip_lines();
         let (line, col) = p.here();
-        let word = match p.next() {
+        let fail = |msg: String| Err(LookError { line, col, msg });
+        match p.next() {
             Tok::Eof => break,
-            Tok::Ident(w) => w,
-            _ => return Err(LookError { line, col, msg: "expected 'gradient' or 'look'".into() }),
-        };
-        match word.as_str() {
-            "gradient" => {
+            Tok::Ident(word) if word == "gradient" => {
                 let name = p.ident()?;
-                if p.gradients.contains_key(&name) {
-                    return Err(LookError { line, col, msg: format!("gradient '{name}' defined twice") });
-                }
-                if p.gradients.len() == LUT_ROWS {
-                    return Err(LookError { line, col, msg: format!("at most {LUT_ROWS} gradients") });
-                }
-                p.expect('=')?;
-                let mut stops: Vec<(f32, [f32; 3])> = vec![];
-                loop {
-                    while *p.peek() == Tok::Newline {
-                        p.at += 1;
-                    }
-                    let at = match p.next() {
-                        Tok::Num(v) => v as f32,
-                        _ => {
-                            p.at -= 1;
-                            return p.err("expected a stop position (0..1)");
-                        }
-                    };
-                    let c = match p.next() {
-                        Tok::Color(c) => c,
-                        _ => {
-                            p.at -= 1;
-                            return p.err("expected a colour like #a0c060");
-                        }
-                    };
-                    if stops.last().is_some_and(|s| s.0 > at) || !(0.0..=1.0).contains(&at) {
-                        p.at -= 1;
-                        return p.err("stop positions must rise from 0 to 1");
-                    }
-                    stops.push((at, c));
-                    if !p.eat(',') {
-                        break;
-                    }
-                }
                 let row = p.gradients.len();
-                for x in 0..LUT_WIDTH {
-                    let s = x as f32 / (LUT_WIDTH - 1) as f32;
-                    let k = stops.iter().position(|st| st.0 >= s).unwrap_or(stops.len());
-                    let c = if k == 0 {
-                        stops[0].1
-                    } else if k == stops.len() {
-                        stops[k - 1].1
-                    } else {
-                        let (a, b) = (stops[k - 1], stops[k]);
-                        let t = if b.0 > a.0 { (s - a.0) / (b.0 - a.0) } else { 1.0 };
-                        [0, 1, 2].map(|i| a.1[i] + (b.1[i] - a.1[i]) * t)
-                    };
-                    lut[row * LUT_WIDTH + x] = hex_srgb(c);
+                if p.gradients.contains_key(&name) {
+                    return fail(format!("gradient '{name}' defined twice"));
+                }
+                if row == LUT_ROWS {
+                    return fail(format!("at most {LUT_ROWS} gradients"));
+                }
+                let stops = p.stops()?;
+                for (x, texel) in lut[row * LUT_WIDTH..][..LUT_WIDTH].iter_mut().enumerate() {
+                    *texel = hex_srgb(between(&stops, x as f32 / (LUT_WIDTH - 1) as f32));
                 }
                 p.gradients.insert(name, row);
             }
-            "look" => {
-                let mut ids = vec![];
-                loop {
-                    let (kl, kc) = p.here();
-                    let key = p.ident()?;
-                    let id = *key_id.get(key.as_str()).ok_or(LookError { line: kl, col: kc, msg: format!("no material '{key}'") })?;
-                    if has_look[id as usize] || ids.contains(&id) {
-                        return Err(LookError { line: kl, col: kc, msg: format!("material '{key}' has a look already") });
-                    }
-                    ids.push(id);
-                    if !p.eat(',') {
-                        break;
-                    }
-                }
-                while *p.peek() == Tok::Newline {
-                    p.at += 1;
-                }
-                p.expect('{')?;
-                p.locals.clear();
-                p.uses_time = false;
-                p.shards.clear();
-                let mut body = String::new();
-                let mut relief = None;
-                loop {
-                    p.skip_lines();
-                    if p.eat('}') {
-                        break;
-                    }
-                    let (sl, sc) = p.here();
-                    let w = p.ident()?;
-                    let (target, local) = if w == "let" { (p.ident()?, true) } else { (w, false) };
-                    p.expect('=')?;
-                    let v = p.expr()?;
-                    body += &std::mem::take(&mut p.before);
-                    if !matches!(p.peek(), Tok::Newline | Tok::Sym(';') | Tok::Sym('}')) {
-                        return p.err("expected the end of the line");
-                    }
-                    let at = |msg: String| LookError { line: sl, col: sc, msg };
-                    if local {
-                        if matches!(
-                            target.as_str(),
-                            "cell" | "surface" | "face" | "normal" | "base" | "time" | "res" | "pi" | "albedo" | "emission" | "gloss" | "relief"
-                        ) {
-                            return Err(at(format!("'{target}' is taken")));
-                        }
-                        let ty_name = if v.ty == Ty::F { "f32" } else { "vec3<f32>" };
-                        match p.locals.get(&target) {
-                            None => {
-                                body += &format!(
-                                    "            var l_{target}: {ty_name} = {};
-",
-                                    v.code
-                                );
-                                p.locals.insert(target.clone(), (v.ty, format!("l_{target}")));
-                            }
-                            Some((ty, _)) if *ty == v.ty => {
-                                body += &format!(
-                                    "            l_{target} = {};
-",
-                                    v.code
-                                );
-                                p.reassigned(&format!("l_{target}"));
-                            }
-                            Some(_) => return Err(at(format!("'{target}' changes type"))),
-                        }
-                    } else if let Some((ty, code)) = p.locals.get(&target).filter(|_| target != "albedo" && target != "emission").cloned() {
-                        // a name from an earlier `let` takes a new value
-                        if ty != v.ty {
-                            return Err(at(format!("'{target}' changes type")));
-                        }
-                        body += &format!(
-                            "            {code} = {};
-",
-                            v.code
-                        );
-                        p.reassigned(&code);
-                    } else if target == "albedo" || target == "emission" {
-                        body += &format!(
-                            "            o.{target} = {};
-",
-                            splat(&v)
-                        );
-                        p.reassigned(&format!("o.{target}"));
-                        // later lines may read what was set
-                        p.locals.insert(target.clone(), (Ty::V, format!("o.{target}")));
-                    } else if target == "gloss" {
-                        if v.ty != Ty::F {
-                            return Err(at("gloss must be a number (0 dull .. 1 polished)".into()));
-                        }
-                        body += &format!("            o.gloss = {};\n", v.code);
-                        p.reassigned("o.gloss");
-                    } else if target == "relief" {
-                        if v.ty != Ty::F {
-                            return Err(at("relief must be a number (a depth)".into()));
-                        }
-                        if relief.is_some() {
-                            return Err(at("relief is set already".into()));
-                        }
-                        // the marching needs the depth alone: only the lines
-                        // above go into its function
-                        relief_live |= p.uses_time;
-                        relief = Some(format!("{body}            return {};\n", v.code));
-                    } else {
-                        return Err(at(format!("only 'albedo', 'emission', 'gloss', 'relief' or 'let name' can be set, not '{target}'")));
-                    }
-                }
-                uses_time |= p.uses_time;
-                for &id in &ids {
-                    has_look[id as usize] = true;
-                }
-                let labels: Vec<String> = ids.iter().map(|i| format!("{i}u")).collect();
-                cases += &format!("        case {}: {{\n{body}        }}\n", labels.join(", "));
-                if let Some(code) = relief {
+            Tok::Ident(word) if word == "look" => {
+                let ids = p.look_ids(&key_id, &has_look)?;
+                let recipe = p.look(ids)?;
+                uses_time |= recipe.uses_time;
+                relief_live |= recipe.relief_live;
+                let labels: Vec<String> = recipe.ids.iter().map(|i| format!("{i}u")).collect();
+                cases += &format!("        case {}: {{\n{}        }}\n", labels.join(", "), recipe.body);
+                if let Some(code) = recipe.relief {
                     reliefs += &format!("        case {}: {{\n{code}        }}\n", labels.join(", "));
                     raised.extend(labels);
                 }
+                for id in recipe.ids {
+                    has_look[id as usize] = true;
+                }
                 looks += 1;
             }
-            _ => return Err(LookError { line, col, msg: format!("expected 'gradient' or 'look', got '{word}'") }),
+            Tok::Ident(word) => return fail(format!("expected 'gradient' or 'look', got '{word}'")),
+            _ => return fail("expected 'gradient' or 'look'".into()),
         }
     }
     let wgsl = format!(
@@ -814,23 +816,21 @@ mod tests {
     #[test]
     fn default_looks_compile_and_validate() {
         use papinvox_core::material::ids;
-        for res in [1, 2, 4, 8] {
-            let l = compile(DEFAULT_LOOKS, &keys(), res).unwrap_or_else(|e| panic!("looks.txt at res {res}: {e}"));
-            assert!(l.count.0 >= 8 && l.count.1 >= 4, "{:?}", l.count);
-            for id in [ids::STONE, ids::SANDSTONE, ids::DIRT, ids::BRICK, ids::GRAVEL, ids::GRASS, ids::LOG, ids::PLANKS, ids::LEAVES_PINK, ids::SAND] {
-                assert!(l.has_look[id as usize], "missing recipe for material {id} at res {res}");
-            }
-            validate(&l.wgsl);
+        let l = compile(DEFAULT_LOOKS, &keys()).unwrap_or_else(|e| panic!("looks.txt: {e}"));
+        assert!(l.count.0 >= 8 && l.count.1 >= 4, "{:?}", l.count);
+        for id in [ids::STONE, ids::SANDSTONE, ids::DIRT, ids::BRICK, ids::GRAVEL, ids::GRASS, ids::LOG, ids::PLANKS, ids::LEAVES_PINK, ids::SAND] {
+            assert!(l.has_look[id as usize], "missing recipe for material {id}");
         }
-        let u = compile("look stone { albedo = vec3(5cm + 1m) }", &keys(), 4).unwrap();
-        assert!(u.wgsl.contains("(2.0 + 40.0)"), "{}", u.wgsl);
+        validate(&l.wgsl);
+        let u = compile("look stone { albedo = vec3(5cm + 1m) }", &keys()).unwrap();
+        assert!(u.wgsl.contains("(4.0 + 80.0)"), "{}", u.wgsl);
     }
 
     #[test]
     fn shipped_materials_keep_one_colour_per_voxel_face() {
         // Custom looks can use the exact hit position. The default palette
         // should never change within a face as the camera moves.
-        for token in lex(DEFAULT_LOOKS, 4).unwrap() {
+        for token in lex(DEFAULT_LOOKS).unwrap() {
             assert!(!matches!(token.tok, Tok::Ident(ref name) if name == "surface"), "sub-voxel sample on line {}", token.line);
         }
     }
@@ -843,7 +843,7 @@ mod tests {
                    emission = hsv(fract(cell.x / 16 + time), 0.5, 1) * max(0, sin(time * 3)) + pow(albedo, vec3(2)) * 0\n\
                    }\n\
                    look glow { relief = 2cm * hash(cell); albedo = clamp(base, 0, 1); emission = smoothstep(0, 1, base) * step(0.5, length(normal)) + rgb(dot(cell, normal) * 0, abs(-1), sqrt(exp(0))) }";
-        let l = compile(src, &keys(), 4).unwrap_or_else(|e| panic!("{e}"));
+        let l = compile(src, &keys()).unwrap_or_else(|e| panic!("{e}"));
         assert!(l.animated);
         validate(&l.wgsl);
     }
@@ -853,7 +853,6 @@ mod tests {
         let l = compile(
             "look stone, dirt { let a = hash(cell)\n relief = 2cm * a\n let b = noise(cell, 1m)\n albedo = vec3(b) }\nlook sand { albedo = base }",
             &keys(),
-            8,
         )
         .unwrap();
         validate(&l.wgsl);
@@ -861,9 +860,9 @@ mod tests {
         assert!(f.contains("l_a") && !f.contains("l_b"), "{f}");
         use papinvox_core::material::ids;
         assert!(f.contains(&format!("return id == {}u || id == {}u;", ids::STONE, ids::DIRT)), "{f}");
-        validate(&compile("look sand { albedo = base }", &keys(), 8).unwrap().wgsl);
-        assert!(compile("look stone { relief = base }", &keys(), 4).unwrap_err().msg.contains("a number"));
-        assert!(compile("look stone { relief = 1; relief = 2 }", &keys(), 4).unwrap_err().msg.contains("already"));
+        validate(&compile("look sand { albedo = base }", &keys()).unwrap().wgsl);
+        assert!(compile("look stone { relief = base }", &keys()).unwrap_err().msg.contains("a number"));
+        assert!(compile("look stone { relief = 1; relief = 2 }", &keys()).unwrap_err().msg.contains("already"));
     }
 
     #[test]
@@ -871,7 +870,6 @@ mod tests {
         let l = compile(
             "look stone { let p = cell * 2\n let a = chips(p, 9cm)\n relief = a * seams(p, 9cm)\n p = p + 1\n albedo = vec3(seams(p, 9cm) + seams(p, 4cm)) }",
             &keys(),
-            8,
         )
         .unwrap();
         validate(&l.wgsl);
@@ -880,14 +878,14 @@ mod tests {
         assert_eq!(colour.matches("look_shard(").count(), 3, "{colour}");
         assert_eq!(relief.matches("look_shard(").count(), 1, "{relief}");
         assert!(l.wgsl.contains("LOOK_RELIEF_LIVE: bool = false"));
-        let moving = compile("look stone { relief = 1 + sin(time) }", &keys(), 8).unwrap();
+        let moving = compile("look stone { relief = 1 + sin(time) }", &keys()).unwrap();
         validate(&moving.wgsl);
         assert!(moving.wgsl.contains("LOOK_RELIEF_LIVE: bool = true"));
     }
 
     #[test]
     fn errors_point_at_the_mistake() {
-        let e = |s: &str| compile(s, &keys(), 4).unwrap_err();
+        let e = |s: &str| compile(s, &keys()).unwrap_err();
         assert_eq!(e("look stone {\n  albedo = nosie(cell, 1)\n}"), LookError { line: 2, col: 12, msg: "unknown function 'nosie'".into() });
         assert_eq!(e("look marble { }").msg, "no material 'marble'");
         assert_eq!(e("look stone { albedo = 1 + }").line, 1);

@@ -331,7 +331,7 @@ impl Engine {
             let chunk = match seen_chunk {
                 Some((at, ch)) if at == c => ch,
                 _ => {
-                    let ch = self.sim.world.chunk(c).or_else(|| self.near.as_ref().and_then(|l| l.world.chunk(c)));
+                    let ch = self.sim.world.chunk(c).or_else(|| self.near().and_then(|l| l.world.chunk(c)));
                     seen_chunk = Some((c, ch));
                     ch
                 }
@@ -382,7 +382,7 @@ impl Engine {
             return "Left: dig   Right: build   (2 clicks)".into();
         };
         let Some(b) = self.shape_point(a.dig) else { return String::new() };
-        let m = papinvox_core::voxel_size_m();
+        let m = papinvox_core::VOXEL_M;
         let size = match self.menu.tool {
             Tool::Ball => format!("{:.1} m across", 2.0 * self.ball_radius(a.end.at, b.at) * m),
             Tool::Line => format!("{:.1} m", ((b.at - a.end.at).as_vec3().length() + 1.0) * m),

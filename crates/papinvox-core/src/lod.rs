@@ -613,8 +613,8 @@ pub fn near_level(
     let w = World::of_chunks(parts.into_iter().map(|p| p.1).collect());
     let origin = IVec3::new(lo.x, align_down(IVec3::splat(bottom * CHUNK)).y, lo.z);
     // Reserve at least two storeys of sky over the highest occupied
-    // row. Four chunks alone would shrink to just 1.6 m at 1.25 cm.
-    let headroom = (2 * crate::res()).max(4);
+    // row.
+    let headroom = 2 * crate::RES;
     let end = IVec3::new(hi.x, align_up(IVec3::splat((ceiling + headroom) * CHUNK)).y, hi.z);
     let spec = LevelSpec { shift: 0, origin, dims: end - origin };
     let grid = GpuGrid::from_world(&w, spec.origin / BRICK, spec.dims / BRICK);
@@ -730,6 +730,7 @@ impl Lod {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RES;
     use ids::{DIRT, FLOWER_RED, GRASS, LEAVES, LOG, SAND, STONE, WATER};
 
     #[test]
@@ -880,12 +881,12 @@ mod tests {
     #[test]
     fn levels_built_from_the_old_ones_match_fresh_ones() {
         use crate::gen::GenParams;
-        let p = GenParams::at_res(1);
+        let p = GenParams { chunks: IVec3::splat(80), ..Default::default() };
         let far = crate::far::FarLand::new(&p).unwrap();
         let far = Some(&far as &dyn FarTerrain);
         let fine_world = crate::gen::generate_world(&p);
         let fine = p.size();
-        let reach = 60_000;
+        let reach = 50_000;
         let a = IVec2::new(fine.x / 2, fine.z / 2);
         let b = a + IVec2::new(500, 300);
         let old = Lod::build(&fine_world, fine, &plan_at(fine, far.map(|f| (f, reach)), a), far);
@@ -916,40 +917,38 @@ mod tests {
     #[test]
     fn the_near_window_is_the_far_land_in_fine_cells() {
         use crate::gen::GenParams;
-        for res in [1, 4] {
-            let p = GenParams::at_res(res);
-            let far = crate::far::FarLand::new(&p).unwrap();
-            let fine = p.size();
-            let m = 10 * res;
-            let centre = IVec2::new(fine.x + 40 * m, fine.z / 2);
-            let first = near_level(fine, &far, centre, 28 * m, 8, None, None); // draws the tree shapes once
-            let t = std::time::Instant::now();
-            let near = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 28 * m, 8, None, None).expect("land in the window");
-            let fresh = t.elapsed().as_secs_f32() * 1000.0;
-            let t = std::time::Instant::now();
-            let lent = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 28 * m, 8, None, first.map(|l| (l.spec, l.world))).unwrap();
-            println!("res {res}: {:.0} ms with the last window's columns", t.elapsed().as_secs_f32() * 1000.0);
-            assert_eq!(lent.spec, near.spec, "the same window");
-            assert_eq!(lent.grid.groups.len(), near.grid.groups.len());
-            for c in near.world.chunk_coords() {
-                for i in (0..CHUNK * CHUNK * CHUNK).step_by(97) {
-                    let p = c * CHUNK + IVec3::new(i % CHUNK, (i / CHUNK) % CHUNK, i / (CHUNK * CHUNK));
-                    assert_eq!(lent.world.material(p), near.world.material(p), "the same land at {p}");
-                }
+        let p = GenParams::default();
+        let far = crate::far::FarLand::new(&p).unwrap();
+        let fine = p.size();
+        let m = 10 * RES;
+        let centre = IVec2::new(fine.x + 40 * m, fine.z / 2);
+        let first = near_level(fine, &far, centre, 10 * m, 8, None, None); // draws the tree shapes once
+        let t = std::time::Instant::now();
+        let near = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 10 * m, 8, None, None).expect("land in the window");
+        let fresh = t.elapsed().as_secs_f32() * 1000.0;
+        let t = std::time::Instant::now();
+        let lent = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 10 * m, 8, None, first.map(|l| (l.spec, l.world))).unwrap();
+        println!("{:.0} ms with the last window's columns", t.elapsed().as_secs_f32() * 1000.0);
+        assert_eq!(lent.spec, near.spec, "the same window");
+        assert_eq!(lent.grid.groups.len(), near.grid.groups.len());
+        for c in near.world.chunk_coords() {
+            for i in (0..CHUNK * CHUNK * CHUNK).step_by(97) {
+                let p = c * CHUNK + IVec3::new(i % CHUNK, (i / CHUNK) % CHUNK, i / (CHUNK * CHUNK));
+                assert_eq!(lent.world.material(p), near.world.material(p), "the same land at {p}");
             }
-            assert_eq!(lent.world.chunk_coords().count(), near.world.chunk_coords().count());
-            let centre = centre + IVec2::new(8 * m, 0);
-            println!(
-                "res {res}: near window {:?} cells, built in {fresh:.0} ms, {:.1} MB on the GPU",
-                near.spec.dims,
-                (near.grid.groups.len() + near.grid.pool_words()) as f32 * 4.0 / 1e6
-            );
-            assert_eq!(near.spec.shift, 0);
-            let ground = far.ground_y(centre.x as f32, centre.y as f32) as i32;
-            assert!(near.spec.origin.y < ground && near.spec.origin.y + near.spec.dims.y > ground, "{:?} around ground {ground}", near.spec);
-            assert!(blocks_ray(near.world.material(IVec3::new(centre.x, ground - 1, centre.y))), "ground under the centre");
-            assert!(near.world.chunk(IVec3::new(fine.x / CHUNK - 1, ground / CHUNK, fine.z / CHUNK / 2)).is_none(), "the fine world is left to its grid");
         }
+        assert_eq!(lent.world.chunk_coords().count(), near.world.chunk_coords().count());
+        let centre = centre + IVec2::new(8 * m, 0);
+        println!(
+            "near window {:?} cells, built in {fresh:.0} ms, {:.1} MB on the GPU",
+            near.spec.dims,
+            (near.grid.groups.len() + near.grid.pool_words()) as f32 * 4.0 / 1e6
+        );
+        assert_eq!(near.spec.shift, 0);
+        let ground = far.ground_y(centre.x as f32, centre.y as f32) as i32;
+        assert!(near.spec.origin.y < ground && near.spec.origin.y + near.spec.dims.y > ground, "{:?} around ground {ground}", near.spec);
+        assert!(blocks_ray(near.world.material(IVec3::new(centre.x, ground - 1, centre.y))), "ground under the centre");
+        assert!(near.world.chunk(IVec3::new(fine.x / CHUNK - 1, ground / CHUNK, fine.z / CHUNK / 2)).is_none(), "the fine world is left to its grid");
     }
 
     /// A cave dug outside the home box keeps its walls in the near window:
@@ -958,13 +957,13 @@ mod tests {
     #[test]
     fn a_cave_dug_past_the_box_keeps_its_walls() {
         use crate::gen::GenParams;
-        let p = GenParams::at_res(4);
+        let p = GenParams::default();
         let far = crate::far::FarLand::new(&p).unwrap();
         let fine = p.size();
-        let m = 40;
+        let m = 10 * RES;
         let centre = IVec2::new(fine.x + 40 * m, fine.z / 2);
         let ground = far.ground_y(centre.x as f32, centre.y as f32) as i32;
-        // a chamber of whole chunks (1.6 m) 3 m under the ground: its walls
+        // a chamber of whole chunks (0.8 m) 3 m under the ground: its walls
         // are the chunks round it, which nothing changed
         let lo = IVec3::new(centre.x - m, ground - 5 * m, centre.y - m).div_euclid(IVec3::splat(CHUNK)) * CHUNK;
         let hi = lo + IVec3::splat(2 * CHUNK);
@@ -978,8 +977,8 @@ mod tests {
             }
         }
         edits.fill_box(lo, hi, AIR);
-        let near = near_level(fine, &far, centre, 28 * m, 8, Some(&edits), None).expect("land in the window");
-        assert_eq!(near.world.material(lo + IVec3::splat(m)), AIR, "the chamber is dug");
+        let near = near_level(fine, &far, centre, 8 * m, 8, Some(&edits), None).expect("land in the window");
+        assert_eq!(near.world.material(lo + CHUNK), AIR, "the chamber is dug");
         let mut open = vec![];
         for z in lo.z - 1..=hi.z {
             for y in lo.y - 1..=hi.y {
@@ -1001,22 +1000,19 @@ mod tests {
     #[test]
     fn natural_caves_keep_their_walls_in_the_near_window() {
         use crate::gen::GenParams;
-        let p = GenParams { caves: true, ..GenParams::at_res(1) };
+        let p = GenParams { caves: true, ..Default::default() };
         let far = crate::far::FarLand::new(&p).unwrap();
         let fine = p.size();
         let (mut caves, mut mouths) = (0, 0);
-        let plain = crate::far::FarLand::new(&GenParams::at_res(1)).unwrap();
-        for k in 0..4 {
-            let centre = IVec2::new(fine.x + 300 + 500 * k, fine.z / 2 + 300 * k);
-            let t = std::time::Instant::now();
-            let near = near_level(fine, &far, centre, 240, 8, None, None).expect("land in the window");
-            let ms = t.elapsed().as_secs_f32() * 1000.0;
-            let t = std::time::Instant::now();
-            near_level(fine, &plain, centre, 240, 8, None, None).unwrap();
-            let without = t.elapsed().as_secs_f32() * 1000.0;
+        // window after window along the land, until one has a mouth in it
+        for k in 0..40 {
+            if caves > 10_000 && mouths > 0 {
+                break;
+            }
+            let centre = IVec2::new(fine.x + (300 + 110 * k) * RES, fine.z / 2 + 70 * k * RES);
+            let near = near_level(fine, &far, centre, 50 * RES, 8, None, None).expect("land in the window");
             let mut grounds = crate::fasthash::FastMap::default();
             let present = |c: IVec3| near.world.chunk(c.div_euclid(IVec3::splat(CHUNK))).is_some();
-            let mut here = 0;
             for c in near.world.chunk_coords().copied().collect::<Vec<_>>() {
                 if near.world.chunk(c).unwrap().is_collapsed() {
                     continue;
@@ -1033,7 +1029,7 @@ mod tests {
                     if near.world.material(q + IVec3::Y * 4) == AIR && q.y + 4 >= ground {
                         mouths += 1;
                     }
-                    here += 1;
+                    caves += 1;
                     for d in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
                         // past the window's sides the next level draws the land
                         let n = q + d;
@@ -1042,8 +1038,6 @@ mod tests {
                     }
                 }
             }
-            println!("window {k}: {here} cave cells, built in {ms:.0} ms ({without:.0} ms without caves)");
-            caves += here;
         }
         println!("{caves} cave cells, {mouths} under a mouth");
         assert!(caves > 10_000, "{caves} cave cells");

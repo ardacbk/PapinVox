@@ -13,9 +13,9 @@ pub(super) struct Seat {
 impl Engine {
     /// Shallow skiff with a tapered bow, contrasting gunwales and two seats.
     /// Dimensions here and in the plans drawer are in decimetres.
-    pub fn skiff_plan(r: i32) -> Prefab {
-        let mut p = Prefab::new(IVec3::new(26, 6, 14) * r);
-        let mut fill = |a: [i32; 3], b: [i32; 3], m| p.fill_box(IVec3::from(a) * r, IVec3::from(b) * r, m);
+    pub fn skiff_plan() -> Prefab {
+        let mut p = Prefab::new(IVec3::new(26, 6, 14) * RES);
+        let mut fill = |a: [i32; 3], b: [i32; 3], m| p.fill_box(IVec3::from(a) * RES, IVec3::from(b) * RES, m);
         for x in 0..26 {
             let inset = ((x - 18) / 2).max(0);
             fill([x, 0, inset], [x + 1, 2, 14 - inset], ids::PLANKS);
@@ -55,25 +55,25 @@ impl Engine {
         let ray = |w: &World| papinvox_core::raycast::pick_liquid(w, o, d, range * Self::cells_per_metre());
         let h = ray(&self.sim.world)
             .into_iter()
-            .chain(self.near.as_ref().and_then(|n| ray(&n.world)).filter(|h| !self.sim.world.is_loaded(h.cell)))
+            .chain(self.near().and_then(|n| ray(&n.world)).filter(|h| !self.sim.world.is_loaded(h.cell)))
             .min_by(|a, b| a.t.total_cmp(&b.t))?;
         if h.material != ids::WATER || self.pick_body(range).is_some_and(|(_, t, _)| t < h.t) {
             return None;
         }
         let turns = (self.field.turns - (self.camera.yaw / FRAC_PI_2).round() as i32).rem_euclid(4);
-        let size = if turns % 2 == 0 { IVec3::new(26, 6, 14) } else { IVec3::new(14, 6, 26) } * res();
+        let size = if turns % 2 == 0 { IVec3::new(26, 6, 14) } else { IVec3::new(14, 6, 26) } * RES;
         let mut at = h.cell;
         // On a sloping stream a side may be picked a little below its lip.
-        for _ in 0..10 * res() {
+        for _ in 0..10 * RES {
             if self.site_material(at + IVec3::Y) != ids::WATER {
                 break;
             }
             at.y += 1;
         }
-        if self.site_material(at - IVec3::Y * (3 * res())) != ids::WATER {
+        if self.site_material(at - IVec3::Y * (3 * RES)) != ids::WATER {
             return None;
         }
-        at += IVec3::new(-size.x / 2, 1 + res(), -size.z / 2);
+        at += IVec3::new(-size.x / 2, 1 + RES, -size.z / 2);
         Some((at, size, turns))
     }
 
@@ -81,7 +81,7 @@ impl Engine {
         if let Some((i, _)) = self.cut_target() {
             let b = &self.sim.bodies[i];
             let immersed = self.sim.water_forces.get(i).is_some_and(|f| f.fraction > 0.02);
-            if b.dims.x.max(b.dims.z) >= 8 * res() && b.dims.x.min(b.dims.z) >= 3 * res() && (b.rot * Vec3::Y).y > 0.5 && immersed {
+            if b.dims.x.max(b.dims.z) >= 8 * RES && b.dims.x.min(b.dims.z) >= 3 * RES && (b.rot * Vec3::Y).y > 0.5 && immersed {
                 self.board(b.id);
                 return;
             }
@@ -98,7 +98,7 @@ impl Engine {
             self.status = "Find clear water at least 40 cm deep".into();
             return;
         };
-        let prefab = Arc::new(Self::skiff_plan(res()).rotated_y(turns));
+        let prefab = Arc::new(Self::skiff_plan().rotated_y(turns));
         if self.stamp_blocked(&prefab, at) || !self.clear_site(&prefab, at, true) {
             self.status = "Move the skiff clear of the bank".into();
             return;
@@ -187,7 +187,7 @@ impl Engine {
         let span = seat.distance_m * cpm;
         let mut free = span;
         if span > 0.0 {
-            for grid in std::iter::once(&self.grid).chain(self.near.iter().map(|l| &l.grid)) {
+            for grid in std::iter::once(&self.grid).chain(self.near().into_iter().map(|l| &l.grid)) {
                 if let Some(h) = grid.raycast(origin, back, 4096).hit() {
                     free = free.min((h.t - 0.16 * cpm).max(0.0));
                 }
@@ -202,7 +202,7 @@ impl Engine {
         let Some(seat) = self.field.seat.take() else { return };
         let cpm = Self::cells_per_metre();
         let body = self.sim.bodies.iter().find(|b| b.id == seat.id);
-        let centre = body.map_or(self.camera.pos - Vec3::Y * eye_height(), VoxelBody::com_world);
+        let centre = body.map_or(self.camera.pos - Vec3::Y * EYE, VoxelBody::com_world);
         let dir = body.map_or(self.camera.yaw, |_| seat.heading) + FRAC_PI_2;
         let mut landing = None;
         let mut swim = None;
@@ -211,7 +211,7 @@ impl Engine {
                 for j in 0..12 {
                     let angle = dir + (j / 2) as f32 * TAU / 12.0 + (j % 2) as f32 * std::f32::consts::PI;
                     let edge = centre + Vec3::new(angle.cos(), 0.0, angle.sin()) * cpm * reach;
-                    for dy in (-6 * res()..=9 * res()).rev() {
+                    for dy in (-6 * RES..=9 * RES).rev() {
                         let p = edge.floor().as_ivec3() + IVec3::Y * dy;
                         let mat = self.site_material(p);
                         if mat == AIR {

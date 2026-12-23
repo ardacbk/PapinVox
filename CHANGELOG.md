@@ -4,14 +4,22 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
-## Unreleased
+## 0.2.0 (2026-12-23)
 
 ### Added
 
+- Climbing: with jump held against a wall the player takes hold of its
+  edge and pulls up (`player::LEDGE`, `Player::climbing`), 1.8 m from the
+  ground, and out of the water onto a bank (`player::BANK`).
+- `Controls::time_pace`: slow motion.
+- `action::CATALOGUE`: the key of the build catalogue can be changed.
+- `args`, `measure`, `diagnostics`, `weather`, `Engine::open`,
+  `Config::keep_scale`: what every game's `main` needs, from the demo.
+- `papinvox-demo --bench` prints frame and tick times of four stretches
+  of play.
 - `Scene::Alpine` (`--scene alpine`, the demo's default): snow-capped
-  mountains with gullied slopes round a wooded valley. Generator v13.
-  Earlier landscapes keep their cells and saves.
-- `papinvox-demo --vista DIR` takes stills of the near and far country
+  mountains with gullied slopes round a wooded valley.
+- `papinvox-demo --shot DIR` takes stills of the near and far country
   from chosen places (`--views "name:east,south,up,yaw,pitch ..."`).
 - Springs, sliders and motor drives (`Engine::drive`). Motors can
   reverse or brake under a force or torque limit. `Joint::load` reports
@@ -21,7 +29,7 @@ until then, anything may change between commits.
 - Falling water follows the open area of the outlet and transfers
   momentum where it meets a moving blade. `Command::Transfer` moves
   water between ports. Each `Command::SprayWater` pulse splits its
-  volume across thirteen trajectories with separate voxel contacts.
+  volume across 49 trajectories with separate voxel contacts.
 - Fire stays with a moving block of fuel. Water quenches the faces
   it reaches and releases steam. A shared heat and fuel field feeds
   the visible flame cubes at twice the world's linear resolution.
@@ -40,27 +48,23 @@ until then, anything may change between commits.
   moving bodies between ticks. Damage follows the struck faces
   even when the parts have already moved apart. A broad impact
   can detach brittle surface flakes and strike the rim of an opening.
-- Simulation revision 16: falling water is parcels with their own
-  velocity. A wheel turned against the fall throws the water back and
+- Falling water is parcels with their own velocity. A wheel turned against the fall throws the water back and
   is braked by exactly that momentum (6.0 to -5.7 rad/s in 2 s in
   `tests/drops.rs`). Water leaves an edge at the speed it ran at. A
   draining vessel keeps a level surface: its deep layers move under
   pressure. Open water is shown as one slope between its columns
   instead of a terrace per cell, and a puddle on a floor stays one
-  row of cells deep. Earlier revisions replay unchanged.
+  row of cells deep.
 - A heap of thousands of loose pieces is solved in as many passes as
   fit a fixed budget: 4050 pieces in contact, 160 ms to 90 ms a tick.
   A body at rest wakes when its support is dug away in the first
   tick after a load.
 - Checkpoint format 17 stores joint loads, drive settings, moving
   fuel and falling water velocities. Format 18 also keeps solver
-  positions in metres. Earlier checkpoints remain readable.
-  Simulation revisions 10–15 retain the original behaviour of
-  earlier recordings until an explicit `Command::Rules` upgrade.
+  positions in metres.
 
-- Every material breaks its own way (simulation rule 9,
-  `material::Fracture`, `impact::Damage::natural`). Glass cracks in
-  spokes that run four times as far as cracks in stone, wander, fork and
+- Every material breaks its own way (`material::Fracture`,
+  `impact::Damage::natural`). Glass cracks in spokes that run four times as far as cracks in stone, wander, fork and
   are joined by rings; brick parts along courses 10 cm high into whole
   bricks; wood splits along its grain into splinters, and only under a
   blow that crushes a ball 20 cm across (`impact::SPLIT_FROM_M`); stone
@@ -74,18 +78,16 @@ until then, anything may change between commits.
   what a thin crack parted does not overlap and push itself apart.
 - `Command::Strike` / `Engine::strike`: a blow of so many joules at a
   point, on the land or on a body, without anything having to hit it.
-- Water pushes things (simulation rule 8). Loose bodies stand in the way
+- Water pushes things. Loose bodies stand in the way
   of the water they fill (`Water::obstruct`): a block across a channel
   holds a surge back (138 L past it in 3 s before, 53 L now) and is leant
   on by the step in the level it makes (47 N before, 963 N now). Water
   moves bodies at the speed it really runs at (`Water::current`), so a
   thin fast stream turns a paddle wheel on a hinge, and the player is
-  carried along by a current (`sim::CURRENT_CARRY`). Saves and replays
-  made under an earlier rule keep it until `Command::Rules` moves them
-  on. After loading a save, water round a body that is touching
+  carried along by a current (`sim::CURRENT_CARRY`). After loading a save, water round a body that is touching
   something can differ from the unbroken run, as the solver's contact
   cache is not saved.
-- Joints hold under a heavy load (rule 8). Bodies on a joint are solved
+- Joints hold under a heavy load. Bodies on a joint are solved
   with `physics::JOINT_ITERATIONS` more iterations: a ball 270 times the
   weight of a link, twelve links down, hung 87 cm low and never came to
   rest, and now hangs 5 mm low and still. What a ball joint, a hinge or
@@ -95,13 +97,13 @@ until then, anything may change between commits.
   a strength snaps under the load it carries over
   `physics::SNAP_SECONDS`, not under the shock of one step.
 - Falling water is drawn as drops, as many as there is water, instead of
-  a thin layer in every cell it passes (rule 8). Drops splash off loose
+  a thin layer in every cell it passes. Drops splash off loose
   bodies and the land instead of passing through bodies.
 - `Command::Pump` has `litres` (`sim::PUMP_LITRES` at most,
   `Water::pump_up_to`): a smaller amount is a steady trickle, is not
   listed in `Sim::pumped`, and when draining takes nothing from above
   the nozzle.
-- Hard collisions break things (simulation rule 7, `papinvox_core::impact`).
+- Hard collisions break things (`papinvox_core::impact`).
   A contact that closes faster than 3 m/s takes energy out of the motion;
   the two sides share it, the weaker more, and it crushes material where
   they met (`material::toughness`). Stone, brick and glass also crack
@@ -109,8 +111,7 @@ until then, anything may change between commits.
   up lands in pieces, something heavy goes through a thin wall and stops
   in a thick one, wood and earth only dent. `Sim::blows` lists the hard
   contacts of a tick (where, how much energy, what was hit, how many cells
-  broke) for a game's sound, dust or score. Saves and replays made under
-  an earlier rule keep it until `Command::Rules` moves them on.
+  broke) for a game's sound, dust or score.
 - Joints (`papinvox_core::joint`, `Engine::join`, `Engine::unjoin`,
   `Command::Join`, `Command::Unjoin`): a rope, a ball joint, a hinge or a
   weld between two loose bodies or a body and a point of the world, with
@@ -126,6 +127,31 @@ until then, anything may change between commits.
 - `cargo run --release -p papinvox-core --example pile` times the
   simulation with 250 to 4000 small loose pieces.
 
+### Fixed
+
+- Trees are drawn into a new world in a quarter to a half of the time, cell
+  for cell as before: the valley is made in 12 s instead of 20, the
+  landscape in 26 instead of 59 (eight threads). A leaf cluster is tested a
+  row at a time and once for all the columns it reaches.
+- The models of the distant trees are drawn a slab at a time. Each took
+  200 to 400 MB while it was drawn, one on every core.
+- The grid the graphics card reads is laid out at its final size. It grew by
+  doubling, and held up to 1.6 GB on the way for 0.8 GB of data.
+- A braked joint holds its load. A motor kept to its speed so loosely that
+  a beam with two tonnes on it sank 37 degrees in five seconds on a brake
+  strong enough to lift it; now it stays put (`Drive::Motor`).
+- A blast gives an impulse, not a speed whatever the mass
+  (`physics::BLAST_PUSH_NS`): it throws a brick and shoves a block of a
+  tonne.
+- Distant land no longer goes white when the sun stands behind it. Light
+  shafts laid the glow of the whole way to the horizon over it; now only
+  air in the shade of something takes light away from the haze.
+- Compiled shaders are kept for the next start in full. Those for glass
+  were thrown away at the end, so a start could spend 45 s compiling them
+  again, and the file grew with every version of the shaders.
+- Rain wets land beyond the simulated box too.
+- Water shed over a sill keeps the speed it ran at.
+
 ### Changed
 
 - The drawn land takes much less memory. Over five jumps of 4 to 9 km at
@@ -138,7 +164,24 @@ until then, anything may change between commits.
   `Chunk::shared`. `near_level` and `Lod::build_lending` take the cells of
   earlier windows (`Lod::cells`, `Lod::take_cells`), `cache::lod_bytes`
   too.
-- The demo starts at 1.25 cm voxels. `--res 4` keeps 2.5 cm.
+- Cells are 1.25 cm, in every program (`RES` is a constant). There is no
+  `--res`, no simulation rules to choose from and no reading of saves of
+  other sizes or earlier formats: a save of another version is refused
+  with a message. The branches that kept five sizes and sixteen revisions
+  alive are gone, some 8500 lines in all.
+- The renderer is one module a job (`bind`, `pipelines`, `screen`,
+  `mirror`, `frame`, `lod`), its shaders share one walk through the fine,
+  near and coarse grids, and every material is shaded in one place.
+  `Renderer::internal_size` and `Renderer::uploads` are functions,
+  `Renderer::apply_near_upload` takes the change the upload came from,
+  `upload_lod` and `upload_near` no device, and ripples go through
+  `render_frame`. `Gfx::draw` takes no time step: it is
+  `FrameSettings::dt`. Gone: `update_ripples`, `apply_near_upload_as`,
+  `FrameSettings::{hotbar, crosshair, lod}`, `VOX_SHARPEN`,
+  `Stroke::Chop`. `Scene::has_caves` is `Scene::is_landscape`.
+- Continuous integration checks, tests and builds side by side and keeps
+  the dependencies it built. Tests that draw share the driver's compiled
+  shaders: `papinvox-app`'s take 90 s instead of 330 s.
 - Rays walk the fine grid and all coarse levels in one loop, cross empty
   bricks by a mask in front of each index page, and reuse the light worked
   out for places that have not changed. At 1.25 cm and 1920 x 1080 the
@@ -153,12 +196,12 @@ until then, anything may change between commits.
   several cores, open air is passed a brick at a time, and only bodies
   near the water are looked at. With 5000 to 9000 parcels over a turning
   wheel a tick takes 10.8 ms instead of 13.6 ms.
-- Many small loose pieces cost about a tenth of what they did. Under rule
-  7 a piece of up to 64 collider cells that falls into at most six boxes
+- Many small loose pieces cost about a tenth of what they did. A
+  piece of up to 64 collider cells that falls into at most six boxes
   collides as those boxes instead of as a grid of cells: 1000 pieces of
   rubble take 2.8 ms a step instead of 15.8 ms, 2000 take 7.6 ms instead
   of 65 ms, and the worst step of the 2000 goes from 640 ms to 33 ms.
-- Under rule 7 the contacts of a fast body are found a step ahead, so it
+- The contacts of a fast body are found a step ahead, so it
   meets a wall at its face: a block at 14 m/s used to end up inside a wall
   of two cells without touching it.
 
@@ -514,10 +557,7 @@ until then, anything may change between commits.
   snapshot costs about 2 ms for 45 000 chunks): cutting the 2.3 million
   cell plane tree at 2.5 cm costs the simulation thread 1-3 ms a tick
   while the search runs instead of 7-36 ms. What it finds leaves the world
-  one tick after the search ends. Saves (format 13) and replay headers
-  (`search=<rule>/<units>`) record the schedule; older ones keep the old
-  one and play exactly as before (`Sim::support_rev`,
-  `Sim::support_slice`, `sim::SUPPORT_REV`). `Sim::support_jobs` returns
+  one tick after the search ends. `Sim::support_jobs` returns
   `SupportRecord`s.
 - Cell sets of the search are bit masks of bricks: the search itself is
   about 10 % faster.
@@ -528,8 +568,8 @@ until then, anything may change between commits.
   (chunks changed in between are written as usual, with the same result).
   With ticks at 60 Hz, the longest tick after cutting the 2.3 million
   cell plane tree at 2.5 cm is 12-13 ms instead of 65-110 ms (the tick
-  it falls in: 8-10 ms); the tree falls five ticks later. New saves and replays use this schedule (search rule 3,
-  `sim::PUBLISH_DELAY`); older ones keep theirs. `World::prepare_runs`,
+  it falls in: 8-10 ms); the tree falls five ticks later
+  (`sim::PUBLISH_DELAY`). `World::prepare_runs`,
   `World::apply_prepared`. Packed bricks unpack in one pass.
 - The collider of a big detached part is built with its body, off the
   simulation thread; a change on dry land with no water near skips the

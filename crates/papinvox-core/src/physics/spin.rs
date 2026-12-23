@@ -122,8 +122,8 @@ const PASS_BUDGET: usize = 2048;
 /// spinning chip among thousands gets the passes that fit in
 /// [`PASS_BUDGET`] and no more.
 pub(super) fn slices(pw: &rapier3d::prelude::PhysicsWorld, handles: &BTreeMap<u64, super::Handle>) -> usize {
-    let dm = crate::res() as f32;
-    let cm = super::cell_m();
+    let dm = crate::RES as f32;
+    let cm = crate::VOXEL_M;
     let angular = std::f32::consts::FRAC_PI_6.recip().powi(2);
     let mut rate2 = 0.0_f32;
     let mut awake = 0;

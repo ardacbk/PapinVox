@@ -9,7 +9,7 @@
 //! between. Only integer hashes and polynomials are used, so every machine
 //! gets the same land.
 
-use crate::rng::{hash2, value_noise};
+use crate::rng::{hash2, smoothstep, unit, value_noise};
 use glam::Vec2;
 
 /// The most the mountains add, 10 cm units (see the test).
@@ -24,15 +24,6 @@ const GULLY_TILE: f32 = 3400.0;
 /// How high the crests between them stand over their beds.
 const GULLY_DEPTH: f32 = 1150.0;
 const GULLY_OCTAVES: u32 = 6;
-
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn unit(h: u32) -> f32 {
-    (h >> 8) as f32 / (1u32 << 24) as f32
-}
 
 /// Sine of `x` whole turns, to a thousandth.
 fn sin_turn(x: f32) -> f32 {

@@ -1,0 +1,42 @@
+// Light, air and climate, shared by every pass that shades something.
+
+// Sunlight: golden when the sun is low, gone below the horizon; moonlight at
+// night (the CPU works it out).
+fn sun_light() -> vec3<f32> {
+    return P.key_light.rgb;
+}
+
+// Light from the sky on a face whose normal points `up` (0 = down, 1 = up):
+// blue, weaker than the sun so that sunlit faces stand out; a dim blue at night.
+fn sky_fill(up: f32) -> vec3<f32> {
+    var day = mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+    // late in the day the sky gives less light, and warmer: what the low
+    // sun misses goes deep
+    let low = 1.0 - smoothstep(0.12, 0.6, P.sky_sun.y);
+    day *= mix(vec3<f32>(1.0), vec3<f32>(0.85, 0.75, 0.66), low);
+    let night = mix(vec3<f32>(0.012, 0.015, 0.026), vec3<f32>(0.030, 0.042, 0.080), up);
+    return mix(day, night, P.key_light.w) * (1.0 - 0.3 * P.lights_f.w);
+}
+
+// Shared climate field in world metres. See the demo's weather module.
+fn cold_belt(local: vec2<f32>) -> f32 {
+    let p = local / (10.0 * DM) + P.snow.zw;
+    let cold = sin((p.x - 40.0 - P.snow.y) * 0.038 + 0.32 * sin(p.y * 0.052) + 0.12 * sin(p.y * 0.18));
+    return smoothstep(-0.19,0.32,cold);
+}
+// Optical depth through the lower atmosphere. All distances are metres.
+fn air_scatter(metres: f32, mid_height: f32) -> vec3<f32> {
+    let low_air = 1.0 - smoothstep(35.0, 230.0, mid_height);
+    // The flakes occupy just the space near the eye. Beyond it the
+    // suspended snow scatters daylight as a soft, cold haze.
+    let veil = max(metres - 3.0, 0.0) * 0.007 * P.cam_up.w;
+    let depth = veil + max(metres - 10.0, 0.0) * mix(0.00016, 0.00046, low_air) * (1.0 + 1.6 * P.lights_f.w);
+    return vec3<f32>(1.0) - exp(-depth * vec3<f32>(0.78, 0.98, 1.24));
+}
+
+fn air_colour(dir: vec3<f32>) -> vec3<f32> {
+    let to_sun = max(dot(dir, P.sky_sun.xyz), 0.0);
+    let glow = pow(to_sun, 7.0) * (1.0 - smoothstep(0.05, 0.70, P.sky_sun.y));
+    let day = mix(vec3<f32>(0.49, 0.57, 0.64), vec3<f32>(0.91, 0.66, 0.39), glow);
+    return mix(day, vec3<f32>(0.018, 0.026, 0.05), P.key_light.w);
+}

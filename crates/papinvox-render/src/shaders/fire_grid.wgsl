@@ -59,7 +59,7 @@ fn fire_cell(p:vec3<f32>, origin:vec4<f32>, tile:vec3<f32>, cpm:f32) -> vec3<f32
 // rgb contains the emissive colour. A negative distance marks a miss.
 fn fire_ray(eye:vec3<f32>, dir:vec3<f32>, inv:vec3<f32>, origin:vec4<f32>, tile:vec3<f32>,
             first:f32, last:f32, face_in:vec3<bool>) -> vec4<f32> {
-    let cpm = 10.0*f32(P.resolution.w);
+    let cpm = 10.0*DM;
     let step = sign(inv);
     // Double the resolution on all axes in the same physical volume.
     // The DDA stays in half-cell coordinates and t stays in world units.

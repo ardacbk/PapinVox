@@ -17,7 +17,7 @@ papinvox-app      window, input, frame loop, built-in controls, the Game trait
 your game         a crate that implements papinvox_app::Game
 
 papinvox-demo     the full showcase, a game on papinvox-app (also the benchmark,
-                  screenshot and scripted play tool)
+                  screenshot tool)
 ```
 
 `papinvox-core` never depends on the GPU, so the simulation can run headless (on a
@@ -29,9 +29,8 @@ Each crate keeps what it embeds: `papinvox-core/assets/` holds the forest model,
 
 ## The world
 
-- A **cell** is the smallest unit. Its size is set once per process with
-  `papinvox_core::set_res(r)`: `r` cells per 10 cm (1 = 10 cm, 2 = 5 cm,
-  4 = 2.5 cm, 8 = 1.25 cm).
+- A **cell** is the smallest unit, 1.25 cm on a side: `RES` = 8 of them to
+  a decimetre.
 - Cells are stored in **bricks** of 8³ and bricks in **chunks** of 32³
   (`world.rs`). A brick is empty, uniform (one material) or mixed. Mixed bricks
   use a packed format: an occupancy mask, a palette and variable-width indices
@@ -86,8 +85,8 @@ tick it applies in. One tick runs, in order:
    cube crumbles into particles. Foliage and embers can crumble up to the
    volume of a 20 cm cube. A single wood or stone cell in a larger clump
    keeps it in the rigid body solver.
-   On fine grids the structural walk follows connected runs within brick
-   rows. A detached frame takes the foliage closest to it within a 2 m
+   The structural walk follows connected runs within brick rows. Leaves
+   carry nothing and hold nothing up. A detached frame takes the foliage closest to it within a 2 m
    reach. The two leaf-distance searches advance six-neighbour fronts in
    4³-cell bit masks. Ties go to the falling frame.
    `Command::Object` takes a whole object out at once (`object.rs`: the
@@ -99,24 +98,22 @@ tick it applies in. One tick runs, in order:
    up at 30 Hz, reusing the space that the downstream parcel just freed.
    Free streams carry vertical momentum. Each column of occupied world
    voxels in the stream tests the first moving face it reaches and
-   transfers a share of the parcel's impulse there. From revision 12,
-   the same mask of open voxels allocates the visible water and the
+   transfers a share of the parcel's impulse there. The same mask of open voxels allocates the visible water and the
    incident mass at a partial opening. Submerged cells exchange
    buoyancy and drag with the surrounding current.
    `Command::Pump` adds or removes water at a port. `Command::Transfer`
    moves only the volume available at both ports in one operation.
    The outlet layer limits the delivery head. Airborne water remains in
    the volume balance until it lands in a reachable cell.
-   From revision 13 a four-litre spray samples a 10 cm disk on the
+   A four-litre spray samples a 10 cm disk on the
    solid grid. The axial parcel and opposite pairs carry the full
    volume. Each follows its own arc, cools the face it reaches and
    delivers only its share of momentum. If the expected surface moves,
    the jet keeps flying. A splash returns to the volume grid at launch
    height, keeping the mass it borrowed inside the simulated region.
-   Older replays retain one ray.
-   From revision 16, water with nothing under it leaves the grid as
+   Water with nothing under it leaves the grid as
    parcels of at most eight per cell. Each has its own velocity: the
-   head over the outlet and the speed the water ran at. On a body a
+   way the water ran, at the speed the head over the outlet gives it. On a body a
    parcel takes the velocity of the face it meets, runs off or comes
    back, and the body gets the momentum the parcel lost. A parcel
    settles on a floor that holds water, spreads once on hard ground
@@ -130,9 +127,10 @@ tick it applies in. One tick runs, in order:
    on a floor spreads no thinner than one row. `spin::slices` cuts the passes of a
    tick to what 2048 awake bodies need in all.
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
-   simulated with Rapier (enhanced determinism). Colliders use a 10 cm
-   grid at every resolution. From revision 12 a sheet thinner than a
-   grid cell uses a majority of its own thickness for contact coverage.
+   simulated with Rapier (enhanced determinism). A piece whose
+   cells fill a few boxes collides as those boxes, as thin as they are.
+   Any other shape collides as a 10 cm grid. A sheet thinner than a grid
+   cell uses a majority of its own thickness for contact coverage.
    A grip solves for the effective mass at the
    picked point, including its angular response about the centre of mass.
    Ball joints connected to a support dissipate swing. A free assembly
@@ -146,14 +144,14 @@ slider or tune a spring with `Drive::Elastic` (N/m and N s/m). A
 slider m/s and a force limit in N. Speed is that of the second end
 relative to the first. Zero target speed applies the brake.
 
-From simulation revision 11, a shaft with a fixed pivot turns freely
+A shaft with a fixed pivot turns freely
 against an axial support. The pivot already supplies that reaction.
 Contacts with side stops and moving bodies still act. Rails, springs
 and shafts use a tighter sleep threshold than loose debris, and a
 drive commanded to move stays awake. `Joint::load` reports the mean
 reaction force in N even for unbreakable joints.
 
-From revision 14, ropes and ball joints keep their slow motion at
+Ropes and ball joints keep their slow motion at
 a reversal. When the suspension changes, the solver follows the
 attachment arms and cord lengths out from each support. A load
 must stay within one contact tolerance for at least half the
@@ -163,7 +161,7 @@ same point on the other body. This dissipates energy while preserving
 the linear and angular momentum of a free pair. A slack cord exerts
 no such resistance.
 
-From revision 15 the solver integrates the change in angular
+The solver integrates the change in angular
 velocity in principal axes. The midpoint step matches the rotation
 used by the impulse solver. On a fixed shaft the bearing carries
 the perpendicular gyroscopic moment. Removing the joint restores
@@ -205,14 +203,14 @@ its grain. The glass solver finds the local sheet normal and follows
 connected glass columns for radial cracks and rings. Stone parts into
 chunks and masonry along courses.
 
-From simulation revision 12, impact fronts start on opposite sides of
+Impact fronts start on opposite sides of
 the contact. They follow face-connected material from that surface.
 An air gap arrests a crack even if the next piece is within reach.
 Stone's crack front consumes work per area, modelled with a 1 cm
-process zone independent of voxel size. A transverse load bends the
+process zone. A transverse load bends the
 wood between adjacent splits. Where both cuts reach through the board
-the bundle can tear free as a solid splinter. Older recordings use
-their original reach, impact normals and fibre response.
+the bundle can tear free as a solid splinter. A piece knocked out of a
+wall is driven ahead of what struck it with the energy the break left.
 A `Command::Crosscut` removes a local slice through the longest dimension
 of a moving build. It targets a body id and local hit cell, so the cut
 stays aligned with the build. When two pieces separate, they receive
@@ -230,21 +228,21 @@ and passes through foliage.
 
 **Determinism.** Given the same seed and the same commands, a run ends in the
 same state, bit for bit, on every machine. `Sim::digest` hashes the state;
-the `determinism` example replays a session three times and compares digests, and
+the `determinism` example replays a session and compares digests, and
 CI runs it on every push. This is what makes replays, saves made from a
 command log, and future lockstep multiplayer possible. The rules that keep it
 true are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Generation
 
-`gen.rs` builds the world from `GenParams` (seed, size, voxel size, scene).
+`gen.rs` builds the world from `GenParams` (seed, size, scene).
 The landscape is a pure function of the seed and the chunk coordinates:
 chunk columns are generated in parallel and inserted in a fixed order.
 Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
-placed in 10 cm units, so the same landscape comes out at every voxel size.
+placed in decimetres.
 Each chunk draws only the shapes that reach it.
 
-Generator v13 adds `Scene::Alpine`, the demo's default landscape. It starts
+`Scene::Alpine` is the demo's default landscape. It starts
 on the meadow terraces of the Vale, and `FarLand` raises mountains round
 them (`alpine.rs`). Massifs and long rounded crests give the large forms.
 Gullies are stripes that follow the slope, six sets from 340 m down, each
@@ -255,34 +253,31 @@ bends, which would otherwise repeat as furrows all the way up the walls.
 Slope and height choose turf, earth, rock or snow. The woods are conifers
 and green broadleaf trees that thin out towards 120 m.
 
-Generator v11 adds `Scene::Vale`. It uses
+`Scene::Vale` uses
 broader folds, gentler river banks and more open ground around the landing.
 All terrain queries, including the map and far land, interpolate the same
 seeded 10 cm height lattice. A column samples each node once and evaluates
-the height and slope at full voxel resolution. The snow belt belongs to
+the height and slope for itself. The snow belt belongs to
 the demo and renderer. It makes no changes to the generated material ids.
 
-Generator v10 adds `Scene::Wildwood`. The
+In `Scene::Wildwood` the
 stream alternates between pools and shallow runs. Warped rock outcrops
 divide the woodland into passages. Broadleaf crowns grow narrower in
 dense stands to avoid welding adjacent trees together. The same woodland
 continues across all four edges. Sand stays under water, with grass on
-open uplands and stone on steep faces. Generators v7
-through v9 keep their original terrain and vegetation.
+open uplands and stone on steep faces.
 
-Support rule 5 uses the woody skeleton for contacts on mixed bodies.
+The woody skeleton of a mixed body makes its contacts.
 Leaves still contribute to rendering, edits, mass and buoyancy. Isolated
-foliage retains its own collider. Earlier checkpoints keep the previous
-contact rules. The window loop polls `Sim::step_ready` before each
+foliage has its own collider. The window loop polls `Sim::step_ready` before each
 tick so the camera can keep drawing during a long background build.
 The headless runner still blocks at the same publication tick.
 
-Generator v9 adds `Scene::Gorge`. A winding
+In `Scene::Gorge` a winding
 beach leads up to a second, steeper rise on each bank. Both use the same
 world coordinates in the initial box and streamed land.
-The v7 and v8 scenes keep their generation rules and checkpoints.
 
-Generator v8 adds `Scene::Highlands`. Its shelves and lake basins use
+The shelves and lake basins of `Scene::Highlands` use
 warped world coordinates in decimetres. The initial terrain, streamed
 columns and distant levels share the height function.
 Generation workers claim the next available column, then sort by input
@@ -319,18 +314,13 @@ body. It records the prefab runs and drop position in the replay.
 bounds. Water is allowed. Each immersed sample contributes buoyancy and
 drag relative to the local current. The drag rate grows with relative
 speed up to a cap, so a fast entry slows down more than a gentle drift.
-Search revision 4 stores these physics rules in new checkpoints and
-replays. Earlier revisions retain linear drag and the original 10 cm
-fragment threshold for every material.
 
 `fire.rs` tracks the expiry tick of each burning 10 cm block.
 `Command::Ignite` lights fuel and every sixth tick a deterministic
 spread step chars or consumes cells. Removal triggers the same support
 search as digging. A detached block keeps its remaining burn time in
 the moving body's pattern frame. Water on an exposed face or a jet
-hitting the fuel quenches it and emits steam. Format 17 checkpoints
-include moving fuel, falling water speeds and joint drives and loads.
-These behaviours first appeared in simulation revision 10.
+hitting the fuel quenches it and emits steam.
 The land made from parameters can be kept on disk between starts
 (`cache.rs`: chunks as in saves, LZ4-compressed, checksummed). The app's
 `land_cache` keeps the world and the first view's coarse levels in the
@@ -347,19 +337,18 @@ are independent of checkpoint formats.
 
 A save (`save.rs`) is a checkpoint of one finished tick: the generator
 parameters, the chunks that differ from what the generator makes (also past
-the generated box), the loaded land past the box (format 12), the water,
+the generated box), the loaded land past the box, the water,
 the bodies and any support searches still in progress. Loading regenerates the
 untouched chunks from the seed. A world built in code (scene kind `Stored`)
 has no generator, so all its chunks are written. Saves carry the format,
-generator and catalog versions and refuse, with a message, what they cannot
-read.
+generator and catalog versions. There is one format and one set of rules:
+a save of another version is refused with a message.
 
-Format 18 keeps the solver translation in metres alongside the
+A save keeps the solver translation in metres alongside the
 position in world cells. Converting to cells and back can lose
 one unit in the last place. On a tipping body even that small
 change in the initial pose can move a later fracture. Public
-edits of the cell position take precedence. Older saves rebuild
-the translation from cells. The file does not preserve internal
+edits of the cell position take precedence. The file does not preserve internal
 solver history, so continuing after a load can still give small
 differences in motion.
 
@@ -373,8 +362,8 @@ takes 17 bytes each, as the words themselves are compared in the pool.
 
 During initial grid construction, workers pack and hash records in buffers
 per Z slab. Merging slabs in order keeps the pool layout reproducible.
-Run `cargo run --release -p papinvox-core --example startup` to time world
-generation and three grid builds at 2.5 cm and compare their hashes.
+The `determinism` example prints the time of world generation and of a
+grid build.
 
 A frame:
 
@@ -544,10 +533,9 @@ cooling column. A one-cell halo carries gas across page boundaries.
 Neighbouring pages interpolate the same velocity vectors at shared
 world positions. Using unwrapped lattice coordinates for this motion
 keeps regularly spaced fires from surging together. Each world voxel
-contains 2×2×2 separately shaded fire cubes, 1.25 cm on a side at the
-default resolution. The transport grid aims for eight samples over the
+contains 2×2×2 separately shaded fire cubes. The transport grid aims for eight samples over the
 flame height and snaps to a whole number of fire cubes. For a 42 cm
-source this gives a 5 cm pitch at all four world resolutions. The grid
+source this gives a 5 cm pitch. The grid
 coarsens if the active region would overflow the page budget.
 `shaders/fire_grid.wgsl` walks to the first hot cube, samples its heat
 once at its centre and shades its visible face. Eight temperature
@@ -577,27 +565,14 @@ how a material looks: gradients and noise in world space, written in a small
 language that is compiled into the trace shader. Editing the file while the
 demo runs reloads it.
 
-### Native rendering on a tighter GPU budget
+### Measuring
 
-`FrameSettings::fast_lighting` keeps the requested output and trace dimensions.
-Both profiles use the same geometry thresholds. At the default bias the
-fine grid covers at least 12 metres where resident, even at reduced render
-scales. Fast lighting spaces skylight probes twice as far apart, reduces
-face occlusion beyond six metres and samples fewer directions
-for contact lighting and haze. The sun map supplies static shadows with an
-approximation outside its coverage. Moving bodies still cast shadows.
-The default path retains the full secondary ray budget.
-
-For a fixed 1080p orbit, set `VOX_BENCH_ROWS=full quality,fast lighting`
-and run `cargo run --release -p papinvox-demo -- --bench --res 8`.
-The four detailed GPU columns in the CSV subdivide trace time, so do
-not add them to the trace total. They are empty when the corresponding
-timestamps are unavailable. Particle time includes grass scans and draws.
-
-Compare `--play --live --res 8 --native` with the same command plus
-`--fast-lighting` in the release demo. Both paths wait for each GPU frame.
-The log includes peak terrain mirroring, physics synchronization and solver
-times. The CSV records each frame's scale and upload size.
+`cargo run --release -p papinvox-demo -- --bench` plays the scene at
+1920 × 1080 and full resolution: standing, a full turn, running over new
+land and digging. Each part prints frame rate and percentiles, the mean
+time of the graphics passes, the slowest tick with its parts and the most
+uploaded in a frame. A game measures itself the same way with
+`Offscreen::measure`.
 
 Large detachments update the fine grid immediately. When the coarse levels
 are idle, a worker reduces a snapshot while the GPU displays the previous
@@ -615,8 +590,8 @@ millions of small blocks that come and go with the land. After a jump to the
 mountains the default heap held 3.9 GB for 2.4 GB in use, the segment heap
 2.6 GB. A game does well to copy both files, since only a program can choose
 its heap.
-At 1.25 cm the terrain collider reads a whole brick per physics cell and
-checks the same majority threshold as the smaller cell groups at other scales.
+The terrain collider reads one brick per physics cell and counts it as solid
+when at least half of it is.
 
 ## The app layer
 

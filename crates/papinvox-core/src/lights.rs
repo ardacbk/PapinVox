@@ -56,7 +56,7 @@ impl BrickLight {
     pub fn flame(&self, shift: Vec3) -> Option<Flame> {
         let w = self.wick?;
         let (lo, hi) = (w.lo + shift, w.hi + shift);
-        Some(Flame { lo, hi, height: w.height * (10 * crate::res()) as f32, radiance: self.radiance, cells: self.cells, beat: beat(lo) })
+        Some(Flame { lo, hi, height: w.height * (10 * crate::RES) as f32, radiance: self.radiance, cells: self.cells, beat: beat(lo) })
     }
 
     /// The flame on the wick of a body at `pos` turned by `rot`. It stands
@@ -141,7 +141,7 @@ pub fn join_flames(mut parts: Vec<Flame>) -> Vec<Flame> {
     if parts.len() < 2 {
         return parts;
     }
-    let span = FLAME_SPAN_M * (10 * crate::res()) as f32;
+    let span = FLAME_SPAN_M * (10 * crate::RES) as f32;
     let key = |f: &Flame| (f.lo.y, f.lo.z, f.lo.x);
     parts.sort_by(|a, b| {
         let (a, b) = (key(a), key(b));
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn indexed_wicks_agree_with_the_full_search_across_negative_buckets() {
-        let span = FLAME_SPAN_M * (10 * crate::res()) as f32;
+        let span = FLAME_SPAN_M * (10 * crate::RES) as f32;
         let mut parts = vec![];
         for y in -9_i32..12 {
             for z in -12_i32..=12 {

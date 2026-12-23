@@ -36,9 +36,17 @@ pub fn hash2(seed: u32, x: i32, y: i32) -> u32 {
     h ^ (h >> 16)
 }
 
+/// A hash as a number in 0..1.
 #[inline]
-fn unit(h: u32) -> f32 {
+pub(crate) fn unit(h: u32) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// 0 at `a`, 1 at `b`, level at both ends.
+#[inline]
+pub(crate) fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// 2D value noise in 0..=1, smooth-interpolated.

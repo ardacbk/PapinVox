@@ -9,13 +9,13 @@ use papinvox_core::cache::{self, Store};
 use papinvox_core::gen::GenParams;
 use papinvox_core::world::World;
 
-/// Bytes the cache folder may hold. The default landscape at 2.5 cm: the
-/// world 103 MB and its coarse levels 133 MB (compressed).
+/// Bytes the cache folder may hold. One landscape is a world and its
+/// coarse levels, both compressed.
 pub const CAP_BYTES: u64 = 400 << 20;
 
 /// What a game hands the engine about a world made from parameters, for
 /// the first view's coarse levels to be kept too (see
-/// [`crate::Engine::land_cache`]).
+/// [`crate::Engine::open`]).
 #[derive(Clone)]
 pub struct LandCache {
     pub store: Store,
@@ -83,23 +83,16 @@ pub fn world_key(p: &GenParams) -> u64 {
 
 /// The world made from `p`: read from the cache when it is there, else
 /// made with `generate` (and to be written: [`LandCache::unwritten`]).
-/// Also whether it was read.
-pub fn world(p: &GenParams, generate: impl FnOnce() -> World) -> (World, Option<LandCache>, bool) {
-    let Some(store) = store() else { return (generate(), None, false) };
+pub fn world(p: &GenParams, generate: impl FnOnce() -> World) -> (World, Option<LandCache>) {
+    let Some(store) = store() else { return (generate(), None) };
     let key = world_key(p);
     if let Some(w) = store.read("world", key).and_then(|b| cache::world_from_bytes(&b, key)) {
-        // the first view's land past the box needs the distant tree
-        // models: drawn now, while the engine is made on few cores
-        if papinvox_core::far::FarLand::new(p).is_some() {
-            let (scene, res) = (p.scene, p.res);
-            std::thread::spawn(move || papinvox_core::flora::prepare_scene_trees(scene, res));
-        }
         let revision = w.revision;
-        return (w, Some(LandCache { store, world_key: key, revision, unwritten: None }), true);
+        return (w, Some(LandCache { store, world_key: key, revision, unwritten: None }));
     }
     let w = generate();
     let snapshot = std::sync::Arc::new(w.snapshot());
-    (w, Some(LandCache { store, world_key: key, revision: snapshot.revision, unwritten: Some(snapshot) }), false)
+    (w, Some(LandCache { store, world_key: key, revision: snapshot.revision, unwritten: Some(snapshot) }))
 }
 
 #[cfg(test)]
@@ -125,7 +118,7 @@ mod tests {
                 Chunk::default()
             }
         }
-        let p = GenParams::custom(register_generator(Terrain).unwrap(), 7, IVec3::ONE, 1);
+        let p = GenParams::custom(register_generator(Terrain).unwrap(), 7, IVec3::ONE);
         let original = world_key(&p);
         assert_eq!(original, world_key(&p));
         VERSION.store(2, Ordering::Relaxed);

@@ -16,21 +16,17 @@ use rapier3d::{
     },
 };
 
-pub(super) fn configure(pw: &mut PhysicsWorld, use_geometry: bool) {
+pub(super) fn configure(pw: &mut PhysicsWorld) {
     // Retain stationary support contacts. For a new patch, merging
     // unrelated, parallel faces loses the identity of the hit voxel.
-    pw.integration_parameters.contact_clustering = !use_geometry;
+    pw.integration_parameters.contact_clustering = false;
     // Resolve the coupled normals on a flat patch, then converge the
     // tangential response without applying friction to positional drift.
     // Keep the solve independent of the speed of other islands. In the
     // six-axis impact trial lateral drift per tick fell below 5 mm.
-    pw.integration_parameters.num_internal_pgs_iterations = if use_geometry { 3 } else { 1 };
-    pw.integration_parameters.num_internal_stabilization_iterations = if use_geometry { 5 } else { 1 };
-    if use_geometry {
-        pw.narrow_phase.set_query_dispatcher(FromGeometry);
-    } else {
-        pw.narrow_phase.set_query_dispatcher(DefaultQueryDispatcher);
-    }
+    pw.integration_parameters.num_internal_pgs_iterations = 3;
+    pw.integration_parameters.num_internal_stabilization_iterations = 5;
+    pw.narrow_phase.set_query_dispatcher(FromGeometry);
 }
 
 struct FromGeometry;
@@ -54,19 +50,17 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for FromGeometr
             // The number and order of visited voxel chunks depend on
             // the growth of the terrain BVH since the last checkpoint.
             // Order by geometry, not by the allocator's subshape ids.
-            let position = |m: &ContactManifold| {
-                let p = m.points.first().unwrap();
-                [m.subshape_pos1().map_or(p.local_p1, |q| *q * p.local_p1), m.subshape_pos2().map_or(p.local_p2, |q| *q * p.local_p2), m.local_n1]
-            };
+            fn places(m: &ContactManifold) -> impl Iterator<Item = [f32; 3]> + '_ {
+                let points = m
+                    .points
+                    .iter()
+                    .flat_map(|p| [m.subshape_pos1().map_or(p.local_p1, |q| *q * p.local_p1), m.subshape_pos2().map_or(p.local_p2, |q| *q * p.local_p2)]);
+                points.chain([m.local_n1]).map(|v| v.to_array())
+            }
             manifolds.retain(|m| !m.points.is_empty());
             manifolds.sort_by(|x, y| {
-                for (a, b) in position(x).into_iter().zip(position(y)) {
-                    let ord = a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)).then_with(|| a.z.total_cmp(&b.z));
-                    if !ord.is_eq() {
-                        return ord;
-                    }
-                }
-                std::cmp::Ordering::Equal
+                let order = |(a, b): ([f32; 3], [f32; 3])| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2]));
+                places(x).zip(places(y)).map(order).find(|o| o.is_ne()).unwrap_or_else(|| x.points.len().cmp(&y.points.len()))
             });
         }
         Ok(())

@@ -33,7 +33,7 @@ pub struct Saves {
     /// functions then use `saves`, and autosaves are off).
     pub dir: Option<PathBuf>,
     /// Optional shared location for the model shelf, otherwise a `plans`
-    /// subfolder of the saves folder. Each resolution has separate slots.
+    /// subfolder of the saves folder.
     pub plans_dir: Option<PathBuf>,
     /// Minutes of play between two autosaves; 0 turns them off.
     pub autosave_minutes: f32,

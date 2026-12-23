@@ -6,8 +6,6 @@ use super::*;
 pub struct FrameSettings {
     pub debug_mode: i32,
     pub shadows: bool,
-    /// Reduce secondary lighting samples without changing geometry detail.
-    pub fast_lighting: bool,
     pub ao: bool,
     pub max_steps: i32,
     pub sun_dir: Vec3,
@@ -16,17 +14,10 @@ pub struct FrameSettings {
     pub brush_radius: i32,
     /// Match the cubic editing brush on the visible voxel faces.
     pub cube_brush: bool,
-    /// Draw the built-in reticle when the application does not supply its own.
-    pub crosshair: bool,
-    /// Material ids shown in the hotbar and the selected slot.
-    pub hotbar: Option<(Vec<u16>, usize)>,
     /// Temporal anti-aliasing (jittered rays blended over frames).
     pub taa: bool,
     /// Pre-filtered shading where a voxel is smaller than a pixel.
     pub far_filter: bool,
-    /// Distant pixels from the coarse levels of the world and the far land
-    /// (when the renderer has them, see `Renderer::set_lod`).
-    pub lod: bool,
     /// Seconds since the last frame, for the effects.
     pub dt: f32,
     /// Grass blades around the camera.
@@ -108,19 +99,15 @@ impl Default for FrameSettings {
         Self {
             debug_mode: 0,
             shadows: true,
-            fast_lighting: false,
             ao: true,
-            max_steps: 1024 * papinvox_core::res(),
+            max_steps: 1024 * papinvox_core::RES,
             sun_dir: crate::sun_at(crate::DEFAULT_HOUR),
             time: 0.0,
             selected: None,
             brush_radius: 0,
             cube_brush: false,
-            crosshair: true,
-            hotbar: None,
             taa: true,
             far_filter: true,
-            lod: true,
             dt: 1.0 / 60.0,
             grass: true,
             shafts: true,

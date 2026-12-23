@@ -7,6 +7,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
 use papinvox_core::fasthash::FastMap;
+use papinvox_core::lights::join_flames;
+use papinvox_core::world::BRICK;
 
 use crate::flames::Batch;
 use crate::*;
@@ -160,67 +162,144 @@ pub fn layout(sources: &[Source], origin: IVec3, size: IVec3, cells_per_metre: f
 pub(crate) struct LightRes {
     pub(crate) list: wgpu::Buffer,
     pub(crate) grid: wgpu::Buffer,
-    /// Capacities in entries.
-    pub(crate) list_cap: usize,
-    pub(crate) grid_cap: usize,
-    /// Number of lights, grid dims and cell size of the uploaded layout.
+    /// Of the uploaded layout: number of lights, grid dims, cell size and
+    /// low corner.
     pub(crate) count: u32,
     pub(crate) dims: IVec3,
     pub(crate) cell: f32,
     pub(crate) origin: IVec3,
-    /// What the uploaded layout was built from: the grid's light revision,
-    /// and whether bodies had lights (they move, so then every frame).
-    pub(crate) built: Option<(u64, bool)>,
-    /// Lights of the near land past the box (grid-local cells), the box
-    /// they are laid out over with the grid's, and what they came from (the
-    /// window's corner and light revision).
-    pub(crate) near: Vec<Source>,
-    pub(crate) near_box: Option<(IVec3, IVec3)>,
-    pub(crate) near_key: Option<(IVec3, u64)>,
-    /// What burns on the near land past the box, brick by brick.
-    pub(crate) near_flames: Vec<Batch>,
+    /// The revision of the grid's lights the uploaded layout was built from.
+    built: Option<u64>,
+    /// Bodies carried some of them.
+    carried: bool,
+    near: NearLights,
     /// The uploaded lights when there are flames among them (they change
     /// from frame to frame).
-    pub(crate) lively: Vec<GpuLight>,
+    lively: Vec<GpuLight>,
     /// Every whole flame, of the land and of bodies (grid-local cells).
     pub(crate) flames: Vec<Batch>,
     /// Finish bits (`papinvox_core::material::Finish::GLASS`, `POLISHED`) of
-    /// what is about: on the near land past the box, and anywhere.
-    pub(crate) near_finish: u8,
+    /// what is about.
     pub(crate) finish: u8,
 }
+
+/// What glows on the near land past the box (grid-local cells).
+#[derive(Default)]
+struct NearLights {
+    /// The window it was gathered from: its corner and light revision.
+    key: Option<(IVec3, u64)>,
+    /// The window's box.
+    reach: Option<(IVec3, IVec3)>,
+    sources: Vec<Source>,
+    flames: Vec<Batch>,
+    finish: u8,
+}
+
+/// Lights are laid out over at most this many grid cells.
+const MAX_GRID_CELLS: f32 = (1 << 20) as f32;
 
 impl LightRes {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self {
-            list: light_buffer(device, "lights", 64 * std::mem::size_of::<lights::GpuLight>()),
-            grid: light_buffer(device, "light grid", 4096 * 4),
-            list_cap: 64,
-            grid_cap: 4096,
+            list: storage_buffer(device, "lights", 64 * std::mem::size_of::<GpuLight>()),
+            grid: storage_buffer(device, "light grid", 4096 * 4),
             count: 0,
             dims: IVec3::ONE,
             cell: 1.0,
             origin: IVec3::ZERO,
             built: None,
-            near: vec![],
-            near_box: None,
-            near_key: None,
-            near_flames: vec![],
+            carried: false,
+            near: NearLights::default(),
             lively: vec![],
             flames: vec![],
-            near_finish: 0,
             finish: 0,
         }
     }
-}
 
-pub(crate) fn light_buffer(device: &wgpu::Device, label: &str, bytes: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: bytes.max(64) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+    /// Light from the glowing cells of the `near` land past the box of
+    /// `size` cells at `origin` too.
+    pub(crate) fn follow_near(&mut self, near: Option<&papinvox_core::lod::Level>, origin: IVec3, size: IVec3) {
+        let key = near.map(|l| (l.grid.origin_brick, l.grid.lights_revision));
+        if key == self.near.key {
+            return;
+        }
+        self.built = None;
+        self.near = NearLights { key, ..Default::default() };
+        let (n, Some(l)) = (&mut self.near, near) else { return };
+        let shift = l.grid.origin_brick * BRICK - origin;
+        n.reach = Some((shift, shift + l.grid.dims * BRICK));
+        let boxed = |at: IVec3| at.cmpge(IVec3::ZERO).all() && at.cmplt(size).all();
+        let outside: Vec<_> = l.grid.light_sources().filter(|(b, _)| !boxed(*b * BRICK + shift)).map(|(_, light)| light).collect();
+        n.finish = outside.iter().fold(0, |f, l| f | l.finish);
+        flames::gather(outside, shift.as_vec3(), glam::Quat::IDENTITY, &mut n.flames, &mut n.sources);
+    }
+
+    /// Lay out the lights of the `grid`, the near land and the bodies at
+    /// `poses` when they changed (`moved`: a body did). Returns whether a
+    /// buffer was replaced by a larger one.
+    pub(crate) fn lay_out(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, poses: &[(Vec3, glam::Quat)], moved: bool) -> bool {
+        let current = self.built == Some(grid.lights_revision);
+        if current && !moved {
+            return false;
+        }
+        let of_bodies = || (0..poses.len()).flat_map(|i| grid.body_lights(i));
+        self.finish = grid.lights.values().chain(of_bodies()).fold(self.near.finish, |f, l| f | l.finish);
+        let carried = of_bodies().any(|l| l.cells > 0 || l.wick.is_some());
+        // (a light that is no longer carried is laid out once more, without it)
+        if current && !carried && !self.carried {
+            return false;
+        }
+        self.built = Some(grid.lights_revision);
+        self.carried = carried;
+        let origin = (grid.origin_brick * BRICK).as_vec3();
+        let mut sources = self.near.sources.clone();
+        self.flames.clone_from(&self.near.flames);
+        flames::gather(grid.light_sources().map(|(_, l)| l), Vec3::ZERO, glam::Quat::IDENTITY, &mut self.flames, &mut sources);
+        for (i, (pos, rot)) in poses.iter().enumerate() {
+            flames::gather(grid.body_lights(i), *pos - origin, *rot, &mut self.flames, &mut sources);
+        }
+        let envelopes = self.flames.iter().map(|b| b.envelope).collect();
+        sources.extend(join_flames(envelopes).iter().map(Source::flame));
+        // the same order every time, whatever the map's order
+        sources.sort_by(|a, b| a.centre.x.total_cmp(&b.centre.x).then(a.centre.y.total_cmp(&b.centre.y)).then(a.centre.z.total_cmp(&b.centre.z)));
+        let cpm = 10.0 * papinvox_core::RES as f32;
+        // over the box and the near land round the eye, the two together
+        // unless they are far apart (then the land round the eye alone: the
+        // box is then too far for its lights to be seen at work)
+        let (mut lo, mut hi) = (IVec3::ZERO, grid.size_cells());
+        if let Some((a, b)) = self.near.reach {
+            let both = (lo.min(a), hi.max(b));
+            let cells = ((both.1 - both.0).as_vec3() / (LIGHT_CELL_M * cpm)).ceil();
+            (lo, hi) = if cells.element_product() <= MAX_GRID_CELLS { both } else { (a, b) };
+        }
+        let lay = layout(&sources, lo, hi - lo, cpm);
+        let mut replaced = false;
+        for (buffer, label, data) in
+            [(&mut self.list, "lights", bytemuck::cast_slice::<_, u8>(&lay.lights)), (&mut self.grid, "light grid", bytemuck::cast_slice(&lay.grid))]
+        {
+            if data.len() as u64 > buffer.size() {
+                *buffer = storage_buffer(device, label, data.len().next_power_of_two());
+                replaced = true;
+            }
+            if !lay.lights.is_empty() {
+                queue.write_buffer(buffer, 0, data);
+            }
+        }
+        self.count = lay.lights.len() as u32;
+        self.lively = if lay.lights.iter().any(|l| l.col[3] < 0.0) { lay.lights } else { vec![] };
+        self.dims = lay.dims;
+        self.cell = lay.cell;
+        self.origin = lay.origin;
+        replaced
+    }
+
+    /// The flames' lights as they are at `time` seconds.
+    pub(crate) fn flicker(&self, queue: &wgpu::Queue, time: f32) {
+        if !self.lively.is_empty() {
+            let now: Vec<GpuLight> = self.lively.iter().map(|l| if l.col[3] < 0.0 { flicker(l, time) } else { *l }).collect();
+            queue.write_buffer(&self.list, 0, bytemuck::cast_slice(&now));
+        }
+    }
 }
 
 #[cfg(test)]

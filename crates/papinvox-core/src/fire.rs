@@ -1,4 +1,4 @@
-//! Fire: 10 cm blocks that burn. A block catches fire when something in it
+//! Fire: bricks (10 cm blocks) that burn. A block catches fire when something in it
 //! burns ([`crate::material::Material::burn`]); what burns turns to glowing
 //! embers ([`ids::EMBER`], which light their surroundings) and, when the
 //! block's burn time is up, to nothing, so what it held up falls. Ten times a
@@ -6,13 +6,12 @@
 //! readily, downwards least. Water touching a burning face puts the block out
 //! and leaves char. A wall or a diagonal gap insulates the fuel.
 //!
-//! Like physics and water the fire works on 10 cm blocks whatever the voxel
-//! size, and like everything in the simulation it is deterministic: the
-//! chances come from a hash of the tick and the block.
+//! Like everything in the simulation it is deterministic: the chances come
+//! from a hash of the tick and the block.
 
 use crate::material::{self, ids};
 use crate::rng::hash2;
-use crate::world::{brick_of, cell_index_in_brick, Brick, ChangeSet, MaterialId, World, AIR, BRICK};
+use crate::world::{brick_of, Brick, ChangeSet, MaterialId, World, AIR, BRICK, CELLS_PER_BRICK};
 use glam::{IVec3, Vec3};
 
 mod contact;
@@ -32,9 +31,7 @@ const DIRS: [IVec3; 6] = [IVec3::Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG
 
 /// Does the 10 cm block holding cell `at` hold anything that burns?
 pub fn can_burn(world: &World, at: IVec3) -> bool {
-    let b = block_of(at);
-    let brick = block_brick(world, b);
-    cells(b).any(|c| material::burn(block_material(world, brick, c)) > 0.0)
+    world.brick(brick_of(at)).is_some_and(|b| (0..CELLS_PER_BRICK).any(|i| material::burn(b.get(i)) > 0.0))
 }
 
 /// The burning blocks, each with the tick it burns out in.
@@ -47,43 +44,16 @@ pub struct Fire {
     pub steam: Vec<Vec3>,
 }
 
-/// The 10 cm block holding a cell.
-pub fn block_of(cell: IVec3) -> IVec3 {
-    cell.div_euclid(IVec3::splat(crate::res()))
+/// The cells of block `b` with their materials, in (z, y, x) order.
+fn cells(world: &World, b: IVec3) -> impl Iterator<Item = (IVec3, MaterialId)> + '_ {
+    let brick = world.brick(b).unwrap_or(&Brick::Empty);
+    let n = if matches!(brick, Brick::Empty) { 0 } else { CELLS_PER_BRICK };
+    (0..n).map(move |i| (b * BRICK + cell_in_brick(i), brick.get(i)))
 }
 
-/// The cells of a 10 cm block, in (z, y, x) order.
-fn cells(b: IVec3) -> impl Iterator<Item = IVec3> {
-    let r = crate::res();
-    let o = b * r;
-    (0..r).flat_map(move |z| (0..r).flat_map(move |y| (0..r).map(move |x| o + IVec3::new(x, y, z))))
-}
-
-// At the supported resolutions a fire block fits inside a single brick.
-// Keep a world lookup fallback for blocks spanning brick boundaries.
-fn block_brick(world: &World, b: IVec3) -> Option<&Brick> {
-    let r = crate::res();
-    let start = b * r;
-    let brick = brick_of(start);
-    if BRICK % r == 0 || brick_of(start + IVec3::splat(r - 1)) == brick {
-        Some(world.brick(brick).unwrap_or(&Brick::Empty))
-    } else {
-        None
-    }
-}
-
-fn block_material(world: &World, brick: Option<&Brick>, c: IVec3) -> MaterialId {
-    brick.map_or_else(|| world.material(c), |v| v.get(cell_index_in_brick(c)))
-}
-
-fn contains_water(world: &World, b: IVec3) -> bool {
-    let brick = block_brick(world, b);
-    match brick {
-        Some(Brick::Empty) => false,
-        Some(Brick::Uniform(m)) => *m == ids::WATER,
-        Some(Brick::Packed(p)) if !p.may_contain(ids::WATER) => false,
-        _ => cells(b).any(|c| block_material(world, brick, c) == ids::WATER),
-    }
+fn cell_in_brick(i: usize) -> IVec3 {
+    let i = i as i32;
+    IVec3::new(i % BRICK, i / BRICK % BRICK, i / (BRICK * BRICK))
 }
 
 impl Fire {
@@ -125,39 +95,31 @@ impl Fire {
     /// cells turn to embers. An empty change when nothing in it burns, it is
     /// already burning, or too many blocks burn.
     pub fn ignite(&mut self, world: &mut World, at: IVec3, tick: u64) -> ChangeSet {
-        self.light(world, at, tick, true)
-    }
-
-    pub(crate) fn light(&mut self, world: &mut World, at: IVec3, tick: u64, contact: bool) -> ChangeSet {
         let mut writes = vec![];
-        self.catch(world, block_of(at), tick, &mut writes, contact);
+        self.catch(world, brick_of(at), tick, &mut writes);
         if writes.is_empty() {
             return ChangeSet::default();
         }
         world.write_cells(&writes)
     }
 
-    /// Light block `b` if it holds something that burns: note when it burns
-    /// out and add its ember writes.
-    fn catch(&mut self, world: &World, b: IVec3, tick: u64, writes: &mut Vec<(IVec3, MaterialId)>, contact: bool) {
+    /// Light block `b` if it holds something dry that burns: note when it
+    /// burns out and add its ember writes.
+    fn catch(&mut self, world: &World, b: IVec3, tick: u64, writes: &mut Vec<(IVec3, MaterialId)>) {
         if self.burning.len() >= MAX_BURNING || self.is_burning(b) {
             return;
         }
         let mut longest = 0.0f32;
         let start = writes.len();
-        let brick = block_brick(world, b);
-        if matches!(brick, Some(Brick::Empty)) {
-            return;
-        }
-        for c in cells(b) {
-            let t = material::burn(block_material(world, brick, c));
+        for (c, m) in cells(world, b) {
+            let t = material::burn(m);
             if t > 0.0 {
                 longest = longest.max(t);
                 writes.push((c, ids::EMBER));
             }
         }
         if writes.len() > start {
-            if contact && contact::wet(world, b, writes[start..].iter().map(|v| v.0)) {
+            if contact::wet(world, b, writes[start..].iter().map(|v| v.0)) {
                 writes.truncate(start);
                 return;
             }
@@ -170,41 +132,26 @@ impl Fire {
     /// char), blocks whose time is up burn away (embers to air), and the
     /// others may set fire to their neighbours. All writes land in one change.
     pub fn step(&mut self, world: &mut World, tick: u64) -> ChangeSet {
-        self.advance(world, tick, true, true)
-    }
-
-    pub(crate) fn advance(&mut self, world: &mut World, tick: u64, contact: bool, water: bool) -> ChangeSet {
-        let embers = |b: IVec3, to: MaterialId, writes: &mut Vec<(IVec3, MaterialId)>| {
-            let brick = block_brick(world, b);
-            writes.extend(cells(b).filter(|&c| block_material(world, brick, c) == ids::EMBER).map(|c| (c, to)));
-        };
+        let embers = |b: IVec3| cells(world, b).filter(|c| c.1 == ids::EMBER).map(|c| c.0);
         let mut writes = vec![];
         let mut done = vec![];
         let mut catch = vec![];
         for (&(x, y, z), &end) in &self.burning {
             let b = IVec3::new(x, y, z);
-            let wet = if contact {
-                let brick = block_brick(world, b);
-                let mut hot = cells(b).filter(|&c| block_material(world, brick, c) == ids::EMBER).peekable();
-                if hot.peek().is_none() {
-                    // The last ember may have been cut out or fallen away.
-                    done.push(b);
-                    continue;
-                }
-                water && contact::wet(world, b, hot)
-            } else {
-                contains_water(world, b) || contains_water(world, b + IVec3::Y)
-            };
-            if wet {
-                if contact {
-                    self.steam.push((b.as_vec3() + 0.5) * crate::res() as f32);
-                }
-                embers(b, ids::CHAR, &mut writes);
+            let mut hot = embers(b).peekable();
+            if hot.peek().is_none() {
+                // The last ember may have been cut out or fallen away.
+                done.push(b);
+                continue;
+            }
+            if contact::wet(world, b, hot) {
+                self.steam.push((b.as_vec3() + 0.5) * BRICK as f32);
+                writes.extend(embers(b).map(|c| (c, ids::CHAR)));
                 done.push(b);
                 continue;
             }
             if end <= tick {
-                embers(b, AIR, &mut writes);
+                writes.extend(embers(b).map(|c| (c, AIR)));
                 done.push(b);
                 continue;
             }
@@ -227,7 +174,7 @@ impl Fire {
         catch.sort_unstable_by_key(|b| (b.z, b.y, b.x));
         catch.dedup();
         for b in catch {
-            self.catch(world, b, tick, &mut writes, contact && water);
+            self.catch(world, b, tick, &mut writes);
         }
         if writes.is_empty() {
             return ChangeSet::default();
@@ -239,15 +186,17 @@ impl Fire {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::{parse_replay, run_headless, write_replay, Command, Sim};
+    use crate::replay::{parse_replay, write_replay};
+    use crate::scene::dm;
+    use crate::sim::{run_headless, Command, Sim};
 
     /// A log post on stone holding a plank deck, and a log post standing in
     /// a pool.
     fn scene() -> World {
-        let mut w = World::with_chunks(IVec3::new(4, 2, 4));
-        w.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), ids::STONE);
-        w.fill_box(IVec3::new(40, 8, 40), IVec3::new(42, 30, 42), ids::LOG);
-        w.fill_box(IVec3::new(34, 30, 34), IVec3::new(48, 31, 48), ids::PLANKS);
+        let mut w = World::with_chunks(dm(4, 2, 4));
+        w.fill_box(IVec3::ZERO, dm(128, 8, 128), ids::STONE);
+        w.fill_box(dm(40, 8, 40), dm(42, 30, 42), ids::LOG);
+        w.fill_box(dm(34, 30, 34), dm(48, 31, 48), ids::PLANKS);
         w
     }
 
@@ -255,22 +204,21 @@ mod tests {
     /// burns away, and the deck falls; stone never burns. The log replays.
     #[test]
     fn a_burning_post_brings_down_its_deck_and_replays() {
-        crate::set_res(1);
         let mut sim = Sim::new(scene());
-        sim.submit(Command::Ignite { at: IVec3::new(40, 6, 40) });
+        sim.submit(Command::Ignite { at: dm(40, 6, 40) });
         sim.step();
         assert!(sim.fire.is_empty(), "stone does not burn");
-        sim.submit(Command::Ignite { at: IVec3::new(40, 9, 40) });
+        sim.submit(Command::Ignite { at: dm(40, 9, 40) });
         let mut most = 0;
         let mut embers_seen = false;
         for _ in 0..60 * 60 {
             sim.step();
             most = most.max(sim.fire.len());
-            embers_seen |= sim.world.material(IVec3::new(41, 20, 41)) == ids::EMBER;
+            embers_seen |= sim.world.material(dm(41, 20, 41)) == ids::EMBER;
         }
         assert!(embers_seen, "the fire climbed the post");
         assert!(most > 20, "{most} blocks burned at once");
-        assert_eq!(sim.world.material(IVec3::new(40, 9, 40)), AIR, "the foot burned away");
+        assert_eq!(sim.world.material(dm(40, 9, 40)), AIR, "the foot burned away");
         assert!(sim.counters.detached_clusters > 0, "what the post held up came loose");
         let again = run_headless(scene(), &parse_replay(&write_replay(&sim.log)).unwrap(), sim.tick);
         assert_eq!(again.digest(), sim.digest());
@@ -280,15 +228,14 @@ mod tests {
     /// middle of a fire carries on exactly.
     #[test]
     fn water_puts_fire_out_and_a_save_carries_on() {
-        crate::set_res(1);
         let mut sim = Sim::new(scene());
-        sim.submit(Command::Ignite { at: IVec3::new(41, 15, 41) });
+        sim.submit(Command::Ignite { at: dm(41, 15, 41) });
         for _ in 0..30 {
             sim.step();
         }
         assert!(!sim.fire.is_empty());
         // checkpoint mid-fire: the loaded run matches the running one
-        let p = crate::gen::GenParams { chunks: IVec3::new(4, 2, 4), scene: crate::gen::Scene::Stored, ..Default::default() };
+        let p = crate::gen::GenParams { chunks: dm(4, 2, 4), scene: crate::gen::Scene::Stored, ..Default::default() };
         let bytes = crate::save::write_checkpoint(&sim, &p);
         let (mut back, _) = crate::save::read_checkpoint(&bytes).unwrap();
         for _ in 0..120 {
@@ -299,13 +246,13 @@ mod tests {
         // water on the deck: the plank under it goes out
         let mut fire = Fire::default();
         let mut w = scene();
-        let plank = IVec3::new(36, 30, 36);
+        let plank = dm(36, 30, 36);
         fire.ignite(&mut w, plank, 0);
-        assert!(fire.is_burning(plank));
+        assert!(fire.is_burning(brick_of(plank)));
         assert_eq!(w.material(plank), ids::EMBER);
-        w.write_cells(&[(plank + IVec3::Y, ids::WATER)]);
+        w.fill_box(dm(36, 31, 36), dm(37, 32, 37), ids::WATER);
         fire.step(&mut w, 6);
-        assert!(!fire.is_burning(plank));
+        assert!(!fire.is_burning(brick_of(plank)));
         assert_eq!(w.material(plank), ids::CHAR);
     }
 }

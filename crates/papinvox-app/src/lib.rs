@@ -18,7 +18,7 @@
 //! fn main() -> Result<(), String> {
 //!     let config = Config { title: "Hello voxels".into(), ..Config::default() };
 //!     // a generated valley; any `World` works (see the examples)
-//!     run(config, || GenParams::at_res(papinvox_core::res()), Hello)
+//!     run(config, || GenParams::default(), Hello)
 //! }
 //! ```
 //!
@@ -44,17 +44,23 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+pub mod args;
 pub mod audio;
 mod autoscale;
 pub mod bindings;
+pub mod diagnostics;
 mod engine;
 #[cfg(feature = "gamepad")]
 mod gamepad;
 mod gfx;
+pub mod import;
 pub mod land_cache;
+pub mod measure;
 pub mod pad;
 pub mod saves;
 pub mod settings;
+mod views;
+pub mod weather;
 
 pub use engine::{
     draw_loading, young_tree, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Effort, Engine, Gauge, GpuInfo, Input, LoadState, LoadStep,
@@ -76,6 +82,7 @@ pub mod prelude {
     pub use papinvox_core::gen::{generate_world, GenParams};
     pub use papinvox_core::material::{ids, register, MaterialDef};
     pub use papinvox_core::world::{EditShape, MaterialId, World, AIR};
+    pub use papinvox_core::{RES, VOXEL_M};
     pub use papinvox_render::Camera;
 }
 
@@ -137,8 +144,8 @@ pub trait Game: 'static {
     fn mouse(&mut self, engine: &mut Engine, button: MouseButton, pressed: bool) {
         let _ = (engine, button, pressed);
     }
-    /// An action went down or up: a built-in one ([indings::action])
-    /// or one the game added with [indings::Bindings::add], from its
+    /// An action went down or up: a built-in one ([`bindings::action`])
+    /// or one the game added with [`bindings::Bindings::add`], from its
     /// key, mouse button or pad button (after the built-in controls saw it).
     fn action(&mut self, engine: &mut Engine, action: &str, pressed: bool) {
         let _ = (engine, action, pressed);
@@ -185,11 +192,8 @@ pub struct Config {
     pub size: (u32, u32),
     /// Start in borderless fullscreen on the current monitor (F11 changes).
     pub fullscreen: bool,
-    /// Voxel size: cells per 10 cm (1 = 10 cm, 2 = 5 cm, 4 = 2.5 cm). [`run`]
-    /// sets it for the whole process before the world is built.
-    pub res: i32,
-    /// Start as a walking player in the middle of the world (otherwise the
-    /// camera flies).
+    /// Start as a walking player, at the first view of a generated scene or
+    /// in the middle of a built world (otherwise the camera flies).
     pub on_foot: bool,
     /// Trace at this share of the window size (0.25..=1); temporal
     /// anti-aliasing resolves to the full size.
@@ -199,9 +203,9 @@ pub struct Config {
     /// back up to `render_scale` once the larger image fits. A game's own
     /// [`ViewRequests::render_scale`] becomes the new upper limit.
     pub auto_scale: bool,
-    /// Start at full resolution even when saved display settings request scaling.
-    /// The player can still change quality from the menu.
-    pub native_on_start: bool,
+    /// Start with `render_scale` and `auto_scale` as they are here even when
+    /// the player saved others. They can still be changed from the menu.
+    pub keep_scale: bool,
     /// The frame rate dynamic resolution aims for.
     pub target_fps: f32,
     /// Wait for the display before showing a frame. Where the display can
@@ -226,9 +230,9 @@ pub struct Config {
     /// Open the default sound output for [`Engine::play`] and the built-in
     /// sounds. Without a device the game runs silent.
     pub audio: bool,
-    /// The saves folder: save slots and autosaves ([saves]).
+    /// The saves folder: save slots and autosaves ([`saves`]).
     pub saves_dir: std::path::PathBuf,
-    /// The settings file ([settings]): read before the window opens and
+    /// The settings file ([`settings`]): read before the window opens and
     /// written when a setting changes; None keeps nothing.
     pub settings: Option<std::path::PathBuf>,
 }
@@ -239,11 +243,10 @@ impl Default for Config {
             title: "PapinVox".into(),
             size: (1280, 720),
             fullscreen: true,
-            res: 4,
             on_foot: true,
             render_scale: 1.0,
             auto_scale: true,
-            native_on_start: false,
+            keep_scale: false,
             target_fps: 60.0,
             vsync: true,
             max_fps: None,
@@ -277,24 +280,31 @@ impl From<GenParams> for Start {
     }
 }
 
-/// Build the world with `world` (after the resolution is set): a [`World`]
+/// Build the world with `world`: a [`World`]
 /// or the [`GenParams`] to generate one from. Then run `game` in a window
 /// until it is closed.
 pub fn run<G: Game, S: Into<Start>>(config: Config, world: impl FnOnce() -> S, game: G) -> Result<(), String> {
-    papinvox_core::set_res(config.res);
-    let mut engine = match world().into() {
-        Start::World(w) => Engine::new(w)?,
-        Start::Generate(p) => Engine::generate(p),
+    let engine = match world().into() {
+        Start::World(w) => {
+            let mut e = Engine::new(w)?;
+            if config.on_foot {
+                let s = e.size();
+                e.walk_at(s.x as f32 * 0.5, s.z as f32 * 0.5);
+            }
+            e
+        }
+        Start::Generate(p) => {
+            let mut e = Engine::open(p);
+            if config.on_foot {
+                e.walk_from_camera();
+            }
+            e
+        }
     };
-    if config.on_foot {
-        let s = engine.size();
-        engine.walk_at(s.x as f32 * 0.5, s.z as f32 * 0.5);
-    }
     run_engine(config, engine, game)
 }
 
-/// Run `game` on an engine built beforehand (the resolution must already be
-/// set and `config.res` is not used; neither is `config.on_foot`).
+/// Run `game` on an engine built beforehand (`config.on_foot` is not used).
 pub fn run_engine<G: Game>(config: Config, engine: Engine, game: G) -> Result<(), String> {
     papinvox_core::gen::frame_thread();
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
@@ -306,8 +316,8 @@ pub fn run_engine<G: Game>(config: Config, engine: Engine, game: G) -> Result<()
 
 /// Like [`run_engine`], but the window opens at once: a loading screen is
 /// shown while `make` builds the engine and the game on another thread (a
-/// world at 2.5 cm takes seconds to generate), then while the first view
-/// is built. The resolution must be set before.
+/// world takes seconds to generate), then while the first view
+/// is built.
 pub fn run_loading<G: Game + Send>(config: Config, make: impl FnOnce() -> Result<(Engine, G), String> + Send + 'static) -> Result<(), String> {
     papinvox_core::gen::frame_thread();
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
@@ -345,12 +355,14 @@ impl<G: Game> Runner<G> {
             let w = engine.use_settings_file(path);
             config.fullscreen = w.fullscreen.unwrap_or(config.fullscreen);
             config.vsync = w.vsync.unwrap_or(config.vsync);
-            config.render_scale = w.render_scale.unwrap_or(config.render_scale);
-            config.auto_scale = w.auto_scale.unwrap_or(config.auto_scale);
+            if !config.keep_scale {
+                config.render_scale = w.render_scale.unwrap_or(config.render_scale);
+                config.auto_scale = w.auto_scale.unwrap_or(config.auto_scale);
+            }
         }
-        if config.native_on_start {
-            config.render_scale = 1.0;
-            config.auto_scale = false;
+        if config.render_scale < 1.0 || config.auto_scale {
+            // the full size is made up of several frames
+            engine.settings.taa = true;
         }
         let audio = if config.audio { audio::Audio::open() } else { None };
         let mut auto_scale = autoscale::AutoScale::new(config.render_scale);
@@ -380,7 +392,6 @@ impl<G: Game> Runner<G> {
 
     fn finish(self) -> Result<(), String> {
         if let Some(w) = &self.win {
-            w.gfx.keep_pipelines();
             println!("closed on {} ({:?})", w.gfx.adapter_info.name, w.gfx.adapter_info.backend);
         }
         self.error.map_or(Ok(()), Err)
@@ -590,9 +601,9 @@ impl<G: Game + Send> ApplicationHandler for Boot<G> {
                     surface: w.surface,
                     config: w.config,
                     modes: w.modes,
-                    info: w.gfx.adapter_info,
-                    device: w.gfx.device,
-                    queue: w.gfx.queue,
+                    info: w.gfx.adapter_info.clone(),
+                    device: w.gfx.device.clone(),
+                    queue: w.gfx.queue.clone(),
                 },
                 pass,
             ));
@@ -642,7 +653,7 @@ struct Fps {
 /// the interactive window and real-time offscreen runs.
 fn advance_live<G: Game>(clock: &mut FixedClock, engine: &mut Engine, game: &mut G, dt: f64) -> f32 {
     let dropped = clock.dropped_time;
-    let (n, alpha) = clock.advance(dt);
+    let (n, alpha) = clock.advance(dt * f64::from(engine.controls.time_pace));
     // paused: the ticks that came due are dropped, not caught up later
     let n = if engine.paused() { 0 } else { n };
     // slow ticks (a heap of pieces tumbling) slow the game down rather
@@ -765,7 +776,7 @@ impl<G: Game> Runner<G> {
         });
         let Some(frame) = acquire(&w.surface, &w.gfx.device, &w.config) else { return };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        w.gfx.draw(&mut self.engine, alpha, dt as f32, self.frame, &view);
+        w.gfx.draw(&mut self.engine, alpha, self.frame, &view);
         w.window.pre_present_notify();
         frame.present();
         self.frame = self.frame.wrapping_add(1);
@@ -959,3 +970,30 @@ impl<G: Game> ApplicationHandler for Runner<G> {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctest;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A quarter of the pace is a quarter of the ticks, and of the time the
+    /// sparks and the water rings go by.
+    #[test]
+    fn slow_motion_slows_everything_alike() {
+        use papinvox_core::world::World;
+        let ticks = |pace: f32| {
+            let mut e = Engine::with_chunks(World::with_chunks(glam::IVec3::ONE), glam::IVec3::ONE);
+            e.input.captured = true;
+            e.controls.time_pace = pace;
+            let (mut clock, mut shown) = (FixedClock::default(), 0.0);
+            for _ in 0..120 {
+                advance_live(&mut clock, &mut e, &mut (), 1.0 / 60.0);
+                e.frame(&mut (), 1.0 / 60.0);
+                shown += e.settings.dt;
+            }
+            (e.sim.tick, shown)
+        };
+        let ((all, time), (slow, slow_time)) = (ticks(1.0), ticks(0.25));
+        assert!((119..=120).contains(&all) && (29..=30).contains(&slow), "{all} ticks, {slow} slowed");
+        assert!((time - 2.0).abs() < 1e-3 && (slow_time - 0.5).abs() < 1e-3, "{time} s, {slow_time} s");
+    }
+}

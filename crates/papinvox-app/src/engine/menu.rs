@@ -540,7 +540,7 @@ impl Engine {
             }
         } else if self.menu.tool == Tool::Water && self.held.is_none() {
             if let Some(at) = self.pump_target() {
-                let side = 2 * papinvox_core::res();
+                let side = 2 * papinvox_core::RES;
                 let lo = papinvox_core::water::wcell(at) * side;
                 self.outline_box(lo, lo + IVec3::splat(side), if self.draining() { GOLD } else { MINT });
             }
@@ -616,6 +616,14 @@ impl Engine {
     pub fn open_menu(&mut self, page: Page) {
         self.input.release_all();
         self.throw_click = false;
+        self.turn_to(page);
+    }
+    /// Show `page` of the menu.
+    fn turn_to(&mut self, page: Page) {
+        // (the catalogue is the build tool's)
+        if page == Page::Build && self.tool() != Tool::Modules && !self.under_build(self.tool()) {
+            self.equip_tool(Tool::Modules);
+        }
         self.menu.page(page);
         if page == Page::Saves {
             self.refresh_slots();
@@ -660,7 +668,7 @@ impl Engine {
         } else if self.draining() || h.normal == IVec3::ZERO {
             None
         } else {
-            let world = if self.sim.world.is_loaded(h.cell) { &self.sim.world } else { &self.near.as_ref()?.world };
+            let world = if self.sim.world.is_loaded(h.cell) { &self.sim.world } else { &self.near()?.world };
             papinvox_core::water::pump_outlet(world, h.cell, h.normal)
         }
     }
@@ -739,54 +747,41 @@ impl Engine {
         true
     }
 
+    /// The page of the menu that `key` opens and closes.
+    fn key_page<G: Game>(&self, game: &G, key: KeyCode) -> Option<Page> {
+        if key == KeyCode::F7 {
+            return game.menu_title().map(|_| Page::Game);
+        }
+        match self.bindings.action_for(Binding::Key(key)).filter(|_| self.controls.editing)? {
+            action::PACK => Some(Page::Tools),
+            action::INVENTORY => Some(Page::Inventory),
+            action::CATALOGUE if self.controls.sculpting => {
+                let catalogue = self.builder.as_ref().is_some_and(|b| b.menu_title().is_some());
+                Some(if catalogue { Page::Build } else { Page::Quick })
+            }
+            _ => None,
+        }
+    }
+
     /// Modal input belongs to the menu, including keys without a binding there.
     pub fn menu_key<G: Game>(&mut self, game: &mut G, key: KeyCode, pressed: bool) -> bool {
         if !self.controls.pause_menu {
             return false;
         }
-        if pressed && self.controls.sculpting && self.controls.editing && key == KeyCode::KeyB && self.bindings.action_for(Binding::Key(key)).is_none() {
-            if !self.paused() {
-                if self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight) {
-                    if self.tool() == Tool::Modules {
-                        self.swap_tool()
-                    } else {
-                        self.equip_tool(Tool::Modules);
-                    }
-                    return true;
-                }
-                // the build catalogue, when the build tool has one
-                if self.builder.as_ref().is_some_and(|b| b.menu_title().is_some()) {
-                    if self.tool() != Tool::Modules && !self.under_build(self.tool()) {
-                        self.equip_tool(Tool::Modules);
-                    }
-                    self.open_menu(Page::Build);
-                    return true;
-                }
-                self.open_menu(Page::Quick);
-                return true;
-            }
-            if matches!(self.menu.page, Page::Quick | Page::Build) {
-                self.resume_menu();
-                return true;
-            }
-        }
-        let inventory = self.controls.editing && self.bindings.action_for(crate::bindings::Binding::Key(key)) == Some(action::INVENTORY);
-        let pack = self.controls.editing && self.bindings.action_for(Binding::Key(key)) == Some(action::PACK);
-        let game_key = key == KeyCode::F7 && game.menu_title().is_some();
+        let page = self.key_page(game, key);
         if !self.paused() {
-            if pressed && pack {
-                self.open_menu(Page::Tools);
+            let Some(page) = page.or((key == KeyCode::Escape).then_some(Page::World)).filter(|_| pressed) else { return false };
+            if matches!(page, Page::Build | Page::Quick) && (self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight)) {
+                // in and out of the build tool without its catalogue
+                if self.tool() == Tool::Modules {
+                    self.swap_tool()
+                } else {
+                    self.equip_tool(Tool::Modules);
+                }
                 return true;
             }
-            if pressed && game_key {
-                self.open_game_page();
-                return true;
-            }
-            if pressed && (key == KeyCode::Escape || inventory) {
-                self.open_menu(if key == KeyCode::Escape { Page::World } else { Page::Inventory });
-                return true;
-            }
-            return false;
+            self.open_menu(page);
+            return true;
         }
         if matches!(key, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
             self.menu.shift = pressed;
@@ -802,27 +797,8 @@ impl Engine {
         }
         match key {
             KeyCode::Escape => self.resume_menu(),
-            _ if game_key => {
-                if self.game_page_open() {
-                    self.resume_menu();
-                } else {
-                    self.menu.page(Page::Game);
-                }
-            }
-            _ if pack => {
-                if self.menu.page == Page::Tools {
-                    self.resume_menu();
-                } else {
-                    self.menu.page(Page::Tools);
-                }
-            }
-            _ if inventory => {
-                if self.menu.page == Page::Inventory {
-                    self.resume_menu();
-                } else {
-                    self.menu.page(Page::Inventory);
-                }
-            }
+            _ if page == Some(self.menu.page) => self.resume_menu(),
+            _ if page.is_some() => self.turn_to(page.unwrap()),
             _ if self.assign_slot(key) => {}
             KeyCode::ArrowUp | KeyCode::ArrowLeft | KeyCode::ArrowDown | KeyCode::ArrowRight => {
                 self.menu.navigate(key);
@@ -834,7 +810,7 @@ impl Engine {
                     self.menu_action(game, a);
                 }
             }
-            _ => match self.bindings.action_for(crate::bindings::Binding::Key(key)) {
+            _ => match self.bindings.action_for(Binding::Key(key)) {
                 Some(action::QUICK_SAVE) => self.quick_save(game, true),
                 Some(action::QUICK_LOAD) => self.quick_save(game, false),
                 _ => {}
@@ -861,12 +837,7 @@ impl Engine {
                     self.builder.get_or_insert(tool);
                 }
             }
-            Action::Page(p) => {
-                self.menu.page(p);
-                if p == Page::Saves {
-                    self.refresh_slots();
-                }
-            }
+            Action::Page(p) => self.turn_to(p),
             Action::Resume => self.resume_menu(),
             Action::Language(lang) => {
                 let next = if lang == Language::English { "en" } else { "tr" };
@@ -1333,10 +1304,10 @@ mod tests {
     use crate::pad::PadButton;
 
     fn scene() -> Engine {
-        let mut world = World::with_chunks(IVec3::splat(1));
-        world.fill_box(IVec3::ZERO, IVec3::new(32, 5, 32), ids::PLANKS);
+        let mut world = World::with_chunks(IVec3::new(4, 6, 4));
+        world.fill_box(IVec3::ZERO, IVec3::new(128, 5, 128), ids::PLANKS);
         let mut e = Engine::new(world).unwrap();
-        e.camera = Camera::look_at(Vec3::new(16.5, 16.0, 14.0), Vec3::new(16.5, 5.0, 16.5), 60.0);
+        e.camera = Camera::look_at(Vec3::new(64.5, 16.0, 62.0), Vec3::new(64.5, 5.0, 64.5), 60.0);
         e.gpu_info.output_size = (1280, 720);
         e
     }
@@ -1351,16 +1322,19 @@ mod tests {
     #[test]
     fn right_blast_cuts_a_rotated_deck_in_its_own_frame() {
         let mut e = scene();
-        let cells: Vec<_> = (0..13).flat_map(|x| (0..5).map(move |z| (IVec3::new(x, 0, z), ids::PLANKS))).collect();
-        let deck = VoxelBody::from_local(0, IVec3::new(13, 1, 5), &cells, Vec3::new(10.0, 11.0, 16.0), glam::Quat::from_rotation_y(0.85));
-        let centre = deck.to_world(Vec3::new(6.5, 0.5, 2.5));
-        e.camera = Camera::look_at(centre + Vec3::new(0.01, 9.0, 0.01), centre, 60.0);
+        let r = papinvox_core::RES;
+        let size = IVec3::new(13, 1, 5) * r;
+        let cells: Vec<_> = (0..size.element_product()).map(|i| (IVec3::new(i % size.x, i / size.x % size.y, i / (size.x * size.y)), ids::PLANKS)).collect();
+        let deck = VoxelBody::from_local(0, size, &cells, Vec3::new(12.0, 60.0, 92.0), glam::Quat::from_rotation_y(0.85));
+        let centre = deck.to_world(size.as_vec3() * 0.5);
+        e.camera = Camera::look_at(centre + Vec3::new(0.01, (9 * r) as f32, 0.01), centre, 60.0);
         e.sim.spawn_body(deck);
         e.menu.tool = Tool::Blast;
         e.apply_equipped(false);
         e.step(&mut ());
         assert_eq!(e.sim.bodies.len(), 2);
-        assert!(e.sim.bodies.iter().all(|part| part.solid == 30));
+        let (a, b) = (e.sim.bodies[0].solid as f32, e.sim.bodies[1].solid as f32);
+        assert!(a + b < cells.len() as f32 && (a / b - 1.0).abs() < 0.1, "{a} and {b} of {} cells", cells.len());
         assert!(e.history.is_empty());
     }
 
@@ -1370,11 +1344,11 @@ mod tests {
     fn placing_fills_open_cells_and_never_the_ground() {
         use papinvox_core::player::Player;
         let mut e = scene();
-        e.sim.world.fill_box(IVec3::new(18, 5, 10), IVec3::new(32, 9, 32), ids::DIRT);
-        e.sim.world.fill_box(IVec3::new(15, 5, 16), IVec3::new(16, 7, 17), ids::FLOWER_RED);
+        e.sim.world.fill_box(IVec3::new(66, 5, 58), IVec3::new(80, 9, 80), ids::DIRT);
+        e.sim.world.fill_box(IVec3::new(63, 5, 64), IVec3::new(64, 7, 65), ids::FLOWER_RED);
         e.step(&mut ());
-        let before: Vec<_> = (0..32 * 16 * 32).map(|i| IVec3::new(i % 32, (i / 32) % 16, i / 512)).map(|p| (p, e.sim.world.material(p))).collect();
-        e.camera = Camera::look_at(Vec3::new(16.5, 16.0, 16.5), Vec3::new(16.5, 4.0, 16.6), 60.0);
+        let before: Vec<_> = (0..32 * 16 * 32).map(|i| IVec3::new(48 + i % 32, (i / 32) % 16, 48 + i / 512)).map(|p| (p, e.sim.world.material(p))).collect();
+        e.camera = Camera::look_at(Vec3::new(64.5, 16.0, 64.5), Vec3::new(64.5, 4.0, 64.6), 60.0);
         e.menu.tool = Tool::Build;
         e.controls.materials = vec![ids::STONE];
         e.controls.brush = 3;
@@ -1390,15 +1364,15 @@ mod tests {
             }
         }
         assert!(placed > 20, "{placed} cells, {}", e.status);
-        assert_ne!(e.sim.world.material(IVec3::new(15, 5, 16)), ids::FLOWER_RED, "the flower gives way");
+        assert_ne!(e.sim.world.material(IVec3::new(63, 5, 64)), ids::FLOWER_RED, "the flower gives way");
         // standing where the brush lands: the rest is built around the player
         assert!(e.undo_last());
         e.step(&mut ());
-        let mut pl = Player::new(Vec3::new(16.5, 8.0, 16.5));
+        let mut pl = Player::new(Vec3::new(64.5, 8.0, 64.5));
         pl.on_ground = true;
         let (lo, hi) = pl.occupied_bounds();
         e.player = Some(pl);
-        let shape = EditShape::Sphere { center: IVec3::new(16, 8, 16), radius: 3.5 };
+        let shape = EditShape::Sphere { center: lo.with_z(64), radius: 3.5 };
         let prefab = e.placement(&shape, ids::STONE).expect("built around the player");
         let corner = shape.bounds().0;
         for (p, _) in prefab.cells_at(corner) {
@@ -1411,9 +1385,9 @@ mod tests {
 
     #[test]
     fn right_stamp_drops_a_body_and_rejects_a_second_copy_inside_it() {
-        let mut e = scene();
-        e.camera = Camera::look_at(Vec3::new(1.0, 16.0, 16.0), Vec3::new(30.0, 16.0, 16.0), 60.0);
-        let mut p = Prefab::new(IVec3::splat(2));
+        let mut e = Engine::new(World::with_chunks(IVec3::new(12, 3, 3))).unwrap();
+        e.camera = Camera::look_at(Vec3::new(8.0, 60.0, 48.0), Vec3::new(300.0, 60.0, 48.0), 60.0);
+        let mut p = Prefab::new(IVec3::splat(8));
         p.cells.fill(ids::PLANKS);
         e.equip_stamp(Arc::new(p));
         e.apply_equipped(false);
@@ -1439,12 +1413,12 @@ mod tests {
     #[test]
     fn stamps_allow_empty_space_but_never_fill_the_player() {
         let mut e = scene();
-        let at = IVec3::new(8, 5, 8);
-        let mut p = Prefab::new(IVec3::new(16, 20, 16));
-        e.player = Some(Player::new(Vec3::new(16.0, 5.0, 16.0)));
+        let at = IVec3::new(32, 5, 32);
+        let mut p = Prefab::new(IVec3::new(64, 160, 64));
+        e.player = Some(Player::new(Vec3::new(64.0, 5.0, 64.0)));
         p.set(IVec3::ZERO, ids::STONE);
         assert!(!e.stamp_blocked(&p, at));
-        p.set(IVec3::new(8, 1, 8), ids::STONE);
+        p.set(IVec3::new(32, 1, 32), ids::STONE);
         assert!(e.stamp_blocked(&p, at));
         e.fly();
         assert!(!e.stamp_blocked(&p, at));

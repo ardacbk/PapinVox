@@ -176,7 +176,7 @@ pub fn object_at(world: &World, at: IVec3, max: usize) -> Option<Vec<(IVec3, Mat
 
 /// Mass of a set of cells, kg.
 pub fn mass_kg(cells: &[(IVec3, MaterialId)]) -> f32 {
-    let v = crate::body::cell_m().powi(3);
+    let v = crate::VOXEL_M.powi(3);
     cells.iter().map(|c| crate::body::density(c.1) * v).sum()
 }
 

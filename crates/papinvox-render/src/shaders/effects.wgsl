@@ -1,19 +1,12 @@
 // Effects simulation on the GPU: particles (spray, foam, bubbles, debris,
 // motes, rain) and grass blades around the camera. Compiled after trace.wgsl, so
-// it reads the world through the same grid (mat_at, trace).
+// it reads the world through the same grids (land_mat, trace).
 //
 // Particles live in a ring of `cap` slots: the CPU hands over a list of
 // emitters each frame, `fx_emit` writes their particles at the ring head
 // (overwriting the oldest), `fx_update` moves every live particle, kills it
 // or keeps it, and appends the survivors to the draw list. Grass is rebuilt
 // by `fx_grass` only when the camera has moved or the terrain changed.
-
-struct Particle {
-    pos: vec3<f32>,
-    life: f32,       // seconds left; <= 0 = free slot
-    vel: vec3<f32>,
-    info: u32,       // kind (4 bits) | size (4) << 4 | material (8) << 8 | seed (16) << 16
-};
 
 struct Emitter {
     pos: vec3<f32>,
@@ -54,21 +47,6 @@ struct FxParams {
 // the last scan's integer world column, root height and generation tag.
 @group(0) @binding(15) var<storage, read_write> grass: array<vec4<u32>>;
 const GRASS_EMPTY: u32 = 0x80000000u;
-
-const K_SPRAY: u32 = 0u;
-const K_FOAM: u32 = 1u;
-const K_BUBBLE: u32 = 2u;
-const K_DEBRIS: u32 = 3u;
-const K_MOTE: u32 = 4u;
-const K_RAIN: u32 = 5u;
-const K_LEAF: u32 = 6u;
-const K_SNOW: u32 = 8u;
-const K_BANK: u32 = 7u;
-const K_SPARK: u32 = 9u;
-const K_SMOKE: u32 = 10u;
-const K_STEAM: u32 = 11u;
-const K_PARCEL: u32 = 12u;
-const MAT_GRASS: u32 = 3u;
 // palette w: material flags (papinvox_render: MAT_FLAG_*); MAT_FLAG_FOLIAGE comes from trace.wgsl
 
 fn pcg(v: u32) -> u32 {
@@ -84,7 +62,7 @@ fn rnd(s: ptr<function, u32>) -> f32 {
 }
 
 fn world_mat(p: vec3<f32>) -> u32 {
-    return mat_at(vec3<i32>(floor(p)), P.grid_dims.xyz, 0u);
+    return fine_mat(vec3<i32>(floor(p)));
 }
 
 fn kind_of(info: u32) -> u32 { return info & 0xFu; }
@@ -139,10 +117,7 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Reject sheltered spawns once, including inside a building. Drifting
     // flakes subsequently use only a point lookup for ground contact.
     if (kind_of(p.info) == K_SNOW) {
-        if (cold_belt(pos.xz) < rnd(&s) || open_column(pos) == 0.0) { p.life = 0.0; }
-        if (P.lod_head.y == 1 && (any(pos.xz < vec2<f32>(0.0)) || any(pos.xz >= vec2<f32>(P.grid_dims.xz*8)))) {
-            if (near_open_column(pos) == 0.0) { p.life = 0.0; }
-        }
+        if (cold_belt(pos.xz) < rnd(&s) || sky_column(pos) == 0.0) { p.life = 0.0; }
     }
     particles[(F.b.x + i) % F.b.w] = p;
 }
@@ -296,14 +271,11 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         // falls at a steady speed; gone where it lands
         p.pos += p.vel * dt;
         let m = world_mat(p.pos);
-        if (m == MAT_WATER || blocks_ray(m) || p.pos.y < 0.0) { dead = true; }
+        if (m == MAT_WATER || blocks_ray(m)) { dead = true; }
     } else if (!dead && k == K_SNOW) {
         let phase = t*(1.4+shade) + f32(seed);
         p.pos += (p.vel + vec3<f32>(cos(phase),0.11*sin(phase),sin(phase*1.3)) * (0.28*cpm))*dt;
-        let c = vec3<i32>(floor(p.pos));
-        if (P.lod_head.y == 1 && (any(c < vec3<i32>(0)) || any(c >= P.grid_dims.xyz*8))) {
-            dead = lod_mat(0,c-P.lod[0].xyz) != 0u;
-        } else { dead = world_mat(p.pos) != 0u; }
+        dead = world_mat(p.pos) != 0u;
     } else if (!dead && k == K_LEAF) {
         let phase = t * 3.0 + f32(seed);
         let flutter = vec3<f32>(cos(phase), 0.22 * sin(phase), sin(phase * 1.3));
@@ -346,26 +318,26 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     alive[slot] = i;
 }
 
-// `near`: the root is on the far land round the eye (level 0), not in the grid.
-fn grass_light(root: vec3<f32>, near: bool) -> u32 {
+// Whether the sun reaches a root on level k (bit 0; -1 the box, 0 the land
+// past it in fine cells), and whether the sky is open over it (bit 1).
+fn grass_light(root: vec3<f32>, k: i32) -> u32 {
     // Sun visibility from just above the ground (glass lets light in).
     pass_glass = true;
     let sun = normalize(P.sun_dir.xyz);
     let lift = root + vec3<f32>(0.0, 0.6, 0.0) + sun * 0.5;
-    var shaded: bool;
-    if (near) { shaded = lod_occluded(lift, sun, 0, u32(P.grid_dims.w) / 2u); }
-    else { shaded = trace(lift, sun, u32(P.grid_dims.w) / 2u).hit || land_occluded(lift, sun, u32(P.grid_dims.w) / 2u); }
-    // Cache vertical exposure separately from sun visibility.
-    var sky = 1.0;
-    if (near) { sky = near_open_column(root); }
-    else { sky = open_column(root); }
+    let steps = u32(P.grid_dims.w) / 2u;
+    var shaded = k < 0 && trace(lift, sun, steps).hit;
+    if (!shaded) {
+        if (k < 0) { shaded = land_occluded(lift, sun, steps); } else { shaded = lod_occluded(lift, sun, k, steps); }
+    }
+    let sky = column_open(k, vec3<i32>(floor(land_frame(root, k))));
     return select(1u, 0u, shaded) | (u32(sky) << 1u);
 }
 
 // Queue only roots whose lighting needs to be recomputed. The second
 // dispatch traces dense batches instead of keeping a whole scan group
 // waiting for a handful of rays at the moving edge of the window.
-fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32, cache: u32, near: bool, refresh: bool) {
+fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32, cache: u32, k: i32, refresh: bool) {
     if (atomicAdd(&draw_args[12], 1u) >= F.c.y) {
         // Never reuse a placeholder if this column returns under budget.
         grass[cache].w = 0u;
@@ -382,7 +354,7 @@ fn append_blade(root: vec3<f32>, d: f32, reach: u32, hq: u32, lit: u32, cache: u
     if (refresh) {
         let job = F.b.w + 2u * atomicAdd(&draw_args[13], 1u);
         alive[job] = slot;
-        alive[job + 1u] = cache | select(0u, 0x80000000u, near);
+        alive[job + 1u] = cache | select(0u, 0x80000000u, k == 0);
     }
     // w: meadow colour (4 bits), height (8 bits), sun (1 bit), reach (11 bits)
     // The magnitude uses all 24 exact integer bits. Sign marks shelter.
@@ -398,7 +370,7 @@ fn fx_light_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let key = alive[job + 1u];
     let cache = key & 0x7FFFFFFFu;
     let blade = bitcast<vec4<f32>>(grass[slot]);
-    let lit = grass_light(blade.xyz, (key >> 31u) != 0u);
+    let lit = grass_light(blade.xyz, i32(key >> 31u) - 1);
     let packed = abs(blade.w) + f32((lit & 1u) << 11u);
     grass[slot].w = bitcast<u32>(select(-packed, packed, lit >= 2u));
     // A stacked column has an invalid tag. Only one root per valid
@@ -408,124 +380,47 @@ fn fx_light_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, near: bool, cache: u32) {
+fn emit_grass(root: vec3<f32>, d: f32, reach: u32, hq: u32, k: i32, cache: u32) {
     // Multiple grass surfaces in one column (a ledge over grass) are
     // uncommon. Leave the tag invalid and rescan those columns in full.
     let first = grass[cache].y == GRASS_EMPTY;
     grass[cache].y = bitcast<u32>(i32(root.y));
     grass[cache].w = select(0u, F.k.z << 2u, first);
-    append_blade(root, d, reach, hq, 0u, cache, near, true);
+    append_blade(root, d, reach, hq, 0u, cache, k, true);
 }
 
-// A grass cell at the water's edge: water beside it at its own height or
-// just above. Blades there would stand on the water surface.
-fn shore_fine(c: vec3<i32>, dims: vec3<i32>) -> bool {
+// Air and leaves: what a blade can grow into.
+fn lets_grow(m: u32) -> bool {
+    return m == 0u || (u32(palette[m].w) & MAT_FLAG_FOLIAGE) != 0u;
+}
+
+// Whether a blade on the grass cell c would stand in water: beside it at its
+// own height or just above, or over it across a thin gap of air (water
+// settled on a slope finer than its own 10 cm grid).
+fn grass_wet(k: i32, c: vec3<i32>) -> bool {
     for (var i = 0; i < 4; i++) {
         let d = select(select(vec3<i32>(0, 0, 1), vec3<i32>(0, 0, -1), i == 3), select(vec3<i32>(1, 0, 0), vec3<i32>(-1, 0, 0), i == 1), i < 2);
-        if (mat_at(c + d, dims, 0u) == MAT_WATER || mat_at(c + d + vec3<i32>(0, 1, 0), dims, 0u) == MAT_WATER) { return true; }
+        if (land_mat(k, c + d) == MAT_WATER || land_mat(k, c + d + vec3<i32>(0, 1, 0)) == MAT_WATER) { return true; }
     }
-    return false;
-}
-
-fn shore_lod(c: vec3<i32>) -> bool {
-    for (var i = 0; i < 4; i++) {
-        let d = select(select(vec3<i32>(0, 0, 1), vec3<i32>(0, 0, -1), i == 3), select(vec3<i32>(1, 0, 0), vec3<i32>(-1, 0, 0), i == 1), i < 2);
-        if (lod_mat(0, c + d) == MAT_WATER || lod_mat(0, c + d + vec3<i32>(0, 1, 0)) == MAT_WATER) { return true; }
-    }
-    return false;
-}
-
-// Water over a grass cell across a thin gap of air (water settled on a
-// slope finer than its own 10 cm grid): no blade, it would stand in the water.
-fn water_over_fine(c: vec3<i32>, dims: vec3<i32>) -> bool {
-    for (var k = 2; k <= 2 * i32(P.resolution.w); k++) {
-        let m = mat_at(c + vec3<i32>(0, k, 0), dims, 0u);
+    for (var i = 2; i <= 2 * i32(DM); i++) {
+        let m = land_mat(k, c + vec3<i32>(0, i, 0));
         if (m == MAT_WATER) { return true; }
-        if (m != 0u && (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u) { return false; }
+        if (!lets_grow(m)) { return false; }
     }
     return false;
-}
-
-fn water_over_lod(c: vec3<i32>) -> bool {
-    for (var k = 2; k <= 2 * i32(P.resolution.w); k++) {
-        let m = lod_mat(0, c + vec3<i32>(0, k, 0));
-        if (m == MAT_WATER) { return true; }
-        if (m != 0u && (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u) { return false; }
-    }
-    return false;
-}
-
-// Whether the cell a cached blade stands in (just above its grass) is
-// water now: the column is scanned again rather than trusting the cache.
-fn root_wet(x: i32, y: i32, z: i32, near: bool) -> bool {
-    if (near) {
-        let o = vec3<i32>(P.lod[0].xyz);
-        return lod_mat(0, vec3<i32>(x, y, z) - o) == MAT_WATER;
-    }
-    return mat_at(vec3<i32>(x, y, z), P.grid_dims.xyz, 0u) == MAT_WATER;
-}
-
-// A column of the grass window past the fine grid, on the far land in fine
-// cells round the eye (level 0 when lod_head.y is 1): the same scan.
-fn grass_near(x: i32, z: i32, base: vec2<f32>, d: f32, reach: u32, hq: u32, cache: u32) {
-    let o = vec3<i32>(P.lod[0].xyz);
-    let bd = P.lod[1].xyz;
-    let cx = x - o.x;
-    let cz = z - o.z;
-    if (cx < 0 || cz < 0 || cx >= bd.x * 8 || cz >= bd.z * 8) { return; }
-    var y = min(F.g.y - o.y, bd.y * 8 - 1);
-    let above = lod_mat(0, vec3<i32>(cx, y + 1, cz));
-    var open = above == 0u || (u32(palette[above].w) & MAT_FLAG_FOLIAGE) != 0u;
-    while (y >= max(F.g.w - o.y, 0)) {
-        let c = vec3<i32>(cx, y, cz);
-        let b = c / 8;
-        let e = lod_brick(0, b);
-        if (e == 0u) { y = b.y * 8 - 1; open = true; continue; }
-        // as in the box: a mixed brick with no grass is crossed at once
-        // (cell by cell, the near land's scan took 8 to 20 ms when it moved)
-        if ((e & UNIFORM_BIT) == 0u && lod_brick_without_grass(e)) {
-            let low = lod_cell(0, e, vec3<i32>(c.x - b.x * 8, 0, c.z - b.z * 8));
-            open = low == 0u || (u32(palette[low].w) & MAT_FLAG_FOLIAGE) != 0u;
-            y = b.y * 8 - 1;
-            continue;
-        }
-        let mat = lod_cell(0, e, c - b * 8);
-        let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-        if (mat == MAT_GRASS && open && !shore_lod(c) && !water_over_lod(c)) { emit_grass(vec3<f32>(base.x, f32(y + o.y + 1), base.y), d, reach, hq, true, cache); }
-        open = through;
-        if ((e & UNIFORM_BIT) != 0u) { y = b.y * 8 - 1; } else { y -= 1; }
-    }
 }
 
 // Whether a mixed brick (`entry`) holds no grass, from its palette: the
 // scan below then crosses it at once. False where that cannot be told.
-fn brick_without_grass(entry: u32) -> bool {
-    let off = entry - 1u;
-    let hdr = pool[off];
-    var base = off + 1u;
-    if ((hdr & PACKED_FULL) == 0u) { base += 16u; }
-    let b = hdr & 0xFFu;
-    if (b == 0u) { return (pool[base] & 0xFFFFu) != MAT_GRASS; }
+fn brick_without_grass(g: Grid, entry: u32) -> bool {
+    let rec = g.pool + entry - 1u;
+    let head = land_word(g.src, rec);
+    let base = rec + select(17u, 1u, (head & PACKED_FULL) != 0u);
+    let b = head & 0xFFu;
     if (b == 16u) { return false; }
-    let n = (hdr >> 8u) & 0x1FFu;
+    let n = select((head >> 8u) & 0x1FFu, 1u, b == 0u);
     for (var i = 0u; i < n; i++) {
-        if (((pool[base + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == MAT_GRASS) { return false; }
-    }
-    return true;
-}
-
-// brick_without_grass for a record in the near land's pool
-fn lod_brick_without_grass(entry: u32) -> bool {
-    let off = u32(P.lod[2].x) + entry - 1u;
-    let hdr = lw(0, off);
-    var base = off + 1u;
-    if ((hdr & PACKED_FULL) == 0u) { base += 16u; }
-    let b = hdr & 0xFFu;
-    if (b == 0u) { return (lw(0, base) & 0xFFFFu) != MAT_GRASS; }
-    if (b == 16u) { return false; }
-    let n = (hdr >> 8u) & 0x1FFu;
-    for (var i = 0u; i < n; i++) {
-        if (((lw(0, base + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu) == MAT_GRASS) { return false; }
+        if (((land_word(g.src, base + (i >> 1u)) >> ((i & 1u) * 16u)) & 0xFFFFu) == MAT_GRASS) { return false; }
     }
     return true;
 }
@@ -565,16 +460,18 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rank2 = rank * rank;
     let reach = u32(mix(1.0 / 3.0, 1.0, rank2 * rank2) * 2047.0);
     if (d > radius * f32(reach) / 2047.0 + f32(F.k.y)) { return; }
-    let dims = P.grid_dims.xyz;
-    let near = x < 0 || z < 0 || x >= dims.x * 8 || z >= dims.z * 8;
-    if (near && P.lod_head.y != 1) { return; }
-    let dm = f32(P.resolution.w);
-    let site = base / dm;
+    // the grid the column is in, and its cells' distance from the box's
+    let size = P.grid_dims.xyz * 8;
+    let k = select(-1, 0, x < 0 || z < 0 || x >= size.x || z >= size.z);
+    if (k >= P.lod_head.y) { return; }
+    let g = grid_of(k);
+    let o = vec3<i32>(lod_corner(k));
+    let site = base / DM;
     let meadow = meadow_patch(site * 0.065);
     let tuft = meadow_patch(site * 0.43 + vec2<f32>(23.0, -27.0));
     let fleck = rnd(&s);
     let ear = fleck > 0.92 && tuft > 0.56 && meadow > 0.48;
-    let h = dm * (0.23 + tuft * 0.68 + 0.41 * rnd(&s) + select(0.0,0.27,ear));
+    let h = DM * (0.23 + tuft * 0.68 + 0.41 * rnd(&s) + select(0.0,0.27,ear));
     let tone = clamp(0.54 * meadow + 0.29 * tuft + 0.17 * fleck,0.0,1.0);
     let hue = select(u32(round(14.0 * tone)), 15u, ear);
     let hq = (hue << 8u) | u32(clamp(h * 16.0, 8.1, 255.0));
@@ -593,15 +490,15 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lo = F.patch_lo.xyz;
     let hi = F.patch_hi.xyz;
     let edited = x >= lo.x && x < hi.x && z >= lo.z && z < hi.z;
-    let wet = old.y != GRASS_EMPTY && root_wet(x, bitcast<i32>(old.y), z, near);
+    // (water where the cached blade stands)
+    let wet = old.y != GRASS_EMPTY && land_mat(k, vec3<i32>(x, bitcast<i32>(old.y), z) - o) == MAT_WATER;
     // The far land in fine cells was replaced: the same land where the old
     // one reached this column (a brick in from its edge, for the shore
     // tests) over the same rows (the scan reads no others).
-    let o = P.lod[0].xyz;
-    let top = o.y + P.lod[1].y * 8;
+    let top = o.y + g.dims.y * 8;
     let kept = x >= F.kept_lo.x + 8 && x < F.kept_hi.x - 8 && z >= F.kept_lo.z + 8 && z < F.kept_hi.z - 8
         && max(F.kept_lo.y, F.g.w) == max(o.y, F.g.w) && min(F.kept_hi.y, F.g.y + 2) == min(top, F.g.y + 2);
-    if (!edited && !wet && (old.w >> 2u) == F.k.z - 1u && all(old.xz == coord) && (!near || (F.k.w & 2u) == 0u || kept)) {
+    if (!edited && !wet && (old.w >> 2u) == F.k.z - 1u && all(old.xz == coord) && (k < 0 || (F.k.w & 2u) == 0u || kept)) {
         var lit = old.w & 3u;
         if (old.y != GRASS_EMPTY) {
             let root = vec3<f32>(base.x, f32(bitcast<i32>(old.y)), base.y);
@@ -613,43 +510,35 @@ fn fx_grass(@builtin(global_invocation_id) gid: vec3<u32>) {
             let refresh = (F.k.w & 1u) != 0u || changed;
             lit = select(lit, 0u, refresh);
             grass[cache].w = tag | lit;
-            append_blade(root, d, reach, hq, lit, cache, near, refresh);
+            append_blade(root, d, reach, hq, lit, cache, k, refresh);
             return;
         }
         grass[cache].w = tag | lit;
         return;
     }
     grass[cache] = vec4<u32>(coord.x, GRASS_EMPTY, coord.y, tag);
-    if (near) {
-        grass_near(x, z, base, d, reach, hq, cache);
-        return;
-    }
     // An overhang and the ground below can both grow grass. Visit each
     // exposed surface in the window, skipping homogeneous spans at once.
-    var y = min(F.g.y, dims.y * 8 - 1);
-    let above = mat_at(vec3<i32>(x, y + 1, z), dims, 0u);
-    var open = above == 0u || (u32(palette[above].w) & MAT_FLAG_FOLIAGE) != 0u;
-    while (y >= max(F.g.w, 0)) {
-        let c = vec3<i32>(x, y, z);
-        let b = c / 8;
-        let ge = group_entry(b / 4, dims);
-        if (ge == 0u) { y = (b.y / 4) * 32 - 1; open = true; continue; }
-        let e = page_entry(ge, b);
-        if (e == 0u) { y = b.y * 8 - 1; open = true; continue; }
-        // (a crown's leaves and twigs: no grass in the brick, only whether
-        // its lowest cell in the column lets light down matters)
-        if ((e & UNIFORM_BIT) == 0u && brick_without_grass(e)) {
-            let low = cell_mat(e, vec3<i32>(c.x - b.x * 8, 0, c.z - b.z * 8));
-            open = low == 0u || (u32(palette[low].w) & MAT_FLAG_FOLIAGE) != 0u;
-            y = b.y * 8 - 1;
+    var c = vec3<i32>(x, F.g.y, z) - o;
+    if (c.x < 0 || c.z < 0 || c.x >= g.dims.x * 8 || c.z >= g.dims.z * 8) { return; }
+    c.y = min(c.y, g.dims.y * 8 - 1);
+    var open = lets_grow(land_mat(k, c + vec3<i32>(0, 1, 0)));
+    while (c.y >= max(F.g.w - o.y, 0)) {
+        let e = brick_of(g, c >> vec3<u32>(3u));
+        // (the lowest cell of the brick or group in this column)
+        let foot = vec3<i32>(c.x, c.y & ~i32(e.y), c.z);
+        // Of a mixed brick without grass (a crown's leaves and twigs) only
+        // that cell matters: whether it lets light down. Cell by cell the
+        // near land's scan took 8 to 20 ms when it moved.
+        let whole = e.x == 0u || (e.x & UNIFORM_BIT) != 0u;
+        if (e.x == 0u || (!whole && brick_without_grass(g, e.x))) {
+            open = lets_grow(land_mat(k, foot));
+            c.y = foot.y - 1;
             continue;
         }
-        let mat = cell_mat(e, c - b * 8);
-        let through = mat == 0u || (u32(palette[mat].w) & MAT_FLAG_FOLIAGE) != 0u;
-        if (mat == MAT_GRASS && open && !shore_fine(c, dims) && !water_over_fine(c, dims)) { emit_grass(vec3<f32>(base.x, f32(y + 1), base.y), d, reach, hq, false, cache); }
-        open = through;
-        if ((ge & UNIFORM_BIT) != 0u) { y = (b.y / 4) * 32 - 1; }
-        else if ((e & UNIFORM_BIT) != 0u) { y = b.y * 8 - 1; }
-        else { y -= 1; }
+        let m = land_mat(k, c);
+        if (m == MAT_GRASS && open && !grass_wet(k, c)) { emit_grass(vec3<f32>(base.x, f32(c.y + o.y + 1), base.y), d, reach, hq, k, cache); }
+        open = lets_grow(m);
+        c.y = select(c.y, foot.y, whole) - 1;
     }
 }

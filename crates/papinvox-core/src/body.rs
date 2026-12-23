@@ -1,7 +1,7 @@
 //! Detached voxel bodies.
 //!
 //! A body owns a dense local voxel grid. Its frame origin is the corner of local
-//! cell (0,0,0): `world = pos + rot * local` (units: cells, 10 cm). Rapier sees the
+//! cell (0,0,0): `world = pos + rot * local` (units: cells). Rapier sees the
 //! same frame in metres, so the drawn volume, the collider and the mass
 //! properties share one transform.
 
@@ -9,14 +9,9 @@ pub use crate::body_cells::BodyCells;
 use crate::fasthash::FastMap;
 use crate::material::blocks_ray;
 use crate::world::{EditShape, MaterialId, AIR};
+use crate::VOXEL_M;
 use glam::{DMat3, DVec3, IVec3, Mat3, Quat, Vec3};
 use std::collections::HashMap;
-
-/// Size of one cell in metres (runtime resolution).
-#[inline]
-pub fn cell_m() -> f32 {
-    crate::voxel_size_m()
-}
 
 /// Density (kg/m³) by material id; unknown ids weigh like water.
 pub fn density(m: MaterialId) -> f32 {
@@ -62,7 +57,7 @@ impl Moments {
 type MaterialMoments = std::collections::BTreeMap<MaterialId, Moments>;
 
 fn large_mass(moments: &MaterialMoments) -> MassProps {
-    let s = cell_m() as f64;
+    let s = VOXEL_M as f64;
     let mut total = Moments::empty();
     for (&m, props) in moments {
         let kg = density(m) as f64 * s.powi(3);
@@ -124,7 +119,7 @@ fn grid_moments(cells: &BodyCells, dims: IVec3) -> MaterialMoments {
 /// 0.1 m cube of density ρ(material). COM = Σ mᵢ pᵢ / M; inertia about the COM
 /// = Σ cube self-inertia (m s²/6 per axis) + point-mass terms (parallel axis).
 pub fn mass_properties(cells: impl Iterator<Item = (IVec3, MaterialId)>, density: impl Fn(MaterialId) -> f32) -> MassProps {
-    let s = cell_m() as f64;
+    let s = VOXEL_M as f64;
     let vol = s * s * s;
     let (mut m_sum, mut first, mut second) = (0.0f64, DVec3::ZERO, DMat3::ZERO);
     for (c, mat) in cells {
@@ -207,7 +202,7 @@ pub struct Motion {
 impl Motion {
     /// Velocity (m/s) of the material point at world position `p` (cells).
     pub fn at(&self, p: Vec3) -> Vec3 {
-        self.linvel + self.angvel.cross((p - self.com) * cell_m())
+        self.linvel + self.angvel.cross((p - self.com) * VOXEL_M)
     }
 }
 
@@ -249,6 +244,8 @@ pub struct VoxelBody {
     pub(crate) shed_bricks: Option<(u64, Vec<IVec3>)>,
     /// A felled tree coming down or losing its leaves (see [`crate::fall`]).
     pub fall: Option<crate::fall::Fall>,
+    /// Seconds it has moved slowly enough to fall asleep.
+    pub drowsy_s: f32,
     /// Ticks it has been lying still.
     pub still: u32,
 }
@@ -302,7 +299,7 @@ impl Owners {
 
 impl VoxelBody {
     pub(crate) fn position_m(&self) -> Vec3 {
-        let cm = cell_m();
+        let cm = VOXEL_M;
         if self.origin_m / cm == self.pos {
             self.origin_m
         } else {
@@ -354,7 +351,7 @@ impl VoxelBody {
             revision: 1,
             pos,
             rot,
-            origin_m: pos * cell_m(),
+            origin_m: pos * VOXEL_M,
             prev_pos: pos,
             prev_rot: rot,
             linvel: Vec3::ZERO,
@@ -367,6 +364,7 @@ impl VoxelBody {
             edit_bounds: None,
             shed_bricks: None,
             fall: None,
+            drowsy_s: 0.0,
             still: 0,
         };
         if solid >= LARGE_PIECE {
@@ -400,7 +398,7 @@ impl VoxelBody {
             self.moments.clear();
             self.mass = mass_properties(self.solid_cells(), density);
         }
-        self.linvel += self.angvel.cross((self.com_world() - com) * cell_m());
+        self.linvel += self.angvel.cross((self.com_world() - com) * VOXEL_M);
         self.set_shape_revision(self.revision + 1);
     }
 
@@ -426,7 +424,7 @@ impl VoxelBody {
             self.mass = mass_properties(self.solid_cells(), density);
         }
         // the centre of mass moved within the piece: so does its velocity
-        self.linvel += self.angvel.cross((self.com_world() - com) * cell_m());
+        self.linvel += self.angvel.cross((self.com_world() - com) * VOXEL_M);
         self.shed_bricks = Some((self.revision, bricks));
         self.set_shape_revision(self.revision + 1);
     }
@@ -434,19 +432,6 @@ impl VoxelBody {
     /// Local coordinates of the solid cells, ordered by y, then z, then x.
     pub fn solid_cells_yzx(&self) -> impl Iterator<Item = IVec3> + '_ {
         self.cells.solid_yzx().map(|(c, _)| c)
-    }
-
-    /// Runs (start, length) of solid cells along +x, ordered by y, then z, then x.
-    pub fn solid_runs_yzx(&self) -> impl Iterator<Item = (IVec3, u32)> + '_ {
-        let mut cells = self.cells.solid_yzx().map(|(c, _)| c).peekable();
-        std::iter::from_fn(move || {
-            let s = cells.next()?;
-            let mut n = 1;
-            while cells.next_if(|c| *c == s + IVec3::X * n as i32).is_some() {
-                n += 1;
-            }
-            Some((s, n))
-        })
     }
 
     #[inline]
@@ -462,12 +447,10 @@ impl VoxelBody {
         SolidCells { cells: &self.cells, row: vec![AIR; self.dims.x.max(0) as usize], at: IVec3::ZERO, x: usize::MAX, next: (0, 0) }
     }
 
-    /// A tall part cut loose stands balanced on its cut and takes long to
-    /// start falling (a tree cut straight through has no notch to tip it).
-    /// The motion it starts with to tip over towards where it leans: a spin
-    /// about the middle of its foot (angular velocity in rad/s, world axes,
-    /// and the matching velocity of its centre of mass in m/s). A tree can
-    /// have a wider crown than its height but still stand on a narrow trunk.
+    /// The motion that starts a tall part cut loose tipping over towards
+    /// where it leans: a spin about the middle of its foot (rad/s, world
+    /// axes) and the matching velocity of its centre of mass (m/s). Without
+    /// it, a tree cut straight through stands balanced on its cut for long.
     pub fn felling_tip(&self) -> (Vec3, Vec3) {
         self.stance().map_or((Vec3::ZERO, Vec3::ZERO), |s| self.tip(&s, s.lean))
     }
@@ -477,17 +460,17 @@ impl VoxelBody {
     pub(crate) fn tip(&self, s: &Stance, dir: Vec3) -> (Vec3, Vec3) {
         let w = Vec3::Y.cross(dir) * if s.trunk { TRUNK_TIP } else { FELLING_TIP };
         // the foot stays put: the centre of mass turns about it
-        (w, w.cross(self.rot * (self.mass.com - s.foot) * cell_m()))
+        (w, w.cross(self.rot * (self.mass.com - s.foot) * VOXEL_M))
     }
 
     /// How a tall part stands on its cut; none for one that will not tip.
     pub(crate) fn stance(&self) -> Option<Stance> {
         let d = self.dims;
-        if d.y < (2.0 / cell_m()) as i32 {
+        if d.y < (2.0 / VOXEL_M) as i32 {
             return None;
         }
         // where it stands: the cells of its lowest 10 cm
-        let foot = (0.1 / cell_m()).ceil() as i32;
+        let foot = crate::RES;
         let mut bottom = self.solid_cells_yzx().peekable();
         let low = bottom.peek().map_or(0, |c| c.y);
         let (mut sum, mut n) = (Vec3::ZERO, 0.0f32);
@@ -673,7 +656,7 @@ impl VoxelBody {
             return vec![];
         }
         // Colliders round to 10 cm. Anything narrower would wedge the halves.
-        let gap = crate::res() * 5 / 4;
+        let gap = crate::RES * 5 / 4;
         let wood = |m| blocks_ray(m) && !leaf(m);
         let bits = |b: IVec3| {
             let o = b * 8;
@@ -690,11 +673,11 @@ impl VoxelBody {
                 c
             };
             let torn: crate::fasthash::FastSet<IVec3> = cells.iter().map(|&c| flatten(c)).collect();
-            let reach = (crate::res() / 2).max(1);
+            let reach = crate::RES / 2;
             let (cut_lo, cut_hi) = cells.iter().fold((local, local), |(l, h), &c| (l.min(c), h.max(c)));
             let (mut lo, mut hi) = ((cut_lo - IVec3::splat(reach)).max(IVec3::ZERO), (cut_hi + IVec3::splat(reach + 1)).min(self.dims));
             lo[axis] = at.max(0);
-            hi[axis] = (at + (crate::res() / 2).max(1)).min(self.dims[axis]);
+            hi[axis] = (at + crate::RES / 2).min(self.dims[axis]);
             let beside = |c: IVec3| {
                 let flat = flatten(c);
                 (-reach..=reach).any(|u| {
@@ -849,14 +832,46 @@ impl VoxelBody {
     /// [`Self::into_parts_after_carve`] with the grid of every part
     /// starting a multiple of `grid` cells from this body's (see
     /// [`Self::from_world_cells_on`]).
-    pub(crate) fn into_parts_on(mut self, removed: &[(IVec3, MaterialId)], motion: Motion, next_id: &mut u64, grid: i32) -> Vec<VoxelBody> {
-        let snap = |min: IVec3| min.div_euclid(IVec3::splat(grid)) * grid;
-        const DIRS: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+    pub(crate) fn into_parts_on(self, removed: &[(IVec3, MaterialId)], motion: Motion, next_id: &mut u64, grid: i32) -> Vec<VoxelBody> {
         if self.solid == 0 {
             return vec![];
         }
-        let d = self.dims;
-        let idx = |c: IVec3| (c.x + c.y * d.x + c.z * d.x * d.y) as usize;
+        let (mut loose, rest) = self.parts_around(removed);
+        // largest first, then by the first cell in storage order
+        loose.sort_by_key(|p| (std::cmp::Reverse(p.len()), self.index(p[0])));
+        let lost: usize = loose.iter().map(|p| p.len()).sum();
+        // The large remainder retains its coordinate system and allocation.
+        // Physics and rendering can then apply the same local damage region.
+        // Rebox substantial splits and small remnants to release empty space.
+        let kept = self.solid - lost;
+        if rest && kept >= LARGE_PIECE && lost + removed.len() < kept / 2 && self.moments_revision == self.revision && !self.moments.is_empty() {
+            self.drop_parts(removed, loose, motion, next_id, grid)
+        } else {
+            self.break_up(loose, rest, motion, next_id, grid)
+        }
+    }
+
+    fn index(&self, c: IVec3) -> usize {
+        (c.x + c.y * self.dims.x + c.z * self.dims.x * self.dims.y) as usize
+    }
+
+    /// A part cut out of this body goes on as this body moves; its grid
+    /// starts at `min` of this one's.
+    fn part_moves(&self, part: &mut VoxelBody, min: IVec3, motion: Motion) {
+        let offset = min.as_vec3();
+        part.pattern = self.pattern + min;
+        part.prev_pos = self.prev_pos + self.prev_rot * offset;
+        part.prev_rot = self.prev_rot;
+        part.linvel = motion.at(part.com_world());
+        part.angvel = motion.angvel;
+    }
+
+    /// The parts that the hole `removed` left, by looking round it from every
+    /// side at once until at most one is still growing: the cells of the
+    /// complete ones, in storage order, and whether that rest is there too.
+    fn parts_around(&self, removed: &[(IVec3, MaterialId)]) -> (Vec<Vec<IVec3>>, bool) {
+        const DIRS: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+        let idx = |c: IVec3| self.index(c);
         let solid = |c: IVec3| blocks_ray(self.get(c));
         // seeds: the solid cells next to the hole, one group each
         let mut owner = Owners::new(self.cells.len());
@@ -927,128 +942,105 @@ impl VoxelBody {
             batch = (batch * 2).min(64);
         }
         let roots: Vec<u32> = (0..stacks.len() as u32).filter(|&g| root[g as usize] == g).collect();
-        // complete parts: their cells; the one still growing (if any) is the rest
         let rest = roots.iter().copied().find(|&g| !stacks[g as usize].is_empty());
         let mut done: Vec<Vec<IVec3>> = roots.iter().filter(|&&g| Some(g) != rest).map(|&g| std::mem::take(&mut cells[g as usize])).collect();
         for p in &mut done {
             p.sort_by_key(|c| (c.z, c.y, c.x));
         }
-        // the parts in the order rebuild_parts gives: largest first, then by
-        // the first cell in storage order; None = the rest
-        let small: usize = done.iter().map(|p| p.len()).sum();
-        // The large remainder retains its coordinate system and allocation.
-        // Physics and rendering can then apply the same local damage region.
-        // Rebox substantial splits and small remnants to release empty space.
-        if rest.is_some()
-            && self.solid - small >= LARGE_PIECE
-            && small + removed.len() < (self.solid - small) / 2
-            && self.moments_revision == self.revision
-            && !self.moments.is_empty()
-        {
-            let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
-            let mut subtract = |c: IVec3, m: MaterialId| {
-                lo = lo.min(c);
-                hi = hi.max(c);
-                self.moments.get_mut(&m).expect("material in body").add_run(c, 1, -1.0);
-            };
-            for &(c, m) in removed {
+        (done, rest.is_some())
+    }
+
+    /// The `loose` parts leave as bodies of their own, and this one stays as
+    /// it is without them (listed first).
+    fn drop_parts(mut self, removed: &[(IVec3, MaterialId)], loose: Vec<Vec<IVec3>>, motion: Motion, next_id: &mut u64, grid: i32) -> Vec<VoxelBody> {
+        let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
+        let mut subtract = |c: IVec3, m: MaterialId| {
+            lo = lo.min(c);
+            hi = hi.max(c);
+            self.moments.get_mut(&m).expect("material in body").add_run(c, 1, -1.0);
+        };
+        for &(c, m) in removed {
+            subtract(c, m);
+        }
+        let mut taken = Vec::with_capacity(loose.len());
+        for part in loose {
+            self.solid -= part.len();
+            let cells: Vec<_> = part.into_iter().map(|c| (c, self.cells.replace(c, AIR))).collect();
+            for &(c, m) in &cells {
                 subtract(c, m);
             }
-            done.sort_by_key(|p| (std::cmp::Reverse(p.len()), idx(p[0])));
-            let mut parts = Vec::with_capacity(1 + done.len());
-            for part in done {
-                let cells: Vec<_> = part
-                    .into_iter()
-                    .map(|c| {
-                        let m = self.cells.replace(c, AIR);
-                        subtract(c, m);
-                        (c, m)
-                    })
-                    .collect();
-                let mut b = Self::from_world_cells_on(*next_id, &cells, grid);
-                *next_id += 1;
-                let offset = b.pos;
-                b.pos = self.pos + self.rot * offset;
-                b.rot = self.rot;
-                b.pattern = self.pattern + offset.as_ivec3();
-                b.prev_pos = self.prev_pos + self.prev_rot * offset;
-                b.prev_rot = self.prev_rot;
-                b.linvel = motion.at(b.com_world());
-                b.angvel = motion.angvel;
-                parts.push(b);
-            }
-            self.solid -= small;
-            self.mass = large_mass(&self.moments);
-            // Cells beside a cut can change colour with it.
-            self.edit_bounds = Some((self.revision, (lo - 1).max(IVec3::ZERO), (hi + 1).min(self.dims - 1)));
-            self.set_shape_revision(self.revision + 1);
-            self.linvel = motion.at(self.com_world());
-            self.angvel = motion.angvel;
-            self.sleeping = false;
-            parts.insert(0, self);
-            return parts;
+            taken.push(cells);
         }
-        let mut cells_left = std::mem::take(&mut self.cells);
-        // Keep the large remainder in its original allocation. Only move the
-        // completed fragments out before cropping the remainder.
-        let fragments: Vec<_> = done
-            .iter()
-            .map(|part| {
-                let min = snap(part.iter().fold(IVec3::MAX, |a, &c| a.min(c)));
-                let max = part.iter().fold(IVec3::MIN, |a, &c| a.max(c));
-                let local: Vec<_> = part.iter().map(|&c| (c - min, cells_left.replace(c, AIR))).collect();
-                (min, max - min + IVec3::ONE, local)
-            })
-            .collect();
-        let rest_first = rest.map(|_| cells_left.solid().first().map_or(0, |&(c, _)| idx(c)));
-        let mut order: Vec<(usize, usize, Option<usize>)> = done.iter().enumerate().map(|(i, p)| (p.len(), idx(p[0]), Some(i))).collect();
-        if let Some(f) = rest_first {
-            order.push((self.solid - small, f, None));
+        let mut parts = Vec::with_capacity(1 + taken.len());
+        for cells in taken {
+            let mut b = Self::from_world_cells_on(*next_id, &cells, grid);
+            *next_id += 1;
+            let min = b.pos.as_ivec3();
+            b.pos = self.to_world(b.pos);
+            b.rot = self.rot;
+            self.part_moves(&mut b, min, motion);
+            parts.push(b);
         }
-        order.sort_by_key(|&(n, first, _)| (std::cmp::Reverse(n), first));
-        let mut out = vec![];
-        for (k, &(n, _, which)) in order.iter().enumerate() {
-            let id = if k == 0 {
-                self.id
-            } else {
-                *next_id += 1;
-                *next_id - 1
-            };
-            let (min, mut b) = match which {
-                Some(i) => {
-                    let (min, dims, local) = &fragments[i];
-                    (*min, VoxelBody::from_local(id, *dims, local, self.to_world(min.as_vec3()), self.rot))
-                }
-                None => {
-                    // the rest: the old cells without the complete parts, cropped
-                    let (mut min, mut max) = (IVec3::MAX, IVec3::MIN);
-                    let mut r = vec![AIR; d.x as usize];
-                    for z in 0..d.z {
-                        for y in 0..d.y {
-                            if !cells_left.row(y, z, &mut r) {
-                                continue;
-                            }
-                            if let (Some(a), Some(b)) = (r.iter().position(|&m| m != AIR), r.iter().rposition(|&m| m != AIR)) {
-                                min = min.min(IVec3::new(a as i32, y, z));
-                                max = max.max(IVec3::new(b as i32, y, z));
-                            }
-                        }
+        self.mass = large_mass(&self.moments);
+        // Cells beside a cut can change colour with it.
+        self.edit_bounds = Some((self.revision, (lo - 1).max(IVec3::ZERO), (hi + 1).min(self.dims - 1)));
+        self.set_shape_revision(self.revision + 1);
+        self.linvel = motion.at(self.com_world());
+        self.angvel = motion.angvel;
+        self.sleeping = false;
+        parts.insert(0, self);
+        parts
+    }
+
+    /// Every part becomes a body in a box of its own, the largest first under
+    /// this body's id.
+    fn break_up(mut self, loose: Vec<Vec<IVec3>>, rest: bool, motion: Motion, next_id: &mut u64, grid: i32) -> Vec<VoxelBody> {
+        let snap = |min: IVec3| min.div_euclid(IVec3::splat(grid)) * grid;
+        let mut cells = std::mem::take(&mut self.cells);
+        let mut parts: Vec<(usize, VoxelBody, IVec3)> = Vec::with_capacity(loose.len() + 1);
+        for part in &loose {
+            let min = snap(part.iter().fold(IVec3::MAX, |a, &c| a.min(c)));
+            let max = part.iter().fold(IVec3::MIN, |a, &c| a.max(c));
+            let local: Vec<_> = part.iter().map(|&c| (c - min, cells.replace(c, AIR))).collect();
+            let b = VoxelBody::from_local(0, max - min + IVec3::ONE, &local, self.to_world(min.as_vec3()), self.rot);
+            parts.push((self.index(part[0]), b, min));
+        }
+        if rest {
+            // what is left in the old cells, cropped (kept in the original
+            // allocation where it still fills the box)
+            let d = self.dims;
+            let (mut min, mut max, mut first) = (IVec3::MAX, IVec3::MIN, None);
+            let mut r = vec![AIR; d.x as usize];
+            for z in 0..d.z {
+                for y in 0..d.y {
+                    if !cells.row(y, z, &mut r) {
+                        continue;
                     }
-                    let min = snap(min);
-                    let nd = max - min + IVec3::ONE;
-                    let g = if min == IVec3::ZERO && nd == d { std::mem::take(&mut cells_left) } else { cells_left.crop(min, nd) };
-                    (min, Self::from_grid(id, nd, g, n, self.to_world(min.as_vec3()), self.rot))
+                    if let (Some(a), Some(b)) = (r.iter().position(|&m| m != AIR), r.iter().rposition(|&m| m != AIR)) {
+                        first = first.or(Some(IVec3::new(a as i32, y, z)));
+                        min = min.min(IVec3::new(a as i32, y, z));
+                        max = max.max(IVec3::new(b as i32, y, z));
+                    }
                 }
-            };
-            b.set_shape_revision(if k == 0 { self.revision + 1 } else { 1 });
-            b.pattern = self.pattern + min;
-            b.prev_pos = self.prev_pos + self.prev_rot * min.as_vec3();
-            b.prev_rot = self.prev_rot;
-            b.linvel = motion.at(b.com_world());
-            b.angvel = motion.angvel;
-            out.push(b);
+            }
+            let min = snap(min);
+            let size = max - min + IVec3::ONE;
+            let cells = if min == IVec3::ZERO && size == d { cells } else { cells.crop(min, size) };
+            let solid = self.solid - loose.iter().map(|p| p.len()).sum::<usize>();
+            let b = Self::from_grid(0, size, cells, solid, self.to_world(min.as_vec3()), self.rot);
+            parts.push((first.map_or(0, |c| self.index(c)), b, min));
         }
-        out
+        parts.sort_by_key(|(first, b, _)| (std::cmp::Reverse(b.solid), *first));
+        for (k, (_, b, min)) in parts.iter_mut().enumerate() {
+            b.id = self.id;
+            if k > 0 {
+                b.id = *next_id;
+                *next_id += 1;
+            }
+            b.set_shape_revision(if k == 0 { self.revision + 1 } else { 1 });
+            self.part_moves(b, *min, motion);
+        }
+        parts.into_iter().map(|(_, b, _)| b).collect()
     }
 
     /// Engine-side hash input (shape + quantised pose).
@@ -1071,26 +1063,20 @@ impl VoxelBody {
 mod tests {
     use super::*;
     use crate::material::ids::*;
+    use crate::scene::{block, dm};
+    use crate::RES;
 
     fn cube(n: i32, m: MaterialId) -> Vec<(IVec3, MaterialId)> {
-        let mut v = vec![];
-        for z in 0..n {
-            for y in 0..n {
-                for x in 0..n {
-                    v.push((IVec3::new(x, y, z), m));
-                }
-            }
-        }
-        v
+        block(IVec3::splat(n), m)
     }
 
     /// 1 m³ homogeneous bodies of 600 and 1000 kg/m³ weigh 600 and 1000 kg (±0.1 %).
     #[test]
     fn density_gives_mass() {
         for rho in [600.0f32, 1000.0] {
-            let mp = mass_properties(cube(10, STONE).into_iter(), |_| rho);
+            let mp = mass_properties(cube(10 * RES, STONE).into_iter(), |_| rho);
             assert!((mp.mass_kg - rho).abs() <= rho * 0.001, "{} vs {rho}", mp.mass_kg);
-            assert!((mp.com - Vec3::splat(5.0)).length() < 1e-4);
+            assert!((mp.com - Vec3::splat(5.0 * RES as f32)).length() < 1e-3);
             // solid cube inertia M a²/6 about its centre, a = 1 m
             let i = rho / 6.0;
             for a in 0..3 {
@@ -1098,24 +1084,24 @@ mod tests {
             }
         }
         // catalog materials: planks 600 kg/m³
-        let b = VoxelBody::from_local(1, IVec3::splat(10), &cube(10, PLANKS), Vec3::ZERO, Quat::IDENTITY);
+        let b = VoxelBody::from_local(1, dm(10, 10, 10), &cube(10 * RES, PLANKS), Vec3::ZERO, Quat::IDENTITY);
         assert!((b.mass.mass_kg - 600.0).abs() < 0.6);
     }
 
     /// Mixed materials: COM shifts towards the dense half.
     #[test]
     fn mixed_material_com() {
-        let mut cells = cube(10, PLANKS);
+        let mut cells = cube(10 * RES, PLANKS);
         for c in cells.iter_mut() {
-            if c.0.x >= 5 {
+            if c.0.x >= 5 * RES {
                 c.1 = STONE;
             }
         }
         let mp = mass_properties(cells.into_iter(), density);
-        // halves at x = 2.5 and 7.5 with masses 300 and 1300 kg
-        let expect = (2.5 * 300.0 + 7.5 * 1300.0) / 1600.0;
+        // halves at x = 2.5 and 7.5 dm with masses 300 and 1300 kg
+        let expect = (2.5 * 300.0 + 7.5 * 1300.0) / 1600.0 * RES as f32;
         assert!((mp.mass_kg - 1600.0).abs() < 1.0);
-        assert!((mp.com.x - expect).abs() < 1e-3, "{} vs {expect}", mp.com.x);
+        assert!((mp.com.x - expect).abs() < 1e-2, "{} vs {expect}", mp.com.x);
     }
 
     /// Body raycast agrees with a brute-force point march, also when rotated.
@@ -1151,7 +1137,7 @@ mod tests {
         let removed = b.carve(&EditShape::Cell(IVec3::new(5 + 8, 5, 5)));
         assert_eq!(removed.len(), 1);
         // reference: momentum of the remaining material under the parent's motion
-        let p_ref: Vec3 = b.solid_cells().map(|(c, m)| motion.at(b.to_world(c.as_vec3() + Vec3::splat(0.5))) * density(m) * 0.001).sum();
+        let p_ref: Vec3 = b.solid_cells().map(|(c, m)| motion.at(b.to_world(c.as_vec3() + Vec3::splat(0.5))) * density(m) * crate::VOXEL_M.powi(3)).sum();
         let mut next = 100;
         let parts = b.rebuild_parts(motion, &mut next);
         assert_eq!(parts.len(), 2);
@@ -1161,8 +1147,6 @@ mod tests {
         assert!((p - p_ref).length() <= p_ref.length() * 0.01, "{p} vs {p_ref}");
     }
 
-    /// The appearance anchor follows the material: after a turn, a move and a
-    /// split, every cell of every part sits at the same pattern cell as before.
     /// Digging into a body: the quick rebuild gives exactly the bodies the
     /// full search gives, through holes, cuts in two and crumbs.
     #[test]
@@ -1269,12 +1253,14 @@ mod tests {
 
     #[test]
     fn a_wide_crown_tips_on_a_narrow_trunk() {
-        let mut cells: Vec<_> = (0..32).map(|y| (IVec3::new(24, y, 0), LOG)).collect();
-        cells.extend((0..49).map(|x| (IVec3::new(x, 32, 0), LEAVES)));
+        // a stem 2 m tall under a crown wider than that, one cell thick
+        let (h, w) = (20 * RES, 30 * RES);
+        let mut cells: Vec<_> = (0..h).map(|y| (IVec3::new(w / 2, y, 0), LOG)).collect();
+        cells.extend((0..w).map(|x| (IVec3::new(x, h, 0), LEAVES)));
         let tree = VoxelBody::from_world_cells(3, &cells);
         assert!(tree.dims.x > tree.dims.y);
         assert!(tree.felling_tip().0.length() > 0.0);
-        cells.extend((0..49).filter(|&x| x != 24).map(|x| (IVec3::new(x, 0, 0), LOG)));
+        cells.extend((0..w).filter(|&x| x != w / 2).map(|x| (IVec3::new(x, 0, 0), LOG)));
         assert_eq!(VoxelBody::from_world_cells(3, &cells).felling_tip(), (Vec3::ZERO, Vec3::ZERO));
     }
 
@@ -1294,6 +1280,8 @@ mod tests {
         }
     }
 
+    /// The appearance anchor follows the material: after a turn, a move and a
+    /// split, every cell of every part sits at the same pattern cell as before.
     #[test]
     fn split_parts_keep_the_pattern() {
         let cells: Vec<(IVec3, MaterialId)> = (0..12).flat_map(|x| (0..3).map(move |y| (IVec3::new(x, y, 1), if y == 0 { STONE } else { PLANKS }))).collect();

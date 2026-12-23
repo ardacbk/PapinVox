@@ -1,15 +1,16 @@
-//! Small trees for planting. All species fit a single clipboard stamp even
-//! at eight cells per decimetre. Branches meet their canopy face to face.
+//! Small trees for planting. All species fit a single clipboard stamp.
+//! Branches meet their canopy face to face.
 use super::construction::TREES;
 use super::*;
 use ids::{AIR, *};
 use papinvox_core::sim::Growth;
 
-// Work on a five-centimetre lattice for stepped tips and knotty limbs.
-// Each block is expanded without smoothing on the final voxel grid.
+/// Lattice cells per decimetre: a five-centimetre lattice for stepped tips
+/// and knotty limbs, each cell expanded on the voxel grid.
+const DM: i32 = 2;
+
 struct Sapling {
     plan: Prefab,
-    dm: i32,
     trunk: MaterialId,
     leaf: MaterialId,
     accent: MaterialId,
@@ -18,14 +19,14 @@ struct Sapling {
 
 impl Sapling {
     fn at(&self, p: [i32; 3]) -> IVec3 {
-        (IVec3::from(p) + IVec3::new(8, 0, 8)) * self.dm
+        (IVec3::from(p) + IVec3::new(8, 0, 8)) * DM
     }
 
     // A stepped, slightly flattened spray, flecked in clumps. Use square
     // patches of noise to avoid one-cell confetti around every silhouette.
     fn spray(&mut self, p: [i32; 3], size: [i32; 3]) {
         let base = self.at(p);
-        let [a, b, c] = size.map(|v| v * self.dm);
+        let [a, b, c] = size.map(|v| v * DM);
         let salt = self.seed * 71 + p[0] * 11 + p[1] * 3 + p[2] * 7;
         for z in -c..=c {
             for x in -a..=a {
@@ -54,7 +55,7 @@ impl Sapling {
         let delta = self.at(b) - start;
         let span = delta.abs().max_element().max(1);
         let mut prev = start;
-        let width = if thick { 2 * self.dm } else { self.dm };
+        let width = if thick { 2 * DM } else { DM };
         let half = IVec3::new(width / 2, 0, width / 2);
         for j in 1..=span {
             let p = start + delta * j / span;
@@ -122,10 +123,10 @@ impl Sapling {
         self.bough([0, 17, 0], [0, 27, 0], false);
     }
 
-    fn finish(mut self, r: i32, turn: i32) -> Prefab {
+    fn finish(mut self, size: i32, turn: i32) -> Prefab {
         // A branch tip cropped by the plan bounds must not start a rain
         // of free-falling leaf cells. Keep only the rooted component.
-        let step = r / self.dm;
+        let step = (size / DM).max(1);
         let mut grown = Prefab::new(self.plan.size * step);
         let mut stack = vec![self.at([0, 0, 0])];
         while let Some(at) = stack.pop() {
@@ -171,11 +172,11 @@ pub struct Planting {
 }
 
 /// The young tree [`Tool::Grove`] plants, without its footing: `size` is
-/// cells per decimetre of its plan (the world's own resolution plants a
-/// three-metre tree, half of it one half as tall), `turn` quarter turns.
+/// cells per decimetre of its plan (2, 4 or 8: a tree three metres tall at
+/// 8, half as tall at 4), `turn` quarter turns.
 /// Its trunk rises from the middle of its bottom.
 pub fn young_tree(kind: usize, size: i32, turn: i32) -> Prefab {
-    tree(kind.min(TREES.len() - 1), size.max(1), turn)
+    tree(kind.min(TREES.len() - 1), size, turn)
 }
 
 /// A tree growing up from a young one (see [`Engine::grow_tree`]).
@@ -231,7 +232,7 @@ impl Engine {
     pub fn grow_tree(&mut self, planted: u64, at: IVec3, from: Arc<Prefab>, kind: usize, seed: u32, base: IVec3) {
         self.rooted(planted);
         let kind = grown_kind(kind);
-        let _ = papinvox_core::flora::grown_ready(kind, seed, res());
+        let _ = papinvox_core::flora::grown_ready(kind, seed);
         self.field.growing.push(Growing { kind, seed, base, from: Some((at, from)), next: None });
     }
 
@@ -246,7 +247,7 @@ impl Engine {
         let mut done = vec![];
         for i in 0..self.field.growing.len() {
             let g = &self.field.growing[i];
-            let Some(tree) = papinvox_core::flora::grown_ready(g.kind, g.seed, res()) else { continue };
+            let Some(tree) = papinvox_core::flora::grown_ready(g.kind, g.seed) else { continue };
             let y = g.next.unwrap_or(tree.lo.y);
             let (mut end, mut cells) = (y, 0);
             while end < tree.hi.y && (end == y || cells + tree.rows(end, end + 1).iter().map(|r| r.1 as usize).sum::<usize>() <= CELLS) {
@@ -276,12 +277,10 @@ impl Engine {
     }
 }
 
-pub(super) fn tree(kind: usize, r: i32, turn: i32) -> Prefab {
+pub(super) fn tree(kind: usize, size: i32, turn: i32) -> Prefab {
     let (_, trunk, leaf) = TREES[kind];
-    let dm = r.min(2);
     let mut model = Sapling {
-        plan: Prefab::new(IVec3::new(16, 31, 16) * dm),
-        dm,
+        plan: Prefab::new(IVec3::new(16, 31, 16) * DM),
         trunk,
         leaf,
         seed: turn + kind as i32,
@@ -292,7 +291,7 @@ pub(super) fn tree(kind: usize, r: i32, turn: i32) -> Prefab {
     } else {
         model.branching(kind);
     }
-    model.finish(r, turn)
+    model.finish(size, turn)
 }
 
 #[cfg(test)]
@@ -302,7 +301,7 @@ mod tests {
     fn young_trees_have_individual_crowns_and_fit_the_clipboard() {
         let mut outlines = std::collections::BTreeSet::new();
         for (i, &(_, bark, leaves)) in TREES.iter().enumerate() {
-            for r in [1, 2, 4, 8] {
+            for r in [2, 4, 8] {
                 let p = tree(i, r, i as i32);
                 assert!(p.cells.len() <= papinvox_core::prefab::MAX_CELLS);
                 assert_eq!(p.get(IVec3::new(8, 5, 8) * r), bark);

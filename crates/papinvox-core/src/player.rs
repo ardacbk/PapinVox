@@ -6,27 +6,42 @@ use crate::material::blocks_player;
 use crate::world::World;
 use glam::{IVec3, Vec3};
 
-pub const HALF_W: f32 = 3.0; // 0.6 m wide
-pub const HEIGHT: f32 = 16.5; // 1.65 m
-pub const EYE: f32 = 15.0;
+/// Cells per decimetre: the player's sizes (cells) and speeds (cells/s)
+/// are written in decimetres.
+const DM: f32 = crate::RES as f32;
+
+/// Half the width of the body: it is 0.6 m wide.
+pub const HALF_W: f32 = 3.0 * DM;
+pub const HEIGHT: f32 = 16.5 * DM;
+pub const EYE: f32 = 15.0 * DM;
 /// Crouching: body and eye height.
-pub const CROUCH_HEIGHT: f32 = 11.0;
-pub const CROUCH_EYE: f32 = 9.5;
-/// The highest step walked up without a jump (0.3 m: a stair, a kerb, a low root).
-pub const STEP_UP: i32 = 3;
+pub const CROUCH_HEIGHT: f32 = 11.0 * DM;
+pub const CROUCH_EYE: f32 = 9.5 * DM;
+/// The highest step walked up without a jump (a stair, a kerb, a low root).
+pub const STEP_UP: f32 = 3.0 * DM;
 /// Steepest slope walked up without a jump: rise per unit of horizontal
 /// distance (tan 50°). A run of steps steeper than this needs jumps.
 pub const MAX_SLOPE: f32 = 1.19;
-/// Loose bodies are climbed only this high (0.2 m); taller ones get pushed.
-pub const STEP_UP_BODY: i32 = 2;
-pub const GRAVITY: f32 = 98.1; // cells/s²
-pub const JUMP_V: f32 = 42.0; // ≈ 0.9 m jump
-/// Swimming: rise speed with jump held, sink speed without (cells/s at 10 cm).
-pub const SWIM_UP: f32 = 20.0;
-pub const SINK: f32 = 8.0;
+/// The highest ledge over the feet the hands pull the player onto, with
+/// jump held in the air: from the ground a wall of some 1.8 m.
+pub const LEDGE: f32 = 9.5 * DM;
+/// The same out of the water, over the feet of a swimmer: a bank 40 cm
+/// over the surface.
+pub const BANK: f32 = 14.0 * DM;
+/// How fast the hands pull the player up.
+pub const PULL_UP: f32 = 22.0 * DM;
+/// Loose bodies are climbed only this high; taller ones get pushed.
+pub const STEP_UP_BODY: i32 = 2 * crate::RES;
+pub const GRAVITY: f32 = 98.1 * DM;
+pub const JUMP_V: f32 = 42.0 * DM; // ≈ 0.9 m jump
+/// Swimming: rise speed with jump held, sink speed without.
+pub const SWIM_UP: f32 = 20.0 * DM;
+pub const SINK: f32 = 8.0 * DM;
 /// In water the player moves this fraction of the wished velocity.
 pub const SWIM_PACE: f32 = 0.6;
-const SUB: f32 = 0.25;
+const FALL_MAX: f32 = 300.0 * DM;
+/// Longest move between two looks at what is in the way.
+const SUB: f32 = 0.25 * DM;
 
 #[derive(Clone, Debug)]
 pub struct Player {
@@ -41,14 +56,17 @@ pub struct Player {
     /// How high the feet may still step up (cells): a step uses it up, walking
     /// on refills it along [`MAX_SLOPE`] up to [`STEP_UP`].
     climb: f32,
+    /// The hands hold a ledge: the height the feet are going to.
+    ledge: Option<f32>,
+    /// Jump has been held since the last ledge: it is not a new jump.
+    held: bool,
 }
 
 /// Does the box [min, max) overlap a cell that stops the player (see
 /// [`blocks_player`]) or an unloaded chunk (the sky over the loaded land
 /// is open)?
 /// Walks the bricks it touches: empty and uniform bricks are decided at once,
-/// only mixed ones are read cell by cell over the overlap (at 2.5 cm the
-/// player box is ~39 000 cells, mostly in empty or solid bricks).
+/// only mixed ones are read cell by cell over the overlap.
 pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
     use crate::world::{Brick, BRICK};
     let lo = min.floor().as_ivec3();
@@ -106,18 +124,14 @@ fn box_collides_cells(world: &World, min: Vec3, max: Vec3) -> bool {
     false
 }
 
-/// Eye height above the feet (standing), in cells.
-pub fn eye_height() -> f32 {
-    EYE * crate::res() as f32
-}
-
-fn step_cells() -> f32 {
-    (STEP_UP * crate::res()) as f32
-}
-
 impl Player {
     pub fn new(pos: Vec3) -> Self {
-        Self { pos, vel: Vec3::ZERO, on_ground: false, swimming: false, crouching: false, climb: step_cells() }
+        Self { pos, vel: Vec3::ZERO, on_ground: false, swimming: false, crouching: false, climb: STEP_UP, ledge: None, held: false }
+    }
+
+    /// Pulling up onto a ledge.
+    pub fn climbing(&self) -> bool {
+        self.ledge.is_some()
     }
 
     /// Body height in cells (lower when crouching).
@@ -131,12 +145,11 @@ impl Player {
 
     pub fn eye(&self) -> Vec3 {
         let e = if self.crouching { CROUCH_EYE } else { EYE };
-        self.pos + Vec3::Y * e * crate::res() as f32
+        self.pos + Vec3::Y * e
     }
 
     fn bounds_h(p: Vec3, h: f32) -> (Vec3, Vec3) {
-        let s = crate::res() as f32;
-        (p - Vec3::new(HALF_W * s, 0.0, HALF_W * s), p + Vec3::new(HALF_W * s, h * s, HALF_W * s))
+        (p - Vec3::new(HALF_W, 0.0, HALF_W), p + Vec3::new(HALF_W, h, HALF_W))
     }
 
     pub(crate) fn bounds(&self, p: Vec3) -> (Vec3, Vec3) {
@@ -198,7 +211,7 @@ impl Player {
     /// The thin box under the feet used to find what the player stands on.
     pub fn feet_box(&self) -> (Vec3, Vec3) {
         let (a, b) = self.bounds(self.pos);
-        (Vec3::new(a.x, a.y - 0.1 * crate::res() as f32, a.z), Vec3::new(b.x, a.y, b.z))
+        (Vec3::new(a.x, a.y - 0.1 * DM, a.z), Vec3::new(b.x, a.y, b.z))
     }
 
     /// `wish`: desired horizontal velocity (cells/s).
@@ -209,7 +222,6 @@ impl Player {
     /// [`Self::step`] with extra obstacles: `extra(min, max)` says whether a
     /// box (world cells) overlaps one (moving bodies).
     pub fn step_with(&mut self, world: &World, extra: &dyn Fn(Vec3, Vec3) -> bool, wish: Vec3, jump: bool, dt: f32) {
-        let s = crate::res() as f32;
         let h = self.height();
         let blocked = |p: Vec3| {
             let (a, b) = Self::bounds_h(p, h);
@@ -220,40 +232,46 @@ impl Player {
         if blocked(self.pos) && !self.collides_at(world, self.pos) {
             let up = |k: i32| self.pos + Vec3::Y * k as f32;
             let back = Vec3::new(-wish.x, 0.0, -wish.z).normalize_or_zero();
-            let free = (1..=STEP_UP_BODY * crate::res())
+            let free = (1..=STEP_UP_BODY)
                 .map(up)
-                .chain((1..=(2.0 * HALF_W * s) as i32).filter(|_| back != Vec3::ZERO).map(|k| self.pos + back * k as f32))
-                .chain((1..=(h * s) as i32).map(up))
+                .chain((1..=(2.0 * HALF_W) as i32).filter(|_| back != Vec3::ZERO).map(|k| self.pos + back * k as f32))
+                .chain((1..=h as i32).map(up))
                 .find(|&p| !blocked(p));
             if let Some(p) = free {
                 self.pos = p;
                 self.vel.y = self.vel.y.max(0.0);
             }
         }
-        let chest = (self.pos + Vec3::Y * (HEIGHT * s * 0.6)).floor().as_ivec3();
+        let chest = (self.pos + Vec3::Y * (HEIGHT * 0.6)).floor().as_ivec3();
         if self.swimming {
             self.crouching = false;
         }
         self.swimming = world.material(chest) == crate::material::ids::WATER;
-        if self.swimming {
+        self.held &= jump;
+        if !jump || (wish.x == 0.0 && wish.z == 0.0) {
+            self.ledge = None; // let go
+        }
+        if let Some(top) = self.ledge {
+            self.vel = Vec3::new(wish.x, PULL_UP.min((top - self.pos.y) / dt), wish.z);
+        } else if self.swimming {
             self.vel.x = wish.x * SWIM_PACE;
             self.vel.z = wish.z * SWIM_PACE;
-            let target = if jump { SWIM_UP * s } else { -SINK * s };
+            let target = if jump { SWIM_UP } else { -SINK };
             // water drag: ease towards the swim / sink speed within ~0.3 s
             self.vel.y += (target - self.vel.y) * (dt * 3.5).min(1.0);
         } else {
             self.vel.x = wish.x;
             self.vel.z = wish.z;
-            if jump && self.on_ground {
-                self.vel.y = JUMP_V * s;
+            if jump && self.on_ground && !self.held {
+                self.vel.y = JUMP_V;
             }
-            self.vel.y = (self.vel.y - GRAVITY * s * dt).max(-300.0 * s);
+            self.vel.y = (self.vel.y - GRAVITY * dt).max(-FALL_MAX);
         }
         let was_ground = self.on_ground;
         self.on_ground = false;
         // vertical
         let dy = self.vel.y * dt;
-        let n = (dy.abs() / (SUB * s)).ceil().max(1.0) as i32;
+        let n = (dy.abs() / SUB).ceil().max(1.0) as i32;
         for _ in 0..n {
             let np = self.pos + Vec3::Y * (dy / n as f32);
             if blocked(np) {
@@ -271,18 +289,24 @@ impl Player {
                     }
                 }
                 self.vel.y = 0.0;
+                self.ledge = None;
                 break;
             }
             self.pos = np;
         }
+        if self.ledge.is_some_and(|top| self.pos.y >= top - 1e-3) {
+            // up: the step forward below finds the way free
+            self.pos.y = self.pos.y.round();
+            (self.ledge, self.held, self.vel.y) = (None, true, 0.0);
+        }
         // horizontal, per axis, with step-up when grounded
-        let mut body_climb = STEP_UP_BODY * crate::res(); // per tick, over all substeps
+        let mut body_climb = STEP_UP_BODY; // per tick, over all substeps
         for axis in [0usize, 2] {
             let d = self.vel[axis] * dt;
             if d == 0.0 {
                 continue;
             }
-            let n = (d.abs() / (SUB * s)).ceil().max(1.0) as i32;
+            let n = (d.abs() / SUB).ceil().max(1.0) as i32;
             for _ in 0..n {
                 let mut np = self.pos;
                 np[axis] += d / n as f32;
@@ -291,7 +315,7 @@ impl Player {
                 let refill = (d / n as f32).abs() * MAX_SLOPE;
                 if !blocked(np) {
                     self.pos = np;
-                    self.climb = (self.climb + refill).min(step_cells());
+                    self.climb = (self.climb + refill).min(STEP_UP);
                     continue;
                 }
                 let mut climbed = false;
@@ -308,13 +332,19 @@ impl Player {
                             if on_body {
                                 body_climb -= k;
                             } else {
-                                self.climb = (self.climb - k as f32 + refill).min(step_cells());
+                                self.climb = (self.climb - k as f32 + refill).min(STEP_UP);
                             }
                             break;
                         }
                     }
                 }
                 if !climbed {
+                    let airborne = !self.on_ground && !was_ground;
+                    if jump && airborne && !self.held && self.ledge.is_none() && self.collides_at(world, np) {
+                        let reach = if self.swimming { BANK } else { LEDGE };
+                        let feet = self.pos.y.floor();
+                        self.ledge = (1..=reach as i32).map(|k| feet + k as f32).find(|&y| !blocked(Vec3::new(np.x, y, np.z)));
+                    }
                     self.vel[axis] = 0.0;
                     break;
                 }
@@ -327,27 +357,23 @@ impl Player {
 mod tests {
     use super::*;
     use crate::material::ids::*;
+    use crate::scene::{dm, dmf};
     use crate::world::EditShape;
 
+    /// A wall across an arena stands at x 5 m and is 3 m tall.
+    const WALL: f32 = 50.0 * DM;
+
     fn arena() -> World {
-        let mut w = World::new();
-        for z in 0..3 {
-            for y in 0..2 {
-                for x in 0..3 {
-                    w.ensure_chunk(IVec3::new(x, y, z));
-                }
-            }
-        }
-        w.apply_edit(1, EditShape::Box { min: IVec3::new(0, 0, 0), max: IVec3::new(96, 10, 96) }, STONE);
-        // a wall at x = 50..54 across the whole arena, 3 m tall
-        w.apply_edit(2, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, STONE);
+        let mut w = World::with_chunks(dm(3, 2, 3));
+        w.apply_edit(1, EditShape::Box { min: dm(0, 0, 0), max: dm(96, 10, 96) }, STONE);
+        w.apply_edit(2, EditShape::Box { min: dm(50, 10, 0), max: dm(54, 40, 96) }, STONE);
         w
     }
 
     fn walk(w: &World, start: Vec3, secs: f32) -> Player {
         let mut p = Player::new(start);
         for _ in 0..(secs * 60.0) as i32 {
-            p.step(w, Vec3::new(40.0, 0.0, 0.0), false, 1.0 / 60.0);
+            p.step(w, dmf(40.0, 0.0, 0.0), false, 1.0 / 60.0);
         }
         p
     }
@@ -356,8 +382,8 @@ mod tests {
     #[test]
     fn wall_blocks() {
         let w = arena();
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
-        assert!(p.pos.x + HALF_W <= 50.0 + 1e-3, "x = {}", p.pos.x);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x + HALF_W <= WALL + 1e-3, "x = {}", p.pos.x);
         assert!(p.on_ground);
     }
 
@@ -365,9 +391,9 @@ mod tests {
     #[test]
     fn opening_lets_through() {
         let mut w = arena();
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 43), max: IVec3::new(54, 30, 53) }, AIR);
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
-        assert!(p.pos.x > 60.0, "x = {}", p.pos.x);
+        w.apply_edit(3, EditShape::Box { min: dm(50, 10, 43), max: dm(54, 30, 53) }, AIR);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x > 60.0 * DM, "x = {}", p.pos.x);
     }
 
     /// Foliage does not stop the player: the wall turned to leaves is walked
@@ -376,12 +402,12 @@ mod tests {
     fn walks_through_leaves() {
         use crate::material::ids::{LEAVES, LOG};
         let mut w = arena();
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, LEAVES);
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
-        assert!(p.pos.x > 60.0, "x = {}", p.pos.x);
-        w.apply_edit(4, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, LOG);
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
-        assert!(p.pos.x + HALF_W <= 50.0 + 1e-3, "x = {}", p.pos.x);
+        w.apply_edit(3, EditShape::Box { min: dm(50, 10, 0), max: dm(54, 40, 96) }, LEAVES);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x > 60.0 * DM, "x = {}", p.pos.x);
+        w.apply_edit(4, EditShape::Box { min: dm(50, 10, 0), max: dm(54, 40, 96) }, LOG);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x + HALF_W <= WALL + 1e-3, "x = {}", p.pos.x);
     }
 
     /// Brick-level box query = cell-by-cell reference, on generated terrain
@@ -390,14 +416,14 @@ mod tests {
     #[test]
     fn box_query_matches_cells() {
         use crate::gen::{generate_world, GenParams};
-        let p = GenParams { chunks: IVec3::new(4, 6, 4), ..Default::default() };
+        let p = GenParams { chunks: dm(1, 5, 1) * 4, ..Default::default() };
         let w = generate_world(&p);
         let mut rng = crate::rng::Rng::new(5);
         let size = (p.chunks * 32).as_vec3();
         let (mut hits, mut t_new, mut t_old) = (0, 0u128, 0u128);
         for _ in 0..4000 {
             let c = Vec3::new(rng.f32() * (size.x + 8.0) - 4.0, rng.f32() * size.y, rng.f32() * (size.z + 8.0) - 4.0);
-            let e = Vec3::new(1.0 + rng.f32() * 6.0, 1.0 + rng.f32() * 17.0, 1.0 + rng.f32() * 6.0);
+            let e = Vec3::new(rng.f32() * 6.0, rng.f32() * 17.0, rng.f32() * 6.0) * DM + 1.0;
             let t = std::time::Instant::now();
             let a = box_collides(&w, c, c + e);
             t_new += t.elapsed().as_nanos();
@@ -415,16 +441,17 @@ mod tests {
     /// block touch it from outside.
     #[test]
     fn placement_guard_covers_body() {
-        let p = Player::new(Vec3::new(20.5, 10.0, 20.5)); // box x/z 17.5..23.5, y 10..27
-        let c = |x, y, z| [IVec3::new(x, y, z)];
+        let p = Player::new(dmf(20.5, 10.0, 20.5)); // box x/z 17.5..23.5, y 10..26.5 dm
+                                                    // a 10 cm block
+        let c = |x, y, z| EditShape::Box { min: dm(x, y, z), max: dm(x + 1, y + 1, z + 1) }.cells();
         assert!(p.overlaps_cells(&c(17, 10, 20)), "left shoulder edge cell");
         assert!(p.overlaps_cells(&c(23, 26, 23)), "top corner cell");
         assert!(!p.overlaps_cells(&c(23, 27, 20)), "on the head: only touches");
         assert!(!p.overlaps_cells(&c(16, 12, 20)), "beside the body");
         assert!(!p.overlaps_cells(&c(20, 9, 20)), "under the feet");
         for x in -2..40 {
-            let center = IVec3::new(x, 7, 17);
-            for shape in [EditShape::Cell(center), EditShape::Box { min: center, max: center + IVec3::splat(6) }, EditShape::Sphere { center, radius: 5.5 }] {
+            let center = dm(x, 7, 17) + IVec3::ONE;
+            for shape in [EditShape::Cell(center), EditShape::Box { min: center, max: center + dm(6, 6, 6) }, EditShape::Sphere { center, radius: 5.5 * DM }] {
                 assert_eq!(p.overlaps_shape(&shape), p.overlaps_cells(&shape.cells()));
             }
         }
@@ -435,20 +462,68 @@ mod tests {
     #[test]
     fn swims_in_deep_water() {
         let mut w = arena();
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(0, 10, 0), max: IVec3::new(50, 40, 96) }, WATER);
-        let mut p = Player::new(Vec3::new(25.0, 20.0, 48.0));
+        w.apply_edit(3, EditShape::Box { min: dm(0, 10, 0), max: dm(50, 40, 96) }, WATER);
+        let mut p = Player::new(dmf(25.0, 20.0, 48.0));
         let dt = 1.0 / 60.0;
         for _ in 0..30 {
             p.step(&w, Vec3::ZERO, false, dt);
         }
         assert!(p.swimming);
-        assert!(p.vel.y < 0.0 && p.vel.y > -SINK - 0.5, "sinks slowly: {}", p.vel.y);
+        assert!(p.vel.y < 0.0 && p.vel.y > -SINK - 0.5 * DM, "sinks slowly: {}", p.vel.y);
         for _ in 0..600 {
             p.step(&w, Vec3::ZERO, true, dt);
         }
-        // bobbing with the chest at the surface (y 40): feet around 40 - 0.6 · 17
-        let feet = 40.0 - HEIGHT * 0.6;
-        assert!((p.pos.y - feet).abs() < 3.0, "feet at {} (expected near {feet})", p.pos.y);
+        // bobbing with the chest at the surface (4 m)
+        let feet = 40.0 * DM - HEIGHT * 0.6;
+        assert!((p.pos.y - feet).abs() < 3.0 * DM, "feet at {} (expected near {feet})", p.pos.y);
+    }
+
+    /// With jump held against a wall the hands find its edge: 1.7 m is
+    /// climbed from the ground, 2.1 m is not, nor either without jump. A
+    /// ceiling over the edge keeps the player down. The jump that climbed
+    /// does not go on into another.
+    #[test]
+    fn pulls_up_onto_a_ledge() {
+        let run = |wall: i32, roof: Option<i32>, jump: bool| {
+            let mut w = arena();
+            w.apply_edit(3, EditShape::Box { min: dm(50, 10, 0), max: dm(54, 40, 96) }, AIR);
+            w.apply_edit(4, EditShape::Box { min: dm(40, 10, 0), max: dm(96, 10 + wall, 96) }, STONE);
+            if let Some(over) = roof {
+                w.apply_edit(5, EditShape::Box { min: dm(40, 10 + wall + over, 0), max: dm(96, 13 + wall + over, 96) }, STONE);
+            }
+            let mut p = Player::new(dmf(30.5, 10.0, 48.0));
+            let (mut climbed, mut after) = (0, 0f32);
+            for i in 0..240 {
+                p.step(&w, dmf(40.0, 0.0, 0.0), jump && i > 20, 1.0 / 60.0);
+                climbed += i32::from(p.climbing());
+                if climbed > 0 && !p.climbing() && p.pos.x > 40.0 * DM {
+                    after = after.max(p.pos.y - (10 + wall) as f32 * DM);
+                }
+            }
+            (p, climbed, after)
+        };
+        let (p, climbed, after) = run(17, None, true);
+        assert!(p.pos.x > 60.0 * DM && p.on_ground, "over the edge: {}", p.pos);
+        assert!((20..60).contains(&climbed), "pulled up over {climbed} ticks");
+        assert!(after < 1.0, "it stands on the edge, {after} cells over it");
+        for (wall, roof, jump) in [(17, None, false), (21, None, true), (17, Some(12), true)] {
+            let (p, ..) = run(wall, roof, jump);
+            assert!(p.pos.x + HALF_W <= 40.0 * DM + 1e-3 && p.pos.y < 20.0 * DM, "wall {wall}, roof {roof:?}, jump {jump}: {}", p.pos);
+        }
+    }
+
+    /// A swimmer climbs out onto a bank 30 cm over the water.
+    #[test]
+    fn climbs_out_of_the_water() {
+        let mut w = arena();
+        w.apply_edit(3, EditShape::Box { min: dm(50, 10, 0), max: dm(96, 33, 96) }, DIRT);
+        w.apply_edit(4, EditShape::Box { min: dm(50, 33, 0), max: dm(96, 40, 96) }, AIR);
+        w.apply_edit(5, EditShape::Box { min: dm(0, 10, 0), max: dm(50, 30, 96) }, WATER);
+        let mut p = Player::new(dmf(40.0, 15.0, 48.0));
+        for _ in 0..600 {
+            p.step(&w, dmf(24.0, 0.0, 0.0), true, 1.0 / 60.0);
+        }
+        assert!(p.pos.x > 55.0 * DM && p.pos.y >= 33.0 * DM - 1e-3, "out on the bank: {}", p.pos);
     }
 
     /// A 0.3 m step is walked up, a 0.4 m one needs a jump; a 35° ramp is
@@ -457,81 +532,82 @@ mod tests {
     #[test]
     fn steps_slopes_and_cliffs() {
         let mut w = arena();
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, AIR);
-        w.apply_edit(4, EditShape::Box { min: IVec3::new(40, 10, 0), max: IVec3::new(96, 13, 96) }, DIRT);
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 2.0);
-        assert!(p.pos.x > 50.0 && p.pos.y >= 13.0 - 1e-3, "0.3 m step: {}", p.pos);
-        w.apply_edit(5, EditShape::Box { min: IVec3::new(40, 13, 0), max: IVec3::new(96, 14, 96) }, DIRT);
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 2.0);
-        assert!(p.pos.x + HALF_W <= 40.0 + 1e-3, "0.4 m step: {}", p.pos);
+        w.apply_edit(3, EditShape::Box { min: dm(50, 10, 0), max: dm(54, 40, 96) }, AIR);
+        w.apply_edit(4, EditShape::Box { min: dm(40, 10, 0), max: dm(96, 13, 96) }, DIRT);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 2.0);
+        assert!(p.pos.x > 50.0 * DM && p.pos.y >= 13.0 * DM - 1e-3, "0.3 m step: {}", p.pos);
+        w.apply_edit(5, EditShape::Box { min: dm(40, 13, 0), max: dm(96, 14, 96) }, DIRT);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 2.0);
+        assert!(p.pos.x + HALF_W <= 40.0 * DM + 1e-3, "0.4 m step: {}", p.pos);
         // …but jumping onto it works
-        let mut p = Player::new(Vec3::new(20.5, 10.0, 48.0));
+        let mut p = Player::new(dmf(20.5, 10.0, 48.0));
         for i in 0..180 {
-            p.step(&w, Vec3::new(40.0, 0.0, 0.0), i > 20 && p.pos.x > 33.0, 1.0 / 60.0);
+            p.step(&w, dmf(40.0, 0.0, 0.0), i > 20 && p.pos.x > 33.0 * DM, 1.0 / 60.0);
         }
-        assert!(p.pos.x > 50.0 && p.pos.y >= 14.0 - 1e-3, "jumped up: {}", p.pos);
+        assert!(p.pos.x > 50.0 * DM && p.pos.y >= 14.0 * DM - 1e-3, "jumped up: {}", p.pos);
         // a ramp of 0.7 rise per cell (35°) up to 2 m
         let mut w = arena();
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, AIR);
+        w.apply_edit(3, EditShape::Box { min: dm(50, 10, 0), max: dm(54, 40, 96) }, AIR);
         for i in 0..29 {
             let x = 30 + i;
-            w.apply_edit(10 + i as u64, EditShape::Box { min: IVec3::new(x, 10, 0), max: IVec3::new(x + 1, 10 + (i as f32 * 0.7) as i32 + 1, 96) }, DIRT);
+            w.apply_edit(10 + i as u64, EditShape::Box { min: dm(x, 10, 0), max: dm(x + 1, 10 + (i as f32 * 0.7) as i32 + 1, 96) }, DIRT);
         }
-        w.apply_edit(50, EditShape::Box { min: IVec3::new(59, 10, 0), max: IVec3::new(96, 30, 96) }, DIRT);
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
-        assert!(p.pos.y >= 29.0, "ramp walked up: {}", p.pos);
+        w.apply_edit(50, EditShape::Box { min: dm(59, 10, 0), max: dm(96, 30, 96) }, DIRT);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.y >= 29.0 * DM, "ramp walked up: {}", p.pos);
         // a cliff of 0.3 m steps, one cell deep each
         let mut w = arena();
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, AIR);
+        w.apply_edit(3, EditShape::Box { min: dm(50, 10, 0), max: dm(54, 40, 96) }, AIR);
         for i in 0..6 {
-            w.apply_edit(10 + i as u64, EditShape::Box { min: IVec3::new(40 + i, 10, 0), max: IVec3::new(96, 13 + 3 * i, 96) }, DIRT);
+            let min = dm(40, 10, 0) + IVec3::X * i;
+            w.apply_edit(10 + i as u64, EditShape::Box { min, max: dm(96, 13 + 3 * i, 96) }, DIRT);
         }
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 4.0);
-        assert!(p.pos.y <= 13.0 + 1e-3, "cliff not walked up: {}", p.pos);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 4.0);
+        assert!(p.pos.y <= 13.0 * DM + 1e-3, "cliff not walked up: {}", p.pos);
     }
 
     /// Crouching lowers the box; under a low roof the player cannot stand up.
     #[test]
     fn crouch_under_a_roof() {
         let mut w = arena();
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(0, 22, 40), max: IVec3::new(48, 24, 56) }, STONE);
-        let mut p = Player::new(Vec3::new(20.5, 10.0, 30.0));
+        w.apply_edit(3, EditShape::Box { min: dm(0, 22, 40), max: dm(48, 24, 56) }, STONE);
+        let mut p = Player::new(dmf(20.5, 10.0, 30.0));
         let none = |_: Vec3, _: Vec3| false;
         p.crouch(&w, &none, true);
         for _ in 0..60 {
-            p.step(&w, Vec3::new(0.0, 0.0, 20.0), false, 1.0 / 60.0);
+            p.step(&w, dmf(0.0, 0.0, 20.0), false, 1.0 / 60.0);
         }
-        assert!(p.pos.z > 45.0 && p.pos.z < 52.0, "crouched under the roof: {}", p.pos);
+        assert!(p.pos.z > 45.0 * DM && p.pos.z < 52.0 * DM, "crouched under the roof: {}", p.pos);
         p.crouch(&w, &none, false);
         assert!(p.crouching, "no room to stand up");
         for _ in 0..120 {
-            p.step(&w, Vec3::new(0.0, 0.0, 20.0), false, 1.0 / 60.0);
+            p.step(&w, dmf(0.0, 0.0, 20.0), false, 1.0 / 60.0);
         }
         p.crouch(&w, &none, false);
         assert!(!p.crouching, "out in the open it stands up: {}", p.pos);
         // standing, the roof stops it
         let p = {
-            let mut p = Player::new(Vec3::new(20.5, 10.0, 30.0));
+            let mut p = Player::new(dmf(20.5, 10.0, 30.0));
             for _ in 0..120 {
-                p.step(&w, Vec3::new(0.0, 0.0, 20.0), false, 1.0 / 60.0);
+                p.step(&w, dmf(0.0, 0.0, 20.0), false, 1.0 / 60.0);
             }
             p
         };
-        assert!(p.pos.z + HALF_W <= 40.0 + 1e-3, "standing it bumps into the roof: {}", p.pos);
+        assert!(p.pos.z + HALF_W <= 40.0 * DM + 1e-3, "standing it bumps into the roof: {}", p.pos);
     }
 
     /// 10 cm steps are climbed automatically; a 1 m ledge is not.
     #[test]
     fn steps_and_ledges() {
         let mut w = arena();
-        w.apply_edit(3, EditShape::Box { min: IVec3::new(50, 10, 0), max: IVec3::new(54, 40, 96) }, AIR);
+        w.apply_edit(3, EditShape::Box { min: dm(50, 10, 0), max: dm(54, 40, 96) }, AIR);
         for i in 0..4 {
-            w.apply_edit(10 + i, EditShape::Box { min: IVec3::new(30 + i as i32 * 4, 10, 0), max: IVec3::new(96, 11 + i as i32, 96) }, DIRT);
+            w.apply_edit(10 + i, EditShape::Box { min: dm(30 + i as i32 * 4, 10, 0), max: dm(96, 11 + i as i32, 96) }, DIRT);
         }
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 2.0);
-        assert!(p.pos.x > 50.0 && p.pos.y >= 14.0 - 1e-3, "pos {}", p.pos);
-        w.apply_edit(20, EditShape::Box { min: IVec3::new(70, 14, 0), max: IVec3::new(96, 24, 96) }, STONE);
-        let p = walk(&w, Vec3::new(20.5, 10.0, 48.0), 3.0);
-        assert!(p.pos.x + HALF_W <= 70.0 + 1e-3, "pos {}", p.pos);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 2.0);
+        assert!(p.pos.x > 50.0 * DM && p.pos.y >= 14.0 * DM - 1e-3, "pos {}", p.pos);
+        w.apply_edit(20, EditShape::Box { min: dm(70, 14, 0), max: dm(96, 24, 96) }, STONE);
+        let p = walk(&w, dmf(20.5, 10.0, 48.0), 3.0);
+        assert!(p.pos.x + HALF_W <= 70.0 * DM + 1e-3, "pos {}", p.pos);
     }
 }

@@ -1,0 +1,20 @@
+name: setup
+description: System libraries, and the dependencies built by an earlier run
+inputs:
+  job:
+    description: Jobs that build differently keep caches of their own
+    required: true
+runs:
+  using: composite
+  steps:
+    # sound (cpal) links against ALSA, gamepads (gilrs) against udev
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libudev-dev
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ inputs.job }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}

@@ -232,12 +232,7 @@ impl Store {
         if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return false;
         }
-        if let Some(kind) = name.strip_prefix("papinvox-") {
-            return Self::valid_kind(kind);
-        }
-        // Older releases used unprefixed names. Check their signature too.
-        let mut magic = [0; 8];
-        matches!(name, "world" | "lod") && std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"PVXLAND1"
+        name.strip_prefix("papinvox-").is_some_and(Self::valid_kind)
     }
 
     /// The bytes of the file `kind` under `key`, if there is one (it is
@@ -306,7 +301,7 @@ mod tests {
     /// and the world's; a wrong key, a cut or a changed byte read nothing.
     #[test]
     fn world_round_trip() {
-        let p = GenParams::default();
+        let p = GenParams { chunks: IVec3::new(16, 80, 16), ..Default::default() };
         let w = generate_world(&p);
         let bytes = world_bytes(&w, 7);
         let r = world_from_bytes(&bytes, 7).expect("read back");
@@ -338,10 +333,10 @@ mod tests {
     /// Coarse levels read back are the levels built: cells and GPU form.
     #[test]
     fn lod_round_trip() {
-        let p = GenParams::default();
+        let p = GenParams { chunks: IVec3::new(16, 80, 16), ..Default::default() };
         let w = generate_world(&p);
         let size = p.chunks * crate::world::CHUNK;
-        let specs = crate::lod::plan_at(size, None, glam::IVec2::new(size.x / 2, size.z / 2));
+        let specs = [1, 2].map(|shift| crate::lod::LevelSpec { shift, origin: IVec3::ZERO, dims: size >> shift as i32 });
         let lod = Lod::build_lending(&w, size, &specs, None, 2, vec![]);
         let bytes = lod_bytes(&lod.cells(), 3);
         let mut r = lod_from_bytes(&bytes, 3).expect("read back");

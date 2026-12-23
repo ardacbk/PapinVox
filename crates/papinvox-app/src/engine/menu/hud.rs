@@ -2,7 +2,7 @@
 //! markers use the same voxel coordinates as the commands behind them.
 use super::*;
 use crate::engine::fieldwork::TALLY_TICKS;
-use papinvox_core::{field, res};
+use papinvox_core::{field, RES};
 
 fn key(e: &Engine, id: &str) -> String {
     let label = if e.input.pad { e.bindings.get(id).and_then(|a| a.pad).map(crate::bindings::pad_label).map(String::from) } else { None };
@@ -96,7 +96,7 @@ impl Engine {
             return sh;
         }
         let (size, gap) = (24, 2);
-        let menu = self.controls.pause_menu && self.bindings.action_for(Binding::Key(KeyCode::KeyB)).is_none();
+        let menu = self.controls.pause_menu;
         let extra = if menu { size / 2 + gap * 2 } else { 0 };
         let width = count * (size + gap) - gap + extra;
         let x = sw / 2 - width / 2;
@@ -125,7 +125,7 @@ impl Engine {
         if menu {
             let px = x + width - size / 2;
             c.rect([px, y + 4, size / 2, size - 8], fade(GOLD, 0.92));
-            c.bold(px + 3, y + 9, 1, "B", INK);
+            c.bold(px + 3, y + 9, 1, &fit(&key(self, action::CATALOGUE), size / 2 - 3, true), INK);
         }
         y - 6
     }
@@ -222,7 +222,7 @@ impl Engine {
         let active = tool.uses_material();
         let more = self.hud_keys || self.sim.tick < self.menu.hint_until;
         let spec = match tool {
-            Tool::Sculpt => format!("{:.0} cm", self.sculpt_radius() as f32 * papinvox_core::voxel_size_m() * 100.),
+            Tool::Sculpt => format!("{:.0} cm", self.sculpt_radius() as f32 * papinvox_core::VOXEL_M * 100.),
             Tool::Earth | Tool::Trail | Tool::Level | Tool::Shovel => format!("{} cm", self.field.radius_dm * 10),
             Tool::Grove | Tool::Garden => self.planting_label().into(),
             Tool::Rope => self.field.rope.map_or_else(String::new, |(_, length)| format!("{length:.1} m")),
@@ -234,7 +234,7 @@ impl Engine {
             Tool::Build | Tool::Paint => format!(
                 "{}   {:.1} cm",
                 c.lang.text(&material_name(self.material_in_hand())),
-                (2 * self.controls.brush + 1) as f32 * papinvox_core::voxel_size_m() * 100.
+                (2 * self.controls.brush + 1) as f32 * papinvox_core::VOXEL_M * 100.
             ),
             _ if tool.uses_material() => material_name(self.material_in_hand()),
             _ => String::new(),
@@ -432,17 +432,17 @@ impl Engine {
                 // meets, with a gap where it bites.
                 if let Some(at) = self.timber_ahead().map(|t| t.at) {
                     let (f, r, _) = self.camera.basis();
-                    let at = at - f * (0.06 * res() as f32);
+                    let at = at - f * (0.06 * RES as f32);
                     for side in [-1., 1.] {
-                        let q = at + r * (side * 0.7 * res() as f32);
-                        self.dotted(q, q + r * (side * 2.6 * res() as f32), GOLD);
+                        let q = at + r * (side * 0.7 * RES as f32);
+                        self.dotted(q, q + r * (side * 2.6 * RES as f32), GOLD);
                     }
                 }
             }
             Tool::Skiff => {
                 if let Some((at, size, turns)) = self.water_site() {
                     let origin = at.as_vec3() + size.as_vec3() * Vec3::new(0.5, 0., 0.5);
-                    let f = [Vec3::X, Vec3::NEG_Z, Vec3::NEG_X, Vec3::Z][turns as usize] * res() as f32;
+                    let f = [Vec3::X, Vec3::NEG_Z, Vec3::NEG_X, Vec3::Z][turns as usize] * RES as f32;
                     let s = f.cross(Vec3::Y);
                     let outline = [(-13., -7.), (-13., 7.), (5., 7.), (13., 3.), (13., -3.), (5., -7.), (-13., -7.)];
                     for pts in outline.windows(2) {
@@ -457,14 +457,14 @@ impl Engine {
             }
             Tool::Glow | Tool::Garden | Tool::Lantern | Tool::Grove => {
                 if let Some(cell) = self.landing() {
-                    let r = if tool == Tool::Grove { 7 } else { 3 } * res();
+                    let r = if tool == Tool::Grove { 7 } else { 3 } * RES;
                     self.footprint(cell, r, MINT);
                 }
             }
             Tool::Modules => self.build_event(BuildEvent::Preview),
             Tool::Bridge => {
                 if let Some(from) = self.field.bridge {
-                    let s = IVec3::splat(res());
+                    let s = IVec3::splat(RES);
                     self.outline_box(from - s, from + s, GOLD);
                     if let Some(to) = self.landing() {
                         if let Ok(span) = self.bridge_span(from, to) {
@@ -484,7 +484,7 @@ impl Engine {
                         }
                     }
                 } else if let Some(to) = self.landing() {
-                    self.footprint(to, 2 * res(), GOLD);
+                    self.footprint(to, 2 * RES, GOLD);
                 }
             }
             Tool::Hook if self.field.hook.is_none() => {
@@ -505,7 +505,7 @@ impl Engine {
     // plane at the centre height. Leave gaps where a tree or water blocks it.
     fn footprint(&mut self, cell: IVec3, r: i32, col: Color) {
         let mut point = None;
-        let reach = 10 * res();
+        let reach = 10 * RES;
         for i in 0..=48 {
             let angle = i as f32 * std::f32::consts::TAU / 48.;
             let (s, c) = angle.sin_cos();

@@ -15,7 +15,7 @@ pub(crate) fn dry_cells(body: &VoxelBody) -> Vec<u32> {
     let cells = body.cells.len();
     // Skip fragments, tall objects, solid boxes and sparse canopies. Even
     // the largest clipboard hull is bounded by the prefab budget.
-    if x.min(z) < (3 * crate::res()).max(3) || y < 2 || y > x.max(z) || body.solid == cells || body.solid < area / 2 || cells > crate::prefab::MAX_CELLS {
+    if x.min(z) < 3 * crate::RES || y < 2 || y > x.max(z) || body.solid == cells || body.solid < area / 2 || cells > crate::prefab::MAX_CELLS {
         return Vec::new();
     }
     let w = x as usize;
@@ -81,17 +81,17 @@ mod tests {
 
     #[test]
     fn holes_admit_water_at_their_height_and_refresh_the_index() {
-        let mut p = Prefab::new(IVec3::new(9, 5, 7));
+        let mut p = Prefab::new(IVec3::new(45, 5, 35));
         p.cells.fill(PLANKS);
-        p.fill_box(IVec3::ONE, IVec3::new(8, 5, 6), AIR);
+        p.fill_box(IVec3::ONE, IVec3::new(44, 5, 34), AIR);
         for format in [BodyFormat::Flat, BodyFormat::Bricks] {
             let mut grid = GpuGrid::new(IVec3::ZERO, IVec3::ONE);
             grid.body_format = format;
             let mut hull = p.clone();
             for (rev, opening) in [5, 3, 1, 0].into_iter().enumerate() {
-                hull.set(IVec3::new(4, opening, 0), AIR);
+                hull.set(IVec3::new(22, opening, 0), AIR);
                 if opening == 0 {
-                    hull.set(IVec3::new(4, 0, 3), AIR);
+                    hull.set(IVec3::new(22, 0, 17), AIR);
                 }
                 let mut body = VoxelBody::from_world_cells(22, &hull.cells_at(IVec3::ZERO));
                 body.revision = rev as u64;
@@ -101,9 +101,9 @@ mod tests {
                     assert_eq!(off, None);
                 } else {
                     let at = off.unwrap() as usize - grid.groups.len();
-                    assert_eq!(&grid.body_index[at..at + 3], &[9, 5, 7]);
+                    assert_eq!(&grid.body_index[at..at + 3], &[45, 5, 35]);
                     for y in 0..5 {
-                        let bit = y * 9 * 7 + 3 * 9 + 4;
+                        let bit = y * 45 * 35 + 17 * 45 + 22;
                         let marked = grid.body_index[at + 3 + bit / 32] & (1 << (bit % 32)) != 0;
                         assert_eq!(marked, y > 0 && y < opening as usize);
                     }

@@ -133,7 +133,7 @@ impl Engine {
             self.controls.cube_brush = !sculpting && flags & SQUARE != 0;
             self.controls.brush = i32::from(header[11]).min(self.controls.max_brush);
             if sculpting {
-                self.controls.brush = self.controls.brush.clamp(res(), 8 * res());
+                self.controls.brush = self.controls.brush.clamp(RES, 8 * RES);
             }
             self.controls.selected = selected.min(self.controls.materials.len().saturating_sub(1));
             self.day = (flags & CLOCK != 0).then_some(DayNight { hour: hour.rem_euclid(24.), day_length_s: day_length_s.max(0.) });
@@ -173,7 +173,7 @@ impl Engine {
             }
             let seated = flags & SEATED != 0 && self.tool() == Tool::Skiff;
             self.player = (flags & WALK != 0).then(|| {
-                let mut p = Player::new(if seated { pos - Vec3::Y * eye_height() } else { pos });
+                let mut p = Player::new(if seated { pos - Vec3::Y * EYE } else { pos });
                 p.crouching = flags & CROUCH != 0;
                 p.swimming = flags & SWIMMING != 0;
                 p

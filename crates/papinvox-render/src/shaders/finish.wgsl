@@ -32,10 +32,7 @@ struct Pane {
 // facing the eye. Query in the pane's own frame so moving shards keep
 // their edges. Shared faces in an unbroken pane stay clear.
 fn same_glass(p: Pane, d: vec3<i32>) -> bool {
-    let q=p.cell+d;
-    if p.body<0 {return land_mat(q,p.lvl)==p.m;}
-    let b=bodies[u32(p.body)];
-    return mat_at(q,b.dims.xyz,u32(b.dims.w))==p.m;
+    return mat_in(p.body, p.lvl, p.cell + d) == p.m;
 }
 
 fn exposed_glass(p: Pane) -> vec4<f32> {
@@ -65,21 +62,6 @@ fn pane_background(p:Pane,dir:vec3<f32>,t:f32,colour:vec3<f32>)->vec3<f32>{
     return textureLoad(scene_in,px,0).rgb;
 }
 
-fn body_glass(p: vec3<f32>, d: vec3<f32>, cell: vec3<i32>, m: u32, b: Body) -> f32 {
-    let zero = d == vec3<f32>(0.0);
-    let inv = select(vec3<f32>(1.0) / select(d, vec3<f32>(1.0), zero), vec3<f32>(INF), zero);
-    let step = vec3<i32>(sign(d));
-    var c = cell;
-    var t = 0.0;
-    for (var i = 0; i < 64; i++) {
-        let tm = next_t(c, 1, step, p, inv);
-        t = min(tm.x, min(tm.y, tm.z));
-        c += step * select(vec3<i32>(0), vec3<i32>(1), tm == vec3<f32>(t));
-        if (mat_at(c, b.dims.xyz, u32(b.dims.w)) != m) { break; }
-    }
-    return max(t, 0.0);
-}
-
 // The first pane on the camera's ray past `from_t`, before `t_end`.
 fn next_pane(o: vec3<f32>, d: vec3<f32>, from_t: f32, t_end: f32, max_steps: u32) -> Pane {
     var r: Pane;
@@ -87,7 +69,7 @@ fn next_pane(o: vec3<f32>, d: vec3<f32>, from_t: f32, t_end: f32, max_steps: u32
     r.body = -1;
     let q = o + d * from_t;
     let reach = max(camera_reach() - from_t, 1.0);
-    let near = max(3.0 * f32(max(P.resolution.w, 1u)) - from_t, 0.001);
+    let near = max(3.0 * DM - from_t, 0.001);
     pass_glass = false;
     let left = t_end - from_t;
     let bh = trace_bodies(q, d, max_steps, left, false);
@@ -105,9 +87,7 @@ fn next_pane(o: vec3<f32>, d: vec3<f32>, from_t: f32, t_end: f32, max_steps: u32
         r.cell = land.h.cell;
         r.lvl = land.k;
         r.p = land_frame(o + d * r.t, land.k);
-        var scale = 1.0;
-        if (land.k >= 0) { scale = lod_scale(land.k); }
-        r.through = land_glass(r.p, d, r.cell, r.m, r.lvl) * scale;
+        r.through = glass_run(r.p, d, r.cell, r.m, -1, r.lvl) * lod_scale(r.lvl);
     } else if (bh.hit && is_glass(bh.h.mat)) {
         let b = bodies[bh.idx];
         r.hit = true;
@@ -119,7 +99,7 @@ fn next_pane(o: vec3<f32>, d: vec3<f32>, from_t: f32, t_end: f32, max_steps: u32
         r.lvl = -1;
         r.body = i32(bh.idx);
         r.p = bh.lo + bh.ld * bh.h.t;
-        r.through = body_glass(r.p, bh.ld, r.cell, r.m, b);
+        r.through = glass_run(r.p, bh.ld, r.cell, r.m, r.body, -1);
     }
     return r;
 }
@@ -135,16 +115,9 @@ fn mirror_sun(p: vec3<f32>, n: vec3<f32>, tinted: bool) -> vec3<f32> {
     if (lit < 0.0) { lit = 0.7; }
     if (P.misc.y == 0) { lit = 1.0; }
     if (lit <= 0.0) { return vec3<f32>(0.0); }
-    var c = sun_light(sun) * (ndl * lit);
+    var c = sun_light() * (ndl * lit);
     if (tinted && glass_near()) { c *= glass_sun(p); }
     return c;
-}
-
-// How much of the sky a point in the land sees, plainly.
-fn mirror_sky(p: vec3<f32>) -> f32 {
-    if (all(p >= vec3<f32>(0.0)) && all(p < vec3<f32>(P.grid_dims.xyz * 8))) { return open_column(p); }
-    if (P.lod_head.y == 1) { return near_open_column(p); }
-    return 1.0;
 }
 
 // The colour of what a mirror ray met, for what is not in the picture.
@@ -152,32 +125,28 @@ fn mirror_shade(h: Hit, p: vec3<f32>, d: vec3<f32>, lvl: i32, bh: BodyHit, rays:
     var n = vec3<f32>(h.normal);
     var frame = land_frame(p, lvl);
     var cell = vec3<f32>(h.cell) + 0.5;
-    var scale = 1.0;
+    let scale = select(lod_scale(lvl), 1.0, bh.hit);
     if (bh.hit) {
         let b = bodies[bh.idx];
         n = to_world_dir(b, n);
         frame = bh.lo + bh.ld * h.t;
         cell += vec3<f32>(b.r0.w, b.r1.w, b.r2.w);
     } else {
-        if (lvl >= 0) {
-            scale = lod_scale(lvl);
-            cell = (cell + lod_corner(lvl)) * scale;
-        }
-        cell += vec3<f32>(L.origin.xyz);
+        cell = (cell + lod_corner(lvl)) * scale + vec3<f32>(L.origin.xyz);
     }
     if (all(h.normal == vec3<i32>(0))) { n = -d; }
     let pal = palette[h.mat];
     let flags = u32(pal.w);
     var albedo = pal.rgb;
     var emission = vec3<f32>(0.0);
-    if ((flags & MAT_FLAG_LOOK) != 0u && L.flags.x != 0u && !MAP_LIGHTING) {
+    if ((flags & MAT_FLAG_LOOK) != 0u && L.flags.x != 0u) {
         let delta = clamp(frame - vec3<f32>(h.cell), vec3<f32>(0.0), vec3<f32>(1.0)) - 0.5;
         let lk = look_eval(h.mat, cell, cell + delta * scale, vec3<f32>(h.normal), n, pal.rgb, max(scale, 1.0));
         albedo = lk.albedo;
         emission = lk.emission;
     }
     let off = p + n * 0.05;
-    let open = mirror_sky(off);
+    let open = sky_column(off);
     let up = n.y * 0.5 + 0.5;
     let bounce = vec3<f32>(0.27, 0.16, 0.085) * (0.24 + 0.76 * max(-n.y, 0.0)) * day_amount();
     // (daylight under cover is not at hand here: half way to the dark)
@@ -195,16 +164,15 @@ fn mirror_shade(h: Hit, p: vec3<f32>, d: vec3<f32>, lvl: i32, bh: BodyHit, rays:
 // What a mirror at p shows along d. `rays`: strong enough that what it
 // shows should have the shadows of the lights there too.
 fn mirror(p: vec3<f32>, d: vec3<f32>, rough: f32, rays: bool, px: vec2<u32>, max_steps: u32) -> vec3<f32> {
-    let dm = f32(max(P.resolution.w, 1u));
     pass_glass = true;
     glass_seen = 0u;
     if (rough > 0.25 && !rays) {
         // A faint image smeared by frost is no more than broad colours: the
         // sky above, the lit land below (lamps reach the pane by frost_light).
-        let land_tone = vec3<f32>(0.16, 0.19, 0.11) * (sky_fill(1.0) + sun_light(normalize(P.sun_dir.xyz)) * 0.35);
-        return mix(land_tone, sky_base(d), smoothstep(-0.12, 0.3, d.y)) * mirror_sky(p);
+        let land_tone = vec3<f32>(0.16, 0.19, 0.11) * (sky_fill(1.0) + sun_light() * 0.35);
+        return mix(land_tone, sky_base(d), smoothstep(-0.12, 0.3, d.y)) * sky_column(p);
     }
-    let reach = min(camera_reach(), 240.0 * dm);
+    let reach = min(camera_reach(), 240.0 * DM);
     let steps = min(max_steps, 320u);
     var bh = trace_bodies(p, d, steps, INF, false);
     let land = trace_landscape(p, d, reach, steps, 0.0, select(INF, bh.h.t, bh.hit));
@@ -227,8 +195,7 @@ fn mirror(p: vec3<f32>, d: vec3<f32>, rough: f32, rays: bool, px: vec2<u32>, max
         if (s.z > 0.0 && all(s.xy > vec2<f32>(0.0)) && all(s.xy < res - 1.0)) {
             let at = vec2<i32>(round(s.xy));
             let there = textureLoad(depth_in, at, 0).x;
-            var scale = 1.0;
-            if (land.k >= 0 && !bh.hit) { scale = lod_scale(land.k); }
+            let scale = select(lod_scale(land.k), 1.0, bh.hit);
             if (there > 0.0 && abs(there - s.z) < max(1.2 * scale, 0.012 * s.z)) {
                 let edge = min(s.xy, res - 1.0 - s.xy) / (0.06 * res.y);
                 known = clamp(min(edge.x, edge.y), 0.0, 1.0);
@@ -238,13 +205,13 @@ fn mirror(p: vec3<f32>, d: vec3<f32>, rough: f32, rays: bool, px: vec2<u32>, max
         if (known < 1.0) {
             var made: vec3<f32>;
             if (wet) {
-                let open = mirror_sky(q + vec3<f32>(0.0, 0.05, 0.0));
+                let open = sky_column(q + vec3<f32>(0.0, 0.05, 0.0));
                 let f = 0.04 + 0.96 * pow(1.0 - clamp(abs(d.y), 0.0, 1.0), 5.0);
                 made = (vec3<f32>(0.02, 0.20, 0.26) * sky_fill(1.0) * 2.4 * (1.0 - f) + sky_base(vec3<f32>(d.x, abs(d.y), d.z)) * f) * open;
             } else {
-                made = mirror_shade(h, q, d, land.k, bh, rays && !MAP_LIGHTING, px, steps);
+                made = mirror_shade(h, q, d, land.k, bh, rays, px, steps);
             }
-            made = mix(made, air_colour(d), air_scatter(t * 0.1 / dm, q.y * 0.1 / dm));
+            made = mix(made, air_colour(d), air_scatter(t * 0.1 / DM, q.y * 0.1 / DM));
             c = mix(made, c, known);
         }
     }
@@ -373,7 +340,6 @@ fn mirrored(i: u32) -> vec3<f32> {
 
 // The light a frosted pane catches, from either side.
 fn frost_light(hp: vec3<f32>, dir: vec3<f32>, n: vec3<f32>, t: f32, through: f32, px: vec2<u32>, max_steps: u32) -> vec3<f32> {
-    let dm = f32(max(P.resolution.w, 1u));
     let sun = normalize(P.sun_dir.xyz);
     let side = select(-n, n, dot(n, sun) > 0.0);
     let back = hp + dir * (through + 0.05);
@@ -383,8 +349,8 @@ fn frost_light(hp: vec3<f32>, dir: vec3<f32>, n: vec3<f32>, t: f32, through: f32
     let across = cross(side, normalize(vec3<f32>(0.31, 0.83, 0.46)));
     let spot = across * (noise_px(px, 48u) * 8.0 - 4.0) + cross(side, across) * (noise_px(px, 49u) * 8.0 - 4.0);
     var light = mirror_sun(lit_at + spot, side, false) * 0.55;
-    light += sky_fill(0.5) * 0.35 * max(mirror_sky(hp + n * 0.05), mirror_sky(back));
-    if (P.lights.w > 0 && !MAP_LIGHTING && t < 120.0 * dm) {
+    light += sky_fill(0.5) * 0.35 * max(sky_column(hp + n * 0.05), sky_column(back));
+    if (P.lights.w > 0 && t < 120.0 * DM) {
         // one side a frame
         let rear = noise_px(px, 47u) < 0.5;
         light += 1.1 * glow_light(select(hp, back, rear), select(n, -n, rear), select(hp + n * 0.02, back, rear), px, max_steps, 0.1 * dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
@@ -415,7 +381,6 @@ var<private> w: Walk;
 // Into `w`.
 fn walk_panes(o: vec3<f32>, dir: vec3<f32>, g0: vec4<u32>, depth: vec4<f32>, fx_t: f32, px: vec2<u32>) {
     let max_steps = u32(P.grid_dims.w);
-    let dm = f32(max(P.resolution.w, 1u));
     let spread = 2.0 * P.cam_pos.w / f32(P.resolution.y);
     let span = unpack2x16float(g0.w);
     let t_end = min(min(depth.y, fx_t), span.y);
@@ -429,8 +394,7 @@ fn walk_panes(o: vec3<f32>, dir: vec3<f32>, g0: vec4<u32>, depth: vec4<f32>, fx_
         let frost = palette[256u + p.m].w;
         var f = 0.0;
         if (p.t > out_t + 0.05 && p.t < depth.x && any(p.normal != vec3<i32>(0))) {
-            var scale = 1.0;
-            if (p.lvl >= 0) { scale = lod_scale(p.lvl); }
+            let scale = lod_scale(p.lvl);
             let n = cell_tilt(vec3<f32>(p.cell), p.n, (0.004 + 0.05 * frost) * (1.0 - smoothstep(0.7, 2.0, p.t * spread / scale)));
             let one = fresnel(0.04, -dot(dir, n));
             f = 2.0 * one / (1.0 + one);
@@ -444,7 +408,7 @@ fn walk_panes(o: vec3<f32>, dir: vec3<f32>, g0: vec4<u32>, depth: vec4<f32>, fx_
                 let much = f * max(left.r, max(left.g, left.b));
                 let again = i == 1 && much < 0.15 && w.face[0] == w.face[1];
                 w.asks[i] = much > 0.005 && !again;
-                w.shadows[i] = i == 0 && f > 0.15 && p.t < 60.0 * dm;
+                w.shadows[i] = i == 0 && f > 0.15 && p.t < 60.0 * DM;
             }
         }
         left *= glass_clear(p.m, p.through) * ((1.0 - f) * (1.0 - 0.35 * frost));
@@ -506,15 +470,13 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
         g1 = hits[gi + 1u];
         depth = textureLoad(depth_in, at, 0);
     }
-    // (below 0: the HUD)
-    let work = inside && g1.z != HIT_DONE && depth.x >= 0.0;
+    let work = inside && g1.z != HIT_DONE;
     let glassy = work && HAS_GLASS && ((g1.z >> 28u) & 1u) != 0u;
     let shine = select(0.0, f32(g1.z >> 29u) / 7.0, work);
     let hit_t = bitcast<f32>(g0.x);
     let o = P.cam_pos.xyz;
     let dir = view_direction(gid.xy, P.jitter.xy);
     let max_steps = u32(P.grid_dims.w);
-    let dm = f32(max(P.resolution.w, 1u));
     let spread = 2.0 * P.cam_pos.w / f32(res.y); // pixel size at one cell
     // the pixel of its square whose rays are lent out this frame
     let lender = all((lid.xy & vec2<u32>(1u)) == lending_turn());
@@ -548,7 +510,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
         let rd = mirror_dir(dir, tilted, rough, gid.xy);
         let c = -dot(dir, tilted);
         let strong = metal || fresnel(0.05, c) * shine > 0.15;
-        polish_ray = ask_mirror(hp + n * 0.02, rd, rough, strong && hit_t < 80.0 * dm, pixel);
+        polish_ray = ask_mirror(hp + n * 0.02, rd, rough, strong && hit_t < 80.0 * DM, pixel);
         if (polish_ray == NO_MIRROR) {
             // (out of rays)
         } else if (metal) {
@@ -599,8 +561,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
             let hp = o + dir * p.t;
             let frost = palette[256u + p.m].w;
             let fp = p.t * spread;
-            var scale = 1.0;
-            if (p.lvl >= 0) { scale = lod_scale(p.lvl); }
+            let scale = lod_scale(p.lvl);
             // no glare between two panes that touch, nor under water
             var f = 0.0;
             if (p.t > out_t + 0.05 && p.t < depth.x && any(p.normal != vec3<i32>(0))) {
@@ -614,7 +575,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
                         // through the sheet. Its orientation determines
                         // which lip catches the sun and which stays dark.
                         let area = edge.w * (1.0 - smoothstep(0.6, 1.6, fp / scale));
-                        let tint = glass_clear(p.m, 2.5 * dm);
+                        let tint = glass_clear(p.m, 2.5 * DM);
                         let rim = min(0.72, 0.48 * area) * (1.0 - f);
                         let daylight = sky_fill(0.5 + 0.5 * edge.y) + 0.55 * mirror_sun(hp, edge.xyz, false);
                         glare += left * rim * tint * daylight;
@@ -635,7 +596,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
                     again = i == 1 && much < 0.15 && pane_face[0] == pane_face[1];
                     asks[i] = much > 0.005 && !again;
                     if (asks[i] && much > FAINT) {
-                        pane_ray[i] = ask_mirror(own_p[i], own_d[i], own_rough[i], i == 0 && f > 0.15 && p.t < 60.0 * dm, pixel);
+                        pane_ray[i] = ask_mirror(own_p[i], own_d[i], own_rough[i], i == 0 && f > 0.15 && p.t < 60.0 * DM, pixel);
                         asks[i] = false;
                     }
                 }
@@ -714,18 +675,18 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
                 // (at the edge of a pane nobody works it out: the sky's share)
                 var glow = vec3<f32>(unpack2x16float(v.x), b.x);
                 if (b.y == 0.0 || !same_pane(lent_ray[square + i], lent_t[square + i], pane_face[i], pane_t[i])) {
-                    glow = sky_fill(0.5) * 0.35 * mirror_sky(own_p[i]);
+                    glow = sky_fill(0.5) * 0.35 * sky_column(own_p[i]);
                 }
                 glare += glow_tint[i] * glow;
             }
             if (pane_ray[i] == NO_MIRROR) { continue; }
             let half_way = o.y + 0.5 * dir.y * pane_t[i];
-            glare += pane_tint[i] * mix(mirrored(pane_ray[i]), air_colour(dir), air_scatter(pane_t[i] * 0.1 / dm, half_way * 0.1 / dm));
+            glare += pane_tint[i] * mix(mirrored(pane_ray[i]), air_colour(dir), air_scatter(pane_t[i] * 0.1 / DM, half_way * 0.1 / DM));
         }
         var behind = pane_background(first,dir,min(fx_t,depth.x),col);
         if (blur > 0.05) {
             // what lies close behind the pane stays sharper than what is far
-            let gap = max(min(depth.x, 200.0 * dm) - blur_t, 0.0);
+            let gap = max(min(depth.x, 200.0 * DM) - blur_t, 0.0);
             let r = blur * 0.16 * gap / (blur_t + gap) / spread;
             let swing = noise_px(gid.xy, 44u) * 6.2832;
             var sum = col;
@@ -742,8 +703,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
             behind = sum / weight;
         }
         col = behind * left + glare;
-        let hp = o + dir * first.t;
-        col = mark_edit(col, first.cell, first.normal, first.n, hp, first.p, first.body >= 0, u32(max(first.body, 0)), first.lvl);
+        col = mark_edit(col, first.cell, first.normal, first.n, o + dir * first.t, first.p, first.body, first.lvl);
     }
     if (glassy || shine > 0.0) { textureStore(out_tex, at, vec4<f32>(col, mark)); }
 }

@@ -10,7 +10,7 @@ use crate::{
 
 const LIMIT: i32 = super::MAX_FALL_SPEED as i32;
 const GRAVITY: i32 = 327; // 9.81 m/s² at 30 Hz
-/// Rule 16: a parcel of falling water is a cube 5 cm across where the
+/// A parcel of falling water is a cube 5 cm across where the
 /// flow allows, and a cell sheds at most this many in a step.
 const DROP_UNITS: u16 = 8;
 const DROPS_PER_CELL: u16 = 8;
@@ -25,7 +25,7 @@ impl Impact {
     /// A mass in kilograms stopped along a surface normal. Only the
     /// approaching component, measured at the actual contact point, acts.
     pub(super) fn collide(&mut self, body: &VoxelBody, at: Vec3, normal: Vec3, velocity: Vec3, mass: f32) -> bool {
-        let arm = (at - body.com_world()) * crate::voxel_size_m();
+        let arm = (at - body.com_world()) * crate::VOXEL_M;
         let approach = (body.motion().at(at) - velocity).dot(normal);
         if approach <= 0.0 {
             return false;
@@ -40,7 +40,7 @@ impl Impact {
     /// A mass in kilograms whose velocity changed by `change` (what it
     /// had less what it left with, m/s) on the body at `at`.
     pub(super) fn push(&mut self, body: &VoxelBody, at: Vec3, change: Vec3, mass: f32) {
-        let arm = (at - body.com_world()) * crate::voxel_size_m();
+        let arm = (at - body.com_world()) * crate::VOXEL_M;
         let impulse = change * mass;
         self.impulse += impulse;
         self.angular += arm.cross(impulse);
@@ -70,7 +70,7 @@ struct Section {
 }
 impl Section {
     fn new(v: u16, along_x: bool) -> Self {
-        let edge = 2 * crate::res();
+        let edge = SIDE;
         let cubes = (i32::from(v) * edge.pow(3) + i32::from(FULL) / 2) / i32::from(FULL);
         Self { edge, along_x, cubes, mask: None }
     }
@@ -130,49 +130,6 @@ struct Target<'a> {
 }
 
 impl Water {
-    pub(crate) fn set_rule(&mut self, rev: u8) {
-        self.resolved_spray = rev >= 13;
-        self.level_tops = rev >= 17;
-        self.display_apart = rev >= 18;
-        if self.fit_outlets != (rev >= 12) {
-            self.fit_outlets = rev >= 12;
-            for &w in self.down.keys() {
-                self.render_dirty.insert(key(w));
-                let (c, i) = Self::chunk_of(w);
-                if let Some(ch) = self.chunks.get_mut(&c) {
-                    ch.shown[i] = super::UNSHOWN;
-                }
-            }
-        }
-        if self.drops != (rev >= 16) {
-            self.drops = rev >= 16;
-            // what was drawn as a falling sheet is ordinary water again
-            for &w in self.down.keys() {
-                self.render_dirty.insert(key(w));
-                self.active.insert(key(w));
-                let (c, i) = Self::chunk_of(w);
-                if let Some(ch) = self.chunks.get_mut(&c) {
-                    ch.shown[i] = super::UNSHOWN;
-                }
-            }
-        }
-        let enabled = rev >= 10;
-        if enabled == self.coupled {
-            return;
-        }
-        self.coupled = enabled;
-        for c in self.chunks.values_mut() {
-            c.geo.fill(UNKNOWN);
-            c.shown.fill(super::UNSHOWN);
-        }
-        // Earlier rules did not write falling water to the solid grid.
-        // Rebuild every active fall, even one with zero net volume change.
-        self.render_dirty.extend(self.active.iter().copied());
-        self.render_dirty.extend(self.flow.keys().map(|&w| key(w)));
-        self.down.clear();
-        self.passages.clear();
-    }
-
     // Horizontal flux crosses free space at the surface. In a wet column
     // the pressure wave carries the entire connected depth along with it.
     // Redistribute the measured horizontal momentum by mass, including
@@ -275,7 +232,7 @@ impl Water {
 
     fn section(&mut self, world: &World, w: IVec3, v: u16, along_x: bool) -> Section {
         let mut shape = Section::new(v, along_x);
-        if self.fit_outlets && shape.cubes > 0 && self.geo(world, w).partial {
+        if shape.cubes > 0 && self.geo(world, w).partial {
             shape.fit(world, w, self.passages.get(&w).copied());
         }
         shape
@@ -360,13 +317,13 @@ impl Water {
         ((i32::from(units) * covered + shape.cubes / 2) / shape.cubes) as u16
     }
 
-    /// Rule 16. Water with nothing under it is in free fall: it leaves the
+    /// Water with nothing under it is in free fall: it leaves the
     /// grid as parcels through the open part of the cell's floor, at the
     /// speed the water over it presses it out with and with the speed it
     /// ran in sideways. From there each parcel is on its own (see
     /// [`Water::contacts`]) until it lands.
     fn shed(&mut self, world: &World, w: IVec3, v: u16, before: &FastMap<IVec3, IVec3>, changed: &mut Vec<u64>) -> u64 {
-        let n = 2 * crate::res();
+        let n = SIDE;
         let origin = w * n;
         let clear = |p: IVec3| matches!(world.material(p), AIR | WATER);
         let mut lanes = Vec::with_capacity((n * n) as usize);
@@ -380,27 +337,29 @@ impl Water {
         if lanes.is_empty() {
             return 0;
         }
-        let cm = crate::voxel_size_m();
+        let cm = crate::VOXEL_M;
         let head = self.surface(world, w).map_or(0.0, |s| (s - w.y as f32) * 0.2).max(0.02);
         let speed = (2.0 * crate::physics::GRAVITY_MS2 * head).sqrt().min(f32::from(super::MAX_FALL_SPEED) * 0.001);
         // what crosses the open part of the floor in one step of the water
         let step = 2.0 * crate::sim::DT as f32;
         let through = f32::from(FULL) * lanes.len() as f32 / (n * n) as f32 * speed * step / 0.2;
         let f = v.min((through.ceil() as u16).max(1));
-        // It runs on at the speed it had in the cell it came out of: what
-        // crossed the face in the last step over the water that stood
-        // there. An empty cell tells nothing: anything crosses it in a step.
+        // It runs on sideways at the speed it had: what crossed the face in
+        // the last step, over all the water that shared its momentum. The
+        // cell it came out of may have run dry since, so the water here
+        // and all that went through count as well.
         let mut run = Vec3::ZERO;
         if let Some(&d) = before.get(&w) {
+            let through = d.abs().element_sum().max(i32::from(v)).max(i32::from(UNIT));
             for axis in [0, 2] {
-                if d[axis] != 0 {
-                    let mut back = IVec3::ZERO;
-                    back[axis] = -d[axis].signum();
-                    let stood = i32::from(self.vol(w + back)).max(d[axis].abs()).max(i32::from(UNIT));
-                    run[axis] = d[axis] as f32 / stood as f32 * (0.5 * super::FLOW_MS_PER_UNIT * f32::from(FULL));
-                }
+                let back = -IVec3::AXES[axis] * d[axis].signum();
+                let stood = through.max(i32::from(self.vol(w + back)));
+                run[axis] = d[axis] as f32 / stood as f32 * (0.5 * super::FLOW_MS_PER_UNIT * f32::from(FULL));
             }
         }
+        // Its own weight is all that drives it: sideways and down together
+        // it leaves no faster than that head can press it out.
+        let leaving = (run - Vec3::Y * speed).clamp_length_max(speed);
         let parcels = f.div_ceil(DROP_UNITS).clamp(1, DROPS_PER_CELL);
         for i in 0..parcels {
             let units = f / parcels + u16::from(i < f % parcels);
@@ -416,7 +375,7 @@ impl Water {
             let from = origin.as_vec3() + Vec3::new(x as f32 + 0.5, -down, z as f32 + 0.5);
             let stir = Vec3::new(((h >> 16) & 0xff) as f32 / 255.0 - 0.5, 0.0, (h >> 24) as f32 / 255.0 - 0.5) * (0.25 * speed.min(1.5));
             let launch = self.now;
-            let drop = Flight { units, from, vel: (run + stir - Vec3::Y * speed) / cm, launch, land: launch, src: Flight::EXTERNAL, to: Flight::EXTERNAL };
+            let drop = Flight { units, from, vel: (leaving + stir) / cm, launch, land: launch, src: Flight::EXTERNAL, to: Flight::EXTERNAL };
             // (where it lands is foretold for all of them, see `fall`)
             self.flights.push(drop);
         }
@@ -452,7 +411,7 @@ impl Water {
             if k == 0 {
                 continue;
             }
-            if self.drops && self.vol(below) == 0 {
+            if self.vol(below) == 0 {
                 shed += self.shed(world, w, v, before, changed);
                 continue;
             }
@@ -539,7 +498,7 @@ mod tests {
 
     #[test]
     fn the_open_half_of_a_channel_carries_the_whole_load() {
-        let n = 2 * crate::res();
+        let n = 2 * crate::RES;
         let w = IVec3::splat(1);
         let origin = w * n;
         for side in [0, 1] {

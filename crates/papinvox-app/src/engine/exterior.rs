@@ -1,5 +1,6 @@
 use super::*;
 use papinvox_core::far::FarLand;
+use papinvox_core::lod::FarTerrain;
 
 /// The chunks a walker collides with. Most of the time that is the
 /// simulation's world itself: the land past the box is loaded round the

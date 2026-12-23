@@ -36,13 +36,13 @@ pub(in crate::engine) struct Span {
 impl Span {
     fn centre(&self, i: i32) -> IVec3 {
         let len = self.length;
-        let height = (len / 10).min(12 * res());
+        let height = (len / 10).min(12 * RES);
         let camber = (4 * height * i * (len - i) + len * len / 2) / (len * len);
         self.origin + self.forward * i + self.across * ((i * self.side).div_euclid(len)) + IVec3::Y * (1 + (i * self.rise).div_euclid(len) + camber)
     }
 
     pub(in crate::engine) fn edges(&self, i: i32) -> [Vec3; 2] {
-        let c = self.centre(i).as_vec3() + Vec3::new(0.5, (2 * res()) as f32, 0.5);
+        let c = self.centre(i).as_vec3() + Vec3::new(0.5, (2 * RES) as f32, 0.5);
         let side = self.across.as_vec3() * (self.half as f32 + 0.5);
         [c - side, c + side]
     }
@@ -50,26 +50,32 @@ impl Span {
 
 use super::nursery::tree;
 
-fn blossom(r: i32, color: MaterialId, height: i32) -> Prefab {
-    let mut p = Prefab::new(IVec3::new(3, height + 1, 3) * r);
-    let c = IVec3::new(1, 0, 1) * r + IVec3::new(r / 2, 0, r / 2);
-    let stem = (r / 4).max(1);
-    let head = c + IVec3::Y * (height * r);
+/// Where a shape goes to stand on `cell` with its middle over it.
+fn over(p: &Prefab, cell: IVec3) -> IVec3 {
+    cell + IVec3::new(-p.size.x / 2, 1, -p.size.z / 2)
+}
+
+fn blossom(color: MaterialId, height: i32) -> Prefab {
+    let mut p = Prefab::new(IVec3::new(3, height + 1, 3) * RES);
+    let c = IVec3::new(1, 0, 1) * RES + IVec3::new(RES / 2, 0, RES / 2);
+    let stem = RES / 4;
+    let head = c + IVec3::Y * (height * RES);
     p.fill_box(c, head + IVec3::splat(stem), STEM);
-    let leaf = c + IVec3::Y * (height * r / 2);
-    p.fill_box(leaf - IVec3::X * r, leaf + IVec3::splat(stem), LEAVES_LIME);
-    p.fill_box(leaf, leaf + IVec3::new(stem, stem, r + stem), LEAVES_LIME);
-    let width = (r / 2).max(1);
+    let leaf = c + IVec3::Y * (height * RES / 2);
+    p.fill_box(leaf - IVec3::X * RES, leaf + IVec3::splat(stem), LEAVES_LIME);
+    p.fill_box(leaf, leaf + IVec3::new(stem, stem, RES + stem), LEAVES_LIME);
+    let width = RES / 2;
     for dir in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
         let petal = head + dir * width;
         p.fill_box(petal, petal + IVec3::splat(width), color);
     }
-    p.fill_box(head, head + IVec3::new(width, r, width), FLOWER_CENTRE);
+    p.fill_box(head, head + IVec3::new(width, RES, width), FLOWER_CENTRE);
     p
 }
 
 impl Engine {
-    /// Three faceted light crystals on a single stepped stone socket.
+    /// Three faceted light crystals on a single stepped stone socket, `r`
+    /// cells to a tenth of its width (less for the icon of the tool).
     pub fn glowstone_plan(r: i32) -> Prefab {
         let mut plan = Prefab::new(IVec3::new(6 * r + 1, 7 * r + 1, 6 * r + 1));
         for y in 0..=7 * r {
@@ -97,9 +103,9 @@ impl Engine {
     }
 
     /// A hooded light on a timber post with a low stone foot.
-    pub fn lantern_plan(r: i32) -> Prefab {
-        let mut p = Prefab::new(IVec3::new(6, 19, 6) * r);
-        let mut fill = |a: [i32; 3], b: [i32; 3], m| p.fill_box(IVec3::from(a) * r, IVec3::from(b) * r, m);
+    pub fn lantern_plan() -> Prefab {
+        let mut p = Prefab::new(IVec3::new(6, 19, 6) * RES);
+        let mut fill = |a: [i32; 3], b: [i32; 3], m| p.fill_box(IVec3::from(a) * RES, IVec3::from(b) * RES, m);
         fill([1, 0, 1], [5, 2, 5], STONE);
         fill([2, 2, 2], [4, 13, 4], LOG);
         fill([0, 13, 0], [6, 14, 6], BARK_PINE);
@@ -119,7 +125,7 @@ impl Engine {
         if self.sim.world.is_loaded(cell) {
             return self.sim.world.material(cell);
         }
-        self.near.as_ref().map_or(AIR, |n| n.world.material(cell))
+        self.near().map_or(AIR, |n| n.world.material(cell))
     }
 
     pub(super) fn clear_site(&self, p: &Prefab, at: IVec3, wet: bool) -> bool {
@@ -137,7 +143,7 @@ impl Engine {
             let i = i as i32;
             let row = i / p.size.x;
             let q = at + IVec3::new(i % p.size.x, row % p.size.y, row / p.size.y);
-            if !self.sim.world.is_loaded(q) && self.near.as_ref().is_none_or(|n| !n.world.is_loaded(q)) {
+            if !self.sim.world.is_loaded(q) && self.near().is_none_or(|n| !n.world.is_loaded(q)) {
                 return false;
             }
             let old = self.site_material(q);
@@ -150,7 +156,7 @@ impl Engine {
 
     fn cluster(&self, cell: IVec3, single: bool) -> Assembly {
         let mut beds = vec![];
-        let r = res();
+        let r = RES;
         for (i, (x, z)) in [(0, 0), (3, 2), (-2, 4), (0, -4), (-4, -2), (5, -2), (2, 6)].into_iter().enumerate() {
             if single && i > 0 {
                 break;
@@ -161,7 +167,7 @@ impl Engine {
                 continue;
             }
             let color = FLOWERS[(self.field.flower + usize::from(i == 1 || i == 4)) % FLOWERS.len()].1;
-            let flower = blossom(r, color, 3 + (i as i32 * 7) % 3);
+            let flower = blossom(color, 3 + (i as i32 * 7) % 3);
             let at = p + IVec3::Y - IVec3::new(flower.size.x / 2, 0, flower.size.z / 2);
             if !self.stamp_blocked(&flower, at) && self.clear_site(&flower, at, false) {
                 beds.push((at, Arc::new(flower)));
@@ -175,7 +181,7 @@ impl Engine {
     pub(in crate::engine) fn landing(&self) -> Option<IVec3> {
         let h = self.pick_unblocked()?;
         use papinvox_core::material::is_foliage;
-        let r = res();
+        let r = RES;
         let mut p = h.cell;
         if is_foliage(h.material) {
             p = (1..=7 * r).map(|y| h.cell - IVec3::Y * y).find(|&q| {
@@ -261,84 +267,83 @@ impl Engine {
     }
 
     pub(super) fn construct(&mut self, tool: Tool, left: bool) {
-        let r = res();
-        if tool == Tool::Glow && !left {
-            return;
+        match (tool, left) {
+            (Tool::Glow, false) => {}
+            (Tool::Bridge, false) => {
+                self.field.bridge = None;
+                self.status = "Span cancelled".into();
+            }
+            _ => {
+                if let Err(why) = self.raise(tool, left) {
+                    self.status = why.into();
+                }
+            }
         }
-        if tool == Tool::Bridge && !left {
-            self.field.bridge = None;
-            self.status = "Span cancelled".into();
-            return;
+    }
+
+    /// Put up what `tool` builds on the ground under the crosshair, or say
+    /// why not.
+    fn raise(&mut self, tool: Tool, left: bool) -> Result<(), &'static str> {
+        let r = RES;
+        let cell = self.landing().ok_or("Aim at the top of a surface")?;
+        let ground = self.site_material(cell);
+        if matches!(tool, Tool::Bridge | Tool::Lantern) && !papinvox_core::material::blocks_player(ground) {
+            return Err("Choose a solid footing");
         }
-        let Some(cell) = self.landing() else {
-            self.status = "Aim at the top of a surface".into();
-            return;
+        // a shape with its middle over the cell, let into soft ground
+        let founded = |e: &Self, mut p: Prefab| {
+            let at = over(&p, cell);
+            e.footing(&mut p, at, 3 * r);
+            vec![(at, Arc::new(p))]
         };
-        if matches!(tool, Tool::Bridge | Tool::Lantern) && !papinvox_core::material::blocks_player(self.site_material(cell)) {
-            self.status = "Choose a solid footing".into();
-            return;
-        }
+        let mut planting = None;
         let parts = match tool {
             Tool::Bridge => {
                 let Some(a) = self.field.bridge else {
                     self.field.bridge = Some(cell);
                     self.status = "Now pick the other bank".into();
-                    return;
+                    return Ok(());
                 };
-                match self.bridge_plan(a, cell) {
-                    Ok(p) => p,
-                    Err(reason) => {
-                        self.status = reason.into();
-                        return;
-                    }
-                }
+                self.bridge_plan(a, cell)?
             }
             Tool::Garden => self.cluster(cell, !left),
-            Tool::Grove | Tool::Lantern | Tool::Glow => {
-                let mut p = if tool == Tool::Glow {
-                    if !terrain(self.site_material(cell)) || (0..=2 * r).any(|i| self.site_material(cell - IVec3::Y * i) == GLOW) {
-                        self.status = "Set the crystal on bare ground".into();
-                        return;
-                    }
-                    Self::glowstone_plan(r)
-                } else if tool == Tool::Grove {
-                    if !terrain(self.site_material(cell)) {
-                        self.status = "Plant on natural ground".into();
-                        return;
-                    }
-                    tree(if left { self.field.planted } else { 1 }, self.field.sapling.unwrap_or(r), (cell.x ^ cell.z).rem_euclid(4))
-                } else {
-                    let lamp = Self::lantern_plan(r);
-                    if left {
-                        lamp
-                    } else {
-                        let mut short = Prefab::new(IVec3::splat(6 * r));
-                        for (pos, m) in lamp.cells_at(-IVec3::Y * 13 * r) {
-                            short.set(pos, m);
-                        }
-                        short
-                    }
-                };
-                let at = cell + IVec3::new(-p.size.x / 2, 1, -p.size.z / 2);
-                if tool == Tool::Grove || left {
-                    self.footing(&mut p, at, 3 * r);
+            Tool::Glow => {
+                if !terrain(ground) || (0..=2 * r).any(|i| self.site_material(cell - IVec3::Y * i) == GLOW) {
+                    return Err("Set the crystal on bare ground");
                 }
-                vec![(at, Arc::new(p))]
+                founded(self, Self::glowstone_plan(r))
             }
-            _ => return,
+            Tool::Grove => {
+                if !terrain(ground) {
+                    return Err("Plant on natural ground");
+                }
+                let kind = if left { self.field.planted } else { 1 };
+                let (size, turn) = (self.field.sapling.unwrap_or(r), (cell.x ^ cell.z).rem_euclid(4));
+                let parts = founded(self, tree(kind, size, turn));
+                planting = Some(Planting { op_id: 0, ground: cell, at: parts[0].0, kind, size, turn });
+                parts
+            }
+            Tool::Lantern if left => founded(self, Self::lantern_plan()),
+            Tool::Lantern => {
+                // the head of it alone, to stand on anything
+                let mut head = Prefab::new(IVec3::splat(6 * r));
+                for (pos, m) in Self::lantern_plan().cells_at(-IVec3::Y * 13 * r) {
+                    head.set(pos, m);
+                }
+                vec![(over(&head, cell), Arc::new(head))]
+            }
+            _ => return Ok(()),
         };
         if parts.is_empty() || parts.iter().any(|(at, p)| self.stamp_blocked(p, *at) || !self.clear_site(p, *at, false)) {
-            self.status = "Choose a clear patch of ground".into();
-            return;
+            return Err("Choose a clear patch of ground");
         }
         // Stamp checks the whole bounding box against water. Preflight
         // every section before queuing the first part of a single action.
         if parts.len() > 1 && parts.iter().any(|(at, p)| !self.sim.water.can_fill(&self.sim.world, &EditShape::Box { min: *at, max: *at + p.size })) {
-            self.status = "Choose a crossing above water".into();
-            return;
+            return Err("Choose a crossing above water");
         }
         if !self.supplied(&Self::need_of(&parts)) {
-            return;
+            return Ok(()); // (it says what is missing)
         }
         self.field.bridge = None;
         if tool == Tool::Glow {
@@ -349,16 +354,14 @@ impl Engine {
         let mark = self.history.len();
         for (at, prefab) in parts {
             let op_id = self.next_op();
-            if tool == Tool::Grove {
-                let (kind, size) = (if left { self.field.planted } else { 1 }, self.field.sapling.unwrap_or(r));
-                self.field.plantings.push(Planting { op_id, ground: cell, at, kind, size, turn: (cell.x ^ cell.z).rem_euclid(4) });
-            }
+            self.field.plantings.extend(planting.map(|p| Planting { op_id, ..p }));
             self.sim.submit(Command::Stamp { op_id, at, prefab });
             self.history.push(op_id);
         }
         self.group_since(mark);
         self.builtin_sound(Sound::Place, Some(cell.as_vec3()), 0.82);
         self.brush_pulse = Some((self.sim.tick, false));
+        Ok(())
     }
 
     pub(in crate::engine) fn planting_label(&self) -> &'static str {
@@ -372,7 +375,7 @@ impl Engine {
 
 impl Engine {
     pub(in crate::engine) fn bridge_span(&self, start: IVec3, end: IVec3) -> Result<Span, &'static str> {
-        let r = res();
+        let r = RES;
         let d = end - start;
         let (forward, across, length, side) =
             if d.x.abs() >= d.z.abs() { (IVec3::X * d.x.signum(), IVec3::Z, d.x.abs(), d.z) } else { (IVec3::Z * d.z.signum(), IVec3::X, d.z.abs(), d.x) };
@@ -401,7 +404,7 @@ impl Engine {
         let span = self.bridge_span(start, end)?;
         let Span { length, half, forward, across, .. } = span;
         let centre = |i| span.centre(i);
-        let r = res();
+        let r = RES;
         let rails = self.field.rails;
         let up = if rails { 13 * r } else { 2 * r };
         let mut parts = vec![];

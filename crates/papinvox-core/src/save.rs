@@ -10,38 +10,52 @@
 //! log go into the same file, so terrain, water and bodies always come from
 //! the same tick.
 //!
-//! Layout (little endian):
+//! Layout (little endian; a list is a u32 count and its items, an option a
+//! byte 0 or 1 and its value):
 //! ```text
 //! magic "PAPINVOX-CKPT" + format version u32
-//! header: generator and material-catalog versions, voxel size, GenParams
-//!         (incl. scene kind), tick, registered material keys, the game's
-//!         own data (bytes the engine does not read),
-//!         world revision, next body id, run options
+//! header: generator and material-catalog versions, GenParams (incl. scene
+//!         kind), tick, registered material keys, the game's own data (bytes
+//!         the engine does not read)
+//! world revision, next body id, run options
 //! applied op ids, pending commands, command log (replay text)
 //! changed chunks: coord, revision, 64 bricks (empty / uniform / packed words)
 //! water: totals, run-length coded volumes per water chunk, active and
-//!        display sets, persistent face flux, last-step flow
-//! bodies: id, dims, run-length coded cells, revision, poses, velocities, sleep
-//! support, joints, fuel and solver translations (metres)
+//!        display sets, persistent face flux, last-step flow, falling
+//!        speeds, parcels in flight
+//! bodies: id, dims, run-length coded cells, revision, poses, velocities,
+//!         sleep, the fall of a tree
+//! burning blocks, burning blocks of bodies
+//! support searches still running, joints, the land loaded past the box
 //! FNV-1a 64 of everything above
 //! ```
+//! Only files of this build's format, generator and catalog open; others are
+//! refused with a reason and left as they are.
+//!
 //! A file that is cut short or damaged fails the checksum and is refused.
 //! [`write_atomic`] writes a temporary file, flushes it to disk and renames
 //! it over the old checkpoint, so a crash leaves either the old or the new
 //! checkpoint, never a mix.
 
 use crate::body::VoxelBody;
-use crate::gen::GenParams;
-use crate::sim::Sim;
+use crate::fall::Fall;
+use crate::gen::{GenParams, Scene, GENERATOR_VERSION};
+use crate::joint::{Drive, End, Joint, JointKind};
+use crate::material::CATALOG_VERSION;
+use crate::replay::{parse_replay, write_replay};
+use crate::sim::{Sim, SupportRecord};
+use crate::stream::Columns;
+use crate::support::fell::Felled;
+use crate::water::{Flight, WChunk, Water};
 use crate::world::{Brick, Chunk, MaterialId, World, AIR, BRICKS_PER_CHUNK};
+use crate::VOXEL_M;
 use glam::{IVec3, Quat, Vec3};
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 18; // v18: solver translations in metres; v17: joint drives and load history, falling water velocity and loose fuel; v16: joints; v15: whether the land has caves; v14: felled trees on their way, how long pieces have lain still, cut trunks of pending searches; v13: the support search rule and units per tick; v12: the land loaded past the box; v11: spray commands and jets leaving the world; v10: blasts, stamps and fire in the command log, burning blocks, games' own generators by key; v9: the game's own data; v8: keys of the registered materials; v2: scene id in the header; v3: water pipe flux; v4: pending support searches; v5: splashed water in flight; v6: body appearance anchors; v7: searches whose parts are ready
+pub const FORMAT_VERSION: u32 = 19;
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
@@ -71,6 +85,21 @@ impl Out {
     }
     fn f32(&mut self, v: f32) {
         self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(v as u8);
+    }
+    fn option<T>(&mut self, v: Option<T>, put: impl FnOnce(&mut Self, T)) {
+        self.bool(v.is_some());
+        if let Some(v) = v {
+            put(self, v);
+        }
+    }
+    fn list<T>(&mut self, items: &[T], mut put: impl FnMut(&mut Self, &T)) {
+        self.len(items.len());
+        for item in items {
+            put(self, item);
+        }
     }
     fn len(&mut self, n: usize) {
         self.u32(u32::try_from(n).expect("checkpoint section too large"));
@@ -149,6 +178,28 @@ impl<'a> In<'a> {
     fn f32(&mut self) -> R<f32> {
         Ok(f32::from_le_bytes(self.arr()?))
     }
+    fn bool(&mut self) -> R<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("corrupt flag in save".into()),
+        }
+    }
+    fn option<T>(&mut self, get: impl FnOnce(&mut Self) -> R<T>) -> R<Option<T>> {
+        self.bool()?.then(|| get(self)).transpose()
+    }
+    /// A list whose items take at least `min_item` bytes each.
+    fn list<T>(&mut self, min_item: usize, mut get: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
+        (0..self.len(min_item)?).map(|_| get(self)).collect()
+    }
+    /// A version number that has to be this build's.
+    fn version(&mut self, of: &str, ours: u32) -> R<()> {
+        let v = self.u32()?;
+        if v != ours {
+            return Err(format!("unsupported save: {of} v{v}, this build has v{ours}; the file was not changed"));
+        }
+        Ok(())
+    }
     /// A count, sanity-checked against the bytes left (each item ≥ `min_item` bytes).
     fn len(&mut self, min_item: usize) -> R<usize> {
         let n = self.u32()? as usize;
@@ -207,8 +258,7 @@ fn sorted<T: Copy + Ord>(it: impl Iterator<Item = T>) -> Vec<T> {
 // ---------------------------------------------------------------------------
 
 fn put_chunk(o: &mut Out, ch: &Chunk) {
-    o.u64(ch.revision);
-    for b in ch.bricks() {
+    fn put(o: &mut Out, b: &Brick) {
         match b {
             Brick::Empty => o.u8(0),
             Brick::Uniform(m) => {
@@ -217,31 +267,19 @@ fn put_chunk(o: &mut Out, ch: &Chunk) {
             }
             Brick::Packed(p) => {
                 o.u8(2);
-                o.len(p.words.len());
-                for &w in p.words.iter() {
-                    o.u32(w);
-                }
+                o.list(&p.words, |o, &w| o.u32(w));
             }
-            Brick::Mixed(d) => {
-                // dense bricks only exist mid-edit; store them packed anyway
-                let mut b = Brick::Mixed(d.clone());
-                b.compact();
-                match b {
-                    Brick::Packed(p) => {
-                        o.u8(2);
-                        o.len(p.words.len());
-                        for &w in p.words.iter() {
-                            o.u32(w);
-                        }
-                    }
-                    Brick::Uniform(m) => {
-                        o.u8(1);
-                        o.u16(m);
-                    }
-                    _ => o.u8(0),
-                }
+            // dense bricks only exist mid-edit
+            Brick::Mixed(_) => {
+                let mut packed = b.clone();
+                packed.compact();
+                put(o, &packed);
             }
         }
+    }
+    o.u64(ch.revision);
+    for b in ch.bricks() {
+        put(o, b);
     }
 }
 
@@ -253,12 +291,8 @@ fn get_chunk(i: &mut In) -> R<Chunk> {
             0 => Brick::Empty,
             1 => Brick::Uniform(i.u16()?),
             2 => {
-                let n = i.len(4)?;
-                let mut w = Vec::with_capacity(n);
-                for _ in 0..n {
-                    w.push(i.u32()?);
-                }
-                if w.is_empty() || crate::packed::record_len(&w) != n {
+                let w = i.list(4, In::u32)?;
+                if w.is_empty() || crate::packed::record_len(&w) != w.len() {
                     return Err("corrupt brick in save".into());
                 }
                 Brick::Packed(crate::packed::PackedBrick { words: w.into_boxed_slice() })
@@ -312,17 +346,15 @@ pub struct CheckpointInfo {
     pub fresh: Vec<IVec3>,
     /// Chunks generated (the rest came from the base world or the file).
     pub generated: usize,
-    /// The game's own data given to [`write_checkpoint_with`] (empty in
-    /// files before v9).
+    /// The game's own data given to [`write_checkpoint_with`].
     pub game_data: Vec<u8>,
-    /// Time per stage in ms: check, terrain, changed chunks, water + bodies.
+    /// Time per stage in ms.
     pub stages: Vec<(&'static str, f64)>,
 }
 
-/// Same scene (seed, size, voxel size, water, trees, bridge, scene kind, caves)?
+/// Same scene (seed, size, water, trees, bridge, scene kind, caves)?
 pub fn same_scene(a: &GenParams, b: &GenParams) -> bool {
-    (a.res, a.seed, a.chunks, a.water_level, a.trees, a.bridge, a.scene.id(), a.caves)
-        == (b.res, b.seed, b.chunks, b.water_level, b.trees, b.bridge, b.scene.id(), b.caves)
+    (a.seed, a.chunks, a.water_level, a.trees, a.bridge, a.scene.id(), a.caves) == (b.seed, b.chunks, b.water_level, b.trees, b.bridge, b.scene.id(), b.caves)
 }
 
 /// Serialise the simulation at its current (finished) tick.
@@ -336,272 +368,88 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
     let mut o = Out::default();
     o.0.extend_from_slice(MAGIC);
     o.u32(FORMAT_VERSION);
-    // header
-    o.u32(crate::gen::GENERATOR_VERSION);
-    o.u32(crate::material::CATALOG_VERSION);
-    o.i32(p.res);
-    o.u32(p.seed);
-    o.ivec(p.chunks);
-    o.i32(p.water_level);
-    o.u8(p.trees as u8);
-    o.u8(p.bridge as u8);
-    o.u8(p.scene.id());
-    o.u8(p.caves as u8);
-    if let Some(g) = crate::gen::generator(p.scene) {
-        o.str(g.key());
-        o.u32(g.version());
-    }
-    o.u64(sim.tick);
-    let custom = crate::material::registered_keys();
-    o.len(custom.len());
-    for (id, key) in &custom {
-        o.u16(*id);
-        o.str(key);
-    }
-    o.len(game_data.len());
-    o.0.extend_from_slice(game_data);
+    put_header(&mut o, sim.tick, p, game_data);
     o.u64(sim.world.revision);
     o.u64(sim.next_body);
-    o.u8(sim.physics as u8);
-    o.u8(sim.support_on_place as u8);
-    // the search rule and its units per tick (v13)
-    o.u8(sim.support_rev);
-    o.u64(sim.support_slice);
-    // commands
+    o.bool(sim.physics);
+    o.bool(sim.support_on_place);
     let ops = sorted(sim.world.applied_ops.iter().copied());
-    o.len(ops.len());
-    for op in ops {
-        o.u64(op);
-    }
+    o.list(&ops, |o, &op| o.u64(op));
     let mut queue = sim.queue.clone();
     queue.sort_by_key(|c| (c.tick, c.seq));
-    o.str(&crate::sim::write_replay(&queue));
-    o.str(&crate::sim::write_replay(&sim.log));
-    // changed chunks
+    o.str(&write_replay(&queue));
+    o.str(&write_replay(&sim.log));
     // a stored scene has no generator: every chunk goes into the file
-    let all = p.scene == crate::gen::Scene::Stored;
-    let changed = sorted(sim.world.chunks.iter().filter(|(_, ch)| all || ch.revision > 0).map(|(c, _)| (c.x, c.y, c.z)));
-    o.len(changed.len());
-    for (x, y, z) in changed {
-        let c = IVec3::new(x, y, z);
+    let all = p.scene == Scene::Stored;
+    let changed = sorted(sim.world.chunks.iter().filter(|(_, ch)| all || ch.revision > 0).map(|(c, _)| c.to_array()));
+    o.list(&changed, |o, &c| {
+        let c = IVec3::from_array(c);
         o.ivec(c);
-        put_chunk(&mut o, &sim.world.chunks[&c]);
-    }
-    // water
-    let w = &sim.water;
-    for v in [w.total, w.initial, w.sources, w.sinks] {
-        o.i64(v);
-    }
-    let wchunks = sorted(w.chunks.iter().filter(|(_, ch)| ch.wet > 0).map(|(c, _)| (c.x, c.y, c.z)));
-    o.len(wchunks.len());
-    for (x, y, z) in wchunks {
-        let c = IVec3::new(x, y, z);
-        o.ivec(c);
-        o.rle(&w.chunks[&c].vol);
-    }
-    for set in [&w.active, &w.render_dirty] {
-        o.len(set.len());
-        for &(x, y, z) in set.iter() {
-            o.ivec(IVec3::new(x, y, z));
-        }
-    }
-    o.len(w.pipes.len());
-    for &((x, y, z, a), v) in &w.pipes {
-        o.ivec(IVec3::new(x, y, z));
-        o.u8(a);
-        o.i32(v);
-    }
-    let flow = sorted(w.flow.iter().map(|(c, f)| ((c.x, c.y, c.z), (f.x, f.y, f.z))));
-    o.len(flow.len());
-    for ((x, y, z), (fx, fy, fz)) in flow {
-        o.ivec(IVec3::new(x, y, z));
-        o.ivec(IVec3::new(fx, fy, fz));
-    }
-
-    // bodies
-    o.len(sim.bodies.len());
-    for b in &sim.bodies {
-        o.u64(b.id);
-        o.ivec(b.dims);
-        o.rle(&b.cells.iter().collect::<Vec<_>>());
-        o.u64(b.revision);
-        o.vec3(b.pos);
-        o.quat(b.rot);
-        o.vec3(b.prev_pos);
-        o.quat(b.prev_rot);
-        o.vec3(b.linvel);
-        o.vec3(b.angvel);
-        o.u8(b.sleeping as u8);
-    }
-    // support searches still running: seeds and the work done on them
-    let jobs = sim.support_jobs();
-    o.len(jobs.len());
-    for j in &jobs {
-        o.u64(j.units);
-        for list in [&j.removal, &j.placed] {
-            o.len(list.len());
-            for &c in list {
-                o.ivec(c);
-            }
-        }
-    }
-    // splashed water in flight (v5)
-    let w = &sim.water;
-    o.len(w.flights.len());
-    for f in &w.flights {
-        o.u16(f.units);
-        o.vec3(f.from);
-        o.vec3(f.vel);
-        o.u64(f.launch);
-        o.u64(f.land);
-        o.ivec(f.src);
-        o.ivec(f.to);
-    }
-    // where each body's appearance pattern is anchored (v6)
-    o.len(sim.bodies.len());
-    for b in &sim.bodies {
-        o.ivec(b.pattern);
-    }
-    // searches done, their parts built but not yet out of the world (v7)
-    o.len(jobs.len());
-    // 0: not ready; 1 + n: ready, out of the world at the search turn n
-    // ticks after the one that comes next (rule 3; older saves: 1)
-    for j in &jobs {
-        o.u8(if j.ready { 1 + j.publish_at.saturating_sub(sim.tick).min(254) as u8 } else { 0 });
-    }
-    // burning blocks (v10)
-    let fire = sim.fire.blocks();
-    o.len(fire.len());
-    for (b, out) in fire {
+        put_chunk(o, &sim.world.chunks[&c]);
+    });
+    put_water(&mut o, &sim.water);
+    o.list(&sim.bodies, put_body);
+    o.list(&sim.fire.blocks(), |o, &(b, out)| {
         o.ivec(b);
         o.u64(out);
-    }
-
-    // the land loaded past the box (v12): where it is loaded round and its
-    // columns; their unchanged chunks are generated again on load
-    match &sim.stream {
-        Some(st) => {
-            o.u8(1);
-            o.u8(st.focus().is_some() as u8);
-            o.ivec(st.focus().unwrap_or(IVec3::ZERO));
-            o.len(st.columns().len());
-            for (&(x, z), &(from, to)) in st.columns() {
-                for v in [x, z, from, to] {
-                    o.i32(v);
-                }
-            }
-        }
-        None => o.u8(0),
-    }
-    // trees coming down or losing their leaves, and the time each piece has
-    // lain still (v14)
-    o.len(sim.bodies.len());
-    for b in &sim.bodies {
-        o.i32(b.still as i32);
-        o.u8(b.fall.is_some() as u8);
-        if let Some(f) = &b.fall {
-            o.vec3(f.dir);
-            o.vec3(f.foot);
-            o.vec3(Vec3::new(f.stump, 0.0, 0.0));
-            o.u64(f.since);
-            o.u64(f.down);
-            o.u16(f.shed);
-        }
-    }
-    // the trunks the cuts of the pending searches went through (v14)
-    o.len(jobs.len());
-    for j in &jobs {
-        o.u8(j.felled.is_some() as u8);
-        if let Some(f) = &j.felled {
-            o.ivec(f.dir);
-            for side in &f.sides {
-                o.len(side.len());
-                for &c in side {
-                    o.ivec(c);
-                }
-            }
-        }
-    }
-    // joints (v16)
-    o.u64(sim.next_joint);
-    o.len(sim.joints.len());
-    for j in &sim.joints {
-        o.u64(j.id);
-        o.u8(j.kind as u8);
-        for k in 0..2 {
-            match j.ends[k] {
-                crate::joint::End::World(p) => {
-                    o.u8(0);
-                    o.u64(0);
-                    o.vec3(p);
-                }
-                crate::joint::End::Body { id, at } => {
-                    o.u8(1);
-                    o.u64(id);
-                    o.vec3(at);
-                }
-            }
-            o.quat(j.frames[k]);
-            o.vec3(j.at[k]);
-        }
-        o.f32(j.length);
-        o.vec3(j.axis);
-        o.f32(j.strength);
-        o.f32(j.load);
-        match j.drive {
-            crate::joint::Drive::Free => o.u8(0),
-            crate::joint::Drive::Elastic { stiffness, damping } => {
-                o.u8(1);
-                o.f32(stiffness);
-                o.f32(damping);
-            }
-            crate::joint::Drive::Motor { speed, limit } => {
-                o.u8(2);
-                o.f32(speed);
-                o.f32(limit);
-            }
-        }
-    }
-    // Falling streams and detached fuel (v17).
-    let falling = sorted(w.down.iter().map(|(&p, &v)| (p.to_array(), v)));
-    o.len(falling.len());
-    for (p, v) in falling {
-        o.ivec(IVec3::from_array(p));
-        o.u16(v);
-    }
-    o.len(sim.fire.loose.len());
-    for (&(id, x, y, z), &out) in &sim.fire.loose {
+    });
+    let loose: Vec<_> = sim.fire.loose.iter().collect();
+    o.list(&loose, |o, &(&(id, x, y, z), &out)| {
         o.u64(id);
         o.ivec(IVec3::new(x, y, z));
         o.u64(out);
-    }
-    // Rebuilding from a position in cells can move a contact by one
-    // floating-point step. Keep the original solver coordinates too.
-    o.len(sim.bodies.len());
-    for b in &sim.bodies {
-        o.vec3(b.position_m());
-    }
+    });
+    o.list(&sim.support_jobs(), |o, j| put_job(o, j, sim.tick));
+    o.u64(sim.next_joint);
+    o.list(&sim.joints, put_joint);
+    o.option(sim.stream.as_ref(), |o, st| {
+        o.option(st.focus(), Out::ivec);
+        let columns: Vec<_> = st.columns().iter().collect();
+        o.list(&columns, |o, &(&(x, z), &(from, to))| {
+            for v in [x, z, from, to] {
+                o.i32(v);
+            }
+        });
+    });
     let h = fnv(&o.0);
     o.u64(h);
     o.0
 }
 
-/// Is this a checkpoint file (as opposed to a text replay)?
+fn put_header(o: &mut Out, tick: u64, p: &GenParams, game_data: &[u8]) {
+    o.u32(GENERATOR_VERSION);
+    o.u32(CATALOG_VERSION);
+    o.u32(p.seed);
+    o.ivec(p.chunks);
+    o.i32(p.water_level);
+    o.bool(p.trees);
+    o.bool(p.bridge);
+    o.u8(p.scene.id());
+    o.bool(p.caves);
+    if let Some(g) = crate::gen::generator(p.scene) {
+        o.str(g.key());
+        o.u32(g.version());
+    }
+    o.u64(tick);
+    o.list(&crate::material::registered_keys(), |o, (id, key)| {
+        o.u16(*id);
+        o.str(key);
+    });
+    o.len(game_data.len());
+    o.0.extend_from_slice(game_data);
+}
+
+/// Is this a checkpoint file?
 pub fn is_checkpoint(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
 /// Read only the header (no world generation): parameters and tick.
 pub fn read_header(bytes: &[u8]) -> R<(GenParams, u64)> {
-    let (mut i, ver) = open_ver(bytes)?;
-    header(&mut i, ver).map(|(p, tick, _)| (p, tick))
+    get_header(&mut open(bytes)?).map(|(p, tick, _)| (p, tick))
 }
 
-/// Oldest format version this build still reads (v3 has no pending support
-/// searches: it opens with none).
-const OLDEST_READ: u32 = 3;
-
-fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
+fn open(bytes: &[u8]) -> R<In<'_>> {
     if !is_checkpoint(bytes) {
         return Err("not a checkpoint file".into());
     }
@@ -613,82 +461,277 @@ fn open_ver(bytes: &[u8]) -> R<(In<'_>, u32)> {
         return Err("save is corrupt or partly written (checksum mismatch); the file was not changed".into());
     }
     let mut i = In { b: body, at: MAGIC.len() };
-    let ver = i.u32()?;
-    if !(OLDEST_READ..=FORMAT_VERSION).contains(&ver) {
-        return Err(format!("unsupported save format v{ver} (this build reads v{OLDEST_READ}–v{FORMAT_VERSION}); the file was not changed"));
-    }
-    Ok((i, ver))
+    i.version("save format", FORMAT_VERSION)?;
+    Ok(i)
 }
 
-fn header(i: &mut In, ver: u32) -> R<(GenParams, u64, Vec<u8>)> {
-    let gen_v = i.u32()?;
-    // Version 8 only added a scene. Existing scenes generate identical cells.
-    if !matches!(gen_v, 7..=crate::gen::GENERATOR_VERSION) {
-        return Err(format!("unsupported save: generator v{gen_v}, this build is v{}; the file was not changed", crate::gen::GENERATOR_VERSION));
-    }
-    let cat_v = i.u32()?;
-    // the catalog only grows: an older one is a prefix of this one
-    if cat_v == 0 || cat_v > crate::material::CATALOG_VERSION {
-        return Err(format!(
-            "unsupported save: material catalog v{cat_v}, this build reads v1–v{}; the file was not changed",
-            crate::material::CATALOG_VERSION
-        ));
-    }
-    let res = i.i32()?;
-    if res != crate::res() {
-        return Err(format!(
-            "the save was made with {:.1} cm voxels, now {:.1} cm; open it with `--res {res}` (the file was not changed)",
-            10.0 / res as f32,
-            10.0 / crate::res() as f32
-        ));
-    }
-    let mut p = GenParams { res, seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.u8()? != 0, bridge: i.u8()? != 0, ..GenParams::default() };
-    p.scene = crate::gen::Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
-    // a world from before caves has none
-    p.caves = ver >= 15 && i.u8()? != 0;
-    if gen_v < 13 && p.scene == crate::gen::Scene::Alpine {
-        return Err("the Alpine scene requires generator v13".into());
-    }
-    if gen_v < 11 && p.scene == crate::gen::Scene::Vale {
-        return Err("Silver Vale requires generator v11".into());
-    }
-    if gen_v < 10 && p.scene == crate::gen::Scene::Wildwood {
-        return Err("Wildwood requires generator v10".into());
-    }
-    if gen_v < 9 && p.scene == crate::gen::Scene::Gorge {
-        return Err("Ember Gorge requires generator v9".into());
-    }
-    if gen_v == 7 && p.scene == crate::gen::Scene::Highlands {
-        return Err("highlands require generator v8".into());
-    }
-    if let crate::gen::Scene::Custom { .. } = p.scene {
+fn get_header(i: &mut In) -> R<(GenParams, u64, Vec<u8>)> {
+    i.version("generator", GENERATOR_VERSION)?;
+    i.version("material catalog", CATALOG_VERSION)?;
+    let mut p = GenParams { seed: i.u32()?, chunks: i.ivec()?, water_level: i.i32()?, trees: i.bool()?, bridge: i.bool()?, ..GenParams::default() };
+    p.scene = Scene::from_id(i.u8()?).ok_or("unknown scene kind in save")?;
+    p.caves = i.bool()?;
+    if let Scene::Custom { .. } = p.scene {
         // the generator by key: it may have another slot in this run
-        let (key, v) = (i.str()?, i.u32()?);
+        let key = i.str()?;
         p.scene =
             crate::gen::generator_scene(&key).ok_or(format!("the save was made by generator '{key}', which is not registered (the file was not changed)"))?;
-        let now = crate::gen::generator(p.scene).map_or(0, |g| g.version());
-        if now != v {
-            return Err(format!("unsupported save: generator '{key}' v{v}, this build has v{now}; the file was not changed"));
-        }
+        i.version(&format!("generator '{key}'"), crate::gen::generator(p.scene).map_or(0, |g| g.version()))?;
     }
     let tick = i.u64()?;
-    if ver >= 8 {
-        // every material the save uses must have the same id now
-        let n = i.len(3)?;
-        for _ in 0..n {
-            let (id, key) = (i.u16()?, i.str()?);
-            if crate::material::lookup(&key) != Some(id) {
-                return Err(format!("the save uses material '{key}' (id {id}), which is not registered with that id; register the same materials in the same order (the file was not changed)"));
-            }
+    // every material the save uses must have the same id now
+    for (id, key) in i.list(3, |i| Ok((i.u16()?, i.str()?)))? {
+        if crate::material::lookup(&key) != Some(id) {
+            return Err(format!("the save uses material '{key}' (id {id}), which is not registered with that id; register the same materials in the same order (the file was not changed)"));
         }
     }
-    let game_data = if ver >= 9 {
-        let n = i.len(1)?;
-        i.take(n)?.to_vec()
-    } else {
-        Vec::new()
+    let n = i.len(1)?;
+    Ok((p, tick, i.take(n)?.to_vec()))
+}
+
+fn put_water(o: &mut Out, w: &Water) {
+    for v in [w.total, w.initial, w.sources, w.sinks] {
+        o.i64(v);
+    }
+    let chunks = sorted(w.chunks.iter().filter(|(_, ch)| ch.wet > 0).map(|(c, _)| c.to_array()));
+    o.list(&chunks, |o, &c| {
+        let c = IVec3::from_array(c);
+        o.ivec(c);
+        o.rle(&w.chunks[&c].vol);
+    });
+    for set in [&w.active, &w.render_dirty] {
+        let cells: Vec<_> = set.iter().collect();
+        o.list(&cells, |o, &&(x, y, z)| o.ivec(IVec3::new(x, y, z)));
+    }
+    o.list(&w.pipes, |o, &((x, y, z, a), v)| {
+        o.ivec(IVec3::new(x, y, z));
+        o.u8(a);
+        o.i32(v);
+    });
+    let flow = sorted(w.flow.iter().map(|(c, f)| (c.to_array(), f.to_array())));
+    o.list(&flow, |o, &(c, f)| {
+        o.ivec(IVec3::from_array(c));
+        o.ivec(IVec3::from_array(f));
+    });
+    let falling = sorted(w.down.iter().map(|(c, &speed)| (c.to_array(), speed)));
+    o.list(&falling, |o, &(c, speed)| {
+        o.ivec(IVec3::from_array(c));
+        o.u16(speed);
+    });
+    o.list(&w.flights, |o, f| {
+        o.u16(f.units);
+        o.vec3(f.from);
+        o.vec3(f.vel);
+        o.u64(f.launch);
+        o.u64(f.land);
+        o.ivec(f.src);
+        o.ivec(f.to);
+    });
+}
+
+fn get_water(i: &mut In) -> R<Water> {
+    let mut w = Water::new();
+    for v in [&mut w.total, &mut w.initial, &mut w.sources, &mut w.sinks] {
+        *v = i.i64()?;
+    }
+    for _ in 0..i.len(12 + 4)? {
+        let c = i.ivec()?;
+        let mut ch = WChunk::new();
+        ch.vol = i.rle(ch.vol.len())?;
+        ch.wet = ch.vol.iter().filter(|&&v| v > 0).count() as u32;
+        ch.rev = 1;
+        w.chunks.insert(c, ch);
+    }
+    for set in [&mut w.active, &mut w.render_dirty] {
+        *set = i.list(12, In::ivec)?.into_iter().map(|c| (c.x, c.y, c.z)).collect();
+    }
+    w.pipes = i.list(17, |i| {
+        let (c, a) = (i.ivec()?, i.u8()?);
+        Ok(((c.x, c.y, c.z, a), i.i32()?))
+    })?;
+    if w.pipes.iter().any(|p| p.0 .3 > 1) || !w.pipes.windows(2).all(|p| p[0].0 < p[1].0) {
+        return Err("corrupt water flow in save".into());
+    }
+    w.flow = i.list(24, |i| Ok((i.ivec()?, i.ivec()?)))?.into_iter().collect();
+    for (c, speed) in i.list(14, |i| Ok((i.ivec()?, i.u16()?)))? {
+        if speed == 0 || speed > crate::water::MAX_FALL_SPEED || w.vol(c) == 0 || w.down.insert(c, speed).is_some() {
+            return Err("invalid falling water in save".into());
+        }
+    }
+    w.flights =
+        i.list(66, |i| Ok(Flight { units: i.u16()?, from: i.vec3()?, vel: i.vec3()?, launch: i.u64()?, land: i.u64()?, src: i.ivec()?, to: i.ivec()? }))?;
+    w.rev = 1;
+    let sum: i64 = w.chunks.values().flat_map(|c| c.vol.iter()).map(|&v| v as i64).sum();
+    if sum != w.total {
+        return Err(format!("water volume in save does not add up ({sum} ≠ {})", w.total));
+    }
+    Ok(w)
+}
+
+fn put_body(o: &mut Out, b: &VoxelBody) {
+    o.u64(b.id);
+    o.ivec(b.dims);
+    o.rle(&b.cells.iter().collect::<Vec<_>>());
+    o.u64(b.revision);
+    o.ivec(b.pattern);
+    o.vec3(b.pos);
+    // Going back to metres from a position in cells can move a contact by
+    // one floating-point step: the solver's own coordinates go in too.
+    o.vec3(b.position_m());
+    o.quat(b.rot);
+    o.vec3(b.prev_pos);
+    o.quat(b.prev_rot);
+    o.vec3(b.linvel);
+    o.vec3(b.angvel);
+    o.bool(b.sleeping);
+    o.f32(b.drowsy_s);
+    o.u32(b.still);
+    o.option(b.fall.as_ref(), |o, f| {
+        o.vec3(f.dir);
+        o.vec3(f.foot);
+        o.f32(f.stump);
+        o.u64(f.since);
+        o.u64(f.down);
+        o.u16(f.shed);
+    });
+}
+
+fn get_body(i: &mut In, tick: u64) -> R<VoxelBody> {
+    let id = i.u64()?;
+    let dims = i.ivec()?;
+    if dims.min_element() < 1 || dims.x as i64 * dims.y as i64 * dims.z as i64 > 1 << 31 {
+        return Err("corrupt body size in save".into());
+    }
+    let cells = i.rle((dims.x * dims.y * dims.z) as usize)?;
+    let list: Vec<(IVec3, MaterialId)> = cells
+        .iter()
+        .enumerate()
+        .filter(|&(_, &m)| m != AIR)
+        .map(|(k, &m)| {
+            let k = k as i32;
+            (IVec3::new(k % dims.x, (k / dims.x) % dims.y, k / (dims.x * dims.y)), m)
+        })
+        .collect();
+    let (revision, pattern) = (i.u64()?, i.ivec()?);
+    let (pos, origin, rot) = (i.vec3()?, i.vec3()?, i.quat()?);
+    if !origin.is_finite() || (origin / VOXEL_M != pos && origin != pos * VOXEL_M) {
+        return Err("invalid solver position in save".into());
+    }
+    let mut b = VoxelBody::from_local(id, dims, &list, pos, rot);
+    b.set_shape_revision(revision);
+    b.pattern = pattern;
+    b.origin_m = origin;
+    b.prev_pos = i.vec3()?;
+    b.prev_rot = i.quat()?;
+    b.linvel = i.vec3()?;
+    b.angvel = i.vec3()?;
+    b.sleeping = i.bool()?;
+    b.drowsy_s = i.f32()?;
+    b.still = i.u32()?;
+    b.fall = i.option(|i| Ok(Fall { dir: i.vec3()?, foot: i.vec3()?, stump: i.f32()?, since: i.u64()?, down: i.u64()?, shed: i.u16()? }))?;
+    if b.fall.as_ref().is_some_and(|f| f.since > tick || f.down > tick || f.shed > 1000) {
+        return Err("corrupt fall in save".into());
+    }
+    Ok(b)
+}
+
+/// A support search still running: its seeds and the work done on it.
+fn put_job(o: &mut Out, j: &SupportRecord, tick: u64) {
+    o.u64(j.units);
+    o.list(&j.removal, |o, &c| o.ivec(c));
+    o.list(&j.placed, |o, &c| o.ivec(c));
+    // done, its parts leave the world at the search turn so many ticks
+    // after the one that comes next
+    o.option(j.ready.then(|| j.publish_at.saturating_sub(tick)), Out::u64);
+    o.option(j.felled.as_ref(), |o, f| {
+        o.ivec(f.dir);
+        for side in &f.sides {
+            o.list(side, |o, &c| o.ivec(c));
+        }
+    });
+}
+
+fn get_job(i: &mut In, tick: u64) -> R<SupportRecord> {
+    let (units, removal, placed) = (i.u64()?, i.list(12, In::ivec)?, i.list(12, In::ivec)?);
+    let wait = i.option(In::u64)?;
+    if wait.is_some_and(|n| n > crate::sim::PUBLISH_DELAY) {
+        return Err("corrupt support search in save".into());
+    }
+    let felled = i.option(|i| {
+        let dir = i.ivec()?;
+        Ok(Felled { sides: [i.list(12, In::ivec)?, i.list(12, In::ivec)?], dir })
+    })?;
+    Ok(SupportRecord { removal, placed, felled, units, ready: wait.is_some(), publish_at: tick + wait.unwrap_or(0) })
+}
+
+fn put_joint(o: &mut Out, j: &Joint) {
+    o.u64(j.id);
+    o.u8(j.kind as u8);
+    for k in 0..2 {
+        match j.ends[k] {
+            End::World(p) => {
+                o.u8(0);
+                o.vec3(p);
+            }
+            End::Body { id, at } => {
+                o.u8(1);
+                o.u64(id);
+                o.vec3(at);
+            }
+        }
+        o.option(j.grips[k], Out::vec3);
+        o.quat(j.frames[k]);
+        o.vec3(j.at[k]);
+    }
+    o.f32(j.length);
+    o.vec3(j.axis);
+    o.f32(j.strength);
+    o.f32(j.load);
+    match j.drive {
+        Drive::Free => o.u8(0),
+        Drive::Elastic { stiffness, damping } => {
+            o.u8(1);
+            o.f32(stiffness);
+            o.f32(damping);
+        }
+        Drive::Motor { speed, limit } => {
+            o.u8(2);
+            o.f32(speed);
+            o.f32(limit);
+        }
+    }
+}
+
+fn get_joint(i: &mut In, bodies: &[VoxelBody]) -> R<Joint> {
+    let (id, kind) = (i.u64()?, JointKind::from_u8(i.u8()?).ok_or("unknown joint in save")?);
+    let (mut ends, mut grips) = ([End::World(Vec3::ZERO); 2], [None; 2]);
+    let (mut frames, mut at) = ([Quat::IDENTITY; 2], [Vec3::ZERO; 2]);
+    for k in 0..2 {
+        ends[k] = match i.u8()? {
+            0 => End::World(i.vec3()?),
+            1 => End::Body { id: i.u64()?, at: i.vec3()? },
+            _ => return Err("corrupt joint in save".into()),
+        };
+        grips[k] = i.option(In::vec3)?;
+        frames[k] = i.quat()?;
+        at[k] = i.vec3()?;
+    }
+    let (length, axis, strength, load) = (i.f32()?, i.vec3()?, i.f32()?, i.f32()?);
+    let drive = match i.u8()? {
+        0 => Drive::Free,
+        1 => Drive::Elastic { stiffness: i.f32()?, damping: i.f32()? },
+        2 => Drive::Motor { speed: i.f32()?, limit: i.f32()? },
+        _ => return Err("unknown joint drive in save".into()),
     };
-    Ok((p, tick, game_data))
+    let held = |e: &End| match e {
+        End::World(_) => true,
+        End::Body { id, .. } => bodies.iter().any(|b| b.id == *id),
+    };
+    let sound = length.is_finite() && strength.is_finite() && strength >= 0.0 && load.is_finite() && load >= 0.0;
+    if !sound || !axis.is_normalized() || !drive.valid(kind) || !ends.iter().all(held) {
+        return Err("corrupt joint in save".into());
+    }
+    Ok(Joint { id, kind, ends, grips, frames, length, axis, strength, drive, load, at })
 }
 
 /// Rebuild a simulation from a checkpoint: regenerate the base terrain, put
@@ -707,414 +750,158 @@ pub fn read_checkpoint(bytes: &[u8]) -> R<(Sim, CheckpointInfo)> {
 /// The chunks are moved, not copied: on success a base of the same scene is
 /// left without chunks. A file that does not read leaves `base` as it was.
 pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>) -> R<(Sim, CheckpointInfo)> {
-    let t0 = std::time::Instant::now();
     let mut stages = vec![];
-    let mut lap = |name: &'static str, t: &mut std::time::Instant| {
+    let mut t = std::time::Instant::now();
+    let mut lap = |name: &'static str| {
         stages.push((name, t.elapsed().as_secs_f64() * 1e3));
-        *t = std::time::Instant::now();
+        t = std::time::Instant::now();
     };
-    let mut t = t0;
-    let (mut i, ver) = open_ver(bytes)?;
-    let (p, tick, game_data) = header(&mut i, ver)?;
-    let revision = i.u64()?;
-    let next_body = i.u64()?;
-    let physics = i.u8()? != 0;
-    let support_on_place = i.u8()? != 0;
-    // older saves searched on the simulation thread, 12 000 units a tick
-    let (support_rev, support_slice) = if ver >= 13 { (i.u8()?, i.u64()?) } else { (1, 12_000) };
-    if support_rev > crate::sim::SUPPORT_REV || support_slice == 0 {
-        return Err(format!("unsupported support search rule {support_rev} ({support_slice} units a tick); the file was not changed"));
-    }
-    let n = i.len(8)?;
-    let mut ops = Vec::with_capacity(n);
-    for _ in 0..n {
-        ops.push(i.u64()?);
-    }
-    let queue = crate::sim::parse_replay(&i.str()?)?;
-    let log = crate::sim::parse_replay(&i.str()?)?;
-    lap("checks", &mut t);
-    // terrain: changed chunks from the file, the rest from the base world or generated
-    let changed = i.len(12 + 8 + BRICKS_PER_CHUNK)?;
-    let mut from_file = Vec::with_capacity(changed);
+    let mut i = open(bytes)?;
+    let (p, tick, game_data) = get_header(&mut i)?;
+    let (revision, next_body) = (i.u64()?, i.u64()?);
+    let (physics, support_on_place) = (i.bool()?, i.bool()?);
+    let ops = i.list(8, In::u64)?;
+    let queue = parse_replay(&i.str()?)?;
+    let log = parse_replay(&i.str()?)?;
+    lap("checks");
+    let from_file = i.list(12 + 8 + BRICKS_PER_CHUNK, |i| Ok((i.ivec()?, get_chunk(i)?)))?;
     // a landscape goes on past its box: changed land out there is saved too
-    let endless = crate::far::FarLand::new(&p).is_some();
-    for _ in 0..changed {
-        let c = i.ivec()?;
-        if !endless && (c.cmplt(IVec3::ZERO).any() || c.cmpge(p.chunks).any()) {
+    if crate::far::FarLand::new(&p).is_none() {
+        if let Some((c, _)) = from_file.iter().find(|(c, _)| c.cmplt(IVec3::ZERO).any() || c.cmpge(p.chunks).any()) {
             return Err(format!("chunk {c} in the save lies outside the world"));
         }
-        from_file.push((c, get_chunk(&mut i)?));
     }
-    lap("changed chunks", &mut t);
-    // water
-    let mut water = crate::water::Water::new();
-    water.total = i.i64()?;
-    water.initial = i.i64()?;
-    water.sources = i.i64()?;
-    water.sinks = i.i64()?;
-    let wn = i.len(12 + 4)?;
-    for _ in 0..wn {
-        let c = i.ivec()?;
-        let mut ch = crate::water::WChunk::new();
-        let vol = i.rle(ch.vol.len())?;
-        ch.wet = vol.iter().filter(|&&v| v > 0).count() as u32;
-        ch.vol = vol;
-        ch.rev = 1;
-        water.chunks.insert(c, ch);
-    }
-    for k in 0..2 {
-        let n = i.len(12)?;
-        for _ in 0..n {
-            let v = i.ivec()?;
-            let set = if k == 0 { &mut water.active } else { &mut water.render_dirty };
-            set.insert((v.x, v.y, v.z));
+    lap("changed chunks");
+    let water = get_water(&mut i)?;
+    let mut bodies = i.list(8, |i| get_body(i, tick))?;
+    bodies.sort_by_key(|b| b.id);
+    let mut fire = crate::fire::Fire::from_blocks(i.list(20, |i| Ok((i.ivec()?, i.u64()?)))?);
+    for (id, c, end) in i.list(28, |i| Ok((i.u64()?, i.ivec()?, i.u64()?)))? {
+        let inside = bodies.binary_search_by_key(&id, |b| b.id).is_ok_and(|n| {
+            let b = &bodies[n];
+            let hi = b.pattern.saturating_add(b.dims - IVec3::ONE);
+            c.cmpge(crate::world::brick_of(b.pattern)).all() && c.cmple(crate::world::brick_of(hi)).all()
+        });
+        if !inside || fire.loose.insert((id, c.x, c.y, c.z), end).is_some() {
+            return Err("invalid moving fuel in save".into());
         }
     }
-    let pn = i.len(17)?;
-    for _ in 0..pn {
-        let c = i.ivec()?;
-        let a = i.u8()?;
-        let v = i.i32()?;
-        if a > 1 {
-            return Err("corrupt water flow in save".into());
-        }
-        water.pipes.push(((c.x, c.y, c.z, a), v));
+    let jobs = i.list(18, |i| get_job(i, tick))?;
+    let next_joint = i.u64()?;
+    let joints = i.list(90, |i| get_joint(i, &bodies))?;
+    if joints.iter().any(|j| j.id >= next_joint) || !joints.windows(2).all(|j| j[0].id < j[1].id) {
+        return Err("joints out of order in save".into());
     }
-    if !water.pipes.windows(2).all(|p| p[0].0 < p[1].0) {
-        return Err("water flows out of order in save".into());
-    }
-    let fln = i.len(24)?;
-    for _ in 0..fln {
-        let c = i.ivec()?;
-        let f = i.ivec()?;
-        water.flow.insert(c, f);
-    }
-
-    water.rev = 1;
-    let sum: i64 = water.chunks.values().flat_map(|c| c.vol.iter()).map(|&v| v as i64).sum();
-    if sum != water.total {
-        return Err(format!("water volume in save does not add up ({sum} ≠ {})", water.total));
-    }
-    // bodies
-    let bn = i.len(8)?;
-    let mut bodies = Vec::with_capacity(bn);
-    for _ in 0..bn {
-        let id = i.u64()?;
-        let dims = i.ivec()?;
-        if dims.min_element() < 1 || dims.x as i64 * dims.y as i64 * dims.z as i64 > 1 << 31 {
-            return Err("corrupt body size in save".into());
+    let stream = i.option(|i| {
+        let focus = i.option(In::ivec)?;
+        let columns: Columns = i.list(16, |i| Ok(((i.i32()?, i.i32()?), (i.i32()?, i.i32()?))))?.into_iter().collect();
+        if columns.values().any(|&(from, to)| from > to || to - from > 1 << 16) {
+            return Err("corrupt loaded land in save".into());
         }
-        let cells = i.rle((dims.x * dims.y * dims.z) as usize)?;
-        let list: Vec<(IVec3, MaterialId)> = cells
-            .iter()
-            .enumerate()
-            .filter(|&(_, &m)| m != AIR)
-            .map(|(k, &m)| {
-                let k = k as i32;
-                (IVec3::new(k % dims.x, (k / dims.x) % dims.y, k / (dims.x * dims.y)), m)
-            })
-            .collect();
-        let revision = i.u64()?;
-        let (pos, rot, prev_pos, prev_rot) = (i.vec3()?, i.quat()?, i.vec3()?, i.quat()?);
-        let mut b = VoxelBody::from_local(id, dims, &list, pos, rot);
-        b.set_shape_revision(revision);
-        b.prev_pos = prev_pos;
-        b.prev_rot = prev_rot;
-        b.linvel = i.vec3()?;
-        b.angvel = i.vec3()?;
-        b.sleeping = i.u8()? != 0;
-        bodies.push(b);
-    }
-    let mut jobs = vec![];
-    if ver >= 4 {
-        for _ in 0..i.len(8 + 4 + 4)? {
-            let units = i.u64()?;
-            let mut lists = [vec![], vec![]];
-            for list in &mut lists {
-                for _ in 0..i.len(12)? {
-                    list.push(i.ivec()?);
-                }
-            }
-            let [removal, placed] = lists;
-            jobs.push((removal, placed, units, 0u8));
-        }
-    }
-    if ver >= 5 {
-        let n = i.len(66)?;
-        for _ in 0..n {
-            let f = crate::water::Flight { units: i.u16()?, from: i.vec3()?, vel: i.vec3()?, launch: i.u64()?, land: i.u64()?, src: i.ivec()?, to: i.ivec()? };
-            water.flights.push(f);
-        }
-    }
-    if ver >= 6 {
-        let n = i.len(12)?;
-        if n != bodies.len() {
-            return Err("body pattern roots in save do not match the bodies".into());
-        }
-        for b in bodies.iter_mut() {
-            b.pattern = i.ivec()?;
-        }
-    }
-    if ver >= 7 {
-        if i.len(1)? != jobs.len() {
-            return Err("ready-part flags in save do not match the searches".into());
-        }
-        for j in jobs.iter_mut() {
-            j.3 = i.u8()?;
-        }
-    }
-    let mut fire = vec![];
-    if ver >= 10 {
-        let n = i.len(20)?;
-        for _ in 0..n {
-            fire.push((i.ivec()?, i.u64()?));
-        }
-    }
-
-    let mut stream: Option<(Option<IVec3>, crate::stream::Columns)> = None;
-    if ver >= 12 && i.u8()? != 0 {
-        let has = i.u8()? != 0;
-        let at = i.ivec()?;
-        let mut cols = BTreeMap::new();
-        for _ in 0..i.len(16)? {
-            let (x, z, from, to) = (i.i32()?, i.i32()?, i.i32()?, i.i32()?);
-            if from > to || to - from > 1 << 16 {
-                return Err("corrupt loaded land in save".into());
-            }
-            cols.insert((x, z), (from, to));
-        }
-        stream = Some((has.then_some(at), cols));
-    }
-    let mut felled: Vec<Option<crate::support::fell::Felled>> = jobs.iter().map(|_| None).collect();
-    if ver >= 14 {
-        if i.len(5)? != bodies.len() {
-            return Err("falls in save do not match the bodies".into());
-        }
-        for b in bodies.iter_mut() {
-            b.still = i.i32()?.max(0) as u32;
-            if i.u8()? != 0 {
-                let (dir, foot, stump) = (i.vec3()?, i.vec3()?, i.vec3()?.x);
-                let (since, down, shed) = (i.u64()?, i.u64()?, i.u16()?);
-                if since > tick || down > tick || shed > 1000 {
-                    return Err("corrupt fall in save".into());
-                }
-                b.fall = Some(crate::fall::Fall { dir, foot, stump, since, down, shed });
-            }
-        }
-        if i.len(1)? != jobs.len() {
-            return Err("cut trunks in save do not match the searches".into());
-        }
-        for f in &mut felled {
-            if i.u8()? != 0 {
-                let dir = i.ivec()?;
-                let mut sides = [vec![], vec![]];
-                for side in &mut sides {
-                    for _ in 0..i.len(12)? {
-                        side.push(i.ivec()?);
-                    }
-                }
-                *f = Some(crate::support::fell::Felled { sides, dir });
-            }
-        }
-    }
-    let (mut next_joint, mut joints) = (1, vec![]);
-    if ver >= 16 {
-        next_joint = i.u64()?;
-        for _ in 0..i.len(94)? {
-            let (id, kind) = (i.u64()?, crate::joint::JointKind::from_u8(i.u8()?).ok_or("unknown joint in save")?);
-            let (mut ends, mut frames, mut at) = ([crate::joint::End::World(Vec3::ZERO); 2], [Quat::IDENTITY; 2], [Vec3::ZERO; 2]);
-            for k in 0..2 {
-                let (tag, body, p) = (i.u8()?, i.u64()?, i.vec3()?);
-                ends[k] = match tag {
-                    0 => crate::joint::End::World(p),
-                    1 if bodies.iter().any(|b| b.id == body) => crate::joint::End::Body { id: body, at: p },
-                    _ => return Err("corrupt joint in save".into()),
-                };
-                frames[k] = i.quat()?;
-                at[k] = i.vec3()?;
-            }
-            let (length, axis, strength) = (i.f32()?, i.vec3()?, i.f32()?);
-            use crate::joint::Drive;
-            let (load, drive) = if ver >= 17 {
-                let load = i.f32()?;
-                let drive = match i.u8()? {
-                    0 => Drive::Free,
-                    1 => Drive::Elastic { stiffness: i.f32()?, damping: i.f32()? },
-                    2 => Drive::Motor { speed: i.f32()?, limit: i.f32()? },
-                    _ => return Err("unknown joint drive in save".into()),
-                };
-                (load, drive)
-            } else {
-                (0.0, Drive::Free)
-            };
-            if id >= next_joint
-                || (support_rev < 10 && (drive != Drive::Free || matches!(kind, crate::joint::JointKind::Slider | crate::joint::JointKind::Spring)))
-                || joints.last().is_some_and(|j: &crate::joint::Joint| j.id >= id)
-                || !(length.is_finite()
-                    && strength.is_finite()
-                    && strength >= 0.0
-                    && axis.is_normalized()
-                    && load.is_finite()
-                    && load >= 0.0
-                    && drive.valid(kind))
-            {
-                return Err("corrupt joint in save".into());
-            }
-            joints.push(crate::joint::Joint { id, kind, ends, frames, length, axis, strength, drive, load, at });
-        }
-    }
-    water.set_rule(support_rev);
-    if ver >= 17 {
-        for _ in 0..i.len(14)? {
-            let p = i.ivec()?;
-            let speed = i.u16()?;
-            if !water.coupled || speed == 0 || speed > crate::water::MAX_FALL_SPEED || water.vol(p) == 0 || water.down.insert(p, speed).is_some() {
-                return Err("invalid falling water in save".into());
-            }
-        }
-    }
-    let mut loose = BTreeMap::new();
-    if ver >= 17 {
-        for _ in 0..i.len(28)? {
-            let id = i.u64()?;
-            let p = i.ivec()?;
-            let end = i.u64()?;
-            let valid = bodies.binary_search_by_key(&id, |b| b.id).is_ok_and(|n| {
-                let b = &bodies[n];
-                let hi = b.pattern.saturating_add(b.dims - IVec3::ONE);
-                p.cmpge(crate::fire::block_of(b.pattern)).all() && p.cmple(crate::fire::block_of(hi)).all()
-            });
-            if support_rev < 10 || !valid || loose.insert((id, p.x, p.y, p.z), end).is_some() {
-                return Err("invalid moving fuel in save".into());
-            }
-        }
-    }
-    if ver >= 18 {
-        if i.len(12)? != bodies.len() {
-            return Err("wrong number of solver positions in save".into());
-        }
-        let cm = crate::body::cell_m();
-        for b in &mut bodies {
-            let origin = i.vec3()?;
-            if !origin.is_finite() || (origin / cm != b.pos && origin != b.pos * cm) {
-                return Err("invalid solver position in save".into());
-            }
-            b.origin_m = origin;
-        }
-    }
+        Ok((focus, columns))
+    })?;
     if i.at != i.b.len() {
         return Err("extra bytes at the end of the save".into());
     }
-    lap("water, bodies", &mut t);
+    lap("water, bodies");
     // the terrain last: nothing can fail after the base world gives up its chunks
-    let in_file: crate::fasthash::FastSet<IVec3> = from_file.iter().map(|(c, _)| *c).collect();
-    let mut fresh: Vec<IVec3> = vec![];
-    let mut generated;
-    // a stored scene's file holds every chunk: nothing comes from the base
-    let mut world = match base.filter(|(_, bp)| same_scene(bp, &p) && p.scene != crate::gen::Scene::Stored) {
-        Some((b, _)) => {
-            // the base's chunks move over; the ones written since generation
-            // are regenerated or come from the file
-            let mut w = World::new();
-            w.chunks = std::mem::take(&mut b.chunks);
-            w.mark_all_dirty();
-            // written since generation (revision > 0) and not in the file;
-            // one pass over the map, and a full scan only if chunks are missing
-            let inside = |c: &IVec3| c.cmpge(IVec3::ZERO).all() && c.cmplt(p.chunks).all();
-            let mut need: Vec<IVec3> = w.chunks.iter().filter(|(c, ch)| ch.revision != 0 && inside(c) && !in_file.contains(*c)).map(|(c, _)| *c).collect();
-            // loaded land past the box that is as generated serves again
-            // where the save has land loaded
-            let kept = |c: &IVec3, ch: &crate::world::Chunk| {
-                ch.revision == 0
-                    && !in_file.contains(c)
-                    && stream.as_ref().is_some_and(|(_, cols)| cols.get(&(c.x, c.z)).is_some_and(|&(from, to)| (from..to).contains(&c.y)))
-            };
-            w.chunks.retain(|c, ch| inside(c) || kept(c, ch));
-            let total = p.chunks.x as usize * p.chunks.y as usize * p.chunks.z as usize;
-            if w.chunks.len() < total {
-                for z in 0..p.chunks.z {
-                    for y in 0..p.chunks.y {
-                        for x in 0..p.chunks.x {
-                            let c = IVec3::new(x, y, z);
-                            if !w.chunks.contains_key(&c) && !in_file.contains(&c) {
-                                need.push(c);
-                            }
-                        }
-                    }
-                }
-            }
-            need.sort_unstable_by_key(|c| (c.z, c.y, c.x));
-            match crate::gen::generate_chunks(&p, &need) {
-                Some(chunks) => {
-                    generated = chunks.len();
-                    for (c, ch) in chunks {
-                        w.insert_chunk(c, ch);
-                    }
-                    fresh.extend(need);
-                    w
-                }
-                None => {
-                    let w = crate::gen::generate_world(&p);
-                    generated = w.chunks.len();
-                    fresh = w.chunks.keys().copied().collect();
-                    w
-                }
-            }
-        }
-        None => {
-            let w = crate::gen::generate_world(&p);
-            generated = w.chunks.len();
-            fresh = w.chunks.keys().copied().collect();
-            w
-        }
-    };
-    for (c, ch) in from_file {
-        world.insert_chunk(c, ch);
-        fresh.push(c);
-    }
-    // the rest of the loaded land, generated
-    if let Some((_, cols)) = &stream {
-        let made = crate::stream::regenerate(&p, cols, |c| world.chunk(c).is_some());
-        generated += made.len();
-        for (c, ch) in made {
-            world.insert_shared_chunk(c, ch);
-            fresh.push(c);
-        }
-    }
-    fresh.sort_unstable_by_key(|c| (c.z, c.y, c.x));
-    fresh.dedup();
-    lap("arazi", &mut t);
+    let changed_chunks = from_file.len();
+    let Terrain { mut world, fresh, generated } = Terrain::rebuild(&p, from_file, stream.as_ref().map(|s| &s.1), base);
+    lap("terrain");
     world.revision = revision;
     world.applied_ops = ops.into_iter().collect();
     world.mark_all_dirty();
-    bodies.sort_by_key(|b| b.id);
     let mut sim = Sim::with_water(world, water);
     sim.tick = tick;
     sim.next_body = next_body;
     sim.physics = physics;
     sim.support_on_place = support_on_place;
-    sim.support_rev = support_rev;
-    sim.support_slice = support_slice;
     sim.bodies = bodies;
     sim.joints = joints;
     sim.next_joint = next_joint;
-    sim.fire = crate::fire::Fire::from_blocks(fire);
-    sim.fire.loose = loose;
+    sim.fire = fire;
     sim.set_terrain(&p);
-    if let Some((focus, cols)) = stream {
-        sim.restore_stream(focus, cols);
+    if let Some((focus, columns)) = stream {
+        sim.restore_stream(focus, columns);
     }
     sim.log = log;
     for c in queue {
         sim.submit_timed(c);
     }
-    for ((removal, placed, units, ready), felled) in jobs.into_iter().zip(felled) {
-        let publish_at = tick + ready.saturating_sub(1) as u64;
-        sim.restore_support_job(crate::sim::SupportRecord { removal, placed, felled, units, ready: ready != 0, publish_at });
+    for job in jobs {
+        sim.restore_support_job(job);
     }
-    lap("kuyruk", &mut t);
-    let info = CheckpointInfo { params: p, tick, changed_chunks: changed, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages, game_data };
+    lap("pending work");
+    let info = CheckpointInfo { params: p, tick, changed_chunks, bodies: sim.bodies.len(), bytes: bytes.len(), fresh, generated, stages, game_data };
     Ok((sim, info))
+}
+
+/// The world of a checkpoint and where its chunks came from (see
+/// [`CheckpointInfo`]).
+struct Terrain {
+    world: World,
+    fresh: Vec<IVec3>,
+    generated: usize,
+}
+
+impl Terrain {
+    /// The changed chunks `from_file`, the rest from `base` or generated:
+    /// the box, and the land loaded past it in `columns`.
+    fn rebuild(p: &GenParams, from_file: Vec<(IVec3, Chunk)>, columns: Option<&Columns>, base: Option<(&mut World, &GenParams)>) -> Self {
+        let in_file: crate::fasthash::FastSet<IVec3> = from_file.iter().map(|(c, _)| *c).collect();
+        // a stored scene's file holds every chunk: nothing comes from the base
+        let base = base.filter(|(_, bp)| same_scene(bp, p) && p.scene != Scene::Stored).map(|(b, _)| b);
+        let mut out = base.and_then(|b| Self::from_base(p, &in_file, columns, b)).unwrap_or_else(|| {
+            let world = crate::gen::generate_world(p);
+            Self { fresh: world.chunks.keys().copied().collect(), generated: world.chunks.len(), world }
+        });
+        for (c, ch) in from_file {
+            out.world.insert_chunk(c, ch);
+            out.fresh.push(c);
+        }
+        if let Some(columns) = columns {
+            let made = crate::stream::regenerate(p, columns, |c| out.world.chunk(c).is_some());
+            out.generated += made.len();
+            for (c, ch) in made {
+                out.world.insert_shared_chunk(c, ch);
+                out.fresh.push(c);
+            }
+        }
+        out.fresh.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+        out.fresh.dedup();
+        out
+    }
+
+    /// Move the chunks of `base` that are still as generated over and
+    /// generate the others the file does not hold. None when this scene
+    /// cannot generate single chunks.
+    fn from_base(p: &GenParams, in_file: &crate::fasthash::FastSet<IVec3>, columns: Option<&Columns>, base: &mut World) -> Option<Self> {
+        let mut world = World::new();
+        world.chunks = std::mem::take(&mut base.chunks);
+        // land past the box serves again where the save has land loaded
+        let loaded = |c: &IVec3| {
+            let inside = c.cmpge(IVec3::ZERO).all() && c.cmplt(p.chunks).all();
+            inside || columns.is_some_and(|cols| cols.get(&(c.x, c.z)).is_some_and(|&(from, to)| (from..to).contains(&c.y)))
+        };
+        world.chunks.retain(|c, ch| ch.revision == 0 && !in_file.contains(c) && loaded(c));
+        let mut need = vec![];
+        for z in 0..p.chunks.z {
+            for y in 0..p.chunks.y {
+                for x in 0..p.chunks.x {
+                    let c = IVec3::new(x, y, z);
+                    if !world.chunks.contains_key(&c) && !in_file.contains(&c) {
+                        need.push(c);
+                    }
+                }
+            }
+        }
+        let made = crate::gen::generate_chunks(p, &need)?;
+        let generated = made.len();
+        for (c, ch) in made {
+            world.insert_chunk(c, ch);
+        }
+        Some(Self { world, fresh: need, generated })
+    }
 }
 
 /// Which step of [`write_atomic_faulty`] to stop after (crash tests).
@@ -1165,35 +952,45 @@ pub fn tmp_path(path: &Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::dm;
     use crate::sim::{Command, TimedCommand};
     use crate::world::EditShape;
+    use crate::RES;
+
+    /// The file with a checksum that fits what was changed in it.
+    fn reseal(mut b: Vec<u8>) -> Vec<u8> {
+        b.truncate(b.len() - 8);
+        b.extend_from_slice(&fnv(&b).to_le_bytes());
+        b
+    }
 
     fn params() -> GenParams {
         // no trees: one stood against the slab that falls in `commands`
-        GenParams { chunks: IVec3::new(6, 7, 8), trees: false, ..Default::default() }
+        GenParams { chunks: dm(6, 7, 8), trees: false, ..Default::default() }
     }
 
     /// A stream section: dig a pit next to the water so it flows in, and
     /// cut part of the terrain so a body falls.
     fn commands(p: &GenParams) -> Vec<TimedCommand> {
-        let zc = crate::gen::stream_center_z(p, 96.0).round() as i32;
+        use crate::material::ids::STONE;
+        let zc = crate::gen::stream_center_z(p, (96 * RES) as f32).round() as i32;
         let wl = p.wl();
         let mut out = vec![];
-        let mut op = 1;
         let mut edit = |tick, shape, material| {
-            out.push(TimedCommand { tick, seq: 0, cmd: Command::Edit { op_id: op, shape, material } });
-            op += 1;
+            let op_id = out.len() as u64 + 1;
+            out.push(TimedCommand { tick, seq: 0, cmd: Command::Edit { op_id, shape, material } });
         };
         // channel out of the stream into a pit, opened at tick 20
-        edit(20, EditShape::Box { min: IVec3::new(90, wl - 12, zc + 4), max: IVec3::new(100, wl + 4, zc + 40) }, AIR);
+        let bank = IVec3::new(0, wl, zc);
+        edit(20, EditShape::Box { min: bank + dm(90, -12, 4), max: bank + dm(100, 4, 40) }, AIR);
         // a stone slab on a thin stalk away from the water; the stalk is cut at tick 40
-        let (sx, sz) = (150, 30);
-        let g = crate::gen::column(p, sx, sz).0;
-        edit(30, EditShape::Box { min: IVec3::new(sx - 5, g + 20, sz - 5), max: IVec3::new(sx + 5, g + 22, sz + 5) }, crate::material::ids::STONE);
-        edit(30, EditShape::Box { min: IVec3::new(sx, g, sz), max: IVec3::new(sx + 1, g + 20, sz + 1) }, crate::material::ids::STONE);
-        edit(40, EditShape::Box { min: IVec3::new(sx, g + 6, sz), max: IVec3::new(sx + 1, g + 9, sz + 1) }, AIR);
+        let foot = dm(150, 0, 30);
+        let foot = foot.with_y(crate::gen::column(p, foot.x, foot.z).0);
+        edit(30, EditShape::Box { min: foot + dm(-5, 20, -5), max: foot + dm(5, 22, 5) }, STONE);
+        edit(30, EditShape::Box { min: foot, max: foot + dm(1, 20, 1) }, STONE);
+        edit(40, EditShape::Box { min: foot + dm(0, 6, 0), max: foot + dm(1, 9, 1) }, AIR);
         // one more edit still queued at save time
-        edit(400, EditShape::Sphere { center: IVec3::new(60, wl + 2, zc), radius: 4.0 }, AIR);
+        edit(400, EditShape::Sphere { center: IVec3::new(60 * RES, wl + 2 * RES, zc), radius: 4.0 * RES as f32 }, AIR);
         out
     }
 
@@ -1242,76 +1039,10 @@ mod tests {
         assert_eq!(ic.generated, ia.generated);
     }
 
-    /// A v3 file (before pending support searches were saved) still opens,
-    /// with no search pending.
-    #[test]
-    fn v3_checkpoint_opens() {
-        let p = params();
-        // Build the same moving stream under the v3 rules. A v3 file
-        // cannot represent the vertical velocity of a falling column.
-        let mut sim = Sim::new(crate::gen::generate_world(&p));
-        sim.support_rev = 1;
-        for command in commands(&p) {
-            sim.submit_timed(command);
-        }
-        for _ in 0..60 {
-            sim.step();
-        }
-        assert!(sim.water.down.is_empty());
-        // v3 holds neither pending searches nor water in flight: a moment with none
-        for _ in 0..600 {
-            if sim.support_jobs().is_empty() && sim.water.flights.is_empty() {
-                break;
-            }
-            sim.step();
-        }
-        let v4 = write_checkpoint(&sim, &p);
-        // v3 = the same layout without the trailing search and flight counts,
-        // the body pattern anchors (a count, then 12 bytes a body), the
-        // ready flags of the searches (a count, no search) and the burning
-        // blocks (v10: a count, no fire), the loaded land (v12: none) and the
-        // falls (v14: a count, 5 bytes a body, and no search), the joints
-        // (v16: the next id and a count, none), falling streams and
-        // loose fuel (v17: two counts, both empty) and solver translations
-        // (v18: one count, then 12 bytes per body)
-        let tail = 4 + 4 + 4 + 12 * sim.bodies.len() + 4 + 4 + 1 + 4 + 5 * sim.bodies.len() + 4 + 8 + 4 + 8 + 4 + 12 * sim.bodies.len();
-        let end = v4.len() - 8;
-        assert_eq!(&v4[end - tail..end - tail + 8], &[0; 8], "no search pending, no water in flight");
-        assert_eq!(v4[end - tail + 8..end - tail + 12], (sim.bodies.len() as u32).to_le_bytes());
-        let mut body = v4[..end - tail].to_vec();
-        // and without the caves flag after the scene kind (v15, here none)
-        let caves = MAGIC.len() + 4 + 4 + 4 + 4 + 4 + 12 + 4 + 3;
-        assert_eq!(body[caves], 0, "no caves");
-        body.remove(caves);
-        // and without the registered material keys after the tick (v8: a
-        // count, here none) and the game's data (v9: a length, here none)
-        let keys = MAGIC.len() + 4 + 4 + 4 + 4 + 4 + 12 + 4 + 3 + 8;
-        assert_eq!(body[keys..keys + 8], [0; 8], "no registered materials, no game data");
-        body.drain(keys..keys + 8);
-        // and without the search rule and its units (v13)
-        let mut rule = vec![sim.support_rev];
-        rule.extend_from_slice(&sim.support_slice.to_le_bytes());
-        let at = keys + body[keys..].windows(rule.len()).position(|w| w == rule.as_slice()).expect("search rule in the save");
-        body.drain(at..at + rule.len());
-        body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&3u32.to_le_bytes());
-        let h = fnv(&body);
-        body.extend_from_slice(&h.to_le_bytes());
-        let (back, _) = read_checkpoint(&body).expect("v3 opens");
-        assert_eq!(back.digest(), sim.digest());
-        assert_eq!(back.support_jobs().len(), 0);
-        body.truncate(body.len() - 8);
-        body[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&2u32.to_le_bytes());
-        let h = fnv(&body);
-        body.extend_from_slice(&h.to_le_bytes());
-        let err = read_checkpoint(&body).err().expect("v2 is refused");
-        assert!(err.contains("v2"), "{err}");
-    }
-
-    /// Save and load give back the same state: same digest, same counts.
     #[test]
     fn a_checkpoint_keeps_the_solver_position_alongside_the_cell_position() {
         use crate::material::ids::STONE;
-        let cm = crate::body::cell_m();
+        let cm = VOXEL_M;
         let p = GenParams { chunks: IVec3::splat(2), scene: crate::gen::Scene::Stored, ..Default::default() };
         let mut sim = Sim::new(World::with_chunks(p.chunks));
         sim.spawn_body(VoxelBody::from_world_cells(0, &[(IVec3::splat(16), STONE)]));
@@ -1332,31 +1063,15 @@ mod tests {
         loaded.bodies[0].pos = Vec3::splat(25.);
         assert_eq!(loaded.bodies[0].position_m(), Vec3::splat(25. * cm));
 
-        let seal = |mut data: Vec<u8>| {
-            data.extend_from_slice(&fnv(&data).to_le_bytes());
-            data
-        };
-        let mut data = bytes[..bytes.len() - 8].to_vec();
-        let tail = data.len() - 16;
-        data[tail + 4..tail + 8].copy_from_slice(&0f32.to_le_bytes());
-        let e = read_checkpoint(&seal(data.clone())).err().unwrap();
+        // a file whose two positions tell different stories is refused
+        let at = bytes.windows(12).position(|w| w == exact.to_array().map(f32::to_le_bytes).concat()).unwrap();
+        let mut data = bytes.clone();
+        data[at..at + 4].copy_from_slice(&0f32.to_le_bytes());
+        let e = read_checkpoint(&reseal(data)).err().unwrap();
         assert!(e.contains("solver position"), "{e}");
-        data[tail..tail + 4].copy_from_slice(&0u32.to_le_bytes());
-        let e = read_checkpoint(&seal(data)).err().unwrap();
-        assert!(e.contains("solver positions"), "{e}");
-
-        // Format 17 ended immediately before the saved solver translations.
-        sim.support_rev = 14;
-        let mut old = write_checkpoint(&sim, &p);
-        old.truncate(tail);
-        old[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&17u32.to_le_bytes());
-        let (legacy, _) = read_checkpoint(&seal(old)).unwrap();
-        assert_eq!(legacy.support_rev, 14);
-        assert_eq!(legacy.bodies[0].pos, cells);
-        assert_eq!(legacy.bodies[0].position_m(), cells * cm);
-        assert_eq!(legacy.digest(), sim.digest());
     }
 
+    /// Save and load give back the same state: same digest, same counts.
     #[test]
     fn checkpoint_round_trip() {
         let p = params();
@@ -1413,13 +1128,13 @@ mod tests {
     fn continuation_with_moving_body() {
         let p = params();
         // falling (no contacts yet), then sliding/resting on the ground (contacts live)
-        for save_tick in [46, 75] {
+        for save_tick in [54, 85] {
             let mut a = sim_at(&p, save_tick);
             assert!(!a.bodies.is_empty() && !a.bodies[0].sleeping, "a body should be moving at tick {save_tick}");
-            assert!(a.bodies[0].solid > 200, "the slab, {} cells", a.bodies[0].solid);
+            assert!(a.bodies[0].solid > 200 * dm(1, 1, 1).element_product() as usize, "the slab, {} cells", a.bodies[0].solid);
             let (mut b, _) = read_checkpoint(&write_checkpoint(&a, &p)).unwrap();
             assert_eq!(a.digest(), b.digest(), "identical at the load tick");
-            let cell = crate::body::cell_m();
+            let cell = VOXEL_M;
             let start = a.bodies[0].com_world();
             let (mut worst, mut same_digest) = (0f32, 0);
             for t in 0..300 {
@@ -1489,38 +1204,19 @@ mod tests {
         assert_eq!(back.digest(), sim_at(&p, 3).digest());
     }
 
-    /// An older format, generator or voxel size is explained and the
-    /// file is left untouched.
+    /// Another format, generator or catalog is refused with a reason.
     #[test]
-    fn old_versions_are_refused_with_a_reason() {
+    fn other_versions_are_refused_with_a_reason() {
         let p = params();
         let good = write_checkpoint(&sim_at(&p, 5), &p);
-        let reseal = |mut b: Vec<u8>| {
-            b.truncate(b.len() - 8);
-            let h = fnv(&b);
-            b.extend_from_slice(&h.to_le_bytes());
-            b
-        };
-        let at = MAGIC.len();
-        let mut fmt = good.clone();
-        fmt[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-        let e = read_checkpoint(&reseal(fmt)).err().unwrap();
-        assert!(e.contains("format v0"), "{e}");
-        let mut gen = good.clone();
-        gen[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
-        let e = read_checkpoint(&reseal(gen)).err().unwrap();
-        assert!(e.contains("generator v1"), "{e}");
-        for version in [7u32, 8, 9] {
-            let mut previous = good.clone();
-            previous[at + 4..at + 8].copy_from_slice(&version.to_le_bytes());
-            assert_eq!(read_checkpoint(&reseal(previous)).unwrap().0.digest(), read_checkpoint(&good).unwrap().0.digest());
+        for (k, what) in ["save format v1", "generator v1", "material catalog v1"].into_iter().enumerate() {
+            let at = MAGIC.len() + 4 * k;
+            let mut other = good.clone();
+            other[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+            let e = read_checkpoint(&reseal(other)).err().unwrap();
+            assert!(e.contains(what), "{e}");
         }
-        let mut res = good.clone();
-        res[at + 12..at + 16].copy_from_slice(&4i32.to_le_bytes());
-        let e = read_checkpoint(&reseal(res)).err().unwrap();
-        assert!(e.contains("--res 4"), "{e}");
-        // a text replay is not mistaken for a checkpoint
-        assert!(!is_checkpoint(b"# seed 1337 gen-v2 place-support=0 res=1\n"));
+        assert!(!is_checkpoint(b"# voxel-engine replay v1\n"));
     }
 
     /// Unload a changed region and load it back ten times; content

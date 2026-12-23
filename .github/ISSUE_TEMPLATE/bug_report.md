@@ -14,5 +14,4 @@ Steps, or a replay file (`F5` in the demo writes `saves/quick.replay`).
 **Setup**
 - OS:
 - GPU and the `adapter:` line the demo prints at start-up:
-- Voxel size (`--res`):
 - Commit:

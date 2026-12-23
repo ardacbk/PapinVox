@@ -1,6 +1,7 @@
 //! Resolve the two material faces of a moving contact. A pair has one
 //! closing speed but two distinct contact points in its local frames.
-use super::{cell_m, Handle, Impact, Physics, VoxelBody, IMPACT_SPEED_MS};
+use super::{Handle, Impact, Physics, VoxelBody, IMPACT_SPEED_MS};
+use crate::{RES, VOXEL_M};
 use glam::{Quat, Vec3};
 use rapier3d::prelude::{Collider, Pose};
 use std::collections::BTreeMap;
@@ -8,9 +9,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy)]
 pub(crate) struct Collision {
     pub hit: Impact,
-    /// Point in cells and inward normal on each piece. Earlier rules use
-    /// the first collider's world point for both sides.
-    sites: Option<[(Vec3, Vec3); 2]>,
+    /// Point in cells and inward normal on each piece, in its own frame.
+    sites: [(Vec3, Vec3); 2],
     anchors: [Vec3; 2],
     span: [Vec3; 2],
     rotation: Quat,
@@ -19,17 +19,14 @@ pub(crate) struct Collision {
 impl Collision {
     /// The centroid can lie in a hole. The strongest actual contact
     /// provides a point on the loaded rim in each material's frame.
-    pub fn land_point(&self) -> Option<Vec3> {
-        self.sites.map(|_| self.anchors[1])
+    pub fn land_point(&self) -> Vec3 {
+        self.anchors[1]
     }
 
     pub fn on_body(&self, b: &VoxelBody) -> Option<(Vec3, Vec3, crate::world::MaterialId)> {
         let side = usize::from(b.id != self.hit.body);
-        let near = |point, normal| b.material_near(point, crate::res()).map(|m| (point, normal, m));
-        let Some(sites) = self.sites else {
-            return near(self.hit.point, if side == 0 { self.hit.normal } else { -self.hit.normal });
-        };
-        let (p, n) = sites[side];
+        let near = |point, normal| b.material_near(point, RES).map(|m| (point, normal, m));
+        let (p, n) = self.sites[side];
         let normal = b.rot * n;
         near(b.pos + b.rot * p, normal).or_else(|| near(b.pos + b.rot * self.anchors[side], normal))
     }
@@ -39,7 +36,7 @@ impl Collision {
     pub fn loaded_cells(&self, body: &VoxelBody, world: &crate::world::World) -> Vec<(glam::IVec3, crate::world::MaterialId)> {
         use crate::material::blocks_ray;
         let mut cells = vec![];
-        let Some([(a, _), (p, n)]) = self.sites else { return cells };
+        let [(a, _), (p, n)] = self.sites;
         if self.hit.other.is_some() {
             return cells;
         }
@@ -53,7 +50,7 @@ impl Collision {
         };
         let (u, v) = ((w + 1) % 3, (w + 2) % 3);
         let [lo, hi] = self.span;
-        let max_r = crate::impact::MAX_CRACK_M / cell_m();
+        let max_r = crate::impact::MAX_CRACK_M / VOXEL_M;
         if (p - lo).max(hi - p).max_element() > max_r || hi[w] - lo[w] > 1. {
             return cells;
         }
@@ -109,22 +106,21 @@ fn grid_point(centre: Vec3, offset: Vec3, step: f32) -> Vec3 {
 fn site(c: &Collider, sub: Option<&Pose>, local: Vec3) -> Vec3 {
     let pose = *c.position_wrt_parent().unwrap_or_else(|| c.position());
     let frame = sub.map_or(pose, |part| pose * *part);
-    grid_point(frame.translation, frame.rotation * local, super::pcell_m()) * crate::res() as f32
+    grid_point(frame.translation, frame.rotation * local, VOXEL_M)
 }
 
 impl Handle {
     /// The speed of any point on a body is at most |v| + |w|r.
     /// For a pair to close at the impact threshold, at least
     /// one body must reach half that speed, even in a head-on collision.
-    pub(super) fn prepare_contact(&mut self, rb: &mut rapier3d::prelude::RigidBody, modern: bool) {
+    pub(super) fn prepare_contact(&mut self, rb: &mut rapier3d::prelude::RigidBody) {
         self.pre_pose = *rb.position();
         let com = rb.center_of_mass();
         let (v, w) = if rb.is_sleeping() { (Vec3::ZERO, Vec3::ZERO) } else { (rb.linvel(), rb.angvel()) };
         self.pre = (v, w, com);
-        let radius = if modern { super::spin::radius2(self.bounds, rb.local_center_of_mass() / cell_m()).sqrt() * cell_m() } else { 0.5 };
+        let radius = super::spin::radius2(self.bounds, rb.local_center_of_mass() / VOXEL_M).sqrt() * VOXEL_M;
         let speed = v.length() + radius * w.length();
-        self.may_hit =
-            if modern { speed >= 0.5 * IMPACT_SPEED_MS } else { v.length_squared() + 0.25 * w.length_squared() >= 0.5 * IMPACT_SPEED_MS * IMPACT_SPEED_MS };
+        self.may_hit = speed >= 0.5 * IMPACT_SPEED_MS;
         // A box needs prediction before a whole voxel grid does.
         let limit = if self.boxed { 0.5 } else { 2.0 } * IMPACT_SPEED_MS;
         let ahead = if speed >= limit { super::SOFT_CCD_M } else { 0. };
@@ -137,18 +133,17 @@ impl Handle {
 impl Physics {
     /// The contacts of the last step that closed faster than
     /// [`IMPACT_SPEED_MS`], by body id. Two bodies that met are listed once
-    /// (under the lower id if both were moving fast). Only under rule 7 and later.
+    /// (under the lower id if both were moving fast).
     pub fn impacts(&self) -> Vec<Impact> {
         self.collisions().into_iter().map(|c| c.hit).collect()
     }
 
     pub(crate) fn collisions(&self) -> Vec<Collision> {
-        self.reactions.as_ref().map_or_else(|| self.step_impacts(), |r| r.contacts.values().copied().collect())
+        self.reactions.contacts.values().copied().collect()
     }
 
     pub(super) fn step_impacts(&self) -> Vec<Collision> {
         let mut out = Vec::new();
-        let local = self.spin.is_some();
         let fast = |h: &Handle| h.may_hit;
         for (&id, h) in &self.handles {
             if !fast(h) {
@@ -171,25 +166,16 @@ impl Physics {
                     // through its voxel and collider into the parent frame.
                     for m in pair.solver_manifolds() {
                         for p in m.points.iter().filter(|p| p.data.impulse > 0.) {
-                            let (a, b, arm) = if local {
-                                let x = site(c1, m.subshape_pos1(), p.local_p1);
-                                let y = site(c2, m.subshape_pos2(), p.local_p2);
-                                let (a, b) = if first { (x, y) } else { (y, x) };
-                                (a, b, h.pre_pose * (a * cell_m()) - h.pre.2)
-                            } else {
-                                let p1 = m.subshape_pos1().map_or(p.local_p1, |sub| *sub * p.local_p1);
-                                let at = *c1.position() * p1;
-                                (at, at, at - h.pre.2)
-                            };
+                            let x = site(c1, m.subshape_pos1(), p.local_p1);
+                            let y = site(c2, m.subshape_pos2(), p.local_p2);
+                            let (a, b) = if first { (x, y) } else { (y, x) };
+                            let arm = h.pre_pose * (a * VOXEL_M) - h.pre.2;
                             let e = met.entry(other).or_default();
-
-                            if local {
-                                if p.data.impulse > e.peak {
-                                    e.peak = p.data.impulse;
-                                    e.anchors = [a, b];
-                                }
-                                e.span = if e.count == 0. { [b, b] } else { [e.span[0].min(b), e.span[1].max(b)] };
+                            if p.data.impulse > e.peak {
+                                e.peak = p.data.impulse;
+                                e.anchors = [a, b];
                             }
+                            e.span = if e.count == 0. { [b, b] } else { [e.span[0].min(b), e.span[1].max(b)] };
                             e.count += 1.;
                             e.points[0] += a;
                             e.points[1] += b;
@@ -203,7 +189,8 @@ impl Physics {
                 let oh = other.and_then(|o| self.handles.get(&o));
                 let [a, b] = patch.points.map(|p| p / patch.count);
                 let n = patch.normal.normalize_or_zero();
-                let (at, there) = if local { (h.pre_pose * (a * cell_m()), oh.map_or(b * cell_m(), |o| o.pre_pose * (b * cell_m()))) } else { (a, b) };
+                let at = h.pre_pose * (a * VOXEL_M);
+                let there = oh.map_or(b * VOXEL_M, |o| o.pre_pose * (b * VOXEL_M));
                 let at_point = |body: &Handle, p: Vec3| body.pre.0 + body.pre.1.cross(p - body.pre.2);
                 let v = at_point(h, at) - oh.map_or(Vec3::ZERO, |o| at_point(o, there));
                 let speed = -v.dot(n);
@@ -215,27 +202,17 @@ impl Physics {
                     self.pw.bodies.get(body.rb).map_or(0., |rb| {
                         let mp = rb.mass_properties();
                         let arm = (p - body.pre.2).cross(n);
-                        let response = if local {
-                            let axes = body.pre_pose.rotation * mp.local_mprops.principal_inertia_local_frame;
-                            axes * (mp.local_mprops.inv_principal_inertia * (axes.inverse() * arm))
-                        } else {
-                            mp.effective_world_inv_inertia * arm
-                        };
+                        let axes = body.pre_pose.rotation * mp.local_mprops.principal_inertia_local_frame;
+                        let response = axes * (mp.local_mprops.inv_principal_inertia * (axes.inverse() * arm));
                         mp.local_mprops.inv_mass + arm.dot(response)
                     })
                 };
                 let w = yield_of(h, at) + oh.map_or(0., |o| yield_of(o, there));
                 if w > 0. {
                     let spread = (patch.moment / patch.count - (at - h.pre.2).length_squared()).max(0.);
-                    let point = if !local {
-                        there / cell_m()
-                    } else if oh.is_some() {
-                        (at + there) * (0.5 / cell_m())
-                    } else {
-                        b
-                    };
+                    let point = if oh.is_some() { (at + there) * (0.5 / VOXEL_M) } else { b };
                     let hit = Impact { body: id, other, point, normal: n, speed, energy: 0.5 * speed * speed / w, spread };
-                    let sites = local.then(|| [(a, h.pre_pose.rotation.inverse() * n), (b, oh.map_or(-n, |o| o.pre_pose.rotation.inverse() * -n))]);
+                    let sites = [(a, h.pre_pose.rotation.inverse() * n), (b, oh.map_or(-n, |o| o.pre_pose.rotation.inverse() * -n))];
                     out.push(Collision { hit, sites, anchors: patch.anchors, span: patch.span, rotation: h.pre_pose.rotation });
                 }
             }
@@ -251,7 +228,7 @@ impl Physics {
             return;
         };
         let rb = &mut self.pw.bodies[h.rb];
-        let p = point * cell_m();
+        let p = point * VOXEL_M;
         let inv = Self::point_inverse_mass(rb, p, dir);
         let speed = (2. * energy * inv).sqrt();
         let now = rb.velocity_at_point(p).dot(dir);

@@ -48,13 +48,13 @@ crates/
   papinvox-app/    window, input, sound and the frame loop for games: the Game trait,
                    Engine, built-in controls, saves, Offscreen
     examples/      hello_valley, sandbox, headless, glow_hunt, caves
-  papinvox-demo/   the showcase, a game on papinvox-app (main.rs, play.rs), and its offline
-                   tools: screenshots (shots.rs, scene_shots.rs), benchmark (bench.rs)
+  papinvox-demo/   the showcase, a game on papinvox-app (main.rs), and its offline
+                   tools: stills (stills.rs) and burning (burn.rs)
 docs/              features, the demo, making a game, architecture, roadmap,
                    the recipe language guide, screenshots
 ```
 
-The demo defaults to 1.25 cm cells. The world is 64 × 32 × 64 m at every voxel size: 20 × 10 × 20 chunks at 10 cm, 160 × 80 × 160 chunks at 1.25 cm.
+A cell is 1.25 cm. The world starts at 64 × 32 × 64 m, 160 × 80 × 160 chunks, and the land beyond is loaded as the player goes.
 
 ## Before you open a pull request
 
@@ -64,7 +64,8 @@ CI runs these, and a pull request has to pass them:
 cargo fmt --all -- --check
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
 cargo test --release --locked --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+cargo clippy --release --locked -p papinvox-app --no-default-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --release --locked --no-deps --workspace
 cargo run --release --locked -p papinvox-core --example determinism
 ```
 
@@ -72,10 +73,10 @@ cargo run --release --locked -p papinvox-core --example determinism
 - Add a test for every bug fix and every new behaviour. Tests that need a GPU
   must skip themselves when no adapter is available (see `papinvox-render/src/probe.rs`).
 - A change that you can see should come with a before/after screenshot in the
-  pull request. `cargo run --release -p papinvox-demo -- --shot DIR` renders the
-  standard set offscreen.
+  pull request. `cargo run --release -p papinvox-demo -- --shot DIR` renders
+  the scene from a few places offscreen.
 - A change that can cost frame time should come with numbers from
-  `--bench` or `--play`, measured against `main` on the same machine,
+  `--bench`, measured against `main` on the same machine,
   alternating runs.
 - Write commit messages that say what changed for a player or a user of the
   engine, in the imperative mood ("Let water flow through open doors").
@@ -93,19 +94,21 @@ digests bit for bit. In `papinvox-core`:
 - every input reaches the simulation as a timed `Command`, so that it is
   recorded in replays and saves.
 
-**Compatibility.** Saves must keep opening:
+**Versions.** There is one save format and one set of rules. A save of
+another version is refused with a message, never read halfway:
 
 - the material catalog only grows: never change or reuse an id, add new
   materials at the end and raise `CATALOG_VERSION`;
 - a change to what the generator builds raises `GENERATOR_VERSION`
   (old saves of that world are then refused with a clear message);
-- a change to the save layout raises `FORMAT_VERSION` and, if it can, keeps
-  reading the older layouts.
+- a change to the save layout raises `FORMAT_VERSION`. Do not keep the old
+  reader, and do not switch behaviour on a version.
 
-**Resolution.** The voxel size is a process-wide setting (`papinvox_core::set_res`).
-Unit tests run at 10 cm cells. A test at another size goes into its own
-integration test file (see `crates/papinvox-core/tests/res4.rs`), because every
-test in one binary shares the setting.
+**Sizes.** A cell is 1.25 cm (`papinvox_core::VOXEL_M`), eight to a decimetre
+(`RES`). Physics and water work on a 10 cm grid. Write a size as a length
+times `RES`, never as a bare number of cells, and lay out test scenes in
+decimetres. A loose piece under one cubic decimetre crumbles, so test bodies
+are built from whole decimetre blocks.
 
 **Style.** `rustfmt.toml` sets the format. Code, comments, messages and
 documentation are in English. Comments say why, not what; public items get a
@@ -125,8 +128,7 @@ order (saves check this). Give it a look with a `look <key> { .. }` recipe in
 also add it to `is_foliage`. The catalog test checks that the two agree.
 
 **A new plant or scene feature.** Plants are built in `flora.rs` from limbs,
-blobs and boxes in 10 cm units, so they come out the same at every voxel
-size. Every part has to touch the rest through faces; the
+blobs and boxes in decimetres. Every part has to touch the rest through faces; the
 `plants_hang_together` test checks it. Add the plant to `SPECIMENS` so it can
 be compared with `--scene trees`, and raise `GENERATOR_VERSION`.
 
@@ -137,8 +139,7 @@ missing a hook you need, open an issue describing the game you are building.
 ## Reporting bugs
 
 Open an issue with what you did, what you expected and what happened. Include
-the adapter line the demo prints at start-up, your OS, and the voxel size
-(`--res`). For a simulation bug, a replay (`F5` writes `saves/quick.replay`)
+the adapter line the demo prints at start-up and your OS. For a simulation bug, a replay (`F5` writes `saves/quick.replay`)
 lets anyone reproduce it exactly.
 
 ## License

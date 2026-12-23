@@ -262,10 +262,10 @@ impl Engine {
                 self.status = self.ui_text(status).into();
             }
             action::BRUSH_SMALLER if c.editing => {
-                self.controls.brush = (self.controls.brush - 1).max(if self.controls.sculpting { papinvox_core::res() } else { 0 })
+                self.controls.brush = (self.controls.brush - 1).max(if self.controls.sculpting { papinvox_core::RES } else { 0 })
             }
             action::BRUSH_LARGER if c.editing => {
-                self.controls.brush = (self.controls.brush + 1).min(if self.controls.sculpting { 8 * papinvox_core::res() } else { self.controls.max_brush })
+                self.controls.brush = (self.controls.brush + 1).min(if self.controls.sculpting { 8 * papinvox_core::RES } else { self.controls.max_brush })
             }
             // as the wheel: up is the previous material
             action::MATERIAL_PREV => self.input.wheel += 1.0,
@@ -295,7 +295,7 @@ impl Engine {
             self.status = "flying".into();
             return;
         }
-        let mut pl = Player::new(self.camera.pos - Vec3::Y * eye_height());
+        let mut pl = Player::new(self.camera.pos - Vec3::Y * EYE);
         if let Some(y) = self.exterior_ground(pl.pos.x, pl.pos.z) {
             pl.pos.y = pl.pos.y.max(y);
         }

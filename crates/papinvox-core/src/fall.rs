@@ -5,7 +5,7 @@
 //! All of it is simulation state driven by the fixed tick: a felling plays
 //! out the same in a replay and after a save.
 
-use crate::body::{cell_m, VoxelBody};
+use crate::body::VoxelBody;
 use crate::material::ids::{BEAM_X, BEAM_Z, PLANKS, POST};
 use crate::material::is_foliage;
 use crate::sim::TICK_HZ;
@@ -52,7 +52,7 @@ impl Fall {
     /// The way to go: along `wish` (the blow, or the way the tree leans),
     /// turned aside where another trunk stands in that way.
     pub fn choose(world: &World, foot: Vec3, height: f32, wish: Vec3) -> Vec3 {
-        let m = 1.0 / cell_m();
+        let m = 1.0 / crate::VOXEL_M;
         let wish = wish.with_y(0.0).normalize_or(Vec3::X);
         let wood = |p: Vec3| crate::field::timber(world.material(p.floor().as_ivec3()));
         let blocked = |dir: Vec3| {
@@ -133,7 +133,7 @@ impl VoxelBody {
 
     /// Does this piece rot away when left lying: small, and grown wood only?
     pub(crate) fn rots(&self) -> bool {
-        self.solid as f32 * cell_m().powi(3) <= TWIG_M3 && self.solid_cells().all(|(_, m)| grown(m))
+        self.solid as f32 * crate::VOXEL_M.powi(3) <= TWIG_M3 && self.solid_cells().all(|(_, m)| grown(m))
     }
 }
 
@@ -183,29 +183,32 @@ pub(crate) fn rot(b: &mut VoxelBody) -> bool {
 mod tests {
     use super::*;
     use crate::material::ids::{DIRT, LEAVES, LOG};
+    use crate::scene::{block, dm};
     use crate::sim::{Command, Sim};
+    use crate::RES;
 
     /// A trunk of 4 x 4 cells and 40 high with a crown, next to another one
-    /// whose crown grows into it (cells of 10 cm: 4 m high).
+    /// whose crown grows into it (decimetres: 4 m high).
     fn grove() -> World {
-        let mut w = World::with_chunks(IVec3::new(4, 3, 4));
-        w.fill_box(IVec3::ZERO, IVec3::new(128, 8, 128), DIRT);
+        let mut w = World::with_chunks(dm(4, 3, 4));
+        w.fill_box(IVec3::ZERO, dm(128, 8, 128), DIRT);
         for x in [60, 70] {
-            w.fill_box(IVec3::new(x - 6, 38, 54), IVec3::new(x + 10, 50, 70), LEAVES);
-            w.fill_box(IVec3::new(x, 8, 60), IVec3::new(x + 4, 48, 64), LOG);
+            w.fill_box(dm(x - 6, 38, 54), dm(x + 10, 50, 70), LEAVES);
+            w.fill_box(dm(x, 8, 60), dm(x + 4, 48, 64), LOG);
         }
         // a limb of the first grown against the trunk of the second
-        w.fill_box(IVec3::new(64, 36, 61), IVec3::new(70, 37, 62), LOG);
+        w.fill_box(dm(64, 36, 61), dm(70, 37, 62), LOG);
         w
     }
 
-    fn fell(sim: &mut Sim, dir: IVec3) {
-        for id in 1..40 {
-            let mut line = (0..6).flat_map(|z| (50..64).map(move |x| IVec3::new(x, 14, 59 + z)));
-            let at = line.find(|&p| crate::field::timber(sim.world.material(p)));
-            let Some(at) = at else { break };
-            sim.submit(Command::Stroke { op_id: id, at, radius: 3, mode: crate::field::Stroke::Hew { dir } });
+    /// Hew at the first trunk, from its -x side, until it gives way.
+    fn fell(sim: &mut Sim, mut each: impl FnMut(&Sim)) {
+        for id in 1..400 {
+            let mut line = (0..6 * RES).flat_map(|z| (50 * RES..64 * RES).map(move |x| IVec3::new(x, 14 * RES, 59 * RES + z)));
+            let at = line.find(|&p| crate::field::timber(sim.world.material(p))).expect("wood to hew");
+            sim.submit(Command::Stroke { op_id: id, at, radius: 3 * RES, mode: crate::field::Stroke::Hew { dir: IVec3::new(64, 0, 0) } });
             sim.step();
+            each(sim);
             if sim.breaks.contains(&id) {
                 return;
             }
@@ -217,12 +220,12 @@ mod tests {
     fn a_felled_tree_lies_down_bare_next_to_another() {
         let mut sim = Sim::new(grove());
         let leaves = sim.world.material_counts()[&LEAVES];
-        fell(&mut sim, IVec3::new(64, 0, 0));
+        fell(&mut sim, |_| ());
         for _ in 0..40 {
             sim.step();
         }
         let tree = sim.bodies.iter().max_by_key(|b| b.solid).expect("it came loose");
-        assert!(tree.solid > 500 && tree.fall.is_some());
+        assert!(tree.solid > 500 * dm(1, 1, 1).element_product() as usize && tree.fall.is_some());
         let id = tree.id;
         for _ in 0..900 {
             sim.step();
@@ -231,7 +234,7 @@ mod tests {
         assert!(tree.tilt().to_degrees() > 60.0, "tilted {:.0} degrees", tree.tilt().to_degrees());
         assert!(tree.solid_cells().all(|(_, m)| !is_foliage(m)), "the leaves are gone");
         assert!(tree.sleeping, "and it lies still");
-        assert!(sim.world.material(IVec3::new(71, 30, 62)) == LOG, "the other tree stands");
+        assert!(sim.world.material(dm(71, 30, 62)) == LOG, "the other tree stands");
         assert!(sim.world.material_counts()[&LEAVES] < leaves);
     }
 
@@ -246,16 +249,7 @@ mod tests {
             assert!(sim.taken.iter().all(|&(m, _)| crate::field::timber(m)), "{:?}", sim.taken);
             *wood += sim.taken.iter().map(|t| t.1).sum::<i64>();
         };
-        for id in 1..40 {
-            let at = (0..6).flat_map(|z| (50..64).map(move |x| IVec3::new(x, 14, 59 + z))).find(|&p| crate::field::timber(sim.world.material(p)));
-            let Some(at) = at else { break };
-            sim.submit(Command::Stroke { op_id: id, at, radius: 3, mode: crate::field::Stroke::Hew { dir: IVec3::new(64, 0, 0) } });
-            sim.step();
-            tally(&sim, &mut wood);
-            if sim.breaks.contains(&id) {
-                break;
-            }
-        }
+        fell(&mut sim, |sim| tally(sim, &mut wood));
         let notch = wood;
         assert!(notch > 0);
         for _ in 0..40 {
@@ -264,16 +258,16 @@ mod tests {
         }
         let tree = sim.bodies.iter().max_by_key(|b| b.solid).expect("it came loose");
         let logs = tree.solid_cells().filter(|c| !is_foliage(c.1)).count() as i64;
-        assert!(logs > 500);
+        assert!(logs > 500 * i64::from(dm(1, 1, 1).element_product()));
         assert_eq!(wood - notch, logs, "the trunk, every cell of it once");
     }
 
     /// Saved half way down, the tree goes on falling and shedding.
     #[test]
     fn a_fall_survives_a_save() {
-        let p = crate::gen::GenParams { chunks: IVec3::new(4, 3, 4), scene: crate::gen::Scene::Stored, ..Default::default() };
+        let p = crate::gen::GenParams { chunks: dm(4, 3, 4), scene: crate::gen::Scene::Stored, ..Default::default() };
         let mut sim = Sim::new(grove());
-        fell(&mut sim, IVec3::new(64, 0, 0));
+        fell(&mut sim, |_| ());
         for _ in 0..70 {
             sim.step();
         }
@@ -286,30 +280,12 @@ mod tests {
         assert!(back.bodies.iter().all(|b| b.fall.is_none() && b.solid_cells().all(|(_, m)| !is_foliage(m))));
     }
 
-    /// A world saved before goes on under the new rules: the trees that lay
-    /// there lose their leaves too.
-    #[test]
-    fn trees_felled_before_shed_once_the_rules_change() {
-        let mut sim = Sim::new(grove());
-        sim.support_rev = 5;
-        let cells: Vec<_> = (0..30).flat_map(|x| (0..3).map(move |z| (IVec3::new(20 + x, 9, 20 + z), if x < 20 { LOG } else { LEAVES }))).collect();
-        let mut b = VoxelBody::from_world_cells(0, &cells);
-        b.rot = glam::Quat::from_rotation_z(1.4);
-        sim.spawn_body(b);
-        sim.submit(Command::Rules { rev: crate::sim::SUPPORT_REV });
-        for _ in 0..400 {
-            sim.step();
-        }
-        assert_eq!(sim.support_rev, crate::sim::SUPPORT_REV);
-        assert!(sim.bodies[0].solid_cells().all(|(_, m)| m == LOG));
-    }
-
     #[test]
     fn twigs_rot_away_and_planks_do_not() {
-        let mut w = World::with_chunks(IVec3::new(2, 1, 2));
-        w.fill_box(IVec3::ZERO, IVec3::new(64, 4, 64), DIRT);
+        let mut w = World::with_chunks(dm(2, 1, 2));
+        w.fill_box(IVec3::ZERO, dm(64, 4, 64), DIRT);
         let mut sim = Sim::new(w);
-        let stick = |x: i32, m: MaterialId| (0..6).map(|i| (IVec3::new(x, 5, 20 + i), m)).collect::<Vec<_>>();
+        let stick = |x: i32, m: MaterialId| block(dm(1, 1, 6), m).iter().map(|c| (c.0 + dm(x, 5, 20), m)).collect::<Vec<_>>();
         sim.spawn_body(VoxelBody::from_world_cells(0, &stick(20, LOG)));
         let keep = sim.spawn_body(VoxelBody::from_world_cells(0, &stick(40, PLANKS)));
         for _ in 0..ROT_TICKS / 2 {

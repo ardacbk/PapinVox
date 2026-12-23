@@ -40,7 +40,7 @@ fn encode(p: Vec3) -> u32 {
 /// Groups never span bricks or materials. Keep steady emitters out of
 /// the flame pass, even when a lamp and a wick occupy the same brick.
 pub(crate) fn gather<'a>(inputs: impl IntoIterator<Item = &'a BrickLight>, pos: Vec3, rot: Quat, burning: &mut Vec<Batch>, steady: &mut Vec<lights::Source>) {
-    let cpm = (10 * papinvox_core::res()) as f32;
+    let cpm = (10 * papinvox_core::RES) as f32;
     let mut inputs = inputs.into_iter().peekable();
     while let Some(mut light) = inputs.next().copied() {
         let Some(mut bounds) = light.wick else {

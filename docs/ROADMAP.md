@@ -10,9 +10,6 @@ importance.
   start-up, but the built-in generators and the palette table of the
   MagicaVoxel scenes only know the built-in ones (a game's own `Generator`
   can use them, and `VoxScene::import` registers a model's own).
-- **Per-world resolution.** The voxel size is process-wide (`set_res`). It
-  should belong to the world, so that one process can hold worlds of
-  different sizes and tests need no separate binaries.
 - **Unbounded worlds for every generator.** The built-in landscape has no
   edge: past its box the land is loaded into the simulation around the
   player and let go again behind them. A game's own `Generator` and a world
@@ -40,10 +37,10 @@ importance.
 - **Scripting or hot-reloadable game logic.**
 - **More weather.** Rain, clouds and wind are in; snow, fog banks, storms
   and puddles that collect are not.
-- **A cheaper frame at full resolution.** In the valley a 1080p frame takes
-  about 18.5 ms on a laptop RTX 3050 Ti; dynamic resolution hides this by
-  tracing fewer pixels. Swaying leaves move only in what the eye sees, not
-  in their shadows.
+- **A steadier frame while the land changes.** At 1080p a laptop RTX
+  3050 Ti draws 62 to 88 frames a second (`--bench`), but one frame in
+  twenty waits for the simulation: a large dig, or land coming in. Swaying
+  leaves move only in what the eye sees, not in their shadows.
 
 ## Tooling and platforms
 

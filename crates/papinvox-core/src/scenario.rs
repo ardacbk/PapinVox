@@ -11,9 +11,9 @@ pub const OPEN_TICK: u64 = 30;
 /// Tick at which the walkway's post is cut (the channel is flowing by then).
 pub const CUT_TICK: u64 = 900;
 
-/// The two edits of the acceptance flow, at `res` cells per 10 cm.
-pub fn acceptance_commands(res: i32) -> Vec<TimedCommand> {
-    let l = AcceptanceLayout::at_res(res);
+/// The two edits of the acceptance flow.
+pub fn acceptance_commands() -> Vec<TimedCommand> {
+    let l = AcceptanceLayout::default();
     let dig = |tick, op_id, (min, max): (IVec3, IVec3)| TimedCommand {
         tick,
         seq: 0,
@@ -43,9 +43,9 @@ mod tests {
     use crate::sim::Sim;
 
     fn start() -> (GenParams, Sim) {
-        let p = GenParams::acceptance(1);
+        let p = GenParams::acceptance();
         let mut sim = Sim::new(generate_world(&p));
-        for c in acceptance_commands(1) {
+        for c in acceptance_commands() {
             sim.submit_timed(c);
         }
         (p, sim)
@@ -57,7 +57,7 @@ mod tests {
     #[test]
     fn p12_t01_end_to_end() {
         let (_, mut sim) = start();
-        let l = AcceptanceLayout::at_res(1);
+        let l = AcceptanceLayout::default();
         let total = sim.water.total;
         while sim.tick < OPEN_TICK {
             sim.step();
@@ -91,8 +91,8 @@ mod tests {
                 log.push(format!(
                     "+{} ticks: dx {:+.2} m, y {:.2} m, submerged {:.0} %",
                     k + 1,
-                    (b.com_world().x - x0) * crate::body::cell_m(),
-                    b.com_world().y * crate::body::cell_m(),
+                    (b.com_world().x - x0) * crate::VOXEL_M,
+                    b.com_world().y * crate::VOXEL_M,
                     100.0 * sim.water_forces.first().map_or(0.0, |w| w.fraction)
                 ));
             }
@@ -100,7 +100,7 @@ mod tests {
         for line in &log {
             println!("{line}");
         }
-        let dx = (sim.bodies[0].com_world().x - x0) * crate::body::cell_m();
+        let dx = (sim.bodies[0].com_world().x - x0) * crate::VOXEL_M;
         assert!(dx > 0.5, "plank should drift downstream, moved {dx:.2} m");
         assert_eq!(sim.water.held(), total, "water volume is conserved");
         println!("basin after: {} units", water_in(&sim, l.basin));
@@ -111,14 +111,7 @@ mod tests {
     /// ticks the plank is within 0.1 m of the uninterrupted run.
     #[test]
     fn p12_t02_half_finished_session() {
-        for rule in [7, crate::sim::SUPPORT_REV] {
-            half_finished_session(rule);
-        }
-    }
-
-    fn half_finished_session(rule: u8) {
         let (p, mut a) = start();
-        a.support_rev = rule;
         while a.tick < CUT_TICK + 120 {
             a.step();
         }
@@ -137,7 +130,7 @@ mod tests {
         for _ in 0..300 {
             a.step();
             b.step();
-            worst = worst.max((a.bodies[0].com_world() - b.bodies[0].com_world()).length() * crate::body::cell_m());
+            worst = worst.max((a.bodies[0].com_world() - b.bodies[0].com_world()).length() * crate::VOXEL_M);
         }
         println!(
             "plank gap over 300 ticks after the load: worst {worst:.4} m; world same {}, water same {}",
@@ -146,11 +139,5 @@ mod tests {
         );
         assert!(worst <= 0.1, "plank {worst:.3} m from the uninterrupted run");
         assert_eq!(a.water.held(), b.water.held());
-        if rule < 8 {
-            // from rule 8 on the plank stands in the way of the water, and
-            // after its first contact a loaded plank is only that close to
-            // the one that went on (the solver's contact cache is not saved)
-            assert_eq!(a.water.state_hash(), b.water.state_hash());
-        }
     }
 }

@@ -22,7 +22,7 @@ impl Game for Rain {
             return;
         }
         // integer arithmetic only: the same spots on every platform
-        let r = papinvox_core::res();
+        let r = papinvox_core::RES;
         let i = self.dropped as i32;
         let at = IVec3::new(30 + (i * 37) % 60, 40, 30 + (i * 53) % 60) * r;
         let n = 3 * r;
@@ -33,9 +33,8 @@ impl Game for Rain {
 }
 
 fn main() -> Result<(), String> {
-    papinvox_core::set_res(1);
-    let mut world = World::with_chunks(IVec3::new(4, 2, 4));
-    world.fill_box(IVec3::ZERO, IVec3::new(128, 5, 128), ids::STONE);
+    let mut world = World::with_chunks(IVec3::new(32, 16, 32));
+    world.fill_box(IVec3::ZERO, IVec3::new(128, 5, 128) * papinvox_core::RES, ids::STONE);
     world.compact_all();
     let mut engine = Engine::new(world)?;
     let mut game = Rain { dropped: 0 };
