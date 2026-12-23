@@ -12,7 +12,7 @@ use papinvox_core::body::VoxelBody;
 use papinvox_core::effects::Effects;
 use papinvox_core::gen::{GenParams, Scene};
 use papinvox_core::lod::{Level, Lod};
-use papinvox_core::material::{ids, PLACEABLE};
+use papinvox_core::material::{blocks_ray, ids, is_empty, PLACEABLE};
 use papinvox_core::player::{Player, EYE};
 use papinvox_core::prefab::Prefab;
 use papinvox_core::raycast::{GpuGrid, Hit, Upload};
@@ -642,9 +642,10 @@ impl Engine {
         id
     }
 
-    /// Height of the top non-air cell of the column, if there is one.
+    /// Height of the top cell of the column that is ground, a thing or
+    /// standing water, if there is one.
     pub fn surface_y(&self, x: i32, z: i32) -> Option<i32> {
-        (0..self.size.y).rev().find(|&y| self.sim.world.material(IVec3::new(x, y, z)) != AIR)
+        (0..self.size.y).rev().find(|&y| !is_empty(self.sim.world.material(IVec3::new(x, y, z))))
     }
 
     /// The world cell under the crosshair within `reach_m` metres (bodies
@@ -1097,7 +1098,7 @@ impl Engine {
         }
         self.field_feedback(&changes);
         for &(at, drain, units) in &self.sim.pumped {
-            let litres = units as f32 / f32::from(papinvox_core::water::UNIT);
+            let litres = units as f32 / papinvox_core::water::LITRE as f32;
             self.status = format!("{} {litres:.1} L", self.ui_text(if drain { "Drained" } else { "Poured" }));
             let mut surface = at;
             while !drain && surface.y - at.y < 20 * papinvox_core::RES && self.sim.world.material(surface) == ids::WATER {
@@ -1108,7 +1109,7 @@ impl Engine {
         }
         // Changes in a canopy or a fire can arrive every tick. Coalesce
         // grass scans for them, but expose newly dug ground immediately.
-        let wet = |m| matches!(m, ids::AIR | ids::WATER);
+        let wet = |m| !blocks_ray(m);
         let litter = |m| wet(m) || papinvox_core::material::is_foliage(m) || matches!(m, ids::EMBER | ids::CHAR);
         let runs = || changes.iter().flat_map(|cs| cs.runs.iter());
         self.tick_change = None;
@@ -1237,6 +1238,7 @@ impl Engine {
             self.fires = self.find_fires();
         }
         self.effects.fires(&self.fires, self.camera.pos, self.settings.dt);
+        self.effects.look(&self.sim, self.camera.pos);
         self.effects.update(&mut self.sim);
         for (at, strength) in self.effects.splashes.clone() {
             self.builtin_sound(Sound::Splash { strength }, Some(at), 0.4 + 0.6 * strength);
@@ -1292,44 +1294,31 @@ impl Engine {
     /// and flowing water within earshot, the rain, and fires.
     fn listen(&self) -> Ambience {
         let cpm = Self::cells_per_metre();
-        let w = 2 * papinvox_core::RES;
         let eye = self.camera.pos;
-        let wc = papinvox_core::water::wcell(eye.floor().as_ivec3());
         let water = &self.sim.water;
         // still water: surfaces in columns 2 m apart around the camera, the
         // near ones counting most
-        let (step, reach) = ((2.0 * cpm) as i32 / w, (14.0 * cpm) as i32 / w);
-        let span = (6.0 * cpm) as i32 / w;
         let (mut calm, mut calm_at, mut calm_w) = (0.0f32, Vec3::ZERO, 0.0f32);
-        for dz in (-reach..=reach).step_by(step.max(1) as usize) {
-            for dx in (-reach..=reach).step_by(step.max(1) as usize) {
-                for dy in (-span..=span).rev() {
-                    let c = wc + IVec3::new(dx, dy, dz);
-                    if water.vol(c) > 0 {
-                        if water.vol(c + IVec3::Y) == 0 {
-                            let at = (c.as_vec3() + 0.5) * w as f32;
-                            let d = at.distance(eye) / cpm;
-                            let k = 1.0 / (1.0 + d * d / 9.0);
-                            calm += k;
-                            calm_at += at * k;
-                            calm_w += k;
-                        }
-                        break;
-                    }
-                }
+        for (dx, dz) in (-7..=7).flat_map(|z| (-7..=7).map(move |x| (x as f32, z as f32))) {
+            let from = eye + Vec3::new(2.0 * dx, 6.0, 2.0 * dz) * cpm;
+            if let Some(y) = water.surface_under(&self.sim.world, from, (12.0 * cpm) as i32) {
+                let at = from.with_y(y);
+                let d = at.distance(eye) / cpm;
+                let k = 1.0 / (1.0 + d * d / 9.0);
+                calm += k;
+                calm_at += at * k;
+                calm_w += k;
             }
         }
-        // flowing water: every moving cell within 25 m, by its speed
+        // running water near by, by its speed, and falls by what they pour
         let (mut flow, mut flow_at) = (0.0f32, Vec3::ZERO);
-        let far = 25.0 * cpm;
-        for (c, v) in water.flowing() {
-            let at = (c.as_vec3() + 0.5) * w as f32;
-            let d2 = at.distance_squared(eye);
-            if d2 < far * far {
-                let k = (v.length() / 0.5).min(1.0) / (1.0 + d2 / (cpm * cpm * 4.0));
-                flow += k;
-                flow_at += at * k;
-            }
+        let chart = &self.effects.chart;
+        let running = chart.scales()[0].running().map(|(x, z, v)| (Vec3::new(x, eye.y, z), 0.03 * (v - 0.25).min(1.0)));
+        let falls = chart.feet_around().iter().map(|f| (f.at, 100.0 * f.flow));
+        for (at, loud) in running.chain(falls) {
+            let k = loud / (1.0 + at.distance_squared(eye) / (cpm * cpm * 4.0));
+            flow += k;
+            flow_at += at * k;
         }
         // fires: a tall one carries further
         let (mut fire, mut fire_at) = (0.0f32, Vec3::ZERO);
@@ -1689,7 +1678,7 @@ impl Engine {
     /// many. Not an undo step, like [`Engine::take_object`]. `to` must not
     /// be air or water; nothing changes then.
     pub fn swap_cells(&mut self, shape: EditShape, from: MaterialId, to: MaterialId) -> usize {
-        if from == to || matches!(to, AIR | ids::WATER) {
+        if from == to || !blocks_ray(to) {
             return 0;
         }
         let (lo, hi) = shape.bounds();

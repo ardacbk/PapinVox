@@ -204,19 +204,19 @@ fn tools_place_flush_and_spray_from_the_player() {
     e.step(&mut ());
     let poured = e.sim.water.airborne();
     assert!(poured > 0);
-    let wall = papinvox_core::water::wcell(dm(70, 0, 0)).x;
-    assert!(e.sim.water.flights.iter().all(|f| f.from == e.camera.pos && f.to.x < wall));
-    let landed = e.sim.water.flights.iter().map(|f| f.land).max().unwrap();
+    assert!(e.sim.water.drops().iter().all(|d| d.vel.x > 7.0 && d.pos.distance(e.camera.pos) < dmf(3.0, 0.0, 0.0).x));
     let params = GenParams { chunks: IVec3::new(24, 12, 24), scene: papinvox_core::gen::Scene::Stored, ..Default::default() };
     let bytes = papinvox_core::save::write_checkpoint(&e.sim, &params);
     let (mut loaded, _) = papinvox_core::save::read_checkpoint(&bytes).unwrap();
     // (it comes back off the wall and falls: until all of it is down)
-    while e.sim.tick <= landed || (e.sim.water.airborne() > 0 && e.sim.tick < landed + 150) {
+    let wall = dmf(70.0, 0.0, 0.0).x;
+    for _ in 0..240 {
         e.step(&mut ());
         loaded.step();
+        assert!(e.sim.water.drops().iter().all(|d| d.pos.x < wall));
     }
     assert_eq!(e.sim.water.airborne(), 0);
-    assert_eq!(e.sim.water.total, poured);
+    assert_eq!(e.sim.water.total(), poured);
     assert!(e.sim.water.balanced());
     assert_eq!(e.sim.water.state_hash(), loaded.water.state_hash());
 
@@ -225,9 +225,10 @@ fn tools_place_flush_and_spray_from_the_player() {
     e.camera = Camera::look_at(dmf(1.5, 16.0, 40.5), dmf(-3.0, 17.0, 40.5), 70.0);
     e.use_tool(false);
     e.step(&mut ());
-    assert_eq!(e.sim.water.airborne(), poured);
-    let gone = e.sim.water.flights.iter().map(|f| f.land).max().unwrap();
-    while e.sim.tick <= gone {
+    // (the front of the jet is over the edge at once)
+    assert!(e.sim.water.airborne() > poured / 4);
+    assert_eq!(e.sim.water.airborne() + e.sim.water.sinks, poured);
+    for _ in 0..240 {
         e.step(&mut ());
     }
     assert_eq!(e.sim.water.airborne(), 0);
@@ -260,7 +261,7 @@ fn pump_aims_at_the_floor_then_at_the_rising_surface_and_survives_a_save() {
     assert_eq!(bottom.y, 5 * papinvox_core::RES);
     let (surface, _, second) = pump(&mut e);
     assert!(surface.y > bottom.y);
-    assert_eq!(e.sim.water.total, first + second);
+    assert_eq!(e.sim.water.total(), first + second);
     let params = GenParams { chunks: IVec3::new(24, 12, 24), scene: papinvox_core::gen::Scene::Stored, ..Default::default() };
     let data = papinvox_core::save::write_checkpoint(&e.sim, &params);
     let (loaded, _) = papinvox_core::save::read_checkpoint(&data).unwrap();
@@ -268,7 +269,7 @@ fn pump_aims_at_the_floor_then_at_the_rising_surface_and_survives_a_save() {
     e.key(&mut (), KeyCode::ShiftLeft, true);
     let (_, drain, taken) = pump(&mut e);
     assert!(drain && taken > 0);
-    assert_eq!(e.sim.water.total, first + second - taken);
+    assert_eq!(e.sim.water.total(), first + second - taken);
     assert!(e.sim.water.balanced());
 }
 

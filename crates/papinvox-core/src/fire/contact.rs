@@ -3,7 +3,8 @@
 use super::*;
 use crate::{
     body::VoxelBody,
-    water::{Hit, Water},
+    material::{is_water, WATERS},
+    water::Hit,
     world::{BRICKS_PER_AXIS, CHUNK},
 };
 use std::collections::BTreeSet;
@@ -18,7 +19,7 @@ fn might(brick: &Brick, material: MaterialId) -> bool {
 }
 
 fn touching(world: &World, c: IVec3) -> bool {
-    DIRS.iter().any(|&d| world.material(c + d) == ids::WATER)
+    DIRS.iter().any(|&d| is_water(world.material(c + d)))
 }
 
 /// Does water touch one of the `hot` cells of block `b`?
@@ -28,7 +29,7 @@ pub(super) fn wet(world: &World, b: IVec3, mut hot: impl Iterator<Item = IVec3>)
 
 /// Can water touch anything in brick `b`: is there some in it or next to it?
 fn near_water(world: &World, b: IVec3) -> bool {
-    std::iter::once(IVec3::ZERO).chain(DIRS).any(|d| world.brick(b + d).is_some_and(|n| might(n, ids::WATER)))
+    std::iter::once(IVec3::ZERO).chain(DIRS).any(|d| world.brick(b + d).is_some_and(|n| WATERS.iter().any(|&m| might(n, m))))
 }
 
 /// A derived index of burning cells on one body. Only the material revision
@@ -80,7 +81,7 @@ impl Fire {
             }
         } else {
             for cs in changes {
-                if !cs.runs.iter().any(|r| r.new == ids::WATER || hot.contains(&r.new)) {
+                if !cs.runs.iter().any(|r| is_water(r.new) || hot.contains(&r.new)) {
                     continue;
                 }
                 for &b in &cs.bricks {
@@ -168,16 +169,15 @@ impl Fire {
         self.loose.retain(|&(id, _, _, _), _| alive(id));
     }
 
-    pub(crate) fn cool_bodies(&mut self, world: &World, water: &Water, bodies: &mut [VoxelBody], hits: &[Hit], tick: u64) {
+    pub(crate) fn cool_bodies(&mut self, world: &World, wet: impl Fn(u64) -> bool, bodies: &mut [VoxelBody], hits: &[Hit], tick: u64) {
         self.retain_bodies(bodies);
-        if (water.total == 0 && hits.is_empty() && self.loose.is_empty()) || bodies.is_empty() {
+        if bodies.is_empty() {
             return;
         }
         let mut materials = None;
         for b in bodies {
             let any_hits = hits.iter().any(|h| h.body == b.id);
-            let (lo, hi) = b.world_aabb();
-            let wet = water.total != 0 && water.region(lo, hi).0;
+            let wet = wet(b.id);
             let first = (b.id, i32::MIN, i32::MIN, i32::MIN);
             let last = (b.id, i32::MAX, i32::MAX, i32::MAX);
             let due = self.loose.range(first..=last).any(|(_, end)| *end <= tick);
@@ -204,7 +204,7 @@ impl Fire {
                     if wet {
                         group.iter().copied().find(|c| {
                             let p = b.to_world(c.as_vec3() + 0.5).floor().as_ivec3();
-                            world.material(p) == ids::WATER || touching(world, p)
+                            is_water(world.material(p)) || touching(world, p)
                         })
                     } else {
                         None

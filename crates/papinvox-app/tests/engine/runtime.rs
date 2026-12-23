@@ -585,10 +585,10 @@ fn water_poured_past_the_box_flows_and_is_drawn() {
     }
     e.wait_lod();
     let at = Vec3::new(x + 20.0 * S, ground + 12.0 * S, z).as_ivec3();
-    let before = e.sim.water.total;
+    let before = e.sim.water.total();
     e.edit(EditShape::Box { min: at, max: at + dm(20, 20, 20) }, ids::WATER);
     e.step(&mut ());
-    assert!(e.sim.water.total > before, "water went in");
+    assert!(e.sim.water.total() > before, "water went in");
     for _ in 0..240 {
         e.step(&mut ());
     }

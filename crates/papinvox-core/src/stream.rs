@@ -436,8 +436,9 @@ fn generate_ahead(shared: &Shared, far: &FarLand, cache: &ColumnCache, home: IVe
 impl Sim {
     /// Load the land past the generated box around `p`'s landscape as the
     /// player and the bodies move (see [`crate::stream`]); does nothing for
-    /// a world without far land.
+    /// a world without far land. Its river runs.
     pub fn set_terrain(&mut self, p: &GenParams) {
+        self.water.set_river(crate::river::current(p));
         self.stream = Stream::new(p);
         if self.stream.is_some() {
             // room for the loaded land, so that the map does not grow (and
@@ -466,7 +467,7 @@ impl Sim {
         let end = col.floor + col.chunks.len() as i32;
         for (cy, ch) in (col.floor..).zip(col.chunks) {
             let c = IVec3::new(cx, cy, cz);
-            self.water.on_chunk_loaded(c, &ch, true);
+            self.water.on_chunk_loaded(c);
             self.world.chunks.insert_shared(c, ch);
             coords.push(c);
         }
@@ -481,7 +482,7 @@ impl Sim {
 
     /// Bring in several columns, in order; the ones not made ahead are made
     /// side by side.
-    fn load_columns(&mut self, batch: Vec<(i32, i32)>) {
+    pub(crate) fn load_columns(&mut self, batch: Vec<(i32, i32)>) {
         let Some(st) = &mut self.stream else { return };
         let cold = batch.iter().filter(|&&key| !st.cache.contains(key)).count();
         if cold >= 3 {
@@ -522,7 +523,7 @@ impl Sim {
             if self.world.chunk(c).is_some() {
                 continue;
             }
-            self.water.on_chunk_loaded(c, &ch, true);
+            self.water.on_chunk_loaded(c);
             self.world.insert_generated(c, ch);
             coords.push(c);
         }
@@ -671,10 +672,7 @@ impl Sim {
                 self.stream.as_mut().unwrap().changed.insert((x, z));
                 continue;
             }
-            let pristine = (from..to).all(|y| {
-                let c = IVec3::new(x, y, z);
-                self.world.chunk(c).is_none_or(|ch| self.water.chunk_untouched(c, ch))
-            });
+            let pristine = (from..to).all(|y| self.water.chunk_untouched(IVec3::new(x, y, z)));
             if pristine {
                 gone.push((x, z, from, to));
             }
@@ -823,7 +821,7 @@ mod tests {
         assert!(sim.stream.as_ref().unwrap().columns.contains_key(&(col.x, col.z)), "the land round the focus is loaded");
         // dig a hole there, at the ground
         let ground = (0..p.size().y).rev().find(|&y| crate::material::blocks_ray(sim.world.material(IVec3::new(out.x, y, out.z)))).expect("ground");
-        let water0 = sim.water.total;
+        let water0 = sim.water.total();
         sim.submit(Command::Edit { op_id: 1, shape: EditShape::Sphere { center: IVec3::new(out.x, ground, out.z), radius: 3.0 }, material: AIR });
         sim.step();
         assert_eq!(sim.world.material(IVec3::new(out.x, ground, out.z)), AIR, "dug out of the far land");
@@ -838,7 +836,7 @@ mod tests {
         assert!(!st.columns.contains_key(&untouched), "untouched land is let go");
         assert!(!sim.world.is_loaded(IVec3::new(untouched.0, 0, untouched.1) * CHUNK + IVec3::new(0, ground, 0)));
         assert_eq!(sim.world.material(IVec3::new(out.x, ground, out.z)), AIR);
-        assert!(sim.water.balanced(), "water is booked in and out: {} vs {}", sim.water.total, water0);
+        assert!(sim.water.balanced(), "water is booked in and out: {} vs {}", sim.water.total(), water0);
     }
 
     /// A save holds the loaded land: loaded back, the run goes on exactly

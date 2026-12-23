@@ -17,6 +17,7 @@
 @group(0) @binding(17) var scene_in: texture_2d<f32>;
 // surface ripples (ripple.wgsl): r = height, toroidal window
 @group(0) @binding(9) var ripples: texture_2d<f32>;
+@group(0) @binding(43) var currents: texture_2d<f32>;
 
 // Appearance recipes (papinvox_render::looks): `look_eval` is generated from
 // them and appended to this file. Inputs: the grid's origin in world cells
@@ -157,6 +158,8 @@ const FLAT_BIT: u32 = 0x40000000u; // papinvox_core::raycast::FLAT_BIT
 const PACKED_FULL: u32 = 0x100000u; // papinvox_core::packed::FULL_BIT
 const MAT_GRASS: u32 = 3u;
 const MAT_WATER: u32 = 9u;
+const MAT_FALL: u32 = 48u;
+const MAT_WHITE: u32 = 49u;
 const MAT_GLOW: u32 = 11u;
 const INF: f32 = 1e30;
 override TRACE_BODIES: bool = true;
@@ -178,7 +181,69 @@ struct Hit {
 };
 
 fn blocks_ray(m: u32) -> bool {
-    return m != 0u && m != MAT_WATER;
+    return m != 0u && m != MAT_WATER && !falls(m);
+}
+
+// Water that falls is seen as cubes that come down through its cells
+// (papinvox_core::water::Nappe): the clear body in long strands, some a
+// little faster than others, and round it lumps of white water, which roll
+// over one another. What casts light goes through both.
+var<private> see_falls: bool = false;
+const FALL_SPEED: f32 = 34.0; // 10 cm units a second
+
+fn falls(m: u32) -> bool {
+    return m == MAT_FALL || m == MAT_WHITE;
+}
+
+// The middle of cell c of level k, in 10 cm units.
+fn fall_place(c: vec3<i32>, k: i32) -> vec3<f32> {
+    return (vec3<f32>(c + vec3<i32>(lod_corner(k))) + 0.5) * lod_scale(k) / DM;
+}
+
+// How much of the body of the fall passes cell c of level k now, 0..1.
+fn fall_strand(c: vec3<i32>, k: i32) -> f32 {
+    let p = fall_place(c, k);
+    let down = P.sun_dir.w * FALL_SPEED;
+    let strand = look_noise(vec3<f32>(p.x, (p.y + down) / 9.0, p.z), 0.7, 0.0);
+    return 0.45 * strand + 0.55 * look_noise(vec3<f32>(p.x + 40.0, (p.y + down * 0.93) / 7.0, p.z), 2.4, 0.0);
+}
+
+// How much white water there is in cell c of level k now, 0..1. Where a
+// lot comes over the ledge it stays so.
+fn fall_lump(c: vec3<i32>, k: i32) -> f32 {
+    let p = fall_place(c, k);
+    let down = P.sun_dir.w * FALL_SPEED;
+    let vein = look_noise(vec3<f32>(p.x, p.y / 14.0, p.z), 3.4, 0.0);
+    let big = look_noise(vec3<f32>(p.x, (p.y + down * 0.8) / 2.2, p.z), 1.9, 0.0);
+    let small = look_noise(vec3<f32>(p.x, (p.y + down) / 1.8, p.z + 17.0), 0.6, 0.0);
+    return 0.22 * vein + 0.42 * big + 0.36 * small;
+}
+
+const LUMPS: f32 = 0.53;
+
+// Is there a cube of falling water in cell c of level k, which holds m?
+fn fall_cube(m: u32, c: vec3<i32>, k: i32) -> bool {
+    if (m == MAT_WHITE) { return fall_lump(c, k) > LUMPS; }
+    return m == MAT_FALL && fall_strand(c, k) > 0.36;
+}
+
+// Its colour: the body is clear, and white where air is in it. A lump is
+// the darker the deeper it lies among the others.
+fn fall_look(h: Hit, k: i32) -> vec3<f32> {
+    let r = hash3(h.cell);
+    let far = i32(max(DM / lod_scale(k) * 0.4, 1.0));
+    var open = 1.0;
+    for (var i = 0; i < 3; i++) {
+        var way = h.normal;
+        if (i == 1) { way += vec3<i32>(0, 1, 0); }
+        if (i == 2) { way = 2 * way + vec3<i32>(0, 2, 0); }
+        let c = h.cell + way * far;
+        let m = land_mat(k, c);
+        if (blocks_ray(m) || fall_cube(m, c, k)) { open -= 0.25; }
+    }
+    var air = smoothstep(0.40, 0.66, fall_strand(h.cell, k) + 0.08 * r);
+    if (h.mat == MAT_WHITE) { air = 0.62 + 0.38 * smoothstep(LUMPS, LUMPS + 0.12, fall_lump(h.cell, k)); }
+    return mix(vec3<f32>(0.13, 0.40, 0.50), vec3<f32>(0.86, 0.92, 0.94), air) * (0.84 + 0.16 * r) * mix(vec3<f32>(0.42, 0.56, 0.64), vec3<f32>(1.0), open);
 }
 
 // 1 for what takes skylight from a surface beside it.
@@ -638,7 +703,7 @@ fn trace_levels(o: vec3<f32>, d: vec3<f32>, from_t: f32, k0: i32, k1: i32, reach
             let word = select(bits.x, bits.y, l.z > 1u);
             if (((word >> (l.x + 8u * l.y + 4u * (l.z & 1u))) & 1u) != 0u) {
                 m = filled_cell(g.src, g.pool, entry, vec3<u32>(c & vec3<i32>(7)));
-                if (blocks_ray(m) && (k >= 0 || t >= near || (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u) && !passes_glass(m, t * scale)) {
+                if ((blocks_ray(m) || (see_falls && fall_cube(m, c, k))) && (k >= 0 || t >= near || (u32(palette[m].w) & MAT_FLAG_FOLIAGE) == 0u) && !passes_glass(m, t * scale)) {
                     // the face it came in through, none if it began inside
                     let back = (vec3<f32>(cell) - ol) * inv;
                     var ht = max(back.x, max(back.y, back.z));
@@ -910,6 +975,36 @@ fn ripple_slope(p: vec2<f32>) -> vec2<f32> {
     let dx = mix(h10 - h00, h11 - h01, f.y);
     let dz = mix(h01 - h00, h11 - h10, f.x);
     return vec2<f32>(dx, dz);
+}
+
+// What the water does in the column of a surface cell: its speed (cells/s)
+// and how much of it is froth.
+fn current_at(c: vec2<i32>) -> vec3<f32> {
+    let n = i32(textureDimensions(currents).x);
+    for (var k = 0; k < 3; k++) {
+        let place = P.current[k];
+        if (place.z == 0.0) { break; }
+        let q = vec2<i32>(floor((vec2<f32>(c) + 0.5 - place.xy) / place.z));
+        if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(n))) {
+            let e = textureLoad(currents, q + vec2<i32>(0, k * n), 0).xyz;
+            return vec3<f32>(e.xy * place.w, e.z);
+        }
+    }
+    return vec3<f32>(0.0);
+}
+
+// The cell whose water is at cell c now: what is on the surface goes along
+// with the current. A pattern carried for long is torn apart where one place
+// runs faster than the next, so each cell takes one of two that start again
+// in turn, and cells change over one by one.
+fn running(c: vec2<i32>, speed: vec2<f32>, t: f32) -> vec2<i32> {
+    if (dot(speed, speed) < 4.0) { return c; }
+    let turn = t / 2.4;
+    let a = fract(turn);
+    let first = hash3(vec3<i32>(c.x, 21, c.y)) < 1.0 - abs(2.0 * a - 1.0);
+    let since = select(fract(turn + 0.5), a, first) - 0.5;
+    let tag = i32(floor(turn + select(0.5, 0.0, first))) * 977;
+    return c - vec2<i32>(round(speed * (since * 2.4))) + vec2<i32>(tag, select(tag, -tag, first));
 }
 
 // How much of the day is left: 1 in daylight, 0 at night.
@@ -1705,6 +1800,7 @@ fn view_dir_at(p: vec2<f32>) -> vec3<f32> {
 @compute @workgroup_size(8, 8, 1)
 fn sample_skylight(@builtin(global_invocation_id) gid: vec3<u32>) {
     pass_glass = true;
+    see_falls = true;
     let stride = u32(P.cam_right.w);
     let dims = (P.resolution.xy + stride - 1u) / stride;
     if (any(gid.xy >= dims)) { return; }
@@ -2249,6 +2345,7 @@ fn see(px: vec2<u32>, sway: bool, from_t: f32) {
     let max_steps = u32(P.grid_dims.w);
     let near = 3.0 * DM; // 30 cm
     pass_glass = true;
+    see_falls = true;
     // A nearby loose object can cover the whole view. Bound the land
     // traversal, including the far windows, by the first body surface.
     // Keep terrain ties and any water between the eye and the body.
@@ -2645,6 +2742,7 @@ fn face_look(s: Smooth, column: vec3<i32>, fp: f32) -> LookOut {
     let base = palette[seen.h.mat].rgb;
     let cell = vec3<f32>(seen.h.cell);
     let origin = face_origin();
+    if (falls(seen.h.mat)) { return LookOut(fall_look(seen.h, seen.lvl), vec3<f32>(0.0), 1.0); }
     if (!has(MAT_FLAG_LOOK) || L.flags.x == 0u) {
         // a tint a cell, and strata by height
         let y = (cell.y + lod_corner(seen.lvl).y) * seen.scale;
@@ -2724,7 +2822,8 @@ fn shade(sun: vec3<f32>, max_steps: u32) -> Shaded {
     // scale has stepped down.
     let fp = seen.pixel * select(1.0, P.lod_f.z, has(MAT_FLAG_TIMBER));
     let raised = raise(s, fp, sun);
-    let ndl = raised.ndl;
+    // (falling water takes in light on every side)
+    let ndl = select(raised.ndl, 0.16 + 0.60 * raised.ndl, falls(seen.h.mat) && sun.y > 0.0);
     var sunlit = Sunlight(1.0, -1.0, -1.0);
     if (P.misc.y != 0 && ndl > 0.0) { sunlit = sun_on(s, sun, max_steps); }
     // sunlight that came through glass takes its colour
@@ -2919,6 +3018,11 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
         // of a jet has its geometric voxel normal.
         let wcell = vec2<i32>(floor(entry.xz - sn.xz * 0.5 + dir.xz * 1e-4));
         let wlod = smoothstep(0.35, 1.0, front * 2.0 * P.cam_pos.w / f32(P.resolution.y));
+        let flow = current_at(wcell);
+        // (from afar no single cell is seen to run)
+        let near = hash3(vec3<i32>(wcell.x, 23, wcell.y)) >= wlod;
+        let from_cell = running(wcell, select(vec2<f32>(0.0), flow.xy, near), time);
+        let rapid = smoothstep(60.0, 200.0, length(flow.xy));
         let cc = (vec2<f32>(wcell) + vec2<f32>(0.5));
         let surface_cell = mix(cc, entry.xz, wlod);
         let current = surface_cell / DM;
@@ -2929,9 +3033,9 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
         let agitation = smoothstep(0.012, 0.095, length(slope));
         let rs = slope * (4.5 / (1.0 + length(slope) * 10.0));
         var wn = normalize(water_normal(fq / DM, time, front / DM) + vec3<f32>(-rs.x, 0.0, -rs.y));
-        let r = hash3(vec3<i32>(wcell.x, 3, wcell.y));
+        let r = hash3(vec3<i32>(from_cell.x, 3, from_cell.y));
         let a = r * 6.2831 + time * (1.2 + 0.8 * r);
-        wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * ((0.046 + 0.042 * agitation) * (1.0 - wlod)));
+        wn = normalize(wn + vec3<f32>(cos(a), 0.0, sin(a)) * ((0.046 + 0.042 * agitation + 0.06 * rapid) * (1.0 - wlod)));
         if (side) { wn = sn; }
         let cosi = clamp(-dot(dir, wn), 0.0, 1.0);
         let fres = 0.032 + 0.968 * pow(1.0 - cosi, 3.8);
@@ -2956,6 +3060,20 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>, from_above: bool) -> Water {
             let ls = (0.55 + 0.45 * max(dot(wn, sun), 0.0)) * max(sun.y, 0.0) * sun_access;
             col = mix(col, vec3<f32>(0.10, 0.48, 0.44) * (skylight * 1.6 + vec3<f32>(ls)), 0.7);
             w.weight *= 0.3;
+        }
+        // White water: cubes of froth that go along with it, in flecks that
+        // close up where it falls in or runs fast.
+        if (!side) {
+            let white = max(flow.z, 0.55 * rapid);
+            if (white > 0.0) {
+                let fleck = hash3(vec3<i32>(from_cell.x >> 3u, 31, from_cell.y >> 3u));
+                let lump = hash3(vec3<i32>(from_cell.x >> 1u, 37, from_cell.y >> 1u));
+                if (0.45 * fleck + 0.35 * lump + 0.2 * r < 0.85 * white) {
+                    let tone = vec3<f32>(0.80, 0.86, 0.88) * (0.72 + 0.28 * r);
+                    col = tone * (skylight * vec3<f32>(2.3, 2.1, 1.75) + 0.85 * sun_light() * max(sun.y, 0.0) * sun_access);
+                    w.weight *= 0.12;
+                }
+            }
         }
         // Waterline foam needs a shallow horizontal surface.
         if (seen.h.hit && !side) {

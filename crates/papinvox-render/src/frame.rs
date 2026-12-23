@@ -207,6 +207,7 @@ impl Renderer {
             sel_normal: normal.extend(s.brush_radius).to_array(),
             resolution: [self.screen.size.0, self.screen.size.1, if eye.taa { frame } else { 0 }, 0],
             ripple: self.ripples.window(),
+            current: self.currents.places(self.grid_origin_cells),
             jitter: [eye.jitter.0, eye.jitter.1, f32::from(s.far_filter), f32::from(s.shafts)],
             lod_head: [levels as i32, near as i32, self.surfaces.epoch as i32, self.places.epoch as i32],
             lod_f: [HAND_OVER_PX, if s.grass { GRASS_RADIUS_M } else { 0.0 }, detail, 0.0],

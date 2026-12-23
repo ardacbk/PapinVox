@@ -92,11 +92,6 @@ pub struct PhysicsStats {
     pub last_step_us: u64,
     pub max_step_us: u64,
     pub body_rebuilds: u64,
-    /// Buoyancy/drag sampling.
-    pub last_water_us: u64,
-    pub max_water_us: u64,
-    pub sum_water_us: u64,
-    pub water_calls: u64,
 }
 
 struct Handle {
@@ -108,13 +103,10 @@ struct Handle {
     /// in place keeps these bounds conservative until the next rebuild.
     bounds: (Vec3, Vec3),
     fill: Fill,
-    /// Built from the current shape on its first contact with water.
-    samples: Option<Vec<WaterSample>>,
     /// Submerged volume at the last water query, m³.
     submerged: f32,
-    /// Last result and the water revision around the body when it was taken.
+    /// Force of the water in the last step.
     last: WaterForce,
-    water_rev: Option<u64>,
     /// Floating out of balance and touching nothing at the last query.
     unbalanced: bool,
     /// Lain still a while: it may sleep with its ends still quivering.
@@ -158,56 +150,6 @@ pub const WATER_DENSITY: f32 = 1000.0;
 /// Linear water drag: force per (m/s of relative speed) per kg of displaced
 /// water. 1.5 /s damps a floating plank in well under a second.
 pub const WATER_DRAG: f32 = 1.5;
-
-/// The deepest step in the water level that pushes a body, m.
-const MAX_HEAD_M: f32 = 2.0;
-
-/// Most water samples per body: bigger bodies sample 20/40/.. cm blocks.
-const MAX_WATER_SAMPLES: usize = 1500;
-
-struct WaterSample {
-    centre: Vec3,
-    extent: Vec3,
-    share: f32,
-}
-
-/// Drag rate for a sample of a body at speed `relative` through the water.
-/// Resistance grows with the speed. Water faster than 3 m/s past a body
-/// goes on taking hold of it (a fall on a wheel, a ball shot into a lake).
-fn drag_rate(relative: Vec3) -> f32 {
-    let v = relative.length();
-    WATER_DRAG + (0.55 * v).min(3.0) + (1.5 * (v - 3.0)).clamp(0.0, 10.0)
-}
-
-/// Integrate the actual displaced volume in 10 cm blocks. Collider cells are
-/// rounded by majority and can miss the edges of a thin floating board.
-fn water_samples(body: &VoxelBody) -> Vec<WaterSample> {
-    let mut width = RES;
-    let dims = loop {
-        let d = (body.dims - IVec3::ONE) / width + IVec3::ONE;
-        if i64::from(d.x) * i64::from(d.y) * i64::from(d.z) <= MAX_WATER_SAMPLES as i64 {
-            break d;
-        }
-        width *= 2;
-    };
-    let mut bins = vec![(Vec3::ZERO, IVec3::MAX, IVec3::MIN, 0u32); dims.element_product() as usize];
-    for (cell, _) in body.solid_cells() {
-        let q = cell / width;
-        let (sum, lo, hi, count) = &mut bins[(q.x + dims.x * (q.y + dims.y * q.z)) as usize];
-        *sum += cell.as_vec3();
-        *lo = (*lo).min(cell);
-        *hi = (*hi).max(cell);
-        *count += 1;
-    }
-    bins.into_iter()
-        .filter(|b| b.3 != 0)
-        .map(|(sum, lo, hi, n)| WaterSample {
-            centre: sum / n as f32 + Vec3::splat(0.5),
-            extent: (hi - lo + IVec3::ONE).as_vec3(),
-            share: n as f32 / body.solid as f32,
-        })
-        .collect()
-}
 
 /// Buoyancy and drag acting on one body at the last query (debug / tests).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -859,10 +801,8 @@ impl Physics {
                     collider_cells: collider.cells(),
                     bounds: collider.bounds(),
                     fill: collider.fill,
-                    samples: None,
                     submerged: 0.0,
                     last: WaterForce::default(),
-                    water_rev: None,
                     unbalanced: false,
                     settled: false,
                     pre: (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
@@ -971,8 +911,6 @@ impl Physics {
         rb.set_linvel(b.linvel, true);
         rb.set_angvel(b.angvel, true);
         h.revision = b.revision;
-        h.samples = None;
-        h.water_rev = None;
         true
     }
 
@@ -990,8 +928,6 @@ impl Physics {
             rb.set_linvel(b.linvel, false);
         }
         h.revision = b.revision;
-        h.samples = None;
-        h.water_rev = None;
         true
     }
 
@@ -1070,115 +1006,29 @@ impl Physics {
         h
     }
 
-    /// Buoyancy and drag from the water volume, set as the bodies' user
-    /// force and torque for the next step, with the push of a step in the
-    /// water level across the body. Each sample carries the occupied volume
-    /// of its block. (What the bodies do to the water: [`crate::water::Water::obstruct`].)
-    pub fn apply_water(&mut self, world: &World, water: &mut crate::water::Water, bodies: &[VoxelBody]) -> Vec<WaterForce> {
-        let t = std::time::Instant::now();
+    /// The forces of the water, set as the bodies' user force and torque for
+    /// the next step (what they are: [`crate::water`]).
+    pub fn apply_water(&mut self, water: &crate::water::Water, bodies: &[VoxelBody]) -> Vec<WaterForce> {
         let g = -self.pw.gravity.y;
-        let cm = VOXEL_M;
         let mut out = Vec::with_capacity(bodies.len());
-        let mut heads: crate::fasthash::FastMap<IVec3, f32> = Default::default();
         for b in bodies {
-            let Some(h) = self.handles.get_mut(&b.id) else {
-                out.push(WaterForce::default());
-                continue;
-            };
-            let Some(cols) = self.pw.bodies.get(h.rb).map(|rb| rb.colliders().to_vec()).filter(|c| !c.is_empty()) else {
-                out.push(WaterForce::default());
-                continue;
-            };
-            let rb = &mut self.pw.bodies[h.rb];
-            // cheap exits: no water anywhere near, or asleep with the water around unchanged
-            let (lo, hi) = b.world_aabb();
-            let (wet, rev) = water.region(lo, hi);
-            let jet = water.impacts.get(&b.id).copied();
-            if !wet && jet.is_none() {
-                if h.submerged > 0.0 && rb.is_sleeping() {
-                    rb.wake_up(true);
-                }
-                rb.reset_forces(false);
-                rb.reset_torques(false);
-                h.submerged = 0.0;
-                h.last = WaterForce::default();
-                h.water_rev = None;
-                h.unbalanced = false;
-                out.push(h.last);
+            let wf = water.force_on(b.id).unwrap_or_default();
+            out.push(wf);
+            let Some(h) = self.handles.get_mut(&b.id) else { continue };
+            if wf == h.last && (wf == WaterForce::default() || !h.unbalanced) {
                 continue;
             }
-            if jet.is_none() && rb.is_sleeping() && h.water_rev == Some(rev) && !h.unbalanced {
-                out.push(h.last);
-                continue;
-            }
-            h.water_rev = Some(rev);
+            let Some(cols) = self.pw.bodies.get(h.rb).map(|rb| rb.colliders().to_vec()).filter(|c| !c.is_empty()) else { continue };
             let touching = cols.iter().any(|&col| self.pw.narrow_phase.contact_pairs_with(col).any(|c| c.has_any_active_contact()));
-            let pose = *rb.position();
-            // from the pose, not rb.center_of_mass(): that is only refreshed by a step
-            let com = pose.rotation * (b.mass.com * cm) + pose.translation;
-            let (v, w) = (rb.linvel(), rb.angvel());
-            let vol = b.solid as f32 * cm * cm * cm;
-            let mut wf = WaterForce::default();
-            let mut moment = Vec3::ZERO;
-            // the drag may take a third of the relative speed in a step, no
-            // more: of a light body all of whose volume is in the water
-            let wet = h.submerged.max(0.1 * vol);
-            let most_drag = b.mass.mass_kg / (3.0 * crate::sim::DT as f32 * WATER_DENSITY * wet);
-            let local_up = (pose.rotation.inverse() * Vec3::Y).abs();
-            for sample in h.samples.get_or_insert_with(|| water_samples(b)).iter() {
-                let p = pose.rotation * (sample.centre * cm) + pose.translation;
-                let height = local_up.dot(sample.extent) * cm;
-                // A free stream transfers momentum at its intercepted
-                // surface. It has no static head or displaced-water spring.
-                if water.in_fall(p / cm) {
-                    continue;
-                }
-                let fill = water.submerged(world, p / cm, height);
-                let arm = p - com;
-                // Deeper water on one side than on the other: what a
-                // body holding water back, or met by a surge, is pushed
-                // with. Over the 20 cm the level steps across.
-                let drop = water.head_drop(world, p / cm, &mut heads);
-                if drop != Vec3::ZERO {
-                    let f = drop.clamp_length_max(MAX_HEAD_M) * (WATER_DENSITY * g * sample.share * vol / 0.2);
-                    wf.force += f;
-                    wf.torque += arm.cross(f);
-                }
-                if fill == 0.0 {
-                    continue;
-                }
-                let dv = fill * sample.share * vol;
-                let relative = v + w.cross(arm) - water.current(p / cm);
-                let drag = drag_rate(relative).min(most_drag.max(WATER_DRAG));
-                let mut f = Vec3::Y * (WATER_DENSITY * g * dv) - relative * (drag * WATER_DENSITY * dv);
-                if fill < 1.0 {
-                    // A shallow waterline is a stiff spring: the same vertical
-                    // displacement changes more of a thin plank's buoyancy.
-                    // Damp heave and roll locally, without opposing downstream drift.
-                    let rate = (g / height).sqrt();
-                    f.y -= relative.y * WATER_DENSITY * dv * rate;
-                }
-                wf.force += f;
-                wf.torque += arm.cross(f);
-                wf.submerged += dv;
-                moment += p * dv;
-            }
-            if wf.submerged > 0.0 {
-                wf.centre = moment / wf.submerged;
-                wf.fraction = wf.submerged / vol;
-            }
+            let rb = &mut self.pw.bodies[h.rb];
+            let vol = b.solid as f32 * VOXEL_M.powi(3);
             // A sleeping body wakes when the water around it changed, or when it
             // was put to sleep mid-bob: in water, touching nothing, forces out of
             // balance. (A stone resting on a river bed is touching and may sleep.)
             let weight = b.mass.mass_kg * g;
             let unbalanced = wf.submerged > 0.0 && !touching && (wf.force.y - weight).abs() > 0.02 * weight;
-            let current_changed = (wf.force - h.last.force).with_y(0.0).length() > 0.02 * weight;
-            if let Some(jet) = jet {
-                let (force, torque) = jet.load(b);
-                wf.force += force;
-                wf.torque += torque;
-            }
-            let wake = jet.is_some() || (wf.submerged - h.submerged).abs() > 0.02 * vol || (rb.is_sleeping() && (unbalanced || current_changed));
+            let changed = (wf.force - h.last.force).length() > 0.02 * weight || (wf.torque - h.last.torque).length() > 0.02 * weight * 0.1;
+            let wake = (wf.submerged - h.submerged).abs() > 0.02 * vol || (rb.is_sleeping() && (unbalanced || changed));
             h.unbalanced = unbalanced;
             h.submerged = wf.submerged;
             rb.reset_forces(false);
@@ -1186,12 +1036,7 @@ impl Physics {
             rb.add_force(wf.force, wake);
             rb.add_torque(wf.torque, wake);
             h.last = wf;
-            out.push(wf);
         }
-        self.stats.last_water_us = t.elapsed().as_micros() as u64;
-        self.stats.max_water_us = self.stats.max_water_us.max(self.stats.last_water_us);
-        self.stats.sum_water_us += self.stats.last_water_us;
-        self.stats.water_calls += 1;
         out
     }
 
@@ -1797,6 +1642,7 @@ mod tests {
     use crate::material::ids::*;
     use crate::scene::{block, dm, dmf};
     use crate::sim::{Command, Sim};
+    use crate::water::LITRE;
     use crate::world::EditShape;
     use glam::Quat;
     use std::collections::HashMap;
@@ -2262,7 +2108,7 @@ mod tests {
         }
         let id = sim.bodies[0].id;
         let x = sim.bodies[0].pos.x;
-        let water = sim.water.total;
+        let water = sim.water.all_units(&sim.world);
         for i in 0..55 {
             sim.submit(Command::Row { body: id, throttle: 95, turn: if i > 39 { 70 } else { 0 }, brake: false });
             sim.step();
@@ -2276,7 +2122,7 @@ mod tests {
             sim.step();
         }
         assert!(sim.bodies[0].linvel.x.abs() < speed * 0.25);
-        assert_eq!(water, sim.water.total);
+        assert_eq!(water, sim.water.all_units(&sim.world));
         assert!(sim.water.balanced());
     }
 
@@ -2296,28 +2142,21 @@ mod tests {
         assert!(sim.bodies[0].linvel.x < -0.05);
     }
 
-    #[test]
-    fn drag_is_symmetric_and_bounded_at_entry() {
-        assert_eq!(drag_rate(Vec3::ZERO), WATER_DRAG);
-        assert!(drag_rate(Vec3::X * 4.0) > drag_rate(-Vec3::X));
-        assert_eq!(drag_rate(Vec3::X), drag_rate(-Vec3::X));
-        assert_eq!(drag_rate(Vec3::Y * 100.0), WATER_DRAG + 13.0);
-    }
-
-    /// In still water the horizontal force stays ~0; with a current the
-    /// first noticeable horizontal force points along the flow (+x).
+    /// Still water pushes a board nowhere (its own ripples come back from the
+    /// walls, but add up to nothing); with a current the first noticeable
+    /// horizontal force points along the flow (+x).
     #[test]
     fn current_pushes_along_the_flow() {
         let weight = 6.0 * 2.0 * 6.0 * 0.001 * 600.0 * 9.81;
         let mut still = channel(false, true);
-        let mut max_h: f32 = 0.0;
+        let mut sum = Vec3::ZERO;
         for _ in 0..300 {
             still.step();
-            let f = still.water_forces[0].force;
-            max_h = max_h.max(f.x.hypot(f.z));
+            sum += still.water_forces[0].force;
         }
-        eprintln!("still water: max horizontal force {max_h:.4} N (weight {weight:.1} N)");
-        assert!(max_h < 1e-3 * weight, "still water pushes sideways: {max_h} N");
+        let mean = sum.x.hypot(sum.z) / 300.0;
+        eprintln!("still water: mean horizontal force {mean:.4} N (weight {weight:.1} N)");
+        assert!(mean < 1e-3 * weight, "still water pushes sideways: {mean} N");
 
         let mut flow = channel(true, true);
         let mut first = None;
@@ -2344,32 +2183,32 @@ mod tests {
         w.apply_edit(1 << 41, EditShape::Box { min: room.0, max: dm(92, 14, 56) }, WATER);
         let mut sim = Sim::new(w);
         sim.spawn_body(board(0, dm(6, 2, 6), dmf(36.0, 40.0, 45.0)));
-        let held = sim.water.held();
-        let (mut most, mut launched) = (0, 0);
+        let total = sim.water.all_units(&sim.world);
+        let mut most = 0;
         for _ in 0..240 {
-            let before = sim.water.flights.len();
             sim.step();
             assert!(sim.water.balanced(), "balance at tick {}", sim.tick);
-            assert_eq!(sim.water.held(), held, "tick {}", sim.tick);
+            assert_eq!(sim.water.all_units(&sim.world), total, "tick {}", sim.tick);
             most = most.max(sim.water.airborne());
-            launched += sim.water.flights.len().saturating_sub(before);
         }
-        eprintln!("splash: {launched} jets, at most {most} units ({:.1} L) in the air", most as f32 * 0.008 / 512.0 * 1000.0);
-        assert!(most > 200, "a 2.6 m drop should throw water: {most} units");
-        assert!(sim.water.flights.is_empty(), "all of it has landed");
-        assert_eq!(sim.water.total, held);
+        let litres = most as f32 / LITRE as f32;
+        eprintln!("splash: at most {litres:.1} L in the air");
+        assert!(litres > 3.0, "a 2.6 m drop should throw water: {litres} L");
+        assert_eq!(sim.water.airborne(), 0, "all of it has landed");
     }
+
+    /// Ticks in which the surge runs down the channel, before it comes back
+    /// from the far end.
+    const SURGE: usize = 135;
 
     /// Water held in the channel past `x0` (dm), litres.
     fn water_past(sim: &Sim, x0: i32) -> f32 {
-        let (lo, hi) = (IVec3::new(x0, 8, 40) / 2, IVec3::new(92, 48, 56) / 2); // water cells are 20 cm
-        let all = (lo.z..hi.z).flat_map(|z| (lo.y..hi.y).flat_map(move |y| (lo.x..hi.x).map(move |x| IVec3::new(x, y, z))));
-        all.map(|c| sim.water.vol(c) as f32).sum::<f32>() * 8.0 / 512.0
+        sim.water.units_in(&sim.world, dm(x0, 8, 40), dm(92, 48, 56)) as f32 / LITRE as f32
     }
 
     /// A heavy block across the channel: the surge backs up behind it and
-    /// the step in the level leans on it. A quarter of each face it fills
-    /// stays open (see `Water::obstruct`), so some of it gets past.
+    /// the step in the level leans on it. A part of each face it fills stays
+    /// open (see `water::couple::MOST_SHUT`), so some of it gets past.
     #[test]
     fn a_block_across_the_channel_holds_the_surge_back_and_is_leant_on() {
         let run = |shut: bool| {
@@ -2380,7 +2219,7 @@ mod tests {
             }
             let still = water_past(&sim, 52);
             let mut push = 0f32;
-            for _ in 0..240 {
+            for _ in 0..SURGE {
                 sim.step();
                 push = push.max(sim.water_forces.first().map_or(0.0, |f| f.force.x));
             }
@@ -2388,7 +2227,7 @@ mod tests {
             (push, water_past(&sim, 52) - still)
         };
         let ((_, open), (push, shut)) = (run(false), run(true));
-        eprintln!("litres of the surge past the block after 4 s: open {open}, shut {shut}, push {push} N");
+        eprintln!("litres of the surge past the block: open {open}, shut {shut}, push {push} N");
         assert!(shut < 0.8 * open, "less water got past: {shut} of {open} L");
         assert!(push > 150.0, "the held water leans on it: {push} N");
     }
@@ -2401,18 +2240,19 @@ mod tests {
         let size = dm(17, 17, 12);
         let mut cells = block(size, PLANKS);
         cells.retain(|c| [c.0.x, c.0.y].iter().any(|&v| (7 * RES..10 * RES).contains(&v)));
-        // axle 0.8 m over the still water, a cell from the wall at z = 39
-        sim.spawn_body(VoxelBody::from_local(0, dm(17, 17, 12), &cells, dmf(52.0, 14.0, 41.0), Quat::IDENTITY));
+        // axle 1.2 m over the still water, over the surge too, a cell from
+        // the wall at z = 39
+        sim.spawn_body(VoxelBody::from_local(0, dm(17, 17, 12), &cells, dmf(52.0, 18.0, 41.0), Quat::IDENTITY));
         sim.submit(Command::Join {
             kind: crate::joint::JointKind::Hinge as u8,
-            a: dmf(60.5, 22.5, 39.5),
-            b: dmf(60.5, 22.5, 41.5),
+            a: dmf(60.5, 26.5, 39.5),
+            b: dmf(60.5, 26.5, 41.5),
             length: 0.0,
             axis: Vec3::Z,
             strength: 0.0,
         });
         let (mut turned, mut last) = (0f32, 0f32);
-        for _ in 0..600 {
+        for _ in 0..SURGE {
             sim.step();
             let arm = sim.bodies[0].rot * Vec3::X;
             let angle = arm.y.atan2(arm.x);
@@ -2424,7 +2264,7 @@ mod tests {
         assert_eq!(sim.joints.len(), 1, "the axle holds");
         let hub = sim.bodies[0].to_world(dmf(8.5, 8.5, 0.5));
         eprintln!("wheel in the stream: turned {:.0} degrees, hub at {hub}", turned.to_degrees());
-        assert!(hub.distance(dmf(60.5, 22.5, 41.5)) < 1.5 * RES as f32, "on its axle: {hub}");
+        assert!(hub.distance(dmf(60.5, 26.5, 41.5)) < 1.5 * RES as f32, "on its axle: {hub}");
         assert!(turned > std::f32::consts::FRAC_PI_6, "turned with the water: {} degrees", turned.to_degrees());
     }
 
@@ -2435,7 +2275,7 @@ mod tests {
         let run = |surge: bool| {
             let mut sim = channel(surge, false);
             let mut pl = crate::player::Player::new(dmf(44.0, 8.0, 48.0));
-            for _ in 0..360 {
+            for _ in 0..SURGE {
                 sim.player_step(&mut pl, Vec3::ZERO, false, dt);
                 sim.step();
             }

@@ -232,8 +232,12 @@ impl Reflect {
             compute,
             &[PARAMS, INDEX, POOL, HDR_OUT, DEPTH, PICTURE, LOOK_NOISE, LOOK_SAMPLER, SUN_MAP, SUN_JOBS, LIGHTS, LIGHT_GRID, LEVELS, NEAR_LAND, Z, SUN_GLASS],
         );
-        let map_slots =
-            Slots::new(device, "sun map", compute, &[PARAMS, INDEX, POOL, PALETTE, BODIES, SUN_MAP_OUT, SUN_JOBS, LEVELS, NEAR_LAND, SUN_GLASS_OUT]);
+        let map_slots = Slots::new(
+            device,
+            "sun map",
+            compute,
+            &[PARAMS, INDEX, POOL, PALETTE, BODIES, SUN_MAP_OUT, SUN_JOBS, LEVELS, NEAR_LAND, SUN_GLASS_OUT, LOOK_NOISE, LOOK_SAMPLER],
+        );
         let (copy, copy_view) = Self::source(device, size);
         Self {
             pipeline: compute_pipeline(device, &slots.pipeline_layout(device, &[fire]), module, "reflect_ssr"),

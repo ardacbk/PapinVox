@@ -540,8 +540,8 @@ impl Engine {
             }
         } else if self.menu.tool == Tool::Water && self.held.is_none() {
             if let Some(at) = self.pump_target() {
-                let side = 2 * papinvox_core::RES;
-                let lo = papinvox_core::water::wcell(at) * side;
+                let side = papinvox_core::RES;
+                let lo = at.div_euclid(IVec3::splat(side)) * side;
                 self.outline_box(lo, lo + IVec3::splat(side), if self.draining() { GOLD } else { MINT });
             }
         } else if self.menu.tool == Tool::Stamp && self.held.is_none() {

@@ -409,6 +409,7 @@ impl Gfx {
             r.upload_near(&self.queue, near, LOD_UPLOAD_BYTES);
         }
         r.set_near_lights(engine.near());
+        r.set_currents(&self.queue, &engine.effects.chart);
         let poses = engine.render_poses(alpha);
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);
         r.emit(&engine.effects.emitters);

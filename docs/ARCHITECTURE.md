@@ -92,40 +92,39 @@ tick it applies in. One tick runs, in order:
    `Command::Object` takes a whole object out at once (`object.rs`: the
    touching cells of one family, such as a flower or a log), as a body or
    removed.
-3. **Water** (`water.rs`, `water/cascade.rs`). A 20 cm volume cell has
-   eight 10 cm subcells. Solid planes on the fine grid also seal faces.
-   Each unit is 1/64 of a litre. Gravity advances water from the bottom
-   up at 30 Hz, reusing the space that the downstream parcel just freed.
-   Free streams carry vertical momentum. Each column of occupied world
-   voxels in the stream tests the first moving face it reaches and
-   transfers a share of the parcel's impulse there. The same mask of open voxels allocates the visible water and the
-   incident mass at a partial opening. Submerged cells exchange
-   buoyancy and drag with the surrounding current.
-   `Command::Pump` adds or removes water at a port. `Command::Transfer`
-   moves only the volume available at both ports in one operation.
-   The outlet layer limits the delivery head. Airborne water remains in
-   the volume balance until it lands in a reachable cell.
-   A four-litre spray samples a 10 cm disk on the
-   solid grid. The axial parcel and opposite pairs carry the full
-   volume. Each follows its own arc, cools the face it reaches and
-   delivers only its share of momentum. If the expected surface moves,
-   the jet keeps flying. A splash returns to the volume grid at launch
-   height, keeping the mass it borrowed inside the simulated region.
-   Water with nothing under it leaves the grid as
-   parcels of at most eight per cell. Each has its own velocity: the
-   way the water ran, at the speed the head over the outlet gives it. On a body a
-   parcel takes the velocity of the face it meets, runs off or comes
-   back, and the body gets the momentum the parcel lost. A parcel
-   settles on a floor that holds water, spreads once on hard ground
-   and throws a quarter of itself up out of deep water. The level in
-   a vessel follows in two sideways passes a step. Water pushed into
-   a full cell under an open column lifts the top of that column, no
-   higher than the level it is pushed from, and a cell gives up to
-   half of itself through a face. Open water is written with the
-   height of each fine column read off the levels at the corners of
-   its cell, so a surface slopes instead of stepping, and water lying
-   on a floor spreads no thinner than one row. `spin::slices` cuts the passes of a
-   tick to what 2048 awake bodies need in all.
+3. **Water** (`water.rs`, `water/`). The openings of the land make a net:
+   a node for each upright span of a 10 cm column, an edge for each
+   opening between two (`ground.rs`, `net.rs`). A wall one cell thick
+   holds water wherever it stands. The shallow-water equations run on
+   the net at 60 Hz (`flow.rs`): every edge has a speed, pushed by the
+   difference in level, carried along by the momentum that comes in and
+   held back by the bed. Whole units move, 1/131 072 of a litre each
+   (`LITRE`), so the volume adds up to the last one. Water that pours
+   over a lip is a sheet on one ballistic path with a queue of what is
+   on each tick of it (`fall.rs`): a tick costs one step of the queue
+   however tall the fall is. What stands in the path meets the water
+   there, and a sheet cut off from its lip falls on its own old way.
+   Drops are what leaves by itself: jets, splashes, what runs off a body.
+   A body is felt in 10 cm blocks made from its brick masks
+   (`couple.rs`). It is lifted by what of it is under the surface and
+   takes up room there. Across the current a block holds the water back
+   by how much of the opening it covers, and the body gets exactly the
+   momentum the water loses, so a wheel loads the stream that turns it.
+   Buckets and tubs carry water in 5 cm pockets of the body's own frame,
+   by weight, and let it go over their rims (`hold.rs`).
+   Natural water that nothing touches is not in the net and costs
+   nothing. `River` (`river.rs`) gives it a current from a stream
+   function, so what runs into a column runs out of it to the unit, and
+   natural falls go on while asleep. Where something touches it the net
+   takes it over in its present state, with the untouched river as the
+   edge, and lets go once it runs as it was made to.
+   Water is written into the world as cells: `ids::WATER` standing,
+   `ids::WATERFALL` the clear body of a fall and `ids::WHITEWATER` the
+   beaten water round it (`show.rs`). `chart.rs` gives the renderer the
+   speed and froth of the surface round the eye.
+   `Command::Pump` adds or removes water at a port, `Command::Transfer`
+   moves only the volume available at both ports, the outlet's layer
+   limiting the head, and `Command::SprayWater` throws a jet.
 4. **Rigid bodies** (`physics.rs`, `body.rs`). Loose parts are voxel bodies
    simulated with Rapier (enhanced determinism). A piece whose
    cells fill a few boxes collides as those boxes, as thin as they are.

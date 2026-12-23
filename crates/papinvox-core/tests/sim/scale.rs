@@ -11,7 +11,7 @@ fn pump_outlet_handles_every_floor_alignment_and_stops_at_a_thin_lid() {
     use papinvox_core::{
         glam::IVec3,
         material::ids::STONE,
-        water::{pump_outlet, Water},
+        water::{pump_outlet, Water, PART},
         world::World,
     };
     for y in 16..32 {
@@ -19,15 +19,18 @@ fn pump_outlet_handles_every_floor_alignment_and_stops_at_a_thin_lid() {
         world.fill_box(IVec3::ZERO, IVec3::new(32, y + 1, 32), STONE);
         let floor = IVec3::new(16, y, 16);
         let nozzle = pump_outlet(&world, floor, IVec3::Y).unwrap();
-        assert!(nozzle.y > y && nozzle.y <= y + R);
+        assert_eq!(nozzle.y, y + 1);
         let mut water = Water::from_world(&world);
-        assert!(water.pump(&world, nozzle, false) > 0);
+        assert!(water.pump(&world, nozzle, false, 8) > 0);
         assert!(water.balanced());
-        if y == 28 {
-            assert_eq!(nozzle.y, 32);
-            world.fill_box(IVec3::new(0, 32, 0), IVec3::new(32, 33, 32), STONE);
-            assert_eq!(pump_outlet(&world, floor, IVec3::Y), None);
-        }
+        // a lid two cells over the floor: no more goes in than fits under it
+        world.fill_box(IVec3::new(0, y + 3, 0), IVec3::new(32, y + 4, 32), STONE);
+        let mut water = Water::from_world(&world);
+        let room = 32 * 32 * 2 * i64::from(PART);
+        assert_eq!(water.pump(&world, nozzle, false, 1000), room, "floor at {y}");
+        // and one that lies on it leaves no place for the nozzle
+        world.fill_box(IVec3::new(0, y + 1, 0), IVec3::new(32, y + 3, 32), STONE);
+        assert_eq!(pump_outlet(&world, floor, IVec3::Y), None);
     }
 }
 
@@ -271,7 +274,7 @@ fn a_lake_loaded_round_the_player_is_at_rest() {
     let mut sim = Sim::new(generate_world(&p));
     sim.set_terrain(&p);
     sim.submit(Command::Focus { at: vale_landing(&p) });
-    let box_water = sim.water.total;
+    let box_water = sim.water.all_units(&sim.world);
     let (mut moved, mut awake) = (0, 0);
     for tick in 0..240 {
         sim.step();
@@ -280,7 +283,8 @@ fn a_lake_loaded_round_the_player_is_at_rest() {
             awake = awake.max(sim.water.active_count());
         }
     }
-    assert!(sim.water.total > box_water + box_water / 20, "water came in with the land: {} to {}", box_water, sim.water.total);
+    let now = sim.water.all_units(&sim.world);
+    assert!(now > box_water + box_water / 20, "water came in with the land: {box_water} to {now}");
     assert!(sim.water.balanced());
     assert_eq!((moved, awake), (0, 0), "units moved, cells awake two seconds on");
 }

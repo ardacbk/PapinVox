@@ -159,6 +159,59 @@ impl PackedBrick {
         std::array::from_fn(|z| w[2 * z] as u64 | (w[2 * z + 1] as u64) << 32)
     }
 
+    /// Cells whose material passes `test`, as in [`Self::mask`] (air never
+    /// does).
+    pub(crate) fn mask_where(&self, test: &dyn Fn(MaterialId) -> bool) -> [u64; 8] {
+        /// Every second bit of a word, side by side.
+        fn even(w: u32) -> u32 {
+            let mut w = w & 0x5555_5555;
+            w = (w | w >> 1) & 0x3333_3333;
+            w = (w | w >> 2) & 0x0F0F_0F0F;
+            w = (w | w >> 4) & 0x00FF_00FF;
+            (w | w >> 8) & 0xFFFF
+        }
+        let filled = self.mask();
+        let w = &self.words;
+        let hdr = w[HEADER_WORD];
+        let b = (hdr & 0xFF) as usize;
+        let Some(palette) = self.palette() else {
+            return crate::field::hew::bits_of(&self.unpack(), &|m| m != AIR && test(m));
+        };
+        let passes = palette.enumerate().fold([0u64; 4], |mut out, (k, m)| {
+            out[k >> 6] |= u64::from(test(m)) << (k & 63);
+            out
+        });
+        let n = ((hdr >> 8) & 0x1FF) as usize;
+        if passes == [0; 4] {
+            return [0; 8];
+        }
+        if passes.iter().map(|p| p.count_ones()).sum::<u32>() as usize == n {
+            return filled;
+        }
+        let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
+        let idx = &w[base + n.div_ceil(2)..];
+        let of = |k: usize| -> u32 {
+            // the 32 cells from the 32 k-th on
+            match b {
+                1 => (if passes[0] & 1 != 0 { !idx[k] } else { 0 }) | if passes[0] & 2 != 0 { idx[k] } else { 0 },
+                2 => {
+                    let plane = |s: u32| even(idx[2 * k] >> s) | even(idx[2 * k + 1] >> s) << 16;
+                    let (lo, hi) = (plane(0), plane(1));
+                    (0..4).filter(|j| passes[0] >> j & 1 != 0).fold(0, |out, j| out | (if j & 1 != 0 { lo } else { !lo }) & if j & 2 != 0 { hi } else { !hi })
+                }
+                _ => {
+                    let per = 32 / b;
+                    let low = (1u32 << b) - 1;
+                    (0..32).fold(0, |out, i| {
+                        let j = (idx[b * k + i / per] >> (i % per * b) & low) as usize;
+                        out | ((passes[j >> 6] >> (j & 63)) as u32 & 1) << i
+                    })
+                }
+            }
+        };
+        std::array::from_fn(|z| filled[z] & (u64::from(of(2 * z)) | u64::from(of(2 * z + 1)) << 32))
+    }
+
     /// The materials in the brick besides air (None in raw mode).
     pub(crate) fn palette(&self) -> Option<impl Iterator<Item = MaterialId> + '_> {
         let w = &self.words;
@@ -170,17 +223,17 @@ impl PackedBrick {
 
     /// Number of ray-blocking cells (not air, not water).
     pub fn solid_count(words: &[u32]) -> u32 {
+        use crate::material::{is_water, WATERS};
         let hdr = words[HEADER_WORD];
         let filled = if hdr & FULL_BIT != 0 { CELLS_PER_BRICK as u32 } else { words[MASK_START..MASK_START + MASK_WORDS].iter().map(|w| w.count_ones()).sum() };
-        let water = crate::material::ids::WATER;
-        if !may_contain(words, water) {
+        if !WATERS.into_iter().any(|m| may_contain(words, m)) {
             return filled;
         }
         // With one palette entry every occupied cell is water.
         if hdr & 0xFF == 0 {
             return 0;
         }
-        filled - (0..CELLS_PER_BRICK).filter(|&i| decode(words, i) == water).count() as u32
+        filled - (0..CELLS_PER_BRICK).filter(|&i| is_water(decode(words, i))).count() as u32
     }
 
     /// A copy of the record with its density in the header (see [`DENSITY_SHIFT`]).
@@ -245,6 +298,10 @@ mod tests {
     fn roundtrip(d: &[MaterialId; CELLS_PER_BRICK]) {
         if let Packed::Mixed(p) = PackedBrick::pack(d) {
             assert_eq!(&*p.unpack(), d, "unpack");
+            for k in 2..5 {
+                let test = |m: MaterialId| m % k == 1;
+                assert_eq!(p.mask_where(&test), crate::field::hew::bits_of(d, &|m| m != AIR && test(m)), "every {k}th");
+            }
         }
         match PackedBrick::pack(d) {
             Packed::Empty => assert!(d.iter().all(|&m| m == AIR)),

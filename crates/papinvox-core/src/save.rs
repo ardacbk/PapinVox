@@ -20,9 +20,8 @@
 //! world revision, next body id, run options
 //! applied op ids, pending commands, command log (replay text)
 //! changed chunks: coord, revision, 64 bricks (empty / uniform / packed words)
-//! water: totals, run-length coded volumes per water chunk, active and
-//!        display sets, persistent face flux, last-step flow, falling
-//!        speeds, parcels in flight
+//! water: its books, the columns that hold water of their own with their
+//!        levels, the speeds between them, water in the air and in bodies
 //! bodies: id, dims, run-length coded cells, revision, poses, velocities,
 //!         sleep, the fall of a tree
 //! burning blocks, burning blocks of bodies
@@ -46,7 +45,6 @@ use crate::replay::{parse_replay, write_replay};
 use crate::sim::{Sim, SupportRecord};
 use crate::stream::Columns;
 use crate::support::fell::Felled;
-use crate::water::{Flight, WChunk, Water};
 use crate::world::{Brick, Chunk, MaterialId, World, AIR, BRICKS_PER_CHUNK};
 use crate::VOXEL_M;
 use glam::{IVec3, Quat, Vec3};
@@ -55,76 +53,76 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 19;
+pub const FORMAT_VERSION: u32 = 20;
 
 // ---------------------------------------------------------------------------
 // byte writer / reader
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct Out(Vec<u8>);
+pub(crate) struct Out(Vec<u8>);
 
 impl Out {
-    fn u8(&mut self, v: u8) {
+    pub(crate) fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
-    fn u16(&mut self, v: u16) {
+    pub(crate) fn u16(&mut self, v: u16) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn u32(&mut self, v: u32) {
+    pub(crate) fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn i32(&mut self, v: i32) {
+    pub(crate) fn i32(&mut self, v: i32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn i64(&mut self, v: i64) {
+    pub(crate) fn i64(&mut self, v: i64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn f32(&mut self, v: f32) {
+    pub(crate) fn f32(&mut self, v: f32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn bool(&mut self, v: bool) {
+    pub(crate) fn bool(&mut self, v: bool) {
         self.u8(v as u8);
     }
-    fn option<T>(&mut self, v: Option<T>, put: impl FnOnce(&mut Self, T)) {
+    pub(crate) fn option<T>(&mut self, v: Option<T>, put: impl FnOnce(&mut Self, T)) {
         self.bool(v.is_some());
         if let Some(v) = v {
             put(self, v);
         }
     }
-    fn list<T>(&mut self, items: &[T], mut put: impl FnMut(&mut Self, &T)) {
+    pub(crate) fn list<T>(&mut self, items: &[T], mut put: impl FnMut(&mut Self, &T)) {
         self.len(items.len());
         for item in items {
             put(self, item);
         }
     }
-    fn len(&mut self, n: usize) {
+    pub(crate) fn len(&mut self, n: usize) {
         self.u32(u32::try_from(n).expect("checkpoint section too large"));
     }
-    fn ivec(&mut self, v: IVec3) {
+    pub(crate) fn ivec(&mut self, v: IVec3) {
         self.i32(v.x);
         self.i32(v.y);
         self.i32(v.z);
     }
-    fn vec3(&mut self, v: Vec3) {
+    pub(crate) fn vec3(&mut self, v: Vec3) {
         self.f32(v.x);
         self.f32(v.y);
         self.f32(v.z);
     }
-    fn quat(&mut self, q: Quat) {
+    pub(crate) fn quat(&mut self, q: Quat) {
         for v in [q.x, q.y, q.z, q.w] {
             self.f32(v);
         }
     }
-    fn str(&mut self, s: &str) {
+    pub(crate) fn str(&mut self, s: &str) {
         self.len(s.len());
         self.0.extend_from_slice(s.as_bytes());
     }
     /// Run-length coded u16 values: (count u32, value u16) pairs.
-    fn rle(&mut self, vals: &[u16]) {
+    pub(crate) fn rle(&mut self, vals: &[u16]) {
         let mut runs: Vec<(u32, u16)> = vec![];
         for &v in vals {
             match runs.last_mut() {
@@ -140,60 +138,60 @@ impl Out {
     }
 }
 
-struct In<'a> {
+pub(crate) struct In<'a> {
     b: &'a [u8],
     at: usize,
 }
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
 impl<'a> In<'a> {
-    fn take(&mut self, n: usize) -> R<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> R<&'a [u8]> {
         let end = self.at.checked_add(n).filter(|&e| e <= self.b.len()).ok_or("save is shorter than expected")?;
         let s = &self.b[self.at..end];
         self.at = end;
         Ok(s)
     }
-    fn arr<const N: usize>(&mut self) -> R<[u8; N]> {
+    pub(crate) fn arr<const N: usize>(&mut self) -> R<[u8; N]> {
         Ok(self.take(N)?.try_into().unwrap())
     }
-    fn u8(&mut self) -> R<u8> {
+    pub(crate) fn u8(&mut self) -> R<u8> {
         Ok(self.take(1)?[0])
     }
-    fn u16(&mut self) -> R<u16> {
+    pub(crate) fn u16(&mut self) -> R<u16> {
         Ok(u16::from_le_bytes(self.arr()?))
     }
-    fn u32(&mut self) -> R<u32> {
+    pub(crate) fn u32(&mut self) -> R<u32> {
         Ok(u32::from_le_bytes(self.arr()?))
     }
-    fn i32(&mut self) -> R<i32> {
+    pub(crate) fn i32(&mut self) -> R<i32> {
         Ok(i32::from_le_bytes(self.arr()?))
     }
-    fn u64(&mut self) -> R<u64> {
+    pub(crate) fn u64(&mut self) -> R<u64> {
         Ok(u64::from_le_bytes(self.arr()?))
     }
-    fn i64(&mut self) -> R<i64> {
+    pub(crate) fn i64(&mut self) -> R<i64> {
         Ok(i64::from_le_bytes(self.arr()?))
     }
-    fn f32(&mut self) -> R<f32> {
+    pub(crate) fn f32(&mut self) -> R<f32> {
         Ok(f32::from_le_bytes(self.arr()?))
     }
-    fn bool(&mut self) -> R<bool> {
+    pub(crate) fn bool(&mut self) -> R<bool> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
             _ => Err("corrupt flag in save".into()),
         }
     }
-    fn option<T>(&mut self, get: impl FnOnce(&mut Self) -> R<T>) -> R<Option<T>> {
+    pub(crate) fn option<T>(&mut self, get: impl FnOnce(&mut Self) -> R<T>) -> R<Option<T>> {
         self.bool()?.then(|| get(self)).transpose()
     }
     /// A list whose items take at least `min_item` bytes each.
-    fn list<T>(&mut self, min_item: usize, mut get: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
+    pub(crate) fn list<T>(&mut self, min_item: usize, mut get: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
         (0..self.len(min_item)?).map(|_| get(self)).collect()
     }
     /// A version number that has to be this build's.
-    fn version(&mut self, of: &str, ours: u32) -> R<()> {
+    pub(crate) fn version(&mut self, of: &str, ours: u32) -> R<()> {
         let v = self.u32()?;
         if v != ours {
             return Err(format!("unsupported save: {of} v{v}, this build has v{ours}; the file was not changed"));
@@ -201,27 +199,27 @@ impl<'a> In<'a> {
         Ok(())
     }
     /// A count, sanity-checked against the bytes left (each item ≥ `min_item` bytes).
-    fn len(&mut self, min_item: usize) -> R<usize> {
+    pub(crate) fn len(&mut self, min_item: usize) -> R<usize> {
         let n = self.u32()? as usize;
         if n.saturating_mul(min_item.max(1)) > self.b.len() - self.at {
             return Err("corrupt length in save".into());
         }
         Ok(n)
     }
-    fn ivec(&mut self) -> R<IVec3> {
+    pub(crate) fn ivec(&mut self) -> R<IVec3> {
         Ok(IVec3::new(self.i32()?, self.i32()?, self.i32()?))
     }
-    fn vec3(&mut self) -> R<Vec3> {
+    pub(crate) fn vec3(&mut self) -> R<Vec3> {
         Ok(Vec3::new(self.f32()?, self.f32()?, self.f32()?))
     }
-    fn quat(&mut self) -> R<Quat> {
+    pub(crate) fn quat(&mut self) -> R<Quat> {
         Ok(Quat::from_xyzw(self.f32()?, self.f32()?, self.f32()?, self.f32()?))
     }
-    fn str(&mut self) -> R<String> {
+    pub(crate) fn str(&mut self) -> R<String> {
         let n = self.len(1)?;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "corrupt text in save".into())
     }
-    fn rle(&mut self, expect: usize) -> R<Vec<u16>> {
+    pub(crate) fn rle(&mut self, expect: usize) -> R<Vec<u16>> {
         let runs = self.len(6)?;
         let mut out = Vec::with_capacity(expect);
         for _ in 0..runs {
@@ -387,7 +385,7 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         o.ivec(c);
         put_chunk(o, &sim.world.chunks[&c]);
     });
-    put_water(&mut o, &sim.water);
+    crate::water::put(&mut o, &sim.water);
     o.list(&sim.bodies, put_body);
     o.list(&sim.fire.blocks(), |o, &(b, out)| {
         o.ivec(b);
@@ -487,85 +485,6 @@ fn get_header(i: &mut In) -> R<(GenParams, u64, Vec<u8>)> {
     }
     let n = i.len(1)?;
     Ok((p, tick, i.take(n)?.to_vec()))
-}
-
-fn put_water(o: &mut Out, w: &Water) {
-    for v in [w.total, w.initial, w.sources, w.sinks] {
-        o.i64(v);
-    }
-    let chunks = sorted(w.chunks.iter().filter(|(_, ch)| ch.wet > 0).map(|(c, _)| c.to_array()));
-    o.list(&chunks, |o, &c| {
-        let c = IVec3::from_array(c);
-        o.ivec(c);
-        o.rle(&w.chunks[&c].vol);
-    });
-    for set in [&w.active, &w.render_dirty] {
-        let cells: Vec<_> = set.iter().collect();
-        o.list(&cells, |o, &&(x, y, z)| o.ivec(IVec3::new(x, y, z)));
-    }
-    o.list(&w.pipes, |o, &((x, y, z, a), v)| {
-        o.ivec(IVec3::new(x, y, z));
-        o.u8(a);
-        o.i32(v);
-    });
-    let flow = sorted(w.flow.iter().map(|(c, f)| (c.to_array(), f.to_array())));
-    o.list(&flow, |o, &(c, f)| {
-        o.ivec(IVec3::from_array(c));
-        o.ivec(IVec3::from_array(f));
-    });
-    let falling = sorted(w.down.iter().map(|(c, &speed)| (c.to_array(), speed)));
-    o.list(&falling, |o, &(c, speed)| {
-        o.ivec(IVec3::from_array(c));
-        o.u16(speed);
-    });
-    o.list(&w.flights, |o, f| {
-        o.u16(f.units);
-        o.vec3(f.from);
-        o.vec3(f.vel);
-        o.u64(f.launch);
-        o.u64(f.land);
-        o.ivec(f.src);
-        o.ivec(f.to);
-    });
-}
-
-fn get_water(i: &mut In) -> R<Water> {
-    let mut w = Water::new();
-    for v in [&mut w.total, &mut w.initial, &mut w.sources, &mut w.sinks] {
-        *v = i.i64()?;
-    }
-    for _ in 0..i.len(12 + 4)? {
-        let c = i.ivec()?;
-        let mut ch = WChunk::new();
-        ch.vol = i.rle(ch.vol.len())?;
-        ch.wet = ch.vol.iter().filter(|&&v| v > 0).count() as u32;
-        ch.rev = 1;
-        w.chunks.insert(c, ch);
-    }
-    for set in [&mut w.active, &mut w.render_dirty] {
-        *set = i.list(12, In::ivec)?.into_iter().map(|c| (c.x, c.y, c.z)).collect();
-    }
-    w.pipes = i.list(17, |i| {
-        let (c, a) = (i.ivec()?, i.u8()?);
-        Ok(((c.x, c.y, c.z, a), i.i32()?))
-    })?;
-    if w.pipes.iter().any(|p| p.0 .3 > 1) || !w.pipes.windows(2).all(|p| p[0].0 < p[1].0) {
-        return Err("corrupt water flow in save".into());
-    }
-    w.flow = i.list(24, |i| Ok((i.ivec()?, i.ivec()?)))?.into_iter().collect();
-    for (c, speed) in i.list(14, |i| Ok((i.ivec()?, i.u16()?)))? {
-        if speed == 0 || speed > crate::water::MAX_FALL_SPEED || w.vol(c) == 0 || w.down.insert(c, speed).is_some() {
-            return Err("invalid falling water in save".into());
-        }
-    }
-    w.flights =
-        i.list(66, |i| Ok(Flight { units: i.u16()?, from: i.vec3()?, vel: i.vec3()?, launch: i.u64()?, land: i.u64()?, src: i.ivec()?, to: i.ivec()? }))?;
-    w.rev = 1;
-    let sum: i64 = w.chunks.values().flat_map(|c| c.vol.iter()).map(|&v| v as i64).sum();
-    if sum != w.total {
-        return Err(format!("water volume in save does not add up ({sum} ≠ {})", w.total));
-    }
-    Ok(w)
 }
 
 fn put_body(o: &mut Out, b: &VoxelBody) {
@@ -772,7 +691,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         }
     }
     lap("changed chunks");
-    let water = get_water(&mut i)?;
+    let water = crate::water::get(&mut i)?;
     let mut bodies = i.list(8, |i| get_body(i, tick))?;
     bodies.sort_by_key(|b| b.id);
     let mut fire = crate::fire::Fire::from_blocks(i.list(20, |i| Ok((i.ivec()?, i.u64()?)))?);
@@ -1089,7 +1008,7 @@ mod tests {
         );
         assert_eq!(back.digest(), sim.digest());
         assert_eq!(back.world.material_counts(), sim.world.material_counts());
-        assert_eq!(back.water.total, sim.water.total);
+        assert_eq!(back.water.total(), sim.water.total());
         assert_eq!(back.bodies.len(), sim.bodies.len());
         assert_eq!(back.queue.len(), 1, "the queued edit is kept");
         assert_eq!(back.log, sim.log);
@@ -1108,7 +1027,7 @@ mod tests {
             a.submit_timed(c);
         }
         for _ in 0..101 {
-            a.step(); // odd tick: the next one is a water step
+            a.step();
         }
         let (mut b, _) = read_checkpoint(&write_checkpoint(&a, &p)).unwrap();
         for t in 0..400 {
@@ -1119,7 +1038,7 @@ mod tests {
             }
         }
         assert_eq!(a.digest(), b.digest());
-        assert_eq!(a.water.total, b.water.total);
+        assert_eq!(a.water.total(), b.water.total());
     }
 
     /// Save while a body moves and water flows; after 300 more
@@ -1157,7 +1076,7 @@ mod tests {
                 assert_eq!(x.id, y.id);
             }
             assert_eq!(a.world.content_hash(), b.world.content_hash());
-            assert_eq!(a.water.total, b.water.total);
+            assert_eq!(a.water.total(), b.water.total());
         }
     }
 

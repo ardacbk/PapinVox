@@ -120,6 +120,22 @@ impl BodyCells {
         }
     }
 
+    /// Every brick with cells in it, by its place among the bricks: the
+    /// cells that are not air, one word per layer z with bit x + 8 y.
+    pub fn masks(&self) -> impl Iterator<Item = (IVec3, [u64; B as usize])> + '_ {
+        let nb = self.nb;
+        self.slots.iter().enumerate().filter(|(_, &k)| k != 0).filter_map(move |(i, &k)| {
+            let cells = &self.bricks[k as usize - 1];
+            // (most of a big piece is full)
+            let bits = match cells.iter().map(|&m| u16::from(m == AIR)).sum() {
+                0u16 => [u64::MAX; B as usize],
+                _ => std::array::from_fn(|z| cells[z * 64..z * 64 + 64].iter().enumerate().fold(0, |w, (k, &m)| w | u64::from(m != AIR) << k)),
+            };
+            let i = i as i32;
+            (bits != [0; B as usize]).then(|| (IVec3::new(i % nb.x, i / nb.x % nb.y, i / nb.x / nb.y), bits))
+        })
+    }
+
     /// Does row (y, z) hold any stored brick? (False: it is all air.)
     pub fn row_stored(&self, y: i32, z: i32) -> bool {
         let at = (self.nb.x * (y / B + self.nb.y * (z / B))) as usize;
@@ -258,6 +274,12 @@ mod tests {
         let mut yzx = solid.clone();
         yzx.sort_by_key(|(c, _)| (c.y, c.z, c.x));
         assert_eq!(g.solid_yzx().collect::<Vec<_>>(), yzx);
+        let mut masked: Vec<IVec3> = vec![];
+        for (b, bits) in g.masks() {
+            masked.extend((0..512).filter(|i| bits[i / 64] >> (i % 64) & 1 != 0).map(|i| b * B + IVec3::new(i as i32 % 8, i as i32 / 8 % 8, i as i32 / 64)));
+        }
+        masked.sort_by_key(|c| (c.y, c.z, c.x));
+        assert!(masked.iter().eq(yzx.iter().map(|(c, _)| c)));
         assert!(BodyCells::new(IVec3::splat(40)).bytes() < 1024);
     }
 }

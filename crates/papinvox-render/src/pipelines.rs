@@ -98,6 +98,7 @@ impl Trace {
                 BODIES,
                 DEPTH_OUT,
                 RIPPLES,
+                CURRENTS,
                 LOOK_PARAMS,
                 LOOK_NOISE,
                 LOOK_LUT,

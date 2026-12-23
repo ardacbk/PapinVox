@@ -37,6 +37,7 @@ pub struct Renderer {
     /// Effects time for [`Renderer::simulate_effects`].
     pub(crate) fx_clock: f32,
     pub(crate) ripples: Ripples,
+    pub(crate) currents: Currents,
     pub(crate) taa: Taa,
     pub(crate) bloom: bloom::Bloom,
     pub(crate) glow: bloom::Chain,
@@ -162,6 +163,7 @@ impl Renderer {
             effects,
             fx_clock: 0.0,
             ripples: Ripples::new(device),
+            currents: Currents::new(device),
             taa,
             bloom,
             glow,
@@ -233,6 +235,7 @@ impl Renderer {
                 (Z, &screen.z),
                 (EFFECTS_DEPTH, &screen.zbuf),
                 (RIPPLES, &self.ripples.a_view),
+                (CURRENTS, &self.currents.view),
                 (LOOK_NOISE, &look.noise_view),
                 (LOOK_LUT, &look.lut_view),
             ])
@@ -544,6 +547,11 @@ impl Renderer {
         let o = self.grid_origin_cells.as_vec3();
         let local: Vec<_> = impacts.iter().map(|&[x, z, radius, strength]| [x - o.x, z - o.z, radius, strength]).collect();
         self.ripples.encode(enc, queue, center - o, dt, &local);
+    }
+
+    /// Show what the surface of the water does round the eye.
+    pub fn set_currents(&mut self, queue: &wgpu::Queue, chart: &papinvox_core::water::Chart) {
+        self.currents.write(queue, chart);
     }
 
     /// Read GPU times without waiting for the GPU (a window's frames): each

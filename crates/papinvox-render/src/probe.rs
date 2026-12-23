@@ -72,8 +72,14 @@ fn run_probe(
     let params = Params { grid_dims: [grid.dims.x, grid.dims.y, grid.dims.z, max_steps], misc: [0, 0, 0, n_bodies], ..Default::default() };
     let looks = crate::looks::compile(crate::looks::DEFAULT_LOOKS, &crate::material_keys()).expect("shipped recipes");
     let src = crate::trace_source(&looks);
+    let look = crate::palette::LookRes::new(device, queue, looks);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("probe"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
-    let slots = Slots::new(device, "probe", wgpu::ShaderStages::COMPUTE, &[PARAMS, INDEX, POOL, PALETTE, RAYS, PROBED, BODIES, LEVELS, NEAR_LAND]);
+    let slots = Slots::new(
+        device,
+        "probe",
+        wgpu::ShaderStages::COMPUTE,
+        &[PARAMS, INDEX, POOL, PALETTE, RAYS, PROBED, BODIES, LEVELS, NEAR_LAND, LOOK_NOISE, LOOK_SAMPLER],
+    );
     let pipe = compute_pipeline(device, &slots.pipeline_layout(device, &[]), &module, entry);
     let init = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
     let st = wgpu::BufferUsages::STORAGE;
@@ -109,7 +115,7 @@ fn run_probe(
     });
     let bg = slots.group(
         device,
-        &Bound::default().buffers([
+        &Bound::default().views([(LOOK_NOISE, &look.noise_view)]).sampler(LOOK_SAMPLER, &look.sampler).buffers([
             (PARAMS, &pbuf),
             (INDEX, &ibuf),
             (POOL, &poolbuf),
@@ -163,6 +169,13 @@ mod tests {
     use papinvox_core::gen::{generate_world, GenParams};
     use papinvox_core::raycast::raycast_reference;
     use papinvox_core::rng::Rng;
+
+    /// Does `p` lie on the edge between cells, as far as f32 can tell? A ray
+    /// gets into the cells on both sides of it at once: which one comes first
+    /// hangs on the last bit, and that differs between processors.
+    fn through_edge(p: Vec3) -> bool {
+        (p - p.round()).abs().to_array().into_iter().filter(|&d| d < 2e-5).count() >= 2
+    }
 
     /// On the real GPU: 10,000 seeded rays vs the independent CPU reference.
     /// Skips (with the reason printed) when no adapter is available, e.g. on CI.
@@ -293,7 +306,7 @@ mod tests {
             rays.push((o, d));
         }
         let gpu = probe_rays(&device, &queue, &grid, &rays, 10_000);
-        let mut bad = 0;
+        let (mut bad, mut ties) = (0, 0);
         let mut mats = std::collections::HashSet::new();
         for (i, &(o, d)) in rays.iter().enumerate() {
             let r = raycast_reference(&w, IVec3::ZERO, dims * 8, o, d, 10_000);
@@ -302,6 +315,7 @@ mod tests {
                     mats.insert(a.material);
                 }
                 (RayResult::Miss, RayResult::Miss) => {}
+                (RayResult::Hit(a), RayResult::Hit(b)) if a.t == b.t && through_edge(o + d * a.t) => ties += 1,
                 (a, b) => {
                     bad += 1;
                     if bad < 5 {
@@ -310,8 +324,9 @@ mod tests {
                 }
             }
         }
-        eprintln!("packed brick GPU: {} rays, {} distinct materials hit, mismatches {bad}", rays.len(), mats.len());
+        eprintln!("packed brick GPU: {} rays, {} distinct materials hit, mismatches {bad}, through an edge {ties}", rays.len(), mats.len());
         assert_eq!(bad, 0);
+        assert!(ties <= rays.len() / 1000, "{ties} rays took the other cell at an edge");
         assert!(mats.iter().any(|&m| m > 255), "raw 16-bit bricks were not exercised");
         let full_records = grid
             .brick_entries()

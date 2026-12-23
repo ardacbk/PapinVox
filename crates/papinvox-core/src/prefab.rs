@@ -6,7 +6,7 @@
 //! Prefab files (`.vxp`) store the key of every material they use, so a
 //! prefab opens in a game that registered its materials in another order.
 
-use crate::material::{self, ids};
+use crate::material::{self, ids, is_water};
 use crate::world::{MaterialId, World, AIR};
 use glam::IVec3;
 
@@ -77,7 +77,7 @@ impl Prefab {
                 for x in 0..size.x {
                     let l = IVec3::new(x, y, z);
                     let m = world.material(min + l);
-                    if m != ids::WATER {
+                    if !is_water(m) {
                         p.set(l, m);
                     }
                 }

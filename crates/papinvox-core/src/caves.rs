@@ -17,7 +17,8 @@
 //! cost of a few samples, and only the cells round a tunnel are looked at.
 
 use crate::gen::GenParams;
-use crate::material::ids::{GRAVEL, MOSS, WATER};
+use crate::material::blocks_ray;
+use crate::material::ids::{GRAVEL, MOSS};
 use crate::rng::{fbm, hash2, smoothstep, value_noise, value_noise3};
 use crate::world::{Brick, Chunk, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
 use crate::RES;
@@ -229,7 +230,7 @@ impl Caves {
             let mut changed = false;
             for (k, m) in cells.iter_mut().enumerate() {
                 let l = b0 + IVec3::new(k as i32 % BRICK, k as i32 / BRICK % BRICK, k as i32 / BRICK / BRICK);
-                if *m == AIR || *m == WATER {
+                if !blocks_ray(*m) {
                     continue;
                 }
                 if open[idx(l)] {

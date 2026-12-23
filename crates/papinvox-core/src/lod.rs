@@ -13,7 +13,7 @@
 //! out, and changes of the fine world reach them through [`Lod::update`].
 
 use crate::gen::par_map_with_workers;
-use crate::material::{blocks_ray, ids, is_foliage, FIRST_CUSTOM};
+use crate::material::{blocks_ray, ids, is_falling, is_foliage, is_water, FIRST_CUSTOM};
 use crate::raycast::{GpuGrid, Upload};
 use crate::world::{Brick, Chunk, MaterialId, World, AIR, BRICK, BRICKS_PER_AXIS, CELLS_PER_BRICK, CHUNK};
 use glam::{IVec2, IVec3};
@@ -299,12 +299,12 @@ fn majority(m: &[MaterialId], keep: impl Fn(MaterialId) -> bool) -> MaterialId {
 ///   children on top show (a meadow stays green over its dirt);
 /// * else two or more of wood and leaves: those (thin trunks stay);
 /// * else water where water and ground fill half of it (a lake keeps its
-///   level and its shore);
+///   level and its shore), standing or falling, whichever is more;
 /// * else air (flowers and pebbles go, the ground does not grow a cell).
 pub fn coarse_cell(m: [MaterialId; 8]) -> MaterialId {
     if m[1..].iter().all(|&x| x == m[0]) {
         let x = m[0];
-        return if blocks_ray(x) && !is_foliage(x) || thin(x) || x == ids::WATER { x } else { AIR };
+        return if blocks_ray(x) && !is_foliage(x) || thin(x) || is_water(x) { x } else { AIR };
     }
     let solid = m.iter().filter(|&&x| blocks_ray(x)).count();
     if solid >= 4 {
@@ -336,9 +336,10 @@ pub fn coarse_cell(m: [MaterialId; 8]) -> MaterialId {
         // (twigs show through a crown only close by)
         return if leaves * 2 >= wood { majority(&m, |x| thin(x) && is_foliage(x)) } else { majority(&m, |x| thin(x) && !is_foliage(x)) };
     }
-    let water = m.iter().filter(|&&x| x == ids::WATER).count();
+    let water = m.iter().filter(|&&x| is_water(x)).count();
     if water > 0 && water + solid >= 4 {
-        return ids::WATER;
+        let falls = m.iter().filter(|&&x| is_falling(x)).count();
+        return if falls * 2 > water { majority(&m, is_falling) } else { ids::WATER };
     }
     AIR
 }
@@ -731,7 +732,7 @@ impl Lod {
 mod tests {
     use super::*;
     use crate::RES;
-    use ids::{DIRT, FLOWER_RED, GRASS, LEAVES, LOG, SAND, STONE, WATER};
+    use ids::{DIRT, FLOWER_RED, GRASS, LEAVES, LOG, SAND, STONE, WATER, WATERFALL, WHITEWATER};
 
     #[test]
     fn coarse_cells_keep_ground_level_thin_wood_and_the_lake() {
@@ -755,6 +756,10 @@ mod tests {
         assert_eq!(coarse_cell([WATER, AIR, AIR, AIR, AIR, AIR, AIR, AIR]), AIR);
         // a shore: sand under water
         assert_eq!(coarse_cell([SAND, SAND, WATER, WATER, SAND, WATER, WATER, WATER]), WATER);
+        // a fall one cell deep, in the air and where it comes down
+        assert_eq!(coarse_cell([WATERFALL, AIR, WATERFALL, AIR, WATERFALL, AIR, WATERFALL, AIR]), WATERFALL);
+        assert_eq!(coarse_cell([WATERFALL, AIR, WHITEWATER, AIR, WHITEWATER, AIR, WHITEWATER, AIR]), WHITEWATER);
+        assert_eq!(coarse_cell([WATER, WATER, WATERFALL, AIR, WATER, WATER, WATERFALL, AIR]), WATER);
     }
 
     fn slab_world(top: i32) -> World {

@@ -336,7 +336,7 @@ impl Engine {
                     ch
                 }
             };
-            chunk.map(|ch| ch.get(p.rem_euclid(IVec3::splat(CHUNK))) != AIR)
+            chunk.map(|ch| !is_empty(ch.get(p.rem_euclid(IVec3::splat(CHUNK)))))
         };
         let index = |p: IVec3| {
             let q = p - lo;

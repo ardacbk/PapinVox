@@ -4,6 +4,39 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## 0.3.0 (2026-12-23)
+
+### Added
+
+- Water written anew. The shallow-water equations run at 60 Hz on the
+  10 cm columns of the land, in whole units that add up to the last one
+  (`water::LITRE`). It replaces the 20 cm volume cells, the parcels
+  and their special cases.
+- Rivers run. They come down their valley in pools with waterfalls
+  between them (`River`, `river::Fall`) and have a current everywhere.
+  A river that nothing touches costs nothing; what is dammed, dug or
+  built in is worked out until it runs again as it was made.
+- Falling water is material: `ids::WATERFALL`, the clear body of a fall,
+  in a coat of `ids::WHITEWATER` that grows on the way down and heaps up
+  at the foot. A fall has thickness, folds and lumps, all of it cubes.
+- Water and bodies give each other what they take. A wheel loads the
+  stream that turns it, a gate carries the head behind it, and an oar
+  gets its thrust. Buckets, tubs and boats carry water by weight in
+  their own frame and spill it over their rims.
+- The surface shows the current: ripples and foam move with the water,
+  faster where it is shallow or falls.
+
+### Changed
+
+- Save format 20, generator 15, catalogue 11: worlds of older versions
+  are refused with a message.
+
+### Fixed
+
+- A tick with a very large loose body took 140 to 190 ms: water listed
+  every cell of it. It now goes by the masks of its bricks: 1.8 ms when
+  the body comes loose and 0.06 ms a tick after that.
+
 ## 0.2.0 (2026-12-23)
 
 ### Added

@@ -47,6 +47,7 @@ pub mod player;
 pub mod prefab;
 pub mod raycast;
 pub mod replay;
+pub mod river;
 pub mod rng;
 pub mod save;
 pub mod scenario;

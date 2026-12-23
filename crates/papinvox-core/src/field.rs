@@ -2,7 +2,7 @@
 //! becomes a single multi-material change set for undo and support.
 use crate::fasthash::{FastMap, FastSet};
 use crate::material::ids::*;
-use crate::water::{wcell, Water};
+use crate::material::is_empty;
 use crate::world::{brick_slot, split_cell, Brick, Chunk, MaterialId, World};
 use glam::IVec3;
 
@@ -120,17 +120,13 @@ type StrokeRuns = Vec<(IVec3, u32, MaterialId)>;
 // still goes through the normal world and water lookups.
 struct Patch<'a> {
     world: &'a World,
-    water: &'a Water,
     first: IVec3,
     dims: IVec3,
     chunks: Vec<Option<&'a Chunk>>,
-    wet_start: IVec3,
-    wet_size: IVec3,
-    wet: Vec<bool>,
 }
 
 impl<'a> Patch<'a> {
-    fn new(world: &'a World, water: &'a Water, at: IVec3, r: i32) -> Self {
+    fn new(world: &'a World, at: IVec3, r: i32) -> Self {
         let reach = IVec3::splat(r * 2 + 1);
         let (lo, hi) = (at - reach, at + reach);
         let first = split_cell(lo).0;
@@ -143,21 +139,7 @@ impl<'a> Patch<'a> {
                 }
             }
         }
-        let wet_start = wcell(lo);
-        let last = wcell(hi);
-        let wet_size = last - wet_start + IVec3::ONE;
-        let mut wet = Vec::new();
-        if water.near_water(wet_start, last) {
-            wet.reserve(wet_size.element_product() as usize);
-            for z in 0..wet_size.z {
-                for y in 0..wet_size.y {
-                    for x in 0..wet_size.x {
-                        wet.push(water.vol(wet_start + IVec3::new(x, y, z)) != 0);
-                    }
-                }
-            }
-        }
-        Self { world, water, first, dims, chunks, wet_start, wet_size, wet }
+        Self { world, first, dims, chunks }
     }
 
     #[inline]
@@ -187,22 +169,10 @@ impl<'a> Patch<'a> {
         self.get(p).unwrap_or(AIR)
     }
 
+    /// Open air (water is no air).
     #[inline]
     fn vacant(&self, p: IVec3) -> bool {
-        if self.get(p) != Some(AIR) {
-            return false;
-        }
-        self.dry(p)
-    }
-
-    #[inline]
-    fn dry(&self, p: IVec3) -> bool {
-        let w = wcell(p);
-        if let Some(i) = Self::index(w - self.wet_start, self.wet_size) {
-            self.wet.is_empty() || !self.wet[i]
-        } else {
-            self.water.vol(w) == 0
-        }
+        self.get(p) == Some(AIR)
     }
 }
 
@@ -216,7 +186,7 @@ struct Column {
 /// a roof or lifting the foundations of a tree.
 fn surface(world: &Patch<'_>, mut p: IVec3, reach: i32, plants: bool) -> Option<IVec3> {
     let y = p.y;
-    let soft = |m| m == AIR || plants && wildflower(m);
+    let soft = |m| is_empty(m) || plants && wildflower(m);
     if soft(world.material(p)) {
         while p.y > y - reach && soft(world.material(p)) {
             p.y -= 1;
@@ -685,18 +655,18 @@ fn sculpt(patch: &Patch<'_>, at: IVec3, r: i32, normal: IVec3, cut: bool) -> Wri
 }
 
 #[cfg(test)]
-pub(crate) fn plan(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> Writes {
-    plan_stroke(world, water, at, radius, mode).0.into_iter().flat_map(|(p, n, m)| (0..n).map(move |i| (p + IVec3::X * i as i32, m))).collect()
+pub(crate) fn plan(world: &World, at: IVec3, radius: i32, mode: Stroke) -> Writes {
+    plan_stroke(world, at, radius, mode).0.into_iter().flat_map(|(p, n, m)| (0..n).map(move |i| (p + IVec3::X * i as i32, m))).collect()
 }
 
 /// The ordered x runs a stroke changes, and the axis of a standing trunk it broke.
-pub(crate) fn plan_stroke(world: &World, water: &Water, at: IVec3, radius: i32, mode: Stroke) -> (StrokeRuns, Option<usize>) {
+pub(crate) fn plan_stroke(world: &World, at: IVec3, radius: i32, mode: Stroke) -> (StrokeRuns, Option<usize>) {
     let mut broke = None;
-    let patch = || Patch::new(world, water, at, radius);
+    let patch = || Patch::new(world, at, radius);
     let mut writes = match mode {
         Stroke::Sweep { to, cut } if to.clamp(IVec3::splat(-MAX_SWEEP * radius), IVec3::splat(MAX_SWEEP * radius)) == to => {
             let reach = radius + to.abs().max_element() / 2 + 1;
-            return (sweep::sweep(&Patch::new(world, water, at, reach), at, radius, to, cut), None);
+            return (sweep::sweep(&Patch::new(world, at, reach), at, radius, to, cut), None);
         }
         Stroke::Sweep { .. } => vec![],
         Stroke::Hew { dir } => {
@@ -823,7 +793,7 @@ mod tests {
         sim.step();
         assert_eq!(sim.world.material_counts(), before);
         assert_eq!(top(&sim.world, 32, 32), 18);
-        assert!(plan(&sim.world, &sim.water, IVec3::new(32, 18, 32), 8, Stroke::Level).is_empty());
+        assert!(plan(&sim.world, IVec3::new(32, 18, 32), 8, Stroke::Level).is_empty());
     }
 
     #[test]
@@ -890,7 +860,7 @@ mod tests {
         world.fill_box(IVec3::new(24, 8, 16), IVec3::new(32, 18, 32), AIR);
         world.fill_box(IVec3::new(24, 8, 16), IVec3::new(32, 16, 32), WATER);
         let mut sim = Sim::new(world);
-        let volume = sim.water.total;
+        let volume = sim.water.total();
         let at = IVec3::new(18, 17, 20);
         let initial = sim.world.material_counts();
         sim.submit(Command::Stroke { op_id: 1, at, radius: 6, mode: Stroke::Raise });
@@ -900,7 +870,7 @@ mod tests {
         sim.submit(Command::Stroke { op_id: 2, at: at.with_y(peak), radius: 10, mode: Stroke::Level });
         sim.step();
         assert!(top(&sim.world, 18, 20) < peak);
-        assert_eq!(sim.water.total, volume);
+        assert_eq!(sim.water.total(), volume);
         assert!(sim.water.balanced());
         for m in [STONE, GRASS, DIRT] {
             assert_eq!(sim.world.material_counts().get(&m), initial.get(&m));
@@ -910,13 +880,12 @@ mod tests {
     #[test]
     fn dense_stroke_keeps_the_same_run_order() {
         let w = flat();
-        let water = Water::new();
         let p = IVec3::new(31, 17, 31);
         let r = 31;
-        let mut expected = sculpt(&Patch::new(&w, &water, p, r), p, r, IVec3::Y, false);
+        let mut expected = sculpt(&Patch::new(&w, p, r), p, r, IVec3::Y, false);
         assert!(expected.len() >= 8192);
         expected.sort_unstable_by_key(|(q, _)| (q.z, q.y, q.x));
-        assert_eq!(plan(&w, &water, p, r, Stroke::Sculpt { normal: IVec3::Y, cut: false }), expected);
+        assert_eq!(plan(&w, p, r, Stroke::Sculpt { normal: IVec3::Y, cut: false }), expected);
     }
 
     #[test]
@@ -925,7 +894,7 @@ mod tests {
             let mut w = flat();
             w.fill_box(IVec3::new(8, y, 20), IVec3::new(20, y + 1, 31), DIRT);
             let p = IVec3::new(19, y, 25);
-            let writes = plan(&w, &Water::new(), p, 8, Stroke::Sculpt { normal: IVec3::X, cut: false });
+            let writes = plan(&w, p, 8, Stroke::Sculpt { normal: IVec3::X, cut: false });
             assert!(writes.contains(&(p + IVec3::X, DIRT)));
             for level in 18..y {
                 assert_eq!(writes.contains(&((p + IVec3::X).with_y(level), DIRT)), y == 23);
@@ -940,7 +909,7 @@ mod tests {
         w.fill_box(IVec3::new(20, 17, 10), IVec3::new(32, 20, 42), DIRT);
         w.fill_box(IVec3::new(20, 20, 10), IVec3::new(32, 21, 42), GRASS);
         let p = IVec3::new(31, 20, 25);
-        let writes = plan(&w, &Water::new(), p, 12, Stroke::Sculpt { normal: IVec3::Y, cut: false });
+        let writes = plan(&w, p, 12, Stroke::Sculpt { normal: IVec3::Y, cut: false });
         assert!(writes.contains(&(p + IVec3::Y * sculpt_depth(12), DIRT)));
         assert!(writes.iter().any(|(q, m)| q.x < 30 && *m == GRASS));
     }
@@ -963,7 +932,7 @@ mod tests {
         let w = flat();
         let p = IVec3::new(28, 17, 31);
         for cut in [true, false] {
-            let writes = plan(&w, &Water::new(), p, 16, Stroke::Sculpt { normal: IVec3::Y, cut });
+            let writes = plan(&w, p, 16, Stroke::Sculpt { normal: IVec3::Y, cut });
             let depth = |x| writes.iter().filter(|(q, _)| q.x == p.x + x && q.z == p.z && (cut || q.y > p.y)).count();
             assert_eq!(depth(0), 6);
             assert!((1..16).any(|i| depth(i) != depth(-i)));

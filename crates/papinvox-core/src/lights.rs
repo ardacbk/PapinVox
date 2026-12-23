@@ -12,7 +12,7 @@ mod fuel;
 
 use glam::{IVec3, Quat, Vec3};
 
-use crate::material::{ids, Glow};
+use crate::material::{is_water, Glow};
 use crate::world::{cell_index_in_brick, Brick, MaterialId, BRICK, CELLS_PER_BRICK};
 
 /// The glowing cells of one brick.
@@ -309,7 +309,7 @@ impl<'a> Acc<'a> {
 
     #[inline]
     fn add(&mut self, p: IVec3, m: MaterialId) {
-        if m == ids::WATER {
+        if is_water(m) {
             self.water = true;
         }
         if m != self.last.0 {

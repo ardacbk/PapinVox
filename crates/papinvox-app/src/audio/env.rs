@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use glam::{IVec3, Vec3};
+use glam::Vec3;
 
 use super::decode::{self, Clip};
 use super::{Sound, SoundEvent};
@@ -53,13 +53,9 @@ fn ray(e: &Engine, o: Vec3, d: Vec3, reach: f32) -> Option<f32> {
 pub fn measure(e: &Engine) -> Acoustics {
     let cpm = Engine::cells_per_metre();
     let eye = e.camera.pos;
-    // water: how far the surface is above the eye, 20 cm cells
-    let w = (2 * papinvox_core::RES) as f32;
-    let wc = papinvox_core::water::wcell(eye.floor().as_ivec3());
-    let level = |c: IVec3| (e.sim.water.vol(c) as f32 / papinvox_core::water::FULL as f32).min(1.0);
-    let surface = if level(wc + IVec3::Y) > 0.0 { (wc.y + 1) as f32 * w + level(wc + IVec3::Y) * w } else { wc.y as f32 * w + level(wc) * w };
-    let depth_m = if level(wc) > 0.0 { (surface - eye.y) / cpm } else { -1.0 };
-    let underwater = ((depth_m + 0.04) / 0.12).clamp(0.0, 1.0);
+    // water: how far the surface is above the eye
+    let depth_m = e.sim.water.surface(&e.sim.world, eye).map_or(-1.0, |s| (s - eye.y) / cpm);
+    let underwater = (depth_m / 0.08).clamp(0.0, 1.0);
     // the room: what share of the rays end on something, and how far
     let reach = ROOM_REACH_M * cpm;
     let mut hits = 0;

@@ -3,6 +3,7 @@
 //! The core update never touches the window. Commands are ordered by
 //! (tick, seq) and can come from a file (replay) or live input.
 
+use crate::material::{is_empty, is_water};
 use crate::world::{ChangeSet, EditShape, EditStatus, MaterialId, World, AIR};
 use glam::{IVec3, Vec3};
 
@@ -733,7 +734,12 @@ impl Sim {
             let i = i as i32;
             let row = i / p.size.x;
             let q = at + IVec3::new(i % p.size.x, row % p.size.y, row / p.size.y);
-            if !crate::material::blocks_ray(m) || !matches!(self.world.get(q), Voxel::Air | Voxel::Solid(crate::material::ids::WATER)) {
+            let free = match self.world.get(q) {
+                Voxel::Unloaded => false,
+                Voxel::Air => true,
+                Voxel::Solid(there) => is_water(there),
+            };
+            if !free || !crate::material::blocks_ray(m) {
                 return false;
             }
             solid = true;
@@ -880,7 +886,6 @@ impl Sim {
         self.blows.clear();
         self.snapped.clear();
         self.fire.steam.clear();
-        self.water.impacts.clear();
     }
 
     /// Every change to the world's cells goes through here: what it leaves
@@ -964,7 +969,7 @@ impl Sim {
             }
             Command::Pump { at, drain, litres } => {
                 self.ensure(at.saturating_sub(POUR_REACH), at.saturating_add(POUR_REACH), w);
-                let units = self.water.pump_up_to(&self.world, *at, *drain, *litres);
+                let units = self.water.pump(&self.world, *at, *drain, *litres);
                 w.lap(Part::Water);
                 if units > 0 && *litres >= PUMP_LITRES {
                     self.pumped.push((*at, *drain, units));
@@ -1036,7 +1041,7 @@ impl Sim {
             _ => IVec3::splat(2 * r + 1),
         };
         self.ensure(at - pad, at + pad, w);
-        let (writes, broke) = crate::field::plan_stroke(&self.world, &self.water, at, r, mode);
+        let (writes, broke) = crate::field::plan_stroke(&self.world, at, r, mode);
         if let Some(axis) = broke {
             self.breaks.push(op_id);
             if let Stroke::Hew { dir, .. } = mode {
@@ -1128,7 +1133,7 @@ impl Sim {
         }
         self.regrow(&clear, w);
         // (after the young plant cleared: it grows through it)
-        let fill = self.world.runs_where(&fill, |there, _| there == AIR);
+        let fill = self.world.runs_where(&fill, |there, _| is_empty(there));
         self.regrow(&fill, w);
         Outcome::Applied
     }
@@ -1203,25 +1208,21 @@ impl Sim {
         w.lap(Part::Support);
     }
 
-    /// Water flows at 30 Hz; what a step moved shows a tick later. It puts
-    /// out what it touches.
+    /// The water runs for a tick, and its cells show it. It puts out what
+    /// it touches.
     fn water_phase(&mut self, w: &mut TickWork) {
-        let impacts = self.water.contacts(&self.world, &self.bodies, self.tick);
-        self.water.land(&self.world, self.tick);
-        self.water.obstruct_first(&self.bodies);
-        if self.tick.is_multiple_of(2) {
-            self.water.step(&self.world, &self.bodies);
-        } else {
-            let writes = self.water.render_writes(&self.world);
-            if !writes.is_empty() {
-                w.changes.push(self.world.write_cells(&writes));
-            }
+        self.water.step(&self.world, &self.bodies, self.tick);
+        let writes = self.water.show(&self.world, self.tick);
+        if !writes.is_empty() {
+            w.changes.push(self.world.write_runs(&writes));
         }
-        if !impacts.is_empty() || (self.water.total > 0 && (self.tick == 0 || !w.changes.is_empty())) {
-            let cs = self.fire.cool_land(&mut self.world, &w.changes, &impacts, self.tick == 0);
+        let hits = self.water.hits().to_vec();
+        if !hits.is_empty() || self.tick == 0 || !w.changes.is_empty() {
+            let cs = self.fire.cool_land(&mut self.world, &w.changes, &hits, self.tick == 0);
             self.changed(cs, w);
         }
-        self.fire.cool_bodies(&self.world, &self.water, &mut self.bodies, &impacts, self.tick);
+        let wet = |id| self.water.force_on(id).is_some_and(|f| f.submerged > 0.0);
+        self.fire.cool_bodies(&self.world, wet, &mut self.bodies, &hits, self.tick);
         w.lap(Part::Water);
     }
 
@@ -1251,13 +1252,12 @@ impl Sim {
             }
         }
         self.pushes.clear();
-        self.water.obstruct(&self.bodies);
         w.lap(Part::Rigid);
     }
 
     /// One step of the bodies in their water; returns their hard contacts.
     fn move_bodies(&mut self, oars: &[(u64, i8, i8, bool)]) -> Vec<crate::physics::Collision> {
-        self.water_forces = self.rigid.apply_water(&self.world, &mut self.water, &self.bodies);
+        self.water_forces = self.rigid.apply_water(&self.water, &self.bodies);
         for &(id, throttle, turn, brake) in oars {
             if let Ok(i) = self.bodies.binary_search_by_key(&id, |b| b.id) {
                 self.rigid.row(&self.bodies[i], self.water_forces[i].fraction, throttle, turn, brake);
@@ -2088,7 +2088,7 @@ impl Sim {
         }
         // the current carries a player who is in it to the waist or deeper
         let tall = crate::player::HEIGHT;
-        let flow = [0.25, 0.5, 0.75].iter().map(|&k| self.water.current(pl.pos + Vec3::Y * (k * tall))).sum::<Vec3>() / 3.0;
+        let flow = [0.25, 0.5, 0.75].iter().map(|&k| self.water.current(&self.world, pl.pos + Vec3::Y * (k * tall))).sum::<Vec3>() / 3.0;
         if flow.length_squared() > 1e-4 {
             let v = flow.with_y(0.0) * (CURRENT_CARRY / crate::VOXEL_M);
             for step in [Vec3::X * v.x * dt, Vec3::Z * v.z * dt] {

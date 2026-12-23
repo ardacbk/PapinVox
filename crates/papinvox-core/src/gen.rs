@@ -5,14 +5,18 @@
 
 use crate::flora::Flora;
 use crate::material::ids::*;
+use crate::river::{stream_at, Columns, StreamAt};
 use crate::rng::{fbm, hash2};
+use crate::water::Veil;
 use crate::world::{Brick, Chunk, EditShape, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use crate::RES;
 use glam::{IVec2, IVec3};
 
+pub use crate::river::stream_center_z;
+
 /// Raised whenever the same seed gives other land: a save made with another
 /// version is refused, as its base terrain would not match.
-pub const GENERATOR_VERSION: u32 = 14;
+pub const GENERATOR_VERSION: u32 = 15;
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
@@ -358,109 +362,16 @@ pub(crate) fn small_world(p: &GenParams) -> bool {
     p.chunks.z * CHUNK < 300 * RES
 }
 
-/// Smooth 1D noise in -1..1 (Catmull-Rom through a value per integer).
-fn noise1(seed: u32, x: f32) -> f32 {
-    let i = x.floor() as i32;
-    let t = x - i as f32;
-    let v = |k: i32| (hash2(seed, i + k, 0x51DE) >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
-    let (a, b, c, d) = (v(-1), v(0), v(1), v(2));
-    let t2 = t * t;
-    0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * (b - c) + d - a) * t2 * t).clamp(-2.0, 2.0) * 0.8
-}
-
-/// Centre line of the stream (z in cells) as a function of x: drawn from
-/// the seed, a wide meander and a smaller one on it, kept clear of the
-/// world's edges. See `small_world` for the test scenes.
-pub fn stream_center_z(p: &GenParams, x: f32) -> f32 {
-    let r = RES as f32;
-    let (size_z, x) = ((p.chunks.z * CHUNK) as f32 / r, x / r);
-    if small_world(p) {
-        return (size_z * 0.5 + 55.0 * (x / 110.0).sin() + 20.0 * (x / 47.0 + 1.3).sin()) * r;
-    }
-    if p.scene.woodland() {
-        let bend = 53.0 * ((x - 214.0) / 64.0).sin() + 29.0 * noise1(p.seed ^ 0x5c1, x / 72.0);
-        return (size_z * 0.5 + bend + far_meander(p, x)) * r;
-    }
-    let z = size_z * 0.5 + 170.0 * noise1(p.seed ^ 0x5C0, x / 320.0) + 45.0 * noise1(p.seed ^ 0x5C1, x / 110.0);
-    let margin = (size_z * 0.5 - 40.0).clamp(0.0, 170.0);
-    (z.clamp(size_z * 0.5 - margin, size_z * 0.5 + margin) + far_meander(p, x)) * r
-}
+/// Where that terrace is along x, 10 cm units.
+pub(crate) const LANDING_X: f32 = 180.0;
 
 /// Centre of the first buildable terrace of the meadow scenes
 /// ([`Scene::meadows`]), in cells.
 /// The four 2 m floor tiles around this grid intersection sit level.
 pub fn vale_landing(p: &GenParams) -> IVec3 {
-    let x = 180 * RES;
+    let x = LANDING_X as i32 * RES;
     let z = (stream_center_z(p, x as f32) / RES as f32 - 76.) / 20.;
     IVec3::new(x, p.wl() + 9 * RES, z.round() as i32 * 20 * RES)
-}
-
-/// The middle of the valley the stream winds in: its course without the
-/// small bends, all in 10 cm units.
-pub(crate) fn valley_center_z(p: &GenParams, x: f32) -> f32 {
-    (p.chunks.z * CHUNK) as f32 / RES as f32 * 0.5 + far_meander(p, x)
-}
-
-/// Beyond the world's ends (the distant land, see [`crate::far`]) the
-/// stream swings wider. Exactly zero inside the world and for 5 m past its
-/// ends, so the world's own terrain does not change.
-fn far_meander(p: &GenParams, x: f32) -> f32 {
-    let size_x = (p.chunks.x * CHUNK) as f32 / RES as f32;
-    let out = (-x).max(x - size_x);
-    if out <= 50.0 {
-        return 0.0;
-    }
-    let t = ((out - 50.0) / 1500.0).min(1.0);
-    t * t * (3.0 - 2.0 * t) * 900.0 * noise1(p.seed ^ 0x5C5, x / 2200.0)
-}
-
-/// The stream's cross-section at `x` (10 cm units): bed half-width, and how
-/// far the valley reaches on the −z and on the +z side. Both change slowly
-/// along the stream and apart from each other: a shallow meadow bank on one
-/// side, a steep one on the other.
-fn stream_section(p: &GenParams, x: f32) -> (f32, f32, f32) {
-    if small_world(p) {
-        return (26.0, 70.0, 70.0);
-    }
-    let u = |salt: u32, scale: f32| noise1(p.seed ^ salt, x / scale) * 0.5 + 0.5;
-    if p.scene.woodland() {
-        // Spring pools taper into shallow runs. Vary spacing without
-        // introducing discontinuities where adjacent reaches meet.
-        let phase = (x - 247.0) / 69.0 + 0.35 * noise1(p.seed ^ 0xbee, x / 130.0);
-        let width = 7.0 + 4.0 * u(0x5c2, 42.0) + (27.0 + 14.0 * u(0x5c3, 173.0)) * phase.cos().powi(6);
-        return (width, width + 45.0, width + 54.0);
-    }
-    let width = 26.0 * (0.8 + 0.4 * u(0x5C2, 250.0));
-    let bank = |salt: u32| 42.0 + 70.0 * u(salt, 280.0);
-    (width, bank(0x5C3), bank(0x5C4))
-}
-
-/// The stream across one x (all it takes from x alone, so a chunk works it
-/// out once per row of columns): centre (10 cm units), how much a z
-/// distance shrinks across the stream, bed half-width and both banks.
-#[derive(Clone, Copy)]
-pub(crate) struct StreamAt {
-    pub(crate) zc: f32,
-    pub(crate) across: f32,
-    width: f32,
-    pub(crate) bank_lo: f32,
-    pub(crate) bank_hi: f32,
-}
-
-/// The stream at `x` cells (the distant land samples between them).
-pub(crate) fn stream_at(p: &GenParams, x: f32) -> StreamAt {
-    let r = RES as f32;
-    let zc = stream_center_z(p, x) / r;
-    // the distance taken across the stream (where it runs aslant, z alone
-    // overstates it)
-    let across = if small_world(p) {
-        1.0
-    } else {
-        let slope = (stream_center_z(p, x + r) - stream_center_z(p, x - r)) / (2.0 * r);
-        1.0 / (1.0 + slope * slope).sqrt()
-    };
-    let (width, bank_lo, bank_hi) = stream_section(p, x / r);
-    StreamAt { zc, across, width, bank_lo, bank_hi }
 }
 
 /// Keep exposed scarps rocky and let grass grow on their upper shelves.
@@ -470,7 +381,9 @@ pub(crate) fn wildwood_rock(around: [f32; 4], cell: f32) -> bool {
 
 /// Heights at every cell of a square, sampled every `stride` cells on a
 /// lattice fixed in the world and blended between: neighbouring squares,
-/// single columns and the far land all get the same ground.
+/// single columns and the far land all get the same ground. `height` is
+/// that of a land whose water all stands at one level; the river's bed and
+/// ledges are cut into it cell by cell.
 pub(crate) fn height_grid(
     p: &GenParams,
     origin: IVec2,
@@ -494,8 +407,19 @@ pub(crate) fn height_grid(
             grid[i + j * width] = height(x, z, &st);
         }
     }
+    let lay = |mut heights: Vec<f32>| {
+        for i in 0..side {
+            let st = stream_at(p, ((origin.x + i as i32) as f32 + centre) * cell * RES as f32);
+            for j in 0..side {
+                let h = &mut heights[i + j * side];
+                *h = st.lay(((origin.y + j as i32) as f32 + centre) * cell, *h);
+            }
+        }
+        heights
+    };
     if step == 1 {
-        return grid;
+        // (one row more on the far sides than was asked for)
+        return lay((0..side * side).map(|k| grid[k % side + k / side * width]).collect());
     }
     let weights = |i: usize| (i / step, (i % step) as f32 / stride as f32);
     let mut out = Vec::with_capacity(side * side);
@@ -510,7 +434,7 @@ pub(crate) fn height_grid(
             out.push(first + (span(b) - first) * v);
         }
     }
-    out
+    lay(out)
 }
 
 /// The ground's heights (10 cm units) at the cells of a square, its lowest
@@ -520,12 +444,14 @@ fn heights_at(p: &GenParams, origin: IVec2, side: usize) -> Vec<f32> {
 }
 
 /// Solid cells and top material of the column whose ground is `h` (10 cm
-/// units); `around` gives the ground one cell away on its four sides.
-fn surface(p: &GenParams, h: f32, around: impl Fn() -> [f32; 4]) -> (i32, MaterialId) {
+/// units) by water `level` cells high; `around` gives the ground one cell
+/// away on its four sides.
+fn surface(p: &GenParams, h: f32, level: i32, ledge: bool, around: impl Fn() -> [f32; 4]) -> (i32, MaterialId) {
     let r = RES as f32;
     let cells = (h * r).round() as i32;
-    let sand = if p.scene.woodland() { cells < p.wl() } else { cells <= p.wl() + 2 * RES };
+    let sand = !ledge && if p.scene.woodland() { cells < level } else { cells <= level + 2 * RES };
     let rock = || match p.scene {
+        _ if ledge => true,
         Scene::Wildwood | Scene::Vale | Scene::Alpine => wildwood_rock(around(), 1.0 / r),
         Scene::Highlands => cells >= 175 * RES,
         Scene::Gorge => cells >= 132 * RES,
@@ -551,11 +477,14 @@ pub fn column(p: &GenParams, x: i32, z: i32) -> (i32, MaterialId) {
     let side = (1 + 2 * ring) as usize;
     let grid = heights_at(p, IVec2::new(x, z) - ring, side);
     let i = grid.len() / 2;
-    surface(p, grid[i], || [grid[i + 1], grid[i - 1], grid[i + side], grid[i - side]])
+    let st = stream_at(p, x as f32);
+    let zd = z as f32 / RES as f32;
+    surface(p, grid[i], (st.level(zd) * RES as f32) as i32, st.ledge(zd), || [grid[i + 1], grid[i - 1], grid[i + side], grid[i - side]])
 }
 
 /// The ground's height (10 cm units) at (`x`, `z`) (10 cm units), stream
-/// valley included, before rounding to cells.
+/// valley included, in a land whose water all stands at one level: before
+/// [`StreamAt::lay`], and before rounding to cells.
 pub(crate) fn relief(p: &GenParams, x: f32, z: f32, st: &StreamAt) -> f32 {
     // the hills' noise is read at gently bent coordinates, so ridges do not
     // all run the same way (domain warping)
@@ -573,7 +502,7 @@ pub(crate) fn relief(p: &GenParams, x: f32, z: f32, st: &StreamAt) -> f32 {
 }
 
 /// 0 below 0, 1 above 1, level at both ends.
-fn ease(v: f32) -> f32 {
+pub(crate) fn ease(v: f32) -> f32 {
     let t = v.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -700,14 +629,20 @@ impl Place<'_> {
         // Fade a broad, dry terrace into the bank. Its centre is fixed
         // in world space so the stream's bends cannot tilt the floor.
         let base = self.p.water_level as f32;
-        if (self.x - 180.).abs() >= 70. {
+        if (self.x - LANDING_X).abs() >= 70. {
             return base + ground;
         }
         let z = vale_landing(self.p).z as f32 / RES as f32;
-        let distance = ((self.x - 180.).powi(2) + (self.z - z).powi(2)).sqrt();
+        let distance = ((self.x - LANDING_X).powi(2) + (self.z - z).powi(2)).sqrt();
         let terrace = (1.0 - ease((distance - 29.0) / 41.0)) * ease((self.dz.abs() - 5.) / 14.);
         base + ground + (9.0 - ground) * terrace
     }
+}
+
+/// The level of the water, in cells, at column (`x`, `z`) (cells): that of
+/// the river's pool there.
+pub fn water_level(p: &GenParams, x: i32, z: i32) -> i32 {
+    (stream_at(p, x as f32).level(z as f32 / RES as f32) * RES as f32) as i32
 }
 
 #[cfg(test)]
@@ -726,7 +661,7 @@ fn cell_material(p: &GenParams, y: i32, h: i32, top: MaterialId, x: i32, z: i32)
         } else {
             deep_material(p, IVec3::new(x, y, z))
         }
-    } else if y < p.wl() && h <= p.wl() {
+    } else if y < water_level(p, x, z) {
         WATER
     } else {
         AIR
@@ -737,6 +672,11 @@ struct Heights {
     surface: [[(i32, MaterialId); CHUNK as usize]; CHUNK as usize],
     soil_floor: [[i32; CHUNK as usize]; CHUNK as usize],
     brick_range: [[(i32, i32); 4]; 4],
+    /// Level of the water in each 10 cm column, in cells, and what falls
+    /// through the air there.
+    water: [[i32; 4]; 4],
+    veils: Vec<(i32, i32, Veil)>,
+    /// The highest cell that is not air.
     top: i32,
 }
 
@@ -746,16 +686,38 @@ fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
         soil_floor: [[0; CHUNK as usize]; CHUNK as usize],
         surface: [[(0, AIR); CHUNK as usize]; CHUNK as usize],
         brick_range: [[(i32::MAX, i32::MIN); 4]; 4],
+        water: [[0; 4]; 4],
+        veils: vec![],
         top: i32::MIN,
     });
+    let streams: Vec<StreamAt> = (0..CHUNK).map(|lx| stream_at(p, (cx * CHUNK + lx) as f32)).collect();
+    let mut river = None;
+    for (bx, st) in streams.iter().step_by(BRICK as usize).enumerate() {
+        for bz in 0..4 {
+            let at = cz * CHUNK / BRICK + bz;
+            let level = (st.level(at as f32) * RES as f32) as i32;
+            heights.water[bz as usize][bx] = level;
+            heights.top = heights.top.max(level);
+            if !st.below_ledge(at as f32 + 0.5) {
+                continue;
+            }
+            if let Some(v) = river.get_or_insert_with(|| Columns::new(p)).veils((cx * CHUNK / BRICK + bx as i32, at)) {
+                heights.top = heights.top.max(v.rows().1);
+                heights.veils.push((bx as i32, bz, v));
+            }
+        }
+    }
     // one cell more on every side, for the slopes at the edges
     let side = (CHUNK + 2) as usize;
     let grid = if let Scene::Specimens { .. } = p.scene { vec![] } else { heights_at(p, IVec2::new(cx, cz) * CHUNK - IVec2::ONE, side) };
+    let ledge = |lx: i32, lz: i32| streams[lx as usize].ledge((cz * CHUNK + lz) as f32 / RES as f32);
     for lz in 0..CHUNK {
         for lx in 0..CHUNK {
             let i = (lz + 1) as usize * side + (lx + 1) as usize;
             let cell = match grid.get(i) {
-                Some(&h) => surface(p, h, || [grid[i + 1], grid[i - 1], grid[i + side], grid[i - side]]),
+                Some(&h) => surface(p, h, heights.water[(lz / BRICK) as usize][(lx / BRICK) as usize], ledge(lx, lz), || {
+                    [grid[i + 1], grid[i - 1], grid[i + side], grid[i - side]]
+                }),
                 None => column(p, cx * CHUNK + lx, cz * CHUNK + lz),
             };
             heights.surface[lz as usize][lx as usize] = cell;
@@ -779,7 +741,7 @@ pub fn generate_chunk(p: &GenParams, c: IVec3) -> Chunk {
 fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
     let mut chunk = Chunk::default();
     let base = c * CHUNK;
-    if base.y >= heights.top.max(p.wl()) {
+    if base.y >= heights.top {
         return chunk; // all air
     }
     for bz in 0..4 {
@@ -792,10 +754,11 @@ fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
                     *chunk.brick_mut(slot) = Brick::Uniform(deep_material(p, base + IVec3::new(bx, by, bz) * BRICK));
                     continue;
                 }
-                if y0 >= hmax.max(p.wl()) {
+                let level = heights.water[bz as usize][bx as usize];
+                if y0 >= hmax.max(level) && !heights.veils.iter().any(|v| (v.0, v.1) == (bx, bz)) {
                     continue; // empty
                 }
-                if y0 >= hmax && y0 + BRICK <= p.wl() {
+                if y0 >= hmax && y0 + BRICK <= level {
                     *chunk.brick_mut(slot) = Brick::Uniform(WATER);
                     continue;
                 }
@@ -812,6 +775,7 @@ fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
 
 fn surface_brick(p: &GenParams, heights: &Heights, o: IVec3, bx: i32, bz: i32) -> Brick {
     let deep = deep_material(p, o);
+    let level = heights.water[bz as usize][bx as usize];
     let mut d = [AIR; CELLS_PER_BRICK];
     for lz in 0..BRICK {
         let z = (bz * BRICK + lz) as usize;
@@ -824,7 +788,7 @@ fn surface_brick(p: &GenParams, heights: &Heights, o: IVec3, bx: i32, bz: i32) -
             for ly in 0..BRICK {
                 let y = o.y + ly;
                 let m = if y >= h {
-                    if y < p.wl() {
+                    if y < level {
                         WATER
                     } else {
                         AIR
@@ -839,6 +803,9 @@ fn surface_brick(p: &GenParams, heights: &Heights, o: IVec3, bx: i32, bz: i32) -
                 d[(lx + ly * BRICK + lz * BRICK * BRICK) as usize] = m;
             }
         }
+    }
+    for (_, _, v) in heights.veils.iter().filter(|v| (v.0, v.1) == (bx, bz)) {
+        v.pour(o.y, &mut d);
     }
     if d.iter().all(|&m| m == d[0]) {
         return if d[0] == AIR { Brick::Empty } else { Brick::Uniform(d[0]) };
@@ -994,19 +961,6 @@ pub fn frame_thread() {
             thread_priority::SetThreadPriority(thread_priority::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
-}
-
-/// The threads that share out the parallel parts of a tick (the water's
-/// look ahead, its display, the currents of its columns). They run only
-/// while a tick waits for them, so they get the priority of the frame's
-/// thread: at normal priority the land made for the walk ahead took their
-/// cores, and a wave in a lake took twice as long a step in the game as
-/// it did alone.
-pub(crate) fn tick_workers() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new().thread_name(|i| format!("tick worker {i}")).start_handler(|_| frame_thread()).build().expect("tick worker threads")
-    })
 }
 
 /// Give the calling thread back the priority [`yield_to_frame`] took.

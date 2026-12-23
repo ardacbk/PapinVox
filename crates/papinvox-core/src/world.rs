@@ -5,6 +5,7 @@
 //! dense `u16` array. Air is material 0; an absent chunk is *unloaded*,
 //! which is a distinct state from air.
 
+use crate::material::WATERS;
 use crate::packed::{Packed, PackedBrick};
 use glam::IVec3;
 use std::collections::HashMap;
@@ -143,13 +144,14 @@ impl Brick {
     }
 
     /// Ray-blocking cells as bits: one u64 per z slice, bit x + 8y. Packed
-    /// bricks without water read it straight off their occupancy mask.
+    /// bricks without water, standing or falling, read it straight off their
+    /// occupancy mask.
     pub fn solid_bits(&self) -> [u64; BRICK as usize] {
         let all = |on: bool| [if on { u64::MAX } else { 0 }; BRICK as usize];
         match self {
             Brick::Empty => all(false),
             Brick::Uniform(m) => all(crate::material::blocks_ray(*m)),
-            Brick::Packed(p) if !crate::packed::may_contain(&p.words, crate::material::ids::WATER) => p.mask(),
+            Brick::Packed(p) if !WATERS.iter().any(|&m| p.may_contain(m)) => p.mask(),
             _ => {
                 let mut out = [0u64; BRICK as usize];
                 for (i, bit) in (0..CELLS_PER_BRICK).map(|i| (i, crate::material::blocks_ray(self.get(i)))) {
@@ -167,9 +169,7 @@ impl Brick {
             Brick::Empty => [0; BRICK as usize],
             Brick::Uniform(m) => [if *m != AIR && test(*m) { u64::MAX } else { 0 }; BRICK as usize],
             Brick::Mixed(d) => crate::field::hew::bits_of(d, &|m| m != AIR && test(m)),
-            Brick::Packed(p) if p.palette().is_some_and(|mut m| m.all(test)) => p.mask(),
-            Brick::Packed(p) if p.palette().is_some_and(|mut m| !m.any(test)) => [0; BRICK as usize],
-            Brick::Packed(p) => crate::field::hew::bits_of(&p.unpack(), &|m| m != AIR && test(m)),
+            Brick::Packed(p) => p.mask_where(test),
         }
     }
 
@@ -876,18 +876,6 @@ impl<'a> Cells<'a> {
         let l = IVec3::new(p.x & (BRICK - 1), p.y & (BRICK - 1), p.z & (BRICK - 1));
         brick.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize)
     }
-
-    /// Are all bricks with a cell of the box `lo` to `hi` (inclusive) empty?
-    #[inline]
-    pub(crate) fn empty(&mut self, lo: IVec3, hi: IVec3) -> bool {
-        let part = |p: IVec3| IVec3::new(p.x >> Self::SHIFT, p.y >> Self::SHIFT, p.z >> Self::SHIFT);
-        let (a, b) = (part(lo), part(hi));
-        (a.z..=b.z).all(|z| (a.y..=b.y).all(|y| (a.x..=b.x).all(|x| matches!(self.brick(IVec3::new(x, y, z)), None | Some(Brick::Empty)))))
-    }
-
-    pub(crate) fn world(&self) -> &'a World {
-        self.world
-    }
 }
 
 impl ChunkMap {
@@ -1198,9 +1186,10 @@ impl World {
         self.chunks.get(&c).map_or(AIR, |ch| ch.get(l))
     }
 
+    /// Is there something at a cell that a ray stops at (not air or water)?
     #[inline]
     pub fn is_solid(&self, p: IVec3) -> bool {
-        self.material(p) != AIR
+        crate::material::blocks_ray(self.material(p))
     }
 
     /// Brick at a global brick coordinate (None when the chunk is unloaded).
@@ -1588,6 +1577,13 @@ impl World {
     pub fn open_sky(&self, b: IVec3) -> bool {
         let c = b.div_euclid(IVec3::splat(BRICKS_PER_AXIS));
         (1..=64).any(|k| self.chunks.contains_key(&(c - IVec3::Y * k)))
+    }
+
+    /// Is brick `b`, in no loaded chunk, under loaded land: solid ground? A
+    /// column is loaded down to a little under where the ground is open.
+    pub fn underground(&self, b: IVec3) -> bool {
+        let c = b.div_euclid(IVec3::splat(BRICKS_PER_AXIS));
+        (1..=64).any(|k| self.chunks.contains_key(&(c + IVec3::Y * k)))
     }
 
     /// Counts of the chunks and bricks and their memory, on all
@@ -2081,6 +2077,24 @@ mod tests {
         assert_eq!(st, EditStatus::RejectedUnloaded);
         assert_eq!(w.material(IVec3::new(1, 5, 5)), AIR);
         assert_eq!(w.get(IVec3::new(-1, 5, 5)), Voxel::Unloaded);
+    }
+
+    /// Water does not stop a ray in any form of a brick, standing or falling.
+    #[test]
+    fn water_is_not_solid_however_a_brick_is_stored() {
+        for water in WATERS {
+            assert_eq!(Brick::Uniform(water).solid_bits(), [0; 8]);
+            let mut b = Brick::Empty;
+            b.set(3, water);
+            b.set(70, 1);
+            for _ in 0..2 {
+                assert_eq!(b.solid_bits(), [0, 1 << 6, 0, 0, 0, 0, 0, 0], "{water} in {b:?}");
+                b.compact();
+            }
+            let mut w = loaded_world(IVec3::ZERO, IVec3::ZERO);
+            w.write_cells(&[(IVec3::ONE, water), (IVec3::ONE * 2, 1)]);
+            assert!(!w.is_solid(IVec3::ONE) && w.is_solid(IVec3::ONE * 2));
+        }
     }
 
     /// Brush at the shared corner of 8 chunks matches a dense reference.

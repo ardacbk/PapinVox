@@ -40,12 +40,14 @@ fn parse(list: &str) -> Option<Vec<(String, View)>> {
 }
 
 /// `--shot DIR`: the scene's first view, and [`VIEWS`] or those of `--views`
-/// in a landscape, at `--hour H` of the day.
+/// in a landscape, at `--hour H` of the day. With `--run S` the world goes
+/// on for S seconds at each before the picture is taken.
 pub(crate) fn views(mut e: Engine, dir: &str, args: &Args, config: &Config) {
     std::fs::create_dir_all(dir).expect("picture directory");
     if let Some(hour) = args.parse("--hour", "an hour of the day").unwrap_or_else(|e| refuse(e)) {
         e.day = Some(DayNight::at(hour));
     }
+    let run = args.parse("--run", "seconds").unwrap_or_else(|e| refuse(e)).unwrap_or(0.0f32);
     e.resume_menu();
     e.controls.editing = false;
     let land = FarLand::new(&e.origin).is_some();
@@ -57,8 +59,13 @@ pub(crate) fn views(mut e: Engine, dir: &str, args: &Args, config: &Config) {
     e.wait_lod();
     let mut gpu = Offscreen::new(&mut e, (1920, 1080), config).expect("graphics");
     let start = e.camera.clone();
+    let p = start.pos * papinvox_core::VOXEL_M;
+    println!("the start is at ({:.1}, {:.1}, {:.1}) m", p.x, p.y, p.z);
     let mut shot = |e: &mut Engine, name: &str| {
-        for _ in 0..90 {
+        for _ in 0..90.max((run * 60.0) as usize) {
+            if run > 0.0 {
+                e.step(&mut Demo::default());
+            }
             gpu.draw_frame(e, &mut Demo::default(), 1.0, 1.0 / 60.0);
         }
         let file = format!("{dir}/{name}.bmp");

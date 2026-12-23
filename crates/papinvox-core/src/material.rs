@@ -153,12 +153,17 @@ pub mod ids {
     pub const POST: MaterialId = 45;
     pub const BEAM_X: MaterialId = 46;
     pub const BEAM_Z: MaterialId = 47;
+    // Catalog 11: water in the air under a ledge, and what of it is beaten
+    // white with air. Nothing stands on it and nothing is stopped by it; the
+    // renderer lets its cells run.
+    pub const WATERFALL: MaterialId = 48;
+    pub const WHITEWATER: MaterialId = 49;
 }
 
 /// The catalog only grows: ids are never reused or changed, new ones are
 /// added at the end and the version goes up. A save made with an older
 /// catalog therefore still opens (see `save::header`).
-pub const CATALOG_VERSION: u32 = 10;
+pub const CATALOG_VERSION: u32 = 11;
 
 /// Every material: the built-in ones, then the registered ones, by id.
 pub fn catalog() -> Vec<Material> {
@@ -597,13 +602,36 @@ fn builtin() -> Vec<Material> {
         wood(0.4, 25.0, m(POST, "post", "hewn post", srgb(127, 72, 41), 700.0, 0.6, false)),
         wood(0.4, 25.0, m(BEAM_X, "beam_x", "hewn beam", srgb(133, 78, 44), 700.0, 0.6, false)),
         wood(0.4, 25.0, m(BEAM_Z, "beam_z", "hewn beam", srgb(133, 78, 44), 700.0, 0.6, false)),
+        hard(0.0, m(WATERFALL, "waterfall", "falling water", srgb(196, 222, 232), 1000.0, 0.0, true)),
+        hard(0.0, m(WHITEWATER, "whitewater", "white water", srgb(236, 244, 248), 300.0, 0.0, true)),
     ]
 }
 
 /// Does this material stop a ray / count as solid for picking & collision?
 #[inline]
 pub fn blocks_ray(m: MaterialId) -> bool {
-    m != ids::AIR && m != ids::WATER
+    m != ids::AIR && !is_water(m)
+}
+
+/// Water, standing or falling.
+pub const WATERS: [MaterialId; 3] = [ids::WATER, ids::WATERFALL, ids::WHITEWATER];
+
+#[inline]
+pub fn is_water(m: MaterialId) -> bool {
+    m == ids::WATER || is_falling(m)
+}
+
+/// Water in the air.
+#[inline]
+pub fn is_falling(m: MaterialId) -> bool {
+    m == ids::WATERFALL || m == ids::WHITEWATER
+}
+
+/// Does nothing stand in a cell of this: air, or water that only falls
+/// through it and gives way to whatever comes there?
+#[inline]
+pub fn is_empty(m: MaterialId) -> bool {
+    m == ids::AIR || is_falling(m)
 }
 
 /// Does this material stop the walking player? Everything that stops a ray

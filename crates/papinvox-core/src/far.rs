@@ -15,10 +15,12 @@
 
 use crate::alpine;
 use crate::flora::{far_tree, FarSpecies, FarTree, FAR_VARIANTS};
-use crate::gen::{relief, small_world, stream_at, GenParams, Scene, StreamAt};
+use crate::gen::{relief, small_world, GenParams, Scene};
 use crate::lod::FarTerrain;
-use crate::material::ids::{DIRT, GRASS, GRAVEL, SAND, SANDSTONE, SNOW, STONE, WATER};
+use crate::material::ids::{DIRT, GRASS, GRAVEL, SAND, SANDSTONE, SNOW, STONE, WATER, WATERFALL, WHITEWATER};
+use crate::river::{stream_at, Columns, StreamAt};
 use crate::rng::{hash2, smoothstep, unit, value_noise};
+use crate::water::Veil;
 use crate::world::{Brick, Chunk, MaterialId, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
 use crate::RES;
 use glam::{IVec2, IVec3, Vec2};
@@ -114,14 +116,21 @@ struct Col {
     sub: MaterialId,
     /// Cells from here up to the top are `sub`, stone below.
     sub_lo: i32,
+    /// The water stands up to here, and more of it falls between these two.
+    water: i32,
+    veil: [(i32, i32); 2],
 }
 
 impl Col {
     #[inline]
-    fn material(&self, y: i32, water: i32) -> MaterialId {
+    fn material(&self, y: i32) -> MaterialId {
         if y >= self.h {
-            if y < water {
+            if y < self.water {
                 WATER
+            } else if (self.veil[0].0..self.veil[0].1).contains(&y) {
+                WATERFALL
+            } else if (self.veil[1].0..self.veil[1].1).contains(&y) {
+                WHITEWATER
             } else {
                 AIR
             }
@@ -198,6 +207,11 @@ impl FarLand {
 
     /// Ground height at (x, z); `st` is the stream at x.
     fn height(&self, x: f32, z: f32, st: &StreamAt) -> f32 {
+        st.lay(z, self.raised(x, z, st))
+    }
+
+    /// The same in a land whose water all stands at one level.
+    fn raised(&self, x: f32, z: f32, st: &StreamAt) -> f32 {
         let base = relief(&self.p, x, z, st);
         let ramp = smoothstep(RAMP.0, RAMP.1, self.outside(x, z));
         if ramp == 0.0 {
@@ -210,7 +224,7 @@ impl FarLand {
             // A broad valley floor, so the river keeps room between the
             // walls. The river's own small bends must not reach the slopes:
             // there they would cut a row of furrows all the way up.
-            let middle = crate::gen::valley_center_z(&self.p, x);
+            let middle = crate::river::valley_center_z(&self.p, x);
             let floor = smoothstep(130.0, 3200.0, (z - middle).abs());
             return base + alpine::lift(self.p.seed, x, z, self.size * 0.5) * ramp * floor;
         }
@@ -234,8 +248,14 @@ impl FarLand {
     pub fn ground_y(&self, x: f32, z: f32) -> f32 {
         let res = RES as f32;
         let o = Vec2::new(x, z).floor().as_ivec2();
-        let h = crate::gen::height_grid(&self.p, o, 1, self.p.scene.height_step(), 1.0 / res, 0.0, |x, z, st| self.height(x, z, st));
+        let h = crate::gen::height_grid(&self.p, o, 1, self.p.scene.height_step(), 1.0 / res, 0.0, |x, z, st| self.raised(x, z, st));
         (h[0] * res).round().max(1.0)
+    }
+
+    /// Heights at the middles of the 10 cm columns of a square, 10 cm units.
+    #[cfg(test)]
+    pub(crate) fn heights(&self, origin: IVec2, side: usize) -> Vec<f32> {
+        crate::gen::height_grid(&self.p, origin, side, 1, 1.0, 0.5, |x, z, st| self.raised(x, z, st))
     }
 
     fn spacing(&self) -> f32 {
@@ -261,7 +281,7 @@ impl FarLand {
         }
         let st = self.stream(x);
         let y = self.height(x, z, &st);
-        if !self.tree_ground(x, z, y) {
+        if !self.tree_ground(x, z, y, st.level(z)) {
             return None;
         }
         let slope = (self.height(x + 15.0, z, &self.stream(x + 15.0)) - y).abs().max((self.height(x, z + 15.0, &st) - y).abs()) / 15.0;
@@ -319,10 +339,10 @@ impl FarLand {
 
     /// Can a tree grow on ground `y` high at (x, z)? Not in or by the water,
     /// not above the tree line.
-    fn tree_ground(&self, x: f32, z: f32, y: f32) -> bool {
+    fn tree_ground(&self, x: f32, z: f32, y: f32, water: f32) -> bool {
         let (middle, _) = self.limits();
         let line = middle + (value_noise(self.p.seed ^ 0x7E1, x / 500.0, z / 500.0) - 0.5) * 300.0;
-        y >= self.p.water_level as f32 + 4.0 && y <= line
+        y >= water + 4.0 && y <= line
     }
 
     /// Trees reaching the box from `lo` to `hi` (x, z).
@@ -340,13 +360,14 @@ impl FarLand {
 
     /// The ground of the column of level cells at (`x`, `z`) (centre, 10 cm
     /// units) with the heights around it, in cells `cell` units wide.
-    fn col(&self, x: f32, z: f32, h: f32, around: [f32; 4], cell: f32) -> Col {
+    fn col(&self, x: f32, z: f32, h: f32, around: [f32; 4], cell: f32, water: i32) -> Col {
         let slope = (around[0] - around[1]).abs().max((around[2] - around[3]).abs()) / (2.0 * cell);
         let cells = ((h / cell).round() as i32).max(1);
+        let wl = water as f32 * cell;
         let (top, sub) = match self.p.scene {
-            Scene::Alpine => self.alpine_ground(x, z, h, slope),
+            Scene::Alpine => self.alpine_ground(x, z, h, slope, wl),
             Scene::Wildwood | Scene::Vale => {
-                if cells < (self.p.water_level as f32 / cell).round() as i32 {
+                if cells < water {
                     (SAND, SAND)
                 } else if self.snowy(x, z, h) {
                     (SNOW, STONE)
@@ -356,11 +377,11 @@ impl FarLand {
                     (GRASS, DIRT)
                 }
             }
-            _ => self.hill_ground(x, z, h, slope),
+            _ => self.hill_ground(x, z, h, slope, wl),
         };
         let depth = if sub == SANDSTONE { 42.0 } else { 6.0 };
         let sub_lo = cells - 1 - ((depth / cell).ceil() as i32).max(1);
-        Col { h: cells, top, sub, sub_lo }
+        Col { h: cells, top, sub, sub_lo, water, veil: [(0, 0); 2] }
     }
 }
 
@@ -370,8 +391,7 @@ impl FarLand {
     }
 
     /// Top and what is under it round the hilly scenes.
-    fn hill_ground(&self, x: f32, z: f32, h: f32, slope: f32) -> (MaterialId, MaterialId) {
-        let wl = self.p.water_level as f32;
+    fn hill_ground(&self, x: f32, z: f32, h: f32, slope: f32, wl: f32) -> (MaterialId, MaterialId) {
         let outside = self.outside(x, z);
         // the scene's own bare tops
         let shelf = match self.p.scene {
@@ -401,9 +421,8 @@ impl FarLand {
     /// What lies on a mountain side: the steeper, the barer. Turf in the
     /// valleys, brown earth and scree on the slopes, rock where nothing
     /// holds, and snow that begins lower where it can lie.
-    fn alpine_ground(&self, x: f32, z: f32, h: f32, slope: f32) -> (MaterialId, MaterialId) {
+    fn alpine_ground(&self, x: f32, z: f32, h: f32, slope: f32, wl: f32) -> (MaterialId, MaterialId) {
         let s = self.p.seed;
-        let wl = self.p.water_level as f32;
         if h < wl {
             return (SAND, SAND);
         }
@@ -533,24 +552,56 @@ impl FarTerrain for FarLand {
             let span = ((12.0 / cell) as i32).clamp(2, 8);
             1 << (31 - span.leading_zeros())
         };
-        let hs = crate::gen::height_grid(&self.p, o - IVec2::ONE, N, step, cell, centre, |x, z, st| self.height(x, z, st));
-        let mut cols = vec![Col { h: 0, top: AIR, sub: AIR, sub_lo: 0 }; (CHUNK * CHUNK) as usize];
+        let hs = crate::gen::height_grid(&self.p, o - IVec2::ONE, N, step, cell, centre, |x, z, st| self.raised(x, z, st));
+        let streams: Vec<StreamAt> = (0..CHUNK).map(|lx| self.stream(((o.x + lx) as f32 + centre) * cell)).collect();
+        let mut cols = vec![Col { h: 0, top: AIR, sub: AIR, sub_lo: 0, water: 0, veil: [(0, 0); 2] }; (CHUNK * CHUNK) as usize];
         // A vertical stack of bricks shares one ground-height interval.
-        let mut bounds = [(i32::MAX, i32::MIN); 16];
+        let mut bounds = [(i32::MAX, i32::MIN, i32::MIN); 16];
         for lz in 0..CHUNK as usize {
             for lx in 0..CHUNK as usize {
                 let k = (lx + 1) + (lz + 1) * N;
                 let (x, z) = (((o.x + lx as i32) as f32 + 0.5) * cell, ((o.y + lz as i32) as f32 + 0.5) * cell);
-                let col = self.col(x, z, hs[k], [hs[k + 1], hs[k - 1], hs[k + N], hs[k - N]], cell);
-                let (deep, top) = &mut bounds[lx / BRICK as usize + 4 * (lz / BRICK as usize)];
+                let st = &streams[lx];
+                let water = (st.level(z) / cell).round() as i32;
+                let mut col = self.col(x, z, hs[k], [hs[k + 1], hs[k - 1], hs[k + N], hs[k - N]], cell, water);
+                if st.ledge(z) {
+                    (col.top, col.sub) = (STONE, STONE);
+                }
+                if shift > 0 {
+                    let cells = |(a, b): (f32, f32)| {
+                        if b > a {
+                            ((a / cell).round() as i32, ((b / cell).round() as i32).max((a / cell).round() as i32 + 1))
+                        } else {
+                            (0, 0)
+                        }
+                    };
+                    col.veil = st.veil(z, cell).map_or([(0, 0); 2], |v| v.map(cells));
+                }
+                // (rock that is all one material, and air)
+                let (deep, top, wet) = &mut bounds[lx / BRICK as usize + 4 * (lz / BRICK as usize)];
                 *deep = (*deep).min(col.sub_lo.min(col.h - 1));
-                *top = (*top).max(col.h);
+                *top = (*top).max(col.h.max(col.veil[0].1).max(col.veil[1].1));
+                *wet = (*wet).max(water);
                 cols[lx + lz * CHUNK as usize] = col;
             }
         }
-        let water = (self.p.water_level as f32 / cell).round() as i32;
+        // the finest cells have the falls as the simulation knows them
+        let mut veils: Vec<(i32, i32, Veil)> = vec![];
+        let mut river = None;
+        for k in (0..16).filter(|_| shift == 0) {
+            let (bx, bz) = (k % 4, k / 4);
+            let c = (o.x / BRICK + bx, o.y / BRICK + bz);
+            if streams[(bx * BRICK) as usize].below_ledge(c.1 as f32 + 0.5) {
+                let found = river.get_or_insert_with(|| Columns::new(&self.p)).veils(c);
+                veils.extend(found.into_iter().map(|v| (bx, bz, v)));
+            }
+        }
+        for (bx, bz, v) in &veils {
+            let b = &mut bounds[(bx + 4 * bz) as usize];
+            b.1 = b.1.max(v.rows().1);
+        }
         let lowest = bounds.iter().map(|b| b.0).min().unwrap();
-        let highest = bounds.iter().map(|b| b.1).max().unwrap().max(water);
+        let highest = bounds.iter().map(|b| b.1.max(b.2)).max().unwrap();
         let mut chunks: Vec<Option<Chunk>> = cy
             .clone()
             .map(|cy| {
@@ -565,25 +616,26 @@ impl FarTerrain for FarLand {
                 let mut any = false;
                 for bz in 0..4 {
                     for bx in 0..4 {
-                        let (deep, hmax) = bounds[(bx + 4 * bz) as usize];
+                        let (deep, hmax, wet) = bounds[(bx + 4 * bz) as usize];
                         for by in 0..4 {
                             let b0 = y0 + by * BRICK;
                             let slot = (bx + by * 4 + bz * 16) as usize;
                             let brick = if b0 + BRICK <= deep {
                                 Brick::Uniform(STONE)
-                            } else if b0 >= hmax.max(water) {
+                            } else if b0 >= hmax.max(wet) {
                                 continue;
-                            } else if b0 >= hmax && b0 + BRICK <= water {
-                                Brick::Uniform(WATER)
                             } else {
                                 let mut d = Box::new([AIR; CELLS_PER_BRICK]);
                                 for lz in 0..BRICK {
                                     for lx in 0..BRICK {
                                         let c = &cols[(bx * BRICK + lx + (bz * BRICK + lz) * CHUNK) as usize];
                                         for ly in 0..BRICK {
-                                            d[(lx + ly * BRICK + lz * BRICK * BRICK) as usize] = c.material(b0 + ly, water);
+                                            d[(lx + ly * BRICK + lz * BRICK * BRICK) as usize] = c.material(b0 + ly);
                                         }
                                     }
+                                }
+                                for (_, _, v) in veils.iter().filter(|v| (v.0, v.1) == (bx, bz)) {
+                                    v.pour(b0, &mut d);
                                 }
                                 let mut b = Brick::Mixed(d);
                                 b.compact();
@@ -626,7 +678,7 @@ impl FarTerrain for FarLand {
         let res = RES as f32;
         let (lo, hi) = (lo.as_vec2() / res, hi.as_vec2() / res);
         let far = [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)].iter().map(|c| self.outside(c.x, c.y)).fold(0.0, f32::max);
-        let relief_max = if self.p.scene.woodland() { self.p.water_level as f32 + 132.0 } else { RELIEF_MAX };
+        let relief_max = if self.p.scene.woodland() { self.p.water_level as f32 + 132.0 } else { RELIEF_MAX } + self.stream(lo.x.max(hi.x)).raised().max(0.0);
         let top = relief_max + smoothstep(RAMP.0, RAMP.1, far) * self.limits().1 + TREE_MAX + 10.0;
         (top * res).ceil() as i32
     }
@@ -725,8 +777,8 @@ mod tests {
             }
             for x in [-3000.0, -700.0, -100.0, 800.0, 4000.0] {
                 for h in [96.0, 97.0, 140.0, 380.0] {
-                    assert_eq!(land.col(x, 200.0, h, [h; 4], 1.0).top, GRASS);
-                    assert_eq!(land.col(x, 200.0, h, [h - 2.0, h + 2.0, h, h], 1.0).top, STONE);
+                    assert_eq!(land.col(x, 200.0, h, [h; 4], 1.0, 96).top, GRASS);
+                    assert_eq!(land.col(x, 200.0, h, [h - 2.0, h + 2.0, h, h], 1.0, 96).top, STONE);
                 }
             }
         }
@@ -745,11 +797,11 @@ mod tests {
         assert!(copper > 100 && birch > 85, "copper {copper}, birch {birch}");
         for cell in [1.0, 4.0, 16.0] {
             let h = 600.0;
-            let face = far.col(-3500.0, 2600.0, h, [h + cell, h - cell, h, h], cell);
-            assert_eq!(face.material(face.h - 1, 0), SANDSTONE);
-            assert_eq!(face.material(face.h - 2, 0), SANDSTONE);
-            let meadow = far.col(-3500.0, 2600.0, h, [h; 4], cell);
-            assert_eq!(meadow.material(meadow.h - 1, 0), GRASS);
+            let face = far.col(-3500.0, 2600.0, h, [h + cell, h - cell, h, h], cell, 0);
+            assert_eq!(face.material(face.h - 1), SANDSTONE);
+            assert_eq!(face.material(face.h - 2), SANDSTONE);
+            let meadow = far.col(-3500.0, 2600.0, h, [h; 4], cell, 0);
+            assert_eq!(meadow.material(meadow.h - 1), GRASS);
         }
     }
 
@@ -854,13 +906,13 @@ mod tests {
                 let x = x as f32 + 0.5;
                 let st = far.stream(x);
                 for side in [-1.0, 1.0] {
-                    let z = crate::gen::valley_center_z(&p, x) + side * 1500.0;
+                    let z = crate::river::valley_center_z(&p, x) + side * 1500.0;
                     if far.outside(x, z) < RAMP.1 {
                         continue;
                     }
                     // half way up the walls the lift is a fixed share of the
                     // mountains, wherever the stream itself swings to
-                    let lift = far.height(x, z, &st) - relief(&p, x, z, &st);
+                    let lift = far.raised(x, z, &st) - relief(&p, x, z, &st);
                     let whole = alpine::lift(seed, x, z, home);
                     let share = smoothstep(130.0, 3200.0, 1500.0);
                     assert!((lift - whole * share).abs() < 0.5, "seed {seed} at {x}, {z}: {lift} of {whole}");

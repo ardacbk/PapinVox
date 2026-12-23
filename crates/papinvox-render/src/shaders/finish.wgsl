@@ -165,6 +165,7 @@ fn mirror_shade(h: Hit, p: vec3<f32>, d: vec3<f32>, lvl: i32, bh: BodyHit, rays:
 // shows should have the shadows of the lights there too.
 fn mirror(p: vec3<f32>, d: vec3<f32>, rough: f32, rays: bool, px: vec2<u32>, max_steps: u32) -> vec3<f32> {
     pass_glass = true;
+    see_falls = true;
     glass_seen = 0u;
     if (rough > 0.25 && !rays) {
         // A faint image smeared by frost is no more than broad colours: the

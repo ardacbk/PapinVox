@@ -15,6 +15,7 @@ struct Params {
     sel_normal: vec4<i32>,  // xyz normal, w = brush radius (cells)
     resolution: vec4<u32>,  // xy internal resolution, z = frame
     ripple: vec4<f32>,      // ripple window: xy = low corner (texels), z = texel size (cells), w = texels across
+    current: array<vec4<f32>, 3>, // currents by scale: xy = low corner (cells), z = texel size (cells; 0: none), w = what a full texel is (cells/s)
     jitter: vec4<f32>,      // xy = sub-pixel ray offset this frame (pixels, TAA), z = far filter on, w = light shafts on
     key_light: vec4<f32>,   // rgb = key light (sun or moon, along sun_dir), w = night (0 day .. 1 night)
     sky_sun: vec4<f32>,     // xyz = the sun's own direction, w = cloud cover 0..1

@@ -23,7 +23,7 @@ fn kind(number: u32, compute: bool) -> BindingType {
         DEPTH_OUT => out(SCENE_DEPTH_FORMAT),
         Z_OUT => out(SCENE_Z_FORMAT),
         SUN_MAP_OUT | SUN_GLASS_OUT => out(SUN_MAP_FORMAT),
-        RIPPLES | DEPTH | PICTURE | SUN_MAP | Z | SUN_GLASS => texture(false, D2),
+        RIPPLES | CURRENTS | DEPTH | PICTURE | SUN_MAP | Z | SUN_GLASS => texture(false, D2),
         LOOK_NOISE => texture(true, D3),
         LOOK_LUT => texture(true, D2),
         LOOK_SAMPLER => BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
@@ -75,6 +75,7 @@ pub(crate) const DAYLIGHT: u32 = 38;
 pub(crate) const FAINT_IMAGES: u32 = 39;
 pub(crate) const SURFACES: u32 = 40;
 pub(crate) const PLACES: u32 = 41;
+pub(crate) const CURRENTS: u32 = 43;
 pub(crate) const BLUEPRINT: u32 = 42;
 
 /// The numbers one pass uses, and their layout.

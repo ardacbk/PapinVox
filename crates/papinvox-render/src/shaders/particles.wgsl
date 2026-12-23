@@ -147,10 +147,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     o.normal = n;
     var albedo = vec3<f32>(0.70, 0.84, 0.90);
     if (kind == K_SPRAY || kind == K_PARCEL) {
-        albedo = mix(vec3<f32>(0.19, 0.59, 0.81), vec3<f32>(1.0, 0.98, 0.85), shade);
+        albedo = mix(vec3<f32>(0.46, 0.68, 0.76), vec3<f32>(0.94, 0.98, 1.0), sqrt(shade));
         albedo *= 1.0 + 1.8 * step(0.85, shade) * max(n.y, 0.0);
     }
-    if (kind == K_FOAM) { albedo = mix(vec3<f32>(0.43, 0.78, 0.85), vec3<f32>(0.97, 1.0, 0.94), shade); }
+    if (kind == K_FOAM) { albedo = mix(vec3<f32>(0.62, 0.80, 0.85), vec3<f32>(0.95, 0.99, 1.0), shade); }
     if (kind == K_BUBBLE) { albedo = vec3<f32>(0.85, 0.95, 1.0) * 1.3; }
     if (kind == K_DEBRIS || kind == K_LEAF || kind == K_BANK) { albedo = palette[mat].rgb; }
     if (kind == K_BANK && mat == MAT_GRASS) {

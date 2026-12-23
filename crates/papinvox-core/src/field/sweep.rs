@@ -184,7 +184,7 @@ pub(super) fn sweep(patch: &Patch<'_>, at: IVec3, r: i32, to: IVec3, cut: bool) 
                 }
                 let Some(brick) = patch.brick(p) else { continue };
                 match *brick {
-                    Brick::Uniform(m) if m != AIR && !wildflower(m) => continue,
+                    Brick::Uniform(m) if !is_empty(m) && !wildflower(m) => continue,
                     _ => {}
                 }
                 for x in start..x.min(hi.x + 1) {
@@ -203,9 +203,7 @@ pub(super) fn sweep(patch: &Patch<'_>, at: IVec3, r: i32, to: IVec3, cut: bool) 
                     }
                     let p = at + d;
                     let m = brick.get(cell_index_in_brick(split_cell(p).1));
-                    let open = m == AIR || wildflower(m);
-                    let change = open && (m != AIR || patch.dry(p));
-                    if !change || d2 > near && d2 > (size * rim.at(p)).powi(2) {
+                    if !(is_empty(m) || wildflower(m)) || d2 > near && d2 > (size * rim.at(p)).powi(2) {
                         continue;
                     }
                     append(&mut writes, p, fill);
@@ -249,7 +247,7 @@ mod tests {
         let sim = Sim::new(world);
         let at = IVec3::new(21, 16, 39);
         for (r, to) in [(4, IVec3::ZERO), (13, IVec3::new(9, -6, 1)), (24, IVec3::new(-11, 10, -3))] {
-            let patch = Patch::new(&sim.world, &sim.water, at, r + 7);
+            let patch = Patch::new(&sim.world, at, r + 7);
             let pad = IVec3::splat((r as f32 * (1. + ROUGH)).ceil() as i32);
             let (lo, hi) = (IVec3::ZERO.min(to) - pad, IVec3::ZERO.max(to) + pad);
             let rim = Rim::new(at + lo, at + hi, r);
@@ -300,9 +298,8 @@ mod tests {
     #[test]
     fn a_tunnel_curves_and_its_wall_is_uneven_but_whole() {
         let w = cliff();
-        let water = Water::new();
         let (at, to) = (IVec3::new(19, 40, 40), IVec3::new(-9, -6, 7));
-        let writes = plan(&w, &water, at, 8, Stroke::Sweep { to, cut: true });
+        let writes = plan(&w, at, 8, Stroke::Sweep { to, cut: true });
         assert!(writes.iter().all(|&(p, m)| m == AIR && w.material(p) == STONE));
         for i in 0..=3 {
             assert!(writes.contains(&(at + to * i / 3, AIR)));
@@ -315,6 +312,6 @@ mod tests {
     fn nothing_grows_out_of_thin_air() {
         let w = cliff();
         let mode = Stroke::Sweep { to: IVec3::X * 4, cut: false };
-        assert!(plan(&w, &Water::new(), IVec3::new(60, 60, 60), 6, mode).is_empty());
+        assert!(plan(&w, IVec3::new(60, 60, 60), 6, mode).is_empty());
     }
 }

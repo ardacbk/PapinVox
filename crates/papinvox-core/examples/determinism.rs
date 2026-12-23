@@ -135,17 +135,15 @@ fn main() {
         );
         let w = &sim.water;
         println!(
-            "        water: init {:.1} ms, {} steps, step max {} us (display max {} us), active max {} cells, units {} = {} + {} sources - {} sinks (displace lost {}), rejected no-room {}",
-            w.stats.init_us as f64 / 1e3,
+            "        water: {} steps, {} columns and {} openings awake at the end, {} units moving about = {} natural + {} poured - {} drained, balanced {}, rejected no-room {}",
             w.stats.steps,
-            w.stats.step_us_max,
-            w.stats.display_us_max,
-            w.stats.active_max,
-            w.held(),
-            w.initial,
+            w.stats.columns,
+            w.stats.openings,
+            w.total(),
+            w.nature,
             w.sources,
             w.sinks,
-            w.stats.displace_lost,
+            w.balanced(),
             sim.counters.rejected_no_room
         );
         digests.push(sim.digest());

@@ -63,7 +63,7 @@ impl Engine {
         let delta = hook.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 0.28 * cpm - p.pos;
         let d = delta.length() / cpm;
         let elapsed = self.sim.tick.saturating_sub(self.field.swing.unwrap_or(0));
-        let lost = self.sim.world.is_loaded(hook) && self.sim.world.material(hook) == AIR;
+        let lost = self.sim.world.is_loaded(hook) && !self.sim.world.is_solid(hook);
         if !(0.54..=30.0).contains(&d) || elapsed > 240 || lost || self.action_held(action::JUMP) {
             self.cancel_hook();
             return None;

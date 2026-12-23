@@ -13,6 +13,7 @@ mod bloom;
 mod blueprint;
 mod bodies;
 mod camera;
+mod currents;
 pub mod effects;
 mod finish;
 mod flames;
@@ -50,6 +51,7 @@ pub use sky::{key_light, sun_at, DEFAULT_HOUR};
 pub use timer::PassTimes;
 
 use bind::*;
+use currents::Currents;
 use gpu::*;
 use lights::*;
 use lod::*;
@@ -125,6 +127,9 @@ pub struct Params {
     /// Water ripples: the window's corner (texels), a texel's size (cells; 0:
     /// there are none) and texels across.
     pub ripple: [f32; 4],
+    /// The water's current, by scale: the low corner (cells), a texel's size
+    /// (cells; 0: there is none) and what a full texel is (cells/s).
+    pub current: [[f32; 4]; papinvox_core::water::SCALES.len()],
     pub jitter: [f32; 4],
     /// Key light (the sun by day, the moon by night): linear RGB, w = how
     /// far into the night it is (0 day, 1 night). `sun_dir` is its direction.

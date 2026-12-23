@@ -32,7 +32,7 @@ impl Fuel {
                     let x = bits.trailing_zeros() as i32;
                     bits &= bits - 1;
                     let p = IVec3::new(x, y as i32, z as i32);
-                    let water = |q: IVec3| q.min_element() >= 0 && q.max_element() < BRICK && cell(cell_index_in_brick(q)) == ids::WATER;
+                    let water = |q: IVec3| q.min_element() >= 0 && q.max_element() < BRICK && is_water(cell(cell_index_in_brick(q)));
                     if IVec3::AXES.into_iter().any(|d| water(p + d) || water(p - d)) {
                         *row &= !(1 << x);
                         wet(p);

@@ -22,18 +22,9 @@ pub fn acceptance_commands() -> Vec<TimedCommand> {
     vec![dig(OPEN_TICK, 1, l.dam), dig(CUT_TICK, 2, l.post)]
 }
 
-/// Water units inside a box of cells (summed over the water cells it covers).
+/// Water units inside a box of cells.
 pub fn water_in(sim: &crate::sim::Sim, (lo, hi): (IVec3, IVec3)) -> i64 {
-    let (a, b) = (crate::water::wcell(lo), crate::water::wcell(hi - IVec3::ONE));
-    let mut n = 0i64;
-    for z in a.z..=b.z {
-        for y in a.y..=b.y {
-            for x in a.x..=b.x {
-                n += sim.water.vol(IVec3::new(x, y, z)) as i64;
-            }
-        }
-    }
-    n
+    sim.water.units_in(&sim.world, lo, hi)
 }
 
 #[cfg(test)]
@@ -58,7 +49,7 @@ mod tests {
     fn p12_t01_end_to_end() {
         let (_, mut sim) = start();
         let l = AcceptanceLayout::default();
-        let total = sim.water.total;
+        let total = sim.water.all_units(&sim.world);
         while sim.tick < OPEN_TICK {
             sim.step();
         }
@@ -102,7 +93,7 @@ mod tests {
         }
         let dx = (sim.bodies[0].com_world().x - x0) * crate::VOXEL_M;
         assert!(dx > 0.5, "plank should drift downstream, moved {dx:.2} m");
-        assert_eq!(sim.water.held(), total, "water volume is conserved");
+        assert_eq!(sim.water.all_units(&sim.world), total, "water volume is conserved");
         println!("basin after: {} units", water_in(&sim, l.basin));
     }
 
@@ -123,7 +114,7 @@ mod tests {
         b.step();
         let solid = |s: &Sim| s.world.material_counts().iter().filter(|(m, _)| crate::material::blocks_ray(**m)).map(|(_, n)| *n).sum::<u64>();
         assert_eq!(solid(&a), solid(&b), "solid cells at the first tick");
-        assert_eq!(a.water.total, b.water.total, "water at the first tick");
+        assert_eq!(a.water.total(), b.water.total(), "water at the first tick");
         assert_eq!(a.water.state_hash(), b.water.state_hash(), "water at the first tick");
         assert_eq!(a.bodies.iter().map(|x| x.id).collect::<Vec<_>>(), b.bodies.iter().map(|x| x.id).collect::<Vec<_>>(), "body ids");
         let mut worst = 0f32;
@@ -138,6 +129,6 @@ mod tests {
             a.water.state_hash() == b.water.state_hash()
         );
         assert!(worst <= 0.1, "plank {worst:.3} m from the uninterrupted run");
-        assert_eq!(a.water.held(), b.water.held());
+        assert_eq!(a.water.total(), b.water.total());
     }
 }

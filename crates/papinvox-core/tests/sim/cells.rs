@@ -47,27 +47,22 @@ fn rock(n: IVec3, room: (IVec3, IVec3)) -> World {
     w
 }
 
-/// A cell is UNIT / 512 of a water unit: placed water must still count,
-/// and the balance must hold.
+/// Placed water counts to the unit, falls and comes to rest on the floor.
 #[test]
 fn placed_water_counts() {
     let room = (IVec3::new(16, 16, 16), IVec3::new(80, 80, 80));
     let mut sim = Sim::new(rock(IVec3::new(3, 3, 3), room));
-    assert_eq!(sim.water.total, 0);
-    // 64 × 16 × 64 cells = 4 × 1 × 4 full 20 cm water cells (16 cells across) of 512 units
+    let all = 64 * 16 * 64 * i64::from(papinvox_core::water::PART);
     sim.submit(Command::Edit { op_id: 1, shape: EditShape::Box { min: IVec3::new(16, 48, 16), max: IVec3::new(80, 64, 80) }, material: WATER });
     sim.step();
-    assert_eq!(sim.water.held(), 16 * 512, "placed water in units");
-    for _ in 0..300 {
+    assert_eq!((sim.water.sources, sim.water.all_units(&sim.world)), (all, all));
+    for _ in 0..900 {
         sim.step();
     }
-    let wt = &mut sim.water;
-    assert!(wt.balanced(), "water balance");
-    let (sum, over) = wt.audit(&sim.world);
-    assert_eq!((sum, over), (wt.total, 0));
-    // it fell to the floor of the room: the lowest water layer holds water
-    let floor: i64 = (0..4).flat_map(|x| (0..4).map(move |z| (x, z))).map(|(x, z)| wt.vol(IVec3::new(1 + x, 1, 1 + z)) as i64).sum();
-    assert!(floor > 0, "water reached the floor");
+    assert!(sim.water.balanced());
+    assert_eq!(sim.water.all_units(&sim.world), all);
+    let foot = sim.water.units_in(&sim.world, room.0, IVec3::new(80, 33, 80));
+    assert_eq!(foot, all, "all of it lies on the floor");
 }
 
 /// The placement guard: the player is 48 cells wide and 132 tall, and a block at the shoulder is refused.

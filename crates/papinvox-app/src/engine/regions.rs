@@ -31,11 +31,11 @@ pub enum BoxOp {
 fn recoloured(world: &World, shape: &EditShape, material: MaterialId, surface: bool) -> Option<(Prefab, IVec3)> {
     let (lo, hi) = shape.bounds();
     let mut out = Prefab::new(hi - lo);
-    let open = |p: IVec3| matches!(world.material(p), AIR | ids::WATER);
+    let open = |p: IVec3| !blocks_ray(world.material(p));
     let mut any = false;
     shape.for_each_cell(|p| {
         let m = world.material(p);
-        if m == AIR || m == ids::WATER || m == material || is_foliage(m) != is_foliage(material) {
+        if !blocks_ray(m) || m == material || is_foliage(m) != is_foliage(material) {
             return;
         }
         if surface && ![IVec3::X, IVec3::Y, IVec3::Z].into_iter().any(|d| open(p + d) || open(p - d)) {
@@ -57,7 +57,7 @@ impl Engine {
     /// changing their shape; `surface` leaves what is under the surface as
     /// it is. Returns the op id, or `None` when nothing there would change.
     pub fn paint(&mut self, shape: EditShape, material: MaterialId, surface: bool) -> Option<u64> {
-        if material == AIR || material == ids::WATER {
+        if !blocks_ray(material) {
             return None;
         }
         let (prefab, at) = recoloured(&self.sim.world, &shape, material, surface)?;
@@ -110,7 +110,7 @@ impl Engine {
             (None, Some((_, m))) => m,
             (None, None) => return None,
         };
-        if m == AIR || m == ids::WATER {
+        if !blocks_ray(m) {
             return None;
         }
         if !self.controls.materials.contains(&m) {

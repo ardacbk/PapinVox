@@ -120,12 +120,11 @@ impl Engine {
     }
 
     /// Query a cell in the active world or the surrounding fine terrain
-    /// before it has been streamed into the simulation.
+    /// before it has been streamed into the simulation. Water that falls
+    /// there gives way to what is built, so it reads as air.
     pub fn site_material(&self, cell: IVec3) -> MaterialId {
-        if self.sim.world.is_loaded(cell) {
-            return self.sim.world.material(cell);
-        }
-        self.near().map_or(AIR, |n| n.world.material(cell))
+        let world = if self.sim.world.is_loaded(cell) { Some(&self.sim.world) } else { self.near().map(|n| &n.world) };
+        world.map(|w| w.material(cell)).filter(|&m| !is_empty(m)).unwrap_or(AIR)
     }
 
     pub(super) fn clear_site(&self, p: &Prefab, at: IVec3, wet: bool) -> bool {

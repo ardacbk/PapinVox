@@ -5,7 +5,7 @@
 //! list of emitters per frame. Nothing here is fed back into the simulation,
 //! so effects are not part of the state, the digest or checkpoints.
 
-use crate::material::{blocks_ray, ids};
+use crate::material::{blocks_ray, ids, is_empty, is_water};
 use crate::rng::Rng;
 use crate::sim::Sim;
 use crate::world::{EditShape, MaterialId, World};
@@ -111,6 +111,8 @@ pub struct Effects {
     pub splashes: Vec<(Vec3, f32)>,
     small: Vec<[f32; 4]>,
     pub stats: EffectStats,
+    /// The surface of the water round the eye ([`Effects::look`]).
+    pub chart: crate::water::Chart,
     rng: Rng,
     last_step: u64,
     /// Body id → submerged fraction at the last update.
@@ -139,6 +141,8 @@ fn dm() -> f32 {
 /// The usual drop and foam sizes, 2.5 and 5 cm.
 const SMALL: u32 = crate::RES as u32 / 4;
 const BIG: u32 = crate::RES as u32 / 2;
+/// Columns of falling water that throw spray up in a tick.
+const FALLS_A_TICK: f32 = 40.0;
 
 impl Effects {
     /// Carry the skin of the cut in low arcs towards the bank that
@@ -268,6 +272,7 @@ impl Effects {
             splashes: Vec::new(),
             small: Vec::new(),
             stats: EffectStats::default(),
+            chart: Default::default(),
             rng: Rng::new(0x5EA_5BA7),
             last_step: 0,
             wet: Vec::new(),
@@ -401,7 +406,7 @@ impl Effects {
                         }
                     }
                 }
-                if m == ids::AIR {
+                if is_empty(m) {
                     at = Some(c.as_vec3() + 0.5);
                     break;
                 }
@@ -482,6 +487,12 @@ impl Effects {
         self.budget_used = 0;
     }
 
+    /// Bring [`Effects::chart`] up to date round the eye (cells). Without
+    /// it falls that nothing disturbs throw no spray.
+    pub fn look(&mut self, sim: &Sim, eye: Vec3) {
+        self.chart.follow(&sim.water, &sim.world, eye);
+    }
+
     /// Emit from the latest water step and from bodies hitting the water.
     /// Emitters queued earlier this frame (digging, placing) are kept: call
     /// [`Effects::begin_frame`] once at the start of each frame.
@@ -501,77 +512,61 @@ impl Effects {
         self.stats.update_us_max = self.stats.update_us_max.max(self.stats.update_us_last);
     }
 
-    fn emit_water(&mut self, sim: &mut Sim) {
-        let s = 2 * crate::RES; // solid cells per water cell
-        let sf = s as f32;
+    /// Spray, foam and bubbles where water comes down or breaks.
+    fn emit_water(&mut self, sim: &Sim) {
         let cm = crate::VOXEL_M;
-        let unit_ms = 0.5 * crate::water::FLOW_MS_PER_UNIT;
-        let mut flow: Vec<(IVec3, IVec3)> = sim.water.flow.iter().map(|(&w, &f)| (w, f)).collect();
-        flow.sort_unstable_by_key(|e| (e.0.x, e.0.y, e.0.z));
-        let (world, water) = (&sim.world, &mut sim.water);
         let (small, big) = (SMALL, BIG);
-        for (w, f) in flow {
-            if self.budget_used >= MAX_NEW_PER_FRAME / 2 {
-                break;
-            }
-            let base = (w * s).as_vec3();
-            let here = water.vol(w);
-            if here == 0 {
+        // what came down in the step, and what falls all the time
+        let mut landings = sim.water.landings().to_vec();
+        landings.extend(self.chart.feet().iter().filter(|f| f.natural).map(|f| f.in_a_tick()));
+        // (of a wide fall a part of it each time, all along)
+        let share = (FALLS_A_TICK / landings.len().max(1) as f32).min(1.0);
+        for l in landings {
+            if share < 1.0 && self.rng.f32() >= share {
                 continue;
             }
-            let top = (w.y as f32 + water.fill_height(world, w).clamp(0.0, 1.0)) * sf;
-            let surface = Vec3::new(base.x + sf * 0.5, top + 0.5, base.z + sf * 0.5);
-            let cell_box = Vec3::new(sf * 0.5, 0.0, sf * 0.5);
-            // A full reservoir also has a vertical flow when it feeds a
-            // drain. Only the momentum lost by a free jet or a breaking
-            // wave at the exposed surface makes foam and spray.
-            let fall = water.landings.get(&w).copied().unwrap_or(0);
-            if water.down.contains_key(&w) {
-                continue;
+            let Some(level) = sim.water.surface(&sim.world, l.at) else { continue };
+            let surface = Vec3::new(l.at.x, level + 0.5, l.at.z);
+            // what the water it falls into has to take up, N s
+            let push = l.units as f32 / crate::water::LITRE as f32 * -l.vel.y.min(0.0);
+            let strength = (push * 0.5).sqrt().min(1.5);
+            let area = Vec3::new(0.5 * dm(), 0.0, 0.5 * dm());
+            if self.rng.f32() < 0.25 {
+                self.ripple(surface.x, surface.z, dm(), (0.08 * strength).min(0.09));
             }
-            let above = w + IVec3::Y;
-            if water.vol(above) > 0 && !water.down.contains_key(&above) {
-                continue;
-            }
-            if fall > 0 {
-                // falling water lands here: droplets up and out, foam on
-                // top, and air pulled under that comes back up as bubbles
-                let strength = (fall as f32 / 512.0).sqrt().min(1.5);
-                self.ripple(surface.x, surface.z, sf, 0.12 * strength);
-                // The impact map is momentum in volume units at 3 m/s.
-                // A small fraction becomes short-lived 2.5 cm droplets.
-                let impulse = fall as f32 * 3. / f32::from(crate::water::UNIT);
-                let n = self.count(impulse * 0.04 / (0.015625 * 1.5)).min(10);
+            let n = self.count(push * 1.6).min(10);
+            self.emit(Emitter {
+                spread: area,
+                jitter: 0.6 / cm,
+                up: 2.0 * strength / cm,
+                vel: Vec3::new(0.0, strength / cm, 0.0),
+                size: small,
+                life: (0.6, 1.6),
+                ..Emitter::new(Kind::Spray, surface, n)
+            });
+            let foam = self.count(push * 0.5).min(3);
+            self.emit(Emitter { spread: area, vel: l.vel.with_y(0.0) * (0.5 / cm), size: big, life: (1.0, 3.0), ..Emitter::new(Kind::Foam, surface, foam) });
+            let bubbles = self.count(push * 0.4).min(3);
+            self.emit(Emitter {
+                spread: area + Vec3::Y * dm(),
+                jitter: 0.1 / cm,
+                size: small,
+                life: (1.0, 2.0),
+                ..Emitter::new(Kind::Bubble, surface - Vec3::Y * (1.5 * dm() + 1.0), bubbles)
+            });
+        }
+        // fast water breaks up and carries foam along
+        let rapid: Vec<(Vec3, Vec3)> = sim.water.flowing().filter(|f| f.1.length_squared() > 1.0).map(|f| (f.0, f.1)).collect();
+        let share = (600.0 / rapid.len().max(1) as f32).min(1.0);
+        for (at, v) in rapid {
+            let speed = v.length();
+            if self.rng.f32() < share * ((speed - 1.0) * 0.12).min(0.2) {
                 self.emit(Emitter {
-                    spread: cell_box,
-                    jitter: 0.6 / cm,
-                    up: 2.0 * strength / cm,
-                    vel: Vec3::new(0.0, strength / cm, 0.0),
-                    size: small,
-                    life: (2.0, 2.5),
-                    ..Emitter::new(Kind::Spray, surface, n)
-                });
-                self.emit(Emitter { spread: cell_box, size: big, life: (2.0, 5.0), ..Emitter::new(Kind::Foam, surface, n / 2) });
-                let depth = sf * 1.5;
-                let nb = self.count(0.5 * impulse).min(4);
-                self.emit(Emitter {
-                    spread: Vec3::new(sf * 0.5, depth * 0.5, sf * 0.5),
-                    jitter: 0.1 / cm,
-                    size: small,
-                    life: (1.5, 3.0),
-                    ..Emitter::new(Kind::Bubble, surface - Vec3::new(0.0, depth * 0.5 + 1.0, 0.0), nb)
-                });
-            }
-            // fast flow along the surface: foam
-            let hv = Vec2::new(f.x as f32, f.z as f32) * unit_ms;
-            let speed = hv.length();
-            if speed > 0.25 && water.vol(w + IVec3::Y) == 0 && self.rng.f32() < ((speed - 0.25) * 0.6).min(0.8) {
-                self.emit(Emitter {
-                    spread: cell_box,
-                    vel: Vec3::new(hv.x, 0.0, hv.y) / cm,
+                    spread: Vec3::new(0.5 * dm(), 0.0, 0.5 * dm()),
+                    vel: v / cm,
                     size: big,
-                    life: (2.0, 5.0),
-                    ..Emitter::new(Kind::Foam, surface, 1)
+                    life: (0.8, 2.5),
+                    ..Emitter::new(Kind::Foam, at + Vec3::Y * 0.5, 1)
                 });
             }
         }
@@ -614,7 +609,7 @@ impl Effects {
             while p.y < top && world.material(p) == ids::WATER {
                 p.y += 1;
             }
-            if p.y == bottom || p.y == top || world.material(p) != ids::AIR {
+            if p.y == bottom || p.y == top || !is_empty(world.material(p)) {
                 continue;
             }
             let lip = Vec3::new(bow.x, p.y as f32 + 0.5, bow.z);
@@ -721,32 +716,21 @@ impl Effects {
         self.wet = wet;
     }
 
-    /// Only the simulation advances airborne water. Draw a short, solid
-    /// trail behind each leading edge. A hit removes the whole parcel,
-    /// including when it strikes a moving surface ahead of the forecast.
+    /// Loose drops and the water in the buckets of bodies, drawn anew each
+    /// frame where the simulation has them, as cubes of their volume. (What
+    /// pours over a lip falls through cells of the world.)
     fn emit_flights(&mut self, sim: &Sim) {
-        let tick = sim.tick.saturating_sub(1);
         let cm = crate::VOXEL_M;
-        for f in &sim.water.flights {
-            if tick < f.launch || tick >= f.land {
-                continue;
-            }
-            let (pos, vel) = f.sample(tick);
-            let cells = f.units as f32 / crate::water::UNITS_PER_M3 / cm.powi(3);
-            // A parcel of falling water is a lump: one cube of about its
-            // volume, or a few of them nose to tail.
-            let size = (cells.cbrt() * 0.8).round().clamp(1.0, 6.0);
-            let n = (cells / size.powi(3)).round().clamp(1.0, 4.0);
-            let stride = size / vel.length().max(1.0);
-            self.emit(Emitter { vel, size: size as u32, life: (stride, stride), ..Emitter::new(Kind::Parcel, pos, n as u32) });
+        let dt = crate::sim::DT as f32;
+        for d in sim.water.drops() {
+            let size = crate::water::cube(d.units).round().clamp(1.0, 6.0);
+            self.emit(Emitter { vel: d.vel / cm, size: size as u32, life: (dt, dt), ..Emitter::new(Kind::Parcel, d.pos, 1) });
         }
-        // Use the deposits that actually reached water. A predicted landing
-        // on the other side of a moving obstacle must never leave a ring.
-        let diameter = 2. * dm();
-        for &(t, w, units) in &sim.water.arrivals {
-            if t >= self.seen_tick {
-                let p = (w.as_vec3() + 0.5) * diameter;
-                self.ripple(p.x, p.z, diameter, (units as f32 * 0.00012).min(0.09));
+        for b in &sim.bodies {
+            let Some(held) = sim.water.held_by(b.id) else { continue };
+            for (at, units) in held.places(b) {
+                let size = crate::water::cube(units).round().clamp(1.0, 4.0);
+                self.emit(Emitter { size: size as u32, life: (dt, dt), ..Emitter::new(Kind::Parcel, at, 1) });
             }
         }
         self.seen_tick = sim.tick;
@@ -846,7 +830,7 @@ impl Effects {
                 continue;
             }
             let m = world.material(c);
-            if m == ids::WATER {
+            if is_water(m) {
                 wet += 1;
             }
             if !blocks_ray(m) {
@@ -885,7 +869,7 @@ impl Effects {
         let mut wet = 0;
         for _ in 0..32 {
             let c = (lo.as_vec3() + Vec3::new(self.rng.f32(), self.rng.f32(), self.rng.f32()) * size).floor().as_ivec3();
-            if shape.contains(c) && world.material(c) == ids::WATER {
+            if shape.contains(c) && is_water(world.material(c)) {
                 wet += 1;
             }
         }
@@ -1037,5 +1021,31 @@ mod tests {
         assert_eq!(world.material(c), ids::WATER, "the reservoir holds water");
         fx.place(&world, &EditShape::Sphere { center: c, radius: 1.5 * RES as f32 }, ids::STONE);
         assert!(fx.emitters.iter().any(|e| e.kind == Kind::Bubble && e.count > 0));
+    }
+
+    /// A natural fall that nothing disturbs throws spray up all along.
+    #[test]
+    fn a_natural_fall_throws_spray_up_all_along() {
+        let p = crate::gen::GenParams { scene: crate::gen::Scene::Alpine, trees: false, bridge: false, ..Default::default() };
+        let dm = crate::RES;
+        let f = crate::river::falls(&p, p.size().x as f32 / dm as f32, 1e6)[0];
+        let z = crate::river::stream_center_z(&p, f.x * dm as f32);
+        let mut sim = Sim::new(World::new());
+        sim.set_terrain(&p);
+        let per = crate::world::CHUNK / dm;
+        let around = |c: f32| (c as i32 - 40).div_euclid(per)..=(c as i32 + 40).div_euclid(per);
+        sim.load_columns(around(f.x).flat_map(|x| around(z / dm as f32).map(move |z| (x, z))).collect());
+        let mut fx = Effects::new();
+        let mut rows = std::collections::BTreeSet::new();
+        for _ in 0..30 {
+            sim.step();
+            fx.begin_frame();
+            fx.look(&sim, Vec3::new(f.x * dm as f32, f.under as f32 * dm as f32, z));
+            fx.update(&mut sim);
+            rows.extend(fx.emitters.iter().filter(|e| e.kind == Kind::Spray).map(|e| (e.pos.z / dm as f32).floor() as i32));
+        }
+        assert_eq!(sim.water.active_count(), 0, "nothing disturbs it");
+        let feet: std::collections::BTreeSet<_> = fx.chart.feet().iter().map(|f| (f.at.z / dm as f32).floor() as i32).collect();
+        assert!(feet.len() > 40 && rows.len() * 10 > feet.len() * 9, "spray in {} of {} rows", rows.len(), feet.len());
     }
 }

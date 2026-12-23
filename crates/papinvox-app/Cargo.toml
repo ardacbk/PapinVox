@@ -19,8 +19,8 @@ audio = ["dep:cpal"]
 gamepad = ["dep:gilrs"]
 
 [dependencies]
-papinvox-core = { path = "../papinvox-core", version = "0.2.0" }
-papinvox-render = { path = "../papinvox-render", version = "0.2.0" }
+papinvox-core = { path = "../papinvox-core", version = "0.3.0" }
+papinvox-render = { path = "../papinvox-render", version = "0.3.0" }
 glam.workspace = true
 wgpu.workspace = true
 winit.workspace = true
