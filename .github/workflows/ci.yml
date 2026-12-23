@@ -28,8 +28,12 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - uses: ./.github/actions/trim
-  # half of the tests' time is the core's own
+  # half of the tests' time is the core's own: the land's modules on one
+  # runner, everything that is not theirs on the other
   test-core:
+    strategy:
+      matrix:
+        part: [land, rest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,8 +41,12 @@ jobs:
         with:
           job: test-core
       # builds the examples as well
-      - run: cargo test --release --locked -p papinvox-core
-      - run: target/release/examples/determinism
+      - if: matrix.part == 'land'
+        run: cargo test --release --locked -p papinvox-core --lib -- flora:: far:: lod:: gen::
+      - if: matrix.part == 'rest'
+        run: cargo test --release --locked -p papinvox-core -- --skip flora:: --skip far:: --skip lod:: --skip gen::
+      - if: matrix.part == 'rest'
+        run: target/release/examples/determinism
       - uses: ./.github/actions/trim
   test:
     # GPU-free: tests that draw skip themselves
