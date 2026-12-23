@@ -42,9 +42,11 @@ jobs:
           job: test-core
       # builds the examples as well
       - if: matrix.part == 'land'
-        run: cargo test --release --locked -p papinvox-core --lib -- flora:: far:: lod:: gen::
+        run: |
+          cargo test --release --locked -p papinvox-core --lib -- flora:: far:: lod:: gen::
       - if: matrix.part == 'rest'
-        run: cargo test --release --locked -p papinvox-core -- --skip flora:: --skip far:: --skip lod:: --skip gen::
+        run: |
+          cargo test --release --locked -p papinvox-core -- --skip flora:: --skip far:: --skip lod:: --skip gen::
       - if: matrix.part == 'rest'
         run: target/release/examples/determinism
       - uses: ./.github/actions/trim
