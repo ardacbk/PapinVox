@@ -10,6 +10,7 @@ mod construction;
 mod line;
 mod nursery;
 pub use nursery::{young_tree, Planting};
+pub use props::Model;
 mod props;
 mod sculpt;
 mod session;
@@ -106,20 +107,15 @@ pub(super) struct FieldKit {
     reel: Option<(Vec3, u64)>,
     pub(super) waypoint: Option<Camera>,
     pub(super) swing: Option<u64>,
-    /// First tick the axe can strike again.
-    rested: u64,
     /// The sculpting gesture of the held button.
     pen: Option<sculpt::Pen>,
-    /// The last blow broke a trunk. Wait for a new press.
-    felled: bool,
-    /// Tick of that blow.
-    fell: u64,
+    /// The blow that cut the wood it met through, and whether it brought a
+    /// tree down. The axe rests until that is known, and after a tree until
+    /// it is pressed anew; when only a limb fell it goes on.
+    cut: Option<(u64, bool)>,
     launched: Option<u64>,
     seat: Option<watercraft::Seat>,
-    pub(super) props: Vec<VoxelBody>,
-    markers: usize,
-    marker_revision: u64,
-    displayed: Option<(Tool, bool)>,
+    pub(super) props: props::Props,
     /// The tools a game offers ([`Engine::offer_tools`]); None offers all.
     pub(in crate::engine) offered: Option<Vec<Tool>>,
     /// Of those, the ones its build catalogue hands out.
@@ -162,16 +158,11 @@ impl Default for FieldKit {
             reel: None,
             waypoint: None,
             swing: None,
-            rested: 0,
             pen: None,
-            felled: false,
-            fell: 0,
+            cut: None,
             launched: None,
             seat: None,
-            props: vec![],
-            markers: 0,
-            marker_revision: 0,
-            displayed: None,
+            props: Default::default(),
             offered: None,
             under_build: vec![],
         }
@@ -201,7 +192,7 @@ impl Engine {
     /// shows none. Call it whenever they change: a change of a value rises
     /// over its counter as `+3` or `-3` for a moment.
     pub fn set_tally(&mut self, tally: &[Tally]) {
-        let tick = self.sim.tick;
+        let tick = self.clock();
         let f = &mut self.field;
         if f.tally.len() != tally.len() || f.tally.iter().zip(tally).any(|(a, b)| a.icon != b.icon) {
             f.moved = vec![(0, 0); tally.len()];
@@ -479,7 +470,7 @@ impl Engine {
             self.status = "Step away from the moving ground".into();
             return;
         }
-        self.field.swing = Some(self.sim.tick);
+        self.field.swing = Some(self.clock());
         self.effort.strokes += 1;
         let id = self.next_op();
         self.sim.submit(Command::Stroke { op_id: id, at: h.cell, radius, mode });
@@ -511,7 +502,6 @@ impl Engine {
     pub(super) fn field_tick(&mut self) {
         self.steer();
         self.tension();
-        self.catch_hook();
     }
 
     pub(super) fn field_feedback(&mut self, changes: &[papinvox_core::world::ChangeSet]) {
@@ -527,8 +517,7 @@ impl Engine {
                     self.effects.earth(&changes[index], p.at, p.radius);
                 }
                 if self.sim.breaks.contains(&p.id) {
-                    self.field.felled = true;
-                    self.field.fell = self.sim.tick;
+                    self.field.cut = Some((p.id, false));
                 }
                 self.history.push(p.id);
                 self.stroke_fx(p.at.as_vec3() + Vec3::splat(0.5), p.radius, p.mode, p.material);
@@ -540,6 +529,11 @@ impl Engine {
                     _ => "Need free space for the bank",
                 }
                 .into();
+            }
+        }
+        if let Some((op, false)) = self.field.cut {
+            if let Some(&(_, down)) = self.sim.parted.iter().find(|p| p.0 == op) {
+                self.field.cut = down.then_some((op, true));
             }
         }
         self.follow_skiff();
@@ -558,7 +552,7 @@ impl Engine {
         let cpm = Self::cells_per_metre();
         let sound = if mode.moves_soil() { Sound::Earth } else { Sound::Step { hardness: 0.3 } };
         self.builtin_sound(sound, Some(at), 0.77);
-        self.brush_pulse = Some((self.sim.tick, mode == Stroke::Hollow));
+        self.brush_pulse = Some((self.clock(), mode == Stroke::Hollow));
         if mode.moves_soil() {
             return;
         }

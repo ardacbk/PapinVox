@@ -9,6 +9,7 @@
 //! order, so the result depends neither on threads nor on which chunks are
 //! made.
 
+use crate::crew::{Background, Task};
 use crate::gen::{column, GenParams, Scene};
 use crate::material::ids::*;
 use crate::rng::{fbm, hash2, smoothstep, unit, value_noise, Rng};
@@ -2240,7 +2241,7 @@ pub fn grown_ready(kind: Grown, seed: u32) -> Option<std::sync::Arc<GrownTree>> 
     let mut drawing = DRAWING.lock().unwrap();
     if !drawing.contains(&key) {
         drawing.push(key);
-        std::thread::spawn(move || {
+        Task::background(Background::Near, move || {
             grown(kind, seed);
             DRAWING.lock().unwrap().retain(|k| *k != key);
         });
@@ -2500,19 +2501,7 @@ pub fn prepare_scene_trees(scene: Scene) {
 
 fn prepare_species(species: &[FarSpecies]) {
     let all: Vec<(FarSpecies, u32)> = species.iter().flat_map(|&s| (0..FAR_VARIANTS).map(move |v| (s, v))).collect();
-    // taken one by one from the list, broad crowns first, so no core is
-    // left drawing one at the end
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let cores = std::thread::available_parallelism().map_or(1, usize::from).min(all.len());
-    std::thread::scope(|sc| {
-        for _ in 0..cores {
-            sc.spawn(|| {
-                while let Some(&(s, v)) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    far_tree(s, v);
-                }
-            });
-        }
-    });
+    crate::crew::map(&all, |&(s, v)| drop(far_tree(s, v)));
 }
 
 #[cfg(test)]
@@ -2710,7 +2699,7 @@ mod tests {
             (at.cmpge(IVec3::ZERO).all() && at.cmplt(dims).all()).then(|| flat(at, dims))
         };
         let mut chunks = vec![None; dims.element_product() as usize];
-        for &at in world.chunk_coords() {
+        for at in world.chunk_coords() {
             chunks[flat(at, dims)] = world.chunk(at);
         }
         let get = |c: IVec3| place(c).and_then(|k| chunks[k]).map(|ch| ch.get(c.rem_euclid(IVec3::splat(CHUNK))));
@@ -2724,7 +2713,7 @@ mod tests {
             new
         };
         let (mut loose, mut floating, mut pieces) = (vec![], vec![], 0);
-        for &at in world.chunk_coords() {
+        for at in world.chunk_coords() {
             let chunk = world.chunk(at).unwrap();
             if chunk.is_collapsed() {
                 continue;

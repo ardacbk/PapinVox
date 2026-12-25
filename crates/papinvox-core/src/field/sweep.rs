@@ -2,7 +2,7 @@
 //! edge is broken up by noise fixed to the world, so overlapping strokes
 //! agree with each other and a long pull does not look extruded.
 use super::*;
-use crate::gen::par_map_with_workers;
+use crate::crew::share;
 use crate::world::{cell_index_in_brick, Brick, BRICK};
 use glam::Vec3;
 
@@ -25,14 +25,6 @@ fn edge(p: IVec3, r: i32) -> f32 {
     1. + ROUGH * (0.55 * broad as f32 + 0.35 * fine as f32) / 128.
 }
 
-fn workers(r: i32) -> usize {
-    if r < 24 {
-        1
-    } else {
-        6
-    }
-}
-
 // The noise is smooth over many cells. Sample it on a coarse lattice fixed
 // to the world and blend between the samples.
 struct Rim {
@@ -50,9 +42,23 @@ impl Rim {
         let dims = (hi >> shift) - first + IVec3::splat(2);
         let layers = (0..dims.z).collect::<Vec<_>>();
         let plane = |&z: &i32| (0..dims.y).flat_map(|y| (0..dims.x).map(move |x| edge((first + IVec3::new(x, y, z)) * s, r))).collect::<Vec<_>>();
-        let samples =
-            if dims.element_product() < 24000 { layers.iter().flat_map(plane).collect() } else { par_map_with_workers(&layers, workers(r), plane).concat() };
+        let samples = share(&layers, plane).concat();
         Self { shift, first, dims, samples }
+    }
+
+    /// The least and the most it is anywhere in the brick at `base`: between
+    /// samples it lies between them.
+    fn range(&self, base: IVec3) -> (f32, f32) {
+        let at = |p: IVec3| (p >> self.shift) - self.first;
+        let (a, b) = (at(base).max(IVec3::ZERO), (at(base + IVec3::splat(BRICK - 1)) + IVec3::ONE).min(self.dims - IVec3::ONE));
+        let mut range = (f32::MAX, f32::MIN);
+        for (z, y) in (a.z..=b.z).flat_map(|z| (a.y..=b.y).map(move |y| (z, y))) {
+            let row = ((z * self.dims.y + y) * self.dims.x) as usize;
+            for &v in &self.samples[row + a.x as usize..=row + b.x as usize] {
+                range = (range.0.min(v), range.1.max(v));
+            }
+        }
+        range
     }
 
     #[inline]
@@ -82,89 +88,123 @@ fn append(runs: &mut StrokeRuns, p: IVec3, m: MaterialId) {
     }
 }
 
-pub(super) fn sweep(patch: &Patch<'_>, at: IVec3, r: i32, to: IVec3, cut: bool) -> StrokeRuns {
-    let fill = if cut { AIR } else { soil(patch, at, r).unwrap_or(AIR) };
-    if !cut && fill == AIR {
-        return vec![];
+/// A ball drawn along a line, its edge roughened.
+struct Capsule {
+    at: IVec3,
+    /// The box round it, from `at`.
+    lo: IVec3,
+    hi: IVec3,
+    line: Vec3,
+    inverse: f32,
+    size: f32,
+    /// Squares of the least and the largest radius it has.
+    near: f32,
+    far: f32,
+    rim: Rim,
+}
+
+impl Capsule {
+    fn new(at: IVec3, r: i32, to: IVec3) -> Self {
+        let pad = IVec3::splat((r as f32 * (1. + ROUGH)).ceil() as i32);
+        let (lo, hi) = (IVec3::ZERO.min(to) - pad, IVec3::ZERO.max(to) + pad);
+        let line = to.as_vec3();
+        let size = r as f32 + 0.3;
+        Self {
+            at,
+            lo,
+            hi,
+            line,
+            inverse: 1. / line.length_squared().max(1.),
+            size,
+            near: (size * (1. - ROUGH)).powi(2),
+            far: (size * (1. + ROUGH)).powi(2),
+            rim: Rim::new(at + lo, at + hi, r),
+        }
     }
-    let pad = IVec3::splat((r as f32 * (1. + ROUGH)).ceil() as i32);
-    let (lo, hi) = (IVec3::ZERO.min(to) - pad, IVec3::ZERO.max(to) + pad);
-    let line = to.as_vec3();
-    let inverse = 1. / line.length_squared().max(1.);
-    let size = r as f32 + 0.3;
-    let (near, far) = ((size * (1. - ROUGH)).powi(2), (size * (1. + ROUGH)).powi(2));
-    let rim = Rim::new(at + lo, at + hi, r);
-    // Each 8^3 brick fits in eight masks. Classify a whole brick
-    // against the capsule, then visit only solid bits in the rough rim.
-    // Emitting into separate rows keeps the original z,y,x edit order.
-    if cut {
-        let first = (at + lo) >> 3i32;
-        let last = (at + hi) >> 3i32;
-        let layers = (first.z..=last.z).collect::<Vec<_>>();
-        let distance = |v: Vec3| (v - line * (v.dot(line) * inverse).clamp(0., 1.)).length_squared();
-        // A cell centre is at most sqrt(3) * 3.5 from its brick centre.
-        let outer = (far.sqrt() + 6.1).powi(2);
-        let inner = (near.sqrt() - 6.1).max(0.).powi(2);
-        let layer = |&bz: &i32| {
-            let mut rows = vec![StrokeRuns::new(); (8 * (hi.y - lo.y + 1)) as usize];
-            for by in first.y..=last.y {
-                for bx in first.x..=last.x {
-                    let base = IVec3::new(bx, by, bz) * BRICK;
-                    let d = base - at;
-                    let mid = distance(d.as_vec3() + Vec3::splat(3.5));
-                    if mid > outer {
-                        continue;
-                    }
-                    let Some(brick) = patch.brick(base) else { continue };
-                    if matches!(brick, Brick::Empty) {
-                        continue;
-                    }
-                    let mask = brick.bits_where(&|m| !wildflower(m) && crate::material::blocks_ray(m));
-                    let a = (lo - d).max(IVec3::ZERO);
-                    let b = (hi - d).min(IVec3::splat(7));
-                    let clip = (255u64 << a.x) & (255u64 >> (7 - b.x));
-                    for z in a.z..=b.z {
-                        let word = mask[z as usize];
-                        if word == 0 {
-                            continue;
-                        }
-                        for y in a.y..=b.y {
-                            let mut bits = (word >> (8 * y)) & clip;
-                            if bits == 0 {
-                                continue;
-                            }
-                            let row = &mut rows[(z * (hi.y - lo.y + 1) + d.y + y - lo.y) as usize];
-                            let start = base + IVec3::new(0, y, z);
-                            if mid >= inner {
-                                let mut test = bits;
-                                while test != 0 {
-                                    let x = test.trailing_zeros() as i32;
-                                    test &= test - 1;
-                                    let p = start + IVec3::X * x;
-                                    let d2 = distance((p - at).as_vec3());
-                                    if d2 > far || d2 > near && d2 > (size * rim.at(p)).powi(2) {
-                                        bits &= !(1 << x);
-                                    }
-                                }
-                            }
-                            while bits != 0 {
-                                let x = bits.trailing_zeros();
-                                let n = (bits >> x).trailing_ones();
-                                let p = start + IVec3::X * x as i32;
-                                match row.last_mut() {
-                                    Some((q, len, _)) if *q + IVec3::X * *len as i32 == p => *len += n,
-                                    _ => row.push((p, n, AIR)),
-                                }
-                                bits &= !(((1 << n) - 1) << x);
-                            }
-                        }
-                    }
+
+    /// Square of the distance of `v`, from `at`, to its line.
+    #[inline]
+    fn distance2(&self, v: Vec3) -> f32 {
+        (v - self.line * (v.dot(self.line) * self.inverse).clamp(0., 1.)).length_squared()
+    }
+
+    /// Is the cell `p` in it, which is so far from the line?
+    #[inline]
+    fn holds(&self, p: IVec3, distance2: f32) -> bool {
+        distance2 <= self.near || distance2 <= self.far && distance2 <= (self.size * self.rim.at(p)).powi(2)
+    }
+
+    /// Those of the cells `of` in the brick at `base` that are in it.
+    fn cells(&self, base: IVec3, mut of: [u64; 8]) -> [u64; 8] {
+        let d = base - self.at;
+        // (no cell's middle is further than this from the brick's)
+        const HALF: f32 = 6.1;
+        let middle = self.distance2(d.as_vec3() + Vec3::splat(3.5)).sqrt();
+        if middle - HALF > self.far.sqrt() {
+            return [0; 8];
+        }
+        // the brick's part of the box
+        let (a, b) = ((self.lo - d).max(IVec3::ZERO), (self.hi - d).min(IVec3::splat(BRICK - 1)));
+        if a.cmpgt(b).any() {
+            return [0; 8];
+        }
+        let row = (255u64 << a.x) & (255u64 >> (7 - b.x));
+        let layer = (a.y..=b.y).fold(0, |w, y| w | row << (8 * y));
+        for (z, w) in (0..).zip(&mut of) {
+            *w &= if (a.z..=b.z).contains(&z) { layer } else { 0 };
+        }
+        // It has to be asked cell by cell only where the edge runs through.
+        let (least, most) = self.rim.range(base);
+        let radius = |rim: f32| (self.size * rim).clamp(self.near.sqrt(), self.far.sqrt());
+        if middle + HALF < radius(least) {
+            return of;
+        }
+        if middle - HALF > radius(most) {
+            return [0; 8];
+        }
+        for (z, w) in (0..).zip(&mut of) {
+            let mut left = *w;
+            while left != 0 {
+                let bit = left.trailing_zeros() as i32;
+                left &= left - 1;
+                let c = IVec3::new(bit % 8, bit / 8, z);
+                if !self.holds(base + c, self.distance2((d + c).as_vec3())) {
+                    *w &= !(1 << bit);
                 }
             }
-            rows.into_iter().flatten().collect::<StrokeRuns>()
-        };
-        return par_map_with_workers(&layers, workers(r), layer).into_iter().flatten().collect();
+        }
+        of
     }
+}
+
+/// What the brush cuts out, by the brick, in z, y, x order.
+pub(super) fn cut(world: &Patch<'_>, at: IVec3, r: i32, to: IVec3) -> Vec<crate::world::Patch> {
+    let shape = Capsule::new(at, r, to);
+    let (first, last) = ((at + shape.lo) >> 3i32, (at + shape.hi) >> 3i32);
+    let layer = |&z: &i32| {
+        let mut out = vec![];
+        for (y, x) in (first.y..=last.y).flat_map(|y| (first.x..=last.x).map(move |x| (y, x))) {
+            let brick = IVec3::new(x, y, z);
+            let base = brick * BRICK;
+            let there = match world.brick(base) {
+                None | Some(Brick::Empty) => continue,
+                Some(b) => b.bits_where(&|m| !wildflower(m) && crate::material::blocks_ray(m)),
+            };
+            let cells = shape.cells(base, there);
+            if cells != [0; 8] {
+                out.push(crate::world::Patch { brick, cells, material: AIR });
+            }
+        }
+        out
+    };
+    share(&(first.z..=last.z).collect::<Vec<_>>(), layer).concat()
+}
+
+/// What the brush puts in, along x, in z, y, x order.
+pub(super) fn grow(patch: &Patch<'_>, at: IVec3, r: i32, to: IVec3) -> StrokeRuns {
+    let Some(fill) = soil(patch, at, r) else { return vec![] };
+    let shape = Capsule::new(at, r, to);
+    let Capsule { lo, hi, line, inverse, far, .. } = shape;
     let outside = (far.sqrt() + BRICK as f32 * 0.5).powi(2);
     let slab = |z: i32| {
         let mut writes = Vec::new();
@@ -203,7 +243,7 @@ pub(super) fn sweep(patch: &Patch<'_>, at: IVec3, r: i32, to: IVec3, cut: bool) 
                     }
                     let p = at + d;
                     let m = brick.get(cell_index_in_brick(split_cell(p).1));
-                    if !(is_empty(m) || wildflower(m)) || d2 > near && d2 > (size * rim.at(p)).powi(2) {
+                    if !(is_empty(m) || wildflower(m)) || !shape.holds(p, d2) {
                         continue;
                     }
                     append(&mut writes, p, fill);
@@ -222,7 +262,7 @@ pub(super) fn sweep(patch: &Patch<'_>, at: IVec3, r: i32, to: IVec3, cut: bool) 
         writes
     };
     let slabs = (lo.z..=hi.z).collect::<Vec<_>>();
-    par_map_with_workers(&slabs, workers(r), |&z| slab(z)).concat()
+    share(&slabs, |&z| slab(z)).concat()
 }
 
 #[cfg(test)]
@@ -268,7 +308,10 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(sweep(&patch, at, r, to, true), expected);
+            let runs: StrokeRuns = sim.world.changed_by(&cut(&patch, at, r, to)).iter().map(|r| (r.start, r.len, r.new)).collect();
+            let mut joined = vec![];
+            runs.iter().flat_map(|&(p, n, m)| (0..n as i32).map(move |k| (p + IVec3::X * k, m))).for_each(|(p, m)| append(&mut joined, p, m));
+            assert_eq!(joined, expected);
         }
     }
 

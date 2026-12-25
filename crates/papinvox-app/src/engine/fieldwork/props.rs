@@ -2,29 +2,90 @@
 //! shadows and water, but never enter the physics world or the save file.
 use super::*;
 use glam::{Mat3, Quat};
+use papinvox_core::fasthash::FastMap;
+use papinvox_core::raycast::{BodyBricks, GpuGrid, Upload};
+use std::ops::RangeBounds;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 type Pose = (Vec3, Quat);
-const BASE_ID: u64 = u64::MAX - 256;
 
 /// The tool models are laid out in units of 2.5 cm.
 const UNIT: i32 = RES / 4;
 
-fn model(tool: Tool, out: bool) -> Vec<VoxelBody> {
+/// A shape to be drawn that is no body of the simulation (a marker, see
+/// [`Engine::set_markers`]), worked out once: make it while loading, then
+/// show it as often as you like.
+#[derive(Clone)]
+pub struct Model {
+    body: VoxelBody,
+    bricks: BodyBricks,
+}
+
+impl Model {
+    pub fn new(p: &Prefab) -> Self {
+        // (the simulation counts its bodies from the other end)
+        static NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+        let body = VoxelBody::from_local(NEXT.fetch_sub(1, Relaxed), p.size, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY);
+        Self { bricks: GpuGrid::encode_body_bricks(&body), body }
+    }
+
+    /// As a body of its own, at the origin (to test a ray against, say).
+    pub fn body(&self) -> &VoxelBody {
+        &self.body
+    }
+}
+
+/// Everything drawn that is no body of the simulation: the markers, then
+/// what is in the hand.
+#[derive(Default)]
+pub(in crate::engine) struct Props {
+    pub all: Vec<VoxelBody>,
+    pub markers: usize,
+    /// The tool in the hand, and whether its line is out.
+    pub hand: Option<(Tool, bool)>,
+    /// The tools that have been in it.
+    kits: Vec<((Tool, bool), Vec<Model>)>,
+}
+
+impl Props {
+    /// Put other ones in the place of some. Those of one model share its
+    /// bricks, and only a model that is not on show yet is uploaded.
+    fn put<'a>(
+        &mut self,
+        place: impl RangeBounds<usize>,
+        with: impl Iterator<Item = (&'a Model, Pose)> + Clone,
+        bodies: &[VoxelBody],
+        grid: &mut GpuGrid,
+    ) -> Option<Upload> {
+        let mut bricks = FastMap::default();
+        for (model, _) in with.clone() {
+            let id = model.body.id;
+            if !grid.holds_body(id) && !bricks.contains_key(&id) {
+                bricks.insert(id, model.bricks.clone());
+            }
+        }
+        let placed = with.map(|(model, (pos, rot))| {
+            let mut body = model.body.clone();
+            (body.pos, body.rot, body.prev_pos, body.prev_rot) = (pos, rot, pos, rot);
+            body
+        });
+        self.all.splice(place, placed);
+        grid.set_scene(bodies, &self.all, &mut bricks)
+    }
+}
+
+/// The parts of a tool.
+fn kit(tool: Tool, out: bool) -> Vec<Model> {
     if matches!(tool, Tool::Hook | Tool::Rope) {
-        // A range of its own, below the landmarks.
-        let first = BASE_ID - 4096 * (1 + u64::from(tool == Tool::Hook));
-        let solid = |(i, p): (usize, Prefab)| VoxelBody::from_local(first + i as u64, p.size, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY);
-        return line::kit(tool, out).into_iter().enumerate().map(solid).collect();
+        return line::kit(tool, out);
     }
     let mut parts = Vec::new();
     let mut make = |size: [i32; 3], shapes: &[([i32; 3], [i32; 3], MaterialId)]| {
-        let dims = IVec3::from(size) * UNIT;
-        let mut p = Prefab::new(dims);
+        let mut p = Prefab::new(IVec3::from(size) * UNIT);
         for &(lo, hi, mat) in shapes {
             p.fill_box(IVec3::from(lo) * UNIT, IVec3::from(hi) * UNIT, mat);
         }
-        let id = BASE_ID + tool as u64 * 4 + parts.len() as u64;
-        parts.push(VoxelBody::from_local(id, dims, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY));
+        parts.push(Model::new(&p));
     };
     use ids::*;
     match tool {
@@ -102,11 +163,7 @@ fn model(tool: Tool, out: bool) -> Vec<VoxelBody> {
                 make([2, 2, 2], &[([0, 0, 0], [2, 2, 2], mat)]);
             }
         }
-        Tool::Glow => {
-            let p = Engine::glowstone_plan(RES / 4);
-            let id = BASE_ID + tool as u64 * 4;
-            parts.push(VoxelBody::from_local(id, p.size, &p.cells_at(IVec3::ZERO), Vec3::ZERO, Quat::IDENTITY));
-        }
+        Tool::Glow => parts.push(Model::new(&Engine::glowstone_plan(RES / 4))),
         Tool::Lantern => {
             make(
                 [8, 13, 8],
@@ -126,20 +183,20 @@ fn model(tool: Tool, out: bool) -> Vec<VoxelBody> {
             );
         }
         Tool::Skiff => {
-            for _ in 0..2 {
-                make(
-                    [70, 4, 9],
-                    &[
-                        ([0, 1, 3], [65, 3, 6], PLANKS),
-                        ([0, 0, 3], [8, 4, 6], BARK_PINE),
-                        ([17, 0, 2], [21, 4, 7], LOG),
-                        ([47, 1, 2], [69, 3, 7], LOG),
-                        ([50, 1, 1], [70, 3, 8], BARK_PLANE),
-                        ([54, 1, 0], [68, 3, 9], PLANKS),
-                        ([66, 1, 0], [68, 3, 9], BARK_PINE),
-                    ],
-                );
-            }
+            make(
+                [70, 4, 9],
+                &[
+                    ([0, 1, 3], [65, 3, 6], PLANKS),
+                    ([0, 0, 3], [8, 4, 6], BARK_PINE),
+                    ([17, 0, 2], [21, 4, 7], LOG),
+                    ([47, 1, 2], [69, 3, 7], LOG),
+                    ([50, 1, 1], [70, 3, 8], BARK_PLANE),
+                    ([54, 1, 0], [68, 3, 9], PLANKS),
+                    ([66, 1, 0], [68, 3, 9], BARK_PINE),
+                ],
+            );
+            // the two are alike
+            parts.push(parts[0].clone());
         }
         _ => {}
     }
@@ -150,31 +207,22 @@ impl Engine {
     /// Display voxel landmarks in the trace pass only, in front of the
     /// held-tool entries in the body index. These never affect picking,
     /// support, physics, the world, or checkpoints. Positions are in cells.
-    /// Pass an empty slice to clear the landmarks.
-    pub fn set_markers(&mut self, markers: &[(&Prefab, Vec3, Quat)]) {
-        if markers.is_empty() && self.field.markers == 0 {
-            return;
-        }
-        let f = &mut self.field;
-        f.marker_revision = f.marker_revision.wrapping_add(1);
-        let revision = f.marker_revision;
-        let models = markers.iter().enumerate().map(|(i, &(p, pos, rot))| {
-            let mut body = VoxelBody::from_local(BASE_ID - 1 - i as u64, p.size, &p.cells_at(IVec3::ZERO), pos, rot);
-            body.revision = revision;
-            body
-        });
-        f.props.splice(..f.markers, models);
-        f.markers = markers.len();
-        if let Some(up) = self.grid.set_scene(&self.sim.bodies, &f.props, &mut Default::default()) {
-            self.uploads.push(up);
-        }
+    /// Pass an empty slice to clear the landmarks. Those that show the same
+    /// model share its bricks; only a model that was not shown before is
+    /// uploaded.
+    pub fn set_markers(&mut self, markers: &[(&Model, Vec3, Quat)]) {
+        let props = &mut self.field.props;
+        let shown = markers.iter().map(|&(model, pos, rot)| (model, (pos, rot)));
+        let up = props.put(..props.markers, shown, &self.sim.bodies, &mut self.grid);
+        props.markers = markers.len();
+        self.uploads.extend(up);
     }
 
     /// Reposition a landmark without uploading its geometry. The caller
     /// animates the pose in render time, independently of the fixed tick.
     pub fn move_marker(&mut self, index: usize, pos: Vec3, rot: Quat) {
-        if index < self.field.markers {
-            let body = &mut self.field.props[index];
+        let props = &mut self.field.props;
+        if let Some(body) = props.all[..props.markers].get_mut(index) {
             body.pos = pos;
             body.prev_pos = pos;
             body.rot = rot;
@@ -193,23 +241,28 @@ impl Engine {
                 .then_some(tool)
         };
         let display = display.map(|tool| (tool, self.line_out()));
-        if self.field.displayed != display {
-            self.field.displayed = display;
-            self.field.props.truncate(self.field.markers);
-            if let Some((tool, out)) = display {
-                self.field.props.extend(model(tool, out));
-            }
-            if let Some(up) = self.grid.set_scene(&self.sim.bodies, &self.field.props, &mut Default::default()) {
-                self.uploads.push(up);
-            }
+        let props = &mut self.field.props;
+        if props.hand == display {
+            return;
         }
+        props.hand = display;
+        let mut kits = std::mem::take(&mut props.kits);
+        if let Some(new) = display.filter(|d| kits.iter().all(|k| k.0 != *d)) {
+            kits.push((new, kit(new.0, new.1)));
+        }
+        let parts = kits.iter().filter(|k| Some(k.0) == display).flat_map(|k| &k.1);
+        // (their poses are made up for every frame)
+        let up = props.put(props.markers.., parts.map(|model| (model, (Vec3::ZERO, Quat::IDENTITY))), &self.sim.bodies, &mut self.grid);
+        props.kits = kits;
+        self.uploads.extend(up);
     }
 
     pub(crate) fn render_poses(&self, alpha: f32) -> Vec<Pose> {
-        let mut poses = Vec::with_capacity(self.sim.bodies.len() + self.field.props.len());
+        let props = &self.field.props;
+        let mut poses = Vec::with_capacity(self.sim.bodies.len() + props.all.len());
         poses.extend(self.sim.bodies.iter().map(|b| b.render_pose(alpha)));
-        poses.extend(self.field.props.iter().take(self.field.markers).map(|b| (b.pos, b.rot)));
-        let Some((tool, _)) = self.field.displayed else { return poses };
+        poses.extend(props.all[..props.markers].iter().map(|b| (b.pos, b.rot)));
+        let Some((tool, _)) = props.hand else { return poses };
         let cpm = Self::cells_per_metre();
         let time = self.time() + alpha * DT as f32;
         if tool == Tool::Skiff {
@@ -225,12 +278,14 @@ impl Engine {
             }
             return poses;
         }
+        // (the hand goes by the player's clock)
+        let time = self.since(0, alpha);
         let (f, right, up) = self.camera.basis();
         let eye = self.camera.pos;
         let frame = Quat::from_mat3(&Mat3::from_cols(right, up, -f));
         let walker = self.player.as_ref().map_or(0., |p| (p.vel.with_y(0.).length() / cpm / 4.).min(1.));
         let sway = (time * 10.).sin() * 0.012 * walker + (time * 2.2).sin() * 0.006;
-        let elapsed = self.field.swing.map_or(3., |t| time - t as f32 * DT as f32);
+        let elapsed = self.field.swing.map_or(3., |step| self.since(step, alpha));
         let t = (elapsed / 0.35).clamp(0., 1.);
         let swing = (std::f32::consts::PI * t.sqrt()).sin().powi(2);
         let aspect = self.gpu_info.output_size.0 as f32 / self.gpu_info.output_size.1.max(1) as f32;
@@ -332,5 +387,40 @@ impl Engine {
         let rotation = Quat::from_mat3(&Mat3::from_cols(axis, z.cross(axis), z));
         let width = (b.dims.x.min(b.dims.z) as f32 / Self::cells_per_metre() * 0.5).clamp(0.22, 2.4);
         (rotation, out * width + up * 0.335 + bow * 0.045)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model shown many times over is uploaded once, and comes and goes
+    /// without another upload of the ones that stay.
+    #[test]
+    fn a_model_is_sent_once_however_often_it_is_shown() {
+        let model = |m: MaterialId| {
+            let mut p = Prefab::new(IVec3::new(20, 12, 9));
+            p.fill_box(IVec3::ZERO, p.size, m);
+            p.fill_box(IVec3::new(3, 2, 1), IVec3::new(9, 9, 9), ids::STONE);
+            Model::new(&p)
+        };
+        let (a, b) = (model(ids::PLANKS), model(ids::LOG));
+        let world = World::with_chunks(IVec3::ONE);
+        let mut grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::splat(4));
+        let mut props = Props::default();
+        let at = |i: usize| (Vec3::new(40.0 * i as f32, 0.0, 0.0), Quat::IDENTITY);
+        let words = |up: Option<Upload>| up.map_or(0, |up| up.pool_ranges.iter().map(|r| r.1).sum::<u32>());
+        let one = words(props.put(.., [(&a, at(0))].into_iter(), &[], &mut grid));
+        assert!(one > 0);
+        let many = |n: usize| (1..n).map(|i| (&a, at(i)));
+        assert_eq!(words(props.put(1.., many(50), &[], &mut grid)), 0, "the same bricks again");
+        assert_eq!(props.all.len(), 50);
+        let other = words(props.put(1..2, [(&b, at(1))].into_iter(), &[], &mut grid));
+        assert!(other > 0 && other <= 2 * one, "{other} words for another one");
+        assert_eq!(words(props.put(2.., many(3), &[], &mut grid)), 0);
+        assert!(grid.holds_body(a.body().id) && grid.holds_body(b.body().id));
+        // each stands where it was put
+        let places: Vec<Vec3> = props.all.iter().map(|m| m.pos).collect();
+        assert_eq!(places, [0, 1, 1, 2].map(|i| at(i).0));
     }
 }

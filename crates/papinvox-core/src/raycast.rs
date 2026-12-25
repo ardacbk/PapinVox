@@ -15,9 +15,8 @@
 
 use crate::fasthash::{FastMap, FastSet};
 use crate::lights::{brick_sources, dense_sources, BrickLight, FuelParts, Sources};
-use crate::material::blocks_ray;
-use crate::material::Glow;
-use crate::packed::{Packed, PackedBrick};
+use crate::material::{blocks_ray, Finish, Glow};
+use crate::packed::{rays, Packed, PackedBrick};
 use crate::world::{Brick, MaterialId, World, AIR, BRICK};
 use glam::{IVec3, Vec3};
 use hashbrown::HashTable;
@@ -249,21 +248,30 @@ pub fn water_segment_reference(world: &World, bmin: IVec3, bmax: IVec3, o: Vec3,
 /// Brick entry encoding (u32), in pages and in body indices:
 /// * `0`                  → empty brick
 /// * `UNIFORM | mat`      → whole brick is `mat`
-/// * otherwise `offset+1` → packed brick record at word `offset` of the pool
-///   (layout in [`crate::packed`]).
+/// * otherwise [`rays::entry`] → packed brick record in the pool (layout in
+///   [`rays`])
 pub const UNIFORM_BIT: u32 = 0x8000_0000;
+
+/// Where in the pool the record of the brick entry `e` is, if it has one.
+#[inline]
+pub fn record_at(e: u32) -> Option<u32> {
+    (e != 0 && e & UNIFORM_BIT == 0).then(|| (e & rays::ENTRY_AT) - 1)
+}
 
 /// Bricks per side of a group: the world grid is indexed in two levels,
 /// a table with one entry per group of 4³ bricks (counted from the grid
 /// origin), and 64-entry pages of brick entries for the groups that need them.
 pub const GROUP: i32 = 4;
 const PAGE: usize = (GROUP * GROUP * GROUP) as usize;
-/// Words in front of a page's entries that say which of them are not empty,
-/// a bit a brick (see [`page_bit`]): a ray crosses the group's empty bricks,
-/// alone or eight at a time, without reading an entry.
-const PAGE_MASK: usize = 2;
+/// Masks of a page's bricks, a bit a brick (see [`page_bit`]) and two words
+/// each, in front of its entries: which hold more than air or are not full
+/// of water, which hold turf, and which are not empty
+/// ([`BrickGrid::marks`]). What crosses many bricks at once or looks for
+/// one kind of them needs no entry.
+const MASKS: usize = 3;
+const PAGE_MASK: usize = 2 * MASKS;
 
-/// Word and bit of a page's slot `k` (`x + 4y + 16z`) in its mask: bit
+/// Word and bit of a page's slot `k` (`x + 4y + 16z`) in each mask: bit
 /// `x + 8y + 4(z & 1)` of word `z / 2`, so that the eight bricks of an even
 /// 2x2x2 cube are the bits 0x3333 of one word, shifted.
 #[inline]
@@ -277,7 +285,7 @@ fn page_bit(k: usize) -> (usize, u32) {
 /// * `UNIFORM | mat`      → all bricks are uniform `mat` (deep stone, open water)
 /// * otherwise `offset+1` → a page of 64 brick entries at word `offset` of the
 ///   pool, brick `(x, y, z)` of the group at `x + 4y + 16z`, and just before
-///   it the mask of those that are not empty ([`PAGE_MASK`]).
+///   it their masks ([`PAGE_MASK`]).
 #[inline]
 fn is_page(g: u32) -> bool {
     g != 0 && g & UNIFORM_BIT == 0
@@ -288,8 +296,8 @@ fn is_page(g: u32) -> bool {
 pub struct Upload {
     pub index_entries: Vec<(u32, u32)>, // (group table index, entry)
     pub pool_ranges: Vec<(u32, u32)>,   // (word offset, word count)
-    /// Changed terrain in grid-local cells (minimum inclusive, maximum exclusive).
-    pub terrain_bounds: Option<(IVec3, IVec3)>,
+    /// Where the terrain changed, a box in each chunk of the grid it did.
+    pub touched: Vec<Touched>,
     pub pool_grew: bool,
     /// The body index region (after the group table) was rebuilt.
     pub bodies_changed: bool,
@@ -297,28 +305,38 @@ pub struct Upload {
     pub body_index_range: Option<std::ops::Range<usize>>,
 }
 
-/// `index_base` flag of a body stored as a flat array: its cells, two
-/// materials per word (`x + dx·(y + dy·z)`, even cell in the low half), at
-/// pool word `index_base & !FLAT_BIT`.
-pub const FLAT_BIT: u32 = 0x4000_0000;
-
-/// Largest body (cells) that may be stored flat: past it the brick form's
-/// empty-brick skipping matters more than the cheaper cell reads.
-pub const FLAT_MAX_CELLS: i32 = 32 * 32 * 32;
-
-/// How bodies are stored on the GPU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BodyFormat {
-    /// Per body, whichever takes fewer words (flat only up to [`FLAT_MAX_CELLS`]).
-    #[default]
-    Auto,
-    Bricks,
-    Flat,
+/// A box of changed terrain, grid-local cells (`hi` is past the last).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Touched {
+    pub lo: IVec3,
+    pub hi: IVec3,
+    /// Some cell of it began or ceased to block rays or light: more changed
+    /// than where water is or what a solid is made of. (Where there is or was
+    /// glass, any change is one: light goes through it, in its colour.)
+    pub shape: bool,
 }
 
-/// Where one body lives on the GPU: brick entries from `index_base` in the
-/// combined [group table | bodies] index buffer (`dims` in bricks), or with
-/// [`FLAT_BIT`] a flat array in the pool (`dims` in cells).
+impl Upload {
+    /// The box round all changed terrain (minimum inclusive, maximum
+    /// exclusive).
+    pub fn terrain_bounds(&self) -> Option<(IVec3, IVec3)> {
+        self.touched.iter().map(|t| (t.lo, t.hi)).reduce(|(a, b), (lo, hi)| (a.min(lo), b.max(hi)))
+    }
+
+    fn touch(&mut self, local: IVec3, shape: bool) {
+        let (lo, hi) = (local * BRICK, (local + 1) * BRICK);
+        let chunk = |c: IVec3| c.div_euclid(IVec3::splat(crate::world::CHUNK));
+        // (bricks come chunk by chunk, or nearly)
+        match self.touched.iter_mut().rev().take(8).find(|t| chunk(t.lo) == chunk(lo)) {
+            Some(t) => *t = Touched { lo: t.lo.min(lo), hi: t.hi.max(hi), shape: t.shape | shape },
+            None => self.touched.push(Touched { lo, hi, shape }),
+        }
+    }
+}
+
+/// Where one body lives on the GPU: the entries of its bricks (8³ from its
+/// corner, x fastest) from `index_base` in the combined [group table |
+/// bodies] index buffer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodySlot {
     pub id: u64,
@@ -326,24 +344,15 @@ pub struct BodySlot {
     pub index_base: u32,
     /// Optional word offset into the GPU index for dry air inside a hull.
     pub dry_offset: Option<u32>,
+    /// The size of its box in cells.
     pub dims: IVec3,
     /// The body's appearance anchor (`VoxelBody::pattern`, world cells).
     pub pattern: IVec3,
 }
 
-impl BodySlot {
-    pub fn is_flat(&self) -> bool {
-        self.index_base & FLAT_BIT != 0
-    }
-
-    /// Size of the body's box in cells.
-    pub fn size_cells(&self) -> IVec3 {
-        if self.is_flat() {
-            self.dims
-        } else {
-            self.dims * BRICK
-        }
-    }
+/// The bricks of a body `dims` cells large.
+fn body_bricks(dims: IVec3) -> IVec3 {
+    (dims + IVec3::splat(BRICK - 1)) / BRICK
 }
 
 /// Records a big detachment may leave for later frames to free, and their
@@ -372,6 +381,14 @@ struct Record {
     /// Half of its [`record_hash`], so that the table grows without reading
     /// the pool.
     hash: u32,
+}
+
+/// A brick's use of a record: where that is, and its [`record_hash`].
+#[derive(Clone, Copy)]
+struct Held {
+    off: u32,
+    len: u32,
+    hash: u64,
 }
 
 /// The records of a pool by content: bricks with the same packed words use
@@ -403,10 +420,8 @@ impl Records {
         self.0.find_mut(Self::spread(h), |r| r.hash == h && r.len as usize == words.len() && pool[r.off as usize..][..words.len()] == *words)
     }
 
-    /// The record at `off`, `len` words long, as the pool holds it.
-    fn at(&mut self, pool: &[u32], off: u32, len: u32) -> hashbrown::hash_table::OccupiedEntry<'_, Record> {
-        let h = Self::half(record_hash(&pool[off as usize..(off + len) as usize]));
-        self.0.find_entry(Self::spread(h), |r| r.off == off).ok().expect("record has no users")
+    fn held(&mut self, r: Held) -> hashbrown::hash_table::OccupiedEntry<'_, Record> {
+        self.0.find_entry(Self::spread(Self::half(r.hash)), |x| x.off == r.off).ok().expect("record has no users")
     }
 
     fn insert(&mut self, off: u32, len: u32, users: u32, hash: u64) {
@@ -438,6 +453,45 @@ fn encode_brick<T>(brick: Option<&Brick>, record: impl FnOnce(&[u32]) -> T) -> E
     }
 }
 
+fn record_for_rays(words: &[u32]) -> Box<[u32]> {
+    let mut out = Vec::with_capacity(words.len() + 16);
+    rays::encode(words, &mut out);
+    out.into_boxed_slice()
+}
+
+/// A record among others in a list of words.
+struct Encoding {
+    hash: u64,
+    start: usize,
+    len: usize,
+}
+
+impl Encoding {
+    /// Put the world's record `src` at the end of `words`.
+    fn add(src: &[u32], words: &mut Vec<u32>) -> Self {
+        let start = words.len();
+        rays::encode(src, words);
+        Self { hash: record_hash(&words[start..]), start, len: words.len() - start }
+    }
+
+    fn of<'a>(&self, words: &'a [u32]) -> &'a [u32] {
+        &words[self.start..][..self.len]
+    }
+}
+
+/// A brick that is no longer as the grid has it, with all that can be worked
+/// out before it is put in its place.
+struct Change {
+    local: IVec3,
+    now: Encoded<Encoding>,
+    /// The record it had.
+    old: Option<Held>,
+    /// Some cell began or ceased to block rays.
+    shape: bool,
+    /// What glows in it, if that is another than before.
+    glow: Option<Option<Sources>>,
+}
+
 pub struct GpuGrid {
     /// Brick-grid origin in global brick coordinates.
     pub origin_brick: IVec3,
@@ -454,19 +508,18 @@ pub struct GpuGrid {
     records: Records,
     // During a large detachment, the old terrain records can be reused by
     // the body. Until collected, this short queue owns their references.
-    retiring: Vec<(u32, u32)>,
+    retiring: Vec<Held>,
     retiring_words: u32,
     retain_for_body: bool,
     /// free records by exact length (segregated free lists)
     free: FastMap<u32, Vec<u32>>,
     pages: usize,
     pub uploaded_bytes_last: usize,
-    /// Body brick entries (flat per body), placed after the group table on the GPU.
+    /// Body brick entries, body after body, placed after the group table on the GPU.
     pub body_index: Vec<u32>,
     pub body_slots: Vec<BodySlot>,
     /// Encoded bodies by id, kept while their shape revision is unchanged.
     body_cache: FastMap<u64, BodyData>,
-    pub body_format: BodyFormat,
     /// Glowing and burning cells of the world, one light per grid-local
     /// brick (centres in grid-local cells), and the bricks that hold glass
     /// or something polished.
@@ -476,19 +529,56 @@ pub struct GpuGrid {
     pub lights_revision: u64,
 }
 
+/// What there is to encode of a body.
+enum Due<'a> {
+    Nothing,
+    /// These bricks were changed.
+    Cut(Vec<IVec3>),
+    /// These lost leaves, that keep no water out: what is dry stays so.
+    Shed(&'a [IVec3]),
+    All,
+}
+
+/// The same where it was encoded before as `old`.
+fn due<'a>(old: Option<&BodyData>, b: &'a crate::body::VoxelBody) -> Due<'a> {
+    let next = |rev: u64| old.is_some_and(|d| d.revision == rev) && b.revision == rev + 1;
+    if old.is_some_and(|d| d.revision == b.revision) {
+        return Due::Nothing;
+    }
+    if let Some((_, lo, hi)) = b.edit_bounds.filter(|e| next(e.0)) {
+        let (lo, hi) = (lo / BRICK, hi / BRICK);
+        return Due::Cut((lo.z..=hi.z).flat_map(|z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z)))).collect());
+    }
+    match &b.shed_bricks {
+        Some((rev, bricks)) if next(*rev) => Due::Shed(bricks),
+        _ => Due::All,
+    }
+}
+
 /// A body's bricks in their GPU form at one revision, see
 /// [`GpuGrid::encode_body_bricks`].
+#[derive(Clone)]
 pub struct BodyBricks {
     revision: u64,
     batch: Option<BodyBatch>,
     bricks: Vec<Result<u32, Box<[u32]>>>,
     lights: Vec<BrickLight>,
+    /// The cells its shell keeps dry.
+    dry: Vec<u32>,
+}
+
+impl BodyBricks {
+    /// Are they of `b` as it is, or as it was before its last cut?
+    fn fits(&self, b: &crate::body::VoxelBody) -> bool {
+        self.revision == b.revision || b.edit_bounds.is_some_and(|e| e.0 == self.revision && b.revision == e.0 + 1)
+    }
 }
 
 // A large crown can have over 100,000 mixed bricks. Pack those on the
 // build worker into reusable 64 KiB spans. No brick crosses a span, so
 // publishing only has to relocate the index and copy consecutive words.
 const BODY_SPAN: usize = 16384;
+#[derive(Clone)]
 struct BodyBatch {
     entries: Vec<u32>,
     words: Vec<u32>,
@@ -506,7 +596,7 @@ impl BodyBatch {
                     if words.len() != end && words.len() + record.len() > end {
                         words.resize(end, 0);
                     }
-                    let entry = words.len() as u32 + 1;
+                    let entry = rays::entry(words.len() as u32, record[0]);
                     words.extend_from_slice(&record);
                     entry
                 }
@@ -517,12 +607,11 @@ impl BodyBatch {
     }
 }
 
-/// One body as encoded for the GPU: its brick entries (empty for a flat
-/// body), and the pool records it holds a use of.
+/// One body as encoded for the GPU: its brick entries, and the pool records
+/// it holds a use of.
 struct BodyData {
     spans: Vec<u32>,
     revision: u64,
-    flat: Option<u32>,
     dims: IVec3,
     entries: Vec<u32>,
     dry: Vec<u32>,
@@ -537,7 +626,7 @@ impl BodyData {
     }
 
     fn packed_offsets(&self) -> impl Iterator<Item = u32> + '_ {
-        self.entries.iter().copied().filter(|&e| e != 0 && e & UNIFORM_BIT == 0).map(|e| e - 1).filter(|&off| !self.in_span(off))
+        self.entries.iter().filter_map(|&e| record_at(e)).filter(|&off| !self.in_span(off))
     }
 }
 
@@ -560,127 +649,99 @@ impl GpuGrid {
             body_index: vec![],
             body_slots: vec![],
             body_cache: FastMap::default(),
-            body_format: BodyFormat::Auto,
             lights: FastMap::default(),
             fuel_parts: FastMap::default(),
             lights_revision: 0,
         }
     }
 
-    /// Build from the world. Bricks are encoded in parallel (one task per
-    /// group slab); records and pages are then placed in group order, so the
+    /// Build from the world. Bricks are encoded in parallel (a slab of
+    /// groups at a time); records and pages are then placed in group order, so the
     /// pool layout is deterministic.
     pub fn from_world(world: &World, origin_brick: IVec3, dims: IVec3) -> Self {
         let mut g = Self::new(origin_brick, dims);
         let gd = g.gdims;
         let aligned = origin_brick % GROUP == IVec3::ZERO;
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(gd.z.max(1) as usize);
-        struct Encoding {
-            hash: u64,
-            start: usize,
-            len: usize,
-        }
         type Built = (u32, Vec<(usize, Encoded<Encoding>)>);
         let glows = crate::material::glows();
         let glows = &glows;
-        let mut found: Vec<Vec<(IVec3, Sources)>> = vec![];
-        let mut slabs = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..threads)
-                .map(|t| {
-                    sc.spawn(move || {
-                        let mut slabs = vec![];
-                        let mut lights = vec![];
-                        for gz in (t as i32..gd.z).step_by(threads) {
-                            let mut out: Vec<Built> = vec![];
-                            let mut words = Vec::new();
-                            for gy in 0..gd.y {
-                                for gx in 0..gd.x {
-                                    let gi = (gx + gy * gd.x + gz * gd.x * gd.y) as u32;
-                                    let group = IVec3::new(gx, gy, gz);
-                                    let base = group * GROUP;
-                                    // An aligned page has exactly the world's chunk slot order.
-                                    let chunk = if aligned {
-                                        let Some(ch) = world.chunk(origin_brick / GROUP + group) else { continue };
-                                        if ch.is_collapsed() {
-                                            match ch.brick(0) {
-                                                Brick::Empty => continue,
-                                                Brick::Uniform(m) if !glows.iter().any(|e| e.id == *m) => {
-                                                    out.push((gi, vec![(0, Encoded::Entry(UNIFORM_BIT | u32::from(*m)))]));
-                                                    continue;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                        Some(ch)
-                                    } else {
-                                        None
-                                    };
-                                    let mut bricks = Vec::with_capacity(PAGE);
-                                    for k in 0..PAGE {
-                                        let l = base + IVec3::new(k as i32 % 4, (k as i32 / 4) % 4, k as i32 / 16);
-                                        if l.cmplt(dims).all() {
-                                            let brick = match chunk {
-                                                Some(ch) => Some(ch.brick(k)),
-                                                None => world.brick(origin_brick + l),
-                                            };
-                                            if let Some(light) = brick.and_then(|b| brick_sources(b, l * BRICK, glows)) {
-                                                lights.push((l, light));
-                                            }
-                                            // One allocation stream per slab. Hash the final GPU
-                                            // words while they are hot on the encoding thread.
-                                            let b = encode_brick(brick, |src| {
-                                                let start = words.len();
-                                                words.extend_from_slice(src);
-                                                let dst = &mut words[start..];
-                                                PackedBrick::set_density(dst);
-                                                Encoding { hash: record_hash(dst), start, len: dst.len() }
-                                            });
-                                            bricks.push((k, b));
-                                        }
-                                    }
-                                    let first = match bricks.first() {
-                                        Some((_, Encoded::Entry(e))) => Some(*e),
-                                        _ => None,
-                                    };
-                                    let same = first.is_some_and(|f| bricks.iter().all(|(_, b)| matches!(b, Encoded::Entry(e) if *e == f)));
-                                    if same {
-                                        if first != Some(0) {
-                                            out.push((gi, vec![(0, Encoded::Entry(first.unwrap()))]));
-                                        }
-                                    } else {
-                                        out.push((gi, bricks));
-                                    }
+        let slab = |&gz: &i32| {
+            let mut out: Vec<Built> = vec![];
+            let mut words = Vec::new();
+            let mut lights: Vec<(IVec3, Sources)> = vec![];
+            for gy in 0..gd.y {
+                for gx in 0..gd.x {
+                    let gi = (gx + gy * gd.x + gz * gd.x * gd.y) as u32;
+                    let group = IVec3::new(gx, gy, gz);
+                    let base = group * GROUP;
+                    // An aligned page has exactly the world's chunk slot order.
+                    let chunk = if aligned {
+                        let Some(ch) = world.chunk(origin_brick / GROUP + group) else { continue };
+                        if ch.is_collapsed() {
+                            match ch.brick(0) {
+                                Brick::Empty => continue,
+                                Brick::Uniform(m) if !glows.iter().any(|e| e.id == *m) => {
+                                    out.push((gi, vec![(0, Encoded::Entry(UNIFORM_BIT | u32::from(*m)))]));
+                                    continue;
                                 }
+                                _ => {}
                             }
-                            words.shrink_to_fit();
-                            slabs.push((gz, out, words));
                         }
-                        (slabs, lights)
-                    })
-                })
-                .collect();
-            hs.into_iter()
-                .flat_map(|h| {
-                    let (out, lights) = h.join().expect("grid build thread");
-                    found.push(lights);
-                    out
-                })
-                .collect::<Vec<_>>()
-        });
-        for (key, src) in found.into_iter().flatten() {
-            g.lights.insert(key, src.light);
-            if let Some(parts) = src.parts {
-                g.fuel_parts.insert(key, FuelParts::new(parts));
+                        Some(ch)
+                    } else {
+                        None
+                    };
+                    let mut bricks = Vec::with_capacity(PAGE);
+                    for k in 0..PAGE {
+                        let l = base + IVec3::new(k as i32 % 4, (k as i32 / 4) % 4, k as i32 / 16);
+                        if l.cmplt(dims).all() {
+                            let brick = match chunk {
+                                Some(ch) => Some(ch.brick(k)),
+                                None => world.brick(origin_brick + l),
+                            };
+                            if let Some(light) = brick.and_then(|b| brick_sources(b, l * BRICK, glows)) {
+                                lights.push((l, light));
+                            }
+                            // One allocation stream per slab. Hash the final GPU
+                            // words while they are hot on the encoding thread.
+                            let b = encode_brick(brick, |src| Encoding::add(src, &mut words));
+                            bricks.push((k, b));
+                        }
+                    }
+                    let first = match bricks.first() {
+                        Some((_, Encoded::Entry(e))) => Some(*e),
+                        _ => None,
+                    };
+                    let same = first.is_some_and(|f| bricks.iter().all(|(_, b)| matches!(b, Encoded::Entry(e) if *e == f)));
+                    if same {
+                        if first != Some(0) {
+                            out.push((gi, vec![(0, Encoded::Entry(first.unwrap()))]));
+                        }
+                    } else {
+                        out.push((gi, bricks));
+                    }
+                }
+            }
+            words.shrink_to_fit();
+            (out, words, lights)
+        };
+        let mut slabs = vec![];
+        for (out, words, lights) in crate::crew::map(&(0..gd.z).collect::<Vec<_>>(), slab) {
+            slabs.push((out, words));
+            for (key, src) in lights {
+                g.lights.insert(key, src.light);
+                if let Some(parts) = src.parts {
+                    g.fuel_parts.insert(key, FuelParts::new(parts));
+                }
             }
         }
-        slabs.sort_unstable_by_key(|s| s.0);
         // What the pool can come to at most: equal records share a place, one
         // word in eight. Doubling on the way there would hold it three times
         // over, 1.6 GB of a landscape.
         let pages = |groups: &[Built]| groups.iter().filter(|g| g.1.len() > 1).count();
-        let most: usize = slabs.iter().map(|(_, groups, data)| data.len() + pages(groups) * (PAGE_MASK + PAGE)).sum();
+        let most: usize = slabs.iter().map(|(groups, data)| data.len() + pages(groups) * (PAGE_MASK + PAGE)).sum();
         g.pool.reserve_exact(most);
-        for (_, groups, data) in slabs {
+        for (groups, data) in slabs {
             for (gi, bricks) in groups {
                 if bricks.len() == 1 && bricks[0].0 == 0 && matches!(bricks[0].1, Encoded::Entry(_)) && g.group_bricks_in_grid(gi) > 1 {
                     // collapsed uniform group
@@ -693,7 +754,7 @@ impl GpuGrid {
                 for (k, b) in bricks {
                     page[k] = match b {
                         Encoded::Entry(e) => e,
-                        Encoded::Record(r) => g.acquire_hashed(&data[r.start..r.start + r.len], r.hash).0 + 1,
+                        Encoded::Record(r) => rays::entry(g.acquire_hashed(r.of(&data), r.hash).0, data[r.start]),
                     };
                 }
                 g.place_page(gi as usize, &page);
@@ -707,6 +768,19 @@ impl GpuGrid {
         g.pool.reserve_exact(room);
         g.records.reserve((g.records.0.len() / 4).min(1 << 17));
         g
+    }
+
+    /// What a page's masks say of the brick entry `e`: whether it is other
+    /// than empty or full of water, whether it holds turf, and whether
+    /// anything.
+    fn marks(&self, e: u32) -> [bool; MASKS] {
+        use crate::material::ids::{GRASS, WATER};
+        let uniform = (e & UNIFORM_BIT != 0).then_some((e & 0xFFFF) as MaterialId);
+        let turf = match uniform {
+            Some(m) => m == GRASS,
+            None => record_at(e).is_some_and(|at| self.pool[at as usize] & rays::TURF_BIT != 0),
+        };
+        [e != 0 && uniform != Some(WATER), turf, e != 0]
     }
 
     /// Bricks of group `gi` inside the grid (border groups can be partial).
@@ -723,7 +797,7 @@ impl GpuGrid {
 
     /// Pool offset and length of the record the brick entry `e` points at.
     fn record_of(&self, e: u32) -> Option<(u32, u32)> {
-        is_page(e).then(|| (e - 1, crate::packed::record_len(&self.pool[(e - 1) as usize..]) as u32))
+        record_at(e).map(|at| (at, rays::len(&self.pool[at as usize..]) as u32))
     }
 
     /// The records the terrain's bricks point at (one with several users
@@ -739,13 +813,15 @@ impl GpuGrid {
     }
 
     /// Store a page and point group `gi` at it. Returns the pool offset of
-    /// its words (the mask comes first) and whether the pool grew.
+    /// its words (the masks come first) and whether the pool grew.
     fn place_page(&mut self, gi: usize, page: &[u32; PAGE]) -> (u32, bool) {
         let mut words = [0u32; PAGE_MASK + PAGE];
         words[PAGE_MASK..].copy_from_slice(page);
-        for (k, _) in page.iter().enumerate().filter(|e| *e.1 != 0) {
+        for (k, &e) in page.iter().enumerate() {
             let (w, bit) = page_bit(k);
-            words[w] |= bit;
+            for (mask, set) in self.marks(e).into_iter().enumerate() {
+                words[2 * mask + w] |= if set { bit } else { 0 };
+            }
         }
         let (off, grew) = self.alloc_words(&words);
         self.groups[gi] = off + PAGE_MASK as u32 + 1;
@@ -850,6 +926,7 @@ impl GpuGrid {
         }
         let off = self.pool.len() as u32;
         self.pool.extend_from_slice(words);
+        assert!(self.pool.len() < rays::ENTRY_AT as usize, "the land takes over 2 GiB of graphics memory");
         (off, true)
     }
 
@@ -868,9 +945,15 @@ impl GpuGrid {
         self.set_scene(bodies, &[], pre)
     }
 
+    /// Are the bricks of a body with this id in the pool?
+    pub fn holds_body(&self, id: u64) -> bool {
+        self.body_cache.contains_key(&id)
+    }
+
     /// Trace additional display-only bodies, such as a held tool, after
-    /// the simulated ones. Their ids must be disjoint. Both sets use
-    /// the same cache and share a single index upload.
+    /// the simulated ones. Their ids must be disjoint; decorations that
+    /// look the same can share one. Both sets use the same cache and share a
+    /// single index upload.
     pub fn set_scene(
         &mut self,
         bodies: &[crate::body::VoxelBody],
@@ -886,43 +969,46 @@ impl GpuGrid {
         let mut up = Upload { bodies_changed: true, ..Default::default() };
         let mut old = std::mem::take(&mut self.body_cache);
         let mut cache = FastMap::default();
+        // (a saved world, or a workshop, comes with a hundred bodies at once)
+        let mut seen = crate::fasthash::FastSet::default();
+        let unknown = |b: &&crate::body::VoxelBody| {
+            let made = pre.get(&b.id).is_some_and(|p| p.fits(b));
+            !made && matches!(due(old.get(&b.id), b), Due::All) && seen.insert(b.id)
+        };
+        let anew: Vec<_> = bodies.iter().chain(decorations).filter(unknown).collect();
+        let made = crate::crew::share(&anew, |b| Self::encode_body_bricks(b));
+        pre.extend(anew.iter().map(|b| b.id).zip(made));
         for b in bodies.iter().chain(decorations) {
-            let data = match old.remove(&b.id) {
-                Some(d) if d.revision == b.revision => d,
-                Some(mut d)
-                    if d.flat.is_none()
-                        && self.body_format != BodyFormat::Flat
-                        && b.edit_bounds.is_some_and(|(rev, _, _)| rev == d.revision && b.revision == rev + 1) =>
-                {
-                    let (_, lo, hi) = b.edit_bounds.unwrap();
-                    let (lo, hi) = (lo / BRICK, hi / BRICK);
-                    let bricks = (lo.z..=hi.z).flat_map(|z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))));
-                    self.patch_body(b, &mut d, &bricks.collect::<Vec<_>>(), &mut up);
+            if cache.contains_key(&b.id) {
+                continue;
+            }
+            let data = match (due(old.get(&b.id), b), old.remove(&b.id)) {
+                (Due::Nothing, Some(d)) => d,
+                (Due::Cut(bricks), Some(mut d)) => {
+                    self.patch_body(b, &mut d, &bricks, &mut up);
                     d.dry = crate::hull::dry_cells(b);
                     d
                 }
-                // leaves keep no water out: the dry cells stay
-                Some(mut d)
-                    if d.flat.is_none()
-                        && self.body_format != BodyFormat::Flat
-                        && b.shed_bricks.as_ref().is_some_and(|(rev, _)| *rev == d.revision && b.revision == rev + 1) =>
-                {
-                    self.patch_body(b, &mut d, &b.shed_bricks.as_ref().unwrap().1, &mut up);
+                (Due::Shed(bricks), Some(mut d)) => {
+                    self.patch_body(b, &mut d, bricks, &mut up);
                     d
                 }
-                stale => {
+                (_, stale) => {
                     if let Some(d) = stale {
                         old.insert(b.id, d); // released below, after the new records are in
                     }
-                    self.encode_body(b, &mut up, pre.remove(&b.id))
+                    let mut d = self.encode_body(b, &mut up, pre.remove(&b.id));
+                    // (it lost a little since its bricks were made)
+                    if let Due::Cut(bricks) = due(Some(&d), b) {
+                        self.patch_body(b, &mut d, &bricks, &mut up);
+                        d.dry = crate::hull::dry_cells(b);
+                    }
+                    d
                 }
             };
             cache.insert(b.id, data);
         }
         for (_, d) in old {
-            if let Some(off) = d.flat {
-                self.drop_use(off, (d.dims.element_product() as u32).div_ceil(2));
-            }
             for off in d.packed_offsets() {
                 self.drop_body_brick(off);
             }
@@ -936,10 +1022,7 @@ impl GpuGrid {
         let mut dirty = 0..0;
         for b in bodies.iter().chain(decorations) {
             let d = &cache[&b.id];
-            let index_base = match d.flat {
-                Some(off) => FLAT_BIT | off,
-                None => base + words as u32,
-            };
+            let index_base = base + words as u32;
             // Bound the changed blocks so a cut stays a single queue write.
             let dry_offset = (!d.dry.is_empty()).then_some(base + words as u32 + d.entries.len() as u32);
             for block in d.entries.chunks(256).chain(d.dry.chunks(256)) {
@@ -975,12 +1058,12 @@ impl GpuGrid {
         })
     }
 
-    fn update_light(&mut self, key: IVec3, sources: Option<Sources>) {
-        let changed = self.lights.get(&key) != sources.as_ref().map(|s| &s.light)
-            || self.fuel_parts.get(&key).map(|p| &p.boxes) != sources.as_ref().and_then(|s| s.parts.as_ref());
-        if !changed {
-            return;
-        }
+    /// Is what glows in the brick at `key` another than it was?
+    fn relit(&self, key: IVec3, now: Option<&Sources>) -> bool {
+        self.lights.get(&key) != now.map(|s| &s.light) || self.fuel_parts.get(&key).map(|p| &p.boxes) != now.and_then(|s| s.parts.as_ref())
+    }
+
+    fn set_light(&mut self, key: IVec3, sources: Option<Sources>) {
         self.lights_revision += 1;
         self.fuel_parts.remove(&key);
         if let Some(sources) = sources {
@@ -1002,20 +1085,21 @@ impl GpuGrid {
     /// Encode `bricks` of a cached body again (in z, y, x order).
     fn patch_body(&mut self, b: &crate::body::VoxelBody, data: &mut BodyData, bricks: &[IVec3], up: &mut Upload) {
         let glows = crate::material::glows();
+        let db = body_bricks(data.dims);
         let key = |p: IVec3| (p.z, p.y, p.x);
         let brick = |l: &BrickLight| key(l.centre.as_ivec3() / BRICK);
         if !data.lights.is_empty() {
             data.lights.retain(|l| bricks.binary_search_by_key(&brick(l), |&p| key(p)).is_err());
         }
         for &p in bricks {
-            let i = (p.x + data.dims.x * (p.y + data.dims.y * p.z)) as usize;
+            let i = (p.x + db.x * (p.y + db.y * p.z)) as usize;
             let entry = match Self::encode_body_brick(b, p * BRICK, &glows, &mut data.lights) {
                 Ok(entry) => entry,
-                Err(words) => self.place_body_record(&words, up) + 1,
+                Err(words) => rays::entry(self.place_body_record(&words, up), words[0]),
             };
             let old = std::mem::replace(&mut data.entries[i], entry);
-            if old != 0 && old & UNIFORM_BIT == 0 && !data.in_span(old - 1) {
-                self.drop_body_brick(old - 1);
+            if let Some(at) = record_at(old).filter(|&at| !data.in_span(at)) {
+                self.drop_body_brick(at);
             }
         }
         data.lights.sort_by_key(brick);
@@ -1044,7 +1128,7 @@ impl GpuGrid {
         match packed {
             Packed::Empty => Ok(0),
             Packed::Uniform(m) => Ok(UNIFORM_BIT | m as u32),
-            Packed::Mixed(p) => Err(PackedBrick::with_density(&p.words)),
+            Packed::Mixed(p) => Err(record_for_rays(&p.words)),
         }
     }
 
@@ -1052,12 +1136,11 @@ impl GpuGrid {
     /// another thread for a big part): [`Self::set_bodies_prepared`] uses it
     /// while the body keeps this revision.
     pub fn encode_body_bricks(b: &crate::body::VoxelBody) -> BodyBricks {
-        let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
+        let db = body_bricks(b.dims);
         // the glowing cells, one light per brick, found while packing
         let glows = crate::material::glows();
-        // the brick form first: it decides the format. A layer of bricks at
-        // a time, on all cores for a big body (a felled tree is tens of
-        // thousands of bricks), in order.
+        // A layer of bricks at a time, on all cores for a big body (a felled
+        // tree is tens of thousands of bricks), in order.
         let layer = |bz: &i32| {
             let (mut out, mut lights) = (Vec::with_capacity((db.x * db.y) as usize), vec![]);
             for by in 0..db.y {
@@ -1068,24 +1151,21 @@ impl GpuGrid {
             (out, lights)
         };
         let layers: Vec<i32> = (0..db.z).collect();
-        let parts = if b.cells.len() >= 1 << 22 { crate::gen::par_map(&layers, layer) } else { layers.iter().map(layer).collect() };
+        let parts = if b.cells.len() >= 1 << 22 { crate::crew::share(&layers, layer) } else { layers.iter().map(layer).collect() };
         let mut bricks: Vec<Result<u32, Box<[u32]>>> = Vec::with_capacity((db.x * db.y * db.z) as usize);
         let mut lights = vec![];
         for (out, l) in parts {
             bricks.extend(out);
             lights.extend(l);
         }
-        let batch = (bricks.len() >= 16384 && b.cells.len() > FLAT_MAX_CELLS as usize).then(|| BodyBatch::pack(std::mem::take(&mut bricks)));
-        BodyBricks { revision: b.revision, bricks, lights, batch }
+        let batch = (bricks.len() >= 16384).then(|| BodyBatch::pack(std::mem::take(&mut bricks)));
+        BodyBricks { revision: b.revision, bricks, lights, batch, dry: crate::hull::dry_cells(b) }
     }
 
-    /// Encode one body in the format [`Self::body_format`] picks for it.
+    /// Bring one body in.
     fn encode_body(&mut self, b: &crate::body::VoxelBody, up: &mut Upload, pre: Option<BodyBricks>) -> BodyData {
-        let db = (b.dims + IVec3::splat(BRICK - 1)) / BRICK;
-        let BodyBricks { bricks, lights, batch, .. } = pre.filter(|p| p.revision == b.revision).unwrap_or_else(|| Self::encode_body_bricks(b));
-        let dry = crate::hull::dry_cells(b);
-        let cells = b.dims.x * b.dims.y * b.dims.z;
-        if let Some(BodyBatch { mut entries, words }) = batch.filter(|_| self.body_format != BodyFormat::Flat) {
+        let BodyBricks { revision, bricks, lights, batch, dry } = pre.filter(|p| p.fits(b)).unwrap_or_else(|| Self::encode_body_bricks(b));
+        if let Some(BodyBatch { mut entries, words }) = batch {
             let mut spans = Vec::with_capacity(words.len() / BODY_SPAN);
             for span in words.chunks_exact(BODY_SPAN) {
                 let (off, grew) = self.alloc_words(span);
@@ -1094,34 +1174,22 @@ impl GpuGrid {
                 up.pool_ranges.push((off, BODY_SPAN as u32));
             }
             for e in &mut entries {
-                if *e != 0 && *e & UNIFORM_BIT == 0 {
-                    let i = (*e - 1) as usize;
-                    *e = spans[i / BODY_SPAN] + (i % BODY_SPAN) as u32 + 1;
+                if let Some(at) = record_at(*e) {
+                    let i = at as usize;
+                    *e = rays::entry(spans[i / BODY_SPAN] + (i % BODY_SPAN) as u32, words[i]);
                 }
             }
             spans.sort_unstable();
-            return BodyData { spans, revision: b.revision, flat: None, dims: db, entries, dry, lights };
-        }
-        let brick_words = bricks.len() + bricks.iter().map(|e| e.as_ref().err().map_or(0, |w| w.len())).sum::<usize>();
-        let flat = match self.body_format {
-            BodyFormat::Auto => cells <= FLAT_MAX_CELLS && (cells as usize).div_ceil(2) < brick_words,
-            BodyFormat::Bricks => false,
-            BodyFormat::Flat => true,
-        };
-        if flat {
-            let cells: Vec<MaterialId> = b.cells.iter().collect();
-            let words: Vec<u32> = cells.chunks(2).map(|p| p[0] as u32 | (p.get(1).copied().unwrap_or(AIR) as u32) << 16).collect();
-            let off = self.place_body_record(&words, up);
-            return BodyData { spans: vec![], revision: b.revision, flat: Some(off), dims: b.dims, entries: vec![], dry, lights };
+            return BodyData { spans, revision, dims: b.dims, entries, dry, lights };
         }
         let entries = bricks
             .into_iter()
             .map(|e| match e {
                 Ok(e) => e,
-                Err(words) => self.place_body_record(&words, up) + 1,
+                Err(words) => rays::entry(self.place_body_record(&words, up), words[0]),
             })
             .collect();
-        BodyData { spans: vec![], revision: b.revision, flat: None, dims: db, entries, dry, lights }
+        BodyData { spans: vec![], revision, dims: b.dims, entries, dry, lights }
     }
 
     fn place_body_record(&mut self, words: &[u32], up: &mut Upload) -> u32 {
@@ -1134,37 +1202,42 @@ impl GpuGrid {
     }
 
     fn drop_body_brick(&mut self, off: u32) {
-        self.drop_use(off, crate::packed::record_len(&self.pool[off as usize..]) as u32);
+        self.drop_use(self.held((off, rays::len(&self.pool[off as usize..]) as u32)));
     }
 
-    /// One user less for the record at `off`; free it when it has none.
-    fn drop_use(&mut self, off: u32, len: u32) {
-        let mut record = self.records.at(&self.pool, off, len);
+    /// The use of a record by one that points at it.
+    fn held(&self, (off, len): (u32, u32)) -> Held {
+        Held { off, len, hash: record_hash(&self.pool[off as usize..(off + len) as usize]) }
+    }
+
+    /// One user less for a record; free it when it has none.
+    fn drop_use(&mut self, r: Held) {
+        let mut record = self.records.held(r);
         record.get_mut().users -= 1;
         if record.get().users == 0 {
             record.remove();
             // Safe to reuse: queue writes are ordered after in-flight GPU work.
-            self.free.entry(len).or_default().push(off);
+            self.free.entry(r.len).or_default().push(r.off);
         }
     }
 
-    /// The brick no longer uses the record `old` (see [`Self::record_of`]).
-    fn release(&mut self, old: Option<(u32, u32)>) {
-        if let Some((off, len)) = old {
-            if self.retain_for_body && self.retiring.len() < RETIRE_MAX && self.retiring_words + len <= RETIRE_WORDS {
-                self.retiring.push((off, len));
-                self.retiring_words += len;
+    /// The brick no longer uses the record it had.
+    fn release(&mut self, old: Option<Held>) {
+        if let Some(r) = old {
+            if self.retain_for_body && self.retiring.len() < RETIRE_MAX && self.retiring_words + r.len <= RETIRE_WORDS {
+                self.retiring.push(r);
+                self.retiring_words += r.len;
             } else {
-                self.drop_use(off, len);
+                self.drop_use(r);
             }
         }
     }
 
     fn collect_records(&mut self, budget: usize) {
         for _ in 0..budget.min(self.retiring.len()) {
-            let (off, len) = self.retiring.pop().unwrap();
-            self.retiring_words -= len;
-            self.drop_use(off, len);
+            let r = self.retiring.pop().unwrap();
+            self.retiring_words -= r.len;
+            self.drop_use(r);
         }
     }
 
@@ -1184,7 +1257,7 @@ impl GpuGrid {
         let q = self.group_coord(gi) * GROUP;
         if (q + IVec3::splat(GROUP)).cmple(self.dims).all() {
             let first = self.pool[off];
-            return (!is_page(first) && self.pool[off + 1..off + PAGE].iter().all(|&v| v == first)).then_some(first);
+            return (record_at(first).is_none() && self.pool[off + 1..off + PAGE].iter().all(|&v| v == first)).then_some(first);
         }
         let mut v = None;
         for k in 0..PAGE {
@@ -1193,7 +1266,7 @@ impl GpuGrid {
                 continue;
             }
             let e = self.pool[off + k];
-            if is_page(e) || v.is_some_and(|x| x != e) {
+            if record_at(e).is_some() || v.is_some_and(|x| x != e) {
                 return None;
             }
             v = Some(e);
@@ -1201,43 +1274,68 @@ impl GpuGrid {
         v
     }
 
-    /// Re-encode one global brick into `up`.
-    fn set_brick(&mut self, world: &World, gb: IVec3, up: &mut Upload, glows: &[Glow]) {
-        let local = gb - self.origin_brick;
+    /// What has changed of a grid-local brick that is now `brick`. Its record
+    /// goes to the end of `words`.
+    fn change(&self, local: IVec3, brick: Option<&Brick>, glows: &[Glow], words: &mut Vec<u32>) -> Option<Change> {
+        let was = self.brick_entry(local);
+        let old = self.record_of(was);
+        let now = encode_brick(brick, |src| Encoding::add(src, words));
+        let same = match (&now, old) {
+            (Encoded::Entry(e), None) => *e == was,
+            (Encoded::Record(r), Some((off, len))) => self.pool[off as usize..(off + len) as usize] == *r.of(words),
+            _ => false,
+        };
+        if same {
+            if let Encoded::Record(r) = now {
+                words.truncate(r.start);
+            }
+            return None;
+        }
+        let blocking = match &now {
+            Encoded::Entry(e) => self.blocking(*e),
+            Encoded::Record(r) => rays::blocking(r.of(words)),
+        };
+        let sources = brick.and_then(|b| brick_sources(b, local * BRICK, glows));
+        let glass = |light: Option<&BrickLight>| light.is_some_and(|l| l.finish & Finish::GLASS != 0);
+        let shape = blocking != self.blocking(was) || glass(self.lights.get(&local)) || glass(sources.as_ref().map(|s| &s.light));
+        let glow = self.relit(local, sources.as_ref()).then_some(sources);
+        Some(Change { local, now, old: old.map(|r| self.held(r)), shape, glow })
+    }
+
+    /// Put a brick in its place, and what must be uploaded for it into `up`.
+    fn place(&mut self, change: Change, words: &[u32], up: &mut Upload) {
+        let Change { local, now, old, shape, glow } = change;
         let Some((gi, k)) = self.slot(local) else { return };
-        let brick = world.brick(gb);
-        self.update_light(local, brick.and_then(|b| brick_sources(b, local * BRICK, glows)));
-        let old = self.record_of(self.brick_entry(local));
-        let entry = match encode_brick(brick, PackedBrick::with_density) {
+        if let Some(sources) = glow {
+            self.set_light(local, sources);
+        }
+        let entry = match now {
             Encoded::Entry(e) => {
                 self.release(old);
                 e
             }
-            Encoded::Record(words) => {
-                let len = words.len() as u32;
-                let hash = record_hash(&words);
-                let off = match old {
-                    // unchanged
-                    Some((o, l)) if l == len && self.pool[o as usize..(o + len) as usize] == *words => o,
+            Encoded::Record(r) => {
+                let (words, len) = (r.of(words), r.len as u32);
+                let at = match old {
                     // its own record, and no other has the new words: rewrite in place
-                    Some((o, l)) if l == len && self.records.at(&self.pool, o, l).get().users == 1 && self.records.find(&self.pool, &words, hash).is_none() => {
-                        self.records.at(&self.pool, o, l).remove();
-                        self.pool[o as usize..(o + len) as usize].copy_from_slice(&words);
-                        self.records.insert(o, len, 1, hash);
-                        up.pool_ranges.push((o, len));
-                        o
+                    Some(o) if o.len == len && self.records.held(o).get().users == 1 && self.records.find(&self.pool, words, r.hash).is_none() => {
+                        self.records.held(o).remove();
+                        self.pool[o.off as usize..][..r.len].copy_from_slice(words);
+                        self.records.insert(o.off, len, 1, r.hash);
+                        up.pool_ranges.push((o.off, len));
+                        o.off
                     }
                     _ => {
                         self.release(old);
-                        let (o, g, new) = self.acquire_hashed(&words, hash);
-                        up.pool_grew |= g;
+                        let (off, grew, new) = self.acquire_hashed(words, r.hash);
+                        up.pool_grew |= grew;
                         if new {
-                            up.pool_ranges.push((o, len));
+                            up.pool_ranges.push((off, len));
                         }
-                        o
+                        off
                     }
                 };
-                off + 1
+                rays::entry(at, words[0])
             }
         };
         let g = self.groups[gi];
@@ -1246,14 +1344,17 @@ impl GpuGrid {
             if self.pool[off + k] != entry {
                 self.pool[off + k] = entry;
                 up.pool_ranges.push((off as u32 + k as u32, 1));
-                let (w, bit) = page_bit(k);
-                let word = &mut self.pool[off - PAGE_MASK + w];
-                if (*word & bit != 0) != (entry != 0) {
-                    *word ^= bit;
-                    up.pool_ranges.push(((off - PAGE_MASK + w) as u32, 1));
+            }
+            // (also with the entry it had: its record may be another)
+            let (w, bit) = page_bit(k);
+            for (mask, set) in self.marks(entry).into_iter().enumerate() {
+                let at = off - PAGE_MASK + 2 * mask + w;
+                if (self.pool[at] & bit != 0) != set {
+                    self.pool[at] ^= bit;
+                    up.pool_ranges.push((at as u32, 1));
                 }
             }
-            if !is_page(entry) {
+            if record_at(entry).is_none() {
                 if let Some(u) = self.page_uniform(gi, off) {
                     self.free.entry((PAGE_MASK + PAGE) as u32).or_default().push((off - PAGE_MASK) as u32);
                     self.pages -= 1;
@@ -1269,6 +1370,16 @@ impl GpuGrid {
             up.pool_ranges.push((off, (PAGE_MASK + PAGE) as u32));
             up.index_entries.push((gi as u32, self.groups[gi]));
         }
+        up.touch(local, shape);
+    }
+
+    /// The cells of a brick that block rays, from its entry.
+    fn blocking(&self, entry: u32) -> [u64; 8] {
+        if let Some(at) = record_at(entry) {
+            return rays::blocking(&self.pool[at as usize..]);
+        }
+        let solid = entry != 0 && crate::material::blocks_ray((entry & 0xFFFF) as MaterialId);
+        [if solid { u64::MAX } else { 0 }; 8]
     }
 
     /// Apply a list of changed global bricks; returns what must be uploaded
@@ -1276,13 +1387,21 @@ impl GpuGrid {
     pub fn update(&mut self, world: &World, bricks: &[IVec3]) -> Upload {
         let mut up = Upload::default();
         let glows = crate::material::glows();
-        for &b in bricks {
-            let writes = up.index_entries.len() + up.pool_ranges.len();
-            self.set_brick(world, b, &mut up, &glows);
-            if up.index_entries.len() + up.pool_ranges.len() != writes {
-                let lo = (b - self.origin_brick) * BRICK;
-                let hi = lo + IVec3::splat(BRICK);
-                up.terrain_bounds = Some(up.terrain_bounds.map_or((lo, hi), |(a, z)| (a.min(lo), z.max(hi))));
+        let mut inside: Vec<IVec3> = bricks.iter().map(|&b| b - self.origin_brick).filter(|&b| self.slot(b).is_some()).collect();
+        // (each once: they are worked out against the grid as it is now)
+        let order = |b: &IVec3| crate::world::brick_order(*b + self.origin_brick);
+        if !inside.is_sorted_by(|a, b| order(a) < order(b)) {
+            inside.sort_unstable_by_key(order);
+            inside.dedup();
+        }
+        let changes = crate::crew::batches(&inside, |some| {
+            let mut words = Vec::new();
+            let changes: Vec<Change> = some.iter().filter_map(|&b| self.change(b, world.brick(b + self.origin_brick), &glows, &mut words)).collect();
+            (changes, words)
+        });
+        for (some, words) in changes {
+            for change in some {
+                self.place(change, &words, &mut up);
             }
         }
         let mut gis: Vec<u32> = up.index_entries.iter().map(|e| e.0).collect();
@@ -1304,12 +1423,8 @@ impl GpuGrid {
 
     #[inline]
     fn cell_mat(&self, entry: u32, local: IVec3) -> MaterialId {
-        if entry & UNIFORM_BIT != 0 {
-            return (entry & 0xFFFF) as MaterialId;
-        }
-        let off = (entry - 1) as usize;
         let i = (local.x + local.y * 8 + local.z * 64) as usize;
-        crate::packed::decode(&self.pool[off..], i)
+        record_at(entry).map_or((entry & 0xFFFF) as MaterialId, |at| rays::cell(&self.pool[at as usize..], i))
     }
 
     /// Material at a grid-local cell (for tests).
@@ -1419,6 +1534,26 @@ mod tests {
     use crate::rng::Rng;
     use crate::world::EditShape;
     use std::collections::HashMap;
+
+    /// What light meets is another thing when glass gives way to stone or to
+    /// other glass, though rays meet something either way; stone for wood is
+    /// the same to it.
+    #[test]
+    fn glass_that_changes_is_a_change_of_shape() {
+        use crate::material::{register, MaterialDef};
+        let pane = |key: &str, c| register(MaterialDef::new(key, c).glass(c, 0.0)).unwrap();
+        let (red, blue) = (pane("shape_red", [0.9, 0.1, 0.1]), pane("shape_blue", [0.1, 0.1, 0.9]));
+        let mut world = World::with_chunks(IVec3::ONE);
+        world.fill_box(IVec3::ZERO, IVec3::new(32, 4, 32), STONE);
+        let mut grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::splat(4));
+        let mut fill = |m| {
+            world.fill_box(IVec3::new(8, 16, 8), IVec3::new(16, 17, 16), m);
+            grid.update(&world, &[IVec3::new(1, 2, 1)]).touched.iter().map(|t| t.shape).collect::<Vec<_>>()
+        };
+        for (m, shape) in [(STONE, true), (PLANKS, false), (red, true), (blue, true), (STONE, true), (BRICK_MAT, false), (AIR, true)] {
+            assert_eq!(fill(m), [shape], "to material {m}");
+        }
+    }
 
     #[test]
     fn clipped_and_offset_groups_preserve_materials_and_emitters() {
@@ -1713,12 +1848,9 @@ mod tests {
 
     /// What a brick entry means, independent of where records sit in the pool.
     fn brick_meaning(g: &GpuGrid, e: u32) -> (u32, Vec<u32>) {
-        if e == 0 || e & UNIFORM_BIT != 0 {
-            return (e, vec![]);
-        }
-        let off = (e - 1) as usize;
-        let len = crate::packed::record_len(&g.pool[off..]);
-        (1, g.pool[off..off + len].to_vec())
+        let Some(at) = record_at(e) else { return (e, vec![]) };
+        let record = &g.pool[at as usize..];
+        (e & !rays::ENTRY_AT, record[..rays::len(record)].to_vec())
     }
 
     /// The two-level index stays correct under edits: blocks placed in empty
@@ -1752,7 +1884,11 @@ mod tests {
                 let page = e as usize - 1;
                 for k in 0..PAGE {
                     let (word, bit) = page_bit(k);
-                    assert_eq!(g.pool[page - PAGE_MASK + word] & bit != 0, g.pool[page + k] != 0, "brick {k} of a page after edit {i}");
+                    let e = g.pool[page + k];
+                    let turf = e != 0 && (0..512).any(|c| g.cell_mat(e, IVec3::new(c % 8, c / 8 % 8, c / 64)) == GRASS);
+                    let marks = [0, 2, 4].map(|mask| g.pool[page - PAGE_MASK + mask + word] & bit != 0);
+                    let wet = e == UNIFORM_BIT | u32::from(crate::material::ids::WATER);
+                    assert_eq!(marks, [e != 0 && !wet, turf, e != 0], "brick {k} of a page after edit {i}");
                 }
             }
         }
@@ -1838,7 +1974,12 @@ mod tests {
             let c = IVec3::new((rng.f32() * 96.0) as i32, 60 + (rng.f32() * 120.0) as i32, (rng.f32() * 96.0) as i32);
             let m = [AIR, STONE, crate::material::ids::DIRT, PLANKS][i as usize % 4];
             w.apply_edit(i + 10, EditShape::Sphere { center: c, radius: 1.0 + rng.f32() * 6.0 }, m);
-            let dirty = w.drain_dirty_bricks();
+            let mut dirty = w.drain_dirty_bricks();
+            if i % 3 == 0 {
+                // (as a host may name them: in any order, some of them twice)
+                dirty.reverse();
+                dirty.extend_from_within(..dirty.len() / 2);
+            }
             g.update(&w, &dirty);
             check(&g);
         }
@@ -1848,15 +1989,10 @@ mod tests {
         assert!(x == y, "bricks differ from a fresh build");
     }
 
-    /// Material of a body cell as the GPU data says (brick or flat form).
+    /// Material of a body cell as the GPU data says.
     fn body_cell(g: &GpuGrid, slot: &BodySlot, c: IVec3) -> MaterialId {
-        if slot.is_flat() {
-            let i = (c.x + slot.dims.x * (c.y + slot.dims.y * c.z)) as usize;
-            let w = g.pool[(slot.index_base & !FLAT_BIT) as usize + i / 2];
-            return (w >> (16 * (i % 2)) & 0xFFFF) as MaterialId;
-        }
-        let b = c / BRICK;
-        let e = g.body_index[slot.index_base as usize - g.groups.len() + (b.x + slot.dims.x * (b.y + slot.dims.y * b.z)) as usize];
+        let (b, d) = (c / BRICK, body_bricks(slot.dims));
+        let e = g.body_index[slot.index_base as usize - g.groups.len() + (b.x + d.x * (b.y + d.y * b.z)) as usize];
         if e == 0 {
             AIR
         } else {
@@ -1892,13 +2028,11 @@ mod tests {
         let mut g = GpuGrid::from_world(&w, IVec3::ZERO, p.chunks * 4);
         g.set_bodies(&bodies).unwrap();
         let mut uploaded_index = g.body_index.clone();
-        let flat = g.body_slots.iter().filter(|s| s.is_flat()).count();
-        assert!(flat > 0 && flat < bodies.len(), "both forms in use ({flat} flat)");
         // change two bodies, drop one, add one
         for k in [2, 7] {
             let b = &mut bodies[k];
             let (c, _) = b.cells.solid()[0];
-            b.cells.set(c, AIR);
+            std::sync::Arc::make_mut(&mut b.cells).set(c, AIR);
             b.revision += 1;
         }
         bodies.remove(4);
@@ -1913,7 +2047,7 @@ mod tests {
         let mut fresh = GpuGrid::from_world(&w, IVec3::ZERO, p.chunks * 4);
         fresh.set_bodies(&bodies).unwrap();
         for (a, b) in g.body_slots.iter().zip(&fresh.body_slots) {
-            assert_eq!((a.id, a.revision, a.dims, a.is_flat()), (b.id, b.revision, b.dims, b.is_flat()));
+            assert_eq!((a.id, a.revision, a.dims), (b.id, b.revision, b.dims));
             let body = bodies.iter().find(|x| x.id == a.id).unwrap();
             for z in 0..body.dims.z {
                 for y in 0..body.dims.y {
@@ -1931,7 +2065,7 @@ mod tests {
             *users.entry(o).or_default() += 1;
         }
         for d in g.body_cache.values() {
-            for o in d.flat.into_iter().chain(d.packed_offsets()) {
+            for o in d.packed_offsets() {
                 *users.entry(o).or_default() += 1;
             }
         }

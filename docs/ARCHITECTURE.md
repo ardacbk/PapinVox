@@ -35,10 +35,16 @@ Each crate keeps what it embeds: `papinvox-core/assets/` holds the forest model,
   (`world.rs`). A brick is empty, uniform (one material) or mixed. Mixed bricks
   use a packed format: an occupancy mask, a palette and variable-width indices
   (`packed.rs`).
-- `World::snapshot` shares the chunk directory with support workers. A write
-  copies the directory if shared, then only the affected tables and chunks.
-  A table holds groups of 4 × 4 × 4 adjacent chunks. The 1,024 tables are
-  selected by a spatial hash, including for negative coordinates.
+- The chunks are kept 4 × 4 × 4 side by side in blocks, and those in 256
+  tables picked by a spatial hash. `World::snapshot` shares all of it, so a
+  copy for another thread costs nothing to speak of. What is written after it
+  is copied first, and only that: the directory, a table, a block, a chunk.
+- Who changes cells by the brick says so (`Patch`: a brick, a mask of its
+  cells, their material). `World::write_bricks` keeps a record for undo and
+  for what reacts to it, `World::write_patches` (the water) none. The new
+  chunks can be painted ahead on another thread, from a snapshot. At the
+  tick they are due they take the places of the old ones, and only those
+  that somebody wrote to in between are painted again.
 - Worlds share chunks too (`World::shared_chunk`, `World::insert_shared_chunk`):
   the land loaded into the simulation, the window drawn round the eye and the
   windows made after it hold the same allocation until one of them is written.
@@ -55,29 +61,46 @@ Each crate keeps what it embeds: `papinvox-core/assets/` holds the forest model,
   `stream.rs` loads columns of chunks (from the seeded far terrain) into the
   same `World` round the focus (`Command::Focus`, sent by the app as the
   player moves) and round every body, and lets go of columns that are again
-  exactly as generated (no changed chunk, water as seeded). Columns ahead
-  are generated on background threads; which columns are loaded depends only
-  on the commands, so the run stays deterministic. The simulation shares
-  immutable generated chunks with the column cache. A first edit takes a
-  private copy. A change of focus reuses the distance order of the last
-  search. The next batch can warm before its publication tick, with
-  `Sim::step_ready` reporting when to advance. Edits, water, fire,
-  bodies and saves therefore work the same everywhere. Distant rendering
-  builds nested voxel windows around the camera in the background as it
-  travels. Both use the same exterior
-  tree positions, species stands, and terraced rock outcrops. Checkpoints
-  store the simulated area. Background builds use half the available CPU
-  threads (rounded up) and retire the previous CPU window off the frame
-  thread. Blocking offline builds can use every available thread.
+  exactly as generated (no changed chunk, water as seeded). Edits, water,
+  fire, bodies and saves therefore work the same everywhere. Which columns
+  come in at which tick depends only on the commands, so the run stays
+  deterministic: a tick picks what the focus needs next, has it made in the
+  background and brings it in 20 ticks later (`LEAD_TICKS`). A tick shares no
+  lock with the threads that generate, which may be kept from the cores while
+  they hold it. What is on its way is in the save.
+- The simulation shares immutable generated chunks with the column cache and
+  with the land drawn round the eye. A first edit takes a private copy.
+
+## Threads
+
+`crew.rs` makes the threads of the engine once, and they stay. Nothing in a
+frame or a tick waits for a thread to begin or to end, takes a lock that a
+less urgent thread may hold, or does its work on threads that something else
+keeps busy.
+
+- **Ticks** have a crew of their own, one thread less than there are cores.
+  What shares its work out inside a tick does so among them.
+- **What a tick will wait for** (the water's turn, a support search, the body
+  of a felled tree) is done by a second crew, so that a tick in the middle of
+  one simulation never takes up another's.
+- **Background work** has threads for each kind (`Background`): the land the
+  simulation loads next, the land drawn in fine cells round the eye, and the
+  coarse levels. Together they take half of the cores, the more urgent kind
+  first, and the coarse levels always keep one.
+
+A `Task` is a piece of such work. It is asked for once, and what goes wrong
+in it goes wrong there.
 
 ## The simulation
 
 `Sim` (`sim.rs`) advances in ticks of 1/60 s. Everything that changes the
 world arrives as a `Command` (edit, undo, push, hold, throw) tagged with the
-tick it applies in. One tick runs, in order:
+tick it applies in. The water that the last tick left to other threads
+arrives first. Then a tick runs, in order:
 
 1. **Edits.** Commands are applied. Each edit records what it changed, so undo
-   can revert it.
+   can revert it. The records have 512 MiB (`UNDO_ROOM`), and the oldest make
+   room for new ones.
 2. **Structural support** (`support.rs`). After an edit, a search from the
    changed cells finds parts that no longer reach the ground. The search gets
    a fixed amount of work per tick, so a large cut never stalls a frame. Parts
@@ -85,10 +108,25 @@ tick it applies in. One tick runs, in order:
    cube crumbles into particles. Foliage and embers can crumble up to the
    volume of a 20 cm cube. A single wood or stone cell in a larger clump
    keeps it in the rigid body solver.
-   The structural walk follows connected runs within brick rows. Leaves
-   carry nothing and hold nothing up. A detached frame takes the foliage closest to it within a 2 m
-   reach. The two leaf-distance searches advance six-neighbour fronts in
-   4³-cell bit masks. Ties go to the falling frame.
+   The search goes by the brick (`support/bricks.rs`): which of its 512 cells
+   stand on a solid column, what they are joined to in it and what that
+   touches in the next one are a few operations on words. It tries "down"
+   first, so what is held is known after a few bricks. Leaves
+   carry nothing and hold nothing up. Wood that comes loose takes the leaves
+   closest to it within 2 m; a cube of 5 cm that two crowns share goes with
+   the one that falls. Where the crown of a felled trunk has grown into
+   its neighbour's, the bond is weighed as a minimum cut (`support/bond.rs`):
+   if it is weaker than four fifths of the trunk that was cut, the tree tears
+   free there.
+   The land goes on changing while a search runs (`support/search.rs`).
+   What is taken out holds nothing up, so a search that looked at it goes on
+   with the land as it was, and a search of its own asks what the new cut
+   left loose. Only something put in where it looked makes it start over.
+   `Sim::breaks` names the axe strokes that cut through what they met, and
+   `Sim::parted` tells, once the search is through, whether a tree came down
+   or only a limb. The larger a part is, the
+   more ticks ahead of its fall its bodies and colliders are built and the
+   clearing of its cells is painted.
    `Command::Object` takes a whole object out at once (`object.rs`: the
    touching cells of one family, such as a flower or a log), as a body or
    removed.
@@ -96,10 +134,13 @@ tick it applies in. One tick runs, in order:
    a node for each upright span of a 10 cm column, an edge for each
    opening between two (`ground.rs`, `net.rs`). A wall one cell thick
    holds water wherever it stands. The shallow-water equations run on
-   the net at 60 Hz (`flow.rs`): every edge has a speed, pushed by the
+   the net at 60 Hz (`flow.rs`), over its records on all cores where there is
+   something to step (`slab.rs`): every edge has a speed, pushed by the
    difference in level, carried along by the momentum that comes in and
    held back by the bed. Down a hole goes what its size and the head over
-   it allow (`Ground::hole`). Whole units move, 1/131 072 of a litre each
+   it allow (`Ground::hole`). Nothing may cross more than a column in a step:
+   where deep water runs fast that takes two steps a tick, there and right
+   beside it and nowhere else. Whole units move, 1/131 072 of a litre each
    (`LITRE`), so the volume adds up to the last one. Water that pours
    over a lip is a sheet on one ballistic path with a queue of what is
    on each tick of it (`fall.rs`): a tick costs one step of the queue
@@ -126,6 +167,13 @@ tick it applies in. One tick runs, in order:
    beaten water round it (`show.rs`), as masks of whole bricks
    (`World::write_patches`). `chart.rs` gives the renderer the
    speed and froth of the surface round the eye.
+   The water is the last part of a tick and nobody has to stand by for it
+   (`water/turn.rs`): it gets a snapshot of the land and the bodies and has
+   its turn on other threads while the frame is drawn. The next tick starts
+   with what came of it, so water poured in a tick is seen from the next one.
+   Whoever asks for the water in between waits until it is back; what a frame
+   shows and sounds of it is laid out ready in `Sight`, for which nothing
+   waits (`Sim::watch` tells where the eye is).
    `Command::Pump` adds or removes water at a port, `Command::Transfer`
    moves only the volume available at both ports, the outlet's layer
    limiting the head, and `Command::SprayWater` throws a jet.
@@ -134,6 +182,9 @@ tick it applies in. One tick runs, in order:
    cells fill a few boxes collides as those boxes, as thin as they are.
    Any other shape collides as a 10 cm grid. A sheet thinner than a grid
    cell uses a majority of its own thickness for contact coverage.
+   The land is one collider that never changes to the solver
+   (`physics/land.rs`): it looks its contacts up in cells kept beside it, so
+   a stroke of the spade wakes the bodies there and no one else.
    A grip solves for the effective mass at the
    picked point, including its angular response about the centre of mass.
    Ball joints connected to a support dissipate swing. A free assembly
@@ -225,7 +276,12 @@ the changed local box with its previous shape revision. Physics updates the
 10 cm collider cells in that box and the renderer repacks the affected
 bricks. A consumer that missed a revision rebuilds from the full shape.
 
-The walking player (`player.rs`) is moved by the app between ticks. It
+A stroke (`field/sweep.rs`) is worked out by the brick too: bricks a brush
+covers whole or misses are settled at once, and only those on its rim ask
+cell by cell.
+
+The walking player (`player.rs`) is moved by the app on its own clock, ahead
+of a world that is late. It
 collides with cells and bodies, climbs steps up to 30 cm and slopes up to 50°,
 and passes through foliage.
 
@@ -246,6 +302,11 @@ chunk columns are generated in parallel and inserted in a fixed order.
 Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
 placed in decimetres.
 Each chunk draws only the shapes that reach it.
+
+Caves (`caves.rs`) wind where two smooth noise fields are both near zero.
+The fields are sampled on a lattice fixed in the world. A block of it whose
+samples all keep a field's sign holds no cave, so most of the rock is passed
+over at the cost of a few samples.
 
 `Scene::Alpine` is the demo's default landscape. It starts
 on the meadow terraces of the Vale, and `FarLand` raises mountains round
@@ -275,7 +336,7 @@ open uplands and stone on steep faces.
 The woody skeleton of a mixed body makes its contacts.
 Leaves still contribute to rendering, edits, mass and buoyancy. Isolated
 foliage has its own collider. The window loop polls `Sim::step_ready` before each
-tick so the camera can keep drawing during a long background build.
+tick, so the camera goes on while a tick would have to wait for other threads.
 The headless runner still blocks at the same publication tick.
 
 In `Scene::Gorge` a winding
@@ -285,8 +346,7 @@ world coordinates in the initial box and streamed land.
 The shelves and lake basins of `Scene::Highlands` use
 warped world coordinates in decimetres. The initial terrain, streamed
 columns and distant levels share the height function.
-Generation workers claim the next available column, then sort by input
-index before insertion. A clipped leaf only needs spans between the
+A clipped leaf only needs spans between the
 requested box and its centre, since every step moves one cell towards it.
 
 Any `World` can be used instead: `World::with_chunks` and `World::fill_box`
@@ -322,7 +382,9 @@ speed up to a cap, so a fast entry slows down more than a gentle drift.
 
 `fire.rs` tracks the expiry tick of each burning 10 cm block.
 `Command::Ignite` lights fuel and every sixth tick a deterministic
-spread step chars or consumes cells. Removal triggers the same support
+spread step chars or consumes cells. An index of the bricks that burn
+(`fire/contact.rs`) says where water can put something out, without a search
+of the land. Removal triggers the same support
 search as digging. A detached block keeps its remaining burn time in
 the moving body's pattern frame. Water on an exposed face or a jet
 hitting the fuel quenches it and emits steam.
@@ -342,12 +404,14 @@ are independent of checkpoint formats.
 
 A save (`save.rs`) is a checkpoint of one finished tick: the generator
 parameters, the chunks that differ from what the generator makes (also past
-the generated box), the loaded land past the box, the water,
+the generated box), the loaded land past the box and what of it is on its
+way, the water,
 the bodies and any support searches still in progress. Loading regenerates the
 untouched chunks from the seed. A world built in code (scene kind `Stored`)
 has no generator, so all its chunks are written. Saves carry the format,
-generator and catalog versions. There is one format and one set of rules:
-a save of another version is refused with a message.
+generator and catalog versions. A save of the format before this one still
+opens; an older one, or one of another generator or catalog, is refused with
+a message.
 
 A save keeps the solver translation in metres alongside the
 position in world cells. Converting to cells and back can lose
@@ -364,6 +428,10 @@ index (groups of 4³ bricks, then bricks) and a pool of packed bricks. After
 each tick only the bricks that changed are uploaded. Bricks with the same
 packed words use one record. The table that finds a record by its content
 takes 17 bytes each, as the words themselves are compared in the pool.
+A record on the GPU is laid out for the rays (`packed/rays.rs`): the masks
+lie by blocks of 4³ cells, two words side by side each, and the brick's entry
+in the index tells which of them a ray needs, so it does not wait for the
+header first.
 
 During initial grid construction, workers pack and hash records in buffers
 per Z slab. Merging slabs in order keeps the pool layout reproducible.
@@ -373,21 +441,25 @@ grid build.
 A frame:
 
 `Renderer` (`renderer.rs`) owns the buffers and runs the passes; each pass
-or resource with some logic of its own has a module beside it (`taa.rs`,
-`reflect.rs` for reflections and the sun map, `ripples.rs`, `lights.rs`,
-`bodies.rs`, `palette.rs`, `sky.rs`).
+or resource with some logic of its own has a module beside it (`sun.rs` for
+the maps of the sun's light, `reflect.rs` for reflections and haze,
+`grass.rs`, `clouds.rs`, `finish.rs` for glass and polish, `dive.rs` for the
+view under water, `taa.rs`, `ripples.rs`, `lights.rs`, `bodies.rs`,
+`palette.rs`, `sky.rs`).
 
 1. **Trace** (`shaders/trace.wgsl`). One compute thread per pixel walks the grid with
    a DDA, skipping empty groups and bricks in large steps, and inside a
    brick the empty quarters its occupancy mask shows. Before it, one
    beam per tile (`main_beam`, 8 × 8 at 600–1399 lines, 16 × 16 above that,
    disabled below 600 lines)
-   walks the fine grid and each coarse level, crossing a group or brick
-   only when the box around its way through it, widened by the tile's
-   spread at that distance, overlaps nothing; the tile's rays start
-   where it stopped, with the same hits. This walk
-   (`main_hit`) stores the hit and its face's ambient occlusion per pixel;
-   a second dispatch (`main`) shades it, so the walk does not carry the
+   walks the fine grid and each coarse level and notes the stretches
+   of its way, widened by the tile's spread, that hold nothing or nothing
+   but water, up to ten of them (`BEAM_RUNS`). The tile's rays pass over
+   these, behind the first trunk or edge as well as before it, with the same
+   hits. This walk (`main_hit`) stores the hit of each pixel. Leaves in the
+   wind and falling water are left to a dispatch of their own for the pixels
+   that meet one (`main_moving`), as their code would slow down all others.
+   A last dispatch (`main`) shades, so the walk does not carry the
    registers of the shading's own rays. It shades with
    per-face lighting, ambient occlusion and a sun shadow ray, looks up the
    material's appearance recipe, and handles water (absorption,
@@ -415,13 +487,13 @@ or resource with some logic of its own has a module beside it (`taa.rs`,
    side. A fast entry adds spray jets, foam and rising bubbles. The
    surface shader uses the wave slope for refraction and broken foam.
    These effects do not change the water volume or the body's motion.
-   The grass scan visits exposed roots down each column, including
-   ground beneath overhangs. It appends only new or invalidated roots to
-   a lighting list after the live particle indices. A second compute
-   dispatch traces their sun and sky rays together, then writes the draw
-   records and single-root cache before the indirect draws. Both lists
-   share the blade capacity. Stacked roots bypass cache reuse.
-4. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`).
+4. **Under water** (`shaders/dive.wgsl`). While the eye is in water, one pass
+   over the finished picture lays the water and its surface over all that was
+   drawn, whatever drew it.
+5. **Bloom and tone mapping** (`shaders/bloom.wgsl`, `shaders/blit.wgsl`). One
+   curve sets the look of the picture. It works on the light of each primary
+   after mixing them a little, so that bright colours pale instead of turning
+   into another hue.
 
 **Material coordinates.** Recipes can sample `surface` at the precise hit
 point and use `face` for its local normal. They share the fixed material
@@ -442,13 +514,17 @@ a fixed volume around the camera and share the effects pool. The demo
 scales emission with frame time and drives the cycle from the tick count.
 A local trial expires automatically and is cleared on load.
 
-**Grass.** `lushness` in effects.wgsl, a field of two noises, says how well
+**Grass.** `lushness` in grass.wgsl, a field of two noises, says how well
 grass does at a place; the `grass` recipe colours the turf by the same
 field. Each square of 34 cm may hold a tuft, more likely where the field
 is high. The scan gives every 5 cm column within a tuft one of its
 blades, rooted near the tuft's foot: tall and upright in the middle,
 shorter and arching over at the edge. All blades of a tuft share its
-colour and draw distance.
+colour and draw distance. The GPU keeps the blades of each square tile of
+land in a window round the eye. A tile is scanned again only when it comes
+into the window or something in it changed, a few a frame, so running and
+digging cost about what standing does. Each frame the tiles in view are gone
+over for the blades to draw.
 
 **Wind sway and highlight.** Blades within 10 m have four boxes, farther
 ones a single box.
@@ -480,26 +556,25 @@ surface falls between probes, it checks overhead cover at the hit itself.
 Edits and moving bodies affect the next frame. Glowing materials supply
 local light even in a sealed room with bloom disabled.
 
-**Ground shadows and sun shafts.** Depths in the scrolling sun map share
-a world-space basis. Horizontal terrain faces filter four depth comparisons
-against the receiver plane. Grass near the receiver shares its sun visibility.
-Moving bodies still occlude the terrain through a separate ray test.
+**Sunlight on the land.** `sun.rs` keeps maps of the land as the sun sees it:
+for every texel of a lattice square to its rays, how far up the ray the first
+thing in the way lies. A map has cascades round the eye, each twice as wide
+as the one before with texels twice as large. The lattice is fixed to the
+world and wraps round, so an eye that moves only has the strips that come
+into view traced. Each map is of one moment. While the day goes on the next
+one is traced behind the two in use, a few tiles a frame, and the light goes
+over from one whole map to the next bit by bit: a shadow never jumps, and a
+frame costs the same whatever the sun does. Edits trace the texels whose rays
+cross the edited bricks before the same frame is shaded. The rays cross the
+land past the editable grid too, so a hill out there shades the ground, the
+leaves and the haze. Horizontal faces filter four depth comparisons against
+the receiver's plane, and blockers further off blur the edge of their shadow.
+A layer of its own holds the panes on the way to the sun and what they leave
+of its colour. Moving bodies shade the land through a ray test against
+their hierarchy.
 A camera ray first tests the body hierarchy and uses its closest hit to
 bound the terrain walk. Terrain wins ties. Water in front of a moving
-object still contributes to the view. Moving faces sample static sun
-depths in world space before testing shadows from other moving geometry.
-Camera movement traces newly visible strips. A moving sun uses exact ground
-shadow rays, while shafts retain their projection until the map refreshes.
-Terrain edits refresh the sun rays crossing the edited bricks before the
-same frame is shaded. Large regions use exact ground rays during a banded
-refresh. The map's rays cross the land past the editable grid too, so a hill
-out there shades the ground, the leaves and the haze; when that land is
-replaced round the eye, the old texels serve until the bands have passed.
-Blockers over 40 m off blur the edge of their shadow over the width of twelve
-samples. Light through leaves averages the crown's thickness over eight
-of those samples. A second channel keeps the first blocker that is no leaf, at half the
-resolution: distant crowns read from it whether wood or ground shades them. Loose-body edits leave the static sun map intact.
-Shadow sampling uses a fixed noise pattern when temporal accumulation is disabled.
+object still contributes to the view.
 
 **Falling leaves.** The runtime samples upward near the eye for exposed
 foliage, then hands the source colour and wind velocity to the particle
@@ -559,18 +634,22 @@ pixel rejects temporal history. Smoke, sparks and steam also have cubic geometry
 The visual field never feeds back into the deterministic simulation.
 
 **Glass and polish.** The trace walks through glass and marks pixels for
-a second pass (`finish.rs`, `shaders/finish.wgsl`). This pass tints and
-offsets the view through a pane, highlights exposed cut edges, blurs
-behind frost and traces a reflected ray. The sun map stores a second
-layer for glass transmission. Reflected rays in glass, polished surfaces
+`finish.rs` (`shaders/finish.wgsl`), which tints and offsets the view through
+a pane, highlights exposed cut edges, blurs behind frost and mirrors. It goes
+in three steps: what one pixel of a square of four finds in its mirror and
+can lend to the others (`finish_lend`), then all marked pixels (`finish`),
+and last those that need rays of their own (`finish_own`). Reflected rays in glass, polished surfaces
 and water step across occupied gas pages and visit exactly the same
 fire cubes as the primary view.
+
 **Sky.** `sky.rs` turns a sun direction into the key light (the sun, or the
 moon once the sun is down). The trace draws the sky, the stars and the moon,
-and the clouds: a layer of 20 m voxels from 240 to 400 m, found by a grid walk
+and the clouds: a layer of 20 m voxels from 560 to 720 m, found by a grid walk
 along the view ray and lit per face, with a short walk towards the light for
-their own shadows. Ground points look up the same voxels along the light to
-get the clouds' shadows. Rain greys the sky and dims the key light; up-facing
+their own shadows. The clouds are fixed to the world and drift with the wind.
+Their shadow on the land is a map round the eye worked out for each frame
+(`clouds.rs`), which pixels, leaves and the steps of a light shaft all read.
+Rain greys the sky and dims the key light; up-facing
 surfaces with open sky above (one ray straight up) are darkened and pick up
 a sheen of the sky.
 
@@ -583,7 +662,8 @@ demo runs reloads it.
 
 `cargo run --release -p papinvox-demo -- --bench` plays the scene at
 1920 × 1080 and full resolution: standing, a full turn, running over new
-land and digging. Each part prints frame rate and percentiles, the mean
+land, digging, felling trees, and putting up a tower that is taken back and
+put up again. Each part prints frame rate and percentiles, the mean
 time of the graphics passes, the slowest tick with its parts and the most
 uploaded in a frame. A game measures itself the same way with
 `Offscreen::measure`.
@@ -609,17 +689,59 @@ when at least half of it is.
 
 ## The app layer
 
-`papinvox-app` owns the window and the loop. Each frame it advances a fixed clock,
-runs as many ticks as are due (`Engine::step`: built-in edits, `Game::tick`,
-player movement, `Sim::step`, GPU mirror update), then `Engine::frame` (mouse
-look, `Game::frame`), and draws. `Engine` holds no window or GPU objects, so a
-game's logic can be stepped and tested headless. A game asks for renderer
+`papinvox-app` owns the window and the loop. `Engine` holds no window or GPU
+objects, so a game's logic can be stepped and tested headless. A tick is
+`Engine::step`: built-in edits, `Game::tick`, `Sim::step`, the mirror of the
+grid for the GPU. A frame is `Engine::frame` (mouse look, `Game::frame`) and
+the drawing.
+
+**Frames and ticks.** A frame is never kept waiting for the world (`pace.rs`).
+The ticks that come due with it run first, as long as what the last one left
+to other threads is back (`Sim::step_ready`, `Sim::waits_for`) and there is
+time. One that cannot run yet comes after the drawing, when the graphics card
+is busy and the processor would stand by. What cannot be caught up is given
+up, and the world then runs slower than the clock.
+
+**The player's clock.** Whoever plays does not wait for the world either
+(`engine/stride.rs`). The walker steps 60 times a second whether the world is
+there or late, and is seen between its last two steps, as moving bodies are.
+The hands go by the same clock (`Engine::clock`): the pace of a tool, the
+swing of an axe and the pose of the hand are as quick in a world that lags as
+in one that does not. Each stroke still finds the land as the one before left
+it, so there is one a tick of the world at most.
+
+**The land in the distance.** `engine/distance.rs` has workers build the coarse
+levels for distant pixels and the far land round the eye in fine cells, from
+snapshots of the world, while the frame goes on with what it has. Edits made
+meanwhile are brought in when a piece is done.
+
+**Construction tools.** A game registers a `BuildTool` (`engine/builder.rs`).
+Large works are drawn up away from the frame: `Engine::land` gives another
+thread the land as it is now (`Land`: the simulation's world, round it the far
+land, and the open sky over both), and what comes back is a `Cast`
+(`papinvox-core/src/cast.rs`), cells kept by the bricks of the world with each
+kind of brick held once. A cast can be previewed (`Blueprint::cast`,
+`Blueprint::cuts`), put up (`Engine::raise`) and taken away again
+(`Engine::raze`).
+
+A work is many commands, slices of a cast in the order they stand on each
+other. `Sim::submit_work` (`sim/work.rs`) gives each tick as many of them as
+write 2000 bricks, a third of its time, and begins when the work before is
+done. Undo and redo of a work go the same way, and all of it is one step to
+undo. Half a work may well hang in the air: `Command::Underway` has the
+support searches wait for the last of it, and one search then goes through all
+that changed. What is planned meanwhile goes by the land as it will be:
+`Engine::land` does what is still to come (`Sim::coming`) on a copy, on the
+thread that reads it. A save has the commands that are left, so a load goes on
+with them. `BuildEvent::Settle` has a tool finish what it draws up before a
+save.
+
+A game asks for renderer
 changes (render scale, vsync, recipes on or off) through `Engine::view`;
 `Gfx` holds the device and renderer and is shared by the window and by
 `Offscreen`, which draws into a texture. `Offscreen::live_frame` and the
 window share the tick budget, player catch-up and dynamic resolution.
-`Offscreen::frame` runs all due ticks at a fixed render scale for stress
-tests. With GPU timestamps, `autoscale.rs` estimates how much of the
+With GPU timestamps, `autoscale.rs` estimates how much of the
 cost will scale with the traced pixel count. Otherwise it uses frame
 time and skips CPU-bound samples. After an unsuccessful step up, the
 next attempt waits twice as long.
@@ -637,8 +759,7 @@ Live timing uses the latest completed sample, which can span multiple host
 frames. Grid upload statistics count changes to the main grid and voxel
 bodies during the frame, excluding staged land and ordinary uniforms.
 
-While the cursor is
-free the loop runs no ticks and the engine draws the pause screen. Sounds are
+While the cursor is free the loop runs no ticks and the engine draws the pause screen. Sounds are
 events (`Engine::play`, and the built-in ones from edits, the player's
 movement and the water splashes `Effects` reports); after each frame the
 window layer places them around the camera and sends them to the audio thread

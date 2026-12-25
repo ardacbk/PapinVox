@@ -3,8 +3,15 @@
 //! The core update never touches the window. Commands are ordered by
 //! (tick, seq) and can come from a file (replay) or live input.
 
+mod work;
+pub use work::{Coming, WORK_SHARE};
+
+use crate::crew::Task;
 use crate::material::{is_empty, is_water};
-use crate::world::{ChangeSet, EditShape, EditStatus, MaterialId, World, AIR};
+use crate::support::parts::{Parts, Prepared, Ready};
+use crate::support::search::{build, Flight, Past, Search};
+use crate::support::CellSet;
+use crate::world::{ChangeSet, EditShape, EditStatus, MaterialId, Patch, World, AIR};
 use glam::{IVec3, Vec3};
 
 pub const TICK_HZ: u32 = 60;
@@ -201,6 +208,19 @@ pub enum Command {
         at: IVec3,
         prefab: std::sync::Arc<crate::prefab::Prefab>,
     },
+    /// Put up `cast`: what it cuts is cleared and what it fills written, all
+    /// at once. Rejected where there is water that has nowhere to go, like a
+    /// stamp. The game leaves out of it what has to stay.
+    Raise {
+        op_id: u64,
+        cast: std::sync::Arc<crate::cast::Cast>,
+    },
+    /// Take away what [`Command::Raise`] put there: the cells of `cast` that
+    /// still hold its materials. What it cut stays cut.
+    Raze {
+        op_id: u64,
+        cast: std::sync::Arc<crate::cast::Cast>,
+    },
     /// A plant grows: the cells of `from` (its minimum corner at `at`; an
     /// empty prefab for none) that still hold its material clear, then
     /// `into` fills the air it covers. What was built or dug since stays as
@@ -212,6 +232,13 @@ pub enum Command {
         at: IVec3,
         from: std::sync::Arc<crate::prefab::Prefab>,
         into: Growth,
+    },
+    /// A work of several commands, such as a hill that is levelled over some
+    /// ticks, has its last at the tick before `until`. What it leaves without
+    /// support falls then: half of it may well hang in the air. See
+    /// [`Sim::submit_work`].
+    Underway {
+        until: u64,
     },
     /// The player is around `at` (global cells): the land past the
     /// generated box is loaded around it (see [`crate::stream`]).
@@ -233,6 +260,8 @@ impl Command {
             | Command::Launch { op_id, .. }
             | Command::Stamp { op_id, .. }
             | Command::Unstamp { op_id, .. }
+            | Command::Raise { op_id, .. }
+            | Command::Raze { op_id, .. }
             | Command::Grow { op_id, .. } => Some(*op_id),
             _ => None,
         }
@@ -325,6 +354,9 @@ pub struct Counters {
     /// The longest a tick spent loading and letting go of land, µs.
     pub max_stream_us: u64,
     pub max_rigid_us: u64,
+    /// The time of all ticks (µs), and of that edits, support, water, bodies
+    /// and land.
+    pub spent_us: [u64; 6],
     /// Support searches still running at the end of a tick: most at once,
     /// and the longest one in ticks.
     pub max_support_pending: u64,
@@ -332,8 +364,9 @@ pub struct Counters {
 }
 
 /// Support-search work units per tick, shared by all searches. A unit
-/// visits a frame run, a loose cell or a batch of crown blocks. Longer
-/// searches continue on later ticks, with the part still in the terrain.
+/// visits a brick or a few lumps of cells, about 3 us: these are a third of
+/// a tick. Longer searches continue on later ticks, with the part still in
+/// the terrain.
 ///
 /// The tick's units run on another thread, on a snapshot of the world as it
 /// is then, while the rest of the tick and the frame go on. A finished
@@ -341,7 +374,12 @@ pub struct Counters {
 /// another thread too. The parts leave the world [`PUBLISH_DELAY`] ticks
 /// after that (parts up to [`PUBLISH_AT_ONCE_CELLS`]: at the next tick's
 /// search turn), so what the threads take does not change a result.
-pub const SUPPORT_SLICE: u64 = 12_000;
+pub const SUPPORT_SLICE: u64 = 2_000;
+
+/// Bytes that undo keeps, at most: ten minutes of digging without a pause, or
+/// twenty towers of 165,000 bricks. The oldest edits go first
+/// ([`Sim::forgot`]).
+pub const UNDO_ROOM: usize = 512 << 20;
 
 /// The most one [`Command::Pump`] moves, litres.
 pub const PUMP_LITRES: u16 = 1024;
@@ -349,70 +387,38 @@ pub const PUMP_LITRES: u16 = 1024;
 /// The part of the water's speed a player standing in it is carried with.
 pub const CURRENT_CARRY: f32 = 0.85;
 
-/// Ticks between the start of a finished search's build and its
-/// parts leaving the world.
+/// Ticks between the start of a finished search's build and its parts
+/// leaving the world, for a part like a deck or a bush.
 pub const PUBLISH_DELAY: u64 = 5;
 
-/// A search, the tick it started and its parts once they are ready.
-type JobEntry = (crate::support::SupportJob, u64, Option<Ready>);
-
-/// The searches handed to another thread for this tick's units.
-#[derive(Default)]
-struct Flight {
-    running: Option<std::thread::JoinHandle<(Vec<JobEntry>, World)>>,
-    landed: Vec<JobEntry>,
-    /// The world the landed searches read (their parts are built on it).
-    base: Option<World>,
-    /// Solid changes since the hand-over: they restart the searches that
-    /// read them once those are back.
-    changes: Vec<Vec<(IVec3, IVec3)>>,
-}
-
-impl Flight {
-    /// Wait for the searches and apply the changes made meanwhile.
-    fn settle(&mut self) {
-        if let Some(h) = self.running.take() {
-            let (jobs, base) = h.join().expect("support search thread");
-            self.landed = jobs;
-            self.base = Some(base);
-        }
-        for solid in std::mem::take(&mut self.changes) {
-            restart_reading(&mut self.landed, &solid);
-        }
-    }
-}
-
-/// Restart the searches that read any of these solid runs (first, last).
-fn restart_reading(jobs: &mut [JobEntry], solid: &[(IVec3, IVec3)]) {
-    if solid.is_empty() {
-        return;
-    }
-    let lo = solid.iter().fold(IVec3::MAX, |a, r| a.min(r.0));
-    let hi = solid.iter().fold(IVec3::MIN, |a, r| a.max(r.1));
-    for (job, _, ready) in jobs {
-        let (a, b) = job.read_box();
-        if a.cmpgt(hi).any() || b.cmplt(lo).any() {
-            continue;
-        }
-        // a run is read if any of its cells is in the read box
-        if solid.iter().any(|&(f, l)| f.y >= a.y && f.y <= b.y && f.z >= a.z && f.z <= b.z && f.x <= b.x && l.x >= a.x) {
-            job.restart();
-            *ready = None;
-        }
-    }
+/// And for parts of so many cells: a tree of several million takes longer
+/// to build, and nobody may have to wait for it.
+pub(crate) fn publish_delay(cells: u64) -> u64 {
+    PUBLISH_DELAY + cells / 1_000_000
 }
 
 /// A search as a checkpoint keeps it.
 pub struct SupportRecord {
-    pub removal: Vec<IVec3>,
-    pub placed: Vec<IVec3>,
+    pub(crate) seeds: Vec<(IVec3, crate::bits::Bits)>,
     /// The trunk its cut went through.
-    pub felled: Option<crate::support::fell::Felled>,
+    pub felled: Vec<crate::support::fell::Felled>,
     pub units: u64,
     /// Its parts are found and wait to leave the world.
     pub ready: bool,
     /// The tick at whose search turn they leave it at the earliest.
     pub publish_at: u64,
+    /// What has changed since in the land it goes by, in order.
+    pub since: Vec<crate::world::CellRun>,
+    /// The work whose changes it goes through first, or that still goes on.
+    pub(crate) work: Option<crate::support::WorkRecord>,
+}
+
+/// A body on its way out of the world, with what was made for it ahead: its
+/// collider, for a revision of it, and its bricks for the GPU.
+struct Loose {
+    body: crate::body::VoxelBody,
+    collider: Option<(crate::physics::Collider, u64)>,
+    gpu: Option<crate::raycast::BodyBricks>,
 }
 
 /// The simulation core: world + ordered command queue.
@@ -428,17 +434,22 @@ pub struct Sim {
     pub(crate) next_body: u64,
     /// Rapier side of the bodies (transient runtime data).
     pub rigid: crate::physics::Physics,
-    /// Volumetric water, stepped at 30 Hz.
-    pub water: crate::water::Water,
+    /// Volumetric water. Its part of a tick may still be under way after
+    /// [`Sim::step`]: what asks for it waits then. A frame finds in
+    /// [`Sim::sight`] what it needs.
+    pub water: crate::water::Worked,
+    /// The water as the cells of the world show it now. Not state.
+    pub sight: crate::water::Sight,
+    /// Where the water is looked at from (see [`Sim::watch`]).
+    eye: Option<Vec3>,
     /// Buoyancy and drag per body at the last tick (same order as `bodies`).
     pub water_forces: Vec<crate::physics::WaterForce>,
     /// Enable support checks + falling.
     pub physics: bool,
     /// Also check support of newly placed cells (unsupported builds fall). Off = sandbox building.
     pub support_on_place: bool,
-    /// Support searches carried over to the next tick, oldest first,
-    /// with the tick each one started.
-    pub(crate) support_jobs: Vec<JobEntry>,
+    /// Support searches carried over to the next tick, oldest first.
+    pub(crate) searches: Vec<Search>,
     /// Also encode a big detached part's bricks for the GPU while it is
     /// built (off by default, a window turns it on). Not state.
     pub encode_bodies: bool,
@@ -448,9 +459,11 @@ pub struct Sim {
     /// checkpoint of a `&Sim` can wait for them.
     flight: std::sync::Mutex<Flight>,
     /// Cells changed by each accepted edit (for undo).
-    history: std::collections::HashMap<u64, UndoRuns>,
+    history: History,
     /// Pushes from this tick's commands, applied once the bodies are in sync.
     pushes: Vec<Nudge>,
+    /// The land changed after the joints were last seen to.
+    land_changed: bool,
     /// This tick's [`Command::Strike`]s: where, which way, energy.
     strikes: Vec<(Vec3, Vec3, f32)>,
     /// The latest tiny parts that crumbled away (for the effects).
@@ -459,8 +472,12 @@ pub struct Sim {
     pub pumped: Vec<(IVec3, bool, i64)>,
     /// Successful field strokes (operation id, change set index in this step).
     pub strokes: Vec<(u64, usize)>,
-    /// Axe strokes of this step that broke the last of a trunk.
+    /// Axe strokes of this step that cut the trunk or limb they met through.
     pub breaks: Vec<u64>,
+    /// What came of such a stroke, told once the search for what it cut loose
+    /// is through: did a tree come down? (Else only a limb fell, or nothing:
+    /// what is over the cut still hangs in the trees around.)
+    pub parted: Vec<(u64, bool)>,
     /// What the commands of this step took out of the world (positive) or
     /// put into it (negative), in cells by material, sorted by material:
     /// every edit, stroke, stamp, blast and undo, and the wood of each trunk
@@ -469,7 +486,7 @@ pub struct Sim {
     pub taken: Vec<(MaterialId, i64)>,
     /// The trunk the stroke being applied cut through: along which axis it
     /// grew and the direction of the blow.
-    felled: Option<(usize, IVec3)>,
+    felled: Option<(u64, usize, IVec3)>,
     /// Prefabs launched this tick, paired with their rigid body ids.
     pub launched: Vec<(u64, u64)>,
     crumb_serial: u64,
@@ -480,6 +497,11 @@ pub struct Sim {
     /// The joints between bodies and to the world, by id (see [`crate::joint`]).
     pub joints: Vec<crate::joint::Joint>,
     pub next_joint: u64,
+    /// Until this tick a work goes on, and what stands is not asked for its
+    /// support ([`Command::Underway`]).
+    pub(crate) underway: u64,
+    /// What it has changed until now, which is asked after when it is done.
+    hanging: Vec<std::sync::Arc<crate::support::Change>>,
     /// The joints that snapped or lost their hold in the last tick.
     pub snapped: Vec<crate::joint::Joint>,
     /// Burning 10 cm blocks (see [`crate::fire`]).
@@ -511,7 +533,7 @@ pub const TINY_PART_CELLS: usize = (crate::RES * crate::RES * crate::RES) as usi
 
 // Detached embers and small leaf clumps can flutter as particles. Keep branches
 // and larger crowns in the solver, even when most of their cells are leaves.
-fn crumbles(count: usize, materials: impl Iterator<Item = MaterialId>) -> bool {
+pub(crate) fn crumbles(count: usize, materials: impl Iterator<Item = MaterialId>) -> bool {
     // leaves without wood do not hold together: they flutter down
     let mut other = materials.filter(|&m| !crate::material::is_foliage(m));
     count <= TINY_PART_CELLS || other.all(|m| m == crate::material::ids::EMBER && count <= 8 * TINY_PART_CELLS)
@@ -522,45 +544,17 @@ fn crumbles(count: usize, materials: impl Iterator<Item = MaterialId>) -> bool {
 /// tick and taken out of the world in the next.
 pub const PUBLISH_AT_ONCE_CELLS: u64 = 50_000;
 
-/// The parts of a finished search, built and waiting to leave the world.
-#[derive(Default)]
-pub(crate) struct Prepared {
-    /// Each body with its collider.
-    bodies: Vec<(crate::body::VoxelBody, crate::physics::Collider)>,
-    /// Their bricks in GPU form (when [`Sim::encode_bodies`]).
-    gpu: Vec<crate::raycast::BodyBricks>,
-    crumbs: Vec<Vec<(IVec3, MaterialId)>>,
-    /// Runs of cells to clear, in y, z, x order per part.
-    clear: Vec<(IVec3, u32, MaterialId)>,
-    /// The blow that cut the parts' trunk through, if one did.
-    blow: Option<IVec3>,
-    /// Cells of all parts.
-    cells: u64,
-    /// The clearing worked out on a snapshot.
-    write: Option<Box<crate::world::PreparedWrite>>,
-}
-
-/// The parts of a finished search: being built on another thread (a big
-/// part, so the tick that finished the search does not build it too), or
-/// built. Either way they leave the world at the same tick: the search turn
-/// of tick `at` or the first one after it.
-pub(crate) struct Ready {
-    at: u64,
-    parts: Parts,
-}
-
-pub(crate) enum Parts {
-    Building(std::thread::JoinHandle<Prepared>),
-    Built(Prepared),
-}
-
-impl Ready {
-    fn take(self) -> Prepared {
-        match self.parts {
-            Parts::Building(job) => job.join().expect("building the detached parts"),
-            Parts::Built(p) => p,
-        }
-    }
+/// What a tick can be kept waiting for (see [`Sim::waits_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// The water's part of the tick before.
+    Water,
+    /// The land that comes in with it.
+    Land,
+    /// The search for what hangs loose.
+    Search,
+    /// The bodies made of what was found loose.
+    Parts,
 }
 
 /// What became of a command.
@@ -663,60 +657,112 @@ pub fn blast_cells(world: &World, op_id: u64, center: IVec3, radius: f32) -> Vec
     out
 }
 
-/// The cells an edit changed, for undo: runs of consecutive cells along x
-/// with the same old and new material (a brush is mostly such runs), 20
-/// bytes a run instead of 16 bytes a cell.
-#[derive(Clone, Debug, Default)]
-pub struct UndoRuns(Vec<crate::world::CellRun>);
+/// The cells an edit changed, for undo, the way it recorded them: a box or a
+/// ball in runs along x, 20 bytes each instead of 16 a cell, and what was
+/// shaped by the brick (a stroke, a work of the builder's) by the brick.
+#[derive(Clone, Debug)]
+enum UndoRecord {
+    Runs(std::sync::Arc<Vec<crate::world::CellRun>>),
+    Bricks(std::sync::Arc<Vec<crate::world::Swap>>),
+}
 
-impl UndoRuns {
-    /// The edit's change record is already in runs: it is kept as it is.
-    pub fn new(runs: &[crate::world::CellRun]) -> Self {
-        Self(runs.to_vec())
+/// What undo can put back: the records of the last edits, by operation, as
+/// many as there is room for.
+struct History {
+    records: std::collections::HashMap<u64, UndoRecord>,
+    /// The operations in the order they were done, with some that are gone.
+    order: std::collections::VecDeque<u64>,
+    bytes: usize,
+    room: usize,
+    /// The last operation let go for want of room.
+    forgotten: u64,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self { records: Default::default(), order: Default::default(), bytes: 0, room: UNDO_ROOM, forgotten: 0 }
+    }
+}
+
+impl History {
+    fn get(&self, op: u64) -> Option<&UndoRecord> {
+        self.records.get(&op)
     }
 
-    /// (cell, old, new) in the order they were recorded.
-    pub fn cells(&self) -> impl Iterator<Item = (IVec3, MaterialId, MaterialId)> + '_ {
-        self.0.iter().flat_map(|r| r.cells().map(move |p| (p, r.old, r.new)))
+    fn insert(&mut self, op: u64, record: UndoRecord) {
+        self.bytes += record.bytes();
+        self.order.push_back(op);
+        let old = self.records.insert(op, record);
+        self.bytes -= old.map_or(0, |r| r.bytes());
     }
 
-    // Undo only cells still holding this operation's result. A large
-    // continuous floor needs one comparison per brick row and no
-    // temporary vector of individual voxel coordinates.
-    fn restorable(&self, world: &World) -> Vec<(IVec3, u32, MaterialId)> {
-        use crate::world::{brick_of, cell_index_in_brick, Brick, AIR, BRICK};
-        let mut writes: Vec<(IVec3, u32, MaterialId)> = Vec::with_capacity(self.0.len());
-        let mut add = |start, len, material| {
-            if let Some((p, n, m)) = writes.last_mut() {
-                if *m == material && *p + IVec3::X * (*n as i32) == start {
-                    *n += len;
-                    return;
-                }
+    fn remove(&mut self, op: u64) -> Option<UndoRecord> {
+        let record = self.records.remove(&op)?;
+        self.bytes -= record.bytes();
+        Some(record)
+    }
+
+    /// Let the oldest go until the rest has room. The last one stays, and so
+    /// does what is `wanted` still.
+    fn trim(&mut self, wanted: impl Fn(u64) -> bool) {
+        let mut spared = vec![];
+        while self.bytes > self.room && self.order.len() > 1 {
+            let op = self.order.pop_front().expect("more than one");
+            if !self.records.contains_key(&op) {
+                continue;
             }
-            writes.push((start, len, material));
-        };
-        for run in &self.0 {
-            for (a, b) in run.segments(BRICK) {
-                let len = (b.x - a.x + 1) as u32;
-                match world.brick(brick_of(a)) {
-                    Some(brick @ (Brick::Packed(_) | Brick::Mixed(_))) => {
-                        let i = cell_index_in_brick(a);
-                        for dx in 0..len {
-                            if brick.get(i + dx as usize) == run.new {
-                                add(a + IVec3::X * dx as i32, 1, run.old);
-                            }
-                        }
-                    }
-                    uniform if uniform.map_or(AIR, |v| v.get(0)) == run.new => add(a, len, run.old),
-                    _ => {}
-                }
+            if wanted(op) {
+                spared.push(op);
+            } else {
+                self.remove(op);
+                self.forgotten = self.forgotten.max(op);
             }
         }
-        writes
+        spared.into_iter().rev().for_each(|op| self.order.push_front(op));
+        // (those that were taken back leave their place in the row)
+        if self.order.len() > 2 * self.records.len() + 64 {
+            self.order.retain(|op| self.records.contains_key(op));
+        }
+    }
+}
+
+impl UndoRecord {
+    /// The edit's own record of its changes is kept as it is, the smaller if
+    /// it has two.
+    fn new(cs: &ChangeSet) -> Self {
+        let runs = Self::Runs(cs.runs.clone());
+        cs.swaps.clone().map(Self::Bricks).filter(|swaps| swaps.bytes() < runs.bytes()).unwrap_or(runs)
     }
 
-    pub fn bytes(&self) -> usize {
-        self.0.len() * std::mem::size_of::<crate::world::CellRun>()
+    fn swaps(&self) -> std::sync::Arc<Vec<crate::world::Swap>> {
+        match self {
+            Self::Runs(runs) => crate::world::Swap::of_runs(runs).into(),
+            Self::Bricks(swaps) => swaps.clone(),
+        }
+    }
+
+    /// The patches that put back the cells still holding this operation's
+    /// result, those of a brick together.
+    fn restorable(&self, world: &World) -> Vec<Patch> {
+        let swaps = self.swaps();
+        let bricks: Vec<_> = swaps.chunk_by(|a, b| a.brick == b.brick).collect();
+        let left = |of: &&[crate::world::Swap]| {
+            let there = world.brick(of[0].brick).unwrap_or(&crate::world::Brick::Empty);
+            let still = |s: &crate::world::Swap| {
+                let held = there.bits_where(&|m| s.new == AIR || m == s.new).map(|w| if s.new == AIR { !w } else { w });
+                let cells = crate::bits::and(&s.cells, &held);
+                crate::bits::any(&cells).then_some(Patch { brick: s.brick, cells, material: s.old })
+            };
+            of.iter().filter_map(still).collect::<smallvec::SmallVec<[Patch; 4]>>()
+        };
+        crate::crew::batches(&bricks, |some| some.iter().flat_map(left).collect::<Vec<_>>()).concat()
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Runs(runs) => std::mem::size_of_val(&runs[..]),
+            Self::Bricks(swaps) => std::mem::size_of_val(&swaps[..]),
+        }
     }
 }
 
@@ -758,13 +804,17 @@ impl Sim {
 
     pub fn new(world: World) -> Self {
         let water = crate::water::Water::from_world(&world);
-        Self::with_water(world, water)
+        Self::resume(world, water, Default::default())
     }
 
-    /// A simulation over a world whose water is already known (checkpoint load).
-    pub(crate) fn with_water(world: World, water: crate::water::Water) -> Self {
+    /// A simulation over a world whose water and fires are known already
+    /// (checkpoint load).
+    pub(crate) fn resume(world: World, water: crate::water::Water, mut fire: crate::fire::Fire) -> Self {
+        fire.meet(&world, &world.chunk_coords().collect::<Vec<_>>());
         Self {
-            water,
+            water: crate::water::Worked::new(water),
+            sight: Default::default(),
+            eye: None,
             world,
             tick: 0,
             queue: vec![],
@@ -777,17 +827,19 @@ impl Sim {
             water_forces: vec![],
             physics: true,
             support_on_place: false,
-            support_jobs: vec![],
+            searches: vec![],
             encode_bodies: false,
             ready_bricks: Default::default(),
             flight: Default::default(),
             history: Default::default(),
             pushes: vec![],
+            land_changed: true,
             strikes: vec![],
             crumbs: vec![],
             pumped: vec![],
             strokes: vec![],
             breaks: vec![],
+            parted: vec![],
             taken: vec![],
             felled: None,
             launched: vec![],
@@ -796,8 +848,10 @@ impl Sim {
             blows: vec![],
             joints: vec![],
             next_joint: 1,
+            underway: 0,
+            hanging: vec![],
             snapped: vec![],
-            fire: Default::default(),
+            fire,
             stream: None,
         }
     }
@@ -817,32 +871,61 @@ impl Sim {
     /// Is a search for detached pieces still under way?
     pub fn support_pending(&self) -> bool {
         let flight = self.flight.lock().expect("support search");
-        !self.support_jobs.is_empty() || flight.running.is_some() || !flight.landed.is_empty()
+        !(self.searches.is_empty() && self.hanging.is_empty()) || flight.away()
     }
 
     /// Can the interactive loop start a tick without waiting on a worker?
     /// A busy worker only changes when the host draws another frame. The
     /// publish tick, command order and blocking headless path stay identical.
     pub fn step_ready(&mut self) -> bool {
-        if self.stream.as_ref().is_some_and(|s| !s.ready()) {
-            return false;
+        self.waits_for().is_none()
+    }
+
+    /// The work on other threads that the next tick cannot do without and
+    /// that is not back yet.
+    pub fn waits_for(&mut self) -> Option<Wait> {
+        if !self.water.back() {
+            return Some(Wait::Water);
+        }
+        if self.stream.as_mut().is_some_and(|s| !s.ready(self.tick)) {
+            return Some(Wait::Land);
         }
         let flight = self.flight.get_mut().unwrap();
-        if flight.running.as_ref().is_some_and(|h| !h.is_finished()) {
-            return false;
+        if flight.running.as_mut().is_some_and(|h| !h.done()) {
+            return Some(Wait::Search);
         }
         flight.settle();
-        !flight
-            .landed
-            .iter()
-            .chain(&self.support_jobs)
-            .any(|(_, _, ready)| ready.as_ref().is_some_and(|r| r.at <= self.tick && matches!(&r.parts,Parts::Building(h) if !h.is_finished())))
+        let mut searches = flight.landed.iter_mut().chain(&mut self.searches);
+        let built = searches.all(|s| s.ready.as_mut().is_none_or(|r| r.at > self.tick || r.built()));
+        (!built).then_some(Wait::Parts)
     }
 
     /// Run one fixed tick: apply every command due at or before this tick in
     /// (tick, seq) order. Returns changed bricks for consumers.
     pub fn step(&mut self) -> Vec<ChangeSet> {
         let mut w = TickWork::new();
+        self.water.wait();
+        w.lap(Part::Water);
+        crate::crew::run(|| self.tick(w))
+    }
+
+    /// Look at the water from `eye` (cells): [`Sim::sight`] has its surface
+    /// round there from the next tick on, or at once where it is far from
+    /// what was looked at before.
+    pub fn watch(&mut self, eye: Vec3) {
+        self.eye = Some(eye);
+        if !self.sight.chart.shows(eye) {
+            self.water.look(&self.world, self.eye);
+            self.water.publish(&mut self.sight);
+        }
+    }
+
+    fn tick(&mut self, mut w: TickWork) -> Vec<ChangeSet> {
+        let shown = self.water.arrive(&mut self.world, &mut self.sight);
+        if shown.cells_changed > 0 {
+            w.changes.push(shown);
+        }
+        w.lap(Part::Water);
         self.queue.sort_by_key(|c| (c.tick, c.seq));
         let split = self.queue.partition_point(|c| c.tick <= self.tick);
         let due: Vec<TimedCommand> = self.queue.drain(..split).collect();
@@ -871,13 +954,18 @@ impl Sim {
             let cs = self.fire.step(&mut self.world, self.tick);
             self.changed(cs, &mut w);
         }
-        self.water_phase(&mut w);
-        self.rigid_phase(&mut w);
+        self.matter_phase(&mut w);
+        // the water is last: it has its turn while the host goes on
+        self.water.send(crate::water::Scene { land: self.world.snapshot(), bodies: self.bodies.clone(), tick: self.tick, eye: self.eye });
+        w.lap(Part::Water);
         let c = &mut self.counters;
         for (max, us) in [&mut c.max_stream_us, &mut c.max_edit_us, &mut c.max_support_us, &mut c.max_water_us, &mut c.max_rigid_us].into_iter().zip(w.us) {
             *max = us.max(*max);
         }
-        c.max_tick_us = c.max_tick_us.max(w.start.elapsed().as_micros() as u64);
+        let all = w.start.elapsed().as_micros() as u64;
+        c.max_tick_us = c.max_tick_us.max(all);
+        let [land, edits, support, water, bodies] = w.us;
+        c.spent_us.iter_mut().zip([all, edits, support, water, bodies, land]).for_each(|(sum, us)| *sum += us);
         c.ticks += 1;
         self.tick += 1;
         self.next_seq = 0;
@@ -890,6 +978,7 @@ impl Sim {
         self.pumped.clear();
         self.strokes.clear();
         self.breaks.clear();
+        self.parted.clear();
         self.taken.clear();
         self.launched.clear();
         self.blows.clear();
@@ -907,7 +996,7 @@ impl Sim {
         self.counters.cells_changed += cs.cells_changed as u64;
         self.search_support(&cs);
         w.lap(Part::Support);
-        self.water.on_world_change(&self.world, &cs);
+        self.water.on_world_change(&cs);
         w.lap(Part::Water);
         w.changes.push(cs);
     }
@@ -928,6 +1017,8 @@ impl Sim {
             Command::Launch { op_id, at, prefab } => return self.launch(*op_id, *at, prefab, w),
             Command::Stamp { op_id, at, prefab } => return self.stamp(*op_id, *at, prefab, w),
             Command::Unstamp { op_id, at, prefab } => return self.unstamp(*op_id, *at, prefab, w),
+            Command::Raise { op_id, cast } => return self.raise(*op_id, cast, w),
+            Command::Raze { op_id, cast } => return self.raze(*op_id, cast, w),
             Command::Grow { op_id, at, from, into } => return self.grow(*op_id, *at, from, into, w),
             Command::Explode { op_id, center, radius } => return self.explode(*op_id, *center, *radius, w),
             Command::Row { body, throttle, turn, brake } => w.oars.push((*body, *throttle, *turn, *brake)),
@@ -991,6 +1082,7 @@ impl Sim {
                 w.lap(Part::Water);
                 return Outcome::done(sprayed);
             }
+            Command::Underway { until } => self.underway = self.underway.max((*until).min(self.tick + work::MAX_WORK)),
             Command::Focus { at } => {
                 self.set_focus(*at);
                 w.lap(Part::Stream);
@@ -1003,7 +1095,7 @@ impl Sim {
         let (lo, hi) = shape.bounds();
         self.ensure(lo, hi, w);
         // A solid placement into water needs room for the displaced water
-        if crate::material::blocks_ray(material) && !self.world.is_applied(op_id) && !self.water.can_fill(&self.world, shape) {
+        if crate::material::blocks_ray(material) && !self.world.is_applied(op_id) && !crate::water::can_fill(&self.world, shape) {
             w.lap(Part::Water);
             self.counters.rejected_no_room += 1;
             return Outcome::Rejected;
@@ -1028,8 +1120,8 @@ impl Sim {
         if !self.world.claim_op(op_id) {
             return Outcome::Duplicate;
         }
-        let Some(runs) = self.history.remove(&target) else { return Outcome::Rejected };
-        let cs = self.world.write_runs(&runs.restorable(&self.world));
+        let Some(kept) = self.history.remove(target) else { return Outcome::Rejected };
+        let cs = self.world.write_over(kept.restorable(&self.world));
         // undoing the undo brings the edit back
         self.record(op_id, &cs);
         self.changed(cs, w);
@@ -1055,14 +1147,17 @@ impl Sim {
         if let Some(axis) = broke {
             self.breaks.push(op_id);
             if let Stroke::Hew { dir, .. } = mode {
-                self.felled = Some((axis, dir));
+                self.felled = Some((op_id, axis, dir));
             }
         }
         if writes.is_empty() {
             return Outcome::Rejected;
         }
         self.world.claim_op(op_id);
-        let cs = self.world.write_runs(&writes);
+        let cs = match writes {
+            crate::field::Planned::Runs(runs) => self.world.write_runs(&runs),
+            crate::field::Planned::Bricks(patches) => self.world.write_bricks(patches),
+        };
         self.strokes.push((op_id, w.changes.len()));
         self.record(op_id, &cs);
         self.changed(cs, w);
@@ -1110,7 +1205,7 @@ impl Sim {
             return Outcome::Duplicate;
         }
         let bounds = EditShape::Box { min: at, max: at + prefab.size };
-        let room = !prefab.cells.iter().any(|&m| crate::material::blocks_ray(m)) || self.water.can_fill(&self.world, &bounds);
+        let room = !prefab.cells.iter().any(|&m| crate::material::blocks_ray(m)) || crate::water::can_fill(&self.world, &bounds);
         w.lap(Part::Water);
         if !room {
             self.counters.rejected_no_room += 1;
@@ -1129,6 +1224,37 @@ impl Sim {
             return Outcome::Duplicate;
         }
         let cs = self.world.write_runs(&self.left_of(at, prefab));
+        self.record(op_id, &cs);
+        self.changed(cs, w);
+        Outcome::Applied
+    }
+
+    fn raise(&mut self, op_id: u64, cast: &crate::cast::Cast, w: &mut TickWork) -> Outcome {
+        let (lo, hi) = cast.bounds();
+        self.ensure(lo, hi, w);
+        if self.world.is_applied(op_id) {
+            return Outcome::Duplicate;
+        }
+        let room = cast.count().0 == 0 || crate::water::can_fill(&self.world, &EditShape::Box { min: lo, max: hi });
+        w.lap(Part::Water);
+        if !room {
+            self.counters.rejected_no_room += 1;
+            return Outcome::Rejected;
+        }
+        self.world.claim_op(op_id);
+        let cs = self.world.write_over(cast.patches());
+        self.record(op_id, &cs);
+        self.changed(cs, w);
+        Outcome::Applied
+    }
+
+    fn raze(&mut self, op_id: u64, cast: &crate::cast::Cast, w: &mut TickWork) -> Outcome {
+        let (lo, hi) = cast.bounds();
+        self.ensure(lo, hi, w);
+        if !self.world.claim_op(op_id) {
+            return Outcome::Duplicate;
+        }
+        let cs = self.world.write_over(self.world.left_of(cast));
         self.record(op_id, &cs);
         self.changed(cs, w);
         Outcome::Applied
@@ -1174,9 +1300,9 @@ impl Sim {
         }
         let cs = self.world.write_runs(runs);
         self.counters.cells_changed += cs.cells_changed as u64;
-        self.invalidate_support(&cs);
+        self.tell_searches(&cs);
         w.lap(Part::Edit);
-        self.water.on_world_change(&self.world, &cs);
+        self.water.on_world_change(&cs);
         w.lap(Part::Water);
         w.changes.push(cs);
     }
@@ -1218,73 +1344,77 @@ impl Sim {
     /// The support searches that are done let their parts go; the others
     /// go on, on another thread.
     fn support_phase(&mut self, w: &mut TickWork) {
-        if self.support_jobs.is_empty() {
+        if self.searches.is_empty() && self.hanging.is_empty() {
             return;
         }
         for cs in self.support_turn() {
-            self.water.on_world_change(&self.world, &cs);
+            self.water.on_world_change(&cs);
             w.changes.push(cs);
         }
         let c = &mut self.counters;
-        let flight = self.flight.get_mut().unwrap();
-        let pending = self.support_jobs.len() + flight.landed.len();
-        c.max_support_pending = c.max_support_pending.max(pending as u64);
-        if let Some((_, start, _)) = self.support_jobs.first().or(flight.landed.first()) {
-            c.max_support_wait_ticks = c.max_support_wait_ticks.max(self.tick + 1 - start);
+        c.max_support_pending = c.max_support_pending.max(self.searches.len() as u64);
+        if let Some(oldest) = self.searches.iter().map(|s| s.since).min() {
+            c.max_support_wait_ticks = c.max_support_wait_ticks.max(self.tick + 1 - oldest);
         }
         self.launch_support();
         w.lap(Part::Support);
     }
 
-    /// The water runs for a tick, and its cells show it. It puts out what
-    /// it touches.
-    fn water_phase(&mut self, w: &mut TickWork) {
-        self.water.step(&self.world, &self.bodies, self.tick);
-        let writes = self.water.show(&self.world, self.tick);
-        if !writes.is_empty() {
-            w.changes.push(self.world.write_patches(&writes));
+    /// The bodies move, in the water as it was left by its last step; then
+    /// their hard contacts and this tick's strikes break things.
+    fn matter_phase(&mut self, w: &mut TickWork) {
+        let edited = |changes: &[ChangeSet]| changes.iter().any(|cs| !cs.runs.is_empty());
+        self.tend_joints(self.land_changed || edited(&w.changes));
+        if !self.bodies.is_empty() || !w.changes.is_empty() {
+            self.rigid.sync(&self.world, &w.changes, &self.bodies);
+            self.rigid.sync_joints(&self.joints, &self.bodies);
         }
+        for n in &self.pushes {
+            match *n {
+                Nudge::Push(id, at, dir, speed) => self.rigid.push(id, at, dir, speed),
+                Nudge::Pull(id, at, target, force) => self.rigid.pull(id, at, target, force),
+                Nudge::Tow(id, hand, length) => self.rigid.tow(id, hand, length),
+                Nudge::Hold(id, target) => self.rigid.hold(id, target),
+                Nudge::Throw(id, dir, speed) => self.rigid.throw(id, dir, speed),
+                Nudge::Blast(at, reach, speed) => self.rigid.blast(at, reach, speed),
+            }
+        }
+        self.pushes.clear();
+        let done = w.changes.len();
+        let blows = self.move_bodies(&w.oars);
+        w.lap(Part::Rigid);
+        self.quench(w);
+        w.lap(Part::Water);
+        let struck = !blows.is_empty() || !self.strikes.is_empty();
+        if struck {
+            self.break_on_impact(&blows, w);
+        }
+        // the pieces and the dents are there for the next step
+        self.land_changed = edited(&w.changes[done..]);
+        if struck || self.land_changed {
+            self.rigid.sync(&self.world, &w.changes[done..], &self.bodies);
+            self.fire.note(&w.changes[done..]);
+        }
+        w.lap(Part::Rigid);
+    }
+
+    /// Water puts out what burns where it gets to.
+    fn quench(&mut self, w: &mut TickWork) {
         let hits = self.water.hits().to_vec();
+        self.fire.note(&w.changes);
         if !hits.is_empty() || self.tick == 0 || !w.changes.is_empty() {
             let cs = self.fire.cool_land(&mut self.world, &w.changes, &hits, self.tick == 0);
             self.changed(cs, w);
         }
         let wet = |id| self.water.force_on(id).is_some_and(|f| f.submerged > 0.0);
         self.fire.cool_bodies(&self.world, wet, &mut self.bodies, &hits, self.tick);
-        w.lap(Part::Water);
-    }
-
-    /// Rigid bodies: colliders at the accepted revision, one step, and what
-    /// its contacts and this tick's strikes break.
-    fn rigid_phase(&mut self, w: &mut TickWork) {
-        if !self.bodies.is_empty() || !w.changes.is_empty() || !self.strikes.is_empty() {
-            self.tend_joints(!w.changes.is_empty());
-            self.rigid.sync(&self.world, &w.changes, &self.bodies);
-            self.rigid.sync_joints(&self.joints, &self.bodies);
-            for n in &self.pushes {
-                match *n {
-                    Nudge::Push(id, at, dir, speed) => self.rigid.push(id, at, dir, speed),
-                    Nudge::Pull(id, at, target, force) => self.rigid.pull(id, at, target, force),
-                    Nudge::Tow(id, hand, length) => self.rigid.tow(id, hand, length),
-                    Nudge::Hold(id, target) => self.rigid.hold(id, target),
-                    Nudge::Throw(id, dir, speed) => self.rigid.throw(id, dir, speed),
-                    Nudge::Blast(at, reach, speed) => self.rigid.blast(at, reach, speed),
-                }
-            }
-            let hits = if self.bodies.is_empty() { vec![] } else { self.move_bodies(&w.oars) };
-            if !hits.is_empty() || !self.strikes.is_empty() {
-                let first = w.changes.len();
-                self.break_on_impact(&hits, w);
-                // the pieces and the dents are there for the next step
-                self.rigid.sync(&self.world, &w.changes[first..], &self.bodies);
-            }
-        }
-        self.pushes.clear();
-        w.lap(Part::Rigid);
     }
 
     /// One step of the bodies in their water; returns their hard contacts.
     fn move_bodies(&mut self, oars: &[(u64, i8, i8, bool)]) -> Vec<crate::physics::Collision> {
+        if self.bodies.is_empty() {
+            return vec![];
+        }
         self.water_forces = self.rigid.apply_water(&self.water, &self.bodies);
         for &(id, throttle, turn, brake) in oars {
             if let Ok(i) = self.bodies.binary_search_by_key(&id, |b| b.id) {
@@ -1293,7 +1423,12 @@ impl Sim {
         }
         self.splash();
         let falling: Vec<_> = self.bodies.iter().filter_map(|b| b.fall.filter(|f| f.falling()).map(|f| (b.id, f.stump, self.tick - f.since))).collect();
-        self.rigid.step_falling(Some(&self.world), &falling);
+        if falling.is_empty() {
+            self.rigid.step();
+        } else {
+            // (what falls through a crown looks at its cells)
+            self.rigid.step_falling(Some(&self.world), &falling);
+        }
         let hits = self.rigid.collisions();
         self.rigid.read_back(&mut self.bodies);
         // a joint that had to carry too much is gone for the next step
@@ -1583,9 +1718,10 @@ impl Sim {
             let world = &self.world;
             let solid = |c| world.get(c) == crate::world::Voxel::Unloaded || crate::material::blocks_ray(world.material(c));
             let pieces = crate::impact::freed(solid, cells, 2 * crate::RES);
-            let parts = pieces.into_iter().map(|p| p.into_iter().map(|c| (c, world.material(c))).collect()).collect();
-            if let Some(cs) = self.publish(Self::prepare_parts(parts)) {
-                self.water.on_world_change(&self.world, &cs);
+            let parts: Vec<_> = pieces.iter().map(|p| CellSet::of_runs(&p.iter().map(|&c| (c, 1)).collect::<Vec<_>>())).collect();
+            if let Some(cs) = self.publish(Prepared::new(world, &parts)) {
+                self.tell_searches(&cs);
+                self.water.on_world_change(&cs);
                 w.changes.push(cs);
             }
         }
@@ -1618,8 +1754,13 @@ impl Sim {
 
     /// Keep an operation for undo and count what it took and gave.
     fn record(&mut self, op_id: u64, cs: &ChangeSet) {
-        self.history.insert(op_id, UndoRuns::new(&cs.runs));
-        for r in &cs.runs {
+        self.history.insert(op_id, UndoRecord::new(cs));
+        if self.history.bytes > self.history.room {
+            let undos: crate::fasthash::FastSet<u64> =
+                self.queue.iter().filter_map(|c| if let Command::Undo { target, .. } = c.cmd { Some(target) } else { None }).collect();
+            self.history.trim(|op| undos.contains(&op));
+        }
+        for r in cs.runs.iter() {
             let n = i64::from(r.len);
             if crate::material::blocks_ray(r.old) {
                 Self::count(&mut self.taken, r.old, n);
@@ -1637,55 +1778,41 @@ impl Sim {
         }
     }
 
-    /// Support check after an edit: searches that depend on the changed
-    /// solid cells start over, and a new search starts from the edit at this
+    /// Support check after an edit: a new search starts from it at this
     /// tick's search turn. Detached parts leave the world in one transaction
     /// (one revision) per search and become rigid bodies in the same tick,
     /// so no cell is ever owned twice.
     fn search_support(&mut self, cs: &ChangeSet) {
-        if !self.physics {
-            return;
-        }
-        self.invalidate_support(cs);
         let blow = self.felled.take();
-        let removed = crate::support::merge_runs(
-            cs.runs.iter().filter(|r| crate::material::blocks_ray(r.old) && !crate::material::blocks_ray(r.new)).map(|r| (r.start, r.len)),
-        );
-        let placed: Vec<IVec3> = if self.support_on_place {
-            cs.runs.iter().filter(|r| !crate::material::blocks_ray(r.old) && crate::material::blocks_ray(r.new)).flat_map(|r| r.cells()).collect()
-        } else {
-            vec![]
-        };
-        if removed.is_empty() && placed.is_empty() {
+        if !self.physics {
+            self.parted.extend(blow.map(|b| (b.0, false)));
             return;
         }
-        let mut job = crate::support::SupportJob::new(&removed, placed);
-        job.felled = blow.map(|(axis, dir)| crate::support::fell::Felled::new(&self.world, &removed, axis, dir));
-        self.support_jobs.push((job, self.tick, None));
+        self.tell_searches(cs);
+        if self.tick < self.underway && blow.is_none() {
+            self.hanging.extend(crate::support::Change::of(cs));
+            return;
+        }
+        let runs = |of: &dyn Fn(&crate::world::CellRun) -> bool| cs.runs.iter().filter(|r| of(r)).map(|r| (r.start, r.len)).collect::<Vec<_>>();
+        let solid = crate::material::blocks_ray;
+        let removed = crate::support::merge_runs(runs(&|r| solid(r.old) && !solid(r.new)));
+        let placed = if self.support_on_place { runs(&|r| !solid(r.old) && solid(r.new)) } else { vec![] };
+        if removed.is_empty() && placed.is_empty() {
+            self.parted.extend(blow.map(|b| (b.0, false)));
+            return;
+        }
+        let felled = blow.map(|(op, axis, dir)| crate::support::fell::Felled::new(&self.world, &removed, axis, dir, op));
+        let mut job = crate::support::SupportJob::new(removed, placed);
+        job.felled.extend(felled);
+        self.searches.push(Search::new(job, self.tick));
     }
 
-    /// Restart the pending searches that read a solid cell that changed (a
-    /// cell that became or stopped being solid, or a solid that changed
-    /// material: the walk records materials for the bodies).
-    fn invalidate_support(&mut self, cs: &ChangeSet) {
+    /// The searches under way hear what changed (see [`crate::support::search`]).
+    fn tell_searches(&mut self, cs: &ChangeSet) {
         let flight = self.flight.get_mut().unwrap();
-        let away = flight.running.is_some() || !flight.landed.is_empty();
-        if self.support_jobs.is_empty() && !away {
-            return;
-        }
-        // runs of solid cells that changed, as (first, last)
-        let solid: Vec<(IVec3, IVec3)> = cs
-            .runs
-            .iter()
-            .filter(|r| r.old != r.new && (crate::material::blocks_ray(r.old) || crate::material::blocks_ray(r.new)))
-            .map(|r| (r.start, r.end() - IVec3::X))
-            .collect();
-        if solid.is_empty() {
-            return;
-        }
-        restart_reading(&mut self.support_jobs, &solid);
-        if away {
-            flight.changes.push(solid);
+        if self.searches.iter().any(|s| s.job.units > 0) || flight.away() {
+            let runs = cs.runs.iter().copied().filter(crate::support::search::solid);
+            flight.note(runs, &mut self.searches);
         }
     }
 
@@ -1693,47 +1820,42 @@ impl Sim {
     /// than any started since.
     fn land_support(&mut self) {
         let flight = self.flight.get_mut().unwrap();
-        let mut base = None;
-        if flight.running.is_some() || !flight.landed.is_empty() {
+        if flight.away() {
             flight.settle();
-            let mut jobs = std::mem::take(&mut flight.landed);
-            jobs.append(&mut self.support_jobs);
-            self.support_jobs = jobs;
-            base = flight.base.take();
+            let mut home = std::mem::take(&mut flight.landed);
+            home.append(&mut self.searches);
+            self.searches = home;
         }
-        self.start_builds(base);
+        self.start_builds();
     }
 
     /// Build the parts of the searches that are done on another
-    /// thread, each with the clearing of its cells worked out on `base` (a
-    /// snapshot of the world; what changed since is written as usual).
-    fn start_builds(&mut self, base: Option<World>) {
-        let mut base = base.map(std::sync::Arc::new);
-        let at = self.tick + PUBLISH_DELAY;
-        for (job, _, ready) in &mut self.support_jobs {
-            if ready.is_some() || !job.done() {
+    /// thread, each with the clearing of its cells worked out on the land it
+    /// went by (what changed since is written as usual).
+    fn start_builds(&mut self) {
+        let last = self.flight.get_mut().unwrap().land.clone();
+        for s in &mut self.searches {
+            if !s.open() || !s.job.done() {
                 continue;
             }
-            let blow = job.felled.as_ref().map(|f| f.dir);
-            let parts = job.take_parts();
-            if parts.iter().map(|p| p.len() as u64).sum::<u64>() <= PUBLISH_AT_ONCE_CELLS {
+            let land = s.past.as_ref().map(|p| &p.land).or(last.as_ref()).expect("the land it looked at").clone();
+            let blow = s.job.felled.last().map(|f| f.dir);
+            let parts = s.job.take_parts();
+            let cells = parts.iter().map(|p| p.len() as u64).sum::<u64>();
+            if cells <= PUBLISH_AT_ONCE_CELLS {
                 // small: built here, out of the world at this tick's turn
-                *ready = Some(Ready { at: self.tick, parts: Parts::Built(Prepared { blow, ..Self::prepare_parts(parts) }) });
+                s.ready = Some(Ready { at: self.tick, parts: Parts::Built(build(&land, &parts, blow)) });
                 continue;
             }
-            let world = base.get_or_insert_with(|| std::sync::Arc::new(self.world.snapshot())).clone();
             let encode = self.encode_bodies;
-            let build = std::thread::spawn(move || {
-                let mut p = Self::prepare_parts(parts);
-                p.write = Some(Box::new(world.prepare_runs(&p.clear)));
-                p.clear = Vec::new();
-                p.blow = blow;
+            let task = Task::new(move || {
+                let mut p = build(&land, &parts, blow);
                 if encode {
-                    p.gpu = p.bodies.iter().map(|b| crate::raycast::GpuGrid::encode_body_bricks(&b.0)).collect();
+                    p.encode();
                 }
                 p
             });
-            *ready = Some(Ready { at, parts: Parts::Building(build) });
+            s.ready = Some(Ready { at: self.tick + publish_delay(cells), parts: Parts::Building(task) });
         }
     }
 
@@ -1742,18 +1864,34 @@ impl Sim {
     fn support_turn(&mut self) -> Vec<ChangeSet> {
         let mut out = vec![];
         let mut i = 0;
-        while i < self.support_jobs.len() {
-            if self.support_jobs[i].2.as_ref().is_none_or(|r| r.at > self.tick) {
+        while i < self.searches.len() {
+            if self.searches[i].ready.as_ref().is_none_or(|r| r.at > self.tick) {
                 i += 1;
                 continue;
             }
-            let (job, _, ready) = self.support_jobs.remove(i);
+            let Search { job, ready, past, .. } = self.searches.remove(i);
             self.counters.support_budget_hits += job.budget_hits;
-            // Releasing a whole crown's visited set can itself take a frame.
-            if job.units > 1_000_000 {
-                std::thread::spawn(move || drop(job));
+            let mut ready = ready.expect("ready").take();
+            if let Some(past) = &past {
+                ready.follow(&self.world, &past.since);
             }
-            if let Some(cs) = self.publish(ready.expect("ready").take()) {
+            let cuts: Vec<u64> = job.felled.iter().map(|f| f.op).collect();
+            // (letting go of all a big search has seen can take a while)
+            crate::crew::spawn(move || drop((job, past)));
+            let before = self.next_body;
+            let loose = self.publish(ready);
+            if !cuts.is_empty() {
+                let down = self.bodies.iter().rev().take_while(|b| b.id >= before).any(|b| b.fall.is_some());
+                self.parted.extend(cuts.into_iter().map(|op| (op, down)));
+            }
+            if let Some(cs) = loose {
+                // (only an older search starts one over, so each gets there)
+                let (older, younger) = self.searches.split_at_mut(i);
+                // (with none left, nobody asks what the land was)
+                if !(older.is_empty() && younger.is_empty() && !self.flight.get_mut().unwrap().away()) {
+                    self.flight.get_mut().unwrap().note(cs.runs.iter().copied(), older);
+                }
+                younger.iter_mut().for_each(|s| s.part_left(&cs.runs));
                 out.push(cs);
             }
         }
@@ -1763,55 +1901,24 @@ impl Sim {
     /// Hand the searches with this tick's units to another thread, with a
     /// snapshot of the world as it is now.
     fn launch_support(&mut self) {
-        // none left to search (only parts being built): no hand-over
-        if self.support_jobs.iter().all(|j| j.2.is_some()) {
+        let flight = self.flight.get_mut().unwrap();
+        if self.searches.is_empty() {
+            flight.rest();
+        }
+        if self.tick + 1 < self.underway {
+            // (what was asked before is asked of the land there is then)
+            self.searches.iter_mut().filter(|s| s.open() && s.job.units > 0).for_each(Search::start_over);
             return;
         }
-        let mut jobs = std::mem::take(&mut self.support_jobs);
-        let world = self.world.snapshot();
-        let flight = self.flight.get_mut().unwrap();
-        flight.running = Some(std::thread::spawn(move || {
-            let mut left = SUPPORT_SLICE;
-            for (job, _, ready) in &mut jobs {
-                if ready.is_some() {
-                    continue;
-                }
-                if left == 0 {
-                    break;
-                }
-                // the last step may go a little past its share
-                left = left.saturating_sub(job.run(&world, left));
-            }
-            (jobs, world)
-        }));
-    }
-
-    /// Build the bodies off the world.
-    fn prepare_parts(parts: Vec<Vec<(IVec3, MaterialId)>>) -> Prepared {
-        let mut ready = Prepared::default();
-        for part in parts {
-            ready.cells += part.len() as u64;
-            if crumbles(part.len(), part.iter().map(|c| c.1)) {
-                ready.clear.extend(part.iter().map(|&(c, _)| (c, 1, AIR)));
-                ready.crumbs.push(part);
-                continue;
-            }
-            // the walk recorded each cell's material (a change to it restarts
-            // the search); the id is given when it is published
-            let mut body = crate::body::VoxelBody::from_world_cells_on(0, &part, crate::RES);
-            if let Some(s) = body.stance() {
-                (body.angvel, body.linvel) = body.tip(&s, s.lean);
-                if s.trunk {
-                    // which way it goes is settled when it leaves the world
-                    body.fall = Some(crate::fall::Fall { dir: s.lean, foot: s.foot, stump: body.to_world(s.foot).y, since: 0, down: 0, shed: 0 });
-                }
-            }
-            // cleared in y, z, x order, read off the body's grid
-            let at = body.pos.as_ivec3();
-            let collider = crate::physics::Collider::new(&body, |c, n| ready.clear.push((at + c, n, AIR)));
-            ready.bodies.push((body, collider));
+        if !self.hanging.is_empty() {
+            let seeds = crate::support::Seeds::Work { changes: std::mem::take(&mut self.hanging), on_place: self.support_on_place };
+            self.searches.push(Search::new(crate::support::SupportJob::from_seeds(seeds), self.tick));
         }
-        ready
+        // none left to search (only parts being built): no hand-over
+        if self.searches.iter().any(Search::open) {
+            crate::support::search::queue_up(&mut self.searches);
+            flight.launch(std::mem::take(&mut self.searches), self.world.snapshot(), SUPPORT_SLICE);
+        }
     }
 
     /// Take the parts out of the world: crumbs crumble, bodies start moving.
@@ -1833,33 +1940,65 @@ impl Sim {
             let at = part.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / part.len() as f32 + Vec3::splat(0.5);
             self.crumble(at, Vec3::ZERO, part.iter().map(|c| c.1));
         }
-        let mut gpu = ready.gpu.into_iter();
         let first = self.next_body;
-        for (mut body, collider) in ready.bodies {
-            self.counters.detached_clusters += 1;
-            self.counters.detached_cells += body.solid as u64;
-            body.id = self.next_body;
-            self.next_body += 1;
-            if body.fall.is_some() {
-                // a felled trunk is the wood of the blow that brought it down
-                for (_, m) in body.solid_cells().filter(|c| !crate::material::is_foliage(c.1)) {
-                    Self::count(&mut self.taken, m, 1);
+        for part in ready.bodies {
+            for Loose { body, collider, gpu } in self.whole_parts(part) {
+                self.counters.detached_clusters += 1;
+                self.counters.detached_cells += body.solid as u64;
+                if body.fall.is_some() {
+                    // a felled trunk is the wood of the blow that brought it down
+                    for (m, n) in body.material_counts().into_iter().filter(|c| !crate::material::is_foliage(c.0)) {
+                        Self::count(&mut self.taken, m, n as i64);
+                    }
                 }
+                self.fire.detach(&body);
+                if let Some(c) = collider {
+                    self.rigid.set_ready(body.id, c.0, c.1);
+                }
+                if let Some(g) = gpu {
+                    self.ready_bricks.insert(body.id, g);
+                }
+                self.bodies.push(body);
             }
-            self.fire.detach(&body);
-            self.rigid.set_ready(body.id, collider);
-            if let Some(g) = gpu.next() {
-                self.ready_bricks.insert(body.id, g);
-            }
-            self.bodies.push(body);
         }
-        let cs = match ready.write {
-            Some(w) => self.world.apply_prepared(*w),
-            None => self.world.write_runs(&ready.clear),
-        };
-        self.invalidate_support(&cs);
+        let cs = ChangeSet { runs: ready.clear.into(), ..self.world.apply_patches(ready.write) };
+        debug_assert_eq!(cs.cells_changed as u64, ready.cells);
         self.start_falls(first, ready.blow);
         Some(cs)
+    }
+
+    /// A part as the bodies it is in once it has lost what was taken out of
+    /// it since it was built, each with its collider (made for a revision)
+    /// and its bricks if they still do.
+    fn whole_parts(&mut self, part: crate::support::parts::Part) -> Vec<Loose> {
+        let crate::support::parts::Part { mut body, collider, gpu, lost } = part;
+        body.id = self.next_body;
+        self.next_body += 1;
+        let made = (collider, body.revision);
+        if lost.is_empty() {
+            return vec![Loose { body, collider: Some(made), gpu }];
+        }
+        let (motion, fall) = (body.motion(), body.fall);
+        let mut parts = body.into_parts_on(&lost, motion, &mut self.next_body, crate::RES);
+        if parts.len() == 1 && parts[0].edit_bounds.is_some_and(|e| e.0 == made.1) {
+            // (in its old frame)
+            let mut one = parts.remove(0);
+            one.fall = fall;
+            return vec![Loose { body: one, collider: Some(made), gpu }];
+        }
+        let mut out = vec![];
+        for mut b in parts {
+            if crumbles(b.solid, b.solid_cells().map(|c| c.1)) {
+                let cells: Vec<(IVec3, MaterialId)> = b.solid_cells().collect();
+                let at = cells.iter().fold(Vec3::ZERO, |a, c| a + b.to_world(c.0.as_vec3() + Vec3::splat(0.5))) / cells.len().max(1) as f32;
+                self.crumble(at, Vec3::ZERO, cells.iter().map(|c| c.1));
+                continue;
+            }
+            (b.linvel, b.angvel) = (Vec3::ZERO, Vec3::ZERO);
+            crate::support::parts::set_off(&mut b);
+            out.push(Loose { body: b, collider: None, gpu: None });
+        }
+        out
     }
 
     /// The trees among the bodies from id `first` on begin to fall: away
@@ -1940,32 +2079,57 @@ impl Sim {
     pub fn support_jobs(&self) -> Vec<SupportRecord> {
         let mut flight = self.flight.lock().unwrap();
         flight.settle();
-        let record = |(j, _, r): &JobEntry| SupportRecord {
-            removal: j.removal.clone(),
-            placed: j.placed.clone(),
-            felled: j.felled.clone(),
-            units: j.units,
-            ready: r.is_some(),
-            publish_at: r.as_ref().map_or(0, |r| r.at),
+        let record = |s: &Search| SupportRecord {
+            seeds: if s.job.of_work() { vec![] } else { s.job.seeds().cells() },
+            felled: s.job.felled.clone(),
+            units: s.job.units,
+            ready: s.ready.is_some(),
+            publish_at: s.ready.as_ref().map_or(0, |r| r.at),
+            since: s.past.as_ref().map_or(vec![], |p| p.since.clone()),
+            work: s.job.work(),
         };
-        flight.landed.iter().chain(&self.support_jobs).map(record).collect()
+        let mut all: Vec<_> = flight.landed.iter().chain(&self.searches).map(record).collect();
+        if !self.hanging.is_empty() {
+            let work = Some(crate::support::WorkRecord { changes: self.hanging.clone(), on_place: true, known: 0, going_on: true });
+            all.push(SupportRecord { seeds: vec![], felled: vec![], units: 0, ready: false, publish_at: 0, since: vec![], work });
+        }
+        all
     }
 
     /// Put back a search from a checkpoint: re-run its recorded units on the
-    /// loaded world, which rebuilds exactly the state it was saved in, and
+    /// loaded world, as it was before the changes `since`, which rebuilds
+    /// exactly the state it was saved in, and
     /// make its parts ready again if they were (to leave the world at the
     /// search turn of tick `publish_at` or the first after it).
     pub fn restore_support_job(&mut self, r: SupportRecord) {
-        let SupportRecord { removal, placed, felled, units, ready, publish_at } = r;
-        let mut job = crate::support::SupportJob::from_seeds(removal, placed);
-        let blow = felled.as_ref().map(|f| f.dir);
+        let SupportRecord { seeds, felled, units, ready, publish_at, since, work } = r;
+        let mut known = 0;
+        let seeds = if let Some(work) = work {
+            if work.going_on {
+                self.hanging = work.changes;
+                return;
+            }
+            known = work.known;
+            crate::support::Seeds::Work { changes: work.changes, on_place: work.on_place }
+        } else {
+            crate::support::Seeds::Cells(seeds)
+        };
+        let mut land = self.world.snapshot();
+        for r in since.iter().rev() {
+            land.write_runs(&[(r.start, r.len, r.old)]);
+        }
+        let mut job = crate::support::SupportJob::from_seeds(seeds);
+        job.go_through(known);
+        let blow = felled.last().map(|f| f.dir);
         job.felled = felled;
-        job.run(&self.world, if ready { u64::MAX } else { units });
+        job.run(&land, if ready { u64::MAX } else { units });
         let ready = (ready && job.done()).then(|| {
-            let built = Self::prepare_parts(job.take_parts());
-            Ready { at: publish_at, parts: Parts::Built(Prepared { blow, ..built }) }
+            let built = crate::crew::run(|| build(&land, &job.take_parts(), blow));
+            Ready { at: publish_at, parts: Parts::Built(built) }
         });
-        self.support_jobs.push((job, self.tick, ready));
+        let past = (!since.is_empty()).then(|| Past { land: land.into(), since });
+        self.searches.push(Search { job, since: self.tick, ready, past });
+        self.flight.get_mut().unwrap().land.get_or_insert_with(|| self.world.snapshot().into());
     }
 
     /// A dig also removes body cells inside the brush; bodies that fall apart
@@ -2098,14 +2262,36 @@ impl Sim {
     /// at the player's feet, rotation included). The player does not push
     /// bodies.
     pub fn player_step(&self, pl: &mut crate::player::Player, wish: Vec3, jump: bool, dt: f32) {
-        self.player_step_in(&self.world, pl, wish, jump, dt);
+        self.player_step_in(&self.world, pl, self.current_on(pl), wish, jump, dt);
     }
 
-    /// Move against the walker's local terrain and the simulation's bodies.
-    pub fn player_step_in(&self, world: &World, pl: &mut crate::player::Player, wish: Vec3, jump: bool, dt: f32) {
-        let extra = |a: Vec3, b: Vec3| self.rigid.body_in_box(a, b).is_some();
+    /// The current on a player who is in it to the waist or deeper, m/s. It
+    /// waits for the water ([`Sim::water_ready`]).
+    pub fn current_on(&self, pl: &crate::player::Player) -> Vec3 {
+        let tall = crate::player::HEIGHT;
+        let wet = [0.25, 0.5, 0.75]
+            .map(|k| pl.pos + Vec3::Y * (k * tall))
+            .into_iter()
+            .filter(|p| crate::material::is_water(self.world.material(p.floor().as_ivec3())));
+        wet.map(|p| self.water.current(&self.world, p)).sum::<Vec3>() / 3.0
+    }
+
+    /// Is the water back from the turn it has on other threads?
+    pub fn water_ready(&mut self) -> bool {
+        self.water.back()
+    }
+
+    /// Move against the walker's local terrain and the simulation's bodies,
+    /// with the `current` on it.
+    pub fn player_step_in(&self, world: &World, pl: &mut crate::player::Player, current: Vec3, wish: Vec3, jump: bool, dt: f32) {
+        // the bodies a step can meet, wherever it ends
+        let (a, b) = pl.body_box();
+        let reach = Vec3::splat(b.y - a.y + ((pl.vel.abs() + wish.abs()) * dt).length() + 1.0 / crate::VOXEL_M);
+        let near = self.rigid.bodies_near(a - reach, b + reach);
+        let among = |a: Vec3, b: Vec3| self.rigid.which_in_box(near.iter().copied(), a, b);
+        let extra = |a: Vec3, b: Vec3| among(a, b).is_some();
         let (fa, fb) = pl.feet_box();
-        if let Some(b) = self.rigid.body_in_box(fa, fb).and_then(|id| self.bodies.iter().find(|b| b.id == id)) {
+        if let Some(b) = among(fa, fb).and_then(|id| self.bodies.iter().find(|b| b.id == id)) {
             let cm = crate::VOXEL_M;
             let r = (pl.pos - b.com_world()) * cm;
             let v = (b.linvel + b.angvel.cross(r)) / cm; // cells/s
@@ -2114,11 +2300,8 @@ impl Sim {
                 pl.pos = np;
             }
         }
-        // the current carries a player who is in it to the waist or deeper
-        let tall = crate::player::HEIGHT;
-        let flow = [0.25, 0.5, 0.75].iter().map(|&k| self.water.current(&self.world, pl.pos + Vec3::Y * (k * tall))).sum::<Vec3>() / 3.0;
-        if flow.length_squared() > 1e-4 {
-            let v = flow.with_y(0.0) * (CURRENT_CARRY / crate::VOXEL_M);
+        if current.length_squared() > 1e-4 {
+            let v = current.with_y(0.0) * (CURRENT_CARRY / crate::VOXEL_M);
             for step in [Vec3::X * v.x * dt, Vec3::Z * v.z * dt] {
                 let np = pl.pos + step;
                 let (a, b) = pl.bounds(np);
@@ -2304,14 +2487,18 @@ mod tests {
     #[test]
     fn leaf_litter_spares_the_solver_but_twigs_and_crowns_fall() {
         use crate::material::ids::{LEAVES, LOG};
-        let part = |n: usize| (0..n).map(|x| (IVec3::X * x as i32, LEAVES)).collect::<Vec<_>>();
         let n = 8 * TINY_PART_CELLS;
-        let mut twig = part(n);
-        twig[0].1 = LOG;
-        let ready = Sim::prepare_parts(vec![part(n), twig, part(n + 1)]);
-        assert_eq!(ready.crumbs, [part(n), part(n + 1)]);
+        // three rows side by side, a twig in the middle one
+        let mut world = World::with_chunks(IVec3::new(n as i32 / crate::world::CHUNK + 1, 1, 1));
+        let row = |z: i32, n: usize| (0..n as i32).map(move |x| (IVec3::new(x, 0, z), LEAVES)).collect::<Vec<_>>();
+        let mut rows = [row(0, n), row(2, n), row(4, n + 1)];
+        rows[1][0].1 = LOG;
+        rows.iter().for_each(|cells| drop(world.write_cells(cells)));
+        let parts = rows.each_ref().map(|cells| CellSet::of_runs(&cells.iter().map(|c| (c.0, 1)).collect::<Vec<_>>()));
+        let ready = Prepared::new(&world, &parts);
+        assert_eq!(ready.crumbs, [rows[0].clone(), rows[2].clone()]);
         assert_eq!(ready.bodies.len(), 1);
-        assert_eq!(ready.clear.iter().map(|c| c.1 as usize).sum::<usize>(), 3 * n + 1);
+        assert_eq!(ready.clear.iter().map(|c| c.len as usize).sum::<usize>(), 3 * n + 1);
     }
 
     /// A 250 ms stall runs at most 4 catch-up steps and records the rest.
@@ -2494,6 +2681,73 @@ mod tests {
         assert!(b.pos.x > x0 + 2.0 * RES as f32, "crate moved from {x0} to {}", b.pos.x);
     }
 
+    /// A cast larger than a prefab may be, at an angle to the grid: it digs
+    /// and fills in one tick, one undo puts all of it back, taking it down
+    /// leaves what was cut away since, and a log of it plays again.
+    #[test]
+    fn a_raised_cast_is_undone_razed_and_replayed() {
+        use crate::cast::Cast;
+        use crate::material::ids;
+        use crate::world::{BRICK, CELLS_PER_BRICK};
+        let flat = || {
+            let mut w = World::with_chunks(IVec3::new(12, 2, 12) * RES);
+            w.fill_box(IVec3::ZERO, dm(384, 20, 384), ids::DIRT);
+            Sim::new(w)
+        };
+        let mut sim = flat();
+        let before = sim.world.content_hash();
+        // a wall 40 m long on a foundation 40 cm deep
+        let bricks: Vec<IVec3> = (0..290).flat_map(|z| (16..44).flat_map(move |y| (z - 4..=z + 4).map(move |x| IVec3::new(x + 5, y, z)))).collect();
+        let cast = std::sync::Arc::new(Cast::draw(&bricks, |b, out| {
+            for i in 0..CELLS_PER_BRICK as i32 {
+                let l = IVec3::new(i % BRICK, i / BRICK % BRICK, i / (BRICK * BRICK));
+                let p = b * BRICK + l;
+                let off = (p.x - p.z - 5 * RES).abs();
+                if off < 2 * RES {
+                    out.set(l, if p.y < 20 * RES { ids::STONE } else { ids::BRICK });
+                } else if off < 3 * RES && p.y >= 16 * RES {
+                    out.clear(l);
+                }
+            }
+        }));
+        let (filled, cut) = cast.count();
+        let box_of = cast.bounds().1 - cast.bounds().0;
+        assert!((box_of.x * box_of.y * box_of.z) as usize > 4 * crate::prefab::MAX_CELLS && filled > 0 && cut > 0);
+        sim.submit(Command::Raise { op_id: 1, cast: cast.clone() });
+        sim.step();
+        let at = |x, y, z| dm(x, y, z) + IVec3::splat(RES / 2);
+        assert_eq!([18, 30, 43].map(|y| sim.world.material(at(105, y, 100))), [ids::STONE, ids::BRICK, ids::BRICK]);
+        assert_eq!(sim.world.material(at(107, 18, 100)), AIR, "a trench beside it");
+        assert_eq!(sim.world.material(at(110, 18, 100)), ids::DIRT);
+        sim.submit(Command::Raise { op_id: 1, cast: cast.clone() }); // duplicate id
+        sim.submit(Command::Undo { op_id: 2, target: 1 });
+        sim.step();
+        assert_eq!(sim.world.content_hash(), before, "one undo puts all of it back");
+        sim.submit(Command::Undo { op_id: 3, target: 2 });
+        sim.submit(Command::Edit { op_id: 4, shape: EditShape::Box { min: dm(100, 30, 100), max: dm(110, 32, 102) }, material: ids::PLANKS });
+        sim.submit(Command::Raze { op_id: 5, cast: cast.clone() });
+        sim.step();
+        assert_eq!(sim.world.material(at(105, 28, 100)), AIR);
+        assert_eq!(sim.world.material(at(105, 30, 100)), ids::PLANKS, "what was put in its place stays");
+        assert_eq!(sim.world.material(at(105, 18, 100)), AIR);
+
+        let text = crate::replay::write_replay(&sim.log);
+        let log = crate::replay::parse_replay(&text).unwrap();
+        assert_eq!(log, sim.log);
+        let casts: Vec<_> =
+            log.iter().filter_map(|c| if let Command::Raise { cast, .. } | Command::Raze { cast, .. } = &c.cmd { Some(cast) } else { None }).collect();
+        assert!(casts.len() == 3 && casts.windows(2).all(|w| std::sync::Arc::ptr_eq(w[0], w[1])), "written and kept once");
+        let mut again = flat();
+        for c in &log {
+            while again.tick < c.tick {
+                again.step();
+            }
+            again.submit(c.cmd.clone());
+        }
+        again.step();
+        assert_eq!(again.world.content_hash(), sim.world.content_hash());
+    }
+
     /// A copied post and deck stamped elsewhere, turned: the copy is in the
     /// world, air in the prefab keeps what was there, undo removes it and the
     /// log replays to the same digest.
@@ -2636,20 +2890,27 @@ mod tests {
         assert_eq!(loaded.bodies.len(), live.bodies.len());
     }
 
-    /// Undo runs give back the recorded cells in order, much smaller.
+    /// The records of undo have the cells that changed, much smaller.
     #[test]
-    fn undo_runs_round_trip() {
+    fn undo_keeps_the_cells_in_little_room() {
         let mut w = World::new();
         w.ensure_chunk(IVec3::ZERO);
         w.ensure_chunk(IVec3::new(1, 0, 0));
         w.apply_edit(1, EditShape::Box { min: IVec3::new(0, 0, 0), max: IVec3::new(64, 20, 32) }, 1);
         let (_, cs) = w.apply_edit(2, EditShape::Sphere { center: IVec3::new(30, 15, 16), radius: 9.5 }, 0);
-        assert!(cs.cells().count() > 1000);
-        let runs = UndoRuns::new(&cs.runs);
-        assert!(runs.cells().eq(cs.cells()));
-        let cell_bytes = cs.cells().count() * std::mem::size_of::<(IVec3, MaterialId, MaterialId)>();
-        println!("undo: {} cells, {cell_bytes} bytes as cells, {} as runs", cs.cells().count(), runs.bytes());
-        assert!(runs.bytes() * 4 < cell_bytes);
+        let mut cells: Vec<_> = cs.cells().collect();
+        assert!(cells.len() > 1000);
+        let runs = UndoRecord::new(&cs);
+        let swaps = runs.swaps();
+        let mut found: Vec<_> = swaps.iter().flat_map(|s| crate::bits::cells(s.cells).map(|c| (s.brick * 8 + c, s.old, s.new)).collect::<Vec<_>>()).collect();
+        cells.sort_unstable_by_key(|c| c.0.to_array());
+        found.sort_unstable_by_key(|c| c.0.to_array());
+        assert_eq!(found, cells);
+        let cell_bytes = std::mem::size_of_val(&cells[..]);
+        println!("undo: {} cells, {cell_bytes} bytes as cells, {} as runs", cells.len(), runs.bytes());
+        for kept in [&runs, &UndoRecord::Bricks(swaps)] {
+            assert!(kept.bytes() * 4 < cell_bytes);
+        }
     }
 
     #[test]
@@ -2663,10 +2924,15 @@ mod tests {
         w.apply_edit(2, EditShape::Sphere { center: IVec3::new(-2, 11, 13), radius: 8.2 }, STONE);
         w.compact_all();
         w.set_raw(IVec3::new(35, 11, 13), GRASS);
-        let undo = UndoRuns::new(&cs.runs);
-        let cells: Vec<_> = undo.cells().filter(|(p, _, m)| w.material(*p) == *m).map(|(p, old, _)| (p, old)).collect();
+        let undo = UndoRecord::new(&cs);
+        let cells: Vec<_> = cs.cells().filter(|(p, _, m)| w.material(*p) == *m).map(|(p, old, _)| (p, old)).collect();
         assert!(cells.len() < cs.cells().count() && cells.len() > 10000);
-        assert_eq!(undo.restorable(&w), World::cell_runs(&cells));
+        let mut found: Vec<_> =
+            undo.restorable(&w).iter().flat_map(|p| crate::bits::cells(p.cells).map(|c| (p.brick * 8 + c, p.material)).collect::<Vec<_>>()).collect();
+        let mut cells = cells;
+        found.sort_unstable_by_key(|c| c.0.to_array());
+        cells.sort_unstable_by_key(|c| c.0.to_array());
+        assert_eq!(found, cells);
     }
 
     #[test]
@@ -2829,6 +3095,69 @@ mod tests {
         }
         assert_eq!(sim.counters.detached_clusters, 0);
         assert_eq!(deck_cell(&sim), PLANKS);
+    }
+
+    /// Blow after blow into what is coming loose does not keep it up: it
+    /// falls when it would have, less what was taken out of it, and no cell
+    /// is lost or there twice. The same if a save is made on the way.
+    #[test]
+    fn blows_do_not_hold_up_what_is_coming_loose() {
+        use crate::material::ids::*;
+        // `every`: a hole in the deck and in the stump so many ticks apart
+        let run = |every: Option<u64>, wide: bool| {
+            let (p, mut sim) = deck_scene(&[(47, 47)]);
+            let mut whole = DECK + STUB;
+            if wide {
+                let more = EditShape::Box { min: IVec3::new(4, TOP + 4, 4), max: IVec3::new(92, TOP + 8, 92) };
+                sim.submit(Command::Edit { op_id: 101, shape: more, material: PLANKS });
+                sim.step();
+                whole += DECK;
+            }
+            cut(&mut sim, 200, (47, 47));
+            let (from, mut fell, mut holes) = (sim.tick, None, 0);
+            let mut again: Option<Sim> = None;
+            while sim.tick < from + 60 {
+                let due = every.filter(|n| (sim.tick - from) % n == 1);
+                if let Some(n) = due.map(|n| (sim.tick - from) / n).filter(|&n| n < 20 && fell.is_none()) {
+                    let at = IVec3::new(8 + 4 * n as i32, TOP, 10);
+                    for (k, min, max) in [(0, at, at + IVec3::new(2, 12, 2)), (1, IVec3::new(47, 60 - n as i32, 47), IVec3::new(49, 61 - n as i32, 49))] {
+                        sim.submit(Command::Edit { op_id: 300 + 2 * n + k, shape: EditShape::Box { min, max }, material: crate::world::AIR });
+                    }
+                    holes += if wide { 32 } else { 16 };
+                }
+                if sim.tick == from + 4 {
+                    again = Some(crate::save::read_checkpoint(&crate::save::write_checkpoint(&sim, &p)).unwrap().0);
+                } else if let Some(again) = &mut again {
+                    // (a save has no commands that are yet to come)
+                    let coming: Vec<_> = sim.queue.iter().filter(|c| c.tick == sim.tick).cloned().collect();
+                    coming.into_iter().for_each(|c| again.submit_timed(c));
+                }
+                sim.step();
+                if let Some(again) = again.as_mut().filter(|a| a.tick < sim.tick) {
+                    again.step();
+                    assert_eq!((again.digest(), again.world.content_hash()), (sim.digest(), sim.world.content_hash()), "tick {}", sim.tick);
+                }
+                if sim.counters.detached_cells > 0 {
+                    fell.get_or_insert(sim.tick - from);
+                }
+            }
+            let (left, inside) = (sim.counters.detached_cells, sim.bodies.iter().map(|b| b.solid as u64).sum::<u64>());
+            assert!(sim.support_jobs().is_empty(), "{every:?} {wide}");
+            assert!(
+                left >= whole - holes && inside + sim.counters.crumbled_cells >= whole - holes,
+                "{every:?} {wide}: {left} of {whole} less {holes}, {inside} in bodies"
+            );
+            let solid = |y| (0..96 * 96).filter(|i| sim.world.is_solid(IVec3::new(i % 96, y, i / 96))).count();
+            assert_eq!((TOP - 18..TOP + 12).map(solid).sum::<usize>(), 0, "{every:?} {wide}: still up there");
+            assert!(left <= whole);
+            fell.expect("it fell")
+        };
+        for wide in [false, true] {
+            let quiet = run(None, wide);
+            for every in [1, 2, 3, 7] {
+                assert!(run(Some(every), wide) <= quiet + 1, "wide {wide}: a blow every {every} ticks, {quiet} without");
+            }
+        }
     }
 
     /// Cutting the last pillar while the first search runs: the deck falls

@@ -181,6 +181,8 @@ pub(crate) struct LightRes {
     /// Finish bits (`papinvox_core::material::Finish::GLASS`, `POLISHED`) of
     /// what is about.
     pub(crate) finish: u8,
+    /// Those of the land alone, as of `built`.
+    land_finish: u8,
 }
 
 /// What glows on the near land past the box (grid-local cells).
@@ -213,6 +215,7 @@ impl LightRes {
             lively: vec![],
             flames: vec![],
             finish: 0,
+            land_finish: 0,
         }
     }
 
@@ -243,7 +246,10 @@ impl LightRes {
             return false;
         }
         let of_bodies = || (0..poses.len()).flat_map(|i| grid.body_lights(i));
-        self.finish = grid.lights.values().chain(of_bodies()).fold(self.near.finish, |f, l| f | l.finish);
+        if !current {
+            self.land_finish = grid.lights.values().fold(self.near.finish, |f, l| f | l.finish);
+        }
+        self.finish = of_bodies().fold(self.land_finish, |f, l| f | l.finish);
         let carried = of_bodies().any(|l| l.cells > 0 || l.wick.is_some());
         // (a light that is no longer carried is laid out once more, without it)
         if current && !carried && !self.carried {

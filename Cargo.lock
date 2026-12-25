@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "papinvox-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpal",
  "gilrs",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "papinvox-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.33.12",
  "hashbrown 0.17.2",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "papinvox-demo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "glam 0.33.12",
  "papinvox-app",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "papinvox-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "font8x8",

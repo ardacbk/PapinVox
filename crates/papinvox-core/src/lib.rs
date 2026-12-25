@@ -16,15 +16,19 @@
 //! * [`save`]: checkpoints (base seed plus changed chunks).
 //! * [`material`]: the material catalog.
 //! * [`prefab`]: boxes of cells to copy, turn and stamp back in.
+//! * [`cast`]: forms of any size to put into the world whole.
 //!
 //! One cell is 1.25 cm ([`VOXEL_M`]); [`RES`] cells make up the 10 cm of a
 //! physics cell.
 
 mod alpine;
+mod bits;
 pub mod body;
 pub mod body_cells;
 pub mod cache;
+pub mod cast;
 pub mod caves;
+pub mod crew;
 pub mod effects;
 pub mod fall;
 pub mod far;

@@ -54,7 +54,7 @@ pub fn measure(e: &Engine) -> Acoustics {
     let cpm = Engine::cells_per_metre();
     let eye = e.camera.pos;
     // water: how far the surface is above the eye
-    let depth_m = e.sim.water.surface(&e.sim.world, eye).map_or(-1.0, |s| (s - eye.y) / cpm);
+    let depth_m = papinvox_core::water::shown_surface(&e.sim.world, eye, 4 * papinvox_core::world::BRICK).map_or(-1.0, |s| (s - eye.y) / cpm);
     let underwater = (depth_m / 0.08).clamp(0.0, 1.0);
     // the room: what share of the rays end on something, and how far
     let reach = ROOM_REACH_M * cpm;

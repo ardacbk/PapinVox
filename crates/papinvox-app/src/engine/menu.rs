@@ -870,12 +870,8 @@ impl Engine {
             Action::Shelf | Action::Plan(_) | Action::KeepPlan | Action::UsePlan => self.plans_action(a),
             Action::Rotate => self.clipboard_key(KeyCode::KeyR),
             Action::Mirror => self.clipboard_key(KeyCode::KeyM),
-            Action::Undo => {
-                self.undo_last();
-            }
-            Action::Redo => {
-                self.redo_last();
-            }
+            Action::Undo => self.take_back(false),
+            Action::Redo => self.take_back(true),
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Quality(percent) => {
                 self.view.render_scale = Some(if percent == 0 { 1.0 } else { f32::from(percent) / 100.0 });
@@ -919,7 +915,10 @@ impl Engine {
         self.prefs.dirty = true;
     }
     pub(super) fn apply_equipped(&mut self, left: bool) {
-        self.last_edit_tick = self.sim.tick;
+        // (the axe sees to that itself, once it swings)
+        if self.menu.tool != Tool::Axe {
+            self.ready = (self.menu.tool, self.clock() + self.stroke_delay());
+        }
         match self.menu.tool {
             Tool::Build => self.use_tool(left),
             Tool::Paint if left => self.paint_target(),
@@ -945,7 +944,7 @@ impl Engine {
                 let at = b.to_world(local.as_vec3() + Vec3::splat(0.5));
                 self.sim.submit(Command::Crosscut { body: b.id, local });
                 self.builtin_sound(Sound::Dig, Some(at), 1.0);
-                self.brush_pulse = Some((self.sim.tick, true));
+                self.brush_pulse = Some((self.clock(), true));
             }
             Tool::Blast => {
                 self.blast_target();

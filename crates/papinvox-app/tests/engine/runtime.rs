@@ -422,7 +422,8 @@ fn the_game_state_goes_into_the_save() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(g.score, 9, "{}", e.status);
     // a save without game data gives an empty slice
-    e.load(&mut g, &e.save(&())).expect("load");
+    let data = e.save(&());
+    e.load(&mut g, &data).expect("load");
     assert_eq!(g.loaded, Some(0));
 }
 

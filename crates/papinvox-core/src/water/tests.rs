@@ -30,8 +30,8 @@ pub(super) fn by_the_fall(scene: Scene, along: i32, across: i32) -> (Sim, Fall, 
 impl Water {
     /// Furthest from the land as made: level in cells, speed in m/s.
     fn astray(&self) -> (f32, f32) {
-        let level = self.net.awake.iter().map(|&n| &self.net.nodes[n as usize]).filter(|n| n.natural()).map(|n| (n.level - n.base).abs()).fold(0.0, f32::max);
-        let speed = self.net.live.iter().map(|&e| &self.net.edges[e as usize]).map(|e| (e.u - e.u0).abs()).fold(0.0, f32::max);
+        let level = self.net.awake(|_, n| n.natural().then(|| (n.level - n.base).abs())).into_iter().fold(0.0, f32::max);
+        let speed = self.net.awake(|n, _| Some(self.net.ways(n).map(|e| (e.u - e.u0).abs()).fold(0.0, f32::max))).into_iter().fold(0.0, f32::max);
         (level, speed)
     }
 
@@ -116,11 +116,7 @@ fn discharge(sim: &Sim, x: i32, zs: std::ops::Range<i32>) -> (i64, i64) {
     let net = &sim.water.net;
     let river = sim.water.river.as_ref().unwrap();
     let of = |c: Column| {
-        net.spans(c)
-            .flat_map(|n| net.nodes[n as usize].links.iter().map(move |&e| (n, &net.edges[e as usize])))
-            .filter(|(n, e)| e.axis == 0 && e.a == *n)
-            .map(|(_, e)| -i64::from(e.q))
-            .sum::<i64>()
+        net.spans(c).flat_map(|n| net.ways(n).map(move |e| (n, e))).filter(|(n, e)| e.axis() == 0 && e.a == *n).map(|(_, e)| -i64::from(e.q)).sum::<i64>()
     };
     zs.map(|z| (of((x, z)), -i64::from(river.flux((x, z), 0).unwrap_or(0)))).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
@@ -252,7 +248,7 @@ fn a_saved_river_goes_on_bit_for_bit() {
         if [0, 1, 30, 120, 259].contains(&tick) {
             if let Some((from, b)) = &next {
                 // (the save brings back all of the land, not only this part)
-                for (&c, chunk) in a.world.chunks.iter() {
+                for (c, chunk) in a.world.chunks.iter() {
                     let same =
                         b.world.chunk(c).is_some_and(|o| chunk.bricks().zip(o.bricks()).all(|(p, q)| p.bits_where(&is_water) == q.bits_where(&is_water)));
                     assert!(same, "chunk {c} at tick {tick}, saved at {from}");
@@ -263,4 +259,133 @@ fn a_saved_river_goes_on_bit_for_bit() {
             next = Some((tick, b));
         }
     }
+}
+
+/// The water has its turn while the host goes on. Whether that waits for it
+/// after every tick, or asks for it now and then, or never does: it is the
+/// same water.
+#[test]
+fn nobody_sees_that_the_water_was_away() {
+    let run = |ask: fn(u64) -> bool| {
+        let (mut sim, f, zc) = by_the_fall(Scene::Alpine, 60, 50);
+        let min = IVec3::new((f.x as i32 - 24) * RES, f.under * RES - 60, (zc - 3) * RES);
+        block(&mut sim, min, min + IVec3::new(24, 90, 48), STONE);
+        for tick in 0..120 {
+            sim.step();
+            assert!(!ask(tick) || sim.water.balanced(), "tick {tick}");
+        }
+        (sim.water.active_count(), sim.digest())
+    };
+    let each = run(|_| true);
+    assert!(each.0 > 500, "{} columns", each.0);
+    assert_eq!(run(|_| false), each);
+    assert_eq!(run(|tick| tick % 7 == 3), each);
+}
+
+/// Water that the net does not hold is counted by its cells, in any box.
+#[test]
+fn natural_water_is_counted_by_its_cells() {
+    let (sim, f, z) = by_the_fall(Scene::Alpine, 60, 40);
+    let world = &sim.world;
+    let at = IVec3::new(f.x as i32 * BRICK, f.under * BRICK, z * BRICK);
+    for (lo, hi) in [([-90, -40, -70], [33, 60, 41]), ([5, -9, 3], [6, 30, 4]), ([-203, -77, -11], [150, 201, 13])] {
+        let (lo, hi) = (at + IVec3::from(lo), at + IVec3::from(hi));
+        let mut cells = 0;
+        for y in lo.y..hi.y {
+            for z in lo.z..hi.z {
+                cells += (lo.x..hi.x).filter(|&x| world.material(IVec3::new(x, y, z)) == WATER).count() as i64;
+            }
+        }
+        assert!(cells > 0);
+        assert_eq!(sim.water.units_in(world, lo, hi), cells * i64::from(PART), "{lo} to {hi}");
+    }
+}
+
+/// A trunk of 6 m comes down across the river and lies there: the water finds
+/// its way round it, and from then on runs like that without being stepped.
+/// A save has it so too, and when the trunk is gone the river is as it was.
+#[test]
+fn a_trunk_across_the_river_lets_it_come_to_rest() {
+    let (mut sim, f, zc) = by_the_fall(Scene::Alpine, 1000, 80);
+    let x = (f.x as i32 - 400) * RES;
+    let mut cells = vec![];
+    for (z, (dx, dy)) in (-240..240).flat_map(|z| (-16..16).flat_map(|x| (-16..16).map(move |y| (x, y))).map(move |p| (z, p))) {
+        if dx * dx + dy * dy < 256 {
+            cells.push((IVec3::new(x + dx, f.under * RES + 60 + dy, zc * RES + z), crate::material::ids::LOG));
+        }
+    }
+    sim.spawn_body(VoxelBody::from_world_cells(0, &cells));
+    let mut most = 0;
+    for tick in 0..1800 {
+        sim.step();
+        most = most.max(sim.water.active_count());
+        assert!(tick % 100 != 0 || sim.water.balanced(), "tick {tick}");
+    }
+    assert!(most < 16_000 && sim.water.active_count() < 1500, "{most} columns, then {}", sim.water.active_count());
+    let steady = |sim: &Sim| sim.water.net.all().filter(|(_, n)| n.state == State::Steady).count();
+    assert!(steady(&sim) > 4000, "{} run steadily", steady(&sim));
+    let p = GenParams { scene: Scene::Alpine, trees: false, bridge: false, ..Default::default() };
+    let (mut again, _) = save::read_checkpoint(&save::write_checkpoint(&sim, &p)).unwrap();
+    // (it has all of the box round the start, where this one has the river)
+    let beyond: Vec<_> = again.world.chunk_coords().filter(|&c| sim.world.chunk(c).is_none()).collect();
+    beyond.into_iter().for_each(|c| drop(again.world.unload_chunk(c)));
+    let runs = |sim: &Sim| sim.water.net.all().filter(|(_, n)| n.runs).count();
+    assert_eq!(runs(&sim), runs(&again));
+    for tick in 0..30 {
+        assert_eq!(sim.water.state_hash(), again.water.state_hash(), "{tick} ticks after the save");
+        sim.step();
+        again.step();
+        // (the trunk is stirred at the same tick, but once it moves the
+        // solver goes on from the save within rounding only)
+        assert_eq!(sim.bodies[0].sleeping, again.bodies[0].sleeping);
+        if !sim.bodies[0].sleeping {
+            assert!(tick > 5, "it had come to rest");
+            break;
+        }
+    }
+    drop(again);
+    sim.bodies.clear();
+    for _ in 0..1200 {
+        sim.step();
+    }
+    assert!(sim.water.balanced());
+    let off = sim.water.net.all().filter(|(_, n)| n.natural() && n.vol > 0).map(|(_, n)| (n.level - n.base).abs()).fold(0.0, f32::max);
+    assert!(off < 1.0, "{off} cells off");
+}
+
+/// A beam on an axle, asleep, and water that gathers on one arm of it: in
+/// any one tick next to nothing, and it tips all the same.
+#[test]
+fn a_load_that_grows_drop_by_drop_wakes_what_sleeps() {
+    let mut world = World::with_chunks(IVec3::splat(2) * RES);
+    world.fill_box(IVec3::ZERO, IVec3::new(60, 60, 4) * RES, STONE);
+    let mut sim = Sim::new(world);
+    let size = IVec3::new(24, 3, 3) * RES;
+    let cells: Vec<_> = (0..size.x * size.y * size.z).map(|i| IVec3::new(i % size.x, i / size.x % size.y, i / size.x / size.y)).map(|c| (c, PLANKS)).collect();
+    sim.spawn_body(VoxelBody::from_local(0, size, &cells, Vec3::new(18., 30., 5.) * RES as f32, glam::Quat::IDENTITY));
+    let b = sim.bodies[0].com_world();
+    let a = b.with_z(3.5 * RES as f32);
+    sim.submit(Command::Join { kind: JointKind::Hinge as u8, a, b, length: 0.0, axis: Vec3::Z, strength: 0.0 });
+    for _ in 0..240 {
+        sim.step();
+    }
+    let id = sim.bodies[0].id;
+    let weight = sim.bodies[0].mass.mass_kg * G;
+    let level = sim.bodies[0].rot;
+    assert!(sim.joints.len() == 1 && sim.bodies[0].sleeping, "it hangs still");
+    let mut load = |ticks: std::ops::Range<i32>| {
+        for t in ticks {
+            // a thousandth of its weight more a tick, 1 m from the axle
+            let force = -Vec3::Y * weight * 0.001 * t as f32;
+            let mut water = Water::new();
+            water.bodies.forces.insert(id, WaterForce { force, torque: Vec3::X.cross(force) * 0.1, ..Default::default() });
+            sim.rigid.apply_water(&water, &sim.bodies);
+            sim.rigid.step();
+            sim.rigid.read_back(&mut sim.bodies);
+        }
+        (sim.bodies[0].sleeping, sim.bodies[0].rot.angle_between(level).to_degrees())
+    };
+    assert_eq!(load(0..10), (true, 0.0), "that is nothing yet");
+    let (_, turned) = load(10..200);
+    assert!(turned > 20.0, "{turned} degrees");
 }

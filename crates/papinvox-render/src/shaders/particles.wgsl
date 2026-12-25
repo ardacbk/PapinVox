@@ -7,13 +7,6 @@ struct FxParams {
     a: vec4<f32>,
     b: vec4<u32>,
     c: vec4<u32>,
-    g: vec4<i32>,
-    h: vec4<f32>,    // xyz = grass scan centre, w = grass radius (cells)
-    k: vec4<u32>,    // pusher count, scan margin, cache generation, refresh flags
-    patch_lo: vec4<i32>,
-    patch_hi: vec4<i32>,
-    // things bending the grass aside: xyz grid-local, w = radius (cells)
-    pushers: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -23,7 +16,7 @@ struct FxParams {
 @group(0) @binding(10) var<storage, read> particles: array<Particle>;
 @group(0) @binding(13) var<storage, read> alive: array<u32>;
 @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
-@group(0) @binding(15) var<storage, read> grass: array<vec4<f32>>;
+@group(0) @binding(50) var<storage, read> grass_shown: array<ShownBlade>;
 @group(0) @binding(14) var<uniform> F: FxParams;
 // trace.wgsl's lights from glowing cells
 struct Light {
@@ -238,66 +231,29 @@ fn blade_run(curl: u32, seg: u32) -> vec3<i32> {
     return arched[seg];
 }
 
-fn hidden_vertex(root: vec3<f32>) -> VOut {
-    var o: VOut;
-    o.pos = vec4<f32>(2.0, 2.0, 0.5, 1.0);
-    o.world = root;
-    o.normal = vec3<f32>(0.0, 1.0, 0.0);
-    o.albedo = vec3<f32>(0.0);
-    o.flags = vec3<f32>(0.0);
-    o.height = 0.0;
-    return o;
-}
-
 @vertex
 fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-    let single_box = vi >= 18u * RUNS;
-    let g = grass[select(ii, F.c.y - 1u - ii, single_box)];
-    let bits = u32(abs(g.w));
-    let seed = (bitcast<u32>(i32(floor(g.x))) * 73856093u ^ bitcast<u32>(i32(floor(g.z))) * 19349663u) & 0x7FFu;
-    let lit = select(1.0, f32((bits >> 6u) & 1u), P.misc.y != 0);
-    // (it stays low where it does not see the sky)
-    let h = f32((bits >> 7u) & 63u) * select(0.6, 1.0, g.w > 0.0);
+    // (the far ones from the other end of the list: a box each)
+    let far = vi >= 18u * RUNS;
+    let g = grass_shown[select(ii, arrayLength(&grass_shown) - 1u - ii, far)];
+    let bits = g.bits;
+    let root = g.root;
+    let seed = (bitcast<u32>(i32(root.x)) * 73856093u ^ bitcast<u32>(i32(root.z)) * 19349663u) & 0x7FFu;
+    let light = unpack2x16unorm(g.lit_fade);
+    let fade = light.y;
+    let sheltered = ((bits >> 23u) & 1u) != 0u;
+    let h = f32((bits >> 7u) & 63u) * select(1.0, 0.6, sheltered);
     let way = (bits >> 13u) & 7u;
     let curl = (bits >> 16u) & 3u;
     let hue = (bits >> 18u) & 15u;
-    let ear = (bits >> 22u) != 0u;
-    let root = vec3<f32>(floor(g.x), g.y, floor(g.z));
-    // shrink away towards the edge of the grass window
-    let offset = root - P.cam_pos.xyz;
-    let depth = dot(offset, P.cam_fwd.xyz);
-    let pad = h * 2.0 + 2.0; // includes the bent tip and its box
-    let half_view = vec2<f32>(P.cam_fwd.w, 1.0) * P.cam_pos.w * max(depth + pad, 0.0) + vec2<f32>(pad);
-    if (depth < -pad || abs(dot(offset, P.cam_right.xyz)) > half_view.x || abs(dot(offset, P.cam_up.xyz)) > half_view.y) {
-        return hidden_vertex(root);
-    }
-    let dist = length(offset);
-    let reach = F.h.w * f32(bits & GRASS_REACH) / f32(GRASS_REACH);
-    let fade = 1.0 - smoothstep(reach - 2.0 * F.a.w, reach, dist);
-    if (fade <= 0.0) { return hidden_vertex(root); }
+    let ear = ((bits >> 22u) & 1u) != 0u;
     let seg = (vi % (18u * RUNS)) / 18u;
     let face = (vi % 18u) / 6u;
     let k = vi % 6u;
-    let far = single_box || dist > GRASS_NEAR_M * F.a.w;
-    if (far && seg > 0u) { return hidden_vertex(root); }
-    // trampled: pushed away from whatever walks or lies on it, and flattened
-    var push = vec2<f32>(0.0);
-    var flat = 0.0;
-    for (var i = 0u; i < min(F.k.x, 16u); i++) {
-        let q = F.pushers[i];
-        let d = root.xz - q.xz;
-        let dq = length(d);
-        if (dq < q.w && abs(root.y - q.y) < q.w) {
-            let a = smoothstep(0.0, 1.0, 1.0 - dq / q.w);
-            push += d / max(dq, 1e-3) * a;
-            flat = max(flat, a);
-        }
-    }
-    let pl = length(push);
-    if (pl > 1.0) { push /= pl; }
+    let push = g.push;
+    let flat = g.flat;
     // a flattened blade lies down to a single cell
-    let cells = i32(round(mix(h, min(h, 1.0), smoothstep(0.0, 0.7, flat))));
-    if (cells < 1) { return hidden_vertex(root); }
+    let cells = max(i32(round(mix(h, 1.0, smoothstep(0.0, 0.7, flat)))), 1);
     // this run's cells, [y0, y1) of the height, and its place in the tuft
     let run = select(blade_run(curl, seg), vec3<i32>(0, 12, i32(curl)), far);
     let y0 = (cells * run.x) / 16;
@@ -353,11 +309,11 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     // Tufts take the green of the ground they stand on, deep where the grass
     // does well and yellower where it is thin; ears are the colour of straw.
     // Each run is a single voxel colour.
-    let green = mix(vec3<f32>(0.088, 0.235, 0.027), vec3<f32>(0.028, 0.155, 0.035), f32(hue) / 15.0);
+    let green = mix(vec3<f32>(0.135, 0.225, 0.050), vec3<f32>(0.043, 0.138, 0.036), f32(hue) / 15.0);
     o.albedo = select(green, vec3<f32>(0.19, 0.20, 0.055), ear && seg >= 2u);
     // crushed blades turn a duller, yellower green
     o.albedo *= mix(vec3<f32>(1.0), vec3<f32>(0.78, 0.72, 0.36), flat);
-    o.flags = vec3<f32>(0.0, lit, select(1.0, 2.0, g.w > 0.0));
+    o.flags = vec3<f32>(0.0, light.x, select(2.0, 1.0, sheltered));
     // one shade per box: darker near the ground, lighter towards the tip
     o.height = (f32(y1) - 0.5) / f32(cells);
     return o;

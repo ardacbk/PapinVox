@@ -20,20 +20,20 @@ impl Engine {
         }
         self.field.hook = Some(h.cell);
         self.field.reel = None;
-        self.field.swing = Some(self.sim.tick);
-        self.field.lands = self.sim.tick + self.throw_ticks(h.cell.as_vec3());
+        self.field.swing = Some(self.clock());
+        self.field.lands = self.clock() + self.throw_ticks(h.cell.as_vec3());
         self.builtin_sound(Sound::Throw, None, 0.7);
     }
 
     pub(in crate::engine) fn cancel_hook(&mut self) {
         if let Some(hook) = self.field.hook.take() {
-            self.field.reel = Some((hook.as_vec3() + Vec3::splat(0.5), self.sim.tick));
+            self.field.reel = Some((hook.as_vec3() + Vec3::splat(0.5), self.clock()));
         }
     }
 
     /// Iron meets rock: the pull starts here, not with the throw.
-    pub(super) fn catch_hook(&mut self) {
-        let Some(hook) = self.field.hook.filter(|_| self.sim.tick == self.field.lands) else { return };
+    pub(in crate::engine) fn catch_hook(&mut self) {
+        let Some(hook) = self.field.hook.filter(|_| self.clock() == self.field.lands) else { return };
         let at = hook.as_vec3() + Vec3::splat(0.5);
         self.builtin_sound(Sound::Pick, Some(at), 0.9);
         let cpm = Self::cells_per_metre();
@@ -56,13 +56,13 @@ impl Engine {
     /// Aim above the latch so the last part of the pull clears the lip.
     pub(in crate::engine) fn climbing_velocity(&mut self, p: &Player) -> Option<Vec3> {
         let hook = self.field.hook?;
-        if self.sim.tick < self.field.lands {
+        if self.clock() < self.field.lands {
             return None;
         }
         let cpm = Self::cells_per_metre();
         let delta = hook.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 0.28 * cpm - p.pos;
         let d = delta.length() / cpm;
-        let elapsed = self.sim.tick.saturating_sub(self.field.swing.unwrap_or(0));
+        let elapsed = self.clock().saturating_sub(self.field.swing.unwrap_or(0));
         let lost = self.sim.world.is_loaded(hook) && !self.sim.world.is_solid(hook);
         if !(0.54..=30.0).contains(&d) || elapsed > 240 || lost || self.action_held(action::JUMP) {
             self.cancel_hook();
@@ -87,7 +87,7 @@ impl Engine {
         let d = b.com_world().distance(self.tow_hand()) / Self::cells_per_metre();
         self.field.rope = Some((b.id, (d - 0.2).clamp(0.9, 18.0)));
         self.field.tie = local;
-        self.field.swing = Some(self.sim.tick);
+        self.field.swing = Some(self.clock());
         self.builtin_sound(Sound::Throw, None, 0.5);
     }
 

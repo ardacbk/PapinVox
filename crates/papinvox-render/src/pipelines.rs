@@ -50,8 +50,9 @@ pub(crate) struct TraceSet {
     /// The camera rays' first pass (`main_hit`): what each pixel sees,
     /// shaded after by `shade`.
     pub(crate) hit: ScenePipelines,
-    /// The pixels `hit` left at a swaying leaf (trace.wgsl `main_leaf`).
-    pub(crate) leaf: ScenePipelines,
+    /// The pixels `hit` left at a swaying leaf or falling water (trace.wgsl
+    /// `main_moving`).
+    pub(crate) moving: ScenePipelines,
     /// The tiles' beams before `main_hit` (trace.wgsl `main_beam`).
     pub(crate) beam: ScenePipelines,
     pub(crate) sky: ScenePipelines,
@@ -66,10 +67,11 @@ impl TraceSet {
         let of = |entry| ScenePipelines::new(device, layout, module, entry, glass, cache);
         // side by side: the driver takes a second or so for each
         std::thread::scope(|s| {
-            let others = ["main_hit", "main_leaf", "main_beam", "sample_skylight", "cover_skylight", "spread_daylight"].map(|entry| s.spawn(move || of(entry)));
+            let others =
+                ["main_hit", "main_moving", "main_beam", "sample_skylight", "cover_skylight", "spread_daylight"].map(|entry| s.spawn(move || of(entry)));
             let shade = of("main");
-            let [hit, leaf, beam, sky, cover, day] = others.map(|t| t.join().expect("pipelines"));
-            Self { shade, hit, leaf, beam, sky, cover, day }
+            let [hit, moving, beam, sky, cover, day] = others.map(|t| t.join().expect("pipelines"));
+            Self { shade, hit, moving, beam, sky, cover, day }
         })
     }
 }
@@ -104,7 +106,7 @@ impl Trace {
                 LOOK_LUT,
                 LOOK_SAMPLER,
                 SUN_MAP,
-                SUN_JOBS,
+                SUN_MAPS,
                 LIGHTS,
                 LIGHT_GRID,
                 HIGHLIGHT,
@@ -114,10 +116,11 @@ impl Trace {
                 RELIEF_CACHE,
                 Z_OUT,
                 HITS,
+                PANES,
                 SUN_GLASS,
                 DAYLIGHT,
                 SURFACES,
-                PLACES,
+                CLOUD_SHADE,
             ],
         );
         let layout = slots.pipeline_layout(device, &[]);

@@ -70,6 +70,10 @@ fn body_depth_limits_the_land_without_hiding_a_nearer_wall() {
         let i = (35 * 64 + 35) * 4;
         pixels[i..i + 3].to_vec()
     };
+    // (the first frames of a renderer still gather the daylight)
+    for _ in 0..4 {
+        sample(48.);
+    }
     let wall = sample(48.);
     assert_ne!(sample(16.), wall);
     assert_eq!(sample(36.), wall, "the wall wins a tie");
@@ -149,6 +153,10 @@ fn highlighted_floor_cells_are_the_cells_removed_by_the_equipped_brush() {
             off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, &e.camera, 1.0, settings, 0);
             off.read_rgba()
         };
+        // (the first frames after a world came in still gather the daylight)
+        for _ in 0..4 {
+            draw(&settings);
+        }
         let preview = draw(&settings);
         settings.selected = None;
         let ground = draw(&settings);
@@ -711,9 +719,9 @@ fn glowing_stone_past_the_box_lights_the_ground_there() {
     };
     e.wait_lod();
     assert!(e.near().is_some());
-    let mut ground_light = |e: &mut Engine| {
+    let mut ground_light = |e: &mut Engine, frames: u32| {
         let view = off.texture().create_view(&Default::default());
-        for f in 0..8 {
+        for f in 0..frames {
             off.gfx.draw(e, 1.0, f, &view);
         }
         let pixels = off.read_rgba();
@@ -727,12 +735,13 @@ fn glowing_stone_past_the_box_lights_the_ground_there() {
         }
         total / 192
     };
-    let dark = ground_light(&mut e);
+    // (the land past the box comes in over the first frames)
+    let dark = ground_light(&mut e, 60);
     let at = Vec3::new(x, ground, z).as_ivec3();
     e.edit(EditShape::Box { min: at + dm(-3, 4, -3), max: at + dm(3, 10, 3) }, ids::GLOW);
     e.step(&mut ());
     assert_eq!(e.near().unwrap().world.material(at + dm(0, 6, 0)), ids::GLOW);
-    let lit = ground_light(&mut e);
+    let lit = ground_light(&mut e, 4);
     assert!(off.gfx.renderer.light_count() > 0);
     eprintln!("ground RGB mean at night past the box: {dark} dark, {lit} by glowing stone");
     assert!(lit > dark + 10, "{dark} -> {lit}");
@@ -758,15 +767,19 @@ fn grass_past_the_box_follows_a_dig_at_once() {
     e.wait_lod();
     let view = off.texture().create_view(&Default::default());
     let mut f = 0;
-    // settle: the window and its grass are up
-    for _ in 0..30 {
+    // settle: the land past the box has come in, and all its grass was found
+    let scans = |off: &papinvox_app::Offscreen| off.gfx.renderer.grass.scanned;
+    let mut quiet = 0;
+    while quiet < 30 {
+        let before = scans(&off);
         e.step(&mut ());
         off.gfx.draw(&mut e, 1.0, f, &view);
         f += 1;
+        quiet = if scans(&off) == before { quiet + 1 } else { 0 };
+        assert!(f < 600, "the grass is never done");
     }
     let h = e.pick(5.0).expect("the far land is picked");
     assert!(h.cell.x < 0, "{h:?}");
-    let scans = |off: &papinvox_app::Offscreen| off.gfx.renderer.effects.stats.grass_scans;
     let before = scans(&off);
     e.controls.brush = 3;
     e.use_tool(true);
@@ -780,7 +793,8 @@ fn grass_past_the_box_follows_a_dig_at_once() {
     }
     eprintln!("grass past the box found again {frames} frames after a dig");
     assert!(frames <= 1, "the grass waited {frames} frames");
-    // water flowing alone finds it again now and then, not every few frames
+    // Water flowing alone finds it again now and then, a tile of it (80 cm)
+    // twice a second, not every few frames. The water runs over some thirty.
     let at = h.cell + dm(6, 10, 6);
     e.edit(EditShape::Box { min: at, max: at + dm(8, 8, 8) }, ids::WATER);
     e.step(&mut ());
@@ -791,6 +805,39 @@ fn grass_past_the_box_follows_a_dig_at_once() {
         off.gfx.draw(&mut e, 1.0, f + 1 + k, &view);
     }
     let n = scans(&off) - before;
-    eprintln!("grass scans in 2 s of flowing water: {n}");
-    assert!(n <= 5, "{n} scans");
+    eprintln!("tiles of grass scanned in 2 s of flowing water: {n}");
+    assert!((1..=240).contains(&n), "{n} scans");
+}
+
+/// A post burning in a meadow: the blades and the flames are drawn one after
+/// the other, each with what it reads (the flames took what the pass before
+/// them had bound, and the first frame with both in view failed).
+#[test]
+fn a_fire_in_a_meadow_is_drawn_among_the_blades() {
+    let mut world = World::with_chunks(dm(4, 4, 4));
+    world.fill_box(IVec3::ZERO, dm(16, 4, 16), ids::GRASS);
+    world.fill_box(dm(7, 4, 7), dm(9, 7, 9), ids::PLANKS);
+    let mut e = Engine::new(world).unwrap();
+    let eye = Vec3::new(8.0, 7.0, 0.5) * S;
+    e.camera = Camera::look_at(eye, Vec3::new(8.0, 6.0, 8.0) * S, 70.0);
+    let _turn = gpu_turn();
+    let mut off = match papinvox_app::Offscreen::new(&mut e, (96, 64), &Default::default()) {
+        Ok(off) => off,
+        Err(err) if err == "no GPU adapter" => return,
+        Err(err) => panic!("{err}"),
+    };
+    let view = off.texture().create_view(&Default::default());
+    let play = |e: &mut Engine, off: &mut papinvox_app::Offscreen, frames: std::ops::Range<u32>| {
+        for f in frames {
+            e.step(&mut ());
+            off.gfx.draw(e, 1.0, f, &view);
+        }
+        off.read_rgba()
+    };
+    let glow = |picture: &[u8]| picture.chunks(4).filter(|p| p[0] > 200 && p[0] as i32 - p[2] as i32 > 90).count();
+    let before = glow(&play(&mut e, &mut off, 0..20));
+    assert!(off.gfx.renderer.grass.scanned > 0, "blades stand around the post");
+    e.ignite(dm(8, 6, 7));
+    let after = glow(&play(&mut e, &mut off, 20..140));
+    assert!(after > before + 40, "the flames show: {before} glowing pixels before, {after} after");
 }

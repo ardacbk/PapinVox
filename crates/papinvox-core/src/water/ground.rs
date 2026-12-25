@@ -6,7 +6,9 @@
 //! of columns wherever in them it stands, so it always holds water back.
 //! The cells of a column behind such a wall belong to the column next door.
 
-use crate::fasthash::FastMap;
+use super::PART;
+use crate::crew::survey;
+use crate::fasthash::{FastMap, FastSet};
 use crate::material::blocks_ray;
 use crate::material::ids::WATER;
 use crate::world::{Brick, ChangeSet, Chunk, World, BRICK, BRICKS_PER_AXIS};
@@ -18,6 +20,8 @@ pub(crate) const SKY: i32 = i32::MAX / 4;
 const OPEN: u32 = 12;
 /// Free lanes (of 8) an opening needs.
 const LANES: u32 = 2;
+/// The most columns a hole takes up.
+pub(crate) const LARGEST: usize = 64;
 /// Layers over its foot whose cells tell a span's cross-section.
 const FOOT: i32 = 2 * BRICK;
 
@@ -35,9 +39,14 @@ pub(crate) fn beside(c: Column, (axis, side): (usize, i32)) -> Column {
     }
 }
 
-/// The solid cells of a brick, or why there are none to read.
-enum Rock {
-    Bits([u64; 8]),
+/// What there is of a brick for its column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// No solid cell.
+    Free,
+    /// Nothing else.
+    Full,
+    Bits,
     /// Nothing is loaded there, and there is land under it.
     Sky,
     /// Not loaded.
@@ -45,31 +54,93 @@ enum Rock {
 }
 
 /// A brick as water finds it.
+#[derive(Clone, Copy)]
 struct Seen {
     at: IVec3,
+    kind: Kind,
+    /// Some of its open cells are cut off from its middle ([`Ground::cuts`]).
+    cut: bool,
+    /// Its layers with room for water to stand in, a bit each.
+    open: u8,
+    /// Open cells of each layer.
+    room: [u8; 8],
     /// Cells closed to its column: the solid ones and the ones cut off.
     closed: [u64; 8],
-    /// Open cells cut off from the middle by a wall right across the brick,
-    /// by the side they lie on (see [`SIDES`]).
-    cut: Option<[[u64; 8]; 4]>,
-    loaded: bool,
 }
 
-/// Reads the land of columns, keeping the last few bricks that are neither
-/// free nor full.
+impl Seen {
+    const NONE: Self = Self { at: IVec3::MIN, ..Self::plain(Kind::Unknown) };
+    const FREE: Self = Self::plain(Kind::Free);
+    const FULL: Self = Self::plain(Kind::Full);
+    const SKY: Self = Self::plain(Kind::Sky);
+    const UNKNOWN: Self = Self::plain(Kind::Unknown);
+
+    const fn plain(kind: Kind) -> Self {
+        let free = matches!(kind, Kind::Free | Kind::Sky);
+        Self {
+            at: IVec3::ZERO,
+            kind,
+            cut: false,
+            open: if free { u8::MAX } else { 0 },
+            room: [if free { 64 } else { 0 }; 8],
+            closed: [if free { 0 } else { u64::MAX }; 8],
+        }
+    }
+
+    fn of(at: IVec3, closed: [u64; 8], cut: bool) -> Self {
+        // the solid cells of each layer, a byte a layer
+        let mut sums = 0u64;
+        for w in closed {
+            let w = w - ((w >> 1) & 0x5555_5555_5555_5555);
+            let w = (w & 0x3333_3333_3333_3333) + ((w >> 2) & 0x3333_3333_3333_3333);
+            sums += (w + (w >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+        }
+        let room = sums.to_le_bytes().map(|n| 64 - n);
+        let open = room.iter().enumerate().fold(0, |m, (y, &n)| m | u8::from(u32::from(n) >= OPEN) << y);
+        Self { at, kind: Kind::Bits, cut, open, room, closed }
+    }
+}
+
+/// The open cells of a brick that are cut off from its middle by a wall
+/// right across it, by the side they lie on (see [`SIDES`]).
+type Cut = [[u64; 8]; 4];
+
+/// Bricks and chunks that are kept, by the low bits of where they are.
+const BRICKS: usize = 256;
+const CHUNKS: usize = 512;
+
+/// Reads the land of columns, keeping what it read last.
 pub(crate) struct Ground<'a> {
     world: &'a World,
-    /// The chunk looked at last.
-    chunk: (IVec3, Land<'a>),
-    seen: Box<[Option<Seen>; 64]>,
-    /// What was there before a change, by brick.
-    before: FastMap<IVec3, Was>,
+    chunks: Box<[Kept<'a>]>,
+    seen: Box<[Seen]>,
+    /// The cells cut off in `seen`, slot by slot.
+    cuts: Box<[Cut]>,
+    /// What was there before a change.
+    before: Option<&'a Before>,
+    /// Spans that were read ahead ([`Ground::learn`]), with the natural water
+    /// in them.
+    learnt: FastMap<Column, Vec<(Span, Natural)>>,
+    /// Chunk columns and the brick rows that are loaded there.
+    rows: FastMap<Column, Option<(i32, i32)>>,
+}
+
+/// A chunk that was looked at.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    at: IVec3,
+    land: Land<'a>,
+    /// There may be water in it. None: not looked.
+    wet: Option<bool>,
 }
 
 /// What there is of the land in a chunk.
 #[derive(Clone, Copy)]
 enum Land<'a> {
     Loaded(&'a Chunk),
+    /// Loaded, nothing but air or water in it, or nothing but rock.
+    Open(&'a Chunk),
+    Shut(&'a Chunk),
     /// Not loaded, for there is nothing in it: over all land, or under it.
     Sky,
     Rock,
@@ -86,8 +157,50 @@ struct Was {
     wet: [u64; 8],
 }
 
+/// The layer over the natural water of a span, and how much it is.
+type Natural = Option<(i32, i32)>;
+
+/// The land as it was before a change, where that changed it.
+#[derive(Default)]
+pub(crate) struct Before {
+    bricks: FastMap<IVec3, Was>,
+    /// Chunks that held water then.
+    wet: FastSet<IVec3>,
+}
+
+impl Before {
+    /// (`changes`: one after another.)
+    pub(crate) fn new(changes: &[ChangeSet]) -> Self {
+        let mut before = Self::default();
+        for r in changes.iter().flat_map(|cs| cs.runs.iter()) {
+            for (a, b) in r.segments(BRICK) {
+                let at = a.div_euclid(IVec3::splat(BRICK));
+                let l = a - at * BRICK;
+                let bits = ((1u64 << (b.x - a.x + 1)) - 1) << (l.x + 8 * l.y);
+                let was = before.bricks.entry(at).or_default();
+                let z = l.z as usize;
+                // (what the first of them found there)
+                let bits = bits & !was.changed[z];
+                was.changed[z] |= bits;
+                was.solid[z] |= if blocks_ray(r.old) { bits } else { 0 };
+                if r.old == WATER && bits != 0 {
+                    was.wet[z] |= bits;
+                    before.wet.insert(at.div_euclid(IVec3::splat(BRICKS_PER_AXIS)));
+                }
+            }
+        }
+        before
+    }
+}
+
 /// First cells along x of the rows of a brick word.
 const LOW: u64 = 0x0101_0101_0101_0101;
+
+/// The layers of a brick that hold any of these cells, a bit each.
+fn layers_with(bits: &[u64; 8]) -> u8 {
+    let any = bits.iter().fold(0, |a, b| a | b).to_le_bytes();
+    any.iter().enumerate().fold(0, |m, (y, &row)| m | u8::from(row != 0) << y)
+}
 
 /// The cells of a brick word in the layers `lo..hi`.
 pub(crate) fn layers(lo: i32, hi: i32) -> u64 {
@@ -110,7 +223,7 @@ pub(crate) fn lanes(lo: i32, hi: i32) -> u64 {
 }
 
 /// The open cells of a brick that a wall cuts off from its middle.
-fn cut_off(solid: &[u64; 8]) -> Option<[[u64; 8]; 4]> {
+fn cut_off(solid: &[u64; 8]) -> Option<Cut> {
     if *solid == [0; 8] || *solid == [u64::MAX; 8] {
         return None;
     }
@@ -204,168 +317,366 @@ pub(crate) struct Gap {
 
 impl<'a> Ground<'a> {
     pub(crate) fn new(world: &'a World) -> Self {
-        Self { world, chunk: (IVec3::MIN, Land::Unknown), seen: Box::new([const { None }; 64]), before: FastMap::default() }
+        Self {
+            world,
+            chunks: vec![Kept { at: IVec3::MIN, land: Land::Unknown, wet: None }; CHUNKS].into(),
+            seen: vec![Seen::NONE; BRICKS].into(),
+            cuts: Box::new([]),
+            before: None,
+            learnt: FastMap::default(),
+            rows: FastMap::default(),
+        }
     }
 
-    /// The land as it was before `cs`.
-    pub(crate) fn before(world: &'a World, cs: &ChangeSet) -> Self {
-        let mut before: FastMap<IVec3, Was> = FastMap::default();
-        for r in &cs.runs {
-            for (a, b) in r.segments(BRICK) {
-                let at = a.div_euclid(IVec3::splat(BRICK));
-                let l = a - at * BRICK;
-                let bits = ((1u64 << (b.x - a.x + 1)) - 1) << (l.x + 8 * l.y);
-                let was = before.entry(at).or_default();
-                let z = l.z as usize;
-                was.changed[z] |= bits;
-                was.solid[z] |= if blocks_ray(r.old) { bits } else { 0 };
-                was.wet[z] |= if r.old == WATER { bits } else { 0 };
+    /// The land as it was before a change.
+    pub(crate) fn before(world: &'a World, before: &'a Before) -> Self {
+        Self { before: Some(before), ..Self::new(world) }
+    }
+
+    fn was(&self, b: IVec3) -> Option<&'a Was> {
+        self.before.and_then(|w| w.bricks.get(&b))
+    }
+
+    /// The brick `b` itself, if it is loaded.
+    pub(crate) fn brick(&mut self, b: IVec3) -> Option<&'a Brick> {
+        match self.chunk(b.div_euclid(IVec3::splat(BRICKS_PER_AXIS))) {
+            Land::Loaded(chunk) => {
+                let l = b.rem_euclid(IVec3::splat(BRICKS_PER_AXIS));
+                Some(chunk.brick((l.x + l.y * BRICKS_PER_AXIS + l.z * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize))
             }
+            Land::Open(chunk) | Land::Shut(chunk) => Some(chunk.brick(0)),
+            Land::Sky | Land::Rock | Land::Unknown => None,
         }
-        Self { before, ..Self::new(world) }
     }
 
     /// The water cells of brick `b`.
-    pub(crate) fn wet(&self, b: IVec3) -> [u64; 8] {
-        let now = self.world.brick(b).map_or([0; 8], |k| k.bits_where(&|m| m == WATER));
-        match self.before.get(&b) {
+    pub(crate) fn wet(&mut self, b: IVec3) -> [u64; 8] {
+        let now = self.brick(b).filter(|k| super::water_brick(k)).map_or([0; 8], |k| k.bits_where(&|m| m == WATER));
+        match self.was(b) {
             Some(was) => std::array::from_fn(|z| now[z] & !was.changed[z] | was.wet[z]),
             None => now,
         }
+    }
+
+    /// May there be water in brick row `by` of column `c`? Asked of the
+    /// chunk, and of the ones beside it whose cells may be the column's.
+    pub(crate) fn may_be_wet(&mut self, c: Column, by: i32) -> bool {
+        let n = BRICKS_PER_AXIS;
+        let at = IVec3::new(c.0.div_euclid(n), by.div_euclid(n), c.1.div_euclid(n));
+        let (x, z) = (c.0.rem_euclid(n), c.1.rem_euclid(n));
+        let beside = [(x == 0, IVec3::NEG_X), (x == n - 1, IVec3::X), (z == 0, IVec3::NEG_Z), (z == n - 1, IVec3::Z)];
+        self.chunk_wet(at) || beside.into_iter().any(|(edge, d)| edge && self.chunk_wet(at + d))
+    }
+
+    fn chunk_wet(&mut self, c: IVec3) -> bool {
+        let now = match self.chunk(c) {
+            Land::Loaded(chunk) => match self.chunks[Self::place(c)].wet {
+                Some(wet) => wet,
+                None => *self.chunks[Self::place(c)].wet.insert(chunk.kinds().any(super::water_brick)),
+            },
+            Land::Open(chunk) => super::water_brick(chunk.brick(0)),
+            Land::Shut(_) | Land::Sky | Land::Rock | Land::Unknown => false,
+        };
+        now || self.before.is_some_and(|w| w.wet.contains(&c))
+    }
+
+    /// The brick rows loaded in a column: from, to.
+    pub(crate) fn rows(&mut self, c: Column) -> Option<(i32, i32)> {
+        let n = BRICKS_PER_AXIS;
+        let (x, z) = (c.0.div_euclid(n), c.1.div_euclid(n));
+        let world = self.world;
+        *self.rows.entry((x, z)).or_insert_with(|| {
+            let mut loaded = (-64..=64).filter(|&y| world.chunk(IVec3::new(x, y, z)).is_some());
+            let lo = loaded.next()?;
+            Some((lo * n, (loaded.next_back().unwrap_or(lo) + 1) * n))
+        })
     }
 
     pub(crate) fn world(&self) -> &'a World {
         self.world
     }
 
+    fn place(c: IVec3) -> usize {
+        ((c.x & 3) | (c.z & 3) << 2 | (c.y & 31) << 4) as usize
+    }
+
     fn chunk(&mut self, c: IVec3) -> Land<'a> {
-        if self.chunk.0 != c {
+        let kept = &mut self.chunks[Self::place(c)];
+        if kept.at != c {
             let land = match self.world.chunk(c) {
-                Some(chunk) => Land::Loaded(chunk),
+                Some(chunk) => match chunk.brick(0) {
+                    Brick::Empty if chunk.is_collapsed() => Land::Open(chunk),
+                    Brick::Uniform(m) if chunk.is_collapsed() => {
+                        if blocks_ray(*m) {
+                            Land::Shut(chunk)
+                        } else {
+                            Land::Open(chunk)
+                        }
+                    }
+                    _ => Land::Loaded(chunk),
+                },
                 None if self.world.open_sky(c * BRICKS_PER_AXIS) => Land::Sky,
                 None if self.world.underground(c * BRICKS_PER_AXIS) => Land::Rock,
                 None => Land::Unknown,
             };
-            self.chunk = (c, land);
+            *kept = Kept { at: c, land, wet: None };
         }
-        self.chunk.1
+        kept.land
     }
 
-    /// The brick, unless nothing is known about it.
-    fn see(&mut self, b: IVec3) -> Option<&Seen> {
-        static FREE: Seen = Seen { at: IVec3::MIN, closed: [0; 8], cut: None, loaded: true };
-        static FULL: Seen = Seen { at: IVec3::MIN, closed: [u64::MAX; 8], cut: None, loaded: true };
-        static SKY: Seen = Seen { at: IVec3::MIN, closed: [0; 8], cut: None, loaded: false };
-        let slot = ((b.x & 3) | (b.z & 3) << 2 | (b.y & 3) << 4) as usize;
-        if self.seen[slot].as_ref().is_some_and(|s| s.at == b) {
-            return self.seen[slot].as_ref();
+    fn slot(b: IVec3) -> usize {
+        ((b.x & 7) | (b.z & 7) << 3 | (b.y & 3) << 6) as usize
+    }
+
+    /// The brick as its column finds it.
+    fn see(&mut self, b: IVec3) -> &Seen {
+        let slot = Self::slot(b);
+        if self.seen[slot].at == b {
+            return &self.seen[slot];
         }
-        let was = self.before.get(&b).copied();
-        let brick = match self.chunk(b.div_euclid(IVec3::splat(BRICKS_PER_AXIS))) {
-            Land::Loaded(chunk) => {
-                let l = b.rem_euclid(IVec3::splat(BRICKS_PER_AXIS));
-                Some(chunk.brick((l.x + l.y * BRICKS_PER_AXIS + l.z * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize))
-            }
-            Land::Sky => None,
-            Land::Rock => return Some(&FULL),
-            Land::Unknown => return None,
+        let was = self.was(b);
+        let Some(brick) = self.brick(b) else {
+            return match self.chunk(b.div_euclid(IVec3::splat(BRICKS_PER_AXIS))) {
+                Land::Sky => &Seen::SKY,
+                Land::Rock => &Seen::FULL,
+                _ => &Seen::UNKNOWN,
+            };
         };
-        // (only what is worth it is kept)
         let bits = match (brick, was) {
-            (None, None) => return Some(&SKY),
-            (Some(Brick::Empty), None) => return Some(&FREE),
-            (Some(Brick::Uniform(m)), None) => return Some(if blocks_ray(*m) { &FULL } else { &FREE }),
-            (Some(brick), None) => brick.bits_where(&blocks_ray),
+            (Brick::Empty, None) => return &Seen::FREE,
+            (Brick::Uniform(m), None) => return if blocks_ray(*m) { &Seen::FULL } else { &Seen::FREE },
+            (brick, None) => brick.bits_where(&blocks_ray),
             (brick, Some(was)) => {
-                let bits = brick.map_or([0; 8], |b| b.bits_where(&blocks_ray));
+                let bits = brick.bits_where(&blocks_ray);
                 std::array::from_fn(|z| bits[z] & !was.changed[z] | was.solid[z])
             }
         };
-        let cut = cut_off(&bits);
         let mut closed = bits;
-        for side in cut.iter().flatten() {
-            (0..8).for_each(|z| closed[z] |= side[z]);
+        let cut = cut_off(&bits);
+        if let Some(cut) = &cut {
+            if self.cuts.is_empty() {
+                self.cuts = vec![[[0; 8]; 4]; BRICKS].into();
+            }
+            self.cuts[slot] = *cut;
+            for side in cut {
+                (0..8).for_each(|z| closed[z] |= side[z]);
+            }
         }
-        self.seen[slot] = Some(Seen { at: b, closed, cut, loaded: brick.is_some() });
-        self.seen[slot].as_ref()
+        self.seen[slot] = Seen::of(b, closed, cut.is_some());
+        &self.seen[slot]
     }
 
-    fn rock(&mut self, b: IVec3) -> Rock {
-        match self.see(b) {
-            None => Rock::Unknown,
-            Some(s) if s.loaded => Rock::Bits(s.closed),
-            Some(_) => Rock::Sky,
-        }
+    /// The cells of brick `b` cut off on its side `k`.
+    fn cut(&mut self, b: IVec3, k: usize) -> Option<[u64; 8]> {
+        (self.see(b).cut).then(|| self.cuts[Self::slot(b)][k]).filter(|c| *c != [0; 8])
     }
 
     /// The open cells of the bricks round `b` that belong to its column: the
     /// side and the cells there.
-    pub(crate) fn strips(&mut self, b: IVec3) -> impl Iterator<Item = (IVec3, [u64; 8])> {
+    pub(crate) fn strips(&mut self, b: IVec3) -> impl Iterator<Item = (IVec3, [u64; 8])> + use<> {
         std::array::from_fn::<_, 4, _>(|k| {
             let (x, z) = beside((b.x, b.z), SIDES[k]);
             let next = IVec3::new(x, b.y, z);
             // it is the far side of theirs that faces this one
-            self.see(next).and_then(|s| s.cut).map(|c| (next, c[k ^ 1])).filter(|c| c.1 != [0; 8])
+            self.cut(next, k ^ 1).map(|c| (next, c))
         })
         .into_iter()
         .flatten()
     }
 
     /// The open cells of brick `b`, by the column they belong to.
-    pub(crate) fn shares(&mut self, b: IVec3) -> impl Iterator<Item = (Column, [u64; 8])> {
+    pub(crate) fn shares(&mut self, b: IVec3) -> impl Iterator<Item = (Column, [u64; 8])> + use<> {
         let own = Some(((b.x, b.z), self.free(b)));
-        let cut = self.see(b).and_then(|s| s.cut).unwrap_or_default();
-        std::iter::once(own).chain((0..4).map(move |k| Some((beside((b.x, b.z), SIDES[k]), cut[k])).filter(|c| c.1 != [0; 8]))).flatten()
+        let cut: [_; 4] = std::array::from_fn(|k| self.cut(b, k).map(|c| (beside((b.x, b.z), SIDES[k]), c)));
+        std::iter::once(own).chain(cut).flatten()
     }
 
     /// The open cells of brick `b` for its own column.
     pub(crate) fn free(&mut self, b: IVec3) -> [u64; 8] {
-        self.see(b).map_or([0; 8], |s| s.closed.map(|w| !w))
+        self.see(b).closed.map(|w| !w)
     }
 
     /// Is there land loaded in this column at layer `y`, or sky over it?
     pub(crate) fn known(&mut self, c: Column, y: i32) -> bool {
-        !matches!(self.rock(IVec3::new(c.0, y.div_euclid(BRICK), c.1)), Rock::Unknown)
+        self.see(IVec3::new(c.0, y.div_euclid(BRICK), c.1)).kind != Kind::Unknown
     }
 
     /// Open cells of layer `y`; None above all loaded land.
     fn open(&mut self, c: Column, y: i32) -> Option<u32> {
-        match self.rock(IVec3::new(c.0, y.div_euclid(BRICK), c.1)) {
-            Rock::Bits(bits) => {
-                let shift = 8 * y.rem_euclid(BRICK);
-                let of = |bits: &[u64; 8]| bits.iter().map(|w| (w >> shift & 0xFF).count_ones()).sum::<u32>();
-                let own = 64 - of(&bits);
-                if own < OPEN {
-                    return Some(own);
-                }
-                Some(own + self.strips(IVec3::new(c.0, y.div_euclid(BRICK), c.1)).map(|s| of(&s.1)).sum::<u32>())
-            }
-            Rock::Sky => None,
-            Rock::Unknown => Some(0),
+        let b = IVec3::new(c.0, y.div_euclid(BRICK), c.1);
+        let s = self.see(b);
+        if s.kind == Kind::Sky {
+            return None;
         }
+        let row = y.rem_euclid(BRICK);
+        let own = u32::from(s.room[row as usize]);
+        if own < OPEN {
+            return Some(own);
+        }
+        let of = |bits: &[u64; 8]| bits.iter().map(|w| (w >> (8 * row) & 0xFF).count_ones()).sum::<u32>();
+        Some(own + self.strips(b).map(|s| of(&s.1)).sum::<u32>())
+    }
+
+    /// The bricks from row `by` on, up or down, that are like it: the rest
+    /// of a chunk that is all air.
+    fn run(&mut self, c: Column, by: i32, up: bool) -> i32 {
+        let n = BRICKS_PER_AXIS;
+        let l = by.rem_euclid(n);
+        match self.chunk(IVec3::new(c.0.div_euclid(n), by.div_euclid(n), c.1.div_euclid(n))) {
+            Land::Open(_) if self.before.is_none() => {
+                if up {
+                    n - l
+                } else {
+                    l + 1
+                }
+            }
+            _ => 1,
+        }
+    }
+
+    /// Read ahead, on all cores: the first span at or over each of these
+    /// layers ([`Net::fill`] looks no further than `up` for one).
+    ///
+    /// [`Net::fill`]: super::net::Net::fill
+    pub(crate) fn learn(&mut self, at: &[(Column, i32)], up: i32) {
+        let world = self.world;
+        let read = |ground: &mut Ground, &(c, y): &(Column, i32)| {
+            let span = (y..y + up).find_map(|k| ground.span(c, k))?;
+            Some((c, (span, ground.natural_water(c, span))))
+        };
+        for (c, span) in survey(|| Ground::new(world), at, read).into_iter().flatten() {
+            self.learnt.entry(c).or_default().push(span);
+        }
+    }
+
+    /// The layer over the natural water in a span of column `c`, and how much
+    /// it is.
+    pub(crate) fn natural_water(&mut self, c: Column, span: Span) -> Natural {
+        if let Some((_, water)) = self.learnt.get(&c).and_then(|all| all.iter().find(|s| s.0 == span)) {
+            return *water;
+        }
+        let mut found = None;
+        let mut units = 0;
+        let mut by = span.lo.div_euclid(BRICK);
+        while by * BRICK < span.hi {
+            let at = IVec3::new(c.0, by, c.1);
+            if self.brick(at).is_none() {
+                return found;
+            }
+            let cells = self.wet_cells(at);
+            for y in (by * BRICK).max(span.lo)..(by * BRICK + BRICK).min(span.hi) {
+                let cells = cells[(y - by * BRICK) as usize];
+                if cells > 0 {
+                    units += cells * PART;
+                    found = Some((y + 1, units));
+                } else if found.is_some() || y > span.lo + BRICK {
+                    return found;
+                }
+            }
+            by += 1;
+        }
+        found
+    }
+
+    /// Cells of water of brick `b`'s column in each layer of it.
+    fn wet_cells(&mut self, b: IVec3) -> [i32; 8] {
+        let mut out = [0; 8];
+        let mut add = |wet: [u64; 8], free: [u64; 8]| {
+            for (w, f) in wet.into_iter().zip(free).filter(|(w, _)| *w != 0) {
+                out.iter_mut().zip((w & f).to_le_bytes()).for_each(|(n, row)| *n += row.count_ones() as i32);
+            }
+        };
+        add(self.wet(b), self.free(b));
+        for (b, free) in self.strips(b) {
+            add(self.wet(b), free);
+        }
+        out
+    }
+
+    /// The layers of column `c` with water in them, from the bottom up, and
+    /// how much.
+    pub(crate) fn wet_layers(&mut self, c: Column) -> Vec<(i32, i64)> {
+        let mut out = vec![];
+        let Some((mut by, top)) = self.rows(c) else { return out };
+        while by < top {
+            if !self.may_be_wet(c, by) {
+                by += BRICKS_PER_AXIS - by.rem_euclid(BRICKS_PER_AXIS);
+                continue;
+            }
+            let cells = self.wet_cells(IVec3::new(c.0, by, c.1));
+            out.extend((by * BRICK..).zip(cells).filter(|(_, n)| *n > 0).map(|(y, n)| (y, i64::from(n) * i64::from(PART))));
+            by += 1;
+        }
+        out
+    }
+
+    /// The bricks of column `c` that show water, and the layers they do in,
+    /// a bit each.
+    pub(crate) fn wet_bricks(&mut self, c: Column) -> Vec<(IVec3, u8)> {
+        let mut out = vec![];
+        let Some((mut by, top)) = self.rows(c) else { return out };
+        while by < top {
+            if !self.may_be_wet(c, by) {
+                by += BRICKS_PER_AXIS - by.rem_euclid(BRICKS_PER_AXIS);
+                continue;
+            }
+            let b = IVec3::new(c.0, by, c.1);
+            if self.brick(b).is_some_and(super::water_brick) {
+                out.push((b, layers_with(&self.wet(b))));
+            }
+            by += 1;
+        }
+        out
+    }
+
+    /// The lowest layer from `lo` to `hi` in which column `c` shows water.
+    pub(crate) fn first_water(&mut self, c: Column, lo: i32, hi: i32) -> Option<i32> {
+        (lo.div_euclid(BRICK)..=hi.div_euclid(BRICK)).find_map(|by| {
+            let b = IVec3::new(c.0, by, c.1);
+            self.brick(b).filter(|k| super::water_brick(k))?;
+            let wet = layers_with(&self.wet(b));
+            (lo.max(by * BRICK)..=hi.min(by * BRICK + BRICK - 1)).find(|y| wet >> (y - by * BRICK) & 1 != 0)
+        })
     }
 
     /// The span of column `c` that holds layer `y`.
     pub(crate) fn span(&mut self, c: Column, y: i32) -> Option<Span> {
-        let mut lo = y;
-        match self.open(c, y) {
-            Some(n) if n < OPEN => return None,
-            _ => {}
+        if let Some((span, _)) = self.learnt.get(&c).and_then(|all| all.iter().find(|s| s.0.lo <= y && y < s.0.hi)) {
+            return Some(*span);
         }
-        while self.open(c, lo - 1).is_none_or(|n| n >= OPEN) {
-            lo -= if lo.rem_euclid(BRICK) == 0 && self.empty(c, lo - 1) { BRICK } else { 1 };
+        let brick = |y: i32| IVec3::new(c.0, y.div_euclid(BRICK), c.1);
+        let here = self.see(brick(y));
+        if here.open >> y.rem_euclid(BRICK) & 1 == 0 {
+            return None;
+        }
+        // down to the first layer that is not open, then up
+        let mut lo = y;
+        loop {
+            let b = brick(lo - 1);
+            let s = self.see(b);
+            let shut = !s.open & (u8::MAX >> (BRICK - 1 - (lo - 1).rem_euclid(BRICK)));
+            if shut != 0 {
+                lo = b.y * BRICK + BRICK - shut.leading_zeros() as i32;
+                break;
+            }
+            let run = if s.kind == Kind::Free { self.run(c, b.y, false) } else { 1 };
+            lo = (b.y + 1 - run) * BRICK;
         }
         let mut hi = y + 1;
         loop {
-            match self.open(c, hi) {
-                None => {
-                    hi = SKY;
-                    break;
-                }
-                Some(n) if n < OPEN => break,
-                Some(_) if hi.rem_euclid(BRICK) == 0 && self.empty(c, hi) => hi += BRICK,
-                Some(_) => hi += 1,
+            let b = brick(hi);
+            let s = self.see(b);
+            if s.kind == Kind::Sky {
+                hi = SKY;
+                break;
             }
+            let shut = !s.open & (u8::MAX << hi.rem_euclid(BRICK));
+            if shut != 0 {
+                hi = b.y * BRICK + shut.trailing_zeros() as i32;
+                break;
+            }
+            let run = if s.kind == Kind::Free { self.run(c, b.y, true) } else { 1 };
+            hi = (b.y + run) * BRICK;
         }
         let (mut area, mut open) = (0, 0);
         let end = hi.min(lo + FOOT);
@@ -375,10 +686,6 @@ impl<'a> Ground<'a> {
             open += n;
         }
         Some(Span { lo, hi, area, floor: end as f32 - open as f32 / area as f32 })
-    }
-
-    fn empty(&mut self, c: Column, y: i32) -> bool {
-        matches!(self.rock(IVec3::new(c.0, y.div_euclid(BRICK), c.1)), Rock::Bits(b) if b == [0; 8])
     }
 
     /// How narrow water rising from layer `lo` of the span to layer `hi`
@@ -398,9 +705,9 @@ impl<'a> Ground<'a> {
 
     /// Room for water to fall through the hole in the ground at layer `y`
     /// of column `c`: its open cells there to a lane of the edge it pours
-    /// over. Infinite where there is no hole but open air.
+    /// over. Infinite where there is no hole but open air: it goes on for
+    /// [`LARGEST`] columns.
     pub(crate) fn hole(&mut self, c: Column, y: i32) -> f32 {
-        const LARGEST: usize = 64;
         let mut at = vec![c];
         let (mut area, mut edge) = (0, 0);
         let mut i = 0;
@@ -428,13 +735,8 @@ impl<'a> Ground<'a> {
     /// column on its high side along `axis`: a byte a layer.
     fn closed(&mut self, c: Column, axis: usize, by: i32) -> u64 {
         let d = beside(c, (axis, 1));
-        let bits = |r: Rock| match r {
-            Rock::Bits(b) => b,
-            Rock::Sky => [0; 8],
-            Rock::Unknown => [u64::MAX; 8],
-        };
-        let a = bits(self.rock(IVec3::new(c.0, by, c.1)));
-        let b = bits(self.rock(IVec3::new(d.0, by, d.1)));
+        let a = self.see(IVec3::new(c.0, by, c.1)).closed;
+        let b = self.see(IVec3::new(d.0, by, d.1)).closed;
         if axis == 1 {
             return a[4] | a[5] | a[6] | a[7] | b[0] | b[1] | b[2] | b[3];
         }

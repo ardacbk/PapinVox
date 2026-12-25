@@ -202,6 +202,8 @@ fn submerged_loose_embers_char_in_the_body_frame() {
     let mut s = Sim::new(w);
     let b = VoxelBody::from_world_cells(0, &[(IVec3::splat(64), ids::EMBER)]);
     s.spawn_body(b);
+    // (the water finds it at the end of the first tick)
+    s.step();
     s.step();
     assert_eq!(s.bodies[0].get(IVec3::ZERO), ids::CHAR);
     assert_eq!(s.fire.steam.len(), 1);

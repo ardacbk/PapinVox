@@ -51,19 +51,39 @@ pub(crate) fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 /// 2D value noise in 0..=1, smooth-interpolated.
 pub fn value_noise(seed: u32, x: f32, y: f32) -> f32 {
-    let xi = x.floor() as i32;
-    let yi = y.floor() as i32;
-    let fx = x - xi as f32;
-    let fy = y - yi as f32;
-    let sx = fx * fx * (3.0 - 2.0 * fx);
-    let sy = fy * fy * (3.0 - 2.0 * fy);
-    let a = unit(hash2(seed, xi, yi));
-    let b = unit(hash2(seed, xi + 1, yi));
-    let c = unit(hash2(seed, xi, yi + 1));
-    let d = unit(hash2(seed, xi + 1, yi + 1));
-    let ab = a + (b - a) * sx;
-    let cd = c + (d - c) * sx;
-    ab + (cd - ab) * sy
+    NoiseWalk::new(seed).at(x, y)
+}
+
+/// [`value_noise`] at many places close to each other: the square of its
+/// lattice met last is kept.
+pub(crate) struct NoiseWalk {
+    seed: u32,
+    square: Option<(i32, i32)>,
+    corners: [f32; 4],
+}
+
+impl NoiseWalk {
+    pub fn new(seed: u32) -> Self {
+        Self { seed, square: None, corners: [0.0; 4] }
+    }
+
+    #[inline]
+    pub fn at(&mut self, x: f32, y: f32) -> f32 {
+        let xi = x.floor() as i32;
+        let yi = y.floor() as i32;
+        if self.square != Some((xi, yi)) {
+            self.square = Some((xi, yi));
+            self.corners = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| unit(hash2(self.seed, xi + dx, yi + dy)));
+        }
+        let fx = x - xi as f32;
+        let fy = y - yi as f32;
+        let sx = fx * fx * (3.0 - 2.0 * fx);
+        let sy = fy * fy * (3.0 - 2.0 * fy);
+        let [a, b, c, d] = self.corners;
+        let ab = a + (b - a) * sx;
+        let cd = c + (d - c) * sx;
+        ab + (cd - ab) * sy
+    }
 }
 
 /// 3D value noise in 0..=1, smooth-interpolated (caves, veins, clouds).
@@ -89,4 +109,22 @@ pub fn fbm(seed: u32, x: f32, y: f32, octaves: u32) -> f32 {
         freq *= 2.0;
     }
     sum / norm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A walk that keeps the square it is in finds the same as one that
+    /// begins anew at every place, to the bit.
+    #[test]
+    fn a_walk_over_the_noise_is_the_noise() {
+        let mut rng = Rng::new(3);
+        let mut walk = NoiseWalk::new(77);
+        let (mut x, mut y) = (-6.0, 4.0);
+        for _ in 0..20_000 {
+            (x, y) = (x + rng.f32() - 0.45, y + rng.f32() - 0.55);
+            assert_eq!(walk.at(x, y).to_bits(), value_noise(77, x, y).to_bits(), "at {x} {y}");
+        }
+    }
 }

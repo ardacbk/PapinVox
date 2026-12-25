@@ -259,6 +259,8 @@ fn pump_aims_at_the_floor_then_at_the_rising_surface_and_survives_a_save() {
     let (bottom, drain, first) = pump(&mut e);
     assert!(!drain && first > 0);
     assert_eq!(bottom.y, 5 * papinvox_core::RES);
+    // (what a pulse pours stands there for the tick after it)
+    e.step(&mut ());
     let (surface, _, second) = pump(&mut e);
     assert!(surface.y > bottom.y);
     assert_eq!(e.sim.water.total(), first + second);

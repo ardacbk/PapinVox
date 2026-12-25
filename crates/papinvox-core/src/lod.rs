@@ -12,7 +12,7 @@
 //! Coarse levels are only drawn: nothing simulates on them, saves leave them
 //! out, and changes of the fine world reach them through [`Lod::update`].
 
-use crate::gen::par_map_with_workers;
+use crate::crew::map;
 use crate::material::{blocks_ray, ids, is_falling, is_foliage, is_water, FIRST_CUSTOM};
 use crate::raycast::{GpuGrid, Upload};
 use crate::world::{Brick, Chunk, MaterialId, World, AIR, BRICK, BRICKS_PER_AXIS, CELLS_PER_BRICK, CHUNK};
@@ -168,13 +168,28 @@ pub struct LevelSpec {
 
 /// A level's GPU form. Its box ends a little over the highest cells (the
 /// window's own top is a bound, often far above them): rays above the land
-/// leave it at once instead of crossing empty groups.
+/// leave it at once instead of crossing empty groups. What is built higher
+/// later makes it grow ([`Level::grow`]).
 fn level_grid(world: &World, spec: &LevelSpec) -> GpuGrid {
-    let top = world.chunk_coords().map(|c| (c.y + 1) * CHUNK).max().unwrap_or(0);
+    grid_up_to(world, spec, top_of(world) + 2 * CHUNK)
+}
+
+/// The end of the highest chunk there is of a level's land, in its cells.
+fn top_of(world: &World) -> i32 {
+    world.chunk_coords().map(|c| (c.y + 1) * CHUNK).max().unwrap_or(0)
+}
+
+/// The GPU form of a level's window up to the height `top` (its cells).
+fn grid_up_to(world: &World, spec: &LevelSpec, top: i32) -> GpuGrid {
     let mut dims = spec.dims;
-    dims.y = (align_up(IVec3::splat(top + 2 * CHUNK)).y - spec.origin.y).clamp(ALIGN, spec.dims.y);
+    dims.y = (align_up(IVec3::splat(top)).y - spec.origin.y).clamp(ALIGN, spec.dims.y);
     GpuGrid::from_world(world, spec.origin / BRICK, dims / BRICK)
 }
+
+/// A level that has to grow gets this much room over what was built, fine
+/// cells (8 m): a tower goes up through it for a while before the level is
+/// laid out again.
+const GROWTH: i32 = 80 * crate::RES;
 
 impl LevelSpec {
     fn end(&self) -> IVec3 {
@@ -187,6 +202,31 @@ pub struct Level {
     pub spec: LevelSpec,
     pub world: World,
     pub grid: GpuGrid,
+}
+
+impl Level {
+    /// Make room for the bricks `changed` (global, of this level) that were
+    /// built over its box, if there are any. True when it grew: its grid is
+    /// another one then.
+    fn grow(&mut self, changed: &[IVec3]) -> bool {
+        let end = self.grid.origin_brick.y + self.grid.dims.y;
+        let built = |b: &&IVec3| b.y >= end && self.world.brick(**b).is_some_and(|b| *b != Brick::Empty);
+        let Some(high) = changed.iter().filter(built).map(|b| b.y + 1).max() else { return false };
+        let top = align_up(IVec3::splat(high * BRICK + (GROWTH >> self.spec.shift))).y;
+        self.spec.dims.y = self.spec.dims.y.max(top - self.spec.origin.y);
+        self.grid = grid_up_to(&self.world, &self.spec, top);
+        true
+    }
+}
+
+/// What came of an edit in the levels ([`Lod::update`]).
+#[derive(Default)]
+pub struct LodUpdate {
+    /// The GPU uploads, by level.
+    pub uploads: Vec<(usize, Upload)>,
+    /// Something was built higher than a level went, and it grew: all of
+    /// them are to be sent anew, and the uploads say nothing then.
+    pub grown: bool,
 }
 
 /// The coarse levels of a world, finest first.
@@ -419,7 +459,6 @@ fn build_level(
     home: IVec3,
     spec: LevelSpec,
     far: Option<&dyn FarTerrain>,
-    workers: usize,
     old: Option<(LevelSpec, World)>,
 ) -> World {
     let c0 = spec.origin.div_euclid(IVec3::splat(CHUNK));
@@ -461,7 +500,7 @@ fn build_level(
         world.chunks.retain(|c, _| rows(c0, c1, c.x, c.z).is_some());
         (spec.origin.div_euclid(IVec3::splat(CHUNK)), spec.end().div_euclid(IVec3::splat(CHUNK)), world)
     });
-    let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
+    let parts = map(&cols, |&(cx, cz)| {
         let mut out = vec![];
         let Some(ys) = rows(c0, c1, cx, cz) else { return out };
         let (y0, y1) = (ys.start, ys.end);
@@ -514,15 +553,7 @@ fn build_level(
 /// holds (most of them when the eye moved a few metres): only the rest are
 /// generated.
 /// None when nothing of the landscape is in it.
-pub fn near_level(
-    fine: IVec3,
-    far: &dyn FarTerrain,
-    centre: IVec2,
-    half: i32,
-    workers: usize,
-    edits: Option<&World>,
-    old: Option<(LevelSpec, World)>,
-) -> Option<Level> {
+pub fn near_level(fine: IVec3, far: &dyn FarTerrain, centre: IVec2, half: i32, edits: Option<&World>, old: Option<(LevelSpec, World)>) -> Option<Level> {
     let lo = align_down(IVec3::new(centre.x - half, 0, centre.y - half));
     let hi = align_up(IVec3::new(centre.x + half, 0, centre.y + half));
     let built = edits.and_then(|e| e.chunk_coords().map(|c| c.y + 1).max()).unwrap_or(0);
@@ -551,7 +582,7 @@ pub fn near_level(
     }
     // and so is the rock round a cave
     let ring: Vec<(i32, i32)> = (c0.z - 1..=c1.z).flat_map(|z| (c0.x - 1..=c1.x).map(move |x| (x, z))).collect();
-    let hollows = par_map_with_workers(&ring, workers, |&(x, z)| far.hollow(x, z));
+    let hollows = map(&ring, |&(x, z)| far.hollow(x, z));
     for (&(x, z), low) in ring.iter().zip(hollows) {
         let Some(low) = low else { continue };
         for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
@@ -560,7 +591,7 @@ pub fn near_level(
         }
     }
     let lent = old.as_ref().map(|(spec, w)| (spec.origin.div_euclid(IVec3::splat(CHUNK)), spec.end().div_euclid(IVec3::splat(CHUNK)), w));
-    let parts = par_map_with_workers(&cols, workers, |&(cx, cz)| {
+    let parts = map(&cols, |&(cx, cz)| {
         // chunk row `base + i` in slot i
         let home_col = in_home(cx, cz);
         let need = dug.get(&(cx, cz)).map(|&y| y.max(base));
@@ -607,7 +638,7 @@ pub fn near_level(
     });
     // thousands of chunks are freed on another thread
     if let Some(old) = old {
-        std::thread::spawn(move || drop(old));
+        crate::crew::discard(old);
     }
     let bottom = parts.iter().filter(|p| !p.1.is_empty()).map(|p| p.0).min()?;
     let ceiling = parts.iter().flat_map(|p| &p.1).map(|(c, _)| c.y + 1).max().unwrap_or(0);
@@ -626,35 +657,23 @@ impl Lod {
     /// Build the levels `specs` (from [`plan`]) over the fine world (`fine`
     /// cells from the origin).
     pub fn build(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>) -> Self {
-        Self::build_with_workers(fine_world, fine, specs, far, std::thread::available_parallelism().map_or(1, usize::from))
+        Self::build_lending(fine_world, fine, specs, far, vec![])
     }
 
-    /// Bound generation concurrency when the simulation and renderer are running.
-    pub fn build_with_workers(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>, workers: usize) -> Self {
-        Self::build_lending(fine_world, fine, specs, far, workers, vec![])
-    }
-
-    /// [`Self::build_with_workers`], taking from `old` (the cells of
+    /// [`Self::build`], taking from `old` (the cells of
     /// earlier levels over the same land, kept up to date with the fine
     /// world: [`Self::take_cells`]) every chunk column it holds whole: when
     /// the eye moved, most of each window. What a level does not take is
     /// freed before it is built, so that the old land and the new are never
     /// both in memory.
-    pub fn build_lending(
-        fine_world: &World,
-        fine: IVec3,
-        specs: &[LevelSpec],
-        far: Option<&dyn FarTerrain>,
-        workers: usize,
-        mut old: Vec<(LevelSpec, World)>,
-    ) -> Self {
+    pub fn build_lending(fine_world: &World, fine: IVec3, specs: &[LevelSpec], far: Option<&dyn FarTerrain>, mut old: Vec<(LevelSpec, World)>) -> Self {
         let mut levels: Vec<Level> = vec![];
         let mut home = fine;
         for spec in specs {
             let old = old.iter().position(|(s, _)| s.shift == spec.shift).map(|i| old.swap_remove(i));
             let world = match levels.last() {
-                None => build_level(fine_world, IVec3::ZERO, fine, home, *spec, far, workers, old),
-                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), home, *spec, far, workers, old),
+                None => build_level(fine_world, IVec3::ZERO, fine, home, *spec, far, old),
+                Some(p) => build_level(&p.world, p.spec.origin, p.spec.end(), home, *spec, far, old),
             };
             home = align_up((home + IVec3::ONE) / 2);
             let grid = level_grid(&world, spec);
@@ -679,26 +698,16 @@ impl Lod {
     /// The levels of these windows and their cells (as built before: see
     /// [`crate::cache`]), their GPU forms made on all cores.
     pub fn from_levels(levels: Vec<(LevelSpec, World)>) -> Self {
-        let levels = std::thread::scope(|s| {
-            let handles: Vec<_> = levels
-                .into_iter()
-                .map(|(spec, world)| {
-                    s.spawn(move || {
-                        let grid = level_grid(&world, &spec);
-                        Level { spec, world, grid }
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().expect("level grid")).collect()
-        });
+        let grids = map(&levels, |(spec, world)| level_grid(world, spec));
+        let levels = levels.into_iter().zip(grids).map(|((spec, world), grid)| Level { spec, world, grid }).collect();
         Self { levels }
     }
 
     /// Bring the levels up to date after the fine bricks `dirty` (global)
     /// changed: each coarse brick over a changed one is made again, level by
-    /// level, while something still changes. Returns the GPU uploads, by level.
-    pub fn update(&mut self, fine_world: &World, dirty: &[IVec3]) -> Vec<(usize, Upload)> {
-        let mut out = vec![];
+    /// level, while something still changes.
+    pub fn update(&mut self, fine_world: &World, dirty: &[IVec3]) -> LodUpdate {
+        let mut out = LodUpdate::default();
         let mut changed: Vec<IVec3> = dirty.to_vec();
         for i in 0..self.levels.len() {
             let mut parents: Vec<IVec3> = changed.iter().map(|b| b.div_euclid(IVec3::splat(2))).collect();
@@ -716,7 +725,11 @@ impl Lod {
             if next.is_empty() {
                 break;
             }
-            out.push((i, level.grid.update(&level.world, &next)));
+            if level.grow(&next) {
+                out.grown = true;
+            } else {
+                out.uploads.push((i, level.grid.update(&level.world, &next)));
+            }
             changed = next;
         }
         out
@@ -786,14 +799,45 @@ mod tests {
         let (_, changes) = w.apply_edit(1, crate::world::EditShape::Box { min: IVec3::new(16, 8, 16), max: IVec3::new(32, 20, 32) }, AIR);
         assert!(!changes.bricks.is_empty());
         let dirty = w.drain_dirty_bricks();
-        let ups = lod.update(&w, &dirty);
-        assert!(!ups.is_empty() && ups[0].0 == 0);
+        let done = lod.update(&w, &dirty);
+        assert!(!done.grown && !done.uploads.is_empty() && done.uploads[0].0 == 0);
         assert_eq!(lod.levels[0].world.material(IVec3::new(10, 6, 10)), AIR);
         assert_eq!(lod.levels[0].world.material(IVec3::new(4, 6, 4)), DIRT);
         // the same as building it again
-        let again = Lod::build_with_workers(&w, fine, &specs, None, 1);
+        let again = crate::crew::work(crate::crew::Background::Coarse, || Lod::build(&w, fine, &specs, None));
         for (a, b) in lod.levels.iter().zip(&again.levels) {
             assert_eq!(a.world.content_hash(), b.world.content_hash(), "level {}", a.spec.shift);
+        }
+    }
+
+    /// A level's box ends a little over the land it was built with, and its
+    /// window at the top of the world: what is built higher is drawn too.
+    #[test]
+    fn a_tower_built_over_the_levels_shows_in_all_of_them() {
+        let mut w = slab_world(20);
+        let specs = [1, 2].map(|shift| LevelSpec { shift, origin: IVec3::ZERO, dims: IVec3::splat(64) });
+        let mut lod = Lod::build(&w, IVec3::new(64, 128, 64), &specs, None);
+        let mut grown = 0;
+        let high = 128 + 2 * GROWTH;
+        for y in (20..high).step_by(16) {
+            let (min, max) = (IVec3::new(24, y, 24), IVec3::new(40, y + 16, 40));
+            w.fill_box(min, max, STONE);
+            let (lo, hi) = (min / BRICK, (max - 1) / BRICK);
+            let dirty: Vec<IVec3> = (lo.y..=hi.y).flat_map(|y| (lo.x..=hi.x).flat_map(move |x| (lo.z..=hi.z).map(move |z| IVec3::new(x, y, z)))).collect();
+            grown += i32::from(lod.update(&w, &dirty).grown);
+            for l in &lod.levels {
+                // (looked at from the side)
+                let s = l.spec.shift;
+                let eye = glam::Vec3::new(-10., ((y + 8) >> s) as f32 + 0.5, (32 >> s) as f32 + 0.5);
+                let hit = l.grid.raycast(eye, glam::Vec3::X, 1000).hit();
+                assert_eq!(hit.map(|h| h.cell.x), Some(24 >> s), "level {s}, {y} cells up");
+            }
+        }
+        assert!((1..=4).contains(&grown), "laid out {grown} times");
+        // the box still ends not far over the top
+        for l in &lod.levels {
+            let over = (l.grid.origin_brick.y + l.grid.dims.y) * BRICK - (high >> l.spec.shift);
+            assert!((0..=(GROWTH >> l.spec.shift) + 2 * ALIGN).contains(&over), "level {}: {over} cells of air", l.spec.shift);
         }
     }
 
@@ -897,7 +941,7 @@ mod tests {
         let old = Lod::build(&fine_world, fine, &plan_at(fine, far.map(|f| (f, reach)), a), far);
         let specs = plan_at(fine, far.map(|f| (f, reach)), b);
         let fresh = Lod::build(&fine_world, fine, &specs, far);
-        let lent = Lod::build_lending(&fine_world, fine, &specs, far, 8, old.cells());
+        let lent = Lod::build_lending(&fine_world, fine, &specs, far, old.cells());
         for (k, (f, l)) in fresh.levels.iter().zip(&lent.levels).enumerate() {
             assert_eq!(f.spec, l.spec);
             let (mut same, mut all) = (0, 0);
@@ -927,12 +971,12 @@ mod tests {
         let fine = p.size();
         let m = 10 * RES;
         let centre = IVec2::new(fine.x + 40 * m, fine.z / 2);
-        let first = near_level(fine, &far, centre, 10 * m, 8, None, None); // draws the tree shapes once
+        let first = near_level(fine, &far, centre, 10 * m, None, None); // draws the tree shapes once
         let t = std::time::Instant::now();
-        let near = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 10 * m, 8, None, None).expect("land in the window");
+        let near = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 10 * m, None, None).expect("land in the window");
         let fresh = t.elapsed().as_secs_f32() * 1000.0;
         let t = std::time::Instant::now();
-        let lent = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 10 * m, 8, None, first.map(|l| (l.spec, l.world))).unwrap();
+        let lent = near_level(fine, &far, centre + IVec2::new(8 * m, 0), 10 * m, None, first.map(|l| (l.spec, l.world))).unwrap();
         println!("{:.0} ms with the last window's columns", t.elapsed().as_secs_f32() * 1000.0);
         assert_eq!(lent.spec, near.spec, "the same window");
         assert_eq!(lent.grid.groups.len(), near.grid.groups.len());
@@ -982,7 +1026,7 @@ mod tests {
             }
         }
         edits.fill_box(lo, hi, AIR);
-        let near = near_level(fine, &far, centre, 8 * m, 8, Some(&edits), None).expect("land in the window");
+        let near = near_level(fine, &far, centre, 8 * m, Some(&edits), None).expect("land in the window");
         assert_eq!(near.world.material(lo + CHUNK), AIR, "the chamber is dug");
         let mut open = vec![];
         for z in lo.z - 1..=hi.z {
@@ -1015,10 +1059,10 @@ mod tests {
                 break;
             }
             let centre = IVec2::new(fine.x + (300 + 110 * k) * RES, fine.z / 2 + 70 * k * RES);
-            let near = near_level(fine, &far, centre, 50 * RES, 8, None, None).expect("land in the window");
+            let near = near_level(fine, &far, centre, 50 * RES, None, None).expect("land in the window");
             let mut grounds = crate::fasthash::FastMap::default();
             let present = |c: IVec3| near.world.chunk(c.div_euclid(IVec3::splat(CHUNK))).is_some();
-            for c in near.world.chunk_coords().copied().collect::<Vec<_>>() {
+            for c in near.world.chunk_coords().collect::<Vec<_>>() {
                 if near.world.chunk(c).unwrap().is_collapsed() {
                     continue;
                 }

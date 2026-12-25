@@ -13,8 +13,10 @@ use crate::fasthash::{FastMap, FastSet};
 use crate::material::blocks_ray;
 use crate::VOXEL_M;
 use glam::{IVec3, Vec3};
+use smallvec::SmallVec;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::ops::Range;
 
 /// Edge of a pocket, cells.
 const POCKET: i32 = 4;
@@ -28,12 +30,53 @@ const REACH: usize = 160;
 const CRACK: i32 = 2;
 
 /// The water in one body.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Default)]
 pub struct Held {
-    /// Units in each nook, by the first of its cells (x, y, z).
-    pub nooks: BTreeMap<(i32, i32, i32), i32>,
     /// The middle of it in the world, cells.
     pub at: Vec3,
+    /// The nooks water has been near, found as it gets to them. They are of
+    /// the body as it was at `revision`.
+    revision: Option<u64>,
+    nooks: Vec<Nook>,
+    /// Which of them are in a pocket.
+    pockets: FastMap<IVec3, Range<u32>>,
+    /// Those with water, in the order of their cells.
+    wet: Vec<u32>,
+    /// Water by the cell it is at, not yet sorted into nooks.
+    loose: Vec<(IVec3, i32)>,
+}
+
+/// A part of a pocket that no board runs through.
+struct Nook {
+    /// The first of its cells, by which it is known, and all of them.
+    first: IVec3,
+    cells: u64,
+    units: i32,
+    /// The ways out of it, once they are looked for.
+    ways: Option<Ways>,
+}
+
+/// To which nook, and how many open cells side by side.
+type Way = (u32, i32);
+
+/// The ways out of a nook, side by side.
+struct Ways {
+    all: SmallVec<[Way; 6]>,
+    /// Where those on each side end.
+    ends: [u8; 6],
+}
+
+impl Ways {
+    fn on(&self, k: usize) -> Range<usize> {
+        usize::from(if k == 0 { 0 } else { self.ends[k - 1] })..usize::from(self.ends[k])
+    }
+}
+
+impl Nook {
+    /// Units that fit in.
+    fn room(&self) -> i32 {
+        self.cells.count_ones() as i32 * PART
+    }
 }
 
 /// Step to the next pocket on side `k`: -x +x -y +y -z +z.
@@ -66,80 +109,13 @@ fn next(m: u64, k: usize, over: bool) -> u64 {
     }
 }
 
-/// A way from a nook to one in the next pocket.
-#[derive(Clone, Copy)]
-struct Way {
-    side: usize,
-    to: IVec3,
-    /// Open cells side by side.
-    width: i32,
-}
-
-/// The nooks water has been in, until the body changes.
-#[derive(Default)]
-pub(crate) struct Shape {
-    revision: u64,
-    /// The first cell and the cells of every nook, by pocket.
-    pockets: FastMap<IVec3, Vec<(IVec3, u64)>>,
-    /// How many cells a nook has, and the ways out of it.
-    nooks: FastMap<IVec3, (i32, Vec<Way>)>,
-}
-
-impl Shape {
-    fn pocket(&mut self, b: &VoxelBody, p: IVec3) -> &[(IVec3, u64)] {
-        self.pockets.entry(p).or_insert_with(|| {
-            let cell = |i: i32| p * POCKET + IVec3::new(i & 3, i >> 2 & 3, i >> 4);
-            let mut open = (0..64).filter(|&i| !blocks_ray(b.get(cell(i)))).fold(0u64, |m, i| m | 1 << i);
-            let mut nooks = vec![];
-            while open != 0 {
-                let mut nook = open & open.wrapping_neg();
-                let first = cell(nook.trailing_zeros() as i32);
-                loop {
-                    let more = (0..6).fold(nook, |m, k| m | next(nook, k, false)) & open;
-                    if more == nook {
-                        break;
-                    }
-                    nook = more;
-                }
-                nooks.push((first, nook));
-                open &= !nook;
-            }
-            nooks
-        })
-    }
-
-    /// The nook the cell `c` is in; were it solid, the largest beside it.
-    fn nook(&mut self, b: &VoxelBody, c: IVec3) -> Option<IVec3> {
-        let l = c - pocket(c) * POCKET;
-        let bit = 1u64 << (l.x + 4 * l.y + 16 * l.z);
-        let nooks = self.pocket(b, pocket(c));
-        nooks.iter().find(|n| n.1 & bit != 0).or_else(|| nooks.iter().rev().max_by_key(|n| n.1.count_ones())).map(|n| n.0)
-    }
-
-    /// The size of the nook `n` and the ways out of it.
-    fn of(&mut self, b: &VoxelBody, n: IVec3) -> (i32, &[Way]) {
-        if !self.nooks.contains_key(&n) {
-            let cells = self.pocket(b, pocket(n)).iter().find(|k| k.0 == n).map_or(0, |k| k.1);
-            let mut ways = vec![];
-            for k in 0..6 {
-                let face = next(cells, k, true);
-                let there = self.pocket(b, pocket(n) + side(k)).iter();
-                ways.extend(there.map(|&(to, m)| Way { side: k, to, width: (face & m).count_ones() as i32 }).filter(|w| w.width >= CRACK));
-            }
-            self.nooks.insert(n, (cells.count_ones() as i32, ways));
-        }
-        let (cells, ways) = &self.nooks[&n];
-        (*cells, ways)
-    }
-}
-
 /// How a body lies: which way is up for it.
 struct Lie {
     up: Vec3,
     /// Height of a pocket, in pockets.
     tall: f32,
-    /// The side that is the most nearly straight down.
-    down: usize,
+    /// The sides, from the one that is the most nearly straight down up.
+    sides: [usize; 6],
     size: IVec3,
 }
 
@@ -147,8 +123,9 @@ impl Lie {
     fn of(b: &VoxelBody) -> Self {
         let up = b.rot.inverse() * Vec3::Y;
         let steep = |k: &usize| up.dot(side(*k).as_vec3());
-        let down = (0..6).min_by(|i, k| steep(i).total_cmp(&steep(k))).unwrap_or(2);
-        Self { up, tall: up.abs().element_sum(), down, size: (b.dims + IVec3::splat(POCKET - 1)) / POCKET }
+        let mut sides = [0, 1, 2, 3, 4, 5];
+        sides.sort_by(|i, k| steep(i).total_cmp(&steep(k)));
+        Self { up, tall: up.abs().element_sum(), sides, size: (b.dims + IVec3::splat(POCKET - 1)) / POCKET }
     }
 
     /// Where the floor of a nook's pocket lies over the body's origin, in
@@ -174,114 +151,210 @@ struct Lot {
     units: i32,
     /// Where it came from, times how much, and the last of those nooks.
     sum: Vec3,
-    from: IVec3,
+    from: u32,
 }
 
 impl Held {
-    pub fn units(&self) -> i64 {
-        self.nooks.values().map(|&v| i64::from(v)).sum()
+    /// Water by the cells it is at, as [`Held::stored`] tells.
+    pub(crate) fn of(at: Vec3, loose: Vec<(IVec3, i32)>) -> Self {
+        Self { at, loose, ..Self::default() }
     }
 
-    /// Where in the world the water lies (cells), and how much is there.
-    pub fn places<'a>(&'a self, b: &'a VoxelBody) -> impl Iterator<Item = (Vec3, i32)> + 'a {
-        self.nooks.iter().map(|(&n, &v)| (b.to_world(middle(n.into())), v))
+    pub fn units(&self) -> i64 {
+        self.wet.iter().map(|&n| i64::from(self.nooks[n as usize].units)).chain(self.loose.iter().map(|l| i64::from(l.1))).sum()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.wet.is_empty() && self.loose.is_empty()
+    }
+
+    /// The first cell of each nook with water, and the units in it.
+    pub(crate) fn stored(&self) -> impl Iterator<Item = (IVec3, i32)> + '_ {
+        let nooks = self.wet.iter().map(|&n| &self.nooks[n as usize]);
+        nooks.map(|n| (n.first, n.units)).chain(self.loose.iter().copied())
+    }
+
+    /// Where in the body the water lies (cells), and how much is there.
+    pub fn inside(&self) -> impl Iterator<Item = (Vec3, i32)> + '_ {
+        self.stored().map(|(n, v)| (middle(n), v))
+    }
+
+    /// The nooks in pocket `p`; one without cells where all of it is solid.
+    fn pocket(&mut self, b: &VoxelBody, p: IVec3) -> Range<u32> {
+        if let Some(there) = self.pockets.get(&p) {
+            return there.clone();
+        }
+        let from = self.nooks.len() as u32;
+        let cell = |i: i32| p * POCKET + IVec3::new(i & 3, i >> 2 & 3, i >> 4);
+        let mut open = (0..64).filter(|&i| !blocks_ray(b.get(cell(i)))).fold(0u64, |m, i| m | 1 << i);
+        if open == 0 {
+            self.nooks.push(Nook { first: cell(0), cells: 0, units: 0, ways: None });
+        }
+        while open != 0 {
+            let mut nook = open & open.wrapping_neg();
+            let first = cell(nook.trailing_zeros() as i32);
+            loop {
+                let more = (0..6).fold(nook, |m, k| m | next(nook, k, false)) & open;
+                if more == nook {
+                    break;
+                }
+                nook = more;
+            }
+            self.nooks.push(Nook { first, cells: nook, units: 0, ways: None });
+            open &= !nook;
+        }
+        let there = from..self.nooks.len() as u32;
+        self.pockets.insert(p, there.clone());
+        there
+    }
+
+    /// Look for the ways out of nook `n`.
+    fn look(&mut self, b: &VoxelBody, n: u32) {
+        let Nook { first, cells, ref ways, .. } = self.nooks[n as usize];
+        if ways.is_some() {
+            return;
+        }
+        let mut ways = Ways { all: SmallVec::new(), ends: [0; 6] };
+        for k in 0..6 {
+            let face = next(cells, k, true);
+            let there = self.pocket(b, pocket(first) + side(k));
+            let width = |to: u32| (face & self.nooks[to as usize].cells).count_ones() as i32;
+            ways.all.extend(there.map(|to| (to, width(to))).filter(|w| w.1 >= CRACK));
+            ways.ends[k] = ways.all.len() as u8;
+        }
+        self.nooks[n as usize].ways = Some(ways);
+    }
+
+    /// The ways out of nook `n` on side `k`.
+    fn ways(&mut self, b: &VoxelBody, n: u32, k: usize) -> SmallVec<[Way; 4]> {
+        self.look(b, n);
+        let ways = self.nooks[n as usize].ways.as_ref().expect("it was looked for");
+        ways.all[ways.on(k)].iter().copied().collect()
+    }
+
+    fn put(&mut self, n: u32, units: i32) {
+        let nook = &mut self.nooks[n as usize];
+        if nook.units == 0 && units != 0 {
+            self.wet.push(n);
+        }
+        nook.units += units;
     }
 
     /// Catch water at the open cell `cell` of the body.
-    pub(crate) fn catch(&mut self, b: &VoxelBody, shape: &mut Shape, cell: IVec3, units: i32) {
-        let n = shape.nook(b, cell).unwrap_or(cell);
-        *self.nooks.entry(n.into()).or_insert(0) += units;
+    pub(crate) fn catch(&mut self, b: &VoxelBody, cell: IVec3, units: i32) {
+        self.know(b);
+        let l = cell - pocket(cell) * POCKET;
+        let bit = 1u64 << (l.x + 4 * l.y + 16 * l.z);
+        let there = self.pocket(b, pocket(cell));
+        let nooks = &self.nooks[there.start as usize..there.end as usize];
+        // (were the cell solid, the largest nook beside it)
+        let largest = || nooks.iter().enumerate().rev().max_by_key(|n| n.1.cells.count_ones()).map_or(0, |n| n.0);
+        let n = nooks.iter().position(|n| n.cells & bit != 0).unwrap_or_else(largest);
+        self.put(there.start + n as u32, units);
     }
 
-    fn holds(&self, n: IVec3) -> i32 {
-        self.nooks.get(&n.into()).copied().unwrap_or(0)
-    }
-
-    /// The body was cut or broken: the water is in the nooks it has now.
-    fn sort(&mut self, b: &VoxelBody, shape: &mut Shape) {
-        *shape = Shape { revision: b.revision, ..Shape::default() };
-        for (n, v) in std::mem::take(&mut self.nooks) {
-            self.catch(b, shape, n.into(), v);
+    /// The nooks are those of the body as it is now. (Cut or broken, it has
+    /// others: the water is in those then.)
+    fn know(&mut self, b: &VoxelBody) {
+        if self.revision == Some(b.revision) && self.loose.is_empty() {
+            return;
         }
+        let all: Vec<_> = self.stored().collect();
+        *self = Self { at: self.at, revision: Some(b.revision), ..Self::default() };
+        for (cell, units) in all {
+            self.catch(b, cell, units);
+        }
+    }
+
+    /// Only the nooks with water are wet, in the order of their cells (what
+    /// is added up over them comes out the same after a save).
+    fn dry(&mut self) {
+        let nooks = &self.nooks;
+        self.wet.retain(|&n| nooks[n as usize].units > 0);
+        self.wet.sort_unstable_by_key(|&n| nooks[n as usize].first.to_array());
+        self.wet.dedup();
     }
 
     /// Let the water run for a tick. What leaves the body goes to `out`.
-    pub(crate) fn run(&mut self, b: &VoxelBody, shape: &mut Shape, out: &mut Vec<Drop>) {
-        if shape.revision != b.revision {
-            self.sort(b, shape);
-        }
+    pub(crate) fn run(&mut self, b: &VoxelBody, out: &mut Vec<Drop>) {
+        self.know(b);
         let lie = Lie::of(b);
-        let mut order: Vec<IVec3> = self.nooks.keys().map(|&n| n.into()).collect();
+        let mut order: Vec<_> = self.wet.iter().map(|&n| (lie.rank(self.nooks[n as usize].first), n)).collect();
         // from the lowest up, so that what runs out makes room at once
-        order.sort_by_cached_key(|&n| lie.rank(n));
+        order.sort_unstable();
         let mut lots: BTreeMap<(i32, i32, i32), Lot> = BTreeMap::new();
-        let mut leaves = |n: IVec3, units: i32| {
-            let lot = lots.entry(pocket(n).div_euclid(IVec3::splat(4)).into()).or_default();
+        let mut leaves = |n: u32, first: IVec3, units: i32| {
+            let lot = lots.entry(pocket(first).div_euclid(IVec3::splat(4)).into()).or_default();
             lot.units += units;
-            lot.sum += middle(n) * units as f32;
+            lot.sum += middle(first) * units as f32;
             lot.from = n;
         };
-        for n in order {
-            let mut v = self.holds(n);
+        for (_, n) in order {
+            let first = self.nooks[n as usize].first;
+            let mut v = self.nooks[n as usize].units;
             if v == 0 {
                 continue;
             }
-            if self.falls(b, shape, &lie, n) {
-                leaves(n, v);
-                self.nooks.insert(n.into(), 0);
+            if self.falls(b, &lie, n) {
+                leaves(n, first, v);
+                self.nooks[n as usize].units = 0;
                 continue;
             }
-            let (cells, ways) = shape.of(b, n);
-            let (most, mut ways) = (cells * PART, ways.to_vec());
-            let level = lie.floor(n) + lie.tall * v as f32 / most.max(1) as f32;
-            ways.sort_by(|a, c| lie.floor(a.to).total_cmp(&lie.floor(c.to)));
-            for w in ways {
-                let (room, there) = (shape.of(b, w.to).0 * PART, self.holds(w.to));
-                let drop = level - lie.floor(w.to) - lie.tall * there as f32 / room.max(1) as f32;
-                if v == 0 || drop <= 0.02 {
-                    continue;
-                }
-                // straight down it falls, sideways it evens out
-                let share = if lie.up.dot(side(w.side).as_vec3()) < -0.5 { 1.0 } else { RUN * (drop / lie.tall).clamp(0.0, 1.0) };
-                let flow = ((v as f32 * share) as i32).max(1).min(v).min(room - there).min(w.width * 2 * PART);
-                if flow > 0 {
-                    v -= flow;
-                    *self.nooks.entry(w.to.into()).or_insert(0) += flow;
+            let most = self.nooks[n as usize].room();
+            let floor = lie.floor(first);
+            let level = floor + lie.tall * v as f32 / most.max(1) as f32;
+            'out: for k in lie.sides {
+                let steep = lie.up.dot(side(k).as_vec3());
+                for (to, width) in self.ways(b, n, k) {
+                    if v == 0 {
+                        break 'out;
+                    }
+                    let (room, there) = (self.nooks[to as usize].room(), self.nooks[to as usize].units);
+                    let drop = level - floor - steep - lie.tall * there as f32 / room.max(1) as f32;
+                    if drop <= 0.02 {
+                        continue;
+                    }
+                    // straight down it falls, sideways it evens out
+                    let share = if steep < -0.5 { 1.0 } else { RUN * (drop / lie.tall).clamp(0.0, 1.0) };
+                    let flow = ((v as f32 * share) as i32).max(1).min(v).min(room - there).min(width * 2 * PART);
+                    if flow > 0 {
+                        v -= flow;
+                        self.put(to, flow);
+                    }
                 }
             }
-            self.nooks.insert(n.into(), v.min(most));
+            self.nooks[n as usize].units = v.min(most);
             if v > most {
-                if let Some((at, units)) = self.fill(b, shape, &lie, n, v - most) {
-                    leaves(at, units);
+                if let Some((at, units)) = self.fill(b, &lie, n, v - most) {
+                    leaves(at, self.nooks[at as usize].first, units);
                 }
             }
         }
         for lot in lots.into_values() {
-            if lot.units < LOT && self.nooks.len() > 1 {
+            if lot.units < LOT && self.wet.len() > 1 {
                 // a trickle gathers at the edge until it is worth a drop
-                *self.nooks.entry(lot.from.into()).or_insert(0) += lot.units;
+                self.put(lot.from, lot.units);
                 continue;
             }
             // (between two nooks there may be a board)
             let mid = lot.sum / lot.units as f32;
             let solid = blocks_ray(b.get(mid.floor().as_ivec3()));
-            let pos = b.to_world(if solid { lot.from.as_vec3() + 0.5 } else { mid });
+            let pos = b.to_world(if solid { self.nooks[lot.from as usize].first.as_vec3() + 0.5 } else { mid });
             let vel = b.linvel + b.angvel.cross((pos - b.com_world()) * VOXEL_M);
             out.push(Drop { pos, vel, units: lot.units, from: 0, age: 0 });
         }
-        self.nooks.retain(|_, v| *v > 0);
+        self.dry();
     }
 
     /// Whether nothing holds water up at `n`: it is past the body, or two
     /// pockets below it are open and dry.
-    fn falls(&self, b: &VoxelBody, shape: &mut Shape, lie: &Lie, mut n: IVec3) -> bool {
+    fn falls(&mut self, b: &VoxelBody, lie: &Lie, mut n: u32) -> bool {
         for _ in 0..2 {
-            if lie.outside(n) {
+            if lie.outside(self.nooks[n as usize].first) {
                 return true;
             }
-            let below = shape.of(b, n).1.iter().filter(|w| w.side == lie.down).max_by_key(|w| w.width);
-            match below {
-                Some(w) if self.holds(w.to) == 0 => n = w.to,
+            match self.ways(b, n, lie.sides[0]).into_iter().max_by_key(|w| w.1) {
+                Some((to, _)) if self.nooks[to as usize].units == 0 => n = to,
                 _ => return false,
             }
         }
@@ -291,43 +364,46 @@ impl Held {
     /// Water that does not fit into the nook `from` fills up what it can get
     /// to, the lowest place first. What comes to a place it falls from is
     /// given back, with that place; what finds no room yet stays in `from`.
-    fn fill(&mut self, b: &VoxelBody, shape: &mut Shape, lie: &Lie, from: IVec3, mut units: i32) -> Option<(IVec3, i32)> {
-        let mut edge = BinaryHeap::from([Reverse((lie.rank(from), from.to_array()))]);
+    fn fill(&mut self, b: &VoxelBody, lie: &Lie, from: u32, mut units: i32) -> Option<(u32, i32)> {
+        let rank = |held: &Self, n: u32| Reverse((lie.rank(held.nooks[n as usize].first), n));
+        let mut edge = BinaryHeap::from([rank(self, from)]);
         let mut seen = FastSet::from_iter([from]);
         while seen.len() < REACH {
             let Some(Reverse((_, n))) = edge.pop() else { break };
-            let n = IVec3::from(n);
-            if self.falls(b, shape, lie, n) {
+            if self.falls(b, lie, n) {
                 return Some((n, units));
             }
-            let (cells, ways) = shape.of(b, n);
-            let there = self.nooks.entry(n.into()).or_insert(0);
-            let more = units.min(cells * PART - *there).max(0);
-            *there += more;
+            let nook = &self.nooks[n as usize];
+            let more = units.min(nook.room() - nook.units).max(0);
+            self.put(n, more);
             units -= more;
             if units == 0 {
                 return None;
             }
-            for w in ways {
-                if seen.insert(w.to) {
-                    edge.push(Reverse((lie.rank(w.to), w.to.to_array())));
+            for k in 0..6 {
+                for (to, _) in self.ways(b, n, k) {
+                    if seen.insert(to) {
+                        edge.push(rank(self, to));
+                    }
                 }
             }
         }
-        *self.nooks.entry(from.into()).or_insert(0) += units;
+        self.put(from, units);
         None
     }
 
     /// Water in the nooks that lie under the surface around the body, as
     /// told by `under`, belongs to that water: take it out.
     pub(crate) fn drown(&mut self, b: &VoxelBody, mut under: impl FnMut(Vec3) -> bool, mut give: impl FnMut(Vec3, i32)) {
-        self.nooks.retain(|&n, v| {
-            let at = b.to_world(middle(n.into()));
-            if under(at) {
-                give(at, *v);
-                return false;
+        let nooks = &mut self.nooks;
+        self.wet.retain(|&n| {
+            let nook = &mut nooks[n as usize];
+            let at = b.to_world(middle(nook.first));
+            let sinks = under(at);
+            if sinks {
+                give(at, std::mem::take(&mut nook.units));
             }
-            true
+            !sinks
         });
     }
 }
@@ -357,16 +433,16 @@ mod tests {
     #[test]
     fn a_gush_into_one_place_fills_the_tub_from_the_bottom() {
         let b = tub();
-        let (mut held, mut shape, mut out) = (Held::default(), Shape::default(), vec![]);
+        let (mut held, mut out) = (Held::default(), vec![]);
         // more than thirty pockets hold, all in one of them
         let gush = 22 * 22 * 5 * PART;
-        held.catch(&b, &mut shape, IVec3::new(4, 3, 4), gush);
+        held.catch(&b, IVec3::new(4, 3, 4), gush);
         for _ in 0..3 {
-            held.run(&b, &mut shape, &mut out);
+            held.run(&b, &mut out);
         }
         assert!(out.is_empty(), "it splashed out: {}", out.iter().map(|d| d.units).sum::<i32>() / PART);
         assert_eq!(held.units(), i64::from(gush));
-        assert!(held.nooks.keys().all(|n| n.1 < 3 * POCKET), "it stands in heaps");
+        assert!(held.stored().all(|(n, _)| n.y < 3 * POCKET), "it stands in heaps");
     }
 
     #[test]
@@ -382,14 +458,14 @@ mod tests {
             };
             let cells: Vec<_> = all.filter(wall).map(|p| (p, PLANKS)).collect();
             let b = VoxelBody::from_local(1, d, &cells, Vec3::splat(100.0), Quat::IDENTITY);
-            let (mut held, mut shape, mut out) = (Held::default(), Shape::default(), vec![]);
+            let (mut held, mut out) = (Held::default(), vec![]);
             let units = 4000 * PART;
             for _ in 0..100 {
-                held.catch(&b, &mut shape, IVec3::new(39, (slant + 3.0) as i32, 8), units / 100);
-                held.run(&b, &mut shape, &mut out);
+                held.catch(&b, IVec3::new(39, (slant + 3.0) as i32, 8), units / 100);
+                held.run(&b, &mut out);
             }
             for _ in 0..600 {
-                held.run(&b, &mut shape, &mut out);
+                held.run(&b, &mut out);
             }
             assert_eq!((out.len(), held.units()), (0, i64::from(units)), "slant {slant}");
         }
@@ -403,10 +479,10 @@ mod tests {
         let all = (0..d.z).flat_map(|z| (0..d.y).flat_map(move |y| (0..d.x).map(move |x| IVec3::new(x, y, z))));
         let cells: Vec<_> = all.filter(tray).map(|p| (p, PLANKS)).collect();
         let b = VoxelBody::from_local(1, d, &cells, Vec3::splat(100.0), Quat::IDENTITY);
-        let (mut held, mut shape, mut out) = (Held::default(), Shape::default(), vec![]);
+        let (mut held, mut out) = (Held::default(), vec![]);
         for _ in 0..200 {
-            held.catch(&b, &mut shape, IVec3::new(8, 44, 12), 64 * PART);
-            held.run(&b, &mut shape, &mut out);
+            held.catch(&b, IVec3::new(8, 44, 12), 64 * PART);
+            held.run(&b, &mut out);
         }
         let spilt: i64 = out.iter().map(|d| i64::from(d.units)).sum();
         assert_eq!(held.units() + spilt, i64::from(200 * 64 * PART));
@@ -417,24 +493,24 @@ mod tests {
     #[test]
     fn a_tub_holds_its_water_and_tipped_over_loses_it() {
         let mut b = tub();
-        let (mut held, mut shape, mut out) = (Held::default(), Shape::default(), vec![]);
+        let (mut held, mut out) = (Held::default(), vec![]);
         let half = 22 * 22 * 10 * PART;
         for _ in 0..100 {
-            held.catch(&b, &mut shape, IVec3::new(12, 3, 12), half / 100);
-            held.run(&b, &mut shape, &mut out);
+            held.catch(&b, IVec3::new(12, 3, 12), half / 100);
+            held.run(&b, &mut out);
         }
         for _ in 0..200 {
-            held.run(&b, &mut shape, &mut out);
+            held.run(&b, &mut out);
         }
         assert!(out.is_empty(), "thin boards hold water: {} drops", out.len());
         assert_eq!(held.units(), i64::from(half / 100 * 100));
         // it lies level: every column of pockets holds about the same
-        let column = |x: i32, z: i32| held.nooks.iter().filter(|(n, _)| (n.0 / POCKET, n.2 / POCKET) == (x, z)).map(|(_, v)| *v).sum::<i32>();
+        let column = |x: i32, z: i32| held.stored().filter(|(n, _)| (n.x / POCKET, n.z / POCKET) == (x, z)).map(|(_, v)| v).sum::<i32>();
         let (a, c) = (column(1, 1), column(4, 4));
         assert!((a - c).abs() < a / 5, "{a} and {c}");
         b.rot = Quat::from_rotation_z(2.6);
         for _ in 0..400 {
-            held.run(&b, &mut shape, &mut out);
+            held.run(&b, &mut out);
         }
         let spilt: i64 = out.iter().map(|d| i64::from(d.units)).sum();
         assert_eq!(held.units() + spilt, i64::from(half / 100 * 100), "none is lost");

@@ -5,10 +5,10 @@ use papinvox_app::prelude::*;
 use papinvox_app::Offscreen;
 use papinvox_render::FrameSettings;
 
-const SIZE: (u32, u32) = (160, 120);
+pub(crate) const SIZE: (u32, u32) = (160, 120);
 
 /// The materials of these tests, registered once, and the turn on the GPU.
-fn turn() -> (std::sync::MutexGuard<'static, ()>, [MaterialId; 6]) {
+pub(crate) fn turn() -> (std::sync::MutexGuard<'static, ()>, [MaterialId; 6]) {
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let of = |key: &str, c| MaterialDef::new(key, c);
@@ -25,14 +25,14 @@ fn turn() -> (std::sync::MutexGuard<'static, ()>, [MaterialId; 6]) {
 }
 
 /// One world and its renderer, changed and photographed by turns.
-struct Stage {
-    engine: Engine,
+pub(crate) struct Stage {
+    pub(crate) engine: Engine,
     off: Offscreen,
 }
 
 impl Stage {
     /// None without an adapter.
-    fn new(world: World, sun: Vec3) -> Option<Self> {
+    pub(crate) fn new(world: World, sun: Vec3) -> Option<Self> {
         let mut engine = Engine::new(world).unwrap();
         // Measure the rendered scene. The default input is uncaptured,
         // which would composite the pause menu across these pixels.
@@ -59,7 +59,7 @@ impl Stage {
     }
 
     /// The view from `eye` after `ticks` more of them.
-    fn shoot(&mut self, eye: Vec3, at: Vec3, ticks: u32) -> Vec<u8> {
+    pub(crate) fn shoot(&mut self, eye: Vec3, at: Vec3, ticks: u32) -> Vec<u8> {
         self.engine.camera = Camera::look_at(eye, at, 70.0);
         for _ in 0..ticks {
             self.engine.step(&mut ());
@@ -72,7 +72,7 @@ impl Stage {
 }
 
 /// Mean colour of the pixels `x0..x1`, `y0..y1`.
-fn mean(shot: &[u8], (x0, x1): (u32, u32), (y0, y1): (u32, u32)) -> [f32; 3] {
+pub(crate) fn mean(shot: &[u8], (x0, x1): (u32, u32), (y0, y1): (u32, u32)) -> [f32; 3] {
     let mut sum = [0.0; 3];
     for y in y0..y1 {
         for x in x0..x1 {
@@ -83,11 +83,11 @@ fn mean(shot: &[u8], (x0, x1): (u32, u32), (y0, y1): (u32, u32)) -> [f32; 3] {
     sum.map(|v| v / ((x1 - x0) * (y1 - y0)) as f32)
 }
 
-fn level(c: [f32; 3]) -> f32 {
+pub(crate) fn level(c: [f32; 3]) -> f32 {
     c[0] + c[1] + c[2]
 }
 
-const DAY: Vec3 = Vec3::new(0.3, 0.8, -0.5);
+pub(crate) const DAY: Vec3 = Vec3::new(0.3, 0.8, -0.5);
 
 /// Read the colours of burning cubes, excluding the background. The dark
 /// tips should follow each fuel bed even when one bed sits above the

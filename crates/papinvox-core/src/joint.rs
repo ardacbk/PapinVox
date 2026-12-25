@@ -490,6 +490,7 @@ mod tests {
             sim.step();
         }
         let rest = sim.bodies[0].com_world();
+        assert!(rest.y < 24.5 * RES as f32, "it hangs under the hook: {rest}");
         for _ in 0..60 {
             let at = sim.bodies[0].com_world();
             sim.submit(Command::Pull { body: id, at, target: at + dmf(20.0, 0.0, 0.0), force: 1500.0 });

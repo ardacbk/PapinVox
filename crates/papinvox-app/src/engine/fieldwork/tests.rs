@@ -188,6 +188,113 @@ fn axe_fells_a_planted_tree_but_will_not_dig_the_ground() {
     );
 }
 
+/// A frame of a world that gives up `lost` ticks for every one that runs.
+fn late_step(e: &mut Engine, lost: u32) {
+    e.walk_ahead(1, lost);
+    e.tick(&mut ());
+    e.walk_ahead(0, 0);
+    e.sync_grid();
+}
+
+/// The axe goes by the clock of who swings it. In a world four times too
+/// slow as many blows fall in a second, and as many fell the tree.
+#[test]
+fn a_slow_world_does_not_slow_the_axe() {
+    let blows = |lost: u32| {
+        let mut e = tree_and_axe();
+        e.take_effort();
+        let (from, mut swings) = (e.clock(), vec![]);
+        e.mouse(&mut (), MouseButton::Right, true);
+        while !e.axe_rests() {
+            late_step(&mut e, lost);
+            swings.extend(e.last_blow().map(|b| b.0 - from));
+            assert!(e.clock() - from < 3000, "{lost}: it still stands after {} blows", e.take_effort().strokes);
+        }
+        swings.dedup();
+        (swings, e.take_effort().strokes)
+    };
+    let ((on_time, felled), (late, felled_late)) = (blows(0), blows(3));
+    assert_eq!(felled, felled_late, "blows to fell it");
+    let took = |swings: &[u64]| (swings[swings.len() - 1] - swings[0]) as f32 / (swings.len() - 1) as f32;
+    assert!(on_time.len() > 3 && (took(&on_time) - took(&late)).abs() <= 3.0, "{on_time:?}\n{late:?}");
+}
+
+/// The blow after the one that felled a tree cuts as any other, also while
+/// the tree is still coming loose, and does not keep it up there.
+#[test]
+fn every_blow_cuts_while_a_tree_comes_loose() {
+    let mut e = tree_and_axe();
+    e.mouse(&mut (), MouseButton::Right, true);
+    while e.field.cut.is_none() {
+        e.step(&mut ());
+    }
+    e.take_effort();
+    let from = e.clock();
+    for n in 1..=3 {
+        e.mouse(&mut (), MouseButton::Right, false);
+        e.mouse(&mut (), MouseButton::Right, true);
+        for _ in 0..30 {
+            e.step(&mut ());
+        }
+        assert!(e.last_blow().unwrap().0 >= from + 28 * (n - 1), "swing {n}");
+    }
+    assert_eq!(e.take_effort().strokes, 3, "{}", e.status);
+    assert!(e.sim.bodies.iter().any(|b| b.fall.is_some()), "the tree is on its way down");
+}
+
+/// Only a tree that comes down takes a new press. A shoot that stands before
+/// the trunk is cut through at once, and the axe goes on to the trunk.
+#[test]
+fn a_fallen_limb_does_not_stop_the_axe() {
+    let mut e = tree_and_axe();
+    let shoot = turf(59, 48) + IVec3::Y;
+    e.edit(EditShape::Box { min: shoot, max: shoot + IVec3::new(1, 12, 1) * RES }, ids::LOG);
+    for _ in 0..30 {
+        e.step(&mut ());
+    }
+    e.mouse(&mut (), MouseButton::Right, true);
+    let mut cuts = vec![];
+    for _ in 0..900 {
+        e.step(&mut ());
+        cuts.extend(e.sim.parted.iter().map(|p| p.1));
+        if e.axe_rests() {
+            break;
+        }
+    }
+    assert_eq!(cuts, [false, true], "the shoot, then the tree");
+    let strokes = e.take_effort().strokes;
+    for _ in 0..60 {
+        e.step(&mut ());
+    }
+    assert_eq!(e.take_effort().strokes, 0, "after {strokes} blows it waits for a new press");
+    assert!(e.sim.bodies.iter().any(|b| b.fall.is_some()), "the tree is on its way down");
+}
+
+/// A press that comes while the axe is still on its way back is not lost and
+/// puts nothing off: held, or let go a moment before, it swings as soon as
+/// it can.
+#[test]
+fn a_hasty_press_swings_as_soon_as_the_axe_is_back() {
+    for (press, held, swings) in [(5, true, true), (27, true, true), (22, false, true), (5, false, false)] {
+        let mut e = tree_and_axe();
+        tap(&mut e, MouseButton::Right);
+        let (first, takes) = e.last_blow().unwrap();
+        assert_eq!(takes, 28.0 * DT);
+        while e.clock() < first + press {
+            e.step(&mut ());
+        }
+        e.mouse(&mut (), MouseButton::Right, true);
+        if !held {
+            e.mouse(&mut (), MouseButton::Right, false);
+        }
+        while e.clock() < first + 32 {
+            e.step(&mut ());
+        }
+        let next = if swings { first + 28 } else { first };
+        assert_eq!(e.last_blow().unwrap().0, next, "pressed after {press} ticks, held {held}");
+    }
+}
+
 #[test]
 fn bridge_spans_two_banks_undoes_as_one_and_does_not_replace_a_house() {
     let mut e = valley(true);
@@ -205,6 +312,9 @@ fn bridge_spans_two_banks_undoes_as_one_and_does_not_replace_a_house() {
     let deck = mid.with_y(e.surface_y(mid.x, mid.z).unwrap());
     assert!(timber(e.sim.world.material(deck)));
     e.undo_last();
+    while e.sim.at_work() {
+        e.step(&mut ());
+    }
     e.step(&mut ());
     assert_eq!(before, e.sim.world.material_counts());
     let obstacle = deck;
@@ -568,12 +678,17 @@ fn a_tally_remembers_its_last_change_and_adds_up_quick_ones() {
     let t = |value| [Tally { icon: ids::LOG, value, short: false }];
     e.set_tally(&t(10));
     assert_eq!(e.field.moved, [(0, 0)], "new counters show no change");
-    e.sim.tick = 100;
+    let later = |e: &mut Engine, step: u64| {
+        while e.clock() < step {
+            e.walk_ahead(0, 1);
+        }
+    };
+    later(&mut e, 100);
     e.set_tally(&t(13));
-    e.sim.tick = 110;
+    later(&mut e, 110);
     e.set_tally(&t(15));
     assert_eq!(e.field.moved, [(5, 110)], "two quick gains are one");
-    e.sim.tick = 110 + 2 * u64::from(TALLY_TICKS);
+    later(&mut e, 110 + 2 * u64::from(TALLY_TICKS));
     e.set_tally(&t(12));
     assert_eq!(e.field.moved[0].0, -3, "a later loss stands alone");
     e.set_tally(&[]);
@@ -712,7 +827,9 @@ fn glide(e: &mut Engine, b: MouseButton, eye: Vec3, path: &[(Vec3, usize)]) {
     e.mouse(&mut (), b, true);
     for &(to, ticks) in path {
         for i in 1..=ticks {
-            e.camera = Camera::look_at(eye, from.lerp(to, i as f32 / ticks as f32), 67.);
+            // (one that rests does so to the last bit)
+            let at = if from == to { to } else { from.lerp(to, i as f32 / ticks as f32) };
+            e.camera = Camera::look_at(eye, at, 67.);
             e.step(&mut ());
         }
         from = to;
@@ -792,7 +909,10 @@ fn missed_world_ticks_do_not_stretch_a_jump_or_repeat_edits() {
     let tick = e.sim.tick;
     for frame in 0..24 {
         e.input.set_key(KeyCode::Space, frame == 0);
-        e.catch_up_player(3.0 * DT);
+        // one tick given up for good, two that come later
+        e.walk_ahead(0, 1);
+        e.walk_ahead(2, 0);
+        e.walk_ahead(2, 0);
         for _ in 0..3 {
             e.sim.player_step(&mut reference, Vec3::ZERO, frame == 0, DT as f32);
         }
@@ -959,10 +1079,9 @@ fn a_planted_sapling_grows_into_a_tree() {
     let wood = |e: &Engine| e.sim.world.material_counts().iter().filter(|c| timber(*c.0)).map(|c| *c.1).sum::<u64>();
     let young_wood = wood(&e);
     e.grow_tree(0, at, from, p.kind, 3, base);
-    for _ in 0..2000 {
-        if e.trees_growing() == 0 {
-            break;
-        }
+    // (it is drawn where nobody waits for it, behind whatever else runs here)
+    let since = std::time::Instant::now();
+    while e.trees_growing() > 0 && since.elapsed().as_secs() < 60 {
         std::thread::sleep(std::time::Duration::from_millis(1));
         e.step(&mut ());
     }

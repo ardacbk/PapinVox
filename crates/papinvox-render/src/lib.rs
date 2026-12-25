@@ -13,12 +13,15 @@ mod bloom;
 mod blueprint;
 mod bodies;
 mod camera;
+mod clouds;
 mod currents;
+mod dive;
 pub mod effects;
 mod finish;
 mod flames;
 mod frame;
 mod gpu;
+pub mod grass;
 pub mod lights;
 mod lod;
 pub mod looks;
@@ -32,6 +35,7 @@ mod ripples;
 mod screen;
 mod settings;
 mod sky;
+mod sun;
 mod surfaces;
 mod taa;
 mod timer;
@@ -40,8 +44,8 @@ pub mod ui;
 pub use blueprint::{Blueprint, Tint};
 pub use bodies::{gpu_bodies, with_bvh, GpuBody};
 pub use camera::Camera;
-pub use effects::TerrainChange;
 pub use flames::MAX_FLAMES;
+pub use grass::TerrainChange;
 pub use mirror::UploadStats;
 pub use palette::{material_keys, trace_source};
 pub use renderer::Renderer;
@@ -51,6 +55,7 @@ pub use sky::{key_light, sun_at, DEFAULT_HOUR};
 pub use timer::PassTimes;
 
 use bind::*;
+use clouds::*;
 use currents::Currents;
 use gpu::*;
 use lights::*;
@@ -61,13 +66,28 @@ use pipelines::*;
 use reflect::*;
 use ripples::*;
 use screen::*;
+use sun::*;
 use taa::*;
 use timer::*;
+
+/// The door to the graphics drivers this engine can draw with: Vulkan, Direct3D
+/// 12 and Metal (or those named in `WGPU_BACKEND`). OpenGL is left out: it
+/// has no room for the buffers of the trace, and only asking it for its
+/// adapters loads its drivers, one of which crashed now and then as the
+/// program ended (Intel's on Windows: 7 of 30 runs).
+pub fn instance() -> wgpu::Instance {
+    let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
+    wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() })
+}
 
 pub const TRACE_WGSL: &str = concat!(
     include_str!("shaders/params.wgsl"),
     "\n",
     include_str!("shaders/trace.wgsl"),
+    "\n",
+    include_str!("shaders/clouds.wgsl"),
+    "\n",
+    include_str!("shaders/sun.wgsl"),
     "\n",
     include_str!("shaders/light.wgsl"),
     "\n",
@@ -138,9 +158,14 @@ pub struct Params {
     pub sky: [f32; 4],
     /// Light grid cells along each axis, w = number of lights.
     pub lights: [i32; 4],
-    /// x = light grid cell (cells), yz = how far the clouds drifted (m, x z),
-    /// w = rain (0..1).
+    /// x = light grid cell (cells), y, z = free, w = rain (0..1).
     pub lights_f: [f32; 4],
+    /// Where the grid's corner is in the drifting frame of the clouds (m,
+    /// xyz), w = free.
+    pub cloud_frame: [f32; 4],
+    /// xy = low corner of the map of the clouds' shadow (cloud voxels along
+    /// x and z), zw = free.
+    pub cloud_map: [i32; 4],
     /// Snow cover, climate offset and horizontal grid origin in metres.
     pub snow: [f32; 4],
     /// x = leaf sway (cells), y = grass sway (0..1), zw = wind direction.
@@ -158,7 +183,7 @@ pub struct Params {
     pub work: [i32; 4],
     /// Coarse levels (`papinvox_core::lod`): x = how many are drawn, y = 1
     /// when the first is the far land in fine cells around the eye, z = the
-    /// epoch of the kept densities, w = of the kept places (`surfaces`).
+    /// epoch of the kept densities (`surfaces`).
     pub lod_head: [i32; 4],
     /// x = how many pixels a level's cell spans where the next coarser
     /// level takes over (1: a cell is a pixel).
@@ -183,8 +208,8 @@ mod tests {
     fn shaders_validate() {
         let looks = super::looks::compile(super::looks::DEFAULT_LOOKS, &super::material_keys()).unwrap();
         let trace = super::trace_source(&looks);
-        let effects = format!("{trace}\n{}", super::effects::EFFECTS_WGSL);
-        let plan = super::finish::source(&super::blueprint::source(&trace));
+        let effects = super::grass::source(&trace);
+        let plan = super::dive::source(&super::finish::source(&super::blueprint::source(&trace)));
         // (as it is with glass and polished materials registered)
         let glazed = plan.replace(
             &super::palette::finish_source(&papinvox_core::material::catalog()),
@@ -192,12 +217,12 @@ mod tests {
         );
         assert_ne!(plan, glazed);
         for (name, src) in [
-            ("blueprint and finish", plan.as_str()),
+            ("blueprint, finish and dive", plan.as_str()),
             ("finish", glazed.as_str()),
             ("flames", super::FLAMES_WGSL),
             ("voxel gas", super::flames::GAS_WGSL),
             ("trace", trace.as_str()),
-            ("effects", effects.as_str()),
+            ("effects and grass", effects.as_str()),
             ("blit", super::BLIT_WGSL),
             ("particles", super::PARTICLES_WGSL),
             ("ripple", super::RIPPLE_WGSL),

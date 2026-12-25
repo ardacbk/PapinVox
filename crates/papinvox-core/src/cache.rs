@@ -49,23 +49,12 @@ fn level_key(parent: u64, header: &[u8]) -> u64 {
     key(&[&parent.to_le_bytes(), header])
 }
 
-/// Run `f` over `items` on all cores, results in order.
-fn par<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, items.len().max(1));
-    let part = items.len().div_ceil(threads).max(1);
-    let f = &f;
-    std::thread::scope(|s| {
-        let handles: Vec<_> = items.chunks(part).map(|list| s.spawn(move || list.iter().map(f).collect::<Vec<U>>())).collect();
-        handles.into_iter().flat_map(|h| h.join().expect("cache thread")).collect()
-    })
-}
-
 /// `world`'s chunks as a cache file's bytes under `key`.
 pub fn world_bytes(world: &World, key: u64) -> Vec<u8> {
-    let mut coords: Vec<IVec3> = world.chunk_coords().copied().collect();
+    let mut coords: Vec<IVec3> = world.chunk_coords().collect();
     // the order the generator inserts them in (columns along x, then z)
     coords.sort_unstable_by_key(|c| (c.z, c.x, c.y));
-    let blobs = par(&coords, |&c| lz4_flex::block::compress_prepend_size(&chunk_to_bytes(world.chunk(c).expect("listed chunk"))));
+    let blobs = crate::crew::map(&coords, |&c| lz4_flex::block::compress_prepend_size(&chunk_to_bytes(world.chunk(c).expect("listed chunk"))));
     let mut table = Vec::with_capacity(coords.len() * 16);
     for (c, b) in coords.iter().zip(&blobs) {
         for v in [c.x, c.y, c.z] {
@@ -111,10 +100,9 @@ pub fn world_from_bytes(bytes: &[u8], key: u64) -> Option<World> {
     if at != bytes.len() {
         return None;
     }
-    let chunks: Vec<Option<Chunk>> = par(&items, |(_, r)| unpack_chunk(&bytes[r.clone()]));
+    let chunks: Vec<Option<Chunk>> = crate::crew::map(&items, |(_, r)| unpack_chunk(&bytes[r.clone()]));
     let mut w = World::new();
     w.mark_all_dirty();
-    w.reserve_chunks(n);
     for ((c, _), ch) in items.iter().zip(chunks) {
         w.insert_chunk(*c, ch?);
     }
@@ -190,7 +178,7 @@ pub fn lod_from_bytes(bytes: &[u8], key: u64) -> Option<Lod> {
         let mut world = world_from_bytes(bytes.get(at..at.checked_add(len)?)?, level_key(key, head))?;
         let start = spec.origin / crate::world::CHUNK;
         let end = start + spec.dims / crate::world::CHUNK;
-        if world.chunk_coords().any(|&c| !c.cmpge(start).all() || !c.cmplt(end).all()) {
+        if world.chunk_coords().any(|c| !c.cmpge(start).all() || !c.cmplt(end).all()) {
             return None;
         }
         at += len;
@@ -308,7 +296,7 @@ mod tests {
         assert_eq!(r.content_hash(), w.content_hash());
         assert_eq!(r.revision, w.revision);
         assert_eq!(r.chunk_coords().count(), w.chunk_coords().count());
-        for &c in w.chunk_coords() {
+        for c in w.chunk_coords() {
             assert_eq!(chunk_to_bytes(r.chunk(c).unwrap()), chunk_to_bytes(w.chunk(c).unwrap()), "{c}");
         }
         assert!(world_from_bytes(&bytes, 8).is_none());
@@ -337,7 +325,7 @@ mod tests {
         let w = generate_world(&p);
         let size = p.chunks * crate::world::CHUNK;
         let specs = [1, 2].map(|shift| crate::lod::LevelSpec { shift, origin: IVec3::ZERO, dims: size >> shift as i32 });
-        let lod = Lod::build_lending(&w, size, &specs, None, 2, vec![]);
+        let lod = Lod::build_lending(&w, size, &specs, None, vec![]);
         let bytes = lod_bytes(&lod.cells(), 3);
         let mut r = lod_from_bytes(&bytes, 3).expect("read back");
         assert!(lod_from_bytes(&bytes, 4).is_none());

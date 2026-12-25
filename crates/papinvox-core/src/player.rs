@@ -65,44 +65,66 @@ pub struct Player {
 /// Does the box [min, max) overlap a cell that stops the player (see
 /// [`blocks_player`]) or an unloaded chunk (the sky over the loaded land
 /// is open)?
-/// Walks the bricks it touches: empty and uniform bricks are decided at once,
-/// only mixed ones are read cell by cell over the overlap.
 pub fn box_collides(world: &World, min: Vec3, max: Vec3) -> bool {
-    use crate::world::{Brick, BRICK};
-    let lo = min.floor().as_ivec3();
-    let hi = (max - Vec3::splat(1e-4)).floor().as_ivec3();
-    let (blo, bhi) = (lo.div_euclid(IVec3::splat(BRICK)), hi.div_euclid(IVec3::splat(BRICK)));
-    for bz in blo.z..=bhi.z {
-        for by in blo.y..=bhi.y {
-            for bx in blo.x..=bhi.x {
-                let gb = IVec3::new(bx, by, bz);
-                let b = match world.brick(gb) {
-                    None if world.open_sky(gb) => continue,
-                    None => return true,
-                    Some(Brick::Empty) => continue,
-                    Some(Brick::Uniform(m)) => {
-                        if blocks_player(*m) {
-                            return true;
-                        }
+    highest_stop(world, cells_of(min, max)).is_some()
+}
+
+/// The cells the box [min, max) overlaps, the last included.
+fn cells_of(min: Vec3, max: Vec3) -> (IVec3, IVec3) {
+    (min.floor().as_ivec3(), (max - Vec3::splat(1e-4)).floor().as_ivec3())
+}
+
+/// The highest row of the cells `lo` to `hi` (included) with a cell that
+/// stops the player in it, or in a chunk that is not loaded. A brick is
+/// looked at as a whole: most are air, or hold nothing but what the player
+/// walks through (grass, leaves, water), and the others' cells are bits.
+fn highest_stop(world: &World, (lo, hi): (IVec3, IVec3)) -> Option<i32> {
+    use crate::world::{BRICK, BRICKS_PER_AXIS, CHUNK};
+    if lo.cmpgt(hi).any() {
+        return None;
+    }
+    let whole = |n: i32| IVec3::splat(n);
+    let (from, to) = (lo.div_euclid(whole(CHUNK)), hi.div_euclid(whole(CHUNK)));
+    for cy in (from.y..=to.y).rev() {
+        let mut top = None;
+        for (cz, cx) in (from.z..=to.z).flat_map(|z| (from.x..=to.x).map(move |x| (z, x))) {
+            let c = IVec3::new(cx, cy, cz);
+            let o = c * CHUNK;
+            let (a, b) = (lo.max(o) - o, hi.min(o + CHUNK - 1) - o);
+            let Some(chunk) = world.chunk(c) else {
+                if !world.open_sky(c * BRICKS_PER_AXIS) {
+                    top = top.max(Some(o.y + b.y));
+                }
+                continue;
+            };
+            let (first, last) = (a / BRICK, b / BRICK);
+            for by in (first.y..=last.y).rev() {
+                if top.is_some_and(|y| y >= o.y + (by + 1) * BRICK - 1) {
+                    break; // (nothing in it is higher)
+                }
+                for (bz, bx) in (first.z..=last.z).flat_map(|z| (first.x..=last.x).map(move |x| (z, x))) {
+                    let brick = chunk.brick((bx + by * BRICKS_PER_AXIS + bz * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize);
+                    if *brick == crate::world::Brick::Empty {
                         continue;
                     }
-                    Some(b) => b,
-                };
-                let o = gb * BRICK;
-                let (a, z) = (lo.max(o) - o, hi.min(o + IVec3::splat(BRICK - 1)) - o);
-                for z_ in a.z..=z.z {
-                    for y in a.y..=z.y {
-                        for x in a.x..=z.x {
-                            if blocks_player(b.get((x + y * BRICK + z_ * BRICK * BRICK) as usize)) {
-                                return true;
-                            }
-                        }
+                    let stops = brick.bits_where(&blocks_player);
+                    let base = IVec3::new(bx, by, bz) * BRICK;
+                    let (a, b) = ((a - base).max(IVec3::ZERO), (b - base).min(whole(BRICK - 1)));
+                    // (a slice's bits: x + 8y)
+                    let row = (0xFFu64 >> (7 - (b.x - a.x))) << a.x;
+                    let window = (a.y..=b.y).fold(0, |w, y| w | row << (8 * y));
+                    let met = stops[a.z as usize..=b.z as usize].iter().fold(0, |m, slice| m | slice) & window;
+                    if met != 0 {
+                        top = top.max(Some(o.y + base.y + met.ilog2() as i32 / BRICK));
                     }
                 }
             }
         }
+        if top.is_some() {
+            return top;
+        }
     }
-    false
+    None
 }
 
 /// Cell-by-cell reference for [`box_collides`].
@@ -122,6 +144,66 @@ fn box_collides_cells(world: &World, min: Vec3, max: Vec3) -> bool {
         }
     }
     false
+}
+
+/// What is in the way of a body of one height: the land, and loose bodies.
+struct Way<'a> {
+    world: &'a World,
+    /// Does a loose body overlap the box?
+    bodies: &'a dyn Fn(Vec3, Vec3) -> bool,
+    height: f32,
+    /// A place the body is clear of the land at. From there on only the
+    /// cells it moves into need a look.
+    clear: Option<Vec3>,
+}
+
+impl Way<'_> {
+    fn cells(&self, p: Vec3) -> (IVec3, IVec3) {
+        let (min, max) = Player::bounds_h(p, self.height);
+        cells_of(min, max)
+    }
+
+    /// Is the land in the way at `p`?
+    fn land(&self, p: Vec3) -> bool {
+        let (lo, hi) = self.cells(p);
+        let Some((from, to)) = self.clear.map(|c| self.cells(c)) else {
+            return highest_stop(self.world, (lo, hi)).is_some();
+        };
+        if lo.cmpgt(to).any() || hi.cmplt(from).any() {
+            return highest_stop(self.world, (lo, hi)).is_some();
+        }
+        // what of the box at `p` is not in the clear one: a slab at most on
+        // either end of each axis
+        [IVec3::X, IVec3::Y, IVec3::Z].into_iter().any(|axis| {
+            let below = (lo, hi + axis * ((from - 1).min(hi) - hi));
+            let above = (lo + axis * ((to + 1).max(lo) - lo), hi);
+            [below, above].into_iter().any(|slab| highest_stop(self.world, slab).is_some())
+        })
+    }
+
+    fn blocked(&self, p: Vec3) -> bool {
+        self.land(p) || {
+            let (a, b) = Player::bounds_h(p, self.height);
+            (self.bodies)(a, b)
+        }
+    }
+
+    /// The lowest place at most `reach` rows over `p` where nothing is in
+    /// the way.
+    fn over(&self, p: Vec3, reach: i32) -> Option<f32> {
+        let mut k = 1;
+        while k <= reach {
+            let at = p + Vec3::Y * k as f32;
+            let (a, b) = Player::bounds_h(at, self.height);
+            match highest_stop(self.world, cells_of(a, b)) {
+                // (every place up to that cell has it in the way)
+                Some(top) => k = (top + 1 - p.y as i32).max(k + 1),
+                None if (self.bodies)(a, b) => k += 1,
+                None => return Some(at.y),
+            }
+        }
+        None
+    }
 }
 
 impl Player {
@@ -223,23 +305,22 @@ impl Player {
     /// box (world cells) overlaps one (moving bodies).
     pub fn step_with(&mut self, world: &World, extra: &dyn Fn(Vec3, Vec3) -> bool, wish: Vec3, jump: bool, dt: f32) {
         let h = self.height();
-        let blocked = |p: Vec3| {
-            let (a, b) = Self::bounds_h(p, h);
-            box_collides(world, a, b) || extra(a, b)
-        };
+        let mut way = Way { world, bodies: extra, height: h, clear: None };
+        way.clear = (!way.land(self.pos)).then_some(self.pos);
         // a body moved into the player: a small lift, else a step back from
         // where it was walking, else out on top of it
-        if blocked(self.pos) && !self.collides_at(world, self.pos) {
+        if way.clear.is_some() && way.blocked(self.pos) {
             let up = |k: i32| self.pos + Vec3::Y * k as f32;
             let back = Vec3::new(-wish.x, 0.0, -wish.z).normalize_or_zero();
             let free = (1..=STEP_UP_BODY)
                 .map(up)
                 .chain((1..=(2.0 * HALF_W) as i32).filter(|_| back != Vec3::ZERO).map(|k| self.pos + back * k as f32))
                 .chain((1..=h as i32).map(up))
-                .find(|&p| !blocked(p));
+                .find(|&p| !way.blocked(p));
             if let Some(p) = free {
                 self.pos = p;
                 self.vel.y = self.vel.y.max(0.0);
+                way.clear = Some(p);
             }
         }
         let chest = (self.pos + Vec3::Y * (HEIGHT * 0.6)).floor().as_ivec3();
@@ -274,18 +355,20 @@ impl Player {
         let n = (dy.abs() / SUB).ceil().max(1.0) as i32;
         for _ in 0..n {
             let np = self.pos + Vec3::Y * (dy / n as f32);
-            if blocked(np) {
+            if way.blocked(np) {
                 if self.vel.y < 0.0 {
                     self.on_ground = true;
                     // settle onto the cell boundary below (on a tilted body
                     // stay where the last free step was)
                     let free = self.pos;
                     self.pos.y = self.pos.y.floor().max(np.y.ceil());
-                    if blocked(self.pos) {
+                    if way.blocked(self.pos) {
                         self.pos.y = np.y.ceil();
                     }
-                    if blocked(self.pos) {
+                    if way.blocked(self.pos) {
                         self.pos = free;
+                    } else {
+                        way.clear = Some(self.pos);
                     }
                 }
                 self.vel.y = 0.0;
@@ -293,10 +376,12 @@ impl Player {
                 break;
             }
             self.pos = np;
+            way.clear = Some(np);
         }
         if self.ledge.is_some_and(|top| self.pos.y >= top - 1e-3) {
             // up: the step forward below finds the way free
             self.pos.y = self.pos.y.round();
+            way.clear = way.clear.filter(|_| !way.land(self.pos));
             (self.ledge, self.held, self.vel.y) = (None, true, 0.0);
         }
         // horizontal, per axis, with step-up when grounded
@@ -313,21 +398,23 @@ impl Player {
                 // only ground actually covered lets the feet step up again
                 // (as on a slope): pushing against a riser does not
                 let refill = (d / n as f32).abs() * MAX_SLOPE;
-                if !blocked(np) {
+                if !way.blocked(np) {
                     self.pos = np;
+                    way.clear = Some(np);
                     self.climb = (self.climb + refill).min(STEP_UP);
                     continue;
                 }
                 let mut climbed = false;
                 if self.on_ground || was_ground {
                     // blocked by a loose body only: climb low pieces, push the rest
-                    let on_body = !self.collides_at(world, np);
+                    let on_body = !way.land(np);
                     let limit = if on_body { body_climb } else { self.climb.floor() as i32 };
                     for k in 1..=limit {
                         let up = np + Vec3::Y * k as f32;
-                        if !blocked(up) && !blocked(self.pos + Vec3::Y * k as f32) {
+                        if !way.blocked(self.pos + Vec3::Y * k as f32) && !way.blocked(up) {
                             let snapped = Vec3::new(up.x, up.y.floor(), up.z);
-                            self.pos = if blocked(snapped) { up } else { snapped };
+                            self.pos = if way.blocked(snapped) { up } else { snapped };
+                            way.clear = Some(self.pos);
                             climbed = true;
                             if on_body {
                                 body_climb -= k;
@@ -340,10 +427,9 @@ impl Player {
                 }
                 if !climbed {
                     let airborne = !self.on_ground && !was_ground;
-                    if jump && airborne && !self.held && self.ledge.is_none() && self.collides_at(world, np) {
+                    if jump && airborne && !self.held && self.ledge.is_none() && way.land(np) {
                         let reach = if self.swimming { BANK } else { LEDGE };
-                        let feet = self.pos.y.floor();
-                        self.ledge = (1..=reach as i32).map(|k| feet + k as f32).find(|&y| !blocked(Vec3::new(np.x, y, np.z)));
+                        self.ledge = way.over(np.with_y(self.pos.y.floor()), reach as i32);
                     }
                     self.vel[axis] = 0.0;
                     break;
@@ -435,6 +521,72 @@ mod tests {
         }
         assert!(hits > 400 && hits < 3600, "a mix of free and blocked boxes: {hits}");
         println!("box query: {hits}/4000 blocked, bricks {} µs, cells {} µs", t_new / 1000, t_old / 1000);
+    }
+
+    /// From a place the body is clear at, a look at only the cells it moves
+    /// into finds what a look at its whole box does, and the lowest place
+    /// over a ledge is the first one free of all those over it.
+    #[test]
+    fn moves_look_only_at_what_they_enter() {
+        use crate::gen::{generate_world, GenParams};
+        let p = GenParams { chunks: dm(1, 5, 1) * 4, ..Default::default() };
+        let w = generate_world(&p);
+        let mut rng = crate::rng::Rng::new(9);
+        let size = (p.chunks * 32).as_vec3();
+        let mut way = Way { world: &w, bodies: &|_, _| false, height: HEIGHT, clear: None };
+        let (mut free, mut met) = (0, 0);
+        for _ in 0..3000 {
+            let at = Vec3::new(rng.f32(), rng.f32(), rng.f32()) * size;
+            way.clear = None;
+            let reach = BANK as i32;
+            let over = (1..=reach).map(|k| at + Vec3::Y * k as f32).find(|&p| !way.land(p)).map(|p| p.y);
+            assert_eq!(way.over(at.with_y(at.y.floor()), reach).map(|y| y - at.y.floor()), over.map(|y| (y - at.y).round()), "over {at}");
+            if way.land(at) {
+                continue;
+            }
+            free += 1;
+            for _ in 0..12 {
+                let to = at + (Vec3::new(rng.f32(), rng.f32(), rng.f32()) - 0.5) * 8.0 * DM;
+                way.clear = None;
+                let whole = way.land(to);
+                way.clear = Some(at);
+                assert_eq!(way.land(to), whole, "from {at} to {to}");
+                met += i32::from(whole);
+            }
+        }
+        assert!(free > 300 && met > 300, "{free} places, {met} moves stopped");
+    }
+
+    /// Running through a crown costs no more than a look at its bricks: a
+    /// body of 300 000 cells was looked at cell by cell, dozens of times a
+    /// step (25 ms of it, each held the next frame up further).
+    #[test]
+    fn a_run_through_leaves_is_as_cheap_as_one_through_air() {
+        use crate::material::ids::{GRASS, LEAVES, LEAVES_LIME};
+        let mut w = arena();
+        let start = dmf(8.0, 10.0, 48.0);
+        let run = |w: &World| {
+            let mut p = Player::new(start);
+            let mut times: Vec<_> = (0..20)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    p.step(w, dmf(80.0, 0.0, 0.0), false, 1.0 / 60.0);
+                    t.elapsed()
+                })
+                .collect();
+            times.sort_unstable();
+            (p, times[10])
+        };
+        let (open, _) = run(&w);
+        // a crown in the way, of two kinds of leaves with air between them
+        let cells = (0..48 * crate::RES).flat_map(|x| (0..24 * crate::RES).flat_map(move |y| (0..12 * crate::RES).map(move |z| IVec3::new(x, y, z))));
+        let writes: Vec<_> =
+            cells.filter(|c| (c.x + c.y + c.z) % 3 != 0).map(|c| (dm(1, 10, 42) + c, if (c.x ^ c.z) & 1 == 0 { LEAVES } else { LEAVES_LIME })).collect();
+        w.write_cells(&writes);
+        w.apply_edit(4, EditShape::Box { min: dm(1, 9, 0), max: dm(49, 10, 96) }, GRASS);
+        let (through, step) = run(&w);
+        assert_eq!(through.pos, open.pos, "leaves do not slow it");
+        assert!(step < std::time::Duration::from_millis(2), "{step:?} a step");
     }
 
     /// The placement guard covers the whole body (0.6 × 1.7 m) and lets a

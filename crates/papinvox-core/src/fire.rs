@@ -9,6 +9,7 @@
 //! Like everything in the simulation it is deterministic: the chances come
 //! from a hash of the tick and the block.
 
+use crate::fasthash::FastSet;
 use crate::material::{self, ids};
 use crate::rng::hash2;
 use crate::world::{brick_of, Brick, ChangeSet, MaterialId, World, AIR, BRICK, CELLS_PER_BRICK};
@@ -40,6 +41,10 @@ pub struct Fire {
     burning: BTreeMap<(i32, i32, i32), u64>,
     pub(crate) loose: BTreeMap<(u64, i32, i32, i32), u64>,
     moving: BTreeMap<u64, contact::Wicks>,
+    /// The bricks of the land with something in them that burns: water gets
+    /// to thousands of bricks a tick, and next to none of them has a flame
+    /// near. (Derived; one that burned out stays until water comes by.)
+    lit: FastSet<IVec3>,
     /// Contact points that produced steam in the last tick (cosmetic).
     pub steam: Vec<Vec3>,
 }
@@ -254,5 +259,33 @@ mod tests {
         fire.step(&mut w, 6);
         assert!(!fire.is_burning(brick_of(plank)));
         assert_eq!(w.material(plank), ids::CHAR);
+    }
+
+    /// What is noted down as alight holds every brick that is, whoever set
+    /// it alight: a spreading fire, a player, a save.
+    #[test]
+    fn every_burning_brick_is_noted() {
+        let all_noted = |sim: &Sim| {
+            let hot = crate::material::glows().into_iter().filter(|m| m.flame > 0.0).map(|m| m.id).collect::<Vec<_>>();
+            let bricks = sim.world.chunk_coords().flat_map(|c| (0..64).map(move |i| c * 4 + IVec3::new(i % 4, i / 4 % 4, i / 16)));
+            let alight: Vec<IVec3> = bricks.filter(|&b| cells(&sim.world, b).any(|(_, m)| hot.contains(&m))).collect();
+            let missed: Vec<_> = alight.iter().filter(|b| !sim.fire.lit.contains(*b)).collect();
+            assert!(missed.is_empty(), "tick {}: {missed:?} of {}", sim.tick, alight.len());
+            alight.len()
+        };
+        let mut sim = Sim::new(scene());
+        sim.submit(Command::Ignite { at: dm(41, 28, 41) });
+        let coals = crate::world::EditShape::Box { min: dm(60, 8, 60), max: dm(63, 9, 63) };
+        sim.submit(Command::Edit { op_id: 1, shape: coals, material: ids::EMBER });
+        let mut most = 0;
+        for _ in 0..40 {
+            for _ in 0..15 {
+                sim.step();
+            }
+            most = most.max(all_noted(&sim));
+        }
+        assert!(most > 20, "{most} bricks burned");
+        let p = crate::gen::GenParams { chunks: dm(4, 2, 4), scene: crate::gen::Scene::Stored, ..Default::default() };
+        all_noted(&crate::save::read_checkpoint(&crate::save::write_checkpoint(&sim, &p)).unwrap().0);
     }
 }

@@ -2,136 +2,37 @@
 //!
 //! * Cells that share a face are connected; an edge or corner is no bond.
 //! * What reaches the world's floor or land that is not loaded is held.
-//! * The search ([`SupportJob`]) walks depth first and tries "down" first,
-//!   so a held cell usually proves it in about its height in steps instead
-//!   of flooding the terrain.
+//! * The search ([`SupportJob`]) goes by the brick: which of its 512 cells
+//!   stand on a solid column, what they are joined to in it and what that
+//!   touches in the next one are a few operations on words. It tries "down"
+//!   first, so that what is held is known after a few bricks.
 //! * Parts that come loose become rigid bodies: see [`crate::body`] and
 //!   [`crate::physics`].
 
-pub use crate::fasthash::CellHasher;
+mod bond;
+mod bricks;
+mod crown;
+mod cubes;
+pub mod fell;
+pub(crate) mod parts;
+pub(crate) mod search;
+
+pub(crate) use bricks::CellSet;
+
+use crate::bits::{and, any, less, meet, or, Bits};
 use crate::material::{blocks_ray, is_foliage};
-use crate::world::{Brick, MaterialId, Voxel, World, BRICK};
+use crate::world::{ChangeSet, MaterialId, Swap, World};
+use bricks::{first, flood, spill, Land, WAYS};
+use crown::Crown;
 use glam::IVec3;
-use std::hash::BuildHasherDefault;
+use std::sync::Arc;
 
-pub type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<CellHasher>>;
+#[cfg(test)]
+pub type HashSet<T> = crate::fasthash::FastSet<T>;
 
-/// Everything at or under this y is held.
-const FLOOR: i32 = 0;
-
-/// The most cells one walk takes in, 16 m³ of solid wood or masonry (128 MB
-/// of cells); a part larger than that is taken for held.
+/// The most cells one walk takes in, 16 m³ of solid wood or masonry; a part
+/// larger than that is taken for held.
 const MAX_WALK: usize = 8_000_000;
-
-/// What straight-down column checks already showed, per (x, z):
-/// * `gap`: (gap y, top y): every cell in `gap+1 ..= top` sits on the same
-///   solid run that ends in a gap, so its column fails too;
-/// * `solid`: (bottom y, top y) of a run proven solid and anchored at its
-///   bottom (the floor or unloaded space): every cell in it is anchored.
-#[derive(Default)]
-pub struct ColumnMemo {
-    gap: std::collections::HashMap<(i32, i32), (i32, i32), BuildHasherDefault<CellHasher>>,
-    solid: std::collections::HashMap<(i32, i32), (i32, i32), BuildHasherDefault<CellHasher>>,
-    /// Brick columns: from a uniform solid brick (key: its brick coordinates)
-    /// the walk steps down through uniform solid bricks to this brick y.
-    /// Valid only while the world does not change (cleared every run).
-    bricks: crate::fasthash::FastMap<(i32, i32, i32), i32>,
-}
-
-/// Exact shortcut: is the straight column below `p` solid down to the floor
-/// (or into unloaded space)? A vertical run of solid cells is face-connected,
-/// so this proves `p` anchored. Uniform solid bricks are skipped whole.
-/// `low` is lowered to the lowest y read.
-fn column_anchored(world: &World, p: IVec3, memo: &mut ColumnMemo, low: &mut i32) -> bool {
-    let in_solid = |memo: &ColumnMemo, y: i32| memo.solid.get(&(p.x, p.z)).copied().filter(|&(lo, hi)| y >= lo && y <= hi);
-    if in_solid(memo, p.y).is_some() {
-        return true;
-    }
-    if let Some(&(gap, top)) = memo.gap.get(&(p.x, p.z)) {
-        if p.y > gap && p.y <= top {
-            return false;
-        }
-    }
-    let mut y = p.y;
-    // cells p.y down to `lo` are solid and anchored at `lo`
-    let ok = |memo: &mut ColumnMemo, lo: i32| {
-        let e = memo.solid.entry((p.x, p.z)).or_insert((lo, p.y));
-        if e.0 == lo {
-            e.1 = e.1.max(p.y);
-        } else {
-            *e = (lo, p.y);
-        }
-        true
-    };
-    let fail = |memo: &mut ColumnMemo, gap: i32| {
-        let e = memo.gap.entry((p.x, p.z)).or_insert((gap, p.y));
-        if e.0 == gap {
-            e.1 = e.1.max(p.y);
-        } else {
-            *e = (gap, p.y);
-        }
-        false
-    };
-    loop {
-        *low = (*low).min(y);
-        if y <= FLOOR {
-            return ok(memo, y);
-        }
-        if let Some((lo, _)) = in_solid(memo, y) {
-            *low = (*low).min(lo);
-            return ok(memo, lo);
-        }
-        let q = IVec3::new(p.x, y, p.z);
-        let gb = q.div_euclid(IVec3::splat(BRICK));
-        match world.brick(gb) {
-            None => return ok(memo, y),
-            Some(Brick::Empty) => return fail(memo, y),
-            Some(Brick::Uniform(m)) => {
-                if !carries(*m) {
-                    return fail(memo, y);
-                }
-                // step down the uniform solid bricks below as the loop would,
-                // stopping where it would do anything else; remember how far
-                let entry = (gb.x, gb.y, gb.z);
-                let bottom = match memo.bricks.get(&entry) {
-                    Some(&b) => b,
-                    None => {
-                        let mut g = gb.y;
-                        loop {
-                            let next = g * BRICK - 1;
-                            if next <= FLOOR || in_solid(memo, next).is_some() {
-                                break;
-                            }
-                            match world.brick(IVec3::new(gb.x, g - 1, gb.z)) {
-                                Some(Brick::Uniform(m)) if carries(*m) => g -= 1,
-                                _ => break,
-                            }
-                        }
-                        memo.bricks.insert(entry, g);
-                        g
-                    }
-                };
-                y = bottom * BRICK - 1;
-            }
-            Some(b) => {
-                let l = q - gb * BRICK;
-                if !carries(b.get((l.x + l.y * BRICK + l.z * BRICK * BRICK) as usize)) {
-                    return fail(memo, y);
-                }
-                y -= 1;
-            }
-        }
-    }
-}
-
-const NEIGH: [IVec3; 6] = [
-    IVec3::new(0, -1, 0), // down first
-    IVec3::new(1, 0, 0),
-    IVec3::new(-1, 0, 0),
-    IVec3::new(0, 0, 1),
-    IVec3::new(0, 0, -1),
-    IVec3::new(0, 1, 0),
-];
 
 /// Does `m` hold anything up? Every solid but foliage: leaves, flowers and
 /// reeds hang on the wood or ground they touch, but a crown leaning on a
@@ -153,597 +54,446 @@ pub fn merge_runs(runs: impl IntoIterator<Item = (IVec3, u32)>) -> Vec<(IVec3, u
     out
 }
 
-/// The cells next to a removal (given as [`merge_runs`] joins it) that were not
-/// removed themselves, in the order the removal lists them (each removed
-/// cell's neighbors in `NEIGH` order), each once: the later copies of a
-/// seed are always skipped by the search, so dropping them changes nothing.
-///
-/// For a dense removal the work is done on bit rows over the padded bounding
-/// box, 64 cells at a time: the seed set is the removal grown by one cell
-/// minus the removal, and only removed cells next to a seed (the shell) are
-/// visited one by one.
-pub fn removal_seeds(runs: &[(IVec3, u32)]) -> Vec<IVec3> {
-    if runs.is_empty() {
-        return vec![];
-    }
-    let (lo, hi) = runs.iter().fold((IVec3::MAX, IVec3::MIN), |(a, b), &(c, n)| (a.min(c), b.max(c + IVec3::new(n as i32 - 1, 0, 0))));
-    let (lo, hi) = (lo - IVec3::ONE, hi + IVec3::ONE);
-    let size = hi - lo + IVec3::ONE;
-    let w = (size.x as usize).div_ceil(64);
-    let rows = size.y as usize * size.z as usize;
-    if (w * rows) as u64 > 1 << 21 {
-        // sparse over a huge box: one hash lookup per neighbor
-        let cells = || runs.iter().flat_map(|&(c, n)| (0..n as i32).map(move |k| c + IVec3::new(k, 0, 0)));
-        let gone: HashSet<IVec3> = cells().collect();
-        let mut out = vec![];
-        let mut emitted: HashSet<IVec3> = HashSet::default();
-        for r in cells() {
-            for d in NEIGH {
-                let s = r + d;
-                if !gone.contains(&s) && emitted.insert(s) {
-                    out.push(s);
-                }
+/// What a search starts from.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Seeds {
+    /// The cells that became air, and those that were put in, as runs.
+    Change { removed: Vec<(IVec3, u32)>, placed: Vec<(IVec3, u32)> },
+    /// The changes a work of several commands made; those that were put in
+    /// are asked after only `on_place`. Once it has gone through them it
+    /// goes by the cells.
+    Work { changes: Vec<Arc<Change>>, on_place: bool },
+    /// The cells to ask after, by the brick.
+    Cells(Vec<(IVec3, Bits)>),
+}
+
+/// The cells a command of a work took away and those it put in, by the brick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Change {
+    pub removed: Vec<(IVec3, Bits)>,
+    pub placed: Vec<(IVec3, Bits)>,
+}
+
+impl Change {
+    /// None if nothing solid came or went.
+    pub(crate) fn of(cs: &ChangeSet) -> Option<Arc<Self>> {
+        let swaps = cs.swaps.clone().unwrap_or_else(|| Swap::of_runs(&cs.runs).into());
+        let mut out = Self::default();
+        for s in swaps.iter().filter(|s| blocks_ray(s.old) != blocks_ray(s.new)) {
+            let to = if blocks_ray(s.new) { &mut out.placed } else { &mut out.removed };
+            match to.last_mut() {
+                Some((b, cells)) if *b == s.brick => *cells = or(cells, &s.cells),
+                _ => to.push((s.brick, s.cells)),
             }
         }
-        return out;
-    }
-    let (sy, sz) = (size.y as usize, size.z as usize);
-    let at = |c: IVec3| {
-        let d = c - lo;
-        ((d.z as usize * sy + d.y as usize) * w + (d.x as usize >> 6), d.x as u32 & 63)
-    };
-    let mut gone = vec![0u64; w * rows];
-    for &(c, n) in runs {
-        let (i, b) = at(c);
-        for (i, m) in row_words(i, b, n as usize) {
-            gone[i] |= m;
-        }
-    }
-    // rows shifted by one cell along x, carrying across words
-    let shl = |v: &[u64], i: usize| v[i] << 1 | if !i.is_multiple_of(w) { v[i - 1] >> 63 } else { 0 };
-    let shr = |v: &[u64], i: usize| v[i] >> 1 | if i % w + 1 < w { v[i + 1] << 63 } else { 0 };
-    let grow = |v: &[u64], i: usize| {
-        let row = i / w;
-        let (y, z) = (row % sy, row / sy);
-        let mut g = shl(v, i) | shr(v, i);
-        if y > 0 {
-            g |= v[i - w];
-        }
-        if y + 1 < sy {
-            g |= v[i + w];
-        }
-        if z > 0 {
-            g |= v[i - w * sy];
-        }
-        if z + 1 < sz {
-            g |= v[i + w * sy];
-        }
-        g
-    };
-    let mut seed: Vec<u64> = (0..gone.len()).map(|i| grow(&gone, i) & !gone[i]).collect();
-    let shell: Vec<u64> = (0..gone.len()).map(|i| grow(&seed, i) & gone[i]).collect();
-    let mut out = vec![];
-    for &(c, n) in runs {
-        let (i0, b0) = at(c);
-        for (i, m) in row_words(i0, b0, n as usize) {
-            // the shell cells of this run, in +x order
-            let mut bits = shell[i] & m;
-            while bits != 0 {
-                let bit = bits.trailing_zeros();
-                bits &= bits - 1;
-                let r = IVec3::new(lo.x + (i % w) as i32 * 64 + bit as i32, c.y, c.z);
-                for d in NEIGH {
-                    let s = r + d;
-                    let (j, sb) = at(s);
-                    if seed[j] >> sb & 1 != 0 {
-                        seed[j] &= !(1 << sb);
-                        out.push(s);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The words and masks covering `len` bits of a row from word `i`, bit `b`.
-fn row_words(mut i: usize, b: u32, len: usize) -> impl Iterator<Item = (usize, u64)> {
-    let (mut b, mut left) = (b as usize, len);
-    std::iter::from_fn(move || {
-        if left == 0 {
-            return None;
-        }
-        let n = left.min(64 - b);
-        let mask = if n == 64 { !0 } else { ((1u64 << n) - 1) << b };
-        let out = (i, mask);
-        left -= n;
-        i += 1;
-        b = 0;
-        Some(out)
-    })
-}
-
-/// How far leaves go with a falling frame, through leaves, in cells: about
-/// 2 m, the reach of the widest crowns around their twigs.
-pub fn crown_reach() -> u32 {
-    (20 * crate::RES) as u32
-}
-
-mod crown;
-pub mod fell;
-use crown::{Crown, CrownMask};
-
-/// A set of cells as 512-bit masks of 8³ bricks: the walks test a cell's
-/// neighbours, which share its brick, and a few thousand bricks stay in
-/// cache where a hash set of the same hundreds of thousands of cells
-/// does not.
-#[derive(Default, Clone)]
-pub(crate) struct CellSet {
-    bricks: crate::fasthash::FastMap<IVec3, [u64; 8]>,
-    len: usize,
-}
-
-impl CellSet {
-    #[inline]
-    fn at(c: IVec3) -> (IVec3, usize, u64) {
-        let i = ((c.x & 7) | (c.y & 7) << 3 | (c.z & 7) << 6) as usize;
-        (c >> 3, i >> 6, 1u64 << (i & 63))
+        (!out.removed.is_empty() || !out.placed.is_empty()).then(|| out.into())
     }
 
-    #[inline]
-    pub(crate) fn contains(&self, c: &IVec3) -> bool {
-        let (k, w, b) = Self::at(*c);
-        self.bricks.get(&k).is_some_and(|m| m[w] & b != 0)
-    }
-
-    /// True when `c` was not in the set.
-    #[inline]
-    pub(crate) fn insert(&mut self, c: IVec3) -> bool {
-        let (k, w, b) = Self::at(c);
-        let m = self.bricks.entry(k).or_insert([0; 8]);
-        let new = m[w] & b == 0;
-        m[w] |= b;
-        self.len += new as usize;
-        new
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.bricks.clear();
-        self.len = 0;
-    }
-
-    /// Add every cell of `other`.
-    pub(crate) fn union(&mut self, other: CellSet) {
-        if self.len == 0 {
-            *self = other;
-            return;
-        }
-        for (k, o) in other.bricks {
-            let m = self.bricks.entry(k).or_insert([0; 8]);
-            for w in 0..8 {
-                self.len += (o[w] & !m[w]).count_ones() as usize;
-                m[w] |= o[w];
-            }
-        }
+    /// Work units to go through it.
+    fn units(&self) -> u64 {
+        1 + (self.removed.len() + self.placed.len()) as u64 / 16
     }
 }
 
-/// Cells of the parts proven detached so far (about to leave the world):
-/// frames and loose foliage as cells, crowns as the grids that shared them out.
+/// A work whose changes are still to be gone through, as a checkpoint keeps
+/// it.
+pub(crate) struct WorkRecord {
+    pub changes: Vec<Arc<Change>>,
+    pub on_place: bool,
+    /// How many of them it has gone through.
+    pub known: usize,
+    /// It still goes on: more is to come.
+    pub going_on: bool,
+}
+
+/// The cells that became air, and those that were put in.
 #[derive(Default)]
-struct Claimed {
-    cells: CellSet,
-    crowns: Vec<CrownMask>,
+struct Changed {
+    removed: CellSet,
+    placed: CellSet,
+    /// The changes of a work that are in it.
+    known: usize,
 }
 
-impl Claimed {
-    #[inline]
-    fn contains(&self, c: &IVec3) -> bool {
-        self.cells.contains(c) || self.crowns.iter().any(|g| g.contains(*c))
+impl Changed {
+    fn add(&mut self, change: &Change, on_place: bool) {
+        change.removed.iter().for_each(|(b, cells)| self.removed.add(*b, cells));
+        if on_place {
+            change.placed.iter().for_each(|(b, cells)| self.placed.add(*b, cells));
+        }
+        self.known += 1;
+    }
+
+    /// The cells next to a removal, and all that were put in.
+    fn seeds(&self) -> Vec<(IVec3, Bits)> {
+        let mut seeds = self.removed.rim();
+        seeds.extend(self.placed.sorted());
+        seeds
+    }
+}
+
+impl Seeds {
+    pub(crate) fn cells(&self) -> Vec<(IVec3, Bits)> {
+        match self {
+            Self::Change { removed, placed } => Changed { removed: CellSet::of_runs(removed), placed: CellSet::of_runs(placed), known: 0 }.seeds(),
+            Self::Work { changes, on_place } => {
+                let mut all = Changed::default();
+                changes.iter().for_each(|c| all.add(c, *on_place));
+                all.seeds()
+            }
+            Self::Cells(cells) => cells.clone(),
+        }
+    }
+}
+
+/// Cells joined to each other, spreading by the brick.
+struct Piece {
+    seen: CellSet,
+    /// Cells found whose neighbours are yet to be looked at.
+    open: Vec<(IVec3, Bits)>,
+}
+
+impl Piece {
+    fn new(b: IVec3, cells: Bits) -> Self {
+        let mut p = Self { seen: CellSet::default(), open: vec![] };
+        p.join(b, cells);
+        p
+    }
+
+    fn join(&mut self, b: IVec3, cells: Bits) {
+        self.seen.add(b, &cells);
+        self.open.push((b, cells));
     }
 }
 
 /// A walk in progress.
 enum Walk {
-    /// Cells that carry support, from a seed that carries, with the
-    /// foliage they touch (in the order seen).
-    Frame(FrameWalk),
+    /// Cells that carry.
+    Frame(Piece),
+    /// The leaves that go with a frame that came loose.
     Crown(Box<Crown>),
     /// One side of a cut trunk against what it still touches.
-    Bond(Box<fell::Bond>),
-    /// Foliage from a foliage seed: held if it reaches a cell that carries.
-    Loose {
-        stack: Vec<IVec3>,
-        seen: CellSet,
-        cells: Vec<(IVec3, MaterialId)>,
-    },
+    Bond(Box<bond::Bond>),
+    /// Leaves by themselves: held if they reach a cell that carries.
+    Leaves(Piece),
 }
 
-#[derive(Default)]
-struct FrameWalk {
-    stack: Vec<(IVec3, i32)>,
-    seen: CellSet,
-    cells: Vec<(IVec3, MaterialId)>,
-    leaves: Vec<IVec3>,
-    leaf_seen: CellSet,
-}
-
-impl FrameWalk {
-    /// Claim a whole connected run in one brick row. Runs are disjoint:
-    /// every cell of a previously discovered run is already marked.
-    fn push(&mut self, world: &World, p: IVec3) -> (IVec3, IVec3) {
-        let brick = world.brick(p >> 3).expect("loaded structural cell");
-        let x = p.x & 7;
-        let row = ((p.y & 7) * 8 + (p.z & 7) * 64) as usize;
-        let material = |i: i32| brick.get(row + i as usize);
-        let mut a = x;
-        let mut b = x;
-        while a > 0 && carries(material(a - 1)) {
-            a -= 1;
-        }
-        while b < 7 && carries(material(b + 1)) {
-            b += 1;
-        }
-        let start = p - IVec3::X * (x - a);
-        for i in a..=b {
-            let c = start + IVec3::X * (i - a);
-            self.seen.insert(c);
-            self.cells.push((c, material(i)));
-        }
-        self.stack.push((start, b - a + 1));
-        (start, start + IVec3::X * (b - a))
-    }
-}
-
-/// A support search that stops after any number of work units and resumes
-/// on a later tick: one pop of a walk, or one seed, is one unit. It
-/// walks from the cells next to removed cells first, then (with support on
-/// placement) from the placed cells; the parts it proves detached are
-/// published together when it is done. It keeps a box of every cell it read,
-/// so a solid change elsewhere does not make it start over.
+/// A support search that stops after any number of work units and goes on
+/// at a later tick: a brick of seeds, a brick of a walk is one. It walks
+/// from the cells next to what was removed, and (with support on placement)
+/// from those put in; the parts it proves loose leave the world together
+/// when it is done. It keeps a box of all it looked at, so that a solid
+/// change elsewhere does not make it start over.
 ///
-/// Only cells that [`carry`](carries) hold anything up. A detached frame
+/// Only cells that [`carry`](carries) hold anything up. A loose frame
 /// (wood, stone, planks) takes along the leaves nearer to it than to
 /// anything else, and leaves left with nothing that carries fall on their own.
 pub struct SupportJob {
-    /// Seeds next to removed cells, and placed cells (support on placement).
-    pub removal: Vec<IVec3>,
-    pub placed: Vec<IVec3>,
-    /// The trunk this job's cut went through, if it did.
-    pub felled: Option<fell::Felled>,
-    /// Sides of that cut weighed so far.
-    weighed: usize,
-    /// Work units since the job (re)started: re-running this many units on
-    /// the same world rebuilds the job's state (checkpoints).
+    seeds: Seeds,
+    /// The trunks its cuts went through.
+    pub felled: Vec<fell::Felled>,
+    /// Work units since the job (re)started: this many units run again on
+    /// the same world give the same state (checkpoints).
     pub units: u64,
-    phase: usize,
-    next: usize,
-    /// Seeds found on the way (leaves beyond a crown's reach), after the
-    /// phase's own seeds.
-    extra: Vec<IVec3>,
-    walk: Option<Walk>,
-    claimed: Claimed,
-    anchored: CellSet,
-    /// Foliage proven to hang on something that carries (since the last claim).
-    leaf_held: CellSet,
-    memo: ColumnMemo,
-    found: [Vec<Vec<(IVec3, MaterialId)>>; 2],
-    lo: IVec3,
-    hi: IVec3,
     pub budget_hits: u64,
+    state: State,
+}
+
+#[derive(Default)]
+struct State {
+    /// The seeds' cells, once they are worked out, and after them those met
+    /// on the way (leaves beyond a crown's reach).
+    ask: Option<Vec<(IVec3, Bits)>>,
+    /// What a work changed, as far as it was gone through.
+    changed: Changed,
+    next: usize,
+    /// Sides of the cut weighed so far.
+    weighed: usize,
+    walk: Option<Walk>,
+    land: Land,
+    /// Cells proven held.
+    held: CellSet,
+    /// Leaves proven to hang on something that carries.
+    hang: CellSet,
+    /// The cells of the parts that came loose.
+    loose: CellSet,
+    found: Vec<CellSet>,
+    done: bool,
 }
 
 impl SupportJob {
-    /// A job for the cells that became non-solid (`removed`, as runs) and, if given,
-    /// the cells that became solid.
-    pub fn new(removed: &[(IVec3, u32)], placed: Vec<IVec3>) -> Self {
-        Self::from_seeds(removal_seeds(removed), placed)
+    /// A job for the cells that became air or water and those that were
+    /// put in, as runs.
+    pub fn new(removed: Vec<(IVec3, u32)>, placed: Vec<(IVec3, u32)>) -> Self {
+        Self::from_seeds(Seeds::Change { removed, placed })
     }
 
-    /// A job from seed lists as saved in a checkpoint.
-    pub fn from_seeds(removal: Vec<IVec3>, placed: Vec<IVec3>) -> Self {
-        Self {
-            removal,
-            placed,
-            felled: None,
-            weighed: 0,
-            units: 0,
-            phase: 0,
-            next: 0,
-            extra: vec![],
-            walk: None,
-            claimed: Claimed::default(),
-            anchored: CellSet::default(),
-            leaf_held: CellSet::default(),
-            memo: ColumnMemo::default(),
-            found: [vec![], vec![]],
-            lo: IVec3::MAX,
-            hi: IVec3::MIN,
-            budget_hits: 0,
+    pub(crate) fn from_seeds(seeds: Seeds) -> Self {
+        Self { seeds, felled: vec![], units: 0, budget_hits: 0, state: State::default() }
+    }
+
+    /// See to what an older job that has to start over was asked, too.
+    pub(crate) fn take_over(&mut self, older: SupportJob) {
+        // (the next blow into a cut is not a second one)
+        let cuts = older.felled.into_iter().filter(|f| !self.felled.iter().any(|new| new.same(f)));
+        let cuts: Vec<_> = cuts.collect();
+        self.felled.splice(0..0, cuts);
+        match (&mut self.seeds, older.seeds) {
+            (Seeds::Change { removed, placed }, Seeds::Change { removed: before, placed: put }) => {
+                removed.splice(0..0, before);
+                placed.splice(0..0, put);
+            }
+            (seeds, before) => {
+                let mut all = CellSet::default();
+                before.cells().iter().chain(&seeds.cells()).for_each(|(b, cells)| all.add(*b, cells));
+                *seeds = Seeds::Cells(all.sorted());
+            }
         }
+        self.restart();
+    }
+
+    pub(crate) fn of_work(&self) -> bool {
+        matches!(self.seeds, Seeds::Work { .. })
+    }
+
+    /// The work it has yet to go through, for a checkpoint.
+    pub(crate) fn work(&self) -> Option<WorkRecord> {
+        let Seeds::Work { changes, on_place } = &self.seeds else { return None };
+        Some(WorkRecord { changes: changes.clone(), on_place: *on_place, known: self.state.changed.known, going_on: false })
+    }
+
+    /// Go through the first `known` changes of a work, as it had by the
+    /// checkpoint.
+    pub(crate) fn go_through(&mut self, known: usize) {
+        while self.state.changed.known < known && self.gather() > 0 {}
+    }
+
+    pub(crate) fn seeds(&self) -> &Seeds {
+        &self.seeds
     }
 
     /// Forget all progress (a solid cell it depends on changed).
     pub fn restart(&mut self) {
-        let (removal, placed) = (std::mem::take(&mut self.removal), std::mem::take(&mut self.placed));
-        let felled = self.felled.take();
-        *self = Self { felled, ..Self::from_seeds(removal, placed) };
+        let far = self.units > 1000 || self.state.changed.known > 0;
+        let old = std::mem::take(&mut self.state);
+        (self.units, self.budget_hits) = (0, 0);
+        if far {
+            // (letting go of all it has seen can take a while)
+            crate::crew::spawn(move || drop(old));
+        }
     }
 
     pub fn done(&self) -> bool {
-        self.phase >= 2
+        self.state.done
     }
 
-    /// Could a change at `c` alter this job's outcome?
-    pub fn reads(&self, c: IVec3) -> bool {
-        c.cmpge(self.lo - IVec3::ONE).all() && c.cmple(self.hi + IVec3::ONE).all()
-    }
-
-    /// Box of the cells read so far (min, max); empty before any read.
+    /// Box of the cells whose change can alter the outcome; empty before any
+    /// was looked at.
     pub fn read_box(&self) -> (IVec3, IVec3) {
-        (self.lo - IVec3::ONE, self.hi + IVec3::ONE)
-    }
-
-    fn touch(&mut self, p: IVec3) {
-        self.lo = self.lo.min(p);
-        self.hi = self.hi.max(p);
-    }
-
-    /// The parts found, each cell with its material (in walk order):
-    /// removal parts, then placement parts that do not overlap them.
-    pub fn take_parts(&mut self) -> Vec<Vec<(IVec3, MaterialId)>> {
-        let mut parts = std::mem::take(&mut self.found[0]);
-        let placed = std::mem::take(&mut self.found[1]);
-        if !placed.is_empty() {
-            let taken: HashSet<IVec3> = parts.iter().flatten().map(|c| c.0).collect();
-            parts.extend(placed.into_iter().filter(|part| !part.iter().any(|c| taken.contains(&c.0))));
+        let land = &self.state.land;
+        if land.lo.x > land.hi.x {
+            return (land.lo, land.hi);
         }
-        parts
+        (land.lo - IVec3::ONE, land.hi + IVec3::ONE)
     }
 
-    /// Do up to `units` units of work; returns the units used. A seed that
-    /// is skipped (not solid, or already decided) costs nothing: the edge of
-    /// a big brush has many of them and they are cheap.
+    /// The parts found.
+    pub(crate) fn take_parts(&mut self) -> Vec<CellSet> {
+        std::mem::take(&mut self.state.found)
+    }
+
+    /// Do `units` units of work (the last step may go a little past them);
+    /// returns the units used.
     pub fn run(&mut self, world: &World, units: u64) -> u64 {
-        // the world may have changed since the last run
-        self.memo.bricks.clear();
         let mut used = 0;
         while used < units && !self.done() {
-            used += if self.walk.is_none() { self.next_seed(world) } else { self.walk_step(world) };
+            // (these are not units of what the seeds are asked)
+            let on_the_way = self.gather();
+            if on_the_way == 0 {
+                let done = self.step(world);
+                self.units += done;
+                used += done;
+            }
+            used += on_the_way;
         }
-        // On to the next step that costs something, so that the units alone
-        // tell how far a search is (one run again from a checkpoint).
-        while !self.done() && self.walk.is_none() && self.free_seed_ahead(world) {
-            self.next_seed(world);
-        }
-        self.units += used;
         used
     }
 
-    /// Would the next seed cost nothing?
-    fn free_seed_ahead(&self, world: &World) -> bool {
-        let seeds = if self.phase == 0 { &self.removal } else { &self.placed };
-        let Some(&s) = seeds.get(self.next).or_else(|| self.extra.get(self.next - seeds.len())) else {
-            // the end of a phase, unless a cut trunk has still to be weighed
-            return !self.bond_ahead();
-        };
-        let m = world.material(s);
-        self.claimed.contains(&s) || if is_foliage(m) { self.leaf_held.contains(&s) } else { self.anchored.contains(&s) || !carries(m) }
+    /// Go through the next change of a work. Returns the units that took,
+    /// none if there is no more.
+    fn gather(&mut self) -> u64 {
+        let s = &mut self.state;
+        let Seeds::Work { changes, on_place } = &self.seeds else { return 0 };
+        let Some(change) = changes.get(s.changed.known).filter(|_| s.ask.is_none()) else { return 0 };
+        s.changed.add(change, *on_place);
+        change.units()
     }
 
-    /// Is there a side of a cut trunk left to weigh? None is once a side
-    /// came loose.
-    fn bond_ahead(&self) -> bool {
-        self.phase == 0 && self.felled.as_ref().is_some_and(|f| self.weighed < f.sides.len() && !f.sides.iter().flatten().any(|c| self.claimed.contains(c)))
-    }
-
-    /// A part is proven detached: claim its cells. Foliage proven held so
-    /// far may have hung on it.
-    fn publish(&mut self, cells: Vec<(IVec3, MaterialId)>, seen: CellSet, crown: Option<CrownMask>) {
-        self.claimed.cells.union(seen);
-        self.claimed.crowns.extend(crown);
-        self.found[self.phase].push(cells);
-        self.leaf_held.clear();
-    }
-
-    /// Start the walk from the next seed (or finish the phase); returns the
-    /// units it cost.
-    fn next_seed(&mut self, world: &World) -> u64 {
-        let seeds = if self.phase == 0 { &self.removal } else { &self.placed };
-        let s = match seeds.get(self.next) {
-            Some(&s) => s,
-            None => match self.extra.get(self.next - seeds.len()) {
-                Some(&s) => s,
-                None if self.bond_ahead() => {
-                    let felled = self.felled.as_ref().unwrap();
-                    let bond = fell::Bond::new(world, &felled.sides[self.weighed], felled.over(self.weighed));
-                    self.weighed += 1;
-                    self.walk = Some(Walk::Bond(Box::new(bond)));
-                    return 1;
-                }
-                None => {
-                    // the placement pass starts from fresh caches
-                    self.phase += 1;
-                    self.next = 0;
-                    self.extra = vec![];
-                    self.claimed = Claimed::default();
-                    self.anchored = CellSet::default();
-                    self.leaf_held = CellSet::default();
-                    self.memo = ColumnMemo::default();
-                    return 0;
-                }
-            },
-        };
-        self.next += 1;
-        self.touch(s);
-        let m = world.material(s);
-        if self.claimed.contains(&s) {
-            return 0;
-        }
-        if is_foliage(m) {
-            if self.leaf_held.contains(&s) {
-                return 0;
-            }
-            let mut seen = CellSet::default();
-            seen.insert(s);
-            self.walk = Some(Walk::Loose { stack: vec![s], seen, cells: vec![(s, m)] });
-            return 1;
-        }
-        if self.anchored.contains(&s) || !carries(m) {
-            return 0;
-        }
-        let mut low = s.y;
-        let up = s.y <= FLOOR || column_anchored(world, s, &mut self.memo, &mut low);
-        self.touch(IVec3::new(s.x, low, s.z));
-        if up {
-            self.anchored.insert(s);
-            return 1;
-        }
-        let mut walk = FrameWalk::default();
-        let (lo, hi) = walk.push(world, s);
-        self.touch(lo);
-        self.touch(hi);
-        self.walk = Some(Walk::Frame(walk));
-        1
-    }
-
-    /// One pop of the walk (one unit), or a bigger step of it and its units.
-    fn walk_step(&mut self, world: &World) -> u64 {
-        match self.walk.take().unwrap() {
-            Walk::Frame(walk) => self.frame_pop(world, walk),
-            Walk::Loose { stack, seen, cells } => self.loose_pop(world, stack, seen, cells),
-            Walk::Bond(mut bond) => {
-                let verdict = bond.step(world, &mut self.memo);
-                if bond.lo.x <= bond.hi.x {
-                    self.touch(bond.lo);
-                    self.touch(bond.hi);
-                }
-                match verdict {
-                    fell::Verdict::Working(units) => {
-                        self.walk = Some(Walk::Bond(bond));
-                        return units;
-                    }
-                    fell::Verdict::Held => {}
-                    fell::Verdict::Loose(cells, seen, leaves) => {
-                        self.walk = Some(Walk::Crown(Box::new(Crown::new(cells, seen, leaves, self.lo, self.hi))));
-                    }
+    fn step(&mut self, world: &World) -> u64 {
+        let s = &mut self.state;
+        match s.walk.take() {
+            None => return self.ask(world),
+            Some(Walk::Frame(piece)) => {
+                if s.spread_frame(world, piece) {
+                    self.budget_hits += 1;
                 }
             }
-            Walk::Crown(mut crown) => {
-                if crown.step(world, &self.claimed) {
-                    let (cells, frame, mask, frontier) = crown.finish();
-                    self.publish(cells, frame, Some(mask));
-                    self.extra.extend(frontier);
+            Some(Walk::Leaves(piece)) => {
+                if s.spread_leaves(world, piece) {
+                    self.budget_hits += 1;
+                }
+            }
+            Some(Walk::Crown(mut crown)) => {
+                if crown.step(world, &mut s.land, &s.loose) {
+                    let (part, beyond) = crown.finish();
+                    s.come_loose(part);
+                    s.ask.as_mut().expect("asked").extend(beyond);
                 } else {
-                    self.touch(crown.lo);
-                    self.touch(crown.hi);
-                    self.walk = Some(Walk::Crown(crown));
+                    s.walk = Some(Walk::Crown(crown));
+                }
+            }
+            Some(Walk::Bond(mut bond)) => {
+                let verdict = bond.step(world, &mut s.land);
+                match verdict {
+                    bond::Verdict::Working => s.walk = Some(Walk::Bond(bond)),
+                    bond::Verdict::Held => {}
+                    bond::Verdict::Loose(part) => s.walk = Some(Walk::Crown(Box::new(Crown::new(part)))),
                 }
             }
         }
         1
     }
 
-    /// One run of the walk over cells that carry, noting the foliage it
-    /// touches.
-    fn frame_pop(&mut self, world: &World, mut walk: FrameWalk) {
-        let Some((p, len)) = walk.stack.pop() else {
-            self.walk = Some(Walk::Crown(Box::new(Crown::new(walk.cells, walk.seen, walk.leaves, self.lo, self.hi))));
-            return;
-        };
-        let mut low = p.y;
-        let up = p.y <= FLOOR || column_anchored(world, p, &mut self.memo, &mut low);
-        self.touch(IVec3::new(p.x, low, p.z));
-        if up || walk.seen.len() > MAX_WALK {
-            self.budget_hits += u64::from(!up);
-            self.anchored.union(walk.seen);
-            return;
-        }
-        for d in NEIGH.iter().rev() {
-            let (from, end) = if d.x > 0 {
-                (len - 1, len)
-            } else if d.x < 0 {
-                (0, 1)
+    /// Ask after the next brick of seeds.
+    fn ask(&mut self, world: &World) -> u64 {
+        let s = &mut self.state;
+        let Some(ask) = &s.ask else {
+            let cells = if matches!(self.seeds, Seeds::Work { .. }) {
+                // (should it have to start over it need not go there again)
+                let cells = std::mem::take(&mut s.changed).seeds();
+                self.seeds = Seeds::Cells(cells.clone());
+                cells
             } else {
-                (0, len)
+                self.seeds.cells()
             };
-            // a run lies in one brick row, so its neighbours in one
-            // direction do too: one brick lookup for them all
-            let brick = world.brick((p + IVec3::X * from + *d) >> 3);
-            for x in from..end {
-                let q = p + IVec3::X * x + *d;
-                if walk.seen.contains(&q) {
-                    continue;
+            let units = 1 + cells.len() as u64 / 16;
+            s.ask = Some(cells);
+            return units;
+        };
+        let Some(&(b, cells)) = ask.get(s.next) else {
+            // the rest that was cut off a trunk, unless a side came loose
+            let of = self.felled.get(s.weighed / 2);
+            let loose = |f: &fell::Felled| f.sides.iter().flatten().any(|(b, cells)| meet(cells, &s.loose.of(*b)));
+            match of {
+                Some(f) if loose(f) => s.weighed = (s.weighed / 2 + 1) * 2,
+                Some(f) => {
+                    let side = s.weighed % 2;
+                    s.walk = Some(Walk::Bond(Box::new(bond::Bond::new(world, &mut s.land, &f.sides[side], f.over(side)))));
+                    s.weighed += 1;
                 }
-                let v = match brick {
-                    None => Voxel::Unloaded,
-                    Some(b) => match b.get(crate::world::cell_index_in_brick(q)) {
-                        crate::world::AIR => Voxel::Air,
-                        m => Voxel::Solid(m),
-                    },
-                };
-                if v == Voxel::Unloaded || self.anchored.contains(&q) {
-                    self.anchored.union(walk.seen);
-                    return;
-                }
-                if let Voxel::Solid(m) = v {
-                    if carries(m) {
-                        let (lo, hi) = walk.push(world, q);
-                        self.touch(lo);
-                        self.touch(hi);
-                    } else if is_foliage(m) && walk.leaf_seen.insert(q) {
-                        walk.leaves.push(q);
-                    }
-                }
+                None => s.done = true,
             }
+            return 1;
+        };
+        let look = s.land.look(world, b);
+        let (loose, held) = (s.loose.of(b), s.held.of(b));
+        let carry = less(&look.carry, &loose);
+        let mut left = less(&and(&cells, &carry), &or(&look.stands, &held));
+        if any(&left) {
+            // (most are joined to what stands right there in the brick)
+            let more = flood(&or(&look.stands, &held), &carry);
+            s.held.add(b, &more);
+            left = less(&left, &more);
         }
-        self.walk = Some(Walk::Frame(walk));
+        if let Some(one) = first(&left) {
+            s.walk = Some(Walk::Frame(Piece::new(b, flood(&one, &carry))));
+            return 1;
+        }
+        let leaf = less(&look.leaf, &loose);
+        match first(&less(&and(&cells, &leaf), &s.hang.of(b))) {
+            Some(one) => s.walk = Some(Walk::Leaves(Piece::new(b, flood(&one, &leaf)))),
+            // (as long as a walk starts from it, it is asked again)
+            None => s.next += 1,
+        }
+        1
+    }
+}
+
+impl State {
+    /// A part is loose. Leaves proven to hang so far may have hung on it.
+    fn come_loose(&mut self, part: CellSet) {
+        self.loose.union(&part);
+        self.found.push(part);
+        self.hang.clear();
     }
 
-    /// Foliage walk: held as soon as it reaches a cell that carries (or
-    /// foliage already proven held); cells of parts already claimed are gone.
-    fn loose_pop(&mut self, world: &World, mut stack: Vec<IVec3>, mut seen: CellSet, mut cells: Vec<(IVec3, MaterialId)>) {
-        let Some(p) = stack.pop() else {
-            self.publish(cells, seen, None);
-            return;
+    /// The next brick of cells that carry. True if they are too many to be
+    /// taken for loose.
+    fn spread_frame(&mut self, world: &World, mut piece: Piece) -> bool {
+        let Some((b, cells)) = piece.open.pop() else {
+            self.walk = Some(Walk::Crown(Box::new(Crown::new(piece.seen))));
+            return false;
         };
-        self.touch(p);
-        if seen.len() > MAX_WALK {
-            self.leaf_held.union(seen);
-            self.budget_hits += 1;
-            return;
-        }
-        for d in NEIGH.iter().rev() {
-            let q = p + *d;
-            if seen.contains(&q) || self.claimed.contains(&q) {
+        // (down is put on last and so looked at first)
+        for (way, d) in WAYS.into_iter().enumerate().rev() {
+            let over = spill(&cells, way);
+            if !any(&over) {
                 continue;
             }
-            match world.get(q) {
-                Voxel::Unloaded => {
-                    self.leaf_held.union(seen);
-                    return;
-                }
-                Voxel::Solid(m) if carries(m) || (is_foliage(m) && self.leaf_held.contains(&q)) => {
-                    self.leaf_held.union(seen);
-                    return;
-                }
-                Voxel::Solid(m) if is_foliage(m) => {
-                    seen.insert(q);
-                    stack.push(q);
-                    cells.push((q, m));
-                }
-                _ => {}
+            let n = b + d;
+            let look = self.land.look(world, n);
+            let holds = or(&look.stands, &self.held.of(n));
+            let carry = less(&look.carry, &self.loose.of(n));
+            // (what was seen there has all it is joined to in the brick)
+            let joined = flood(&less(&and(&over, &carry), &piece.seen.of(n)), &carry);
+            if meet(&over, &holds) || meet(&joined, &holds) {
+                self.held.union(&piece.seen);
+                self.held.add(n, &joined);
+                return false;
+            }
+            if any(&joined) {
+                piece.join(n, joined);
             }
         }
-        self.walk = Some(Walk::Loose { stack, seen, cells });
+        let many = piece.seen.len() > MAX_WALK;
+        if many {
+            self.held.union(&piece.seen);
+        } else {
+            self.walk = Some(Walk::Frame(piece));
+        }
+        many
+    }
+
+    /// The next brick of leaves: held as soon as they touch a cell that
+    /// carries, or leaves that hang on one. True if they are too many.
+    fn spread_leaves(&mut self, world: &World, mut piece: Piece) -> bool {
+        let Some((b, cells)) = piece.open.pop() else {
+            self.come_loose(piece.seen);
+            return false;
+        };
+        let carry = less(&self.land.look(world, b).carry, &self.loose.of(b));
+        let mut hangs = meet(&bricks::grow(&cells), &carry);
+        for (way, d) in WAYS.into_iter().enumerate().rev() {
+            let over = spill(&cells, way);
+            if hangs || !any(&over) {
+                continue;
+            }
+            let n = b + d;
+            let (look, loose) = (self.land.look(world, n), self.loose.of(n));
+            hangs = meet(&over, &or(&less(&look.carry, &loose), &self.hang.of(n)));
+            let leaf = less(&look.leaf, &loose);
+            let new = less(&and(&over, &leaf), &piece.seen.of(n));
+            if !hangs && any(&new) {
+                piece.join(n, flood(&new, &leaf));
+            }
+        }
+        let many = piece.seen.len() > MAX_WALK;
+        if hangs || many {
+            self.hang.union(&piece.seen);
+        } else {
+            self.walk = Some(Walk::Leaves(piece));
+        }
+        many && !hangs
     }
 }
 
@@ -769,11 +519,64 @@ mod tests {
 
     /// The parts a removal leaves loose.
     fn loose(w: &World, cs: &crate::world::ChangeSet) -> Vec<Vec<(IVec3, MaterialId)>> {
-        let mut job = SupportJob::new(&merge_runs(cs.runs.iter().map(|r| (r.start, r.len))), vec![]);
+        let mut job = SupportJob::new(merge_runs(cs.runs.iter().map(|r| (r.start, r.len))), vec![]);
         while !job.done() {
             job.run(w, 1000);
         }
-        job.take_parts()
+        job.take_parts().iter().map(|p| p.cells(w)).collect()
+    }
+
+    /// In heaps of random boxes, what a dig leaves loose is what a plain walk
+    /// from cell to cell does not find held; and a search in small steps,
+    /// or run again from its units, comes to the same.
+    #[test]
+    fn a_dig_leaves_loose_what_reaches_nothing_that_stands() {
+        let mut rng = crate::rng::Rng::new(3);
+        let mut found = 0;
+        for round in 0..60 {
+            let mut w = world();
+            for k in 0..70 {
+                let at = IVec3::new(rng.range_i32(0, 90), rng.range_i32(2, 56), rng.range_i32(0, 60));
+                let size = IVec3::new(rng.range_i32(1, 24), rng.range_i32(1, 14), rng.range_i32(1, 24));
+                w.fill_box(at, (at + size).min(IVec3::new(96, 64, 64)), [STONE, PLANKS, AIR][k % 3]);
+            }
+            let at = IVec3::new(rng.range_i32(10, 80), rng.range_i32(8, 50), rng.range_i32(10, 50));
+            let (_, cs) = w.apply_edit(9, EditShape::Sphere { center: at, radius: 6.0 + round as f32 % 14.0 }, AIR);
+            // what is held, cell by cell from the floor and the edges
+            let inside = |c: IVec3| w.is_loaded(c);
+            let mut held = HashSet::default();
+            let mut stack: Vec<IVec3> = (0..64 * 64 * 96).map(|i| IVec3::new(i % 96, i / 96 % 64, i / 96 / 64)).collect();
+            stack.retain(|&c| carries(w.material(c)) && WAYS.iter().any(|&d| !inside(c + d)) && held.insert(c));
+            while let Some(c) = stack.pop() {
+                stack.extend(WAYS.map(|d| c + d).into_iter().filter(|&q| carries(w.material(q)) && held.insert(q)));
+            }
+            let seeds = cs.cells().flat_map(|c| WAYS.map(|d| c.0 + d)).filter(|&q| carries(w.material(q)) && !held.contains(&q));
+            let mut want = HashSet::default();
+            let mut stack: Vec<IVec3> = seeds.filter(|&q| want.insert(q)).collect();
+            while let Some(c) = stack.pop() {
+                stack.extend(WAYS.map(|d| c + d).into_iter().filter(|&q| carries(w.material(q)) && want.insert(q)));
+            }
+            let runs = merge_runs(cs.runs.iter().filter(|r| r.old != AIR).map(|r| (r.start, r.len)));
+            let (mut whole, mut steps) = (SupportJob::new(runs.clone(), vec![]), SupportJob::new(runs, vec![]));
+            whole.run(&w, u64::MAX);
+            while !steps.done() {
+                steps.run(&w, 3);
+                let mut again = SupportJob::from_seeds(Seeds::Cells(steps.seeds().cells()));
+                again.run(&w, steps.units);
+                assert_eq!((again.units, again.read_box(), again.done()), (steps.units, steps.read_box(), steps.done()));
+                if steps.units > 60 {
+                    steps.run(&w, u64::MAX);
+                }
+            }
+            let parts = |mut j: SupportJob| j.take_parts().iter().map(|p| p.cells(&w)).collect::<Vec<_>>();
+            let whole = parts(whole);
+            assert_eq!(whole, parts(steps));
+            let got: HashSet<IVec3> = whole.iter().flatten().map(|c| c.0).collect();
+            assert!(got == want, "round {round}: {} cells loose, {} by the plain walk", got.len(), want.len());
+            assert_eq!(got.len(), whole.iter().map(Vec::len).sum::<usize>(), "no cell is in two parts");
+            found += whole.len();
+        }
+        assert!(found > 40, "{found} parts in all");
     }
 
     /// Two-support beam: cut one → fixed; cut both → one moving component.
@@ -808,8 +611,9 @@ mod tests {
     /// Leaves hold nothing up: a tree whose crown leans on its neighbour's
     /// crown and on a curtain of leaves down to the ground still falls when
     /// its trunk is cut. It takes the leaves nearer to it than to anything
-    /// else (its whole crown, none of the neighbour's, the top of the
-    /// curtain), and no foliage is left hanging on nothing.
+    /// else, counted by the cube of 4³ (its whole crown, none of the
+    /// neighbour's, the top of the curtain), and no foliage is left hanging on
+    /// nothing.
     #[test]
     fn leaves_hold_nothing_up() {
         let mut w = world();
@@ -828,7 +632,8 @@ mod tests {
         let count = |m| parts[0].iter().filter(|c| c.1 == m).count();
         assert_eq!(count(LOG), 2 * 2 * 21, "the trunk above the cut");
         assert_eq!(count(LEAVES), 16 * 12 * 14 - 2 * 8 * 2, "its whole crown (less the trunk inside it)");
-        assert_eq!(count(LEAVES_BIRCH), 0, "none of the neighbour's");
+        let theirs = |c: &&(IVec3, MaterialId)| c.1 == LEAVES_BIRCH && c.0.x >= 32;
+        assert_eq!(parts[0].iter().filter(theirs).count(), 0, "none of the neighbour's past the cubes that hold leaves of both");
         assert!(count(LEAVES_PINK) > 0 && count(LEAVES_PINK) < 2 * 2 * 20, "the top of the curtain");
         let runs: Vec<(IVec3, u32, MaterialId)> = parts[0].iter().map(|&(c, _)| (c, 1, AIR)).collect();
         w.write_runs(&runs);
@@ -844,7 +649,7 @@ mod tests {
                     }
                     let (mut stack, mut held) = (vec![c], false);
                     while let Some(p) = stack.pop() {
-                        for d in NEIGH {
+                        for d in WAYS {
                             let q = p + d;
                             let m = w.material(q);
                             held |= carries(m);
@@ -856,39 +661,6 @@ mod tests {
                     assert!(held, "leaves at {c} hang on nothing");
                 }
             }
-        }
-    }
-
-    /// The bit-row seed extraction gives the plain neighbor walk's seeds,
-    /// first copies only, in the same order (dense, sparse, x rows wider
-    /// than a word, and a huge sparse box).
-    #[test]
-    fn removal_seeds_match_neighbor_walk() {
-        let mut rng = crate::rng::Rng::new(7);
-        let mut cases: Vec<Vec<IVec3>> = vec![];
-        for (n, span) in [(400, IVec3::new(9, 7, 8)), (3000, IVec3::new(150, 6, 5)), (60, IVec3::new(40, 40, 40))] {
-            let mut cells: Vec<IVec3> =
-                (0..n).map(|_| IVec3::new(rng.range_i32(-3, span.x - 3), rng.range_i32(5, span.y + 5), rng.range_i32(-70, span.z - 70))).collect();
-            let mut seen = HashSet::default();
-            cells.retain(|c| seen.insert(*c));
-            cases.push(cells);
-        }
-        cases.push((0..20).map(|i| IVec3::new(i * 3, i * 2, 0)).collect());
-        cases.push(vec![IVec3::new(0, 0, 0), IVec3::new(5000, 3000, 4000)]);
-        cases.push(vec![IVec3::new(63, 1, 1), IVec3::new(64, 1, 1), IVec3::new(127, 1, 1), IVec3::new(128, 2, 1)]);
-        for cells in &cases {
-            let gone: HashSet<IVec3> = cells.iter().copied().collect();
-            let mut want = vec![];
-            let mut emitted = HashSet::default();
-            for &r in cells {
-                for d in NEIGH {
-                    let s = r + d;
-                    if !gone.contains(&s) && emitted.insert(s) {
-                        want.push(s);
-                    }
-                }
-            }
-            assert_eq!(removal_seeds(&merge_runs(cells.iter().map(|&c| (c, 1)))), want);
         }
     }
 }

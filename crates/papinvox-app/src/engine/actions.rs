@@ -128,11 +128,11 @@ impl Engine {
     fn ctrl_key(&mut self, key: KeyCode) -> bool {
         match key {
             KeyCode::KeyZ => {
-                self.undo_last();
+                self.take_back(false);
                 true
             }
             KeyCode::KeyY => {
-                self.redo_last();
+                self.take_back(true);
                 true
             }
             KeyCode::KeyF => {
@@ -201,11 +201,7 @@ impl Engine {
                         self.build_event(BuildEvent::EndStroke);
                     }
                     // a tired player's strokes come no faster for clicking
-                    if self.menu.tool.works()
-                        && self.controls.work_pace > 1.0
-                        && self.last_edit_tick > 0
-                        && self.sim.tick < self.last_edit_tick + self.stroke_delay()
-                    {
+                    if self.menu.tool.works() && self.controls.work_pace > 1.0 && !self.hands_ready() {
                         return;
                     }
                     self.press_tool();

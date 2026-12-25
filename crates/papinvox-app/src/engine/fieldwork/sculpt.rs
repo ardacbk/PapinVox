@@ -108,7 +108,7 @@ impl Engine {
     /// The button was pressed anew: go on from a free end under the
     /// crosshair or start another gesture.
     pub(in crate::engine) fn press_tool(&mut self) {
-        self.field.felled = false;
+        self.field.cut = None;
         if let Some(p) = &mut self.field.pen {
             p.lifted = true;
         }

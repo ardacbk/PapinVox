@@ -162,8 +162,11 @@ fn main() {
     if let Some(dir) = args.value_or("--shot", "output/shots") {
         return stills::views(open(&args, imported), dir, &args, &config);
     }
+    if let Some(dir) = args.value_or("--steady", "output/steady") {
+        return stills::steady(open(&args, imported), dir, &args, &config);
+    }
     if args.has("--bench") {
-        return benchmark(&mut open(&args, imported), &mut Demo::default(), &config).unwrap_or_else(|e| refuse(e));
+        return benchmark(&mut open(&args, imported), &mut Demo::default(), &config, args.value("--bench")).unwrap_or_else(|e| refuse(e));
     }
     // the world is made behind the loading screen
     let make = move || {

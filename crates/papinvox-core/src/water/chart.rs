@@ -19,6 +19,8 @@ const PATCHES: i32 = ACROSS / PATCH;
 const STEP: i32 = 2;
 /// How far froth goes along with the current, in columns.
 const TRAIL: f32 = 70.0;
+/// The fastest current a texel holds, m/s.
+pub const FASTEST: f32 = 4.0;
 /// The coarse scales show water on the move only this often, ticks.
 const SELDOM: u64 = 8;
 
@@ -28,6 +30,16 @@ const SELDOM: u64 = 8;
 pub struct Surface {
     pub speed: [f32; 2],
     pub froth: f32,
+}
+
+impl Surface {
+    /// As the graphics card has it: the speed as a part of [`FASTEST`], and
+    /// the froth, in 127ths.
+    fn texel(&self) -> [i8; 4] {
+        // (whole numbers up from -127, rounded by cutting off)
+        let part = |v: f32| ((v.clamp(-1.0, 1.0) * 127.0 + 127.5) as i32 - 127) as i8;
+        [part(self.speed[0] / FASTEST), part(self.speed[1] / FASTEST), part(self.froth), 0]
+    }
 }
 
 /// Where falling water comes down: on the surface, cells; how wide, in 10 cm
@@ -75,6 +87,23 @@ impl Chart {
         &self.scales[1].feet
     }
 
+    /// Is the ground round `eye` on it? (It is drawn up anew where it is not:
+    /// at first, and when the eye has gone a long way at once.)
+    pub(crate) fn shows(&self, eye: Vec3) -> bool {
+        self.scales[0].slot(column_of(eye)).is_some()
+    }
+
+    /// Let `other` have what changed since it was last given anything.
+    pub(crate) fn publish(&mut self, other: &mut Chart) {
+        for (from, to) in self.scales.iter_mut().zip(&mut other.scales).filter(|(a, b)| a.version != b.version) {
+            (to.corner, to.version) = (from.corner, from.version);
+            // (each is drawn from nothing the next time)
+            std::mem::swap(&mut from.shown, &mut to.shown);
+            std::mem::swap(&mut from.texels, &mut to.texels);
+            std::mem::swap(&mut from.feet, &mut to.feet);
+        }
+    }
+
     /// Bring the chart up to date round `eye` (cells).
     pub fn follow(&mut self, water: &Water, world: &World, eye: Vec3) {
         for (k, s) in self.scales.iter_mut().enumerate() {
@@ -95,6 +124,8 @@ pub struct Scale {
     natural: Vec<[f32; 2]>,
     veils: Vec<(Column, Veil)>,
     shown: Vec<Surface>,
+    /// The same for the graphics card: a frame has only to hand it over.
+    texels: Vec<[i8; 4]>,
     feet: Vec<Foot>,
     /// Some of what is shown was worked out.
     live: bool,
@@ -111,6 +142,12 @@ impl Scale {
     /// Its squares, row by row along x.
     pub fn squares(&self) -> &[Surface] {
         &self.shown
+    }
+
+    /// The same as texels: the current along x and z as parts of
+    /// [`FASTEST`], the froth, and nothing.
+    pub fn texels(&self) -> &[[i8; 4]] {
+        &self.texels
     }
 
     /// Another number for each thing that was ever shown.
@@ -138,7 +175,7 @@ impl Scale {
             self.shift((low(eye.0) * patch, low(eye.1) * patch), water);
         }
         let came = self.stride == 1 && self.read(water, world);
-        let live = !water.net.awake.is_empty() || !water.air.is_empty();
+        let live = water.net.stepped() > 0 || !water.air.is_empty();
         if moved || came || due && (live || self.live) {
             self.live = live;
             self.draw(water, world);
@@ -221,12 +258,9 @@ impl Scale {
         self.version = DRAWN.fetch_add(1, Ordering::Relaxed);
         self.shown.clear();
         self.shown.extend(self.natural.iter().map(|&speed| Surface { speed, froth: 0.0 }));
-        for &n in &water.net.awake {
-            let node = &water.net.nodes[n as usize];
-            if let Some(i) = self.slot(node.col) {
-                let v = water.speed(n);
-                self.shown[i].speed = [v.x, v.z];
-            }
+        let runs = water.net.awake(|n, node| self.slot(node.col).map(|i| (i, water.speed(n))));
+        for (i, v) in runs {
+            self.shown[i].speed = [v.x, v.z];
         }
         self.feet.clear();
         for &(c, v) in &self.veils {
@@ -247,6 +281,8 @@ impl Scale {
         for k in 0..self.feet.len() {
             self.trail(self.feet[k]);
         }
+        self.texels.clear();
+        self.texels.extend(self.shown.iter().map(Surface::texel));
     }
 
     /// Froth from where water falls in goes along with the current until it
@@ -292,6 +328,13 @@ mod tests {
     use crate::gen::{GenParams, Scene};
     use crate::sim::Command;
     use crate::water::tests::by_the_fall;
+
+    #[test]
+    fn texels_hold_speed_and_froth() {
+        assert_eq!(Surface { speed: [-1.0, 9.0], froth: 1.0 }.texel(), [-32, 127, 127, 0]);
+        assert_eq!(Surface { speed: [-9.0, 0.01], froth: 0.5 }.texel(), [-127, 0, 64, 0]);
+        assert_eq!(Surface::default().texel(), [0; 4]);
+    }
 
     /// The chart has the river's current and froth under its falls, whether
     /// their land is loaded or not, and says the same however the eye came

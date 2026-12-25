@@ -273,7 +273,7 @@ impl Engine {
                 self.status = "Span cancelled".into();
             }
             _ => {
-                if let Err(why) = self.raise(tool, left) {
+                if let Err(why) = self.put_up(tool, left) {
                     self.status = why.into();
                 }
             }
@@ -282,7 +282,7 @@ impl Engine {
 
     /// Put up what `tool` builds on the ground under the crosshair, or say
     /// why not.
-    fn raise(&mut self, tool: Tool, left: bool) -> Result<(), &'static str> {
+    fn put_up(&mut self, tool: Tool, left: bool) -> Result<(), &'static str> {
         let r = RES;
         let cell = self.landing().ok_or("Aim at the top of a surface")?;
         let ground = self.site_material(cell);
@@ -338,7 +338,7 @@ impl Engine {
         }
         // Stamp checks the whole bounding box against water. Preflight
         // every section before queuing the first part of a single action.
-        if parts.len() > 1 && parts.iter().any(|(at, p)| !self.sim.water.can_fill(&self.sim.world, &EditShape::Box { min: *at, max: *at + p.size })) {
+        if parts.len() > 1 && parts.iter().any(|(at, p)| !papinvox_core::water::can_fill(&self.sim.world, &EditShape::Box { min: *at, max: *at + p.size })) {
             return Err("Choose a crossing above water");
         }
         if !self.supplied(&Self::need_of(&parts)) {
@@ -346,7 +346,7 @@ impl Engine {
         }
         self.field.bridge = None;
         if tool == Tool::Glow {
-            self.field.swing = Some(self.sim.tick);
+            self.field.swing = Some(self.clock());
             let at = cell.as_vec3() + Vec3::Y * (4 * r) as f32;
             self.effects.place(&self.sim.world, &EditShape::Sphere { center: at.as_ivec3(), radius: (3 * r) as f32 }, GLOW);
         }
@@ -359,7 +359,7 @@ impl Engine {
         }
         self.group_since(mark);
         self.builtin_sound(Sound::Place, Some(cell.as_vec3()), 0.82);
-        self.brush_pulse = Some((self.sim.tick, false));
+        self.brush_pulse = Some((self.clock(), false));
         Ok(())
     }
 

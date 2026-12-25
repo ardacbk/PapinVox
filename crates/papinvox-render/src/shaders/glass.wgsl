@@ -33,7 +33,7 @@ fn glass_path(o: vec3<f32>, d: vec3<f32>, t_end: f32, max_steps: u32) -> vec4<f3
     var from_t = 0.0;
     pass_glass = false;
     for (var i = 0; i < 4; i++) {
-        let r = trace_landscape(o + d * from_t, d, INF, max_steps, 0.0, INF);
+        let r = trace_landscape(o + d * from_t, d, INF, max_steps, 0.0, INF, WATER_PASSED);
         let t = from_t + r.h.t;
         if (!r.h.hit || t >= t_end || !is_glass(r.h.mat)) { break; }
         first = min(first, t);

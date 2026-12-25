@@ -3,6 +3,7 @@
 //! Generation depends only on (seed, generator version, global coordinates),
 //! so chunk load order never changes the result.
 
+use crate::caves::{Caves, Hollows};
 use crate::flora::Flora;
 use crate::material::ids::*;
 use crate::river::{stream_at, Columns, StreamAt};
@@ -379,68 +380,84 @@ pub(crate) fn wildwood_rock(around: [f32; 4], cell: f32) -> bool {
     (around[0] - around[1]).abs().max((around[2] - around[3]).abs()) > 1.7 * cell
 }
 
-/// Heights at every cell of a square, sampled every `stride` cells on a
-/// lattice fixed in the world and blended between: neighbouring squares,
-/// single columns and the far land all get the same ground. `height` is
-/// that of a land whose water all stands at one level; the river's bed and
-/// ledges are cut into it cell by cell.
-pub(crate) fn height_grid(
-    p: &GenParams,
-    origin: IVec2,
-    side: usize,
-    stride: i32,
-    cell: f32,
-    centre: f32,
-    height: impl Fn(f32, f32, &StreamAt) -> f32,
-) -> Vec<f32> {
-    let phase = origin.rem_euclid(IVec2::splat(stride));
-    let lo = origin - phase;
-    let step = stride as usize;
-    let count = |offset: i32| (side - 1 + offset as usize).div_ceil(step) + 1;
-    let (width, depth) = (count(phase.x), count(phase.y));
-    let mut grid = vec![0.; width * depth];
-    for i in 0..width {
-        let x = ((lo.x + i as i32 * stride) as f32 + centre) * cell;
-        let st = stream_at(p, x * RES as f32);
-        for j in 0..depth {
-            let z = ((lo.y + j as i32 * stride) as f32 + centre) * cell;
-            grid[i + j * width] = height(x, z, &st);
-        }
+/// How the heights of a square of cells are sampled: every `stride` cells on
+/// a lattice fixed in the world, and blended between. Neighbouring squares,
+/// single columns and the far land all get the same ground.
+#[derive(Clone, Copy)]
+pub(crate) struct HeightGrid {
+    /// Cells along each side of the square.
+    pub side: usize,
+    pub stride: i32,
+    /// The width of a cell, 10 cm units, and where in it the height is that
+    /// of the cell.
+    pub cell: f32,
+    pub centre: f32,
+}
+
+/// The stream across the lines of x of a square: those of the lattice, and
+/// those of the cells.
+pub(crate) struct Lines {
+    lattice: Vec<StreamAt>,
+    pub cells: Vec<StreamAt>,
+}
+
+impl HeightGrid {
+    /// Where line `i` of cells is, 10 cm units.
+    fn place(&self, i: i32) -> f32 {
+        (i as f32 + self.centre) * self.cell
     }
-    let lay = |mut heights: Vec<f32>| {
-        for i in 0..side {
-            let st = stream_at(p, ((origin.x + i as i32) as f32 + centre) * cell * RES as f32);
-            for j in 0..side {
-                let h = &mut heights[i + j * side];
-                *h = st.lay(((origin.y + j as i32) as f32 + centre) * cell, *h);
+
+    /// Lines of the lattice over a square that begins at `first`, from the
+    /// line that is returned with their number.
+    fn lattice(&self, first: i32) -> (i32, usize) {
+        let phase = first.rem_euclid(self.stride);
+        (first - phase, (self.side - 1 + phase as usize).div_ceil(self.stride as usize) + 1)
+    }
+
+    /// All a square from line `first` on takes from the stream.
+    pub fn lines(&self, p: &GenParams, first: i32) -> Lines {
+        let at = |i: i32| stream_at(p, self.place(i) * RES as f32);
+        let (lo, n) = self.lattice(first);
+        Lines { lattice: (0..n as i32).map(|i| at(lo + i * self.stride)).collect(), cells: (0..self.side as i32).map(|i| at(first + i)).collect() }
+    }
+
+    /// The heights at the cells of the square whose lowest corner is
+    /// `origin`, `lines` its own. `height` is that of a land whose water all
+    /// stands at one level; the river's bed and ledges are cut into it cell
+    /// by cell.
+    pub fn heights(&self, lines: &Lines, origin: IVec2, height: impl Fn(f32, f32, &StreamAt) -> f32) -> Vec<f32> {
+        let Self { side, stride, .. } = *self;
+        let ((left, width), (low, depth)) = (self.lattice(origin.x), self.lattice(origin.y));
+        let mut grid = vec![0.; width * depth];
+        for (i, st) in lines.lattice.iter().enumerate() {
+            let x = self.place(left + i as i32 * stride);
+            for j in 0..depth {
+                grid[i + j * width] = height(x, self.place(low + j as i32 * stride), st);
             }
         }
-        heights
-    };
-    if step == 1 {
-        // (one row more on the far sides than was asked for)
-        return lay((0..side * side).map(|k| grid[k % side + k / side * width]).collect());
-    }
-    let weights = |i: usize| (i / step, (i % step) as f32 / stride as f32);
-    let mut out = Vec::with_capacity(side * side);
-    for j in 0..side {
-        let (a, v) = weights(j + phase.y as usize);
-        let b = (a + 1).min(depth - 1);
-        for i in 0..side {
-            let (l, u) = weights(i + phase.x as usize);
-            let r = (l + 1).min(width - 1);
-            let span = |k| grid[l + k * width] + (grid[r + k * width] - grid[l + k * width]) * u;
-            let first = span(a);
-            out.push(first + (span(b) - first) * v);
+        let weights = |i: i32| ((i / stride) as usize, (i % stride) as f32 / stride as f32);
+        let mut out = Vec::with_capacity(side * side);
+        for j in 0..side as i32 {
+            let (a, v) = weights(origin.y - low + j);
+            let b = (a + 1).min(depth - 1);
+            let z = self.place(origin.y + j);
+            for (i, st) in (0..).zip(&lines.cells) {
+                let (l, u) = weights(origin.x - left + i);
+                let r = (l + 1).min(width - 1);
+                let span = |k| grid[l + k * width] + (grid[r + k * width] - grid[l + k * width]) * u;
+                let first = span(a);
+                out.push(st.lay(z, first + (span(b) - first) * v));
+            }
         }
+        out
     }
-    lay(out)
 }
 
 /// The ground's heights (10 cm units) at the cells of a square, its lowest
 /// corner at `origin`.
 fn heights_at(p: &GenParams, origin: IVec2, side: usize) -> Vec<f32> {
-    height_grid(p, origin, side, p.scene.height_step(), 1. / RES as f32, 0., |x, z, st| relief(p, x, z, st))
+    let grid = HeightGrid { side, stride: p.scene.height_step(), cell: 1. / RES as f32, centre: 0. };
+    grid.heights(&grid.lines(p, origin.x), origin, |x, z, st| relief(p, x, z, st))
 }
 
 /// Solid cells and top material of the column whose ground is `h` (10 cm
@@ -678,6 +695,7 @@ struct Heights {
     veils: Vec<(i32, i32, Veil)>,
     /// The highest cell that is not air.
     top: i32,
+    caves: Option<Hollows>,
 }
 
 /// Terrain heights of one 32×32 chunk column (shared by every chunk above it).
@@ -689,6 +707,7 @@ fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
         water: [[0; 4]; 4],
         veils: vec![],
         top: i32::MIN,
+        caves: None,
     });
     let streams: Vec<StreamAt> = (0..CHUNK).map(|lx| stream_at(p, (cx * CHUNK + lx) as f32)).collect();
     let mut river = None;
@@ -731,6 +750,7 @@ fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
             heights.top = heights.top.max(cell.0);
         }
     }
+    heights.caves = Caves::new(p).filter(|_| p.scene.is_landscape()).and_then(|c| c.under(cx, cz, |lx, lz| heights.surface[lz][lx].0));
     heights
 }
 
@@ -767,8 +787,8 @@ fn chunk_from_heights(p: &GenParams, c: IVec3, heights: &Heights) -> Chunk {
             }
         }
     }
-    if let Some(caves) = crate::caves::Caves::new(p).filter(|_| p.scene.is_landscape()) {
-        caves.carve(c, |lx, lz| heights.surface[lz as usize][lx as usize].0, &mut chunk);
+    if let Some(caves) = &heights.caves {
+        caves.carve(c.y, &mut chunk);
     }
     chunk
 }
@@ -845,7 +865,7 @@ fn columns(p: &GenParams, flora: Option<&Flora>, cols: &[Column], keep: impl Fn(
     cols.sort_unstable_by_key(|c| (tile(c), c.1, c.0));
     cols.dedup();
     let tiles: Vec<&[Column]> = cols.chunk_by(|a, b| tile(a) == tile(b)).collect();
-    let made = par_map(&tiles, |cols| {
+    let made = crate::crew::map(&tiles, |cols| {
         let mut masks = crate::flora::LeafMasks::new(p, cols);
         let column = |&(cx, cz): &Column| {
             let h = column_heights(p, cx, cz);
@@ -860,223 +880,6 @@ fn columns(p: &GenParams, flora: Option<&Flora>, cols: &[Column], keep: impl Fn(
         cols.iter().map(column).collect::<Vec<_>>()
     });
     made.into_iter().flatten().collect()
-}
-
-/// Kinds of work done in the background while the game runs, most urgent
-/// first. They share [`background_cores`]: a piece of work waits while
-/// more urgent work waits. The land the simulation loads next comes first
-/// (a column it needs that is not made yet is made on the simulation's own
-/// thread, in the middle of a tick), then the land drawn in fine cells
-/// round the eye (which shares those columns), then the distant levels,
-/// which always keep one core so they are never starved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Background {
-    /// The land the simulation loads next ([`crate::stream`]).
-    Ahead = 0,
-    /// The far land drawn in fine cells round the eye.
-    Near = 1,
-    /// The coarse levels of the distant land.
-    Coarse = 2,
-}
-
-thread_local! {
-    static BACKGROUND: std::cell::Cell<Option<Background>> = const { std::cell::Cell::new(None) };
-}
-
-/// Run `f` as background work of kind `kind`: the parallel maps it starts
-/// take their share of the cores by priority (see [`Background`]), and
-/// the calling thread gives way to the frame's meanwhile. Not the land
-/// the simulation loads next, which a tick waits for: below normal it
-/// held back 113 to 320 ticks in 600 frames of fast flight instead of 51
-/// to 128.
-pub fn as_background<R>(kind: Background, f: impl FnOnce() -> R) -> R {
-    let before = BACKGROUND.replace(Some(kind));
-    let priority = if kind == Background::Ahead { None } else { yield_to_frame() };
-    let r = f();
-    restore_priority(priority);
-    BACKGROUND.set(before);
-    r
-}
-
-#[derive(Default)]
-struct Cores {
-    busy: usize,
-    /// Waiting and running pieces of work of each kind.
-    waiting: [usize; 3],
-    running: [usize; 3],
-}
-
-static CORES: std::sync::Mutex<Cores> = std::sync::Mutex::new(Cores { busy: 0, waiting: [0; 3], running: [0; 3] });
-/// Per kind: woken one at a time, the most urgent waiting kind first (a
-/// crowd of waiters woken at every freed core would take the frame's core).
-static CORES_FREED: [std::sync::Condvar; 3] = [const { std::sync::Condvar::new() }; 3];
-
-/// Cores background work may use at once: half of them. The other half
-/// keeps the frame, the simulation (whose own parallel work takes every
-/// core for a moment) and the graphics driver's threads from waiting for a
-/// time slice: with all but two given away, fast flight over new land had
-/// a tick median of 7 ms and 15 dropped ticks in 20 s, with half 2 ms and 1.
-pub fn background_cores() -> usize {
-    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *COUNT.get_or_init(|| (std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1))
-}
-
-/// Let the calling thread, one that does only background work, give way
-/// to the frame's: at the same priority the frame's thread waited for the
-/// cores in fast flight over new land, between two frames with nothing to
-/// do, up to half a second (2.4 to 3.5 s in 40 waits over 5 ms in 1,500
-/// frames; with this 0.3 to 0.5 s, none over 80 ms). Returns the priority
-/// it had, for [`restore_priority`].
-fn yield_to_frame() -> Option<i32> {
-    #[cfg(windows)]
-    {
-        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-        // SAFETY: the pseudo handle of the calling thread is always valid,
-        // and a failure leaves the priority as it was.
-        unsafe {
-            let was = thread_priority::GetThreadPriority(thread_priority::GetCurrentThread());
-            if was > THREAD_PRIORITY_BELOW_NORMAL && was != thread_priority::THREAD_PRIORITY_ERROR_RETURN {
-                thread_priority::SetThreadPriority(thread_priority::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                return Some(was);
-            }
-        }
-    }
-    None
-}
-
-/// Make the calling thread the one that draws the frames and steps the
-/// simulation: above normal priority on Windows (elsewhere nothing), so
-/// that the land made on the other cores never makes it wait for a core.
-/// At normal priority, in flight at 30 m/s over new land, it waited 1.4
-/// to 1.6 s in all over 1,500 frames, up to 275 ms at once, and the
-/// simulation kept 60 ticks a second; above normal it does not wait, and
-/// keeps 77. The thread mostly sleeps waiting for the display, so the
-/// other cores lose little.
-pub fn frame_thread() {
-    #[cfg(windows)]
-    {
-        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
-        // SAFETY: as in `yield_to_frame`
-        unsafe {
-            thread_priority::SetThreadPriority(thread_priority::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        }
-    }
-}
-
-/// Give the calling thread back the priority [`yield_to_frame`] took.
-fn restore_priority(was: Option<i32>) {
-    #[cfg(windows)]
-    if let Some(p) = was {
-        // SAFETY: as in `yield_to_frame`
-        unsafe {
-            thread_priority::SetThreadPriority(thread_priority::GetCurrentThread(), p);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = was;
-}
-
-#[cfg(windows)]
-mod thread_priority {
-    pub const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7fff_ffff;
-    #[link(name = "kernel32")]
-    extern "system" {
-        pub fn GetCurrentThread() -> *mut std::ffi::c_void;
-        pub fn GetThreadPriority(thread: *mut std::ffi::c_void) -> i32;
-        pub fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
-    }
-}
-
-/// One core for one piece of background work, until dropped.
-struct Permit(usize);
-
-impl Permit {
-    fn take(kind: Background) -> Self {
-        let k = kind as usize;
-        let cores = background_cores();
-        let mut c = CORES.lock().unwrap();
-        c.waiting[k] += 1;
-        loop {
-            let urgent_waits = c.waiting[..k].iter().any(|&n| n > 0);
-            // the coarse levels keep one core whatever else waits
-            let kept = kind == Background::Coarse && c.running[k] == 0;
-            if c.busy < cores && (!urgent_waits || kept) {
-                break;
-            }
-            c = CORES_FREED[k].wait(c).unwrap();
-        }
-        c.waiting[k] -= 1;
-        c.running[k] += 1;
-        c.busy += 1;
-        // a core may still be free for the next waiter
-        wake_next(&c);
-        Permit(k)
-    }
-}
-
-/// Wake the waiter that may take a free core: the most urgent kind
-/// waiting, or the coarse levels when they hold none.
-fn wake_next(c: &Cores) {
-    if c.busy >= background_cores() {
-        return;
-    }
-    let coarse = Background::Coarse as usize;
-    if c.waiting[coarse] > 0 && c.running[coarse] == 0 {
-        CORES_FREED[coarse].notify_one();
-    } else if let Some(k) = (0..3).find(|&k| c.waiting[k] > 0) {
-        CORES_FREED[k].notify_one();
-    }
-}
-
-impl Drop for Permit {
-    fn drop(&mut self) {
-        let mut c = CORES.lock().unwrap();
-        c.busy -= 1;
-        c.running[self.0] -= 1;
-        wake_next(&c);
-    }
-}
-
-/// Run `f` over `items` on all cores; results in item order.
-pub(crate) fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    par_map_with_workers(items, std::thread::available_parallelism().map_or(1, usize::from), f)
-}
-
-pub(crate) fn par_map_with_workers<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let threads = workers.clamp(1, items.len().max(1));
-    // background work shares the cores by priority (see `Background`)
-    let prio = BACKGROUND.get();
-    let f = &|x: &T| match prio {
-        Some(p) => {
-            let _permit = Permit::take(p);
-            f(x)
-        }
-        None => f(x),
-    };
-    // Open water and dense crowns have very different costs. Claim the
-    // next column on completion and restore input order before insertion.
-    let next = &std::sync::atomic::AtomicUsize::new(0);
-    let mut parts: Vec<(usize, U)> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(move || {
-                    if prio.is_some_and(|p| p != Background::Ahead) {
-                        yield_to_frame(); // a thread of its own, gone after
-                    }
-                    let mut out = Vec::with_capacity(items.len().div_ceil(threads));
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(x) = items.get(i) else { break };
-                        out.push((i, f(x)));
-                    }
-                    out
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().expect("generator thread")).collect()
-    });
-    parts.sort_unstable_by_key(|(i, _)| *i);
-    parts.into_iter().map(|(_, u)| u).collect()
 }
 
 /// Generate the whole bounded world, then decorate (trees, bridge).
@@ -1145,7 +948,7 @@ pub fn generate_chunks(p: &GenParams, coords: &[IVec3]) -> Option<Vec<(IVec3, Ch
             return Some(Vec::new());
         }
         let bins = decoration_bins(p, g.as_ref());
-        let chunks = par_map(coords, |&c| {
+        let chunks = crate::crew::map(coords, |&c| {
             let mut chunk = g.chunk(p, c);
             if let Some(shapes) = bins.get(&c) {
                 decorate(&mut chunk, c * CHUNK, shapes);
@@ -1228,7 +1031,7 @@ fn forest_world(p: &GenParams) -> World {
         src[(s.x + s.y * dx + s.z * dx * dy) as usize]
     };
     let coords: Vec<IVec3> = (0..p.chunks.z).flat_map(|cz| (0..p.chunks.y).flat_map(move |cy| (0..p.chunks.x).map(move |cx| IVec3::new(cx, cy, cz)))).collect();
-    let chunks = par_map(&coords, |&c| {
+    let chunks = crate::crew::map(&coords, |&c| {
         let mut ch = Chunk::default();
         for z in 0..CHUNK {
             for y in 0..CHUNK {
@@ -1655,7 +1458,7 @@ mod tests {
         for scene in [Scene::Landscape, Scene::Highlands] {
             let p = GenParams { scene, chunks: IVec3::new(40, 80, 80), ..Default::default() };
             let world = generate_world(&p);
-            let some: Vec<IVec3> = world.chunk_coords().copied().filter(|c| c.y > 8).step_by(97).collect();
+            let some: Vec<IVec3> = world.chunk_coords().filter(|c| c.y > 8).step_by(97).collect();
             for (c, chunk) in generate_chunks(&p, &some).expect("landscape chunks") {
                 assert!(chunk.bricks().eq(world.chunk(c).unwrap().bricks()), "{c}");
             }

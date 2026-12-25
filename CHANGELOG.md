@@ -4,6 +4,122 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## 0.4.0 (2026-12-25)
+
+### Added
+
+- Casts (`cast::Cast`, `cast::Stock`, `cast::Form`): forms of any size and
+  shape, such as a wall drawn round a yard, kept by the bricks of the world
+  with each kind of brick held once. `Command::Raise` puts one up and digs
+  out what it clears in the same step, `Command::Raze` takes away what is
+  still as it left it. `Engine::raise`, `Engine::raze`, `Blueprint::cast`
+  and `Blueprint::cuts` do the same for a construction tool.
+- `Engine::land` (`Land`): the land as it is now, to be read on another
+  thread while the game goes on, with the far land round it and the open sky
+  over it. `Background::Draft` is a thread for what is drawn up there.
+- Works of many commands (`Sim::submit_work`): spread over ticks, 2000
+  bricks in each (`sim::WORK_SHARE`), so that a castle that goes up or is
+  taken back holds nothing up. One is one step to undo, and while it goes on
+  nothing is asked for its support (`Command::Underway`). `Sim::at_work` tells
+  whether one goes on, `Sim::coming` what is still to come of it, to plan by
+  the land as it will be, and `Sim::queued` its commands. A save in the
+  middle of one goes on where it was. `BuildEvent::Settle` has a tool finish
+  what it draws up before a save.
+- `Engine::clock`: the player's own clock, 60 steps a second also while the
+  world is late.
+- `Sim::parted`: whether an axe stroke that cut through what it met brought
+  a tree down or only a limb. `Sim::waits_for` names what the next tick
+  waits for.
+- `VoxelBody::rest`: the force of the water a body came to rest under.
+- What is seen from under water goes through one pass over the finished
+  picture (`FrameSettings::under_water`, `PassTimes::water`,
+  `World::water_over`).
+- `papinvox-demo --bench` fells trees, too, and tells how even the blows of
+  the axe come, and puts up a tower of 165,000 bricks and takes it back.
+- `Engine::dotted` is public: a dotted line between two places in the world.
+  The font has `⌀`. A test looks for every sign that has a face in the atlas.
+
+### Changed
+
+- A frame no longer waits for the world. Ticks run while the graphics card
+  draws, the walker steps on the clock, and the water, the support search
+  and the bodies of a felled tree have their turn on a second crew of threads
+  (`crew`).
+- Tools go by the player's clock. A blow of the axe comes as soon as the
+  last is over, also while a tree is falling: the time between two, over
+  what the axe takes, is 1.03 for 95 of 100 and 1.09 at most.
+- The axe goes on when only a limb fell. After any cut that went through it
+  had waited for a new press, as after a tree.
+- What is taken out of the land no longer makes a support search start over
+  (`support::search`): one that looked at it goes on with the land as it
+  was. Cutting on while a tree came loose had put its fall off again and
+  again.
+- The land past the box is ordered 20 ticks ahead (`stream.rs`), so
+  that a tick shares no lock with the threads that generate it.
+- Edits, the support search, strokes, water and bodies go by the brick.
+  Chunks lie 4 x 4 x 4 together, and a snapshot of the world shares them.
+- The water solver steps its records in place on all cores, and twice a tick
+  only where deep water runs fast.
+- The land's shadows come from maps of one moment each, the next traced
+  behind the ones in use. They changed by jumps every second or two while
+  the sun moved. Clouds are fixed to the world.
+- Grass is kept by the tile, and only what came into view or changed is
+  scanned again.
+- One tone curve in place of four corrections one after another, natural
+  greens, sunlit blades that no longer glow.
+- Glass lends a faint mirror image to three pixels beside it. A quarter of
+  the pixels had none.
+- Embers in water go out one tick later, as water has its turn last.
+- `Engine::save`, `save_to` and `save_slot` take `&mut self`.
+  `ChangeSet::runs` is shared. `Engine::set_markers` takes a shared `Model`.
+  `gen::Background` is `crew::Background`.
+- Save format 22. Worlds of format 21 go on.
+
+### Removed
+
+- `Offscreen::frame`, `Stream::made_around`, `World::prepare_runs`,
+  `World::apply_prepared`, `support::crown_reach`, `raycast::BodyFormat`,
+  `raycast::FLAT_BIT`, `Lod::build_with_workers`,
+  `ChangeSet::boundary_neighbors`, `gen::as_background`, `sim::UndoRuns`.
+
+### Fixed
+
+- A tree or a wall that fell into a river kept the river awake for good, and
+  every tick after it took 4.7 ms for water alone. A stream round something
+  that lies in it now comes to rest as well: 1.6 ms while it settles, and
+  nothing after that. That a river runs is in the save.
+- Felling trees made the world run late, by up to a second in ten, and the
+  axe with it. The slowest tick is 14 ms, 33 ms before.
+- Undo of a large work took up to 463 ms in one tick, and as much again to
+  redo. Both take their turn over ticks as the work did, the slowest of them
+  13 ms. What undo keeps of a work goes by the brick, a thirteenth of
+  what its rows took, and of a dig a third.
+- What undo keeps grew without end, by some gigabytes in an hour of digging.
+  It has 512 MiB (`sim::UNDO_ROOM`, `Sim::forgot`); the oldest edits go
+  first, and a work can be taken back whole or not at all.
+- Undo waited for what a construction tool was still drawing up, and the
+  picture with it. A tool that is `BuildTool::busy` gets it in its turn
+  (`BuildEvent::Undo`, `BuildEvent::Redo`), and an autosave waits until it is
+  done.
+- A hill taken away from its foot up over several ticks left the rest of it
+  in the air, which came down as a body.
+- The coarse levels of the distant land could wait for a core as long as
+  land nearer by was made: the core that was kept for them went back to
+  whoever had just let go of it.
+- Ö and Ü were lower than the other capitals.
+- A trunk struck once from the side could split along its length.
+- A body asleep in water that rose slowly never woke, however heavy the load
+  on it grew: each tick was compared with the one before. It is compared with
+  the load the body came to rest under.
+- A blow on a ledge counted for a sixth of its energy when the body slid
+  down a wall on its way: the faces of a contact weighed as much as they had
+  points. Each weighs as much as it pushes.
+- Shallow water beside deep water that ran fast drained half as fast as it
+  should have.
+- Leaves in a 5 cm cube that two crowns share go with the tree that falls.
+- A program could end with an error on its way out, once in some runs, when
+  the OpenGL driver was unloaded (`papinvox_render::instance`).
+
 ## 0.3.0 (2026-12-23)
 
 ### Added

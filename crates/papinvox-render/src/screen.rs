@@ -17,12 +17,18 @@ pub(crate) struct Screen {
     pub(crate) zbuf: wgpu::TextureView,
     pub(crate) sky_samples: wgpu::Buffer,
     /// Per pixel, what `main_hit` found (two `vec4<u32>`, trace.wgsl `hits`),
-    /// then distances per tile from `main_beam`.
+    /// then what each tile's rays pass at once, from `main_beam`.
     pub(crate) hits: wgpu::Buffer,
+    /// Per pixel, the glass on the way (trace.wgsl `panes`): room for it only
+    /// from where glass was near first ([`Screen::glaze`]).
+    pub(crate) panes: wgpu::Buffer,
 }
 
-/// Distances a tile (trace.wgsl `BEAM_SLOTS`).
-const BEAM_SLOTS: u32 = 20;
+/// Panes kept a pixel, two words each (trace.wgsl `PANES`).
+const PANES_KEPT: usize = 4;
+
+/// Runs a tile (trace.wgsl `BEAM_RUNS`), of 16 bytes each.
+const BEAM_RUNS: u32 = 10;
 
 /// Pixels between sky probes: from 720 lines up, the same 90 rows of
 /// probes over the view whatever the display height.
@@ -53,7 +59,7 @@ impl Screen {
         let view = |t: wgpu::Texture| t.create_view(&Default::default());
         let hdr = make("hdr", HDR_FORMAT, traced | U::COPY_SRC | U::RENDER_ATTACHMENT);
         let count = |step: u32| size.0.div_ceil(step) as usize * size.1.div_ceil(step) as usize;
-        let beams = beam_tile(size.1).map_or(0, count) * BEAM_SLOTS as usize;
+        let beams = beam_tile(size.1).map_or(0, count) * BEAM_RUNS as usize;
         Self {
             size,
             hdr_view: hdr.create_view(&Default::default()),
@@ -62,8 +68,19 @@ impl Screen {
             z: view(make("scene distance", SCENE_Z_FORMAT, traced)),
             zbuf: view(make("effects depth", ZBUF_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)),
             sky_samples: storage_buffer(device, "sky visibility", count(sky_stride(size.1)) * 8),
-            hits: storage_buffer(device, "camera hits", count(1) * 32 + beams * 4),
+            hits: storage_buffer(device, "camera hits", count(1) * 32 + beams * 16),
+            panes: storage_buffer(device, "panes", 0),
         }
+    }
+
+    /// Make room for the glass on every pixel's way. False when there is.
+    pub(crate) fn glaze(&mut self, device: &wgpu::Device) -> bool {
+        let bytes = self.size.0 as usize * self.size.1 as usize * PANES_KEPT * 8;
+        let small = self.panes.size() < bytes as u64;
+        if small {
+            self.panes = storage_buffer(device, "panes", bytes);
+        }
+        small
     }
 
     /// Groups of `side` x `side` pixels that cover the picture.

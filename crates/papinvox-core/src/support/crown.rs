@@ -1,327 +1,241 @@
-//! Exact six-neighbour leaf distances, advancing 4³-cell frontiers
-//! with bit operations. Blocks are allocated only where the search reaches.
+//! Which leaves go with wood that comes loose: those nearer to it than to
+//! any other that carries, at most [`REACH`] away. The way is through leaves,
+//! counted by the cube of 4³ cells: 5 cm of a crown several metres wide.
 
-#[cfg(test)]
-use super::HashSet;
-use super::{carries, crown_reach, is_foliage, CellSet, Claimed};
-use crate::fasthash::FastMap;
-use crate::world::{Brick, MaterialId, World};
+use super::bricks::{grow, spill, CellSet, Land, WAYS};
+use super::cubes::{corners, cube, faces, shifts, Lump, Lumps};
+use crate::bits::{and, any, less, or, Bits};
+use crate::world::World;
+use crate::RES;
 use glam::IVec3;
-use std::collections::VecDeque;
 
-type Part = Vec<(IVec3, MaterialId)>;
-type Queue = VecDeque<(usize, u32)>;
+/// How far from the loose wood its leaves are, in cubes (2 m).
+const REACH: u8 = (20 * RES / 4) as u8;
+/// Not reached, and only just too far.
+const NOT: u8 = u8::MAX;
+const BEYOND: u8 = REACH + 1;
+/// Lumps or bricks gone over in a unit of work.
+const PASSED: usize = 8;
 
-const X0: u64 = 0x1111_1111_1111_1111;
-const Y0: u64 = 0x000F_000F_000F_000F;
-const Z0: u64 = 0xFFFF;
-const X3: u64 = X0 << 3;
-const Y3: u64 = Y0 << 12;
-const Z3: u64 = Z0 << 48;
-
-fn key(c: IVec3) -> IVec3 {
-    c >> 2
-}
-
-fn bit(c: IVec3) -> u64 {
-    1 << ((c.x & 3) + 4 * (c.y & 3) + 16 * (c.z & 3))
-}
-
-fn offset(i: usize) -> IVec3 {
-    IVec3::new((i & 3) as i32, ((i >> 2) & 3) as i32, (i >> 4) as i32)
-}
-
-/// Six face neighbours in the same word, then spill into the six adjacent words.
-fn grow(m: u64) -> u64 {
-    (m & !X3) << 1 | (m & !X0) >> 1 | (m & !Y3) << 4 | (m & !Y0) >> 4 | (m & !Z3) << 16 | (m & !Z0) >> 16
-}
-
-fn faces(m: u64) -> [u64; 6] {
-    [(m & X0) << 3, (m & X3) >> 3, (m & Y0) << 12, (m & Y3) >> 12, (m & Z0) << 48, (m & Z3) >> 48]
-}
-
-fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        Some(i)
-    })
-}
-
-#[derive(Default)]
-pub(super) struct CrownMask(FastMap<IVec3, u64>);
-
-impl CrownMask {
-    pub(super) fn contains(&self, c: IVec3) -> bool {
-        self.0.get(&key(c)).is_some_and(|m| m & bit(c) != 0)
-    }
-}
-
-struct Block {
-    start: IVec3,
-    leaf: u64,
-    foreign: u64,
-    reached: u64,
-    lost: u64,
-    fringe: u64,
-    contact: u64,
-    // Two consecutive BFS levels can be queued for the same block.
-    pending: [u64; 2],
-    distance: Box<[u32; 64]>,
-    neighbours: Option<[usize; 6]>,
+/// How many cubes a lump is away.
+#[derive(Clone, Copy)]
+struct Away {
+    /// From the loose wood.
+    own: u8,
+    /// From anything else that carries, where that is less.
+    other: u8,
 }
 
 pub(super) struct Crown {
-    cells: Part,
-    frame: CellSet,
-    seeds: Vec<IVec3>,
-    index: FastMap<IVec3, usize>,
-    blocks: Vec<Block>,
-    queue: Queue,
-    contacts: Vec<usize>,
-    collecting: usize,
-    competing: bool,
-    seeding_contacts: bool,
-    mask: CrownMask,
-    frontier: Vec<IVec3>,
-    pub(super) lo: IVec3,
-    pub(super) hi: IVec3,
+    /// The part: the frame, and in the end the leaves that are its own.
+    part: CellSet,
+    /// The frame's bricks whose leaves are yet to be found.
+    frame: Vec<(IVec3, Bits)>,
+    leaves: Lumps,
+    away: Vec<Away>,
+    /// The lumps reached, nearest first, from the loose wood and then from
+    /// everything else, and how many of them were gone on from.
+    reached: Vec<u32>,
+    next: usize,
+    /// Those that touch something else that carries.
+    contacts: Vec<u32>,
+    others: bool,
+    /// Lumps shared out.
+    shared: usize,
+    beyond: Vec<(IVec3, Bits)>,
+}
+
+/// (`loose`: the parts that came loose before.)
+fn look<'a>(world: &'a World, land: &'a mut Land, loose: &'a CellSet, part: &'a CellSet) -> impl FnMut(IVec3) -> [Bits; 2] + 'a {
+    |b| {
+        let (look, gone) = (land.look(world, b), loose.of(b));
+        [less(&look.leaf, &gone), less(&look.carry, &or(&gone, &part.of(b)))]
+    }
 }
 
 impl Crown {
-    pub(super) fn new(cells: Part, frame: CellSet, seeds: Vec<IVec3>, lo: IVec3, hi: IVec3) -> Self {
+    /// The leaves that go with the loose cells `frame`.
+    pub(super) fn new(frame: CellSet) -> Self {
         Self {
-            cells,
-            frame,
-            seeds,
-            index: Default::default(),
-            blocks: vec![],
-            queue: Queue::new(),
+            frame: frame.sorted(),
+            part: frame,
+            leaves: Lumps::default(),
+            away: vec![],
+            reached: vec![],
+            next: 0,
             contacts: vec![],
-            collecting: 0,
-            competing: false,
-            seeding_contacts: false,
-            mask: CrownMask::default(),
-            frontier: vec![],
-            lo,
-            hi,
+            others: false,
+            shared: 0,
+            beyond: vec![],
         }
     }
 
-    fn block(&mut self, world: &World, claimed: &Claimed, k: IVec3) -> usize {
-        if let Some(&i) = self.index.get(&k) {
-            return i;
+    /// A lump is so many cubes from the loose wood, or from the others.
+    fn reach(&mut self, i: u32, far: u8) {
+        self.away.resize(self.leaves.len(), Away { own: NOT, other: NOT });
+        let away = &mut self.away[i as usize];
+        if self.others {
+            // (the loose wood wins ties: past one there is nothing to gain)
+            if far < away.own && away.own <= REACH && away.other == NOT {
+                away.other = far;
+                self.reached.push(i);
+            }
+        } else if away.own == NOT {
+            away.own = far;
+            if far <= REACH {
+                self.reached.push(i);
+            }
         }
-        let start = k * 4;
-        self.lo = self.lo.min(start);
-        self.hi = self.hi.max(start + IVec3::splat(3));
-        let mut leaf = 0;
-        let mut foreign = 0;
-        match world.brick(start >> 3) {
-            None => foreign = u64::MAX,
-            Some(Brick::Empty) => {}
-            Some(Brick::Uniform(m)) if is_foliage(*m) && claimed.cells.is_empty() && claimed.crowns.is_empty() => leaf = u64::MAX,
-            Some(brick) => {
-                for i in 0..64 {
-                    let c = start + offset(i);
-                    let mat = brick.get(crate::world::cell_index_in_brick(c));
-                    if is_foliage(mat) && !claimed.contains(&c) {
-                        leaf |= 1 << i;
-                    } else if carries(mat) && !self.frame.contains(&c) && !claimed.contains(&c) {
-                        foreign |= 1 << i;
-                    }
+    }
+
+    /// The leaves that touch these cells of the frame are nearest to it.
+    fn seed(&mut self, world: &World, land: &mut Land, loose: &CellSet, b: IVec3, cells: &Bits) {
+        let beside = WAYS.iter().enumerate().map(|(way, &d)| (b + d, spill(cells, way)));
+        for (b, touched) in std::iter::once((b, grow(cells))).chain(beside) {
+            let leaves = and(&touched, &less(&land.look(world, b).leaf, &loose.of(b)));
+            if !any(&leaves) {
+                continue;
+            }
+            let first = self.leaves.cubes_of(b, &mut look(world, land, loose, &self.part));
+            for (place, corner) in (first..).zip(corners()) {
+                self.touch(place, cube(&leaves, corner * 4), 0);
+            }
+        }
+    }
+
+    /// The lumps that these cells of a cube are in are so far away.
+    fn touch(&mut self, cube: u32, mut cells: u64, far: u8) {
+        while cells != 0 {
+            let i = self.leaves.at(cube, cells);
+            cells &= !self.leaves.all[i as usize].cells;
+            self.reach(i, far);
+        }
+    }
+
+    /// Go on from a lump.
+    fn pass(&mut self, world: &World, land: &mut Land, loose: &CellSet, i: u32) {
+        let Lump { cube, cells } = self.leaves.all[i as usize];
+        let Away { own, other } = self.away[i as usize];
+        let end = self.leaves.end(cube);
+        let mut contact = shifts(cells).iter().any(|m| m & end != 0);
+        for (side, touched) in faces(cells).into_iter().enumerate().filter(|f| f.1 != 0) {
+            let next = self.leaves.beside(cube, side, &mut look(world, land, loose, &self.part));
+            contact |= touched & self.leaves.end(next) != 0;
+            self.touch(next, touched & self.leaves.of(next), if self.others { other } else { own } + 1);
+        }
+        if contact && !self.others {
+            self.contacts.push(i);
+        }
+    }
+
+    /// Do a unit of work. True when all is shared out.
+    pub(super) fn step(&mut self, world: &World, land: &mut Land, loose: &CellSet) -> bool {
+        for _ in 0..PASSED {
+            if let Some((b, cells)) = self.frame.pop() {
+                self.seed(world, land, loose, b, &cells);
+            } else if let Some(&i) = self.reached.get(self.next) {
+                self.next += 1;
+                self.pass(world, land, loose, i);
+            } else if !self.others {
+                // now from everything else, through what was reached
+                (self.others, self.next) = (true, 0);
+                self.reached.clear();
+                std::mem::take(&mut self.contacts).into_iter().for_each(|i| self.reach(i, 0));
+            } else if let Some(&Away { own, other }) = self.away.get(self.shared) {
+                let (b, cells) = self.leaves.cells(self.shared as u32);
+                if own == BEYOND {
+                    self.beyond.push((b, cells));
+                } else if own <= REACH && other == NOT {
+                    self.part.add(b, &cells);
                 }
-            }
-        }
-        let i = self.blocks.len();
-        self.index.insert(k, i);
-        self.blocks.push(Block {
-            start,
-            leaf,
-            foreign,
-            reached: 0,
-            lost: 0,
-            fringe: 0,
-            contact: 0,
-            pending: [0; 2],
-            distance: Box::new([0; 64]),
-            neighbours: None,
-        });
-        i
-    }
-
-    fn enqueue(&mut self, i: usize, depth: u32, mask: u64) {
-        let slot = &mut self.blocks[i].pending[(depth & 1) as usize];
-        if *slot == 0 {
-            self.queue.push_back((i, depth));
-        }
-        *slot |= mask;
-    }
-
-    fn spread(&mut self, i: usize, depth: u32, mask: u64) {
-        let block = &mut self.blocks[i];
-        let mut new = if self.competing { mask & block.reached & !block.lost } else { mask & block.leaf & !block.reached };
-        if new == 0 {
-            return;
-        }
-        if self.competing {
-            for bit in bits(new) {
-                // The falling frame wins ties. Once the competing path loses,
-                // extending it cannot improve on the frame's shortest path.
-                if depth >= block.distance[bit] {
-                    new &= !(1 << bit);
-                }
-            }
-            if new == 0 {
-                return;
-            }
-            block.lost |= new;
-        } else {
-            if depth > crown_reach() {
-                block.fringe |= new;
-                return;
-            }
-            block.reached |= new;
-            for bit in bits(new) {
-                block.distance[bit] = depth;
-            }
-        }
-        self.enqueue(i, depth, new);
-    }
-
-    fn pop(&mut self, world: &World, claimed: &Claimed, i: usize, depth: u32) {
-        let adj = match self.blocks[i].neighbours {
-            Some(a) => a,
-            None => {
-                let k = key(self.blocks[i].start);
-                let a = [IVec3::NEG_X, IVec3::X, IVec3::NEG_Y, IVec3::Y, IVec3::NEG_Z, IVec3::Z].map(|d| self.block(world, claimed, k + d));
-                let f = self.blocks[i].foreign;
-                let [l, r, d, u, b, t] = a.map(|j| self.blocks[j].foreign);
-                self.blocks[i].contact = grow(f) | (l & X3) >> 3 | (r & X0) << 3 | (d & Y3) >> 12 | (u & Y0) << 12 | (b & Z3) >> 48 | (t & Z0) << 48;
-                if self.blocks[i].contact != 0 {
-                    self.contacts.push(i);
-                }
-                self.blocks[i].neighbours = Some(a);
-                a
-            }
-        };
-        let m = std::mem::take(&mut self.blocks[i].pending[(depth & 1) as usize]);
-        self.spread(i, depth + 1, grow(m));
-        for (j, mask) in adj.into_iter().zip(faces(m)) {
-            self.spread(j, depth + 1, mask);
-        }
-    }
-
-    /// A bounded batch of seeds, frontier blocks or output blocks. The order
-    /// comes from the work lists throughout, including after a checkpoint.
-    pub(super) fn step(&mut self, world: &World, claimed: &Claimed) -> bool {
-        if !self.seeds.is_empty() {
-            for _ in 0..16 {
-                let Some(c) = self.seeds.pop() else { break };
-                let i = self.block(world, claimed, key(c));
-                self.spread(i, 0, bit(c));
-            }
-        } else if self.seeding_contacts {
-            for _ in 0..16 {
-                let Some(i) = self.contacts.pop() else {
-                    self.seeding_contacts = false;
-                    break;
-                };
-                self.spread(i, 0, self.blocks[i].contact);
-            }
-        } else if !self.queue.is_empty() {
-            for _ in 0..4 {
-                let Some((i, depth)) = self.queue.pop_front() else { break };
-                self.pop(world, claimed, i, depth);
-            }
-        } else if !self.competing {
-            self.competing = true;
-            // All foreign sources must enter at distance zero before the
-            // second wave starts.
-            self.seeding_contacts = true;
-        } else {
-            for _ in 0..4 {
-                let Some(block) = self.blocks.get(self.collecting) else { return true };
-                self.collecting += 1;
-                let owned = block.reached & !block.lost;
-                if owned != 0 {
-                    self.mask.0.insert(key(block.start), owned);
-                    let brick = world.brick(block.start >> 3).expect("loaded foliage");
-                    self.cells.extend(bits(owned).map(|i| {
-                        let p = block.start + offset(i);
-                        (p, brick.get(crate::world::cell_index_in_brick(p)))
-                    }));
-                }
-                self.frontier.extend(bits(block.fringe).map(|i| block.start + offset(i)));
+                self.shared += 1;
+            } else {
+                return true;
             }
         }
         false
     }
 
-    pub(super) fn finish(self) -> (Part, CellSet, CrownMask, Vec<IVec3>) {
-        (self.cells, self.frame, self.mask, self.frontier)
+    /// The part with its leaves, and the leaves beyond its reach.
+    pub(super) fn finish(self) -> (CellSet, Vec<(IVec3, Bits)>) {
+        (self.part, self.beyond)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bits::cells;
+    use crate::fasthash::FastMap;
     use crate::material::ids::{LEAVES, LOG};
-    use crate::support::NEIGH;
-    use crate::world::Voxel;
+    use crate::world::BRICK;
+    use std::collections::{HashSet, VecDeque};
 
+    /// A crown between two trunks, with holes in it and a part that came
+    /// loose before: every leaf goes where the cell by cell way, that costs
+    /// one step into every other cube, says.
     #[test]
-    fn crown_masks_match_cell_distances_at_faces_and_reach_limit() {
-        let mut world = World::with_chunks(IVec3::new(7, 1, 1));
-        world.fill_box(IVec3::new(0, 4, 3), IVec3::new(200, 20, 26), LEAVES);
-        let start = IVec3::new(12, 4, 10);
-        let trunk = start - IVec3::Y;
-        let other = IVec3::new(13, 20, 11);
+    fn leaves_go_with_the_nearest_wood_up_to_the_reach() {
+        let mut world = World::with_chunks(IVec3::new(12, 1, 1));
+        world.fill_box(IVec3::new(0, 4, 3), IVec3::new(370, 20, 26), LEAVES);
+        let mut rng = crate::rng::Rng::new(3);
+        for _ in 0..60_000 {
+            world.set_raw(IVec3::new(rng.range_i32(0, 370), rng.range_i32(4, 20), rng.range_i32(3, 26)), crate::world::AIR);
+        }
+        let trunk = IVec3::new(12, 3, 10);
+        let other = IVec3::new(61, 20, 11);
         for p in [trunk, other] {
-            world.fill_box(p, p + IVec3::ONE, LOG);
+            world.fill_box(p - IVec3::Y, p + IVec3::new(4, 1, 4), LOG);
         }
-        let mut claimed = Claimed::default();
+        let mut loose = CellSet::default();
         for y in 4..15 {
-            claimed.cells.insert(IVec3::new(15, y, 10));
+            loose.insert(IVec3::new(17, y, 10));
         }
-        let leaf = |p: IVec3| world.material(p) == LEAVES && !claimed.contains(&p);
+        let leaf = |p: IVec3| world.material(p) == LEAVES && !loose.contains(&p);
+        let own = |p: IVec3| p.cmpge(trunk - IVec3::Y).all() && p.cmplt(trunk + IVec3::new(4, 1, 4)).all();
         let flood = |seeds: Vec<IVec3>, allowed: &dyn Fn(IVec3) -> bool, limit: u32| {
-            let mut dist = FastMap::default();
-            let mut q = VecDeque::from(seeds);
-            for &p in &q {
-                dist.insert(p, 0);
-            }
-            while let Some(p) = q.pop_front() {
-                let d = dist[&p] + 1;
-                if d > limit {
+            let mut far: FastMap<IVec3, u32> = FastMap::default();
+            let mut open: VecDeque<_> = seeds.into_iter().map(|p| (p, 0)).collect();
+            while let Some((p, d)) = open.pop_front() {
+                if far.contains_key(&p) {
                     continue;
                 }
-                for n in NEIGH.map(|v| p + v) {
-                    if allowed(n) && !dist.contains_key(&n) {
-                        dist.insert(n, d);
-                        q.push_back(n);
+                far.insert(p, d);
+                for n in WAYS.map(|v| p + v).into_iter().filter(|&n| allowed(n) && !far.contains_key(&n)) {
+                    match n >> 2 == p >> 2 {
+                        true => open.push_front((n, d)),
+                        false if d < limit => open.push_back((n, d + 1)),
+                        false => {}
                     }
                 }
             }
-            dist
+            far
         };
-        let reached = flood(vec![start], &leaf, crown_reach());
-        let contacts = reached.keys().copied().filter(|&p| NEIGH.iter().any(|d| world.get(p + *d) == Voxel::Unloaded || p + *d == other)).collect();
-        let competing = flood(contacts, &|p| reached.contains_key(&p), u32::MAX);
-        let owned: HashSet<_> = reached.iter().filter(|(p, d)| competing.get(p).is_none_or(|v| *d <= v)).map(|(&p, _)| p).collect();
-        let fringe: HashSet<_> = reached.keys().flat_map(|p| NEIGH.map(|d| *p + d)).filter(|&p| leaf(p) && !reached.contains_key(&p)).collect();
+        let touching = |of: &dyn Fn(IVec3) -> bool| world_cells().filter(|&p| leaf(p) && WAYS.iter().any(|&d| of(p + d))).collect::<Vec<_>>();
+        let near = flood(touching(&own), &leaf, u32::from(BEYOND));
+        let reached = |p: IVec3| near.get(&p).is_some_and(|&d| d <= u32::from(REACH));
+        // (land that is not loaded carries too)
+        let others = |p: IVec3| !own(p) && (world.brick(p >> 3).is_none() || world.material(p) == LOG);
+        let contacts = touching(&others).into_iter().filter(|&p| reached(p)).collect();
+        let others = flood(contacts, &reached, u32::MAX);
+        let mine: HashSet<_> = near.keys().copied().filter(|p| reached(*p) && others.get(p).is_none_or(|d| near[p] <= *d)).collect();
+        let fringe: HashSet<_> = near.keys().copied().filter(|&p| !reached(p)).collect();
+
         let mut frame = CellSet::default();
-        frame.insert(trunk);
-        let mut crown = Crown::new(vec![], frame, vec![start], start, start);
-        while !crown.step(&world, &claimed) {}
-        let (cells, _, mask, frontier) = crown.finish();
-        assert_eq!(cells.len(), owned.len());
-        assert_eq!(cells.into_iter().map(|(p, _)| p).collect::<HashSet<_>>(), owned);
-        assert!(reached.keys().all(|&p| mask.contains(p) == owned.contains(&p)));
+        world_cells().filter(|&p| own(p)).for_each(|p| frame.insert(p));
+        let wood = frame.len();
+        let (mut crown, mut land) = (Crown::new(frame), Land::default());
+        while !crown.step(&world, &mut land, &loose) {}
+        let (part, beyond) = crown.finish();
+        assert!(mine.len() > 1000 && mine.len() < near.len() - fringe.len(), "the other trunk has some");
+        assert_eq!(part.len(), mine.len() + wood);
+        assert!(mine.iter().all(|c| part.contains(c)));
         assert!(!fringe.is_empty());
-        assert_eq!(frontier.into_iter().collect::<HashSet<_>>(), fringe);
+        let beyond: HashSet<_> = beyond.into_iter().flat_map(|(b, m)| cells(m).map(move |c| b * BRICK + c)).collect();
+        assert_eq!(beyond, fringe);
+    }
+
+    fn world_cells() -> impl Iterator<Item = IVec3> {
+        (0..32).flat_map(|z| (0..32).flat_map(move |y| (0..12 * 32).map(move |x| IVec3::new(x, y, z))))
     }
 }

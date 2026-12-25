@@ -151,6 +151,7 @@ impl Engine {
     /// for a shape made of several); false when there is none.
     /// [`Engine::redo_last`] brings it back.
     pub fn undo_last(&mut self) -> bool {
+        self.build_event(BuildEvent::Settle);
         if self.history.len() != self.edits.redo_len {
             self.edits.redo.clear();
         }
@@ -159,29 +160,47 @@ impl Engine {
             return false;
         };
         let ops = self.edits.groups.remove(&last).unwrap_or_else(|| vec![last]);
-        let undone = ops.into_iter().rev().map(|op| self.undo(op)).collect();
+        if ops.iter().any(|&op| self.sim.forgot(op)) {
+            // (half of it would be a ruin, and all before it is gone as well)
+            self.history.clear();
+            self.edits.groups.clear();
+            self.edits.redo_len = 0;
+            self.status = "That is too long ago to undo".into();
+            return false;
+        }
+        let undone = self.undo_all(ops);
         self.edits.redo.push(undone);
         self.edits.redo_len = self.history.len();
         self.status = "Edit undone".into();
         true
     }
 
+    /// Undo these operations, the last first, over as many ticks as so much
+    /// takes. Returns the ids of the undos in their order.
+    fn undo_all(&mut self, ops: Vec<u64>) -> Vec<u64> {
+        let undos: Vec<_> = ops.into_iter().rev().map(|target| Command::Undo { op_id: self.next_op(), target }).collect();
+        let ids = undos.iter().filter_map(Command::op_id).collect();
+        self.sim.submit_work(undos);
+        ids
+    }
+
     /// Bring back what [`Engine::undo_last`] took back last, unless
     /// something was edited since; false when there is nothing.
     pub fn redo_last(&mut self) -> bool {
+        self.build_event(BuildEvent::Settle);
         if self.history.len() != self.edits.redo_len {
             self.edits.redo.clear();
         }
-        let Some(undone) = self.edits.redo.pop() else {
+        let kept = |ops: &Vec<u64>| !ops.iter().any(|&op| self.sim.forgot(op));
+        let Some(undone) = self.edits.redo.pop().filter(kept) else {
+            self.edits.redo.clear();
             self.status = "Nothing to redo".into();
             return false;
         };
         // an undo is recorded like an edit: undoing it is the redo
         let mark = self.history.len();
-        for op in undone.into_iter().rev() {
-            let id = self.undo(op);
-            self.history.push(id);
-        }
+        let again = self.undo_all(undone);
+        self.history.extend(again);
         self.group_since(mark);
         self.edits.redo_len = self.history.len();
         self.status = "Edit redone".into();
@@ -463,7 +482,7 @@ impl Engine {
 
     /// A bounded number of dots along a line in the world, projected after
     /// temporal AA; the part behind the eye is cut off.
-    pub(super) fn dotted(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
+    pub fn dotted(&mut self, a: Vec3, b: Vec3, color: [f32; 4]) {
         let (f, r, u) = self.camera.basis();
         let (w, h) = self.ui.size;
         let mid = Vec2::new(w as f32, h as f32) * 0.5;

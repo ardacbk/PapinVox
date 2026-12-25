@@ -3,7 +3,7 @@
 use super::*;
 
 const REACH_M: f32 = 3.7;
-/// Ticks between blows: a quick chop, then a wide swing.
+/// Ticks of the player's clock between blows: a quick chop, then a wide swing.
 const PACE: [u64; 2] = [18, 28];
 
 /// Wood within the swing: a cell of the world, or of a body in its frame.
@@ -75,16 +75,32 @@ impl Engine {
         timber(hit.material).then_some(hit)
     }
 
-    pub(super) fn swing_axe(&mut self, heavy: bool) {
+    /// Has the last blow brought a tree down, so that the next takes a new
+    /// press?
+    pub(crate) fn axe_rests(&self) -> bool {
+        self.field.cut.is_some_and(|c| c.1)
+    }
+
+    /// The last swing of the axe, by the player's clock, and how long one
+    /// takes, s.
+    pub(crate) fn last_blow(&self) -> Option<(u64, f64)> {
+        let at = self.field.swing?;
+        Some((at, (self.ready.1 - at) as f64 * DT))
+    }
+
+    pub(in crate::engine) fn swing_axe(&mut self, heavy: bool) {
         // Clicking fast does not swing faster than holding.
-        let now = self.sim.tick;
-        if now < self.field.rested || self.field.felled {
+        let now = self.clock();
+        if self.field.cut.is_some() {
+            return;
+        }
+        if !self.hands_ready() {
+            self.too_soon(heavy);
             return;
         }
         // a tired player swings slower
         let pace = (PACE[usize::from(heavy)] as f32 * self.controls.work_pace.max(1.0)).round() as u64;
-        self.field.rested = now + pace;
-        self.last_edit_tick = (now + pace).saturating_sub(Tool::Axe.repeat_delay(0));
+        self.ready = (Tool::Axe, now + pace);
         self.field.swing = Some(now);
         let aim = |v: Vec3| (v * 64.).round().as_ivec3();
         // The core cuts across the grain of what it meets: a standing trunk
@@ -103,11 +119,6 @@ impl Engine {
             self.chips(wood.at, wood.material, heavy);
             return;
         }
-        // Another cut would start the search for what falls all over again
-        // and leave the crown hanging.
-        if now < self.field.fell + 600 && self.sim.support_pending() {
-            return;
-        }
         let id = self.next_op();
         let mode = Stroke::Hew { dir: aim(forward) };
         self.effort.strokes += 1;
@@ -119,7 +130,7 @@ impl Engine {
     pub(super) fn chips(&mut self, at: Vec3, bark: MaterialId, heavy: bool) {
         let cpm = Self::cells_per_metre();
         self.builtin_sound(Sound::Chop, Some(at), if heavy { 1.0 } else { 0.85 });
-        self.brush_pulse = Some((self.sim.tick, true));
+        self.brush_pulse = Some((self.clock(), true));
         let (f, right, _) = self.camera.basis();
         let (big, small) = ((RES / 2) as u32, (RES / 4) as u32);
         let n = if heavy { 2 } else { 1 };

@@ -94,18 +94,13 @@ impl Spin {
     }
 }
 
-/// Radius covering the farthest collider corner, measured in cells.
-pub(super) fn radius2((lo, hi): (Vec3, Vec3), com: Vec3) -> f32 {
-    (hi - com).abs().max((lo - com).abs()).length_squared()
-}
-
 /// A turn can enter terrain well outside the initial axis-aligned
 /// box. The swept region is bounded by both arc length and radius.
-pub(super) fn swept_bounds(b: &super::VoxelBody, bounds: (Vec3, Vec3), world: (Vec3, Vec3)) -> (Vec3, Vec3) {
+pub(super) fn swept_bounds(b: &super::VoxelBody, bounds: &super::Bounds, world: (Vec3, Vec3)) -> (Vec3, Vec3) {
     if b.angvel == Vec3::ZERO {
         return world;
     }
-    let r = radius2(bounds, b.mass.com).sqrt();
+    let r = bounds.radius(b.mass.com);
     let sweep = r * b.angvel.length() * crate::sim::DT as f32;
     let com = b.com_world();
     ((world.0 - sweep).max(com - r), (world.1 + sweep).min(com + r))
@@ -115,7 +110,7 @@ pub(super) fn swept_bounds(b: &super::VoxelBody, bounds: (Vec3, Vec3), world: (V
 /// are cut down: 64 bodies get all 32, 2048 and more get one.
 const PASS_BUDGET: usize = 2048;
 
-/// Keep the arc swept by a collider corner within one collision cell
+/// Keep the arc swept by any part of a collider within one collision cell
 /// per pass. Also leave room for acceleration under the solver's 45°
 /// rotation limit. Bound collision work even on a pathological impulse,
 /// and in a heap: every pass solves every body that is awake, so one
@@ -136,8 +131,8 @@ pub(super) fn slices(pw: &rapier3d::prelude::PhysicsWorld, handles: &BTreeMap<u6
         if rb.angvel() == Vec3::ZERO {
             continue;
         }
-        let arm2 = radius2(h.bounds, rb.local_center_of_mass() / cm) / (dm * dm);
-        rate2 = rate2.max(rb.angvel().length_squared() * arm2.max(angular));
+        let arm = h.bounds.radius(rb.local_center_of_mass() / cm) / dm;
+        rate2 = rate2.max(rb.angvel().length_squared() * (arm * arm).max(angular));
     }
     let steps = rate2.sqrt() * pw.integration_parameters.dt;
     (steps.ceil() as usize).clamp(1, (PASS_BUDGET / awake.max(1)).clamp(1, 32))

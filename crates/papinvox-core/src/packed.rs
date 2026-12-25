@@ -1,4 +1,5 @@
-//! Packed mixed-brick encoding, shared bit-for-bit by the CPU world and the GPU pool.
+//! Packed mixed-brick encoding. (The GPU's pool holds the same records laid
+//! out for the rays: [`rays`].)
 //!
 //! Word layout (u32):
 //! ```text
@@ -13,18 +14,17 @@
 //! Cell order is x + 8y + 64z. Palette order is first appearance in cell order, so
 //! the encoding of a given content is unique (deterministic hashing/compare).
 
+use crate::bits::same;
 use crate::world::{MaterialId, AIR, CELLS_PER_BRICK};
+use smallvec::SmallVec;
+
+pub mod rays;
 
 pub const HEADER_WORD: usize = 0;
 pub const MASK_START: usize = 1;
 pub const MASK_WORDS: usize = 16;
 /// Header flag: brick has no air, the mask is omitted.
 pub const FULL_BIT: u32 = 1 << 20;
-/// GPU copies only: header bits 21..30 hold the number of ray-blocking cells
-/// (0..512), the brick's density for distant, pre-filtered shading. The world's
-/// own records leave them zero; decoding ignores them.
-pub const DENSITY_SHIFT: u32 = 21;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedBrick {
     pub words: Box<[u32]>,
@@ -37,6 +37,18 @@ pub fn record_len(words: &[u32]) -> usize {
     let pal_len = ((hdr >> 8) & 0x1FF) as usize;
     let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
     base + pal_len.div_ceil(2) + 16 * b
+}
+
+/// A record taken apart.
+struct Parts<'a> {
+    /// Bits of an index, and how many materials there are to point at (none
+    /// if the indices are the materials).
+    bits: usize,
+    count: usize,
+    /// The cells that are not air: one u64 per z slice, bit x + 8y.
+    filled: [u64; 8],
+    palette: &'a [u32],
+    index: &'a [u32],
 }
 
 /// Result of packing a dense brick.
@@ -58,12 +70,44 @@ fn bits_for(k: usize) -> u32 {
     }
 }
 
-/// The indices of the cells, `B` bits each, side by side in words.
-fn gather<const B: usize>(index: &[u8; CELLS_PER_BRICK], out: &mut [u32]) {
-    for (w, cells) in out.iter_mut().zip(index.chunks_exact(32 / B)) {
-        *w = cells.iter().enumerate().fold(0, |w, (j, &k)| w | u32::from(k) << (j * B));
+/// A one in each byte.
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+/// The bits of `cells`, a byte each.
+#[inline]
+fn bytes(cells: u8) -> u64 {
+    let bits = (u64::from(cells) * ONES) & 0x8040_2010_0804_0201;
+    ((bits + 0x7F * ONES) >> 7) & ONES
+}
+
+/// Eight bytes that are less than `1 << B`, `B` bits each side by side.
+#[inline]
+fn narrow<const B: usize>(mut w: u64) -> u32 {
+    if B < 8 {
+        w = (w | w >> (8 - B)) & [0x0003_0003_0003_0003, 0x000F_000F_000F_000F, 0, 0x00FF_00FF_00FF_00FF][B - 1];
+        w = (w | w >> (16 - 2 * B)) & [0x0000_000F_0000_000F, 0x0000_00FF_0000_00FF, 0, 0x0000_FFFF_0000_FFFF][B - 1];
+        w |= w >> (32 - 4 * B);
+    }
+    w as u32
+}
+
+/// The indices of the cells (a byte each), `B` bits each, side by side in
+/// words.
+fn gather<const B: usize>(index: &[u64; ROWS], out: &mut [u32]) {
+    match B {
+        8 => out.as_chunks_mut::<2>().0.iter_mut().zip(index).for_each(|(w, &row)| *w = [row as u32, (row >> 32) as u32]),
+        _ => {
+            let bits = 8 * B;
+            let low = if bits == 32 { u32::MAX } else { (1 << bits) - 1 };
+            for (w, rows) in out.iter_mut().zip(index.chunks_exact(32 / bits)) {
+                *w = rows.iter().enumerate().fold(0, |w, (j, &row)| w | (narrow::<B>(row) & low) << (j * bits));
+            }
+        }
     }
 }
+
+/// Rows of eight cells in a brick.
+const ROWS: usize = CELLS_PER_BRICK / 8;
 
 /// The materials the cells have by their indices, `B` bits each.
 fn spread<const B: usize>(idx: &[u32], palette: &[MaterialId; 16], d: &mut [MaterialId; CELLS_PER_BRICK]) {
@@ -74,34 +118,34 @@ fn spread<const B: usize>(idx: &[u32], palette: &[MaterialId; 16], d: &mut [Mate
 
 impl PackedBrick {
     pub fn pack(d: &[MaterialId; CELLS_PER_BRICK]) -> Packed {
-        let mut palette: Vec<MaterialId> = Vec::with_capacity(8);
-        let mut index = [0u8; CELLS_PER_BRICK];
-        let mut mask = [0u32; MASK_WORDS];
-        // (cells mostly are what the one before them is)
+        let mut palette: SmallVec<[MaterialId; 16]> = SmallVec::new();
+        let mut index = [0u64; ROWS];
+        let mut mask = [0u8; ROWS];
+        // (rows mostly are of the material met last)
         let (mut last, mut k) = (AIR, 0);
-        for (r, row) in d.as_chunks::<8>().0.iter().enumerate() {
-            let at = 8 * r;
+        for ((row, index), mask) in d.as_chunks::<8>().0.iter().zip(&mut index).zip(&mut mask) {
             if *row == [AIR; 8] {
                 continue;
             }
             if *row == [last; 8] {
-                mask[at >> 5] |= 0xFF << (at & 31);
-                index[at..at + 8].fill(k as u8);
+                (*mask, *index) = (0xFF, k as u64 * ONES);
                 continue;
             }
-            for (i, &m) in (at..).zip(row).filter(|c| *c.1 != AIR) {
-                mask[i >> 5] |= 1 << (i & 31);
-                if m != last && palette.len() <= 256 {
-                    last = m;
-                    k = palette.iter().position(|&p| p == m).unwrap_or_else(|| {
-                        palette.push(m);
-                        palette.len() - 1
-                    });
-                }
-                index[i] = k as u8;
+            let mut left = !same(row, AIR);
+            *mask = left;
+            // (with more materials than indices the ids are kept themselves)
+            while left != 0 && palette.len() <= 256 {
+                last = row[left.trailing_zeros() as usize];
+                let cells = same(row, last);
+                left &= !cells;
+                k = palette.iter().position(|&p| p == last).unwrap_or_else(|| {
+                    palette.push(last);
+                    palette.len() - 1
+                });
+                *index |= bytes(cells).wrapping_mul(k as u64 & 0xFF);
             }
         }
-        let any_air = mask != [u32::MAX; MASK_WORDS];
+        let any_air = mask != [0xFF; ROWS];
         if palette.is_empty() {
             return Packed::Empty;
         }
@@ -118,7 +162,8 @@ impl PackedBrick {
             w[base + j / 2] |= (m as u32) << ((j & 1) * 16);
         }
         if any_air {
-            w[MASK_START..MASK_START + MASK_WORDS].copy_from_slice(&mask);
+            let words = mask.as_chunks::<4>().0.iter().map(|&rows| u32::from_le_bytes(rows));
+            w[MASK_START..].iter_mut().zip(words).for_each(|(w, m)| *w = m);
         }
         let out = &mut w[idx_start..];
         match b {
@@ -179,16 +224,81 @@ impl PackedBrick {
 
     /// Occupied cells (not air): one u64 per z slice, bit x + 8y.
     pub(crate) fn mask(&self) -> [u64; 8] {
-        if self.words[HEADER_WORD] & FULL_BIT != 0 {
-            return [u64::MAX; 8];
-        }
-        let w = &self.words[MASK_START..];
-        std::array::from_fn(|z| w[2 * z] as u64 | (w[2 * z + 1] as u64) << 32)
+        mask(&self.words)
     }
 
     /// Cells whose material passes `test`, as in [`Self::mask`] (air never
     /// does).
     pub(crate) fn mask_where(&self, test: &dyn Fn(MaterialId) -> bool) -> [u64; 8] {
+        mask_where(&self.words, test)
+    }
+
+    /// Whether a material that passes `test` can occur in this brick, as
+    /// [`Self::may_contain`].
+    pub(crate) fn may_hold(&self, test: impl Fn(MaterialId) -> bool) -> bool {
+        palette(&self.words).is_none_or(|mut p| p.any(test))
+    }
+
+    /// Number of ray-blocking cells (not air, not water).
+    pub fn solid_count(words: &[u32]) -> u32 {
+        mask_where(words, &crate::material::blocks_ray).iter().map(|w| w.count_ones()).sum()
+    }
+
+    /// Whether material `m` can occur in this brick: exact from the palette,
+    /// conservatively true in raw mode.
+    pub fn may_contain(&self, m: MaterialId) -> bool {
+        may_contain(&self.words, m)
+    }
+}
+
+/// See [`PackedBrick::mask`].
+fn mask(w: &[u32]) -> [u64; 8] {
+    if w[HEADER_WORD] & FULL_BIT != 0 {
+        return [u64::MAX; 8];
+    }
+    let w = &w[MASK_START..];
+    std::array::from_fn(|z| w[2 * z] as u64 | (w[2 * z + 1] as u64) << 32)
+}
+
+/// See [`PackedBrick::mask_where`].
+fn mask_where(w: &[u32], test: &dyn Fn(MaterialId) -> bool) -> [u64; 8] {
+    Parts::new(w).mask_where(test)
+}
+
+impl<'a> Parts<'a> {
+    /// Of a record of the world.
+    fn new(w: &'a [u32]) -> Self {
+        let full = w[HEADER_WORD] & FULL_BIT != 0;
+        Self::of(w[HEADER_WORD], mask(w), &w[if full { MASK_START } else { MASK_START + MASK_WORDS }..])
+    }
+
+    /// `rest`: the palette, the indices and what may come after.
+    fn of(head: u32, filled: [u64; 8], rest: &'a [u32]) -> Self {
+        let (bits, count) = ((head & 0xFF) as usize, ((head >> 8) & 0x1FF) as usize);
+        let (palette, rest) = rest.split_at(count.div_ceil(2));
+        Self { bits, count, filled, palette, index: &rest[..16 * bits] }
+    }
+
+    /// The `k`-th material met.
+    fn named(&self, k: usize) -> MaterialId {
+        (self.palette[k >> 1] >> ((k & 1) * 16)) as MaterialId
+    }
+
+    /// Of cell `i`, which is not air.
+    fn material(&self, i: usize) -> MaterialId {
+        if self.bits == 0 {
+            return self.named(0);
+        }
+        let bit = i * self.bits;
+        let k = self.index[bit >> 5] >> (bit & 31) & ((1u32 << self.bits) - 1);
+        if self.bits == 16 {
+            return k as MaterialId;
+        }
+        self.named(k as usize)
+    }
+
+    /// See [`PackedBrick::mask_where`].
+    fn mask_where(&self, test: &dyn Fn(MaterialId) -> bool) -> [u64; 8] {
         /// Every second bit of a word, side by side.
         fn even(w: u32) -> u32 {
             let mut w = w & 0x5555_5555;
@@ -197,26 +307,21 @@ impl PackedBrick {
             w = (w | w >> 4) & 0x00FF_00FF;
             (w | w >> 8) & 0xFFFF
         }
-        let filled = self.mask();
-        let w = &self.words;
-        let hdr = w[HEADER_WORD];
-        let b = (hdr & 0xFF) as usize;
-        let Some(palette) = self.palette() else {
-            return crate::field::hew::bits_of(&self.unpack(), &|m| m != AIR && test(m));
-        };
-        let passes = palette.enumerate().fold([0u64; 4], |mut out, (k, m)| {
-            out[k >> 6] |= u64::from(test(m)) << (k & 63);
+        let (b, idx) = (self.bits, self.index);
+        if b == 16 {
+            let named = crate::bits::of(&std::array::from_fn(|i| self.material(i)), test);
+            return std::array::from_fn(|z| named[z] & self.filled[z]);
+        }
+        let passes = (0..self.count).fold([0u64; 4], |mut out, k| {
+            out[k >> 6] |= u64::from(test(self.named(k))) << (k & 63);
             out
         });
-        let n = ((hdr >> 8) & 0x1FF) as usize;
         if passes == [0; 4] {
             return [0; 8];
         }
-        if passes.iter().map(|p| p.count_ones()).sum::<u32>() as usize == n {
-            return filled;
+        if passes.iter().map(|p| p.count_ones()).sum::<u32>() as usize == self.count {
+            return self.filled;
         }
-        let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
-        let idx = &w[base + n.div_ceil(2)..];
         let of = |k: usize| -> u32 {
             // the 32 cells from the 32 k-th on
             match b {
@@ -236,49 +341,16 @@ impl PackedBrick {
                 }
             }
         };
-        std::array::from_fn(|z| filled[z] & (u64::from(of(2 * z)) | u64::from(of(2 * z + 1)) << 32))
+        std::array::from_fn(|z| self.filled[z] & (u64::from(of(2 * z)) | u64::from(of(2 * z + 1)) << 32))
     }
+}
 
-    /// The materials in the brick besides air (None in raw mode).
-    pub(crate) fn palette(&self) -> Option<impl Iterator<Item = MaterialId> + '_> {
-        let w = &self.words;
-        let hdr = w[HEADER_WORD];
-        let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
-        let n = ((hdr >> 8) & 0x1FF) as usize;
-        (hdr & 0xFF != 16).then(|| (0..n).map(move |k| ((w[base + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as MaterialId))
-    }
-
-    /// Number of ray-blocking cells (not air, not water).
-    pub fn solid_count(words: &[u32]) -> u32 {
-        use crate::material::{is_water, WATERS};
-        let hdr = words[HEADER_WORD];
-        let filled = if hdr & FULL_BIT != 0 { CELLS_PER_BRICK as u32 } else { words[MASK_START..MASK_START + MASK_WORDS].iter().map(|w| w.count_ones()).sum() };
-        if !WATERS.into_iter().any(|m| may_contain(words, m)) {
-            return filled;
-        }
-        // With one palette entry every occupied cell is water.
-        if hdr & 0xFF == 0 {
-            return 0;
-        }
-        filled - (0..CELLS_PER_BRICK).filter(|&i| is_water(decode(words, i))).count() as u32
-    }
-
-    /// A copy of the record with its density in the header (see [`DENSITY_SHIFT`]).
-    pub fn with_density(words: &[u32]) -> Box<[u32]> {
-        let mut w: Box<[u32]> = words.into();
-        Self::set_density(&mut w);
-        w
-    }
-
-    pub(crate) fn set_density(words: &mut [u32]) {
-        words[HEADER_WORD] = (words[HEADER_WORD] & !(0x3FF << DENSITY_SHIFT)) | (Self::solid_count(words) << DENSITY_SHIFT);
-    }
-
-    /// Whether material `m` can occur in this brick: exact from the palette,
-    /// conservatively true in raw mode.
-    pub fn may_contain(&self, m: MaterialId) -> bool {
-        may_contain(&self.words, m)
-    }
+/// The materials in the brick besides air (None in raw mode).
+fn palette(w: &[u32]) -> Option<impl Iterator<Item = MaterialId> + '_> {
+    let hdr = w[HEADER_WORD];
+    let base = if hdr & FULL_BIT != 0 { MASK_START } else { MASK_START + MASK_WORDS };
+    let n = ((hdr >> 8) & 0x1FF) as usize;
+    (hdr & 0xFF != 16).then(|| (0..n).map(move |k| ((w[base + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as MaterialId))
 }
 
 /// [`PackedBrick::may_contain`] on a raw record.
@@ -292,7 +364,7 @@ pub fn may_contain(w: &[u32], m: MaterialId) -> bool {
     (0..n).any(|k| ((w[base + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as MaterialId == m)
 }
 
-/// Decode cell `i` from a packed record (identical to the WGSL `cell_mat`).
+/// Decode cell `i` from a packed record.
 #[inline]
 pub fn decode(w: &[u32], i: usize) -> MaterialId {
     let hdr = w[HEADER_WORD];
@@ -327,7 +399,7 @@ mod tests {
             assert_eq!(&*p.unpack(), d, "unpack");
             for k in 2..5 {
                 let test = |m: MaterialId| m % k == 1;
-                assert_eq!(p.mask_where(&test), crate::field::hew::bits_of(d, &|m| m != AIR && test(m)), "every {k}th");
+                assert_eq!(p.mask_where(&test), crate::bits::of(d, &test), "every {k}th");
             }
         }
         match PackedBrick::pack(d) {
@@ -360,6 +432,47 @@ mod tests {
         let mut full2 = [3; CELLS_PER_BRICK];
         full2[100] = 9; // no air, two materials
         roundtrip(&full2);
+    }
+
+    /// The form for the rays holds the same cells and knows its length. Its
+    /// masks say of every block which cells are not air, and where there is
+    /// water, which are neither.
+    #[test]
+    fn records_for_rays_hold_the_same_by_blocks() {
+        use crate::material::{blocks_ray, ids::WATER};
+        let mut rng = Rng::new(9);
+        for (k, air) in [(1, true), (2, false), (2, true), (4, true), (12, false), (12, true), (300, true)] {
+            for wet in [true, false] {
+                let mut d = [AIR; CELLS_PER_BRICK];
+                for (i, v) in d.iter_mut().enumerate() {
+                    let j = if i < k { i } else { rng.next_u32() as usize % k };
+                    // (the first of them is the water)
+                    let m = if j == 0 { WATER } else { WATER + j as MaterialId };
+                    *v = if air && i >= k && rng.next_u32().is_multiple_of(3) { AIR } else { m + MaterialId::from(!wet) };
+                }
+                let Packed::Mixed(p) = PackedBrick::pack(&d) else { panic!("{k} materials, air {air}") };
+                let mut w = vec![];
+                rays::encode(&p.words, &mut w);
+                let what = format!("{k} materials, air {air}, water {wet}");
+                w.push(0xDEAD_BEEF); // (another record follows it in the pool)
+                assert_eq!(rays::len(&w), w.len() - 1, "{what}");
+                assert!((0..CELLS_PER_BRICK).all(|i| rays::cell(&w, i) == d[i]), "{what}");
+                assert_eq!(rays::blocking(&w), crate::bits::of(&d, &blocks_ray), "{what}");
+                assert_eq!(w[HEADER_WORD] >> rays::DENSITY_SHIFT, PackedBrick::solid_count(&p.words), "{what}");
+                let entry = rays::entry(76, w[HEADER_WORD]);
+                assert_eq!((entry & rays::ENTRY_AT, entry & rays::ENTRY_FULL != 0), (77, !air), "{what}");
+                let watery = entry & rays::ENTRY_WET != 0;
+                // (with more than 256 materials there may be water in any)
+                assert!(watery == wet || k > 256, "{what}");
+                let there = |mask: usize, i: usize| {
+                    let (x, y, z) = (i % 8, i / 8 % 8, i / 64);
+                    let word = w[1 + 16 * mask + 2 * (x / 4 + 2 * (y / 4) + 4 * (z / 4)) + z / 2 % 2];
+                    word >> (x % 4 + 8 * (y % 4) + 4 * (z % 2)) & 1 != 0
+                };
+                assert!(!air || (0..CELLS_PER_BRICK).all(|i| there(0, i) == (d[i] != AIR)), "{what}");
+                assert!(!watery || (0..CELLS_PER_BRICK).all(|i| there(usize::from(air), i) == (d[i] != AIR && d[i] != WATER)), "{what}");
+            }
+        }
     }
 
     #[test]

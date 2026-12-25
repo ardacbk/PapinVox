@@ -3,15 +3,7 @@
 //! `running` in trace.wgsl).
 
 use super::*;
-use papinvox_core::water::{Chart, Surface, ACROSS, SCALES};
-
-/// The fastest current a texel holds, m/s.
-const FASTEST: f32 = 4.0;
-
-fn texel(s: &Surface) -> [i8; 4] {
-    let unit = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
-    [unit(s.speed[0] / FASTEST), unit(s.speed[1] / FASTEST), unit(s.froth), 0]
-}
+use papinvox_core::water::{Chart, ACROSS, FASTEST, SCALES};
 
 /// What of a scale the texture holds.
 #[derive(Clone, Copy, Default)]
@@ -51,12 +43,11 @@ impl Currents {
                 continue;
             }
             self.shown[k] = Shown { version: scale.version(), place: scale.place() };
-            let texels: Vec<[i8; 4]> = scale.squares().iter().map(texel).collect();
             let across = ACROSS as u32;
             let mut to = self.texture.as_image_copy();
             to.origin.y = k as u32 * across;
             let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(across * 4), rows_per_image: None };
-            queue.write_texture(to, bytemuck::cast_slice(&texels), layout, wgpu::Extent3d { width: across, height: across, depth_or_array_layers: 1 });
+            queue.write_texture(to, bytemuck::cast_slice(scale.texels()), layout, wgpu::Extent3d { width: across, height: across, depth_or_array_layers: 1 });
         }
     }
 
@@ -69,16 +60,5 @@ impl Currents {
                 [(x * cell - origin.x) as f32, (z * cell - origin.z) as f32, (stride * cell) as f32, FASTEST / papinvox_core::VOXEL_M]
             })
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn texels_hold_speed_and_froth() {
-        assert_eq!(texel(&Surface { speed: [-2.0, 9.0], froth: 1.0 }), [-64, 127, 127, 0]);
-        assert_eq!(texel(&Surface::default()), [0; 4]);
     }
 }

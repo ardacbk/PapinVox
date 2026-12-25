@@ -15,8 +15,6 @@ pub struct Renderer {
     pub(crate) daylight: Daylight,
     /// The densities around the bricks in view.
     pub(crate) surfaces: surfaces::Surfaces,
-    /// What rays from cells of the land found.
-    pub(crate) places: surfaces::Places,
     pub(crate) frames: u32,
     pub(crate) params_buf: wgpu::Buffer,
     pub(crate) mirror: Mirror,
@@ -25,15 +23,19 @@ pub struct Renderer {
     palette: Vec<[f32; 4]>,
     pub(crate) look: LookRes,
     pub(crate) screen: Screen,
+    pub(crate) sun: Sun,
+    pub(crate) clouds: Clouds,
     pub(crate) reflect: Reflect,
     /// Glass and polished surfaces, when any material has such a finish.
     pub(crate) finish: Option<finish::FinishPass>,
+    pub(crate) dive: dive::DivePass,
     /// Where the trace's compiled pipelines are kept between starts, if the
     /// device can (see [`Renderer::with_looks`]).
     pipeline_cache: Option<wgpu::PipelineCache>,
     pub(crate) flames: flames::Flames,
-    /// Particles and grass (GPU-simulated).
+    /// Particles (GPU-simulated).
     pub effects: effects::Effects,
+    pub grass: grass::Grass,
     /// Effects time for [`Renderer::simulate_effects`].
     pub(crate) fx_clock: f32,
     pub(crate) ripples: Ripples,
@@ -58,15 +60,19 @@ pub struct Renderer {
     pub(crate) near: Land,
     /// What the passes are bound to; None once a buffer or texture was
     /// replaced ([`Self::groups`] binds them again).
-    groups: Option<Arc<Groups>>,
+    pub(crate) groups: Option<Arc<Groups>>,
 }
 
 /// The bind groups of the passes of a frame.
 pub(crate) struct Groups {
     pub(crate) trace: wgpu::BindGroup,
+    pub(crate) sun: wgpu::BindGroup,
+    pub(crate) clouds: wgpu::BindGroup,
     pub(crate) reflect: ReflectGroups,
     pub(crate) effects: [wgpu::BindGroup; 2],
+    pub(crate) grass: [wgpu::BindGroup; 2],
     pub(crate) finish: Option<wgpu::BindGroup>,
+    pub(crate) dive: [wgpu::BindGroup; 2],
     pub(crate) blueprint: wgpu::BindGroup,
     pub(crate) blit: wgpu::BindGroup,
 }
@@ -80,7 +86,7 @@ struct Mask {
 
 /// The module of the passes that trace, with the recipes `looks`.
 fn trace_module(device: &wgpu::Device, looks: &looks::Looks) -> wgpu::ShaderModule {
-    let source = finish::source(&blueprint::source(&trace_source(looks)));
+    let source = dive::source(&finish::source(&blueprint::source(&trace_source(looks))));
     device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace"), source: wgpu::ShaderSource::Wgsl(source.into()) })
 }
 
@@ -122,13 +128,21 @@ impl Renderer {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = trace_module(device, &recipes);
         let trace = Trace::new(device, &module, cache.as_ref());
-        let effects = effects::Effects::new(device, &trace_source(&recipes));
+        let wgsl =
+            |label, src: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let effects_module = wgsl("effects and grass", &grass::source(&trace_source(&recipes)));
+        let draw_module = wgsl("effects draw", PARTICLES_WGSL);
+        let effects = effects::Effects::new(device, &effects_module, &draw_module);
+        let grass = grass::Grass::new(device, &effects_module, &draw_module);
         let blueprint = blueprint::BlueprintPass::new(device, surface_format, &module);
         let look = LookRes::new(device, queue, recipes);
         look.write_params(queue, grid.origin_brick * BRICK);
         let flames = flames::Flames::new(device, &effects.draw_slots.layout, &look);
         let size = scaled(size, 1.0);
+        let sun = Sun::new(device, &module);
+        let clouds = Clouds::new(device, &module);
         let reflect = Reflect::new(device, &module, &flames.layout, size);
+        let dive = dive::DivePass::new(device, &module, &flames.layout, cache.as_ref());
         shader_error(device)?;
 
         let palette = base_palette();
@@ -149,7 +163,6 @@ impl Renderer {
             trace,
             daylight: Daylight::new(device),
             surfaces: surfaces::Surfaces::new(device),
-            places: surfaces::Places::new(device),
             frames: 0,
             params_buf: uniform_buffer::<Params>(device, "params"),
             mirror: Mirror::new(device, queue, grid),
@@ -157,10 +170,14 @@ impl Renderer {
             palette,
             look,
             finish: None,
+            dive,
+            sun,
+            clouds,
             reflect,
             pipeline_cache: cache,
             flames,
             effects,
+            grass,
             fx_clock: 0.0,
             ripples: Ripples::new(device),
             currents: Currents::new(device),
@@ -199,6 +216,7 @@ impl Renderer {
         if let Some(finish) = &mut self.finish {
             finish.wait();
         }
+        self.dive.wait();
     }
 
     /// The bind groups, made again if anything in them was replaced.
@@ -223,9 +241,9 @@ impl Renderer {
                 (NEAR_LAND, self.near.buffer()),
                 (RELIEF_CACHE, &look.relief_cache),
                 (HITS, &screen.hits),
+                (PANES, &screen.panes),
                 (DAYLIGHT, &self.daylight.buf),
                 (SURFACES, &self.surfaces.buf),
-                (PLACES, &self.places.buf),
             ])
             .views([
                 (HDR_OUT, &screen.hdr_view),
@@ -240,12 +258,16 @@ impl Renderer {
                 (LOOK_LUT, &look.lut_view),
             ])
             .sampler(LOOK_SAMPLER, &look.sampler);
-        let bound = self.reflect.bind(bound);
+        let bound = self.reflect.bind(self.clouds.bind(self.sun.bind(bound)));
         let groups = Arc::new(Groups {
             trace: self.trace.slots.group(device, &bound),
+            sun: self.sun.group(device, &bound),
+            clouds: self.clouds.group(device, &bound),
             reflect: self.reflect.groups(device, &bound),
             effects: self.effects.groups(device, &bound),
+            grass: self.grass.groups(device, &bound),
             finish: self.finish.as_ref().map(|f| f.group(device, &bound)),
+            dive: self.dive.groups(device, &bound),
             blueprint: self.blueprint.group(device, &bound),
             blit: self.blit.source(device, &screen.hdr_view),
         });
@@ -270,6 +292,7 @@ impl Renderer {
         if let Some(pass) = &mut self.finish {
             pass.recompile(device, &module, cache);
         }
+        self.dive.recompile(device, &module, cache);
         let count = recipes.count;
         self.look.current = recipes;
         self.look.generation += 1;
@@ -331,9 +354,9 @@ impl Renderer {
     /// grass is found again sooner after digging than after flowing water).
     pub fn apply_upload_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid, up: &Upload, change: TerrainChange) {
         if !up.index_entries.is_empty() || (!up.bodies_changed && !up.pool_ranges.is_empty()) {
-            self.effects.terrain_patch(change, up.terrain_bounds);
-            self.reflect.terrain_changed(up.terrain_bounds);
-            self.surfaces.changed(queue, up);
+            self.grass.changed(&up.touched, IVec3::ZERO, change);
+            self.sun.changed(&up.touched, IVec3::ZERO, 1);
+            self.surfaces.changed(up);
         }
         if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
             // (bodies too: they stand in the grid)
@@ -414,7 +437,7 @@ impl Renderer {
     }
 
     fn near_replaced(&mut self, old: &[LevelRows]) {
-        self.effects.near_changed(old.first());
+        self.grass.near_changed(self.grid_dims * BRICK, old.first(), self.near.rows().first());
         self.land_changed();
     }
 
@@ -424,10 +447,10 @@ impl Renderer {
     pub fn apply_near_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, near: &Level, up: &Upload, change: TerrainChange) {
         if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
             let delta = near.grid.origin_brick * BRICK - self.grid_origin_cells;
-            self.effects.terrain_patch(change, up.terrain_bounds.map(|(lo, hi)| (lo + delta, hi + delta)));
-            self.reflect.land_changed();
+            self.grass.changed(&up.touched, delta, change);
+            self.sun.changed(&up.touched, delta, 1);
             self.look_again();
-            self.surfaces.changed(queue, up);
+            self.surfaces.changed(up);
         }
         if !self.near.apply(queue, std::slice::from_ref(near), 0, up) {
             self.set_near(device, queue, Some(near));
@@ -437,7 +460,10 @@ impl Renderer {
     /// Send the changes of coarse level `k` (from `Lod::update`), to the
     /// staged levels while there are some.
     pub fn apply_lod_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lod: &Lod, k: usize, up: &Upload) {
-        self.surfaces.changed(queue, up);
+        self.surfaces.changed(up);
+        if let Some(level) = lod.levels.get(k) {
+            self.sun.changed(&up.touched, level.spec.origin, 1 << level.spec.shift);
+        }
         if !self.lod.apply(queue, &lod.levels, k, up) {
             self.set_lod(device, queue, Some(lod));
         }
@@ -482,8 +508,7 @@ impl Renderer {
     /// What bends the grass aside: centres in global cells and radii (cells).
     pub fn set_grass_pushers(&mut self, pushers: &[glam::Vec4]) {
         let o = self.grid_origin_cells.as_vec3();
-        let local: Vec<[f32; 4]> = pushers.iter().map(|p| [p.x - o.x, p.y - o.y, p.z - o.z, p.w]).collect();
-        self.effects.set_pushers(&local);
+        self.grass.set_pushers(pushers.iter().map(|p| [p.x - o.x, p.y - o.y, p.z - o.z, p.w]));
     }
 
     /// Advance the effects by `dt` seconds without drawing a frame (offline
@@ -492,7 +517,7 @@ impl Renderer {
         self.fx_clock += dt;
         let groups = self.groups(device);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effects only") });
-        let step = effects::EffectsStep { eye: Vec3::ZERO, dt, time: self.fx_clock, frame: 0, grass: false };
+        let step = effects::EffectsStep { dt, time: self.fx_clock, frame: 0 };
         self.effects.simulate(queue, &mut enc, &groups.effects[0], step, None);
         queue.submit(Some(enc.finish()));
     }
@@ -500,23 +525,22 @@ impl Renderer {
     /// Forget the temporal history (camera cut, new still).
     pub fn reset_history(&mut self) {
         self.taa.forget();
-        self.reflect.forget();
+        self.sun.forget();
         self.surfaces.forget();
         self.look_again();
     }
 
-    /// The land changed: the daylight under cover and the kept places look
-    /// at it again over the next frames.
+    /// The land changed: the daylight under cover looks at it again over the
+    /// next frames.
     fn look_again(&mut self) {
         self.daylight.look_again();
-        self.places.stale();
     }
 
     /// The land past the grid was replaced: the sun map and the daylight
     /// under cover look at it again.
     fn land_changed(&mut self) {
         self.groups = None;
-        self.reflect.land_changed();
+        self.sun.land_changed();
         self.surfaces.forget();
         self.look_again();
     }

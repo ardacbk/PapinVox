@@ -8,11 +8,10 @@
 use super::*;
 use crate::land_cache::LandCache;
 use papinvox_core::cache::{self, Store};
+use papinvox_core::crew::{discard, Background, Task};
 use papinvox_core::far::FarLand;
-use papinvox_core::gen::{as_background, Background};
-use papinvox_core::lod::{FarTerrain, LevelSpec};
+use papinvox_core::lod::{FarTerrain, LevelSpec, LodUpdate};
 use papinvox_core::world::Brick;
-use std::thread::JoinHandle;
 use std::time::Instant;
 
 /// The coarse levels are built again round the eye once it is this far
@@ -38,12 +37,14 @@ const HEADROOM: i32 = (30 * papinvox_core::RES + BRICK - 1) / BRICK;
 /// The land past the box is loaded round where the player was last this
 /// far away, metres (see [`papinvox_core::stream`]).
 const FOCUS_STEP_M: f32 = 2.0;
-/// Ticks a focus waits at most for its land to be made (half a second).
-const FOCUS_WAIT_TICKS: u32 = 30;
 
-/// Edits of so many bricks (a felled tree, a blast) reach the coarse levels
-/// on a worker.
-const LARGE_EDIT: usize = 1024;
+/// The coarse levels are brought after what changes in the world no more
+/// often than this, seconds: a mill or a fire changes thousands of bricks in
+/// every tick.
+const COARSE_EVERY_S: f32 = 0.1;
+/// Changed bricks are gone through for ones noted twice when there are so
+/// many.
+const MANY_CHANGED: usize = 1 << 16;
 
 /// How far the first view is (see [`Engine::load_view`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,8 +70,6 @@ pub(super) struct Distance {
     /// differ from the far land as generated: drawn instead of it.
     edits: World,
     motion: Motion,
-    /// Ticks the next [`Command::Focus`] has waited for its land.
-    focus_wait: u32,
     /// The first view is being made behind the loading screen: the far
     /// land is built on every core (see [`Engine::load_view`]).
     loading: bool,
@@ -108,7 +107,9 @@ impl Motion {
     }
 }
 
-/// The coarse levels.
+/// The coarse levels. What changes in the world is gathered, and a worker
+/// brings the levels after all of it at once. They are away with it for a
+/// moment; the renderer has what came of that before they go again.
 #[derive(Default)]
 struct Coarse {
     /// None before the first are built, and while a worker brings edits into
@@ -117,7 +118,13 @@ struct Coarse {
     /// columns from them.
     levels: Option<Lod>,
     centre: IVec2,
-    work: Option<Work>,
+    work: Option<Task<Done>>,
+    /// The bricks changed that the levels may not show yet.
+    changed: Vec<IVec3>,
+    /// So many of them were there when they were last gone through.
+    distinct: usize,
+    /// When a worker was last given any.
+    given: Option<Instant>,
     /// They show land that is no longer there: built from scratch next.
     stale: bool,
     /// For the renderer: built anew (they go up whole), and the changes
@@ -129,62 +136,76 @@ struct Coarse {
     unkept: Option<(Store, u64)>,
 }
 
-/// A worker's job on the coarse levels, and the bricks changed since it began.
-struct Work {
-    job: JoinHandle<Done>,
-    missed: Vec<IVec3>,
-}
-
 enum Done {
     Built { levels: Lod, unkept: Option<(Store, u64)> },
-    Updated(Lod, Vec<(usize, Upload)>),
-}
-
-impl Work {
-    fn begin(job: impl FnOnce() -> Done + Send + 'static) -> Option<Self> {
-        Some(Self { job: std::thread::spawn(job), missed: vec![] })
-    }
+    Updated(Lod, LodUpdate),
 }
 
 impl Coarse {
     /// Take the worker's result if there is one (`wait` for it if need be).
-    fn collect(&mut self, world: &World, wait: bool) {
-        let Some(work) = self.work.take_if(|w| wait || w.job.is_finished()) else { return };
-        match work.job.join() {
+    fn collect(&mut self, wait: bool) {
+        let Some(work) = self.work.take_if(|w| wait || w.done()) else { return };
+        match work.result() {
             Ok(Done::Built { levels, unkept }) => {
-                // thousands of chunks: not freed on the frame thread
-                let old = self.levels.replace(levels);
-                std::thread::spawn(move || drop(old));
+                discard(self.levels.replace(levels));
                 self.uploads.clear();
                 self.fresh = true;
                 self.unkept = unkept;
             }
-            Ok(Done::Updated(levels, uploads)) => {
+            Ok(Done::Updated(levels, update)) => {
                 self.levels = Some(levels);
-                self.uploads.extend(uploads);
+                self.updated(update);
             }
             // the cells it had are gone
             Err(_) => self.stale = true,
         }
-        self.follow(world, &work.missed);
     }
 
-    /// Bring the levels after the changed bricks `dirty` of `world`.
-    fn follow(&mut self, world: &World, dirty: &[IVec3]) {
-        if dirty.is_empty() {
+    /// What the renderer has to be told of an edit in the levels.
+    fn updated(&mut self, update: LodUpdate) {
+        if update.grown || self.fresh {
+            // they go up whole, with everything in them
+            self.uploads.clear();
+            self.fresh = true;
+        } else {
+            self.uploads.extend(update.uploads);
+        }
+    }
+
+    /// The bricks `dirty` changed. (Those noted while new levels are built
+    /// are not in the world these are built from.)
+    fn note(&mut self, dirty: &[IVec3]) {
+        self.changed.extend_from_slice(dirty);
+        if self.changed.len() >= MANY_CHANGED.max(2 * self.distinct) {
+            self.changed.sort_unstable_by_key(|b| (b.x, b.y, b.z));
+            self.changed.dedup();
+            self.distinct = self.changed.len();
+        }
+    }
+
+    /// Have the levels brought after `world`, if it is time for that.
+    fn catch_up(&mut self, world: &World) {
+        let taken = !self.fresh && self.uploads.is_empty();
+        let soon = self.given.is_some_and(|t| t.elapsed().as_secs_f32() < COARSE_EVERY_S);
+        if self.changed.is_empty() || self.work.is_some() || !taken || soon {
             return;
         }
-        if let Some(work) = &mut self.work {
-            work.missed.extend_from_slice(dirty);
-        } else if dirty.len() >= LARGE_EDIT {
-            let Some(mut levels) = self.levels.take() else { return };
-            let (world, dirty) = (world.snapshot(), dirty.to_vec());
-            self.work = Work::begin(move || {
-                let uploads = levels.update(&world, &dirty);
-                Done::Updated(levels, uploads)
-            });
-        } else if let Some(levels) = &mut self.levels {
-            self.uploads.extend(levels.update(world, dirty));
+        let Some(mut levels) = self.levels.take() else { return };
+        self.given = Some(Instant::now());
+        self.distinct = 0;
+        let (world, changed) = (world.snapshot(), std::mem::take(&mut self.changed));
+        self.work = Some(Task::background(Background::Coarse, move || {
+            let update = levels.update(&world, &changed);
+            Done::Updated(levels, update)
+        }));
+    }
+
+    /// The same at once and here, with no worker about.
+    fn catch_up_now(&mut self, world: &World) {
+        if let Some(levels) = &mut self.levels {
+            let update = levels.update(world, &std::mem::take(&mut self.changed));
+            self.updated(update);
+            self.distinct = 0;
         }
     }
 }
@@ -205,35 +226,60 @@ struct Near {
     build_s: f32,
 }
 
-/// A near window being built, and the chunks changed since it began.
+/// A worker's job on a new near window: to build it, then to bring it after
+/// what changed meanwhile.
 struct Build {
-    job: JoinHandle<Option<Level>>,
+    job: Task<Option<Level>>,
     started: Instant,
+    /// The chunks changed since the job was given (some more than once), and
+    /// how many it was given to go after.
     missed: Vec<IVec3>,
+    given: usize,
 }
 
 impl Near {
     /// Take the window built, if there is one (`wait` for it if need be).
+    ///
+    /// A dig at a run changes hundreds of chunks while a window is built.
+    /// They are brought into it by the worker too, again and again as long as
+    /// that leaves at most half as many: what the frame is left with is what
+    /// changes in a tick or two, as under a window that is drawn already.
     fn collect(&mut self, world: &World, edits: &World, home: IVec3, wait: bool) {
-        let Some(build) = self.build.take_if(|b| wait || b.job.is_finished()) else { return };
-        let took = build.started.elapsed().as_secs_f32();
-        self.build_s = if self.build_s == 0.0 { took } else { self.build_s + (took - self.build_s) * 0.5 };
-        let Ok(mut window) = build.job.join() else { return };
-        if let Some(w) = &mut window {
-            let mut bricks = vec![];
-            for &c in &build.missed {
-                if let Some(ch) = edits.shared_chunk(c) {
-                    w.world.insert_shared_chunk(c, ch.clone());
-                    bricks.extend(bricks_of(c));
+        while let Some(build) = self.build.take_if(|b| wait || b.job.done()) {
+            let Ok(window) = build.job.result() else { return };
+            let mut missed = build.missed;
+            missed.sort_unstable_by_key(|c| (c.x, c.y, c.z));
+            missed.dedup();
+            let mut window = match window {
+                Some(w) if !missed.is_empty() => w,
+                done => {
+                    if done.is_none() && !missed.is_empty() {
+                        self.centre = None; // there is something to draw now
+                    }
+                    return self.take(done, build.started);
                 }
+            };
+            if missed.iter().any(|&c| outgrown(&window, c * BRICKS_PER_AXIS)) {
+                self.centre = None;
             }
-            bricks.extend(rock_round(w, &build.missed, world, home));
-            let (lo, hi) = brick_bounds(w);
-            bricks.retain(|b| b.cmpge(lo).all() && b.cmplt(hi).all());
-            w.grid.update(&w.world, &bricks);
+            if 2 * missed.len() > build.given {
+                bring(&mut window, &missed, world, edits, home);
+                return self.take(Some(window), build.started);
+            }
+            let (given, world, edits) = (missed.len(), world.snapshot(), edits.snapshot());
+            let job = Task::background(Background::Near, move || {
+                bring(&mut window, &missed, &world, &edits, home);
+                Some(window)
+            });
+            self.build = Some(Build { job, started: build.started, missed: vec![], given });
         }
-        let old = std::mem::replace(&mut self.window, window);
-        std::thread::spawn(move || drop(old)); // thousands of chunks
+    }
+
+    /// Draw `window` from now on.
+    fn take(&mut self, window: Option<Level>, started: Instant) {
+        let took = started.elapsed().as_secs_f32();
+        self.build_s = if self.build_s == 0.0 { took } else { self.build_s + (took - self.build_s) * 0.5 };
+        discard(std::mem::replace(&mut self.window, window));
         self.fresh = true;
         self.uploads.clear();
     }
@@ -253,8 +299,7 @@ impl Near {
         let (lo, hi) = brick_bounds(window);
         let mut patch = vec![];
         for &b in dirty {
-            // a tower outgrows the window without moving its centre
-            if (lo.x..hi.x).contains(&b.x) && (lo.z..hi.z).contains(&b.z) && !(lo.y..hi.y - HEADROOM).contains(&b.y) {
+            if outgrown(window, b) {
                 self.centre = None;
             }
             if b.cmpge(lo).all() && b.cmplt(hi).all() && window.world.put_brick(b, world.brick(b).cloned().unwrap_or(Brick::Empty)) {
@@ -266,6 +311,28 @@ impl Near {
             self.uploads.push(window.grid.update(&window.world, &patch));
         }
     }
+}
+
+/// Bring a window that is not drawn yet after the changes of `chunks`.
+fn bring(window: &mut Level, chunks: &[IVec3], world: &World, edits: &World, home: IVec3) {
+    let mut bricks = vec![];
+    for &c in chunks {
+        if let Some(ch) = edits.shared_chunk(c) {
+            window.world.insert_shared_chunk(c, ch.clone());
+            bricks.extend(bricks_of(c));
+        }
+    }
+    bricks.extend(rock_round(window, chunks, world, home));
+    let (lo, hi) = brick_bounds(window);
+    bricks.retain(|b| b.cmpge(lo).all() && b.cmplt(hi).all());
+    window.grid.update(&window.world, &bricks);
+}
+
+/// Is brick `b` too high or too low for the window over it? (A tower
+/// outgrows one without moving its centre.)
+fn outgrown(window: &Level, b: IVec3) -> bool {
+    let (lo, hi) = brick_bounds(window);
+    (lo.x..hi.x).contains(&b.x) && (lo.z..hi.z).contains(&b.z) && !(lo.y..hi.y - HEADROOM).contains(&b.y)
 }
 
 /// The first brick of a level's window and the one past its last.
@@ -303,10 +370,6 @@ fn rock_round(near: &mut Level, dug: &[IVec3], world: &World, home: IVec3) -> Ve
     bricks
 }
 
-fn cores() -> usize {
-    std::thread::available_parallelism().map_or(1, usize::from)
-}
-
 /// What the coarse levels are built from.
 struct CoarsePlan {
     world: World,
@@ -319,23 +382,19 @@ struct CoarsePlan {
 }
 
 impl CoarsePlan {
-    /// Build the levels. `old`: the cells of the levels on screen, to take
-    /// the columns they share from.
-    fn build(&self, background: bool, old: Vec<(LevelSpec, World)>) -> Lod {
+    /// Build the levels. `first`: there is nothing to see yet. `old`: the
+    /// cells of the levels on screen, to take the columns they share from.
+    fn build(&self, first: bool, old: Vec<(LevelSpec, World)>) -> Lod {
         let far = FarLand::new(&self.origin);
         let edited = far.as_ref().map(|f| papinvox_core::lod::Edited::new(f, &self.edits));
         let far = edited.as_ref().map(|f| f as &dyn FarTerrain);
         let specs = papinvox_core::lod::plan_at(self.size, far.map(|f| (f, Self::reach())), self.centre);
-        if background {
-            // the cores left by the land drawn and loaded round the eye
-            return as_background(Background::Coarse, || Lod::build_lending(&self.world, self.size, &specs, far, (cores() - 1).max(1), old));
-        }
         // drawn one by one as they are met, the far tree models would hold
         // the first levels up for many seconds
-        if far.is_some() {
+        if first && far.is_some() {
             papinvox_core::flora::prepare_scene_trees(self.origin.scene);
         }
-        Lod::build_lending(&self.world, self.size, &specs, far, cores(), old)
+        Lod::build_lending(&self.world, self.size, &specs, far, old)
     }
 
     fn reach() -> i32 {
@@ -351,16 +410,16 @@ impl CoarsePlan {
     }
 
     /// Read the levels from `place`, or build them.
-    fn read_or_build(self, place: Option<(Store, u64)>, background: bool, old: Vec<(LevelSpec, World)>) -> Done {
+    fn read_or_build(self, place: Option<(Store, u64)>, first: bool, old: Vec<(LevelSpec, World)>) -> Done {
         let read = place.as_ref().and_then(|(store, key)| cache::lod_from_bytes(&store.read("lod", *key)?, *key));
         match read {
             Some(levels) => {
                 // the land past the box drawn in fine cells meets them
                 let scene = self.origin.scene;
-                std::thread::spawn(move || papinvox_core::flora::prepare_scene_trees(scene));
+                Task::background(Background::Near, move || papinvox_core::flora::prepare_scene_trees(scene));
                 Done::Built { levels, unkept: None }
             }
-            None => Done::Built { levels: self.build(background, old), unkept: place },
+            None => Done::Built { levels: self.build(first, old), unkept: place },
         }
     }
 }
@@ -372,8 +431,7 @@ impl Distance {
 
     /// The bricks `dirty` changed.
     pub(super) fn follow(&mut self, world: &World, dirty: &[IVec3], home: IVec3) {
-        self.coarse.collect(world, false);
-        self.coarse.follow(world, dirty);
+        self.coarse.note(dirty);
         let out: Vec<IVec3> = dirty.iter().copied().filter(|b| !within(*b, home * BRICKS_PER_AXIS)).collect();
         if out.is_empty() {
             return;
@@ -405,7 +463,7 @@ impl Distance {
 
     fn take_edits(&mut self, world: &World, home: IVec3) {
         self.edits = World::new();
-        for &c in world.chunk_coords().filter(|c| !within(**c, home)) {
+        for c in world.chunk_coords().filter(|c| !within(*c, home)) {
             let ch = world.shared_chunk(c).unwrap();
             if ch.revision > 0 {
                 self.edits.insert_shared_chunk(c, ch.clone());
@@ -466,7 +524,7 @@ impl Engine {
         if world.is_none() && levels.is_none() {
             return;
         }
-        std::thread::spawn(move || {
+        Task::background(Background::Coarse, move || {
             let t = Instant::now();
             if let Some((store, key, w)) = world {
                 if let Err(e) = store.write("world", key, &cache::world_bytes(&w, key)) {
@@ -495,9 +553,10 @@ impl Engine {
     pub fn wait_lod(&mut self) {
         self.build_coarse(false);
         while self.distance.coarse.work.is_some() {
-            self.distance.coarse.collect(&self.sim.world, true);
+            self.distance.coarse.collect(true);
             self.build_coarse(false);
         }
+        self.distance.coarse.catch_up_now(&self.sim.world);
         // here the eye stands still: the window is centred on it
         self.distance.motion = Motion::default();
         self.collect_near(true);
@@ -578,30 +637,21 @@ impl Engine {
         // the window on screen lends this one its columns
         let stale = std::mem::take(&mut d.near.stale);
         let old = d.near.window.as_ref().filter(|_| !stale).map(|l| (l.spec, l.world.snapshot()));
-        let loading = d.loading;
-        let job = std::thread::spawn(move || {
-            let build = |workers| match &cache {
-                Some(cache) => {
-                    let far = papinvox_core::stream::CachedFar { far: &far, cache };
-                    papinvox_core::lod::near_level(size, &far, centre, half, workers, Some(&edits), old)
-                }
-                None => papinvox_core::lod::near_level(size, &far, centre, half, workers, Some(&edits), old),
-            };
-            if loading {
-                build(cores())
-            } else {
-                // all but the frame's own core, shared by priority with the
-                // land loaded ahead and the coarse levels
-                as_background(Background::Near, || build((cores() - 1).max(1)))
+        let build = move || match &cache {
+            Some(cache) => {
+                let far = papinvox_core::stream::CachedFar { far: &far, cache };
+                papinvox_core::lod::near_level(size, &far, centre, half, Some(&edits), old)
             }
-        });
-        d.near.build = Some(Build { job, started: Instant::now(), missed: vec![] });
+            None => papinvox_core::lod::near_level(size, &far, centre, half, Some(&edits), old),
+        };
+        let job = if d.loading { Task::loading(build) } else { Task::background(Background::Near, build) };
+        d.near.build = Some(Build { job, started: Instant::now(), missed: vec![], given: usize::MAX });
     }
 
     /// `background`: on the cores the frame and the land round the eye leave.
     fn build_coarse(&mut self, background: bool) {
         let d = &mut self.distance;
-        d.coarse.collect(&self.sim.world, false);
+        d.coarse.collect(false);
         if d.coarse.work.is_some() {
             return;
         }
@@ -612,6 +662,7 @@ impl Engine {
         let step = (COARSE_STEP_M * Self::cells_per_metre()) as i32;
         let moved = (eye - d.coarse.centre).abs().max_element() >= step && FarLand::new(&self.origin).is_some();
         if d.coarse.levels.is_some() && !moved && !d.coarse.stale {
+            d.coarse.catch_up(&self.sim.world);
             return;
         }
         if moved {
@@ -623,12 +674,14 @@ impl Engine {
         let stale = std::mem::take(&mut d.coarse.stale);
         let first = d.loading && (stale || old.is_empty());
         let place = plan.place(d.kept.as_ref().filter(|_| first));
-        d.coarse.work = Work::begin(move || {
+        let build = move || {
             if stale {
                 old.clear(); // here, not on the frame thread
             }
-            plan.read_or_build(place, background, old)
-        });
+            plan.read_or_build(place, !background, old)
+        };
+        let job = if background { Task::background(Background::Coarse, build) } else { Task::loading(build) };
+        d.coarse.work = Some(job);
     }
 
     /// Keep the land past the box loaded round the player (or the eye):
@@ -638,7 +691,7 @@ impl Engine {
             self.sim.stream = None;
             return;
         }
-        if self.sim.stream.is_none() {
+        if self.sim.stream.is_none() && FarLand::new(&self.origin).is_some() {
             // a landscape given to the engine after it was made goes on too
             self.sim.set_terrain(&self.origin);
         }
@@ -652,16 +705,8 @@ impl Engine {
         let step = (FOCUS_STEP_M * m) as i32;
         let moved = st.focus().is_none_or(|f| IVec2::new(f.x - at.x, f.z - at.z).abs().max_element() >= step);
         let lead = (self.distance.motion.velocity * NEAR_LEAD_S * 1.5).clamp_length_max(2.0 * NEAR_STEP_M * m);
-        // A focus whose nearest land is not made yet has it made on the
-        // simulation's thread in the middle of a tick (179 ms once in fast
-        // flight): it waits a few ticks for the generating threads instead.
-        // The land under the player and the bodies loads all the same.
-        let waits = moved && self.distance.focus_wait < FOCUS_WAIT_TICKS && !st.made_around(at);
-        st.prefetch(if waits { at } else { at + IVec3::new(lead.x as i32, 0, lead.y as i32) });
-        if waits {
-            self.distance.focus_wait += 1;
-        } else if moved {
-            self.distance.focus_wait = 0;
+        st.prefetch(at + IVec3::new(lead.x as i32, 0, lead.y as i32));
+        if moved {
             self.sim.submit(Command::Focus { at });
         }
     }
@@ -707,7 +752,7 @@ mod tests {
         for ((l, f), (_, last)) in lod.levels.iter().zip(&fresh.levels).zip(&last) {
             assert_eq!(l.spec, f.spec);
             assert!(f.world.chunk_coords().next().is_some());
-            let coords: std::collections::HashSet<IVec3> = l.world.chunk_coords().chain(f.world.chunk_coords()).copied().collect();
+            let coords: std::collections::HashSet<IVec3> = l.world.chunk_coords().chain(f.world.chunk_coords()).collect();
             for c in coords {
                 let same =
                     |a: Option<&Chunk>, b: Option<&Chunk>| (0..64).all(|k| a.map_or(&Brick::Empty, |a| a.brick(k)) == b.map_or(&Brick::Empty, |b| b.brick(k)));
@@ -726,10 +771,54 @@ mod tests {
         }
     }
 
-    /// A large edit reaches the coarse levels on a worker; one made while it
-    /// is at work is newer and wins.
+    /// What is dug while a near window is built is in it when it is drawn,
+    /// and the rock round it: the worker brings all but the last of it in.
     #[test]
-    fn an_edit_during_a_large_one_wins_over_it() {
+    fn a_near_window_is_drawn_with_all_that_was_dug_while_it_was_built() {
+        let mut e = Engine::generate(GenParams { chunks: IVec3::new(4, 8, 10) * papinvox_core::RES, trees: false, bridge: false, ..Default::default() });
+        let home = e.size / CHUNK;
+        let far = FarLand::new(&e.origin).unwrap();
+        // (on the ground: from high above there is no near land)
+        e.camera.pos = Vec3::new(0.0, far.ground_y(0.0, 40.0) + 1.7 * Engine::cells_per_metre(), 40.0);
+        e.wait_lod();
+        e.camera.pos.x -= (NEAR_STEP_M + 1.0) * Engine::cells_per_metre();
+        e.build_near();
+        assert!(e.distance.near.build.is_some());
+        // a trench past the box, straight down through the ground
+        let ground = far.ground_y(-100.0, 40.0) as i32;
+        let mut dug = vec![];
+        for depth in 0..12 {
+            let b = IVec3::new(-100, ground - depth * BRICK, 40).div_euclid(IVec3::splat(BRICK));
+            for b in (0..40).map(|x| b + IVec3::X * x / 4) {
+                e.sim.world.fill_box(b * BRICK, (b + IVec3::ONE) * BRICK, ids::GLOW);
+                e.distance.follow(&e.sim.world, &[b], home);
+                dug.push(b);
+            }
+            e.build_near();
+        }
+        e.collect_near(true);
+        let near = e.near().unwrap();
+        // (what lies in the box is drawn from the world itself)
+        dug.retain(|b| !within(*b, home * BRICKS_PER_AXIS));
+        assert!(dug.len() > 50);
+        for &b in &dug {
+            assert_eq!(near.world.material(b * BRICK), ids::GLOW, "cells at brick {b}");
+            assert_eq!(near.grid.material_local((b - near.grid.origin_brick) * BRICK), ids::GLOW, "rays at brick {b}");
+        }
+        for c in dug.iter().map(|b| b.div_euclid(IVec3::splat(BRICKS_PER_AXIS))) {
+            let round = bricks_of(IVec3::ZERO).filter(|n| n.max_element() < 3).map(|n| c + n - IVec3::ONE);
+            for n in round.filter(|n| !within(*n, home) && e.sim.world.chunk(*n).is_some()) {
+                assert!(near.world.chunk(n).is_some(), "the rock round it, chunk {n}");
+            }
+        }
+    }
+
+    /// Edits reach the coarse levels on a worker, all that there are at once.
+    /// It has them again only when the renderer has had what came of the
+    /// last: under a mill that never stands still they were away for good,
+    /// and thousands of uploads piled up.
+    #[test]
+    fn the_levels_come_back_between_edits_that_never_end() {
         let chunks = IVec3::splat(4);
         let mut world = World::with_chunks(chunks);
         let mut coarse = Coarse::default();
@@ -738,13 +827,36 @@ mod tests {
         world.fill_box(IVec3::ZERO, chunks * CHUNK, ids::STONE);
         let all: Vec<IVec3> =
             (0..chunks.element_product()).map(|i| IVec3::new(i % chunks.x, (i / chunks.x) % chunks.y, i / (chunks.x * chunks.y))).flat_map(bricks_of).collect();
-        coarse.follow(&world, &all);
-        assert!(coarse.work.is_some(), "on a worker");
+        coarse.note(&all);
+        coarse.catch_up(&world);
+        assert!(coarse.work.is_some() && coarse.changed.is_empty(), "on a worker");
+        // (newer than what that works on)
         world.fill_box(IVec3::ZERO, IVec3::splat(BRICK), ids::DIRT);
-        coarse.follow(&world, &[IVec3::ZERO]);
-        coarse.collect(&world, true);
+        for _ in 0..100 {
+            coarse.note(&[IVec3::ZERO]);
+            coarse.catch_up(&world);
+        }
+        coarse.collect(true);
+        assert_eq!(coarse.uploads.len(), 1, "one for the level");
+        coarse.given = None;
+        coarse.catch_up(&world);
+        assert!(coarse.levels.is_some() && coarse.work.is_none(), "the renderer has yet to be given that");
+        coarse.uploads.clear();
+        coarse.catch_up(&world);
+        coarse.collect(true);
         let cells = &coarse.levels.as_ref().unwrap().levels[0].world;
         assert_eq!((cells.material(IVec3::ONE), cells.material(IVec3::splat(20))), (ids::DIRT, ids::STONE));
-        assert!(!coarse.uploads.is_empty() && !coarse.fresh);
+        assert!(coarse.uploads.len() == 1 && coarse.changed.is_empty() && !coarse.fresh);
+    }
+
+    /// What nobody has the levels brought after does not grow for ever.
+    #[test]
+    fn bricks_that_change_again_and_again_are_noted_once() {
+        let mut coarse = Coarse::default();
+        let some: Vec<IVec3> = (0..1000).map(|i| IVec3::new(i % 10, i / 10, 0)).collect();
+        for _ in 0..1000 {
+            coarse.note(&some);
+        }
+        assert!((1000..=MANY_CHANGED).contains(&coarse.changed.len()));
     }
 }

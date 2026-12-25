@@ -26,11 +26,17 @@ fn vs_plan(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 struct PlanHit { t: f32, axis: u32, mat: u32 };
 
-// The brick word of the model at cell `c`: 0 empty, full of one material, or
-// where its cells are.
-fn plan_brick(table: u32, n: vec3<i32>, c: vec3<i32>) -> u32 {
-    let b = c >> vec3<u32>(3u);
-    return plan_words[table + u32(b.x + n.x * (b.y + n.y * b.z))];
+// The brick word of a model of `size` at cell `c`: 0 empty, full of one
+// material, or where its cells are; and how many cells are like it when it is
+// empty, a brick or a whole region of 8.
+struct PlanBrick { word: u32, span: i32 };
+fn plan_brick(table: u32, size: vec3<i32>, c: vec3<i32>) -> PlanBrick {
+    let n = (size + 63) >> vec3<u32>(6u);
+    let r = c >> vec3<u32>(6u);
+    let region = plan_words[table + u32(r.x + n.x * (r.y + n.y * r.z))];
+    if (region == 0u) { return PlanBrick(0u, 64); }
+    let b = (c >> vec3<u32>(3u)) & vec3<i32>(7);
+    return PlanBrick(plan_words[region + u32(b.x + 8 * (b.y + 8 * b.z))], 8);
 }
 
 fn plan_cell(word: u32, c: vec3<i32>) -> u32 {
@@ -44,7 +50,7 @@ fn plan_cell(word: u32, c: vec3<i32>) -> u32 {
 fn plan_at(p: PlanPart, c: vec3<i32>) -> u32 {
     if (any(c < vec3<i32>(0)) || any(c >= p.size)) { return 0u; }
     if ((p.of_ & PLAN_FULL) != 0u) { return p.of_ & 0xffffu; }
-    let word = plan_brick(p.of_, (p.size + 7) / 8, c);
+    let word = plan_brick(p.of_, p.size, c).word;
     return select(plan_cell(word, c), 0u, word == 0u);
 }
 
@@ -74,32 +80,34 @@ fn plan_walk(p: PlanPart, dir: vec3<f32>, inv: vec3<f32>, most: f32) -> PlanHit 
         if (t == 0.0) { return miss; }
         return PlanHit(t, axis, p.of_ & 0xffffu);
     }
-    let n = (p.size + 7) / 8;
     let step = vec3<i32>(sign(dir));
     let ahead = vec3<i32>(dir > vec3<f32>(0.0));
     var c = clamp(vec3<i32>(floor(dir * t - p.lo + dir * 1e-3)), vec3<i32>(0), p.size - 1);
+    var brick = vec3<i32>(-1); // the one `word` is of
+    var word = 0u;
+    var empty = 8;
     for (var i = 0; i < 900; i++) {
-        let word = plan_brick(p.of_, n, c);
-        var span = 1;
-        if (word == 0u) {
-            span = 8;
-        } else {
-            let m = plan_cell(word, c);
-            if (m != 0u) {
-                if (t >= most) { return miss; }
-                return PlanHit(t, axis, m);
-            }
+        let b = c >> vec3<u32>(3u);
+        if (any(b != brick)) {
+            brick = b;
+            let found = plan_brick(p.of_, p.size, c);
+            word = found.word;
+            empty = found.span;
         }
-        // on to the next cell, or past the whole empty brick
-        let block = (c / span) * span;
+        if (word != 0u) {
+            let m = plan_cell(word, c);
+            if (m != 0u) { return PlanHit(t, axis, m); }
+        }
+        // on to the next cell, or past all that is empty
+        let span = select(1, empty, word == 0u);
+        let block = c & vec3<i32>(-span);
         let edge = vec3<f32>(block + ahead * span) + p.lo;
         let next = select(vec3<f32>(1e9), edge * inv, abs(dir) > vec3<f32>(1e-9));
         t = min(next.x, min(next.y, next.z));
         axis = select(select(2u, 1u, next.y == t), 0u, next.x == t);
-        let at = vec3<i32>(floor(dir * t - p.lo));
-        c = clamp(at, block, block + span - 1);
-        if (step[axis] > 0) { c[axis] = block[axis] + span; } else { c[axis] = block[axis] - 1; }
-        if (any(c < vec3<i32>(0)) || any(c >= p.size) || t >= most) { return miss; }
+        c = clamp(vec3<i32>(floor(dir * t - p.lo)), block, block + span - 1);
+        c[axis] = select(block[axis] - 1, block[axis] + span, step[axis] > 0);
+        if (t >= most || any(c < vec3<i32>(0)) || any(c >= p.size)) { return miss; }
     }
     return miss;
 }
@@ -110,7 +118,14 @@ fn fs_plan(@builtin(position) px: vec4<f32>) -> @location(0) vec4<f32> {
     let ray = (px.xy - size * 0.5) / plan.forward.w;
     let dir = normalize(plan.forward.xyz + ray.x * plan.right.xyz - ray.y * plan.up.xyz);
     let inv = select(vec3<f32>(1e9), 1.0 / dir, abs(dir) > vec3<f32>(1e-9));
-    var hit = PlanHit(1e8, 0u, 0u);
+    // Behind the scene only what is in the way of a blocked piece shows, so
+    // the walk of any other ends there. (A pixel of a slanted face may lie a
+    // little behind it.)
+    let blocked = plan.params.y != 0u;
+    let depth = textureLoad(depth_in, vec2<i32>(px.xy * vec2<f32>(textureDimensions(depth_in)) / size), 0).x;
+    let coarse = max(1.0, size.y / 850.0);
+    let behind = select(max(depth * (1.0 + 1.2 * coarse / plan.forward.w), depth + 0.24 * coarse) + 0.3, 1e8, depth < 0.0);
+    var hit = PlanHit(select(behind, 1e8, blocked), 0u, 0u);
     var id = 0u;
     for (var i = 0u; i < plan.params.x; i++) {
         let h = plan_walk(plan_parts[i], dir, inv, hit.t);
@@ -118,7 +133,6 @@ fn fs_plan(@builtin(position) px: vec4<f32>) -> @location(0) vec4<f32> {
     }
     if (hit.mat == 0u) { discard; }
     let part = plan_parts[id];
-    let blocked = plan.params.y != 0u;
     let dist = hit.t;
     let axis = hit.axis;
     let mat = hit.mat;
@@ -128,7 +142,7 @@ fn fs_plan(@builtin(position) px: vec4<f32>) -> @location(0) vec4<f32> {
     let cell = clamp(vec3<i32>(floor(pos - face * 0.5)), vec3<i32>(0), part.size - 1);
     // An outline where the shape ends beside this face, so that posts,
     // boards and openings read at any distance; `span` is a pixel in cells.
-    let span = max(0.2, dist / plan.forward.w) * max(1.0, size.y / 850.0);
+    let span = max(0.2, dist / plan.forward.w) * coarse;
     let a = (axis + 1u) % 3u;
     let b = (axis + 2u) % 3u;
     var line = false;
@@ -148,12 +162,9 @@ fn fs_plan(@builtin(position) px: vec4<f32>) -> @location(0) vec4<f32> {
         if (plan_at(part, q) != 0u || plan_at(part, deeper) != 0u || plan_at(part, back) == 0u || plan_at(part, back + vec3<i32>(face)) != 0u) { continue; }
         line = line || !plan_goes_on(id, q);
     }
-    let src = vec2<i32>(px.xy * vec2<f32>(textureDimensions(depth_in)) / size);
-    let depth = textureLoad(depth_in, src, 0).x;
     let stripe = fract((px.x + px.y) / 14.0) < 0.16;
-    // Behind something: only what is in the way of a blocked piece shows.
-    if (depth >= 0.0 && dist > depth + max(1.2 * span,0.3)) {
-        if (!blocked || !(stripe || line)) { discard; }
+    if (dist > behind) {
+        if (!(stripe || line)) { discard; }
         return vec4<f32>(1.0,0.17,0.058,select(0.3,0.75,line));
     }
     if (part.tint == 2u && !blocked) {
@@ -165,7 +176,8 @@ fn fs_plan(@builtin(position) px: vec4<f32>) -> @location(0) vec4<f32> {
     let origin = round(P.cam_pos.xyz + part.lo) + vec3<f32>(L.origin.xyz);
     let pal = palette[mat];
     var color = pal.rgb;
-    if (L.flags.x != 0u && (u32(pal.w) & MAT_FLAG_LOOK) != 0u) {
+    // (of a blocked piece the colour only shines through)
+    if (!blocked && L.flags.x != 0u && (u32(pal.w) & MAT_FLAG_LOOK) != 0u) {
         let fp = dist / plan.forward.w;
         let at = origin + vec3<f32>(cell) + 0.5;
         let lk = look_eval(mat,at,origin+pos,face,face,pal.rgb,fp);

@@ -45,10 +45,10 @@ fn land_is_shared_and_the_old_goes_before_the_new() {
     assert!(rock.len() > 10 && rock.iter().all(|c| Arc::ptr_eq(c, rock[0])), "{} chunks of rock", rock.len());
 
     // the next window round the eye holds the last one's chunks themselves
-    let a = near_level(fine, &far, at, 300, 4, None, None).unwrap();
-    let b = near_level(fine, &far, at + IVec2::new(64, 0), 300, 4, None, Some((a.spec, a.world.snapshot()))).unwrap();
+    let a = near_level(fine, &far, at, 300, None, None).unwrap();
+    let b = near_level(fine, &far, at + IVec2::new(64, 0), 300, None, Some((a.spec, a.world.snapshot()))).unwrap();
     let (mut shared, mut both) = (0, 0);
-    for &c in b.world.chunk_coords() {
+    for c in b.world.chunk_coords() {
         if let Some(old) = a.world.shared_chunk(c) {
             both += 1;
             shared += usize::from(Arc::ptr_eq(old, b.world.shared_chunk(c).unwrap()));
@@ -63,7 +63,7 @@ fn land_is_shared_and_the_old_goes_before_the_new() {
         let f = Some((&far as &dyn FarTerrain, 6_000));
         let (before, t) = (LIVE.load(Relaxed), std::time::Instant::now());
         PEAK.store(before, Relaxed);
-        let lod = Lod::build_lending(&world, fine, &plan_at(fine, f, centre), f.map(|f| f.0), 4, old);
+        let lod = Lod::build_lending(&world, fine, &plan_at(fine, f, centre), f.map(|f| f.0), old);
         (lod, PEAK.load(Relaxed), t.elapsed())
     };
     let start = LIVE.load(Relaxed);

@@ -30,38 +30,42 @@ fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-fn aces(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-}
+// The tone curve and the look of the picture, in one (after AgX by Troy
+// Sobotka, with the polynomial fit by Benjamin Wrensch). The colour is mixed
+// a little towards grey, each channel goes along one long S in stops of
+// light, and is spread again. So a colour bends towards white the brighter
+// it gets, as on film: sunlit grass is pale and warm, not a lamp of its own
+// hue, a red leaf stays red up to full sun, and only the sun's disc, flames
+// and glints burn out. A curve on the brightness alone kept every colour as
+// vivid in the light as in the shade, which reads as neon.
+const INSET = mat3x3<f32>(
+    vec3<f32>(0.842479, 0.042328, 0.042376), vec3<f32>(0.078434, 0.878469, 0.078434), vec3<f32>(0.079224, 0.079166, 0.879143));
+const OUTSET = mat3x3<f32>(
+    vec3<f32>(1.196879, -0.052897, -0.052972), vec3<f32>(-0.098021, 1.151903, -0.098043), vec3<f32>(-0.099030, -0.098961, 1.151074));
+// Stops of light the curve covers.
+const DARKEST: f32 = -12.47393;
+const BRIGHTEST: f32 = 2.8;
+// Colour and contrast on top of it. The eye sees little colour in the dark:
+// a meadow by moonlight is nearly grey.
+const VIVID: f32 = 1.15;
+const VIVID_DARK: f32 = 0.72;
+// White balance: sunlit white is a little warm.
+const WARM: vec3<f32> = vec3<f32>(1.03, 1.0, 0.94);
+const CONTRAST: f32 = 1.42;
 
-// The ACES curve per channel bleaches saturated colours on the way up (a
-// sunlit leaf turns yellow-white); on the brightness alone it keeps the hue.
-// Mostly the latter, with enough of the former that the sun's disc and
-// glints still burn out to white.
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
-    let l = luma(c);
-    let lm = aces(vec3<f32>(l)).x;
-    var hue = c * (lm / max(l, 1e-5));
-    // over the top: towards white, not clipped per channel, but slowly: a
-    // sunlit red leaf stays red (whitening it early reads as pastel)
-    let over = max(max(hue.r, max(hue.g, hue.b)) - 1.0, 0.0);
-    hue = mix(hue, vec3<f32>(lm), clamp(over * 0.3, 0.0, 1.0));
-    hue = hue / max(max(hue.r, max(hue.g, hue.b)), 1.0);
-    return mix(aces(c), hue, 0.59);
-}
-
-// Lift the colour of what is greyish, leave what is already vivid.
-fn vibrance(c: vec3<f32>, k: f32) -> vec3<f32> {
-    let mx = max(c.r, max(c.g, c.b));
-    let mn = min(c.r, min(c.g, c.b));
-    let sat = (mx - mn) / max(mx, 1e-4);
-    let l = luma(c);
-    return max(mix(vec3<f32>(l), c, 1.0 + k * (1.0 - sat)), vec3<f32>(0.0));
+    let stops = clamp(log2(max(INSET * (c * WARM), vec3<f32>(1e-6))), vec3<f32>(DARKEST), vec3<f32>(BRIGHTEST));
+    let x = (stops - DARKEST) / (BRIGHTEST - DARKEST);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    var y = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+    y = pow(max(y, vec3<f32>(0.0)), vec3<f32>(CONTRAST));
+    let light = luma(y);
+    y = mix(vec3<f32>(light), y, mix(VIVID_DARK, VIVID, smoothstep(0.04, 0.38, light)));
+    // The curve gives what the display is fed, and the target encodes what
+    // is written to it: the exact inverse, or the darkest tones sink to black.
+    let code = clamp(OUTSET * y, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(pow((code + 0.055) / 1.055, vec3<f32>(2.4)), code / 12.92, code < vec3<f32>(0.04045));
 }
 
 fn compress(c: vec3<f32>) -> vec3<f32> {
@@ -91,49 +95,16 @@ fn sharpen(px: vec2<i32>, k: f32) -> vec3<f32> {
     return t / (vec3<f32>(1.0) - t);
 }
 
-// The look of the picture, after tone mapping: a warm white balance, a
-// wide range of values (shade goes deep, not grey: a shaded leaf is dark
-// red or dark olive, keeping its hue and saturation) and only a little
-// extra colour, for what is greyish. Lifting saturation across the board
-// with a narrow value range reads as poster paint.
-fn grade(c_in: vec3<f32>) -> vec3<f32> {
-    var c = max(c_in, vec3<f32>(0.0));
-    // warm in the shadows and midtones, near neutral in the highlights (the
-    // sky keeps its blue)
-    c *= mix(vec3<f32>(1.05, 1.0, 0.84), vec3<f32>(1.0, 1.0, 0.97), smoothstep(0.25, 0.8, luma(c)));
-    let l = luma(c);
-    let mx = max(c.r, max(c.g, c.b));
-    let mn = min(c.r, min(c.g, c.b));
-    let sat = (mx - mn) / max(mx, 1e-4);
-    // Favour low-chroma materials over already saturated petals.
-    let k = 0.98 + 0.20 * (1.0 - sat) * (1.0 - sat);
-    c = max(mix(vec3<f32>(l), c, k), vec3<f32>(0.0));
-    // keep the hue when a channel went over the top
-    let over = max(c.r, max(c.g, c.b));
-    c = select(c, c / over, over > 1.0);
-    // contrast on the brightness alone (about gamma 2.2), the colour scaled
-    // with it: the dark half sinks, the highlights stay
-    let g = pow(max(luma(c), 1e-5), 1.0 / 2.2);
-    // (the darkest stays: a sealed room keeps a readable floor)
-    let deep = mix(pow(g, 1.035), g, smoothstep(0.5, 1.0, g) + 1.0 - smoothstep(0.03, 0.2, g));
-    let s = deep * deep * (3.0 - 2.0 * deep);
-    let g2 = mix(deep, s, 0.12 * smoothstep(0.03, 0.2, g));
-    c *= pow(g2 / g, 2.2);
-    let top = max(c.r, max(c.g, c.b));
-    return select(c, c / top, top > 1.0);
-}
-
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(src, samp, in.uv).rgb;
     let bloom_k = comp.k;
     if (bloom_k.z > 0.0) { c = sharpen(vec2<i32>(in.pos.xy), bloom_k.z); }
     c += textureSample(bloom, samp, in.uv).rgb * bloom_k.x;
-    // Compress daylight midtones and highlights. The dark toe keeps
-    // enclosed rooms readable when the sun is high outside.
+    // The dark keeps its own exposure: enclosed rooms stay readable when the
+    // sun is high outside.
     let exposure = mix(1.0, bloom_k.y, smoothstep(0.018, 0.16, luma(c)));
     c = tonemap(c * exposure);
-    c = grade(c);
     // Soft optical falloff toward the corners, before the HUD.
     let radial = in.uv * 2.0 - 1.0;
     c *= 1.0 - 0.19 * smoothstep(0.38, 1.95, dot(radial, radial));

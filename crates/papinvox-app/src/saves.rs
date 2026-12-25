@@ -215,7 +215,7 @@ pub fn age(t: SystemTime) -> String {
 impl Engine {
     /// Save the whole state ([`Engine::save`]) into the slot `name`,
     /// keeping the slot's previous file as its backup.
-    pub fn save_slot<G: Game>(&self, game: &G, name: &str) -> Result<SlotInfo, String> {
+    pub fn save_slot<G: Game>(&mut self, game: &G, name: &str) -> Result<SlotInfo, String> {
         let path = self.saves.path(name)?;
         write_with_backup(&path, &self.save(game))?;
         info(slot_name(name)?, path, name.trim().starts_with(AUTOSAVE_PREFIX), false).ok_or_else(|| "the save was written but cannot be read back".into())
@@ -274,7 +274,8 @@ impl Engine {
             return;
         }
         self.saves.since += dt.clamp(0.0, 1.0);
-        if self.saves.since < self.saves.autosave_minutes * 60.0 {
+        // (nobody asked for it, so nobody waits for what is being drawn up)
+        if self.saves.since < self.saves.autosave_minutes * 60.0 || self.builder_busy() {
             return;
         }
         self.status = match self.autosave(game) {

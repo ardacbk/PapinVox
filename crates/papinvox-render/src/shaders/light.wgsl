@@ -9,7 +9,7 @@ fn sun_light() -> vec3<f32> {
 // Light from the sky on a face whose normal points `up` (0 = down, 1 = up):
 // blue, weaker than the sun so that sunlit faces stand out; a dim blue at night.
 fn sky_fill(up: f32) -> vec3<f32> {
-    var day = mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.30, 0.40, 0.60), up);
+    var day = mix(vec3<f32>(0.11, 0.12, 0.15), vec3<f32>(0.37, 0.46, 0.64), up);
     // late in the day the sky gives less light, and warmer: what the low
     // sun misses goes deep
     let low = 1.0 - smoothstep(0.12, 0.6, P.sky_sun.y);

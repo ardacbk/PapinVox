@@ -126,15 +126,15 @@ fn knot() -> Prefab {
 
 /// The parts of a tool that works with rope, in the order of their poses:
 /// coil, far end, then the pieces while the line is out.
-pub(super) fn kit(tool: Tool, out: bool) -> Vec<Prefab> {
-    let mut parts = vec![coil()];
+pub(super) fn kit(tool: Tool, out: bool) -> Vec<Model> {
+    let mut parts = vec![Model::new(&coil())];
     if tool == Tool::Hook {
-        parts.push(grapnel());
+        parts.push(Model::new(&grapnel()));
     } else if out {
-        parts.push(knot());
+        parts.push(Model::new(&knot()));
     }
     if out {
-        let p = piece();
+        let p = Model::new(&piece());
         parts.extend(std::iter::repeat_n(p, PIECES));
     }
     parts
@@ -152,15 +152,14 @@ impl Engine {
 
     pub(super) fn line_out(&self) -> bool {
         match self.menu.tool {
-            Tool::Hook => self.field.hook.is_some() || self.field.reel.is_some_and(|(_, t)| self.sim.tick < t + (RETURN_S * 60.) as u64),
+            Tool::Hook => self.field.hook.is_some() || self.field.reel.is_some_and(|(_, t)| self.clock() < t + (RETURN_S * 60.) as u64),
             Tool::Rope => self.field.rope.is_some(),
             _ => false,
         }
     }
 
     fn line(&self, alpha: f32, hand: Vec3) -> Option<Line> {
-        let now = self.time() + alpha * DT as f32;
-        let since = |tick: u64| now - tick as f32 * DT as f32;
+        let since = |step: u64| self.since(step, alpha);
         let cpm = Self::cells_per_metre();
         if self.menu.tool == Tool::Rope {
             let (id, length) = self.field.rope?;
@@ -250,7 +249,7 @@ impl Engine {
         let eye = self.camera.pos;
         let (f, right, up) = self.camera.basis();
         let frame = Quat::from_mat3(&Mat3::from_cols(right, up, -f));
-        let parts = &self.field.props[self.field.markers..];
+        let parts = &self.field.props.all[self.field.props.markers..];
         let centred = |i: usize, at: Vec3, rot: Quat| (at - rot * (parts[i].dims.as_vec3() * 0.5), rot);
         let grip = eye + frame * ((hand + Vec3::new(0., 0.02 + swing * 0.05, -0.04 - swing * 0.16)) * cpm);
         let hold = (frame * Quat::from_euler(glam::EulerRot::YXZ, 0.42 + sway * 2., -0.2, 0.15)).normalize();

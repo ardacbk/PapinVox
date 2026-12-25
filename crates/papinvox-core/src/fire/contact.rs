@@ -1,20 +1,14 @@
 //! Cooling follows physical contacts, including fleeting impacts before a
 //! water cell settles. Burning fragments keep their fuel in pattern space.
 use super::*;
-use crate::{
-    body::VoxelBody,
-    material::{is_water, WATERS},
-    water::Hit,
-    world::{BRICKS_PER_AXIS, CHUNK},
-};
-use std::collections::BTreeSet;
+use crate::{body::VoxelBody, crew::survey, material::is_water, water::Hit, world::BRICKS_PER_AXIS};
 
-fn might(brick: &Brick, material: MaterialId) -> bool {
+fn might(brick: &Brick, test: impl Fn(MaterialId) -> bool) -> bool {
     match brick {
         Brick::Empty => false,
-        Brick::Uniform(m) => *m == material,
-        Brick::Packed(p) => p.may_contain(material),
-        Brick::Mixed(v) => v.contains(&material),
+        Brick::Uniform(m) => test(*m),
+        Brick::Packed(p) => p.may_hold(test),
+        Brick::Mixed(v) => v.iter().any(|&m| m != AIR && test(m)),
     }
 }
 
@@ -29,7 +23,7 @@ pub(super) fn wet(world: &World, b: IVec3, mut hot: impl Iterator<Item = IVec3>)
 
 /// Can water touch anything in brick `b`: is there some in it or next to it?
 fn near_water(world: &World, b: IVec3) -> bool {
-    std::iter::once(IVec3::ZERO).chain(DIRS).any(|d| world.brick(b + d).is_some_and(|n| WATERS.iter().any(|&m| might(n, m))))
+    std::iter::once(IVec3::ZERO).chain(DIRS).any(|d| world.brick(b + d).is_some_and(|n| might(n, is_water)))
 }
 
 /// A derived index of burning cells on one body. Only the material revision
@@ -50,10 +44,39 @@ fn burners() -> Vec<MaterialId> {
 }
 
 impl Fire {
+    /// Chunks of land have come into the world: note what burns there.
+    pub(crate) fn meet(&mut self, world: &World, chunks: &[IVec3]) {
+        let hot = burners();
+        let burns = |m: MaterialId| hot.contains(&m);
+        let found = survey(
+            || (),
+            chunks,
+            |_, &at| {
+                let chunk = world.chunk(at).filter(|c| c.kinds().any(|b| might(b, burns)));
+                let slots = chunk.into_iter().flat_map(|c| c.bricks().enumerate()).filter(|(_, b)| might(b, burns));
+                let n = BRICKS_PER_AXIS;
+                slots.map(|(i, _)| at * n + IVec3::new(i as i32 % n, i as i32 / n % n, i as i32 / (n * n))).collect::<Vec<_>>()
+            },
+        );
+        self.lit.extend(found.into_iter().flatten());
+    }
+
+    /// Cells of the land were written: note what burns there now.
+    pub(crate) fn note(&mut self, changes: &[ChangeSet]) {
+        let hot = burners();
+        for r in changes.iter().flat_map(|cs| cs.runs.iter()).filter(|r| hot.contains(&r.new)) {
+            self.lit.extend(r.segments(BRICK).map(|(first, _)| brick_of(first)));
+        }
+    }
+
     /// Only a new wet face or a newly placed burning surface can create a
     /// contact on static land. Visit the adjacent bricks, then check the
     /// exact cells. A neighbouring column in the same brick is insufficient.
+    /// The `initial` land is looked at everywhere it burns.
     pub(crate) fn cool_land(&mut self, world: &mut World, changes: &[ChangeSet], hits: &[Hit], initial: bool) -> ChangeSet {
+        if self.lit.is_empty() {
+            return ChangeSet::default();
+        }
         let hot = burners();
         let mut marked = BTreeMap::new();
         for &Hit { body, cell } in hits {
@@ -61,46 +84,30 @@ impl Fire {
                 marked.insert(key(cell), cell);
             }
         }
-        let mut bricks = BTreeSet::new();
-        let mut inspect = |b: IVec3, brick: &Brick| {
-            if hot.iter().any(|&m| might(brick, m)) {
-                bricks.insert(b.to_array());
-            }
-        };
-        if initial {
-            for &at in world.chunk_coords() {
-                let chunk = world.chunk(at).unwrap();
-                if chunk.is_collapsed() && !hot.iter().any(|&m| might(chunk.brick(0), m)) {
-                    continue;
-                }
-                let n = BRICKS_PER_AXIS;
-                for (i, brick) in chunk.bricks().enumerate() {
-                    let i = i as i32;
-                    inspect(at * (CHUNK / BRICK) + IVec3::new(i % n, i / n % n, i / n / n), brick);
-                }
-            }
+        // (what the water shows has no runs)
+        let wets = |cs: &&ChangeSet| cs.runs.is_empty() || cs.runs.iter().any(|r| is_water(r.new) || hot.contains(&r.new));
+        let mut near: Vec<IVec3> = if initial {
+            self.lit.iter().copied().collect()
         } else {
-            for cs in changes {
-                if !cs.runs.iter().any(|r| is_water(r.new) || hot.contains(&r.new)) {
-                    continue;
-                }
-                for &b in &cs.bricks {
-                    for k in std::iter::once(b).chain(DIRS.iter().map(|d| b + *d)) {
-                        if let Some(brick) = world.brick(k) {
-                            inspect(k, brick);
-                        }
-                    }
-                }
+            let round = changes.iter().filter(wets).flat_map(|cs| &cs.bricks).flat_map(|&b| std::iter::once(b).chain(DIRS.map(|d| b + d)));
+            round.filter(|b| self.lit.contains(b)).collect()
+        };
+        near.sort_unstable_by_key(|b| b.to_array());
+        near.dedup();
+        near.retain(|b| {
+            let burns = world.brick(*b).is_some_and(|brick| might(brick, |m| hot.contains(&m)));
+            if !burns {
+                self.lit.remove(b);
             }
-        }
-        for k in bricks {
-            let b = IVec3::from_array(k);
+            burns
+        });
+        for b in near {
             if !near_water(world, b) {
                 continue;
             }
             let face = cells(world, b).find(|&(c, m)| hot.contains(&m) && touching(world, c));
             if let Some((c, _)) = face {
-                marked.insert(k.into(), c);
+                marked.insert((b.x, b.y, b.z), c);
             }
         }
         let mut writes = vec![];
@@ -119,7 +126,7 @@ impl Fire {
     /// Anchor the unspent burn time to each fragment before its source
     /// cells disappear. Other luminous materials (lamps) have no fuel clock.
     pub(crate) fn detach(&mut self, b: &VoxelBody) {
-        if self.burning.is_empty() {
+        if self.burning.is_empty() || !b.has_material(|m| m == ids::EMBER) {
             return;
         }
         for (p, m) in b.solid_cells() {
@@ -150,7 +157,7 @@ impl Fire {
         for &(x, y, z) in fuel.keys() {
             self.loose.remove(&(parent, x, y, z));
         }
-        for b in parts {
+        for b in parts.iter().filter(|b| b.has_material(|m| m == ids::EMBER)) {
             for (p, m) in b.solid_cells() {
                 if m != ids::EMBER {
                     continue;
@@ -187,8 +194,8 @@ impl Fire {
             if self.moving.get(&b.id).is_none_or(|w| w.revision != b.revision) {
                 let hot = materials.get_or_insert_with(burners);
                 let mut w = Wicks { revision: b.revision, groups: BTreeMap::new() };
-                for (c, m) in b.solid_cells() {
-                    if hot.contains(&m) {
+                if b.has_material(|m| hot.contains(&m)) {
+                    for (c, _) in b.solid_cells().filter(|(_, m)| hot.contains(m)) {
                         w.groups.entry(key(b.pattern + c)).or_default().push(c);
                     }
                 }

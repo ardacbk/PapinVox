@@ -22,9 +22,11 @@ pub(crate) struct LookRes {
     pub(crate) generation: u32,
 }
 
-/// Entries of the relief cache (4 B each): about two for every pixel of a
-/// 1280x720 picture, so few of the cells in view share one. A power of two.
-const RELIEF_CACHE: u64 = 1 << 21;
+/// Patches of 4x4 cells whose depths are kept (trace.wgsl `relief_cache`), a
+/// power of two. A stepped slope has a patch of its own for every step, so a
+/// 1920x1080 picture of one takes up to a few hundred thousand, and each has
+/// two places to choose from only while the table is half empty.
+const RELIEF_PATCHES: u64 = 1 << 20;
 
 /// Material flags in the palette's w (see trace.wgsl, effects.wgsl).
 pub(crate) const MAT_FLAG_LOOK: u32 = 1;
@@ -168,7 +170,7 @@ impl LookRes {
             current,
             relief_cache: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("relief cache"),
-                size: RELIEF_CACHE * 4,
+                size: RELIEF_PATCHES * 16,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }),

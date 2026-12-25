@@ -1,6 +1,10 @@
 //! Per-world construction tools. Games own the designs and input policy.
 use super::*;
+use papinvox_core::cast::Cast;
+use papinvox_core::world::Brick;
 use std::any::Any;
+use std::collections::HashMap;
+use std::sync::{LazyLock, OnceLock};
 
 /// Input and lifecycle events for the Build slot. True selects the primary
 /// button in Apply and the larger brush in Resize. Slots start at zero.
@@ -15,6 +19,14 @@ pub enum BuildEvent {
     Key(KeyCode),
     Preview,
     Deselect,
+    /// An edit is about to be taken back or the world to be saved: whatever
+    /// the tool still has in hand is to be sent off now.
+    Settle,
+    /// The player takes the last step back, or brings it back, while the tool
+    /// is [`busy`](BuildTool::busy): it calls [`Engine::undo_last`] or
+    /// [`Engine::redo_last`] behind what it has in hand.
+    Undo,
+    Redo,
     /// The world was replaced. Drop cached references to the old command log.
     Reset,
 }
@@ -30,6 +42,12 @@ pub trait BuildTool: Any + Send {
         false
     }
     fn repeat(&self, _engine: &Engine, _primary: bool) -> bool {
+        false
+    }
+    /// Does the tool still draw something up that it was asked for? Then
+    /// [`BuildEvent::Settle`] has everybody wait for that, and undo comes to
+    /// the tool ([`BuildEvent::Undo`]) so that nobody has to.
+    fn busy(&self) -> bool {
         false
     }
     fn hud(&self, _engine: &Engine, _canvas: &mut BuildCanvas, _width: i32, _height: i32, _hint: bool) {}
@@ -78,7 +96,87 @@ impl BuildTool for Brush {
     }
 }
 
+/// The land to be read on another thread while the game goes on: what the
+/// simulation holds, as it is once the works under way are done
+/// ([`papinvox_core::sim::Coming`]), and round that the far land drawn in
+/// fine cells.
+pub struct Land {
+    world: LazyLock<World, Box<dyn FnOnce() -> World + Send>>,
+    near: Option<World>,
+    /// The lowest chunk loaded in each column.
+    floors: OnceLock<HashMap<(i32, i32), i32>>,
+}
+
+/// A world that is all there is.
+impl From<World> for Land {
+    fn from(world: World) -> Self {
+        Self { world: LazyLock::new(Box::new(move || world)), near: None, floors: OnceLock::new() }
+    }
+}
+
+impl Land {
+    /// The brick at brick coordinates `k`; None where nothing is loaded.
+    pub fn brick(&self, k: IVec3) -> Option<&Brick> {
+        let there = self.world.brick(k).or_else(|| self.near.as_ref()?.brick(k));
+        there.or_else(|| self.sky(k.div_euclid(IVec3::splat(BRICKS_PER_AXIS))).then_some(&Brick::Empty))
+    }
+
+    /// Whether a chunk that is not loaded is sky: over what is loaded in its
+    /// column there is nothing else, however high it is.
+    fn sky(&self, chunk: IVec3) -> bool {
+        let floors = self.floors.get_or_init(|| {
+            let mut floors = HashMap::new();
+            for c in self.world.chunk_coords().chain(self.near.iter().flat_map(World::chunk_coords)) {
+                floors.entry((c.x, c.z)).and_modify(|y: &mut i32| *y = c.y.min(*y)).or_insert(c.y);
+            }
+            floors
+        });
+        floors.get(&(chunk.x, chunk.z)).is_some_and(|&y| chunk.y > y)
+    }
+
+    /// The material of a cell, air where nothing is loaded.
+    pub fn material(&self, p: IVec3) -> MaterialId {
+        let size = IVec3::splat(BRICK);
+        self.brick(p.div_euclid(size)).map_or(AIR, |b| b.get(papinvox_core::world::cell_index_in_brick(p)))
+    }
+
+    /// The simulation's part of it, for the checks that take a world.
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+}
+
 impl Engine {
+    /// The land for work on another thread. Cheap: nothing is copied until
+    /// it is changed, and what is still to come of works under way is done
+    /// by who reads it first.
+    pub fn land(&self) -> Land {
+        let (mut world, coming) = (self.sim.world.snapshot(), self.sim.coming());
+        let done = move || {
+            coming.finish(&mut world);
+            world
+        };
+        Land { world: LazyLock::new(Box::new(done)), near: self.near().map(|n| n.world.snapshot()), floors: OnceLock::new() }
+    }
+
+    /// Put up a cast on the next tick (see [`Command::Raise`]). Recorded in
+    /// [`Engine::history`] like an edit; returns the op id.
+    pub fn raise(&mut self, cast: Arc<Cast>) -> u64 {
+        let op_id = self.next_op();
+        self.sim.submit(Command::Raise { op_id, cast });
+        self.history.push(op_id);
+        op_id
+    }
+
+    /// Take away what [`Engine::raise`] put there and is still there, on the
+    /// next tick. Recorded like an edit; returns the op id.
+    pub fn raze(&mut self, cast: Arc<Cast>) -> u64 {
+        let op_id = self.next_op();
+        self.sim.submit(Command::Raze { op_id, cast });
+        self.history.push(op_id);
+        op_id
+    }
+
     /// Install a tool for this engine only. Loading a checkpoint sends Reset.
     pub fn set_build_tool(&mut self, tool: impl BuildTool) {
         self.builder = Some(Box::new(tool));
@@ -98,6 +196,19 @@ impl Engine {
             self.builder.get_or_insert(tool);
         }
     }
+    pub(crate) fn builder_busy(&self) -> bool {
+        self.builder.as_ref().is_some_and(|b| b.busy())
+    }
+    /// The player's undo, or `redo`: at once, or behind what the tool still
+    /// draws up.
+    pub(super) fn take_back(&mut self, redo: bool) {
+        match (self.builder_busy(), redo) {
+            (true, false) => self.build_event(BuildEvent::Undo),
+            (true, true) => self.build_event(BuildEvent::Redo),
+            (false, false) => _ = self.undo_last(),
+            (false, true) => _ = self.redo_last(),
+        }
+    }
     /// Open the build tool's catalogue page (see [`BuildTool::menu_title`]).
     /// Returns false when the tool has none.
     pub fn open_build_menu(&mut self) -> bool {
@@ -108,7 +219,7 @@ impl Engine {
         true
     }
     pub fn pulse_brush(&mut self, dig: bool) {
-        self.brush_pulse = Some((self.sim.tick, dig));
+        self.brush_pulse = Some((self.clock(), dig));
     }
     /// A fine brick at brick coordinates. Unknown terrain is distinct from air.
     pub fn site_brick(&self, k: IVec3) -> Option<&papinvox_core::world::Brick> {
@@ -135,6 +246,122 @@ mod tests {
         fn captures(&self, key: KeyCode) -> bool {
             key == KeyCode::KeyV
         }
+    }
+
+    /// A tool that puts up a tower of blocks once it is asked to go on.
+    #[derive(Default)]
+    struct Tower(bool);
+    impl BuildTool for Tower {
+        fn event(&mut self, e: &mut Engine, event: BuildEvent) {
+            match event {
+                BuildEvent::Apply(true) => self.0 = true,
+                BuildEvent::Settle if std::mem::take(&mut self.0) => {
+                    let mut stock = papinvox_core::cast::Stock::EMPTY;
+                    stock.cells.fill(ids::STONE);
+                    let mark = e.history.len();
+                    let part = |y: i32| Command::Raise { op_id: e.next_op(), cast: Arc::new(Cast::of(block(y).map(|b| (b, stock.clone())))) };
+                    let work: Vec<_> = (0..6).map(part).collect();
+                    e.history.extend(work.iter().filter_map(Command::op_id));
+                    e.group_since(mark);
+                    e.sim.submit_work(work);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The bricks of block `y` of the tower: as many as go up in a tick.
+    fn block(y: i32) -> impl Iterator<Item = IVec3> {
+        let wide = 12;
+        let high = (papinvox_core::sim::WORK_SHARE as i32 - 1) / (wide * wide) + 1;
+        (0..high).flat_map(move |k| (0..wide * wide).map(move |i| IVec3::new(2 + i % wide, y * high + k, 2 + i / wide)))
+    }
+
+    #[test]
+    fn what_goes_up_over_several_ticks_is_one_edit_to_take_back_and_to_save() {
+        let chunks = IVec3::new(4, 32, 4);
+        let mut e = Engine::new(World::with_chunks(chunks)).unwrap();
+        e.set_build_tool(Tower::default());
+        let high = |e: &Engine| (0..6).filter(|&y| e.sim.world.material(block(y).next().unwrap() * BRICK) == ids::STONE).count();
+        e.build_event(BuildEvent::Apply(true));
+        e.build_event(BuildEvent::Settle);
+        for _ in 0..2 {
+            e.step(&mut ());
+        }
+        assert_eq!((high(&e), e.history.len()), (2, 1), "part of it");
+        // who reads the land elsewhere has it as it will be
+        let land = e.land();
+        let data = e.save(&());
+        let mut copy = Engine::new(World::with_chunks(chunks)).unwrap();
+        copy.load(&mut (), &data).unwrap();
+        let done = |e: &mut Engine| {
+            while e.sim.at_work() {
+                e.step(&mut ());
+            }
+            high(e)
+        };
+        assert_eq!(done(&mut copy), 6, "a save has all of it");
+        // taken back while it goes up, and brought back meanwhile
+        assert!(e.undo_last() && e.redo_last() && e.undo_last());
+        assert_eq!(done(&mut e), 0);
+        assert!(e.redo_last());
+        assert_eq!(done(&mut e), 6);
+        let top = block(5).last().unwrap();
+        assert_eq!((land.material(top * BRICK), land.material((top + IVec3::Y) * BRICK)), (ids::STONE, AIR));
+        assert!(land.brick(IVec3::splat(900)).is_none());
+        assert_eq!(land.brick(IVec3::new(4, 900, 4)), Some(&Brick::Empty), "the sky over it");
+        // and as an edit by itself
+        let op = Cast::of([(IVec3::ONE, papinvox_core::cast::Stock { cells: [ids::BRICK; 512], cut: [0; 8] })]);
+        let op = Arc::new(op);
+        e.raise(op.clone());
+        e.step(&mut ());
+        assert_eq!(e.sim.world.material(IVec3::splat(9)), ids::BRICK);
+        e.raze(op);
+        e.step(&mut ());
+        assert_eq!(e.sim.world.material(IVec3::splat(9)), AIR);
+        assert!(e.undo_last());
+        e.step(&mut ());
+        assert_eq!(e.sim.world.material(IVec3::splat(9)), ids::BRICK);
+    }
+
+    /// What undo keeps has room for so many towers. Those of longer ago
+    /// stay, whole.
+    #[test]
+    fn undo_takes_a_work_back_whole_or_not_at_all() {
+        let mut e = Engine::new(World::with_chunks(IVec3::new(4, 32, 4))).unwrap();
+        e.set_build_tool(Tower::default());
+        let done = |e: &mut Engine| {
+            while e.sim.at_work() {
+                e.step(&mut ());
+            }
+            (0..6).filter(|&y| e.sim.world.material(block(y).next().unwrap() * BRICK) == ids::STONE).count()
+        };
+        let clear = |e: &mut Engine| {
+            let (mark, stock) = (e.history.len(), papinvox_core::cast::Stock { cut: [u64::MAX; 8], ..papinvox_core::cast::Stock::EMPTY });
+            (0..6).for_each(|y| _ = e.raise(Arc::new(Cast::of(block(y).map(|b| (b, stock.clone()))))));
+            e.group_since(mark);
+            e.step(&mut ());
+            done(e)
+        };
+        let build = |e: &mut Engine| {
+            e.build_event(BuildEvent::Apply(true));
+            e.build_event(BuildEvent::Settle);
+            done(e)
+        };
+        assert_eq!(build(&mut e), 6);
+        // room for two and a half
+        let one = e.sim.undo_bytes();
+        e.sim.set_undo_room(one * 5 / 2);
+        assert_eq!((clear(&mut e), build(&mut e), e.history.len()), (0, 6, 3));
+        assert!(e.sim.undo_bytes() <= one * 5 / 2);
+        assert!(e.undo_last() && e.undo_last());
+        assert_eq!(done(&mut e), 6);
+        assert!(!e.undo_last(), "the first one is too long ago");
+        assert_eq!((done(&mut e), e.history.len()), (6, 0));
+        assert!(e.redo_last() && e.redo_last());
+        assert_eq!(done(&mut e), 6);
+        assert!(e.undo_last());
+        assert_eq!(done(&mut e), 0);
     }
 
     #[test]

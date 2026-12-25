@@ -2,12 +2,13 @@
 //! line. Checkpoints keep their log in it, and a replay of the same commands
 //! over the same world gives the same digest.
 
+use crate::cast::{Cast, Form, Stock};
 use crate::field::Stroke;
 use crate::flora::Grown;
 use crate::joint::Drive;
 use crate::prefab::Prefab;
 use crate::sim::{Command, Growth, TimedCommand, PUMP_LITRES};
-use crate::world::{EditShape, MaterialId};
+use crate::world::{Brick, EditShape, MaterialId, AIR, BRICK, CELLS_PER_BRICK};
 use glam::{IVec3, Vec3};
 use std::collections::HashMap;
 use std::fmt::{Display, Write as _};
@@ -40,12 +41,42 @@ impl Line<'_> {
         }
         self
     }
+
+    /// Its kinds of brick, as runs of (count, material) over their cells,
+    /// and its bricks: how far each is from the one before and its kind.
+    fn cast(&mut self, c: &Cast) -> &mut Self {
+        self.put(c.forms().len());
+        for f in c.forms() {
+            let Stock { mut cells, cut } = f.stock();
+            for (i, m) in cells.iter_mut().enumerate().filter(|(i, _)| cut[i / 64] >> (i % 64) & 1 == 1) {
+                debug_assert_eq!(*m, AIR, "cell {i} is cut and filled");
+                *m = CUT;
+            }
+            let runs = cells.chunk_by(|a, b| a == b);
+            self.put(runs.clone().count());
+            runs.for_each(|r| {
+                self.put(r.len()).put(r[0]);
+            });
+        }
+        self.put(c.parts().len());
+        let mut last = IVec3::ZERO;
+        for &(at, form) in c.parts() {
+            self.cell(at - last).put(form);
+            last = at;
+        }
+        self
+    }
 }
+
+/// Stands for a cell of a cast that is only cleared.
+const CUT: MaterialId = MaterialId::MAX;
 
 pub fn write_replay(cmds: &[TimedCommand]) -> String {
     let mut s = String::from("# voxel-engine replay v1\n");
     // Placements of one shared template copy the text of the first.
     let mut encoded: HashMap<*const Prefab, (usize, usize)> = HashMap::new();
+    // A cast is given once, then goes by its number.
+    let mut casts: Vec<*const Cast> = vec![];
     for c in cmds {
         write!(s, "{} {}", c.tick, c.seq).expect("a string takes all text");
         let mut l = Line(&mut s);
@@ -123,6 +154,9 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                     l.put(litres);
                 }
             }
+            Command::Underway { until } => {
+                l.put("underway").put(until);
+            }
             Command::Focus { at } => {
                 l.put("focus").cell(*at);
             }
@@ -134,6 +168,17 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
                 match into {
                     Growth::Shape { at, prefab } => l.put("shape").cell(*at).prefab(prefab),
                     Growth::Tree { kind, seed, base, rows } => l.put("tree").put(*kind as u8).put(seed).cell(*base).put(rows[0]).put(rows[1]),
+                };
+            }
+            Command::Raise { op_id, cast } | Command::Raze { op_id, cast } => {
+                l.put(if matches!(c.cmd, Command::Raise { .. }) { "raise" } else { "raze" }).put(op_id);
+                let id = Arc::as_ptr(cast);
+                match casts.iter().rposition(|&c| c == id) {
+                    Some(i) => l.put("as").put(i),
+                    None => {
+                        casts.push(id);
+                        l.put("cast").cast(cast)
+                    }
                 };
             }
             Command::Stamp { op_id, at, prefab } | Command::Unstamp { op_id, at, prefab } | Command::Launch { op_id, at, prefab } => {
@@ -163,6 +208,7 @@ struct Fields<'a> {
     words: SplitWhitespace<'a>,
     /// Templates read so far: placements of the same one share it again.
     templates: &'a mut HashMap<(IVec3, Runs), Arc<Prefab>>,
+    casts: &'a mut Vec<Arc<Cast>>,
 }
 
 type Runs = Vec<(u32, MaterialId)>;
@@ -212,6 +258,52 @@ impl<'a> Fields<'a> {
             self.templates.insert(key, p.clone());
         }
         Ok(p)
+    }
+
+    fn cast(&mut self) -> Result<Arc<Cast>, String> {
+        match self.word("cast")? {
+            "as" => {
+                let i: usize = self.get("number of a cast")?;
+                self.casts.get(i).cloned().ok_or_else(|| format!("no cast {i}"))
+            }
+            "cast" => {
+                let forms = (0..self.get("number of forms")?).map(|_| self.form()).collect::<Result<Vec<_>, String>>()?;
+                let mut at = IVec3::ZERO;
+                let mut part = |f: &mut Self| {
+                    at += f.cell("brick")?;
+                    Ok((at, f.get("form")?))
+                };
+                let parts = (0..self.get("number of bricks")?).map(|_| part(self)).collect::<Result<Vec<_>, String>>()?;
+                let cast = Arc::new(Cast::from_parts(forms, parts)?);
+                self.casts.push(cast.clone());
+                Ok(cast)
+            }
+            other => Err(format!("unknown cast `{other}`")),
+        }
+    }
+
+    fn form(&mut self) -> Result<Form, String> {
+        let mut stock = Stock::EMPTY;
+        let mut at = 0;
+        for _ in 0..self.get("number of runs")? {
+            let (n, m): (usize, MaterialId) = (self.get("run length")?, self.get("run material")?);
+            if n > CELLS_PER_BRICK - at {
+                return Err("a form of a cast is larger than a brick".into());
+            }
+            for i in at..at + n {
+                let p = IVec3::new(i as i32 % BRICK, i as i32 / BRICK % BRICK, i as i32 / (BRICK * BRICK));
+                if m == CUT {
+                    stock.clear(p);
+                } else {
+                    stock.set(p, m);
+                }
+            }
+            at += n;
+        }
+        if at != CELLS_PER_BRICK {
+            return Err("a form of a cast is smaller than a brick".into());
+        }
+        Ok(Form { cells: Brick::of(&stock.cells), cut: stock.cut })
     }
 
     fn command(&mut self) -> Result<Command, String> {
@@ -271,6 +363,7 @@ impl<'a> Fields<'a> {
                 let litres = if self.at_end() { PUMP_LITRES } else { self.get("volume")? };
                 Command::Pump { at, drain: verb == "drain", litres }
             }
+            "underway" => Command::Underway { until: self.get("tick")? },
             "focus" => Command::Focus { at: self.cell("cell")? },
             "spray" => Command::SprayWater { from: self.point("point")?, dir: self.point("direction")? },
             "grow" => {
@@ -289,6 +382,8 @@ impl<'a> Fields<'a> {
             }
             "stamp" => Command::Stamp { op_id: self.get("operation")?, at: self.cell("cell")?, prefab: self.prefab()? },
             "unstamp" => Command::Unstamp { op_id: self.get("operation")?, at: self.cell("cell")?, prefab: self.prefab()? },
+            "raise" => Command::Raise { op_id: self.get("operation")?, cast: self.cast()? },
+            "raze" => Command::Raze { op_id: self.get("operation")?, cast: self.cast()? },
             "launch" => Command::Launch { op_id: self.get("operation")?, at: self.cell("cell")?, prefab: self.prefab()? },
             other => return Err(format!("unknown command `{other}`")),
         })
@@ -309,13 +404,14 @@ impl<'a> Fields<'a> {
 
 pub fn parse_replay(text: &str) -> Result<Vec<TimedCommand>, String> {
     let mut templates = HashMap::new();
+    let mut casts = vec![];
     let mut out = vec![];
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let command = Fields { words: line.split_whitespace(), templates: &mut templates }.line();
+        let command = Fields { words: line.split_whitespace(), templates: &mut templates, casts: &mut casts }.line();
         out.push(command.map_err(|e| format!("line {}: {e}: {}", i + 1, line.chars().take(120).collect::<String>()))?);
     }
     Ok(out)

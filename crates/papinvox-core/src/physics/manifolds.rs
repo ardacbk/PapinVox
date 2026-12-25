@@ -31,6 +31,14 @@ pub(super) fn configure(pw: &mut PhysicsWorld) {
 
 struct FromGeometry;
 
+/// Ask `f` about `a` and `b`. The land's own shape only stands for the cells
+/// it is made of now.
+fn made_of<R>(a: &dyn Shape, b: &dyn Shape, f: impl FnOnce(&dyn Shape, &dyn Shape) -> R) -> R {
+    let cells = [a, b].map(|s| s.as_shape::<super::land::Ground>().map(|g| g.cells()));
+    let is = |s, k: usize| cells[k].as_deref().map_or(s, |c| c as &dyn Shape);
+    f(is(a, 0), is(b, 1))
+}
+
 impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for FromGeometry {
     fn contact_manifolds(
         &self,
@@ -45,10 +53,10 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for FromGeometr
         // positions from the current shapes when a patch is refreshed.
         manifolds.clear();
         *workspace = None;
-        DefaultQueryDispatcher.contact_manifolds(t, a, b, d, manifolds, workspace)?;
+        made_of(a, b, |a, b| DefaultQueryDispatcher.contact_manifolds(t, a, b, d, manifolds, workspace))?;
         if manifolds.len() > 1 {
             // The number and order of visited voxel chunks depend on
-            // the growth of the terrain BVH since the last checkpoint.
+            // how the mirror of the land grew since the last checkpoint.
             // Order by geometry, not by the allocator's subshape ids.
             fn places(m: &ContactManifold) -> impl Iterator<Item = [f32; 3]> + '_ {
                 let points = m
@@ -82,19 +90,19 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for FromGeometr
 
 impl QueryDispatcher for FromGeometry {
     fn intersection_test(&self, p: &Pose, a: &dyn Shape, b: &dyn Shape) -> Result<ShapeIntersection, Unsupported> {
-        DefaultQueryDispatcher.intersection_test(p, a, b)
+        made_of(a, b, |a, b| DefaultQueryDispatcher.intersection_test(p, a, b))
     }
     fn distance(&self, p: &Pose, a: &dyn Shape, b: &dyn Shape) -> Result<ShapeDistance, Unsupported> {
-        DefaultQueryDispatcher.distance(p, a, b)
+        made_of(a, b, |a, b| DefaultQueryDispatcher.distance(p, a, b))
     }
     fn contact(&self, p: &Pose, a: &dyn Shape, b: &dyn Shape, x: f32) -> Result<Option<Contact>, Unsupported> {
-        DefaultQueryDispatcher.contact(p, a, b, x)
+        made_of(a, b, |a, b| DefaultQueryDispatcher.contact(p, a, b, x))
     }
     fn closest_points(&self, p: &Pose, a: &dyn Shape, b: &dyn Shape, d: f32) -> Result<ClosestPoints, Unsupported> {
-        DefaultQueryDispatcher.closest_points(p, a, b, d)
+        made_of(a, b, |a, b| DefaultQueryDispatcher.closest_points(p, a, b, d))
     }
     fn cast_shapes(&self, p: &Pose, v: Vec3, a: &dyn Shape, b: &dyn Shape, opts: ShapeCastOptions) -> Result<Option<ShapeCastHit>, Unsupported> {
-        DefaultQueryDispatcher.cast_shapes(p, v, a, b, opts)
+        made_of(a, b, |a, b| DefaultQueryDispatcher.cast_shapes(p, v, a, b, opts))
     }
     fn cast_shapes_nonlinear(
         &self,
@@ -106,6 +114,6 @@ impl QueryDispatcher for FromGeometry {
         u: f32,
         stop: bool,
     ) -> Result<Option<ShapeCastHit>, Unsupported> {
-        DefaultQueryDispatcher.cast_shapes_nonlinear(t1, a, t2, b, t, u, stop)
+        made_of(a, b, |a, b| DefaultQueryDispatcher.cast_shapes_nonlinear(t1, a, t2, b, t, u, stop))
     }
 }

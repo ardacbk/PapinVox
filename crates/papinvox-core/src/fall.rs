@@ -5,9 +5,11 @@
 //! All of it is simulation state driven by the fixed tick: a felling plays
 //! out the same in a replay and after a save.
 
+use crate::bits::{count, kinds, or, Bits, NONE};
 use crate::body::VoxelBody;
 use crate::material::ids::{BEAM_X, BEAM_Z, PLANKS, POST};
 use crate::material::is_foliage;
+use crate::rng::hash2;
 use crate::sim::TICK_HZ;
 use crate::world::{MaterialId, World, AIR, BRICK};
 use glam::{IVec3, Vec3};
@@ -94,40 +96,28 @@ impl VoxelBody {
     /// `to` thousandths. Every brick has its own turn, so the crown thins
     /// out all over. Returns the (middle, leaf, cells) of each brick, local.
     pub(crate) fn shed(&mut self, from: u16, to: u16) -> Vec<(Vec3, MaterialId, u32)> {
-        let nb = (self.dims + IVec3::splat(BRICK - 1)) / BRICK;
+        let turn = |b: IVec3| (hash2(hash2(self.id as u32, b.x, b.y), b.z, 0x1eaf) >> 8) % 1000;
+        let its_turn = |b: &IVec3| (u32::from(from)..u32::from(to)).contains(&turn(*b));
         let mut out = vec![];
-        let mut bricks = vec![];
-        let mut gone: Vec<(IVec3, MaterialId)> = vec![];
-        for z in 0..nb.z {
-            for y in 0..nb.y {
-                for x in 0..nb.x {
-                    let b = IVec3::new(x, y, z);
-                    let turn = (crate::rng::hash2(crate::rng::hash2(self.id as u32, x, y), z, 0x1eaf) >> 8) % 1000;
-                    if turn < from as u32 || turn >= to as u32 {
-                        continue;
-                    }
-                    let o = b * BRICK;
-                    let Some(cells) = self.cells.brick(o) else { continue };
-                    let at = gone.len();
-                    for (i, &m) in cells.iter().enumerate() {
-                        if m != AIR && is_foliage(m) {
-                            let i = i as i32;
-                            gone.push((o + IVec3::new(i & 7, (i >> 3) & 7, i >> 6), m));
-                        }
-                    }
-                    let n = gone.len() - at;
-                    if n > 0 {
-                        out.push((o.as_vec3() + Vec3::splat(BRICK as f32 * 0.5), gone[at + n / 2].1, n as u32));
-                        bricks.push(b);
-                    }
-                }
+        let mut gone: Vec<(IVec3, Bits)> = vec![];
+        for (b, _) in self.cells.masks().filter(|(b, _)| its_turn(b)) {
+            let cells = self.cells.brick(b * BRICK).expect("it has cells");
+            let (mut all, mut most) = (NONE, (0, AIR));
+            for (m, own) in kinds(cells).filter(|k| is_foliage(k.0)) {
+                all = or(&all, &own);
+                most = most.max((count(&own), m));
             }
+            if most.0 == 0 {
+                continue;
+            }
+            out.push(((b * BRICK).as_vec3() + Vec3::splat(BRICK as f32 * 0.5), most.1, count(&all) as u32));
+            gone.push((b, all));
         }
         // a tuft without any wood stays what it is
-        if gone.is_empty() || gone.len() >= self.solid {
+        if gone.is_empty() || gone.iter().map(|g| count(&g.1)).sum::<usize>() >= self.solid {
             return vec![];
         }
-        self.drop_cells(&gone, bricks);
+        self.drop_cells(&gone);
         out
     }
 
@@ -221,9 +211,12 @@ mod tests {
         let mut sim = Sim::new(grove());
         let leaves = sim.world.material_counts()[&LEAVES];
         fell(&mut sim, |_| ());
+        let mut parted = vec![];
         for _ in 0..40 {
             sim.step();
+            parted.append(&mut sim.parted);
         }
+        assert!(matches!(parted[..], [(_, true)]), "the cut brought a tree down: {parted:?}");
         let tree = sim.bodies.iter().max_by_key(|b| b.solid).expect("it came loose");
         assert!(tree.solid > 500 * dm(1, 1, 1).element_product() as usize && tree.fall.is_some());
         let id = tree.id;

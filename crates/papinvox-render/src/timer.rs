@@ -15,15 +15,19 @@ pub struct PassTimes {
     /// rays, and the water reflections after the shading.
     pub before: Option<f64>,
     pub after: Option<f64>,
-    /// Particles, grass and flames, and glass and polished surfaces after.
+    /// Particles, grass and flames.
     pub particles: f64,
+    /// Glass and polished surfaces.
+    pub glass: f64,
+    /// The water the eye is in.
+    pub water: f64,
     pub taa: f64,
     pub blit: f64,
 }
 
 impl PassTimes {
     pub fn total(&self) -> f64 {
-        self.trace + self.particles + self.taa + self.blit
+        self.trace + self.particles + self.glass + self.water + self.taa + self.blit
     }
 }
 
@@ -33,11 +37,13 @@ impl PassTimes {
 pub(crate) enum Timed {
     Trace,
     Particles,
+    Glass,
+    Water,
     Taa,
     Blit,
 }
 
-const TIMED: [Timed; 4] = [Timed::Trace, Timed::Particles, Timed::Taa, Timed::Blit];
+const TIMED: [Timed; 6] = [Timed::Trace, Timed::Particles, Timed::Glass, Timed::Water, Timed::Taa, Timed::Blit];
 /// The queries inside the trace, after those: before the primary rays,
 /// before the shading and after it.
 const INSIDE: u32 = TIMED.len() as u32 * 2;
@@ -190,6 +196,8 @@ impl GpuTimer {
                 before: inside(begin, PRIMARY),
                 after: inside(SHADED, end).filter(|_| self.ran[Timed::Particles as usize]),
                 particles: part(Timed::Particles),
+                glass: part(Timed::Glass),
+                water: part(Timed::Water),
                 taa: part(Timed::Taa),
                 blit: part(Timed::Blit),
             }

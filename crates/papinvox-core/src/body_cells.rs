@@ -2,8 +2,10 @@
 //! stored. A felled tree's box is mostly air (a tenth of a plane tree's
 //! box is wood and leaves).
 
+use crate::bits::{any, Bits, NONE};
 use crate::world::{MaterialId, AIR};
 use glam::IVec3;
+use std::sync::OnceLock;
 
 const B: i32 = 8;
 const CELLS: usize = 512;
@@ -17,6 +19,13 @@ pub struct BodyCells {
     /// Per brick: 0 = all air, else 1 + index into `bricks`.
     slots: Vec<u32>,
     bricks: Vec<[MaterialId; CELLS]>,
+    /// The cells of each of `bricks` that are not air: what most who go over
+    /// a big body need, at a sixteenth of the memory.
+    filled: Vec<Bits>,
+    /// Where each of `bricks` is, in the order of `slots`: made when it is
+    /// first asked for. (A felled tree has millions of slots, nearly all of
+    /// them empty, and something looks at its bricks every tick.)
+    order: OnceLock<Vec<(IVec3, u32)>>,
 }
 
 /// The same cells (however the bricks are stored).
@@ -31,7 +40,7 @@ impl BodyCells {
     pub fn new(dims: IVec3) -> Self {
         let dims = dims.max(IVec3::ZERO);
         let nb = (dims + IVec3::splat(B - 1)) / B;
-        Self { dims, nb, slots: vec![0; nb.element_product() as usize], bricks: vec![] }
+        Self { dims, nb, slots: vec![0; nb.element_product() as usize], bricks: vec![], filled: vec![], order: OnceLock::new() }
     }
 
     /// From cells in storage order.
@@ -50,6 +59,17 @@ impl BodyCells {
         g
     }
 
+    /// From its bricks, each by its place among them, and their cells that
+    /// are not air.
+    pub(crate) fn of_bricks(dims: IVec3, at: impl Iterator<Item = IVec3>, bricks: Vec<[MaterialId; CELLS]>, filled: Vec<Bits>) -> Self {
+        let mut g = Self::new(dims);
+        for (k, at) in (1..).zip(at) {
+            let slot = g.slot(at * B);
+            g.slots[slot] = k;
+        }
+        Self { bricks, filled, ..g }
+    }
+
     pub fn dims(&self) -> IVec3 {
         self.dims
     }
@@ -65,7 +85,7 @@ impl BodyCells {
 
     /// Bytes held (the stored bricks and the brick table).
     pub fn bytes(&self) -> usize {
-        self.bricks.len() * CELLS * 2 + self.slots.len() * 4
+        self.bricks.len() * (CELLS * 2 + size_of::<Bits>()) + self.slots.len() * 4
     }
 
     #[inline]
@@ -96,12 +116,31 @@ impl BodyCells {
             0 if m == AIR => return,
             0 => {
                 self.bricks.push([AIR; CELLS]);
+                self.filled.push(NONE);
+                self.order.take();
                 self.slots[s] = self.bricks.len() as u32;
                 self.bricks.len() - 1
             }
             k => k as usize - 1,
         };
-        self.bricks[k][Self::inner(c)] = m;
+        let i = Self::inner(c);
+        self.bricks[k][i] = m;
+        let (layer, bit) = (&mut self.filled[k][i / 64], 1 << (i % 64));
+        *layer = if m == AIR { *layer & !bit } else { *layer | bit };
+    }
+
+    /// Take these cells out of the brick at `at` (by its place among them).
+    pub(crate) fn clear(&mut self, at: IVec3, cells: &Bits) {
+        let slot = self.slot(at * B);
+        let Some(k) = (self.slots[slot] as usize).checked_sub(1) else { return };
+        for (z, gone) in cells.iter().enumerate() {
+            self.filled[k][z] &= !gone;
+            let mut gone = *gone;
+            while gone != 0 {
+                self.bricks[k][64 * z + gone.trailing_zeros() as usize] = AIR;
+                gone &= gone - 1;
+            }
+        }
     }
 
     /// Set the cell at `c` and return what was there.
@@ -120,20 +159,42 @@ impl BodyCells {
         }
     }
 
+    /// The bricks with a stored one there: their places, and where they are.
+    fn stored(&self) -> impl ExactSizeIterator<Item = (IVec3, usize)> + '_ {
+        let nb = self.nb;
+        let place = |i: i32| IVec3::new(i % nb.x, i / nb.x % nb.y, i / nb.x / nb.y);
+        let look = || self.slots.iter().enumerate().filter(|(_, &k)| k != 0).map(|(i, &k)| (place(i as i32), k - 1)).collect();
+        self.order.get_or_init(look).iter().map(|&(at, k)| (at, k as usize))
+    }
+
+    /// The places of the stored bricks among the bricks, in order (cells
+    /// were taken out of some: they may be all air by now).
+    pub(crate) fn places(&self) -> impl ExactSizeIterator<Item = IVec3> + '_ {
+        self.stored().map(|(at, _)| at)
+    }
+
+    /// Bricks along each axis.
+    pub(crate) fn extent(&self) -> IVec3 {
+        self.nb
+    }
+
+    /// The bricks with cells in them in the row of `n` from the one at
+    /// `at` (by its place among them) along x, as [`Self::masks`] has them.
+    pub(crate) fn masks_along(&self, at: IVec3, n: i32) -> impl Iterator<Item = (IVec3, &Bits)> + '_ {
+        let from = self.slot(at * B);
+        let row = &self.slots[from..from + n.min(self.nb.x - at.x) as usize];
+        (0..).zip(row).filter(|(_, &k)| k != 0).map(move |(x, &k)| (at + IVec3::X * x, &self.filled[k as usize - 1])).filter(|(_, cells)| any(cells))
+    }
+
+    /// Every stored brick, by its place among the bricks (see [`Self::brick`]).
+    pub(crate) fn bricks(&self) -> impl Iterator<Item = (IVec3, &[MaterialId; CELLS])> + '_ {
+        self.stored().map(|(at, k)| (at, &self.bricks[k]))
+    }
+
     /// Every brick with cells in it, by its place among the bricks: the
     /// cells that are not air, one word per layer z with bit x + 8 y.
-    pub fn masks(&self) -> impl Iterator<Item = (IVec3, [u64; B as usize])> + '_ {
-        let nb = self.nb;
-        self.slots.iter().enumerate().filter(|(_, &k)| k != 0).filter_map(move |(i, &k)| {
-            let cells = &self.bricks[k as usize - 1];
-            // (most of a big piece is full)
-            let bits = match cells.iter().map(|&m| u16::from(m == AIR)).sum() {
-                0u16 => [u64::MAX; B as usize],
-                _ => std::array::from_fn(|z| cells[z * 64..z * 64 + 64].iter().enumerate().fold(0, |w, (k, &m)| w | u64::from(m != AIR) << k)),
-            };
-            let i = i as i32;
-            (bits != [0; B as usize]).then(|| (IVec3::new(i % nb.x, i / nb.x % nb.y, i / nb.x / nb.y), bits))
-        })
+    pub fn masks(&self) -> impl Iterator<Item = (IVec3, Bits)> + '_ {
+        self.stored().map(|(at, k)| (at, self.filled[k])).filter(|(_, cells)| any(cells))
     }
 
     /// Does row (y, z) hold any stored brick? (False: it is all air.)
@@ -278,6 +339,11 @@ mod tests {
         for (b, bits) in g.masks() {
             masked.extend((0..512).filter(|i| bits[i / 64] >> (i % 64) & 1 != 0).map(|i| b * B + IVec3::new(i as i32 % 8, i as i32 / 8 % 8, i as i32 / 64)));
         }
+        let mut rows = vec![];
+        for (y, z) in (0..2).flat_map(|z| (0..2).map(move |y| (y, z))) {
+            rows.extend([0, 2].into_iter().flat_map(|x| g.masks_along(IVec3::new(x, y, z), 2)).map(|(b, bits)| (b, *bits)));
+        }
+        assert!(rows.into_iter().eq(g.masks()));
         masked.sort_by_key(|c| (c.y, c.z, c.x));
         assert!(masked.iter().eq(yzx.iter().map(|(c, _)| c)));
         assert!(BodyCells::new(IVec3::splat(40)).bytes() < 1024);

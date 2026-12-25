@@ -8,7 +8,8 @@
 use crate::material::{blocks_ray, ids, is_empty, is_water};
 use crate::rng::Rng;
 use crate::sim::Sim;
-use crate::world::{EditShape, MaterialId, World};
+use crate::water::shown_surface;
+use crate::world::{EditShape, MaterialId, World, BRICK};
 use glam::{IVec3, Vec2, Vec3};
 
 /// Ripple impacts handed to the renderer per update.
@@ -111,8 +112,6 @@ pub struct Effects {
     pub splashes: Vec<(Vec3, f32)>,
     small: Vec<[f32; 4]>,
     pub stats: EffectStats,
-    /// The surface of the water round the eye ([`Effects::look`]).
-    pub chart: crate::water::Chart,
     rng: Rng,
     last_step: u64,
     /// Body id → submerged fraction at the last update.
@@ -156,7 +155,7 @@ impl Effects {
         let span = reach / step;
         let side = 2 * span + 1;
         let mut samples = vec![None; (side * side) as usize];
-        for run in &changes.runs {
+        for run in changes.runs.iter() {
             let d = run.start - at;
             if d.z.abs() > reach || d.z % step != 0 {
                 continue;
@@ -272,7 +271,6 @@ impl Effects {
             splashes: Vec::new(),
             small: Vec::new(),
             stats: EffectStats::default(),
-            chart: Default::default(),
             rng: Rng::new(0x5EA_5BA7),
             last_step: 0,
             wet: Vec::new(),
@@ -487,19 +485,14 @@ impl Effects {
         self.budget_used = 0;
     }
 
-    /// Bring [`Effects::chart`] up to date round the eye (cells). Without
-    /// it falls that nothing disturbs throw no spray.
-    pub fn look(&mut self, sim: &Sim, eye: Vec3) {
-        self.chart.follow(&sim.water, &sim.world, eye);
-    }
-
     /// Emit from the latest water step and from bodies hitting the water.
+    /// (Falls that nothing disturbs throw spray where [`Sim::watch`] looks.)
     /// Emitters queued earlier this frame (digging, placing) are kept: call
     /// [`Effects::begin_frame`] once at the start of each frame.
     pub fn update(&mut self, sim: &mut Sim) {
         let t = std::time::Instant::now();
-        if sim.water.stats.steps != self.last_step {
-            self.last_step = sim.water.stats.steps;
+        if sim.sight.stats.steps != self.last_step {
+            self.last_step = sim.sight.stats.steps;
             self.emit_water(sim);
         }
         self.emit_bodies(sim);
@@ -517,15 +510,15 @@ impl Effects {
         let cm = crate::VOXEL_M;
         let (small, big) = (SMALL, BIG);
         // what came down in the step, and what falls all the time
-        let mut landings = sim.water.landings().to_vec();
-        landings.extend(self.chart.feet().iter().filter(|f| f.natural).map(|f| f.in_a_tick()));
+        let mut landings = sim.sight.landings.clone();
+        landings.extend(sim.sight.chart.feet().iter().filter(|f| f.natural).map(|f| f.in_a_tick()));
         // (of a wide fall a part of it each time, all along)
         let share = (FALLS_A_TICK / landings.len().max(1) as f32).min(1.0);
         for l in landings {
             if share < 1.0 && self.rng.f32() >= share {
                 continue;
             }
-            let Some(level) = sim.water.surface(&sim.world, l.at) else { continue };
+            let Some(level) = shown_surface(&sim.world, l.at, 4 * BRICK) else { continue };
             let surface = Vec3::new(l.at.x, level + 0.5, l.at.z);
             // what the water it falls into has to take up, N s
             let push = l.units as f32 / crate::water::LITRE as f32 * -l.vel.y.min(0.0);
@@ -556,9 +549,9 @@ impl Effects {
             });
         }
         // fast water breaks up and carries foam along
-        let rapid: Vec<(Vec3, Vec3)> = sim.water.flowing().filter(|f| f.1.length_squared() > 1.0).map(|f| (f.0, f.1)).collect();
-        let share = (600.0 / rapid.len().max(1) as f32).min(1.0);
-        for (at, v) in rapid {
+        let rapids = &sim.sight.rapids;
+        let share = (600.0 / rapids.len().max(1) as f32).min(1.0);
+        for &(at, v) in rapids {
             let speed = v.length();
             if self.rng.f32() < share * ((speed - 1.0) * 0.12).min(0.2) {
                 self.emit(Emitter {
@@ -731,13 +724,13 @@ impl Effects {
             let material = (look as u32).wrapping_mul(0x9E37_79B1).to_be_bytes()[0].into();
             self.emit(Emitter { size: size as u32, spread, material, life: (dt, dt), ..Emitter::new(Kind::Parcel, at, count) });
         };
-        for d in sim.water.drops() {
+        for d in &sim.sight.drops {
             parcel(d.pos, d.units, d.units);
         }
         for b in &sim.bodies {
-            let Some(held) = sim.water.held_by(b.id) else { continue };
-            for (k, (at, units)) in held.places(b).enumerate() {
-                parcel(at, units, k as i32);
+            let Ok(i) = sim.sight.held.binary_search_by_key(&b.id, |h| h.0) else { continue };
+            for (k, &(at, units)) in sim.sight.held[i].1.iter().enumerate() {
+                parcel(b.to_world(at), units, k as i32);
             }
         }
         self.seen_tick = sim.tick;
@@ -1044,15 +1037,15 @@ mod tests {
         sim.load_columns(around(f.x).flat_map(|x| around(z / dm as f32).map(move |z| (x, z))).collect());
         let mut fx = Effects::new();
         let mut rows = std::collections::BTreeSet::new();
+        sim.watch(Vec3::new(f.x * dm as f32, f.under as f32 * dm as f32, z));
         for _ in 0..30 {
             sim.step();
             fx.begin_frame();
-            fx.look(&sim, Vec3::new(f.x * dm as f32, f.under as f32 * dm as f32, z));
             fx.update(&mut sim);
             rows.extend(fx.emitters.iter().filter(|e| e.kind == Kind::Spray).map(|e| (e.pos.z / dm as f32).floor() as i32));
         }
         assert_eq!(sim.water.active_count(), 0, "nothing disturbs it");
-        let feet: std::collections::BTreeSet<_> = fx.chart.feet().iter().map(|f| (f.at.z / dm as f32).floor() as i32).collect();
+        let feet: std::collections::BTreeSet<_> = sim.sight.chart.feet().iter().map(|f| (f.at.z / dm as f32).floor() as i32).collect();
         assert!(feet.len() > 40 && rows.len() * 10 > feet.len() * 9, "spray in {} of {} rows", rows.len(), feet.len());
     }
 }

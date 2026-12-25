@@ -2,13 +2,11 @@
 //! Once too little wood is left to carry the piece, the rest tears along
 //! its fibres and leaves splinters on both sides instead of a flat cut.
 use super::*;
+use crate::bits::Bits;
 use std::cell::{Cell, RefCell};
 
 /// Wood left standing, in percent of the sound section, that still holds.
 const HINGE: usize = 9;
-
-/// A brick's cells: a word per z layer, bit x + 8y.
-pub(crate) type Bits = [u64; 8];
 
 // Planes to compare, up and down the grain.
 fn levels(step: i32) -> impl Iterator<Item = i32> {
@@ -334,19 +332,6 @@ fn grain_axis(solid: impl Fn(IVec3) -> bool, at: IVec3) -> usize {
             (centre + spans[6..].iter().sum::<usize>(), k == 1)
         })
         .unwrap_or(1)
-}
-
-/// Cells of a brick for which `wood` holds (x + 8y + 64z).
-pub(crate) fn bits_of(cells: &[MaterialId; 512], wood: &dyn Fn(MaterialId) -> bool) -> Bits {
-    let (mut last, mut is) = (cells[0], wood(cells[0]));
-    std::array::from_fn(|z| {
-        cells[64 * z..64 * (z + 1)].iter().enumerate().fold(0, |word, (i, &m)| {
-            if m != last {
-                (last, is) = (m, wood(m));
-            }
-            word | u64::from(is) << i
-        })
-    })
 }
 
 /// Cells taken out by one blow of size `bite` at `at`, travelling along

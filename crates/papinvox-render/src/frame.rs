@@ -77,6 +77,18 @@ struct Eye {
     jitter: (f32, f32),
 }
 
+impl Eye {
+    /// What grass can be in view.
+    fn view(&self) -> grass::View {
+        let [at, forward, right, up] = self.rows;
+        let (right, up) = (Vec3::from_slice(&right), Vec3::from_slice(&up));
+        // (a pixel or so wider, for the jitter)
+        let (y, x) = (at[3] * 1.01, at[3] * forward[3] * 1.01);
+        let side = |out: Vec3, tan: f32| self.forward * tan - out;
+        grass::View { eye: self.at, sides: [side(right, x), side(-right, x), side(up, y), side(-up, y)] }
+    }
+}
+
 impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, cam: &Camera, aspect: f32, s: &FrameSettings, frame: u32) {
@@ -105,8 +117,8 @@ impl Renderer {
         // (a debug view shows what was traced, as it is)
         let shaded = s.debug_mode == 0;
         let eye = self.eye(cam, aspect, s.taa && shaded, frame);
+        self.surfaces.flush(queue);
         let (key, colour, night) = key_light(s.sun_dir);
-        self.places.follow_sun(key);
         self.lights.flicker(queue, s.time);
         let [object, object_size] = self.show_highlight(device, queue, s.highlight.as_ref());
         let spread = self.daylight.spread(eye.at, s.shadows && shaded);
@@ -115,16 +127,21 @@ impl Renderer {
         let params = Params { object, object_size, key_light: colour.extend(night).to_array(), ..self.params(&eye, key, spread, s, frame) };
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
 
+        if self.lights.finish & papinvox_core::material::Finish::GLASS != 0 && self.screen.glaze(device) {
+            self.groups = None;
+        }
         let groups = self.groups(device);
         self.trace(&mut enc, queue, &groups, &eye, key, spread, s);
         if shaded {
             self.flames.prepare((device, queue, &mut enc), &self.look, &self.lights.flames, (eye.at, eye.forward), s);
-            self.reflect.run(&mut enc, &self.screen, &groups.reflect, self.flames.reflections(), self.timer.as_ref());
+            self.reflect.run(&mut enc, &self.screen, &groups.reflect, self.flames.reflections(), s.shafts, self.timer.as_ref());
             self.fx_clock = s.time;
-            self.effects.set_grass_sun(key);
-            let step = EffectsStep { eye: eye.at, dt: s.dt, time: s.time, frame, grass: s.grass };
+            let step = EffectsStep { dt: s.dt, time: s.time, frame };
             self.effects.simulate(queue, &mut enc, &groups.effects[0], step, self.timer.as_ref());
-            self.draw_effects(&mut enc, &groups, s.grass);
+            if s.grass {
+                self.grass.update(queue, &mut enc, &groups.grass[0], &eye.view());
+            }
+            self.draw_effects(&mut enc, &groups, s.grass, s.under_water > 0.0);
         }
         if eye.taa {
             self.taa.run(&mut enc, queue, eye.rows, eye.jitter, self.timer.as_ref());
@@ -132,10 +149,13 @@ impl Renderer {
             self.taa.forget();
         }
         self.present(device, queue, &mut enc, target, &groups, eye.taa, s, ui);
+        let glazed = shaded && self.lights.finish != 0 && self.finish.is_some();
         let timed = self.timer.as_mut().is_some_and(|t| {
             t.finish(&mut enc, |part| match part {
                 Timed::Trace | Timed::Blit => true,
                 Timed::Particles => shaded,
+                Timed::Glass => glazed,
+                Timed::Water => shaded && s.under_water > 0.0,
                 Timed::Taa => eye.taa,
             })
         });
@@ -167,7 +187,6 @@ impl Renderer {
         let rain = s.liquid_rain();
         let snowfall = s.snow[1].clamp(0.0, 1.0);
         let cover = s.clouds.clamp(0.0, 1.0).max(overcast(s) * 0.9);
-        let drift = s.wind * s.time;
         let wind = s.wind.normalize_or(glam::Vec2::new(0.87, 0.49));
         let sway = s.sway.clamp(0.0, 1.0);
         let detail = if eye.taa { (self.screen.size.1 as f32 / self.output_size.1 as f32).clamp(0.5, 1.0) } else { 1.0 };
@@ -194,7 +213,9 @@ impl Renderer {
             sun_dir: key.extend(s.time).to_array(),
             sky: sun.extend(cover).to_array(),
             lights: lights.dims.extend(if s.glow_lights { lights.count as i32 } else { 0 }).to_array(),
-            lights_f: [lights.cell, drift.x, drift.y, rain],
+            lights_f: [lights.cell, s.under_water, 0.0, rain],
+            cloud_frame: cloud_place(origin, Vec3::ZERO, s).extend(0.0).to_array(),
+            cloud_map: Clouds::corner(cloud_place(origin, eye.at, s), key).extend(0).extend(0).to_array(),
             lights_o: lights.origin.as_vec3().extend(if self.finish.is_some() { f32::from(lights.finish) } else { 0.0 }).to_array(),
             snow: [s.snow[0].clamp(0.0, 1.0), s.snow[2], origin.x as f32 * papinvox_core::VOXEL_M, origin.z as f32 * papinvox_core::VOXEL_M],
             sway: [0.5 * sway * (1.0 + 0.5 * rain), sway, wind.x, wind.y],
@@ -209,7 +230,7 @@ impl Renderer {
             ripple: self.ripples.window(),
             current: self.currents.places(self.grid_origin_cells),
             jitter: [eye.jitter.0, eye.jitter.1, f32::from(s.far_filter), f32::from(s.shafts)],
-            lod_head: [levels as i32, near as i32, self.surfaces.epoch as i32, self.places.epoch as i32],
+            lod_head: [levels as i32, near as i32, self.surfaces.epoch as i32, 0],
             lod_f: [HAND_OVER_PX, 0.0, detail, 0.0],
             lod,
             ..Default::default()
@@ -222,8 +243,8 @@ impl Renderer {
     fn trace(&mut self, enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, groups: &Groups, eye: &Eye, key: Vec3, spread: Spread, s: &FrameSettings) {
         let shaded = s.debug_mode == 0;
         let timer = self.timer.as_ref();
-        let light = (shaded && (s.shadows || s.shafts)).then_some((key, eye.at, s.max_steps));
-        let map_ran = self.reflect.update_map(enc, queue, &groups.reflect, light, timer);
+        let light = (shaded && (s.shadows || s.shafts)).then_some((key, eye.at));
+        let map_ran = self.sun.update(enc, queue, &groups.sun, light, timer);
         let trace = self.trace.near_glass(self.lights.finish & papinvox_core::material::Finish::GLASS != 0);
         let bodies = self.mirror.body_count;
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -231,6 +252,9 @@ impl Renderer {
             // (with the water reflections that follow a shaded view)
             timestamp_writes: timer.filter(|_| !map_ran || !shaded).map(|t| t.compute(Timed::Trace, !map_ran, !shaded)),
         });
+        if s.clouds > 0.0 || overcast(s) > 0.0 {
+            self.clouds.run(&mut cp, &groups.clouds);
+        }
         cp.set_bind_group(0, &groups.trace, &[]);
         let run = |cp: &mut wgpu::ComputePass<'_>, pipeline: &wgpu::ComputePipeline, (x, y): (u32, u32), z| {
             cp.set_pipeline(pipeline);
@@ -261,14 +285,15 @@ impl Renderer {
         }
         let pixels = self.screen.groups(8);
         run(&mut cp, trace.hit.for_scene(bodies), pixels, 1);
-        run(&mut cp, trace.leaf.for_scene(bodies), pixels, 1);
+        run(&mut cp, trace.moving.for_scene(bodies), pixels, 1);
         mark(&mut cp, SHADING);
         run(&mut cp, trace.shade.for_scene(bodies), pixels, 1);
         mark(&mut cp, SHADED);
     }
 
-    /// Particles, grass and flames, then glass and polished surfaces.
-    fn draw_effects(&mut self, enc: &mut wgpu::CommandEncoder, groups: &Groups, grass: bool) {
+    /// Particles, grass and flames, then glass and polished surfaces, and
+    /// over all that the water the eye is in (`under_water`).
+    fn draw_effects(&mut self, enc: &mut wgpu::CommandEncoder, groups: &Groups, grass: bool, under_water: bool) {
         let timer = self.timer.as_ref();
         let finish = self.finish.as_mut().zip(groups.finish.as_ref()).filter(|_| self.lights.finish != 0);
         {
@@ -283,19 +308,25 @@ impl Renderer {
                     view: &self.screen.zbuf,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
-                        store: if finish.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        store: if finish.is_some() || under_water { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: timer.filter(|_| finish.is_none()).map(|t| t.render(Timed::Particles, false, true)),
+                timestamp_writes: timer.map(|t| t.render(Timed::Particles, false, true)),
                 occlusion_query_set: None,
             });
-            self.effects.draw(&mut rp, &groups.effects[1], grass);
-            self.flames.draw(&mut rp);
+            self.effects.draw(&mut rp, &groups.effects[1]);
+            if grass {
+                self.grass.draw(&mut rp, &groups.grass[1]);
+            }
+            self.flames.draw(&mut rp, &groups.effects[1]);
             self.effects.draw_vapour(&mut rp, &groups.effects[1]);
         }
         if let Some((pass, group)) = finish {
             pass.run(enc, (&self.screen, &self.reflect.copy), [group, self.flames.reflections()], self.mirror.body_count, timer);
+        }
+        if under_water {
+            self.dive.run(enc, (&self.screen, &self.reflect.copy), (&groups.dive, self.flames.reflections()), self.mirror.body_count, timer);
         }
     }
 
@@ -347,6 +378,14 @@ impl Renderer {
     }
 }
 
+/// Where a point of the grid at `origin` is in the clouds, which drift with
+/// the wind (metres): of its place in the world, so that nothing jumps as
+/// the grid moves on.
+pub(crate) fn cloud_place(origin: IVec3, at: Vec3, s: &FrameSettings) -> Vec3 {
+    let drift = s.wind * s.time;
+    (origin.as_vec3() + at) * papinvox_core::VOXEL_M + Vec3::new(drift.x, 0.0, drift.y)
+}
+
 /// Rain and snow come with an overcast sky, 0 to 1.
 fn overcast(s: &FrameSettings) -> f32 {
     s.liquid_rain().max(s.snow[1].clamp(0.0, 1.0) * 0.68)
@@ -359,7 +398,7 @@ fn overcast(s: &FrameSettings) -> f32 {
 fn exposure(height: f32) -> f32 {
     let up = ((height + 0.05) / 0.17).clamp(0.0, 1.0);
     let lift = height.max(0.4 * up * up * (3.0 - 2.0 * up));
-    1.0 / (1.0 + 0.85 * lift)
+    1.0 / (1.0 + 0.6 * lift)
 }
 
 /// Sharpening of an image traced at `scale` of the output size and

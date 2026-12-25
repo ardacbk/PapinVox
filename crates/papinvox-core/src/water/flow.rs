@@ -8,15 +8,25 @@
 //! so none of it can overshoot. Then whole units of water move, never more
 //! than a column has: the volume stays the same to the unit.
 //!
-//! Nothing may cross more than a column in a step: where deep water runs
-//! fast, a tick is taken in two parts ([`parts`]).
+//! Nothing may cross more than a column in a step. Where deep water runs
+//! fast that takes two steps a tick, there and right beside it and nowhere
+//! else ([`Quick`]): it is a few in a hundred of a river's columns.
+//!
+//! A river is tens of thousands of columns, so the step goes over the net's
+//! own records on all cores ([`super::slab`]), one kind of thing after the
+//! other. Each writes only its own place, from what the ones before it left:
+//! a column gathers what its edges bring. The sums are of whole numbers, so
+//! nothing depends on who worked on what.
 
-use super::ground::{Ground, SKY};
-use super::net::{Edge, Net, Node, State};
-use super::PART;
+use super::ground::{Gap, Ground, SKY};
+use super::net::{Course, Edge, Link, Net, Node, State, Stay, NONE};
+use super::slab::{find, pass, pass_two, Over};
+use super::{PART, QUIET, QUIET_MS, REST, STEADY, STEADY_FOR, STEADY_MS, STIR, STIR_MS};
+use crate::crew::survey;
+use crate::fasthash::FastMap;
 use crate::physics::GRAVITY_MS2 as G;
 use crate::sim::DT;
-use crate::world::BRICK;
+use crate::world::{World, BRICK};
 use crate::VOXEL_M;
 
 /// Length of an edge, m.
@@ -27,6 +37,12 @@ const ROUGH: f32 = 0.028;
 /// What brings the last slow swaying of a pool to rest, 1/s: water that
 /// creeps is held back in proportion to its speed. Gone at 0.3 m/s.
 const EBB: f32 = 0.6;
+/// How soon a river falls back into its current where something disturbed
+/// it, 1/s: its eddies wear a wave or a wake down within some metres.
+const EVENS: f32 = 0.5;
+/// A river that stands this much higher or lower than it was made, cells,
+/// is no longer led by its bed, and up to half of that it is in full.
+const FLOOD: f32 = 16.0;
 /// How well a stream's eddies mix it sideways, as a share of its depth times
 /// its speed (0.6 of the depth times the shear speed over ground this rough).
 const MIXES: f32 = 0.05;
@@ -50,38 +66,13 @@ pub(crate) fn carried(u: f32, depth: f32, width: f32) -> f32 {
     u * (STEP / VOXEL_M) * depth * width * PART as f32
 }
 
-/// Units that change places in a step between two columns side by side that
+/// Units that change places in a tick between two columns side by side that
 /// are `deep` cells deep and run at `ua` and `ub` m/s past each other: the
 /// current drags the slack water beside it along.
-fn mixed(deep: f32, ua: f32, ub: f32, step: f32) -> i32 {
-    let share = MIXES * deep * VOXEL_M * ua.abs().max(ub.abs()) * step / (DX * DX);
+#[inline]
+fn mixed(deep: f32, ua: f32, ub: f32) -> i32 {
+    let share = MIXES * deep * VOXEL_M * ua.abs().max(ub.abs()) * STEP / (DX * DX);
     (deep * (BRICK * BRICK * PART) as f32 * share.min(0.2)) as i32
-}
-
-/// What the edges of a node bring and take, summed as whole numbers.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Flux {
-    /// Along each axis on the low and high side: flow (positive: up the
-    /// axis), its amount, and amount times speed.
-    q: [[i64; 2]; 2],
-    size: [[i64; 2]; 2],
-    m: [[i64; 2]; 2],
-    /// Water that comes in from across each axis (or from above), and its
-    /// amount times its speed along the axis.
-    pub side_q: [i64; 2],
-    pub side_m: [i64; 2],
-    /// Units of it that came down from above, what the land was made with
-    /// coming down here, and that times its speed along each axis.
-    fell: i64,
-    falls: i64,
-    falls_m: [i64; 2],
-    /// Units leaving in this step.
-    out: i64,
-    /// Its edges at the rim.
-    rims: u8,
-    /// What the edges carry and what they were made with, multiplied and
-    /// summed, and the same for all of what they were made with.
-    like: [i64; 2],
 }
 
 #[inline]
@@ -98,115 +89,175 @@ fn mean(m: i64, q: i64) -> f32 {
     }
 }
 
-impl Flux {
-    /// Speed of the water that passes the node, along an axis.
-    fn speed(&self, axis: usize) -> f32 {
-        mean(self.m[axis][0] + self.m[axis][1], self.size[axis][0] + self.size[axis][1])
-    }
+/// 0..1, and on both ends of that level.
+#[inline]
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
-    /// What an edge of node `n` carries, `q` units at speed `u`. (What falls
-    /// from a lip passes the node behind it by.)
-    fn pass(&mut self, e: &Edge, n: u32, q: i32, u: f32) {
-        let side = usize::from(e.a == n);
-        if e.falls && (q > 0) != (side == 1) {
-            return;
-        }
-        let size = i64::from(q.abs());
-        self.q[e.axis][side] += i64::from(q);
-        self.size[e.axis][side] += size;
-        self.m[e.axis][side] += size * fine(u);
-    }
+/// What the edges of a node bring and take in a tick, summed as whole
+/// numbers.
+#[derive(Clone, Copy, Default)]
+struct Flux {
+    /// Along each axis on the low and high side: flow (positive: up the
+    /// axis), its amount, and amount times speed.
+    q: [[i64; 2]; 2],
+    size: [[i64; 2]; 2],
+    m: [[i64; 2]; 2],
+    /// Its amount times the speed the river was made with there.
+    m0: [[i64; 2]; 2],
+    from_above: Shower,
+    /// Water that comes in from across each axis: units, that times its
+    /// speed along the axis, and times the one it was made with.
+    side_q: [i64; 2],
+    side_m: [i64; 2],
+    side_m0: [i64; 2],
+    /// Its edges at the rim.
+    rims: u8,
+    /// What the edges carry and what they were made with, multiplied and
+    /// summed, and the same for all of what they were made with.
+    like: [i64; 2],
+}
 
-    /// Compare what edge `e` of node `n` carries with what it was made with.
-    fn compare(&mut self, e: &Edge, n: u32) {
-        if e.q0 != 0 && !(e.falls && (e.q0 > 0) == (e.b == n)) {
-            let q0 = i64::from(e.q0);
-            self.like[0] += i64::from(e.q) * q0;
-            self.like[1] += q0 * q0;
-        }
-    }
+/// What comes into a node from above.
+#[derive(Clone, Copy, Default)]
+struct Shower {
+    /// Units that came down, and that times their speed along each axis.
+    fell: i64,
+    fell_m: [i64; 2],
+    /// The same of what the land was made with coming down here.
+    falls: i64,
+    falls_m: [i64; 2],
+}
 
-    /// How far the current a river was made with goes on here, 0..1. What
-    /// holds it up are the bends and steps of its bed that it runs through:
-    /// there is none of that for water that is dammed up or runs back. Up to
-    /// a third less than it was is still that current.
-    fn goes_on(&self) -> f32 {
-        if self.like[1] == 0 {
-            return 1.0;
-        }
-        let t = ((self.like[0] as f32 / self.like[1] as f32 - 0.3) / 0.4).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    }
-
-    /// Water that comes in from across `axis`, with speed `u` along it.
-    fn turn(&mut self, axis: usize, units: i32, u: f32) {
-        self.side_q[axis] += i64::from(units);
-        self.side_m[axis] += i64::from(units) * fine(u);
-    }
-
+impl Shower {
     /// Water landing on the node from above with this speed.
-    pub(crate) fn rain(&mut self, units: i32, vel: [f32; 2]) {
+    fn rain(&mut self, units: i32, vel: [f32; 2]) {
         self.fell += i64::from(units);
-        for (k, u) in vel.into_iter().enumerate() {
-            self.turn(k, units, u);
+        for (m, u) in self.fell_m.iter_mut().zip(vel) {
+            *m += i64::from(units) * fine(u);
         }
     }
 
-    /// The natural falls that come down on `node`, in a step of `parts`.
-    fn under(&mut self, node: &Node, parts: i32) {
+    /// The natural falls that come down on `node`.
+    fn under(&mut self, node: &Node) {
         for (_, v) in &node.feeds {
-            let units = i64::from(v.units / parts);
+            let units = i64::from(v.units);
             self.falls += units;
             for (m, u) in self.falls_m.iter_mut().zip(v.lands()) {
                 *m += units * fine(u);
             }
         }
     }
+}
 
+impl Flux {
+    /// Speed of the water that passes the node along an axis, and the one it
+    /// was made with where it does.
+    #[inline]
+    fn speed(&self, axis: usize) -> [f32; 2] {
+        let size = self.size[axis][0] + self.size[axis][1];
+        [&self.m, &self.m0].map(|m| mean(m[axis][0] + m[axis][1], size))
+    }
+
+    /// Water that comes in from across `axis`, with this speed along it.
+    #[inline]
+    fn turn(&mut self, axis: usize, units: i32, [u, u0]: [f32; 2]) {
+        self.side_q[axis] += i64::from(units);
+        self.side_m[axis] += i64::from(units) * fine(u);
+        self.side_m0[axis] += i64::from(units) * fine(u0);
+    }
+
+    /// What an edge along `axis` on one side of the node carries, `q` units
+    /// at speed `u`. (What falls from a lip passes the node behind it by.)
+    #[inline]
+    fn pass(&mut self, axis: usize, side: usize, falls: bool, q: i32, [u, u0]: [f32; 2]) {
+        if falls && (q > 0) != (side == 1) {
+            return;
+        }
+        let size = i64::from(q.abs());
+        self.q[axis][side] += i64::from(q);
+        self.size[axis][side] += size;
+        self.m[axis][side] += size * fine(u);
+        self.m0[axis][side] += size * fine(u0);
+    }
+
+    /// How far the current a river was made with goes on here, 0..1: not
+    /// where it is shut off or runs back. Up to a third less than it was is
+    /// still that current.
+    fn goes_on(&self) -> f32 {
+        if self.like[1] == 0 {
+            return 1.0;
+        }
+        ease((self.like[0] as f32 / self.like[1] as f32 - 0.3) / 0.4)
+    }
+
+    /// What runs through node `n` in the land as made.
+    fn made(net: &Net, n: u32) -> Self {
+        let mut f = Self::default();
+        for e in net.ways(n) {
+            f.pass(e.axis(), usize::from(e.a == n), e.falls, e.q0, [e.u0; 2]);
+        }
+        f
+    }
+
+    fn stream(&self) -> Stream {
+        let s = &self.from_above;
+        let pace = |m: &[[i64; 2]; 2]| [0, 1].map(|k| [0, 1].map(|side| mean(m[k][side], self.size[k][side])));
+        let turned = |m: &[i64; 2]| [0, 1].map(|k| mean(m[k], self.side_q[k]));
+        Stream {
+            through: self.q.map(|q| (q[0] + q[1]) as f32),
+            pace: pace(&self.m),
+            pace0: pace(&self.m0),
+            turned: self.side_q.map(|q| q as f32),
+            turned_u: turned(&self.side_m),
+            turned_u0: turned(&self.side_m0),
+            goes_on: self.goes_on(),
+            rain: s.fell as f32,
+            rain_u: s.fell_m.map(|m| mean(m, s.fell)),
+            falls: s.falls as f32,
+            falls_m: s.falls_m.map(|m| m as f32 / FINE),
+            fell: if s.falls == 0 { 0.0 } else { (s.fell as f32 / s.falls as f32).min(1.0) },
+            rims: self.rims,
+        }
+    }
+}
+
+/// A node's [`Flux`] as its edges find it, by the tick.
+#[derive(Clone, Copy, Default)]
+struct Stream {
+    /// Units that go through it along each axis, their speed on the low and
+    /// the high side, and the one the river was made with where they do.
+    through: [f32; 2],
+    pace: [[f32; 2]; 2],
+    pace0: [[f32; 2]; 2],
+    /// Units that come in from across each axis, and their speeds along it.
+    turned: [f32; 2],
+    turned_u: [f32; 2],
+    turned_u0: [f32; 2],
+    goes_on: f32,
+    /// Units that come from above, and their speed along each axis.
+    rain: f32,
+    rain_u: [f32; 2],
+    /// Units that natural falls bring down here, that times their speed, and
+    /// the share of them that came.
+    falls: f32,
+    falls_m: [f32; 2],
+    fell: f32,
+    rims: u8,
+}
+
+impl Stream {
     /// What the pool under a natural fall takes up of the push of the water
     /// that comes down on it, along `axis`: with that it runs on at `u`, as
     /// it was made to. Less where less comes down.
+    #[inline]
     fn soaked(&self, axis: usize, u: f32) -> f32 {
-        if self.falls == 0 {
+        if self.falls == 0.0 {
             return 0.0;
         }
-        let share = (self.fell as f32 / self.falls as f32).min(1.0);
-        share * (self.falls_m[axis] as f32 / FINE - self.falls as f32 * u)
-    }
-
-    /// What runs through node `n` in the land as made, as [`Flow::begin`]
-    /// would sum it up.
-    fn made(net: &Net, n: u32) -> Self {
-        let passing = |n: u32| {
-            let mut f = Self::default();
-            for &e in &net.nodes[n as usize].links {
-                let e = &net.edges[e as usize];
-                f.pass(e, n, e.q0, e.u0);
-            }
-            f
-        };
-        let mut f = passing(n);
-        let node = &net.nodes[n as usize];
-        for &e in &node.links {
-            let e = &net.edges[e as usize];
-            let from = e.other(n);
-            let far = &net.nodes[from as usize];
-            if e.falls || endless(far) {
-                continue;
-            }
-            let along = 1 - e.axis;
-            let (own, u) = (f.speed(along), passing(from).speed(along));
-            if (e.q0 > 0) == (e.b == n) {
-                f.turn(along, e.q0.abs(), u);
-            }
-            let deep = (node.base - node.span.floor).min(far.base - far.span.floor).max(0.0);
-            f.turn(along, mixed(deep, own, u, STEP), u);
-        }
-        for (_, v) in &node.feeds {
-            f.rain(v.units, v.lands());
-        }
-        f.under(node, 1);
-        f
+        self.fell * (self.falls_m[axis] - self.falls * u)
     }
 }
 
@@ -216,48 +267,101 @@ struct Drift {
     /// in the edge.
     inflow: f32,
     brings: f32,
+    /// What the bends and steps of a river's bed do to the speed of it on
+    /// the way here, m/s a step: they lead it from the speed it was made
+    /// with where it comes from to the one it was made with here.
+    bends: f32,
     /// The fastest of it, and how fast it comes up to a lip, m/s.
     fastest: f32,
     toward: f32,
 }
 
 impl Drift {
-    /// Along axis `k`, through the middles of the two columns: `fa` and `fb`
+    /// Along axis `k`, through the middles of the two columns: `a` and `b`
     /// are what goes through them (None: there is a fall in between), `own`
-    /// what is in the edge, `u0` the speed it was made with.
-    fn new(fa: Option<&Flux>, fb: Option<&Flux>, k: usize, own: f32, u0: f32) -> Self {
-        let mut d = Self { inflow: 0.0, brings: 0.0, fastest: 0.0, toward: 0.0 };
-        let mut add = |q: f32, v: f32| {
+    /// what is in the edge, `u0` the speed it was made with. The step is one
+    /// of `parts` of the tick.
+    #[inline]
+    fn new(a: Option<&Stream>, b: Option<&Stream>, k: usize, own: f32, u0: f32, parts: f32) -> Self {
+        let mut d = Self { inflow: 0.0, brings: 0.0, bends: 0.0, fastest: 0.0, toward: 0.0 };
+        let share = 0.5 / (own * parts);
+        let mut add = |q: f32, v: f32, v0: f32| {
             d.fastest = d.fastest.max(v.abs());
-            d.inflow += q / own;
-            d.brings += q * v / own;
+            d.inflow += q * share;
+            d.brings += q * v * share;
+            d.bends += q * (u0 - v0) * share;
         };
-        for (f, up) in [(fa, 1.0), (fb, -1.0)] {
-            let Some(f) = f else { continue };
-            let side = usize::from(up < 0.0);
-            let q = 0.5 * up * (f.q[k][0] + f.q[k][1]) as f32;
+        for (s, up, side) in [(a, 1.0, 0), (b, -1.0, 1)] {
+            let Some(s) = s else { continue };
+            let q = up * s.through[k];
             if q > 0.0 {
-                add(q, mean(f.m[k][side], f.size[k][side]));
+                add(q, s.pace[k][side], s.pace0[k][side]);
             }
-            add(0.5 * f.side_q[k] as f32, mean(f.side_m[k], f.side_q[k]));
+            add(s.turned[k], s.turned_u[k], s.turned_u0[k]);
+            // (the bed does not lead what comes from above)
+            if s.rain > 0.0 {
+                add(s.rain, s.rain_u[k], u0);
+            }
         }
-        d.brings -= [fa, fb].into_iter().flatten().map(|f| 0.5 * f.soaked(k, u0) / own).sum::<f32>();
-        for (f, up, side) in [(fa, 1.0, 0), (fb, -1.0, 1)] {
-            d.toward = f.map_or(d.toward, |f| d.toward.max(up * mean(f.m[k][side], f.size[k][side])));
+        d.brings -= [a, b].into_iter().flatten().map(|s| s.soaked(k, u0) * share).sum::<f32>();
+        for (s, up, side) in [(a, 1.0, 0), (b, -1.0, 1)] {
+            d.toward = s.map_or(d.toward, |s| d.toward.max(up * s.pace[k][side]));
         }
         d
     }
 }
 
+impl Gap {
+    #[inline]
+    fn open(&self) -> f32 {
+        if self.top >= SKY {
+            f32::INFINITY
+        } else {
+            (self.top - self.sill) as f32
+        }
+    }
+
+    /// Depth of the water in it, that stands `ha` and `hb` cells over its
+    /// sill beside it.
+    #[inline]
+    fn mean_depth(&self, ha: f32, hb: f32) -> f32 {
+        (0.5 * (ha + hb)).clamp(0.5, self.open().max(0.5))
+    }
+
+    /// Units in it, and the radius the ground holds it back by, m.
+    #[inline]
+    fn own(&self, ha: f32, hb: f32) -> f32 {
+        self.mean_depth(ha, hb) * self.width * (BRICK * PART) as f32
+    }
+
+    #[inline]
+    fn radius(&self, ha: f32, hb: f32) -> f32 {
+        (self.mean_depth(ha, hb) * VOXEL_M).max(0.004)
+    }
+}
+
+/// The cube root of a depth, to 1 part in 10 000: the same on every machine,
+/// and much sooner found than the exact one.
+#[inline]
+fn cube_root(x: f32) -> f32 {
+    // (a third of the exponent, then one step of Halley's)
+    let y = f32::from_bits(x.to_bits() / 3 + 0x2a51_19f2);
+    let cube = y * y * y;
+    y * (cube + 2.0 * x) / (2.0 * cube + x)
+}
+
 /// Speed the ground takes from water in a step, as a share of it.
+#[inline]
 fn bed(u: f32, radius: f32, step: f32) -> f32 {
-    (G * ROUGH * ROUGH * u.abs() / (radius * radius.cbrt()) + EBB / (1.0 + 100.0 * u * u)) * step
+    (G * ROUGH * ROUGH * u.abs() / (radius * cube_root(radius)) + EBB / (1.0 + 100.0 * u * u)) * step
 }
 
 /// The fastest water runs from `up` cells over a sill to `down` over it (no
 /// more energy than it came with and falls by), where it is `depth` deep.
-fn limit(up: f32, down: f32, depth: f32, d: &Drift, e: &Edge, falls: bool, held: f32) -> f32 {
-    let came = if falls { d.toward } else { d.fastest };
+/// (`hole`: [`Edge::hole`] of water that falls.)
+#[inline]
+fn limit(up: f32, down: f32, depth: f32, d: &Drift, hole: Option<f32>, held: f32) -> f32 {
+    let came = if hole.is_some() { d.toward } else { d.fastest };
     let most = (came * came + 2.0 * G * (up - down).max(0.0) * VOXEL_M).sqrt();
     if down >= 0.667 * up {
         return most;
@@ -267,83 +371,211 @@ fn limit(up: f32, down: f32, depth: f32, d: &Drift, e: &Edge, falls: bool, held:
     let over = 1.705 * (h * h.sqrt() - held).max(0.0) / VOXEL_M;
     // down a hole: at most what its head presses through it, a jet that
     // draws in to 0.6 of it (NaN: the lesser of the two is the first)
-    let through = if falls { 0.6 * (2.0 * G * h).sqrt() * e.hole } else { f32::NAN };
+    let through = hole.map_or(f32::NAN, |hole| 0.6 * (2.0 * G * h).sqrt() * hole);
     most.min(over.min(through) / depth)
 }
 
-/// Find the holes that deep water falls down, what holds the current of a
-/// river up where it is not known, and how its ledges let it over: such that water that is as it was made goes
-/// on that way, whatever is worked out and whatever is taken as it was.
-pub(crate) fn steady(net: &mut Net, ground: &mut Ground) {
-    for i in 0..net.live.len() {
-        let e = &mut net.edges[net.live[i] as usize];
-        if e.falls && e.hole.is_nan() {
-            let (a, b) = (&net.nodes[e.a as usize], &net.nodes[e.b as usize]);
-            let (up, low) = if a.level > b.level { (a, b) } else { (b, a) };
-            // (shallower water than this gets down any)
-            if up.level > e.gap.sill as f32 + 3.0 {
-                e.hole = ground.hole(low.col, e.gap.sill - 1);
-            }
-        }
-        let e = &net.edges[net.live[i] as usize];
-        if e.push.is_nan() {
-            let (push, weir, held) = support(net, e);
-            let e = &mut net.edges[net.live[i] as usize];
-            (e.push, e.weir, e.held) = (push, weir, held);
-        }
-    }
+/// Gravity in the water between two columns, held down where its waves
+/// would run too fast, and the speed of the waves, m/s. `shut`: the share of
+/// the room there that bodies take up.
+#[inline]
+fn waves(shut: f32, depth: f32) -> (f32, f32) {
+    // (they run faster where a body leaves little of the surface open)
+    let deep = depth * VOXEL_M / (1.0 - shut);
+    let g = G * (DEEP_M / deep).min(1.0);
+    (g, (g * deep).sqrt())
 }
 
-fn support(net: &Net, e: &Edge) -> (f32, f32, f32) {
+/// How a river's ledge lets it over ([`Edge::weir`], [`Edge::held`]): such
+/// that water that is as it was made goes on that way.
+fn support(net: &Net, e: &Edge) -> (f32, f32) {
     let (a, b) = (&net.nodes[e.a as usize], &net.nodes[e.b as usize]);
     let over = |n: &Node| (if n.natural() { n.base } else { n.span.lo as f32 } - e.gap.sill as f32).max(0.0);
     let (ha, hb) = (over(a), over(b));
-    let (up, down) = (ha.max(hb), ha.min(hb));
-    if up <= FILM {
-        return (0.0, 1.0, 0.0);
+    let up = ha.max(hb);
+    if up <= FILM || ha.min(hb) > 0.0 || !e.falls {
+        return (1.0, 0.0);
     }
-    let falls = down == 0.0 && e.falls;
-    let depth = up.min(e.open());
-    if falls && e.q0 == 0 {
+    if e.q0 == 0 {
         // the current goes by a corner of the ledge (as long as it stands no
         // higher there)
-        let h = (up + super::QUIET) * VOXEL_M;
-        return (0.0, 1.0, h * h.sqrt());
+        let h = (up + QUIET) * VOXEL_M;
+        return (1.0, h * h.sqrt());
     }
-    let (fa, fb) = (Flux::made(net, e.a), Flux::made(net, e.b));
-    let d = Drift::new((!falls || ha > 0.0).then_some(&fa), (!falls || hb > 0.0).then_some(&fb), e.axis, e.own(ha, hb), e.u0);
-    let most = limit(up, down, depth, &d, e, falls, 0.0);
-    if falls {
-        return (0.0, e.u0.abs() / most.max(0.01), 0.0);
-    }
-    let (g, _) = waves(a, b, up);
-    let pull = g * (ha - hb) * VOXEL_M / DX * STEP;
-    let push = e.u0 * (d.inflow + bed(e.u0, e.radius(ha, hb), STEP)) - d.brings - pull;
-    (push, (e.u0.abs() / most.max(0.01)).max(1.0), 0.0)
+    let (sa, sb) = (Flux::made(net, e.a).stream(), Flux::made(net, e.b).stream());
+    let d = Drift::new((ha > 0.0).then_some(&sa), (hb > 0.0).then_some(&sb), e.axis(), e.gap.own(ha, hb), e.u0, 1.0);
+    (e.u0.abs() / limit(up, 0.0, up.min(e.gap.open()), &d, Some(e.hole), 0.0).max(0.01), 0.0)
+}
+
+/// What a step makes of the water in an edge.
+struct Run {
+    /// Its speed at the end of the step, and the units it carries in a tick.
+    u: f32,
+    q: i32,
+    /// The speed the forces on it led to, as bodies felt it (NaN: there is
+    /// no water in it).
+    felt: f32,
+    /// The water falls from there.
+    falls: bool,
 }
 
 impl Edge {
-    fn open(&self) -> f32 {
-        if self.gap.top >= SKY {
-            f32::INFINITY
+    /// Steps it takes the tick in.
+    #[inline]
+    fn parts(&self) -> i32 {
+        1 + i32::from(self.quick)
+    }
+
+    /// Would waves and current cross more of a column than they may in a
+    /// whole tick?
+    #[inline]
+    fn fast(&self, a: &Node, b: &Node) -> bool {
+        let depth = a.level.max(b.level) - self.gap.sill as f32;
+        depth > FILM && self.u.abs() + waves(a.stay.shut.max(b.stay.shut), depth).1 > REACH * DX / STEP
+    }
+
+    /// What the fall of a river's bed adds to its speed in a step, there
+    /// where its level shows none of it: as much as the bed takes.
+    #[inline]
+    fn drive(&self, a: &Node, b: &Node, step: f32) -> f32 {
+        let sill = self.gap.sill as f32;
+        let (ha, hb) = ((a.base - sill).max(0.0), (b.base - sill).max(0.0));
+        if ha.max(hb) <= FILM {
+            return 0.0;
+        }
+        let (g, _) = waves(0.0, ha.max(hb));
+        self.u0 * bed(self.u0, self.gap.radius(ha, hb), step) - g * (ha - hb) * VOXEL_M / DX * step
+    }
+
+    /// Step it between its ends, through which goes what `sa` and `sb` tell.
+    /// `rests`: how it runs when nothing stirs it.
+    #[inline]
+    fn run(&self, a: &Node, b: &Node, [sa, sb]: [&Stream; 2], rests: &Course) -> Run {
+        let parts = self.parts() as f32;
+        let step = STEP / parts;
+        let sill = self.gap.sill as f32;
+        let (ha, hb) = ((a.level - sill).max(0.0), (b.level - sill).max(0.0));
+        let falls = a.level.min(b.level) < sill - LIP;
+        let dry = Run { u: 0.0, q: 0, felt: f32::NAN, falls };
+        if ha.max(hb) <= FILM || a.vol == 0 && b.vol == 0 {
+            return dry;
+        }
+        // Where the water rests, it keeps its current: only the difference
+        // is worked out at the rim. (Nothing goes up a fall.)
+        let rim = if falls { if ha > 0.0 { a } else { b }.endless() } else { a.endless() || b.endless() };
+        if rim && falls {
+            return Run { u: self.u0, q: self.q0, ..dry };
+        }
+        let (g, fast) = waves(a.stay.shut.max(b.stay.shut), ha.max(hb));
+        let pull = g * (ha - hb) * VOXEL_M / DX * step;
+        let grip = self.grip / parts;
+        let goes_on = |n: &Node, s: &Stream| if n.endless() { 1.0 } else { s.goes_on };
+        // How far the bed of a river leads the water that runs here: as long
+        // as it stands about as high as it was made.
+        let leads = if a.natural() && b.natural() && !falls { ease(2.0 - 2.0 / FLOOD * (a.level - a.base).abs().max((b.level - b.base).abs())) } else { 0.0 };
+        let mut d;
+        let mut u;
+        if rim {
+            // Behind the rim the river goes on for good: a wave that comes
+            // to it runs on into it and none comes back. That sets the speed
+            // by how far the level is off.
+            let head = if rests.head.is_nan() { ha - hb } else { a.level - b.level - rests.head };
+            // (each of several such ways out of a column sees what the
+            // others let out)
+            let rims = if a.endless() { sb } else { sa }.rims.max(1) - 1;
+            let ways = 1.0 + f32::from(rims) * fast * step / DX;
+            u = (rests.u + head * VOXEL_M * g / (fast.max(0.01) * ways) + grip * self.haul) / (1.0 + grip);
+            d = Drift::new(None, None, 0, 1.0, 0.0, parts);
         } else {
-            (self.gap.top - self.gap.sill) as f32
+            let own = self.gap.own(ha, hb);
+            d = Drift::new((!falls || ha > 0.0).then_some(sa), (!falls || hb > 0.0).then_some(sb), self.axis(), own, self.u0, parts);
+            let bed = bed(self.u, self.gap.radius(ha, hb), step);
+            // (and what keeps a current up does so where there is one)
+            let goes = if leads > 0.0 { leads * goes_on(a, sa).min(goes_on(b, sb)) } else { 0.0 };
+            let evens = if a.runs || b.runs { goes * EVENS * step } else { 0.0 };
+            let drive = if goes > 0.0 { goes * self.drive(a, b, step) } else { 0.0 };
+            d.bends *= leads;
+            u = (self.u + d.brings + d.bends + pull + drive + evens * self.u0 + grip * self.haul) / (1.0 + d.inflow + bed + evens + grip);
+        }
+        d.fastest = d.fastest.max(self.u.abs()).max(leads * self.u0.abs());
+        let felt = u;
+        let (up, down) = if u > 0.0 { (ha, hb) } else { (hb, ha) };
+        let depth = up.min(self.gap.open());
+        if up <= FILM || (if u > 0.0 { a } else { b }).vol == 0 {
+            return dry;
+        }
+        let mut most = self.weir * limit(up, down, depth, &d, falls.then_some(self.hole), self.held) + d.bends.abs();
+        if self.grip > 0.0 {
+            // (a body may drive it faster)
+            most = most.max(self.haul.abs());
+        }
+        if most.is_finite() {
+            u = u.clamp(-most, most);
+        }
+        u = u.clamp(-FASTEST, FASTEST);
+        Run { u, q: carried(u, depth, self.gap.width) as i32, felt, falls }
+    }
+}
+
+impl Node {
+    /// It stands as it was made to.
+    pub(crate) fn at_base(&self) -> bool {
+        self.natural() && self.stay == Stay::NONE && (self.level - self.base).abs() < QUIET
+    }
+
+    /// Does this water at rest feel the water `near` it, that runs `off` m/s
+    /// faster or slower than it did and stands `up` cells higher or lower
+    /// (NaN: as high as it did not)?
+    fn feels(&self, near: &Node, off: f32, up: f32) -> bool {
+        if self.endless() {
+            let up = if up.is_nan() { near.level - self.level } else { up.abs() };
+            near.vol > 0 && (off > STIR_MS || up > STIR)
+        } else {
+            self.vol > 0 && (off > STIR_MS || (self.level - self.lain).abs() > STIR)
         }
     }
+}
 
-    /// Depth of the water in it, that stands `ha` and `hb` cells over its
-    /// sill beside it.
-    fn mean_depth(&self, ha: f32, hb: f32) -> f32 {
-        (0.5 * (ha + hb)).clamp(0.5, self.open().max(0.5))
+/// What has to be stepped twice in this tick: the edges that are too fast
+/// for one step, all others at their ends, and the nodes those join.
+#[derive(Default)]
+struct Quick {
+    edges: Vec<u32>,
+    nodes: Vec<u32>,
+}
+
+/// What an edge brings one of its ends in the second half of a step: which
+/// edge, which end, and units.
+type Later = (u32, usize, i32);
+
+impl Quick {
+    fn round(net: &mut Net, fast: &[u32]) -> Self {
+        fn once(mut of: Vec<u32>) -> Vec<u32> {
+            of.sort_unstable();
+            of.dedup();
+            of
+        }
+        let ends = |net: &Net, of: &[u32]| once(of.iter().map(|&e| &net.edges[e as usize]).flat_map(|e| [e.a, e.b]).collect());
+        let live =
+            |net: &Net, n: u32| net.nodes[n as usize].links.iter().map(|l| l.edge() as u32).filter(|&e| net.edges[e as usize].live()).collect::<Vec<_>>();
+        let edges = once(ends(net, fast).into_iter().flat_map(|n| live(net, n)).collect());
+        edges.iter().for_each(|&e| net.edges[e as usize].quick = true);
+        Self { nodes: ends(net, &edges), edges }
     }
 
-    /// Units in it, and the radius the ground holds it back by, m.
-    fn own(&self, ha: f32, hb: f32) -> f32 {
-        self.mean_depth(ha, hb) * self.gap.width * (BRICK * PART) as f32
-    }
-
-    fn radius(&self, ha: f32, hb: f32) -> f32 {
-        (self.mean_depth(ha, hb) * VOXEL_M).max(0.004)
+    /// What goes through an edge in a whole step comes to a node that takes
+    /// two in both of them. (All of it in the first would heap the water up
+    /// where a current runs in and draw it down where it runs out, and so
+    /// drive it on, as hard as down a steep hill.)
+    fn halve(&self, nodes: &[Node], edges: &[Edge], gives: &mut [[i32; 2]]) -> Vec<Later> {
+        let mut later = vec![];
+        for l in self.nodes.iter().flat_map(|&n| &nodes[n as usize].links).filter(|l| !edges[l.edge()].quick) {
+            let units = &mut gives[l.edge()][l.end()];
+            let half = *units / 2;
+            *units -= half;
+            later.push((l.edge() as u32, l.end(), half));
+        }
+        later
     }
 }
 
@@ -355,221 +587,454 @@ pub(crate) struct Pour {
     pub depth: f32,
 }
 
-/// The parts of a step that reach beyond the net.
+/// Water that comes down on a node, units, and its speed along x and z.
+pub(crate) type Rain = (u32, i32, [f32; 2]);
+
+/// What there is to work out before the step.
+#[derive(Default)]
+struct Due {
+    /// Edges that are too fast for a whole tick.
+    fast: Vec<u32>,
+    /// Edges that water falls from, down a hole that is yet to be looked at,
+    /// and the node with that.
+    holes: Vec<(u32, u32)>,
+    /// Ledges of a river that are yet to be looked at ([`support`]).
+    ledges: Vec<u32>,
+}
+
+/// What the step works with besides the net: by node, for as long as it
+/// takes.
 #[derive(Default)]
 pub(crate) struct Flow {
-    pub flux: Vec<Flux>,
-    pub pours: Vec<Pour>,
-    /// Net units natural water gave in the step.
+    /// Speeds of what passes a node along each axis ([`Flux::speed`]).
+    speeds: Vec<[[f32; 2]; 2]>,
+    streams: Vec<Stream>,
+    /// What comes down on some, and which of them that is.
+    showers: Vec<Shower>,
+    under: Vec<u32>,
+    /// What went over the lips in the last tick.
+    pours: Vec<Pour>,
+    /// Speed of the edges that bodies have a hold on: before the tick, and
+    /// the one the forces on them led to.
+    felt: FastMap<u32, [f32; 2]>,
+    /// Net units natural water gave in it, and all that moved.
     pub nature: i64,
     pub moved: i64,
 }
 
-/// A river where nothing stirs it: it goes on as it is.
-fn endless(n: &Node) -> bool {
-    n.state == State::Rim && n.runs
-}
-
-/// Gravity in the water between two columns, held down where its waves
-/// would run too fast, and the speed of the waves, m/s.
-fn waves(a: &Node, b: &Node, depth: f32) -> (f32, f32) {
-    // (they run faster where a body leaves little of the surface open)
-    let deep = depth * VOXEL_M / (1.0 - a.stay.shut.max(b.stay.shut));
-    let g = G * (DEEP_M / deep).min(1.0);
-    (g, (g * deep).sqrt())
-}
-
-/// How many steps the next tick takes.
-pub(crate) fn parts(net: &Net) -> i32 {
-    let far = |e: &Edge| {
-        let (a, b) = (&net.nodes[e.a as usize], &net.nodes[e.b as usize]);
-        let depth = a.level.max(b.level) - e.gap.sill as f32;
-        if depth <= FILM {
-            return 0.0;
-        }
-        e.u.abs() + waves(a, b, depth).1
-    };
-    let far = net.live.iter().map(|&e| far(&net.edges[e as usize])).fold(0.0, f32::max);
-    (far * STEP / (DX * REACH)).ceil().clamp(1.0, 2.0) as i32
+/// What a tick leaves to be seen to.
+#[derive(Default)]
+pub(crate) struct Stirred {
+    /// Water at rest that feels the water beside it.
+    pub wake: Vec<u32>,
+    /// Water that has been still or steady for long enough, and how it rests.
+    pub rest: Vec<(u32, State)>,
 }
 
 impl Flow {
-    /// Sum up what the edges carried in the last step, and what lands now
-    /// (added with [`Flux::rain`] after [`Flow::begin`]). The tick is taken
-    /// in `parts` steps.
-    pub(crate) fn begin(&mut self, net: &Net, parts: i32) {
-        self.flux.resize(net.nodes.len(), Flux::default());
-        for &e in &net.live {
-            let e = &net.edges[e as usize];
-            self.flux[e.a as usize] = Flux::default();
-            self.flux[e.b as usize] = Flux::default();
-        }
-        for &n in &net.awake {
-            self.flux[n as usize] = Flux::default();
-            self.flux[n as usize].under(&net.nodes[n as usize], parts);
-        }
-        for &e in &net.live {
-            let e = &net.edges[e as usize];
-            for n in [e.a, e.b] {
-                let f = &mut self.flux[n as usize];
-                f.compare(e, n);
-                f.pass(e, n, e.q / parts, e.u);
-                f.rims += u8::from(!e.falls && endless(&net.nodes[e.other(n) as usize]));
-            }
-        }
-        // what turns the corner, and what mixes across
-        for &e in &net.live {
-            let e = &net.edges[e as usize];
-            if e.falls {
-                continue;
-            }
-            let (a, b) = (&net.nodes[e.a as usize], &net.nodes[e.b as usize]);
-            let along = 1 - e.axis;
-            let (ua, ub) = (self.flux[e.a as usize].speed(along), self.flux[e.b as usize].speed(along));
-            let deep = (a.level - a.span.floor).min(b.level - b.span.floor).max(0.0);
-            let mix = mixed(deep, ua, ub, STEP / parts as f32);
-            let q = e.q / parts;
-            for (far, n, u, q) in [(a, e.b, ua, q), (b, e.a, ub, -q)] {
-                if !endless(far) {
-                    self.flux[n as usize].turn(along, q.max(0) + mix, u);
-                }
-            }
-        }
+    pub(crate) fn pours(&self) -> &[Pour] {
+        &self.pours
     }
 
-    /// New speeds, then the water they carry: step `part` of `parts`.
-    pub(crate) fn run(&mut self, net: &mut Net, part: i32, parts: i32) {
+    /// What bodies felt of the water in edge `e` ([`Flow::felt`]).
+    pub(crate) fn felt(&self, e: u32) -> Option<[f32; 2]> {
+        self.felt.get(&e).copied().filter(|f| !f[1].is_nan())
+    }
+
+    /// One tick of the water in `net`. `rain`: what comes down on nodes,
+    /// `fed`: the ones that natural falls come down on.
+    pub(crate) fn tick(&mut self, net: &mut Net, world: &World, rain: &[Rain], fed: &[u32]) -> Stirred {
+        (self.nature, self.moved) = (0, 0);
         self.pours.clear();
-        self.nature = 0;
-        if part == 0 {
-            self.moved = 0;
+        self.felt.clear();
+        self.speeds.resize(net.nodes.len(), Default::default());
+        self.streams.resize(net.nodes.len(), Stream::default());
+        self.under.resize(net.nodes.len(), NONE);
+        let fast = Self::prepare(net, world);
+        self.shower(net, rain, fed);
+        self.steps(net, &fast);
+        for &(n, ..) in rain {
+            self.under[n as usize] = NONE;
         }
-        for &e in &net.live {
-            let (u, q, felt, falls) = self.edge(net, e, parts as f32);
-            let edge = &mut net.edges[e as usize];
-            edge.falls = falls;
-            if part == 0 {
-                (edge.was, edge.felt) = (edge.u, felt);
-            } else if edge.felt.is_nan() {
-                edge.felt = felt;
-            } else if !felt.is_nan() {
-                edge.felt += (felt - edge.felt) / (part + 1) as f32;
-            }
-            // (units of this step, until they have moved)
-            (edge.u, edge.q) = (u, q / parts);
-            let from = if q > 0 { edge.a } else { edge.b };
-            self.flux[from as usize].out += i64::from(q.abs());
+        fed.iter().for_each(|&n| self.under[n as usize] = NONE);
+        Self::stirred(net)
+    }
+
+    /// All water goes one step, and in two what is as quick as `fast`.
+    fn steps(&mut self, net: &mut Net, fast: &[u32]) {
+        let quick = Quick::round(net, fast);
+        let later = self.step(net, &quick, None);
+        if !quick.edges.is_empty() {
+            self.step(net, &quick, Some(later));
+            quick.edges.iter().for_each(|&e| net.edges[e as usize].quick = false);
         }
-        for i in 0..net.live.len() {
-            let e = net.live[i];
-            let edge = &mut net.edges[e as usize];
-            if edge.q == 0 {
-                continue;
+    }
+
+    /// Find the holes that deep water falls down and how a river's ledges
+    /// let it over, where that is not known, and the edges that are too fast.
+    fn prepare(net: &mut Net, world: &World) -> Vec<u32> {
+        let nodes = &net.nodes;
+        let due = find(Over::Busy(&net.live), &net.edges, |i, e, due: &mut Due| {
+            if !e.live() {
+                return;
             }
-            let from = if edge.q > 0 { edge.a } else { edge.b };
-            let vol = net.nodes[from as usize].vol;
-            let out = self.flux[from as usize].out;
-            if !endless(&net.nodes[from as usize]) && out > i64::from(vol) {
-                // a column runs dry: each way out gets its share
-                edge.q = (i64::from(edge.q) * i64::from(vol) / out) as i32;
+            let (a, b) = (&nodes[e.a as usize], &nodes[e.b as usize]);
+            if e.fast(a, b) {
+                due.fast.push(i as u32);
             }
-            let units = edge.q.abs();
-            self.moved += i64::from(units);
+            if e.weir.is_nan() {
+                due.ledges.push(i as u32);
+            }
+            // (shallower water than this gets down any)
+            if e.falls && e.hole.is_nan() && a.level.max(b.level) > e.gap.sill as f32 + 3.0 {
+                due.holes.push((i as u32, if a.level > b.level { e.b } else { e.a }));
+            }
+        });
+        let holes: Vec<_> = due.iter().flat_map(|d| &d.holes).map(|&(e, n)| (e, net.nodes[n as usize].col, net.edges[e as usize].gap.sill - 1)).collect();
+        let found = survey(|| Ground::new(world), &holes, |ground, &(_, c, y)| ground.hole(c, y));
+        for ((e, ..), hole) in holes.into_iter().zip(found) {
+            net.edges[e as usize].hole = hole;
         }
-        for i in 0..net.live.len() {
-            let e = net.live[i];
-            let edge = &mut net.edges[e as usize];
-            let units = edge.q.abs();
-            if units == 0 {
-                continue;
+        let ledges: Vec<u32> = due.iter().flat_map(|d| &d.ledges).copied().collect();
+        let found = survey(|| (), &ledges, |(), &e| support(net, &net.edges[e as usize]));
+        for (e, held) in ledges.into_iter().zip(found) {
+            let e = &mut net.edges[e as usize];
+            (e.weir, e.held) = held;
+        }
+        due.into_iter().flat_map(|d| d.fast).collect()
+    }
+
+    /// Sum up what comes down on the nodes.
+    fn shower(&mut self, net: &Net, rain: &[Rain], fed: &[u32]) {
+        self.showers.clear();
+        let mut on = |n: u32| {
+            let at = &mut self.under[n as usize];
+            if *at == NONE {
+                *at = self.showers.len() as u32;
+                self.showers.push(Shower::default());
             }
-            edge.q *= parts;
-            let (from, to) = if edge.q > 0 { (edge.a, edge.b) } else { (edge.b, edge.a) };
-            let (sill, speed, gap) = (edge.gap.sill as f32, edge.u, edge.gap);
-            let falls = edge.falls;
-            let giver = &mut net.nodes[from as usize];
-            let depth = (giver.level.min(gap.top as f32) - sill).max(0.0);
-            if endless(giver) {
-                if falls {
-                    // (it goes on by itself: `Water::feed`)
-                    continue;
+            *at as usize
+        };
+        let fed: Vec<_> = fed.iter().map(|&n| (on(n), n)).collect();
+        let rain: Vec<_> = rain.iter().map(|&(n, units, vel)| (on(n), units, vel)).collect();
+        fed.into_iter().for_each(|(at, n)| self.showers[at].under(&net.nodes[n as usize]));
+        rain.into_iter().for_each(|(at, units, vel)| self.showers[at].rain(units, vel));
+    }
+
+    /// Step all water, or for the second time what is `quick`, to which the
+    /// other edges still bring `rest`. Returns that, the first time.
+    fn step(&mut self, net: &mut Net, quick: &Quick, rest: Option<Vec<Later>>) -> Vec<Later> {
+        let again = rest.is_some();
+        let (at, through) = match again {
+            false => (Over::Busy(&net.busy), Over::Busy(&net.live)),
+            true => (Over::These(&quick.nodes), Over::These(&quick.edges)),
+        };
+        self.gather(at, &net.nodes, &net.edges);
+        let pouring = self.push(through, &net.nodes, &net.courses, &mut net.edges, &mut net.gives);
+        for (e, end, units) in rest.into_iter().flatten() {
+            net.gives[e as usize][end] = units;
+        }
+        Self::share(at, &net.nodes, &mut net.edges, &mut net.gives, again);
+        let later = if again { vec![] } else { quick.halve(&net.nodes, &net.edges, &mut net.gives) };
+        for e in pouring {
+            let edge = &net.edges[e as usize];
+            let giver = &net.nodes[if edge.u > 0.0 { edge.a } else { edge.b } as usize];
+            let depth = (giver.level.min(edge.gap.top as f32) - edge.gap.sill as f32).max(0.0);
+            let units = edge.q.abs() / edge.parts();
+            if units > 0 {
+                self.pours.push(Pour { edge: e, units, speed: edge.u, depth });
+            }
+        }
+        for [nature, moved] in Self::carry(at, &mut net.nodes, &net.gives, again) {
+            self.nature += nature;
+            self.moved += moved;
+        }
+        later
+    }
+
+    /// Sum up what goes through the nodes at the pace of the last step.
+    fn gather(&mut self, at: Over, nodes: &[Node], edges: &[Edge]) {
+        // (the edges of a river at rest carry on, stepped or not)
+        fn live<'a>(n: &'a Node, edges: &'a [Edge]) -> impl Iterator<Item = (Link, &'a Edge)> {
+            let runs = n.endless();
+            n.links.iter().map(|&l| (l, &edges[l.edge()])).filter(move |(_, e)| runs || e.live())
+        }
+        pass(
+            at,
+            &mut self.speeds,
+            |n, _, (): &mut ()| {
+                let node = &nodes[n];
+                node.busy().then(|| {
+                    let mut f = Flux::default();
+                    live(node, edges).for_each(|(l, e)| f.pass(e.axis(), 1 - l.end(), e.falls, e.q, [e.u, e.u0]));
+                    [f.speed(0), f.speed(1)]
+                })
+            },
+            |speed, now| *speed = now,
+        );
+        let (speeds, showers, under) = (&self.speeds, &self.showers, &self.under);
+        pass(
+            at,
+            &mut self.streams,
+            |n, _, (): &mut ()| {
+                let node = &nodes[n];
+                if !node.busy() {
+                    return None;
                 }
-                self.nature += i64::from(units);
-            } else {
-                giver.vol -= units;
+                let mut f = Flux { from_above: showers.get(under[n] as usize).copied().unwrap_or_default(), ..Default::default() };
+                for (l, e) in live(node, edges) {
+                    let (axis, side) = (e.axis(), 1 - l.end());
+                    if e.q0 != 0 && !(e.falls && (e.q0 > 0) == (side == 0)) {
+                        let q0 = i64::from(e.q0);
+                        f.like[0] += i64::from(e.q) * q0;
+                        f.like[1] += q0 * q0;
+                    }
+                    f.pass(axis, side, e.falls, e.q, [e.u, e.u0]);
+                    if e.falls {
+                        continue;
+                    }
+                    let other = e.other(n as u32) as usize;
+                    let far = &nodes[other];
+                    f.rims += u8::from(far.endless());
+                    // what turns the corner, and what mixes across
+                    let along = 1 - axis;
+                    let (own, u) = (speeds[n][along][0], speeds[other][along]);
+                    let deep = (node.level - node.span.floor).min(far.level - far.span.floor).max(0.0);
+                    let comes = if side == 0 { e.q } else { -e.q }.max(0);
+                    f.turn(along, comes + mixed(deep, own, u[0]), u);
+                }
+                Some(f.stream())
+            },
+            |stream, now| *stream = now,
+        );
+    }
+
+    /// New speeds, and what they would carry. Returns the edges that water
+    /// falls from.
+    fn push(&mut self, through: Over, nodes: &[Node], courses: &[Course], edges: &mut [Edge], gives: &mut [[i32; 2]]) -> Vec<u32> {
+        #[derive(Default)]
+        struct Noted {
+            pouring: Vec<u32>,
+            felt: Vec<(u32, [f32; 2])>,
+        }
+        let streams = &self.streams;
+        let noted = pass_two(
+            through,
+            edges,
+            gives,
+            |i, e, noted: &mut Noted| {
+                if !e.live() {
+                    return None;
+                }
+                let (a, b) = (&nodes[e.a as usize], &nodes[e.b as usize]);
+                let mut run = e.run(a, b, [&streams[e.a as usize], &streams[e.b as usize]], &courses[i]);
+                if e.grip > 0.0 {
+                    noted.felt.push((i as u32, [e.u, run.felt]));
+                }
+                let units = run.q / e.parts();
+                run.q = units * e.parts();
+                let mut gives = [-units, units];
+                if run.falls {
+                    // it flies first: only its giver has it less, and a
+                    // river goes on over its ledge by itself (`Water::feed`)
+                    let endless = if units > 0 { a } else { b }.endless();
+                    gives = if endless { [0; 2] } else { gives.map(|v| v.min(0)) };
+                    if !endless && units != 0 {
+                        noted.pouring.push(i as u32);
+                    }
+                }
+                Some((run, gives))
+            },
+            |e, g, (run, gives)| {
+                (e.u, e.q, e.falls) = (run.u, run.q, run.falls);
+                *g = gives;
+            },
+        );
+        let mut pouring = vec![];
+        for n in noted {
+            pouring.extend(n.pouring);
+            for (e, now) in n.felt {
+                // (of two steps it is the mean)
+                let felt = self.felt.entry(e).or_insert(now);
+                if now[1].is_finite() {
+                    felt[1] = if felt[1].is_nan() { now[1] } else { 0.5 * (felt[1] + now[1]) };
+                }
             }
-            let taker = &mut net.nodes[to as usize];
-            if falls {
-                self.pours.push(Pour { edge: e, units, speed, depth });
-            } else if endless(taker) {
-                self.nature -= i64::from(units);
-            } else {
-                taker.vol += units;
+        }
+        pouring
+    }
+
+    /// A column that would run dry gives each way out its share of what it
+    /// has. (In the second half of a step, of what the edges leave it that
+    /// went a whole one: that has come where it goes.)
+    fn share(at: Over, nodes: &[Node], edges: &mut [Edge], gives: &mut [[i32; 2]], again: bool) {
+        let (all, ways) = (&*gives, &*edges);
+        let short = find(at, nodes, |n, node, short: &mut Vec<(u32, i64, i64)>| {
+            if !node.busy() || node.endless() {
+                return;
+            }
+            let (mut out, mut has) = (0, i64::from(node.vol));
+            for l in &node.links {
+                let units = i64::from(all[l.edge()][l.end()].min(0));
+                if again && !ways[l.edge()].quick {
+                    has += units;
+                } else {
+                    out -= units;
+                }
+            }
+            if out > has {
+                short.push((n as u32, has, out));
+            }
+        });
+        for (n, has, out) in short.into_iter().flatten() {
+            for l in &nodes[n as usize].links {
+                let e = &mut edges[l.edge()];
+                let g = &mut gives[l.edge()];
+                let units = g[l.end()];
+                if units < 0 && (!again || e.quick) {
+                    let less = (i64::from(units) * has / out) as i32;
+                    g[l.end()] = less;
+                    if g[1 - l.end()] > 0 {
+                        g[1 - l.end()] = -less;
+                    }
+                    e.q = if l.end() == 0 { -less } else { less } * e.parts();
+                }
             }
         }
     }
 
-    /// The speed at the end of the step, the units it carries in a tick, the
-    /// speed as bodies felt it, and whether it falls from there.
-    fn edge(&self, net: &Net, e: u32, parts: f32) -> (f32, i32, f32, bool) {
-        let step = STEP / parts;
-        let edge = &net.edges[e as usize];
-        let (a, b) = (&net.nodes[edge.a as usize], &net.nodes[edge.b as usize]);
-        let sill = edge.gap.sill as f32;
-        let (ha, hb) = ((a.level - sill).max(0.0), (b.level - sill).max(0.0));
-        let falls = a.level.min(b.level) < sill - LIP;
-        if ha.max(hb) <= FILM || a.vol == 0 && b.vol == 0 {
-            return (0.0, 0, f32::NAN, falls);
+    /// The water goes where it is carried. Returns what natural water gave,
+    /// and all that went from one column to another.
+    fn carry(at: Over, nodes: &mut [Node], gives: &[[i32; 2]], again: bool) -> Vec<[i64; 2]> {
+        pass(
+            at,
+            nodes,
+            |_, node, [nature, moved]: &mut [i64; 2]| {
+                if !node.busy() {
+                    return None;
+                }
+                let mut sum = 0;
+                for l in &node.links {
+                    let units = gives[l.edge()][l.end()];
+                    sum += units;
+                    *moved += i64::from(units.max(0));
+                }
+                if node.endless() {
+                    *nature -= i64::from(sum);
+                    return None;
+                }
+                let vol = node.vol + sum;
+                Some((vol, node.basin().surface(vol)))
+            },
+            |node, (vol, level)| {
+                node.still = (level - node.level).abs() < 0.1 * QUIET && (node.still || !again);
+                (node.vol, node.level) = (vol, level);
+            },
+        )
+    }
+
+    /// Find what woke and what came to rest.
+    fn stirred(net: &mut Net) -> Stirred {
+        let (nodes, edges, courses) = (&net.nodes, &net.edges, &net.courses);
+        let wake = find(Over::Busy(&net.live), edges, |i, e, wake: &mut Vec<u32>| {
+            // (at a fall the air is between them)
+            if e.at_rim() && !e.falls {
+                let (a, b) = (&nodes[e.a as usize], &nodes[e.b as usize]);
+                let (far, near, n) = if a.awake() { (b, a, e.b) } else { (a, b, e.a) };
+                let rests = &courses[i];
+                if far.feels(near, (e.u - rests.u).abs(), a.level - b.level - rests.head) {
+                    wake.push(n);
+                }
+            }
+        });
+        let rest = pass(
+            Over::Busy(&net.busy),
+            &mut net.nodes,
+            |n, node, rest: &mut Vec<(u32, State)>| {
+                if !node.awake() {
+                    return None;
+                }
+                let ways = || node.links.iter().map(|&l| (l, &edges[l.edge()]));
+                let at_base = node.at_base();
+                let calm = node.still && (at_base || !node.runs) && ways().all(|(_, e)| (e.u - e.u0).abs() < QUIET_MS);
+                let calm = if calm { node.calm.saturating_add(1) } else { 0 };
+                // (a ledge goes on being looked after: its water is on the way)
+                let steady = node.natural()
+                    && (node.level - node.lain).abs() < STEADY
+                    && ways().all(|(l, e)| (e.u - courses[l.edge()].since).abs() < STEADY_MS && !(e.falls && e.q != 0 && (e.q > 0) == (l.end() == 0)));
+                let steady = if steady { node.steady.saturating_add(1) } else { 0 };
+                if node.top() == node.shown {
+                    if calm >= REST {
+                        rest.push((n as u32, if at_base { State::Rim } else { State::Still }));
+                    } else if steady >= STEADY_FOR {
+                        rest.push((n as u32, State::Steady));
+                    }
+                }
+                Some((calm, steady, if steady == 0 { node.level } else { node.lain }))
+            },
+            |node, now| (node.calm, node.steady, node.lain) = now,
+        );
+        pass(
+            Over::Busy(&net.live),
+            &mut net.courses,
+            |i, course, (): &mut ()| Some(edges[i].u).filter(|u| (u - course.since).abs() >= STEADY_MS),
+            |course, u| course.since = u,
+        );
+        Stirred { wake: wake.concat(), rest: rest.concat() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material::ids::{STONE, WATER};
+    use crate::sim::{Command, Sim};
+    use crate::world::EditShape;
+    use glam::IVec3;
+
+    /// A trough of 40 by 3 columns, a third of it filled 20 cells deep and
+    /// the rest 2.
+    fn trough() -> Sim {
+        let mut world = World::with_chunks(IVec3::new(11, 2, 2));
+        world.fill_box(IVec3::ZERO, IVec3::new(336, 40, 40), STONE);
+        world.fill_box(IVec3::new(8, 8, 8), IVec3::new(328, 40, 32), crate::world::AIR);
+        let mut sim = Sim::new(world);
+        for (op_id, from, to, deep) in [(1, 8, 112, 20), (2, 112, 328, 2)] {
+            let shape = EditShape::Box { min: IVec3::new(from, 8, 8), max: IVec3::new(to, 8 + deep, 32) };
+            sim.submit(Command::Edit { op_id, shape, material: WATER });
         }
-        // Where the water is as it was made, it keeps its current: only the
-        // difference is worked out at the rim. (Nothing goes up a fall.)
-        let rim = if falls { endless(if ha > 0.0 { a } else { b }) } else { endless(a) || endless(b) };
-        if rim && falls {
-            return (edge.u0, edge.q0, f32::NAN, true);
+        sim.step();
+        sim
+    }
+
+    /// A step in two halves takes the water as far as a whole one, where it
+    /// is deep and where a column has little to give, and where only some of
+    /// it goes in halves.
+    #[test]
+    fn two_half_steps_are_one_step() {
+        let run = |halves: &dyn Fn(i32) -> bool| {
+            let mut sim = trough();
+            let water = &mut *sim.water;
+            for _ in 0..40 {
+                let net = &water.net;
+                let some: Vec<u32> = (0..net.edges.len() as u32)
+                    .filter(|&e| net.edges[e as usize].live() && halves(net.nodes[net.edges[e as usize].a as usize].col.0))
+                    .collect();
+                water.flow.steps(&mut water.net, &some);
+            }
+            let mut along = [0; 42];
+            water.net.awake(|_, n| Some((n.col.0, n.vol))).into_iter().for_each(|(x, vol)| along[x as usize] += i64::from(vol));
+            along
+        };
+        let whole = run(&|_| false);
+        let all: i64 = whole.iter().sum();
+        let started = |x: i32| if x < 14 { 20 } else { 2 } * 3 * 64 * i64::from(PART);
+        let moved: i64 = whole.iter().zip(1..).map(|(v, x)| (v - started(x)).abs()).sum();
+        assert!(moved > all / 4, "{moved} of {all} units went anywhere");
+        for (what, halves) in [("all", run(&|_| true)), ("from 1.2 to 2 m", run(&|x| (12..20).contains(&x))), ("here and there", run(&|x| x % 7 == 0))] {
+            assert_eq!(all, halves.iter().sum::<i64>(), "{what}");
+            let apart: i64 = whole.iter().zip(&halves).map(|(a, b)| (a - b).abs()).sum();
+            assert!(apart < moved / 20, "{what}: {apart} of {moved} units are elsewhere");
         }
-        let open = edge.open();
-        let (g, fast) = waves(a, b, ha.max(hb));
-        let pull = g * (ha - hb) * VOXEL_M / DX * step;
-        let grip = edge.grip / parts;
-        let bed = bed(edge.u, edge.radius(ha, hb), step);
-        let goes_on = |n: &Node, k: u32| if endless(n) { 1.0 } else { self.flux[k as usize].goes_on() };
-        let push = if edge.push == 0.0 { 0.0 } else { edge.push / parts * goes_on(a, edge.a).min(goes_on(b, edge.b)) };
-        let mut d;
-        let mut u;
-        if rim {
-            // Behind the rim the river goes on for good: a wave that comes
-            // to it runs on into it and none comes back. That sets the speed
-            // by how far the level is off.
-            let both = a.natural() && b.natural();
-            let head = if both { (a.level - a.base) - (b.level - b.base) } else { ha - hb };
-            // (each of several such ways out of a column sees what the
-            // others let out)
-            let rims = self.flux[if endless(a) { edge.b } else { edge.a } as usize].rims.max(1) - 1;
-            let ways = 1.0 + f32::from(rims) * fast * step / DX;
-            u = (edge.u0 + head * VOXEL_M * g / (fast.max(0.01) * ways) + grip * edge.haul) / (1.0 + grip);
-            d = Drift::new(None, None, edge.axis, 1.0, 0.0);
-            d.fastest = edge.u0.abs();
-        } else {
-            let (fa, fb) = (&self.flux[edge.a as usize], &self.flux[edge.b as usize]);
-            d = Drift::new((!falls || ha > 0.0).then_some(fa), (!falls || hb > 0.0).then_some(fb), edge.axis, edge.own(ha, hb), edge.u0);
-            u = (edge.u + d.brings + pull + push + grip * edge.haul) / (1.0 + d.inflow + bed + grip);
-        }
-        d.fastest = d.fastest.max(edge.u.abs());
-        let felt = u;
-        let (up, down) = if u > 0.0 { (ha, hb) } else { (hb, ha) };
-        let depth = up.min(open);
-        if up <= FILM || (if u > 0.0 { a } else { b }).vol == 0 {
-            return (0.0, 0, f32::NAN, falls);
-        }
-        let mut most = edge.weir * limit(up, down, depth, &d, edge, falls, edge.held) + push.abs();
-        if edge.grip > 0.0 {
-            // (a body may drive it faster)
-            most = most.max(edge.haul.abs());
-        }
-        if most.is_finite() {
-            u = u.clamp(-most, most);
-        }
-        u = u.clamp(-FASTEST, FASTEST);
-        (u, carried(u, depth, edge.gap.width) as i32, felt, falls)
     }
 }

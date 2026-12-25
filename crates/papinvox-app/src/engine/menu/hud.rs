@@ -37,7 +37,7 @@ impl Engine {
             let (gap, col) = self
                 .brush_pulse
                 .and_then(|(tick, dig)| {
-                    let elapsed = self.sim.tick.saturating_sub(tick);
+                    let elapsed = self.clock().saturating_sub(tick);
                     (elapsed < 7).then(|| (3 - elapsed as i32 / 2, if dig { GOLD } else { MINT }))
                 })
                 .unwrap_or((0, LIGHT));
@@ -54,7 +54,7 @@ impl Engine {
             let brush = (id, self.controls.brush, self.controls.cube_brush);
             let changed = self.menu.last_brush.replace(brush).is_none_or(|old| old != brush);
             if self.menu.last_tool.replace(tool) != Some(tool) || changed {
-                self.menu.hint_until = self.sim.tick + 200;
+                self.menu.hint_until = self.clock() + 200;
             }
             if self.aboard() {
                 self.helm(&mut c, sw, sh);
@@ -72,7 +72,7 @@ impl Engine {
                 }
                 if tool == Tool::Modules {
                     if let Some(b) = &self.builder {
-                        b.hud(self, &mut c, sw, floor, self.sim.tick < self.menu.hint_until);
+                        b.hud(self, &mut c, sw, floor, self.clock() < self.menu.hint_until);
                     }
                 } else {
                     self.implement(&mut c, sw, floor);
@@ -178,7 +178,7 @@ impl Engine {
             c.cube(x + 4, y + 4, 6, t.icon);
             c.bold(x + width - 5 - Ui::label_width(text, true), y + 7, 1, text, if t.short { CORAL } else { LIGHT });
             let Some(&(change, at)) = self.field.moved.get(i) else { continue };
-            let age = self.sim.tick.saturating_sub(at) as f32 / TALLY_TICKS as f32;
+            let age = self.clock().saturating_sub(at) as f32 / TALLY_TICKS as f32;
             if change == 0 || at == 0 || age >= 1. {
                 continue;
             }
@@ -220,7 +220,7 @@ impl Engine {
     fn implement(&self, c: &mut Canvas, sw: i32, sh: i32) {
         let tool = self.menu.tool;
         let active = tool.uses_material();
-        let more = self.hud_keys || self.sim.tick < self.menu.hint_until;
+        let more = self.hud_keys || self.clock() < self.menu.hint_until;
         let spec = match tool {
             Tool::Sculpt => format!("{:.0} cm", self.sculpt_radius() as f32 * papinvox_core::VOXEL_M * 100.),
             Tool::Earth | Tool::Trail | Tool::Level | Tool::Shovel => format!("{} cm", self.field.radius_dm * 10),

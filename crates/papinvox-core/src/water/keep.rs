@@ -4,10 +4,13 @@
 
 use super::fall::{Lip, Run, Veil, View};
 use super::ground::{Gap, Span};
-use super::net::{Edge, Node, Once, State, Stay};
-use super::{Drop, Held, Sheet, Water};
+use super::net::{Course, Edge, Node, Once, State, Stay};
+use super::{Drop, Held, Hit, Sheet, Water};
 use crate::fasthash::FastMap;
+use crate::physics::WaterForce;
 use crate::save::{In, Out, R};
+use crate::world::{Patch, PreparedPatches, BRICK};
+use glam::IVec3;
 
 const BAD: &str = "corrupt water in save";
 
@@ -26,8 +29,9 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
             o.f32(v);
         }
         o.u8(n.state as u8);
-        o.u8(u8::from(n.fresh) | u8::from(n.stirred) << 1);
-        o.u16(n.calm);
+        o.u8(u8::from(n.fresh) | u8::from(n.stirred) << 1 | u8::from(n.runs) << 2);
+        o.u8(n.calm);
+        o.u8(n.steady);
     });
     let once: Vec<_> = w.net.once.iter().collect();
     o.list(&once, |o, &(&(x, z, lo), w)| {
@@ -35,15 +39,15 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
         [w.floor, w.base].into_iter().for_each(|v| o.f32(v));
     });
     o.list(&w.net.sorted_edges(), |o, &e| {
-        let e = &w.net.edges[e as usize];
+        let (e, c) = (&w.net.edges[e as usize], &w.net.courses[e as usize]);
         o.u32(place[&e.a]);
         o.u32(place[&e.b]);
-        o.u8(e.axis as u8);
+        o.u8(e.along);
         o.u8(e.falls as u8);
         for v in [e.gap.sill, e.gap.top, e.q, e.q0] {
             o.i32(v);
         }
-        for v in [e.gap.width, e.u, e.u0, e.push, e.weir, e.held] {
+        for v in [e.gap.width, e.u, e.u0, e.weir, e.held, c.u, c.head, c.since] {
             o.f32(v);
         }
     });
@@ -70,8 +74,24 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
     o.list(&held, |o, &(&id, h)| {
         o.u64(id);
         o.vec3(h.at);
-        let nooks: Vec<_> = h.nooks.iter().collect();
-        o.list(&nooks, |o, &(&(x, y, z), &v)| [x, y, z, v].into_iter().for_each(|v| o.i32(v)));
+        let nooks: Vec<_> = h.stored().collect();
+        o.list(&nooks, |o, &(n, v)| [n.x, n.y, n.z, v].into_iter().for_each(|v| o.i32(v)));
+    });
+    // what the next tick starts with
+    let mut forces: Vec<_> = w.bodies.forces.iter().collect();
+    forces.sort_unstable_by_key(|f| f.0);
+    o.list(&forces, |o, &(&id, f)| {
+        o.u64(id);
+        put_force(o, f);
+    });
+    o.list(w.hits(), |o, h| {
+        o.u64(h.body);
+        o.ivec(h.cell);
+    });
+    o.list(w.shown.patches(), |o, p| {
+        o.ivec(p.brick);
+        p.cells.into_iter().for_each(|v| o.u64(v));
+        o.u16(p.material);
     });
 }
 
@@ -88,18 +108,21 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
             0 => State::Awake,
             1 => State::Still,
             2 => State::Rim,
+            3 => State::Steady,
             _ => return Err(BAD.into()),
         };
         let marks = i.u8()?;
-        let calm = i.u16()?;
+        let (calm, steady) = if i.format >= 22 { (i.u8()?, i.u8()?) } else { (i.u16()?.min(255) as u8, 0) };
         if hi <= lo || !(1..=256).contains(&area) || vol < 0 || made < 0 || !level.is_finite() || !floor.is_finite() {
             return Err(BAD.into());
         }
         let mut n = Node::new(col, Span { lo, hi, area, floor });
         n.stay = stay;
         n.fresh = marks & 1 != 0;
+        // (also one whose way on has since been shut)
+        n.runs = marks & 4 != 0;
         (n.vol, n.made, n.spare, n.shown, n.known) = (vol, made, spare, shown, known);
-        (n.level, n.lain, n.base, n.state, n.calm) = (level, lain, base, state, calm);
+        (n.level, n.lain, n.base, n.state, n.calm, n.steady) = (level, lain, base, state, calm, steady);
         Ok((n, marks & 2 != 0))
     })?;
     if !nodes.windows(2).all(|n| n[0].0.key() < n[1].0.key()) {
@@ -118,37 +141,28 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
         Ok((key, Once { area: i.i32()?, made: i.i32()?, spare: i.i32()?, floor: i.f32()?, base: i.f32()? }))
     })?;
     w.net.once = once.into_iter().collect();
-    for e in i.list(50, |i| {
+    for e in i.list(46, |i| {
         let node = |n: u32| at.get(n as usize).copied().ok_or(BAD);
         let (a, b) = (node(i.u32()?)?, node(i.u32()?)?);
         let axis = usize::from(i.u8()?);
         let falls = i.bool()?;
         let (sill, top, q, q0) = (i.i32()?, i.i32()?, i.i32()?, i.i32()?);
-        let (width, u, u0, push, weir, held) = (i.f32()?, i.f32()?, i.f32()?, i.f32()?, i.f32()?, i.f32()?);
+        let (width, u, u0) = (i.f32()?, i.f32()?, i.f32()?);
+        if i.format < 22 {
+            // (what held its current up, which is worked out as it runs now)
+            i.f32()?;
+        }
+        let (weir, held) = (i.f32()?, i.f32()?);
         if a == b || axis > 1 || !u.is_finite() || !u0.is_finite() {
             return Err(BAD.into());
         }
-        Ok(Edge {
-            a,
-            b,
-            axis,
-            gap: Gap { sill, top, width },
-            u,
-            q,
-            was: u,
-            felt: f32::NAN,
-            u0,
-            q0,
-            push,
-            weir,
-            held,
-            falls,
-            hole: f32::NAN,
-            grip: 0.0,
-            haul: 0.0,
-        })
+        let mut e = Edge::new(a, b, axis, Gap { sill, top, width });
+        (e.u, e.q, e.u0, e.q0) = (u, q, u0, q0);
+        (e.weir, e.held, e.falls) = (weir, held, falls);
+        let course = if i.format >= 22 { Some(Course { u: i.f32()?, head: i.f32()?, since: i.f32()? }) } else { None };
+        Ok((e, course))
     })? {
-        w.net.join(e);
+        w.net.join(e.0, e.1);
     }
     let sheets = i.list(86, |i| {
         let lip: Lip = (i.i32()?, i.i32()?, i.u8()?, i.i32()?, i.u8()? as i8);
@@ -158,14 +172,36 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
     w.air.loose = i.list(72, |i| get_sheet(i).and_then(|s| if s.path.len() < 2 { Err(BAD.into()) } else { Ok(s) }))?;
     w.air.drops = i.list(38, |i| Ok(Drop { pos: i.vec3()?, vel: i.vec3()?, units: i.i32()?, from: i.u64()?, age: i.u16()? }))?;
     w.air.sunk = i.list(12, |i| Ok((i.i32()?, i.i32()?, i.i32()?)))?.into_iter().collect();
-    for (id, at, nooks) in i.list(24, |i| Ok((i.u64()?, i.vec3()?, i.list(16, |i| Ok(((i.i32()?, i.i32()?, i.i32()?), i.i32()?)))?)))? {
-        w.held.insert(id, Held { at, nooks: nooks.into_iter().collect() });
+    for (id, at, nooks) in i.list(24, |i| Ok((i.u64()?, i.vec3()?, i.list(16, |i| Ok((IVec3::new(i.i32()?, i.i32()?, i.i32()?), i.i32()?)))?)))? {
+        w.held.insert(id, Held::of(at, nooks));
+    }
+    if i.format >= 22 {
+        w.bodies.forces = i.list(52, |i| Ok((i.u64()?, get_force(i)?)))?.into_iter().collect();
+        w.air.ends.hits = i.list(20, |i| Ok(Hit { body: i.u64()?, cell: i.ivec()? }))?;
+        w.shown = PreparedPatches::new(i.list(78, |i| {
+            let brick = i.ivec()?;
+            let mut cells = [0; BRICK as usize];
+            for v in &mut cells {
+                *v = i.u64()?;
+            }
+            Ok(Patch { brick, cells, material: i.u16()? })
+        })?);
     }
     w.bodies.recall(&w.net);
     if !w.balanced() {
         return Err(format!("the water in the save does not add up ({} and {})", w.counted(), w.total()));
     }
     Ok(w)
+}
+
+pub(crate) fn put_force(o: &mut Out, f: &WaterForce) {
+    [f.force, f.torque, f.centre].into_iter().for_each(|v| o.vec3(v));
+    [f.submerged, f.fraction].into_iter().for_each(|v| o.f32(v));
+}
+
+pub(crate) fn get_force(i: &mut In) -> R<WaterForce> {
+    let (force, torque, centre) = (i.vec3()?, i.vec3()?, i.vec3()?);
+    Ok(WaterForce { force, torque, centre, submerged: i.f32()?, fraction: i.f32()? })
 }
 
 fn put_sheet(o: &mut Out, s: &Sheet) {

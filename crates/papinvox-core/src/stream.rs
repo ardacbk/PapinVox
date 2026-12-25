@@ -2,8 +2,8 @@
 //! player and let go again far from it: the world has no edge.
 //!
 //! The box ([`GenParams::chunks`]) is generated whole when the world is
-//! made. Past it, the land of [`FarLand`] in fine cells is loaded column by
-//! column within [`LOAD_HALF_M`] of the focus ([`Command::Focus`], which the
+//! made. Past it, the land of [`FarLand`] in fine cells is loaded, a tile of
+//! columns at a time, within [`LOAD_HALF_M`] of the focus ([`Command::Focus`], which the
 //! app sends as the player moves) and around every body. A column that is
 //! again just as it was generated (no changed chunk, its water as it came
 //! in) and has no body near is let go once it is [`KEEP_HALF_M`] away.
@@ -14,21 +14,28 @@
 //! Loading is part of the simulation. Which columns come in on which tick
 //! follows from the commands and the state alone, so replays, saves and
 //! digests stay exact. Columns are generated ahead on other threads
-//! ([`Stream::prefetch`]); one that is not ready when its tick comes is
-//! generated on the spot, into the same chunks.
+//! ([`Stream::prefetch`]). Those that the focus brings in are picked
+//! `LEAD_TICKS` ahead and handed over ready (`Order`): a tick shares no
+//! lock with the threads that generate, which may be kept from the cores
+//! while they hold it, and what they are not done with has time to be made.
+//! A column that only the tick itself finds out about (a command or a body
+//! reaches it) is generated on the spot, into the same chunks.
 //!
 //! [`Command::Focus`]: crate::sim::Command::Focus
 
+use crate::crew::{discard, map, share, work, Background, Task};
 use crate::far::FarLand;
 use crate::fasthash::{FastMap, FastSet};
 use crate::gen::GenParams;
 use crate::lod::FarTerrain;
 use crate::material::{blocks_ray, ids::STONE};
 use crate::sim::Sim;
-use crate::world::{Brick, Chunk, CHUNK};
+use crate::world::{Brick, Chunk, BLOCK, CHUNK};
 use glam::{IVec2, IVec3};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The land is loaded this far from the focus each way (a square), metres
 /// (the land drawn in fine cells reaches about as far) ...
@@ -39,11 +46,18 @@ pub const KEEP_HALF_M: f32 = 32.0;
 const HEADROOM_M: f32 = 3.0;
 /// Land is loaded this far round a body, metres.
 const BODY_REACH_M: f32 = 2.0;
-/// Columns loaded for the focus in one tick at most: about 10 m of new
-/// land a second, faster than anyone runs.
-const LOADS_PER_TICK: usize = 48;
-/// Land is let go a few columns a tick (faster than it comes in).
-const UNLOADS_PER_TICK: usize = 64;
+/// Tiles loaded for the focus in one tick at most: about 10 m of new land a
+/// second, faster than anyone runs.
+const LOADS_PER_TICK: usize = 3;
+/// And that long before it comes in it is picked, for a tick waits for land
+/// that is due.
+const LEAD_TICKS: u64 = 20;
+/// Land is let go a few tiles a tick (faster than it comes in).
+const UNLOADS_PER_TICK: usize = 4;
+/// Columns in a tile, over the blocks of the world's chunks: a tile that
+/// comes in makes new blocks. A column among loaded ones would have those it
+/// shares with them copied whenever another thread still reads the world.
+const TILE: usize = (BLOCK * BLOCK) as usize;
 /// Columns kept made in a [`ColumnCache`] at most (about 56 m square:
 /// the land loaded round the player, the land drawn round the eye and what
 /// is made ahead of both).
@@ -68,45 +82,82 @@ pub struct Stream {
     /// Loaded columns with their chunk rows (from, to). A column of the box
     /// is listed only when rows above or below the box were loaded into it.
     columns: Columns,
-    /// Columns still to load for the focus, nearest last.
-    pending: Vec<(i32, i32)>,
-    /// One distance order for both the deterministic loader and prefetch.
-    offsets: Arc<[(i32, i32)]>,
+    /// Tiles still to load for the focus, nearest last.
+    pending: Vec<IVec2>,
+    /// Tiles round a focus in the order of their distance, for both the
+    /// deterministic loader and prefetch.
+    offsets: Arc<[IVec2]>,
     /// Cleared after the last clean-up until the focus moves or new land
     /// outside the keep square arrives (a body or an edit).
     check_outside: bool,
-    // Warm only the cache. The tick still chooses the actual columns
-    // after commands, body movement and changes of focus.
-    warming: Option<std::thread::JoinHandle<()>>,
+    /// What the next ticks bring in for the focus, at most one a tick.
+    orders: VecDeque<Order>,
+    /// All the columns in them.
+    coming: FastSet<(i32, i32)>,
     /// Loaded columns with a changed chunk: they stay (a chunk's revision
     /// never goes back to 0). Found again after a load.
     changed: std::collections::BTreeSet<(i32, i32)>,
-    shared: Arc<Shared>,
+    /// To the thread that generates ahead, once there is one.
+    ahead: OnceLock<Sender<Note>>,
+    /// The tile it was last sent to (see [`place`]).
+    sent: AtomicU64,
     cache: Arc<ColumnCache>,
-    /// Columns loaded, and how many of them had to be generated on the
-    /// spot (not ready from the threads ahead), for measurements.
+    /// Columns loaded, and how many of them a tick had to wait for (not
+    /// ready from the threads ahead), for measurements.
     pub loaded_count: u64,
     pub made_here: u64,
 }
 
-#[derive(Default)]
-struct Shared {
-    state: Mutex<Ahead>,
-    wake: Condvar,
+/// Columns on their way.
+struct Order {
+    /// The tick that brings them in.
+    due: u64,
+    keys: Vec<(i32, i32)>,
+    made: Task<Vec<Column>>,
 }
 
-/// What the generating threads share with the simulation.
-#[derive(Default)]
-struct Ahead {
-    /// Around where (chunk column) land is wanted next.
-    want: Option<IVec2>,
-    loaded: FastSet<(i32, i32)>,
-    running: bool,
-    quit: bool,
+/// The same, for a save.
+pub(crate) type Ordered = (u64, Vec<(i32, i32)>);
+
+/// What the thread that generates ahead is told.
+enum Note {
+    /// Around which tile land is wanted next.
+    Want(IVec2),
+    Loaded(Vec<(i32, i32)>),
+    Gone(Vec<(i32, i32)>),
 }
+
+/// A tile in one word, for [`Stream::sent`]; never [`NOWHERE`].
+fn place(tile: IVec2) -> u64 {
+    u64::from(tile.x as u32) << 32 | u64::from(tile.y as u32)
+}
+
+/// The tile of a chunk column, and that of a cell.
+fn tile_of(column: (i32, i32)) -> IVec2 {
+    IVec2::from(column).div_euclid(IVec2::splat(BLOCK))
+}
+
+fn tile_at(cell: IVec3) -> IVec2 {
+    IVec2::new(cell.x, cell.z).div_euclid(IVec2::splat(BLOCK * CHUNK))
+}
+
+/// The chunk columns of a tile that are not in the box.
+fn columns_of(tile: IVec2, home: IVec3) -> impl Iterator<Item = (i32, i32)> {
+    let all = (0..TILE as i32).map(move |i| (tile.x * BLOCK + i % BLOCK, tile.y * BLOCK + i / BLOCK));
+    all.filter(move |&(x, z)| !((0..home.x).contains(&x) && (0..home.z).contains(&z)))
+}
+
+/// No land is out here.
+const NOWHERE: u64 = u64::MAX;
 
 fn half_chunks(metres: f32) -> i32 {
     (metres / crate::VOXEL_M / CHUNK as f32).ceil() as i32
+}
+
+/// Is a chunk column so far from the focus that its land may go?
+fn beyond(focus: IVec3, (x, z): (i32, i32)) -> bool {
+    let f = focus.div_euclid(IVec3::splat(CHUNK));
+    (x - f.x).abs().max((z - f.z).abs()) > half_chunks(KEEP_HALF_M)
 }
 
 /// The rows of the far land's fine column (`cx`, `cz`) as generated, from
@@ -133,9 +184,15 @@ impl Rows {
     fn get(&self, row: usize) -> Option<&Arc<Chunk>> {
         self.chunks.get(row.saturating_sub(self.deep))?.as_ref()
     }
+
+    /// The rock that goes on for ever under row 0, unless the ground is
+    /// lower than that (the caves are not, see [`crate::caves`]).
+    fn under(&self) -> Option<&Arc<Chunk>> {
+        self.get(0).filter(|ch| ch.is_collapsed() && *ch.brick(0) == Brick::Uniform(STONE))
+    }
 }
 
-type CachedRows = Arc<std::sync::OnceLock<Arc<Rows>>>;
+type CachedRows = Arc<OnceLock<Arc<Rows>>>;
 
 /// Fine columns of the far land as generated, shared by the land loaded
 /// into the simulation ([`Stream`]) and the land drawn in fine cells round
@@ -144,40 +201,49 @@ type CachedRows = Arc<std::sync::OnceLock<Arc<Rows>>>;
 /// `CACHE_COLUMNS`.
 #[derive(Default)]
 pub struct ColumnCache {
-    map: Mutex<FastMap<(i32, i32), (CachedRows, u64)>>,
-    stamp: std::sync::atomic::AtomicU64,
+    /// In many parts, each with a lock of its own that is held for a moment.
+    shards: [Mutex<Shard>; SHARDS],
+    stamp: AtomicU64,
 }
 
+const SHARDS: usize = 32;
+
+/// Columns, and when they were last asked for.
+type Shard = FastMap<(i32, i32), (CachedRows, u64)>;
+
 impl ColumnCache {
-    fn touch(&self) -> u64 {
-        self.stamp.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    fn shard(&self, (x, z): (i32, i32)) -> std::sync::MutexGuard<'_, Shard> {
+        self.shards[(x.wrapping_mul(5) ^ z.wrapping_mul(11)) as usize % SHARDS].lock().unwrap()
     }
 
     fn contains(&self, k: (i32, i32)) -> bool {
-        self.map.lock().unwrap().get(&k).is_some_and(|(rows, _)| rows.get().is_some())
+        self.shard(k).get(&k).is_some_and(|(rows, _)| rows.get().is_some())
+    }
+
+    /// Is it made, or being made?
+    fn knows(&self, k: (i32, i32)) -> bool {
+        self.shard(k).contains_key(&k)
     }
 
     /// Column (`cx`, `cz`), made here if no one made it yet.
     fn get_or_make(&self, far: &FarLand, cx: i32, cz: i32) -> Arc<Rows> {
         // The focus, prefetch and display workers often meet at the same
-        // column. Reserve its slot before generating outside the map lock.
-        let mut map = self.map.lock().unwrap();
+        // column. Reserve its slot before generating outside the lock.
+        let mut map = self.shard((cx, cz));
         let e = map.entry((cx, cz)).or_default();
-        e.1 = self.touch();
+        e.1 = self.stamp.fetch_add(1, Relaxed);
         let rows = e.0.clone();
-        if map.len() > CACHE_COLUMNS {
-            // let the quarter used least lately go: taken out here, freed
-            // on another thread (thousands of chunks; the simulation's
-            // thread may be waiting for this lock)
+        let mut gone: Vec<CachedRows> = vec![];
+        if map.len() > CACHE_COLUMNS / SHARDS {
+            // let the quarter used least lately go
             let mut stamps: Vec<u64> = map.values().map(|e| e.1).collect();
-            let cut = CACHE_COLUMNS / 4;
-            let (_, &mut limit, _) = stamps.select_nth_unstable(cut);
+            let (_, &mut limit, _) = stamps.select_nth_unstable(CACHE_COLUMNS / SHARDS / 4);
             let old: Vec<(i32, i32)> = map.iter().filter(|e| e.1 .1 <= limit).map(|e| *e.0).collect();
-            let gone: Vec<CachedRows> = old.iter().filter_map(|k| map.remove(k)).map(|e| e.0).collect();
-            drop(map);
-            std::thread::spawn(move || drop(gone));
-        } else {
-            drop(map);
+            gone.extend(old.iter().filter_map(|k| map.remove(k)).map(|e| e.0));
+        }
+        drop(map);
+        if !gone.is_empty() {
+            discard(gone);
         }
         rows.get_or_init(|| {
             let o = IVec2::new(cx, cz) * CHUNK;
@@ -201,9 +267,13 @@ impl FarTerrain for CachedFar<'_> {
             return self.far.column(shift, cx, cz, cy);
         }
         let rows = self.cache.get_or_make(self.far, cx, cz);
-        // under row 0 (dug out land only): made here
-        let under = if cy.start < 0 { self.far.column(0, cx, cz, cy.start..cy.end.min(0)) } else { vec![] };
+        // (under row 0 there is dug out land only)
         let start = cy.start;
+        let under = match rows.under() {
+            _ if start >= 0 => vec![],
+            Some(rock) => vec![Some(rock.clone()); (cy.end.min(0) - start).max(0) as usize],
+            None => self.far.column(0, cx, cz, start..cy.end.min(0)),
+        };
         cy.map(|y| if y < 0 { under[(y - start) as usize].clone() } else { rows.get(y as usize).cloned() }).collect()
     }
 
@@ -230,9 +300,9 @@ impl Stream {
     /// The land around the landscape `p`; None for worlds without far land.
     pub fn new(p: &GenParams) -> Option<Self> {
         let far = Arc::new(FarLand::new(p)?);
-        let reach = half_chunks(LOAD_HALF_M) + 2;
-        let mut offsets: Vec<_> = (-reach..=reach).flat_map(|z| (-reach..=reach).map(move |x| (x, z))).collect();
-        offsets.sort_unstable_by_key(|&(x, z)| (x * x + z * z, z, x));
+        let r = half_chunks(LOAD_HALF_M).div_euclid(BLOCK) + 1;
+        let mut offsets: Vec<_> = (-r..=r).flat_map(|z| (-r..=r).map(move |x| IVec2::new(x, z))).collect();
+        offsets.sort_unstable_by_key(|d| (d.length_squared(), d.y, d.x));
         Some(Self {
             far,
             home: p.chunks,
@@ -241,9 +311,11 @@ impl Stream {
             pending: vec![],
             offsets: offsets.into(),
             check_outside: true,
-            warming: None,
+            orders: VecDeque::new(),
+            coming: FastSet::default(),
             changed: Default::default(),
-            shared: Arc::default(),
+            ahead: OnceLock::new(),
+            sent: AtomicU64::new(NOWHERE),
             cache: Arc::default(),
             loaded_count: 0,
             made_here: 0,
@@ -283,80 +355,61 @@ impl Stream {
         self.columns.get(&(cx, cz)).copied().or_else(|| self.in_home(cx, cz).then_some((0, self.home.y)))
     }
 
-    /// Chunk `c` as generated (one past a column's loaded rows).
-    fn generated(&self, c: IVec3) -> Arc<Chunk> {
-        if self.in_home(c.x, c.z) {
-            // under the box is rock, over it sky
-            return if c.y < 0 { Chunk::uniform(STONE) } else { Chunk::default() }.shared();
+    /// The rows `rows` of column (`cx`, `cz`) as generated: under the box is
+    /// rock, over it and over the land sky.
+    fn generated(&self, cx: i32, cz: i32, rows: std::ops::Range<i32>) -> Vec<Arc<Chunk>> {
+        let sky = || Chunk::default().shared();
+        if self.in_home(cx, cz) {
+            return rows.map(|cy| if cy < 0 { Chunk::uniform(STONE).shared() } else { sky() }).collect();
         }
-        self.far.column(0, c.x, c.z, c.y..c.y + 1).pop().flatten().unwrap_or_else(|| Chunk::default().shared())
+        let land = CachedFar { far: &self.far, cache: &self.cache }.column(0, cx, cz, rows);
+        land.into_iter().map(|ch| ch.unwrap_or_else(sky)).collect()
     }
 
-    /// The column (`cx`, `cz`), from the threads that generate ahead or made
-    /// here and now.
-    fn take(&mut self, cx: i32, cz: i32) -> Column {
-        self.shared.state.lock().unwrap().loaded.insert((cx, cz));
-        self.loaded_count += 1;
-        if !self.cache.contains((cx, cz)) {
-            self.made_here += 1;
+    /// Is the land there that tick `now` brings in?
+    pub(crate) fn ready(&mut self, now: u64) -> bool {
+        self.orders.front_mut().is_none_or(|o| o.due > now || o.made.done())
+    }
+
+    /// Pick at tick `now` what comes in [`LEAD_TICKS`] later for the focus,
+    /// the nearest first, and have it made.
+    fn order_next(&mut self, now: u64) {
+        let mut keys = Vec::new();
+        while keys.len() <= (LOADS_PER_TICK - 1) * TILE {
+            let Some(tile) = self.pending.pop() else { break };
+            keys.extend(columns_of(tile, self.home).filter(|key| !self.columns.contains_key(key) && !self.coming.contains(key)));
         }
-        make_column(&self.far, &self.cache, cx, cz)
-    }
-
-    /// Whether the land a focus at `at` (global cells) loads first is made
-    /// already: then [`Command::Focus`](crate::sim::Command::Focus) loads it
-    /// without making any on the simulation's thread.
-    pub fn made_around(&self, at: IVec3) -> bool {
-        let c = IVec2::new(at.x, at.z).div_euclid(IVec2::splat(CHUNK));
-        let r = half_chunks(LOAD_HALF_M);
-        let first = self
-            .offsets
-            .iter()
-            .filter(|&&(dx, dz)| dx.abs().max(dz.abs()) <= r)
-            .map(|&(dx, dz)| (c.x + dx, c.y + dz))
-            .filter(|&(x, z)| !self.in_home(x, z) && !self.columns.contains_key(&(x, z)))
-            .take(LOADS_PER_TICK);
-        let map = self.cache.map.lock().unwrap();
-        first.into_iter().all(|k| map.get(&k).is_some_and(|(rows, _)| rows.get().is_some()))
-    }
-
-    pub(crate) fn ready(&self) -> bool {
-        self.warming.as_ref().is_none_or(|h| h.is_finished())
-    }
-
-    fn warm_next(&mut self) {
-        let cold: Vec<_> =
-            self.pending.iter().rev().copied().filter(|k| !self.columns.contains_key(k)).take(LOADS_PER_TICK).filter(|&k| !self.cache.contains(k)).collect();
-        if cold.is_empty() {
-            return;
+        if !keys.is_empty() {
+            self.order(now + LEAD_TICKS, keys);
         }
-        let (far, cache) = (self.far.clone(), self.cache.clone());
-        // as the rest of the land made ahead: on the cores background work
-        // may use, so that the frame keeps its own
-        self.warming = Some(std::thread::spawn(move || {
-            crate::gen::as_background(crate::gen::Background::Ahead, || {
-                crate::gen::par_map_with_workers(&cold, 4, |&(x, z)| {
-                    cache.get_or_make(&far, x, z);
-                });
-            })
-        }));
+    }
+
+    /// Have these columns made for tick `due`.
+    fn order(&mut self, due: u64, keys: Vec<(i32, i32)>) {
+        let (far, cache, make) = (self.far.clone(), self.cache.clone(), keys.clone());
+        let made = Task::background(Background::Ahead, move || share(&make, |&(x, z)| make_column(&far, &cache, x, z)));
+        self.coming.extend(&keys);
+        self.orders.push_back(Order { due, keys, made });
+    }
+
+    /// The land on its way.
+    pub(crate) fn ordered(&self) -> Vec<Ordered> {
+        self.orders.iter().map(|o| (o.due, o.keys.clone())).collect()
+    }
+
+    /// Tell the thread that generates ahead, if there is one.
+    fn tell(&self, note: Note) {
+        if let Some(to) = self.ahead.get() {
+            // (it goes on as long as it can be told anything)
+            let _ = to.send(note);
+        }
     }
 
     fn set_focus(&mut self, at: IVec3) {
         self.focus = Some(at);
-        let c = IVec2::new(at.x, at.z).div_euclid(IVec2::splat(CHUNK));
-        let r = half_chunks(LOAD_HALF_M);
-        self.pending.clear();
         self.check_outside = true;
-        for &(dx, dz) in self.offsets.iter().rev() {
-            if dx.abs().max(dz.abs()) > r {
-                continue;
-            }
-            let (x, z) = (c.x + dx, c.y + dz);
-            if !self.in_home(x, z) && !self.columns.contains_key(&(x, z)) {
-                self.pending.push((x, z));
-            }
-        }
+        let c = tile_at(at);
+        self.pending = self.offsets.iter().rev().map(|&d| c + d).collect();
         self.prefetch(at);
     }
 
@@ -365,71 +418,67 @@ impl Stream {
     /// asking for it: the app calls this with where the player will soon be.
     /// It changes nothing in the simulation.
     pub fn prefetch(&self, at: IVec3) {
-        let c = IVec2::new(at.x, at.z).div_euclid(IVec2::splat(CHUNK));
-        let mut s = self.shared.state.lock().unwrap();
-        if s.want == Some(c) {
+        let c = tile_at(at);
+        if self.sent.swap(place(c), Relaxed) == place(c) {
             return;
         }
-        s.want = Some(c);
-        if !s.running {
-            s.running = true;
-            let (shared, far, cache, home) = (self.shared.clone(), self.far.clone(), self.cache.clone(), self.home);
-            let offsets = self.offsets.clone();
-            std::thread::spawn(move || crate::gen::as_background(crate::gen::Background::Ahead, || generate_ahead(&shared, &far, &cache, home, &offsets)));
-        }
-        drop(s);
-        self.shared.wake.notify_all();
+        self.ahead.get_or_init(|| {
+            let (to, notes) = channel();
+            let ahead = Ahead {
+                far: self.far.clone(),
+                cache: self.cache.clone(),
+                home: self.home,
+                offsets: self.offsets.clone(),
+                loaded: self.columns.keys().copied().collect(),
+            };
+            std::thread::spawn(move || ahead.run(&notes));
+            to
+        });
+        self.tell(Note::Want(c));
     }
 }
 
-impl Drop for Stream {
-    fn drop(&mut self) {
-        self.shared.state.lock().unwrap().quit = true;
-        self.shared.wake.notify_all();
-    }
-}
-
-/// The generating thread: the columns around the wanted place that are
+/// The thread that generates the columns around the wanted place that are
 /// neither loaded nor made, nearest first, a batch at a time on the cores
 /// that background work may use (first of all background work).
-fn generate_ahead(shared: &Shared, far: &FarLand, cache: &ColumnCache, home: IVec3, offsets: &[(i32, i32)]) {
-    let workers = crate::gen::background_cores();
-    let in_home = |x: i32, z: i32| (0..home.x).contains(&x) && (0..home.z).contains(&z);
-    // Resume at the next offset rather than rescanning the whole window.
-    let mut centre = None;
-    let mut next = 0;
-    loop {
-        let batch: Vec<(i32, i32)> = {
-            let mut s = shared.state.lock().unwrap();
+struct Ahead {
+    far: Arc<FarLand>,
+    cache: Arc<ColumnCache>,
+    home: IVec3,
+    offsets: Arc<[IVec2]>,
+    loaded: FastSet<(i32, i32)>,
+}
+
+impl Ahead {
+    fn run(mut self, notes: &Receiver<Note>) {
+        let mut centre = None;
+        // Resume at the next offset rather than rescanning the whole window.
+        let mut next = 0;
+        loop {
+            // wait where there is nothing to do
+            let idle = centre.is_none() || next == self.offsets.len();
+            let mut note = if idle { notes.recv().map_err(|_| TryRecvError::Disconnected) } else { notes.try_recv() };
             loop {
-                if s.quit {
-                    return;
+                match note {
+                    Ok(Note::Want(c)) => (centre, next) = (Some(c), if centre == Some(c) { next } else { 0 }),
+                    Ok(Note::Loaded(keys)) => self.loaded.extend(keys),
+                    Ok(Note::Gone(keys)) => keys.iter().for_each(|k| _ = self.loaded.remove(k)),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
                 }
-                if let Some(c) = s.want {
-                    if centre != Some(c) {
-                        centre = Some(c);
-                        next = 0;
-                    }
-                    let mut cols = vec![];
-                    let made = cache.map.lock().unwrap();
-                    while next < offsets.len() && cols.len() < 20 * workers {
-                        let (dx, dz) = offsets[next];
-                        next += 1;
-                        let (x, z) = (c.x + dx, c.y + dz);
-                        if !in_home(x, z) && !s.loaded.contains(&(x, z)) && !made.contains_key(&(x, z)) {
-                            cols.push((x, z));
-                        }
-                    }
-                    if !cols.is_empty() {
-                        break cols;
-                    }
-                }
-                s = shared.wake.wait(s).unwrap();
+                note = notes.try_recv();
             }
-        };
-        crate::gen::par_map_with_workers(&batch, workers, |&(x, z)| {
-            cache.get_or_make(far, x, z);
-        });
+            let Some(c) = centre else { continue };
+            let mut batch = vec![];
+            while next < self.offsets.len() && batch.len() < 5 * TILE {
+                let missing = columns_of(c + self.offsets[next], self.home).filter(|&k| !self.loaded.contains(&k) && !self.cache.knows(k));
+                batch.extend(missing);
+                next += 1;
+            }
+            if !batch.is_empty() {
+                work(Background::Ahead, || map(&batch, |&(x, z)| _ = self.cache.get_or_make(&self.far, x, z)));
+            }
+        }
     }
 }
 
@@ -440,12 +489,6 @@ impl Sim {
     pub fn set_terrain(&mut self, p: &GenParams) {
         self.water.set_river(crate::river::current(p));
         self.stream = Stream::new(p);
-        if self.stream.is_some() {
-            // room for the loaded land, so that the map does not grow (and
-            // move every chunk) while the player walks
-            let side = 2 * half_chunks(KEEP_HALF_M) as usize + 1;
-            self.world.reserve_chunks(side * side * 24);
-        }
     }
 
     pub(crate) fn set_focus(&mut self, at: IVec3) {
@@ -454,81 +497,56 @@ impl Sim {
         }
     }
 
-    /// Bring column (`cx`, `cz`) into the world, as generated.
-    fn load_column(&mut self, cx: i32, cz: i32) {
-        let Some(st) = &mut self.stream else { return };
-        let col = st.take(cx, cz);
-        self.install_column(cx, cz, col);
-    }
-
-    fn install_column(&mut self, cx: i32, cz: i32, col: Column) {
-        let st = self.stream.as_mut().unwrap();
-        let mut coords = Vec::with_capacity(col.chunks.len());
-        let end = col.floor + col.chunks.len() as i32;
-        for (cy, ch) in (col.floor..).zip(col.chunks) {
-            let c = IVec3::new(cx, cy, cz);
-            self.water.on_chunk_loaded(c);
-            self.world.chunks.insert_shared(c, ch);
-            coords.push(c);
-        }
-        st.columns.insert((cx, cz), (col.floor, end));
-        if let Some(f) = st.focus {
-            let dx = (cx - f.x.div_euclid(CHUNK)).abs();
-            let dz = (cz - f.z.div_euclid(CHUNK)).abs();
-            st.check_outside |= dx.max(dz) > half_chunks(KEEP_HALF_M);
-        }
-        self.rigid.forget_chunks(&coords);
-    }
-
-    /// Bring in several columns, in order; the ones not made ahead are made
-    /// side by side.
+    /// Bring columns into the world, as generated, in this order; the ones
+    /// not made ahead are made side by side.
     pub(crate) fn load_columns(&mut self, batch: Vec<(i32, i32)>) {
-        let Some(st) = &mut self.stream else { return };
-        let cold = batch.iter().filter(|&&key| !st.cache.contains(key)).count();
-        if cold >= 3 {
-            st.shared.state.lock().unwrap().loaded.extend(batch.iter().copied());
-            st.loaded_count += batch.len() as u64;
-            st.made_here += cold as u64;
-            let columns = crate::gen::par_map_with_workers(&batch, 4, |&(x, z)| make_column(&st.far, &st.cache, x, z));
-            for ((x, z), col) in batch.into_iter().zip(columns) {
-                self.install_column(x, z, col);
-            }
-        } else {
-            for (x, z) in batch {
-                self.load_column(x, z);
-            }
-        }
+        let Some(st) = self.stream.as_mut().filter(|_| !batch.is_empty()) else { return };
+        st.made_here += batch.iter().filter(|&&key| !st.cache.contains(key)).count() as u64;
+        let columns = share(&batch, |&(x, z)| make_column(&st.far, &st.cache, x, z));
+        self.install_columns(batch, columns);
     }
 
-    /// Put the generated rows `rows` of column (`cx`, `cz`) into the world
-    /// (next to its loaded ones).
-    fn load_rows(&mut self, cx: i32, cz: i32, rows: std::ops::Range<i32>) {
+    fn install_columns(&mut self, keys: Vec<(i32, i32)>, columns: Vec<Column>) {
         let Some(st) = &mut self.stream else { return };
-        if rows.is_empty() {
-            return;
-        }
-        let (from, to) = st.band(cx, cz).unwrap_or((rows.start, rows.start));
-        // under the far land: its rock, made together; under the box: rock;
-        // over the loaded rows (everything that grows is under their top): air
-        let made: Vec<Arc<Chunk>> = if st.in_home(cx, cz) {
-            rows.clone().map(|cy| st.generated(IVec3::new(cx, cy, cz))).collect()
-        } else if rows.start < from {
-            st.far.column(0, cx, cz, rows.clone()).into_iter().map(|ch| ch.unwrap_or_else(|| Chunk::default().shared())).collect()
-        } else {
-            rows.clone().map(|_| Chunk::default().shared()).collect()
-        };
         let mut coords = vec![];
-        for (cy, ch) in rows.clone().zip(made) {
-            let c = IVec3::new(cx, cy, cz);
-            if self.world.chunk(c).is_some() {
-                continue;
+        for (&(cx, cz), col) in keys.iter().zip(columns) {
+            st.columns.insert((cx, cz), (col.floor, col.floor + col.chunks.len() as i32));
+            st.check_outside |= st.focus.is_some_and(|f| beyond(f, (cx, cz)));
+            for (cy, ch) in (col.floor..).zip(col.chunks) {
+                let c = IVec3::new(cx, cy, cz);
+                self.water.on_chunk_loaded(c);
+                self.world.chunks.insert_shared(c, ch);
+                coords.push(c);
             }
-            self.water.on_chunk_loaded(c);
-            self.world.insert_generated(c, ch);
-            coords.push(c);
         }
-        st.columns.insert((cx, cz), (from.min(rows.start), to.max(rows.end)));
+        st.loaded_count += keys.len() as u64;
+        st.tell(Note::Loaded(keys));
         self.rigid.forget_chunks(&coords);
+        self.fire.meet(&self.world, &coords);
+    }
+
+    /// Put rows of columns into the world next to the loaded ones, as they
+    /// were generated.
+    fn load_rows(&mut self, wanted: &[((i32, i32), std::ops::Range<i32>)]) {
+        let Some(st) = self.stream.as_mut().filter(|_| !wanted.is_empty()) else { return };
+        // (the cache may have let go of a column that is still loaded)
+        st.made_here += wanted.iter().filter(|w| !st.in_home(w.0 .0, w.0 .1) && !st.cache.contains(w.0)).count() as u64;
+        let made = share(wanted, |((cx, cz), rows)| st.generated(*cx, *cz, rows.clone()));
+        let mut coords = vec![];
+        for (((cx, cz), rows), made) in wanted.iter().zip(made) {
+            let (from, to) = st.band(*cx, *cz).unwrap_or((rows.start, rows.start));
+            for (cy, ch) in rows.clone().zip(made) {
+                let c = IVec3::new(*cx, cy, *cz);
+                if self.world.chunk(c).is_none() {
+                    self.water.on_chunk_loaded(c);
+                    self.world.insert_generated(c, ch);
+                    coords.push(c);
+                }
+            }
+            st.columns.insert((*cx, *cz), (from.min(rows.start), to.max(rows.end)));
+        }
+        self.rigid.forget_chunks(&coords);
+        self.fire.meet(&self.world, &coords);
     }
 
     /// Make sure the land from cell `lo` to `hi` (and a chunk round it) is
@@ -541,27 +559,15 @@ impl Sim {
         if (c1 - c0).max_element() > 4 * half_chunks(KEEP_HALF_M) {
             return;
         }
-        let home = st.home;
-        for cz in c0.z..=c1.z {
-            for cx in c0.x..=c1.x {
-                let Some(st) = &self.stream else { return };
-                let inside = st.in_home(cx, cz);
-                if inside && c0.y >= 0 && c1.y < home.y {
-                    continue;
-                }
-                if !inside && !st.columns.contains_key(&(cx, cz)) {
-                    self.load_column(cx, cz);
-                }
-                let Some(st) = &self.stream else { return };
-                let (from, to) = st.band(cx, cz).unwrap();
-                if c0.y < from {
-                    self.load_rows(cx, cz, c0.y..from);
-                }
-                if c1.y >= to {
-                    self.load_rows(cx, cz, to..c1.y + 1);
-                }
-            }
+        let columns: Vec<(i32, i32)> = (c0.z..=c1.z).flat_map(|z| (c0.x..=c1.x).map(move |x| (x, z))).collect();
+        self.load_columns(columns.iter().copied().filter(|k| !st.in_home(k.0, k.1) && !st.columns.contains_key(k)).collect());
+        let Some(st) = &self.stream else { return };
+        let mut short = vec![];
+        for (x, z) in columns {
+            let (from, to) = st.band(x, z).expect("it is loaded now");
+            short.extend([(c0.y..from), (to..c1.y + 1)].into_iter().filter(|rows| !rows.is_empty()).map(|rows| ((x, z), rows)));
         }
+        self.load_rows(&short);
     }
 
     /// The columns within reach of a body, past the box.
@@ -602,14 +608,12 @@ impl Sim {
                     let Some((_, to)) = st.band(x, z) else { continue };
                     // something flung out of the world does not take it along
                     if c1.y >= to && c1.y < to + 64 {
-                        short.push((x, z, to, c1.y + 1));
+                        short.push(((x, z), to..c1.y + 1));
                     }
                 }
             }
         }
-        for (x, z, from, to) in short {
-            self.load_rows(x, z, from..to);
-        }
+        self.load_rows(&short);
     }
 
     /// The land's part of a tick: the land round the bodies, some of the
@@ -623,22 +627,20 @@ impl Sim {
         let wanted: Vec<(i32, i32)> = bodies.iter().copied().filter(|k| !st.columns.contains_key(k)).collect();
         self.load_columns(wanted);
         self.ensure_body_rows();
-        // A cold cache can otherwise serialize a full tick of terrain
-        // generation on the player thread. Keep installation in focus order.
-        let st = self.stream.as_mut().unwrap();
-        if let Some(job) = st.warming.take() {
-            job.join().expect("warming terrain columns");
-        }
-        let mut batch = Vec::new();
-        while batch.len() < LOADS_PER_TICK {
-            let Some(key) = st.pending.pop() else { break };
-            if !st.columns.contains_key(&key) {
-                batch.push(key);
+        let (st, now) = (self.stream.as_mut().unwrap(), self.tick);
+        if st.orders.front().is_some_and(|o| o.due <= now) {
+            let mut order = st.orders.pop_front().unwrap();
+            if !order.made.done() {
+                st.made_here += order.keys.len() as u64;
             }
+            order.keys.iter().for_each(|key| _ = st.coming.remove(key));
+            // (a command or a body may have brought some in since)
+            let made = order.keys.into_iter().zip(order.made.wait());
+            let (keys, columns) = made.filter(|(k, _)| !st.columns.contains_key(k)).unzip();
+            self.install_columns(keys, columns);
         }
-        self.load_columns(batch);
         self.unload_far(&bodies);
-        self.stream.as_mut().unwrap().warm_next();
+        self.stream.as_mut().unwrap().order_next(now);
     }
 
     /// Let go of the columns far from the focus that are as generated.
@@ -648,36 +650,29 @@ impl Sim {
         if !st.check_outside || st.columns.len() <= st.changed.len() {
             return;
         }
-        let f = IVec2::new(f.x, f.z).div_euclid(IVec2::splat(CHUNK));
-        let keep = half_chunks(KEEP_HALF_M);
-        let far: Vec<((i32, i32), (i32, i32))> = st
-            .columns
-            .iter()
-            .filter(|(&(x, z), _)| {
-                !st.in_home(x, z) && (x - f.x).abs().max((z - f.y).abs()) > keep && bodies.binary_search(&(x, z)).is_err() && !st.changed.contains(&(x, z))
-            })
-            .map(|(&k, &v)| (k, v))
-            .collect();
+        let goes =
+            |&(&k, _): &(&(i32, i32), &(i32, i32))| beyond(f, k) && !st.in_home(k.0, k.1) && bodies.binary_search(&k).is_err() && !st.changed.contains(&k);
+        let mut far: Vec<((i32, i32), (i32, i32))> = st.columns.iter().filter(goes).map(|(&k, &v)| (k, v)).collect();
         if far.is_empty() {
-            self.stream.as_mut().unwrap().check_outside = bodies.iter().any(|&(x, z)| (x - f.x).abs().max((z - f.y).abs()) > keep);
+            self.stream.as_mut().unwrap().check_outside = bodies.iter().any(|&k| beyond(f, k));
             return;
         }
+        far.sort_by_key(|(k, _)| tile_of(*k).to_array());
         let mut gone = vec![];
-        for ((x, z), (from, to)) in far {
-            if gone.len() >= UNLOADS_PER_TICK {
+        for tile in far.chunk_by(|a, b| tile_of(a.0) == tile_of(b.0)) {
+            if gone.len() > (UNLOADS_PER_TICK - 1) * TILE {
                 break;
             }
-            let changed = (from..to).any(|y| self.world.chunk(IVec3::new(x, y, z)).is_some_and(|ch| ch.revision > 0));
-            if changed {
-                self.stream.as_mut().unwrap().changed.insert((x, z));
-                continue;
-            }
-            let pristine = (from..to).all(|y| self.water.chunk_untouched(IVec3::new(x, y, z)));
-            if pristine {
-                gone.push((x, z, from, to));
+            for &((x, z), (from, to)) in tile {
+                let mut rows = (from..to).map(|y| IVec3::new(x, y, z));
+                if rows.clone().any(|c| self.world.chunk(c).is_some_and(|ch| ch.revision > 0)) {
+                    self.stream.as_mut().unwrap().changed.insert((x, z));
+                } else if rows.all(|c| self.water.chunk_untouched(c)) {
+                    gone.push((x, z, from, to));
+                }
             }
         }
-        let (mut coords, mut freed) = (vec![], vec![]);
+        let (mut columns, mut coords, mut freed) = (vec![], vec![], vec![]);
         for (x, z, from, to) in gone {
             for y in from..to {
                 let c = IVec3::new(x, y, z);
@@ -687,30 +682,28 @@ impl Sim {
                     freed.push(ch);
                 }
             }
-            let st = self.stream.as_mut().unwrap();
-            st.columns.remove(&(x, z));
-            st.shared.state.lock().unwrap().loaded.remove(&(x, z));
+            self.stream.as_mut().unwrap().columns.remove(&(x, z));
+            columns.push((x, z));
         }
+        self.stream.as_ref().unwrap().tell(Note::Gone(columns));
         self.rigid.forget_chunks(&coords);
-        // hundreds of separately allocated bricks: freed on another thread
-        if !freed.is_empty() {
-            std::thread::spawn(move || drop(freed));
-        }
+        discard(freed);
     }
 
-    /// Take back the loaded land of a save: `focus` and the loaded columns
-    /// (their chunks must already be in the world).
-    pub(crate) fn restore_stream(&mut self, focus: Option<IVec3>, columns: Columns) {
+    /// Take back the loaded land of a save: `focus`, the loaded columns
+    /// (their chunks must already be in the world) and those on their way.
+    pub(crate) fn restore_stream(&mut self, focus: Option<IVec3>, columns: Columns, ordered: Vec<Ordered>) {
         let Some(st) = &mut self.stream else { return };
-        {
-            let mut s = st.shared.state.lock().unwrap();
-            s.loaded = columns.keys().copied().collect();
-        }
         st.columns = columns;
         st.focus = None;
         st.pending.clear();
+        st.orders.clear();
+        st.coming.clear();
         if let Some(f) = focus {
             st.set_focus(f);
+        }
+        for (due, keys) in ordered {
+            st.order(due, keys);
         }
     }
 }
@@ -720,17 +713,14 @@ impl Sim {
 pub(crate) fn regenerate(p: &GenParams, columns: &Columns, have: impl Fn(IVec3) -> bool + Sync) -> Vec<(IVec3, Arc<Chunk>)> {
     let Some(st) = Stream::new(p) else { return vec![] };
     let cols: Vec<((i32, i32), (i32, i32))> = columns.iter().map(|(&k, &v)| (k, v)).collect();
-    let parts = crate::gen::par_map(&cols, |&((x, z), (from, to))| {
+    let parts = map(&cols, |&((x, z), (from, to))| {
         let missing: Vec<i32> = (from..to).filter(|&y| !have(IVec3::new(x, y, z))).collect();
         if missing.is_empty() {
             return vec![];
         }
-        if st.in_home(x, z) {
-            return missing.into_iter().map(|y| (IVec3::new(x, y, z), st.generated(IVec3::new(x, y, z)))).collect();
-        }
         let (lo, hi) = (missing[0], missing[missing.len() - 1] + 1);
-        let made = st.far.column(0, x, z, lo..hi);
-        missing.into_iter().map(|y| (IVec3::new(x, y, z), made[(y - lo) as usize].clone().unwrap_or_else(|| Chunk::default().shared()))).collect()
+        let made = st.generated(x, z, lo..hi);
+        missing.into_iter().map(|y| (IVec3::new(x, y, z), made[(y - lo) as usize].clone())).collect()
     });
     parts.into_iter().flatten().collect()
 }
@@ -747,30 +737,58 @@ mod tests {
         GenParams { chunks: IVec3::new(40, 80, 80), ..Default::default() }
     }
 
+    /// Whole tiles come in, the nearest first, until all of the square round
+    /// the focus is there.
     #[test]
-    fn sorted_offsets_keep_the_original_tie_order() {
+    fn the_nearest_tiles_come_in_first() {
         let p = landscape();
-        let mut st = Stream::new(&p).unwrap();
-        let c = IVec2::new(-2, 7);
-        let r = half_chunks(LOAD_HALF_M);
-        st.set_focus(IVec3::new(c.x, 0, c.y) * CHUNK);
-        let mut expected = vec![];
-        for z in c.y - r..=c.y + r {
-            for x in c.x - r..=c.x + r {
-                if !st.in_home(x, z) {
-                    expected.push((x, z));
-                }
-            }
+        let mut sim = Sim::new(crate::world::World::new());
+        sim.set_terrain(&p);
+        let at = IVec3::new(-2, 0, 7) * CHUNK + 5;
+        sim.submit(Command::Focus { at });
+        let mut before = 0;
+        let mut distance = 0;
+        while !(before > 0 && sim.stream.as_ref().unwrap().orders.is_empty()) {
+            sim.step();
+            let st = sim.stream.as_ref().unwrap();
+            assert!(st.columns.len() - before <= LOADS_PER_TICK * TILE);
+            before = st.columns.len();
+            let tiles: FastSet<IVec2> = st.columns.keys().map(|&k| tile_of(k)).collect();
+            assert_eq!(tiles.iter().flat_map(|&t| columns_of(t, p.chunks)).count(), before, "whole tiles");
+            let furthest = tiles.iter().map(|&t| (t - tile_at(at)).length_squared()).max().unwrap_or(0);
+            assert!(furthest >= distance);
+            distance = furthest;
         }
-        expected.sort_unstable_by_key(|&(x, z)| ((x - c.x).pow(2) + (z - c.y).pow(2), z, x));
-        assert_eq!(st.pending.iter().rev().copied().collect::<Vec<_>>(), expected);
+        let st = sim.stream.as_ref().unwrap();
+        let (c, r) = (at.div_euclid(IVec3::splat(CHUNK)), half_chunks(LOAD_HALF_M));
+        assert!((-r..=r).all(|z| (-r..=r).all(|x| st.band(c.x + x, c.z + z).is_some())));
+    }
+
+    /// Land comes in a set time after it was picked, however long it took to
+    /// make: a tick waits only for what it brings in itself.
+    #[test]
+    fn a_tick_waits_only_for_the_land_it_brings_in() {
+        let mut sim = Sim::new(crate::world::World::new());
+        sim.set_terrain(&landscape());
+        sim.submit(Command::Focus { at: IVec3::ZERO });
+        sim.step();
+        let first = sim.stream.as_ref().unwrap().orders.front().expect("land is on its way").due;
+        assert_eq!(first, sim.tick - 1 + LEAD_TICKS);
+        while sim.tick < first {
+            let tick = sim.tick;
+            let st = sim.stream.as_mut().unwrap();
+            assert!(st.ready(tick) && st.columns.is_empty(), "tick {tick}");
+            sim.step();
+        }
+        sim.step();
+        assert!(!sim.stream.as_ref().unwrap().columns.is_empty());
     }
 
     #[test]
     fn editing_a_shared_column_preserves_its_generated_copy() {
         let mut sim = Sim::new(crate::world::World::new());
         sim.set_terrain(&landscape());
-        sim.load_column(-1, 3);
+        sim.load_columns(vec![(-1, 3)]);
         let stream = sim.stream.as_ref().unwrap();
         let (from, _) = stream.columns[&(-1, 3)];
         let chunk = IVec3::new(-1, from, 3);
@@ -801,6 +819,16 @@ mod tests {
                 _ => false,
             };
             assert!(same, "row {y}");
+        }
+        // under row 0 too, where the kept columns know the rock
+        let cache = ColumnCache::default();
+        let kept = CachedFar { far: &far, cache: &cache };
+        for (cx, cz) in [(cx, cz), (-9, 40), (-30, -30)] {
+            let (a, b) = (far.column(0, cx, cz, -4..6), kept.column(0, cx, cz, -4..6));
+            for (y, (a, b)) in a.iter().zip(&b).enumerate() {
+                let brick = |c: &Option<Arc<Chunk>>, s| c.as_ref().map(|c| c.brick(s).clone());
+                assert!((0..64).all(|s| brick(a, s) == brick(b, s)), "column {cx} {cz}, row {}", y as i32 - 4);
+            }
         }
     }
 
@@ -859,8 +887,11 @@ mod tests {
         sim.submit(Command::Edit { op_id: 1, shape: EditShape::Sphere { center: IVec3::new(out.x, ground, out.z), radius: 6.0 }, material: AIR });
         sim.submit(Command::Focus { at: out + IVec3::new(80 * RES, 0, 0) });
         run(&mut sim, 5);
+        let ordered = |sim: &Sim| sim.stream.as_ref().unwrap().ordered();
+        assert!(ordered(&sim).len() > 3, "there is land on its way");
         let bytes = crate::save::write_checkpoint(&sim, &p);
         let (mut back, _) = crate::save::read_checkpoint(&bytes).expect("loads");
+        assert_eq!(ordered(&back), ordered(&sim));
         assert_eq!(back.digest(), sim.digest(), "the same world after loading");
         run(&mut sim, 120);
         run(&mut back, 120);
@@ -886,6 +917,34 @@ mod tests {
         assert!(sim.world.is_loaded(IVec3::new(x, -20, z)));
         assert_eq!(sim.world.material(IVec3::new(x, -20, z)), AIR, "dug under it");
         assert_eq!(sim.world.material(IVec3::new(x, -30, z)), STONE, "rock under it");
+    }
+
+    /// The rock under loaded land is known since the land was made: a shaft
+    /// sunk deep into it has none made while a tick waits.
+    #[test]
+    fn a_shaft_makes_no_land_anew() {
+        let p = landscape();
+        let mut sim = Sim::new(crate::gen::test_world(&p));
+        sim.set_terrain(&p);
+        let out = IVec3::new(p.size().x + 60 * RES, 0, -50 * RES);
+        sim.submit(Command::Focus { at: out });
+        sim.step();
+        while !sim.stream.as_ref().unwrap().orders.is_empty() {
+            sim.step();
+        }
+        let st = sim.stream.as_ref().unwrap();
+        let c = out.div_euclid(IVec3::splat(CHUNK));
+        let (from, to) = st.band(c.x, c.z).unwrap();
+        assert!(from > 4, "there is rock under row {from}");
+        let made = st.made_here;
+        for y in (from - 4..to).rev() {
+            let min = IVec3::new(out.x, y * CHUNK, out.z);
+            sim.submit(Command::Edit { op_id: 1000 + y as u64, shape: EditShape::Box { min, max: min + IVec3::new(8, CHUNK, 8) }, material: AIR });
+            sim.step();
+            assert_eq!(sim.world.material(min), AIR);
+        }
+        let st = sim.stream.as_ref().unwrap();
+        assert!(st.band(c.x, c.z).unwrap().0 < from - 4 && st.made_here == made, "{} columns made", st.made_here - made);
     }
 
     /// Over the land there is sky, however high: a piece falls through it

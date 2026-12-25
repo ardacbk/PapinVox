@@ -2,17 +2,21 @@
 //! shared by the window and by offscreen rendering ([`Offscreen`]).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use papinvox_core::sim::FixedClock;
+use crate::pace::Pace;
 use papinvox_render::Renderer;
 
 use crate::autoscale::AutoScale;
 use crate::{Config, Engine, Game, LoadStep};
 
-/// Bytes of new coarse levels sent to the GPU a frame (about 2 ms of copying;
-/// all 200 MB at once held a frame up 87-148 ms).
-const LOD_UPLOAD_BYTES: usize = 8 << 20;
+/// Distant land sent to the graphics card in a frame: the near land's new
+/// window (up to 150 MB, every few seconds of running) takes most of a
+/// second, the coarse levels wait for it. Eight at once, and eight more for
+/// those, took 2 to 3 ms of the frames it went on in, on either side.
+const LAND_BYTES: usize = 3 << 20;
 
 /// Device, queue and renderer, and what keeps them in step with the engine.
 pub struct Gfx {
@@ -28,6 +32,8 @@ pub struct Gfx {
     pub vsync: bool,
     looks: Looks,
     pipelines: Option<Pipelines>,
+    /// Frames handed over that the graphics card has not finished.
+    under_way: Arc<AtomicU32>,
 }
 
 /// Where the appearance recipes come from, and when the file was last read.
@@ -210,7 +216,7 @@ impl Gfx {
         };
         renderer.reset_history();
         renderer.set_looks_enabled(&queue, looks.enabled);
-        Ok(Self { device, queue, renderer, adapter_info, format, size, vsync: config.vsync, looks, pipelines })
+        Ok(Self { device, queue, renderer, adapter_info, format, size, vsync: config.vsync, looks, pipelines, under_way: Arc::default() })
     }
 
     /// The recipe file changed: draw with it, or with a mistake in it say
@@ -242,8 +248,8 @@ impl Gfx {
         engine.gpu_info.scale_limit = scale.max;
         let gpu = self.renderer.live_pass_times(&self.device);
         engine.gpu_info.gpu_ms = gpu.map(|t| t.total() as f32);
-        // the trace grows with the traced pixels, the passes after it do not
-        let gpu = gpu.map(|t| (t.trace / 1000.0, (t.particles + t.taa + t.blit) / 1000.0));
+        // the trace and the glass grow with the traced pixels, the rest does not
+        let gpu = gpu.map(|t| ((t.trace + t.glass + t.water) / 1000.0, (t.particles + t.taa + t.blit) / 1000.0));
         // by the GPU's time also behind the pause menu (the world is still drawn)
         if engine.view.render_scale.is_none() && engine.gpu_info.auto_scale && (gpu.is_some() || !engine.paused()) {
             let cpu = now.elapsed().as_secs_f64();
@@ -294,6 +300,7 @@ impl Gfx {
         }
         if req.clear_effects {
             self.renderer.effects.clear(&self.queue);
+            self.renderer.grass.clear();
         }
         if req.reset_history {
             self.renderer.reset_history();
@@ -373,6 +380,12 @@ impl Gfx {
         ready
     }
 
+    /// Is the graphics card still at the frame before the last one drawn?
+    pub fn busy(&self) -> bool {
+        self.device.poll(wgpu::Maintain::Poll);
+        self.under_way.load(Relaxed) > 1
+    }
+
     /// Send the engine's changes to the GPU and draw one frame into `view`.
     /// `alpha`: how far the clock is between the last tick and the next.
     pub fn draw(&mut self, engine: &mut Engine, alpha: f32, frame: u32, view: &wgpu::TextureView) {
@@ -382,10 +395,22 @@ impl Gfx {
         for up in engine.take_uploads() {
             r.apply_upload_as(&self.device, &self.queue, engine.grid(), &up, change);
         }
-        // distant pixels: the coarse levels, built in the background
+        // Distant land, built in the background: new windows go up a slice a
+        // frame, the old ones drawn meanwhile. The land in fine cells round
+        // the eye goes before the coarse levels.
         engine.want_lod();
+        if engine.take_near_change() {
+            r.stage_near(&self.device, engine.near());
+        }
+        let near_ups = engine.take_near_uploads();
+        let mut near_waits = false;
+        if let Some(near) = engine.near() {
+            for up in &near_ups {
+                r.apply_near_upload(&self.device, &self.queue, near, up, change);
+            }
+            near_waits = r.upload_near(&self.queue, near, LAND_BYTES);
+        }
         let (fresh, lod_ups) = engine.take_lod_changes();
-        // new windows go up a slice a frame, the old ones drawn meanwhile
         match (fresh, engine.lod()) {
             (true, Some(lod)) => r.stage_lod(&self.device, lod),
             (true, None) => r.set_lod(&self.device, &self.queue, None),
@@ -395,21 +420,12 @@ impl Gfx {
             for (k, up) in &lod_ups {
                 r.apply_lod_upload(&self.device, &self.queue, lod, *k, up);
             }
-            r.upload_lod(&self.queue, lod, LOD_UPLOAD_BYTES);
-        }
-        // the far land in fine cells round the eye, the same way
-        if engine.take_near_change() {
-            r.stage_near(&self.device, engine.near());
-        }
-        let near_ups = engine.take_near_uploads();
-        if let Some(near) = engine.near() {
-            for up in &near_ups {
-                r.apply_near_upload(&self.device, &self.queue, near, up, change);
+            if !near_waits {
+                r.upload_lod(&self.queue, lod, LAND_BYTES);
             }
-            r.upload_near(&self.queue, near, LOD_UPLOAD_BYTES);
         }
         r.set_near_lights(engine.near());
-        r.set_currents(&self.queue, &engine.effects.chart);
+        r.set_currents(&self.queue, &engine.sim.sight.chart);
         let poses = engine.render_poses(alpha);
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);
         r.emit(&engine.effects.emitters);
@@ -418,6 +434,7 @@ impl Gfx {
         let pushers = engine.grass_pushers(engine.settings.time);
         r.set_grass_pushers(&pushers);
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
+        engine.settings.under_water = engine.sim.world.water_over(engine.camera.pos);
         r.render_frame(
             &self.device,
             &self.queue,
@@ -429,6 +446,9 @@ impl Gfx {
             Some(&engine.ui),
             Some((ripple_center, engine.settings.dt, &engine.effects.impacts)),
         );
+        self.under_way.fetch_add(1, Relaxed);
+        let done = self.under_way.clone();
+        self.queue.on_submitted_work_done(move || _ = done.fetch_sub(1, Relaxed));
         engine.effects.begin_frame();
         let info = &mut engine.gpu_info;
         info.internal_size = r.internal_size();
@@ -440,12 +460,30 @@ impl Gfx {
     }
 }
 
+/// Where the processor's time of a frame went ([`Offscreen::live_frame`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveFrame {
+    /// Seconds of simulation that came due and were dropped.
+    pub dropped_s: f64,
+    /// Seconds in which a tick was due and waited for another thread: the
+    /// water, the land, the search for loose parts, their bodies
+    /// ([`papinvox_core::sim::Wait`]).
+    pub held_s: [f64; 4],
+    /// The ticks, [`Engine::frame`] and the drawing (ms).
+    pub ticks_ms: f64,
+    pub frame_ms: f64,
+    pub draw_ms: f64,
+    /// The ticks the frame did not wait for, while the graphics card was at
+    /// the one before.
+    pub after_ms: f64,
+}
+
 /// The runtime without a window: the same frame loop drawn into a texture,
 /// for screenshots, benchmarks, scripted runs and tests on a GPU.
 pub struct Offscreen {
     pub gfx: Gfx,
     tex: wgpu::Texture,
-    clock: FixedClock,
+    pace: Pace,
     scale: AutoScale,
     last_frame: Instant,
     frame: u32,
@@ -454,7 +492,7 @@ pub struct Offscreen {
 impl Offscreen {
     /// A device and an RGBA8 sRGB target of `size` pixels.
     pub fn new(engine: &mut Engine, size: (u32, u32), config: &Config) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = papinvox_render::instance();
         let (adapter, device, queue) = Gfx::device(&instance, None, true)?;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -470,7 +508,7 @@ impl Offscreen {
         let gfx = Gfx::new(device, queue, adapter.get_info(), format, size, engine, config)?;
         let mut scale = AutoScale::new(config.render_scale);
         scale.target_s = 1.0 / f64::from(config.target_fps.max(1.0));
-        Ok(Self { gfx, tex, clock: FixedClock::default(), scale, last_frame: Instant::now(), frame: 0 })
+        Ok(Self { gfx, tex, pace: Pace::default(), scale, last_frame: Instant::now(), frame: 0 })
     }
 
     /// The frame drawn last.
@@ -481,37 +519,31 @@ impl Offscreen {
     /// Restart the frame clock (after a pause: the time in between is not
     /// simulated).
     pub fn reset_clock(&mut self) {
-        self.clock = FixedClock::default();
+        self.pace = Pace::default();
         self.last_frame = Instant::now();
     }
 
     /// Run the window's tick budget and adaptive resolution offscreen.
-    /// Enables asynchronous GPU timings for this renderer. Returns seconds
-    /// of simulation time dropped in this frame, if any.
-    pub fn live_frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G) -> f64 {
+    /// Enables asynchronous GPU timings for this renderer.
+    pub fn live_frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G) -> LiveFrame {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
-        let before = self.clock.dropped_time;
-        let alpha = crate::advance_live(&mut self.clock, engine, game, dt);
+        let (before, held) = (self.pace.dropped_s, self.pace.held_s);
+        let ms = |from: Instant| from.elapsed().as_secs_f64() * 1000.0;
+        self.pace.begin(engine, game, dt);
+        let ticks_ms = ms(now);
+        let frame = Instant::now();
         engine.frame(game, dt as f32);
+        let frame_ms = ms(frame);
+        let draw = Instant::now();
         self.gfx.adapt_scale(engine, &mut self.scale, dt, now);
-        self.present(engine, alpha);
-        self.clock.dropped_time - before
-    }
-
-    /// All ticks due by the wall clock, [`Engine::frame`], then the draw.
-    /// For stress tests with fixed image quality and synchronous ticks.
-    pub fn frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G) {
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f64();
-        self.last_frame = now;
-        let (n, alpha) = self.clock.advance(dt);
-        let n = if engine.paused() { 0 } else { n };
-        for _ in 0..n {
-            engine.step(game);
-        }
-        self.draw_frame(engine, game, alpha, dt as f32);
+        self.present(engine, self.pace.alpha);
+        let draw_ms = ms(draw);
+        let after = Instant::now();
+        self.pace.after(engine, game, || self.gfx.busy());
+        let held_s = std::array::from_fn(|k| self.pace.held_s[k] - held[k]);
+        LiveFrame { dropped_s: self.pace.dropped_s - before, held_s, ticks_ms, frame_ms, draw_ms, after_ms: ms(after) }
     }
 
     /// Render the current state after caller-paced ticks (e.g. a fixed
@@ -563,8 +595,13 @@ impl Offscreen {
     /// Write the last frame to `path` as a BMP file.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         let (w, h) = self.gfx.size;
-        std::fs::write(path, bmp(w, h, &self.read_rgba()))
+        save_bmp(path, (w, h), &self.read_rgba())
     }
+}
+
+/// Write an RGBA8 image, rows top to bottom, to `path` as a BMP file.
+pub fn save_bmp(path: impl AsRef<std::path::Path>, (w, h): (u32, u32), rgba: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bmp(w, h, rgba))
 }
 
 /// An RGBA8 image, rows top to bottom, as a 24-bit BMP file.

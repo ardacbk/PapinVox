@@ -10,16 +10,17 @@
 //! an oar gets its thrust.
 
 use super::fall::column_of;
-use super::flow::FILM;
-use super::ground::Ground;
+use super::flow::{Flow, FILM};
+use super::ground::{Column, Ground};
 use super::net::{Net, State, Stay};
-use super::{water_brick, River, PART, UNITS_PER_M3};
+use super::{River, PART, UNITS_PER_M3};
+use crate::bits::{fold, rows, Bits};
 use crate::body::VoxelBody;
 use crate::fasthash::FastMap;
 use crate::material::ids::WATER;
 use crate::physics::{WaterForce, GRAVITY_MS2 as G, WATER_DENSITY, WATER_DRAG};
 use crate::sim::DT;
-use crate::world::{World, BRICK, CHUNK};
+use crate::world::{World, BRICK};
 use crate::VOXEL_M;
 use glam::{IVec3, Mat3, Vec3};
 
@@ -32,6 +33,7 @@ const MOST_BLOCKS: usize = 6000;
 const MOST_SHUT: f32 = 0.7;
 
 /// A block of a body.
+#[derive(PartialEq)]
 struct Block {
     centre: Vec3,
     extent: Vec3,
@@ -44,7 +46,9 @@ struct Block {
 #[derive(Default)]
 struct Hull {
     revision: u64,
-    blocks: Vec<Block>,
+    tiles: Vec<Tile>,
+    /// How wide its blocks are, once that is asked.
+    width: Option<Width>,
     /// What follows is up to date while the body sleeps by still water.
     settled: bool,
     force: WaterForce,
@@ -82,21 +86,13 @@ struct Hold {
     mass: f32,
 }
 
-/// The bytes of `w` laid over one another.
-fn fold(w: u64) -> u64 {
-    let w = w | w >> 32;
-    let w = w | w >> 16;
-    (w | w >> 8) & 0xFF
-}
-
-/// Which bytes of `w` hold anything, as bits.
-fn rows(w: u64) -> u64 {
-    (0..8).fold(0, |out, y| out | u64::from(w >> (8 * y) & 0xFF != 0) << y)
-}
+/// The cells of a layer whose x, or y, has the binary digit k.
+const DIGITS: [(u32, u64, u64); 3] =
+    [(0, 0xAAAA_AAAA_AAAA_AAAA, 0xFF00_FF00_FF00_FF00), (1, 0xCCCC_CCCC_CCCC_CCCC, 0xFFFF_0000_FFFF_0000), (2, 0xF0F0_F0F0_F0F0_F0F0, 0xFFFF_FFFF_0000_0000)];
 
 /// The cells of a brick from bit x + 8 y by z: how many, the sum of their
 /// places, and what they shut along each axis, a bit a lane.
-fn weigh(bits: &[u64; 8]) -> (u32, IVec3, [u64; 3]) {
+fn weigh(bits: &Bits) -> (u32, IVec3, [u64; 3]) {
     if *bits == [u64::MAX; 8] {
         return (512, IVec3::splat(7 * 256), [u64::MAX; 3]);
     }
@@ -105,9 +101,10 @@ fn weigh(bits: &[u64; 8]) -> (u32, IVec3, [u64; 3]) {
         let all = w.count_ones();
         n += all;
         sum.z += z as i32 * all as i32;
-        for k in 1..8 {
-            sum.x += k * (w & 0x0101_0101_0101_0101 << k).count_ones() as i32;
-            sum.y += k * (w >> (8 * k) & 0xFF).count_ones() as i32;
+        // (x and y of all the cells, a binary digit at a time)
+        for (k, x, y) in DIGITS {
+            sum.x += ((w & x).count_ones() << k) as i32;
+            sum.y += ((w & y).count_ones() << k) as i32;
         }
         shut[0] |= rows(w) << (8 * z);
         shut[1] |= fold(w) << (8 * z);
@@ -116,50 +113,112 @@ fn weigh(bits: &[u64; 8]) -> (u32, IVec3, [u64; 3]) {
     (n, sum, shut)
 }
 
-fn blocks(body: &VoxelBody) -> Vec<Block> {
-    let bricks: Vec<(IVec3, [u64; 8])> = body.cells.masks().collect();
-    // in bricks
-    let mut width = 1;
-    let mut place: FastMap<IVec3, usize> = FastMap::default();
-    loop {
-        for (b, _) in &bricks {
-            let next = place.len();
-            place.entry(*b / width).or_insert(next);
-        }
-        if place.len() <= MOST_BLOCKS {
-            break;
-        }
-        place.clear();
-        width *= 2;
+/// Bricks along the side of a tile. A body is looked at by its tiles, and
+/// only those by water are felt by their blocks: a felled tree is tens of
+/// thousands of bricks, and most of them, or all, are nowhere near any.
+const TILE: i32 = 16;
+
+/// A part of a body as big as a tile.
+struct Tile {
+    /// By its place among the tiles of the body.
+    at: IVec3,
+    /// Made when it first comes near water.
+    blocks: Option<Vec<Block>>,
+}
+
+/// The tiles of a body that have cells, in order.
+fn tiles(body: &VoxelBody) -> Vec<Tile> {
+    let n = (body.cells.extent() + (TILE - 1)) / TILE;
+    let mut held = vec![false; n.element_product() as usize];
+    for at in body.cells.places().map(|b| b / TILE) {
+        held[(at.x + n.x * (at.y + n.y * at.z)) as usize] = true;
     }
-    let tiles = (width * width) as usize;
-    let mut shut = vec![0u64; place.len() * 3 * tiles];
-    let mut sums = vec![(0, Vec3::ZERO, IVec3::MAX, IVec3::MIN); place.len()];
-    for (b, bits) in &bricks {
-        let (i, within) = (place[&(*b / width)], *b % width);
-        let (n, sum, lanes) = weigh(bits);
-        let corner = *b * BRICK;
+    let place = |i: i32| IVec3::new(i % n.x, i / n.x % n.y, i / n.x / n.y);
+    (0..).zip(held).filter(|(_, held)| *held).map(|(i, _)| Tile { at: place(i), blocks: None }).collect()
+}
+
+/// How wide the blocks of a body are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Width {
+    /// In bricks: a power of two up to [`TILE`], the least that makes no
+    /// more than [`MOST_BLOCKS`] of them.
+    bricks: i32,
+    /// So many bricks have to go before less can do.
+    spare: usize,
+}
+
+impl Width {
+    fn of(body: &VoxelBody) -> Self {
+        // (cells were taken out of some)
+        if body.cells.places().len() <= MOST_BLOCKS {
+            return Self { bricks: 1, spare: usize::MAX };
+        }
+        let held: Vec<IVec3> = body.cells.masks().map(|(b, _)| b).collect();
+        let (mut width, mut spare) = (1, usize::MAX);
+        while width < TILE {
+            let n = (body.cells.extent() + (width - 1)) / width;
+            let mut seen = vec![false; n.element_product() as usize];
+            let first = |b: &&IVec3| {
+                let at = **b / width;
+                !std::mem::replace(&mut seen[(at.x + n.x * (at.y + n.y * at.z)) as usize], true)
+            };
+            let over = held.iter().filter(first).count().saturating_sub(MOST_BLOCKS);
+            if over == 0 {
+                break;
+            }
+            spare = over;
+            width *= 2;
+        }
+        Self { bricks: width, spare }
+    }
+
+    /// After so many bricks lost cells, if it is still known.
+    fn after(self, lost: usize) -> Option<Self> {
+        let spare = if self.spare == usize::MAX { self.spare } else { self.spare.checked_sub(lost).filter(|&s| s > 0)? };
+        Some(Self { spare, ..self })
+    }
+}
+
+/// The blocks, `width` bricks wide, of the tile at `tile`.
+fn blocks(body: &VoxelBody, tile: IVec3, width: i32) -> Vec<Block> {
+    struct Sum {
+        cells: u32,
+        middle: Vec3,
+        lo: IVec3,
+        hi: IVec3,
+    }
+    let (first, end) = (tile * TILE, ((tile + 1) * TILE).min(body.cells.extent()));
+    let n = TILE / width;
+    let lanes_each = (width * width) as usize;
+    let none = Sum { cells: 0, middle: Vec3::ZERO, lo: IVec3::MAX, hi: IVec3::MIN };
+    let mut sums: Vec<Sum> = (0..n * n * n).map(|_| Sum { ..none }).collect();
+    let mut shut = vec![0u64; sums.len() * 3 * lanes_each];
+    let rows = |z: i32| (first.y..end.y).map(move |y| IVec3::new(first.x, y, z));
+    for (b, bits) in (first.z..end.z).flat_map(rows).flat_map(|row| body.cells.masks_along(row, TILE)) {
+        let (at, within) = ((b - first) / width, b % width);
+        let i = (at.x + n * (at.y + n * at.z)) as usize;
+        let (cells, sum, lanes) = weigh(bits);
+        let corner = b * BRICK;
         let all = &mut sums[i];
-        all.0 += n;
-        all.1 += corner.as_vec3() * n as f32 + sum.as_vec3();
-        let along = [fold(lanes[2]), rows(lanes[2]), rows(lanes[1])];
-        all.2 = all.2.min(corner + IVec3::from(along.map(|w| w.trailing_zeros() as i32)));
-        all.3 = all.3.max(corner + IVec3::from(along.map(|w| 64 - w.leading_zeros() as i32)));
+        all.cells += cells;
+        all.middle += corner.as_vec3() * cells as f32 + sum.as_vec3();
+        let (lo, hi) = crate::bits::span(bits);
+        all.lo = all.lo.min(corner + lo);
+        all.hi = all.hi.max(corner + hi + 1);
         for (axis, lanes) in lanes.into_iter().enumerate() {
-            let tile = within[(axis + 1) % 3] + width * within[(axis + 2) % 3];
-            shut[(i * 3 + axis) * tiles + tile as usize] |= lanes;
+            let part = within[(axis + 1) % 3] + width * within[(axis + 2) % 3];
+            shut[(i * 3 + axis) * lanes_each + part as usize] |= lanes;
         }
     }
-    let face = |i: usize, axis: usize| shut[(i * 3 + axis) * tiles..][..tiles].iter().map(|w| w.count_ones()).sum::<u32>() as f32;
-    sums.iter()
-        .enumerate()
-        .map(|(i, &(n, sum, lo, hi))| Block {
-            centre: sum / n as f32 + 0.5,
-            extent: (hi - lo).as_vec3(),
-            cells: n as f32,
-            face: Vec3::new(face(i, 0), face(i, 1), face(i, 2)),
-        })
-        .collect()
+    let face = |i: usize, axis: usize| shut[(i * 3 + axis) * lanes_each..][..lanes_each].iter().map(|w| w.count_ones()).sum::<u32>() as f32;
+    let held = sums.iter().enumerate().filter(|(_, s)| s.cells > 0);
+    held.map(|(i, s)| Block {
+        centre: s.middle / s.cells as f32 + 0.5,
+        extent: (s.hi - s.lo).as_vec3(),
+        cells: s.cells as f32,
+        face: Vec3::new(face(i, 0), face(i, 1), face(i, 2)),
+    })
+    .collect()
 }
 
 /// Drag of a block at speed `v` through the water, 1/s.
@@ -224,14 +283,18 @@ impl Bodies {
         let mut ground = Ground::new(world);
         for b in bodies {
             let hull = self.hulls.entry(b.id).or_default();
-            let changed = hull.revision != b.revision || hull.blocks.is_empty();
+            let changed = hull.revision != b.revision || hull.tiles.is_empty();
             if changed {
-                hull.blocks = blocks(b);
-                hull.revision = b.revision;
+                hull.follow(b);
+            }
+            let near = near(net, world, b, &hull.tiles);
+            if near.is_empty() {
+                hull.let_go();
+                continue;
             }
             let busy = !b.sleeping || changed || stirred(net, b);
             if busy || !hull.settled {
-                woken += hull.feel(net, &mut ground, river, b);
+                woken += hull.feel(net, &mut ground, river, b, &near);
             }
             hull.settled = !busy;
         }
@@ -246,7 +309,8 @@ impl Bodies {
         for n in self.taken.drain(..).filter(|n| !rooms.contains_key(n)) {
             let node = &mut net.nodes[n as usize];
             node.stay = Stay::NONE;
-            node.settle();
+            woken += net.wake(n);
+            net.nodes[n as usize].settle();
         }
         for (&n, r) in &rooms {
             let node = &mut net.nodes[n as usize];
@@ -267,7 +331,7 @@ impl Bodies {
     }
 
     /// After the step: the momentum the water lost to each body.
-    pub(crate) fn leave(&mut self, net: &Net, bodies: &[VoxelBody]) {
+    pub(crate) fn leave(&mut self, net: &Net, flow: &Flow, bodies: &[VoxelBody]) {
         self.forces.clear();
         for b in bodies {
             let hull = &self.hulls[&b.id];
@@ -288,24 +352,24 @@ impl Bodies {
             let turn = Mat3::from_quat(b.rot);
             let ease = (turn * b.mass.inertia * turn.transpose()).inverse();
             let give = |h: &Hold| {
-                let r = (h.at - com).cross(if net.edges[h.edge as usize].axis == 0 { Vec3::X } else { Vec3::Z });
+                let r = (h.at - com).cross(if net.edges[h.edge as usize].axis() == 0 { Vec3::X } else { Vec3::Z });
                 1.0 / b.mass.mass_kg + r.dot(ease * r)
             };
             let follow: f32 = hull.holds.iter().map(|h| h.mass * h.grip / (1.0 + h.grip) * give(h)).sum();
             let share = (0.5 / follow.max(1e-6)).min(1.0);
             for h in &hull.holds {
                 let e = &net.edges[h.edge as usize];
-                if e.felt.is_nan() {
-                    continue;
-                }
+                // (water that rests runs by a body at rest as it did)
+                let rests = Some([e.u; 2]).filter(|_| !e.live());
+                let Some([was, felt]) = flow.felt(h.edge).or(rests) else { continue };
                 // What several holds take from the same water is shared out
                 // by their grip. It is no rod between them: were each to get
                 // its own speed's part, two sides of a body that turns would
                 // throw it about.
-                let all = h.mass * h.grip * (e.felt - e.haul);
-                let change = h.mass * h.grip / e.grip.max(h.grip) * (e.was - e.felt);
+                let all = h.mass * h.grip * (felt - e.haul);
+                let change = h.mass * h.grip / e.grip.max(h.grip) * (was - felt);
                 let push = (all - (1.0 - share) * change) / STEP;
-                let push = if e.axis == 0 { Vec3::X } else { Vec3::Z } * push;
+                let push = if e.axis() == 0 { Vec3::X } else { Vec3::Z } * push;
                 f.force += push;
                 f.torque += (h.at - com).cross(push);
             }
@@ -323,6 +387,25 @@ impl Bodies {
     }
 }
 
+/// The tiles of a body, by their number, that there may be water at, or a
+/// node over or under. (The others have nothing to feel.)
+fn near(net: &Net, world: &World, b: &VoxelBody, tiles: &[Tile]) -> Vec<usize> {
+    let side = TILE * BRICK;
+    // a block is looked at from half its height under its middle, which can
+    // be some way out of the tile
+    let out = if b.cells.places().len() <= MOST_BLOCKS { BRICK } else { side };
+    let turn = Mat3::from_quat(b.rot);
+    let near = |t: &Tile| {
+        let (lo, hi) = ((t.at * side).as_vec3(), ((t.at + 1) * side).min(b.dims).as_vec3());
+        let half = 0.5 * (hi - lo);
+        let half = turn.x_axis.abs() * half.x + turn.y_axis.abs() * half.y + turn.z_axis.abs() * half.z;
+        let middle = b.to_world(0.5 * (lo + hi));
+        let (lo, hi) = (middle - half - 1.0, middle + half + 1.0);
+        !net.none_in(column_of(lo), column_of(hi)) || world.may_be_wet(lo.floor().as_ivec3() - IVec3::Y * out, hi.floor().as_ivec3())
+    };
+    (0..tiles.len()).filter(|&i| near(&tiles[i])).collect()
+}
+
 /// Is there water being stepped under or in the body's box?
 fn stirred(net: &Net, b: &VoxelBody) -> bool {
     let (lo, hi) = b.world_aabb();
@@ -332,23 +415,52 @@ fn stirred(net: &Net, b: &VoxelBody) -> bool {
         n.state == State::Awake && n.level >= lo.y && (n.span.lo as f32) < hi.y
     };
     let columns = i64::from(z.0 - a.0 + 1) * i64::from(z.1 - a.1 + 1);
-    if columns < net.awake.len() as i64 {
+    if columns < net.stepped() as i64 {
         (a.0..=z.0).any(|x| (a.1..=z.1).any(|k| net.spans((x, k)).any(near)))
     } else {
-        net.awake.iter().any(|&n| {
-            let c = net.nodes[n as usize].col;
-            (a.0..=z.0).contains(&c.0) && (a.1..=z.1).contains(&c.1) && near(n)
-        })
+        let within = |c: Column| (a.0..=z.0).contains(&c.0) && (a.1..=z.1).contains(&c.1);
+        !net.awake(|n, node| (within(node.col) && near(n)).then_some(())).is_empty()
     }
 }
 
 impl Hull {
-    fn feel(&mut self, net: &mut Net, ground: &mut Ground, river: Option<&River>, b: &VoxelBody) -> i64 {
-        let mut woken = 0;
+    /// The body has another shape now.
+    fn follow(&mut self, b: &VoxelBody) {
+        let shed = b.shed_bricks.as_ref().filter(|(was, _)| *was == self.revision && b.revision == was + 1 && !self.tiles.is_empty());
+        if let Some((_, bricks)) = shed {
+            // the leaves of a felled tree go tick by tick, some everywhere
+            let gone: std::collections::BTreeSet<[i32; 3]> = bricks.iter().map(|b| (b / TILE).to_array()).collect();
+            let width = self.width.and_then(|w| w.after(bricks.len()));
+            for t in &mut self.tiles {
+                if width.is_none() || gone.contains(&t.at.to_array()) {
+                    t.blocks = None;
+                }
+            }
+            self.width = width;
+        } else {
+            (self.tiles, self.width) = (tiles(b), None);
+        }
+        self.revision = b.revision;
+    }
+
+    /// It feels no water.
+    fn let_go(&mut self) {
         self.planes.clear();
         self.rooms.clear();
         self.holds.clear();
         self.force = WaterForce::default();
+        self.settled = false;
+    }
+
+    /// Feel the water at these tiles of the body.
+    fn feel(&mut self, net: &mut Net, ground: &mut Ground, river: Option<&River>, b: &VoxelBody, near: &[usize]) -> i64 {
+        let mut woken = 0;
+        self.let_go();
+        let wide = self.width.get_or_insert_with(|| Width::of(b)).bricks;
+        for &i in near {
+            let tile = &mut self.tiles[i];
+            tile.blocks.get_or_insert_with(|| blocks(b, tile.at, wide));
+        }
         let turn = Mat3::from_quat(b.rot);
         let up = turn.row(1).abs();
         let sides = [turn.row(0).abs(), turn.row(2).abs()];
@@ -361,18 +473,11 @@ impl Hull {
         // however light the body
         let most = b.mass.mass_kg / (3.0 * STEP * WATER_DENSITY * volume.max(1e-9));
         let world = ground.world();
-        // (a big body has thousands of blocks, few of them by water)
-        let mut wet_chunks: FastMap<IVec3, bool> = FastMap::default();
-        let mut last = (IVec3::MAX, false);
-        let mut wet = |x: f32, y: f32, z: f32| {
+        let wet = |x: f32, y: f32, z: f32| {
             let cell = Vec3::new(x, y, z).floor().as_ivec3();
-            let at = cell.div_euclid(IVec3::splat(CHUNK));
-            if at != last.0 {
-                last = (at, *wet_chunks.entry(at).or_insert_with(|| world.chunk(at).is_some_and(|c| c.bricks().any(water_brick))));
-            }
-            last.1 && world.material(cell) == WATER
+            world.may_be_wet(cell, cell) && world.material(cell) == WATER
         };
-        for block in &self.blocks {
+        for block in near.iter().filter_map(|&i| self.tiles[i].blocks.as_ref()).flatten() {
             let p = b.to_world(block.centre);
             let tall = up.dot(block.extent);
             let c = column_of(p);
@@ -446,14 +551,14 @@ impl Hull {
             let node = &net.nodes[place.node as usize];
             for axis in 0..2 {
                 let speed = if axis == 0 { vel.x } else { vel.z };
-                let ways = node.links.iter().filter(|&&e| net.edges[e as usize].axis == axis);
-                let n = ways.clone().map(|&e| i32::from(net.edges[e as usize].a == place.node)).fold([0, 0], |mut n, k| {
-                    n[k as usize] += 1;
+                let ways = node.links.iter().filter(|l| net.edges[l.edge()].axis() == axis);
+                let n = ways.clone().fold([0, 0], |mut n, l| {
+                    n[l.end()] += 1;
                     n
                 });
                 let part = if n[0] > 0 && n[1] > 0 { 0.5 } else { 1.0 };
-                for &e in ways {
-                    let edge = &net.edges[e as usize];
+                for l in ways {
+                    let edge = &net.edges[l.edge()];
                     let sill = edge.gap.sill as f32;
                     let (ha, hb) = (net.nodes[edge.a as usize].level - sill, net.nodes[edge.b as usize].level - sill);
                     let open = (edge.gap.top - edge.gap.sill) as f32;
@@ -469,7 +574,7 @@ impl Hull {
                     let loss = (closed / (1.0 - closed)).powi(2) * past.max(0.02) / (2.0 * BRICK as f32 * VOXEL_M);
                     let skin = drag_rate(past) * (place.volume * PART as f32 / own).min(1.0);
                     let grip = (loss + skin) * STEP * part;
-                    self.holds.push(Hold { edge: e, grip, speed, at: at * VOXEL_M, mass: own / UNITS_PER_M3 * WATER_DENSITY });
+                    self.holds.push(Hold { edge: l.edge() as u32, grip, speed, at: at * VOXEL_M, mass: own / UNITS_PER_M3 * WATER_DENSITY });
                 }
             }
         }
@@ -498,7 +603,9 @@ mod tests {
             let body = VoxelBody::from_local(1, dims, &cells, Vec3::ZERO, glam::Quat::IDENTITY);
             let mut all: std::collections::BTreeMap<[i32; 3], Vec<IVec3>> = Default::default();
             cells.iter().for_each(|(c, _)| all.entry((*c / wide).to_array()).or_default().push(*c));
-            let blocks = blocks(&body);
+            let width = Width::of(&body).bricks;
+            assert_eq!(width * BRICK, wide);
+            let blocks: Vec<Block> = tiles(&body).iter().flat_map(|t| blocks(&body, t.at, width)).collect();
             assert_eq!(blocks.len(), all.len());
             for b in &blocks {
                 let cells = &all[&(b.centre.as_ivec3() / wide).to_array()];
@@ -514,6 +621,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hull that follows a tree as it sheds is that of the tree as it is:
+    /// a saved world that goes on has only that.
+    #[test]
+    fn a_hull_follows_what_a_tree_sheds() {
+        let dims = IVec3::new(30, 38, 30) * BRICK;
+        let mut cells = vec![];
+        for b in 0..30 * 38 * 30 {
+            let b = IVec3::new(b % 30, b / 30 % 38, b / 30 / 38);
+            let wood = b.x == 15 && b.z == 15;
+            // (enough that they are felt in 20 cm, and then no longer)
+            if wood || (b.x + b.y + b.z) % 2 == 0 {
+                let m = if wood { crate::material::ids::LOG } else { crate::material::ids::LEAVES };
+                cells.extend((0..8).map(|i| (b * BRICK + IVec3::new(i, i / 2, 7 - i), m)));
+            }
+        }
+        let mut body = VoxelBody::from_local(1, dims, &cells, Vec3::ZERO, glam::Quat::IDENTITY);
+        let mut hull = Hull::default();
+        let mut widths = vec![];
+        for step in 0..=50u16 {
+            hull.follow(&body);
+            let fresh = Width::of(&body);
+            let wide = *hull.width.get_or_insert(fresh);
+            assert_eq!(wide.bricks, fresh.bricks, "after {step}");
+            assert!(wide.spare <= fresh.spare);
+            widths.push(wide.bricks);
+            for t in &mut hull.tiles {
+                let as_is = blocks(&body, t.at, fresh.bricks);
+                let kept = t.blocks.get_or_insert_with(|| blocks(&body, t.at, wide.bricks));
+                assert!(*kept == as_is, "after {step}, tile {}", t.at);
+            }
+            body.shed(20 * step, 20 * (step + 1));
+        }
+        widths.dedup();
+        assert_eq!(widths, [2, 1]);
     }
 
     #[test]

@@ -3,11 +3,11 @@
 //! * Each [`VoxelBody`] becomes a dynamic Rapier body with one `Voxels` collider
 //!   (0.1 m cells, same frame as the drawn volume) and explicit mass properties
 //!   from [`crate::body::mass_properties`] (collider density 0).
-//! * Terrain is ONE static `Voxels` collider in global cell keys, so there are no
-//!   chunk seams to snag on. It mirrors only *exposed* solid cells (a face touches
-//!   air/water) of bricks near bodies, and is edited in place from the world's
-//!   change sets every tick, before the physics step (the collider is at the
-//!   accepted revision whenever the solver runs).
+//! * Terrain is ONE static collider of voxels in global cell keys, so there are
+//!   no chunk seams to snag on. It mirrors only *exposed* solid cells (a face
+//!   touches air/water) of blocks near bodies, and follows the world's change
+//!   sets every tick, before the physics step (the collider is at the accepted
+//!   revision whenever the solver runs). See `physics/land.rs`.
 //! * Units: Rapier works in metres/seconds; the engine in cells.
 //! * Colliders use 10 cm voxels, one per brick of the world ("pcells"): solid
 //!   when at least half of its cells stop a body. Leaves and flowers do not:
@@ -15,15 +15,18 @@
 //! * Deterministic for a given binary: ordered maps on our side, Rapier with
 //!   `enhanced-determinism`.
 
+use crate::bits::{any, count, Bits};
 use crate::body::VoxelBody;
+use crate::fasthash::FastMap;
 use crate::material::{blocks_ray, is_foliage};
-use crate::world::{Brick, ChangeSet, MaterialId, World, AIR, BRICK, CHUNK};
+use crate::world::{Brick, ChangeSet, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use crate::{RES, VOXEL_M};
 use glam::{IVec3, Vec3};
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod contacts;
+mod land;
 mod manifolds;
 mod spin;
 pub(crate) use contacts::Collision;
@@ -61,23 +64,14 @@ pub const SLEEP_ANGULAR: f32 = 0.8;
 /// a long log resting on rough ground by up to 2-3 cm a tick, which rapier
 /// counts as motion.
 const SETTLED: f32 = 12.0;
+/// What hangs may come to rest from a sway of so much to either side, m:
+/// a fifth of a cell of the finest voxels.
+const UNSEEN_SWAY_M: f32 = 0.0025;
 /// Terrain within this many cells of a body's AABB is mirrored into the collider
 /// (plus the distance the body can travel in two ticks).
 const MARGIN_CELLS: f32 = 3.0 * RES as f32;
 /// Bodies falling this far below the world are removed (cells counted as lost).
 pub const KILL_Y_CELLS: f32 = -200.0;
-
-const NEIGH: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
-/// The 3×3×3 brick neighbourhood (including the centre).
-const NEIGH27: [IVec3; 27] = {
-    let mut a = [IVec3::ZERO; 27];
-    let mut i = 0;
-    while i < 27 {
-        a[i] = IVec3::new(i as i32 % 3 - 1, (i as i32 / 3) % 3 - 1, i as i32 / 9 - 1);
-        i += 1;
-    }
-    a
-};
 
 #[derive(Default, Clone, Debug)]
 pub struct PhysicsStats {
@@ -86,7 +80,6 @@ pub struct PhysicsStats {
     pub last_mirror_us: u64,
     pub max_mirror_us: u64,
     pub terrain_voxels: usize,
-    pub cell_updates: u64,
     pub last_sync_us: u64,
     pub max_sync_us: u64,
     pub last_step_us: u64,
@@ -99,14 +92,18 @@ struct Handle {
     revision: u64,
     /// Pcells left in the collider of one that collides as those.
     collider_cells: usize,
-    /// Local collider bounds, excluding non-colliding leaves. Removing cells
-    /// in place keeps these bounds conservative until the next rebuild.
-    bounds: (Vec3, Vec3),
+    /// Where the collider is, without leaves that nothing hits. Removing
+    /// cells in place keeps this conservative until the next rebuild.
+    bounds: Bounds,
     fill: Fill,
-    /// Submerged volume at the last water query, m³.
-    submerged: f32,
+    /// The blocks of the land that were last seen to around it.
+    around: Span,
     /// Force of the water in the last step.
     last: WaterForce,
+    /// See [`VoxelBody::rest`].
+    rest: Option<WaterForce>,
+    /// It was awake here at some time, so what it touches is known.
+    felt: bool,
     /// Floating out of balance and touching nothing at the last query.
     unbalanced: bool,
     /// Lain still a while: it may sleep with its ends still quivering.
@@ -118,6 +115,35 @@ struct Handle {
     may_hit: bool,
     /// Collides as a few boxes and not as a grid of cells.
     boxed: bool,
+    /// On a joint: solved in more, shorter steps ([`JOINT_ITERATIONS`]).
+    jointed: bool,
+}
+
+/// A box round a collider, and the radius of a ball round the middle of
+/// that box which holds all of it: a wheel turns within its own rim, not
+/// within the corners of its box. In cells of the body's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bounds {
+    lo: Vec3,
+    hi: Vec3,
+    ball: f32,
+}
+
+impl Bounds {
+    /// Round these boxes, and nothing else.
+    fn of(boxes: impl Iterator<Item = Span> + Clone) -> Self {
+        let (lo, hi) = boxes.clone().reduce(join).expect("a body has cells");
+        let (lo, hi) = (lo.as_vec3(), (hi + IVec3::ONE).as_vec3());
+        let mid = (lo + hi) * 0.5;
+        let far = |b: Span| (mid - b.0.as_vec3()).abs().max((b.1 + IVec3::ONE).as_vec3() - mid).length_squared();
+        Self { lo, hi, ball: boxes.map(far).fold(0.0, f32::max).sqrt() }
+    }
+
+    /// The farthest any of it is from `com`.
+    fn radius(&self, com: Vec3) -> f32 {
+        let corner = (self.hi - com).abs().max((self.lo - com).abs()).length();
+        corner.min(self.ball + com.distance((self.lo + self.hi) * 0.5))
+    }
 }
 
 /// How far ahead a moving body's contacts are looked for: one
@@ -166,14 +192,11 @@ pub struct WaterForce {
 
 pub struct Physics {
     pw: PhysicsWorld,
-    terrain: ColliderHandle,
-    /// Chunk (with ≥ 1 mirrored brick) → world revision the collider reflects.
-    chunks: BTreeMap<(i32, i32, i32), u64>,
-    /// Mirrored blocks of the terrain (coordinates in [`BLOCK`]s).
-    bricks: BTreeSet<(i32, i32, i32)>,
+    land: land::Land,
     handles: BTreeMap<u64, Handle>,
-    /// Colliders worked out ahead for bodies about to be inserted.
-    ready: BTreeMap<u64, Collider>,
+    /// Colliders worked out ahead for bodies about to be inserted, and for
+    /// which revision of them.
+    ready: BTreeMap<u64, (Collider, u64)>,
     spin: spin::Spin,
     /// What the joints and contacts of the last step carried.
     reactions: contacts::Reactions,
@@ -193,6 +216,13 @@ impl Default for Physics {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// What a joint carried along the directions it locks and limits, N s: in
+/// one of the solver's steps, whose impulse it keeps.
+fn joint_impulse(ij: &ImpulseJoint) -> f32 {
+    let along = |k: usize| ij.impulses[k].powi(2) + ij.data.limits[k].impulse.powi(2) + ij.data.motors[k].impulse.powi(2);
+    (0..3).map(along).sum::<f32>().sqrt()
 }
 
 /// Derived from the joint graph only when a connection changes.
@@ -271,14 +301,18 @@ impl Mechanism {
         h.settled = false;
         // A pendulum can be almost stationary for the default sleep
         // interval on either side of a reversal. Observe at least half
-        // its small-angle period. Rapier tests half the pose drift per
-        // step, so the entire window admits one contact tolerance.
+        // its small-angle period: it goes through the bottom in that, at
+        // its amplitude times its angular rate. It may stop once it sways
+        // by less than anyone can see. (Asked to be stiller than that, the
+        // links of a chain never were: the solver, passing the load from
+        // one to the next, keeps them quivering by a few mm/s for good.)
+        // Rapier compares half the drift.
         let default = RigidBodyActivation::default_time_until_sleep();
         let mut window = default;
         let mut velocity = pw.integration_parameters.normalized_allowed_linear_error;
         if let Some(length) = machine.and_then(|m| m.reach) {
             window = window.max(std::f32::consts::PI * (length / GRAVITY_MS2).sqrt());
-            velocity /= 2. * window;
+            velocity = 0.5 * UNSEEN_SWAY_M * std::f32::consts::PI / window;
         }
         let (linear, angular) = match machine {
             Some(m) if m.powered => (-1., -1.),
@@ -396,11 +430,6 @@ fn changes_solidity(run: &crate::world::CellRun) -> bool {
     stops(run.old) != stops(run.new)
 }
 
-/// The first and last corner of what an edit made solid or open.
-fn solidity_bounds(cs: &ChangeSet) -> Option<Span> {
-    cs.runs.iter().filter(|r| changes_solidity(r)).map(|r| (r.start, r.start + IVec3::X * (r.len as i32 - 1))).reduce(join)
-}
-
 /// Is the pcell of brick `b` solid?
 fn stops_half(b: &Brick) -> bool {
     match b {
@@ -410,15 +439,6 @@ fn stops_half(b: &Brick) -> bool {
     }
 }
 
-/// Is the pcell `q` of the terrain solid? Unloaded land counts as solid.
-fn solid(world: &World, q: IVec3) -> bool {
-    world.brick(q).is_none_or(stops_half)
-}
-
-fn exposed(world: &World, q: IVec3) -> bool {
-    solid(world, q) && NEIGH.iter().any(|&n| !solid(world, q + n))
-}
-
 /// How many cells of a body make a pcell of its collider.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Fill {
@@ -426,7 +446,7 @@ struct Fill {
     /// nothing but leaves still needs contacts of its own.
     structural: bool,
     /// So many cells make it solid.
-    least: i32,
+    least: usize,
 }
 
 /// Cells from the first corner to the last, both included.
@@ -447,87 +467,60 @@ pub(crate) struct Collider {
     fill: Fill,
 }
 
-/// What a body has in one pcell: of the cells that stop a body, and of all.
-#[derive(Clone, Copy)]
-struct Inside {
-    count: [i32; 2],
-    span: [Span; 2],
-}
-
-impl Inside {
-    const NONE: Self = Self { count: [0; 2], span: [(IVec3::MAX, IVec3::MIN); 2] };
-
-    fn add(&mut self, at: IVec3, m: MaterialId) {
-        for k in usize::from(is_foliage(m))..2 {
-            self.count[k] += 1;
-            self.span[k] = join(self.span[k], (at, at));
+impl Fill {
+    /// The cells that count in a pcell (one of the body's bricks).
+    fn cells(structural: bool, brick: &[MaterialId; CELLS_PER_BRICK]) -> Bits {
+        if structural {
+            crate::bits::of(brick, &|m| !is_foliage(m))
+        } else {
+            crate::bits::filled(brick)
         }
+    }
+
+    /// Is the pcell `q` of `b` part of its collider?
+    fn holds(self, b: &VoxelBody, q: IVec3) -> bool {
+        let brick = b.cells.brick(q * RES);
+        brick.is_some_and(|brick| crate::bits::count(&Self::cells(self.structural, brick)) >= self.least)
     }
 }
 
+const _: () = assert!(RES == BRICK, "a body's bricks are its pcells");
+
 impl Collider {
-    /// `run` gets every run of the body's cells along x (first cell and
-    /// length, in y, z, x order), so that clearing them from the terrain
-    /// takes no second traversal of a sparse crown.
-    pub(crate) fn new(b: &VoxelBody, mut run: impl FnMut(IVec3, u32)) -> Self {
-        let size = (b.dims + IVec3::splat(RES - 1)) / RES;
-        // layers of pcells on all cores for a big body, each with its runs
-        let layer = |cy: i32| {
-            let (mut runs, mut inside) = (vec![], vec![Inside::NONE; (size.x * size.z) as usize]);
-            let mut row = vec![AIR; b.dims.x as usize];
-            for y in cy * RES..((cy + 1) * RES).min(b.dims.y) {
-                for z in 0..b.dims.z {
-                    if !b.cells.row(y, z, &mut row) {
-                        continue;
-                    }
-                    let mut from = 0;
-                    for part in row.chunk_by(|&a, &b| (a == AIR) == (b == AIR)) {
-                        if part[0] != AIR {
-                            runs.push((IVec3::new(from, y, z), part.len() as u32));
-                        }
-                        from += part.len() as i32;
-                    }
-                    for (x, &m) in row.iter().enumerate().filter(|c| *c.1 != AIR) {
-                        let x = x as i32;
-                        inside[(x / RES + size.x * (z / RES)) as usize].add(IVec3::new(x, y, z), m);
-                    }
-                }
-            }
-            (runs, inside)
+    pub(crate) fn new(b: &VoxelBody) -> Self {
+        let inside = |structural: bool| -> Vec<(IVec3, Bits)> {
+            let bricks: Vec<_> = b.cells.bricks().collect();
+            let mut all = crate::crew::each(&bricks, |(q, brick)| (*q, Fill::cells(structural, brick)));
+            all.retain(|(_, cells)| any(cells));
+            all.sort_unstable_by_key(|(q, _)| q.to_array());
+            all
         };
-        let layers: Vec<i32> = (0..size.y).collect();
-        let layers = if b.cells.len() >= 1 << 22 { crate::gen::par_map(&layers, |&y| layer(y)) } else { layers.iter().map(|&y| layer(y)).collect() };
-        for (c, n) in layers.iter().flat_map(|(runs, _)| runs) {
-            run(*c, *n);
-        }
-        let inside = |q: IVec3| &layers[q.y as usize].1[(q.x + size.x * q.z) as usize];
-        let all = || (0..size.x).flat_map(|x| (0..size.y).flat_map(move |y| (0..size.z).map(move |z| IVec3::new(x, y, z))));
-        let structural = all().any(|q| inside(q).count[0] > 0);
-        let kind = usize::from(!structural);
-        let holding = |least: i32| all().filter(move |&q| inside(q).count[kind] >= least);
+        let wood = inside(true);
+        let structural = !wood.is_empty();
+        let pcells = if structural { wood } else { inside(false) };
         // Half of what a sheet as thick as this has in a pcell.
-        let mut least = (b.dims.min(IVec3::splat(RES)).element_product() + 1) / 2;
-        let spans: Vec<Span> = holding(1).take(MAX_BOX_CELLS + 1).map(|q| inside(q).span[kind]).collect();
-        let form = simplify(spans).map(Form::Boxes).unwrap_or_else(|| {
-            let mut keys: Vec<IVec3> = holding(least).collect();
+        let mut least = (b.dims.min(IVec3::splat(RES)).element_product() as usize).div_ceil(2);
+        let span = |(q, cells): &(IVec3, Bits)| {
+            let (lo, hi) = crate::bits::span(cells);
+            (q * RES + lo, q * RES + hi)
+        };
+        let form = simplify(pcells.iter().take(MAX_BOX_CELLS + 1).map(span).collect()).map(Form::Boxes).unwrap_or_else(|| {
+            let holding = |least| pcells.iter().filter(|(_, cells)| count(cells) >= least).map(|(q, _)| *q).collect::<Vec<_>>();
+            let mut keys = holding(least);
             if keys.is_empty() {
                 least = 1;
-                keys = holding(least).collect();
+                keys = holding(least);
             }
             Form::Grid(SharedShape::voxels(Vector::splat(PCELL_M), &keys), keys)
         });
         Self { form, fill: Fill { structural, least } }
     }
 
-    fn bounds(&self) -> (Vec3, Vec3) {
-        let (lo, hi) = match &self.form {
-            Form::Boxes(b) => b.iter().copied().reduce(join).expect("a body has cells"),
-            Form::Grid(_, keys) => {
-                let (lo, hi) = keys.iter().map(|&k| (k, k)).reduce(join).expect("a body has cells");
-                (lo * RES, hi * RES + IVec3::splat(RES - 1))
-            }
-        };
-        (lo.as_vec3(), (hi + IVec3::ONE).as_vec3())
+    fn bounds(&self) -> Bounds {
+        match &self.form {
+            Form::Boxes(b) => Bounds::of(b.iter().copied()),
+            Form::Grid(_, keys) => Bounds::of(keys.iter().map(|&k| (k * RES, k * RES + IVec3::splat(RES - 1)))),
+        }
     }
 
     fn cells(&self) -> usize {
@@ -538,18 +531,7 @@ impl Collider {
     }
 }
 
-impl Fill {
-    /// Is the pcell `q` of `b` part of its collider?
-    fn holds(self, b: &VoxelBody, q: IVec3) -> bool {
-        let lo = q * RES;
-        let hi = (lo + IVec3::splat(RES)).min(b.dims);
-        let counts = |m: MaterialId| m != AIR && !(self.structural && is_foliage(m));
-        let cells = (lo.z..hi.z).flat_map(|z| (lo.y..hi.y).flat_map(move |y| (lo.x..hi.x).map(move |x| IVec3::new(x, y, z))));
-        cells.filter(|&c| counts(b.cells.get(c))).count() as i32 >= self.least
-    }
-}
-
-fn mirror_bounds(b: &VoxelBody, (lo, hi): (Vec3, Vec3)) -> (Vec3, Vec3) {
+fn mirror_bounds(b: &VoxelBody, &Bounds { lo, hi, .. }: &Bounds) -> (Vec3, Vec3) {
     let centre = b.to_world((lo + hi) * 0.5);
     let h = (hi - lo) * 0.5;
     let span = (b.rot * Vec3::X).abs() * h.x + (b.rot * Vec3::Y).abs() * h.y + (b.rot * Vec3::Z).abs() * h.z;
@@ -607,12 +589,11 @@ impl Physics {
         manifolds::configure(&mut pw);
         pw.gravity = Vector::new(0.0, -GRAVITY_MS2, 0.0);
         pw.integration_parameters.dt = crate::sim::DT as f32;
-        let terrain = pw.insert_collider(ColliderBuilder::voxels(Vector::splat(PCELL_M), &[]).friction(0.8).build(), None);
+        let land = land::Land::new();
+        pw.insert_collider(ColliderBuilder::new(land.shape()).friction(0.8).build(), None);
         Self {
             pw,
-            terrain,
-            chunks: BTreeMap::new(),
-            bricks: BTreeSet::new(),
+            land,
             handles: BTreeMap::new(),
             ready: BTreeMap::new(),
             spin: spin::Spin::default(),
@@ -626,116 +607,10 @@ impl Physics {
         }
     }
 
-    fn voxels_mut(&mut self) -> &mut rapier3d::parry::shape::Voxels {
-        self.pw.colliders[self.terrain].shape_mut().as_voxels_mut().expect("terrain collider is voxels")
-    }
-
-    fn set_cell(&mut self, p: IVec3, filled: bool) {
-        self.voxels_mut().set_voxel(p, filled);
-        self.stats.cell_updates += 1;
-    }
-
-    /// Chunks `chunks` came into the world or left it (see [`crate::stream`]):
-    /// the terrain mirrored in and next to them is mirrored again from the
-    /// world at the next [`Physics::sync`].
+    /// Chunks `chunks` came into the world or left it (see [`crate::stream`]).
     pub(crate) fn forget_chunks(&mut self, chunks: &[IVec3]) {
-        let pb = IVec3::splat(BLOCK);
-        let mut gone = BTreeSet::new();
         for &c in chunks {
-            self.chunks.remove(&key(c));
-            if self.bricks.is_empty() {
-                continue;
-            }
-            let lo = (c * CHUNK).div_euclid(pb) - IVec3::ONE;
-            let hi = ((c + IVec3::ONE) * CHUNK - IVec3::ONE).div_euclid(pb) + IVec3::ONE;
-            for z in lo.z..=hi.z {
-                for y in lo.y..=hi.y {
-                    for x in lo.x..=hi.x {
-                        if self.bricks.contains(&(x, y, z)) {
-                            gone.insert((x, y, z));
-                        }
-                    }
-                }
-            }
-        }
-        for (x, y, z) in gone {
-            self.bricks.remove(&(x, y, z));
-            let o = IVec3::new(x, y, z) * BRICK;
-            for k in 0..BRICK * BRICK * BRICK {
-                let q = o + IVec3::new(k % BRICK, (k / BRICK) % BRICK, k / (BRICK * BRICK));
-                self.voxels_mut().set_voxel(q, false);
-            }
-        }
-        self.stats.bricks_mirrored = self.bricks.len();
-    }
-
-    /// Mirror block `gb` of the terrain into the collider: its exposed pcells.
-    fn load_block(&mut self, world: &World, gb: IVec3) {
-        self.bricks.insert(key(gb));
-        self.stats.bricks_mirrored = self.bricks.len();
-        const CHUNKS: i32 = BLOCK / CHUNK;
-        // An air-only interior cannot contain an exposed solid, whatever
-        // its neighbours hold. Still mirror its revision: a later edit may
-        // add the first solid. Unloaded chunks are conservatively solid.
-        let mut empty = true;
-        for i in 0..CHUNKS * CHUNKS * CHUNKS {
-            let c = gb * CHUNKS + IVec3::new(i % CHUNKS, i / CHUNKS % CHUNKS, i / (CHUNKS * CHUNKS));
-            if let Some(ch) = world.chunk(c) {
-                self.chunks.entry(key(c)).or_insert(ch.revision);
-                empty &= ch.is_collapsed() && matches!(ch.brick(0), Brick::Empty);
-            } else {
-                empty = false;
-            }
-        }
-        if empty {
-            return;
-        }
-        // the solid pcells of the block and a border of one, read chunk by
-        // chunk, then the exposed ones
-        const N: i32 = BRICK + 2;
-        const SIDE: i32 = CHUNK / BRICK;
-        let base = gb * BRICK - IVec3::ONE;
-        let mut g = [false; (N * N * N) as usize];
-        let hi = base + IVec3::splat(N);
-        let (first, last) = (base.div_euclid(IVec3::splat(SIDE)), (hi - IVec3::ONE).div_euclid(IVec3::splat(SIDE)));
-        for cz in first.z..=last.z {
-            for cy in first.y..=last.y {
-                for cx in first.x..=last.x {
-                    let coord = IVec3::new(cx, cy, cz);
-                    let chunk = world.chunk(coord);
-                    let origin = coord * SIDE;
-                    let (lo, end) = (base.max(origin), hi.min(origin + IVec3::splat(SIDE)));
-                    let uniform = match chunk {
-                        None => Some(true),
-                        Some(c) if c.is_collapsed() => Some(stops_half(c.brick(0))),
-                        _ => None,
-                    };
-                    if uniform == Some(false) {
-                        continue;
-                    }
-                    for z in lo.z..end.z {
-                        for y in lo.y..end.y {
-                            for x in lo.x..end.x {
-                                let (d, l) = (IVec3::new(x, y, z) - base, IVec3::new(x, y, z) - origin);
-                                g[(d.x + N * (d.y + N * d.z)) as usize] =
-                                    uniform.unwrap_or_else(|| stops_half(chunk.unwrap().brick((l.x + SIDE * (l.y + SIDE * l.z)) as usize)));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let at = |l: IVec3| g[(l.x + N * (l.y + N * l.z)) as usize];
-        for z in 1..=BRICK {
-            for y in 1..=BRICK {
-                for x in 1..=BRICK {
-                    let l = IVec3::new(x, y, z);
-                    if at(l) && NEIGH.iter().any(|&n| !at(l + n)) {
-                        self.voxels_mut().set_voxel(base + l, true);
-                        self.stats.terrain_voxels += 1;
-                    }
-                }
-            }
+            self.land.moved(c * CHUNK, (c + 1) * CHUNK - 1);
         }
     }
 
@@ -743,9 +618,29 @@ impl Physics {
     /// engine state. Call once per tick, after all edits, before [`Physics::step`].
     pub fn sync(&mut self, world: &World, changes: &[ChangeSet], bodies: &[VoxelBody]) {
         let t = std::time::Instant::now();
-        let pb = IVec3::splat(BLOCK);
-        // 1. world edits → collider cells
-        self.mirror_edits(world, changes);
+        // 1. what the edits made solid or open
+        // (a dense edit goes through the same 10 cm again and again, row by
+        // row and layer by layer: those seen lately are known)
+        const LATELY: usize = 1024;
+        const PCELL: u32 = RES.trailing_zeros();
+        let place = |b: IVec3| (b.x ^ b.y.wrapping_mul(31) ^ b.z.wrapping_mul(673)) as usize % LATELY;
+        let mut lately = vec![(IVec3::MAX, IVec3::MAX); if changes.is_empty() { 0 } else { LATELY }];
+        let mut edited: FastMap<IVec3, Span> = FastMap::default();
+        for run in changes.iter().flat_map(|cs| cs.runs.iter()) {
+            if !changes_solidity(run) {
+                continue;
+            }
+            let lo = IVec3::new(run.start.x >> PCELL, run.start.y >> PCELL, run.start.z >> PCELL);
+            let hi = lo.with_x((run.start.x + run.len as i32 - 1) >> PCELL);
+            let known = &mut lately[place(lo)];
+            if *known == (lo, hi) {
+                continue;
+            }
+            *known = (lo, hi);
+            let cells = (lo * RES, (hi + 1) * RES - 1);
+            edited.entry(lo.div_euclid(IVec3::splat(BLOCK / RES))).and_modify(|all| *all = join(*all, cells)).or_insert(cells);
+        }
+        edited.into_values().for_each(|(lo, hi)| self.land.edited(lo, hi));
         // 2. mirror terrain around every body (sleeping ones too: they rest on it)
         let tm = std::time::Instant::now();
         for b in bodies {
@@ -753,27 +648,37 @@ impl Physics {
             // terrain around the solid shape.
             let bounds = match (self.handles.get(&b.id), self.ready.get(&b.id)) {
                 (Some(h), _) if h.revision == b.revision => h.bounds,
-                (_, Some(c)) => c.bounds(),
-                _ => (Vec3::ZERO, b.dims.as_vec3()),
+                (_, Some(c)) => c.0.bounds(),
+                _ => Bounds::of(std::iter::once((IVec3::ZERO, b.dims - IVec3::ONE))),
             };
-            let (bl, bh) = spin::swept_bounds(b, bounds, mirror_bounds(b, bounds));
+            let (bl, bh) = spin::swept_bounds(b, &bounds, mirror_bounds(b, &bounds));
             let m = MARGIN_CELLS + b.linvel.length() / VOXEL_M * crate::sim::DT as f32 * 2.0;
-            let b0 = (bl - Vec3::splat(m)).floor().as_ivec3().div_euclid(pb);
-            let b1 = (bh + Vec3::splat(m)).floor().as_ivec3().div_euclid(pb);
-            for z in b0.z..=b1.z {
-                for y in b0.y..=b1.y {
-                    for x in b0.x..=b1.x {
-                        let gb = IVec3::new(x, y, z);
-                        if !self.bricks.contains(&key(gb)) {
-                            self.load_block(world, gb);
-                        }
+            let block = |p: Vec3| p.floor().as_ivec3().div_euclid(IVec3::splat(BLOCK));
+            let around = (block(bl - Vec3::splat(m)), block(bh + Vec3::splat(m)));
+            if let Some(h) = self.handles.get_mut(&b.id) {
+                if h.around == around {
+                    continue;
+                }
+                h.around = around;
+            }
+            for z in around.0.z..=around.1.z {
+                for y in around.0.y..=around.1.y {
+                    for x in around.0.x..=around.1.x {
+                        self.land.need(IVec3::new(x, y, z));
                     }
                 }
             }
         }
+        let disturbed = self.land.refresh(world);
+        self.stats.bricks_mirrored = self.land.blocks();
+        self.stats.terrain_voxels = self.land.count;
         self.stats.last_mirror_us = tm.elapsed().as_micros() as u64;
         self.stats.max_mirror_us = self.stats.max_mirror_us.max(self.stats.last_mirror_us);
         // 3. bodies: insert new, rebuild changed shapes, drop removed ones
+        // (a saved world, or a workshop, comes with a hundred at once)
+        let new: Vec<&VoxelBody> = bodies.iter().filter(|b| !self.handles.contains_key(&b.id) && !self.ready.contains_key(&b.id)).collect();
+        let made = crate::crew::share(&new, |b| Collider::new(b));
+        self.ready.extend(new.iter().zip(made).map(|(b, c)| (b.id, (c, b.revision))));
         let live: BTreeSet<u64> = bodies.iter().map(|b| b.id).collect();
         let gone: Vec<u64> = self.handles.keys().filter(|id| !live.contains(id)).copied().collect();
         for id in gone {
@@ -791,91 +696,70 @@ impl Physics {
                 self.pw.remove_body(h.rb);
                 self.stats.body_rebuilds += 1;
             }
-            let collider = self.ready.remove(&b.id).unwrap_or_else(|| Collider::new(b, |_, _| {}));
-            let rb = self.insert_body(b, &collider);
-            self.handles.insert(
-                b.id,
-                Handle {
-                    rb,
-                    revision: b.revision,
-                    collider_cells: collider.cells(),
-                    bounds: collider.bounds(),
-                    fill: collider.fill,
-                    submerged: 0.0,
-                    last: WaterForce::default(),
-                    unbalanced: false,
-                    settled: false,
-                    pre: (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
-                    pre_pose: Pose::from_parts(Vec3::ZERO, glam::Quat::IDENTITY),
-                    may_hit: false,
-                    boxed: matches!(collider.form, Form::Boxes(_)),
-                },
-            );
+            match self.ready.remove(&b.id) {
+                Some((collider, revision)) => {
+                    self.take_in(b, &collider, revision);
+                    // (it lost a little since the collider was made)
+                    if revision == b.revision || self.patch_body(b) {
+                        continue;
+                    }
+                    let h = self.handles.remove(&b.id).unwrap();
+                    self.pw.remove_body(h.rb);
+                    self.take_in(b, &Collider::new(b), b.revision);
+                }
+                None => self.take_in(b, &Collider::new(b), b.revision),
+            }
         }
-        // 4. wake bodies near edited terrain (a support may have been dug away)
-        for (lo, hi) in changes.iter().filter_map(solidity_bounds) {
-            let (lo, hi) = (lo.as_vec3() - Vec3::splat(2.0), hi.as_vec3() + Vec3::splat(3.0));
+        // 4. The bodies where the land is no longer what it was (their
+        // support may have been dug away) look for their contacts again.
+        if !disturbed.is_empty() {
             for b in bodies {
                 let (bl, bh) = b.world_aabb();
-                if bl.cmple(hi).all() && bh.cmpge(lo).all() {
-                    if let Some(h) = self.handles.get(&b.id) {
-                        self.pw.wake_up(h.rb, true);
-                    }
+                let near = |&(lo, hi): &Span| bl.cmple(hi.as_vec3() + 3.0).all() && bh.cmpge(lo.as_vec3() - 2.0).all();
+                if !disturbed.iter().any(near) {
+                    continue;
                 }
+                let Some(rb) = self.handles.get(&b.id).map(|h| h.rb) else { continue };
+                for c in self.pw.bodies[rb].colliders().to_vec() {
+                    let same = self.pw.colliders[c].shared_shape().clone();
+                    self.pw.colliders[c].set_shape(same);
+                }
+                self.pw.wake_up(rb, true);
             }
         }
         self.stats.last_sync_us = t.elapsed().as_micros() as u64;
         self.stats.max_sync_us = self.stats.max_sync_us.max(self.stats.last_sync_us);
     }
 
-    /// Bring the mirrored blocks up to date with `changes`: the pcells that
-    /// changed, and their neighbours, whose exposure may have.
-    fn mirror_edits(&mut self, world: &World, changes: &[ChangeSet]) {
-        for cs in changes {
-            for c in &cs.chunks {
-                if let Some(r) = self.chunks.get_mut(&key(*c)) {
-                    *r = cs.revision;
-                }
-            }
-        }
-        if self.bricks.is_empty() {
-            return;
-        }
-        // An edit spans few blocks and many runs: each block is looked up once.
-        let pb = IVec3::splat(BLOCK);
-        let mut near = crate::fasthash::FastMap::default();
-        let mut changed = crate::fasthash::FastSet::default();
-        let mut touched = BTreeSet::new();
-        for run in changes.iter().flat_map(|cs| &cs.runs).filter(|r| changes_solidity(r)) {
-            for (p, l) in run.segments(BLOCK) {
-                let block = p.div_euclid(pb);
-                if !*near.entry(key(block)).or_insert_with(|| NEIGH27.iter().any(|&d| self.bricks.contains(&key(block + d)))) {
-                    continue;
-                }
-                let (q0, q1) = (p.div_euclid(IVec3::splat(RES)), l.div_euclid(IVec3::splat(RES)));
-                for x in q0.x..=q1.x {
-                    let q = q0.with_x(x);
-                    // (the runs of a dense edit pass through the same pcell row by row)
-                    if changed.insert(q) {
-                        touched.insert(key(q));
-                        touched.extend(NEIGH.map(|n| key(q + n)));
-                    }
-                }
-            }
-        }
-        // in a fixed order
-        for (x, y, z) in touched {
-            let q = IVec3::new(x, y, z);
-            if self.bricks.contains(&key(q.div_euclid(IVec3::splat(BRICK)))) {
-                self.set_cell(q, exposed(world, q));
-            }
-        }
+    /// A body with a collider made for `revision` of it.
+    fn take_in(&mut self, b: &VoxelBody, collider: &Collider, revision: u64) {
+        let rb = self.insert_body(b, collider);
+        self.handles.insert(
+            b.id,
+            Handle {
+                rb,
+                revision,
+                collider_cells: collider.cells(),
+                bounds: collider.bounds(),
+                fill: collider.fill,
+                around: (IVec3::MAX, IVec3::MIN),
+                last: WaterForce::default(),
+                rest: b.rest,
+                felt: false,
+                unbalanced: false,
+                settled: false,
+                pre: (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
+                pre_pose: Pose::from_parts(Vec3::ZERO, glam::Quat::IDENTITY),
+                may_hit: false,
+                boxed: matches!(collider.form, Form::Boxes(_)),
+                jointed: false,
+            },
+        );
     }
 
-    /// The collider of body `id`, worked out ahead (the body's shape must
-    /// not change before it is inserted).
-    pub(crate) fn set_ready(&mut self, id: u64, collider: Collider) {
-        self.ready.insert(id, collider);
+    /// The collider of body `id`, worked out ahead for this revision of it.
+    pub(crate) fn set_ready(&mut self, id: u64, collider: Collider, revision: u64) {
+        self.ready.insert(id, (collider, revision));
     }
 
     /// A carve only removes material. An occupied collider cell can disappear
@@ -941,7 +825,7 @@ impl Physics {
             return;
         }
         let Some(h) = self.handles.get_mut(&b.id) else { return };
-        let rests = rests && h.submerged == 0.0;
+        let rests = rests && h.last.submerged == 0.0;
         if h.settled == rests || (!rests && b.still > 0) {
             return;
         }
@@ -1015,22 +899,34 @@ impl Physics {
             let wf = water.force_on(b.id).unwrap_or_default();
             out.push(wf);
             let Some(h) = self.handles.get_mut(&b.id) else { continue };
-            if wf == h.last && (wf == WaterForce::default() || !h.unbalanced) {
+            let asleep = self.pw.bodies.get(h.rb).is_some_and(RigidBody::is_sleeping);
+            // (one that comes asleep from a save that does not say was so
+            // under just the force it gets, though in the first step the
+            // water has none for it yet)
+            let known = h.rest == Some(wf) || (asleep && h.rest.is_none());
+            if wf == h.last && known && (wf == WaterForce::default() || !h.unbalanced) {
                 continue;
             }
             let Some(cols) = self.pw.bodies.get(h.rb).map(|rb| rb.colliders().to_vec()).filter(|c| !c.is_empty()) else { continue };
             let touching = cols.iter().any(|&col| self.pw.narrow_phase.contact_pairs_with(col).any(|c| c.has_any_active_contact()));
             let rb = &mut self.pw.bodies[h.rb];
             let vol = b.solid as f32 * VOXEL_M.powi(3);
-            // A sleeping body wakes when the water around it changed, or when it
-            // was put to sleep mid-bob: in water, touching nothing, forces out of
-            // balance. (A stone resting on a river bed is touching and may sleep.)
+            // A sleeping body wakes when the water around it is no longer
+            // what it came to rest in, however slowly that came about, or
+            // when it was put to sleep mid-bob: in water, touching nothing,
+            // forces out of balance. (A stone resting on a river bed is
+            // touching and may sleep. What one from a save touches is not
+            // known until it wakes.)
             let weight = b.mass.mass_kg * g;
-            let unbalanced = wf.submerged > 0.0 && !touching && (wf.force.y - weight).abs() > 0.02 * weight;
-            let changed = (wf.force - h.last.force).length() > 0.02 * weight || (wf.torque - h.last.torque).length() > 0.02 * weight * 0.1;
-            let wake = (wf.submerged - h.submerged).abs() > 0.02 * vol || (rb.is_sleeping() && (unbalanced || changed));
+            h.felt |= !asleep;
+            let rest = *h.rest.get_or_insert(wf);
+            let unbalanced = h.felt && wf.submerged > 0.0 && !touching && (wf.force.y - weight).abs() > 0.02 * weight;
+            let changed = (wf.force - rest.force).length() > 0.02 * weight || (wf.torque - rest.torque).length() > 0.02 * weight * 0.1;
+            let wake = (wf.submerged - rest.submerged).abs() > 0.02 * vol || (asleep && (unbalanced || changed));
+            if wake || !asleep {
+                h.rest = Some(wf);
+            }
             h.unbalanced = unbalanced;
-            h.submerged = wf.submerged;
             rb.reset_forces(false);
             rb.reset_torques(false);
             rb.add_force(wf.force, wake);
@@ -1071,12 +967,18 @@ impl Physics {
         // Fracture can replace the colliders before impacts are queried.
         let mut reactions = contacts::Reactions::default();
         self.pw.integration_parameters.dt = dt / count as f32;
+        // Joints are as stiff as the solver's steps are short. The passes
+        // share the steps of a tick, so that a wheel that turns fast does
+        // not have every chain solved over again.
+        let steps = self.pw.integration_parameters.num_solver_iterations;
+        let jointed = (steps + JOINT_ITERATIONS).div_ceil(count).next_power_of_two().max(steps);
         for _ in 0..count {
             for (&id, h) in &mut self.handles {
                 let params = &self.pw.integration_parameters;
                 let rb = &mut self.pw.bodies[h.rb];
                 h.prepare_contact(rb);
-                let n = params.num_solver_iterations + rb.additional_solver_iterations();
+                let n = if h.jointed { jointed } else { steps };
+                rb.set_additional_solver_iterations(n - steps);
                 let fixed_axis = self.mechanisms.get(&id).is_some_and(|m| m.world_axis.is_some());
                 self.spin.begin(h.rb, rb, params.dt, n, fixed_axis);
             }
@@ -1096,7 +998,7 @@ impl Physics {
             }
             for (&id, &(h, ..)) in &self.joints {
                 if let Some(j) = self.pw.impulse_joints.get(h) {
-                    *reactions.impulses.entry(id).or_default() += self.joint_impulse(j);
+                    *reactions.impulses.entry(id).or_default() += joint_impulse(j) * jointed as f32;
                 }
             }
         }
@@ -1192,15 +1094,12 @@ impl Physics {
             let suspended = crate::joint::suspended(joints);
             let old = std::mem::replace(&mut self.mechanisms, Mechanism::collect(joints, bodies));
             for (&id, h) in &mut self.handles {
-                let more = if jointed.contains(&id) { JOINT_ITERATIONS } else { 0 };
+                h.jointed = jointed.contains(&id);
                 let machine = self.mechanisms.get(&id);
                 if machine.is_some() || old.contains_key(&id) {
                     Mechanism::configure(&mut self.pw, h, machine);
                 }
                 let Some(rb) = self.pw.bodies.get_mut(h.rb) else { continue };
-                if rb.additional_solver_iterations() != more {
-                    rb.set_additional_solver_iterations(more);
-                }
                 // The mass term of Rayleigh damping models losses of the
                 // whole suspension. The angular term in the joint acts on
                 // bending alone and cannot damp a common pendulum mode.
@@ -1338,17 +1237,6 @@ impl Physics {
         data
     }
 
-    /// What a joint carried in the last step along the directions it locks
-    /// and limits, N s (the solver keeps the impulse of one of its substeps).
-    fn joint_impulse(&self, ij: &ImpulseJoint) -> f32 {
-        let substeps = (self.pw.integration_parameters.num_solver_iterations + JOINT_ITERATIONS) as f32;
-        (0..3)
-            .map(|k| ij.impulses[k] * ij.impulses[k] + ij.data.limits[k].impulse * ij.data.limits[k].impulse + ij.data.motors[k].impulse.powi(2))
-            .sum::<f32>()
-            .sqrt()
-            * substeps
-    }
-
     /// The joints that carried more than their strength on average over
     /// [`SNAP_SECONDS`]. (Solved stiffly, a line that comes taut stops its
     /// load in one step, a shock no rope takes that fast: it gives a little
@@ -1381,12 +1269,13 @@ impl Physics {
             b.angvel = rb.angvel();
             b.sleeping = rb.is_sleeping();
             b.drowsy_s = rb.activation().time_since_can_sleep;
+            b.rest = h.rest;
         }
     }
 
-    /// Every mirrored chunk reflects the world's current revision.
+    /// Is the terrain collider what `world` makes of it now?
     pub fn terrain_in_sync(&self, world: &World) -> bool {
-        self.chunks.iter().all(|(&(x, y, z), &r)| world.chunk(IVec3::new(x, y, z)).is_none_or(|ch| ch.revision == r))
+        self.land.is_true_to(world)
     }
 
     /// Ray against a body's Rapier collider (world cells in, t in cells).
@@ -1404,16 +1293,32 @@ impl Physics {
         rb.colliders().iter().filter_map(hit).min_by(f32::total_cmp).map(|t| t / VOXEL_M)
     }
 
+    /// The bodies whose bounds overlap the box [`min`, `max`] (world cells).
+    pub fn bodies_near(&self, min: Vec3, max: Vec3) -> Vec<u64> {
+        let aabb = rapier3d::parry::bounding_volume::Aabb::new(min * VOXEL_M, max * VOXEL_M);
+        let near = |h: &Handle| {
+            let rb = self.pw.bodies.get(h.rb)?;
+            Some(rb.colliders().iter().any(|&c| self.pw.colliders[c].compute_aabb().intersects(&aabb)))
+        };
+        self.handles.iter().filter(|(_, h)| near(h) == Some(true)).map(|(&id, _)| id).collect()
+    }
+
     /// First body (by id) whose collider overlaps the box [`min`, `max`]
     /// (world cells), e.g. the walking player.
     pub fn body_in_box(&self, min: Vec3, max: Vec3) -> Option<u64> {
+        self.which_in_box(self.handles.keys().copied(), min, max)
+    }
+
+    /// The first of `ids` whose collider overlaps the box, as
+    /// [`Self::body_in_box`].
+    pub fn which_in_box(&self, ids: impl IntoIterator<Item = u64>, min: Vec3, max: Vec3) -> Option<u64> {
         let cm = VOXEL_M;
         let (lo, hi) = (min * cm, max * cm);
         let shape = rapier3d::parry::shape::Cuboid::new((hi - lo) * 0.5);
         let pose = Pose::from_translation((lo + hi) * 0.5);
         let aabb = rapier3d::parry::bounding_volume::Aabb::new(lo, hi);
-        for (&id, h) in &self.handles {
-            let Some(rb) = self.pw.bodies.get(h.rb) else { continue };
+        for id in ids {
+            let Some(rb) = self.handles.get(&id).and_then(|h| self.pw.bodies.get(h.rb)) else { continue };
             let hit = rb.colliders().iter().map(|&c| &self.pw.colliders[c]).any(|col| {
                 col.compute_aabb().intersects(&aabb)
                     && rapier3d::parry::query::intersection_test(&pose, &shape, col.position(), col.shape()).is_ok_and(|r| r.intersecting)
@@ -1583,7 +1488,10 @@ impl Physics {
     /// through it: it would fall out of the world, or sink again at once.
     /// Such a body comes up to the first open pcell above and is laid to
     /// rest there; a touch or an edit wakes it as usual. Returns how many.
+    /// (Land that is not there has buried no one, nor does it end in the
+    /// open: a ball on a rope beside it went up to the hook at a stroke.)
     pub fn surface_buried(&mut self, world: &World, bodies: &mut [VoxelBody]) -> u32 {
+        let solid = |q: IVec3| world.brick(q).map(stops_half);
         let mut lifted = 0;
         for b in bodies.iter_mut() {
             if b.sleeping {
@@ -1592,10 +1500,10 @@ impl Physics {
             let Some(h) = self.handles.get(&b.id) else { continue };
             let com = b.com_world();
             let q = com.floor().as_ivec3().div_euclid(IVec3::splat(RES));
-            if !self.mirrors(q * RES) || !solid(world, q) {
+            if !self.mirrors(q * RES) || solid(q) != Some(true) {
                 continue;
             }
-            let Some(up) = (1..64).find(|&k| !solid(world, q + IVec3::Y * k)) else { continue };
+            let Some(up) = (1..64).find(|&k| solid(q + IVec3::Y * k) == Some(false)) else { continue };
             // the centre ends half a pcell into the open
             b.pos.y += ((q.y + up) * RES) as f32 + 0.5 * RES as f32 - com.y;
             b.prev_pos = b.pos;
@@ -1614,13 +1522,12 @@ impl Physics {
 
     /// Is this cell's brick mirrored into the terrain collider?
     pub fn mirrors(&self, p: IVec3) -> bool {
-        self.bricks.contains(&key(p.div_euclid(IVec3::splat(BLOCK))))
+        self.land.holds(p.div_euclid(IVec3::splat(BLOCK)))
     }
 
     /// Terrain collider occupancy at a cell (tests / debug view).
     pub fn terrain_has(&self, p: IVec3) -> bool {
-        let vox = self.pw.colliders[self.terrain].shape().as_voxels().expect("voxels");
-        vox.voxel_state(p.div_euclid(IVec3::splat(RES))).is_some_and(|s| !s.is_empty())
+        self.land.has(p.div_euclid(IVec3::splat(RES)))
     }
 
     /// Set a body's pose directly (tests: rotate a body in place).
@@ -1637,13 +1544,19 @@ impl Physics {
 
 #[cfg(test)]
 mod tests {
-    use super::{AIR, *};
+    use super::*;
+
+    /// Land that is not loaded counts as solid.
+    fn exposed(world: &World, q: IVec3) -> bool {
+        let solid = |q| world.brick(q).is_none_or(stops_half);
+        solid(q) && [IVec3::X, IVec3::Y, IVec3::Z].iter().any(|&n| !solid(q + n) || !solid(q - n))
+    }
     use crate::body::density;
     use crate::material::ids::*;
     use crate::scene::{block, dm, dmf};
     use crate::sim::{Command, Sim};
     use crate::water::LITRE;
-    use crate::world::EditShape;
+    use crate::world::{EditShape, AIR};
     use glam::Quat;
     use std::collections::HashMap;
 
@@ -1667,7 +1580,7 @@ mod tests {
         let form = |cells: &mut dyn Iterator<Item = IVec3>| {
             let cells: Vec<_> = cells.map(|c| (c, STONE)).collect();
             let b = VoxelBody::from_world_cells(1, &cells);
-            (Collider::new(&b, |_, _| {}), b)
+            (Collider::new(&b), b)
         };
         let block = |lo: IVec3, hi: IVec3| (lo.z..hi.z).flat_map(move |z| (lo.y..hi.y).flat_map(move |y| (lo.x..hi.x).map(move |x| IVec3::new(x, y, z))));
         let boxes = |c: Collider| match c.form {
@@ -1863,6 +1776,49 @@ mod tests {
         eprintln!("collider vs drawn: {compared} ray pairs, max drawn-vs-collider deviation {worst:.5} cells");
         assert!(compared > 200, "{compared}");
         assert!(worst <= 0.01, "max deviation {worst} cells (expected exact agreement)");
+    }
+
+    /// The land is one collider to the solver, but what changes at one end
+    /// of it is no news at the other: neither an edit there nor a body that
+    /// rolls over land no one has been on wakes a pile that lies still.
+    #[test]
+    fn what_changes_far_away_wakes_no_one() {
+        let mut w = World::with_chunks(dm(6, 2, 2));
+        w.fill_box(IVec3::ZERO, dm(192, 4, 64), STONE);
+        let mut sim = Sim::new(w);
+        let crate_at = |x: i32, y: i32| {
+            let cells: Vec<_> = block(dm(4, 4, 4), PLANKS).iter().map(|c| (c.0 + dm(x, y, 30), c.1)).collect();
+            VoxelBody::from_world_cells(0, &cells)
+        };
+        let pile = [sim.spawn_body(crate_at(10, 4)), sim.spawn_body(crate_at(10, 8))];
+        let far = sim.spawn_body(crate_at(100, 4));
+        for _ in 0..240 {
+            sim.step();
+        }
+        assert!(sim.bodies.iter().all(|b| b.sleeping), "everything has come to rest");
+        let blocks = sim.rigid.stats.bricks_mirrored;
+        let asleep = |sim: &Sim, id: u64| sim.bodies.iter().find(|b| b.id == id).unwrap().sleeping;
+        // dug from under the far one, which rolls off along the land
+        let hole = EditShape::Box { min: dm(98, 1, 28), max: dm(102, 4, 36) };
+        sim.submit(Command::Edit { op_id: 1, shape: hole, material: AIR });
+        sim.step();
+        assert!(!asleep(&sim, far), "the hole is under this one");
+        let pushed = sim.bodies.iter().position(|b| b.id == far).unwrap();
+        sim.bodies[pushed].revision += 1;
+        sim.bodies[pushed].linvel = Vec3::new(8.0, 3.0, 0.0);
+        for t in 0..240 {
+            sim.step();
+            assert!(pile.iter().all(|&id| asleep(&sim, id)), "tick {t}: the pile was woken");
+        }
+        assert!(sim.rigid.stats.bricks_mirrored > blocks, "it came to new land");
+        // and from under the pile
+        sim.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: dm(8, 1, 28), max: dm(16, 4, 36) }, material: AIR });
+        let high = sim.bodies.iter().find(|b| b.id == pile[1]).unwrap().pos.y;
+        for _ in 0..60 {
+            sim.step();
+        }
+        let now = sim.bodies.iter().find(|b| b.id == pile[1]).unwrap().pos.y;
+        assert!(now < high - 2.0 * RES as f32, "the pile fell into the hole: {high} to {now}");
     }
 
     /// 100 small edits right next to a resting body — after every
@@ -2175,7 +2131,8 @@ mod tests {
 
     /// A board dropped into still water throws water out of the surface:
     /// the cells lose what is in the air, all of it comes back down, and the
-    /// volume adds up at every tick.
+    /// volume adds up at every tick. (It used to start out of the dent it
+    /// left, and most of it fell into the water beside that at once.)
     #[test]
     fn splash_takes_water_out_and_puts_it_back() {
         let room = (dm(4, 8, 40), dm(92, 48, 56));
@@ -2268,6 +2225,30 @@ mod tests {
         assert!(turned > std::f32::consts::FRAC_PI_6, "turned with the water: {} degrees", turned.to_degrees());
     }
 
+    /// A block that slides down a wall onto a ledge as wide as a hand meets
+    /// it with all it has: the wall touches it in far more places, but what
+    /// stops it is the ledge.
+    #[test]
+    fn a_ledge_takes_the_blow_of_what_slides_down_a_wall() {
+        let mut world = World::with_chunks(IVec3::splat(2) * RES);
+        world.fill_box(IVec3::ZERO, dm(20, 60, 60), STONE);
+        world.fill_box(dm(22, 0, 26), dm(23, 20, 34), STONE);
+        let mut sim = Sim::new(world);
+        let size = dm(5, 8, 8);
+        let mut b = VoxelBody::from_local(0, size, &block(size, STONE), dmf(20.05, 21.0, 26.0), Quat::IDENTITY);
+        b.linvel = Vec3::new(-2.0, -9.0, 0.0);
+        sim.spawn_body(b);
+        let had = 0.5 * sim.bodies[0].mass.mass_kg * 85.0;
+        let mut blows = vec![];
+        for _ in 0..12 {
+            sim.step();
+            blows.extend(sim.blows.iter().map(|b| b.energy));
+        }
+        let most = blows.iter().copied().fold(0.0, f32::max);
+        eprintln!("{most} J of {had} J: {blows:?}");
+        assert!(most > 0.9 * had, "{most} J of {had} J");
+    }
+
     /// The current carries a player standing in it; still water does not.
     #[test]
     fn the_current_carries_a_player_and_still_water_does_not() {
@@ -2286,19 +2267,43 @@ mod tests {
         assert!(still.abs() < 0.01 && flowing > 1.0, "still {still}, surge {flowing}");
     }
 
-    /// A felled crown clears every cell it leaves and collides where its
-    /// wood is; loose leaves alone still lie on the ground.
+    /// A wheel turns within its rim. Judged by the corners of its box, one
+    /// at two thirds of the speed that takes a second pass over all the
+    /// bodies would have them all solved twice.
     #[test]
-    fn flexible_crowns_clear_every_cell_and_keep_leaf_only_contacts() {
+    fn a_wheel_reaches_as_far_as_its_rim() {
+        let r = 12 * RES;
+        let disc = |p: &IVec3| (p.x * p.x + p.y * p.y) < r * r;
+        let all = (0..2 * RES).flat_map(|z| (-r..r).flat_map(move |y| (-r..r).map(move |x| IVec3::new(x, y, z))));
+        let cells: Vec<_> = all.filter(disc).map(|p| (p + IVec3::splat(400), PLANKS)).collect();
+        let wheel = VoxelBody::from_world_cells(1, &cells);
+        let bounds = Collider::new(&wheel).bounds();
+        let reach = bounds.radius(wheel.mass.com);
+        let corner = (0.5 * (bounds.hi - bounds.lo)).length();
+        assert!(reach >= r as f32 && reach < 1.1 * r as f32 && corner > 1.35 * r as f32, "{reach} of {r}, the corner at {corner}");
+        let mut p = Physics::new();
+        p.pw.gravity = Vec3::ZERO;
+        for (rim, passes) in [(0.9, 1), (1.4, 2)] {
+            let mut turning = wheel.clone();
+            turning.angvel = Vec3::Z * (rim * RES as f32 / reach / crate::sim::DT as f32);
+            p.sync(&World::new(), &[], &[]);
+            p.sync(&World::new(), &[], &[turning]);
+            assert_eq!(spin::slices(&p.pw, &p.handles), passes, "its rim going {rim} cells of the grid a tick");
+        }
+    }
+
+    /// A felled crown collides where its wood is; loose leaves alone still lie
+    /// on the ground.
+    #[test]
+    fn crowns_collide_with_their_wood_and_leaves_alone_as_they_are() {
         let mut cells = block(dm(2, 1, 1), LEAVES);
         cells.iter_mut().filter(|c| c.0.x < RES).for_each(|c| c.1 = LOG);
         let body = VoxelBody::from_world_cells(1, &cells);
-        let mut removed = 0;
-        assert_eq!(Collider::new(&body, |_, n| removed += n).bounds(), (Vec3::ZERO, Vec3::splat(RES as f32)), "leaves on wood carry nothing");
-        assert_eq!(removed as usize, cells.len());
+        let cube = Bounds::of(std::iter::once((IVec3::ZERO, IVec3::splat(RES - 1))));
+        assert_eq!(Collider::new(&body).bounds(), cube, "leaves on wood carry nothing");
         cells.retain(|c| c.1 == LEAVES);
         let leaves = VoxelBody::from_world_cells(2, &cells);
-        assert_eq!(Collider::new(&leaves, |_, _| ()).bounds(), (Vec3::ZERO, Vec3::splat(RES as f32)));
+        assert_eq!(Collider::new(&leaves).bounds(), cube);
     }
 
     /// The y, z, x cell order equals sorting the cells.

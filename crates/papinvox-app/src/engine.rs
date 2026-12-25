@@ -30,7 +30,7 @@ use crate::Game;
 use papinvox_core::lights::Flame;
 mod actions;
 mod builder;
-pub use builder::{BuildEvent, BuildTool};
+pub use builder::{BuildEvent, BuildTool, Land};
 pub use menu::Canvas as BuildCanvas;
 mod distance;
 mod exterior;
@@ -38,9 +38,10 @@ pub use distance::LoadState;
 mod fieldwork;
 mod menu;
 mod regions;
-pub use fieldwork::{young_tree, Effort, Gauge, Planting, Supply, Tally};
+pub use fieldwork::{young_tree, Effort, Gauge, Model, Planting, Supply, Tally};
 pub use regions::BoxOp;
 mod shapes;
+mod stride;
 pub(crate) use menu::branded_loading;
 use menu::Menu;
 pub use menu::{draw_loading, LoadStep, MenuPanel, Page as MenuPage, Tool};
@@ -48,7 +49,7 @@ pub use menu::{draw_loading, LoadStep, MenuPanel, Page as MenuPage, Tool};
 /// Grass stays bent behind the player this long, seconds.
 const TRAIL_S: f32 = 2.0;
 /// How many grass pushers the renderer takes.
-const MAX_PUSHERS: usize = papinvox_render::effects::MAX_PUSHERS;
+const MAX_PUSHERS: usize = papinvox_render::grass::MAX_PUSHERS;
 /// A message stays on screen this long, seconds (the last second fades).
 const MESSAGE_S: f32 = 4.0;
 /// Sounds kept for the window layer; older ones are dropped.
@@ -443,9 +444,12 @@ pub struct Engine {
     tick_change: Option<papinvox_render::TerrainChange>,
     upload_change: Option<papinvox_render::TerrainChange>,
     walking_world: exterior::WalkingWorld,
+    stride: stride::Stride,
     size: IVec3,
     next_op: u64,
-    last_edit_tick: u64,
+    /// The tool that was used last, and when it is ready for the next stroke
+    /// by the player's clock.
+    ready: (Tool, u64),
     brush_pulse: Option<(u64, bool)>,
     /// The left button threw a piece: it does not dig until it is let go.
     throw_click: bool,
@@ -454,8 +458,6 @@ pub struct Engine {
     trail: Vec<(Vec3, f32)>,
     /// The message on screen and how long it has been shown.
     message: (String, f32),
-    /// Distance walked since the last footstep, cells.
-    stride: f32,
     /// What the player's body did since the game last asked.
     effort: Effort,
     /// Bodies launched and the tick they were made: thrown once the
@@ -489,7 +491,7 @@ impl Engine {
             // the first view needs the distant tree models: drawn while the
             // engine is made, which takes few cores
             let scene = params.scene;
-            std::thread::spawn(move || papinvox_core::flora::prepare_scene_trees(scene));
+            papinvox_core::crew::Task::loading(move || papinvox_core::flora::prepare_scene_trees(scene));
         }
         let mut e = Self::generated(params, world);
         e.distance.kept = cache;
@@ -527,6 +529,7 @@ impl Engine {
         let mut e = Self {
             sim,
             walking_world: Default::default(),
+            stride: Default::default(),
             origin,
             camera: Camera::look_at(Vec3::ZERO, Vec3::X, 70.0),
             player: None,
@@ -571,13 +574,12 @@ impl Engine {
             upload_change: None,
             size,
             next_op: 1,
-            last_edit_tick: 0,
+            ready: (Tool::Build, 0),
             brush_pulse: None,
             throw_click: false,
             time: 0.0,
             trail: Vec::new(),
             message: (String::new(), 0.0),
-            stride: 0.0,
             effort: Effort::default(),
             launches: Vec::new(),
             ambience: Ambience::default(),
@@ -596,7 +598,7 @@ impl Engine {
     /// Size in chunks of a world that starts at the origin.
     fn extent(world: &World) -> Result<IVec3, String> {
         let mut hi = IVec3::splat(-1);
-        for &c in world.chunk_coords() {
+        for c in world.chunk_coords() {
             if c.min_element() < 0 {
                 return Err(format!("chunk {c} has a negative coordinate; build the world from the origin up"));
             }
@@ -965,7 +967,8 @@ impl Engine {
     /// generated world only the changed chunks), water, bodies, pending
     /// commands and the game's own data ([`Game::save_data`]).
     /// [`Engine::load`] reads it back.
-    pub fn save<G: Game>(&self, game: &G) -> Vec<u8> {
+    pub fn save<G: Game>(&mut self, game: &G) -> Vec<u8> {
+        self.build_event(BuildEvent::Settle);
         let data = game.save_data(self);
         let data = if game.save_player() { self.pack_player(&data) } else { data };
         papinvox_core::save::write_checkpoint_with(&self.sim, &self.origin, &data)
@@ -994,7 +997,7 @@ impl Engine {
 
     /// [`Engine::save`] to a file, replaced atomically (a crash leaves the old
     /// file or the new one). Creates the folder. Returns the size in bytes.
-    pub fn save_to<G: Game>(&self, game: &G, path: impl AsRef<Path>) -> Result<usize, String> {
+    pub fn save_to<G: Game>(&mut self, game: &G, path: impl AsRef<Path>) -> Result<usize, String> {
         let path = path.as_ref();
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -1040,7 +1043,6 @@ impl Engine {
         self.view.clear_effects = true;
         sim.world.clear_dirty();
         sim.encode_bodies = true;
-        self.last_edit_tick = sim.tick;
         self.brush_pulse = None;
         self.sim = sim;
         self.walking_world = Default::default();
@@ -1085,21 +1087,14 @@ impl Engine {
     /// [`Game::tick`], movement and carrying, the simulation step, then the
     /// GPU mirror.
     pub fn step<G: Game>(&mut self, game: &mut G) {
-        if self.controls.editing
-            && self.input.captured
-            && self.held.is_none()
-            && !self.throw_click
-            && !self.aboard()
-            && (self.menu.tool.repeats()
-                || self.menu.tool == Tool::Modules && self.builder.as_ref().is_some_and(|b| b.repeat(self, self.action_held(action::DIG))))
-            && self.sim.tick >= self.last_edit_tick + self.stroke_delay()
-        {
-            if self.action_held(action::DIG) {
-                self.apply_equipped(true);
-            } else if self.action_held(action::BUILD) {
-                self.apply_equipped(false);
-            }
-        }
+        self.tick(game);
+        self.sync_grid();
+    }
+
+    /// [`Engine::step`] without bringing the GPU mirror up to date: once a
+    /// frame does for all of its ticks.
+    pub(crate) fn tick<G: Game>(&mut self, game: &mut G) {
+        self.work_on();
         let tick = self.sim.tick;
         for (body, dir, speed, _) in self.launches.extract_if(.., |l| l.3 < tick) {
             self.sim.submit(Command::Throw { body, dir, speed });
@@ -1107,9 +1102,7 @@ impl Engine {
         game.tick(self);
         self.field_tick();
         self.grow_trees();
-        if self.controls.movement && !self.aboard() {
-            self.movement(DT as f32, true);
-        }
+        self.walk_on();
         self.carry();
         self.follow_land();
         let changes = self.sim.step();
@@ -1126,15 +1119,16 @@ impl Engine {
                 surface.y += 1;
             }
             self.effects.pump(surface.as_vec3() + Vec3::splat(0.5), drain, litres);
-            self.brush_pulse = Some((self.sim.tick, drain));
+            self.brush_pulse = Some((self.clock(), drain));
         }
         // Changes in a canopy or a fire can arrive every tick. Coalesce
         // grass scans for them, but expose newly dug ground immediately.
         let wet = |m| !blocks_ray(m);
         let litter = |m| wet(m) || papinvox_core::material::is_foliage(m) || matches!(m, ids::EMBER | ids::CHAR);
-        let runs = || changes.iter().flat_map(|cs| cs.runs.iter());
-        self.tick_change = None;
-        for r in runs() {
+        // (what the water shows has no runs)
+        let shown = changes.iter().any(|cs| cs.runs.is_empty() && !cs.bricks.is_empty());
+        self.tick_change = self.tick_change.max(shown.then_some(papinvox_render::TerrainChange::Water));
+        for r in changes.iter().flat_map(|cs| cs.runs.iter()) {
             let change = {
                 use papinvox_render::TerrainChange;
                 if wet(r.old) && wet(r.new) {
@@ -1160,7 +1154,6 @@ impl Engine {
             }
         }
         self.impact_sounds();
-        self.sync_grid();
     }
 
     /// A body whose velocity changed sharply this tick hit something: a
@@ -1213,7 +1206,7 @@ impl Engine {
             // already as they were
             self.uploads.push(if ready.is_empty() { self.grid.update(&self.sim.world, &dirty) } else { self.grid.update_for_detach(&self.sim.world, &dirty) });
         }
-        if let Some(up) = self.grid.set_scene(&self.sim.bodies, &self.field.props, &mut ready) {
+        if let Some(up) = self.grid.set_scene(&self.sim.bodies, &self.field.props.all, &mut ready) {
             self.uploads.push(up);
         }
     }
@@ -1259,7 +1252,7 @@ impl Engine {
             self.fires = self.find_fires();
         }
         self.effects.fires(&self.fires, self.camera.pos, self.settings.dt);
-        self.effects.look(&self.sim, self.camera.pos);
+        self.sim.watch(self.camera.pos);
         self.effects.update(&mut self.sim);
         for (at, strength) in self.effects.splashes.clone() {
             self.builtin_sound(Sound::Splash { strength }, Some(at), 0.4 + 0.6 * strength);
@@ -1316,13 +1309,12 @@ impl Engine {
     fn listen(&self) -> Ambience {
         let cpm = Self::cells_per_metre();
         let eye = self.camera.pos;
-        let water = &self.sim.water;
         // still water: surfaces in columns 2 m apart around the camera, the
         // near ones counting most
         let (mut calm, mut calm_at, mut calm_w) = (0.0f32, Vec3::ZERO, 0.0f32);
         for (dx, dz) in (-7..=7).flat_map(|z| (-7..=7).map(move |x| (x as f32, z as f32))) {
             let from = eye + Vec3::new(2.0 * dx, 6.0, 2.0 * dz) * cpm;
-            if let Some(y) = water.surface_under(&self.sim.world, from, (12.0 * cpm) as i32) {
+            if let Some(y) = papinvox_core::water::shown_surface(&self.sim.world, from, (12.0 * cpm) as i32) {
                 let at = from.with_y(y);
                 let d = at.distance(eye) / cpm;
                 let k = 1.0 / (1.0 + d * d / 9.0);
@@ -1333,7 +1325,7 @@ impl Engine {
         }
         // running water near by, by its speed, and falls by what they pour
         let (mut flow, mut flow_at) = (0.0f32, Vec3::ZERO);
-        let chart = &self.effects.chart;
+        let chart = &self.sim.sight.chart;
         let running = chart.scales()[0].running().map(|(x, z, v)| (Vec3::new(x, eye.y, z), 0.03 * (v - 0.25).min(1.0)));
         let falls = chart.feet_around().iter().map(|f| (f.at, 100.0 * f.flow));
         for (at, loud) in running.chain(falls) {
@@ -1413,7 +1405,7 @@ impl Engine {
     /// current brush, as the mouse buttons do. Digging reaches into a moving
     /// body when one is in front.
     pub fn use_tool(&mut self, dig: bool) {
-        self.last_edit_tick = self.sim.tick;
+        self.ready = (self.menu.tool, self.clock() + self.stroke_delay());
         let r = self.controls.brush;
         let cube = self.controls.cube_brush;
         let material = if dig { AIR } else { self.controls.materials.get(self.controls.selected).copied().unwrap_or(ids::STONE) };
@@ -1435,7 +1427,7 @@ impl Engine {
             if bt < world_t {
                 if dig {
                     self.edit(brush(cell), AIR);
-                    self.brush_pulse = Some((self.sim.tick, true));
+                    self.brush_pulse = Some((self.clock(), true));
                 }
                 return;
             }
@@ -1453,7 +1445,7 @@ impl Engine {
                     let (lo, hi) = shape.bounds();
                     // The tick runs the same check on the stamp's box: say
                     // so here rather than lose the placement without a word.
-                    if !self.sim.water.can_fill(&self.sim.world, &EditShape::Box { min: lo, max: hi }) {
+                    if !papinvox_core::water::can_fill(&self.sim.world, &EditShape::Box { min: lo, max: hi }) {
                         self.status = self.ui_text("No room for the water here").into();
                         return;
                     }
@@ -1469,7 +1461,7 @@ impl Engine {
                 }
             }
         }
-        self.brush_pulse = Some((self.sim.tick, dig));
+        self.brush_pulse = Some((self.clock(), dig));
     }
 
     /// The cells of `shape` a placement of `material` may fill, as a stamp
@@ -1788,18 +1780,6 @@ impl Engine {
         out
     }
 
-    /// Keep the walker on wall time when a support worker or the frame
-    /// budget prevents world ticks. Reuse the normal collision step, never
-    /// queue extra pushes, tool strokes or world commands. Bound long pauses.
-    pub(crate) fn catch_up_player(&mut self, dropped: f64) {
-        if dropped <= 0. || self.paused() || !self.controls.movement || self.player.is_none() || self.aboard() {
-            return;
-        }
-        for _ in 0..((dropped / DT).round() as usize).min(12) {
-            self.movement(DT as f32, false);
-        }
-    }
-
     /// Ticks between repeated strokes of the tool in hand while a button is
     /// held: its own pace, slowed by [`Controls::work_pace`] for a working
     /// tool.
@@ -1809,128 +1789,6 @@ impl Engine {
             (ticks as f32 * self.controls.work_pace.max(1.0)).round() as u64
         } else {
             ticks
-        }
-    }
-
-    /// Which way the keys and the stick point over the ground (a unit vector
-    /// or zero), and how far: a stick pushed half way walks half as fast.
-    fn heading(&self) -> (Vec3, f32) {
-        let (f, right, _) = self.camera.basis();
-        let ahead = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
-        let axis = |plus, minus| f32::from(self.action_held(plus)) - f32::from(self.action_held(minus));
-        let keys = Vec2::new(axis(action::RIGHT, action::LEFT), axis(action::FORWARD, action::BACK));
-        let stick = self.input.stick_move;
-        let amount = if keys != Vec2::ZERO { 1.0 } else { stick.length().min(1.0) };
-        let v = keys + stick;
-        ((ahead * v.y + right * v.x).with_y(0.0).normalize_or_zero(), amount)
-    }
-
-    fn movement(&mut self, dt: f32, push_bodies: bool) {
-        match self.player.take() {
-            Some(mut pl) => {
-                self.walk(&mut pl, dt, push_bodies);
-                self.player = Some(pl);
-            }
-            None => self.fly_on(dt),
-        }
-    }
-
-    fn fly_on(&mut self, dt: f32) {
-        let (mut v, mut amount) = self.heading();
-        for (key, way) in [(action::JUMP, Vec3::Y), (action::CROUCH, Vec3::NEG_Y)] {
-            if self.action_held(key) {
-                v += way;
-                amount = 1.0;
-            }
-        }
-        let speed = if self.action_held(action::RUN) { self.controls.fly_fast_speed } else { self.controls.fly_speed };
-        self.camera.pos += v.normalize_or_zero() * amount * speed * Self::cells_per_metre() * dt;
-    }
-
-    fn walk(&mut self, pl: &mut Player, dt: f32, push_bodies: bool) {
-        let cpm = Self::cells_per_metre();
-        let [run, crouch, jump] = [action::RUN, action::CROUCH, action::JUMP].map(|a| self.action_held(a));
-        let (heading, amount) = self.heading();
-        let lift = self.climbing_velocity(pl);
-        let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
-        self.sim.player_crouch_in(ground, pl, crouch);
-        let c = &self.controls;
-        let speed = if pl.swimming {
-            c.swim_speed / papinvox_core::player::SWIM_PACE
-        } else if pl.crouching {
-            c.walk_speed * 0.45
-        } else if run {
-            c.walk_speed * c.run_factor
-        } else {
-            c.walk_speed
-        };
-        let mut wish = heading * amount * speed * cpm;
-        if run && !pl.crouching && pl.on_ground && !pl.swimming && wish != Vec3::ZERO && c.run_factor > 1.0 {
-            self.effort.run_s += dt;
-        }
-        if let Some(pull) = lift {
-            wish = (pull.with_y(0.0) + wish * 0.42).clamp_length_max(11.0 * cpm);
-            pl.vel.y = pull.y;
-        }
-        let before = pl.clone();
-        self.sim.player_step_in(ground, pl, wish, jump, dt);
-        let under = ground.material((pl.pos - Vec3::Y * 0.5).floor().as_ivec3());
-        self.footsteps(&before, pl, run, under);
-        // leaning on a loose piece pushes it (not the one in hand)
-        if push_bodies {
-            let held = self.held.map(|h| h.0);
-            match self.sim.push_contact(pl, wish) {
-                Some(Command::Push { body, .. }) if Some(body) == held => {}
-                Some(push) => self.sim.submit(push),
-                None => {}
-            }
-        }
-        // the eye follows steps and crouching smoothly, never more than 30 cm behind
-        let eye = pl.eye();
-        let lag = 0.3 * cpm;
-        let y = if pl.on_ground { self.camera.pos.y + (eye.y - self.camera.pos.y) * (dt * 14.0).min(1.0) } else { eye.y };
-        self.camera.pos = eye.with_y(y.clamp(eye.y - lag, eye.y + lag));
-    }
-
-    /// Steps, jumps, landings and getting into water, heard at the feet.
-    /// `under`: what the player stands on.
-    fn footsteps(&mut self, before: &Player, pl: &Player, run: bool, under: MaterialId) {
-        let cpm = Self::cells_per_metre();
-        // m/s downward as the tick began
-        let fall = -before.vel.y / cpm;
-        let mut hear = |sound, volume| self.builtin_sound(sound, Some(pl.pos), volume);
-        if pl.swimming && !before.swimming {
-            hear(Sound::Splash { strength: (fall / 8.0).clamp(0.2, 1.0) }, 0.7);
-        }
-        if pl.on_ground && !before.on_ground && fall > 3.0 {
-            let strength = ((fall - 3.0) / 7.0).clamp(0.0, 1.0);
-            hear(Sound::Land { strength }, 0.5 + 0.5 * strength);
-            self.stride = 0.0;
-        } else if before.on_ground && !pl.on_ground && pl.vel.y > 0.0 {
-            hear(Sound::Jump, 0.5);
-            self.effort.jumps += 1;
-        } else if pl.climbing() && !before.climbing() {
-            // the hands on the edge
-            hear(Sound::Step { hardness: 0.5 }, 0.6);
-            self.effort.jumps += 1;
-        }
-        if !pl.swimming && !pl.on_ground {
-            return;
-        }
-        let pace = match () {
-            _ if pl.swimming => SWIM_STROKE_M,
-            _ if pl.crouching => STRIDE_M * 0.7,
-            _ if run => STRIDE_M * 1.3,
-            _ => STRIDE_M,
-        };
-        self.stride += (pl.pos - before.pos).with_y(0.0).length();
-        if self.stride > pace * cpm {
-            self.stride = 0.0;
-            if pl.swimming {
-                self.builtin_sound(Sound::Swim, Some(pl.pos), 0.5);
-            } else {
-                self.builtin_sound(Sound::Step { hardness: hardness(under) }, Some(pl.pos), if pl.crouching { 0.25 } else { 0.5 });
-            }
         }
     }
 }

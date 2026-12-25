@@ -144,7 +144,7 @@ fn run_probe(
 
 /// Headless device for tests/tools; `None` (with reason) when no adapter exists.
 pub fn headless_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo), String> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let instance = crate::instance();
     let adapter = pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
     )
@@ -328,11 +328,8 @@ mod tests {
         assert_eq!(bad, 0);
         assert!(ties <= rays.len() / 1000, "{ties} rays took the other cell at an edge");
         assert!(mats.iter().any(|&m| m > 255), "raw 16-bit bricks were not exercised");
-        let full_records = grid
-            .brick_entries()
-            .filter(|&e| e != 0 && e & papinvox_core::raycast::UNIFORM_BIT == 0)
-            .filter(|&e| grid.pool[e as usize - 1] & papinvox_core::packed::FULL_BIT != 0)
-            .count();
+        let full_records =
+            grid.brick_entries().filter(|&e| papinvox_core::raycast::record_at(e).is_some() && e & papinvox_core::packed::rays::ENTRY_FULL != 0).count();
         assert!(full_records > 0, "FULL records were not exercised");
     }
 
@@ -347,13 +344,11 @@ mod tests {
         // a few bodies apart, then a crowd whose boxes overlap (the hierarchy
         // must still give the nearest hit), then one body alone
         for count in [5u64, 48, 1] {
-            for format in [papinvox_core::raycast::BodyFormat::Bricks, papinvox_core::raycast::BodyFormat::Flat, papinvox_core::raycast::BodyFormat::Auto] {
-                bodies_match_cpu(&device, &queue, count, format);
-            }
+            bodies_match_cpu(&device, &queue, count);
         }
     }
 
-    fn bodies_match_cpu(device: &wgpu::Device, queue: &wgpu::Queue, count: u64, format: papinvox_core::raycast::BodyFormat) {
+    fn bodies_match_cpu(device: &wgpu::Device, queue: &wgpu::Queue, count: u64) {
         use papinvox_core::body::VoxelBody;
         use papinvox_core::material::ids;
         let mut rng = Rng::new(21 + count);
@@ -379,9 +374,7 @@ mod tests {
             bodies.push(VoxelBody::from_local(k + 1, d, &cells, pos, rot));
         }
         let mut grid = GpuGrid::new(IVec3::ZERO, IVec3::new(4, 4, 4));
-        grid.body_format = format;
         grid.set_bodies(&bodies).expect("bodies uploaded");
-        let flat = grid.body_slots.iter().filter(|s| s.is_flat()).count();
         let poses: Vec<(Vec3, glam::Quat)> = bodies.iter().map(|b| (b.pos, b.rot)).collect();
         let mut rays = vec![];
         for _ in 0..6000 {
@@ -409,10 +402,7 @@ mod tests {
                 }
             }
         }
-        eprintln!(
-            "body GPU, {count} bodies ({format:?}, {flat} flat): {same}/{} exact ({hits} hits), max |Δt| {max_dt:.5} cells, mismatches {bad}",
-            rays.len()
-        );
+        eprintln!("body GPU, {count} bodies: {same}/{} exact ({hits} hits), max |Δt| {max_dt:.5} cells, mismatches {bad}", rays.len());
         assert!(hits > 2000, "{hits}");
         // rotation is applied as quaternion on the CPU and as a matrix on the GPU:
         // rays grazing a cell edge may round differently (allow 0.2 %)
@@ -427,7 +417,6 @@ mod tests {
     #[test]
     fn gpu_water_surface_order() {
         use papinvox_core::material::ids::{STONE, WATER};
-        use papinvox_core::raycast::water_segment_reference;
         use papinvox_core::world::{EditShape, World, AIR};
         let Ok((device, queue, _)) = headless_device() else {
             eprintln!("water ray GPU test skipped: no GPU");
@@ -464,24 +453,7 @@ mod tests {
             }
             rays.push((o, fwd)); // centre pixel, checked by value below
         }
-        let gpu = probe_water(&device, &queue, &grid, &rays);
-        let mut bad = 0;
-        for (i, &(o, d)) in rays.iter().enumerate() {
-            let (e, x, r) = water_segment_reference(&w, IVec3::ZERO, dims * 8, o, d, 10_000);
-            let (ge, gx, gt, gm) = gpu[i];
-            let close = |a: f32, b: f32| (a < 0.0 && b < 0.0) || (a - b).abs() <= 0.01;
-            let hit_ok = match r {
-                RayResult::Hit(h) => gm == h.material as i32 && close(h.t, gt),
-                RayResult::Miss => gm == -1,
-                RayResult::StepLimit => gm == -2,
-            };
-            if !(close(e, ge) && close(x, gx) && hit_ok) {
-                bad += 1;
-                if bad < 5 {
-                    eprintln!("  water order differs: o={o} d={d}: cpu ({e}, {x}, {r:?}) gpu ({ge}, {gx}, {gt}, {gm})");
-                }
-            }
-        }
+        let gpu = same_water(&device, &queue, &w, &grid, &rays);
         let n = 24 * 24 + 1;
         let centre = |k: usize| gpu[k * n + n - 1];
         // above: water at 15, no exit before the floor, floor at 37.5
@@ -493,8 +465,6 @@ mod tests {
         // behind the wall: the wall hides the water completely
         let (e, x, t, m) = centre(2);
         assert!(e < 0.0 && x < 0.0 && (t - 2.5).abs() < 1e-3 && m == STONE as i32, "{:?}", centre(2));
-        eprintln!("water ray GPU: {} rays, mismatches {bad}", rays.len());
-        assert_eq!(bad, 0);
     }
 
     /// All-water groups (32³) and bricks are crossed in one step on the GPU:
@@ -504,7 +474,6 @@ mod tests {
     #[test]
     fn gpu_water_full_groups() {
         use papinvox_core::material::ids::{STONE, WATER};
-        use papinvox_core::raycast::water_segment_reference;
         use papinvox_core::world::{EditShape, World, AIR};
         let Ok((device, queue, _)) = headless_device() else {
             eprintln!("uniform water group GPU test skipped: no GPU");
@@ -546,25 +515,68 @@ mod tests {
                 rays.push((o, d));
             }
         }
-        let gpu = probe_water(&device, &queue, &grid, &rays);
-        let mut bad = 0;
-        for (i, &(o, d)) in rays.iter().enumerate() {
-            let (e, x, r) = water_segment_reference(&w, IVec3::ZERO, dims * 8, o, d, 10_000);
-            let (ge, gx, gt, gm) = gpu[i];
-            let close = |a: f32, b: f32| (a < 0.0 && b < 0.0) || (a - b).abs() <= 0.01;
-            let hit_ok = match r {
-                RayResult::Hit(h) => gm == h.material as i32 && close(h.t, gt),
-                RayResult::Miss => gm == -1,
-                RayResult::StepLimit => gm == -2,
-            };
-            if !(close(e, ge) && close(x, gx) && hit_ok) {
-                bad += 1;
-                if bad < 5 {
-                    eprintln!("  uniform water group differs: o={o} d={d}: cpu ({e}, {x}, {r:?}) gpu ({ge}, {gx}, {gt}, {gm})");
-                }
+        same_water(&device, &queue, &w, &grid, &rays);
+    }
+
+    /// Bricks of water with several other materials in them: a ray looks for
+    /// other cells of theirs before the water, in it and past it.
+    #[test]
+    fn gpu_water_among_other_materials() {
+        use papinvox_core::material::ids::{DIRT, GRAVEL, LOG, SAND, STONE, WATER};
+        use papinvox_core::world::{EditShape, World, AIR};
+        let Ok((device, queue, _)) = headless_device() else {
+            eprintln!("mixed water GPU test skipped: no GPU");
+            return;
+        };
+        let mut rng = Rng::new(41);
+        let mut w = World::new();
+        for i in 0..8 {
+            w.ensure_chunk(IVec3::new(i & 1, i >> 1 & 1, i >> 2));
+        }
+        w.apply_edit(1, EditShape::Box { min: IVec3::ZERO, max: IVec3::new(64, 45, 64) }, WATER);
+        let at = |rng: &mut Rng| Vec3::new(rng.f32(), rng.f32(), rng.f32()) * 64.0;
+        for i in 0..400 {
+            let m = [AIR, WATER, STONE, DIRT, SAND, GRAVEL, LOG][i % 7];
+            let shape = EditShape::Sphere { center: at(&mut rng).as_ivec3(), radius: 0.5 + 3.5 * rng.f32() };
+            w.apply_edit(2 + i as u64, shape, m);
+        }
+        let grid = GpuGrid::from_world(&w, IVec3::ZERO, IVec3::splat(8));
+        let mut rays = vec![];
+        while rays.len() < 6000 {
+            let (o, to) = (at(&mut rng), at(&mut rng));
+            if o.distance(to) > 1.0 {
+                rays.push((o, (to - o).normalize()));
             }
         }
-        eprintln!("uniform water group GPU: {} rays, {uniform_water} uniform water groups, mismatches {bad}", rays.len());
-        assert_eq!(bad, 0);
+        let seen = same_water(&device, &queue, &w, &grid, &rays);
+        let out = seen.iter().filter(|s| s.0 >= 0.0 && s.1 > s.0).count();
+        assert!(out > 1000, "rays that go through water and out of it: {out}");
+    }
+
+    /// What the GPU finds along `rays` (see [`probe_water`]): the water and
+    /// the first solid cell where the reference on the CPU has them.
+    fn same_water(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: &papinvox_core::world::World,
+        grid: &GpuGrid,
+        rays: &[(Vec3, Vec3)],
+    ) -> Vec<(f32, f32, f32, i32)> {
+        let gpu = probe_water(device, queue, grid, rays);
+        let close = |a: f32, b: f32| (a < 0.0 && b < 0.0) || (a - b).abs() <= 0.01;
+        let mut bad = vec![];
+        for (&(o, d), &(e, x, t, m)) in rays.iter().zip(&gpu) {
+            let (ce, cx, r) = papinvox_core::raycast::water_segment_reference(w, IVec3::ZERO, grid.dims * 8, o, d, 10_000);
+            let hit = match r {
+                RayResult::Hit(h) => m == h.material as i32 && close(h.t, t),
+                RayResult::Miss => m == -1,
+                RayResult::StepLimit => m == -2,
+            };
+            if !(close(ce, e) && close(cx, x) && hit) {
+                bad.push(format!("o={o} d={d}: cpu ({ce}, {cx}, {r:?}) gpu ({e}, {x}, {t}, {m})"));
+            }
+        }
+        assert!(bad.is_empty(), "{} of {} rays differ, among them {:#?}", bad.len(), rays.len(), &bad[..bad.len().min(4)]);
+        gpu
     }
 }

@@ -398,9 +398,10 @@ impl Flames {
         gas.layout = layout;
     }
 
-    pub(crate) fn draw<'a>(&'a self, rp: &mut wgpu::RenderPass<'a>) {
+    pub(crate) fn draw(&self, rp: &mut wgpu::RenderPass<'_>, group: &wgpu::BindGroup) {
         if let Some(gas) = self.gas.as_ref().filter(|g| !g.layout.pages.is_empty()) {
             rp.set_pipeline(&self.pipeline);
+            rp.set_bind_group(0, group, &[]);
             rp.set_bind_group(1, &gas.read[gas.current], &[]);
             rp.draw(0..36, 0..gas.layout.pages.len() as u32);
         }

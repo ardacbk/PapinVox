@@ -10,25 +10,30 @@ use wgpu::{BindingResource, BindingType, ShaderStages};
 /// How the shaders declare binding `number`. What a compute pass writes,
 /// the stages that draw only read.
 fn kind(number: u32, compute: bool) -> BindingType {
-    use wgpu::TextureViewDimension::{D2, D3};
+    use wgpu::TextureViewDimension::{D2Array, D2, D3};
     let storage = |read_only| BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None };
     let texture =
         |filterable, view_dimension| BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension, multisampled: false };
-    let out = |format| BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format, view_dimension: D2 };
+    let layers = |format, view_dimension| BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format, view_dimension };
+    let out = |format| layers(format, D2);
     match number {
-        PARAMS | EFFECT_PARAMS | LOOK_PARAMS | SUN_JOBS => {
+        PARAMS | EFFECT_PARAMS | GRASS_PARAMS | LOOK_PARAMS | SUN_MAPS => {
             BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
         }
-        HDR_OUT => out(HDR_FORMAT),
+        HDR_OUT | HALF_OUT => out(HDR_FORMAT),
+        CLOUD_SHADE_OUT => out(CLOUD_SHADE_FORMAT),
         DEPTH_OUT => out(SCENE_DEPTH_FORMAT),
         Z_OUT => out(SCENE_Z_FORMAT),
-        SUN_MAP_OUT | SUN_GLASS_OUT => out(SUN_MAP_FORMAT),
-        RIPPLES | CURRENTS | DEPTH | PICTURE | SUN_MAP | Z | SUN_GLASS => texture(false, D2),
+        SUN_MAP_OUT => layers(SUN_MAP_FORMAT, D2Array),
+        SUN_GLASS_OUT => layers(SUN_GLASS_FORMAT, D2Array),
+        SUN_MAP | SUN_GLASS => texture(false, D2Array),
+        RIPPLES | CURRENTS | DEPTH | PICTURE | Z | HALF => texture(false, D2),
         LOOK_NOISE => texture(true, D3),
-        LOOK_LUT => texture(true, D2),
+        LOOK_LUT | CLOUD_SHADE => texture(true, D2),
         LOOK_SAMPLER => BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         EFFECTS_DEPTH => BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: D2, multisampled: false },
-        PROBED | PARTICLES | DRAW_ARGS | ALIVE | GRASS | SKY_SAMPLES | RELIEF_CACHE | HITS | DAYLIGHT | FAINT_IMAGES | SURFACES | PLACES => storage(!compute),
+        PROBED | PARTICLES | DRAW_ARGS | ALIVE | GRASS | GRASS_TILES | GRASS_SHOWN | SKY_SAMPLES | RELIEF_CACHE | HITS | DAYLIGHT | LENT | SURFACES | PANES
+        | OWN_RAYS => storage(!compute),
         _ => storage(true),
     }
 }
@@ -57,7 +62,7 @@ pub(crate) const LOOK_LUT: u32 = 20;
 pub(crate) const LOOK_SAMPLER: u32 = 21;
 pub(crate) const SUN_MAP_OUT: u32 = 22;
 pub(crate) const SUN_MAP: u32 = 23;
-pub(crate) const SUN_JOBS: u32 = 24;
+pub(crate) const SUN_MAPS: u32 = 24;
 pub(crate) const LIGHTS: u32 = 25;
 pub(crate) const LIGHT_GRID: u32 = 26;
 pub(crate) const HIGHLIGHT: u32 = 27;
@@ -72,10 +77,20 @@ pub(crate) const SUN_GLASS: u32 = 35;
 pub(crate) const EFFECTS_DEPTH: u32 = 36;
 pub(crate) const SUN_GLASS_OUT: u32 = 37;
 pub(crate) const DAYLIGHT: u32 = 38;
-pub(crate) const FAINT_IMAGES: u32 = 39;
+pub(crate) const LENT: u32 = 39;
 pub(crate) const SURFACES: u32 = 40;
-pub(crate) const PLACES: u32 = 41;
+pub(crate) const SUN_TILES: u32 = 41;
 pub(crate) const CURRENTS: u32 = 43;
+pub(crate) const PANES: u32 = 44;
+pub(crate) const HALF_OUT: u32 = 45;
+pub(crate) const HALF: u32 = 46;
+pub(crate) const GRASS_PARAMS: u32 = 47;
+pub(crate) const GRASS_TILES: u32 = 48;
+pub(crate) const GRASS_JOBS: u32 = 49;
+pub(crate) const GRASS_SHOWN: u32 = 50;
+pub(crate) const CLOUD_SHADE: u32 = 51;
+pub(crate) const CLOUD_SHADE_OUT: u32 = 52;
+pub(crate) const OWN_RAYS: u32 = 53;
 
 /// The numbers one pass uses, and their layout.
 pub(crate) struct Slots {

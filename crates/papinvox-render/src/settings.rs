@@ -42,6 +42,9 @@ pub struct FrameSettings {
     /// A tint creeping in from the edges of the view (frost when cold):
     /// colour and reach, 0 (none) to 1.
     pub edge: [f32; 4],
+    /// How deep under water the eye is, in cells ([`papinvox_core::world::World::water_over`];
+    /// 0: it is not in water).
+    pub under_water: f32,
     /// An object to outline (the one under the crosshair).
     pub highlight: Option<Highlight>,
 }
@@ -119,6 +122,7 @@ impl Default for FrameSettings {
             snow: [0.; 3],
             sway: 1.0,
             edge: [0.0; 4],
+            under_water: 0.0,
             highlight: None,
         }
     }

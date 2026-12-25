@@ -4,6 +4,7 @@ use super::{Handle, Impact, Physics, VoxelBody, IMPACT_SPEED_MS};
 use crate::{RES, VOXEL_M};
 use glam::{Quat, Vec3};
 use rapier3d::prelude::{Collider, Pose};
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
@@ -81,13 +82,43 @@ impl Collision {
 /// The contact patch between two objects, including all their colliders.
 #[derive(Default)]
 struct Patch {
-    count: f32,
-    points: [Vec3; 2],
-    normal: Vec3,
-    moment: f32,
+    faces: SmallVec<[Face; 2]>,
     peak: f32,
     anchors: [Vec3; 2],
     span: [Vec3; 2],
+}
+
+/// The points of a patch that push one way. How the solver shares a load
+/// between them says nothing: they bear it evenly. But a face counts for as
+/// much as it pushes: a wall that something slides down touches it in far
+/// more places than the ledge that stops it.
+struct Face {
+    normal: Vec3,
+    push: f32,
+    count: f32,
+    points: [Vec3; 2],
+    moment: f32,
+}
+
+impl Patch {
+    /// The face that pushes along `normal`.
+    fn face(&mut self, normal: Vec3) -> &mut Face {
+        let i = self.faces.iter().position(|f| f.normal.dot(normal) > 0.999).unwrap_or_else(|| {
+            self.faces.push(Face { normal, push: 0., count: 0., points: [Vec3::ZERO; 2], moment: 0. });
+            self.faces.len() - 1
+        });
+        &mut self.faces[i]
+    }
+
+    /// The middle on each of the two, the way of the push and the mean
+    /// square of the arms.
+    fn sum(&self) -> ([Vec3; 2], Vec3, f32) {
+        let all: f32 = self.faces.iter().map(|f| f.push).sum();
+        let part = |f: &Face| f.push / all / f.count;
+        let points = [0, 1].map(|k| self.faces.iter().map(|f| f.points[k] * part(f)).sum());
+        let normal = self.faces.iter().map(|f| f.normal * f.push).sum::<Vec3>().normalize_or_zero();
+        (points, normal, self.faces.iter().map(|f| f.moment * part(f)).sum())
+    }
 }
 
 /// Convert metre-space witnesses to the collision lattice once. A
@@ -118,7 +149,7 @@ impl Handle {
         let com = rb.center_of_mass();
         let (v, w) = if rb.is_sleeping() { (Vec3::ZERO, Vec3::ZERO) } else { (rb.linvel(), rb.angvel()) };
         self.pre = (v, w, com);
-        let radius = super::spin::radius2(self.bounds, rb.local_center_of_mass() / VOXEL_M).sqrt() * VOXEL_M;
+        let radius = self.bounds.radius(rb.local_center_of_mass() / VOXEL_M) * VOXEL_M;
         let speed = v.length() + radius * w.length();
         self.may_hit = speed >= 0.5 * IMPACT_SPEED_MS;
         // A box needs prediction before a whole voxel grid does.
@@ -170,25 +201,26 @@ impl Physics {
                             let y = site(c2, m.subshape_pos2(), p.local_p2);
                             let (a, b) = if first { (x, y) } else { (y, x) };
                             let arm = h.pre_pose * (a * VOXEL_M) - h.pre.2;
+                            let push = p.data.impulse;
                             let e = met.entry(other).or_default();
-                            if p.data.impulse > e.peak {
-                                e.peak = p.data.impulse;
+                            if push > e.peak {
+                                e.peak = push;
                                 e.anchors = [a, b];
                             }
-                            e.span = if e.count == 0. { [b, b] } else { [e.span[0].min(b), e.span[1].max(b)] };
-                            e.count += 1.;
-                            e.points[0] += a;
-                            e.points[1] += b;
-                            e.normal += m.data.normal * side;
-                            e.moment += arm.length_squared();
+                            e.span = if e.faces.is_empty() { [b, b] } else { [e.span[0].min(b), e.span[1].max(b)] };
+                            let face = e.face(m.data.normal * side);
+                            face.push += push;
+                            face.count += 1.;
+                            face.points[0] += a;
+                            face.points[1] += b;
+                            face.moment += arm.length_squared();
                         }
                     }
                 }
             }
             for (other, patch) in met {
                 let oh = other.and_then(|o| self.handles.get(&o));
-                let [a, b] = patch.points.map(|p| p / patch.count);
-                let n = patch.normal.normalize_or_zero();
+                let ([a, b], n, moment) = patch.sum();
                 let at = h.pre_pose * (a * VOXEL_M);
                 let there = oh.map_or(b * VOXEL_M, |o| o.pre_pose * (b * VOXEL_M));
                 let at_point = |body: &Handle, p: Vec3| body.pre.0 + body.pre.1.cross(p - body.pre.2);
@@ -209,7 +241,7 @@ impl Physics {
                 };
                 let w = yield_of(h, at) + oh.map_or(0., |o| yield_of(o, there));
                 if w > 0. {
-                    let spread = (patch.moment / patch.count - (at - h.pre.2).length_squared()).max(0.);
+                    let spread = (moment - (at - h.pre.2).length_squared()).max(0.);
                     let point = if oh.is_some() { (at + there) * (0.5 / VOXEL_M) } else { b };
                     let hit = Impact { body: id, other, point, normal: n, speed, energy: 0.5 * speed * speed / w, spread };
                     let sites = [(a, h.pre_pose.rotation.inverse() * n), (b, oh.map_or(-n, |o| o.pre_pose.rotation.inverse() * -n))];

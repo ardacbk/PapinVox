@@ -170,7 +170,8 @@ impl Engine {
         let Some(seat) = self.field.seat.as_ref() else { return };
         let cpm = Self::cells_per_metre();
         let Some(b) = self.vessel() else { return };
-        let centre = b.com_world();
+        let (at, turned) = b.render_pose(self.stride.between);
+        let centre = at + turned * b.mass.com;
         let origin = centre + Vec3::Y * cpm * (1.16 - 0.59 * (seat.distance_m * 0.7).min(1.0));
         self.camera.pitch = self.camera.pitch.clamp(-1.18, 0.095);
         let back = -self.camera.forward();

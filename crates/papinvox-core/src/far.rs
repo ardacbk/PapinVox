@@ -14,18 +14,19 @@
 //! The renderer and walking collision both regenerate it from the seed.
 
 use crate::alpine;
+use crate::fasthash::FastMap;
 use crate::flora::{far_tree, FarSpecies, FarTree, FAR_VARIANTS};
-use crate::gen::{relief, small_world, GenParams, Scene};
+use crate::gen::{relief, small_world, GenParams, HeightGrid, Lines, Scene};
 use crate::lod::FarTerrain;
 use crate::material::ids::{DIRT, GRASS, GRAVEL, SAND, SANDSTONE, SNOW, STONE, WATER, WATERFALL, WHITEWATER};
 use crate::river::{stream_at, Columns, StreamAt};
-use crate::rng::{hash2, smoothstep, unit, value_noise};
+use crate::rng::{hash2, smoothstep, unit, value_noise, NoiseWalk};
 use crate::water::Veil;
-use crate::world::{Brick, Chunk, MaterialId, AIR, BRICK, CELLS_PER_BRICK, CHUNK};
+use crate::world::{brick_slot, cell_index_in_brick, Brick, Chunk, MaterialId, AIR, BRICK, BRICKS_PER_CHUNK, CELLS_PER_BRICK, CHUNK};
 use crate::RES;
 use glam::{IVec2, IVec3, Vec2};
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // Lengths below are in 10 cm units, like the landscape's.
 
@@ -108,7 +109,7 @@ fn species(h: u32, y: f32, site: f32) -> FarSpecies {
 }
 
 /// The ground of one column of level cells.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Col {
     /// Solid cells.
     h: i32,
@@ -121,26 +122,94 @@ struct Col {
     veil: [(i32, i32); 2],
 }
 
-impl Col {
-    #[inline]
-    fn material(&self, y: i32) -> MaterialId {
-        if y >= self.h {
-            if y < self.water {
-                WATER
-            } else if (self.veil[0].0..self.veil[0].1).contains(&y) {
-                WATERFALL
-            } else if (self.veil[1].0..self.veil[1].1).contains(&y) {
-                WHITEWATER
-            } else {
-                AIR
+const EIGHT: usize = BRICK as usize;
+
+/// Eight columns side by side along x, those of a brick.
+#[derive(Clone, Copy, Default)]
+struct Eight {
+    h: [i32; EIGHT],
+    top: [MaterialId; EIGHT],
+    sub: [MaterialId; EIGHT],
+    sub_lo: [i32; EIGHT],
+    water: [i32; EIGHT],
+    veil: [[(i32, i32); 2]; EIGHT],
+}
+
+impl Eight {
+    fn put(&mut self, x: usize, c: Col) {
+        (self.h[x], self.top[x], self.sub[x]) = (c.h, c.top, c.sub);
+        (self.sub_lo[x], self.water[x], self.veil[x]) = (c.sub_lo, c.water, c.veil);
+    }
+
+    /// Their cells from height `y0` up, a row of each height. Water that
+    /// falls is looked for where it is `veiled`.
+    fn fill(&self, y0: i32, veiled: bool, rows: &mut [[MaterialId; EIGHT]]) {
+        if veiled {
+            for (y, row) in (y0..).zip(rows.iter_mut()) {
+                for (m, veil) in row.iter_mut().zip(&self.veil) {
+                    let [body, white] = veil.map(|(lo, hi)| (lo..hi).contains(&y));
+                    *m = if body { WATERFALL } else { MaterialId::from(white) * WHITEWATER };
+                }
             }
-        } else if y == self.h - 1 {
-            self.top
-        } else if y >= self.sub_lo {
-            self.sub
-        } else {
-            STONE
         }
+        let (stone, sub, land, wet) = (over(&self.sub_lo, y0), over(&self.h, y0 + 1), over(&self.h, y0), over(&self.water, y0));
+        for (y, row) in (0i16..).zip(rows) {
+            // (a choice for each cell without a branch: all eight at once)
+            for x in 0..EIGHT {
+                let m = if y < wet[x] { WATER } else { row[x] };
+                let m = if y < land[x] { self.top[x] } else { m };
+                let m = if y < sub[x] { self.sub[x] } else { m };
+                row[x] = if y < stone[x] { STONE } else { m };
+            }
+        }
+    }
+}
+
+/// How far each border is over `y0`, for eight cells side by side (a
+/// function by itself: inlined, the compiler takes the cells one by one).
+#[inline(never)]
+fn over(borders: &[i32; EIGHT], y0: i32) -> [i16; EIGHT] {
+    borders.map(|b| (b - y0).clamp(i16::MIN.into(), i16::MAX.into()) as i16)
+}
+
+/// The ground over the cells of a column of chunks.
+struct Ground {
+    /// By brick columns along x, then the rows of cells along z.
+    eights: [Eight; 4 * CHUNK as usize],
+    /// For the bricks over each other: all stone under this, and the most
+    /// the land (with what falls) and the water reach up to.
+    bounds: [(i32, i32, i32); 16],
+}
+
+impl Ground {
+    fn new() -> Self {
+        Self { eights: [Eight::default(); 4 * CHUNK as usize], bounds: [(i32::MAX, i32::MIN, i32::MIN); 16] }
+    }
+
+    fn put(&mut self, x: usize, z: usize, c: Col) {
+        let (deep, top, wet) = &mut self.bounds[x / EIGHT + z / EIGHT * 4];
+        *deep = (*deep).min(c.sub_lo.min(c.h - 1));
+        *top = (*top).max(c.h.max(c.veil[0].1).max(c.veil[1].1));
+        *wet = (*wet).max(c.water);
+        self.eights[x / EIGHT + z * 4].put(x % EIGHT, c);
+    }
+
+    /// The brick of brick column `k` from height `y0` up, and what falls
+    /// through it.
+    fn brick(&self, k: usize, y0: i32, veiled: bool, falls: &[(usize, Veil)]) -> Brick {
+        let (deep, top, wet) = self.bounds[k];
+        if y0 + BRICK <= deep {
+            return Brick::Uniform(STONE);
+        }
+        if y0 >= top.max(wet) {
+            return Brick::Empty;
+        }
+        let mut d = [AIR; CELLS_PER_BRICK];
+        for (z, layer) in d.as_chunks_mut::<{ EIGHT * EIGHT }>().0.iter_mut().enumerate() {
+            self.eights[k % 4 + (k / 4 * EIGHT + z) * 4].fill(y0, veiled, layer.as_chunks_mut().0);
+        }
+        falls.iter().filter(|f| f.0 == k).for_each(|f| f.1.pour(y0, &mut d));
+        Brick::of(&d)
     }
 }
 
@@ -151,6 +220,29 @@ pub struct FarLand {
     size: Vec2,
     /// Local slots avoid the global cache lock for every overlapping tree.
     models: [[OnceLock<Arc<FarTree>>; FAR_VARIANTS as usize]; FarSpecies::Summer as usize + 1],
+    /// What columns next to each other have in common, kept for a while: the
+    /// stream across the ones over each other along z, by level and x, and
+    /// the trees whose crowns reach over many, by their squares.
+    lines: Mutex<FastMap<(u32, i32), Arc<Lines>>>,
+    trees: Mutex<FastMap<(i32, i32), Option<Tree>>>,
+}
+
+/// So many of each are kept.
+const LINES_KEPT: usize = 2048;
+const TREES_KEPT: usize = 1 << 14;
+
+/// What `kept` has for `key`, made here (outside the lock) if it has not.
+fn keep<K: std::hash::Hash + Eq, V: Clone>(kept: &Mutex<FastMap<K, V>>, most: usize, key: K, make: impl FnOnce() -> V) -> V {
+    if let Some(v) = kept.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let v = make();
+    let mut kept = kept.lock().unwrap();
+    if kept.len() >= most {
+        kept.clear();
+    }
+    kept.insert(key, v.clone());
+    v
 }
 
 impl FarLand {
@@ -161,6 +253,8 @@ impl FarLand {
         (p.scene.is_landscape() && !small_world(p)).then(|| Self {
             p: p.clone(),
             models: Default::default(),
+            lines: Default::default(),
+            trees: Default::default(),
             size: Vec2::new(size.x as f32, size.z as f32) / RES as f32,
         })
     }
@@ -248,14 +342,16 @@ impl FarLand {
     pub fn ground_y(&self, x: f32, z: f32) -> f32 {
         let res = RES as f32;
         let o = Vec2::new(x, z).floor().as_ivec2();
-        let h = crate::gen::height_grid(&self.p, o, 1, self.p.scene.height_step(), 1.0 / res, 0.0, |x, z, st| self.raised(x, z, st));
+        let grid = HeightGrid { side: 1, stride: self.p.scene.height_step(), cell: 1.0 / res, centre: 0.0 };
+        let h = grid.heights(&grid.lines(&self.p, o.x), o, |x, z, st| self.raised(x, z, st));
         (h[0] * res).round().max(1.0)
     }
 
     /// Heights at the middles of the 10 cm columns of a square, 10 cm units.
     #[cfg(test)]
     pub(crate) fn heights(&self, origin: IVec2, side: usize) -> Vec<f32> {
-        crate::gen::height_grid(&self.p, origin, side, 1, 1.0, 0.5, |x, z, st| self.raised(x, z, st))
+        let grid = HeightGrid { side, stride: 1, cell: 1.0, centre: 0.5 };
+        grid.heights(&grid.lines(&self.p, origin.x), origin, |x, z, st| self.raised(x, z, st))
     }
 
     fn spacing(&self) -> f32 {
@@ -345,27 +441,30 @@ impl FarLand {
         y >= water + 4.0 && y <= line
     }
 
-    /// Trees reaching the box from `lo` to `hi` (x, z).
+    /// Trees reaching the box from `lo` to `hi` (x, z). Boxes smaller than
+    /// a crown ask for the same ones again and again.
     fn trees_over(&self, lo: Vec2, hi: Vec2) -> Vec<Tree> {
+        let small = (hi - lo).max_element() < CROWN_MAX;
         let g0 = ((lo - CROWN_MAX) / self.spacing()).floor().as_ivec2();
         let g1 = ((hi + CROWN_MAX) / self.spacing()).floor().as_ivec2();
         let mut out = vec![];
         for gz in g0.y..=g1.y {
             for gx in g0.x..=g1.x {
-                out.extend(self.tree(gx, gz));
+                out.extend(if small { keep(&self.trees, TREES_KEPT, (gx, gz), || self.tree(gx, gz)) } else { self.tree(gx, gz) });
             }
         }
         out
     }
 
-    /// The ground of the column of level cells at (`x`, `z`) (centre, 10 cm
-    /// units) with the heights around it, in cells `cell` units wide.
-    fn col(&self, x: f32, z: f32, h: f32, around: [f32; 4], cell: f32, water: i32) -> Col {
+    /// The ground of the column of level cells `at` (x and z of its centre,
+    /// 10 cm units) with the heights around it, in cells `cell` units wide.
+    fn col(&self, cover: &mut Cover, at: Vec2, h: f32, around: [f32; 4], cell: f32, water: i32) -> Col {
+        let Vec2 { x, y: z } = at;
         let slope = (around[0] - around[1]).abs().max((around[2] - around[3]).abs()) / (2.0 * cell);
         let cells = ((h / cell).round() as i32).max(1);
         let wl = water as f32 * cell;
         let (top, sub) = match self.p.scene {
-            Scene::Alpine => self.alpine_ground(x, z, h, slope, wl),
+            Scene::Alpine => self.alpine_ground(cover, x, z, h, slope, wl),
             Scene::Wildwood | Scene::Vale => {
                 if cells < water {
                     (SAND, SAND)
@@ -385,7 +484,17 @@ impl FarLand {
     }
 }
 
+/// How what covers a mountain side varies from place to place.
+struct Cover {
+    wide: NoiseWalk,
+    fine: NoiseWalk,
+}
+
 impl FarLand {
+    fn cover(&self) -> Cover {
+        Cover { wide: NoiseWalk::new(self.p.seed ^ 0x5A0), fine: NoiseWalk::new(self.p.seed ^ 0x5A1) }
+    }
+
     fn snowy(&self, x: f32, z: f32, h: f32) -> bool {
         h > SNOW_LINE - 200.0 && h > SNOW_LINE + (value_noise(self.p.seed ^ 0x5A0, x / 600.0, z / 600.0) - 0.5) * 400.0
     }
@@ -421,13 +530,12 @@ impl FarLand {
     /// What lies on a mountain side: the steeper, the barer. Turf in the
     /// valleys, brown earth and scree on the slopes, rock where nothing
     /// holds, and snow that begins lower where it can lie.
-    fn alpine_ground(&self, x: f32, z: f32, h: f32, slope: f32, wl: f32) -> (MaterialId, MaterialId) {
-        let s = self.p.seed;
+    fn alpine_ground(&self, cover: &mut Cover, x: f32, z: f32, h: f32, slope: f32, wl: f32) -> (MaterialId, MaterialId) {
         if h < wl {
             return (SAND, SAND);
         }
-        let patch = value_noise(s ^ 0x5A0, x / 420.0, z / 420.0) - 0.5;
-        let fine = value_noise(s ^ 0x5A1, x / 61.0, z / 61.0) - 0.5;
+        let patch = cover.wide.at(x / 420.0, z / 420.0) - 0.5;
+        let fine = cover.fine.at(x / 61.0, z / 61.0) - 0.5;
         // Snow clings to all but the steepest faces high up; its lower edge
         // runs down the hollows and stops at the ribs.
         if h > alpine::SNOW_LINE + (slope - 0.9) * 420.0 + patch * 460.0 + fine * 300.0 {
@@ -463,14 +571,12 @@ fn put_row(chunks: &mut [Option<Chunk>], cy0: i32, x0: i32, x1: i32, y: i32, z: 
     let ly = y.rem_euclid(CHUNK);
     let mut x = x0;
     while x < x1 {
-        let bx = x / BRICK;
-        let end = x1.min((bx + 1) * BRICK);
-        let brick = ch.brick_mut((bx + (ly / BRICK) * 4 + (z / BRICK) * 16) as usize);
-        for lx in x..end {
-            let i = ((lx % BRICK) + (ly % BRICK) * BRICK + (z % BRICK) * BRICK * BRICK) as usize;
-            if brick.get(i) == AIR {
-                brick.set(i, m);
-            }
+        let end = x1.min((x / BRICK + 1) * BRICK);
+        let slot = brick_slot(IVec3::new(x, ly, z));
+        if !matches!(ch.brick(slot), Brick::Uniform(_)) {
+            let first = cell_index_in_brick(IVec3::new(x, ly, z));
+            let row = &mut ch.brick_mut(slot).cells_mut()[first..first + (end - x) as usize];
+            row.iter_mut().filter(|c| **c == AIR).for_each(|c| *c = m);
         }
         x = end;
     }
@@ -503,13 +609,9 @@ impl FarLand {
             for iy in (y_lo - first_y).max(min_y)..(y_hi - first_y).min(max_y) {
                 let y = first_y + iy;
                 let k = (iy + lv.ys * iz) as usize;
-                for &(x0, x1, m) in &lv.runs[lv.rows[k] as usize..lv.rows[k + 1] as usize] {
-                    if i32::from(x1) <= left {
-                        continue;
-                    }
-                    if i32::from(x0) >= right {
-                        break;
-                    }
+                let runs = &lv.runs[lv.rows[k] as usize..lv.rows[k + 1] as usize];
+                let runs = &runs[runs.partition_point(|r| i32::from(r.1) <= left)..];
+                for &(x0, x1, m) in runs.iter().take_while(|r| i32::from(r.0) < right) {
                     let (x0, x1) = if mx { (-(x1 as i32), -(x0 as i32)) } else { (x0 as i32, x1 as i32) };
                     put_row(chunks, cy0, base.x + x0 - o.x, base.x + x1 - o.x, y, z, m);
                 }
@@ -552,56 +654,46 @@ impl FarTerrain for FarLand {
             let span = ((12.0 / cell) as i32).clamp(2, 8);
             1 << (31 - span.leading_zeros())
         };
-        let hs = crate::gen::height_grid(&self.p, o - IVec2::ONE, N, step, cell, centre, |x, z, st| self.raised(x, z, st));
-        let streams: Vec<StreamAt> = (0..CHUNK).map(|lx| self.stream(((o.x + lx) as f32 + centre) * cell)).collect();
-        let mut cols = vec![Col { h: 0, top: AIR, sub: AIR, sub_lo: 0, water: 0, veil: [(0, 0); 2] }; (CHUNK * CHUNK) as usize];
-        // A vertical stack of bricks shares one ground-height interval.
-        let mut bounds = [(i32::MAX, i32::MIN, i32::MIN); 16];
+        let grid = HeightGrid { side: N, stride: step, cell, centre };
+        let lines = keep(&self.lines, LINES_KEPT, (shift, cx), || Arc::new(grid.lines(&self.p, o.x - 1)));
+        let hs = grid.heights(&lines, o - IVec2::ONE, |x, z, st| self.raised(x, z, st));
+        let streams = &lines.cells[1..=CHUNK as usize];
+        let mut cover = self.cover();
+        let mut ground = Ground::new();
+        let mut veiled = false;
         for lz in 0..CHUNK as usize {
-            for lx in 0..CHUNK as usize {
+            for (lx, st) in streams.iter().enumerate() {
                 let k = (lx + 1) + (lz + 1) * N;
                 let (x, z) = (((o.x + lx as i32) as f32 + 0.5) * cell, ((o.y + lz as i32) as f32 + 0.5) * cell);
-                let st = &streams[lx];
                 let water = (st.level(z) / cell).round() as i32;
-                let mut col = self.col(x, z, hs[k], [hs[k + 1], hs[k - 1], hs[k + N], hs[k - N]], cell, water);
+                let mut col = self.col(&mut cover, Vec2::new(x, z), hs[k], [hs[k + 1], hs[k - 1], hs[k + N], hs[k - N]], cell, water);
                 if st.ledge(z) {
                     (col.top, col.sub) = (STONE, STONE);
                 }
-                if shift > 0 {
-                    let cells = |(a, b): (f32, f32)| {
-                        if b > a {
-                            ((a / cell).round() as i32, ((b / cell).round() as i32).max((a / cell).round() as i32 + 1))
-                        } else {
-                            (0, 0)
-                        }
-                    };
-                    col.veil = st.veil(z, cell).map_or([(0, 0); 2], |v| v.map(cells));
+                if let Some(veil) = (shift > 0).then(|| st.veil(z, cell)).flatten() {
+                    veiled = true;
+                    let cells = |v: f32| (v / cell).round() as i32;
+                    col.veil = veil.map(|(a, b)| if b > a { (cells(a), cells(b).max(cells(a) + 1)) } else { (0, 0) });
                 }
-                // (rock that is all one material, and air)
-                let (deep, top, wet) = &mut bounds[lx / BRICK as usize + 4 * (lz / BRICK as usize)];
-                *deep = (*deep).min(col.sub_lo.min(col.h - 1));
-                *top = (*top).max(col.h.max(col.veil[0].1).max(col.veil[1].1));
-                *wet = (*wet).max(water);
-                cols[lx + lz * CHUNK as usize] = col;
+                ground.put(lx, lz, col);
             }
         }
         // the finest cells have the falls as the simulation knows them
-        let mut veils: Vec<(i32, i32, Veil)> = vec![];
+        let mut falls: Vec<(usize, Veil)> = vec![];
         let mut river = None;
         for k in (0..16).filter(|_| shift == 0) {
-            let (bx, bz) = (k % 4, k / 4);
-            let c = (o.x / BRICK + bx, o.y / BRICK + bz);
-            if streams[(bx * BRICK) as usize].below_ledge(c.1 as f32 + 0.5) {
+            let c = (o.x / BRICK + k as i32 % 4, o.y / BRICK + k as i32 / 4);
+            if streams[k % 4 * EIGHT].below_ledge(c.1 as f32 + 0.5) {
                 let found = river.get_or_insert_with(|| Columns::new(&self.p)).veils(c);
-                veils.extend(found.into_iter().map(|v| (bx, bz, v)));
+                falls.extend(found.into_iter().map(|v| (k, v)));
             }
         }
-        for (bx, bz, v) in &veils {
-            let b = &mut bounds[(bx + 4 * bz) as usize];
-            b.1 = b.1.max(v.rows().1);
+        for (k, v) in &falls {
+            let top = &mut ground.bounds[*k].1;
+            *top = (*top).max(v.rows().1);
         }
-        let lowest = bounds.iter().map(|b| b.0).min().unwrap();
-        let highest = bounds.iter().map(|b| b.1.max(b.2)).max().unwrap();
+        let lowest = ground.bounds.iter().map(|b| b.0).min().unwrap();
+        let highest = ground.bounds.iter().map(|b| b.1.max(b.2)).max().unwrap();
         let mut chunks: Vec<Option<Chunk>> = cy
             .clone()
             .map(|cy| {
@@ -612,50 +704,16 @@ impl FarTerrain for FarLand {
                 if y0 + CHUNK <= lowest {
                     return Some(Chunk::uniform(STONE));
                 }
-                let mut ch = Chunk::default();
-                let mut any = false;
-                for bz in 0..4 {
-                    for bx in 0..4 {
-                        let (deep, hmax, wet) = bounds[(bx + 4 * bz) as usize];
-                        for by in 0..4 {
-                            let b0 = y0 + by * BRICK;
-                            let slot = (bx + by * 4 + bz * 16) as usize;
-                            let brick = if b0 + BRICK <= deep {
-                                Brick::Uniform(STONE)
-                            } else if b0 >= hmax.max(wet) {
-                                continue;
-                            } else {
-                                let mut d = Box::new([AIR; CELLS_PER_BRICK]);
-                                for lz in 0..BRICK {
-                                    for lx in 0..BRICK {
-                                        let c = &cols[(bx * BRICK + lx + (bz * BRICK + lz) * CHUNK) as usize];
-                                        for ly in 0..BRICK {
-                                            d[(lx + ly * BRICK + lz * BRICK * BRICK) as usize] = c.material(b0 + ly);
-                                        }
-                                    }
-                                }
-                                for (_, _, v) in veils.iter().filter(|v| (v.0, v.1) == (bx, bz)) {
-                                    v.pour(b0, &mut d);
-                                }
-                                let mut b = Brick::Mixed(d);
-                                b.compact();
-                                b
-                            };
-                            if brick != Brick::Empty {
-                                *ch.brick_mut(slot) = brick;
-                                any = true;
-                            }
-                        }
-                    }
-                }
-                any.then_some(ch)
+                let bricks = (0..BRICKS_PER_CHUNK).map(|slot| ground.brick(slot % 4 + slot / 16 * 4, y0 + (slot / 4 % 4) as i32 * BRICK, veiled, &falls));
+                Some(Chunk::of(bricks)).filter(|ch| !ch.is_collapsed())
             })
             .collect();
         // the caves of the fine cells, before the trees whose roots fill them
         if let Some(caves) = crate::caves::Caves::new(&self.p).filter(|_| shift == 0) {
-            for (cy, slot) in cy.clone().zip(chunks.iter_mut()) {
-                let Some(ch) = slot else { continue };
-                caves.carve(IVec3::new(cx, cy, cz), |lx, lz| cols[(lx + lz * CHUNK) as usize].h, ch);
+            if let Some(under) = caves.under(cx, cz, |lx, lz| ground.eights[lx / EIGHT + lz * 4].h[lx % EIGHT]) {
+                for (cy, ch) in cy.clone().zip(&mut chunks).filter_map(|(cy, ch)| Some((cy, ch.as_mut()?))) {
+                    under.carve(cy, ch);
+                }
             }
         }
         if self.p.trees {
@@ -777,8 +835,8 @@ mod tests {
             }
             for x in [-3000.0, -700.0, -100.0, 800.0, 4000.0] {
                 for h in [96.0, 97.0, 140.0, 380.0] {
-                    assert_eq!(land.col(x, 200.0, h, [h; 4], 1.0, 96).top, GRASS);
-                    assert_eq!(land.col(x, 200.0, h, [h - 2.0, h + 2.0, h, h], 1.0, 96).top, STONE);
+                    assert_eq!(land.col(&mut land.cover(), Vec2::new(x, 200.0), h, [h; 4], 1.0, 96).top, GRASS);
+                    assert_eq!(land.col(&mut land.cover(), Vec2::new(x, 200.0), h, [h - 2.0, h + 2.0, h, h], 1.0, 96).top, STONE);
                 }
             }
         }
@@ -797,11 +855,11 @@ mod tests {
         assert!(copper > 100 && birch > 85, "copper {copper}, birch {birch}");
         for cell in [1.0, 4.0, 16.0] {
             let h = 600.0;
-            let face = far.col(-3500.0, 2600.0, h, [h + cell, h - cell, h, h], cell, 0);
-            assert_eq!(face.material(face.h - 1), SANDSTONE);
-            assert_eq!(face.material(face.h - 2), SANDSTONE);
-            let meadow = far.col(-3500.0, 2600.0, h, [h; 4], cell, 0);
-            assert_eq!(meadow.material(meadow.h - 1), GRASS);
+            let at = Vec2::new(-3500.0, 2600.0);
+            let face = far.col(&mut far.cover(), at, h, [h + cell, h - cell, h, h], cell, 0);
+            assert_eq!((face.top, face.sub), (SANDSTONE, SANDSTONE));
+            let meadow = far.col(&mut far.cover(), at, h, [h; 4], cell, 0);
+            assert_eq!(meadow.top, GRASS);
         }
     }
 

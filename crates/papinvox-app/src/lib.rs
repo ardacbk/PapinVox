@@ -30,13 +30,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Wall time the ticks of one frame may take (s); the rest of the ticks due
-/// are dropped, so slow ticks slow the game instead of stalling the frames.
-const TICK_BUDGET_S: f64 = 0.025;
-
 use glam::Vec2;
+use pace::Pace;
 use papinvox_core::gen::GenParams;
-use papinvox_core::sim::FixedClock;
 use papinvox_core::world::World;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
@@ -56,6 +52,7 @@ mod gfx;
 pub mod import;
 pub mod land_cache;
 pub mod measure;
+mod pace;
 pub mod pad;
 pub mod saves;
 pub mod settings;
@@ -63,10 +60,10 @@ mod views;
 pub mod weather;
 
 pub use engine::{
-    draw_loading, young_tree, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Effort, Engine, Gauge, GpuInfo, Input, LoadState, LoadStep,
-    MenuPage, MenuPanel, Planting, Supply, Tally, Tool, ViewRequests,
+    draw_loading, young_tree, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Effort, Engine, Gauge, GpuInfo, Input, Land, LoadState, LoadStep,
+    MenuPage, MenuPanel, Model, Planting, Supply, Tally, Tool, ViewRequests,
 };
-pub use gfx::{Gfx, Offscreen};
+pub use gfx::{save_bmp, Gfx, LiveFrame, Offscreen};
 pub use winit::event::MouseButton;
 pub use winit::keyboard::KeyCode;
 pub use {glam, papinvox_core, papinvox_render};
@@ -307,7 +304,7 @@ pub fn run<G: Game, S: Into<Start>>(config: Config, world: impl FnOnce() -> S, g
 
 /// Run `game` on an engine built beforehand (`config.on_foot` is not used).
 pub fn run_engine<G: Game>(config: Config, engine: Engine, game: G) -> Result<(), String> {
-    papinvox_core::gen::frame_thread();
+    papinvox_core::crew::frame_thread();
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut runner = Runner::new(config, engine, game);
@@ -320,7 +317,7 @@ pub fn run_engine<G: Game>(config: Config, engine: Engine, game: G) -> Result<()
 /// world takes seconds to generate), then while the first view
 /// is built.
 pub fn run_loading<G: Game + Send>(config: Config, make: impl FnOnce() -> Result<(Engine, G), String> + Send + 'static) -> Result<(), String> {
-    papinvox_core::gen::frame_thread();
+    papinvox_core::crew::frame_thread();
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut boot = Boot {
@@ -373,7 +370,7 @@ impl<G: Game> Runner<G> {
             engine,
             game,
             win: None,
-            clock: FixedClock::default(),
+            pace: Pace::default(),
             last_frame: Instant::now(),
             frame: 0,
             grabbed: false,
@@ -436,7 +433,7 @@ impl Surfaced {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = Arc::new(el.create_window(attrs).map_err(|e| format!("window: {e}"))?);
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = papinvox_render::instance();
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
         let (adapter, device, queue) = Gfx::device(&instance, Some(&surface), true)?;
         let info = adapter.get_info();
@@ -650,33 +647,12 @@ struct Fps {
     shown: f32,
 }
 
-/// Tick budget, streaming readiness and player catch-up are shared by
-/// the interactive window and real-time offscreen runs.
-fn advance_live<G: Game>(clock: &mut FixedClock, engine: &mut Engine, game: &mut G, dt: f64) -> f32 {
-    let dropped = clock.dropped_time;
-    let (n, alpha) = clock.advance(dt * f64::from(engine.controls.time_pace));
-    // paused: the ticks that came due are dropped, not caught up later
-    let n = if engine.paused() { 0 } else { n };
-    // slow ticks (a heap of pieces tumbling) slow the game down rather
-    // than piling up: past the budget the remaining ticks are dropped
-    let start = Instant::now();
-    for k in 0..n {
-        if (k > 0 && start.elapsed().as_secs_f64() > TICK_BUDGET_S) || !engine.sim.step_ready() {
-            clock.dropped_time += (n - k) as f64 * papinvox_core::sim::DT;
-            break;
-        }
-        engine.step(game);
-    }
-    engine.catch_up_player(clock.dropped_time - dropped);
-    alpha
-}
-
 struct Runner<G: Game> {
     config: Config,
     engine: Engine,
     game: G,
     win: Option<Win>,
-    clock: FixedClock,
+    pace: Pace,
     last_frame: Instant,
     frame: u32,
     /// Whether the window holds the cursor now (follows `input.captured`).
@@ -724,7 +700,7 @@ impl<G: Game> Runner<G> {
             self.loading = None;
             self.engine.end_loading();
             // the time spent loading is not simulated
-            self.clock = FixedClock::default();
+            self.pace = Pace::default();
             self.last_frame = Instant::now();
         }
     }
@@ -741,7 +717,7 @@ impl<G: Game> Runner<G> {
         if let Some(p) = &mut self.pads {
             p.poll(&mut self.engine, &mut self.game);
         }
-        let alpha = advance_live(&mut self.clock, &mut self.engine, &mut self.game, dt);
+        self.pace.begin(&mut self.engine, &mut self.game, dt);
         self.engine.frame(&mut self.game, dt as f32);
         if self.engine.view.quit {
             let _ = self.engine.store_settings();
@@ -777,10 +753,11 @@ impl<G: Game> Runner<G> {
         });
         let Some(frame) = acquire(&w.surface, &w.gfx.device, &w.config) else { return };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        w.gfx.draw(&mut self.engine, alpha, self.frame, &view);
+        w.gfx.draw(&mut self.engine, self.pace.alpha, self.frame, &view);
         w.window.pre_present_notify();
         frame.present();
         self.frame = self.frame.wrapping_add(1);
+        self.pace.after(&mut self.engine, &mut self.game, || w.gfx.busy());
     }
 
     /// Hold or free the cursor when the game or the controls changed
@@ -971,30 +948,3 @@ impl<G: Game> ApplicationHandler for Runner<G> {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctest;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A quarter of the pace is a quarter of the ticks, and of the time the
-    /// sparks and the water rings go by.
-    #[test]
-    fn slow_motion_slows_everything_alike() {
-        use papinvox_core::world::World;
-        let ticks = |pace: f32| {
-            let mut e = Engine::with_chunks(World::with_chunks(glam::IVec3::ONE), glam::IVec3::ONE);
-            e.input.captured = true;
-            e.controls.time_pace = pace;
-            let (mut clock, mut shown) = (FixedClock::default(), 0.0);
-            for _ in 0..120 {
-                advance_live(&mut clock, &mut e, &mut (), 1.0 / 60.0);
-                e.frame(&mut (), 1.0 / 60.0);
-                shown += e.settings.dt;
-            }
-            (e.sim.tick, shown)
-        };
-        let ((all, time), (slow, slow_time)) = (ticks(1.0), ticks(0.25));
-        assert!((119..=120).contains(&all) && (29..=30).contains(&slow), "{all} ticks, {slow} slowed");
-        assert!((time - 2.0).abs() < 1e-3 && (slow_time - 0.5).abs() < 1e-3, "{time} s, {slow_time} s");
-    }
-}
