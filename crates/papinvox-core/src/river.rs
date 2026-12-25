@@ -11,7 +11,6 @@
 //! it, to the unit. Everything here is a function of the seed and the
 //! place, so the land, the distance and the simulation agree on it.
 
-use crate::fasthash::FastMap;
 use crate::gen::{ease, small_world, GenParams};
 use crate::rng::hash2;
 use crate::sim::DT;
@@ -423,25 +422,40 @@ impl StreamAt {
     }
 }
 
+/// The place of a line that is kept, with its x.
+type Kept = Mutex<Option<(i32, StreamAt)>>;
+
 /// The river by 10 cm columns: what runs from each to the next, and what
 /// falls through the air past the ledges.
 pub(crate) struct Columns {
     p: GenParams,
-    /// (What depends on x alone is asked for all along each line.)
-    lines: Mutex<FastMap<i32, StreamAt>>,
+    /// What depends on x alone is asked for all along each line: the line at
+    /// x is kept in place x modulo their number until another needs that.
+    /// (One map for all of them had every thread wait for the others. And it
+    /// was emptied when it was full, which the widest chart round the eye did
+    /// to it at every row: 41 ms for one frame.)
+    lines: Box<[Kept]>,
 }
 
+/// Lines kept for one chunk and what falls into it.
+pub(crate) const LINES_OF_A_CHUNK: i32 = 64;
+/// And for a simulation: more than the widest chart of its water has.
+const LINES: i32 = 2 * crate::water::ACROSS * crate::water::SCALES[crate::water::SCALES.len() - 1];
+
 impl Columns {
-    pub(crate) fn new(p: &GenParams) -> Self {
-        Self { p: p.clone(), lines: Mutex::default() }
+    pub(crate) fn new(p: &GenParams, kept: i32) -> Self {
+        Self { p: p.clone(), lines: (0..kept).map(|_| Mutex::default()).collect() }
     }
 
     fn line(&self, x: i32) -> StreamAt {
-        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
-        if lines.len() > 4096 {
-            lines.clear();
+        let place = &self.lines[x.rem_euclid(self.lines.len() as i32) as usize];
+        let kept = || place.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, line)) = kept().filter(|k| k.0 == x) {
+            return line;
         }
-        *lines.entry(x).or_insert_with(|| stream_at(&self.p, (x * RES) as f32))
+        let line = stream_at(&self.p, (x * RES) as f32);
+        *kept() = Some((x, line));
+        line
     }
 
     /// What of the river passes on the low side of the corner at row `z` of
@@ -513,7 +527,7 @@ impl Columns {
 /// The current of the river of `p` for the simulation.
 pub fn current(p: &GenParams) -> Option<River> {
     runs(p).then(|| {
-        let river = Arc::new(Columns::new(p));
+        let river = Arc::new(Columns::new(p, LINES));
         let (falls, beds) = (river.clone(), river.clone());
         River::new(move |c, axis| river.flux(c, axis), move |c| falls.veils(c).into_iter().collect(), move |c| beds.bed(c))
     })
@@ -561,7 +575,7 @@ mod tests {
     fn the_current_adds_up() {
         let p = land(Scene::Alpine, 1337);
         let f = falls(&p, 600.0, 1000.0)[0];
-        let river = Columns::new(&p);
+        let river = Columns::new(&p, LINES);
         let q = |x: i32, z: i32, axis: usize| river.stream((x, z), axis).unwrap_or(0);
         let whole = (discharge(&p) * UNITS_PER_M3 * DT as f32).round() as i32;
         for x in (f.x as i32 - 40..f.x as i32 + 40).chain(300..320) {
@@ -592,6 +606,26 @@ mod tests {
         assert!((down - whole).abs() <= 1, "{down} of {whole} comes down");
     }
 
+    /// The widest chart round the eye finds every line kept at the second
+    /// row, and however few are kept, what they say of the river is the same.
+    #[test]
+    fn lines_are_kept_for_the_widest_chart() {
+        let p = land(Scene::Alpine, 1337);
+        let f = falls(&p, 600.0, 1000.0)[0];
+        let (all, few) = (Columns::new(&p, LINES), Columns::new(&p, 3));
+        let wide = crate::water::ACROSS * crate::water::SCALES[2];
+        let (from, zc) = (f.x as i32 - wide / 2, centre(&p, f.x) as i32);
+        for x in from..from + wide {
+            all.veils((x, zc));
+        }
+        let kept: std::collections::BTreeSet<i32> = all.lines.iter().filter_map(|l| l.lock().unwrap().map(|l| l.0)).collect();
+        assert!((from..from + wide).all(|x| kept.contains(&x)));
+        for (x, z) in (f.x as i32 - 40..f.x as i32 + 40).flat_map(|x| (zc - 20..zc + 20).map(move |z| (x, z))) {
+            let of = |c: &Columns| format!("{:?} {:?} {:?} {:?}", c.bed((x, z)), c.flux((x, z), 0), c.flux((x, z), 1), c.veils((x, z)));
+            assert_eq!(of(&all), of(&few), "({x}, {z})");
+        }
+    }
+
     /// The river runs in water deep enough for it, and no pool stands over
     /// open ground: only the ledges let water out, where the current goes
     /// over them.
@@ -602,7 +636,7 @@ mod tests {
             for seed in [1337, 7, 91] {
                 let p = land(scene, seed);
                 let far = FarLand::new(&p).unwrap();
-                let river = Columns::new(&p);
+                let river = Columns::new(&p, LINES);
                 for f in falls(&p, -1500.0, 2200.0) {
                     let o = IVec2::new(f.x as i32, centre(&p, f.x) as i32) - HALF;
                     let ground = far.heights(o, 2 * HALF as usize);

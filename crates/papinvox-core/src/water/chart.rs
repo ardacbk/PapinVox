@@ -211,21 +211,26 @@ impl Scale {
         self.awaited = was.awaited.iter().filter(|&&p| self.slot(p).is_some()).copied().collect();
         let Some(river) = &water.river else { return };
         let patch = PATCH * self.stride;
-        for p in (0..PATCHES * PATCHES).map(|i| (to.0 + i % PATCHES * patch, to.1 + i / PATCHES * patch)) {
-            if was.slot(p).is_some() || !self.within(p).any(|c| river.bed(c).is_some()) {
-                continue;
+        let new: Vec<Column> =
+            (0..PATCHES * PATCHES).map(|i| (to.0 + i % PATCHES * patch, to.1 + i / PATCHES * patch)).filter(|&p| was.slot(p).is_none()).collect();
+        // (where the eye jumps to all of them are new, and a frame waits)
+        let made = crate::crew::share(&new, |&p| {
+            if !self.within(p).any(|c| river.bed(c).is_some()) {
+                return None;
             }
-            for c in self.within(p) {
-                if let (Some((_, depth)), Some(i)) = (river.bed(c), self.slot(c)) {
-                    let v = water.natural_current(c, depth as f32);
-                    self.natural[i] = [v.x, v.z];
-                }
-            }
+            let current = |c| {
+                let ((_, depth), i) = (river.bed(c)?, self.slot(c)?);
+                let v = water.natural_current(c, depth as f32);
+                Some((i, [v.x, v.z]))
+            };
             // (falls lie across x or z anywhere: no column of a row is left out)
-            for z in (0..PATCH).map(|j| p.1 + j * self.stride + self.stride / 2) {
-                let rows = (p.0..p.0 + patch).map(|x| (x, z));
-                self.veils.extend(rows.flat_map(|c| river.veils(c).into_iter().filter(|v| v.off == v.reach).map(move |v| (c, v))));
-            }
+            let rows = (0..PATCH).map(|j| p.1 + j * self.stride + self.stride / 2).flat_map(|z| (p.0..p.0 + patch).map(move |x| (x, z)));
+            let veils = rows.flat_map(|c| river.veils(c).into_iter().filter(|v| v.off == v.reach).map(move |v| (c, v)));
+            Some((p, self.within(p).filter_map(current).collect::<Vec<_>>(), veils.collect::<Vec<_>>()))
+        });
+        for (p, currents, veils) in made.into_iter().flatten() {
+            currents.into_iter().for_each(|(i, v)| self.natural[i] = v);
+            self.veils.extend(veils);
             self.awaited.push(p);
         }
         self.veils.sort_by_key(|(c, v)| (*c, v.axis, v.side));
@@ -237,17 +242,19 @@ impl Scale {
         let Some(river) = &water.river else { return false };
         let awaited = std::mem::take(&mut self.awaited);
         let before = awaited.len();
-        for p in awaited {
+        // (all of them where the eye has jumped, as in `shift`)
+        let found = crate::crew::share(&awaited, |&p| {
             let tops = || self.within(p).filter_map(|c| river.bed(c).map(|b| (c, IVec3::new(c.0 * BRICK + BRICK / 2, b.0 - 1, c.1 * BRICK + BRICK / 2))));
-            if !tops().all(|(_, top)| world.is_loaded(top)) {
-                self.awaited.push(p);
-                continue;
-            }
-            for (c, top) in tops() {
-                if let Some(i) = self.slot(c) {
-                    let v = water.natural_current(c, depth(world, top));
-                    self.natural[i] = [v.x, v.z];
-                }
+            let current = |(c, top)| {
+                let v = water.natural_current(c, depth(world, top));
+                Some((self.slot(c)?, [v.x, v.z]))
+            };
+            tops().all(|(_, top)| world.is_loaded(top)).then(|| tops().filter_map(current).collect::<Vec<_>>())
+        });
+        for (p, currents) in awaited.into_iter().zip(found) {
+            match currents {
+                Some(currents) => currents.into_iter().for_each(|(i, v)| self.natural[i] = v),
+                None => self.awaited.push(p),
             }
         }
         self.awaited.len() < before

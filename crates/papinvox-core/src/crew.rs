@@ -45,6 +45,8 @@ pub enum Background {
 thread_local! {
     /// Is this a thread for ticks, or for what is worked out ahead of them?
     static OURS: Cell<bool> = const { Cell::new(false) };
+    /// Does this one draw the frames or step a simulation?
+    static HOST: Cell<bool> = const { Cell::new(false) };
     /// The background work this thread is for.
     static KIND: Cell<Option<Background>> = const { Cell::new(None) };
 }
@@ -80,6 +82,13 @@ pub(crate) fn run<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         Some(crew) if !OURS.get() => crew.install(f),
         _ => f(),
     }
+}
+
+/// A tick of a simulation. Whoever steps one waits for it, and so for all it
+/// asks for between two ticks.
+pub(crate) fn tick<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    HOST.set(true);
+    run(f)
 }
 
 /// Let the others do `f` while the caller goes on.
@@ -191,14 +200,16 @@ impl<T: Send + 'static> Task<T> {
 }
 
 /// Do `f`, that shares its work out, where the caller is one of several
-/// threads: among those. From anywhere else (a host that asks how much water
-/// there is, in the middle of its frame) on the threads for ticks: rayon's
-/// own are no more urgent than any other program's, and a frame that waited
-/// for them stood for 25 to 110 ms now and then.
+/// threads: among those. For the host (that asks how much water there is, in
+/// the middle of its frame) on the threads for ticks: rayon's own are no more
+/// urgent than any other program's, and a frame that waited for them stood
+/// for 25 to 110 ms now and then. And on rayon's own for a thread that is
+/// neither, one that a game began itself: what it does may take long, and
+/// ticks would wait for it, 120 to 145 ms each.
 fn among<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     match rayon::current_thread_index() {
-        Some(_) => f(),
-        None => run(f),
+        None if HOST.get() => run(f),
+        _ => f(),
     }
 }
 
@@ -354,6 +365,7 @@ impl Drop for Core<'_> {
 /// keeps 77. The thread mostly sleeps waiting for the display, so the
 /// other cores lose little.
 pub fn frame_thread() {
+    HOST.set(true);
     set_priority(1);
 }
 
@@ -422,8 +434,7 @@ mod tests {
     }
 
     /// Whatever is shared out comes back in the order it was asked for, few
-    /// things or many; and a host in the middle of its frame has it done by
-    /// the threads for ticks.
+    /// things or many.
     #[test]
     fn what_is_shared_out_comes_back_in_order() {
         for n in [0, 1, 7, 2 * BATCH, 4 * BRICKS + 3] {
@@ -436,8 +447,18 @@ mod tests {
             // (each of its threads has tools of its own)
             assert_eq!(survey(Vec::new, &of, |seen, &i| (seen.push(i), 2 * i).1), twice);
         }
-        let on = share(&[(); 32], |()| std::thread::current().name().map(str::to_owned));
-        assert!(on.iter().flatten().filter(|name| name.starts_with("tick")).count() == 32, "{on:?}");
+    }
+
+    /// A host in the middle of its frame has its work done by the threads for
+    /// ticks. A thread that a game began itself does not: its long jobs would
+    /// keep ticks waiting.
+    #[test]
+    fn only_the_host_has_the_threads_for_ticks() {
+        let on_ticks = || share(&[(); 32], |()| std::thread::current().name().is_some_and(|name| name.starts_with("tick"))).into_iter().filter(|&t| t).count();
+        let of = |begin: fn()| std::thread::scope(|s| s.spawn(move || (begin(), on_ticks()).1).join().unwrap());
+        assert_eq!(of(|| ()), 0);
+        assert_eq!(of(|| tick(|| ())), 32);
+        assert_eq!(of(frame_thread), 32);
     }
 
     /// Kinds of background work at once take no more cores than they may, and

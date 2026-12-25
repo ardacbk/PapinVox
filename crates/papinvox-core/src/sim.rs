@@ -906,7 +906,7 @@ impl Sim {
         let mut w = TickWork::new();
         self.water.wait();
         w.lap(Part::Water);
-        crate::crew::run(|| self.tick(w))
+        crate::crew::tick(|| self.tick(w))
     }
 
     /// Look at the water from `eye` (cells): [`Sim::sight`] has its surface

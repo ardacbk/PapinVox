@@ -6,7 +6,7 @@
 use crate::caves::{Caves, Hollows};
 use crate::flora::Flora;
 use crate::material::ids::*;
-use crate::river::{stream_at, Columns, StreamAt};
+use crate::river::{stream_at, Columns, StreamAt, LINES_OF_A_CHUNK};
 use crate::rng::{fbm, hash2};
 use crate::water::Veil;
 use crate::world::{Brick, Chunk, EditShape, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
@@ -720,7 +720,7 @@ fn column_heights(p: &GenParams, cx: i32, cz: i32) -> Box<Heights> {
             if !st.below_ledge(at as f32 + 0.5) {
                 continue;
             }
-            if let Some(v) = river.get_or_insert_with(|| Columns::new(p)).veils((cx * CHUNK / BRICK + bx as i32, at)) {
+            if let Some(v) = river.get_or_insert_with(|| Columns::new(p, LINES_OF_A_CHUNK)).veils((cx * CHUNK / BRICK + bx as i32, at)) {
                 heights.top = heights.top.max(v.rows().1);
                 heights.veils.push((bx as i32, bz, v));
             }

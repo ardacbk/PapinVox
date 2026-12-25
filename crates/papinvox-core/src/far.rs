@@ -19,7 +19,7 @@ use crate::flora::{far_tree, FarSpecies, FarTree, FAR_VARIANTS};
 use crate::gen::{relief, small_world, GenParams, HeightGrid, Lines, Scene};
 use crate::lod::FarTerrain;
 use crate::material::ids::{DIRT, GRASS, GRAVEL, SAND, SANDSTONE, SNOW, STONE, WATER, WATERFALL, WHITEWATER};
-use crate::river::{stream_at, Columns, StreamAt};
+use crate::river::{stream_at, Columns, StreamAt, LINES_OF_A_CHUNK};
 use crate::rng::{hash2, smoothstep, unit, value_noise, NoiseWalk};
 use crate::water::Veil;
 use crate::world::{brick_slot, cell_index_in_brick, Brick, Chunk, MaterialId, AIR, BRICK, BRICKS_PER_CHUNK, CELLS_PER_BRICK, CHUNK};
@@ -684,7 +684,7 @@ impl FarTerrain for FarLand {
         for k in (0..16).filter(|_| shift == 0) {
             let c = (o.x / BRICK + k as i32 % 4, o.y / BRICK + k as i32 / 4);
             if streams[k % 4 * EIGHT].below_ledge(c.1 as f32 + 0.5) {
-                let found = river.get_or_insert_with(|| Columns::new(&self.p)).veils(c);
+                let found = river.get_or_insert_with(|| Columns::new(&self.p, LINES_OF_A_CHUNK)).veils(c);
                 falls.extend(found.into_iter().map(|v| (k, v)));
             }
         }

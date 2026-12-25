@@ -106,6 +106,12 @@ until then, anything may change between commits.
 - The coarse levels of the distant land could wait for a core as long as
   land nearer by was made: the core that was kept for them went back to
   whoever had just let go of it.
+- A thread that a game began itself had what it shared out done by the
+  threads for ticks, and ticks waited for its long jobs, 120 to 145 ms each.
+  Only whoever draws the frames or steps a simulation has them.
+- The frame after the eye had jumped to another place by a river took 41 ms,
+  now 12: the lines of the river were worked out again and again for the
+  widest chart of its water (`Sim::watch`), and all of it on one core.
 - Ö and Ü were lower than the other capitals.
 - A trunk struck once from the side could split along its length.
 - A body asleep in water that rose slowly never woke, however heavy the load
