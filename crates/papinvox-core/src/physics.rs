@@ -21,7 +21,7 @@ use crate::fasthash::FastMap;
 use crate::material::{blocks_ray, is_foliage};
 use crate::world::{Brick, ChangeSet, MaterialId, World, BRICK, CELLS_PER_BRICK, CHUNK};
 use crate::{RES, VOXEL_M};
-use glam::{IVec3, Vec3};
+use glam::{IVec3, Mat3, Vec3};
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -188,6 +188,25 @@ pub struct WaterForce {
     pub fraction: f32,
     /// Centre of buoyancy, world metres (zero when dry).
     pub centre: Vec3,
+}
+
+impl WaterForce {
+    /// Is this so much more or less than the force `rest` that the sleeping
+    /// body `b` came to rest in that it should wake?
+    ///
+    /// What lies on something is held there against a turn as against a
+    /// push: each counts by what it takes to move the body, 2 % of its
+    /// weight for a push. (With one arm for all bodies every ripple woke a
+    /// trunk of 6 m, and it crept on through the river each time.) What a
+    /// joint lets turn (`jointed`) has no ground to hold it.
+    fn stirs(&self, rest: &Self, b: &VoxelBody, jointed: bool) -> bool {
+        const PART: f32 = 0.02;
+        let (push, turn) = (self.force - rest.force, self.torque - rest.torque);
+        let (mass, frame) = (b.mass.mass_kg, Mat3::from_quat(b.rot));
+        let turned = turn.dot(frame * (b.mass.inertia.inverse() * (frame.transpose() * turn)));
+        let much = PART * GRAVITY_MS2;
+        push.length_squared() / mass + turned > much * much * mass || (jointed && turn.length() > much * mass * 0.1)
+    }
 }
 
 pub struct Physics {
@@ -921,7 +940,7 @@ impl Physics {
             h.felt |= !asleep;
             let rest = *h.rest.get_or_insert(wf);
             let unbalanced = h.felt && wf.submerged > 0.0 && !touching && (wf.force.y - weight).abs() > 0.02 * weight;
-            let changed = (wf.force - rest.force).length() > 0.02 * weight || (wf.torque - rest.torque).length() > 0.02 * weight * 0.1;
+            let changed = wf.stirs(&rest, b, h.jointed);
             let wake = (wf.submerged - rest.submerged).abs() > 0.02 * vol || (asleep && (unbalanced || changed));
             if wake || !asleep {
                 h.rest = Some(wf);
@@ -1649,6 +1668,48 @@ mod tests {
         assert!(after.2 < before.2);
         assert!(after.0.distance(before.0) < 1e-5);
         assert!(after.1.distance(before.1) < 1e-5);
+    }
+
+    /// The same share of its weight wakes a stone and a trunk, as a push
+    /// and, by how far out their mass is, as a turn. However it lies.
+    #[test]
+    fn a_ripple_wakes_no_trunk() {
+        let bar = |x: i32, y: i32, z: i32| {
+            let cells: Vec<_> = (0..x).flat_map(|i| (0..y).flat_map(move |j| (0..z).map(move |k| (IVec3::new(i, j, k), LOG)))).collect();
+            VoxelBody::from_world_cells(0, &cells)
+        };
+        let (mut trunk, stone) = (bar(480, 24, 24), bar(24, 24, 24));
+        let rest = WaterForce { force: Vec3::new(-400.0, 900.0, 30.0), torque: Vec3::new(5.0, -60.0, 8.0), ..Default::default() };
+        let wakes = |b: &VoxelBody, push: Vec3, turn: Vec3, jointed: bool| {
+            let now = WaterForce { force: rest.force + push, torque: rest.torque + turn, ..rest };
+            now.stirs(&rest, b, jointed)
+        };
+        for b in [&trunk, &stone] {
+            let weight = b.mass.mass_kg * GRAVITY_MS2;
+            for way in [Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!(!wakes(b, way * 0.019 * weight, Vec3::ZERO, false) && wakes(b, way * 0.021 * weight, Vec3::ZERO, false));
+            }
+        }
+        // a ripple of 10 N under one end: nothing to 500 kg, much to 30
+        let weight = trunk.mass.mass_kg * GRAVITY_MS2;
+        assert!(weight > 3000.0, "{weight} N");
+        let ripple = |b: &VoxelBody, side: Vec3| {
+            let out = b.rot * (Vec3::X * b.solid as f32 / (24.0 * 24.0) * 0.5 * VOXEL_M);
+            wakes(b, b.rot * side * 10.0, out.cross(b.rot * side * 10.0), false)
+        };
+        for rot in [glam::Quat::IDENTITY, glam::Quat::from_euler(glam::EulerRot::XYZ, 0.4, 1.1, -0.7)] {
+            trunk.rot = rot;
+            assert!(!ripple(&trunk, Vec3::Y) && !ripple(&trunk, Vec3::Z));
+            // along itself it turns as easily as something as thin
+            let twist = rot * Vec3::X * 0.02 * weight * 0.2;
+            assert!(wakes(&trunk, Vec3::ZERO, twist, false), "{rot}");
+            assert!(!wakes(&trunk, Vec3::ZERO, rot * Vec3::Y * twist.length(), false), "{rot}");
+            // a real change of the current turns it
+            assert!(wakes(&trunk, Vec3::ZERO, rot * Vec3::Y * 0.05 * weight * 3.0, false));
+        }
+        assert!(ripple(&stone, Vec3::Y));
+        // on an axle nothing holds it
+        assert!(wakes(&trunk, Vec3::ZERO, Vec3::Y * 0.0021 * weight, true));
     }
 
     /// Rubble collides as a few boxes: it lands, piles up and sleeps on the

@@ -109,6 +109,10 @@ until then, anything may change between commits.
 - A thread that a game began itself had what it shared out done by the
   threads for ticks, and ticks waited for its long jobs, 120 to 145 ms each.
   Only whoever draws the frames or steps a simulation has them.
+- A long body at rest in a river was woken by every ripple, crept on a
+  little each time and kept the water around it from coming to rest: a turn
+  was felt with the same arm of 10 cm by a stone and by a trunk of 6 m. It
+  now counts by what it takes to turn the body.
 - The frame after the eye had jumped to another place by a river took 41 ms,
   now 12: the lines of the river were worked out again and again for the
   widest chart of its water (`Sim::watch`), and all of it on one core.

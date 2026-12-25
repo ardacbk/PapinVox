@@ -303,7 +303,9 @@ fn natural_water_is_counted_by_its_cells() {
 
 /// A trunk of 6 m comes down across the river and lies there: the water finds
 /// its way round it, and from then on runs like that without being stepped.
-/// A save has it so too, and when the trunk is gone the river is as it was.
+/// The trunk stays where it came to rest: what still ripples does not wake it
+/// time and again, or it creeps on and stirs the river for good. A save has
+/// it so too, and when the trunk is gone the river is as it was.
 #[test]
 fn a_trunk_across_the_river_lets_it_come_to_rest() {
     let (mut sim, f, zc) = by_the_fall(Scene::Alpine, 1000, 80);
@@ -315,12 +317,15 @@ fn a_trunk_across_the_river_lets_it_come_to_rest() {
         }
     }
     sim.spawn_body(VoxelBody::from_world_cells(0, &cells));
-    let mut most = 0;
+    let (mut most, mut wakes) = (0, 0);
     for tick in 0..1800 {
+        let slept = sim.bodies[0].sleeping;
         sim.step();
+        wakes += i32::from(slept && !sim.bodies[0].sleeping);
         most = most.max(sim.water.active_count());
         assert!(tick % 100 != 0 || sim.water.balanced(), "tick {tick}");
     }
+    assert!(sim.bodies[0].sleeping && wakes < 5, "the trunk woke {wakes} times");
     assert!(most < 16_000 && sim.water.active_count() < 1500, "{most} columns, then {}", sim.water.active_count());
     let steady = |sim: &Sim| sim.water.net.all().filter(|(_, n)| n.state == State::Steady).count();
     assert!(steady(&sim) > 4000, "{} run steadily", steady(&sim));
