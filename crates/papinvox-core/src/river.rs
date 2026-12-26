@@ -407,7 +407,7 @@ impl StreamAt {
         let depth = self.on_ledge(z)?;
         let speed = (G * depth as f32 * VOXEL_M).sqrt();
         let (sill, foot) = (f.over * RES - depth, f.under * RES);
-        let nappe = Nappe { speed, depth, sill, foot, heap: true };
+        let nappe = Nappe { speed, down: 0.0, depth, sill, foot, heap: true };
         // (the nearest cell to the ledge has all of what falls beside it)
         let (near, far) = ((-past - 0.5 * cell).max(0.0) * RES as f32, (-past + 0.5 * cell) * RES as f32);
         let body = (nappe.body(far as i32).0, nappe.body(near as i32).1);

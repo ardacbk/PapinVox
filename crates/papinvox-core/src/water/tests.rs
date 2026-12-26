@@ -4,7 +4,7 @@
 use super::*;
 use crate::gen::{GenParams, Scene};
 use crate::joint::JointKind;
-use crate::material::ids::{PLANKS, STONE};
+use crate::material::ids::{AIR, PLANKS, STONE};
 use crate::material::{is_falling, is_water};
 use crate::river::Fall;
 use crate::save;
@@ -393,4 +393,252 @@ fn a_load_that_grows_drop_by_drop_wakes_what_sleeps() {
     assert_eq!(load(0..10), (true, 0.0), "that is nothing yet");
     let (_, turned) = load(10..200);
     assert!(turned > 20.0, "{turned} degrees");
+}
+
+/// A tank high over a basin, 28 by 20 columns inside, with a gate in its
+/// floor close to one end: columns 25 and 26, 12 across. The water in it is
+/// `deep` cells deep and the walls stand 16 over it.
+struct Sluice {
+    sim: Sim,
+    p: GenParams,
+    /// What is stored in the land.
+    all: i64,
+    /// Some of it has run the same for so long that it is left to itself,
+    /// like a river. From then on the ends of that are in the books as nature.
+    endless: bool,
+    top: i32,
+}
+
+impl Sluice {
+    const FLOOR: i32 = 40 * BRICK;
+    const INSIDE: (Column, Column) = ((3, 3), (31, 23));
+    const GATE: (Column, Column) = ((28, 7), (30, 19));
+    /// Its hole, m².
+    const HOLE: f32 = 0.24;
+
+    fn new(deep: i32) -> Self {
+        let p = GenParams { scene: Scene::Stored, chunks: IVec3::new(9, 14, 7), ..GenParams::default() };
+        let mut w = World::with_chunks(p.chunks);
+        let ((x0, z0), (x1, z1)) = Self::INSIDE;
+        let top = 42 + deep / BRICK;
+        let mut fill = |lo: [i32; 3], hi: [i32; 3], m| w.fill_box(IVec3::from(lo) * BRICK, IVec3::from(hi) * BRICK, m);
+        fill([0, 0, 0], [35, 14, 27], STONE);
+        fill([1, 2, 1], [34, 14, 26], AIR);
+        fill([x0 - 1, 38, z0 - 1], [x1 + 1, top, z1 + 1], STONE);
+        fill([x0, 40, z0], [x1, top, z1], AIR);
+        fill([x0, 40, z0], [x1, top - 2, z1], WATER);
+        for (x, z) in [(2, 2), (31, 2), (2, 23), (31, 23)] {
+            fill([x, 2, z], [x + 1, 38, z + 1], STONE);
+        }
+        let sim = Sim::new(w);
+        Self { all: sim.water.all_units(&sim.world), endless: false, sim, p, top: top * BRICK }
+    }
+
+    fn gate(&mut self, material: MaterialId) {
+        let ((x0, z0), (x1, z1)) = Self::GATE;
+        let (min, max) = (IVec3::new(x0 * BRICK, Self::FLOOR - 2 * BRICK, z0 * BRICK), IVec3::new(x1 * BRICK, Self::FLOOR, z1 * BRICK));
+        self.sim.submit(Command::Edit { op_id: self.sim.tick + 1, shape: EditShape::Box { min, max }, material });
+    }
+
+    fn step(&mut self) {
+        self.sim.step();
+        let water = &self.sim.water;
+        assert!(water.balanced(), "tick {}", self.sim.tick);
+        self.endless |= water.net.all().any(|(_, n)| n.endless());
+        assert!(self.endless || water.all_units(&self.sim.world) + water.sinks - water.sources == self.all, "tick {}", self.sim.tick);
+    }
+
+    /// How deep the water stands in the columns from `lo` to `hi`, cells.
+    fn deep(&self, (lo, hi): (Column, Column)) -> Vec<f32> {
+        let net = &self.sim.water.net;
+        let deep = |c: Column| match net.find(c, Self::FLOOR) {
+            Some(n) => (net.nodes[n as usize].level - Self::FLOOR as f32).max(0.0),
+            // (what nothing has reached yet, or lies still again, is not in it)
+            None => {
+                let lo = IVec3::new(c.0 * BRICK, Self::FLOOR, c.1 * BRICK);
+                self.sim.water.units_in(&self.sim.world, lo, lo + IVec3::new(BRICK, 200, BRICK)) as f32 / (BRICK * BRICK * PART) as f32
+            }
+        };
+        (lo.0..hi.0).flat_map(|x| (lo.1..hi.1).map(move |z| (x, z))).map(deep).collect()
+    }
+
+    /// Water over the top of the walls, units.
+    fn spilt(&self) -> i64 {
+        let ((x0, z0), (x1, z1)) = Self::INSIDE;
+        let units = |k: i32| {
+            let (lo, hi) = (IVec3::new((x0 - k) * BRICK, self.top, (z0 - k) * BRICK), IVec3::new((x1 + k) * BRICK, self.top + 200, (z1 + k) * BRICK));
+            self.sim.water.units_in(&self.sim.world, lo, hi)
+        };
+        units(1) - units(0)
+    }
+}
+
+fn mean(of: &[f32]) -> f32 {
+    of.iter().sum::<f32>() / of.len() as f32
+}
+
+/// Deep water stands over a hole in the ground as it does beside it, and
+/// runs out of it as fast as its weight presses it through. When the hole is
+/// shut there is no pit for the water round it to rush into and leap up
+/// from: what was on its way there piles up as a wave, and that is all.
+#[test]
+fn a_sluice_shut_under_deep_water_throws_none_of_it_up() {
+    // Water that goes by at `q` m²/s and is stopped, or set going, does that
+    // by a wave of q / (g h)^0.5. All of it comes to the gate (2 dm wide)
+    // from one side: that is 0.6 * 0.2 * 2^0.5 m, at any depth.
+    let wave = 0.6 * 0.2 * 2.0f32.sqrt() / VOXEL_M;
+    for deep in [48, 88, 128] {
+        let mut s = Sluice::new(deep);
+        s.gate(AIR);
+        let (mut lowest, mut run) = (f32::MAX, vec![]);
+        for _ in 0..90 {
+            s.step();
+            let all = mean(&s.deep(Sluice::INSIDE));
+            lowest = lowest.min(mean(&s.deep(Sluice::GATE)) - all);
+            run.push(all);
+        }
+        // 0.6 A (2 g h)^0.5
+        let gone = (run[30] - run[89]) * VOXEL_M * 5.6;
+        let want: f32 = run[30..89].iter().map(|h| 0.6 * Sluice::HOLE * (2.0 * G * h * VOXEL_M).sqrt() * DT as f32).sum();
+        // It comes out as fast as that head drives it, and falls on from there.
+        for sheet in s.sim.water.sheets() {
+            let fall = (Sluice::FLOOR as f32 - sheet.path[sheet.path.len() - 1].y) * VOXEL_M;
+            let want = (2.0 * G * (run[89] * VOXEL_M + fall)).sqrt();
+            assert!((-sheet.vel.y / want - 1.0).abs() < 0.05, "{deep} deep: {} m/s after {fall} m, not {want}", -sheet.vel.y);
+        }
+        s.gate(STONE);
+        let before = mean(&s.deep(Sluice::GATE));
+        let (mut highest, mut spilt) = (0.0f32, 0);
+        for _ in 0..300 {
+            s.step();
+            highest = s.deep(Sluice::INSIDE).into_iter().fold(highest, f32::max);
+            spilt = spilt.max(s.spilt());
+        }
+        eprintln!(
+            "{deep} deep: {:.0} L in a second, {:.0} by the head, {lowest:.1} cells over the hole against the rest; shut: from {before:.1} up to {highest:.1}, a wave is {wave:.1}, {spilt} units over the walls",
+            gone * 1000.0,
+            want * 1000.0
+        );
+        assert!((gone / want - 1.0).abs() < 0.05, "{deep} deep: {gone} m³, not {want}");
+        assert!(-lowest < wave, "{deep} deep: a pit of {lowest} cells over the hole");
+        // (it breaks at its front, and so stands up a little higher there)
+        assert!(highest - before < 1.5 * wave, "{deep} deep: from {before} up to {highest} cells");
+        assert_eq!(spilt, 0, "{deep} deep");
+    }
+}
+
+/// Water closes over a hole once as it rises and comes off it once as it runs
+/// off. A save goes on from any of that bit for bit.
+#[test]
+fn water_closes_over_a_hole_and_comes_off_it_again() {
+    let mut s = Sluice::new(48);
+    s.gate(AIR);
+    let mut again: Option<Sim> = None;
+    let mut turns = vec![];
+    let at = IVec3::new(6 * BRICK + 4, Sluice::FLOOR + 2, 13 * BRICK + 4);
+    let mut stood = [0.0; 3];
+    for tick in 0..3000 {
+        if tick % 100 == 40 {
+            again = Some(save::read_checkpoint(&save::write_checkpoint(&s.sim, &s.p)).unwrap().0);
+        }
+        // It runs out; a little comes in, that falls over the rim; more
+        // comes in than does so.
+        let (k, litres) = [(0, 0), (1, 2), (2, 5)][tick / 1000];
+        let pump = Command::Pump { at, drain: false, litres };
+        for sim in [&mut s.sim].into_iter().chain(&mut again).filter(|_| litres > 0) {
+            sim.submit(pump.clone());
+        }
+        s.step();
+        if let Some(again) = &mut again {
+            again.step();
+            assert_eq!((again.digest(), again.world.content_hash()), (s.sim.digest(), s.sim.world.content_hash()), "tick {tick}");
+        }
+        let under = !s.sim.water.net.drains.is_empty();
+        if turns.last().is_none_or(|t: &(usize, bool)| t.1 != under) {
+            turns.push((tick, under));
+        }
+        stood[k] = mean(&s.deep(Sluice::INSIDE));
+    }
+    eprintln!("under water or not from ticks {turns:?} on, stands at {stood:?} cells");
+    assert_eq!(turns.iter().map(|t| t.1).collect::<Vec<_>>(), [true, false, true]);
+    assert!(turns[1].0 < 1000 && turns[2].0 >= 2000);
+    // Over the 2.8 m of its rim goes 1.705 L h^1.5, and out of it from below
+    // 0.6 A (2 g h)^0.5. By itself the tank ran on down from where the hole
+    // came free.
+    let free = 0.6 * Sluice::HOLE / 2.8 / VOXEL_M;
+    let over = (2.0 * 0.06f32 / (1.705 * 2.8)).powf(2.0 / 3.0) / VOXEL_M;
+    let head = (5.0 * 0.06f32 / (0.6 * Sluice::HOLE)).powi(2) / (2.0 * G) / VOXEL_M;
+    assert!(stood[0] < free, "{} cells left, {free} when it came free", stood[0]);
+    assert!((stood[1] / over - 1.0).abs() < 0.1 && (stood[2] / head - 1.0).abs() < 0.1, "{stood:?}, not {over} and {head}");
+}
+
+/// What gets through a hole is looked for where the water beside it is deep,
+/// and holds when it is shallow again. A save knows it, too.
+#[test]
+fn a_save_knows_what_a_hole_lets_through() {
+    let mut s = Sluice::new(8);
+    s.gate(AIR);
+    s.step();
+    s.step();
+    let (again, _) = save::read_checkpoint(&save::write_checkpoint(&s.sim, &s.p)).unwrap();
+    let holes = |sim: &Sim| {
+        let net = &sim.water.net;
+        net.sorted_edges().into_iter().map(|e| net.edges[e as usize].hole).filter(|h| !h.is_nan()).collect::<Vec<_>>()
+    };
+    let room = Sluice::HOLE / 2.8 / VOXEL_M;
+    assert_eq!(holes(&s.sim).len(), 28);
+    assert!(holes(&s.sim).iter().all(|h| (h - room).abs() < 0.01), "{:?}, not {room}", holes(&s.sim));
+    assert_eq!(holes(&again), holes(&s.sim));
+}
+
+/// A pit under a hole that deep water runs out of fills up to it, and the
+/// two are one. No more came down than there is room for, and what was on its
+/// way to the hole piles up as if that had been shut.
+#[test]
+fn a_pit_fills_up_to_the_hole_over_it_without_a_splash() {
+    let mut s = Sluice::new(128);
+    let ((x0, z0), (x1, z1)) = Sluice::GATE;
+    let pit = |lo: i32, y: i32, hi: i32, top: i32| EditShape::Box {
+        min: IVec3::new((x0 - lo) * BRICK, y * BRICK, (z0 - lo) * BRICK),
+        max: IVec3::new((x1 + hi) * BRICK, top * BRICK, (z1 + hi) * BRICK),
+    };
+    s.sim.submit(Command::Edit { op_id: 7, shape: pit(1, 30, 1, 38), material: STONE });
+    s.sim.submit(Command::Edit { op_id: 8, shape: pit(0, 31, 0, 38), material: AIR });
+    s.step();
+    s.gate(AIR);
+    // (with the hole itself 9 dm down to its floor)
+    let column = i64::from(BRICK * BRICK * PART);
+    let (lo, hi) = (IVec3::new(x0, 31, z0) * BRICK, IVec3::new(x1, 40, z1) * BRICK);
+    let room = 24 * 72 * column;
+    let (mut under, mut most, mut highest, mut spilt) = (0, 0, 0.0f32, 0);
+    for _ in 0..300 {
+        s.step();
+        if !s.sim.water.net.drains.is_empty() {
+            under += 1;
+            // What is on its way down it is in there, too.
+            most = most.max(s.sim.water.units_in(&s.sim.world, lo, hi) + s.sim.water.airborne());
+        } else {
+            highest = s.deep(Sluice::INSIDE).into_iter().fold(highest, f32::max);
+        }
+        spilt = spilt.max(s.spilt());
+    }
+    let (left, want) = (mean(&s.deep(Sluice::INSIDE)), 128.0 - 24.0 * 72.0 / 560.0);
+    // The same hole, shut when as much has run out.
+    let mut shut = Sluice::new(128);
+    shut.gate(AIR);
+    let mut leap = 0.0f32;
+    for tick in 0..300 {
+        if tick == under {
+            shut.gate(STONE);
+        }
+        shut.step();
+        if tick >= under {
+            leap = shut.deep(Sluice::INSIDE).into_iter().fold(leap, f32::max);
+        }
+    }
+    let litres = |units: i64| units as f32 / LITRE as f32;
+    eprintln!("{under} ticks until the pit was full, at most {:.1} L in it for {:.1}, then up to {highest:.1} cells, {leap:.1} if it is shut, {spilt} units over the walls, {left:.2} left in the tank, want {want:.2}", litres(most), litres(room));
+    assert!((1..300).contains(&under) && most <= room);
+    assert!(highest < leap + 2.0, "up to {highest} cells, {leap} if it is shut");
+    assert!(spilt == 0 && (left - want).abs() < 0.1);
 }

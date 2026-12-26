@@ -17,7 +17,7 @@ use glam::IVec3;
 /// The top of a span under the open sky.
 pub(crate) const SKY: i32 = i32::MAX / 4;
 /// Open cells (of 64) a layer needs to let water stand in it.
-const OPEN: u32 = 12;
+pub(crate) const OPEN: u32 = 12;
 /// Free lanes (of 8) an opening needs.
 const LANES: u32 = 2;
 /// The most columns a hole takes up.
@@ -313,6 +313,27 @@ pub(crate) struct Gap {
     pub top: i32,
     /// Free lanes near the sill, 1..8.
     pub width: f32,
+}
+
+/// A hole in the ground, all round it: no more than [`LARGEST`] columns.
+#[derive(Clone, Debug)]
+pub(crate) struct Hole {
+    /// The columns it takes up, and its open cells in each.
+    pub at: Vec<(Column, u32)>,
+    /// Lanes that lead to it over its rim.
+    pub rim: u32,
+}
+
+impl Hole {
+    pub(crate) fn cells(&self) -> u32 {
+        self.at.iter().map(|h| h.1).sum()
+    }
+
+    /// Room for water to fall through it: its open cells to a lane of its
+    /// rim.
+    pub(crate) fn room(&self) -> f32 {
+        self.cells() as f32 / self.rim.max(1) as f32
+    }
 }
 
 impl<'a> Ground<'a> {
@@ -678,6 +699,11 @@ impl<'a> Ground<'a> {
             let run = if s.kind == Kind::Free { self.run(c, b.y, true) } else { 1 };
             hi = (b.y + run) * BRICK;
         }
+        Some(self.measured(c, lo, hi))
+    }
+
+    /// The layers `lo..hi` of column `c`, all open, as a span.
+    pub(crate) fn measured(&mut self, c: Column, lo: i32, hi: i32) -> Span {
         let (mut area, mut open) = (0, 0);
         let end = hi.min(lo + FOOT);
         for k in lo..end {
@@ -685,7 +711,7 @@ impl<'a> Ground<'a> {
             area = area.max(n);
             open += n;
         }
-        Some(Span { lo, hi, area, floor: end as f32 - open as f32 / area as f32 })
+        Span { lo, hi, area, floor: end as f32 - open as f32 / area as f32 }
     }
 
     /// How narrow water rising from layer `lo` of the span to layer `hi`
@@ -703,32 +729,58 @@ impl<'a> Ground<'a> {
         throat.min(last)
     }
 
-    /// Room for water to fall through the hole in the ground at layer `y`
-    /// of column `c`: its open cells there to a lane of the edge it pours
-    /// over. Infinite where there is no hole but open air: it goes on for
-    /// [`LARGEST`] columns.
-    pub(crate) fn hole(&mut self, c: Column, y: i32) -> f32 {
+    /// The hole in the ground at layer `y` of column `c`. If there is none
+    /// but open air, that goes on for more than [`LARGEST`] columns: the ones
+    /// that were looked at.
+    pub(crate) fn hole(&mut self, c: Column, y: i32) -> Result<Hole, Vec<Column>> {
         let mut at = vec![c];
-        let (mut area, mut edge) = (0, 0);
-        let mut i = 0;
-        while let Some(&c) = at.get(i) {
-            i += 1;
-            area += self.open(c, y).unwrap_or(0);
+        let (mut cells, mut rim) = (vec![], 0);
+        while let Some(&c) = at.get(cells.len()) {
+            cells.push(self.open(c, y).unwrap_or(0));
             for side in SIDES {
                 let far = beside(c, side);
                 let mut lanes = self.lanes(if side.1 > 0 { c } else { far }, side.0);
                 let (through, over) = (lanes(y), lanes(y + 1));
                 if through < LANES {
-                    edge += over;
+                    rim += over;
                 } else if !at.contains(&far) {
                     if at.len() == LARGEST {
-                        return f32::INFINITY;
+                        return Err(at);
                     }
                     at.push(far);
                 }
             }
         }
-        area as f32 / edge.max(1) as f32
+        Ok(Hole { at: at.into_iter().zip(cells).collect(), rim })
+    }
+
+    /// The hole that has opened under water that stood on layer `y` of column
+    /// `c`, and the layer over it. What went from there may have stuck out of
+    /// the ground round it, or lain deeper than that, by a brick at most.
+    /// (`wide`: columns and layers known to be in the open.)
+    pub(crate) fn opened(&mut self, c: Column, y: i32, wide: &mut FastSet<(Column, i32)>) -> Option<(i32, Hole)> {
+        let mut up = false;
+        for k in 0..=BRICK {
+            let sill = if up { y + k } else { y - k };
+            if !up && self.open(c, sill - 1).is_some_and(|n| n < OPEN) {
+                return None;
+            }
+            let hole = if wide.contains(&(c, sill)) { Err(vec![]) } else { self.hole(c, sill - 1) };
+            match hole {
+                Ok(hole) if hole.rim > 0 => return Some((sill, hole)),
+                // (in a shaft: the ground round it is higher)
+                Ok(_) if k == 0 => up = true,
+                Ok(_) if up => {}
+                Ok(_) => return None,
+                Err(open) => {
+                    wide.extend(open.into_iter().map(|c| (c, sill)));
+                    if up {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Lanes closed in the layers of the brick row `by` between `c` and the

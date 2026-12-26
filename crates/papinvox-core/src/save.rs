@@ -57,7 +57,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 22;
+pub const FORMAT_VERSION: u32 = 23;
 /// The oldest format that is still read.
 const OLDEST_FORMAT: u32 = 21;
 

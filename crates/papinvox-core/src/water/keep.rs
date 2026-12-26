@@ -2,6 +2,7 @@
 //! the file does not depend on how the net came about, and a session goes
 //! on from it bit for bit.
 
+use super::drain::Drain;
 use super::fall::{Lip, Run, Veil, View};
 use super::ground::{Gap, Span};
 use super::net::{Course, Edge, Node, Once, State, Stay};
@@ -10,7 +11,7 @@ use crate::fasthash::FastMap;
 use crate::physics::WaterForce;
 use crate::save::{In, Out, R};
 use crate::world::{Patch, PreparedPatches, BRICK};
-use glam::IVec3;
+use glam::{IVec3, Vec2};
 
 const BAD: &str = "corrupt water in save";
 
@@ -47,7 +48,7 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
         for v in [e.gap.sill, e.gap.top, e.q, e.q0] {
             o.i32(v);
         }
-        for v in [e.gap.width, e.u, e.u0, e.weir, e.held, c.u, c.head, c.since] {
+        for v in [e.gap.width, e.u, e.u0, e.weir, e.held, e.hole, c.u, c.head, c.since] {
             o.f32(v);
         }
     });
@@ -92,6 +93,15 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
         o.ivec(p.brick);
         p.cells.into_iter().for_each(|v| o.u64(v));
         o.u16(p.material);
+    });
+    o.list(&w.net.drains, |o, d| {
+        o.i32(d.sill);
+        o.f32(d.room);
+        o.list(&d.over, |o, &(c, cells)| {
+            o.i32(c.0);
+            o.i32(c.1);
+            o.f32(cells);
+        });
     });
 }
 
@@ -153,12 +163,14 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
             i.f32()?;
         }
         let (weir, held) = (i.f32()?, i.f32()?);
+        // (shallow water does not look for it, but goes by it if it is known)
+        let hole = if i.format >= 23 { i.f32()? } else { f32::NAN };
         if a == b || axis > 1 || !u.is_finite() || !u0.is_finite() {
             return Err(BAD.into());
         }
         let mut e = Edge::new(a, b, axis, Gap { sill, top, width });
         (e.u, e.q, e.u0, e.q0) = (u, q, u0, q0);
-        (e.weir, e.held, e.falls) = (weir, held, falls);
+        (e.weir, e.held, e.hole, e.falls) = (weir, held, hole, falls);
         let course = if i.format >= 22 { Some(Course { u: i.f32()?, head: i.f32()?, since: i.f32()? }) } else { None };
         Ok((e, course))
     })? {
@@ -187,6 +199,19 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
             Ok(Patch { brick, cells, material: i.u16()? })
         })?);
     }
+    if i.format >= 23 {
+        w.net.drains = i.list(12, |i| Ok(Drain { sill: i.i32()?, room: i.f32()?, over: i.list(12, |i| Ok(((i.i32()?, i.i32()?), i.f32()?)))? }))?;
+        for d in &w.net.drains {
+            let cut = |&(c, cells): &((i32, i32), f32)| {
+                let (over, under) = (w.net.find(c, d.sill), w.net.find(c, d.sill - 1));
+                let span = |n: Option<u32>| n.map(|n| w.net.nodes[n as usize].span);
+                span(over).is_some_and(|s| s.lo == d.sill) && span(under).is_some_and(|s| s.hi == d.sill) && cells.is_finite()
+            };
+            if !d.room.is_finite() || !d.over.iter().all(cut) || !d.over.windows(2).all(|o| o[0].0 < o[1].0) {
+                return Err(BAD.into());
+            }
+        }
+    }
     w.bodies.recall(&w.net);
     if !w.balanced() {
         return Err(format!("the water in the save does not add up ({} and {})", w.counted(), w.total()));
@@ -208,7 +233,7 @@ fn put_sheet(o: &mut Out, s: &Sheet) {
     o.vec3(s.from);
     o.vec3(s.dir);
     o.vec3(s.vel);
-    for v in [s.speed, s.width, s.depth, s.looked] {
+    for v in [s.speed, s.width, s.depth, s.looked.x, s.down, s.looked.y] {
         o.f32(v);
     }
     o.u64(s.due);
@@ -224,7 +249,8 @@ fn put_sheet(o: &mut Out, s: &Sheet) {
         View::Made => o.bool(true),
         View::Own { speed, depth, lanes, runs } => {
             o.bool(false);
-            o.f32(*speed);
+            o.f32(speed.x);
+            o.f32(speed.y);
             [*depth, lanes.0, lanes.1].into_iter().for_each(|v| o.i32(v));
             o.list(runs, |o, r| {
                 [r.out.0, r.out.1, r.rows.0, r.rows.1].into_iter().for_each(|v| o.i32(v));
@@ -237,7 +263,9 @@ fn put_sheet(o: &mut Out, s: &Sheet) {
 fn get_sheet(i: &mut In) -> Result<Sheet, String> {
     let mut s = Sheet::new(i.vec3()?, i.vec3()?);
     s.vel = i.vec3()?;
-    (s.speed, s.width, s.depth, s.looked) = (i.f32()?, i.f32()?, i.f32()?, i.f32()?);
+    (s.speed, s.width, s.depth, s.looked.x) = (i.f32()?, i.f32()?, i.f32()?, i.f32()?);
+    let down = |i: &mut In| if i.format >= 23 { i.f32() } else { Ok(0.0) };
+    (s.down, s.looked.y) = (down(i)?, down(i)?);
     s.due = i.u64()?;
     s.cut = i.u16()?;
     s.path = i.list(12, In::vec3)?;
@@ -256,7 +284,7 @@ fn get_sheet(i: &mut In) -> Result<Sheet, String> {
         if i.bool()? {
             return Ok(View::Made);
         }
-        let speed = i.f32()?;
+        let speed = Vec2::new(i.f32()?, down(i)?);
         let v = ints(i, 3)?;
         let runs = i.list(17, |i| {
             let r = ints(i, 4)?;

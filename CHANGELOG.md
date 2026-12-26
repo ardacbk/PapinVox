@@ -4,6 +4,27 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## Unreleased
+
+### Fixed
+
+- Deep water stands over a hole in the ground as it does beside it and runs
+  out of it from below. There used to be a pit in it down to the hole, and
+  when that was shut the water round it rushed in and leapt up, over the rim
+  of a tank with 20 cm to spare. What stood on ground that is taken away
+  stays up in the same way, where it is deep enough for the hole, and does
+  not drop out all at once. A tank runs out at 0.6 A √(2 g h) by the head it
+  has, not by the one left beside the pit. Checkpoint format 23.
+- Water is pressed out of a hole at √(2 g h) and falls on from there, and
+  hits a wheel or a pool under it that hard (`Sheet::down`). It used to start
+  from rest, whatever stood over it.
+- A hole lets through no more than there is room for under it. A pit that
+  filled up had more water on its way down than it could take, and threw that
+  up when it was full.
+- What a hole or a crack lets through is in the save, too (`Edge::hole`).
+  Water that had run shallow over one since went through it faster after a
+  load.
+
 ## 0.4.0 (2026-12-25)
 
 ### Added

@@ -18,6 +18,7 @@
 
 mod chart;
 mod couple;
+mod drain;
 mod fall;
 mod flow;
 mod ground;
@@ -39,7 +40,7 @@ use crate::physics::{WaterForce, GRAVITY_MS2 as G, WATER_DENSITY};
 use crate::sim::DT;
 use crate::world::{brick_of, Brick, ChangeSet, EditShape, Patch, PreparedPatches, World, BRICK, BRICKS_PER_AXIS, CHUNK};
 use crate::VOXEL_M;
-use glam::{IVec3, Vec3};
+use glam::{IVec3, Vec2, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use chart::{Chart, Foot, Scale, Surface, ACROSS, FASTEST, SCALES};
@@ -50,6 +51,7 @@ pub(crate) use keep::{get, get_force, put, put_force};
 pub(crate) use turn::Scene;
 pub use turn::{Sight, Worked};
 
+use drain::Hanging;
 use fall::{column_of, landing_node, Air, Lip};
 use flow::{Flow, Rain, Stirred};
 use ground::{beside, Before, Column, Ground, SIDES, SKY};
@@ -254,20 +256,28 @@ impl Water {
     pub fn from_world(world: &World) -> Self {
         let mut w = Self::new();
         let mut ground = Ground::new(world);
+        let (mut hangs, mut at) = (vec![], vec![]);
         for (c, y) in restless(world) {
             let mut cells = BTreeMap::new();
             w.loose(c, &ground.wet_layers(c), &mut cells);
-            for (y, units) in cells {
-                if ground.span(c, y).is_some_and(|s| y > s.lo + BRICK) {
-                    w.nature += units;
-                    w.let_fall(c, y, units);
-                    w.stale.extend((y..y + 4 * BRICK).step_by(8).map(|y| IVec3::new(c.0, y.div_euclid(BRICK), c.1)));
-                }
-            }
+            hangs.extend(cells.into_iter().filter(|(y, _)| ground.span(c, *y).is_some_and(|s| *y > s.lo + BRICK)).map(|(y, units)| (c, y, units)));
             if let Some(n) = w.net.node_at(&mut ground, c, y) {
                 w.nature += w.net.wake(n);
             }
         }
+        let mut from = Hanging::default();
+        for (c, y, units) in hangs {
+            w.nature += units;
+            w.stale.extend((y..y + 4 * BRICK).step_by(8).map(|y| IVec3::new(c.0, y.div_euclid(BRICK), c.1)));
+            match w.net.find(c, y).filter(|&n| w.net.nodes[n as usize].span.lo + BRICK >= y) {
+                Some(n) => {
+                    w.net.nodes[n as usize].vol += units as i32;
+                    w.net.nodes[n as usize].settle();
+                }
+                None => w.left_hanging(&mut ground, (c, y, units), &mut from, &mut at),
+            }
+        }
+        w.look_again(world, at);
         w
     }
 
@@ -519,6 +529,8 @@ impl Water {
     }
 
     pub(crate) fn on_chunk_unloaded(&mut self, c: IVec3) {
+        let near = |k: Column| (k.0.div_euclid(BRICKS_PER_AXIS), k.1.div_euclid(BRICKS_PER_AXIS)) == (c.x, c.z);
+        self.free_all(|d| d.over.iter().any(|o| near(o.0)));
         let gone = self.in_chunk(c);
         self.drop_nodes(&gone);
     }
@@ -593,6 +605,10 @@ impl Water {
         // built well over the water: it has not looked that far up yet
         for &c in over.difference(&at) {
             for n in self.net.spans(c).collect::<Vec<_>>() {
+                // (one that ends at a hole under water goes on doing so)
+                if self.net.find(c, self.net.nodes[n as usize].span.hi).is_some() {
+                    continue;
+                }
                 let node = &mut self.net.nodes[n as usize];
                 if let Some(span) = ground.span(c, node.span.lo) {
                     node.span.hi = span.hi;
@@ -634,6 +650,7 @@ impl Water {
             }
             *layers = stand;
         }
+        let before = self.reopen(&mut at);
         // (a thin wall may give some of a column to the ones beside it)
         let around: Vec<Column> = at.iter().flat_map(|&c| SIDES.map(|s| beside(c, s))).collect();
         at.extend(around);
@@ -644,10 +661,11 @@ impl Water {
                 self.take_falls(world, c, 0);
             }
         }
+        let mut from = Hanging { bare: at.clone(), before, ..Default::default() };
         // the water that was there, by the land as it was
-        let before = Before::new(&changes);
+        let land = Before::new(&changes);
         let had = survey(
-            || Ground::before(world, &before),
+            || Ground::before(world, &land),
             &at,
             |old, &c| {
                 let wet = old.wet_layers(c);
@@ -690,7 +708,7 @@ impl Water {
                 // (on the bed, or on the water that was put in just before)
                 let on = ground.span(c, y).map(|s| self.net.find(c, y).map_or(s.lo, |n| self.net.nodes[n as usize].level as i32));
                 if on.is_some_and(|on| y > on + BRICK) {
-                    self.let_fall(c, y, units);
+                    self.left_hanging(&mut ground, (c, y, units), &mut from, &mut wet);
                     continue;
                 }
                 let left = self.net.fill(&mut ground, c, y, units, true, &mut wet);
@@ -878,7 +896,7 @@ impl Water {
         self.share_out(&mut ground);
         self.net.open_woken(world, self.river.as_ref());
         let fed = self.feed(world);
-        let stirred = self.flow.tick(&mut self.net, world, &self.rain, &fed);
+        let stirred = self.flow.tick(&mut self.net, world, &self.air, &self.rain, &fed);
         self.nature += self.flow.nature;
         self.rain.clear();
         self.pour();
@@ -886,6 +904,7 @@ impl Water {
         self.bodies.leave(&self.net, &self.flow, bodies);
         self.carry(&mut ground, bodies);
         self.share_out(&mut ground);
+        self.tend_drains(world, &mut ground);
         if tick.is_multiple_of(TIDY) {
             self.tidy();
         }
@@ -988,15 +1007,16 @@ impl Water {
     /// What went over the lips flies.
     fn pour(&mut self) {
         let mut new = vec![];
+        let first = self.air.loose.len();
         for p in self.flow.pours() {
-            let e = &self.net.edges[p.edge as usize];
-            let c = self.net.nodes[e.a as usize].col;
-            let side = if p.speed > 0.0 { 1 } else { -1 };
-            let lip = (c.0, c.1, e.along, e.gap.sill, side);
-            if self.air.pour(lip, p.units, p.speed, p.depth, e.gap.width) {
+            let lip = self.net.lip(p.edge, p.speed > 0.0);
+            let width = self.net.edges[p.edge as usize].gap.width;
+            if self.air.pour(lip, p.units, Vec2::new(p.speed, p.down), p.depth, width) {
                 new.push(lip);
             }
         }
+        // (in an order that no slab number enters)
+        self.air.loose[first..].sort_by_key(|s| (s.from.floor().as_ivec3().to_array(), s.dir.as_ivec3().to_array()));
         new.into_iter().for_each(|lip| self.recall(lip));
     }
 
@@ -1117,7 +1137,7 @@ impl Water {
                 n.stay == Stay::NONE
                     && if n.state == State::Rim { n.runs || n.vol == n.made } else { n.state == State::Still && n.vol == 0 && n.shown == n.span.lo }
             })
-            .filter(|(_, n)| !n.busy())
+            .filter(|(_, n)| !n.busy() && self.net.find(n.col, n.span.hi).is_none())
             .map(|(k, _)| k)
             .collect();
         self.drop_nodes(&idle);

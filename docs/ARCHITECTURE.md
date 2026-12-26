@@ -138,13 +138,20 @@ arrives first. Then a tick runs, in order:
    something to step (`slab.rs`): every edge has a speed, pushed by the
    difference in level, carried along by the momentum that comes in and
    held back by the bed. Down a hole goes what its size and the head over
-   it allow (`Ground::hole`). Nothing may cross more than a column in a step:
+   it allow (`Ground::hole`). Where the water beside one stands deeper than
+   that takes, it closes over it (`drain.rs`): the columns of the hole are
+   cut in two at its rim, water stands on the upper part as it does on the
+   ground round it and runs out of it from below, never more than there is
+   room for under it. When it has run off, or that room is full, they are one
+   again.
+   Nothing may cross more than a column in a step:
    where deep water runs fast that takes two steps a tick, there and right
    beside it and nowhere else. Whole units move, 1/131 072 of a litre each
    (`LITRE`), so the volume adds up to the last one. Water that pours
    over a lip is a sheet on one ballistic path with a queue of what is
    on each tick of it (`fall.rs`): a tick costs one step of the queue
-   however tall the fall is. What stands in the path meets the water
+   however tall the fall is. Out of a hole under water it is pressed at
+   (2 g h)^0.5. What stands in the path meets the water
    there, and a sheet cut off from its lip falls on its own old way.
    Drops are what leaves by itself: jets, splashes, what runs off a body.
    A body is felt in 10 cm blocks made from its brick masks

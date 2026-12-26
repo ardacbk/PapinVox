@@ -18,7 +18,9 @@
 //! a column gathers what its edges bring. The sums are of whole numbers, so
 //! nothing depends on who worked on what.
 
-use super::ground::{Gap, Ground, SKY};
+use super::drain::DROWNS;
+use super::fall::Air;
+use super::ground::{Column, Gap, Ground, Hole, SKY};
 use super::net::{Course, Edge, Link, Net, Node, State, Stay, NONE};
 use super::slab::{find, pass, pass_two, Over};
 use super::{PART, QUIET, QUIET_MS, REST, STEADY, STEADY_FOR, STEADY_MS, STIR, STIR_MS};
@@ -358,7 +360,8 @@ fn bed(u: f32, radius: f32, step: f32) -> f32 {
 
 /// The fastest water runs from `up` cells over a sill to `down` over it (no
 /// more energy than it came with and falls by), where it is `depth` deep.
-/// (`hole`: [`Edge::hole`] of water that falls.)
+/// (`hole`: [`Edge::hole`] of water that falls. If that stands deep it soon
+/// closes over the hole, see [`super::drain`].)
 #[inline]
 fn limit(up: f32, down: f32, depth: f32, d: &Drift, hole: Option<f32>, held: f32) -> f32 {
     let came = if hole.is_some() { d.toward } else { d.fastest };
@@ -585,6 +588,8 @@ pub(crate) struct Pour {
     pub units: i32,
     pub speed: f32,
     pub depth: f32,
+    /// And downwards: out of a hole under water, not over the lip (0).
+    pub down: f32,
 }
 
 /// Water that comes down on a node, units, and its speed along x and z.
@@ -600,6 +605,9 @@ struct Due {
     holes: Vec<(u32, u32)>,
     /// Ledges of a river that are yet to be looked at ([`support`]).
     ledges: Vec<u32>,
+    /// Holes that water stands too deep beside to fall down them: a column of
+    /// each and the layer over it.
+    drowned: Vec<(Column, i32)>,
 }
 
 /// What the step works with besides the net: by node, for as long as it
@@ -614,6 +622,8 @@ pub(crate) struct Flow {
     under: Vec<u32>,
     /// What went over the lips in the last tick.
     pours: Vec<Pour>,
+    /// See [`Due::drowned`].
+    drowned: Vec<(Column, i32)>,
     /// Speed of the edges that bodies have a hold on: before the tick, and
     /// the one the forces on them led to.
     felt: FastMap<u32, [f32; 2]>,
@@ -636,6 +646,11 @@ impl Flow {
         &self.pours
     }
 
+    /// The holes that water has to close over from now on.
+    pub(crate) fn drowned(&mut self) -> Vec<(Column, i32)> {
+        std::mem::take(&mut self.drowned)
+    }
+
     /// What bodies felt of the water in edge `e` ([`Flow::felt`]).
     pub(crate) fn felt(&self, e: u32) -> Option<[f32; 2]> {
         self.felt.get(&e).copied().filter(|f| !f[1].is_nan())
@@ -643,16 +658,19 @@ impl Flow {
 
     /// One tick of the water in `net`. `rain`: what comes down on nodes,
     /// `fed`: the ones that natural falls come down on.
-    pub(crate) fn tick(&mut self, net: &mut Net, world: &World, rain: &[Rain], fed: &[u32]) -> Stirred {
+    pub(crate) fn tick(&mut self, net: &mut Net, world: &World, air: &Air, rain: &[Rain], fed: &[u32]) -> Stirred {
         (self.nature, self.moved) = (0, 0);
         self.pours.clear();
         self.felt.clear();
         self.speeds.resize(net.nodes.len(), Default::default());
         self.streams.resize(net.nodes.len(), Stream::default());
         self.under.resize(net.nodes.len(), NONE);
-        let fast = Self::prepare(net, world);
+        let fast = self.prepare(net, world);
         self.shower(net, rain, fed);
         self.steps(net, &fast);
+        let drains = std::mem::take(&mut net.drains);
+        drains.iter().for_each(|d| d.run(net, air, &mut self.pours));
+        net.drains = drains;
         for &(n, ..) in rain {
             self.under[n as usize] = NONE;
         }
@@ -671,8 +689,9 @@ impl Flow {
     }
 
     /// Find the holes that deep water falls down and how a river's ledges
-    /// let it over, where that is not known, and the edges that are too fast.
-    fn prepare(net: &mut Net, world: &World) -> Vec<u32> {
+    /// let it over, where that is not known, the holes it closes over, and
+    /// the edges that are too fast.
+    fn prepare(&mut self, net: &mut Net, world: &World) -> Vec<u32> {
         let nodes = &net.nodes;
         let due = find(Over::Busy(&net.live), &net.edges, |i, e, due: &mut Due| {
             if !e.live() {
@@ -686,15 +705,29 @@ impl Flow {
                 due.ledges.push(i as u32);
             }
             // (shallower water than this gets down any)
-            if e.falls && e.hole.is_nan() && a.level.max(b.level) > e.gap.sill as f32 + 3.0 {
-                due.holes.push((i as u32, if a.level > b.level { e.b } else { e.a }));
+            let depth = a.level.max(b.level) - e.gap.sill as f32;
+            if e.falls && depth > 3.0 {
+                let behind = if a.level > b.level { e.b } else { e.a };
+                if e.hole.is_nan() {
+                    due.holes.push((i as u32, behind));
+                } else if depth > DROWNS * e.hole {
+                    due.drowned.push((nodes[behind as usize].col, e.gap.sill));
+                }
             }
         });
         let holes: Vec<_> = due.iter().flat_map(|d| &d.holes).map(|&(e, n)| (e, net.nodes[n as usize].col, net.edges[e as usize].gap.sill - 1)).collect();
-        let found = survey(|| Ground::new(world), &holes, |ground, &(_, c, y)| ground.hole(c, y));
-        for ((e, ..), hole) in holes.into_iter().zip(found) {
-            net.edges[e as usize].hole = hole;
+        let found = survey(|| Ground::new(world), &holes, |ground, &(_, c, y)| ground.hole(c, y).map_or(f32::INFINITY, |hole: Hole| hole.room()));
+        self.drowned = due.iter().flat_map(|d| &d.drowned).copied().collect();
+        for ((e, c, y), hole) in holes.into_iter().zip(found) {
+            let e = &mut net.edges[e as usize];
+            e.hole = hole;
+            // (in the tick it is found already)
+            if net.nodes[e.a as usize].level.max(net.nodes[e.b as usize].level) - e.gap.sill as f32 > DROWNS * hole {
+                self.drowned.push((c, y + 1));
+            }
         }
+        self.drowned.sort_unstable();
+        self.drowned.dedup();
         let ledges: Vec<u32> = due.iter().flat_map(|d| &d.ledges).copied().collect();
         let found = survey(|| (), &ledges, |(), &e| support(net, &net.edges[e as usize]));
         for (e, held) in ledges.into_iter().zip(found) {
@@ -742,7 +775,7 @@ impl Flow {
             let depth = (giver.level.min(edge.gap.top as f32) - edge.gap.sill as f32).max(0.0);
             let units = edge.q.abs() / edge.parts();
             if units > 0 {
-                self.pours.push(Pour { edge: e, units, speed: edge.u, depth });
+                self.pours.push(Pour { edge: e, units, speed: edge.u, down: 0.0, depth });
             }
         }
         for [nature, moved] in Self::carry(at, &mut net.nodes, &net.gives, again) {

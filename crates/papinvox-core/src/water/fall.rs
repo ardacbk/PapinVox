@@ -43,6 +43,9 @@ pub struct Sheet {
     pub dir: Vec3,
     /// Speed over the lip, m/s, its width and thickness there, cells.
     pub speed: f32,
+    /// And downwards, m/s: what comes out of a hole under water is pressed
+    /// through it. 0: it goes over the lip.
+    pub down: f32,
     pub width: f32,
     pub depth: f32,
     /// Units on each tick of the way, the newest first.
@@ -51,8 +54,8 @@ pub struct Sheet {
     /// down with at the end, m/s.
     pub path: Vec<Vec3>,
     pub vel: Vec3,
-    /// What the path was looked for with.
-    pub(crate) looked: f32,
+    /// The speeds the path was looked for with, along and down.
+    pub(crate) looked: Vec2,
     pub(crate) due: u64,
     /// Nearest place on the way where a body took some since the last look.
     pub(crate) cut: u16,
@@ -69,9 +72,10 @@ pub struct Sheet {
 pub(crate) enum View {
     /// As the natural fall it is.
     Made,
-    /// By its speed, m/s, and in cells its depth on the lip, the lanes it
-    /// takes up across, and the parts of its way where there is water.
-    Own { speed: f32, depth: i32, lanes: (i32, i32), runs: Vec<Run> },
+    /// By its speed along and down, m/s, and in cells its depth on the lip,
+    /// the lanes it takes up across, and the parts of its way where there is
+    /// water.
+    Own { speed: Vec2, depth: i32, lanes: (i32, i32), runs: Vec<Run> },
 }
 
 /// Water that follows on without a gap on the way of a sheet: from `out.0`
@@ -143,10 +147,10 @@ pub struct Veil {
 }
 
 /// Lowest layer of a sheet of water `out` cells from the ledge it left at
-/// `speed` m/s, in cells from that ledge.
-fn drop_of(out: f32, speed: f32) -> f32 {
+/// `speed` m/s, and `down` m/s downwards, in cells from that ledge.
+fn drop_of(out: f32, speed: f32, down: f32) -> f32 {
     let t = out * VOXEL_M / speed.max(0.05);
-    -0.5 * G * t * t / VOXEL_M
+    -(down * t + 0.5 * G * t * t) / VOXEL_M
 }
 
 /// How far out, in cells, a sheet of water `depth` cells deep comes down on
@@ -208,7 +212,7 @@ impl Veil {
     }
 
     fn nappe(&self) -> Nappe {
-        Nappe { speed: self.speed, depth: self.depth, sill: self.sill, foot: self.foot, heap: true }
+        Nappe { speed: self.speed, down: 0.0, depth: self.depth, sill: self.sill, foot: self.foot, heap: true }
     }
 
     /// The layers its body takes up in the row of cells `out` from the
@@ -254,8 +258,10 @@ pub(crate) const FRINGE: i32 = 9;
 /// further it fell, and heaps that up where it comes down.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Nappe {
-    /// Over the ledge: m/s, cells, and the lowest open layer there.
+    /// Over the ledge: m/s along and down (then it comes from under it),
+    /// cells, and the lowest open layer there.
     pub speed: f32,
+    pub down: f32,
     pub depth: i32,
     pub sill: i32,
     /// The layer it comes down on, and whether that is where it ends.
@@ -266,31 +272,49 @@ pub(crate) struct Nappe {
 impl Nappe {
     /// The layers of its body in the row of cells `x`, `lo..hi`.
     pub(crate) fn body(&self, x: i32) -> (i32, i32) {
-        let lo = (self.sill as f32 + drop_of(x as f32 + 0.5, self.speed)).round() as i32;
-        (lo.max(self.foot), lo + self.depth.max(2))
+        let lo = (self.sill as f32 + drop_of(x as f32 + 0.5, self.speed, self.down)).round() as i32;
+        let hi = lo + self.depth.max(2);
+        (lo.max(self.foot), if self.down > 0.0 { hi.min(self.sill) } else { hi })
+    }
+
+    /// The layer over all of it, and where the fall of it is counted from.
+    fn top(&self) -> (i32, f32) {
+        if self.down > 0.0 {
+            (self.sill, self.sill as f32)
+        } else {
+            (self.sill + self.depth, self.sill as f32 + 0.5 * self.depth as f32)
+        }
+    }
+
+    /// How far out it is when it has fallen so far, m.
+    fn out(&self, fallen: f32) -> f32 {
+        if self.down > 0.0 {
+            self.speed * ((self.down * self.down + 2.0 * G * fallen).sqrt() - self.down) / G
+        } else {
+            self.speed * (2.0 * fallen / G).sqrt()
+        }
     }
 
     /// The cells white water takes up in layer `y`, `lo..hi`.
     pub(crate) fn white(&self, y: i32) -> (i32, i32) {
-        if y < self.foot || y >= self.sill + self.depth {
+        let (top, from) = self.top();
+        if y < self.foot || y >= top {
             return (0, 0);
         }
         // (a thin film keeps together)
         let strong = (self.speed * self.depth as f32 * VOXEL_M / 0.25).min(1.0);
-        let out = |fallen: f32| self.speed * (2.0 * fallen / G).sqrt();
-        let from = self.sill as f32 + 0.5 * self.depth as f32;
         // all in m
         let fallen = ((from - y as f32 - 0.5) * VOXEL_M).max(0.0);
         let front = strong * (0.25 * (fallen - 0.12)).clamp(0.0, 0.6);
         let back = strong * (0.07 * (fallen - 0.3)).clamp(0.0, 0.15);
-        let (mut lo, mut hi) = (out(fallen) - back, out(fallen) + front);
+        let (mut lo, mut hi) = (self.out(fallen) - back, self.out(fallen) + front);
         let fall = (from - self.foot as f32) * VOXEL_M;
         let high = strong * (0.2 * fall).min(0.5);
         let over = (y - self.foot) as f32 * VOXEL_M;
         if self.heap && over < high {
             let wide = (0.35 + high) * (1.0 - over / high).sqrt();
-            lo = lo.min(out(fall) - 0.6 * wide);
-            hi = hi.max(out(fall) + wide);
+            lo = lo.min(self.out(fall) - 0.6 * wide);
+            hi = hi.max(self.out(fall) + wide);
         }
         ((lo.max(0.0) / VOXEL_M).round() as i32, (hi / VOXEL_M).round() as i32)
     }
@@ -303,7 +327,7 @@ impl Nappe {
             let (lo, hi) = self.white(*y);
             hi > lo && (lo as f32) < b && hi as f32 > a
         };
-        let all = self.foot..self.sill + self.depth;
+        let all = self.foot..self.top().0;
         let white = all.clone().find(wet).map_or((i32::MAX, i32::MIN), |lo| (lo, all.rev().find(wet).unwrap_or(lo) + 1));
         if body.1 > body.0 {
             (white.0.min(body.0), white.1.max(body.1))
@@ -455,12 +479,13 @@ impl Sheet {
             from,
             dir,
             speed: 0.0,
+            down: 0.0,
             width: 0.0,
             depth: 0.0,
             queue: VecDeque::new(),
             path: vec![],
             vel: Vec3::ZERO,
-            looked: f32::NEG_INFINITY,
+            looked: Vec2::NEG_INFINITY,
             due: 0,
             cut: u16::MAX,
             made: None,
@@ -483,7 +508,7 @@ impl Sheet {
         self.path.clear();
         let mut cells = Cells::new(world);
         let mut p = self.from;
-        let mut vel = self.dir * self.speed;
+        let mut vel = self.dir * self.speed - Vec3::Y * self.down;
         self.path.push(p);
         for _ in 0..LONGEST {
             let q = fly(p, &mut vel);
@@ -527,7 +552,8 @@ impl Sheet {
         }
         let mut queue = VecDeque::from(vec![0; end]);
         queue.extend(self.queue.split_off(end));
-        Some(Sheet { queue, path: was, vel, speed: self.looked, width: self.width, depth: self.depth, looked: self.looked, ..Sheet::new(self.from, self.dir) })
+        let Vec2 { x: speed, y: down } = self.looked;
+        Some(Sheet { queue, path: was, vel, speed, down, width: self.width, depth: self.depth, looked: self.looked, ..Sheet::new(self.from, self.dir) })
     }
 
     /// A tick of its way.
@@ -561,7 +587,7 @@ impl Sheet {
                     continue;
                 }
                 if let Some((free, solid, t)) = meets(b, self.path[k], self.path[k + 1]) {
-                    let vel = self.dir * self.speed - Vec3::Y * (G * STEP * (k as f32 + t));
+                    let vel = self.dir * self.speed - Vec3::Y * (self.down + G * STEP * (k as f32 + t));
                     let at = self.path[k].lerp(self.path[k + 1], t);
                     out.caught.push(Caught { body: i, cell: free, at, vel, units: self.queue[k] });
                     out.hits.push(Hit { body: b.id, cell: solid });
@@ -626,11 +652,11 @@ impl Sheet {
             &View::Own { speed, depth, lanes, ref runs } => {
                 let axis = self.axis();
                 let (face, side) = ((self.from[axis].round() as i32).div_euclid(BRICK), self.dir[axis] as i32);
-                let sill = (self.from.y - above(self.depth)).round() as i32;
+                let sill = if speed.y > 0.0 { self.from.y } else { self.from.y - above(self.depth) }.round() as i32;
                 let row = lanes.0.div_euclid(BRICK);
                 let lanes = (lanes.0 - row * BRICK, lanes.1 - row * BRICK);
                 for &Run { out, rows: (foot, top), lands } in runs {
-                    let nappe = Nappe { speed, depth, sill, foot, heap: lands };
+                    let nappe = Nappe { speed: speed.x, down: speed.y, depth, sill, foot, heap: lands };
                     let top = nappe.body(out.0).1.min(top);
                     let white: Vec<_> = (foot..top).map(|y| nappe.white(y)).map(|(lo, hi)| (lo.max(out.0), hi)).collect();
                     let far = white.iter().map(|w| w.1 - 1).fold(out.1, i32::max);
@@ -690,19 +716,27 @@ impl Air {
     }
 
     /// What an edge pours in this tick. Returns whether the sheet is new.
-    pub(crate) fn pour(&mut self, lip: Lip, units: i32, speed: f32, depth: f32, width: f32) -> bool {
+    /// (`speed`: along and down. Down, it is out of a hole under water, from
+    /// the layer below the lip.)
+    pub(crate) fn pour(&mut self, lip: Lip, units: i32, speed: Vec2, depth: f32, width: f32) -> bool {
         let (x, z, axis, sill, side) = lip;
         let half = 0.5 * BRICK as f32;
         let mid = Vec3::new((x * BRICK) as f32 + half, sill as f32, (z * BRICK) as f32 + half);
         let along = if axis == 0 { Vec3::X } else { Vec3::Z };
-        let sheet = self.sheets.entry(lip).or_insert_with(|| Sheet::new(mid + along * (half + OUT * f32::from(side)), along * f32::from(side)));
+        let fresh = || Sheet::new(mid + along * (half + OUT * f32::from(side)), along * f32::from(side));
+        let sheet = self.sheets.entry(lip).or_insert_with(fresh);
+        if !sheet.path.is_empty() && (sheet.down > 0.0) != (speed.y > 0.0) {
+            // (what went over the lip goes on so, and what came from under it)
+            self.loose.push(std::mem::replace(sheet, fresh()));
+        }
         // the pace of a lip changes slowly: a sheet has one path
         let new = sheet.path.is_empty();
         let ease = |was: f32, now: f32| if new { now } else { was + (now - was) * 0.1 };
-        sheet.speed = ease(sheet.speed, speed.abs());
+        sheet.speed = ease(sheet.speed, speed.x.abs());
+        sheet.down = ease(sheet.down, speed.y);
         sheet.depth = ease(sheet.depth, depth);
         sheet.width = width;
-        sheet.from.y = sill as f32 + above(sheet.depth);
+        sheet.from.y = sill as f32 + if speed.y > 0.0 { -OUT } else { above(sheet.depth) };
         match sheet.queue.front_mut() {
             Some(first) => *first += units,
             None => sheet.queue.push_front(units),
@@ -723,8 +757,9 @@ impl Air {
                 self.stale.extend(s.shown.drain(..).map(|b| b.0));
                 return false;
             }
-            if s.path.is_empty() || (s.speed - s.looked).abs() > 0.06 * s.looked.max(0.3) || tick >= s.due {
-                s.looked = s.speed;
+            let other = |now: f32, was: f32| (now - was).abs() > 0.06 * was.max(0.3);
+            if s.path.is_empty() || other(s.speed, s.looked.x) || other(s.down, s.looked.y) || tick >= s.due {
+                s.looked = Vec2::new(s.speed, s.down);
                 s.due = tick + LOOK_AGAIN;
                 s.cut = u16::MAX;
                 let (was, vel) = (std::mem::take(&mut s.path), s.vel);
@@ -798,9 +833,9 @@ impl Air {
         if self.sheets.contains_key(&lip) {
             return 0;
         }
-        self.pour(lip, v.units, v.speed, v.depth as f32, BRICK as f32);
+        self.pour(lip, v.units, Vec2::new(v.speed, 0.0), v.depth as f32, BRICK as f32);
         let s = self.sheets.get_mut(&lip).unwrap();
-        (s.looked, s.due, s.made) = (s.speed, tick + LOOK_AGAIN, Some((c, *v)));
+        (s.looked, s.due, s.made) = (Vec2::new(s.speed, 0.0), tick + LOOK_AGAIN, Some((c, *v)));
         // It fell all the way until now, whatever has come into it.
         let (mut was, mut vel) = (vec![s.from], s.dir * s.speed);
         while was.last().is_some_and(|p| p.y > v.foot as f32) {
@@ -937,7 +972,7 @@ mod tests {
     #[test]
     fn a_gap_in_a_fall_is_open() {
         let mut s = Sheet::new(Vec3::new(80.01, 404.0, 84.0), Vec3::X);
-        (s.speed, s.looked, s.width, s.depth) = (1.5, 1.5, 8.0, 8.0);
+        (s.speed, s.looked, s.width, s.depth) = (1.5, Vec2::new(1.5, 0.0), 8.0, 8.0);
         let (mut p, mut vel) = (s.from, s.dir * s.speed);
         while p.y > 200.0 {
             s.path.push(p);

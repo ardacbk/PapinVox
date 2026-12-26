@@ -9,6 +9,8 @@
 //! needs in as few cache lines as it goes, and the net keeps count of what
 //! there is to step ([`Busy`]) as nodes wake and lie down.
 
+use super::drain::Drain;
+use super::fall::Lip;
 use super::ground::{beside, Column, Gap, Ground, Span, LARGEST, SIDES, SKY};
 use super::slab::{find, Busy, Over};
 use super::{River, Veil, PART};
@@ -450,6 +452,9 @@ pub(crate) struct Net {
     /// Speed of the edges that were there before the land around them was
     /// read again, by axis, column on the low side and sill.
     past: FastMap<(usize, Column, i32), f32>,
+    /// The holes that stand under water. Both halves of their columns are
+    /// nodes for as long as they do.
+    pub drains: Vec<Drain>,
 }
 
 impl Net {
@@ -481,6 +486,13 @@ impl Net {
     pub(crate) fn edge_key(&self, e: u32) -> impl Ord + std::fmt::Debug + use<> {
         let e = &self.edges[e as usize];
         (self.nodes[e.a as usize].key(), e.along, self.nodes[e.b as usize].key(), e.gap.sill)
+    }
+
+    /// The lip that edge `e` pours over, on from its low side (`up`) or back.
+    pub(crate) fn lip(&self, e: u32, up: bool) -> Lip {
+        let e = &self.edges[e as usize];
+        let c = self.nodes[e.a as usize].col;
+        (c.0, c.1, e.along, e.gap.sill, if up { 1 } else { -1 })
     }
 
     /// The edges at node `n`.
@@ -533,7 +545,7 @@ impl Net {
         })
     }
 
-    fn insert(&mut self, mut node: Node) -> u32 {
+    pub(super) fn insert(&mut self, mut node: Node) -> u32 {
         let slot = self.free_nodes.pop().unwrap_or(self.nodes.len() as u32);
         let head = self.columns.entry(node.col).or_insert(NONE);
         node.next = *head;
@@ -632,7 +644,7 @@ impl Net {
         out
     }
 
-    fn cut(&mut self, e: u32) {
+    pub(super) fn cut(&mut self, e: u32) {
         let Edge { a, b, .. } = self.edges[e as usize];
         for (n, far) in [(a, b), (b, a)] {
             self.nodes[n as usize].links.retain(|l| l.edge() != e as usize);
@@ -938,6 +950,13 @@ impl Net {
         brings
     }
 
+    /// What comes in the place of edge `e` takes up its speed (until
+    /// [`Self::settled`]).
+    pub(super) fn remember(&mut self, e: u32) {
+        let edge = &self.edges[e as usize];
+        self.past.insert((edge.axis(), self.nodes[edge.a as usize].col, edge.gap.sill), edge.u);
+    }
+
     /// Forget the spans of the columns `at`, after the land there changed.
     /// Their neighbours look for their openings again. Until
     /// [`Self::settled`] a new edge takes up the speed of the one before.
@@ -945,12 +964,12 @@ impl Net {
         let mut around = vec![];
         let gone: Vec<u32> = at.iter().flat_map(|&c| self.spans(c)).collect();
         for &n in &gone {
-            let node = &self.nodes[n as usize];
-            for l in &node.links {
-                let edge = &self.edges[l.edge()];
-                self.past.insert((edge.axis(), self.nodes[edge.a as usize].col, edge.gap.sill), edge.u);
-                around.push(edge.other(n));
+            for i in 0..self.nodes[n as usize].links.len() {
+                let e = self.nodes[n as usize].links[i].edge();
+                self.remember(e as u32);
+                around.push(self.edges[e].other(n));
             }
+            let node = &self.nodes[n as usize];
             if node.natural() {
                 let Span { area, floor, .. } = node.span;
                 self.once.insert(node.key(), Once { area, floor, base: node.base, made: node.made, spare: node.spare });
@@ -970,6 +989,16 @@ impl Net {
         self.past.clear();
     }
 
+    /// A node for the span at layer `y` of a column whose water is yet to be
+    /// put in.
+    pub(super) fn bare(&mut self, ground: &mut Ground, c: Column, y: i32) -> Option<u32> {
+        let span = ground.span(c, y)?;
+        let mut node = Node::new(c, span);
+        node.shown = ground.natural_water(c, span).map_or(span.lo, |w| w.0);
+        self.recall(&mut node);
+        Some(self.insert(node))
+    }
+
     /// Put `units` of water into column `c`, on the first ground at or over
     /// layer `y` (where it stood before the land changed). Returns the nodes
     /// it went to and what found no room.
@@ -979,14 +1008,8 @@ impl Net {
         while left > 0 {
             let open = (from..from + ABOVE).find(|&k| self.find(c, k).is_some() || ground.span(c, k).is_some());
             let Some(open) = open else { break };
-            let n = if bare { self.find(c, open) } else { self.node_at(ground, c, open) };
-            let n = n.unwrap_or_else(|| {
-                let span = ground.span(c, open).unwrap();
-                let mut node = Node::new(c, span);
-                node.shown = ground.natural_water(c, span).map_or(span.lo, |w| w.0);
-                self.recall(&mut node);
-                self.insert(node)
-            });
+            let n = if bare { self.find(c, open).or_else(|| self.bare(ground, c, open)) } else { self.node_at(ground, c, open) };
+            let n = n.expect("there is a span");
             let node = &mut self.nodes[n as usize];
             let room = if node.span.hi >= SKY { i32::MAX / 2 } else { node.units_to(node.span.hi as f32) };
             let put = left.min(i64::from((room - node.vol).max(0)));
