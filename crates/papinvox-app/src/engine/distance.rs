@@ -11,7 +11,6 @@ use papinvox_core::cache::{self, Store};
 use papinvox_core::crew::{discard, Background, Task};
 use papinvox_core::far::FarLand;
 use papinvox_core::lod::{FarTerrain, LevelSpec, LodUpdate};
-use papinvox_core::world::Brick;
 use std::time::Instant;
 
 /// The coarse levels are built again round the eye once it is this far
@@ -297,15 +296,11 @@ impl Near {
             return;
         };
         let (lo, hi) = brick_bounds(window);
-        let mut patch = vec![];
-        for &b in dirty {
-            if outgrown(window, b) {
-                self.centre = None;
-            }
-            if b.cmpge(lo).all() && b.cmplt(hi).all() && window.world.put_brick(b, world.brick(b).cloned().unwrap_or(Brick::Empty)) {
-                patch.push(b);
-            }
+        if dirty.iter().any(|&b| outgrown(window, b)) {
+            self.centre = None;
         }
+        let inside: Vec<IVec3> = dirty.iter().copied().filter(|b| b.cmpge(lo).all() && b.cmplt(hi).all()).collect();
+        let mut patch = window.world.follow_bricks(world, &inside);
         patch.extend(rock_round(window, chunks, world, home));
         if !patch.is_empty() {
             self.uploads.push(window.grid.update(&window.world, &patch));
@@ -715,6 +710,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use papinvox_core::world::Brick;
     use papinvox_core::world::Chunk;
 
     /// The eye moves on, and the next levels are built from the cells of the

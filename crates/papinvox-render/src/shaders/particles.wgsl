@@ -3,10 +3,17 @@
 // cubes that sway smoothly in the wind. Hidden where the traced scene is nearer; both sort
 // among themselves with a depth buffer.
 
+struct Whirl {
+    at: vec4<f32>,   // xyz = its foot (cells), w = radius of the strongest wind (m)
+    way: vec4<f32>,  // xyz = how it goes, w = its strongest wind (m/s; 0: none)
+};
+
 struct FxParams {
     a: vec4<f32>,
     b: vec4<u32>,
     c: vec4<u32>,
+    wind: vec4<f32>, // xyz = the mean wind (m/s), w = 1 where the air moves
+    whirls: array<Whirl, 2>,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -56,11 +63,15 @@ struct VOut {
     // x = 1 for bubbles (seen through the water), y = sun visibility, z = height along a blade
     @location(3) @interpolate(flat) flags: vec3<f32>,
     @location(4) height: f32,
+    // For what flies: how much of its place it leaves within a frame, 0..1
+    // (blades and what lies still: 0).
+    @location(5) @interpolate(flat) passing: f32,
 };
 
 const NEAR: f32 = 0.05;
 const MAT_DIRT: u32 = 2u;
 const MAT_GRASS: u32 = 3u;
+const MAT_SNOW: u32 = 40u;
 
 // Reversed-z clip position of a grid-local point, with the trace's jitter so
 // effects get anti-aliased with the rest.
@@ -71,6 +82,12 @@ fn project(wp: vec3<f32>) -> vec4<f32> {
     let aspect = P.cam_fwd.w;
     let j = P.jitter.xy / vec2<f32>(P.resolution.xy) * 2.0 * z;
     return vec4<f32>(dot(v, P.cam_right.xyz) / (tanf * aspect) - j.x, dot(v, P.cam_up.xyz) / tanf + j.y, NEAR, z);
+}
+
+// Nothing that floats in the air gets right in front of the eye, where a flake
+// would be as large as a house: the face is in its way.
+fn clear_of_the_eye(at: vec3<f32>) -> f32 {
+    return smoothstep(0.28, 1.15, length(at - P.cam_pos.xyz) / (10.0 * DM));
 }
 
 @vertex
@@ -100,10 +117,19 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     // keep the same edge length along all three local axes.
     var center = c;
     var scale = size;
-    if kind == K_PARCEL { center = p.pos; }
+    if kind == K_PARCEL || kind == K_GAUGE { center = p.pos; }
+    if kind == K_DUST {
+        center = p.pos;
+        scale *= (0.55 + 0.45 * shade) * smoothstep(0.0, 0.35, p.life) * clear_of_the_eye(center);
+    }
+    if kind == K_BOLT {
+        center = p.pos;
+        scale *= 0.7 + 0.5 * shade;
+    }
     if kind == K_SPRAY || kind == K_DEBRIS || kind == K_MOTE {
         center = p.pos;
         scale *= smoothstep(0.0, 0.22, p.life);
+        if kind == K_MOTE { scale *= clear_of_the_eye(center); }
     }
     if kind == K_FOAM || kind == K_BUBBLE {
         center = p.pos;
@@ -120,11 +146,11 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     if kind == K_SNOW {
         center = p.pos;
         let dist = length(center - P.cam_pos.xyz) / (10.0 * DM);
-        scale *= (0.40 + shade * 0.60) * smoothstep(0.0,0.55,p.life) * smoothstep(0.28,1.15,dist) * min(1.0,0.013 * dist * 10.0 * DM / size);
+        scale *= (0.40 + shade * 0.60) * smoothstep(0.0,0.55,p.life) * clear_of_the_eye(center) * min(1.0,0.013 * dist * 10.0 * DM / size);
     }
     if kind == K_LEAF {
         center = p.pos;
-        scale *= smoothstep(0.0, 0.55, p.life);
+        scale *= smoothstep(0.0, 0.55, p.life) * clear_of_the_eye(center);
     }
     var offset = corner * (0.5 * scale);
     if kind == K_DEBRIS || kind == K_LEAF {
@@ -139,6 +165,8 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     o.pos = project(wp);
     o.world = wp;
     o.normal = n;
+    let step = length(p.vel) * F.a.x;
+    o.passing = clamp(step / max(step + scale, 1e-3), 0.02, 1.0);
     var albedo = vec3<f32>(0.70, 0.84, 0.90);
     if (kind == K_SPRAY) {
         albedo = mix(vec3<f32>(0.46, 0.68, 0.76), vec3<f32>(0.94, 0.98, 1.0), sqrt(shade));
@@ -159,6 +187,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     }
     if (kind == K_RAIN) { albedo = vec3<f32>(0.42, 0.46, 0.52); }
     if (kind == K_SNOW) { albedo = vec3<f32>(1.55,1.75,2.0); }
+    if (kind == K_DUST) {
+        // dry and stirred up it is paler than what it came from
+        albedo = select(mix(palette[mat].rgb, vec3<f32>(0.42, 0.36, 0.28), 0.25 + 0.35 * shade), vec3<f32>(1.15, 1.25, 1.4), mat == MAT_SNOW);
+    }
     o.albedo = albedo * (0.85 + 0.15 * shade);
     o.flags = vec3<f32>(select(0.0, 1.0, kind == K_BUBBLE), 1.0, 0.0);
     o.height = 1.0;
@@ -166,6 +198,20 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         // its own light (height < 0): white-hot, cooling to a dull red
         o.albedo = fire_colour(clamp(p.life * 1.1, 0.12, 0.95)) * 1.4;
         o.height = -1.0;
+    }
+    if (kind == K_BOLT) {
+        // it flickers a few times and goes out
+        let beat = 0.45 + 0.55 * step(0.0, sin(P.sun_dir.w * 95.0));
+        o.albedo = mix(vec3<f32>(0.55, 0.62, 1.0), vec3<f32>(1.0), shade) * (9.0 * beat * smoothstep(0.0, 0.09, p.life));
+        o.height = -1.0;
+    }
+    if (kind == K_GAUGE) {
+        let load = f32(mat) / 200.0;
+        let low = mix(vec3<f32>(0.02, 0.20, 0.55), vec3<f32>(0.05, 0.62, 0.16), smoothstep(0.0, 0.3, load));
+        let high = mix(vec3<f32>(0.95, 0.75, 0.04), vec3<f32>(1.0, 0.05, 0.02), smoothstep(0.55, 0.95, load));
+        // (a face a side, so that the cubes read as cubes)
+        o.albedo = mix(low, high, smoothstep(0.3, 0.55, load)) * (0.62 + 0.38 * max(n.y, 0.0) + 0.16 * abs(n.x));
+        o.height = -2.0;
     }
     return o;
 }
@@ -327,7 +373,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let bubble = in.flags.x > 0.5;
     // bubbles show through the water surface; the rest stops at it
     let limit = select(sd.x, sd.y, bubble);
-    if (d > limit + 0.02) { discard; }
+    if (d > limit + 0.02 && in.height > -1.5) { discard; }
     if (in.height < 0.0) { return vec4<f32>(in.albedo, 0.0); } // (alpha: see taa.wgsl `quick`)
     let sun = normalize(P.sun_dir.xyz);
     let n = in.normal;
@@ -369,8 +415,10 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     let mid_height = (in.world.y + P.cam_pos.y) * 0.05 / DM;
     let scatter = air_scatter(d * 0.1 / DM, mid_height) * sky_amount;
     col = mix(col, air_colour((in.world - P.cam_pos.xyz) / max(d, 0.001)), scatter);
-    // (a little under 1 for what flies: it leaves no trail, see taa.wgsl)
-    return vec4<f32>(col, select(0.98, 1.0, blade));
+    // What has gone on by the next frame is seen as it is now. Averaged over
+    // the frames, a flake or a drop would be a twentieth of itself. And it
+    // leaves no trail: see `quick` in taa.wgsl.
+    return vec4<f32>(col, 1.0 - in.passing);
 }
 
 @fragment

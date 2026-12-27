@@ -1,9 +1,10 @@
 //! Glass and polished surfaces (finish.wgsl): a pass after the particles
 //! that mirrors, tints and blurs the pixels the trace marked. It exists only
 //! when some registered material needs it, and runs only while one is about.
-//! What one pixel of a square of four lends to the others is worked out
-//! first (`finish_lend`), then the pixels (`finish`), and last those that
-//! need rays of their own (`finish_own`), as many as there are.
+//! Mirror rays cost most of it, so none is followed before all that are
+//! wanted are in a list: first those for the faint images one pixel of a
+//! few lends to the others (`lend_ask`, `lend_make`), then those of the
+//! pixels (`finish`) that need rays of their own (`finish_own`).
 
 use super::*;
 
@@ -14,13 +15,12 @@ pub(crate) fn source(trace: &str) -> String {
 pub(crate) struct FinishPass {
     slots: Slots,
     layout: wgpu::PipelineLayout,
-    /// `finish_lend`, `finish` and `finish_own`.
-    pipelines: Later<[ScenePipelines; 3]>,
+    /// `lend_ask`, `lend_make`, `finish` and `finish_own`.
+    pipelines: Later<[ScenePipelines; 4]>,
     /// What each square of pixels is lent.
     lent: wgpu::Buffer,
-    /// How many groups of pixels need rays of their own, how many pixels,
-    /// and which.
-    own: wgpu::Buffer,
+    /// How many groups of rays are wanted, how many rays, and which.
+    wanted: wgpu::Buffer,
     /// The dispatch over those groups.
     args: wgpu::Buffer,
 }
@@ -29,10 +29,11 @@ fn lent(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
     storage_buffer(device, "lent mirror images", size.0.div_ceil(2) as usize * size.1.div_ceil(2) as usize * 3 * 16)
 }
 
-fn own_rays(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
+fn wanted(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Buffer {
+    let (pixels, squares) = (size.0 * size.1, size.0.div_ceil(2) * size.1.div_ceil(2));
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pixels with mirror rays of their own"),
-        size: 8 + 4 * u64::from(size.0) * u64::from(size.1),
+        label: Some("mirror rays wanted"),
+        size: 8 + 4 * u64::from(pixels.max(3 * squares)),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
@@ -75,13 +76,13 @@ impl FinishPass {
                 SUN_GLASS,
                 EFFECTS_DEPTH,
                 LENT,
-                OWN_RAYS,
+                WANTED,
                 CLOUD_SHADE,
             ],
         );
         let layout = slots.pipeline_layout(device, &[fire]);
         let args = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("groups with mirror rays of their own"),
+            label: Some("groups of mirror rays"),
             size: 12,
             usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
@@ -89,7 +90,7 @@ impl FinishPass {
         args.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&[0u32, 1, 1]));
         args.unmap();
         let pipelines = Self::compile(device, &layout, module, cache);
-        Self { slots, pipelines, layout, lent: lent(device, size), own: own_rays(device, size), args }
+        Self { slots, pipelines, layout, lent: lent(device, size), wanted: wanted(device, size), args }
     }
 
     /// In the background: seldom does a game start in front of glass.
@@ -98,9 +99,11 @@ impl FinishPass {
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
         cache: Option<&wgpu::PipelineCache>,
-    ) -> Later<[ScenePipelines; 3]> {
+    ) -> Later<[ScenePipelines; 4]> {
         let (device, layout, module, cache) = (device.clone(), layout.clone(), module.clone(), cache.cloned());
-        Later::new(move || ["finish_lend", "finish", "finish_own"].map(|entry| ScenePipelines::new(&device, &layout, &module, entry, true, cache.as_ref())))
+        Later::new(move || {
+            ["lend_ask", "lend_make", "finish", "finish_own"].map(|entry| ScenePipelines::new(&device, &layout, &module, entry, true, cache.as_ref()))
+        })
     }
 
     /// Wait for the pipelines.
@@ -115,11 +118,11 @@ impl FinishPass {
 
     pub(crate) fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         self.lent = lent(device, size);
-        self.own = own_rays(device, size);
+        self.wanted = wanted(device, size);
     }
 
     pub(crate) fn group(&self, device: &wgpu::Device, bound: &Bound) -> wgpu::BindGroup {
-        self.slots.group(device, &bound.clone().buffers([(LENT, &self.lent), (OWN_RAYS, &self.own)]))
+        self.slots.group(device, &bound.clone().buffers([(LENT, &self.lent), (WANTED, &self.wanted)]))
     }
 
     /// Work on the finished picture, through the `copy` the water
@@ -133,12 +136,11 @@ impl FinishPass {
         timer: Option<&GpuTimer>,
     ) {
         enc.copy_texture_to_texture(screen.hdr.as_image_copy(), copy.as_image_copy(), copy.size());
-        enc.clear_buffer(&self.own, 0, Some(8));
         let pass = |enc: &mut wgpu::CommandEncoder, begins, ends| {
             let mut cp = enc
                 .begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("glass and polish"),
-                    timestamp_writes: timer.map(|t| t.compute(Timed::Glass, begins, ends)),
+                    timestamp_writes: timer.filter(|_| begins || ends).map(|t| t.compute(Timed::Glass, begins, ends)),
                 })
                 .forget_lifetime();
             for (i, group) in groups.into_iter().enumerate() {
@@ -146,19 +148,20 @@ impl FinishPass {
             }
             cp
         };
-        let [lend, finish, own] = self.pipelines.get();
-        {
-            let mut cp = pass(enc, true, false);
-            let (x, y) = screen.groups(16);
-            cp.set_pipeline(lend.for_scene(bodies));
-            cp.dispatch_workgroups(x, y, 1);
-            let (x, y) = screen.groups(8);
-            cp.set_pipeline(finish.for_scene(bodies));
-            cp.dispatch_workgroups(x, y, 1);
+        let [ask, make, finish, own] = self.pipelines.get();
+        let halves = [(ask, 16, make), (finish, 8, own)];
+        for (i, (all, side, listed)) in halves.into_iter().enumerate() {
+            enc.clear_buffer(&self.wanted, 0, Some(8));
+            {
+                let mut cp = pass(enc, i == 0, false);
+                let (x, y) = screen.groups(side);
+                cp.set_pipeline(all.for_scene(bodies));
+                cp.dispatch_workgroups(x, y, 1);
+            }
+            enc.copy_buffer_to_buffer(&self.wanted, 0, &self.args, 0, 4);
+            let mut cp = pass(enc, false, i == 1);
+            cp.set_pipeline(listed.for_scene(bodies));
+            cp.dispatch_workgroups_indirect(&self.args, 0);
         }
-        enc.copy_buffer_to_buffer(&self.own, 0, &self.args, 0, 4);
-        let mut cp = pass(enc, false, true);
-        cp.set_pipeline(own.for_scene(bodies));
-        cp.dispatch_workgroups_indirect(&self.args, 0);
     }
 }

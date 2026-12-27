@@ -4,7 +4,7 @@ members = ["crates/papinvox-core", "crates/papinvox-render", "crates/papinvox-ap
 
 [workspace.package]
 edition = "2021"
-version = "0.4.0"
+version = "0.5.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ardacbk/PapinVox"
 rust-version = "1.92"
@@ -17,7 +17,7 @@ bytemuck = { version = "1", features = ["derive"] }
 wgpu = "24"
 winit = "0.30"
 pollster = "0.4"
-rapier3d = { version = "0.36", features = ["enhanced-determinism"] }
+rapier3d = { version = "0.36", features = ["enhanced-determinism", "parallel"] }
 
 [profile.dev.package."*"]
 opt-level = 2

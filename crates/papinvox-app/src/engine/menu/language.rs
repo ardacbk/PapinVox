@@ -117,6 +117,7 @@ mod tests {
         for line in include_str!("tr.tsv").lines() {
             let (key, value) = line.split_once('\t').unwrap();
             assert!(keys.insert(key) && !value.is_empty(), "{line}");
+            assert!(line.chars().all(|c| c == '\t' || Ui::draws(c)), "the font has not all of {line}");
         }
         let tr = Language::Turkish;
         for t in TOOLS.into_iter().chain([Tool::Glow, Tool::Sculpt, Tool::Modules]) {

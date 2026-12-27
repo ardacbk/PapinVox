@@ -33,7 +33,7 @@ fn kind(number: u32, compute: bool) -> BindingType {
         LOOK_SAMPLER => BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         EFFECTS_DEPTH => BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: D2, multisampled: false },
         PROBED | PARTICLES | DRAW_ARGS | ALIVE | GRASS | GRASS_TILES | GRASS_SHOWN | SKY_SAMPLES | RELIEF_CACHE | HITS | DAYLIGHT | LENT | SURFACES | PANES
-        | OWN_RAYS => storage(!compute),
+        | WANTED => storage(!compute),
         _ => storage(true),
     }
 }
@@ -90,7 +90,7 @@ pub(crate) const GRASS_JOBS: u32 = 49;
 pub(crate) const GRASS_SHOWN: u32 = 50;
 pub(crate) const CLOUD_SHADE: u32 = 51;
 pub(crate) const CLOUD_SHADE_OUT: u32 = 52;
-pub(crate) const OWN_RAYS: u32 = 53;
+pub(crate) const WANTED: u32 = 53;
 
 /// The numbers one pass uses, and their layout.
 pub(crate) struct Slots {

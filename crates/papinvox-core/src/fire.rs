@@ -9,16 +9,17 @@
 //! Like everything in the simulation it is deterministic: the chances come
 //! from a hash of the tick and the block.
 
-use crate::fasthash::FastSet;
+use crate::bits::{self, Bits};
+use crate::fasthash::{FastMap, FastSet};
 use crate::material::{self, ids};
 use crate::rng::hash2;
-use crate::world::{brick_of, Brick, ChangeSet, MaterialId, World, AIR, BRICK, CELLS_PER_BRICK};
+use crate::world::{brick_of, ChangeSet, Patch, World, AIR, BRICK, BRICKS_PER_AXIS, CELLS_PER_BRICK};
 use glam::{IVec3, Vec3};
 
 mod contact;
 use std::collections::BTreeMap;
 
-/// The fire updates every this many ticks (10 Hz).
+/// Each block has its turn every this many ticks (10 Hz).
 pub const EVERY_TICKS: u64 = 6;
 /// At most this many blocks burn at once; more do not catch fire.
 pub const MAX_BURNING: usize = 8192;
@@ -27,6 +28,23 @@ pub const MAX_BURNING: usize = 8192;
 const SPREAD_UP: u32 = 250;
 const SPREAD_SIDE: u32 = 60;
 const SPREAD_DOWN: u32 = 20;
+
+/// The wind makes the block downwind catch fire so much more readily, for
+/// each m/s, and the one upwind so much less.
+const WIND_FANS: f32 = 0.35;
+/// From this wind on (m/s) burning bits fly ahead of the fire: chances in a
+/// hundred thousand, per update and block and m/s over it.
+const BRANDS_FLY: f32 = 7.0;
+const BRANDS: f32 = 45.0;
+
+/// The weather a fire burns in.
+#[derive(Clone, Copy, Default)]
+pub struct Weather<'a> {
+    /// The wind at a place (global cells), m/s; None for none.
+    pub wind: Option<&'a dyn Fn(Vec3) -> Vec3>,
+    /// Millimetres of rain an hour.
+    pub rain: f32,
+}
 
 const DIRS: [IVec3; 6] = [IVec3::Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::NEG_Y];
 
@@ -47,18 +65,91 @@ pub struct Fire {
     lit: FastSet<IVec3>,
     /// Contact points that produced steam in the last tick (cosmetic).
     pub steam: Vec<Vec3>,
+    /// The burning bits that flew in the last tick, from where to where
+    /// (cosmetic).
+    pub brands: Vec<(Vec3, Vec3)>,
 }
 
-/// The cells of block `b` with their materials, in (z, y, x) order.
-fn cells(world: &World, b: IVec3) -> impl Iterator<Item = (IVec3, MaterialId)> + '_ {
-    let brick = world.brick(b).unwrap_or(&Brick::Empty);
-    let n = if matches!(brick, Brick::Empty) { 0 } else { CELLS_PER_BRICK };
-    (0..n).map(move |i| (b * BRICK + cell_in_brick(i), brick.get(i)))
+/// Does rain get to block `b`?
+fn under_sky(world: &World, b: IVec3) -> bool {
+    (1..=150).all(|k| world.brick(b + IVec3::Y * k).is_none_or(|over| over.solid_count() < 64))
 }
 
-fn cell_in_brick(i: usize) -> IVec3 {
-    let i = i as i32;
-    IVec3::new(i % BRICK, i / BRICK % BRICK, i / (BRICK * BRICK))
+/// The glowing cells of block `b`.
+fn embers(world: &World, b: IVec3) -> Bits {
+    world.brick(b).map_or([0; BRICK as usize], |brick| brick.bits_where(&|m| m == ids::EMBER))
+}
+
+/// What there is in block `b` that burns and how long it does, seconds.
+/// None if there is nothing, or water gets to it.
+fn fuel(world: &World, b: IVec3) -> Option<(Bits, f32)> {
+    let cells = world.brick(b)?.bits_where(&|m| material::burn(m) > 0.0);
+    if !bits::any(&cells) || contact::wet(world, b, &cells) {
+        return None;
+    }
+    Some((cells, world.kinds_of(b, &cells).map(material::burn).fold(0.0, f32::max)))
+}
+
+/// In which of the ticks of an update block `b` has its turn. All of a chunk
+/// have it together, and not all chunks at once: a village on fire took a
+/// tick 40 ms and the next five nothing.
+fn turn_of(b: IVec3) -> u64 {
+    let c = b.div_euclid(IVec3::splat(BRICKS_PER_AXIS));
+    u64::from(hash2(c.x as u32 ^ 0xF1E, c.y, c.z)) % EVERY_TICKS
+}
+
+/// What an update brings a burning block.
+enum Fate {
+    /// The last ember has been cut out or has fallen away.
+    Gone,
+    /// It is put out, or has burned up: with these embers.
+    Out(Bits),
+    Spent(Bits),
+    /// It burns on and licks at the blocks on these sides ([`DIRS`], a bit
+    /// each). A burning bit of it may fly off, with this wind and luck.
+    Burns(u8, Option<(Vec3, u32)>),
+}
+
+fn fate(world: &World, (b, end): (IVec3, u64), tick: u64, wind: Vec3, rain: f32) -> Fate {
+    let hot = embers(world, b);
+    if !bits::any(&hot) {
+        return Fate::Gone;
+    }
+    if contact::wet(world, b, &hot) {
+        return Fate::Out(hot);
+    }
+    if end <= tick {
+        return Fate::Spent(hot);
+    }
+    let roll = |salt: i32| hash2(hash2(tick as u32 ^ 0xB0A7, b.x, b.y), b.z, salt);
+    // a cloudburst (50 mm/h) puts a block out in five seconds
+    if rain > 0.0 && (roll(1) % 10_000) as f32 <= rain * 4.0 && under_sky(world, b) {
+        return Fate::Out(hot);
+    }
+    let speed = wind.length();
+    let flies = speed > BRANDS_FLY && ((roll(2) % 100_000) as f32) < BRANDS * (speed - BRANDS_FLY);
+    let mut to = 0;
+    for (k, d) in DIRS.iter().enumerate() {
+        let fan = 1.0 + WIND_FANS * wind.dot(d.as_vec3()).abs();
+        let chance = match d.y {
+            1 => SPREAD_UP,
+            0 if wind.dot(d.as_vec3()) > 0.0 => ((SPREAD_SIDE as f32 * fan) as u32).min(700),
+            0 => (SPREAD_SIDE as f32 / fan) as u32,
+            _ => SPREAD_DOWN,
+        };
+        let h = hash2(hash2(tick as u32 ^ 0xF12E, b.x, b.y), b.z, k as i32);
+        to |= u8::from(h % 1000 < chance) << k;
+    }
+    Fate::Burns(to, flies.then(|| (wind, roll(3))))
+}
+
+/// Write patches of whole blocks, in any order.
+fn paint(world: &mut World, mut patches: Vec<Patch>) -> ChangeSet {
+    if patches.is_empty() {
+        return ChangeSet::default();
+    }
+    patches.sort_by_key(|p| (p.brick.z, p.brick.y, p.brick.x));
+    world.write_over(patches)
 }
 
 impl Fire {
@@ -101,90 +192,86 @@ impl Fire {
     /// already burning, or too many blocks burn.
     pub fn ignite(&mut self, world: &mut World, at: IVec3, tick: u64) -> ChangeSet {
         let mut writes = vec![];
-        self.catch(world, brick_of(at), tick, &mut writes);
-        if writes.is_empty() {
-            return ChangeSet::default();
-        }
-        world.write_cells(&writes)
+        self.catch(world, vec![brick_of(at)], tick, &mut writes);
+        paint(world, writes)
     }
 
-    /// Light block `b` if it holds something dry that burns: note when it
-    /// burns out and add its ember writes.
-    fn catch(&mut self, world: &World, b: IVec3, tick: u64, writes: &mut Vec<(IVec3, MaterialId)>) {
-        if self.burning.len() >= MAX_BURNING || self.is_burning(b) {
-            return;
-        }
-        let mut longest = 0.0f32;
-        let start = writes.len();
-        for (c, m) in cells(world, b) {
-            let t = material::burn(m);
-            if t > 0.0 {
-                longest = longest.max(t);
-                writes.push((c, ids::EMBER));
-            }
-        }
-        if writes.len() > start {
-            if contact::wet(world, b, writes[start..].iter().map(|v| v.0)) {
-                writes.truncate(start);
+    /// Light those of `blocks` that hold something dry that burns: note when
+    /// they burn out, and what of them glows from now on.
+    fn catch(&mut self, world: &World, mut blocks: Vec<IVec3>, tick: u64, writes: &mut Vec<Patch>) {
+        blocks.retain(|&b| !self.is_burning(b));
+        let found = crate::crew::each(&blocks, |&b| fuel(world, b));
+        for (b, (cells, long)) in blocks.into_iter().zip(found).filter_map(|(b, f)| Some((b, f?))) {
+            if self.burning.len() >= MAX_BURNING {
                 return;
             }
-            let ticks = (longest * crate::sim::TICK_HZ as f32).ceil().max(1.0) as u64;
+            let ticks = (long * crate::sim::TICK_HZ as f32).ceil().max(1.0) as u64;
             self.burning.insert((b.x, b.y, b.z), tick + ticks);
+            writes.push(Patch { brick: b, cells, material: ids::EMBER });
         }
     }
 
-    /// One update: blocks with a wet face go out (embers to
-    /// char), blocks whose time is up burn away (embers to air), and the
-    /// others may set fire to their neighbours. All writes land in one change.
-    pub fn step(&mut self, world: &mut World, tick: u64) -> ChangeSet {
-        let embers = |b: IVec3| cells(world, b).filter(|c| c.1 == ids::EMBER).map(|c| c.0);
-        let mut writes = vec![];
-        let mut done = vec![];
-        let mut catch = vec![];
-        for (&(x, y, z), &end) in &self.burning {
-            let b = IVec3::new(x, y, z);
-            let mut hot = embers(b).peekable();
-            if hot.peek().is_none() {
-                // The last ember may have been cut out or fallen away.
-                done.push(b);
-                continue;
+    /// One update of every block: those with a wet face go out (embers to
+    /// char), those whose time is up burn away (embers to air), and the
+    /// others may set fire to their neighbours, most readily to those
+    /// downwind. A strong wind carries burning bits further, and rain puts
+    /// out what lies open to it. All writes land in one change.
+    pub fn step(&mut self, world: &mut World, tick: u64, weather: &Weather) -> ChangeSet {
+        self.burn(world, self.blocks(), tick, weather)
+    }
+
+    /// The same for those whose turn it is in this tick ([`EVERY_TICKS`]).
+    pub(crate) fn turn(&mut self, world: &mut World, tick: u64, weather: &Weather) -> ChangeSet {
+        let mut due = self.blocks();
+        due.retain(|&(b, _)| turn_of(b) == tick % EVERY_TICKS);
+        self.burn(world, due, tick, weather)
+    }
+
+    fn burn(&mut self, world: &mut World, due: Vec<(IVec3, u64)>, tick: u64, weather: &Weather) -> ChangeSet {
+        // (blocks near one another are in the same wind)
+        let near = |b: IVec3| b.div_euclid(IVec3::splat(16));
+        let mut winds: FastMap<IVec3, Vec3> = FastMap::default();
+        if let Some(wind) = weather.wind {
+            for k in due.iter().map(|&(b, _)| near(b)) {
+                winds.entry(k).or_insert_with(|| wind((k * 16 + 8).as_vec3() * BRICK as f32));
             }
-            if contact::wet(world, b, hot) {
-                self.steam.push((b.as_vec3() + 0.5) * BRICK as f32);
-                writes.extend(embers(b).map(|c| (c, ids::CHAR)));
-                done.push(b);
-                continue;
-            }
-            if end <= tick {
-                writes.extend(embers(b).map(|c| (c, AIR)));
-                done.push(b);
-                continue;
-            }
-            for (k, d) in DIRS.iter().enumerate() {
-                let chance = match d.y {
-                    1 => SPREAD_UP,
-                    0 => SPREAD_SIDE,
-                    _ => SPREAD_DOWN,
-                };
-                let h = hash2(hash2(tick as u32 ^ 0xF12E, x, y), z, k as i32);
-                if h % 1000 < chance {
-                    catch.push(b + *d);
+        }
+        let (land, rain) = (&*world, weather.rain);
+        let fates = crate::crew::each(&due, |&block| fate(land, block, tick, winds.get(&near(block.0)).copied().unwrap_or_default(), rain));
+        let middle = |b: IVec3| (b.as_vec3() + 0.5) * BRICK as f32;
+        let (mut writes, mut catch) = (vec![], vec![]);
+        for ((b, _), fate) in due.into_iter().zip(fates) {
+            let (cells, material) = match fate {
+                Fate::Burns(to, brand) => {
+                    catch.extend((0..).zip(DIRS).filter(|(k, _)| to >> k & 1 != 0).map(|(_, d)| b + d));
+                    let Some((wind, h)) = brand else { continue };
+                    // it goes up with the smoke and comes down somewhere downwind
+                    let far = wind * (0.25 + 1.0 * crate::rng::unit(h)) / crate::BRICK_M;
+                    let over = b + IVec3::new(far.x as i32, 8, far.z as i32);
+                    let lands = (0..80).map(|k| over - IVec3::Y * k).find(|&p| world.brick(p).is_some_and(|k| k.solid_count() > 0));
+                    if let Some(p) = lands.filter(|&p| under_sky(world, p)) {
+                        self.brands.push((middle(b), middle(p)));
+                        catch.push(p);
+                    }
+                    continue;
                 }
+                Fate::Gone => ([0; BRICK as usize], AIR),
+                Fate::Spent(cells) => (cells, AIR),
+                Fate::Out(cells) => {
+                    self.steam.push(middle(b));
+                    (cells, ids::CHAR)
+                }
+            };
+            self.burning.remove(&(b.x, b.y, b.z));
+            if bits::any(&cells) {
+                writes.push(Patch { brick: b, cells, material });
             }
         }
-        for b in done {
-            self.burning.remove(&(b.x, b.y, b.z));
-        }
-        // the blocks that catch fire burn no earlier than the next update
+        // the blocks that catch fire burn no earlier than their next turn
         catch.sort_unstable_by_key(|b| (b.z, b.y, b.x));
         catch.dedup();
-        for b in catch {
-            self.catch(world, b, tick, &mut writes);
-        }
-        if writes.is_empty() {
-            return ChangeSet::default();
-        }
-        world.write_cells(&writes)
+        self.catch(world, catch, tick, &mut writes);
+        paint(world, writes)
     }
 }
 
@@ -256,9 +343,30 @@ mod tests {
         assert!(fire.is_burning(brick_of(plank)));
         assert_eq!(w.material(plank), ids::EMBER);
         w.fill_box(dm(36, 31, 36), dm(37, 32, 37), ids::WATER);
-        fire.step(&mut w, 6);
+        fire.step(&mut w, 6, &Weather::default());
         assert!(!fire.is_burning(brick_of(plank)));
         assert_eq!(w.material(plank), ids::CHAR);
+    }
+
+    /// A fire takes every tick its part of the time: each block has its turn
+    /// once in an update, and no tick has a third of them.
+    #[test]
+    fn a_large_fire_is_spread_over_the_ticks() {
+        let mut w = World::with_chunks(IVec3::new(16, 1, 16));
+        let side = 16 * BRICKS_PER_AXIS;
+        w.fill_box(IVec3::ZERO, IVec3::new(side, 1, side) * BRICK, ids::EMBER);
+        let blocks = (0..side * side).map(|i| (IVec3::new(i % side, 0, i / side), 0));
+        let mut fire = Fire::from_blocks(blocks.collect());
+        let all = fire.len();
+        let shares: Vec<usize> = (0..EVERY_TICKS)
+            .map(|k| {
+                let had = fire.len();
+                let cs = fire.turn(&mut w, 60 + k, &Weather::default());
+                assert_eq!(cs.bricks.len(), had - fire.len(), "what burned up is gone");
+                had - fire.len()
+            })
+            .collect();
+        assert!(fire.is_empty() && shares.iter().all(|&n| 3 * n < all), "{shares:?} of {all}");
     }
 
     /// What is noted down as alight holds every brick that is, whoever set
@@ -268,7 +376,7 @@ mod tests {
         let all_noted = |sim: &Sim| {
             let hot = crate::material::glows().into_iter().filter(|m| m.flame > 0.0).map(|m| m.id).collect::<Vec<_>>();
             let bricks = sim.world.chunk_coords().flat_map(|c| (0..64).map(move |i| c * 4 + IVec3::new(i % 4, i / 4 % 4, i / 16)));
-            let alight: Vec<IVec3> = bricks.filter(|&b| cells(&sim.world, b).any(|(_, m)| hot.contains(&m))).collect();
+            let alight: Vec<IVec3> = bricks.filter(|&b| sim.world.brick(b).is_some_and(|k| bits::any(&k.bits_where(&|m| hot.contains(&m))))).collect();
             let missed: Vec<_> = alight.iter().filter(|b| !sim.fire.lit.contains(*b)).collect();
             assert!(missed.is_empty(), "tick {}: {missed:?} of {}", sim.tick, alight.len());
             alight.len()

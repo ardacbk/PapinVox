@@ -259,15 +259,16 @@ impl Engine {
 
     pub(crate) fn render_poses(&self, alpha: f32) -> Vec<Pose> {
         let props = &self.field.props;
+        let on = self.world_between(alpha);
         let mut poses = Vec::with_capacity(self.sim.bodies.len() + props.all.len());
-        poses.extend(self.sim.bodies.iter().map(|b| b.render_pose(alpha)));
+        poses.extend(self.sim.bodies.iter().map(|b| b.render_pose(on)));
         poses.extend(props.all[..props.markers].iter().map(|b| (b.pos, b.rot)));
         let Some((tool, _)) = props.hand else { return poses };
         let cpm = Self::cells_per_metre();
-        let time = self.time() + alpha * DT as f32;
+        let time = self.time() + on * DT as f32;
         if tool == Tool::Skiff {
             if let Some(b) = self.vessel() {
-                let (origin, rotation) = b.render_pose(alpha);
+                let (origin, rotation) = b.render_pose(on);
                 let com = origin + rotation * b.mass.com;
                 for side in [-1., 1.] {
                     let (axis, pivot) = self.oar(b, side, time);

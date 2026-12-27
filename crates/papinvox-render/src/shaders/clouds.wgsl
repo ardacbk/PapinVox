@@ -107,10 +107,11 @@ fn clouds(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(lit * fade, mix(1.0, through, fade));
 }
 
-// The sky seen along a ray from o (grid-local cells): with its clouds.
+// The sky seen along a ray from o (grid-local cells): with its clouds, and
+// through the snow that falls.
 fn sky(o: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     let c = clouds(o, d);
-    return sky_base(d) * c.w + c.rgb;
+    return mix(air_colour(d), sky_base(d) * c.w + c.rgb, exp(-snow_depth(SNOW_HIGH / max(d.y, 0.05))));
 }
 
 // The key light left at pm by the clouds from `start` metres up. The solar

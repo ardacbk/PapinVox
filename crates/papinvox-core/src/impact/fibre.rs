@@ -120,52 +120,41 @@ pub(super) fn bound(centre: Vec3, crush: f32, long: usize, a: &mut IVec3, b: &mu
     }
 }
 
-pub(super) fn split(region: &front::Region, centre: Vec3, d: &Damage, seed: u32, lo: IVec3, hi: IVec3, long: usize) -> Vec<(IVec3, MaterialId)> {
-    let reach = d.crack.max(d.crush * 1.5);
-    let mut a = (centre - reach).floor().as_ivec3().max(lo);
-    let mut b = (centre + reach).ceil().as_ivec3().min(hi);
-    if a.cmpgt(b).any() {
-        return vec![];
-    }
+pub(super) fn split(region: &front::Region, centre: Vec3, d: &Damage, seed: u32, long: usize) -> Vec<(IVec3, MaterialId)> {
     let (mut across, mut depth) = ((long + 1) % 3, (long + 2) % 3);
     if d.axis[across].abs() > d.axis[depth].abs() {
         std::mem::swap(&mut depth, &mut across);
     }
-    bound(centre, d.crush, long, &mut a, &mut b);
     let seeds = [seed ^ 0xc052, seed ^ 0x19e2];
     let cuts = seeds.map(|s| paths(d, s));
     let transverse = (1. - d.axis[long].powi(2)).max(0.).sqrt();
     let tips = [0, 1].map(|i| tear(&cuts[i], d.crush, transverse, seeds[i]));
-    let mut out = vec![];
-    for z in a.z..=b.z {
-        for y in a.y..=b.y {
-            for x in a.x..=b.x {
-                let c = IVec3::new(x, y, z);
-                let off = c.as_vec3() + 0.5 - centre;
-                let t = off[long].abs();
-                let side = usize::from(off[long] > 0.);
-                let (u, v) = (off[across], off[depth]);
-                let cross2 = u * u + v * v;
-                let candidate = cross2 <= d.crush * d.crush * 1.5625 && t <= d.crush * 2.;
-                let split = cuts[side].iter().any(|p| p.runs(t, u, v)) || tips[side].as_ref().is_some_and(|p| p.cuts(t, u, v));
-                if !candidate && !split {
-                    continue;
-                }
-                let m = region.get(c);
-                if m == AIR {
-                    continue;
-                }
-                let r = d.crush * (d.toughness / toughness(m)).cbrt().min(1.25);
-                // Fibre ends vary independently on the entry and exit
-                // sides. Longer fibres pull free at a different depth.
-                let h = hash3(seed, IVec3::new(c[across], c[depth], side as i32));
-                let stretch = 0.55 + 1.01 * unit(h);
-                let gone = split || cross2 + (t / stretch).powi(2) <= r * r;
-                if gone {
-                    out.push((c, m));
-                }
-            }
+    let gone = |c: IVec3, m: MaterialId| {
+        let off = c.as_vec3() + 0.5 - centre;
+        let t = off[long].abs();
+        let side = usize::from(off[long] > 0.);
+        let (u, v) = (off[across], off[depth]);
+        let cross2 = u * u + v * v;
+        if cuts[side].iter().any(|p| p.runs(t, u, v)) || tips[side].as_ref().is_some_and(|p| p.cuts(t, u, v)) {
+            return true;
         }
-    }
-    out
+        if cross2 > d.crush * d.crush * 1.5625 || t > d.crush * 2. {
+            return false;
+        }
+        let r = d.crush * (d.toughness / toughness(m)).cbrt().min(1.25);
+        // Fibre ends vary independently on the entry and exit
+        // sides. Longer fibres pull free at a different depth.
+        let h = hash3(seed, IVec3::new(c[across], c[depth], side as i32));
+        let stretch = 0.55 + 1.01 * unit(h);
+        cross2 + (t / stretch).powi(2) <= r * r
+    };
+    let of = |held: &front::Held| {
+        let mut all = NONE;
+        for l in crate::bits::cells(held.joined) {
+            let i = l.x + BRICK * (l.y + BRICK * l.z);
+            all[l.z as usize] |= u64::from(gone(held.at * BRICK + l, held.cells[i as usize])) << (l.x + BRICK * l.y);
+        }
+        all
+    };
+    region.cells(&region.bricks.iter().map(of).collect::<Vec<_>>())
 }

@@ -116,7 +116,8 @@ mod tests {
         let visible = in_view(&batches, Vec3::ZERO, Vec3::Z, 10., 24.);
         let count = visible.iter().map(|b| b.block.boxes.iter().filter(|&&w| w != 0).count()).sum::<usize>();
         assert_eq!(count, patches.len());
-        assert!(SEEDS * 4 + MAX_FLAMES * std::mem::size_of::<Block>() <= 3 * 1024 * 1024);
+        // (2 MB of it are for a gale, in which each may reach 64 pages)
+        assert!(SEEDS * 4 + MAX_FLAMES * std::mem::size_of::<Block>() <= 7 << 19);
     }
 
     #[test]

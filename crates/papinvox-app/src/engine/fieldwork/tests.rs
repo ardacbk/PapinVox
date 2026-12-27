@@ -219,13 +219,50 @@ fn a_slow_world_does_not_slow_the_axe() {
     assert!(on_time.len() > 3 && (took(&on_time) - took(&late)).abs() <= 3.0, "{on_time:?}\n{late:?}");
 }
 
+/// The solver has the bodies for several frames when a lot comes down. The
+/// axe strikes on the beat all the same, and every blow cuts.
+#[test]
+fn the_axe_keeps_its_beat_while_the_solver_is_at_work() {
+    let fell = |frames: u32| {
+        let mut e = tree_and_axe();
+        e.take_effort();
+        e.mouse(&mut (), MouseButton::Right, true);
+        let (mut swings, mut late, mut cut) = (vec![], 1, None);
+        let before = e.history.len();
+        while !e.axe_rests() {
+            assert!(swings.len() < 3000, "it still stands after {} blows", e.take_effort().strokes);
+            e.begin_tick(&mut ());
+            e.sync_grid();
+            late -= 1;
+            // the frames that are drawn before the bodies are back
+            for _ in 0..frames {
+                let over = (late + 1_u32).saturating_sub(2);
+                late = late + 1 - over;
+                e.walk_ahead(late, over);
+                swings.extend(e.last_blow().map(|b| b.0));
+            }
+            e.finish_tick();
+            e.sync_grid();
+            if !e.field.cuts.is_empty() {
+                cut = cut.or(Some(e.history.len() - before));
+            }
+        }
+        swings.dedup();
+        let gaps: Vec<u64> = swings.windows(2).map(|w| w[1] - w[0]).collect();
+        (gaps, cut.unwrap())
+    };
+    let ((quick, felled), (slow, felled_late)) = (fell(1), fell(4));
+    assert!(quick.len() > 2 && quick.iter().chain(&slow).all(|&g| g == quick[0]), "{quick:?}\n{slow:?}");
+    assert_eq!(felled, felled_late, "blows to cut it through");
+}
+
 /// The blow after the one that felled a tree cuts as any other, also while
 /// the tree is still coming loose, and does not keep it up there.
 #[test]
 fn every_blow_cuts_while_a_tree_comes_loose() {
     let mut e = tree_and_axe();
     e.mouse(&mut (), MouseButton::Right, true);
-    while e.field.cut.is_none() {
+    while e.field.cuts.is_empty() {
         e.step(&mut ());
     }
     e.take_effort();

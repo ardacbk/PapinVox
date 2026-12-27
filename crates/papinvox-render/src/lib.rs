@@ -50,7 +50,7 @@ pub use mirror::UploadStats;
 pub use palette::{material_keys, trace_source};
 pub use renderer::Renderer;
 pub use ripples::{MAX_IMPACTS, RIPPLE_N};
-pub use settings::{FrameSettings, Highlight};
+pub use settings::{FrameSettings, Highlight, Storm};
 pub use sky::{key_light, sun_at, DEFAULT_HOUR};
 pub use timer::PassTimes;
 
@@ -78,6 +78,30 @@ use timer::*;
 pub fn instance() -> wgpu::Instance {
     let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
     wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() })
+}
+
+/// All that the pipelines are compiled from, but for the recipes and what
+/// [`shader_sources`] adds for the registered materials.
+const SHADERS: [&str; 13] = [
+    TRACE_WGSL,
+    include_str!("shaders/finish.wgsl"),
+    include_str!("shaders/dive.wgsl"),
+    include_str!("shaders/blueprint.wgsl"),
+    include_str!("shaders/effects.wgsl"),
+    include_str!("shaders/grass.wgsl"),
+    FLAMES_WGSL,
+    include_str!("shaders/gas.wgsl"),
+    PARTICLES_WGSL,
+    bloom::BLOOM_WGSL,
+    TAA_WGSL,
+    BLIT_WGSL,
+    RIPPLE_WGSL,
+];
+
+/// The shaders as they are compiled for the materials registered now, but for
+/// the recipes: compiled pipelines that are kept are those of this text.
+pub fn shader_sources() -> String {
+    SHADERS.join("\n") + &palette::finish_source(&papinvox_core::material::catalog())
 }
 
 pub const TRACE_WGSL: &str = concat!(

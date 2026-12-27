@@ -220,6 +220,9 @@ pub struct MaterialDef {
     /// How it breaks under a hard blow; None for what follows from the
     /// rest (see [`fracture`]).
     pub fracture: Option<Fracture>,
+    /// What it stands under load; None for what follows from the rest (see
+    /// [`strength`]).
+    pub strength: Option<Strength>,
 }
 
 /// How a material gives way under a hard blow (see [`crate::impact`]).
@@ -239,6 +242,60 @@ pub enum Fracture {
     Splinter,
 }
 
+/// What a material stands before it breaks, for [`crate::strain`]. Pascals.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Strength {
+    /// Pulled apart, as laid or built: a wall gives way in its joints.
+    pub tension: f32,
+    /// Crushed.
+    pub compression: f32,
+    /// Slid along a face, with nothing pressing on it.
+    pub shear: f32,
+    /// How much more shear it takes for every pascal that presses on the
+    /// face (the friction in a joint); 0 for what is of one piece.
+    pub friction: f32,
+    /// Young's modulus: how little it gives.
+    pub stiffness: f32,
+    /// It bends at its limit and still holds, as iron does, instead of
+    /// cracking.
+    pub ductile: bool,
+    /// How many times as much pull and shear it stands across an upright
+    /// face as across a level one. In masonry the units of one course reach
+    /// over the joints of the next, and an upright crack has to break them or
+    /// drag them out; a level one runs along the bed of mortar.
+    pub bonded: f32,
+}
+
+impl Strength {
+    const fn new(tension: f32, compression: f32, shear: f32, friction: f32, stiffness: f32) -> Self {
+        Self { tension, compression, shear, friction, stiffness, ductile: false, bonded: 1.0 }
+    }
+
+    /// Wrought iron and steel.
+    pub const IRON: Self = Self { ductile: true, ..Self::new(240e6, 240e6, 140e6, 0.0, 200e9) };
+    /// Copper and bronze.
+    pub const COPPER: Self = Self { ductile: true, ..Self::new(100e6, 100e6, 60e6, 0.0, 115e9) };
+    /// Squared stone blocks in lime mortar. (Like the next, in the middle of
+    /// what is measured on old walls: a wall is far weaker and softer than
+    /// the stones it is made of.)
+    pub const STONEWORK: Self = Self { bonded: 3.0, ..Self::new(0.2e6, 7e6, 0.25e6, 0.6, 2.8e9) };
+    /// Bricks in lime mortar.
+    pub const BRICKWORK: Self = Self { bonded: 3.0, ..Self::new(0.15e6, 3.5e6, 0.2e6, 0.5, 1.5e9) };
+    /// Squared or round timber.
+    pub const TIMBER: Self = Self::new(14e6, 16e6, 2.5e6, 0.0, 10e9);
+    /// Boards, nailed on.
+    pub const BOARDS: Self = Self::new(7e6, 9e6, 1.5e6, 0.0, 8e9);
+    /// Living wood, wet and tough: what green hardwood with its knots breaks
+    /// at when it is bent and when it is twisted.
+    pub const GREENWOOD: Self = Self::new(36e6, 36e6, 7e6, 0.0, 8e9);
+    /// A pane in its leads.
+    pub const PANE: Self = Self::new(8e6, 120e6, 8e6, 0.0, 60e9);
+    /// Straw, earth, embers: hardly more than its own weight.
+    pub const LOOSE: Self = Self::new(0.02e6, 0.3e6, 0.02e6, 0.5, 0.05e9);
+    /// What nothing breaks ([`toughness`]).
+    const ANY: Self = Self::new(1e12, 1e12, 1e12, 0.0, 200e9);
+}
+
 impl MaterialDef {
     /// A solid material with the density of wood and no foliage.
     pub fn new(key: &str, color: [f32; 3]) -> Self {
@@ -255,12 +312,18 @@ impl MaterialDef {
             finish: Finish::Matte,
             flame: 0.0,
             fracture: None,
+            strength: None,
         }
     }
 
     /// The same, breaking this way under a hard blow.
     pub fn breaking(self, fracture: Fracture) -> Self {
         Self { fracture: Some(fracture), ..self }
+    }
+
+    /// The same, standing this much under load.
+    pub fn standing(self, strength: Strength) -> Self {
+        Self { strength: Some(strength), ..self }
     }
 
     /// The same, giving off light of this linear RGB radiance.
@@ -330,6 +393,12 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
     if !def.finish.valid() {
         return Err(format!("material '{}': the numbers of its finish must be in 0..1", def.key));
     }
+    if def
+        .strength
+        .is_some_and(|s| ![s.tension, s.compression, s.shear, s.stiffness].iter().all(|v| v.is_finite() && *v > 0.0) || !(0.0..=2.0).contains(&s.friction))
+    {
+        return Err(format!("material '{}': its strength must be finite and positive", def.key));
+    }
     if !(0.0..=8.0).contains(&def.flame) {
         return Err(format!("material '{}': its flame must be 0..8 m tall", def.key));
     }
@@ -353,6 +422,9 @@ pub fn register(def: MaterialDef) -> Result<MaterialId, String> {
     }
     CUSTOM_FRACTURE[slot].store(def.fracture.map_or(0, |f| 1 + f as u8), Ordering::Relaxed);
     CUSTOM_DENSITY[slot].store(def.density.to_bits(), Ordering::Relaxed);
+    if let Some(strength) = def.strength {
+        STRENGTHS.write().unwrap_or_else(|e| e.into_inner()).push((id as MaterialId, strength));
+    }
     CUSTOM_HARDNESS[slot].store((def.hardness + 1.0).to_bits(), Ordering::Relaxed);
     CUSTOM_BURN[slot].store(def.burn.to_bits(), Ordering::Relaxed);
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
@@ -492,6 +564,44 @@ pub fn fracture(m: MaterialId) -> Fracture {
     } else {
         Fracture::Dent
     }
+}
+
+/// The strengths that materials were registered with.
+static STRENGTHS: RwLock<Vec<(MaterialId, Strength)>> = RwLock::new(Vec::new());
+
+/// What this material stands under load: as it was registered
+/// ([`MaterialDef::standing`]), else by what it is. What holds nothing up
+/// (air, water, leaves) has none.
+pub fn strength(m: MaterialId) -> Option<Strength> {
+    use ids::*;
+    if !crate::support::carries(m) {
+        return None;
+    }
+    if let Some(own) = STRENGTHS.read().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.0 == m) {
+        return Some(own.1);
+    }
+    if !toughness(m).is_finite() {
+        return Some(Strength::ANY);
+    }
+    Some(match m {
+        BARK_BIRCH | BARK_PINE | BARK_PLANE => Strength::GREENWOOD,
+        LOG | HEARTWOOD | POST | BEAM_X | BEAM_Z => Strength::TIMBER,
+        PLANKS => Strength::BOARDS,
+        _ => match fracture(m) {
+            Fracture::Shatter => Strength::PANE,
+            Fracture::Splinter if density(m) >= 450.0 => Strength::TIMBER,
+            Fracture::Courses => Strength::BRICKWORK,
+            Fracture::Chunks if density(m) > 7000.0 => Strength::IRON,
+            Fracture::Chunks => Strength::STONEWORK,
+            _ if density(m) > 7000.0 => Strength::IRON,
+            _ => Strength::LOOSE,
+        },
+    })
+}
+
+/// [`strength`] of every material, by id.
+pub(crate) fn strengths() -> Vec<Option<Strength>> {
+    (0..MATERIAL_LIMIT).map(|m| strength(m as MaterialId)).collect()
 }
 
 /// What a brick scan looks for in a material (see [`crate::lights`]): light,

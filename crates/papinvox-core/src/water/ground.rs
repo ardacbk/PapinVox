@@ -7,11 +7,12 @@
 //! The cells of a column behind such a wall belong to the column next door.
 
 use super::PART;
+use crate::bits::{any, less, or};
 use crate::crew::survey;
 use crate::fasthash::{FastMap, FastSet};
 use crate::material::blocks_ray;
 use crate::material::ids::WATER;
-use crate::world::{Brick, ChangeSet, Chunk, World, BRICK, BRICKS_PER_AXIS};
+use crate::world::{Brick, Chunk, Swap, World, BRICK, BRICKS_PER_AXIS};
 use glam::IVec3;
 
 /// The top of a span under the open sky.
@@ -170,23 +171,19 @@ pub(crate) struct Before {
 
 impl Before {
     /// (`changes`: one after another.)
-    pub(crate) fn new(changes: &[ChangeSet]) -> Self {
+    pub(crate) fn new(changes: &[Swap]) -> Self {
         let mut before = Self::default();
-        for r in changes.iter().flat_map(|cs| cs.runs.iter()) {
-            for (a, b) in r.segments(BRICK) {
-                let at = a.div_euclid(IVec3::splat(BRICK));
-                let l = a - at * BRICK;
-                let bits = ((1u64 << (b.x - a.x + 1)) - 1) << (l.x + 8 * l.y);
-                let was = before.bricks.entry(at).or_default();
-                let z = l.z as usize;
-                // (what the first of them found there)
-                let bits = bits & !was.changed[z];
-                was.changed[z] |= bits;
-                was.solid[z] |= if blocks_ray(r.old) { bits } else { 0 };
-                if r.old == WATER && bits != 0 {
-                    was.wet[z] |= bits;
-                    before.wet.insert(at.div_euclid(IVec3::splat(BRICKS_PER_AXIS)));
-                }
+        for s in changes {
+            let was = before.bricks.entry(s.brick).or_default();
+            // (what the first of them found there)
+            let cells = less(&s.cells, &was.changed);
+            was.changed = or(&was.changed, &cells);
+            if blocks_ray(s.old) {
+                was.solid = or(&was.solid, &cells);
+            }
+            if s.old == WATER && any(&cells) {
+                was.wet = or(&was.wet, &cells);
+                before.wet.insert(s.brick.div_euclid(IVec3::splat(BRICKS_PER_AXIS)));
             }
         }
         before

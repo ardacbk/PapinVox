@@ -51,6 +51,20 @@ pub(crate) fn kinds(cells: &[MaterialId; CELLS_PER_BRICK]) -> impl Iterator<Item
     })
 }
 
+/// Only the cells `of` it, and air for the others.
+pub(crate) fn keep(brick: &mut [MaterialId; CELLS_PER_BRICK], of: &Bits) {
+    for (cells, of) in brick.chunks_exact_mut(64).zip(of).filter(|(_, of)| **of != u64::MAX) {
+        cells.iter_mut().enumerate().for_each(|(i, m)| *m &= ((of >> i & 1) as MaterialId).wrapping_neg());
+    }
+}
+
+/// The cells from `lo` up to `hi`, each way.
+pub(crate) fn block(lo: IVec3, hi: IVec3) -> Bits {
+    let row = (lo.x..hi.x).fold(0, |all, x| all | 1u64 << x);
+    let layer = (lo.y..hi.y).fold(0, |all, y| all | row << (8 * y));
+    std::array::from_fn(|z| if (lo.z..hi.z).contains(&(z as i32)) { layer } else { 0 })
+}
+
 /// The cells whose material passes `test` (air never does).
 pub(crate) fn of(cells: &[MaterialId; CELLS_PER_BRICK], test: &dyn Fn(MaterialId) -> bool) -> Bits {
     kinds(cells).filter(|k| test(k.0)).fold(NONE, |all, k| or(&all, &k.1))
@@ -122,6 +136,21 @@ pub(crate) fn span(cells: &Bits) -> (IVec3, IVec3) {
     let layers = (0..8).fold(0, |out, z| out | u64::from(cells[z] != 0) << z);
     let along = [fold(all), rows(all), layers];
     (IVec3::from(along.map(|w| w.trailing_zeros() as i32)), IVec3::from(along.map(|w| 63 - w.leading_zeros() as i32)))
+}
+
+/// The first and the last cell each way of the cells of several bricks;
+/// there must be some.
+pub(crate) fn span_of(bricks: impl Iterator<Item = (IVec3, Bits)>) -> (IVec3, IVec3) {
+    bricks.filter(|(_, m)| any(m)).fold((IVec3::MAX, IVec3::MIN), |(lo, hi), (b, m)| {
+        let (first, last) = span(&m);
+        (lo.min(b * BRICK + first), hi.max(b * BRICK + last))
+    })
+}
+
+/// The first of the cells of several bricks, by z, then y, then x.
+pub(crate) fn start_of(bricks: impl Iterator<Item = (IVec3, Bits)>) -> Option<IVec3> {
+    let of = |(b, m): (IVec3, Bits)| Some(b * BRICK + cells(m).next()?);
+    bricks.filter_map(of).min_by_key(|c| (c.z, c.y, c.x))
 }
 
 #[cfg(test)]

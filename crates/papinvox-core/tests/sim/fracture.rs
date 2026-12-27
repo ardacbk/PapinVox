@@ -74,7 +74,8 @@ fn a_local_blow_cannot_cross_an_air_gap() {
     for m in [STONE, PLANKS, BRICK, DIRT] {
         let hit = Vec3::new(80.5, 80.5, 0.5);
         let d = Damage::of(5000., m, Vec3::Z);
-        let cuts = broken_cells(|p| if p.z == 6 || p.x == 90 { AIR } else { m }, hit + Vec3::Z * d.crush * 0.4, &d, 119, IVec3::ZERO, IVec3::new(159, 159, 23));
+        let cuts =
+            broken_cells(|p: IVec3| if p.z == 6 || p.x == 90 { AIR } else { m }, hit + Vec3::Z * d.crush * 0.4, &d, 119, IVec3::ZERO, IVec3::new(159, 159, 23));
         let beyond = cuts.iter().filter(|(c, _)| c.z > 6 || c.x > 90).count();
         eprintln!("material {m}: {beyond} beyond a gap out of {}", cuts.len());
         assert!(cuts.iter().any(|(c, _)| c.z < 6 && c.x < 90));
@@ -174,4 +175,49 @@ fn a_glancing_blow_runs_cracks_in_the_pane_plane() {
         .count();
     eprintln!("{across} through cracks away from both centre lines");
     assert!(across > 8);
+}
+
+/// Bodies that come down on a thin floor in the same tick break it together:
+/// a cell counts once, all of them go on through, and what they broke loose
+/// goes ahead of the one that did it.
+#[test]
+fn several_bodies_break_through_a_floor_at_once() {
+    use papinvox_core::{body::VoxelBody, sim::Sim, world::World, VOXEL_M};
+    let run = |apart: i32| {
+        let mut world = World::with_chunks(IVec3::new(16, 16, 8));
+        world.fill_box(IVec3::ZERO, IVec3::new(512, 8, 256), STONE);
+        world.fill_box(IVec3::new(0, 8, 0), IVec3::new(8, 208, 256), STONE);
+        world.fill_box(IVec3::new(504, 8, 0), IVec3::new(512, 208, 256), STONE);
+        world.fill_box(IVec3::new(0, 200, 0), IVec3::new(512, 208, 256), BRICK);
+        let mut s = Sim::new(world);
+        for k in 0..3 {
+            let at = IVec3::new(100 + apart * k, 212, 104);
+            let cells: Vec<_> = (0..48 * 48 * 48).map(|i| (at + IVec3::new(i % 48, i / 48 % 48, i / 2304), STONE)).collect();
+            s.spawn_body(VoxelBody::from_world_cells(0, &cells));
+        }
+        s.bodies.iter_mut().for_each(|b| b.linvel = Vec3::NEG_Y * 18.0);
+        let solid = |s: &Sim| (0..512 * 8 * 256).filter(|i| s.world.material(IVec3::new(i % 512, 200 + i / 512 % 8, i / 4096)) != AIR).count();
+        let whole = solid(&s);
+        let mut most = 0;
+        for _ in 0..6 {
+            let before = solid(&s);
+            let (bodies, dug) = (s.bodies.len(), s.counters.body_cells_dug);
+            s.step();
+            most = most.max(s.blows.iter().filter(|b| b.broken > 0).count());
+            // (blows count what the bodies themselves lost, too)
+            let broken = s.blows.iter().map(|b| b.broken as usize).sum::<usize>() - (s.counters.body_cells_dug - dug) as usize;
+            let loose: usize = s.bodies[bodies..].iter().map(|b| b.solid).sum();
+            let gone = before - solid(&s);
+            assert!(gone >= broken && gone <= broken + loose + 200, "{broken} cells broken and {loose} loose of {gone}");
+        }
+        assert!(most >= 2, "{most} blows at once");
+        assert!(solid(&s) < whole);
+        let falling = s.bodies[..3].iter().map(|b| (b.com_world().y * VOXEL_M, b.linvel.y)).collect::<Vec<_>>();
+        assert!(falling.iter().all(|b| b.1 < -9.0), "they stopped at the floor: {falling:?}");
+        s.digest()
+    };
+    // side by side, and so close that they break the same cells
+    for apart in [130, 49] {
+        assert_eq!(run(apart), run(apart));
+    }
 }

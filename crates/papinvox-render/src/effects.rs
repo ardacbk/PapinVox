@@ -9,6 +9,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use papinvox_core::effects::{Emitter, MAX_NEW_PER_FRAME};
+use papinvox_core::nature::Vortex;
 
 use crate::*;
 
@@ -43,6 +44,31 @@ struct FxParams {
     a: [f32; 4],
     b: [u32; 4],
     c: [u32; 4],
+    air: Air,
+}
+
+/// The moving air, for what it carries.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Default)]
+pub(crate) struct Air {
+    /// The mean wind, m/s, and 1 if the air moves at all.
+    wind: [f32; 4],
+    /// Whirlwinds: the foot (cells of the grid) and the radius (m), then how
+    /// it goes and its strongest wind (m/s).
+    vortices: [[[f32; 4]; 2]; 2],
+}
+
+impl Air {
+    /// `origin`: the grid's low corner in global cells.
+    pub(crate) fn new(wind: Vec3, vortices: impl Iterator<Item = Vortex>, origin: Vec3) -> Self {
+        let mut out = Self::default();
+        for (to, v) in out.vortices.iter_mut().zip(vortices) {
+            *to = [(v.at - origin).extend(v.radius).to_array(), v.going.extend(v.speed).to_array()];
+        }
+        let moves = wind != Vec3::ZERO || out.vortices[0][1][3] > 0.0;
+        out.wind = wind.extend(f32::from(u8::from(moves))).to_array();
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,6 +85,7 @@ pub(crate) struct EffectsStep {
     pub(crate) dt: f32,
     pub(crate) time: f32,
     pub(crate) frame: u32,
+    pub(crate) air: Air,
 }
 
 pub struct Effects {
@@ -85,7 +112,13 @@ fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsag
 
 /// A pipeline drawing the vertices of `entry` into the HDR image, sorted among
 /// the other effects by their depth.
-pub(crate) fn effect_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str) -> wgpu::RenderPipeline {
+pub(crate) fn effect_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
     let vapour = entry == "vs_vapour";
     let over =
         wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
@@ -110,13 +143,13 @@ pub(crate) fn effect_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayo
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
-        cache: None,
+        cache,
     })
 }
 
 impl Effects {
     /// `module`: the trace with the effects; `draw_module`: particles.wgsl.
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, draw_module: &wgpu::ShaderModule) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, draw_module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) -> Self {
         let slots = Slots::new(
             device,
             "effects",
@@ -124,7 +157,7 @@ impl Effects {
             &[PARAMS, INDEX, POOL, PALETTE, BODIES, PARTICLES, EMITTERS, DRAW_ARGS, ALIVE, EFFECT_PARAMS, LEVELS, NEAR_LAND, LOOK_NOISE, LOOK_SAMPLER],
         );
         let layout = slots.pipeline_layout(device, &[]);
-        let compute = |entry| compute_pipeline(device, &layout, module, entry);
+        let compute = |entry| compute_pipeline(device, &layout, module, entry, cache);
         let draw_slots = Slots::new(
             device,
             "effects draw",
@@ -132,7 +165,7 @@ impl Effects {
             &[PARAMS, PALETTE, PARTICLES, ALIVE, EFFECT_PARAMS, DEPTH, LIGHTS, LIGHT_GRID],
         );
         let draw_layout = draw_slots.pipeline_layout(device, &[]);
-        let render = |entry| effect_pipeline(device, &draw_layout, draw_module, entry);
+        let render = |entry| effect_pipeline(device, &draw_layout, draw_module, entry, cache);
         use wgpu::BufferUsages as U;
         let readback = if cfg!(test) { U::COPY_SRC } else { U::empty() };
         let particles = buffer(device, "particles", PARTICLE_CAP as u64 * 32, U::STORAGE | U::COPY_DST | readback);
@@ -216,12 +249,13 @@ impl Effects {
         step: EffectsStep,
         timer: Option<&GpuTimer>,
     ) {
-        let EffectsStep { dt, time, frame } = step;
+        let EffectsStep { dt, time, frame, air } = step;
         let cpm = 1.0 / papinvox_core::VOXEL_M;
         let p = FxParams {
             a: [dt, time, papinvox_core::physics::GRAVITY_MS2 * cpm, cpm],
             b: [self.head, self.pending_n, self.pending.len() as u32, PARTICLE_CAP],
             c: [frame.wrapping_mul(2654435761), 0, 0, 0],
+            air,
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         if !self.pending.is_empty() {

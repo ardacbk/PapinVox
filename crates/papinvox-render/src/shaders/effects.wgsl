@@ -20,10 +20,17 @@ struct Emitter {
     info: u32,       // kind | size << 4 | material << 8
 };
 
+struct Whirl {
+    at: vec4<f32>,   // xyz = its foot (cells), w = radius of the strongest wind (m)
+    way: vec4<f32>,  // xyz = how it goes, w = its strongest wind (m/s; 0: none)
+};
+
 struct FxParams {
     a: vec4<f32>,    // x = dt, y = time, z = gravity (cells/s²), w = cells per metre
     b: vec4<u32>,    // x = ring head, y = new particles, z = emitters, w = ring size
     c: vec4<u32>,    // x = frame seed
+    wind: vec4<f32>, // xyz = the mean wind (m/s), w = 1 where the air moves
+    whirls: array<Whirl, 2>,
 };
 
 @group(0) @binding(10) var<storage, read_write> particles: array<Particle>;
@@ -46,6 +53,8 @@ fn rnd(s: ptr<function, u32>) -> f32 {
     return f32(*s >> 8u) / 16777216.0;
 }
 
+const MAT_SNOW: u32 = 40u;
+
 fn world_mat(p: vec3<f32>) -> u32 {
     return fine_mat(vec3<i32>(floor(p)));
 }
@@ -53,6 +62,39 @@ fn world_mat(p: vec3<f32>) -> u32 {
 fn kind_of(info: u32) -> u32 { return info & 0xFu; }
 
 fn with_kind(info: u32, k: u32) -> u32 { return (info & ~0xFu) | k; }
+
+// The air at a place of the grid, cells/s: the wind in gusts, and round and
+// up a whirlwind (papinvox_core::nature::Vortex::stir).
+fn air_at(p: vec3<f32>) -> vec3<f32> {
+    if (F.wind.w == 0.0) { return vec3<f32>(0.0); }
+    let cpm = F.a.w;
+    let m = p / cpm;
+    let speed = length(F.wind.xyz);
+    var v = F.wind.xyz;
+    if (speed > 0.5) {
+        let way = F.wind.xyz / speed;
+        let along = dot(m, way) - speed * F.a.y;
+        let over = dot(m, vec3<f32>(-way.z, 0.7, way.x));
+        let gust = sin(along * 0.17 + 1.3 * sin(over * 0.11)) + 0.6 * sin(along * 0.53 + over * 0.31);
+        v = v * (1.0 + 0.17 * gust) + vec3<f32>(-way.z, 0.35, way.x) * (0.13 * speed * sin(along * 0.29 + over * 0.47));
+    }
+    for (var i = 0; i < 2; i++) {
+        let w = F.whirls[i];
+        if (w.way.w <= 0.0) { continue; }
+        let d = (p - w.at.xyz) / cpm;
+        let height = max(d.y, 0.0);
+        let r = length(d.xz);
+        let q = r / (w.at.w * (1.0 + height / 60.0));
+        if (q > 40.0) { continue; }
+        let q2 = q * q;
+        let round = w.way.w * q * 1.41421 / sqrt(1.0 + q2 * q2);
+        let out = select(vec2<f32>(1.0, 0.0), d.xz / max(r, 1e-3), r > 1e-3);
+        let up = w.way.w * 0.55 * exp(-0.5 * q2) * (0.25 + 0.75 * min(height / 4.0, 1.0));
+        let inward = round * 0.32 * exp(-height / 25.0);
+        v += vec3<f32>(-out.y * round - out.x * inward, up, out.x * round - out.y * inward) + w.way.xyz / (1.0 + 0.25 * q2);
+    }
+    return v * cpm;
+}
 
 @compute @workgroup_size(64, 1, 1)
 fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -76,7 +118,16 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         particles[(F.b.x + i) % F.b.w] = Particle(pos, 1.0, vec3<f32>(0.0), info);
         return;
     }
+    if (kind_of(e.info) == K_GAUGE) {
+        particles[(F.b.x + i) % F.b.w] = Particle(e.pos, 1.0, vec3<f32>(0.0), e.info & 0xFFFFu);
+        return;
+    }
     var s = pcg(i * 9781u + F.c.x * 6271u + 17u);
+    if (kind_of(e.info) == K_BOLT) {
+        let at = e.pos + e.vel * ((f32(i - e.first) + 0.5) * e.up);
+        particles[(F.b.x + i) % F.b.w] = Particle(at, mix(e.life0, e.life1, rnd(&s)), vec3<f32>(0.0), (e.info & 0xFFFFu) | ((s >> 16u) << 16u));
+        return;
+    }
     let box = vec3<f32>(rnd(&s), rnd(&s), rnd(&s)) * 2.0 - vec3<f32>(1.0);
     let pos = e.pos + box * e.spread;
     // a random direction for the jitter
@@ -140,7 +191,7 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     p.life -= dt;
     var dead = p.life <= 0.0;
     let k = kind_of(p.info);
-    if (k == K_PARCEL) {
+    if (k == K_PARCEL || k == K_GAUGE) {
         // Draw once, even at a paused clock. A later frame can only
         // contain the parcels still present in its simulation snapshot.
         p.life = 0.0;
@@ -263,8 +314,33 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (!dead && k == K_LEAF) {
         let phase = t * 3.0 + f32(seed);
         let flutter = vec3<f32>(cos(phase), 0.22 * sin(phase), sin(phase * 1.3));
+        if (F.wind.w > 0.0) {
+            p.vel += (air_at(p.pos) * 0.9 - vec3<f32>(0.0, 0.7 * cpm, 0.0) - p.vel) * min(2.5 * dt, 1.0);
+        }
         p.pos += (p.vel + flutter * (0.25 * cpm)) * dt;
         dead = world_mat(p.pos) != 0u;
+    } else if (!dead && k == K_DUST) {
+        // the air takes it along, the large grains later; it sinks slowly,
+        // and slides along what is in its way
+        let size = f32((p.info >> 4u) & 15u);
+        let air = air_at(p.pos);
+        let snow = ((p.info >> 8u) & 0xFFu) == MAT_SNOW;
+        let sinks = select(0.25 + 0.05 * size, 1.1 + 0.5 * shade, snow && size < 2.0) * cpm;
+        p.vel += (air - vec3<f32>(0.0, sinks, 0.0) - p.vel) * min((5.5 - 0.22 * size) * dt, 1.0);
+        let ph = t * (2.6 + 3.0 * shade) + f32(seed);
+        let stir = (0.18 * cpm + 0.09 * length(air)) * vec3<f32>(sin(ph), 0.5 * sin(ph * 1.7), cos(ph * 1.21));
+        let go = (p.vel + stir) * dt;
+        for (var ax = 0; ax < 3; ax++) {
+            var q = p.pos;
+            q[ax] += go[ax];
+            let m = world_mat(q);
+            if (m == 0u || !(blocks_ray(m) || m == MAT_WATER)) {
+                p.pos = q;
+            } else {
+                p.vel[ax] = 0.0;
+                if (ax == 1 && go.y < 0.0) { p.life = min(p.life, select(0.35, 0.05, snow)); }
+            }
+        }
     } else if (!dead && k == K_MOTE) {
         let ph = t * 0.5 + f32(seed) * 0.37;
         p.pos += p.vel * dt + vec3<f32>(sin(ph), sin(ph * 0.7 + 1.0) * 0.5, cos(ph * 0.9)) * (0.03 * cpm * dt);
@@ -273,7 +349,7 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // (what rises from a fire, in the wind that bends the flames)
     if (!dead && (k == K_SPARK || k == K_SMOKE || k == K_STEAM)) {
-        let wind = vec3<f32>(P.sway.z, 0.0, P.sway.w) * ((0.12 + 0.5 * P.sway.y) * cpm);
+        let wind = vec3<f32>(P.sway.z, 0.0, P.sway.w) * ((0.12 + 0.5 * min(P.sway.y, 1.0)) * cpm) + air_at(p.pos) * 0.8;
         let ph = t * (2.2 + 3.0 * shade) + f32(seed) * 0.37;
         let curl = vec3<f32>(sin(ph), 0.35 * sin(ph * 1.7), cos(ph * 1.21));
         if (k == K_SPARK) {

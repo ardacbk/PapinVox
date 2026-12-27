@@ -31,7 +31,7 @@ impl Water {
     /// Furthest from the land as made: level in cells, speed in m/s.
     fn astray(&self) -> (f32, f32) {
         let level = self.net.awake(|_, n| n.natural().then(|| (n.level - n.base).abs())).into_iter().fold(0.0, f32::max);
-        let speed = self.net.awake(|n, _| Some(self.net.ways(n).map(|e| (e.u - e.u0).abs()).fold(0.0, f32::max))).into_iter().fold(0.0, f32::max);
+        let speed = self.net.awake(|n, _| Some(self.net.ways_on(n).map(|(e, more)| (e.u - more.u0).abs()).fold(0.0, f32::max))).into_iter().fold(0.0, f32::max);
         (level, speed)
     }
 
@@ -583,12 +583,44 @@ fn a_save_knows_what_a_hole_lets_through() {
     let (again, _) = save::read_checkpoint(&save::write_checkpoint(&s.sim, &s.p)).unwrap();
     let holes = |sim: &Sim| {
         let net = &sim.water.net;
-        net.sorted_edges().into_iter().map(|e| net.edges[e as usize].hole).filter(|h| !h.is_nan()).collect::<Vec<_>>()
+        net.sorted_edges().into_iter().map(|e| net.more(e).hole).filter(|h| !h.is_nan()).collect::<Vec<_>>()
     };
     let room = Sluice::HOLE / 2.8 / VOXEL_M;
     assert_eq!(holes(&s.sim).len(), 28);
     assert!(holes(&s.sim).iter().all(|h| (h - room).abs() < 0.01), "{:?}, not {room}", holes(&s.sim));
     assert_eq!(holes(&again), holes(&s.sim));
+}
+
+/// A steady stream that falls into deep water goes under, and the surface
+/// comes to rest round it. (Heaped up where it comes in, it met what came
+/// after it early and swallowed that at once, and so threw the whole tank
+/// up and down for good: by 9 cells either way for a litre a tick, by 60
+/// for 16.)
+#[test]
+fn a_stream_into_deep_water_does_not_make_it_leap() {
+    for (litres, most) in [(1, 0.5), (16, 6.0)] {
+        let (nx, nz) = (28, 20);
+        let mut w = World::new();
+        w.fill_box(IVec3::splat(-2 * BRICK), IVec3::new(nx + 2, 60, nz + 2) * BRICK, STONE);
+        w.fill_box(IVec3::ZERO, IVec3::new(nx, 60, nz) * BRICK, AIR);
+        w.fill_box(IVec3::ZERO, IVec3::new(nx, 20, nz) * BRICK, WATER);
+        let mut sim = Sim::new(w);
+        let mut sways = 0.0f32;
+        for tick in 0..600 {
+            let levels: Vec<f32> = (0..nz)
+                .flat_map(|z| (0..nx).map(move |x| IVec3::new(x, 1, z) * BRICK + BRICK / 2))
+                .map(|p| sim.water.surface(&sim.world, p.as_vec3()).unwrap())
+                .collect();
+            let mean = mean(&levels);
+            if tick >= 450 {
+                sways = levels.iter().fold(sways, |a, y| a.max((y - mean).abs()));
+            }
+            sim.water.pump(&sim.world, IVec3::new(8, 0, 8) * BRICK + IVec3::new(4, mean as i32 + 24, 4), false, litres);
+            sim.step();
+        }
+        eprintln!("{litres} L a tick: the water stands within {sways:.1} cells of level");
+        assert!(sways < most, "{litres} L a tick sway the tank by {sways} cells");
+    }
 }
 
 /// A pit under a hole that deep water runs out of fills up to it, and the
@@ -623,22 +655,26 @@ fn a_pit_fills_up_to_the_hole_over_it_without_a_splash() {
         spilt = spilt.max(s.spilt());
     }
     let (left, want) = (mean(&s.deep(Sluice::INSIDE)), 128.0 - 24.0 * 72.0 / 560.0);
-    // The same hole, shut when as much has run out.
-    let mut shut = Sluice::new(128);
-    shut.gate(AIR);
-    let mut leap = 0.0f32;
-    for tick in 0..300 {
-        if tick == under {
+    // The same hole, shut when as much has run out, a few ticks before or
+    // after. (What rushes in grows with every tick.)
+    let leaps: Vec<f32> = (under - 3..=under + 3)
+        .map(|at| {
+            let mut shut = Sluice::new(128);
+            shut.gate(AIR);
+            (0..at).for_each(|_| shut.step());
             shut.gate(STONE);
-        }
-        shut.step();
-        if tick >= under {
-            leap = shut.deep(Sluice::INSIDE).into_iter().fold(leap, f32::max);
-        }
-    }
+            (0..60).fold(0.0, |leap, _| {
+                shut.step();
+                shut.deep(Sluice::INSIDE).into_iter().fold(leap, f32::max)
+            })
+        })
+        .collect();
+    eprintln!("shut about then: {leaps:.1?}");
+    let leap = leaps.into_iter().fold(0.0, f32::max);
     let litres = |units: i64| units as f32 / LITRE as f32;
     eprintln!("{under} ticks until the pit was full, at most {:.1} L in it for {:.1}, then up to {highest:.1} cells, {leap:.1} if it is shut, {spilt} units over the walls, {left:.2} left in the tank, want {want:.2}", litres(most), litres(room));
     assert!((1..300).contains(&under) && most <= room);
-    assert!(highest < leap + 2.0, "up to {highest} cells, {leap} if it is shut");
+    // (a wave does not go over a pit as it goes over a floor, but nearly)
+    assert!(highest - want < 1.5 * (leap - want), "up to {highest} cells, {leap} if it is shut");
     assert!(spilt == 0 && (left - want).abs() < 0.1);
 }

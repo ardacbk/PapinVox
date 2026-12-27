@@ -3,12 +3,14 @@
 mod cells;
 mod combustion;
 mod constraints;
+mod disasters;
 mod fracture;
 mod generators;
 mod materials;
 mod rotation;
 mod scale;
 mod shatter;
+mod standing;
 mod water;
 
 /// A position in decimetres.

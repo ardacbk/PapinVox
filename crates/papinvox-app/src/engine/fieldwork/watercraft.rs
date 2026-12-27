@@ -139,7 +139,7 @@ impl Engine {
     }
 
     pub(super) fn follow_skiff(&mut self) {
-        if let Some(op) = self.field.launched.take() {
+        if let Some(op) = self.field.launched.take_if(|op| !self.sim.awaits(*op)) {
             if let Some(&(_, id)) = self.sim.launched.iter().find(|&&(p, _)| p == op) {
                 if self.menu.tool == Tool::Skiff {
                     self.board(id);
@@ -170,7 +170,7 @@ impl Engine {
         let Some(seat) = self.field.seat.as_ref() else { return };
         let cpm = Self::cells_per_metre();
         let Some(b) = self.vessel() else { return };
-        let (at, turned) = b.render_pose(self.stride.between);
+        let (at, turned) = b.render_pose(self.world_between(self.eye_between_steps()));
         let centre = at + turned * b.mass.com;
         let origin = centre + Vec3::Y * cpm * (1.16 - 0.59 * (seat.distance_m * 0.7).min(1.0));
         self.camera.pitch = self.camera.pitch.clamp(-1.18, 0.095);

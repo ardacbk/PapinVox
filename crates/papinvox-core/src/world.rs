@@ -5,7 +5,7 @@
 //! dense `u16` array. Air is material 0; an absent chunk is *unloaded*,
 //! which is a distinct state from air.
 
-use crate::material::WATERS;
+use crate::material::{blocks_ray, WATERS};
 use crate::packed::{Packed, PackedBrick};
 use glam::{IVec3, Vec3};
 use std::collections::HashMap;
@@ -122,9 +122,7 @@ impl Brick {
             Brick::Mixed(d) => **d,
             Brick::Packed(p) => *p.unpack(),
         };
-        for (cells, of) in out.chunks_exact_mut(64).zip(of).filter(|(_, of)| **of != u64::MAX) {
-            cells.iter_mut().enumerate().for_each(|(i, m)| *m &= ((of >> i & 1) as MaterialId).wrapping_neg());
-        }
+        crate::bits::keep(&mut out, of);
         out
     }
 
@@ -585,15 +583,14 @@ pub struct ChangeSet {
     pub bricks: Vec<IVec3>,
     /// Chunks revised exactly once by this edit (sorted, unique).
     pub chunks: Vec<IVec3>,
-    /// The changed cells, as runs along +x with one old and one new value
-    /// each, in the order they were written (see [`ChangeSet::cells`]). A
+    /// The changed cells as they were written (see [`ChangeSet::runs`]). A
     /// brush row over empty or uniform bricks is one run, so a dig of a
-    /// million cells is a few thousand records. (None of what the water
-    /// shows: nothing solid comes or goes with that.) A copy of the change
-    /// set shares them: a tree that leaves the land is half a million.
-    pub runs: Arc<Vec<CellRun>>,
+    /// million cells is a few thousand records. A copy of the change set
+    /// shares them.
+    pub(crate) runs: Arc<Vec<CellRun>>,
     /// The same by the brick, of what was written so (strokes, a work of the
-    /// builder's, or taking one back).
+    /// builder's or taking one back). A part that comes loose has only these:
+    /// a house is tens of thousands of bricks and millions of rows.
     pub(crate) swaps: Option<Arc<Vec<Swap>>>,
 }
 
@@ -608,7 +605,58 @@ pub(crate) struct Swap {
     pub cells: crate::bits::Bits,
 }
 
+impl ChangeSet {
+    /// The changed cells, as runs along +x with one old and one new value
+    /// each, in the order they were written.
+    pub fn runs(&self) -> Arc<Vec<CellRun>> {
+        match &self.swaps {
+            Some(swaps) if self.runs.is_empty() => Arc::new(swaps.iter().flat_map(Swap::runs).collect()),
+            _ => self.runs.clone(),
+        }
+    }
+
+    /// Does it tell which cells changed? (What the water shows does not:
+    /// nothing solid comes or goes with that. Where something does it always
+    /// tells, however it was written.)
+    pub fn tells_cells(&self) -> bool {
+        !self.runs.is_empty() || self.swaps.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    /// What changed by the brick: as it was written, or by the runs.
+    pub(crate) fn by_brick(&self) -> Arc<Vec<Swap>> {
+        self.swaps.clone().unwrap_or_else(|| Swap::of_runs(&self.runs).into())
+    }
+
+    /// What became what: the old material and the new one of all that
+    /// changed, some of them more than once.
+    pub fn turned(&self) -> impl Iterator<Item = (MaterialId, MaterialId)> + '_ {
+        let swaps = self.swaps.as_deref();
+        let runs = self.runs.iter().filter(move |_| swaps.is_none()).map(|r| (r.old, r.new));
+        swaps.into_iter().flatten().map(|s| (s.old, s.new)).chain(runs)
+    }
+}
+
 impl Swap {
+    /// The same row by row.
+    fn runs(&self) -> impl Iterator<Item = CellRun> + use<> {
+        let s = *self;
+        (0..BRICK * BRICK).flat_map(move |row| {
+            let (y, z) = (row % BRICK, row / BRICK);
+            let mut bits = s.cells[z as usize] >> (8 * y) & 0xFF;
+            std::iter::from_fn(move || {
+                let x = (bits != 0).then(|| bits.trailing_zeros())?;
+                let len = (bits >> x).trailing_ones();
+                bits &= !(((1 << len) - 1) << x);
+                Some(CellRun { start: s.brick * BRICK + IVec3::new(x as i32, y, z), len, old: s.old, new: s.new })
+            })
+        })
+    }
+
+    /// Taking it back.
+    pub(crate) fn back(&self) -> Patch {
+        Patch { brick: self.brick, cells: self.cells, material: self.old }
+    }
+
     /// The same change as these runs. Those of a brick follow one another.
     pub(crate) fn of_runs(runs: &[CellRun]) -> Vec<Self> {
         let mut place: crate::fasthash::FastMap<IVec3, u32> = Default::default();
@@ -630,6 +678,24 @@ impl Swap {
             }
         }
         bricks.into_iter().flatten().collect()
+    }
+
+    /// What of `cells` is not the same in `new` as in `old`, both what the
+    /// brick `at` was at some time.
+    fn between(at: IVec3, old: &Brick, new: &Brick, cells: &crate::bits::Bits) -> Swaps {
+        let (old, new) = (old.cells_of(cells), new.cells_of(cells));
+        let mut out = Swaps::new();
+        for (i, (a, b)) in old.as_chunks::<8>().0.iter().zip(new.as_chunks::<8>().0).enumerate().filter(|(_, (a, b))| a != b) {
+            let mut x = 0;
+            while x < 8 {
+                let n = (x..8).take_while(|&k| (a[k], b[k]) == (a[x], b[x])).count();
+                if a[x] != b[x] {
+                    Self::note(&mut out, at, (a[x], b[x]), i / 8, (0xFF >> (8 - n)) << (8 * (i % 8) + x));
+                }
+                x += n;
+            }
+        }
+        out
     }
 
     /// Note that the cells `row` of word `z` of `brick` went from `old` to
@@ -686,7 +752,11 @@ impl CellRun {
 impl ChangeSet {
     /// (cell, old, new) for every changed cell, in write order.
     pub fn cells(&self) -> impl Iterator<Item = (IVec3, MaterialId, MaterialId)> + '_ {
-        self.runs.iter().flat_map(|r| r.cells().map(move |p| (p, r.old, r.new)))
+        let runs = self.runs();
+        (0..runs.len()).flat_map(move |i| {
+            let r = runs[i];
+            r.cells().map(move |p| (p, r.old, r.new))
+        })
     }
 
     /// Record `len` changed cells from `start` (joined to the last run when
@@ -731,23 +801,39 @@ pub struct Patch {
     pub material: MaterialId,
 }
 
-/// The brick with all these `patches` of it, if that changes any of its
-/// cells, and how many.
-fn patched(brick: &Brick, patches: &[Patch]) -> Option<(Brick, usize)> {
+/// Which of the cells that patches change are told ([`ChangeSet::swaps`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Told {
+    /// Those of a brick where something solid comes or goes: a body may stand
+    /// there, and what stands may lean on it. (Of water there is a lot in
+    /// every tick, and nobody asks which cells it is.)
+    #[default]
+    Solid,
+    All,
+}
+
+/// The brick `at` with all these `patches` of it, if that changes any of its
+/// cells, how many, and what became what if it is to be `told`.
+fn patched(at: IVec3, brick: &Brick, patches: &[Patch], told: Told) -> Option<(Brick, usize, Swaps)> {
     if let (Brick::Empty | Brick::Uniform(_), [p]) = (brick, patches) {
         if p.cells == [u64::MAX; BRICK as usize] {
-            let now = if p.material == AIR { Brick::Empty } else { Brick::Uniform(p.material) };
-            return (brick.get(0) != p.material).then_some((now, CELLS_PER_BRICK));
+            let (old, new) = (brick.get(0), p.material);
+            let now = if new == AIR { Brick::Empty } else { Brick::Uniform(new) };
+            let tell = told == Told::All || blocks_ray(old) || blocks_ray(new);
+            let swap = tell.then_some(Swap { brick: at, old, new, cells: p.cells });
+            return (old != new).then(|| (now, CELLS_PER_BRICK, swap.into_iter().collect()));
         }
     }
     let mut now = std::borrow::Cow::Borrowed(brick);
     let mut all = [0u64; BRICK as usize];
+    let mut tell = told == Told::All;
     for p in patches {
         let there = now.bits_where(&|m| p.material == AIR || m == p.material);
         let set: [u64; BRICK as usize] = std::array::from_fn(|z| p.cells[z] & if p.material == AIR { there[z] } else { !there[z] });
         if set == [0; BRICK as usize] {
             continue;
         }
+        tell = tell || blocks_ray(p.material) || crate::bits::meet(&set, &now.bits_where(&blocks_ray));
         let cells = now.to_mut().cells_mut();
         for (z, mut left) in set.into_iter().enumerate() {
             all[z] |= left;
@@ -762,9 +848,10 @@ fn patched(brick: &Brick, patches: &[Patch]) -> Option<(Brick, usize)> {
     }
     let n = all.iter().map(|w| w.count_ones() as usize).sum::<usize>();
     (n > 0).then(|| {
+        let swaps = if tell { Swap::between(at, brick, &now, &all) } else { Swaps::new() };
         let mut brick = now.into_owned();
         brick.compact();
-        (brick, n)
+        (brick, n, swaps)
     })
 }
 
@@ -783,6 +870,9 @@ pub(crate) struct PreparedPatches {
     chunks: Vec<Repainted>,
     /// The bricks that change, in order.
     bricks: Vec<IVec3>,
+    /// The changes that are told, in rows along x.
+    swaps: Vec<Swap>,
+    told: Told,
 }
 
 /// A chunk with its patches.
@@ -795,6 +885,7 @@ struct Repainted {
     now: Option<Arc<Chunk>>,
     slots: u64,
     cells: usize,
+    swaps: Vec<Swap>,
 }
 
 /// The bricks of these chunks that change, in order.
@@ -818,12 +909,19 @@ impl Patch {
 
 impl PreparedPatches {
     /// Those of one brick are painted in their order.
-    pub(crate) fn new(mut patches: Vec<Patch>) -> Self {
+    pub(crate) fn new(mut patches: Vec<Patch>, told: Told) -> Self {
         patches.sort_by_cached_key(|p| {
             let (chunk, slot) = p.place();
             (chunk.to_array(), slot)
         });
-        Self { patches, chunks: vec![], bricks: vec![] }
+        Self { patches, told, ..Self::default() }
+    }
+
+    /// List what the chunks change.
+    fn list(&mut self) {
+        self.bricks = bricks_of(&self.chunks);
+        self.swaps = self.chunks.iter().flat_map(|c| &c.swaps).copied().collect();
+        self.swaps.sort_by_key(|s| (s.brick.z, s.brick.y, s.brick.x));
     }
 
     pub(crate) fn patches(&self) -> &[Patch] {
@@ -938,28 +1036,68 @@ struct Block {
     /// The layers of bricks, a bit each, that may have water in them: known
     /// from when it is first asked for until the block is next written.
     wet: std::sync::OnceLock<u16>,
+    /// The same of each chunk by itself, so that a block that is written at
+    /// every tick has only that chunk gone over again.
+    of: [Layers; IN_BLOCK],
+}
+
+/// Four layers of a chunk, a bit each, once somebody has looked. Whoever
+/// looks finds the same.
+struct Layers(std::sync::atomic::AtomicU8);
+
+impl Layers {
+    const UNKNOWN: u8 = u8::MAX;
+
+    fn or_look(&self, look: impl FnOnce() -> u8) -> u8 {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.0.load(Relaxed) {
+            Self::UNKNOWN => {
+                let found = look();
+                self.0.store(found, Relaxed);
+                found
+            }
+            known => known,
+        }
+    }
+}
+
+impl Default for Layers {
+    fn default() -> Self {
+        Self(Self::UNKNOWN.into())
+    }
+}
+
+impl Clone for Layers {
+    fn clone(&self) -> Self {
+        Self(self.0.load(std::sync::atomic::Ordering::Relaxed).into())
+    }
 }
 
 impl Default for Block {
     fn default() -> Self {
-        Self { chunks: [const { None }; IN_BLOCK], wet: Default::default() }
+        Self { chunks: [const { None }; IN_BLOCK], wet: Default::default(), of: std::array::from_fn(|_| Layers::default()) }
     }
 }
 
 impl Block {
-    /// The block of a map to write to.
-    fn write(this: &mut Arc<Self>) -> &mut Self {
+    /// The block of a map, to write to its chunk at place `i`.
+    fn write(this: &mut Arc<Self>, i: usize) -> &mut Self {
         let block = Arc::make_mut(this);
         block.wet.take();
+        block.of[i] = Layers::default();
+        block
+    }
+
+    /// The same to write to any of them.
+    fn write_all(this: &mut Arc<Self>) -> &mut Self {
+        let block = Self::write(this, 0);
+        block.of = std::array::from_fn(|_| Layers::default());
         block
     }
 
     fn wet(&self) -> u16 {
-        let look = || {
-            let chunks = self.chunks.iter().enumerate().filter_map(|(i, c)| Some((i >> 2 & 3, c.as_ref()?)));
-            chunks.fold(0, |all, (y, c)| all | u16::from(c.layers_of(crate::material::ids::WATER)) << (4 * y))
-        };
-        *self.wet.get_or_init(look)
+        let of = |i: usize, c: &Chunk| u16::from(self.of[i].or_look(|| c.layers_of(crate::material::ids::WATER))) << (i & 12);
+        *self.wet.get_or_init(|| self.chunks.iter().enumerate().fold(0, |all, (i, c)| all | c.as_ref().map_or(0, |c| of(i, c))))
     }
 }
 
@@ -1043,14 +1181,29 @@ impl ChunkMap {
         Arc::make_mut(&mut Arc::make_mut(&mut self.shards)[Self::index_of(b)])
     }
 
-    fn block_mut(&mut self, b: IVec3) -> Option<&mut Block> {
-        self.shard_mut(b).get_mut(&b).map(Block::write)
+    /// Block `b`, to write to its chunk at place `i`.
+    fn block_mut(&mut self, b: IVec3, i: usize) -> Option<&mut Block> {
+        self.shard_mut(b).get_mut(&b).map(|block| Block::write(block, i))
     }
 
     #[inline]
     pub(crate) fn shared(&self, c: &IVec3) -> Option<&Arc<Chunk>> {
         let (b, i) = Self::place(c);
         self.shards[Self::index_of(b)].get(&b)?.chunks[i].as_ref()
+    }
+
+    /// The chunks at (`x`, `z`) from `from` down to `to`. Each block of them
+    /// is looked up once.
+    pub(crate) fn down(&self, x: i32, z: i32, from: i32, to: i32) -> impl Iterator<Item = (i32, &Chunk)> + '_ {
+        let of = move |y: i32| {
+            let b = IVec3::new(x.div_euclid(BLOCK), y, z.div_euclid(BLOCK));
+            Some((y, self.shards[Self::index_of(b)].get(&b)?))
+        };
+        let blocks = (to.div_euclid(BLOCK)..=from.div_euclid(BLOCK)).rev().filter_map(of);
+        blocks.flat_map(move |(y, block)| {
+            let within = (y * BLOCK..(y + 1) * BLOCK).rev().filter(move |y| (to..=from).contains(y));
+            within.filter_map(move |y| Some((y, block.chunks[Self::place(&IVec3::new(x, y, z)).1].as_deref()?)))
+        })
     }
 
     /// May there be water in the box of cells from `lo` to `hi`? (No if
@@ -1076,7 +1229,7 @@ impl ChunkMap {
         // (nothing is copied for a chunk that is not there)
         self.shared(c)?;
         let (b, i) = Self::place(c);
-        self.block_mut(b)?.chunks[i].as_mut()
+        self.block_mut(b, i)?.chunks[i].as_mut()
     }
 
     pub(crate) fn get_mut(&mut self, c: &IVec3) -> Option<&mut Chunk> {
@@ -1117,7 +1270,7 @@ impl ChunkMap {
 
     fn blocks_mut(&mut self) -> impl Iterator<Item = (&IVec3, &mut Block)> {
         let shards = Arc::make_mut(&mut self.shards).iter_mut().filter(|s| !s.is_empty());
-        shards.flat_map(|s| Arc::make_mut(s).iter_mut()).map(|(b, block)| (b, Block::write(block)))
+        shards.flat_map(|s| Arc::make_mut(s).iter_mut()).map(|(b, block)| (b, Block::write_all(block)))
     }
 
     fn shared_mut(&mut self) -> impl Iterator<Item = &mut Arc<Chunk>> {
@@ -1128,7 +1281,7 @@ impl ChunkMap {
     /// the first edit. Returning the Arc avoids a deep copy on eviction.
     pub(crate) fn insert_shared(&mut self, c: IVec3, chunk: Arc<Chunk>) {
         let (b, i) = Self::place(&c);
-        let block = Block::write(self.shard_mut(b).entry(b).or_default());
+        let block = Block::write(self.shard_mut(b).entry(b).or_default(), i);
         let was = block.chunks[i].replace(chunk);
         self.len += usize::from(was.is_none());
     }
@@ -1136,7 +1289,7 @@ impl ChunkMap {
     pub(crate) fn remove_shared(&mut self, c: &IVec3) -> Option<Arc<Chunk>> {
         self.shared(c)?;
         let (b, i) = Self::place(c);
-        let block = self.block_mut(b)?;
+        let block = self.block_mut(b, i)?;
         let was = block.chunks[i].take();
         if block.chunks.iter().all(Option::is_none) {
             self.shard_mut(b).remove(&b);
@@ -1153,7 +1306,7 @@ impl ChunkMap {
         let mut left = 0;
         for shard in Arc::make_mut(&mut self.shards).iter_mut().filter(|s| !s.is_empty()) {
             Arc::make_mut(shard).retain(|&b, block| {
-                let block = Block::write(block);
+                let block = Block::write_all(block);
                 let mut any = false;
                 for (i, slot) in block.chunks.iter_mut().enumerate() {
                     if slot.as_ref().is_some_and(|c| !keep(&Self::coords(b, i), c)) {
@@ -1210,6 +1363,39 @@ impl World {
                 for x in 0..chunks.x {
                     w.ensure_chunk(IVec3::new(x, y, z));
                 }
+            }
+        }
+        w
+    }
+
+    /// A world of `chunks` chunks from the origin, made brick by brick on
+    /// every core: `column` works out what all bricks over (x, z) share (how
+    /// high the land lies there), and `brick` makes the one at a height of
+    /// it, all three counted in bricks. A brick of one material is best given
+    /// as [`Brick::Uniform`]: most of a land is, and then takes no work.
+    pub fn of_columns<C>(chunks: IVec3, column: impl Fn(i32, i32) -> C + Sync, brick: impl Fn(&C, IVec3) -> Brick + Sync) -> Self {
+        let over: Vec<IVec3> = (0..chunks.z).flat_map(|z| (0..chunks.x).map(move |x| IVec3::new(x, 0, z))).collect();
+        const N: i32 = BRICKS_PER_AXIS;
+        let made = crate::crew::map(&over, |&c| {
+            let columns: Vec<C> = (0..N * N).map(|i| column(c.x * N + i % N, c.z * N + i / N)).collect();
+            let one = |y: i32| {
+                let bricks = (0..N * N * N).map(|slot| {
+                    let l = IVec3::new(slot % N, slot / N % N, slot / (N * N));
+                    let mut brick = brick(&columns[(l.x + l.z * N) as usize], (c + IVec3::Y * y) * N + l);
+                    brick.compact();
+                    brick
+                });
+                let mut chunk = Chunk::of(bricks);
+                chunk.compact();
+                chunk.shared()
+            };
+            (0..chunks.y).map(one).collect::<Vec<_>>()
+        });
+        let mut w = Self::new();
+        w.mark_all_dirty();
+        for (c, up) in over.into_iter().zip(made) {
+            for (y, chunk) in (0..).zip(up) {
+                w.insert_shared_chunk(c + IVec3::Y * y, chunk);
             }
         }
         w
@@ -1420,6 +1606,51 @@ impl World {
         *ch.brick_mut(slot) = brick;
         ch.compact_slot(slot);
         true
+    }
+
+    /// [`World::put_brick`] for many bricks, that are to be what they are in
+    /// `other`: a house that comes down is a hundred thousand. Returns those
+    /// that were something else, chunk by chunk.
+    pub fn follow_bricks(&mut self, other: &World, bricks: &[IVec3]) -> Vec<IVec3> {
+        let mut bricks = std::borrow::Cow::from(bricks);
+        if !bricks.is_sorted_by(|a, b| brick_order(*a) < brick_order(*b)) {
+            bricks.to_mut().sort_unstable_by_key(|b| brick_order(*b));
+        }
+        let place = |b: &IVec3| b.div_euclid(IVec3::splat(BRICKS_PER_AXIS));
+        let runs: Vec<&[IVec3]> = bricks.chunk_by(|a, b| place(a) == place(b)).collect();
+        let nothing = Chunk::default();
+        let follow = |run: &&[IVec3]| {
+            let c = place(&run[0]);
+            let (was, is) = (self.chunks.get(&c).unwrap_or(&nothing), other.chunks.get(&c).unwrap_or(&nothing));
+            let (mut now, mut changed): (Option<Chunk>, Vec<IVec3>) = (None, vec![]);
+            for &b in *run {
+                let slot = brick_slot((b - c * BRICKS_PER_AXIS) * BRICK);
+                if now.as_ref().unwrap_or(was).brick(slot) == is.brick(slot) {
+                    continue;
+                }
+                let mut brick = is.brick(slot).clone();
+                brick.compact();
+                if *was.brick(slot) != brick {
+                    now.get_or_insert_with(|| was.clone()).put_brick(slot, brick);
+                    changed.push(b);
+                }
+            }
+            (c, now.map(Arc::new), changed)
+        };
+        let made = crate::crew::batches(&runs, |some| some.iter().map(follow).collect::<Vec<_>>());
+        let (mut all, mut old) = (vec![], vec![]);
+        for (c, now, changed) in made.into_iter().flatten() {
+            if let Some(now) = now {
+                old.extend(self.chunks.shared(&c).cloned());
+                self.chunks.insert_shared(c, now);
+                all.extend(changed);
+            }
+        }
+        if old.len() > FEW_CHUNKS {
+            // (it takes a while to let go of all that was there)
+            crate::crew::spawn(move || drop(old));
+        }
+        all
     }
 
     /// Generator-side write: no revision, creates the chunk if needed.
@@ -1662,33 +1893,19 @@ impl World {
         crate::crew::share(&layers, runs_in).concat()
     }
 
-    /// The same by the brick.
-    fn swapped_by(&self, patches: &[Patch]) -> Vec<Swap> {
-        let of = |p: &Patch| {
-            let (mut own, mut air) = (Swaps::new(), p.cells);
-            let Some(brick) = self.brick(p.brick) else { return own };
-            let mut swap = |old, cells| own.push(Swap { brick: p.brick, old, new: p.material, cells });
-            for (old, cells) in crate::bits::kinds(&brick.cells_of(&p.cells)) {
-                air = crate::bits::less(&air, &cells);
-                if old != p.material {
-                    swap(old, cells);
-                }
-            }
-            if p.material != AIR && crate::bits::any(&air) {
-                swap(AIR, air);
-            }
-            own
-        };
-        crate::crew::batches(patches, |some| some.iter().flat_map(of).collect::<Vec<_>>()).concat()
-    }
-
     /// [`World::write_runs`] for cells that come by the brick (see
     /// [`World::changed_by`]).
     pub fn write_bricks(&mut self, patches: Vec<Patch>) -> ChangeSet {
-        let (runs, swaps) = (self.changed_by(&patches), self.swapped_by(&patches));
-        let mut cs = self.write_patches(patches);
+        let runs = self.changed_by(&patches);
+        self.write_told(patches, runs)
+    }
+
+    /// Write patches that change the cells `runs`, and tell all of them.
+    fn write_told(&mut self, patches: Vec<Patch>, runs: Vec<CellRun>) -> ChangeSet {
+        let mut cs = self.apply_patches(PreparedPatches::new(patches, Told::All));
         debug_assert_eq!(cs.cells_changed, runs.iter().map(|r| r.len as usize).sum::<usize>());
-        (cs.runs, cs.swaps) = (runs.into(), Some(swaps.into()));
+        cs.runs = runs.into();
+        cs.swaps.get_or_insert_default();
         cs
     }
 
@@ -1697,9 +1914,8 @@ impl World {
     pub(crate) fn write_over(&mut self, patches: Vec<Patch>) -> ChangeSet {
         let bricks: Vec<&[Patch]> = patches.chunk_by(|a, b| a.brick == b.brick).collect();
         let found = crate::crew::batches(&bricks, |some| {
-            let (mut out, mut swaps) = (ChangeSet::default(), vec![]);
+            let mut out = ChangeSet::default();
             for of in some {
-                let mut own = Swaps::new();
                 let at = of[0].brick;
                 let Some(brick) = self.brick(at) else { continue };
                 let old = brick.cells_of(&[u64::MAX; BRICK as usize]);
@@ -1720,21 +1936,14 @@ impl World {
                         let n = (x..BRICK as usize).take_while(|&k| (old[k], new[k]) == (old[x], new[x])).count();
                         if old[x] != new[x] {
                             out.push_run(start + IVec3::X * x as i32, n as u32, old[x], new[x]);
-                            Swap::note(&mut own, at, (old[x], new[x]), i / BRICK as usize, (0xFF >> (BRICK as usize - n)) << (8 * (i % BRICK as usize) + x));
                         }
                         x += n;
                     }
                 }
-                swaps.extend(own);
             }
-            (Arc::unwrap_or_clone(out.runs), swaps)
+            Arc::unwrap_or_clone(out.runs)
         });
-        let (runs, swaps): (Vec<_>, Vec<_>) = found.into_iter().unzip();
-        let (runs, swaps) = (runs.concat(), swaps.concat());
-        let mut cs = self.write_patches(patches);
-        debug_assert_eq!(cs.cells_changed, runs.iter().map(|r| r.len as usize).sum::<usize>());
-        (cs.runs, cs.swaps) = (runs.into(), Some(swaps.into()));
-        cs
+        self.write_told(patches, found.concat())
     }
 
     /// Patches of air over the cells of `cast` that still are of what it
@@ -1756,37 +1965,43 @@ impl World {
 
     /// Write cells that come by the brick, as those of the water do: each
     /// patch all set to its material, those of one brick in their order. The
-    /// record of it has no [`ChangeSet::runs`].
+    /// record of it tells which changed where something solid came or went
+    /// ([`ChangeSet::tells_cells`]).
     pub fn write_patches(&mut self, patches: Vec<Patch>) -> ChangeSet {
-        self.apply_patches(PreparedPatches::new(patches))
+        self.apply_patches(PreparedPatches::new(patches, Told::Solid))
     }
 
     /// The work of [`World::write_patches`] done ahead on a snapshot of this
     /// world, on another thread.
-    pub(crate) fn prepare_patches(&self, patches: Vec<Patch>) -> PreparedPatches {
-        let mut p = PreparedPatches::new(patches);
+    pub(crate) fn prepare_patches(&self, patches: Vec<Patch>, told: Told) -> PreparedPatches {
+        self.paint(PreparedPatches::new(patches, told))
+    }
+
+    /// Make the chunks of `p`.
+    fn paint(&self, mut p: PreparedPatches) -> PreparedPatches {
         let mut from = 0;
         let places = p.patches.chunk_by(|a, b| a.place().0 == b.place().0).map(|of| {
             from += of.len();
             (of[0].place().0, from - of.len()..from)
         });
         let places: Vec<_> = places.collect();
-        p.chunks = crate::crew::survey(|| (), &places, |_, (at, of)| self.repaint(*at, of.clone(), &p.patches));
-        p.bricks = bricks_of(&p.chunks);
+        p.chunks = crate::crew::survey(|| (), &places, |_, (at, of)| self.repaint(*at, of.clone(), &p.patches, p.told));
+        p.list();
         p
     }
 
     /// Paint the patches `of` chunk `at`.
-    fn repaint(&self, at: IVec3, of: std::ops::Range<usize>, patches: &[Patch]) -> Repainted {
-        let mut out = Repainted { at, patches: of.clone(), base: self.chunks.shared(&at).cloned(), now: None, slots: 0, cells: 0 };
+    fn repaint(&self, at: IVec3, of: std::ops::Range<usize>, patches: &[Patch], told: Told) -> Repainted {
+        let mut out = Repainted { at, patches: of.clone(), base: self.chunks.shared(&at).cloned(), now: None, slots: 0, cells: 0, swaps: vec![] };
         let Some(chunk) = &out.base else { return out };
         for of in patches[of].chunk_by(|a, b| a.brick == b.brick) {
             let slot = of[0].place().1;
-            if let Some((brick, n)) = patched(chunk.brick(slot), of) {
+            if let Some((brick, n, swaps)) = patched(of[0].brick, chunk.brick(slot), of, told) {
                 let now = out.now.get_or_insert_with(|| Arc::new(Chunk::clone(chunk)));
                 Arc::get_mut(now).expect("nobody else has it yet").put_brick(slot, brick);
                 out.slots |= 1 << slot;
                 out.cells += n;
+                out.swaps.extend(swaps);
             }
         }
         out
@@ -1797,21 +2012,21 @@ impl World {
     /// on any more are painted now.
     pub(crate) fn apply_patches(&mut self, mut p: PreparedPatches) -> ChangeSet {
         if p.chunks.is_empty() {
-            p = self.prepare_patches(p.patches);
+            p = self.paint(p);
         }
-        let mut late = false;
-        for c in &mut p.chunks {
-            if self.chunks.shared(&c.at).map(Arc::as_ptr) != c.base.as_ref().map(Arc::as_ptr) {
-                *c = self.repaint(c.at, c.patches.clone(), &p.patches);
-                late = true;
-            }
-        }
-        if late {
-            p.bricks = bricks_of(&p.chunks);
+        let is_late = |c: &Repainted| self.chunks.shared(&c.at).map(Arc::as_ptr) != c.base.as_ref().map(Arc::as_ptr);
+        let late: Vec<usize> = (0..p.chunks.len()).filter(|&i| is_late(&p.chunks[i])).collect();
+        if !late.is_empty() {
+            let anew = crate::crew::survey(|| (), &late, |_, &i| self.repaint(p.chunks[i].at, p.chunks[i].patches.clone(), &p.patches, p.told));
+            late.into_iter().zip(anew).for_each(|(i, c)| p.chunks[i] = c);
+            p.list();
         }
         let mut cs = ChangeSet { revision: self.revision, bricks: std::mem::take(&mut p.bricks), ..ChangeSet::default() };
         if cs.bricks.is_empty() {
             return cs;
+        }
+        if !p.swaps.is_empty() {
+            cs.swaps = Some(std::mem::take(&mut p.swaps).into());
         }
         self.revision += 1;
         cs.revision = self.revision;
@@ -2012,6 +2227,36 @@ pub struct WorldStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Many bricks at once become what they are elsewhere as they do one by
+    /// one, in whatever order they come, and the others stay.
+    #[test]
+    fn bricks_follow_another_world_together_as_one_by_one() {
+        use crate::material::ids::{PLANKS, STONE};
+        let mut rng = crate::rng::Rng::new(4);
+        let mut world = World::with_chunks(IVec3::new(6, 2, 6));
+        world.fill_box(IVec3::ZERO, IVec3::new(192, 30, 192), STONE);
+        world.compact_all();
+        let (mut one, mut all) = (world.snapshot(), world.snapshot());
+        for round in 0..40 {
+            let mut at = |side: i32| IVec3::new(rng.range_i32(-20, side), rng.range_i32(-20, side), rng.range_i32(-20, side));
+            let lo = at(190);
+            world.apply_edit(round as u64 + 1, EditShape::Box { min: lo, max: lo + at(90).max(IVec3::ONE) }, [AIR, PLANKS, STONE][round % 3]);
+            // (some of what is asked for has not changed, or is in no chunk)
+            let mut bricks: Vec<IVec3> = (0..600).map(|_| at(200).div_euclid(IVec3::splat(BRICK)) + IVec3::new(0, round as i32 % 3, 0)).collect();
+            bricks.extend(world.drain_dirty_bricks());
+            let mut changed: Vec<IVec3> = vec![];
+            for &b in &bricks {
+                if one.put_brick(b, world.brick(b).cloned().unwrap_or(Brick::Empty)) {
+                    changed.push(b);
+                }
+            }
+            changed.sort_unstable_by_key(|b| brick_order(*b));
+            assert_eq!(all.follow_bricks(&world, &bricks), changed, "round {round}");
+            assert_eq!(all.content_hash(), one.content_hash(), "round {round}");
+            assert_eq!(all.content_hash(), world.content_hash(), "round {round}");
+        }
+    }
 
     /// A box with water in it is never said to have none, whatever was
     /// written, taken out, copied or unloaded before it was asked.
@@ -2324,6 +2569,52 @@ mod tests {
         assert_eq!(s.heap_bytes, base.heap_bytes);
     }
 
+    /// However it is written, a record tells of all that is solid which cells
+    /// came and which went. (Heaped earth and snow were written like water:
+    /// nothing that stood or lay there was told, and a clod fell through the
+    /// new ground on to the old.)
+    #[test]
+    fn a_record_tells_of_all_that_is_solid() {
+        use crate::material::ids::WATER;
+        let mut rng = crate::rng::Rng::new(11);
+        let (solid, mut told) = (|w: &World, p| blocks_ray(w.material(p)), 0);
+        for round in 0..40 {
+            let mut w = loaded_world(IVec3::ZERO, IVec3::ZERO);
+            w.apply_edit(1, EditShape::Sphere { center: IVec3::splat(16), radius: 11.0 }, 3);
+            w.fill_box(IVec3::ZERO, IVec3::new(32, 5, 32), WATER);
+            let patches: Vec<Patch> = (0..12)
+                .map(|_| {
+                    let brick = IVec3::from_array(std::array::from_fn(|_| rng.next_u32() as i32 & 3));
+                    let some = std::array::from_fn(|_| rng.next_u64() & rng.next_u64());
+                    let cells = if rng.next_u32() & 3 == 0 { crate::bits::ALL } else { some };
+                    Patch { brick, cells, material: [AIR, WATER, 5, 7][rng.next_u32() as usize & 3] }
+                })
+                .collect();
+            let was = w.snapshot();
+            // (written at once, and worked out ahead)
+            let ahead = (round % 2 == 0).then(|| was.prepare_patches(patches.clone(), Told::Solid));
+            let cs = ahead.map(|p| w.apply_patches(p)).unwrap_or_else(|| w.write_patches(patches));
+            let swaps = cs.swaps.as_deref().map(Vec::as_slice).unwrap_or_default();
+            for s in swaps {
+                for c in crate::bits::cells(s.cells) {
+                    let p = s.brick * BRICK + c;
+                    assert_eq!((was.material(p), w.material(p)), (s.old, s.new), "round {round}, {p}");
+                }
+            }
+            let all = (0..32 * 32 * 32).map(|i| IVec3::new(i % 32, i / 32 % 32, i / 1024));
+            for p in all.filter(|&p| solid(&was, p) != solid(&w, p)) {
+                let of = |s: &&Swap| s.brick == brick_of(p) && crate::bits::cells(s.cells).any(|c| s.brick * BRICK + c == p);
+                assert_eq!(swaps.iter().filter(of).count(), 1, "round {round}, {p}");
+                told += 1;
+            }
+        }
+        assert!(told > 10_000, "{told} cells");
+        // (and of water nothing)
+        let mut w = loaded_world(IVec3::ZERO, IVec3::ZERO);
+        let cs = w.write_patches(vec![Patch { brick: IVec3::ZERO, cells: crate::bits::ALL, material: WATER }]);
+        assert!(cs.cells_changed == 512 && !cs.tells_cells());
+    }
+
     /// Patches change the cells, and make the record, that the same cells
     /// written run by run do, over ground, water and chunk borders alike.
     #[test]
@@ -2360,11 +2651,11 @@ mod tests {
         // (and worked out ahead, also where somebody wrote in between,
         // whether that is counted as a revision or not)
         let mut ahead = make();
-        let prepared = ahead.snapshot().prepare_patches(patches.clone());
+        let prepared = ahead.snapshot().prepare_patches(patches.clone(), Told::Solid);
         ahead.apply_patches(prepared);
         assert_eq!((&ahead.dirty_bricks, ahead.revision), (&at_once.dirty_bricks, at_once.revision));
         let (mut late, mut twice) = (make(), make());
-        let prepared = late.snapshot().prepare_patches(patches.clone());
+        let prepared = late.snapshot().prepare_patches(patches.clone(), Told::Solid);
         for w in [&mut late, &mut twice] {
             w.fill_box(IVec3::new(1, 2, 3), IVec3::new(6, 5, 7), 9);
         }
@@ -2470,6 +2761,49 @@ mod tests {
         assert_eq!(w.water_over(Vec3::new(-8.5, -29.75, 3.0)), 34.75);
         assert_eq!(w.water_over(Vec3::new(0.0, 4.75, 0.0)), 0.25);
         assert_eq!((w.water_over(Vec3::new(0.0, 5.0, 0.0)), w.water_over(Vec3::new(9.5, 0.0, 0.0))), (0.0, 0.0));
+    }
+
+    /// A land made column by column is what its cells written one by one are.
+    #[test]
+    fn a_land_made_by_columns_is_the_same_land() {
+        use crate::material::ids::{GRASS, STONE};
+        let chunks = IVec3::new(3, 2, 2);
+        let n = chunks * CHUNK;
+        let height = |x: i32, z: i32| 20 + (x * 7 + z * 3) % 23;
+        let of = |x: i32, y: i32, z: i32| match height(x, z) - y {
+            ..=0 => AIR,
+            1..=3 => GRASS,
+            _ => STONE,
+        };
+        let made = World::of_columns(
+            chunks,
+            |x, z| (0..BRICK * BRICK).map(|i| height(x * BRICK + i % BRICK, z * BRICK + i / BRICK)).min().unwrap(),
+            |&low, b| {
+                if (b.y + 1) * BRICK <= low - 3 {
+                    return Brick::Uniform(STONE);
+                }
+                let mut brick = Brick::Empty;
+                for i in 0..BRICK.pow(3) {
+                    let p = b * BRICK + IVec3::new(i % BRICK, i / BRICK % BRICK, i / (BRICK * BRICK));
+                    brick.set(i as usize, of(p.x, p.y, p.z));
+                }
+                brick
+            },
+        );
+        let mut by_hand = World::with_chunks(chunks);
+        for z in 0..n.z {
+            for y in 0..n.y {
+                for x in 0..n.x {
+                    by_hand.set_raw(IVec3::new(x, y, z), of(x, y, z));
+                }
+            }
+        }
+        by_hand.compact_all();
+        for c in (0..chunks.element_product()).map(|i| IVec3::new(i % chunks.x, i / chunks.x % chunks.y, i / (chunks.x * chunks.y))) {
+            let (a, b) = (made.chunk(c).unwrap(), by_hand.chunk(c).unwrap());
+            assert!((0..BRICKS_PER_CHUNK).all(|slot| a.brick(slot) == b.brick(slot)), "chunk {c}");
+            assert_eq!(a.stored(), b.stored(), "chunk {c}");
+        }
     }
 
     #[test]

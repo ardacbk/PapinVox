@@ -4,17 +4,155 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
-## Unreleased
+## 0.5.0 (2026-12-27)
+
+### Added
+
+- Loads (`strain`, `Command::Strain`): what is built carries its weight, the
+  wind, water, snow, what lies on it and the shaking of the ground, and
+  cracks where it is asked for more than its material stands
+  (`material::Strength`, `MaterialDef::standing`). The equations of every
+  structure are solved on other threads when its shape changes. Masonry gives
+  where its own weight strains it, as mortar does, to pressure, bending and
+  sliding each by itself, and trees carry what they grew. A crack that is
+  pulled opens and carries nothing. A tick adds up the answers. `Sim::strain` tells how each face is
+  loaded, `Engine::show_loads` marks it in the world.
+- A joint of a wall that cracks while it is pressed stays shut and bears on
+  by friction. It parts when all of the wall that stands on it has slid or
+  tipped by a third of its thickness. Joints that run up a wall stand more
+  than level ones, because the bricks are laid across them
+  (`Strength::bonded`).
+- Natural disasters (`nature`, `Command::Nature`): wind and storms with
+  gusts, whirlwinds, earthquakes with aftershocks, floods, landslides,
+  avalanches, snow that drifts, and lightning that a metal rod leads into
+  the ground. They push bodies by what the wind sees of them and structures
+  by their own rhythm, are deterministic, and go on where they were in a
+  loaded save.
+- Earth that slid flows like a heap of grains and becomes ground again where
+  it comes to rest (`sim/heap.rs`), as many cells as it was. Of 25 m³ on a
+  slope of 38 degrees 22 are at its foot after four seconds. It lies where it
+  can get to, before a wall and not on it, and nowhere steeper than such stuff
+  stands: off a steep roof it runs down over the eaves.
+- What comes off the land falls into the parts that its cracks have made of it.
+  A crack that does not go all through stays shut and bears what presses on it,
+  and iron that goes through a crack holds it shut until it yields.
+  What has come loose breaks under its loads, too (`strain/loose.rs`): a
+  brick house of 28 t stays whole when it is set down and goes into 300
+  pieces when it falls on its side. A joint holds it where it is tied, and
+  what hangs from it pulls there with its weight: a beam of brick bears 70 kg
+  on a rope and breaks under three tonnes.
+- `World::of_columns` makes a land out of what each of its columns holds, on
+  all threads. `Engine::begin_here` lets what stands now be how the world
+  begins, with no history. `Game::register` is where a game names its
+  materials, before anything is made of them.
+- Slanting rain, dust and leaves, driven snow, storm light and thunder, the sway
+  of the view and the push of the wind on the walker come with them, all of
+  it in cubes. Snow that a gale drives hides the sky and what is far away.
+- Snow drifts behind walls, ends in a slope at every edge and does not pile
+  up on twigs and wires.
+
+### Changed
+
+- No frame waits for the solver any more. A tick can be run in two halves
+  (`Sim::begin`, `Sim::finish`) with the bodies on other threads in between,
+  while frames are drawn and the player walks and works on. `Sim::step` is
+  both, with the same result. `Counters::solver_us` is what the solver took.
+- The axe keeps its beat however late the world is: a blow is heard and seen
+  when it lands, and the next one does not wait to learn what it cut.
+- What falls in a world that is late falls more slowly instead of stuttering.
+- The solver for bodies runs on up to four threads of its own
+  (`crew::solve`) and gives the same result on any number of them. 126 clods
+  of a slide took 8.7 ms a tick and take 5.3 ms.
+- A heap costs what moves in it and not what lies in it: a piece that has
+  lain in its place for half a second is ground to the others until something
+  comes at it or pushes it, or until what it lies on is loose itself
+  (`physics/bed.rs`). The passes
+  of a tick share the steps of the solver, and in a crowd it goes over the
+  contacts less often and begins with the forces that those at rest had in
+  the last step. 700 pieces of a house
+  that fell took 22 to 34 ms a tick for as long as one of them moved, and take
+  17 ms until they lie.
+- Contacts between two shapes made of cells are looked for in the bits of
+  their surfaces, with the same result as before. A tower of 67,000 cells
+  that lies on the ground takes 0.12 ms and took 0.79 ms.
+- When something big loses cells on its way out of the world, what it comes
+  apart into is worked out on another thread. In a strong earthquake that
+  had held up a tick for 1.4 s.
+- Floods take much less time. 157,000 columns of water on the move, half of
+  them too fast for one step a tick, are stepped in 25 ms and took 67 ms:
+  what is too fast is found on all cores and no longer by one, and openings
+  with only plain water beside them are worked out many at a time
+  (`cargo run --release -p papinvox-core --example flood`).
+- `Sight::rapids` has only some of the fast columns where there are more
+  than 16,384, spread over all of them.
+- Loads, water and what the ticks ahead need have threads of their own
+  (`crew::queue`, `crew::pour`, `crew::spawn`). A small structure is known
+  soon even while a large one is worked out: in an earthquake ticks waited
+  0.9 s in 14 s for the loads and wait 0.02 s.
+- `World::write_patches` tells which cells changed where something solid
+  came or went. It told of none, as it was made for water.
+- Changes to the world are passed on by the brick (`ChangeSet::by_brick`,
+  `world::Swap`) and no longer by runs of cells, which `ChangeSet::runs`
+  still tells. Bodies are parted and dug by the brick too. The cells that a
+  blow breaks are looked for a brick at a time (`impact::Matter::bricks`), on
+  all threads where it is a hard one.
+- All that strikes in a tick is worked out on all threads, and what several
+  bodies break out of the land leaves it at once.
+- `Command::Strike` pushes what it falls on, as 10 kg that come with its
+  energy do, and what its cracks part from the land takes the push the land
+  had. A wall cut off at its foot goes over and does not stand on.
+- What nothing breaks (`hardness` 1.0) is ground to loads, and holds what is
+  built on it or into it as well as that holds together: a shelf of iron
+  stays in such a wall.
+- A cut into a large body copies the part of its cells that it is in, not all
+  of them. The body knows its last eight cuts, so its collider and its bricks
+  on the GPU are changed there and not made anew, also where several blows
+  fall on it in a tick or several ticks in a frame.
+- Parts of any size come loose without a tick that waits for them.
+- Flames lie over in a strong wind where it gets to them, and those of a
+  hearth stand (`Renderer::shelter_flames`). Indoors there is next to no wind
+  (`Sim::shelter`).
+- A fire is looked at a chunk at a time, by the brick and on all threads, and
+  no longer all of it in every sixth tick. Of what burns on something loose
+  only that is gone over which has burned up. Two roofs on fire took a tick
+  8 ms on average and up to 130.
+- How many passes a tick of the bodies has goes by what a pass costs, most of
+  all by the points at which they touch, and not by how many there are. One
+  splinter that turned fast had the 45 large pieces of a fallen roof solved
+  eight times over, for 55 ms.
+- What follows the world goes by what changed in it. The GPU's grid is brought
+  up to date by the page and sent in a few long pieces (18,000 of them are 93
+  when a tower goes), copies of the world follow it by the chunk
+  (`World::follow_bricks`), and the solver's picture of the land looks only at
+  bricks that were hit.
+- A search for support whose cut is on its way out of the world already is
+  not made again: it waits for that one, and is through when it is.
+- A game is on the screen sooner. The shaders of the effects, grass, sun,
+  mirrors and blueprints are kept from one run to the next, as those of the
+  tracer were, and all of them are made ready beside the world, not after it
+  (`Renderer::without_world`, `Renderer::take_world`). A small world took
+  8.0 s to its first picture and takes 4.2 s. The window answers meanwhile,
+  also the first time, when the shaders have yet to be compiled.
+- Rays that a polished surface mirrors are listed first and traced
+  together. Tiles of the picture that meet no body do not look for one.
+- Saves have format 24. Those of formats 21 to 23 still load.
 
 ### Fixed
 
+- What flies past in a frame is seen in full. Raindrops, flakes and spray
+  were averaged over the frames like the land behind them, which left a
+  twentieth of each, so that rain could hardly be seen. The faster a cube
+  goes for its size, the more of it is shown as it is now.
+- The letters â, î and û, the signs ², ³, ×, · and the rest of ASCII are in
+  the pixel face. `Ui::draws` tells whether a letter is.
+- No pollen hangs in the air right before the eye, or in bad weather.
 - Deep water stands over a hole in the ground as it does beside it and runs
   out of it from below. There used to be a pit in it down to the hole, and
   when that was shut the water round it rushed in and leapt up, over the rim
   of a tank with 20 cm to spare. What stood on ground that is taken away
   stays up in the same way, where it is deep enough for the hole, and does
   not drop out all at once. A tank runs out at 0.6 A √(2 g h) by the head it
-  has, not by the one left beside the pit. Checkpoint format 23.
+  has, not by the one left beside the pit.
 - Water is pressed out of a hole at √(2 g h) and falls on from there, and
   hits a wheel or a pool under it that hard (`Sheet::down`). It used to start
   from rest, whatever stood over it.
@@ -24,6 +162,23 @@ until then, anything may change between commits.
 - What a hole or a crack lets through is in the save, too (`Edge::hole`).
   Water that had run shallow over one since went through it faster after a
   load.
+- What plunges into deep water spreads on its way down. All of it used to
+  come up where it went in and meet what fell after it, so that a steady
+  stream threw the pool it fell into up and down for good: a litre a tick by
+  9 cells either way, now by 0.1, 16 litres by 60, now by 5.
+- Who stands where the land rises (snow, a heap of earth, a gate that shuts)
+  comes out of it by the shortest way instead of being held fast.
+- Only a tree is helped over when it comes loose. Everything taller than wide
+  was given a push, and what had a cell of wood at its foot, such as a house
+  with a door, was pushed on like a felled trunk until it lay, in one piece.
+  Walls, towers and houses now stand or fall by their weight and what they
+  stand on.
+- Where two boxes touched, the solver kept the contact of the step before
+  beside the new one, or looked for it where there was none any more: its
+  place among all others was lost when it was worked out anew.
+- A debugging key that was hit while the diagnostics showed switched the
+  light of glowing blocks off for good: what such keys do was written to the
+  settings. It now lasts for the run (`Engine::for_this_run`).
 
 ## 0.4.0 (2026-12-25)
 

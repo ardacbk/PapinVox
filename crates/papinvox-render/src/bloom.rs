@@ -35,7 +35,7 @@ pub(crate) struct Chain {
 }
 
 impl Bloom {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom"), source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL.into()) });
         let tex = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
@@ -80,7 +80,7 @@ impl Bloom {
         });
         let pl =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bloom pl"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
-        let pipe = |entry| compute_pipeline(device, &pl, &module, entry);
+        let pipe = |entry| compute_pipeline(device, &pl, &module, entry, cache);
         let strength = uniform_buffer::<[f32; 8]>(device, "bloom strength");
         Self { prefilter: pipe("prefilter"), down: pipe("down"), up: pipe("up"), bgl, out_bgl, strength }
     }

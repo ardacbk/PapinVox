@@ -42,7 +42,7 @@ pub fn benchmark<G: Game>(e: &mut Engine, game: &mut G, config: &Config, only: O
                 let mut feller = Feller::new(e);
                 let frames = gpu.measure(e, game, 25.0, |e, g, _| feller.work(e, g));
                 e.mouse(game, MouseButton::Right, false);
-                println!("{feller}");
+                println!("felling: {} trees down", feller.felled);
                 frames
             }
             "building" => {
@@ -131,11 +131,6 @@ struct Feller {
     /// Trunks at breast height still to be cut (global cells), the next last.
     trunks: Vec<Vec3>,
     felled: usize,
-    /// The last blow: the tick it was dealt at, and the time.
-    blow: Option<(u64, Instant)>,
-    /// Real time between two blows at the same tree over what the pace of the
-    /// axe asks for.
-    lag: Vec<f64>,
 }
 
 impl Feller {
@@ -158,14 +153,14 @@ impl Feller {
         }
         println!("felling: {} trees within {:.0} m", trunks.len(), 0.2 * 60_000f32.sqrt());
         trunks.reverse();
-        Self { trunks, felled: 0, blow: None, lag: vec![] }
+        Self { trunks, felled: 0 }
     }
 
     fn work<G: Game>(&mut self, e: &mut Engine, game: &mut G) {
         if e.axe_rests() || e.tool() != Tool::Axe {
             // the trunk broke: on to the next
             e.mouse(game, MouseButton::Right, false);
-            self.felled += usize::from(self.blow.take().is_some());
+            self.felled += usize::from(e.axe_rests());
             let Some(trunk) = self.trunks.pop() else { return };
             let metre = Engine::cells_per_metre();
             e.fly();
@@ -177,32 +172,6 @@ impl Feller {
             e.equip_tool(Tool::Axe);
             e.mouse(game, MouseButton::Right, true);
         }
-        let Some((tick, due)) = e.last_blow() else { return };
-        match self.blow {
-            Some((was, _)) if was == tick => {}
-            was => {
-                let now = Instant::now();
-                self.lag.extend(was.map(|(_, at)| (now - at).as_secs_f64() / due));
-                self.blow = Some((tick, now));
-            }
-        }
-    }
-}
-
-impl std::fmt::Display for Feller {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let mut lag = self.lag.clone();
-        lag.sort_by(f64::total_cmp);
-        let at = |q: usize| lag.get(lag.len().saturating_sub(1) * q / 100).copied().unwrap_or(0.0);
-        write!(
-            f,
-            "felling: {} trees down, {} blows, the time between two over what the axe takes: p50 {:.2} p95 {:.2} most {:.2}",
-            self.felled,
-            lag.len(),
-            at(50),
-            at(95),
-            at(100)
-        )
     }
 }
 
@@ -222,18 +191,24 @@ pub struct Frames {
     pub dropped_s: f64,
     /// Seconds a tick was due and waited for other threads
     /// ([`LiveFrame::held_s`]).
-    pub held_s: [f64; 4],
+    pub held_s: [f64; papinvox_core::sim::Wait::COUNT],
     /// The slowest tick, and the slowest of each of its parts (µs): edits,
     /// support, water, bodies, land.
     pub tick_us: [u64; 6],
     /// The same of a tick in the mean.
     pub mean_us: [u64; 6],
+    /// What the solver took to move the bodies of a tick on its own threads,
+    /// in the mean (µs). No frame waits for it.
+    pub solver_us: u64,
     /// The most columns of water that were stepped, and moving bodies.
     pub columns: usize,
     pub bodies: usize,
     /// What the water's part of a tick took on its own threads (µs), in the
     /// mean and at most.
     pub water_us: [u64; 2],
+    /// The time between two blows of the axe over what one takes, where the
+    /// button was held: 1 if it keeps its beat.
+    pub blows: Vec<f64>,
     /// The most uploaded in a frame (bytes).
     pub upload: u64,
     /// The longest frames, the longest first.
@@ -345,9 +320,20 @@ impl std::fmt::Display for Frames {
             self.bodies,
             self.upload / 1024
         )?;
-        let [water, land, search, parts] = self.held_s;
+        let [water, land, search, parts, strain, bodies] = self.held_s;
         let [mean, most] = self.water_us.map(|us| us as f64 / 1000.0);
-        write!(f, "\n  water {mean:.1} ms a tick, at most {most:.1}; ticks due waited {water:.2} s for it, {land:.2} s for land, {search:.2} s for the search, {parts:.2} s for loose parts")?;
+        write!(f, "\n  water {mean:.1} ms a tick, at most {most:.1}; ticks due waited {water:.2} s for it, {land:.2} s for land, {search:.2} s for the search, {parts:.2} s for loose parts, {strain:.2} s for loads, {bodies:.2} s for the solver ({:.1} ms a tick)", self.solver_us as f64 / 1000.0)?;
+        if !self.blows.is_empty() {
+            let at = |q: usize| self.blows[(self.blows.len() - 1) * q / 100];
+            write!(
+                f,
+                "\n  {} blows of the axe, the time between two over what it takes: p50 {:.2} p95 {:.2} most {:.2}",
+                self.blows.len(),
+                at(50),
+                at(95),
+                at(100)
+            )?;
+        }
         for h in &self.worst {
             let (host, tick) = (&h.host, h.tick());
             write!(
@@ -375,8 +361,9 @@ impl Offscreen {
         let mut out = Frames::default();
         let mut timed = 0;
         let mut previous = None;
+        let mut blow = None;
         let first_tick = e.sim.tick;
-        let spent = e.sim.counters.spent_us;
+        let (spent, solved) = (e.sim.counters.spent_us, e.sim.counters.solved_us);
         // (as urgent as the thread of a window is, and nothing left to draw)
         papinvox_core::crew::frame_thread();
         self.gfx.device.poll(wgpu::Maintain::Wait);
@@ -389,6 +376,15 @@ impl Offscreen {
             (c.max_tick_us, c.max_edit_us, c.max_support_us, c.max_water_us, c.max_rigid_us, c.max_stream_us) = (0, 0, 0, 0, 0, 0);
             drive(e, game, at_s);
             let host = self.live_frame(e, game);
+            match (e.last_blow().filter(|_| !e.axe_rests()), blow) {
+                (Some((tick, _)), Some((was, _, _))) if tick == was => {}
+                (Some((tick, due)), was) => {
+                    let now = Instant::now();
+                    out.blows.extend(was.map(|(_, at, takes): (u64, Instant, f64)| (now - at).as_secs_f64() / takes));
+                    blow = Some((tick, now, due));
+                }
+                (None, _) => blow = None,
+            }
             out.dropped_s += host.dropped_s;
             out.held_s.iter_mut().zip(host.held_s).for_each(|(sum, s)| *sum += s);
             let host_ms = begin.elapsed().as_secs_f64() * 1000.0 - host.after_ms;
@@ -432,9 +428,11 @@ impl Offscreen {
         out.seconds = start.elapsed().as_secs_f64();
         out.ticks = e.sim.tick - first_tick;
         out.mean_us = std::array::from_fn(|k| (e.sim.counters.spent_us[k] - spent[k]) / out.ticks.max(1));
+        out.solver_us = (e.sim.counters.solved_us - solved) / out.ticks.max(1);
         out.host_ms /= out.ms.len() as f64;
         out.water_us[0] /= out.ms.len() as u64;
         out.ms.sort_by(f64::total_cmp);
+        out.blows.sort_by(f64::total_cmp);
         let g = &mut out.gpu;
         let inside = [&mut g.before, &mut g.primary, &mut g.shading, &mut g.after].into_iter().flatten();
         for v in [&mut g.trace, &mut g.particles, &mut g.glass, &mut g.water, &mut g.taa, &mut g.blit].into_iter().chain(inside) {

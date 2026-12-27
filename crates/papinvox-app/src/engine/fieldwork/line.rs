@@ -164,7 +164,7 @@ impl Engine {
         if self.menu.tool == Tool::Rope {
             let (id, length) = self.field.rope?;
             let b = self.sim.bodies.iter().find(|b| b.id == id)?;
-            let (pos, rot) = b.render_pose(alpha);
+            let (pos, rot) = b.render_pose(self.world_between(alpha));
             // Tied where it was aimed, unless that corner has been cut off.
             let local = if b.get(self.field.tie) == AIR { b.mass.com } else { self.field.tie.as_vec3() + Vec3::splat(0.5) };
             let end = pos + rot * local;

@@ -6,6 +6,7 @@ use crate::cast::{Cast, Form, Stock};
 use crate::field::Stroke;
 use crate::flora::Grown;
 use crate::joint::Drive;
+use crate::nature::Event;
 use crate::prefab::Prefab;
 use crate::sim::{Command, Growth, TimedCommand, PUMP_LITRES};
 use crate::world::{Brick, EditShape, MaterialId, AIR, BRICK, CELLS_PER_BRICK};
@@ -40,6 +41,20 @@ impl Line<'_> {
             self.put(n).put(m);
         }
         self
+    }
+
+    fn event(&mut self, e: &Event) -> &mut Self {
+        match e {
+            Event::Wind { toward, ramp } => self.put("wind").point(*toward).put(ramp),
+            Event::Rain { mm_h } => self.put("rain").put(mm_h),
+            Event::Tornado { at, going, speed, radius, seconds } => self.put("tornado").cell(*at).point(*going).put(speed).put(radius).put(seconds),
+            Event::Quake { magnitude, km, along, seed, aftershocks } => self.put("quake").put(magnitude).put(km).put(along).put(seed).put(*aftershocks as u8),
+            Event::Flood { a, b, m3_s, seconds } => self.put("flood").cell(*a).cell(*b).put(m3_s).put(seconds),
+            Event::Slide { at, radius, depth, snow } => self.put("slide").cell(*at).put(radius).put(depth).put(*snow as u8),
+            Event::Snow { at, radius, depth, seconds } => self.put("snow").cell(*at).put(radius).put(depth).put(seconds),
+            Event::Lightning { at } => self.put("lightning").cell(*at),
+            Event::Calm => self.put("calm"),
+        }
     }
 
     /// Its kinds of brick, as runs of (count, material) over their cells,
@@ -159,6 +174,12 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
             }
             Command::Focus { at } => {
                 l.put("focus").cell(*at);
+            }
+            Command::Strain { on } => {
+                l.put("strain").put(*on as u8);
+            }
+            Command::Nature(event) => {
+                l.event(event);
             }
             Command::SprayWater { from, dir } => {
                 l.put("spray").point(*from).point(*dir);
@@ -365,6 +386,32 @@ impl<'a> Fields<'a> {
             }
             "underway" => Command::Underway { until: self.get("tick")? },
             "focus" => Command::Focus { at: self.cell("cell")? },
+            "strain" => Command::Strain { on: self.flag("switch")? },
+            "wind" => Command::Nature(Event::Wind { toward: self.point("wind")?, ramp: self.get("seconds")? }),
+            "rain" => Command::Nature(Event::Rain { mm_h: self.get("rain")? }),
+            "tornado" => Command::Nature(Event::Tornado {
+                at: self.cell("cell")?,
+                going: self.point("way")?,
+                speed: self.get("speed")?,
+                radius: self.get("radius")?,
+                seconds: self.get("seconds")?,
+            }),
+            "quake" => Command::Nature(Event::Quake {
+                magnitude: self.get("magnitude")?,
+                km: self.get("distance")?,
+                along: self.get("angle")?,
+                seed: self.get("seed")?,
+                aftershocks: self.flag("aftershocks")?,
+            }),
+            "flood" => Command::Nature(Event::Flood { a: self.cell("cell")?, b: self.cell("cell")?, m3_s: self.get("flow")?, seconds: self.get("seconds")? }),
+            "slide" => {
+                Command::Nature(Event::Slide { at: self.cell("cell")?, radius: self.get("radius")?, depth: self.get("depth")?, snow: self.flag("snow")? })
+            }
+            "snow" => {
+                Command::Nature(Event::Snow { at: self.cell("cell")?, radius: self.get("radius")?, depth: self.get("depth")?, seconds: self.get("seconds")? })
+            }
+            "lightning" => Command::Nature(Event::Lightning { at: self.cell("cell")? }),
+            "calm" => Command::Nature(Event::Calm),
             "spray" => Command::SprayWater { from: self.point("point")?, dir: self.point("direction")? },
             "grow" => {
                 let (op_id, at, from) = (self.get("operation")?, self.cell("cell")?, self.prefab()?);

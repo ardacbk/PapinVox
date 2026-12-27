@@ -307,6 +307,19 @@ impl Player {
         let h = self.height();
         let mut way = Way { world, bodies: extra, height: h, clear: None };
         way.clear = (!way.land(self.pos)).then_some(self.pos);
+        // the land rose round the body (snow, earth that slid, a door that
+        // shut): out of it by the shortest way
+        if way.clear.is_none() {
+            let up = way.over(self.pos.with_y(self.pos.y.floor()), (h + STEP_UP) as i32).map(|y| self.pos.with_y(y));
+            let sides = [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z];
+            let far = up.map_or(2.0 * HALF_W, |p| p.y - self.pos.y).min(2.0 * HALF_W) as i32;
+            let aside = (1..far).flat_map(|k| sides.map(|d| self.pos + d * k as f32)).find(|&p| !way.blocked(p));
+            if let Some(p) = aside.or(up) {
+                self.pos = p;
+                self.vel.y = self.vel.y.max(0.0);
+                way.clear = Some(p);
+            }
+        }
         // a body moved into the player: a small lift, else a step back from
         // where it was walking, else out on top of it
         if way.clear.is_some() && way.blocked(self.pos) {
@@ -716,6 +729,28 @@ mod tests {
         }
         let p = walk(&w, dmf(20.5, 10.0, 48.0), 4.0);
         assert!(p.pos.y <= 13.0 * DM + 1e-3, "cliff not walked up: {}", p.pos);
+    }
+
+    /// Snow that falls on who stands still, or a heap of earth, does not hold
+    /// them fast: they come up with it. A wall that closes on them from the
+    /// side puts them beside it.
+    #[test]
+    fn the_land_rises_round_the_feet() {
+        let mut w = arena();
+        let mut p = Player::new(dmf(20.5, 10.0, 30.0));
+        for k in 0..60 {
+            w.apply_edit(10 + k as u64, EditShape::Box { min: dm(0, 10, 0) + IVec3::Y * k, max: dm(48, 10, 96) + IVec3::Y * (k + 1) }, SNOW);
+            p.step(&w, Vec3::ZERO, false, 1.0 / 60.0);
+            assert!((p.pos.y - (10.0 * DM + k as f32 + 1.0)).abs() < 1.5, "{} at {k}", p.pos);
+        }
+        w.apply_edit(90, EditShape::Box { min: dm(0, 10, 0), max: dm(48, 26, 96) }, DIRT);
+        for _ in 0..30 {
+            p.step(&w, Vec3::ZERO, false, 1.0 / 60.0);
+        }
+        assert!((p.pos.y - 26.0 * DM).abs() < 1.5 && p.on_ground, "on the heap: {}", p.pos);
+        w.apply_edit(91, EditShape::Box { min: dm(22, 26, 0), max: dm(24, 50, 96) }, STONE);
+        p.step(&w, Vec3::ZERO, false, 1.0 / 60.0);
+        assert!(p.pos.x + HALF_W <= 22.0 * DM + 1e-3 && (p.pos.y - 26.0 * DM).abs() < 1.5, "beside the wall: {}", p.pos);
     }
 
     /// Crouching lowers the box; under a low roof the player cannot stand up.

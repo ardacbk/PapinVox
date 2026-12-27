@@ -246,6 +246,11 @@ fn keep<K: std::hash::Hash + Eq, V: Clone>(kept: &Mutex<FastMap<K, V>>, most: us
 }
 
 impl FarLand {
+    /// What it was made from.
+    pub(crate) fn params(&self) -> &GenParams {
+        &self.p
+    }
+
     /// The land around the landscape `p`; None for the other scenes and
     /// for test-sized landscapes.
     pub fn new(p: &GenParams) -> Option<Self> {

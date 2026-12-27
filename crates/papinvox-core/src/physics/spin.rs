@@ -106,34 +106,54 @@ pub(super) fn swept_bounds(b: &super::VoxelBody, bounds: &super::Bounds, world: 
     ((world.0 - sweep).max(com - r), (world.1 + sweep).min(com + r))
 }
 
-/// Bodies solved in one tick, over all its passes, before the passes
-/// are cut down: 64 bodies get all 32, 2048 and more get one.
-const PASS_BUDGET: usize = 2048;
+/// The most passes of a tick, and what they may cost together, in points of
+/// contact.
+const MOST_PASSES: usize = 32;
+const AFFORDED: usize = 2600;
+
+/// What a pass spends on a body that collides as so many cells, next to its
+/// contacts: a little for having it at all, and for looking at what is near
+/// its cells, of which there is no more than for a piece the size of a door.
+fn cost(cells: usize) -> usize {
+    4 + cells.min(64) / 4
+}
+
+/// The points at which bodies that are awake touched something in the last
+/// pass. They are what a pass takes its time for, 4 to 5 us each with the
+/// search for them: 25 parts of a roof that lay on each other with 1,100
+/// cells took 10 ms a pass, as did 140 with 3,700.
+fn touching(pw: &rapier3d::prelude::PhysicsWorld) -> usize {
+    let awake = |c| pw.colliders.get(c).and_then(|c| c.parent()).is_some_and(|b| pw.bodies.get(b).is_some_and(|b| b.is_dynamic() && !b.is_sleeping()));
+    let pairs = pw.narrow_phase.contact_pairs().filter(|p| awake(p.collider1) || awake(p.collider2));
+    pairs.flat_map(|p| p.manifolds()).map(|m| m.data.solver_contacts.len()).sum()
+}
 
 /// Keep the arc swept by any part of a collider within one collision cell
 /// per pass. Also leave room for acceleration under the solver's 45°
 /// rotation limit. Bound collision work even on a pathological impulse,
-/// and in a heap: every pass solves every body that is awake, so one
-/// spinning chip among thousands gets the passes that fit in
-/// [`PASS_BUDGET`] and no more.
+/// and in a heap: every pass goes over every body that is awake, so one
+/// spinning chip among many gets as many as all of them can be [had
+/// for](cost).
 pub(super) fn slices(pw: &rapier3d::prelude::PhysicsWorld, handles: &BTreeMap<u64, super::Handle>) -> usize {
     let dm = crate::RES as f32;
     let cm = crate::VOXEL_M;
     let angular = std::f32::consts::FRAC_PI_6.recip().powi(2);
-    let mut rate2 = 0.0_f32;
-    let mut awake = 0;
+    let (mut rate2, mut each) = (0.0_f32, 0);
     for h in handles.values() {
         let rb = &pw.bodies[h.rb];
         if rb.is_sleeping() {
             continue;
         }
-        awake += 1;
+        each += cost(h.collider_cells);
         if rb.angvel() == Vec3::ZERO {
             continue;
         }
         let arm = h.bounds.radius(rb.local_center_of_mass() / cm) / dm;
         rate2 = rate2.max(rb.angvel().length_squared() * (arm * arm).max(angular));
     }
-    let steps = rate2.sqrt() * pw.integration_parameters.dt;
-    (steps.ceil() as usize).clamp(1, (PASS_BUDGET / awake.max(1)).clamp(1, 32))
+    let steps = (rate2.sqrt() * pw.integration_parameters.dt).ceil() as usize;
+    if steps <= 1 {
+        return 1;
+    }
+    steps.min((AFFORDED / (each + touching(pw)).max(1)).clamp(1, MOST_PASSES))
 }

@@ -1334,7 +1334,7 @@ fn sky_base(d: vec3<f32>) -> vec3<f32> {
     let out = mix(night, c * mix(vec3<f32>(1.0, 0.75, 0.6), vec3<f32>(1.0), smoothstep(0.0, 0.25, sun.y)), dusk);
     // rain: a flat grey
     let grey = vec3<f32>(dot(out, vec3<f32>(0.2126, 0.7152, 0.0722))) * vec3<f32>(0.62, 0.65, 0.70);
-    return mix(out, grey, P.lights_f.w * 0.75);
+    return mix(out, grey, P.lights_f.w * 0.75) + vec3<f32>(0.30, 0.34, 0.46) * P.lights_f.z;
 }
 
 // Noise 0..1 that is as even as can be over the pixels next to each other
@@ -2315,6 +2315,8 @@ struct BeamRun {
     k: i32,      // the level it is in, -2 for none
     wet: u32,    // whether it is in water
 };
+// Beside that of a tile's first run: some body may be in the way.
+const BEAM_BODIES: u32 = 2u;
 
 // Where a tile's runs are, after the pixels' hits.
 fn beam_base(tile: vec2<u32>) -> u32 {
@@ -2326,9 +2328,37 @@ fn beam_base(tile: vec2<u32>) -> u32 {
 fn read_beam(px: vec2<u32>, li: u32) {
     if (beam_tile() != 0u && li < BEAM_RUNS) {
         let e = hits[beam_base((px & vec2<u32>(~7u)) / max(beam_tile(), 1u)) + li];
-        tile_beam[li] = BeamRun(bitcast<f32>(e.x), bitcast<f32>(e.y), bitcast<i32>(e.z), e.w);
+        tile_beam[li] = BeamRun(bitcast<f32>(e.x), bitcast<f32>(e.y), bitcast<i32>(e.z), e.w & 1u);
     }
     workgroupBarrier();
+}
+
+// Whether pixel `px` may see a body: its tile's beam meets the box of one.
+fn body_ahead(px: vec2<u32>) -> bool {
+    let tile = beam_tile();
+    return TRACE_BODIES && (tile == 0u || (hits[beam_base(px / max(tile, 1u))].w & BEAM_BODIES) != 0u);
+}
+
+// Does a ray within spread * t of this one meet the box of a body? (Down the
+// tree of them as in `trace_body_materials`.)
+fn beam_bodies(o: vec3<f32>, d: vec3<f32>, spread: f32) -> bool {
+    let n = u32(P.misc.w);
+    if (!TRACE_BODIES || n == 0u) { return false; }
+    let inv = 1.0 / select(d, vec3<f32>(1e-20), d == vec3<f32>(0.0));
+    let count = 2u * n - 1u;
+    var k = 0u;
+    while (k < count) {
+        let nd = bodies[n + k];
+        // (as wide all along as at the far end of the box)
+        let wide = spread * length(max(abs(nd.r0.xyz - o), abs(nd.r1.xyz - o)));
+        if (aabb_enter(o, inv, nd.r0.xyz - wide, nd.r1.xyz + wide) >= INF) {
+            k = u32(nd.r1.w);
+            continue;
+        }
+        if (nd.r0.w >= 0.0) { return true; }
+        k += 1u;
+    }
+    return false;
 }
 
 // The entries a run can lead through, and what stands for all others.
@@ -2560,6 +2590,7 @@ fn main_beam(@builtin(global_invocation_id) gid: vec3<u32>) {
         covered = vec2<f32>(bounds.x, to);
     }
     for (; beam_runs < BEAM_RUNS; beam_runs++) { hits[base + beam_runs] = vec4<u32>(0u, 0u, bitcast<u32>(-2), 0u); }
+    if (beam_bodies(o, d, spread)) { hits[base].w |= BEAM_BODIES; }
 }
 
 // A hit whose ray had met water (entry, exit) before it was looked for.
@@ -2590,7 +2621,8 @@ fn see(px: vec2<u32>, moving: bool, from_t: f32) {
     // A nearby loose object can cover the whole view. Bound the land
     // traversal, including the far windows, by the first body surface.
     // Keep terrain ties and any water between the eye and the body.
-    var bh = trace_bodies(o, dir, max_steps, INF, false);
+    var bh: BodyHit;
+    if (body_ahead(px)) { bh = trace_bodies(o, dir, max_steps, INF, false); }
     let stop_at = select(INF, bh.h.t + max(0.001, bh.h.t * 1e-6), bh.hit);
     var w = course(o, dir, -1, P.lod_head.x, max_steps);
     w.from_t = from_t;

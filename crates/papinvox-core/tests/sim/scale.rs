@@ -209,8 +209,8 @@ fn a_chain_of_rings_through_each_other_hangs_still_under_a_heavy_ball() {
 }
 
 /// Every material breaks its own way with cracks one cell wide,
-/// and what a blow has cracked does not burst apart: the pieces stay where
-/// they were until something moves them.
+/// and what a blow has cracked does not burst apart: the pieces go on no
+/// faster than the hammer, fall, and come to rest.
 #[test]
 fn walls_struck_crack_each_their_own_way_and_do_not_burst() {
     use papinvox_core::{
@@ -229,19 +229,21 @@ fn walls_struck_crack_each_their_own_way_and_do_not_burst() {
         let floor = if m == STONE { 256 * 16 * 128 } else { 0 };
         let mut sim = Sim::new(world);
         sim.submit(Command::Strike { at: Vec3::new(128.0, 80.0, 56.0), dir: Vec3::Z, energy });
-        let (mut fastest, mut slowest_tick, mut most) = (0.0f32, 0.0f32, 0);
+        let (mut fastest, mut along, mut slowest_tick, mut most) = (0.0f32, 0.0f32, 0.0f32, 0);
         let mut blows = 0;
-        for k in 0..240 {
+        // (a curved shard of 14 kg that fell from the pane rocks for two seconds)
+        for k in 0..480 {
             let t = std::time::Instant::now();
             sim.step();
             slowest_tick = slowest_tick.max(t.elapsed().as_secs_f32() * 1000.0);
-            if k > 0 {
+            if k > 240 {
                 blows += sim.blows.len();
             }
             most = most.max(sim.bodies.len());
             if k < 12 {
-                // sideways: what is not falling
-                fastest = sim.bodies.iter().map(|b| (b.linvel * Vec3::new(1.0, 0.0, 1.0)).length()).fold(fastest, f32::max);
+                // apart: neither down nor the way the blow went
+                fastest = sim.bodies.iter().map(|b| Vec3::new(b.linvel.x, 0.0, b.linvel.z.min(0.0)).length()).fold(fastest, f32::max);
+                along = sim.bodies.iter().map(|b| b.linvel.z).fold(along, f32::max);
             }
         }
         let left = sim.world.material_counts().get(&m).copied().unwrap_or(0) as i64;
@@ -257,9 +259,10 @@ fn walls_struck_crack_each_their_own_way_and_do_not_burst() {
         };
         assert!(most >= pieces && lost > 0 && (lost as f32) < most_lost * whole as f32, "{name}: {most} pieces, {lost} of {whole} lost");
         // nothing is thrown, nothing goes on knocking, and it comes to rest
-        assert!(fastest < 1.5 && blows <= 8 && moving == 0, "{name}: {fastest} m/s sideways, {blows} hard contacts, {moving} moving");
+        assert!(fastest < 1.0 && along < 2.5, "{name}: {fastest} m/s apart, {along} m/s the way it was struck");
+        assert!(blows == 0 && moving == 0, "{name}: {blows} hard contacts, {moving} moving");
         assert_eq!(sim.counters.bodies_surfaced, 0, "{name}: pieces sank into the ground");
-        println!("{name}: {most} pieces, {lost} of {whole} cells lost ({:.1} %), fastest sideways at first {fastest:.2} m/s, {moving} still moving, {blows} hard contacts after, slowest tick {slowest_tick:.1} ms", 100.0 * lost as f32 / whole as f32);
+        println!("{name}: {most} pieces, {lost} of {whole} cells lost ({:.1} %), {fastest:.2} m/s apart and {along:.2} along at first, {moving} still moving, {blows} hard contacts after four seconds, slowest tick {slowest_tick:.1} ms", 100.0 * lost as f32 / whole as f32);
     }
 }
 

@@ -9,8 +9,6 @@ use rayon::prelude::*;
 
 /// Records that a core takes up at a time.
 const BLOCK: usize = 256;
-/// Of a list, that is.
-const SOME: usize = 64;
 /// Fewer records than this are done sooner by one alone.
 const FEW: usize = 1024;
 
@@ -45,13 +43,82 @@ impl Busy {
     }
 }
 
+/// Some records of a slab, picked out for a while.
+#[derive(Default)]
+pub(crate) struct Marks {
+    on: Vec<bool>,
+    busy: Busy,
+}
+
+impl Marks {
+    /// Mark those of the records `among` that `picks` says yes to, and no
+    /// other. Returns what it noted besides, by blocks.
+    pub(crate) fn pick<A: Sync, F: Default + Send>(&mut self, among: &Busy, a: &[A], picks: impl Fn(usize, &A, &mut F) -> bool + Sync + Send) -> Vec<F> {
+        self.clear();
+        self.on.resize(a.len(), false);
+        let found = pass(
+            Over::Busy(among),
+            &mut self.on,
+            |i, _, (block, n, noted): &mut (usize, u16, F)| {
+                *block = i / BLOCK;
+                picks(i, &a[i], noted).then(|| *n += 1)
+            },
+            |on, ()| *on = true,
+        );
+        self.busy.blocks.resize(a.len().div_ceil(BLOCK), 0);
+        self.busy.all = found.iter().map(|f| usize::from(f.1)).sum();
+        found
+            .into_iter()
+            .map(|(block, n, noted)| {
+                self.busy.blocks[block] = n;
+                noted
+            })
+            .collect()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for (on, n) in self.on.chunks_mut(BLOCK).zip(&mut self.busy.blocks) {
+            if std::mem::take(n) > 0 {
+                on.fill(false);
+            }
+        }
+        self.busy.all = 0;
+    }
+
+    #[inline]
+    pub(crate) fn has(&self, i: usize) -> bool {
+        self.on[i]
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.busy.all == 0
+    }
+}
+
 /// What a pass goes over.
 #[derive(Clone, Copy)]
 pub(crate) enum Over<'a> {
     /// The blocks with something to step. (Not all in them is.)
     Busy(&'a Busy),
-    /// The records with these numbers, each there once.
-    These(&'a [u32]),
+    /// The records with a mark, and nothing else.
+    Marked(&'a Marks),
+}
+
+impl<'a> Over<'a> {
+    fn busy(self) -> &'a Busy {
+        match self {
+            Over::Busy(busy) => busy,
+            Over::Marked(marks) => &marks.busy,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn takes(self, i: usize) -> bool {
+        match self {
+            Over::Busy(_) => true,
+            Over::Marked(marks) => marks.has(i),
+        }
+    }
 }
 
 /// `look` at records of a slab and of the one beside it, and `put` what that
@@ -70,38 +137,29 @@ where
     R: Send,
     F: Default + Send,
 {
-    match over {
-        Over::Busy(busy) => {
-            let work = |(k, (a, b)): (usize, (&mut [A], &mut [B]))| {
-                let mut noted = F::default();
-                for (i, (a, b)) in (k * BLOCK..).zip(a.iter_mut().zip(b)) {
-                    if let Some(r) = look(i, a, &mut noted) {
-                        put(a, b, r);
-                    }
+    blocks(over, a, b, |from, a, b| {
+        let mut noted = F::default();
+        for (i, (a, b)) in (from..).zip(a.iter_mut().zip(b)) {
+            if over.takes(i) {
+                if let Some(r) = look(i, a, &mut noted) {
+                    put(a, b, r);
                 }
-                noted
-            };
-            if busy.len() < FEW {
-                a.chunks_mut(BLOCK).zip(b.chunks_mut(BLOCK)).enumerate().filter(|(k, _)| busy.holds(*k)).map(work).collect()
-            } else {
-                a.par_chunks_mut(BLOCK).zip(b.par_chunks_mut(BLOCK)).enumerate().filter(|(k, _)| busy.holds(*k)).map(work).collect()
             }
         }
-        Over::These(these) => {
-            let seen = &*a;
-            let work = |some: &[u32]| {
-                let mut noted = F::default();
-                let found: Vec<_> = some.iter().filter_map(|&i| Some((i, look(i as usize, &seen[i as usize], &mut noted)?))).collect();
-                (found, noted)
-            };
-            let done: Vec<_> = if these.len() < FEW { these.chunks(SOME).map(work).collect() } else { these.par_chunks(SOME).map(work).collect() };
-            let mut out = Vec::with_capacity(done.len());
-            for (found, noted) in done {
-                found.into_iter().for_each(|(i, r)| put(&mut a[i as usize], &mut b[i as usize], r));
-                out.push(noted);
-            }
-            out
-        }
+        noted
+    })
+}
+
+/// Have `work` done on the blocks of a slab and of the one beside it that
+/// hold something to step: it gets the number of a block's first record, and
+/// has to ask [`Over::takes`] which are meant.
+pub(crate) fn blocks<A: Send, B: Send, F: Send>(over: Over, a: &mut [A], b: &mut [B], work: impl Fn(usize, &mut [A], &mut [B]) -> F + Sync + Send) -> Vec<F> {
+    let busy = over.busy();
+    let work = |(k, (a, b)): (usize, (&mut [A], &mut [B]))| work(k * BLOCK, a, b);
+    if busy.len() < FEW {
+        a.chunks_mut(BLOCK).zip(b.chunks_mut(BLOCK)).enumerate().filter(|(k, _)| busy.holds(*k)).map(work).collect()
+    } else {
+        a.par_chunks_mut(BLOCK).zip(b.par_chunks_mut(BLOCK)).enumerate().filter(|(k, _)| busy.holds(*k)).map(work).collect()
     }
 }
 
@@ -127,21 +185,16 @@ where
     A: Sync,
     F: Default + Send,
 {
-    let block = |k: usize, a: &[A]| {
+    let busy = over.busy();
+    let work = |(k, a): (usize, &[A])| {
         let mut noted = F::default();
-        (k * BLOCK..).zip(a).for_each(|(i, a)| look(i, a, &mut noted));
+        (k * BLOCK..).zip(a).filter(|(i, _)| over.takes(*i)).for_each(|(i, a)| look(i, a, &mut noted));
         noted
     };
-    let list = |some: &[u32]| {
-        let mut noted = F::default();
-        some.iter().for_each(|&i| look(i as usize, &a[i as usize], &mut noted));
-        noted
-    };
-    match over {
-        Over::Busy(busy) if busy.len() < FEW => a.chunks(BLOCK).enumerate().filter(|(k, _)| busy.holds(*k)).map(|(k, a)| block(k, a)).collect(),
-        Over::Busy(busy) => a.par_chunks(BLOCK).enumerate().filter(|(k, _)| busy.holds(*k)).map(|(k, a)| block(k, a)).collect(),
-        Over::These(these) if these.len() < FEW => these.chunks(SOME).map(list).collect(),
-        Over::These(these) => these.par_chunks(SOME).map(list).collect(),
+    if busy.len() < FEW {
+        a.chunks(BLOCK).enumerate().filter(|(k, _)| busy.holds(*k)).map(work).collect()
+    } else {
+        a.par_chunks(BLOCK).enumerate().filter(|(k, _)| busy.holds(*k)).map(work).collect()
     }
 }
 
@@ -169,14 +222,30 @@ mod tests {
                     v + 1_000_000
                 })
             };
+            let mut marks = Marks::default();
+            // (what was marked before is no longer)
+            for step in [every + 1, every] {
+                marks.pick(&busy, &row, |i, _, (): &mut ()| (i as u32).is_multiple_of(step) && (i as u32).is_multiple_of(every));
+            }
+            assert_eq!((marks.busy.len(), marks.is_empty()), (due.len(), false));
             let want: Vec<u32> = (0..len).map(|i| if i.is_multiple_of(every) { i + 1_000_000 } else { i }).collect();
-            for over in [Over::Busy(&busy), Over::These(&due)] {
+            for over in [Over::Busy(&busy), Over::Marked(&marks)] {
                 let mut now = row.clone();
                 let noted: Vec<u32> = pass(over, &mut now, look, |v, r| *v = r).into_iter().flatten().collect();
                 assert_eq!(noted, due);
                 assert_eq!(now, want);
             }
-            for over in [Over::Busy(&busy), Over::These(&due)] {
+            let some = pass(
+                Over::Marked(&marks),
+                &mut row.clone(),
+                |_, _, n: &mut u32| -> Option<()> {
+                    *n += 1;
+                    None
+                },
+                |_, ()| (),
+            );
+            assert_eq!(some.iter().sum::<u32>(), due.len() as u32, "only what is marked is looked at");
+            for over in [Over::Busy(&busy), Over::Marked(&marks)] {
                 let found = find(over, &row, |i, _, out: &mut Vec<u32>| out.extend((i as u32).is_multiple_of(every).then_some(i as u32)));
                 assert_eq!(found.concat(), due);
             }

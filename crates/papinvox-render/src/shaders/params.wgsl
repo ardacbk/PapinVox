@@ -44,7 +44,7 @@ struct Params {
     key_light: vec4<f32>,   // rgb = key light (sun or moon, along sun_dir), w = night (0 day .. 1 night)
     sky_sun: vec4<f32>,     // xyz = the sun's own direction, w = cloud cover 0..1
     lights: vec4<i32>,      // light grid cells along xyz, w = light count
-    lights_f: vec4<f32>,    // x = light grid cell (cells), y = how deep under water the eye is (cells; 0: it is not), z = free, w = rain 0..1
+    lights_f: vec4<f32>,    // x = light grid cell (cells), y = how deep under water the eye is (cells; 0: it is not), z = light of a bolt 0..1, w = rain 0..1
     cloud_frame: vec4<f32>, // xyz = the grid's corner in the clouds' drifting frame (m)
     cloud_map: vec4<i32>,   // xy = low corner of the map of the clouds' shadow (cloud voxels along x and z), zw = free
     snow: vec4<f32>,
@@ -54,7 +54,7 @@ struct Params {
     lights_o: vec4<f32>,    // xyz = low corner of the light grid (cells), w = 1 glass + 2 polished things about
     work: vec4<i32>,        // the daylight's turn: x = 0..31, y = 1 to look for walls again
     lod_head: vec4<i32>,    // x = coarse levels drawn, y = 1 when level 0 is the near window (near_data), z = what the kept densities go by
-    lod_f: vec4<f32>,       // x = pixels per cell at hand-over, y = free, z = TAA detail scale
+    lod_f: vec4<f32>,       // x = pixels per cell at hand-over, yw = how far the wind has carried the eddies of flames (m), z = TAA detail scale
     lod: array<vec4<i32>, 24>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
 };
 
@@ -79,3 +79,6 @@ const K_SPARK: u32 = 9u;
 const K_SMOKE: u32 = 10u;
 const K_STEAM: u32 = 11u;
 const K_PARCEL: u32 = 12u;
+const K_DUST: u32 = 13u;
+const K_BOLT: u32 = 14u;
+const K_GAUGE: u32 = 15u;

@@ -53,13 +53,15 @@ cargo run --release -p papinvox-app --example glass_hall     # torches, stained 
 
 ## Starting, measuring and the rest of a program
 
-`args::Args` reads a command line (`has`, `value`, `parse`, with an error
-that names the flag) and `args::refuse` ends the program with it.
+`args::Args` reads a command line (`has`, `value`, `parse`, with an
+error that names the flag) and `args::refuse` ends the program with it.
 `run_loading(config, make)` opens the window at once and makes the world
-behind the loading screen. `Engine::open(params)` takes a landscape from
-the land cache or generates it; `Engine::with_chunks` holds a world built
-in code. `Config::keep_scale` holds the display scale the command line
-asked for against the one in the settings file.
+behind the loading screen, and the shaders beside it. Register materials
+in `Game::register`, which is called first: the shaders are compiled for
+the materials there are. `Engine::open(params)` takes a landscape from
+the land cache or generates it; `Engine::with_chunks` holds a world
+built in code. `Config::keep_scale` holds the display scale the command
+line asked for against the one in the settings file.
 
 `measure::benchmark` plays the stretches of `papinvox-demo --bench` in a
 game's own world, and `Offscreen::measure` times any stretch of play.
@@ -110,6 +112,20 @@ hands out, which are held in the build slot of the row
 (`Engine::offers`, `Engine::under_build`). The choice outlives loading a
 save. While the build tool is in hand, keys it captures (such as R) go to
 it before any binding.
+
+## Disasters
+
+`Command::Strain { on: true }` makes what is built carry its loads; set it
+once, before or after building. `Command::Nature(event)` sets something off
+(`nature::Event`), and `Event::Calm` ends all of it. Both are commands like an
+edit, so they are in replays and saves. `Sim::nature` answers what a game may
+want to show: `air` (the wind at a place), `rain`, `shake`, `vortices`,
+`snowfall`. `Sim::strain` has `standing` (each structure with its mass, period
+and highest load) and `strained` (the face nearest to its limit), and
+`Engine::show_loads` draws them. Register a material of your own with
+`MaterialDef::standing` if none of the strengths that follow from its density
+and the way it breaks fits it. The engine brings the sky, the rain, the
+sounds, the sway of the view and the push of the wind on the player.
 
 ## Gathering and spending
 

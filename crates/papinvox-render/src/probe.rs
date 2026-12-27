@@ -80,7 +80,7 @@ fn run_probe(
         wgpu::ShaderStages::COMPUTE,
         &[PARAMS, INDEX, POOL, PALETTE, RAYS, PROBED, BODIES, LEVELS, NEAR_LAND, LOOK_NOISE, LOOK_SAMPLER],
     );
-    let pipe = compute_pipeline(device, &slots.pipeline_layout(device, &[]), &module, entry);
+    let pipe = compute_pipeline(device, &slots.pipeline_layout(device, &[]), &module, entry, None);
     let init = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
     let st = wgpu::BufferUsages::STORAGE;
     let pbuf = init("params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM);

@@ -3,6 +3,8 @@
 //! The core update never touches the window. Commands are ordered by
 //! (tick, seq) and can come from a file (replay) or live input.
 
+mod disaster;
+mod heap;
 mod work;
 pub use work::{Coming, WORK_SHARE};
 
@@ -82,7 +84,8 @@ pub enum Command {
     },
     /// A blow of `energy` J at the point `at` (global cells) going along
     /// `dir`: it breaks the body or the land there the way a collision
-    /// that hard would (see [`crate::impact`]).
+    /// that hard would (see [`crate::impact`]), and pushes the body, or
+    /// what it parts from the land, as a hammer of 10 kg does.
     Strike {
         at: Vec3,
         dir: Vec3,
@@ -240,6 +243,12 @@ pub enum Command {
     Underway {
         until: u64,
     },
+    /// Nature does something (see [`crate::nature`]).
+    Nature(crate::nature::Event),
+    /// From now on loads break what is built, or not (see [`crate::strain`]).
+    Strain {
+        on: bool,
+    },
     /// The player is around `at` (global cells): the land past the
     /// generated box is loaded around it (see [`crate::stream`]).
     Focus {
@@ -274,6 +283,8 @@ enum Parting {
     Loose,
     Pushed,
     Broken,
+    /// The two sides of the cut touch: it was a crack before.
+    Shut,
 }
 
 /// What the player does to a body this tick (applied with the bodies in sync).
@@ -357,6 +368,10 @@ pub struct Counters {
     /// The time of all ticks (µs), and of that edits, support, water, bodies
     /// and land.
     pub spent_us: [u64; 6],
+    /// What the solver took to move the bodies in the last tick that had
+    /// some, µs, and in all ticks together. The host does not wait for it.
+    pub solver_us: u64,
+    pub solved_us: u64,
     /// Support searches still running at the end of a tick: most at once,
     /// and the longest one in ticks.
     pub max_support_pending: u64,
@@ -397,6 +412,10 @@ pub(crate) fn publish_delay(cells: u64) -> u64 {
     PUBLISH_DELAY + cells / 1_000_000
 }
 
+/// Something big that loses cells on its way out of the land is parted anew on
+/// another thread so many times at most; then it has to go as it is.
+pub(crate) const PARTED_MOST: usize = 2;
+
 /// A search as a checkpoint keeps it.
 pub struct SupportRecord {
     pub(crate) seeds: Vec<(IVec3, crate::bits::Bits)>,
@@ -408,7 +427,9 @@ pub struct SupportRecord {
     /// The tick at whose search turn they leave it at the earliest.
     pub publish_at: u64,
     /// What has changed since in the land it goes by, in order.
-    pub since: Vec<crate::world::CellRun>,
+    pub(crate) since: Vec<crate::world::Swap>,
+    /// How many of them were known each time its parts were parted anew.
+    pub parted: Vec<u32>,
     /// The work whose changes it goes through first, or that still goes on.
     pub(crate) work: Option<crate::support::WorkRecord>,
 }
@@ -433,11 +454,13 @@ pub struct Sim {
     pub bodies: Vec<crate::body::VoxelBody>,
     pub(crate) next_body: u64,
     /// Rapier side of the bodies (transient runtime data).
-    pub rigid: crate::physics::Physics,
+    pub rigid: crate::crew::Lent<crate::physics::Physics>,
+    /// The tick that has begun and whose bodies the solver has.
+    open: Option<Open>,
     /// Volumetric water. Its part of a tick may still be under way after
     /// [`Sim::step`]: what asks for it waits then. A frame finds in
     /// [`Sim::sight`] what it needs.
-    pub water: crate::water::Worked,
+    pub water: crate::crew::Lent<crate::water::Water>,
     /// The water as the cells of the world show it now. Not state.
     pub sight: crate::water::Sight,
     /// Where the water is looked at from (see [`Sim::watch`]).
@@ -464,8 +487,11 @@ pub struct Sim {
     pushes: Vec<Nudge>,
     /// The land changed after the joints were last seen to.
     land_changed: bool,
-    /// This tick's [`Command::Strike`]s: where, which way, energy.
-    strikes: Vec<(Vec3, Vec3, f32)>,
+    /// This tick's [`Command::Strike`]s, and what breaks like that by itself:
+    /// where, which way, energy, and the push of what strikes there, N s.
+    strikes: Vec<(Vec3, Vec3, f32, f32)>,
+    /// The pushes of late ones that the land took.
+    pub(crate) knocks: Vec<Knock>,
     /// The latest tiny parts that crumbled away (for the effects).
     pub crumbs: Vec<Crumb>,
     /// Successful transfers in the last tick, for visual feedback.
@@ -509,6 +535,18 @@ pub struct Sim {
     /// The land past the generated box, loaded around the player (see
     /// [`Sim::set_terrain`]); None keeps the world to its own chunks.
     pub stream: Option<crate::stream::Stream>,
+    /// The wind, the quakes and all else that goes on by itself.
+    pub nature: crate::nature::Nature,
+    /// How what is built bears its loads.
+    pub strain: crate::strain::Strain,
+    /// Big parts being cut out of the land, oldest first.
+    loosening: Vec<disaster::Loosening>,
+    /// Clods of a slide on their way back into the ground.
+    heaping: Option<heap::Heaping>,
+    /// What the wind sees of a revision of a body, m² along each of its axes.
+    silhouettes: crate::fasthash::FastMap<u64, (u64, Vec3)>,
+    /// The bodies were shaken in the last tick.
+    shaken: bool,
 }
 
 /// A tiny part that crumbled away instead of becoming a body.
@@ -544,6 +582,10 @@ pub(crate) fn crumbles(count: usize, materials: impl Iterator<Item = MaterialId>
 /// tick and taken out of the world in the next.
 pub const PUBLISH_AT_ONCE_CELLS: u64 = 50_000;
 
+/// What an edit of more cells than this leaves loose is a question for the
+/// other thread from the start.
+const GONE_THROUGH: usize = 1_000_000;
+
 /// What a tick can be kept waiting for (see [`Sim::waits_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
@@ -555,6 +597,15 @@ pub enum Wait {
     Search,
     /// The bodies made of what was found loose.
     Parts,
+    /// How the loads on what is built are borne.
+    Strain,
+    /// The solver, that moves the bodies.
+    Bodies,
+}
+
+impl Wait {
+    /// How many there are.
+    pub const COUNT: usize = 6;
 }
 
 /// What became of a command.
@@ -590,6 +641,8 @@ struct TickWork {
     changes: Vec<ChangeSet>,
     /// Oars pulled this tick: body, throttle, turn, brake.
     oars: Vec<(u64, i8, i8, bool)>,
+    /// What it took before `start`, µs.
+    before: u64,
     start: std::time::Instant,
     lap: std::time::Instant,
     /// Microseconds per [`Part`].
@@ -599,7 +652,7 @@ struct TickWork {
 impl TickWork {
     fn new() -> Self {
         let now = std::time::Instant::now();
-        Self { changes: vec![], oars: vec![], start: now, lap: now, us: [0; 5] }
+        Self { changes: vec![], oars: vec![], before: 0, start: now, lap: now, us: [0; 5] }
     }
 
     /// The time since the last lap went to `part`.
@@ -607,7 +660,34 @@ impl TickWork {
         self.us[part as usize] += self.lap.elapsed().as_micros() as u64;
         self.lap = std::time::Instant::now();
     }
+
+    /// Others have their turn now, for whom the host does not wait.
+    fn rest(&mut self) {
+        self.before = self.spent();
+        self.start = std::time::Instant::now();
+    }
+
+    fn resume(&mut self) {
+        self.start = std::time::Instant::now();
+        self.lap = self.start;
+    }
+
+    /// The host's time so far, µs.
+    fn spent(&self) -> u64 {
+        self.before + self.start.elapsed().as_micros() as u64
+    }
 }
+
+/// A tick half way through.
+struct Open {
+    work: TickWork,
+    /// The solver has the bodies: what they are to who walks among them.
+    away: Option<crate::physics::Shells>,
+}
+
+/// Who walks within this of the eye meets the bodies while the solver has
+/// them, cells.
+const SHELLS_REACH: f32 = 30.0 / crate::VOXEL_M;
 
 /// How far round its spout water is poured or drawn, cells.
 const POUR_REACH: IVec3 = IVec3::splat(20 * crate::RES);
@@ -730,7 +810,7 @@ impl UndoRecord {
     /// The edit's own record of its changes is kept as it is, the smaller if
     /// it has two.
     fn new(cs: &ChangeSet) -> Self {
-        let runs = Self::Runs(cs.runs.clone());
+        let runs = Self::Runs(cs.runs());
         cs.swaps.clone().map(Self::Bricks).filter(|swaps| swaps.bytes() < runs.bytes()).unwrap_or(runs)
     }
 
@@ -769,6 +849,198 @@ impl UndoRecord {
 /// Damage to do to a body: which one, where (global cells), how much and
 /// the seed of its cracks.
 type Cut = (u64, Vec3, crate::impact::Damage, u32);
+
+/// Some cells broken off together: where, how they fly, and what they are.
+struct Chip {
+    at: Vec3,
+    vel: Vec3,
+    material: MaterialId,
+    cells: u32,
+}
+
+/// Sample actual cut faces in storage order, including the ends of long
+/// objects. Cosmetic events never count as detached bodies.
+fn chips_of(cells: &[(IVec3, MaterialId)], pose: impl Fn(Vec3) -> (Vec3, Vec3)) -> Vec<Chip> {
+    let batches = cells.chunks(cells.len().div_ceil(12).max(1));
+    let chip = |batch: &[(IVec3, MaterialId)]| {
+        let (p, material) = batch[batch.len() / 2];
+        let (at, vel) = pose(p.as_vec3() + Vec3::splat(0.5));
+        Chip { at, vel: vel + Vec3::Y * (1.15 / crate::VOXEL_M), material, cells: batch.len() as u32 }
+    };
+    batches.map(chip).collect()
+}
+
+/// What strikes a blow weighs, kg: a heavy hammer.
+const STRIKER_KG: f32 = 10.0;
+/// It drives nothing before it faster than this, m/s: what there is more of
+/// the blow goes into breaking.
+const DRIVES_MS: f32 = 2.0;
+/// It pushes so much of a piece that the cracks part from the land, metres to
+/// each side of where that is nearest: a brick goes out of the wall straight,
+/// and a wall above it is pushed at its foot.
+const PUSHES_M: f32 = 0.2;
+/// The land hands the push of a blow on to what that parts from it, if this
+/// comes off within so many ticks (it takes some to find a large piece).
+const HANDED_ON: u64 = 2 * TICK_HZ as u64;
+
+/// The push of a blow that the land took.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Knock {
+    pub tick: u64,
+    pub at: Vec3,
+    pub dir: Vec3,
+    /// What is left of it, N s.
+    pub push: f32,
+}
+
+/// What a blow does, worked out ahead.
+struct Dent {
+    /// The body it fell on.
+    on: Option<u64>,
+    cuts: smallvec::SmallVec<[Cut; 2]>,
+    /// What it breaks out of the land, and how the chips fly, cells/s.
+    cells: Vec<(IVec3, MaterialId)>,
+    away: Vec3,
+    /// The energy the breaking leaves, J, and of a body that struck where on
+    /// it and which way, in its frame.
+    left: f32,
+    face: Vec3,
+    axis: Vec3,
+    blow: crate::impact::Blow,
+}
+
+/// The world as the blows of a tick find it.
+#[derive(Clone, Copy)]
+struct Struck<'a> {
+    world: &'a World,
+    bodies: &'a [crate::body::VoxelBody],
+    tick: u64,
+}
+
+impl Struck<'_> {
+    fn seed(&self, of: i32, k: i32) -> u32 {
+        crate::rng::hash2(crate::rng::hash2(self.tick as u32, of, k), (self.tick >> 32) as i32, 0x1b0e)
+    }
+
+    /// [`Command::Strike`] `k` of this tick: it breaks the land where it falls
+    /// on that, or the body there.
+    fn strike(&self, k: i32, at: Vec3, dir: Vec3, energy: f32) -> Option<Dent> {
+        use crate::impact::{Blow, Damage};
+        let r = crate::RES;
+        let dir = dir.try_normalize().unwrap_or(Vec3::NEG_Y);
+        let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, k, 0x57a1), (self.tick >> 32) as i32, 0x1b0e);
+        // the body there, else the land
+        let body = self.bodies.iter().filter(|b| b.fall.is_none()).find_map(|b| {
+            let (lo, hi) = b.world_aabb();
+            (at.cmpge(lo - r as f32).all() && at.cmple(hi + r as f32).all()).then(|| b.material_near(at, r)).flatten().map(|m| (b.id, m))
+        });
+        let material = body.map(|b| b.1).or_else(|| self.land_near(at, r))?;
+        let d = Damage::of(energy, material, dir);
+        let centre = at + dir * (d.crush * 0.4);
+        let cells = if body.is_some() || d.is_none() { vec![] } else { self.land_breaks(centre, &d, seed) };
+        Some(Dent {
+            on: body.map(|b| b.0),
+            cuts: body.filter(|_| !d.is_none()).map(|(id, _)| (id, centre, d, seed)).into_iter().collect(),
+            blow: Blow { at, energy, material, broken: cells.len() as u32 },
+            cells,
+            away: -dir * (2.0 / crate::VOXEL_M),
+            left: 0.0,
+            face: Vec3::ZERO,
+            axis: Vec3::ZERO,
+        })
+    }
+
+    /// What collision `k` of this tick breaks.
+    fn collision(&self, k: i32, collision: &crate::physics::Collision) -> Option<Dent> {
+        use crate::impact::{local_work, shares, spent, Blow, Damage};
+        let r = crate::RES;
+        let mut hit = collision.hit;
+        let body = |id: u64| self.bodies.binary_search_by_key(&id, |b| b.id).ok().map(|i| &self.bodies[i]).filter(|b| b.fall.is_none());
+        let own = body(hit.body)?;
+        let (face, axis, ma) = collision.on_body(own)?;
+        let mut opposite = (hit.point, -hit.normal);
+        let mb = match hit.other {
+            Some(o) => {
+                let (point, axis, m) = collision.on_body(body(o)?)?;
+                opposite = (point, axis);
+                m
+            }
+            // the nearest solid cell on the terrain's side of the contact
+            None => {
+                let near = |p| self.land_near(p - hit.normal * (0.5 * r as f32), r);
+                near(hit.point).or_else(|| {
+                    hit.point = collision.land_point();
+                    near(hit.point)
+                })?
+            }
+        };
+        let (sa, sb) = shares(ma, mb);
+        let seed = self.seed(hit.body as i32, k);
+        let contact = |m, share, axis| Damage::of(local_work(hit.energy * share, m, hit.spread), m, axis);
+        // The two fronts enter opposite sides of the contact.
+        let (da, db) = (contact(ma, sa, axis), contact(mb, sb, opposite.1));
+        let mut out = Dent {
+            on: None,
+            cuts: Default::default(),
+            cells: vec![],
+            away: hit.normal * (0.3 * hit.speed / crate::VOXEL_M),
+            left: hit.energy,
+            face,
+            axis,
+            blow: Blow { at: hit.point, energy: hit.energy, material: mb, broken: 0 },
+        };
+        if !da.is_none() {
+            out.cuts.push((hit.body, face + axis * (da.crush * 0.4), da, seed));
+        }
+        match hit.other {
+            Some(o) if !db.is_none() => out.cuts.push((o, opposite.0 + opposite.1 * (db.crush * 0.4), db, seed ^ 0x9E37)),
+            None if !db.is_none() => {
+                let centre = hit.point - hit.normal * (db.crush * 0.4);
+                out.cells = self.land_breaks(centre, &db, seed ^ 0x9E37);
+                let reach = (db.crush + 0.5) * (db.crush + 0.5);
+                let crushed: Vec<_> = out.cells.iter().copied().filter(|c| (c.0.as_vec3() + 0.5 - centre).length_squared() <= reach).collect();
+                let mut work = spent(&crushed);
+                if work < hit.energy * sb {
+                    let loaded = collision.loaded_cells(own, self.world);
+                    work += db.spall(self.world, &loaded, collision.hit.point, hit.energy * sb - work, &mut out.cells);
+                }
+                out.left = (hit.energy - work).max(0.);
+            }
+            _ => {}
+        }
+        Some(out)
+    }
+
+    /// The material of the solid cell of the land nearest to `at` (global
+    /// cells), looking `reach` cells each way.
+    fn land_near(&self, at: Vec3, reach: i32) -> Option<MaterialId> {
+        use crate::world::BRICK;
+        let c = at.floor().as_ivec3();
+        let (lo, hi) = ((c - reach).div_euclid(IVec3::splat(BRICK)), (c + reach).div_euclid(IVec3::splat(BRICK)));
+        let mut best: Option<(i32, [i32; 3], MaterialId)> = None;
+        for b in (lo.z..=hi.z).flat_map(|z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z)))) {
+            let Some(brick) = self.world.brick(b) else { continue };
+            for (z, row) in (0..).zip(brick.bits_where(&crate::material::blocks_ray)) {
+                let mut row = row;
+                while row != 0 {
+                    let i = row.trailing_zeros() as i32;
+                    row &= row - 1;
+                    let d = b * BRICK + IVec3::new(i % BRICK, i / BRICK, z) - c;
+                    let key = (d.length_squared(), [d.z, d.y, d.x]);
+                    if d.abs().max_element() <= reach && best.is_none_or(|b| key < (b.0, b.1)) {
+                        best = Some((key.0, key.1, brick.get((i + z * BRICK * BRICK) as usize)));
+                    }
+                }
+            }
+        }
+        best.map(|b| b.2)
+    }
+
+    /// What a blow of damage `d` round `centre` breaks out of the land.
+    fn land_breaks(&self, centre: Vec3, d: &crate::impact::Damage, seed: u32) -> Vec<(IVec3, MaterialId)> {
+        crate::impact::broken_cells(crate::impact::Land::new(self.world), centre, d, seed, IVec3::MIN / 2, IVec3::MAX / 2)
+    }
+}
 
 impl Sim {
     /// A launch needs empty space or water and a solid payload.
@@ -812,7 +1084,7 @@ impl Sim {
     pub(crate) fn resume(world: World, water: crate::water::Water, mut fire: crate::fire::Fire) -> Self {
         fire.meet(&world, &world.chunk_coords().collect::<Vec<_>>());
         Self {
-            water: crate::water::Worked::new(water),
+            water: crate::crew::Lent::new(water),
             sight: Default::default(),
             eye: None,
             world,
@@ -823,7 +1095,8 @@ impl Sim {
             counters: Counters::default(),
             bodies: vec![],
             next_body: 1,
-            rigid: crate::physics::Physics::new(),
+            rigid: crate::crew::Lent::new(crate::physics::Physics::new()),
+            open: None,
             water_forces: vec![],
             physics: true,
             support_on_place: false,
@@ -835,6 +1108,7 @@ impl Sim {
             pushes: vec![],
             land_changed: true,
             strikes: vec![],
+            knocks: vec![],
             crumbs: vec![],
             pumped: vec![],
             strokes: vec![],
@@ -853,12 +1127,28 @@ impl Sim {
             snapped: vec![],
             fire,
             stream: None,
+            nature: Default::default(),
+            strain: Default::default(),
+            loosening: vec![],
+            heaping: None,
+            silhouettes: Default::default(),
+            shaken: false,
         }
+    }
+
+    /// Has the tick not come yet that carries out the command with this id?
+    pub fn awaits(&self, op_id: u64) -> bool {
+        self.queue.iter().any(|c| c.cmd.op_id() == Some(op_id))
+    }
+
+    /// The tick that a command given now belongs to.
+    pub fn next_tick(&self) -> u64 {
+        self.tick + u64::from(self.open.is_some())
     }
 
     /// Schedule a live command for the next tick.
     pub fn submit(&mut self, cmd: Command) {
-        let tc = TimedCommand { tick: self.tick, seq: self.next_seq, cmd };
+        let tc = TimedCommand { tick: self.next_tick(), seq: self.next_seq, cmd };
         self.next_seq += 1;
         self.queue.push(tc);
     }
@@ -881,9 +1171,12 @@ impl Sim {
         self.waits_for().is_none()
     }
 
-    /// The work on other threads that the next tick cannot do without and
-    /// that is not back yet.
+    /// The work on other threads that the next tick, or the rest of the one
+    /// that has begun, cannot do without and that is not back yet.
     pub fn waits_for(&mut self) -> Option<Wait> {
+        if self.begun() {
+            return (!self.rigid.back()).then_some(Wait::Bodies);
+        }
         if !self.water.back() {
             return Some(Wait::Water);
         }
@@ -897,16 +1190,54 @@ impl Sim {
         flight.settle();
         let mut searches = flight.landed.iter_mut().chain(&mut self.searches);
         let built = searches.all(|s| s.ready.as_mut().is_none_or(|r| r.at > self.tick || r.built()));
-        (!built).then_some(Wait::Parts)
+        if !(built && self.loosening.iter_mut().all(|l| l.ready(self.tick)) && self.heaping.as_mut().is_none_or(|h| h.ready(self.tick))) {
+            return Some(Wait::Parts);
+        }
+        self.strain.waits(self.tick).then_some(Wait::Strain)
     }
 
     /// Run one fixed tick: apply every command due at or before this tick in
     /// (tick, seq) order. Returns changed bricks for consumers.
     pub fn step(&mut self) -> Vec<ChangeSet> {
+        self.begin();
+        self.finish()
+    }
+
+    /// The first half of a tick, up to where the solver takes the bodies. It
+    /// moves them on threads of its own, and the host can draw a frame
+    /// meanwhile, however long it takes: until [`Sim::finish`] everything is
+    /// where the tick before left it. What a tick comes to is the same.
+    pub fn begin(&mut self) {
+        assert!(!self.begun(), "the tick before is not over");
         let mut w = TickWork::new();
         self.water.wait();
         w.lap(Part::Water);
-        crate::crew::tick(|| self.tick(w))
+        self.open = Some(crate::crew::tick(|| self.first_half(w)));
+        // (what is asked for from here on is for the next one)
+        self.next_seq = 0;
+    }
+
+    /// What has changed so far in the tick that has begun.
+    pub fn changes(&self) -> &[ChangeSet] {
+        self.open.as_ref().map_or(&[], |o| &o.work.changes)
+    }
+
+    /// Has a tick begun that is not finished?
+    pub fn begun(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// The rest of the tick that has begun: the bodies are where the solver
+    /// moved them, and break what they hit. Waits for the solver if it still
+    /// has them ([`Sim::waits_for`]). Returns what changed in the whole tick.
+    pub fn finish(&mut self) -> Vec<ChangeSet> {
+        let Some(Open { mut work, away }) = self.open.take() else { return vec![] };
+        work.resume();
+        self.rigid.wait();
+        work.lap(Part::Rigid);
+        // (nobody else has the shapes any more, that may be cut now)
+        let moved = away.map(drop).is_some();
+        crate::crew::tick(|| self.second_half(work, moved))
     }
 
     /// Look at the water from `eye` (cells): [`Sim::sight`] has its surface
@@ -920,7 +1251,7 @@ impl Sim {
         }
     }
 
-    fn tick(&mut self, mut w: TickWork) -> Vec<ChangeSet> {
+    fn first_half(&mut self, mut w: TickWork) -> Open {
         let shown = self.water.arrive(&mut self.world, &mut self.sight);
         if shown.cells_changed > 0 {
             w.changes.push(shown);
@@ -948,27 +1279,48 @@ impl Sim {
         self.stream_tick();
         w.lap(Part::Stream);
         self.support_phase(&mut w);
-        // fire spreads and burns out at 10 Hz; what burns away may leave
-        // parts unsupported
-        if !self.fire.is_empty() && self.tick.is_multiple_of(crate::fire::EVERY_TICKS) {
-            let cs = self.fire.step(&mut self.world, self.tick);
+        // fire spreads and burns out; what burns away may leave parts
+        // unsupported
+        if !self.fire.is_empty() {
+            let (nature, tick) = (&self.nature, self.tick);
+            let wind = |at: Vec3| nature.air(at, tick).wind;
+            let weather = crate::fire::Weather { wind: (!nature.still()).then_some(&wind), rain: nature.rain() };
+            let cs = self.fire.turn(&mut self.world, tick, &weather);
             self.changed(cs, &mut w);
         }
-        self.matter_phase(&mut w);
+        self.nature_phase(&mut w);
+        let away = self.send_bodies(&w);
+        w.lap(Part::Rigid);
+        w.rest();
+        Open { work: w, away }
+    }
+
+    /// `moved`: the solver had the bodies.
+    fn second_half(&mut self, mut w: TickWork, moved: bool) -> Vec<ChangeSet> {
+        self.matter_phase(moved, &mut w);
+        self.note_changes(&w);
         // the water is last: it has its turn while the host goes on
-        self.water.send(crate::water::Scene { land: self.world.snapshot(), bodies: self.bodies.clone(), tick: self.tick, eye: self.eye });
+        let scene = crate::water::Scene { land: self.world.snapshot(), bodies: self.bodies.clone(), tick: self.tick, eye: self.eye };
+        self.water.lend(crate::crew::pour, move |water| {
+            water.turn(&scene);
+            // (the land and the bodies are the simulation's alone again)
+            drop(scene);
+        });
         w.lap(Part::Water);
         let c = &mut self.counters;
         for (max, us) in [&mut c.max_stream_us, &mut c.max_edit_us, &mut c.max_support_us, &mut c.max_water_us, &mut c.max_rigid_us].into_iter().zip(w.us) {
             *max = us.max(*max);
         }
-        let all = w.start.elapsed().as_micros() as u64;
+        let all = w.spent();
         c.max_tick_us = c.max_tick_us.max(all);
         let [land, edits, support, water, bodies] = w.us;
         c.spent_us.iter_mut().zip([all, edits, support, water, bodies, land]).for_each(|(sum, us)| *sum += us);
+        if moved {
+            c.solver_us = self.rigid.stats.last_step_us;
+            c.solved_us += c.solver_us;
+        }
         c.ticks += 1;
         self.tick += 1;
-        self.next_seq = 0;
         w.changes
     }
 
@@ -984,6 +1336,8 @@ impl Sim {
         self.blows.clear();
         self.snapped.clear();
         self.fire.steam.clear();
+        self.fire.brands.clear();
+        self.nature.flashes.clear();
     }
 
     /// Every change to the world's cells goes through here: what it leaves
@@ -1031,7 +1385,7 @@ impl Sim {
                 if !(at.is_finite() && dir.is_finite() && energy.is_finite()) {
                     return Outcome::Rejected;
                 }
-                self.strikes.push((*at, *dir, *energy));
+                self.strikes.push((*at, *dir, *energy, (2.0 * STRIKER_KG * energy.max(0.0)).sqrt()));
             }
             Command::Join { kind, a, b, length, axis, strength } => {
                 let kind = crate::joint::JointKind::from_u8(*kind);
@@ -1082,6 +1436,8 @@ impl Sim {
                 w.lap(Part::Water);
                 return Outcome::done(sprayed);
             }
+            Command::Nature(event) => return self.nature_event(event, w),
+            Command::Strain { on } => self.strain.turn(*on),
             Command::Underway { until } => self.underway = self.underway.max((*until).min(self.tick + work::MAX_WORK)),
             Command::Focus { at } => {
                 self.set_focus(*at);
@@ -1360,10 +1716,10 @@ impl Sim {
         w.lap(Part::Support);
     }
 
-    /// The bodies move, in the water as it was left by its last step; then
-    /// their hard contacts and this tick's strikes break things.
-    fn matter_phase(&mut self, w: &mut TickWork) {
-        let edited = |changes: &[ChangeSet]| changes.iter().any(|cs| !cs.runs.is_empty());
+    /// Everything that acts on the bodies in this tick, and off they go to
+    /// the solver. None if there are none.
+    fn send_bodies(&mut self, w: &TickWork) -> Option<crate::physics::Shells> {
+        let edited = |changes: &[ChangeSet]| changes.iter().any(ChangeSet::tells_cells);
         self.tend_joints(self.land_changed || edited(&w.changes));
         if !self.bodies.is_empty() || !w.changes.is_empty() {
             self.rigid.sync(&self.world, &w.changes, &self.bodies);
@@ -1380,15 +1736,47 @@ impl Sim {
             }
         }
         self.pushes.clear();
+        if self.bodies.is_empty() {
+            return None;
+        }
+        self.water_forces = self.rigid.apply_water(&self.water, &self.bodies);
+        for &(id, throttle, turn, brake) in &w.oars {
+            if let Ok(i) = self.bodies.binary_search_by_key(&id, |b| b.id) {
+                self.rigid.row(&self.bodies[i], self.water_forces[i].fraction, throttle, turn, brake);
+            }
+        }
+        self.splash();
+        self.stir_bodies();
+        let falling: Vec<_> = self.bodies.iter().filter_map(|b| b.fall.filter(|f| f.falling()).map(|f| (b.id, f.stump, self.tick - f.since))).collect();
+        // (what falls through a crown looks at its cells)
+        let land = (!falling.is_empty() || !self.nature.flowing.is_empty()).then(|| self.world.snapshot());
+        let shells = self.rigid.shells(self.eye, SHELLS_REACH);
+        self.rigid.heed = self.strain.heeds(&self.bodies, |id| self.nature.flowing.iter().any(|c| c.id == id));
+        self.rigid.frail = if self.shaken { self.strain.frail(&self.bodies) } else { vec![] };
+        self.rigid.clock = self.tick;
+        self.rigid.lend(crate::crew::have_solved, move |rigid| {
+            rigid.step_falling(land.as_ref(), &falling);
+            // (the land is the simulation's alone again)
+            drop(land);
+        });
+        Some(shells)
+    }
+
+    /// The bodies have moved, in the water as it was left by its last step;
+    /// now their hard contacts and this tick's strikes break things.
+    fn matter_phase(&mut self, moved: bool, w: &mut TickWork) {
+        let edited = |changes: &[ChangeSet]| changes.iter().any(ChangeSet::tells_cells);
         let done = w.changes.len();
-        let blows = self.move_bodies(&w.oars);
+        let blows = if moved { self.take_bodies() } else { vec![] };
         w.lap(Part::Rigid);
         self.quench(w);
         w.lap(Part::Water);
+        let snaps = if moved { self.break_loose() } else { false };
         let struck = !blows.is_empty() || !self.strikes.is_empty();
         if struck {
             self.break_on_impact(&blows, w);
         }
+        let struck = struck || snaps;
         // the pieces and the dents are there for the next step
         self.land_changed = edited(&w.changes[done..]);
         if struck || self.land_changed {
@@ -1396,6 +1784,20 @@ impl Sim {
             self.fire.note(&w.changes[done..]);
         }
         w.lap(Part::Rigid);
+    }
+
+    /// What has come loose cracks where its contacts ask too much of it.
+    fn break_loose(&mut self) -> bool {
+        self.strain.feel(self.tick, &self.world, &self.bodies, self.rigid.take_jolts());
+        let snaps = self.strain.snaps(self.tick);
+        for s in &snaps {
+            self.strikes.extend(s.strikes(&self.bodies).map(|(at, dir, energy)| (at, dir, energy, 0.0)));
+            self.blows.extend(s.heard(&self.bodies));
+            self.cut_bodies(|b| if s.ids.contains(&b.id) { s.cut(b) } else { vec![] }, if s.shut { Parting::Shut } else { Parting::Loose });
+            s.set_free(&mut self.bodies);
+        }
+        self.strain.look_into(self.tick, &self.bodies);
+        !snaps.is_empty()
     }
 
     /// Water puts out what burns where it gets to.
@@ -1410,25 +1812,8 @@ impl Sim {
         self.fire.cool_bodies(&self.world, wet, &mut self.bodies, &hits, self.tick);
     }
 
-    /// One step of the bodies in their water; returns their hard contacts.
-    fn move_bodies(&mut self, oars: &[(u64, i8, i8, bool)]) -> Vec<crate::physics::Collision> {
-        if self.bodies.is_empty() {
-            return vec![];
-        }
-        self.water_forces = self.rigid.apply_water(&self.water, &self.bodies);
-        for &(id, throttle, turn, brake) in oars {
-            if let Ok(i) = self.bodies.binary_search_by_key(&id, |b| b.id) {
-                self.rigid.row(&self.bodies[i], self.water_forces[i].fraction, throttle, turn, brake);
-            }
-        }
-        self.splash();
-        let falling: Vec<_> = self.bodies.iter().filter_map(|b| b.fall.filter(|f| f.falling()).map(|f| (b.id, f.stump, self.tick - f.since))).collect();
-        if falling.is_empty() {
-            self.rigid.step();
-        } else {
-            // (what falls through a crown looks at its cells)
-            self.rigid.step_falling(Some(&self.world), &falling);
-        }
+    /// The bodies are where the solver left them; returns their hard contacts.
+    fn take_bodies(&mut self) -> Vec<crate::physics::Collision> {
         let hits = self.rigid.collisions();
         self.rigid.read_back(&mut self.bodies);
         // a joint that had to carry too much is gone for the next step
@@ -1547,19 +1932,50 @@ impl Sim {
     /// fall apart. A body that broke through goes on with the speed the
     /// breaking did not take. Felled trees on their way down neither break
     /// nor break anything.
+    ///
+    /// What each of them breaks is worked out on the world as they all find
+    /// it, on all threads.
     fn break_on_impact(&mut self, hits: &[crate::physics::Collision], w: &mut TickWork) {
+        let strikes: Vec<_> = (0..).zip(std::mem::take(&mut self.strikes)).take(MAX_BLOWS).collect();
+        let hits: Vec<_> = (0..).zip(hits.iter().copied()).take(MAX_BLOWS).collect();
+        let scene = Struck { world: &self.world, bodies: &self.bodies, tick: self.tick };
+        let struck = crate::crew::share(&strikes, |&(k, (at, dir, energy, _))| scene.strike(k, at, dir, energy));
+        let hit = crate::crew::share(&hits, |(k, collision)| scene.collision(*k, collision));
         let mut cuts = vec![];
-        self.land_strikes(&mut cuts, w);
-        for (k, collision) in hits.iter().take(MAX_BLOWS).enumerate() {
-            self.collide(k as i32, collision, &mut cuts, w);
+        // the strikes all together
+        for (&(_, (at, dir, _, push)), dent) in strikes.iter().zip(&struck) {
+            let (Some(dent), Some(dir)) = (dent, dir.try_normalize().filter(|_| push > 0.0)) else { continue };
+            match dent.on.and_then(|id| self.bodies.binary_search_by_key(&id, |b| b.id).ok()) {
+                Some(i) => {
+                    self.bodies[i].knock(at, dir, push, STRIKER_KG, DRIVES_MS);
+                    self.rigid.set_going(&self.bodies[i]);
+                }
+                None => self.knocks.push(Knock { tick: self.tick, at, dir, push }),
+            }
         }
+        let dents: Vec<Dent> = struck.into_iter().flatten().collect();
+        for d in &dents {
+            self.fracture(&d.cells, |p| (p, d.away));
+            cuts.extend_from_slice(&d.cuts);
+            self.blows.push(d.blow);
+        }
+        let broken: Vec<&[_]> = dents.iter().map(|d| &d.cells[..]).filter(|c| !c.is_empty()).collect();
+        let after_strikes = !broken.is_empty();
+        if after_strikes {
+            self.take_out_broken(&broken, w);
+        }
+        let mut dents: Vec<_> = hits.iter().zip(hit).filter_map(|((_, collision), dent)| Some((collision, dent?))).collect();
+        cuts.extend(dents.iter().flat_map(|(_, d)| &d.cuts).copied());
+        self.break_through(&mut dents, after_strikes, w);
+        self.blows.extend(dents.iter().map(|(_, d)| d.blow));
         if cuts.is_empty() {
             return;
         }
         let cut = self.cut_bodies(
             |b| {
                 let id = b.id;
-                cuts.iter().filter(|c| c.0 == id).flat_map(|(_, centre, d, seed)| b.shatter(*centre, d, *seed)).collect()
+                let of = |(_, centre, d, seed): &Cut| b.shatter(*centre, d, *seed);
+                cuts.iter().filter(|c| c.0 == id).flat_map(of).collect()
             },
             Parting::Loose,
         );
@@ -1568,165 +1984,105 @@ impl Sim {
         }
     }
 
-    /// The blows of this tick's [`Command::Strike`]s: breaks the land where
-    /// they fall on it, adds what they do to a body to `cuts`.
-    fn land_strikes(&mut self, cuts: &mut Vec<Cut>, w: &mut TickWork) {
-        use crate::impact::{Blow, Damage};
-        let r = crate::RES;
-        for (k, &(at, dir, energy)) in std::mem::take(&mut self.strikes).iter().take(MAX_BLOWS).enumerate() {
-            let dir = dir.try_normalize().unwrap_or(Vec3::NEG_Y);
-            let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, k as i32, 0x57a1), (self.tick >> 32) as i32, 0x1b0e);
-            // the body there, else the land
-            let body = self.bodies.iter().filter(|b| b.fall.is_none()).find_map(|b| {
-                let (lo, hi) = b.world_aabb();
-                (at.cmpge(lo - r as f32).all() && at.cmple(hi + r as f32).all()).then(|| b.material_near(at, r)).flatten().map(|m| (b.id, m))
-            });
-            let (material, broken) = match body {
-                Some((id, m)) => {
-                    let d = Damage::of(energy, m, dir);
-                    if !d.is_none() {
-                        cuts.push((id, at + dir * (d.crush * 0.4), d, seed));
+    /// The bodies that struck the land break out of it what their dents say,
+    /// all at once, and go on.
+    fn break_through(&mut self, dents: &mut [(&crate::physics::Collision, Dent)], after_strikes: bool, w: &mut TickWork) {
+        use crate::bits::Bits;
+        let struck: Vec<usize> = (0..dents.len()).filter(|&k| !dents[k].1.cells.is_empty()).collect();
+        // (a strike may have been there before them)
+        if after_strikes {
+            for &k in &struck {
+                let mut now = crate::world::Cells::new(&self.world);
+                dents[k].1.cells.retain(|&(p, m)| now.material(p) == m);
+            }
+        }
+        // (a cell that two of them break is the first one's)
+        let mut taken: crate::fasthash::FastMap<IVec3, Bits> = Default::default();
+        for &k in &struck {
+            let dent = &mut dents[k].1;
+            if struck.len() > 1 {
+                // (one after the other they are in the same brick, mostly)
+                let (mut at, mut own) = (IVec3::MAX, crate::bits::NONE);
+                dent.cells.retain(|&(p, _)| {
+                    let (b, l) = (p >> 3, p & 7);
+                    if b != at {
+                        if at != IVec3::MAX {
+                            taken.insert(at, own);
+                        }
+                        (at, own) = (b, taken.get(&b).copied().unwrap_or(crate::bits::NONE));
                     }
-                    (m, 0)
+                    let cell = 1 << (l.x + 8 * l.y);
+                    let new = own[l.z as usize] & cell == 0;
+                    own[l.z as usize] |= cell;
+                    new
+                });
+                if at != IVec3::MAX {
+                    taken.insert(at, own);
                 }
-                None => {
-                    let Some(m) = self.land_near(at, r) else { continue };
-                    let d = Damage::of(energy, m, dir);
-                    let cells = if d.is_none() { vec![] } else { self.break_land(at + dir * (d.crush * 0.4), &d, seed, -dir * (2.0 / crate::VOXEL_M), w) };
-                    (m, cells.len() as u32)
-                }
-            };
-            self.blows.push(Blow { at, energy, material, broken });
+            }
+            dent.blow.broken = dent.cells.len() as u32;
+        }
+        let first = self.bodies.len();
+        struck.iter().for_each(|&k| self.fracture(&dents[k].1.cells, |p| (p, dents[k].1.away)));
+        let broken: Vec<&[_]> = struck.iter().map(|&k| &dents[k].1.cells[..]).filter(|c| !c.is_empty()).collect();
+        if !broken.is_empty() {
+            self.take_out_broken(&broken, w);
+        }
+        // the pieces they broke loose, each by whichever struck nearest to it
+        let mut loose = vec![vec![]; dents.len()];
+        for i in first..self.bodies.len() {
+            let at = self.bodies[i].com_world();
+            let off = |k: usize| dents[k].0.hit.point.distance_squared(at);
+            let by = struck.iter().copied().min_by(|&a, &b| off(a).total_cmp(&off(b))).expect("something broke it loose");
+            loose[by].push(i);
+        }
+        for k in struck {
+            let (hit, dent) = (dents[k].0.hit, &dents[k].1);
+            let Ok(i) = self.bodies.binary_search_by_key(&hit.body, |b| b.id) else { continue };
+            // Of the energy the breaking left, the body keeps 81% (nine
+            // tenths of its speed) and drives the pieces it broke loose ahead
+            // of it with the rest.
+            self.rigid.follow_through(&mut self.bodies[i], dent.face, -dent.axis, dent.left * 0.81);
+            let ahead = self.bodies[i].linvel.dot(-hit.normal).max(0.);
+            let weight: f32 = loose[k].iter().map(|&i| self.bodies[i].mass.mass_kg).sum();
+            let speed = (2. * dent.left * 0.19 / weight.max(f32::EPSILON)).sqrt().min(ahead);
+            loose[k].iter().for_each(|&i| self.bodies[i].linvel -= hit.normal * speed);
         }
     }
 
-    /// What collision `k` of this tick breaks: the land at once, the bodies
-    /// through `cuts`.
-    fn collide(&mut self, k: i32, collision: &crate::physics::Collision, cuts: &mut Vec<Cut>, w: &mut TickWork) {
-        use crate::impact::{local_work, shares, spent, Blow, Damage};
-        let r = crate::RES;
-        let cm = crate::VOXEL_M;
-        let mut hit = collision.hit;
-        let Ok(i) = self.bodies.binary_search_by_key(&hit.body, |b| b.id) else { return };
-        if self.bodies[i].fall.is_some() {
-            return;
-        }
-        let Some((face, axis, ma)) = collision.on_body(&self.bodies[i]) else { return };
-        let mut opposite = (hit.point, -hit.normal);
-        let other = match hit.other {
-            Some(o) => match self.bodies.binary_search_by_key(&o, |b| b.id) {
-                Ok(j) if self.bodies[j].fall.is_none() => collision.on_body(&self.bodies[j]).map(|(point, axis, m)| {
-                    opposite = (point, axis);
-                    m
-                }),
-                _ => None,
-            },
-            // the nearest solid cell on the terrain's side of the contact
-            None => {
-                let near = |p| self.land_near(p - hit.normal * (0.5 * r as f32), r);
-                near(hit.point).or_else(|| {
-                    hit.point = collision.land_point();
-                    near(hit.point)
-                })
+    /// Take the broken cells of each of `breaks` out of the land. The pieces
+    /// the cracks part from it are loose from this tick on: whatever struck
+    /// must push them aside, not stop at them until the support search has
+    /// come round. (They are the last of the bodies then.)
+    fn take_out_broken(&mut self, breaks: &[&[(IVec3, MaterialId)]], w: &mut TickWork) {
+        let cs = match breaks {
+            [cells] => self.clear_cells(cells),
+            _ => {
+                // (each is in this order: they are only put together)
+                let mut all = breaks.concat();
+                all.sort_by_key(|(p, _)| (p.z, p.y, p.x));
+                all.dedup();
+                self.clear_cells(&all)
             }
         };
-        let Some(mb) = other else { return };
-        let (sa, sb) = shares(ma, mb);
-        let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, hit.body as i32, k), (self.tick >> 32) as i32, 0x1b0e);
-        let contact = |m, share, axis| Damage::of(local_work(hit.energy * share, m, hit.spread), m, axis);
-        // The two fronts enter opposite sides of the contact.
-        let (da, db) = (contact(ma, sa, axis), contact(mb, sb, opposite.1));
-        let mut broken = 0;
-        if !da.is_none() {
-            cuts.push((hit.body, face + axis * (da.crush * 0.4), da, seed));
-        }
-        match hit.other {
-            Some(o) if !db.is_none() => cuts.push((o, opposite.0 + opposite.1 * (db.crush * 0.4), db, seed ^ 0x9E37)),
-            None if !db.is_none() => {
-                let centre = hit.point - hit.normal * (db.crush * 0.4);
-                let mut cells = self.land_breaks(centre, &db, seed ^ 0x9E37);
-                let reach = (db.crush + 0.5) * (db.crush + 0.5);
-                let crushed: Vec<_> = cells.iter().copied().filter(|c| (c.0.as_vec3() + 0.5 - centre).length_squared() <= reach).collect();
-                let mut work = spent(&crushed);
-                if work < hit.energy * sb {
-                    let loaded = collision.loaded_cells(&self.bodies[i], &self.world);
-                    work += db.spall(&self.world, &loaded, collision.hit.point, hit.energy * sb - work, &mut cells);
-                }
-                if !cells.is_empty() {
-                    let loose = self.apply_land_break(&cells, hit.normal * (0.3 * hit.speed / cm), w);
-                    broken = cells.len() as u32;
-                    // Of the energy the breaking left, the body keeps
-                    // 81% (nine tenths of its speed) and drives the
-                    // pieces it broke loose ahead of it with the rest.
-                    let left = (hit.energy - work).max(0.);
-                    self.rigid.follow_through(&mut self.bodies[i], face, -axis, left * 0.81);
-                    let ahead = self.bodies[i].linvel.dot(-hit.normal).max(0.);
-                    let weight: f32 = self.bodies[loose.clone()].iter().map(|b| b.mass.mass_kg).sum();
-                    let speed = (2. * left * 0.19 / weight.max(f32::EPSILON)).sqrt().min(ahead);
-                    self.bodies[loose].iter_mut().for_each(|b| b.linvel -= hit.normal * speed);
-                }
-            }
-            _ => {}
-        }
-        self.blows.push(Blow { at: hit.point, energy: hit.energy, material: mb, broken });
-    }
-
-    /// The material of the solid cell of the land nearest to `at` (global
-    /// cells), looking `reach` cells each way.
-    fn land_near(&self, at: Vec3, reach: i32) -> Option<MaterialId> {
-        let c = at.floor().as_ivec3();
-        let mut best = None;
-        for z in -reach..=reach {
-            for y in -reach..=reach {
-                for x in -reach..=reach {
-                    let d = IVec3::new(x, y, z);
-                    let m = self.world.material(c + d);
-                    if crate::material::blocks_ray(m) && best.is_none_or(|(n, _)| d.length_squared() < n) {
-                        best = Some((d.length_squared(), m));
-                    }
-                }
-            }
-        }
-        best.map(|b: (i32, MaterialId)| b.1)
-    }
-
-    /// Take what a blow of damage `d` round `centre` breaks out of the
-    /// land, chips flying off at `away` (cells/s); what that leaves
-    /// unsupported comes loose. Returns the cells.
-    fn break_land(&mut self, centre: Vec3, d: &crate::impact::Damage, seed: u32, away: Vec3, w: &mut TickWork) -> Vec<(IVec3, MaterialId)> {
-        let cells = self.land_breaks(centre, d, seed);
-        self.apply_land_break(&cells, away, w);
-        cells
-    }
-
-    fn land_breaks(&self, centre: Vec3, d: &crate::impact::Damage, seed: u32) -> Vec<(IVec3, MaterialId)> {
-        crate::impact::broken_cells(|c| self.world.material(c), centre, d, seed, IVec3::MIN / 2, IVec3::MAX / 2)
-    }
-
-    /// Take the broken `cells` out of the land. The pieces the cracks part
-    /// from it are loose from this tick on: whatever struck must push them
-    /// aside, not stop at them until the support search has come round.
-    /// Returns where they are in the list of bodies.
-    fn apply_land_break(&mut self, cells: &[(IVec3, MaterialId)], away: Vec3, w: &mut TickWork) -> std::ops::Range<usize> {
-        let first = self.bodies.len();
-        if cells.is_empty() {
-            return first..first;
-        }
-        let cs = self.clear_cells(cells);
-        self.fracture(cells, |p| (p, away));
         if self.physics {
             let world = &self.world;
-            let solid = |c| world.get(c) == crate::world::Voxel::Unloaded || crate::material::blocks_ray(world.material(c));
-            let pieces = crate::impact::freed(solid, cells, 2 * crate::RES);
-            let parts: Vec<_> = pieces.iter().map(|p| CellSet::of_runs(&p.iter().map(|&c| (c, 1)).collect::<Vec<_>>())).collect();
-            if let Some(cs) = self.publish(Prepared::new(world, &parts)) {
+            let solid = |b| world.brick(b).map_or(crate::bits::ALL, |brick| brick.bits_where(&crate::material::blocks_ray));
+            // (two of them may free the same piece)
+            let mut seen = crate::fasthash::FastSet::default();
+            let parted = crate::crew::share(breaks, |cells| {
+                let gone = CellSet::of_runs(&cells.iter().map(|c| (c.0, 1)).collect::<Vec<_>>());
+                crate::support::freed(&gone, 2 * crate::RES, solid)
+            });
+            let parts: Vec<_> = parted.into_iter().flatten().filter(|p| seen.insert(p.start())).collect();
+            let ready = Prepared::new(world, &parts);
+            if let Some(cs) = self.publish(ready) {
                 self.tell_searches(&cs);
                 self.water.on_world_change(&cs);
                 w.changes.push(cs);
             }
         }
         self.changed(cs, w);
-        first..self.bodies.len()
     }
 
     /// Bodies coming down through the water surface throw water up: the part
@@ -1760,7 +2116,7 @@ impl Sim {
                 self.queue.iter().filter_map(|c| if let Command::Undo { target, .. } = c.cmd { Some(target) } else { None }).collect();
             self.history.trim(|op| undos.contains(&op));
         }
-        for r in cs.runs.iter() {
+        for r in cs.runs().iter() {
             let n = i64::from(r.len);
             if crate::material::blocks_ray(r.old) {
                 Self::count(&mut self.taken, r.old, n);
@@ -1793,10 +2149,22 @@ impl Sim {
             self.hanging.extend(crate::support::Change::of(cs));
             return;
         }
-        let runs = |of: &dyn Fn(&crate::world::CellRun) -> bool| cs.runs.iter().filter(|r| of(r)).map(|r| (r.start, r.len)).collect::<Vec<_>>();
+        if cs.cells_changed > GONE_THROUGH && blow.is_none() {
+            // (that is much to go through: on the other thread too)
+            let changes = crate::support::Change::of(cs).into_iter().collect();
+            let seeds = crate::support::Seeds::Work { changes, on_place: self.support_on_place };
+            self.searches.push(Search::new(crate::support::SupportJob::from_seeds(seeds), self.tick));
+            return;
+        }
+        // (snow that falls is ten thousand rows in a tick, and none to look at)
+        let runs = |of: &dyn Fn(MaterialId, MaterialId) -> bool| {
+            let any = cs.turned().any(|(old, new)| of(old, new));
+            let all = if any { cs.runs() } else { Default::default() };
+            all.iter().filter(|r| of(r.old, r.new)).map(|r| (r.start, r.len)).collect::<Vec<_>>()
+        };
         let solid = crate::material::blocks_ray;
-        let removed = crate::support::merge_runs(runs(&|r| solid(r.old) && !solid(r.new)));
-        let placed = if self.support_on_place { runs(&|r| !solid(r.old) && solid(r.new)) } else { vec![] };
+        let removed = crate::support::merge_runs(runs(&|old, new| solid(old) && !solid(new)));
+        let placed = if self.support_on_place { runs(&|old, new| !solid(old) && solid(new)) } else { vec![] };
         if removed.is_empty() && placed.is_empty() {
             self.parted.extend(blow.map(|b| (b.0, false)));
             return;
@@ -1811,8 +2179,8 @@ impl Sim {
     fn tell_searches(&mut self, cs: &ChangeSet) {
         let flight = self.flight.get_mut().unwrap();
         if self.searches.iter().any(|s| s.job.units > 0) || flight.away() {
-            let runs = cs.runs.iter().copied().filter(crate::support::search::solid);
-            flight.note(runs, &mut self.searches);
+            let swaps = cs.by_brick();
+            flight.note(swaps.iter().copied().filter(crate::support::search::solid), &mut self.searches);
         }
     }
 
@@ -1844,7 +2212,7 @@ impl Sim {
             let cells = parts.iter().map(|p| p.len() as u64).sum::<u64>();
             if cells <= PUBLISH_AT_ONCE_CELLS {
                 // small: built here, out of the world at this tick's turn
-                s.ready = Some(Ready { at: self.tick, parts: Parts::Built(build(&land, &parts, blow)) });
+                s.ready = Some(Ready { at: self.tick, parts: Parts::Built(build(&land, &parts, blow)), parted: vec![] });
                 continue;
             }
             let encode = self.encode_bodies;
@@ -1855,7 +2223,7 @@ impl Sim {
                 }
                 p
             });
-            s.ready = Some(Ready { at: self.tick + publish_delay(cells), parts: Parts::Building(task) });
+            s.ready = Some(Ready { at: self.tick + publish_delay(cells), parts: Parts::Building(task), parted: vec![] });
         }
     }
 
@@ -1869,12 +2237,26 @@ impl Sim {
                 i += 1;
                 continue;
             }
-            let Search { job, ready, past, .. } = self.searches.remove(i);
-            self.counters.support_budget_hits += job.budget_hits;
-            let mut ready = ready.expect("ready").take();
-            if let Some(past) = &past {
-                ready.follow(&self.world, &past.since);
+            let s = &mut self.searches[i];
+            let was = s.ready.take().expect("ready");
+            let mut parted = was.parted.clone();
+            let mut ready = was.take();
+            if let Some(past) = &s.past {
+                let known = parted.last().map_or(0, |n| *n as usize);
+                if parted.len() < PARTED_MOST && ready.is_to_be_parted(&past.since[known..]) {
+                    // (what is left of something big is looked for on another
+                    // thread too, and what changes meanwhile is minded again)
+                    let at = self.tick + publish_delay(ready.cells);
+                    parted.push(past.since.len() as u32);
+                    let (land, since, encode) = (self.world.snapshot(), past.since[known..].to_vec(), self.encode_bodies);
+                    s.ready = Some(Ready { at, parts: Parts::Building(Task::new(move || ready.after(&land, &since, encode))), parted });
+                    i += 1;
+                    continue;
+                }
+                ready.follow(&self.world, &past.since[known..]);
             }
+            let Search { job, past, .. } = self.searches.remove(i);
+            self.counters.support_budget_hits += job.budget_hits;
             let cuts: Vec<u64> = job.felled.iter().map(|f| f.op).collect();
             // (letting go of all a big search has seen can take a while)
             crate::crew::spawn(move || drop((job, past)));
@@ -1885,13 +2267,14 @@ impl Sim {
                 self.parted.extend(cuts.into_iter().map(|op| (op, down)));
             }
             if let Some(cs) = loose {
+                let swaps = cs.by_brick();
                 // (only an older search starts one over, so each gets there)
                 let (older, younger) = self.searches.split_at_mut(i);
                 // (with none left, nobody asks what the land was)
                 if !(older.is_empty() && younger.is_empty() && !self.flight.get_mut().unwrap().away()) {
-                    self.flight.get_mut().unwrap().note(cs.runs.iter().copied(), older);
+                    self.flight.get_mut().unwrap().note(swaps.iter().copied(), older);
                 }
-                younger.iter_mut().for_each(|s| s.part_left(&cs.runs));
+                younger.iter_mut().for_each(|s| s.part_left(&swaps));
                 out.push(cs);
             }
         }
@@ -1933,7 +2316,7 @@ impl Sim {
                 self.counters.crumbled_cells += part.len() as u64;
                 for batch in part.chunks(part.len().div_ceil(24)) {
                     let (p, m) = batch[batch.len() / 2];
-                    self.record_chips(p.as_vec3() + Vec3::splat(0.5), Vec3::ZERO, m, batch.len() as u32);
+                    self.record_chips(Chip { at: p.as_vec3() + Vec3::splat(0.5), vel: Vec3::ZERO, material: m, cells: batch.len() as u32 });
                 }
                 continue;
             }
@@ -1958,13 +2341,42 @@ impl Sim {
                 if let Some(g) = gpu {
                     self.ready_bricks.insert(body.id, g);
                 }
+                self.strain.came_off(self.tick, &body);
                 self.bodies.push(body);
             }
         }
-        let cs = ChangeSet { runs: ready.clear.into(), ..self.world.apply_patches(ready.write) };
+        let cs = self.world.apply_patches(ready.write);
         debug_assert_eq!(cs.cells_changed as u64, ready.cells);
         self.start_falls(first, ready.blow);
+        self.hand_on(first);
         Some(cs)
+    }
+
+    /// The bodies from id `first` on have just come out of the land: those that
+    /// blows struck off take the push of these.
+    fn hand_on(&mut self, first: u64) {
+        let now = self.tick;
+        self.knocks.retain(|k| k.tick + HANDED_ON >= now);
+        let new = self.bodies.partition_point(|b| b.id < first);
+        for k in &mut self.knocks {
+            // all of them go on together, the slower the further off they
+            // are, and none where cracks do not get to
+            let far = crate::impact::MAX_CRACK_M / crate::VOXEL_M;
+            let of = |b: &crate::body::VoxelBody| {
+                let (lo, hi) = b.world_aabb();
+                let near = k.at.clamp(lo, hi);
+                let round = Vec3::splat(PUSHES_M / crate::VOXEL_M);
+                (1.0 - k.at.distance(near) / far, (lo.max(near - round) + hi.min(near + round)) * 0.5)
+            };
+            let some = self.bodies[new..].iter_mut().filter(|b| b.fall.is_none());
+            let mut some: Vec<_> = some.map(|b| (of(b), b)).filter(|((part, _), _)| *part > 0.0).collect();
+            let weight: f32 = some.iter().map(|((part, _), b)| part * b.mass.mass_kg).sum();
+            let each = k.push / (STRIKER_KG + weight);
+            for ((part, at), b) in &mut some {
+                k.push -= b.knock(*at, k.dir, each * *part * b.mass.mass_kg, 0.0, DRIVES_MS * *part);
+            }
+        }
+        self.knocks.retain(|k| k.push > 1.0);
     }
 
     /// A part as the bodies it is in once it has lost what was taken out of
@@ -1979,8 +2391,8 @@ impl Sim {
             return vec![Loose { body, collider: Some(made), gpu }];
         }
         let (motion, fall) = (body.motion(), body.fall);
-        let mut parts = body.into_parts_on(&lost, motion, &mut self.next_body, crate::RES);
-        if parts.len() == 1 && parts[0].edit_bounds.is_some_and(|e| e.0 == made.1) {
+        let mut parts = body.into_parts_round(&lost, motion, &mut self.next_body, crate::RES);
+        if parts.len() == 1 && parts[0].only_cut_since(made.1) {
             // (in its old frame)
             let mut one = parts.remove(0);
             one.fall = fall;
@@ -2011,7 +2423,7 @@ impl Sim {
             f.dir = crate::fall::Fall::choose(&self.world, b.to_world(f.foot), 2.0 * (b.mass.com - f.foot).y, wish);
             f.since = self.tick;
             b.fall = Some(f);
-            (b.angvel, b.linvel) = b.tip(&crate::body::Stance { foot: f.foot, lean: f.dir, trunk: true }, f.dir);
+            (b.angvel, b.linvel) = b.tip(&crate::body::Stance { foot: f.foot, lean: f.dir }, f.dir);
         }
     }
 
@@ -2045,7 +2457,7 @@ impl Sim {
         // a tick's leaves in at most a dozen flurries
         for group in shed.chunks(shed.len().div_ceil(12).max(1)) {
             let (at, vel, m, _) = group[0];
-            self.record_chips(at, vel, m, group.iter().map(|g| g.3).sum());
+            self.record_chips(Chip { at, vel, material: m, cells: group.iter().map(|g| g.3).sum() });
         }
         let mut rotten = vec![];
         let rigid = &mut self.rigid;
@@ -2063,7 +2475,7 @@ impl Sim {
         for (at, m, n) in rotten {
             self.counters.crumbled_parts += 1;
             self.counters.crumbled_cells += n as u64;
-            self.record_chips(at, Vec3::ZERO, m, n);
+            self.record_chips(Chip { at, vel: Vec3::ZERO, material: m, cells: n });
         }
     }
 
@@ -2086,12 +2498,13 @@ impl Sim {
             ready: s.ready.is_some(),
             publish_at: s.ready.as_ref().map_or(0, |r| r.at),
             since: s.past.as_ref().map_or(vec![], |p| p.since.clone()),
+            parted: s.ready.as_ref().map_or(vec![], |r| r.parted.clone()),
             work: s.job.work(),
         };
         let mut all: Vec<_> = flight.landed.iter().chain(&self.searches).map(record).collect();
         if !self.hanging.is_empty() {
             let work = Some(crate::support::WorkRecord { changes: self.hanging.clone(), on_place: true, known: 0, going_on: true });
-            all.push(SupportRecord { seeds: vec![], felled: vec![], units: 0, ready: false, publish_at: 0, since: vec![], work });
+            all.push(SupportRecord { seeds: vec![], felled: vec![], units: 0, ready: false, publish_at: 0, since: vec![], parted: vec![], work });
         }
         all
     }
@@ -2102,7 +2515,7 @@ impl Sim {
     /// make its parts ready again if they were (to leave the world at the
     /// search turn of tick `publish_at` or the first after it).
     pub fn restore_support_job(&mut self, r: SupportRecord) {
-        let SupportRecord { seeds, felled, units, ready, publish_at, since, work } = r;
+        let SupportRecord { seeds, felled, units, ready, publish_at, since, parted, work } = r;
         let mut known = 0;
         let seeds = if let Some(work) = work {
             if work.going_on {
@@ -2115,17 +2528,28 @@ impl Sim {
             crate::support::Seeds::Cells(seeds)
         };
         let mut land = self.world.snapshot();
-        for r in since.iter().rev() {
-            land.write_runs(&[(r.start, r.len, r.old)]);
-        }
+        land.write_patches(since.iter().rev().map(crate::world::Swap::back).collect());
         let mut job = crate::support::SupportJob::from_seeds(seeds);
         job.go_through(known);
         let blow = felled.last().map(|f| f.dir);
         job.felled = felled;
         job.run(&land, if ready { u64::MAX } else { units });
         let ready = (ready && job.done()).then(|| {
-            let built = crate::crew::run(|| build(&land, &job.take_parts(), blow));
-            Ready { at: publish_at, parts: Parts::Built(built) }
+            let parts = job.take_parts();
+            let built = crate::crew::run(|| {
+                let mut built = build(&land, &parts, blow);
+                let mut from = 0;
+                for &known in &parted {
+                    // (the land as it was then)
+                    let (known, later) = since.split_at((known as usize).min(since.len()));
+                    let mut then = self.world.snapshot();
+                    then.write_patches(later.iter().rev().map(crate::world::Swap::back).collect());
+                    built = built.after(&then, &known[from.min(known.len())..], false);
+                    from = known.len();
+                }
+                built
+            });
+            Ready { at: publish_at, parts: Parts::Built(built), parted }
         });
         let past = (!since.is_empty()).then(|| Past { land: land.into(), since });
         self.searches.push(Search { job, since: self.tick, ready, past });
@@ -2138,28 +2562,53 @@ impl Sim {
         self.cut_bodies(|b| b.carve(shape), Parting::Loose);
     }
 
-    /// Take the cells `cut` picks out of each body; returns how many.
-    fn cut_bodies(&mut self, cut: impl Fn(&mut crate::body::VoxelBody) -> Vec<(IVec3, MaterialId)>, parting: Parting) -> u64 {
-        let before = self.counters.body_cells_dug;
-        let mut out = Vec::with_capacity(self.bodies.len());
-        for mut b in std::mem::take(&mut self.bodies) {
+    /// Take the cells `cut` picks out of each body; returns how many. (Where
+    /// it is [`Parting::Shut`] they are still in it.)
+    fn cut_bodies(&mut self, cut: impl Fn(&mut crate::body::VoxelBody) -> Vec<(IVec3, MaterialId)> + Sync + Send, parting: Parting) -> u64 {
+        // Big bodies take their time to come apart, and each does so without
+        // the others: their parts are only numbered in one row afterwards.
+        enum After {
+            Whole(Box<crate::body::VoxelBody>),
+            Cut { parent: u64, fall: Option<crate::fall::Fall>, removed: u64, chips: Vec<Chip>, parts: Vec<crate::body::VoxelBody>, new: u64 },
+        }
+        const UNNUMBERED: u64 = 1 << 63;
+        let after = crate::crew::hand_out(std::mem::take(&mut self.bodies), |mut b| {
             let motion = b.motion();
-            let fall = b.fall;
             let removed = cut(&mut b);
             if removed.is_empty() {
-                out.push(b);
-                continue;
+                return After::Whole(Box::new(b));
             }
-            self.counters.body_cells_dug += removed.len() as u64;
-            self.counters.cells_changed += removed.len() as u64;
-            self.fracture(&removed, |local| {
-                let at = b.to_world(local);
+            let (parent, fall, pos, rot) = (b.id, b.fall, b.pos, b.rot);
+            let mut next = UNNUMBERED;
+            // the parts keep to the collider blocks of the whole
+            let (parts, removed) = match parting {
+                Parting::Shut => (b.into_parts_shut(&removed, motion, &mut next, crate::RES), vec![]),
+                _ => (b.into_parts_on(&removed, motion, &mut next, crate::RES), removed),
+            };
+            let chips = chips_of(&removed, |local| {
+                let at = pos + rot * local;
                 (at, motion.at(at) / crate::VOXEL_M)
             });
-            // the parts keep to the collider blocks of the whole
-            let parent = b.id;
+            After::Cut { parent, fall, removed: removed.len() as u64, chips, parts, new: next - UNNUMBERED }
+        });
+        let mut out = Vec::with_capacity(after.len());
+        let mut all = 0;
+        for after in after {
+            let (parent, fall, removed, chips, mut parts, new) = match after {
+                After::Whole(b) => {
+                    out.push(*b);
+                    continue;
+                }
+                After::Cut { parent, fall, removed, chips, parts, new } => (parent, fall, removed, chips, parts, new),
+            };
+            all += removed;
+            for p in parts.iter_mut().filter(|p| p.id >= UNNUMBERED) {
+                p.id = p.id - UNNUMBERED + self.next_body;
+            }
+            self.next_body += new;
+            chips.into_iter().for_each(|c| self.record_chips(c));
+            self.strain.parted(parent, parts.iter().map(|p| p.id));
             let first = out.len();
-            let mut parts = b.into_parts_on(&removed, motion, &mut self.next_body, crate::RES);
             // Equal and opposite impulses open the cut without propelling
             // the pair. The heavier half of a loaded deck moves less.
             let halves = match &mut parts[..] {
@@ -2203,18 +2652,13 @@ impl Sim {
         }
         out.sort_by_key(|b| b.id);
         self.bodies = out;
-        self.counters.body_cells_dug - before
+        self.counters.body_cells_dug += all;
+        self.counters.cells_changed += all;
+        all
     }
 
-    // Sample actual cut faces in storage order, including the ends of
-    // long objects. Cosmetic events never count as detached bodies.
     fn fracture(&mut self, cells: &[(IVec3, MaterialId)], pose: impl Fn(Vec3) -> (Vec3, Vec3)) {
-        let stride = cells.len().div_ceil(12).max(1);
-        for batch in cells.chunks(stride) {
-            let (p, material) = batch[batch.len() / 2];
-            let (at, vel) = pose(p.as_vec3() + Vec3::splat(0.5));
-            self.record_chips(at, vel + Vec3::Y * (1.15 / crate::VOXEL_M), material, batch.len() as u32);
-        }
+        chips_of(cells, pose).into_iter().for_each(|c| self.record_chips(c));
     }
 
     /// Note a tiny part that crumbled away at `at` (global cells).
@@ -2235,11 +2679,11 @@ impl Sim {
         }
         let cells: u32 = counts.iter().map(|c| c.1).sum();
         let material = counts.iter().max_by_key(|c| c.1).map_or(AIR, |c| c.0);
-        self.record_chips(at, vel, material, cells);
+        self.record_chips(Chip { at, vel, material, cells });
         cells
     }
 
-    fn record_chips(&mut self, at: Vec3, vel: Vec3, material: MaterialId, cells: u32) {
+    fn record_chips(&mut self, Chip { at, vel, material, cells }: Chip) {
         self.crumb_serial += 1;
         if self.crumbs.len() == MAX_CRUMBS {
             self.crumbs.remove(0);
@@ -2254,7 +2698,16 @@ impl Sim {
 
     /// Crouch using the terrain currently loaded around the walker.
     pub fn player_crouch_in(&self, world: &World, pl: &mut crate::player::Player, want: bool) {
-        pl.crouch(world, &|a, b| self.rigid.body_in_box(a, b).is_some(), want);
+        pl.crouch(world, &|a, b| self.body_in_box(a, b).is_some(), want);
+    }
+
+    /// First body (by id) that collides with the box [`min`, `max`] (global
+    /// cells), without waiting for the solver.
+    pub fn body_in_box(&self, min: Vec3, max: Vec3) -> Option<u64> {
+        match self.open.as_ref().and_then(|o| o.away.as_ref()) {
+            Some(shells) => shells.body_in_box(min, max),
+            None => self.rigid.body_in_box(min, max),
+        }
     }
 
     /// Move the walking player one frame: the grid and the moving bodies
@@ -2287,8 +2740,13 @@ impl Sim {
         // the bodies a step can meet, wherever it ends
         let (a, b) = pl.body_box();
         let reach = Vec3::splat(b.y - a.y + ((pl.vel.abs() + wish.abs()) * dt).length() + 1.0 / crate::VOXEL_M);
-        let near = self.rigid.bodies_near(a - reach, b + reach);
-        let among = |a: Vec3, b: Vec3| self.rigid.which_in_box(near.iter().copied(), a, b);
+        let shells = self.open.as_ref().and_then(|o| o.away.as_ref());
+        let near = shells.map_or_else(|| self.rigid.bodies_near(a - reach, b + reach), |s| s.bodies_near(a - reach, b + reach));
+        let among = |a: Vec3, b: Vec3| match shells {
+            _ if near.is_empty() => None,
+            Some(shells) => shells.body_in_box(a, b),
+            None => self.rigid.which_in_box(near.iter().copied(), a, b),
+        };
         let extra = |a: Vec3, b: Vec3| among(a, b).is_some();
         let (fa, fb) = pl.feet_box();
         if let Some(b) = among(fa, fb).and_then(|id| self.bodies.iter().find(|b| b.id == id)) {
@@ -2326,9 +2784,9 @@ impl Sim {
         let (lo, hi) = pl.body_box();
         let reach = dir * 0.4 * r; // 4 cm ahead
         let probe = (lo + reach + Vec3::Y * (crate::player::STEP_UP_BODY as f32 + 0.1), hi + reach);
-        let id = self.rigid.body_in_box(probe.0, probe.1)?;
+        let id = self.body_in_box(probe.0, probe.1)?;
         let (fa, fb) = pl.feet_box();
-        if self.rigid.body_in_box(fa, fb) == Some(id) {
+        if self.body_in_box(fa, fb) == Some(id) {
             return None;
         }
         // lean on it in the middle of where the two overlap in height
@@ -2345,6 +2803,8 @@ impl Sim {
         b.id = self.next_body;
         self.next_body += 1;
         let id = b.id;
+        // (it may be a copy of one that lay somewhere)
+        b.is_put_down();
         self.bodies.push(b);
         id
     }
@@ -2373,7 +2833,7 @@ impl Sim {
         for j in &self.joints {
             h = h.rotate_left(11) ^ j.digest();
         }
-        h
+        h ^ self.nature.digest()
     }
 }
 
@@ -2498,7 +2958,8 @@ mod tests {
         let ready = Prepared::new(&world, &parts);
         assert_eq!(ready.crumbs, [rows[0].clone(), rows[2].clone()]);
         assert_eq!(ready.bodies.len(), 1);
-        assert_eq!(ready.clear.iter().map(|c| c.len as usize).sum::<usize>(), 3 * n + 1);
+        let cs = world.apply_patches(ready.write);
+        assert_eq!(cs.by_brick().iter().map(|s| crate::bits::count(&s.cells)).sum::<usize>(), 3 * n + 1, "all that leaves is told");
     }
 
     /// A 250 ms stall runs at most 4 catch-up steps and records the rest.
@@ -2541,6 +3002,22 @@ mod tests {
             TimedCommand { tick: 8, seq: 5, cmd: Command::Strike { at: Vec3::new(1.5, 2.0, -3.25), dir: Vec3::new(0.0, -1.0, 0.0), energy: 4500.5 } },
         ];
         assert_eq!(parse_replay(&write_replay(&push)).unwrap(), push);
+        use crate::nature::Event;
+        let events = [
+            Event::Wind { toward: Vec3::new(12.5, 0.0, -30.25), ramp: 4.5 },
+            Event::Rain { mm_h: 45.5 },
+            Event::Tornado { at: IVec3::new(-900, 3, 80), going: Vec3::new(3.5, 0.0, 0.0), speed: 71.5, radius: 9.0, seconds: 40.0 },
+            Event::Quake { magnitude: 7.25, km: 12.5, along: 0.7, seed: 99, aftershocks: true },
+            Event::Flood { a: IVec3::new(1, 2, 3), b: IVec3::new(-40, 5, 6), m3_s: 12.5, seconds: 30.0 },
+            Event::Slide { at: IVec3::new(5, 6, 7), radius: 8.5, depth: 1.5, snow: true },
+            Event::Snow { at: IVec3::new(5, 6, 7), radius: 30.0, depth: 0.75, seconds: 90.0 },
+            Event::Lightning { at: IVec3::new(5, -6, 7) },
+            Event::Calm,
+        ];
+        let weather: Vec<_> =
+            [Command::Strain { on: true }, Command::Strain { on: false }].into_iter().chain(events.into_iter().map(Command::Nature)).collect();
+        let weather: Vec<_> = weather.into_iter().enumerate().map(|(i, cmd)| TimedCommand { tick: 9, seq: i as u32, cmd }).collect();
+        assert_eq!(parse_replay(&write_replay(&weather)).unwrap(), weather);
         let hold = vec![
             TimedCommand { tick: 6, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: false, litres: PUMP_LITRES } },
             TimedCommand { tick: 7, seq: 0, cmd: Command::Pump { at: IVec3::NEG_X, drain: true, litres: 40 } },
@@ -3018,14 +3495,18 @@ mod tests {
     /// An 88 × 88 plank deck on 2 × 2 log pillars: its support search needs
     /// about two ticks' worth of work.
     fn deck_scene(legs: &[(i32, i32)]) -> (GenParams, Sim) {
+        deck_of(legs, 4)
+    }
+
+    fn deck_of(legs: &[(i32, i32)], thick: i32) -> (GenParams, Sim) {
         use crate::material::ids::*;
-        let p = GenParams { chunks: IVec3::new(3, 8, 3), scene: crate::gen::Scene::Stored, ..Default::default() };
+        let p = GenParams { chunks: IVec3::new(3, (TOP + thick) / 32 + 2, 3), scene: crate::gen::Scene::Stored, ..Default::default() };
         let mut w = World::with_chunks(p.chunks);
         w.fill_box(IVec3::ZERO, IVec3::new(96, GROUND, 96), STONE);
         for &(x, z) in legs {
             w.fill_box(IVec3::new(x, GROUND, z), IVec3::new(x + 2, TOP, z + 2), LOG);
         }
-        w.fill_box(IVec3::new(4, TOP, 4), IVec3::new(92, TOP + 4, 92), PLANKS);
+        w.fill_box(IVec3::new(4, TOP, 4), IVec3::new(92, TOP + thick, 92), PLANKS);
         let mut sim = Sim::new(w);
         sim.step();
         (p, sim)
@@ -3160,6 +3641,41 @@ mod tests {
         }
     }
 
+    /// What is found loose is on its way out: a blow to it asks nothing new,
+    /// and does not have all of it gone over and built once more.
+    #[test]
+    fn a_blow_to_what_is_on_its_way_out_is_not_looked_into() {
+        use crate::material::ids::*;
+        let (_, mut sim) = deck_of(&[(47, 47), (10, 80)], 60);
+        for at in [(47, 47), (10, 80)] {
+            cut(&mut sim, 200 + at.0 as u64, at);
+        }
+        let mut ticks = 0;
+        while !sim.support_jobs().iter().any(|j| j.ready) {
+            sim.step();
+            ticks += 1;
+            assert!(ticks < 60, "never ready");
+        }
+        let mut waited = 0;
+        for k in 0.. {
+            if sim.counters.detached_cells > 0 {
+                break;
+            }
+            let at = IVec3::new(6 + 4 * k, TOP + 50, 10);
+            sim.submit(Command::Edit { op_id: 400 + k as u64, shape: EditShape::Box { min: at, max: at + IVec3::new(2, 12, 2) }, material: AIR });
+            sim.step();
+            let asked: Vec<_> = sim.support_jobs().into_iter().filter(|j| !j.ready).map(|j| j.units).collect();
+            waited += asked.len();
+            assert!(sim.counters.detached_cells > 0 || asked.iter().all(|&units| units == 0), "{asked:?} units after {k} blows");
+        }
+        assert!(waited > 2, "{waited} questions");
+        for _ in 0..10 {
+            sim.step();
+        }
+        assert!(sim.support_jobs().is_empty());
+        assert_eq!(deck_cell(&sim), AIR);
+    }
+
     /// Cutting the last pillar while the first search runs: the deck falls
     /// once, as one body (no cell owned twice).
     #[test]
@@ -3243,6 +3759,46 @@ mod tests {
             assert_eq!(back.digest(), sim.digest());
             sim.step();
             back.step();
+        }
+    }
+
+    /// What is sawn through on its way out of the world comes out in two
+    /// pieces. Those of something big are looked for on another thread, and a
+    /// checkpoint taken meanwhile loads into the same future.
+    #[test]
+    fn sawn_through_on_its_way_out() {
+        use crate::material::ids::*;
+        for (thick, big) in [(8, false), (140, true)] {
+            let (p, mut sim) = deck_of(&[(47, 47)], thick);
+            cut(&mut sim, 200, (47, 47));
+            let mut ticks = 0;
+            while !sim.support_jobs().iter().any(|j| j.ready) {
+                sim.step();
+                ticks += 1;
+                assert!(ticks < 60, "never ready");
+            }
+            sim.submit(Command::Edit {
+                op_id: 201,
+                shape: EditShape::Box { min: IVec3::new(30, TOP, 0), max: IVec3::new(32, TOP + thick, 96) },
+                material: AIR,
+            });
+            while big && sim.support_jobs().iter().all(|j| j.parted.is_empty()) {
+                assert_eq!(sim.counters.detached_cells, 0, "it left in one piece");
+                sim.step();
+            }
+            assert_eq!(deck_cell(&sim), PLANKS, "still in the world");
+            let bytes = crate::save::write_checkpoint(&sim, &p);
+            let (mut back, _) = crate::save::read_checkpoint(&bytes).unwrap();
+            assert_eq!(back.support_jobs().iter().any(|j| !j.parted.is_empty()), big);
+            for _ in 0..20 {
+                sim.step();
+                back.step();
+                assert_eq!(back.counters.detached_cells, sim.counters.detached_cells, "tick {}", sim.tick);
+                assert_eq!(back.digest(), sim.digest(), "tick {}", sim.tick);
+            }
+            assert_eq!(deck_cell(&sim), AIR);
+            assert_eq!(sim.bodies.len(), 2, "the two halves");
+            assert_eq!(sim.bodies.iter().map(|b| b.solid as u64).sum::<u64>(), 86 * 88 * thick as u64 + STUB);
         }
     }
 }

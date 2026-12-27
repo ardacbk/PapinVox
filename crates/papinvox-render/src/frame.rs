@@ -116,6 +116,7 @@ impl Renderer {
         }
         // (a debug view shows what was traced, as it is)
         let shaded = s.debug_mode == 0;
+        self.flames.carry(s);
         let eye = self.eye(cam, aspect, s.taa && shaded, frame);
         self.surfaces.flush(queue);
         let (key, colour, night) = key_light(s.sun_dir);
@@ -136,7 +137,7 @@ impl Renderer {
             self.flames.prepare((device, queue, &mut enc), &self.look, &self.lights.flames, (eye.at, eye.forward), s);
             self.reflect.run(&mut enc, &self.screen, &groups.reflect, self.flames.reflections(), s.shafts, self.timer.as_ref());
             self.fx_clock = s.time;
-            let step = EffectsStep { dt: s.dt, time: s.time, frame };
+            let step = EffectsStep { dt: s.dt, time: s.time, frame, air: self.air };
             self.effects.simulate(queue, &mut enc, &groups.effects[0], step, self.timer.as_ref());
             if s.grass {
                 self.grass.update(queue, &mut enc, &groups.grass[0], &eye.view());
@@ -185,9 +186,10 @@ impl Renderer {
         let origin = self.grid_origin_cells;
         let sun = s.sun_dir.normalize_or(Vec3::Y);
         let rain = s.liquid_rain();
-        let snowfall = s.snow[1].clamp(0.0, 1.0);
+        let snowfall = s.snow[1].clamp(0.0, 1.0).max(s.storm.snow);
         let cover = s.clouds.clamp(0.0, 1.0).max(overcast(s) * 0.9);
-        let wind = s.wind.normalize_or(glam::Vec2::new(0.87, 0.49));
+        let gale = s.storm.gale;
+        let wind = (s.wind + gale).normalize_or(glam::Vec2::new(0.87, 0.49));
         let sway = s.sway.clamp(0.0, 1.0);
         let detail = if eye.taa { (self.screen.size.1 as f32 / self.output_size.1 as f32).clamp(0.5, 1.0) } else { 1.0 };
         let (selected, normal) = match s.selected {
@@ -213,12 +215,12 @@ impl Renderer {
             sun_dir: key.extend(s.time).to_array(),
             sky: sun.extend(cover).to_array(),
             lights: lights.dims.extend(if s.glow_lights { lights.count as i32 } else { 0 }).to_array(),
-            lights_f: [lights.cell, s.under_water, 0.0, rain],
+            lights_f: [lights.cell, s.under_water, s.storm.flash.clamp(0.0, 1.0), rain],
             cloud_frame: cloud_place(origin, Vec3::ZERO, s).extend(0.0).to_array(),
             cloud_map: Clouds::corner(cloud_place(origin, eye.at, s), key).extend(0).extend(0).to_array(),
             lights_o: lights.origin.as_vec3().extend(if self.finish.is_some() { f32::from(lights.finish) } else { 0.0 }).to_array(),
             snow: [s.snow[0].clamp(0.0, 1.0), s.snow[2], origin.x as f32 * papinvox_core::VOXEL_M, origin.z as f32 * papinvox_core::VOXEL_M],
-            sway: [0.5 * sway * (1.0 + 0.5 * rain), sway, wind.x, wind.y],
+            sway: [0.5 * sway * (1.0 + 0.5 * rain + gale.length() / 12.0).min(2.6), sway * (1.0 + gale.length() / 14.0).min(2.6), wind.x, wind.y],
             // (which points of the daylight are looked at again this frame,
             // and whether any are)
             work: [(self.frames & 31) as i32, i32::from(spread == Spread::On { recheck: true }), 0, 0],
@@ -231,7 +233,7 @@ impl Renderer {
             current: self.currents.places(self.grid_origin_cells),
             jitter: [eye.jitter.0, eye.jitter.1, f32::from(s.far_filter), f32::from(s.shafts)],
             lod_head: [levels as i32, near as i32, self.surfaces.epoch as i32, 0],
-            lod_f: [HAND_OVER_PX, 0.0, detail, 0.0],
+            lod_f: [HAND_OVER_PX, self.flames.carried.x, detail, self.flames.carried.y],
             lod,
             ..Default::default()
         }
@@ -281,7 +283,7 @@ impl Renderer {
         }
         mark(&mut cp, PRIMARY);
         if let Some(beams) = self.screen.beam_groups() {
-            run(&mut cp, trace.beam.for_scene(0), beams, 1);
+            run(&mut cp, trace.beam.for_scene(bodies), beams, 1);
         }
         let pixels = self.screen.groups(8);
         run(&mut cp, trace.hit.for_scene(bodies), pixels, 1);
@@ -388,7 +390,7 @@ pub(crate) fn cloud_place(origin: IVec3, at: Vec3, s: &FrameSettings) -> Vec3 {
 
 /// Rain and snow come with an overcast sky, 0 to 1.
 fn overcast(s: &FrameSettings) -> f32 {
-    s.liquid_rain().max(s.snow[1].clamp(0.0, 1.0) * 0.68)
+    s.liquid_rain().max(s.snow[1].clamp(0.0, 1.0) * 0.68).max(s.storm.cover.clamp(0.0, 1.0))
 }
 
 /// Leave headroom for sunlit leaves and snow before the display curve

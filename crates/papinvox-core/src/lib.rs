@@ -44,6 +44,7 @@ pub mod lights;
 pub mod lod;
 pub mod material;
 pub mod mesh;
+pub mod nature;
 pub mod object;
 pub mod packed;
 pub mod physics;
@@ -56,6 +57,7 @@ pub mod rng;
 pub mod save;
 pub mod scenario;
 pub mod sim;
+pub mod strain;
 pub mod stream;
 pub mod support;
 pub mod vox;
@@ -66,6 +68,9 @@ pub use glam;
 
 /// Cells per 10 cm, the edge of a physics cell and of a brick.
 pub const RES: i32 = 8;
+
+/// Edge of a physics cell, a brick, in metres.
+pub const BRICK_M: f32 = 0.1;
 
 /// Edge of a cell in metres.
 pub const VOXEL_M: f32 = 0.1 / RES as f32;

@@ -121,7 +121,7 @@ fn sections(world: &World, seeds: Vec<(IVec3, Bits)>, axis: usize) -> Vec<(IVec3
 }
 
 /// The wood of a tree, as opposed to posts and planks.
-pub(super) fn wood(m: MaterialId) -> bool {
+pub(crate) fn wood(m: MaterialId) -> bool {
     use crate::material::ids::{BEAM_X, BEAM_Z, PLANKS, POST};
     crate::field::timber(m) && !matches!(m, PLANKS | POST | BEAM_X | BEAM_Z)
 }

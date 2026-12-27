@@ -1,9 +1,11 @@
 //! Resolve the two material faces of a moving contact. A pair has one
 //! closing speed but two distinct contact points in its local frames.
 use super::{Handle, Impact, Physics, VoxelBody, IMPACT_SPEED_MS};
+use crate::fasthash::FastMap;
+use crate::joint::{End, JointKind};
 use crate::{RES, VOXEL_M};
 use glam::{Quat, Vec3};
-use rapier3d::prelude::{Collider, Pose};
+use rapier3d::prelude::{Collider, Pose, RigidBodyHandle};
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 
@@ -82,7 +84,7 @@ impl Collision {
 /// The contact patch between two objects, including all their colliders.
 #[derive(Default)]
 struct Patch {
-    faces: SmallVec<[Face; 2]>,
+    faces: SmallVec<[Side; 2]>,
     peak: f32,
     anchors: [Vec3; 2],
     span: [Vec3; 2],
@@ -92,7 +94,7 @@ struct Patch {
 /// between them says nothing: they bear it evenly. But a face counts for as
 /// much as it pushes: a wall that something slides down touches it in far
 /// more places than the ledge that stops it.
-struct Face {
+struct Side {
     normal: Vec3,
     push: f32,
     count: f32,
@@ -102,9 +104,9 @@ struct Face {
 
 impl Patch {
     /// The face that pushes along `normal`.
-    fn face(&mut self, normal: Vec3) -> &mut Face {
+    fn face(&mut self, normal: Vec3) -> &mut Side {
         let i = self.faces.iter().position(|f| f.normal.dot(normal) > 0.999).unwrap_or_else(|| {
-            self.faces.push(Face { normal, push: 0., count: 0., points: [Vec3::ZERO; 2], moment: 0. });
+            self.faces.push(Side { normal, push: 0., count: 0., points: [Vec3::ZERO; 2], moment: 0. });
             self.faces.len() - 1
         });
         &mut self.faces[i]
@@ -114,7 +116,7 @@ impl Patch {
     /// square of the arms.
     fn sum(&self) -> ([Vec3; 2], Vec3, f32) {
         let all: f32 = self.faces.iter().map(|f| f.push).sum();
-        let part = |f: &Face| f.push / all / f.count;
+        let part = |f: &Side| f.push / all / f.count;
         let points = [0, 1].map(|k| self.faces.iter().map(|f| f.points[k] * part(f)).sum());
         let normal = self.faces.iter().map(|f| f.normal * f.push).sum::<Vec3>().normalize_or_zero();
         (points, normal, self.faces.iter().map(|f| f.moment * part(f)).sum())
@@ -141,10 +143,11 @@ fn site(c: &Collider, sub: Option<&Pose>, local: Vec3) -> Vec3 {
 }
 
 impl Handle {
-    /// The speed of any point on a body is at most |v| + |w|r.
-    /// For a pair to close at the impact threshold, at least
-    /// one body must reach half that speed, even in a head-on collision.
-    pub(super) fn prepare_contact(&mut self, rb: &mut rapier3d::prelude::RigidBody) {
+    /// Before a step: where the body is, how it moves, and how fast any point
+    /// on it does at most, |v| + |w|r. For a pair to close at the impact
+    /// threshold, at least one body must reach half that speed, even in a
+    /// head-on collision.
+    pub(super) fn note(&mut self, rb: &rapier3d::prelude::RigidBody) -> f32 {
         self.pre_pose = *rb.position();
         let com = rb.center_of_mass();
         let (v, w) = if rb.is_sleeping() { (Vec3::ZERO, Vec3::ZERO) } else { (rb.linvel(), rb.angvel()) };
@@ -152,6 +155,11 @@ impl Handle {
         let radius = self.bounds.radius(rb.local_center_of_mass() / VOXEL_M) * VOXEL_M;
         let speed = v.length() + radius * w.length();
         self.may_hit = speed >= 0.5 * IMPACT_SPEED_MS;
+        speed
+    }
+
+    pub(super) fn prepare_contact(&mut self, rb: &mut rapier3d::prelude::RigidBody) {
+        let speed = self.note(rb);
         // A box needs prediction before a whole voxel grid does.
         let limit = if self.boxed { 0.5 } else { 2.0 } * IMPACT_SPEED_MS;
         let ahead = if speed >= limit { super::SOFT_CCD_M } else { 0. };
@@ -256,6 +264,7 @@ impl Physics {
     /// of the contact, not on translating an entire spinning body at
     /// the speed of its tip. Include the velocity left by the solver.
     pub(crate) fn follow_through(&mut self, b: &mut VoxelBody, point: Vec3, dir: Vec3, energy: f32) {
+        self.stir(b.id);
         let Some(h) = self.handles.get(&b.id) else {
             return;
         };
@@ -269,6 +278,239 @@ impl Physics {
             b.linvel = rb.linvel();
             b.angvel = rb.angvel();
         }
+    }
+}
+
+/// A side of a body that something pushes on, in the body's frame: which way
+/// it pushes, what it is (a body, or the land), and where the solver has it
+/// push, cells, with how many newtons. It takes a few places for all of a
+/// flat face.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Face {
+    pub normal: Vec3,
+    pub other: Option<u64>,
+    pub spots: Vec<(Vec3, f32)>,
+}
+
+/// What a joint is to a body that is asked what it bears.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tie {
+    /// Where it is, cells of the body, and what of that it is tied to, a point
+    /// of its pattern.
+    pub at: Vec3,
+    pub grip: Option<Vec3>,
+    pub does: Ties,
+}
+
+/// In the body's frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Ties {
+    /// It holds the body, along this line only if it is a cord.
+    Holds(Option<Vec3>),
+    /// Something hangs on it and touches nothing else: its weight, and what it
+    /// takes to speed it up, pull there with so many newtons and turn with so
+    /// many newton metres.
+    Bears(Vec3, Vec3),
+}
+
+/// All that a body's contacts did to it in a tick.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Jolt {
+    pub faces: Vec<Face>,
+    /// Its joints.
+    pub ties: Vec<Tie>,
+    /// What rubs on it along those faces, newtons (that is not known of what
+    /// has joints), and how it turns, rad/s, in the body's frame.
+    pub rubs: Vec3,
+    pub spin: Vec3,
+    /// How all that sped it up, its middle in m/s² and all of it about that in
+    /// rad/s², in the body's frame.
+    pub speeds: (Vec3, Vec3),
+    /// All that pushes on it, to its weight.
+    pub hard: f32,
+    /// The motion they took from it.
+    pub lost: crate::body::Motion,
+}
+
+/// What the contacts of a body come to while a tick goes on.
+pub(super) struct Felt {
+    /// Velocity, spin and centre of mass before.
+    was: (Vec3, Vec3, Vec3),
+    spin: Vec3,
+    faces: Vec<Face>,
+}
+
+/// How everything with joints moved before a tick, m/s and rad/s.
+pub(super) type Swung = FastMap<RigidBodyHandle, (Vec3, Vec3)>;
+
+/// The joints that a body has, and what each of them goes to.
+type Links = FastMap<RigidBodyHandle, Vec<(u64, RigidBodyHandle)>>;
+
+/// No friction is stronger than what presses, times this.
+const RUBS: f32 = 1.2;
+
+impl Physics {
+    /// The bodies that are heeded as they are before they move.
+    pub(super) fn at_ease(&self) -> BTreeMap<u64, Felt> {
+        let of = |&id: &u64| {
+            let rb = self.pw.bodies.get(self.handles.get(&id)?.rb).filter(|rb| !rb.is_sleeping())?;
+            let was = (rb.linvel(), rb.angvel(), rb.center_of_mass());
+            Some((id, Felt { was, spin: rb.position().rotation.inverse() * was.1, faces: vec![] }))
+        };
+        self.heed.iter().filter_map(of).collect()
+    }
+
+    /// How what has joints moves, if one of the bodies that are heeded does.
+    pub(super) fn swinging(&self) -> Swung {
+        let jointed = |id: &u64| self.handles.get(id).is_some_and(|h| h.jointed);
+        if !self.heed.iter().any(jointed) {
+            return Swung::default();
+        }
+        let of = |h: &Handle| self.pw.bodies.get(h.rb).map(|rb| (h.rb, (rb.linvel(), rb.angvel())));
+        self.handles.values().filter(|h| h.jointed).filter_map(of).collect()
+    }
+
+    fn links(&self) -> Links {
+        let mut out = Links::default();
+        for (&id, &(_, [a, b], _)) in &self.joints {
+            out.entry(a).or_default().push((id, b));
+            out.entry(b).or_default().push((id, a));
+        }
+        out
+    }
+
+    /// What the joints of a body are to it after a tick of `dt` seconds.
+    fn ties(&self, rb: RigidBodyHandle, links: &Links, swung: &Swung, dt: f32) -> Vec<Tie> {
+        let (Some(own), Some(of)) = (self.pw.bodies.get(rb), links.get(&rb)) else { return vec![] };
+        let back = own.position().rotation.inverse();
+        let tie = |id: u64, does: Ties| {
+            let (_, [a, _], j) = &self.joints[&id];
+            let side = usize::from(*a != rb);
+            let End::Body { .. } = j.ends[side] else { return None };
+            let at = self.anchors(id)?[side];
+            Some(Tie { at: own.position().inverse_transform_point(at) / VOXEL_M, grip: j.grips[side], does })
+        };
+        let (mut out, mut seen) = (vec![], vec![]);
+        for &(id, other) in of {
+            if seen.contains(&id) {
+                continue;
+            }
+            // all that hangs together there, and the joints it hangs on by
+            let (mut hung, mut by, mut k) = (vec![other], vec![], 0);
+            let mut free = true;
+            while let Some(&one) = hung.get(k).filter(|_| free) {
+                k += 1;
+                free = self.pw.bodies.get(one).is_some_and(|b| b.is_dynamic()) && swung.contains_key(&one) && !self.touches(one);
+                for &(id, next) in links.get(&one).into_iter().flatten() {
+                    if next == rb {
+                        by.push(id);
+                    } else if !hung.contains(&next) {
+                        hung.push(next);
+                    }
+                }
+            }
+            let places: Vec<Vec3> = by.iter().filter_map(|&id| Some(self.anchors(id)?[usize::from(self.joints[&id].1[0] != rb)])).collect();
+            if !free || places.is_empty() {
+                let cord = matches!(self.joints[&id].2.kind, JointKind::Rope | JointKind::Spring);
+                let line = self.anchors(id).and_then(|[a, b]| (b - a).try_normalize()).filter(|_| cord);
+                out.extend(tie(id, Ties::Holds(line.map(|l| back * l))));
+                continue;
+            }
+            let share = 1.0 / places.len() as f32;
+            let middle = places.iter().sum::<Vec3>() * share;
+            let (mut force, mut turn) = (Vec3::ZERO, Vec3::ZERO);
+            for b in hung.iter().filter_map(|h| Some((self.pw.bodies.get(*h)?, swung.get(h)?))) {
+                let (b, (v, w)) = b;
+                let mp = b.mass_properties().local_mprops;
+                let frame = b.position().rotation * mp.principal_inertia_local_frame;
+                let turns = |w: Vec3| frame * (mp.principal_inertia() * (frame.inverse() * w));
+                let took = b.mass() * ((b.linvel() - v) / dt - self.pw.gravity) - b.user_force();
+                let twist = turns(b.angvel() - w) / dt + w.cross(turns(*w)) - b.user_torque();
+                force -= took;
+                turn -= (b.center_of_mass() - middle).cross(took) + twist;
+            }
+            let does = Ties::Bears(back * force * share, back * turn * share);
+            out.extend(by.iter().filter_map(|&id| tie(id, does)));
+            seen.extend(by);
+        }
+        out
+    }
+
+    /// Where the two ends of a joint are, metres.
+    fn anchors(&self, id: u64) -> Option<[Vec3; 2]> {
+        let (h, rbs, _) = self.joints.get(&id)?;
+        let data = &self.pw.impulse_joints.get(*h)?.data;
+        let at = |k: usize, p: Vec3| Some(self.pw.bodies.get(rbs[k])?.position().transform_point(p));
+        Some([at(0, data.local_frame1.translation)?, at(1, data.local_frame2.translation)?])
+    }
+
+    /// Does anything press on it?
+    fn touches(&self, rb: RigidBodyHandle) -> bool {
+        let of = self.pw.bodies.get(rb).into_iter().flat_map(|rb| rb.colliders());
+        of.into_iter().any(|&c| self.pw.narrow_phase.contact_pairs_with(c).any(|p| p.has_any_active_contact()))
+    }
+
+    /// Add up what pushed them in the last step.
+    pub(super) fn feel_contacts(&self, felt: &mut BTreeMap<u64, Felt>) {
+        for (id, felt) in felt {
+            let Some(h) = self.handles.get(id) else { continue };
+            let Some(rb) = self.pw.bodies.get(h.rb) else { continue };
+            let back = h.pre_pose.rotation.inverse();
+            for &col in rb.colliders() {
+                for pair in self.pw.narrow_phase.contact_pairs_with(col) {
+                    let first = pair.collider1 == col;
+                    let there = if first { pair.collider2 } else { pair.collider1 };
+                    let (Some(own), Some(there)) = (self.pw.colliders.get(col), self.pw.colliders.get(there)) else { continue };
+                    let other = there.parent().and_then(|p| self.pw.bodies.get(p)).map(|b| b.user_data as u64);
+                    for m in pair.solver_manifolds() {
+                        let sub = if first { m.subshape_pos1() } else { m.subshape_pos2() };
+                        let normal = back * (m.data.normal * if first { -1. } else { 1. });
+                        for p in m.points.iter().filter(|p| p.data.impulse > 0.) {
+                            let same = |f: &Face| f.other == other && f.normal.dot(normal) > 0.999;
+                            let face = felt.faces.iter().position(same).unwrap_or_else(|| {
+                                felt.faces.push(Face { normal, other, spots: vec![] });
+                                felt.faces.len() - 1
+                            });
+                            felt.faces[face].spots.push((site(own, sub, if first { p.local_p1 } else { p.local_p2 }), p.data.impulse));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What that came to in a tick of `dt` seconds, for those that were pushed
+    /// at all.
+    pub(super) fn jolted(&self, felt: BTreeMap<u64, Felt>, swung: &Swung, dt: f32) -> BTreeMap<u64, Jolt> {
+        let links = if swung.is_empty() { Links::default() } else { self.links() };
+        let of = |(id, felt): (u64, Felt)| {
+            let h = self.handles.get(&id)?;
+            let rb = self.pw.bodies.get(h.rb)?;
+            let mut faces = felt.faces;
+            faces.iter_mut().flat_map(|f| &mut f.spots).for_each(|s| s.1 /= dt);
+            let all: f32 = faces.iter().flat_map(|f| &f.spots).map(|s| s.1).sum();
+            if all <= 0. {
+                return None;
+            }
+            let (mass, (v, w, com)) = (rb.mass(), felt.was);
+            let turned = rb.mass_properties().effective_world_inv_inertia * rb.user_torque();
+            let linvel = v + (self.pw.gravity + rb.user_force() / mass) * dt - rb.linvel();
+            let lost = crate::body::Motion { com: com / VOXEL_M, linvel, angvel: w + turned * dt - rb.angvel() };
+            // what they pressed with is known, and what they did to it in all
+            let pressed: Vec3 = faces.iter().map(|f| f.normal * f.spots.iter().map(|s| s.1).sum::<f32>()).sum();
+            let back = rb.position().rotation.inverse();
+            let speeds = [lost.linvel, lost.angvel].map(|v| back * (-v / dt));
+            let rubs = if h.jointed { Vec3::ZERO } else { (speeds[0] * mass - pressed).clamp_length_max(RUBS * all) };
+            let ties = if h.jointed { self.ties(h.rb, &links, swung, dt) } else { vec![] };
+            let speeds = (speeds[0], speeds[1]);
+            Some((id, Jolt { faces, ties, rubs, spin: felt.spin, speeds, hard: all / (mass * super::GRAVITY_MS2), lost }))
+        };
+        felt.into_iter().filter_map(of).collect()
+    }
+
+    /// What the last tick's contacts did to the bodies that are heeded.
+    pub(crate) fn take_jolts(&mut self) -> BTreeMap<u64, Jolt> {
+        std::mem::take(&mut self.jolts)
     }
 }
 
@@ -312,5 +554,91 @@ mod tests {
         let centre = Vec3::splat(4.35);
         let p = grid_point(centre, Vec3::new(-0.04995, 0.04995, 0.), 0.1);
         assert!(p.x > 43. && p.y < 44. && p.z > 43.49);
+    }
+
+    /// A slab that lies slanting on a step, under tons that would slide off if
+    /// they did not rub on it, lies still: nothing turns it, however hard it is
+    /// squeezed.
+    #[test]
+    fn what_is_squeezed_and_lies_still_is_not_turned() {
+        use crate::material::ids::STONE;
+        use crate::scene::{block, dm};
+        let mut w = crate::world::World::with_chunks(dm(2, 2, 2));
+        w.fill_box(glam::IVec3::ZERO, dm(64, 4, 64), STONE);
+        w.fill_box(dm(4, 4, 4), dm(24, 9, 60), STONE);
+        let mut s = crate::sim::Sim::new(w);
+        let mut put = |size: glam::IVec3, at: Vec3| {
+            let mut b = VoxelBody::from_world_cells(0, &block(size, STONE));
+            b.rot = Quat::from_rotation_z(-0.32);
+            b.pos = at * RES as f32;
+            s.spawn_body(b)
+        };
+        let slab = put(dm(16, 3, 10), Vec3::new(23.5, 9.3, 24.0));
+        let load = put(dm(12, 12, 12), Vec3::new(26.4, 11.7, 23.0));
+        // (they have come to rest, and nobody has put them to bed yet)
+        for _ in 0..50 {
+            s.step();
+        }
+        let (mut most, mut seen, mut squeezed) = ([0f32; 2], 0, 0f32);
+        for _ in 0..20 {
+            // (asleep, or taken for ground, nobody asks what pushes them)
+            [slab, load].iter().for_each(|&id| s.rigid.stir(id));
+            s.rigid.rouse();
+            s.rigid.heed = vec![slab, load];
+            s.rigid.step_falling(None, &[]);
+            for j in s.rigid.take_jolts().values() {
+                let (along, about) = j.speeds;
+                most = [most[0].max((along.length() - super::super::GRAVITY_MS2).abs()), most[1].max(about.length())];
+                (seen, squeezed) = (seen + 1, squeezed.max(j.hard));
+            }
+        }
+        assert!(seen > 10 && squeezed > 4.0, "{seen} times, {squeezed} of its weight at most");
+        assert!(most[0] < 1.0 && most[1] < 3.0, "at rest they speed up by {most:?}");
+    }
+
+    /// A beam on two feet, with a stone hung under it by two cords, and one
+    /// that stands on the ground beside it welded to its end: the one pulls at
+    /// it with its weight, half of it at each cord, and the other holds it.
+    #[test]
+    fn what_hangs_on_a_body_pulls_at_it() {
+        use crate::material::ids::STONE;
+        use crate::scene::{block, dm, dmf};
+        use crate::sim::Command;
+        let mut w = crate::world::World::with_chunks(dm(2, 2, 2));
+        w.fill_box(glam::IVec3::ZERO, dm(64, 4, 64), STONE);
+        for x in [10, 34] {
+            w.fill_box(dm(x, 4, 30), dm(x + 4, 24, 34), STONE);
+        }
+        let mut s = crate::sim::Sim::new(w);
+        let mut put = |at: glam::IVec3, size: glam::IVec3| {
+            let cells: Vec<_> = block(size, STONE).iter().map(|c| (c.0 + at, c.1)).collect();
+            s.spawn_body(VoxelBody::from_world_cells(0, &cells))
+        };
+        let beam = put(dm(10, 24, 30), dm(28, 3, 4));
+        let hung = put(dm(20, 14, 30), dm(8, 4, 4));
+        let beside = put(dm(38, 4, 30), dm(3, 23, 4));
+        let kinds = [(JointKind::Rope, dmf(21.0, 24.2, 32.0), dmf(21.0, 17.8, 32.0)), (JointKind::Rope, dmf(27.0, 24.2, 32.0), dmf(27.0, 17.8, 32.0))];
+        for (kind, a, b) in kinds.into_iter().chain([(JointKind::Weld, dmf(37.8, 25.5, 32.0), dmf(38.2, 25.5, 32.0))]) {
+            s.submit(Command::Join { kind: kind as u8, a, b, length: a.distance(b), axis: Vec3::X, strength: 0.0 });
+        }
+        for _ in 0..240 {
+            s.step();
+        }
+        assert_eq!(s.joints.len(), 3);
+        s.rigid.stir(beam);
+        s.rigid.rouse();
+        s.rigid.heed = vec![beam];
+        s.rigid.step_falling(None, &[]);
+        let jolts = s.rigid.take_jolts();
+        let j = &jolts[&beam];
+        let weight = s.bodies.iter().find(|b| b.id == hung).expect("it hangs there").mass.mass_kg * super::super::GRAVITY_MS2;
+        let pulls: Vec<_> = j.ties.iter().filter_map(|t| if let Ties::Bears(f, m) = t.does { Some((t.at, f, m)) } else { None }).collect();
+        assert_eq!(pulls.len(), 2, "{:?}", j.ties);
+        for (at, f, m) in &pulls {
+            assert!((*f + Vec3::Y * weight / 2.0).length() < 0.05 * weight && m.length() < 0.02 * weight, "{f} N and {m} N m at {at} for {weight} N");
+        }
+        let held = j.ties.iter().filter(|t| matches!(t.does, Ties::Holds(None))).count();
+        assert_eq!((held, j.ties.len()), (1, 3), "{beside} holds it: {:?}", j.ties);
+        assert!((j.speeds.0.y - super::super::GRAVITY_MS2).abs() < 1.0, "it lies still: {:?}", j.speeds);
     }
 }

@@ -31,6 +31,9 @@ pub struct Prefs {
     /// Lines the engine does not use itself (a game's own settings), and
     /// those it could not read, as they were.
     pub extra: BTreeMap<String, String>,
+    /// What the player chose for the settings a development aid has switched
+    /// since (see [`Engine::for_this_run`]): the file keeps these.
+    chosen: BTreeMap<String, String>,
     /// Something changed since the file was written.
     pub(crate) dirty: bool,
     /// The text last written, so an unchanged state is not written again.
@@ -88,8 +91,38 @@ fn number(v: &str, lo: f32, hi: f32) -> Option<f32> {
 }
 
 impl Engine {
-    /// Everything the settings file stores, as name → value.
+    /// Everything the settings file stores, as name → value: the player's
+    /// choices, not what a development aid shows for now.
     pub fn settings_values(&self) -> BTreeMap<String, String> {
+        let mut m = self.settings_now();
+        m.extend(self.prefs.chosen.iter().map(|(k, v)| (k.clone(), v.clone())));
+        m
+    }
+
+    /// Let `change` switch settings for this run only: a view to compare, a
+    /// lamp test, the counters. The settings file goes on with what the
+    /// player chose. (A key that turned the local lights off for a look was
+    /// written down with the rest once, and every later run was dark.)
+    pub fn for_this_run<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.settings_now();
+        let out = change(self);
+        for (k, now) in self.settings_now() {
+            if let Some(was) = before.get(&k).filter(|was| **was != now) {
+                self.prefs.chosen.entry(k).or_insert_with(|| was.clone());
+            }
+        }
+        out
+    }
+
+    /// What differs from `before` (see [`Self::settings_now`]) the player
+    /// has chosen now, whatever a development aid had made of it.
+    pub(crate) fn chosen_since(&mut self, before: &BTreeMap<String, String>) {
+        let now = self.settings_now();
+        self.prefs.chosen.retain(|k, _| now.get(k) == before.get(k));
+    }
+
+    /// The settings as they are in force.
+    pub(crate) fn settings_now(&self) -> BTreeMap<String, String> {
         let mut m = self.prefs.extra.clone();
         let mut put = |k: &str, v: String| {
             m.insert(k.to_string(), v);
@@ -146,6 +179,7 @@ impl Engine {
             Some(())
         }
         for (k, v) in values {
+            self.prefs.chosen.remove(k);
             let s = &mut self.settings;
             let ok = match k.as_str() {
                 "volume" => put_number(v, 0.0, 1.0, &mut self.volume),
@@ -277,5 +311,33 @@ mod tests {
         assert_eq!(flag("maybe"), None);
         assert_eq!(number("7", 0.0, 1.0), Some(1.0));
         assert_eq!(number("nan", 0.0, 1.0), None);
+    }
+
+    /// The local lights are turned off with a development key and something
+    /// else is stored: the next run has them on, as the player left them.
+    /// What the player picks on the menu afterwards is kept.
+    #[test]
+    fn development_keys_do_not_change_what_is_stored() {
+        use crate::KeyCode;
+        let world = || papinvox_core::world::World::with_chunks(papinvox_core::glam::IVec3::ONE);
+        let mut e = Engine::new(world()).unwrap();
+        assert!(e.settings.glow_lights);
+        for key in [KeyCode::KeyZ, KeyCode::KeyO, KeyCode::KeyN, KeyCode::F10] {
+            assert!(e.development_key(key));
+        }
+        assert!(!e.settings.glow_lights && !e.settings.ao && e.diagnostics, "they do work");
+        e.volume = 0.3;
+        let mut next = Engine::new(world()).unwrap();
+        next.apply_settings(&e.settings_values());
+        assert_eq!(next.volume, 0.3);
+        assert!(next.settings.glow_lights && next.settings.ao && next.settings.bloom && !next.diagnostics, "as the player left them");
+        // back on and off again on the menu: now it is a choice
+        for on in [true, false] {
+            let before = e.settings_now();
+            e.settings.glow_lights = on;
+            e.chosen_since(&before);
+            assert_eq!(e.settings_values()["glow_lights"], on.to_string());
+        }
+        assert_eq!(e.settings_values()["occlusion"], "true", "the others stay as they were");
     }
 }

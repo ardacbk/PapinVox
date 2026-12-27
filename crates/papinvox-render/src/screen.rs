@@ -103,7 +103,7 @@ pub(crate) struct Blit {
 }
 
 impl Blit {
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, bloom: &wgpu::BindGroupLayout) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, bloom: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -139,7 +139,7 @@ impl Blit {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
-            cache: None,
+            cache,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear"),

@@ -1,7 +1,7 @@
 //! The parts of a finished search, built and waiting to leave the world.
 
 use super::CellSet;
-use crate::bits::{any, cells, NONE};
+use crate::bits::{and, any, cells, count, less, meet, Bits, NONE};
 use crate::body::VoxelBody;
 use crate::crew::Task;
 use crate::fasthash::FastSet;
@@ -9,17 +9,19 @@ use crate::material::blocks_ray;
 use crate::physics::Collider;
 use crate::raycast::BodyBricks;
 use crate::sim::crumbles;
-use crate::world::{CellRun, ChangeSet, MaterialId, Patch, PreparedPatches, World, AIR, BRICK};
+use crate::world::{MaterialId, Patch, PreparedPatches, Swap, Told, World, AIR, BRICK};
 use glam::IVec3;
-use std::sync::Arc;
+
+/// Something this big that loses cells on its way out is looked through again
+/// on another thread. What is smaller takes a millisecond.
+const PARTED_CELLS: u64 = 1_000_000;
 
 #[derive(Default)]
 pub(crate) struct Prepared {
     pub bodies: Vec<Part>,
     pub crumbs: Vec<Vec<(IVec3, MaterialId)>>,
-    /// What their cells leave behind in the world, and which they are.
+    /// What their cells leave behind in the world.
     pub write: PreparedPatches,
-    pub clear: Vec<CellRun>,
     /// The blow that cut the parts' trunk through, if one did.
     pub blow: Option<IVec3>,
     /// Cells of all parts.
@@ -33,17 +35,15 @@ pub(crate) struct Part {
     /// Its bricks in GPU form (when [`crate::sim::Sim::encode_bodies`]).
     pub gpu: Option<BodyBricks>,
     /// What was taken out of it since it was built, in its frame.
-    pub lost: Vec<(IVec3, MaterialId)>,
+    pub lost: CellSet,
 }
 
-/// A part starts to move the way it will topple. Which way a tree goes is
-/// settled when it leaves the world.
+/// A tree starts to move the way it will topple, and only a tree. Which way
+/// it goes is settled when it leaves the world.
 pub(crate) fn set_off(body: &mut VoxelBody) {
     let Some(s) = body.stance() else { return };
     (body.angvel, body.linvel) = body.tip(&s, s.lean);
-    if s.trunk {
-        body.fall = Some(crate::fall::Fall { dir: s.lean, foot: s.foot, stump: body.to_world(s.foot).y, since: 0, down: 0, shed: 0 });
-    }
+    body.fall = Some(crate::fall::Fall { dir: s.lean, foot: s.foot, stump: body.to_world(s.foot).y, since: 0, down: 0, shed: 0 });
 }
 
 impl Prepared {
@@ -66,7 +66,7 @@ impl Prepared {
             let mut body = VoxelBody::from_bricks(0, world, &bricks);
             set_off(&mut body);
             let collider = Collider::new(&body);
-            ready.bodies.push(Part { body, collider, gpu: None, lost: vec![] });
+            ready.bodies.push(Part { body, collider, gpu: None, lost: CellSet::default() });
         }
         if parts.len() > 1 {
             let mut all = CellSet::default();
@@ -74,8 +74,7 @@ impl Prepared {
             clear = all.sorted();
         }
         let clear = clear.into_iter().map(|(brick, cells)| Patch { brick, cells, material: AIR }).collect::<Vec<_>>();
-        ready.clear = world.changed_by(&clear);
-        ready.write = world.prepare_patches(clear);
+        ready.write = world.prepare_patches(clear, Told::All);
         ready
     }
 
@@ -86,73 +85,112 @@ impl Prepared {
         }
     }
 
+    /// Is there something big among them that one of the changes `since` was
+    /// made to? Then what is left of it is seen to on another thread
+    /// ([`Self::after`]).
+    pub(crate) fn is_to_be_parted(&self, since: &[Swap]) -> bool {
+        let big: Vec<&VoxelBody> = self.bodies.iter().map(|p| &p.body).filter(|b| b.solid as u64 > PARTED_CELLS).collect();
+        let its = |b: &VoxelBody, s: &Swap| meet(&s.cells, &b.cells.mask(s.brick - b.pos.as_ivec3().div_euclid(IVec3::splat(BRICK))));
+        since.iter().any(|s| big.iter().any(|b| its(b, s)))
+    }
+
+    /// The same after the changes `since` ([`Self::follow`]), and what the
+    /// bodies have come apart into with them, each built anew.
+    pub(crate) fn after(mut self, world: &World, since: &[Swap], encode: bool) -> Self {
+        self.follow(world, since);
+        let mut id = 1;
+        for p in std::mem::take(&mut self.bodies) {
+            if p.lost.is_empty() {
+                self.bodies.push(p);
+                continue;
+            }
+            let (motion, fall) = (p.body.motion(), p.body.fall);
+            let parts = p.body.into_parts_round(&p.lost, motion, &mut id, crate::RES);
+            let alone = parts.len() == 1;
+            for mut body in parts {
+                if crumbles(body.solid, body.solid_cells().map(|c| c.1)) {
+                    let at = body.pos.round().as_ivec3();
+                    self.crumbs.push(body.solid_cells().map(|(c, m)| (at + c, m)).collect());
+                    continue;
+                }
+                if alone {
+                    body.fall = fall;
+                } else {
+                    (body.linvel, body.angvel) = (glam::Vec3::ZERO, glam::Vec3::ZERO);
+                    set_off(&mut body);
+                }
+                let collider = Collider::new(&body);
+                self.bodies.push(Part { body, collider, gpu: None, lost: CellSet::default() });
+            }
+        }
+        self.write = world.prepare_patches(self.write.patches().to_vec(), Told::All);
+        if encode {
+            self.encode();
+        }
+        self
+    }
+
     /// The parts were found and built in the land before these changes:
     /// they do without what was taken out of them since, and what turned into
     /// something else, as wood into embers, is that. `world`: the land now.
-    pub(crate) fn follow(&mut self, world: &World, since: &[CellRun]) {
-        let touched = CellSet::of_runs(&super::merge_runs(since.iter().map(|r| (r.start, r.len))));
-        let (mut lost, mut turned) = (vec![], vec![]);
-        let mut bricks = FastSet::default();
-        for p in self.write.patches_mut() {
-            let of = touched.of(p.brick);
-            let hit = crate::bits::and(&of, &p.cells);
+    pub(crate) fn follow(&mut self, world: &World, since: &[Swap]) {
+        let mut touched = CellSet::default();
+        since.iter().for_each(|s| touched.add(s.brick, &s.cells));
+        let (lo, hi) = since.iter().fold((IVec3::MAX, IVec3::MIN), |(lo, hi), s| (lo.min(s.brick), hi.max(s.brick)));
+        let near = |b: IVec3| b.cmpge(lo).all() && b.cmple(hi).all();
+        // what of theirs is gone and what is still there, by the brick
+        let (mut lost, mut left) = (vec![], vec![]);
+        for p in self.write.patches_mut().iter_mut().filter(|p| near(p.brick)) {
+            let hit = and(&touched.of(p.brick), &p.cells);
             if !any(&hit) {
                 continue;
             }
-            bricks.insert(p.brick);
-            let mut gone = NONE;
-            for c in cells(hit) {
-                let at = p.brick * BRICK + c;
-                let now = world.material(at);
-                if blocks_ray(now) {
-                    turned.push((at, now));
-                } else {
-                    gone[c.z as usize] |= 1 << (c.x + BRICK * c.y);
-                    lost.push(at);
-                }
-            }
-            // (water may be there by now)
-            p.cells = crate::bits::less(&p.cells, &gone);
+            let solid = world.brick(p.brick).map_or(NONE, |b| b.bits_where(&blocks_ray));
+            // (water may be where it is gone by now)
+            let gone = less(&hit, &solid);
+            p.cells = less(&p.cells, &gone);
+            self.cells -= count(&gone) as u64;
+            lost.push((p.brick, gone));
+            left.push((p.brick, and(&hit, &solid)));
         }
-        if bricks.is_empty() {
+        if lost.is_empty() {
             return;
         }
-        self.cells -= lost.len() as u64;
-        let is_hit = |c: IVec3| bricks.contains(&c.div_euclid(IVec3::splat(BRICK)));
-        let mut clear = ChangeSet::default();
-        for r in std::mem::take(&mut self.clear) {
-            if !r.segments(BRICK).any(|(first, _)| is_hit(first)) {
-                Arc::make_mut(&mut clear.runs).push(r);
-                continue;
-            }
-            for c in r.cells() {
-                let now = world.material(c);
-                if blocks_ray(now) {
-                    clear.push_run(c, 1, now, AIR);
-                }
-            }
+        if self.cells == 0 {
+            // (something else took it all)
+            *self = Self { blow: self.blow, ..Self::default() };
+            return;
         }
-        self.clear = Arc::unwrap_or_clone(clear.runs);
+        // (what they leave behind elsewhere is as it was: a house is a
+        // hundred thousand bricks, and a blow hits a few of them)
+        let hit: FastSet<IVec3> = lost.iter().map(|l| l.0).collect();
         for part in &mut self.crumbs {
             part.retain_mut(|(c, m)| {
-                if is_hit(*c) {
+                if hit.contains(&c.div_euclid(IVec3::splat(BRICK))) {
                     *m = world.material(*c);
                 }
                 blocks_ray(*m)
             });
         }
         self.crumbs.retain(|part| !part.is_empty());
-        for p in &mut self.bodies {
-            let origin = p.body.pos.as_ivec3();
-            let own = |c: &IVec3| Some((*c - origin, p.body.get(*c - origin))).filter(|c| c.1 != AIR);
-            let now: Vec<_> = turned.iter().filter(|(c, m)| own(c).is_some_and(|was| was.1 != *m)).map(|(c, m)| (*c - origin, *m)).collect();
-            let gone: Vec<IVec3> = lost.iter().filter_map(|c| Some(own(c)?.0)).collect();
-            if !now.is_empty() {
-                p.body.turn_cells(&now);
+        self.bodies.retain_mut(|p| {
+            let first = p.body.pos.as_ivec3().div_euclid(IVec3::splat(BRICK));
+            debug_assert_eq!((first * BRICK).as_vec3(), p.body.pos, "a part has the bricks of the land");
+            let own = |of: &[(IVec3, Bits)]| -> Vec<(IVec3, Bits)> {
+                let mine = of.iter().map(|(b, m)| (b - first, and(m, &p.body.cells.mask(b - first))));
+                mine.filter(|(_, m)| any(m)).collect()
+            };
+            let (gone, left) = (own(&lost), own(&left));
+            let turned = left.into_iter().flat_map(|(b, m)| cells(m).map(move |c| b * BRICK + c));
+            let turned: Vec<_> = turned.map(|c| (c, world.material(first * BRICK + c))).filter(|&(c, m)| p.body.get(c) != m).collect();
+            if !turned.is_empty() {
+                p.body.turn_cells(&turned);
                 p.gpu = None;
             }
-            p.lost = p.body.take_cells(&gone);
-        }
+            p.body.take_bricks(&gone);
+            gone.iter().for_each(|(b, m)| p.lost.add(*b, m));
+            p.body.solid > 0
+        });
     }
 }
 
@@ -163,6 +201,9 @@ impl Prepared {
 pub(crate) struct Ready {
     pub at: u64,
     pub parts: Parts,
+    /// How many of the changes since were known each time they were parted
+    /// anew ([`Prepared::after`]).
+    pub parted: Vec<u32>,
 }
 
 pub(crate) enum Parts {

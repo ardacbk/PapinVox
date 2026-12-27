@@ -1,7 +1,8 @@
 //! Cooling follows physical contacts, including fleeting impacts before a
 //! water cell settles. Burning fragments keep their fuel in pattern space.
 use super::*;
-use crate::{body::VoxelBody, crew::survey, material::is_water, water::Hit, world::BRICKS_PER_AXIS};
+use crate::world::{Brick, MaterialId};
+use crate::{body::VoxelBody, crew::survey, material::is_water, water::Hit};
 
 fn might(brick: &Brick, test: impl Fn(MaterialId) -> bool) -> bool {
     match brick {
@@ -17,8 +18,13 @@ fn touching(world: &World, c: IVec3) -> bool {
 }
 
 /// Does water touch one of the `hot` cells of block `b`?
-pub(super) fn wet(world: &World, b: IVec3, mut hot: impl Iterator<Item = IVec3>) -> bool {
-    near_water(world, b) && hot.any(|p| touching(world, p))
+pub(super) fn wet(world: &World, b: IVec3, hot: &Bits) -> bool {
+    near_water(world, b) && wet_face(world, b, hot).is_some()
+}
+
+/// The first of these cells of block `b` that water touches.
+fn wet_face(world: &World, b: IVec3, hot: &Bits) -> Option<IVec3> {
+    bits::cells(*hot).map(|c| b * BRICK + c).find(|&p| touching(world, p))
 }
 
 /// Can water touch anything in brick `b`: is there some in it or next to it?
@@ -26,7 +32,7 @@ fn near_water(world: &World, b: IVec3) -> bool {
     std::iter::once(IVec3::ZERO).chain(DIRS).any(|d| world.brick(b + d).is_some_and(|n| might(n, is_water)))
 }
 
-/// A derived index of burning cells on one body. Only the material revision
+/// A derived index of burning cells on one body that is wet. Only the material revision
 /// invalidates it. A rotation never changes a cell's fuel deadline.
 #[derive(Debug, Clone)]
 pub(super) struct Wicks {
@@ -37,6 +43,15 @@ pub(super) struct Wicks {
 fn key(p: IVec3) -> (i32, i32, i32) {
     let b = brick_of(p);
     (b.x, b.y, b.z)
+}
+
+/// The blocks, in pattern space, that a body has embers of. (Some of them
+/// more than once.)
+fn glowing(b: &VoxelBody) -> impl Iterator<Item = (i32, i32, i32)> + '_ {
+    let embers = |brick: &[MaterialId; CELLS_PER_BRICK]| bits::of(brick, &|m| m == ids::EMBER);
+    let cells = b.cells.bricks().flat_map(move |(q, brick)| bits::cells(embers(brick)).map(move |c| q * BRICK + c));
+    let mut last = None;
+    cells.map(|p| key(b.pattern + p)).filter(move |&k| last.replace(k) != Some(k))
 }
 
 fn burners() -> Vec<MaterialId> {
@@ -64,8 +79,8 @@ impl Fire {
     /// Cells of the land were written: note what burns there now.
     pub(crate) fn note(&mut self, changes: &[ChangeSet]) {
         let hot = burners();
-        for r in changes.iter().flat_map(|cs| cs.runs.iter()).filter(|r| hot.contains(&r.new)) {
-            self.lit.extend(r.segments(BRICK).map(|(first, _)| brick_of(first)));
+        for cs in changes.iter().filter(|cs| cs.turned().any(|(_, new)| hot.contains(&new))) {
+            self.lit.extend(cs.by_brick().iter().filter(|s| hot.contains(&s.new)).map(|s| s.brick));
         }
     }
 
@@ -78,6 +93,7 @@ impl Fire {
             return ChangeSet::default();
         }
         let hot = burners();
+        let burning = |world: &World, b: IVec3| world.brick(b).map_or([0; BRICK as usize], |brick| brick.bits_where(&|m| hot.contains(&m)));
         let mut marked = BTreeMap::new();
         for &Hit { body, cell } in hits {
             if body == 0 && hot.contains(&world.material(cell)) {
@@ -85,7 +101,7 @@ impl Fire {
             }
         }
         // (what the water shows has no runs)
-        let wets = |cs: &&ChangeSet| cs.runs.is_empty() || cs.runs.iter().any(|r| is_water(r.new) || hot.contains(&r.new));
+        let wets = |cs: &&ChangeSet| !cs.tells_cells() || cs.turned().any(|(_, new)| is_water(new) || hot.contains(&new));
         let mut near: Vec<IVec3> = if initial {
             self.lit.iter().copied().collect()
         } else {
@@ -105,8 +121,7 @@ impl Fire {
             if !near_water(world, b) {
                 continue;
             }
-            let face = cells(world, b).find(|&(c, m)| hot.contains(&m) && touching(world, c));
-            if let Some((c, _)) = face {
+            if let Some(c) = wet_face(world, b, &burning(world, b)) {
                 marked.insert((b.x, b.y, b.z), c);
             }
         }
@@ -114,13 +129,10 @@ impl Fire {
         for (block, face) in marked {
             self.burning.remove(&block);
             self.steam.push(face.as_vec3() + 0.5);
-            writes.extend(cells(world, IVec3::from(block)).filter(|(_, m)| hot.contains(m)).map(|(c, _)| (c, ids::CHAR)));
+            let brick = IVec3::from(block);
+            writes.push(Patch { brick, cells: burning(world, brick), material: ids::CHAR });
         }
-        if writes.is_empty() {
-            ChangeSet::default()
-        } else {
-            world.write_cells(&writes)
-        }
+        paint(world, writes)
     }
 
     /// Anchor the unspent burn time to each fragment before its source
@@ -129,12 +141,8 @@ impl Fire {
         if self.burning.is_empty() || !b.has_material(|m| m == ids::EMBER) {
             return;
         }
-        for (p, m) in b.solid_cells() {
-            if m != ids::EMBER {
-                continue;
-            }
-            let (x, y, z) = key(b.pattern + p);
-            if let Some(&end) = self.burning.get(&(x, y, z)) {
+        for k @ (x, y, z) in glowing(b) {
+            if let Some(&end) = self.burning.get(&k) {
                 self.loose.insert((b.id, x, y, z), end);
             }
         }
@@ -158,11 +166,7 @@ impl Fire {
             self.loose.remove(&(parent, x, y, z));
         }
         for b in parts.iter().filter(|b| b.has_material(|m| m == ids::EMBER)) {
-            for (p, m) in b.solid_cells() {
-                if m != ids::EMBER {
-                    continue;
-                }
-                let k = key(b.pattern + p);
+            for k in glowing(b) {
                 if let Some(&end) = fuel.get(&k) {
                     self.loose.insert((b.id, k.0, k.1, k.2), end);
                 }
@@ -183,47 +187,43 @@ impl Fire {
         }
         let mut materials = None;
         for b in bodies {
-            let any_hits = hits.iter().any(|h| h.body == b.id);
-            let wet = wet(b.id);
-            let first = (b.id, i32::MIN, i32::MIN, i32::MIN);
-            let last = (b.id, i32::MAX, i32::MAX, i32::MAX);
-            let due = self.loose.range(first..=last).any(|(_, end)| *end <= tick);
-            if !wet && !any_hits && !due {
-                continue;
-            }
-            if self.moving.get(&b.id).is_none_or(|w| w.revision != b.revision) {
-                let hot = materials.get_or_insert_with(burners);
-                let mut w = Wicks { revision: b.revision, groups: BTreeMap::new() };
-                if b.has_material(|m| hot.contains(&m)) {
-                    for (c, _) in b.solid_cells().filter(|(_, m)| hot.contains(m)) {
-                        w.groups.entry(key(b.pattern + c)).or_default().push(c);
-                    }
-                }
-                self.moving.insert(b.id, w);
-            }
-            let index = &self.moving[&b.id];
             let mut charred = vec![];
-            for (&(x, y, z), group) in &index.groups {
-                let k = (b.id, x, y, z);
-                let spent = self.loose.get(&k).is_some_and(|&end| end <= tick);
-                let hit = if any_hits { hits.iter().find(|h| h.body == b.id && key(h.cell + b.pattern) == (x, y, z)).map(|h| h.cell) } else { None };
-                let soaked = hit.or_else(|| {
-                    if wet {
-                        group.iter().copied().find(|c| {
+            // (water can get to any of it, so all that burns is gone over)
+            if wet(b.id) || hits.iter().any(|h| h.body == b.id) {
+                if self.moving.get(&b.id).is_none_or(|w| w.revision != b.revision) {
+                    let hot = materials.get_or_insert_with(burners);
+                    let mut w = Wicks { revision: b.revision, groups: BTreeMap::new() };
+                    if b.has_material(|m| hot.contains(&m)) {
+                        for (c, _) in b.solid_cells().filter(|(_, m)| hot.contains(m)) {
+                            w.groups.entry(key(b.pattern + c)).or_default().push(c);
+                        }
+                    }
+                    self.moving.insert(b.id, w);
+                }
+                let wet = wet(b.id);
+                for (&(x, y, z), group) in &self.moving[&b.id].groups {
+                    let hit = hits.iter().find(|h| h.body == b.id && key(h.cell + b.pattern) == (x, y, z)).map(|h| h.cell);
+                    let soaked = hit.or_else(|| {
+                        let reached = |c: &IVec3| {
                             let p = b.to_world(c.as_vec3() + 0.5).floor().as_ivec3();
                             is_water(world.material(p)) || touching(world, p)
-                        })
-                    } else {
-                        None
+                        };
+                        group.iter().copied().find(|c| wet && reached(c))
+                    });
+                    if let Some(c) = soaked {
+                        self.steam.push(b.to_world(c.as_vec3() + 0.5));
+                        self.loose.remove(&(b.id, x, y, z));
+                        charred.extend(group);
                     }
-                });
-                if let Some(c) = soaked {
-                    self.steam.push(b.to_world(c.as_vec3() + 0.5));
                 }
-                if spent || soaked.is_some() {
-                    self.loose.remove(&k);
-                    charred.extend(group.iter().copied().filter(|&p| soaked.is_some() || b.get(p) == ids::EMBER));
-                }
+            }
+            // what has burned up: of a roof on fire some of it in every tick
+            let own = (b.id, i32::MIN, i32::MIN, i32::MIN)..=(b.id, i32::MAX, i32::MAX, i32::MAX);
+            let spent: Vec<_> = self.loose.range(own).filter(|(_, end)| **end <= tick).map(|(&k, _)| k).collect();
+            for k @ (_, x, y, z) in spent {
+                self.loose.remove(&k);
+                let foot = IVec3::new(x, y, z) * BRICK - b.pattern;
+                charred.extend(bits::cells([u64::MAX; BRICK as usize]).map(|c| foot + c).filter(|&p| b.get(p) == ids::EMBER));
             }
             if !charred.is_empty() {
                 b.char_cells(&charred);

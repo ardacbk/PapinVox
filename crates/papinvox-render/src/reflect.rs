@@ -28,7 +28,13 @@ pub(crate) struct ReflectGroups {
 }
 
 impl Reflect {
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, fire: &wgpu::BindGroupLayout, size: (u32, u32)) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        fire: &wgpu::BindGroupLayout,
+        size: (u32, u32),
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let slots = Slots::new(
             device,
             "water reflections",
@@ -62,9 +68,9 @@ impl Reflect {
         );
         let (copy, copy_view, half) = Self::source(device, size);
         Self {
-            pipeline: compute_pipeline(device, &slots.pipeline_layout(device, &[fire]), module, "reflect_ssr"),
+            pipeline: compute_pipeline(device, &slots.pipeline_layout(device, &[fire]), module, "reflect_ssr", cache),
             slots,
-            shaft_pipeline: compute_pipeline(device, &shaft_slots.pipeline_layout(device, &[]), module, "shafts"),
+            shaft_pipeline: compute_pipeline(device, &shaft_slots.pipeline_layout(device, &[]), module, "shafts", cache),
             shaft_slots,
             half,
             copy,

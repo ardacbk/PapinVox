@@ -255,7 +255,7 @@ pub(crate) struct Bodies {
 impl Bodies {
     /// Find the nodes with room taken up in them, after loading.
     pub(crate) fn recall(&mut self, net: &Net) {
-        self.taken = net.all().filter(|(_, n)| n.stay != Stay::NONE).map(|(k, _)| k).collect();
+        self.taken = net.all().filter(|(_, n)| n.stay() != Stay::NONE).map(|(k, _)| k).collect();
     }
 
     /// Slab numbers are out of date after nodes were removed.
@@ -273,8 +273,8 @@ impl Bodies {
     pub(crate) fn enter(&mut self, net: &mut Net, world: &World, river: Option<&River>, bodies: &[VoxelBody]) -> i64 {
         let mut woken = 0;
         for e in self.held.drain(..) {
-            if let Some(e) = net.edges.get_mut(e as usize) {
-                (e.grip, e.haul) = (0.0, 0.0);
+            if (e as usize) < net.edges.len() {
+                net.change(e, |e| (e.grip, e.haul) = (0.0, 0.0));
             }
         }
         if self.hulls.len() > bodies.len() {
@@ -308,22 +308,23 @@ impl Bodies {
         }
         for n in self.taken.drain(..).filter(|n| !rooms.contains_key(n)) {
             let node = &mut net.nodes[n as usize];
-            node.stay = Stay::NONE;
+            node.crowd(Stay::NONE);
             woken += net.wake(n);
             net.nodes[n as usize].settle();
         }
         for (&n, r) in &rooms {
             let node = &mut net.nodes[n as usize];
             let shut = r.units as f32 / ((r.head - r.foot).max(1.0) * node.layer() as f32);
-            node.stay = Stay { foot: r.foot, head: r.head.max(r.foot + 1.0), shut: shut.min(MOST_SHUT) };
+            node.crowd(Stay { foot: r.foot, head: r.head.max(r.foot + 1.0), shut: shut.min(MOST_SHUT) });
             node.settle();
             self.taken.push(n);
         }
         for b in bodies {
             for h in &self.hulls[&b.id].holds {
-                let e = &mut net.edges[h.edge as usize];
-                e.haul = (e.haul * e.grip + h.speed * h.grip) / (e.grip + h.grip);
-                e.grip += h.grip;
+                net.change(h.edge, |e| {
+                    e.haul = (e.haul * e.grip + h.speed * h.grip) / (e.grip + h.grip);
+                    e.grip += h.grip;
+                });
                 self.held.push(h.edge);
             }
         }
@@ -358,7 +359,7 @@ impl Bodies {
             let follow: f32 = hull.holds.iter().map(|h| h.mass * h.grip / (1.0 + h.grip) * give(h)).sum();
             let share = (0.5 / follow.max(1e-6)).min(1.0);
             for h in &hull.holds {
-                let e = &net.edges[h.edge as usize];
+                let (e, more) = (&net.edges[h.edge as usize], net.more(h.edge));
                 // (water that rests runs by a body at rest as it did)
                 let rests = Some([e.u; 2]).filter(|_| !e.live());
                 let Some([was, felt]) = flow.felt(h.edge).or(rests) else { continue };
@@ -366,8 +367,8 @@ impl Bodies {
                 // by their grip. It is no rod between them: were each to get
                 // its own speed's part, two sides of a body that turns would
                 // throw it about.
-                let all = h.mass * h.grip * (felt - e.haul);
-                let change = h.mass * h.grip / e.grip.max(h.grip) * (was - felt);
+                let all = h.mass * h.grip * (felt - more.haul);
+                let change = h.mass * h.grip / more.grip.max(h.grip) * (was - felt);
                 let push = (all - (1.0 - share) * change) / STEP;
                 let push = if e.axis() == 0 { Vec3::X } else { Vec3::Z } * push;
                 f.force += push;

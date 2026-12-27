@@ -462,6 +462,12 @@ mod tests {
     }
 
     #[test]
+    fn letters_there_are() {
+        let missing: String = (' '..='~').chain("çğıöşüÇĞİÖŞÜâîûÂÎÛ²³°×·⌀".chars()).filter(|&c| !Ui::draws(c)).collect();
+        assert!(missing.is_empty() && !Ui::draws('ж'), "{missing}");
+    }
+
+    #[test]
     fn panel_from_the_bottom_right() {
         let mut ui = Ui::default();
         ui.begin((800, 600));

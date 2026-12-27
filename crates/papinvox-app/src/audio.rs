@@ -66,6 +66,11 @@ pub enum Sound {
     /// A blast; `strength` 0..1: a crack, a deep boom and a rumble that
     /// rolls on for up to a second.
     Blast { strength: f32 },
+    /// Thunder; `far` 0 (a crack right here) to 1 (a long roll from beyond
+    /// the hills).
+    Thunder { far: f32 },
+    /// Timber or masonry under too much load: a groan with small cracks.
+    Strain { wood: bool },
     /// A sine tone for user interfaces, with a soft start and end.
     Tone { hz: f32, seconds: f32 },
     /// A sound file loaded with [`crate::Engine::load_sound`], played at
@@ -202,6 +207,14 @@ impl Voice {
             Sound::Throw => 0.28,
             Sound::Pick => 0.08,
             Sound::Blast { strength } => 0.5 + 0.45 * strength.clamp(0.0, 1.0),
+            Sound::Thunder { far } => 3.2 + 3.4 * far.clamp(0.0, 1.0),
+            Sound::Strain { wood } => {
+                if wood {
+                    0.75
+                } else {
+                    0.5
+                }
+            }
             Sound::Tone { seconds, .. } => seconds.max(0.01),
             // played by a clip voice instead
             Sound::Clip { .. } => 0.0,
@@ -322,6 +335,35 @@ impl Voice {
                 let crack = self.lp * (-t / 0.02).exp() * 1.3;
                 let rumble = self.lp2 * 3.0 * (-t / (0.3 * len_s)).exp() * (1.0 - u);
                 ((boom + crack + rumble) * (0.5 + 0.5 * s) * (t / 0.001).min(1.0)).clamp(-1.0, 1.0)
+            }
+            Sound::Thunder { far } => {
+                let f = far.clamp(0.0, 1.0);
+                // each kink of the channel is heard in its own time: claps
+                // that run into one another, duller from further away
+                if next(&mut self.rng) < (9.0 - 4.0 * f) * (1.0 - u) / rate {
+                    self.drop = self.drop.max(0.35 + 0.65 * next(&mut self.rng));
+                }
+                self.drop *= (-1.0 / ((0.10 + 0.16 * f) * rate)).exp();
+                self.lp += lp(2400.0 - 1900.0 * f) * (noise - self.lp);
+                self.lp2 += lp(150.0 - 55.0 * f) * (noise - self.lp2);
+                self.phase += tau * (46.0 + 9.0 * (t * 2.3).sin()) / rate;
+                let crack = noise * (-t / 0.018).exp() * (1.0 - f).powi(2) * 0.9;
+                let clap = self.lp * (0.08 + self.drop) * (1.1 - 0.5 * f);
+                let roll = (self.lp2 * 4.2 + 0.25 * self.phase.sin()) * (0.25 + 0.75 * self.drop);
+                ((crack + clap + roll) * (1.0 - u).powf(1.3) * (t / (0.001 + 0.25 * f)).min(1.0)).clamp(-1.0, 1.0)
+            }
+            Sound::Strain { wood } => {
+                // stick and slip: a string of small ticks that quicken and
+                // slow, ringing in the piece
+                let pace = if wood { 38.0 + 30.0 * (t * 9.0).sin() } else { 90.0 };
+                if next(&mut self.rng) < pace / rate {
+                    self.drop = 0.3 + 0.7 * next(&mut self.rng).powi(2);
+                }
+                self.drop *= (-1.0 / (if wood { 0.006 } else { 0.0025 } * rate)).exp();
+                self.lp += lp(if wood { 1500.0 } else { 3200.0 } * p) * (noise * self.drop - self.lp);
+                self.phase += tau * p * if wood { 210.0 + 60.0 * u } else { 95.0 } / rate;
+                let body = self.phase.sin() * self.drop * if wood { 0.35 } else { 0.2 };
+                (self.lp * 1.7 + body) * (t / 0.03).min(1.0) * (1.0 - u)
             }
             Sound::Jump => {
                 self.lp += lp(900.0 * p) * (noise - self.lp);
@@ -696,10 +738,16 @@ pub struct Ambience {
     /// Fires burning nearby, 0..1, and where most of them are.
     pub fire: f32,
     pub fire_at: Option<Vec3>,
+    /// Wind about the ears, 0..1.
+    pub wind: f32,
+    /// The ground, or a whirlwind near by, rumbling, 0..1.
+    pub rumble: f32,
 }
 
-/// Bed gains, left and right: still water, flowing water, rain, fire.
-pub type BedGains = [[f32; 2]; 4];
+/// Bed gains, left and right: still water, flowing water, rain, fire, wind,
+/// rumble.
+pub type BedGains = [[f32; 2]; BEDS];
+const BEDS: usize = 6;
 
 impl Ambience {
     /// The beds' gains as heard from `camera`.
@@ -712,12 +760,14 @@ impl Ambience {
             let mid = 0.5 * (g[0] + g[1]);
             [0.6 * g[0] + 0.4 * mid, 0.6 * g[1] + 0.4 * mid]
         };
-        let r = self.rain.clamp(0.0, 1.0) * master * std::f32::consts::FRAC_1_SQRT_2;
+        let [r, wind, rumble] = [self.rain, self.wind, self.rumble].map(|v| v.clamp(0.0, 1.0) * master * std::f32::consts::FRAC_1_SQRT_2);
         [
             at(self.calm.clamp(0.0, 1.0) * 0.3, self.calm_at),
             at(self.flow.clamp(0.0, 1.0) * 0.5, self.flow_at),
             [r, r],
             at(self.fire.clamp(0.0, 1.0) * 0.55, self.fire_at),
+            [wind; 2],
+            [rumble; 2],
         ]
     }
 }
@@ -728,7 +778,7 @@ struct Beds {
     target: BedGains,
     rng: u32,
     t: f32,
-    lp: [f32; 8],
+    lp: [f32; 13],
     crackle: Crackle,
     bubbles: [Bubbles; 2],
     drop: f32,
@@ -737,11 +787,11 @@ struct Beds {
 impl Beds {
     fn new() -> Self {
         Self {
-            gain: [[0.0; 2]; 4],
-            target: [[0.0; 2]; 4],
+            gain: [[0.0; 2]; BEDS],
+            target: [[0.0; 2]; BEDS],
             rng: 0x5EED_1234,
             t: 0.0,
-            lp: [0.0; 8],
+            lp: [0.0; 13],
             crackle: Crackle::default(),
             bubbles: [Bubbles::default(); 2],
             drop: 0.0,
@@ -811,6 +861,32 @@ impl Beds {
             let v = (self.lp[6] - self.lp[7]) * 1.5 * flutter + self.crackle.sample(&mut self.rng, rate);
             out[0] += v * self.gain[3][0];
             out[1] += v * self.gain[3][1];
+        }
+        // wind: noise that howls round edges, higher and harder in a gust
+        // that goes from one ear to the other
+        if self.gain[4][0] + self.gain[4][1] > 1e-4 {
+            let level = (0.7 * (self.gain[4][0] + self.gain[4][1])).min(1.0);
+            let gust = 0.55 + 0.25 * (t * 0.83 + 2.0 * (t * 0.31).sin()).sin() + 0.2 * (t * 2.1 + (t * 0.57).sin()).sin();
+            // a resonant pair at the howl's pitch
+            let hz = 170.0 + 620.0 * level * gust;
+            let f = 2.0 * (std::f32::consts::PI * hz / rate).sin();
+            self.lp[8] += f * self.lp[9];
+            self.lp[9] += f * (noise * 0.35 - self.lp[8] - 0.30 * self.lp[9]);
+            self.lp[10] += lp(260.0 + 500.0 * level) * (noise - self.lp[10]);
+            let v = (self.lp[9] * 0.55 + self.lp[10] * 1.1) * (0.35 + 0.9 * gust);
+            let side = 0.18 * (t * 0.47).sin();
+            out[0] += v * self.gain[4][0] * (1.0 - side);
+            out[1] += v * self.gain[4][1] * (1.0 + side);
+        }
+        // rumble: the ground itself, and all that is loose on it rattling
+        if self.gain[5][0] + self.gain[5][1] > 1e-4 {
+            self.lp[11] += lp(75.0) * (noise - self.lp[11]);
+            self.lp[12] += lp(900.0) * (noise - self.lp[12]);
+            let throb = 0.65 + 0.35 * (t * 19.0 + 2.0 * (t * 3.1).sin()).sin();
+            let rattle = self.lp[12] * (t * 57.0 + 3.0 * (t * 7.0).sin()).sin().max(0.0).powi(6);
+            let v = (self.lp[11] * 6.5 * throb + rattle * 0.55).clamp(-1.0, 1.0);
+            out[0] += v * self.gain[5][0];
+            out[1] += v * self.gain[5][1];
         }
         out
     }
@@ -1049,7 +1125,7 @@ mod tests {
         let rate = 48000.0;
         let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
         let bed = |k: usize| {
-            let mut g = [[0.0; 2]; 4];
+            let mut g = [[0.0; 2]; BEDS];
             g[k] = [0.5, 0.5];
             let x = render_beds(g, 4.0, rate);
             let x = &x[x.len() / 4..];
@@ -1066,10 +1142,10 @@ mod tests {
     fn beds_play_at_their_levels() {
         let rate = 48000.0;
         let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
-        let silent = render_beds([[0.0; 2]; 4], 0.5, rate);
+        let silent = render_beds([[0.0; 2]; BEDS], 0.5, rate);
         assert!(silent.iter().all(|v| *v == 0.0));
-        for k in 0..4 {
-            let mut g = [[0.0; 2]; 4];
+        for k in 0..BEDS {
+            let mut g = [[0.0; 2]; BEDS];
             g[k] = [0.5, 0.5];
             let x = render_beds(g, 1.0, rate);
             assert!(x.iter().all(|v| v.is_finite() && v.abs() <= 1.0), "bed {k}");
@@ -1079,8 +1155,10 @@ mod tests {
         }
         // far water is quieter, rain is the same everywhere
         let cam = Camera::look_at(Vec3::ZERO, Vec3::X, 70.0);
-        let a =
-            |at: Vec3| Ambience { calm: 1.0, calm_at: Some(at), flow: 1.0, flow_at: Some(at), rain: 0.5, fire: 1.0, fire_at: Some(at) }.gains(&cam, 10.0, 1.0);
+        let a = |at: Vec3| {
+            Ambience { calm: 1.0, calm_at: Some(at), flow: 1.0, flow_at: Some(at), rain: 0.5, fire: 1.0, fire_at: Some(at), wind: 0.0, rumble: 0.0 }
+                .gains(&cam, 10.0, 1.0)
+        };
         let (near, far) = (a(Vec3::new(20.0, 0.0, 0.0)), a(Vec3::new(300.0, 0.0, 0.0)));
         assert!(far[1][0] < 0.5 * near[1][0] && far[3][0] < 0.5 * near[3][0] && far[2] == near[2]);
     }

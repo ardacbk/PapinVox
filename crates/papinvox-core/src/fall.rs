@@ -163,7 +163,7 @@ pub(crate) fn rests(b: &VoxelBody) -> bool {
 
 /// Count the ticks a piece has been still for. True when it rots away now.
 pub(crate) fn rot(b: &mut VoxelBody) -> bool {
-    let still = b.sleeping || (b.linvel.length() < 0.35 && b.angvel.length() < 0.8);
+    let still = !b.strays() || (b.linvel.length() < 0.35 && b.angvel.length() < 0.8);
     b.still = if still { (b.still + 1).min(1 << 30) } else { 0 };
     // the cells are looked at when the time is up, and now and then after
     b.still >= ROT_TICKS && b.still.is_multiple_of(ROT_TICKS) && b.rots()

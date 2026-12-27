@@ -75,10 +75,9 @@ impl Engine {
         timber(hit.material).then_some(hit)
     }
 
-    /// Has the last blow brought a tree down, so that the next takes a new
-    /// press?
+    /// Has a blow brought a tree down, so that the next takes a new press?
     pub(crate) fn axe_rests(&self) -> bool {
-        self.field.cut.is_some_and(|c| c.1)
+        self.field.felled
     }
 
     /// The last swing of the axe, by the player's clock, and how long one
@@ -91,7 +90,7 @@ impl Engine {
     pub(in crate::engine) fn swing_axe(&mut self, heavy: bool) {
         // Clicking fast does not swing faster than holding.
         let now = self.clock();
-        if self.field.cut.is_some() {
+        if self.axe_rests() {
             return;
         }
         if !self.hands_ready() {
@@ -119,6 +118,9 @@ impl Engine {
             self.chips(wood.at, wood.material, heavy);
             return;
         }
+        // It is heard and the chips fly as it lands, not when the world has
+        // come round to it.
+        self.chips(wood.at, wood.material, heavy);
         let id = self.next_op();
         let mode = Stroke::Hew { dir: aim(forward) };
         self.effort.strokes += 1;

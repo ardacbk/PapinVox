@@ -80,6 +80,64 @@ fn body_depth_limits_the_land_without_hiding_a_nearer_wall() {
     assert_eq!(sample(40.), wall);
 }
 
+/// Only the tiles of the picture whose beam meets a body look for one: each
+/// is there all the same, near or far, large or a few pixels wide, in the
+/// middle of a tile or on the border of several.
+#[test]
+fn bodies_show_all_over_the_picture() {
+    use papinvox_core::{body::VoxelBody, glam::Quat};
+    let mut world = World::with_chunks(IVec3::splat(8));
+    world.fill_box(IVec3::new(0, 0, 250), IVec3::new(256, 256, 256), ids::STONE);
+    let mut e = Engine::new(world).unwrap();
+    let _turn = gpu_turn();
+    let size = (1088, 612);
+    let mut off = match papinvox_app::Offscreen::new(&mut e, size, &papinvox_app::Config { render_scale: 1.0, ..Default::default() }) {
+        Ok(off) => off,
+        Err(err) if err == "no GPU adapter" => return,
+        Err(err) => panic!("offscreen renderer: {err}"),
+    };
+    let eye = Vec3::new(128.0, 128.0, 10.0);
+    let camera = Camera::look_at(eye, eye + Vec3::Z, 60.0);
+    let (forward, right, up) = camera.basis();
+    let half = 30f32.to_radians().tan();
+    // pixels, and how far off a body stands there
+    let places: Vec<([usize; 2], f32)> =
+        (0..60).map(|k| ([60 + k % 10 * 107 + k / 10 % 3, 50 + k / 10 * 102 + k % 8], [8.0, 25.0, 70.0, 160.0, 230.0][k % 5])).collect();
+    let bodies: Vec<_> = places
+        .iter()
+        .zip(1..)
+        .map(|(&(_, far), id)| {
+            let across = if far < 10.0 { 1 } else { 2 };
+            let cells: Vec<_> = (0..across * across * across).map(|i| (IVec3::new(i % across, i / across % across, i / across / across), ids::GLOW)).collect();
+            VoxelBody::from_local(id, IVec3::splat(across), &cells, Vec3::ZERO, Quat::IDENTITY)
+        })
+        .collect();
+    let mut picture = |shown: bool| {
+        let g = &mut off.gfx;
+        if let Some(upload) = e.grid_mut().set_bodies(if shown { &bodies } else { &[] }) {
+            g.renderer.apply_upload(&g.device, &g.queue, e.grid(), &upload);
+        }
+        let poses: Vec<_> = places
+            .iter()
+            .zip(&bodies)
+            .map(|(&([x, y], far), b)| {
+                let (x, y) = ((x as f32 + 0.5) / size.0 as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / size.1 as f32 * 2.0);
+                let way = forward + right * x * half * size.0 as f32 / size.1 as f32 + up * y * half;
+                (eye + way * far - b.dims.as_vec3() * 0.5, Quat::IDENTITY)
+            })
+            .collect();
+        g.renderer.set_body_poses(&g.device, &g.queue, e.grid(), if shown { &poses } else { &[] });
+        // (the first frames of a renderer still gather the daylight)
+        (0..6).map(|_| capture_view(&mut off, &camera, Vec3::new(0.0, 1.0, -1.0), false, false)).last().unwrap()
+    };
+    let (without, with) = (picture(false), picture(true));
+    for (at, far) in places {
+        let i = 4 * (at[0] + at[1] * size.0 as usize);
+        let off = (0..3).map(|c| with[i + c].abs_diff(without[i + c])).max().unwrap();
+        assert!(off > 20, "nothing shows {far} cells off at {at:?}: {:?} and {:?}", &with[i..i + 3], &without[i..i + 3]);
+    }
+}
+
 #[test]
 fn air_separates_distant_silhouettes_from_near_ones() {
     let mut world = World::with_chunks(IVec3::splat(2));
@@ -840,4 +898,38 @@ fn a_fire_in_a_meadow_is_drawn_among_the_blades() {
     e.ignite(dm(8, 6, 7));
     let after = glow(&play(&mut e, &mut off, 20..140));
     assert!(after > before + 40, "the flames show: {before} glowing pixels before, {after} after");
+}
+
+/// A drop of rain is in each place for one frame. Averaged over the frames
+/// as the land behind it is, it was as good as gone from the picture.
+#[test]
+fn drops_that_fall_past_are_seen() {
+    let mut e = Engine::new(World::with_chunks(dm(4, 4, 4))).unwrap();
+    let eye = Vec3::new(8.0, 8.0, 0.5) * S;
+    e.camera = Camera::look_at(eye, eye + Vec3::Z, 70.0);
+    let _turn = gpu_turn();
+    let size = (320, 180);
+    let mut off = match papinvox_app::Offscreen::new(&mut e, size, &papinvox_app::Config { render_scale: 1.0, ..Default::default() }) {
+        Ok(off) => off,
+        Err(err) if err == "no GPU adapter" => return,
+        Err(err) => panic!("{err}"),
+    };
+    let seen = [false, true].map(|taa| {
+        e.settings = papinvox_render::FrameSettings { rain: 1.0, clouds: 0.0, shafts: false, bloom: false, grass: false, taa, ..Default::default() };
+        let mut specks = 0;
+        for f in 0..60 {
+            off.draw_frame(&mut e, &mut (), 0.0, 1.0 / 60.0);
+            if f < 40 {
+                continue;
+            }
+            // what stands out from what is to the left and to the right of it
+            let (w, pixels) = (size.0 as usize, off.read_rgba());
+            let light = |i: usize| pixels[4 * i..4 * i + 3].iter().map(|&v| i32::from(v)).sum::<i32>();
+            let stands_out = |i: &usize| (light(*i) - light(i - 3)).abs().min((light(*i) - light(i + 3)).abs()) > 45;
+            specks += (0..size.1 as usize).flat_map(|y| (3..w - 3).map(move |x| y * w + x)).filter(stands_out).count();
+        }
+        specks / 20
+    });
+    eprintln!("specks of rain in a frame: {seen:?} without and with the frames averaged");
+    assert!(seen[0] > 50 && seen[1] * 2 > seen[0], "{seen:?}");
 }

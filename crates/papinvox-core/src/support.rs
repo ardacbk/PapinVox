@@ -15,14 +15,17 @@ mod crown;
 mod cubes;
 pub mod fell;
 pub(crate) mod parts;
+mod pieces;
 pub(crate) mod search;
 
 pub(crate) use bricks::CellSet;
+pub(crate) use pieces::{along_a_crack, freed, round_a_hole};
 
 use crate::bits::{and, any, less, meet, or, Bits};
 use crate::material::{blocks_ray, is_foliage};
-use crate::world::{ChangeSet, MaterialId, Swap, World};
-use bricks::{first, flood, spill, Land, WAYS};
+use crate::world::{ChangeSet, MaterialId, World};
+use bricks::{first, Land};
+pub(crate) use bricks::{flood, spill, WAYS};
 use crown::Crown;
 use glam::IVec3;
 use std::sync::Arc;
@@ -30,9 +33,10 @@ use std::sync::Arc;
 #[cfg(test)]
 pub type HashSet<T> = crate::fasthash::FastSet<T>;
 
-/// The most cells one walk takes in, 16 m³ of solid wood or masonry; a part
-/// larger than that is taken for held.
-const MAX_WALK: usize = 8_000_000;
+/// The most cells one walk takes in, for the memory it needs: 600 m³ of solid
+/// masonry, a castle. A part larger than that is taken for held. (What is held
+/// is found so after a few bricks, however large it is.)
+const MAX_WALK: usize = 300_000_000;
 
 /// Does `m` hold anything up? Every solid but foliage: leaves, flowers and
 /// reeds hang on the wood or ground they touch, but a crown leaning on a
@@ -77,7 +81,7 @@ pub(crate) struct Change {
 impl Change {
     /// None if nothing solid came or went.
     pub(crate) fn of(cs: &ChangeSet) -> Option<Arc<Self>> {
-        let swaps = cs.swaps.clone().unwrap_or_else(|| Swap::of_runs(&cs.runs).into());
+        let swaps = cs.by_brick();
         let mut out = Self::default();
         for s in swaps.iter().filter(|s| blocks_ray(s.old) != blocks_ray(s.new)) {
             let to = if blocks_ray(s.new) { &mut out.placed } else { &mut out.removed };
@@ -295,6 +299,11 @@ impl SupportJob {
             return (land.lo, land.hi);
         }
         (land.lo - IVec3::ONE, land.hi + IVec3::ONE)
+    }
+
+    /// The cells of all the parts it found.
+    fn loose(&self) -> &CellSet {
+        &self.state.loose
     }
 
     /// The parts found.
@@ -517,6 +526,79 @@ mod tests {
         w
     }
 
+    #[test]
+    fn what_a_blow_parts_from_the_land_is_told_from_what_still_holds() {
+        let by_brick = |solid: &dyn Fn(IVec3) -> bool| {
+            let bricks: Bricks = (-3..5)
+                .flat_map(|z| (-3..5).flat_map(move |y| (-3..5).map(move |x| IVec3::new(x, y, z))))
+                .map(|b| {
+                    let mut own = crate::bits::NONE;
+                    crate::bits::cells(crate::bits::ALL).filter(|c| solid(b * 8 + c)).for_each(|c| own[c.z as usize] |= 1 << (c.x + 8 * c.y));
+                    (b, own)
+                })
+                .collect();
+            bricks
+        };
+        type Bricks = crate::fasthash::FastMap<IVec3, Bits>;
+        let set = |gone: &[IVec3]| CellSet::of_runs(&gone.iter().map(|&c| (c, 1)).collect::<Vec<_>>());
+        let block =
+            |a: IVec3, b: IVec3| (a.z..b.z).flat_map(move |z| (a.y..b.y).flat_map(move |y| (a.x..b.x).map(move |x| IVec3::new(x, y, z)))).collect::<Vec<_>>();
+        // a slab in the air, cut across: one end is free, the other joins a post
+        let slab = |c: IVec3| (0..20).contains(&c.x) && (0..4).contains(&c.y) && (0..4).contains(&c.z);
+        let post = |c: IVec3| (16..20).contains(&c.x) && c.y < 4 && (0..4).contains(&c.z);
+        let gone = set(&block(IVec3::new(8, 0, 0), IVec3::new(9, 4, 4)));
+        let bricks = by_brick(&|c| (slab(c) || post(c)) && c.x != 8);
+        let pieces = freed(&gone, 12, |b| bricks[&b]);
+        assert_eq!(pieces.iter().map(|p| p.len()).collect::<Vec<_>>(), [8 * 16]);
+        assert!(pieces[0].span().1.x < 8);
+        // out of the bounds looked at, it counts as land
+        assert!(freed(&gone, 4, |b| bricks[&b]).is_empty());
+
+        // cell by cell, in rubble of all kinds
+        let mut parted = 0;
+        for seed in 0..60 {
+            let (lo, hi) = (IVec3::new(2, 3, 4), IVec3::new(9 + seed as i32 % 7, 8, 12));
+            let gone = block(lo, hi);
+            let was = |c: &IVec3| c.cmpge(lo).all() && c.cmplt(hi).all();
+            let of_ten = 3 + seed % 4;
+            let solid = |c: IVec3| !was(&c) && crate::rng::hash2(crate::rng::hash2(seed, c.x, c.y), c.z, 0) % 10 < of_ten;
+            let bricks = by_brick(&solid);
+            let (a, b) = (lo - 6, hi - 1 + 6);
+            let (mut seen, mut expected) = (HashSet::default(), vec![]);
+            for start in gone.iter().flat_map(|&c| WAYS.map(|d| c + d)).filter(|&c| solid(c)) {
+                if !seen.insert(start) {
+                    continue;
+                }
+                let (mut open, mut own, mut holds) = (vec![start], vec![], false);
+                while let Some(p) = open.pop() {
+                    own.push(p);
+                    for q in WAYS.map(|d| p + d).into_iter().filter(|&q| solid(q)) {
+                        let out = q.cmplt(a).any() || q.cmpgt(b).any();
+                        holds |= out;
+                        if !out && seen.insert(q) {
+                            open.push(q);
+                        }
+                    }
+                }
+                own.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+                expected.extend(Some(own).filter(|_| !holds));
+            }
+            expected.sort_by_key(|p| (p[0].z, p[0].y, p[0].x));
+            let found = freed(&set(&gone), 6, |b| bricks[&b]);
+            let found: Vec<Vec<IVec3>> = found
+                .iter()
+                .map(|p| {
+                    let mut all: Vec<_> = p.sorted().into_iter().flat_map(|(b, m)| crate::bits::cells(m).map(move |c| b * 8 + c)).collect();
+                    all.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+                    all
+                })
+                .collect();
+            assert_eq!(found, expected, "seed {seed}");
+            parted += found.len();
+        }
+        assert!(parted > 100, "{parted} pieces");
+    }
+
     /// The parts a removal leaves loose.
     fn loose(w: &World, cs: &crate::world::ChangeSet) -> Vec<Vec<(IVec3, MaterialId)>> {
         let mut job = SupportJob::new(merge_runs(cs.runs.iter().map(|r| (r.start, r.len))), vec![]);
@@ -577,6 +659,26 @@ mod tests {
             found += whole.len();
         }
         assert!(found > 40, "{found} parts in all");
+    }
+
+    /// A house weighs more than a tree: a part is found loose however large
+    /// it is.
+    #[test]
+    fn a_whole_building_comes_loose() {
+        let mut w = World::new();
+        let n = 10;
+        (0..n * n * n).for_each(|i| {
+            w.ensure_chunk(IVec3::new(i % n, i / n % n, i / n / n));
+        });
+        w.fill_box(IVec3::ZERO, IVec3::new(320, 8, 320), STONE);
+        w.fill_box(IVec3::new(8, 40, 8), IVec3::new(312, 300, 312), STONE);
+        w.fill_box(IVec3::new(150, 8, 150), IVec3::new(170, 40, 170), STONE);
+        let (_, cs) = w.apply_edit(2, EditShape::Box { min: IVec3::new(150, 20, 150), max: IVec3::new(170, 21, 170) }, AIR);
+        let mut job = SupportJob::new(merge_runs(cs.runs.iter().map(|r| (r.start, r.len))), vec![]);
+        job.run(&w, u64::MAX);
+        let parts = job.take_parts();
+        assert_eq!(parts.iter().map(CellSet::len).collect::<Vec<_>>(), [304 * 260 * 304 + 20 * 20 * 19]);
+        assert_eq!(job.budget_hits, 0);
     }
 
     /// Two-support beam: cut one → fixed; cut both → one moving component.

@@ -18,6 +18,7 @@ use crate::crew::survey;
 use crate::fasthash::FastMap;
 use crate::world::{World, BRICK};
 use glam::IVec3;
+use rayon::prelude::*;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 
@@ -58,8 +59,8 @@ pub(crate) struct Course {
 
 impl Course {
     /// As the land was made.
-    pub(crate) fn made(e: &Edge, a: &Node, b: &Node) -> Self {
-        Self { u: e.u0, head: a.base - b.base, since: e.u }
+    pub(crate) fn made(e: &Edge, more: &More, a: &Node, b: &Node) -> Self {
+        Self { u: more.u0, head: a.base - b.base, since: e.u }
     }
 }
 
@@ -155,27 +156,26 @@ impl Link {
     }
 }
 
-/// What the edges of a node ask of it is in the first half, what it takes to
-/// look at them and to show it in the other.
+/// What a step goes over again and again is in the first half: the less of
+/// it there is, the sooner a flood is done. What its water stands in, and
+/// what is asked now and then, is in the other.
 #[derive(Clone, Debug)]
 #[repr(C, align(64))]
 pub(crate) struct Node {
-    pub col: Column,
-    pub span: Span,
+    /// Edges at this node.
+    pub links: SmallVec<[Link; 5]>,
     /// Water in it, units.
     pub vol: i32,
     /// Its surface, cells ([`Node::settle`]).
     pub level: f32,
     /// Its surface in the land as made with water in it; NaN for any other.
     pub base: f32,
-    /// The level it was laid to rest at, or has had since that last changed
-    /// to speak of.
-    pub lain: f32,
-    /// See [`Basin`].
-    pub made: i32,
-    pub spare: i32,
-    /// The bodies in it.
-    pub stay: Stay,
+    /// The share of the room in it that bodies take up ([`Stay::shut`]).
+    pub shut: f32,
+    /// Its openings are known up to this layer (`i32::MIN`: not looked).
+    pub known: i32,
+    /// The layer over the highest one shown as water (the span's foot: none).
+    pub shown: i32,
     pub state: State,
     /// A river runs through it. At rest it takes and gives any amount.
     pub runs: bool,
@@ -183,12 +183,6 @@ pub(crate) struct Node {
     pub still: bool,
     /// Edges that lead to an awake node.
     near: u8,
-    /// The layer over the highest one shown as water (the span's foot: none).
-    pub shown: i32,
-    /// Its openings are known up to this layer (`i32::MIN`: not looked).
-    pub known: i32,
-    /// The next span in the same column.
-    next: u32,
     /// Steps it has been at rest, and steps a river has run steadily in it.
     pub calm: u8,
     pub steady: u8,
@@ -196,13 +190,25 @@ pub(crate) struct Node {
     pub fresh: bool,
     /// Woken or laid to rest since the last step: it is in [`Net::woken`].
     pub stirred: bool,
-    /// Edges at this node.
-    pub links: SmallVec<[Link; 5]>,
+
+    pub col: Column,
+    pub span: Span,
+    /// See [`Basin`].
+    pub made: i32,
+    pub spare: i32,
+    /// From where to where bodies take up room in it ([`Stay`]).
+    foot: f32,
+    head: f32,
+    /// The level it was laid to rest at, or that a river has had since it
+    /// last changed to speak of.
+    pub lain: f32,
+    /// The next span in the same column.
+    next: u32,
     /// The natural falls that come down on it, each with its ledge.
     pub feeds: Box<[(Column, Veil)]>,
 }
 
-const _: () = assert!(std::mem::size_of::<Node>() == 128 && std::mem::offset_of!(Node, shown) == 64);
+const _: () = assert!(std::mem::size_of::<Node>() == 128 && std::mem::offset_of!(Node, col) == 64);
 
 impl Node {
     pub(crate) fn new(col: Column, span: Span) -> Self {
@@ -210,7 +216,9 @@ impl Node {
             col,
             span,
             vol: 0,
-            stay: Stay::NONE,
+            shut: 0.0,
+            foot: 0.0,
+            head: 0.0,
             level: span.lo as f32,
             lain: span.lo as f32,
             base: f32::NAN,
@@ -238,12 +246,22 @@ impl Node {
     }
 
     pub(crate) fn basin(&self) -> Basin {
-        Basin { span: self.span, stay: self.stay, made: self.made, spare: self.spare }
+        Basin { span: self.span, stay: self.stay(), made: self.made, spare: self.spare }
+    }
+
+    /// The bodies in it.
+    #[inline]
+    pub(crate) fn stay(&self) -> Stay {
+        Stay { foot: self.foot, head: self.head, shut: self.shut }
+    }
+
+    pub(crate) fn crowd(&mut self, stay: Stay) {
+        (self.foot, self.head, self.shut) = (stay.foot, stay.head, stay.shut);
     }
 
     /// Units that stand up to `level` in it.
     pub(crate) fn units_to(&self, level: f32) -> i32 {
-        let (s, span) = (&self.stay, &self.span);
+        let (s, span) = (self.stay(), &self.span);
         let up = span.fill(level.min(span.hi as f32));
         let taken = if s.shut == 0.0 { 0.0 } else { (up.min(span.fill(s.head)) - span.fill(s.foot)).max(0.0) * s.shut };
         let units = (up - taken) * self.layer() as f32;
@@ -310,7 +328,7 @@ impl Node {
 
 /// An opening between two nodes; `a` lies on its low side along its axis.
 #[derive(Clone, Debug)]
-#[repr(C, align(64))]
+#[repr(C, align(32))]
 pub(crate) struct Edge {
     pub a: u32,
     pub b: u32,
@@ -319,7 +337,22 @@ pub(crate) struct Edge {
     /// through in a tick at the pace of the last step, units.
     pub u: f32,
     pub q: i32,
-    /// The same in the land as made (a river's current).
+    pub along: u8,
+    /// The water behind it is so low that it falls.
+    pub falls: bool,
+    /// How many of its ends are awake.
+    awake: u8,
+    /// There is [`More`] to it than that.
+    pub more: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<Edge>() == 32);
+
+/// What there is to some edges besides: those of a river, over a hole and in
+/// the hold of bodies. (Most of a flood has none of it.)
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct More {
+    /// The speed and the units in the land as made (a river's current).
     pub u0: f32,
     pub q0: i32,
     /// How well a ledge of a river lets it over, against any other lip (NaN:
@@ -333,38 +366,20 @@ pub(crate) struct Edge {
     /// along it, m/s, that they hold it at.
     pub grip: f32,
     pub haul: f32,
-    pub along: u8,
-    /// The water behind it is so low that it falls.
-    pub falls: bool,
-    /// How many of its ends are awake.
-    awake: u8,
-    /// It takes the tick in two steps.
-    pub quick: bool,
 }
 
-const _: () = assert!(std::mem::size_of::<Edge>() == 64);
+impl More {
+    pub(crate) const NONE: Self = Self { u0: 0.0, q0: 0, weir: 1.0, held: 0.0, hole: f32::NAN, grip: 0.0, haul: 0.0 };
+
+    fn is_none(&self) -> bool {
+        self.u0 == 0.0 && self.q0 == 0 && self.weir == 1.0 && self.held == 0.0 && self.hole.is_nan() && self.grip == 0.0
+    }
+}
 
 impl Edge {
     /// An opening as the ground has it, with no water in it.
     pub(crate) fn new(a: u32, b: u32, axis: usize, gap: Gap) -> Self {
-        Self {
-            a,
-            b,
-            gap,
-            u: 0.0,
-            q: 0,
-            u0: 0.0,
-            q0: 0,
-            weir: 1.0,
-            held: 0.0,
-            hole: f32::NAN,
-            grip: 0.0,
-            haul: 0.0,
-            along: axis as u8,
-            falls: false,
-            awake: 0,
-            quick: false,
-        }
+        Self { a, b, gap, u: 0.0, q: 0, along: axis as u8, falls: false, awake: 0, more: false }
     }
 
     #[inline]
@@ -427,7 +442,8 @@ pub(crate) struct Once {
 pub(crate) struct Net {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
-    /// By edge.
+    /// By edge. (It is changed by [`Net::change`] and nothing else.)
+    pub mores: Vec<More>,
     pub courses: Vec<Course>,
     free_nodes: Vec<u32>,
     free_edges: Vec<u32>,
@@ -501,6 +517,22 @@ impl Net {
     }
 
     /// The nodes behind them.
+    /// The same, each with what there is more to it.
+    pub(crate) fn ways_on(&self, n: u32) -> impl Iterator<Item = (&Edge, &More)> + Clone {
+        self.nodes[n as usize].links.iter().map(|l| (&self.edges[l.edge()], &self.mores[l.edge()]))
+    }
+
+    /// What there is more to edge `e`.
+    pub(crate) fn more(&self, e: u32) -> &More {
+        &self.mores[e as usize]
+    }
+
+    pub(crate) fn change(&mut self, e: u32, how: impl FnOnce(&mut More)) {
+        let more = &mut self.mores[e as usize];
+        how(more);
+        self.edges[e as usize].more = !more.is_none();
+    }
+
     pub(crate) fn beside(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
         self.ways(n).map(move |e| e.other(n))
     }
@@ -515,6 +547,36 @@ impl Net {
         let found =
             find(Over::Busy(&self.busy), &self.nodes, |i, n, out: &mut Vec<F>| out.extend(Some(n).filter(|n| n.awake()).and_then(|n| look(i as u32, n))));
         found.into_iter().flatten().collect()
+    }
+
+    /// The first `most` in their order of what `look` finds of nodes that are
+    /// stepped.
+    pub(crate) fn first_awake<F: Ord + Send>(&self, most: usize, look: impl Fn(u32, &Node) -> Option<F> + Sync + Send) -> Vec<F> {
+        let first = |mut of: Vec<F>| {
+            if of.len() > most {
+                of.select_nth_unstable(most);
+                of.truncate(most);
+            }
+            of
+        };
+        let found =
+            find(Over::Busy(&self.busy), &self.nodes, |i, n, out: &mut Vec<F>| out.extend(Some(n).filter(|n| n.awake()).and_then(|n| look(i as u32, n))));
+        // (many at a time are sorted out where they were found)
+        let found = found.into_par_iter().fold(Vec::new, |mut a, b| {
+            a.extend(b);
+            if a.len() > 8 * most {
+                first(a)
+            } else {
+                a
+            }
+        });
+        let out = found.reduce(Vec::new, |mut a, b| {
+            a.extend(b);
+            first(a)
+        });
+        let mut out = first(out);
+        out.sort_unstable();
+        out
     }
 
     /// The nodes of a column.
@@ -752,6 +814,10 @@ impl Net {
     /// they are known.
     fn reach(&self, n: u32) -> Option<i32> {
         let node = &self.nodes[n as usize];
+        // (what is known at all is so from a little over its foot on)
+        if node.known >= node.level.ceil() as i32 + AHEAD / 2 {
+            return None;
+        }
         let reach = (node.level.ceil() as i32).max(node.span.lo) + AHEAD;
         ((reach - AHEAD / 2).min(node.span.hi) > node.known).then_some(reach)
     }
@@ -858,32 +924,34 @@ impl Net {
         let (na, nb) = (&self.nodes[a as usize], &self.nodes[b as usize]);
         edge.falls = na.level.min(nb.level) < gap.sill as f32 - super::flow::LIP;
         let upper = if na.level > nb.level { na } else { nb };
+        let mut more = More::NONE;
         if river.is_some() && edge.falls && upper.natural() {
-            edge.weir = f32::NAN;
+            more.weir = f32::NAN;
         }
         if let Some(q0) = river.filter(|_| na.natural() || nb.natural()).and_then(|r| r.flux(na.col, axis)).filter(|&q| q != 0) {
             let up = if q0 > 0 { na } else { nb };
             // (of several openings it is the one at the surface)
             if up.natural() && up.base > gap.sill as f32 && gap.top as f32 >= up.base {
                 let depth = up.base.min(gap.top as f32) - gap.sill as f32;
-                edge.q0 = q0;
-                edge.u0 = q0 as f32 / super::flow::carried(1.0, depth, gap.width);
+                more.q0 = q0;
+                more.u0 = q0 as f32 / super::flow::carried(1.0, depth, gap.width);
                 if up.level > gap.sill as f32 {
-                    (edge.q, edge.u) = (edge.q0, edge.u0);
+                    (edge.q, edge.u) = (more.q0, more.u0);
                 }
             }
         }
         if let Some(&u) = self.past.get(&(axis, self.nodes[a as usize].col, gap.sill)) {
             edge.u = u;
         }
-        self.join(edge, None);
+        self.join(edge, more, None);
     }
 
     /// Put an edge into the slab.
-    pub(crate) fn join(&mut self, edge: Edge, course: Option<Course>) {
+    pub(crate) fn join(&mut self, mut edge: Edge, more: More, course: Option<Course>) {
         let (a, b) = (edge.a, edge.b);
-        let course = course.unwrap_or_else(|| Course::made(&edge, &self.nodes[a as usize], &self.nodes[b as usize]));
-        if edge.q0 != 0 {
+        let course = course.unwrap_or_else(|| Course::made(&edge, &more, &self.nodes[a as usize], &self.nodes[b as usize]));
+        edge.more = !more.is_none();
+        if more.q0 != 0 {
             for n in [a, b] {
                 let n = &mut self.nodes[n as usize];
                 n.runs = n.natural();
@@ -892,10 +960,12 @@ impl Net {
         let slot = self.free_edges.pop().unwrap_or(self.edges.len() as u32);
         if slot as usize == self.edges.len() {
             self.edges.push(edge);
+            self.mores.push(more);
             self.courses.push(course);
             self.gives.push([0; 2]);
         } else {
             self.edges[slot as usize] = edge;
+            self.mores[slot as usize] = more;
             self.courses[slot as usize] = course;
         }
         for (end, (k, far)) in [(a, b), (b, a)].into_iter().enumerate() {
@@ -915,11 +985,15 @@ impl Net {
     /// as far as there have to be looked at again.
     pub(crate) fn holes_changed(&mut self, lo: IVec3, hi: IVec3) {
         let far = LARGEST as i32;
-        for e in self.edges.iter_mut().filter(|e| e.a != NONE && !e.hole.is_nan()) {
+        for i in 0..self.edges.len() {
+            let e = &self.edges[i];
+            if !e.more || e.a == NONE || self.mores[i].hole.is_nan() {
+                continue;
+            }
             let c = self.nodes[e.a as usize].col;
             let near = (lo.x - far..=hi.x + far).contains(&c.0) && (lo.z - far..=hi.z + far).contains(&c.1);
             if near && (lo.y..=hi.y + 1).contains(&e.gap.sill.div_euclid(BRICK)) {
-                e.hole = f32::NAN;
+                self.change(i as u32, |more| more.hole = f32::NAN);
             }
         }
     }
@@ -938,14 +1012,14 @@ impl Net {
         let brings = node.counted() - had;
         self.stir(n);
         for l in &self.nodes[n as usize].links {
-            let e = &mut self.edges[l.edge()];
+            let (e, more) = (&mut self.edges[l.edge()], &self.mores[l.edge()]);
             let (a, b) = (&self.nodes[e.a as usize], &self.nodes[e.b as usize]);
             let steady = [a, b].iter().any(|n| n.state == State::Steady);
             if !steady && !e.live() {
-                (e.u, e.q) = (e.u0, e.q0);
+                (e.u, e.q) = (more.u0, more.q0);
             }
             let course = &mut self.courses[l.edge()];
-            *course = if steady { Course { u: e.u, head: a.level - b.level, since: e.u } } else { Course::made(e, a, b) };
+            *course = if steady { Course { u: e.u, head: a.level - b.level, since: e.u } } else { Course::made(e, more, a, b) };
         }
         brings
     }

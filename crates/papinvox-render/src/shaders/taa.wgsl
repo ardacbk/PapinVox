@@ -45,7 +45,7 @@ fn history_depth(d: f32) -> f32 {
     return log2(1.0 + d);
 }
 
-// In place of a depth: fire, a spark or a mote was drawn here.
+// In place of a depth: fire or something that flies was drawn here.
 const FIRE: f32 = -3.0;
 
 fn to_ycocg(c: vec3<f32>) -> vec3<f32> {
@@ -226,8 +226,8 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (mismatch) { a = mix(a, 1.0, smoothstep(0.1, 1.0, motion)); }
     let wc = a * luma_w(cur);
     let wh = (1.0 - a) * luma_w(hist);
-    // Fire changes faster than the blend follows: its pixels (drawn with
-    // alpha towards 0) show mostly this frame.
+    // Fire and what flies past change faster than the blend follows: their
+    // pixels (drawn with alpha towards 0) show mostly this frame.
     let quick = 1.0 - clamp(mark, 0.0, 1.0);
     let outc = mix((cur * wc + hist * wh) / (wc + wh), fresh, 0.85 * quick);
     textureStore(out_tex, o, vec4<f32>(outc, select(depth, FIRE, quick > 0.01)));

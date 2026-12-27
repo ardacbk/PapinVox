@@ -15,7 +15,7 @@ fn sky_fill(up: f32) -> vec3<f32> {
     let low = 1.0 - smoothstep(0.12, 0.6, P.sky_sun.y);
     day *= mix(vec3<f32>(1.0), vec3<f32>(0.85, 0.75, 0.66), low);
     let night = mix(vec3<f32>(0.012, 0.015, 0.026), vec3<f32>(0.030, 0.042, 0.080), up);
-    return mix(day, night, P.key_light.w) * (1.0 - 0.3 * P.lights_f.w);
+    return mix(day, night, P.key_light.w) * (1.0 - 0.3 * P.lights_f.w) + vec3<f32>(0.62, 0.72, 1.0) * (P.lights_f.z * (0.35 + 0.65 * up));
 }
 
 // Shared climate field in world metres. See the demo's weather module.
@@ -24,13 +24,17 @@ fn cold_belt(local: vec2<f32>) -> f32 {
     let cold = sin((p.x - 40.0 - P.snow.y) * 0.038 + 0.32 * sin(p.y * 0.052) + 0.12 * sin(p.y * 0.18));
     return smoothstep(-0.19,0.32,cold);
 }
+// Optical depth of the snow in the air along so many metres. The flakes
+// occupy just the space near the eye. Beyond it the suspended snow scatters
+// daylight as a soft, cold haze, up to SNOW_HIGH metres.
+const SNOW_HIGH: f32 = 60.0;
+fn snow_depth(metres: f32) -> f32 {
+    return max(metres - 3.0, 0.0) * 0.007 * P.cam_up.w;
+}
 // Optical depth through the lower atmosphere. All distances are metres.
 fn air_scatter(metres: f32, mid_height: f32) -> vec3<f32> {
     let low_air = 1.0 - smoothstep(35.0, 230.0, mid_height);
-    // The flakes occupy just the space near the eye. Beyond it the
-    // suspended snow scatters daylight as a soft, cold haze.
-    let veil = max(metres - 3.0, 0.0) * 0.007 * P.cam_up.w;
-    let depth = veil + max(metres - 10.0, 0.0) * mix(0.00016, 0.00046, low_air) * (1.0 + 1.6 * P.lights_f.w);
+    let depth = snow_depth(metres) + max(metres - 10.0, 0.0) * mix(0.00016, 0.00046, low_air) * (1.0 + 1.6 * P.lights_f.w);
     return vec3<f32>(1.0) - exp(-depth * vec3<f32>(0.78, 0.98, 1.24));
 }
 

@@ -44,7 +44,7 @@ pub(crate) struct Taa {
 }
 
 impl Taa {
-    pub(crate) fn new(device: &wgpu::Device, size: (u32, u32), screen: &Screen, blit: &Blit) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, size: (u32, u32), screen: &Screen, blit: &Blit, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("taa"), source: wgpu::ShaderSource::Wgsl(TAA_WGSL.into()) });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let view_dimension = wgpu::TextureViewDimension::D2;
@@ -63,7 +63,7 @@ impl Taa {
         });
         let pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("taa"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
-        let pipeline = compute_pipeline(device, &pipeline_layout, &module, "resolve");
+        let pipeline = compute_pipeline(device, &pipeline_layout, &module, "resolve", cache);
         let params = uniform_buffer::<TaaParams>(device, "taa params");
         let views = Self::frames(device, size);
         let groups = Self::groups(device, &layout, &params, screen, &views, blit);

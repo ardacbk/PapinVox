@@ -298,6 +298,11 @@ fn make_column(far: &FarLand, cache: &ColumnCache, cx: i32, cz: i32) -> Column {
 
 impl Stream {
     /// The land around the landscape `p`; None for worlds without far land.
+    /// What the land is made from.
+    pub(crate) fn land(&self) -> &GenParams {
+        self.far.params()
+    }
+
     pub fn new(p: &GenParams) -> Option<Self> {
         let far = Arc::new(FarLand::new(p)?);
         let r = half_chunks(LOAD_HALF_M).div_euclid(BLOCK) + 1;
@@ -522,6 +527,7 @@ impl Sim {
         st.loaded_count += keys.len() as u64;
         st.tell(Note::Loaded(keys));
         self.rigid.forget_chunks(&coords);
+        self.strain.meet(&self.world, &coords);
         self.fire.meet(&self.world, &coords);
     }
 
@@ -546,6 +552,7 @@ impl Sim {
             st.columns.insert((*cx, *cz), (from.min(rows.start), to.max(rows.end)));
         }
         self.rigid.forget_chunks(&coords);
+        self.strain.meet(&self.world, &coords);
         self.fire.meet(&self.world, &coords);
     }
 
@@ -687,6 +694,7 @@ impl Sim {
         }
         self.stream.as_ref().unwrap().tell(Note::Gone(columns));
         self.rigid.forget_chunks(&coords);
+        self.strain.meet(&self.world, &coords);
         discard(freed);
     }
 

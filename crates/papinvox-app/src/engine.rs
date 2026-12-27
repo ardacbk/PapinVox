@@ -41,6 +41,7 @@ mod regions;
 pub use fieldwork::{young_tree, Effort, Gauge, Model, Planting, Supply, Tally};
 pub use regions::BoxOp;
 mod shapes;
+mod storm;
 mod stride;
 pub(crate) use menu::branded_loading;
 use menu::Menu;
@@ -442,9 +443,14 @@ pub struct Engine {
     /// What the last tick changed in the terrain, and what the uploads
     /// waiting for the renderer changed (see [`Engine::take_terrain_change`]).
     tick_change: Option<papinvox_render::TerrainChange>,
+    /// So many of the changes of the tick under way are in that already.
+    noted: usize,
     upload_change: Option<papinvox_render::TerrainChange>,
     walking_world: exterior::WalkingWorld,
     stride: stride::Stride,
+    storm: storm::Storm,
+    /// Show how hard what is built is loaded ([`papinvox_core::strain`]).
+    pub show_loads: bool,
     size: IVec3,
     next_op: u64,
     /// The tool that was used last, and when it is ready for the next stroke
@@ -530,6 +536,8 @@ impl Engine {
             sim,
             walking_world: Default::default(),
             stride: Default::default(),
+            storm: Default::default(),
+            show_loads: false,
             origin,
             camera: Camera::look_at(Vec3::ZERO, Vec3::X, 70.0),
             player: None,
@@ -571,6 +579,7 @@ impl Engine {
             uploads: Vec::new(),
             distance: distance::Distance::around(IVec2::new(size.x, size.z) / 2),
             tick_change: None,
+            noted: 0,
             upload_change: None,
             size,
             next_op: 1,
@@ -895,6 +904,7 @@ impl Engine {
     /// The cells are given in world positions and need not be in the world.
     /// Returns the body's id.
     pub fn spawn_body(&mut self, cells: &[(IVec3, MaterialId)]) -> u64 {
+        self.settle();
         self.sim.spawn_body(VoxelBody::from_world_cells(0, cells))
     }
 
@@ -912,6 +922,7 @@ impl Engine {
     /// `None` when there is no such body. Like [`Engine::spawn_body`] it
     /// is not a command: the game keeps account of it.
     pub fn remove_body(&mut self, id: u64) -> Option<Vec<(MaterialId, u64)>> {
+        self.settle();
         let i = self.sim.bodies.iter().position(|b| b.id == id)?;
         let body = self.sim.bodies.remove(i);
         if self.held.is_some_and(|(h, _)| h == id) {
@@ -968,6 +979,7 @@ impl Engine {
     /// commands and the game's own data ([`Game::save_data`]).
     /// [`Engine::load`] reads it back.
     pub fn save<G: Game>(&mut self, game: &G) -> Vec<u8> {
+        self.settle();
         self.build_event(BuildEvent::Settle);
         let data = game.save_data(self);
         let data = if game.save_player() { self.pack_player(&data) } else { data };
@@ -979,6 +991,7 @@ impl Engine {
     /// the running state is kept. Undo history and the carried piece are
     /// dropped. The game gets its data back in [`Game::load_data`].
     pub fn load<G: Game>(&mut self, game: &mut G, bytes: &[u8]) -> Result<papinvox_core::save::CheckpointInfo, String> {
+        self.settle();
         let (p, _) = papinvox_core::save::read_header(bytes)?;
         if !papinvox_core::save::same_scene(&p, &self.origin) {
             return Err(format!("the save belongs to another world (seed {}, {} chunks, {:?})", p.seed, p.chunks, p.scene));
@@ -1034,13 +1047,10 @@ impl Engine {
         if let Some((belt, building)) = toolset {
             self.offer_tools(&belt, &building);
         }
-        self.history.clear();
-        self.edits.clear();
+        self.forget_edits();
         self.anchor = None;
         self.held = None;
         self.lifting = None;
-        self.effects = Effects::new();
-        self.view.clear_effects = true;
         sim.world.clear_dirty();
         sim.encode_bodies = true;
         self.brush_pulse = None;
@@ -1070,6 +1080,21 @@ impl Engine {
         }
     }
 
+    /// What stands now is how it begins: nothing that was done so far can be
+    /// undone, and no dust of it hangs in the air. For a game that puts
+    /// something up by the player's own tools before there is anybody to play.
+    pub fn begin_here(&mut self) {
+        self.build_event(BuildEvent::Reset);
+        self.forget_edits();
+    }
+
+    fn forget_edits(&mut self) {
+        self.history.clear();
+        self.edits.clear();
+        self.effects = Effects::new();
+        self.view.clear_effects = true;
+    }
+
     /// Uploads for the GPU mirror since the last call (the window layer
     /// sends them to the renderer).
     pub fn take_uploads(&mut self) -> Vec<Upload> {
@@ -1094,6 +1119,24 @@ impl Engine {
     /// [`Engine::step`] without bringing the GPU mirror up to date: once a
     /// frame does for all of its ticks.
     pub(crate) fn tick<G: Game>(&mut self, game: &mut G) {
+        self.begin_tick(game);
+        self.finish_tick();
+    }
+
+    /// The tick that has begun, if one has, is finished here and now. (Who
+    /// takes the world as a whole, to save it or to put a body into it, has
+    /// to wait for the solver.)
+    pub(crate) fn settle(&mut self) {
+        if self.sim.begun() {
+            self.finish_tick();
+            self.sync_grid();
+        }
+    }
+
+    /// The first half of a tick, up to where the solver takes the bodies
+    /// ([`Sim::begin`]).
+    pub(crate) fn begin_tick<G: Game>(&mut self, game: &mut G) {
+        self.settle();
         self.work_on();
         let tick = self.sim.tick;
         for (body, dir, speed, _) in self.launches.extract_if(.., |l| l.3 < tick) {
@@ -1105,11 +1148,20 @@ impl Engine {
         self.walk_on();
         self.carry();
         self.follow_land();
-        let changes = self.sim.step();
+        self.sim.begin();
+        self.tick_change = self.tick_change.max(Self::kind_of(self.sim.changes()));
+        self.noted = self.sim.changes().len();
+    }
+
+    /// The rest of it ([`Sim::finish`]), and what there is to see and hear
+    /// of the whole.
+    pub(crate) fn finish_tick(&mut self) {
+        let changes = self.sim.finish();
         if !self.sim.fire.steam.is_empty() {
             self.effects.quench(&self.sim.world, &self.sim.fire.steam);
             self.ambience_due = 0.;
         }
+        self.storm_tick();
         self.field_feedback(&changes);
         for &(at, drain, units) in &self.sim.pumped {
             let litres = units as f32 / papinvox_core::water::LITRE as f32;
@@ -1121,39 +1173,44 @@ impl Engine {
             self.effects.pump(surface.as_vec3() + Vec3::splat(0.5), drain, litres);
             self.brush_pulse = Some((self.clock(), drain));
         }
-        // Changes in a canopy or a fire can arrive every tick. Coalesce
-        // grass scans for them, but expose newly dug ground immediately.
-        let wet = |m| !blocks_ray(m);
-        let litter = |m| wet(m) || papinvox_core::material::is_foliage(m) || matches!(m, ids::EMBER | ids::CHAR);
-        // (what the water shows has no runs)
-        let shown = changes.iter().any(|cs| cs.runs.is_empty() && !cs.bricks.is_empty());
-        self.tick_change = self.tick_change.max(shown.then_some(papinvox_render::TerrainChange::Water));
-        for r in changes.iter().flat_map(|cs| cs.runs.iter()) {
-            let change = {
-                use papinvox_render::TerrainChange;
-                if wet(r.old) && wet(r.new) {
-                    TerrainChange::Water
-                } else if (litter(r.old) && litter(r.new)) || r.new == ids::EMBER {
-                    TerrainChange::Unknown
-                } else {
-                    TerrainChange::Ground
-                }
-            };
-            self.tick_change = self.tick_change.max(Some(change));
-            if change == papinvox_render::TerrainChange::Ground {
-                break;
-            }
-        }
+        self.tick_change = self.tick_change.max(Self::kind_of(&changes[self.noted.min(changes.len())..]));
         let object = |m: MaterialId| papinvox_core::object::family(m).is_some();
-        if changes.iter().any(|cs| cs.runs.iter().any(|r| object(r.old) || object(r.new))) {
+        if changes.iter().any(|cs| cs.turned().any(|(old, new)| object(old) || object(new))) {
             self.object_rev += 1;
         }
-        if let Some((op, dist)) = self.lifting.take() {
+        // (one that was asked for since the tick began has yet to come)
+        if let Some((op, dist)) = self.lifting.take_if(|l| !self.sim.awaits(l.0)) {
             if let Some(&(_, id)) = self.sim.lifted.iter().find(|l| l.0 == op) {
                 self.held = Some((id, dist));
             }
         }
         self.impact_sounds();
+        drop(changes);
+    }
+
+    /// What `changes` did to the land, for the grass. Changes in a canopy or
+    /// a fire can arrive every tick: they wait for each other, but newly dug
+    /// ground shows at once.
+    fn kind_of(changes: &[papinvox_core::world::ChangeSet]) -> Option<papinvox_render::TerrainChange> {
+        use papinvox_render::TerrainChange;
+        let wet = |m| !blocks_ray(m);
+        let litter = |m| wet(m) || papinvox_core::material::is_foliage(m) || matches!(m, ids::EMBER | ids::CHAR);
+        // (what the water shows has no runs)
+        let shown = changes.iter().any(|cs| !cs.tells_cells() && !cs.bricks.is_empty());
+        let mut most = shown.then_some(TerrainChange::Water);
+        for (old, new) in changes.iter().flat_map(|cs| cs.turned()) {
+            most = most.max(Some(if wet(old) && wet(new) {
+                TerrainChange::Water
+            } else if (litter(old) && litter(new)) || new == ids::EMBER {
+                TerrainChange::Unknown
+            } else {
+                TerrainChange::Ground
+            }));
+            if most == Some(TerrainChange::Ground) {
+                break;
+            }
+        }
+        most
     }
 
     /// A body whose velocity changed sharply this tick hit something: a
@@ -1240,12 +1297,15 @@ impl Engine {
             }
         }
         self.settings.dt = if self.paused() { 0.0 } else { dt.min(0.1) * self.controls.time_pace };
-        let sway = self.settings.sway * (1. - self.settings.snow[1].clamp(0., 1.));
-        self.effects.falling_leaves(&self.grid, self.camera.pos, self.settings.wind, sway, self.settings.dt);
+        self.storm_frame();
+        let gale = self.settings.storm.gale;
+        // (bad weather washes the air clean, and has leaves of its own)
+        let sway = self.settings.sway * (1. - self.settings.snow[1].clamp(0., 1.)) * (1. - self.settings.storm.cover);
+        self.effects.falling_leaves(&self.grid, self.camera.pos, self.settings.wind + gale, sway, self.settings.dt);
         let rain = self.settings.liquid_rain();
         if rain > 0.0 {
             // Queue rain rings before update collects this frame's water impacts.
-            self.effects.rain(self.camera.pos, rain, self.settings.wind * 0.5, self.settings.dt);
+            self.effects.rain(self.camera.pos, rain, self.settings.wind * 0.5 + gale * 0.8, self.settings.dt);
         }
         self.ambience_due -= dt;
         if self.ambience_due <= 0. {
@@ -1352,6 +1412,8 @@ impl Engine {
             rain: self.settings.liquid_rain(),
             fire: fire.min(1.0),
             fire_at: (fire > 0.0).then(|| fire_at / fire),
+            wind: self.wind_about(),
+            rumble: self.rumble_about(),
         }
     }
 

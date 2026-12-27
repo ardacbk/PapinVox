@@ -40,8 +40,11 @@ Each crate keeps what it embeds: `papinvox-core/assets/` holds the forest model,
   copy for another thread costs nothing to speak of. What is written after it
   is copied first, and only that: the directory, a table, a block, a chunk.
 - Who changes cells by the brick says so (`Patch`: a brick, a mask of its
-  cells, their material). `World::write_bricks` keeps a record for undo and
-  for what reacts to it, `World::write_patches` (the water) none. The new
+  cells, their material). `World::write_bricks` keeps a record of every cell,
+  for undo. `World::write_patches` (water, snow, earth that is heaped up)
+  tells which cells changed only where something solid came or went. That is
+  found where the cells are written and not left to who writes them: the
+  solver's land, the search for support and the loads all go by it. The new
   chunks can be painted ahead on another thread, from a snapshot. At the
   tick they are due they take the places of the old ones, and only those
   that somebody wrote to in between are painted again.
@@ -80,9 +83,14 @@ keeps busy.
 
 - **Ticks** have a crew of their own, one thread less than there are cores.
   What shares its work out inside a tick does so among them.
-- **What a tick will wait for** (the water's turn, a support search, the body
-  of a felled tree) is done by a second crew, so that a tick in the middle of
-  one simulation never takes up another's.
+- **What a tick will wait for** is done by crews of its own, so that a tick in
+  the middle of one simulation never takes up another's: one for support
+  searches and the bodies of what comes loose, one for the water's turn, one
+  for the solver of the bodies. Loads are worked out in three rows
+  (`crew::queue`), each with threads of its own that take one structure after
+  the other. In one common pool a thread that waits for its share of a small
+  structure picks up a piece of a large one, and the small one is done no
+  sooner than the large one.
 - **Background work** has threads for each kind (`Background`): the land the
   simulation loads next, the land drawn in fine cells round the eye, and the
   coarse levels. Together they take half of the cores, the more urgent kind
@@ -122,6 +130,8 @@ arrives first. Then a tick runs, in order:
    What is taken out holds nothing up, so a search that looked at it goes on
    with the land as it was, and a search of its own asks what the new cut
    left loose. Only something put in where it looked makes it start over.
+   One whose cut lies in a part that is on its way out already is answered:
+   it waits for that part and is through with it.
    `Sim::breaks` names the axe strokes that cut through what they met, and
    `Sim::parted` tells, once the search is through, whether a tree came down
    or only a limb. The larger a part is, the
@@ -146,13 +156,20 @@ arrives first. Then a tick runs, in order:
    again.
    Nothing may cross more than a column in a step:
    where deep water runs fast that takes two steps a tick, there and right
-   beside it and nowhere else. Whole units move, 1/131 072 of a litre each
+   beside it and nowhere else. Openings with nothing but plain water at both
+   ends, as most of a flood's are, are worked out in lots of 64
+   (`sheet.rs`): the same sums as `Edge::run` with no question among them, so
+   the processor does several at once. What only a river, a fall or a body
+   adds is kept apart (`net::More`), and the step reads it only where there
+   is some. Whole units move, 1/131 072 of a litre each
    (`LITRE`), so the volume adds up to the last one. Water that pours
    over a lip is a sheet on one ballistic path with a queue of what is
    on each tick of it (`fall.rs`): a tick costs one step of the queue
    however tall the fall is. Out of a hole under water it is pressed at
    (2 g h)^0.5. What stands in the path meets the water
    there, and a sheet cut off from its lip falls on its own old way.
+   What plunges into deep water spreads a fifth of its way down to each
+   side before it counts there, as a jet does.
    Drops are what leaves by itself: jets, splashes, what runs off a body.
    A body is felt in 10 cm blocks made from its brick masks
    (`couple.rs`). It is lifted by what of it is under the surface and
@@ -228,8 +245,12 @@ used by the impulse solver. On a fixed shaft the bearing carries
 the perpendicular gyroscopic moment. Removing the joint restores
 free precession. The terrain mirror includes the swept bounds of
 each turning body. The rotational speed of the fastest corner and
-the angular speed divide the tick into up to 32 collision passes.
+the angular speed divide the tick into up to 32 collision passes,
+which share the steps the solver takes in a tick.
 The targets per pass are one collision cell of arc and 30 degrees.
+Each pass looks at every body that is awake again. With many of them,
+and most of all where they lie on each other, there is time for fewer
+passes (`spin::cost`, `spin::touching`).
 Spring and joint loads
 use the impulse accumulated over the full tick.
 
@@ -278,14 +299,143 @@ stays aligned with the build. When two pieces separate, they receive
 opposite impulses proportional to the reduced mass.
 
 A small cut into a large body keeps the surviving piece in its local frame.
-The body subtracts the removed material from its mass moments and reports
-the changed local box with its previous shape revision. Physics updates the
-10 cm collider cells in that box and the renderer repacks the affected
-bricks. A consumer that missed a revision rebuilds from the full shape.
+The body subtracts the removed material from its mass moments and keeps the
+bricks that changed with each of its last eight revisions
+(`VoxelBody::cut_since`). Physics updates the 10 cm collider cells there and
+the renderer repacks those bricks. A consumer that missed more than that
+rebuilds from the full shape.
+
+**Heaps.** What a house comes down as is hundreds of pieces that all touch,
+and one chip that rocks on top would keep every one of them awake. A piece
+that has not got away from its place for half a second, that lies on the ground or
+on others that do, and that nothing leans on which may still go, is bedded
+(`physics/bed.rs`): to the solver it is ground. What comes at it faster than
+half a metre a second makes it loose again the step before it arrives. So does
+whatever is on its way and pushes it harder than it holds, a cut or a hole
+beside it, water, a hand, and ground that shakes harder than it holds, which
+follows from where it is held up and how high its middle is. Something large may
+break before it slides: while the ground shakes it by more than it is known to
+bear (`Strain::frail`), it is no ground either. Ground weighs on
+nothing, so a bedded piece would not notice that what it lies on goes away: it
+knows which pieces it was bedded on, and as soon as one of them is loose, moved,
+cut or gone, so is it, with all that lies on it in turn. Pieces
+that only lean on one another do not count: all of them lie. With more than a
+hundred bodies awake the solver goes over the contacts less often than for one
+crate that lands on its edge, and those that rest begin a step with the forces
+they had in the last one (`manifolds::carry_on`), so that the weight of a heap
+need not be found again every time. No more than what would give the lighter of
+the two a quarter of a metre a second is taken over: a stone that was ground
+under a house bore all of it, and nothing says what bore the stone. Begun with
+that, it would be shot out from there when it is loose again.
 
 A stroke (`field/sweep.rs`) is worked out by the brick too: bricks a brush
 covers whole or misses are settled at once, and only those on its rim ask
 cell by cell.
+
+**Loads.** Support asks whether a thing is held at all. `strain.rs` asks
+whether what holds it is strong enough; it is off until `Command::Strain`. A
+survey on another thread cuts what is built into the lumps of cells of every
+40 cm (`strain/lumps.rs`) and makes a section of every face between two of
+them (`strain/section.rs`): its area, its moments, and in fibres of 5 cm what
+each part of it stands, so that iron in a brick wall takes the pull that the
+brick cannot. A lump is a stiff block with six ways to move, a face a spring.
+The equations of a structure are ordered by nested dissection and factored
+once (`strain/solve.rs`), then solved for its weight, for the ground
+accelerating along x, y and z, for the wind on its skin from each side
+(`strain/skin.rs`), for water standing and running against it, and for the
+snow and bodies on it. A tick only adds those answers up, each times how much
+of it there is just then. A bound over whole structures and then a short list
+of the faces nearest their limit keep that to a fraction of the faces. What a
+structure answers to a quake is that of a swing of its own period.
+
+A frame put up at once shows strains in every corner that no wall has which
+went up course by course, because mortar creeps and hands on what is too much
+for it. So where the weight alone asks more than half of what a face stands,
+that face is made softer and the frame settles again (conjugate gradients with
+the factored matrix, a few steps), the worst first and the others after them,
+until nothing is asked much or it gets no better. Pressure, bending and sliding
+are eased each by itself: a joint holds against sliding by what presses it, and
+one that lost both alike would slide as before. A crack that is pulled opens at
+once and carries nothing. A face that is still asked
+the same after it got softer has nothing beside it that could take over; the
+others do not wait for it. The best balance found is the one that counts:
+masonry that can stand does. Wind and quakes find the frame as stiff as it was
+built. Trees do not
+creep. They grew where they were strained, so that no limb under 12 cm gives
+way before a storm does, while thicker wood is as strong as its section, which
+an axe can make smaller. In strong wind they furl: its force on them grows with
+the speed to the power 1.3. A structure is a tree by its bark, or if it is all
+logs with leaves.
+
+A face that is asked for more than it stands cracks: cells leave the world in
+the joints of the masonry or along the grain, the survey runs again for the
+chunks it touched, and what is cut off is found by the search for support.
+Masonry that its weight holds shut only shows a line one cell deep. The two
+sides of such a crack stand on one another without holding on to each other:
+they are crushed, slide or tip, and they do so with the whole bed they are
+part of, as far as the wall is thick. What pushes them past what holds them
+gives them speed, the next swing of the ground takes it away again, and they
+come apart when they have moved a third of the wall's thickness on one
+another. So a cracked tower stands on when the ground is quiet, and a wall
+that is thrown out of its bed falls.
+
+Surveys and solutions arrive a number of ticks later that follows from their
+size, never from when a thread is done; three structures are worked on at
+once. Until then a structure acts as what it was before it cracked, except that
+beside a fresh crack only what is worse off still breaks: a building does not
+hold its breath while somebody works out how it stands.
+
+As a whole a structure slides on the ground against its friction and rocks on
+its edge like a block (`Frame::moves`). The ground cannot shake it harder than
+it holds it. Past half the way to where it tips over, or when it has slid by a
+third of its breadth, it goes as a body with the speed and spin it has. Before
+that it is still drawn where it was built.
+
+However something comes off the land, its cracks go with it. Each of them knows
+which columns of cells it parts (`Opened`), also when no structure has it any
+more. The first thing that happens to a new body is that it falls into the parts
+that they make of it (`Strain::came_off`). Nothing is lost between those and
+there is no gap that they could drop through: the cells along a crack stay with
+one side or the other (`support/pieces.rs`, `along_a_crack`). A crack that does
+not go all through stays shut. It bears what presses on it and rubs, and opens
+only when it is pulled or pushed along harder than that (`Frame::shut`). Iron
+goes on through it and holds it shut until it yields (`Section::tie`).
+
+What has come loose is not one hard lump either (`strain/loose.rs`). A body of
+more than a metre and 150 kg has a frame of the same lumps and faces, kept as
+long as it moves. How it sped up in a tick is known from the solver, so every
+lump of it pushes with its own inertia, and it is held where it touches
+something. Where a face is asked for more than it stands the body
+cracks there, on through what is left until nothing more is asked too much. A
+brick house that is set down gently stays whole. One that falls on its side
+from half a metre goes into some three hundred pieces. A joint holds a body
+too, at the cells it is tied to: a cord along its line, any other in every
+direction. What hangs from the body by joints and touches nothing else is a
+load instead (`contacts.rs`, `ties`): what it weighs and what it takes to speed
+it up pull and turn at the joints it hangs by. The solver's own impulses are
+not asked, because it mixes the directions of a joint while it solves them.
+
+**What nature does.** `nature.rs` knows how strong the wind blows and how the
+ground shakes at a place and a tick, from the events it was given
+(`Command::Nature`); `sim/disaster.rs` does it to the world. The gusts are
+three sizes of eddies carried along by the mean wind, a whirlwind is a Vatistas
+vortex with inflow and updraft, a quake is a sum of swings with the peak and
+spectrum that its magnitude and distance give. The ground does not move:
+bodies feel its acceleration, structures through their frame. The wind pushes
+bodies by their silhouette and is stopped by what stands before them. A slide
+cuts a slab out of a slope into clods, with a scarp above and a chute below
+that leads out of the hill. While they flow each is a grain, one ball with a
+fraction of its friction and a turning that its earth soaks up, on ground whose
+slope is that of the land and not of its steps (`physics::Flow`). A clod that
+has come to rest beds in, holds on again, and is laid down column by column,
+the lowest first: it is ground once more, as many cells as it was
+(`sim/heap.rs`). Only its ball is kept out of a wall, not all of its cells, so
+the ground for it is looked for from its middle outward: what of it is in the
+wall lies down before that, neither on top of it nor behind. Then it runs apart
+until it stands no steeper than 45 degrees, but for lumps of a cell or two. It
+never goes where another body lies, which would then be inside the ground. Who
+stands where the land rises comes up with it. Snow comes down on a few columns
+of chunks a tick, thinner where the wind takes it and deeper behind walls.
 
 The walking player (`player.rs`) is moved by the app on its own clock, ahead
 of a world that is late. It
@@ -342,8 +492,8 @@ open uplands and stone on steep faces.
 
 The woody skeleton of a mixed body makes its contacts.
 Leaves still contribute to rendering, edits, mass and buoyancy. Isolated
-foliage has its own collider. The window loop polls `Sim::step_ready` before each
-tick, so the camera goes on while a tick would have to wait for other threads.
+foliage has its own collider. The window loop polls `Sim::waits_for` before each
+half of a tick, so the camera goes on while it would have to wait for other threads.
 The headless runner still blocks at the same publication tick.
 
 In `Scene::Gorge` a winding
@@ -388,8 +538,9 @@ drag relative to the local current. The drag rate grows with relative
 speed up to a cap, so a fast entry slows down more than a gentle drift.
 
 `fire.rs` tracks the expiry tick of each burning 10 cm block.
-`Command::Ignite` lights fuel and every sixth tick a deterministic
-spread step chars or consumes cells. An index of the bricks that burn
+`Command::Ignite` lights fuel. In every sixth tick, each chunk in
+another one, a deterministic step chars or consumes its cells and lets
+the fire spread. An index of the bricks that burn
 (`fire/contact.rs`) says where water can put something out, without a search
 of the land. Removal triggers the same support
 search as digging. A detached block keeps its remaining burn time in
@@ -432,8 +583,9 @@ differences in motion.
 
 `papinvox-render` keeps a GPU copy of the grid (`raycast::GpuGrid`): a two-level
 index (groups of 4³ bricks, then bricks) and a pool of packed bricks. After
-each tick only the bricks that changed are uploaded. Bricks with the same
-packed words use one record. The table that finds a record by its content
+each tick only the bricks that changed are packed anew. They are written page
+by page and the pages sent in as few pieces as their places allow. Bricks with
+the same packed words use one record. The table that finds a record by its content
 takes 17 bytes each, as the words themselves are compared in the pool.
 A record on the GPU is laid out for the rays (`packed/rays.rs`): the masks
 lie by blocks of 4³ cells, two words side by side each, and the brick's entry
@@ -704,10 +856,25 @@ the drawing.
 
 **Frames and ticks.** A frame is never kept waiting for the world (`pace.rs`).
 The ticks that come due with it run first, as long as what the last one left
-to other threads is back (`Sim::step_ready`, `Sim::waits_for`) and there is
-time. One that cannot run yet comes after the drawing, when the graphics card
-is busy and the processor would stand by. What cannot be caught up is given
-up, and the world then runs slower than the clock.
+to other threads is back (`Sim::waits_for`) and there is time. One that cannot
+run yet comes after the drawing, when the graphics card is busy and the
+processor would stand by. What cannot be caught up is given up, and the world
+then runs slower than the clock.
+
+**A tick in halves.** When a slope or a wall comes down, moving the bodies
+takes longer than all the rest of a tick together. So a tick is cut in two
+where the solver has them: `Sim::begin` does everything up to there and lends
+the bodies out (`crew::Lent`), and `Sim::finish` takes them back, breaks what
+they hit and sends the water on. `Sim::step` is both at once and comes to the
+same, bit for bit. In between any number of frames can be drawn. The world is
+what the first half made of it, the bodies are where the tick before left
+them, and whoever walks among them meets copies of their shapes there
+(`physics::Shells`), so that nobody waits for the solver. A command that is
+given meanwhile is for the next tick (`Sim::next_tick`, `Sim::awaits`). Saving,
+loading, and putting a body into the world by hand finish the tick first. The
+bodies are drawn on their way from the last tick but one to the last at the
+rate at which the ticks come, so what falls in a world that is late falls more
+slowly, but does not stutter.
 
 **The player's clock.** Whoever plays does not wait for the world either
 (`engine/stride.rs`). The walker steps 60 times a second whether the world is
@@ -715,7 +882,9 @@ there or late, and is seen between its last two steps, as moving bodies are.
 The hands go by the same clock (`Engine::clock`): the pace of a tool, the
 swing of an axe and the pose of the hand are as quick in a world that lags as
 in one that does not. Each stroke still finds the land as the one before left
-it, so there is one a tick of the world at most.
+it, so there is one a tick of the world at most. Only the axe does not ask
+for that: a blow is heard and its chips fly when it lands, on the beat, and
+what it cut the world shows when it has come round to it.
 
 **The land in the distance.** `engine/distance.rs` has workers build the coarse
 levels for distant pixels and the far land round the eye in fine cells, from

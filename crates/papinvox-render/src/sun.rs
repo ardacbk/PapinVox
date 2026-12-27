@@ -332,7 +332,7 @@ fn layered(device: &wgpu::Device, label: &str, size: u32, layers: usize, format:
 }
 
 impl Sun {
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) -> Self {
         let slots = Slots::new(
             device,
             "sun map",
@@ -342,7 +342,7 @@ impl Sun {
         let map_views = layered(device, "sun maps", MAP_N as u32, MAPS * CASCADES, SUN_MAP_FORMAT);
         let glass_views = layered(device, "glass before the sun", if any_finish() { MAP_N as u32 } else { 1 }, MAPS, SUN_GLASS_FORMAT);
         Self {
-            pipeline: compute_pipeline(device, &slots.pipeline_layout(device, &[]), module, "sun_depth"),
+            pipeline: compute_pipeline(device, &slots.pipeline_layout(device, &[]), module, "sun_depth", cache),
             slots,
             map_views,
             glass_views,

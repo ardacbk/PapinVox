@@ -109,10 +109,11 @@ pub(super) struct FieldKit {
     pub(super) swing: Option<u64>,
     /// The sculpting gesture of the held button.
     pen: Option<sculpt::Pen>,
-    /// The blow that cut the wood it met through, and whether it brought a
-    /// tree down. The axe rests until that is known, and after a tree until
-    /// it is pressed anew; when only a limb fell it goes on.
-    cut: Option<(u64, bool)>,
+    /// The blows that cut the wood they met through, while it is not known
+    /// yet whether they brought a tree down. The axe keeps its beat.
+    cuts: Vec<u64>,
+    /// One did: the axe rests until it is pressed anew.
+    felled: bool,
     launched: Option<u64>,
     seat: Option<watercraft::Seat>,
     pub(super) props: props::Props,
@@ -159,7 +160,8 @@ impl Default for FieldKit {
             waypoint: None,
             swing: None,
             pen: None,
-            cut: None,
+            cuts: vec![],
+            felled: false,
             launched: None,
             seat: None,
             props: Default::default(),
@@ -511,13 +513,17 @@ impl Engine {
                 Err(i) => self.field.harvest.insert(i, (m, n)),
             }
         }
-        for p in std::mem::take(&mut self.field.pending) {
+        // (a stroke that was made since the tick began has yet to come)
+        let (coming, made) = std::mem::take(&mut self.field.pending).into_iter().partition(|p| self.sim.awaits(p.id));
+        self.field.pending = coming;
+        let made: Vec<Pending> = made;
+        for p in made {
             if let Some(&(_, index)) = self.sim.strokes.iter().find(|&&(id, _)| id == p.id) {
                 if p.mode.moves_soil() {
                     self.effects.earth(&changes[index], p.at, p.radius);
                 }
                 if self.sim.breaks.contains(&p.id) {
-                    self.field.cut = Some((p.id, false));
+                    self.field.cuts.push(p.id);
                 }
                 self.history.push(p.id);
                 self.stroke_fx(p.at.as_vec3() + Vec3::splat(0.5), p.radius, p.mode, p.material);
@@ -531,9 +537,10 @@ impl Engine {
                 .into();
             }
         }
-        if let Some((op, false)) = self.field.cut {
-            if let Some(&(_, down)) = self.sim.parted.iter().find(|p| p.0 == op) {
-                self.field.cut = down.then_some((op, true));
+        for &(op, down) in &self.sim.parted {
+            if let Some(i) = self.field.cuts.iter().position(|&c| c == op) {
+                self.field.cuts.remove(i);
+                self.field.felled |= down;
             }
         }
         self.follow_skiff();
@@ -546,7 +553,6 @@ impl Engine {
             return;
         }
         if let Stroke::Hew { .. } = mode {
-            self.chips(at, material, radius > Self::bite(false));
             return;
         }
         let cpm = Self::cells_per_metre();

@@ -2,7 +2,7 @@
 // transport can use larger cells. Geometry uses a 2x2x2 subdivision of
 // each world voxel. No continuous opacity, camera-facing cards or blended
 // edges. All rays hitting a face see one quantised temperature.
-struct FirePage { origin: vec4<f32>, previous: array<u32, 27>, pad: u32 };
+struct FirePage { origin: vec4<f32>, previous: array<u32, 27>, open: u32 };
 @group(1) @binding(0) var<storage,read> fire_pages: array<FirePage>;
 @group(1) @binding(1) var<storage,read> fire_bounds: array<vec4<u32>>;
 @group(1) @binding(2) var hot: texture_3d<f32>;
@@ -27,9 +27,8 @@ fn fire_cell(p:vec3<f32>, origin:vec4<f32>, tile:vec3<f32>, cpm:f32) -> vec3<f32
     let q = (p-origin.xyz)/origin.w;
     let g = textureSampleLevel(hot,fire_sampler,(tile+q)/144.0,0.0);
     if g.r < 0.09 {return vec3<f32>(-1.0);}
-    let time = P.sun_dir.w;
-    let wind = P.sway.zw*(0.1+0.3*P.sway.y);
-    let drift = vec3<f32>(wind.x,1.48,wind.y)*time;
+    // (how far the wind has carried them is added up: it changes)
+    let drift = vec3<f32>(P.lod_f.y,1.48*P.sun_dir.w,P.lod_f.w);
     // Distinct, oblique axes for each detail band keep the texture
     // lattice out of alignment with rows of fuel voxels.
     let u = p/cpm-drift;

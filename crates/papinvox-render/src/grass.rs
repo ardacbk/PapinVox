@@ -267,7 +267,7 @@ pub struct Grass {
 impl Grass {
     /// `module`: the trace with the effects and [`source`]; `draw_module`:
     /// particles.wgsl.
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, draw_module: &wgpu::ShaderModule) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, draw_module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) -> Self {
         let slots = Slots::new(
             device,
             "grass",
@@ -301,9 +301,9 @@ impl Grass {
         };
         let tiles = (TILES * TILES) as u64;
         Self {
-            scan: compute_pipeline(device, &layout, module, "grass_scan"),
-            show: compute_pipeline(device, &layout, module, "grass_show"),
-            draw: effects::effect_pipeline(device, &draw_layout, draw_module, "vs_grass"),
+            scan: compute_pipeline(device, &layout, module, "grass_scan", cache),
+            show: compute_pipeline(device, &layout, module, "grass_show", cache),
+            draw: effects::effect_pipeline(device, &draw_layout, draw_module, "vs_grass", cache),
             slots,
             draw_slots,
             blades: buffer("grass blades", tiles * TILE_BLADES * 8, U::empty()),

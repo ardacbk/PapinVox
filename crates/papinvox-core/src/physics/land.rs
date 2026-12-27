@@ -10,15 +10,17 @@
 //! What a block holds follows from the world alone, whatever has been
 //! mirrored next to it and when.
 
+use super::cells::Cells;
 use super::{join, stops_half, Span, BLOCK, PCELL_M};
+use crate::fasthash::FastMap;
 use crate::world::{Brick, World, BRICK, CHUNK};
 use crate::RES;
 use glam::{IVec3, Vec3};
 use rapier3d::parry::bounding_volume::{Aabb, BoundingSphere};
 use rapier3d::parry::mass_properties::MassProperties;
 use rapier3d::parry::query::{PointProjection, PointQuery, Ray, RayCast, RayIntersection};
-use rapier3d::parry::shape::{FeatureId, Shape, ShapeType, SharedShape, TypedShape, Voxels};
-use std::collections::{BTreeMap, BTreeSet};
+use rapier3d::parry::shape::{FeatureId, Shape, ShapeType, SharedShape, TypedShape};
+use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 /// The land has no edge, but the solver sorts what it holds by bounds: these
@@ -30,26 +32,26 @@ type Skin = [u64; BRICK as usize];
 
 /// The collider's shape.
 #[derive(Clone)]
-pub(super) struct Ground(Arc<RwLock<Voxels>>);
+pub(super) struct Ground(Arc<RwLock<Cells>>);
 
 impl Ground {
-    pub fn cells(&self) -> RwLockReadGuard<'_, Voxels> {
+    pub fn cells(&self) -> RwLockReadGuard<'_, Cells> {
         self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl RayCast for Ground {
     fn cast_local_ray_and_get_normal(&self, ray: &Ray, max: f32, solid: bool) -> Option<RayIntersection> {
-        self.cells().cast_local_ray_and_get_normal(ray, max, solid)
+        self.cells().voxels().cast_local_ray_and_get_normal(ray, max, solid)
     }
 }
 
 impl PointQuery for Ground {
     fn project_local_point(&self, p: Vec3, solid: bool) -> PointProjection {
-        self.cells().project_local_point(p, solid)
+        self.cells().voxels().project_local_point(p, solid)
     }
     fn project_local_point_and_get_feature(&self, p: Vec3) -> (PointProjection, FeatureId) {
-        self.cells().project_local_point_and_get_feature(p)
+        self.cells().voxels().project_local_point_and_get_feature(p)
     }
 }
 
@@ -85,19 +87,19 @@ impl Shape for Ground {
 
 pub(super) struct Land {
     ground: Ground,
-    blocks: BTreeMap<(i32, i32, i32), Skin>,
+    blocks: FastMap<(i32, i32, i32), Skin>,
     /// Blocks to look at (again).
     due: BTreeSet<(i32, i32, i32)>,
-    /// What was edited since the last refresh in blocks not mirrored so far.
-    news: BTreeMap<(i32, i32, i32), Span>,
+    /// What was edited in each block since the last refresh.
+    news: FastMap<(i32, i32, i32), Span>,
     /// The exposed cells mirrored.
     pub count: usize,
 }
 
 impl Land {
     pub fn new() -> Self {
-        let none = Voxels::new(Vec3::splat(PCELL_M), &[]);
-        Self { ground: Ground(Arc::new(RwLock::new(none))), blocks: BTreeMap::new(), due: BTreeSet::new(), news: BTreeMap::new(), count: 0 }
+        let none = Cells::new(PCELL_M, &[]);
+        Self { ground: Ground(Arc::new(RwLock::new(none))), blocks: FastMap::default(), due: BTreeSet::new(), news: FastMap::default(), count: 0 }
     }
 
     pub fn shape(&self) -> SharedShape {
@@ -111,15 +113,20 @@ impl Land {
         }
     }
 
-    /// Something was edited between the cells `lo` and `hi`.
+    /// Something was edited between the cells `lo` and `hi`, all in one
+    /// block.
     pub fn edited(&mut self, lo: IVec3, hi: IVec3) {
-        for b in around(lo, hi) {
-            if self.blocks.contains_key(&b) {
-                self.due.insert(b);
-            } else {
-                self.news.entry(b).and_modify(|at| *at = join(*at, (lo, hi))).or_insert((lo, hi));
-            }
+        let b = super::key(lo.div_euclid(IVec3::splat(BLOCK)));
+        self.news.entry(b).and_modify(|at| *at = join(*at, (lo, hi))).or_insert((lo, hi));
+        if !self.blocks.is_empty() {
+            self.moved(lo, hi);
         }
+    }
+
+    /// What was edited of late that the skin of block `b` depends on.
+    fn news_round(news: &FastMap<(i32, i32, i32), Span>, b: (i32, i32, i32)) -> Option<Span> {
+        let beside = (-1..=1).flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| (b.0 + x, b.1 + y, b.2 + z))));
+        beside.filter_map(|n| news.get(&n).copied()).filter(|&(lo, hi)| around(lo, hi).any(|a| a == b)).reduce(join)
     }
 
     /// The land from cell `lo` to cell `hi` came or went.
@@ -138,7 +145,7 @@ impl Land {
         let due: Vec<_> = std::mem::take(&mut self.due).into_iter().collect();
         let skins = crate::crew::survey(|| (), &due, |(), &(x, y, z)| skin(world, IVec3::new(x, y, z)));
         let mut cells = self.ground.0.write().unwrap_or_else(PoisonError::into_inner);
-        let mut out = vec![];
+        let (mut out, mut changes) = (vec![], vec![]);
         for (block, skin) in due.into_iter().zip(skins) {
             let was = self.blocks.insert(block, skin);
             let mut at: Option<Span> = None;
@@ -149,16 +156,17 @@ impl Land {
                     other &= other - 1;
                     let q = IVec3::from(block) * BRICK + IVec3::new(k % BRICK, k / BRICK, z as i32);
                     let bare = now >> k & 1 != 0;
-                    cells.set_voxel(q, bare);
+                    changes.push((q, bare));
                     self.count = if bare { self.count + 1 } else { self.count - 1 };
                     at = Some(at.map_or((q, q), |a| join(a, (q, q))));
                 }
             }
             out.extend(match was {
                 Some(_) => at.map(|(lo, hi)| (lo * RES, (hi + 1) * RES - 1)),
-                None => news.get(&block).copied(),
+                None => Self::news_round(&news, block),
             });
         }
+        cells.change(&changes);
         out
     }
 
@@ -168,7 +176,7 @@ impl Land {
 
     /// Is there anything in cell `q` (10 cm) for a body to touch?
     pub fn has(&self, q: IVec3) -> bool {
-        self.ground.cells().voxel_state(q).is_some_and(|s| !s.is_empty())
+        self.ground.cells().has(q)
     }
 
     pub fn blocks(&self) -> usize {

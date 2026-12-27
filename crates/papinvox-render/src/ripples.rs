@@ -78,7 +78,7 @@ pub(crate) fn ripple_extent() -> wgpu::Extent3d {
 }
 
 impl Ripples {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let tex = |label| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -108,7 +108,7 @@ impl Ripples {
             module: &module,
             entry_point: Some("ripple_step"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         let bg = std::array::from_fn(|i| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -226,5 +226,6 @@ cargo run --release -p papinvox-demo -- --looks my_looks.txt          # use anot
 cargo run --release -p papinvox-core --example determinism            # GPU-free simulation, run twice, digests compared
 cargo run --release -p papinvox-core --example determinism -- --scenario river     # water load scenario
 cargo run --release -p papinvox-core --example determinism -- --checkpoint-at 300  # save mid-run, load, compare with the uninterrupted run
+cargo run --release -p papinvox-core --example flood                  # time a flood: a lake that rises behind a dam and comes down
 cargo test --release --workspace                                      # GPU tests are skipped when no adapter is available
 ```

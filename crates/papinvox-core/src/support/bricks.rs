@@ -13,7 +13,7 @@ const X0: u64 = 0x0101_0101_0101_0101;
 const X7: u64 = X0 << 7;
 
 /// The ways to a cell's six neighbours, down first.
-pub(super) const WAYS: [IVec3; 6] = [IVec3::NEG_Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::Y];
+pub(crate) const WAYS: [IVec3; 6] = [IVec3::NEG_Y, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::Y];
 /// The way back from each.
 const BACK: [usize; 6] = [5, 2, 1, 4, 3, 0];
 
@@ -37,7 +37,7 @@ pub(super) fn grow(m: &Bits) -> Bits {
 
 /// The neighbours of `m` in the next brick, the way [`WAYS`]`[way]`.
 #[inline]
-pub(super) fn spill(m: &Bits, way: usize) -> Bits {
+pub(crate) fn spill(m: &Bits, way: usize) -> Bits {
     match way {
         0 => m.map(|w| w << 56),
         1 => m.map(|w| (w & X7) >> 7),
@@ -100,7 +100,7 @@ pub(super) fn flood_across(from: &Bits, within: &Bits, axis: usize) -> Bits {
 }
 
 /// What `from` is joined to by cells of `within`, in the brick.
-pub(super) fn flood(from: &Bits, within: &Bits) -> Bits {
+pub(crate) fn flood(from: &Bits, within: &Bits) -> Bits {
     let mut now = and(from, within);
     if *within == ALL && any(&now) {
         return ALL;
@@ -164,7 +164,7 @@ impl CellSet {
 
     /// Add `cells` of brick `b`.
     #[inline]
-    pub(super) fn add(&mut self, b: IVec3, cells: &Bits) {
+    pub(crate) fn add(&mut self, b: IVec3, cells: &Bits) {
         let m = self.bricks.entry(b).or_insert(NONE);
         self.len += count(&less(cells, m));
         *m = or(m, cells);
@@ -183,6 +183,20 @@ impl CellSet {
 
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The cells it goes from and to, along each axis.
+    pub(crate) fn span(&self) -> (IVec3, IVec3) {
+        crate::bits::span_of(self.bricks.iter().map(|(&b, &m)| (b, m)))
+    }
+
+    /// The first of its cells, by z, then y, then x.
+    pub(crate) fn start(&self) -> Option<IVec3> {
+        crate::bits::start_of(self.bricks.iter().map(|(&b, &m)| (b, m)))
     }
 
     pub(super) fn clear(&mut self) {

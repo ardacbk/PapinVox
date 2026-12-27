@@ -45,7 +45,7 @@ use crate::gen::{GenParams, Scene, GENERATOR_VERSION};
 use crate::joint::{Drive, End, Joint, JointKind};
 use crate::material::CATALOG_VERSION;
 use crate::replay::{parse_replay, write_replay};
-use crate::sim::{Sim, SupportRecord};
+use crate::sim::{Knock, Sim, SupportRecord};
 use crate::stream::Columns;
 use crate::support::fell::Felled;
 use crate::support::{Change, WorkRecord};
@@ -57,7 +57,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 23;
+pub const FORMAT_VERSION: u32 = 24;
 /// The oldest format that is still read.
 const OLDEST_FORMAT: u32 = 21;
 
@@ -374,6 +374,7 @@ pub fn write_checkpoint(sim: &Sim, p: &GenParams) -> Vec<u8> {
 /// [`write_checkpoint`] with the game's own data (score, inventory, ...),
 /// stored as given and handed back in [`CheckpointInfo::game_data`].
 pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<u8> {
+    assert!(!sim.begun(), "a tick is under way");
     let mut o = Out::default();
     o.0.extend_from_slice(MAGIC);
     o.u32(FORMAT_VERSION);
@@ -432,9 +433,68 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
             });
         });
     });
+    put_nature(&mut o, sim);
     let h = fnv(&o.0);
     o.u64(h);
     o.0
+}
+
+fn put_nature(o: &mut Out, sim: &Sim) {
+    let n = &sim.nature;
+    o.bool(sim.strain.on());
+    for v in [n.wind.from.x, n.wind.from.z, n.wind.to.x, n.wind.to.z, n.wind.ramp, n.rain] {
+        o.f32(v);
+    }
+    o.u64(n.wind.since);
+    for v in [n.drift.x, n.drift.y] {
+        o.u64(v.to_bits());
+    }
+    let live = n.live.iter().map(|l| crate::sim::TimedCommand { tick: l.since, seq: 0, cmd: crate::sim::Command::Nature(l.event.clone()) });
+    o.str(&write_replay(&live.collect::<Vec<_>>()));
+    o.list(&n.flowing, |o, c| {
+        o.u64(c.id);
+        o.u64(c.until);
+        o.u32(c.tries);
+    });
+    o.list(&sim.knocks, |o, k| {
+        o.u64(k.tick);
+        o.vec3(k.at);
+        o.vec3(k.dir);
+        o.f32(k.push);
+    });
+}
+
+/// What nature was doing, and whether loads broke things.
+fn get_nature(i: &mut In, tick: u64) -> R<(crate::nature::Nature, bool, Vec<Knock>)> {
+    let mut n = crate::nature::Nature::default();
+    if i.format < 24 {
+        return Ok((n, false, vec![]));
+    }
+    let strain = i.bool()?;
+    let mut v = [0.0; 6];
+    for v in &mut v {
+        *v = i.f32()?;
+    }
+    let since = i.u64()?;
+    n.wind = crate::nature::Wind { from: Vec3::new(v[0], 0.0, v[1]), to: Vec3::new(v[2], 0.0, v[3]), since, ramp: v[4] };
+    n.rain = v[5];
+    n.drift = glam::DVec2::new(f64::from_bits(i.u64()?), f64::from_bits(i.u64()?));
+    for c in parse_replay(&i.str()?)? {
+        match c.cmd {
+            crate::sim::Command::Nature(event) if event.valid() && c.tick <= tick => n.live.push(crate::nature::Live { since: c.tick, event }),
+            _ => return Err("corrupt weather in save".into()),
+        }
+    }
+    n.flowing = i.list(20, |i| Ok(crate::nature::Clod { id: i.u64()?, until: i.u64()?, tries: i.u32()? }))?;
+    if since > tick || !v.iter().all(|v| v.is_finite()) || !n.drift.is_finite() {
+        return Err("corrupt weather in save".into());
+    }
+    n.learn();
+    let knocks = i.list(36, |i| Ok(Knock { tick: i.u64()?, at: i.vec3()?, dir: i.vec3()?, push: i.f32()? }))?;
+    if knocks.iter().any(|k| k.tick > tick || !(k.at.is_finite() && k.dir.is_finite() && k.push.is_finite())) {
+        return Err("corrupt blow in save".into());
+    }
+    Ok((n, strain, knocks))
 }
 
 fn put_header(o: &mut Out, tick: u64, p: &GenParams, game_data: &[u8]) {
@@ -531,6 +591,13 @@ fn put_body(o: &mut Out, b: &VoxelBody) {
     o.bool(b.sleeping);
     o.f32(b.drowsy_s);
     o.u32(b.still);
+    o.vec3(b.lay.middle);
+    o.quat(b.lay.turn);
+    o.u32(b.lay.ticks);
+    o.option(b.bedded.as_ref(), |o, bed| {
+        o.f32(bed.holds);
+        o.list(&bed.on, |o, id| o.u64(*id));
+    });
     o.option(b.rest, |o, f| crate::water::put_force(o, &f));
     o.option(b.fall.as_ref(), |o, f| {
         o.vec3(f.dir);
@@ -574,6 +641,12 @@ fn get_body(i: &mut In, tick: u64) -> R<VoxelBody> {
     b.sleeping = i.bool()?;
     b.drowsy_s = i.f32()?;
     b.still = i.u32()?;
+    if i.format < 24 {
+        b.lie_here();
+    } else {
+        b.lay = crate::body::Lay { middle: i.vec3()?, turn: i.quat()?, ticks: i.u32()? };
+        b.bedded = i.option(|i| Ok(crate::physics::Bed { holds: i.f32()?, on: i.list(8, In::u64)? }))?;
+    }
     b.rest = if i.format < 22 { None } else { i.option(crate::water::get_force)? };
     b.fall = i.option(|i| Ok(Fall { dir: i.vec3()?, foot: i.vec3()?, stump: i.f32()?, since: i.u64()?, down: i.u64()?, shed: i.u16()? }))?;
     if b.fall.as_ref().is_some_and(|f| f.since > tick || f.down > tick || f.shed > 1000) {
@@ -612,7 +685,8 @@ fn put_job(o: &mut Out, j: &SupportRecord, tick: u64) {
         o.u64(f.op);
         f.sides.iter().for_each(|side| put_bricks(o, side));
     });
-    o.list(&j.since, put_run);
+    o.list(&j.since, put_swap);
+    o.list(&j.parted, |o, n| o.u32(*n));
     o.option(j.work.as_ref(), |o, w| {
         o.list(&w.changes, |o, c| {
             put_bricks(o, &c.removed);
@@ -622,14 +696,6 @@ fn put_job(o: &mut Out, j: &SupportRecord, tick: u64) {
         o.u32(w.known as u32);
         o.bool(w.going_on);
     });
-}
-
-/// Cells in a row that changed.
-fn put_run(o: &mut Out, r: &CellRun) {
-    o.ivec(r.start);
-    o.u32(r.len);
-    o.u16(r.old);
-    o.u16(r.new);
 }
 
 /// The cells of a brick that changed alike.
@@ -677,13 +743,21 @@ fn get_job(i: &mut In, tick: u64) -> R<SupportRecord> {
         Ok(Felled { sides: [get_bricks(i)?, get_bricks(i)?], axis, dir, op })
     };
     let felled = if i.format < 22 { i.option(felled)?.into_iter().collect() } else { i.list(29, felled)? };
-    let since = if i.format < 22 { vec![] } else { i.list(20, get_run)? };
+    let since = match i.format {
+        ..22 => vec![],
+        22 | 23 => Swap::of_runs(&i.list(20, get_run)?),
+        _ => i.list(80, get_swap)?,
+    };
+    let parted = if i.format < 24 { vec![] } else { i.list(4, In::u32)? };
+    if parted.len() > crate::sim::PARTED_MOST || parted.iter().any(|n| *n as usize > since.len()) {
+        return Err("corrupt support search in save".into());
+    }
     let work = |i: &mut In| {
         let changes = i.list(8, |i| Ok(Change { removed: get_bricks(i)?, placed: get_bricks(i)? }.into()))?;
         Ok(WorkRecord { changes, on_place: i.bool()?, known: i.u32()? as usize, going_on: i.bool()? })
     };
     let work = if i.format < 22 { None } else { i.option(work)? };
-    Ok(SupportRecord { seeds, felled, units, ready: wait.is_some(), publish_at: tick + wait.unwrap_or(0), since, work })
+    Ok(SupportRecord { seeds, felled, units, ready: wait.is_some(), publish_at: tick + wait.unwrap_or(0), since, parted, work })
 }
 
 fn put_joint(o: &mut Out, j: &Joint) {
@@ -836,6 +910,7 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         }
         Ok((focus, columns, ordered))
     })?;
+    let (nature, strain, knocks) = get_nature(&mut i, tick)?;
     if i.at != i.b.len() {
         return Err("extra bytes at the end of the save".into());
     }
@@ -861,6 +936,9 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
     if let Some((focus, columns, ordered)) = stream {
         sim.restore_stream(focus, columns, ordered);
     }
+    sim.nature = nature;
+    sim.knocks = knocks;
+    sim.strain.turn(strain);
     sim.log = log;
     for c in queue {
         sim.submit_timed(c);

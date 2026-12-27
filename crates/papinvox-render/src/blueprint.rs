@@ -306,7 +306,7 @@ pub(crate) struct BlueprintPass {
 }
 
 impl BlueprintPass {
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, module: &wgpu::ShaderModule) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) -> Self {
         let slots =
             Slots::new(device, "blueprint", wgpu::ShaderStages::VERTEX_FRAGMENT, &[PARAMS, PALETTE, DEPTH, LOOK_PARAMS, LOOK_NOISE, LOOK_LUT, LOOK_SAMPLER]);
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -320,7 +320,7 @@ impl BlueprintPass {
             label: Some("blueprint models"),
             entries: &[entry(0, wgpu::BufferBindingType::Uniform), entry(1, stored), entry(2, stored)],
         });
-        let pipeline = Self::compile(device, format, &slots, &layout, module);
+        let pipeline = Self::compile(device, format, &slots, &layout, module, cache);
         Self { slots, layout, pipeline, format, view: uniform_buffer::<View>(device, "blueprint view"), shown: None }
     }
 
@@ -330,6 +330,7 @@ impl BlueprintPass {
         slots: &Slots,
         models: &wgpu::BindGroupLayout,
         module: &wgpu::ShaderModule,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blueprint"),
@@ -345,12 +346,12 @@ impl BlueprintPass {
             depth_stencil: None,
             multisample: Default::default(),
             multiview: None,
-            cache: None,
+            cache,
         })
     }
 
-    pub(crate) fn recompile(&self, device: &wgpu::Device, module: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
-        Self::compile(device, self.format, &self.slots, &self.layout, module)
+    pub(crate) fn recompile(&self, device: &wgpu::Device, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) -> wgpu::RenderPipeline {
+        Self::compile(device, self.format, &self.slots, &self.layout, module, cache)
     }
 
     pub(crate) fn group(&self, device: &wgpu::Device, bound: &Bound) -> wgpu::BindGroup {

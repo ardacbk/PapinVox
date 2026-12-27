@@ -81,8 +81,13 @@ impl Engine {
     /// The development keys: F1–F4 and F6 views, F10 the info panel, O, H,
     /// L, J, N and M parts of the picture, Z, I and X light, clouds and
     /// rain, T, Y and U the clock, K support on placement, V vsync, P
-    /// counters. Was `code` one of them?
+    /// counters. Was `code` one of them? What they switch is for this run
+    /// ([`Engine::for_this_run`]).
     pub fn development_key(&mut self, code: KeyCode) -> bool {
+        self.for_this_run(|e| e.develop(code))
+    }
+
+    fn develop(&mut self, code: KeyCode) -> bool {
         let s = &mut self.settings;
         match code {
             KeyCode::F1 => s.debug_mode = 0,

@@ -586,7 +586,7 @@ impl Engine {
     fn stamp_preview(&mut self) {
         let Some(p) = self.clipboard.clone() else { return };
         let drop = self.drop_origin(p.size);
-        let blocked = self.stamp_blocked(&p, drop) || self.sim.rigid.body_in_box(drop.as_vec3(), (drop + p.size).as_vec3()).is_some();
+        let blocked = self.stamp_blocked(&p, drop) || self.sim.body_in_box(drop.as_vec3(), (drop + p.size).as_vec3()).is_some();
         // The floating preview only marks the corners. The full wireframe
         // belongs to the fixed stamp on the targeted surface.
         let color = if blocked { [1.0, 0.3, 0.18, 1.0] } else { GOLD };
@@ -824,6 +824,14 @@ impl Engine {
         }
     }
     fn menu_action<G: Game>(&mut self, game: &mut G, a: Action) {
+        let before = self.settings_now();
+        self.act_on_menu(game, a);
+        // (a game's own page says itself what is for this run only)
+        if !matches!(a, Action::Game(_)) {
+            self.chosen_since(&before);
+        }
+    }
+    fn act_on_menu<G: Game>(&mut self, game: &mut G, a: Action) {
         match a {
             Action::Game(id) => game.menu_button(self, id),
             Action::Build(id) => {

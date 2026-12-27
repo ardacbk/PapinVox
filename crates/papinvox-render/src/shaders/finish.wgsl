@@ -13,10 +13,11 @@
 //
 // Nearly all of the images are faint (a window looked at straight on gives
 // back a twelfth of the light). Those are worked out for one pixel in four,
-// another one each frame, and lent to the three beside it. So there are three
-// passes: finish_lend works out what is lent, finish does the pixels that get
-// by with it, and finish_own the others, which it lists: rays among pixels
-// that have none would hold those up.
+// the very faint ones for one in sixteen, another one each frame, and lent to
+// those beside it. Rays among pixels that have none would hold those up, so
+// they are listed first and then followed: lend_ask lists what is to be lent
+// and lend_make works it out, finish does the pixels that get by with it and
+// lists the others, and finish_own does those.
 
 @group(0) @binding(36) var fx_depth: texture_depth_2d;
 
@@ -281,9 +282,11 @@ fn cell_tilt(cell: vec3<f32>, n: vec3<f32>, amount: f32) -> vec3<f32> {
     return normalize(n + (v - n * dot(v, n)) * amount);
 }
 
-// Below this share of the light a mirror image is faint, and below that one
-// nobody sees it.
+// Below this share of the light a mirror image is faint, below the next (a
+// clean pane looked at squarely gives back 0.08) very faint, and below the
+// last nobody sees it.
 const FAINT: f32 = 0.3;
+const VERY_FAINT: f32 = 0.15;
 const UNSEEN: f32 = 0.005;
 // Less frost than this gives no light of its own worth the rays.
 const FROSTED: f32 = 0.1;
@@ -296,22 +299,77 @@ const LENDS: u32 = 3u;
 const LENT_IMAGE: u32 = 256u;
 const LENT_GLOW: u32 = 512u;
 
-// The pixels that need rays of their own, and how many groups of OWN_GROUP
-// there are of them.
-struct OwnRays {
+// Rays wanted, and how many groups of RAY_GROUP there are of them. (Lanes of a
+// group whose pixels want none would wait for those that do, so that a few
+// rays strewn over the picture took as long as one for each pixel.) First
+// those for what is lent, a pixel and a place (`lend_ask`), then the pixels
+// that need rays of their own (`finish`).
+struct Wanted {
     groups: atomic<u32>,
     count: atomic<u32>,
-    pixels: array<u32>,
+    rays: array<u32>,
 };
-@group(0) @binding(53) var<storage, read_write> own_rays: OwnRays;
+@group(0) @binding(53) var<storage, read_write> wanted: Wanted;
+const RAY_GROUP: u32 = 128u;
 
-fn lent_at(px: vec2<u32>) -> u32 {
-    return ((px.y / 2u) * ((P.resolution.x + 1u) / 2u) + px.x / 2u) * LENDS;
+fn want(px: vec2<u32>, slot: u32) {
+    let i = atomicAdd(&wanted.count, 1u);
+    wanted.rays[i] = px.x | (px.y << 14u) | (slot << 28u);
+    if (i % RAY_GROUP == 0u) { atomicAdd(&wanted.groups, 1u); }
+}
+
+// The pixel and the place of ray `i`.
+fn wanted_ray(i: u32) -> vec3<u32> {
+    let v = wanted.rays[i];
+    return vec3<u32>(v & 0x3FFFu, (v >> 14u) & 0x3FFFu, v >> 28u);
+}
+
+fn squares() -> vec2<u32> { return (P.resolution.xy + 1u) / 2u; }
+
+fn lent_by(square: vec2<u32>) -> u32 {
+    return (square.y * squares().x + square.x) * LENDS;
+}
+
+// The square of each four (a block) that makes very faint images for all of
+// them this frame: each in its turn, once each of its pixels had one.
+fn block_turn() -> vec2<u32> {
+    let round = P.resolution.z >> 2u;
+    return vec2<u32>(round & 1u, ((round >> 1u) ^ round) & 1u);
 }
 
 // Whether what is lent is of the surface here.
 fn is_lent(v: vec4<u32>, kind: u32, face: u32, t: f32) -> bool {
     return (v.y & (kind | 0xFFu)) == (kind | face) && abs(bitcast<f32>(v.x) - t) < 0.03 * t + 1.0;
+}
+
+// The image lent to pixel `px` in place `slot` for `m`, in w whether there is
+// one. A very faint one is of any of the blocks close by, so that the blocks do
+// not show. A rough surface scatters what it shows, each ray its own way: there
+// neighbours that all took the same one would show as blotches, so each takes
+// one from somewhere round it.
+fn borrowed(px: vec2<u32>, slot: u32, m: Image) -> vec4<f32> {
+    let swing = vec2<f32>(noise_px(px, 51u), noise_px(px, 52u)) * 2.0 - 1.0;
+    let stray = 10.0 * m.rough;
+    let much = brightest(m.share);
+    for (var i = select(2, 0, much > VERY_FAINT); i < 8; i++) {
+        // the square near by and its own, then the same of the blocks, then
+        // the blocks beside it
+        let beside = vec2<f32>(select(0.0, f32(2 * i - 9) * 4.0, i == 4 || i == 5), select(0.0, f32(2 * i - 13) * 4.0, i > 5));
+        let away = select(select(beside, swing * (2.0 + stray), i == 2), swing * stray, i == 0);
+        let from_px = vec2<f32>(px) + 0.5 + away;
+        if (any(from_px < vec2<f32>(0.0)) || any(from_px >= vec2<f32>(P.resolution.xy))) { continue; }
+        let square = select(vec2<u32>(from_px) / 4u * 2u + block_turn(), vec2<u32>(from_px) / 2u, i < 2);
+        if (any(square >= squares())) { continue; }
+        let loan = lent[lent_by(square) + slot];
+        if (is_lent(loan, LENT_IMAGE, m.face, m.t)) { return vec4<f32>(unpack_light(loan.z), 1.0); }
+    }
+    return vec4<f32>(0.0);
+}
+
+// Whether the square `square` makes the image `m` for others.
+fn lends(square: vec2<u32>, m: Image) -> bool {
+    let much = brightest(m.share);
+    return much > UNSEEN && much <= FAINT && (much > VERY_FAINT || all((square & vec2<u32>(1u)) == block_turn()));
 }
 
 // A colour in one word: nine bits each and an exponent for the three.
@@ -481,37 +539,42 @@ fn behind_pane(way: Through, p: Pane, frost: f32, glare: f32) -> Through {
     return Through(way.left * glass_clear(p.m, p.through) * ((1.0 - glare) * (1.0 - 0.35 * frost)), p.t + p.through);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn finish_lend(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (any(gid.xy >= (P.resolution.xy + 1u) / 2u)) { return; }
-    // the pixel whose turn it is
-    let px = gid.xy * 2u + lending_turn();
-    let at = lent_at(px);
-    var out = array<vec4<u32>, 3>(vec4<u32>(0u), vec4<u32>(0u), vec4<u32>(0u));
-    var s: Sight;
-    if (all(px < P.resolution.xy)) { s = sight_of(px); }
-    if (s.shine > 0.0) {
-        let m = polish_of(s, px).image;
-        let much = brightest(m.share);
-        if (much > UNSEEN && much <= FAINT) {
-            out[2] = vec4<u32>(bitcast<u32>(m.t), m.face | LENT_IMAGE, pack_light(trace_image(m, px)), 0u);
-        }
+// What pixel `px` lends its square: ask for the rays that takes (`make` false),
+// or follow the one for place `slot`.
+fn lend(px: vec2<u32>, make: bool, slot: u32) {
+    let square = px / 2u;
+    let at = lent_by(square);
+    if (!make) {
+        for (var i = 0u; i < LENDS; i++) { lent[at + i] = vec4<u32>(0u); }
     }
-    if (s.glassy) {
-        let spread = 2.0 * P.cam_pos.w / f32(P.resolution.y);
-        var crossed = panes_crossed(px);
-        var way = Through(vec3<f32>(1.0), -INF);
-        var before = 0xFFu;
-        for (var i = 0; i < 2; i++) {
-            let p = next_pane(&crossed, P.cam_pos.xyz, s.dir, min(s.depth.y, s.fx_t));
-            if (!p.hit) { break; }
-            let frost = palette[256u + p.m].w;
-            let glare = pane_glare(p, way, s, frost, p.t * spread / lod_scale(p.lvl));
-            if (glare.w > 0.0) {
-                let m = pane_image(p, i, glare, way.left, frost, s, px);
-                let much = brightest(m.share);
+    if (any(px >= P.resolution.xy)) { return; }
+    let s = sight_of(px);
+    if (s.shine > 0.0 && (!make || slot == 2u)) {
+        let m = polish_of(s, px).image;
+        if (make) {
+            lent[at + 2u] = vec4<u32>(bitcast<u32>(m.t), m.face | LENT_IMAGE, pack_light(trace_image(m, px)), 0u);
+            return;
+        }
+        if (lends(square, m)) { want(px, 2u); }
+    }
+    if (!s.glassy) { return; }
+    let spread = 2.0 * P.cam_pos.w / f32(P.resolution.y);
+    var crossed = panes_crossed(px);
+    var way = Through(vec3<f32>(1.0), -INF);
+    var before = 0xFFu;
+    for (var i = 0; i < 2; i++) {
+        let p = next_pane(&crossed, P.cam_pos.xyz, s.dir, min(s.depth.y, s.fx_t));
+        if (!p.hit) { break; }
+        let frost = palette[256u + p.m].w;
+        let glare = pane_glare(p, way, s, frost, p.t * spread / lod_scale(p.lvl));
+        if (glare.w > 0.0) {
+            let m = pane_image(p, i, glare, way.left, frost, s, px);
+            let image = lends(square, m) && !shown_again(i, m, before);
+            if (!make) {
+                if (image || frost > FROSTED) { want(px, u32(i)); }
+            } else if (u32(i) == slot) {
                 var v = vec4<u32>(bitcast<u32>(p.t), m.face, 0u, 0u);
-                if (much > UNSEEN && much <= FAINT && !shown_again(i, m, before)) {
+                if (image) {
                     v.y |= LENT_IMAGE;
                     v.z = pack_light(trace_image(m, px));
                 }
@@ -519,19 +582,26 @@ fn finish_lend(@builtin(global_invocation_id) gid: vec3<u32>) {
                     v.y |= LENT_GLOW;
                     v.w = pack_light(frost_light(P.cam_pos.xyz + s.dir * p.t, s.dir, p.n, p.t, p.through, px, u32(P.grid_dims.w)));
                 }
-                if (i == 0) {
-                    out[0] = v;
-                    before = m.face;
-                } else {
-                    out[1] = v;
-                }
+                lent[at + slot] = v;
+                return;
             }
-            way = behind_pane(way, p, frost, glare.w);
+            before = m.face;
         }
+        way = behind_pane(way, p, frost, glare.w);
     }
-    lent[at] = out[0];
-    lent[at + 1u] = out[1];
-    lent[at + 2u] = out[2];
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn lend_ask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // the pixel whose turn it is
+    if (all(gid.xy < squares())) { lend(gid.xy * 2u + lending_turn(), false, 0u); }
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn lend_make(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= atomicLoad(&wanted.count)) { return; }
+    let ray = wanted_ray(gid.x);
+    lend(ray.xy, true, ray.z);
 }
 
 // Finish pixel `px`. False, and nothing done, when it takes rays of its own
@@ -541,19 +611,19 @@ fn finish_pixel(px: vec2<u32>, own: bool) -> bool {
     if (!s.glassy && s.shine == 0.0) { return true; }
     let o = P.cam_pos.xyz;
     let at = vec2<i32>(px);
-    let loans = lent_at(px);
+    let loans = lent_by(px / 2u);
     let scene = textureLoad(scene_in, at, 0);
     var col = scene.rgb;
     var mark = scene.a; // (for taa.wgsl)
 
     if (s.shine > 0.0) {
         let polish = polish_of(s, px);
-        let much = brightest(polish.image.share);
-        if (much > UNSEEN) {
-            let loan = lent[loans + 2u];
+        if (brightest(polish.image.share) > UNSEEN) {
             var image: vec3<f32>;
-            if (much <= FAINT && is_lent(loan, LENT_IMAGE, polish.image.face, s.t)) {
-                image = unpack_light(loan.z);
+            var loan = vec4<f32>(0.0);
+            if (brightest(polish.image.share) <= FAINT) { loan = borrowed(px, 2u, polish.image); }
+            if (loan.w > 0.0) {
+                image = loan.rgb;
             } else if (own) {
                 image = trace_image(polish.image, px);
             } else {
@@ -599,12 +669,12 @@ fn finish_pixel(px: vec2<u32>, own: bool) -> bool {
                 }
                 if (i < 2) {
                     let m = pane_image(p, i, mirrors, way.left, frost, s, px);
-                    let much = brightest(m.share);
-                    let loan = lent[loans + u32(i)];
-                    if (much > UNSEEN) {
+                    if (brightest(m.share) > UNSEEN) {
                         if (!shown_again(i, m, before)) {
-                            if (much <= FAINT && is_lent(loan, LENT_IMAGE, m.face, p.t)) {
-                                image = unpack_light(loan.z);
+                            var loan = vec4<f32>(0.0);
+                            if (brightest(m.share) <= FAINT) { loan = borrowed(px, u32(i), m); }
+                            if (loan.w > 0.0) {
+                                image = loan.rgb;
                             } else if (own) {
                                 image = trace_image(m, px);
                             } else {
@@ -617,6 +687,7 @@ fn finish_pixel(px: vec2<u32>, own: bool) -> bool {
                     if (frost > FROSTED) {
                         // the pane itself catches light, from either side
                         // (at its edge nobody lends that: the sky's share)
+                        let loan = lent[loans + u32(i)];
                         var glow: vec3<f32>;
                         if (is_lent(loan, LENT_GLOW, m.face, p.t)) {
                             glow = unpack_light(loan.w);
@@ -665,21 +736,14 @@ fn frosted(px: vec2<u32>, blur: f32, t: f32, behind_t: f32, spread: f32, col: ve
     return sum / weight;
 }
 
-const OWN_GROUP: u32 = 128u;
-
 @compute @workgroup_size(8, 8, 1)
 fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (any(gid.xy >= P.resolution.xy)) { return; }
-    if (!finish_pixel(gid.xy, false)) {
-        let i = atomicAdd(&own_rays.count, 1u);
-        own_rays.pixels[i] = gid.x | (gid.y << 16u);
-        if (i % OWN_GROUP == 0u) { atomicAdd(&own_rays.groups, 1u); }
-    }
+    if (!finish_pixel(gid.xy, false)) { want(gid.xy, 0u); }
 }
 
 @compute @workgroup_size(128, 1, 1)
 fn finish_own(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= atomicLoad(&own_rays.count)) { return; }
-    let px = own_rays.pixels[gid.x];
-    finish_pixel(vec2<u32>(px & 0xFFFFu, px >> 16u), true);
+    if (gid.x >= atomicLoad(&wanted.count)) { return; }
+    finish_pixel(wanted_ray(gid.x).xy, true);
 }

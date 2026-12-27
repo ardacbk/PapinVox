@@ -5,12 +5,12 @@
 use super::drain::Drain;
 use super::fall::{Lip, Run, Veil, View};
 use super::ground::{Gap, Span};
-use super::net::{Course, Edge, Node, Once, State, Stay};
+use super::net::{Course, Edge, More, Node, Once, State, Stay};
 use super::{Drop, Held, Hit, Sheet, Water};
 use crate::fasthash::FastMap;
 use crate::physics::WaterForce;
 use crate::save::{In, Out, R};
-use crate::world::{Patch, PreparedPatches, BRICK};
+use crate::world::{Patch, PreparedPatches, Told, BRICK};
 use glam::{IVec3, Vec2};
 
 const BAD: &str = "corrupt water in save";
@@ -26,7 +26,7 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
         for v in [n.col.0, n.col.1, n.span.lo, n.span.hi, n.span.area, n.vol, n.made, n.spare, n.shown, n.known] {
             o.i32(v);
         }
-        for v in [n.span.floor, n.level, n.lain, n.base, n.stay.foot, n.stay.head, n.stay.shut] {
+        for v in [n.span.floor, n.level, n.lain, n.base, n.stay().foot, n.stay().head, n.shut] {
             o.f32(v);
         }
         o.u8(n.state as u8);
@@ -40,15 +40,15 @@ pub(crate) fn put(o: &mut Out, w: &Water) {
         [w.floor, w.base].into_iter().for_each(|v| o.f32(v));
     });
     o.list(&w.net.sorted_edges(), |o, &e| {
-        let (e, c) = (&w.net.edges[e as usize], &w.net.courses[e as usize]);
+        let (e, m, c) = (&w.net.edges[e as usize], w.net.more(e), &w.net.courses[e as usize]);
         o.u32(place[&e.a]);
         o.u32(place[&e.b]);
         o.u8(e.along);
         o.u8(e.falls as u8);
-        for v in [e.gap.sill, e.gap.top, e.q, e.q0] {
+        for v in [e.gap.sill, e.gap.top, e.q, m.q0] {
             o.i32(v);
         }
-        for v in [e.gap.width, e.u, e.u0, e.weir, e.held, e.hole, c.u, c.head, c.since] {
+        for v in [e.gap.width, e.u, m.u0, m.weir, m.held, m.hole, c.u, c.head, c.since] {
             o.f32(v);
         }
     });
@@ -127,7 +127,7 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
             return Err(BAD.into());
         }
         let mut n = Node::new(col, Span { lo, hi, area, floor });
-        n.stay = stay;
+        n.crowd(stay);
         n.fresh = marks & 1 != 0;
         // (also one whose way on has since been shut)
         n.runs = marks & 4 != 0;
@@ -169,12 +169,12 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
             return Err(BAD.into());
         }
         let mut e = Edge::new(a, b, axis, Gap { sill, top, width });
-        (e.u, e.q, e.u0, e.q0) = (u, q, u0, q0);
-        (e.weir, e.held, e.hole, e.falls) = (weir, held, hole, falls);
+        (e.u, e.q, e.falls) = (u, q, falls);
+        let more = More { u0, q0, weir, held, hole, ..More::NONE };
         let course = if i.format >= 22 { Some(Course { u: i.f32()?, head: i.f32()?, since: i.f32()? }) } else { None };
-        Ok((e, course))
+        Ok((e, more, course))
     })? {
-        w.net.join(e.0, e.1);
+        w.net.join(e.0, e.1, e.2);
     }
     let sheets = i.list(86, |i| {
         let lip: Lip = (i.i32()?, i.i32()?, i.u8()?, i.i32()?, i.u8()? as i8);
@@ -190,14 +190,15 @@ pub(crate) fn get(i: &mut In) -> R<Water> {
     if i.format >= 22 {
         w.bodies.forces = i.list(52, |i| Ok((i.u64()?, get_force(i)?)))?.into_iter().collect();
         w.air.ends.hits = i.list(20, |i| Ok(Hit { body: i.u64()?, cell: i.ivec()? }))?;
-        w.shown = PreparedPatches::new(i.list(78, |i| {
+        let shown = i.list(78, |i| {
             let brick = i.ivec()?;
             let mut cells = [0; BRICK as usize];
             for v in &mut cells {
                 *v = i.u64()?;
             }
             Ok(Patch { brick, cells, material: i.u16()? })
-        })?);
+        })?;
+        w.shown = PreparedPatches::new(shown, Told::Solid);
     }
     if i.format >= 23 {
         w.net.drains = i.list(12, |i| Ok(Drain { sill: i.i32()?, room: i.f32()?, over: i.list(12, |i| Ok(((i.i32()?, i.i32()?), i.f32()?)))? }))?;

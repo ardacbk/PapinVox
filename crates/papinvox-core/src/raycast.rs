@@ -291,6 +291,30 @@ fn is_page(g: u32) -> bool {
     g != 0 && g & UNIFORM_BIT == 0
 }
 
+/// The page that bricks are being put in one after the other: its group, the
+/// words from the first to the last that changed (counted from its masks),
+/// and the box round its changed bricks. A group is a chunk of the grid.
+struct OpenPage {
+    gi: usize,
+    words: std::ops::Range<usize>,
+    touched: Option<Touched>,
+}
+
+impl OpenPage {
+    fn of(gi: usize) -> Self {
+        Self { gi, words: 0..0, touched: None }
+    }
+
+    fn touch(&mut self, local: IVec3, shape: bool) {
+        let one = Touched { lo: local * BRICK, hi: (local + 1) * BRICK, shape };
+        self.touched = Some(self.touched.map_or(one, |t| t.with(&one)));
+    }
+
+    fn wrote(&mut self, at: usize) {
+        self.words = if self.words.is_empty() { at..at + 1 } else { self.words.start.min(at)..self.words.end.max(at + 1) };
+    }
+}
+
 /// What must be uploaded after an update.
 #[derive(Debug, Clone, Default)]
 pub struct Upload {
@@ -316,6 +340,13 @@ pub struct Touched {
     pub shape: bool,
 }
 
+impl Touched {
+    /// The two in one.
+    fn with(&self, other: &Self) -> Self {
+        Self { lo: self.lo.min(other.lo), hi: self.hi.max(other.hi), shape: self.shape | other.shape }
+    }
+}
+
 impl Upload {
     /// The box round all changed terrain (minimum inclusive, maximum
     /// exclusive).
@@ -323,13 +354,13 @@ impl Upload {
         self.touched.iter().map(|t| (t.lo, t.hi)).reduce(|(a, b), (lo, hi)| (a.min(lo), b.max(hi)))
     }
 
-    fn touch(&mut self, local: IVec3, shape: bool) {
-        let (lo, hi) = (local * BRICK, (local + 1) * BRICK);
+    fn touch(&mut self, new: Touched) {
         let chunk = |c: IVec3| c.div_euclid(IVec3::splat(crate::world::CHUNK));
-        // (bricks come chunk by chunk, or nearly)
-        match self.touched.iter_mut().rev().take(8).find(|t| chunk(t.lo) == chunk(lo)) {
-            Some(t) => *t = Touched { lo: t.lo.min(lo), hi: t.hi.max(hi), shape: t.shape | shape },
-            None => self.touched.push(Touched { lo, hi, shape }),
+        // (they come chunk by chunk of the land, eight of them round one of
+        // a grid that does not start with one)
+        match self.touched.iter_mut().rev().take(8).find(|t| chunk(t.lo) == chunk(new.lo)) {
+            Some(t) => *t = t.with(&new),
+            None => self.touched.push(new),
         }
     }
 }
@@ -489,7 +520,7 @@ struct Change {
     /// Some cell began or ceased to block rays.
     shape: bool,
     /// What glows in it, if that is another than before.
-    glow: Option<Option<Sources>>,
+    glow: Option<Option<Box<Sources>>>,
 }
 
 pub struct GpuGrid {
@@ -533,7 +564,7 @@ pub struct GpuGrid {
 enum Due<'a> {
     Nothing,
     /// These bricks were changed.
-    Cut(Vec<IVec3>),
+    Cut(std::borrow::Cow<'a, [IVec3]>),
     /// These lost leaves, that keep no water out: what is dry stays so.
     Shed(&'a [IVec3]),
     All,
@@ -545,9 +576,8 @@ fn due<'a>(old: Option<&BodyData>, b: &'a crate::body::VoxelBody) -> Due<'a> {
     if old.is_some_and(|d| d.revision == b.revision) {
         return Due::Nothing;
     }
-    if let Some((_, lo, hi)) = b.edit_bounds.filter(|e| next(e.0)) {
-        let (lo, hi) = (lo / BRICK, hi / BRICK);
-        return Due::Cut((lo.z..=hi.z).flat_map(|z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z)))).collect());
+    if let Some(bricks) = old.and_then(|d| b.cut_since(d.revision)) {
+        return Due::Cut(bricks);
     }
     match &b.shed_bricks {
         Some((rev, bricks)) if next(*rev) => Due::Shed(bricks),
@@ -570,7 +600,7 @@ pub struct BodyBricks {
 impl BodyBricks {
     /// Are they of `b` as it is, or as it was before its last cut?
     fn fits(&self, b: &crate::body::VoxelBody) -> bool {
-        self.revision == b.revision || b.edit_bounds.is_some_and(|e| e.0 == self.revision && b.revision == e.0 + 1)
+        self.revision == b.revision || b.only_cut_since(self.revision)
     }
 }
 
@@ -1298,16 +1328,20 @@ impl GpuGrid {
         let sources = brick.and_then(|b| brick_sources(b, local * BRICK, glows));
         let glass = |light: Option<&BrickLight>| light.is_some_and(|l| l.finish & Finish::GLASS != 0);
         let shape = blocking != self.blocking(was) || glass(self.lights.get(&local)) || glass(sources.as_ref().map(|s| &s.light));
-        let glow = self.relit(local, sources.as_ref()).then_some(sources);
+        let glow = self.relit(local, sources.as_ref()).then(|| sources.map(Box::new));
         Some(Change { local, now, old: old.map(|r| self.held(r)), shape, glow })
     }
 
     /// Put a brick in its place, and what must be uploaded for it into `up`.
-    fn place(&mut self, change: Change, words: &[u32], up: &mut Upload) {
+    /// Its page stays `open` for the next one, until [`Self::close`].
+    fn place(&mut self, change: Change, words: &[u32], open: &mut OpenPage, up: &mut Upload) {
         let Change { local, now, old, shape, glow } = change;
         let Some((gi, k)) = self.slot(local) else { return };
+        if gi != open.gi {
+            self.close(std::mem::replace(open, OpenPage::of(gi)), up);
+        }
         if let Some(sources) = glow {
-            self.set_light(local, sources);
+            self.set_light(local, sources.map(|s| *s));
         }
         let entry = match now {
             Encoded::Entry(e) => {
@@ -1340,37 +1374,48 @@ impl GpuGrid {
         };
         let g = self.groups[gi];
         if is_page(g) {
-            let off = (g - 1) as usize;
-            if self.pool[off + k] != entry {
-                self.pool[off + k] = entry;
-                up.pool_ranges.push((off as u32 + k as u32, 1));
+            let first = g as usize - 1 - PAGE_MASK;
+            if self.pool[first + PAGE_MASK + k] != entry {
+                self.pool[first + PAGE_MASK + k] = entry;
+                open.wrote(PAGE_MASK + k);
             }
             // (also with the entry it had: its record may be another)
             let (w, bit) = page_bit(k);
             for (mask, set) in self.marks(entry).into_iter().enumerate() {
-                let at = off - PAGE_MASK + 2 * mask + w;
-                if (self.pool[at] & bit != 0) != set {
-                    self.pool[at] ^= bit;
-                    up.pool_ranges.push((at as u32, 1));
-                }
-            }
-            if record_at(entry).is_none() {
-                if let Some(u) = self.page_uniform(gi, off) {
-                    self.free.entry((PAGE_MASK + PAGE) as u32).or_default().push((off - PAGE_MASK) as u32);
-                    self.pages -= 1;
-                    self.groups[gi] = u;
-                    up.index_entries.push((gi as u32, u));
+                let at = 2 * mask + w;
+                if (self.pool[first + at] & bit != 0) != set {
+                    self.pool[first + at] ^= bit;
+                    open.wrote(at);
                 }
             }
         } else if entry != g {
             let mut page = [g; PAGE];
             page[k] = entry;
-            let (off, grew) = self.place_page(gi, &page);
+            let (_, grew) = self.place_page(gi, &page);
             up.pool_grew |= grew;
-            up.pool_ranges.push((off, (PAGE_MASK + PAGE) as u32));
+            open.words = 0..PAGE_MASK + PAGE;
             up.index_entries.push((gi as u32, self.groups[gi]));
         }
-        up.touch(local, shape);
+        open.touch(local, shape);
+    }
+
+    /// All that changes in a page has: it is uploaded in one piece, or given
+    /// back if its bricks are all the same now.
+    fn close(&mut self, page: OpenPage, up: &mut Upload) {
+        page.touched.into_iter().for_each(|t| up.touch(t));
+        if page.words.is_empty() {
+            return;
+        }
+        let off = self.groups[page.gi] as usize - 1;
+        let first = (off - PAGE_MASK) as u32;
+        if let Some(u) = self.page_uniform(page.gi, off) {
+            self.free.entry((PAGE_MASK + PAGE) as u32).or_default().push(first);
+            self.pages -= 1;
+            self.groups[page.gi] = u;
+            up.index_entries.push((page.gi as u32, u));
+        } else {
+            up.pool_ranges.push((first + page.words.start as u32, page.words.len() as u32));
+        }
     }
 
     /// The cells of a brick that block rays, from its entry.
@@ -1399,11 +1444,13 @@ impl GpuGrid {
             let changes: Vec<Change> = some.iter().filter_map(|&b| self.change(b, world.brick(b + self.origin_brick), &glows, &mut words)).collect();
             (changes, words)
         });
+        let mut open = OpenPage::of(usize::MAX);
         for (some, words) in changes {
             for change in some {
-                self.place(change, &words, &mut up);
+                self.place(change, &words, &mut open, &mut up);
             }
         }
+        self.close(open, &mut up);
         let mut gis: Vec<u32> = up.index_entries.iter().map(|e| e.0).collect();
         gis.sort_unstable();
         gis.dedup();
@@ -1600,6 +1647,61 @@ mod tests {
         (w, IVec3::splat(-32), IVec3::splat(32))
     }
 
+    /// A copy that is only told what an update says must be uploaded has all
+    /// that a ray could read: whether bricks changed one by one or by the
+    /// thousand, in a grid that starts with a chunk or in the middle of one.
+    #[test]
+    fn what_is_uploaded_is_all_that_changed() {
+        let size = IVec3::splat(4 * crate::world::CHUNK);
+        for origin in [IVec3::ZERO, IVec3::new(-3, 1, 2)] {
+            let mut rng = Rng::new(5);
+            let mut world = World::with_chunks(IVec3::splat(4));
+            world.fill_box(IVec3::ZERO, size.with_y(40), STONE);
+            world.drain_dirty_bricks();
+            let mut grid = GpuGrid::from_world(&world, origin, IVec3::new(17, 16, 15));
+            let (mut groups, mut pool) = (grid.groups.clone(), grid.pool.clone());
+            let (mut freed, mut many) = (0, 0);
+            for round in 0..60 {
+                let mut at = |side: i32| IVec3::new(rng.range_i32(0, side), rng.range_i32(0, side), rng.range_i32(0, side));
+                let (lo, most) = (at(size.x), [3, 9, 60, 128][round % 4]);
+                let lo = if most == 128 { lo / 4 } else { lo };
+                let hi = (lo + at(most) + 1).min(size);
+                // (every so often whole chunks of one thing, or of nothing)
+                let (lo, hi) = if round % 5 == 4 { (lo / 32 * 32, (hi + 31) / 32 * 32) } else { (lo, hi) };
+                world.apply_edit(round as u64 + 1, crate::world::EditShape::Box { min: lo, max: hi }, [AIR, PLANKS, AIR, SAND, BRICK_MAT][round % 5]);
+                let dirty = world.drain_dirty_bricks();
+                many += usize::from(dirty.len() > 1000);
+                let pages = grid.pages;
+                let up = grid.update(&world, &dirty);
+                freed += pages.saturating_sub(grid.pages);
+                assert!(up.pool_ranges.is_sorted_by(|a, b| a.0 + a.1 < b.0), "round {round}: joined and in order");
+                assert!(up.index_entries.is_sorted_by(|a, b| a.0 < b.0), "round {round}: each group once");
+                up.index_entries.iter().for_each(|&(gi, e)| groups[gi as usize] = e);
+                pool.resize(grid.pool.len(), u32::MAX);
+                for (off, len) in up.pool_ranges {
+                    let of = off as usize..(off + len) as usize;
+                    pool[of.clone()].copy_from_slice(&grid.pool[of]);
+                }
+                assert_eq!(groups, grid.groups, "round {round}");
+                let same = |off: usize, len: usize| assert_eq!(pool[off..off + len], grid.pool[off..off + len], "round {round}");
+                for &g in groups.iter().filter(|g| is_page(**g)) {
+                    same(g as usize - 1 - PAGE_MASK, PAGE_MASK + PAGE);
+                }
+                grid.brick_records().for_each(|(_, (off, len))| same(off as usize, len as usize));
+                let fresh = GpuGrid::from_world(&world, origin, grid.dims);
+                assert_eq!(grid.pages, fresh.pages, "round {round}: what is all the same takes no page");
+                for i in 0..grid.dims.element_product() {
+                    let b = IVec3::new(i % grid.dims.x, i / grid.dims.x % grid.dims.y, i / (grid.dims.x * grid.dims.y));
+                    let of = |g: &GpuGrid| {
+                        g.record_of(g.brick_entry(b)).map_or(Err(g.brick_entry(b)), |(off, len)| Ok(g.pool[off as usize..(off + len) as usize].to_vec()))
+                    };
+                    assert_eq!(of(&grid), of(&fresh), "round {round}: brick {b}");
+                }
+            }
+            assert!(freed > 0 && many > 0, "{freed} pages freed, {many} big changes");
+        }
+    }
+
     #[test]
     fn retired_bricks_survive_reuse_and_release_all_references() {
         let dims = IVec3::new(20, 8, 8);
@@ -1700,11 +1802,18 @@ mod tests {
                 assert_eq!(body_cell(&grid, &grid.body_slots[0], p), m);
             }
             assert_eq!(b.carve(&EditShape::Sphere { center: IVec3::ZERO, radius: 2.0 }).len(), 1);
-            b.edit_bounds = Some((b.revision, IVec3::ZERO, IVec3::splat(2)));
-            b.set_shape_revision(b.revision + 1);
+            b.was_cut(vec![IVec3::ZERO]);
             grid.set_bodies(std::slice::from_ref(&b));
             assert_eq!(body_cell(&grid, &grid.body_slots[0], IVec3::ZERO), AIR);
             assert_eq!(body_cell(&grid, &grid.body_slots[0], IVec3::splat(5)), PLANKS);
+            // (two more before the next frame)
+            for at in [IVec3::splat(2 * BRICK), IVec3::X * 25 * BRICK] {
+                assert_eq!(b.carve(&EditShape::Sphere { center: at, radius: 2.0 }).len(), 1);
+                b.was_cut(vec![at / BRICK]);
+            }
+            grid.set_bodies(std::slice::from_ref(&b));
+            let all = (0..26 * BRICK).flat_map(|x| [IVec3::X * x, IVec3::splat(x)]);
+            all.for_each(|p| assert_eq!(body_cell(&grid, &grid.body_slots[0], p), b.get(p)));
             grid.set_bodies(&[]);
             assert!(grid.records.0.is_empty());
             assert_eq!(*size.get_or_insert(grid.pool.len()), grid.pool.len());

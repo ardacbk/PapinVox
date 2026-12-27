@@ -48,7 +48,8 @@ impl Sim {
     /// a tick as it has time for, after any work that still goes on. Nothing
     /// is asked for its support before the last of them.
     pub fn submit_work(&mut self, commands: Vec<Command>) {
-        let begin = self.queue.iter().map(|c| c.tick).max().filter(|&t| t > self.tick).map_or(self.tick, |t| t + 1);
+        let now = self.next_tick();
+        let begin = self.queue.iter().map(|c| c.tick).max().filter(|&t| t > now).map_or(now, |t| t + 1);
         let (mut tick, mut load) = (begin, 0);
         let mut timed = Vec::with_capacity(commands.len());
         for cmd in commands {
@@ -59,11 +60,11 @@ impl Sim {
             load += weight;
             timed.push((tick, cmd));
         }
-        if tick > self.tick {
+        if tick > now {
             self.submit(Command::Underway { until: tick + 1 });
         }
         for (seq, (tick, cmd)) in timed.into_iter().enumerate() {
-            if tick == self.tick {
+            if tick == now {
                 self.submit(cmd);
             } else {
                 self.submit_timed(TimedCommand { tick, seq: seq as u32, cmd });

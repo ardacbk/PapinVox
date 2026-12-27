@@ -30,6 +30,8 @@ pub struct FrameSettings {
     pub clouds: f32,
     /// Wind that moves the clouds, m/s along x and z.
     pub wind: glam::Vec2,
+    /// What the weather of the simulation adds to the look.
+    pub storm: Storm,
     /// Light from glowing materials onto what is around them.
     pub glow_lights: bool,
     /// How hard it rains, 0..1: a grey sky, dimmer sun, wet ground. The drops
@@ -89,11 +91,28 @@ impl Highlight {
     }
 }
 
+/// Bad weather of the simulation ([`papinvox_core::nature`]) as the picture
+/// takes it. All zero on a fair day.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Storm {
+    /// The mean wind, m/s, x and z.
+    pub gale: glam::Vec2,
+    /// How hard it rains, 0..1.
+    pub rain: f32,
+    /// How much of the sky is overcast, 0..1.
+    pub cover: f32,
+    /// How thick the air is with snow: 1 in a quiet snowfall, and several
+    /// times that where a gale drives it.
+    pub snow: f32,
+    /// The light of a bolt that struck near by, 0..1.
+    pub flash: f32,
+}
+
 impl FrameSettings {
     /// Fade rain out as it turns to snow without changing the player's
     /// setting. The water, weather sounds and lighting share this weight.
     pub fn liquid_rain(&self) -> f32 {
-        self.rain.clamp(0., 1.) * (1. - self.snow[1].clamp(0., 1.))
+        self.rain.max(self.storm.rain).clamp(0., 1.) * (1. - self.snow[1].clamp(0., 1.))
     }
 }
 
@@ -117,6 +136,7 @@ impl Default for FrameSettings {
             bloom: true,
             clouds: 0.4,
             wind: glam::Vec2::new(6.0, 2.0),
+            storm: Storm::default(),
             glow_lights: true,
             rain: 0.0,
             snow: [0.; 3],

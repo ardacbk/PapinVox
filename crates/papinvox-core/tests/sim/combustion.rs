@@ -22,7 +22,7 @@ fn any_wet_face_quenches_even_across_a_brick() {
         let mut f = Fire::default();
         f.ignite(&mut w, c, 0);
         w.write_cells(&[(c + d, ids::WATER)]);
-        f.step(&mut w, 6);
+        f.step(&mut w, 6, &papinvox_core::fire::Weather::default());
         assert_eq!(w.material(c), ids::CHAR, "wet face {d}");
         assert!(!f.is_burning(brick_of(c)));
         w.write_cells(&[(c, ids::LOG)]);
@@ -37,13 +37,13 @@ fn water_separated_by_a_wall_neither_quenches_nor_hides_the_flame() {
     w.write_cells(&[(c, ids::PLANKS), (c + IVec3::X, ids::STONE), (c + 2 * IVec3::X, ids::WATER)]);
     let mut f = Fire::default();
     f.ignite(&mut w, c, 0);
-    f.step(&mut w, 6);
+    f.step(&mut w, 6, &papinvox_core::fire::Weather::default());
     assert_eq!(w.material(c), ids::EMBER);
     let b = brick_of(c);
     assert!(brick_light(w.brick(b).unwrap(), b * BRICK, &glows()).unwrap().wick.is_some());
     // Taking the burning cell away cannot leave an invisible ignition source.
     w.write_cells(&[(c, 0)]);
-    f.step(&mut w, 12);
+    f.step(&mut w, 12, &papinvox_core::fire::Weather::default());
     assert!(f.is_empty());
 }
 
@@ -233,7 +233,10 @@ fn lifted_fuel_keeps_its_deadline_through_a_cut_and_resume() {
     s.step();
     assert_eq!(s.bodies.len(), 1);
     s.submit(Command::Edit { op_id: 2, shape: EditShape::Box { min: IVec3::new(72, 48, 40), max: IVec3::new(80, 72, 72) }, material: ids::AIR });
-    s.step();
+    // (what burned there before it was lifted is forgotten in its turn)
+    for _ in 0..papinvox_core::fire::EVERY_TICKS {
+        s.step();
+    }
     assert_eq!(s.bodies.len(), 2);
     assert_eq!(s.fire.len(), 24);
     let p = GenParams { chunks: IVec3::splat(6), scene: Scene::Stored, ..Default::default() };
@@ -246,9 +249,12 @@ fn lifted_fuel_keeps_its_deadline_through_a_cut_and_resume() {
         }
         assert_eq!(sim.bodies.len(), 2);
         assert!(sim.bodies.iter().all(|b| b.solid_cells().all(|(_, m)| m == ids::EMBER)));
-        sim.step();
+        // (each of them has its turn once in an update)
+        for _ in 0..papinvox_core::fire::EVERY_TICKS {
+            sim.step();
+            assert!(sim.fire.steam.is_empty());
+        }
         assert!(sim.fire.is_empty());
         assert!(sim.bodies.iter().all(|b| b.solid_cells().all(|(_, m)| m == ids::CHAR)));
-        assert!(sim.fire.steam.is_empty());
     }
 }

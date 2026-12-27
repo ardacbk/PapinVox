@@ -12,6 +12,8 @@ use crate::water::shown_surface;
 use crate::world::{EditShape, MaterialId, World, BRICK};
 use glam::{IVec3, Vec2, Vec3};
 
+mod weather;
+
 /// Ripple impacts handed to the renderer per update.
 pub const MAX_IMPACTS: usize = 64;
 /// New particles per frame at most (the GPU emit pass is sized for it).
@@ -60,6 +62,16 @@ pub enum Kind {
     /// each frame. `pos` and `vel` describe the leading edge and `life.0`
     /// gives the time between samples, going backwards along the arc.
     Parcel = 12,
+    /// A cube of dust, of powder snow or of a flake, carried by the air as
+    /// it is where the cube is (the renderer is told of it).
+    Dust = 13,
+    /// The cubes of a lightning bolt. They stand in a row from `pos` along
+    /// `vel` (cells), each `up` of it from the last.
+    Bolt = 14,
+    /// A mark in a view of loads, for one frame: `material` 0 to 255 is how
+    /// much of its strength a place is asked for, 200 being all of it. Seen
+    /// through everything.
+    Gauge = 15,
 }
 
 /// A burst of `count` new particles. Each starts at a random point of the
@@ -155,7 +167,7 @@ impl Effects {
         let span = reach / step;
         let side = 2 * span + 1;
         let mut samples = vec![None; (side * side) as usize];
-        for run in changes.runs.iter() {
+        for run in changes.runs().iter() {
             let d = run.start - at;
             if d.z.abs() > reach || d.z % step != 0 {
                 continue;

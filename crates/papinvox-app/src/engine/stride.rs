@@ -18,7 +18,10 @@ pub(super) struct Stride {
     /// The way of the eye in the last step.
     glide: Option<Glide>,
     /// How much of it the frame at hand shows (1: all).
-    pub between: f32,
+    between: f32,
+    /// And how far it shows the moving bodies on their way from the last
+    /// tick but one to the last, if a clock tells.
+    world: Option<f32>,
     /// The current the walker stood in, and where it was going.
     current: Vec3,
     wish: Vec3,
@@ -35,7 +38,7 @@ struct Glide {
 
 impl Default for Stride {
     fn default() -> Self {
-        Self { ahead: 0, steps: 0, worked: None, hasty: None, glide: None, between: 1.0, current: Vec3::ZERO, wish: Vec3::ZERO, paced: 0.0 }
+        Self { ahead: 0, steps: 0, worked: None, hasty: None, glide: None, between: 1.0, world: None, current: Vec3::ZERO, wish: Vec3::ZERO, paced: 0.0 }
     }
 }
 
@@ -76,7 +79,8 @@ impl Engine {
 
     /// One step of the hands: the strokes a held button repeats, at the
     /// pace of the tool. Each finds the land as the one before left it, so
-    /// there is one a tick of the world at most.
+    /// there is one a tick of the world at most. Only the axe waits for
+    /// nothing: whoever swings it hears and feels its beat.
     fn hands(&mut self) {
         self.catch_hook();
         if let Some((heavy, until)) = self.stride.hasty.filter(|_| self.hands_ready()) {
@@ -90,12 +94,13 @@ impl Engine {
             tool => tool.repeats(),
         };
         let free = self.controls.editing && self.input.captured && self.held.is_none() && !self.throw_click && !self.aboard();
-        let due = self.hands_ready() && self.stride.worked != Some(self.sim.tick);
+        let tick = self.sim.next_tick();
+        let due = self.hands_ready() && (self.menu.tool == Tool::Axe || self.stride.worked != Some(tick));
         if !(free && due && repeats(self)) {
             return;
         }
         let Some(dig) = [(action::DIG, true), (action::BUILD, false)].into_iter().find_map(|(a, dig)| self.action_held(a).then_some(dig)) else { return };
-        self.stride.worked = Some(self.sim.tick);
+        self.stride.worked = Some(tick);
         // (they look for their place in the mirror)
         self.sync_grid();
         self.apply_equipped(dig);
@@ -154,6 +159,22 @@ impl Engine {
             }
             self.stride.steps += 1;
         }
+    }
+
+    pub(super) fn eye_between_steps(&self) -> f32 {
+        self.stride.between
+    }
+
+    /// How far a frame that comes `alpha` past the last tick due shows the
+    /// moving bodies on their way.
+    pub(super) fn world_between(&self, alpha: f32) -> f32 {
+        self.stride.world.unwrap_or(alpha)
+    }
+
+    /// The moving bodies are seen `on` of their way (None: as the frames'
+    /// clock tells).
+    pub(crate) fn show_world(&mut self, on: Option<f32>) {
+        self.stride.world = on;
     }
 
     /// The eye goes `alpha` of its way from the last step to the one before
@@ -216,6 +237,8 @@ impl Engine {
             wish = (pull.with_y(0.0) + wish * 0.42).clamp_length_max(11.0 * cpm);
             pl.vel.y = pull.y;
         }
+        wish += self.buffeted(pl, dt);
+        let ground = self.walking_world.around(&self.sim.world, &self.origin, pl.pos);
         let before = pl.clone();
         self.sim.player_step_in(ground, pl, self.stride.current, wish, jump, dt);
         let under = ground.material((pl.pos - Vec3::Y * 0.5).floor().as_ivec3());

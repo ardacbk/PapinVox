@@ -3,7 +3,7 @@
 use super::fall::{Air, Falling, Veil};
 use super::ground::{layers, Column, Ground, SKY};
 use super::net::{Net, Node};
-use super::River;
+use super::{River, PART};
 use crate::crew::survey;
 use crate::material::ids::WATER;
 use crate::material::is_falling;
@@ -64,19 +64,20 @@ fn redraw(ground: &mut Ground, n: &Node, top: i32) -> Redrawn {
 
 /// The writes that bring the world up to date with the water.
 pub(crate) fn writes(net: &mut Net, air: &mut Air, world: &World, tick: u64) -> Vec<Patch> {
-    let mut due = net.awake(|n, node| {
+    let due = |n: u32, node: &Node| {
+        // (as most of it is: seen without a look at what it stands in, of
+        // which no layer holds more than a quarter of this)
+        if node.level.round() as i32 == node.shown && node.vol > 4 * 256 * PART {
+            return None;
+        }
         let off = (node.top() - node.shown).abs();
         // a surface that quivers about the edge of a cell stays
         let quivers = || (node.level - node.shown as f32).abs() < 0.8 && node.span.hi >= SKY && node.shown > node.span.lo && node.calm.max(node.steady) < 8;
         // (a surge at once)
         let waits = off == 0 || off == 1 && (quivers() || !ripples_now(node.col, tick));
         (!waits).then(|| (-off, node.key(), n))
-    });
-    if due.len() > MOST {
-        due.select_nth_unstable(MOST);
-        due.truncate(MOST);
-    }
-    due.sort_unstable();
+    };
+    let due = net.first_awake(MOST, due);
     let drawn = survey(|| Ground::new(world), &due, |ground, &(.., n)| redraw(ground, &net.nodes[n as usize], net.nodes[n as usize].top()));
     let mut out = vec![];
     for ((.., n), mut drawn) in due.into_iter().zip(drawn) {

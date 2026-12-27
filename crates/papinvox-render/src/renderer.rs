@@ -50,6 +50,8 @@ pub struct Renderer {
     /// [`Self::resize`].
     pub render_scale: f32,
     pub(crate) grid_origin_cells: IVec3,
+    /// See [`Renderer::set_air`].
+    pub(crate) air: effects::Air,
     pub(crate) grid_dims: IVec3,
     pub(crate) lights: LightRes,
     highlight: Mask,
@@ -109,7 +111,7 @@ impl Renderer {
     /// [`Renderer::set_looks`]), with how many recipes and gradients they
     /// hold. The trace is compiled once, for these recipes: making the
     /// renderer and then setting its recipes compiles it twice, the first
-    /// time for nothing (tens of seconds on a laptop). Its pipelines come
+    /// time for nothing (tens of seconds on a laptop). All its pipelines come
     /// from and go into `cache` when given (a device with
     /// [`wgpu::Features::PIPELINE_CACHE`]): kept on disk with
     /// [`Renderer::pipeline_cache_data`], the next start takes a fraction of
@@ -123,25 +125,47 @@ impl Renderer {
         src: &str,
         cache: Option<wgpu::PipelineCache>,
     ) -> Result<(Self, (usize, usize)), String> {
+        let (mut renderer, count) = Self::without_world(device, queue, surface_format, size, src, cache)?;
+        renderer.take_world(device, queue, grid);
+        Ok((renderer, count))
+    }
+
+    /// [`Renderer::with_looks`] with nothing to draw yet, for
+    /// [`Renderer::take_world`] to follow: compiling can go on while the
+    /// world is being made. (The materials have to be registered by then.)
+    pub fn without_world(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        size: (u32, u32),
+        src: &str,
+        cache: Option<wgpu::PipelineCache>,
+    ) -> Result<(Self, (usize, usize)), String> {
         let recipes = looks::compile(src, &material_keys()).map_err(|e| e.to_string())?;
         let count = recipes.count;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = trace_module(device, &recipes);
-        let trace = Trace::new(device, &module, cache.as_ref());
+        let kept = cache.as_ref();
         let wgsl =
             |label, src: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
-        let effects_module = wgsl("effects and grass", &grass::source(&trace_source(&recipes)));
-        let draw_module = wgsl("effects draw", PARTICLES_WGSL);
-        let effects = effects::Effects::new(device, &effects_module, &draw_module);
-        let grass = grass::Grass::new(device, &effects_module, &draw_module);
-        let blueprint = blueprint::BlueprintPass::new(device, surface_format, &module);
+        // (what is compiled for the first time takes the driver seconds)
+        let (trace, (effects, grass), blueprint, sun, clouds) = std::thread::scope(|s| {
+            let moved = s.spawn(|| {
+                let module = wgsl("effects and grass", &grass::source(&trace_source(&recipes)));
+                let draw = wgsl("effects draw", PARTICLES_WGSL);
+                (effects::Effects::new(device, &module, &draw, kept), grass::Grass::new(device, &module, &draw, kept))
+            });
+            let blueprint = s.spawn(|| blueprint::BlueprintPass::new(device, surface_format, &module, kept));
+            let sun = s.spawn(|| Sun::new(device, &module, kept));
+            let clouds = s.spawn(|| Clouds::new(device, &module, kept));
+            let trace = Trace::new(device, &module, kept);
+            let made = "pipelines";
+            (trace, moved.join().expect(made), blueprint.join().expect(made), sun.join().expect(made), clouds.join().expect(made))
+        });
         let look = LookRes::new(device, queue, recipes);
-        look.write_params(queue, grid.origin_brick * BRICK);
-        let flames = flames::Flames::new(device, &effects.draw_slots.layout, &look);
+        let flames = flames::Flames::new(device, &effects.draw_slots.layout, &look, kept);
         let size = scaled(size, 1.0);
-        let sun = Sun::new(device, &module);
-        let clouds = Clouds::new(device, &module);
-        let reflect = Reflect::new(device, &module, &flames.layout, size);
+        let reflect = Reflect::new(device, &module, &flames.layout, size, kept);
         let dive = dive::DivePass::new(device, &module, &flames.layout, cache.as_ref());
         shader_error(device)?;
 
@@ -152,10 +176,12 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let screen = Screen::new(device, size);
-        let bloom = bloom::Bloom::new(device);
-        let blit = Blit::new(device, surface_format, &bloom.out_bgl);
-        let taa = Taa::new(device, size, &screen, &blit);
+        let bloom = bloom::Bloom::new(device, cache.as_ref());
+        let blit = Blit::new(device, surface_format, &bloom.out_bgl, cache.as_ref());
+        let taa = Taa::new(device, size, &screen, &blit, cache.as_ref());
         let glow = bloom.chain(device, size, &screen.hdr_view, &taa.views, &blit.sampler);
+        let grid = GpuGrid::new(glam::IVec3::ZERO, glam::IVec3::ONE);
+        let ripples = Ripples::new(device, cache.as_ref());
         let mut renderer = Self {
             timer: GpuTimer::new(device, queue),
             ui_pass: ui::UiPass::new(device, queue, surface_format),
@@ -165,7 +191,7 @@ impl Renderer {
             surfaces: surfaces::Surfaces::new(device),
             frames: 0,
             params_buf: uniform_buffer::<Params>(device, "params"),
-            mirror: Mirror::new(device, queue, grid),
+            mirror: Mirror::new(device, queue, &grid),
             palette_buf,
             palette,
             look,
@@ -179,7 +205,7 @@ impl Renderer {
             effects,
             grass,
             fx_clock: 0.0,
-            ripples: Ripples::new(device),
+            ripples,
             currents: Currents::new(device),
             taa,
             bloom,
@@ -188,6 +214,7 @@ impl Renderer {
             output_size: size,
             render_scale: 1.0,
             grid_origin_cells: grid.origin_brick * BRICK,
+            air: Default::default(),
             grid_dims: grid.dims,
             lights: LightRes::new(device),
             highlight: Mask { buf: storage_buffer(device, "highlight", 0), id: None },
@@ -200,6 +227,14 @@ impl Renderer {
         renderer.trace.start_glazed(device, &module, cache);
         renderer.finish = any_finish().then(|| finish::FinishPass::new(device, &module, size, &renderer.flames.layout, cache));
         Ok((renderer, count))
+    }
+
+    /// Draw this world from now on; for one that has drawn nothing yet.
+    pub fn take_world(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &GpuGrid) {
+        self.mirror = Mirror::new(device, queue, grid);
+        (self.grid_origin_cells, self.grid_dims) = (grid.origin_brick * BRICK, grid.dims);
+        self.look.write_params(queue, self.grid_origin_cells);
+        self.groups = None;
     }
 
     /// What the pipeline cache holds now, to be given back to
@@ -284,7 +319,7 @@ impl Renderer {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = trace_module(device, &recipes);
         let trace = Trace::new(device, &module, cache);
-        let ghost = self.blueprint.recompile(device, &module);
+        let ghost = self.blueprint.recompile(device, &module, cache);
         shader_error(device)?;
         self.trace = trace;
         self.trace.start_glazed(device, &module, cache);
@@ -511,13 +546,28 @@ impl Renderer {
         self.grass.set_pushers(pushers.iter().map(|p| [p.x - o.x, p.y - o.y, p.z - o.z, p.w]));
     }
 
+    /// The air that carries dust, leaves and sparks: the mean wind (m/s) and
+    /// the whirlwinds there are.
+    pub fn set_air(&mut self, wind: Vec3, vortices: impl Iterator<Item = papinvox_core::nature::Vortex>) {
+        self.air = effects::Air::new(wind, vortices, self.grid_origin_cells.as_vec3());
+    }
+
+    /// Tell the flames how much of the wind gets where they are: `share` of
+    /// it (0 to 1) at a place, global cells. Call it each frame while there
+    /// is a wind that lays them over; a few places are looked at again each
+    /// time.
+    pub fn shelter_flames(&mut self, share: impl Fn(Vec3) -> f32) {
+        let o = self.grid_origin_cells.as_vec3();
+        self.flames.shelter(|p| share(p + o));
+    }
+
     /// Advance the effects by `dt` seconds without drawing a frame (offline
     /// tools stepping the simulation between stills). Grass is left alone.
     pub fn simulate_effects(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32) {
         self.fx_clock += dt;
         let groups = self.groups(device);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effects only") });
-        let step = effects::EffectsStep { dt, time: self.fx_clock, frame: 0 };
+        let step = effects::EffectsStep { dt, time: self.fx_clock, frame: 0, air: self.air };
         self.effects.simulate(queue, &mut enc, &groups.effects[0], step, None);
         queue.submit(Some(enc.finish()));
     }

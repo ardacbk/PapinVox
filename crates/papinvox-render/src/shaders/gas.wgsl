@@ -2,7 +2,9 @@
 // updraft and spent gas. Only material cells inject fuel. Across a face the
 // backtrace enters the neighbouring page, including its interpolation halo.
 struct Burner { origin: vec4<f32>, rotation: vec4<f32>, boxes: array<u32,32> };
-struct Page { origin: vec4<f32>, previous: array<u32, 27>, pad: u32 };
+// `open`: how much of the wind gets to its corners, four bits each, x first.
+struct Page { origin: vec4<f32>, previous: array<u32, 27>, open: u32 };
+// wind: xy = how fast it carries gas along (m/s), z = references to fuel.
 struct Climate { clock: vec4<f32>, wind: vec4<f32> };
 @group(0) @binding(0) var<storage, read> sources: array<Burner>;
 @group(0) @binding(1) var<storage, read_write> fuel: array<atomic<u32>>;
@@ -23,15 +25,33 @@ fn address(id: u32, p: vec3<u32>) -> u32 {
     return id * 5832u + p.x + 18u * (p.y + 18u * p.z);
 }
 
+// The share of the wind at a place of a page (0..16 on each axis). Pages
+// next to each other have their corners in common.
+fn open_at(word: u32, at: vec3<f32>) -> f32 {
+    let f = clamp(at / 16.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = vec4<f32>((vec4<u32>(word) >> vec4<u32>(0u,4u,8u,12u)) & vec4<u32>(15u));
+    let high = vec4<f32>((vec4<u32>(word) >> vec4<u32>(16u,20u,24u,28u)) & vec4<u32>(15u));
+    let row = mix(low, high, f.z);
+    return mix(mix(row.x,row.y,f.x), mix(row.z,row.w,f.x), f.y) / 15.0;
+}
+
+// How far exhaust goes to the side for each cell up (flames.rs `lean`).
+fn lean(wind: vec2<f32>, cell: f32) -> vec2<f32> {
+    let over = wind / (2.2 * sqrt(max(cell * 8.0, 0.08) / 0.42));
+    return over * min(1.0, 1.5 / max(length(over), 0.001));
+}
+
 // Apply the same kernel to all solid patches. Splitting a surface at
 // an arbitrary brick boundary must leave the supply unchanged.
-fn deposit(tile: u32, lane: vec3<u32>, centre: vec3<f32>, half: vec3<f32>, height: f32, strength: f32) {
-    let lo = vec3<i32>(max(floor(centre - half - 0.5), vec3<f32>(0.0)));
+fn deposit(tile: u32, lane: vec3<u32>, centre: vec3<f32>, half: vec3<f32>, height: f32, strength: f32, over: vec2<f32>) {
     // A flame height is the mixing length of its unburnt exhaust.
     // Deposit it above the emitting surface, even on the first step.
     // Neighbouring jets still feed the same turbulent gas cells.
-    let reach = min(height,16.0);
-    let hi = vec3<i32>(min(ceil(centre + half + 1.5 + vec3<f32>(0.,reach,0.)), vec3<f32>(18.0)));
+    // In the wind it goes as far, but over to the side.
+    let reach = min(height,16.0) / sqrt(1.0 + dot(over,over));
+    let end = vec3<f32>(over.x,1.0,over.y) * reach;
+    let lo = vec3<i32>(max(floor(centre - half - 0.5 + min(end,vec3<f32>(0.0))), vec3<f32>(0.0)));
+    let hi = vec3<i32>(min(ceil(centre + half + 1.5 + max(end,vec3<f32>(0.0))), vec3<f32>(18.0)));
     let start = lo + vec3<i32>(lane);
     for (var z = start.z; z < hi.z; z += 4) {
         for (var y = start.y; y < hi.y; y += 4) {
@@ -40,7 +60,7 @@ fn deposit(tile: u32, lane: vec3<u32>, centre: vec3<f32>, half: vec3<f32>, heigh
                 let offset = vec3<f32>(p) - 0.5 - centre;
                 let above = max(offset.y-half.y,0.0);
                 let exhaust = 1.0 - smoothstep(0.12,1.07,above/max(reach,0.5));
-                let delta = max(abs(offset-vec3<f32>(0.,above,0.))-half,vec3<f32>(0.));
+                let delta = max(abs(offset-vec3<f32>(over.x,1.0,over.y)*above)-half,vec3<f32>(0.));
                 let weight = exhaust * (1.0 - smoothstep(0.04, 1.31, length(delta))) * strength;
                 // Keep the local progress of the winning jet with its
                 // supply. A tie favours the hotter source. Twelve bits
@@ -70,6 +90,7 @@ fn inject(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) la
     let tile=key&511u;
     let id=key>>9u;
     let page=pages[tile].origin;
+    let open=pages[tile].open;
     let pos=sources[id].origin;
     let rot=sources[id].rotation;
     let basis=mat3x3<f32>(
@@ -89,7 +110,8 @@ fn inject(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) la
         let wide=extent*size;
         let ratio=(size.x*size.y*size.z)/max(1.0,wide.x*wide.y*wide.z);
         let strength=0.64+0.36*sqrt(min(1.0,ratio));
-        deposit(tile,lane,centre,0.5*wide/page.w,pos.w/page.w,strength);
+        let over=lean(gas.wind.xy*open_at(open,centre),page.w/gas.clock.z);
+        deposit(tile,lane,centre,0.5*wide/page.w,pos.w/page.w,strength,over);
     }
 }
 
@@ -157,7 +179,7 @@ fn transport(@builtin(global_invocation_id) gid: vec3<u32>) {
     // front the stored updraft keeps pulling gas up even after fuel is gone.
     let v = at * vec3<f32>(1.48,0.96,1.48) - vec3<f32>(0.52,3.48,-0.24) * clock;
     let gusts = gust(v);
-    let drift = gas.wind.xy * 0.093;
+    let drift = gas.wind.xy * open_at(pages[id].open,q);
     let rise = (1.21 + 1.17 * here.b + 0.52 * here.r) * sqrt(scale / 0.42);
     let dx = vec3<f32>(1.,0.,0.);
     let dz = vec3<f32>(0.,0.,1.);

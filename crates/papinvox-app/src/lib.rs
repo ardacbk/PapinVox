@@ -92,6 +92,14 @@ pub trait Game: 'static {
     {
         None
     }
+    /// Register what the game adds to the catalogs (materials above all). In
+    /// [`run_loading`] this comes first of all: the shaders are compiled for
+    /// these materials while the world is being made.
+    fn register()
+    where
+        Self: Sized,
+    {
+    }
     /// In [`run_loading`], request a fresh engine and game at the current
     /// resolution. The window stays open. Confirm unsaved progress in the
     /// game before returning a builder as the current world will be dropped.
@@ -320,16 +328,25 @@ pub fn run_loading<G: Game + Send>(config: Config, make: impl FnOnce() -> Result
     papinvox_core::crew::frame_thread();
     let event_loop = EventLoop::new().map_err(|e| format!("no event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    G::register();
+    let started = Instant::now();
     let mut boot = Boot {
         config: Some(config),
-        job: Some(std::thread::spawn(make)),
+        job: Some(making(started, make)),
+        made: None,
+        graphics: None,
         win: None,
         runner: None,
-        started: Instant::now(),
+        started,
         ui: Default::default(),
         error: None,
     };
     event_loop.run_app(&mut boot).map_err(|e| format!("event loop: {e}"))?;
+    // the driver must not be left at work while the process ends
+    boot.win = None;
+    if let Some(graphics) = boot.graphics.take() {
+        let _ = graphics.join();
+    }
     match boot.runner {
         Some(r) => r.finish(),
         None => boot.error.map_or(Ok(()), Err),
@@ -468,11 +485,24 @@ impl Surfaced {
     }
 }
 
-/// The window while [`run_loading`] makes the engine: a loading screen,
-/// then the [`Runner`].
+/// What another thread is making.
+type Job<T> = std::thread::JoinHandle<Result<T, String>>;
+
+fn making<G: Game + Send>(started: Instant, make: impl FnOnce() -> Result<(Engine, G), String> + Send + 'static) -> Job<(Engine, G)> {
+    std::thread::spawn(move || {
+        let made = make();
+        println!("world made {:.1} s after the start", started.elapsed().as_secs_f32());
+        made
+    })
+}
+
+/// The window while [`run_loading`] makes the engine and starts the graphics,
+/// both at a time: a loading screen, then the [`Runner`].
 struct Boot<G: Game> {
     config: Option<Config>,
-    job: Option<std::thread::JoinHandle<Result<(Engine, G), String>>>,
+    job: Option<Job<(Engine, G)>>,
+    made: Option<(Engine, G)>,
+    graphics: Option<Job<gfx::Ready>>,
     win: Option<(Surfaced, papinvox_render::ui::UiPass)>,
     runner: Option<Runner<G>>,
     started: Instant,
@@ -482,34 +512,50 @@ struct Boot<G: Game> {
 
 impl<G: Game> Boot<G> {
     fn redraw(&mut self, el: &ActiveEventLoop) {
+        if let Some(job) = self.job.take_if(|j| j.is_finished()) {
+            match job.join().unwrap_or_else(|_| Err("the world could not be made".into())) {
+                Ok(m) => self.made = Some(m),
+                Err(e) => {
+                    self.error = Some(e);
+                    el.exit();
+                    return;
+                }
+            }
+        }
         let Some((s, pass)) = &mut self.win else { return };
+        if self.graphics.is_none() {
+            let (device, queue, info, started) = (s.device.clone(), s.queue.clone(), s.info.clone(), self.started);
+            let (format, size) = (s.config.format, (s.config.width, s.config.height));
+            let config = self.config.clone().expect("config until the runner starts");
+            self.graphics = Some(std::thread::spawn(move || {
+                let ready = gfx::Ready::new((&device, &queue), &info, format, size, &config);
+                println!("graphics started {:.1} s after the start", started.elapsed().as_secs_f32());
+                ready
+            }));
+        }
         let secs = self.started.elapsed().as_secs_f32();
         let rest = [
             ("Building the distant land", LoadStep::Later),
             ("Building the land round you", LoadStep::Later),
             ("Sending it to the graphics card", LoadStep::Later),
         ];
-        if !self.job.as_ref().is_some_and(|j| j.is_finished()) {
-            let mut steps = vec![(MAKING, LoadStep::Now), (STARTING, LoadStep::Later)];
+        let started = self.graphics.as_ref().is_some_and(|g| g.is_finished());
+        if self.made.is_none() || !started {
+            let step = |done| if done { LoadStep::Done } else { LoadStep::Now };
+            let mut steps = vec![(MAKING, step(self.made.is_some())), (STARTING, step(started))];
             steps.extend(rest);
             s.draw(pass, &mut self.ui, &steps, secs, G::brand());
             return;
         }
-        println!("world made {secs:.1} s after the start");
-        let made = self.job.take().unwrap().join().unwrap_or_else(|_| Err("the world could not be made".into()));
-        let (engine, game) = match made {
-            Ok(m) => m,
+        let (engine, game) = self.made.take().expect("just looked");
+        let ready = match self.graphics.take().expect("just looked").join().unwrap_or_else(|_| Err("the graphics could not be started".into())) {
+            Ok(r) => r,
             Err(e) => {
                 self.error = Some(e);
                 el.exit();
                 return;
             }
         };
-        // shown while the renderer is made (its shaders are compiled the
-        // first time: seconds)
-        let mut steps = vec![(MAKING, LoadStep::Done), (STARTING, LoadStep::Now)];
-        steps.extend(rest);
-        s.draw(pass, &mut self.ui, &steps, secs, G::brand());
         let mut runner = Runner::new(self.config.take().unwrap(), engine, game);
         let (s, _) = self.win.take().unwrap();
         // the player's own settings, read with the engine
@@ -525,7 +571,7 @@ impl<G: Game> Boot<G> {
             s.config.present_mode = mode;
             s.surface.configure(&s.device, &s.config);
         }
-        match runner.attach(s) {
+        match runner.attach(s, Some(ready)) {
             Ok(w) => runner.win = Some(w),
             Err(e) => {
                 self.error = Some(e);
@@ -533,7 +579,6 @@ impl<G: Game> Boot<G> {
                 return;
             }
         }
-        println!("graphics started {:.1} s after the start", self.started.elapsed().as_secs_f32());
         runner.loading = Some(self.started);
         runner.steps_before = vec![MAKING, STARTING];
         runner.last_frame = Instant::now();
@@ -608,7 +653,7 @@ impl<G: Game + Send> ApplicationHandler for Boot<G> {
             self.config = Some(r.config.clone());
             self.runner = None;
             self.started = Instant::now();
-            self.job = Some(std::thread::spawn(move || Ok(make())));
+            self.job = Some(making(self.started, move || Ok(make())));
         }
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_millis(50)));
         if let Some((s, _)) = &self.win {
@@ -676,12 +721,12 @@ struct Runner<G: Game> {
 impl<G: Game> Runner<G> {
     fn open(&mut self, el: &ActiveEventLoop) -> Result<Win, String> {
         let s = Surfaced::open(el, &self.config, self.engine.controls.pause_menu)?;
-        self.attach(s)
+        self.attach(s, None)
     }
 
     /// The renderer on an open window.
-    fn attach(&mut self, s: Surfaced) -> Result<Win, String> {
-        let mut gfx = Gfx::new(s.device, s.queue, s.info, s.config.format, (s.config.width, s.config.height), &mut self.engine, &self.config)?;
+    fn attach(&mut self, s: Surfaced, ready: Option<gfx::Ready>) -> Result<Win, String> {
+        let mut gfx = Gfx::new((s.device, s.queue, s.info), s.config.format, (s.config.width, s.config.height), &mut self.engine, &self.config, ready)?;
         gfx.renderer.set_live_times(true);
         Ok(Win { window: s.window, surface: s.surface, config: s.config, gfx, modes: s.modes })
     }

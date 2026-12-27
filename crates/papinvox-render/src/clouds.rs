@@ -21,12 +21,12 @@ pub(crate) struct Clouds {
 }
 
 impl Clouds {
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) -> Self {
         let slots = Slots::new(device, "clouds", wgpu::ShaderStages::COMPUTE, &[PARAMS, LOOK_NOISE, LOOK_SAMPLER, CLOUD_SHADE_OUT]);
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
         let size = (SHADE as u32, SHADE as u32 + 1);
         Self {
-            pipeline: compute_pipeline(device, &slots.pipeline_layout(device, &[]), module, "shade_clouds"),
+            pipeline: compute_pipeline(device, &slots.pipeline_layout(device, &[]), module, "shade_clouds", cache),
             slots,
             shade: texture(device, "cloud shadow", size, CLOUD_SHADE_FORMAT, usage).create_view(&Default::default()),
         }

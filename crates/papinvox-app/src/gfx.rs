@@ -62,9 +62,9 @@ fn looks_source(l: &mut Looks) -> Result<(String, String), String> {
     Ok((src, from))
 }
 
-/// The trace's compiled pipelines, kept in the land cache's folder between
-/// starts: the first start compiles them (some 25 s on a laptop's GPU),
-/// later ones read them back in a second or two. Only where the driver can
+/// The compiled pipelines, kept in the land cache's folder between starts:
+/// the first start compiles them (some 25 s on a laptop's GPU), later ones
+/// read them back in a third of a second. Only where the driver can
 /// (Vulkan); `PAPINVOX_CACHE=off` keeps none.
 struct Pipelines {
     cache: wgpu::PipelineCache,
@@ -86,14 +86,13 @@ impl Pipelines {
         }
         let name = wgpu::util::pipeline_cache_key(adapter)?;
         let store = crate::land_cache::store()?;
-        let key = papinvox_core::cache::key(&[Self::KIND.as_bytes(), name.as_bytes(), papinvox_render::TRACE_WGSL.as_bytes(), looks.as_bytes()]);
+        let key = papinvox_core::cache::key(&[Self::KIND.as_bytes(), name.as_bytes(), papinvox_render::shader_sources().as_bytes(), looks.as_bytes()]);
         let data = store.read(Self::KIND, key).and_then(|b| Self::unwrap(&b).map(<[u8]>::to_vec));
         // SAFETY: the data is only ever what `get_data` gave for this
         // adapter, checked whole above (a damaged file is not used); wgpu
         // and the driver check the rest, and with `fallback` an outdated
         // file (another driver, another wgpu) starts an empty cache.
-        let cache =
-            unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("trace pipelines"), data: data.as_deref(), fallback: true }) };
+        let cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("pipelines"), data: data.as_deref(), fallback: true }) };
         Some(Self { cache, store, key, kept: data.map_or(0, |d| d.len()) })
     }
 
@@ -130,6 +129,44 @@ impl Drop for Gfx {
             self.renderer.wait_for_pipelines();
             p.keep(&self.renderer);
         }
+    }
+}
+
+/// The graphics as far as they go before there is a world to draw: all that
+/// is compiled, which is what takes long.
+pub(crate) struct Ready {
+    renderer: Renderer,
+    looks: Looks,
+    pipelines: Option<Pipelines>,
+    /// The materials that it was compiled for.
+    materials: Vec<(papinvox_core::world::MaterialId, String)>,
+}
+
+impl Ready {
+    pub(crate) fn new(
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        adapter: &wgpu::AdapterInfo,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        config: &Config,
+    ) -> Result<Self, String> {
+        let materials = papinvox_core::material::registered_keys();
+        let mut looks = Looks {
+            path: config.looks.clone(),
+            extra: config.extra_looks.clone(),
+            watch: config.watch_looks,
+            applied: None,
+            checked: Instant::now(),
+            enabled: true,
+        };
+        let (recipes, from) = looks_source(&mut looks)?;
+        let mut pipelines = Pipelines::open(device, adapter, &recipes);
+        let cache = pipelines.as_ref().map(|p| p.cache.clone());
+        let (renderer, _) = Renderer::without_world(device, queue, format, size, &recipes, cache).map_err(|e| format!("appearance recipes ({from}):{e}"))?;
+        if let Some(p) = &mut pipelines {
+            p.keep(&renderer);
+        }
+        Ok(Self { renderer, looks, pipelines, materials })
     }
 }
 
@@ -172,30 +209,18 @@ impl Gfx {
     }
 
     pub(crate) fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        adapter_info: wgpu::AdapterInfo,
+        (device, queue, adapter_info): (wgpu::Device, wgpu::Queue, wgpu::AdapterInfo),
         format: wgpu::TextureFormat,
         size: (u32, u32),
         engine: &mut Engine,
         config: &Config,
+        ready: Option<Ready>,
     ) -> Result<Self, String> {
-        let mut looks = Looks {
-            path: config.looks.clone(),
-            extra: config.extra_looks.clone(),
-            watch: config.watch_looks,
-            applied: None,
-            checked: Instant::now(),
-            enabled: true,
-        };
-        let (recipes, from) = looks_source(&mut looks)?;
-        let mut pipelines = Pipelines::open(&device, &adapter_info, &recipes);
-        let cache = pipelines.as_ref().map(|p| p.cache.clone());
-        let (mut renderer, _) =
-            Renderer::with_looks(&device, &queue, format, engine.grid(), size, &recipes, cache).map_err(|e| format!("appearance recipes ({from}):{e}"))?;
-        if let Some(p) = &mut pipelines {
-            p.keep(&renderer);
-        }
+        let make = || Ready::new((&device, &queue), &adapter_info, format, size, config);
+        // (what was compiled before a material was registered does not know it)
+        let ready = ready.filter(|r| r.materials == papinvox_core::material::registered_keys()).map_or_else(make, Ok)?;
+        let Ready { mut renderer, looks, pipelines, .. } = ready;
+        renderer.take_world(&device, &queue, engine.grid());
         renderer.render_scale = config.render_scale.clamp(0.25, 1.0);
         renderer.resize(&device, size);
         // the renderer was built from the current grid (and levels, if any)
@@ -428,7 +453,14 @@ impl Gfx {
         r.set_currents(&self.queue, &engine.sim.sight.chart);
         let poses = engine.render_poses(alpha);
         r.set_body_poses(&self.device, &self.queue, engine.grid(), &poses);
+        let nature = &engine.sim.nature;
+        let wind = nature.mean_wind(engine.sim.tick);
+        r.set_air(wind, nature.vortices(engine.sim.tick));
+        if wind != glam::Vec3::ZERO {
+            r.shelter_flames(|at| engine.sim.shelter(at, wind));
+        }
         r.emit(&engine.effects.emitters);
+        let camera = engine.shaken_camera(alpha);
         let ripple_center = engine.camera.pos + engine.camera.forward() * (8.0 * Engine::cells_per_metre());
 
         let pushers = engine.grass_pushers(engine.settings.time);
@@ -439,7 +471,7 @@ impl Gfx {
             &self.device,
             &self.queue,
             view,
-            &engine.camera,
+            &camera,
             aspect,
             &engine.settings,
             frame,
@@ -468,7 +500,7 @@ pub struct LiveFrame {
     /// Seconds in which a tick was due and waited for another thread: the
     /// water, the land, the search for loose parts, their bodies
     /// ([`papinvox_core::sim::Wait`]).
-    pub held_s: [f64; 4],
+    pub held_s: [f64; papinvox_core::sim::Wait::COUNT],
     /// The ticks, [`Engine::frame`] and the drawing (ms).
     pub ticks_ms: f64,
     pub frame_ms: f64,
@@ -505,7 +537,7 @@ impl Offscreen {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let gfx = Gfx::new(device, queue, adapter.get_info(), format, size, engine, config)?;
+        let gfx = Gfx::new((device, queue, adapter.get_info()), format, size, engine, config, None)?;
         let mut scale = AutoScale::new(config.render_scale);
         scale.target_s = 1.0 / f64::from(config.target_fps.max(1.0));
         Ok(Self { gfx, tex, pace: Pace::default(), scale, last_frame: Instant::now(), frame: 0 })
@@ -549,11 +581,12 @@ impl Offscreen {
     /// Render the current state after caller-paced ticks (e.g. a fixed
     /// benchmark sequence). Includes the same view updates as a live frame.
     pub fn draw_frame<G: Game>(&mut self, engine: &mut Engine, game: &mut G, alpha: f32, dt: f32) {
+        engine.show_world(None);
         engine.frame(game, dt);
         self.present(engine, alpha);
     }
 
-    fn present(&mut self, engine: &mut Engine, alpha: f32) {
+    pub(crate) fn present(&mut self, engine: &mut Engine, alpha: f32) {
         // no sound off screen
         engine.sounds.clear();
         self.gfx.service(engine);

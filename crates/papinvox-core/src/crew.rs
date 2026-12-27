@@ -7,17 +7,18 @@
 //! with its work stood for 25 to 74 ms, now and then in a run over new
 //! land.)
 //!
-//! Ticks have a crew, and what is worked out ahead of them has another,
-//! because a tick may wait for that. Were it done by the threads that also
-//! take up ticks, a thread in the middle of it could take up another
-//! simulation's tick, and the two wait for each other for good. What no
-//! frame waits for has threads for each kind of it ([`Background`]).
+//! Ticks have a crew, and what is worked out ahead of them has others
+//! (`spawn`), because a tick may wait for that. Were it done by the threads
+//! that also take up ticks, a thread in the middle of it could take up
+//! another simulation's tick, and the two wait for each other for good. What
+//! no frame waits for has threads for each kind of it ([`Background`]).
 
 use rayon::prelude::*;
 use rayon::ThreadPool;
 use std::cell::Cell;
+use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, TryRecvError};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 /// So much is taken up by a thread at a time.
@@ -91,13 +92,102 @@ pub(crate) fn tick<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     run(f)
 }
 
-/// Let the others do `f` while the caller goes on.
+/// The threads that move the bodies of a tick, a few of their own: the
+/// solver has them wait for each other without sleep, and more than half of
+/// the cores would be no faster and take the frame's. (How many there are
+/// makes no difference to what comes out.)
+fn solvers() -> Option<&'static ThreadPool> {
+    static SOLVERS: Crew = OnceLock::new();
+    SOLVERS.get_or_init(|| urgent("solver", (cores() / 2).saturating_sub(1).clamp(1, 4))).as_ref()
+}
+
+/// Do `f` on those, and wait for it. They are at one step at a time: the
+/// solver has one thread wait, asleep, for what it gave another one of its
+/// crew, and with a step of its own simulation on each of them there was none
+/// left for that. All of them waited for good.
+pub(crate) fn solve<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    static TURN: Mutex<()> = Mutex::new(());
+    match solvers() {
+        Some(crew) if crew.current_thread_index().is_none() => {
+            // (what went wrong in another step is no concern of this one)
+            let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            crew.install(f)
+        }
+        _ => f(),
+    }
+}
+
+/// Let them do it while the caller goes on. (No other work that is under way
+/// keeps them from it.)
+pub(crate) fn have_solved(job: Job) {
+    static ROW: Row = OnceLock::new();
+    line_up(&ROW, "solver row", || solve, job);
+}
+
+// What a tick is soon to wait for has threads for each kind of it, too. What
+// is short and wanted at once must not stand in a row behind what is long, nor
+// may a thread that is at it take up a piece of that in between: when they had
+// the same threads, ticks waited half a second in thirteen for water that took
+// a fifth of a millisecond at most.
+
+/// Let the others do `f` while the caller goes on: searches, and the parts
+/// they find.
 pub(crate) fn spawn(f: impl FnOnce() + Send + 'static) {
     static AHEAD: Crew = OnceLock::new();
     match AHEAD.get_or_init(|| urgent("ahead", cores() / 2)) {
         Some(crew) => crew.spawn(f),
         None => f(),
     }
+}
+
+/// Let the water have its turn while the caller goes on. (A sea on the move is
+/// the most there is to do in a tick, and nothing else is then.)
+pub(crate) fn pour(job: Job) {
+    static WATER: Crew = OnceLock::new();
+    match WATER.get_or_init(|| urgent("water", cores().saturating_sub(2))) {
+        Some(crew) => crew.spawn(job),
+        None => job(),
+    }
+}
+
+/// Jobs that are done one after the other. None if the system gives no
+/// thread to see to that.
+type Row = OnceLock<Option<Sender<Job>>>;
+
+/// Put `job` in a row that has `each` of them done in its turn.
+fn line_up<F: Fn(Job) + Send + 'static>(row: &'static Row, name: &str, each: impl FnOnce() -> F, job: Job) {
+    let begin = || {
+        let (row, jobs) = channel::<Job>();
+        let each = each();
+        let work = move || {
+            frame_thread();
+            jobs.into_iter().for_each(each);
+        };
+        std::thread::Builder::new().name(name.into()).spawn(work).ok().map(|_| row)
+    };
+    match row.get_or_init(begin) {
+        Some(row) => row.send(job).expect("the row goes on for good"),
+        None => job(),
+    }
+}
+
+/// So many rows of long jobs go on beside each other.
+pub(crate) const ROWS: usize = 3;
+
+/// Let a long job be done in row `row` while the caller goes on. The jobs of
+/// a row are done one after the other, each by the threads of the row
+/// together: all at once, a thread that waited for a piece of a small one took
+/// up the whole of a large one, and what takes 10 ms took half a second.
+pub(crate) fn queue(row: usize, job: Job) {
+    static QUEUES: [Row; ROWS] = [const { OnceLock::new() }; ROWS];
+    let each = || {
+        let crew = urgent("loads", cores() / ROWS);
+        move |job: Job| match &crew {
+            Some(crew) => crew.install(job),
+            None => job(),
+        }
+    };
+    line_up(&QUEUES[row], &format!("loads row {row}"), each, job);
 }
 
 /// The threads for background work of `kind`. They give way to the frame's,
@@ -144,12 +234,17 @@ enum State<T> {
     Here(std::thread::Result<T>),
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
 impl<T: Send + 'static> Task<T> {
     /// What a tick or a frame will soon wait for.
     pub(crate) fn new(f: impl FnOnce() -> T + Send + 'static) -> Self {
         Self::begin(spawn, f)
+    }
+
+    /// The same of what `to` hands out.
+    pub(crate) fn given(to: impl FnOnce(Job), f: impl FnOnce() -> T + Send + 'static) -> Self {
+        Self::begin(to, f)
     }
 
     /// What no frame waits for.
@@ -199,6 +294,65 @@ impl<T: Send + 'static> Task<T> {
     }
 }
 
+/// A part of a simulation, here or away for its turn on other threads.
+/// Whoever asks for it meanwhile waits until it is back, and so sees the same
+/// as if it had never been away.
+pub struct Lent<T> {
+    here: OnceLock<T>,
+    away: Mutex<Option<Task<T>>>,
+}
+
+impl<T: Send + 'static> Lent<T> {
+    pub(crate) fn new(it: T) -> Self {
+        Self { here: OnceLock::from(it), away: Mutex::new(None) }
+    }
+
+    /// Let it have its `turn` on other threads, those that `to` hands it to.
+    pub(crate) fn lend(&mut self, to: fn(Job), turn: impl FnOnce(&mut T) + Send + 'static) {
+        self.wait();
+        let mut it = self.here.take().expect("it has just come back");
+        *self.away.get_mut().expect("nobody panics with it") = Some(Task::begin(to, move || {
+            turn(&mut it);
+            it
+        }));
+    }
+
+    /// Wait until it is back.
+    pub(crate) fn wait(&mut self) {
+        if self.here.get().is_none() {
+            self.here = OnceLock::from(self.fetch());
+        }
+    }
+
+    /// Is it back?
+    pub(crate) fn back(&mut self) -> bool {
+        if self.here.get().is_none() {
+            let away = self.away.get_mut().expect("nobody panics with it");
+            let Some(turn) = away.take_if(Task::done) else { return false };
+            self.here = OnceLock::from(turn.wait());
+        }
+        true
+    }
+
+    fn fetch(&self) -> T {
+        self.away.lock().expect("nobody panics with it").take().expect("it is here or away").wait()
+    }
+}
+
+impl<T: Send + 'static> Deref for Lent<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.here.get_or_init(|| self.fetch())
+    }
+}
+
+impl<T: Send + 'static> DerefMut for Lent<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.wait();
+        self.here.get_mut().expect("it has just come back")
+    }
+}
+
 /// Do `f`, that shares its work out, where the caller is one of several
 /// threads: among those. For the host (that asks how much water there is, in
 /// the middle of its frame) on the threads for ticks: rayon's own are no more
@@ -217,6 +371,14 @@ fn among<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 /// handed out one by one.
 pub(crate) fn share<T: Sync, F: Send>(of: &[T], f: impl Fn(&T) -> F + Sync + Send) -> Vec<F> {
     among(|| of.par_iter().with_max_len(1).map(f).collect())
+}
+
+/// The same with each of `of` handed over to `f`.
+pub(crate) fn hand_out<T: Send, F: Send>(of: Vec<T>, f: impl Fn(T) -> F + Sync + Send) -> Vec<F> {
+    match of.len() < 2 {
+        true => of.into_iter().map(f).collect(),
+        false => among(|| of.into_par_iter().with_max_len(1).map(f).collect()),
+    }
 }
 
 /// What `f` makes of each of `of`, in their order: many small things, like
@@ -401,6 +563,24 @@ fn set_priority(priority: i32) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn who_asks_for_what_is_lent_waits_for_it() {
+        let mut n = Lent::new(1);
+        for to in [|job| spawn(job), have_solved] as [fn(Job); 2] {
+            for _ in 0..50 {
+                let was = *n;
+                n.lend(to, |n| *n += 1);
+                assert_eq!(*n, was + 1);
+                n.lend(to, |n| *n *= 2);
+                while !n.back() {
+                    std::thread::yield_now();
+                }
+                *n -= was;
+                assert_eq!(*n, was + 2);
+            }
+        }
+    }
+
     /// Many simulations at once, each with ticks that wait for what was
     /// worked out ahead, on several threads both: none waits for good.
     #[test]
@@ -421,6 +601,39 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// The solver's threads wait for each other in the middle of a step. With
+    /// more simulations than there are of them none waits for good.
+    #[test]
+    fn many_simulations_have_their_bodies_moved_at_once() {
+        use rapier3d::prelude::*;
+        let (done, all) = channel();
+        for k in 0..12 {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                // (what moves has the solver look after its tree in every step)
+                let mut pw = PhysicsWorld::new();
+                for i in 0..400 {
+                    let at = Vector::new((i % 20) as f32 * 3.0, (i / 20) as f32 * 3.0, 0.0);
+                    let body = pw.insert_body(RigidBodyBuilder::dynamic().translation(at).linvel(Vector::new(0.0, 0.0, 9.0)).can_sleep(false).build());
+                    pw.insert_collider(ColliderBuilder::cuboid(0.5, 0.5, 0.5).build(), Some(body));
+                }
+                let mut pw = Lent::new(pw);
+                for _ in 0..500 {
+                    if k % 2 == 0 {
+                        pw.lend(have_solved, |pw| solve(|| pw.step()));
+                    } else {
+                        solve(|| pw.step());
+                    }
+                }
+                pw.wait();
+                done.send(()).unwrap();
+            });
+        }
+        for k in 0..12 {
+            all.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| panic!("after {k} of 12 simulations the solver stands still"));
+        }
     }
 
     #[test]

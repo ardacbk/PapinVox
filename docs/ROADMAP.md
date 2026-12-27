@@ -29,14 +29,14 @@ importance.
   have interactive buttons. General in-game widgets, other fonts and
   scripts are still missing.
 - **More sound.** Sound files, music, muffling under water and behind
-  terrain and echoes in enclosed spaces are in; wind is missing.
+  terrain, wind and echoes in enclosed spaces are in.
 - **Pad vibration**, and rebinding the sticks (buttons, keys and mouse
   buttons can be rebound).
 - **Networking.** The simulation is deterministic and every change is a
   command, which is the basis for lockstep multiplayer; nothing is built yet.
 - **Scripting or hot-reloadable game logic.**
-- **More weather.** Rain, clouds and wind are in; snow, fog banks, storms
-  and puddles that collect are not.
+- **More weather.** Rain, clouds, wind, storms and drifting snow are in; fog
+  banks and puddles that collect are not.
 - **A steadier frame while the land changes.** At 1080p a laptop RTX
   3050 Ti draws 62 to 88 frames a second (`--bench`), but one frame in
   twenty waits for the simulation: a large dig, or land coming in. Swaying
