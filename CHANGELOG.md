@@ -176,6 +176,10 @@ until then, anything may change between commits.
 - Where two boxes touched, the solver kept the contact of the step before
   beside the new one, or looked for it where there was none any more: its
   place among all others was lost when it was worked out anew.
+- Blows drive what they strike no faster than 2 m/s, all of them together and
+  not each. A wall that was cut from its foot by 13 blows took the push of
+  every one, spun over itself with 10.7 rad/s and now and then came down on
+  its head and stood there.
 - A debugging key that was hit while the diagnostics showed switched the
   light of glowing blocks off for good: what such keys do was written to the
   settings. It now lasts for the run (`Engine::for_this_run`).

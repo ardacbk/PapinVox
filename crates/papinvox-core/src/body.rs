@@ -521,13 +521,17 @@ impl VoxelBody {
 
     /// A blow of `push` N s falls on the point `at` (global cells) of it,
     /// along `dir`, from something that weighs `striker` kg and goes on with
-    /// it, no faster than `most` m/s. Returns what it took of it.
+    /// it. It drives that point no faster than `most` m/s, however many came
+    /// before it: what goes as fast already gets nothing more. Returns what it
+    /// took of it.
     pub(crate) fn knock(&mut self, at: Vec3, dir: Vec3, push: f32, striker: f32, most: f32) -> f32 {
-        let lever = ((at - self.com_world()) * VOXEL_M).cross(dir);
+        let arm = (at - self.com_world()) * VOXEL_M;
+        let lever = arm.cross(dir);
         let turn = Mat3::from_quat(self.rot);
         let spin = turn * self.mass.inertia.inverse() * turn.transpose() * lever;
         let inv = 1.0 / self.mass.mass_kg + lever.dot(spin);
-        let took = (push / (1.0 + striker * inv)).min(most / inv);
+        let goes = (self.linvel + self.angvel.cross(arm)).dot(dir);
+        let took = ((push - striker * goes) / (1.0 + striker * inv)).min((most - goes) / inv);
         if !(took.is_finite() && took > 0.0) {
             return 0.0;
         }
@@ -1471,6 +1475,28 @@ mod tests {
         assert!(!gone.is_empty());
         let b = b.into_parts_after_carve(&gone, motion, &mut 9).swap_remove(0);
         right(&b, "cut");
+    }
+
+    /// A wall that comes loose takes the push of every blow that cut it from
+    /// its foot. Together they drive it no faster than one of them could: 13
+    /// used to send it over itself. One from the other side turns it round.
+    #[test]
+    fn many_blows_drive_a_wall_no_faster_than_one() {
+        let (m, most) = (1.0 / VOXEL_M, 2.0);
+        let size = (Vec3::new(2.0, 1.8, 0.15) * m).round().as_ivec3();
+        let cells = (0..size.x * size.y * size.z).map(|i| IVec3::new(i % size.x, i / size.x % size.y, i / size.x / size.y));
+        let mut wall = VoxelBody::from_world_cells(1, &cells.map(|c| (c, PLANKS)).collect::<Vec<_>>());
+        let foot = |b: &VoxelBody, k: i32| b.com_world() + Vec3::new(k as f32 * 0.1, -0.85, 0.0) * m;
+        let speed = |b: &VoxelBody, k: i32| (b.linvel + b.angvel.cross((foot(b, k) - b.com_world()) * VOXEL_M)).z;
+        let mut took = vec![];
+        for k in -6..7 {
+            took.push(wall.knock(foot(&wall, k), Vec3::Z, 316.0, 0.0, most));
+            assert!(speed(&wall, k) < most + 1e-3, "blow {k} drives it at {} m/s", speed(&wall, k));
+        }
+        assert!(took[0] > 50.0 && took.iter().sum::<f32>() < 316.0, "{took:?} N s");
+        assert!(wall.angvel.length() < 3.0, "it turns with {} rad/s", wall.angvel);
+        let back = wall.knock(foot(&wall, 0), -Vec3::Z, 1000.0, 0.0, most);
+        assert!(back > 0.0 && (speed(&wall, 0) + most).abs() < 1e-3, "it goes at {} m/s", speed(&wall, 0));
     }
 
     /// A crack that goes through with steps in it and that nothing holds open
