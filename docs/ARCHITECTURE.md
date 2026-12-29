@@ -308,10 +308,11 @@ rebuilds from the full shape.
 **Heaps.** What a house comes down as is hundreds of pieces that all touch,
 and one chip that rocks on top would keep every one of them awake. A piece
 that has not got away from its place for half a second, that lies on the ground or
-on others that do, and that nothing leans on which may still go, is bedded
+on others that do, and that nothing which may still go could lift, is bedded
 (`physics/bed.rs`): to the solver it is ground. What comes at it faster than
 half a metre a second makes it loose again the step before it arrives. So does
-whatever is on its way and pushes it harder than it holds, a cut or a hole
+whatever is on its way and pushes it harder than it holds, or lifts it or tips
+it over the edge of what is under it (`Bed::foot`), a cut or a hole
 beside it, water, a hand, and ground that shakes harder than it holds, which
 follows from where it is held up and how high its middle is. Something large may
 break before it slides: while the ground shakes it by more than it is known to

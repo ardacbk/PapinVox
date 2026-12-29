@@ -4,6 +4,25 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## 0.5.1 (2026-12-29)
+
+### Fixed
+
+- The two sides of a crack with teeth stay in one another. An inner corner
+  counted as solid where neither had a cell, and the upper part of a wall that
+  just stood there went up by 20 cm in three seconds. Now it stays within a
+  centimetre (`physics/cells.rs`).
+- A chip that is caught under a wall no longer keeps the wall, and all that
+  lies on it, awake. What lies is loose when something could lift it or tip it
+  over its foot, not whenever something loose touches it from below: a chip of
+  3 kg stirred a piece of 3 t with 70 others every 20 ticks.
+- A board that lies on its foot tips when something heavy enough comes to lie
+  on its end, however gently.
+
+### Changed
+
+- Saves have format 25. Those of formats 21 to 24 open.
+
 ## 0.5.0 (2026-12-27)
 
 ### Added

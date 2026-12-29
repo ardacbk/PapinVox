@@ -7,9 +7,11 @@
 //! ground or on others that do, is bedded: to the solver it is ground.
 //!
 //! It is loose again before anything could move it. What comes at it is seen
-//! ahead; what creeps up to it and pushes is felt at the end of a step. The
-//! water, the wind, a hand, a cut or a hole beside it stir it themselves, and
-//! so does ground that shakes harder than it holds, or harder than it is known
+//! ahead; what creeps up to it and pushes, or weighs on an end of it that
+//! nothing is under, is felt at the end of a step, and only what is enough to
+//! move it counts: a chip that is caught under a wall does not stir the wall.
+//! The water, the wind, a hand, a cut or a hole beside it stir it themselves,
+//! and so does ground that shakes harder than it holds, or harder than it is known
 //! to bear: a house that rests on its broken foot does not slide, but it may
 //! come down on it, and nobody asks ground about that. And as it lies only for as
 //! long as what it lies on does, it is loose as soon as one of those is, with
@@ -19,7 +21,7 @@
 //! world that is loaded goes on like the one that was saved.
 use super::{mirror_bounds_at, Flow, Handle, Physics, FRICTION, GRAVITY_MS2};
 use crate::VOXEL_M;
-use glam::Vec3;
+use glam::{Vec3, Vec3Swizzles};
 use rapier3d::prelude::{PhysicsWorld, RigidBodyHandle, RigidBodyType};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,9 +42,10 @@ const COMES_MS: f32 = 0.5;
 const GETS_MS: f32 = 0.1;
 /// So near to one another two bodies may touch in the next step, metres.
 const NEAR_M: f32 = 0.025;
-/// A piece does not bed in while something that goes carries this share of its
-/// weight.
-const CARRIED: f32 = 0.3;
+/// A piece beds in if it would lie as well with so many times less weight
+/// against what the loose ones do to it: it is not to be loose again for the
+/// next bit of a push.
+const SPARE: f32 = 2.0;
 /// The part of a push that goes up in what holds something up.
 const UNDER: f32 = 0.3;
 /// A piece that leans on others may go when the ground shakes this hard, to
@@ -52,11 +55,17 @@ const LEANS: f32 = 0.05;
 /// A box round a body, metres.
 type Place = (Vec3, Vec3, u64);
 
+/// How far what is under a piece reaches out from below its middle, metres,
+/// in each of eight directions. Nothing where it does not reach the middle.
+pub(crate) type Foot = [f32; 8];
+
 /// A piece is ground to the others: until the ground shakes with more than
-/// `holds` of its weight, and while the pieces it lies `on` are too.
+/// `holds` of its weight, or something lifts it from its `foot`, and while the
+/// pieces it lies `on` are ground too.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Bed {
     pub holds: f32,
+    pub foot: Foot,
     pub on: Vec<u64>,
 }
 
@@ -242,21 +251,27 @@ impl Physics {
     }
 
     /// After a step of `dt`: what something that goes pushes harder than it
-    /// holds, or lifts, is loose, and what has lain long enough beds in.
+    /// holds, or lifts or tips, is loose, and what has lain long enough beds in.
     pub(super) fn tend_beds(&mut self, falling: &[(u64, f32, u64)], dt: f32) {
         let some = self.handles.values().any(|h| h.bedded.is_some());
         let mut up = BTreeSet::new();
         let mut pushed: BTreeMap<u64, Vec3> = BTreeMap::new();
+        let mut loads: BTreeMap<u64, Vec<(f32, Vec3)>> = BTreeMap::new();
         for (&id, h) in self.handles.iter().filter(|(_, h)| some && h.bedded.is_none() && self.goes(h)) {
-            let way = self.pw.bodies.get(h.rb).map_or(Vec3::ZERO, |rb| rb.linvel());
+            let Some(rb) = self.pw.bodies.get(h.rb) else { continue };
+            let (way, com) = (rb.linvel(), rb.center_of_mass());
             for r in self.rests(id, h, |o| o.is_some_and(|o| o.bedded.is_some())) {
                 let Some(on) = r.on else { continue };
-                // (that one lies on this one)
-                if r.normal.y < -UNDER {
-                    up.insert(on);
-                }
-                // (and one that slides drags it along)
+                loads.entry(on).or_default().push((-r.normal.y * r.push / dt, com + r.at));
+                // (one that slides drags it along)
                 *pushed.entry(on).or_default() += (way.clamp_length_max(1.0) * FRICTION - r.normal) * r.push / dt;
+            }
+        }
+        for (id, mut loads) in loads {
+            let Some((h, rb)) = self.handles.get(&id).and_then(|h| Some((h, self.pw.bodies.get(h.rb)?))) else { continue };
+            loads.iter_mut().for_each(|l| l.1 -= rb.center_of_mass());
+            if h.bedded.as_ref().is_some_and(|b| lifted(&b.foot, self.weighs(h), &loads)) {
+                up.insert(id);
             }
         }
         if !pushed.is_empty() {
@@ -339,10 +354,10 @@ impl Physics {
                 held.extend(more);
             }
             let lies = |id: &u64, rests: &Vec<Rest>| {
-                let weight = self.handles.get(id).map_or(0.0, |h| self.weighs(h)) * dt;
+                let weight = self.handles.get(id).map_or(0.0, |h| self.weighs(h));
                 let goes = |on: u64| !held.contains(&on) && self.handles.get(&on).is_none_or(|h| self.goes(h));
-                let carried: f32 = rests.iter().filter(|r| !r.firm && r.normal.y > UNDER && r.on.is_some_and(goes)).map(|r| r.push).sum();
-                held.contains(id) && carried < CARRIED * weight && lying(rests, &held, need).is_some()
+                let loads: Vec<(f32, Vec3)> = rests.iter().filter(|r| !r.firm && r.on.is_some_and(goes)).map(|r| (r.normal.y * r.push / dt, r.at)).collect();
+                held.contains(id) && lying(rests, &held, need).is_some_and(|bed| !lifted(&bed.foot, weight / SPARE, &loads))
             };
             let going: Vec<u64> = some.iter().filter(|(id, rests)| !lies(id, rests)).map(|(&id, _)| id).collect();
             if going.is_empty() {
@@ -364,22 +379,41 @@ fn lying(rests: &[Rest], held: &BTreeSet<u64>, need: f32) -> Option<Bed> {
     let firm = || rests.iter().filter(|r| r.normal.y >= -UNDER && (r.firm || r.on.is_some_and(|on| held.contains(&on))));
     let on = |rests: &mut dyn Iterator<Item = &Rest>| rests.filter_map(|r| r.on).collect::<BTreeSet<u64>>().into_iter().collect();
     let under = || firm().filter(|r| r.normal.y > UNDER);
+    let foot = foot(under());
     let alone = holds(under());
     if alone > need {
-        return Some(Bed { holds: alone, on: on(&mut under()) });
+        return Some(Bed { holds: alone, foot, on: on(&mut under()) });
     }
     let all = holds(firm());
-    (all > need).then(|| Bed { holds: all, on: on(&mut firm()) })
+    (all > need).then(|| Bed { holds: all, foot, on: on(&mut firm()) })
+}
+
+/// Which way is the `k`th direction of a [`Foot`], x and z?
+fn way(k: usize) -> glam::Vec2 {
+    glam::Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4)
+}
+
+fn foot<'a>(under: impl Iterator<Item = &'a Rest> + Clone) -> Foot {
+    std::array::from_fn(|k| under.clone().map(|r| way(k).dot(r.at.xz())).fold(0.0, f32::max))
+}
+
+/// Do these `loads` take a piece of this `weight`, newtons, off its `foot`:
+/// all of it, or the one side over the edge of the other? Each is how hard it
+/// pushes up, or less than nothing for one that weighs on it, and where, from
+/// the middle of the piece. (Over an edge that its middle is beyond it would
+/// tip by itself: what it leans on holds it there.)
+fn lifted(foot: &Foot, weight: f32, loads: &[(f32, Vec3)]) -> bool {
+    let over = |k: usize| loads.iter().map(|(up, at)| up * (foot[k] - way(k).dot(at.xz()))).sum::<f32>();
+    loads.iter().map(|l| l.0).sum::<f32>() > weight || (0..8).any(|k| foot[k] > 0.0 && over(k) > weight * foot[k])
 }
 
 /// How hard the ground may shake to the sides, to the weight of what lies on
 /// it, before that slides or tips over what holds it up: not at all where its
 /// middle is over nothing and it leans on nothing either.
 fn holds<'a>(rests: impl Iterator<Item = &'a Rest> + Clone) -> f32 {
-    let under = || rests.clone().filter(|r| r.normal.y > UNDER).map(|r| r.at);
-    let low = -under().map(|at| at.y).sum::<f32>() / under().count().max(1) as f32;
-    let way = |k: usize| glam::Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4);
-    let out = (0..8).map(|k| under().map(|at| way(k).dot(glam::Vec2::new(at.x, at.z))).fold(f32::MIN, f32::max)).fold(f32::MAX, f32::min);
+    let under = || rests.clone().filter(|r| r.normal.y > UNDER);
+    let low = -under().map(|r| r.at.y).sum::<f32>() / under().count().max(1) as f32;
+    let out = foot(under()).into_iter().fold(f32::MAX, f32::min);
     let leans = rests.clone().any(|r| r.normal.y.abs() <= UNDER);
     (out / low.max(0.02)).clamp(if leans { LEANS } else { 0.0 }, FRICTION)
 }
@@ -601,6 +635,83 @@ mod tests {
         }
         let way = (of(&s, stone).com_world() - from) * VOXEL_M;
         assert!(way.x > 0.1, "{way}");
+    }
+
+    /// What is under a slab without holding it up, and presses at it, leaves it
+    /// where it is until it can lift it.
+    #[test]
+    fn a_chip_does_not_stir_what_it_cannot_lift() {
+        let mut s = field();
+        for x in [24, 36] {
+            put(&mut s, dm(x, 4, 30), dm(4, 3, 6), STONE);
+        }
+        let slab = put(&mut s, dm(24, 7, 30), dm(16, 4, 6), STONE);
+        let chip = put(&mut s, dm(31, 4, 32), dm(2, 3, 2), PLANKS);
+        let [own, weight] = [chip, slab].map(|id| of(&s, id).mass.mass_kg * GRAVITY_MS2);
+        let press = |s: &mut Sim, share: f32, ticks: u32| {
+            let from = of(s, slab).com_world().y;
+            let mut loose = 0;
+            for _ in 0..ticks {
+                s.rigid.press(chip, Vec3::Y * (own + share * weight), Vec3::ZERO);
+                s.step();
+                loose += u32::from(of(s, slab).bedded.is_none());
+            }
+            (loose, (of(s, slab).com_world().y - from) * VOXEL_M)
+        };
+        press(&mut s, 0.02, 150);
+        for share in [0.02, 0.3, 0.7] {
+            let (loose, up) = press(&mut s, share, 120);
+            assert!(loose == 0 && up.abs() < 1e-3, "{share} of its weight: loose for {loose} ticks, {up} m up");
+        }
+        let (_, up) = press(&mut s, 1.2, 60);
+        assert!(up > 0.05, "what can lift it does: {up} m");
+    }
+
+    /// Nobody has to hit a board to tip it over its foot: it is enough to be
+    /// heavy enough and to be on the end of it (96 or 48 dm³, 4 or 4.5 dm
+    /// outside of the foot, against 128 dm³ that are 2 dm inside).
+    #[test]
+    fn what_weighs_on_its_end_tips_it() {
+        for (heavy, tips) in [(dm(4, 6, 4), true), (dm(3, 4, 4), false)] {
+            let mut s = field();
+            put(&mut s, dm(30, 4, 30), dm(4, 6, 4), STONE);
+            let board = put(&mut s, dm(24, 10, 30), dm(16, 2, 4), STONE);
+            let restless = put(&mut s, dm(34, 4, 31), dm(2, 2, 2), PLANKS);
+            for _ in 0..150 {
+                s.rigid.press(restless, Vec3::Y * 0.1, Vec3::ZERO);
+                s.step();
+            }
+            assert!(of(&s, board).bedded.is_some(), "it lies on its foot");
+            put(&mut s, dm(24, 12, 30), heavy, STONE);
+            step(&mut s, 120);
+            let low = of(&s, board).world_aabb().0.y / RES as f32 - 4.0;
+            assert_eq!(low < 4.0, tips, "its end is {low:.1} dm up");
+        }
+    }
+
+    #[test]
+    fn a_load_lifts_or_tips_or_does_neither() {
+        // (it reaches 0.4 m to either side of its middle)
+        let foot: Foot = std::array::from_fn(|k| 0.4 * way(k).abs().max_element());
+        let at = |x: f32| Vec3::new(x, 0.0, 0.0);
+        for (loads, goes) in [
+            (vec![], false),
+            (vec![(90.0, at(0.0))], false),
+            (vec![(110.0, at(0.0))], true),
+            // over the far edge: as far again, half its weight
+            (vec![(45.0, at(0.4))], false),
+            (vec![(55.0, at(0.4))], true),
+            // that on its end, over the near one
+            (vec![(-300.0, at(0.3))], false),
+            (vec![(-90.0, at(0.8))], false),
+            (vec![(-110.0, at(0.8))], true),
+            // and with as much on the other end
+            (vec![(-110.0, at(0.8)), (-110.0, at(-0.8))], false),
+        ] {
+            assert_eq!(lifted(&foot, 100.0, &loads), goes, "{loads:?}");
+        }
+        // what it leans on holds it where its middle is over nothing
+        assert!(!lifted(&[0.0; 8], 100.0, &[(20.0, at(0.4))]));
     }
 
     #[test]

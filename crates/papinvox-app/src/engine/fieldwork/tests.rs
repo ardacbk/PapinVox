@@ -1116,9 +1116,11 @@ fn a_planted_sapling_grows_into_a_tree() {
     let wood = |e: &Engine| e.sim.world.material_counts().iter().filter(|c| timber(*c.0)).map(|c| *c.1).sum::<u64>();
     let young_wood = wood(&e);
     e.grow_tree(0, at, from, p.kind, 3, base);
-    // (it is drawn where nobody waits for it, behind whatever else runs here)
+    // (it is drawn where nobody waits for it, behind whatever else runs here:
+    // the land of all the tests beside this one takes minutes. So long only if
+    // it never comes)
     let since = std::time::Instant::now();
-    while e.trees_growing() > 0 && since.elapsed().as_secs() < 60 {
+    while e.trees_growing() > 0 && since.elapsed().as_secs() < 600 {
         std::thread::sleep(std::time::Duration::from_millis(1));
         e.step(&mut ());
     }

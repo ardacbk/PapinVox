@@ -317,13 +317,17 @@ fn a_trunk_across_the_river_lets_it_come_to_rest() {
         }
     }
     sim.spawn_body(VoxelBody::from_world_cells(0, &cells));
-    let (mut most, mut wakes) = (0, 0);
-    for tick in 0..1800 {
+    let (mut most, mut wakes, mut tick, mut moved) = (0, 0, 0, 0);
+    // (the river has twenty seconds from when the trunk last stirred: that it
+    // does once more, when the water has risen behind it)
+    while tick < moved + 1200 && tick < 6000 {
         let slept = sim.bodies[0].sleeping;
         sim.step();
         wakes += i32::from(slept && !sim.bodies[0].sleeping);
         most = most.max(sim.water.active_count());
         assert!(tick % 100 != 0 || sim.water.balanced(), "tick {tick}");
+        moved = if sim.bodies[0].sleeping { moved } else { tick };
+        tick += 1;
     }
     assert!(sim.bodies[0].sleeping && wakes < 5, "the trunk woke {wakes} times");
     assert!(most < 16_000 && sim.water.active_count() < 1500, "{most} columns, then {}", sim.water.active_count());

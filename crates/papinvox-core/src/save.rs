@@ -57,7 +57,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 24;
+pub const FORMAT_VERSION: u32 = 25;
 /// The oldest format that is still read.
 const OLDEST_FORMAT: u32 = 21;
 
@@ -596,6 +596,7 @@ fn put_body(o: &mut Out, b: &VoxelBody) {
     o.u32(b.lay.ticks);
     o.option(b.bedded.as_ref(), |o, bed| {
         o.f32(bed.holds);
+        bed.foot.iter().for_each(|v| o.f32(*v));
         o.list(&bed.on, |o, id| o.u64(*id));
     });
     o.option(b.rest, |o, f| crate::water::put_force(o, &f));
@@ -645,7 +646,18 @@ fn get_body(i: &mut In, tick: u64) -> R<VoxelBody> {
         b.lie_here();
     } else {
         b.lay = crate::body::Lay { middle: i.vec3()?, turn: i.quat()?, ticks: i.u32()? };
-        b.bedded = i.option(|i| Ok(crate::physics::Bed { holds: i.f32()?, on: i.list(8, In::u64)? }))?;
+        b.bedded = i.option(|i| {
+            let holds = i.f32()?;
+            let mut foot = [0.0; 8];
+            if i.format >= 25 {
+                for v in &mut foot {
+                    *v = i.f32()?;
+                }
+            }
+            Ok(crate::physics::Bed { holds, foot, on: i.list(8, In::u64)? })
+        })?;
+        // (one that does not say what it lies on finds that out again)
+        b.bedded.take_if(|_| i.format < 25);
     }
     b.rest = if i.format < 22 { None } else { i.option(crate::water::get_force)? };
     b.fall = i.option(|i| Ok(Fall { dir: i.vec3()?, foot: i.vec3()?, stump: i.f32()?, since: i.u64()?, down: i.u64()?, shed: i.u16()? }))?;

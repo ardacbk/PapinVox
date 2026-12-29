@@ -10,6 +10,13 @@
 //! corner. Here the surface is kept as bits, 8³ cells to a block: what has no
 //! block of the other near is passed over at once, and only the cells that
 //! touch are looked at.
+//!
+//! One thing it gets wrong. In an inner corner a cell has neighbours on two
+//! sides and nothing where those meet, and its block fills that as well. Where
+//! two shapes fit into each other, tooth by tooth, like the two sides of a
+//! crack, each tooth is a whole cell deep in such a block, and they are driven
+//! apart by that much. So a deep contact only counts where both have a cell
+//! ([`both_are`]).
 
 use crate::fasthash::{FastMap, FastSet};
 use crate::world::BRICK;
@@ -246,6 +253,7 @@ pub(super) fn contacts(t: &Pose, of: &Cells, with: &Cells, d: f32, manifolds: &m
     };
     let room = [reach(b.compute_aabb(t), &bounds[0]), reach(a.compute_aabb(&back), &bounds[1])];
 
+    let deep = DEEP * a.voxel_size().x;
     let mut found: FastMap<[IVec3; 4], usize> = FastMap::default();
     let mut kept: Vec<u32> = vec![];
     let mut meet = |x: &Cell, y: &Cell| {
@@ -290,7 +298,9 @@ pub(super) fn contacts(t: &Pose, of: &Cells, with: &Cells, d: f32, manifolds: &m
                     continue;
                 }
             }
-            let on = own[0].contains_local_point(at[0] + p.local_p1 - x.centre) && own[1].contains_local_point(at[1] + p.local_p2 - y.centre);
+            let (one, two) = (at[0] + p.local_p1, at[1] + p.local_p2);
+            let on = own[0].contains_local_point(one - x.centre) && own[1].contains_local_point(two - y.centre);
+            let on = on && (p.dist > -deep || both_are(one.midpoint(t * two), m.local_n1, -p.dist, of, with, &back));
             kept[k] |= u32::from(on) << i;
         }
     };
@@ -304,6 +314,25 @@ pub(super) fn contacts(t: &Pose, of: &Cells, with: &Cells, d: f32, manifolds: &m
             kept >> (k - 1) & 1 != 0
         });
     }
+}
+
+/// Contacts that are no deeper than this, to the size of a cell, are not
+/// looked at any further.
+const DEEP: f32 = 0.1;
+
+/// Is there anything of both shapes round `p`, the middle of a contact that
+/// is so `deep` along `n`, as far to the side of it (within a cell)? If there
+/// is not, they meet side by side there, and it is shorter to go that way.
+/// `back` takes what is in the frame of `a` into that of `b`.
+fn both_are(p: Vec3, n: Vec3, deep: f32, a: &Cells, b: &Cells, back: &Pose) -> bool {
+    // (eight ways round, none of them along the faces of a cell)
+    const NEAR: f32 = 0.382_683_43;
+    const FAR: f32 = 0.923_879_5;
+    let (u, v) = n.any_orthonormal_pair();
+    let far = deep.min(0.9 * a.voxels.voxel_size().x);
+    let cell = |s: &Cells, p: Vec3| s.has((p / s.voxels.voxel_size()).floor().as_ivec3());
+    let ways = [(NEAR, FAR), (FAR, NEAR), (NEAR, -FAR), (FAR, -NEAR), (-NEAR, FAR), (-FAR, NEAR), (-NEAR, -FAR), (-FAR, -NEAR)];
+    ways.into_iter().map(|(x, y)| p + (u * x + v * y) * far).any(|q| cell(a, q) && cell(b, back * q))
 }
 
 /// Every edge and corner of `from` in the box `room` with every cell at the
@@ -377,15 +406,74 @@ mod tests {
         Cells::new(0.1, &cells)
     }
 
-    /// What is found is what the stock dispatcher finds, wherever the two are.
+    /// What two parts of a thing are to one another that a crack with teeth
+    /// has gone through: they touch all along it, and neither is in the other.
+    /// They stay where they are, also when they have moved a little.
+    #[test]
+    fn what_fits_together_is_not_driven_apart() {
+        let size = IVec3::new(24, 12, 9);
+        let all = || (0..size.element_product()).map(move |i| IVec3::new(i % size.x, i / size.x % size.y, i / (size.x * size.y)));
+        for seed in 0..12 {
+            let above = |c: &IVec3| c.y >= 5 + (unit(hash2(seed, c.x / 2, c.z / 2)) * 3.0) as i32;
+            let (upper, lower): (Vec<IVec3>, Vec<IVec3>) = all().partition(above);
+            let (upper, lower) = (Cells::new(0.1, &upper), Cells::new(0.1, &lower));
+            for k in 0..8 {
+                let roll = |i: i32| unit(hash2(seed + 99, k, i)) * 2.0 - 1.0;
+                let (far, turned) = (0.002 * k as f32, 0.001 * k as f32);
+                let turn = glam::Quat::from_scaled_axis(Vec3::new(roll(0), roll(1), roll(2)) * turned);
+                let t = Pose::from_parts(Vec3::new(roll(3), roll(4), roll(5)) * far, turn);
+                let mut found = vec![];
+                contacts(&t, &lower, &upper, 0.004, &mut found);
+                let points: Vec<f32> = found.iter().flat_map(|m| m.points.iter().map(|p| p.dist)).collect();
+                assert!(points.len() > 20, "{} points", points.len());
+                // (as deep as the two are moved and turned into one another)
+                let most = far * 1.8 + turned * 5.0 + 0.011;
+                let deepest = points.iter().copied().fold(0.0, f32::min);
+                assert!(deepest > -most, "{deepest} m deep, moved by {far} m at most");
+            }
+        }
+    }
+
+    /// And so the upper part of a wall stays on the lower one, however long it
+    /// stands there.
+    #[test]
+    fn a_wall_stands_on_its_crack() {
+        use crate::{body::VoxelBody, material::ids::BRICK, scene::dm, sim::Sim, world::World, RES, VOXEL_M};
+        for seed in 0..4 {
+            let mut w = World::with_chunks(dm(2, 2, 2));
+            w.fill_box(IVec3::ZERO, dm(64, 4, 64), crate::material::ids::STONE);
+            let mut s = Sim::new(w);
+            let size = dm(20, 16, 3);
+            let all = (0..size.element_product()).map(|i| IVec3::new(i % size.x, i / size.x % size.y, i / (size.x * size.y)));
+            let above = |c: &IVec3| c.y / RES >= 6 + (unit(hash2(seed, c.x / RES / 2, c.z / RES)) * 4.0) as i32;
+            let (upper, lower): (Vec<IVec3>, Vec<IVec3>) = all.partition(above);
+            let [_, upper] = [lower, upper].map(|cells| {
+                let cells: Vec<_> = cells.into_iter().map(|c| (c + dm(20, 4, 30), BRICK)).collect();
+                s.spawn_body(VoxelBody::from_world_cells(0, &cells))
+            });
+            let at = |s: &Sim| s.bodies.iter().find(|b| b.id == upper).expect("it is there").com_world();
+            let from = at(&s);
+            let mut far = 0.0f32;
+            for _ in 0..180 {
+                s.step();
+                far = far.max(at(&s).distance(from) * VOXEL_M);
+            }
+            assert!(far < 0.01, "wall {seed}: its upper part went {far} m");
+        }
+    }
+
+    /// What is found is what the stock dispatcher finds, wherever the two are,
+    /// but for what is in the block of a cell and in no cell.
     #[test]
     fn the_contacts_are_those_of_the_stock_dispatcher() {
-        let points = |manifolds: &[ContactManifold]| {
+        let points = |manifolds: &[ContactManifold], counts: &dyn Fn(&ContactManifold, Vec3, Vec3, f32) -> bool| {
             let mut all: Vec<[i64; 7]> = vec![];
             for m in manifolds {
                 let at = m.subshape_pos1().map_or(Vec3::ZERO, |p| p.translation);
+                let to = m.subshape_pos2().map_or(Vec3::ZERO, |p| p.translation);
                 let n = m.local_n1;
-                all.extend(m.points.iter().map(|p| {
+                let own = m.points.iter().filter(|p| counts(m, at + p.local_p1, to + p.local_p2, p.dist));
+                all.extend(own.map(|p| {
                     let q = at + p.local_p1;
                     [q.x, q.y, q.z, n.x, n.y, n.z, p.dist].map(|v| (f64::from(v) * 1e4).round() as i64)
                 }));
@@ -393,7 +481,7 @@ mod tests {
             all.sort_unstable();
             all
         };
-        let (mut touching, mut most) = (0, 0);
+        let (mut touching, mut most, mut wrong) = (0, 0, 0);
         for i in 0..240u32 {
             let roll = |k: i32| unit(hash2(0x7E57, i as i32, k)) * 2.0 - 1.0;
             let (a, b) = (shape(i % 3, i), shape(i / 3 % 3, i + 1));
@@ -413,12 +501,16 @@ mod tests {
                 &mut None,
             )
             .unwrap();
-            let (ours, stock) = (points(&ours), points(&stock));
+            let back = t.inverse();
+            let shared = |m: &ContactManifold, p: Vec3, q: Vec3, dist: f32| dist > -DEEP * 0.1 || both_are(p.midpoint(t * q), m.local_n1, -dist, &a, &b, &back);
+            let every = points(&stock, &|_, _, _, _| true).len();
+            let (ours, stock) = (points(&ours, &|_, _, _, _| true), points(&stock, &shared));
             assert_eq!(ours, stock, "the pair {i}");
+            wrong += every - stock.len();
             touching += usize::from(!ours.is_empty());
             most = most.max(ours.len());
         }
-        assert!(touching > 100 && most > 40, "{touching} touch, at most at {most} points");
+        assert!(touching > 100 && most > 40 && wrong > 0, "{touching} touch, at most at {most} points, {wrong} were wrong");
     }
 
     /// What is at the surface is known as well after a change as if the shape
