@@ -4,6 +4,17 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## 0.5.2 (2026-12-29)
+
+### Fixed
+
+- No water is lost at a wall. Whether something was in the way was looked for
+  at the end of the steps added up, and the water put down where it was going
+  to: far from the origin those are half a thousandth of a cell apart, and it
+  could come down inside of the wall it had just missed (`water/fall.rs`).
+- A piece that leans on others does not become ground while something that may
+  still go bears a good part of its weight.
+
 ## 0.5.1 (2026-12-29)
 
 ### Fixed

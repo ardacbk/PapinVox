@@ -437,12 +437,17 @@ fn fly(p: Vec3, vel: &mut Vec3) -> Vec3 {
     to
 }
 
-fn walk(cells: &mut Cells, a: Vec3, b: Vec3) -> Meet {
+/// The points on the way from `a` to `b`, a cell apart at most. The last is
+/// `b` itself: with the steps added up it would be a little before or beyond
+/// it, and what then went on from `b` could be in the wall that was looked for.
+fn way(a: Vec3, b: Vec3) -> impl Iterator<Item = (f32, Vec3)> {
     let n = (b - a).abs().max_element().ceil().max(1.0);
-    let step = (b - a) / n;
+    (1..=n as i32).map(move |k| (k as f32 / n, a.lerp(b, k as f32 / n)))
+}
+
+fn walk(cells: &mut Cells, a: Vec3, b: Vec3) -> Meet {
     let mut p = a;
-    for _ in 0..n as i32 {
-        let q = p + step;
+    for (_, q) in way(a, b) {
         let c = q.floor().as_ivec3();
         if blocks_ray(cells.material(c)) {
             return Meet::Land(p, c);
@@ -460,13 +465,11 @@ fn meets(body: &VoxelBody, a: Vec3, b: Vec3) -> Option<(IVec3, IVec3, f32)> {
     if la.max(lb).cmplt(Vec3::ZERO).any() || la.min(lb).cmpge(size).any() {
         return None;
     }
-    let n = (lb - la).abs().max_element().ceil().max(1.0);
-    let step = (lb - la) / n;
     let mut last = la.floor().as_ivec3();
-    for k in 0..=n as i32 {
-        let c = (la + step * k as f32).floor().as_ivec3();
-        if (k == 0 || c != last) && c.cmpge(IVec3::ZERO).all() && c.cmplt(body.dims).all() && blocks_ray(body.get(c)) {
-            return Some((last, c, k as f32 / n));
+    for (t, p) in std::iter::once((0.0, la)).chain(way(la, lb)) {
+        let c = p.floor().as_ivec3();
+        if (t == 0.0 || c != last) && c.cmpge(IVec3::ZERO).all() && c.cmplt(body.dims).all() && blocks_ray(body.get(c)) {
+            return Some((last, c, t));
         }
         last = c;
     }
@@ -966,6 +969,34 @@ pub fn cube(units: i32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What gets by a wall is not in it, far out as well, where numbers are
+    /// half a thousandth of a cell apart: water that comes down inside of
+    /// something has no place to be, and was lost.
+    #[test]
+    fn what_gets_by_a_wall_is_not_in_it() {
+        use crate::rng::{hash2, unit};
+        let mut world = World::with_chunks(IVec3::new(160, 2, 2));
+        world.fill_box(IVec3::new(4800, 0, 0), IVec3::new(4848, 64, 64), crate::material::ids::STONE);
+        let mut cells = Cells::new(&world);
+        let (mut by, mut astray) = (0, 0);
+        for i in 0..20_000 {
+            let roll = |k: i32| unit(hash2(7, i, k));
+            let a = Vec3::new(4848.5 + 8.0 * roll(0), 20.0 + 20.0 * roll(1), 20.0 + 20.0 * roll(2));
+            let b = Vec3::new(4847.996 + 0.008 * roll(3), a.y - 6.0 * roll(4), a.z);
+            let wall = |p: Vec3| p.x < 4848.0;
+            match walk(&mut cells, a, b) {
+                Meet::Nothing => assert!(!wall(b), "from {a} to {b}"),
+                Meet::Land(at, _) => assert!(wall(b) && !wall(at), "from {a} to {b}: at {at}"),
+            }
+            by += i32::from(!wall(b));
+            // (the steps added up do not get to the same place)
+            let n = (b - a).abs().max_element().ceil().max(1.0);
+            let sum = (0..n as i32).fold(a, |p, _| p + (b - a) / n);
+            astray += i32::from(wall(sum) != wall(b));
+        }
+        assert!((5_000..15_000).contains(&by) && astray > 100, "{by} got by, {astray} would have been taken for others");
+    }
 
     /// A fall is drawn where there is water on its way: not in the gap that
     /// a passing blade leaves in it, and as one whole without one.

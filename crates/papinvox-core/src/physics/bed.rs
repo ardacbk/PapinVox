@@ -46,6 +46,8 @@ const NEAR_M: f32 = 0.025;
 /// against what the loose ones do to it: it is not to be loose again for the
 /// next bit of a push.
 const SPARE: f32 = 2.0;
+/// Nor does it while the loose ones bear this share of its weight: they may go.
+const CARRIED: f32 = 0.3;
 /// The part of a push that goes up in what holds something up.
 const UNDER: f32 = 0.3;
 /// A piece that leans on others may go when the ground shakes this hard, to
@@ -353,15 +355,15 @@ impl Physics {
                 }
                 held.extend(more);
             }
-            let lies = |id: &u64, rests: &Vec<Rest>| {
-                let weight = self.handles.get(id).map_or(0.0, |h| self.weighs(h));
+            let bed = |id: &u64, rests: &Vec<Rest>| {
                 let goes = |on: u64| !held.contains(&on) && self.handles.get(&on).is_none_or(|h| self.goes(h));
                 let loads: Vec<(f32, Vec3)> = rests.iter().filter(|r| !r.firm && r.on.is_some_and(goes)).map(|r| (r.normal.y * r.push / dt, r.at)).collect();
-                held.contains(id) && lying(rests, &held, need).is_some_and(|bed| !lifted(&bed.foot, weight / SPARE, &loads))
+                let weight = self.handles.get(id).map_or(0.0, |h| self.weighs(h));
+                lying(rests, &held, need).filter(|bed| held.contains(id) && settled(&bed.foot, weight, &loads))
             };
-            let going: Vec<u64> = some.iter().filter(|(id, rests)| !lies(id, rests)).map(|(&id, _)| id).collect();
+            let going: Vec<u64> = some.iter().filter(|(id, rests)| bed(id, rests).is_none()).map(|(&id, _)| id).collect();
             if going.is_empty() {
-                let beds: Vec<(u64, Bed)> = some.iter().filter_map(|(&id, rests)| Some((id, lying(rests, &held, need)?))).collect();
+                let beds: Vec<(u64, Bed)> = some.iter().filter_map(|(id, rests)| Some((*id, bed(id, rests)?))).collect();
                 beds.into_iter().for_each(|(id, bed)| self.bed(id, bed));
                 return;
             }
@@ -405,6 +407,11 @@ fn foot<'a>(under: impl Iterator<Item = &'a Rest> + Clone) -> Foot {
 fn lifted(foot: &Foot, weight: f32, loads: &[(f32, Vec3)]) -> bool {
     let over = |k: usize| loads.iter().map(|(up, at)| up * (foot[k] - way(k).dot(at.xz()))).sum::<f32>();
     loads.iter().map(|l| l.0).sum::<f32>() > weight || (0..8).any(|k| foot[k] > 0.0 && over(k) > weight * foot[k])
+}
+
+/// May a piece bed in on its `foot` with what the loose ones do to it?
+fn settled(foot: &Foot, weight: f32, loads: &[(f32, Vec3)]) -> bool {
+    loads.iter().map(|l| l.0.max(0.0)).sum::<f32>() < CARRIED * weight && !lifted(foot, weight / SPARE, loads)
 }
 
 /// How hard the ground may shake to the sides, to the weight of what lies on
@@ -711,7 +718,12 @@ mod tests {
             assert_eq!(lifted(&foot, 100.0, &loads), goes, "{loads:?}");
         }
         // what it leans on holds it where its middle is over nothing
-        assert!(!lifted(&[0.0; 8], 100.0, &[(20.0, at(0.4))]));
+        let beyond = [0.0; 8];
+        assert!(!lifted(&beyond, 100.0, &[(20.0, at(0.4))]));
+        // but not what goes away from under it
+        assert!(settled(&beyond, 100.0, &[(20.0, at(0.4))]) && !settled(&beyond, 100.0, &[(40.0, at(0.4))]));
+        // and to bed in takes more than just not to be lifted
+        assert!(settled(&foot, 100.0, &[(20.0, at(0.4))]) && !settled(&foot, 100.0, &[(28.0, at(0.4))]));
     }
 
     #[test]
