@@ -327,7 +327,6 @@ impl Nature {
         mean * (1.0 + TURBULENCE * along).max(0.15) + side * (0.7 * TURBULENCE * across)
     }
 
-    /// Does snow fall anywhere?
     /// How fast the snow gets deeper at `at` (global cells), metres a second.
     pub fn snowfall(&self, at: Vec3) -> f32 {
         let falls = |e: &Event| match *e {
@@ -335,6 +334,11 @@ impl Nature {
             _ => 0.0,
         };
         self.live.iter().map(|l| falls(&l.event)).fold(0.0, f32::max)
+    }
+
+    /// Cubic metres a second that floods bring in.
+    pub fn floods(&self) -> f32 {
+        self.live.iter().map(|l| if let Event::Flood { m3_s, .. } = l.event { m3_s } else { 0.0 }).sum()
     }
 
     /// The bodies that slides are made of.

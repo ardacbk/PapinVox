@@ -21,6 +21,8 @@ pub(super) struct Storm {
     flash: f32,
     /// How thick the air is with snow (see [`papinvox_render::Storm`]).
     snow: f32,
+    /// How much earth the water carries, 0..1.
+    silt: f32,
     /// Thunder on its way: seconds until it is here, from where, how far.
     thunder: Vec<(f32, Vec3, f32)>,
     /// How the walker is being carried off, m/s.
@@ -80,8 +82,26 @@ impl Engine {
         let snow = falls * (1.0 + wind.length() / 5.0).min(5.0);
         self.storm.snow += (snow - self.storm.snow) * (dt * 0.6).min(1.0);
         let cover = ((wind.length() - 8.0) / 16.0).max(rain).max(vortex).max(self.storm.snow * 0.7);
+        // (a downpour washes earth into the water, a flood brings it along; it
+        // takes minutes to settle)
+        let floods = nature.floods();
+        let silt = if floods > 0.0 { (0.5 + floods / 20.0).min(1.0) } else { ((nature.rain() - 20.0) / 60.0).clamp(0.0, 0.8) };
+        let pace = if silt > self.storm.silt { 0.25 } else { 0.012 };
+        self.storm.silt += (silt - self.storm.silt) * (dt * pace).min(1.0);
+        if self.storm.silt < 0.004 && silt == 0.0 {
+            self.storm.silt = 0.0;
+        }
+        let tremor = (0..6).map(|k| nature.shake(tick + k).length()).fold(0.0, f64::max) as f32 / 4.0;
         let flash = self.storm.flash;
-        self.settings.storm = papinvox_render::Storm { gale: Vec2::new(wind.x, wind.z), rain, cover: cover.clamp(0.0, 1.0), snow: self.storm.snow, flash };
+        self.settings.storm = papinvox_render::Storm {
+            gale: Vec2::new(wind.x, wind.z),
+            rain,
+            cover: cover.clamp(0.0, 1.0),
+            snow: self.storm.snow,
+            flash,
+            tremor: tremor.min(1.0),
+            silt: self.storm.silt,
+        };
         self.storm.flash = if flash < 0.01 { 0.0 } else { flash * (-dt / 0.11).exp() };
         self.effects.weather(&self.sim, self.camera.pos, dt);
         let mut here = vec![];

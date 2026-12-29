@@ -11,7 +11,7 @@ use super::fall::{Drop, Landing};
 use super::{Chart, Water, WaterStats};
 use crate::body::VoxelBody;
 use crate::world::{ChangeSet, Told, World};
-use glam::Vec3;
+use glam::{IVec3, Vec2, Vec3};
 
 /// What there is to see and to hear of the water, as the cells of the world
 /// show it.
@@ -41,12 +41,17 @@ pub(crate) struct Scene {
     pub tick: u64,
     /// Where it is looked at from, cells.
     pub eye: Option<Vec3>,
+    /// How the ground speeds up, m/s² along x and z, if it shakes, and where
+    /// somebody is, if the land comes and goes with them.
+    pub shake: Option<Vec2>,
+    pub focus: Option<IVec3>,
 }
 
 impl Water {
     /// The last part of a tick.
     pub(crate) fn turn(&mut self, s: &Scene) {
         self.catch_up(&s.land);
+        self.shake(&s.land, s.shake, s.focus, s.tick);
         self.step(&s.land, &s.bodies, s.tick);
         let patches = self.show(&s.land, s.tick);
         let (shown, ()) = rayon::join(|| s.land.prepare_patches(patches, Told::Solid), || self.look(&s.land, s.eye));

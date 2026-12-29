@@ -254,7 +254,9 @@ pub(super) fn contacts(t: &Pose, of: &Cells, with: &Cells, d: f32, manifolds: &m
     let room = [reach(b.compute_aabb(t), &bounds[0]), reach(a.compute_aabb(&back), &bounds[1])];
 
     let deep = DEEP * a.voxel_size().x;
-    let mut found: FastMap<[IVec3; 4], usize> = FastMap::default();
+    // (one table for all pairs: to grow one for each took longer than to look)
+    let mut found = FOUND.take();
+    found.clear();
     let mut kept: Vec<u32> = vec![];
     let mut meet = |x: &Cell, y: &Cell| {
         use VoxelType::{Edge, Face, Vertex};
@@ -314,6 +316,13 @@ pub(super) fn contacts(t: &Pose, of: &Cells, with: &Cells, d: f32, manifolds: &m
             kept >> (k - 1) & 1 != 0
         });
     }
+    if found.capacity() <= 1 << 12 {
+        FOUND.set(found);
+    }
+}
+
+thread_local! {
+    static FOUND: std::cell::Cell<FastMap<[IVec3; 4], usize>> = Default::default();
 }
 
 /// Contacts that are no deeper than this, to the size of a cell, are not

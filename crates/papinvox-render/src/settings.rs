@@ -106,6 +106,10 @@ pub struct Storm {
     pub snow: f32,
     /// The light of a bolt that struck near by, 0..1.
     pub flash: f32,
+    /// How hard the ground shakes the crowns of the trees, 0..1.
+    pub tremor: f32,
+    /// How much earth the water carries, 0..1: after a downpour, in a flood.
+    pub silt: f32,
 }
 
 impl FrameSettings {

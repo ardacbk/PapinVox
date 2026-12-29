@@ -185,7 +185,7 @@ pub struct Params {
     /// x = light grid cell (cells), y, z = free, w = rain (0..1).
     pub lights_f: [f32; 4],
     /// Where the grid's corner is in the drifting frame of the clouds (m,
-    /// xyz), w = free.
+    /// xyz), w = how much earth the water carries (0..1).
     pub cloud_frame: [f32; 4],
     /// xy = low corner of the map of the clouds' shadow (cloud voxels along
     /// x and z), zw = free.

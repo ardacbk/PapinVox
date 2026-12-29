@@ -422,7 +422,11 @@ ground shakes at a place and a tick, from the events it was given
 three sizes of eddies carried along by the mean wind, a whirlwind is a Vatistas
 vortex with inflow and updraft, a quake is a sum of swings with the peak and
 spectrum that its magnitude and distance give. The ground does not move:
-bodies feel its acceleration, structures through their frame. The wind pushes
+bodies feel its acceleration, structures through their frame, and water at its
+openings, where it stays behind (`Water::shake`): whole pools are woken for it
+as far as there is time to step them, and what lies beside those is harder to
+wake meanwhile, so that waves die out there but a dam that breaks does not. The
+wind pushes
 bodies by their silhouette and is stopped by what stands before them. A slide
 cuts a slab out of a slope into clods, with a scarp above and a chute below
 that leads out of the hill. While they flow each is a grain, one ball with a

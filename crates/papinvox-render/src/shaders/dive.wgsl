@@ -70,9 +70,13 @@ fn water_glow(o: vec3<f32>, dir: vec3<f32>, way: f32, pick: f32) -> vec3<f32> {
 // way sends on the same light and takes from what comes through it, red the
 // most: near things keep their colour, and far off all is one clear blue.
 fn water_round(behind: vec3<f32>, depth: f32, light: vec3<f32>) -> vec3<f32> {
-    let lost = vec3<f32>(0.095, 0.033, 0.019) + 0.032;
+    // (or brown, with earth in it: then one hardly sees one's hand)
+    let silt = P.cloud_frame.w;
+    let sends = 0.032 + 0.30 * silt;
+    let lost = mix(vec3<f32>(0.095, 0.033, 0.019), vec3<f32>(0.10, 0.18, 0.30), silt) + sends;
     let left = exp(-depth * lost);
-    return behind * left + vec3<f32>(0.026, 0.54, 0.62) * light * (0.032 / lost) * (1.0 - left);
+    let hue = mix(vec3<f32>(0.026, 0.54, 0.62), vec3<f32>(0.30, 0.19, 0.10), silt);
+    return behind * left + hue * light * (sends / lost) * (1.0 - left);
 }
 
 // What the camera's ray through a pixel meets.

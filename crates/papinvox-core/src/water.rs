@@ -33,13 +33,13 @@ mod tests;
 mod turn;
 
 use crate::body::VoxelBody;
-use crate::crew::survey;
+use crate::crew::{survey, Task};
 use crate::fasthash::FastMap;
 use crate::material::ids::WATER;
 use crate::material::{blocks_ray, is_empty};
 use crate::physics::{WaterForce, GRAVITY_MS2 as G, WATER_DENSITY};
 use crate::sim::DT;
-use crate::world::{brick_of, Brick, ChangeSet, EditShape, Patch, PreparedPatches, Swap, World, BRICK, BRICKS_PER_AXIS, CHUNK};
+use crate::world::{brick_of, Brick, ChangeSet, EditShape, Patch, PreparedPatches, World, BRICK, BRICKS_PER_AXIS, CHUNK};
 use crate::VOXEL_M;
 use glam::{IVec3, Vec2, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,6 +97,18 @@ const STIR: f32 = 0.35;
 const TIDY: u64 = 64;
 /// How often a body looks for natural falls it stands in, ticks.
 const SHOWER: u64 = 8;
+/// A quake sloshes about so many columns of water, whole pools of them as far
+/// as they go into that, and wakes so many a tick: its first, weak waves give
+/// it the time. (It shakes everything else to pieces meanwhile, and that has
+/// to be worked out too.)
+const SLOSHES: usize = 9_000;
+const ROUSED: usize = 300;
+/// How much higher waves have to be meanwhile to wake the water beside them:
+/// those of the quake die out there, and a dam that breaks is still felt. The
+/// more is stepped already, the higher.
+const ROUGH: f32 = 40.0;
+/// Ticks until it is known which those are.
+const LOOKS_ROUND: u64 = 20;
 
 /// A natural river: how much runs from each 10 cm column to the next, and
 /// the water in the air where it goes over a ledge. What comes into a
@@ -168,6 +180,79 @@ pub fn shown_surface(world: &World, p: Vec3, reach: i32) -> Option<f32> {
     None
 }
 
+/// The water that a quake has yet to wake.
+struct Sloshing {
+    /// It is looked for until this tick, on another thread.
+    due: u64,
+    found: Option<Task<Vec<(Column, i32)>>>,
+    /// The next of it last.
+    left: Vec<(Column, i32)>,
+}
+
+/// The columns of water with nothing but air over it, each with a layer of
+/// that water, in their order.
+fn open_water(world: &World) -> Vec<(Column, i32)> {
+    let mut chunks: Vec<IVec3> = world.chunk_coords().filter(|c| world.may_be_wet(*c * CHUNK, (*c + 1) * CHUNK - 1)).collect();
+    chunks.sort_unstable_by_key(|c| (c.z, c.x, c.y));
+    let found = crate::crew::share(&chunks, |c| {
+        let mut out = vec![];
+        for i in 0..BRICKS_PER_AXIS.pow(3) {
+            let b = *c * BRICKS_PER_AXIS + IVec3::new(i % 4, i / 16, i / 4 % 4);
+            let Some(brick) = world.brick(b) else { continue };
+            // (by row and layer: what is water, and has none over it)
+            let wet = brick.bits_where(&|m| m == WATER).into_iter().fold(0, |all, row| all | row);
+            if wet == 0 {
+                continue;
+            }
+            let layer = (7 - wet.leading_zeros() as i32 / 8).min(BRICK - 1);
+            let y = b.y * BRICK + layer;
+            let over = |k: i32| world.material(IVec3::new(b.x * BRICK + k % 2 * 4 + 2, y + 1, b.z * BRICK + k / 2 * 4 + 2));
+            if (0..4).any(|k| is_empty(over(k))) {
+                out.push(((b.x, b.z), y));
+            }
+        }
+        out
+    });
+    found.concat()
+}
+
+/// What a quake sloshes of the `water` ([`open_water`]): whole pools, those
+/// nearest to `from`, or the smallest ones first. Of a sea that is too large by
+/// itself it is what lies nearest.
+fn to_slosh(water: Vec<(Column, i32)>, from: Option<Column>) -> Vec<(Column, i32)> {
+    let far = |c: Column| from.map_or(0, |f| (c.0 - f.0).pow(2) + (c.1 - f.1).pow(2));
+    let mut left: FastMap<Column, i32> = water.iter().copied().collect();
+    let mut pools: Vec<Vec<(Column, i32)>> = vec![];
+    for (c, _) in &water {
+        let Some(y) = left.remove(c) else { continue };
+        let mut pool = vec![(*c, y)];
+        let mut i = 0;
+        while i < pool.len() {
+            let (c, y) = pool[i];
+            for d in SIDES.map(|s| beside(c, s)) {
+                if left.get(&d).is_some_and(|o| (o - y).abs() < BRICK) {
+                    pool.push((d, left.remove(&d).expect("just seen")));
+                }
+            }
+            i += 1;
+        }
+        pools.push(pool);
+    }
+    pools.sort_by_cached_key(|p| (p.iter().map(|(c, _)| far(*c)).min(), p.len(), p[0]));
+    let mut out = vec![];
+    for mut pool in pools {
+        if out.len() + pool.len() > SLOSHES {
+            if !out.is_empty() {
+                continue;
+            }
+            pool.sort_by_key(|(c, _)| (far(*c), *c));
+            pool.truncate(SLOSHES);
+        }
+        out.append(&mut pool);
+    }
+    out
+}
+
 /// Is there somewhere for the water in `shape` to go if it is filled?
 pub fn can_fill(world: &World, shape: &EditShape) -> bool {
     let (lo, hi) = shape.bounds();
@@ -218,6 +303,8 @@ pub struct Water {
     stale: Vec<IVec3>,
     /// What was done to the land and is yet to be followed.
     changes: Vec<ChangeSet>,
+    /// The ground shakes.
+    sloshing: Option<Sloshing>,
     /// What the world has to be given to show the water as it is.
     shown: PreparedPatches,
     /// What there is to see, for [`Water::publish`].
@@ -249,6 +336,7 @@ impl Water {
             landed: vec![],
             stale: vec![],
             changes: vec![],
+            sloshing: None,
             shown: PreparedPatches::default(),
             sight: Sight::default(),
             nature: 0,
@@ -594,6 +682,7 @@ impl Water {
         // the chunks with no water in or beside them: a house is a hundred
         // thousand bricks, and there is mostly none
         let mut dry: FastMap<IVec3, bool> = FastMap::default();
+        self.air.unsettle(changes.iter().flat_map(|cs| cs.bricks.iter().copied()));
         for &b in changes.iter().flat_map(|cs| &cs.bricks) {
             let c = (b.x, b.z);
             let (foot, head) = (b.y * BRICK, b.y * BRICK + BRICK);
@@ -602,7 +691,6 @@ impl Water {
                 let veils = veils.entry(c).or_insert_with(|| river.veils(c));
                 self.rouse_falls(&mut ground, c, veils, foot, head);
             }
-            self.air.unsettle(b);
             let dry = dry.entry(b.div_euclid(IVec3::splat(BRICKS_PER_AXIS))).or_insert_with_key(|chunk| {
                 let (lo, hi) = (*chunk * BRICKS_PER_AXIS - 1, (*chunk + 1) * BRICKS_PER_AXIS);
                 self.net.none_in((lo.x, lo.z), (hi.x, hi.z)) && !world.may_be_wet(lo * BRICK, (hi + 1) * BRICK - 1)
@@ -637,8 +725,10 @@ impl Water {
         }
         let mut lumps: BTreeMap<Column, BTreeMap<i32, i64>> = BTreeMap::new();
         let mut placed = 0;
-        let swaps: Vec<Swap> = changes.iter().flat_map(|cs| cs.by_brick().to_vec()).collect();
-        for s in swaps.iter().filter(|s| (s.new == WATER) != (s.old == WATER)) {
+        // (told by reference: those of a house are megabytes)
+        let swaps: Vec<_> = changes.iter().map(ChangeSet::by_brick).collect();
+        let swaps = || swaps.iter().flat_map(|s| s.iter());
+        for s in swaps().filter(|s| (s.new == WATER) != (s.old == WATER)) {
             let c = (s.brick.x, s.brick.z);
             at.insert(c);
             for y in (0..BRICK).filter(|_| s.new == WATER) {
@@ -684,7 +774,7 @@ impl Water {
         }
         let mut from = Hanging { bare: at.clone(), before, ..Default::default() };
         // the water that was there, by the land as it was
-        let land = Before::new(&swaps);
+        let land = Before::new(swaps());
         let had = survey(
             || Ground::before(world, &land),
             &at,
@@ -757,7 +847,7 @@ impl Water {
             self.squeeze(&mut ground, c, y, units, &mut wet);
         }
         // water beside the change that may run now
-        let (lo, hi) = crate::bits::span_of(swaps.iter().map(|s| (s.brick, s.cells)));
+        let (lo, hi) = crate::bits::span_of(swaps().map(|s| (s.brick, s.cells)));
         let (lo, hi) = (lo.y, hi.y);
         for &c in &at {
             for side in SIDES {
@@ -936,6 +1026,37 @@ impl Water {
         self.stats.step_us = t.elapsed().as_micros() as u64;
     }
 
+    /// The ground speeds up by `pull` (m/s² along x and z), and with it all
+    /// the banks: the water on it sloshes. None: it is still. `about`: where
+    /// somebody is, cells, if not all of the land is there.
+    pub(crate) fn shake(&mut self, world: &World, pull: Option<Vec2>, about: Option<IVec3>, tick: u64) {
+        let Some(pull) = pull else {
+            (self.flow.jolt, self.flow.rough, self.sloshing) = ([0.0; 2], 0.0, None);
+            return;
+        };
+        self.flow.jolt = (-pull * DT as f32).to_array();
+        self.flow.rough = ROUGH * (self.net.stepped() as f32 / SLOSHES as f32).max(1.0).powi(3);
+        let s = self.sloshing.get_or_insert_with(|| {
+            let land = world.snapshot();
+            let look = move || to_slosh(open_water(&land), about.map(|p| column_of(p.as_vec3())));
+            Sloshing { due: tick + LOOKS_ROUND, found: Some(Task::new(look)), left: vec![] }
+        });
+        if s.due > tick {
+            return;
+        }
+        if let Some(found) = s.found.take() {
+            s.left = found.wait();
+            s.left.reverse();
+        }
+        let some = s.left.split_off(s.left.len().saturating_sub(ROUSED));
+        let mut ground = Ground::new(world);
+        for (c, y) in some.into_iter().rev() {
+            if let Some(n) = self.net.node_at(&mut ground, c, y) {
+                self.nature += self.net.wake(n);
+            }
+        }
+    }
+
     /// What the natural falls that nothing has touched bring down on water
     /// that is stepped. Returns the nodes where some do, or did.
     fn feed(&mut self, world: &World) -> Vec<u32> {
@@ -1084,7 +1205,8 @@ impl Water {
                 net.nodes[m as usize].calm = calm.into();
             }
         }
-        let mut resting = stirred.rest;
+        // (none does while the ground shakes)
+        let mut resting = if self.sloshing.is_some() { vec![] } else { stirred.rest };
         resting.retain(|&(n, state)| {
             let node = &net.nodes[n as usize];
             let falls = self.river.iter().filter(|_| state == State::Rim && node.runs).flat_map(|r| r.falls(node.col));

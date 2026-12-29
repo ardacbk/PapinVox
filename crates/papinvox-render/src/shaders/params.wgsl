@@ -45,7 +45,7 @@ struct Params {
     sky_sun: vec4<f32>,     // xyz = the sun's own direction, w = cloud cover 0..1
     lights: vec4<i32>,      // light grid cells along xyz, w = light count
     lights_f: vec4<f32>,    // x = light grid cell (cells), y = how deep under water the eye is (cells; 0: it is not), z = light of a bolt 0..1, w = rain 0..1
-    cloud_frame: vec4<f32>, // xyz = the grid's corner in the clouds' drifting frame (m)
+    cloud_frame: vec4<f32>, // xyz = the grid's corner in the clouds' drifting frame (m), w = how much earth the water carries 0..1
     cloud_map: vec4<i32>,   // xy = low corner of the map of the clouds' shadow (cloud voxels along x and z), zw = free
     snow: vec4<f32>,
     sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction

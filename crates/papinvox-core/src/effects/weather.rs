@@ -31,6 +31,7 @@ impl Effects {
             self.funnel(sim, &v, eye, dt);
         }
         self.storm(sim, eye, dt);
+        self.ruffled(sim, eye, dt);
         self.snowfall(sim, eye, dt);
         self.shaken_dust(sim, eye, dt);
         if self.budget_used - before < MOST {
@@ -73,6 +74,25 @@ impl Effects {
             return;
         }
         let ground = ground_under(sim, v.at);
+        // over water it takes that up: a spout, white with spray
+        let wet = is_water(sim.world.material((ground - Vec3::Y * 1.5).floor().as_ivec3()));
+        if wet {
+            let n = self.count(2_600.0 * share * dt);
+            for _ in 0..12 {
+                let turn = self.rng.f32() * std::f32::consts::TAU;
+                let out = Vec3::new(turn.cos(), 0.0, turn.sin());
+                let round = Vec3::new(-out.z, 0.0, out.x);
+                self.emit(Emitter {
+                    spread: Vec3::new(0.35 * v.radius, 0.3, 0.35 * v.radius) * m,
+                    vel: (round * v.speed * 0.35 + Vec3::Y * v.speed * 0.2 + v.going) * m,
+                    jitter: 1.5 * m,
+                    up: 4.0 * m,
+                    size: BIG,
+                    life: (0.8, 2.0),
+                    ..Emitter::new(Kind::Spray, ground + out * 0.8 * v.radius * m, n / 12)
+                });
+            }
+        }
         // (how high it is seen, from the ground up as it touches down)
         let parts = 24;
         for k in 0..parts {
@@ -97,7 +117,7 @@ impl Effects {
             });
         }
         // the cloud of debris at its foot
-        let n = self.count(1_800.0 * share * dt);
+        let n = if wet { 0 } else { self.count(1_800.0 * share * dt) };
         let soil = self.soil(sim, ground);
         let r = v.radius * 1.5;
         self.emit(Emitter {
@@ -170,6 +190,23 @@ impl Effects {
         }
     }
 
+    /// Gusts beat on the water, and ground that shakes throws it about: rings
+    /// that run into each other all over it.
+    fn ruffled(&mut self, sim: &Sim, eye: Vec3, dt: f32) {
+        let m = 1.0 / crate::VOXEL_M;
+        let gale = ((sim.nature.mean_wind(sim.tick).length() - 8.0) / 30.0).clamp(0.0, 1.0);
+        let shake = (sim.nature.shake(sim.tick).length() as f32 / 4.0).min(1.0);
+        for (much, per_s, wide) in [(gale, 420.0, 0.35), (shake, 900.0, 0.22)] {
+            for _ in 0..self.count(per_s * much * dt) {
+                let turn = self.rng.f32() * std::f32::consts::TAU;
+                let far = self.rng.f32().sqrt() * 12.0 * m;
+                let radius = wide * (0.6 + 0.8 * self.rng.f32()) * m;
+                let hard = 0.03 * much * (self.rng.f32() - 0.35);
+                self.ripple(eye.x + turn.cos() * far, eye.z + turn.sin() * far, radius, hard);
+            }
+        }
+    }
+
     /// Flakes of a snowfall round the eye.
     fn snowfall(&mut self, sim: &Sim, eye: Vec3, dt: f32) {
         let m = 1.0 / crate::VOXEL_M;
@@ -215,8 +252,21 @@ impl Effects {
             let up = (0..40).map(|k| (from + Vec3::Y * (k * BRICK) as f32).floor().as_ivec3()).find(|&p| blocks_ray(sim.world.material(p)));
             if let Some(p) = up {
                 let material = sim.world.material(p);
+                if crate::material::is_foliage(material) {
+                    // a crown that is shaken lets go of leaves
+                    self.emit(Emitter {
+                        material,
+                        spread: Vec3::new(10.0, 2.0, 10.0),
+                        vel: Vec3::NEG_Y * 0.6 * m,
+                        jitter: 0.9 * m,
+                        size: BIG,
+                        life: (2.0, 5.0),
+                        ..Emitter::new(Kind::Leaf, p.as_vec3() - Vec3::Y * 2.0, 1 + (3.0 * much) as u32)
+                    });
+                    continue;
+                }
                 let below = (1..=BRICK).map(|k| p - IVec3::Y * k).find(|&p| !blocks_ray(sim.world.material(p)));
-                if let Some(q) = below.filter(|_| !crate::material::is_foliage(material)) {
+                if let Some(q) = below {
                     self.emit(Emitter {
                         spread: Vec3::new(8.0, 0.0, 8.0),
                         jitter: 0.2 * m,

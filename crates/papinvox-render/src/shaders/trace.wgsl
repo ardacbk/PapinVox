@@ -240,7 +240,10 @@ fn fall_look(h: Hit, k: i32) -> vec3<f32> {
     }
     var air = smoothstep(0.40, 0.66, fall_strand(h.cell, k) + 0.08 * r);
     if (h.mat == MAT_WHITE) { air = 0.62 + 0.38 * smoothstep(LUMPS, LUMPS + 0.12, fall_lump(h.cell, k)); }
-    return mix(vec3<f32>(0.13, 0.40, 0.50), vec3<f32>(0.86, 0.92, 0.94), air) * (0.84 + 0.16 * r) * mix(vec3<f32>(0.42, 0.56, 0.64), vec3<f32>(1.0), open);
+    let silt = P.cloud_frame.w;
+    let body = mix(vec3<f32>(0.13, 0.40, 0.50), vec3<f32>(0.33, 0.23, 0.13), silt);
+    let white = mix(vec3<f32>(0.86, 0.92, 0.94), vec3<f32>(0.72, 0.62, 0.48), silt);
+    return mix(body, white, air) * (0.84 + 0.16 * r) * mix(vec3<f32>(0.42, 0.56, 0.64), vec3<f32>(1.0), open);
 }
 
 // 1 for what takes skylight from a surface beside it.
@@ -3244,7 +3247,7 @@ fn is_froth(w: Ruffle, cell: vec2<i32>, y: i32, dist: f32) -> bool {
 }
 
 fn froth_tone(w: Ruffle) -> vec3<f32> {
-    return vec3<f32>(0.80, 0.86, 0.88) * (0.72 + 0.28 * w.pick);
+    return mix(vec3<f32>(0.80, 0.86, 0.88), vec3<f32>(0.70, 0.62, 0.50), P.cloud_frame.w) * (0.72 + 0.28 * w.pick);
 }
 
 // What is left of the colour behind `depth` (10 cm units) of water lit by
@@ -3256,7 +3259,14 @@ fn water_before(behind: vec3<f32>, depth: f32, light: vec3<f32>) -> vec3<f32> {
     let deep = vec3<f32>(0.002, 0.080, 0.185);
     let shallow = vec3<f32>(0.026, 0.54, 0.62);
     let scatter = mix(shallow, deep, smoothstep(3.0, 26.0, depth));
-    return behind * absorb * (1.0 - ext * 0.56) + scatter * ext * light;
+    let clear = behind * absorb * (1.0 - ext * 0.56) + scatter * ext * light;
+    let silt = P.cloud_frame.w;
+    if (silt <= 0.0) { return clear; }
+    // water full of earth is brown, and nothing shows through half a metre
+    // of it
+    let thick = 1.0 - exp(-depth * 0.5);
+    let muddy = behind * exp(-depth * vec3<f32>(0.30, 0.42, 0.62)) + vec3<f32>(0.205, 0.135, 0.072) * thick * light;
+    return mix(clear, muddy, silt);
 }
 
 // The light in water that sees the sky (`sky`) and the sun (`sun`), 0..1:
@@ -3404,7 +3414,7 @@ fn water_over(behind: vec3<f32>, sun: vec3<f32>) -> Water {
         if (side) {
             // a wall of water: its body seen side-on, in the light there is
             let ls = (0.55 + 0.45 * max(dot(wn, sun), 0.0)) * max(sun.y, 0.0) * sun_access;
-            col = mix(col, vec3<f32>(0.10, 0.48, 0.44) * (skylight * 1.6 + vec3<f32>(ls)), 0.7);
+            col = mix(col, mix(vec3<f32>(0.10, 0.48, 0.44), vec3<f32>(0.26, 0.18, 0.10), P.cloud_frame.w) * (skylight * 1.6 + vec3<f32>(ls)), 0.7);
             w.weight *= 0.3;
         } else if (is_froth(ruffle, cell, i32(floor(entry.y - 0.5)), front)) {
             col = froth_tone(ruffle) * (skylight * vec3<f32>(2.3, 2.1, 1.75) + 0.85 * sun_light() * max(sun.y, 0.0) * sun_access);

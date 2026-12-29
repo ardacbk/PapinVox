@@ -60,6 +60,8 @@ pub(crate) struct Opening {
     pub free: f32,
     /// Steps it takes the tick in.
     pub parts: f32,
+    /// What the ground that shakes under it adds to its speed in a step, m/s.
+    pub jolt: f32,
     pub a: Beside,
     pub b: Beside,
 }
@@ -69,7 +71,7 @@ impl Opening {
     /// [`super::net::Edge::run`] makes of it.
     #[inline(always)]
     fn step(&self) -> (f32, i32) {
-        let Self { u, open, width, free, parts, a, b } = *self;
+        let Self { u, open, width, free, parts, jolt, a, b } = *self;
         let step = STEP / parts;
         // the push of the level
         let deep = hi(a.head, b.head) * VOXEL_M / free;
@@ -80,11 +82,11 @@ impl Opening {
         let (qa, qb) = (hi(a.comes, 0.0), hi(b.comes, 0.0));
         let inflow = (qa + a.turned + (qb + b.turned)) * share;
         let brings = (qa * a.pace + a.turned * a.turned_u + (qb * b.pace + b.turned * b.turned_u)) * share;
-        let v = (u + brings + pull) / (1.0 + inflow + bed(u, hi(mean * VOXEL_M, 0.004), step));
+        let v = (u + brings + pull + jolt) / (1.0 + inflow + bed(u, hi(mean * VOXEL_M, 0.004), step));
         // no faster than with all the energy it came with and falls by, and
         // over a weir at most the flow of its head
         let ran = |s: &Beside| hi(if s.comes > 0.0 { s.pace.abs() } else { 0.0 }, s.turned_u.abs());
-        let came = hi(hi(ran(&a), ran(&b)), u.abs());
+        let came = hi(hi(ran(&a), ran(&b)), u.abs() + jolt.abs());
         let to_b = v > 0.0;
         let (up, down, wet) = (if to_b { a.head } else { b.head }, if to_b { b.head } else { a.head }, if to_b { a.wet } else { b.wet });
         let depth = lo(up, open);
@@ -107,13 +109,13 @@ pub(crate) struct Lot {
     /// Which they are.
     at: [u32; MANY],
     n: usize,
-    own: [[f32; MANY]; 5],
+    own: [[f32; MANY]; 6],
     beside: [[[f32; MANY]; 6]; 2],
 }
 
 impl Lot {
     pub(crate) fn new() -> Self {
-        Self { at: [0; MANY], n: 0, own: [[1.0; MANY]; 5], beside: [[[0.0; MANY]; 6]; 2] }
+        Self { at: [0; MANY], n: 0, own: [[1.0; MANY]; 6], beside: [[[0.0; MANY]; 6]; 2] }
     }
 
     /// Take in opening `at`. Is the lot full now?
@@ -121,7 +123,7 @@ impl Lot {
     pub(crate) fn add(&mut self, at: u32, o: &Opening) -> bool {
         let i = self.n;
         self.at[i] = at;
-        for (row, v) in self.own.iter_mut().zip([o.u, o.open, o.width, o.free, o.parts]) {
+        for (row, v) in self.own.iter_mut().zip([o.u, o.open, o.width, o.free, o.parts, o.jolt]) {
             row[i] = v;
         }
         for (rows, s) in self.beside.iter_mut().zip([&o.a, &o.b]) {
@@ -153,8 +155,8 @@ impl Lot {
         // several at once)
         for i in 0..MANY {
             let o = &self.own;
-            let o =
-                Opening { u: o[0][i], open: o[1][i], width: o[2][i], free: o[3][i], parts: o[4][i], a: side(&self.beside[0], i), b: side(&self.beside[1], i) };
+            let (a, b) = (side(&self.beside[0], i), side(&self.beside[1], i));
+            let o = Opening { u: o[0][i], open: o[1][i], width: o[2][i], free: o[3][i], parts: o[4][i], jolt: o[5][i], a, b };
             (u[i], q[i]) = o.step();
         }
         for i in 0..n {

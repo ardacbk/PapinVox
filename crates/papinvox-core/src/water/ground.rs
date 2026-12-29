@@ -171,7 +171,7 @@ pub(crate) struct Before {
 
 impl Before {
     /// (`changes`: one after another.)
-    pub(crate) fn new(changes: &[Swap]) -> Self {
+    pub(crate) fn new<'a>(changes: impl Iterator<Item = &'a Swap>) -> Self {
         let mut before = Self::default();
         for s in changes {
             let was = before.bricks.entry(s.brick).or_default();

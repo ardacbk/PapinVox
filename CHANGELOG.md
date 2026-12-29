@@ -4,6 +4,33 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## 0.6.0 (2026-12-30)
+
+### Added
+
+- Water sloshes when the ground shakes: it stays behind where the ground
+  goes, piles up at the banks, comes back and goes over a sill or a dam. A
+  quake wakes whole pools of up to 9,000 columns, and its waves die out in
+  the larger waters beside them (`water/sheet.rs`, `Water::shake`).
+- Wind beats rings on open water and so does ground that shakes. A crown that
+  is shaken sways and lets go of leaves.
+- A downpour washes earth into the water and a flood brings it along: water is
+  brown and murky then, from above, from below and where it falls, and clears
+  within minutes (`Storm::silt`).
+- A tornado over water takes up a spout of spray in the place of dust.
+
+### Fixed
+
+- Land that changes near falling water no longer stops the simulation. Every
+  sheet was gone through for every brick that changed: 1.4 s in one tick as a
+  house came down beside a dam, now 13 ms.
+
+### Changed
+
+- Keys made of arrays are hashed by the word and not by the byte, and contacts
+  are gathered in one table for all pairs of bodies.
+- `papinvox_render::Storm` has two more fields, `tremor` and `silt`.
+
 ## 0.5.2 (2026-12-29)
 
 ### Fixed

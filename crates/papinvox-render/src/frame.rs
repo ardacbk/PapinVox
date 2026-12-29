@@ -191,6 +191,7 @@ impl Renderer {
         let gale = s.storm.gale;
         let wind = (s.wind + gale).normalize_or(glam::Vec2::new(0.87, 0.49));
         let sway = s.sway.clamp(0.0, 1.0);
+        let tremor = s.storm.tremor.clamp(0.0, 1.0);
         let detail = if eye.taa { (self.screen.size.1 as f32 / self.output_size.1 as f32).clamp(0.5, 1.0) } else { 1.0 };
         let (selected, normal) = match s.selected {
             Some((cell, normal)) => ((cell - origin).extend(if s.cube_brush { 2 } else { 1 }), normal),
@@ -216,11 +217,16 @@ impl Renderer {
             sky: sun.extend(cover).to_array(),
             lights: lights.dims.extend(if s.glow_lights { lights.count as i32 } else { 0 }).to_array(),
             lights_f: [lights.cell, s.under_water, s.storm.flash.clamp(0.0, 1.0), rain],
-            cloud_frame: cloud_place(origin, Vec3::ZERO, s).extend(0.0).to_array(),
+            cloud_frame: cloud_place(origin, Vec3::ZERO, s).extend(s.storm.silt.clamp(0.0, 1.0)).to_array(),
             cloud_map: Clouds::corner(cloud_place(origin, eye.at, s), key).extend(0).extend(0).to_array(),
             lights_o: lights.origin.as_vec3().extend(if self.finish.is_some() { f32::from(lights.finish) } else { 0.0 }).to_array(),
             snow: [s.snow[0].clamp(0.0, 1.0), s.snow[2], origin.x as f32 * papinvox_core::VOXEL_M, origin.z as f32 * papinvox_core::VOXEL_M],
-            sway: [0.5 * sway * (1.0 + 0.5 * rain + gale.length() / 12.0).min(2.6), sway * (1.0 + gale.length() / 14.0).min(2.6), wind.x, wind.y],
+            sway: [
+                0.5 * sway * (1.0 + 0.5 * rain + gale.length() / 12.0 + 1.6 * tremor).min(2.6),
+                sway * (1.0 + gale.length() / 14.0 + 1.2 * tremor).min(2.6),
+                wind.x,
+                wind.y,
+            ],
             // (which points of the daylight are looked at again this frame,
             // and whether any are)
             work: [(self.frames & 31) as i32, i32::from(spread == Spread::On { recheck: true }), 0, 0],

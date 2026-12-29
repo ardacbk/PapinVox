@@ -14,7 +14,7 @@ use crate::support::parts::{Parts, Prepared, Ready};
 use crate::support::search::{build, Flight, Past, Search};
 use crate::support::CellSet;
 use crate::world::{ChangeSet, EditShape, EditStatus, MaterialId, Patch, World, AIR};
-use glam::{IVec3, Vec3};
+use glam::{IVec3, Vec2, Vec3};
 
 pub const TICK_HZ: u32 = 60;
 pub const DT: f64 = 1.0 / TICK_HZ as f64;
@@ -1300,7 +1300,15 @@ impl Sim {
         self.matter_phase(moved, &mut w);
         self.note_changes(&w);
         // the water is last: it has its turn while the host goes on
-        let scene = crate::water::Scene { land: self.world.snapshot(), bodies: self.bodies.clone(), tick: self.tick, eye: self.eye };
+        let shake = self.nature.shake(self.tick).as_vec3();
+        let scene = crate::water::Scene {
+            land: self.world.snapshot(),
+            bodies: self.bodies.clone(),
+            tick: self.tick,
+            eye: self.eye,
+            shake: (shake != Vec3::ZERO).then(|| Vec2::new(shake.x, shake.z)),
+            focus: self.stream.as_ref().and_then(|s| s.focus()),
+        };
         self.water.lend(crate::crew::pour, move |water| {
             water.turn(&scene);
             // (the land and the bodies are the simulation's alone again)

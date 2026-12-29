@@ -504,7 +504,7 @@ impl Edge {
     /// [`Edge::run`] knows of: a river that was made or its rim, water that
     /// falls or comes down, a body that has a hold on it.
     #[inline]
-    fn plain(&self, a: &Node, b: &Node, [(sa, na), (sb, nb)]: [Past; 2], parts: i32) -> Option<Opening> {
+    fn plain(&self, a: &Node, b: &Node, [(sa, na), (sb, nb)]: [Past; 2], parts: i32, jolt: f32) -> Option<Opening> {
         let sill = self.gap.sill as f32;
         if na.is_some() || nb.is_some() || self.more {
             return None;
@@ -523,7 +523,7 @@ impl Edge {
         };
         let free = 1.0 - a.shut.max(b.shut);
         let (a, b) = (beside(a, sa, 1.0, 0), beside(b, sb, -1.0, 1));
-        Some(Opening { u: self.u, open: self.gap.open(), width: self.gap.width, free, parts: parts as f32, a, b })
+        Some(Opening { u: self.u, open: self.gap.open(), width: self.gap.width, free, parts: parts as f32, jolt, a, b })
     }
 
     /// How far the bed of a river leads the water that runs here, 0..1: as
@@ -550,9 +550,11 @@ impl Edge {
     }
 
     /// Step it between its ends, through which goes what `sa` and `sb` tell.
-    /// `rests`: how it runs when nothing stirs it.
+    /// `rests`: how it runs when nothing stirs it. `jolt`: see
+    /// [`Opening::jolt`].
     #[inline]
-    fn run(&self, more: &More, a: &Node, b: &Node, [sa, sb]: [Past; 2], rests: &Course, parts: i32) -> Run {
+    #[allow(clippy::too_many_arguments)]
+    fn run(&self, more: &More, a: &Node, b: &Node, [sa, sb]: [Past; 2], rests: &Course, parts: i32, jolt: f32) -> Run {
         let parts = parts as f32;
         let step = STEP / parts;
         let sill = self.gap.sill as f32;
@@ -595,9 +597,9 @@ impl Edge {
             let evens = if a.runs || b.runs { goes * EVENS * step } else { 0.0 };
             let drive = if goes > 0.0 { goes * self.drive(more.u0, a, b, step) } else { 0.0 };
             d.bends *= leads;
-            u = (self.u + d.brings + d.bends + pull + drive + evens * more.u0 + grip * more.haul) / (1.0 + d.inflow + bed + evens + grip);
+            u = (self.u + d.brings + d.bends + pull + jolt + drive + evens * more.u0 + grip * more.haul) / (1.0 + d.inflow + bed + evens + grip);
         }
-        d.fastest = d.fastest.max(self.u.abs()).max(leads * more.u0.abs());
+        d.fastest = d.fastest.max(self.u.abs() + jolt.abs()).max(leads * more.u0.abs());
         let felt = u;
         let (up, down) = if u > 0.0 { (ha, hb) } else { (hb, ha) };
         let depth = up.min(self.gap.open());
@@ -625,13 +627,14 @@ impl Node {
 
     /// Does this water at rest feel the water `near` it, that runs `off` m/s
     /// faster or slower than it did and stands `up` cells higher or lower
-    /// (NaN: as high as it did not)?
-    fn feels(&self, near: &Node, off: f32, up: f32) -> bool {
+    /// (NaN: as high as it did not)? `rough`: see [`Flow::rough`].
+    fn feels(&self, near: &Node, off: f32, up: f32, rough: f32) -> bool {
+        let (off, least) = (off / (1.0 + rough), STIR * (1.0 + rough));
         if self.endless() {
             let up = if up.is_nan() { near.level - self.level } else { up.abs() };
-            near.vol > 0 && (off > STIR_MS || up > STIR)
+            near.vol > 0 && (off > STIR_MS || up > least)
         } else {
-            self.vol > 0 && (off > STIR_MS || (self.level - self.lain).abs() > STIR)
+            self.vol > 0 && (off > STIR_MS || (self.level - self.lain).abs() > least)
         }
     }
 }
@@ -737,6 +740,12 @@ pub(crate) struct Flow {
     /// Speed of the edges that bodies have a hold on: before the tick, and
     /// the one the forces on them led to.
     felt: FastMap<u32, [f32; 2]>,
+    /// What the ground that shakes adds to the speed of the water on it in a
+    /// tick, m/s along x and z: that stays behind where the ground goes.
+    pub jolt: [f32; 2],
+    /// How many times harder water at rest is to wake than it is on ground
+    /// that is still, less one.
+    pub rough: f32,
     /// Net units natural water gave in it, and all that moved.
     pub nature: i64,
     pub moved: i64,
@@ -787,7 +796,7 @@ impl Flow {
             self.under[n as usize] = NONE;
         }
         fed.iter().for_each(|&n| self.under[n as usize] = NONE);
-        Self::stirred(net)
+        Self::stirred(net, self.rough)
     }
 
     /// All water goes one step, and in two what is too quick for that.
@@ -1008,7 +1017,7 @@ impl Flow {
         }
         let Net { nodes, edges, mores, courses, gives, live, .. } = net;
         let through = if again { Over::Marked(&quick.edges) } else { Over::Busy(live) };
-        let (streams, natures) = (&self.streams, &self.natures);
+        let (streams, natures, jolt) = (&self.streams, &self.natures, self.jolt);
         let past = |n: u32| {
             let s = &streams[n as usize];
             (s, s.more.then(|| &natures[n as usize]))
@@ -1032,19 +1041,21 @@ impl Flow {
                 }
                 let (a, b, parts) = (&nodes[e.a as usize], &nodes[e.b as usize], quick.parts(at));
                 let (sa, sb) = (past(e.a), past(e.b));
+                // (water at rest is taken to go with the ground)
+                let jolt = if a.awake() && b.awake() { jolt[e.axis()] / parts as f32 } else { 0.0 };
                 if e.is_dry(a, b) {
                     (e.u, e.q) = (0.0, 0);
                     gives[i] = [0; 2];
                     continue;
                 }
-                if let Some(o) = e.plain(a, b, [sa, sb], parts) {
+                if let Some(o) = e.plain(a, b, [sa, sb], parts, jolt) {
                     if lot.add(at as u32, &o) {
                         step(&mut lot, edges, gives);
                     }
                     continue;
                 }
                 let more = if e.more { &mores[at] } else { &More::NONE };
-                let run = e.run(more, a, b, [sa, sb], &courses[at], parts);
+                let run = e.run(more, a, b, [sa, sb], &courses[at], parts, jolt);
                 if more.grip > 0.0 {
                     noted.felt.push((at as u32, [e.u, run.felt]));
                 }
@@ -1165,7 +1176,7 @@ impl Flow {
     }
 
     /// Find what woke and what came to rest.
-    fn stirred(net: &mut Net) -> Stirred {
+    fn stirred(net: &mut Net, rough: f32) -> Stirred {
         let (edges, courses, mores) = (&net.edges, &net.courses, &net.mores);
         let rest = pass(
             Over::Busy(&net.busy),
@@ -1210,7 +1221,7 @@ impl Flow {
                 if e.at_rim() && !e.falls {
                     let (a, b) = (&nodes[e.a as usize], &nodes[e.b as usize]);
                     let (far, near, n) = if a.awake() { (b, a, e.b) } else { (a, b, e.a) };
-                    if far.feels(near, (e.u - rests.u).abs(), a.level - b.level - rests.head) {
+                    if far.feels(near, (e.u - rests.u).abs(), a.level - b.level - rests.head, rough) {
                         wake.push(n);
                     }
                 }
@@ -1280,9 +1291,10 @@ mod tests {
             };
             let (a, b) = (end(e.a, 1.0), end(e.b, -1.0));
             let parts = 1 + i32::from(one(0.0, 1.0) < 0.3);
+            let jolt = if one(0.0, 1.0) < 0.5 { one(-0.2, 0.2) } else { 0.0 };
             let past = [(&a.1, None), (&b.1, None)];
-            let Some(o) = e.plain(&a.0, &b.0, past, parts) else { continue };
-            want.push(e.run(&More::NONE, &a.0, &b.0, past, &Course::made(&e, &More::NONE, &a.0, &b.0), parts));
+            let Some(o) = e.plain(&a.0, &b.0, past, parts, jolt) else { continue };
+            want.push(e.run(&More::NONE, &a.0, &b.0, past, &Course::made(&e, &More::NONE, &a.0, &b.0), parts, jolt));
             if lot.add(want.len() as u32 - 1, &o) {
                 lot.step(|i, u, q| {
                     let run = &want[i as usize];

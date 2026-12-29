@@ -12,7 +12,7 @@ use super::net::Net;
 use super::show::ripples_now;
 use super::PART;
 use crate::body::VoxelBody;
-use crate::fasthash::FastMap;
+use crate::fasthash::{FastMap, FastSet};
 use crate::material::blocks_ray;
 use crate::material::ids::{WATER, WATERFALL, WHITEWATER};
 use crate::physics::GRAVITY_MS2 as G;
@@ -871,11 +871,20 @@ impl Air {
         })
     }
 
-    /// The land in brick `b` changed: look again where what falls there goes.
-    pub(crate) fn unsettle(&mut self, b: IVec3) {
-        for s in self.sheets.values_mut().chain(&mut self.loose).filter(|s| s.shown.binary_search_by_key(&b.to_array(), |k| k.0.to_array()).is_ok()) {
-            s.due = 0;
-            self.stale.push(b);
+    /// The land in these bricks changed: look again where what falls there
+    /// goes. (All of them together: a house that comes down is a hundred
+    /// thousand, and every sheet was gone through for each.)
+    pub(crate) fn unsettle(&mut self, changed: impl Iterator<Item = IVec3>) {
+        if self.sheets.is_empty() && self.loose.is_empty() {
+            return;
+        }
+        let changed: FastSet<IVec3> = changed.collect();
+        for s in self.sheets.values_mut().chain(&mut self.loose) {
+            let before = self.stale.len();
+            self.stale.extend(s.shown.iter().map(|k| k.0).filter(|b| changed.contains(b)));
+            if self.stale.len() > before {
+                s.due = 0;
+            }
         }
     }
 
@@ -996,6 +1005,28 @@ mod tests {
             astray += i32::from(wall(sum) != wall(b));
         }
         assert!((5_000..15_000).contains(&by) && astray > 100, "{by} got by, {astray} would have been taken for others");
+    }
+
+    /// A house that comes down beside a dam changes a hundred thousand bricks
+    /// at once: only the sheets that fall through one of them look again, and
+    /// it does not take a second to know which.
+    #[test]
+    fn only_sheets_in_changed_land_look_again() {
+        let mut air = Air::default();
+        for i in 0..400 {
+            let mut s = Sheet::new(Vec3::new(80.0, 800.0, 8.0 * i as f32 + 4.0), Vec3::X);
+            s.due = 900;
+            s.shown = (0..100).map(|y| (IVec3::new(10, y, i), Falling::default())).collect();
+            air.loose.push(s);
+        }
+        let house = (0..120_000).map(|i| IVec3::new(100 + i % 50, i / 2500, i / 50 % 50));
+        let t = std::time::Instant::now();
+        air.unsettle(house.chain([IVec3::new(10, 40, 7), IVec3::new(10, 41, 7), IVec3::new(10, 99, 200)]));
+        let took = t.elapsed();
+        let due: Vec<_> = (0..400).filter(|&i| air.loose[i].due == 0).collect();
+        assert_eq!(due, [7, 200]);
+        assert_eq!(air.stale.len(), 3);
+        assert!(took.as_millis() < 500, "{took:?}");
     }
 
     /// A fall is drawn where there is water on its way: not in the gap that

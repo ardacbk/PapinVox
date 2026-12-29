@@ -682,3 +682,85 @@ fn a_pit_fills_up_to_the_hole_over_it_without_a_splash() {
     assert!(highest - want < 1.5 * (leap - want), "up to {highest} cells, {leap} if it is shut");
     assert!(spilt == 0 && (left - want).abs() < 0.1);
 }
+
+/// A trough `long` and `wide` columns of water, `deep` layers of them, in
+/// rock.
+fn trough(long: i32, wide: i32, deep: i32) -> World {
+    let size = IVec3::new(long + 8, 24, wide + 8) * BRICK;
+    let mut w = World::with_chunks(size / CHUNK + 1);
+    w.fill_box(IVec3::ZERO, size, STONE);
+    let lo = IVec3::new(4, 4, 4) * BRICK;
+    w.fill_box(lo, lo + IVec3::new(long, 20, wide) * BRICK, crate::world::AIR);
+    w.fill_box(lo, lo + IVec3::new(long, deep, wide) * BRICK, WATER);
+    w
+}
+
+/// Ground that goes on speeding up tilts the water on it as much as the pull
+/// of both together leans over: by the share of gravity that it is. When it
+/// stops, the water sways and comes back to where it was, all of it.
+#[test]
+fn water_on_ground_that_speeds_up_leans_over() {
+    let world = trough(40, 12, 8);
+    let mut water = Water::from_world(&world);
+    let level = |water: &Water, x: i32| {
+        let n = water.net.find((x, 10), 5 * BRICK).expect("it is stepped");
+        water.net.nodes[n as usize].level
+    };
+    let (pull, made) = (0.6, (12 * BRICK) as f32);
+    let mut leant = 0.0;
+    for tick in 0..2400 {
+        water.shake(&world, Some(Vec2::new(pull, 0.0)), None, tick);
+        water.step(&world, &[], tick);
+        // (from the middle of the first column to that of the last)
+        leant += if tick >= 1800 { (level(&water, 4) - level(&water, 43)) / 600.0 } else { 0.0 };
+    }
+    let wanted = pull / G * (39 * BRICK) as f32;
+    assert!((leant - wanted).abs() < 0.06 * wanted, "{leant} cells from end to end, not {wanted}");
+    assert!(water.balanced());
+    for tick in 2400..7200 {
+        water.shake(&world, None, None, tick);
+        water.step(&world, &[], tick);
+    }
+    let off = (4..44).filter_map(|x| water.net.find((x, 10), 5 * BRICK)).map(|n| (water.net.nodes[n as usize].level - made).abs()).fold(0.0, f32::max);
+    assert!(off < 1.0, "{off} cells off");
+    assert_eq!(water.active_count(), 0);
+    assert!(water.balanced());
+}
+
+/// A quake makes waves in a pool that nothing else has touched, and wakes no
+/// more of a large water than there is time for.
+#[test]
+fn a_quake_sloshes_a_pool_and_not_the_sea() {
+    use crate::nature::Event;
+    let quake = Command::Nature(Event::Quake { magnitude: 7.5, km: 12.0, along: 0.0, seed: 3, aftershocks: false });
+    let mut sim = Sim::new(trough(60, 30, 10));
+    sim.submit(quake.clone());
+    let (mut high, mut most) = (0f32, 0);
+    for _ in 0..900 {
+        sim.step();
+        let made = (14 * BRICK) as f32;
+        high = high.max(sim.water.net.awake(|_, n| Some(n.level - made)).into_iter().fold(0.0, f32::max));
+        most = most.max(sim.water.active_count());
+    }
+    assert!((4.0..60.0).contains(&high), "{high} cells over its level");
+    assert_eq!(most, 60 * 30);
+    assert!(sim.water.balanced());
+
+    let mut sim = Sim::new(trough(200, 120, 4));
+    sim.submit(quake);
+    let most = (0..150).map(|_| {
+        sim.step();
+        sim.water.active_count()
+    });
+    let most = most.max().unwrap_or(0);
+    assert!((SLOSHES..SLOSHES * 8 / 5).contains(&most), "{most} columns");
+
+    // whole pools, the nearest or the smallest first
+    let row = |z: i32, n: i32| (0..n).map(move |x| ((x, z), 7));
+    let all: Vec<_> = row(0, SLOSHES as i32 - 40).chain(row(9, 30)).chain(row(20, 20)).collect();
+    let of = |some: &[(Column, i32)], z: i32| some.iter().filter(|(c, _)| c.1 == z).count();
+    let some = to_slosh(all.clone(), None);
+    assert_eq!([0, 9, 20].map(|z| of(&some, z)), [0, 30, 20]);
+    let some = to_slosh(all, Some((0, 2)));
+    assert_eq!([0, 9, 20].map(|z| of(&some, z)), [SLOSHES - 40, 30, 0]);
+}
