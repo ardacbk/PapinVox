@@ -270,7 +270,9 @@ fn a_house_that_falls_over_goes_to_pieces() {
         assert!(share < 0.3 && pieces > 40, "{share} in the largest of {pieces}");
         let kg: f32 = s.bodies.iter().map(|b| b.mass.mass_kg).sum();
         assert!(kg > 0.8 * before && kg <= before * 1.001, "{kg} of {before} kg lie there");
-        let fast = s.bodies.iter().map(|b| b.linvel.length()).fold(0.0, f32::max);
+        // (a piece of a wall that stood on until now may be on its way down:
+        // that is a fall, and not thrown)
+        let fast = s.bodies.iter().map(|b| b.linvel.with_y(b.linvel.y.max(0.0)).length()).fold(0.0, f32::max);
         assert!(fast < 3.0, "nothing is thrown about any more: {fast} m/s");
         if up == 0.5 {
             assert_eq!(fall(up).0.digest(), s.digest());

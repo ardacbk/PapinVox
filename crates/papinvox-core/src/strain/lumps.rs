@@ -464,9 +464,18 @@ impl Tile {
                 // They are of one piece, so if a crack goes through every
                 // column they still hang together by its teeth, by little.
                 let teeth = fa.iter().zip(fb).zip(&whole).all(|((a, b), w)| a & b & w == 0);
+                let mut hits: [u32; N] = std::array::from_fn(|v| fa[v] & fb[v] & if teeth { TEETH[v % 4] } else { whole[v] });
+                if hits == [0; N] {
+                    // (a few cells may lie between the teeth. They touch: were
+                    // that nothing, tens of tonnes that a crumb joins to the
+                    // rest would be a part of nothing that stands, and nobody
+                    // would ask whether the crumb bears them)
+                    let v = (0..N).find(|&v| fa[v] & fb[v] != 0).expect("they touch");
+                    let both = fa[v] & fb[v];
+                    hits[v] = both & both.wrapping_neg();
+                }
                 let mut cols = vec![];
-                for v in 0..N {
-                    let mut hit = fa[v] & fb[v] & if teeth { TEETH[v % 4] } else { whole[v] };
+                for (v, mut hit) in hits.into_iter().enumerate() {
                     while hit != 0 {
                         let u = hit.trailing_zeros() as i32;
                         hit &= hit - 1;
@@ -621,6 +630,27 @@ mod tests {
         let on = t.across(&tile(&w, IVec3::X), IVec3::ZERO, 0, &Kinds::now(false));
         assert_eq!(on.len(), 1);
         assert!((on[0].section.area - 16.0 * cell * cell).abs() < 1e-9);
+    }
+
+    /// Wherever they are: also a single cell, with cracks all round it, joins
+    /// what is on the two sides of a face.
+    #[test]
+    fn what_touches_by_a_crumb_is_joined() {
+        let cell = f64::from(VOXEL_M);
+        for (y, z) in [(8, 8), (9, 8), (11, 14), (15, 13)] {
+            let mut w = World::with_chunks(IVec3::new(2, 1, 1));
+            w.fill_box(IVec3::new(0, 8, 8), IVec3::new(64, 16, 16), ids::BRICK);
+            // a crack beyond the face that one cell bridges, and one before it
+            // that ends behind that cell
+            for q in (0..64).map(|i| IVec3::new(32, 8 + i % 8, 8 + i / 8)).filter(|q| (q.y, q.z) != (y, z)) {
+                w.set_raw(q, 0);
+                w.set_raw(q + IVec3::X, 0);
+            }
+            w.set_raw(IVec3::new(30, y, z), 0);
+            let on = tile(&w, IVec3::ZERO).across(&tile(&w, IVec3::X), IVec3::ZERO, 0, &Kinds::now(false));
+            assert_eq!(on.len(), 1, "by the cell at {y}, {z}");
+            assert!((on[0].section.area - cell * cell).abs() < 1e-9, "{} cells", on[0].section.area / cell / cell);
+        }
     }
 
     #[test]

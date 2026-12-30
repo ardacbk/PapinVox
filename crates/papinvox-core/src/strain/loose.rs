@@ -810,9 +810,14 @@ struct Known {
     work: Option<(u64, Task<Look>)>,
     /// The hardest blow that it has not been asked about, and when it was.
     next: Option<(u64, Pushed, Rest)>,
-    /// Since when it has asked about one.
+    /// Since when it has asked about one, and whether it still waits for an
+    /// answer. (A blow goes out of date when the body moves on. The next one
+    /// takes its place in the queue: what slides all the time would never have
+    /// its turn.)
     since: u64,
-    /// How hard it was pushed when it held, and when that was asked.
+    waits: bool,
+    /// How hard it was pushed when it held, and when that was asked. It says
+    /// nothing any more once the body has cracked.
     borne: Pushed,
     asked: u64,
     /// When it was awake last.
@@ -828,6 +833,15 @@ impl Known {
         } else {
             FAINT.max(HARDER * self.borne.along)
         }
+    }
+
+    /// Does it ask for its turn, and may it wait because it is not pushed any
+    /// harder than it bore?
+    fn mild(&self) -> Option<bool> {
+        if self.joined {
+            return Some(false);
+        }
+        self.next.as_ref().map(|n| n.1.over(&self.borne) <= HARDER)
     }
 }
 
@@ -993,8 +1007,8 @@ impl Strain {
             if (harder > HARDER || tick >= k.asked + AGAIN) && k.next.as_ref().is_none_or(|n| harder > n.1.over(&k.borne)) {
                 let land = land.get_or_insert_with(|| Arc::new(world.snapshot())).clone();
                 let others = jolt.faces.iter().filter_map(|f| of(f.other?).cloned()).collect();
-                if k.next.is_none() {
-                    k.since = tick;
+                if !k.waits {
+                    (k.since, k.waits) = (tick, true);
                 }
                 k.next = Some((tick, pushed, Rest { body: b.clone(), land, others, jolt }));
             }
@@ -1016,7 +1030,7 @@ impl Strain {
             let Some((run, told)) = task.wait() else { continue };
             if let Some(Broken { shut, cells, freed, panes, .. }) = told.filter(|b| !(b.cells.is_empty() && b.panes.is_empty())) {
                 for id in &ids {
-                    self.loose.known.entry(*id).and_modify(|k| k.stale = true);
+                    self.loose.known.entry(*id).and_modify(|k| (k.stale, k.borne) = (true, Pushed::default()));
                 }
                 out.push(Snap { ids: ids.clone(), shut, cells, freed, panes, lost });
             }
@@ -1042,8 +1056,7 @@ impl Strain {
         let mut asking: Vec<(bool, u64, u64, Option<usize>)> = runs.collect();
         let busy: FastSet<u64> = cracking.iter().flat_map(|c| &c.ids).copied().collect();
         let ask = known.iter().filter(|(id, k)| k.work.is_none() && !busy.contains(id));
-        let mild = |k: &Known| if k.joined { Some(false) } else { k.next.as_ref().map(|n| n.1.over(&k.borne) <= HARDER) };
-        asking.extend(ask.filter_map(|(&id, k)| Some((mild(k)?, k.since, id, None))));
+        asking.extend(ask.filter_map(|(&id, k)| Some((k.mild()?, k.since, id, None))));
         asking.sort_unstable_by_key(|a| (a.0, a.1, a.2));
         for (_, _, id, run) in asking {
             if let Some(i) = run {
@@ -1078,12 +1091,12 @@ impl Strain {
             }
             let frame = k.look.as_ref().and_then(|l| l.frame.as_ref());
             let Some(frame) = frame else {
-                k.next = None;
+                (k.next, k.waits) = (None, false);
                 continue;
             };
             let Some((row, due)) = self.rows.for_what_is_loose(tick, Run::takes(cost(frame, ASKED), frame.bonds.len())) else { continue };
             let (_, pushed, rest) = k.next.take().expect("just looked");
-            (k.borne, k.asked) = (pushed, tick);
+            (k.borne, k.asked, k.waits) = (pushed, tick, false);
             let (look, lost) = (k.look.clone().expect("it has a frame"), rest.jolt.lost);
             let first = move || Run::new(&look, &rest).map(Run::go);
             let work = Some((due, Task::given(|job| crate::crew::queue(row, job), first)));
@@ -1099,12 +1112,12 @@ impl Strain {
         }
         // (they look like it did, for the most part)
         let Some(k) = self.loose.known.get(&parent) else { return };
-        let (look, shut, joined, since, awake) = (k.look.clone(), k.shut.clone(), k.joined, k.since, k.awake);
+        let (look, shut, joined, since, waits, awake) = (k.look.clone(), k.shut.clone(), k.joined, k.since, k.waits, k.awake);
         if look.is_none() && shut.is_empty() {
             return;
         }
         for id in parts.filter(|id| *id != parent) {
-            let new = || Known { look: look.clone(), shut: shut.clone(), joined, since, awake, stale: true, ..Known::default() };
+            let new = || Known { look: look.clone(), shut: shut.clone(), joined, since, waits, awake, stale: true, ..Known::default() };
             self.loose.known.entry(id).or_insert_with(new);
         }
     }
@@ -1114,7 +1127,7 @@ impl Loose {
     /// Body `b` has come out of the land, and had cracked there before.
     pub fn came_off(&mut self, tick: u64, b: &VoxelBody, shut: Vec<Opened>) {
         if !shut.is_empty() && bears(b) {
-            self.known.insert(b.id, Known { shut, joined: true, since: tick, awake: tick, ..Known::default() });
+            self.known.insert(b.id, Known { shut, joined: true, since: tick, waits: true, awake: tick, ..Known::default() });
         }
     }
 
@@ -1218,6 +1231,66 @@ mod tests {
         assert!(worse > calm, "dragged along by 0.4 of its weight");
         assert_eq!(push(3, 1.0, 0.4), worse, "it is known that it stands that");
         assert!(push(3, 1.0, 0.8) > worse, "and it is dragged harder still");
+    }
+
+    /// What a body bore before it cracked says nothing of what is left of it: a
+    /// blow a tenth as hard is as urgent as the first one was.
+    #[test]
+    fn what_has_cracked_is_not_known_to_hold() {
+        use crate::material::ids::BRICK as M;
+        // a slab, 3 m long and 10 cm thick, that is thrown on two ledges
+        let (long, thick, wide) = (240, 8, 80);
+        let cells: Vec<_> = (0..long * thick * wide).map(|i| (IVec3::new(i % long, i / long % thick, i / long / thick), M)).collect();
+        let bodies = [VoxelBody::from_world_cells(1, &cells)];
+        let mut land = World::new();
+        land.fill_box(IVec3::new(-32, -32, 0), IVec3::new(8, 0, wide), M);
+        land.fill_box(IVec3::new(long - 8, -32, 0), IVec3::new(long + 32, 0, wide), M);
+        let weight = bodies[0].mass.mass_kg * crate::physics::GRAVITY_MS2;
+        let blow = |hard: f32| {
+            let spots = [2.0, long as f32 - 2.0].iter().flat_map(|&x| [2.0, 78.0].map(|z| (Vec3::new(x, 0.0, z), hard * weight / 4.0))).collect();
+            let speeds = (Vec3::Y * hard * crate::physics::GRAVITY_MS2, Vec3::ZERO);
+            BTreeMap::from([(1, Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], hard, speeds, ..Default::default() })])
+        };
+        let mut strain = Strain { on: true, ..Default::default() };
+        let cracked = (1..200).find(|&tick| {
+            strain.feel(tick, &land, &bodies, blow(20.0));
+            let snaps = strain.snaps(tick);
+            strain.look_into(tick, &bodies);
+            !snaps.is_empty()
+        });
+        let tick = cracked.expect("it is thrown twenty times as hard as it lies") + 1;
+        strain.loose.known.get_mut(&1).expect("it cracked").next = None;
+        strain.feel(tick, &land, &bodies, blow(2.0));
+        assert_eq!(strain.loose.known[&1].mild(), Some(false));
+    }
+
+    /// Who waits for his turn keeps his place in the queue, also if he moves
+    /// and what he asks about is another blow each time.
+    #[test]
+    fn what_slides_keeps_its_place() {
+        use crate::material::ids::BRICK as M;
+        let cells: Vec<_> = (0..160 * 160 * 16).map(|i| (IVec3::new(i % 160, i / 160 % 160, i / 160 / 160), M)).collect();
+        let mut bodies = [VoxelBody::from_world_cells(1, &cells)];
+        let mut world = World::new();
+        world.fill_box(IVec3::new(-32, -32, -32), IVec3::new(320, 0, 48), M);
+        let weight = bodies[0].mass.mass_kg * crate::physics::GRAVITY_MS2;
+        let mut strain = Strain { on: true, ..Default::default() };
+        // (nobody has a row for it)
+        let long = 1_000;
+        while strain.rows.for_what_stands(0, long, false).is_some() {}
+        while strain.rows.for_what_is_loose(0, long * crate::strain::rows::TICK_US).is_some() {}
+        let mut asked_about = vec![];
+        for tick in 1..=4 * PAST {
+            bodies[0].pos.x += 0.2;
+            let spots = [0.0, 160.0].iter().flat_map(|&x| [0.0, 16.0].map(|z| (Vec3::new(x, 0.0, z), weight / 4.0))).collect();
+            let jolt = Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], hard: 1.0, ..Default::default() };
+            strain.feel(tick, &world, &bodies, BTreeMap::from([(1, jolt)]));
+            strain.look_into(tick, &bodies);
+            asked_about.extend(strain.loose.known[&1].next.as_ref().map(|n| n.0));
+        }
+        asked_about.dedup();
+        assert!(asked_about.len() > 2, "it was never pushed anew: {asked_about:?}");
+        assert_eq!(strain.loose.known[&1].since, asked_about[0]);
     }
 
     /// What a bond is asked to stand is what a crack in it takes, also where it

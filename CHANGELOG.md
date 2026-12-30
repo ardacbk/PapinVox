@@ -4,6 +4,19 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## 0.6.1 (2026-12-30)
+
+### Fixed
+
+- A part of a building that a few cells in a crack join to the rest is loaded
+  like all else. Where such a crumb lay between the places that are looked at,
+  the part belonged to nothing that stands, while the search for what is loose
+  found it held: the upper storey of a house, forty tonnes, hung on a dozen
+  cells above its broken walls and nothing ever asked whether they bear it.
+- What a loose body bore before it cracked no longer counts for what is left
+  of it, and one that slides keeps its place among those that wait to be asked
+  whether they hold. Large pieces lay on their edges for half a minute.
+
 ## 0.6.0 (2026-12-30)
 
 ### Added
