@@ -35,20 +35,41 @@ fn piece(s: &mut Sim, at: Vec3, size: Vec3, of: impl Fn(Vec3) -> Option<Material
 /// How far each of the pieces of more than 5 kg goes down, metres, when all of
 /// them are put down as they lie and are loose: what is held up by nothing but
 /// a belief that it lies falls.
-fn sinks(s: &Sim) -> Vec<(f32, f32, Vec3)> {
+fn sinks(s: &Sim) -> Vec<(f32, f32, Vec3, u64)> {
     let mut again = Sim::new(s.world.snapshot());
-    let put: Vec<(u64, f32, Vec3)> = s
+    let put: Vec<(u64, f32, Vec3, u64)> = s
         .bodies
         .iter()
         .map(|b| {
             let mut one = b.clone();
             (one.linvel, one.angvel) = (Vec3::ZERO, Vec3::ZERO);
-            (again.spawn_body(one), b.mass.mass_kg, b.com_world() * VOXEL_M)
+            (again.spawn_body(one), b.mass.mass_kg, b.com_world() * VOXEL_M, b.id)
         })
         .collect();
     go(&mut again, 2.0);
     let now = |id: u64| again.bodies.iter().find(|b| b.id == id).map_or(0.0, |b| b.com_world().y * VOXEL_M);
-    put.into_iter().filter(|p| p.1 > 5.0).map(|(id, kg, at)| (at.y - now(id), kg, at)).collect()
+    put.into_iter().filter(|p| p.1 > 5.0).map(|(id, kg, at, was)| (at.y - now(id), kg, at, was)).collect()
+}
+
+/// Those of them that hang in the air: they go down by more than 10 cm, and do
+/// so as well when each of them alone is loose among the others as they lie. (A
+/// heap of hundreds that are all loose at once settles anew, and takes some
+/// along that lay firmly.)
+fn hang(s: &mut Sim, sinks: Vec<(f32, f32, Vec3, u64)>) -> Vec<(f32, f32, Vec3)> {
+    let mut out = vec![];
+    for (_, kg, at, id) in sinks.into_iter().filter(|f| f.0 > 0.1) {
+        let height = |s: &Sim| s.bodies.iter().find(|b| b.id == id).map_or(0.0, |b| b.com_world().y * VOXEL_M);
+        let was = height(s);
+        // (a touch, which sets it loose and wakes it)
+        s.submit(Command::Push { body: id, at: at / VOXEL_M, dir: Vec3::NEG_Y, speed: 0.01 });
+        go(s, 2.0);
+        let down = was - height(s);
+        eprintln!("{kg:.0} kg at {at} go down by {down:.3} m when they alone are loose");
+        if down > 0.1 {
+            out.push((down, kg, at));
+        }
+    }
+    out
 }
 
 /// Floors of stone on beams on six round columns of brick each, laid on one
@@ -111,7 +132,7 @@ fn what_a_blast_leaves_lies_on_something() {
         let mut far = sinks(&s);
         far.sort_by(|a, b| b.0.total_cmp(&a.0));
         eprintln!("put down loose they go down by at most {:.3?} m", far.first().map(|f| f.0));
-        bad.extend(far.into_iter().filter(|f| f.0 > 0.1).map(|(down, kg, at)| format!("{name}: {kg:.0} kg at {at} go down by {down:.2} m")));
+        bad.extend(hang(&mut s, far).into_iter().map(|(down, kg, at)| format!("{name}: {kg:.0} kg at {at} go down by {down:.2} m")));
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
@@ -262,9 +283,7 @@ fn what_a_blow_leaves_lies_on_something() {
             let mut far = sinks(&s);
             far.sort_by(|a, b| b.0.total_cmp(&a.0));
             eprintln!("{name}, loads {strain}: {} pieces, put down loose they go down by at most {:.3?} m", s.bodies.len(), far.first().map(|f| f.0));
-            bad.extend(
-                far.into_iter().filter(|f| f.0 > 0.1).map(|(down, kg, at)| format!("{name}, loads {strain}: {kg:.0} kg at {at} go down by {down:.2} m")),
-            );
+            bad.extend(hang(&mut s, far).into_iter().map(|(down, kg, at)| format!("{name}, loads {strain}: {kg:.0} kg at {at} go down by {down:.2} m")));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");

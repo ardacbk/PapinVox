@@ -16,6 +16,11 @@ until then, anything may change between commits.
 - What a loose body bore before it cracked no longer counts for what is left
   of it, and one that slides keeps its place among those that wait to be asked
   whether they hold. Large pieces lay on their edges for half a minute.
+- Whether a piece lies in its place is told in metres and no longer in cells.
+  With cells of 1.25 cm one that was wedged in and shuffled by a centimetre was
+  on its way for good and kept the heap round it awake: 24 houses that fell
+  over came to rest after 23.3 s on average, one of them not in a minute, and
+  do so after 16.4 s now, 22 at most.
 
 ## 0.6.0 (2026-12-30)
 

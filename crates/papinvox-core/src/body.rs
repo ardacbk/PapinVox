@@ -305,10 +305,12 @@ pub(crate) struct Lay {
     pub ticks: u32,
 }
 
-/// A piece none of which gets further than this from where it lay, cells, lies
+/// A piece none of which gets further than this from where it lay, metres, lies
 /// there: a chip between two blocks of a heap is knocked now and then and goes
-/// nowhere.
-const STRAYS: f32 = 1.0;
+/// nowhere. It is a length and not a number of cells: one that is wedged in
+/// shuffles by as much however small they are, and with the finer ones it was
+/// on its way for good and kept the whole heap awake.
+const STRAYS_M: f32 = 0.025;
 
 /// How a trunk stands on its cut: the middle of its foot (local cells) and the
 /// way it leans (world, horizontal).
@@ -1166,7 +1168,7 @@ impl VoxelBody {
 
     /// Has it got away from where it lay? Then it may lie here from now on.
     pub(crate) fn strays(&mut self) -> bool {
-        let strays = !self.sleeping && self.strayed() > STRAYS;
+        let strays = !self.sleeping && self.strayed() * VOXEL_M > STRAYS_M;
         if strays {
             self.lie_here();
         }
@@ -1203,6 +1205,26 @@ mod tests {
 
     fn cube(n: i32, m: MaterialId) -> Vec<(IVec3, MaterialId)> {
         block(IVec3::splat(n), m)
+    }
+
+    /// What shuffles between its neighbours goes nowhere, and what creeps away
+    /// does: that is told in metres, however small the cells are.
+    #[test]
+    fn what_shuffles_in_its_place_lies_there() {
+        let cells: Vec<_> = (0..64).map(|k| (IVec3::new(k % 4, k / 4 % 4, k / 16), crate::material::ids::BRICK)).collect();
+        let after = |by: &dyn Fn(u32) -> f32| {
+            let mut b = VoxelBody::from_world_cells(1, &cells);
+            b.sleeping = false;
+            b.lie_here();
+            let x = b.pos.x;
+            for t in 0..60 {
+                b.pos.x = x + by(t) / VOXEL_M;
+                b.strays();
+            }
+            b.lay.ticks
+        };
+        assert_eq!(after(&|t| if t % 20 < 10 { 0.0 } else { 0.02 }), 60, "it goes to and fro by 2 cm");
+        assert!(after(&|t| t as f32 * 0.005) < 10, "it goes on by 5 mm a tick");
     }
 
     /// 1 m³ homogeneous bodies of 600 and 1000 kg/m³ weigh 600 and 1000 kg (±0.1 %).
