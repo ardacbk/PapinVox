@@ -6,6 +6,7 @@ use crate::bindings::Slot;
 
 mod art;
 mod blocks;
+mod frame;
 mod gear;
 mod hud;
 mod icons;
@@ -15,6 +16,8 @@ mod layout;
 mod options;
 mod shelf;
 use art::*;
+use frame::{wrap, LEAF};
+pub use frame::{Dock, MenuInfo};
 use options::SettingsTab;
 
 type Color = [f32; 4];
@@ -38,7 +41,9 @@ const MINT: Color = rgb(0xaddec0);
 const GOLD: Color = rgb(0xffc154);
 const CORAL: Color = rgb(0xff8b63);
 
-/// Full-screen sections of the pause menu.
+/// What is open while the game is paused: the pause menu and its pages
+/// (saves, settings, controls, leaving), or one of the other menus, each
+/// behind a key of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Page {
     #[default]
@@ -52,7 +57,8 @@ pub enum Page {
     Settings,
     Controls,
     Saves,
-    Game,
+    /// A menu of the game's own, by its action ([`MenuInfo::action`]).
+    Game(&'static str),
     /// The build tool's catalogue ([`BuildTool::menu_page`]).
     Build,
     Exit,
@@ -308,6 +314,13 @@ pub(super) struct Menu {
     last_brush: Option<(MaterialId, i32, bool)>,
     hint_until: u64,
     last_tool: Option<Tool>,
+    /// The colour and the place of the open menu, and whether its page has
+    /// said which keys it goes by.
+    accent: Color,
+    dock: Dock,
+    keyed: bool,
+    /// The menus with a key beside the tool row.
+    handles: Vec<MenuInfo>,
 }
 
 fn contains(rect: [f32; 4], p: Vec2) -> bool {
@@ -342,11 +355,13 @@ pub struct Canvas<'a> {
     y: f32,
     unit: f32,
 }
-/// Content area of a game's pause page, 506 by 216 logical pixels.
-/// The same transform maps drawing and hit testing at every display scale.
+/// Content area of a menu, as large as its [`Dock::room`]. The same
+/// transform maps drawing and hit testing at every display scale.
 pub struct MenuPanel<'a, 'ui> {
     canvas: &'a mut Canvas<'ui>,
     menu: &'a mut Menu,
+    /// The corner of the content in the frame.
+    at: (i32, i32),
     /// The build tool's page: buttons go to it, not to the game.
     build: bool,
 }
@@ -354,28 +369,28 @@ pub struct MenuPanel<'a, 'ui> {
 impl MenuPanel<'_, '_> {
     /// Filled rectangle at [x, y, width, height].
     pub fn rect(&mut self, [x, y, w, h]: [i32; 4], color: [f32; 4]) {
-        self.canvas.rect([19 + x, 48 + y, w, h], color);
+        self.canvas.rect([self.at.0 + x, self.at.1 + y, w, h], color);
     }
     /// Text at the given multiple of the eight-pixel font.
     pub fn text(&mut self, x: i32, y: i32, scale: u32, label: &str, color: [f32; 4]) {
-        self.canvas.text(19 + x, 48 + y, scale, label, color);
+        self.canvas.text(self.at.0 + x, self.at.1 + y, scale, label, color);
     }
     /// Bold proportional lettering in the same face as the menu.
     pub fn bold(&mut self, x: i32, y: i32, scale: u32, label: &str, color: [f32; 4]) {
-        self.canvas.bold(19 + x, 48 + y, scale, label, color);
+        self.canvas.bold(self.at.0 + x, self.at.1 + y, scale, label, color);
     }
     /// Centre a short caption under an image.
     pub fn centre(&mut self, x: i32, y: i32, label: &str, color: [f32; 4]) {
-        self.canvas.centre(19 + x, 48 + y, label, color);
+        self.canvas.centre(self.at.0 + x, self.at.1 + y, label, color);
     }
     /// Draw a tool at a multiple of its native 16-pixel size.
     pub fn item(&mut self, x: i32, y: i32, scale: i32, tool: Tool) {
-        self.canvas.item(19 + x, 48 + y, scale, tool);
+        self.canvas.item(self.at.0 + x, self.at.1 + y, scale, tool);
     }
     /// Select a section in the header, to the right of the page title.
     pub fn tab(&mut self, x: i32, width: i32, id: u32, label: &str, active: bool) {
         let a = self.action(id);
-        self.menu.tab(self.canvas, x + 19, width, a, label, active);
+        self.menu.tab(self.canvas, x + self.at.0, width, a, label, active);
     }
     fn action(&self, id: u32) -> Action {
         if self.build {
@@ -386,23 +401,23 @@ impl MenuPanel<'_, '_> {
     }
     /// A material as a small cube, `size` pixels wide.
     pub fn swatch(&mut self, x: i32, y: i32, size: i32, material: MaterialId) {
-        self.canvas.cube(19 + x, 48 + y, size / 2, material);
+        self.canvas.cube(self.at.0 + x, self.at.1 + y, size / 2, material);
     }
     /// A clickable area without a drawn face, delivering `id`; true while
     /// the pointer or the keyboard focus is on it.
     pub fn hotspot(&mut self, [x, y, w, h]: [i32; 4], id: u32) -> bool {
         let a = self.action(id);
-        self.menu.register(self.canvas, [19 + x, 48 + y, w, h], a)
+        self.menu.register(self.canvas, [self.at.0 + x, self.at.1 + y, w, h], a)
     }
     /// Pixel art, one string per row: `r` pixels a character, `.` clear
     /// (the letters are the menu's own palette).
     pub fn sprite(&mut self, x: i32, y: i32, r: i32, rows: &[&str]) {
-        self.canvas.sprite(19 + x, 48 + y, r, rows);
+        self.canvas.sprite(self.at.0 + x, self.at.1 + y, r, rows);
     }
     /// Register an interactive button delivering its id to [`Game::menu_button`].
     pub fn button(&mut self, [x, y, w, h]: [i32; 4], id: u32, label: &str, selected: bool) {
         let a = self.action(id);
-        self.menu.button(self.canvas, [19 + x, 48 + y, w, h], a, label, selected);
+        self.menu.button(self.canvas, [self.at.0 + x, self.at.1 + y, w, h], a, label, selected);
     }
 }
 
@@ -461,6 +476,10 @@ impl Engine {
         let mut help = Vec::new();
         if menu.page == Page::Controls {
             help = self.builtin_help();
+            // (a game with a tool menu of its own has none of the engine's)
+            let menus = game.menus();
+            let own = menus.iter().any(|m| matches!(m.action, action::PACK | action::INVENTORY));
+            help.retain(|(k, _)| !(own && k.starts_with("Tools / ") || menus.iter().any(|m| *k == self.bindings.describe(m.action))));
             help.extend(game.help());
         }
         menu.draw(&mut ui, self, &help, game);
@@ -484,7 +503,7 @@ impl Engine {
         let belt: Vec<Tool> = self.field.pins.iter().flatten().copied().collect();
         let tools = if self.field.offered.is_some() && !belt.is_empty() { &belt[..] } else { tools };
         let step = if back { tools.len() - 1 } else { 1 };
-        let current = if self.under_build(self.menu.tool) { Tool::Modules } else { self.menu.tool };
+        let current = self.menu.tool;
         let mut i = tools.iter().position(|&t| t == current).unwrap_or(0);
         loop {
             i = (i + step) % tools.len();
@@ -621,7 +640,7 @@ impl Engine {
     /// Show `page` of the menu.
     fn turn_to(&mut self, page: Page) {
         // (the catalogue is the build tool's)
-        if page == Page::Build && self.tool() != Tool::Modules && !self.under_build(self.tool()) {
+        if page == Page::Build && self.tool() != Tool::Modules {
             self.equip_tool(Tool::Modules);
         }
         self.menu.page(page);
@@ -629,13 +648,16 @@ impl Engine {
             self.refresh_slots();
         }
     }
-    /// Whether the game's custom pause page is visible.
-    pub fn game_page_open(&self) -> bool {
-        self.paused() && self.menu.page == Page::Game
+    /// The menu of the game's own that is open, by its action.
+    pub fn game_page(&self) -> Option<&'static str> {
+        match self.menu.page {
+            Page::Game(menu) if self.paused() => Some(menu),
+            _ => None,
+        }
     }
-    /// Show the custom pause page for a game with a menu title.
-    pub fn open_game_page(&mut self) {
-        self.open_menu(Page::Game);
+    /// Open a menu of the game's own ([`Game::menus`]), by its action.
+    pub fn open_game_page(&mut self, menu: &'static str) {
+        self.open_menu(Page::Game(menu));
     }
     /// Equip the jet and pump directly from a game page.
     pub fn equip_water(&mut self) {
@@ -720,7 +742,7 @@ impl Engine {
         let Some(i) = action::MATERIALS.iter().position(|&m| m == id).filter(|&i| i < self.controls.materials.len()) else { return false };
         match self.menu.page {
             Page::Inventory if !self.controls.sculpting => self.controls.selected = i,
-            Page::Inventory | Page::Tools | Page::Workshop | Page::Quick => {
+            Page::Inventory | Page::Tools | Page::Workshop | Page::Quick | Page::Game(_) => {
                 let m = &self.menu;
                 let Some(Action::Equip(t)) = m.hit().or_else(|| m.focus.and_then(|j| m.hits.get(j)).map(|h| h.0)) else { return false };
                 if t == Tool::Stamp || (t == Tool::Blast && self.controls.blast_m <= 0.) {
@@ -742,18 +764,25 @@ impl Engine {
         true
     }
 
-    /// The page of the menu that `key` opens and closes.
-    fn key_page<G: Game>(&self, game: &G, key: KeyCode) -> Option<Page> {
-        if key == KeyCode::F7 {
-            return game.menu_title().map(|_| Page::Game);
+    /// The menu that `id` opens and closes: one of the game, the build
+    /// tool's catalogue, or the engine's own pages of tools.
+    fn action_page<G: Game>(&self, game: &G, id: &str) -> Option<Page> {
+        let menus = game.menus();
+        let of_game = |id: &str| menus.iter().find(|m| m.action == id).map(|m| Page::Game(m.action));
+        if let Some(page) = of_game(id) {
+            return Some(page);
         }
-        match self.bindings.action_for(Binding::Key(key)).filter(|_| self.controls.editing)? {
-            action::PACK => Some(Page::Tools),
-            action::INVENTORY => Some(Page::Inventory),
-            action::CATALOGUE if self.controls.sculpting => {
-                let catalogue = self.builder.as_ref().is_some_and(|b| b.menu_title().is_some());
-                Some(if catalogue { Page::Build } else { Page::Quick })
-            }
+        if !self.controls.editing {
+            return None;
+        }
+        if self.builder.as_ref().and_then(|b| b.menu()).is_some_and(|m| m.action == id) {
+            return Some(Page::Build);
+        }
+        match id {
+            // a game that hands out the tools itself does so for both keys
+            action::PACK => of_game(action::INVENTORY).or(Some(Page::Tools)),
+            action::INVENTORY => of_game(action::PACK).or(Some(Page::Inventory)),
+            action::CATALOGUE if self.controls.sculpting => Some(Page::Quick),
             _ => None,
         }
     }
@@ -763,7 +792,7 @@ impl Engine {
         if !self.controls.pause_menu {
             return false;
         }
-        let page = self.key_page(game, key);
+        let page = self.bindings.action_for(Binding::Key(key)).and_then(|id| self.action_page(game, id));
         if !self.paused() {
             let Some(page) = page.or((key == KeyCode::Escape).then_some(Page::World)).filter(|_| pressed) else { return false };
             if matches!(page, Page::Build | Page::Quick) && (self.input.down(KeyCode::ShiftLeft) || self.input.down(KeyCode::ShiftRight)) {
@@ -787,8 +816,10 @@ impl Engine {
         if self.rebind_key(key) || self.naming_key(game, key) {
             return true;
         }
-        if self.game_page_open() && game.menu_input(key) {
-            return true;
+        if let Some(menu) = self.game_page() {
+            if game.menu_input(menu, key) {
+                return true;
+            }
         }
         match key {
             KeyCode::Escape => self.resume_menu(),
@@ -799,7 +830,11 @@ impl Engine {
                 self.menu.navigate(key);
             }
             KeyCode::Backspace if self.menu.shelf.is_some() => self.menu.page(Page::Box),
-            KeyCode::Backspace if self.menu.page != Page::World => self.menu.page(Page::World),
+            KeyCode::Backspace => match self.menu.page {
+                Page::Settings | Page::Controls | Page::Saves | Page::Exit => self.menu.page(Page::World),
+                Page::World => {}
+                _ => self.resume_menu(),
+            },
             KeyCode::Enter | KeyCode::Space => {
                 if let Some((a, _)) = self.menu.focus.or_else(|| self.menu.default_focus()).and_then(|i| self.menu.hits.get(i)).copied() {
                     self.menu_action(game, a);
@@ -815,7 +850,7 @@ impl Engine {
     }
     pub(super) fn select_material(&mut self, i: usize) {
         if self.controls.sculpting {
-            self.equip_tool(self.field.pins[i].unwrap_or(Tool::Sculpt));
+            self.equip_tool(self.field.slots().get(i).copied().flatten().unwrap_or(Tool::Sculpt));
             return;
         }
         self.controls.selected = i;
@@ -926,6 +961,10 @@ impl Engine {
         // (the axe sees to that itself, once it swings)
         if self.menu.tool != Tool::Axe {
             self.ready = (self.menu.tool, self.clock() + self.stroke_delay());
+        }
+        // (what takes something away cuts the cloth in front of it)
+        if left && matches!(self.menu.tool, Tool::Build | Tool::Fill | Tool::Sculpt | Tool::Axe) && self.cut_cloth(self.menu.tool == Tool::Axe) {
+            return;
         }
         match self.menu.tool {
             Tool::Build => self.use_tool(left),
@@ -1074,8 +1113,15 @@ impl Engine {
     /// A pad button while the menu is open (or Start, which opens it): it
     /// moves through the menu, or goes to the pad slot waiting for one.
     pub(crate) fn menu_pad<G: Game>(&mut self, game: &mut G, b: PadButton, pressed: bool) -> bool {
-        if !(self.paused() || (self.controls.pause_menu && b == PadButton::Start)) {
-            return false;
+        if !self.paused() {
+            let page = self.bindings.action_for_pad(b).and_then(|id| self.action_page(game, id));
+            match page.filter(|_| self.controls.pause_menu) {
+                Some(page) if pressed => self.open_menu(page),
+                Some(_) => {}
+                None if self.controls.pause_menu && b == PadButton::Start => _ = self.menu_key(game, KeyCode::Escape, pressed),
+                None => return false,
+            }
+            return true;
         }
         if let Some((_, slot)) = self.menu.rebind.filter(|_| self.paused()) {
             if pressed {
@@ -1095,7 +1141,17 @@ impl Engine {
             PadButton::DPadDown => KeyCode::ArrowDown,
             PadButton::LeftBumper | PadButton::DPadLeft => KeyCode::ArrowLeft,
             PadButton::RightBumper | PadButton::DPadRight => KeyCode::ArrowRight,
-            _ => return true,
+            _ => {
+                // the button of a menu opens it, and closes it or goes over
+                // to it from another
+                let page = self.bindings.action_for_pad(b).and_then(|id| self.action_page(game, id));
+                match page.filter(|_| pressed) {
+                    Some(page) if page == self.menu.page => self.resume_menu(),
+                    Some(page) => self.turn_to(page),
+                    None => {}
+                }
+                return true;
+            }
         };
         self.menu_key(game, key, pressed);
         true
@@ -1444,8 +1500,8 @@ mod tests {
             fn captures(&self, key: KeyCode) -> bool {
                 key == KeyCode::KeyR
             }
-            fn menu_title(&self) -> Option<&str> {
-                Some("Shop")
+            fn menu(&self) -> Option<MenuInfo> {
+                Some(MenuInfo { title: "Shop", action: action::CATALOGUE, icon: Tool::Modules, dock: Dock::Bottom, accent: GOLD, handle: true })
             }
             fn menu_page(&self, _: &Engine, p: &mut MenuPanel<'_, '_>) {
                 p.button([0, 0, 80, 20], 7, "Buy", false);
@@ -1492,10 +1548,17 @@ mod tests {
         click(&mut e, Action::Build(8));
         assert_eq!(shop(&mut e).0, [7, 8]);
         assert!(!e.paused());
-        // a tool it hands out is held in the Build slot of the row
+        // a tool a menu hands out has the slot after the belt's, until
+        // another takes it
         assert_eq!(e.tool(), Tool::Bridge);
-        assert!(e.under_build(Tool::Bridge));
+        assert_eq!(e.field.slots(), [Tool::Modules, Tool::Axe, Tool::Sculpt, Tool::Bridge].map(Some));
+        e.action(&mut (), action::MATERIALS[1], true);
+        e.action(&mut (), action::MATERIALS[3], true);
+        assert_eq!(e.tool(), Tool::Bridge);
+        e.equip_tool(Tool::Level);
+        assert_eq!(e.field.slots().last(), Some(&Some(Tool::Level)));
         e.frame(&mut (), 0.0);
+        assert!(e.menu.handles.iter().any(|m| m.title == "Shop"), "its key is beside the row");
         // the pack shows the offered tools only
         e.open_menu(Page::Tools);
         e.frame(&mut (), 0.0);
@@ -1519,14 +1582,22 @@ mod tests {
     }
 
     #[test]
-    fn game_page_pauses_routes_clicks_and_resumes() {
+    fn menus_of_a_game_have_keys_of_their_own_and_stay_out_of_the_pause_menu() {
         struct Journal(u32);
         impl Game for Journal {
-            fn menu_title(&self) -> Option<&str> {
-                Some("Journal")
+            fn start(&mut self, e: &mut Engine) {
+                let keys = [KeyCode::KeyJ, KeyCode::F7].map(|k| Some(Binding::Key(k)));
+                e.bindings.add_keys("journal", "Journal", keys, Some(PadButton::RightStick));
             }
-            fn menu_page(&self, _: &Engine, c: &mut MenuPanel<'_, '_>) {
-                c.button([8, 10, 90, 22], 42, "Track", false);
+            fn menus(&self) -> Vec<MenuInfo> {
+                let menu = |title, action, dock| MenuInfo { title, action, icon: Tool::Beacon, dock, accent: MINT, handle: true };
+                vec![menu("Journal", "journal", Dock::Centre), menu("Satchel", action::INVENTORY, Dock::Right)]
+            }
+            fn menu_page(&self, menu: &str, _: &Engine, c: &mut MenuPanel<'_, '_>) {
+                match menu {
+                    "journal" => c.button([8, 10, 90, 22], 42, "Track", false),
+                    _ => _ = c.tool_spot([0, 0, 40, 40], Tool::Hook),
+                }
             }
             fn menu_button(&mut self, _: &mut Engine, id: u32) {
                 self.0 = id;
@@ -1534,17 +1605,40 @@ mod tests {
         }
         let mut e = scene();
         let mut g = Journal(0);
+        g.start(&mut e);
+        // the pause menu leads to its own pages and nowhere else
         e.input.captured = true;
+        assert!(e.menu_key(&mut g, KeyCode::Escape, true));
+        e.frame(&mut g, 0.0);
+        for (a, _) in &e.menu.hits {
+            assert!(matches!(a, Action::Resume | Action::Language(_) | Action::Page(Page::Saves | Page::Settings | Page::Controls | Page::Exit)));
+        }
+        // from one menu straight to another, and out with the same key
+        assert!(e.menu_key(&mut g, KeyCode::Tab, true));
+        assert_eq!(e.game_page(), Some(action::INVENTORY));
+        e.frame(&mut g, 0.0);
+        e.menu.focus = e.menu.hits.iter().position(|h| h.0 == Action::Equip(Tool::Hook));
+        assert!(e.menu.focus.is_some());
+        e.menu_key(&mut g, KeyCode::Digit3, true);
+        assert_eq!(e.field.pins[2], Some(Tool::Hook), "pinned from the game's own menu");
+        // (the engine's pages of tools give way to it)
+        assert!(e.menu_key(&mut g, KeyCode::KeyG, true));
+        assert!(!e.paused());
+        // the pad: a button for each, which also closes it
+        e.pad_button(&mut g, PadButton::RightStick, true);
+        assert_eq!(e.game_page(), Some("journal"));
+        e.pad_button(&mut g, PadButton::RightStick, true);
+        assert!(!e.paused());
         assert!(e.menu_key(&mut g, KeyCode::F7, true));
-        assert!(e.game_page_open());
+        assert_eq!(e.game_page(), Some("journal"));
         e.frame(&mut g, 0.0);
         let (_, [x, y, w, h]) = *e.menu.hits.iter().find(|(a, _)| *a == Action::Game(42)).unwrap();
         e.menu_pointer(Some(Vec2::new(x + w / 2.0, y + h / 2.0)));
         e.menu_click(&mut g);
         assert_eq!(g.0, 42);
-        assert!(e.menu_key(&mut g, KeyCode::F7, true));
+        assert!(e.menu_key(&mut g, KeyCode::KeyJ, true));
         assert!(!e.paused());
-        assert!(!e.menu_key(&mut (), KeyCode::F7, true));
+        assert!(!e.menu_key(&mut (), KeyCode::F7, true), "no such menu in this game");
     }
 
     #[test]
@@ -1626,7 +1720,7 @@ mod tests {
         e.menu_pointer(Some(Vec2::ZERO));
         e.menu_click(&mut ());
         assert!(e.paused());
-        click(&mut e, Action::Page(Page::Inventory));
+        e.menu_key(&mut (), KeyCode::Tab, true);
         let cube = e.controls.cube_brush;
         click(&mut e, Action::Shape);
         assert_ne!(e.controls.cube_brush, cube);
@@ -1634,8 +1728,7 @@ mod tests {
         assert!(!e.paused());
         assert_eq!(e.controls.selected, 3);
         assert!(e.history.is_empty());
-        e.menu_key(&mut (), KeyCode::Escape, true);
-        click(&mut e, Action::Page(Page::Tools));
+        e.menu_key(&mut (), KeyCode::KeyG, true);
         click(&mut e, Action::Page(Page::Workshop));
         click(&mut e, Action::Equip(Tool::Ignite));
         assert!(!e.paused());
@@ -1672,7 +1765,7 @@ mod tests {
         e.pad_button(&mut (), PadButton::DPadDown, true);
         e.pad_button(&mut (), PadButton::DPadDown, true);
         e.pad_button(&mut (), PadButton::A, true);
-        assert!(e.menu.page == Page::Inventory);
+        assert!(e.menu.page == Page::Settings);
         e.pad_axes(&mut (), Vec2::ONE, Vec2::ONE, 0.0, 1.0);
         assert_eq!(e.input.stick_move, Vec2::ZERO);
         e.pad_button(&mut (), PadButton::Start, true);

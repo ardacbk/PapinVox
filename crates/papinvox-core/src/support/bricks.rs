@@ -48,6 +48,12 @@ pub(crate) fn spill(m: &Bits, way: usize) -> Bits {
     }
 }
 
+/// The cells of brick `b` that touch those that `of` tells of each brick, and
+/// those themselves.
+pub(super) fn touching(b: IVec3, of: impl Fn(IVec3) -> Bits) -> Bits {
+    WAYS.iter().enumerate().fold(grow(&of(b)), |all, (way, d)| or(&all, &spill(&of(b + d), BACK[way])))
+}
+
 /// `m` moved by a cell the way [`WAYS`]`[way]`, without what leaves the brick
 /// (see [`spill`]).
 #[inline]
@@ -170,6 +176,14 @@ impl CellSet {
         *m = or(m, cells);
     }
 
+    /// Take `cells` of brick `b` out of it.
+    pub(super) fn take(&mut self, b: IVec3, cells: &Bits) {
+        if let Some(m) = self.bricks.get_mut(&b) {
+            self.len -= count(&and(cells, m));
+            *m = less(m, cells);
+        }
+    }
+
     /// Add every cell of `other`.
     pub(crate) fn union(&mut self, other: &CellSet) {
         if self.len == 0 {
@@ -216,10 +230,7 @@ impl CellSet {
     pub(super) fn rim(&self) -> Vec<(IVec3, Bits)> {
         // the cells round `at`, a brick of these with `own` in it or one
         // beside them
-        let round = |at: IVec3, own: &Bits| {
-            let near = WAYS.iter().enumerate().filter_map(|(way, d)| Some(spill(self.bricks.get(&(at + d))?, BACK[way])));
-            less(&near.fold(grow(own), |all, m| or(&all, &m)), own)
-        };
+        let round = |at: IVec3, own: &Bits| less(&touching(at, |b| self.of(b)), own);
         let bricks: Vec<_> = self.bricks.iter().collect();
         let found = crate::crew::batches(&bricks, |some| {
             let mut out = vec![];

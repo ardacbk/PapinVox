@@ -100,7 +100,7 @@ pub(crate) struct Moment<'a> {
 }
 
 /// Ticks between two looks at what lies on a structure and how the water
-/// stands against it, and between two surveys of what only got snow.
+/// stands against it, and between two surveys of what only got snow or leaves.
 const LOOKS: u64 = 24;
 const SNOWS: u64 = 150;
 /// For so many ticks it is known where something had cracked that no structure
@@ -357,7 +357,7 @@ pub struct Strain {
     tiles: Tiles,
     seams: Seams,
     dirty: FastSet<IVec3>,
-    /// Chunks that only got snow, and those where water came or went.
+    /// Chunks that only got snow or leaves, and those where water came or went.
     snowed: FastSet<IVec3>,
     washed: FastSet<IVec3>,
     /// The trees of the land that were looked at, and how far round where.
@@ -392,11 +392,14 @@ impl Strain {
         if !self.on {
             return;
         }
-        use crate::material::{blocks_ray, ids::SNOW, is_water};
+        use crate::material::{ids::SNOW, is_foliage, is_water};
+        use crate::support::carries;
+        // (they lie on it or hang on it, and come and go all the time)
+        let lies = |m: MaterialId| m == SNOW || is_foliage(m);
         let mut note = |old: MaterialId, new: MaterialId, chunks: &mut dyn Iterator<Item = IVec3>| {
-            let set = if [old, new].iter().any(|&m| blocks_ray(m) && m != SNOW) {
+            let set = if [old, new].iter().any(|&m| carries(m) && m != SNOW) {
                 &mut self.dirty
-            } else if old == SNOW || new == SNOW {
+            } else if lies(old) || lies(new) {
                 &mut self.snowed
             } else if is_water(old) || is_water(new) {
                 &mut self.washed

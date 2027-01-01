@@ -130,7 +130,7 @@ struct Jetpack {
 
 impl Game for Jetpack {
     fn start(&mut self, engine: &mut Engine) {
-        engine.bindings.add("jetpack", "Jetpack", Some(Binding::Key(KeyCode::KeyJ)), Some(papinvox_app::pad::PadButton::Select));
+        engine.bindings.add("jetpack", "Jetpack", Some(Binding::Key(KeyCode::KeyJ)), Some(papinvox_app::pad::PadButton::RightStick));
     }
     fn action(&mut self, _: &mut Engine, action: &str, pressed: bool) {
         self.fired.push((action.into(), pressed));
@@ -169,7 +169,7 @@ fn rebound_keys_walk_and_games_hear_their_actions() {
     e.key(&mut g, KeyCode::KeyJ, true);
     e.key(&mut g, KeyCode::KeyJ, false);
     e.input.captured = true;
-    e.pad_button(&mut g, papinvox_app::pad::PadButton::Select, true);
+    e.pad_button(&mut g, papinvox_app::pad::PadButton::RightStick, true);
     let jet: Vec<_> = g.fired.iter().filter(|f| f.0 == "jetpack").collect();
     assert_eq!(jet.len(), 3, "{:?}", g.fired);
     assert!(e.action_held("jetpack"));

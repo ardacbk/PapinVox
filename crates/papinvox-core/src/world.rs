@@ -2224,6 +2224,30 @@ pub struct WorldStats {
     pub distinct_hist: [usize; 18],
 }
 
+/// The land as somebody sees it who looks at cells next to each other.
+pub(crate) struct Near<'a> {
+    world: &'a World,
+    brick: Option<(IVec3, Option<&'a Brick>)>,
+}
+
+impl<'a> Near<'a> {
+    pub(crate) fn new(world: &'a World) -> Self {
+        Self { world, brick: None }
+    }
+
+    pub(crate) fn material(&mut self, c: IVec3) -> MaterialId {
+        // (a shift: dividing is most of what this would take)
+        const SHIFT: i32 = BRICK.trailing_zeros() as i32;
+        let b = c >> SHIFT;
+        let brick = match self.brick {
+            Some((at, brick)) if at == b => brick,
+            _ => self.brick.insert((b, self.world.brick(b))).1,
+        };
+        let p = c & (BRICK - 1);
+        brick.map_or(AIR, |b| b.get((p.x + BRICK * (p.y + BRICK * p.z)) as usize))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

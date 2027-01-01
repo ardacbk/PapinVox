@@ -119,15 +119,23 @@ pub(super) struct FieldKit {
     pub(super) props: props::Props,
     /// The tools a game offers ([`Engine::offer_tools`]); None offers all.
     pub(in crate::engine) offered: Option<Vec<Tool>>,
-    /// Of those, the ones its build catalogue hands out.
-    under_build: Vec<Tool>,
+    /// The one of those without a place on the belt that was taken up last:
+    /// it has the slot after the belt's.
+    spare: Option<Tool>,
 }
 
 impl FieldKit {
-    /// The row and the catalogue tools [`Engine::offer_tools`] was given.
+    /// The belt and everything [`Engine::offer_tools`] was given.
     pub(super) fn toolset(&self) -> Option<(Vec<Tool>, Vec<Tool>)> {
-        self.offered.as_ref()?;
-        Some((self.pins.iter().map_while(|p| *p).collect(), self.under_build.clone()))
+        Some((self.pins.iter().map_while(|p| *p).collect(), self.offered.clone()?))
+    }
+
+    /// The slots of the tool row: the belt, and the tool that was taken up
+    /// beside it.
+    pub(super) fn slots(&self) -> Vec<Option<Tool>> {
+        let count = self.pins.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        let spare = self.spare.filter(|_| count < self.pins.len()).filter(|t| !self.pins.contains(&Some(*t)));
+        self.pins[..count].iter().copied().chain(spare.map(Some)).collect()
     }
 }
 
@@ -166,7 +174,7 @@ impl Default for FieldKit {
             seat: None,
             props: Default::default(),
             offered: None,
-            under_build: vec![],
+            spare: None,
         }
     }
 }
@@ -299,29 +307,25 @@ impl Engine {
     }
 
     /// Offer the player only these tools: `belt` on the tool belt, in its
-    /// order (nine at most), and `building`, which the build tool's
-    /// catalogue hands out (they count as the Build slot on the belt). The
-    /// pack, the tools drawer and the next-tool key show no others; a game
-    /// can still equip any tool itself.
-    pub fn offer_tools(&mut self, belt: &[Tool], building: &[Tool]) {
+    /// order (nine at most), and `more`, which the menus hand out; the one
+    /// of them taken up last has a slot after the belt's. The pack, the
+    /// tools drawer and the next-tool key show no others; a game can still
+    /// equip any tool itself.
+    pub fn offer_tools(&mut self, belt: &[Tool], more: &[Tool]) {
         self.field.pins = std::array::from_fn(|i| belt.get(i).copied());
-        let mut all: Vec<Tool> = belt.iter().chain(building).copied().collect();
+        let mut all: Vec<Tool> = belt.to_vec();
+        all.extend(more.iter().filter(|t| !belt.contains(t)));
         if self.builder.is_some() {
             all.push(Tool::Modules);
         }
         self.field.offered = Some(all);
-        self.field.under_build = building.to_vec();
+        self.field.spare = None;
         if !self.offers(self.menu.tool) {
             if let Some(&t) = belt.first() {
                 self.equip_tool(t);
             }
         }
         self.field.previous = belt.get(1).or(belt.first()).copied().unwrap_or(Tool::Modules);
-    }
-
-    /// Whether `tool` belongs to the build catalogue (see [`Engine::offer_tools`]).
-    pub fn under_build(&self, tool: Tool) -> bool {
-        self.field.under_build.contains(&tool)
     }
 
     /// Active implement. Independent of material selection.
@@ -349,6 +353,9 @@ impl Engine {
             self.field.pen = None;
             self.anchor = None;
             self.menu.tool = t;
+            if self.field.offered.as_ref().is_some_and(|o| o.contains(&t)) && !self.field.pins.contains(&Some(t)) {
+                self.field.spare = Some(t);
+            }
             if t != Tool::Skiff {
                 self.end_ride();
             }

@@ -13,6 +13,7 @@ mod bloom;
 mod blueprint;
 mod bodies;
 mod camera;
+pub mod cloth;
 mod clouds;
 mod currents;
 mod dive;
@@ -82,13 +83,14 @@ pub fn instance() -> wgpu::Instance {
 
 /// All that the pipelines are compiled from, but for the recipes and what
 /// [`shader_sources`] adds for the registered materials.
-const SHADERS: [&str; 13] = [
+const SHADERS: [&str; 14] = [
     TRACE_WGSL,
     include_str!("shaders/finish.wgsl"),
     include_str!("shaders/dive.wgsl"),
     include_str!("shaders/blueprint.wgsl"),
     include_str!("shaders/effects.wgsl"),
     include_str!("shaders/grass.wgsl"),
+    cloth::CLOTH_WGSL,
     FLAMES_WGSL,
     include_str!("shaders/gas.wgsl"),
     PARTICLES_WGSL,

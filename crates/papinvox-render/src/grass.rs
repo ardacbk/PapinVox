@@ -283,6 +283,7 @@ impl Grass {
                 LOOK_SAMPLER,
                 SUN_MAP,
                 SUN_MAPS,
+                CLOTH_SHADE,
                 GRASS,
                 DRAW_ARGS,
                 GRASS_PARAMS,
@@ -393,9 +394,9 @@ impl Grass {
     }
 }
 
-/// The compute shader, after the trace and the effects.
+/// The compute shaders of what is drawn over the trace, after it.
 pub(crate) fn source(trace_wgsl: &str) -> String {
-    format!("{trace_wgsl}\n{}\n{GRASS_WGSL}", effects::EFFECTS_WGSL)
+    format!("{trace_wgsl}\n{}\n{GRASS_WGSL}\n{}", effects::EFFECTS_WGSL, cloth::CLOTH_WGSL)
 }
 
 #[cfg(test)]

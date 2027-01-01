@@ -210,10 +210,7 @@ impl Menu {
             let b = [x, y, 120, 64];
             let hot = self.register(c, b, Action::Plan(i));
             let selected = i == shelf.selected;
-            c.rect(b, if hot { TILE } else { DARK });
-            if hot || selected {
-                c.rect([x, y + 62, 120, 2], if selected { GOLD } else { MINT });
-            }
+            c.slot(b, selected, hot, LEAF);
             c.text(x + 4, y + 4, 1, &(i + 1).to_string(), if selected { GOLD } else { MUTED });
             match card {
                 Card::Empty => c.centre(x + 60, y + 27, if e.clipboard.is_some() { "+" } else { "Free" }, MUTED),

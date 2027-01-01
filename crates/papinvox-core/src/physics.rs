@@ -100,6 +100,9 @@ struct Handle {
     /// cells in place keeps this conservative until the next rebuild.
     bounds: Bounds,
     fill: Fill,
+    feet: Feet,
+    /// How many cells the body had when that was made.
+    solid: usize,
     /// The blocks of the land that were last seen to around it.
     around: Span,
     /// Force of the water in the last step.
@@ -127,6 +130,15 @@ struct Handle {
     flow: Flow,
     /// On a joint: solved in more, shorter steps ([`JOINT_ITERATIONS`]).
     jointed: bool,
+}
+
+impl Handle {
+    /// Has `b` only lost leaves that it does not stand on, or a few of those
+    /// that it does?
+    fn sheds(&self, b: &VoxelBody) -> bool {
+        let same = self.fill.structural || b.solid as f32 > KEEPS * self.solid as f32;
+        same && b.only_shed_since(self.revision) && self.feet.bear(b.mass.com)
+    }
 }
 
 /// A box round a collider, and the radius of a ball round the middle of
@@ -159,6 +171,13 @@ impl Bounds {
 /// How far ahead a moving body's contacts are looked for: one
 /// step at 36 m/s.
 const SOFT_CCD_M: f32 = 0.6;
+
+/// What lies on its leaves collides as it did until it has less than this left
+/// of them.
+const KEEPS: f32 = 0.85;
+
+/// What lies on the ground may have its centre of mass this far in it.
+const SUNK_CELLS: f32 = 1.0;
 
 /// The friction of loose pieces, and of earth that flows: an angle of 12
 /// degrees, as debris flows have.
@@ -584,8 +603,8 @@ pub(crate) fn body_fills(b: &VoxelBody) -> impl Fn(IVec3) -> bool + '_ {
 /// How many cells of a body make a pcell of its collider.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Fill {
-    /// Leaves do not count: only wood carries a fallen tree. A tuft of
-    /// nothing but leaves still needs contacts of its own.
+    /// Leaves do not count: only wood carries a fallen tree. What is mostly
+    /// leaves lies on those (see [`Feet::bear`]).
     structural: bool,
     /// So many cells make it solid.
     least: usize,
@@ -594,14 +613,64 @@ struct Fill {
 /// Cells from the first corner to the last, both included.
 type Span = (IVec3, IVec3);
 
+/// What a body comes to stand on, for each of the 26 ways it can lie: the
+/// pcell of its collider that is the lowest then, and how low that reaches
+/// (cells along [`Feet::ways`]).
+#[derive(Clone, Debug)]
+struct Feet([(IVec3, i32); 26]);
+
+impl Feet {
+    /// Down, as the faces, the edges and the corners of a cube have it.
+    fn ways() -> impl Iterator<Item = IVec3> {
+        (0..27).map(|i| IVec3::new(i % 3, i / 3 % 3, i / 9) - 1).filter(|&w| w != IVec3::ZERO)
+    }
+
+    /// Of a collider that fills these cells of its pcells.
+    fn of(spans: impl Iterator<Item = (IVec3, Span)>) -> Self {
+        let mut feet = [(IVec3::MIN, i32::MIN); 26];
+        for (q, (lo, hi)) in spans {
+            for (foot, way) in feet.iter_mut().zip(Self::ways()) {
+                let low = (lo * way).max((hi + 1) * way).element_sum();
+                if low > foot.1 {
+                    *foot = (q, low);
+                }
+            }
+        }
+        Self(feet)
+    }
+
+    /// Of these balls, metres.
+    fn of_balls(balls: &[(Vec3, f32)]) -> Self {
+        let mut feet = Self([(IVec3::ZERO, i32::MIN); 26]);
+        for (foot, way) in feet.0.iter_mut().zip(Self::ways().map(|w| w.as_vec3())) {
+            let low = balls.iter().map(|&(at, r)| (way.dot(at) + way.length() * r) / VOXEL_M).fold(f32::MIN, f32::max);
+            foot.1 = low.floor() as i32;
+        }
+        feet
+    }
+
+    /// Of one that fills all of these.
+    fn of_whole(pcells: impl Iterator<Item = IVec3>) -> Self {
+        Self::of(pcells.map(|q| (q, (q * RES, q * RES + RES - 1))))
+    }
+
+    /// Do they bear a body with its weight at `com`, whichever way it lies?
+    /// If not, that sinks into the ground before anything of the body comes
+    /// to stand on it.
+    fn bear(&self, com: Vec3) -> bool {
+        self.0.iter().zip(Self::ways()).all(|(foot, way)| foot.1 as f32 >= way.as_vec3().dot(com))
+    }
+}
+
 /// The shape a body collides as.
 enum Form {
     /// A simple piece: a few boxes that enclose its cells exactly or nearly
     /// (see [`simplify`]).
     Boxes(Vec<Span>),
-    /// A clod of earth or snow. It has no edges to catch on anything with:
-    /// as pcells, clods lock into each other and into a slope like gears.
-    Clod(Vec<(Vec3, f32)>, Vec<IVec3>),
+    /// A clod of earth or snow, or a tuft of leaves. It has no edges to catch
+    /// on anything with: as pcells, clods lock into each other and into a slope
+    /// like gears.
+    Balls(Vec<(Vec3, f32)>, Vec<IVec3>),
     /// Anything else: its pcells.
     Grid(SharedShape, Vec<IVec3>),
 }
@@ -626,16 +695,34 @@ fn clod(b: &VoxelBody, pcells: &[(IVec3, Bits)]) -> Option<Vec<(Vec3, f32)>> {
     if pcells.len() < 8 || !fills || size.max_element() * 2 > size.min_element() * 5 || soft * 10 < b.solid as u64 * 7 {
         return None;
     }
-    let of: Vec<(Vec3, f32)> = pcells.iter().map(|(q, cells)| ((*q).as_vec3() + 0.5, count(cells) as f32)).collect();
-    let nearest =
-        |mids: &[Vec3], p: Vec3| (0..mids.len()).min_by(|&i, &j| mids[i].distance_squared(p).total_cmp(&mids[j].distance_squared(p))).expect("there is one");
-    // far from each other first, then where most of the earth is (Lloyd)
-    let mut mids = vec![b.mass.com / RES as f32];
+    let of: Vec<(Vec3, f32)> = pcells.iter().map(|(q, cells)| (((*q).as_vec3() + 0.5) * RES as f32, count(cells) as f32)).collect();
     let balls = match pcells.len() {
         0..=27 => 3,
         _ => 4,
     };
-    for k in 0..balls {
+    // as big as the earth it stands for, less what rubs off its corners
+    let radius = |cells: f32| (cells * 0.75 / std::f32::consts::PI).cbrt() * VOXEL_M * ROUNDED;
+    Some(clusters(&of, b.mass.com, balls).into_iter().map(|c| (c.mid * VOXEL_M, radius(c.weight))).collect())
+}
+
+/// What has no edges is as much smaller than what it stands for.
+const ROUNDED: f32 = 0.85;
+
+/// A part of some points: its middle, what it weighs, and how far its points
+/// are from there, squared, on average.
+struct Cluster {
+    mid: Vec3,
+    weight: f32,
+    far2: f32,
+}
+
+/// Points with their weights in so many parts at most, round `com`: far from
+/// each other first, then where most of the weight is (Lloyd).
+fn clusters(of: &[(Vec3, f32)], com: Vec3, most: usize) -> Vec<Cluster> {
+    let nearest =
+        |mids: &[Vec3], p: Vec3| (0..mids.len()).min_by(|&i, &j| mids[i].distance_squared(p).total_cmp(&mids[j].distance_squared(p))).expect("there is one");
+    let mut mids = vec![com];
+    for k in 0..most {
         let from = |p: Vec3| mids.iter().map(|m| m.distance_squared(p)).fold(f32::MAX, f32::min);
         let next = of.iter().map(|c| c.0).max_by(|a, b| from(*a).total_cmp(&from(*b))).expect("there is one");
         if k == 0 {
@@ -646,22 +733,43 @@ fn clod(b: &VoxelBody, pcells: &[(IVec3, Bits)]) -> Option<Vec<(Vec3, f32)>> {
     }
     let mut sums = vec![];
     for _ in 0..5 {
-        sums = vec![(Vec3::ZERO, 0.0); mids.len()];
-        for &(p, n) in &of {
-            let s: &mut (Vec3, f32) = &mut sums[nearest(&mids, p)];
-            *s = (s.0 + p * n, s.1 + n);
+        sums = vec![(Vec3::ZERO, 0.0, 0.0); mids.len()];
+        for &(p, n) in of {
+            let k = nearest(&mids, p);
+            let s: &mut (Vec3, f32, f32) = &mut sums[k];
+            *s = (s.0 + p * n, s.1 + n, s.2 + p.distance_squared(com) * n);
         }
         mids.iter_mut().zip(&sums).filter(|(_, s)| s.1 > 0.0).for_each(|(m, s)| *m = s.0 / s.1);
     }
-    // as big as the earth it stands for, less what rubs off its corners
-    let radius = |cells: f32| (cells * 0.75 / std::f32::consts::PI).cbrt() * VOXEL_M * 0.85;
-    Some(mids.iter().zip(&sums).filter(|(_, s)| s.1 > 0.0).map(|(m, s)| (*m * crate::BRICK_M, radius(s.1))).collect())
+    let parts = mids.into_iter().zip(sums).filter(|(_, s)| s.1 > 0.0);
+    parts.map(|(mid, s)| Cluster { mid, weight: s.1, far2: (s.2 / s.1 - mid.distance_squared(com)).max(0.0) }).collect()
 }
+
+/// The balls that a tuft collides as, which lies on its leaves, like those of
+/// a clod. Leaves give way before they catch, and a hundred sprigs as boxes,
+/// each in among the twigs and the ground with every corner of it, took the
+/// solver more than all the rest of the tree.
+fn tuft(b: &VoxelBody, pcells: &[(IVec3, Bits)]) -> Vec<(Vec3, f32)> {
+    // (a few hundred of its cells tell where it is)
+    let all: usize = pcells.iter().map(|p| count(&p.1)).sum();
+    let every = all.div_ceil(TUFT_CELLS).max(1);
+    let cells = pcells.iter().flat_map(|(q, cells)| crate::bits::cells(*cells).map(move |c| (*q * RES + c).as_vec3() + 0.5));
+    let of: Vec<(Vec3, f32)> = cells.step_by(every).map(|p| (p, 1.0)).collect();
+    let most = (pcells.len() / 16 + TUFT_BALLS.0).min(TUFT_BALLS.1).min(of.len());
+    // (a ball that is full has its cells at three fifths of its radius squared)
+    let radius = |far2: f32| ((far2 * 5.0 / 3.0).sqrt() * ROUNDED).max(1.0) * VOXEL_M;
+    clusters(&of, b.mass.com, most).into_iter().map(|c| (c.mid * VOXEL_M, radius(c.far2))).collect()
+}
+
+/// So many balls a tuft has, and so many of its cells are looked at, about.
+const TUFT_BALLS: (usize, usize) = (4, 12);
+const TUFT_CELLS: usize = 600;
 
 /// The collider of a body, off the simulation thread for a big part.
 pub(crate) struct Collider {
     form: Form,
     fill: Fill,
+    feet: Feet,
 }
 
 impl Fill {
@@ -697,40 +805,56 @@ impl Collider {
             all.sort_unstable_by_key(|(q, _)| q.to_array());
             all
         };
-        let wood = inside(true);
-        let structural = !wood.is_empty();
-        let pcells = if structural { wood } else { inside(false) };
-        let mut least = Fill::half_a_sheet(b.dims);
         let span = |(q, cells): &(IVec3, Bits)| {
             let (lo, hi) = crate::bits::span(cells);
             (q * RES + lo, q * RES + hi)
         };
+        let com = b.mass.com;
+        let feet_of = |pcells: &[(IVec3, Bits)]| Feet::of(pcells.iter().map(|p| (p.0, span(p))));
+        let mut pcells = inside(true);
+        let mut feet = feet_of(&pcells);
+        let structural = feet.bear(com);
+        if !structural {
+            pcells = inside(false);
+            let (balls, keys) = (tuft(b, &pcells), pcells.iter().map(|p| p.0).collect());
+            feet = Feet::of_balls(&balls);
+            if feet.bear(com) {
+                return Self { form: Form::Balls(balls, keys), fill: Fill { structural, least: 1 }, feet };
+            }
+            feet = feet_of(&pcells);
+        }
+        let mut least = Fill::half_a_sheet(b.dims);
         if let Some(balls) = clod(b, &pcells) {
-            return Self { form: Form::Clod(balls, pcells.iter().map(|p| p.0).collect()), fill: Fill { structural, least } };
+            return Self { form: Form::Balls(balls, pcells.iter().map(|p| p.0).collect()), fill: Fill { structural, least }, feet };
         }
         let form = simplify(pcells.iter().take(MAX_BOX_CELLS + 1).map(span).collect()).map(Form::Boxes).unwrap_or_else(|| {
+            // (no more of what is thin than it takes: a tree with all of its
+            // twigs stiff would stand on them)
             let holding = |least| pcells.iter().filter(|(_, cells)| count(cells) >= least).map(|(q, _)| *q).collect::<Vec<_>>();
-            let mut keys = holding(least);
-            if keys.is_empty() {
-                least = 1;
-                keys = holding(least);
-            }
+            let keys = loop {
+                let keys = holding(least);
+                feet = Feet::of_whole(keys.iter().copied());
+                if least == 1 || feet.bear(com) {
+                    break keys;
+                }
+                least /= 2;
+            };
             Form::Grid(SharedShape(std::sync::Arc::new(cells::Grid(cells::Cells::new(PCELL_M, &keys)))), keys)
         });
-        Self { form, fill: Fill { structural, least } }
+        Self { form, fill: Fill { structural, least }, feet }
     }
 
     fn bounds(&self) -> Bounds {
         match &self.form {
             Form::Boxes(b) => Bounds::of(b.iter().copied()),
-            Form::Clod(_, keys) | Form::Grid(_, keys) => Bounds::of(keys.iter().map(|&k| (k * RES, k * RES + IVec3::splat(RES - 1)))),
+            Form::Balls(_, keys) | Form::Grid(_, keys) => Bounds::of(keys.iter().map(|&k| (k * RES, k * RES + IVec3::splat(RES - 1)))),
         }
     }
 
     fn cells(&self) -> usize {
         match &self.form {
             Form::Boxes(b) => b.len(),
-            Form::Clod(_, keys) | Form::Grid(_, keys) => keys.len(),
+            Form::Balls(_, keys) | Form::Grid(_, keys) => keys.len(),
         }
     }
 }
@@ -995,6 +1119,8 @@ impl Physics {
                 collider_cells: collider.cells(),
                 bounds: collider.bounds(),
                 fill: collider.fill,
+                feet: collider.feet.clone(),
+                solid: b.solid,
                 around: (IVec3::MAX, IVec3::MIN),
                 last: WaterForce::default(),
                 rest: b.rest,
@@ -1029,16 +1155,12 @@ impl Physics {
             return false;
         }
         let Some(h) = self.handles.get(&b.id) else { return true };
-        !(follows(h.revision) && !h.boxed || h.revision == b.revision || h.fill.structural && Self::shed_since(b, h.revision))
-    }
-
-    fn shed_since(b: &VoxelBody, was: u64) -> bool {
-        b.shed_bricks.as_ref().is_some_and(|(rev, _)| *rev == was && b.revision == rev + 1)
+        !(follows(h.revision) && !h.boxed || h.revision == b.revision || h.sheds(b))
     }
 
     /// A carve only removes material. An occupied collider cell can disappear
-    /// where something was taken out; nothing else changes unless the last
-    /// majority cell disappears and the thin-shape fallback takes over.
+    /// where something was taken out; nothing else changes unless what is left
+    /// of them no longer bears the body.
     fn patch_body(&mut self, b: &VoxelBody) -> bool {
         self.stir(b.id);
         let Some(h) = self.handles.get_mut(&b.id) else { return false };
@@ -1049,7 +1171,10 @@ impl Physics {
         let gone: Vec<_> = cut.iter().filter(|q| cells.has(**q) && !h.fill.holds(b, **q)).map(|q| (*q, false)).collect();
         cells.change(&gone);
         h.collider_cells -= gone.len();
-        if h.collider_cells == 0 {
+        if h.feet.0.iter().any(|foot| !cells.has(foot.0)) {
+            h.feet = Feet::of_whole(b.cells.places().filter(|&q| cells.has(q)));
+        }
+        if !h.feet.bear(b.mass.com) {
             return false;
         }
         rb.set_additional_mass_properties(MassProperties::with_inertia_matrix(b.mass.com * VOXEL_M, b.mass.mass_kg, b.mass.inertia), true);
@@ -1060,11 +1185,11 @@ impl Physics {
         true
     }
 
-    /// A piece that only lost leaves: its collider is wood already, so just
-    /// its weight changes, without waking it.
+    /// A piece that only lost leaves ([`Handle::sheds`]): just its weight
+    /// changes, without waking it.
     fn shed_body(&mut self, b: &VoxelBody) -> bool {
         let Some(h) = self.handles.get_mut(&b.id) else { return false };
-        if !h.fill.structural || !Self::shed_since(b, h.revision) {
+        if !h.sheds(b) {
             return false;
         }
         let rb = &mut self.pw.bodies[h.rb];
@@ -1174,7 +1299,7 @@ impl Physics {
                     ColliderBuilder::cuboid(half.x, half.y, half.z).translation((lo + hi) * 0.5)
                 })
                 .collect(),
-            Form::Clod(balls, _) => balls.iter().map(|&(at, r)| ColliderBuilder::ball(r).translation(at)).collect(),
+            Form::Balls(balls, _) => balls.iter().map(|&(at, r)| ColliderBuilder::ball(r).translation(at)).collect(),
             Form::Grid(shape, _) => vec![ColliderBuilder::new(shape.clone())],
         };
         for col in cols {
@@ -1847,38 +1972,44 @@ impl Physics {
         }
     }
 
-    /// Bodies whose centre of mass sank into solid ground. The terrain
-    /// collider mirrors only the exposed skin, and a thin chip can slip
-    /// through it: it would fall out of the world, or sink again at once.
-    /// Such a body comes up to the first open pcell above and is laid to
-    /// rest there; a touch or an edit wakes it as usual. Returns how many.
-    /// (Land that is not there has buried no one, nor does it end in the
-    /// open: a ball on a rope beside it went up to the hook at a stroke.)
-    pub fn surface_buried(&mut self, world: &World, bodies: &mut [VoxelBody]) -> u32 {
+    /// How many cells the centre of mass of `b` has to come up to be in the
+    /// open, if it sank into solid ground by more than contacts give
+    /// ([`SUNK_CELLS`]). (Land that is not there has buried no one, nor does
+    /// it end in the open: a ball on a rope beside it went up to the hook at a
+    /// stroke.)
+    pub(crate) fn sunk(&self, world: &World, b: &VoxelBody) -> Option<f32> {
+        if b.sleeping || !self.handles.contains_key(&b.id) {
+            return None;
+        }
         let solid = |q: IVec3| world.brick(q).map(stops_half);
+        let com = b.com_world();
+        let q = (com + Vec3::Y * SUNK_CELLS).floor().as_ivec3().div_euclid(IVec3::splat(RES));
+        if !self.mirrors(q * RES) || solid(q) != Some(true) {
+            return None;
+        }
+        let up = (1..64).find(|&k| solid(q + IVec3::Y * k) == Some(false))?;
+        // (it ends half a pcell into the open)
+        Some(((q.y + up) * RES) as f32 + 0.5 * RES as f32 - com.y)
+    }
+
+    /// The terrain collider mirrors only the exposed skin, and a thin chip can
+    /// slip through it: it would fall out of the world. What sank
+    /// (`sunk`) comes up to the first open pcell above and falls from
+    /// there. Returns how many did. (To put it to sleep there by hand leaves
+    /// it without contacts: the solver goes on moving what shares an island
+    /// with something awake, and it fell through the ground over and over.)
+    pub fn surface_buried(&mut self, world: &World, bodies: &mut [VoxelBody]) -> u32 {
         let mut lifted = 0;
         for b in bodies.iter_mut() {
-            if b.sleeping {
-                continue;
-            }
-            let Some(h) = self.handles.get(&b.id) else { continue };
-            let com = b.com_world();
-            let q = com.floor().as_ivec3().div_euclid(IVec3::splat(RES));
-            if !self.mirrors(q * RES) || solid(q) != Some(true) {
-                continue;
-            }
-            let Some(up) = (1..64).find(|&k| solid(q + IVec3::Y * k) == Some(false)) else { continue };
-            // the centre ends half a pcell into the open
-            b.pos.y += ((q.y + up) * RES) as f32 + 0.5 * RES as f32 - com.y;
+            let Some(up) = self.sunk(world, b) else { continue };
+            b.pos.y += up;
             b.prev_pos = b.pos;
             b.linvel = Vec3::ZERO;
             b.angvel = Vec3::ZERO;
-            b.sleeping = true;
-            let rb = &mut self.pw.bodies[h.rb];
-            rb.set_position(Pose::from_parts(b.pos * VOXEL_M, b.rot), false);
-            rb.set_linvel(Vec3::ZERO, false);
-            rb.set_angvel(Vec3::ZERO, false);
-            rb.sleep();
+            let rb = &mut self.pw.bodies[self.handles[&b.id].rb];
+            rb.set_position(Pose::from_parts(b.pos * VOXEL_M, b.rot), true);
+            rb.set_linvel(Vec3::ZERO, true);
+            rb.set_angvel(Vec3::ZERO, true);
             lifted += 1;
         }
         lifted
@@ -1958,6 +2089,85 @@ mod tests {
         t
     }
 
+    /// A bit of a twig with a great many leaves under it.
+    fn tufted() -> VoxelBody {
+        let twig = (0..12).map(|i| (IVec3::new(i, 38, 12), BARK_PINE));
+        let leaves = (0..38 * 24 * 24).map(|i| IVec3::new(i % 24, i / 576, i / 24 % 24)).filter(|c| (c.x * 7 + c.y * 5 + c.z * 3) % 29 == 0);
+        let cells: Vec<_> = twig.chain(leaves.map(|c| (c, LEAVES_PINE))).collect();
+        VoxelBody::from_world_cells(0, &cells)
+    }
+
+    /// Leaves have no corners to catch with, and a tuft that drops one now and
+    /// then is not another thing each time.
+    #[test]
+    fn a_tuft_collides_as_a_few_balls_and_keeps_them_as_it_sheds() {
+        let mut b = tufted();
+        b.pos = dmf(40.0, 10.0, 30.0);
+        let c = Collider::new(&b);
+        let Form::Balls(balls, _) = &c.form else { panic!("it has corners") };
+        assert!(!c.fill.structural && balls.len() <= TUFT_BALLS.1);
+        for &(at, r) in balls {
+            let (lo, hi) = ((at - r) / VOXEL_M, (at + r) / VOXEL_M);
+            assert!(lo.cmpgt(Vec3::splat(-3.0)).all() && hi.cmplt(b.dims.as_vec3() + 3.0).all(), "{lo} to {hi} is not where it is");
+        }
+        let mut sim = Sim::new(world());
+        let id = sim.spawn_body(b);
+        (0..120).for_each(|_| drop(sim.step()));
+        let made = sim.rigid.stats.body_rebuilds;
+        let mut shed = |one_in: i32| {
+            let b = sim.bodies.iter_mut().find(|b| b.id == id).expect("it is there");
+            let had = b.solid;
+            b.lose_leaves(|c| (c.x + c.y * 3 + c.z * 5).rem_euclid(one_in) == 0);
+            assert!(b.solid < had);
+            (0..30).for_each(|_| drop(sim.step()));
+            sim.rigid.stats.body_rebuilds - made
+        };
+        assert_eq!(shed(12), 0, "a twelfth of its leaves made it another thing");
+        assert_eq!(shed(2), 1, "it lies on leaves that it has no longer");
+    }
+
+    /// A sprig that is mostly leaves lies on them: with contacts for its few
+    /// cells of wood alone it sank into the ground, was brought up, and sank
+    /// again, for good.
+    #[test]
+    fn a_tuft_on_a_twig_comes_to_rest_on_its_leaves() {
+        for turn in [Quat::IDENTITY, Quat::from_rotation_x(3.0), Quat::from_rotation_z(1.2)] {
+            let mut sim = Sim::new(world());
+            let mut b = tufted();
+            b.pos = dmf(40.0, 10.0, 30.0);
+            b.rot = turn;
+            let id = sim.spawn_body(b);
+            for _ in 0..360 {
+                sim.step();
+            }
+            assert_eq!(sim.counters.bodies_surfaced, 0, "it sank into the ground");
+            let b = sim.bodies.iter().find(|b| b.id == id).expect("it is there");
+            assert!(b.sleeping, "it never came to rest: {} {}", b.linvel, b.angvel);
+        }
+    }
+
+    /// What slipped into the ground comes up once and stays there, whatever
+    /// else is going on.
+    #[test]
+    fn what_sank_into_the_ground_comes_up_for_good() {
+        let mut sim = Sim::new(world());
+        let chip = |at: IVec3| {
+            let mut b = VoxelBody::from_world_cells(0, &block(IVec3::new(6, 4, 9), STONE));
+            b.pos = at.as_vec3();
+            b
+        };
+        let other = sim.spawn_body(chip(dm(20, 200, 20)));
+        let sunk = sim.spawn_body(chip(dm(50, 3, 30)));
+        for _ in 0..90 {
+            sim.step();
+        }
+        let of = |id: u64| sim.bodies.iter().find(|b| b.id == id).expect("it is there");
+        assert!(!of(other).sleeping, "nothing else is going on any more");
+        assert_eq!(sim.counters.bodies_surfaced, 1);
+        let b = of(sunk);
+        assert!(b.com_world().y > dm(0, 4, 0).y as f32 && b.linvel.length() < 0.05, "{} {}", b.com_world(), b.linvel);
+    }
+
     #[test]
     fn a_simple_piece_collides_as_boxes_that_fit_its_cells() {
         let form = |cells: &mut dyn Iterator<Item = IVec3>| {
@@ -1968,7 +2178,7 @@ mod tests {
         let block = |lo: IVec3, hi: IVec3| (lo.z..hi.z).flat_map(move |z| (lo.y..hi.y).flat_map(move |y| (lo.x..hi.x).map(move |x| IVec3::new(x, y, z))));
         let boxes = |c: Collider| match c.form {
             Form::Boxes(b) => b,
-            Form::Clod(..) | Form::Grid(..) => panic!("no boxes"),
+            Form::Balls(..) | Form::Grid(..) => panic!("no boxes"),
         };
         // a board thinner than a pcell is as thin as it looks
         let (board, _) = form(&mut block(IVec3::ZERO, IVec3::new(50, 3, 21)));

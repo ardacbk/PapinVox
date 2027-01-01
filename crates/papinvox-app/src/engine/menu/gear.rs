@@ -77,13 +77,7 @@ impl Menu {
             if hot {
                 tool = t;
             }
-            if hot || active {
-                c.rect([x, y, 80, 64], if hot { TILE } else { DARK });
-                c.rect([x + 14, y + 63, 52, 1], if hot { GOLD } else { MINT });
-            }
-            if active {
-                c.glint(x + 8, y + 9, 2, MINT);
-            }
+            c.slot([x, y, 80, 64], active, hot, LEAF);
             if let Some(slot) = e.field.pins.iter().position(|&pin| pin == Some(t)) {
                 let key = fit(&binding_name(e, action::MATERIALS[slot]), 19, false);
                 c.right(x + 74, y + 6, &key, GOLD);
@@ -102,7 +96,7 @@ impl Menu {
                 },
             );
             if empty {
-                c.rect([x, y, 80, 64], fade(NIGHT, 0.46));
+                c.rect([x + 1, y + 1, 78, 62], fade(NIGHT, 0.46));
             }
         }
         c.rect([355, 56, 1, 192], LINE);
@@ -121,19 +115,9 @@ impl Menu {
         if tool == Tool::Stamp && e.clipboard.is_none() {
             description = "Copy a selection or load a saved plan first.";
         }
-        let mut line = String::new();
-        let mut y = 168;
-        for word in c.lang.text(description).split_whitespace() {
-            let next = if line.is_empty() { word.into() } else { format!("{line} {word}") };
-            if Ui::label_width(&next, false) > 151 {
-                c.centre(cx, y, &line, MUTED);
-                line = word.into();
-                y += 12;
-            } else {
-                line = next;
-            }
+        for (i, line) in wrap(c.lang.text(description), 151).iter().enumerate() {
+            c.centre(cx, 168 + 12 * i as i32, line, MUTED);
         }
-        c.centre(cx, y, &line, MUTED);
         for (i, (key, action)) in
             [(binding_name(e, action::DIG), primary), (binding_name(e, action::BUILD), secondary), ("Wheel".into(), wheel)].into_iter().enumerate()
         {
@@ -141,7 +125,7 @@ impl Menu {
                 continue;
             }
             let y = 205 + i as i32 * 17;
-            c.bold(372, y, 1, &fit(c.lang.text(&key), 69, true), MINT);
+            c.cap(372, y - 3, &key);
             c.right(514, y, action, PAPER);
         }
     }
@@ -165,19 +149,7 @@ impl Menu {
             if hot {
                 named = slot;
             }
-            c.rect(
-                b,
-                if hot {
-                    LINE
-                } else if picked {
-                    TILE
-                } else {
-                    DARK
-                },
-            );
-            if picked || hot {
-                c.rect([x, y + 32, 35, 2], if hot { MINT } else { GOLD });
-            }
+            c.slot(b, picked, hot, LEAF);
             if slot < BAR_SLOTS {
                 c.text(x + 3, y + 3, 1, &fit(&binding_name(e, action::MATERIALS[slot]), 18, false), if picked { GOLD } else { MUTED });
                 if e.field.pins[slot].is_some() {

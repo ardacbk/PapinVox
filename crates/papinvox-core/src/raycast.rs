@@ -566,23 +566,17 @@ enum Due<'a> {
     /// These bricks were changed.
     Cut(std::borrow::Cow<'a, [IVec3]>),
     /// These lost leaves, that keep no water out: what is dry stays so.
-    Shed(&'a [IVec3]),
+    Shed(std::borrow::Cow<'a, [IVec3]>),
     All,
 }
 
 /// The same where it was encoded before as `old`.
 fn due<'a>(old: Option<&BodyData>, b: &'a crate::body::VoxelBody) -> Due<'a> {
-    let next = |rev: u64| old.is_some_and(|d| d.revision == rev) && b.revision == rev + 1;
     if old.is_some_and(|d| d.revision == b.revision) {
         return Due::Nothing;
     }
-    if let Some(bricks) = old.and_then(|d| b.cut_since(d.revision)) {
-        return Due::Cut(bricks);
-    }
-    match &b.shed_bricks {
-        Some((rev, bricks)) if next(*rev) => Due::Shed(bricks),
-        _ => Due::All,
-    }
+    let shed = old.and_then(|d| b.shed_since(d.revision)).map(Due::Shed);
+    shed.or_else(|| old.and_then(|d| b.cut_since(d.revision)).map(Due::Cut)).unwrap_or(Due::All)
 }
 
 /// A body's bricks in their GPU form at one revision, see
@@ -1020,7 +1014,7 @@ impl GpuGrid {
                     d
                 }
                 (Due::Shed(bricks), Some(mut d)) => {
-                    self.patch_body(b, &mut d, bricks, &mut up);
+                    self.patch_body(b, &mut d, &bricks, &mut up);
                     d
                 }
                 (_, stale) => {
@@ -1029,9 +1023,13 @@ impl GpuGrid {
                     }
                     let mut d = self.encode_body(b, &mut up, pre.remove(&b.id));
                     // (it lost a little since its bricks were made)
-                    if let Due::Cut(bricks) = due(Some(&d), b) {
-                        self.patch_body(b, &mut d, &bricks, &mut up);
-                        d.dry = crate::hull::dry_cells(b);
+                    match due(Some(&d), b) {
+                        Due::Cut(bricks) => {
+                            self.patch_body(b, &mut d, &bricks, &mut up);
+                            d.dry = crate::hull::dry_cells(b);
+                        }
+                        Due::Shed(bricks) => self.patch_body(b, &mut d, &bricks, &mut up),
+                        Due::Nothing | Due::All => {}
                     }
                     d
                 }

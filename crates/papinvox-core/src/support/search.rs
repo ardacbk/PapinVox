@@ -3,19 +3,27 @@
 //! What is taken out of the land holds nothing up. So a search that looked at
 //! it goes on with the land as it was: what it finds loose there is loose
 //! all the same, less what was taken out of it by then ([`Prepared::follow`]),
-//! and what is loose only now is asked after by a search of its own. Only
-//! something put in where it looked may hold the part up. Then it starts over.
+//! and what is loose only now is asked after by a search of its own.
+//!
+//! What is put in meanwhile may hold up what it found, and then it starts over.
+//! But only if it reaches from there to something that stands
+//! ([`Search::is_propped`]). While a town falls to pieces rubble comes to lie
+//! somewhere at every tick, and a search that minded all of it would never
+//! come to an end: what was cut off would hang in the air for as long as that
+//! goes on. What only lies on a part is asked after when that has left
+//! ([`Past::lies_on`]).
 //!
 //! A blow to something that was found loose already asks nothing new: it falls
 //! anyway, less what the blow took and in as many pieces as that left. So that
 //! question waits until the part has left the land ([`Search::is_answered`]).
 
+use super::bricks::{grow, touching};
 use super::parts::{Prepared, Ready};
-use super::{carries, SupportJob};
-use crate::bits::{and, any, less, Bits, ALL};
+use super::{carries, flood, spill, CellSet, SupportJob, WAYS};
+use crate::bits::{and, any, less, meet, Bits, ALL};
 use crate::crew::Task;
 use crate::material::{blocks_ray, ids};
-use crate::world::{Swap, World, BRICK};
+use crate::world::{MaterialId, Swap, World, BRICK};
 use glam::IVec3;
 use std::sync::Arc;
 
@@ -33,13 +41,40 @@ pub(crate) struct Search {
 pub(crate) struct Past {
     pub land: Arc<World>,
     pub since: Vec<Swap>,
+    /// So many of the changes do not hold up what it found.
+    weighed: usize,
 }
 
-/// May what this put in hold something up? (What burns down does not, though
-/// embers count as solid.)
-fn props(r: &Swap) -> bool {
-    let turned = carries(r.new) && !carries(r.old) && !matches!(r.new, ids::EMBER | ids::CHAR);
-    blocks_ray(r.new) && (!blocks_ray(r.old) || turned)
+impl Past {
+    pub(crate) fn new(land: Arc<World>, since: Vec<Swap>) -> Self {
+        Self { land, since, weighed: 0 }
+    }
+
+    /// The cells that were put in since and are there now, and those that are
+    /// gone, as far as the materials go that `count`.
+    fn news(&self, count: impl Fn(MaterialId) -> bool) -> (CellSet, CellSet) {
+        let (mut put, mut gone) = (CellSet::default(), CellSet::default());
+        for s in &self.since {
+            let (to, from) = match (count(s.old), count(s.new)) {
+                // (wood that is embers by now is what it was)
+                (false, true) if blocks_ray(s.old) && matches!(s.new, ids::EMBER | ids::CHAR) => continue,
+                (false, true) => (&mut put, &mut gone),
+                (true, false) => (&mut gone, &mut put),
+                _ => continue,
+            };
+            to.add(s.brick, &s.cells);
+            from.take(s.brick, &s.cells);
+        }
+        (put, gone)
+    }
+
+    /// What was put in since and touches these cells, which are on their way
+    /// out of the land.
+    pub(crate) fn lies_on(&self, part: &CellSet) -> Vec<(IVec3, Bits)> {
+        let (put, _) = self.news(blocks_ray);
+        let touches = |(b, cells): (IVec3, Bits)| (b, and(&less(&cells, &part.of(b)), &touching(b, |b| part.of(b))));
+        put.sorted().into_iter().map(touches).filter(|(_, cells)| any(cells)).collect()
+    }
 }
 
 /// Does this change concern a search at all?
@@ -71,24 +106,64 @@ impl Search {
     }
 
     /// The last of the `changes` since it last looked at the `land`, those
-    /// after the first `known`, are news to it. `went_on`: it has looked at
-    /// more since it heard of the others.
-    fn heed(&mut self, land: Option<&Arc<World>>, changes: &[Swap], known: usize, went_on: bool) {
+    /// after the first `known`, are news to it.
+    fn heed(&mut self, land: Option<&Arc<World>>, changes: &[Swap], known: usize) {
         if self.job.units == 0 {
             return;
         }
         if let Some(past) = &mut self.past {
             past.since.extend(&changes[known..]);
         } else if changes[known..].iter().any(self.read()) {
-            let land = land.expect("it looked at some land").clone();
-            self.past = Some(Past { land, since: changes.to_vec() });
+            self.past = Some(Past::new(land.expect("it looked at some land").clone(), changes.to_vec()));
         }
-        // (it may have come only now to where something was put in before)
-        let read = self.read();
-        let news = |p: &Past| if went_on { 0 } else { p.since.len() - (changes.len() - known) };
-        if self.past.as_ref().is_some_and(|p| p.since[news(p)..].iter().any(|r| props(r) && read(r))) {
+        // (until it is through it is not known what there is to hold up)
+        if !self.job.done() {
+            return;
+        }
+        let news = self.past.as_ref().is_some_and(|p| p.since[p.weighed..].iter().any(|s| carries(s.new) && !carries(s.old)));
+        if news && self.is_propped() {
             self.start_over();
+        } else if let Some(past) = &mut self.past {
+            past.weighed = past.since.len();
         }
+    }
+
+    /// Does something that was put in since hold up what it found loose? Then
+    /// that is joined through it to something that carries and is not loose.
+    pub(super) fn is_propped(&self) -> bool {
+        let Some(past) = &self.past else { return false };
+        let (put, gone) = past.news(carries);
+        let loose = self.job.loose();
+        // (a part takes along what was put in where it was itself)
+        let new = |b: IVec3| less(&put.of(b), &loose.of(b));
+        let stands = |b: IVec3| less(&less(&past.land.brick(b).map_or(ALL, |brick| brick.bits_where(&carries)), &loose.of(b)), &gone.of(b));
+        let mut seen = CellSet::default();
+        let mut open: Vec<(IVec3, Bits)> = vec![];
+        for (b, _) in put.sorted() {
+            let first = and(&new(b), &touching(b, |b| less(&loose.of(b), &gone.of(b))));
+            if any(&first) {
+                let all = flood(&first, &new(b));
+                seen.add(b, &all);
+                open.push((b, all));
+            }
+        }
+        while let Some((b, cells)) = open.pop() {
+            let beside = WAYS.iter().enumerate().map(|(way, d)| (b + d, spill(&cells, way)));
+            for (n, over) in std::iter::once((b, grow(&cells))).chain(beside) {
+                if !any(&over) {
+                    continue;
+                }
+                if meet(&over, &stands(n)) {
+                    return true;
+                }
+                let more = less(&flood(&and(&over, &new(n)), &new(n)), &seen.of(n));
+                if any(&more) {
+                    seen.add(n, &more);
+                    open.push((n, more));
+                }
+            }
+        }
+        false
     }
 
     /// What an older search found has left the land. If this one looked at it
@@ -173,7 +248,7 @@ impl Flight {
             self.landed = h.wait();
         }
         for s in &mut self.landed {
-            s.heed(self.land.as_ref(), &self.changes, self.known, true);
+            s.heed(self.land.as_ref(), &self.changes, self.known);
         }
         self.known = self.changes.len();
     }
@@ -183,7 +258,7 @@ impl Flight {
         let known = self.changes.len();
         self.changes.extend(swaps);
         if self.changes.len() > known {
-            at_home.iter_mut().for_each(|s| s.heed(self.land.as_ref(), &self.changes, known, false));
+            at_home.iter_mut().for_each(|s| s.heed(self.land.as_ref(), &self.changes, known));
         }
     }
 

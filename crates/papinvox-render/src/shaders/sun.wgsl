@@ -206,11 +206,44 @@ fn map_sun(m: i32, p: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(lit, cascade_sun(m, c + 1, at, slope, level), edge);
 }
 
+// What the cloths keep the sun from (papinvox_render::cloth): they move, and
+// have small maps of their own, each just as large as the cloth is from there.
+struct ClothShade {
+    u: vec4<f32>, // the maps' axes (w: how many there are)
+    v: vec4<f32>, // (w: the patches that they are made of)
+    s: vec4<f32>, // towards the sun (w: those, and after them the ones in view)
+    frames: array<ClothShadeFrame, 16>,
+    depth: array<u32>, // how far it reaches towards the sun; 0: it is not there
+};
+@group(0) @binding(42) var<storage, read> cloth_shade: ClothShade;
+
+fn cloth_sun(p: vec3<f32>) -> f32 {
+    let n = u32(cloth_shade.u.w);
+    if (n == 0u) { return 1.0; }
+    let at = vec3<f32>(dot(p, cloth_shade.u.xyz), dot(p, cloth_shade.v.xyz), dot(p, cloth_shade.s.xyz));
+    var open = 1.0;
+    for (var i = 0u; i < n; i++) {
+        let f = cloth_shade.frames[i];
+        let q = (at.xy - f.lo.xy) / f.lo.z - 0.5;
+        let size = vec2<f32>(f.size.yz);
+        if (at.z > f.hi.z || any(q < vec2<f32>(0.0)) || any(q >= size - 1.0)) { continue; }
+        let k = vec2<u32>(q);
+        let limit = u32(max(at.z - f.lo.w + 2.2 * f.lo.z, 0.0) * CLOTH_DEPTH);
+        let row = f.size.x + k.x + k.y * f.size.y;
+        let over = vec4<u32>(cloth_shade.depth[row], cloth_shade.depth[row + 1u], cloth_shade.depth[row + f.size.y], cloth_shade.depth[row + f.size.y + 1u]);
+        let covers = select(vec4<f32>(0.0), vec4<f32>(1.0), over > vec4<u32>(limit + 1u));
+        let t = fract(q);
+        open *= 1.0 - f.hi.w * mix(mix(covers.x, covers.y, t.x), mix(covers.z, covers.w, t.x), t.y);
+    }
+    return open;
+}
+
 // The share of the sun that reaches a face of normal `n` through `p`.
 fn face_sun(p: vec3<f32>, n: vec3<f32>) -> f32 {
-    let lit = map_sun(SM.shown.x, p, n);
-    if (SM.shown.x == SM.shown.y) { return lit; }
-    return lit + SM.blend.x * (map_sun(SM.shown.y, p, n) - lit);
+    var lit = map_sun(SM.shown.x, p, n);
+    if (SM.shown.x != SM.shown.y) { lit += SM.blend.x * (map_sun(SM.shown.y, p, n) - lit); }
+    if (lit <= 0.0) { return lit; }
+    return lit * cloth_sun(p);
 }
 
 // ---------------------------------------------------------------------------

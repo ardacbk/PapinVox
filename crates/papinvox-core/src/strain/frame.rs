@@ -76,7 +76,7 @@ const SOLVE_FLOPS: u64 = 8;
 /// What a branch is asked by its own weight, at most: a tree grows as thick
 /// as it has to be, though a twig may show as a row of single cells. Thicker
 /// wood than this, m² (a limb of 12 cm), is as strong as it looks.
-const GROWN: f64 = 0.3;
+pub(super) const GROWN: f64 = 0.3;
 /// A tree puts on wood where it is strained, so that it breaks nowhere before
 /// a storm of so many m/s: that is what it grew up in.
 const STORM: f64 = 32.0;
@@ -85,7 +85,7 @@ const STORM: f64 = 32.0;
 /// broad-leaved trees the force grows with the speed to the power 1.3.)
 const FURLS: f64 = 9.0;
 const FURLED: f64 = 0.7;
-const BRANCH_M2: f64 = 0.0113;
+pub(super) const BRANCH_M2: f64 = 0.0113;
 
 /// Blocks worked with at most; past that, neighbours count as one.
 const MOST_BLOCKS: usize = 9_000;
@@ -340,6 +340,20 @@ impl Survey {
     pub fn fork(&self) -> Self {
         let (tiles, seams) = (self.tiles.clone(), self.seams.clone());
         Self { world: self.world.snapshot(), natural: self.natural.clone(), tiles, seams, seeds: self.seeds.clone(), shut: self.shut.clone() }
+    }
+
+    /// The same of the chunks that this box is in alone, `hi` not in it.
+    pub fn within(&self, lo: IVec3, hi: IVec3) -> Self {
+        let size = IVec3::splat(CHUNK);
+        let (lo, hi) = (lo.div_euclid(size), (hi - 1).div_euclid(size));
+        let all = (lo.z..=hi.z).flat_map(|z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))));
+        let (mut chunks, mut tiles, mut seams) = (vec![], Tiles::default(), Seams::default());
+        for c in all {
+            chunks.extend(self.world.shared_chunk(c).map(|ch| (c, ch.clone())));
+            tiles.extend(self.tiles.get(&c).map(|t| (c, t.clone())));
+            seams.extend((0..3).filter_map(|axis| Some(((c, axis), self.seams.get(&(c, axis))?.clone()))));
+        }
+        Self { world: World::of_chunks(vec![chunks]), natural: self.natural.clone(), tiles, seams, seeds: vec![], shut: self.shut.clone() }
     }
 
     fn tile(&mut self, c: IVec3, kinds: &Kinds) -> Option<Arc<Tile>> {

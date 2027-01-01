@@ -111,6 +111,35 @@ pub struct Joint {
     pub at: [Vec3; 2],
 }
 
+/// What becomes of an end that is tied to material.
+pub(crate) enum Tied {
+    Still,
+    /// It is tied to this now, that by this, and turns what directions it has
+    /// like so.
+    To(End, Vec3, Quat),
+    /// The material is gone.
+    Lost,
+}
+
+/// An `end` goes with the piece that has the material at `grip`, out of the
+/// land or off a body that was cut. It was `last` at that place. The land is
+/// looked at when it `changed`.
+pub(crate) fn tied(end: End, grip: Vec3, last: Vec3, world: &World, bodies: &[VoxelBody], changed: bool) -> Tied {
+    match end {
+        End::World(at) if changed && !world.holds(grip) => match bodies.iter().find(|b| b.holds(b.to_pattern(grip))) {
+            Some(b) => Tied::To(End::Body { id: b.id, at: b.to_pattern(at) }, b.to_pattern(grip), b.rot.inverse()),
+            None => Tied::Lost,
+        },
+        End::World(_) => Tied::Still,
+        End::Body { id, .. } if bodies.binary_search_by_key(&id, |b| b.id).is_ok_and(|i| bodies[i].holds(grip)) => Tied::Still,
+        // the part that has the material, where the end last was
+        End::Body { at, .. } => match bodies.iter().find(|b| b.holds(grip) && b.from_pattern(at).distance_squared(last) <= 9.0) {
+            Some(b) => Tied::To(End::Body { id: b.id, at }, grip, Quat::IDENTITY),
+            None => Tied::Lost,
+        },
+    }
+}
+
 /// Ball joints transmit resistance to a fixed support. Free assemblies
 /// have no support to transfer their linear momentum to.
 pub(crate) fn suspended(joints: &[Joint]) -> std::collections::BTreeSet<u64> {

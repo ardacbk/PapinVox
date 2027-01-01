@@ -6,7 +6,7 @@ use papinvox_core::{field, RES};
 
 fn key(e: &Engine, id: &str) -> String {
     let label = if e.input.pad { e.bindings.get(id).and_then(|a| a.pad).map(crate::bindings::pad_label).map(String::from) } else { None };
-    match label.unwrap_or_else(|| e.bindings.describe(id)).as_str() {
+    match label.unwrap_or_else(|| e.bindings.first(id)).as_str() {
         "Mouse Left" => "LMB".into(),
         "Mouse Right" => "RMB".into(),
         "Mouse Middle" => "MMB".into(),
@@ -88,46 +88,45 @@ impl Engine {
     }
 
     /// The tools at hand in a row at the bottom middle, their keys in the
-    /// corner; returns the top of the row. The build key opens the pack
-    /// (or the build catalogue) at the end of the row.
+    /// corner, and beside them the menus with the keys they open on;
+    /// returns the top of the row.
     fn hotbar(&self, c: &mut Canvas, sw: i32, sh: i32) -> i32 {
-        let count = self.field.pins.iter().rposition(Option::is_some).map_or(0, |i| i + 1) as i32;
-        if count == 0 {
+        let slots = self.field.slots();
+        if slots.is_empty() {
             return sh;
         }
-        let (size, gap) = (24, 2);
-        let menu = self.controls.pause_menu;
-        let extra = if menu { size / 2 + gap * 2 } else { 0 };
-        let width = count * (size + gap) - gap + extra;
+        let (size, gap) = (26, 2);
+        let handles = if self.controls.pause_menu { &self.menu.handles[..] } else { &[] };
+        let belt = slots.len() as i32 * (size + gap) - gap;
+        let width = belt + if handles.is_empty() { 0 } else { 8 + handles.len() as i32 * (size + gap) - gap };
         let x = sw / 2 - width / 2;
         let y = sh - size - 7;
-        c.rect([x - 3, y - 3, width + 6, size + 6], fade(INK, 0.55));
-        // a tool the build catalogue handed out is held in the Build slot
-        let held = if self.under_build(self.menu.tool) { Tool::Modules } else { self.menu.tool };
-        for (i, slot) in self.field.pins.iter().take(count as usize).enumerate() {
+        c.notched([x - 4, y - 4, belt + 8, size + 8], 2, fade(INK, 0.66));
+        for (i, slot) in slots.iter().enumerate() {
             let px = x + i as i32 * (size + gap);
-            let active = *slot == Some(held);
-            c.rect([px, y, size, size], fade(INK, if active { 0.95 } else { 0.78 }));
-            if active {
-                c.rect([px, y - 1, size, 1], GOLD);
-                c.rect([px, y + size, size, 2], GOLD);
-                c.rect([px - 1, y, 1, size], GOLD);
-                c.rect([px + size, y, 1, size], GOLD);
-            }
+            let active = *slot == Some(self.menu.tool);
+            c.slot([px, y, size, size], active, false, GOLD);
             if let Some(t) = slot {
-                // the slot shows what is in hand of its family
-                let shown = if active { self.menu.tool } else { *t };
-                c.item(px + (size - 16) / 2, y + (size - 16) / 2 + 1, 1, shown);
+                c.item(px + (size - 16) / 2, y + (size - 16) / 2 + 1, 1, *t);
             }
-            let [kx, ky, _, _] = c.bounds([px + 2, y + 2, 0, 0]);
-            c.ui.label(kx, ky, (c.unit * 0.65).round().max(1.), if active { GOLD } else { LIGHT }, &fit(&key(self, action::MATERIALS[i]), 12, false), false);
+            self.corner_key(c, px + 3, y + 3, action::MATERIALS[i], if active { GOLD } else { LIGHT });
         }
-        if menu {
-            let px = x + width - size / 2;
-            c.rect([px, y + 4, size / 2, size - 8], fade(GOLD, 0.92));
-            c.bold(px + 3, y + 9, 1, &fit(&key(self, action::CATALOGUE), size / 2 - 3, true), INK);
+        for (i, m) in handles.iter().enumerate() {
+            let px = x + belt + 8 + 4 + i as i32 * (size + gap);
+            c.raised([px, y + 2, size, size - 3], mix(rgb(0x123339), m.accent, 0.42));
+            c.item(px + (size - 16) / 2, y + 2, 1, m.icon);
+            let key = fit(&key(self, m.action), size - 4, true);
+            let w = Ui::label_width(&key, true) + 6;
+            c.notched([px + (size - w) / 2, y + size - 9, w, 11], 1, rgb(0x05161a));
+            c.bold(px + (size - w) / 2 + 3, y + size - 7, 1, &key, m.accent);
         }
         y - 6
+    }
+
+    /// The key of `id`, small, in the corner of a slot.
+    fn corner_key(&self, c: &mut Canvas, x: i32, y: i32, id: &str, ink: Color) {
+        let [x, y, _, _] = c.bounds([x, y, 0, 0]);
+        c.ui.label(x, y, (c.unit * 0.65).round().max(1.), ink, &fit(&key(self, id), 12, false), false);
     }
 
     /// The game's counters in a column at the bottom right, clear of the
@@ -199,11 +198,7 @@ impl Engine {
             let px = x + i as i32 * 26;
             let active = self.controls.selected == i;
             let py = y - if active { 3 } else { 0 };
-            c.rect([px, py, 25, 27], fade(INK, if active { 0.96 } else { 0.82 }));
-            if active {
-                c.rect([px, py + 25, 25, 3], GOLD);
-                c.rect([px, py, 25, 1], GOLD);
-            }
+            c.slot([px, py, 25, 27 + if active { 3 } else { 0 }], active, false, GOLD);
             if let Some(tool) = self.field.pins[i] {
                 c.item(px + 5, py + 6, 1, tool);
                 if active {
@@ -212,8 +207,7 @@ impl Engine {
             } else {
                 c.cube(px + 5, py + 6, 8, id);
             }
-            let [kx, ky, _, _] = c.bounds([px + 2, py + 2, 0, 0]);
-            c.ui.label(kx, ky, (c.unit * 0.65).round().max(1.), if active { GOLD } else { LIGHT }, &key(self, action::MATERIALS[i]), false);
+            self.corner_key(c, px + 3, py + 3, action::MATERIALS[i], if active { GOLD } else { LIGHT });
         }
     }
 
@@ -247,8 +241,8 @@ impl Engine {
             let w = Ui::label_width(&title, true) + 35;
             let x = sw / 2 - w / 2;
             let y = sh - 26;
-            c.rect([x, y, w, 22], fade(INK, 0.9));
-            c.icon(x + 3, y + 3, tool);
+            c.card([x, y, w, 22], GOLD);
+            c.icon(x + 4, y + 3, tool);
             c.bold(x + 24, y + 7, 1, &title, PAPER);
         }
         if !active || more || tool != Tool::Build {
@@ -284,9 +278,8 @@ impl Engine {
             for (i, (action, label)) in [(action::PACK, "Tools"), (action::INVENTORY, self.inventory_label())].into_iter().enumerate() {
                 let k = key(self, action);
                 let y = sh - 41 + i as i32 * 16;
-                c.rect([x, y, 82, 15], fade(INK, 0.79));
-                c.bold(x + 5, y + 4, 1, &fit(&k, 24, true), GOLD);
-                c.text(x + 33, y + 4, 1, label, PAPER);
+                let wide = c.cap(x, y, &k);
+                c.text(x + wide + 5, y + 3, 1, label, PAPER);
             }
         }
     }
@@ -297,7 +290,7 @@ impl Engine {
         };
         let speed = b.linvel.with_y(0.).length();
         let x = sw / 2 - 62;
-        c.rect([x, sh - 60, 124, 25], fade(INK, 0.9));
+        c.card([x, sh - 61, 124, 26], GOLD);
         c.item(x + 5, sh - 56, 1, Tool::Skiff);
         c.bold(x + 28, sh - 53, 1, "Skiff", PAPER);
         c.right(x + 115, sh - 53, &format!("{speed:.1} m/s"), MINT);
@@ -327,7 +320,7 @@ impl Engine {
         let clock = self.day.map_or_else(String::new, |d| format!("{:02}:{:02}", d.hour as u32 % 24, (d.hour.fract() * 60.) as u32));
         let coords = format!("{dir}   {:.0} {}    {:.0}  {:.0}  {:.0} m", deg, c.lang.text("deg"), p.x, p.y, p.z);
         let w = Ui::label_width(&coords, false).max(104) + 18;
-        c.rect([6, 6, w, STATUS_CARD_BOTTOM - 6], fade(INK, 0.88));
+        c.card([6, 6, w, STATUS_CARD_BOTTOM - 6], MINT);
         c.bold(13, 11, 1, mode, PAPER);
         c.right(1 + w, 11, &clock, GOLD);
         c.text(13, 25, 1, &coords, MINT);
@@ -353,36 +346,37 @@ impl Engine {
         if self.controls.carrying {
             keys.push((key(self, action::PICK_UP), "Pick up / drop"));
         }
-        c.rect([sw - 154, 6, 147, keys.len() as i32 * 13 + 9], fade(INK, 0.88));
+        c.card([sw - 160, 6, 153, keys.len() as i32 * 15 + 9], MINT);
         for (i, (k, action)) in keys.iter().enumerate() {
-            let y = 13 + i as i32 * 13;
-            c.bold(sw - 147, y, 1, k, GOLD);
-            c.right(sw - 16, y, action, PAPER);
+            let y = 12 + i as i32 * 15;
+            c.cap(sw - 153, y, k);
+            c.right(sw - 14, y + 3, action, PAPER);
         }
     }
 }
 
 impl Canvas<'_> {
+    /// Inputs as their keys and what they do, centred on `cx`.
     pub fn ribbon(&mut self, cx: i32, y: i32, items: &[(String, &str)]) {
-        let mut w = 6;
-        for (k, label) in items {
-            w += Ui::label_width(self.lang.text(k), true) + Ui::label_width(self.lang.text(label), false) + 20;
-        }
-        let mut x = cx - w / 2;
-        self.rect([x, y, w, 19], fade(INK, 0.88));
-        x += 10;
-        for (k, label) in items {
-            self.bold(x, y + 6, 1, k, GOLD);
-            x += Ui::label_width(self.lang.text(k), true) + 5;
-            self.text(x, y + 6, 1, label, PAPER);
-            x += Ui::label_width(self.lang.text(label), false) + 15;
-        }
+        let w = self.caps_width(items);
+        self.notched([cx - w / 2 - 7, y, w + 14, 19], 2, fade(INK, 0.84));
+        self.caps(cx - w / 2, y + 3, items, PAPER);
     }
 
     pub fn note(&mut self, cx: i32, y: i32, s: &str, color: Color) {
         let w = Ui::label_width(self.lang.text(s), false);
-        self.rect([cx - w / 2 - 6, y, w + 12, 16], fade(INK, 0.86));
+        self.notched([cx - w / 2 - 7, y, w + 14, 16], 2, fade(INK, 0.86));
         self.text(cx - w / 2, y + 4, 1, s, color);
+    }
+
+    /// A dark card with an edge of `accent` down its left side: what is in
+    /// hand, what is measured.
+    pub fn card(&mut self, [x, y, w, h]: [i32; 4], accent: Color) {
+        self.notched([x + 1, y + 2, w, h], 2, fade(rgb(0x020c0f), 0.35));
+        self.notched([x, y, w, h], 2, mix(rgb(0x1d3c41), accent, 0.20));
+        self.notched([x + 1, y + 1, w - 2, h - 2], 1, rgb(0x0b242b));
+        self.rect([x + 2, y + 1, w - 4, 1], mix(rgb(0x1d3c41), accent, 0.35));
+        self.rect([x, y + 2, 2, h - 4], accent);
     }
 }
 
@@ -534,49 +528,26 @@ impl Engine {
 }
 
 impl Menu {
-    pub(super) fn quick_drawer(&mut self, ui: &mut Ui, e: &Engine) {
-        let (w, h) = (ui.size.0 as f32, ui.size.1 as f32);
-        let scale = (h / 320.).min(w / 276.);
-        let unit = if scale >= 1. { scale.floor().min(4.) } else { scale.max(0.1) };
-        let mut c = Canvas { ui, lang: e.language(), x: w - 264. * unit, y: ((h - 300. * unit) * 0.5).round(), unit };
-        c.rect([-3, 5, 3, 294], fade(INK, 0.4));
-        c.rect([0, 0, 264, 300], fade(NIGHT, 0.965));
-        c.rect([0, 10, 3, 16], GOLD);
-        c.bold(12, 10, 2, "Tools", PAPER);
-        let close = self.register(&c, [209, 4, 50, 26], Action::Resume);
-        c.right(250, 14, "B  /  Esc", if close { LIGHT } else { GOLD });
-        c.rect([12, 34, 240, 1], LINE);
-        c.rect([131, 43, 1, 224], LINE);
+    pub(super) fn quick_drawer(&mut self, c: &mut Canvas, e: &Engine) {
         let tools = FIELD.iter().copied().chain([Tool::Glow, Tool::Lantern, Tool::Modules]).chain(WORKSHOP.iter().copied());
+        let (x0, y0) = Dock::Right.at();
         for (i, t) in tools.filter(|&t| e.offers(t)).enumerate() {
-            let x = 5 + 127 * (i / 10) as i32;
-            let y = 40 + 23 * (i % 10) as i32;
-            let hot = self.register(&c, [x, y, 124, 23], Action::Equip(t));
+            let (x, y) = (x0 + 107 * (i % 2) as i32, y0 + 22 * (i / 2) as i32);
+            let b = [x, y, 105, 21];
+            let hot = self.register(c, b, Action::Equip(t));
             let active = self.tool == t;
-            if hot || active {
-                c.rect([x, y, 124, 23], if hot { TILE } else { DARK });
-                c.rect([x, y + 3, 2, 17], if hot { GOLD } else { MINT });
-            }
-            c.item(x + 5, y + 3, 1, t);
-            c.text(
-                x + 25,
-                y + 8,
-                1,
-                &fit(c.lang.text(t.label()), 82, false),
-                if hot {
-                    GOLD
-                } else if active {
-                    MINT
-                } else {
-                    PAPER
-                },
-            );
+            c.slot(b, active, hot, LEAF);
+            c.item(x + 3, y + 2, 1, t);
+            c.text(x + 23, y + 7, 1, &fit(c.lang.text(t.label()), 68, false), if active || hot { LIGHT } else { PAPER });
             if let Some(slot) = e.field.pins.iter().position(|&pin| pin == Some(t)) {
-                c.right(x + 119, y + 8, &fit(&key(e, action::MATERIALS[slot]), 12, false), GOLD);
+                c.right(x + 101, y + 7, &fit(&key(e, action::MATERIALS[slot]), 12, false), GOLD);
             }
         }
-        c.rect([12, 274, 240, 1], LINE);
-        c.text(12, 284, 1, "Click to equip", PAPER);
-        c.right(251, 284, "1-9 to pin", GOLD);
+    }
+
+    /// Keep what the menus say of themselves for the tool row.
+    pub(in crate::engine) fn show_handles(&mut self, menus: impl Iterator<Item = MenuInfo>) {
+        self.handles.clear();
+        self.handles.extend(menus.filter(|m| m.handle));
     }
 }

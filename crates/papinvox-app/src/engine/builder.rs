@@ -51,9 +51,9 @@ pub trait BuildTool: Any + Send {
         false
     }
     fn hud(&self, _engine: &Engine, _canvas: &mut BuildCanvas, _width: i32, _height: i32, _hint: bool) {}
-    /// Title of the tool's own pause page, its catalogue, or None for none.
-    /// With a page, the build key opens it (the tools drawer otherwise).
-    fn menu_title(&self) -> Option<&str> {
+    /// The tool's own menu, its catalogue, if it has one
+    /// ([`action::CATALOGUE`] otherwise opens the tools drawer).
+    fn menu(&self) -> Option<MenuInfo> {
         None
     }
     /// Draw the catalogue page; its buttons come back to [`BuildTool::menu_button`].
@@ -209,10 +209,10 @@ impl Engine {
             (false, true) => _ = self.redo_last(),
         }
     }
-    /// Open the build tool's catalogue page (see [`BuildTool::menu_title`]).
+    /// Open the build tool's catalogue page (see [`BuildTool::menu`]).
     /// Returns false when the tool has none.
     pub fn open_build_menu(&mut self) -> bool {
-        if self.builder.as_ref().and_then(|b| b.menu_title()).is_none() {
+        if self.builder.as_ref().and_then(|b| b.menu()).is_none() {
             return false;
         }
         self.open_menu(menu::Page::Build);

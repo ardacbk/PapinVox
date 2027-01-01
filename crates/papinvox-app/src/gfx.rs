@@ -465,6 +465,7 @@ impl Gfx {
 
         let pushers = engine.grass_pushers(engine.settings.time);
         r.set_grass_pushers(&pushers);
+        r.set_cloths(engine.sim.cloths.iter(), engine.camera.pos, engine.cloths_between(alpha), engine.settings.dt);
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
         engine.settings.under_water = engine.sim.world.water_over(engine.camera.pos);
         r.render_frame(

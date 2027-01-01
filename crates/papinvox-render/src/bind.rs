@@ -33,7 +33,7 @@ fn kind(number: u32, compute: bool) -> BindingType {
         LOOK_SAMPLER => BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         EFFECTS_DEPTH => BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: D2, multisampled: false },
         PROBED | PARTICLES | DRAW_ARGS | ALIVE | GRASS | GRASS_TILES | GRASS_SHOWN | SKY_SAMPLES | RELIEF_CACHE | HITS | DAYLIGHT | LENT | SURFACES | PANES
-        | WANTED => storage(!compute),
+        | WANTED | CLOTH_CUBES | CLOTH_SHADE_OUT => storage(!compute),
         _ => storage(true),
     }
 }
@@ -80,6 +80,7 @@ pub(crate) const DAYLIGHT: u32 = 38;
 pub(crate) const LENT: u32 = 39;
 pub(crate) const SURFACES: u32 = 40;
 pub(crate) const SUN_TILES: u32 = 41;
+pub(crate) const CLOTH_SHADE: u32 = 42;
 pub(crate) const CURRENTS: u32 = 43;
 pub(crate) const PANES: u32 = 44;
 pub(crate) const HALF_OUT: u32 = 45;
@@ -91,6 +92,11 @@ pub(crate) const GRASS_SHOWN: u32 = 50;
 pub(crate) const CLOUD_SHADE: u32 = 51;
 pub(crate) const CLOUD_SHADE_OUT: u32 = 52;
 pub(crate) const WANTED: u32 = 53;
+pub(crate) const CLOTH_SHADE_OUT: u32 = 54;
+pub(crate) const CLOTH_KNOTS: u32 = 55;
+pub(crate) const CLOTHS: u32 = 56;
+pub(crate) const CLOTH_PATCHES: u32 = 57;
+pub(crate) const CLOTH_CUBES: u32 = 58;
 
 /// The numbers one pass uses, and their layout.
 pub(crate) struct Slots {

@@ -4,6 +4,80 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## 0.7.0 (2027-01-02)
+
+### Added
+
+- Cloth: curtains, flags, washing on a line and awnings, made of voxels
+  (`cloth.rs`, `Engine::hang_cloth`, `pick_cloth`, `cut_cloth`). They sway in
+  the wind and as somebody walks through them, go with the pole they hang on
+  and lie over what is there once nothing holds them. Ten cost 0.6 ms of a tick.
+  Each of their cells is there by itself: `Command::Cut` and blasts take cells
+  out, one sees through the hole, and what is cut off comes down as a cloth of
+  its own.
+- The limbs of a tree that comes down break where the ground asks too much of
+  them, and its twigs snap in the ground.
+- Its leaves come off like leaves: they drift down in the wind, land where they
+  are seen to, cover the ground and float on water as cells of the world
+  (`leaves.rs`). Before, they vanished within two and a half seconds. The crash
+  shakes some of them off and the rest wilt on the twigs for minutes.
+- A game can have several menus, each with a key, a place on the screen and a
+  colour of its own: `Game::menus`, `MenuInfo`, `Dock`, `MenuPanel::room`,
+  `folder`, `slot`, `cap`, `keys` and `lines`.
+- `Bindings::add_keys` gives an action two keys, `Bindings::first` names the one
+  to show.
+
+### Changed
+
+- The pause menu only holds the saves, the settings, the controls and the way
+  out. Tools and materials are in a drawer beside the world on Tab, and what a
+  tool builds is on a workbench of its own.
+- The head-up display, the tool row, the messages and all pages are drawn anew.
+  The font has capitals with marks.
+- `Game::menu_title` and `BuildTool::menu_title` are gone: return a `MenuInfo`
+  from `Game::menus` and `BuildTool::menu`. `Game::menu_page` and `menu_input`
+  take the action of the menu. `Engine::game_page` tells which one is open,
+  `open_game_page` takes its action, and `Engine::under_build` is gone.
+- Saves are of format 26. Those from format 21 on are still read.
+
+### Fixed
+
+- A body collides as something that reaches down to its centre of mass,
+  whichever way it lies. A sprig stood on its bit of wood alone, above the
+  middle of its leaves: it sank into the ground, was brought up and sank again
+  for good. A pine that had lost its leaves on one side rolled on without end.
+- A felled tree lies on its crown until it has come to rest. The crushed crown
+  held it up for four seconds only: then the trunk fell once more and rocked on
+  its limbs for as long again.
+- A floor no longer breaks because something light was fixed to a column below
+  it. To the solver a floor on six columns is as well off on four of them, and
+  for some ticks after it woke up it was; the others were taken for not being
+  there, and it broke over the gap (3 houses of 24 that had three boxes of 3 kg
+  hung up). Whatever a body touches can bear it now.
+- What an earthquake cuts off a building comes down about a second later. It hung
+  in the air for up to 17 s, for as long as rubble came down near it: whatever
+  was put in where the search for loose parts had looked made it start over.
+- A heavy piece is asked first whether it bears a blow. It waited its turn behind
+  hundreds of single bricks, 36 t of a house for eight seconds, until the blow
+  was forgotten.
+- A piece that is squeezed is no longer taken for one that has borne a blow. How
+  hard it was hit was the sum of all that pressed on it, 85 times its weight for
+  one that lay still, and every true blow after that seemed mild.
+- What is brought up out of the ground keeps its contacts. It was put to sleep
+  by hand, which the solver does not honour beside anything awake, and fell
+  through the ground every few ticks.
+- A tree that loses leaves, twigs and limbs has the bricks that changed patched,
+  however often that happens between two looks at it. Its collider, its picture
+  and the water's hull were made anew at every tick: a large lime took 18 ms of a
+  tick on its way down and takes 6.
+- What breaks off something large is looked through by itself. Every limb took
+  all that was known of its tree along and went through it: 10 to 30 ms for what
+  was to be there in 3, and the simulation fell 0.8 s behind within two seconds
+  of a large lime coming down. It takes 1 to 5 ms now and nothing waits for it.
+- A tuft of leaves collides as a few balls. A hundred sprigs as boxes, each with
+  all of its corners in among the others, took the solver 7 to 9 ms of a tick
+  and take it 4 to 5.
+
 ## 0.6.1 (2026-12-30)
 
 ### Fixed

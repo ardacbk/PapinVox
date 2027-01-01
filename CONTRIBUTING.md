@@ -94,15 +94,16 @@ compares digests bit for bit. In `papinvox-core`:
 - every input reaches the simulation as a timed `Command`, so that it is
   recorded in replays and saves.
 
-**Versions.** There is one save format and one set of rules. A save of
-another version is refused with a message, never read halfway:
+**Versions.** There is one set of rules. A save that cannot be read is
+refused with a message, never read halfway:
 
 - the material catalog only grows: never change or reuse an id, add new
   materials at the end and raise `CATALOG_VERSION`;
 - a change to what the generator builds raises `GENERATOR_VERSION`
   (old saves of that world are then refused with a clear message);
-- a change to the save layout raises `FORMAT_VERSION`. Do not keep the old
-  reader, and do not switch behaviour on a version.
+- a change to the save layout raises `FORMAT_VERSION`. Saves from
+  `OLDEST_FORMAT` on are read: what an older one lacks gets its value where
+  it is read, and nothing else switches on a version.
 
 **Sizes.** A cell is 1.25 cm (`papinvox_core::VOXEL_M`), eight to a decimetre
 (`RES`). Physics and water work on a 10 cm grid. Write a size as a length

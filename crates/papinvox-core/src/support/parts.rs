@@ -43,7 +43,10 @@ pub(crate) struct Part {
 pub(crate) fn set_off(body: &mut VoxelBody) {
     let Some(s) = body.stance() else { return };
     (body.angvel, body.linvel) = body.tip(&s, s.lean);
-    body.fall = Some(crate::fall::Fall { dir: s.lean, foot: s.foot, stump: body.to_world(s.foot).y, since: 0, down: 0, shed: 0 });
+    body.fall =
+        Some(crate::fall::Fall { dir: s.lean, foot: s.foot, stump: body.to_world(s.foot).y, since: 0, down: 0, shed: 0, felt: crate::fall::Fall::STANDS });
+    // (here nobody waits for it: it is asked for as soon as a limb breaks)
+    body.cells.know_wood();
 }
 
 impl Prepared {
@@ -108,7 +111,7 @@ impl Prepared {
             let parts = p.body.into_parts_round(&p.lost, motion, &mut id, crate::RES);
             let alone = parts.len() == 1;
             for mut body in parts {
-                if crumbles(body.solid, body.solid_cells().map(|c| c.1)) {
+                if crate::sim::goes_to_crumbs(&body) {
                     let at = body.pos.round().as_ivec3();
                     self.crumbs.push(body.solid_cells().map(|(c, m)| (at + c, m)).collect());
                     continue;

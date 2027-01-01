@@ -94,15 +94,15 @@ fn face(ch: char) -> (u8, [u8; 8]) {
         '"' => (3,[5,5,0,0,0,0,0,0]),
         ' ' => (2,[0;8]),
         'ü' => (4,[9,0,9,9,9,9,7,0]),
-        'Ü' => (5,[10,17,17,17,17,17,14,0]),
+        'Ü' => face('U'),
         'ö' => (4,[9,0,6,9,9,9,6,0]),
-        'Ö' => (5,[17,14,17,17,17,17,14,0]),
+        'Ö' => face('O'),
         'ş' => (4,[0,0,7,8,6,1,14,4]),
         'Ş' => (5,[15,16,16,14,1,1,30,4]),
         'ğ' => (4,[9,6,7,9,9,7,1,14]),
-        'Ğ' => (5,[17,14,15,16,23,17,15,0]),
+        'Ğ' => face('G'),
         'ı' => (1,[0,0,1,1,1,1,1,0]),
-        'İ' => (3,[2,0,7,2,2,2,7,0]),
+        'İ' => face('I'),
         'ç' => (4,[0,0,7,8,8,8,7,2]),
         'Ç' => (5,[15,16,16,16,16,16,15,4]),
         'â' => (4,[6,9,14,1,7,9,7,0]),
@@ -124,6 +124,17 @@ fn face(ch: char) -> (u8, [u8; 8]) {
         '°' => (3,[2,5,2,0,0,0,0,0]),
         '⌀' => (5,[1,14,19,21,25,14,16,0]),
         _ => (5,[14,17,1,2,4,0,4,0]),
+    }
+}
+
+/// What a capital carries over its seven rows, as column, row above the top
+/// and width: squeezed into them it would pass for a small letter.
+fn marks(ch: char) -> &'static [(u8, u8, u8)] {
+    match ch {
+        'İ' => &[(1, 2, 1)],
+        'Ö' | 'Ü' => &[(1, 2, 1), (3, 2, 1)],
+        'Ğ' => &[(1, 3, 1), (2, 2, 1), (3, 3, 1)],
+        _ => &[],
     }
 }
 
@@ -165,6 +176,10 @@ impl Ui {
         for ch in text.chars() {
             if ch != ' ' {
                 self.quads.push(Quad { rect: [(x + dx).round(), y.round(), size * 8.0, size * 8.0], color, glyph: glyph_index(ch) + bank, _pad: [0; 3] });
+            }
+            for &(column, above, wide) in marks(ch) {
+                let rect = [(x + dx).round() + f32::from(column) * size, y.round() - f32::from(above) * size, f32::from(wide + u8::from(bold)) * size, size];
+                self.quads.push(Quad { rect, color, glyph: super::SOLID, _pad: [0; 3] });
             }
             dx += (face(ch).0 + 1 + u8::from(bold)) as f32 * size;
         }

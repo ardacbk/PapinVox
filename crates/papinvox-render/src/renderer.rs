@@ -36,6 +36,7 @@ pub struct Renderer {
     /// Particles (GPU-simulated).
     pub effects: effects::Effects,
     pub grass: grass::Grass,
+    pub(crate) cloths: cloth::Cloths,
     /// Effects time for [`Renderer::simulate_effects`].
     pub(crate) fx_clock: f32,
     pub(crate) ripples: Ripples,
@@ -73,6 +74,7 @@ pub(crate) struct Groups {
     pub(crate) reflect: ReflectGroups,
     pub(crate) effects: [wgpu::BindGroup; 2],
     pub(crate) grass: [wgpu::BindGroup; 2],
+    pub(crate) cloths: [wgpu::BindGroup; 3],
     pub(crate) finish: Option<wgpu::BindGroup>,
     pub(crate) dive: [wgpu::BindGroup; 2],
     pub(crate) blueprint: wgpu::BindGroup,
@@ -149,11 +151,15 @@ impl Renderer {
         let wgsl =
             |label, src: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
         // (what is compiled for the first time takes the driver seconds)
-        let (trace, (effects, grass), blueprint, sun, clouds) = std::thread::scope(|s| {
+        let (trace, (effects, grass, cloths), blueprint, sun, clouds) = std::thread::scope(|s| {
             let moved = s.spawn(|| {
-                let module = wgsl("effects and grass", &grass::source(&trace_source(&recipes)));
+                let module = wgsl("effects, grass and cloth", &grass::source(&trace_source(&recipes)));
                 let draw = wgsl("effects draw", PARTICLES_WGSL);
-                (effects::Effects::new(device, &module, &draw, kept), grass::Grass::new(device, &module, &draw, kept))
+                std::thread::scope(|s| {
+                    let cloths = s.spawn(|| cloth::Cloths::new(device, &module, &draw, kept));
+                    let (effects, grass) = (effects::Effects::new(device, &module, &draw, kept), grass::Grass::new(device, &module, &draw, kept));
+                    (effects, grass, cloths.join().expect("pipelines"))
+                })
             });
             let blueprint = s.spawn(|| blueprint::BlueprintPass::new(device, surface_format, &module, kept));
             let sun = s.spawn(|| Sun::new(device, &module, kept));
@@ -204,6 +210,7 @@ impl Renderer {
             flames,
             effects,
             grass,
+            cloths,
             fx_clock: 0.0,
             ripples,
             currents: Currents::new(device),
@@ -279,6 +286,7 @@ impl Renderer {
                 (PANES, &screen.panes),
                 (DAYLIGHT, &self.daylight.buf),
                 (SURFACES, &self.surfaces.buf),
+                (CLOTH_SHADE, &self.cloths.shades),
             ])
             .views([
                 (HDR_OUT, &screen.hdr_view),
@@ -301,6 +309,7 @@ impl Renderer {
             reflect: self.reflect.groups(device, &bound),
             effects: self.effects.groups(device, &bound),
             grass: self.grass.groups(device, &bound),
+            cloths: self.cloths.groups(device, &bound),
             finish: self.finish.as_ref().map(|f| f.group(device, &bound)),
             dive: self.dive.groups(device, &bound),
             blueprint: self.blueprint.group(device, &bound),
@@ -544,6 +553,13 @@ impl Renderer {
     pub fn set_grass_pushers(&mut self, pushers: &[glam::Vec4]) {
         let o = self.grid_origin_cells.as_vec3();
         self.grass.set_pushers(pushers.iter().map(|p| [p.x - o.x, p.y - o.y, p.z - o.z, p.w]));
+    }
+
+    /// The cloths to draw, as they are `alpha` of the way from the tick before
+    /// to the last one; `eye` in global cells, and the time `dt` that a frame
+    /// takes.
+    pub fn set_cloths<'a>(&mut self, cloths: impl Iterator<Item = &'a papinvox_core::cloth::Cloth>, eye: Vec3, alpha: f32, dt: f32) {
+        self.cloths.set(cloths, eye, self.grid_origin_cells, alpha, dt / papinvox_core::sim::DT as f32);
     }
 
     /// The air that carries dust, leaves and sparks: the mean wind (m/s) and

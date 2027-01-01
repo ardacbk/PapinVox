@@ -129,7 +129,12 @@ arrives first. Then a tick runs, in order:
    The land goes on changing while a search runs (`support/search.rs`).
    What is taken out holds nothing up, so a search that looked at it goes on
    with the land as it was, and a search of its own asks what the new cut
-   left loose. Only something put in where it looked makes it start over.
+   left loose. What is put in makes it start over only if it could matter: if
+   it carries, touches the part that is loose so far and reaches from there to
+   something that stands. What merely lies on that part does not hold it up;
+   it is asked after once the part has left. Rubble and leaves come down beside
+   a house in an earthquake at every tick, and what was cut off its foot would
+   hang in the air for as long as they do.
    One whose cut lies in a part that is on its way out already is answered:
    it waits for that part and is through with it.
    `Sim::breaks` names the axe strokes that cut through what they met, and
@@ -347,7 +352,9 @@ accelerating along x, y and z, for the wind on its skin from each side
 snow and bodies on it. A tick only adds those answers up, each times how much
 of it there is just then. A bound over whole structures and then a short list
 of the faces nearest their limit keep that to a fraction of the faces. What a
-structure answers to a quake is that of a swing of its own period.
+structure answers to a quake is that of a swing of its own period. Snow and
+leaves that come down are no part of what stands there: what they fell on is
+surveyed for them every two and a half seconds and not at once.
 
 A frame put up at once shows strains in every corner that no wall has which
 went up course by course, because mortar creeps and hands on what is too much
@@ -406,8 +413,10 @@ What has come loose is not one hard lump either (`strain/loose.rs`). A body of
 more than a metre and 150 kg has a frame of the same lumps and faces, kept as
 long as it moves. How it sped up in a tick is known from the solver, so every
 lump of it pushes with its own inertia, and it is held where it touches
-something. Where a face is asked for more than it stands the body
-cracks there, on through what is left until nothing more is asked too much. A
+something, whether or not the solver has that push just now: of six columns
+under a floor it may well use four, and which of them bear is found from how
+the floor gives (`forces`). Where a face is asked for more than it stands the
+body cracks there, on through what is left until nothing more is asked too much. A
 brick house that is set down gently stays whole. One that falls on its side
 from half a metre goes into some three hundred pieces. A joint holds a body
 too, at the cells it is tied to: a cord along its line, any other in every
@@ -415,6 +424,11 @@ direction. What hangs from the body by joints and touches nothing else is a
 load instead (`contacts.rs`, `ties`): what it weighs and what it takes to speed
 it up pull and turn at the joints it hangs by. The solver's own impulses are
 not asked, because it mixes the directions of a joint while it solves them.
+There are more of them in a quake than can be asked in a tick. They come in the
+order of what they weigh times how long they have waited, so that a house goes
+before its bricks and no brick waits for good. One that has borne a blow is not
+asked about a milder one. How hard a blow was is how much it stopped the body;
+what presses on a piece that lies still in a heap is none.
 
 **What nature does.** `nature.rs` knows how strong the wind blows and how the
 ground shakes at a place and a tick, from the events it was given
@@ -497,7 +511,15 @@ open uplands and stone on steep faces.
 
 The woody skeleton of a mixed body makes its contacts.
 Leaves still contribute to rendering, edits, mass and buoyancy. Isolated
-foliage has its own collider. The window loop polls `Sim::waits_for` before each
+foliage has its own collider. Whichever way a body lies, what it collides as has
+to reach as far down as its centre of mass, or that sinks into the ground before
+anything of the body stands on it (`physics.rs`, `Feet`). So thinner wood counts
+where the trunk alone does not do, and a sprig that is mostly leaves lies on
+them: it collides as a few balls, like a clod of earth, for leaves give way
+before they catch, and keeps those while it sheds. What was taken out of a body is kept for its last few revisions
+(`body.rs`, `Past`): a tree that loses limbs and leaves in the same tick has the
+bricks that changed patched in its collider, its picture and the water's hull.
+The window loop polls `Sim::waits_for` before each
 half of a tick, so the camera goes on while it would have to wait for other threads.
 The headless runner still blocks at the same publication tick.
 
@@ -744,6 +766,30 @@ object still contributes to the view.
 foliage, then hands the source colour and wind velocity to the particle
 system. Leaves flutter, shrink near the end of their lifetime and disappear
 on contact with terrain or water. They use the visual effects budget.
+
+Those of a tree that comes down are more than an effect (`leaves.rs`). The crash
+shakes some of them off, the others wilt on the twigs for minutes. A leaf on its
+way is where it came off, where it lands and when, all known as soon as it lets
+go: it costs the simulation nothing while it falls, a save keeps it, and the
+GPU brings it to the very place where its cells become part of the land. It
+looks again when it gets there and falls on if the ground has gone. They have a
+ring of particles of their own, so that rain does not push them out.
+
+**Cloth.** A cloth (`papinvox-core/src/cloth.rs`) is a net of knots 10 cm apart,
+and 8 by 8 cells go with each of them, a bit for each. The cells are what there
+is of it: the sight, the axe and a blast meet them, a mesh that has lost its own
+catches no wind, and a thread holds as much as there are cells on it.
+`Command::Cut` takes those out that are within a radius of a line (`Cut`); what
+no cell joins any more goes on as a cloth of its own, and less than 24 of them
+fly off as scraps (`Sim::scraps`). The knots are moved four steps a tick. The
+air goes at every mesh the harder the more it stands across the wind, threads
+keep their length, and what walks or falls into it pushes it aside. They are
+worked out side by side on all threads, and one that lies on the ground rests:
+ten of them take 0.6 ms of a tick. `papinvox-render/src/cloth.rs` hands the GPU
+the knots and the cells in view, and `cloth.wgsl` makes an upright cube of each,
+on a smooth surface through the knots. That surface lies in the layers of cells
+of the land, so that a fold goes down in steps. Far off, where a cube would be
+less than a pixel, one stands for 4, 16 or 64 cells.
 
 **Light from glowing cells.** A material with `light` set is a light source.
 `GpuGrid` keeps one `BrickLight` per brick that holds glowing cells (centre,

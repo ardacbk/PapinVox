@@ -34,8 +34,9 @@ fn pump_outlet_handles_every_floor_alignment_and_stops_at_a_thin_lid() {
     }
 }
 
-/// When the last majority collider voxel disappears, a large thin piece
-/// switches to all its occupied 10 cm cells. Later cuts patch that shape.
+/// A large thin piece with a block in the middle that could bear it collides
+/// as that. When the last of it disappears, it switches to all its occupied
+/// 10 cm cells. Later cuts patch that shape.
 #[test]
 fn large_carves_match_fresh_colliders_and_checkpoint_mass() {
     use papinvox_core::body::VoxelBody;
@@ -45,13 +46,13 @@ fn large_carves_match_fresh_colliders_and_checkpoint_mass() {
     use papinvox_core::world::{EditShape, World};
     let world = World::with_chunks(IVec3::new(13, 3, 13));
     let mut cells: Vec<_> = (0..384).flat_map(|z| (0..384).map(move |x| (IVec3::new(x, 0, z), LOG))).collect();
-    cells.extend((1..8).flat_map(|y| (176..184).flat_map(move |z| (176..184).map(move |x| (IVec3::new(x, y, z), STONE)))));
+    cells.extend((1..8).flat_map(|y| (184..200).flat_map(move |z| (184..200).map(move |x| (IVec3::new(x, y, z), STONE)))));
     let mut b = VoxelBody::from_local(1, IVec3::new(384, 8, 384), &cells, Vec3::Y * 40.0, Quat::IDENTITY);
     let mut ph = Physics::new();
     ph.sync(&world, &[], std::slice::from_ref(&b));
     assert!(ph.cast_ray_body(1, Vec3::new(14.0, 120.0, 14.0), Vec3::NEG_Y, 200.0).is_none());
     for shape in [
-        EditShape::Box { min: IVec3::new(176, 41, 176), max: IVec3::new(184, 48, 184) },
+        EditShape::Box { min: IVec3::new(184, 41, 184), max: IVec3::new(200, 48, 200) },
         EditShape::Box { min: IVec3::new(0, 40, 0), max: IVec3::new(32, 48, 32) },
     ] {
         let motion = b.motion();

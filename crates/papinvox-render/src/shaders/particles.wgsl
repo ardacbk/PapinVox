@@ -90,6 +90,29 @@ fn clear_of_the_eye(at: vec3<f32>) -> f32 {
     return smoothstep(0.28, 1.15, length(at - P.cam_pos.xyz) / (10.0 * DM));
 }
 
+// (papinvox_core::effects, effects.wgsl)
+const LEAF_BOUND: u32 = 8u;
+const RAG: u32 = 9u;            // (papinvox_core::effects `RAG`)
+// The cells of a leaf, four to a shape (papinvox_core::leaves `SHAPES`).
+var<private> LEAF_CELLS: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+    vec2<f32>(0., 0.), vec2<f32>(1., 0.), vec2<f32>(0., 1.), vec2<f32>(1., 1.),
+    vec2<f32>(0., 0.), vec2<f32>(1., 0.), vec2<f32>(2., 0.), vec2<f32>(1., 1.),
+    vec2<f32>(0., 0.), vec2<f32>(0., 1.), vec2<f32>(0., 2.), vec2<f32>(1., 1.),
+    vec2<f32>(0., 0.), vec2<f32>(1., 0.), vec2<f32>(1., 1.), vec2<f32>(2., 1.));
+
+// How a leaf is turned: it rocks from side to side, slowly goes round, and
+// comes down flat (`flies` = 0).
+fn leaf_turn(phase: f32, way: f32, flies: f32) -> mat3x3<f32> {
+    let round = way * flies;
+    let rock = vec2<f32>(1.15 * cos(phase), 0.8 * cos(phase * 0.77 + 1.3)) * flies;
+    let c = cos(vec3<f32>(round, rock));
+    let s = sin(vec3<f32>(round, rock));
+    let about_y = mat3x3<f32>(vec3<f32>(c.x, 0., -s.x), vec3<f32>(0., 1., 0.), vec3<f32>(s.x, 0., c.x));
+    let about_z = mat3x3<f32>(vec3<f32>(c.y, s.y, 0.), vec3<f32>(-s.y, c.y, 0.), vec3<f32>(0., 0., 1.));
+    let about_x = mat3x3<f32>(vec3<f32>(1., 0., 0.), vec3<f32>(0., c.z, s.z), vec3<f32>(0., -s.z, c.z));
+    return about_z * about_x * about_y;
+}
+
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
     let p = particles[alive[ii]];
@@ -148,13 +171,27 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         let dist = length(center - P.cam_pos.xyz) / (10.0 * DM);
         scale *= (0.40 + shade * 0.60) * smoothstep(0.0,0.55,p.life) * clear_of_the_eye(center) * min(1.0,0.013 * dist * 10.0 * DM / size);
     }
-    if kind == K_LEAF {
-        center = p.pos;
-        scale *= smoothstep(0.0, 0.55, p.life) * clear_of_the_eye(center);
-    }
     var offset = corner * (0.5 * scale);
-    if kind == K_DEBRIS || kind == K_LEAF {
-        let angle = shade * 6.28 + select(p.life * (4.0 + 9.0 * shade), P.sun_dir.w * 3.0, kind == K_LEAF);
+    if kind == K_LEAF {
+        // four cubes that tumble as one, and lie flat on the grid of the land
+        let seed = (p.info >> 16u) & 0x3FFFu;
+        let bound = ((p.info >> 4u) & 15u) == LEAF_BOUND;
+        let lies = all(p.vel == vec3<f32>(0.0));
+        let flies = select(select(1.0, 0.0, lies), smoothstep(0.0, 0.7, p.life), bound);
+        scale = select(smoothstep(0.0, 0.55, p.life), 1.0, bound) * clear_of_the_eye(p.pos);
+        center = p.pos;
+        let phase = P.sun_dir.w * (2.2 + 1.9 * shade) + f32(seed) * 0.91;
+        if bound {
+            let swing = flies * F.a.w * (0.07 + 0.11 * shade);
+            center += swing * vec3<f32>(sin(phase), 0.45 * abs(cos(phase)), sin(phase * 0.77 + 1.3));
+        }
+        let at = LEAF_CELLS[(seed & 3u) * 4u + (p.info >> 30u)];
+        let turn = leaf_turn(phase, f32(seed) * 0.37 + P.sun_dir.w * (shade - 0.5) * 2.4, flies);
+        offset = turn * ((vec3<f32>(at.x, 0.0, at.y) + 0.5 * corner) * scale);
+        n = turn * n;
+    }
+    if kind == K_DEBRIS {
+        let angle = shade * 6.28 + p.life * (4.0 + 9.0 * shade);
         let cs = cos(angle);
         let sn = sin(angle);
         offset = vec3<f32>(cs * offset.x - sn * offset.y, sn * offset.x + cs * offset.y, offset.z);
@@ -177,6 +214,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     if (kind == K_FOAM) { albedo = mix(vec3<f32>(0.62, 0.80, 0.85), vec3<f32>(0.95, 0.99, 1.0), shade); }
     if (kind == K_BUBBLE) { albedo = vec3<f32>(0.85, 0.95, 1.0) * 1.3; }
     if (kind == K_DEBRIS || kind == K_LEAF || kind == K_BANK) { albedo = palette[mat].rgb; }
+    if (kind == K_LEAF && u32(size) == RAG) {
+        let dye = vec3<f32>(f32(mat >> 5u) / 7.0, f32((mat >> 2u) & 7u) / 7.0, f32(mat & 3u) / 3.0);
+        albedo = dye * dye * (0.85 + 0.3 * shade);
+    }
     if (kind == K_BANK && mat == MAT_GRASS) {
         let sod = palette[MAT_GRASS].rgb * mix(vec3<f32>(0.53, 0.81, 1.21), vec3<f32>(1.01, 1.0, 0.62), shade);
         albedo = select(palette[MAT_DIRT].rgb, sod, n.y > 0.5);
@@ -225,7 +266,7 @@ struct VapourOut {
 };
 @vertex
 fn vs_vapour(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VapourOut {
-    let p = particles[alive[F.b.w - 1u - ii]];
+    let p = particles[alive[F.b.w + F.c.w - 1u - ii]];
     let steam = (p.info & 15u) == K_STEAM;
     let seed = f32(p.info >> 16u) / 65535.0;
     let age = clamp(1.0 - 60.0 * p.life / max(1.0, f32((p.info >> 8u) & 255u)), 0.0, 1.0);
@@ -363,6 +404,74 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     // one shade per box: darker near the ground, lighter towards the tip
     o.height = (f32(y1) - 0.5) / f32(cells);
     return o;
+}
+
+// ---------------------------------------------------------------------------
+// Cloth (cloth.wgsl): cubes that lie in it, turned the way it hangs.
+
+@group(0) @binding(58) var<storage, read> cloth_cubes: array<ClothCube>;
+
+struct ClothOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) @interpolate(flat) normal: vec3<f32>,
+    // the cloth's own
+    @location(2) @interpolate(flat) across: vec3<f32>,
+    @location(3) @interpolate(flat) albedo: vec3<f32>,
+    @location(4) @interpolate(flat) light: vec3<f32>,
+};
+
+fn unpack_way(v: u32) -> vec3<f32> {
+    let p = unpack2x16snorm(v);
+    var n = vec3<f32>(p, 1.0 - abs(p.x) - abs(p.y));
+    if (n.z < 0.0) { n = vec3<f32>((1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0)), n.z); }
+    return normalize(n);
+}
+
+// Of a cube the three faces towards the eye: 18 vertices.
+@vertex
+fn vs_cloth(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> ClothOut {
+    let c = cloth_cubes[ii];
+    // (they stand upright, as the cells of the land do: a fold goes in steps)
+    var axes = array<vec3<f32>, 3>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    let reach = 0.5 * c.size;
+    let face = vi / 6u;
+    let toward = P.cam_pos.xyz - c.at;
+    var uvs = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+                                  vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let uv = uvs[vi % 6u];
+    let u = (face + 1u) % 3u;
+    let v = (face + 2u) % 3u;
+    let n = axes[face] * select(-1.0, 1.0, dot(toward, axes[face]) >= 0.0);
+    let wp = c.at + (n + axes[u] * uv.x + axes[v] * uv.y) * reach;
+    var o: ClothOut;
+    o.pos = project(wp);
+    o.world = wp;
+    o.normal = n;
+    o.across = unpack_way(c.across);
+    let colour = unpack4x8unorm(c.colour).rgb;
+    o.albedo = colour * colour;
+    o.light = unpack4x8unorm(c.light).xyz;
+    return o;
+}
+
+@fragment
+fn fs_cloth(in: ClothOut) -> @location(0) vec4<f32> {
+    let d = length(in.world - P.cam_pos.xyz);
+    if (d > textureLoad(scene_depth, vec2<i32>(in.pos.xy), 0).x + 0.02) { discard; }
+    let sun = normalize(P.sun_dir.xyz);
+    // some of the sun comes through to the side that is turned away from it
+    let front = dot(in.normal, sun);
+    let through = abs(dot(in.across, sun));
+    let direct = 0.8 * max(front, 0.0) + 0.27 * through * (1.0 - step(0.0, front));
+    var light = sun_light() * (direct * in.light.x) + sky_fill(in.normal.y * 0.5 + 0.5) * (1.3 * in.light.y);
+    light += glow_light(in.world, in.normal) + vec3<f32>(0.125, 0.115, 0.075) * (1.0 - in.light.y);
+    // (what has come through it has its colour twice)
+    let dyed = mix(in.albedo, in.albedo * in.albedo * 1.6 + 0.12 * in.albedo, 0.35 * (1.0 - step(0.0, front)));
+    var col = dyed * light;
+    let mid_height = (in.world.y + P.cam_pos.y) * 0.05 / DM;
+    col = mix(col, air_colour((in.world - P.cam_pos.xyz) / max(d, 0.001)), air_scatter(d * 0.1 / DM, mid_height) * in.light.y);
+    return vec4<f32>(col, 1.0 - in.light.z);
 }
 
 fn shade_px(in: VOut, front: bool) -> vec4<f32> {

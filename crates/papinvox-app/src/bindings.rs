@@ -233,9 +233,9 @@ impl Bindings {
         add(PICK_MATERIAL, "Pick material", [Some(M(MouseButton::Middle)), None], None);
         add(BLAST, "Blast", [Some(K(C::Backspace)), None], None);
         add(DELETE_BOX, "Delete marked box", [Some(K(C::Delete)), None], None);
-        add(INVENTORY, "Inventory", [Some(K(C::Tab)), None], None);
+        add(INVENTORY, "Inventory", [Some(K(C::Tab)), None], Some(PadButton::DPadRight));
         add(PACK, "Tool pack", [Some(K(C::KeyG)), None], None);
-        add(CATALOGUE, "Catalogue", [Some(K(C::KeyB)), None], None);
+        add(CATALOGUE, "Catalogue", [Some(K(C::KeyB)), None], Some(PadButton::Select));
         add(SWAP_TOOL, "Previous tool", [Some(K(C::KeyR)), None], None);
         add(NEXT_TOOL, "Next tool", [Some(K(C::Backquote)), None], None);
         add(BRUSH_SMALLER, "Brush smaller", [Some(K(C::BracketLeft)), None], Some(PadButton::DPadDown));
@@ -271,13 +271,18 @@ impl Bindings {
     /// file holds for this id wins over the defaults. Adding an id again
     /// changes only its label.
     pub fn add(&mut self, id: &str, label: &str, key: Option<Binding>, pad: Option<PadButton>) -> &mut Self {
+        self.add_keys(id, label, [key, None], pad)
+    }
+
+    /// [`Bindings::add`] with two keys for the action.
+    pub fn add_keys(&mut self, id: &str, label: &str, keys: [Option<Binding>; 2], pad: Option<PadButton>) -> &mut Self {
         if let Some(a) = self.actions.iter_mut().find(|a| a.id == id) {
             a.label = label.into();
             return self;
         }
-        let key = key.filter(|&k| self.action_for(k).is_none());
+        let keys = keys.map(|key| key.filter(|&k| self.action_for(k).is_none()));
         let pad = pad.filter(|&p| self.action_for_pad(p).is_none());
-        self.actions.push(ActionDef { id: id.into(), label: label.into(), keys: [key, None], pad, default_keys: [key, None], default_pad: pad });
+        self.actions.push(ActionDef { id: id.into(), label: label.into(), keys, pad, default_keys: keys, default_pad: pad });
         let lines: Vec<(String, String)> =
             self.pending.iter().filter(|(k, _)| k.split_once('.').is_some_and(|(_, a)| a == id)).map(|(k, v)| (k.clone(), v.clone())).collect();
         for (k, v) in lines {
@@ -367,6 +372,11 @@ impl Bindings {
         } else {
             names.join(" / ")
         }
+    }
+
+    /// The first key or button of `id`, for where there is room for one.
+    pub fn first(&self, id: &str) -> String {
+        self.get(id).and_then(|a| a.keys.iter().flatten().next()).map_or_else(|| "-".into(), |b| b.label())
     }
 
     /// The lines of the settings file: `bind.<id> = KeyW, MouseLeft` and

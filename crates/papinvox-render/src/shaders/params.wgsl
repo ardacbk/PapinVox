@@ -58,6 +58,23 @@ struct Params {
     lod: array<vec4<i32>, 24>, // per level: origin (its cells) + shift; dims (bricks) + table base; pool base
 };
 
+// A cube of a cloth that is drawn (cloth.wgsl).
+struct ClothCube {
+    at: vec3<f32>,  // its middle, grid-local cells
+    colour: u32,    // rgb, 8 bits each of their square roots
+    across: u32,    // the way through the cloth there (`pack_way`)
+    spare: u32,
+    size: f32,      // its edge, cells
+    light: u32,     // the sun's, the daylight's, how quickly it goes by: 8 bits each
+};
+// Where the map of a cloth's shadow is (sun.wgsl `cloth_sun`).
+struct ClothShadeFrame {
+    lo: vec4<f32>,   // xy: its corner, z: a texel, w: the lowest it reaches (cells)
+    hi: vec4<f32>,   // z: the highest it reaches, w: how much of the sun it keeps
+    size: vec4<u32>, // its first texel, and how many there are either way
+};
+const CLOTH_DEPTH: f32 = 256.0; // steps of its depth in a cell
+
 struct Particle {
     pos: vec3<f32>,
     life: f32,       // seconds left; <= 0 = free slot

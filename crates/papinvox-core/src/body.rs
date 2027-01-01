@@ -30,7 +30,7 @@ pub struct MassProps {
     pub inertia: Mat3,
 }
 
-// Large pieces keep a fixed local frame across small cuts. Store geometric
+// Pieces keep a fixed local frame across small cuts. Store geometric
 // moments by material in cell units (cell centres are half-integers), so a
 // cut can subtract the missing cells and a checkpoint can rebuild the same
 // sums from the remaining shape.
@@ -98,7 +98,7 @@ impl Moments {
 
 type MaterialMoments = std::collections::BTreeMap<MaterialId, Moments>;
 
-fn large_mass(moments: &MaterialMoments) -> MassProps {
+fn mass_of(moments: &MaterialMoments) -> MassProps {
     let s = VOXEL_M as f64;
     let mut total = Moments::empty();
     for (&m, props) in moments {
@@ -107,47 +107,114 @@ fn large_mass(moments: &MaterialMoments) -> MassProps {
         total.first += props.first * kg;
         total.second += props.second * kg;
     }
+    if total.count <= 0.0 {
+        return MassProps { mass_kg: 0.0, com: Vec3::ZERO, inertia: Mat3::ZERO };
+    }
     let com = total.first / total.count;
     let central = (total.second - DMat3::from_cols(com * com.x, com * com.y, com * com.z) * total.count) * (s * s);
     let trace = central.x_axis.x + central.y_axis.y + central.z_axis.z + total.count * s * s / 6.0;
     MassProps { mass_kg: total.count as f32, com: com.as_vec3(), inertia: (DMat3::from_diagonal(DVec3::splat(trace)) - central).as_mat3() }
 }
 
-/// A brick and those that touch one of these cells of it.
-fn beside(b: IVec3, cells: &Bits) -> impl Iterator<Item = IVec3> {
+/// The same cells in a box that begins `by` cells earlier. (Exact as well.)
+fn shifted(moments: &MaterialMoments, by: IVec3) -> MaterialMoments {
+    let by = by.as_dvec3();
+    let outer = |a: DVec3, b: DVec3| DMat3::from_cols(a * b.x, a * b.y, a * b.z);
+    let of = |m: &Moments| Moments {
+        count: m.count,
+        first: m.first + by * m.count,
+        second: m.second + outer(by, m.first) + outer(m.first, by) + outer(by, by) * m.count,
+    };
+    moments.iter().map(|(&k, m)| (k, of(m))).collect()
+}
+
+/// A brick and those that touch one of these cells of it: from, to.
+fn beside(b: IVec3, cells: &Bits) -> (IVec3, IVec3) {
     let (lo, hi) = crate::bits::span(cells);
-    let (lo, hi) =
-        (b - IVec3::select(lo.cmpeq(IVec3::ZERO), IVec3::ONE, IVec3::ZERO), b + IVec3::select(hi.cmpeq(IVec3::splat(BRICK - 1)), IVec3::ONE, IVec3::ZERO));
-    (lo.z..=hi.z).flat_map(move |z| (lo.y..=hi.y).flat_map(move |y| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))))
+    (b - IVec3::select(lo.cmpeq(IVec3::ZERO), IVec3::ONE, IVec3::ZERO), b + IVec3::select(hi.cmpeq(IVec3::splat(BRICK - 1)), IVec3::ONE, IVec3::ZERO))
 }
 
 const LARGE_PIECE: usize = 32 * 1024;
 
-/// So many cuts are known one after the other: several blows of a tick, or
+/// So many changes are known one after the other: several blows of a tick, or
 /// the ticks between two frames.
 const CUTS_KNOWN: usize = 8;
 
+/// Something was taken out of a body, and that is all.
+#[derive(Clone, Debug)]
+struct Cut {
+    /// Which revision of it that was done to: it made the next one.
+    was: u64,
+    /// The bricks that changed, by their places, and those beside a cell that
+    /// went.
+    bricks: Arc<[IVec3]>,
+    /// It lost leaves and nothing else.
+    leaves: bool,
+}
+
+/// The last few of them, one after the other, with the last at the end.
+#[derive(Clone, Debug, Default)]
+struct Past(Vec<Cut>);
+
+impl Past {
+    fn note(&mut self, was: u64, bricks: Vec<IVec3>, leaves: bool) {
+        if self.0.last().is_some_and(|c| c.was + 1 != was) {
+            self.0.clear();
+        }
+        if self.0.len() == CUTS_KNOWN {
+            self.0.remove(0);
+        }
+        self.0.push(Cut { was, bricks: bricks.into(), leaves });
+    }
+
+    /// All there was from `revision` to `now`, if nothing else was done.
+    fn since(&self, revision: u64, now: u64) -> Option<&[Cut]> {
+        self.0.last().filter(|c| c.was + 1 == now)?;
+        self.0.iter().position(|c| c.was == revision).map(|i| &self.0[i..])
+    }
+
+    /// The bricks of these, each once.
+    fn bricks(some: &[Cut]) -> Cow<'_, [IVec3]> {
+        if let [one] = some {
+            return Cow::Borrowed(&one.bricks[..]);
+        }
+        let mut all: Vec<IVec3> = some.iter().flat_map(|c| c.bricks.iter().copied()).collect();
+        all.sort_unstable_by_key(|b| (b.z, b.y, b.x));
+        all.dedup();
+        Cow::Owned(all)
+    }
+}
+
 /// The moments of the solid cells of a grid, by material.
 fn grid_moments(cells: &BodyCells) -> MaterialMoments {
+    moments_of(cells, &cells.masks().collect::<Vec<_>>(), IVec3::ZERO)
+}
+
+/// Add `some` of them (-1: take them away).
+fn add_moments(all: &mut MaterialMoments, some: &MaterialMoments, sign: f64) {
+    for (&m, part) in some {
+        let of = all.entry(m).or_insert_with(Moments::empty);
+        of.count += part.count * sign;
+        of.first += part.first * sign;
+        of.second += part.second * sign;
+    }
+}
+
+/// Those of `some` of the cells, in a box from `min` on.
+fn moments_of(cells: &BodyCells, some: &[(IVec3, Bits)], min: IVec3) -> MaterialMoments {
     // (sums of quarters far below 2^51: exact in whatever parts)
-    let bricks: Vec<_> = cells.bricks().collect();
-    let some: Vec<_> = bricks.chunks(1024).collect();
-    let of = |bricks: &&[(IVec3, &[MaterialId; 512])]| {
+    let of = |some: &[(IVec3, Bits)]| {
         let mut out = MaterialMoments::new();
-        for (at, brick) in *bricks {
-            for (m, own) in crate::bits::kinds(brick) {
-                out.entry(m).or_insert_with(Moments::empty).add_brick(*at * BRICK, &own, 1.0);
+        for (at, own) in some {
+            for (m, cells) in cells.brick(*at * BRICK).into_iter().flat_map(crate::bits::kinds) {
+                out.entry(m).or_insert_with(Moments::empty).add_brick(*at * BRICK - min, &and(&cells, own), 1.0);
             }
         }
+        out.retain(|_, own| own.count != 0.0);
         out
     };
     let mut all = MaterialMoments::new();
-    for (m, part) in crate::crew::share(&some, of).into_iter().flatten() {
-        let of = all.entry(m).or_insert_with(Moments::empty);
-        of.count += part.count;
-        of.first += part.first;
-        of.second += part.second;
-    }
+    crate::crew::heaps(some, of).iter().for_each(|part| add_moments(&mut all, part, 1.0));
     all
 }
 
@@ -274,13 +341,8 @@ pub struct VoxelBody {
     pub pattern: IVec3,
     moments: MaterialMoments,
     moments_revision: u64,
-    /// The bricks, by their places, that something was taken out of at each of
-    /// the last few revisions, and those beside a cell that was: which one it
-    /// was before, with the last at the end (see [`Self::cut_since`]).
-    cuts: Vec<(u64, Arc<[IVec3]>)>,
-    /// The bricks that lost leaves since the specified revision; nothing
-    /// else changed.
-    pub(crate) shed_bricks: Option<(u64, Vec<IVec3>)>,
+    /// What was taken out of it lately (see [`Self::cut_since`]).
+    cuts: Past,
     /// A felled tree coming down or losing its leaves (see [`crate::fall`]).
     pub fall: Option<crate::fall::Fall>,
     /// Seconds it has moved slowly enough to fall asleep.
@@ -403,8 +465,7 @@ impl VoxelBody {
             pattern: pos.round().as_ivec3(),
             moments: MaterialMoments::new(),
             moments_revision: 1,
-            cuts: vec![],
-            shed_bricks: None,
+            cuts: Past::default(),
             fall: None,
             drowsy_s: 0.0,
             still: 0,
@@ -412,13 +473,14 @@ impl VoxelBody {
             bedded: None,
             rest: None,
         };
-        if solid >= LARGE_PIECE {
-            b.moments = grid_moments(&b.cells);
-            b.mass = large_mass(&b.moments);
-        } else {
-            b.mass = mass_properties(b.solid_cells(), density);
-        }
+        b.weigh();
         b
+    }
+
+    /// Its mass from its cells as they are.
+    fn weigh(&mut self) {
+        self.moments = grid_moments(&self.cells);
+        self.mass = mass_of(&self.moments);
     }
 
     // A freshly built (or checkpointed) grid already has its moments at
@@ -442,13 +504,7 @@ impl VoxelBody {
         for &(p, m) in cells {
             own.set(p, m);
         }
-        if self.solid >= LARGE_PIECE {
-            self.moments = grid_moments(&self.cells);
-            self.mass = large_mass(&self.moments);
-        } else {
-            self.moments.clear();
-            self.mass = mass_properties(self.solid_cells(), density);
-        }
+        self.weigh();
         self.linvel += self.angvel.cross((self.com_world() - com) * VOXEL_M);
         self.set_shape_revision(self.revision + 1);
     }
@@ -456,21 +512,15 @@ impl VoxelBody {
     /// Take out `gone`, loose leaves by the brick: the piece keeps its box
     /// and its frame, and only those bricks have to be drawn again.
     pub(crate) fn drop_cells(&mut self, gone: &[(IVec3, Bits)]) {
-        let large = self.solid >= LARGE_PIECE;
-        if large && self.known_moments().is_none() {
+        if self.known_moments().is_none() {
             self.moments = grid_moments(&self.cells);
         }
         let com = self.com_world();
-        self.clear_bricks(gone, large);
-        if large {
-            self.mass = large_mass(&self.moments);
-        } else {
-            self.moments.clear();
-            self.mass = mass_properties(self.solid_cells(), density);
-        }
+        self.clear_bricks(gone, true);
+        self.mass = mass_of(&self.moments);
         // the centre of mass moved within the piece: so does its velocity
         self.linvel += self.angvel.cross((self.com_world() - com) * VOXEL_M);
-        self.shed_bricks = Some((self.revision, gone.iter().map(|g| g.0).collect()));
+        self.cuts.note(self.revision, gone.iter().map(|g| g.0).collect(), true);
         self.set_shape_revision(self.revision + 1);
     }
 
@@ -491,16 +541,11 @@ impl VoxelBody {
     }
 
     fn clear_bricks(&mut self, gone: &[(IVec3, Bits)], moments: bool) {
-        let cells = Arc::make_mut(&mut self.cells);
-        for (b, gone) in gone {
-            if moments {
-                for (m, own) in cells.brick(b * BRICK).into_iter().flat_map(crate::bits::kinds) {
-                    self.moments.get_mut(&m).expect("material in body").add_brick(b * BRICK, &and(&own, gone), -1.0);
-                }
-            }
-            cells.clear(*b, gone);
-            self.solid -= count(gone);
+        if moments {
+            add_moments(&mut self.moments, &moments_of(&self.cells, gone, IVec3::ZERO), -1.0);
         }
+        Arc::make_mut(&mut self.cells).clear_all(gone);
+        self.solid -= gone.iter().map(|g| count(&g.1)).sum::<usize>();
     }
 
     /// Local coordinates of the solid cells, ordered by y, then z, then x.
@@ -569,9 +614,13 @@ impl VoxelBody {
             return None;
         }
         // where it stands: the lowest 10 cm of it, whatever leaves hang there
+        // (and whatever twigs: those of a birch hang lower than its trunk
+        // was cut)
         let foot = crate::RES;
         let grown = |c: IVec3| crate::support::fell::wood(self.get(c));
-        let mut bottom = self.solid_cells_yzx().filter(|&c| !crate::material::is_foliage(self.get(c))).peekable();
+        let stem = self.has_material(crate::material::is_foliage).then(|| self.trunk()).flatten();
+        let of_it = |c: &IVec3| stem.is_none_or(|(lo, hi)| c.cmpge(lo).all() && c.cmple(hi).all());
+        let mut bottom = self.solid_cells_yzx().filter(|c| of_it(c) && !crate::material::is_foliage(self.get(*c))).peekable();
         let low = bottom.peek()?.y;
         let (mut sum, mut n, mut wood) = (Vec3::ZERO, 0.0f32, 0.0f32);
         let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
@@ -586,7 +635,10 @@ impl VoxelBody {
         // a stem of grown wood, more than twice as high as it is wide there,
         // and not hollow, as a tower of logs is
         let middle = base.round().as_ivec3();
-        let stem = (low..low + 4 * foot).any(|y| grown(middle.with_y(y)));
+        // (a few stems side by side carry one crown)
+        let leaves = |(m, n): (MaterialId, u64)| if crate::material::is_foliage(m) { n } else { 0 };
+        let crowned = || 2 * self.material_counts().into_iter().map(leaves).sum::<u64>() > self.solid as u64;
+        let stem = (low..low + 4 * foot).any(|y| grown(middle.with_y(y))) || crowned();
         if 2.0 * wood < n || !stem || 2 * (hi.x - lo.x + 1).max(hi.z - lo.z + 1) >= d.y {
             return None;
         }
@@ -599,6 +651,46 @@ impl VoxelBody {
             Vec3::new(a.cos(), 0.0, a.sin())
         };
         Some(Stance { foot: base, lean: dir })
+    }
+
+    /// The box that the lowest part of the trunk of a tree is in, and all below
+    /// that: of the wood in each layer of 10 cm the thickest lump, where that
+    /// gets to be about as thick as it is anywhere further down.
+    fn trunk(&self) -> Option<(IVec3, IVec3)> {
+        let low = ((self.cells.extent().y + 2) / 3).max(2);
+        let mut layers: std::collections::BTreeMap<i32, std::collections::BTreeMap<(i32, i32), u32>> = Default::default();
+        for (b, cells) in self.cells.bricks().filter(|(b, _)| b.y < low) {
+            let n = cells.iter().filter(|&&m| crate::support::fell::wood(m)).count() as u32;
+            if n > 0 {
+                layers.entry(b.y).or_default().insert((b.x, b.z), n);
+            }
+        }
+        // the thickest lump of a layer: its cells and its box
+        let thickest = |mut of: std::collections::BTreeMap<(i32, i32), u32>| {
+            let mut best = (0, IVec3::ZERO, IVec3::ZERO);
+            while let Some((at, n)) = of.pop_first() {
+                let (mut n, mut lo, mut hi, mut open) = (n, at, at, vec![at]);
+                while let Some((x, z)) = open.pop() {
+                    (lo, hi) = ((lo.0.min(x), lo.1.min(z)), (hi.0.max(x), hi.1.max(z)));
+                    for q in (-1..=1).flat_map(|i| (-1..=1).map(move |k| (x + i, z + k))) {
+                        if let Some(m) = of.remove(&q) {
+                            n += m;
+                            open.push(q);
+                        }
+                    }
+                }
+                if n > best.0 {
+                    best = (n, IVec3::new(lo.0, 0, lo.1), IVec3::new(hi.0, 0, hi.1));
+                }
+            }
+            best
+        };
+        let lumps: Vec<_> = layers.into_iter().map(|(y, of)| (y, thickest(of))).collect();
+        let most = lumps.iter().map(|l| l.1 .0).max()?;
+        let (y, (_, lo, hi)) = lumps.into_iter().find(|l| 2 * l.1 .0 >= most)?;
+        // (the cut goes through a layer anywhere)
+        let (lo, hi) = (lo.with_y((y - 1).max(0)), hi.with_y(self.cells.extent().y));
+        Some((lo * BRICK, (hi + 1) * BRICK - 1))
     }
 
     /// Horizontal heading for a hull, along the longer local deck axis.
@@ -674,8 +766,8 @@ impl VoxelBody {
         Vec3::from_array(seen.map(|s| s.values().map(|m| m.count_ones()).sum::<u32>() as f32)) * VOXEL_M * VOXEL_M
     }
 
-    /// Cells of each material. A large piece knows them: a felled tree is
-    /// millions of cells.
+    /// Cells of each material. It knows them: a felled tree is millions of
+    /// cells.
     pub fn material_counts(&self) -> HashMap<MaterialId, u64> {
         if let Some(known) = self.known_moments() {
             return known.iter().filter(|(_, v)| v.count > 0.0).map(|(&m, v)| (m, v.count as u64)).collect();
@@ -968,6 +1060,7 @@ impl VoxelBody {
 
     /// Rebuild after `carve` removed `removed`: the same parts as
     /// [`VoxelBody::rebuild_parts`], found without walking the whole body.
+    /// (But for something with leaves on it: those hold no wood together.)
     /// Every part touches the hole, so parts are grown from the solid cells
     /// next to it, all in turn; once at most one is still growing, the others
     /// are complete and that one is the rest of the body.
@@ -1005,8 +1098,18 @@ impl VoxelBody {
         if self.solid == 0 {
             return vec![];
         }
-        let loose = crate::support::round_a_hole(hole, |b| self.cells.mask(b));
+        let loose = if self.has_material(crate::material::is_foliage) {
+            crate::support::round_a_hole_in_leaves(hole, |b| self.cells.mask(b), |b| self.wood(b))
+        } else {
+            crate::support::round_a_hole(hole, |b| self.cells.mask(b))
+        };
         self.come_apart(hole, loose, motion, next_id, grid)
+    }
+
+    /// The cells in the brick at `b` (by its place among them) that are no
+    /// leaves; none if it is outside the box.
+    pub(crate) fn wood(&self, b: IVec3) -> Bits {
+        self.cells.wood(b)
     }
 
     /// The same along a crack that runs through these cells of it and whose
@@ -1039,14 +1142,18 @@ impl VoxelBody {
         }
     }
 
-    /// `part` leaves this body as one of its own that goes on as this one
-    /// moves. Its box starts at a multiple of `grid` cells of this one's.
-    fn part_with(&mut self, part: &CellSet, motion: Motion, grid: i32) -> VoxelBody {
-        let (lo, hi) = part.span();
-        let min = lo.div_euclid(IVec3::splat(grid)) * grid;
-        let cells = Arc::make_mut(&mut self.cells).take(&part.sorted(), min, hi + 1 - min);
-        self.solid -= part.len();
-        self.part(cells, part.len(), min, motion)
+    /// These parts leave this body, each as one of its own that goes on as this
+    /// one moves. Their boxes start at a multiple of `grid` cells of this one's.
+    fn part_with(&mut self, parts: &[Vec<(IVec3, Bits)>], motion: Motion, grid: i32) -> Vec<VoxelBody> {
+        let out = crate::crew::share(parts, |part| {
+            let (lo, hi) = crate::bits::span_of(part.iter().copied());
+            let min = lo.div_euclid(IVec3::splat(grid)) * grid;
+            let solid = part.iter().map(|p| count(&p.1)).sum();
+            self.part(self.cells.only(part, min, hi + 1 - min), solid, min, motion)
+        });
+        self.solid -= out.iter().map(|b| b.solid).sum::<usize>();
+        Arc::make_mut(&mut self.cells).clear_all(&parts.concat());
+        out
     }
 
     /// The body of these cells of this one, in a box from `min` on.
@@ -1066,28 +1173,47 @@ impl VoxelBody {
     fn drop_parts(mut self, hole: &CellSet, loose: &[CellSet], motion: Motion, next_id: &mut u64, grid: i32) -> Vec<VoxelBody> {
         let mut parts = Vec::with_capacity(1 + loose.len());
         // Cells beside a cut can change colour with it.
-        let mut cut: Vec<IVec3> = std::iter::once(hole).chain(loose).flat_map(|c| c.sorted()).flat_map(|(b, own)| beside(b, &own)).collect();
-        cut.retain(|b| b.cmpge(IVec3::ZERO).all() && b.cmplt(self.cells.extent()).all());
-        cut.sort_unstable_by_key(|b| (b.z, b.y, b.x));
-        cut.dedup();
-        for part in loose {
-            for (b, own) in part.sorted() {
-                for (m, cells) in crate::bits::kinds(self.cells.brick(b * BRICK).expect("a stored brick")) {
-                    self.moments.get_mut(&m).expect("material in body").add_brick(b * BRICK, &and(&cells, &own), -1.0);
-                }
-            }
-            let mut part = self.part_with(part, motion, grid);
+        let (hole, loose): (_, Vec<_>) = (hole.sorted(), loose.iter().map(CellSet::sorted).collect());
+        let cut = self.round(loose.iter().flatten().chain(&hole));
+        for mut part in self.part_with(&loose, motion, grid) {
+            add_moments(&mut self.moments, &shifted(&part.moments, part.pattern - self.pattern), -1.0);
             part.id = *next_id;
             *next_id += 1;
             parts.push(part);
         }
-        self.mass = large_mass(&self.moments);
+        self.mass = mass_of(&self.moments);
         self.was_cut(cut);
         self.linvel = motion.at(self.com_world());
         self.angvel = motion.angvel;
         self.is_put_down();
         parts.insert(0, self);
         parts
+    }
+
+    /// The bricks that these cells of it are in or beside, in their order.
+    fn round<'a>(&self, cells: impl Iterator<Item = &'a (IVec3, Bits)>) -> Vec<IVec3> {
+        let nb = self.cells.extent();
+        let mut seen = vec![0u64; (nb.element_product() as usize).div_ceil(64)];
+        for (b, own) in cells {
+            let (lo, hi) = beside(*b, own);
+            let (lo, hi) = (lo.max(IVec3::ZERO), hi.min(nb - 1));
+            for z in lo.z..=hi.z {
+                for y in lo.y..=hi.y {
+                    for k in (lo.x..=hi.x).map(|x| (x + nb.x * (y + nb.y * z)) as usize) {
+                        seen[k / 64] |= 1 << (k % 64);
+                    }
+                }
+            }
+        }
+        let mut out = vec![];
+        for (k, mut w) in seen.into_iter().enumerate() {
+            while w != 0 {
+                let i = (64 * k) as i32 + w.trailing_zeros() as i32;
+                out.push(IVec3::new(i % nb.x, i / nb.x % nb.y, i / nb.x / nb.y));
+                w &= w - 1;
+            }
+        }
+        out
     }
 
     /// It is loose, and has lain nowhere yet.
@@ -1100,45 +1226,39 @@ impl VoxelBody {
     /// Something was taken out of these bricks, or beside them, and that is
     /// all: it is at another revision now.
     pub(crate) fn was_cut(&mut self, bricks: Vec<IVec3>) {
-        if self.cuts.last().is_some_and(|c| c.0 + 1 != self.revision) {
-            self.cuts.clear();
-        }
-        if self.cuts.len() == CUTS_KNOWN {
-            self.cuts.remove(0);
-        }
-        self.cuts.push((self.revision, bricks.into()));
+        self.cuts.note(self.revision, bricks, false);
         self.set_shape_revision(self.revision + 1);
     }
 
-    /// Where among `cuts` those since `revision` begin, if it was only cut.
-    fn cuts_from(&self, revision: u64) -> Option<usize> {
-        self.cuts.last().filter(|c| c.0 + 1 == self.revision)?;
-        self.cuts.iter().position(|c| c.0 == revision)
-    }
-
-    /// Is it only cut since `revision`?
+    /// Was something taken out of it since `revision`, and nothing else done?
+    /// (However often: twice in a tick, or in a few ticks that nobody looked
+    /// at it. A tree that comes down loses leaves and limbs in turn.)
     pub(crate) fn only_cut_since(&self, revision: u64) -> bool {
-        self.cuts_from(revision).is_some()
+        self.cuts.since(revision, self.revision).is_some()
     }
 
     /// The bricks that changed since `revision`, if that is all that did.
     pub(crate) fn cut_since(&self, revision: u64) -> Option<Cow<'_, [IVec3]>> {
-        Some(match &self.cuts[self.cuts_from(revision)?..] {
-            [(_, bricks)] => Cow::Borrowed(&bricks[..]),
-            some => {
-                let mut all: Vec<IVec3> = some.iter().flat_map(|c| c.1.iter().copied()).collect();
-                all.sort_unstable_by_key(|b| (b.z, b.y, b.x));
-                all.dedup();
-                Cow::Owned(all)
-            }
-        })
+        self.cuts.since(revision, self.revision).map(Past::bricks)
+    }
+
+    /// Has it only lost leaves since `revision`?
+    pub(crate) fn only_shed_since(&self, revision: u64) -> bool {
+        self.cuts.since(revision, self.revision).is_some_and(|all| all.iter().all(|c| c.leaves))
+    }
+
+    /// The bricks that lost leaves since `revision`, if that is all that
+    /// happened to it.
+    pub(crate) fn shed_since(&self, revision: u64) -> Option<Cow<'_, [IVec3]>> {
+        self.cut_since(revision).filter(|_| self.only_shed_since(revision))
     }
 
     /// Every part becomes a body in a box of its own, the largest first under
     /// this body's id.
     fn break_up(mut self, loose: &[CellSet], motion: Motion, next_id: &mut u64, grid: i32) -> Vec<VoxelBody> {
         let first = |c: Option<IVec3>| c.map(|c| (c.z, c.y, c.x));
-        let mut parts: Vec<_> = loose.iter().map(|part| (first(part.start()), self.part_with(part, motion, grid))).collect();
+        let sorted: Vec<_> = loose.iter().map(CellSet::sorted).collect();
+        let mut parts: Vec<_> = loose.iter().map(|part| first(part.start())).zip(self.part_with(&sorted, motion, grid)).collect();
         // what is left in the old cells, cropped (kept in the original
         // allocation where it still fills the box)
         let (lo, hi) = crate::bits::span_of(self.cells.masks());
@@ -1205,6 +1325,34 @@ mod tests {
 
     fn cube(n: i32, m: MaterialId) -> Vec<(IVec3, MaterialId)> {
         block(IVec3::splat(n), m)
+    }
+
+    /// A tree that comes down loses leaves several times between two looks at
+    /// it, and limbs in between: its collider, its picture and the water need
+    /// only go over the bricks that changed. (Each of them was made anew at
+    /// every tick.)
+    #[test]
+    fn what_was_taken_out_is_known_however_often_it_was() {
+        let trunk = block(IVec3::new(8, 64, 8), LOG);
+        let crown = block(IVec3::new(48, 24, 48), LEAVES).into_iter().map(|(c, m)| (c + IVec3::new(8, 40, 0), m));
+        let mut b = VoxelBody::from_world_cells(1, &trunk.into_iter().chain(crown).collect::<Vec<_>>());
+        let was = b.revision;
+        b.lose_leaves(|q| q.x == 2);
+        b.lose_leaves(|q| q.x == 4);
+        assert!(b.only_shed_since(was) && b.only_cut_since(was));
+        let mut bricks: Vec<_> = b.shed_since(was).expect("it only lost leaves").iter().map(|q| q.x).collect();
+        bricks.sort_unstable();
+        bricks.dedup();
+        assert_eq!(bricks, [2, 4]);
+        let cut = b.revision;
+        let foot = [(IVec3::ZERO, LOG)];
+        b.take_cells(&foot);
+        let motion = b.motion();
+        let mut b = b.into_parts_after_carve(&foot, motion, &mut 2).swap_remove(0);
+        b.lose_leaves(|q| q.x == 5);
+        assert!(!b.only_shed_since(was) && !b.only_shed_since(cut) && b.only_cut_since(was));
+        assert!(b.cut_since(was).expect("it was only cut").contains(&IVec3::ZERO));
+        assert!(b.only_shed_since(b.revision - 1) && b.cut_since(b.revision + 1).is_none());
     }
 
     /// What shuffles between its neighbours goes nowhere, and what creeps away
@@ -1304,6 +1452,35 @@ mod tests {
         assert!((p - p_ref).length() <= p_ref.length() * 0.01, "{p} vs {p_ref}");
     }
 
+    /// A limb that only hangs in the leaves of the tree it was cut off comes
+    /// loose, and takes those round it along.
+    #[test]
+    fn leaves_hold_no_limb() {
+        let mut cells = vec![];
+        let mut fill = |lo: IVec3, hi: IVec3, m| {
+            for z in lo.z..hi.z {
+                for y in lo.y..hi.y {
+                    cells.extend((lo.x..hi.x).map(|x| (IVec3::new(x, y, z), m)));
+                }
+            }
+        };
+        // a trunk, a limb that reaches out from it, and leaves all along both
+        fill(IVec3::new(0, 0, 24), IVec3::new(16, 64, 40), LOG);
+        fill(IVec3::new(16, 32, 28), IVec3::new(112, 36, 32), LOG);
+        fill(IVec3::new(16, 36, 24), IVec3::new(112, 48, 40), LEAVES);
+        fill(IVec3::new(16, 24, 24), IVec3::new(112, 32, 40), LEAVES);
+        let b = VoxelBody::from_local(1, IVec3::new(112, 64, 64), &cells, Vec3::ZERO, Quat::IDENTITY);
+        let (mut b, whole) = (b.clone(), b.solid);
+        let cut: Vec<_> = b.solid_cells().filter(|(c, m)| *m == LOG && (40..44).contains(&c.x)).collect();
+        b.take_cells(&cut);
+        let parts = b.into_parts_on(&cut, Motion::default(), &mut 10, 1);
+        assert_eq!(parts.len(), 2, "{:?}", parts.iter().map(|p| p.solid).collect::<Vec<_>>());
+        assert_eq!(parts.iter().map(|p| p.solid).sum::<usize>(), whole - cut.len());
+        let of = |p: &VoxelBody, m| p.solid_cells().filter(|c| c.1 == m).count();
+        let limb = parts.iter().find(|p| of(p, LOG) == 68 * 16).expect("the limb beyond the cut");
+        assert!(of(limb, LEAVES) > 60 * 20 * 16, "its leaves go with it: {}", of(limb, LEAVES));
+    }
+
     /// Digging into a body: the quick rebuild gives exactly the bodies the
     /// full search gives, through holes, cuts in two and crumbs.
     #[test]
@@ -1322,14 +1499,14 @@ mod tests {
             for t in 0..8 {
                 let x = if k % 2 == 0 { 12 + t } else { 7 - t };
                 cells.push((IVec3::new(x, y, 9), LOG));
-                cells.push((IVec3::new(x, y + 1, 9), LEAVES));
+                cells.push((IVec3::new(x, y + 1, 9), PLANKS));
             }
         }
         for z in 0..20 {
             for y in 30..36 {
                 for x in 0..20 {
                     if (x * 7 + y * 13 + z * 5) % 11 != 0 {
-                        cells.push((IVec3::new(x, y, z), LEAVES));
+                        cells.push((IVec3::new(x, y, z), PLANKS));
                     }
                 }
             }

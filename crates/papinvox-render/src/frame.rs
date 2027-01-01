@@ -132,6 +132,8 @@ impl Renderer {
             self.groups = None;
         }
         let groups = self.groups(device);
+        let px = self.screen.size.1 as f32 / (2.0 * eye.rows[0][3]);
+        self.cloths.prepare(queue, &mut enc, &groups.cloths[0], (&eye.view(), px), (shaded && s.shadows).then_some(key));
         self.trace(&mut enc, queue, &groups, &eye, key, spread, s);
         if shaded {
             self.flames.prepare((device, queue, &mut enc), &self.look, &self.lights.flames, (eye.at, eye.forward), s);
@@ -142,6 +144,7 @@ impl Renderer {
             if s.grass {
                 self.grass.update(queue, &mut enc, &groups.grass[0], &eye.view());
             }
+            self.cloths.cut(&mut enc, &groups.cloths[1]);
             self.draw_effects(&mut enc, &groups, s.grass, s.under_water > 0.0);
         }
         if eye.taa {
@@ -327,6 +330,7 @@ impl Renderer {
             if grass {
                 self.grass.draw(&mut rp, &groups.grass[1]);
             }
+            self.cloths.draw(&mut rp, &groups.cloths[2]);
             self.flames.draw(&mut rp, &groups.effects[1]);
             self.effects.draw_vapour(&mut rp, &groups.effects[1]);
         }

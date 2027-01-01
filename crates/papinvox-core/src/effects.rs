@@ -46,7 +46,10 @@ pub enum Kind {
     /// A raindrop: falls straight, drawn as a streak; gone on the ground or
     /// in the water.
     Rain = 5,
-    /// A leaf from a nearby canopy, drifting down until it fades away.
+    /// A leaf of four cubes that tumbles down, and lies for a while where it
+    /// lands or floats on the water. (Of `size` [`LEAF_BOUND`]: one that the
+    /// simulation knows ([`crate::leaves`]), straight along `vel` but for its
+    /// tumbling and there when its `life` is over; `up` is its seed.)
     Leaf = 6,
     /// Surface cells moved by the earth tool, with a fixed travel time.
     Bank = 7,
@@ -74,6 +77,17 @@ pub enum Kind {
     Gauge = 15,
 }
 
+/// The size of a leaf that is bound for a place (effects.wgsl `LEAF_BOUND`).
+pub const LEAF_BOUND: u32 = 8;
+/// The size of a rag of cloth: it goes as a leaf does, and its `material` is a
+/// colour, 3 bits of red, 3 of green and 2 of blue (effects.wgsl `RAG`).
+pub const RAG: u32 = 9;
+/// The cubes of a leaf.
+pub const LEAF_CUBES: u32 = 4;
+/// At most so many leaves of the simulation are taken up in a frame: more
+/// (a world that was loaded while a tree came down) in the next ones.
+const LEAVES_A_FRAME: usize = 1500;
+
 /// A burst of `count` new particles. Each starts at a random point of the
 /// box `pos ± spread` with velocity `vel`, plus a random direction times
 /// `jitter`, plus `ring` outwards from `pos` (horizontally), plus up to `up`
@@ -97,7 +111,8 @@ pub struct Emitter {
 }
 
 impl Emitter {
-    fn new(kind: Kind, pos: Vec3, count: u32) -> Self {
+    /// `count` particles that stay where they start, for a second or two.
+    pub fn new(kind: Kind, pos: Vec3, count: u32) -> Self {
         Emitter { pos, spread: Vec3::ZERO, vel: Vec3::ZERO, jitter: 0.0, ring: 0.0, up: 0.0, count, kind, size: 1, material: 0, life: (1.0, 2.0) }
     }
 }
@@ -134,6 +149,9 @@ pub struct Effects {
     budget_used: u32,
     /// Crumbs up to this serial have had their chips thrown.
     crumb_seen: u64,
+    scrap_seen: u64,
+    /// Leaves below this number are on their way already.
+    leaf_next: u64,
     // Support jobs may finish a few ticks after a quiet sculpt stroke.
     quiet_soil: Vec<(u64, Vec3, f32)>,
 }
@@ -290,6 +308,8 @@ impl Effects {
 
             budget_used: 0,
             crumb_seen: 0,
+            scrap_seen: 0,
+            leaf_next: 0,
             quiet_soil: Vec::new(),
         }
     }
@@ -297,6 +317,11 @@ impl Effects {
     /// Queue an emitter, trimmed to what is left of this frame's budget.
     pub fn emit(&mut self, mut e: Emitter) {
         let left = MAX_NEW_PER_FRAME - self.budget_used;
+        if e.kind == Kind::Leaf {
+            // (whole leaves)
+            e.count = (e.count * LEAF_CUBES).min(left / LEAF_CUBES * LEAF_CUBES);
+            e.size = if matches!(e.size, LEAF_BOUND | RAG) { e.size } else { 1 };
+        }
         e.count = e.count.min(left);
         if e.count == 0 {
             return;
@@ -374,8 +399,7 @@ impl Effects {
             let pos = from + Vec3::Y * (hit.t - 0.6);
             self.emit(Emitter {
                 material: hit.material,
-                vel: Vec3::new(drift.x, -0.45, drift.y) * m,
-                size: BIG,
+                vel: Vec3::new(drift.x, -0.75, drift.y) * m,
                 // long enough to reach the ground from a low crown
                 life: (3.0, 7.0),
                 ..Emitter::new(Kind::Leaf, pos, 1)
@@ -510,6 +534,8 @@ impl Effects {
         self.emit_bodies(sim);
         self.emit_flights(sim);
         self.emit_crumbs(sim);
+        self.emit_scraps(sim);
+        self.emit_leaves(sim);
         let room = MAX_IMPACTS.saturating_sub(self.impacts.len());
         self.impacts.extend(self.small.drain(..).take(room));
         self.stats.emitters_last = self.emitters.len();
@@ -783,6 +809,32 @@ impl Effects {
         self.quiet_soil.push((tick + 30, at, (radius as f32 * 2.3).powi(2)));
     }
 
+    fn emit_leaves(&mut self, sim: &Sim) {
+        let air = sim.leaves.air();
+        if air.last().is_some_and(|l| l.id + 1 < self.leaf_next) {
+            self.leaf_next = 0; // another simulation
+        }
+        let new = &air[air.partition_point(|l| l.id < self.leaf_next)..];
+        for l in new.iter().take(LEAVES_A_FRAME) {
+            use crate::leaves::End;
+            let left = l.lands.saturating_sub(sim.tick) as f32 / crate::sim::TICK_HZ as f32;
+            let (size, stays) = match l.end {
+                End::Lies => (LEAF_BOUND, 0.0),
+                End::Floats => (1, 15.0 + (l.seed() % 16) as f32),
+                End::Away => (1, 0.0),
+            };
+            self.leaf_next = l.id + 1;
+            self.emit(Emitter {
+                material: l.material,
+                vel: l.velocity(),
+                up: if size == LEAF_BOUND { l.seed() as f32 } else { 0.0 },
+                size,
+                life: (left + stays, left + stays),
+                ..Emitter::new(Kind::Leaf, l.at(sim.tick), 1)
+            });
+        }
+    }
+
     fn emit_crumbs(&mut self, sim: &Sim) {
         self.quiet_soil.retain(|&(until, _, _)| until >= sim.tick);
         if sim.crumbs.last().is_some_and(|c| c.serial < self.crumb_seen) {
@@ -794,26 +846,50 @@ impl Effects {
             if c.serial <= self.crumb_seen || self.quiet_soil.iter().any(|&(_, at, r2)| at.distance_squared(c.at) <= r2) {
                 continue;
             }
-            let leaf = crate::material::is_foliage(c.material);
+            if crate::material::is_foliage(c.material) {
+                continue; // (each of them falls by itself)
+            }
             // a few chips where something broke, not a cloud: the pieces
             // themselves are what is seen
-            let n = c.cells.div_ceil(6).clamp(1, if leaf { 8 } else { 5 });
+            let n = c.cells.div_ceil(6).clamp(1, 5);
             let radius = (c.cells as f32).cbrt() * 0.42;
-            if !leaf && c.cells >= 48 {
+            if c.cells >= 48 {
                 self.fragments(c.at, c.material, radius, c.vel, 2);
             }
             self.emit(Emitter {
                 spread: Vec3::splat(radius),
                 vel: c.vel,
-                jitter: if leaf { 0.5 } else { 1.2 } / cm,
+                jitter: 1.2 / cm,
                 size: SMALL,
                 material: c.material,
                 life: (2.0, 3.5),
-                ..Emitter::new(if leaf { Kind::Leaf } else { Kind::Debris }, c.at, n)
+                ..Emitter::new(Kind::Debris, c.at, n)
             });
         }
         if let Some(c) = sim.crumbs.last() {
             self.crumb_seen = c.serial;
+        }
+    }
+
+    /// What was cut out of a cloth flutters down, four cells to a rag.
+    fn emit_scraps(&mut self, sim: &Sim) {
+        let last = sim.scraps.back().map_or(0, |s| s.serial);
+        if last < self.scrap_seen {
+            self.scrap_seen = 0; // a new simulation
+        }
+        let cm = crate::VOXEL_M;
+        let seen = std::mem::replace(&mut self.scrap_seen, last);
+        for s in sim.scraps.iter().filter(|s| s.serial > seen) {
+            let bits = |shift: u32, n: u32| (((s.colour >> shift & 255) * ((1 << n) - 1) + 127) / 255) as MaterialId;
+            self.emit(Emitter {
+                spread: Vec3::splat((s.cells as f32).sqrt() * 0.5),
+                vel: s.vel * 0.5,
+                jitter: 0.5 / cm,
+                size: RAG,
+                material: bits(16, 3) << 5 | bits(8, 3) << 2 | bits(0, 2),
+                life: (9.0, 16.0),
+                ..Emitter::new(Kind::Leaf, s.at, s.cells.div_ceil(LEAF_CUBES))
+            });
         }
     }
 

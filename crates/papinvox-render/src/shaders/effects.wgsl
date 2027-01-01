@@ -5,7 +5,9 @@
 // Particles live in a ring of `cap` slots: the CPU hands over a list of
 // emitters each frame, `fx_emit` writes their particles at the ring head
 // (overwriting the oldest), `fx_update` moves every live particle, kills it
-// or keeps it, and appends the survivors to the draw list.
+// or keeps it, and appends the survivors to the draw list. Leaves are on
+// their way for so long that a downpour would go round the ring over them:
+// they have a ring of their own behind the other.
 
 struct Emitter {
     pos: vec3<f32>,
@@ -28,7 +30,7 @@ struct Whirl {
 struct FxParams {
     a: vec4<f32>,    // x = dt, y = time, z = gravity (cells/s²), w = cells per metre
     b: vec4<u32>,    // x = ring head, y = new particles, z = emitters, w = ring size
-    c: vec4<u32>,    // x = frame seed
+    c: vec4<u32>,    // x = frame seed, y = leaves begin at this new particle, z = head and w = size of their ring
     wind: vec4<f32>, // xyz = the mean wind (m/s), w = 1 where the air moves
     whirls: array<Whirl, 2>,
 };
@@ -54,6 +56,14 @@ fn rnd(s: ptr<function, u32>) -> f32 {
 }
 
 const MAT_SNOW: u32 = 40u;
+// The size of a leaf that comes down in a place the simulation knows, where
+// its cells will lie when its life is over (papinvox_core::effects).
+const LEAF_BOUND: u32 = 8u;
+
+// What a leaf falls through: air, and the leaves of a crown.
+fn lets_by(m: u32) -> bool {
+    return m == 0u || (m != MAT_WATER && (u32(palette[m].w) & MAT_FLAG_FOLIAGE) != 0u) || (m != MAT_WATER && !blocks_ray(m));
+}
 
 fn world_mat(p: vec3<f32>) -> u32 {
     return fine_mat(vec3<i32>(floor(p)));
@@ -96,6 +106,12 @@ fn air_at(p: vec3<f32>) -> vec3<f32> {
     return v * cpm;
 }
 
+// The slot of new particle `i`.
+fn slot_of(i: u32) -> u32 {
+    if (i < F.c.y) { return (F.b.x + i) % F.b.w; }
+    return F.b.w + (F.c.z + i - F.c.y) % F.c.w;
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -115,17 +131,29 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         let off = vec3<f32>(rnd(&look), rnd(&look), rnd(&look)) * 2.0 - vec3<f32>(1.0);
         let pos = e.pos + off * e.spread;
         let info = (e.info & 0xFFFFu) | (pcg(look) & 0xFFFF0000u);
-        particles[(F.b.x + i) % F.b.w] = Particle(pos, 1.0, vec3<f32>(0.0), info);
+        particles[slot_of(i)] = Particle(pos, 1.0, vec3<f32>(0.0), info);
         return;
     }
     if (kind_of(e.info) == K_GAUGE) {
-        particles[(F.b.x + i) % F.b.w] = Particle(e.pos, 1.0, vec3<f32>(0.0), e.info & 0xFFFFu);
+        particles[slot_of(i)] = Particle(e.pos, 1.0, vec3<f32>(0.0), e.info & 0xFFFFu);
         return;
     }
     var s = pcg(i * 9781u + F.c.x * 6271u + 17u);
+    // the four cubes of a leaf go as one: which of them it is, in the top bits
+    var cube = 0u;
+    let leaf = kind_of(e.info) == K_LEAF;
+    if (leaf) {
+        cube = (i - e.first) & 3u;
+        s = pcg((i - cube) * 9781u + F.c.x * 6271u + 17u);
+        if (((e.info >> 4u) & 15u) == LEAF_BOUND) {
+            let info = (e.info & 0xFFFFu) | (u32(e.up) << 16u) | (cube << 30u);
+            particles[slot_of(i)] = Particle(e.pos, e.life0, e.vel, info);
+            return;
+        }
+    }
     if (kind_of(e.info) == K_BOLT) {
         let at = e.pos + e.vel * ((f32(i - e.first) + 0.5) * e.up);
-        particles[(F.b.x + i) % F.b.w] = Particle(at, mix(e.life0, e.life1, rnd(&s)), vec3<f32>(0.0), (e.info & 0xFFFFu) | ((s >> 16u) << 16u));
+        particles[slot_of(i)] = Particle(at, mix(e.life0, e.life1, rnd(&s)), vec3<f32>(0.0), (e.info & 0xFFFFu) | ((s >> 16u) << 16u));
         return;
     }
     let box = vec3<f32>(rnd(&s), rnd(&s), rnd(&s)) * 2.0 - vec3<f32>(1.0);
@@ -145,6 +173,7 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     p.vel = v;
     p.life = mix(e.life0, e.life1, rnd(&s));
     p.info = (e.info & 0xFFFFu) | ((s >> 16u) << 16u);
+    if (leaf) { p.info = (p.info & 0x3FFFFFFFu) | (cube << 30u); }
     if (kind_of(p.info) == K_SMOKE || kind_of(p.info) == K_STEAM) {
         // Vapour has no solid material. Store its initial lifetime instead.
         p.info = (p.info & ~0xFF00u) | (u32(clamp(p.life * 60.0, 1.0, 255.0)) << 8u);
@@ -154,7 +183,7 @@ fn fx_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (kind_of(p.info) == K_SNOW) {
         if (cold_belt(pos.xz) < rnd(&s) || sky_column(pos) == 0.0) { p.life = 0.0; }
     }
-    particles[(F.b.x + i) % F.b.w] = p;
+    particles[slot_of(i)] = p;
 }
 
 // Move a debris chip by `d`, one axis at a time, bouncing off solid cells.
@@ -176,10 +205,52 @@ fn debris_move(p: ptr<function, Particle>, d: vec3<f32>) {
     }
 }
 
+// A leaf tumbles down with the air. On the ground it lies still, on the water
+// it floats along, and in the end it goes under.
+fn leaf_goes(p: ptr<function, Particle>, seed: f32, dt: f32, t: f32) {
+    let cpm = F.a.w;
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    if (world_mat((*p).pos) == MAT_WATER || world_mat((*p).pos - up) == MAT_WATER) {
+        if ((*p).life < 1.5) {
+            (*p).pos.y -= 0.12 * cpm * dt;
+            return;
+        }
+        if (world_mat((*p).pos) == MAT_WATER) { (*p).pos.y = floor((*p).pos.y) + 1.5; }
+        (*p).vel = vec3<f32>((*p).vel.x, 0.0, (*p).vel.z) * (1.0 - min(0.8 * dt, 0.5));
+        let drift = vec3<f32>(sin(seed), 0.0, cos(seed)) * (0.05 * cpm);
+        let q = (*p).pos + ((*p).vel + drift) * dt;
+        if (!blocks_ray(world_mat(q))) { (*p).pos = q; }
+        return;
+    }
+    if (all((*p).vel == vec3<f32>(0.0))) {
+        // it lies, until what it lies on goes
+        if (lets_by(world_mat((*p).pos - up))) { (*p).vel.y = -0.5 * cpm; }
+        return;
+    }
+    let phase = t * 3.0 + seed;
+    let flutter = vec3<f32>(cos(phase), 0.22 * sin(phase), sin(phase * 1.3));
+    if (F.wind.w > 0.0) {
+        (*p).vel += (air_at((*p).pos) * 0.9 - vec3<f32>(0.0, 0.7 * cpm, 0.0) - (*p).vel) * min(2.5 * dt, 1.0);
+    }
+    let go = ((*p).vel + flutter * (0.25 * cpm)) * dt;
+    for (var ax = 0; ax < 3; ax++) {
+        var q = (*p).pos;
+        q[ax] += go[ax];
+        if (lets_by(world_mat(q))) {
+            (*p).pos = q;
+        } else if (ax == 1 && go.y < 0.0) {
+            (*p).pos.y = floor((*p).pos.y) + 0.5;
+            (*p).vel = vec3<f32>(0.0);
+            (*p).life = max((*p).life, 5.0 + 0.4 * (seed % 16.0));
+            return;
+        }
+    }
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
-    if (i >= F.b.w) { return; }
+    if (i >= F.b.w + F.c.w) { return; }
     var p = particles[i];
     if (p.life <= 0.0) { return; }
     let dt = F.a.x;
@@ -312,13 +383,11 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         p.pos += (p.vel + vec3<f32>(cos(phase),0.11*sin(phase),sin(phase*1.3)) * (0.28*cpm))*dt;
         dead = world_mat(p.pos) != 0u;
     } else if (!dead && k == K_LEAF) {
-        let phase = t * 3.0 + f32(seed);
-        let flutter = vec3<f32>(cos(phase), 0.22 * sin(phase), sin(phase * 1.3));
-        if (F.wind.w > 0.0) {
-            p.vel += (air_at(p.pos) * 0.9 - vec3<f32>(0.0, 0.7 * cpm, 0.0) - p.vel) * min(2.5 * dt, 1.0);
+        if (((p.info >> 4u) & 15u) == LEAF_BOUND) {
+            p.pos += p.vel * dt;
+        } else {
+            leaf_goes(&p, f32(seed & 0x3FFFu), dt, t);
         }
-        p.pos += (p.vel + flutter * (0.25 * cpm)) * dt;
-        dead = world_mat(p.pos) != 0u;
     } else if (!dead && k == K_DUST) {
         // the air takes it along, the large grains later; it sinks slowly,
         // and slides along what is in its way
@@ -371,7 +440,7 @@ fn fx_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     particles[i] = p;
     if (k == K_SMOKE || k == K_STEAM) {
         let slot = atomicAdd(&draw_args[5], 1u);
-        alive[F.b.w - 1u - slot] = i;
+        alive[F.b.w + F.c.w - 1u - slot] = i;
         return;
     }
     let slot = atomicAdd(&draw_args[1], 1u);

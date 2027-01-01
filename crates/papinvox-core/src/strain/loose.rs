@@ -15,14 +15,14 @@
 //! from what it struck was not stopped by more than they could pass on: it
 //! goes on with the rest of the speed it had.
 
-use super::frame::{stretch, Frame, Group, Node, Place, Survey, SOIL_M};
+use super::frame::{stretch, Frame, Group, Node, Place, Survey, BRANCH_M2, GROWN, SOIL_M};
 use super::lumps::{self, Kinds};
-use super::section::{gives, Force, Gives, SOIL_STIFFNESS};
+use super::section::{gives, Force, Gives, Section, SOIL_STIFFNESS};
 use super::solve::{Block, Factor};
 use super::{part_along, Beside, Opened, Strain, FEELS_M, NEARLY};
 use crate::body::VoxelBody;
 use crate::crew::Task;
-use crate::fasthash::FastSet;
+use crate::fasthash::{FastMap, FastSet};
 use crate::physics::{body_fills, land_fills, Face, Jolt, Tie, Ties};
 use crate::world::{split_cell, Brick, MaterialId, World, AIR, BRICK, CHUNK};
 use crate::VOXEL_M;
@@ -34,6 +34,8 @@ use std::sync::Arc;
 const LONG: i32 = (crate::impact::MAX_CRACK_M / VOXEL_M) as i32;
 /// And what is lighter is too small to go to pieces under itself.
 const HEAVY_KG: f32 = 150.0;
+/// (Not the limbs of a tree that comes down: those are long and thin.)
+const LIMB_KG: f32 = 12.0;
 /// Blocks that a body is taken for, at most: larger ones are taken for larger
 /// blocks, and their pieces for smaller ones when they strike in their turn.
 const BLOCKS: usize = 420;
@@ -103,6 +105,12 @@ const UNHELD: f64 = 0.1;
 /// Times that it is asked which places press.
 const LETS_GO: usize = 6;
 
+/// So far off, bricks, a crushed part of a crown has a twig that bears it.
+const CRUSHED: i32 = 3;
+
+/// How stiff such a part is, newtons a metre.
+const BED: f64 = 4e3;
+
 /// So far round where a joint is tied it holds a body, cells.
 const GRIPS: i32 = 4;
 
@@ -162,6 +170,8 @@ impl Rest {
     fn touch(&self, face: &Face) -> Vec<IVec3> {
         let n = face.normal;
         let wide = n.abs().element_sum();
+        // (a tree has thousands of bricks, and touches a hundred sprigs)
+        let mut within = (Vec3::ZERO, self.body.dims.as_vec3());
         let there: Box<dyn Fn(Vec3) -> bool + '_> = match face.other {
             None => {
                 let fills = land_fills(&self.land);
@@ -170,6 +180,8 @@ impl Rest {
             Some(id) => match self.others.iter().find(|o| o.id == id) {
                 None => return vec![],
                 Some(o) => {
+                    let corner = |i: i32| self.body.to_local(o.to_world((o.dims * IVec3::new(i & 1, i >> 1 & 1, i >> 2)).as_vec3()));
+                    within = (1..8).map(corner).fold((corner(0), corner(0)), |(lo, hi), p| (lo.min(p), hi.max(p)));
                     let fills = body_fills(o);
                     Box::new(move |p| fills((o.to_local(self.body.to_world(p)) / BRICK as f32).floor().as_ivec3()))
                 }
@@ -185,6 +197,9 @@ impl Rest {
         let mut out = vec![];
         for at in self.body.cells.places() {
             let corner = at * BRICK;
+            if corner.as_vec3().cmpgt(within.1 + 1.0).any() || (corner + BRICK).as_vec3().cmplt(within.0 - 1.0).any() {
+                continue;
+            }
             let near = (corner.as_vec3() + 0.5 * BRICK as f32).dot(n) - 0.5 * BRICK as f32 * wide;
             // (its cells may begin further in)
             if !planes.iter().any(|p| near < p + NEAR && near > p - BRICK as f32 * wide) {
@@ -231,21 +246,21 @@ impl Rest {
     /// Everything it touched, and what holds it, where that is in its pattern.
     fn touched(&self) -> Vec<Touch> {
         let from = offset(&self.body);
-        let of = |normal: Vec3, by: By, at: Vec<IVec3>| {
+        let of = |normal: Vec3, by: By, bears: bool, at: Vec<IVec3>| {
             let mut cells: BTreeMap<[i32; 3], Vec<IVec3>> = BTreeMap::new();
             for c in at {
                 let (chunk, local) = split_cell(c + from);
                 cells.entry(chunk.to_array()).or_default().push(local);
             }
-            Touch { normal: normal.as_dvec3(), by, cells: cells.into_iter().map(|(c, of)| (IVec3::from_array(c), of)).collect() }
+            Touch { normal: normal.as_dvec3(), by, bears, cells: cells.into_iter().map(|(c, of)| (IVec3::from_array(c), of)).collect() }
         };
-        let faces = self.jolt.faces.iter().map(|f| of(f.normal, By::Face, self.touch(f)));
+        let faces = self.jolt.faces.iter().map(|f| of(f.normal, By::Face, f.bears(), self.touch(f)));
         let ties = self.jolt.ties.iter().filter_map(|t| {
             let Ties::Holds(line) = t.does else { return None };
             let c = self.gripped(t)?;
             let round = (-GRIPS..=GRIPS).flat_map(|z| (-GRIPS..=GRIPS).flat_map(move |y| (-GRIPS..=GRIPS).map(move |x| IVec3::new(x, y, z))));
             let cells = round.filter(|d| d.length_squared() <= GRIPS * GRIPS).map(|d| c + d).filter(|&c| self.body.get(c) != AIR);
-            Some(of(line.unwrap_or_default(), if line.is_some() { By::Cord } else { By::Joint }, cells.collect()))
+            Some(of(line.unwrap_or_default(), if line.is_some() { By::Cord } else { By::Joint }, true, cells.collect()))
         });
         faces.chain(ties).collect()
     }
@@ -264,9 +279,25 @@ impl Rest {
         let of = |t: &Tie| {
             let Ties::Bears(force, turn) = t.does else { return None };
             let at = (t.at + from.as_vec3()).as_dvec3() * CELL;
-            Some(Pull { cell: self.gripped(t)? + from, at, force: force.as_dvec3(), turn: turn.as_dvec3() })
+            Some(Pull { cell: self.gripped(t)? + from, at, force: force.as_dvec3(), turn: turn.as_dvec3(), bed: false })
         };
-        self.jolt.ties.iter().filter_map(of).collect()
+        // (leaves bear nothing: the nearest twig has what presses on them)
+        let wood = |at: Vec3| {
+            let c = (at / BRICK as f32).floor().as_ivec3();
+            let round = (-CRUSHED..=CRUSHED).flat_map(|z| (-CRUSHED..=CRUSHED).flat_map(move |y| (-CRUSHED..=CRUSHED).map(move |x| IVec3::new(x, y, z))));
+            let holds = |b: IVec3| {
+                let inside = b.cmpge(IVec3::ZERO).all() && b.cmplt(self.body.cells.extent()).all();
+                let cells = inside.then(|| self.body.cells.brick(b * BRICK)).flatten()?;
+                let i = cells.iter().position(|&m| m != AIR && !crate::material::is_foliage(m))? as i32;
+                Some(b * BRICK + IVec3::new(i % BRICK, i / BRICK % BRICK, i / BRICK / BRICK))
+            };
+            round.filter_map(|d| Some((d.length_squared(), holds(c + d)?))).min_by_key(|&(far, c)| (far, c.to_array())).map(|n| n.1)
+        };
+        let crushed = self.jolt.crushed.iter().filter_map(|&(at, force)| {
+            let cell = wood(at)? + from;
+            Some(Pull { cell, at: (at + from.as_vec3()).as_dvec3() * CELL, force: force.as_dvec3(), turn: DVec3::ZERO, bed: true })
+        });
+        self.jolt.ties.iter().filter_map(of).chain(crushed).collect()
     }
 
     /// How it was stopped, if it is made of these nodes. The solver knows: it
@@ -288,6 +319,8 @@ struct Pull {
     at: DVec3,
     force: DVec3,
     turn: DVec3,
+    /// The crushed part of a crown does, that lies on the ground there.
+    bed: bool,
 }
 
 /// What it is that holds a body at a place.
@@ -298,13 +331,18 @@ enum By {
     /// A cord, along its line.
     Cord,
     Joint,
+    /// Twigs and leaves that are crushed between it and the ground. How hard
+    /// those push is known ([`Pull`]); they only take up what is left over
+    /// when a part of it has broken off.
+    Bed,
 }
 
 /// The cells of a body that rest against something, by the chunk of its
-/// pattern, and which way that pushes them.
+/// pattern, which way that pushes them, and whether it did ([`Face::bears`]).
 struct Touch {
     normal: DVec3,
     by: By,
+    bears: bool,
     cells: Vec<(IVec3, Vec<IVec3>)>,
 }
 
@@ -346,8 +384,46 @@ impl Hold {
         k * match self.by {
             By::Face => across + (far - across) * 0.5,
             By::Cord => across + (far - across) * LOST,
-            By::Joint => far,
+            By::Joint | By::Bed => far,
         }
+    }
+}
+
+/// What the wood of a felled tree is asked, to what the same timber would be if
+/// it were sawn and dry, at each face that it could break along. It is as green
+/// as on the root, and a branch has grown as thick as it had to be for what it
+/// bore there: as in [`Frame::analyse`], for what stands.
+struct Growth(FastMap<(usize, i32), Vec<(DVec3, f64)>>);
+
+impl Growth {
+    /// So stiff is it held where it grew from, newtons a metre: it does not
+    /// give.
+    const ROOTED: f64 = 1e10;
+
+    fn of(frame: &Frame) -> Self {
+        let mut out: FastMap<(usize, i32), Vec<(DVec3, f64)>> = FastMap::default();
+        // (it grew out of its thickest part, and upwards: a body keeps the
+        // pattern that it had when it stood)
+        let thickest = frame.bonds.iter().max_by(|a, b| a.section.area.total_cmp(&b.section.area));
+        let ends = thickest.into_iter().flat_map(|b| [b.a, b.b]).filter(|&n| (n as usize) < frame.nodes.len());
+        let Some(foot) = ends.min_by(|&a, &b| frame.nodes[a as usize].at().y.total_cmp(&frame.nodes[b as usize].at().y)) else { return Self(out) };
+        let at = frame.nodes[foot as usize].at();
+        let root = Hold { at, normal: DVec3::Y, by: By::Joint, stiffness: Self::ROOTED, bears: true, of: (usize::MAX, IVec3::ZERO) };
+        let along = DVec3::Y * f64::from(crate::physics::GRAVITY_MS2);
+        let stands = Moves { com: middle(&frame.nodes), along, ..Moves::default() };
+        let weight = forces(frame, &mut [(frame.block[foot as usize], root)], &[], &stands).0.unwrap_or_default();
+        for (i, b) in frame.bonds.iter().enumerate() {
+            let usage = weight.get(i).copied().flatten().map_or(0.0, |f| b.section.usage(&f));
+            let grown = if b.section.area < BRANCH_M2 { (GROWN / usage).min(1.0) } else { 1.0 };
+            out.entry((b.section.axis, b.section.plane)).or_default().push((b.section.centre, b.section.greener() * grown));
+        }
+        Self(out)
+    }
+
+    /// (What is left of a face that cracked in part is still the same wood.)
+    fn asks(&self, face: &Section) -> f64 {
+        let near = self.0.get(&(face.axis, face.plane)).into_iter().flatten();
+        near.min_by(|a, b| a.0.distance_squared(face.centre).total_cmp(&b.0.distance_squared(face.centre))).map_or(1.0, |n| n.1)
     }
 }
 
@@ -361,6 +437,8 @@ struct Look {
     /// The frame that it makes; None if there is nothing in it that could
     /// break.
     frame: Option<Arc<Frame>>,
+    /// Of a tree and what comes off it.
+    growth: Option<Arc<Growth>>,
 }
 
 /// Put the cells of a body where they are in its pattern.
@@ -374,9 +452,10 @@ fn lay_out(world: &mut World, cells: &crate::body_cells::BodyCells, offset: IVec
 
 impl Look {
     /// `was`: how the body that this one was part of looked. `shut`: where it
-    /// has cracked and only stands on itself.
-    fn new(was: Option<&Look>, cells: &crate::body_cells::BodyCells, offset: IVec3, shut: Arc<[Place]>) -> Self {
-        let mut survey = was.map_or_else(Survey::default, |w| w.survey.fork());
+    /// has cracked and only stands on itself. `felled`: it is a tree.
+    fn new(was: Option<&Look>, cells: &crate::body_cells::BodyCells, offset: IVec3, shut: Arc<[Place]>, felled: bool) -> Self {
+        // (a limb is in a few of the thousands of chunks of its tree)
+        let mut survey = was.map_or_else(Survey::default, |w| w.survey.within(offset, offset + cells.dims()));
         survey.shut = shut;
         let kinds = Arc::new(Kinds::loose());
         let from = offset / BRICK;
@@ -398,7 +477,9 @@ impl Look {
         let most = groups.into_iter().filter(|g| g.nodes.len() > 1).max_by(|a, b| mass(a).total_cmp(&mass(b)));
         let frame = most.map(|g| Arc::new(survey.frame(g, BLOCKS, &kinds)));
         survey.forget();
-        Self { survey, kinds, frame }
+        let grew = || frame.as_ref().filter(|_| felled).map(|f| Arc::new(Growth::of(f)));
+        let growth = was.and_then(|w| w.growth.clone()).or_else(grew);
+        Self { survey, kinds, frame, growth }
     }
 }
 
@@ -430,6 +511,7 @@ struct Crack {
 struct Run {
     survey: Survey,
     kinds: Arc<Kinds>,
+    growth: Option<Arc<Growth>>,
     /// What has not been asked yet, of all that something holds.
     parts: Vec<Arc<Frame>>,
     touches: Vec<Touch>,
@@ -533,7 +615,11 @@ impl Run {
         let frame = look.frame.clone()?;
         let (touches, pulls) = (rest.touched(), rest.pulls());
         let whole = rest.stopped(&frame.nodes);
-        Some(Self { parts: vec![frame], touches, pulls, whole, ..Self::over(look.survey.fork(), look.kinds.clone()) })
+        let growth = look.growth.clone();
+        // (what only touches it bears when it comes down on that)
+        let idle = (0..).zip(&touches).filter(|(_, t)| !t.bears);
+        let lifted = idle.flat_map(|(i, t)| t.cells.iter().map(move |c| (i, c.0))).collect();
+        Some(Self { parts: vec![frame], growth, touches, pulls, whole, lifted, ..Self::over(look.survey.fork(), look.kinds.clone()) })
     }
 
     /// One that has nothing to ask.
@@ -541,6 +627,7 @@ impl Run {
         Self {
             survey,
             kinds,
+            growth: None,
             parts: vec![],
             touches: vec![],
             pulls: vec![],
@@ -590,6 +677,12 @@ impl Run {
                 }
             }
         }
+        for p in self.pulls.iter().filter(|p| p.bed) {
+            let (c, local) = split_cell(p.cell);
+            let Some(l) = self.survey.tiles.get(&c).and_then(|t| t.lump_at(local)) else { continue };
+            let bed = Hold { at: p.at, normal: DVec3::Y, by: By::Bed, stiffness: BED, bears: true, of: (usize::MAX, c) };
+            out.entry((c.to_array(), l)).or_default().push(bed);
+        }
         out
     }
 
@@ -632,7 +725,13 @@ impl Run {
             for (_, h) in &own {
                 _ = if h.bears { self.lifted.remove(&h.of) } else { self.lifted.insert(h.of) };
             }
-            if let Some(forces) = forces {
+            if let Some(mut forces) = forces {
+                if let Some(growth) = &self.growth {
+                    for (f, b) in forces.iter_mut().zip(&frame.bonds).filter_map(|(f, b)| Some((f.as_mut()?, b))) {
+                        let asks = growth.asks(&b.section);
+                        f.iter_mut().for_each(|f| *f *= asks);
+                    }
+                }
                 self.crack(&frame, &forces, &mut cells, &mut out.panes);
             }
             self.spent += (self.cracks.len() - before.0) as f64 * CRACK_US;
@@ -803,8 +902,9 @@ struct Known {
     /// It may be that those go all through it, and then it is no longer one:
     /// that is what is found out first.
     joined: bool,
-    /// Its cells when it was looked through, and whether it has cracked since.
-    solid: usize,
+    /// What it weighed when it was looked through, kg, and whether it has
+    /// cracked since. (A tree that loses its leaves is the same as before.)
+    kg: f32,
     stale: bool,
     look: Option<Arc<Look>>,
     work: Option<(u64, Task<Look>)>,
@@ -928,24 +1028,33 @@ impl Snap {
     }
 }
 
-/// How hard a body was pushed: into it by what it lies on or runs into, and
-/// along that, both to its weight. A wall bears ten times its weight from
+/// How hard a body was pushed: by all that stopped it, at its ends, and along
+/// what it lies on, both to its weight. A wall bears ten times its weight from
 /// below and falls to pieces when a tenth of that goes along its foot, so the
 /// one says nothing about the other.
+///
+/// It is how it was stopped that it is asked about ([`Rest::stopped`]), so that
+/// is what it bore, and not all that presses on it added up: in a heap that is
+/// many times as much, one way on this side and the other way on that. (A house
+/// that was squeezed with 85 times its weight and lay still was taken to have
+/// borne a blow as hard. None of those that did hit it was worth a question any
+/// more.)
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Pushed {
-    into: f32,
+    stopped: f32,
     along: f32,
 }
 
 impl Pushed {
     fn by(j: &Jolt, b: &VoxelBody) -> Self {
-        Self { into: j.hard, along: j.rubs.length() / (b.mass.mass_kg * crate::physics::GRAVITY_MS2) }
+        let ends = b.dims.as_vec3().length() * 0.5 * VOXEL_M;
+        let stopped = j.speeds.0.length() + j.speeds.1.length() * ends;
+        Self { stopped: stopped / crate::physics::GRAVITY_MS2, along: j.rubs.length() / (b.mass.mass_kg * crate::physics::GRAVITY_MS2) }
     }
 
     /// How many times as hard as when `borne` it is, one way or the other.
     fn over(&self, borne: &Self) -> f32 {
-        (self.into / borne.into.max(f32::MIN_POSITIVE)).max(self.along / borne.along.max(FAINT))
+        (self.stopped / borne.stopped.max(f32::MIN_POSITIVE)).max(self.along / borne.along.max(FAINT))
     }
 }
 
@@ -963,40 +1072,45 @@ fn opens(solid: usize, faces: usize) -> u64 {
 
 /// Is it something that could go to pieces under what stops it?
 fn bears(b: &VoxelBody) -> bool {
-    b.fall.is_none() && b.mass.mass_kg >= HEAVY_KG && b.dims.max_element() > LONG
+    b.mass.mass_kg >= if b.fall.is_some() { LIMB_KG } else { HEAVY_KG } && b.dims.max_element() > LONG
 }
 
 impl Strain {
     /// The bodies whose contacts are of interest, sorted; none that `flows`.
     pub(crate) fn heeds(&self, bodies: &[VoxelBody], flows: impl Fn(u64) -> bool) -> Vec<u64> {
-        if !self.on {
-            return vec![];
-        }
-        bodies.iter().filter(|b| !b.sleeping && bears(b) && !flows(b.id)).map(|b| b.id).collect()
+        bodies.iter().filter(|b| !b.sleeping && self.asks_of(b) && !flows(b.id)).map(|b| b.id).collect()
+    }
+
+    /// Is this body asked what it bears? A tree that was felled always is,
+    /// whether or not loads break what is built: its limbs give way under it.
+    pub(crate) fn asks_of(&self, b: &VoxelBody) -> bool {
+        (self.on || b.fall.is_some()) && bears(b)
     }
 
     /// The bodies that could go to pieces, sorted, and how hard the ground may
     /// shake each of them, to its weight, before it has to be asked about that.
     pub(crate) fn frail(&self, bodies: &[VoxelBody]) -> Vec<(u64, f32)> {
-        if !self.on {
-            return vec![];
-        }
         let known = |b: &VoxelBody| self.loose.known.get(&b.id).map_or(FAINT, Known::bears);
-        bodies.iter().filter(|b| bears(b)).map(|b| (b.id, known(b))).collect()
+        bodies.iter().filter(|b| self.asks_of(b)).map(|b| (b.id, known(b))).collect()
     }
 
     /// The bodies have moved, and were pushed like this meanwhile.
     pub(crate) fn feel(&mut self, tick: u64, world: &World, bodies: &[VoxelBody], jolts: BTreeMap<u64, Jolt>) {
-        if !self.on {
-            return;
-        }
+        let on = self.on;
         let of = |id: u64| bodies.binary_search_by_key(&id, |b| b.id).ok().map(|i| &bodies[i]);
+        // (a tree as it was has thousands of pages of cells that nobody else
+        // has any more: to free those took 8 ms of a tick)
+        let (mut gone, mut past) = (vec![], vec![]);
         self.loose.known.retain(|&id, k| {
-            let b = of(id).filter(|b| bears(b));
+            let b = of(id).filter(|b| (on || b.fall.is_some()) && bears(b));
             if b.is_some_and(|b| !b.sleeping) {
                 k.awake = tick;
             }
-            k.work.is_some() || b.is_some() && tick < k.awake + KEPT
+            let stays = k.work.is_some() || b.is_some() && tick < k.awake + KEPT;
+            if !stays {
+                gone.push(std::mem::take(k));
+            }
+            stays
         });
         let mut land = None;
         for (id, jolt) in jolts {
@@ -1010,11 +1124,14 @@ impl Strain {
                 if !k.waits {
                     (k.since, k.waits) = (tick, true);
                 }
-                k.next = Some((tick, pushed, Rest { body: b.clone(), land, others, jolt }));
+                past.extend(k.next.replace((tick, pushed, Rest { body: b.clone(), land, others, jolt })));
             }
         }
         for (&id, k) in &mut self.loose.known {
-            k.next.take_if(|n| n.0 + PAST < tick && of(id).is_none_or(|b| has_moved(&n.2.body, b)));
+            past.extend(k.next.take_if(|n| n.0 + PAST < tick && of(id).is_none_or(|b| has_moved(&n.2.body, b))));
+        }
+        if !(gone.is_empty() && past.is_empty()) {
+            crate::crew::discard((gone, past));
         }
     }
 
@@ -1042,7 +1159,12 @@ impl Strain {
     }
 
     /// Set to work on what is asked about the bodies, as far as there are
-    /// threads for it: who has asked for longest comes first.
+    /// threads for it. First comes who has asked for longest, and the heavier he
+    /// is the more that counts: two tonnes that waited for a second go before
+    /// one that did. (A house that comes down lies among hundreds of pieces that
+    /// it lost. Behind all of those it waited for eight seconds, and the blow
+    /// that was to break it was forgotten by then. It takes a twentieth of the
+    /// time that they do.)
     pub(crate) fn look_into(&mut self, tick: u64, bodies: &[VoxelBody]) {
         let Loose { known, cracking } = &mut self.loose;
         for k in known.values_mut() {
@@ -1050,13 +1172,16 @@ impl Strain {
                 k.look = Some(Arc::new(task.wait()));
             }
         }
-        // (may it wait, since when, for which body, and in which of the runs:
-        // what is not pushed any harder than it bore has the time)
-        let runs = cracking.iter().enumerate().filter_map(|(i, c)| c.asks.as_ref().map(|_| (false, c.since, c.ids[0], Some(i))));
-        let mut asking: Vec<(bool, u64, u64, Option<usize>)> = runs.collect();
+        let kg = |id: u64| bodies.binary_search_by_key(&id, |b| b.id).map_or(0.0, |i| bodies[i].mass.mass_kg);
+        let urgent = |since: u64, kg: f32| std::cmp::Reverse((tick - since + 1) * (kg as u64 + 1));
+        // (may it wait, how urgent is it, for which body, and in which of the
+        // runs: what is not pushed any harder than it bore has the time)
+        let runs = cracking.iter().enumerate().filter(|(_, c)| c.asks.is_some());
+        let runs = runs.map(|(i, c)| (false, urgent(c.since, c.ids.iter().map(|&id| kg(id)).sum()), c.ids[0], Some(i)));
+        let mut asking: Vec<_> = runs.collect();
         let busy: FastSet<u64> = cracking.iter().flat_map(|c| &c.ids).copied().collect();
         let ask = known.iter().filter(|(id, k)| k.work.is_none() && !busy.contains(id));
-        asking.extend(ask.filter_map(|(&id, k)| Some((k.mild()?, k.since, id, None))));
+        asking.extend(ask.filter_map(|(&id, k)| Some((k.mild()?, urgent(k.since, kg(id)), id, None))));
         asking.sort_unstable_by_key(|a| (a.0, a.1, a.2));
         for (_, _, id, run) in asking {
             if let Some(i) = run {
@@ -1078,14 +1203,15 @@ impl Strain {
                 cracking.push(Cracking { ids: vec![id], lost: crate::body::Motion::default(), since: k.since, asks: None, work });
                 continue;
             }
-            if k.stale || (b.solid as f32) < LESS * k.solid as f32 || k.solid == 0 {
+            if k.stale || b.mass.mass_kg < LESS * k.kg || k.kg == 0.0 {
                 // it is another one than it was
                 let Some((row, due)) = self.rows.for_what_is_loose(tick, LOOK_US + (b.solid / CELLS_A_US) as u64) else { continue };
                 let (cells, offset, was) = (b.cells.clone(), offset(b), k.look.clone());
                 k.shut.retain(|o| o.meets(offset, offset + b.dims));
                 let shut = k.shut.iter().map(|o| o.place).collect();
-                let look = move || Look::new(was.as_deref(), &cells, offset, shut);
-                (k.solid, k.stale, k.borne) = (b.solid, false, Pushed::default());
+                let felled = b.fall.is_some();
+                let look = move || Look::new(was.as_deref(), &cells, offset, shut, felled);
+                (k.kg, k.stale, k.borne) = (b.mass.mass_kg, false, Pushed::default());
                 k.work = Some((due, Task::given(|job| crate::crew::queue(row, job), look)));
                 continue;
             }
@@ -1160,7 +1286,7 @@ mod tests {
         use crate::material::ids::BRICK as M;
         let cells: Vec<_> = (0..320 * 32 * 32).map(|i| (IVec3::new(i % 320, i / 320 % 32, i / 320 / 32), M)).collect();
         let b = VoxelBody::from_world_cells(1, &cells);
-        let frame = Look::new(None, &b.cells, offset(&b), Arc::default()).frame.expect("ten blocks");
+        let frame = Look::new(None, &b.cells, offset(&b), Arc::default(), false).frame.expect("ten blocks");
         assert_eq!(frame.blocks.len(), 10);
         let weight = f64::from(b.mass.mass_kg) * 9.81;
         let at = |x: f64| DVec3::new(x, 0.0, 0.2);
@@ -1184,7 +1310,7 @@ mod tests {
         assert!((0.93..1.0).contains(&bends(&f)), "{} of the book's: {f:?}", bends(&f));
         assert!(f[1].abs() < 0.02 * weight, "{f:?}");
         // and by a quarter of what hangs in the middle, as heavy as itself
-        let pull = Pull { cell: IVec3::ZERO, at: at(1.99), force: DVec3::NEG_Y * weight, turn: DVec3::ZERO };
+        let pull = Pull { cell: IVec3::ZERO, at: at(1.99), force: DVec3::NEG_Y * weight, turn: DVec3::ZERO, bed: false };
         let more = bent(&[(on(1.99), pull)]);
         assert!((2.7..3.0).contains(&bends(&more)), "{} of the book's: {more:?}", bends(&more));
         // Hung up in the middle by one cord both of its halves pull it down
@@ -1214,7 +1340,8 @@ mod tests {
             for _ in 0..ticks {
                 let spots = [0.0, 160.0].iter().flat_map(|&x| [0.0, 16.0].map(|z| (Vec3::new(x, 0.0, z), press * weight / 4.0))).collect();
                 let face = Face { normal: Vec3::Y, other: None, spots };
-                let jolt = Jolt { faces: vec![face], hard: press, rubs: Vec3::X * along * weight, ..Default::default() };
+                let speeds = (Vec3::new(along, press, 0.0) * crate::physics::GRAVITY_MS2, Vec3::ZERO);
+                let jolt = Jolt { faces: vec![face], rubs: Vec3::X * along * weight, speeds, ..Default::default() };
                 tick += 1;
                 strain.feel(tick, &world, &bodies, BTreeMap::from([(1, jolt)]));
                 strain.snaps(tick);
@@ -1249,7 +1376,7 @@ mod tests {
         let blow = |hard: f32| {
             let spots = [2.0, long as f32 - 2.0].iter().flat_map(|&x| [2.0, 78.0].map(|z| (Vec3::new(x, 0.0, z), hard * weight / 4.0))).collect();
             let speeds = (Vec3::Y * hard * crate::physics::GRAVITY_MS2, Vec3::ZERO);
-            BTreeMap::from([(1, Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], hard, speeds, ..Default::default() })])
+            BTreeMap::from([(1, Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], speeds, ..Default::default() })])
         };
         let mut strain = Strain { on: true, ..Default::default() };
         let cracked = (1..200).find(|&tick| {
@@ -1262,6 +1389,39 @@ mod tests {
         strain.loose.known.get_mut(&1).expect("it cracked").next = None;
         strain.feel(tick, &land, &bodies, blow(2.0));
         assert_eq!(strain.loose.known[&1].mild(), Some(false));
+    }
+
+    /// What lies still between two others bears nothing but its weight, however
+    /// hard they squeeze it. It is not known to hold then when something hits
+    /// it.
+    #[test]
+    fn what_was_squeezed_is_not_known_to_bear_a_blow() {
+        use crate::material::ids::BRICK as M;
+        let cells: Vec<_> = (0..160 * 160 * 32).map(|i| (IVec3::new(i % 160, i / 160 % 160, i / 160 / 160), M)).collect();
+        let bodies = [VoxelBody::from_world_cells(1, &cells)];
+        let mut world = World::new();
+        world.fill_box(IVec3::new(-32, -32, -32), IVec3::new(192, 0, 64), M);
+        let weight = bodies[0].mass.mass_kg * crate::physics::GRAVITY_MS2;
+        let pushed = |squeezed: f32, stopped: f32| {
+            let on = |normal: Vec3, x: [f32; 2], y: [f32; 2], force: f32| {
+                let spots = [(x[0], y[0]), (x[1], y[1])].iter().flat_map(|&(x, y)| [0.0, 32.0].map(|z| (Vec3::new(x, y, z), force * weight / 4.0))).collect();
+                Face { normal, other: None, spots }
+            };
+            let sides = [(Vec3::X, 0.0), (Vec3::NEG_X, 160.0)].map(|(n, x)| on(n, [x; 2], [0.0, 160.0], squeezed));
+            let faces = sides.into_iter().filter(|_| squeezed > 0.0).chain([on(Vec3::Y, [0.0, 160.0], [0.0; 2], stopped)]).collect();
+            let speeds = (Vec3::Y * stopped * crate::physics::GRAVITY_MS2, Vec3::ZERO);
+            BTreeMap::from([(1, Jolt { faces, speeds, ..Default::default() })])
+        };
+        let mut strain = Strain { on: true, ..Default::default() };
+        let held = (1..200).find(|&tick| {
+            strain.feel(tick, &world, &bodies, pushed(40.0, 1.0));
+            assert!(strain.snaps(tick).is_empty(), "it stands on its whole foot");
+            strain.look_into(tick, &bodies);
+            strain.loose.asked(1).is_some_and(|at| tick > at + AGAIN / 2)
+        });
+        let tick = held.expect("it has its turn") + 1;
+        strain.feel(tick, &world, &bodies, pushed(0.0, 4.0));
+        assert_eq!(strain.loose.known[&1].mild(), Some(false), "four times as hard as it lay there");
     }
 
     /// Who waits for his turn keeps his place in the queue, also if he moves
@@ -1283,7 +1443,8 @@ mod tests {
         for tick in 1..=4 * PAST {
             bodies[0].pos.x += 0.2;
             let spots = [0.0, 160.0].iter().flat_map(|&x| [0.0, 16.0].map(|z| (Vec3::new(x, 0.0, z), weight / 4.0))).collect();
-            let jolt = Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], hard: 1.0, ..Default::default() };
+            let speeds = (Vec3::Y * crate::physics::GRAVITY_MS2, Vec3::ZERO);
+            let jolt = Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], speeds, ..Default::default() };
             strain.feel(tick, &world, &bodies, BTreeMap::from([(1, jolt)]));
             strain.look_into(tick, &bodies);
             asked_about.extend(strain.loose.known[&1].next.as_ref().map(|n| n.0));
@@ -1291,6 +1452,74 @@ mod tests {
         asked_about.dedup();
         assert!(asked_about.len() > 2, "it was never pushed anew: {asked_about:?}");
         assert_eq!(strain.loose.known[&1].since, asked_about[0]);
+    }
+
+    /// What is heavy does not wait for all that is light, and that has its turn
+    /// too.
+    #[test]
+    fn a_house_goes_before_its_bricks() {
+        use crate::material::ids::BRICK as M;
+        let block = |id: u64, size: IVec3| {
+            let cells = (0..size.element_product()).map(|i| (IVec3::new(i % size.x, i / size.x % size.y, i / size.x / size.y), M));
+            VoxelBody::from_world_cells(id, &cells.collect::<Vec<_>>())
+        };
+        let (small, one) = (600, block(1, IVec3::new(160, 16, 16)));
+        let mut bodies = vec![one; small as usize];
+        bodies.iter_mut().zip(1..).for_each(|(b, id)| b.id = id);
+        bodies.push(block(small + 1, IVec3::new(320, 160, 32)));
+        assert!(bears(&bodies[0]) && bodies[small as usize].mass.mass_kg > 30.0 * bodies[0].mass.mass_kg);
+        let world = World::new();
+        let mut strain = Strain { on: true, ..Default::default() };
+        let mut first = BTreeMap::new();
+        for tick in 1..2_000 {
+            // (the large one comes down when all the others have asked already)
+            let jolts = bodies.iter().filter(|b| b.id <= small || tick > 10).map(|b| {
+                let (size, weight) = (b.dims.as_vec3(), b.mass.mass_kg * crate::physics::GRAVITY_MS2);
+                let spots = [0.0, size.x].iter().flat_map(|&x| [0.0, size.z].map(|z| (Vec3::new(x, 0.0, z), weight / 4.0))).collect();
+                let speeds = (Vec3::Y * crate::physics::GRAVITY_MS2, Vec3::ZERO);
+                (b.id, Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], speeds, ..Default::default() })
+            });
+            strain.feel(tick, &world, &bodies, jolts.collect());
+            strain.snaps(tick);
+            strain.look_into(tick, &bodies);
+            for b in &bodies {
+                strain.loose.asked(b.id).map(|at| *first.entry(b.id).or_insert(at));
+            }
+            if first.len() == bodies.len() {
+                break;
+            }
+        }
+        let others = (1..=small).map(|id| first.get(&id).copied().expect("everybody has his turn"));
+        let (house, last) = (first[&(small + 1)], others.max().expect("there are some"));
+        assert!(house < 30 && last > 3 * house, "the large one in tick {house}, the last of the others in {last}");
+    }
+
+    /// What comes off something large is looked through by itself, and is what
+    /// it would be if nothing had been known of it. (Every limb took all of its
+    /// tree along: 30 ms for what was to be there in 3.)
+    #[test]
+    fn a_part_is_looked_through_without_the_whole() {
+        use crate::material::ids::BRICK as M;
+        let (long, thick) = (640, 16);
+        let cells: Vec<_> = (0..long * thick * thick).map(|i| (IVec3::new(i % long, i / long % thick, i / long / thick), M)).collect();
+        let b = VoxelBody::from_world_cells(1, &cells);
+        let whole = Look::new(None, &b.cells, offset(&b), Arc::default(), false);
+        let saw: Vec<_> = cells.iter().filter(|c| c.0.x == 100).copied().collect();
+        let mut left = b.clone();
+        left.take_cells(&saw);
+        let parts = left.into_parts_on(&saw, b.motion(), &mut 2, crate::RES);
+        let part = parts.iter().min_by_key(|p| p.solid).expect("two parts");
+        let known = Look::new(Some(&whole), &part.cells, offset(part), Arc::default(), false);
+        assert!(whole.survey.world.chunk_coords().count() == 20 && known.survey.world.chunk_coords().count() <= 4);
+        let new = Look::new(None, &part.cells, offset(part), Arc::default(), false);
+        let told = |l: &Look| {
+            let f = l.frame.as_ref().expect("lumps");
+            (
+                f.nodes.iter().map(|n| (n.chunk, n.lump, n.lump().mass)).collect::<Vec<_>>(),
+                f.bonds.iter().map(|b| (b.a, b.b, b.section.area)).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(told(&known), told(&new));
     }
 
     /// What a bond is asked to stand is what a crack in it takes, also where it
@@ -1302,7 +1531,7 @@ mod tests {
         let there = |c: IVec3| !(c.x == 20 && c.y >= 2 || c.x == 18 && c.y < 14);
         let cells: Vec<_> = (0..64 * 16 * 16).map(|i| IVec3::new(i % 64, i / 64 % 16, i / 1024)).filter(|c| there(*c)).map(|c| (c, M)).collect();
         let b = VoxelBody::from_world_cells(1, &cells);
-        let look = Look::new(None, &b.cells, offset(&b), Arc::default());
+        let look = Look::new(None, &b.cells, offset(&b), Arc::default(), false);
         let frame = look.frame.expect("two lumps");
         let bond = &frame.bonds[0];
         assert!(bond.neck && frame.bonds.len() == 1);
@@ -1352,6 +1581,45 @@ mod tests {
         assert_eq!(on_both.len(), at(0, 0..48) + at(16, 112..160), "and with nothing else");
     }
 
+    /// A slab on three piers, which the solver has lie on two of them, as it
+    /// may: it lies on the third all the same. (A box of 3 kg that was fixed
+    /// to a column of a house woke it up; its floor was found to lie on three
+    /// of its six columns in the next tick, and broke.)
+    #[test]
+    fn what_it_only_touches_bears_it_too() {
+        use crate::material::ids::BRICK as M;
+        let (long, thick, wide) = (240, 8, 80);
+        let bar = |id: u64, lo: IVec3, hi: IVec3| {
+            let d = hi - lo;
+            let cells: Vec<_> = (0..d.element_product()).map(|i| (lo + IVec3::new(i % d.x, i / d.x % d.y, i / d.x / d.y), M)).collect();
+            VoxelBody::from_world_cells(id, &cells)
+        };
+        let b = bar(1, IVec3::ZERO, IVec3::new(long, thick, wide));
+        let look = Look::new(None, &b.cells, offset(&b), Arc::default(), false);
+        let weight = b.mass.mass_kg * 9.81;
+        let at = [0, 112, 224];
+        // (it is set down that hard, in g)
+        let g = 2.5;
+        let others: Vec<_> = (2..).zip(at).map(|(id, x)| bar(id, IVec3::new(x, -32, 0), IVec3::new(x + 16, 0, wide))).collect();
+        let broken = |bears: [Option<f32>; 3]| {
+            let faces = (2..).zip(at).zip(bears).filter_map(|((id, x), share)| {
+                let spot = |z: f32| (Vec3::new(x as f32 + 8.0, 0.0, z), share.unwrap_or_default() * 0.5 * weight * g);
+                share.map(|_| Face { normal: Vec3::Y, other: Some(id), spots: vec![spot(2.0), spot(78.0)] })
+            });
+            let jolt = Jolt { faces: faces.collect(), speeds: (Vec3::Y * 9.81 * g, Vec3::ZERO), ..Default::default() };
+            let rest = Rest { body: b.clone(), land: Arc::new(World::new()), others: others.clone(), jolt };
+            let mut run = Run::new(&look, &rest).expect("it could break");
+            while run.goes_on() {
+                run.round();
+            }
+            !run.out.cells.is_empty()
+        };
+        assert!(!broken([Some(0.2), Some(0.6), Some(0.2)]), "it stands on all three");
+        assert!(broken([Some(0.5), None, Some(0.5)]), "there is nothing under its middle");
+        assert!(!broken([Some(0.5), Some(0.0), Some(0.5)]), "there is a pier under its middle");
+        assert!(!broken([Some(0.0), Some(1.0), Some(0.0)]), "nor does it hang over the one in the middle");
+    }
+
     /// Cracks run ragged, and so what they part is told by the cells that are
     /// left: a box that they went all through comes apart, and its parts are
     /// the same in the cells as in the frame.
@@ -1362,14 +1630,13 @@ mod tests {
         let (long, thick, wide) = (240, 8, 80);
         let cells: Vec<_> = (0..long * thick * wide).map(|i| (IVec3::new(i % long, i / long % thick, i / long / thick), M)).collect();
         let b = VoxelBody::from_world_cells(1, &cells);
-        let look = Look::new(None, &b.cells, offset(&b), Arc::default());
+        let look = Look::new(None, &b.cells, offset(&b), Arc::default(), false);
         let mut land = World::new();
         land.fill_box(IVec3::new(-32, -32, 0), IVec3::new(8, 0, wide), M);
         land.fill_box(IVec3::new(long - 8, -32, 0), IVec3::new(long + 32, 0, wide), M);
         let weight = b.mass.mass_kg * 9.81;
         let spots = [2.0, long as f32 - 2.0].iter().flat_map(|&x| [(Vec3::new(x, 0.0, 2.0), 5.0 * weight), (Vec3::new(x, 0.0, 78.0), 5.0 * weight)]).collect();
-        let jolt =
-            Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], hard: 20.0, speeds: (Vec3::Y * 20.0 * 9.81, Vec3::ZERO), ..Default::default() };
+        let jolt = Jolt { faces: vec![Face { normal: Vec3::Y, other: None, spots }], speeds: (Vec3::Y * 20.0 * 9.81, Vec3::ZERO), ..Default::default() };
         let rest = Rest { body: b.clone(), land: Arc::new(land), others: vec![], jolt };
         // a third of the 1280 that lie on something
         assert_eq!(rest.touched()[0].cells.iter().map(|c| c.1.len()).sum::<usize>(), 1280 / 3);

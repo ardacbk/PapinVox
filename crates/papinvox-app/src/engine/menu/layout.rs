@@ -5,93 +5,88 @@ impl Menu {
         let hover = self.register(c, b, a);
         let [x, y, w, h] = b;
         let danger = matches!(a, Action::Quit | Action::DeleteSlot);
-        let accent = if danger { CORAL } else { GOLD };
-        let face = if hover {
-            accent
-        } else if selected {
-            MINT
-        } else {
-            TILE
+        let accent = if danger { CORAL } else { self.accent };
+        let face = match (hover, selected) {
+            (true, _) => mix(accent, LIGHT, 0.30),
+            (_, true) => accent,
+            _ => mix(TILE, self.accent, 0.07),
         };
-        let ink = if hover || selected {
-            INK
-        } else if danger {
-            CORAL
-        } else {
-            LIGHT
+        let ink = match (hover || selected, danger) {
+            (true, _) => INK,
+            (_, true) => CORAL,
+            _ => LIGHT,
         };
-        c.rect([x, y + 1, w, h - 2], face);
-        c.rect([x + 1, y, w - 2, h], face);
-        if hover || selected {
-            c.rect([x + 2, y + h - 2, w - 4, 2], tint(face, 0.81));
-        }
+        c.raised(b, face);
         let label = fit(c.lang.text(label), w - 6, false);
-        c.centre(x + w / 2, y + (h - 7) / 2, &label, ink);
+        c.centre(x + w / 2, y + (h - 8) / 2, &label, ink);
     }
 
     pub(super) fn draw(&mut self, ui: &mut Ui, e: &Engine, help: &[(String, String)], game: &impl Game) {
         self.hits.clear();
-        if self.page == Page::Quick {
-            self.quick_drawer(ui, e);
-            return;
-        }
         if self.page == Page::World {
             self.home(ui, e, game);
             return;
         }
-        let (w, h) = (ui.size.0 as f32, ui.size.1 as f32);
-        ui.rect(0., 0., w, h, fade(INK, 0.7));
-        let mut c = Canvas::fit_frame(ui, e.language());
-        if self.page == Page::Exit {
-            self.exit(&mut c, e);
-            return;
-        }
-        // A single quiet surface. The active page owns the entire interior.
-        c.rect([2, 4, 544, 300], fade(rgb(0x031112), 0.62));
-        c.rect([0, 2, 544, 296], fade(NIGHT, 0.989));
-        c.rect([2, 0, 540, 2], NIGHT);
-        c.rect([2, 298, 540, 2], NIGHT);
-        c.rect([2, 0, 540, 1], LINE);
-        c.rect([18, 42, 508, 1], LINE);
-        c.rect([18, 266, 508, 1], LINE);
-        let section = match self.page {
-            Page::Inventory | Page::Tools | Page::Workshop | Page::Box => "Pack",
-            Page::Settings | Page::Controls => "Options",
-            Page::Saves => "Saves",
-            Page::Game => game.menu_title().unwrap_or("Game"),
-            Page::Build => e.builder.as_ref().and_then(|b| b.menu_title()).unwrap_or("Build"),
-            _ => "",
+        let own = |title, action, icon, dock| MenuInfo { title, action, icon, dock, accent: LEAF, handle: false };
+        let system = |title| MenuInfo { title, action: "", icon: Tool::Build, dock: Dock::Centre, accent: GOLD, handle: false };
+        let info = match self.page {
+            Page::Settings | Page::Controls => system("Settings"),
+            Page::Saves => system("Saves"),
+            Page::Exit => system("Quit game?"),
+            Page::Game(menu) => match game.menus().into_iter().find(|m| m.action == menu) {
+                Some(info) => info,
+                // (the game has it no more: another world)
+                None => return self.home(ui, e, game),
+            },
+            Page::Build => match e.builder.as_ref().and_then(|b| b.menu()) {
+                Some(info) => info,
+                None => return self.home(ui, e, game),
+            },
+            Page::Quick => own("Tools", action::CATALOGUE, Tool::Axe, Dock::Right),
+            Page::Inventory => own("Pack", action::INVENTORY, Tool::Skiff, Dock::Centre),
+            _ => own("Pack", action::PACK, Tool::Skiff, Dock::Centre),
         };
-        let back = self.register(&c, [8, 8, 30, 28], Action::Page(Page::World));
-        c.chevron(20, 18, true, if back { LIGHT } else { GOLD });
-        c.bold(36, 14, 2, section, PAPER);
+        Self::veil(ui, info.dock);
+        let mut c = Canvas::docked(ui, e.language(), info.dock);
+        let c = &mut c;
+        if self.page == Page::Exit {
+            self.accent = info.accent;
+            return self.exit(c, e);
+        }
+        let of_system = matches!(self.page, Page::Settings | Page::Controls | Page::Saves);
+        self.frame(c, &info, of_system.then_some(Page::World));
+        let at = info.dock.at();
         match self.page {
-            Page::Inventory | Page::Tools | Page::Workshop | Page::Box => self.pack(&mut c, e),
-            Page::Settings | Page::Controls => self.options(&mut c, e, help),
-            Page::Saves => self.saves_page(&mut c, e),
-            Page::Game => game.menu_page(e, &mut MenuPanel { canvas: &mut c, menu: self, build: false }),
+            Page::Inventory | Page::Tools | Page::Workshop | Page::Box => self.pack(c, e),
+            Page::Settings | Page::Controls => self.options(c, e, help),
+            Page::Saves => self.saves_page(c, e),
+            Page::Quick => self.quick_drawer(c, e),
+            Page::Game(menu) => game.menu_page(menu, e, &mut MenuPanel { canvas: c, menu: self, at, build: false }),
             Page::Build => {
                 if let Some(b) = &e.builder {
-                    b.menu_page(e, &mut MenuPanel { canvas: &mut c, menu: self, build: true });
+                    b.menu_page(e, &mut MenuPanel { canvas: c, menu: self, at, build: true });
                 }
             }
             _ => {}
         }
-        let enter = if self.entered || e.sim.tick > 0 { "Resume" } else { "Play" };
-        let hot = self.register(&c, [436, 270, 94, 25], Action::Resume);
-        c.right(515, 279, enter, if hot { LIGHT } else { GOLD });
-        c.chevron(521, 279, false, if hot { LIGHT } else { GOLD });
-        if self.naming.is_none() && self.rebind.is_none() {
-            let hint = if self.page == Page::Saves && !e.status.is_empty() {
-                fit(&e.status, 405, false)
-            } else if !e.input.pad && matches!(self.page, Page::Tools | Page::Workshop) {
-                "Point at a tool and press 1-9 to pin or unpin it".into()
-            } else if e.input.pad {
-                "D-pad   Move       A   Select       Start   Play".into()
-            } else {
-                "Arrows   Move       Enter   Select       Esc   Play".into()
-            };
-            c.text(19, 279, 1, &hint, MUTED);
+        self.usual_keys(c, e, &info);
+        self.foot(c, e, &info, of_system);
+    }
+
+    /// The world behind a menu, darker where the menu is and in full view
+    /// where it is not.
+    fn veil(ui: &mut Ui, dock: Dock) {
+        let (w, h) = (ui.size.0 as f32, ui.size.1 as f32);
+        if dock == Dock::Centre {
+            return ui.rect(0., 0., w, h, fade(INK, 0.62));
+        }
+        for i in 0..24 {
+            let (a, b) = (i as f32 / 24., (i + 1) as f32 / 24.);
+            let shade = fade(INK, 0.04 + 0.62 * a * a);
+            match dock {
+                Dock::Right => ui.rect((w * a).round(), 0., (w * b).round() - (w * a).round(), h, shade),
+                _ => ui.rect(0., (h * a).round(), w, (h * b).round() - (h * a).round(), shade),
+            }
         }
     }
 
@@ -134,67 +129,61 @@ impl Menu {
         c.brand(x, top + 39, self.seconds, e.brand);
         let started = self.entered || e.sim.tick > 0;
         let entry = if started { "Resume" } else { "Play" };
-        let game_page = game.menu_title();
-        let keys = |id| e.bindings.describe(id);
         let items = [
-            (Action::Resume, entry, "".into(), true),
-            (Action::Page(Page::Tools), "Tools", keys(action::PACK), e.controls.editing),
-            (Action::Page(Page::Inventory), e.inventory_label(), keys(action::INVENTORY), e.controls.editing),
-            (Action::Page(Page::Game), game_page.unwrap_or("Game"), "F7".into(), game_page.is_some()),
-            (Action::Page(Page::Saves), "Save & load", "".into(), true),
-            (Action::Page(Page::Settings), "Settings", "".into(), true),
+            (Action::Resume, entry),
+            (Action::Page(Page::Saves), "Save & load"),
+            (Action::Page(Page::Settings), "Settings"),
+            (Action::Page(Page::Controls), "Controls"),
+            (Action::Page(Page::Exit), "Quit game"),
         ];
         let mut y = top + 91;
-        for (a, label, key, visible) in items {
-            if !visible {
-                continue;
-            }
+        for (a, label) in items {
             let play = a == Action::Resume;
-            let b = [x - 3, y, 190, if play { 30 } else { 27 }];
+            let b = [x - 3, y, 190, if play { 31 } else { 27 }];
             let hover = self.register(&c, b, a);
-            let accent = if hover { GOLD } else { LIGHT };
             if play {
-                let col = if hover { rgb(0xffdd79) } else { GOLD };
-                c.rect([x - 3, y + 4, 190, 27], rgb(0x914831));
-                c.rect([x - 3, y + 2, 190, 25], col);
-                c.rect([x - 1, y, 186, 29], col);
-                c.rect([x + 1, y, 182, 2], rgb(0xffdf8a));
-                c.rect([x + 1, y + 27, 182, 2], rgb(0xe78a36));
+                c.raised(b, if hover { mix(GOLD, LIGHT, 0.3) } else { GOLD });
                 for ix in 0..7 {
                     c.rect([x + 12, y + 8 + ix, 2 + ix, 13 - 2 * ix], INK);
                 }
                 c.bold(x + 33, y + 7, 2, label, INK);
-                c.right(x + 174, y + 11, if started { "Esc" } else { "Enter" }, rgb(0x69412a));
+                let key = if started { "Esc" } else { "Enter" };
+                c.cap(x + 178 - c.cap_width(key), y + 8, key);
             } else {
+                let accent = if a == Action::Page(Page::Exit) { CORAL } else { GOLD };
+                c.raised(b, if hover { mix(TILE, accent, 0.22) } else { fade(rgb(0x133840), 0.72) });
                 if hover {
-                    for i in 0..48 {
-                        c.rect([x - 3 + i * 4, y, 4, 27], fade(INK, 0.82 * (1. - i as f32 / 48.)));
-                    }
-                    c.chevron(x - 13, y + 10, false, GOLD);
+                    c.rect([x - 1, y + 3, 3, 20], accent);
                 }
-                c.symbol(x + 5, y + 6, a, if hover { GOLD } else { MINT });
-                c.text(x + 33, y + 6, 2, label, accent);
-                if !key.is_empty() {
-                    c.right(x + 174, y + 10, &art::fit(&key, 38, false), if hover { GOLD } else { MINT });
-                }
+                c.symbol(x + 9, y + 6, a, if hover { accent } else { MINT });
+                c.text(x + 33, y + 6, 2, label, if hover { accent } else { LIGHT });
             }
-            y += if play { 40 } else { 28 };
+            y += if play { 37 } else { 30 };
         }
-        c.rect([x, y + 3, 174, 1], fade(MUTED, 0.25));
-        let small = [(Page::Controls, "Controls", x, 82), (Page::Exit, "Quit game", x + 94, 84)];
-        for (page, label, tx, bw) in small {
-            let hot = self.register(&c, [tx - 3, y + 9, bw, 24], Action::Page(page));
-            let color = if hot {
-                if page == Page::Exit {
-                    CORAL
-                } else {
-                    GOLD
+        // the other menus are not in here: each is on a key of its own
+        let mut others: Vec<(String, &str)> = vec![];
+        let menus = game.menus();
+        let mut menu = |id: &str, label: &'static str| others.push((e.bindings.first(id), label));
+        if let Some(m) = e.builder.as_ref().and_then(|b| b.menu()).filter(|_| e.controls.editing) {
+            menu(m.action, m.title);
+        }
+        menus.iter().for_each(|m| menu(m.action, m.title));
+        if e.controls.editing && !menus.iter().any(|m| matches!(m.action, action::PACK | action::INVENTORY)) {
+            menu(action::PACK, "Tools");
+            menu(action::INVENTORY, e.inventory_label());
+        }
+        if !others.is_empty() && !e.input.pad {
+            c.bold(x, y + 7, 1, "While playing", MUTED);
+            let (mut lx, mut ly) = (x, y + 20);
+            for item in others {
+                let item = [item];
+                let wide = c.caps_width(&item) + 12;
+                if lx > x && lx + wide > x + 196 {
+                    (lx, ly) = (x, ly + 16);
                 }
-            } else {
-                PAPER
-            };
-            c.symbol(tx, y + 13, Action::Page(page), color);
-            c.bold(tx + 20, y + 17, 1, label, color);
+                c.caps(lx, ly, &item, PAPER);
+                lx += wide;
+            }
         }
         let bx = width - 89;
         let by = 16;
@@ -246,7 +235,7 @@ impl Menu {
     }
 
     fn exit(&mut self, c: &mut Canvas, e: &Engine) {
-        c.rect([106, 74, 332, 152], NIGHT);
+        c.panel([106, 70, 332, 158], CORAL);
         c.fox(366, 83, 2, self.seconds);
         c.bold(126, 99, 2, "Quit game?", PAPER);
         c.text(126, 131, 1, "Changes since your last save will be lost.", MUTED);
@@ -273,27 +262,24 @@ impl Menu {
     }
 
     pub(super) fn tab(&mut self, c: &mut Canvas, x: i32, w: i32, a: Action, label: &str, active: bool) {
-        let hover = self.register(c, [x, 6, w, 36], a);
-        let col = if active {
-            GOLD
+        let hover = self.register(c, [x, 6, w, 30], a);
+        if active {
+            c.raised([x + 2, 10, w - 4, 23], self.accent);
         } else if hover {
-            LIGHT
-        } else {
-            MUTED
-        };
-        c.bold(x + (w - Ui::label_width(c.lang.text(label), true)) / 2, 19, 1, label, col);
-        if active || hover {
-            c.rect([x + 8, 41, w - 16, 2], col);
+            c.raised([x + 2, 10, w - 4, 23], mix(TILE, self.accent, 0.16));
         }
+        let ink = match (active, hover) {
+            (true, _) => INK,
+            (_, true) => self.accent,
+            _ => PAPER,
+        };
+        c.bold(x + (w - Ui::label_width(c.lang.text(label), true)) / 2, 17, 1, label, ink);
     }
 }
 
 impl Canvas<'_> {
-    fn symbol(&mut self, x: i32, y: i32, a: Action, color: Color) {
+    pub(super) fn symbol(&mut self, x: i32, y: i32, a: Action, color: Color) {
         let rows = match a {
-            Action::Page(Page::Tools) => [0x03c0, 0x0420, 0x1ff8, 0x2004, 0x2ff4, 0x2004, 0x2004, 0x6ff6, 0x6816, 0x6bd6, 0x6816, 0x6816, 0x3ffc, 0x0000],
-            Action::Page(Page::Inventory) => [0x0180, 0x07e0, 0x1818, 0x6006, 0x781e, 0x67e6, 0x6186, 0x6186, 0x6186, 0x6186, 0x1988, 0x07e0, 0x0180, 0x0000],
-            Action::Page(Page::Game) => [0x0c06, 0x330e, 0x631a, 0x639a, 0x62da, 0x627a, 0x621a, 0x621a, 0x621a, 0x621a, 0x627a, 0x3d8c, 0x0c00, 0x0000],
             Action::Page(Page::Settings) => [0x0000, 0x0300, 0x7ffe, 0x0300, 0x0000, 0x0018, 0x7ffe, 0x0018, 0x0000, 0x0c00, 0x7ffe, 0x0c00, 0x0000, 0x0000],
             Action::Page(Page::Saves) => [0x1ff8, 0x2004, 0x7ffe, 0x4002, 0x4002, 0x7ffe, 0x2184, 0x2184, 0x2004, 0x2004, 0x2004, 0x3ffc, 0x0000, 0x0000],
             Action::Page(Page::Controls) => [0, 0, 0x7ffe, 0x4002, 0x5556, 0x4002, 0x5556, 0x4002, 0x4ff2, 0x4002, 0x7ffe, 0, 0, 0],

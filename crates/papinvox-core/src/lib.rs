@@ -7,6 +7,8 @@
 //! * [`gen`] and [`flora`]: the seeded landscape and its plants.
 //! * [`physics`] and [`body`]: voxel rigid bodies on Rapier.
 //! * [`water`]: volume-conserving cellular water.
+//! * [`leaves`]: leaves that come off, drift down and lie.
+//! * [`cloth`]: curtains, flags and awnings that hang and sway.
 //! * [`fire`]: fire that spreads through what burns and leaves embers.
 //! * [`player`]: the walking player (collision, steps, slopes, crouching).
 //! * [`raycast`]: the CPU mirror of the GPU traversal and the GPU grid layout.
@@ -28,6 +30,7 @@ pub mod body_cells;
 pub mod cache;
 pub mod cast;
 pub mod caves;
+pub mod cloth;
 pub mod crew;
 pub mod effects;
 pub mod fall;
@@ -40,6 +43,7 @@ pub mod gen;
 mod hull;
 pub mod impact;
 pub mod joint;
+pub mod leaves;
 pub mod lights;
 pub mod lod;
 pub mod material;

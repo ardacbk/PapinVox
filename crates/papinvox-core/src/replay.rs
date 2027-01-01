@@ -3,6 +3,7 @@
 //! over the same world gives the same digest.
 
 use crate::cast::{Cast, Form, Stock};
+use crate::cloth::{Brush, Cut, Hanging, Hung, Weave};
 use crate::field::Stroke;
 use crate::flora::Grown;
 use crate::joint::Drive;
@@ -174,6 +175,19 @@ pub fn write_replay(cmds: &[TimedCommand]) -> String {
             }
             Command::Focus { at } => {
                 l.put("focus").cell(*at);
+            }
+            Command::Hang { op_id, hanging: h } => {
+                l.put("hang").put(op_id).put(h.hung as u8).put(h.weave as u8).point(h.corner).point(h.along).point(h.down);
+                l.put(h.full).put(h.weight).put(h.colours[0]).put(h.colours[1]);
+            }
+            Command::Cut(c) => {
+                l.put("cut").point(c.at).point(c.along).point(c.into).put(c.radius);
+            }
+            Command::TakeDown { cloth } => {
+                l.put("takedown").put(cloth);
+            }
+            Command::Brush(b) => {
+                l.put("brush").point(b.at).point(b.vel).put(b.radius).put(b.height);
             }
             Command::Strain { on } => {
                 l.put("strain").put(*on as u8);
@@ -386,6 +400,24 @@ impl<'a> Fields<'a> {
             }
             "underway" => Command::Underway { until: self.get("tick")? },
             "focus" => Command::Focus { at: self.cell("cell")? },
+            "hang" => Command::Hang {
+                op_id: self.get("operation")?,
+                hanging: Hanging {
+                    hung: Hung::from_u8(self.get("way to hang")?).ok_or("unknown way to hang")?,
+                    weave: Weave::from_u8(self.get("weave")?).ok_or("unknown weave")?,
+                    corner: self.point("corner")?,
+                    along: self.point("edge")?,
+                    down: self.point("way down")?,
+                    full: self.get("fullness")?,
+                    weight: self.get("weight")?,
+                    colours: [self.get("colour")?, self.get("colour")?],
+                },
+            },
+            "cut" => Command::Cut(Cut { at: self.point("point")?, along: self.point("line")?, into: self.point("way in")?, radius: self.get("radius")? }),
+            "takedown" => Command::TakeDown { cloth: self.get("cloth")? },
+            "brush" => {
+                Command::Brush(Brush { at: self.point("point")?, vel: self.point("velocity")?, radius: self.get("radius")?, height: self.get("height")? })
+            }
             "strain" => Command::Strain { on: self.flag("switch")? },
             "wind" => Command::Nature(Event::Wind { toward: self.point("wind")?, ramp: self.get("seconds")? }),
             "rain" => Command::Nature(Event::Rain { mm_h: self.get("rain")? }),

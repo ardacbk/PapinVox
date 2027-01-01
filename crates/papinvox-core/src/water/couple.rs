@@ -427,8 +427,7 @@ fn stirred(net: &Net, b: &VoxelBody) -> bool {
 impl Hull {
     /// The body has another shape now.
     fn follow(&mut self, b: &VoxelBody) {
-        let shed = b.shed_bricks.as_ref().filter(|(was, _)| *was == self.revision && b.revision == was + 1 && !self.tiles.is_empty());
-        if let Some((_, bricks)) = shed {
+        if let Some(bricks) = b.shed_since(self.revision).filter(|_| !self.tiles.is_empty()) {
             // the leaves of a felled tree go tick by tick, some everywhere
             let gone: std::collections::BTreeSet<[i32; 3]> = bricks.iter().map(|b| (b / TILE).to_array()).collect();
             let width = self.width.and_then(|w| w.after(bricks.len()));
@@ -642,7 +641,7 @@ mod tests {
         let mut body = VoxelBody::from_local(1, dims, &cells, Vec3::ZERO, glam::Quat::IDENTITY);
         let mut hull = Hull::default();
         let mut widths = vec![];
-        for step in 0..=50u16 {
+        for step in 0..=50 {
             hull.follow(&body);
             let fresh = Width::of(&body);
             let wide = *hull.width.get_or_insert(fresh);
@@ -654,7 +653,7 @@ mod tests {
                 let kept = t.blocks.get_or_insert_with(|| blocks(&body, t.at, wide.bricks));
                 assert!(*kept == as_is, "after {step}, tile {}", t.at);
             }
-            body.shed(20 * step, 20 * (step + 1));
+            body.lose_leaves(|b| crate::rng::hash2(b.x as u32, b.y, b.z) % 50 == step);
         }
         widths.dedup();
         assert_eq!(widths, [2, 1]);

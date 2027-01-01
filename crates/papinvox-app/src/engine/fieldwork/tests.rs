@@ -965,16 +965,16 @@ fn missed_world_ticks_do_not_stretch_a_jump_or_repeat_edits() {
     assert!(e.history.is_empty());
 }
 
-/// A felled tree sheds its crown and is chopped where it lies, with the
-/// blade across the grain, from above and from its side; the chips it sheds
-/// stay on the ground.
+/// A felled tree keeps leaves for minutes and is chopped where it lies, in
+/// among them, with the blade across the grain, from above and from its side;
+/// the chips it sheds stay on the ground.
 #[test]
 fn axe_chops_a_felled_log_through_its_leaves_and_chips_stay_up() {
     let mut e = tree_and_axe();
     fell(&mut e);
     let wood = felled_wood(&e);
     let low = wood[wood.len() / 20];
-    assert!(e.sim.bodies.iter().all(|b| b.solid_cells().all(|(_, m)| !papinvox_core::material::is_foliage(m))), "the crown fell off");
+    assert!(e.sim.bodies.iter().any(|b| b.solid_cells().any(|(_, m)| papinvox_core::material::is_foliage(m))), "its leaves are gone");
     let before = e.sim.bodies.iter().map(|b| b.solid).sum::<usize>();
     // from above and from the sides, square to the log as it lies
     let along = (wood[wood.len() - 1] - low).normalize_or(Vec3::X);

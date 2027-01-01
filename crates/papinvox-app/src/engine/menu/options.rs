@@ -195,7 +195,7 @@ impl Menu {
         if self.naming.is_some() {
             let name = self.naming.as_deref().unwrap_or_default();
             c.bold(68, 99, 1, "Name your save", PAPER);
-            c.rect([68, 122, 408, 36], TILE);
+            c.slot([68, 122, 408, 36], true, false, GOLD);
             c.raw(80, 136, 1, &format!("{name}_"), GOLD, false);
             c.text(69, 179, 1, "Del clears the name    Esc cancels", MUTED);
             if crate::saves::slot_name(name).is_ok() {
@@ -217,10 +217,7 @@ impl Menu {
                 let b = [20, y, 328, 25];
                 let picked = Some(i) == self.slot;
                 let hot = self.register(c, b, Action::Slot(i));
-                c.rect(b, if picked || hot { TILE } else { DARK });
-                if picked {
-                    c.rect([20, y, 3, 25], GOLD);
-                }
+                c.slot(b, picked, hot, GOLD);
                 c.raw(29, y + 8, 1, &fit(&s.name, 156, false), if hot || picked { GOLD } else { LIGHT }, false);
                 let t = s.play_time_s() as u64;
                 let when = if s.damaged.is_some() {

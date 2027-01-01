@@ -398,6 +398,14 @@ pub(crate) fn batches<T: Sync, F: Send>(of: &[T], f: impl Fn(&[T]) -> F + Sync +
     }
 }
 
+/// The same where each of them takes no more than a brick does.
+pub(crate) fn heaps<T: Sync, F: Send>(of: &[T], f: impl Fn(&[T]) -> F + Sync + Send) -> Vec<F> {
+    match of.len() < 2 * BRICKS {
+        true => of.chunks(BRICKS).map(f).collect(),
+        false => among(|| of.par_chunks(BRICKS).map(f).collect()),
+    }
+}
+
 /// What `f` finds out about each of `of`, in their order. Every thread
 /// starts with `tools` of its own, that hold on to what they have read.
 pub(crate) fn survey<W, T: Sync, F: Send>(tools: impl Fn() -> W + Sync + Send, of: &[T], f: impl Fn(&mut W, &T) -> F + Sync + Send) -> Vec<F> {

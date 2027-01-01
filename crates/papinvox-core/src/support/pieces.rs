@@ -1,7 +1,7 @@
 //! What a hole leaves of something that hung together.
 
 use super::bricks::{first, flood, grow, spill, CellSet, WAYS};
-use crate::bits::{and, any, block, count, less, meet, or, Bits};
+use crate::bits::{and, any, block, count, less, meet, or, Bits, NONE};
 use crate::fasthash::FastMap;
 use crate::world::BRICK;
 use glam::IVec3;
@@ -16,11 +16,14 @@ struct Group {
     into: Option<u32>,
 }
 
+/// Cells of a brick, and the group that found them.
+type Found = (Bits, u32);
+
 #[derive(Default)]
 struct Groups {
     all: Vec<Group>,
-    /// What was found in each brick, and by which group.
-    found: FastMap<IVec3, Vec<(Bits, u32)>>,
+    /// What was found in each brick: first, and since.
+    found: FastMap<IVec3, (Found, Vec<Found>)>,
 }
 
 impl Groups {
@@ -49,8 +52,10 @@ impl Groups {
         if !any(&left) {
             return own;
         }
-        for k in 0..self.found.get(&b).map_or(0, Vec::len) {
-            let (cells, by) = self.found[&b][k];
+        let mut k = 0;
+        while let Some((first, more)) = self.found.get(&b) {
+            let Some(&(cells, by)) = (if k == 0 { Some(first) } else { more.get(k - 1) }) else { break };
+            k += 1;
             if meet(&cells, &left) {
                 left = less(&left, &cells);
                 let by = self.root(by);
@@ -64,7 +69,7 @@ impl Groups {
                 self.all.push(Group::default());
                 self.all.len() as u32 - 1
             });
-            self.found.entry(b).or_default().push((cells, g));
+            self.found.entry(b).and_modify(|f| f.1.push((cells, g))).or_insert(((cells, g), vec![]));
             let group = &mut self.all[g as usize];
             group.cells.push((b, cells));
             group.open.push((b, cells));
@@ -124,6 +129,78 @@ pub(crate) fn round_a_hole(hole: &CellSet, solid: impl Fn(IVec3) -> Bits) -> Vec
         largest.map(|k| pieces.swap_remove(k));
     }
     pieces
+}
+
+/// Leaves go with a twig that is no further off than so many bricks.
+const HANGS: usize = 3;
+/// Leaves without any wood are a clump if there are no more bricks of them.
+const CLUMP: usize = 64;
+
+/// The same of something with leaves on it. Those hold nothing: a limb that is
+/// broken off has come loose however deep it is in the crown, and the leaves
+/// round it go with it. `wood` has the cells of a brick that are none.
+pub(crate) fn round_a_hole_in_leaves(hole: &CellSet, solid: impl Fn(IVec3) -> Bits, wood: impl Fn(IVec3) -> Bits) -> Vec<CellSet> {
+    let mut limbs = round_a_hole(hole, &wood);
+    // whose the leaves in a brick are: of the limb before the last one, or of
+    // the rest (0)
+    let mut whose: FastMap<IVec3, usize> = FastMap::default();
+    let mut front: Vec<IVec3> = vec![];
+    for (k, limb) in (1..).zip(&limbs) {
+        for (b, own) in limb.sorted() {
+            let alone = less(&wood(b), &own) == NONE;
+            if whose.insert(b, if alone { k } else { 0 }).is_none() {
+                front.push(b);
+            }
+        }
+    }
+    for _ in 0..HANGS {
+        let mut next = vec![];
+        for b in front {
+            for d in WAYS {
+                let q = b + d;
+                if whose.contains_key(&q) || !any(&solid(q)) {
+                    continue;
+                }
+                // (wood that is not known yet is the rest's)
+                let of = if any(&wood(q)) { 0 } else { whose[&b] };
+                whose.insert(q, of);
+                next.push(q);
+            }
+        }
+        front = next;
+    }
+    let mut leaves: Vec<(IVec3, usize)> = whose.iter().filter(|w| *w.1 > 0).map(|(b, k)| (*b, *k)).collect();
+    leaves.sort_unstable_by_key(|(b, _)| (b.z, b.y, b.x));
+    for (b, k) in leaves {
+        limbs[k - 1].add(b, &less(&solid(b), &wood(b)));
+    }
+    // clumps that only hung on what is gone
+    for (b, beside) in hole.rim() {
+        if whose.contains_key(&b) || !any(&and(&solid(b), &beside)) {
+            continue;
+        }
+        let (mut clump, mut k) = (vec![b], 0);
+        whose.insert(b, 0);
+        let mut held = any(&wood(b));
+        while let Some(&b) = clump.get(k).filter(|_| !held && clump.len() <= CLUMP) {
+            k += 1;
+            let cells = solid(b);
+            for (way, d) in WAYS.into_iter().enumerate() {
+                if !any(&and(&spill(&cells, way), &solid(b + d))) || clump.contains(&(b + d)) {
+                    continue;
+                }
+                held |= whose.contains_key(&(b + d)) || any(&wood(b + d));
+                whose.insert(b + d, 0);
+                clump.push(b + d);
+            }
+        }
+        if !held && clump.len() <= CLUMP {
+            let mut piece = CellSet::default();
+            clump.iter().for_each(|&b| piece.add(b, &solid(b)));
+            limbs.push(piece);
+        }
+    }
+    limbs
 }
 
 /// The pieces that a crack makes of something, but for the rest as above, when

@@ -27,6 +27,7 @@
 //! burning blocks, burning blocks of bodies
 //! support searches still running, joints, the work under way and what the
 //! pending undos put back, the land loaded past the box
+//! the weather and what it does, the leaves in the air, the cloth
 //! FNV-1a 64 of everything above
 //! ```
 //! Only files of this build's format or the one before it, and of its
@@ -57,7 +58,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 13] = b"PAPINVOX-CKPT";
 /// Checkpoint format version. Bump on any layout change.
-pub const FORMAT_VERSION: u32 = 25;
+pub const FORMAT_VERSION: u32 = 26;
 /// The oldest format that is still read.
 const OLDEST_FORMAT: u32 = 21;
 
@@ -434,6 +435,8 @@ pub fn write_checkpoint_with(sim: &Sim, p: &GenParams, game_data: &[u8]) -> Vec<
         });
     });
     put_nature(&mut o, sim);
+    sim.leaves.put(&mut o);
+    sim.cloths.put(&mut o);
     let h = fnv(&o.0);
     o.u64(h);
     o.0
@@ -607,6 +610,8 @@ fn put_body(o: &mut Out, b: &VoxelBody) {
         o.u64(f.since);
         o.u64(f.down);
         o.u16(f.shed);
+        o.vec3(f.felt.0);
+        o.vec3(f.felt.1);
     });
 }
 
@@ -660,7 +665,13 @@ fn get_body(i: &mut In, tick: u64) -> R<VoxelBody> {
         b.bedded.take_if(|_| i.format < 25);
     }
     b.rest = if i.format < 22 { None } else { i.option(crate::water::get_force)? };
-    b.fall = i.option(|i| Ok(Fall { dir: i.vec3()?, foot: i.vec3()?, stump: i.f32()?, since: i.u64()?, down: i.u64()?, shed: i.u16()? }))?;
+    b.fall = i.option(|i| {
+        let mut f = Fall { dir: i.vec3()?, foot: i.vec3()?, stump: i.f32()?, since: i.u64()?, down: i.u64()?, shed: i.u16()?, felt: Fall::STANDS };
+        if i.format >= 26 {
+            f.felt = (i.vec3()?, i.vec3()?);
+        }
+        Ok(f)
+    })?;
     if b.fall.as_ref().is_some_and(|f| f.since > tick || f.down > tick || f.shed > 1000) {
         return Err("corrupt fall in save".into());
     }
@@ -923,6 +934,8 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         Ok((focus, columns, ordered))
     })?;
     let (nature, strain, knocks) = get_nature(&mut i, tick)?;
+    let leaves = if i.format < 26 { Default::default() } else { crate::leaves::Leaves::get(&mut i, tick)? };
+    let cloths = if i.format < 26 { Default::default() } else { crate::cloth::Cloths::read(&mut i)? };
     if i.at != i.b.len() {
         return Err("extra bytes at the end of the save".into());
     }
@@ -949,6 +962,8 @@ pub fn read_checkpoint_with(bytes: &[u8], base: Option<(&mut World, &GenParams)>
         sim.restore_stream(focus, columns, ordered);
     }
     sim.nature = nature;
+    sim.leaves = leaves;
+    sim.cloths = cloths;
     sim.knocks = knocks;
     sim.strain.turn(strain);
     sim.log = log;

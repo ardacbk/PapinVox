@@ -150,6 +150,22 @@ pub enum Command {
     Unjoin {
         joint: u64,
     },
+    /// Hang up a cloth (see [`crate::cloth`]). Nothing happens where there is
+    /// nothing within a hand's breadth to hang it on.
+    Hang {
+        op_id: u64,
+        hanging: crate::cloth::Hanging,
+    },
+    /// Cut something out of the cloth that is there: a hole, or a slash. What
+    /// that cuts off comes down ([`Sim::scraps`] are what is too small for it).
+    Cut(crate::cloth::Cut),
+    /// Take cloth `cloth` (an id of [`Sim::cloths`]) down and away.
+    TakeDown {
+        cloth: u64,
+    },
+    /// Somebody goes by in this tick who does not take part in the simulation
+    /// otherwise: what hangs in the way is pushed aside.
+    Brush(crate::cloth::Brush),
     /// Set fire to the 10 cm block holding cell `at` (see [`crate::fire`]).
     /// Nothing happens when nothing in it burns or it is already burning.
     Ignite {
@@ -267,6 +283,7 @@ impl Command {
             | Command::Object { op_id, .. }
             | Command::Explode { op_id, .. }
             | Command::Launch { op_id, .. }
+            | Command::Hang { op_id, .. }
             | Command::Stamp { op_id, .. }
             | Command::Unstamp { op_id, .. }
             | Command::Raise { op_id, .. }
@@ -372,6 +389,8 @@ pub struct Counters {
     /// some, µs, and in all ticks together. The host does not wait for it.
     pub solver_us: u64,
     pub solved_us: u64,
+    /// What the cloths took in the last tick, µs.
+    pub cloth_us: u64,
     /// Support searches still running at the end of a tick: most at once,
     /// and the longest one in ticks.
     pub max_support_pending: u64,
@@ -515,6 +534,11 @@ pub struct Sim {
     felled: Option<(u64, usize, IVec3)>,
     /// Prefabs launched this tick, paired with their rigid body ids.
     pub launched: Vec<(u64, u64)>,
+    /// Cloths hung up this tick: the operation, and the id of the cloth.
+    pub hung: Vec<(u64, u64)>,
+    /// What came off them in small pieces, the last [`SCRAPS`] of it.
+    pub scraps: std::collections::VecDeque<crate::cloth::Scrap>,
+    scrap_serial: u64,
     crumb_serial: u64,
     /// Objects lifted out of the world in the last tick: (op id, new body id).
     pub lifted: Vec<(u64, u64)>,
@@ -537,6 +561,15 @@ pub struct Sim {
     pub stream: Option<crate::stream::Stream>,
     /// The wind, the quakes and all else that goes on by itself.
     pub nature: crate::nature::Nature,
+    /// The leaves in the air.
+    pub leaves: crate::leaves::Leaves,
+    /// What came off in this tick: they let go at the end of it, all at once.
+    shaken_off: Vec<crate::leaves::Tuft>,
+    /// Curtains, flags and all else that hangs and sways.
+    pub cloths: crate::cloth::Cloths,
+    /// What crushes the crowns that lie on the ground, by body, while the
+    /// solver has them ([`crate::body::VoxelBody::cushion`]).
+    crushed: Vec<(u64, Vec<(Vec3, Vec3)>)>,
     /// How what is built bears its loads.
     pub strain: crate::strain::Strain,
     /// Big parts being cut out of the land, oldest first.
@@ -563,6 +596,11 @@ pub struct Crumb {
     pub cells: u32,
 }
 
+/// So many scraps of cloth are remembered, for who shows them.
+pub const SCRAPS: usize = 1024;
+/// What a blast makes of cloth ([`crate::material::Material::hardness`]).
+const CLOTH_HARDNESS: f32 = 0.3;
+
 /// Parts of at most one physics cell's worth of cells (a 10 cm cube)
 /// crumble when they break off instead of becoming rigid bodies: their
 /// collider could not be any smaller than that cube, and a crown dug into
@@ -575,6 +613,15 @@ pub(crate) fn crumbles(count: usize, materials: impl Iterator<Item = MaterialId>
     // leaves without wood do not hold together: they flutter down
     let mut other = materials.filter(|&m| !crate::material::is_foliage(m));
     count <= TINY_PART_CELLS || other.all(|m| m == crate::material::ids::EMBER && count <= 8 * TINY_PART_CELLS)
+}
+
+/// The same of a body. (A tree has millions of leaves before the first cell
+/// of its wood; what it is made of is known.)
+pub(crate) fn goes_to_crumbs(b: &crate::body::VoxelBody) -> bool {
+    if b.solid > 8 * TINY_PART_CELLS {
+        return !b.has_material(|m| !crate::material::is_foliage(m));
+    }
+    crumbles(b.solid, b.solid_cells().map(|c| c.1))
 }
 
 /// Parts of a finished search up to this many cells in all leave the world
@@ -930,7 +977,7 @@ impl Struck<'_> {
         let dir = dir.try_normalize().unwrap_or(Vec3::NEG_Y);
         let seed = crate::rng::hash2(crate::rng::hash2(self.tick as u32, k, 0x57a1), (self.tick >> 32) as i32, 0x1b0e);
         // the body there, else the land
-        let body = self.bodies.iter().filter(|b| b.fall.is_none()).find_map(|b| {
+        let body = self.bodies.iter().filter(|b| !b.falls()).find_map(|b| {
             let (lo, hi) = b.world_aabb();
             (at.cmpge(lo - r as f32).all() && at.cmple(hi + r as f32).all()).then(|| b.material_near(at, r)).flatten().map(|m| (b.id, m))
         });
@@ -955,7 +1002,7 @@ impl Struck<'_> {
         use crate::impact::{local_work, shares, spent, Blow, Damage};
         let r = crate::RES;
         let mut hit = collision.hit;
-        let body = |id: u64| self.bodies.binary_search_by_key(&id, |b| b.id).ok().map(|i| &self.bodies[i]).filter(|b| b.fall.is_none());
+        let body = |id: u64| self.bodies.binary_search_by_key(&id, |b| b.id).ok().map(|i| &self.bodies[i]).filter(|b| !b.falls());
         let own = body(hit.body)?;
         let (face, axis, ma) = collision.on_body(own)?;
         let mut opposite = (hit.point, -hit.normal);
@@ -1117,6 +1164,7 @@ impl Sim {
             taken: vec![],
             felled: None,
             launched: vec![],
+            hung: vec![],
             crumb_serial: 0,
             lifted: vec![],
             blows: vec![],
@@ -1128,6 +1176,12 @@ impl Sim {
             fire,
             stream: None,
             nature: Default::default(),
+            leaves: Default::default(),
+            shaken_off: vec![],
+            cloths: Default::default(),
+            scraps: Default::default(),
+            scrap_serial: 0,
+            crushed: vec![],
             strain: Default::default(),
             loosening: vec![],
             heaping: None,
@@ -1288,6 +1342,7 @@ impl Sim {
             let cs = self.fire.turn(&mut self.world, tick, &weather);
             self.changed(cs, &mut w);
         }
+        self.leaf_phase(&mut w);
         self.nature_phase(&mut w);
         let away = self.send_bodies(&w);
         w.lap(Part::Rigid);
@@ -1299,6 +1354,10 @@ impl Sim {
     fn second_half(&mut self, mut w: TickWork, moved: bool) -> Vec<ChangeSet> {
         self.matter_phase(moved, &mut w);
         self.note_changes(&w);
+        let changed = w.changes.iter().any(ChangeSet::tells_cells);
+        let began = std::time::Instant::now();
+        self.cloths.step(&crate::cloth::Scene { world: &self.world, bodies: &self.bodies, nature: &self.nature, tick: self.tick, changed });
+        self.counters.cloth_us = began.elapsed().as_micros() as u64;
         // the water is last: it has its turn while the host goes on
         let shake = self.nature.shake(self.tick).as_vec3();
         let scene = crate::water::Scene {
@@ -1341,6 +1400,7 @@ impl Sim {
         self.parted.clear();
         self.taken.clear();
         self.launched.clear();
+        self.hung.clear();
         self.blows.clear();
         self.snapped.clear();
         self.fire.steam.clear();
@@ -1407,6 +1467,33 @@ impl Sim {
                 let before = self.joints.len();
                 self.joints.retain(|j| j.id != *joint);
                 return Outcome::done(self.joints.len() < before);
+            }
+            Command::Hang { op_id, hanging: h } => {
+                let reach = Vec3::splat(crate::RES as f32);
+                let (a, b) = (h.corner, h.corner + h.along);
+                if !(a.is_finite() && b.is_finite() && h.along.length() < 1e4) {
+                    return Outcome::Rejected;
+                }
+                self.ensure((a.min(b) - reach).as_ivec3(), (a.max(b) + reach).as_ivec3(), w);
+                if self.world.is_applied(*op_id) {
+                    return Outcome::Duplicate;
+                }
+                let Some(id) = self.cloths.hang(h, &self.world, &self.bodies) else { return Outcome::Rejected };
+                self.world.claim_op(*op_id);
+                self.hung.push((*op_id, id));
+            }
+            Command::Cut(cut) => {
+                if !cut.valid() {
+                    return Outcome::Rejected;
+                }
+                return Outcome::done(self.cut_cloths(cut));
+            }
+            Command::TakeDown { cloth } => return Outcome::done(self.cloths.take_down(*cloth)),
+            Command::Brush(b) => {
+                if !b.valid() {
+                    return Outcome::Rejected;
+                }
+                self.cloths.brushed(*b);
             }
             Command::Ignite { at } => {
                 self.ensure(*at, *at, w);
@@ -1671,6 +1758,18 @@ impl Sim {
         w.changes.push(cs);
     }
 
+    /// Cut the cloth that is there; did that take anything off it?
+    fn cut_cloths(&mut self, cut: &crate::cloth::Cut) -> bool {
+        let scraps = self.cloths.cut(cut, self.tick as u32 ^ self.scrap_serial as u32);
+        let any = !scraps.is_empty();
+        for s in scraps {
+            self.scrap_serial += 1;
+            self.scraps.push_back(crate::cloth::Scrap { serial: self.scrap_serial, ..s });
+        }
+        self.scraps.drain(..self.scraps.len().saturating_sub(SCRAPS));
+        any
+    }
+
     fn explode(&mut self, op_id: u64, center: IVec3, radius: f32, w: &mut TickWork) -> Outcome {
         let r = IVec3::splat(radius.ceil() as i32 + 1);
         self.ensure(center - r, center + r, w);
@@ -1696,6 +1795,9 @@ impl Sim {
         // moving bodies lose the core a medium-hard material would, and are thrown
         self.carve_bodies(&EditShape::Sphere { center, radius: radius * blast_reach(0.35) });
         self.pushes.push(Nudge::Blast(c, radius * 2.0, BLAST_SPEED_MS));
+        // and cloth has a hole in it, and flies
+        self.cut_cloths(&crate::cloth::Cut::ball(c, radius * blast_reach(CLOTH_HARDNESS)));
+        self.cloths.blast(c, radius * 2.0, BLAST_SPEED_MS / crate::VOXEL_M);
         Outcome::Applied
     }
 
@@ -1753,6 +1855,7 @@ impl Sim {
                 self.rigid.row(&self.bodies[i], self.water_forces[i].fraction, throttle, turn, brake);
             }
         }
+        self.push_falls();
         self.splash();
         self.stir_bodies();
         let falling: Vec<_> = self.bodies.iter().filter_map(|b| b.fall.filter(|f| f.falling()).map(|f| (b.id, f.stump, self.tick - f.since))).collect();
@@ -1768,6 +1871,24 @@ impl Sim {
             drop(land);
         });
         Some(shells)
+    }
+
+    /// What makes a tree topple, and the crown that it comes down on.
+    fn push_falls(&mut self) {
+        let trees: Vec<_> = self.bodies.iter().filter_map(|b| Some((b, b.fall?))).collect();
+        let crowns = crate::crew::share(&trees, |(b, _)| if crate::fall::lies_on_crown(b) { b.cushion(&self.world) } else { vec![] });
+        for ((b, f), crown) in trees.into_iter().zip(crowns) {
+            let dw = if f.falling() { crate::fall::urge(b, &f) } else { Vec3::ZERO };
+            if dw != Vec3::ZERO {
+                self.rigid.urge(b.id, dw, b.to_world(f.foot));
+            }
+            if !crown.is_empty() {
+                let of = |(f, t): (Vec3, Vec3), &(at, own): &(Vec3, Vec3)| (f + own, t + ((at - b.mass.com) * crate::VOXEL_M).cross(own));
+                let (force, torque) = crown.iter().fold((Vec3::ZERO, Vec3::ZERO), of);
+                self.rigid.press(b.id, b.rot * force, b.rot * torque);
+                self.crushed.push((b.id, crown));
+            }
+        }
     }
 
     /// The bodies have moved, in the water as it was left by its last step;
@@ -1791,13 +1912,33 @@ impl Sim {
             self.rigid.sync(&self.world, &w.changes[done..], &self.bodies);
             self.fire.note(&w.changes[done..]);
         }
+        let shaken_off = std::mem::take(&mut self.shaken_off);
+        self.let_leaves_go(&shaken_off);
         w.lap(Part::Rigid);
     }
 
     /// What has come loose cracks where its contacts ask too much of it.
     fn break_loose(&mut self) -> bool {
-        self.strain.feel(self.tick, &self.world, &self.bodies, self.rigid.take_jolts());
+        let mut jolts = self.rigid.take_jolts();
+        for b in self.bodies.iter_mut().filter(|b| !b.sleeping) {
+            let Some(f) = &mut b.fall else { continue };
+            let jolt = jolts.get_mut(&b.id);
+            f.feel(jolt.as_ref().map_or_else(Default::default, |j| j.speeds));
+            if let Some(j) = jolt {
+                j.give(f.felt);
+            }
+        }
+        for (id, crown) in std::mem::take(&mut self.crushed) {
+            let b = self.bodies.binary_search_by_key(&id, |b| b.id).ok().map(|i| &self.bodies[i]);
+            if let Some(b) = b.filter(|b| self.strain.asks_of(b)) {
+                // (it may lie on its crown and on nothing else)
+                let spin = b.rot.inverse() * b.angvel;
+                jolts.entry(id).or_insert_with(|| crate::physics::Jolt { spin, ..Default::default() }).crush(b, &crown);
+            }
+        }
+        self.strain.feel(self.tick, &self.world, &self.bodies, jolts);
         let snaps = self.strain.snaps(self.tick);
+        self.snap_twigs();
         for s in &snaps {
             self.strikes.extend(s.strikes(&self.bodies).map(|(at, dir, energy)| (at, dir, energy, 0.0)));
             self.blows.extend(s.heard(&self.bodies));
@@ -1806,6 +1947,25 @@ impl Sim {
         }
         self.strain.look_into(self.tick, &self.bodies);
         !snaps.is_empty()
+    }
+
+    /// The twigs of a tree that comes down snap where they go into the ground.
+    fn snap_twigs(&mut self) {
+        let tick = self.tick;
+        let due = |b: &crate::body::VoxelBody| b.fall.is_some() && crate::fall::snaps(b, tick);
+        let world = &self.world;
+        let trees: Vec<_> = self.bodies.iter().filter(|b| due(b)).collect();
+        let mut cuts: Vec<(u64, Vec<(IVec3, MaterialId)>)> = crate::crew::share(&trees, |b| (b.id, b.snapped_twigs(world)));
+        cuts.retain(|c| !c.1.is_empty());
+        if cuts.is_empty() {
+            return;
+        }
+        let of = |b: &mut crate::body::VoxelBody| {
+            let gone = cuts.iter().find(|c| c.0 == b.id).map_or(vec![], |c| c.1.clone());
+            b.take_cells(&gone);
+            gone
+        };
+        self.cut_bodies(of, Parting::Loose);
     }
 
     /// Water puts out what burns where it gets to.
@@ -1833,6 +1993,12 @@ impl Sim {
             }
         }
         self.tend_falls();
+        let (rigid, world) = (&self.rigid, &self.world);
+        let crushed: Vec<_> = self.bodies.extract_if(.., |b| b.crushes() && rigid.sunk(world, b).is_some()).collect();
+        if !crushed.is_empty() {
+            crushed.iter().for_each(|b| self.crumble_body(b));
+            self.fire.retain_bodies(&self.bodies);
+        }
         self.counters.bodies_surfaced += self.rigid.surface_buried(&self.world, &mut self.bodies) as u64;
         let lost: u64 = self.bodies.iter().filter(|b| b.pos.y < crate::physics::KILL_Y_CELLS).map(|b| b.solid as u64).sum();
         if lost > 0 {
@@ -1900,32 +2066,20 @@ impl Sim {
     /// cut, and a joint whose material is gone lets go (listed in
     /// [`Sim::snapped`]). The land is looked at when it `changed`.
     fn tend_joints(&mut self, changed: bool) {
-        use crate::joint::End;
-        let bodies = &self.bodies;
+        use crate::joint::{tied, End, Tied};
         let mut lost = vec![];
         for j in &mut self.joints {
             for k in 0..2 {
                 let Some(grip) = j.grips[k] else { continue };
-                match j.ends[k] {
-                    End::World(at) if changed && !self.world.holds(grip) => match bodies.iter().find(|b| b.holds(b.to_pattern(grip))) {
-                        Some(b) => {
-                            j.ends[k] = End::Body { id: b.id, at: b.to_pattern(at) };
-                            j.grips[k] = Some(b.to_pattern(grip));
-                            j.frames[k] = b.rot.inverse();
+                match tied(j.ends[k], grip, j.at[k], &self.world, &self.bodies, changed) {
+                    Tied::Still => {}
+                    Tied::To(end, grip, frame) => {
+                        if matches!(j.ends[k], End::World(_)) {
+                            j.frames[k] = frame;
                         }
-                        None => lost.push(j.id),
-                    },
-                    End::World(_) => {}
-                    End::Body { id, at } => {
-                        if bodies.binary_search_by_key(&id, |b| b.id).is_ok_and(|i| bodies[i].holds(grip)) {
-                            continue;
-                        }
-                        // the part that has the material, where the end last was
-                        match bodies.iter().find(|b| b.holds(grip) && b.from_pattern(at).distance_squared(j.at[k]) <= 9.0) {
-                            Some(b) => j.ends[k] = End::Body { id: b.id, at },
-                            None => lost.push(j.id),
-                        }
+                        (j.ends[k], j.grips[k]) = (end, Some(grip));
                     }
+                    Tied::Lost => lost.push(j.id),
                 }
             }
         }
@@ -2266,6 +2420,7 @@ impl Sim {
             let Search { job, past, .. } = self.searches.remove(i);
             self.counters.support_budget_hits += job.budget_hits;
             let cuts: Vec<u64> = job.felled.iter().map(|f| f.op).collect();
+            let lain = past.as_ref().map_or(vec![], |p| p.lies_on(job.loose()));
             // (letting go of all a big search has seen can take a while)
             crate::crew::spawn(move || drop((job, past)));
             let before = self.next_body;
@@ -2284,6 +2439,10 @@ impl Sim {
                 }
                 younger.iter_mut().for_each(|s| s.part_left(&swaps));
                 out.push(cs);
+            }
+            // (rubble that came to lie on it meanwhile has lost its hold)
+            if !lain.is_empty() {
+                self.searches.push(Search::new(crate::support::SupportJob::from_seeds(crate::support::Seeds::Cells(lain)), self.tick));
             }
         }
         out
@@ -2318,14 +2477,16 @@ impl Sim {
             return None;
         }
         for part in &ready.crumbs {
-            if part.len() > 8 * TINY_PART_CELLS {
-                // a whole clump of leaves comes down from all over
+            if part.iter().all(|c| crate::material::is_foliage(c.1)) {
+                // a clump of leaves comes down from all over
                 self.counters.crumbled_parts += 1;
                 self.counters.crumbled_cells += part.len() as u64;
-                for batch in part.chunks(part.len().div_ceil(24)) {
-                    let (p, m) = batch[batch.len() / 2];
-                    self.record_chips(Chip { at: p.as_vec3() + Vec3::splat(0.5), vel: Vec3::ZERO, material: m, cells: batch.len() as u32 });
-                }
+                let tuft = |batch: &[(IVec3, MaterialId)]| {
+                    let (p, material) = batch[batch.len() / 2];
+                    crate::leaves::Tuft { at: p.as_vec3() + 0.5, round: 2.0, material, cells: batch.len() as u32 }
+                };
+                let tufts: Vec<_> = part.chunks(part.len().div_ceil(512).max(64)).map(tuft).collect();
+                self.shaken_off.extend(tufts);
                 continue;
             }
             let at = part.iter().fold(Vec3::ZERO, |a, c| a + c.0.as_vec3()) / part.len() as f32 + Vec3::splat(0.5);
@@ -2408,10 +2569,9 @@ impl Sim {
         }
         let mut out = vec![];
         for mut b in parts {
-            if crumbles(b.solid, b.solid_cells().map(|c| c.1)) {
-                let cells: Vec<(IVec3, MaterialId)> = b.solid_cells().collect();
-                let at = cells.iter().fold(Vec3::ZERO, |a, c| a + b.to_world(c.0.as_vec3() + Vec3::splat(0.5))) / cells.len().max(1) as f32;
-                self.crumble(at, Vec3::ZERO, cells.iter().map(|c| c.1));
+            if goes_to_crumbs(&b) {
+                b.linvel = Vec3::ZERO;
+                self.crumble_body(&b);
                 continue;
             }
             (b.linvel, b.angvel) = (Vec3::ZERO, Vec3::ZERO);
@@ -2438,39 +2598,29 @@ impl Sim {
     /// Falling trees get the push they need, fallen ones lose their leaves,
     /// and small twigs that lie about rot away.
     fn tend_falls(&mut self) {
-        let mut shed = vec![];
         for b in &mut self.bodies {
-            let Some(mut f) = b.fall else { continue };
-            if f.falling() {
+            if let Some(mut f) = b.fall.filter(|f| f.falling()) {
                 if crate::fall::landed(b, &f, self.tick) {
                     f.down = self.tick;
-                } else {
-                    let dw = crate::fall::urge(b, &f);
-                    if dw != Vec3::ZERO {
-                        self.rigid.urge(b.id, dw, b.to_world(f.foot));
-                    }
+                    b.fall = Some(f);
                 }
             }
-            let to = crate::fall::shed_at(&f, self.tick);
-            if to > f.shed {
-                let motion = b.motion();
-                for (p, m, n) in b.shed(f.shed, to) {
-                    let at = b.to_world(p);
-                    shed.push((at, motion.at(at) * (0.4 / crate::VOXEL_M), m, n));
-                }
-                f.shed = to;
-            }
-            b.fall = (f.shed < 1000).then_some(f);
         }
-        // a tick's leaves in at most a dozen flurries
-        for group in shed.chunks(shed.len().div_ceil(12).max(1)) {
-            let (at, vel, m, _) = group[0];
-            self.record_chips(Chip { at, vel, material: m, cells: group.iter().map(|g| g.3).sum() });
-        }
+        let (world, tick) = (&self.world, self.tick);
+        let trees: Vec<&mut crate::body::VoxelBody> = self.bodies.iter_mut().filter(|b| b.fall.is_some()).collect();
+        let lost = crate::crew::hand_out(trees, |b| {
+            let lost = b.lose(world, tick);
+            let round = crate::world::BRICK as f32 * 0.5;
+            lost.into_iter().map(|(p, material, cells)| crate::leaves::Tuft { at: b.to_world(p), round, material, cells }).collect::<Vec<_>>()
+        });
+        self.shaken_off.extend(lost.into_iter().flatten());
         let mut rotten = vec![];
         let rigid = &mut self.rigid;
         self.bodies.retain_mut(|b| {
-            let gone = b.fall.is_none() && crate::fall::rot(b);
+            // (one that wilts for minutes lies there all the while, or the
+            // whole heap under a tree would be solved until its last leaf is
+            // down; it rots when that is)
+            let gone = !b.falls() && crate::fall::rot(b) && b.fall.is_none();
             if !gone {
                 rigid.settle(b, crate::fall::rests(b));
             }
@@ -2559,7 +2709,7 @@ impl Sim {
             });
             Ready { at: publish_at, parts: Parts::Built(built), parted }
         });
-        let past = (!since.is_empty()).then(|| Past { land: land.into(), since });
+        let past = (!since.is_empty()).then(|| Past::new(land.into(), since));
         self.searches.push(Search { job, since: self.tick, ready, past });
         self.flight.get_mut().unwrap().land.get_or_insert_with(|| self.world.snapshot().into());
     }
@@ -2577,9 +2727,10 @@ impl Sim {
         // the others: their parts are only numbered in one row afterwards.
         enum After {
             Whole(Box<crate::body::VoxelBody>),
-            Cut { parent: u64, fall: Option<crate::fall::Fall>, removed: u64, chips: Vec<Chip>, parts: Vec<crate::body::VoxelBody>, new: u64 },
+            Cut { parent: u64, removed: u64, chips: Vec<Chip>, parts: Vec<crate::body::VoxelBody>, new: u64 },
         }
         const UNNUMBERED: u64 = 1 << 63;
+        let tick = self.tick;
         let after = crate::crew::hand_out(std::mem::take(&mut self.bodies), |mut b| {
             let motion = b.motion();
             let removed = cut(&mut b);
@@ -2587,27 +2738,31 @@ impl Sim {
                 return After::Whole(Box::new(b));
             }
             let (parent, fall, pos, rot) = (b.id, b.fall, b.pos, b.rot);
+            let foot = fall.map(|f| b.to_world(f.foot));
             let mut next = UNNUMBERED;
             // the parts keep to the collider blocks of the whole
-            let (parts, removed) = match parting {
+            let (mut parts, removed) = match parting {
                 Parting::Shut => (b.into_parts_shut(&removed, motion, &mut next, crate::RES), vec![]),
                 _ => (b.into_parts_on(&removed, motion, &mut next, crate::RES), removed),
             };
+            if let Some((fall, foot)) = fall.zip(foot) {
+                crate::fall::go_on(&mut parts, fall, foot, tick);
+            }
             let chips = chips_of(&removed, |local| {
                 let at = pos + rot * local;
                 (at, motion.at(at) / crate::VOXEL_M)
             });
-            After::Cut { parent, fall, removed: removed.len() as u64, chips, parts, new: next - UNNUMBERED }
+            After::Cut { parent, removed: removed.len() as u64, chips, parts, new: next - UNNUMBERED }
         });
         let mut out = Vec::with_capacity(after.len());
         let mut all = 0;
         for after in after {
-            let (parent, fall, removed, chips, mut parts, new) = match after {
+            let (parent, removed, chips, mut parts, new) = match after {
                 After::Whole(b) => {
                     out.push(*b);
                     continue;
                 }
-                After::Cut { parent, fall, removed, chips, parts, new } => (parent, fall, removed, chips, parts, new),
+                After::Cut { parent, removed, chips, parts, new } => (parent, removed, chips, parts, new),
             };
             all += removed;
             for p in parts.iter_mut().filter(|p| p.id >= UNNUMBERED) {
@@ -2641,20 +2796,13 @@ impl Sim {
             if parts.len() > 1 {
                 self.counters.body_splits += 1;
             }
-            for p in &mut parts {
-                // what was felled goes on losing its leaves in pieces
-                p.fall = fall.map(|f| crate::fall::Fall { down: if f.falling() { self.tick } else { f.down }, ..f });
-                p.still = 0;
-            }
+            parts.iter_mut().for_each(|p| p.still = 0);
             for p in parts {
-                if !crumbles(p.solid, p.solid_cells().map(|c| c.1)) {
+                if !(goes_to_crumbs(&p) || p.crushed(&self.world)) {
                     out.push(p);
                     continue;
                 }
-                let cells: Vec<(IVec3, MaterialId)> = p.solid_cells().collect();
-                let at = cells.iter().fold(Vec3::ZERO, |a, c| a + p.to_world(c.0.as_vec3() + Vec3::splat(0.5))) / cells.len().max(1) as f32;
-                let vel = p.linvel / crate::VOXEL_M;
-                self.crumble(at, vel, cells.iter().map(|c| c.1));
+                self.crumble_body(&p);
             }
             self.fire.repartition(parent, &out[first..]);
         }
@@ -2667,6 +2815,21 @@ impl Sim {
 
     fn fracture(&mut self, cells: &[(IVec3, MaterialId)], pose: impl Fn(Vec3) -> (Vec3, Vec3)) {
         chips_of(cells, pose).into_iter().for_each(|c| self.record_chips(c));
+    }
+
+    /// A small piece goes to crumbs where it is, and its leaves go their way.
+    fn crumble_body(&mut self, b: &crate::body::VoxelBody) {
+        let round = crate::world::BRICK as f32 * 0.5;
+        let tuft = |(p, material, cells): (Vec3, MaterialId, u32)| crate::leaves::Tuft { at: b.to_world(p), round, material, cells };
+        self.shaken_off.extend(b.tufts(|_| true).0.into_iter().map(tuft));
+        let mut wood: Vec<_> = b.material_counts().into_iter().filter(|c| !crate::material::is_foliage(c.0)).collect();
+        wood.sort_unstable();
+        self.counters.crumbled_parts += 1;
+        self.counters.crumbled_cells += b.solid as u64;
+        let cells = wood.iter().map(|c| c.1).sum::<u64>() as u32;
+        if let Some(&(material, _)) = wood.iter().max_by_key(|c| c.1) {
+            self.record_chips(Chip { at: b.com_world(), vel: b.linvel / crate::VOXEL_M, material, cells });
+        }
     }
 
     /// Note a tiny part that crumbled away at `at` (global cells).
@@ -2691,7 +2854,28 @@ impl Sim {
         cells
     }
 
+    /// These leaves let go and drift down.
+    pub(crate) fn let_leaves_go(&mut self, tufts: &[crate::leaves::Tuft]) {
+        if !tufts.is_empty() {
+            let (nature, tick) = (&self.nature, self.tick);
+            self.leaves.let_go(&self.world, tufts, |at| nature.breeze(at, tick), tick);
+        }
+    }
+
+    /// The leaves that get to the ground now are a part of it.
+    fn leaf_phase(&mut self, w: &mut TickWork) {
+        let down = self.leaves.come_down(&self.world, self.tick);
+        if !down.is_empty() {
+            let cs = self.world.write_patches(down);
+            self.changed(cs, w);
+        }
+    }
+
     fn record_chips(&mut self, Chip { at, vel, material, cells }: Chip) {
+        if crate::material::is_foliage(material) {
+            let round = (cells as f32).cbrt() * 0.5;
+            self.shaken_off.push(crate::leaves::Tuft { at, round, material, cells });
+        }
         self.crumb_serial += 1;
         if self.crumbs.len() == MAX_CRUMBS {
             self.crumbs.remove(0);
@@ -2841,6 +3025,8 @@ impl Sim {
         for j in &self.joints {
             h = h.rotate_left(11) ^ j.digest();
         }
+        h ^= self.leaves.digest().rotate_left(41);
+        h ^= self.cloths.digest().rotate_left(23);
         h ^ self.nature.digest()
     }
 }
@@ -3584,6 +3770,39 @@ mod tests {
         }
         assert_eq!(sim.counters.detached_clusters, 0);
         assert_eq!(deck_cell(&sim), PLANKS);
+    }
+
+    /// What comes down all the time where the search looks, leaves or rubble,
+    /// does not keep it from its end: nothing of that reaches from the deck to
+    /// the ground. And what came to lie on the deck does not stay up there.
+    #[test]
+    fn what_comes_down_does_not_hold_up_what_is_coming_loose() {
+        use crate::material::ids::*;
+        let falls = |laid: Option<(MaterialId, i32)>| {
+            let (_, mut sim) = deck_scene(&[(47, 47)]);
+            cut(&mut sim, 200, (47, 47));
+            let mut fell = None;
+            for k in 0..40 {
+                let at = |y| IVec3::new(8 + 2 * k, y, 10);
+                if let Some((material, y)) = laid.filter(|_| fell.is_none()) {
+                    sim.submit(Command::Edit { op_id: 300 + k as u64, shape: EditShape::Box { min: at(y), max: at(y) + IVec3::ONE }, material });
+                }
+                sim.step();
+                if sim.counters.detached_cells > 0 {
+                    fell.get_or_insert(k);
+                }
+            }
+            let high = (GROUND + 20..TOP + 12).flat_map(|y| (0..96 * 96).map(move |i| IVec3::new(i % 96, y, i / 96)));
+            let left = high.filter(|&c| sim.world.is_solid(c)).count();
+            assert!(sim.support_jobs().is_empty());
+            (fell, left)
+        };
+        // (but for the stump of the pillar)
+        let (alone, stump) = falls(None);
+        assert!(alone.expect("it falls") > 0, "more work than one tick");
+        for laid in [(LEAVES_COPPER, GROUND), (DIRT, GROUND), (LEAVES_COPPER, TOP + 4), (STONE, TOP + 4)] {
+            assert_eq!(falls(Some(laid)), (alone, stump), "{laid:?}");
+        }
     }
 
     /// Blow after blow into what is coming loose does not keep it up: it

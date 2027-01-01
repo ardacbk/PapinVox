@@ -202,6 +202,29 @@ fn deep_snow_breaks_a_weak_roof() {
     assert!(little == 0 && much > 0, "{little} {much}");
 }
 
+/// Leaves that come down on a house one by one do not have all of it looked at
+/// again each time: under a tree that sheds them it would never be known. A
+/// brick that is put there does.
+#[test]
+fn leaves_that_come_down_on_a_house_change_nothing_in_it() {
+    let asked = |material: MaterialId| {
+        let mut boxes = walls(5, 4, 2);
+        boxes.push(([-250, 200, -200], [250, 220, 200], ids::BRICK));
+        let mut s = sim(6, &boxes);
+        known(&mut s);
+        let mut asked = 0;
+        for k in 0..SNOWS as i32 {
+            let at = IVec3::new(k % 50 * 8 - 200, 220, k / 50 * 8 - 20) * M / 100;
+            s.submit(Command::Edit { op_id: 100 + k as u64, shape: EditShape::Box { min: at, max: at + IVec3::ONE }, material });
+            s.step();
+            asked += u64::from(!s.strain.settled());
+        }
+        asked
+    };
+    let (leaves, bricks) = (asked(ids::LEAVES_COPPER), asked(ids::BRICK));
+    assert!(leaves < SNOWS / 4 && bricks > SNOWS / 2, "{leaves} {bricks} of {SNOWS} ticks");
+}
+
 /// What stands loosely on the ground tips over as one piece.
 #[test]
 fn a_slender_block_topples_whole() {
@@ -397,7 +420,7 @@ fn what_comes_off_the_ground_goes_once() {
     for k in 0..300 {
         if k % 3 == 0 {
             let at = IVec3::new(-380 + 8 * k, 200 + k, 299) * M / 100;
-            s.submit(Command::Edit { op_id: 0, shape: EditShape::Box { min: at, max: at }, material: crate::world::AIR });
+            s.submit(Command::Edit { op_id: 100 + k as u64, shape: EditShape::Box { min: at, max: at + IVec3::ONE }, material: crate::world::AIR });
         }
         s.step();
     }

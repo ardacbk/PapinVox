@@ -2,7 +2,7 @@
 //! stored. A felled tree's box is mostly air (a tenth of a plane tree's
 //! box is wood and leaves).
 
-use crate::bits::{and, any, block, cells, Bits, NONE};
+use crate::bits::{and, any, block, cells, less, Bits, ALL, NONE};
 use crate::world::{MaterialId, AIR};
 use glam::IVec3;
 use std::ops::{Index, IndexMut};
@@ -72,16 +72,59 @@ pub struct BodyCells {
     dims: IVec3,
     /// Bricks per axis.
     nb: IVec3,
-    /// Per brick: 0 = all air, else 1 + index into `bricks`.
-    slots: Vec<u32>,
+    /// Per brick: 0 = all air, else 1 + index into `bricks`. (Cells that are
+    /// taken out change nothing about it, so that it is shared as it is.)
+    slots: Arc<Vec<u32>>,
     bricks: Bricks,
     /// The cells of each of `bricks` that are not air: what most who go over
     /// a big body need, at a sixteenth of the memory.
-    filled: Vec<Bits>,
+    filled: Filled,
     /// Where each of `bricks` is, in the order of `slots`: made when it is
     /// first asked for. (A felled tree has millions of slots, nearly all of
     /// them empty, and something looks at its bricks every tick.)
-    order: OnceLock<Vec<(IVec3, u32)>>,
+    order: OnceLock<Arc<Vec<(IVec3, u32)>>>,
+    /// The cells of each of `bricks` that were no leaves when it was first
+    /// asked for (see [`Self::wood`]). Those that are gone since are gone from
+    /// `filled`.
+    wood: OnceLock<Arc<Vec<Bits>>>,
+}
+
+/// So many of those are shared or copied together: 16 KB.
+const FILLED: usize = 256;
+
+/// The cells that are there, by the brick, shared a page at a time as the
+/// bricks are.
+#[derive(Clone, Debug, Default)]
+struct Filled(Vec<Arc<Vec<Bits>>>);
+
+impl Filled {
+    fn push(&mut self, cells: Bits) {
+        if self.0.last().is_none_or(|p| p.len() == FILLED) {
+            self.0.push(Arc::new(vec![]));
+        }
+        Arc::make_mut(self.0.last_mut().expect("there is room")).push(cells);
+    }
+}
+
+impl From<Vec<Bits>> for Filled {
+    fn from(all: Vec<Bits>) -> Self {
+        Self(all.chunks(FILLED).map(|p| Arc::new(p.to_vec())).collect())
+    }
+}
+
+impl Index<usize> for Filled {
+    type Output = Bits;
+    #[inline]
+    fn index(&self, k: usize) -> &Bits {
+        &self.0[k / FILLED][k % FILLED]
+    }
+}
+
+impl IndexMut<usize> for Filled {
+    #[inline]
+    fn index_mut(&mut self, k: usize) -> &mut Bits {
+        &mut Arc::make_mut(&mut self.0[k / FILLED])[k % FILLED]
+    }
 }
 
 /// The same cells (however the bricks are stored).
@@ -96,7 +139,15 @@ impl BodyCells {
     pub fn new(dims: IVec3) -> Self {
         let dims = dims.max(IVec3::ZERO);
         let nb = (dims + IVec3::splat(B - 1)) / B;
-        Self { dims, nb, slots: vec![0; nb.element_product() as usize], bricks: Bricks::default(), filled: vec![], order: OnceLock::new() }
+        Self {
+            dims,
+            nb,
+            slots: Arc::new(vec![0; nb.element_product() as usize]),
+            bricks: Bricks::default(),
+            filled: Filled::default(),
+            order: OnceLock::new(),
+            wood: OnceLock::new(),
+        }
     }
 
     /// From cells in storage order.
@@ -124,11 +175,12 @@ impl BodyCells {
         brick: impl Fn(usize) -> [MaterialId; CELLS] + Sync + Send,
     ) -> Self {
         let mut g = Self::new(dims);
+        let mut slots = std::mem::take(&mut g.slots);
+        let all = Arc::make_mut(&mut slots);
         for (k, at) in (1..).zip(at) {
-            let slot = g.slot(at * B);
-            g.slots[slot] = k;
+            all[g.slot(at * B)] = k;
         }
-        Self { bricks: Bricks::of(filled.len(), brick), filled, ..g }
+        Self { bricks: Bricks::of(filled.len(), brick), filled: filled.into(), slots, ..g }
     }
 
     pub fn dims(&self) -> IVec3 {
@@ -179,12 +231,15 @@ impl BodyCells {
                 self.bricks.push([AIR; CELLS]);
                 self.filled.push(NONE);
                 self.order.take();
-                self.slots[s] = self.bricks.len() as u32;
+                Arc::make_mut(&mut self.slots)[s] = self.bricks.len() as u32;
                 self.bricks.len() - 1
             }
             k => k as usize - 1,
         };
         let i = Self::inner(c);
+        if m != AIR {
+            self.wood.take();
+        }
         self.bricks[k][i] = m;
         let (layer, bit) = (&mut self.filled[k][i / 64], 1 << (i % 64));
         *layer = if m == AIR { *layer & !bit } else { *layer | bit };
@@ -202,6 +257,26 @@ impl BodyCells {
                 gone &= gone - 1;
             }
         }
+    }
+
+    /// The same of many.
+    pub(crate) fn clear_all(&mut self, gone: &[(IVec3, Bits)]) {
+        if gone.len() < 4 * PAGE {
+            gone.iter().for_each(|(at, cells)| self.clear(*at, cells));
+            return;
+        }
+        // a page after the other: each that is shared is written once more
+        let mut by_page: Vec<Vec<(usize, Bits)>> = vec![vec![]; self.bricks.pages.len()];
+        for (at, cells) in gone {
+            let Some(k) = (self.slots[self.slot(*at * B)] as usize).checked_sub(1) else { continue };
+            self.filled[k] = less(&self.filled[k], cells);
+            by_page[k / PAGE].push((k % PAGE, less(&ALL, cells)));
+        }
+        let pages = self.bricks.pages.iter_mut().zip(by_page).filter(|p| !p.1.is_empty()).collect();
+        crate::crew::hand_out(pages, |(page, left): (&mut Arc<Vec<_>>, Vec<_>)| {
+            let page = Arc::make_mut(page);
+            left.iter().for_each(|(k, left)| crate::bits::keep(&mut page[*k], left));
+        });
     }
 
     /// Set the cell at `c` and return what was there.
@@ -224,7 +299,7 @@ impl BodyCells {
     fn stored(&self) -> impl ExactSizeIterator<Item = (IVec3, usize)> + '_ {
         let nb = self.nb;
         let place = |i: i32| IVec3::new(i % nb.x, i / nb.x % nb.y, i / nb.x / nb.y);
-        let look = || self.slots.iter().enumerate().filter(|(_, &k)| k != 0).map(|(i, &k)| (place(i as i32), k - 1)).collect();
+        let look = || self.slots.iter().enumerate().filter(|(_, &k)| k != 0).map(|(i, &k)| (place(i as i32), k - 1)).collect::<Vec<_>>().into();
         self.order.get_or_init(look).iter().map(|&(at, k)| (at, k as usize))
     }
 
@@ -257,6 +332,28 @@ impl BodyCells {
             0 => NONE,
             k => self.filled[k as usize - 1],
         }
+    }
+
+    /// The cells of the brick at `at` (by its place among them) that are no
+    /// leaves; none if it is outside the box. All are looked through at once
+    /// the first time.
+    pub(crate) fn wood(&self, at: IVec3) -> Bits {
+        if at.cmplt(IVec3::ZERO).any() || at.cmpge(self.nb).any() {
+            return NONE;
+        }
+        match self.slots[self.slot(at * B)] {
+            0 => NONE,
+            k => and(&self.know_wood()[k as usize - 1], &self.filled[k as usize - 1]),
+        }
+    }
+
+    /// Look through them for it.
+    pub(crate) fn know_wood(&self) -> &[Bits] {
+        self.wood.get_or_init(|| {
+            let all: Vec<usize> = (0..self.bricks.len()).collect();
+            let of = |k: &usize| crate::bits::of(&self.bricks[*k], &|m| !crate::material::is_foliage(m));
+            crate::crew::heaps(&all, |some| some.iter().map(of).collect::<Vec<_>>()).concat().into()
+        })
     }
 
     /// Every stored brick, by its place among the bricks (see [`Self::brick`]).
@@ -350,30 +447,32 @@ impl BodyCells {
         out
     }
 
-    /// Take `part` (cells of some of its bricks, by their places) out, as the
+    /// `part` (cells of some of its bricks, by their places) by itself, as the
     /// cells of a box `min..min + dims` round it.
-    pub(crate) fn take(&mut self, part: &[(IVec3, Bits)], min: IVec3, dims: IVec3) -> Self {
-        if min % B != IVec3::ZERO {
-            let mut g = Self::new(dims);
-            for &(at, own) in part {
-                cells(own).for_each(|c| g.set(at * B + c - min, self.replace(at * B + c, AIR)));
-            }
-            return g;
+    pub(crate) fn only(&self, part: &[(IVec3, Bits)], min: IVec3, dims: IVec3) -> Self {
+        if min % B == IVec3::ZERO {
+            return self.copy(part, min / B, dims);
         }
-        let out = self.copy(part, min / B, dims);
-        part.iter().for_each(|(at, own)| self.clear(*at, own));
-        out
+        let mut g = Self::new(dims);
+        for &(at, own) in part {
+            cells(own).for_each(|c| g.set(at * B + c - min, self.get(at * B + c)));
+        }
+        g
     }
 
     /// `part` (cells of some of its bricks, by their places) by itself, in a
     /// box from the brick `first` on.
     fn copy(&self, part: &[(IVec3, Bits)], first: IVec3, dims: IVec3) -> Self {
-        Self::of_bricks(dims, part.iter().map(|p| p.0 - first), part.iter().map(|p| p.1).collect(), |k| {
+        let out = Self::of_bricks(dims, part.iter().map(|p| p.0 - first), part.iter().map(|p| p.1).collect(), |k| {
             let (at, own) = &part[k];
             let mut cells = *self.brick(at * B).expect("a stored brick");
             crate::bits::keep(&mut cells, own);
             cells
-        })
+        });
+        if self.wood.get().is_some() {
+            let _ = out.wood.set(Arc::new(part.iter().map(|(at, own)| and(&self.wood(*at), own)).collect()));
+        }
+        out
     }
 
     /// The cells of the box `min..min + dims` (inside this one).

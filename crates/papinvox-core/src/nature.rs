@@ -117,6 +117,8 @@ pub const AIR_KG_M3: f32 = 1.225;
 const TURBULENCE: f32 = 0.19;
 /// The sizes of the gusts, metres, and how much of the unrest is in each.
 const EDDIES: [(f32, f32); 3] = [(70.0, 1.9), (19.0, 1.2), (5.0, 0.7)];
+/// What stirs on a calm day, m/s. (The grass that is drawn bends that way.)
+const BREEZE: Vec3 = Vec3::new(1.55, 0.0, 0.87);
 /// Seconds a whirlwind takes to reach the ground, and to rope out.
 const TOUCHDOWN_S: f64 = 4.0;
 /// The air goes in towards its middle so much slower than round it, and up.
@@ -306,6 +308,22 @@ impl Nature {
             v.stir(at, &mut out);
         }
         out
+    }
+
+    /// The air at `at` as light things feel it, m/s: the wind, and on a calm
+    /// day the breeze that stirs leaves and cloth but nothing else.
+    pub fn breeze(&self, at: Vec3, tick: u64) -> Vec3 {
+        let wind = self.air(at, tick).wind;
+        let calm = (1.0 - self.wind.at(tick).length() / BREEZE.length()).clamp(0.0, 1.0);
+        if calm == 0.0 {
+            return wind;
+        }
+        // puffs of it go by, a few metres across
+        let t = tick as f32 * crate::sim::DT as f32;
+        let p = at * VOXEL_M - BREEZE * t;
+        let puff = |size: f32, salt: u32| value_noise3(salt, p.x / size, p.y / size + t * 0.11, p.z / size) * 2.0 - 1.0;
+        let (along, across) = (0.75 * puff(9.0, 0xB2EE) + 0.45 * puff(2.3, 0x2E), 0.6 * puff(5.0, 0x51DE));
+        wind + (BREEZE * (1.0 + along).max(0.1) + Vec3::new(-BREEZE.z, 0.0, BREEZE.x) * across) * calm
     }
 
     /// The gusts are blown along with the wind as they are.

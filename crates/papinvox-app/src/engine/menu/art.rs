@@ -59,13 +59,6 @@ fn pigment(code: u8) -> Color {
 }
 
 impl Canvas<'_> {
-    pub(super) fn fit_frame(ui: &mut Ui, lang: Language) -> Canvas<'_> {
-        let (w, h) = (ui.size.0 as f32, ui.size.1 as f32);
-        let fit = (w / 572.).min(h / 326.);
-        let unit = if fit >= 1. && fit.fract() < 0.4 { fit.floor() } else { fit.max(0.1) };
-        Canvas { x: ((w - 544. * unit) * 0.5).round(), y: ((h - 300. * unit) * 0.5).round(), ui, unit, lang }
-    }
-
     pub fn bold(&mut self, x: i32, y: i32, scale: u32, s: &str, color: Color) {
         let [x, y, _, _] = self.bounds([x, y, 0, 0]);
         self.ui.label(x, y, self.unit * scale as f32, color, self.lang.text(s), true);

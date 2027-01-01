@@ -30,7 +30,8 @@ fn main() -> Result<(), String> {
 The window layer also gives every game:
 
 - **On-screen text and panels.** `engine.ui` is cleared each frame; `Game::frame` draws text, rectangles and panels into it, in pixels from the top left. `engine.status = "..."` shows a message for a few seconds.
-- **A pause screen.** Escape frees the mouse and pauses the simulation. The world menu offers save and load, material inventory, tools and settings. The Controls page includes bindings from `Game::help`.
+- **A pause screen.** Escape frees the mouse and pauses the simulation. It holds the way back into the world, the saves, the settings and the controls, with the bindings from `Game::help`, and nothing else: whatever is used while playing has a menu of its own (see [Menus of your own](#menus-of-your-own)).
+- **Tools and materials.** Tab opens a drawer on the right with the tools and the material inventory. The world goes on beside it.
 - **Saves.** `Engine::save` / `load` (or `save_to` / `load_from` a file) write and read the whole state at one tick, together with the game's own data (`Game::save_data` / `load_data`). F5 and F9 do this for the player (`Controls::quick_save`). Named slots live in `Config::saves_dir`: `Engine::save_slot`, `load_slot`, `list_slots` (newest first, with tick, play time and size) and `delete_slot`, and the Saves page of the menu offers the same. A slot keeps its previous save as `<name>.vxs.bak` and loads from it when the file is damaged (`Loaded::from_backup`). `Engine::saves.autosave_minutes` (5 by default, 0 for never) saves every few minutes of unpaused play into `autosave-1` and `autosave-2` in turn. A world generated from `GenParams` stores only what changed; a world built in code is stored whole.
 - **Time of day and weather.** `engine.day = Some(DayNight::at(17.5).lasting(1440.0))` moves the sun on its own (a day in 24 minutes here); `engine.settings` sets the clouds, the wind, the rain and the light of glowing blocks. A material registered with `MaterialDef::new(..).glowing([r, g, b])` gives off light; add `.burning(0.3)` for a flame 30 cm tall on it, or make it `.glass([r, g, b], frost)` or `.polished(roughness, metal)`.
 - **Key bindings and settings.** Built-in controls are actions (`papinvox_app::bindings::action`) bound to up to two keys or mouse buttons and one gamepad button; `engine.bindings.add("jetpack", "Jetpack", Some(Binding::Key(KeyCode::KeyG)), Some(PadButton::RightStick))` adds a game's own, and `Game::action(engine, "jetpack", pressed)` hears it from whatever the player bound it to. The player rebinds on the Controls page. `Config::settings` (`saves/settings.txt` by default) keeps the bindings and the menu's settings between runs; `Engine::setting` / `set_setting` store a game's own values there.
@@ -70,14 +71,37 @@ game's own world, and `Offscreen::measure` times any stretch of play.
 `weather::Weather` brings snow and thaw. `Controls::time_pace` is how fast
 time goes: 0.25 is slow motion, for the player as for the water.
 
-## A custom pause page
+## Menus of your own
 
-Return a short name from `Game::menu_title` to add a page to the world
-menu and give it the F7 shortcut. Draw in `Game::menu_page` using
-`MenuPanel` coordinates (350 × 218 logical pixels). Buttons dispatch their
-numeric IDs to `Game::menu_button` for mouse, keyboard and pad activation.
-Use `Game::menu_input` for text entry. Cache expensive work in
-`Game::frame` while `Engine::game_page_open()` is true.
+A game can have several menus, each with a key, a place and a colour of its
+own. Return them from `Game::menus` as `MenuInfo`s:
+
+```rust
+fn menus(&self) -> Vec<MenuInfo> {
+    vec![MenuInfo {
+        title: "Map",
+        action: "map", // added with `engine.bindings.add("map", "Map", ..)`
+        icon: Tool::Look,
+        dock: Dock::Centre,
+        accent: [0.5, 0.8, 1.0, 1.0],
+        handle: true, // show its key beside the tool row
+    }]
+}
+```
+
+`Dock::Centre` is a page in the middle, `Dock::Bottom` a workbench along the
+lower edge and `Dock::Right` a drawer down the right side. The action opens
+and closes the menu and is what it is known by. One that has the name of a
+built-in action takes the place of that menu (`action::INVENTORY` is the tools
+drawer). `Bindings::add_keys` gives an action two keys from the start.
+
+Draw in `Game::menu_page`, in logical pixels; `MenuPanel::room` tells how many
+there are. `folder`, `button`, `slot`, `swatch`, `sprite`, `cap` and `keys`
+draw the parts that the engine's own menus are made of, in the colour of the
+menu. Buttons dispatch their numeric IDs to `Game::menu_button` for mouse,
+keyboard and pad activation. Use `Game::menu_input` for text entry. Cache
+expensive work in `Game::frame` while `Engine::game_page` names the menu, and
+open one from code with `Engine::open_game_page`.
 
 Games launched through `run_loading` can return a one-shot `WorldBuilder`
 from `Game::take_world`. Confirm any loss of unsaved changes first.
@@ -102,16 +126,31 @@ Use `Engine::group_since` for a single undo step across multiple edits.
 Clear cached world references on `BuildEvent::Reset`. Store persistent
 tool data in your game's save payload.
 
-A tool can bring its own catalogue: return a title from
-`BuildTool::menu_title` and draw tiles with `MenuPanel::hotspot`,
+A tool can bring its own catalogue: return a `MenuInfo` from
+`BuildTool::menu` and draw tiles with `MenuPanel::hotspot`,
 `swatch` and `sprite` in `BuildTool::menu_page`; clicks arrive in
 `BuildTool::menu_button`. The action `action::CATALOGUE` (B unless the
-player chose another key) or `Engine::open_build_menu` opens it. `Engine::offer_tools(row, catalogue)` limits the player to a
-row of up to nine tools on the number keys plus the ones the catalogue
-hands out, which are held in the build slot of the row
-(`Engine::offers`, `Engine::under_build`). The choice outlives loading a
-save. While the build tool is in hand, keys it captures (such as R) go to
+player chose another key) or `Engine::open_build_menu` opens it. It is for
+what the tool builds: other tools have their place in the drawer.
+`Engine::offer_tools(row, more)` limits the player to a row of up to nine
+tools on the number keys and to `more`, which are handed out by the game's
+menus (`Engine::offers`). The choice outlives loading a save. While the build tool is in hand, keys it captures (such as R) go to
 it before any binding.
+
+## Cloth
+
+`Engine::hang_cloth(Hanging { .. })` hangs up a curtain on rings, a flag at a
+pole, washing on a line or an awning by its corners (`cloth::Hung`), plain,
+striped, checked or bordered in two colours (`cloth::Weave`). `corner`, `along`
+and `down` say where its edges go, `full` how much wider it is than the room it
+hangs in, `weight` what it weighs in kg/m². It sways in `Sim::nature`'s wind
+and a light breeze of its own, gives way to the player and to bodies, and lets
+go where what it is tied to is taken away. `Engine::pick_cloth` finds the one
+under the crosshair and `cut_cloth` cuts a hole as wide as the brush into it, or
+a slash; `Command::Cut(Cut { .. })` takes any other shape out, and blasts go
+through it by themselves. What is cut off all round comes down as a cloth with an
+id of its own. All of these are commands like an edit: they are replayed and
+saved, and hanging one up is undone too.
 
 ## Disasters
 

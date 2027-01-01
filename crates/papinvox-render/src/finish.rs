@@ -66,6 +66,7 @@ impl FinishPass {
                 LOOK_SAMPLER,
                 SUN_MAP,
                 SUN_MAPS,
+                CLOTH_SHADE,
                 LIGHTS,
                 LIGHT_GRID,
                 HIGHLIGHT,

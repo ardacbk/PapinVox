@@ -272,7 +272,7 @@ impl Engine {
                 if let Some(i) = action::MATERIALS.iter().position(|&m| m == id).filter(|&i| i < self.controls.materials.len()) {
                     if self.tool() == Tool::Modules && self.field.offered.is_none() {
                         self.build_event(BuildEvent::Slot(i));
-                    } else if let Some(tool) = self.field.pins[i] {
+                    } else if let Some(tool) = self.field.slots().get(i).copied().flatten() {
                         self.equip_tool(tool);
                     } else {
                         self.select_material(i);

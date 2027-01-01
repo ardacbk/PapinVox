@@ -60,8 +60,8 @@ mod views;
 pub mod weather;
 
 pub use engine::{
-    draw_loading, young_tree, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Effort, Engine, Gauge, GpuInfo, Input, Land, LoadState, LoadStep,
-    MenuPage, MenuPanel, Model, Planting, Supply, Tally, Tool, ViewRequests,
+    draw_loading, young_tree, BoxOp, BuildCanvas, BuildEvent, BuildTool, Controls, DayNight, Dock, Effort, Engine, Gauge, GpuInfo, Input, Land, LoadState,
+    LoadStep, MenuInfo, MenuPage, MenuPanel, Model, Planting, Supply, Tally, Tool, ViewRequests,
 };
 pub use gfx::{save_bmp, Gfx, LiveFrame, Offscreen};
 pub use winit::event::MouseButton;
@@ -109,18 +109,23 @@ pub trait Game: 'static {
     {
         None
     }
-    /// Consume a key on the game's page before menu shortcuts (e.g. seed entry).
-    fn menu_input(&mut self, _key: KeyCode) -> bool {
+    /// The menus of the game, each behind an action of its own, which the
+    /// game adds to the bindings (or a built-in one, whose menu it then
+    /// takes the place of: [`bindings::action::INVENTORY`] the tools).
+    /// Keep the names within ten glyphs.
+    fn menus(&self) -> Vec<MenuInfo> {
+        vec![]
+    }
+    /// Draw `menu`, one of [`Game::menus`] by its action.
+    fn menu_page(&self, _menu: &str, _engine: &Engine, _panel: &mut MenuPanel<'_, '_>) {}
+    /// A button of a menu was activated by mouse, keyboard or pad. An id
+    /// means the same in all menus of the game.
+    fn menu_button(&mut self, _engine: &mut Engine, _id: u32) {}
+    /// Consume a key while `menu` is open, before the shortcuts of the
+    /// menus (e.g. to type a seed).
+    fn menu_input(&mut self, _menu: &str, _key: KeyCode) -> bool {
         false
     }
-    /// Optional page in the pause menu. Keep the name within ten glyphs.
-    fn menu_title(&self) -> Option<&str> {
-        None
-    }
-    /// Draw the game's page in the pause menu.
-    fn menu_page(&self, _engine: &Engine, _panel: &mut MenuPanel<'_, '_>) {}
-    /// A button on the game's page was activated by mouse, keyboard or pad.
-    fn menu_button(&mut self, _engine: &mut Engine, _id: u32) {}
     /// Once, after the world is built and before the window opens.
     fn start(&mut self, engine: &mut Engine) {
         let _ = engine;

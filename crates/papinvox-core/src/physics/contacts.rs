@@ -281,15 +281,26 @@ impl Physics {
     }
 }
 
-/// A side of a body that something pushes on, in the body's frame: which way
+/// A side of a body that something touches, in the body's frame: which way
 /// it pushes, what it is (a body, or the land), and where the solver has it
 /// push, cells, with how many newtons. It takes a few places for all of a
 /// flat face.
+///
+/// That may be none. To the solver a floor on six columns is as well off on
+/// four of them, and when it has just woken up it is: which of them bear is a
+/// matter of how a body gives, and that is not known here.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Face {
     pub normal: Vec3,
     pub other: Option<u64>,
     pub spots: Vec<(Vec3, f32)>,
+}
+
+impl Face {
+    /// Does the solver have it push?
+    pub fn bears(&self) -> bool {
+        self.spots.iter().any(|s| s.1 > 0.0)
+    }
 }
 
 /// What a joint is to a body that is asked what it bears.
@@ -319,6 +330,12 @@ pub(crate) struct Jolt {
     pub faces: Vec<Face>,
     /// Its joints.
     pub ties: Vec<Tie>,
+    /// What crushes the leaves and twigs of a crown that lies on the ground:
+    /// where, cells of the body, and with how many newtons
+    /// ([`VoxelBody::cushion`]).
+    ///
+    /// [`VoxelBody::cushion`]: crate::body::VoxelBody::cushion
+    pub crushed: Vec<(Vec3, Vec3)>,
     /// What rubs on it along those faces, newtons (that is not known of what
     /// has joints), and how it turns, rad/s, in the body's frame.
     pub rubs: Vec3,
@@ -326,8 +343,6 @@ pub(crate) struct Jolt {
     /// How all that sped it up, its middle in m/s² and all of it about that in
     /// rad/s², in the body's frame.
     pub speeds: (Vec3, Vec3),
-    /// All that pushes on it, to its weight.
-    pub hard: f32,
     /// The motion they took from it.
     pub lost: crate::body::Motion,
 }
@@ -450,8 +465,10 @@ impl Physics {
         of.into_iter().any(|&c| self.pw.narrow_phase.contact_pairs_with(c).any(|p| p.has_any_active_contact()))
     }
 
-    /// Add up what pushed them in the last step.
+    /// Add up what pushed them in the last step, or touched them without.
     pub(super) fn feel_contacts(&self, felt: &mut BTreeMap<u64, Felt>) {
+        // (the solver has them lie as close as this to each other)
+        let near = self.pw.integration_parameters.allowed_linear_error();
         for (id, felt) in felt {
             let Some(h) = self.handles.get(id) else { continue };
             let Some(rb) = self.pw.bodies.get(h.rb) else { continue };
@@ -465,7 +482,7 @@ impl Physics {
                     for m in pair.solver_manifolds() {
                         let sub = if first { m.subshape_pos1() } else { m.subshape_pos2() };
                         let normal = back * (m.data.normal * if first { -1. } else { 1. });
-                        for p in m.points.iter().filter(|p| p.data.impulse > 0.) {
+                        for p in m.points.iter().filter(|p| p.data.impulse > 0. || p.dist < near) {
                             let same = |f: &Face| f.other == other && f.normal.dot(normal) > 0.999;
                             let face = felt.faces.iter().position(same).unwrap_or_else(|| {
                                 felt.faces.push(Face { normal, other, spots: vec![] });
@@ -503,11 +520,29 @@ impl Physics {
             let rubs = if h.jointed { Vec3::ZERO } else { (speeds[0] * mass - pressed).clamp_length_max(RUBS * all) };
             let ties = if h.jointed { self.ties(h.rb, &links, swung, dt) } else { vec![] };
             let speeds = (speeds[0], speeds[1]);
-            Some((id, Jolt { faces, ties, rubs, spin: felt.spin, speeds, hard: all / (mass * super::GRAVITY_MS2), lost }))
+            Some((id, Jolt { faces, ties, crushed: vec![], rubs, spin: felt.spin, speeds, lost }))
         };
         felt.into_iter().filter_map(of).collect()
     }
+}
 
+impl Jolt {
+    /// It is not stiff, and has been stopped like this.
+    pub(crate) fn give(&mut self, felt: (Vec3, Vec3)) {
+        self.speeds = felt;
+    }
+
+    /// The crown of this body was crushed like this while it was pushed: what
+    /// that did to it is a part of what stopped it.
+    pub(crate) fn crush(&mut self, b: &crate::body::VoxelBody, crown: &[(Vec3, Vec3)]) {
+        let (force, torque) = crown.iter().fold((Vec3::ZERO, Vec3::ZERO), |(f, t), &(at, own)| (f + own, t + ((at - b.mass.com) * VOXEL_M).cross(own)));
+        self.speeds.0 += force / b.mass.mass_kg;
+        self.speeds.1 += b.mass.inertia.inverse() * torque;
+        self.crushed = crown.to_vec();
+    }
+}
+
+impl Physics {
     /// What the last tick's contacts did to the bodies that are heeded.
     pub(crate) fn take_jolts(&mut self) -> BTreeMap<u64, Jolt> {
         std::mem::take(&mut self.jolts)
@@ -586,10 +621,11 @@ mod tests {
             s.rigid.rouse();
             s.rigid.heed = vec![slab, load];
             s.rigid.step_falling(None, &[]);
-            for j in s.rigid.take_jolts().values() {
+            for (id, j) in s.rigid.take_jolts() {
                 let (along, about) = j.speeds;
                 most = [most[0].max((along.length() - super::super::GRAVITY_MS2).abs()), most[1].max(about.length())];
-                (seen, squeezed) = (seen + 1, squeezed.max(j.hard));
+                let weight = s.bodies.iter().find(|b| b.id == id).expect("it is there").mass.mass_kg * super::super::GRAVITY_MS2;
+                (seen, squeezed) = (seen + 1, squeezed.max(j.faces.iter().flat_map(|f| &f.spots).map(|p| p.1).sum::<f32>() / weight));
             }
         }
         assert!(seen > 10 && squeezed > 4.0, "{seen} times, {squeezed} of its weight at most");

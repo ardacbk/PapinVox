@@ -50,6 +50,7 @@ impl Reflect {
                 LOOK_SAMPLER,
                 SUN_MAP,
                 SUN_MAPS,
+                CLOTH_SHADE,
                 LIGHTS,
                 LIGHT_GRID,
                 LEVELS,

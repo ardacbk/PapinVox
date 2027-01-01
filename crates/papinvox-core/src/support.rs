@@ -19,7 +19,7 @@ mod pieces;
 pub(crate) mod search;
 
 pub(crate) use bricks::CellSet;
-pub(crate) use pieces::{along_a_crack, freed, round_a_hole};
+pub(crate) use pieces::{along_a_crack, freed, round_a_hole, round_a_hole_in_leaves};
 
 use crate::bits::{and, any, less, meet, or, Bits};
 use crate::material::{blocks_ray, is_foliage};
@@ -302,7 +302,7 @@ impl SupportJob {
     }
 
     /// The cells of all the parts it found.
-    fn loose(&self) -> &CellSet {
+    pub(crate) fn loose(&self) -> &CellSet {
         &self.state.loose
     }
 
@@ -608,6 +608,72 @@ mod tests {
         job.take_parts().iter().map(|p| p.cells(w)).collect()
     }
 
+    /// Random boxes in a heap, and a hole.
+    fn heap(rng: &mut crate::rng::Rng, round: i32) -> (World, ChangeSet) {
+        let mut w = world();
+        for k in 0..70 {
+            let at = IVec3::new(rng.range_i32(0, 90), rng.range_i32(2, 56), rng.range_i32(0, 60));
+            let size = IVec3::new(rng.range_i32(1, 24), rng.range_i32(1, 14), rng.range_i32(1, 24));
+            w.fill_box(at, (at + size).min(IVec3::new(96, 64, 64)), [STONE, PLANKS, AIR][k % 3]);
+        }
+        let at = IVec3::new(rng.range_i32(10, 80), rng.range_i32(8, 50), rng.range_i32(10, 50));
+        let (_, cs) = w.apply_edit(9, EditShape::Sphere { center: at, radius: 6.0 + round as f32 % 14.0 }, AIR);
+        (w, cs)
+    }
+
+    /// What is held, cell by cell from the floor and the edges.
+    fn held(w: &World) -> HashSet<IVec3> {
+        let mut held = HashSet::default();
+        let mut stack: Vec<IVec3> = (0..64 * 64 * 96).map(|i| IVec3::new(i % 96, i / 96 % 64, i / 96 / 64)).collect();
+        stack.retain(|&c| carries(w.material(c)) && WAYS.iter().any(|&d| !w.is_loaded(c + d)) && held.insert(c));
+        while let Some(c) = stack.pop() {
+            stack.extend(WAYS.map(|d| c + d).into_iter().filter(|&q| carries(w.material(q)) && held.insert(q)));
+        }
+        held
+    }
+
+    /// What is put in after a search looked holds up what it found if that is
+    /// held by a plain walk then, and not because it lies there.
+    #[test]
+    fn what_was_put_in_since_holds_up_what_it_joins_to_something_that_stands() {
+        let mut rng = crate::rng::Rng::new(5);
+        let (mut propped, mut lies) = (0, 0);
+        for round in 0..80 {
+            let (mut w, cs) = heap(&mut rng, round);
+            let runs = merge_runs(cs.runs.iter().filter(|r| r.old != AIR).map(|r| (r.start, r.len)));
+            let asked = |w: &World| {
+                let mut s = search::Search::new(SupportJob::new(runs.clone(), vec![]), 0);
+                s.job.run(w, u64::MAX);
+                s
+            };
+            // (without the boxes that hung in the air before)
+            let (first, stands) = (asked(&w), held(&w));
+            let all = (0..64 * 64 * 96).map(|i| IVec3::new(i % 96, i / 96 % 64, i / 96 / 64));
+            let hung = all.filter(|c| carries(w.material(*c)) && !stands.contains(c) && !first.job.loose().contains(c));
+            w.write_cells(&hung.map(|c| (c, AIR)).collect::<Vec<_>>());
+            let mut s = asked(&w);
+            let Some(start) = s.job.loose().start() else { continue };
+            let (land, mut since) = (w.snapshot(), vec![]);
+            // (every other time something is taken out as well)
+            for k in 0..6 {
+                let at = start + IVec3::new(rng.range_i32(-12, 12), rng.range_i32(-12, 12), rng.range_i32(-12, 12));
+                let size = IVec3::new(rng.range_i32(1, 9), rng.range_i32(1, 20), rng.range_i32(1, 9));
+                let (min, max) = (at.max(IVec3::ZERO), (at + size).min(IVec3::new(96, 64, 64)));
+                let (_, cs) = w.apply_edit(20 + k, EditShape::Box { min, max }, if k % 3 == 2 && round % 2 == 1 { AIR } else { STONE });
+                since.extend(cs.by_brick().iter().copied());
+            }
+            s.past = Some(search::Past::new(land.into(), since));
+            let held = held(&w);
+            let its: Vec<IVec3> = s.job.loose().sorted().into_iter().flat_map(|(b, m)| crate::bits::cells(m).map(move |c| b * 8 + c)).collect();
+            let (holds, lain) = (its.iter().any(|c| held.contains(c)), !s.past.as_ref().unwrap().lies_on(s.job.loose()).is_empty());
+            // (what was cut off meanwhile is not known to be loose)
+            assert!(s.is_propped() == holds || round % 2 == 1 && !holds, "round {round}: {holds}");
+            propped += u32::from(holds);
+            lies += u32::from(lain && !holds);
+        }
+        assert!(propped > 8 && lies > 8, "{propped} held up, {lies} lain on");
+    }
+
     /// In heaps of random boxes, what a dig leaves loose is what a plain walk
     /// from cell to cell does not find held; and a search in small steps,
     /// or run again from its units, comes to the same.
@@ -616,22 +682,8 @@ mod tests {
         let mut rng = crate::rng::Rng::new(3);
         let mut found = 0;
         for round in 0..60 {
-            let mut w = world();
-            for k in 0..70 {
-                let at = IVec3::new(rng.range_i32(0, 90), rng.range_i32(2, 56), rng.range_i32(0, 60));
-                let size = IVec3::new(rng.range_i32(1, 24), rng.range_i32(1, 14), rng.range_i32(1, 24));
-                w.fill_box(at, (at + size).min(IVec3::new(96, 64, 64)), [STONE, PLANKS, AIR][k % 3]);
-            }
-            let at = IVec3::new(rng.range_i32(10, 80), rng.range_i32(8, 50), rng.range_i32(10, 50));
-            let (_, cs) = w.apply_edit(9, EditShape::Sphere { center: at, radius: 6.0 + round as f32 % 14.0 }, AIR);
-            // what is held, cell by cell from the floor and the edges
-            let inside = |c: IVec3| w.is_loaded(c);
-            let mut held = HashSet::default();
-            let mut stack: Vec<IVec3> = (0..64 * 64 * 96).map(|i| IVec3::new(i % 96, i / 96 % 64, i / 96 / 64)).collect();
-            stack.retain(|&c| carries(w.material(c)) && WAYS.iter().any(|&d| !inside(c + d)) && held.insert(c));
-            while let Some(c) = stack.pop() {
-                stack.extend(WAYS.map(|d| c + d).into_iter().filter(|&q| carries(w.material(q)) && held.insert(q)));
-            }
+            let (w, cs) = heap(&mut rng, round);
+            let held = held(&w);
             let seeds = cs.cells().flat_map(|c| WAYS.map(|d| c.0 + d)).filter(|&q| carries(w.material(q)) && !held.contains(&q));
             let mut want = HashSet::default();
             let mut stack: Vec<IVec3> = seeds.filter(|&q| want.insert(q)).collect();

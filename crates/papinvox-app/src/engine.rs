@@ -30,6 +30,7 @@ use crate::Game;
 use papinvox_core::lights::Flame;
 mod actions;
 mod builder;
+mod cloths;
 pub use builder::{BuildEvent, BuildTool, Land};
 pub use menu::Canvas as BuildCanvas;
 mod distance;
@@ -45,7 +46,7 @@ mod storm;
 mod stride;
 pub(crate) use menu::branded_loading;
 use menu::Menu;
-pub use menu::{draw_loading, LoadStep, MenuPanel, Page as MenuPage, Tool};
+pub use menu::{draw_loading, Dock, LoadStep, MenuInfo, MenuPanel, Page as MenuPage, Tool};
 
 /// Grass stays bent behind the player this long, seconds.
 const TRAIL_S: f32 = 2.0;
@@ -456,6 +457,8 @@ pub struct Engine {
     /// The tool that was used last, and when it is ready for the next stroke
     /// by the player's clock.
     ready: (Tool, u64),
+    /// From which side a cloth is slashed next.
+    slashes: bool,
     brush_pulse: Option<(u64, bool)>,
     /// The left button threw a piece: it does not dig until it is let go.
     throw_click: bool,
@@ -584,6 +587,7 @@ impl Engine {
             size,
             next_op: 1,
             ready: (Tool::Build, 0),
+            slashes: false,
             brush_pulse: None,
             throw_click: false,
             time: 0.0,
@@ -1146,6 +1150,7 @@ impl Engine {
         self.field_tick();
         self.grow_trees();
         self.walk_on();
+        self.brush_cloths();
         self.carry();
         self.follow_land();
         self.sim.begin();
@@ -1340,6 +1345,7 @@ impl Engine {
         if self.paused() {
             self.draw_menu(game, dt);
         } else {
+            self.menu.show_handles(self.builder.as_ref().and_then(|b| b.menu()).into_iter().chain(game.menus()));
             self.draw_equipment();
             self.draw_message(dt);
         }
@@ -1446,7 +1452,12 @@ impl Engine {
         let width = (Ui::label_width(message, false) as f32 + 16.) * scale;
         let x = ((ui.size.0 as f32 - width) * 0.5).round();
         let y = ui.size.1 as f32 * 0.70;
-        ui.rect(x, y, width, 17. * scale, [0.028, 0.10, 0.12, 0.83 * a]);
+        for (inset, top) in [(2., 0.), (1., 1.), (0., 2.)] {
+            // (its corners are cut, as those of the cards)
+            ui.rect(x + inset * scale, y + top * scale, width - 2. * inset * scale, scale, [0.028, 0.10, 0.12, 0.83 * a]);
+            ui.rect(x + inset * scale, y + (16. - top) * scale, width - 2. * inset * scale, scale, [0.028, 0.10, 0.12, 0.83 * a]);
+        }
+        ui.rect(x, y + 3. * scale, width, 11. * scale, [0.028, 0.10, 0.12, 0.83 * a]);
         ui.label(x + 8. * scale, y + 5. * scale, scale, [1., 0.95, 0.82, a], message, false);
     }
 
