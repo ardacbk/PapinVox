@@ -37,6 +37,9 @@ const CONTENT: f32 = 0.05;
 const MOST_ON_OTHERS: f32 = 0.6;
 /// It runs apart at most so far beyond its own box, cells.
 const REACH: i32 = 160;
+/// Where little of its place is free, at the end of the land or in a corner,
+/// all of it stands up to so many times its height there before it runs apart.
+const PILED: i32 = 4;
 /// It lies on a step of the ground up to so high, cells.
 const STEP: i32 = BRICK;
 /// So often at most it is seen to for every cell whether something runs down.
@@ -150,7 +153,8 @@ impl Sim {
             let mut land = self.world.snapshot();
             // (its room is told by the brick)
             let (under, round) = (Vec3::Y * FALLS_M / VOXEL_M, Vec3::splat(BRICK as f32) + Vec3::new(REACH as f32, 0.0, REACH as f32));
-            let over: Vec<_> = some.iter().map(|(b, _)| b.world_aabb()).map(|(lo, hi)| (lo - under - round, hi + round + Vec3::Y * (hi.y - lo.y))).collect();
+            let over: Vec<_> =
+                some.iter().map(|(b, _)| b.world_aabb()).map(|(lo, hi)| (lo - under - round, hi + round + Vec3::Y * (hi.y - lo.y) * PILED as f32)).collect();
             let near = |b: &VoxelBody| {
                 let (lo, hi) = b.world_aabb();
                 over.iter().any(|o| lo.cmplt(o.1).all() && hi.cmpgt(o.0).all())
@@ -316,7 +320,7 @@ fn lay_down(world: &World, b: &VoxelBody, others: &[Other], share: f32) -> Place
     }
     // from its middle on, over the ground: a column that is come to so gets
     // what is over it
-    let far = (lo - IVec3::new(REACH, 0, REACH), hi + IVec3::new(REACH, hi.y - lo.y, REACH));
+    let far = (lo - IVec3::new(REACH, 0, REACH), hi + IVec3::new(REACH, (hi.y - lo.y) * PILED, REACH));
     let mut bed = Bed {
         ground: Ground::new(world, far.0, far.1),
         others: others.iter().filter(|o| o.lo.cmplt(far.1.as_vec3()).all() && o.hi.x > far.0.x as f32 && o.hi.z > far.0.z as f32).collect(),
@@ -325,7 +329,7 @@ fn lay_down(world: &World, b: &VoxelBody, others: &[Other], share: f32) -> Place
         columns: vec![],
         known: vec![0; ((far.1.x - far.0.x) * (far.1.z - far.0.z)) as usize],
     };
-    let com = b.com_world().floor().as_ivec3();
+    let com = bed.ground.open(b.com_world().floor().as_ivec3());
     let (mut taken, mut waits, mut over) = (0, false, vec![]);
     let mut next = std::collections::VecDeque::from([(com, STEP)]);
     let mut seen = vec![false; stacks.len()];
@@ -337,7 +341,8 @@ fn lay_down(world: &World, b: &VoxelBody, others: &[Other], share: f32) -> Place
         let (foot, of) = &mut stacks[i];
         let at = match bed.ground.under(from, step) {
             Under::Land(y) => y,
-            // (there may be another way to it)
+            // (there may be another way to it, and what is beyond the end of
+            // the land goes to the rest)
             Under::Wall => continue,
             Under::Nothing => return Place::Never,
         };
@@ -627,7 +632,7 @@ struct Ground<'a> {
 enum Under {
     /// Ground: the cell on it.
     Land(i32),
-    /// The cell is in something.
+    /// The cell is in something, or the land ends before it.
     Wall,
     /// Nothing, as far as it may fall.
     Nothing,
@@ -658,6 +663,16 @@ impl<'a> Ground<'a> {
             }
         }
         (self.of[i] > 1).then(|| self.bits[self.of[i] as usize - 2])
+    }
+
+    /// `p`, or the free cell of its brick next to it if it is taken. The
+    /// middle of a ball can be in the ground: to the solver that is made of
+    /// whole bricks, and one that is not half full is open.
+    fn open(&mut self, p: IVec3) -> IVec3 {
+        let brick = p >> BRICK.ilog2();
+        let Some(taken) = self.brick(brick) else { return p };
+        let free = bits::cells(taken.map(|row| !row)).map(|c| brick * BRICK + c);
+        free.min_by_key(|c| ((*c - p).length_squared(), c.to_array())).unwrap_or(p)
     }
 
     /// The cells of the column of `p` in its brick that are taken, a bit for
@@ -695,7 +710,7 @@ impl<'a> Ground<'a> {
         // (the cells below `y` in its brick)
         loop {
             let foot = (y - 1) & !(BRICK - 1);
-            let Some(taken) = self.column(p.with_y(foot)) else { return Under::Nothing };
+            let Some(taken) = self.column(p.with_y(foot)) else { return Under::Wall };
             let below = taken & ((1u32 << (y - foot)) - 1);
             y = if below != 0 { foot + 32 - below.leading_zeros() as i32 } else { foot };
             if y < least {
@@ -747,6 +762,35 @@ mod tests {
                 assert!(!taken, "{c} is taken");
             }
         }
+    }
+
+    /// A clod that hangs over the end of the land is laid down on the land.
+    /// (For what there was nothing under it stayed a body for good.)
+    #[test]
+    fn a_clod_at_the_end_of_the_land_lies_on_it() {
+        let mut w = World::with_chunks(IVec3::new(4, 3, 4));
+        w.fill_box(IVec3::ZERO, IVec3::new(128, 20, 128), STONE);
+        for (x, z) in [(-9, 50), (117, 50), (-9, -9)] {
+            let b = cube(IVec3::new(x, 20, z), 20, DIRT);
+            let Place::Here(laid) = lay_down(&w, &b, &[], ON_OTHERS) else { panic!("there is ground under its middle at {x} {z}") };
+            assert_eq!(laid.iter().map(|p| crate::bits::count(&p.cells)).sum::<usize>(), b.solid);
+            assert!(laid.iter().all(|p| w.is_loaded(p.brick * BRICK)), "some of it lies beyond the land at {x} {z}");
+        }
+    }
+
+    /// The solver lets a clod go where there is little in the way, and so its
+    /// middle may be in a thin thing that stands there. It is laid down beside
+    /// that. (It was taken to be in a wall, and stayed a body for good.)
+    #[test]
+    fn a_clod_with_its_middle_in_a_post_lies_round_it() {
+        let mut w = World::with_chunks(IVec3::splat(4));
+        w.fill_box(IVec3::ZERO, IVec3::new(128, 24, 128), STONE);
+        w.fill_box(IVec3::new(66, 24, 65), IVec3::new(69, 70, 68), STONE);
+        let b = cube(IVec3::new(62, 24, 62), 9, DIRT);
+        assert!(blocks_ray(w.material(b.com_world().floor().as_ivec3())));
+        let Place::Here(laid) = lay_down(&w, &b, &[], ON_OTHERS) else { panic!("there is ground round the post") };
+        assert_eq!(laid.iter().map(|p| crate::bits::count(&p.cells)).sum::<usize>(), b.solid);
+        assert!(heights(&w, &laid).values().all(|&top| top < 40), "it stands up the post");
     }
 
     /// How high it lies in each column, over what was there.

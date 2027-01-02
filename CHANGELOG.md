@@ -63,6 +63,9 @@ until then, anything may change between commits.
 - A piece that is squeezed is no longer taken for one that has borne a blow. How
   hard it was hit was the sum of all that pressed on it, 85 times its weight for
   one that lay still, and every true blow after that seemed mild.
+- All the earth of a landslide becomes ground again. A clod that hung over the
+  end of the land, or had its middle in a thin thing the solver lets it into,
+  stayed a body for good: 6 clods in 4 of 20 slides, now none.
 - What is brought up out of the ground keeps its contacts. It was put to sleep
   by hand, which the solver does not honour beside anything awake, and fell
   through the ground every few ticks.
