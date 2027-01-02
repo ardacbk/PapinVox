@@ -55,6 +55,7 @@ impl Reflect {
                 LIGHT_GRID,
                 LEVELS,
                 NEAR_LAND,
+                WINDS,
                 Z,
                 SUN_GLASS,
                 HALF,
@@ -65,7 +66,7 @@ impl Reflect {
             device,
             "light shafts",
             wgpu::ShaderStages::COMPUTE,
-            &[PARAMS, INDEX, POOL, DEPTH, LOOK_NOISE, LOOK_SAMPLER, SUN_MAP, SUN_MAPS, LEVELS, NEAR_LAND, SUN_GLASS, HALF_OUT, CLOUD_SHADE],
+            &[PARAMS, INDEX, POOL, DEPTH, LOOK_NOISE, LOOK_SAMPLER, SUN_MAP, SUN_MAPS, LEVELS, NEAR_LAND, WINDS, SUN_GLASS, HALF_OUT, CLOUD_SHADE],
         );
         let (copy, copy_view, half) = Self::source(device, size);
         Self {

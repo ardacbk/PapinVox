@@ -114,6 +114,7 @@ impl Trace {
                 SKY_SAMPLES,
                 LEVELS,
                 NEAR_LAND,
+                WINDS,
                 RELIEF_CACHE,
                 Z_OUT,
                 HITS,

@@ -78,7 +78,7 @@ fn run_probe(
         device,
         "probe",
         wgpu::ShaderStages::COMPUTE,
-        &[PARAMS, INDEX, POOL, PALETTE, RAYS, PROBED, BODIES, LEVELS, NEAR_LAND, LOOK_NOISE, LOOK_SAMPLER],
+        &[PARAMS, INDEX, POOL, PALETTE, RAYS, PROBED, BODIES, LEVELS, NEAR_LAND, WINDS, LOOK_NOISE, LOOK_SAMPLER],
     );
     let pipe = compute_pipeline(device, &slots.pipeline_layout(device, &[]), &module, entry, None);
     let init = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
@@ -125,6 +125,7 @@ fn run_probe(
             (BODIES, &bbuf),
             (LEVELS, &levels),
             (NEAR_LAND, &near),
+            (WINDS, &near),
         ]),
     );
     let mut enc = device.create_command_encoder(&Default::default());

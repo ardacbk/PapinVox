@@ -310,6 +310,9 @@ pub struct GpuInfo {
     pub looks_enabled: bool,
     /// Size of the drawn frame in pixels.
     pub output_size: (u32, u32),
+    /// How hard a gust blows where the eye is, 0 to 1, as the trees and the
+    /// grass there show it.
+    pub gust: f32,
 }
 
 /// How far the player reaches to pick something up, metres.

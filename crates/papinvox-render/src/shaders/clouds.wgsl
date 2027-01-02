@@ -58,7 +58,14 @@ fn clouds(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     let kc = P.key_light.rgb;
     let above = textureLoad(cloud_shade, vec2<i32>(0, CLOUD_SHADE), 0).rgb;
     let below = textureLoad(cloud_shade, vec2<i32>(1, CLOUD_SHADE), 0).rgb;
-    let soaked = kc * 0.2 * max(key.y, 0.0);
+    let soaked = kc * 0.32 * max(key.y, 0.12);
+    // Around sunrise and sunset the sun shines up at them from under the
+    // horizon: embers on its side of the sky, mauve across from it.
+    let red_sun = normalize(P.sky_sun.xyz);
+    let from_it = normalize(vec3<f32>(red_sun.x, -0.3, red_sun.z));
+    let low = smoothstep(-0.25, -0.03, red_sun.y) * (1.0 - smoothstep(0.06, 0.34, red_sun.y)) * (1.0 - P.lights_f.w);
+    let side = 0.5 + 0.5 * dot(normalize(d.xz + vec2<f32>(1e-5)), normalize(red_sun.xz + vec2<f32>(1e-5)));
+    let ember = low * mix(vec3<f32>(0.20, 0.11, 0.19), vec3<f32>(1.35, 0.50, 0.20), side * side);
     // a little light through the cloud towards the eye near the light (silver lining)
     let fwd = pow(max(dot(d, key), 0.0), 8.0);
     // grid walk (in cloud voxels)
@@ -88,9 +95,12 @@ fn clouds(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
             // Tops take the sky, sides half of it, undersides what the ground
             // sends up. Daylight also soaks through: thin cloud glows, only
             // the heart of a thick bank is grey underneath.
-            let around = mix(below, above, n.y * 0.5 + 0.5) * (0.8 + 0.2 * sun) + soaked * (1.0 - den);
-            let colour = 0.95 * (kc * (max(dot(n, key), 0.0) * 0.5 + fwd * 0.12) * sun + around) * (1.0 - 0.55 * P.lights_f.w);
-            let alpha = 0.35 + 0.63 * den;
+            let around = mix(below, above, n.y * 0.5 + 0.5) * (0.8 + 0.2 * sun) + soaked * (1.0 - den)
+                + ember * (0.45 + 0.9 * max(dot(n, from_it), 0.0)) * (1.0 - 0.5 * den);
+            let colour = 0.95 * (kc * (max(dot(n, key), 0.0) * 0.58 + fwd * 0.2) * sun + around) * (1.0 - 0.55 * P.lights_f.w);
+            // (hardly any shows through: the edges of the cubes behind would
+            // lie over those in front as a lattice)
+            let alpha = min(0.86 + 0.5 * den, 1.0);
             lit += through * alpha * colour;
             through *= 1.0 - alpha;
         }
@@ -153,8 +163,8 @@ fn shade_clouds(@builtin(global_invocation_id) gid: vec3<u32>) {
         let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
         let zenith = sky_base(vec3<f32>(0.0, 1.0, 0.0));
         let horizon = sky_base(normalize(vec3<f32>(1.0, 0.1, 0.3)));
-        let above = mix(vec3<f32>(dot(zenith, lum)), zenith, 0.3) * 1.8 + P.key_light.rgb * 0.05;
-        let below = mix(vec3<f32>(dot(horizon, lum)), horizon, 0.35) * 0.86;
+        let above = mix(vec3<f32>(dot(zenith, lum)), zenith, 0.3) * 2.2 + P.key_light.rgb * 0.06;
+        let below = mix(vec3<f32>(dot(horizon, lum)), horizon, 0.5) * 1.02;
         textureStore(cloud_shade_out, at, vec4<f32>(select(below, above, at.x == 0), 1.0));
     }
 }

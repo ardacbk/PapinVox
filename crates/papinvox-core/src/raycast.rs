@@ -15,7 +15,7 @@
 
 use crate::fasthash::{FastMap, FastSet};
 use crate::lights::{brick_sources, dense_sources, BrickLight, FuelParts, Sources};
-use crate::material::{blocks_ray, Finish, Glow};
+use crate::material::{blocks_ray, holds_still, Finish, Glow};
 use crate::packed::{rays, Packed, PackedBrick};
 use crate::world::{Brick, MaterialId, World, AIR, BRICK};
 use glam::{IVec3, Vec3};
@@ -264,11 +264,11 @@ pub fn record_at(e: u32) -> Option<u32> {
 pub const GROUP: i32 = 4;
 const PAGE: usize = (GROUP * GROUP * GROUP) as usize;
 /// Masks of a page's bricks, a bit a brick (see [`page_bit`]) and two words
-/// each, in front of its entries: which hold more than air or are not full
-/// of water, which hold turf, and which are not empty
-/// ([`BrickGrid::marks`]). What crosses many bricks at once or looks for
-/// one kind of them needs no entry.
-const MASKS: usize = 3;
+/// each, in front of its entries: which hold something that the wind does not
+/// move, which hold more than air or are not full of water, which hold turf,
+/// and which are not empty ([`BrickGrid::marks`]). What crosses many bricks
+/// at once or looks for one kind of them needs no entry.
+const MASKS: usize = 4;
 const PAGE_MASK: usize = 2 * MASKS;
 
 /// Word and bit of a page's slot `k` (`x + 4y + 16z`) in each mask: bit
@@ -293,20 +293,22 @@ fn is_page(g: u32) -> bool {
 
 /// The page that bricks are being put in one after the other: its group, the
 /// words from the first to the last that changed (counted from its masks),
-/// and the box round its changed bricks. A group is a chunk of the grid.
+/// the box round its changed bricks, and whether something in it held still
+/// in the wind before. A group is a chunk of the grid.
 struct OpenPage {
     gi: usize,
     words: std::ops::Range<usize>,
     touched: Option<Touched>,
+    still: bool,
 }
 
 impl OpenPage {
-    fn of(gi: usize) -> Self {
-        Self { gi, words: 0..0, touched: None }
+    fn of(gi: usize, still: bool) -> Self {
+        Self { gi, words: 0..0, touched: None, still }
     }
 
     fn touch(&mut self, local: IVec3, shape: bool) {
-        let one = Touched { lo: local * BRICK, hi: (local + 1) * BRICK, shape };
+        let one = Touched { lo: local * BRICK, hi: (local + 1) * BRICK, shape, still: false };
         self.touched = Some(self.touched.map_or(one, |t| t.with(&one)));
     }
 
@@ -338,12 +340,15 @@ pub struct Touched {
     /// than where water is or what a solid is made of. (Where there is or was
     /// glass, any change is one: light goes through it, in its colour.)
     pub shape: bool,
+    /// Some group of its bricks began or ceased to hold something that keeps
+    /// its place in the wind (`material::holds_still`).
+    pub still: bool,
 }
 
 impl Touched {
     /// The two in one.
     fn with(&self, other: &Self) -> Self {
-        Self { lo: self.lo.min(other.lo), hi: self.hi.max(other.hi), shape: self.shape | other.shape }
+        Self { lo: self.lo.min(other.lo), hi: self.hi.max(other.hi), shape: self.shape | other.shape, still: self.still | other.still }
     }
 }
 
@@ -794,17 +799,24 @@ impl GpuGrid {
         g
     }
 
-    /// What a page's masks say of the brick entry `e`: whether it is other
-    /// than empty or full of water, whether it holds turf, and whether
-    /// anything.
+    /// What a page's masks say of the brick entry `e`: whether something in
+    /// it holds still in the wind, whether it is other than empty or full of
+    /// water, whether it holds turf, and whether anything.
     fn marks(&self, e: u32) -> [bool; MASKS] {
         use crate::material::ids::{GRASS, WATER};
         let uniform = (e & UNIFORM_BIT != 0).then_some((e & 0xFFFF) as MaterialId);
-        let turf = match uniform {
-            Some(m) => m == GRASS,
-            None => record_at(e).is_some_and(|at| self.pool[at as usize] & rays::TURF_BIT != 0),
-        };
-        [e != 0 && uniform != Some(WATER), turf, e != 0]
+        let head = record_at(e).map_or(0, |at| self.pool[at as usize]);
+        let holds = |one: fn(MaterialId) -> bool, flag: u32| uniform.map_or(head & flag != 0, one);
+        [holds(holds_still, rays::STILL_BIT), e != 0 && uniform != Some(WATER), holds(|m| m == GRASS, rays::TURF_BIT), e != 0]
+    }
+
+    /// Whether something in group `gi` holds still in the wind.
+    fn is_still(&self, gi: usize) -> bool {
+        match self.groups[gi] {
+            0 => false,
+            g if is_page(g) => self.pool[g as usize - 1 - PAGE_MASK..][..2] != [0; 2],
+            g => holds_still((g & 0xFFFF) as MaterialId),
+        }
     }
 
     /// Bricks of group `gi` inside the grid (border groups can be partial).
@@ -1336,7 +1348,7 @@ impl GpuGrid {
         let Change { local, now, old, shape, glow } = change;
         let Some((gi, k)) = self.slot(local) else { return };
         if gi != open.gi {
-            self.close(std::mem::replace(open, OpenPage::of(gi)), up);
+            self.close(std::mem::replace(open, OpenPage::of(gi, self.is_still(gi))), up);
         }
         if let Some(sources) = glow {
             self.set_light(local, sources.map(|s| *s));
@@ -1400,7 +1412,9 @@ impl GpuGrid {
     /// All that changes in a page has: it is uploaded in one piece, or given
     /// back if its bricks are all the same now.
     fn close(&mut self, page: OpenPage, up: &mut Upload) {
-        page.touched.into_iter().for_each(|t| up.touch(t));
+        if let Some(t) = page.touched {
+            up.touch(Touched { still: page.still != self.is_still(page.gi), ..t });
+        }
         if page.words.is_empty() {
             return;
         }
@@ -1442,7 +1456,7 @@ impl GpuGrid {
             let changes: Vec<Change> = some.iter().filter_map(|&b| self.change(b, world.brick(b + self.origin_brick), &glows, &mut words)).collect();
             (changes, words)
         });
-        let mut open = OpenPage::of(usize::MAX);
+        let mut open = OpenPage::of(usize::MAX, false);
         for (some, words) in changes {
             for change in some {
                 self.place(change, &words, &mut open, &mut up);
@@ -1597,6 +1611,34 @@ mod tests {
         };
         for (m, shape) in [(STONE, true), (PLANKS, false), (red, true), (blue, true), (STONE, true), (BRICK_MAT, false), (AIR, true)] {
             assert_eq!(fill(m), [shape], "to material {m}");
+        }
+    }
+
+    /// A group of bricks that gets its first stone, or loses its last, is told
+    /// apart from one with more or less of what it had, and from one in which
+    /// only leaves come and go.
+    #[test]
+    fn a_change_of_what_holds_still_is_told() {
+        use crate::material::ids::LEAVES;
+        let mut world = World::with_chunks(IVec3::ONE * 2);
+        world.fill_box(IVec3::ZERO, IVec3::new(64, 4, 64), STONE);
+        let mut grid = GpuGrid::from_world(&world, IVec3::ZERO, IVec3::splat(8));
+        let mut fill = |at: IVec3, m| {
+            world.fill_box(at * 8, at * 8 + 3, m);
+            grid.update(&world, &[at]).touched.iter().map(|t| t.still).collect::<Vec<_>>()
+        };
+        let (low, high, beside) = (IVec3::new(1, 2, 1), IVec3::new(1, 5, 1), IVec3::new(2, 5, 1));
+        for (at, m, still) in [
+            (low, STONE, false),
+            (high, LEAVES, false),
+            (high, STONE, true),
+            (beside, PLANKS, false),
+            (beside, AIR, false),
+            (high, LEAVES, true),
+            (high, AIR, false),
+            (low, AIR, false),
+        ] {
+            assert_eq!(fill(at, m), [still], "{m} at {at}");
         }
     }
 
@@ -1975,8 +2017,9 @@ mod tests {
         let mut rng = Rng::new(7);
         for i in 0..40u64 {
             let c = IVec3::new((rng.f32() * 96.0) as i32, 1150 + (rng.f32() * 100.0) as i32, (rng.f32() * 96.0) as i32);
-            w.apply_edit(i + 1, EditShape::Sphere { center: c, radius: 1.0 + rng.f32() * 5.0 }, STONE);
-            if i % 3 == 2 {
+            let of = [STONE, crate::material::ids::LEAVES, crate::material::ids::LOG][i as usize % 3];
+            w.apply_edit(i + 1, EditShape::Sphere { center: c, radius: 1.0 + rng.f32() * 5.0 }, of);
+            if i % 4 == 3 {
                 // clear some of them again
                 w.apply_edit(i + 1000, EditShape::Sphere { center: c, radius: 7.0 }, AIR);
             }
@@ -1992,10 +2035,10 @@ mod tests {
                 for k in 0..PAGE {
                     let (word, bit) = page_bit(k);
                     let e = g.pool[page + k];
-                    let turf = e != 0 && (0..512).any(|c| g.cell_mat(e, IVec3::new(c % 8, c / 8 % 8, c / 64)) == GRASS);
-                    let marks = [0, 2, 4].map(|mask| g.pool[page - PAGE_MASK + mask + word] & bit != 0);
+                    let any = |of: fn(MaterialId) -> bool| e != 0 && (0..512).any(|c| of(g.cell_mat(e, IVec3::new(c % 8, c / 8 % 8, c / 64))));
+                    let marks = [0, 2, 4, 6].map(|mask| g.pool[page - PAGE_MASK + mask + word] & bit != 0);
                     let wet = e == UNIFORM_BIT | u32::from(crate::material::ids::WATER);
-                    assert_eq!(marks, [e != 0 && !wet, turf, e != 0], "brick {k} of a page after edit {i}");
+                    assert_eq!(marks, [any(holds_still), e != 0 && !wet, any(|m| m == GRASS), e != 0], "brick {k} of a page after edit {i}");
                 }
             }
         }

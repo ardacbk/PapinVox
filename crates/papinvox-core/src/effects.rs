@@ -387,7 +387,7 @@ impl Effects {
             return;
         }
         let m = 1.0 / crate::VOXEL_M;
-        let attempts = self.count(36.0 * sway.min(1.0) * dt.min(0.1));
+        let attempts = self.count(80.0 * sway.min(1.0) * dt.min(0.1));
         let drift = wind.clamp_length_max(8.0) * 0.12;
         for _ in 0..attempts {
             let offset = Vec3::new(self.rng.f32() - 0.5, 0.0, self.rng.f32() - 0.5) * (20.0 * m);
@@ -407,7 +407,7 @@ impl Effects {
         }
         // pollen and seed fluff hanging in the air round the eye, drifting
         // with the wind (lit by the sun, it glints in the light shafts)
-        let pollen = self.count(30.0 * sway.min(1.0) * dt.min(0.1));
+        let pollen = self.count(55.0 * sway.min(1.0) * dt.min(0.1));
         if pollen > 0 {
             self.emit(Emitter {
                 material: crate::material::ids::FLOWER_YELLOW,

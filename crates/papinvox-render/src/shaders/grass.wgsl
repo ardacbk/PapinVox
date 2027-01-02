@@ -15,7 +15,8 @@ const GRASS_SPAN: i32 = 44 * 10 * i32(DM); // cells a scan goes down (grass.rs S
 // at), w = blades.
 @group(0) @binding(48) var<storage, read_write> grass_tiles: array<vec4<i32>>;
 // TILE_BLADES a tile. x = where the root is, from the corner (10 bits x, 10 z,
-// both 64 too large, 12 y); y = its shape: whether it is sheltered (1 bit),
+// both 64 too large, 12 y); y = its shape: how the ground falls along z and x
+// (4 bits each, `ground_slope`), whether it is sheltered (1 bit),
 // bears an ear (1), colour (4), curl (2), way it leans (3), height in cells
 // (6), none (1), how far off it is drawn (6)
 @group(0) @binding(15) var<storage, read_write> grass: array<vec2<u32>>;
@@ -46,6 +47,24 @@ fn grass_wet(k: i32, c: vec3<i32>) -> bool {
         if (!lets_grow(m)) { return false; }
     }
     return false;
+}
+
+// How much higher the ground beside the turf cell c is than c, `d` from it.
+fn ground_rise(k: i32, c: vec3<i32>, d: vec3<i32>) -> i32 {
+    for (var up = SLOPE_OVER; up > -SLOPE_OVER; up--) {
+        if (!lets_grow(land_mat(k, c + d + vec3<i32>(0, up, 0)))) { return up; }
+    }
+    return -SLOPE_OVER;
+}
+
+// How the ground rises towards x and z at the turf cell c: 8 is level, one
+// more or less is a sixth of a cell a cell. A blade that leans goes up and
+// down with it (particles.wgsl `vs_grass`), not into a hillside.
+const SLOPE_OVER: i32 = 6;
+fn ground_slope(k: i32, c: vec3<i32>) -> u32 {
+    let x = ground_rise(k, c, vec3<i32>(SLOPE_OVER, 0, 0)) - ground_rise(k, c, vec3<i32>(-SLOPE_OVER, 0, 0));
+    let z = ground_rise(k, c, vec3<i32>(0, 0, SLOPE_OVER)) - ground_rise(k, c, vec3<i32>(0, 0, -SLOPE_OVER));
+    return u32(x / 2 + 8) | (u32(z / 2 + 8) << 4u);
 }
 
 // How well grass does at a place: tufts stand where it is high, and where
@@ -159,7 +178,7 @@ fn scan_column(corner: vec3<i32>, col: vec2<i32>, to: u32) {
             if (i >= TILE_BLADES) { return; }
             let sheltered = column_open(k, at + vec3<i32>(0, 1, 0)) == 0.0;
             let up = u32(y + o.y + 1 - corner.y);
-            grass[to + i] = vec2<u32>(place.x | (place.y << 10u) | (up << 20u), shape | (u32(sheltered) << 23u));
+            grass[to + i] = vec2<u32>(place.x | (place.y << 10u) | (up << 20u), shape | (u32(sheltered) << 23u) | (ground_slope(k, at) << 24u));
         }
         y = foot - 1;
     }

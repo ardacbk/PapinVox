@@ -17,7 +17,7 @@ pub use crate::river::stream_center_z;
 
 /// Raised whenever the same seed gives other land: a save made with another
 /// version is refused, as its base terrain would not match.
-pub const GENERATOR_VERSION: u32 = 15;
+pub const GENERATOR_VERSION: u32 = 16;
 
 #[derive(Clone, Debug)]
 pub struct GenParams {

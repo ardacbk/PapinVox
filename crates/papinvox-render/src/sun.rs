@@ -337,7 +337,7 @@ impl Sun {
             device,
             "sun map",
             wgpu::ShaderStages::COMPUTE,
-            &[PARAMS, INDEX, POOL, PALETTE, BODIES, SUN_MAP_OUT, SUN_MAPS, SUN_TILES, LEVELS, NEAR_LAND, SUN_GLASS_OUT, LOOK_NOISE, LOOK_SAMPLER],
+            &[PARAMS, INDEX, POOL, PALETTE, BODIES, SUN_MAP_OUT, SUN_MAPS, SUN_TILES, LEVELS, NEAR_LAND, WINDS, SUN_GLASS_OUT, LOOK_NOISE, LOOK_SAMPLER],
         );
         let map_views = layered(device, "sun maps", MAP_N as u32, MAPS * CASCADES, SUN_MAP_FORMAT);
         let glass_views = layered(device, "glass before the sun", if any_finish() { MAP_N as u32 } else { 1 }, MAPS, SUN_GLASS_FORMAT);

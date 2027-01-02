@@ -21,16 +21,16 @@ gradient beds_g = 0 #7a4a2c, 0.3 #ad7442, 0.55 #cf9a5c, 0.8 #e6bf83, 1 #f6dfb0
 gradient dirt_g = 0 #2a1c13, 0.28 #483525, 0.52 #6a503a, 0.76 #8c6e50, 1 #b4946e
 gradient grass_g = 0 #23402c, 0.29 #3f6538, 0.48 #62803f, 0.68 #8a964e, 1 #cbb67a
 gradient sand_g = 0 #b39b72, 0.5 #cfb98f, 1 #e8d8b4
-gradient bark_g = 0 #24160f, 0.35 #4f3220, 0.7 #7d5535, 1 #a87c52
+gradient bark_g = 0 #221711, 0.35 #483426, 0.7 #725842, 1 #9d8264
 gradient leaf_g   = 0 #1a332a, 0.45 #36603a, 1 #8ba04c
 gradient pink_g   = 0 #a8365e, 0.5 #d45e86, 1 #ec8eae
 gradient copper_g = 0 #5e1719, 0.37 #a82a18, 0.65 #dc5426, 1 #f0a043
 gradient path_g = 0 #6d543b, 0.5 #94775a, 1 #b89b78
-gradient pine_g   = 0 #17302e, 0.5 #2a5140, 1 #648451
-gradient birch_g  = 0 #4a6b1e, 0.5 #76962f, 1 #acbd58
+gradient pine_g   = 0 #18302a, 0.5 #33563a, 1 #7b904c
+gradient birch_g  = 0 #47681f, 0.5 #6f8f31, 1 #a3b455
 gradient autumn_g = 0 #7f4014, 0.45 #c97f22, 1 #eab545
 gradient moss_g   = 0 #3a5a26, 0.6 #5c7d34, 1 #8a9c4c
-gradient pbark_g = 0 #2b1510, 0.45 #6b3823, 0.75 #9a5836, 1 #c98558
+gradient pbark_g = 0 #241812, 0.45 #543c2d, 0.75 #7c5f48, 1 #ab8d70
 gradient rainbow  = 0 #ff6060, 0.17 #ffb860, 0.33 #ffef60, 0.5 #70ff90, 0.67 #60c8ff, 0.83 #a868ff, 1 #ff6060
 
 # Use one swatch per voxel face. Each material is one quiet colour that
@@ -300,7 +300,10 @@ look log {
 # tree tops: one shade per cluster of leaves (28 cm noise), the leaves in it
 # (finer noise) and single cells (hash) on a colour ramp
 look leaves {
-    albedo = gradient(leaf_g, floor(6 * (noise(cell, 54cm) * 0.6 + noise(cell, 15cm) * 0.36 + hash(cell) * 0.075)) / 5)
+    # (every tree a little yellower or bluer than the next)
+    let tree = smoothstep(0.3, 0.7, noise(vec3(cell.x, 0, cell.z), 5.3m))
+    let green = gradient(leaf_g, floor(6 * (noise(cell, 54cm) * 0.6 + noise(cell, 15cm) * 0.36 + hash(cell) * 0.075)) / 5)
+    albedo = green * mix(vec3(0.94, 1.0, 0.92), vec3(1.34, 1.1, 0.72), tree)
 }
 look leaves_pink {
     albedo = gradient(pink_g, floor(6 * (noise(cell, 65cm) * 0.45 + noise(cell, 8cm) * 0.40 + hash(cell) * 0.15)) / 5)
@@ -322,7 +325,9 @@ look leaves_birch {
 }
 look leaves_pine {
     let spray = noise(cell * vec3(1,2.7,1), 17cm)
-    albedo = gradient(pine_g, floor(6 * (noise(cell, 69cm) * 0.51 + spray * 0.43 + hash(cell) * 0.1)) / 5)
+    let tree = smoothstep(0.3, 0.7, noise(vec3(cell.x, 0, cell.z), 4.1m))
+    let green = gradient(pine_g, floor(6 * (noise(cell, 69cm) * 0.47 + spray * 0.47 + hash(cell) * 0.1)) / 5)
+    albedo = green * mix(vec3(0.92, 1.0, 1.04), vec3(1.24, 1.05, 0.76), tree)
 }
 
 # birch: white bark with dark dashes across it and dark patches

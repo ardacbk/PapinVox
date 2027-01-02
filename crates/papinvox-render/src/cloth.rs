@@ -155,6 +155,7 @@ impl Cloths {
                     BODIES,
                     LEVELS,
                     NEAR_LAND,
+                    WINDS,
                     LOOK_NOISE,
                     LOOK_SAMPLER,
                     SUN_MAP,

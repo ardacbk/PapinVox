@@ -228,14 +228,18 @@ fn clear_glass_tints_what_is_behind_it_and_frost_blurs_it() {
 fn sunlight_falls_through_stained_glass_in_its_colour() {
     let (_turn, [ruby, ..]) = turn();
     let Some(mut stage) = Stage::new(floor(), Vec3::new(0.05, 1.0, 0.05)) else { return };
-    let mut look = |roof| {
+    let mut look = |roof, view| {
+        stage.engine.settings.debug_mode = view;
         stage.fill(IVec3::new(16, 30, 0), IVec3::new(48, 31, 64), roof);
         // (the sun map follows an edit over a few frames)
         let shots: Vec<_> = (0..12).map(|_| stage.shoot(Vec3::new(32.0, 24.0, 8.0), Vec3::new(32.0, 4.0, 32.0), 1)).collect();
         mean(shots.last().unwrap(), (60, 100), (70, 95))
     };
-    let (open, red, shade) = (look(AIR), look(ruby), look(ids::STONE));
+    let (red, shade) = (look(ruby, 0), look(ids::STONE, 0));
     assert!(red[0] > shade[0] * 1.15, "red light comes through, stone stops it: {red:?} and {shade:?}");
+    // the sunlight alone, without the sky's
+    let (open, red, shade) = (look(AIR, 5), look(ruby, 5), look(ids::STONE, 5));
+    assert!(open.iter().all(|c| *c > 150.0) && shade.iter().all(|c| *c < 5.0), "all of it under the sky, none under stone: {open:?} and {shade:?}");
     assert!(red[0] / red[2] > open[0] / open[2] * 1.2, "and only the red of it: {red:?} and {open:?}");
 }
 

@@ -28,8 +28,9 @@ const TILES: i32 = 48;
 /// Grass is drawn as far as this from the eye, metres.
 const RADIUS_M: f32 = 18.0;
 /// How far a column's blade may stand from the column, with the cells round
-/// it that say whether it grows (cells): half of the shader's `TUFT` and one.
-const LEAN: i32 = papinvox_core::RES * 34 / 20 + 2;
+/// it that say whether it grows and how it leans (cells): half of the shader's
+/// `TUFT` and its `SLOPE_OVER`.
+const LEAN: i32 = papinvox_core::RES * 34 / 20 + 6;
 /// A scan goes from this far over the eye down over `SPAN_M` (`GRASS_SPAN`).
 /// The heights stay until the eye is `STEP_Y_M` higher or lower. (A steep
 /// climb brought ground into view above a window that reached 6 m over it.)
@@ -279,6 +280,7 @@ impl Grass {
                 PALETTE,
                 LEVELS,
                 NEAR_LAND,
+                WINDS,
                 LOOK_NOISE,
                 LOOK_SAMPLER,
                 SUN_MAP,
@@ -626,6 +628,24 @@ mod tests {
         assert!(moved != first, "the window reaches other land");
         assert!(moved == m.found_anew(eye), "the grass on the moved land differs from a scan of everything");
         assert!(scanned > 0 && scanned * 2 < (TILES * TILES) as u64, "{scanned} tiles looked at again");
+    }
+
+    /// A blade knows how the ground rises under it, to lean along it and not
+    /// into it.
+    #[test]
+    fn blades_know_the_slope_they_stand_on() {
+        let size = IVec3::new(256, 128, 256);
+        let mut world = World::with_chunks(size / CHUNK);
+        for x in 0..size.x {
+            // level, then up by a cell every two
+            world.fill_box(IVec3::new(x, 0, 0), IVec3::new(x + 1, 8 + (x - 128).max(0) / 2, size.z), ids::GRASS);
+        }
+        let Some(mut m) = Meadow::new(&world, size) else { return };
+        m.settle(Vec3::new(128.0, 100.0, 128.0));
+        let all = m.blades();
+        let of = |x: std::ops::Range<i32>| all.iter().filter(move |b| x.contains(&b.0[0]) && (40..216).contains(&b.0[2])).map(|b| b.1 >> 24);
+        assert!(of(40..100).count() > 100 && of(40..100).all(|s| s == 8 | 8 << 4), "level ground");
+        assert!(of(160..216).count() > 100 && of(160..216).all(|s| s == 11 | 8 << 4), "a hillside");
     }
 
     /// Water that settled a cell above the grass, a thin gap of air between

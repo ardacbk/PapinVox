@@ -172,7 +172,7 @@ impl Effects {
             device,
             "effects",
             wgpu::ShaderStages::COMPUTE,
-            &[PARAMS, INDEX, POOL, PALETTE, BODIES, PARTICLES, EMITTERS, DRAW_ARGS, ALIVE, EFFECT_PARAMS, LEVELS, NEAR_LAND, LOOK_NOISE, LOOK_SAMPLER],
+            &[PARAMS, INDEX, POOL, PALETTE, BODIES, PARTICLES, EMITTERS, DRAW_ARGS, ALIVE, EFFECT_PARAMS, LEVELS, NEAR_LAND, WINDS, LOOK_NOISE, LOOK_SAMPLER],
         );
         let layout = slots.pipeline_layout(device, &[]);
         let compute = |entry| compute_pipeline(device, &layout, module, entry, cache);

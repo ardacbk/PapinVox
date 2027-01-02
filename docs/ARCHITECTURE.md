@@ -475,9 +475,14 @@ true are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 `gen.rs` builds the world from `GenParams` (seed, size, scene).
 The landscape is a pure function of the seed and the chunk coordinates:
 chunk columns are generated in parallel and inserted in a fixed order.
-Plants (`flora.rs`) are made of shapes (tapered limbs, ragged blobs, boxes)
-placed in decimetres.
-Each chunk draws only the shapes that reach it.
+Plants (`flora.rs`) are made of shapes placed in decimetres: tapered limbs,
+lobed clusters of leaves, ragged blobs and sprays, which are needles or small
+leaves round a twig. Each chunk draws only the shapes that reach it. A pine
+winds its boughs up round the trunk, each with sprays on either side, a birch
+lets tresses of them hang from thin arching boughs, and the crown of a broad
+tree is a heap of masses, one for every limb and one for every strong branch,
+each a shell of clusters. Every cell of a cluster or a spray has a neighbour
+nearer its twig, so nothing hangs on nothing when a tree is cut.
 
 Caves (`caves.rs`) wind where two smooth noise fields are both near zero.
 The fields are sampled on a lattice fixed in the world. A block of it whose
@@ -655,8 +660,11 @@ view under water, `taa.rs`, `ripples.rs`, `lights.rs`, `bodies.rs`,
    not shimmer. Nearby solid faces keep their geometric normals. The
    shipped recipes sample voxel centres and use discrete colour bands
    for rock, wood and foliage. Stepped rock banks share incident light
-   across neighbouring treads. Submerged terrain blends toward the
-   filtered normal with depth along the view ray.
+   across neighbouring treads. Which way the ground faces as a whole is
+   worked out from its height in the columns of bricks around
+   (`bank_surface`), not from how full single bricks are, which wavers along
+   an even slope. Submerged terrain blends toward the filtered normal with
+   depth along the view ray.
 2. **TAA** (`shaders/taa.wgsl`). Each jittered trace sample contributes to a
    fixed output pixel. Reprojection uses the output pixel centre. The alpha
    channel carries log ray distance so the resolve can drop stale colour
@@ -706,22 +714,45 @@ field. Each square of 34 cm may hold a tuft, more likely where the field
 is high. The scan gives every 5 cm column within a tuft one of its
 blades, rooted near the tuft's foot: tall and upright in the middle,
 shorter and arching over at the edge. All blades of a tuft share its
-colour and draw distance. The GPU keeps the blades of each square tile of
+colour and draw distance. Each blade knows how the ground rises under it
+(`ground_slope`) and leans along it, not into the hill. The GPU keeps the
+blades of each square tile of
 land in a window round the eye. A tile is scanned again only when it comes
 into the window or something in it changed, a few a frame, so running and
 digging cost about what standing does. Each frame the tiles in view are gone
 over for the blades to draw.
 
-**Wind sway and highlight.** Blades within 10 m have four boxes, farther
-ones a single box.
-`vs_grass` shifts each box sideways as a unit, keeping faces square. The primary trace bends exposed foliage faces inward in the wind,
-in the box and on the near land past it alike, and holds them still where a
-cell is a pixel or less (a sway of part of a pixel only flickers).
-Faces adjoining solid cells stay connected across voxel and brick boundaries.
-Shading and shadow rays use the original face position. The object under the crosshair is outlined from a
-bitmask over its bounding box (binding 27, `FrameSettings::highlight`),
-uploaded only when the object changes; a loose piece is tinted by its body
-index instead.
+**Trees in the wind.** All that the wind moves goes by one field of gusts
+(`wind_gust` in params.wgsl): crooked fronts that travel with the wind. Trees
+lean and swing in it whole, at any distance, blades bend, leaves blow off, and a
+pale sheen runs over crowns and meadows (`Renderer::gust_at` is the same for the
+sound). A tree is not moved in the world. The rays walk through the land as it
+stands at rest, and each group of bricks, 32 cells of a level, is shown a little
+way off its place (`sway.wgsl`, `Course::sways`), so every cell stays a whole
+cube. How far is what the wind does over a column of groups, worked out for
+every frame, times how much the group gives way. That grows with its way,
+through the air too, to the nearest thing that stands still: ground, rock, a
+house. So neighbours hardly move apart and no tree comes off its roots. The way
+is measured in windows of 96 groups each way round the eye, one for the fine
+cells and one for each of three coarse levels, and only when the land there
+changed or the eye went on (`sway.rs`). The first mask of a group's record
+(`STILL_BIT`) says whether it holds anything that stands still, and only where
+that is no longer as it was (`Touched::still`) is a window measured again. The
+beams that find the way clear for a tile of pixels look as much wider round
+themselves as the groups beside one may be off it (`sway_round`). The sun's maps
+hold the trees at rest: what looks into them goes back by the sway first
+(`swayed_shadow`), up to where a shadow moves by less than a texel. The temporal
+filter gets how far each pixel's cell went since the last frame.
+
+**Near leaves, grass and highlight.** Blades within 10 m have four boxes,
+farther ones a single box. `vs_grass` shifts each box sideways as a unit,
+keeping faces square. Near the eye the primary trace also bends exposed foliage
+faces inward, cluster by cluster, in the box and on the near land past it alike,
+and holds them still where a cell is a pixel or less (a sway of part of a pixel
+only flickers). Faces adjoining solid cells stay connected across voxel and
+brick boundaries. The object under the crosshair is outlined from a bitmask over
+its bounding box (binding 27, `FrameSettings::highlight`), uploaded only when
+the object changes; a loose piece is tinted by its body index instead.
 
 **Diffuse skylight.** With shadows enabled, a compute pass samples the visible
 surface on 90 rows of probes from 720p up (every eight internal pixels at

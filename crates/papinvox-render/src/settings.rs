@@ -4,6 +4,9 @@ use super::*;
 
 #[derive(Clone, Debug)]
 pub struct FrameSettings {
+    /// 0 the picture, 1 the steps of its rays, 2 normals, 3 depth, 4 the
+    /// colour of the surfaces, 5 how much of the sun gets to them, through
+    /// glass and water (black where they face away from it).
     pub debug_mode: i32,
     pub shadows: bool,
     pub ao: bool,
@@ -117,6 +120,13 @@ impl FrameSettings {
     /// setting. The water, weather sounds and lighting share this weight.
     pub fn liquid_rain(&self) -> f32 {
         self.rain.max(self.storm.rain).clamp(0., 1.) * (1. - self.snow[1].clamp(0., 1.))
+    }
+}
+
+impl FrameSettings {
+    /// Is there sunlight to see: in the picture, and in the view of it alone.
+    pub(crate) fn shows_sun(&self) -> bool {
+        matches!(self.debug_mode, 0 | 5)
     }
 }
 

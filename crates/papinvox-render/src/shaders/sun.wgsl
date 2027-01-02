@@ -248,12 +248,42 @@ fn cloth_sun(p: vec3<f32>) -> f32 {
     return open;
 }
 
-// The share of the sun that reaches a face of normal `n` through `p`.
-fn face_sun(p: vec3<f32>, n: vec3<f32>) -> f32 {
+// The maps hold the trees as they stand at rest, and the wind has them
+// elsewhere (sway.wgsl). Where to look in the maps for what keeps the sun from
+// `p` now: as far off it as the crown over it is off its place, so that its
+// shadow sways on the ground as it does in the air. (A face that sways
+// itself, by `seen_sway`, goes along with the branches round it.) Farther off
+// a shadow moves by about a texel or less, and it costs 0.4 ms of a 1080p frame.
+const SHADOW_SWAYS: f32 = 2.0;   // windows of the first cascade
+fn swayed_shadow(p: vec3<f32>) -> vec3<f32> {
+    if (P.gale.z <= 0.0) { return p; }
+    let m = SM.shown.x;
+    var at = sun_place(m, p);
+    let reach = sun_reach(m, at.xy);
+    if (reach > SHADOW_SWAYS) { return p; }
+    let c = max(i32(ceil(log2(max(reach, 1e-3)))), 0);
+    let texel = sun_texel(c);
+    let clear = 6.0 * DM;
+    var under = p;
+    var over = sun_at_texel(m, c, vec2<i32>(floor(at.xy / texel))) - at.z;
+    if (over < clear) {
+        // nothing over it at rest: what the wind may have brought there
+        under += seen_sway - 0.5 * place_tip(p);
+        at = sun_place(m, under);
+        over = sun_at_texel(m, c, vec2<i32>(floor(at.xy / texel))) - at.z;
+        if (over < clear) { return p; }
+    }
+    let off = seen_sway - place_sway(under + SM.maps[m].s.xyz * over);
+    return p + off * (1.0 - smoothstep(0.75 * SHADOW_SWAYS, SHADOW_SWAYS, reach));
+}
+
+// The share of the sun that reaches a face of normal `n` through `place`.
+fn face_sun(place: vec3<f32>, n: vec3<f32>) -> f32 {
+    let p = swayed_shadow(place);
     var lit = map_sun(SM.shown.x, p, n);
     if (SM.shown.x != SM.shown.y) { lit += SM.blend.x * (map_sun(SM.shown.y, p, n) - lit); }
     if (lit <= 0.0) { return lit; }
-    return lit * cloth_sun(p);
+    return lit * cloth_sun(place);
 }
 
 // ---------------------------------------------------------------------------
@@ -286,8 +316,8 @@ fn sun_open_smooth(p: vec3<f32>) -> f32 {
 // Sunlight passing through leaves: what a metre of crown takes (1/m), and
 // how bright the rest is seen from any side and, on top, towards the sun.
 const LEAF_PER_M: f32 = 0.9;
-const LEAF_GLOW_ALL: f32 = 0.30;
-const LEAF_GLOW_FWD: f32 = 1.05;
+const LEAF_GLOW_ALL: f32 = 0.36;
+const LEAF_GLOW_FWD: f32 = 1.25;
 
 fn map_leaf_sun(m: i32, p: vec3<f32>) -> f32 {
     let cells = 10.0 * DM;

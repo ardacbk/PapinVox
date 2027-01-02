@@ -9,7 +9,8 @@
 //!   E pick up / drop a loose body (LMB throws it, wheel: nearer / further)
 //!   1-9 / wheel      tools / radius               [ / ]     brush radius
 //!   K support on place
-//!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth  F6 surface colour
+//!   F1 normal  F2 ray-step heatmap  F3 normals  F4 depth  F6 surface colour,
+//!   again: sunlight
 //!   G tools  R previous tool
 //!   O ambient occlusion  H anti-aliasing  L far filter
 //!   J light shafts  N bloom  M appearance recipes  T / Y sun
@@ -55,7 +56,7 @@ impl Game for Demo {
             ("Shift+B", "Construction brush"),
             ("F12", "Local snowfall / thaw / regional weather"),
             ("K", "unsupported builds fall"),
-            ("F1-F4, F6", "views: normal, steps, normals, depth, colour"),
+            ("F1-F4, F6", "views: normal, steps, normals, depth, colour / sunlight"),
             ("Settings / Display", "Resolution, lighting and frame statistics"),
             ("Settings / World & sound", "Time, weather, audio and movement"),
             ("F10", "info panel"),

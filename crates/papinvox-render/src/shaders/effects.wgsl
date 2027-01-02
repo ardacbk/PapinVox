@@ -231,6 +231,11 @@ fn leaf_goes(p: ptr<function, Particle>, seed: f32, dt: f32, t: f32) {
     let flutter = vec3<f32>(cos(phase), 0.22 * sin(phase), sin(phase * 1.3));
     if (F.wind.w > 0.0) {
         (*p).vel += (air_at((*p).pos) * 0.9 - vec3<f32>(0.0, 0.7 * cpm, 0.0) - (*p).vel) * min(2.5 * dt, 1.0);
+    } else if (P.sway.y > 0.0) {
+        // a gust that passes takes it along and holds it up
+        let gust = wind_gust((*p).pos.xz / cpm + P.snow.zw, P.gale.xy, P.sway.zw) * min(P.sway.y, 1.5);
+        let along = P.sway.zw * (0.2 + 2.3 * gust);
+        (*p).vel += (vec3<f32>(along.x, 0.5 * gust - 0.8, along.y) * cpm - (*p).vel) * min(1.8 * dt, 1.0);
     }
     let go = ((*p).vel + flutter * (0.25 * cpm)) * dt;
     for (var ax = 0; ax < 3; ax++) {

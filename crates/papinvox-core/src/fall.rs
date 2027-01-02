@@ -641,9 +641,11 @@ mod tests {
         }
         let limbs = sim.bodies.len() as u64 + sim.counters.crumbled_parts - 1;
         let lie = foliage(&sim) - before;
-        eprintln!("{kind:?}: struck at {struck:?}, {limbs} limbs and twigs broke off, {flew} leaves in the air at once, {lie} cells of them lie; slowest tick {worst:.1} ms");
+        let lost = whole.1 - sim.bodies.iter().map(leaves).sum::<u64>();
+        eprintln!("{kind:?}: struck at {struck:?}, {limbs} limbs and twigs broke off, {flew} leaves in the air at once, {lie} of the {lost} cells lost lie; slowest tick {worst:.1} ms");
         assert!(struck.is_some() && limbs >= 3, "{kind:?}: {limbs} limbs broke");
-        assert!(flew > 1500 && lie > 20_000, "{kind:?}: {flew} leaves in the air, {lie} cells of them lie");
+        // (of every tree its own share: a birch has a tenth of a lime's leaves)
+        assert!(flew > 1500 && lie * 12 > lost, "{kind:?}: {flew} leaves in the air, {lie} of the {lost} cells lost lie");
     }
 
     /// The limbs and sprigs that break off lie where they fell, though their
@@ -652,7 +654,7 @@ mod tests {
     /// nothing with a leaf on it counted as lying.)
     #[test]
     fn what_breaks_off_a_tree_comes_to_rest() {
-        let mut sim = cut_down(crate::flora::Grown::Pine, 3);
+        let mut sim = cut_down(crate::flora::Grown::Cherry, 3);
         let mut awake = 0;
         for k in 0..900 {
             sim.step();

@@ -13,12 +13,12 @@ pub fn key_light(sun: Vec3) -> (Vec3, Vec3, f32) {
     let night = 1.0 - ss(-0.25, 0.05, s.y);
     if s.y > -0.05 {
         let day = ss(-0.05, 0.12, s.y);
-        // (a low sun: weaker, orange-gold, through more air)
-        let col = Vec3::new(2.7, 1.75, 0.9).lerp(Vec3::new(4.3, 3.42, 2.62), ss(0.12, 0.65, s.y)) * day;
+        // (a low sun: weaker, a deep gold, through more air)
+        let col = Vec3::new(3.5, 2.05, 0.92).lerp(Vec3::new(4.7, 3.76, 2.84), ss(0.12, 0.65, s.y)) * day;
         (s, col, night)
     } else {
         let moon = -s;
-        (moon, Vec3::new(0.20, 0.26, 0.42) * ss(0.0, 0.25, moon.y), night)
+        (moon, Vec3::new(0.24, 0.32, 0.52) * ss(0.0, 0.25, moon.y), night)
     }
 }
 

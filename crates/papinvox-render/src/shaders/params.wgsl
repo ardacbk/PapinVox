@@ -2,6 +2,9 @@
 
 // Cells per 10 cm (papinvox_core::RES).
 const DM: f32 = 8.0;
+// Leaves and blades of grass nearer to the eye than this (30 cm) are not in
+// the picture: one of them would cover all of it.
+const EYE_CLEARS: f32 = 3.0 * DM;
 // Farther than anything.
 const INF: f32 = 1e30;
 
@@ -27,6 +30,25 @@ struct GrassParams {
     pushers: array<vec4<f32>, 16>, // what bends it aside: xyz grid-local, w = radius (cells)
 };
 
+// Trees in the wind (sway.wgsl): groups of bricks across a window, and the
+// windows there are.
+const SWAY_N: i32 = 96;
+const SWAY_LEVELS: i32 = 4;
+
+// How hard a gust blows at `m` (metres in the world), 0 to 1. The gusts come
+// with the wind, which blows along `w`, in crooked fronts 10 and 30 m apart
+// that have got `gone` metres far. All that the wind moves goes by this:
+// crowns, grass, leaves in the air and the light on them.
+fn wind_gust(m: vec2<f32>, gone: vec2<f32>, w: vec2<f32>) -> f32 {
+    let q = m - gone;
+    let along = dot(q, w);
+    let side = q.x * w.y - q.y * w.x;
+    let bend = 2.1 * sin(side * 0.083) + 1.1 * sin(side * 0.197 + along * 0.041);
+    let wide = 0.5 + 0.5 * sin(along * 0.207 + bend);
+    let close = 0.5 + 0.5 * sin(along * 0.61 + 1.6 * sin(side * 0.29 + 1.0) + 0.7 * bend);
+    return wide * wide * (0.62 + 0.38 * close) * 0.85 + 0.15 * close;
+}
+
 struct Params {
     cam_pos: vec4<f32>,     // xyz grid-local, w = tan(fov/2)
     cam_fwd: vec4<f32>,     // w = aspect
@@ -49,6 +71,10 @@ struct Params {
     cloud_map: vec4<i32>,   // xy = low corner of the map of the clouds' shadow (cloud voxels along x and z), zw = free
     snow: vec4<f32>,
     sway: vec4<f32>,        // x = leaf sway (cells), y = grass sway 0..1, zw = wind direction
+    gale: vec4<f32>,        // xy = how far the gusts have gone (m), z = how far the tip of a tree goes in the wind (cells; 0: all stands still), w = time (s)
+    gale_before: vec4<f32>, // the same of the last frame
+    eye_group: vec4<i32>,   // xyz = the eye's block of 4x4x4 groups
+    sway_at: array<vec4<i32>, 4>, // the windows of sway.wgsl: xyz = low corner (groups, grid-local), w = 1 when there
     object: vec4<i32>,      // highlighted object: xyz lowest cell, w = 1; or w = 2, x = body index
     object_size: vec4<i32>, // its box, cells
     lights_o: vec4<f32>,    // xyz = low corner of the light grid (cells), w = 1 glass + 2 polished things about

@@ -5,7 +5,7 @@
 //! which of them it needs is in the brick's entry ([`entry`]): it has not to
 //! wait for the header first.
 //! ```text
-//! [0]     header: as in the world's record, with WET, TURF and the density
+//! [0]     header: as in the world's record, with WET, TURF, STILL and the density
 //! [+16]   the cells that are not air, by blocks (omitted when FULL)
 //! [+16]   the cells that are neither air nor water, likewise (if WET)
 //! [+P]    palette, as in the world's record
@@ -15,9 +15,9 @@
 //! the first is of its layers z = 0 and 1, the other of 2 and 3; cell
 //! `(x, y, z)` of the block is bit `x + 8y + 4(z & 1)`.
 
-use super::{may_contain, Parts, FULL_BIT, HEADER_WORD, MASK_START, MASK_WORDS};
+use super::{may_contain, palette, Parts, FULL_BIT, HEADER_WORD, MASK_START, MASK_WORDS};
 use crate::material::{
-    blocks_ray,
+    blocks_ray, holds_still,
     ids::{GRASS, WATER},
 };
 use crate::world::{MaterialId, AIR};
@@ -30,6 +30,9 @@ pub const DENSITY_SHIFT: u32 = 21;
 pub const WET_BIT: u32 = 1 << 17;
 /// Header flag: some cell is turf (`ids::GRASS`), on which blades may stand.
 pub const TURF_BIT: u32 = 1 << 18;
+/// Header flag: some cell holds its place in the wind
+/// (`material::holds_still`), and the plants round it with it.
+pub const STILL_BIT: u32 = 1 << 19;
 
 /// Flags in the entry of a brick with a record: its header's FULL and WET.
 pub const ENTRY_FULL: u32 = 1 << 30;
@@ -70,8 +73,10 @@ pub fn encode(words: &[u32], out: &mut Vec<u32>) {
     let parts = Parts::new(words);
     let solid: u32 = parts.mask_where(&blocks_ray).iter().map(|z| z.count_ones()).sum();
     let wet = may_contain(words, WATER);
+    let still = palette(words).is_none_or(|mut p| p.any(holds_still));
     let flag = |bit: u32, set: bool| if set { bit } else { 0 };
-    out.push(words[HEADER_WORD] | solid << DENSITY_SHIFT | flag(WET_BIT, wet) | flag(TURF_BIT, may_contain(words, GRASS)));
+    let flags = flag(WET_BIT, wet) | flag(TURF_BIT, may_contain(words, GRASS)) | flag(STILL_BIT, still);
+    out.push(words[HEADER_WORD] | solid << DENSITY_SHIFT | flags);
     if words[HEADER_WORD] & FULL_BIT == 0 {
         out.extend(by_blocks(&parts.filled));
     }

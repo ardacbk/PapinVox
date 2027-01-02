@@ -47,7 +47,7 @@ const DARKEST: f32 = -12.47393;
 const BRIGHTEST: f32 = 2.8;
 // Colour and contrast on top of it. The eye sees little colour in the dark:
 // a meadow by moonlight is nearly grey.
-const VIVID: f32 = 1.15;
+const VIVID: f32 = 1.17;
 const VIVID_DARK: f32 = 0.72;
 // White balance: sunlit white is a little warm.
 const WARM: vec3<f32> = vec3<f32>(1.03, 1.0, 0.94);
@@ -107,7 +107,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     c = tonemap(c * exposure);
     // Soft optical falloff toward the corners, before the HUD.
     let radial = in.uv * 2.0 - 1.0;
-    c *= 1.0 - 0.19 * smoothstep(0.38, 1.95, dot(radial, radial));
+    c *= 1.0 - 0.15 * smoothstep(0.38, 1.95, dot(radial, radial));
     // The edge tint (frost when cold): creeps in from the border, deepest
     // in the corners, in feathery grains, and lit like the scene behind it
     // (pale by day, a dim blue at night), so it reads as rime on the eye's

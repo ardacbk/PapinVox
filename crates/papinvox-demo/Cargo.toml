@@ -12,8 +12,8 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-papinvox-core = { path = "../papinvox-core", version = "0.7.0" }
-papinvox-render = { path = "../papinvox-render", version = "0.7.0" }
-papinvox-app = { path = "../papinvox-app", version = "0.7.0" }
+papinvox-core = { path = "../papinvox-core", version = "0.8.0" }
+papinvox-render = { path = "../papinvox-render", version = "0.8.0" }
+papinvox-app = { path = "../papinvox-app", version = "0.8.0" }
 glam.workspace = true
 wgpu.workspace = true

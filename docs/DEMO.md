@@ -171,7 +171,7 @@ landscape and seed, then open Saves or press F9 to load the quick save.
 | I | Clouds: none, few, many, overcast |
 | X | Rain: none, drizzle, rain, downpour |
 | Z | Light from glowing blocks on / off |
-| F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo); F1 toggles the key list and persistent brush details. With these hidden, changing the brush briefly displays its details |
+| F1–F4, F6 | Shaded · ray-step heatmap · normals · depth · surface colour (albedo), again: how much of the sun gets there; F1 toggles the key list and persistent brush details. With these hidden, changing the brush briefly displays its details |
 | M | Appearance recipes on / off (catalog colours) |
 | O / H / L / J / N / V | Ambient occlusion / temporal anti-aliasing / distant filtering / light shafts / bloom / vsync. Shadows and resolution are in Settings → Display. |
 | F5 / F9 | Quick save / load (`saves/quick.vxs`); named saves and autosaves are on the menu's Saves page |

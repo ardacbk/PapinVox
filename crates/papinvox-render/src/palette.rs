@@ -2,7 +2,7 @@
 //! appearance recipes compiled into the trace shader.
 
 use super::*;
-use papinvox_core::material::{Finish, Material};
+use papinvox_core::material::{holds_still, Finish, Material};
 
 /// Inputs of the appearance recipes on the GPU.
 pub(crate) struct LookRes {
@@ -36,6 +36,7 @@ const MAT_FLAG_JOINERY: u32 = 8;
 const MAT_FLAG_TIMBER: u32 = 16;
 const MAT_FLAG_EARTH: u32 = 32;
 const MAT_FLAG_STONE: u32 = 64;
+const MAT_FLAG_SWAYS: u32 = 128;
 
 /// 256 entries of colour (linear) and flags, then 256 of the light each
 /// material gives off, or of what its finish needs: glass what 5 cm of it
@@ -47,7 +48,8 @@ pub(crate) fn base_palette() -> Vec<[f32; 4]> {
     for m in catalog() {
         // catalog colours are authored in sRGB; shading happens in linear space
         let lin = |c: f32| c.powf(2.2);
-        let flags = if m.foliage { MAT_FLAG_FOLIAGE } else { 0 } | if m.emits() { MAT_FLAG_EMIT } else { 0 };
+        let flag = |set: bool, flag: u32| if set { flag } else { 0 };
+        let flags = flag(m.foliage, MAT_FLAG_FOLIAGE) | flag(m.emits(), MAT_FLAG_EMIT) | flag(!holds_still(m.id), MAT_FLAG_SWAYS);
         use papinvox_core::material::ids::{BEAM_X, BEAM_Z, BRICK, DIRT, GRASS, GRAVEL, MOSS, PATH, PLANKS, POST, SAND, SANDSTONE, STONE};
         let flags = flags
             | match m.id {

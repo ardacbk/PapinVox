@@ -155,8 +155,15 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    let d = textureLoad(depth_tex, p, 0).x;
+    let traced = textureLoad(depth_tex, p, 0);
+    let d = traced.x;
     let depth = history_depth(d);
+    // how far the wind took it since the last frame (trace.wgsl `main`)
+    var swing = vec3<f32>(0.0);
+    if (traced.z <= -16.0) {
+        let v = u32(-16.0 - traced.z);
+        swing = (vec3<f32>(vec3<u32>(v, v >> 7u, v >> 14u) & vec3<u32>(127u)) - 64.0) / 32.0;
+    }
     // what to show without history: the sample itself, or the samples round
     // this pixel when upscaling
     let fresh = gathered;
@@ -172,7 +179,7 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dir = normalize(c.fwd.xyz + c.right.xyz * (uv.x * c.pos.w * c.fwd.w) - c.up.xyz * (uv.y * c.pos.w));
     // where that point was on last frame's screen
     var v = dir;
-    if (d < 1e20) { v = (c.pos.xyz - T.prev.pos.xyz) + dir * d; }
+    if (d < 1e20) { v = (c.pos.xyz - T.prev.pos.xyz) + dir * d - swing; }
     let z = dot(v, T.prev.fwd.xyz);
     if (z <= 1e-4) {
         textureStore(out_tex, o, vec4<f32>(fresh, depth));

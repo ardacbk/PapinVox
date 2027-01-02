@@ -7,7 +7,7 @@ An open-source voxel game engine written in Rust. Voxels are drawn directly on t
 ## Features
 
 - **Direct voxel ray tracing:** 1.25 cm voxels, sun shadows, ambient occlusion, reflections, light shafts through the trees, bloom and temporal upscaling. A day runs from dawn to a starry night, with voxel clouds and rain.
-- **A living landscape with no edge** grows from a seed in the High Alps, Silver Vale, Wildwood, Ember Gorge, River Valley and Highlands. Seven kinds of tree with clustered crowns in vivid colours, grass and leaves that sway in the wind, pools, streams and rock passes. The land goes on in every direction and works the same everywhere.
+- **A living landscape with no edge** grows from a seed in the High Alps, Silver Vale, Wildwood, Ember Gorge, River Valley and Highlands. Seven kinds of tree that lean and swing in the gusts from root to crown, ferns and saplings between them, grass and leaves that go with the same wind, pools, streams and rock passes. The land goes on in every direction and works the same everywhere.
 - **Terrain sculpting:** pull a slope or a cliff towards you or tunnel into it, move soil between a hollow and its rim without losing any, level ground and lay paths.
 - **Weather.** Snow falls on one side of Silver Vale. Watch it gather on roofs and melt back into the grass. On slower frames the game draws fewer flakes.
 - **Editing tools** include brush, paint, line, box, room, ball and fill, a material picker and an inventory of 28 materials. Mark a box to copy, cut, fill or repaint it, then turn, mirror and stamp the copy. Undo and redo.

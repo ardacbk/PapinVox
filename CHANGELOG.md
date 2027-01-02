@@ -6,8 +6,44 @@ until then, anything may change between commits.
 
 ## Unreleased
 
+## 0.8.0 (2027-01-02)
+
+### Added
+
+- Trees sway in the wind: whole, from their roots to the tip of the crown, near
+  and far, their shadows with them. Gusts travel over the land, and crowns,
+  grass, leaves in the air and a pale sheen over the meadows all follow the same
+  ones (`sway.rs`, `Renderer::gust_at`, `GpuInfo::gust`). What stands still, as
+  ground, rock and houses, holds what grows beside it.
+- `Touched::still`: an edit changed what stands still in the wind.
+- `FrameSettings::debug_mode` 5 shows how much of the sun gets to each surface,
+  through glass and water.
+- Ferns in the woods, and young trees among the old ones.
+
+### Changed
+
+- All trees are grown anew. Pines have drooping boughs with sprays of needles,
+  birches long tresses, and broad trees a crown of many masses with shade
+  between them. The needles and small leaves are a new shape (`Shape::Spray`).
+  `GENERATOR_VERSION` is 16: the land of older saves would have other trees, so
+  they are not loaded.
+- The light has more colour: a golden low sun, cooler shade, a deeper sky,
+  brighter clouds that turn red and mauve around sunrise and sunset, leaves and
+  blades of grass that glow against the sun, and haze between the hills in the
+  morning and the evening. No two trees have quite the same green.
+- Clouds are made of solid cubes. They were half clear, and the edges of those
+  behind lay over the ones in front as a lattice.
+- Twice as many leaves and more pollen in the air, and they go with the gusts.
+
 ### Fixed
 
+- Stripes across sunlit slopes. The smooth normal of the ground was worked out
+  from how full its bricks are: 9 to 37 degrees on an even hill of 19. It
+  comes from the height of the ground now, and gives 18 to 22.
+- Tufts of grass on a slope sank into it on the uphill side, and only stripes of
+  their blades showed.
+- A blade of grass right before the eye covered the picture. Blades nearer than
+  30 cm are left out of it, as leaves are.
 - The sun lit the walls of a closed room where it shone along them.
 - The graphics card kept a second copy of the whole coarse land for good once
   something was built higher than the land went: 0.5 GB for a large world.

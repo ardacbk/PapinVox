@@ -1,8 +1,8 @@
 //! Plants and stones of the landscape.
 //!
-//! Seven kinds of tree built from tapered limbs and ragged leaf clumps (oak,
+//! Seven kinds of tree built from tapered limbs, clusters of leaves and sprays of needles (oak,
 //! pine, birch, blossoming cherry, autumn maple, old plane trees with thick,
-//! sometimes hollow trunks, weeping willows by the water), bushes with berries,
+//! sometimes hollow trunks, weeping willows by the water), bushes with berries, ferns,
 //! mossy boulders, fallen logs with mushrooms, drifts of flowers, reeds and
 //! cattails along the water. Everything is a list of shapes fixed
 //! by the seed, placed in decimetres. Each chunk column draws the shapes that reach it, in list
@@ -35,6 +35,18 @@ enum Shape {
         rough: f32,
         dome: bool,
     },
+    /// Needles or small leaves all round the twig from `a` to `b`: a tapered
+    /// capsule whose ragged edge (`rough` of the radius at most is eaten by
+    /// noise) hangs lower under the twig than it stands over it (by `hang`
+    /// of the radius).
+    Spray {
+        a: Vec3,
+        b: Vec3,
+        ra: f32,
+        rb: f32,
+        rough: f32,
+        hang: f32,
+    },
     Cell(IVec3),
     /// A flat cluster of leaves: an ellipsoid `r` wide and `th` thick
     /// across its plane (normal `n`), its outline cut into `lobes` points
@@ -52,6 +64,19 @@ enum Shape {
         lo: Vec3,
         hi: Vec3,
     },
+}
+
+impl Shape {
+    /// The line that a limb or a spray goes round, and how far it reaches
+    /// from it at most.
+    #[inline]
+    fn axis(&self) -> Option<(Vec3, Vec3, f32)> {
+        match *self {
+            Shape::Limb { a, b, ra, rb } => Some((a, b, ra.max(rb).max(MIN_LIMB_R))),
+            Shape::Spray { a, b, ra, rb, hang, .. } => Some((a, b, (ra.max(rb) * (1.0 + hang)).max(MIN_LIMB_R))),
+            _ => None,
+        }
+    }
 }
 
 /// How a shape writes: `Solid` replaces anything (wood, stone: roots and
@@ -156,8 +181,9 @@ impl Builder {
             return;
         }
         let (lo, hi) = match shape {
-            Shape::Limb { a, b, ra, rb } => {
-                let r = ra.max(rb).max(MIN_LIMB_R) + 1.0;
+            Shape::Limb { .. } | Shape::Spray { .. } => {
+                let (a, b, r) = shape.axis().expect("it has one");
+                let r = r + 1.0;
                 ((a.min(b) - Vec3::splat(r)).floor().as_ivec3(), (a.max(b) + Vec3::splat(r)).ceil().as_ivec3())
             }
             Shape::Blob { c, r, .. } => ((c - r - Vec3::ONE).floor().as_ivec3(), (c + r + Vec3::ONE).ceil().as_ivec3()),
@@ -180,6 +206,11 @@ impl Builder {
     /// Branch or trunk: lengths in cells.
     fn limb(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, mat: MaterialId) {
         self.push(Shape::Limb { a, b, ra, rb }, mat, Rule::Solid, Extra::None);
+    }
+
+    /// Needles or small leaves round a twig (see [`Shape::Spray`]).
+    fn spray(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, hang: f32, mat: MaterialId) {
+        self.push(Shape::Spray { a, b, ra, rb, rough: 0.62, hang }, mat, Rule::Fill, Extra::None);
     }
 
     fn leaves(&mut self, c: Vec3, r: Vec3, mat: MaterialId) {
@@ -282,16 +313,18 @@ fn bough_of(b: &mut Builder, a: Vec3, d: Vec3, len: f32, ra: f32, rb: f32, bend:
 
 /// A broad-leaved forest tree (maple, oak): a thick, slightly crooked trunk
 /// on spreading roots, scaffold limbs reaching for the outline of a broad,
-/// domed crown, branches off them towards it, and many hundreds of small,
-/// flat, lobed clusters of leaves filling the crown's outer shell (fewer
-/// inside), each on a twig from the nearest branch. Patches of the shell
-/// stay open, so branches and the crown's inner layers show through it.
+/// domed crown, and branches off them. Every limb carries a mass of leaves of
+/// its own, domed above and flat below, so that the crown is a heap of clouds
+/// with deep shade and bare wood between them: many hundreds of small, flat,
+/// lobed clusters over the masses, each on a twig from the nearest branch.
 /// `form` sets the skeleton (see [`MapleForm`]); `radius` limits its spread in crowded stands.
+/// No mass bulges out of the crown it is of.
 #[allow(clippy::too_many_arguments)]
 fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods: f32, form: MapleForm, radius: f32) {
     let m = b.m;
     let up = Vec3::Y;
-    let age = range(rng, 0.88, 1.12);
+    // (here and there a young one among the old)
+    let age = if rng.f32() < 0.13 { range(rng, 0.52, 0.74) } else { range(rng, 0.86, 1.16) };
     let r0 = range(rng, 0.2, 0.26) * m * age;
     // roots spreading over the ground
     let roots = 5 + (rng.next_u32() % 3) as usize;
@@ -337,8 +370,19 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
     // scaffold limbs from each leader towards its crown's outline, and
     // branches off them towards it
     let leaders = wood.clone();
+    let mut masses: Vec<(Vec3, f32, f32)> = vec![];
     for (k, &(c, rh, rv)) in crowns.iter().enumerate() {
         let (foot, top) = leaders[k];
+        let inside = |at: Vec3, w: f32| {
+            let out = (at - c).with_y(0.0);
+            at - out.normalize_or_zero() * (out.length() - (rh - w)).max(0.0)
+        };
+        // the top of the crown, on the leader's last bough
+        let w = rh * range(rng, 0.44, 0.56);
+        let peak = c + up * (rv - w * 0.66) + dir(rng.f32() * TAU, 0.0) * rh * 0.12;
+        b.limb(top, peak, r0 * 0.3, 0.02 * m, LOG);
+        wood.push((top, peak));
+        masses.push((peak, w, w * 0.78));
         let limbs = 6 + (rng.next_u32() % 3) as usize;
         let mut az = rng.f32() * TAU;
         for i in 0..limbs {
@@ -351,8 +395,10 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
             let (mid, end) = bough(b, at, d, len, r0 * (0.4 - 0.18 * f), 0.025 * m, up * range(rng, 0.05, 0.25));
             wood.push((at, mid));
             wood.push((mid, end));
+            let w = rh * range(rng, 0.38, 0.54) * (1.06 - 0.22 * f);
+            masses.push((inside(end + up * 0.1 * w - d * 0.2 * w, w), w, w * range(rng, 0.62, 0.8)));
             // branches off its outer part, towards the shell on either side
-            for _ in 0..5 {
+            for n in 0..5 {
                 let t = range(rng, 0.35, 0.95);
                 let from = if t < 0.5 { at + (mid - at) * (t / 0.5) } else { mid + (end - mid) * ((t - 0.5) / 0.5) };
                 let a2 = az + range(rng, -0.7, 0.7);
@@ -366,22 +412,39 @@ fn broadleaf(b: &mut Builder, rng: &mut Rng, base: Vec3, leaf: MaterialId, woods
                 let (m2, e2p) = bough(b, from, d2, l2, 0.018 * m, 0.009 * m, up * 0.15);
                 wood.push((from, m2));
                 wood.push((m2, e2p));
+                if n < 2 {
+                    let w = w * range(rng, 0.5, 0.72);
+                    masses.push((inside(e2p - d2 * 0.2 * w, w), w, w * range(rng, 0.6, 0.8)));
+                }
             }
             az += 2.4 + range(rng, -0.3, 0.3); // about the golden angle
         }
     }
-    leaf_shells(b, rng, &crowns, &wood[leaders.len()..], leaf, 15.0);
+    leaf_shells(b, rng, &masses, &wood[leaders.len()..], Leafage { leaf, density: 9.0, size: 0.94, under: -0.5 });
 }
 
-/// Clusters of leaves over the shell of each crown (centre, half width,
-/// half height), `density` per square metre of it, thinning inwards, with
-/// open patches; each on a stalk from the nearest of the branches `wood`.
-fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood: &[(Vec3, Vec3)], leaf: MaterialId, density: f32) {
+/// How leaves cover the masses of a crown ([`leaf_shells`]).
+#[derive(Clone, Copy)]
+struct Leafage {
+    leaf: MaterialId,
+    /// Clusters per square metre of shell, and their size (1: half a metre).
+    density: f32,
+    size: f32,
+    /// How far down the sides they go: none where the way out of the mass
+    /// points lower than this (-1: straight down).
+    under: f32,
+}
+
+/// Clusters of leaves over the shell of each mass of a crown (centre, half
+/// width, half height), thinning inwards, with open patches; each on a stalk
+/// from the nearest of the branches `wood`.
+fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood: &[(Vec3, Vec3)], of: Leafage) {
+    let Leafage { leaf, density, size, under } = of;
     let m = b.m;
     let up = Vec3::Y;
     // the leaves: clusters over each crown's shell, thinning inwards, with
     // open patches; each on a twig from the nearest branch
-    for &(c, rh, rv) in crowns {
+    for (k, &(c, rh, rv)) in crowns.iter().enumerate() {
         let shell = 4.0 * std::f32::consts::PI * (rh / m) * (rv / m).max(rh / m) * 0.8;
         let n = (shell * density) as usize;
         let gap_seed = rng.next_u32();
@@ -392,7 +455,7 @@ fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood
                     break v.normalize();
                 }
             };
-            if d.y < -0.85 {
+            if d.y < under {
                 continue; // the underside stays open
             }
             let u = 1.0 - 0.8 * rng.f32() * rng.f32();
@@ -400,6 +463,11 @@ fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood
             // further down and out, the crown's skirt reaching for the ground
             let droop = (-d.y).max(0.0) * (1.0 - d.y * d.y).max(0.0) * 0.25 + (-d.y).max(0.0) * 0.15;
             let p = c + Vec3::new(d.x * rh * (1.0 + 0.12 * droop), d.y * rv * (1.0 + droop), d.z * rh * (1.0 + 0.12 * droop)) * u;
+            // (none deep in another mass: nobody sees it there)
+            let within = |&(j, &(c, rh, rv)): &(usize, &(Vec3, f32, f32))| j != k && ((p - c) / Vec3::new(rh, rv, rh)).length_squared() < 0.36;
+            if crowns.iter().enumerate().any(|o| within(&o)) {
+                continue;
+            }
             // open patches about a metre and a half across
             let gap = noise3(gap_seed, p / (1.5 * m));
             if gap < 0.5 && u > 0.78 {
@@ -429,7 +497,7 @@ fn leaf_shells(b: &mut Builder, rng: &mut Rng, crowns: &[(Vec3, f32, f32)], wood
             b.push(Shape::Limb { a: q, b: near, ra: (0.012 * m).max(1.5), rb: 0.009 * m }, LOG, Rule::Solid, Extra::None);
             b.push(Shape::Limb { a: near, b: p, ra: 0.008 * m, rb: 0.008 * m }, leaf, Rule::Fill, Extra::None);
             let out = (p - c).normalize_or(up);
-            cluster(b, rng, p, out, leaf);
+            cluster(b, rng, p, out, leaf, size);
         }
     }
 }
@@ -452,94 +520,126 @@ fn trunk(b: &mut Builder, rng: &mut Rng, foot: Vec3, top: Vec3, r: f32, wood: &m
 }
 
 /// A cluster of leaves at `at` (`out`: away from the crown's centre): a
-/// flat, lobed star 40–60 cm across, facing up and out.
-fn cluster(b: &mut Builder, rng: &mut Rng, at: Vec3, out: Vec3, leaf: MaterialId) {
+/// flat, lobed star 40–60 cm across (times `size`), facing up and out.
+fn cluster(b: &mut Builder, rng: &mut Rng, at: Vec3, out: Vec3, leaf: MaterialId, size: f32) {
     let m = b.m;
-    let r = range(rng, 0.24, 0.36) * m;
+    let r = range(rng, 0.24, 0.36) * m * size;
     let th = r * range(rng, 0.26, 0.4);
     let n = (Vec3::Y * range(rng, 0.4, 1.0) + out * range(rng, 0.4, 1.0) + dir(rng.f32() * TAU, range(rng, -0.5, 0.5)) * 0.45).normalize();
     let lobes = 5 + (rng.next_u32() % 3) as u8;
     b.push(Shape::Leaf { c: at, n, r, th, rot: rng.f32() * TAU, lobes }, leaf, Rule::Fill, Extra::None);
 }
 
-/// Conifer: a straight trunk, tiers of drooping branches with flat sprays of
-/// needles, narrowing to a spike.
-fn pine(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32) {
-    let m = b.m;
-    let up = Vec3::Y;
-    let h = range(rng, 5.5, 8.5) * m;
-    let r0 = range(rng, 0.15, 0.21) * m;
-    let tip = base + up * h + dir(rng.f32() * TAU, 0.0) * 0.12 * m;
-    b.limb(base - up * 0.3 * m, base + up * h * 0.5, r0, r0 * 0.6, BARK_PINE);
-    b.limb(base + up * h * 0.5, tip, r0 * 0.6, 0.03 * m, BARK_PINE);
-    let y0 = h * range(rng, 0.22, 0.32) + woods * 1.4 * m;
-    let rmax = range(rng, 1.3, 1.8) * m;
-    let mut y = y0;
-    let mut tier_az = rng.f32() * TAU;
-    while y < h - 0.35 * m {
-        let f = (y - y0) / (h - y0);
-        let rt = rmax * (1.0 - f).powf(0.9) + 0.22 * m;
-        let at = base + (tip - base) * (y / h);
-        let n = 5 + (rng.next_u32() % 4) as usize;
-        for i in 0..n {
-            if rng.f32() < 0.15 {
-                continue; // a gap in the whorl
-            }
-            let az = tier_az + i as f32 * TAU / n as f32 + range(rng, -0.35, 0.35);
-            let len = rt * range(rng, 0.55, 1.0);
-            // rises a little from the trunk, then droops towards the tip
-            let elbow = at + dir(az, 0.25) * len * 0.45;
-            let end = at + dir(az, 0.0) * len - up * len * range(rng, 0.15, 0.4);
-            b.limb(at, elbow, 0.035 * m, 0.022 * m, BARK_PINE);
-            b.limb(elbow, end, 0.022 * m, 0.01 * m, BARK_PINE);
-            for (t, w) in [(0.35f32, 0.3f32), (0.65, 0.34), (0.95, 0.26)] {
-                let c = if t < 0.45 { at + (elbow - at) * (t / 0.45) } else { elbow + (end - elbow) * ((t - 0.45) / 0.55) };
-                let s = (len * w).max(0.16 * m);
-                b.leaves(c - up * 0.03 * m, Vec3::new(s, range(rng, 0.1, 0.17) * m, s), LEAVES_PINE);
-            }
-        }
-        b.leaves(at, Vec3::new(rt * 0.35, 0.2 * m, rt * 0.35), LEAVES_PINE);
-        tier_az += range(rng, 0.5, 1.4);
-        y += range(rng, 0.3, 0.6) * m;
+/// How tall a pine of the woods is, in metres: one in seven is young.
+fn pine_height(rng: &mut Rng) -> f32 {
+    if rng.f32() < 0.15 {
+        range(rng, 2.8, 4.8)
+    } else {
+        range(rng, 6.2, 10.0)
     }
-    b.leaves(tip - up * 0.25 * m, Vec3::new(0.24, 0.45, 0.24) * m, LEAVES_PINE);
 }
 
-/// Birch: one to three slender white stems leaning apart, thin upward twigs
-/// and small loose clumps of light leaves.
+/// Conifer, `tall` metres high: a straight trunk on a few roots, and boughs
+/// that wind up round it one by one, hanging at the foot of the crown and
+/// reaching up at its top. Each bends up at its end and carries sprays of
+/// needles on either side, which shorten towards its tip. Alone in the open
+/// they begin near the ground, in the woods higher up, over the stubs of
+/// those that died.
+fn pine(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32, tall: f32) {
+    let m = b.m;
+    let up = Vec3::Y;
+    let h = tall * m;
+    let r0 = (0.03 + 0.018 * tall) * m;
+    // the trunk leans a hair and is not quite straight
+    let tip = base + up * h + dir(rng.f32() * TAU, 0.0) * range(rng, 0.01, 0.03) * h;
+    let middle = base.lerp(tip, 0.45) + dir(rng.f32() * TAU, 0.0) * range(rng, 0.03, 0.1) * m;
+    let axis = |t: f32| if t < 0.45 { base.lerp(middle, t / 0.45) } else { middle.lerp(tip, (t - 0.45) / 0.55) };
+    b.limb(base - up * 0.3 * m, middle, r0, r0 * 0.66, BARK_PINE);
+    b.limb(middle, tip, r0 * 0.66, 0.016 * m, BARK_PINE);
+    let az0 = rng.f32() * TAU;
+    for i in 0..5 {
+        let d = dir(az0 + i as f32 * TAU / 5.0 + range(rng, -0.3, 0.3), 0.0);
+        b.limb(base + up * r0 * 1.5, base + d * r0 * range(rng, 2.2, 3.4) - up * 0.1 * m, r0 * 0.55, 0.03 * m, BARK_PINE);
+    }
+    let y0 = h * (range(rng, 0.05, 0.13) + 0.19 * woods);
+    for _ in 0..(y0 / m * 4.0) as usize {
+        let at = axis(range(rng, 0.3, 1.0) * y0 / h);
+        b.limb(at, at + dir(rng.f32() * TAU, range(rng, -0.35, 0.2)) * range(rng, 0.2, 0.5) * m, 0.016 * m, 0.01 * m, BARK_PINE);
+    }
+    let widest = (h * range(rng, 0.175, 0.235)).min(2.05 * m);
+    let mut az = rng.f32() * TAU;
+    let mut y = y0;
+    while y < h - 0.22 * m {
+        let f = (y - y0) / (h - y0);
+        let at = axis(y / h);
+        let len = (widest * (1.0 - f).powf(0.82) * (0.7 + 0.3 * (f / 0.12).min(1.0)) + 0.13 * m) * range(rng, 0.7, 1.08);
+        let rise = -0.34 + 0.98 * f.powf(1.25) + range(rng, -0.12, 0.12);
+        let elbow = at + dir(az, rise) * len * 0.56;
+        let end = elbow + dir(az + range(rng, -0.12, 0.12), rise + 0.34 * (1.0 - f)) * len * 0.44;
+        let r = 0.013 * m + 0.014 * len;
+        b.limb(at, elbow, r, r * 0.6, BARK_PINE);
+        b.limb(elbow, elbow.lerp(end, 0.6), r * 0.6, 0.009 * m, BARK_PINE);
+        // the needles: along the bough, and on the twigs off its sides
+        let w = 0.05 * m + 0.052 * len;
+        b.spray(at.lerp(elbow, 0.12), elbow, w * 0.8, w, 0.55, LEAVES_PINE);
+        b.spray(elbow, end, w, 0.022 * m, 0.45, LEAVES_PINE);
+        let twigs = [0.5, 0.95].iter().filter(|&&l| len > l * m).count() + 1;
+        for k in 0..twigs {
+            let t = 0.36 + 0.25 * k as f32 + range(rng, -0.05, 0.05);
+            let from = if t < 0.56 { at.lerp(elbow, t / 0.56) } else { elbow.lerp(end, (t - 0.56) / 0.44) };
+            for side in [-1.0, 1.0] {
+                let l = len * (0.50 - 0.14 * k as f32) * range(rng, 0.75, 1.15);
+                let to = from + dir(az + side * range(rng, 0.62, 0.95), rise - range(rng, 0.02, 0.3)) * l;
+                b.spray(from, to, w * 0.72, 0.02 * m, 0.55, LEAVES_PINE);
+            }
+        }
+        az += 2.4 + range(rng, -0.25, 0.25); // about the golden angle
+        y += (0.032 + 0.062 * (1.0 - f)) * m * range(rng, 0.65, 1.35) * (0.6 + 0.045 * tall);
+    }
+    b.spray(tip - up * 0.45 * m, tip + up * 0.06 * m, 0.085 * m, 0.02 * m, 0.0, LEAVES_PINE);
+}
+
+/// Birch: one to three slender white stems leaning apart, thin boughs that
+/// rise and arch over, and from them long tresses of small light leaves.
 fn birch(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32) {
     let m = b.m;
     let up = Vec3::Y;
     let stems = if rng.f32() < 0.5 { 1 } else { 2 + (rng.next_u32() % 2) as usize };
     let az0 = rng.f32() * TAU;
     for s in 0..stems {
-        let az = az0 + s as f32 * TAU / stems as f32;
+        let lean = az0 + s as f32 * TAU / stems as f32;
         let tilt = if stems == 1 { range(rng, 0.0, 0.08) } else { range(rng, 0.1, 0.22) };
-        let h = range(rng, 3.4, 5.0) * m;
-        let r0 = range(rng, 0.075, 0.1) * m;
-        let foot = base + dir(az, 0.0) * 0.06 * m * (stems > 1) as i32 as f32;
-        let d = (up + dir(az, 0.0) * tilt).normalize();
+        let h = if stems == 1 { range(rng, 4.6, 6.8) } else { range(rng, 3.6, 5.4) } * m;
+        let r0 = h * range(rng, 0.0165, 0.02);
+        let foot = base + dir(lean, 0.0) * 0.06 * m * (stems > 1) as i32 as f32;
+        let d = (up + dir(lean, 0.0) * tilt).normalize();
         let kink = foot + d * h * 0.5 + dir(rng.f32() * TAU, 0.0) * 0.07 * m;
         let top = kink + (d + dir(rng.f32() * TAU, 0.0) * 0.06).normalize() * h * 0.5;
         b.limb(foot - up * 0.25 * m, kink, r0, r0 * 0.72, BARK_BIRCH);
-        b.limb(kink, top, r0 * 0.72, 0.022 * m, BARK_BIRCH);
-        let twigs = 8 + (rng.next_u32() % 5) as usize;
-        for i in 0..twigs {
-            let t = range(rng, 0.35 + 0.25 * woods, 0.97);
-            let at = if t < 0.5 { foot + (kink - foot) * (t / 0.5) } else { kink + (top - kink) * ((t - 0.5) / 0.5) };
-            let taz = rng.f32() * TAU + i as f32;
-            let len = range(rng, 0.4, 0.9) * m * (1.2 - t * 0.5);
-            let end = at + dir(taz, range(rng, 0.3, 0.8)) * len;
-            b.limb(at, end, 0.02 * m, 0.008 * m, BARK_BIRCH);
-            // hanging sprays of small leaves along the twig and below its tip
-            for k in 0..3 {
-                let c = at + (end - at) * (0.45 + 0.3 * k as f32) - up * range(rng, 0.0, 0.25) * m;
-                let cr = range(rng, 0.16, 0.3) * m;
-                b.push(Shape::Blob { c, r: Vec3::new(cr, cr * 1.3, cr), rough: 0.6, dome: false }, LEAVES_BIRCH, Rule::Fill, Extra::None);
+        b.limb(kink, top, r0 * 0.72, 0.014 * m, BARK_BIRCH);
+        let boughs = (h / m * 3.3) as usize;
+        let low = 0.3 + 0.2 * woods;
+        let mut az = rng.f32() * TAU;
+        for i in 0..boughs {
+            let f = (i as f32 + rng.f32()) / boughs as f32;
+            let t = low + (0.97 - low) * f;
+            let at = if t < 0.5 { foot.lerp(kink, t / 0.5) } else { kink.lerp(top, (t - 0.5) / 0.5) };
+            let len = h * (0.23 - 0.13 * f) * range(rng, 0.75, 1.2);
+            let out = dir(az, 0.0);
+            let (mid, end) = bough_of(b, at, dir(az, range(rng, 0.6, 1.0)), len, 0.02 * m, 0.009 * m, out * 0.3 - up * 0.95, BARK_BIRCH);
+            for k in 0..5 {
+                let u = (k as f32 + rng.f32()) / 5.0;
+                let from = if u < 0.3 { at.lerp(mid, 0.55 + 1.5 * u) } else { mid.lerp(end, (u - 0.3) / 0.7) };
+                let l = h * range(rng, 0.06, 0.15) * (1.1 - 0.5 * f);
+                let to = from - up * l + (out * 0.2 + dir(rng.f32() * TAU, 0.0) * 0.22) * l;
+                b.spray(from, to, range(rng, 0.05, 0.075) * m, 0.022 * m, 0.0, LEAVES_BIRCH);
+                if k % 2 == 0 {
+                    cluster(b, rng, from, out, LEAVES_BIRCH, 0.56);
+                }
             }
+            az += 2.4 + range(rng, -0.4, 0.4);
         }
-        let cr = range(rng, 0.25, 0.35) * m;
-        b.lumpy(top, Vec3::new(cr, cr * 1.4, cr), LEAVES_BIRCH, 0.6, Extra::None);
+        b.spray(top - up * 0.4 * m, top + up * 0.1 * m, 0.08 * m, 0.03 * m, 0.0, LEAVES_BIRCH);
     }
 }
 
@@ -556,24 +656,29 @@ fn cherry(b: &mut Builder, rng: &mut Rng, base: Vec3, woods: f32) {
     b.limb(base + up * h * 0.5 + lean * 0.2, top, r0 * 0.85, r0 * 0.7, LOG);
     let limbs = 3 + (rng.next_u32() % 2) as usize;
     let az0 = rng.f32() * TAU;
+    let mut masses: Vec<(Vec3, f32, f32)> = vec![];
+    let mut wood: Vec<(Vec3, Vec3)> = vec![];
     for i in 0..limbs {
         let az = az0 + i as f32 * TAU / limbs as f32 + range(rng, -0.3, 0.3);
         let el = range(rng, 0.25, 0.55);
         let len = range(rng, 1.3, 1.9) * m;
         let end = top + dir(az, el) * len;
         b.limb(top, end, r0 * 0.6, r0 * 0.22, LOG);
+        wood.push((top, end));
         for t in [0.45f32, 0.75, 1.0] {
             let at = top + (end - top) * t;
             let off = dir(az + range(rng, -1.2, 1.2), range(rng, 0.2, 0.6)) * range(rng, 0.25, 0.5) * m;
             if t < 1.0 {
                 b.limb(at, at + off, r0 * 0.2, 0.02 * m, LOG);
+                wood.push((at, at + off));
             }
-            let cr = range(rng, 0.5, 0.8) * m;
-            b.leaves(at + off + up * range(rng, 0.05, 0.3) * m, Vec3::new(cr, cr * range(rng, 0.6, 0.8), cr), LEAVES_PINK);
+            let cr = range(rng, 0.55, 0.85) * m;
+            masses.push((at + off + up * range(rng, 0.05, 0.3) * m, cr, cr * range(rng, 0.58, 0.76)));
         }
     }
     let cr = range(rng, 0.7, 0.9) * m;
-    b.leaves(top + up * 0.4 * m, Vec3::new(cr, cr * 0.7, cr), LEAVES_PINK);
+    masses.push((top + up * 0.4 * m, cr, cr * 0.7));
+    leaf_shells(b, rng, &masses, &wood, Leafage { leaf: LEAVES_PINK, density: 15.0, size: 0.66, under: -0.7 });
 }
 
 /// Low shrub of a few clumps; some carry berries.
@@ -647,7 +752,7 @@ fn plane(b: &mut Builder, rng: &mut Rng, base: Vec3, hollow: bool, side: Option<
     wood.push((top - up * 0.3 * m, crown));
     let cr = range(rng, 1.3, 1.7) * m;
     masses.push((crown, cr * 1.2, cr * 0.75));
-    leaf_shells(b, rng, &masses, &wood, LEAVES, 9.0);
+    leaf_shells(b, rng, &masses, &wood, Leafage { leaf: LEAVES, density: 9.0, size: 1.0, under: -0.85 });
     if hollow {
         // the cavity: a shaft up the middle, rounded at the top
         let rc = r0 - 0.22 * m;
@@ -717,8 +822,8 @@ fn willow(b: &mut Builder, rng: &mut Rng, base: Vec3, water: f32) {
             let mid = Vec3::new(s.x, (s.y + bottom) * 0.5, s.z) + dir(a, 0.0) * range(rng, 0.05, 0.2) * m;
             let e = Vec3::new(mid.x, bottom, mid.z) + dir(rng.f32() * TAU, 0.0) * range(rng, 0.0, 0.12) * m;
             let rs = 0.03 * m;
-            b.push(Shape::Limb { a: s, b: mid, ra: rs, rb: rs * 0.85 }, LEAVES_WILLOW, Rule::Fill, Extra::None);
-            b.push(Shape::Limb { a: mid, b: e, ra: rs * 0.85, rb: rs * 0.6 }, LEAVES_WILLOW, Rule::Fill, Extra::None);
+            b.spray(s, mid, rs * 1.3, rs * 1.9, 0.0, LEAVES_WILLOW);
+            b.spray(mid, e, rs * 1.9, rs * 0.7, 0.0, LEAVES_WILLOW);
         }
     }
     let cr = range(rng, 0.7, 0.9) * m;
@@ -735,7 +840,43 @@ fn bush(b: &mut Builder, rng: &mut Rng, base: Vec3) {
         let r = range(rng, 0.3, 0.55) * m;
         let c = base + off + Vec3::Y * r * 0.45;
         let extra = if berries { Extra::Speckle(BERRY, 0.035) } else { Extra::None };
-        b.lumpy(c, Vec3::new(r, r * 0.75, r), leaf, 0.45, extra);
+        b.lumpy(c, Vec3::new(r, r * 0.75, r) * 0.86, leaf, 0.45, extra);
+        // leaves standing off it every way
+        for _ in 0..14 {
+            let d = dir(rng.f32() * TAU, range(rng, -0.2, 1.3));
+            let at = c + d * Vec3::new(r, r * 0.75, r) * range(rng, 0.5, 0.72);
+            cluster(b, rng, at, d, leaf, 0.42);
+        }
+    }
+}
+
+/// A fern: fronds that arch out of one root, each with a row of leaflets on
+/// either side, the longest below its middle.
+fn fern(b: &mut Builder, rng: &mut Rng, base: Vec3) {
+    let m = b.m;
+    let up = Vec3::Y;
+    let leaf = if rng.f32() < 0.7 { LEAVES } else { LEAVES_LIME };
+    let size = range(rng, 0.34, 0.66) * m;
+    let n = 6 + (rng.next_u32() % 4) as usize;
+    let az0 = rng.f32() * TAU;
+    let mut stalk = |a: Vec3, c: Vec3| b.push(Shape::Limb { a, b: c, ra: 0.006 * m, rb: 0.006 * m }, leaf, Rule::Fill, Extra::None);
+    for i in 0..n {
+        let az = az0 + i as f32 * TAU / n as f32 + range(rng, -0.25, 0.25);
+        let l = size * range(rng, 0.8, 1.15);
+        let rise = range(rng, 0.85, 1.15);
+        let a = base - up * 0.02 * m;
+        let c = a + dir(az, rise) * l * 0.42;
+        let d = c + dir(az, rise - 0.75) * l * 0.36;
+        let e = d + dir(az, rise - 1.55) * l * 0.3;
+        for (p, q) in [(a, c), (c, d), (d, e)] {
+            stalk(p, q);
+        }
+        let side = dir(az + TAU / 4.0, 0.0);
+        for (at, w) in [(a.lerp(c, 0.55), 0.17), (c, 0.25), (c.lerp(d, 0.55), 0.24), (d.lerp(e, 0.1), 0.18), (d.lerp(e, 0.6), 0.1)] {
+            for s in [-1.0, 1.0] {
+                stalk(at, at + (side * s + dir(az, 0.0) * 0.45 - up * 0.2) * w * l);
+            }
+        }
     }
 }
 
@@ -1096,6 +1237,7 @@ pub fn build(p: &GenParams, avoid: Option<(i32, i32, i32, i32)>) -> Flora {
     s.willows();
     s.trees();
     s.bushes();
+    s.ferns();
     s.boulders();
     s.logs();
     s.flowers();
@@ -1205,7 +1347,7 @@ impl Planting<'_> {
         }
         // Wood that reaches into land not loaded yet counts as held there:
         // trees keep off the world's edge.
-        if self.edge(s) < if broad { 1.25 } else { 0.8 } {
+        if self.edge(s) < if broad { 3.0 } else { 1.2 } {
             return false;
         }
         // The trunks and limbs stay apart on slopes too; leaves alone do
@@ -1235,7 +1377,7 @@ impl Planting<'_> {
     /// A tree and what lies round it.
     fn tree(&mut self, s: &mut Spot, base: Vec3, kind: Kind, woods: f32) {
         let dense = self.land.country.dense;
-        let radius = if dense { (self.edge(s) - 0.45).min(2.0) } else { f32::INFINITY };
+        let radius = if dense { (self.edge(s) - 0.45).min(2.9) } else { f32::INFINITY };
         let (open_az, contrast) = self.land.open_side(s.x, s.z);
         let (b, rng) = (&mut self.b, &mut s.rng);
         // what falls round the tree: cells per 10 cm square, how far (m), of what
@@ -1270,7 +1412,8 @@ impl Planting<'_> {
                 None
             }
             Kind::Pine => {
-                pine(b, rng, base, woods);
+                let tall = pine_height(rng);
+                pine(b, rng, base, woods, tall);
                 None
             }
             Kind::Plane | Kind::Willow => unreachable!("planted before the other trees"),
@@ -1311,6 +1454,24 @@ impl Planting<'_> {
                 self.b.begin(s.own);
                 let base = s.base(ground);
                 bush(&mut self.b, &mut s.rng, base);
+            }
+        }
+    }
+
+    /// Ferns on the floor of the woods.
+    fn ferns(&mut self) {
+        let p = self.land.p;
+        for mut s in self.land.spots(0xFE2, 17) {
+            let (ground, top) = column(p, s.cx, s.cz);
+            if top != GRASS || ground <= p.wl() + 3 * RES || self.land.blocked(s.cx, s.cz, 6 * RES) || self.dug(s.cx, s.cz, 6) {
+                continue;
+            }
+            // (in patches of their own)
+            let patch = smoothstep(0.42, 0.62, value_noise(p.seed ^ 0xFE3, s.x / 70.0, s.z / 70.0));
+            if s.rng.f32() < 0.62 * patch * smoothstep(0.38, 0.52, self.land.forest(s.x, s.z)) {
+                self.b.begin(s.own);
+                let base = s.base(ground);
+                fern(&mut self.b, &mut s.rng, base);
             }
         }
     }
@@ -1492,7 +1653,7 @@ fn specimen(b: &mut Builder, p: &GenParams, i: usize) -> Vec3 {
             let form = oak_form(&mut rng, 0.0, None);
             broadleaf(b, &mut rng, base, LEAVES_LIME, 0.0, form, f32::INFINITY)
         }
-        13 => pine(b, &mut rng, base, 0.0),
+        13 => pine(b, &mut rng, base, 0.0, 8.0),
         14 => cherry(b, &mut rng, base, 0.0),
         // the hollow one's doorway faces the camera (-z: the fourth side)
         15 | 16 => {
@@ -1658,6 +1819,104 @@ fn step_home(d: IVec3) -> IVec3 {
     }
 }
 
+/// A smooth random field in 0..1 for the tufts of sprays, which ask for it
+/// at every cell: it repeats every 16 units.
+fn tuft(p: Vec3) -> f32 {
+    const N: usize = 16;
+    static FIELD: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| (0..N * N * N).map(|i| unit(hash2(0x70F7, i as i32, 0))).collect());
+    let field: &[f32; N * N * N] = FIELD[..].try_into().expect("so many");
+    let i = p.floor();
+    let f = p - i;
+    let s = f * f * (Vec3::splat(3.0) - 2.0 * f);
+    let at = i.as_ivec3();
+    let near = |a: i32, unit: usize| [(a as usize % N) * unit, ((a + 1) as usize % N) * unit];
+    let (x, y, z) = (near(at.x, 1), near(at.y, N), near(at.z, N * N));
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let along = |y: usize, z: usize| lerp(field[(x[0] + y + z) % (N * N * N)], field[(x[1] + y + z) % (N * N * N)], s.x);
+    lerp(lerp(along(y[0], z[0]), along(y[1], z[0]), s.y), lerp(along(y[0], z[1]), along(y[1], z[1]), s.y), s.z)
+}
+
+/// A spray's test of cells, what it needs worked out once.
+struct SprayTest {
+    a: Vec3,
+    ab: Vec3,
+    /// One over its length, squared.
+    inv: f32,
+    /// How thick it is, and how much thicker at its end.
+    ra: f32,
+    more: f32,
+    rough: f32,
+    hang: f32,
+    /// Nothing is missing this near to the twig, nor on the way to it from
+    /// there (as a share of how thick it is).
+    whole: f32,
+    /// Where its tufts are in the field.
+    off: Vec3,
+}
+
+impl SprayTest {
+    fn new(p: &Prim) -> Option<Self> {
+        let Shape::Spray { a, b, ra, rb, rough, hang } = p.shape else { return None };
+        let ab = b - a;
+        let inv = 1.0 / ab.length_squared().max(1e-6);
+        // (the way is at most 1.75 times as long as the distance, and the
+        // spray may taper on it)
+        let whole = (1.0 - rough) / (1.0 + 1.75 * (1.0 - rough) * (ra - rb).abs() * inv.sqrt());
+        let part = |k: u32| (hash2(p.seed, k as i32, 3) >> 20) as f32 / 256.0 + 64.0;
+        Some(Self { a, ab, inv, ra, more: rb - ra, rough, hang, whole, off: Vec3::new(part(0), part(1), part(2)) })
+    }
+
+    /// As with a leaf: the cell next to it on the way to the twig must be in
+    /// the spray too, and the one next to that, and so on. A tuft's tip that
+    /// only touches the rest at an edge or a corner would hang on nothing.
+    /// (Each step is taken from where it is, so that a cell's way is part of
+    /// its neighbour's. It ends, as each is nearer the twig than the last.)
+    #[inline]
+    fn has(&self, q: IVec3) -> bool {
+        let mut p = q;
+        while let Some(home) = self.home(p) {
+            if home == p {
+                return true;
+            }
+            p += step_home(home - p);
+        }
+        false
+    }
+
+    /// Where the way to the twig goes on from cell `q` of the spray: the cell
+    /// of the twig that is nearest, or `q` itself where nothing on the way can
+    /// be missing. None: the spray has no such cell.
+    #[inline]
+    fn home(&self, q: IVec3) -> Option<IVec3> {
+        let pc = q.as_vec3() + Vec3::splat(0.5);
+        let t = ((pc - self.a).dot(self.ab) * self.inv).clamp(0.0, 1.0);
+        let near = self.a + self.ab * t;
+        let off = pc - near;
+        let d2 = off.length_squared();
+        if d2 > MIN_LIMB_R * MIN_LIMB_R {
+            let radius = self.ra + self.more * t;
+            let (most, sure) = (radius * (1.0 + self.hang), radius * self.whole);
+            if d2 > most * most {
+                return None;
+            }
+            if d2 <= sure * sure {
+                return Some(q);
+            }
+            let d = d2.sqrt();
+            let out = off / d;
+            let radius = radius * (1.0 + self.hang * (-out.y).max(0.0));
+            if d > radius {
+                return None;
+            }
+            // (tufts by the place along the twig and the way from it)
+            if d > radius * (1.0 - self.rough) && d > radius * (1.0 - self.rough * tuft(out * 2.1 + self.ab * (t * 0.26) + self.off)) {
+                return None;
+            }
+        }
+        Some(near.floor().as_ivec3())
+    }
+}
+
 /// A leaf cluster's test of points, what it needs worked out once.
 #[derive(Clone, Copy)]
 struct LeafTest {
@@ -1792,6 +2051,18 @@ impl Prim {
 
     /// [`Prim::cover`] with a leaf's mask, which has the box in it.
     fn cover_with(&self, mask: Option<&LeafMask>, lo: IVec3, hi: IVec3, mut put: impl FnMut(IVec3, MaterialId)) {
+        if let Some(test) = SprayTest::new(self) {
+            for z in lo.z..hi.z {
+                let (y0, y1) = self.slab_span(z);
+                for y in lo.y.max(y0)..hi.y.min(y1) {
+                    let (x0, x1) = self.row_span(y, z).map_or((lo.x, hi.x), |(a, b)| (a.max(lo.x), b.min(hi.x)));
+                    for q in (x0..x1).map(|x| IVec3::new(x, y, z)).filter(|&q| test.has(q)) {
+                        put(q, self.mat);
+                    }
+                }
+            }
+            return;
+        }
         let Some(mask) = mask else {
             let mut noise = [None; 3];
             for z in lo.z..hi.z {
@@ -1826,8 +2097,8 @@ impl Prim {
     /// The rows of slab `z` that a limb may reach: its axis is near the slab
     /// for a stretch only. Anything else: all of them.
     fn slab_span(&self, z: i32) -> (i32, i32) {
-        let Shape::Limb { a, b, ra, rb } = self.shape else { return (i32::MIN, i32::MAX) };
-        let (ab, r) = (b - a, ra.max(rb).max(MIN_LIMB_R) + 1.0);
+        let Some((a, b, r)) = self.shape.axis() else { return (i32::MIN, i32::MAX) };
+        let (ab, r) = (b - a, r + 1.0);
         let from = z as f32 + 0.5 - a.z;
         let (mut t0, mut t1) = (0.0f32, 1.0f32);
         if ab.z.abs() > 1e-3 {
@@ -1852,14 +2123,14 @@ impl Prim {
             let half = left.sqrt() * r.x;
             return Some(((c.x - half).floor() as i32 - 1, (c.x + half).ceil() as i32 + 1));
         }
-        let Shape::Limb { a, b, ra, rb } = self.shape else { return None };
+        let (a, b, r) = self.shape.axis()?;
         let (a, ab) = (a.as_dvec3(), (b - a).as_dvec3());
         let len = ab.length();
         if len < 1e-3 {
             return None;
         }
         let u = ab / len;
-        let r = ra.max(rb).max(MIN_LIMB_R) as f64 + 1.0;
+        let r = r as f64 + 1.0;
         // distance² from the line of (x + 0.5, y + 0.5, z + 0.5), as
         // qa t² + qb t + qc with t = x + 0.5 - a.x
         let (wy, wz) = (y as f64 + 0.5 - a.y, z as f64 + 0.5 - a.z);
@@ -2014,6 +2285,7 @@ impl Prim {
                 }
                 Some(self.mat)
             }
+            Shape::Spray { .. } => SprayTest::new(self)?.has(q).then_some(self.mat),
             Shape::Leaf { c, .. } => {
                 // every cell on a straight walk (one axis at a time) to the
                 // centre cell must be in the leaf too, so it all hangs
@@ -2119,7 +2391,7 @@ pub(crate) struct FarTree {
 fn far_prims(species: FarSpecies, v: u32) -> Vec<Prim> {
     let k = v as f32 / (FAR_VARIANTS - 1) as f32;
     // (the broad crowns are already as wide as the far land allows)
-    let scale = if matches!(species, FarSpecies::Pine | FarSpecies::Birch) { 1.15 + 0.35 * k } else { 1.0 + 0.15 * k };
+    let scale = if matches!(species, FarSpecies::Pine | FarSpecies::Birch) { 1.06 + 0.24 * k } else { 1.0 + 0.15 * k };
     let mut b = Builder { prims: vec![], m: 10.0 * RES as f32 * scale, seed: 0, bare: false };
     let tag = species as u32;
     let mut rng = Rng::new(hash2(0xFA77_EE50 ^ tag, v as i32, 0) as u64);
@@ -2134,13 +2406,16 @@ fn far_prims(species: FarSpecies, v: u32) -> Vec<Prim> {
     match species {
         FarSpecies::Woodland => {
             let leaf = [LEAVES_LIME, LEAVES_COPPER, LEAVES_AUTUMN, LEAVES][(v % 4) as usize];
-            broadleaf(&mut b, &mut rng, base, leaf, 0.75, MapleForm::Upright, 1.8);
+            broadleaf(&mut b, &mut rng, base, leaf, 0.75, MapleForm::Upright, 2.75);
         }
         FarSpecies::Summer => {
             let leaf = if v == 3 { LEAVES_LIME } else { LEAVES };
-            broadleaf(&mut b, &mut rng, base, leaf, 0.6 + 0.1 * v as f32, MapleForm::Upright, 1.8 + 0.12 * v as f32);
+            broadleaf(&mut b, &mut rng, base, leaf, 0.6 + 0.1 * v as f32, MapleForm::Upright, 2.75 + 0.1 * v as f32);
         }
-        FarSpecies::Pine => pine(&mut b, &mut rng, base, woods),
+        FarSpecies::Pine => {
+            let tall = [7.0, 9.2, 8.2, 9.8][(v % 4) as usize];
+            pine(&mut b, &mut rng, base, woods, tall);
+        }
         FarSpecies::Birch => birch(&mut b, &mut rng, base, woods),
         FarSpecies::Oak => {
             let form = oak_form(&mut rng, woods, None);
@@ -2264,7 +2539,10 @@ fn draw_grown(kind: Grown, seed: u32) -> GrownTree {
     let base = Vec3::new(0.5, 0.0, 0.5);
     match kind {
         Grown::Cherry => cherry(&mut b, &mut rng, base, 0.35),
-        Grown::Pine => pine(&mut b, &mut rng, base, 0.2),
+        Grown::Pine => {
+            let tall = range(&mut rng, 6.2, 8.4);
+            pine(&mut b, &mut rng, base, 0.2, tall);
+        }
         Grown::Birch => birch(&mut b, &mut rng, base, 0.2),
         Grown::Copper => {
             let form = if seed % 3 == 1 { MapleForm::Forked } else { MapleForm::Upright };
@@ -2569,6 +2847,39 @@ mod tests {
         assert!(n > 0);
     }
 
+    /// A spray of any size and slant is one piece, face to face, however
+    /// ragged its tufts are.
+    #[test]
+    fn a_spray_is_one_piece() {
+        let mut b = Builder { prims: vec![], m: (10 * RES) as f32, seed: 0, bare: false };
+        b.begin(77);
+        let mut rng = Rng::new(5);
+        for _ in 0..1500 {
+            let a = Vec3::new(rng.f32(), rng.f32(), rng.f32()) * 9.0;
+            let way = dir(rng.f32() * TAU, range(&mut rng, -1.5, 1.5)) * range(&mut rng, 3.0, 60.0);
+            let (ra, rb) = (range(&mut rng, 1.0, 11.0), range(&mut rng, 1.0, 8.0));
+            let hang = range(&mut rng, 0.0, 0.6);
+            b.spray(a, a + way, ra, rb, hang, LEAVES_PINE);
+        }
+        for pr in &b.prims {
+            let mut left = std::collections::HashSet::new();
+            pr.cover(pr.lo, pr.hi, |q, _| {
+                left.insert(q);
+            });
+            let first = *left.iter().next().expect("an empty spray");
+            left.remove(&first);
+            let mut next = vec![first];
+            while let Some(q) = next.pop() {
+                for d in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                    if left.remove(&(q + d)) {
+                        next.push(q + d);
+                    }
+                }
+            }
+            assert!(left.is_empty(), "{} cells come loose of {pr:?}", left.len());
+        }
+    }
+
     #[test]
     fn grown_trees_stand_tall_on_their_trunk_in_rows() {
         let m = (10 * RES) as f32;
@@ -2596,14 +2907,16 @@ mod tests {
         for sp in [FarSpecies::Pine, FarSpecies::Birch, FarSpecies::Oak, FarSpecies::Maple, FarSpecies::Copper, FarSpecies::Lime] {
             prims.extend(far_prims(sp, 0));
         }
-        let (mut leaves, mut limbs, mut blobs) = (0, 0, 0);
+        let (mut leaves, mut limbs, mut blobs, mut sprays) = (0, 0, 0, 0);
         let leaf = prims.iter().filter(|p| matches!(p.shape, Shape::Leaf { .. })).take(150);
         let limb = prims.iter().filter(|p| matches!(p.shape, Shape::Limb { .. })).take(150);
         let blob = prims.iter().filter(|p| matches!(p.shape, Shape::Blob { .. })).step_by(97).take(150);
-        for pr in leaf.chain(limb).chain(blob) {
+        let spray = prims.iter().filter(|p| matches!(p.shape, Shape::Spray { .. })).step_by(23).take(150);
+        for pr in leaf.chain(limb).chain(blob).chain(spray) {
             match pr.shape {
                 Shape::Leaf { .. } => leaves += 1,
                 Shape::Blob { .. } => blobs += 1,
+                Shape::Spray { .. } => sprays += 1,
                 _ => limbs += 1,
             }
             let mut got = vec![];
@@ -2621,7 +2934,7 @@ mod tests {
             }
             assert!(got == want, "{pr:?}");
         }
-        assert!(leaves > 100 && limbs > 100 && blobs > 100, "{leaves} leaves, {limbs} limbs, {blobs} blobs");
+        assert!(leaves.min(limbs).min(blobs).min(sprays) > 100, "{leaves} leaves, {limbs} limbs, {blobs} blobs, {sprays} sprays");
     }
 
     /// The seed fixes the layout, and every kind of tree grows.

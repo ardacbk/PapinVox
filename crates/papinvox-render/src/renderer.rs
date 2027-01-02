@@ -25,6 +25,8 @@ pub struct Renderer {
     pub(crate) screen: Screen,
     pub(crate) sun: Sun,
     pub(crate) clouds: Clouds,
+    /// The trees in the wind.
+    pub(crate) winds: Winds,
     pub(crate) reflect: Reflect,
     /// Glass and polished surfaces, when any material has such a finish.
     pub(crate) finish: Option<finish::FinishPass>,
@@ -71,6 +73,7 @@ pub(crate) struct Groups {
     pub(crate) trace: wgpu::BindGroup,
     pub(crate) sun: wgpu::BindGroup,
     pub(crate) clouds: wgpu::BindGroup,
+    pub(crate) winds: wgpu::BindGroup,
     pub(crate) reflect: ReflectGroups,
     pub(crate) effects: [wgpu::BindGroup; 2],
     pub(crate) grass: [wgpu::BindGroup; 2],
@@ -151,7 +154,7 @@ impl Renderer {
         let wgsl =
             |label, src: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
         // (what is compiled for the first time takes the driver seconds)
-        let (trace, (effects, grass, cloths), blueprint, sun, clouds) = std::thread::scope(|s| {
+        let (trace, (effects, grass, cloths), blueprint, sun, clouds, winds) = std::thread::scope(|s| {
             let moved = s.spawn(|| {
                 let module = wgsl("effects, grass and cloth", &grass::source(&trace_source(&recipes)));
                 let draw = wgsl("effects draw", PARTICLES_WGSL);
@@ -164,9 +167,10 @@ impl Renderer {
             let blueprint = s.spawn(|| blueprint::BlueprintPass::new(device, surface_format, &module, kept));
             let sun = s.spawn(|| Sun::new(device, &module, kept));
             let clouds = s.spawn(|| Clouds::new(device, &module, kept));
+            let winds = s.spawn(|| Winds::new(device, &module, kept));
             let trace = Trace::new(device, &module, kept);
             let made = "pipelines";
-            (trace, moved.join().expect(made), blueprint.join().expect(made), sun.join().expect(made), clouds.join().expect(made))
+            (trace, moved.join().expect(made), blueprint.join().expect(made), sun.join().expect(made), clouds.join().expect(made), winds.join().expect(made))
         });
         let look = LookRes::new(device, queue, recipes);
         let flames = flames::Flames::new(device, &effects.draw_slots.layout, &look, kept);
@@ -205,6 +209,7 @@ impl Renderer {
             dive,
             sun,
             clouds,
+            winds,
             reflect,
             pipeline_cache: cache,
             flames,
@@ -241,6 +246,7 @@ impl Renderer {
         self.mirror = Mirror::new(device, queue, grid);
         (self.grid_origin_cells, self.grid_dims) = (grid.origin_brick * BRICK, grid.dims);
         self.look.write_params(queue, self.grid_origin_cells);
+        self.winds.state.forget();
         self.groups = None;
     }
 
@@ -287,6 +293,7 @@ impl Renderer {
                 (DAYLIGHT, &self.daylight.buf),
                 (SURFACES, &self.surfaces.buf),
                 (CLOTH_SHADE, &self.cloths.shades),
+                (WINDS, &self.winds.buf),
             ])
             .views([
                 (HDR_OUT, &screen.hdr_view),
@@ -306,6 +313,7 @@ impl Renderer {
             trace: self.trace.slots.group(device, &bound),
             sun: self.sun.group(device, &bound),
             clouds: self.clouds.group(device, &bound),
+            winds: self.winds.group(device, &bound),
             reflect: self.reflect.groups(device, &bound),
             effects: self.effects.groups(device, &bound),
             grass: self.grass.groups(device, &bound),
@@ -400,6 +408,7 @@ impl Renderer {
         if !up.index_entries.is_empty() || (!up.bodies_changed && !up.pool_ranges.is_empty()) {
             self.grass.changed(&up.touched, IVec3::ZERO, change);
             self.sun.changed(&up.touched, IVec3::ZERO, 1);
+            self.winds.state.changed(up, 0);
             self.surfaces.changed(up);
         }
         if !up.index_entries.is_empty() || !up.pool_ranges.is_empty() {
@@ -421,6 +430,7 @@ impl Renderer {
             }
             None => _ = self.lod.clear(device),
         }
+        self.winds.state.forget();
         self.groups = None;
         self.reset_history();
     }
@@ -493,6 +503,7 @@ impl Renderer {
             let delta = near.grid.origin_brick * BRICK - self.grid_origin_cells;
             self.grass.changed(&up.touched, delta, change);
             self.sun.changed(&up.touched, delta, 1);
+            self.winds.state.changed(up, 0);
             self.look_again();
             self.surfaces.changed(up);
         }
@@ -507,6 +518,7 @@ impl Renderer {
         self.surfaces.changed(up);
         if let Some(level) = lod.levels.get(k) {
             self.sun.changed(&up.touched, level.spec.origin, 1 << level.spec.shift);
+            self.winds.state.changed(up, level.spec.shift);
         }
         if !self.lod.apply(queue, &lod.levels, k, up) {
             self.set_lod(device, queue, Some(lod));
@@ -607,6 +619,7 @@ impl Renderer {
     fn land_changed(&mut self) {
         self.groups = None;
         self.sun.land_changed();
+        self.winds.state.forget();
         self.surfaces.forget();
         self.look_again();
     }

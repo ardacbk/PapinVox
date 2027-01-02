@@ -1368,7 +1368,14 @@ mod tests {
     fn a_save_of_the_format_before_goes_on() {
         use crate::material::ids::{LOG, PLANKS};
         let packed = include_bytes!("../tests/data/format21.vxs.lz4");
-        let bytes = lz4_flex::block::decompress_size_prepended(packed).unwrap();
+        let mut bytes = lz4_flex::block::decompress_size_prepended(packed).unwrap();
+        // (Generator 15 wrote it, and the flat ground in it is the same since:
+        // the counts below say so. A save of other land is refused.)
+        assert!(read_checkpoint(&bytes).is_err_and(|why| why.contains("generator v15")));
+        let (at, end) = (MAGIC.len() + 4, bytes.len() - 8);
+        bytes[at..at + 4].copy_from_slice(&GENERATOR_VERSION.to_le_bytes());
+        let sum = fnv(&bytes[..end]);
+        bytes[end..].copy_from_slice(&sum.to_le_bytes());
         let (mut sim, info) = read_checkpoint(&bytes).unwrap();
         assert_eq!((sim.tick, info.params.chunks), (40, IVec3::new(8, 14, 8)));
         let counts = sorted(sim.world.material_counts().into_iter());

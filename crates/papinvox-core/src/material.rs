@@ -766,6 +766,16 @@ pub fn is_foliage(m: MaterialId) -> bool {
         || m == FLOWER_ORANGE
 }
 
+/// Whether a cell of this keeps its place in the wind, and holds what grows
+/// next to it: all that is neither air nor part of a plant, worked wood too.
+#[inline]
+pub fn holds_still(m: MaterialId) -> bool {
+    use ids::*;
+    m != AIR
+        && !is_foliage(m)
+        && !matches!(m, LOG | BARK_BIRCH | BARK_PINE | BARK_PLANE | HEARTWOOD | CHAR | MOSS | MUSHROOM_CAP | MUSHROOM_STEM | BERRY | REED | CATTAIL)
+}
+
 /// Materials the player can place, in hotbar order.
 pub const PLACEABLE: [MaterialId; 9] = [ids::STONE, ids::DIRT, ids::GRASS, ids::SAND, ids::PLANKS, ids::LOG, ids::BRICK, ids::GLOW, ids::WATER];
 

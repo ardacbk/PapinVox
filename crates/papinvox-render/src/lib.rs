@@ -38,6 +38,7 @@ mod settings;
 mod sky;
 mod sun;
 mod surfaces;
+mod sway;
 mod taa;
 mod timer;
 pub mod ui;
@@ -68,6 +69,7 @@ use reflect::*;
 use ripples::*;
 use screen::*;
 use sun::*;
+use sway::Winds;
 use taa::*;
 use timer::*;
 
@@ -114,6 +116,8 @@ pub const TRACE_WGSL: &str = concat!(
     include_str!("shaders/clouds.wgsl"),
     "\n",
     include_str!("shaders/sun.wgsl"),
+    "\n",
+    include_str!("shaders/sway.wgsl"),
     "\n",
     include_str!("shaders/light.wgsl"),
     "\n",
@@ -196,6 +200,16 @@ pub struct Params {
     pub snow: [f32; 4],
     /// x = leaf sway (cells), y = grass sway (0..1), zw = wind direction.
     pub sway: [f32; 4],
+    /// Trees in the wind: xy = how far the gusts have gone (m), z = how far
+    /// the tip of a tree goes (cells; 0: all stands still), w = time (s).
+    pub gale: [f32; 4],
+    /// The same of the last frame.
+    pub gale_before: [f32; 4],
+    /// The block of 4³ groups of bricks that the eye is in (xyz).
+    pub eye_group: [i32; 4],
+    /// The windows that say how the trees move: low corner (groups of their
+    /// level, grid-local, xyz), w = 1 for one that is there.
+    pub sway_at: [[i32; 4]; sway::WINDOWS],
     /// The highlighted object: lowest cell (grid-local, xyz) and w = 1 when
     /// shown; or w = 2 and x = the highlighted body's index.
     pub object: [i32; 4],

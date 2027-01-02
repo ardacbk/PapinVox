@@ -355,6 +355,7 @@ impl Gfx {
         self.resize(size);
         engine.gpu_info.output_size = self.size;
         engine.gpu_info.internal_size = self.renderer.internal_size();
+        engine.gpu_info.gust = self.renderer.gust_at(engine.camera.pos, engine.settings.wind + engine.settings.storm.gale);
     }
 
     /// One frame of the loading screen into `view` while the first view is

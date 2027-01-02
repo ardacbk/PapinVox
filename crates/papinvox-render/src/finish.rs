@@ -72,6 +72,7 @@ impl FinishPass {
                 HIGHLIGHT,
                 LEVELS,
                 NEAR_LAND,
+                WINDS,
                 HITS,
                 PANES,
                 SUN_GLASS,

@@ -39,7 +39,7 @@ impl InfoPanel {
             let p95 = ft.get(((ft.len() as f32) * 0.95) as usize).copied().unwrap_or(0.0);
             ft.clear();
             let p = e.camera.pos * papinvox_core::VOXEL_M;
-            let modes = ["", "ray-step heatmap", "normals", "depth", "surface colour"];
+            let modes = ["", "ray-step heatmap", "normals", "depth", "surface colour", "sunlight"];
             let g = &e.gpu_info;
             let mut lines = vec![
                 format!("{:.0} FPS  {avg:.2} ms (p95 {p95:.2})", if avg > 0.0 { 1000.0 / avg } else { 0.0 }),
@@ -94,7 +94,7 @@ impl Engine {
             KeyCode::F2 => s.debug_mode = 1,
             KeyCode::F3 => s.debug_mode = 2,
             KeyCode::F4 => s.debug_mode = 3,
-            KeyCode::F6 => s.debug_mode = 4,
+            KeyCode::F6 => s.debug_mode = if s.debug_mode == 4 { 5 } else { 4 },
             KeyCode::KeyO => s.ao = !s.ao,
             KeyCode::KeyH => s.taa = !s.taa,
             KeyCode::KeyL => s.far_filter = !s.far_filter,

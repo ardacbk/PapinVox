@@ -28,18 +28,16 @@ fn render_test_world(world: World, size: (u32, u32)) -> Option<papinvox_app::Off
 }
 
 fn capture_view(off: &mut papinvox_app::Offscreen, camera: &Camera, sun_dir: Vec3, grass: bool, shadows: bool) -> Vec<u8> {
+    capture(off, camera, papinvox_render::FrameSettings { grass, shadows, ..plain(sun_dir) })
+}
+
+/// The land and the light alone, with the sun in `sun_dir`.
+fn plain(sun_dir: Vec3) -> papinvox_render::FrameSettings {
+    papinvox_render::FrameSettings { sun_dir: sun_dir.normalize(), clouds: 0.0, taa: false, bloom: false, shafts: false, sway: 0.0, ..Default::default() }
+}
+
+fn capture(off: &mut papinvox_app::Offscreen, camera: &Camera, s: papinvox_render::FrameSettings) -> Vec<u8> {
     let view = off.texture().create_view(&Default::default());
-    let s = papinvox_render::FrameSettings {
-        grass,
-        shadows,
-        sun_dir: sun_dir.normalize(),
-        clouds: 0.0,
-        taa: false,
-        bloom: false,
-        shafts: false,
-        sway: 0.0,
-        ..Default::default()
-    };
     let (w, h) = off.gfx.size;
     off.gfx.renderer.render(&off.gfx.device, &off.gfx.queue, &view, camera, w as f32 / h as f32, &s, 0);
     off.read_rgba()
@@ -1051,7 +1049,12 @@ fn the_light_falls_where_the_sun_reaches() {
     for i in 0..24 {
         let a = (i as f32 * 15. + 4.).to_radians();
         let sun = Vec3::new(a.cos(), [0.35, 0.7, 1.4][i % 3], a.sin()).normalize();
-        let (shown, full) = (capture_sun(&mut off, &camera, sun, true), capture_view(&mut off, &camera, sun, false, false));
+        // (how much of the sun gets there, whatever colour it has)
+        let mut look = |shadows| {
+            (0..SUN_FRAMES).for_each(|_| _ = capture_view(&mut off, &camera, sun, false, shadows));
+            capture(&mut off, &camera, papinvox_render::FrameSettings { debug_mode: 5, shadows, ..plain(sun) })
+        };
+        let (shown, full) = (look(true), look(false));
         for y in 0..size.1 {
             for x in 0..size.0 {
                 let u = (2. * (x as f32 + 0.5) / size.0 as f32 - 1.) * half * size.0 as f32 / size.1 as f32;
@@ -1065,6 +1068,9 @@ fn the_light_falls_where_the_sun_reaches() {
                 }
                 let open = grid.raycast(eye + d * r.t + n * 0.02, sun, 4096).hit().is_none();
                 let i = ((y * size.0 + x) * 4) as usize;
+                // (none where the wall, without its dents, faces away: the
+                // light goes by that, and no shadow is missing)
+                let sunny = full[i + 1] > 0;
                 let share = f32::from(shown[i + 1]) / f32::from(full[i + 1].max(1));
                 let bin = &mut bins[if ns < 0.1 {
                     0
@@ -1075,8 +1081,8 @@ fn the_light_falls_where_the_sun_reaches() {
                 } else {
                     3
                 }];
-                bin[0] += usize::from(open && share < 0.93);
-                bin[1] += usize::from(!open && share > 0.97);
+                bin[0] += usize::from(sunny && open && share < 0.93);
+                bin[1] += usize::from(sunny && !open && share > 0.97);
                 bin[2] += 1;
             }
         }

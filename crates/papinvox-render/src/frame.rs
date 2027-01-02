@@ -9,6 +9,12 @@ use papinvox_core::lod::MAX_LEVELS;
 /// is a pixel there; less hands over nearer, faster and blockier).
 const HAND_OVER_PX: f32 = 0.8;
 
+/// How far the tip of a tree goes in the hardest gusts: in still air, for each
+/// m/s of wind and at most (10 cm).
+const TREE_STIRS: f32 = 0.6;
+const TREE_GIVES: f32 = 0.4;
+const TREE_MOST: f32 = 5.0;
+
 /// Points of the daylight kept round the eye, 40 cm apart (trace.wgsl
 /// `DAY_N`).
 const DAYLIGHT_N: [u32; 3] = [96, 48, 96];
@@ -125,7 +131,17 @@ impl Renderer {
         let spread = self.daylight.spread(eye.at, s.shadows && shaded);
         self.frames = self.frames.wrapping_add(1);
         let colour = colour * (1.0 - 0.75 * overcast(s));
-        let params = Params { object, object_size, key_light: colour.extend(night).to_array(), ..self.params(&eye, key, spread, s, frame) };
+        let (windows, due) = self.blow(eye.at, s);
+        let params = Params {
+            object,
+            object_size,
+            key_light: colour.extend(night).to_array(),
+            gale: windows.gale,
+            gale_before: windows.gale_before,
+            eye_group: windows.eye_group,
+            sway_at: windows.sway_at,
+            ..self.params(&eye, key, spread, s, frame)
+        };
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
 
         if self.lights.finish & papinvox_core::material::Finish::GLASS != 0 && self.screen.glaze(device) {
@@ -133,8 +149,8 @@ impl Renderer {
         }
         let groups = self.groups(device);
         let px = self.screen.size.1 as f32 / (2.0 * eye.rows[0][3]);
-        self.cloths.prepare(queue, &mut enc, &groups.cloths[0], (&eye.view(), px), (shaded && s.shadows).then_some(key));
-        self.trace(&mut enc, queue, &groups, &eye, key, spread, s);
+        self.cloths.prepare(queue, &mut enc, &groups.cloths[0], (&eye.view(), px), (s.shows_sun() && s.shadows).then_some(key));
+        self.trace(&mut enc, queue, &groups, &eye, key, spread, &due, s);
         if shaded {
             self.flames.prepare((device, queue, &mut enc), &self.look, &self.lights.flames, (eye.at, eye.forward), s);
             self.reflect.run(&mut enc, &self.screen, &groups.reflect, self.flames.reflections(), s.shafts, self.timer.as_ref());
@@ -183,8 +199,26 @@ impl Renderer {
         }
     }
 
-    /// The uniforms of a frame, but for the highlighted object and the colour
-    /// of the key light.
+    /// The trees in this frame's wind, seen from `eye` (grid-local cells):
+    /// see [`sway::Windows::place`].
+    fn blow(&mut self, eye: Vec3, s: &FrameSettings) -> (Params, Vec<usize>) {
+        let wind = s.wind + s.storm.gale;
+        let tremor = s.storm.tremor.clamp(0.0, 1.0);
+        let reach = (TREE_STIRS + TREE_GIVES * wind.length() * (1.0 + tremor)).min(TREE_MOST) * s.sway.clamp(0.0, 1.0);
+        self.winds.state.blow(s.time, wind, reach * papinvox_core::RES as f32);
+        let rows = self.lod.rows();
+        self.winds.state.place(eye, |shift| rows.iter().any(|r| r[0][3] == shift as i32))
+    }
+
+    /// How hard a gust blows at `at` (grid-local cells) in the last frame's
+    /// wind `wind` (m/s), 0 to 1: as the trees and the grass show it.
+    pub fn gust_at(&self, at: Vec3, wind: glam::Vec2) -> f32 {
+        let m = (at + self.grid_origin_cells.as_vec3()) * papinvox_core::VOXEL_M;
+        self.winds.state.gust(glam::Vec2::new(m.x, m.z), wind.normalize_or(glam::Vec2::new(0.87, 0.49)))
+    }
+
+    /// The uniforms of a frame, but for the highlighted object, the colour of
+    /// the key light and the trees in the wind.
     fn params(&self, eye: &Eye, key: Vec3, spread: Spread, s: &FrameSettings, frame: u32) -> Params {
         let origin = self.grid_origin_cells;
         let sun = s.sun_dir.normalize_or(Vec3::Y);
@@ -251,10 +285,20 @@ impl Renderer {
     /// The sun map, the light under cover, what each pixel sees and its
     /// shading.
     #[allow(clippy::too_many_arguments)]
-    fn trace(&mut self, enc: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, groups: &Groups, eye: &Eye, key: Vec3, spread: Spread, s: &FrameSettings) {
+    fn trace(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        groups: &Groups,
+        eye: &Eye,
+        key: Vec3,
+        spread: Spread,
+        due: &[usize],
+        s: &FrameSettings,
+    ) {
         let shaded = s.debug_mode == 0;
         let timer = self.timer.as_ref();
-        let light = (shaded && (s.shadows || s.shafts)).then_some((key, eye.at));
+        let light = (s.shows_sun() && (s.shadows || s.shafts)).then_some((key, eye.at));
         let map_ran = self.sun.update(enc, queue, &groups.sun, light, timer);
         let trace = self.trace.near_glass(self.lights.finish & papinvox_core::material::Finish::GLASS != 0);
         let bodies = self.mirror.body_count;
@@ -266,6 +310,7 @@ impl Renderer {
         if s.clouds > 0.0 || overcast(s) > 0.0 {
             self.clouds.run(&mut cp, &groups.clouds);
         }
+        self.winds.run(&mut cp, &groups.winds, due);
         cp.set_bind_group(0, &groups.trace, &[]);
         let run = |cp: &mut wgpu::ComputePass<'_>, pipeline: &wgpu::ComputePipeline, (x, y): (u32, u32), z| {
             cp.set_pipeline(pipeline);

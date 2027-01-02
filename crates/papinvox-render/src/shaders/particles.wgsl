@@ -360,14 +360,26 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let time = P.sun_dir.w;
     let wpos = root.xz / DM; // 10 cm units
     let wd = P.sway.zw;
-    let gust = sin(time * 0.8 - dot(wpos, wd) * 0.05) * 0.5 + 0.5;
-    let flutter = sin(time * 2.3 + f32(seed) * 0.37 + wpos.x * 0.21);
-    let wind = (wd * (0.1 + 0.3 * gust) + vec2<f32>(-wd.y, wd.x) * 0.12 * flutter) * P.sway.y;
-    var bend = wind * h * 0.6 * t * t * (1.0 - flat) + push * h * 0.9 * t;
-    if (far) { bend = vec2<f32>(0.0); }
+    let gust = wind_gust(wpos * 0.1 + P.snow.zw, P.gale.xy, wd);
+    // (a blade swings back and forth as it is held down, the harder the
+    // quicker, and those side by side nearly together)
+    let pace = time * 2.6 + dot(wpos, vec2<f32>(0.21, 0.17)) + f32(seed & 63u) * 0.02;
+    let flutter = sin(pace * 1.31 + 1.0);
+    let along = 0.06 + 0.62 * gust + (0.05 + 0.13 * gust) * sin(pace);
+    let wind = (wd * along + vec2<f32>(-wd.y, wd.x) * (0.05 + 0.12 * gust) * flutter) * P.sway.y;
+    // (a far one is a single box: as the middle of a near one goes)
+    var bend = wind * h * select(0.75 * t * t, 0.30, far) * (1.0 - flat);
+    if (!far) { bend += push * h * 0.9 * t; }
     let off = stand + bend;
-    let lo = root + vec3<f32>(off.x, f32(y0) * fade, off.y);
-    let size = vec3<f32>(f32(wide.x), f32(y1 - y0) * fade, f32(wide.y));
+    // It goes over the ground as that rises and falls (grass.wgsl
+    // `ground_slope`): on a hillside it would lean into the earth, whose
+    // steps would show between its slices. Each run reaches down to the one
+    // below it, which went less far.
+    let slope = (vec2<f32>(vec2<u32>(bits >> 24u, bits >> 28u) & vec2<u32>(15u)) - 8.0) / 6.0;
+    let rise = dot(slope, off);
+    let joint = clamp(rise, 0.0, 2.0) * sign(f32(y0));
+    let lo = root + vec3<f32>(off.x, (f32(y0) + max(rise, -f32(y0)) - joint) * fade, off.y);
+    let size = vec3<f32>(f32(wide.x), (f32(y1 - y0) + joint) * fade, f32(wide.y));
     // the face of the box on the camera's side along this axis
     let toward = P.cam_pos.xyz - (lo + size * 0.5);
     var uvs = array<vec2<f32>, 6>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
@@ -390,14 +402,17 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     }
     let wp = lo + corner * size;
     var o: VOut;
-    o.pos = project(wp);
+    o.pos = select(project(wp), vec4<f32>(0.0), dot(toward, toward) < EYE_CLEARS * EYE_CLEARS);
     o.world = wp;
     o.normal = n;
     // Tufts take the green of the ground they stand on, deep where the grass
     // does well and yellower where it is thin; ears are the colour of straw.
     // Each run is a single voxel colour.
-    let green = mix(vec3<f32>(0.135, 0.225, 0.050), vec3<f32>(0.043, 0.138, 0.036), f32(hue) / 15.0);
+    let green = mix(vec3<f32>(0.135, 0.225, 0.050), vec3<f32>(0.060, 0.168, 0.040), f32(hue) / 15.0);
     o.albedo = select(green, vec3<f32>(0.19, 0.20, 0.055), ear && seg >= 2u);
+    // a gust lays them over and shows their paler sides (trace.wgsl
+    // `wind_sheen` does the same to the turf)
+    o.albedo *= vec3<f32>(1.0) + (gust - 0.30) * min(0.35 + 0.65 * P.sway.y, 1.6) * vec3<f32>(0.46, 0.38, 0.20);
     // crushed blades turn a duller, yellower green
     o.albedo *= mix(vec3<f32>(1.0), vec3<f32>(0.78, 0.72, 0.36), flat);
     o.flags = vec3<f32>(0.0, light.x, select(2.0, 1.0, sheltered));
@@ -497,7 +512,7 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
     }
     let sky_amount = select(scene.w, 1.0, scene.z > 0.0);
     var visibility = in.flags.y;
-    if (blade && scene.z <= -1.0) {
+    if (blade && scene.z <= -1.0 && scene.z > -16.0) {
         // Match the ground immediately behind the blade. Where its tip
         // silhouettes against a distant surface, use the root's own shadow.
         let near = 1.0 - smoothstep(0.5, 2.0, (sd.x - d) / DM);
@@ -511,9 +526,9 @@ fn shade_px(in: VOut, front: bool) -> vec4<f32> {
         if (P.snow.x > 0.0 && in.flags.z > 1.5) {
             albedo = mix(albedo,vec3<f32>(0.73,0.81,0.91),P.snow.x*cold_belt(in.world.xz)*(0.85 + 0.15*in.height));
         }
-        albedo *= 0.3 + 0.75 * in.height;
+        albedo *= 0.42 + 0.66 * in.height;
         let back = max(dot(-n, sun), 0.0);
-        light += vec3<f32>(1.6, 1.8, 0.9) * back * 0.35 * visibility * in.height * sky_amount;
+        light += sun_light() * vec3<f32>(0.34, 0.42, 0.20) * back * visibility * (0.25 + 0.75 * in.height) * sky_amount;
     }
     var col = albedo * light;
     if (bubble && d > sd.x) {
