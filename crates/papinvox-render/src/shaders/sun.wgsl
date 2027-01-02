@@ -164,21 +164,31 @@ fn far_sun(m: i32, c: i32, at: vec3<f32>) -> f32 {
 // surface's own shadow back onto it. Level ground's plane is exact where a
 // texel is no wider than a step of it. Other surfaces are stairs of cells
 // round theirs, and get more slack the more steeply they slant from the sun.
+//
+// Where the sun shines along a wall the plane rises far up the ray within a
+// texel: past the wall's end, and out of the room that it stands in. So the
+// samples move away from the face, into the open, until it rises by no more
+// than the samples are apart.
+const SUN_APART: f32 = 1.4143;   // texels from a lookup to its farthest sample
 fn cascade_sun(m: i32, c: i32, at: vec3<f32>, slope: vec2<f32>, level: bool) -> f32 {
     let texel = sun_texel(c);
-    let uv = at.xy / texel - 0.5;
+    let steep = length(slope);
+    let off = select(slope / max(steep, 1e-3) * (SUN_APART * texel * max(1.0 - 1.0 / max(steep, 1e-3), 0.0)), vec2<f32>(0.0), level);
+    let uv = (at.xy + off) / texel - 0.5;
     let base = vec2<i32>(floor(uv));
     let frac = fract(uv);
     // (what casts the shadow is made of the cells of the cascade's level)
     let cell = f32(1u << u32(c)) - 1.0;
-    let slack = 0.035 + 1.5 * cell + select(0.5 * texel * clamp(length(slope), 0.5, 3.0), 0.0, level && c == 0);
+    let slack = 0.035 + 1.5 * cell + select(0.5 * texel * clamp(steep, 0.5, 3.0), 0.0, level && c == 0);
     // blockers past this are the far ones, while they can be told apart
     let near = c < 3;
     let far = select(INF, SUN_FAR_M * 10.0 * DM, near);
     var lit: array<f32, 4>;
     for (var i = 0u; i < 4u; i++) {
         let k = vec2<i32>(i32(i & 1u), i32(i >> 1u));
-        let height = at.z - dot((vec2<f32>(k) - frac) * texel, slope);
+        let down = dot((vec2<f32>(k) - frac) * texel + off, slope);
+        // (what is lower than the face does not stand before it)
+        let height = at.z - select(min(down, 0.0), down, level);
         let blocker = sun_at_texel(m, c, base + k);
         lit[i] = select(0.0, 1.0, height >= blocker - slack || blocker > height + far);
     }

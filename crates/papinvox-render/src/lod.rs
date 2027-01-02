@@ -107,13 +107,18 @@ impl Laid {
 pub(crate) struct Land {
     drawn: Laid,
     sending: Option<(Laid, Cursor)>,
-    /// The buffer of the ones last replaced, for the next.
+    /// The buffer of the ones last replaced, for the next, if it is to be
+    /// kept: near land follows the eye and is replaced all the time, the
+    /// coarse levels take half a gigabyte and hardly ever are.
     spare: Option<wgpu::Buffer>,
+    keeps: bool,
 }
 
 impl Land {
-    pub(crate) fn none(device: &wgpu::Device) -> Self {
-        Self { drawn: Laid::new(device, &[], None), sending: None, spare: None }
+    /// No levels yet. `keeps`: hold on to the buffer of those replaced, for
+    /// the ones after them.
+    pub(crate) fn none(device: &wgpu::Device, keeps: bool) -> Self {
+        Self { drawn: Laid::new(device, &[], None), sending: None, spare: None, keeps }
     }
 
     pub(crate) fn buffer(&self) -> &wgpu::Buffer {
@@ -143,7 +148,7 @@ impl Land {
 
     fn draw(&mut self, laid: Laid) -> Vec<LevelRows> {
         let old = std::mem::replace(&mut self.drawn, laid);
-        self.spare = Some(old.buf);
+        self.spare = Some(old.buf).filter(|_| self.keeps);
         old.rows
     }
 
@@ -162,5 +167,66 @@ impl Land {
     /// are some. False when they have outgrown their buffer.
     pub(crate) fn apply(&self, queue: &wgpu::Queue, levels: &[Level], k: usize, up: &Upload) -> bool {
         self.sending.as_ref().map_or(&self.drawn, |(laid, _)| laid).apply(queue, levels, k, up)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::IVec2;
+    use papinvox_core::{
+        lod::{near_level, FarTerrain, LevelSpec, Lod},
+        material::ids,
+        world::{Chunk, World, BRICK, CHUNK},
+    };
+    use std::sync::Arc;
+
+    /// Stone up to 20 cells all round.
+    struct Flat;
+
+    impl FarTerrain for Flat {
+        fn column(&self, shift: u32, _: i32, _: i32, cy: std::ops::Range<i32>) -> Vec<Option<Arc<Chunk>>> {
+            let mut w = World::with_chunks(IVec3::ONE);
+            w.fill_box(IVec3::ZERO, IVec3::new(CHUNK, 20 >> shift, CHUNK), ids::STONE);
+            cy.map(|y| (y == 0).then(|| w.shared_chunk(IVec3::ZERO).unwrap().clone())).collect()
+        }
+
+        fn top(&self, _: IVec2, _: IVec2) -> i32 {
+            20
+        }
+    }
+
+    /// Coarse land that is replaced, as when something is built higher than
+    /// it went, leaves no second copy of itself behind. The near land keeps
+    /// its last buffer, for it is replaced all the time.
+    #[test]
+    fn coarse_land_that_was_replaced_is_let_go_of() {
+        let Ok((device, queue, _)) = crate::probe::headless_device() else { return };
+        let size = IVec3::new(256, 128, 256);
+        let mut world = World::new();
+        world.fill_box(IVec3::ZERO, size.with_y(20), ids::STONE);
+        let grid = GpuGrid::from_world(&world, IVec3::ZERO, size / BRICK);
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &grid, (32, 32));
+        let specs = [1, 2].map(|shift| LevelSpec { shift, origin: IVec3::ZERO, dims: IVec3::splat(128) });
+        let mut lod = Lod::build(&world, size, &specs, None);
+        let mut room = 0;
+        for turn in 0..3 {
+            let low = IVec3::new(64, 400 * turn, 64);
+            world.fill_box(low, low + BRICK, ids::STONE);
+            assert!(lod.update(&world, &[low / BRICK]).grown == (turn > 0), "turn {turn}");
+            r.stage_lod(&device, &lod);
+            // (a little at a time, and what is drawn stays until all is sent)
+            while r.upload_lod(&queue, &lod, 1 << 12) {
+                assert_eq!(r.lod.buffer().size(), room.max(64), "turn {turn}");
+            }
+            room = r.lod.buffer().size();
+            assert!(room >= lod.gpu_bytes() as u64 && r.lod.rows().len() == 2);
+            assert!(r.lod.spare.is_none(), "{room} bytes kept of the land replaced on turn {turn}");
+        }
+        let near = near_level(size, &Flat, IVec2::ZERO, 512, None, None).expect("land round the box");
+        for _ in 0..2 {
+            r.set_near(&device, &queue, Some(&near));
+        }
+        assert!(r.near.spare.is_some(), "the near land takes the buffer it had before");
     }
 }

@@ -755,6 +755,9 @@ cross the edited bricks before the same frame is shaded. The rays cross the
 land past the editable grid too, so a hill out there shades the ground, the
 leaves and the haze. Horizontal faces filter four depth comparisons against
 the receiver's plane, and blockers further off blur the edge of their shadow.
+On other faces the comparisons move off the face, into the open, the flatter
+the light falls along it: the plane would otherwise rise past the end of the
+wall within a texel, and light it in a closed room.
 A layer of its own holds the panes on the way to the sun and what they leave
 of its colour. Moving bodies shade the land through a ray test against
 their hierarchy.
@@ -969,6 +972,8 @@ changes (render scale, vsync, recipes on or off) through `Engine::view`;
 `Gfx` holds the device and renderer and is shared by the window and by
 `Offscreen`, which draws into a texture. `Offscreen::live_frame` and the
 window share the tick budget, player catch-up and dynamic resolution.
+No swap chain holds `Offscreen` back, so it waits for the graphics card
+itself once two frames are under way: the driver keeps memory for each.
 With GPU timestamps, `autoscale.rs` estimates how much of the
 cost will scale with the traced pixel count. Otherwise it uses frame
 time and skips CPU-bound samples. After an unsuccessful step up, the

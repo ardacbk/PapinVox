@@ -225,8 +225,8 @@ impl Renderer {
             grid_dims: grid.dims,
             lights: LightRes::new(device),
             highlight: Mask { buf: storage_buffer(device, "highlight", 0), id: None },
-            lod: Land::none(device),
-            near: Land::none(device),
+            lod: Land::none(device, false),
+            near: Land::none(device, true),
             groups: None,
             screen,
         };

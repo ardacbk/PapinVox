@@ -45,6 +45,28 @@ fn capture_view(off: &mut papinvox_app::Offscreen, camera: &Camera, sun_dir: Vec
     off.read_rgba()
 }
 
+/// Frames drawn as fast as they can be, with nothing to hold them back but
+/// the graphics card, do not pile up before it.
+#[test]
+fn frames_off_screen_wait_for_the_graphics_card() {
+    let mut world = World::with_chunks(IVec3::new(8, 2, 8));
+    world.fill_box(IVec3::ZERO, IVec3::new(512, 20, 512), ids::GRASS);
+    let mut e = Engine::new(world).unwrap();
+    e.camera = Camera::look_at(Vec3::new(20., 60., 20.), Vec3::new(256., 20., 256.), 70.);
+    let _turn = gpu_turn();
+    let mut off = match papinvox_app::Offscreen::new(&mut e, (1280, 720), &papinvox_app::Config { render_scale: 1.0, ..Default::default() }) {
+        Ok(off) => off,
+        Err(err) if err == "no GPU adapter" => return,
+        Err(err) => panic!("offscreen renderer: {err}"),
+    };
+    let most = (0..90).map(|_| {
+        off.draw_frame(&mut e, &mut (), 0., 0.);
+        off.gfx.under_way()
+    });
+    let most = most.max().unwrap();
+    assert!(most <= 2, "{most} frames waited at once");
+}
+
 #[test]
 fn body_depth_limits_the_land_without_hiding_a_nearer_wall() {
     use papinvox_core::{body::VoxelBody, glam::Quat};
@@ -932,4 +954,137 @@ fn drops_that_fall_past_are_seen() {
     });
     eprintln!("specks of rain in a frame: {seen:?} without and with the frames averaged");
     assert!(seen[0] > 50 && seen[1] * 2 > seen[0], "{seen:?}");
+}
+
+/// A picture by the light of `sun` once it has arrived: it goes over to
+/// where it is in a few frames.
+fn capture_sun(off: &mut papinvox_app::Offscreen, camera: &Camera, sun: Vec3, shadows: bool) -> Vec<u8> {
+    (0..SUN_FRAMES).for_each(|_| _ = capture_view(off, camera, sun, false, shadows));
+    capture_view(off, camera, sun, false, shadows)
+}
+const SUN_FRAMES: u32 = 14;
+
+/// Walls of stone with a wall face whose cells stand out and back a little,
+/// as stones and boards have them.
+fn rough(world: &mut World, lo: IVec3, hi: IVec3, axis: usize) {
+    for a in (lo.y..hi.y).step_by(5) {
+        let across = if axis == 0 { 2 } else { 0 };
+        for b in (lo[across]..hi[across]).step_by(7) {
+            if (a / 5 * 31 + b / 7 * 17) % 3 == 0 {
+                let (mut from, mut to) = (lo.with_y(a), hi.with_y((a + 4).min(hi.y)));
+                (from[across], to[across]) = (b, (b + 6).min(hi[across]));
+                world.fill_box(from, to, ids::STONE);
+            }
+        }
+    }
+}
+
+/// The sun does not get into a room without a window, whichever way it
+/// shines and however flat along a wall: a room with walls a hand thick is
+/// as dark inside as one in solid rock.
+#[test]
+fn no_sun_gets_into_a_closed_room() {
+    let (lo, hi) = (dm(20, 10, 20), dm(70, 35, 75));
+    let build = |thick: i32| {
+        let mut w = World::with_chunks(dm(3, 2, 3));
+        w.fill_box(IVec3::ZERO, dm(96, 10, 96), ids::STONE);
+        w.fill_box(lo - IVec3::new(thick, 4, thick), hi + thick, ids::STONE);
+        w.fill_box(lo, hi, AIR);
+        for (axis, at) in [(0, lo.x), (0, hi.x - 1), (2, lo.z), (2, hi.z - 1)] {
+            let (mut a, mut b) = (lo, hi);
+            (a[axis], b[axis]) = (at, at + 1);
+            rough(&mut w, a, b, axis);
+        }
+        w
+    };
+    let _turn = gpu_turn();
+    let size = (240, 160);
+    let corner = |x: f32, z: f32| (dmf(45., 24., 47.), dmf(x, 21., z));
+    let views = [corner(20., 20.), corner(70., 20.), corner(20., 75.), corner(70., 75.)];
+    let suns: Vec<Vec3> = (0..12).map(|i| (i as f32 * 30. + 4.).to_radians()).map(|a| Vec3::new(a.cos(), if a > 3. { 0.35 } else { 0.8 }, a.sin())).collect();
+    let mut shots = vec![];
+    for thick in [dm(20, 0, 0).x, dm(2, 0, 0).x + dm(1, 0, 0).x / 2] {
+        let Some(mut off) = render_test_world(build(thick), size) else { return };
+        let mut all = vec![];
+        for (eye, at) in views {
+            let camera = Camera::look_at(eye, at, 80.);
+            all.extend(suns.iter().map(|&s| capture_sun(&mut off, &camera, s, true)));
+        }
+        shots.push(all);
+    }
+    let bright = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| (0..3).any(|i| b[i] > a[i].saturating_add(6))).count();
+    let leaks: Vec<usize> = shots[0].iter().zip(&shots[1]).map(|(a, b)| bright(a, b)).collect();
+    assert!(leaks.iter().all(|&n| n == 0), "pixels the sun gets to, by view and by where it stands: {leaks:?}");
+}
+
+/// What is in the sun is lit and what is not is not, on rough walls that it
+/// shines along as on others: compared with a ray to the sun for each pixel.
+#[test]
+fn the_light_falls_where_the_sun_reaches() {
+    let mut w = World::with_chunks(dm(4, 3, 4));
+    w.fill_box(IVec3::ZERO, dm(128, 10, 128), ids::STONE);
+    let (lo, hi) = (dm(40, 10, 40), dm(90, 40, 80));
+    w.fill_box(lo, hi, ids::STONE);
+    for (axis, at) in [(0, lo.x - 1), (0, hi.x), (2, lo.z - 1), (2, hi.z)] {
+        let (mut a, mut b) = (lo, hi);
+        (a[axis], b[axis]) = (at, at + 1);
+        rough(&mut w, a, b, axis);
+    }
+    // posts and a lintel before it, and eaves
+    for x in [45, 60, 75] {
+        w.fill_box(dm(x, 10, 34), dm(x + 2, 30, 36), ids::STONE);
+    }
+    w.fill_box(dm(44, 30, 34), dm(78, 32, 40), ids::STONE);
+    w.fill_box(lo.with_y(hi.y) - dm(3, 0, 3), hi + dm(3, 1, 3), ids::STONE);
+    let engine = Engine::new(w.snapshot()).unwrap();
+    let _turn = gpu_turn();
+    let size = (240, 160);
+    let Some(mut off) = render_test_world(w, size) else { return };
+    let (eye, at) = (dmf(20., 28., 12.), dmf(58., 20., 45.));
+    let camera = Camera::look_at(eye, at, 65.);
+    let (forward, right, up) = camera.basis();
+    let half = 32.5f32.to_radians().tan();
+    let grid = engine.grid();
+    // by how squarely the sun shines on the face: lit but dark, dark but
+    // lit, and how many there are
+    let mut bins = [[0usize; 3]; 4];
+    for i in 0..24 {
+        let a = (i as f32 * 15. + 4.).to_radians();
+        let sun = Vec3::new(a.cos(), [0.35, 0.7, 1.4][i % 3], a.sin()).normalize();
+        let (shown, full) = (capture_sun(&mut off, &camera, sun, true), capture_view(&mut off, &camera, sun, false, false));
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                let u = (2. * (x as f32 + 0.5) / size.0 as f32 - 1.) * half * size.0 as f32 / size.1 as f32;
+                let v = (1. - 2. * (y as f32 + 0.5) / size.1 as f32) * half;
+                let d = (forward + right * u + up * v).normalize();
+                let Some(r) = grid.raycast(eye, d, 4096).hit() else { continue };
+                let n = r.normal.as_vec3();
+                let ns = n.dot(sun);
+                if ns < 0.03 {
+                    continue;
+                }
+                let open = grid.raycast(eye + d * r.t + n * 0.02, sun, 4096).hit().is_none();
+                let i = ((y * size.0 + x) * 4) as usize;
+                let share = f32::from(shown[i + 1]) / f32::from(full[i + 1].max(1));
+                let bin = &mut bins[if ns < 0.1 {
+                    0
+                } else if ns < 0.25 {
+                    1
+                } else if ns < 0.6 {
+                    2
+                } else {
+                    3
+                }];
+                bin[0] += usize::from(open && share < 0.93);
+                bin[1] += usize::from(!open && share > 0.97);
+                bin[2] += 1;
+            }
+        }
+    }
+    let [dark, lit] = [0, 1].map(|k| bins.map(|b| b[k] as f32 / b[2].max(1) as f32));
+    assert!(bins.iter().all(|b| b[2] > 5000), "too few pixels: {bins:?}");
+    // (a texel of its map is wider than the dents of a wall, which it shines
+    // over where it shines along it)
+    assert!(dark.iter().zip([0.04, 0.04, 0.02, 0.02]).all(|(w, most)| *w < most), "dark though in the sun: {dark:?}");
+    assert!(lit.iter().zip([0.25, 0.12, 0.02, 0.02]).all(|(w, most)| *w < most), "lit though in the shade: {lit:?}");
 }

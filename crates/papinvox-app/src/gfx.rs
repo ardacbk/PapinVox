@@ -1,6 +1,7 @@
 //! The GPU half of the runtime: device, renderer and the work of one frame,
 //! shared by the window and by offscreen rendering ([`Offscreen`]).
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
@@ -407,8 +408,13 @@ impl Gfx {
 
     /// Is the graphics card still at the frame before the last one drawn?
     pub fn busy(&self) -> bool {
+        self.under_way() > 1
+    }
+
+    /// Frames sent to the graphics card that it has not drawn yet.
+    pub fn under_way(&self) -> u32 {
         self.device.poll(wgpu::Maintain::Poll);
-        self.under_way.load(Relaxed) > 1
+        self.under_way.load(Relaxed)
     }
 
     /// Send the engine's changes to the GPU and draw one frame into `view`.
@@ -520,7 +526,14 @@ pub struct Offscreen {
     scale: AutoScale,
     last_frame: Instant,
     frame: u32,
+    /// The frames the graphics card may not have drawn yet, oldest first.
+    ahead: VecDeque<wgpu::SubmissionIndex>,
 }
+
+/// Frames off screen go at most this far ahead of the graphics card, as the
+/// display holds those of a window back. The driver takes memory for each of
+/// them and keeps it: unchecked, a few hundred frames took over a gigabyte.
+const FRAMES_AHEAD: usize = 2;
 
 impl Offscreen {
     /// A device and an RGBA8 sRGB target of `size` pixels.
@@ -541,7 +554,7 @@ impl Offscreen {
         let gfx = Gfx::new((device, queue, adapter.get_info()), format, size, engine, config, None)?;
         let mut scale = AutoScale::new(config.render_scale);
         scale.target_s = 1.0 / f64::from(config.target_fps.max(1.0));
-        Ok(Self { gfx, tex, pace: Pace::default(), scale, last_frame: Instant::now(), frame: 0 })
+        Ok(Self { gfx, tex, pace: Pace::default(), scale, last_frame: Instant::now(), frame: 0, ahead: VecDeque::new() })
     }
 
     /// The frame drawn last.
@@ -576,7 +589,9 @@ impl Offscreen {
         let after = Instant::now();
         self.pace.after(engine, game, || self.gfx.busy());
         let held_s = std::array::from_fn(|k| self.pace.held_s[k] - held[k]);
-        LiveFrame { dropped_s: self.pace.dropped_s - before, held_s, ticks_ms, frame_ms, draw_ms, after_ms: ms(after) }
+        let after_ms = ms(after);
+        self.hold_back();
+        LiveFrame { dropped_s: self.pace.dropped_s - before, held_s, ticks_ms, frame_ms, draw_ms, after_ms }
     }
 
     /// Render the current state after caller-paced ticks (e.g. a fixed
@@ -585,6 +600,16 @@ impl Offscreen {
         engine.show_world(None);
         engine.frame(game, dt);
         self.present(engine, alpha);
+        self.hold_back();
+    }
+
+    /// Wait for the graphics card when it is more than [`FRAMES_AHEAD`]
+    /// frames behind.
+    fn hold_back(&mut self) {
+        while self.ahead.len() > FRAMES_AHEAD {
+            let Some(oldest) = self.ahead.pop_front() else { return };
+            self.gfx.device.poll(wgpu::Maintain::WaitForSubmissionIndex(oldest));
+        }
     }
 
     pub(crate) fn present(&mut self, engine: &mut Engine, alpha: f32) {
@@ -593,6 +618,8 @@ impl Offscreen {
         self.gfx.service(engine);
         let view = self.tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.gfx.draw(engine, alpha, self.frame, &view);
+        // (nothing more to do: its number is that of the frame's end)
+        self.ahead.push_back(self.gfx.queue.submit([]));
         self.frame = self.frame.wrapping_add(1);
     }
 

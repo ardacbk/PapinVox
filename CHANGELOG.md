@@ -4,6 +4,16 @@ All notable changes to this project are listed here. The project follows
 [semantic versioning](https://semver.org) from its first published release;
 until then, anything may change between commits.
 
+## Unreleased
+
+### Fixed
+
+- The sun lit the walls of a closed room where it shone along them.
+- The graphics card kept a second copy of the whole coarse land for good once
+  something was built higher than the land went: 0.5 GB for a large world.
+- Frames drawn by `Offscreen` piled up before the graphics card, and the
+  driver kept over 1 GB for them in a long run.
+
 ## 0.7.0 (2027-01-02)
 
 ### Added
