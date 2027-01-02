@@ -764,3 +764,97 @@ fn a_quake_sloshes_a_pool_and_not_the_sea() {
     let some = to_slosh(all, Some((0, 2)));
     assert_eq!([0, 9, 20].map(|z| of(&some, z)), [SLOSHES - 40, 30, 0]);
 }
+
+/// A limb of a tree: a thin stem with tufts of leaves that stand off it. It
+/// weighs 4 kg, and the water between its leaves 25 times that.
+fn limb(at: Vec3, rot: glam::Quat) -> VoxelBody {
+    use crate::material::ids::{LEAVES, LOG};
+    let dims = IVec3::new(64, 32, 32);
+    let mut cells = vec![];
+    for i in 0..dims.element_product() {
+        let c = IVec3::new(i % 64, i / 64 % 32, i / 64 / 32);
+        let tuft = (c / 8).element_sum() % 2 == 0 && (c.x + 3 * c.y + 5 * c.z) % 4 == 0 && c.x > 16;
+        if (c.y - 16).abs().max((c.z - 16).abs()) < 2 {
+            cells.push((c, LOG));
+        } else if tuft {
+            cells.push((c, LEAVES));
+        }
+    }
+    VoxelBody::from_local(0, dims, &cells, at, rot)
+}
+
+/// Still water only takes from what is thrown into it, and lifts it, however
+/// light that is next to the water it has hold of. (What flowed past the
+/// leaves of a limb and was turned aside by them threw it back at several
+/// times its speed, and so every tick: it left the water at 400 m/s.)
+#[test]
+fn still_water_throws_nothing_about() {
+    let energy = |b: &VoxelBody| {
+        let w = b.rot.inverse() * b.angvel;
+        0.5 * (b.mass.mass_kg * b.linvel.length_squared() + w.dot(b.mass.inertia * w)) + b.mass.mass_kg * G * b.com_world().y * VOXEL_M
+    };
+    let throws = [
+        (Vec3::new(3.0, -3.0, 1.0), Vec3::new(1.0, 4.0, -6.0)),
+        (Vec3::new(-6.0, -1.0, 5.0), Vec3::new(9.0, 12.0, 3.0)),
+        (Vec3::new(0.0, -7.0, 0.5), Vec3::ZERO),
+    ];
+    for deep in [2, 3, 6] {
+        for (k, (speed, spin)) in throws.into_iter().enumerate() {
+            let mut sim = Sim::new(trough(60, 60, deep));
+            let mut b =
+                limb(Vec3::new(34.0, (5 + deep) as f32, 34.0) * BRICK as f32, glam::Quat::from_rotation_y(0.7 * k as f32) * glam::Quat::from_rotation_z(0.5));
+            (b.linvel, b.angvel) = (speed, spin);
+            let lifts = WATER_DENSITY * G * b.solid as f32 * VOXEL_M.powi(3);
+            let (mut had, mut high) = (energy(&b), b.com_world().y);
+            sim.spawn_body(b);
+            for _ in 0..150 {
+                sim.step();
+                let b = &sim.bodies[0];
+                let (has, now) = (energy(b), b.com_world().y);
+                let most = lifts * ((now - high) * VOXEL_M).max(0.0) + 1.0;
+                assert!(
+                    has - had < most,
+                    "{deep} dm deep, throw {k}, tick {}: {} J more, {most} at most; {} m/s, {} rad/s",
+                    sim.tick,
+                    has - had,
+                    b.linvel,
+                    b.angvel
+                );
+                (had, high) = (has, now);
+            }
+            assert_eq!(sim.bodies.len(), 1, "it broke");
+        }
+    }
+}
+
+/// A thin board that keeps water in has all its weight against it, though it
+/// is much lighter than that water.
+#[test]
+fn a_light_board_bears_all_the_head() {
+    let mut world = trough(40, 12, 4);
+    // a wall across it with a gap of 8 columns, dry behind, and the board
+    // leans on it from the wet side
+    let at = |x: i32, y: i32, z: i32| IVec3::new(x, y, z) * BRICK;
+    world.fill_box(at(24, 4, 4), at(44, 24, 16), crate::world::AIR);
+    world.fill_box(at(24, 4, 4), at(26, 12, 6), STONE);
+    world.fill_box(at(24, 4, 14), at(26, 12, 16), STONE);
+    let size = IVec3::new(2, 7 * BRICK, 12 * BRICK - 2);
+    let lo = at(24, 4, 4) - IVec3::X * 2;
+    world.fill_box(lo, lo + size + IVec3::Z * 2, crate::world::AIR);
+    let mut sim = Sim::new(world);
+    let id = sim.spawn_body(VoxelBody::from_local(0, size, &crate::scene::block(size, PLANKS), (lo + IVec3::Z).as_vec3(), glam::Quat::IDENTITY));
+    let (mut pushed, mut wanted) = (0.0, 0.0);
+    for tick in 0..90 {
+        sim.step();
+        let level =
+            |x: i32| sim.water.net.find((x, 10), 4 * BRICK).map_or(0.0, |n| (sim.water.net.nodes[n as usize].level - (4 * BRICK) as f32).max(0.0) * VOXEL_M);
+        if tick >= 30 {
+            pushed += sim.water.force_on(id).map_or(0.0, |f| f.force.x) / 60.0;
+            wanted += 0.5 * WATER_DENSITY * G * (level(22).powi(2) - level(25).powi(2)) * 0.8 / 60.0;
+        }
+    }
+    let b = &sim.bodies[0];
+    eprintln!("{pushed} N on a board of {} kg, {wanted} N of water against it, it is at {}", b.mass.mass_kg, b.pos);
+    assert!(b.pos.distance((lo + IVec3::Z).as_vec3()) < 8.0, "it went to {}", b.pos);
+    assert!(wanted > 400.0 && (pushed - wanted).abs() < 0.2 * wanted, "{pushed} N, not {wanted}");
+}

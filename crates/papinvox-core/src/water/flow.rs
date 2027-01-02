@@ -473,14 +473,38 @@ fn support(net: &Net, e: u32) -> (f32, f32) {
     (more.u0.abs() / limit(up, 0.0, up.min(e.gap.open()), &d, Some(more.hole), 0.0).max(0.01), 0.0)
 }
 
+/// What a body in an edge feels of the water there.
+#[derive(Clone, Copy)]
+pub(crate) struct Felt {
+    /// The speed the forces on the water led to, m/s (NaN: there is none).
+    pub speed: f32,
+    /// What the head and the ground add to that in a tick, m/s: a body in the
+    /// way has it stand against it, whether it moves or not.
+    pub stands: f32,
+    /// How much of its speed the water gives away in a tick, with what comes
+    /// and goes in it: 1 is that of what is in the edge.
+    pub turns: f32,
+}
+
+impl Felt {
+    const NONE: Felt = Felt { speed: f32::NAN, stands: 0.0, turns: 1.0 };
+
+    /// Of two steps it is the mean.
+    fn and(self, next: Felt) -> Felt {
+        match (self.speed.is_nan(), next.speed.is_nan()) {
+            (_, true) => self,
+            (true, _) => next,
+            _ => Felt { speed: 0.5 * (self.speed + next.speed), stands: 0.5 * (self.stands + next.stands), turns: 0.5 * (self.turns + next.turns) },
+        }
+    }
+}
+
 /// What a step makes of the water in an edge.
 struct Run {
     /// Its speed at the end of the step, and the units it carries in a tick.
     u: f32,
     q: i32,
-    /// The speed the forces on it led to, as bodies felt it (NaN: there is
-    /// no water in it).
-    felt: f32,
+    felt: Felt,
     /// The water falls from there.
     falls: bool,
 }
@@ -560,7 +584,7 @@ impl Edge {
         let sill = self.gap.sill as f32;
         let (ha, hb) = ((a.level - sill).max(0.0), (b.level - sill).max(0.0));
         let falls = a.level.min(b.level) < sill - LIP;
-        let dry = Run { u: 0.0, q: 0, felt: f32::NAN, falls };
+        let dry = Run { u: 0.0, q: 0, felt: Felt::NONE, falls };
         if ha.max(hb) <= FILM || a.vol == 0 && b.vol == 0 {
             return dry;
         }
@@ -577,6 +601,7 @@ impl Edge {
         let leads = if falls { 0.0 } else { self.led(a, b) };
         let mut d;
         let mut u;
+        let (stands, turns);
         if rim {
             // Behind the rim the river goes on for good: a wave that comes
             // to it runs on into it and none comes back. That sets the speed
@@ -586,7 +611,9 @@ impl Edge {
             // others let out)
             let rims = if a.endless() { sb } else { sa }.1.map_or(1, |s| s.rims.max(1)) - 1;
             let ways = 1.0 + f32::from(rims) * fast * step / DX;
-            u = (rests.u + head * VOXEL_M * g / (fast.max(0.01) * ways) + grip * more.haul) / (1.0 + grip);
+            let head = head * VOXEL_M * g / (fast.max(0.01) * ways);
+            u = (rests.u + head + grip * more.haul) / (1.0 + grip);
+            (stands, turns) = (head, 1.0);
             d = Drift::new(None, None, 0, 1.0, 0.0, parts);
         } else {
             let own = self.gap.own(ha, hb);
@@ -597,10 +624,12 @@ impl Edge {
             let evens = if a.runs || b.runs { goes * EVENS * step } else { 0.0 };
             let drive = if goes > 0.0 { goes * self.drive(more.u0, a, b, step) } else { 0.0 };
             d.bends *= leads;
-            u = (self.u + d.brings + d.bends + pull + jolt + drive + evens * more.u0 + grip * more.haul) / (1.0 + d.inflow + bed + evens + grip);
+            let holds = 1.0 + d.inflow + bed + evens;
+            u = (self.u + d.brings + d.bends + pull + jolt + drive + evens * more.u0 + grip * more.haul) / (holds + grip);
+            (stands, turns) = (pull + drive - bed * u, holds);
         }
         d.fastest = d.fastest.max(self.u.abs() + jolt.abs()).max(leads * more.u0.abs());
-        let felt = u;
+        let felt = Felt { speed: u, stands: stands * parts, turns: turns * parts };
         let (up, down) = if u > 0.0 { (ha, hb) } else { (hb, ha) };
         let depth = up.min(self.gap.open());
         if up <= FILM || (if u > 0.0 { a } else { b }).vol == 0 {
@@ -737,9 +766,8 @@ pub(crate) struct Flow {
     pours: Vec<Pour>,
     /// See [`Due::drowned`].
     drowned: Vec<(Column, i32)>,
-    /// Speed of the edges that bodies have a hold on: before the tick, and
-    /// the one the forces on them led to.
-    felt: FastMap<u32, [f32; 2]>,
+    /// The water in the edges that bodies have a hold on, as they feel it.
+    felt: FastMap<u32, Felt>,
     /// What the ground that shakes adds to the speed of the water on it in a
     /// tick, m/s along x and z: that stays behind where the ground goes.
     pub jolt: [f32; 2],
@@ -771,8 +799,8 @@ impl Flow {
     }
 
     /// What bodies felt of the water in edge `e` ([`Flow::felt`]).
-    pub(crate) fn felt(&self, e: u32) -> Option<[f32; 2]> {
-        self.felt.get(&e).copied().filter(|f| !f[1].is_nan())
+    pub(crate) fn felt(&self, e: u32) -> Option<Felt> {
+        self.felt.get(&e).copied().filter(|f| !f.speed.is_nan())
     }
 
     /// One tick of the water in `net`. `rain`: what comes down on nodes,
@@ -1013,7 +1041,7 @@ impl Flow {
         #[derive(Default)]
         struct Noted {
             pouring: Vec<u32>,
-            felt: Vec<(u32, [f32; 2])>,
+            felt: Vec<(u32, Felt)>,
         }
         let Net { nodes, edges, mores, courses, gives, live, .. } = net;
         let through = if again { Over::Marked(&quick.edges) } else { Over::Busy(live) };
@@ -1057,7 +1085,7 @@ impl Flow {
                 let more = if e.more { &mores[at] } else { &More::NONE };
                 let run = e.run(more, a, b, [sa, sb], &courses[at], parts, jolt);
                 if more.grip > 0.0 {
-                    noted.felt.push((at as u32, [e.u, run.felt]));
+                    noted.felt.push((at as u32, run.felt));
                 }
                 let units = run.q / parts;
                 gives[i] = [-units, units];
@@ -1079,11 +1107,7 @@ impl Flow {
         for n in noted {
             pouring.extend(n.pouring);
             for (e, now) in n.felt {
-                // (of two steps it is the mean)
-                let felt = self.felt.entry(e).or_insert(now);
-                if now[1].is_finite() {
-                    felt[1] = if felt[1].is_nan() { now[1] } else { 0.5 * (felt[1] + now[1]) };
-                }
+                self.felt.entry(e).and_modify(|felt| *felt = felt.and(now)).or_insert(now);
             }
         }
         pouring

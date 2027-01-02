@@ -10,7 +10,7 @@
 //! an oar gets its thrust.
 
 use super::fall::column_of;
-use super::flow::{Flow, FILM};
+use super::flow::{Felt, Flow, FILM};
 use super::ground::{Column, Ground};
 use super::net::{Net, State, Stay};
 use super::{River, PART, UNITS_PER_M3};
@@ -346,30 +346,37 @@ impl Bodies {
                 f.torque += (p.at * VOXEL_M - com).cross(lift);
             }
             // Water heavier than the body it has to follow could throw it
-            // back and forth from step to step. So what it gives by its own
-            // change of speed counts for no more than the body can take up
-            // (over time that adds up to nothing); the head that stands
-            // against the body and the flow it turns aside count in full.
+            // back and forth from step to step: what is in an edge weighs
+            // more than a twig in it, and what flows past and is turned aside
+            // does so again. So what the water gives by its speed, its own or
+            // that of what comes and goes, counts for no more than the body
+            // can take up. The head that stands against it counts in full.
             let turn = Mat3::from_quat(b.rot);
             let ease = (turn * b.mass.inertia * turn.transpose()).inverse();
             let give = |h: &Hold| {
                 let r = (h.at - com).cross(if net.edges[h.edge as usize].axis() == 0 { Vec3::X } else { Vec3::Z });
                 1.0 / b.mass.mass_kg + r.dot(ease * r)
             };
-            let follow: f32 = hull.holds.iter().map(|h| h.mass * h.grip / (1.0 + h.grip) * give(h)).sum();
-            let share = (0.5 / follow.max(1e-6)).min(1.0);
-            for h in &hull.holds {
+            // (water that rests runs by a body at rest as it did, and all of
+            // it stands against that)
+            let of = |h: &Hold| {
                 let (e, more) = (&net.edges[h.edge as usize], net.more(h.edge));
-                // (water that rests runs by a body at rest as it did)
-                let rests = Some([e.u; 2]).filter(|_| !e.live());
-                let Some([was, felt]) = flow.felt(h.edge).or(rests) else { continue };
+                let rests = || Felt { speed: e.u, stands: (1.0 + more.grip) * (e.u - more.haul), turns: 1.0 };
+                flow.felt(h.edge).or_else(|| (!e.live()).then(rests))
+            };
+            let holds: Vec<(&Hold, Felt)> = hull.holds.iter().filter_map(|h| Some((h, of(h)?))).collect();
+            let follow: f32 = holds.iter().map(|(h, felt)| h.mass * h.grip * felt.turns / (felt.turns + h.grip) * give(h)).sum();
+            let share = (0.5 / follow.max(1e-6)).min(1.0);
+            for (h, felt) in holds {
+                let (e, more) = (&net.edges[h.edge as usize], net.more(h.edge));
                 // What several holds take from the same water is shared out
                 // by their grip. It is no rod between them: were each to get
                 // its own speed's part, two sides of a body that turns would
                 // throw it about.
-                let all = h.mass * h.grip * (felt - more.haul);
-                let change = h.mass * h.grip / more.grip.max(h.grip) * (was - felt);
-                let push = (all - (1.0 - share) * change) / STEP;
+                let all = h.mass * h.grip * (felt.speed - more.haul);
+                // (what it lets through does not stand against it)
+                let stands = h.mass * h.grip / (felt.turns + more.grip.max(h.grip)) * felt.stands;
+                let push = (stands + share * (all - stands)) / STEP;
                 let push = if e.axis() == 0 { Vec3::X } else { Vec3::Z } * push;
                 f.force += push;
                 f.torque += (h.at - com).cross(push);

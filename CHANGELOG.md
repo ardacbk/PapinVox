@@ -6,6 +6,19 @@ until then, anything may change between commits.
 
 ## Unreleased
 
+## 0.8.1 (2027-01-02)
+
+### Fixed
+
+- Light bodies in shallow water were thrown about, harder every tick: the limb
+  of a felled tree could leave a stream at hundreds of m/s, and the land that
+  was made ready on its way took all the memory there was. What flows past a
+  body and is turned aside by it now counts for no more than the body can take
+  up, as the change of the water's own speed did before.
+- The head of water pushed a body that let it through as if it were a wall. It
+  counts as far as the body is in its way, and a light board that keeps water in
+  still bears all of it.
+
 ## 0.8.0 (2027-01-02)
 
 ### Added
