@@ -949,7 +949,8 @@ land, and the open sky over both), and what comes back is a `Cast`
 (`papinvox-core/src/cast.rs`), cells kept by the bricks of the world with each
 kind of brick held once. A cast can be previewed (`Blueprint::cast`,
 `Blueprint::cuts`), put up (`Engine::raise`) and taken away again
-(`Engine::raze`).
+(`Engine::raze`). Make a large one ready for the preview where it is drawn up
+(`Ghost::of`, shown with `Blueprint::ghost`): the frame then only sends it.
 
 A work is many commands, slices of a cast in the order they stand on each
 other. `Sim::submit_work` (`sim/work.rs`) gives each tick as many of them as

@@ -7,6 +7,7 @@ use glam::Vec2;
 use papinvox_core::cast::Cast;
 use papinvox_core::prefab::Prefab;
 use papinvox_core::world::{MaterialId, AIR, BRICK};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Use the same compiled recipes, noise, palette and world coordinates as
@@ -37,6 +38,8 @@ enum Model {
     /// What a cast fills, and what it only clears.
     Fills(Arc<Cast>),
     Cuts(Arc<Cast>),
+    /// The same of a cast that was made ready before.
+    Ready(Arc<Ghost>, bool),
 }
 
 impl Model {
@@ -44,8 +47,39 @@ impl Model {
         match (self, other) {
             (Model::Box(a), Model::Box(b)) => Arc::ptr_eq(a, b),
             (Model::Fills(a), Model::Fills(b)) | (Model::Cuts(a), Model::Cuts(b)) => Arc::ptr_eq(a, b),
+            (Model::Ready(a, cuts), Model::Ready(b, other)) => Arc::ptr_eq(a, b) && cuts == other,
             _ => false,
         }
+    }
+
+    /// It as it goes to the GPU.
+    fn words(&self) -> Cow<'_, [u32]> {
+        Cow::Owned(match self {
+            Model::Box(p) => Packed::prefab(p).words,
+            Model::Fills(c) => Packed::cast(c, false).words,
+            Model::Cuts(c) => Packed::cast(c, true).words,
+            Model::Ready(g, cuts) => return Cow::Borrowed(if *cuts { &g.cuts.words } else { &g.fills.words }),
+        })
+    }
+}
+
+/// A cast made ready to be shown ([`Blueprint::ghost`]). That goes over all
+/// of its cells, which takes tens of milliseconds for a house: make it on
+/// another thread, and a frame that shows it for the first time has nothing
+/// to do but to send it.
+#[derive(Debug)]
+pub struct Ghost {
+    lo: IVec3,
+    size: IVec3,
+    /// What it fills, and what it only clears.
+    fills: Packed,
+    cuts: Packed,
+}
+
+impl Ghost {
+    pub fn of(cast: &Cast) -> Self {
+        let (lo, hi) = cast.bounds();
+        Self { lo, size: hi - lo, fills: Packed::cast(cast, false), cuts: Packed::cast(cast, true) }
     }
 }
 
@@ -82,7 +116,15 @@ impl Blueprint {
         self.show(Model::Box(model.clone()), at, model.size, tint);
     }
 
-    /// Show what `cast` fills, in its place.
+    /// Show a cast that was made ready before, in its place: what it fills,
+    /// and what it only clears.
+    pub fn ghost(&mut self, ghost: &Arc<Ghost>, fills: Tint, cuts: Tint) {
+        self.show(Model::Ready(ghost.clone(), false), ghost.lo, ghost.size, fills);
+        self.show(Model::Ready(ghost.clone(), true), ghost.lo, ghost.size, cuts);
+    }
+
+    /// Show what `cast` fills, in its place. (For a large one that changes
+    /// while it is shown see [`Ghost`].)
     pub fn cast(&mut self, cast: &Arc<Cast>, tint: Tint) {
         let (lo, hi) = cast.bounds();
         self.show(Model::Fills(cast.clone()), lo, hi - lo, tint);
@@ -174,7 +216,7 @@ struct View {
 struct GpuPart {
     /// Camera-relative cells.
     lo: [f32; 3],
-    /// Where its brick table starts, or [`BOX`] and its material.
+    /// Where its model starts, or [`BOX`] and its material.
     of: u32,
     size: [i32; 3],
     tint: u32,
@@ -186,63 +228,51 @@ const BOX: u32 = 1 << 31;
 const REGION: i32 = 8;
 const IN_REGION: usize = (REGION * REGION * REGION) as usize;
 
-/// The models one after the other. Each begins with a table of its regions:
-/// 0 (empty) or where the table of its bricks is. There, for each brick, 0
-/// (empty), [`BOX`] and the material it is full of, or where its cells are,
-/// two to a word.
-#[derive(Default)]
+/// A model. It begins with a table of its regions: 0 (empty) or where the
+/// table of its bricks is. There, for each brick, 0 (empty), [`BOX`] and the
+/// material it is full of, or where its cells are, two to a word. All places
+/// are counted from its own beginning, so that it can be sent to anywhere.
+#[derive(Debug)]
 struct Packed {
     words: Vec<u32>,
-    starts: Vec<u32>,
+    /// How many regions it has each way.
+    regions: IVec3,
 }
 
 impl Packed {
-    fn of(models: &[Model]) -> Self {
-        // (0 is no place for a table)
-        let mut out = Self { words: vec![0], starts: vec![] };
-        models.iter().for_each(|m| out.model(m));
+    fn new(size: IVec3) -> Self {
+        let regions = (size + BRICK * REGION - 1) / (BRICK * REGION);
+        Self { words: vec![0; (regions.x * regions.y * regions.z) as usize], regions }
+    }
+
+    fn prefab(p: &Prefab) -> Self {
+        let mut out = Self::new(p.size);
+        let n = (p.size + BRICK - 1) / BRICK;
+        for i in 0..n.x * n.y * n.z {
+            let b = IVec3::new(i % n.x, i / n.x % n.y, i / (n.x * n.y));
+            let brick = out.brick(&box_brick(p, b * BRICK));
+            out.put(b, brick);
+        }
         out
     }
 
-    fn model(&mut self, m: &Model) {
-        let table = self.words.len();
-        self.starts.push(table as u32);
-        let begin = |out: &mut Self, size: IVec3| {
-            let n = (size + BRICK * REGION - 1) / (BRICK * REGION);
-            out.words.resize(table + (n.x * n.y * n.z) as usize, 0);
-            n
+    /// What a cast fills, or with `cuts` what it only clears.
+    fn cast(c: &Cast, cuts: bool) -> Self {
+        let (lo, hi) = c.bounds();
+        let mut out = Self::new(hi - lo);
+        let word = |f: &papinvox_core::cast::Form| {
+            let mut stock = f.stock();
+            if cuts {
+                // (what is taken away shows no material)
+                stock.cells = std::array::from_fn(|i| (f.cut[i / 64] >> (i % 64) & 1) as MaterialId);
+            }
+            out.brick(&stock.cells)
         };
-        match m {
-            Model::Box(p) => {
-                let regions = begin(self, p.size);
-                let n = (p.size + BRICK - 1) / BRICK;
-                for i in 0..n.x * n.y * n.z {
-                    let b = IVec3::new(i % n.x, i / n.x % n.y, i / (n.x * n.y));
-                    let brick = self.brick(&box_brick(p, b * BRICK));
-                    self.put(table, regions, b, brick);
-                }
-            }
-            Model::Fills(c) | Model::Cuts(c) => {
-                let (lo, hi) = c.bounds();
-                let regions = begin(self, hi - lo);
-                let cuts = matches!(m, Model::Cuts(_));
-                let forms: Vec<u32> = c
-                    .forms()
-                    .iter()
-                    .map(|f| {
-                        let mut stock = f.stock();
-                        if cuts {
-                            // (what is taken away shows no material)
-                            stock.cells = std::array::from_fn(|i| (f.cut[i / 64] >> (i % 64) & 1) as MaterialId);
-                        }
-                        self.brick(&stock.cells)
-                    })
-                    .collect();
-                for &(b, form) in c.parts() {
-                    self.put(table, regions, b - lo / BRICK, forms[form as usize]);
-                }
-            }
+        let forms: Vec<u32> = c.forms().iter().map(word).collect();
+        for &(b, form) in c.parts() {
+            out.put(b - lo / BRICK, forms[form as usize]);
         }
+        out
     }
 
     /// The word for a brick of these cells.
@@ -255,13 +285,12 @@ impl Packed {
         at
     }
 
-    /// Brick `b` of the model whose table is at `table`.
-    fn put(&mut self, table: usize, regions: IVec3, b: IVec3, brick: u32) {
+    fn put(&mut self, b: IVec3, brick: u32) {
         if brick == 0 {
             return;
         }
-        let (r, l) = (b / REGION, b % REGION);
-        let region = table + (r.x + regions.x * (r.y + regions.y * r.z)) as usize;
+        let (r, l, n) = (b / REGION, b % REGION, self.regions);
+        let region = (r.x + n.x * (r.y + n.y * r.z)) as usize;
         if self.words[region] == 0 {
             self.words[region] = self.words.len() as u32;
             self.words.resize(self.words.len() + IN_REGION, 0);
@@ -369,20 +398,25 @@ impl BlueprintPass {
         let shown = match old {
             Some(s) if keep && s.parts.size() as usize >= b.parts.len() * part => s,
             old => {
-                let (words, starts, sent) = match old {
-                    Some(s) if keep => (s.words, s.starts, None),
+                let (words, starts) = match old {
+                    Some(s) if keep => (s.words, s.starts),
                     old => {
-                        let packed = Packed::of(&b.models);
+                        let packed: Vec<Cow<[u32]>> = b.models.iter().map(Model::words).collect();
+                        let (mut len, mut starts) = (0, vec![]);
+                        for p in &packed {
+                            starts.push(len as u32);
+                            len += p.len();
+                        }
                         // (one that follows the pointer changes with it)
-                        let room = |b: &wgpu::Buffer| b.size() as usize >= packed.words.len() * 4;
+                        let room = |b: &wgpu::Buffer| b.size() as usize >= len * 4;
                         let words = old.map(|s| s.words).filter(room);
-                        let words = words.unwrap_or_else(|| storage_buffer(device, "blueprint models", packed.words.len().next_power_of_two() * 4));
-                        (words, packed.starts, Some(packed.words))
+                        let words = words.unwrap_or_else(|| storage_buffer(device, "blueprint models", len.next_power_of_two() * 4));
+                        for (p, &start) in packed.iter().zip(&starts) {
+                            queue.write_buffer(&words, u64::from(start) * 4, bytemuck::cast_slice(p));
+                        }
+                        (words, starts)
                     }
                 };
-                if let Some(packed) = sent {
-                    queue.write_buffer(&words, 0, bytemuck::cast_slice(&packed));
-                }
                 let parts = storage_buffer(device, "blueprint parts", b.parts.len().next_power_of_two() * part);
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("blueprint models"),
@@ -448,11 +482,11 @@ mod tests {
         assert!(Blueprint::new(&camera, (800, 400), false).covers().is_none(), "empty");
     }
 
-    /// The material at the cell `c` of model `i`, as the shader finds it.
-    fn at(packed: &Packed, i: usize, size: IVec3, c: IVec3) -> u32 {
+    /// The material at the cell `c` of a model, as the shader finds it.
+    fn at(packed: &Packed, size: IVec3, c: IVec3) -> u32 {
         let n = (size + 63) / 64;
         let (r, b, l) = (c / 64, c / 8 % 8, c % 8);
-        let region = packed.words[(packed.starts[i] as i32 + r.x + n.x * (r.y + n.y * r.z)) as usize];
+        let region = packed.words[(r.x + n.x * (r.y + n.y * r.z)) as usize];
         if region == 0 {
             return 0;
         }
@@ -470,10 +504,10 @@ mod tests {
         p.fill_box(IVec3::ZERO, IVec3::splat(8), 5);
         p.set(IVec3::new(17, 3, 2), 7);
         let model = Arc::new(p);
-        let packed = Packed::of(&[Model::Box(model.clone())]);
-        assert_eq!(packed.words.len(), 1 + 1 + IN_REGION + BRICK_CELLS / 2, "a full brick and an empty one take no cells");
+        let packed = Packed::prefab(&model);
+        assert_eq!(packed.words.len(), 1 + IN_REGION + BRICK_CELLS / 2, "a full brick and an empty one take no cells");
         for c in [IVec3::ZERO, IVec3::splat(7), IVec3::new(8, 0, 0), IVec3::new(17, 3, 2), IVec3::new(18, 3, 2)] {
-            assert_eq!(at(&packed, 0, model.size, c), u32::from(model.get(c)), "{c}");
+            assert_eq!(at(&packed, model.size, c), u32::from(model.get(c)), "{c}");
         }
         // a model shown twice is sent once
         let mut b = Blueprint::new(&Camera::look_at(Vec3::ZERO, Vec3::Z, 90.), (8, 8), false);
@@ -496,17 +530,27 @@ mod tests {
             }
         }));
         let (lo, hi) = cast.bounds();
-        let packed = Packed::of(&[Model::Fills(cast.clone()), Model::Cuts(cast.clone())]);
-        assert!(packed.words.len() < 60_000, "{} words", packed.words.len());
+        let ghost = Arc::new(Ghost::of(&cast));
+        let words = ghost.fills.words.len() + ghost.cuts.words.len();
+        assert!(words < 60_000, "{words} words");
         for p in [IVec3::new(-560, 0, -560), IVec3::new(-556, 0, -560), IVec3::new(723, 200, 727), IVec3::new(43, -20, 45), IVec3::ZERO] {
-            assert_eq!(at(&packed, 0, hi - lo, p - lo), u32::from(cast.get(p)), "{p}");
+            assert_eq!(at(&ghost.fills, hi - lo, p - lo), u32::from(cast.get(p)), "{p}");
         }
-        assert_eq!(at(&packed, 1, hi - lo, IVec3::new(43, -20, 45) - lo), 1);
-        assert_eq!(at(&packed, 1, hi - lo, IVec3::new(42, -20, 45) - lo), 0);
+        assert_eq!(at(&ghost.cuts, hi - lo, IVec3::new(43, -20, 45) - lo), 1);
+        assert_eq!(at(&ghost.cuts, hi - lo, IVec3::new(42, -20, 45) - lo), 0);
         let mut b = Blueprint::new(&Camera::look_at(Vec3::ZERO, Vec3::Z, 90.), (8, 8), false);
         b.cast(&cast, Tint::Placed);
         b.cuts(&cast, Tint::Removed);
         b.cast(&Arc::default(), Tint::Placed);
         assert_eq!((b.parts.len(), b.models.len()), (2, 2), "nothing is not shown");
+        // made ready before it is the same, and nothing is left to be done
+        let mut ready = Blueprint::new(&Camera::look_at(Vec3::ZERO, Vec3::Z, 90.), (8, 8), false);
+        ready.ghost(&ghost, Tint::Placed, Tint::Removed);
+        ready.ghost(&Arc::new(Ghost::of(&Cast::default())), Tint::Placed, Tint::Cut);
+        assert_eq!((ready.parts.len(), ready.models.len()), (2, 2), "nothing is not shown");
+        for ((a, b), (p, q)) in ready.models.iter().zip(&b.models).zip(ready.parts.iter().zip(&b.parts)) {
+            assert!(a.words() == b.words() && matches!(a.words(), Cow::Borrowed(_)));
+            assert_eq!((p.lo, p.size, p.tint), (q.lo, q.size, q.tint));
+        }
     }
 }

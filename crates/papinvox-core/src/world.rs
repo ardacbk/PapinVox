@@ -280,6 +280,12 @@ impl Chunk {
         Self { fill: Brick::Uniform(material), ..Default::default() }
     }
 
+    /// Whether it is air all through, kept as one. (One that was dug empty
+    /// is so only once it is compacted.)
+    pub fn is_air(&self) -> bool {
+        self.mask == 0 && self.fill == Brick::Empty
+    }
+
     #[inline]
     pub fn get(&self, local: IVec3) -> MaterialId {
         self.brick(brick_slot(local)).get(cell_index_in_brick(local))
@@ -1111,13 +1117,15 @@ type Shard = crate::fasthash::FastMap<IVec3, Arc<Block>>;
 pub(crate) struct ChunkMap {
     shards: Arc<Vec<Arc<Shard>>>,
     len: usize,
+    /// No chunk was ever put lower.
+    lowest: i32,
 }
 
 impl Default for ChunkMap {
     fn default() -> Self {
         // Empty tables share one allocation until their first write.
         let empty = Arc::new(Shard::default());
-        Self { shards: Arc::new(vec![empty; SHARDS]), len: 0 }
+        Self { shards: Arc::new(vec![empty; SHARDS]), len: 0, lowest: i32::MAX }
     }
 }
 
@@ -1206,6 +1214,11 @@ impl ChunkMap {
         })
     }
 
+    /// Is there a chunk anywhere under `c`?
+    fn under(&self, c: IVec3) -> bool {
+        c.y > self.lowest && self.down(c.x, c.z, c.y - 1, self.lowest).next().is_some()
+    }
+
     /// May there be water in the box of cells from `lo` to `hi`? (No if
     /// there is none, but it may be next to it.)
     fn may_be_wet(&self, lo: IVec3, hi: IVec3) -> bool {
@@ -1280,6 +1293,7 @@ impl ChunkMap {
     /// Streaming can borrow generated terrain from the column cache until
     /// the first edit. Returning the Arc avoids a deep copy on eviction.
     pub(crate) fn insert_shared(&mut self, c: IVec3, chunk: Arc<Chunk>) {
+        self.lowest = self.lowest.min(c.y);
         let (b, i) = Self::place(&c);
         let block = Block::write(self.shard_mut(b).entry(b).or_default(), i);
         let was = block.chunks[i].replace(chunk);
@@ -1450,6 +1464,12 @@ impl World {
     /// neither sees what is later written to the other.
     pub fn shared_chunk(&self, c: IVec3) -> Option<&Arc<Chunk>> {
         self.chunks.shared(&c)
+    }
+
+    /// Whether anything is loaded in the column of chunk `c` below it. Only
+    /// that column is looked at, from there down to the first one.
+    pub fn loaded_under(&self, c: IVec3) -> bool {
+        self.chunks.under(c)
     }
 
     pub fn chunk_coords(&self) -> impl Iterator<Item = IVec3> + '_ {
@@ -2251,6 +2271,30 @@ impl<'a> Near<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is loaded under a chunk is found as by going over every chunk,
+    /// however far down it is, and after chunks were taken out again.
+    #[test]
+    fn what_is_loaded_under_a_chunk_is_found_in_its_column() {
+        let mut rng = crate::rng::Rng::new(9);
+        let mut place = |high: i32| IVec3::new(rng.range_i32(-3, 3), rng.range_i32(-high, high), rng.range_i32(-3, 3));
+        let mut world = World::new();
+        assert!(!world.loaded_under(IVec3::ZERO));
+        for round in 0..60 {
+            let c = place(40);
+            if round % 3 == 2 {
+                let c = world.chunk_coords().min_by_key(|k| (*k - c).length_squared()).unwrap();
+                world.unload_chunk(c);
+            } else {
+                world.insert_chunk(c, Chunk::default());
+            }
+            for _ in 0..40 {
+                let c = place(90);
+                let under = world.chunk_coords().any(|k| (k.x, k.z) == (c.x, c.z) && k.y < c.y);
+                assert_eq!((world.loaded_under(c), world.snapshot().loaded_under(c)), (under, under), "{c} in round {round}");
+            }
+        }
+    }
 
     /// Many bricks at once become what they are elsewhere as they do one by
     /// one, in whatever order they come, and the others stay.

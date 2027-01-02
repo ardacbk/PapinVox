@@ -42,7 +42,7 @@ mod taa;
 mod timer;
 pub mod ui;
 
-pub use blueprint::{Blueprint, Tint};
+pub use blueprint::{Blueprint, Ghost, Tint};
 pub use bodies::{gpu_bodies, with_bvh, GpuBody};
 pub use camera::Camera;
 pub use flames::MAX_FLAMES;

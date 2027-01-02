@@ -27,7 +27,8 @@ fn vs_plan(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 struct PlanHit { t: f32, axis: u32, mat: u32 };
 
 // The brick word of a model of `size` at cell `c`: 0 empty, full of one
-// material, or where its cells are; and how many cells are like it when it is
+// material, or where its cells are, counted like all places in a model from
+// its own beginning at `table`; and how many cells are like it when it is
 // empty, a brick or a whole region of 8.
 struct PlanBrick { word: u32, span: i32 };
 fn plan_brick(table: u32, size: vec3<i32>, c: vec3<i32>) -> PlanBrick {
@@ -36,14 +37,14 @@ fn plan_brick(table: u32, size: vec3<i32>, c: vec3<i32>) -> PlanBrick {
     let region = plan_words[table + u32(r.x + n.x * (r.y + n.y * r.z))];
     if (region == 0u) { return PlanBrick(0u, 64); }
     let b = (c >> vec3<u32>(3u)) & vec3<i32>(7);
-    return PlanBrick(plan_words[region + u32(b.x + 8 * (b.y + 8 * b.z))], 8);
+    return PlanBrick(plan_words[table + region + u32(b.x + 8 * (b.y + 8 * b.z))], 8);
 }
 
-fn plan_cell(word: u32, c: vec3<i32>) -> u32 {
+fn plan_cell(table: u32, word: u32, c: vec3<i32>) -> u32 {
     if ((word & PLAN_FULL) != 0u) { return word & 0xffffu; }
     let l = vec3<u32>(c & vec3<i32>(7));
     let i = l.x + 8u * (l.y + 8u * l.z);
-    return (plan_words[word + i / 2u] >> (16u * (i & 1u))) & 0xffffu;
+    return (plan_words[table + word + i / 2u] >> (16u * (i & 1u))) & 0xffffu;
 }
 
 // The material of a part at one of its cells; air outside.
@@ -51,7 +52,7 @@ fn plan_at(p: PlanPart, c: vec3<i32>) -> u32 {
     if (any(c < vec3<i32>(0)) || any(c >= p.size)) { return 0u; }
     if ((p.of_ & PLAN_FULL) != 0u) { return p.of_ & 0xffffu; }
     let word = plan_brick(p.of_, p.size, c).word;
-    return select(plan_cell(word, c), 0u, word == 0u);
+    return select(plan_cell(p.of_, word, c), 0u, word == 0u);
 }
 
 // Whether another part goes on where part `id` ends, at the cell `c` of it.
@@ -95,7 +96,7 @@ fn plan_walk(p: PlanPart, dir: vec3<f32>, inv: vec3<f32>, most: f32) -> PlanHit 
             empty = found.span;
         }
         if (word != 0u) {
-            let m = plan_cell(word, c);
+            let m = plan_cell(p.of_, word, c);
             if (m != 0u) { return PlanHit(t, axis, m); }
         }
         // on to the next cell, or past all that is empty

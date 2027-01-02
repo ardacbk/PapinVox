@@ -3,8 +3,7 @@ use super::*;
 use papinvox_core::cast::Cast;
 use papinvox_core::world::Brick;
 use std::any::Any;
-use std::collections::HashMap;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
 
 /// Input and lifecycle events for the Build slot. True selects the primary
 /// button in Apply and the larger brush in Resize. Slots start at zero.
@@ -103,14 +102,12 @@ impl BuildTool for Brush {
 pub struct Land {
     world: LazyLock<World, Box<dyn FnOnce() -> World + Send>>,
     near: Option<World>,
-    /// The lowest chunk loaded in each column.
-    floors: OnceLock<HashMap<(i32, i32), i32>>,
 }
 
 /// A world that is all there is.
 impl From<World> for Land {
     fn from(world: World) -> Self {
-        Self { world: LazyLock::new(Box::new(move || world)), near: None, floors: OnceLock::new() }
+        Self { world: LazyLock::new(Box::new(move || world)), near: None }
     }
 }
 
@@ -121,17 +118,17 @@ impl Land {
         there.or_else(|| self.sky(k.div_euclid(IVec3::splat(BRICKS_PER_AXIS))).then_some(&Brick::Empty))
     }
 
+    /// Whether all of a chunk is air, its bricks [`Brick::Empty`]: a whole
+    /// step for who looks for the ground from above.
+    pub fn clear(&self, chunk: IVec3) -> bool {
+        let there = self.world.chunk(chunk).or_else(|| self.near.as_ref()?.chunk(chunk));
+        there.map_or_else(|| self.sky(chunk), |c| c.is_air())
+    }
+
     /// Whether a chunk that is not loaded is sky: over what is loaded in its
     /// column there is nothing else, however high it is.
     fn sky(&self, chunk: IVec3) -> bool {
-        let floors = self.floors.get_or_init(|| {
-            let mut floors = HashMap::new();
-            for c in self.world.chunk_coords().chain(self.near.iter().flat_map(World::chunk_coords)) {
-                floors.entry((c.x, c.z)).and_modify(|y: &mut i32| *y = c.y.min(*y)).or_insert(c.y);
-            }
-            floors
-        });
-        floors.get(&(chunk.x, chunk.z)).is_some_and(|&y| chunk.y > y)
+        self.world.loaded_under(chunk) || self.near.as_ref().is_some_and(|near| near.loaded_under(chunk))
     }
 
     /// The material of a cell, air where nothing is loaded.
@@ -156,7 +153,7 @@ impl Engine {
             coming.finish(&mut world);
             world
         };
-        Land { world: LazyLock::new(Box::new(done)), near: self.near().map(|n| n.world.snapshot()), floors: OnceLock::new() }
+        Land { world: LazyLock::new(Box::new(done)), near: self.near().map(|n| n.world.snapshot()) }
     }
 
     /// Put up a cast on the next tick (see [`Command::Raise`]). Recorded in
@@ -310,6 +307,8 @@ mod tests {
         assert_eq!((land.material(top * BRICK), land.material((top + IVec3::Y) * BRICK)), (ids::STONE, AIR));
         assert!(land.brick(IVec3::splat(900)).is_none());
         assert_eq!(land.brick(IVec3::new(4, 900, 4)), Some(&Brick::Empty), "the sky over it");
+        let clear = [IVec3::new(1, 225, 1), IVec3::splat(225), top.div_euclid(IVec3::splat(4))].map(|c| land.clear(c));
+        assert_eq!(clear, [true, false, false], "only what is known to be air");
         // and as an edit by itself
         let op = Cast::of([(IVec3::ONE, papinvox_core::cast::Stock { cells: [ids::BRICK; 512], cut: [0; 8] })]);
         let op = Arc::new(op);
